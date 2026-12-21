@@ -1367,6 +1367,14 @@ function SettingsSectionBody(props: {
             general: { developerMode },
           });
         }}
+        onObservabilityChange={async (observability) => {
+          let failure: string | undefined;
+          const saved = await props.settings.writeConfig({ observability }, (message) => {
+            failure = message;
+          });
+          if (!saved && failure) throw new Error(failure);
+          return saved;
+        }}
         onHotCpuProfilingEnabledChange={async (
           hotCpuProfilingEnabled: boolean,
         ) => {

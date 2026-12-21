@@ -12,6 +12,7 @@ import type {
 import {
   expandNavigationRemoteOwner,
   NAVIGATION_REMOTE_OWNER_MAX_BYTES,
+  navigationPageFits,
   navigationQueryPageBudgetBytes,
   navigationRemoteOwnerBytes,
 } from "@pwragent/shared/navigation-remote-owner";
@@ -41,7 +42,11 @@ export async function readRemoteNavigationPageWithinBudget(params: {
   let request = params.request;
   for (;;) {
     const page = await params.read(request);
-    if (navigationQueryPageBudgetBytes(page) <= maxBytes && navigationRemoteOwnerBytes(page) <= maxOwnerBytes) return page;
+    if (navigationPageFits(page, navigationQueryPageBudgetBytes(page), maxBytes)
+      && navigationRemoteOwnerBytes(page) <= maxOwnerBytes) return page;
+    if (page.remoteOwner?.codecBytes !== undefined) {
+      throw new NavigationQueryError("navigation_item_too_large", "Remote navigation metadata exceeds its budget.");
+    }
     const served = Math.max(page.entries.length, page.directories?.length ?? 0, page.modelGroups?.length ?? 0);
     // Halve what the owner served, not what was asked: a page cut short by
     // bytes holds fewer rows than its request, and halving the request alone

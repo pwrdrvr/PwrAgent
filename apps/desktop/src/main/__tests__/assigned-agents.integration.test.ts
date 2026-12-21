@@ -971,7 +971,7 @@ it.each(["workspace", "turn preparation", "memory binding", "selected start", "f
         },
         startThread: create, startAssignedTurn: start, onEvent: () => () => {},
       } as unknown as DesktopBackendRegistry;
-      const agents = new DesktopAssignedAgents(host, store, memory);
+      const agents = new DesktopAssignedAgents(host, store, undefined, memory);
       const selection = cut === "selected start" || cut === "fallback mode"
         ? { worker: { kind: "role" as const, role: role.slug } } : undefined;
       await expect(agents.dispatch(actor, role.slug, "Task", {}, "assigned_agent", undefined, undefined, undefined, undefined,

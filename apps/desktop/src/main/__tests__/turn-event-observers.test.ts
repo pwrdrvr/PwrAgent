@@ -8,6 +8,7 @@ import type {
 import type { ReviewSubAgentRecord } from "../app-server/backend-registry-types";
 import type { TurnEventDelivery, TurnEventObserver } from "../app-server/turn-event-observer";
 import { registryModules } from "../app-server/backend-registry-wiring";
+import { subscribeLocalTranscript } from "../app-server/owner-capabilities";
 import { buildPendingRequestKey } from "../app-server/thread-turn-keys";
 import type { StateDb } from "../state/state-db";
 import { registryWithInMemoryStore } from "./helpers/registry-in-memory-fixture";
@@ -422,6 +423,35 @@ describe("turn engine observers", () => {
     vi.spyOn(hooks, "notifyForTerminalOutcome").mockImplementation(async () => { calls.push("terminal"); });
     await f.invoke("turn-notifications", "onEvent");
     expect(calls).toEqual(["attention", "terminal"]);
+  });
+  it("batches the real turn-listeners event shape once per 50 ms and at the UTF-8 cap", async () => {
+    const f = fixture();
+    const delivered = vi.fn();
+    const stop = subscribeLocalTranscript(f.registry, delivered);
+    const push = (delta: string) => f.ports.observeTurnListeners(delivery({
+      backend: "codex", notification: { method: "item/agentMessage/delta",
+        params: { threadId: "thread", itemId: "i", turnId: "turn", delta } },
+    }));
+    vi.useFakeTimers();
+    try {
+      for (let i = 0; i < 20; i++) {
+        await push("λ");
+        vi.advanceTimersByTime(49);
+        await push("β");
+        expect(delivered).toHaveBeenCalledTimes(i);
+        vi.advanceTimersByTime(1);
+      }
+      expect(delivered).toHaveBeenCalledTimes(20);
+      expect(delivered.mock.calls[0]![0]).toHaveProperty("navigationDirectoryScope");
+      expect(delivered.mock.calls[0]![0].notification.params.delta).toBe("λβ");
+      await push("😀".repeat(8193));
+      expect(delivered.mock.calls[20]![0].notification.params.delta).toBe("😀".repeat(8192));
+      vi.advanceTimersByTime(50);
+      expect(delivered.mock.calls[21]![0].notification.params.delta).toBe("😀");
+    } finally {
+      stop();
+      vi.useRealTimers();
+    }
   });
   it("turn-listeners adds navigation scope to the final transformed event", async () => {
     const f = fixture(), hooks = f.registry as unknown as RetainedEventHooks;

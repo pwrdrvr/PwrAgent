@@ -1,4 +1,5 @@
 import type { NavigationQueryPage } from "@pwragent/shared/contracts/navigation";
+import { readNavigationReconciliationDiagnostic, type NavigationReconciliationDiagnostic } from "@pwragent/shared/navigation-reconciliation-diagnostics";
 import { safeNavigationDiagnosticTrigger, type NavigationDiagnosticCause } from "../../../shared/navigation-diagnostic-cause";
 
 const COVERAGE = ["missing", "checking", "degraded", "complete"] as const;
@@ -29,6 +30,8 @@ type Event = { at: number; view: number; effect: number;
   outcome?: "ok" | "error"; cursor?: boolean; invalidatedOnly?: boolean;
   disposition?: "accepted" | "discarded"; coverage?: typeof COVERAGE[number]; range?: typeof RANGES[number];
   proofPresent?: boolean; proofAdmitted?: boolean; unreadChanged?: boolean; selectionUnreadChanged?: boolean;
+  reconciliation?: NavigationReconciliationDiagnostic;
+  reconciliationProofs?: number; reconciliationFallbacks?: number; reconciliationDeferred?: number; reconciliationFenced?: number;
   seenReason?: NavigationSeenReason; seenDecision?: NavigationSeenDecision;
   interaction?: "scroll" | "pointerdown" | "keydown"; lastAt?: number;
   retry?: "page-budget" | "cursor-expired" | "anchor-missing" };
@@ -57,15 +60,17 @@ export class NavigationListingDiagnostics {
     this.recorded = this.next = 0;
     this.interactionSlot = undefined;
   }
-  record(event: Omit<Event, "at">, generation = this.generation): void {
+  record(event: Omit<Event, "at" | "reconciliation"> & { reconciliation?: unknown }, generation = this.generation): void {
     if (!this.isRecording(generation) || !PHASES.has(event.phase)) return;
     // Copy fixed scalars only: never stringify the caller or retain its objects.
     const entry: Event = { at: Date.now(), view: 0, effect: 0, phase: event.phase };
-    for (const key of ["view", "effect", "logical", "attempt", "count", "batch", "refreshBatch", "read", "resource", "rows", "invalidations", "waitMs", "durationMs", "lastAt", "observation"] as const) {
+    for (const key of ["view", "effect", "logical", "attempt", "count", "batch", "refreshBatch", "read", "resource", "rows", "invalidations", "waitMs", "durationMs", "lastAt", "observation",
+      "reconciliationProofs", "reconciliationFallbacks", "reconciliationDeferred", "reconciliationFenced"] as const) {
       const value = event[key];
       if (typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER) entry[key] = value;
     }
     entry.trigger = safeNavigationDiagnosticTrigger(event.trigger);
+    if (event.reconciliation) entry.reconciliation = readNavigationReconciliationDiagnostic(event.reconciliation);
     entry.caller = safeNavigationDiagnosticTrigger(event.caller);
     if (["demand", "refresh", "continuation", "rebaseline", "pins", "turn", "thread", "metadata", "federation", "messaging-bindings", "timer", "visibility", "event"].includes(event.cause ?? "")) entry.cause = event.cause;
     if (["directory-index", "directory", "children", "exact", "group-members", "model-inventory", "lens", "star-map", "messaging-threads", "messaging-projects"].includes(event.query ?? "")) entry.query = event.query;

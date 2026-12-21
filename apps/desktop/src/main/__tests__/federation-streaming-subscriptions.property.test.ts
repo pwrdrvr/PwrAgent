@@ -195,3 +195,57 @@ it("drains the old relay before moving a viewer and removes only viewers still u
   owner.localEventStream.flush();
   expect(deliveries.get("staying")).toEqual(["ax", "ay"]);
 });
+
+it("preserves unsequenced queued text through a sidebar-only change", () => {
+  const { owner, subscribe, emit } = fixture();
+  subscribe("peer", ["a"]);
+  const pending: (() => unknown)[] = [];
+  owner.router.getConnection("peer")!.sendEnvelope = (envelope, hooks) => {
+    if (!hooks) return;
+    hooks.onQueued?.();
+    pending.push(() => hooks.beforeWrite?.(envelope));
+  };
+  emit("a", "first");
+  owner.localEventStream.flush();
+  emit("a", "tail");
+  owner.applyEventSubscription({ id: "s", kind: "notification", method: "federation.eventSubscription",
+    params: { eventClasses: ["transcript", "navigation"], threadSelection: { kind: "threads", threads: [{ backend: "codex", threadId: "a" }] } },
+    createdAt: 1, protocolVersion: 1, sourceInstanceId: "peer", targetInstanceId: "owner",
+  }, "peer");
+  owner.localEventStream.flush();
+  expect(pending.map(write => write())).toMatchObject(["first", "tail"].map(delta => ({ params: { notification: { params: { delta } } } })));
+});
+
+it("reauthorizes dirty text at dispatch and exposes a bounded gap under pressure", () => {
+  const { owner, subscribe, emit } = fixture();
+  subscribe("peer", ["a"]);
+  const link = owner.router.getConnection("peer")!;
+  const pending: (() => unknown)[] = [];
+  link.sendEnvelope = (envelope, hooks) => {
+    if (!hooks) return;
+    hooks.onQueued?.();
+    pending.push(() => hooks.beforeWrite?.(envelope));
+  };
+  owner.applyEventSubscription({ id: "s", kind: "notification", method: "federation.eventSubscription",
+    params: { eventClasses: ["transcript"], eventStream: { protocol: 1, subscriptionId: "s" } },
+    createdAt: 1, protocolVersion: 1, sourceInstanceId: "peer", targetInstanceId: "owner",
+  }, "peer");
+  const send = () => { emit("a", "x"); owner.localEventStream.flush(); };
+  send();
+  const caps = link.capabilities;
+  link.capabilities = ["event_subscriptions"];
+  expect(pending.shift()!()).toBeUndefined();
+  link.capabilities = caps;
+  for (let i = 0; i < 256; i++) send();
+  expect(pending).toHaveLength(64);
+  expect(pending.splice(0).map(write => write()).filter(Boolean)).toMatchObject([{ params: { stream: { sequence: 65 } } }]);
+  // Revocation can also race the one queued frame retained to signal a gap.
+  for (let i = 0; i < 65; i++) send();
+  link.capabilities = ["event_subscriptions"];
+  expect(pending.splice(0).map(write => write()).filter(Boolean)).toEqual([]);
+  link.capabilities = caps;
+  send();
+  expect(pending).toHaveLength(1);
+  owner.removeEventSubscriptionsForPeer("peer");
+  expect(pending.shift()!()).toBeUndefined();
+});

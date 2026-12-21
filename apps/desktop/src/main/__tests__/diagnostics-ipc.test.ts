@@ -11,6 +11,7 @@ const subscribersForChannel = vi.hoisted(() => vi.fn<() => unknown[]>(() => []))
 const captureHeapSnapshot = vi.hoisted(() => vi.fn());
 const captureRenderingDiagnostics = vi.hoisted(() => vi.fn());
 const stopRenderingDiagnostics = vi.hoisted(() => vi.fn());
+const readTelemetryExportStatus = vi.hoisted(() => vi.fn());
 
 vi.mock("electron", () => ({
   ipcMain: {
@@ -25,6 +26,10 @@ vi.mock("electron", () => ({
 
 vi.mock("../app-server/backend-registry", () => ({
   getDesktopBackendRegistry: () => registry,
+}));
+
+vi.mock("../federation/federation-runtime", () => ({
+  getDesktopFederationRuntime: () => ({ readTelemetryExportStatus }),
 }));
 
 vi.mock("../shell/diagnostics/manual-heap-snapshot", () => ({

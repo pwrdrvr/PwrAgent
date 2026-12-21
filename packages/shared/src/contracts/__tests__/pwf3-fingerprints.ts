@@ -1,0 +1,39 @@
+import { createHash } from "node:crypto";
+import type { Operation } from "../pwf3-registry";
+
+// Explicitly include method AND variant (todo.review exists in both families).
+// Hash tagged descriptors, including names, key numbers, bounds and optionality.
+// Resolution callbacks are behavioral and require separate input/output cases.
+export function fingerprints(operations: readonly Operation[], portable = false) {
+  const entries = operations.map(op => {
+    const { method, variant, requestSchema, responseSchema, streamItemSchema,
+      lane, streaming, profileId, profileVersion, additionalProfiles, requiredGrantScopes,
+      coreFeatureBits, allowedCallerRoles, allowedResponderRoles, errorCodes } = op;
+    const key = variant === undefined ? method : method + "/" + variant;
+    const suffixes = portable ? optionalSuffixes.get(key) : undefined;
+    const signature = JSON.stringify([
+      method, variant, lane, streaming, profileId, profileVersion, additionalProfiles,
+      String(requiredGrantScopes), String(coreFeatureBits), allowedCallerRoles, allowedResponderRoles,
+      errorCodes, requestSchema.describe(), responseSchema.describe(), streamItemSchema?.describe(),
+    ], suffixes && ((name, value) => {
+      if (name !== "fields") return value;
+      return value.filter((field: { name: string; key: number; optional: boolean }) =>
+        !field.optional || !suffixes.includes(field.name + "/" + field.key));
+    }));
+    return [key, createHash("sha256").update(signature).digest("base64")] as const;
+  });
+  return Object.fromEntries(entries.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
+}
+
+// Filtering fields, never renumbering them, also catches insertions that
+// displaced existing keys. The unfiltered signature pins each new type.
+const optionalSuffixes = new Map([
+  ["collection.read/13", ["desktop/6"]],
+  ["directory", ["desktop/6"]],
+  ["command.dispatch/turn.start", ["durableFiles/4", "durableFiles/22"]],
+  ["command.receipt/turn.start", ["durableFiles/4"]],
+  ["domain.read/navigation.workspace", ["states/3", "git/4", "threadGitStates/16"]],
+  ["domain.read/search.metadata", ["threadFilter/8"]],
+  ["events.subscribe/command", ["durableFiles/4"]],
+  ["thread.history", ["desktop/5"]],
+]);

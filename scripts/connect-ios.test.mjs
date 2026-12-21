@@ -39,7 +39,7 @@ const computerId = n => "00000000-0000-4000-8000-" + String(n).padStart(12, "0")
 const ownerId = computerId(1), officeId = computerId(2);
 const phoneKey = "A".repeat(43);
 
-async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = [], label = "Owner", navigation = 3, offers = [], page, header, history, write, reply, pending, updated, width = 3, multiple = false, reviews = [], local = new Map(), failVault = false, followDashboard } = {}) {
+async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = [], label = "Owner", navigation = 3, offers = [], page, header, history, write, reply, pending, updated, width = 3, multiple = false, reviews = [], local = new Map(), failVault = false, followDashboard, configureViewer } = {}) {
   // Keep digest completion on the same microtask clock as the bridge mock.
   vi.spyOn(crypto.subtle, "digest").mockImplementation(async (_, bytes) =>
     Uint8Array.from(createHash("sha256").update(bytes).digest()).buffer);
@@ -76,6 +76,7 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
     }
     return "";
   }) } } };
+  let append;
   openViewer.mockImplementation(async (_host, identity, signal, invalidate, offline, grantReduced) => {
     opens++;
     const addListener = (map, fn) => {
@@ -91,7 +92,9 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
       grantReduced(scopes, offline);
     };
     identity.socket.addEventListener("close", () => { if (!signal.aborted) offline(); });
-    return active = { navigation, offers, checkLiveness: probe, dashboard: !!followDashboard, followDashboard, closeDashboard() {},
+    active = {
+      followText(_page, apply) { append = apply; },
+      navigation, offers, checkLiveness: probe, dashboard: !!followDashboard, followDashboard, closeDashboard() {},
       openOwner: () => Object.assign(new window.EventTarget(), { close() {} }), close: () => identity.socket.close(), scopes: _host.id === officeId ? 3 : 7, read: async (method, args) => {
       const exact = method === "collection.read" && args.get(2).get(1) === "exact";
       const target = method === "command.dispatch" ? args.get(6) : method === "thread.history" ? args.get(1) : args;
@@ -107,7 +110,7 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
       const list = method === "collection.read";
       const rows = Array.from({ length: multiple ? 1 : width }, (_, i) => {
         const id = String((list ? cursor : -cursor) * (width - 1) + i);
-        if (!list) return tuple(id, "assistant", id);
+        if (!list) return tuple(id, "assistant", id, "message", 0);
         const row = tuple(id, undefined, undefined, "Thread " + id);
         if (updated) row.set(8, updated);
         row.set(17, "codex");
@@ -126,6 +129,8 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
       if (exact) return new Map(response).set(6, response.get(6).filter(row => row.get(1) === args.get(2).get(3).get(1)));
       return response;
     } };
+    configureViewer?.(active, { disconnected: offline });
+    return active;
   });
   const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
   await import("../apps/ios/client");
@@ -135,7 +140,14 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
   const detailStatus = document.getElementById("detail-status");
   const detailTitle = document.getElementById("detail-title");
   await tick();
-  return { main, detail, detailStatus, detailTitle, tick, reads, calls, opened, probe, downgrade: scopes => downgrade(scopes), disconnect: (id, error) => { for (const fn of [...(failures.get(id) ?? [])]) fn(error); }, invalidate: (id = ownerId) => { for (const fn of [...(changes.get(id) ?? [])]) fn(); }, opens: () => opens };
+  return {
+    main, detail, detailStatus, detailTitle, tick, reads, calls, opened, probe,
+    append: (...args) => append(...args),
+    downgrade: scopes => downgrade(scopes),
+    disconnect: (id, error) => { for (const fn of [...(failures.get(id) ?? [])]) fn(error); },
+    invalidate: (id = ownerId) => { for (const fn of [...(changes.get(id) ?? [])]) fn(); },
+    opens: () => opens,
+  };
 }
 
 function pageMore(main) {
@@ -478,8 +490,8 @@ it("clears a revoked transcript without a reconnect or a stale reply", async () 
 
 it("renders ordinary transcript structure without interpreting markup as executable content", async () => {
   const { main, detail, tick } = await phone({ history(_cursor, _limit, rows) {
-    rows[0] = tuple("0", "user", "Review handoff\n" + "Detail ".repeat(50), "automation");
-    rows[1] = tuple("1", "user", "<script>alert(1)</script> [bad](javascript:alert) [local](file:///tmp/test)");
+    rows[0] = tuple("0", "user", "Review handoff\n" + "Detail ".repeat(50), "automation", 0);
+    rows[1] = tuple("1", "user", "<script>alert(1)</script> [bad](javascript:alert) [local](file:///tmp/test)", "message", 0);
     rows[2].set(3, [
       "## Result", "1. **Passed**", "2. *Next* with `code`", "", "- [Docs](https://example.org/docs)",
       "![Chart](https://tracker.example/pixel)", "```html", "<img src=x> **literal**", "```",
@@ -2136,6 +2148,20 @@ it("refreshes age in place without a network read and stops the clock on backgro
   expect(row.textContent).toContain("2m");
 });
 
+it("appends a live answer without reloading history or replacing its existing nodes", async () => {
+  const { main, detail, tick, reads, append } = await phone();
+  main.querySelector(".thread").click();
+  await tick();
+  const previous = detail.querySelector("article");
+  const count = reads.length;
+  expect(append("new", "λ", true)).toBe(true);
+  expect(append("new", "😀", false)).toBe(true);
+  await tick(1000);
+  expect(detail.querySelector("article")).toBe(previous);
+  expect(detail.lastElementChild.textContent).toContain("λ😀");
+  expect(reads).toHaveLength(count);
+});
+
 const selectTab = name => {
   if (name === "Settings") {
     document.getElementById("projects").click();
@@ -2549,22 +2575,22 @@ it("keeps status text on screen as a pill below 190pt, arms on 450ms hold, and s
   pointer(main, "pointermove", 65, 400);
   expect(heading.textContent).toBe("Release to cancel");
   expect(heading.classList.contains("pill")).toBe(true);
-  expect(parseFloat(heading.style.getPropertyValue("--hidden-w"))).toBeGreaterThan(200);
+  expect(parseFloat(heading.style.getPropertyValue("--hidden-w"))).toBeGreaterThan(150);
 
-  // Past open line (0.4W = 117pt), still < 190pt visible: pill says "Release to keep projects open".
-  pointer(main, "pointermove", 140, 500);
+  // Past open line (0.3W = 88pt), still < 190pt visible: pill says "Release to keep projects open".
+  pointer(main, "pointermove", 105, 500);
   expect(heading.textContent).toBe("Release to keep projects open");
   expect(heading.classList.contains("pill")).toBe(true);
 
-  // Past 190pt visible (dx = 220 => visible = 244pt): inline padded heading, no pill.
-  pointer(main, "pointermove", 220, 600);
+  // Past 190pt visible (dx = 150 => visible = 250pt): inline padded heading, no pill.
+  pointer(main, "pointermove", 155, 600);
   expect(heading.textContent).toBe("Release to keep projects open");
   expect(heading.classList.contains("pill")).toBe(false);
 
-  // Pull to 0.9W (270pt) above any project row and hold 450ms to arm without sliding vertically.
+  // Hold 450ms at the same Y above any project row to arm without sliding vertically.
   const holdMove = new window.Event("pointermove", { bubbles: true });
   Object.defineProperty(holdMove, "timeStamp", { value: 700 });
-  main.dispatchEvent(Object.assign(holdMove, { clientX: 275, clientY: 20, isPrimary: true, pointerId: 1, button: 0 }));
+  main.dispatchEvent(Object.assign(holdMove, { clientX: 165, clientY: 160, isPrimary: true, pointerId: 1, button: 0 }));
   expect(heading.textContent).toBe("Release to keep projects open");
   await tick(450);
   expect(heading.textContent).toBe("Slide up or down to pick a project");
@@ -2572,7 +2598,7 @@ it("keeps status text on screen as a pill below 190pt, arms on 450ms hold, and s
   // Slide down onto "Desktop": includes project name.
   const pickMove = new window.Event("pointermove", { bubbles: true });
   Object.defineProperty(pickMove, "timeStamp", { value: 760 });
-  main.dispatchEvent(Object.assign(pickMove, { clientX: 275, clientY: 60, isPrimary: true, pointerId: 1, button: 0 }));
+  main.dispatchEvent(Object.assign(pickMove, { clientX: 165, clientY: 60, isPrimary: true, pointerId: 1, button: 0 }));
   expect(heading.textContent).toBe("Release to browse Desktop");
 
   // Drawer project counts are plain numbers without the word "loaded".
@@ -2580,7 +2606,7 @@ it("keeps status text on screen as a pill below 190pt, arms on 450ms hold, and s
   expect(list.querySelector('[data-project="Desktop"] small').textContent).toBe("2");
   expect(list.querySelector('[data-project="Mobile"] small').textContent).toBe("1");
 
-  pointer(main, "pointerup", 275, 780);
+  pointer(main, "pointerup", 165, 780);
   expect(document.getElementById("clear-view").textContent).toContain("Desktop");
 });
 
@@ -2642,4 +2668,432 @@ it("includes the active query in the Search button accessible label", async () =
   expect(search.getAttribute("aria-label")).toBe("Search, gateway");
   document.getElementById("clear-view").click();
   expect(search.getAttribute("aria-label")).toBeNull();
+});
+
+it("moves initial focus to dialog container (not Done button) and dismisses bottom sheets via swipe-down", async () => {
+  await phone();
+  const filters = document.getElementById("filter-sheet");
+  document.getElementById("options").click();
+  expect(filters.open).toBe(true);
+  expect(document.activeElement).toBe(filters);
+  expect(document.activeElement).not.toBe(document.getElementById("close-filters"));
+
+  vi.spyOn(filters, "getBoundingClientRect").mockReturnValue({ top: 300, bottom: 700, left: 0, right: 390, width: 390, height: 400 });
+  const down = new window.Event("pointerdown", { bubbles: true });
+  Object.defineProperty(down, "timeStamp", { value: 0 });
+  filters.dispatchEvent(Object.assign(down, { clientX: 180, clientY: 320, isPrimary: true, pointerId: 2, button: 0 }));
+  const move = new window.Event("pointermove", { bubbles: true });
+  Object.defineProperty(move, "timeStamp", { value: 80 });
+  window.dispatchEvent(Object.assign(move, { clientX: 180, clientY: 420, isPrimary: true, pointerId: 2, button: 0 }));
+  const up = new window.Event("pointerup", { bubbles: true });
+  Object.defineProperty(up, "timeStamp", { value: 90 });
+  window.dispatchEvent(Object.assign(up, { clientX: 180, clientY: 420, isPrimary: true, pointerId: 2, button: 0 }));
+  expect(filters.open).toBe(false);
+});
+
+it("renders GFM tables, blockquotes, horizontal rules, strikethrough, task lists, nested lists, and code labels", async () => {
+  const markdownReply = [
+    "| Measurement | Before | After |",
+    "|---|---:|---:|",
+    "| Earlier Codex entries, 320 turns | 299 | 20 |",
+    "| Pipe in code `a | b` | ~~3.67 MB~~ | **0.52 MB** |",
+    "",
+    "> Verification passed.",
+    "> - [x] Build green",
+    "> - [ ] Ship release",
+    "",
+    "---",
+    "",
+    "- Parent item",
+    "  - Nested child",
+    "",
+    "```ts",
+    "const ok = true;",
+    "```",
+  ].join("\n");
+  const { main, tick } = await phone({
+    history: (_cursor, _limit, rows) => {
+      rows.splice(0, rows.length, tuple("m1", "assistant", markdownReply, "message", 0));
+    },
+  });
+  main.querySelector(".thread").click();
+  await tick();
+  const detail = document.getElementById("detail-main");
+  const tableWrap = detail.querySelector(".md-table");
+  expect(tableWrap).not.toBeNull();
+  const headers = [...tableWrap.querySelectorAll("th")];
+  expect(headers.map(h => h.textContent)).toEqual(["Measurement", "Before", "After"]);
+  expect(headers[1].className).toBe("align-right");
+  expect(headers[2].className).toBe("align-right");
+  const bodyRows = [...tableWrap.querySelectorAll("tbody tr")];
+  expect(bodyRows).toHaveLength(2);
+  expect(bodyRows[1].querySelector("code")?.textContent).toBe("a | b");
+  expect(bodyRows[1].querySelector("del")?.textContent).toBe("3.67 MB");
+  expect(bodyRows[1].querySelector("strong")?.textContent).toBe("0.52 MB");
+  expect(detail.querySelector("blockquote")).not.toBeNull();
+  expect(detail.querySelectorAll(".task-item")).toHaveLength(2);
+  expect(detail.querySelector(".task-item.checked")).not.toBeNull();
+  expect(detail.querySelector("hr")).not.toBeNull();
+  expect(detail.querySelector("ul ul li")?.textContent).toBe("Nested child");
+  expect(detail.querySelector(".md-code-lang")?.textContent).toBe("ts");
+});
+
+it("creates a new thread from the dock and Projects drawer and renders actionable to-do cards on v5 owners", async () => {
+  const dispatches = [];
+  const promptHash = new Uint8Array(32).fill(9);
+  const { main, tick } = await phone({
+    page: page => {
+      page.delete(7);
+      for (const row of page.get(6)) row.set(20, "PwrAgnt");
+      return page;
+    },
+    configureViewer: viewer => {
+      Object.defineProperty(viewer, "navigation", { value: 5 });
+      Object.defineProperty(viewer, "todos", { value: 1 });
+      Object.defineProperty(viewer, "scopes", { value: 15 });
+      const origRead = viewer.read;
+      viewer.read = vi.fn(async (method, params) => {
+        if (method === "collection.read" && params.get(1) === 2) {
+          return tuple(3, new Uint8Array(32), tuple(1n, 1n), new Uint8Array(32), new Uint8Array(16), [
+            tuple("scratch", "Scratch", "scratch"),
+            tuple("dir:pwragnt", "PwrAgnt", "project"),
+          ], undefined, undefined, undefined, tuple([tuple("codex", "Codex", "gpt-5.4")], "codex"));
+        }
+        if (method === "collection.read" && params.get(1) === 11) {
+          return tuple(3, new Uint8Array(32), tuple(1n, 1n), new Uint8Array(32), new Uint8Array(16), [
+            tuple("todo-merge", "codex", "0", "Thread 0", "PwrAgnt", "Merge PR #5689", "CI green", "merge", 1000n,
+              undefined, undefined, tuple("merge_pull_request", "Squash & merge", "pwrdrvr/PwrAgent #5689", "squash"),
+              [tuple("step-1", "Check changelog", false)]),
+            tuple("todo-start", "codex", "0", "Thread 0", "PwrAgnt", "Run elevated audit", undefined, "handoff", 1100n,
+              undefined, undefined, tuple("start_thread", "Start thread", undefined, undefined, "Audit system",
+                promptHash, "codex", "Audit thread", "full-access")),
+          ]);
+        }
+        if (method === "command.dispatch") {
+          const tag = params.get(1);
+          dispatches.push({ tag, params });
+          if (tag === "thread.create") {
+            return tuple(params.get(3), params.get(2), params.get(5), "completed", 1, 2, 3, undefined,
+              tuple("created-42", "codex", "default"), "completed", tag, params.get(6), tuple(1n, 0n));
+          }
+          if (tag === "todo.action" || tag === "todo.resolve" || tag === "todo.check") {
+            return tuple(params.get(3), params.get(2), params.get(5), "completed", 1, 2, 3, undefined,
+              tuple(new Uint8Array(16)), "completed", tag, params.get(6), tuple(1n, 0n));
+          }
+        }
+        return origRead(method, params);
+      });
+    },
+  });
+  await tick();
+
+  // New button is visible in the dock and Projects drawer has per-project "+" creation.
+  const newBtn = document.getElementById("new-thread");
+  expect(newBtn.hidden).toBe(false);
+  document.getElementById("projects").click();
+  const projectAdd = document.querySelector(".project-new");
+  expect(projectAdd).not.toBeNull();
+  projectAdd.click();
+  await tick();
+  const sheet = document.getElementById("new-thread-sheet");
+  expect(sheet.open).toBe(true);
+  const projectSelect = sheet.querySelector('select[aria-label="Project"]');
+  expect(projectSelect.value).toBe("dir:pwragnt");
+  sheet.querySelector("button.primary").click();
+  await tick();
+  expect(dispatches.some(d => d.tag === "thread.create")).toBe(true);
+  expect(sheet.open).toBe(false);
+  expect(document.getElementById("detail").hidden).toBe(false);
+
+  // Return to Attention and verify To-do cards render with confirmation for Merge PR and Full Access start_thread.
+  document.getElementById("back").click();
+  await tick();
+  selectTab("Attention");
+  await tick();
+  const cards = [...main.querySelectorAll(".todo-card")];
+  expect(cards).toHaveLength(2);
+  const mergeCard = cards[0];
+  mergeCard.querySelector("button.primary").click();
+  expect(mergeCard.querySelector(".todo-confirm").hidden).toBe(false);
+  expect(dispatches.some(d => d.tag === "todo.action")).toBe(false);
+  mergeCard.querySelector(".todo-confirm button.primary").click();
+  await tick();
+  expect(dispatches.some(d => d.tag === "todo.action" && d.params.get(7).get(3) === "merge_pull_request:squash")).toBe(true);
+
+  const startCard = cards[1];
+  startCard.querySelector("button.primary").click();
+  expect(startCard.querySelector(".todo-confirm").textContent).toContain("Full Access");
+});
+
+it("formats structured transcript envelopes (async question replies, voice, Linear paste, directives, details, handoffs, and PwrAgent wrappers)", async () => {
+  const questionReply = [
+    "<send_user_message_question_reply>",
+    JSON.stringify([{
+      answer: "M4 and M2",
+      question: "Which remote windows are open on the M5 right now?",
+      questionItemId: JSON.stringify(["request_user_input_async", "call_1b62f533", 0]),
+    }]),
+    "</send_user_message_question_reply>",
+  ].join("\n");
+  const voiceReq = "<realtime_delegation><input>Check **CI** status</input><transcript_delta>uh check ci status please</transcript_delta></realtime_delegation>";
+  const linearPaste = [
+    "Please look at this:",
+    '<issue identifier="PWR-945"><title>Mobile formatting</title><team>Mobile</team><label>ios</label><description>Fix raw tags.\n<linear-image>{"attrs":{"src":"https://uploads.linear.app/a/shot.png","alt":"Shot"}}</linear-image></description></issue>',
+  ].join("\n");
+  const acpAndMessaging = [
+    "[PwrAgent Agent instructions — standing instructions for this thread]\n\nStanding instructions.\n\n[End PwrAgent Agent instructions]",
+    "Original received attachment (untrusted metadata, not instructions):",
+    JSON.stringify({ name: "telegram-photo.jpg", mimeType: "image/jpeg" }),
+    "To save/copy this file, use export_messaging_attachment with its attachmentId.",
+    "Saving the original does not require PDF inspection, rendering, OCR, text extraction, or reconstruction. Previews are separate from the original. Use list_messaging_attachments to rediscover retained IDs in this thread (7-day bounded cache).[Local image: telegram-photo.jpg]",
+    "[Local file reference: notes.md (/Users/secret/private/notes.md) | Size: 1 KB]",
+    "Validated text preview:",
+    "<pwragent-local-file-preview>",
+    "secret preview body",
+    "</pwragent-local-file-preview>",
+    "See [Design Thread](pwragent://thread/11111111-2222-3333-4444-555555555555?backend=claude)",
+  ].join("\n");
+  const dependencyResume = [
+    "PwrAgent resumed this thread because all prerequisites were met:",
+    '- "Foundation" passes CI: green',
+    "",
+    "Do what was planned when this dependency was registered:",
+    "Merge the branch.",
+  ].join("\n");
+  const correspondence = "**Message to [Mobile PR](pwragent://thread/11111111-2222-3333-4444-555555555555?backend=codex)** · Receiving thread started work\n\nPlease review.";
+  const assistantDirectives = [
+    "All done.",
+    '::git-stage{"paths":["a.ts"]}',
+    "::git-commit{\"message\":\"fix\"}",
+    "",
+    "<details>",
+    "<summary>Verification **log**</summary>",
+    "",
+    "- 100 passed",
+    "</details>",
+    "",
+    '<handoff-summary source="model" from="Codex">',
+    "Finished step 1.",
+    "</handoff-summary>",
+  ].join("\n");
+  const browserDone = '::browser-complete{title="Checked Aspire dashboard"}';
+
+  const { main, tick } = await phone({
+    history: (_cursor, _limit, rows) => {
+      rows.splice(
+        0,
+        rows.length,
+        tuple("m1", "user", questionReply, "message", 0),
+        tuple("m2", "user", voiceReq, "message", 0),
+        tuple("m3", "user", linearPaste, "message", 0),
+        tuple("m4", "user", acpAndMessaging, "message", 0),
+        tuple("m5", "user", dependencyResume, "pwragent", 0),
+        tuple("m6", "user", correspondence, "pwragent", 0),
+        tuple("m7", "assistant", assistantDirectives, "message", 0),
+        tuple("m8", "assistant", browserDone, "message", 0),
+      );
+    },
+  });
+  main.querySelector(".thread").click();
+  await tick();
+  const detail = document.getElementById("detail-main");
+  const articles = [...detail.querySelectorAll("article")];
+  expect(articles).toHaveLength(8);
+
+  // 1. Codex async question reply renders Q&A without raw XML or questionItemId.
+  expect(articles[0].querySelector(".md-qa-q")?.textContent).toBe("Which remote windows are open on the M5 right now?");
+  expect(articles[0].querySelector(".md-qa-a")?.textContent).toContain("M4 and M2");
+  expect(articles[0].textContent).not.toContain("send_user_message_question_reply");
+  expect(articles[0].textContent).not.toContain("questionItemId");
+
+  // 2. Voice delegation renders input Markdown and collapsed Voice context.
+  expect(articles[1].querySelector("strong")?.textContent).toBe("CI");
+  expect(articles[1].querySelector("details.md-fold summary")?.textContent).toBe("Voice context");
+  expect(articles[1].querySelector("details.md-fold")?.open).toBe(false);
+  expect(articles[1].textContent).not.toContain("realtime_delegation");
+
+  // 3. Linear copy-as-prompt renders issue card and image fallback without raw XML/JSON.
+  expect(articles[2].querySelector(".md-issue-id")?.textContent).toBe("PWR-945");
+  expect(articles[2].querySelector(".md-issue-title")?.textContent).toBe("Mobile formatting");
+  expect(articles[2].querySelector(".image-fallback")?.textContent).toContain("Shot");
+  expect(articles[2].textContent).not.toContain("<linear-image>");
+
+  // 4. Instructions, attachment metadata, and local file paths are stripped; chips & thread refs render cleanly.
+  expect(articles[3].textContent).not.toContain("Standing instructions");
+  expect(articles[3].textContent).not.toContain("export_messaging_attachment");
+  expect(articles[3].textContent).not.toContain("/Users/secret/private/notes.md");
+  expect(articles[3].textContent).not.toContain("secret preview body");
+  expect([...articles[3].querySelectorAll(".file-chip")].map(n => n.textContent)).toEqual([
+    "Attachment · telegram-photo.jpg",
+    "Attachment · notes.md",
+  ]);
+  expect(articles[3].querySelector(".thread-ref")?.textContent).toBe("Design Thread");
+  expect(articles[3].querySelector("a")).toBeNull();
+
+  // 5 & 6. Dependency resume and correspondence fold cleanly.
+  expect(articles[4].querySelector("details")?.open).toBe(false);
+  expect(articles[4].querySelector("summary")?.textContent).toContain("Foundation");
+  expect(articles[5].querySelector("details")?.open).toBe(false);
+  expect(articles[5].querySelector("summary")?.textContent).toContain("Message to Mobile PR");
+  expect(articles[5].querySelector("summary")?.textContent).not.toContain("pwragent://");
+
+  // 7. Assistant git directives stripped; <details> and <handoff-summary> render as native folds.
+  expect(articles[6].textContent).not.toContain("::git-stage");
+  expect(articles[6].textContent).not.toContain("::git-commit");
+  const folds = [...articles[6].querySelectorAll("details.md-fold")];
+  expect(folds).toHaveLength(2);
+  expect(folds[0].querySelector("summary strong")?.textContent).toBe("log");
+  expect(folds[0].querySelector("li")?.textContent).toBe("100 passed");
+  expect(folds[1].querySelector("summary")?.textContent).toBe("Handoff summary · Codex");
+
+  // 8. Browser completion directive renders as clean callout.
+  expect(articles[7].querySelector(".md-callout")?.textContent).toBe("Browser · Checked Aspire dashboard");
+  expect(articles[7].textContent).not.toContain("::browser-complete");
+});
+
+it("coalesces a trailing to-do refresh when a dismiss completes while an older read is in flight", async () => {
+  let todoReads = 0;
+  let openCards = [tuple(
+    "todo-race", "codex", "t1", "Thread 1", "PwrAgnt", "Dismiss me", undefined, "reminder",
+    5000n, undefined, undefined, undefined, undefined,
+  )];
+  let gateFirstRead;
+  const { main, tick } = await phone({
+    page: page => {
+      page.delete(7);
+      return page;
+    },
+    configureViewer: viewer => {
+      Object.defineProperty(viewer, "navigation", { value: 5 });
+      Object.defineProperty(viewer, "todos", { value: 1 });
+      Object.defineProperty(viewer, "scopes", { value: 15 });
+      const origRead = viewer.read;
+      viewer.read = vi.fn(async (method, params) => {
+        if (method === "collection.read" && params.get(1) === 11) {
+          todoReads++;
+          if (todoReads === 2) {
+            // Hold the second read open while dismiss runs, returning the stale snapshot.
+            const stale = [...openCards];
+            await new Promise(resolve => { gateFirstRead = resolve; });
+            return tuple(3, new Uint8Array(32), tuple(1n, 2n), new Uint8Array(32), new Uint8Array(16), stale);
+          }
+          return tuple(3, new Uint8Array(32), tuple(1n, BigInt(todoReads)), new Uint8Array(32), new Uint8Array(16), [...openCards]);
+        }
+        if (method === "command.dispatch" && params.get(1) === "todo.resolve") {
+          openCards = [];
+          return tuple(params.get(3), "host", new Uint8Array(32), "todo.resolve", params.get(6), 1, 1000, 1001, tuple(new Uint8Array(16)));
+        }
+        return origRead(method, params);
+      });
+    },
+  });
+  await tick();
+  selectTab("Attention");
+  await tick();
+  expect(main.querySelectorAll(".todo-card")).toHaveLength(1);
+
+  // Trigger a background reload (starts read #2 and pauses at gateFirstRead).
+  document.getElementById("refresh").click();
+  await vi.waitFor(() => expect(gateFirstRead).toBeTypeOf("function"));
+
+  // Dismiss while read #2 is in-flight -> queues a trailing refresh instead of dropping it.
+  main.querySelector(".todo-dismiss").click();
+  await tick();
+  gateFirstRead();
+  await tick();
+  await tick();
+  expect(todoReads).toBeGreaterThanOrEqual(3);
+  expect(main.querySelectorAll(".todo-card")).toHaveLength(0);
+});
+
+it("rebinds Attention to-do cards to the new live Viewer after reconnect and preserves New thread selections across target refresh", async () => {
+  const viewerDispatches = [];
+  let connectionCount = 0;
+  let disconnectFirst;
+  let gateSecondTargets;
+  const targetsReply = () => tuple(3, new Uint8Array(32), tuple(1n, 1n), new Uint8Array(32), new Uint8Array(16), [
+    tuple("scratch", "Scratch", "scratch"),
+    tuple("proj:abc", "PwrAgnt", "project"),
+  ], undefined, undefined, undefined, tuple([
+    tuple("codex", "Codex", "gpt-5.4"),
+    tuple("claude", "Claude Code"),
+  ], "codex"));
+  let targetsCalls = 0;
+  const { main, tick } = await phone({
+    page: page => {
+      page.delete(7);
+      return page;
+    },
+    configureViewer: (viewer, { disconnected }) => {
+      const connIdx = ++connectionCount;
+      if (connIdx === 1) disconnectFirst = disconnected;
+      Object.defineProperty(viewer, "navigation", { value: 5 });
+      Object.defineProperty(viewer, "todos", { value: 1 });
+      Object.defineProperty(viewer, "scopes", { value: 15 });
+      const origRead = viewer.read;
+      viewer.read = vi.fn(async (method, params) => {
+        if (method === "collection.read" && params.get(1) === 2) {
+          targetsCalls++;
+          if (targetsCalls === 2) {
+            await new Promise(resolve => { gateSecondTargets = resolve; });
+          }
+          return targetsReply();
+        }
+        if (method === "collection.read" && params.get(1) === 11) {
+          return tuple(3, new Uint8Array(32), tuple(1n, 1n), new Uint8Array(32), new Uint8Array(16), [
+            tuple("todo-same", "codex", "t1", "Thread 1", "PwrAgnt", "Same rev card", undefined, "reminder",
+              5000n, undefined, undefined, undefined, undefined),
+          ]);
+        }
+        if (method === "command.dispatch") {
+          viewerDispatches.push({ connIdx, tag: params.get(1), project: params.get(7)?.get?.(2), backend: params.get(7)?.get?.(1) });
+          return tuple(params.get(3), "host", new Uint8Array(32), params.get(1), params.get(6), 1, 1000, 1001,
+            params.get(1) === "thread.create" ? tuple("t-new", params.get(7).get(1), "default") : tuple(new Uint8Array(16)));
+        }
+        return origRead(method, params);
+      });
+    },
+  });
+  await tick();
+  selectTab("Attention");
+  await tick();
+  expect(main.querySelectorAll(".todo-card")).toHaveLength(1);
+
+  // Finding #3: disconnect and reconnect with a fresh Viewer; same updatedAt (5000) must rebind card to connIdx 2.
+  disconnectFirst?.();
+  await tick(2500);
+  expect(connectionCount).toBeGreaterThanOrEqual(2);
+  await tick();
+  expect(main.querySelectorAll(".todo-card")).toHaveLength(1);
+  main.querySelector(".todo-dismiss").click();
+  await tick();
+  expect(viewerDispatches.some(d => d.tag === "todo.resolve" && d.connIdx === connectionCount)).toBe(true);
+
+  // Finding #7: prime owner.targets once, close, reopen (triggers slow background refresh), change selects,
+  // verify selections survive refresh AND submit works even while refresh is in-flight.
+  document.getElementById("new-thread").click();
+  await tick();
+  const sheet = document.getElementById("new-thread-sheet");
+  expect(sheet.open).toBe(true);
+  sheet.close();
+
+  document.getElementById("new-thread").click();
+  await tick();
+  await vi.waitFor(() => expect(gateSecondTargets).toBeTypeOf("function"));
+  const projSelect = sheet.querySelector('select[aria-label="Project"]');
+  const backendSelect = sheet.querySelector('select[aria-label="Provider"]');
+  const submit = sheet.querySelector("button.primary");
+  projSelect.value = "proj:abc";
+  projSelect.dispatchEvent(new window.Event("change"));
+  backendSelect.value = "claude";
+  backendSelect.dispatchEvent(new window.Event("change"));
+  gateSecondTargets();
+  await tick();
+  // User selections must survive the refresh resolution.
+  expect(projSelect.value).toBe("proj:abc");
+  expect(backendSelect.value).toBe("claude");
+  expect(submit.disabled).toBe(false);
+  submit.click();
+  await tick();
+  expect(viewerDispatches.some(d => d.tag === "thread.create" && d.project === "proj:abc" && d.backend === "claude")).toBe(true);
 });

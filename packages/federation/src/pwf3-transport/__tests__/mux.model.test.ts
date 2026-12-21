@@ -144,3 +144,38 @@ it("keeps the oldest fitting request first after cancellations and new arrivals"
   mux.credit.change(5, 1, -1024);
   expect([mux.take()?.frame.streamId, mux.take()?.frame.streamId]).toEqual([1, 6]);
 });
+
+it("retires queued directory publications only when the publisher withdraws navigation", () => {
+  const mux = new Mux();
+  const frame = { lane: 1 as const, frameType: 8, streamId: 0, flags: 0, payload: fields(4n, 0n, 1n, [], []) };
+  mux.push(frame, 0, 1n);
+  mux.discardRevoked(1n, false);
+  expect(mux.take()?.frame.frameType).toBe(8);
+  mux.push(frame, 0, 1n);
+  mux.discardRevoked(1n, true);
+  expect(mux.take()).toBeUndefined();
+});
+
+it("keeps shared interruption credit when relay and ordinary traffic saturate the connection", () => {
+  const mux = new Mux();
+  const base = 0x40000000;
+  // Mix in ordinary traffic so the aggregate realtime limit alone cannot save us.
+  for (let i = 1; i <= 5; i++) mux.credit.change(5, i, 524288);
+  for (let i = 0; i < 24; i++) {
+    mux.push({ lane: 4, frameType: 4, streamId: base + i % 10, payload: Buffer.alloc(65536 - 16), flags: 0 }, i);
+    const next = mux.take();
+    if (next) mux.credit.change(4, next.frame.streamId, next.bytes.length);
+  }
+  // Spend the last ordinary bytes on a different lane if the mux permits it.
+  mux.push({ lane: 5, frameType: 1, streamId: 6, payload: Buffer.alloc(65536 - 16), flags: 0 }, 25);
+  const bulk = mux.take();
+  if (bulk) mux.credit.change(5, 6, bulk.bytes.length);
+  for (let i = 0; i < 10; i++) {
+    mux.discardRealtime(base + i);
+    mux.push({ lane: 4, frameType: 5, streamId: base + i, payload: Buffer.alloc(2), flags: 0 }, 26);
+    const close = mux.take();
+    expect(close?.frame.frameType).toBe(5);
+    mux.credit.change(4, base + i, close!.bytes.length);
+  }
+  expect(mux.credit.available).toBeGreaterThanOrEqual(0);
+});

@@ -1,0 +1,49 @@
+/* Settings → Troubleshooting → Telemetry export. */
+
+.settings-telemetry__notice {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.settings-telemetry__notice code {
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.settings-telemetry__url {
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.settings-telemetry__status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.settings-telemetry__status-text {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.settings-telemetry__status-text--error {
+  color: var(--danger-text);
+}
+
+/* The collector command spans several lines; keep its breaks. */
+.settings-telemetry__command .settings-copyvalue {
+  align-items: flex-start;
+}
+
+.settings-telemetry__command .settings-copyvalue__value {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

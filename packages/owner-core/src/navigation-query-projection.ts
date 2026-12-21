@@ -11,6 +11,7 @@ import type {
 import type {
   NavigationAttentionScope,
   NavigationCounts,
+  NavigationGitStateCounts,
   NavigationReactionFacet,
   NavigationStarMapFacetCounts,
   NavigationDirectorySummary,
@@ -79,6 +80,7 @@ import {
   passesNavigationReactionFilter,
 } from "@pwragent/shared/navigation-reaction-filter";
 import {
+  addNavigationThreadGitCounts,
   addNavigationThreadStateCounts,
   normalizeNavigationThreadFilter,
   passesNavigationThreadFilter,
@@ -1428,6 +1430,9 @@ function countsForThreads(
   let blocked = 0;
   let waiting = 0;
   const threadStates: Partial<Record<NavigationAttentionScope, number>> | undefined = options.threadStates ? {} : undefined;
+  const threadGitStates: NavigationGitStateCounts | undefined = options.threadStates
+    ? { uncommitted: 0, unpushed: 0, unknown: 0 }
+    : undefined;
   for (const thread of distinct.values()) {
     const hasApproval = options.index ? threadHasApprovalRequest(thread, options.index) : false;
     const hasInputRequest = options.index ? threadHasUserInputRequest(thread, options.index) : false;
@@ -1455,6 +1460,9 @@ function countsForThreads(
     }
     if (threadStates && !options.inSettled?.(thread)) {
       addNavigationThreadStateCounts(threadStates, thread, { now, needsInput, hasApproval, hasInputRequest, hasOpenQuestion });
+      if (threadGitStates) {
+        addNavigationThreadGitCounts(threadGitStates, thread.gitWorkingState);
+      }
     }
   }
   // Provider chips need to know whether every thread shares one provider.
@@ -1471,6 +1479,7 @@ function countsForThreads(
   return {
     ...compactThreadCounts({ total: distinct.size, active, activeRemote, pinned, unread, review, approval, input, question, failed, held, delivery, blocked, waiting }),
     ...(threadStates ? { threadStates } : {}),
+    ...(threadGitStates ? { threadGitStates } : {}),
     ...(backends ? { backends } : {}),
     ...(providers ? { providers } : {}),
   };

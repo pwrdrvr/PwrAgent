@@ -2,7 +2,7 @@ import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { pack, unpackPacket } from "../packages/federation/src/pwf3-transport/connect-channel";
 import { expect, it, vi } from "vitest";
 import { PWF3_MAGIC, WireErrorCode } from "../packages/shared/src/contracts/pwf3";
-import { inventory, openViewer, tuple } from "../packages/federation/relay/viewer";
+import { createThreadDispatch, inventory, openViewer, transcriptItems, tuple } from "../packages/federation/relay/viewer";
 import { ConnectBridge } from "../packages/federation/src/pwf3-transport/connect-bridge";
 import { ConnectReads } from "../apps/desktop/src/main/federation/connect-reads";
 import { phoneOptions } from "../packages/federation/src/pwf3-transport/connect-host";
@@ -54,7 +54,8 @@ async function handshake(grantReduced, navigation = 4) {
     new AbortController().signal, changed, disconnected, grantReduced);
   const init = decodeClientInit(await take());
   expect(init.features).toBe(0x120n);
-  expect(init.profiles.get(1)).toBe(4);
+  expect(init.profiles.get(1)).toBe(5);
+  expect(init.profiles.get(3)).toBe(1);
   expect(init.pq).toBeUndefined();
   const server = respond(host, init, { ...init, profiles: new Map([[1, navigation], [2, 1]]) });
   deliver(encodeServerAccept(server.reply));
@@ -308,6 +309,29 @@ it("allows the owner deadline response to arrive before the phone disconnects", 
   }
 });
 
+it("gives command.dispatch a 30s deadline and cancels the RPC without closing the session on timeout", async () => {
+  const { send, opening, take, closed } = await handshake(undefined, 5);
+  send(message(1, 11, 2, 15));
+  const viewer = await opening;
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const req = await createThreadDispatch(randomUUID(), randomUUID(), Date.now(), "codex", "scratch");
+    const result = viewer.read("command.dispatch", req).catch(error => error);
+    await take();
+    // Must stay open well past the 10s read deadline while a slow mutation runs.
+    vi.advanceTimersByTime(25000);
+    expect(closed).not.toHaveBeenCalled();
+    // At 35s (30s deadline + 5s wire grace), rejects with retryable ERR_DEADLINE_EXCEEDED without closing socket.
+    vi.advanceTimersByTime(10050);
+    const err = await result;
+    expect(err).toMatchObject({ code: WireErrorCode.ERR_DEADLINE_EXCEEDED, retryable: true });
+    expect(closed).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+    viewer.close();
+  }
+});
+
 it.each([2, 3, 4])("authenticates a phone with the owner's selected navigation v%i", async navigation => {
   const { send, opening, rx, tx, take } = await handshake(undefined, navigation);
   send(message(1, 11, 2, 3));
@@ -342,11 +366,11 @@ async function connect(grantReduced) {
   const response = message(2, 2, tuple([], undefined, undefined, snapshot));
   response.writeUInt32BE(1, 8);
   send(response);
-  await history;
+  const page = await history;
   expect(rx.receive(await take())).toEqual(message(3, 2, 1, "thread", target, snapshot));
   expect(rx.receive(await take())[7]).toBe(6);
   send(message(3, 3, 1, snapshot));
-  return { changed, closed, sent, send, tx, rx, take, close() { viewer.close(); tx.zeroize(); rx.zeroize(); } };
+  return { viewer, page, changed, closed, sent, send, tx, rx, take, close() { viewer.close(); tx.zeroize(); rx.zeroize(); } };
 }
 
 function update(index, size = 1) {
@@ -359,7 +383,7 @@ function update(index, size = 1) {
 
 it.each([
   ["a premature subscription ACK", frame(3, 3, 1)],
-  ["a grant exceeding the signed selection", message(1, 11, 2, 15)],
+  ["a grant exceeding the signed selection", message(1, 11, 2, 31)],
 ])("rejects %s without subscribing", async (_, first) => {
   const peer = await handshake();
   try {
@@ -669,4 +693,40 @@ it.each([2, 4, 8])("bounds forwarded work with %i owners across withdrawal and l
   expect(phone.writes).toHaveLength(retired);
   expect(phone.writes.at(-1).offers).toEqual([]);
   life.abort();
+});
+
+it("ignores a duplicate transcript batch and retires a gapped feed before late frames", async () => {
+  const peer = await connect();
+  try {
+    for (const index of [0, 0, 2, 1]) peer.send(update(index));
+    peer.send(frame(1, 3, 1));
+    let type;
+    do { type = peer.rx.receive(await peer.take())[7]; } while (type !== 4);
+    expect(peer.changed).toHaveBeenCalledTimes(2);
+    expect(peer.changed).toHaveBeenLastCalledWith(true);
+  } finally { peer.close(); }
+});
+
+it("joins UTF-8 offsets within a turn and never across turns", () => {
+  const part = (text, offset) => tuple("i", "assistant", text, "message", offset);
+  const rows = transcriptItems([tuple("a", [part("λ", 0), part("😀", 2)]), tuple("b", [part("!", 0)])]);
+  expect(rows.map(row => row.get(3))).toEqual(["λ😀", "!"]);
+});
+
+it("applies contiguous native message bytes once and invalidates a bad offset", async () => {
+  const peer = await connect();
+  try {
+    const apply = vi.fn(() => true);
+    peer.viewer.followText(peer.page, apply);
+    for (const [seq, offset, text] of [[0, 0, "λ"], [0, 0, "λ"], [1, 2, "😀"], [2, 3, "late"], [3, 7, "again"], [4, 12, "more"]]) {
+      const part = tuple("item", "assistant", text, "message", offset);
+      peer.send(message(3, 1, 1, seq, seq + 1, [tuple("turn", [part])], undefined, 1));
+    }
+    peer.send(frame(1, 3, 1));
+    const sent = peer.rx.receive(await peer.take());
+    expect(sent).toEqual(message(3, 4, 1));
+    expect(peer.rx.receive(await peer.take())[7]).toBe(4);
+    expect(apply.mock.calls).toEqual([["item", "λ", true], ["item", "😀", false]]);
+    expect(peer.changed).toHaveBeenCalledOnce();
+  } finally { peer.close(); }
 });

@@ -118,9 +118,9 @@ function assertNoGlobSyntax(value: string, name: string): string {
 
 /**
  * The paths agent commands must not read. Every PwrAgent profile lives under
- * `<root>/profiles`; the root itself also holds worktrees, so it stays
- * readable. With a Codex home, its credential and private entries are denied
- * as well. The rest of the Codex home stays readable, because the model reads
+ * `<root>/profiles`; the root itself also holds worktrees and Outpost scratch
+ * projects (`<root>/projects/<profile>`), so it stays readable. With a Codex
+ * home, its credential and private entries are denied as well. The rest of the Codex home stays readable, because the model reads
  * skills, plugin skills, memories and generated images there by path, and
  * every command sources its shell snapshot and runs `apply_patch` from it.
  * Codex 0.159.2 and 0.164.0 kept all of those working with these entries

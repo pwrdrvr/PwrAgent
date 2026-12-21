@@ -13,6 +13,7 @@ export interface AssignedAgentRegistry {
 
 export interface AgentLifecycle {
   caller?: TaskThread;
+  onQueued?: () => void;
   wait(signal: AbortSignal): Promise<void>;
   active(ref: TaskThread): Promise<boolean>;
   busy(ref: TaskThread): boolean;
@@ -58,6 +59,7 @@ export class AssignedAgentService {
     try {
       if (ticket !== undefined) {
         if (previous) {
+          host.onQueued?.();
           let abort!: () => void;
           const cancelled = new Promise<never>((_, reject) => { abort = () => reject(signal.reason); });
           signal.addEventListener("abort", abort, { once: true });
@@ -68,7 +70,10 @@ export class AssignedAgentService {
           }
         }
         signal.throwIfAborted();
-        while (!this.registry.first(initial.id, ticket)) await host.wait(signal);
+        while (!this.registry.first(initial.id, ticket)) {
+          host.onQueued?.();
+          await host.wait(signal);
+        }
       }
       const agent = current();
       await host.prepare(agent);
@@ -76,7 +81,10 @@ export class AssignedAgentService {
       let thread = agent.activeSingletonThreadRef;
       for (;;) {
         if (thread) {
-          while (host.busy(thread)) await host.wait(signal);
+          while (host.busy(thread)) {
+            host.onQueued?.();
+            await host.wait(signal);
+          }
           if (!await host.active(thread)) thread = undefined;
         }
         if (!thread) {

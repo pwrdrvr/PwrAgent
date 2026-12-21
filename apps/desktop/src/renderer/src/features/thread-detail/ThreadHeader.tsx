@@ -109,6 +109,14 @@ type ThreadHeaderProps = {
    * shortcut can start it.
    */
   titleRename?: ThreadTitleRenameControls;
+  /**
+   * Action shown in the All Machines window to jump straight into a remote
+   * thread's dedicated per-peer viewer window (SPEC §1.9).
+   */
+  openInOwnerWindow?: {
+    label: string;
+    onOpen: () => void;
+  };
 };
 
 export type ThreadTitleRenameControls = {
@@ -275,6 +283,15 @@ export function ThreadHeader(props: ThreadHeaderProps) {
           </div>
         </div>
         <div className="thread-header__chrome">
+          {props.openInOwnerWindow ? (
+            <button
+              type="button"
+              className="thread-header__open-owner-btn"
+              onClick={props.openInOwnerWindow.onOpen}
+            >
+              Open in {props.openInOwnerWindow.label} window ↗
+            </button>
+          ) : null}
           {props.rewind ? (
             <button
               aria-disabled={props.rewind.disabledReason ? true : undefined}

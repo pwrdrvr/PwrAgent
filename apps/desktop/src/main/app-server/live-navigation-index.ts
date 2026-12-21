@@ -4,6 +4,7 @@ import { normalizeRenamedTitleSource } from "@pwragent/shared/contracts/normaliz
 import type { AppServerBackendKind, AppServerBackendScope, AppServerThreadSummary, CodexNativeSubAgentSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import { buildThreadIdentityKey, parseThreadIdentityKey, type NavigationDirectoryGitRevisions, type NavigationDirectorySummary, type NavigationThreadSummary, type NavigationIdentity } from "@pwragent/shared/contracts/navigation";
 import { NAVIGATION_DIRECTORY_SCOPE_MAX_KEYS, NAVIGATION_LIVE_INDEX_RECONCILED_METHOD, NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD, navigationInvalidationMayChangeMembership, navigationQueryEventRequiresRefresh, readReconciledDirectoryGit } from "@pwragent/shared/navigation-query-events";
+import type { NavigationReconciliationEvidence } from "@pwragent/shared/navigation-reconciliation-diagnostics";
 import { isThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
 import { compactNavigationProviderRow } from "@pwragent/shared/navigation-state";
 import { createNavigationQuerySnapshot, replaceNavigationQueryMember, replaceNavigationQueryRows, navigationDirectoryGitRevisions, navigationQuerySnapshotAuxiliaryBytes, navigationQuerySnapshotSharedThreads, navigationSettledThreadKeys, setNavigationQuerySnapshotTrayBudget,
@@ -24,6 +25,8 @@ type ReconciledDirectoryGit = {
   directoryGitChanges: { key: string; revisions: NavigationDirectoryGitRevisions }[];
   directoryGitBackend: AppServerBackendScope;
 };
+type ReconciliationEvidence = Omit<NavigationReconciliationEvidence, "provider" | "localOnly">;
+type DirectoryReconciliation = Pick<ReconciliationEvidence, "reason" | "proof" | "proofKeys"> & { directoryGit?: ReconciledDirectoryGit };
 export type NavigationViewerProjection = {
   source: object;
   /** Local rows and directory positions precede all mounted peers. */
@@ -102,30 +105,35 @@ type Source = {
     userInputRequestThreadKeys: ReadonlySet<string>;
   };
   openQuestionKeys?(): ReadonlySet<string>;
-  notify(row?: NavigationIdentity, options?: { localOnly?: boolean; directoryGit?: ReconciledDirectoryGit }): void;
+  notify(row?: NavigationIdentity, options?: { localOnly?: boolean; directoryGit?: ReconciledDirectoryGit; reconciliation?: ReconciliationEvidence }): void;
   retentionChanged?(bytes: number): void;
   failed(error: unknown): void;
 };
 
 /** Certify coalesced writes only when every other directory input stayed equal. */
 function reconcileDirectories(before: readonly NavigationDirectorySummary[], after: readonly NavigationDirectorySummary[],
-  backend: AppServerBackendScope): boolean | ReconciledDirectoryGit {
-  if (before.length !== after.length) return true;
+  backend: AppServerBackendScope): DirectoryReconciliation | undefined {
+  if (before.length !== after.length) return { reason: "directory-delta", proof: "none", proofKeys: 0 };
   const changes: ReconciledDirectoryGit["directoryGitChanges"] = [];
   for (let i = 0; i < before.length; i++) {
     const previous = before[i]!;
     const next = after[i]!;
     if (previous === next || JSON.stringify(previous) === JSON.stringify(next)) continue;
-    if (changes.length === NAVIGATION_DIRECTORY_SCOPE_MAX_KEYS) return true;
     const { gitStatus: previousStatus, ...previousDirectory } = previous;
     const { gitStatus, ...directory } = next;
-    if (isDeepStrictEqual(previousStatus, gitStatus) || !isDeepStrictEqual(previousDirectory, directory)) return true;
+    if (isDeepStrictEqual(previousStatus, gitStatus) || !isDeepStrictEqual(previousDirectory, directory)) {
+      return { reason: "directory-delta", proof: "none", proofKeys: changes.length };
+    }
     const revisions = navigationDirectoryGitRevisions(gitStatus);
-    if (!revisions) return true;
+    if (!revisions) return { reason: "git-delta", proof: "unusable", proofKeys: changes.length + 1 };
+    if (changes.length === NAVIGATION_DIRECTORY_SCOPE_MAX_KEYS) return { reason: "git-delta", proof: "overflow", proofKeys: changes.length + 1 };
     changes.push({ key: directory.key, revisions });
   }
-  if (!changes.length) return false;
-  return readReconciledDirectoryGit(changes) ? { directoryGitChanges: changes, directoryGitBackend: backend } : true;
+  if (!changes.length) return undefined;
+  const directoryGit = readReconciledDirectoryGit(changes) ? { directoryGitChanges: changes, directoryGitBackend: backend } : undefined;
+  // Keys originate in the index's unique directory inventory. A rejected set
+  // of valid revision pairs did not fit the directory scope's key/byte bounds.
+  return { reason: "git-delta", proof: directoryGit ? "directory-git" : "overflow", proofKeys: changes.length, directoryGit };
 }
 
 function setsEqual(left: ReadonlySet<string> | undefined, right: ReadonlySet<string> | undefined): boolean {
@@ -136,6 +144,14 @@ function setsEqual(left: ReadonlySet<string> | undefined, right: ReadonlySet<str
     if (!right.has(value)) return false;
   }
   return true;
+}
+
+function requestKeysEqual(left: NavigationQueryIndex, right: NavigationQueryIndex): boolean {
+  // Snapshot membership sets are proxies. Compare their entries explicitly.
+  return setsEqual(left.inputRequestThreadKeys, right.inputRequestThreadKeys)
+    && setsEqual(left.openQuestionThreadKeys, right.openQuestionThreadKeys)
+    && setsEqual(left.approvalRequestThreadKeys, right.approvalRequestThreadKeys)
+    && setsEqual(left.userInputRequestThreadKeys, right.userInputRequestThreadKeys);
 }
 
 function jsonBytes(value: unknown): number {
@@ -599,7 +615,8 @@ export class LiveNavigationIndex {
     if (!state || state.epoch !== epoch || state.version !== version) {
       const externalChange = state && state.version.split(":", 1)[0] !== version.split(":", 1)[0];
       const previous = state;
-      const serveStale = allowStale && Boolean(state?.apply && ((state.epoch !== epoch && epoch === this.viewerGapEpoch) || externalChange));
+      const gap = state !== undefined && state.epoch !== epoch && epoch === this.viewerGapEpoch;
+      const serveStale = allowStale && Boolean(state?.apply && (gap || externalChange));
       state = { epoch, version, serveStale, apply: state?.apply, observation: state?.observation, page: state?.page };
       this.viewers.clear();
       this.viewers.set(viewer.source, state);
@@ -622,8 +639,18 @@ export class LiveNavigationIndex {
             this.viewerBytes = index === currentOwner ? 0 : this.charge(index, undefined, undefined, this.viewerSharedRows(currentOwner, index, viewer.appendsPins));
             this.reportRetention();
           }
+          // An equivalent owner reconciliation can advance the observation
+          // during pin recovery. Keep the fresh baseline for reads, but only
+          // announce a change to what those reads can display.
+          const evaluatedAt = index.evaluatedAt ?? 0;
+          const equivalent = former && former.owner !== currentOwner && former.index.coverage?.state === "complete"
+            && index.coverage?.state === "complete" && evaluatedAt >= (former.index.evaluatedAt ?? 0)
+            && !this.hasExpiredSnoozeIn(former.index, evaluatedAt)
+            && requestKeysEqual(former.index, index)
+            && isDeepStrictEqual({ ...former.index, observedAt: index.observedAt, evaluatedAt: index.evaluatedAt }, index);
           // Viewer-mounted remote pins only affect this host's local sidebar projection.
-          this.source.notify(undefined, { localOnly: true });
+          if (!equivalent) this.source.notify(undefined, { localOnly: true,
+            reconciliation: { producer: "viewer-pins", reason: "pin-recovery", gap, proof: "none", proofKeys: 0 } });
         }
         if (former && former.index !== this.snapshot) setNavigationQuerySnapshotTrayBudget(former.index, 0);
       }).catch((error: unknown) => {
@@ -949,22 +976,25 @@ export class LiveNavigationIndex {
       else {
         const rowsEqual = <T>(left: readonly T[], right: readonly T[]): boolean =>
           left.length === right.length && left.every((item, pos) => item === right[pos] || JSON.stringify(item) === JSON.stringify(right[pos]));
-        const stateChanged = index !== undefined && (
-          !isDeepStrictEqual(prior.coverage, index.coverage)
-          || !isDeepStrictEqual(prior.directoryCaseAliases, index.directoryCaseAliases)
+        const coverageChanged = index !== undefined && !isDeepStrictEqual(prior.coverage, index.coverage);
+        const stateChanged = !coverageChanged && index !== undefined && (
+          !isDeepStrictEqual(prior.directoryCaseAliases, index.directoryCaseAliases)
           || !isDeepStrictEqual(prior.worktreeProjectAliases, index.worktreeProjectAliases)
           || !isDeepStrictEqual(prior.worktreeRepositorySources, index.worktreeRepositorySources)
           || (index.evaluatedAt !== undefined && this.hasExpiredSnoozeIn(prior, index.evaluatedAt))
-          || !setsEqual(prior.inputRequestThreadKeys, index.inputRequestThreadKeys)
-          || !setsEqual(prior.openQuestionThreadKeys, index.openQuestionThreadKeys)
-          || !setsEqual(prior.approvalRequestThreadKeys, index.approvalRequestThreadKeys)
-          || !setsEqual(prior.userInputRequestThreadKeys, index.userInputRequestThreadKeys)
-          || !rowsEqual(prior.threads, index.threads)
+          || !requestKeysEqual(prior, index)
         );
-        const change = stateChanged || (index && reconcileDirectories(prior.directories, index.directories, this.source.backend));
-        if (change) this.source.notify(undefined, { localOnly: !staleServedToFederation && !unannouncedGap,
-          ...(typeof change === "object" && prior.coverage?.state === "complete" && index?.coverage?.state === "complete"
-            ? { directoryGit: change } : {}) });
+        const reason = coverageChanged ? "coverage" : stateChanged ? "owner-state"
+          : index && !rowsEqual(prior.threads, index.threads) ? "row-delta" : undefined;
+        const directories = !reason && index ? reconcileDirectories(prior.directories, index.directories, this.source.backend) : undefined;
+        if (reason || directories) {
+          const directoryGit = prior.coverage?.state === "complete" && index?.coverage?.state === "complete" ? directories?.directoryGit : undefined;
+          this.source.notify(undefined, { localOnly: !staleServedToFederation && !unannouncedGap,
+            ...(directoryGit ? { directoryGit } : {}),
+            reconciliation: { producer: "owner-reconcile", reason: reason ?? directories!.reason, gap: gaps.length > 0 || unannouncedGap,
+              proof: directories?.directoryGit && !directoryGit ? "unusable" : directories?.proof ?? "none",
+              proofKeys: directories?.proofKeys ?? 0 } });
+        }
       }
     }
     this.directoryReconciliation = false;

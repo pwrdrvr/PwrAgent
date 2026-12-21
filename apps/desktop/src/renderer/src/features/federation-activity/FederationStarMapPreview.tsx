@@ -1,6 +1,6 @@
 import type { FederationActivitySeries } from "@pwragent/shared/contracts/federation";
 import type { CSSProperties, FocusEvent, MouseEvent } from "react";
-import { CelestialIcon } from "../../icons";
+import { AllMachinesIcon, CelestialIcon } from "../../icons";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import { InstanceGlyph } from "../federation/InstanceGlyph";
 import { federationChipName, federationChipTooltip, type FederationInstanceChipModel } from "./FederationInstanceChips";
@@ -61,13 +61,19 @@ export function FederationStarMapPreview(props: {
   serving?: boolean;
   /** Per-peer physical series, for each body's minute of traffic. */
   peerSeries?: Array<{ peerId: string; series: FederationActivitySeries }>;
+  /** Local machine short label for the machine chip strip. */
+  localLabel?: string;
   onOpen: () => void;
+  onOpenAllMachines?: () => void;
   onOpenInstance: (instanceId: string) => void;
 }) {
   const tooltip = useViewportTooltip({ className: "viewport-tooltip" });
   const online = props.chips.filter((chip) => chip.online);
   const serving = props.serving ?? true;
   const offline = props.chips.length - online.length;
+  const totalMachines = props.chips.length + 1;
+  const onlineMachines = (serving ? online.length : 0) + 1;
+  const canOpenAllMachines = Boolean(props.onOpenAllMachines && serving && online.length > 0);
   const bodies = online.length > MAX_BODIES ? online.slice(0, MAX_BODIES - 1) : online;
   const hidden = online.slice(bodies.length);
   const count = bodies.length + (hidden.length ? 1 : 0);
@@ -81,61 +87,106 @@ export function FederationStarMapPreview(props: {
     onMouseLeave: tooltip.hide,
     onBlur: tooltip.hide,
   });
+  const hasFooter = props.chips.length > 0 || Boolean(props.onOpenAllMachines);
   // The tooltip renders beside the group, not in it: a portal's events
   // bubble through the React tree, and the group opens the map on a click.
   return <>
-    <div role="group" aria-label="Star Map" className="federation-sky"
-      onClick={(event) => {
-        // Empty sky opens the map for a pointer. The keyboard has the button.
-        if (!(event.target as Element).closest("button")) props.onOpen();
-      }}>
-      <svg aria-hidden="true" className="federation-sky__links">
-        {places.map((place, index) => <line key={index}
-          className={direct(index) ? "federation-sky__link federation-sky__link--direct" : "federation-sky__link"} x1="50%" y1={ORBIT_TOP} x2={`${place.x}%`} y2={place.y} />)}
-      </svg>
-      <span aria-hidden="true" className="federation-sky__orbit federation-sky__orbit--inner" />
-      <span aria-hidden="true" className="federation-sky__orbit federation-sky__orbit--outer" />
-      <span aria-hidden="true" className="federation-sky__sun" />
-      {bodies.map((chip, index) => {
-        const minute = props.peerSeries?.find((peer) => peer.peerId === chip.instanceId)?.series.windows["1m"];
-        // Relay is how everything a client sees arrives, so it says nothing.
-        const tag = chip.connection && chip.transport ? chip.transport : undefined;
-        return <button type="button" key={chip.instanceId}
-          className={`federation-sky__body federation-sky__body--${places[index].side}`}
-          style={placeStyle(index)}
-          aria-label={`Open ${federationChipName(chip, tag ? federationTransportShortTag(tag) : "")} on the Star Map`}
-          {...describe(federationChipTooltip(chip, minute, "Click to open on the Star Map"))}
-          onClick={() => { tooltip.hide(); props.onOpenInstance(chip.instanceId); }}>
-          <span aria-hidden="true" className="federation-sky__planet">
-            {chip.icon ? <CelestialIcon icon={chip.icon} size={10} /> : <InstanceGlyph instanceId={chip.instanceId} size={10} />}
+    <div className="federation-sky-card">
+      <div role="group" aria-label="Star Map" className="federation-sky"
+        onClick={(event) => {
+          // Empty sky opens the map for a pointer. The keyboard has the button.
+          if (!(event.target as Element).closest("button")) props.onOpen();
+        }}>
+        <svg aria-hidden="true" className="federation-sky__links">
+          {places.map((place, index) => <line key={index}
+            className={direct(index) ? "federation-sky__link federation-sky__link--direct" : "federation-sky__link"} x1="50%" y1={ORBIT_TOP} x2={`${place.x}%`} y2={place.y} />)}
+        </svg>
+        <span aria-hidden="true" className="federation-sky__orbit federation-sky__orbit--inner" />
+        <span aria-hidden="true" className="federation-sky__orbit federation-sky__orbit--outer" />
+        <span aria-hidden="true" className="federation-sky__sun" />
+        {bodies.map((chip, index) => {
+          const minute = props.peerSeries?.find((peer) => peer.peerId === chip.instanceId)?.series.windows["1m"];
+          // Relay is how everything a client sees arrives, so it says nothing.
+          const tag = chip.connection && chip.transport ? chip.transport : undefined;
+          return <button type="button" key={chip.instanceId}
+            className={`federation-sky__body federation-sky__body--${places[index].side}`}
+            style={placeStyle(index)}
+            aria-label={`Open ${federationChipName(chip, tag ? federationTransportShortTag(tag) : "")} on the Star Map`}
+            {...describe(federationChipTooltip(chip, minute, "Click to open on the Star Map"))}
+            onClick={() => { tooltip.hide(); props.onOpenInstance(chip.instanceId); }}>
+            <span aria-hidden="true" className="federation-sky__planet">
+              {chip.icon ? <CelestialIcon icon={chip.icon} size={10} /> : <InstanceGlyph instanceId={chip.instanceId} size={10} />}
+            </span>
+            <span className="federation-sky__name">
+              <span className="federation-sky__host">{chip.host}</span>{" "}
+              {chip.profileName ? <><span className="federation-sky__profile">{chip.profileName}</span>{" "}</> : null}
+            </span>
+          </button>;
+        })}
+        {hidden.length ? <button type="button"
+          className={`federation-sky__body federation-sky__body--more federation-sky__body--${places[bodies.length].side}`}
+          style={placeStyle(bodies.length)}
+          aria-label={`${hidden.length} more instances; open the Star Map`}
+          {...describe(hidden.map((chip) => chip.label).join("\n"))}
+          onClick={() => { tooltip.hide(); props.onOpen(); }}>
+          <span aria-hidden="true" className="federation-sky__planet" />
+          <span className="federation-sky__name">+{hidden.length} more</span>
+        </button> : null}
+        {online.length ? null : <span className="federation-sky__alone">
+          {!serving ? "Not connected" : props.chips.length ? "No other instances online" : "No other instances yet"}</span>}
+        <span className="federation-sky__caption">
+          <span className="federation-sky__label">
+            <strong>{totalMachines} {totalMachines === 1 ? "machine" : "machines"}</strong>
+            {` · ${onlineMachines} online`}
+            {offline ? ` · ${offline} ${serving ? "offline" : "known"}` : null}
           </span>
-          <span className="federation-sky__name">
-            <span className="federation-sky__host">{chip.host}</span>{" "}
-            {chip.profileName ? <><span className="federation-sky__profile">{chip.profileName}</span>{" "}</> : null}
-          </span>
-        </button>;
-      })}
-      {hidden.length ? <button type="button"
-        className={`federation-sky__body federation-sky__body--more federation-sky__body--${places[bodies.length].side}`}
-        style={placeStyle(bodies.length)}
-        aria-label={`${hidden.length} more instances; open the Star Map`}
-        {...describe(hidden.map((chip) => chip.label).join("\n"))}
-        onClick={() => { tooltip.hide(); props.onOpen(); }}>
-        <span aria-hidden="true" className="federation-sky__planet" />
-        <span className="federation-sky__name">+{hidden.length} more</span>
-      </button> : null}
-      {online.length ? null : <span className="federation-sky__alone">
-        {!serving ? "Not connected" : props.chips.length ? "No other instances online" : "No other instances yet"}</span>}
-      <span className="federation-sky__caption">
-        <span className="federation-sky__label"><strong>Star Map</strong>
-          {online.length ? ` · ${online.length} online` : null}
-          {offline ? ` · ${offline} ${serving ? "offline" : "known"}` : null}</span>
-        {/* Not "Open Star Map": that is the header trigger's name, and a
-            spoken or substring match on it must not land here instead. */}
-        <button type="button" className="federation-sky__cta" onClick={props.onOpen}>
-          Open the Star Map <span aria-hidden="true">↗</span>
-        </button>
-      </span>
+          {/* Not "Open Star Map": that is the header trigger's name, and a
+              spoken or substring match on it must not land here instead. */}
+          <button type="button" className="federation-sky__cta" onClick={props.onOpen}>
+            Open the Star Map <span aria-hidden="true">↗</span>
+          </button>
+        </span>
+      </div>
+      {hasFooter ? (
+        <div className="federation-sky__footer">
+          {props.chips.length > 0 ? (
+            <div className="federation-sky__chips" role="group" aria-label="Machines">
+              {props.localLabel ? (
+                <span className="federation-sky__chip is-online">
+                  {props.localLabel}
+                </span>
+              ) : null}
+              {props.chips.slice(0, 6).map((chip) => (
+                <span
+                  key={chip.instanceId}
+                  className={`federation-sky__chip${chip.online && serving ? " is-online" : " is-offline"}`}
+                  title={chip.label}
+                >
+                  <span aria-hidden="true" className="federation-sky__chip-icon">
+                    {chip.icon ? <CelestialIcon icon={chip.icon} size={10} /> : <InstanceGlyph instanceId={chip.instanceId} size={10} />}
+                  </span>
+                  {chip.host}
+                </span>
+              ))}
+              {props.chips.length > 6 ? (
+                <span className="federation-sky__chip is-offline">+{props.chips.length - 6}</span>
+              ) : null}
+            </div>
+          ) : null}
+          {props.onOpenAllMachines ? (
+            <button
+              type="button"
+              className="federation-sky__cta federation-sky__cta--primary"
+              disabled={!canOpenAllMachines}
+              title={canOpenAllMachines ? "Open consolidated All Machines window (⇧⌘M)" : "No machines connected"}
+              onClick={props.onOpenAllMachines}
+            >
+              <AllMachinesIcon size={12} />
+              <span>Open All Machines</span>
+            </button>
+          ) : null}
+        </div>
+      ) : null}
     </div>
     {tooltip.tooltipNode}
   </>;

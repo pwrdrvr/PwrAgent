@@ -1,5 +1,5 @@
 import fc from "fast-check";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import {
   expandNavigationRemoteOwner,
   navigationQueryPageBudgetBytes,
@@ -171,10 +171,12 @@ it("admits a 252 KiB remote detail and queue through FederationRuntime + Navigat
   const runtime = Object.create(DesktopFederationRuntime.prototype) as DesktopFederationRuntime;
   Object.assign(runtime, {
     assertRemoteNavigationQueryProtocol: () => undefined,
-    remoteBackend: () => ({
-      getNavigationSelectedDetail: async () => ownerDetailReply,
-      getNavigationQueueProjection: async () => ownerQueueReply,
+    rpcFor: () => ({
+      request: async ({ method }: { method: string }) =>
+        method === "backend.getNavigationQueueProjection" ? ownerQueueReply : ownerDetailReply,
     }),
+    remoteNavigationOwner: () => ({ instanceId: target.instanceId, instanceLabel: "Harold-MBP-M5-Max",
+      capabilities: [...FEDERATION_CAPABILITIES], peerStatus: "connected" }),
     connectedPeerTargets: () => [{ target, label: "Harold-MBP-M5-Max" }],
     visiblePeers: () => [{ id: target.instanceId, status: "connected" }],
     viewerCapabilitiesFor: () => [...FEDERATION_CAPABILITIES],
@@ -221,7 +223,7 @@ it("admits a 252 KiB remote detail and queue through FederationRuntime + Navigat
 
   // An owner cannot hide oversized bytes inside fields the viewer overwrites.
   ownerDetailReply = {
-    ...detailBase,
+    ...detailBase, codecBytes: 1,
     thread: {
       ...detailBase.thread!,
       federation: {
@@ -247,6 +249,7 @@ it("admits a 252 KiB remote detail and queue through FederationRuntime + Navigat
   ownerQueueReply = { ...queueBase, entries: [{ ...queueBase.entries[0]!, displayText: "q".repeat(queuePad) }] };
   expect(Buffer.byteLength(JSON.stringify(ownerQueueReply), "utf8")).toBe(NAVIGATION_QUERY_MAX_RESULT_BYTES);
 
+  const passes = vi.spyOn(JSON, "stringify");
   const admittedQueue = await pool.readExact({
     kind: "queue",
     consumerId: "queue:1",
@@ -259,6 +262,9 @@ it("admits a 252 KiB remote detail and queue through FederationRuntime + Navigat
       ref: { ...ownerRef, ownerInstanceId: target.instanceId },
     }, options),
   });
+  const serializations = passes.mock.calls.filter(([value]) => value?.revision === "rev-queue");
+  passes.mockRestore();
+  expect(serializations).toHaveLength(1);
   expect(admittedQueue.ref.ownerInstanceId).toBe(target.instanceId);
   expect(Buffer.byteLength(JSON.stringify(admittedQueue), "utf8")).toBeGreaterThan(NAVIGATION_QUERY_MAX_RESULT_BYTES);
 
@@ -269,7 +275,18 @@ it("admits a 252 KiB remote detail and queue through FederationRuntime + Navigat
   await expect(runtime.remoteNavigationQueueProjection(target, {
     protocol: 2,
     ref: { ...ownerRef, ownerInstanceId: target.instanceId },
-  })).rejects.toMatchObject({ code: "navigation_item_too_large" });
+  })).rejects.toMatchObject({
+    code: "navigation_item_too_large", message: expect.stringContaining("Navigation page exceeds its result budget."),
+  });
+
+  // A peer cannot claim a smaller native admission for a legacy JSON reply.
+  ownerQueueReply = { ...queueBase, codecBytes: 1,
+    entries: [{ ...queueBase.entries[0]!, displayText: "q".repeat(queuePad) }] };
+  await expect(runtime.remoteNavigationQueueProjection(target, { protocol: 2, ref: ownerRef }))
+    .rejects.toMatchObject({ code: "navigation_item_too_large" });
+  ownerQueueReply = { ...queueBase, codecBytes: 1 };
+  expect(await runtime.remoteNavigationQueueProjection(target, { protocol: 2, ref: ownerRef }))
+    .not.toHaveProperty("codecBytes");
 
   pool.release("selected-detail:1");
   pool.release("queue:1");

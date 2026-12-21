@@ -151,6 +151,7 @@ const federationMock = vi.hoisted(() => {
       parentThreadBackend: request.parentThreadBackend ?? undefined,
       parentThreadInstanceId: request.parentThreadInstanceId ?? undefined,
     })),
+    protocolEngine() { return this; },
     renameThread: vi.fn(async (request: RenameThreadRequest) => ({
       backend: request.backend,
       threadId: request.threadId,
@@ -229,8 +230,8 @@ const federationMock = vi.hoisted(() => {
       remoteNavigationQueryPage: vi.fn(),
       // The owner's page as it arrived. Tests supply it through
       // `remoteNavigationQueryPage`, which the service no longer calls.
-      remoteNavigationOwnerQueryPage: vi.fn((...args: unknown[]) =>
-        (federationMock.runtime.remoteNavigationQueryPage as (...sent: unknown[]) => unknown)(...args)),
+      remoteNavigationReader: (target: FederationRemoteTarget, _request: unknown, options: unknown) => (page: unknown) =>
+        (federationMock.runtime.remoteNavigationQueryPage as (...sent: unknown[]) => unknown)(target, page, options),
       remoteNavigationOwner: vi.fn((target: FederationRemoteTarget): NavigationRemoteOwner =>
         ({ instanceId: target.instanceId, instanceLabel: target.instanceId })),
       remoteMarkNavigationDirectorySeen: vi.fn(),
@@ -1402,6 +1403,7 @@ vi.mock("../app-server/backend-registry", () => {
 
 vi.mock("../federation/federation-runtime", () => ({
   getDesktopFederationRuntime: () => federationMock.runtime,
+  getExistingDesktopFederationRuntime: () => federationMock.runtime,
 }));
 
 vi.mock("../pr-status/forge-pr-fetcher", async () => ({

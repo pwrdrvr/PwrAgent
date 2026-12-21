@@ -117,7 +117,9 @@ import {
 } from "./ipc/star-map";
 import { getDesktopFederationRuntime } from "../federation/federation-runtime";
 import {
+  createAllMachinesWindow,
   createFederationWindow,
+  isAllMachinesWindowWebContents,
   refreshFederationWindowTitles,
 } from "./federation/federation-window";
 
@@ -242,6 +244,7 @@ import { requestReplayOnboarding } from "./window-replay-onboarding";
 import { requestCopyLocalDiagnosticsInfo } from "./window-copy-local-diagnostics-info";
 import {
   ACTIVE_PROFILE_MENU_ITEM_ID,
+  ALL_MACHINES_MENU_ITEM_ID,
   buildApplicationMenuTemplate,
   type ApplicationMenuFederationPeer,
 } from "./menu";
@@ -1023,6 +1026,11 @@ function installApplicationMenu(options?: {
     && !focusedWindow.isDestroyed()
     && isFederationWindowWebContents(focusedWindow.webContents),
   );
+  const focusedAllMachinesWindow = Boolean(
+    focusedWindow
+    && !focusedWindow.isDestroyed()
+    && isAllMachinesWindowWebContents(focusedWindow.webContents),
+  );
   const windows = BrowserWindow.getAllWindows()
     .filter((window) => !window.isDestroyed() && !isRenderingDiagnosticsWindow(window))
     .map((window) => ({
@@ -1053,6 +1061,7 @@ function installApplicationMenu(options?: {
     isMac,
     federationPeers,
     focusedRemoteWindow,
+    focusedAllMachinesWindow,
     keybindings: getKeybindingsSnapshot().overrides,
     profiles,
     windows,
@@ -1099,6 +1108,9 @@ function installApplicationMenu(options?: {
       },
       openDocumentation: async () => {
         await openExternal(PWRAGENT_DOCUMENTATION_URL);
+      },
+      openAllMachinesWindow: () => {
+        createAllMachinesWindow();
       },
       openFederationWindow: (peer) => {
         const connectedPeer = getDesktopFederationRuntime()
@@ -1242,10 +1254,13 @@ function installWindowMenuRefreshHandlers(): void {
       if (isMac) {
         // AppKit owns the native Window menu and its window ordering. A focus
         // change only changes this check mark; keep the installed menu intact.
+        const allMachinesFocused = isAllMachinesWindowWebContents(window.webContents);
         const activeProfile = applicationMenu?.getMenuItemById(ACTIVE_PROFILE_MENU_ITEM_ID);
         if (activeProfile) {
-          activeProfile.checked = !isFederationWindowWebContents(window.webContents);
+          activeProfile.checked = !isFederationWindowWebContents(window.webContents) && !allMachinesFocused;
         }
+        const allMachines = applicationMenu?.getMenuItemById(ALL_MACHINES_MENU_ITEM_ID);
+        if (allMachines) allMachines.checked = allMachinesFocused;
       }
       refresh();
     });

@@ -1,5 +1,6 @@
 export { AccessShieldIcon } from "./AccessShieldIcon";
 export { AlertCircleIcon } from "./AlertCircleIcon";
+export { AllMachinesIcon } from "./AllMachinesIcon";
 export { ArchiveIcon } from "./ArchiveIcon";
 export { ArrowLeftToLineIcon } from "./ArrowLeftToLineIcon";
 export { ArrowRightToLineIcon } from "./ArrowRightToLineIcon";
@@ -97,7 +98,9 @@ export { TelegramIcon } from "./TelegramIcon";
 export { TerminalIcon } from "./TerminalIcon";
 export { TrashIcon } from "./TrashIcon";
 export { ThreadIcon } from "./ThreadIcon";
+export { UncommittedChangesIcon } from "./UncommittedChangesIcon";
 export { UnlinkedDotIcon } from "./UnlinkedDotIcon";
+export { UnpushedCommitsIcon } from "./UnpushedCommitsIcon";
 export { UserIcon } from "./UserIcon";
 export { WorktreeIcon } from "./WorktreeIcon";
 export { WrapIcon } from "./WrapIcon";

@@ -467,13 +467,31 @@ const CLAUDE_AUTH_CHANGING_ENV_NAMES = new Set<string>([
 const CLAUDE_TASK_FOLLOW_UP_GRACE_MS = 5_000;
 const CLAUDE_MCP_STARTUP_TIMEOUT_MS = 30_000;
 
+function checkClaudeMcpServerResults(
+  servers: NonNullable<Options["mcpServers"]>,
+  errors: Awaited<ReturnType<Query["setMcpServers"]>>["errors"],
+  threadId: string,
+): void {
+  const failedServers = Object.keys(servers).filter((name) => Object.hasOwn(errors, name));
+  if (failedServers.length > 0) {
+    // SDK error text can contain credentials or server configuration.
+    claudeBackendLog.warn("Claude could not connect to some MCP servers", {
+      threadId, serverNames: failedServers.slice(0, 20), failedServerCount: failedServers.length,
+    });
+  }
+  // The SDK has already applied the other servers. Keep the native
+  // PwrAgent connection check and fallback specific to its own server.
+  if (failedServers.includes(PWRAGENT_TOOL_NAMESPACE)) {
+    throw new Error("Claude Code could not connect to PwrAgent's MCP server. Try again.");
+  }
+}
+
 async function configureClaudeStartupMcp(
   query: Query,
   servers: NonNullable<Options["mcpServers"]>,
-  initialize: boolean,
-  signal: AbortSignal,
-  timeoutMs: number,
-  verifyOwnedConnection = false,
+  { initialize, signal, timeoutMs, threadId, verifyOwnedConnection = false }: {
+    initialize: boolean; signal: AbortSignal; timeoutMs: number; threadId: string; verifyOwnedConnection?: boolean;
+  },
 ): Promise<void> {
   const timer = new AbortController();
   const waitSignal = AbortSignal.any([signal, timer.signal]);
@@ -491,9 +509,8 @@ async function configureClaudeStartupMcp(
           const result = await query.setMcpServers(servers).catch((error: unknown) => {
             throw new Error("Claude Code could not attach the MCP servers. Check the connections and try again.", { cause: error });
           });
-          if (Object.keys(result.errors).length > 0) {
-            throw new Error("Claude Code refused one or more MCP servers. Check the connections and try again.");
-          }
+          waitSignal.throwIfAborted();
+          checkClaudeMcpServerResults(servers, result.errors, threadId);
         }
         if (verifyOwnedConnection) {
           waitSignal.throwIfAborted();
@@ -731,7 +748,7 @@ type LiveSession = {
   done?: Promise<void>;
   input: ClaudeInputStream;
   inputWrites: Promise<void>;
-  config: ClaudeSessionConfig;
+  config: Omit<ClaudeSessionConfig, "mcpKey"> & { mcpKey: string | undefined };
   jobMonitorCatalogRefresh?: Promise<void>;
   /** The desktop turn now open, if any. */
   turn?: RunningTurn;
@@ -2141,9 +2158,6 @@ export class ClaudeBackend {
       const registerOwnedMcp = process.platform === "darwin" && !this.options.query && params.registerOwnedMcp
         && config.mcpServers?.[PWRAGENT_TOOL_NAMESPACE] && await isClaudeMachOExecutable(executable)
         ? params.registerOwnedMcp : undefined;
-      const initialMcpServers = registerOwnedMcp && config.mcpServers
-        ? Object.fromEntries(Object.entries(config.mcpServers).filter(([name]) => name !== PWRAGENT_TOOL_NAMESPACE))
-        : config.mcpServers;
       let ownedChild: ChildProcess | undefined;
       // The thread id names its first SDK session. A rewind past the first
       // prompt leaves the thread with no session to resume, and that id is
@@ -2208,7 +2222,7 @@ export class ClaudeBackend {
           const tail = current.stderr + data;
           current.stderr = (current.redactSecrets?.(tail) ?? tail).slice(-MAX_TURN_STDERR_LENGTH);
         },
-        ...(initializeMcp ? { mcpServers: initialMcpServers, mcpServersDelivery: "initialize" } : {}),
+        ...(initializeMcp && !registerOwnedMcp ? { mcpServers: config.mcpServers, mcpServersDelivery: "initialize" } : {}),
         ...(config.strictMcpConfig ? { strictMcpConfig: true } : {}),
         // PwrAgent's gateway and forge policy ask for their own calls, so Claude
         // does not ask first.
@@ -2309,16 +2323,13 @@ export class ClaudeBackend {
       try {
         // The SDK buffers the prompt during initialize, so its query object
         // alone is not proof that Claude can accept the first message.
-        const mcpTimeout = this.options.mcpStartupTimeoutMs ?? CLAUDE_MCP_STARTUP_TIMEOUT_MS;
-        if (initialMcpServers && Object.keys(initialMcpServers).length > 0 && (initializeMcp || !registerOwnedMcp)) {
-          await configureClaudeStartupMcp(current.query, initialMcpServers, initializeMcp, controller.signal, mcpTimeout);
-        }
+        const mcpStartup = {
+          threadId, signal: controller.signal, timeoutMs: this.options.mcpStartupTimeoutMs ?? CLAUDE_MCP_STARTUP_TIMEOUT_MS,
+        };
         if (registerOwnedMcp && config.mcpServers) {
-          // Deliver the owned server only after the SDK's actual local child
-          // has been pinned. Modern initialize still delivers other servers.
-          if (!initializeMcp || !Object.keys(initialMcpServers ?? {}).length) {
-            await configureClaudeStartupMcp(current.query, {}, true, controller.signal, mcpTimeout);
-          }
+          // Apply the entire catalog once the local child is pinned. Passing
+          // the optional servers at initialize would send their config twice.
+          await configureClaudeStartupMcp(current.query, {}, { ...mcpStartup, initialize: true });
           const child = ownedChild;
           const registration = child ? await registerOwnedMcp(child, () => !controller.signal.aborted
             && ownedChild === child && !child.killed && child.exitCode === null && child.signalCode === null) : undefined;
@@ -2326,7 +2337,7 @@ export class ClaudeBackend {
             try {
               await configureClaudeStartupMcp(current.query, {
                 ...config.mcpServers, [PWRAGENT_TOOL_NAMESPACE]: registration.server,
-              }, false, controller.signal, mcpTimeout, true);
+              }, { ...mcpStartup, initialize: false, verifyOwnedConnection: true });
               current.ownedMcp = registration;
               current.onClosed.push(registration.revoke);
             } catch {
@@ -2335,8 +2346,10 @@ export class ClaudeBackend {
             }
           }
           if (!current.ownedMcp) {
-            await configureClaudeStartupMcp(current.query, config.mcpServers, false, controller.signal, mcpTimeout);
+            await configureClaudeStartupMcp(current.query, config.mcpServers, { ...mcpStartup, initialize: false });
           }
+        } else if (config.mcpServers && Object.keys(config.mcpServers).length > 0) {
+          await configureClaudeStartupMcp(current.query, config.mcpServers, { ...mcpStartup, initialize: initializeMcp });
         }
         if (config.jobMonitorCreationEnabled !== undefined) {
           // A startup status without a tool list gives no evidence of drift.
@@ -2549,9 +2562,13 @@ export class ClaudeBackend {
       }
       if (config.mcpKey !== live.config.mcpKey) {
         const servers = config.mcpServers ?? {};
-        await query.setMcpServers(live.ownedMcp && servers[PWRAGENT_TOOL_NAMESPACE]
+        const effectiveServers = live.ownedMcp && servers[PWRAGENT_TOOL_NAMESPACE]
           ? { ...servers, [PWRAGENT_TOOL_NAMESPACE]: live.ownedMcp.server }
-          : servers);
+          : servers;
+        // Claude can apply part of an update before reporting a failure.
+        live.config.mcpKey = undefined;
+        const result = await query.setMcpServers(effectiveServers);
+        checkClaudeMcpServerResults(effectiveServers, result.errors, live.session.thread.id);
         live.config.mcpServers = config.mcpServers;
         live.config.mcpKey = config.mcpKey;
       }

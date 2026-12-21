@@ -1,3 +1,4 @@
+import { admittedDescriptions } from "../app-server/detail-admission";
 import { body, uint } from "@pwragent/federation/pwf3-navigation/wire";
 import { incomingRoute, outgoingRoute, type CollectionRoute } from "@pwragent/federation/pwf3-navigation/rpc";
 import { failure } from "@pwragent/federation/pwf3/cbor";
@@ -62,8 +63,17 @@ export class DescribeRpc {
         const payload = body(frame.payload);
         const value = decodeValue(descriptionFor(call.request), payload.get(1));
         const code = denied(this.session, this.session.peerReceiveScopes);
-        if (frame.frameType !== 2 || payload.size !== 1) call.finish(failure());
-        else call.finish(code ? failure(code) : { ok: true, value });
+        if (frame.frameType !== 2 || payload.size !== 1 || frame.payload[0] !== 0xa1 || frame.payload[1] !== 1) {
+          call.finish(failure());
+          return true;
+        }
+        const bytes = frame.payload.subarray(2);
+        if (call.request.selection && bytes.length > 252 * 1024) {
+          call.finish(failure(E.ERR_ITEM_TOO_LARGE));
+          return true;
+        }
+        admittedDescriptions.set(value, bytes);
+        call.finish(code ? failure(code) : { ok: true, value });
       }
     } catch {
       call.finish(failure());
@@ -94,8 +104,10 @@ export class DescribeRpc {
       result = failure(code ?? (error instanceof SchemaError || error instanceof RangeError ? E.ERR_INVALID_REQUEST : E.ERR_INTERNAL));
     }
     if (!signal.aborted) {
+      const bytes = result.ok && admittedDescriptions.get(result.value);
       this.session.send({ lane: 2, streamId: frame.streamId, flags: 0, frameType: result.ok ? 2 : 3,
-        payload: result.ok ? fields(encodeValue(detail, result.value)) : encodeWireError(result.error) });
+        payload: !result.ok ? encodeWireError(result.error)
+          : bytes ? Buffer.concat([Buffer.from([0xa1, 1]), bytes]) : fields(encodeValue(detail, result.value)) });
     }
     return true;
   }

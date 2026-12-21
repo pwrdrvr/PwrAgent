@@ -1,4 +1,6 @@
+/// <reference types="vite/client" />
 import { createPublicKey, generateKeyPairSync, sign } from "node:crypto";
+import application from "../../../../shared/src/contracts/pwf3-golden-vectors.json?raw";
 import { expect, it, vi } from "vitest";
 import { Pwf3CollectionId as Id, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { decodeValue } from "@pwragent/shared/contracts/pwf3-schema";
@@ -70,10 +72,14 @@ function link(extra?: Partial<Options>, caller = viewer) {
   const tx = new crypto.RecordCipher(result.session.c2s, "send", () => 0);
   const rx = new crypto.RecordCipher(result.session.s2c, "receive", () => 0);
   session.receive(crypto.encodeClientFinish({ auth: result.finish }));
-  function send(frame: Pwf3Frame) {
+  function send(frame: Pwf3Frame, payload?: Buffer) {
     // Frame type 3 allows arbitrary deterministic CBOR for negative role cases.
     const raw = unwrap(Pwf3Codec.encode(frame.lane === 1 ? { ...frame, frameType: 3 } : frame));
     raw[7] = frame.frameType;
+    if (payload) {
+      expect(payload.length).toBe(frame.payload.length);
+      raw.set(payload, raw.length - payload.length);
+    }
     session.receive(tx.send(raw, Buffer.alloc(0))[0]);
   }
   const read = () => writes.splice(0).map(bytes => unwrap(Pwf3Codec.decode(rx.receive(bytes))));
@@ -87,6 +93,16 @@ it.each([
   const p = link();
   for (const frame of frames) p.send(frame);
   expect(p.session.closeCode).toBe(E.ERR_PROTOCOL_VIOLATION);
+  expect(p.handle).not.toHaveBeenCalled();
+});
+
+const negatives: { name: string; schema?: string; hex: string; error: number }[] = JSON.parse(application).negative;
+it.each(negatives.filter(item => item.schema === "SESSION_ROLE.client"))("closes SESSION_ROLE $name with the published code", item => {
+  const p = link();
+  const payload = Buffer.from(item.hex, "hex");
+  // A canonical byte string of the same length also lets the duplicate-key case reach the receiver.
+  p.send({ ...role(), payload: encodeCbor(new Uint8Array(payload.length - 1)) }, payload);
+  expect(p.session.closeCode).toBe(item.error);
   expect(p.handle).not.toHaveBeenCalled();
 });
 

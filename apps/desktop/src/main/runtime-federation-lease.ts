@@ -126,7 +126,7 @@ export class RuntimeFederationLeaseCoordinator {
   async releaseAfterStartupFailure(
     runtime: FederationLeaseRuntime,
   ): Promise<void> {
-    this.retry.cancel();
+    const generation = this.retry.cancel();
     try {
       await runtime.stop();
     } catch (error) {
@@ -134,8 +134,10 @@ export class RuntimeFederationLeaseCoordinator {
         error: error instanceof Error ? error.message : String(error),
       });
     } finally {
-      this.leaseManager.release("federation");
-      this.disabledReasonKind = "startup_error";
+      if (this.retry.isCurrent(generation)) {
+        this.leaseManager.release("federation");
+        this.disabledReasonKind = "startup_error";
+      }
     }
   }
 

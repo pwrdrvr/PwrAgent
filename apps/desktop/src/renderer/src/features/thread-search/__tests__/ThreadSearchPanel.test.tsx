@@ -878,4 +878,68 @@ describe("ThreadSearchPanel requested search", () => {
     expect(state.getSnapshot().searchRequest).toBeUndefined();
     await act(async () => pending.resolve(searchResponse([])));
   });
+
+  it("preserves -on: machine exclusions when toggling machine filter chips", async () => {
+    const searchThreads = vi.fn(async () => searchResponse([]));
+    const state = createThreadSearchPanelState();
+    state.setQuery("-on:docker fix");
+    render(
+      <ThreadSearchPanel
+        desktopApi={{ searchThreads, cancelThreadSearch: vi.fn(async () => {}) } as unknown as DesktopApi}
+        state={state}
+        machineOptions={[
+          { instanceId: "local-m5", label: "M5 Max", shortLabel: "M5 Max", isLocal: true },
+          { instanceId: "pwr_m2", label: "M2 Max", shortLabel: "M2 Max" },
+          { instanceId: "pwr_docker", label: "Linux / docker", shortLabel: "docker" },
+        ]}
+        onOpenResult={vi.fn()}
+      />,
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "M2 Max" }));
+    });
+    const nextQuery = state.getSnapshot().query;
+    expect(nextQuery).toContain("on:m2max");
+    expect(nextQuery).toContain("-on:docker");
+  });
+
+  it("applies has: and on: filters when merging client-side PR number matches", async () => {
+    const searchThreads = vi.fn(async () => searchResponse([]));
+    const state = createThreadSearchPanelState();
+    state.requestSearch("#42 has:unpushed");
+    render(
+      <ThreadSearchPanel
+        desktopApi={{ searchThreads, cancelThreadSearch: vi.fn(async () => {}) } as unknown as DesktopApi}
+        state={state}
+        threads={[
+          {
+            id: "clean-pr",
+            source: "codex",
+            title: "Clean PR thread",
+            titleSource: "explicit",
+            linkedDirectories: [],
+            inbox: { inInbox: false },
+            gitWorkingState: {
+              dirtyFiles: 0,
+              untrackedFiles: 0,
+              unpushedCommits: 0,
+              dirtyAdditions: 0,
+              dirtyDeletions: 0,
+            },
+            prs: [{
+              provider: "github.com",
+              org: "pwrdrvr",
+              repo: "PwrAgnt",
+              number: 42,
+              url: "https://github.com/pwrdrvr/PwrAgnt/pull/42",
+              state: "passing",
+            }],
+          },
+        ]}
+        onOpenResult={vi.fn()}
+      />,
+    );
+    await waitFor(() => expect(searchThreads).toHaveBeenCalled());
+    expect(screen.queryByText("Clean PR thread")).toBeNull();
+  });
 });

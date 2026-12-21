@@ -31,6 +31,60 @@ type FederationWindowEntry = {
 /** One remote viewer per owning federation instance in this app process. */
 const federationWindows = new Map<string, FederationWindowEntry>();
 
+/** Singleton All Machines viewer for this local profile. */
+let allMachinesWindowEntry: FederationWindowEntry | undefined;
+
+export function isAllMachinesWindowWebContents(
+  webContents: Electron.WebContents | undefined,
+): boolean {
+  if (!webContents || !allMachinesWindowEntry) return false;
+  return !allMachinesWindowEntry.window.isDestroyed()
+    && allMachinesWindowEntry.window.webContents.id === webContents.id;
+}
+
+export function createAllMachinesWindow(options?: {
+  initialLaunchpad?: boolean;
+  initialThread?: WindowShowThreadRequest;
+}): Electron.BrowserWindow {
+  if (allMachinesWindowEntry && !allMachinesWindowEntry.window.isDestroyed()) {
+    return reuseFederationWindow(allMachinesWindowEntry, options ?? {});
+  }
+  allMachinesWindowEntry = undefined;
+
+  const window = createMainWindow({
+    allMachines: true,
+    ...(options?.initialLaunchpad ? { initialLaunchpad: true } : {}),
+    ...(options?.initialThread ? { initialThread: options.initialThread } : {}),
+  });
+  const entry: FederationWindowEntry = {
+    focusWhenReady: false,
+    ready: false,
+    window,
+  };
+  allMachinesWindowEntry = entry;
+  window.once("show", () => {
+    queueMicrotask(() => {
+      if (window.isDestroyed()) {
+        return;
+      }
+      entry.ready = true;
+      if (entry.focusWhenReady) {
+        focusFederationWindow(window);
+      }
+      if (entry.pendingRequest) {
+        sendFederationWindowRequest(window, entry.pendingRequest);
+        entry.pendingRequest = undefined;
+      }
+    });
+  });
+  window.once("closed", () => {
+    if (allMachinesWindowEntry === entry) {
+      allMachinesWindowEntry = undefined;
+    }
+  });
+  return window;
+}
+
 function focusFederationWindow(window: Electron.BrowserWindow): void {
   if (window.isMinimized()) {
     window.restore();

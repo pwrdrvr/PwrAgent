@@ -1,3 +1,7 @@
+import type { DurableTurnRequestService } from "@pwragent/owner-core/durable-turn-request-service";
+import type { TurnEngine } from "./federation-coordinator";
+import { durableFileGrants, durableFileLayout, receiveDurableFiles } from "./pwf3-durable-turn";
+import { ownerCapabilities } from "../app-server/owner-capabilities";
 import { REMOTE_PROJECT_CLONE_CANCELLED_MESSAGE } from "@pwragent/shared/contracts/remote-projects";
 import { steerInputOutcome } from "./turn-input-viewers";
 import { assertDesktopProviderAutomationAllowed } from "../settings/provider-automation-policy-service";
@@ -22,7 +26,7 @@ import {
 import type { FederationCapability, FederationReceiverPermissions } from "@pwragent/shared/contracts/federation";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { Pwf3CollectionId as Id, Pwf3GrantScope, WireErrorCode as E, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
-import { collections, type Dispatch, type DomainRead, type Lookup, type Receipt, type ReplayCursor, type SubscriptionChange, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
+import { collections, type Dispatch, type DomainRead, type Lookup, type Receipt, type ReplayCursor, type ResourceRef, type SubscriptionChange, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import type { AppServerThreadEntry, AppServerThreadMessage } from "@pwragent/shared/contracts/normalized-app-server";
 import { qualifyThreadUrlsInText } from "@pwragent/shared/contracts/thread-link";
@@ -33,7 +37,7 @@ import { parseRemoteProjectRequest } from "./remote-project-input";
 import { federationTurnInputSource, FederationRemoteBackendClient, type DesktopCommand } from "./federation-backend-bridge";
 import { federationReadThreadDedupKey } from "./federation-thread-read";
 import { pickFederatedForkThreadIngress, pickFederatedStartThreadIngress, pickFederatedStartTurnIngress } from "./federation-turn-ingress";
-import { prepareDesktopTurnInput } from "./federation-turn-input-attachments";
+import { prepareDesktopTurnInput, prepareDurableFiles } from "./federation-turn-input-attachments";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { queueRow } from "../app-server/pwf3-owner-projections";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
@@ -41,14 +45,16 @@ import { createPwf3CommandReceiptStore } from "../storage/desktop-federation-sto
 import { bindApplication } from "./pwf3-application";
 import { createDesktopDomainDispatcher, local, omitUndefinedFields, page as desktopPage, type DesktopServices } from "./pwf3-desktop-domain-adapter";
 import { createDesktopEventPublisher } from "./pwf3-desktop-event-publisher";
+import { decodeEntry, installImages, validateImageSlots } from "./pwf3-history-entry";
+import { fillHistoryTurn } from "./pwf3-history-search-rpc";
 import { createDesktopHistoryAdapter } from "./pwf3-desktop-history-adapter";
 import { setTimeout as waitForReceipt } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import { terminalScreen, boundedBody, operatorText, policy as policyState, createDesktopPlatformHandlers, type DesktopPlatformServices } from "./pwf3-desktop-platform-handlers";
 import {
   createDesktopResourceAdapter, desktopFilePush, desktopHistoryMedia, desktopMessagingAttachment, desktopThreadFileInput,
   desktopTransfers, desktopTurnInput,
 } from "./pwf3-desktop-resource-adapter";
-import { Pwf3DesktopNavigation } from "./pwf3-desktop-navigation";
 import { gatewayOffer, nativeScopes } from "./pwf3-production-policy";
 import type { ReviewedTodoWorkflow } from "./pwf3-todo-start";
 
@@ -73,6 +79,7 @@ interface Services extends Pick<DesktopServices, "admin" | "recents" | "navigati
   notices: typeof import("../scheduled-actions/agent-notification-operations").manageLocalAgentNotifications;
   research: typeof import("../research/research-operations").localResearchOperations;
   store?: CommandReceiptStore;
+  durableTurns?: DurableTurnRequestService;
   inbox?: string;
   push?: Parameters<typeof desktopFilePush>[2];
   turnViewers: import("./turn-input-viewers").TurnInputViewers;
@@ -83,6 +90,7 @@ interface Services extends Pick<DesktopServices, "admin" | "recents" | "navigati
 type DesktopHost = Omit<Host, "domain" | "nativeScopes" | "historySearch" | "resources" | "routing" | "permissions"> & {
   routing: NonNullable<Host["routing"]>;
   permissions(): FederationReceiverPermissions & ReturnType<Host["permissions"]>;
+  routedThreadsVersion?(peer: string): number | undefined;
   desktop: Services;
 };
 
@@ -163,11 +171,15 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     cursors.set(id, value);
     return value;
   };
-  const projections = createDesktopHistoryAdapter({ registry, cursor, visible, media: desktopHistoryMedia(owner, access) });
+  const projections = createDesktopHistoryAdapter({ registry, history: ownerCapabilities(registry).history, cursor, visible, media: desktopHistoryMedia(owner, access) });
   // Install a viewer-specific producer before the read. Keep the history
   // index's invalidation cursor separate from the subscription replay log.
-  type Feed = ReturnType<ReturnType<typeof createDesktopEventPublisher>["thread"]>;
-  type Producer = Feed & { users: number };
+  type ThreadFeed = ReturnType<ReturnType<typeof createDesktopEventPublisher>["thread"]>;
+  type Feed = Pick<ThreadFeed, "cursor" | "close">;
+  type Producer = ThreadFeed & {
+    users: number;
+    liveEdge?: { epoch: ReplayCursor["epoch"]; turnId: string; previous: string };
+  };
   type Producers = { all: Map<string, Producer>; idle: Set<string> };
   const feeds = new Map<string, Producers>();
   // Only idle replay logs enter the eviction queue. Captures and subscribers
@@ -203,9 +215,9 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           if (seen.size === request.limit) return;
         }
       },
-      async capture(thread, signal) {
+      async capture(thread, signal, latestLimit, selection) {
         const link = ingress(viewer);
-        if (!link || !visible(viewer, thread)) return;
+        if (!link || !visible(viewer, thread) || !isAppServerBackendKind(thread.backend)) return;
         if (sessions.get(viewer) !== link) {
           for (const old of feeds.get(viewer)?.all.values() ?? []) old.close();
           feeds.delete(viewer);
@@ -220,16 +232,36 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         const id = key(thread.backend, thread.threadId);
         const group = feeds.get(viewer) ?? { all: new Map<string, Producer>(), idle: new Set<string>() };
         feeds.set(viewer, group);
-        const feed = group.all.get(id) ?? { ...publisher.thread(viewer, thread, link.signal), users: 0 };
+        const active = registry.getActiveTurnForThread?.({ backend: thread.backend, threadId: thread.threadId })?.turnId;
+        const feed: Producer = group.all.get(id) ?? { ...publisher.thread(viewer, thread, link.signal, active), users: 0 };
         group.all.set(id, feed);
         const release = retain(group, id, feed);
         try {
           const snapshot = feed.cursor();
-          const result = await source.capture(thread, signal);
-          if (link.signal.aborted || group.all.get(id) !== feed || !result) return;
-          const current = feed.cursor();
-          if (current.epoch !== snapshot.epoch || current.seq !== snapshot.seq) throw new CommandError(E.ERR_CURSOR_EXPIRED);
-          return { ...result, snapshot };
+          const edge = feed.liveEdge?.epoch === snapshot.epoch && feed.liveEdge.turnId === selection?.beforeTurnId
+            ? feed.liveEdge : undefined;
+          const result = edge
+            ? await source.capture(thread, signal, latestLimit && latestLimit + 1, { ...selection, beforeTurnId: undefined })
+            : await source.capture(thread, signal, latestLimit, selection);
+          signal.throwIfAborted();
+          if (link.signal.aborted || ingress(viewer) !== link || group.all.get(id) !== feed || !result
+            || !visible(viewer, thread) || !isAppServerBackendKind(thread.backend)) return;
+          if (feed.cursor().epoch !== snapshot.epoch) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+          // A prior page cannot establish or advance a live baseline.
+          if (selection?.beforeTurnId) {
+            const prior = { ...result, snapshot: feed.cursor() };
+            if (!edge || prior.indexOf(edge.turnId) >= 0) return prior;
+            // A committed turn can precede its first provider row. Only
+            // reuse the exact predecessor observed at that live cut.
+            if (!prior.length || prior.at(prior.length - 1).turnId !== edge.previous) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+            return { ...prior, indexOf: id => id === edge.turnId ? prior.length : prior.indexOf(id) };
+          }
+          const joined = feed.capture(result, active);
+          if (result.length && joined.length > result.length) {
+            feed.liveEdge = { epoch: snapshot.epoch, turnId: joined.at(result.length).turnId,
+              previous: result.at(result.length - 1).turnId };
+          }
+          return joined;
         } finally {
           release();
         }
@@ -278,8 +310,8 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   const filePush = desktop.push && desktopFilePush({
     deliverFilePush: (...args) => app.resources.deliverFilePush(...args),
   }, ingress, desktop.push);
-  const filePushEnabled = (viewer: string) => !!filePush && enabled.has("file.push")
-    && host.permissions().filePush && capabilities(viewer).includes("file_push");
+  const filePushEnabled = (viewer: string, caps: readonly FederationCapability[] = capabilities(viewer)) => !!filePush && enabled.has("file.push")
+    && host.permissions().filePush && caps.includes("file_push");
   const terminals = terminalLeases(host, ingress, () => publisher);
   // The adapter shares one lease table across commands and asks for
   // threads(viewer) during admission. Scope the lookup to this dispatch
@@ -287,7 +319,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   const leaseTarget = new AsyncLocalStorage<string>();
   let acknowledge: ReturnType<typeof createDesktopPlatformHandlers>["acknowledgePty"];
   function dispatcher() {
-    const ports = platformServices(host, terminals.ports, leaseTarget, (caller, thread, text, refs) =>
+    const ports = platformServices(host, app.origins, terminals.ports, leaseTarget, (caller, thread, text, refs) =>
       refs.every(ref => ref.purpose === "threadFile") ? inbox(caller, thread, text, refs) : turn(caller, thread, text, refs),
     async ({ ref, ...destination }, caller) => {
       if (!host.permissions().filePush) return false;
@@ -297,7 +329,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     ports.filePush = filePush;
     ports.launchpadInput = turn;
     ports.replaceQueuedMessage = desktop.backend.replaceQueuedMessage?.bind(desktop.backend);
-    ports.stampOrigin = (viewer, thread) => app.origins.stamp(viewer, thread.backend, thread.threadId);
+    ports.recordCreation = (authority, thread) => app.origins.created(authority, thread.backend, thread.threadId);
     ports.snapshots = desktopSnapshots(desktop, ports, publisher, viewer => ingress(viewer)?.signal, owner);
     const handlers = createDesktopPlatformHandlers(ports);
     acknowledge = handlers.acknowledgePty.bind(handlers);
@@ -390,41 +422,46 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       terminals.ports.state(context.authenticatedOrigin, sessionId, lease);
     return createDesktopDomainDispatcher({
       ...ports, ...handlers, owner, capabilities,
+      threadService: ownerCapabilities(desktop.registry).threads,
+      turnService: ownerCapabilities(desktop.registry).turns,
+      accepted: (...args) => desktop.turnViewers.accepted(...args),
+      origin: ({ backend, threadId }) => app.origins.get(backend, threadId),
       admitSteer: (...args) => desktop.backend.steerTurn(...args),
       store: observe(desktop.store ?? createPwf3CommandReceiptStore()),
-      allowExecutionOverrides(context, request) {
+      allowExecutionOverrides(context, request, caps) {
         if (!("typedInput" in request)) return false;
-        if (request.tag === "launchpad.materialize") return !context.callerNamespace && capabilities(context.authenticatedOrigin).includes("turn_control");
+        if (request.tag === "launchpad.materialize") return !context.callerNamespace && caps.includes("turn_control");
         if (request.tag === "thread.create" || request.tag === "thread.fork") {
           const { executionMode, approvalPolicy, sandbox } = request.typedInput;
           return !context.callerNamespace && executionMode !== "full-access" && !approvalPolicy && !sandbox
-            && capabilities(context.authenticatedOrigin).includes("turn_control");
+            && caps.includes("turn_control");
         }
         if (request.tag !== "turn.start") return false;
         const { executionMode, sandbox, approvalPolicy, boundedStart } = request.typedInput;
         if (boundedStart) return !!(context.grants & Pwf3GrantScope.SCOPE_FACTORY_OPERATE)
-          && capabilities(context.authenticatedOrigin).includes("factory_federation_v2")
+          && caps.includes("factory_federation_v2")
           && executionMode === "auto" && sandbox === "workspace-write" && approvalPolicy === "never";
         return executionMode !== "full-access" && sandbox === undefined && approvalPolicy === undefined
-          && !context.callerNamespace && capabilities(context.authenticatedOrigin).includes("turn_control");
+          && !context.callerNamespace && caps.includes("turn_control");
       },
-      authorize(context, request) {
+      authorize(context, request, caps) {
         if (!enabled.has(request.tag) || (request.tag === "todo.review" && !("selector" in request))) unsupported();
         if ((request.tag === "thread.skills" || request.tag.startsWith("files.")) && !host.permissions().filePull) return false;
         if (request.tag.startsWith("pty.") && !host.permissions().remoteShells) return false;
         if (request.tag.startsWith("tcp.") && !host.permissions().portForwarding) return false;
         if (request.tag.startsWith("handoff.")) {
-          const caps = capabilities(context.authenticatedOrigin);
-          if (context.callerNamespace || !desktop.handoff() || !caps.includes("turn_control") || !caps.includes("environment_actions")
-            || (request.tag !== "handoff.send" && !filePushEnabled(context.authenticatedOrigin))) return false;
+          if ((request.tag === "handoff.import" && !context.threadAuthority)
+            || context.callerNamespace || !desktop.handoff() || !caps.includes("turn_control") || !caps.includes("environment_actions")
+            || (request.tag !== "handoff.send" && !filePushEnabled(context.authenticatedOrigin, caps))) return false;
         }
-        if (request.tag === "file.push" && !filePushEnabled(context.authenticatedOrigin)) return false;
-        if ((request.tag === "operator.requests" || request.tag === "operator.state") && !capabilities(context.authenticatedOrigin).includes("pending_request_control")) return false;
+        if (request.tag === "file.push" && !filePushEnabled(context.authenticatedOrigin, caps)) return false;
+        if ((request.tag === "operator.requests" || request.tag === "operator.state") && !caps.includes("pending_request_control")) return false;
         if (request.tag === "todo.review" || request.tag === "todo.autoFix") {
-          if (!capabilities(context.authenticatedOrigin).includes("thread_detail")) return false;
+          if (!caps.includes("thread_detail")) return false;
         }
         if (request.tag === "todo.action" && "typedInput" in request && !request.typedInput.start) unsupported();
         const viewer = context.authenticatedOrigin;
+        const authority = context.threadAuthority;
         const target = "selector" in request ? request.selector : request.target;
         if ("backend" in target && (typeof target.backend !== "string" || !isAppServerBackendKind(target.backend))) return false;
         if ("thread" in target && (!target.thread || typeof target.thread !== "object" || !("backend" in target.thread)
@@ -434,30 +471,40 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
             || !request.typedInput.replacement.sourceThread)) return false;
         if (request.tag === "launchpad.materialize" && "typedInput" in request) {
           const { launchpad, parentThreadInstanceId, scheduledFor } = request.typedInput;
-          if (context.callerNamespace || !capabilities(viewer).includes("turn_control")
-            || (scheduledFor !== undefined && !capabilities(viewer).includes("scheduled_actions"))
+          if (context.callerNamespace || !caps.includes("turn_control")
+            || (scheduledFor !== undefined && !caps.includes("scheduled_actions"))
             || (parentThreadInstanceId && parentThreadInstanceId !== viewer)
             || (launchpad?.parentThreadInstanceId && launchpad.parentThreadInstanceId !== viewer)
             || (launchpad?.directoryPath && !checkHostFilePathSafety(launchpad.directoryPath).ok)) return false;
+          if (!authority) return false;
+          // Keep checking explicit draft references, even when the outer request
+          // overrides one. The owner checks the final pair after loading defaults.
+          if (launchpad) app.origins.guardCreation(authority, launchpad.backend, launchpad);
+          if (request.typedInput.parentThreadId && (launchpad || request.typedInput.parentThreadBackend)) {
+            app.origins.guardCreation(authority, launchpad?.backend ?? "codex", request.typedInput);
+          }
         }
         if ((request.tag === "thread.create" || request.tag === "thread.fork") && "typedInput" in request) {
           const input = request.typedInput;
           if (input.parentThreadInstanceId && input.parentThreadInstanceId !== viewer) return false;
           const path = request.tag === "thread.create" ? request.typedInput.cwd : request.typedInput.directoryPath;
           if (path && (!isAbsolute(path) || !checkHostFilePathSafety(path).ok
-            || !capabilities(viewer).includes("remote_project_management_v1"))) return false;
+            || !caps.includes("remote_project_management_v1"))) return false;
+          if (!authority) return false;
+          if (request.tag === "thread.fork") {
+            app.origins.guardCreation(authority, request.target.backend, input, request.target.threadId);
+          } else {
+            app.origins.guardCreation(authority, request.typedInput.backend, input);
+          }
         }
-        if ("target" in request && (request.tag.startsWith("turn.") || request.tag.startsWith("queue.")
-          || request.tag === "thread.fork" || request.tag === "handoff.send" || request.tag === "agent.stop" || request.tag === "thread.rename"
+        if ("target" in request && request.tag !== "turn.start" && (request.tag.startsWith("turn.") || request.tag.startsWith("queue.")
+          || (request.tag === "thread.fork" && !("typedInput" in request)) || request.tag === "handoff.send" || request.tag === "agent.stop"
           || request.tag === "thread.hibernate" || request.tag === "thread.lock" || request.tag === "thread.tokenMiser" || request.tag === "thread.model"
           || request.tag === "agent.writeMemory" || request.tag === "mcp.configure" || request.tag.startsWith("environment."))) {
           if (!("threadId" in target) || typeof target.threadId !== "string"
             || !("backend" in target) || typeof target.backend !== "string") return false;
-          const origin = app.origins.get(target.backend, target.threadId);
-          const hasTurnControl = capabilities(viewer).includes("turn_control");
-          const unfenced = host.full(viewer) && !routing.revoked(viewer) && hasTurnControl
-            && Boolean(context.grants & (Pwf3GrantScope.SCOPE_THREAD_OPERATE | Pwf3GrantScope.SCOPE_PEER_ADMIN));
-          if (!hasTurnControl || (!unfenced && (!origin || origin !== viewer))) {
+          const { backend, threadId } = target;
+          if (!caps.includes("turn_control") || !authority?.allows(() => [app.origins.get(backend, threadId)])) {
             throw new CommandError(E.ERR_LINK_ORIGIN_FENCED);
           }
         }
@@ -468,8 +515,49 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   let domain: ReturnType<typeof dispatcher> | undefined;
   const get = () => domain ??= dispatcher();
   const resources = createDesktopResourceAdapter({ ...access, filePushEnabled });
+  const unsubscribeInbox = desktop.durableTurns?.onReceiptChanged((scope, id) => {
+    const watch = commands.get(JSON.stringify([owner, scope, id]));
+    if (!watch) return;
+    try { watch.changed(); }
+    catch { watch.feed.close(); }
+  });
+  function watchCommand(request: Lookup, context: import("../app-server/pwf3-domain-dispatch").OwnerContext, read?: () => Receipt) {
+    const { authenticatedOrigin: viewer, callerNamespace } = context;
+    const session = ingress(viewer);
+    if (!session || session.signal.aborted) return;
+    const id = JSON.stringify([owner, durableFederationCallerScope(viewer, callerNamespace), request.requestId]);
+    const prior = commands.get(id);
+    if (prior?.session === session) return;
+    prior?.feed.close();
+    if (commands.size >= 128) commands.values().next().value!.feed.close();
+    const scope = structuredClone(request);
+    const source = publisher.command(viewer, scope, session.signal, () => {
+      if (session !== ingress(viewer)) throw new CommandError(E.ERR_SCOPE_DENIED);
+      if (read) return read();
+      const mask = nativeScopes(viewer, owner, capabilities(viewer), host.permissions());
+      return get().receipt(scope, { ...context, grants: context.grants & mask & session.receiveScopes });
+    });
+    function close() {
+      session?.signal.removeEventListener("abort", close);
+      if (commands.get(id)?.feed.close === close) commands.delete(id);
+      source.close();
+    }
+    session.signal.addEventListener("abort", close, { once: true });
+    commands.set(id, { session, feed: { ...source, close }, changed: () => publisher.commandChanged(viewer, scope) });
+  }
+  function durableFiles(request: Extract<Dispatch | Lookup, { tag: "turn.start" }>,
+    context: import("../app-server/pwf3-domain-dispatch").OwnerContext) {
+    if (!desktop.durableTurns) unsupported();
+    return receiveDurableFiles(request, context, owner, ownerCapabilities(registry).turns, desktop.durableTurns,
+      target => app.origins.get(target.backend, target.threadId), async (refs, text) => {
+        const session = ingress(context.authenticatedOrigin);
+        if (!session) throw new CommandError(E.ERR_PEER_DISCONNECTED);
+        return app.resources.redeemTurn(session, context.authenticatedOrigin, local(request.target), refs, text);
+      }, read => watchCommand(request, context, read));
+  }
   const app: Application = bindApplication(policy, carrier, {
     ...host,
+    navigationService: ownerCapabilities(desktop.registry).navigation,
     consumedPty(viewer, session, streamId, sessionId, bytes) {
       const lease = terminals.lease(viewer, sessionId, streamId);
       if (!lease || !session.peerRole || session !== ingress(viewer) || !host.permissions().remoteShells
@@ -482,11 +570,17 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     domain: {
       read: (...args) => get().read(...args),
       async dispatch(request, context) {
+        if (request.tag === "turn.start") {
+          if (request.target.durableFiles) return durableFiles(request, context);
+          if (request.typedInput.durableFiles) throw new CommandError(E.ERR_INVALID_REQUEST);
+        }
         const receipt = request.tag === "tcp.lease"
           ? await leaseTarget.run(request.target.serviceId, () => get().dispatch(request, context))
           : await get().dispatch(request, context);
-        if ((request.tag === "turn.start" || request.tag === "turn.steer") && request.typedInput.mountCreatedThreads === false) return receipt;
-        if (receipt.tag === "turn.start" || receipt.tag === "turn.steer" || receipt.tag === "turn.queue") {
+        // Start acceptance is recorded at the single owner effect. Replays
+        // of its receipt must never remount viewers or duplicate queue work.
+        if (request.tag === "turn.start" || (request.tag === "turn.steer" && request.typedInput.mountCreatedThreads === false)) return receipt;
+        if (receipt.tag === "turn.steer" || receipt.tag === "turn.queue") {
           const { backend, threadId } = receipt.target;
           if (receipt.tag === "turn.steer" && receipt.result && isAppServerBackendKind(backend)) {
             if (receipt.result.disposition !== "held") {
@@ -507,28 +601,9 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         return receipt;
       },
       receipt(request, context) {
+        if (request.tag === "turn.start" && request.target.durableFiles) return durableFiles(request, context);
         const receipt = get().receipt(request, context);
-        const { authenticatedOrigin: viewer, callerNamespace } = context;
-        const session = ingress(viewer);
-        if (!session || session.signal.aborted) return receipt;
-        const id = JSON.stringify([owner, durableFederationCallerScope(viewer, callerNamespace), request.requestId]);
-        const prior = commands.get(id);
-        if (prior?.session === session) return receipt;
-        prior?.feed.close();
-        if (commands.size >= 128) commands.values().next().value!.feed.close();
-        const scope = structuredClone(request);
-        const source = publisher.command(viewer, scope, session.signal, () => {
-          if (session !== ingress(viewer)) throw new CommandError(E.ERR_SCOPE_DENIED);
-          const mask = nativeScopes(viewer, owner, capabilities(viewer), host.permissions());
-          return get().receipt(scope, { ...context, grants: context.grants & mask & session.receiveScopes });
-        });
-        function close() {
-          session?.signal.removeEventListener("abort", close);
-          if (commands.get(id)?.feed.close === close) commands.delete(id);
-          source.close();
-        }
-        session.signal.addEventListener("abort", close, { once: true });
-        commands.set(id, { session, feed: { ...source, close }, changed: () => publisher.commandChanged(viewer, scope) });
+        watchCommand(request, context);
         return receipt;
       },
     },
@@ -571,8 +646,10 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     return client;
   };
   const unsubscribe = registry.onEvent(({ backend, notification, federationTarget }) => {
-    if (federationTarget) return;
-    if (notification.method === "thread/turnQueue/updated") {
+    // Active assistant text is overlaid from the committed window. It
+    // cannot invalidate a slow provider read on every keystroke.
+    if (federationTarget || notification.method === "item/agentMessage/delta") return;
+    if (!desktop.durableTurns && notification.method === "thread/turnQueue/updated") {
       const { threadId, queueEntryId, status, turnId } = notification.params;
       if (typeof queueEntryId === "string" && typeof threadId === "string" && typeof status === "string") {
         desktop.turnViewers.queueEntryChanged({ backend, threadId, queueEntryId, status, turnId: turnId ?? undefined });
@@ -585,7 +662,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     }
   });
   const publisher = createDesktopEventPublisher({
-    owner, registry,
+    owner, transcripts: ownerCapabilities(registry).transcripts,
     server: {
       register(viewer, target, source) {
         const unregister = app.subscriptions.register(viewer, target, {
@@ -630,10 +707,13 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     authorized(viewer, target) {
       const caps = capabilities(viewer);
       switch (target.topic) {
-        case "thread": return visible(viewer, target.scope);
+        case "thread": return sessions.get(viewer) === ingress(viewer) && caps.includes("thread_detail")
+          && isAppServerBackendKind(target.scope.backend) && !!target.scope.threadId;
         case "collection": return caps.includes("thread_navigation");
         case "research": return caps.includes("thread_research");
-        case "command": return target.scope.owner === owner && caps.length > 0;
+        case "command": return target.scope.owner === owner && caps.length > 0
+          && (target.scope.tag !== "turn.start" || !target.scope.target.durableFiles
+            || (caps.includes("durable_turn_requests_v1") && caps.includes("turn_control") && caps.includes("turn_input_blobs")));
         case "operator":
         case "notifications":
           return caps.includes(target.topic === "operator" ? "operator_requests" : "agent_notifications")
@@ -805,12 +885,31 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     refreshNative() {
       pending.clear();
       app.refreshNative();
+      // A routed viewer can lose authority while the gateway link stays
+      // alive. Its cached snapshot and unpublished bytes belong to the old
+      // grant even when the exact same route is later restored.
+      for (const [viewer, link] of sessions) {
+        if (ingress(viewer) === link && (link.receiveScopes & 3n) === 3n
+          && capabilities(viewer).includes("thread_detail")) continue;
+        for (const feed of feeds.get(viewer)?.all.values() ?? []) feed.close();
+      }
     },
     client(peer: string) {
       // Test transport identity before authorization. A denied native call
       // must never become an envelope request on the same route.
       if (!app.navigation(peer) && !app.reader(peer)) return;
-      return desktopClient(app, peer, digests, async (request, load) => {
+      const session = ingress(peer);
+      const desktopHistory = (session?.profiles?.get(2) ?? 0) >= 4
+        && (session?.peer === peer || (host.routedThreadsVersion?.(peer) ?? 0) >= 4);
+      return desktopClient(app, peer, digests, desktopHistory, session && (session.profiles?.get(2) ?? 0) >= 3
+        ? (phase = "staging") => {
+          const current = ingress(peer);
+          if (!current || current.signal.aborted || (phase === "staging" && current !== session)) throw new CommandError(E.ERR_PEER_DISCONNECTED);
+          if ((current.profiles?.get(2) ?? 0) < 3 || (current.peerReceiveScopes & durableFileGrants) !== durableFileGrants) {
+            throw new CommandError(E.ERR_SCOPE_DENIED);
+          }
+          return current;
+        } : undefined, async (request, load) => {
         const link = ingress(peer);
         if (!link || link.signal.aborted) throw new CommandError(E.ERR_PEER_DISCONNECTED);
         const id = JSON.stringify([peer, federationReadThreadDedupKey(request)]);
@@ -830,6 +929,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       leaseTarget.disable();
       terminals.dispose();
       unsubscribe();
+      unsubscribeInbox?.();
       for (const watch of commands.values()) watch.feed.close();
       publisher.dispose();
       links.clear();
@@ -848,14 +948,14 @@ type ChangeInterest = {
     : K extends "checkout" ? { resourceId: string } : object)
 }[keyof SubscriptionChange];
 
-function desktopClient(app: Application, peer: string, digests: SubmissionDigests, shareRead: ShareRead) {
+function desktopClient(app: Application, peer: string, digests: SubmissionDigests, desktopHistory: boolean, fileSession: ((phase?: "staging" | "delivery") => Session) | undefined, shareRead: ShareRead) {
   const domain = app.domain(peer);
   const history = app.history(peer);
   const navigation = app.navigation(peer) ?? app.reader(peer);
   if (!domain || !history || !navigation) throw new CommandError(E.ERR_SCOPE_DENIED);
   const transfers = desktopTransfers(app.resources, peer);
   return {
-    peer, domain, history, navigation, transfers, shareRead, digests, resources: app.resources, subscriptions: app.subscriptions,
+    peer, domain, history, desktopHistory, navigation, transfers, shareRead, digests, fileSession, resources: app.resources, subscriptions: app.subscriptions,
     async read<Q extends DomainRead>(query: Q, signal = AbortSignal.timeout(30000)) {
       return unwrap(await domain.read(query, 30000, signal));
     },
@@ -916,19 +1016,28 @@ function desktopClient(app: Application, peer: string, digests: SubmissionDigest
           const state = unwrap(await current.receipt(scope, 5000, signal));
           return { cursor: state.snapshot, state };
         },
+        reinstalled(previous, current) {
+          // A rebuilt log can change the cursor without changing the receipt.
+          const { snapshot: _old, ...before } = previous;
+          const { snapshot: _new, ...after } = current;
+          if (!isDeepStrictEqual(before, after)) changed(current);
+        },
         apply(state, batch) {
           for (const receipt of batch.events) changed(receipt);
           return batch.events.at(-1) ?? state;
         },
       });
     },
-    subscribeThread(thread: ThreadKey, changed: (turn: HistoryWindow["turns"][number]) => void, failed: (error: unknown) => void) {
+    subscribeThread(thread: ThreadKey, changed: (turn: HistoryWindow["turns"][number]) => void, failed: (error: unknown) => void,
+      install?: (page: HistoryWindow) => void) {
       return app.subscriptions.create<null, HistoryWindow["turns"][number]>({
         owner: peer, topic: "thread", scope: thread, failed,
         async read(signal) {
           const current = app.history(peer);
           if (!current) throw new CommandError(E.ERR_PEER_DISCONNECTED);
           const page = unwrap(await current.read({ thread, limit: 1 }, 5000, signal));
+          signal.throwIfAborted();
+          install?.(structuredClone(page));
           return { cursor: page.snapshot, state: null };
         },
         apply(_state, batch) {
@@ -992,11 +1101,16 @@ function desktopClient(app: Application, peer: string, digests: SubmissionDigest
       // its nested command fields while the digest is pending.
       const request = structuredClone(input);
       if (request.owner !== peer) throw new CommandError(E.ERR_SCOPE_DENIED);
-      const payloadHash = await commandHash(request, encodeCbor);
+      // THREADS_CORE v3 uses the V1 inbox hash, verified over reconstructed
+      // bytes at the owner. Transient resource handles never enter identity.
+      const payloadHash = request.tag === "turn.start" && request.target.durableFiles && request.typedInput.durableFiles
+        ? request.payloadHash : await commandHash(request, encodeCbor);
       // File staging may have crossed a reconnect. Resolve the authorized
       // route once before dispatch, then recover only by receipt.
       const route = request.tag === "file.push" ? app.domain(peer) : domain;
       if (!route) throw new CommandError(E.ERR_PEER_DISCONNECTED);
+      const abortCode = () => active.reason?.name === "TimeoutError" ? E.ERR_DEADLINE_EXCEEDED : E.ERR_CANCELLED;
+      if (active.aborted) throw new CommandError(abortCode());
       const result = await route.dispatch({ ...request, payloadHash }, budget, active);
       if (result.ok) return result.value;
       if (result.error.retryable && !active.aborted) {
@@ -1009,10 +1123,27 @@ function desktopClient(app: Application, peer: string, digests: SubmissionDigest
           const found = await app.domain(peer)?.receipt(identity, Math.min(5000, remaining), active);
           if (!found?.ok || !Buffer.from(payloadHash).equals(found.value.payloadHash)) break;
           if (!long || found.value.state === "completed" || found.value.result) return found.value;
-          await waitForReceipt(delay, undefined, { signal: active });
+          try {
+            await waitForReceipt(delay, undefined, { signal: active });
+          } catch (error) {
+            if (!active.aborted) throw error;
+            break;
+          }
         }
       }
-      throw Object.assign(new Error("PWF3 command failed (" + result.error.code + ")"), result.error, { requestId: request.requestId });
+      // Wire retryability applies to recovery reads. A lost dispatch
+      // response without matching evidence is not permission to repeat it.
+      // A local deadline (including time spent staging) aborts the same
+      // RPC signal as explicit cancellation. Only the latter is cancelled.
+      const error = active.aborted ? { code: abortCode(), retryable: false } : result.error;
+      const { code } = error;
+      if (code === E.ERR_PEER_DISCONNECTED || code === E.ERR_PEER_OFFLINE || code === E.ERR_DEADLINE_EXCEEDED
+        || code === E.ERR_INTERNAL || code === E.ERR_STORAGE_IO || code === E.ERR_BACKEND_UNAVAILABLE) {
+        throw Object.assign(new Error("PWF3 command outcome unknown (" + code + "). Check the original receipt before retrying."), {
+          code, requestId: request.requestId, uncertain: true, retryable: false,
+        });
+      }
+      throw Object.assign(new Error("PWF3 command failed (" + code + ")"), error, { requestId: request.requestId });
     },
   };
 }
@@ -1350,7 +1481,7 @@ function handoffService(desktop: Services, input: { automatedInitiator?: boolean
   return service;
 }
 
-function platformServices(host: DesktopHost, pty: DesktopPlatformServices["pty"],
+function platformServices(host: DesktopHost, origins: Application["origins"], pty: DesktopPlatformServices["pty"],
   leaseTarget: AsyncLocalStorage<string>, input: DesktopServices["input"],
   upload: DesktopPlatformServices["messaging"]["upload"]): DesktopPlatformServices {
   const { desktop } = host;
@@ -1416,6 +1547,7 @@ function platformServices(host: DesktopHost, pty: DesktopPlatformServices["pty"]
     workspace: { launchpad: unsupported, remove: unsupported, archive: unsupported, seen: unsupported,
       settle: unsupported, ensure: unsupported, attach: unsupported, detach: unsupported,
       async materialize({ dirId, launchpad, input, messageOrigin, resolveInput, clearDeveloperInstructions, collaborationMode, ...settings }, caller) {
+        if (!caller.threadAuthority) throw new CommandError(E.ERR_SCOPE_DENIED);
         const { clearSkillProfile, ...draft } = launchpad ?? {};
         const sourceInstanceId = caller.authenticatedOrigin;
         const text = input === undefined ? undefined : [{ type: "text" as const, text: input }];
@@ -1434,6 +1566,7 @@ function platformServices(host: DesktopHost, pty: DesktopPlatformServices["pty"]
             ...(clearSkillProfile && { codexSkillProfileId: null }),
           },
         }, {
+          ...origins.launchpad(caller.threadAuthority),
           sourceInstanceId, messageOrigin, resolveInput: resolveInput ?? (text && (async () => text)),
           turnInputSource: federationTurnInputSource(sourceInstanceId, messageOrigin, true),
         });
@@ -1642,13 +1775,23 @@ class SubmissionDigests {
     return digest([owner, tag, target, requestId, request.callerScope]);
   }
 
+  // Unscoped durable starts share one caller ID across targets and input
+  // representations. Keep the existing file key and read older text keys.
+  startKey(owner: string, id: string) {
+    return digest([owner, "turn.start.files", id]);
+  }
+
+  async readStart(record: string, textKey: string) {
+    return await this.read(record) ?? this.read(textKey);
+  }
+
   async read(id: string) {
     const day = 86400000;
     const today = Math.floor(Date.now() / day);
     for (let n = today; n >= today - DURABLE_TURN_REQUEST_RETENTION_MS / day; n--) {
       try {
         const data = await readFile(join(this.root, String(n), id), "utf8");
-        const record = JSON.parse(data) as { hash: string; native: string; expires: number };
+        const record = JSON.parse(data) as { hash: string; native: string; expires: number; files?: true };
         if (!/^[a-f0-9]{64}$/.test(record.hash) || !/^[a-f0-9]{64}$/.test(record.native)) throw new CommandError(E.ERR_CONFLICT);
         if (record.expires > Date.now()) return record;
       } catch (error) {
@@ -1670,10 +1813,11 @@ class SubmissionDigests {
         }
       }
     }
-    const native = Buffer.from(await commandHash(command, encodeCbor)).toString("hex");
+    const native = command.tag === "turn.start" && command.target.durableFiles ? hash
+      : Buffer.from(await commandHash(command, encodeCbor)).toString("hex");
     const expires = Number(command.createdAtMs) + DURABLE_TURN_REQUEST_RETENTION_MS;
     const temp = join(folder, randomUUID());
-    await writeFile(temp, JSON.stringify({ hash, native, expires }), { mode: 0o600, flag: "wx" });
+    await writeFile(temp, JSON.stringify({ hash, native, expires, ...(command.tag === "turn.start" && command.target.durableFiles && { files: true }) }), { mode: 0o600, flag: "wx" });
     await rename(temp, join(folder, id));
   }
 
@@ -1683,6 +1827,7 @@ class SubmissionDigests {
       if (active.hash !== hash) throw new CommandError(E.ERR_CONFLICT);
       return active.result;
     }
+    if (this.pending.size >= 128) throw new CommandError(E.ERR_SCOPE_DENIED);
     const result = submit();
     this.pending.set(id, { hash, result });
     try { return await result; }
@@ -1706,9 +1851,20 @@ async function readReceipt(client: Client, key: RequestKey, tag: TurnReceipt["ta
 }
 
 async function recoverDurable(client: Client, request: RequestKey, tag: TurnReceipt["tag"]) {
-  const saved = await client.digests.read(client.digests.key(durableLookup(client, request, tag)));
+  const key = client.digests.key(durableLookup(client, request, tag));
+  const saved = tag === "turn.start" && request.callerScope === undefined
+    ? await client.digests.readStart(client.digests.startKey(client.peer, request.id), key)
+    : await client.digests.read(key);
   // The full owner service admits richer submissions and owns their lookup.
   if (!saved) return undefined;
+  if (saved.files) {
+    if (!client.fileSession) return undefined;
+    client.fileSession();
+    const receipt = await fileReceipt(client, request);
+    if (!receipt) return null;
+    if (Buffer.from(receipt.payloadHash).toString("hex") !== saved.hash) throw new DurableTurnRequestError("request_conflict");
+    return durableReceipt(receipt, saved.hash);
+  }
   const receipt = await readReceipt(client, request, tag);
   if (!receipt) return null;
   const actual = Buffer.from(receipt.payloadHash).toString("hex");
@@ -1717,13 +1873,83 @@ async function recoverDurable(client: Client, request: RequestKey, tag: TurnRece
   return durableReceipt(receipt, saved.hash);
 }
 
+async function fileReceipt(client: Client, request: RequestKey) {
+  const lookup = durableLookup(client, request, "turn.start");
+  if (lookup.tag !== "turn.start") unsupported();
+  lookup.target.durableFiles = true;
+  const result = await client.domain.receipt(lookup, 5000, AbortSignal.timeout(5000));
+  if (!result.ok && result.error.code === E.ERR_RESOURCE_NOT_FOUND) return null;
+  const receipt = unwrap(result);
+  if (receipt.tag !== "turn.start" || !receipt.target.durableFiles) throw new CommandError(E.ERR_CONFLICT);
+  return receipt;
+}
+
+async function submitFiles(client: Client, submission: Input<"submitTurnRequest">,
+  layout: NonNullable<ReturnType<typeof durableFileLayout>>) {
+  const session = client.fileSession?.() ?? unsupported();
+  const { request, clientRequest } = submission;
+  const { id, payloadHash, createdAt } = clientRequest;
+  const canonical = canonicalDurableTurnRequest(client.peer, submission);
+  if (Buffer.byteLength(canonical) > 65536) throw new DurableTurnRequestError("request_too_large");
+  if (createHash("sha256").update(canonical).digest("hex") !== payloadHash) throw new DurableTurnRequestError("request_hash_mismatch");
+  if (clientRequest.version !== 1 || !Number.isSafeInteger(createdAt) || createdAt > Date.now() + 300000
+    || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id)) throw new DurableTurnRequestError("request_invalid");
+  if (createdAt + DURABLE_TURN_REQUEST_RETENTION_MS <= Date.now()) throw new DurableTurnRequestError("request_expired");
+  const key = { ...identity(request), id };
+  const record = client.digests.startKey(client.peer, id);
+  // Staging belongs to this link. Once dispatched, the RPC reports link
+  // loss and may look up the receipt on a new link within the same deadline.
+  const deadline = AbortSignal.timeout(60000);
+  const signal = AbortSignal.any([session.signal, deadline]);
+  const result = await client.digests.run(record, payloadHash, async () => {
+    const saved = await client.digests.readStart(record, client.digests.key(durableLookup(client, key, "turn.start")));
+    client.fileSession?.();
+    if (saved && (!saved.files || saved.hash !== payloadHash)) throw new DurableTurnRequestError("request_conflict");
+    // A gateway can negotiate v3 on its inbound link while its next hop
+    // still speaks v2. Verify the end-to-end lookup before reserving bytes.
+    if (saved || session.peer !== client.peer) {
+      const prior = await fileReceipt(client, key);
+      if (prior) {
+        if (Buffer.from(prior.payloadHash).toString("hex") !== payloadHash) throw new DurableTurnRequestError("request_conflict");
+        // A committed admission can survive a crash before claim. Only this
+        // state needs the original payload again. A queued ACK has a result.
+        if (prior.state !== "accepted" || prior.result) return prior;
+      }
+    }
+    const { text, files, ...durableFiles } = layout;
+    const staged = prepareDurableFiles(files, text, signal);
+    const resources = await staged.upload(client.resources, client.peer, identity(request));
+    try {
+      client.fileSession?.();
+      const command: Dispatch = {
+        owner: client.peer, requestId: id, payloadHash: Buffer.from(payloadHash, "hex"),
+        createdAtMs: BigInt(createdAt), target: { ...identity(request), durableFiles: true },
+        tag: "turn.start", typedInput: { ...composerSettings(request), input: text, queuePolicy: "queue", resources, durableFiles },
+      };
+      if (!saved) await client.digests.save(record, payloadHash, command);
+      client.fileSession?.();
+      return await client.command(command, deadline);
+    } catch (error) {
+      const cleanup = AbortSignal.timeout(5000);
+      await Promise.allSettled(resources.map(ref => client.resources.releaseUpload(ref, cleanup)));
+      throw error;
+    }
+  });
+  client.fileSession?.("delivery");
+  if (result.tag !== "turn.start" || !result.target.durableFiles
+    || Buffer.from(result.payloadHash).toString("hex") !== payloadHash) throw new DurableTurnRequestError("request_conflict");
+  const receipt = durableReceipt(result, payloadHash);
+  if ("operation" in receipt) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+  return receipt;
+}
+
 function durableReceipt(receipt: TurnReceipt, hash: string): DurableTurnReceipt | DurableSteerReceipt {
   const { backend, threadId } = receipt.target;
   if (!isAppServerBackendKind(backend) || !receipt.queueEntryId) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
   const digest = Buffer.from(receipt.payloadHash).toString("hex");
   const base: DurableTurnReceipt = {
     version: 1, id: receipt.requestId, ownerInstanceId: receipt.owner, backend, threadId,
-    payloadHash: hash, nativePayloadHash: digest, queueEntryId: receipt.queueEntryId,
+    payloadHash: hash, ...(receipt.tag === "turn.start" && receipt.target.durableFiles ? {} : { nativePayloadHash: digest }), queueEntryId: receipt.queueEntryId,
     acceptedAt: Number(receipt.acceptedAtMs), updatedAt: Number(receipt.updatedAtMs),
     expiresAt: Number(receipt.expiresAtMs), state: receipt.state, outcome: receipt.outcome,
   };
@@ -1733,7 +1959,8 @@ function durableReceipt(receipt: TurnReceipt, hash: string): DurableTurnReceipt 
       ok: true, disposition: "steered", requestId: base.id, backend, threadId, turnId,
     } : undefined };
   }
-  if (turnId) base.result = { backend, threadId, turnId, queueStatus: "started", queueEntryId: base.queueEntryId };
+  if (turnId) base.result = { backend, threadId, turnId,
+    queueStatus: receipt.state === "accepted" ? "queued" : "started", queueEntryId: base.queueEntryId };
   return base;
 }
 
@@ -1764,10 +1991,12 @@ async function submitDurable(client: Client, submission: Durable) {
       ...(request.factoryBuilderIsolation && { factoryBuilderIsolation: request.factoryBuilderIsolation }),
     } };
   try {
-    const record = client.digests.key(command);
+    const key = client.digests.key(command);
+    const shared = command.tag === "turn.start" && callerScope === undefined;
+    const record = shared ? client.digests.startKey(client.peer, id) : key;
     const result = await client.digests.run(record, payloadHash, async () => {
-      const saved = await client.digests.read(record);
-      if (saved && saved.hash !== payloadHash) throw new DurableTurnRequestError("request_conflict");
+      const saved = shared ? await client.digests.readStart(record, key) : await client.digests.read(record);
+      if (saved && (saved.files || saved.hash !== payloadHash)) throw new DurableTurnRequestError("request_conflict");
       if (!saved) await client.digests.save(record, payloadHash, command);
       return client.command(command);
     });
@@ -1783,37 +2012,69 @@ async function submitDurable(client: Client, submission: Durable) {
   }
 }
 
-async function transcript(client: Client, thread: ThreadKey, turnId: string, items: HistorySegment[], signal: AbortSignal) {
+const historyPrefix = "pwf3:turn:";
+
+async function transcript(client: Client, thread: ThreadKey, turnId: string, items: HistorySegment[], signal: AbortSignal, desktop = false) {
   const entries: AppServerThreadEntry[] = [];
   const messages: AppServerThreadMessage[] = [];
-  const turn = { id: turnId };
-  for (const { itemId, role, content } of items) {
-    let entry = entries.at(-1);
-    if (!entry || entry.id !== itemId) {
-      if (role === "user" || role === "assistant") {
-        entry = { type: "message", id: itemId, role, text: "", turn };
-        messages.push(entry);
+  const downloaded = new Map<string, string>();
+  for (let i = 0; i < items.length;) {
+    const { itemId, role } = items[i]!;
+    const start = i;
+    while (items[i]?.itemId === itemId && items[i]?.entry) i++;
+    const entry = i > start ? decodeEntry(turnId, items.slice(start, i)) : undefined;
+    const text: string[] = [];
+    const images = new Map<number, string>();
+    const resources = new Map<number, ResourceRef>();
+    const slots = entry ? validateImageSlots(entry) : 0;
+    let offset = 0;
+    while (items[i]?.itemId === itemId) {
+      const part = items[i++]!;
+      if (part.entry) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+      if (typeof part.content === "string") {
+        if (resources.size || part.offset !== offset || (entry && (entry.type !== "message" || entry.role !== part.role))) {
+          throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+        }
+        text.push(part.content);
+        offset += Buffer.byteLength(part.content);
       } else {
-        entry = { type: "activity", id: itemId, turn, summary: "", details: [] };
+        const ref = part.content;
+        if (!MCP_RESOURCE_IMAGE_MIME_TYPES.has(ref.mediaType)) unsupported();
+        const slot = desktop ? part.offset - offset - 1 : resources.size;
+        if (desktop && (!Number.isSafeInteger(slot) || slot < 0 || slot >= slots || resources.has(slot))) {
+          throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+        }
+        resources.set(slot, ref);
       }
+    }
+    for (const [slot, ref] of resources) {
+      let url = downloaded.get(ref.transferId);
+      if (!url) {
+        const { bytes } = await client.transfers.transcriptMedia(thread, turnId, ref, signal);
+        url = "data:" + ref.mediaType + ";base64," + Buffer.from(bytes).toString("base64");
+        downloaded.set(ref.transferId, url);
+      }
+      images.set(slot, url);
+    }
+    const content = text.join("");
+    if (entry) {
+      if (entry.type === "message") {
+        entry.text = content;
+        messages.push(entry);
+      }
+      installImages(entry, images);
       entries.push(entry);
-    }
-    if (typeof content === "string") {
-      if (entry.type === "message") {
-        entry.text += content;
-        entry.parts?.push({ type: "text", text: content });
-      } else if (entry.type === "activity") entry.summary += content;
-    } else {
-      if (!MCP_RESOURCE_IMAGE_MIME_TYPES.has(content.mediaType)) unsupported();
-      const { bytes } = await client.transfers.transcriptMedia(thread, turnId, content, signal);
-      const image = { type: "image" as const, url: "data:" + content.mediaType + ";base64," + Buffer.from(bytes).toString("base64") };
-      if (entry.type === "message") {
-        entry.parts ??= entry.text ? [{ type: "text", text: entry.text }] : [];
-        entry.parts.push(image);
-      } else if (entry.type === "activity") {
-        entry.details.push({ id: content.transferId, kind: "read", label: content.name, images: [image] });
-      }
-    }
+    } else if (role === "user" || role === "assistant") {
+      // Newly committed live text may precede its first provider entry.
+      const message: AppServerThreadEntry = { type: "message", id: itemId, role, text: content, turn: { id: turnId } };
+      if (images.size) message.parts = [{ type: "text", text: content }, ...Array.from(images.values(), url => ({ type: "image" as const, url }))];
+      entries.push(message);
+      messages.push(message);
+    } else if (!desktop && messages.length) {
+      const message = messages.at(-1)!;
+      message.parts ??= [{ type: "text", text: message.text }];
+      for (const url of images.values()) message.parts.push({ type: "image", url });
+    } else throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
   }
   return { entries, messages };
 }
@@ -1917,37 +2178,6 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
       ...admission(client), tag: "model.record", target: { owner: client.peer }, typedInput: { backend, model, ...(effort !== undefined && { effort }) },
     });
     if (result.outcome !== "completed") throw new Error("Model selection was not recorded.");
-  }
-
-  override async getNavigationQueryPage(...args: Parameters<Backend["getNavigationQueryPage"]>) {
-    const client = this.native();
-    if (!client || args[0].consumer !== "main-sidebar" || args[0].query.kind !== "lens") return super.getNavigationQueryPage(...args);
-    return new Pwf3DesktopNavigation(client.navigation, client.peer, args[1]).page({ ...args[0], pageSize: args[0].pageSize ?? 100 });
-  }
-
-  override async getNavigationSelectedDetail(...args: Parameters<Backend["getNavigationSelectedDetail"]>) {
-    const client = this.native();
-    if (!client) return super.getNavigationSelectedDetail(...args);
-    const [request, options] = args;
-    if (request.includeWorkspaceConfiguration || request.collection) return super.getNavigationSelectedDetail(...args);
-    const navigation = new Pwf3DesktopNavigation(client.navigation, client.peer, options);
-    try {
-      return await navigation.selected(request);
-    } catch (error) {
-      // Archived identities are absent from the active inventory. Only
-      // the owner's read-only link lookup can establish this distinction.
-      if (request.lookup || !(error instanceof Error && "code" in error
-        && error.code === E.ERR_SCOPE_DENIED)) throw error;
-      const detail = await navigation.selected({ protocol: 2, ref: request.ref, lookup: "thread-link" });
-      if (detail.identity !== "archived") throw error;
-      return { ...detail, lookup: undefined };
-    }
-  }
-
-  override async getNavigationQueueProjection(...args: Parameters<Backend["getNavigationQueueProjection"]>) {
-    const client = this.native();
-    if (!client) return super.getNavigationQueueProjection(...args);
-    return new Pwf3DesktopNavigation(client.navigation, client.peer, args[1]).queue(args[0]);
   }
 
   override async setThreadJobMonitorCreation(request: Input<"setThreadJobMonitorCreation">) {
@@ -2097,57 +2327,86 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   }
 
   override async readThread(request: Input<"readThread">): ReturnType<Backend["readThread"]> {
-    const client = this.native();
-    if (!client || !representable(request, "limit", "before", "federationTarget")) return super.readThread(request);
-    return client.shareRead(request, () => this.readNativeThread(client, request));
+    const native = this.engines().native();
+    if (native) return native.history(request);
+    if (request.before?.startsWith(historyPrefix)) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+    return super.readThread(request);
+  }
+
+  protected override nativeHistory(client: Client) {
+    return async (request: Input<"readThread">) => {
+      const anchored = request.before?.startsWith(historyPrefix);
+      // Only Codex can redeem native transcript image slots. Select the
+      // inline representation before the first read, even on rich peers.
+      if ((request.backend ?? "codex") !== "codex" || !client.desktopHistory
+        || !representable(request, "limit", "before", "federationTarget")
+        || (request.before !== undefined && !anchored)
+        || (request.limit !== undefined && (!Number.isInteger(request.limit) || request.limit < 1 || request.limit > 200))) {
+        if (anchored) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+        return super.readThread(request);
+      }
+      return client.shareRead(request, () => this.readNativeThread(client, request));
+    };
   }
 
   private async readNativeThread(client: Client, request: Input<"readThread">): ThreadRead {
     const backend = request.backend ?? "codex";
     const thread = { threadId: request.threadId, backend };
     const signal = AbortSignal.timeout(30000);
-    const page = unwrap(await client.history.read({
-      thread, limit: Math.max(1, Math.min(200, request.limit ?? 20)),
-      ...(request.before && { beforeTurnId: request.before }),
-    }, 30000, signal));
-    const entries: AppServerThreadEntry[] = [];
-    const messages: AppServerThreadMessage[] = [];
-    for (const turn of page.turns) {
-      const { turnId, items, gapAfterOffset } = turn;
-      if (gapAfterOffset !== undefined) {
-        let cursor = page.gapCursor;
-        if (!cursor || !gapAfterOffset || gapAfterOffset >= items.length) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
-        const suffix = items.splice(gapAfterOffset);
-        const seen = new Set<string>();
-        while (cursor) {
-          const token = Buffer.from(cursor).toString("hex");
-          if (seen.has(token) || seen.size >= 256) throw new CommandError(E.ERR_CURSOR_EXPIRED);
-          seen.add(token);
-          const more: HistoryWindow = unwrap(await client.history.read({ thread, limit: 1, gapCursor: cursor }, 30000, signal));
-          const inside = more.turns[0];
-          if (more.snapshot.epoch !== page.snapshot.epoch || more.snapshot.seq !== page.snapshot.seq
-            || inside?.turnId !== turnId || !inside.items.length) throw new CommandError(E.ERR_CURSOR_EXPIRED);
-          items.push(...inside.items);
-          cursor = more.gapCursor;
-        }
-        items.push(...suffix);
+    const turns: Awaited<ReturnType<typeof transcript>>[] = [];
+    const limit = request.limit ?? 20;
+    let before = request.before?.slice(historyPrefix.length);
+    let snapshot: ReplayCursor | undefined;
+    const seen = new Set<string>();
+    if (before) seen.add(before);
+    let bytes = 0;
+    do {
+      const page = unwrap(await client.history.read({
+        thread, limit: limit - turns.length, desktop: true, ...(before && { beforeTurnId: before }),
+      }, 30000, signal));
+      if (snapshot && (snapshot.epoch !== page.snapshot.epoch || snapshot.seq !== page.snapshot.seq)) {
+        throw new CommandError(E.ERR_CURSOR_EXPIRED);
       }
-      // Non-message origins include summaries and individual tool details.
-      // Only the owner replay has the full entries and parent relationships.
-      if (items.some(item => item.origin !== "message")) return super.readThread(request);
-      const part = await transcript(client, thread, turnId, items, signal);
-      entries.push(...part.entries);
-      messages.push(...part.messages);
-    }
-    return {
+      snapshot = page.snapshot;
+      for (const turn of page.turns.reverse()) {
+        if (seen.has(turn.turnId)) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+        seen.add(turn.turnId);
+        const items = unwrap(await fillHistoryTurn(page, turn, gapCursor =>
+          client.history.read({ thread, limit: 1, desktop: true, gapCursor }, 30000, signal)));
+        const transfers = new Map<string, ResourceRef>();
+        for (const item of items) {
+          bytes += 128 + (item.entry?.length ?? 0);
+          const ref = item.content;
+          if (typeof ref === "string") bytes += 2 * ref.length;
+          else {
+            const prior = transfers.get(ref.transferId);
+            if (!prior) {
+              transfers.set(ref.transferId, ref);
+              bytes += Number(ref.length);
+            } else if (prior.owner !== ref.owner || prior.purpose !== ref.purpose || prior.length !== ref.length
+              || prior.mediaType !== ref.mediaType || prior.lifetime !== ref.lifetime || !Buffer.from(prior.digest).equals(ref.digest)) {
+              throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+            }
+          }
+          if (bytes > 32 * 1024 * 1024) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
+        }
+        turns.push(await transcript(client, thread, turn.turnId, items, signal, true));
+      }
+      before = page.earlierTurnId;
+      if (before && before !== page.turns.at(-1)?.turnId) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    } while (before && turns.length < limit);
+    turns.reverse();
+    const entries = turns.flatMap(turn => turn.entries);
+    const messages = turns.flatMap(turn => turn.messages);
+    return this.transformReadThreadResponse({
       ...thread, fetchedAt: Date.now(),
       replay: {
         entries, messages,
         lastUserMessage: messages.findLast(m => m.role === "user")?.text,
         lastAssistantMessage: messages.findLast(m => m.role === "assistant")?.text,
-        pagination: { supportsPagination: true, hasPreviousPage: !!page.earlierTurnId, previousCursor: page.earlierTurnId },
+        pagination: { supportsPagination: true, hasPreviousPage: !!before, previousCursor: before && historyPrefix + before },
       },
-    };
+    });
   }
 
   override async readTurnAssistantReply(request: Input<"readTurnAssistantReply">) {
@@ -2159,7 +2418,6 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
       thread, turnId: request.turnId, text: request.text, itemId: request.itemId,
     }, 30000, signal));
     if (!items) return { message: null };
-    if (items.some(item => item.origin !== "message")) return super.readTurnAssistantReply(request);
     const result = await transcript(client, thread, request.turnId, items, signal);
     return { message: result.messages[0] ?? null };
   }
@@ -2214,21 +2472,26 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     });
   }
 
-  override async submitTurnRequest(request: Input<"submitTurnRequest">) {
-    const client = this.native();
-    if (!client || !nativeDurable(request, false)) return super.submitTurnRequest(request);
-    const result = await submitDurable(client, request);
-    if ("operation" in result) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
-    return result;
-  }
-
-  override async getTurnRequest(request: Input<"getTurnRequest">) {
-    const client = this.native();
-    const result = client && await recoverDurable(client, request, "turn.start");
-    if (result === undefined) return super.getTurnRequest(request);
-    if (!result) return null;
-    if ("operation" in result) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
-    return result;
+  protected override nativeTurns(client: Client, legacy: TurnEngine): TurnEngine {
+    return {
+      start: request => this.nativeStart(client, request),
+      submit: async input => {
+        const request = structuredClone(input);
+        const layout = client.fileSession && durableFileLayout(request);
+        if (layout) return submitFiles(client, request, layout);
+        if (!nativeDurable(request, false)) return legacy.submit(request);
+        const result = await submitDurable(client, request);
+        if ("operation" in result) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+        return result;
+      },
+      get: async request => {
+        const result = await recoverDurable(client, request, "turn.start");
+        if (result === undefined) return legacy.get(request);
+        if (!result) return null;
+        if ("operation" in result) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+        return result;
+      },
+    };
   }
 
   override async submitSteerRequest(request: Input<"submitSteerRequest">) {
@@ -2275,9 +2538,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     }
   }
 
-  override async startTurn(request: Input<"startTurn">): ReturnType<Backend["startTurn"]> {
-    const client = this.native();
-    if (!client) return super.startTurn(request);
+  private async nativeStart(client: Client, request: Input<"startTurn">): ReturnType<Backend["startTurn"]> {
     const result = await this.submitInput(client, request, request.queueEntryId);
     if (result.tag !== "turn.start" || result.outcome === "failed" || result.outcome === "cancelled"
       || (!result.result && !(result.state === "accepted" && result.queueEntryId))) throw new Error("Turn submission was not confirmed.");
@@ -2307,18 +2568,6 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     });
     if (result.outcome !== "completed") throw new Error("Interrupt was not confirmed.");
     return { backend: request.backend, threadId: request.threadId, turnId: request.turnId };
-  }
-
-  override async renameThread(request: Input<"renameThread">) {
-    const client = this.native();
-    if (!client) return super.renameThread(request);
-    const result = await client.command({
-      ...admission(client), tag: "thread.rename", target: identity(request), typedInput: {
-        title: request.name, ...(request.expectedName !== undefined && { expectedName: request.expectedName }),
-      },
-    });
-    if (result.outcome !== "completed") throw new Error("Rename was not confirmed.");
-    return { backend: request.backend, threadId: request.threadId, renamedAt: Number(result.updatedAtMs) };
   }
 
   override async cancelThreadContentSearch(request: Input<"cancelThreadContentSearch">) {

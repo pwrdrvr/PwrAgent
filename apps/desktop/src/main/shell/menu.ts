@@ -33,6 +33,8 @@ const REMOTE_INSTANCES_LABEL = "Remote Instances";
 const OTHER_PROFILES_LABEL = "Other Profiles";
 
 export const ACTIVE_PROFILE_MENU_ITEM_ID = "active-profile";
+/** The Profiles menu's All Machines row, checked while that window is focused. */
+export const ALL_MACHINES_MENU_ITEM_ID = "all-machines";
 
 export type ApplicationMenuProfile = Pick<
   DesktopPwrAgentProfileSummary,
@@ -46,6 +48,7 @@ export type ApplicationMenuActions = {
   /** The Automations screen in a local main window. */
   openAutomations: () => void;
   openDocumentation: () => void | Promise<void>;
+  openAllMachinesWindow?: () => void;
   openFederationWindow: (peer: ApplicationMenuFederationPeer) => void;
   openIssueReporter: () => void | Promise<void>;
   /** Settings → Profiles with the create form already open. */
@@ -94,6 +97,8 @@ export type ApplicationMenuOptions = {
   federationPeers: ApplicationMenuFederationPeer[];
   /** A remote instance's window is focused, so no local profile is checked. */
   focusedRemoteWindow?: boolean;
+  /** The consolidated All Machines window is focused. */
+  focusedAllMachinesWindow?: boolean;
   /** Wall-clock timestamp for profile recency filtering (defaults to Date.now()). */
   now?: number;
   profiles: ApplicationMenuProfile[];
@@ -325,7 +330,7 @@ function buildProfilesMenu(options: ApplicationMenuOptions): MenuItemConstructor
       // Each profile runs in its own process with its own menu bar, so a
       // local window's profile is the active one. A focused remote window
       // runs a peer's profile, which none of these rows is.
-      checked: profile.active && !options.focusedRemoteWindow,
+      checked: profile.active && !options.focusedRemoteWindow && !options.focusedAllMachinesWindow,
       accelerator: digit === undefined ? undefined : `CmdOrCtrl+${digit}`,
       click: () => {
         void options.actions.openProfile(profile.name);
@@ -399,8 +404,24 @@ function buildFederationPeerItems(
     },
   }));
 
+  const allMachinesItem: MenuItemConstructorOptions[] = options.actions.openAllMachinesWindow
+    ? [
+        {
+          id: ALL_MACHINES_MENU_ITEM_ID,
+          label: "All Machines",
+          type: "checkbox",
+          checked: Boolean(options.focusedAllMachinesWindow),
+          accelerator: menuAccelerator(options, "window.open_all_machines"),
+          click: () => {
+            options.actions.openAllMachinesWindow?.();
+          },
+        },
+      ]
+    : [];
+
   return [
     { label: REMOTE_INSTANCES_LABEL, enabled: false },
+    ...allMachinesItem,
     ...peerItems,
     // Where this machine's threads can go: with the machines that take them.
     { label: "Move Work to Another Machine…", click: options.actions.openMoveWork },

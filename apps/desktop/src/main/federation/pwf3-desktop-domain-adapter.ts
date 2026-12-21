@@ -1,3 +1,4 @@
+import { OwnerOperationError, type OwnerOperationContext, type OwnerThreadService, type TurnContext, type OwnerTurns } from "@pwragent/owner-core/owner-capabilities";
 import { REMOTE_PROJECT_CLONE_CANCELLED_MESSAGE } from "@pwragent/shared/contracts/remote-projects";
 import { createHash } from "node:crypto";
 import { isAbsolute } from "node:path";
@@ -290,10 +291,14 @@ type Policy = {
   capabilities(viewer: string): readonly FederationCapability[];
   // Check the complete target (including nested targets and any revisions)
   // on the owner. Receipt lookups have no typedInput.
-  authorize(context: OwnerContext, request: Request): boolean;
+  authorize(context: OwnerContext, request: Request, caps: readonly FederationCapability[]): boolean;
 };
 
 export type DesktopDomainOptions = Policy & {
+  threadService?: OwnerThreadService;
+  turnService?: OwnerTurns;
+  accepted?(viewer: string, thread: ReturnType<typeof local>, outcome: import("./turn-input-viewers").TurnInputOutcome): void;
+  origin?: OwnerOperationContext["origin"];
   owner: string;
   // Supply SqliteCommandReceiptStore from the profile's storage adapter.
   store: CommandReceiptStore;
@@ -329,8 +334,8 @@ export type DesktopDomainOptions = Policy & {
     owns(viewer: string, session: string, lease: string, stream?: number): boolean;
   };
   // The composition root owns the durable link-origin index.
-  stampOrigin?(viewer: string, created: ThreadKey): void;
-  allowExecutionOverrides?(context: OwnerContext, request: Dispatch): boolean;
+  recordCreation?(authority: NonNullable<OwnerContext["threadAuthority"]>, created: ThreadKey): void;
+  allowExecutionOverrides?(context: OwnerContext, request: Dispatch, caps: readonly FederationCapability[]): boolean;
   // Resolve only owner-verified, caller/target-bound references. An absent
   // resolver disables submissions with resources, never strips them.
   input?(context: OwnerContext, thread: ThreadKey, text: string, refs: ResourceRef[]): Promise<AppServerTurnInputItem[]>;
@@ -408,6 +413,7 @@ function queueProgress(registry: Registry, update: DomainDispatcher["receipts"][
     thread: ThreadKey;
     queuedCommand: boolean;
     observed: boolean;
+    startedTurnId: string | undefined;
     timer: NodeJS.Timeout;
   }>();
   let unsubscribe: (() => void) | undefined;
@@ -420,7 +426,7 @@ function queueProgress(registry: Registry, update: DomainDispatcher["receipts"][
     }
   }
   return async <T extends { status: string }>(work: CommandWork, thread: ThreadKey, queuedCommand: boolean,
-    submit: () => Promise<T>): Promise<T> => {
+    submit: () => Promise<T>) => {
     unsubscribe ??= registry.onEvent(({ backend, federationTarget, notification }) => {
       if (federationTarget || notification.method !== "thread/turnQueue/updated") return;
       const { queueEntryId, threadId, status, turnId, terminalStatus } = notification.params;
@@ -431,6 +437,7 @@ function queueProgress(registry: Registry, update: DomainDispatcher["receipts"][
       const result = item.queuedCommand ? { queueEntryId } : turnId ? { turnId } : undefined;
       try {
         if (status === "started" && turnId) {
+          item.startedTurnId = turnId;
           update(item.work, { state: "dispatched", result });
         } else if (status === "failed") {
           // As in DurableTurnRequestService, a lost submission ACK cannot
@@ -453,12 +460,12 @@ function queueProgress(registry: Registry, update: DomainDispatcher["receipts"][
       }
     });
     const timer = setTimeout(() => forget(work.workId), DURABLE_TURN_REQUEST_RETENTION_MS).unref();
-    const item = { work, thread, queuedCommand, observed: false, timer };
+    const item = { work, thread, queuedCommand, observed: false, startedTurnId: undefined, timer };
     pending.set(work.workId, item);
     try {
       const result = await submit();
       if (result.status === "busy") forget(work.workId);
-      return result;
+      return { result, progress: item };
     } catch (error) {
       // Validation may throw before enqueue. Conversely an overlay write can
       // throw after admission, when the registry still owns the queued work.
@@ -480,6 +487,26 @@ export function omitUndefinedFields<T extends object>(result: T): T {
   }
   omit(copy);
   return copy;
+}
+
+export function nativeTurnContext(owner: string, caller: OwnerContext,
+  origin: NonNullable<DesktopDomainOptions["origin"]>, executing = false): TurnContext {
+  const principal = caller.authenticatedOrigin;
+  return {
+    owner, principal, route: caller.route ?? [principal], delegatedNamespace: caller.callerNamespace,
+    ...(!executing && { deadlineAt: caller.deadlineAt, signal: caller.signal }),
+    current() {
+      const live = caller.currentAccess?.();
+      if (!live) return;
+      const grants = live.grants & caller.grants;
+      return {
+        control: (grants & 7n) === 7n && live.caps.includes("turn_control"),
+        durable: live.caps.includes("durable_turn_requests_v1"),
+        attachments: !!(grants & 512n) && live.caps.includes("turn_input_blobs"),
+      };
+    },
+    allows: target => !!caller.currentAccess?.()?.threadAuthority?.allows(() => [origin(target)]),
+  };
 }
 
 function registryWrites(registry: Registry, options: DesktopDomainOptions,
@@ -511,15 +538,15 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
         if (cwd && cwd !== project.path) return failed;
         cwd = project.path;
       }
-      if (!options.stampOrigin) return failed;
+      if (!options.recordCreation || !context.threadAuthority) return failed;
       const created = await registry.startThread({ ...settings, backend, cwd, directoryKey: projectKey, rejectExecutionModePromotion: true });
       const result = { backend: created.backend, threadId: created.threadId };
-      options.stampOrigin(context.authenticatedOrigin, result);
+      options.recordCreation(context.threadAuthority, result);
       if (title !== undefined) await registry.renameThread({ ...result, name: title });
       return { ...completed, result: omitUndefinedFields(created) };
     },
     async threadFork(thread, { turnId, title, projectKey, ...settings }, context) {
-      if (!options.stampOrigin) return failed;
+      if (!options.recordCreation || !context.threadAuthority) return failed;
       const project = projectKey === undefined ? undefined : (await options.inventory?.(
         context.authenticatedOrigin, new AbortController().signal,
       ))?.index.directories.find(dir => dir.key === projectKey);
@@ -532,13 +559,9 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
         backend: local(thread).backend, sourceThreadId: thread.threadId, lastTurnId: turnId,
       });
       const result = { backend: fork.backend, threadId: fork.threadId };
-      options.stampOrigin(context.authenticatedOrigin, result);
+      options.recordCreation(context.threadAuthority, result);
       if (title !== undefined) await registry.renameThread({ ...result, name: title });
       return { ...completed, result: omitUndefinedFields(fork) };
-    },
-    async threadRename(thread, { title, expectedName }) {
-      await registry.renameThread({ ...local(thread), name: title, ...(expectedName !== undefined && { expectedName }) });
-      return completed;
     },
     async threadLock(thread, { enabled }, context) {
       await registry.setThreadLock({ ...local(thread), locked: enabled }, {
@@ -580,6 +603,14 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
     async turnStart(thread, message, context, work) {
       const target = local(thread);
       const items = await input(context, target, message);
+      const run = <T>(submit: () => Promise<T>) => options.turnService && options.origin
+        ? options.turnService.start(nativeTurnContext(options.owner, context, options.origin, true), target, submit) : submit();
+      const accepted = (turnId?: string) => {
+        if (message.mountCreatedThreads !== false) {
+          options.accepted?.(context.authenticatedOrigin, target, turnId
+            ? { kind: "turn", turnId } : { kind: "queued", queueEntryId: work.workId });
+        }
+      };
       const { queuePolicy, input: _text, resources: _refs, messageOrigin: claimed, mountCreatedThreads: _mount,
         acpRuntime, clearDeveloperInstructions, collaborationMode, ...rest } = message;
       const settings = {
@@ -599,16 +630,18 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
         // The idle path forwards the queue entry directly, unlike submitTurn
         // which translates queueEntryId and takes the source separately.
         const entry = { ...settings, ...target, messageOrigin, input: items, origin, id: work.workId, turnInputSource };
-        const result = await track(work, target, false, () => registry.submitTurnIfIdle(entry));
+        const { result } = await track(work, target, false, () => run(() => registry.submitTurnIfIdle(entry)));
         if (result.status === "busy") return failed;
+        accepted(result.turnId);
         if (turnInputSource === "federation") {
           await registry.unsnoozeThreadAndAncestorsOnOperatorReply(target.backend, target.threadId);
         }
         return { state: "dispatched", result: { turnId: result.turnId } };
       }
-      const result = await track(work, target, false, () => registry.submitTurn({
+      const { result, progress } = await track(work, target, false, () => run(() => registry.submitTurn({
         ...settings, ...target, messageOrigin, input: items, origin: message.boundedStart ? "manual" : origin, queueEntryId: work.workId,
-      }, turnInputSource));
+      }, turnInputSource)));
+      accepted(result.status === "queued" ? progress.startedTurnId : result.turnId);
       return result.status === "queued" ? { state: "accepted" }
         : { state: "dispatched", result: { turnId: result.turnId } };
     },
@@ -617,7 +650,7 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
       const items = await input(context, target, message);
       const { input: _text, resources: _refs, messageOrigin: claimed, ...settings } = message;
       const { turnInputSource, messageOrigin } = attribution(context, claimed);
-      const result = await track(work, target, true, () => registry.submitTurn({
+      const { result } = await track(work, target, true, () => registry.submitTurn({
         ...settings, ...target, messageOrigin, input: items, origin: turnInputSource === "federation" ? "manual" : "automation", queueEntryId: work.workId,
       }, turnInputSource));
       return { state: result.status === "queued" ? "accepted" : "dispatched", result: { queueEntryId: result.entry.id } };
@@ -839,16 +872,51 @@ function bindPty(pty: NonNullable<DesktopDomainOptions["pty"]>, writes: Partial<
   };
 }
 
-function check(options: DesktopDomainOptions, context: OwnerContext, request: Request) {
+function check(options: DesktopDomainOptions, context: OwnerContext, request: Request, executing = false) {
   const viewer = context.authenticatedOrigin;
   const read = "selector" in request;
   const target = read ? request.selector : request.target;
   const mask = read ? queries[request.tag].mask : commands[request.tag].mask;
   const capability = read ? queryBindings[request.tag][1] : commandBindings[request.tag][1];
+  const live = context.currentAccess?.();
+  if (context.currentAccess && !live) deny();
+  if (live) context = { ...context, grants: context.grants & live.grants, threadAuthority: live.threadAuthority };
+  const caps = live?.caps ?? options.capabilities(viewer);
   if (("owner" in request && request.owner !== options.owner)
     || !viewer || viewer === options.owner || (mask & ~context.grants)
     || ("owner" in target && target.owner !== options.owner)
-    || !options.capabilities(viewer).includes(capability) || !options.authorize(context, request)) deny();
+    || !caps.includes(capability) || !options.authorize(context, request, caps)) deny();
+  if (request.tag === "turn.start" && options.turnService) {
+    if (!options.origin || request.target.durableFiles || ("typedInput" in request && request.typedInput.durableFiles)) deny();
+    try {
+      options.turnService.authorize(nativeTurnContext(options.owner, context, options.origin, executing), local(request.target));
+    } catch (error) {
+      if (!(error instanceof OwnerOperationError)) throw error;
+      deny(error.reason === "deadline" ? E.ERR_DEADLINE_EXCEEDED : E.ERR_LINK_ORIGIN_FENCED);
+    }
+  }
+  if (request.tag === "thread.rename" && options.threadService) {
+    if (!options.origin || !context.threadAuthority) deny(E.ERR_LINK_ORIGIN_FENCED);
+    const operation: OwnerOperationContext = {
+      owner: options.owner, principal: viewer, delegatedNamespace: context.callerNamespace,
+      route: context.route ?? [viewer], grants: { renameThread: caps.includes("turn_control") },
+      threads: context.threadAuthority, origin: options.origin,
+      // A durable admission transfers completion to the owner. Revalidate
+      // authority before the effect, but a disconnected waiter cannot undo it.
+      ...(!executing && { signal: context.signal, deadlineAt: context.deadlineAt }),
+    };
+    const thread = local(request.target);
+    if (!executing) {
+      if (operation.signal?.aborted) deny(E.ERR_CANCELLED);
+      try {
+        options.threadService.authorizeRename(operation, thread);
+      } catch (error) {
+        if (!(error instanceof OwnerOperationError)) throw error;
+        deny(error.reason === "deadline" ? E.ERR_DEADLINE_EXCEEDED : E.ERR_LINK_ORIGIN_FENCED);
+      }
+    }
+    context = { ...context, operation };
+  }
   if ("typedInput" in request) {
     const input = request.typedInput;
     if (request.tag === "turn.start") {
@@ -868,8 +936,9 @@ function check(options: DesktopDomainOptions, context: OwnerContext, request: Re
     if (("executionMode" in input || "sandbox" in input || "approvalPolicy" in input
       || ("launchpad" in input && input.launchpad && ("executionMode" in input.launchpad
         || "sandbox" in input.launchpad || "approvalPolicy" in input.launchpad)))
-      && !options.allowExecutionOverrides?.(context, request)) deny();
+      && !options.allowExecutionOverrides?.(context, request, caps)) deny();
   }
+  return context;
 }
 
 function unsupported(): never {
@@ -928,7 +997,19 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
   const reads: Partial<OwnerQueries> = options.registry ? registryReads(options.registry) : {};
   const writes: Partial<OwnerCommands> = options.registry ? registryWrites(options.registry, options,
     (work, progress) => dispatcher.receipts.update(work, progress)) : {};
-  const { admin, recents } = options;
+  const { admin, recents, threadService } = options;
+  if (threadService) {
+    writes.threadRename = async (thread, { title, expectedName }, { operation }) => {
+      if (!operation) return failed;
+      try {
+        await threadService.rename(operation, { ...local(thread), name: title, expectedName });
+      } catch (error) {
+        if (error instanceof OwnerOperationError) return failed;
+        throw error;
+      }
+      return completed;
+    };
+  }
   const registry = options.registry;
   if (registry) {
     writes.threadUndoRewind = async (target, { requestId }, caller) => {
@@ -1010,8 +1091,8 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
     override async dispatch(request: Dispatch, context: OwnerContext) {
       check(options, context, request);
       if (!writes[commandBindings[request.tag][0]]) unsupported();
-      if ((request.tag === "thread.create" || request.tag === "thread.fork" || request.tag === "launchpad.materialize" || request.tag === "handoff.import")
-        && !options.stampOrigin) unsupported();
+      if ((request.tag === "thread.create" || request.tag === "thread.fork" || request.tag === "handoff.import")
+        && (!options.recordCreation || !context.threadAuthority)) unsupported();
       if (request.tag === "file.push" && (request.typedInput.ref.owner !== options.owner
         || request.typedInput.ref.purpose !== "filePush")) deny();
       if (request.tag === "turn.steer" && !options.writes?.turnSteer) {
@@ -1033,8 +1114,9 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
       // Admission is asynchronous. Revalidate the stored copy immediately
       // before execution, including all target-specific revision checks.
       return this.receipts.dispatch(context, request, (work, command) => {
+        let admitted: OwnerContext;
         try {
-          check(options, context, command);
+          admitted = check(options, context, command, true);
         } catch {
           return Promise.resolve(failed);
         }
@@ -1047,14 +1129,13 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
         // Only widen at the correlated table lookup, as in DomainDispatcher.
         const handle = commandHandlers[command.tag] as (services: OwnerCommands, input: Dispatch,
           caller: OwnerContext, work: CommandWork) => Promise<CommandProgress>;
-        const caller = { ...context, requestId: command.requestId };
+        const caller = { ...admitted, requestId: command.requestId };
         return handle(actions, command, caller, work);
       });
     }
 
     override receipt(request: Lookup, context: OwnerContext) {
-      check(options, context, request);
-      return super.receipt(request, context);
+      return super.receipt(request, check(options, context, request));
     }
   }
 

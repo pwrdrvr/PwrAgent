@@ -127,6 +127,10 @@ describe("bounded Federation collection reads", () => {
     expect(getNavigationQueryPage).toHaveBeenCalledWith(query, {
       deadlineAt,
       requesterInstanceId: "viewer",
+      sidebarContext: {
+        owner: "owner", principal: "viewer", route: ["viewer"], deadlineAt,
+        connectionId: expect.any(Number), current: expect.any(Function),
+      },
     });
   });
 

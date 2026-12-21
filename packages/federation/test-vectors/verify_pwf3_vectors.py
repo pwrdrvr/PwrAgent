@@ -19,7 +19,8 @@ def expected():
     yield "3", frame(2, 4, 7, b"\xa1\x01\x19\x01\x05")
     yield "4", frame(4, 1, 42, b"ls -la\n")
     yield "5", frame(5, 2, 99, u64(0) + bytes.fromhex("deadbeef"), 1)
-    yield "6", frame(2, 2, 12, b"\xa1\x01\xa3\x01\x01\x02\x58\x20" + rev + b"\x03\x00", 1)
+    yield "6", frame(2, 2, 12, b"\xa1\x01\xa3\x01\x01\x02\x58\x20" + rev + b"\x03\xa2\x01\x07\x02\x00", 1)
+    yield "6.scalar", frame(2, 2, 12, b"\xa1\x01\xa3\x01\x01\x02\x58\x20" + rev + b"\x03\x00", 1)
     for lane in range(1, 6):
         for kind in range(1, 12 if lane == 1 else 8 if lane == 4 else 6):
             payload = b"\xa0" if lane <= 3 else b""

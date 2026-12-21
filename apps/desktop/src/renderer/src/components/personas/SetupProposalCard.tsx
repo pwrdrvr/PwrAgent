@@ -7,7 +7,12 @@ import { PersonaWarning } from "./PersonaLabels";
 import "./personas.css";
 
 export type PanelProps = {
-  onOpenThread: (backend: TaskThread["backend"], threadId: string) => void;
+  onOpenThread: (
+    backend: TaskThread["backend"],
+    threadId: string,
+    turnId?: string,
+    focusDelegations?: boolean,
+  ) => void;
 };
 
 const labels = {

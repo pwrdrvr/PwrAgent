@@ -1310,6 +1310,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   openFederationWindow?: (
     request: OpenFederationWindowRequest,
   ) => Promise<OpenFederationWindowResponse>;
+  openAllMachinesWindow?: () => Promise<{ opened: boolean; windowId: number }>;
   readFederationActivity?: (request?: ReadFederationActivityRequest) => Promise<ReadFederationActivityResponse>;
   setFederationTrafficCapture?: (enabled: boolean) => Promise<ReadFederationActivityResponse>;
   resetFederationActivity?: () => Promise<ReadFederationActivityResponse>;
@@ -2292,6 +2293,12 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   stopCodexProtocolCapture?: () => Promise<
     CodexProtocolCaptureResult | undefined
   >;
+  /** Live Telemetry export state; `flushNow` is Send now. */
+  readTelemetryExportStatus?: (
+    request?: import("@pwragent/shared/otlp-export").TelemetryExportStatusRequest,
+  ) => Promise<
+    import("@pwragent/shared/contracts/federation-tools").ConfigureFederationObservabilityResult | undefined
+  >;
   onHeapSnapshotCaptured?: (
     callback: (result: CaptureHeapSnapshotResult) => void,
   ) => () => void;
@@ -2871,6 +2878,9 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   readWorkerGrants?: (ref: import("@pwragent/shared/assigned-agents").TaskThread) => Promise<string[]>;
   readPersonaDirectory?: () => Promise<PersonaDirectory>;
   mutatePersona?: (input: PersonaMutation) => Promise<PersonaDirectory>;
+  dispatchPersona?: (
+    input: import("@pwragent/shared/persona-directory").PersonaDispatchRequest,
+  ) => Promise<import("@pwragent/shared/persona-directory").PersonaDispatchResult>;
   listSetupProposals?: () => Promise<SetupProposal[]>;
   decideSetupProposal?: (input: SetupProposalDecision) => Promise<SetupProposal>;
   onPersonaDirectoryChanged?: (listener: () => void) => () => void;

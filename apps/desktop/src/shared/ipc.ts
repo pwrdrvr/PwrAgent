@@ -10,6 +10,7 @@ export const THREAD_SEARCH_CHANNEL = "thread-search:search";
 export const THREAD_SEARCH_PROGRESS_CHANNEL = "thread-search:progress";
 export const THREAD_SEARCH_CANCEL_CHANNEL = "thread-search:cancel";
 export const FEDERATION_OPEN_WINDOW_CHANNEL = "federation:open-window";
+export const FEDERATION_OPEN_ALL_MACHINES_WINDOW_CHANNEL = "federation:open-all-machines-window";
 export const FEDERATION_GET_HEALTH_CHANNEL = "federation:get-health";
 export const FEDERATION_READ_OUTPOST_HOST_POLICY_CHANNEL = "federation:read-outpost-host-policy";
 export const FEDERATION_READ_OUTPOST_MODEL_PROXIES_CHANNEL = "federation:read-outpost-model-proxies";
@@ -1106,6 +1107,8 @@ export const DIAGNOSTICS_START_CODEX_PROTOCOL_CAPTURE_CHANNEL =
   "diagnostics:start-codex-protocol-capture";
 export const DIAGNOSTICS_STOP_CODEX_PROTOCOL_CAPTURE_CHANNEL =
   "diagnostics:stop-codex-protocol-capture";
+export const DIAGNOSTICS_TELEMETRY_EXPORT_STATUS_CHANNEL =
+  "diagnostics:telemetry-export-status";
 export const INTEGRATED_TERMINAL_LIST_CHANNEL = "integrated-terminal:list";
 export const INTEGRATED_TERMINAL_SET_PANEL_HIDDEN_CHANNEL =
   "integrated-terminal:set-panel-hidden";

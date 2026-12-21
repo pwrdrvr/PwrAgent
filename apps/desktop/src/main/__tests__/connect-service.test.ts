@@ -318,7 +318,7 @@ it("reuses decoded phone pins only for the current registration and active gatew
   await service.run({ action: "restore" });
   const pins = attach.mock.calls[1][1].local!.pins;
   const initial = pins();
-  expect(initial.map(pin => pin.scopes)).toEqual([7n, 3n]);
+  expect(initial.map(pin => pin.scopes)).toEqual([15n, 3n]);
   // The digest cache keys by pin identity. Frame refreshes must reuse it.
   expect(pins()[0]).toBe(initial[0]);
   expect(detached()).toEqual([]);

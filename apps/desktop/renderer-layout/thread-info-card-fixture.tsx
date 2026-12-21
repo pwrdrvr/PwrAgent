@@ -272,7 +272,7 @@ function HostedSidebarThreadCardFixture() {
               snooze: () => undefined,
               snoozeCustom: () => undefined,
             },
-            openMenu: () => undefined,
+            openMenu: () => () => undefined,
           }),
         }}
       />

@@ -77,7 +77,7 @@ export interface DesktopPlatformServices extends DesktopServices {
   workspacePage?(selector: Selector<"navigation.workspace">, caller: Read): Promise<QueryResult<"navigation.workspace">>;
   launchpadConfig?(selector: Selector<"navigation.launchpad">, caller: Read): Promise<QueryResult<"navigation.launchpad">>;
   searchMetadata?(selector: Selector<"search.metadata">, caller: Read): Promise<QueryResult<"search.metadata">>;
-  stampOrigin?(viewer: string, created: ThreadKey): void;
+  recordCreation?(authority: NonNullable<OwnerContext["threadAuthority"]>, created: ThreadKey): void;
   replaceQueuedMessage?: import("./federation-backend-bridge").FederationBackendOperations["replaceQueuedMessage"];
   launchpadInput?(caller: Write, dirId: string, text: string, refs: NonNullable<Input<"launchpad.materialize">["resources"]>):
     Promise<AppServerTurnInputItem[]>;
@@ -849,7 +849,7 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     async launchpadMaterialize({ dirId }, { resources, messageOrigin, ...settings }, c, w) {
       const caller = { ...c, ...w };
       const resolve = d.launchpadInput?.bind(d);
-      if (!d.stampOrigin || (resources?.length && !resolve)) return failed;
+      if (!c.threadAuthority || (resources?.length && !resolve)) return failed;
       // Register the operation before resolving its single-use attachments.
       const created = await workspace.materialize({
         ...settings, dirId,
@@ -857,7 +857,6 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
         ...(resources?.length && resolve && { resolveInput: () => resolve(caller, dirId, settings.input ?? "", resources) }),
       }, caller);
       if (!created) return failed;
-      d.stampOrigin(c.authenticatedOrigin, local(created));
       return { ...completed, result: created };
     },
     launchpadManage: (t, i, c, w) => confirm(workspace.manage({ ...t, ...i }, { ...c, ...w })),
@@ -934,8 +933,9 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     handoffPrepare: async (_, i, c, w) => ({ ...completed, result: await d.handoff.prepare(i, { ...c, ...w }) }),
     handoffSend: async (t, i, c, w) => ({ ...completed, result: await d.handoff.send({ ...local(t), ...i }, { ...c, ...w }) }),
     handoffImport: async (_, i, c, w) => {
+      if (!d.recordCreation || !c.threadAuthority) return failed;
       const result = await d.handoff.import(i, { ...c, ...w });
-      d.stampOrigin!(c.authenticatedOrigin, { backend: result.backend, threadId: result.threadId });
+      d.recordCreation(c.threadAuthority, { backend: result.backend, threadId: result.threadId });
       return { ...completed, result };
     },
     messagingDeliver: (t, i, c, w) => confirm(d.messaging.deliver({ ...t, ...i }, { ...c, ...w })),

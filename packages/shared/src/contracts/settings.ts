@@ -1197,6 +1197,19 @@ export type DesktopImageUploadSettingsSnapshot = {
   pastedImageMaxPatches: DesktopSettingsValue<number>;
 };
 
+/**
+ * Settings → Troubleshooting → Telemetry export: the saved choice for the
+ * local OTLP exporter. `PWRAGENT_FEDERATION_OTLP_ENDPOINT` at launch takes
+ * over all three values (source `env`); an agent's session choice is live
+ * state, read through the telemetry export status, not part of settings.
+ */
+export type DesktopObservabilitySettingsSnapshot = {
+  otlpEnabled: DesktopSettingsValue<boolean>;
+  /** Collector base URL, kept while export is off; empty when never set. */
+  otlpEndpoint: DesktopSettingsValue<string>;
+  otlpIntervalMs: DesktopSettingsValue<number>;
+};
+
 export type DesktopUpdateSettingsSnapshot = {
   channel: DesktopSettingsValue<DesktopUpdateChannel>;
   train: DesktopSettingsValue<DesktopUpdateTrain>;
@@ -2027,6 +2040,8 @@ export type DesktopSettingsSnapshot = {
   integratedTerminal: DesktopIntegratedTerminalSettingsSnapshot;
   /** Settings → Network & Proxy. Absent from snapshots built before the section existed. */
   network?: DesktopNetworkSettingsSnapshot;
+  /** Settings → Troubleshooting → Telemetry export. Absent from snapshots built before the section existed. */
+  observability?: DesktopObservabilitySettingsSnapshot;
   /** Settings → Factory. Absent from snapshots built before the section existed. */
   factory?: DesktopFactorySettingsSnapshot;
   /**
@@ -2508,6 +2523,13 @@ export type DesktopSettingsConfigPatch = {
   };
   imageUploads?: {
     pastedImageMaxPatches?: number;
+  };
+  /** Telemetry export. Only loopback collectors can be saved. */
+  observability?: {
+    otlpEnabled?: boolean;
+    /** An empty string clears the saved collector. */
+    otlpEndpoint?: string;
+    otlpIntervalMs?: number;
   };
   /** Only the two selectable axes. `selectionSource` is main-owned derived
    *  state: the write path sets it to `"user"` whenever a patch names
@@ -3202,6 +3224,7 @@ export type DesktopConfigDomainKey =
   | "ui"
   | "integratedTerminal"
   | "network"
+  | "observability"
   | "factory"
   | "imageUploads"
   | "apiKeys";

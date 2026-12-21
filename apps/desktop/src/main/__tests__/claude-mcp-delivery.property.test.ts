@@ -17,7 +17,7 @@ type Fixture = {
   bundled?: boolean;
   delivery: Delivery;
   reject?: boolean;
-  refusal?: boolean;
+  refusal?: "remote" | "pwragent";
   pending?: "timeout" | "stop";
   strict?: boolean;
 };
@@ -27,6 +27,7 @@ async function observeLaunch(fixture: Fixture, marker: string) {
   const mcpServers = {
     remote: { type: "http", url: "https://mcp.invalid/fixture", headers: { Authorization: `Bearer ${marker}` } },
     helper: { type: "stdio", command: "fixture-helper", env: { TOKEN: marker } },
+    ...(fixture.refusal === "pwragent" ? { pwragent: { type: "http" as const, url: "http://127.0.0.1:9/mcp" } } : {}),
   } satisfies Options["mcpServers"];
   const system = path.join(root, "system", "claude");
   const bundled = path.join(root, "bundle", "claude");
@@ -109,7 +110,7 @@ async function observeLaunch(fixture: Fixture, marker: string) {
           const reject = fixture.reject && request.subtype === fixture.delivery;
           const response = request.subtype === "initialize"
             ? { commands: [], models: [], mcp_servers_applied: Boolean(request.mcpServers) && !fixture.refusal }
-            : { added: Object.keys(mcpServers), removed: [], errors: fixture.refusal ? { remote: "fixture refusal" } : {} };
+            : { added: Object.keys(mcpServers), removed: [], errors: fixture.refusal ? { [fixture.refusal]: "fixture refusal" } : {} };
           stdout.write(JSON.stringify({ type: "control_response", response: {
             request_id: message.request_id,
             ...(reject ? { subtype: "error", error: "fixture refused MCP configuration" } : { subtype: "success", response }),
@@ -176,8 +177,21 @@ it.each(launches)("closes the query when $name rejects MCP config before the pro
   expect(result.launch?.args.join(" ")).not.toContain("fixture-refused");
 });
 
-it.each([launches[0], launches[2]])("refuses partial MCP setup on $name", async (fixture) => {
-  const result = await observeLaunch({ ...fixture, refusal: true }, "fixture-partial");
+it("refuses an unacknowledged MCP configuration at initialize", async () => {
+  const result = await observeLaunch({ ...launches[0], refusal: "remote" }, "fixture-partial");
+  expect(result).toMatchObject({ accepted: false, outcome: "failed", promptCount: 0 });
+});
+
+it("prompts once when an optional MCP server fails to connect", async () => {
+  const result = await observeLaunch({ ...launches[2], refusal: "remote" }, "fixture-partial");
+  expect(result).toMatchObject({ accepted: true, outcome: "prompt", promptCount: 1 });
+  expect(result.commands.filter((command) => command.subtype === "mcp_set_servers")).toMatchObject([
+    { servers: result.mcpServers },
+  ]);
+});
+
+it("refuses startup when Claude rejects the PwrAgent MCP server", async () => {
+  const result = await observeLaunch({ ...launches[2], refusal: "pwragent" }, "fixture-partial");
   expect(result).toMatchObject({ accepted: false, outcome: "failed", promptCount: 0 });
 });
 

@@ -73,6 +73,11 @@ import {
 } from "../../lib/federated-thread-events";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import { isFederationViewerWindow, readRendererFederationTarget } from "../../lib/federation-window";
+import {
+  ConsolidatedProjectMachineStack,
+  useAllMachinesViewContext,
+} from "../federation/AllMachinesControls";
+import type { ConsolidatedProjectGroup } from "@pwragent/shared/federation-project-consolidation";
 import { KeepAtTopSlot } from "./KeepAtTopSlot";
 import type { ProjectHeaderCardHandle } from "./ProjectHeaderCard";
 import { SidebarShowMore } from "./SidebarShowMore";
@@ -522,6 +527,7 @@ function DirectoryCount(props: {
 }
 
 export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesListProps) {
+  const allMachinesCtx = useAllMachinesViewContext();
   const localDisclosure = useNavigationDirectoryDisclosure();
   const {
     expandedByKey, setExpandedByKey,
@@ -2315,6 +2321,12 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
                   {directoryDisplayLabel}
                 </span>
               </span>
+              {allMachinesCtx && "consolidatedGroup" in directory && directory.consolidatedGroup ? (
+                <ConsolidatedProjectMachineStack
+                  members={(directory.consolidatedGroup as ConsolidatedProjectGroup).members}
+                  machinesById={allMachinesCtx.machinesById}
+                />
+              ) : null}
             </span>
             {/* Whitespace between the visible pieces renders nothing in grid
                 and flex, but keeps them separate words for axe, which joins
@@ -2629,7 +2641,13 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
                     ) : null}
                   </div>
                 ) : (
-                  <p className="sidebar-empty directory-row__empty">{directory.counts ? "No threads in this directory yet." : "Loading directory counts…"}</p>
+                  <p className="sidebar-empty directory-row__empty">
+                    {directory.counts
+                      ? (directory.counts.total > 0 && "consolidatedGroup" in directory
+                          ? "Loading threads…"
+                          : "No threads in this directory yet.")
+                      : "Loading directory counts…"}
+                  </p>
                 )}
                 {/* `directory-row__empty` reads as "empty" but means "a status
                     line in a directory's lane" — the sibling above already

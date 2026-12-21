@@ -1,4 +1,5 @@
 import { ThreadSetup } from "../../components/personas/SetupProposalCard";
+import { ThreadDelegations, useDelegationResultJump } from "../../components/personas/ThreadDelegations";
 import { transcriptDirectoryPaths } from "../../lib/transcript-directory-paths";
 import {
   assertNever,
@@ -149,6 +150,7 @@ import {
   type ComposerSlotLineage,
 } from "./composer-slot";
 import { buildThreadOwnerKey, readRendererFederationLabel, readRendererFederationTarget } from "../../lib/federation-window";
+import { AllMachinesStaleBanner } from "../federation/AllMachinesControls";
 import { useBackendSummaries } from "../../lib/useBackendSummaries";
 import { isThreadRemoteWorkHere } from "../navigation/ThreadRowStatus";
 import type { IntegratedTerminalsController } from "../../lib/useIntegratedTerminals";
@@ -902,6 +904,18 @@ export type ThreadViewProps = {
   launchpadMachine?: LaunchpadMachineControl;
   /** The selected thread's machine, for the header; see `ThreadHeader`. */
   threadMachine?: MachineChipValue;
+  /** All Machines names the machine a reply runs on in the composer. */
+  replyMachineLabel?: string;
+  /** Shown in All Machines window to jump into a remote thread's peer viewer. */
+  openInOwnerWindow?: {
+    label: string;
+    onOpen: () => void;
+  };
+  /** Shown in All Machines window when the selected thread's owner is stale. */
+  staleOwnerNotice?: {
+    machineLabel: string;
+    staleSinceMs?: number;
+  };
   selectedThread?: NavigationThreadSummary;
   threads?: NavigationThreadSummary[];
   pendingForkEnvironmentSetup?: PendingForkEnvironmentSetup;
@@ -1948,6 +1962,11 @@ export function ThreadView(props: ThreadViewProps) {
     visibleEntries: visibleTranscriptEntries,
     visiblePagination: visibleTranscriptPagination,
   } = transcriptWindow;
+  const delegationJump = useDelegationResultJump(
+    props.transcriptEntries,
+    expandTranscriptEntryLimit,
+    selectedThreadKey,
+  );
   useEffect(() => {
     const target = pendingTranscriptTurnTarget;
     if (!target) {
@@ -3430,6 +3449,7 @@ export function ThreadView(props: ThreadViewProps) {
           </div>
         </div>
       ) : <Composer
+        replyMachineLabel={props.replyMachineLabel}
         backends={props.backends}
         applications={props.applications}
         integratedTerminal={integratedTerminal}
@@ -3682,6 +3702,13 @@ export function ThreadView(props: ThreadViewProps) {
             />
           ) : null}
 
+          {props.staleOwnerNotice ? (
+            <AllMachinesStaleBanner
+              machineLabel={props.staleOwnerNotice.machineLabel}
+              staleSinceMs={props.staleOwnerNotice.staleSinceMs}
+            />
+          ) : null}
+
           <section
             className="transcript-panel"
             aria-label="Transcript"
@@ -3732,9 +3759,9 @@ export function ThreadView(props: ThreadViewProps) {
                 : undefined}
               onRetryLoad={props.onReloadThread}
               loadingMore={props.loadingMore}
-              linkedTurnId={props.linkedTurnId}
-              linkedMessageId={props.linkedMessageId}
-              linkedMessageRequestKey={props.linkedMessageRequestKey}
+              linkedTurnId={delegationJump.linked?.turnId ?? props.linkedTurnId}
+              linkedMessageId={delegationJump.linked?.messageId ?? props.linkedMessageId}
+              linkedMessageRequestKey={delegationJump.linked?.key ?? props.linkedMessageRequestKey}
               pagination={visibleTranscriptPagination}
               peerCapabilities={selectedThread?.federation?.capabilities}
               parentThreadId={selectedThread!.id}
@@ -3777,7 +3804,10 @@ export function ThreadView(props: ThreadViewProps) {
               pendingUsageActivityEntry={pendingUsageActivityEntry}
               threadId={`${selectedThread!.source}:${selectedThread!.id}`}
               onLoadOlder={loadOlderTranscript}
-              onLinkedMessageHandled={props.onLinkedMessageHandled}
+              onLinkedMessageHandled={() => {
+                delegationJump.clear();
+                props.onLinkedMessageHandled?.();
+              }}
               onOpenImage={openImageGallery}
               sentAsyncQuestionAnswers={threadSentAsyncQuestionAnswers}
               onAnswerAsyncQuestions={
@@ -4041,6 +4071,13 @@ export function ThreadView(props: ThreadViewProps) {
               {primaryContent}
               {selectedThread && threadOwnerTarget?.scope !== "remote" ? (
                 <ThreadSetup origin={{ backend: selectedThread.source, threadId: selectedThread.id }} />
+              ) : null}
+              {selectedThread && threadOwnerTarget?.scope !== "remote" ? (
+                <ThreadDelegations
+                  origin={{ backend: selectedThread.source, threadId: selectedThread.id }}
+                  onOpenWorker={(worker) => void props.desktopApi?.openThreadInMainWindow?.(worker)}
+                  onJumpToResult={delegationJump.jumpToResult}
+                />
               ) : null}
               {selectedThread && props.turnRecovery ? (
                 <TurnRecoveryBanner
@@ -4492,6 +4529,7 @@ function renderThreadViewHeader({
       onRevealSelectedThreadInList={props.onRevealSelectedThreadInList}
       titleRename={props.titleRename}
       rewind={rewind}
+      openInOwnerWindow={props.openInOwnerWindow}
     />
   );
 }

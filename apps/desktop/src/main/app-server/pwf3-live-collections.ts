@@ -1,3 +1,4 @@
+import type { NavigationQueryPool } from "./navigation-query-pool";
 import { registeredProjection } from "@pwragent/federation/pwf3-navigation/rpc";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { randomBytes } from "node:crypto";
@@ -19,6 +20,46 @@ export class CollectionRevisions {
 // Each instance belongs to one authorized projection. Never fall back to local
 // data when a peer has no projection or a thread leaves the authorized set.
 export class LiveCollections {
+  private static nextProjection = 0;
+  private readonly projection = ++LiveCollections.nextProjection;
+
+  selectionScope() {
+    return { projection: this.projection, git: this.inventory?.gitAllowed?.() ?? true };
+  }
+
+  private queueScope(request: CollectionRead) {
+    if (request.collection_id !== Id.THREAD_QUEUE) return;
+    this.authorizeRead(Id.THREAD_QUEUE);
+    const scope = request.scope_params;
+    if (!(scope instanceof Map)) return;
+    const key = scope.get(1) instanceof Map ? scope.get(1) : scope;
+    if (!(key instanceof Map)) return;
+    const threadId = key.get(1);
+    const backend = key.get(2);
+    if (typeof threadId !== "string" || typeof backend !== "string") return;
+    return { ...this.selectionScope(), thread: { backend, threadId }, stackLayers: false, queue: true };
+  }
+
+  async readQueue(pool: Pick<NavigationQueryPool, "readCollection" | "readPwf3">,
+    request: CollectionRead, signal: AbortSignal, peer?: string) {
+    const scope = this.queueScope(request);
+    const page = await pool.readPwf3(peer, request, signal, async ({ signal: admitted }) => {
+      // Let a burst split across carrier dispatch batches join before observing
+      // the FIFO. Never cache a completed initial read.
+      if (peer !== undefined) await new Promise<void>(resolve => setImmediate(resolve));
+      admitted.throwIfAborted();
+      this.authorizeRead(request.collection_id);
+      const sources = await this.forRead(request, admitted);
+      admitted.throwIfAborted();
+      let encodedPage: Uint8Array | undefined;
+      const result = pool.readCollection(request, sources, peer, bytes => { encodedPage = bytes; }, this.projection);
+      return { result, encodedPage };
+    }, scope);
+    signal.throwIfAborted();
+    this.authorizeRead(request.collection_id);
+    return page;
+  }
+
   private readonly snapshots = new Map<string, CollectionSnapshot>();
   readonly sources: CollectionSources;
 
@@ -38,7 +79,10 @@ export class LiveCollections {
   // Access may change while a rank read or an admitted pool operation waits.
   authorizeRead(id: Id | "thread.describe") {
     if (id !== Id.PEER_DIRECTORY) this.inventory?.authorizeNavigation?.();
-    if (id === Id.THREAD_QUEUE || id === "thread.describe") this.inventory?.authorizeDetail?.();
+    if (id === Id.THREAD_QUEUE || id === "thread.describe") {
+      this.inventory?.authorizeDetail?.();
+      this.inventory?.authorizeSelection?.();
+    }
   }
 
   async describe(request: DescribeRequest, signal: AbortSignal) {

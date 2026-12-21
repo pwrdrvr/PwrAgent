@@ -133,6 +133,7 @@ export async function buildOwnerFixture(
       });
       builder.onLoad({ filter: /.*/, namespace: "owner-ui-port" }, () => ({ contents: `
         export const subscribersForChannel = () => [];
+        export const onLocalAgentMembershipChange = () => () => {};
         export const createReplayClientsFromEnv = () => undefined;
         export const createOpenThreadInUi = () => async () => undefined;
         export const getDesktopNotificationService = () => new Proxy({}, { get: () => () => {} });

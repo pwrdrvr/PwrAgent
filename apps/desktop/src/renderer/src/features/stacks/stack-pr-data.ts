@@ -35,6 +35,48 @@ export function stackHoldForPr(thread: NavigationThreadSummary, pr: PrSummary) {
   return resolveLifecycleState(pr) === "open" ? stackMembershipForPr(thread, pr)?.heldBy : undefined;
 }
 
+export type ThreadStackMembershipIndex = {
+  forPr: (pr: PrSummary) => CompactStackMembership | undefined;
+  holdForPr: (pr: PrSummary) => CompactStackMembership["heldBy"] | undefined;
+  showsTag: (member: CompactStackMembership, pr: PrSummary) => boolean;
+};
+
+/**
+ * Indexes a thread's compact stack memberships once in O(M) so multi-PR
+ * surfaces avoid O(P * M) membership scans and O(P^2 * M) legacy open-stack
+ * checks across every rendered PR chip.
+ */
+export function indexStackMemberships(thread: NavigationThreadSummary): ThreadStackMembershipIndex {
+  const byPr = new Map<string, CompactStackMembership>();
+  for (const member of readCompactStackMemberships(thread)) {
+    if (!member.repository || !member.number) continue;
+    const identity = `${member.repository}#${member.number}`;
+    if (!byPr.has(identity)) byPr.set(identity, member);
+  }
+  let openStackKeys: Set<string> | undefined;
+  const resolveOpenStackKeys = (): ReadonlySet<string> => {
+    if (!openStackKeys) {
+      openStackKeys = new Set();
+      for (const candidate of thread.prs ?? []) {
+        if (resolveLifecycleState(candidate) !== "open") continue;
+        const member = byPr.get(stackPrIdentity(candidate));
+        if (member) openStackKeys.add(member.key);
+      }
+    }
+    return openStackKeys;
+  };
+  const forPr = (pr: PrSummary) => byPr.get(stackPrIdentity(pr));
+  return {
+    forPr,
+    holdForPr: (pr) => (resolveLifecycleState(pr) === "open" ? forPr(pr)?.heldBy : undefined),
+    showsTag: (member, pr) => {
+      if (member.count < 2) return false;
+      if (member.hasOpenPr !== undefined) return member.hasOpenPr;
+      return resolveLifecycleState(pr) === "open" || resolveOpenStackKeys().has(member.key);
+    },
+  };
+}
+
 /**
  * Indexes held stack memberships once so multi-PR callers stay O(P + M)
  * instead of rescanning `readCompactStackMemberships` per PR.

@@ -931,7 +931,7 @@ describe("Agent memory at the provider boundary", () => {
     store.bind(lead, identity);
     store.restrict(identity, ["agent_memory"]);
     await bindings.bind(identity, lead);
-    first.registry.assignedAgents = new DesktopAssignedAgents(first.registry, store, bindings);
+    first.registry.assignedAgents = new DesktopAssignedAgents(first.registry, store, undefined, bindings);
     for (const scope of ["role", "project"] as const) {
       const current = await first.registry.accessAgentMemorySettings({ ...identity, scope, operation: { action: "read_index" } });
       if (!("revision" in current)) throw Error("Expected index");
@@ -1052,7 +1052,7 @@ it("preserves the assigned project across cold reads and worktree discovery", as
   const { registry, db } = open();
   const store = new AssignedAgentStore(db, () => true);
   const bindings = new AssignedMemory();
-  const assigned = new DesktopAssignedAgents(registry, store, bindings);
+  const assigned = new DesktopAssignedAgents(registry, store, undefined, bindings);
   const backend = "codex";
   const { threadId } = await registry.startThread({ backend, cwd: root, agent: agent(FIRST), executionMode: "full-access" });
   const owner = { backend, threadId } as const;
@@ -1089,7 +1089,7 @@ it("permanent deletion forgets only the deleted thread's role binding", async ()
   const { registry, db } = open();
   const store = new AssignedAgentStore(db, () => true);
   const bindings = new AssignedMemory();
-  registry.assignedAgents = new DesktopAssignedAgents(registry, store, bindings);
+  registry.assignedAgents = new DesktopAssignedAgents(registry, store, undefined, bindings);
   const backend = "codex";
   const { threadId } = await registry.startThread({ backend, cwd: root, agent: agent(FIRST), executionMode: "full-access" });
   const owner = { backend, threadId } as const;
@@ -1141,7 +1141,7 @@ it("resolves isolated workers by owner assignment and enforces role and project 
   const { registry, db } = open();
   const store = new AssignedAgentStore(db, () => true);
   const bindings = new AssignedMemory();
-  const assigned = new DesktopAssignedAgents(registry, store, bindings);
+  const assigned = new DesktopAssignedAgents(registry, store, undefined, bindings);
   registry.assignedAgents = assigned;
   const backend = "codex";
   const started = await registry.startThread({ backend, cwd: root, agent: agent(FIRST), executionMode: "full-access" });

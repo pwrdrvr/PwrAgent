@@ -1692,3 +1692,24 @@ describe("remote exact viewer-stamp budgets", () => {
     );
   });
 });
+
+it.each([false, true])("withholds a pooled FIFO from a released window (token reused %s)", async reuse => {
+  const pool = new NavigationQueryPool();
+  const gate = Promise.withResolvers<NavigationQueueProjection>();
+  const ref = { backend: "codex", threadId: "t" } as const;
+  const load = vi.fn(() => gate.promise);
+  const read = (consumerId: string) => pool.readExact({
+    kind: "queue", consumerId, identity: "t", ref, operation: "initial", load,
+  });
+  const stale = read("window");
+  const remaining = read("remaining");
+  pool.release("window");
+  const fresh = reuse ? read("window") : undefined;
+  gate.resolve({ protocol: 2, ref, revision: "r", entries: [], complete: true, readiness: "ready" });
+  await expect(stale).rejects.toMatchObject({ code: "navigation_busy" });
+  await expect(remaining).resolves.toMatchObject({ revision: "r" });
+  if (fresh) expect(await fresh).toEqual(await remaining);
+  expect(load).toHaveBeenCalledOnce();
+  pool.release("remaining");
+  pool.release("window");
+});

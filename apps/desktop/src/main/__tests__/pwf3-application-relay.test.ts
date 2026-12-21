@@ -26,7 +26,7 @@ function relay(direct = false) {
   let grants = direct ? relayRead : ["thread_navigation", "thread_detail"];
   const work = { rows: 0, todos: 0 };
   const app = bindApplication(policy, carrier, {
-    originRoot, full: () => true, capabilities: () => direct ? grants : [], directory: () => [], resourceCheckoutProtocol: () => undefined,
+    originRoot, full: () => true, capabilities: () => direct ? grants : ["thread_navigation", "thread_detail"], directory: () => direct ? grants : [], resourceCheckoutProtocol: () => undefined,
     routing: { local: "owner", revoked: () => false, source: () => grants },
     dependencies: async () => [{
       id: "dep", mode: "all", onFailure: "wait", conditions: [

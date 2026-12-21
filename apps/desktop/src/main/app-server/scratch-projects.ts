@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import os from "node:os";
 import { promises as fs } from "node:fs";
 import path from "node:path";
+import { getOptionalOwnerHostServices } from "../owner-host";
 import {
   resolveActiveProfileName,
   resolveActiveProfilePath,
@@ -15,18 +16,37 @@ function formatLocalDatePrefix(date: Date): string {
   return `${year}-${month}-${day}`;
 }
 
+function isOutpostHost(options?: { outpost?: boolean }): boolean {
+  return options?.outpost ?? Boolean(getOptionalOwnerHostServices()?.runtimePolicy);
+}
+
 export function resolveScratchProjectsRoot(options?: {
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
+  outpost?: boolean;
 }): string {
+  // Outpost sandboxes deny `<root>/profiles` to protect profile state and keys.
+  // Keep Outpost scratch workspaces outside `profiles/` under `<root>/projects/<profile>`.
+  if (isOutpostHost(options)) {
+    return path.join(
+      resolvePwragentRoot(options),
+      "projects",
+      resolveActiveProfileName(options),
+    );
+  }
   return resolveActiveProfilePath("projects", options);
 }
 
 export function resolveScratchProjectsRoots(options?: {
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
+  outpost?: boolean;
 }): string[] {
-  const roots = [resolveScratchProjectsRoot(options)];
+  const outpost = isOutpostHost(options);
+  const roots = [resolveScratchProjectsRoot({ ...options, outpost })];
+  if (outpost) {
+    roots.push(resolveActiveProfilePath("projects", options));
+  }
   if (resolveActiveProfileName(options) === "default") {
     roots.push(path.join(resolvePwragentRoot(options), "projects"));
     roots.push(path.join(options?.homeDir ?? os.homedir(), ".pwragnt", "projects"));

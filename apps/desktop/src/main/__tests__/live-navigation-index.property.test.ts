@@ -7,7 +7,7 @@ import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
 import { appendViewerNavigationPins } from "../app-server/navigation-viewer-pins";
 import { buildDirectorySummaries } from "@pwragent/shared/directory-navigation";
 import { buildTierPinRanks } from "@pwragent/shared/thread-pins";
-import { NAVIGATION_LIVE_INDEX_RECONCILED_METHOD } from "@pwragent/shared/navigation-query-events";
+import { NAVIGATION_DIRECTORY_SCOPE_MAX_KEYS, NAVIGATION_LIVE_INDEX_RECONCILED_METHOD } from "@pwragent/shared/navigation-query-events";
 import { expandNavigationRemoteOwner, navigationQueryPageBudgetBytes } from "@pwragent/shared/navigation-remote-owner";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
@@ -1209,9 +1209,105 @@ it("does not publish an unchanged viewer projection when Federation revalidates 
     await changed;
     const after = await f.live.viewer(owner, viewer, "1");
     expect(after.threads.find(({ id }) => id === "mount")?.inbox.inInbox).toBe(true);
-    expect(f.notified).toHaveBeenCalledExactlyOnceWith(undefined, { localOnly: true });
+    expect(f.notified).toHaveBeenCalledExactlyOnceWith(undefined, { localOnly: true,
+      reconciliation: { producer: "viewer-pins", reason: "pin-recovery", gap: true, proof: "none", proofKeys: 0 } });
   } finally { prepared.resolve(); f.close(); }
 });
+
+it.each(["stream gap", "external version"] as const)("records the cause of viewer recovery before another gap arrives (%s)", async (cause) => {
+  const f = fixture();
+  const gate = Promise.withResolvers<void>();
+  let prepared = Promise.resolve();
+  let title = "Before";
+  try {
+    const owner = await f.live.read();
+    const ref = buildFederatedThreadRef({ backend: "codex", threadId: "mount", instanceId: "peer" });
+    const viewer = { source: {}, appendsPins: true as const, prepare: async () => {
+      await prepared;
+      const pin = { ...owner.threads[0]!, id: "mount", title, federation: { ref, instanceLabel: "Peer" } };
+      return (index: typeof owner) => appendViewerNavigationPins(index, [pin]);
+    } };
+    const before = await f.live.viewer(owner, viewer, "1:0");
+    prepared = gate.promise;
+    title = "Recovered";
+    if (cause === "stream gap") f.emit({ method: "federation/eventStream/changed", params: { instanceId: "peer", epoch: "first gap" } });
+    const version = cause === "stream gap" ? "1:0" : "2:0";
+    expect(await f.live.viewer(owner, viewer, version)).toBe(before);
+    const published = f.completion();
+    f.emit({ method: "federation/eventStream/changed", params: { instanceId: "peer", epoch: "later gap" } });
+    gate.resolve();
+    await published;
+    expect(f.notified).toHaveBeenCalledExactlyOnceWith(undefined, { localOnly: true,
+      reconciliation: { producer: "viewer-pins", reason: "pin-recovery", gap: cause === "stream gap", proof: "none", proofKeys: 0 } });
+  } finally { gate.resolve(); f.close(); }
+});
+
+it.each([
+  { last: "label", reason: "directory-delta", proof: "none", excess: 0 },
+  { last: "git status", reason: "git-delta", proof: "overflow", excess: 1 },
+  { last: "unusable git status", reason: "git-delta", proof: "unusable", excess: 1 },
+] as const)("classifies the $last change after filling the Git proof budget", async ({ last, reason, proof, excess }) => {
+  const f = fixture();
+  const join = f.join.getMockImplementation()!;
+  const cap = NAVIGATION_DIRECTORY_SCOPE_MAX_KEYS;
+  let changed = false;
+  f.join.mockImplementation(async (...args) => {
+    const index = await join(...args);
+    const directories = Array.from({ length: cap + 1 }, (_, i) => {
+      const project = { ...index.directories[0]!, key: `directory:/project-${i}`, label: `Project ${i}` };
+      if (!changed) return project;
+      if (i === cap && last === "label") return { ...project, label: "Renamed project" };
+      return { ...project, gitStatus: { currentBranch: i === cap && last === "unusable git status" ? "x".repeat(1025) : "topic" } };
+    });
+    return { ...index, directories };
+  });
+  try {
+    await f.live.read();
+    changed = true;
+    f.emit({ method: "navigation/providerThreads/refreshed", params: { failedProviders: 0 } });
+    await settledOwner(f.live);
+    expect(f.notified).toHaveBeenCalledExactlyOnceWith(undefined, { localOnly: true,
+      reconciliation: { producer: "owner-reconcile", reason, gap: true, proof, proofKeys: cap + excess } });
+  } finally { f.close(); }
+});
+
+it.each(["inputRequestThreadKeys", "approvalRequestThreadKeys", "userInputRequestThreadKeys", "openQuestionThreadKeys"] as const)(
+  "publishes changed %s during viewer recovery when rows and set size stay equal", async (field) => {
+    const f = fixture();
+    const gate = Promise.withResolvers<void>();
+    const join = f.join.getMockImplementation()!;
+    let keys = new Set(["codex:a"]);
+    f.join.mockImplementation(async (...args) => ({ ...await join(...args), [field]: keys }));
+    let prepare = Promise.resolve();
+    try {
+      const owner = await f.live.read();
+      const ref = buildFederatedThreadRef({ backend: "codex", threadId: "mount", instanceId: "peer" });
+      const pin = { ...owner.threads[0]!, id: "mount", federation: { ref, instanceLabel: "Peer" } };
+      const viewer = { source: {}, appendsPins: true as const, prepare: async () => {
+        await prepare;
+        return (index: typeof owner) => appendViewerNavigationPins(index, [pin]);
+      } };
+      const former = await f.live.viewer(owner, viewer, "1");
+      expect([...former[field]!]).toEqual(["codex:a"]);
+      prepare = gate.promise;
+      f.emit({ method: "federation/eventStream/changed", params: { instanceId: "peer", epoch: "reconnected" } });
+      expect(await f.live.viewer(owner, viewer, "1")).toBe(former);
+
+      keys = new Set(["codex:b"]);
+      f.emit({ method: "navigation/providerThreads/refreshed", params: { failedProviders: 0 } });
+      const nextOwner = await settledOwner(f.live);
+      expect(nextOwner.threads).toEqual(owner.threads);
+      expect([...nextOwner[field]!]).toEqual(["codex:b"]);
+      expect(f.notified).toHaveBeenCalledTimes(1);
+      f.notified.mockClear();
+
+      gate.resolve();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(f.notified).toHaveBeenCalledExactlyOnceWith(undefined, { localOnly: true,
+        reconciliation: { producer: "viewer-pins", reason: "pin-recovery", gap: true, proof: "none", proofKeys: 0 } });
+      expect([...(await f.live.viewer(nextOwner, viewer, "1"))[field]!]).toEqual(["codex:b"]);
+    } finally { gate.resolve(); f.close(); }
+  });
 
 const membershipOperations = fc.array(fc.constantFrom(
   "turn-start", "turn-end", "attach-a", "attach-c", "detach", "pin", "unpin", "read", "unread", "rediscover",

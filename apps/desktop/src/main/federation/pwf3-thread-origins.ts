@@ -2,6 +2,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { linkSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { FederationRequestEnvelope } from "@pwragent/shared/contracts/federation";
+import type { FederationThreadCreation } from "@pwragent/federation/federation-router";
+import type { ThreadAuthority } from "@pwragent/owner-core/thread-origin";
+import { THREAD_HANDOFF_METHODS } from "@pwragent/federation/thread-instance-handoff-service";
+import { guardOrigins, hasOriginField } from "./pwf3-thread-authority";
 import type { Pwf3NavigationBridge } from "./pwf3-navigation-bridge";
 
 const readOnlyMethods = new Set([
@@ -27,10 +31,10 @@ function isReadOnlyOperation(method: string, params: Record<string, unknown>) {
   return false;
 }
 
-function hasClientOriginField(patch: Record<string, unknown>) {
-  if ("link_origin" in patch || "linkOriginId" in patch) return true;
-  const nested = patch.request;
-  return Boolean(nested && typeof nested === "object" && ("link_origin" in nested || "linkOriginId" in nested));
+interface Parent {
+  parentThreadId?: string;
+  parentThreadBackend?: string;
+  parentBackend?: string;
 }
 
 function* targetThreads(patch: Record<string, unknown>, defaultBackend: string): Generator<readonly [string, string]> {
@@ -118,9 +122,28 @@ export class ThreadOrigins {
     return this.peers.get(this.key(backend, id));
   }
 
-  stamp(viewer: string, backend: string, threadId: string) {
-    if (!viewer || !backend || !threadId) throw new Error("Missing created thread identity");
-    this.persist(this.key(backend, threadId), viewer);
+  created(authority: ThreadAuthority, backend: string, threadId: string) {
+    if (!backend || !threadId) throw new Error("Missing created thread identity");
+    if (authority.creationOrigin !== undefined) this.persist(this.key(backend, threadId), authority.creationOrigin);
+  }
+
+  guardCreation(authority: ThreadAuthority, backend: string, input: Parent, sourceId?: string) {
+    if (sourceId === undefined && !input.parentThreadId) return;
+    guardOrigins(authority, () => {
+      const origins: Array<string | undefined> = [];
+      if (sourceId !== undefined) origins.push(sourceId ? this.get(backend, sourceId) : undefined);
+      if (input.parentThreadId) origins.push(this.get(input.parentThreadBackend ?? input.parentBackend ?? backend, input.parentThreadId));
+      return origins;
+    });
+  }
+
+  // The owner resolves the draft and invokes both hooks inside the operation.
+  // A retry only receives the original promise, even when no stamp was needed.
+  launchpad(authority: ThreadAuthority): FederationThreadCreation {
+    return {
+      authorizeParent: (backend, id) => guardOrigins(authority, () => [this.get(backend, id)]),
+      onThreadMaterialized: thread => this.created(authority, thread.backend, thread.threadId),
+    };
   }
 
   private persist(key: string, owner: string) {
@@ -143,47 +166,50 @@ export class ThreadOrigins {
     this.peers.set(key, owner);
   }
 
-  authorize(bridge: Pwf3NavigationBridge, request: FederationRequestEnvelope, capability?: string, verifiedOrigin?: string) {
+  authorize(bridge: Pick<Pwf3NavigationBridge, "authority">, request: FederationRequestEnvelope, capability?: string, verifiedOrigin?: string) {
     if (!request.params || typeof request.params !== "object") return;
     const patch = request.params as Record<string, unknown>;
-    if (hasClientOriginField(patch)) throw new Error("Origin is owner assigned");
+    if (hasOriginField(patch)) throw new Error("Origin is owner assigned");
+    const launchpad = request.method === "backend.materializeDirectoryLaunchpad"
+      && patch.launchpad && typeof patch.launchpad === "object" ? patch.launchpad as Record<string, unknown> : undefined;
+    if (launchpad && hasOriginField(launchpad)) throw new Error("Origin is owner assigned");
+    if (request.method === "backend.materializeDirectoryLaunchpad") {
+      const authority = bridge.authority(request.sourceInstanceId, verifiedOrigin);
+      if (launchpad && typeof launchpad.backend === "string") this.guardCreation(authority, launchpad.backend, launchpad);
+      return this.launchpad(authority);
+    }
     const backend = typeof patch.backend === "string" ? patch.backend : "codex";
     if (request.method === "backend.startThread" || request.method === "backend.forkThread"
-      || request.method === "backend.materializeDirectoryLaunchpad") {
-      const parentId = typeof patch.parentThreadId === "string" && patch.parentThreadId ? patch.parentThreadId : undefined;
-      const parentBackend = typeof patch.parentThreadBackend === "string"
-        ? patch.parentThreadBackend
-        : typeof patch.parentBackend === "string" ? patch.parentBackend : backend;
-      if (request.method === "backend.forkThread" || parentId) {
-        bridge.guardAll(() => {
-          const origins: Array<string | undefined> = [];
-          if (request.method === "backend.forkThread") {
-            const sourceId = typeof patch.sourceThreadId === "string" && patch.sourceThreadId ? patch.sourceThreadId : undefined;
-            origins.push(sourceId ? this.get(backend, sourceId) : undefined);
-          }
-          if (parentId) origins.push(this.get(parentBackend, parentId));
-          return origins;
-        }, patch, request.sourceInstanceId);
-      }
+      || request.method === THREAD_HANDOFF_METHODS.import) {
+      const authority = bridge.authority(request.sourceInstanceId, verifiedOrigin);
+      const source = request.method === "backend.forkThread"
+        ? typeof patch.sourceThreadId === "string" ? patch.sourceThreadId : "" : undefined;
+      this.guardCreation(authority, backend, patch, source);
       return (result: unknown) => {
         if (!result || typeof result !== "object" || !("threadId" in result) || typeof result.threadId !== "string") {
           throw new Error("Missing created thread identity");
         }
-        const owner = verifiedOrigin ?? bridge.spawn({}, request.sourceInstanceId).link_origin;
-        if (!owner) return;
-        this.stamp(owner, "backend" in result && typeof result.backend === "string" ? result.backend : backend, result.threadId);
+        this.created(authority, "backend" in result && typeof result.backend === "string" ? result.backend : backend, result.threadId);
       };
+    }
+    if (request.method === THREAD_HANDOFF_METHODS.send) {
+      guardOrigins(bridge.authority(request.sourceInstanceId), () => [
+        typeof patch.sourceThreadId === "string"
+          ? this.get(typeof patch.sourceBackend === "string" ? patch.sourceBackend : "codex", patch.sourceThreadId)
+          : undefined,
+      ]);
+      return;
     }
     if (!capability || !["turn_control", "thread_grouping", "turn_queue_reorder", "turn_queue_pause",
       "thread_parent_mutation_v1"].includes(capability)) return;
     if (isReadOnlyOperation(request.method, patch)) return;
-    bridge.guardAll(() => {
+    guardOrigins(bridge.authority(request.sourceInstanceId), () => {
       const resolved = function* (origins: ThreadOrigins) {
         for (const [targetBackend, id] of targetThreads(patch, backend)) {
           yield origins.get(targetBackend, id);
         }
       };
       return resolved(this);
-    }, patch, request.sourceInstanceId);
+    });
   }
 }

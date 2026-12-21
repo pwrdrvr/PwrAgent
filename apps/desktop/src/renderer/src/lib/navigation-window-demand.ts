@@ -10,7 +10,10 @@ import type {
   NavigationThreadFilter,
 } from "@pwragent/shared/contracts/navigation";
 import { normalizeNavigationReactionFilter } from "@pwragent/shared/navigation-reaction-filter";
-import { normalizeNavigationThreadFilter } from "@pwragent/shared/navigation-thread-filter";
+import {
+  normalizeNavigationThreadFilter,
+  wireNavigationThreadFilter,
+} from "@pwragent/shared/navigation-thread-filter";
 import { navigationIdentityKey } from "./navigation-query-state";
 import type { NavigationPresentedThread } from "./navigation-loaded-rows";
 
@@ -147,6 +150,8 @@ export function buildNavigationWindowDemand(params: {
    * every other lens.
    */
   directoryFilter?: NavigationThreadFilter;
+  /** Whether the target owner advertises `navigation_thread_filter_v2`. Defaults to true locally. */
+  supportsThreadFilterV2?: boolean;
   /** The rows of the `DIRECTORY_FILTER_INDEX_RESOURCE_ID` page for this filter, once loaded. */
   filterDirectories?: readonly NavigationDirectoryRow[];
 }): Map<string, NavigationQueryRequest> {
@@ -159,11 +164,18 @@ export function buildNavigationWindowDemand(params: {
   const reactionFilter = lensFiltersByReaction(params.browseMode)
     ? normalizeNavigationReactionFilter(params.reactionFilter) : undefined;
   const reactions = reactionFilter ? { reactions: reactionFilter } : {};
-  const threadFilter = params.browseMode === "directories" ? normalizeNavigationThreadFilter(params.directoryFilter) : undefined;
+  const normalizedThreadFilter = params.browseMode === "directories"
+    ? normalizeNavigationThreadFilter(params.directoryFilter)
+    : undefined;
+  const supportsV2 = params.supportsThreadFilterV2 ?? (params.target?.scope !== "remote");
+  const wired = wireNavigationThreadFilter(normalizedThreadFilter, supportsV2);
+  const threadFilter = wired.threadFilter;
   // Descriptors provide authoritative counts for collapsed directories and all lenses.
   demand.set("directory-index", request({ kind: "directory-index" }, 100));
   // A Directories filter reads its matching projects on their own.
-  if (threadFilter) demand.set(DIRECTORY_FILTER_INDEX_RESOURCE_ID, request({ kind: "directory-index", threadFilter }, 100));
+  if (normalizedThreadFilter && threadFilter) {
+    demand.set(DIRECTORY_FILTER_INDEX_RESOURCE_ID, request({ kind: "directory-index", threadFilter }, 100));
+  }
   if (params.selectedRef) {
     demand.set("selected-context", { ...request({ kind: "exact", identities: [params.selectedRef], includeAncestry: true,
       ...(params.browseMode === "directories" ? { ancestryScope: "directory" as const } : {}) }, 100),
@@ -181,20 +193,31 @@ export function buildNavigationWindowDemand(params: {
   if (missingSelectedDirectories.length) {
     demand.set("selected-directories", request({ kind: "directory-index", keys: missingSelectedDirectories }, 100));
   }
-  if (params.browseMode === "directories" && threadFilter) {
+  if (params.browseMode === "directories" && normalizedThreadFilter) {
     // A filtered project opens for the view, without its saved fold, and
     // lists its matches flat: no Settled or Snoozed section, no trays. An
-    // owner that predates the filter sends no match counts, so its projects
-    // keep their folds and the viewer filters their rows.
-    const filterDirectories = params.filterDirectories ?? [];
+    // owner that predates the filter (or v2 when v2 features are active) sends
+    // no match counts, so its projects keep their folds and the viewer filters
+    // their rows.
+    const filterDirectories = !wired.viewerFilters ? (params.filterDirectories ?? []) : [];
     const matched = filterDirectories.length === 0 ? undefined : directoryFilterMatchedKeys(filterDirectories);
     for (const directory of matched ? filterDirectories : params.directories) {
       if (removedKeys.has(directory.key)) continue;
       const expanded = matched ? matched.has(directory.key)
         : params.expandedByKey[directory.key] ?? selectedKeys.has(directory.key);
       if (!expanded) continue;
-      demand.set(`directory-pins:${directory.key}`, request({ kind: "directory", directoryKey: directory.key, roots: "pinned", threadFilter }));
-      demand.set(`directory:${directory.key}`, request({ kind: "directory", directoryKey: directory.key, roots: "unpinned", threadFilter }));
+      demand.set(`directory-pins:${directory.key}`, request({
+        kind: "directory",
+        directoryKey: directory.key,
+        roots: "pinned",
+        ...(threadFilter ? { threadFilter } : {}),
+      }));
+      demand.set(`directory:${directory.key}`, request({
+        kind: "directory",
+        directoryKey: directory.key,
+        roots: "unpinned",
+        ...(threadFilter ? { threadFilter } : {}),
+      }));
     }
   } else if (params.browseMode === "directories") {
     // Keep the owner's order within each priority without searching the

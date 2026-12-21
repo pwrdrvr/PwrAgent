@@ -87,7 +87,8 @@ type RuntimeInternals = {
     peerId: FederationInstanceId,
     options?: { skipDirectoryReconcile?: boolean },
   ) => void;
-  broadcastPeerDirectory: (excludePeerId?: FederationInstanceId) => void;
+  broadcastPeerDirectory: (keys?: Iterable<FederationInstanceId>) => void;
+  directory: { dispose(): void };
   visiblePeers: () => FederationPeerSummary[];
   readRuntimeConfig: () => { compressionEnabled: boolean };
   receiverPermissions: () => { filePush: boolean; filePull?: boolean };
@@ -313,10 +314,28 @@ function createMenuFederationFixture(options?: { appStateInitialized?: boolean }
       menuRebuildCount = 0;
     },
     cleanup: () => {
+      internals.directory.dispose();
       appStateSpy?.mockRestore();
       readSpy.mockRestore();
     },
   };
+}
+
+// Establish what the downstream client actually saw before simulating a loss.
+// A connect and disconnect in the same 100 ms window may coalesce away.
+function downstreamDirectoryBatch(envelopes: FederationProtocolEnvelope[]) {
+  const pages = () => envelopes.filter(
+    (env) => env.kind === "notification" && env.method === "federation.peerDirectoryPage",
+  );
+  vi.advanceTimersByTime(99);
+  expect(pages()).toHaveLength(0);
+  vi.advanceTimersByTime(1);
+  const batch = pages();
+  expect(batch).toHaveLength(1);
+  const [page] = batch;
+  if (page?.kind !== "notification") throw new Error("Expected downstream directory page");
+  const { entries } = page.params as { entries: FederationPeerSummary[] };
+  return entries.filter(peer => peer.status === "connected" && peer.id !== DUAL_HUB_ID).map(peer => peer.id).sort();
 }
 
 describe("Profiles menu federation connectivity & scaling invariants", () => {
@@ -477,6 +496,7 @@ describe("Profiles menu federation connectivity & scaling invariants", () => {
   // Pinned counterexample: dual hub upstream failure never called
   // broadcastPeerDirectory, leaving downstream clients showing stale upstream peers.
   it("notifies downstream clients of a dual hub when the upstream gateway drops", () => {
+    vi.useFakeTimers();
     const f = createMenuFederationFixture({ appStateInitialized: true });
     try {
       f.registerDownstreamClient();
@@ -488,25 +508,17 @@ describe("Profiles menu federation connectivity & scaling invariants", () => {
         ]),
         GATEWAY_ID,
       );
+      expect(downstreamDirectoryBatch(f.downstreamEnvelopes)).toEqual([GATEWAY_ID, "peer_m2"]);
       f.downstreamEnvelopes.length = 0;
 
       // Upstream gateway connection drops via client failure.
       f.router.unregisterConnection(GATEWAY_ID);
       f.internals.handleClientConnectionFailure(new Error("upstream lost"));
 
-      const broadcastPages = f.downstreamEnvelopes.filter(
-        (env) => env.kind === "notification" && env.method === "federation.peerDirectoryPage",
-      );
-      expect(broadcastPages.length).toBeGreaterThan(0);
-      const lastEntries = (
-        broadcastPages.at(-1) as { params?: { entries?: FederationPeerSummary[] } }
-      ).params?.entries ?? [];
-      const connectedAdvertisedIds = lastEntries
-        .filter((entry) => entry.status === "connected" && entry.id !== DUAL_HUB_ID)
-        .map((entry) => entry.id);
-      expect(connectedAdvertisedIds).toEqual([]);
+      expect(downstreamDirectoryBatch(f.downstreamEnvelopes)).toEqual([]);
     } finally {
       f.cleanup();
+      vi.useRealTimers();
     }
   });
 
@@ -515,6 +527,7 @@ describe("Profiles menu federation connectivity & scaling invariants", () => {
   // relayed siblings in one batch with lastConnectionError (no duplicate
   // gateway disconnect event and no loss of specific close diagnostics).
   it("preserves close diagnostics and avoids duplicate gateway disconnects on gateway onClose", () => {
+    vi.useFakeTimers();
     const f = createMenuFederationFixture({ appStateInitialized: true });
     try {
       f.registerDownstreamClient();
@@ -526,6 +539,7 @@ describe("Profiles menu federation connectivity & scaling invariants", () => {
         ]),
         GATEWAY_ID,
       );
+      expect(downstreamDirectoryBatch(f.downstreamEnvelopes)).toEqual([GATEWAY_ID, "peer_m2"]);
       f.downstreamEnvelopes.length = 0;
 
       const statusEvents: Array<[string, string]> = [];
@@ -561,12 +575,10 @@ describe("Profiles menu federation connectivity & scaling invariants", () => {
       expect(f.menuPeerIds()).toEqual([DOWNSTREAM_ID]);
 
       // Downstream dual-hub client receives one broadcast with zero connected upstream peers.
-      const broadcastPages = f.downstreamEnvelopes.filter(
-        (env) => env.kind === "notification" && env.method === "federation.peerDirectoryPage",
-      );
-      expect(broadcastPages).toHaveLength(1);
+      expect(downstreamDirectoryBatch(f.downstreamEnvelopes)).toEqual([]);
     } finally {
       f.cleanup();
+      vi.useRealTimers();
     }
   });
 
@@ -628,9 +640,12 @@ describe("Profiles menu federation connectivity & scaling invariants", () => {
   // reads per broadcast instead of O(1).
   it("scales broadcastPeerDirectory with O(1) store reads regardless of connected client count", () => {
     const measureStoreReads = (clientCount: number): number => {
+      vi.useFakeTimers();
       const f = createMenuFederationFixture({ appStateInitialized: true });
       try {
+        f.internals.stopping = false;
         f.internals.server = { stop: async () => undefined };
+        const pages: string[] = [];
         for (let i = 0; i < clientCount; i += 1) {
           const peerId = `client_${i}`;
           f.storedPeers.set(peerId, {
@@ -644,14 +659,24 @@ describe("Profiles menu federation connectivity & scaling invariants", () => {
             peerId,
             capabilities: CAPABILITIES,
             peerDirectoryPaging: true,
-            sendEnvelope: () => undefined,
+            sendEnvelope: envelope => {
+              if (envelope.kind === "notification" && envelope.method === "federation.peerDirectoryPage") {
+                pages.push(peerId);
+              }
+            },
           });
         }
         f.resetCounts();
         f.internals.broadcastPeerDirectory();
+        vi.advanceTimersByTime(99);
+        expect(f.counts().listPeersCalls).toBe(0);
+        vi.advanceTimersByTime(1);
+        expect(pages).toHaveLength(clientCount);
+        expect(new Set(pages).size).toBe(clientCount);
         return f.counts().listPeersCalls;
       } finally {
         f.cleanup();
+        vi.useRealTimers();
       }
     };
 

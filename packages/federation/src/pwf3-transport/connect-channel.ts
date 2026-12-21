@@ -9,7 +9,7 @@ import { connectKey, hostId } from "../connect";
 const id = refine(text(36), "Connect owner", value => hostId.test(value));
 const key = refine(text(43), "Connect key", value => connectKey.test(value));
 const channel = integer(1, 0xffffffff);
-const grant = enumeration(3, 7);
+const grant = enumeration(3, 7, 15);
 const offer = struct({
   id, key, label: text(256, 1), grant,
   nonce: optional(refine(text(32), "invite", value => /^[a-zA-Z0-9_-]{32}$/.test(value))),
