@@ -2180,6 +2180,8 @@ function applyPlannedActionToIssue(
   };
 }
 
+class SupersededFactoryOwnershipError extends Error {}
+
 const PAUSED_BLOCKER = {
   check: "paused", detail: "The delivery loop is paused.", fix: "go_live",
 } as const satisfies FactoryDeliveryLoopBlocker;
@@ -2461,7 +2463,7 @@ export function createFactoryDeliveryLoopRuntime(
         threads: state.threads,
         assertCurrent() {
           if (options.readRepoThreads && state.settled > sequence) {
-            throw new Error("Factory ownership was rechecked during delivery. Refresh and try again.");
+            throw new SupersededFactoryOwnershipError("Factory ownership was rechecked during delivery. Refresh and try again.");
           }
         },
       };
@@ -3285,9 +3287,9 @@ export function createFactoryDeliveryLoopRuntime(
                 // fail-closed placement block, or provider error never pollutes Linear
                 // state without a running turn.
                 assertCurrentScope();
-                dispatchInventory?.assertCurrent();
                 let result: FactoryDeliveryLoopDispatchResult | void;
                 try {
+                  dispatchInventory?.assertCurrent();
                   result = await ports.dispatchTask({
                     projectKey: input.projectKey,
                     action: planned,
@@ -3297,11 +3299,10 @@ export function createFactoryDeliveryLoopRuntime(
                     config,
                   });
                 } catch (error) {
-                  dispatchFailure ??= {
-                    check: "harness",
-                    detail: error instanceof Error ? error.message : String(error),
-                    fix: "configure_harness",
-                  };
+                  const detail = error instanceof Error ? error.message : String(error);
+                  dispatchFailure ??= error instanceof SupersededFactoryOwnershipError
+                    ? { check: "sync", detail, fix: "retry_sync" }
+                    : { check: "harness", detail, fix: "configure_harness" };
                   throw error;
                 }
                 if (result && typeof result === "object") {

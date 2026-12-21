@@ -1846,6 +1846,10 @@ async function replayOwnershipReads(scheduler: fc.Scheduler, replies: readonly (
     if (settled[0]?.status === "rejected") expect(String(settled[0].reason)).toMatch(/ownership was rechecked/);
     for (const index of dispatches) expect(observations[index]).toBe("empty");
     const cached = await runtime.command({ action: "snapshot", projectKey, cached: true });
+    if (settled[0]?.status === "rejected") {
+      expect(cached.lastTick?.blockedBy).toMatchObject({ check: "sync", fix: "retry_sync" });
+      expect(cached.lastTick?.controls.ok).toBe(false);
+    }
     expect(cached.externalThreads?.map((thread) => thread.threadRef))
       .toEqual(observations[newestComplete] === "owner" ? [owner.threadRef] : []);
     return dispatches.length;
@@ -1860,6 +1864,8 @@ it("a delayed empty dispatch check cannot displace a newer peer owner", async ()
 
 it("rechecks ownership after placement and still dispatches when placement finishes first", async () => {
   expect(await replayOwnershipReads(fc.schedulerFor([1, 2, 3, 4]), ["owner"])).toBe(0);
+  expect(await replayOwnershipReads(fc.schedulerFor([1, 2, 3, 4]), ["missing"])).toBe(0);
+  expect(await replayOwnershipReads(fc.schedulerFor([1, 3, 2]), ["missing"])).toBe(0);
   expect(await replayOwnershipReads(fc.schedulerFor([1, 2, 4, 3]), ["owner"])).toBe(1);
 });
 
