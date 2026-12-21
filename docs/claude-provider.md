@@ -29,8 +29,8 @@ it never gives the SDK a `.cmd`, `.bat`, or `.ps1` launcher.
 
 The SDK's pinned platform package provides an unmodified native Claude Code
 binary as a fallback. Discovery probes both candidates with `--version` and
-compares the CLI versions, not the npm SDK version. SDK `0.3.331` bundles
-Claude Code `2.1.331`. A system binary at least as new as the bundle
+compares the CLI versions, not the npm SDK version. SDK `0.3.354` bundles
+Claude Code `2.1.354`. A system binary at least as new as the bundle
 wins, including on equal versions. A missing, older, or unprobeable system
 binary falls back to the bundled binary after its version probe succeeds.
 If the bundle is unavailable, the system installation remains usable.
@@ -56,8 +56,9 @@ and `local`, preserving the CLI's settings, CLAUDE.md, and skills. PwrAgent does
 not pass `--bare`. CLI-managed configuration remains under the CLI's control.
 
 The operator approved a version-specific exception to the seven-day dependency
-maturity rule for SDK `0.3.330` and its eight matching platform packages on
-November 22, 2026. The exact versions are recorded in `pnpm-workspace.yaml`.
+maturity rule for SDK `0.3.354` and its eight matching platform packages on
+December 21, 2026, so the bundled Claude Code offers Opus 5.6. The exact
+versions are recorded in `pnpm-workspace.yaml`.
 The license gate has an explicit package-name exception for these packages
 under Anthropic Commercial Terms. It does not add their
 non-SPDX license declarations to the general license allowlist. First-party
