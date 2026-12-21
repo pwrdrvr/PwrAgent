@@ -1,16 +1,23 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { Pin } from "@pwragent/federation/pwf3-crypto/index";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { generateFederationIdentityKeyPair } from "@pwragent/federation/federation-identity";
 import { federationSocketPath, phoneOptions, type ConnectHostOptions } from "@pwragent/federation/pwf3-transport/connect-host";
+import { selectableNewThreadBackends } from "@pwragent/shared/backend-selection";
 import type {
   CloudflareSetupRequest, CloudflareSetupStatus, ConnectGatewayReadiness,
 } from "@pwragent/shared/contracts/federation-cloudflare";
 import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
+import {
+  threadTodoCiDeploymentReviewRequest,
+  type ThreadTodoMergeMethod,
+} from "@pwragent/shared/contracts/thread-todos";
 import { navigationQueryEventRequiresRefresh } from "@pwragent/shared/navigation-query-events";
 import { getDesktopBackendRegistry } from "../app-server/backend-registry";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
 import { getRuntimeLeaseManager } from "../runtime-lease-manager";
+import { getThreadTodoService } from "../thread-todos/thread-todo-runtime";
+import { ThreadTodoError } from "../thread-todos/thread-todo-service";
 import { validateCloudflareBoundary } from "./cloudflare-security-validation";
 import { pendingDnsCheck } from "./cloudflare-dns";
 import { getCloudflareAccessSignIn } from "./cloudflare-access-sign-in";
@@ -165,7 +172,7 @@ class ManagedConnect {
     // Session refresh still checks every pin. Decode the keys once and
     // preserve pin identity for the verifier's per-pin ID digest cache.
     this.pins = (record?.devices ?? []).map(({ key, send }) => ({
-      id: "device-" + key, key: Buffer.from(key, "base64url"), scopes: send ? 7n : 3n,
+      id: "device-" + key, key: Buffer.from(key, "base64url"), scopes: send ? 15n : 3n,
     }));
     this.registration = record;
   }
@@ -389,6 +396,157 @@ class ManagedConnect {
         ownerId: () => getDesktopFederationRuntime().localFederationInstanceId(),
         get: (scope, lookup) => getDesktopFederationRuntime().getDurableTurnRequest(scope, lookup),
         submit: (scope, request, digest) => getDesktopFederationRuntime().submitDurableTurnRequest(scope, request, undefined, digest),
+      },
+      backends: async () => {
+        const { backends } = await registry.listBackends();
+        return selectableNewThreadBackends(backends).map(backend => ({
+          id: backend.kind,
+          label: backend.label,
+          ...(backend.modelDefaults?.model ? { defaultModel: backend.modelDefaults.model } : {}),
+        }));
+      },
+      createThread: async ({ backend, projectKey, cwd, model, title }) => {
+        const created = await registry.startThread({
+          backend,
+          cwd,
+          directoryKey: projectKey,
+          model,
+          executionMode: "default",
+          rejectExecutionModePromotion: true,
+        });
+        if (title) {
+          await registry.renameThread({ backend: created.backend, threadId: created.threadId, name: title })
+            .catch(() => {});
+        }
+        return { backend: created.backend, threadId: created.threadId, executionMode: created.executionMode };
+      },
+      todos: {
+        list: async thread => {
+          const todos = getThreadTodoService();
+          const open = todos.list({ status: "open", ...(thread ? { backend: thread.backend, threadId: thread.threadId } : {}) });
+          return todos.withDispatchDefaults(open);
+        },
+        isRunning: id => getThreadTodoService().isRunning(id),
+        defaultMergeMethod: () => getThreadTodoService().mergeMethodPreferences().defaultMethod,
+        projectMergeMethod: projectKey => getThreadTodoService().projectMergeMethod(projectKey),
+        resolve: async ({ id, backend, threadId, revision, status }) => {
+          const todos = getThreadTodoService();
+          const current = todos.findForThread({ backend, threadId, id });
+          if (current.status !== "open" || current.updatedAt !== revision) {
+            throw new ThreadTodoError("conflict", "This to-do changed. Refresh and try again.");
+          }
+          const updated = todos.resolve({ id: current.id, status });
+          return { updatedAt: updated.updatedAt };
+        },
+        check: async ({ id, stepId, backend, threadId, revision, checked }) => {
+          const todos = getThreadTodoService();
+          const current = todos.findForThread({ backend, threadId, id });
+          if (current.status !== "open" || current.updatedAt !== revision) {
+            throw new ThreadTodoError("conflict", "This to-do changed. Refresh and try again.");
+          }
+          const step = current.items?.find(entry => entry.id === stepId);
+          if (!step) throw new ThreadTodoError("not_found", "Checklist item not found.");
+          const updated = todos.setItemsChecked({
+            id: current.id,
+            check: checked ? [stepId] : [],
+            uncheck: checked ? [] : [stepId],
+            ...(checked && step.prerequisite && current.action?.type === "start_thread"
+              ? { prerequisiteAcknowledgement: { text: step.text, updatedAt: current.updatedAt } }
+              : {}),
+          });
+          return { updatedAt: updated.updatedAt };
+        },
+        approveCi: async ({ id, backend, threadId, revision, url }) => {
+          const todos = getThreadTodoService();
+          const listed = todos.list({ status: "open", backend, threadId }).find(entry => entry.id === id);
+          if (!listed || listed.updatedAt !== revision) {
+            throw new ThreadTodoError("conflict", "This to-do changed. Refresh and try again.");
+          }
+          const approval = (listed.ciApprovals ?? []).find(entry => entry.url === url);
+          if (!approval) throw new ThreadTodoError("invalid_arguments", "This deployment gate is no longer waiting.");
+          const request = threadTodoCiDeploymentReviewRequest(listed, approval);
+          if (!request) {
+            throw new ThreadTodoError("invalid_arguments", "This deployment gate must be reviewed on GitHub.");
+          }
+          const updated = await todos.reviewCiDeployment(request);
+          if (updated.error) throw new ThreadTodoError("invalid_arguments", updated.error);
+          return { updatedAt: updated.updatedAt, result: updated.result };
+        },
+        runAction: async ({ id, backend, threadId, revision, actionId, start }) => {
+          const todos = getThreadTodoService();
+          const current = todos.findForThread({ backend, threadId, id });
+          if (current.status !== "open" || current.updatedAt !== revision) {
+            throw new ThreadTodoError("conflict", "This to-do changed. Refresh and try again.");
+          }
+          if (actionId === "done") {
+            const updated = todos.resolve({ id: current.id, status: "done" });
+            return { updatedAt: updated.updatedAt, result: updated.result };
+          }
+          if (actionId === "start_review") {
+            todos.validateMessagingReviewTodo({ backend, threadId, id: current.id });
+            const pullRequest = current.action?.type === "start_review" ? current.action.pullRequest : undefined;
+            const target = pullRequest
+              ? { type: "pullRequest" as const, url: pullRequest }
+              : { type: "uncommittedChanges" as const };
+            const submitted = await registry.submitReview({
+              backend,
+              threadId,
+              target,
+              delivery: "inline",
+            });
+            todos.resolveStartedReview({ backend, threadId, id: current.id });
+            const after = todos.get(current.id);
+            return {
+              updatedAt: after.updatedAt,
+              result: submitted.status === "scheduled" ? "Review scheduled" : "Review started",
+            };
+          }
+          if (actionId === "merge_pull_request" || actionId.startsWith("merge_pull_request:")) {
+            if (current.action?.type !== "merge_pull_request") {
+              throw new ThreadTodoError("invalid_arguments", "This to-do is not a pull request merge.");
+            }
+            const methodPart = actionId.includes(":") ? actionId.slice(actionId.indexOf(":") + 1) : undefined;
+            const mergeMethod = methodPart === "squash" || methodPart === "merge" || methodPart === "rebase"
+              ? methodPart as ThreadTodoMergeMethod : undefined;
+            const updated = await todos.runAction(current.id, {
+              ...(mergeMethod ? { mergeMethod, rememberMergeMethod: true } : {}),
+            });
+            if (updated.error) throw new ThreadTodoError("invalid_arguments", updated.error);
+            return { updatedAt: updated.updatedAt, result: updated.result };
+          }
+          if (actionId === "start_thread") {
+            if (current.action?.type !== "start_thread") {
+              throw new ThreadTodoError("invalid_arguments", "This to-do does not start a thread.");
+            }
+            if (!start) {
+              throw new ThreadTodoError("invalid_arguments", "Review this start card before starting.");
+            }
+            const expectedHash = createHash("sha256").update(current.action.prompt, "utf8").digest();
+            if (!expectedHash.equals(start.promptHash)) {
+              throw new ThreadTodoError("conflict", "The proposal changed. Refresh and review it before starting.");
+            }
+            const updated = await todos.runAction(current.id, {
+              seenPrompt: current.action.prompt,
+              seenExecutionMode: start.executionMode,
+              ...(start.nativeAccessMode ? { seenNativeAccessMode: start.nativeAccessMode } : {}),
+            });
+            if (updated.error) throw new ThreadTodoError("invalid_arguments", updated.error);
+            return {
+              updatedAt: updated.updatedAt,
+              startedThread: updated.startedThread,
+              result: updated.result,
+            };
+          }
+          if (actionId === "send_message" || actionId === "mark_dependency_done" || actionId === "add_forge_hands_off_rule") {
+            if (current.action?.type !== actionId) {
+              throw new ThreadTodoError("invalid_arguments", "This action does not match the to-do card.");
+            }
+            const updated = await todos.runAction(current.id);
+            if (updated.error) throw new ThreadTodoError("invalid_arguments", updated.error);
+            return { updatedAt: updated.updatedAt, result: updated.result };
+          }
+          throw new ThreadTodoError("invalid_arguments", "Unsupported to-do action.");
+        },
       },
     });
     const identity = Pwf3IdentityKeyStore.fromPem(record.host, record.privateKeyPem);

@@ -18,6 +18,115 @@ const heading = get("project-title");
 const SPRING: KeyframeAnimationOptions = { duration: 260, easing: "cubic-bezier(.22, 1, .36, 1)" };
 const FADE: KeyframeAnimationOptions = { duration: 150, easing: "ease" };
 
+export function openModalDialog(dialog: HTMLDialogElement) {
+  if (!dialog.open) dialog.showModal();
+  // Move initial focus to the dialog container so WebKit does not draw a
+  // focus-visible ring around the first header button (Done) on touch open.
+  dialog.focus({ preventScroll: true });
+}
+
+export function bindSheetDismiss(dialog: HTMLDialogElement, options: AddEventListenerOptions = {}) {
+  const local = new window.AbortController();
+  const listenerOptions = { signal: local.signal };
+  options.signal?.addEventListener("abort", () => local.abort(), { once: true });
+  let drag: { id: number; y: number; tracking: boolean; samples: { y: number; t: number }[] } | undefined;
+  let anim: Animation | undefined;
+
+  function stopAnim() {
+    anim?.cancel();
+    anim = undefined;
+  }
+
+  function closeAnimated() {
+    if (!dialog.open) return;
+    stopAnim();
+    if (typeof dialog.animate !== "function") {
+      dialog.style.transform = "";
+      dialog.close();
+      return;
+    }
+    const current = dialog.style.transform || "translateY(0px)";
+    dialog.style.transform = "";
+    const height = Math.max(dialog.getBoundingClientRect().height, 260);
+    const a = reducedMotion()
+      ? dialog.animate([{ opacity: 1 }, { opacity: 0 }], FADE)
+      : dialog.animate([{ transform: current }, { transform: "translateY(" + height + "px)" }], SPRING);
+    anim = a;
+    void a.finished.then(() => {
+      if (anim !== a) return;
+      anim = undefined;
+      if (dialog.open) dialog.close();
+    }, () => {});
+  }
+
+  dialog.addEventListener("click", event => {
+    if (event.target !== dialog) return;
+    const rect = dialog.getBoundingClientRect();
+    if (event.clientY < rect.top || event.clientY > rect.bottom
+      || event.clientX < rect.left || event.clientX > rect.right) {
+      closeAnimated();
+    }
+  }, listenerOptions);
+
+  dialog.addEventListener("pointerdown", event => {
+    if (!dialog.open || !event.isPrimary || event.button !== 0) return;
+    const target = event.target as HTMLElement | null;
+    if (target?.closest("input, textarea, select, button")) return;
+    if (dialog.scrollTop > 0) return;
+    const rect = dialog.getBoundingClientRect();
+    // Allow drag-down from the grabber/header or anywhere while scrolled to top.
+    if (event.clientY < rect.top) return;
+    drag = { id: event.pointerId, y: event.clientY, tracking: false, samples: [{ y: event.clientY, t: event.timeStamp }] };
+  }, listenerOptions);
+
+  window.addEventListener("pointermove", event => {
+    if (!drag || drag.id !== event.pointerId || !dialog.open) return;
+    const dy = event.clientY - drag.y;
+    if (!drag.tracking) {
+      if (dy < 10) return;
+      drag.tracking = true;
+      stopAnim();
+    }
+    drag.samples.push({ y: event.clientY, t: event.timeStamp });
+    const cutoff = event.timeStamp - VELOCITY_WINDOW_MS;
+    while (drag.samples.length > 2 && drag.samples[1]!.t <= cutoff) drag.samples.shift();
+    dialog.style.transform = "translateY(" + Math.max(0, dy) + "px)";
+  }, listenerOptions);
+
+  const finishDrag = (event?: PointerEvent) => {
+    if (!drag || (event && drag.id !== event.pointerId)) return;
+    const current = drag;
+    drag = undefined;
+    if (!current.tracking) return;
+    const dy = event ? Math.max(0, event.clientY - current.y) : 0;
+    const first = current.samples[0]!;
+    const last = current.samples[current.samples.length - 1]!;
+    const velocity = last.t > first.t ? (last.y - first.y) / (last.t - first.t) : 0;
+    if (event && (dy >= 72 || (dy >= 24 && velocity >= 0.5))) {
+      closeAnimated();
+    } else {
+      const from = dialog.style.transform || "translateY(" + dy + "px)";
+      dialog.style.transform = "";
+      if (dy > 0 && typeof dialog.animate === "function" && !reducedMotion()) {
+        anim = dialog.animate([{ transform: from }, { transform: "translateY(0px)" }], SPRING);
+      }
+    }
+  };
+
+  window.addEventListener("pointerup", event => finishDrag(event), listenerOptions);
+  window.addEventListener("pointercancel", () => finishDrag(), listenerOptions);
+  dialog.addEventListener("touchmove", event => {
+    if (drag?.tracking && event.cancelable) event.preventDefault();
+  }, { ...listenerOptions, passive: false });
+  dialog.addEventListener("close", () => {
+    stopAnim();
+    drag = undefined;
+    dialog.style.transform = "";
+  }, listenerOptions);
+
+  return closeAnimated;
+}
+
 export function reducedMotion() {
   return window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
 }
@@ -46,6 +155,8 @@ function leaveList() {
 export function listControls(signal: AbortSignal, actions: {
   view: () => Tab;
   items: () => Work[];
+  canCreate?: () => boolean;
+  createThread?: (projectLabel?: string) => void;
   beforeFilterChange: () => void;
   searchChanged: (empty: boolean) => void;
   browse: () => void;
@@ -85,7 +196,8 @@ export function listControls(signal: AbortSignal, actions: {
       if (item.project) counts.set(item.project, (counts.get(item.project) ?? 0) + 1);
     }
     const sorted = [...counts.keys()].sort((a, b) => a.localeCompare(b));
-    const signature = JSON.stringify([project, sorted.map(name => [name, counts.get(name)!])]);
+    const creatable = actions.canCreate?.() ?? false;
+    const signature = JSON.stringify([project, creatable, sorted.map(name => [name, counts.get(name)!])]);
     if (signature === lastProjectsSignature && (list.childElementCount > 0 || !counts.size && list.textContent)) {
       highlightHook.sync?.();
       return;
@@ -96,6 +208,8 @@ export function listControls(signal: AbortSignal, actions: {
     let replacement: HTMLElement | undefined;
     for (const name of sorted) {
       const n = counts.get(name)!;
+      const wrap = document.createElement("div");
+      wrap.className = "project-row";
       const row = document.createElement("button");
       row.dataset.project = name;
       row.setAttribute("aria-label", name + ", " + n + (n === 1 ? " thread" : " threads"));
@@ -106,7 +220,21 @@ export function listControls(signal: AbortSignal, actions: {
       count.textContent = String(n);
       row.append(label, count);
       row.onclick = () => choose(name);
-      rows.append(row);
+      wrap.append(row);
+      if (creatable && actions.createThread) {
+        const add = document.createElement("button");
+        add.type = "button";
+        add.className = "project-new";
+        add.textContent = "+";
+        add.setAttribute("aria-label", "New thread in " + name);
+        add.onclick = () => {
+          stopDrawerAnim();
+          drawer.close();
+          actions.createThread?.(name);
+        };
+        wrap.append(add);
+      }
+      rows.append(wrap);
       if (name === focused) replacement = row;
     }
     if (!counts.size) rows.append("No projects in loaded threads.");
@@ -125,13 +253,13 @@ export function listControls(signal: AbortSignal, actions: {
     heading.style.removeProperty("--hidden-w");
     heading.textContent = "Projects";
     fillProjects();
-    drawer.showModal();
+    openModalDialog(drawer);
     if (animate && typeof drawer.animate === "function") {
       drawerAnim = reducedMotion()
         ? drawer.animate([{ opacity: 0 }, { opacity: 1 }], FADE)
         : drawer.animate([{ transform: "translateX(-100%)" }, { transform: "translateX(0)" }], SPRING);
     }
-    list.querySelector<HTMLElement>("[aria-current]")?.focus();
+    list.querySelector<HTMLElement>("[aria-current]")?.focus({ preventScroll: true });
   }
 
   function closeDrawerAnimated() {
@@ -172,20 +300,25 @@ export function listControls(signal: AbortSignal, actions: {
     drawer.close();
     actions.settings();
   }, options);
+  const drawerNew = get("drawer-new-thread");
+  drawerNew.addEventListener("click", () => {
+    stopDrawerAnim();
+    drawer.close();
+    actions.createThread?.(project || undefined);
+  }, options);
+  const dockNew = get("new-thread");
+  dockNew.addEventListener("click", () => {
+    hideSearch();
+    actions.createThread?.(project || undefined);
+  }, options);
+  const closeFilters = bindSheetDismiss(sheet, options);
+  const closeComputers = bindSheetDismiss(computersSheet, options);
   get("options").addEventListener("click", () => {
     hideSearch();
-    sheet.showModal();
+    openModalDialog(sheet);
   }, options);
-  get("close-filters").addEventListener("click", () => sheet.close(), options);
-  sheet.addEventListener("click", event => {
-    if (event.target === sheet && event.clientY < sheet.getBoundingClientRect().top) sheet.close();
-  }, options);
-  get("close-computers").addEventListener("click", () => computersSheet.close(), options);
-  computersSheet.addEventListener("click", event => {
-    if (event.target === computersSheet && event.clientY < computersSheet.getBoundingClientRect().top) {
-      computersSheet.close();
-    }
-  }, options);
+  get("close-filters").addEventListener("click", closeFilters, options);
+  get("close-computers").addEventListener("click", closeComputers, options);
   search.addEventListener("click", () => {
     if (!searchbar.hidden) return hideSearch();
     searchbar.hidden = false;
@@ -235,6 +368,9 @@ export function listControls(signal: AbortSignal, actions: {
     update(items: Work[], scope: string, filterName: string, coverage: { allLive: boolean; inventoryComplete: boolean }) {
       const tab = actions.view();
       document.body.classList.add("compact");
+      const creatable = actions.canCreate?.() ?? false;
+      dockNew.hidden = !creatable;
+      drawerNew.hidden = !creatable;
       get("status").classList.toggle("live", coverage.allLive);
       get("filter-title").textContent = tab + " filters";
       const hasProject = project && items.some(item => item.project === project);
@@ -336,12 +472,46 @@ function instantaneousVelocity(samples: Sample[], isRelease: boolean): number {
 }
 
 function trackDrag(surface: HTMLElement, options: AddEventListenerOptions, start: (x: number) => boolean,
-  paint: (dx: number, y: number, velocity: number) => void, release: (dx: number, velocity: number) => void, reset: () => void) {
+  paint: (dx: number, y: number, velocity: number) => void, release: (dx: number, velocity: number) => void, reset: () => void,
+  direction: "right" | "left" | "both" = "both") {
   let drag: Drag | undefined;
+  let touchStart: { x: number; y: number; eligible: boolean } | undefined;
   function cancel() {
     if (drag?.tracking) reset();
     drag = undefined;
+    touchStart = undefined;
   }
+  surface.addEventListener("touchstart", event => {
+    if (event.touches.length !== 1) {
+      touchStart = undefined;
+      return;
+    }
+    const touch = event.touches[0]!;
+    touchStart = { x: touch.clientX, y: touch.clientY, eligible: start(touch.clientX) };
+  }, { ...options, passive: true });
+  // Non-passive touchmove lock prevents iOS WKWebView/UIScrollView from
+  // scrolling the underlying list once a horizontal drawer or back drag locks.
+  surface.addEventListener("touchmove", event => {
+    if (drag?.tracking) {
+      if (event.cancelable) event.preventDefault();
+      return;
+    }
+    if (!touchStart?.eligible || event.touches.length !== 1) return;
+    const touch = event.touches[0]!;
+    const dx = touch.clientX - touchStart.x;
+    const dy = Math.abs(touch.clientY - touchStart.y);
+    const validDirection = direction === "right" ? dx > 0 : direction === "left" ? dx < 0 : dx !== 0;
+    if (Math.max(Math.abs(dx), dy) >= 8) {
+      if (validDirection && Math.abs(dx) > dy) {
+        if (event.cancelable) event.preventDefault();
+      } else {
+        touchStart.eligible = false;
+      }
+    }
+  }, { ...options, passive: false });
+  const clearTouch = () => { touchStart = undefined; };
+  surface.addEventListener("touchend", clearTouch, { ...options, passive: true });
+  surface.addEventListener("touchcancel", clearTouch, { ...options, passive: true });
   surface.addEventListener("pointerdown", event => {
     if (!event.isPrimary || event.button !== 0 || !start(event.clientX)) return;
     drag = {
@@ -358,6 +528,8 @@ function trackDrag(surface: HTMLElement, options: AddEventListenerOptions, start
       const dy = Math.abs(event.clientY - drag.y);
       if (Math.max(Math.abs(dx), dy) < 10) return;
       if (dy >= Math.abs(dx)) return cancel();
+      if (direction === "right" && dx <= 0) return cancel();
+      if (direction === "left" && dx >= 0) return cancel();
       drag.tracking = true;
       surface.setPointerCapture?.(event.pointerId);
     }
@@ -367,6 +539,7 @@ function trackDrag(surface: HTMLElement, options: AddEventListenerOptions, start
     if (!drag || drag.id !== event.pointerId) return;
     const current = drag;
     drag = undefined;
+    touchStart = undefined;
     if (!current.tracking) return;
     recordSample(current.samples, event.clientX, event.timeStamp);
     const dx = event.clientX - current.x;
@@ -379,18 +552,24 @@ function trackDrag(surface: HTMLElement, options: AddEventListenerOptions, start
   return cancel;
 }
 
+const DRAWER_REVEAL_GAIN = 0.6;
+const DRAWER_OPEN_RATIO = 0.3;
+const DRAWER_SCRUB_ARM_PX = 56;
+
 function bindDrawer(open: () => void, fill: () => void, choose: (name: string) => void,
   clearList: () => void, stopExternalAnim: () => void, options: AddEventListenerOptions) {
   const width = () => Math.min(320, Math.round(window.innerWidth * .78));
   const cancels = (velocity: number) => velocity <= -.5;
-  const opens = (dx: number, velocity: number) => !cancels(velocity) && (dx >= .4 * width() || (dx > 24 && velocity >= .5));
+  const opens = (dx: number, velocity: number) => !cancels(velocity) && (snapped || dx >= DRAWER_OPEN_RATIO * width() || (dx > 24 && velocity >= .5));
   let selectedName: string | undefined;
   let anchorY: number | undefined;
   let lastHighlightY: number | undefined;
   let lastDx = 0;
   let lastY = 0;
   let lastVelocity = 0;
+  let snapDx = 0;
   let scrubbing = false;
+  let snapped = false;
   let preview = false;
   let scroll = 0;
   let holdTimer: ReturnType<typeof setTimeout> | undefined;
@@ -418,15 +597,33 @@ function bindDrawer(open: () => void, fill: () => void, choose: (name: string) =
     if (selectedName && !matched) selectedName = undefined;
   }
 
+  function currentTranslate(dx: number) {
+    if (snapped) return 0;
+    const w = width();
+    return Math.min(0, dx / DRAWER_REVEAL_GAIN - w);
+  }
+
+  function snapOpenAndArm(fromTx: number) {
+    scrubbing = true;
+    if (snapped) return;
+    snapped = true;
+    snapDx = lastDx;
+    drawer.style.transform = "translateX(0px)";
+    if (fromTx < 0 && typeof drawer.animate === "function" && !reducedMotion()) {
+      stopSettling();
+      settling = drawer.animate([{ transform: "translateX(" + fromTx + "px)" }, { transform: "translateX(0px)" }], SPRING);
+    }
+  }
+
   function updateHeading(dx: number, velocity: number) {
     const w = width();
-    const tx = Math.min(0, dx / .9 - w);
+    const tx = currentTranslate(dx);
     const visiblePx = Math.max(0, w + tx);
     const hiddenPx = Math.max(0, w - visiblePx);
     heading.style.setProperty("--hidden-w", hiddenPx + "px");
     heading.classList.toggle("pill", preview && visiblePx < 190);
     if (!opens(dx, velocity)) heading.textContent = "Release to cancel";
-    else if (dx < .4 * w) heading.textContent = "Flick to open";
+    else if (!snapped && dx < DRAWER_OPEN_RATIO * w) heading.textContent = "Flick to open";
     else if (!scrubbing) heading.textContent = "Release to keep projects open";
     else if (selectedName) heading.textContent = "Release to browse " + selectedName;
     else heading.textContent = "Slide up or down to pick a project";
@@ -459,9 +656,9 @@ function bindDrawer(open: () => void, fill: () => void, choose: (name: string) =
       drawer.open = false;
       clearList();
     }
-    preview = scrubbing = false;
+    preview = scrubbing = snapped = false;
     selectedName = anchorY = lastHighlightY = undefined;
-    lastDx = lastY = lastVelocity = 0;
+    lastDx = lastY = lastVelocity = snapDx = 0;
     drawer.classList.remove("preview");
     heading.classList.remove("pill");
     heading.style.removeProperty("--hidden-w");
@@ -469,11 +666,15 @@ function bindDrawer(open: () => void, fill: () => void, choose: (name: string) =
     drawer.style.transform = "";
   }
 
-  const cancel = trackDrag(get("main"), options, x => x <= 20 && document.body.classList.contains("compact") && !document.body.classList.contains("has-detail"),
+  // Start the projects drawer from anywhere horizontally on #main when the
+  // compact list is active and no bottom sheet or detail view is open.
+  const cancel = trackDrag(get("main"), options, () =>
+    document.body.classList.contains("compact") && !document.body.classList.contains("has-detail")
+    && !sheet.open && !computersSheet.open
+    && !(document.getElementById("new-thread-sheet") as HTMLDialogElement | null)?.open,
     (dx, y, velocity) => {
-      stopSettling();
       stopExternalAnim();
-      if (dx <= 0) return reset();
+      if (dx <= 0 && !snapped) return reset();
       if (!preview) {
         if (drawer.open) drawer.close();
         hideSearch();
@@ -487,18 +688,30 @@ function bindDrawer(open: () => void, fill: () => void, choose: (name: string) =
       lastY = y;
       lastVelocity = velocity;
       const w = width();
-      drawer.style.transform = "translateX(" + Math.min(0, dx / .9 - w) + "px)";
       window.cancelAnimationFrame(scroll);
-      if (dx >= .9 * w) {
+      // Allow pulling left past the cancel threshold or flinging left to
+      // back out of a snapped scrub cleanly.
+      if (snapped && (cancels(velocity) || dx < Math.min(24, snapDx - 72))) {
+        snapped = scrubbing = false;
+        selectedName = lastHighlightY = anchorY = undefined;
+        applyHighlight();
+      }
+      const tx = currentTranslate(dx);
+      if (!snapped) {
+        stopSettling();
+        drawer.style.transform = "translateX(" + tx + "px)";
+      }
+      const armDistance = Math.min(DRAWER_SCRUB_ARM_PX, Math.round(DRAWER_OPEN_RATIO * w));
+      if (snapped || dx >= armDistance) {
         anchorY ??= y;
-        if (!scrubbing && (Math.abs(anchorY - y) >= 12 || dx >= w + 44)) {
+        if (!scrubbing && (Math.abs(anchorY - y) >= 12 || dx >= DRAWER_REVEAL_GAIN * w + 36)) {
           clearHold();
-          scrubbing = true;
+          snapOpenAndArm(tx);
         } else if (!scrubbing && holdTimer === undefined) {
           holdTimer = window.setTimeout(() => {
             holdTimer = undefined;
-            if (!preview || scrubbing || lastDx < .9 * width() || cancels(lastVelocity)) return;
-            scrubbing = true;
+            if (!preview || scrubbing || lastDx < armDistance || cancels(lastVelocity)) return;
+            snapOpenAndArm(currentTranslate(lastDx));
             highlight(lastY);
             updateHeading(lastDx, lastVelocity);
           }, 450);
@@ -509,7 +722,7 @@ function bindDrawer(open: () => void, fill: () => void, choose: (name: string) =
       } else {
         clearHold();
         if (!scrubbing) anchorY = undefined;
-        if (dx < .4 * w && scrubbing) {
+        if (dx < DRAWER_OPEN_RATIO * w && scrubbing) {
           scrubbing = false;
           selectedName = lastHighlightY = undefined;
           applyHighlight();
@@ -518,9 +731,9 @@ function bindDrawer(open: () => void, fill: () => void, choose: (name: string) =
       updateHeading(dx, velocity);
     }, (dx, velocity) => {
       const w = width();
-      const tx = Math.min(0, dx / .9 - w);
+      const tx = currentTranslate(dx);
       const name = scrubbing ? selectedName : undefined;
-      const shouldBrowse = !cancels(velocity) && dx >= .4 * w && !!name;
+      const shouldBrowse = !cancels(velocity) && (snapped || dx >= DRAWER_OPEN_RATIO * w) && !!name;
       const shouldOpen = opens(dx, velocity);
       if (shouldBrowse) {
         reset();
@@ -546,7 +759,7 @@ function bindDrawer(open: () => void, fill: () => void, choose: (name: string) =
         settling = anim;
         void anim.finished.then(() => { if (settling === anim) reset(); }, () => {});
       } else reset();
-    }, reset);
+    }, reset, "right");
 
   const cancelClose = trackDrag(drawer, options, () => !preview, dx => {
     stopSettling();
@@ -573,7 +786,7 @@ function bindDrawer(open: () => void, fill: () => void, choose: (name: string) =
     } else if (clamped < 0 && typeof drawer.animate === "function" && !reducedMotion()) {
       settling = drawer.animate([{ transform: "translateX(" + clamped + "px)" }, { transform: "translateX(0)" }], SPRING);
     }
-  }, () => { drawer.style.transform = ""; });
+  }, () => { drawer.style.transform = ""; }, "left");
 
   return {
     cancel: () => { cancel(); cancelClose(); reset(); },
@@ -679,7 +892,7 @@ export function bindBack(detail: HTMLElement, base: HTMLElement, back: HTMLEleme
   }, () => {
     stopSettling();
     clearStyles();
-  });
+  }, "right");
 
   return () => {
     stopSettling();

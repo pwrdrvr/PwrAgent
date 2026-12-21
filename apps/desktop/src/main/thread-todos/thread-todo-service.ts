@@ -1075,6 +1075,11 @@ export class ThreadTodoService {
     }
   }
 
+  /** Whether a card's main-process action is currently running. */
+  isRunning(id: string): boolean {
+    return this.running.has(id);
+  }
+
   /** Any card on this owner, by id. */
   get(id: string): ThreadTodo {
     return this.require(id);

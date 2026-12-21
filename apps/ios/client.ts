@@ -1,14 +1,18 @@
 import { WireErrorCode } from "../../packages/shared/src/contracts/pwf3";
-import { ReadError, inventory, openViewer, readHistory, selectedReview, selectedRow, transcriptItems, turnDispatch, tuple, type PhoneIdentity, type ViewerSocket } from "../../packages/federation/relay/viewer";
+import {
+  ReadError, createThreadDispatch, inventory, openViewer, projectTargets, readHistory, selectedReview, selectedRow,
+  threadTodos, transcriptItems, turnDispatch, tuple, type PhoneIdentity, type ViewerSocket,
+} from "../../packages/federation/relay/viewer";
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
 import type { OpenReview, ReviewLink } from "./forge-links";
 import { messageArticle } from "./transcript";
 import { connectAuthor, connectKey, hostId } from "../../packages/federation/src/connect";
-import { bindBack, listControls, reducedMotion } from "./list-controls";
+import { bindBack, bindSheetDismiss, listControls, openModalDialog, reducedMotion } from "./list-controls";
 import { DashboardSupervisor, RetrySchedule } from "./connection-supervisor";
 import { DashboardState, type Tab } from "./dashboard-state";
 import { gatewaySession, type GatewayWindow } from "./gateway";
 import { age, groups, route, work, type Computer, type Review, type Thread, type Work } from "./dashboard";
+import { decodeLaunchTargets, decodeTodos, renderTodoCard, type ConnectLaunchTargets, type ConnectTodo } from "./todos";
 
 import type { Offer } from "../../packages/federation/src/pwf3-transport/connect-channel";
 
@@ -93,6 +97,7 @@ const status = byId("status") as HTMLButtonElement;
 const title = byId("title");
 const detailPane = byId("detail");
 const detailContent = byId("detail-main");
+const detailTodos = byId("detail-todos");
 const detailTitle = byId("detail-title");
 const detailStatus = byId("detail-status");
 const back = byId("back");
@@ -103,6 +108,8 @@ const send = byId("send") as HTMLButtonElement;
 const receipt = byId("receipt");
 const computersSheet = byId("computers-sheet") as HTMLDialogElement;
 const computersList = byId("computers-list");
+const newThreadSheet = byId("new-thread-sheet") as HTMLDialogElement;
+const newThreadForm = byId("new-thread-form");
 const SPRING_ANIM: KeyframeAnimationOptions = { duration: 260, easing: "cubic-bezier(.22, 1, .36, 1)" };
 const FADE_ANIM: KeyframeAnimationOptions = { duration: 150, easing: "ease" };
 let skipNextPopAnim = false;
@@ -275,6 +282,8 @@ function clearDetailControls() {
   watchButton.hidden = latest.hidden = refresh.hidden = footer.hidden = true;
   send.disabled = true;
   receipt.replaceChildren();
+  detailTodos.hidden = true;
+  detailTodos.replaceChildren();
   editor.value = "";
   detailStatus.textContent = "";
   back.textContent = "Back";
@@ -436,6 +445,9 @@ type Owner = {
   host: Computer;
   state: "Connecting" | "Catching up" | "Live" | "Offline" | "Sign in" | "Identity changed" | "Storage unavailable" | "Access removed";
   items: Map<string, Work>;
+  todos?: ConnectTodo[];
+  loadTodos?: () => Promise<void>;
+  targets?: ConnectLaunchTargets;
   next?: Cursor;
   updated?: number;
   lastSeen?: number;
@@ -614,8 +626,187 @@ function openDashboard(returnTo?: ReviewReturn) {
     flushPendingPop(false, false);
     if (!document.body.classList.contains("compact") || !detailPane.hidden) return;
     renderComputersSheet(owners);
-    computersSheet.showModal();
+    openModalDialog(computersSheet);
   };
+  const sheetListeners = new window.AbortController();
+  signal.addEventListener("abort", () => sheetListeners.abort(), { once: true });
+  const closeNewThread = bindSheetDismiss(newThreadSheet, { signal: sheetListeners.signal });
+  const closeNewThreadBtn = byId("close-new-thread");
+  closeNewThreadBtn.addEventListener("click", closeNewThread, { signal: sheetListeners.signal });
+  newThreadSheet.addEventListener("close", () => {
+    newThreadForm.replaceChildren();
+  }, { signal: sheetListeners.signal });
+  signal.addEventListener("abort", () => {
+    if (newThreadSheet.open) newThreadSheet.close();
+    newThreadForm.replaceChildren();
+  }, { once: true });
+
+  const creatableOwners = () => owners.filter(owner =>
+    owner.state === "Live" && !!owner.viewer && (owner.viewer.scopes & 7) === 7 && (owner.viewer.navigation ?? 0) >= 5);
+
+  function openNewThreadSheet(preferredProject?: string) {
+    const eligible = creatableOwners();
+    if (!eligible.length || signal.aborted) return;
+    let selectedOwner = (filter ? eligible.find(o => o.host.id === filter) : undefined) ?? eligible[0]!;
+    newThreadForm.replaceChildren();
+
+    const errorNode = element("p", "", "new-thread-error");
+    errorNode.hidden = true;
+    const ownerSelect = document.createElement("select");
+    ownerSelect.setAttribute("aria-label", "Computer");
+    for (const candidate of eligible) {
+      ownerSelect.append(new window.Option(displayName(candidate.host), candidate.host.id));
+    }
+    ownerSelect.value = selectedOwner.host.id;
+
+    const projectSelect = document.createElement("select");
+    projectSelect.setAttribute("aria-label", "Project");
+    const backendSelect = document.createElement("select");
+    backendSelect.setAttribute("aria-label", "Provider");
+    const promptInput = document.createElement("textarea");
+    promptInput.rows = 3;
+    promptInput.placeholder = "First message (optional)";
+    promptInput.setAttribute("aria-label", "First message");
+    const submitBtn = element("button", "Start thread", "primary");
+    submitBtn.type = "button";
+
+    const wrapField = (labelText: string, control: HTMLElement) => {
+      const label = document.createElement("label");
+      label.textContent = labelText;
+      label.append(control);
+      return label;
+    };
+
+    if (eligible.length > 1) newThreadForm.append(wrapField("Computer", ownerSelect));
+    newThreadForm.append(
+      wrapField("Project", projectSelect),
+      wrapField("Provider", backendSelect),
+      wrapField("Message", promptInput),
+      errorNode,
+      submitBtn,
+    );
+
+    let loadingTargets = false;
+    let creating = false;
+    let cachedTargets: ConnectLaunchTargets | undefined;
+
+    const populateOptions = (targets: ConnectLaunchTargets) => {
+      cachedTargets = targets;
+      projectSelect.replaceChildren();
+      for (const target of targets.projects) {
+        projectSelect.append(new window.Option(target.label, target.key));
+      }
+      if (!projectSelect.options.length) projectSelect.append(new window.Option("Scratch", "scratch"));
+      if (preferredProject) {
+        const match = targets.projects.find(p => p.label === preferredProject);
+        if (match) projectSelect.value = match.key;
+      }
+      backendSelect.replaceChildren();
+      for (const b of targets.backends) {
+        backendSelect.append(new window.Option(b.label, b.id));
+      }
+      if (targets.defaultBackend && targets.backends.some(b => b.id === targets.defaultBackend)) {
+        backendSelect.value = targets.defaultBackend;
+      }
+      submitBtn.disabled = creating || !backendSelect.options.length;
+      if (!backendSelect.options.length) {
+        errorNode.hidden = false;
+        errorNode.textContent = "No agent providers are ready on " + displayName(selectedOwner.host) + ".";
+      }
+    };
+
+    const loadOwnerTargets = async (owner: Owner) => {
+      const viewer = owner.viewer;
+      if (!viewer) return;
+      loadingTargets = true;
+      submitBtn.disabled = true;
+      errorNode.hidden = true;
+      if (owner.targets) {
+        populateOptions(owner.targets);
+      } else {
+        projectSelect.replaceChildren(new window.Option("Loading projects…", ""));
+        backendSelect.replaceChildren(new window.Option("Loading providers…", ""));
+      }
+      try {
+        const page = await projectTargets(viewer);
+        if (signal.aborted || !newThreadSheet.open || selectedOwner !== owner) return;
+        const decoded = decodeLaunchTargets(page);
+        owner.targets = decoded;
+        populateOptions(decoded);
+      } catch (error) {
+        if (signal.aborted || !newThreadSheet.open || selectedOwner !== owner) return;
+        errorNode.hidden = false;
+        errorNode.textContent = error instanceof ReadError && error.detail
+          ? error.detail : "Couldn’t load projects from " + displayName(owner.host) + ".";
+      } finally {
+        loadingTargets = false;
+        submitBtn.disabled = creating || !backendSelect.options.length;
+      }
+    };
+
+    ownerSelect.onchange = () => {
+      const match = eligible.find(o => o.host.id === ownerSelect.value);
+      if (!match) return;
+      selectedOwner = match;
+      void loadOwnerTargets(selectedOwner);
+    };
+
+    let createRequestId: string | undefined;
+    submitBtn.onclick = async () => {
+      const viewer = selectedOwner.viewer;
+      if (creating || loadingTargets || !viewer || (viewer.scopes & 7) !== 7) return;
+      const backend = backendSelect.value;
+      const projectKey = projectSelect.value || "scratch";
+      if (!backend) return;
+      const initialPrompt = promptInput.value.trim();
+      if (initialPrompt && new TextEncoder().encode(initialPrompt).length > 16384) {
+        errorNode.hidden = false;
+        errorNode.textContent = "Your message exceeds 16 KiB.";
+        return;
+      }
+      creating = true;
+      submitBtn.disabled = true;
+      submitBtn.textContent = "Starting…";
+      errorNode.hidden = true;
+      const reqId = createRequestId ??= crypto.randomUUID();
+      try {
+        const defaultModel = cachedTargets?.backends.find(b => b.id === backend)?.defaultModel;
+        const titleHint = initialPrompt ? initialPrompt.split(/\r?\n/, 1)[0]!.slice(0, 80) : undefined;
+        const req = await createThreadDispatch(
+          selectedOwner.host.id, reqId, Date.now(), backend, projectKey, defaultModel, titleHint,
+        );
+        const receiptPage = await viewer.read("command.dispatch", req);
+        if (signal.aborted) return;
+        const result = receiptPage.get(9);
+        if (!(result instanceof Map)) throw new Error("Unexpected response from computer.");
+        const createdThreadId = String(result.get(1) ?? "");
+        const createdBackend = String(result.get(2) ?? backend);
+        if (!createdThreadId) throw new Error("Computer returned no thread ID.");
+        createRequestId = undefined;
+        newThreadSheet.close();
+        void selectedOwner.load?.();
+        const thread: Thread = { id: createdThreadId, backend: createdBackend, title: titleHint || "New thread" };
+        if (initialPrompt) {
+          setDraft(route(selectedOwner.host, thread), initialPrompt);
+          void saveLocal(selectedOwner.host).catch(storageFailure);
+        }
+        connect(selectedOwner.host, thread, undefined, undefined, initialPrompt || undefined);
+      } catch (error) {
+        createRequestId = undefined;
+        if (signal.aborted || !newThreadSheet.open) return;
+        errorNode.hidden = false;
+        errorNode.textContent = error instanceof ReadError && error.detail
+          ? error.detail : error instanceof Error ? error.message : "Couldn’t start thread.";
+      } finally {
+        creating = false;
+        submitBtn.disabled = !backendSelect.options.length;
+        submitBtn.textContent = "Start thread";
+      }
+    };
+
+    openModalDialog(newThreadSheet);
+    void loadOwnerTargets(selectedOwner);
+  }
   let focus: string | undefined;
   let restoring = true;
   let restoredOffset = 0;
@@ -629,6 +820,8 @@ function openDashboard(returnTo?: ReviewReturn) {
   const controls = listControls(signal, {
     view: () => tab,
     items: all,
+    canCreate: () => creatableOwners().length > 0,
+    createThread: projectLabel => openNewThreadSheet(projectLabel),
     beforeFilterChange: () => {
       rememberView();
     },
@@ -796,13 +989,13 @@ function openDashboard(returnTo?: ReviewReturn) {
     const previous = owner.observations.get(key);
     const paint = (selected: Work, review: Review, state: Verification, observed?: number) => {
       const threadButton = reviewDetail(selected, review, state, observed,
-        viewer.navigation === 4 && state !== "checking" ? () => void checkReview(owner, selected, review) : undefined);
+        (viewer.navigation ?? 0) >= 4 && state !== "checking" ? () => void checkReview(owner, selected, review) : undefined);
       if (scroll !== undefined && state !== "checking" && state !== "reading") {
         detailContent.scrollTop = scroll;
         threadButton.focus({ preventScroll: true });
       }
     };
-    const verifying = viewer.navigation === 4;
+    const verifying = (viewer.navigation ?? 0) >= 4;
     paint(item, previous?.review ?? pr, verifying ? "checking" : "reading", previous?.observed);
     try {
       const result = await selectedReview(viewer, item, pr);
@@ -879,6 +1072,8 @@ function openDashboard(returnTo?: ReviewReturn) {
 
   let recovery: HTMLElement | undefined;
   let recoveryKey = "";
+  let todoSection: HTMLElement | undefined;
+  let todoSectionKey = "";
   let announced = new Set<Owner>();
   const observer = window.ResizeObserver && new window.ResizeObserver(([entry]) => {
     if (entry && recovery && entry.target === recovery) {
@@ -1056,6 +1251,38 @@ function openDashboard(returnTo?: ReviewReturn) {
     };
     if (tab === "Attention") {
       choices(["All", "Watched", ...groups.slice(0, 3), "Pinned"]);
+      const term = controls.viewFilter("Attention").query.toLowerCase();
+      const openTodos = included.flatMap(owner => owner.todos ?? []).filter(todo =>
+        !term || [todo.title, todo.detail ?? "", todo.threadTitle ?? "", todo.project ?? "", todo.action?.label ?? ""]
+          .some(text => text.toLowerCase().includes(term)));
+      if (openTodos.length && scope === "All") {
+        const nextTodoKey = JSON.stringify(openTodos.map(todo => {
+          const owner = byHost.get(todo.host);
+          return [
+            todo.host.id, displayName(todo.host), todo.id, todo.updatedAt, todo.error, todo.running,
+            owner?.viewer?.scopes ?? 0, todo.items.map(s => [s.id, s.checked]),
+          ];
+        }));
+        if (nextTodoKey !== todoSectionKey || !todoSection) {
+          todoSectionKey = nextTodoKey;
+          const wrap = element("div", "", "todo-section");
+          for (const todo of openTodos) {
+            const owner = byHost.get(todo.host);
+            wrap.append(renderTodoCard(todo, {
+              hostLabel: displayName(todo.host),
+              viewer: owner?.viewer,
+              showThreadLink: true,
+              onOpenThread: (targetHost, thread) => connect(targetHost, thread),
+              onRefresh: () => {
+                void owner?.loadTodos?.();
+                void owner?.load?.();
+              },
+            }));
+          }
+          todoSection = wrap;
+        }
+        nodes.push(element("h2", "To-dos · " + openTodos.length), todoSection);
+      }
       for (const group of groups) {
         const rows = visible.filter(item => item.group === group && (scope === "Watched" ? watched.has(route(item.host, item)) : scope === "Pinned"
           ? item.pinned : group !== "Other" ? scope === "All" || scope === group : !item.state && scope === "All"));
@@ -1443,6 +1670,7 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, gateway: O
       update = undefined;
       clearLoadRetry();
       owner.viewer = owner.next = owner.pending = undefined;
+      owner.todos = owner.loadTodos = owner.targets = undefined;
       owner.busy = false;
       owner.issue = owner.load = owner.reading = owner.deny = undefined;
       if (state === "Offline") {
@@ -1553,6 +1781,7 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, gateway: O
         dashboard.commit(host, owner);
         schedule.applied();
         loadFailures = 0;
+        if (!cursor) void owner.loadTodos?.();
       } catch (error) {
         if (signal.aborted || stopped) return;
         if (accessDenied(error)) return offline("Access removed");
@@ -1627,6 +1856,23 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, gateway: O
       else activeRoutes.delete(host);
       changedRoutes();
       owner.load = load;
+      if ((viewer.navigation ?? 0) >= 5 && viewer.todos >= 1) {
+        let readingTodos = false;
+        owner.loadTodos = async () => {
+          if (signal.aborted || stopped || owner.viewer !== viewer || readingTodos) return;
+          readingTodos = true;
+          try {
+            const page = await threadTodos(viewer);
+            if (signal.aborted || stopped || owner.viewer !== viewer) return;
+            owner.todos = decodeTodos(host, page);
+            render();
+          } catch {
+            // Keep existing to-do list across transient refresh failures.
+          } finally {
+            readingTodos = false;
+          }
+        };
+      }
       owner.deny = () => offline("Access removed");
       owner.state = owner.depth ? "Catching up" : "Live";
       if (owner.depth) render();
@@ -1661,6 +1907,7 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, gateway: O
             clearTimeout(owner.expiry);
             dashboard.commit(host, owner);
             schedule.applied();
+            void owner.loadTodos?.();
             if (!refreshing) supervisor.recheck.settle(owner);
             render();
           },
@@ -2003,7 +2250,7 @@ function reviewLink(link: string, initial = false) {
 }
 
 function connect(host: Computer, selected?: Thread, invite?: { expires: number; nonce: string; code: string },
-  returnTo?: ReviewReturn) {
+  returnTo?: ReviewReturn, initialPrompt?: string) {
   const onBack = () => {
     if (activeDashboard && !activeDashboard.signal.aborted) {
       popView(returnTo ? () => activeDashboard?.reopenReview(returnTo) : undefined);
@@ -2059,6 +2306,47 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     connect(host, selected, pairing, returnTo);
   };
   const online = () => { detailStatus.textContent = "Encrypted · " + displayName(host); };
+
+  let pendingInitialPrompt = initialPrompt?.trim() || undefined;
+  let detailTodosKey = "";
+  let loadingDetailTodos = false;
+
+  async function refreshDetailTodos(session: Viewer) {
+    if (signal.aborted || !selected || session !== viewer || (session.navigation ?? 0) < 5
+      || session.todos < 1 || loadingDetailTodos) return;
+    loadingDetailTodos = true;
+    try {
+      const page = await threadTodos(session, selected);
+      if (signal.aborted || session !== viewer || !selected) return;
+      const cards = decodeTodos(host, page);
+      const sig = JSON.stringify(cards.map(c => [c.id, c.updatedAt, c.error, c.running, session.scopes, c.items.map(s => [s.id, s.checked])]));
+      if (sig === detailTodosKey && detailTodos.hidden === !cards.length) return;
+      detailTodosKey = sig;
+      detailTodos.hidden = !cards.length;
+      if (!cards.length) {
+        detailTodos.replaceChildren();
+        return;
+      }
+      const frag = document.createDocumentFragment();
+      for (const card of cards) {
+        frag.append(renderTodoCard(card, {
+          hostLabel: displayName(host),
+          viewer: session,
+          showThreadLink: false,
+          onOpenThread: (targetHost, thread) => connect(targetHost, thread),
+          onRefresh: () => {
+            void refreshDetailTodos(session);
+            void load();
+          },
+        }));
+      }
+      detailTodos.replaceChildren(frag);
+    } catch {
+      // Keep current thread to-do strip if a background refresh fails.
+    } finally {
+      loadingDetailTodos = false;
+    }
+  }
 
   function showPending(outcome?: "failed" | "cancelled") {
     if (!pending) return;
@@ -2216,10 +2504,13 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       }
     };
     reviewSheet = { dialog: sheet, reconcile, check: () => void checkAttachment() };
+    sheet.tabIndex = -1;
     sheet.setAttribute("aria-labelledby", "forge-title");
+    const grabber = element("div", "", "sheet-grabber");
+    grabber.setAttribute("aria-hidden", "true");
     const heading = element("h2", trigger.textContent!);
     heading.id = "forge-title";
-    const close = button("Done", dismissReview);
+    const close = button("Done", dismissReview, "sheet-done");
     const header = element("div", "", "row");
     header.append(heading, close);
     const body = element("section", "");
@@ -2228,18 +2519,19 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     const external = element("a", "Open on " + link.provider);
     external.href = url;
     external.rel = "noreferrer noopener";
-    sheet.append(header, state, body, external);
+    sheet.append(grabber, header, state, body, external);
+    bindSheetDismiss(sheet, { signal });
     sheet.onclose = () => {
       if (reviewSheet?.dialog === sheet) reviewSheet = undefined;
       sheet.remove();
       if (!reviewSheet && !signal.aborted && trigger.isConnected) trigger.focus({ preventScroll: true });
     };
     document.body.append(sheet);
-    sheet.showModal();
+    openModalDialog(sheet);
     const read = async () => {
       if (!current()) return;
       body.replaceChildren();
-      state.textContent = session.navigation === 4 ? "Checking with the owner…" : "Reading saved review…";
+      state.textContent = (session.navigation ?? 0) >= 4 ? "Checking with the owner…" : "Reading saved review…";
       // A switch between chips can reuse the thread summary. Only the
       // still-open sheet may start a forge read, using the attached identity.
       const summary = opening?.session === session ? opening
@@ -2263,7 +2555,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
           return;
         }
         pending = inFlight?.session === session ? inFlight : {
-          session, key, result: session.navigation === 4 ? selectedReview(session, thread, canonical)
+          session, key, result: (session.navigation ?? 0) >= 4 ? selectedReview(session, thread, canonical)
             : Promise.resolve({ row, observed: undefined }),
         };
         inFlight = pending;
@@ -2435,6 +2727,13 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       else if (wasBottom) detailContent.scrollTop = detailContent.scrollHeight;
       else detailContent.scrollTop = top;
       if (!footer.hidden && pending && same(pending.thread)) void checkDelivery();
+      else if (!footer.hidden && !pending && !stale && pendingInitialPrompt) {
+        const text = pendingInitialPrompt;
+        pendingInitialPrompt = undefined;
+        pending = { id: crypto.randomUUID(), created: Date.now(), text, thread, device: host.device, host: host.id };
+        void checkDelivery(true);
+      }
+      if (!cursor) void refreshDetailTodos(session);
       if (stale) detailStatus.textContent = "New activity · Refresh for latest";
       else if (footer.hidden) detailStatus.textContent = "Read only · " + displayName(host);
       else online();

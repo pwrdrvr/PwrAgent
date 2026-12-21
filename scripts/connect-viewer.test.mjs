@@ -54,7 +54,8 @@ async function handshake(grantReduced, navigation = 4) {
     new AbortController().signal, changed, disconnected, grantReduced);
   const init = decodeClientInit(await take());
   expect(init.features).toBe(0x120n);
-  expect(init.profiles.get(1)).toBe(4);
+  expect(init.profiles.get(1)).toBe(5);
+  expect(init.profiles.get(3)).toBe(1);
   expect(init.pq).toBeUndefined();
   const server = respond(host, init, { ...init, profiles: new Map([[1, navigation], [2, 1]]) });
   deliver(encodeServerAccept(server.reply));
@@ -359,7 +360,7 @@ function update(index, size = 1) {
 
 it.each([
   ["a premature subscription ACK", frame(3, 3, 1)],
-  ["a grant exceeding the signed selection", message(1, 11, 2, 15)],
+  ["a grant exceeding the signed selection", message(1, 11, 2, 31)],
 ])("rejects %s without subscribing", async (_, first) => {
   const peer = await handshake();
   try {

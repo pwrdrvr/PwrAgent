@@ -820,3 +820,90 @@ it("pinned review fix: re-attaching cached thread rows after tab switch refreshe
   expect(row.isConnected).toBe(true);
   expect(row.querySelector("time[data-updated]").textContent).toBe("5m");
 });
+
+// Card 1 property: rightward drawer swipe starts from ANY horizontal x on #main,
+// locks touchmove scroll once horizontal drag engages, and snaps open to scrub on
+// vertical movement after a short partial pull.
+it("property (Card 1): drawer opens from anywhere on #main, prevents underlying touch scroll, and snaps open on partial-pull scrub", async () => {
+  const ui = await mountPhone({ width: 3 });
+  Object.defineProperty(window, "innerWidth", { configurable: true, value: 390 });
+  const list = document.getElementById("project-list");
+  vi.spyOn(list, "getBoundingClientRect").mockReturnValue({ top: 48, bottom: 600, left: 0, right: 304, width: 304, height: 552 });
+  document.elementFromPoint = (_x, y) => y >= 48 && y < 120 ? list.querySelector("[data-project]") : null;
+
+  await fc.assert(fc.asyncProperty(
+    fc.integer({ min: 40, max: 240 }),
+    fc.integer({ min: 60, max: 110 }),
+    fc.integer({ min: 16, max: 60 }),
+    async (startX, pullDx, verticalDy) => {
+      // Simulate touchstart + pointerdown in the middle of the screen (well past 20px edge).
+      const touchStart = new ui.dom.window.Event("touchstart", { bubbles: true, cancelable: true });
+      Object.defineProperty(touchStart, "touches", { value: [{ clientX: startX, clientY: 160 }] });
+      ui.main.dispatchEvent(touchStart);
+
+      sendPointer(ui.main, "pointerdown", startX, 160, 0);
+      sendPointer(ui.dom.window, "pointermove", startX + pullDx, 160, 120);
+      expect(ui.drawer.open).toBe(true);
+      expect(ui.drawer.classList.contains("preview")).toBe(true);
+
+      // Non-passive touchmove must cancel native scroll once horizontal drag locks.
+      const touchMove = new ui.dom.window.Event("touchmove", { bubbles: true, cancelable: true });
+      Object.defineProperty(touchMove, "touches", { value: [{ clientX: startX + pullDx, clientY: 160 + verticalDy }] });
+      ui.main.dispatchEvent(touchMove);
+      expect(touchMove.defaultPrevented).toBe(true);
+
+      // Moving vertically while partially pulled out snaps the drawer fully open (translateX(0px)) and arms scrubbing.
+      sendPointer(ui.dom.window, "pointermove", startX + pullDx, 160 + verticalDy, 180);
+      expect(ui.drawer.style.transform).toBe("translateX(0px)");
+      expect(document.getElementById("project-title").textContent).toMatch(/Release to browse|Slide up or down/);
+
+      // Leftward fling cancels cleanly.
+      sendPointer(ui.dom.window, "pointermove", startX + pullDx - 90, 160 + verticalDy, 210);
+      sendPointer(ui.dom.window, "pointerup", startX + pullDx - 90, 160 + verticalDy, 212);
+      await ui.tick();
+      expect(ui.drawer.open).toBe(false);
+    },
+  ), { numRuns: 20 });
+});
+
+// Card 2 property: arbitrary and adversarial Markdown always renders safely
+// without raw HTML injection, unsafe protocols, or unbounded DOM growth.
+it("property (Card 2): GFM Markdown renderer is strictly XSS-safe, protocol-safe, and node-bounded", async () => {
+  const { messageArticle } = await import("../apps/ios/transcript");
+  const { JSDOM } = await import("jsdom");
+  const dom = new JSDOM("<!doctype html><html><body></body></html>");
+  const prevDoc = globalThis.document;
+  globalThis.document = dom.window.document;
+  try {
+    const lineArb = fc.oneof(
+      fc.constant("| Col A | Col B | Col C |"),
+      fc.constant("|---|:---:|---:|"),
+      fc.constant("| `a | b` | ~~old~~ | **123** |"),
+      fc.constant("> quoted **line** with [x](javascript:alert(1))"),
+      fc.constant("- [x] done item with <script>alert(1)</script>"),
+      fc.constant("  - nested item [safe](https://example.com/ok)"),
+      fc.constant("---"),
+      fc.constant("```ts"),
+      fc.constant("const x = '<img src=x onerror=alert(1)>';"),
+      fc.constant("```"),
+      fc.string({ maxLength: 60 }),
+    );
+    fc.assert(fc.property(fc.array(lineArb, { minLength: 1, maxLength: 40 }), lines => {
+      const text = lines.join("\n");
+      const article = messageArticle("assistant", "message", text, false, () => {});
+      expect(article.querySelector("script, iframe, img, style, object, embed")).toBeNull();
+      const allNodes = article.querySelectorAll("*");
+      expect(allNodes.length).toBeLessThanOrEqual(1250);
+      for (const node of allNodes) {
+        for (const attr of node.attributes) {
+          expect(attr.name.toLowerCase().startsWith("on")).toBe(false);
+        }
+        if (node.tagName === "A") {
+          expect(node.getAttribute("href")?.startsWith("https://")).toBe(true);
+        }
+      }
+    }), { numRuns: 60 });
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});

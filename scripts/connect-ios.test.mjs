@@ -39,7 +39,7 @@ const computerId = n => "00000000-0000-4000-8000-" + String(n).padStart(12, "0")
 const ownerId = computerId(1), officeId = computerId(2);
 const phoneKey = "A".repeat(43);
 
-async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = [], label = "Owner", navigation = 3, offers = [], page, header, history, write, reply, pending, updated, width = 3, multiple = false, reviews = [], local = new Map(), failVault = false, followDashboard } = {}) {
+async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = [], label = "Owner", navigation = 3, offers = [], page, header, history, write, reply, pending, updated, width = 3, multiple = false, reviews = [], local = new Map(), failVault = false, followDashboard, configureViewer } = {}) {
   // Keep digest completion on the same microtask clock as the bridge mock.
   vi.spyOn(crypto.subtle, "digest").mockImplementation(async (_, bytes) =>
     Uint8Array.from(createHash("sha256").update(bytes).digest()).buffer);
@@ -92,7 +92,7 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
       grantReduced(scopes, offline);
     };
     identity.socket.addEventListener("close", () => { if (!signal.aborted) offline(); });
-    return active = {
+    active = {
       followText(_page, apply) { append = apply; },
       navigation, offers, checkLiveness: probe, dashboard: !!followDashboard, followDashboard, closeDashboard() {},
       openOwner: () => Object.assign(new window.EventTarget(), { close() {} }), close: () => identity.socket.close(), scopes: _host.id === officeId ? 3 : 7, read: async (method, args) => {
@@ -129,6 +129,8 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
       if (exact) return new Map(response).set(6, response.get(6).filter(row => row.get(1) === args.get(2).get(3).get(1)));
       return response;
     } };
+    configureViewer?.(active);
+    return active;
   });
   const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
   await import("../apps/ios/client");
@@ -2573,22 +2575,22 @@ it("keeps status text on screen as a pill below 190pt, arms on 450ms hold, and s
   pointer(main, "pointermove", 65, 400);
   expect(heading.textContent).toBe("Release to cancel");
   expect(heading.classList.contains("pill")).toBe(true);
-  expect(parseFloat(heading.style.getPropertyValue("--hidden-w"))).toBeGreaterThan(200);
+  expect(parseFloat(heading.style.getPropertyValue("--hidden-w"))).toBeGreaterThan(150);
 
-  // Past open line (0.4W = 117pt), still < 190pt visible: pill says "Release to keep projects open".
-  pointer(main, "pointermove", 140, 500);
+  // Past open line (0.3W = 88pt), still < 190pt visible: pill says "Release to keep projects open".
+  pointer(main, "pointermove", 105, 500);
   expect(heading.textContent).toBe("Release to keep projects open");
   expect(heading.classList.contains("pill")).toBe(true);
 
-  // Past 190pt visible (dx = 220 => visible = 244pt): inline padded heading, no pill.
-  pointer(main, "pointermove", 220, 600);
+  // Past 190pt visible (dx = 150 => visible = 250pt): inline padded heading, no pill.
+  pointer(main, "pointermove", 155, 600);
   expect(heading.textContent).toBe("Release to keep projects open");
   expect(heading.classList.contains("pill")).toBe(false);
 
-  // Pull to 0.9W (270pt) above any project row and hold 450ms to arm without sliding vertically.
+  // Hold 450ms at the same Y above any project row to arm without sliding vertically.
   const holdMove = new window.Event("pointermove", { bubbles: true });
   Object.defineProperty(holdMove, "timeStamp", { value: 700 });
-  main.dispatchEvent(Object.assign(holdMove, { clientX: 275, clientY: 20, isPrimary: true, pointerId: 1, button: 0 }));
+  main.dispatchEvent(Object.assign(holdMove, { clientX: 165, clientY: 160, isPrimary: true, pointerId: 1, button: 0 }));
   expect(heading.textContent).toBe("Release to keep projects open");
   await tick(450);
   expect(heading.textContent).toBe("Slide up or down to pick a project");
@@ -2596,7 +2598,7 @@ it("keeps status text on screen as a pill below 190pt, arms on 450ms hold, and s
   // Slide down onto "Desktop": includes project name.
   const pickMove = new window.Event("pointermove", { bubbles: true });
   Object.defineProperty(pickMove, "timeStamp", { value: 760 });
-  main.dispatchEvent(Object.assign(pickMove, { clientX: 275, clientY: 60, isPrimary: true, pointerId: 1, button: 0 }));
+  main.dispatchEvent(Object.assign(pickMove, { clientX: 165, clientY: 60, isPrimary: true, pointerId: 1, button: 0 }));
   expect(heading.textContent).toBe("Release to browse Desktop");
 
   // Drawer project counts are plain numbers without the word "loaded".
@@ -2604,7 +2606,7 @@ it("keeps status text on screen as a pill below 190pt, arms on 450ms hold, and s
   expect(list.querySelector('[data-project="Desktop"] small').textContent).toBe("2");
   expect(list.querySelector('[data-project="Mobile"] small').textContent).toBe("1");
 
-  pointer(main, "pointerup", 275, 780);
+  pointer(main, "pointerup", 165, 780);
   expect(document.getElementById("clear-view").textContent).toContain("Desktop");
 });
 
@@ -2666,4 +2668,158 @@ it("includes the active query in the Search button accessible label", async () =
   expect(search.getAttribute("aria-label")).toBe("Search, gateway");
   document.getElementById("clear-view").click();
   expect(search.getAttribute("aria-label")).toBeNull();
+});
+
+it("moves initial focus to dialog container (not Done button) and dismisses bottom sheets via swipe-down", async () => {
+  await phone();
+  const filters = document.getElementById("filter-sheet");
+  document.getElementById("options").click();
+  expect(filters.open).toBe(true);
+  expect(document.activeElement).toBe(filters);
+  expect(document.activeElement).not.toBe(document.getElementById("close-filters"));
+
+  vi.spyOn(filters, "getBoundingClientRect").mockReturnValue({ top: 300, bottom: 700, left: 0, right: 390, width: 390, height: 400 });
+  const down = new window.Event("pointerdown", { bubbles: true });
+  Object.defineProperty(down, "timeStamp", { value: 0 });
+  filters.dispatchEvent(Object.assign(down, { clientX: 180, clientY: 320, isPrimary: true, pointerId: 2, button: 0 }));
+  const move = new window.Event("pointermove", { bubbles: true });
+  Object.defineProperty(move, "timeStamp", { value: 80 });
+  window.dispatchEvent(Object.assign(move, { clientX: 180, clientY: 420, isPrimary: true, pointerId: 2, button: 0 }));
+  const up = new window.Event("pointerup", { bubbles: true });
+  Object.defineProperty(up, "timeStamp", { value: 90 });
+  window.dispatchEvent(Object.assign(up, { clientX: 180, clientY: 420, isPrimary: true, pointerId: 2, button: 0 }));
+  expect(filters.open).toBe(false);
+});
+
+it("renders GFM tables, blockquotes, horizontal rules, strikethrough, task lists, nested lists, and code labels", async () => {
+  const markdownReply = [
+    "| Measurement | Before | After |",
+    "|---|---:|---:|",
+    "| Earlier Codex entries, 320 turns | 299 | 20 |",
+    "| Pipe in code `a | b` | ~~3.67 MB~~ | **0.52 MB** |",
+    "",
+    "> Verification passed.",
+    "> - [x] Build green",
+    "> - [ ] Ship release",
+    "",
+    "---",
+    "",
+    "- Parent item",
+    "  - Nested child",
+    "",
+    "```ts",
+    "const ok = true;",
+    "```",
+  ].join("\n");
+  const { main, tick } = await phone({
+    history: (_cursor, _limit, rows) => {
+      rows.splice(0, rows.length, tuple("m1", "assistant", markdownReply, "message", 0));
+    },
+  });
+  main.querySelector(".thread").click();
+  await tick();
+  const detail = document.getElementById("detail-main");
+  const tableWrap = detail.querySelector(".md-table");
+  expect(tableWrap).not.toBeNull();
+  const headers = [...tableWrap.querySelectorAll("th")];
+  expect(headers.map(h => h.textContent)).toEqual(["Measurement", "Before", "After"]);
+  expect(headers[1].className).toBe("align-right");
+  expect(headers[2].className).toBe("align-right");
+  const bodyRows = [...tableWrap.querySelectorAll("tbody tr")];
+  expect(bodyRows).toHaveLength(2);
+  expect(bodyRows[1].querySelector("code")?.textContent).toBe("a | b");
+  expect(bodyRows[1].querySelector("del")?.textContent).toBe("3.67 MB");
+  expect(bodyRows[1].querySelector("strong")?.textContent).toBe("0.52 MB");
+  expect(detail.querySelector("blockquote")).not.toBeNull();
+  expect(detail.querySelectorAll(".task-item")).toHaveLength(2);
+  expect(detail.querySelector(".task-item.checked")).not.toBeNull();
+  expect(detail.querySelector("hr")).not.toBeNull();
+  expect(detail.querySelector("ul ul li")?.textContent).toBe("Nested child");
+  expect(detail.querySelector(".md-code-lang")?.textContent).toBe("ts");
+});
+
+it("creates a new thread from the dock and Projects drawer and renders actionable to-do cards on v5 owners", async () => {
+  const dispatches = [];
+  const promptHash = new Uint8Array(32).fill(9);
+  const { main, tick } = await phone({
+    page: page => {
+      page.delete(7);
+      for (const row of page.get(6)) row.set(20, "PwrAgnt");
+      return page;
+    },
+    configureViewer: viewer => {
+      Object.defineProperty(viewer, "navigation", { value: 5 });
+      Object.defineProperty(viewer, "todos", { value: 1 });
+      const origRead = viewer.read;
+      viewer.read = vi.fn(async (method, params) => {
+        if (method === "collection.read" && params.get(1) === 2) {
+          return tuple(3, new Uint8Array(32), tuple(1n, 1n), new Uint8Array(32), new Uint8Array(16), [
+            tuple("scratch", "Scratch", "scratch"),
+            tuple("dir:pwragnt", "PwrAgnt", "project"),
+          ], undefined, undefined, undefined, tuple([tuple("codex", "Codex", "gpt-5.4")], "codex"));
+        }
+        if (method === "collection.read" && params.get(1) === 11) {
+          return tuple(3, new Uint8Array(32), tuple(1n, 1n), new Uint8Array(32), new Uint8Array(16), [
+            tuple("todo-merge", "codex", "0", "Thread 0", "PwrAgnt", "Merge PR #5689", "CI green", "merge", 1000n,
+              undefined, undefined, tuple("merge_pull_request", "Squash & merge", "pwrdrvr/PwrAgent #5689", "squash"),
+              [tuple("step-1", "Check changelog", false)]),
+            tuple("todo-start", "codex", "0", "Thread 0", "PwrAgnt", "Run elevated audit", undefined, "handoff", 1100n,
+              undefined, undefined, tuple("start_thread", "Start thread", undefined, undefined, "Audit system",
+                promptHash, "codex", "Audit thread", "full-access")),
+          ]);
+        }
+        if (method === "command.dispatch") {
+          const tag = params.get(1);
+          dispatches.push({ tag, params });
+          if (tag === "thread.create") {
+            return tuple(params.get(3), params.get(2), params.get(5), "completed", 1, 2, 3, undefined,
+              tuple("created-42", "codex", "default"), "completed", tag, params.get(6), tuple(1n, 0n));
+          }
+          if (tag === "todo.action" || tag === "todo.resolve" || tag === "todo.check") {
+            return tuple(params.get(3), params.get(2), params.get(5), "completed", 1, 2, 3, undefined,
+              tuple(new Uint8Array(16)), "completed", tag, params.get(6), tuple(1n, 0n));
+          }
+        }
+        return origRead(method, params);
+      });
+    },
+  });
+  await tick();
+
+  // New button is visible in the dock and Projects drawer has per-project "+" creation.
+  const newBtn = document.getElementById("new-thread");
+  expect(newBtn.hidden).toBe(false);
+  document.getElementById("projects").click();
+  const projectAdd = document.querySelector(".project-new");
+  expect(projectAdd).not.toBeNull();
+  projectAdd.click();
+  await tick();
+  const sheet = document.getElementById("new-thread-sheet");
+  expect(sheet.open).toBe(true);
+  const projectSelect = sheet.querySelector('select[aria-label="Project"]');
+  expect(projectSelect.value).toBe("dir:pwragnt");
+  sheet.querySelector("button.primary").click();
+  await tick();
+  expect(dispatches.some(d => d.tag === "thread.create")).toBe(true);
+  expect(sheet.open).toBe(false);
+  expect(document.getElementById("detail").hidden).toBe(false);
+
+  // Return to Attention and verify To-do cards render with confirmation for Merge PR and Full Access start_thread.
+  document.getElementById("back").click();
+  await tick();
+  selectTab("Attention");
+  await tick();
+  const cards = [...main.querySelectorAll(".todo-card")];
+  expect(cards).toHaveLength(2);
+  const mergeCard = cards[0];
+  mergeCard.querySelector("button.primary").click();
+  expect(mergeCard.querySelector(".todo-confirm").hidden).toBe(false);
+  expect(dispatches.some(d => d.tag === "todo.action")).toBe(false);
+  mergeCard.querySelector(".todo-confirm button.primary").click();
+  await tick();
+  expect(dispatches.some(d => d.tag === "todo.action" && d.params.get(7).get(3) === "merge_pull_request:squash")).toBe(true);
+
+  const startCard = cards[1];
+  startCard.querySelector("button.primary").click();
+  expect(startCard.querySelector(".todo-confirm").textContent).toContain("Full Access");
 });
