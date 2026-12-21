@@ -8,7 +8,7 @@ import { OPENAI_DECISION_BOUNDS } from "@pwragent/shared/openai-decisions";
 import { matchAlwaysHumanPaths } from "@pwragent/owner-core/factory-policy";
 import { FACTORY_PR_PRESET, factoryEvidenceProblem, type FactoryDecisionAuthority } from "../openai-decisions/factory-pr-assessment";
 import { hasVisualProof } from "./factory-evidence-collector";
-import { mapFactoryPrAssessmentToJevOverrides, readFactoryDecisionAnswers, type GithubPrLiveSnapshot } from "./factory-autopilot-live-pr";
+import { factoryChangePaths, mapFactoryPrAssessmentToJevOverrides, readFactoryDecisionAnswers, type GithubPrLiveSnapshot } from "./factory-autopilot-live-pr";
 
 type Caller = { backend: string; threadId: string };
 type Answers = NonNullable<ReturnType<typeof readFactoryDecisionAnswers>>;
@@ -128,9 +128,7 @@ export function createFactoryRiskAssessor(ports: FactoryRiskPorts) {
     const files = live?.patchFiles?.map(({ path, previousPath, additions, deletions }) => ({
       path, ...(previousPath ? { previousPath } : {}), additions, deletions,
     })) ?? [];
-    const changedFiles = files.length
-      ? files.flatMap((file) => file.previousPath ? [file.previousPath, file.path] : [file.path])
-      : live?.changedFiles ?? [];
+    const changedFiles = live ? factoryChangePaths(live) : [];
     const protectedPaths = [...new Set([...changedFiles.filter(isProtectedFactoryPath), ...matchAlwaysHumanPaths(changedFiles, policy)])];
     const tests: { kind: string; reference: string; observation: string; baseSha?: string }[] = [];
     if (live?.checksPassedAtHead) tests.push({
@@ -163,6 +161,15 @@ export function createFactoryRiskAssessor(ports: FactoryRiskPorts) {
     if (!headSha || !baseSha || headSha === baseSha || !ports.readLivePrSnapshot) return hold("Confirm the live head and base commits.");
     if (!live?.patchFiles || !files.length || live.changedFilesTruncated || files.length !== live.fileCount
       || live.additions === undefined || live.deletions === undefined) return hold("Fetch the complete change, including rename origins, counts and diff.");
+    const destinations = new Set(live.changedFiles);
+    if (destinations.size !== files.length || live.changedFiles.length !== files.length
+      || live.patchFiles.some((file) => !destinations.delete(file.path) || !file.path.trim()
+        || ((file.status === "renamed" || file.status === "copied") && !file.previousPath?.trim())
+        || ![file.additions, file.deletions].every((count) => Number.isSafeInteger(count) && count >= 0))
+      || files.reduce((sum, file) => sum + file.additions, 0) !== live.additions
+      || files.reduce((sum, file) => sum + file.deletions, 0) !== live.deletions) {
+      return hold("The file list, rename origins or line counts disagree with the live pull request.");
+    }
     if (!live.title?.trim()) return hold("Provide the intended outcome on the pull request.");
     if (verification?.verifierPassed === false) return hold("Factory verification failed for the current head.");
     if (!evidence || evidence.pullRequest.number !== prNumber || evidence.revisionState !== "current"
@@ -227,13 +234,14 @@ export function createFactoryRiskAssessor(ports: FactoryRiskPorts) {
     snapshot.spendStatus = verdict.spendUsd === undefined ? "unavailable" : "estimated";
     const answers = verdict.answers;
     if (!answers) return hold(verdict.reason ?? "The decision model did not return a verdict.");
-    if (!await current()) return hold("The head, base, checks or intent changed during assessment. Refresh the pull request.");
     const verified = await ports.resolveDecisionAuthority(projectKey, threadRef, claimId).catch(() => undefined);
     if (!verified || "hold" in verified || verified.planDigest !== authority.planDigest || verified.model !== authority.model
       || verified.provider !== authority.provider || verified.expectedApiKeyId !== authority.expectedApiKeyId
       || verified.maxUsd !== authority.maxUsd) {
       return hold("Decision authority changed during assessment. Verify the current plan.");
     }
+    // Authority resolution can itself stall. Validate the live pair last, including on cache hits.
+    if (!await current()) return hold("The head, base, checks or intent changed during assessment. Refresh the pull request.");
     const change = {
       files, additions: live.additions, deletions: live.deletions, changedFiles: files.length, truncated: false,
       visualProof: hasVisualProof(live.body) || tests.some((item) => item.kind === "ux"),

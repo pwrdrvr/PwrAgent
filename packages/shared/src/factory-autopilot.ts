@@ -508,6 +508,7 @@ export interface FactoryMergeAssessment {
 }
 
 export interface FactoryConditionalMergeGate {
+  lowRiskOnly?: true;
   publication?: boolean;
   /** Immutable publication identity, separate from the last observed base. */
   publishedBaseOid?: string;

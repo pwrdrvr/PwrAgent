@@ -69,7 +69,7 @@ import type { ParsedFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import type { PwrAgentFactoryHandler } from "../agent-tools/pwragent-factory-agent-tools";
 import { FACTORY_PR_PRESET } from "../openai-decisions/factory-pr-assessment";
 import { openFindingCount } from "../pr-status/pr-review-offer-coordinator";
-import type { GithubPrLiveSnapshot } from "./factory-autopilot-live-pr";
+import { factoryChangePaths, type GithubPrLiveSnapshot } from "./factory-autopilot-live-pr";
 import { createFactoryRiskAssessor, type FactoryRiskPorts } from "./factory-risk-assessment";
 import type { ConditionalMergeCoordinator } from "./factory-conditional-merge-coordinator";
 import { selectFactoryReviewTarget, type FactoryReviewTarget } from "./factory-review-target";
@@ -1002,8 +1002,9 @@ export function createFactoryAgentToolsHandler(
           },
         );
 
-    const changedFilePaths = liveSnapshot?.patchFiles?.flatMap((file) => file.previousPath ? [file.previousPath, file.path] : [file.path])
-      ?? liveSnapshot?.changedFiles ?? selected?.change?.files.map((file) => file.path) ?? run?.changedFiles ?? [];
+    const changedFilePaths = liveSnapshot ? factoryChangePaths(liveSnapshot)
+      : selected?.change?.files.flatMap(({ path, previousPath }) => previousPath ? [previousPath, path] : [path])
+        ?? run?.changedFiles ?? [];
     const alwaysHumanMatches = matchAlwaysHumanPaths(changedFilePaths, policy);
     const sensitivePaths = changedFilePaths
       .map((filePath) => ({ path: filePath, kind: sensitiveKind(filePath) }))
@@ -1808,6 +1809,7 @@ export function createFactoryAgentToolsHandler(
     });
 
     const { gate } = await deps.conditionalMerge.armGate({
+      lowRiskOnly: args.lowRiskOnly,
       projectKey: project.key,
       repository,
       repositoryId: projection.repository.id,
@@ -1832,6 +1834,7 @@ export function createFactoryAgentToolsHandler(
       ok: true,
       data: {
         scheduled: true,
+        ...(gate.lowRiskOnly ? { lowRiskOnly: true } : {}),
         gateId: gate.id,
         status: gate.status,
         repository,

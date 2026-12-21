@@ -18,6 +18,7 @@ import {
   type FactoryTriageResult,
   type FactoryVerificationEvidence,
 } from "@pwragent/shared/factory-autopilot";
+import { sensitiveKind } from "@pwragent/shared/factory-landing-risk";
 import { normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
 import type { FactoryReviewTriageSnapshot } from "@pwragent/shared/factory-review-triage";
 import {
@@ -58,8 +59,9 @@ export interface FactoryAutopilotStore {
   readRun(projectKey: string, runId: string): FactoryRun | undefined;
   readRunBySource(projectKey: string, sourceKey: string): FactoryRun | undefined;
   listRuns(projectKey: string, limit?: number): FactoryRun[];
-  listRunsByPrNumber?(prNumber: number, limit?: number): FactoryRun[];
+  listRunsByPrNumber?(prNumber: number, limit?: number, repository?: string): FactoryRun[];
   listActiveConditionalMergeRuns?(limit?: number): FactoryRun[];
+  iterateActiveConditionalMergeRuns?(): Iterable<FactoryRun>;
   saveRunAndObserveEntries(
     previousRevision: number | undefined,
     nextRun: FactoryRun,
@@ -179,6 +181,8 @@ export type FactoryRunEvent =
   | {
     kind: "risk_assessed";
     commitOid: string;
+    /** Owner assessments bind both commits. Legacy manual observations can be head-only. */
+    baseOid?: string;
     filesIncomplete?: boolean;
     changedFiles?: string[];
     band?: FactoryRiskBand;
@@ -717,6 +721,43 @@ function applyReviewTriageCompleted(input: {
   return true;
 }
 
+function invalidateConditionalAssessment(run: FactoryRun, headOid?: string, baseOid?: string): void {
+  const gate = run.conditionalMergeGate;
+  if (!gate?.assessment || (gate.status !== "waiting_review_and_ci" && gate.status !== "merging")) return;
+  if ((!headOid || gate.assessment.headOid === headOid) && (!baseOid || gate.assessment.baseOid === baseOid)) return;
+  delete gate.assessment;
+  delete gate.riskBand;
+  delete gate.requiredHumanSeats;
+  delete gate.filledHumanSeats;
+  gate.recommendation = "hold";
+  gate.reason = "The PR head or base changed. Waiting for a current assessment.";
+}
+
+function invalidateBaseEvidence(run: FactoryRun, baseOid: string): void {
+  run.baseOid = baseOid;
+  delete run.prFilesHeadOid;
+  run.prFilesIncomplete = true;
+  // A base change invalidates success. Only a rerun or a different head can clear a failure.
+  const verification = run.verification;
+  run.verification = verification?.headOid === run.headOid && verification?.verifierPassed === false
+    ? { ...verification, checksState: "absent", artifacts: [] }
+    : undefined;
+}
+
+function invalidateSeatRisk(run: FactoryRun, changedFiles = run.changedFiles): void {
+  if (!run.seats) return;
+  // Keep classified paths until reassessment. The inventory includes both names of a rename.
+  const matches = new Map(run.seats.sensitiveMatches.map(match => [match.path, match]));
+  for (const path of changedFiles) {
+    const kind = sensitiveKind(path);
+    if (kind) matches.set(path, { path, kind });
+  }
+  run.seats = evaluateSeats({
+    policy: run.policy, commitOid: run.seats.commitOid, changedFiles, jevMissing: true,
+    approvals: run.seats.approvals, sensitiveMatches: [...matches.values()],
+  });
+}
+
 function observePrFiles(run: FactoryRun, event: Extract<FactoryRunEvent, { kind: "pr_observed" }>, headChanged: boolean): void {
   const { changedFiles, headOid } = event;
   if (event.filesIncomplete || (headOid && headOid !== run.prFilesHeadOid && changedFiles === undefined)) {
@@ -729,14 +770,7 @@ function observePrFiles(run: FactoryRun, event: Extract<FactoryRunEvent, { kind:
       if (run.prFilesHeadOid !== headOid || !samePaths) {
         // The old risk band was assessed against different files. Retain approvals for
         // this commit and use strict seats until the complete diff is assessed.
-        run.seats = evaluateSeats({
-          policy: run.policy,
-          commitOid: headOid,
-          changedFiles,
-          jevMissing: true,
-          sensitiveMatches: run.seats.sensitiveMatches,
-          approvals: run.seats.approvals,
-        });
+        invalidateSeatRisk(run, changedFiles);
       }
     }
     run.prFilesHeadOid = headOid;
@@ -1201,8 +1235,14 @@ export function reduceFactoryRun(
       if (event.lifecycle !== undefined) next.prLifecycle = event.lifecycle;
       else if (next.prLifecycle === undefined) next.prLifecycle = "open";
       if (event.mergeableState !== undefined) next.mergeableState = event.mergeableState;
-      if (event.baseOid !== undefined) next.baseOid = event.baseOid;
+      if (event.baseOid !== undefined && event.baseOid !== next.baseOid) {
+        invalidateBaseEvidence(next, event.baseOid);
+      }
+      invalidateConditionalAssessment(next, event.headOid, event.baseOid);
       observePrFiles(next, event, headChanged);
+      if (!headChanged && next.seats && next.prFilesIncomplete && !next.seats.jevMissing) {
+        invalidateSeatRisk(next);
+      }
       if (event.queuedInMergeQueue !== undefined) next.queuedInMergeQueue = event.queuedInMergeQueue;
 
       if (event.headOid) {
@@ -1707,6 +1747,7 @@ export function reduceFactoryRun(
       if (isStopped() || next.prLifecycle !== "open") return { run: current, changed: false, effects: [], observeEntries: [] };
       if (event.threadRef) next.threads.steward = event.threadRef;
       if (event.spendUsd) next.spendUsd = roundUsd(next.spendUsd + event.spendUsd);
+      invalidateConditionalAssessment(next, event.headOid);
       const undoNote = event.undoNote?.trim() || buildStewardUndoNote(event.headOid, next.prNumber);
       const addressed = new Set(next.review.addressedCommentIds ?? []);
       for (const comment of next.review.pendingComments ?? []) {
@@ -1778,7 +1819,8 @@ export function reduceFactoryRun(
     }
 
     case "risk_assessed": {
-      if (next.prLifecycle !== "open" || !next.headOid || event.commitOid !== next.headOid) {
+      if (next.prLifecycle !== "open" || !next.headOid || event.commitOid !== next.headOid
+        || (event.baseOid !== undefined && event.baseOid !== next.baseOid)) {
         return { run: current, changed: false, effects: [], observeEntries: [] };
       }
       if (event.filesIncomplete) {
@@ -2672,12 +2714,13 @@ export class FactoryAutopilotEngine {
     return this.store.listRuns(projectKey, limit);
   }
 
-  listRunsByPrNumber(prNumber: number, limit?: number): FactoryRun[] {
-    return this.store.listRunsByPrNumber?.(prNumber, limit) ?? [];
+  listRunsByPrNumber(prNumber: number, limit?: number, repository?: string): FactoryRun[] {
+    return this.store.listRunsByPrNumber?.(prNumber, limit, repository) ?? [];
   }
 
-  listActiveConditionalMergeRuns(limit?: number): FactoryRun[] {
-    return this.store.listActiveConditionalMergeRuns?.(limit) ?? [];
+  iterateActiveConditionalMergeRuns(): Iterable<FactoryRun> {
+    return this.store.iterateActiveConditionalMergeRuns?.()
+      ?? this.store.listActiveConditionalMergeRuns?.(Number.MAX_SAFE_INTEGER) ?? [];
   }
 
   readProjectSnapshot(input: {
@@ -3025,6 +3068,41 @@ export class FactoryAutopilotEngine {
     const created = createIssueRun({ ...input, now: this.now() });
     this.store.saveRunAndObserveEntries(undefined, created, []);
     return { run: created, created: true };
+  }
+
+  /** Revoke authority before a newer observation can supersede this snapshot.
+   * No policy lookup, dispatch or automatic re-arming belongs on this path. */
+  revokePrAuthority(run: FactoryRun, observation: {
+    headOid?: string;
+    baseOid?: string;
+    lifecycle: "open" | "closed" | "merged";
+  }): void {
+    if (run.prLifecycle === "merged") return;
+    const { headOid, baseOid, lifecycle } = observation;
+    const queue = run.clientMergeQueue;
+    const cancel = lifecycle !== "merged" && (queue?.status === "waiting" || queue?.status === "blocked")
+      && (lifecycle === "closed" || (headOid && queue.headOid !== headOid));
+    const gate = run.conditionalMergeGate;
+    const assessment = gate?.assessment;
+    const stale = assessment && (gate.status === "waiting_review_and_ci" || gate.status === "merging")
+      && ((headOid && assessment.headOid !== headOid) || (baseOid && assessment.baseOid !== baseOid));
+    const advance = lifecycle === "open" && baseOid && baseOid !== run.baseOid;
+    if (!cancel && !stale && !advance) return;
+
+    const next = structuredClone(run);
+    if (advance && baseOid) {
+      invalidateBaseEvidence(next, baseOid);
+      invalidateSeatRisk(next);
+    }
+    invalidateConditionalAssessment(next, headOid, baseOid);
+    const at = this.now();
+    const result = cancel
+      ? reduceFactoryRun(next, {
+        kind: "client_merge_cancelled", at,
+        reason: lifecycle === "closed" ? "PR closed" : "PR head moved. Re-arm client auto-merge after reviewing new commits.",
+      }, this.computeGuards(run.projectKey))
+      : finalize(run, next, [], [], at);
+    if (result.changed) this.store.saveRunAndObserveEntries(run.revision, result.run, []);
   }
 
   applyEvent(

@@ -1495,6 +1495,50 @@ describe("publication approval belongs to a single run and revision", () => {
     expect(gate).toMatchObject({ status: "aborted", recommendation: "hold" });
   });
 
+  it.each(["head", "base"] as const)("discards a claimed assessment if the %s moves before dispatch", async (side) => {
+    const { coordinator, state, publication, policy, current } = fixture();
+    state.grant = true;
+    state.onClaim = () => {
+      if (side === "head") state.live = HEAD_B;
+      else state.base = policy.source.commitOid = HEAD_B;
+    };
+    await coordinator.observePublication(publication);
+    expect(state.merges).toEqual([]);
+    const saved = current().conditionalMergeGate!;
+    expect(saved.recommendation).toBe("hold");
+    expect(saved.assessment).toBeUndefined();
+    expect(saved.riskBand).toBeUndefined();
+    expect(saved.requiredHumanSeats).toBeUndefined();
+  });
+
+  it.each(["head", "base"] as const)("rejects a %s advance at the final synchronous guard", async (side) => {
+    const { coordinator, state, publication, engine, current } = fixture();
+    state.grant = true;
+    state.beforeDispatch = () => {
+      engine.applyEvent(PROJECT_KEY, current().id, {
+        kind: "pr_observed", prNumber: 42, prUrl: publication.prUrl, at: 2,
+        headOid: side === "head" ? HEAD_B : HEAD_A,
+        baseOid: side === "base" ? HEAD_B : BASE_SHA,
+      });
+    };
+    await coordinator.observePublication(publication);
+    expect(state.merges).toEqual([]);
+    expect(current().conditionalMergeGate?.assessment).toBeUndefined();
+  });
+
+  it("drops a saved recommendation when the base changes before the next wake", async () => {
+    const { coordinator, publication, engine, current } = fixture();
+    expect((await coordinator.observePublication(publication))?.recommendation).toBe("merge");
+    engine.applyEvent(PROJECT_KEY, current().id, {
+      kind: "pr_observed", prNumber: 42, prUrl: publication.prUrl, at: 2,
+      headOid: HEAD_A, baseOid: HEAD_B,
+    });
+    const saved = current().conditionalMergeGate!;
+    expect(saved.recommendation).toBe("hold");
+    expect(saved.assessment).toBeUndefined();
+    expect(saved.riskBand).toBeUndefined();
+  });
+
   it("revalidates policy and base identity after the durable claim", async () => {
     const { coordinator, state, publication, policy } = fixture();
     state.grant = true;
@@ -1568,3 +1612,207 @@ it.each(["observation", "decision"] as const)("retains one archive decision when
     status: "aborted", decisionTodoId: "todo-1", turnId: "turn",
   });
 });
+
+it.each(["unchanged", "model", "diff", "unavailable"] as const)(
+  "pins the scheduled low-risk decision across a delayed claim (%s)", async (delivery) => {
+    const engine = new FactoryAutopilotEngine(createMemoryAutopilotStore());
+    const policy = defaultFactoryPolicy({ ref: "main", commitOid: BASE_SHA, found: true });
+    const claim = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const evidence = mergeEvidence(HEAD_A, BASE_SHA);
+    let merges = 0;
+    const coordinator = createFactoryConditionalMergeCoordinator(engine, {
+      readPolicy: async () => policy,
+      readGuards: () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
+      readLiveObservation: async () => ({
+        ...structuredClone(evidence), lifecycle: "open", draft: false, headOid: HEAD_A,
+        checksHeadOid: HEAD_A, checksState: "passed", mergeableState: "clean",
+        independentReviewCoversHead: true, openReviewBlockers: 0, riskBand: "low", assessmentImpact: "limited",
+      }),
+      onTransition: async ({ run }) => {
+        if (run.conditionalMergeGate?.status !== "merging") return;
+        claim.resolve();
+        await resume.promise;
+      },
+      mergePullRequest: async () => { merges++; return { merged: true, summary: "fixture" }; },
+      raiseDecisionTodo: async () => ({}),
+    });
+    const { run } = await coordinator.armGate({
+      projectKey: PROJECT_KEY, repository: REPO, prNumber: 42, prUrl: `https://github.com/${REPO}/pull/42`,
+      method: "squash", threadBackend: "codex", threadId: "t", threadRef: "fixture",
+      instructions: "", requestedSkills: [], policy, lowRiskOnly: true,
+    });
+    const result = coordinator.evaluateGate(PROJECT_KEY, run.id, "completed");
+    await claim.promise;
+    if (delivery === "diff") evidence.assessment.diffSha256 = "2".repeat(64);
+    if (delivery === "model") evidence.assessment.model = "replacement";
+    if (delivery === "unavailable") evidence.assessment.provider = "";
+    resume.resolve();
+    const saved = await result;
+    expect(merges).toBe(delivery === "unchanged" ? 1 : 0);
+    expect(saved?.lowRiskOnly).toBe(true);
+  },
+);
+
+it("arms equal PR numbers independently when one project tracks two repositories", async () => {
+  const engine = new FactoryAutopilotEngine(createMemoryAutopilotStore());
+  const policy = defaultFactoryPolicy({ ref: "main", commitOid: BASE_SHA, found: true });
+  const reads: string[] = [];
+  const coordinator = createFactoryConditionalMergeCoordinator(engine, {
+    readPolicy: async () => policy,
+    readGuards: () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
+    readLiveObservation: async (gate) => {
+      reads.push(gate.repository);
+      return { headOid: HEAD_A, checksState: "pending", independentReviewCoversHead: true };
+    },
+    mergePullRequest: async () => { throw new Error("Unexpected merge"); },
+    raiseDecisionTodo: async () => ({}),
+  });
+  const repositories = [REPO, "northwind-labs/other"];
+  const armed = await Promise.all(repositories.map((repository) => coordinator.armGate({
+    projectKey: PROJECT_KEY, repository, prNumber: 42, prUrl: `https://github.com/${repository}/pull/42`,
+    method: "squash", threadBackend: "codex", threadId: repository, threadRef: repository,
+    instructions: "", requestedSkills: [],
+  })));
+  expect(armed.map(({ gate }) => gate.repository)).toEqual(repositories);
+  for (const { run } of armed) await coordinator.evaluateGate(PROJECT_KEY, run.id, "completed");
+  reads.length = 0;
+  await coordinator.observeReviewSettled({ projectKey: PROJECT_KEY, prNumber: 42, repository: REPO });
+  expect(reads).toEqual([REPO]);
+});
+
+async function replaySiblingTurns(siblings: number, deliveries: number) {
+  const store = createMemoryAutopilotStore();
+  const engine = new FactoryAutopilotEngine(store);
+  const policy = defaultFactoryPolicy({ ref: "main", commitOid: BASE_SHA, found: true });
+  const coordinator = createFactoryConditionalMergeCoordinator(engine, {
+    readPolicy: async () => policy,
+    readGuards: () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
+    readLiveObservation: async () => ({ headOid: HEAD_A, checksState: "pending", independentReviewCoversHead: true }),
+    mergePullRequest: async () => { throw new Error("Unexpected merge"); },
+    raiseDecisionTodo: async () => ({}),
+  });
+  const thread = { backend: "codex", threadId: "builder" };
+  for (let i = 1; i <= siblings; i++) {
+    await coordinator.armGate({
+      projectKey: PROJECT_KEY, repository: REPO, prNumber: i, prUrl: `https://github.com/${REPO}/pull/${i}`,
+      method: "squash", threadBackend: thread.backend, threadId: thread.threadId, threadRef: "fixture",
+      turnId: `turn-${i}`, instructions: "", requestedSkills: [], policy,
+    });
+  }
+  let reads = 0;
+  const read = store.readRun;
+  store.readRun = (...args) => { reads++; return read(...args); };
+  for (let i = 0; i < deliveries; i++) {
+    await coordinator.observeTurnEvent({ ...thread, turnId: "turn-1", status: "completed" });
+  }
+  const runs = store.listRuns(PROJECT_KEY);
+  expect(runs.filter(run => run.conditionalMergeGate?.status === "waiting_review_and_ci")
+    .map(run => run.prNumber)).toEqual([1]);
+  return reads;
+}
+
+it("reads only the bound turn once across sibling gates and duplicate completions", async () => {
+  expect(await replaySiblingTurns(8, 8)).toEqual(await replaySiblingTurns(1, 1));
+});
+
+it("recovers the 101st active gate on the first turn notification after restart", async () => {
+  const store = createMemoryAutopilotStore();
+  const engine = new FactoryAutopilotEngine(store);
+  const policy = defaultFactoryPolicy({ ref: "main", commitOid: BASE_SHA, found: true });
+  const ports = {
+    readPolicy: async () => policy,
+    readGuards: () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
+    readLiveObservation: async () => ({ headOid: HEAD_A, checksState: "pending" as const, independentReviewCoversHead: true }),
+    mergePullRequest: async () => { throw new Error("Unexpected merge"); },
+    raiseDecisionTodo: async () => ({}),
+  };
+  const before = createFactoryConditionalMergeCoordinator(engine, ports);
+  const { run } = await before.armGate({
+    projectKey: PROJECT_KEY, repository: REPO, prNumber: 1, prUrl: `https://github.com/${REPO}/pull/1`,
+    method: "squash", threadBackend: "codex", threadId: "1", threadRef: "first",
+    turnId: "turn", instructions: "", requestedSkills: [], policy,
+  });
+  for (let index = 2; index <= 101; index++) {
+    const id = String(index);
+    store.saveRunAndObserveEntries(undefined, {
+      ...run, id, prNumber: index,
+      conditionalMergeGate: { ...run.conditionalMergeGate!, id, prNumber: index, threadId: id },
+    }, []);
+  }
+  const after = createFactoryConditionalMergeCoordinator(engine, ports);
+  await after.observeTurnEvent({ backend: "codex", threadId: "101", turnId: "turn", status: "completed" });
+  expect(engine.readRun(PROJECT_KEY, "101")?.conditionalMergeGate?.status).toBe("waiting_review_and_ci");
+});
+
+it("does not deliver a buffered archive to a gate rearmed on another thread", async () => {
+  const engine = new FactoryAutopilotEngine(createMemoryAutopilotStore());
+  const policy = defaultFactoryPolicy({ ref: "main", commitOid: BASE_SHA, found: true });
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const coordinator = createFactoryConditionalMergeCoordinator(engine, {
+    readPolicy: async () => policy,
+    readGuards: () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
+    readLiveObservation: async (gate) => {
+      if (gate.prNumber === 1) {
+        started.resolve();
+        await release.promise;
+      }
+      return { headOid: HEAD_A };
+    },
+    mergePullRequest: async () => { throw new Error("Unexpected merge"); },
+    raiseDecisionTodo: async () => ({}),
+  });
+  const arm = (prNumber: number, threadId: string) => coordinator.armGate({
+    projectKey: PROJECT_KEY, repository: REPO, prNumber, prUrl: `https://github.com/${REPO}/pull/${prNumber}`,
+    method: "squash", threadBackend: "codex", threadId, threadRef: threadId, turnId: threadId,
+    instructions: "", requestedSkills: [], policy,
+  });
+  await arm(1, "old");
+  await arm(2, "old");
+  const archive = coordinator.observeTurnEvent({ backend: "codex", threadId: "old", status: "archived" });
+  await started.promise;
+  const { run } = await arm(2, "new");
+  release.resolve();
+  await archive;
+  expect(engine.readRun(PROJECT_KEY, run.id)?.conditionalMergeGate?.status).toBe("waiting_turn");
+});
+
+it.each(["archived", "cancelled", "interrupted", "failed"] as const)(
+  "retains the %s outcome while discarding a stale PR inspection", async (status) => {
+    const engine = new FactoryAutopilotEngine(createMemoryAutopilotStore());
+    const policy = defaultFactoryPolicy({ ref: "main", commitOid: BASE_SHA, found: true });
+    const started = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const decisions: string[] = [];
+    const coordinator = createFactoryConditionalMergeCoordinator(engine, {
+      readPolicy: async () => policy,
+      readGuards: () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
+      readLiveObservation: async () => {
+        started.resolve();
+        await resume.promise;
+        return { ...mergeEvidence(HEAD_A, BASE_SHA), headOid: HEAD_A };
+      },
+      raiseDecisionTodo: async ({ violationKind }) => { decisions.push(violationKind); return { todoId: "decision" }; },
+      mergePullRequest: async () => { throw new Error("Unexpected merge"); },
+    });
+    const prUrl = `https://github.com/${REPO}/pull/42`;
+    const { run } = await coordinator.armGate({
+      projectKey: PROJECT_KEY, repository: REPO, prNumber: 42, prUrl, initialHeadOid: HEAD_A, baseOid: BASE_SHA,
+      threadBackend: "codex", threadId: "owner", threadRef: "owner", turnId: "turn",
+      policy, method: "squash", instructions: "", requestedSkills: [],
+    });
+    const terminal = coordinator.observeTurnEvent({ backend: "codex", threadId: "owner", turnId: "turn", status });
+    await started.promise;
+    engine.applyEvent(PROJECT_KEY, run.id, {
+      kind: "pr_observed", prNumber: 42, prUrl, at: 5,
+      headOid: status === "failed" ? HEAD_B : HEAD_A, baseOid: status === "failed" ? BASE_SHA : HEAD_B,
+    });
+    resume.resolve();
+    await terminal;
+    expect(decisions).toEqual(["turn_failed"]);
+    const gate = engine.readRun(PROJECT_KEY, run.id)?.conditionalMergeGate;
+    expect(gate).toMatchObject({ status: "aborted", decisionTodoId: "decision" });
+    expect(gate?.assessment).toBeUndefined();
+  },
+);

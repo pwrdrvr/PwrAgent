@@ -1473,3 +1473,18 @@ it("accepts project setup only for workflow assignments and dry-run enrollment",
     },
   ), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
 });
+
+it("preserves a low-risk-only request and rejects an attempted opt-out", async () => {
+  const calls: unknown[] = [];
+  const tool = buildPwrAgentFactoryToolDefinitions(async (request) => {
+    calls.push(request.args);
+    return { ok: true, data: {} };
+  }).find((entry) => entry.name === "schedule_factory_merge_after_ready")!;
+  const instructions = "Run the tests";
+  for (const lowRiskOnly of [true, false, "true"]) {
+    await tool.dispatch({ instructions, lowRiskOnly }, {
+      backend: "codex", threadId: "thread", turnId: "turn", transport: "codex_dynamic_tool",
+    });
+  }
+  expect(calls).toEqual([{ instructions, lowRiskOnly: true }]);
+});

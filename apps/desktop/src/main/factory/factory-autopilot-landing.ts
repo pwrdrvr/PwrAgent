@@ -412,7 +412,9 @@ export function createFactoryAutopilotLanding(
       kind: "risk_assessed",
       filesIncomplete: input.change.truncated || input.change.files.length !== input.change.changedFiles,
       commitOid: input.commitOid,
-      changedFiles: input.assessed?.changedFiles ?? input.change.files.map((file) => file.path),
+      baseOid: input.assessed?.assessment.baseOid ?? input.evidence?.revision?.baseOid ?? existing?.baseOid,
+      changedFiles: input.assessed?.changedFiles ?? input.change.files.flatMap(({ path, previousPath }) =>
+        previousPath ? [previousPath, path] : [path]),
       band,
       score,
       jevMissing,

@@ -91,7 +91,7 @@ import {
   dispatchWalkthroughMessageAndReview,
   executeClosePrAndSettle,
   fetchGithubPrLiveSnapshot,
-  mapFactoryPrAssessmentToJevOverrides,
+  factoryChangePaths,
   postGithubPrUndoComment,
 } from "./factory/factory-autopilot-live-pr";
 import { createFactoryLinkedThreadReader } from "./factory/factory-linked-threads";
@@ -1100,8 +1100,14 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
         requestGithub: (...args) => service.getForgeCiClient().requestGithub(...args),
         repository,
         prNumber,
+        includePatch: true,
       });
       if (!snapshot) return;
+      // Refresh inventory only. The shared owner assessor supplies risk with
+      // verified CI, review, complete diff and spending authority.
+      const changedFiles = factoryChangePaths(snapshot);
+      const filesIncomplete = !snapshot.headOid || !snapshot.baseOid || !snapshot.patchFiles?.length
+        || snapshot.changedFilesTruncated === true;
       const { policy } = await factoryAutopilot!.readPolicy(projectKey);
       if (!factoryLeaseHeld()) return;
       let targetRun = run;
@@ -1118,8 +1124,8 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           draft: snapshot.draft,
           lifecycle: snapshot.lifecycle,
           mergeableState: snapshot.mergeableState,
-          changedFiles: snapshot.changedFiles,
-          filesIncomplete: snapshot.changedFilesTruncated,
+          changedFiles,
+          filesIncomplete,
           reviewDecision: snapshot.reviewDecision,
           policy,
         });
@@ -1136,8 +1142,8 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           draft: snapshot.draft,
           lifecycle: snapshot.lifecycle,
           mergeableState: snapshot.mergeableState,
-          changedFiles: snapshot.changedFiles,
-          filesIncomplete: snapshot.changedFilesTruncated,
+          changedFiles,
+          filesIncomplete,
           reviewDecision: snapshot.reviewDecision,
           at: Date.now(),
         });
@@ -1162,57 +1168,6 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
         });
         targetRun = approved.run;
         if (approved.changed) await dispatchAutopilotTransition(approved);
-      }
-      if (snapshot.headOid && factoryAutopilotLandingRef) {
-        let jevOverrides;
-        if (targetRun.baseOid && targetRun.prUrl) {
-          try {
-            const readiness = await readDecisionProvidersReadiness(getDesktopSettingsService());
-            const ready = readyDecisionProviders(readiness);
-            const provider = ready.includes("jev") ? "jev" : ready.includes("openai") ? "openai" : undefined;
-            if (provider) {
-              const model = provider === "jev" ? "jev-latest" : "gpt-4o-mini";
-              const hostThread = factoryDispatchThread([targetRun.threads.builder, targetRun.threads.steward, targetRun.threads.reviewer]);
-              const response = await decisionHandler.invokeFactoryAssessment(
-                { backend: hostThread?.backend ?? "codex", threadId: hostThread?.threadId ?? `factory-autopilot:${targetRun.id}` },
-                { provider, model, prepareDispatch: async () => () => {} },
-                {
-                  pullRequest: targetRun.prUrl,
-                  headSha: snapshot.headOid,
-                  baseSha: targetRun.baseOid,
-                  outcome: targetRun.title,
-                  change: `Changed files (${snapshot.changedFiles.length}): ${snapshot.changedFiles.slice(0, 40).join(", ") || "none listed"}`,
-                  evidence: [],
-                },
-                AbortSignal.timeout(45_000),
-              );
-              jevOverrides = mapFactoryPrAssessmentToJevOverrides(response);
-            }
-          } catch (error) {
-            mainLog.warn("Factory Autopilot Jev PR assessment fell back to strict seat policy", {
-              runId: targetRun.id,
-              prNumber: targetRun.prNumber,
-              error: error instanceof Error ? error.message : String(error),
-            });
-          }
-        }
-        const assessed = await factoryAutopilotLandingRef.assessPullRequestRisk({
-          projectKey,
-          runId: targetRun.id,
-          commitOid: snapshot.headOid,
-          change: {
-            files: snapshot.changedFiles.map((path) => ({ path, additions: 0, deletions: 0 })),
-            truncated: snapshot.changedFilesTruncated === true,
-            additions: 0,
-            deletions: 0,
-            changedFiles: snapshot.changedFiles.length,
-            visualProof: false,
-          },
-          rollupPassed: targetRun.verification?.headOid === snapshot.headOid
-            && targetRun.verification.checksState === "passed",
-          jevOverrides,
-        });
-        if (assessed.changed) await dispatchAutopilotTransition(assessed);
       }
     },
     onTransition: dispatchAutopilotTransition,
@@ -1642,6 +1597,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
               if (run.prNumber !== undefined) {
                 await factoryConditionalMergeRef?.observeReviewSettled({
                   projectKey: run.projectKey,
+                  repository: run.repository,
                   prNumber: run.prNumber,
                 });
               }
@@ -1744,7 +1700,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           });
         });
       }
-    });
+    }, { includeBaseOnly: true });
     ownerSubscriptions.add(registry.onEvent((event) => {
       const method = event.notification.method;
       const params = (event.notification.params ?? {}) as Record<string, unknown>;

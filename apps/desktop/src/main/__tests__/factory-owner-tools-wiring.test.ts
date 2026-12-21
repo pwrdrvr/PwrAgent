@@ -1,7 +1,7 @@
 import { mergeEvidence } from "./helpers/factory-merge-evidence";
 import { rm } from "node:fs/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { FactoryAutopilotEngine } from "@pwragent/owner-core/factory-autopilot-engine";
+import { createManualPrRun, FactoryAutopilotEngine } from "@pwragent/owner-core/factory-autopilot-engine";
 import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
@@ -313,6 +313,7 @@ describe("wireOwnerFactoryTools production wiring", () => {
     const policy = defaultFactoryPolicy({ ref: "refs/remotes/origin/main", commitOid: BASE_SHA, found: true });
     const engine = new FactoryAutopilotEngine(new SqliteFactoryAutopilotStore(db), { now: () => ++clock });
 
+    policy.seats.byBand.medium = 0;
     const localListeners: Array<(event: AgentEvent) => void> = [];
     const remoteListeners: Array<(event: AgentEvent) => void> = [];
     const prListeners: Array<(event: { pr: { number?: number } }) => void> = [];
@@ -416,7 +417,8 @@ describe("wireOwnerFactoryTools production wiring", () => {
         };
       }
       if (req.path.includes("/files")) return [{
-        filename: "docs/voice.md", status: "added", changes: 1, additions: 1, deletions: 0,
+        filename: "docs/voice.md", changes: 1, additions: 1, deletions: 0,
+        ...(mode === "off-page" ? { status: "renamed", previous_filename: "src/voice.ts" } : { status: "added" }),
         patch: "@@ -0,0 +1 @@\n+Updated documentation",
       }];
       return undefined;
@@ -493,6 +495,7 @@ describe("wireOwnerFactoryTools production wiring", () => {
       threadId: "remote-t42",
       threadInstanceId: "peer-mac",
       turnId: "turn-remote-1",
+      lowRiskOnly: true,
       method: "squash",
       instructions: "Run MBT",
       requestedSkills: ["$model-based-bug-hunt"],
@@ -584,6 +587,22 @@ describe("wireOwnerFactoryTools production wiring", () => {
     expect(finalRun?.conditionalMergeGate?.status).toBe("waiting_review_and_ci");
     expect(finalRun?.conditionalMergeGate?.reason).toContain("activity");
     expect(finalRun?.prLifecycle).not.toBe("merged");
+    expect(finalRun?.conditionalMergeGate).toMatchObject({
+      lowRiskOnly: true, riskBand: mode === "off-page" ? "medium" : "low", requiredHumanSeats: 0,
+      assessment: {
+        headOid: HEAD_B, baseOid: BASE_SHA, additions: 1, deletions: 0,
+        files: [{ path: "docs/voice.md", ...(mode === "off-page" ? { previousPath: "src/voice.ts" } : {}) }],
+      },
+    });
+    // Cached answers must lose their authority when the enrolled provider is unavailable.
+    mocks.readDecisionProvidersReadiness.mockResolvedValue({ providers: [] });
+    await wired.conditionalMerge!.observeReviewSettled({ projectKey: PROJECT_KEY, prNumber: 42 });
+    const held = engine.readRun(PROJECT_KEY, armed.run.id)?.conditionalMergeGate;
+    expect(held?.assessment?.status).toBe("hold");
+    expect(held?.riskBand).toBeUndefined();
+    expect(held?.requiredHumanSeats).toBeUndefined();
+    expect(invokeFactoryAssessment).toHaveBeenCalledTimes(1);
+    expect(mocks.ghMergePullRequest).not.toHaveBeenCalled();
   });
 
   it("shares review coverage between wired agent tools and conditional merge for rebase-only vs outside-scope head moves", async () => {
@@ -1262,4 +1281,61 @@ describe("wireOwnerFactoryTools production wiring", () => {
     // Scaling S2: 4 evaluations for unmatched projectKey triggered listFactoryProjects only once.
     expect(listFactoryProjects).toHaveBeenCalledTimes(1);
   });
+});
+
+async function replayPrWake(repositories: number, events: number) {
+  const { dbPath, tempDir } = createTempStateDb("factory-pr-wake-");
+  const db = StateDb.open(dbPath);
+  cleanups.push(async () => {
+    db.close();
+    await rm(tempDir, { recursive: true, force: true });
+  });
+  const store = new SqliteFactoryAutopilotStore(db);
+  const policy = defaultFactoryPolicy({ ref: "main", commitOid: BASE_SHA, found: true });
+  for (let index = 0; index < repositories; index++) {
+    const repository = `owner${index}/Aster`;
+    const projectKey = `directory:/repo-${index}`;
+    const url = `https://github.com/${repository}/pull/42`;
+    const run = createManualPrRun({
+      projectKey, repository, repositoryId: repository, url, prNumber: 42, title: repository,
+      policy, headOid: HEAD_A, baseOid: BASE_SHA, now: 100 + index,
+    });
+    run.conditionalMergeGate = {
+      projectKey, repository, prNumber: 42, prUrl: url, id: run.id,
+      threadBackend: "codex", threadId: run.id, threadRef: "fixture", method: "squash",
+      requestedSkills: [], instructions: "", armedAt: 1, updatedAt: 1, status: "waiting_review_and_ci",
+    };
+    store.saveRunAndObserveEntries(undefined, run, []);
+  }
+  const reads: string[] = [];
+  const lookup = vi.spyOn(store, "listRunsByPrNumber");
+  const subscribe = vi.fn((_listener: (event: unknown) => void) => () => {});
+  const wired = wireOwnerFactoryTools({
+    registry: { onEvent: vi.fn(), setPwrAgentFactoryHandler: vi.fn() } as never,
+    service: {
+      onPrStatusTransition: subscribe,
+      getForgeCiClient: () => ({ requestGithub: async (repo: { owner: string }) => { reads.push(repo.owner); } }),
+      readFactoryProject: async () => undefined,
+    } as never,
+    host: {} as never, settings: { isForgeEnabled: () => true } as never,
+    federationRuntime: {} as never, decisionHandler: {} as never,
+    factoryAutopilot: { engine: new FactoryAutopilotEngine(store), readPolicy: async () => ({ policy }) } as never,
+    recordTerminalPrLifecycle: vi.fn(), ownerSubscriptions: new Set(),
+  });
+  const observe = vi.spyOn(wired.conditionalMerge!, "observePrEvent");
+  const notify = subscribe.mock.calls[0]![0];
+  for (let index = 0; index < events; index++) {
+    notify({ pr: { provider: "github.com", org: "OWNER0", repo: "aster", number: 42 } });
+    await observe.mock.results.at(-1)?.value;
+  }
+  notify({ pr: { provider: "gitlab.com", org: "owner0", repo: "aster", number: 42 } });
+  await observe.mock.results.at(-1)?.value;
+  const rows = lookup.mock.results.reduce((sum, result) => sum + (result.type === "return" ? result.value.length : 0), 0);
+  return { reads, rows };
+}
+
+it("routes PR transitions to the destination repository before limiting or hydrating runs", async () => {
+  // The target is older than the 25 most recent unrelated PRs with the same number.
+  const result = await replayPrWake(26, 2);
+  expect(result).toEqual({ reads: ["owner0", "owner0"], rows: 2 });
 });

@@ -459,14 +459,9 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
           threadId: run.conditionalMergeGate?.threadId,
         }),
         readLiveObservation: async (gate, run, turnOutcomeOverride) => {
-          const live = settings.isForgeEnabled("github")
-            ? await fetchGithubPrLiveSnapshot({
-                requestGithub: (...args) => service.getForgeCiClient().requestGithub(...args),
-                repository: gate.repository,
-                prNumber: gate.prNumber,
-                includePatch: true,
-              }).catch(() => undefined)
-            : undefined;
+          const live = await readLivePrSnapshot({
+            repository: gate.repository, prNumber: gate.prNumber, includePatch: true,
+          }).catch(() => undefined);
           const headOid = live?.headOid?.toLowerCase();
           const [owner = "", repo = ""] = gate.repository.split("/");
           let projection = owner && repo
@@ -689,9 +684,11 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
 
   if (conditionalMerge) {
     ownerSubscriptions.add(service.onPrStatusTransition((event) => {
-      if (!event.pr.number) return;
+      const { provider, org, repo, number } = event.pr;
+      if (provider !== "github.com" || !org || !repo || !number) return;
       void conditionalMerge.observePrEvent({
-        prNumber: event.pr.number,
+        repository: `${org}/${repo}`,
+        prNumber: number,
       }).catch((error) => {
         log.warn("Conditional merge PR observer failed", {
           prNumber: event.pr.number,

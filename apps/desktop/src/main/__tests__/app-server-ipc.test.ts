@@ -15129,6 +15129,36 @@ describe("app server ipc", () => {
     }
   });
 
+  it("delivers base-only advances exactly once to opted-in listeners without ordinary PR churn", async () => {
+    const { appServerService: service } = await import("../shell/ipc/app-server");
+    const ordinary = vi.fn();
+    const revisions = vi.fn();
+    const unsubscribe = service.onPrStatusTransition(ordinary);
+    const unsubscribeRevisions = service.onPrStatusTransition(revisions, { includeBaseOnly: true });
+    const pr = githubPr({
+      org: "fixture", repo: "base-observer", number: 101, state: "passing", mergeState: "mergeable",
+      url: "https://github.com/fixture/base-observer/pull/101", headSha: "a".repeat(40), baseRefName: "main",
+    });
+    const initial = service["nextPrObservationTimestamp"]();
+    const b = "b".repeat(40);
+    const c = "c".repeat(40);
+    try {
+      // The oracle counts accepted known-to-known changes, excluding hydration, repeats and stale polls.
+      for (const [time, baseSha] of [[0, undefined], [1, b], [2, c], [3, c], [1, b]] as const) {
+        service["rememberPrStatuses"]([{ ...pr, baseSha }], initial + time, "background-poll");
+      }
+      expect(ordinary).not.toHaveBeenCalled();
+      expect(revisions.mock.calls.map(([event]) => event.changed)).toEqual([{ baseSha: { from: b, to: c } }]);
+      unsubscribeRevisions();
+      service["rememberPrStatuses"]([{ ...pr, baseSha: b }], initial + 4, "background-poll");
+      expect(revisions).toHaveBeenCalledTimes(1);
+    } finally {
+      unsubscribe();
+      unsubscribeRevisions();
+      service["prStatusRegistry"].delete(buildPullRequestStatusKey(pr));
+    }
+  });
+
   it("reloads confirmed base-only mergeability from one SQLite commit without status churn", async () => {
     const { appServerService: service } = await import("../shell/ipc/app-server");
     const { measureSqliteWrites } = await import("../state/sqlite-write-metrics");

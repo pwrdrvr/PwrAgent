@@ -52,7 +52,7 @@ import {
 import { isGitObjectId } from "@pwragent/shared/git-object-id";
 import { runGitCommand } from "../app-server/git-executable";
 import { isGitLaunchCircuitOpenError } from "../git-info/git-launch-circuit-breaker";
-import type { PrStatusTransition } from "../pr-status/pr-transitions";
+import { isBaseOnlyTransition, type PrStatusTransition } from "../pr-status/pr-transitions";
 import { createFactoryAutopilotStorage } from "../storage/factory-admission-storage";
 import { readFactoryOrigin } from "./factory-branch-evidence";
 import { localDeliveryGit, readFactoryLocalBaseRef } from "./factory-local-delivery";
@@ -2097,6 +2097,10 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
     }
   }
 
+  // Registry delivery order owns the latest snapshot, regardless of guard or policy latency.
+  // One token covers every run for a PR, including those still queued behind another project.
+  const pendingPrObservations = new Map<string, { baseOid?: string }>();
+
   function observePrStatusTransition(event: PrStatusTransition): void {
     if (!options.leaseHeld()) return;
     const pr = event.pr;
@@ -2110,17 +2114,40 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
 
     // Discover matching runs directly from SQLite so live PR events work immediately
     // after desktop or Outpost restart even before any project command has run.
+    if (pr.provider && pr.provider !== "github.com") return;
+    const repository = pr.org && pr.repo ? `${pr.org}/${pr.repo}` : undefined;
     const candidateRuns: FactoryRun[] = store.listRunsByPrNumber
-      ? store.listRunsByPrNumber(prNumber, 50)
+      ? store.listRunsByPrNumber(prNumber, 50, repository)
       : [...knownProjects.keys()].flatMap((projectKey) =>
         store.listRuns(projectKey, 100).filter((run) => run.prNumber === prNumber));
 
-    if (candidateRuns.length === 0) return;
+    const matches = candidateRuns.filter(run => run.prNumber === prNumber
+      && (!repository || run.repository.toLowerCase() === repository.toLowerCase())
+      && (!run.prUrl || !event.url || run.prUrl.toLowerCase() === event.url.toLowerCase()));
+    if (matches.length === 0) return;
+    const key = event.prKey || event.url.toLowerCase();
+    const headOid = event.headSha || pr.headSha;
+    // Apply irreversible edges for every project before the first asynchronous guard.
+    // Only the remaining snapshot work can be coalesced.
+    for (const run of matches) {
+      engine.revokePrAuthority(run, { headOid, baseOid: pr.baseSha, lifecycle });
+    }
+    if (isBaseOnlyTransition(event)) {
+      if (!pr.baseSha || lifecycle !== "open") return;
+      // A guard/policy lookup may still own a preceding head or check transition.
+      // Keep that transition and refresh its base without starting a second lookup.
+      const pending = pendingPrObservations.get(key);
+      if (pending) pending.baseOid = pr.baseSha;
+      return;
+    }
+    const token = { baseOid: pr.baseSha };
+    pendingPrObservations.set(key, token);
+    // A confirmed merge is irreversible. Preserve that edge even across a later stale open poll.
+    const superseded = () => lifecycle !== "merged" && pendingPrObservations.get(key) !== token;
 
     void (async () => {
-      for (const run of candidateRuns) {
-        if (run.prNumber !== prNumber) continue;
-        if (run.prUrl && event.url && run.prUrl.toLowerCase() !== event.url.toLowerCase()) continue;
+      for (const run of matches) {
+        if (superseded()) return;
         rememberProject(run.projectKey, run.repository);
         try {
           const runGuards = await readGuardsForContext({
@@ -2129,9 +2156,10 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
             prUrl: event.url || run.prUrl,
             threadId: extractRunThreadId(run),
           });
+          if (superseded()) return;
           const effectiveMode = (await readPolicy(run.projectKey)).policy.autopilot.mode;
-          if (!options.leaseHeld()) return;
-          const observedHead = event.headSha || pr.headSha || run.headOid;
+          if (!options.leaseHeld() || superseded()) return;
+          const observedHead = headOid || run.headOid;
           const transition = engine.applyEvent(run.projectKey, run.id, {
             kind: "pr_observed",
             effectiveMode,
@@ -2139,7 +2167,7 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
             prUrl: event.url || run.prUrl || "",
             title: event.title || pr.title || run.title,
             headOid: observedHead,
-            baseOid: pr.baseSha || run.baseOid,
+            baseOid: token.baseOid || run.baseOid,
             draft: pr.reviewState === "draft" ? true : pr.reviewState ? false : run.prDraft,
             lifecycle,
             mergeableState,
@@ -2151,6 +2179,7 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
           if (transition.changed) {
             await options.onTransition?.(transition);
           }
+          if (superseded() || !options.leaseHeld()) return;
           if (effectiveMode !== "off" && effectiveMode !== "observe" && options.onClientMergeCandidate && transition.run.clientMergeQueue?.status === "waiting") {
             await options.onClientMergeCandidate(transition.run, {
               lifecycle,
@@ -2174,6 +2203,8 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
         prNumber,
         error: error instanceof Error ? error.message : String(error),
       });
+    }).finally(() => {
+      if (pendingPrObservations.get(key) === token) pendingPrObservations.delete(key);
     });
   }
 

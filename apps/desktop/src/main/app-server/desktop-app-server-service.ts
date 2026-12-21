@@ -809,6 +809,7 @@ import {
 import { isTerminalPullRequest, mergeCommitShas } from "../pr-status/pr-derivations";
 import {
   computePrStatusTransition,
+  isBaseOnlyTransition,
   summarizePrStatusTransition,
 } from "../pr-status/pr-transitions";
 import type { PrStatusTransition } from "../pr-status/pr-transitions";
@@ -1948,7 +1949,7 @@ class DesktopAppServerService {
   /** prKey → backend to publish its status updates on. Rebuilt per poll pass. */
   private readonly prPollBackendByKey = new Map<string, AppServerBackendKind>();
   /** Subscribers to typed PR status transitions. */
-  private readonly prStatusTransitionListeners = new Set<PrStatusTransitionListener>();
+  private readonly prStatusTransitionListeners = new Map<PrStatusTransitionListener, boolean>();
   private factoryContinuationCoordinator: FactoryPostMergeContinuationCoordinator | undefined;
   private readonly viewerAutoContinuationAttempted = new Map<
     string,
@@ -11425,7 +11426,15 @@ class DesktopAppServerService {
         continue;
       }
       const pr = stabilizeGithubPrMergeState(current?.pr, normalized);
-      if (!current || !prSummariesEqual([current.pr], [pr])) {
+      const summaryChanged = !current || !prSummariesEqual([current.pr], [pr]);
+      if (summaryChanged || pr.baseSha !== current.pr.baseSha) {
+        const transition = computePrStatusTransition(current?.pr, pr);
+        if (transition) {
+          if (!isBaseOnlyTransition(transition)) transition.threadKeys = this.findThreadKeysForPrKey(key);
+          transitions.push(transition);
+        }
+      }
+      if (summaryChanged) {
         changed.push(pr);
         // Capture accepted terminal edges before a later observation can reopen the PR.
         if (this.threadDependencyCoordinator && prFetchedAt > 0) {
@@ -11436,14 +11445,6 @@ class DesktopAppServerService {
           }
         }
         cacheChanged.push(pr);
-        // A meaningful field flip (CI, merge, conflict, draft, title) becomes a
-        // typed transition. `current?.pr` undefined (first sight / cache load)
-        // yields no transition, so boot does not emit a flood.
-        const transition = computePrStatusTransition(current?.pr, pr);
-        if (transition) {
-          transition.threadKeys = this.findThreadKeysForPrKey(key);
-          transitions.push(transition);
-        }
         // Labels move no readiness field, but they can make a PR hands-off,
         // which withdraws its offer cards or lets them return.
         if (current && JSON.stringify(current.pr.labels ?? null) !== JSON.stringify(pr.labels ?? null)) {
@@ -11549,8 +11550,8 @@ class DesktopAppServerService {
    * Subscribe to PR status transitions without coupling consumers to polling.
    * Returns an unsubscribe function.
    */
-  onPrStatusTransition(listener: PrStatusTransitionListener): () => void {
-    this.prStatusTransitionListeners.add(listener);
+  onPrStatusTransition(listener: PrStatusTransitionListener, options?: { includeBaseOnly?: boolean }): () => void {
+    this.prStatusTransitionListeners.set(listener, options?.includeBaseOnly === true);
     return () => {
       this.prStatusTransitionListeners.delete(listener);
     };
@@ -11562,16 +11563,20 @@ class DesktopAppServerService {
     fetchedAtByKey?: ReadonlyMap<string, number>,
   ): void {
     for (const transition of transitions) {
-      appServerLog.info(
-        "pr status transition",
-        {
-          ...summarizePrStatusTransition(transition),
-          ...observation,
-          observedAt: fetchedAtByKey?.get(transition.prKey) ?? observation.observedAt,
-        },
-      );
-      this.prReviewOfferCoordinator?.handleTransition(transition);
-      for (const listener of this.prStatusTransitionListeners) {
+      const baseOnly = isBaseOnlyTransition(transition);
+      if (!baseOnly) {
+        appServerLog.info(
+          "pr status transition",
+          {
+            ...summarizePrStatusTransition(transition),
+            ...observation,
+            observedAt: fetchedAtByKey?.get(transition.prKey) ?? observation.observedAt,
+          },
+        );
+        this.prReviewOfferCoordinator?.handleTransition(transition);
+      }
+      for (const [listener, includeBaseOnly] of this.prStatusTransitionListeners) {
+        if (baseOnly && !includeBaseOnly) continue;
         try {
           listener(transition);
         } catch (error) {
