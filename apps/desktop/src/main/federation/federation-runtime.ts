@@ -9183,6 +9183,7 @@ export class DesktopFederationRuntime {
     }
     const previousPeers = subset(this.remotePeerDirectory);
     const previousRoutes = subset(this.remotePeerRoutes);
+    const previousSources = subset(this.remotePeerSources);
     const nextPeers = new Map<FederationInstanceId, FederationPeerSummary>();
     const nextRoutes = new Map<FederationInstanceId, FederationInstanceId>();
     const nextSources = new Map<FederationInstanceId, FederationInstanceId>();
@@ -9255,6 +9256,7 @@ export class DesktopFederationRuntime {
     let policyReadInvalidated = false;
     let directoryChanged = previousPeers.size !== nextPeers.size;
     let nativeGrantsChanged = directoryChanged;
+    let hostBuildCapabilitiesChanged = false;
 
     this.connectedDefaultLabels = undefined;
     for (const id of previousPeers.keys()) {
@@ -9305,7 +9307,14 @@ export class DesktopFederationRuntime {
         directoryChanged = true;
       }
       const directConnection = this.router?.getConnection(peerId);
-      const previouslySupportedHostBuild = this.peerSupportsHostBuild(peerId);
+      const previousLiveSelfCaps = previous && previousSources.get(peerId) === peerId
+        ? previous.capabilities
+        : undefined;
+      const previouslySupportedHostBuild = Boolean(
+        (previousLiveSelfCaps
+          ?? directConnection?.capabilities
+          ?? this.safeGetStoredPeer(peerId)?.capabilities)?.includes(HOST_BUILD_IDENTITY_CAPABILITY),
+      );
       this.remotePeerDirectory.set(peerId, peer);
       if (nextRoute) this.remotePeerRoutes.set(peerId, nextRoute);
       const nextSource = nextSources.get(peerId);
@@ -9320,6 +9329,7 @@ export class DesktopFederationRuntime {
       ) {
         this.directory.forget(peerId);
         directoryChanged = true;
+        hostBuildCapabilitiesChanged = true;
       }
 
       const direct = Boolean(directConnection);
@@ -9432,8 +9442,16 @@ export class DesktopFederationRuntime {
     }
     // Propagate updated directory views to other directly connected peers
     // using the winning source for split horizon, including withdrawals.
-    if ((directoryChanged || nativeGrantsChanged || changedIds?.size) && this.server && options.changedSourcePeerId) {
-      this.broadcastPeerDirectory(changedIds);
+    // Client-only PWF3 instances also re-broadcast their own row when the
+    // gateway newly advertises host_build_identity_v1.
+    if (
+      options.changedSourcePeerId
+      && (
+        ((directoryChanged || nativeGrantsChanged || changedIds?.size) && this.server)
+        || (hostBuildCapabilitiesChanged && this.application)
+      )
+    ) {
+      this.broadcastPeerDirectory(hostBuildCapabilitiesChanged ? undefined : changedIds);
     }
   }
 

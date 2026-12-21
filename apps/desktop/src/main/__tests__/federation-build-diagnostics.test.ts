@@ -1,5 +1,5 @@
 import { generateKeyPairSync, sign } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   FEDERATION_CAPABILITIES,
   FEDERATION_PROTOCOL_VERSION,
@@ -32,6 +32,7 @@ import { peerRow, readDelta } from "@pwragent/federation/pwf3-navigation/directo
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { directorySummary, nativeEntry } from "../federation/pwf3-directory";
+import { DesktopFederationRuntime } from "../federation/federation-runtime";
 import { Pwf3ObservabilityHub } from "../federation/pwf3-observability";
 import { Pwf3OtlpExporter } from "../federation/pwf3-otlp-exporter";
 
@@ -543,5 +544,148 @@ describe("federation build diagnostics", () => {
     expect(identityAttrs.get("peer")).toEqual({ stringValue: peerAlias });
     expect(identityAttrs.get("peer.build.commit")).toEqual({ stringValue: "cccc777788889999" });
     expect(identityAttrs.get("peer.build.detached_head")).toEqual({ boolValue: true });
+  });
+
+  it("handles PWF3 host_build_identity_v1 capability transitions once for gateway and client-only instances", () => {
+    type RuntimeInternals = {
+      localInstanceId?: string;
+      gatewayInstanceId?: string;
+      server?: object;
+      application?: object;
+      router?: {
+        getConnection: (id: string) => {
+          peerId: string;
+          wireVersion: 3;
+          capabilities: string[];
+        } | undefined;
+      };
+      directory: OwnerDirectory;
+      remotePeerDirectoriesBySource: Map<string, Map<string, FederationPeerSummary>>;
+      remotePeerDirectory: Map<string, FederationPeerSummary>;
+      remotePeerSources: Map<string, string>;
+      broadcastPeerDirectory: (keys?: Iterable<string>) => void;
+      peerSupportsHostBuild: (peerId: string) => boolean;
+      reconcileRemotePeerDirectory: (options: {
+        changedIds?: ReadonlySet<string>;
+        changedSourcePeerId?: string;
+        disconnectReason: string;
+        storedById?: ReadonlyMap<string, FederationPeerSummary>;
+      }) => void;
+    };
+
+    const makePeer = (
+      id: string,
+      capabilities: FederationPeerSummary["capabilities"],
+      commitSha: string,
+    ): FederationPeerSummary => ({
+      id,
+      label: id,
+      role: "dual",
+      status: "connected",
+      capabilities,
+      host: {
+        appVersion: "1.6.33",
+        build: { kind: "development", commitSha },
+      },
+    });
+
+    // 1. Gateway/dual peer: upgraded PWF3 peer (connection caps predate host_build_identity_v1)
+    //    forgets and re-broadcasts ONCE on upgrade, never on subsequent steady-state updates.
+    const gatewayRuntime = new DesktopFederationRuntime() as unknown as RuntimeInternals;
+    gatewayRuntime.localInstanceId = "local-gw";
+    gatewayRuntime.server = {};
+    gatewayRuntime.application = { refreshNative: () => {} };
+    const upgradedPeerId = "peer-upgraded";
+    const alreadyCapablePeerId = "peer-already-capable";
+    const conns = new Map([
+      [upgradedPeerId, { peerId: upgradedPeerId, wireVersion: 3 as const, capabilities: ["gateway_relay", "thread_navigation"] }],
+      [alreadyCapablePeerId, {
+        peerId: alreadyCapablePeerId,
+        wireVersion: 3 as const,
+        capabilities: ["gateway_relay", "thread_navigation", HOST_BUILD_IDENTITY_CAPABILITY],
+      }],
+    ]);
+    gatewayRuntime.router = { getConnection: (id) => conns.get(id) };
+    const forgetSpy = vi.spyOn(gatewayRuntime.directory, "forget");
+    const broadcastSpy = vi.spyOn(gatewayRuntime, "broadcastPeerDirectory").mockImplementation(() => {});
+
+    expect(gatewayRuntime.peerSupportsHostBuild(upgradedPeerId)).toBe(false);
+    expect(gatewayRuntime.peerSupportsHostBuild(alreadyCapablePeerId)).toBe(true);
+
+    // First PEER_DIR_DELTA from upgradedPeerId advertises host_build_identity_v1.
+    gatewayRuntime.remotePeerDirectoriesBySource.set(
+      upgradedPeerId,
+      new Map([[upgradedPeerId, makePeer(upgradedPeerId, ["gateway_relay", HOST_BUILD_IDENTITY_CAPABILITY], "aaaa111122223333")]]),
+    );
+    gatewayRuntime.reconcileRemotePeerDirectory({
+      changedIds: new Set([upgradedPeerId]),
+      changedSourcePeerId: upgradedPeerId,
+      disconnectReason: "gone",
+      storedById: new Map(),
+    });
+    expect(gatewayRuntime.peerSupportsHostBuild(upgradedPeerId)).toBe(true);
+    expect(forgetSpy).toHaveBeenCalledTimes(1);
+    expect(forgetSpy).toHaveBeenCalledWith(upgradedPeerId);
+    expect(broadcastSpy).toHaveBeenCalledTimes(1);
+    expect(broadcastSpy).toHaveBeenCalledWith(undefined);
+
+    // Subsequent steady-state PEER_DIR_DELTA for upgradedPeerId must NOT forget again.
+    gatewayRuntime.remotePeerDirectoriesBySource.set(
+      upgradedPeerId,
+      new Map([[upgradedPeerId, makePeer(upgradedPeerId, ["gateway_relay", HOST_BUILD_IDENTITY_CAPABILITY], "bbbb444455556666")]]),
+    );
+    gatewayRuntime.reconcileRemotePeerDirectory({
+      changedIds: new Set([upgradedPeerId]),
+      changedSourcePeerId: upgradedPeerId,
+      disconnectReason: "gone",
+      storedById: new Map(),
+    });
+    expect(forgetSpy).toHaveBeenCalledTimes(1);
+
+    // First PEER_DIR_DELTA from alreadyCapablePeerId must NOT trigger a redundant forget().
+    gatewayRuntime.remotePeerDirectoriesBySource.set(
+      alreadyCapablePeerId,
+      new Map([[alreadyCapablePeerId, makePeer(alreadyCapablePeerId, ["gateway_relay", HOST_BUILD_IDENTITY_CAPABILITY], "cccc777788889999")]]),
+    );
+    gatewayRuntime.reconcileRemotePeerDirectory({
+      changedIds: new Set([alreadyCapablePeerId]),
+      changedSourcePeerId: alreadyCapablePeerId,
+      disconnectReason: "gone",
+      storedById: new Map(),
+    });
+    expect(forgetSpy).toHaveBeenCalledTimes(1);
+
+    // 2. Client-only PWF3 instance (!this.server, with this.application):
+    //    must re-broadcast its own row with host.build when gateway upgrades.
+    const clientRuntime = new DesktopFederationRuntime() as unknown as RuntimeInternals;
+    clientRuntime.localInstanceId = "local-client";
+    clientRuntime.gatewayInstanceId = "gw-upgraded";
+    clientRuntime.server = undefined;
+    clientRuntime.application = { refreshNative: () => {} };
+    clientRuntime.router = {
+      getConnection: (id) =>
+        id === "gw-upgraded"
+          ? { peerId: "gw-upgraded", wireVersion: 3 as const, capabilities: ["thread_navigation"] }
+          : undefined,
+    };
+    const clientForgetSpy = vi.spyOn(clientRuntime.directory, "forget");
+    const clientBroadcastSpy = vi.spyOn(clientRuntime, "broadcastPeerDirectory").mockImplementation(() => {});
+
+    clientRuntime.remotePeerDirectoriesBySource.set(
+      "gw-upgraded",
+      new Map([["gw-upgraded", makePeer("gw-upgraded", ["thread_navigation", HOST_BUILD_IDENTITY_CAPABILITY], "dddd000011112222")]]),
+    );
+    clientRuntime.reconcileRemotePeerDirectory({
+      changedIds: new Set(["gw-upgraded"]),
+      changedSourcePeerId: "gw-upgraded",
+      disconnectReason: "gone",
+      storedById: new Map(),
+    });
+
+    expect(clientRuntime.peerSupportsHostBuild("gw-upgraded")).toBe(true);
+    expect(clientForgetSpy).toHaveBeenCalledTimes(1);
+    expect(clientForgetSpy).toHaveBeenCalledWith("gw-upgraded");
+    expect(clientBroadcastSpy).toHaveBeenCalledTimes(1);
+    expect(clientBroadcastSpy).toHaveBeenCalledWith(undefined);
   });
 });
