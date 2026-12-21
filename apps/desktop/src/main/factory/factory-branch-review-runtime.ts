@@ -1,5 +1,5 @@
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
-import type { DesktopFederationRuntime } from "../federation/federation-runtime";
+import type { FactoryOwnerPort } from "../federation/owner-access";
 import { getProcessRuntimeIdentity } from "../profile";
 import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
 import { createFactoryAdmissionStorage, createFactoryBranchReviewStorage } from "../storage/factory-admission-storage";
@@ -8,7 +8,7 @@ import { FactoryBranchReview } from "./factory-branch-review";
 import { matchesFactoryOrigin } from "./factory-repository";
 
 export function createOwnerFactoryBranchReview(
-  registry: DesktopBackendRegistry, federation: DesktopFederationRuntime, leaseHeld: () => boolean,
+  registry: DesktopBackendRegistry, federation: FactoryOwnerPort, leaseHeld: () => boolean,
 ): FactoryBranchReview {
   const admission = createFactoryAdmissionStorage();
   return new FactoryBranchReview({

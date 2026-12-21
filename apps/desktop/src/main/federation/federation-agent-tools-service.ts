@@ -78,7 +78,7 @@ import { getMainLogger } from "../log";
 import { getDesktopSettingsService } from "../settings/desktop-settings-singleton";
 import type { RemoteThreadTargetStore } from "../storage/remote-thread-target-store";
 import { FederatedSearchService } from "./federated-search-service";
-import type { FederationBackendOperations } from "./federation-backend-bridge";
+import type { ThreadToolBackend } from "./owner-access";
 import {
   collectFederationHostInfo,
   collectFederationLoadStatus,
@@ -87,9 +87,9 @@ import { defaultInstanceLabel } from "./federation-instance-label";
 import { CreatedThreadPublication } from "./turn-input-viewers";
 import { rememberBoundedMap } from "../bounded-map";
 import {
-  getDesktopFederationRuntime,
-  type DesktopFederationRuntime,
-} from "./federation-runtime";
+  getThreadToolsOwner,
+  type ThreadToolsOwner,
+} from "./owner-access";
 
 const DEFAULT_INSTANCE_PAGE_SIZE = 25;
 const MAX_TRACKED_LAUNCH_PUBLICATIONS = 512;
@@ -165,7 +165,7 @@ type AgentFilePreparation<T> = (
  */
 export function createFederationAgentToolsHandler(
   options: {
-    runtime?: () => DesktopFederationRuntime;
+    runtime?: () => ThreadToolsOwner;
     collectHostInfo?: () => Promise<FederationHostInfo>;
     collectLoadStatus?: () => Promise<FederationLoadStatus>;
     targetStore?: FederationAgentThreadStore;
@@ -223,7 +223,7 @@ export function createFederationAgentToolsHandler(
     operatorProjectDefaults?: true;
   } = {},
 ): PwrAgentFederationHandler {
-  const runtime = options.runtime ?? getDesktopFederationRuntime;
+  const runtime = options.runtime ?? getThreadToolsOwner;
   const collectHostInfo = options.collectHostInfo ?? collectFederationHostInfo;
   const collectLoadStatus =
     options.collectLoadStatus ?? collectFederationLoadStatus;
@@ -340,7 +340,7 @@ export function createFederationAgentToolsHandler(
 }
 
 async function listFederationInstances(
-  runtime: DesktopFederationRuntime,
+  runtime: ThreadToolsOwner,
   args: ListFederationInstancesToolArgs,
   cursors: Map<string, InstanceListCursorEntry>,
   collectHostInfo: () => Promise<FederationHostInfo>,
@@ -419,7 +419,7 @@ async function listFederationInstances(
  * fail the listing.
  */
 async function attachInstanceLoads(params: {
-  runtime: DesktopFederationRuntime;
+  runtime: ThreadToolsOwner;
   instances: FederationInstanceDescriptor[];
   collectLoadStatus: () => Promise<FederationLoadStatus>;
 }): Promise<FederationInstanceDescriptor[]> {
@@ -433,7 +433,7 @@ async function attachInstanceLoads(params: {
 
 async function queryInstanceLoad(
   params: {
-    runtime: DesktopFederationRuntime;
+    runtime: ThreadToolsOwner;
     collectLoadStatus: () => Promise<FederationLoadStatus>;
   },
   instance: FederationInstanceDescriptor,
@@ -527,7 +527,7 @@ function matchesInstanceQuery(
 }
 
 async function listInstanceProjects(
-  runtime: DesktopFederationRuntime,
+  runtime: ThreadToolsOwner,
   args: ListInstanceProjectsToolArgs,
   collectHostInfo: () => Promise<FederationHostInfo>,
 ): Promise<PwrAgentFederationResponse> {
@@ -600,7 +600,7 @@ function discoveryModelOption(summary: BackendSummary, model: BackendModelOption
  * goes looking for a tool that does not exist. A failure only drops the list.
  */
 async function listInstanceBackends(
-  backend: FederationBackendOperations,
+  backend: ThreadToolBackend,
 ): Promise<Pick<ListInstanceProjectsResult, "backends" | "backendsError">> {
   try {
     const response = await backend.listBackends({});
@@ -636,7 +636,7 @@ const DEFAULT_ATTENTION_PAGE_SIZE = 25;
  * that fails or lacks the navigation protocol is reported, not fatal.
  */
 async function listAttentionThreads(
-  runtime: DesktopFederationRuntime,
+  runtime: ThreadToolsOwner,
   args: ListAttentionThreadsToolArgs,
   collectHostInfo: () => Promise<FederationHostInfo>,
 ): Promise<PwrAgentFederationResponse> {
@@ -710,7 +710,7 @@ async function listAttentionThreads(
 }
 
 async function createInstanceThread(
-  runtime: DesktopFederationRuntime,
+  runtime: ThreadToolsOwner,
   args: CreateInstanceThreadToolArgs & { cyberAccessProgram?: CyberAccessProgram },
   context: PwrAgentFederationContext,
   collectHostInfo: () => Promise<FederationHostInfo>,
@@ -1176,7 +1176,7 @@ async function readCallerProjectEnvironmentId(params: {
 }
 
 async function searchFederationThreads(
-  runtime: DesktopFederationRuntime,
+  runtime: ThreadToolsOwner,
   args: SearchFederationThreadsToolArgs,
   collectHostInfo: () => Promise<FederationHostInfo>,
 ): Promise<PwrAgentFederationResponse> {
@@ -1326,7 +1326,7 @@ type ResolveInstanceOutcome =
   | { ok: false; response: PwrAgentFederationResponse };
 
 async function resolveInstance(
-  runtime: DesktopFederationRuntime,
+  runtime: ThreadToolsOwner,
   instanceId: FederationInstanceId,
   collectHostInfo: () => Promise<FederationHostInfo>,
 ): Promise<ResolveInstanceOutcome> {
@@ -1373,7 +1373,7 @@ async function resolveInstance(
 }
 
 async function readExactInstanceProject(
-  runtime: DesktopFederationRuntime,
+  runtime: ThreadToolsOwner,
   instance: ResolvedInstance,
   key: string,
 ): Promise<NavigationDirectoryRow | undefined> {
@@ -1394,7 +1394,7 @@ async function readExactInstanceProject(
   }
 }
 
-async function readInstanceNavigation(runtime: DesktopFederationRuntime, instance: ResolvedInstance,
+async function readInstanceNavigation(runtime: ThreadToolsOwner, instance: ResolvedInstance,
   request: NavigationQueryRequest): Promise<NavigationQueryPage> {
   if (instance.target) return runtime.remoteNavigationQueryPage(instance.target, request);
   const backend = runtime.localBackend();
@@ -1405,9 +1405,9 @@ async function readInstanceNavigation(runtime: DesktopFederationRuntime, instanc
 }
 
 function backendFor(
-  runtime: DesktopFederationRuntime,
+  runtime: ThreadToolsOwner,
   instance: ResolvedInstance,
-): FederationBackendOperations {
+): ThreadToolBackend {
   return instance.isLocal || !instance.target
     ? runtime.localBackend()
     : runtime.remoteBackend(instance.target);
@@ -1606,7 +1606,7 @@ async function rememberTarget(
 }
 
 async function mountRemoteChildAtGroupingRoot(
-  runtime: DesktopFederationRuntime,
+  runtime: ThreadToolsOwner,
   targetStore: FederationAgentThreadStore | undefined,
   onRemoteChildMounted: ((params: {
     instanceId: string;

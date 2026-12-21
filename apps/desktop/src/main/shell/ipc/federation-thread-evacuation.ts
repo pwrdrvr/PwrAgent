@@ -12,7 +12,7 @@ import {
   FEDERATION_EVACUATION_UPDATED_EVENT_CHANNEL,
 } from "../../../shared/ipc";
 import { getDesktopBackendRegistry } from "../../app-server/backend-registry";
-import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
+import { getHandoffOwner } from "../../federation/owner-access";
 import { ThreadEvacuationService } from "../../federation/thread-evacuation-service";
 import { isFederationWindowWebContents } from "../federation-window-registry";
 import { broadcastLocalMainWindowEvent } from "../window-channels";
@@ -51,8 +51,8 @@ function publish(snapshot: ThreadEvacuationSnapshot): void {
 export function registerThreadEvacuationIpc(): void {
   disposeThreadEvacuationIpc();
   const active = new ThreadEvacuationService({
-    summarize: async (params) => await getDesktopFederationRuntime().summarizeForHandoff(params),
-    send: async (request, options) => await getDesktopFederationRuntime().handoffInstanceThread(request, undefined, options),
+    summarize: async (params) => await getHandoffOwner().summarizeForHandoff(params),
+    send: async (request, options) => await getHandoffOwner().handoffInstanceThread(request, undefined, options),
     hold: (params) => getDesktopBackendRegistry().holdThreadForMove(params),
     onUpdate: publish,
     progressThrottleMs: UPDATE_INTERVAL_MS,

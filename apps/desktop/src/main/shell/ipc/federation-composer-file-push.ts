@@ -12,7 +12,7 @@ import {
   FEDERATION_COMPOSER_FILE_PUSH_PROGRESS_CHANNEL,
   FEDERATION_PUSH_COMPOSER_FILE_CHANNEL,
 } from "../../../shared/ipc";
-import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
+import { getFilesOwner } from "../../federation/owner-access";
 import type { PushFederationFileOptions } from "../../federation/federation-file-push";
 
 /** One progress event per chunk would be ~4 per MiB; a frame or two is plenty. */
@@ -114,7 +114,7 @@ export function registerComposerFilePushIpc(): void {
   disposeComposerFilePushIpc();
   const active = createComposerFilePushController({
     push: async (request, pushOptions) =>
-      await getDesktopFederationRuntime().pushFile(
+      await getFilesOwner().pushFile(
         request.target,
         request.sourcePath,
         undefined,

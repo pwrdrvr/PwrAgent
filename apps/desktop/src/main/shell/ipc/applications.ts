@@ -56,7 +56,7 @@ import {
   readMarkdownFileViewerSnapshot,
   showMarkdownFileViewerWindow,
 } from "../markdown-files-window";
-import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
+import { getFilesOwner } from "../../federation/owner-access";
 import { getDesktopBackendRegistry } from "../../app-server/backend-registry";
 import { resolveFilePullThread } from "../../federation/federation-file-pull";
 import {
@@ -174,7 +174,7 @@ async function readMarkdownFile(
   if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
     try {
       // A peer's say-so never makes its page the viewer's own work.
-      const { threadWorkspace: _threadWorkspace, ...response } = await getDesktopFederationRuntime()
+      const { threadWorkspace: _threadWorkspace, ...response } = await getFilesOwner()
         .pullMarkdownFile(request.federationTarget, request);
       return response;
     } catch (error) {
@@ -299,7 +299,7 @@ async function openApplication(
 ): Promise<OpenDesktopApplicationResponse> {
   if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
     const { federationTarget: _federationTarget, ...remoteRequest } = request;
-    return await getDesktopFederationRuntime()
+    return await getFilesOwner()
       .remoteBackend(request.federationTarget)
       .openApplication(remoteRequest);
   }
@@ -311,7 +311,7 @@ async function readApplications(
 ): Promise<ReadDesktopApplicationsResponse> {
   if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
     return {
-      applications: await getDesktopFederationRuntime()
+      applications: await getFilesOwner()
         .remoteBackend(request.federationTarget)
         .readApplications(),
     };
@@ -343,7 +343,7 @@ export function registerApplicationIpcHandlers(): void {
     async (_event, request: ResolveTranscriptFilesRequest): Promise<ResolveTranscriptFilesResponse> => {
       try {
         if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
-          return await getDesktopFederationRuntime().resolveTranscriptFiles(request.federationTarget, request);
+          return await getFilesOwner().resolveTranscriptFiles(request.federationTarget, request);
         }
         const thread = request.thread
           ? await resolveFilePullThread(getDesktopBackendRegistry(), request.thread.backend, request.thread.threadId)
@@ -361,7 +361,7 @@ export function registerApplicationIpcHandlers(): void {
   ipcMain.removeHandler(APPLICATION_WORKSPACE_EXISTS_CHANNEL);
   ipcMain.handle(
     APPLICATION_WORKSPACE_EXISTS_CHANNEL,
-    async (_event, request: PeerApplicationWorkspaceRequest) => await getDesktopFederationRuntime()
+    async (_event, request: PeerApplicationWorkspaceRequest) => await getFilesOwner()
       .remoteBackend(request.federationTarget)
       .applicationWorkspaceExists(request.targetPath),
   );

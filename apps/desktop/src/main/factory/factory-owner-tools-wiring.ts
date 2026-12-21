@@ -11,7 +11,7 @@ import { isAtlassianMcpConnection } from "@pwragent/shared/atlassian-mcp";
 import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import type { getDesktopAppServerService } from "../app-server/desktop-app-server-service";
-import type { DesktopFederationRuntime } from "../federation/federation-runtime";
+import type { FactoryOwnerPort } from "../federation/owner-access";
 import { getMainLogger } from "../log";
 import type { OpenAIDecisionsService } from "../openai-decisions/openai-decisions-service";
 import { readDecisionProvidersReadiness } from "../openai-decisions/decision-provider-targets";
@@ -56,7 +56,7 @@ export interface WireOwnerFactoryToolsOptions {
   registry: DesktopBackendRegistry;
   service: ReturnType<typeof getDesktopAppServerService>;
   settings: DesktopSettingsService;
-  federationRuntime: DesktopFederationRuntime;
+  federationRuntime: FactoryOwnerPort;
   decisionHandler: Pick<OpenAIDecisionsService, "invokeFactoryAssessment">;
   factoryAutopilot?: FactoryAutopilotRuntime;
   readPublicationAuthority?: ConditionalMergeCoordinatorPorts["readPublicationAuthority"];

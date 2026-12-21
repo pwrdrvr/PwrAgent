@@ -19,7 +19,7 @@ import {
 import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
 import { getDesktopAutomationService } from "../automations/desktop-automation-service";
 import { runQuietRestart } from "./quiet-restart";
-import { getDesktopFederationRuntime } from "../federation/federation-runtime";
+import { getShutdownOwner } from "../federation/owner-access";
 import { getIntegratedTerminalQuitSnapshot } from "./ipc/integrated-terminal";
 import { isThreadEvacuationRunning } from "./ipc/federation-thread-evacuation";
 import { getMainLogger } from "../log";
@@ -860,7 +860,7 @@ async function resolveCurrentQuitBlockerTitles(
     cachedLocalThreadName: (params) =>
       getDesktopBackendRegistry().getThreadInfo(params),
     cachedRemoteThreadName: (params) =>
-      getDesktopFederationRuntime()
+      getShutdownOwner()
         .remoteThreadSummaries()
         .cachedThreadNameFromPeer(params),
     listRemoteThreadPins: async () =>
@@ -879,14 +879,14 @@ export async function readQuitBlockerQueueSnapshot(): Promise<
 }
 
 export const appQuitManager = createQuitManager({
-  getFederationPeerCount: () => getDesktopFederationRuntime().connectedShutdownPeerCount(),
+  getFederationPeerCount: () => getShutdownOwner().connectedShutdownPeerCount(),
   announceShutdown: (deadlineAt) => {
-    const shutdown = getDesktopFederationRuntime().shutdown;
+    const shutdown = getShutdownOwner().shutdown;
     if (deadlineAt === null) shutdown.pause();
     else shutdown.begin(deadlineAt);
   },
-  cancelShutdown: () => getDesktopFederationRuntime().shutdown.cancel(),
-  commitShutdown: () => getDesktopFederationRuntime().shutdown.exiting(),
+  cancelShutdown: () => getShutdownOwner().shutdown.cancel(),
+  commitShutdown: () => getShutdownOwner().shutdown.exiting(),
   focusPendingConfirmation: () => focusActiveQuitConfirmationDialog(),
   getConfirmationEnabled: () =>
     getDesktopSettingsService().resolveConfirmQuitWithInProgressThreads(),
@@ -902,7 +902,7 @@ export const appQuitManager = createQuitManager({
     });
   },
   resumeAfterCancelledQuietRestart: () => getDesktopBackendRegistry().cancelQuietRestart(true),
-  moveWorkOpener: () => getDesktopFederationRuntime().connectedPeerTargets()
+  moveWorkOpener: () => getShutdownOwner().connectedPeerTargets()
     .some((peer) => peer.capabilities.includes("thread_handoff_continuation_v1"))
     ? () => {
         requestOpenEvacuation({ quitWhenDone: true });

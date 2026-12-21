@@ -1,6 +1,5 @@
 import { TranscriptWindow } from "./pwf3-transcript-window";
 import { OwnerTranscripts } from "@pwragent/owner-core/owner-transcripts";
-import { FederationCoordinator } from "./federation-coordinator";
 import { Pwf3Engine } from "./pwf3-thread-engine";
 import { createHash, type Hash } from "node:crypto";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
@@ -505,7 +504,7 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     if (viewer !== undefined) publishThread(viewer, t, event);
     else notify(threadKey("thread", t));
   }
-  const unsubscribe = transcripts && FederationCoordinator.subscribeTranscript(transcripts,
+  const unsubscribe = transcripts && transcripts.subscribe(
     Pwf3Engine.transcript((backend, threadId) => interests.has(threadKey("thread", { backend, threadId })),
       event => agent(event)));
   queueEvents?.on("operatorRequestsChanged", queueChanged);

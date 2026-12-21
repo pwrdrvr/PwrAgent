@@ -51,8 +51,8 @@ import {
 } from "@pwragent/shared/messaging-id-validation";
 import { getDesktopMessagingRuntime } from "../../messaging/messaging-runtime";
 import {
-  getDesktopFederationRuntime,
-} from "../../federation/federation-runtime";
+  getMessagingOwner,
+} from "../../federation/owner-access";
 import {
   isFederationPeerUnavailableError,
 } from "../../federation/federation-peer-unavailable-error";
@@ -555,7 +555,7 @@ export function registerMessagingStatusIpcHandlers(): void {
     }
     const operation = (async () => {
       try {
-        const statuses = await getDesktopFederationRuntime()
+        const statuses = await getMessagingOwner()
           .remoteBackend(target)
           .readMessagingPlatformStatuses();
         cachedRemotePlatformStatuses.set(cacheKey, statuses);

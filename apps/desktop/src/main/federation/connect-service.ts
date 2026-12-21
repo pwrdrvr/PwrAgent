@@ -30,7 +30,7 @@ import { PhonePairing } from "./connect-pairing";
 import { connectCompatibilityDetail, connectGatewayReadiness, connectReadinessDetail } from "./connect-readiness";
 import type { ForgeObservation } from "../pr-status/forge-read-service";
 import { ConnectReads } from "./connect-reads";
-import { getDesktopFederationRuntime } from "./federation-runtime";
+import { getConnectOwner } from "./owner-access";
 import { Pwf3IdentityKeyStore } from "./pwf3-identity-key-store";
 
 type Status = NonNullable<CloudflareSetupStatus["connect"]>;
@@ -77,7 +77,7 @@ async function protectedGateway(record: ConnectRegistration | undefined, signal:
     || record.gateway.audience !== audience || record.gateway.team !== team)) {
     throw unready({ kind: "access-changed" });
   }
-  const current = () => getDesktopFederationRuntime().connectGateway(listenPort);
+  const current = () => getConnectOwner().connectGateway(listenPort);
   const gateway = current();
   if (!gateway) throw new GatewayPending({ kind: "gateway-unavailable" });
   // Join the running listener's lease. A timer waiting for a listener must
@@ -206,7 +206,7 @@ class ManagedConnect {
     const { action } = request;
     if (action === "connect-dismiss") {
       this.pairing.cancel();
-      getDesktopFederationRuntime().connectBridge?.refresh();
+      getConnectOwner().connectBridge?.refresh();
       return;
     }
     if (action === "connect-pair" || action === "connect-approve" || action === "connect-revoke"
@@ -221,7 +221,7 @@ class ManagedConnect {
         }
         this.routedInvite = routed;
         this.pairing.begin();
-        getDesktopFederationRuntime().connectBridge?.refresh();
+        getConnectOwner().connectBridge?.refresh();
         return;
       }
       if (action === "connect-share" || action === "connect-forward") {
@@ -234,7 +234,7 @@ class ManagedConnect {
         await saveConnectRegistration(updated);
         this.setRegistration(updated);
         if (!updated.share && this.routedInvite) this.pairing.cancel();
-        getDesktopFederationRuntime().connectBridge.refresh();
+        getConnectOwner().connectBridge.refresh();
         return;
       }
       if (!("key" in request)) throw new Error("Device key required.");
@@ -250,7 +250,7 @@ class ManagedConnect {
       await saveConnectRegistration(updated);
       this.setRegistration(updated);
       this.refresh?.();
-      getDesktopFederationRuntime().connectBridge?.refresh();
+      getConnectOwner().connectBridge?.refresh();
       return;
     }
     if (action === "connect-status") return;
@@ -358,7 +358,7 @@ class ManagedConnect {
 
   private start(record: ConnectRegistration, signal: AbortSignal) {
     const registry = getDesktopBackendRegistry();
-    const runtime = getDesktopFederationRuntime();
+    const runtime = getConnectOwner();
     let name = ownerName();
     const reads = new ConnectReads({
       ownerName,
@@ -394,9 +394,9 @@ class ManagedConnect {
       index: abort => loadLocalNavigationQueryIndex({ callerReason: "connect", reuseSettledLive: true, signal: abort }),
       read: request => registry.readThread(request),
       replies: {
-        ownerId: () => getDesktopFederationRuntime().localFederationInstanceId(),
-        get: (scope, lookup) => getDesktopFederationRuntime().getDurableTurnRequest(scope, lookup),
-        submit: (scope, request, digest) => getDesktopFederationRuntime().submitDurableTurnRequest(scope, request, undefined, digest),
+        ownerId: () => getConnectOwner().localFederationInstanceId(),
+        get: (scope, lookup) => getConnectOwner().getDurableTurnRequest(scope, lookup),
+        submit: (scope, request, digest) => getConnectOwner().submitDurableTurnRequest(scope, request, undefined, digest),
       },
       backends: async () => {
         const { backends } = await registry.listBackends();
@@ -706,7 +706,7 @@ class ManagedConnect {
 }
 
 function ownerName() {
-  const name = getDesktopFederationRuntime().localFederationDisplayName().trim();
+  const name = getConnectOwner().localFederationDisplayName().trim();
   return name && name.length <= 64 && !/[\p{Cc}\p{Cf}\uD800-\uDFFF]/u.test(name) ? name : "Computer";
 }
 

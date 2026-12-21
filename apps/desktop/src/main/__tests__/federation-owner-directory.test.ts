@@ -81,8 +81,9 @@ function directory(count: number, size = count) {
       if (change === "support") rows[0] = { ...rows[0], resourceCheckoutProtocol: 2 };
       runtime.broadcastPeerDirectory();
     }
+    vi.advanceTimersByTime(99);
     const early = pages + frames.length;
-    vi.advanceTimersByTime(100);
+    vi.advanceTimersByTime(1);
     return { count, size, burst, change, visits, early, pages, frames: frames.length, encodes: new Set(frames).size,
       bytes, applies: applied.length, backlog: vi.getTimerCount() };
   }

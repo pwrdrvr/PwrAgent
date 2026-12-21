@@ -92,6 +92,9 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     const desktop = {
       turnViewers, preview,
       backend: {
+        readFactoryPeerLocalItems: async () => ({ items: [{ projectKey: "pr", key: "thread:codex:t", lastActivityAt: 5,
+          plan: [{ step: { id: "review" }, status: "current" }] }] }),
+        readFactoryPeerPolicies: async () => ({ policies: [{ ownerProjectKey: "pr", effectiveMode: "observe" }] }),
         setThreadReaction: vi.fn(async () => ({ ...thread, reactions: ["👍"] })),
         setThreadPin: vi.fn(async () => ({ ...thread, pinnedRank: "rank" })),
         listMcpConnections: async () => ({ connections: [] }),
@@ -112,11 +115,6 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
       reviews: { listReviews: () => ({ reviews: [{ ...thread, id: "r", updatedAt: 1, status: "open" }] }) },
       research: { listMathosSwarms: async () => ({ ok: true, swarms: [{ session: "s", swarm: "alpha" }] }) },
       factoryProjects: async () => ({ projects: [{ ownerProjectKey: "pr", label: "Example", repositoryKey: "github.com/a/b" }] }),
-      factoryPeer: () => ({
-        readPeerLocalItems: async () => ({ items: [{ projectKey: "pr", key: "thread:codex:t", lastActivityAt: 5,
-          plan: [{ step: { id: "review" }, status: "current" }] }] }),
-        readPeerPolicies: async () => ({ policies: [{ ownerProjectKey: "pr", effectiveMode: "observe" }] }),
-      }),
       messagingPlatforms: async () => [{ platform: "slack", health: "connected", changedAt: 12 }],
       recents: { listModelSettingsRecents: () => [{ backend: "codex", model: "model" }] },
       projects: {

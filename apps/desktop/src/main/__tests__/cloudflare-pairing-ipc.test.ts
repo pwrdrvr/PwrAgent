@@ -37,7 +37,7 @@ vi.mock("../federation/federation-runtime", () => ({
     health: ipc.health,
     importInvite: ipc.importInvite,
     clientEnrollment: ipc.enrollment,
-    cloudflareGatewayStatus: async () => ({ state: "connected" }),
+    cloudflareGateway: { status: async () => ({ state: "connected" }) },
   }),
 }));
 vi.mock("../shell/ipc/federation-pairing", () => ({ startConnectComputerPairing: ipc.mint }));

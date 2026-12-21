@@ -20,7 +20,7 @@ import { localOperatorQuestionOperations } from "../../operator-requests/operato
 import type { OwnerQueueEvents } from "../../owner-queue-services";
 import { FederatedOperatorRequestService } from "../../federation/federation-operator-requests";
 import { getDesktopOverlayStore } from "../../storage/desktop-overlay-store";
-import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
+import { getNotificationsOwner } from "../../federation/owner-access";
 import { federationTargetForChannelSubscriber, subscribersForChannel } from "../window-channels";
 
 const operatorRequestLog = getMainLogger("pwragent:operator-requests");
@@ -61,7 +61,7 @@ export function registerOperatorRequestIpcHandlers({ operatorRequests, events }:
   unsubscribeLocal?.();
   events.on("operatorRequestsChanged", broadcastOperatorRequestsChanged);
   unsubscribeLocal = () => { events.off("operatorRequestsChanged", broadcastOperatorRequestsChanged); };
-  const runtime = getDesktopFederationRuntime();
+  const runtime = getNotificationsOwner();
   const queue = new FederatedOperatorRequestService({
     localList: () => operatorRequests.list(),
     localMarkSeen: (keys) => operatorRequests.markSeen(keys),

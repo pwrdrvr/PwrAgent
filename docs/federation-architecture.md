@@ -1,5 +1,7 @@
 # PwrAgent Instance Federation
 
+For desktop and headless owner wiring, see the [Phase 2 capability map and verification results](federation-owner-capabilities.md).
+
 PwrAgent instance federation lets one profile act as a gateway for other
 PwrAgent instances. The first implementation is shaped around a local gateway
 listener exposed through a stable Cloudflare Tunnel endpoint, with client

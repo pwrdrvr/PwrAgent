@@ -110,7 +110,7 @@ import {
 import { DesktopMessagingBackendBridge } from "./desktop-backend-bridge";
 import { resolveActiveProfilePath, resolvePwragentRoot } from "../profile";
 import { MessagingOriginalAttachmentStore, type OriginalAttachmentConsumer } from "./core/messaging-original-attachment-store";
-import { getDesktopFederationRuntime } from "../federation/federation-runtime";
+import { getMessagingOwner } from "../federation/owner-access";
 import { getDesktopMessagingActivityLog } from "./desktop-messaging-activity-log";
 import {
   activeInboundPreviewConversationIds,
@@ -649,25 +649,25 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
       if (operation?.kind === "discover") {
         const context = { ...operation.context, requestingInstanceId: callerInstanceId, containedPeer: contained };
         if (contained || !context.causalMessagingSource
-          || context.causalMessagingSource.instanceId !== getDesktopFederationRuntime().messagingSourceInstanceId()
+          || context.causalMessagingSource.instanceId !== getMessagingOwner().localFederationInstanceId()
           || !Array.isArray(operation.tools) || operation.tools.length > 512) return { allowed: false };
         const tools = operation.tools.filter(entry => typeof entry?.tool === "string" && entry.tool.length <= 96
           && typeof entry.category === "string" && entry.category.length <= 64
-          && (entry.tool !== "send_messaging_file" || getDesktopFederationRuntime().receiverPermissions().filePush));
+          && (entry.tool !== "send_messaging_file" || getMessagingOwner().receiverPermissions().filePush));
         return { allowed: false, visibleTools: await this.discoverTools(context, tools) };
       }
       if (operation?.kind === "authorize") {
         const context = { ...operation.context, requestingInstanceId: callerInstanceId, containedPeer: contained };
-        if (!context.causalMessagingSource || context.causalMessagingSource.instanceId !== getDesktopFederationRuntime().messagingSourceInstanceId()
+        if (!context.causalMessagingSource || context.causalMessagingSource.instanceId !== getMessagingOwner().localFederationInstanceId()
           || operation.check.threadId !== context.threadId || operation.check.backend !== context.backend
-          || (operation.check.tool === "send_messaging_file" && !getDesktopFederationRuntime().receiverPermissions().filePush)) {
+          || (operation.check.tool === "send_messaging_file" && !getMessagingOwner().receiverPermissions().filePush)) {
           return { allowed: false, permission: "federation.remote_control" };
         }
         return await this.authorizeRetainedTool(context, operation.check);
       }
       if (operation?.kind !== "request" || !operation.request?.context?.causalMessagingSource
         || !["get_current_location", "get_current_messaging_surface", "send_private_response", "rename_current_messaging_conversation", "attach_thread_here", "list_messaging_surfaces", "attach_thread_to_surface", "send_messaging_file", "list_messaging_attachments", "export_messaging_attachment", "inspect_messaging_pdfs", "search_messaging_pdf_text", "render_messaging_pdf_pages"].includes(operation.request.operation)
-        || operation.request.context.causalMessagingSource.instanceId !== getDesktopFederationRuntime().messagingSourceInstanceId()) {
+        || operation.request.context.causalMessagingSource.instanceId !== getMessagingOwner().localFederationInstanceId()) {
         return { ok: false, error: { code: "forbidden", message: "The destination must be resolved by its original messaging owner." } };
       }
       const request = { ...operation.request, context: { ...operation.request.context, requestingInstanceId: callerInstanceId, containedPeer: contained } };
@@ -680,7 +680,7 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
         if (invalid) return { ok: false, error: { code: invalid.code, message: invalid.message } };
         if (!operation.file) return { ok: false, error: { code: "forbidden", message: "A received file receipt is required; remote filesystem paths cannot be read on the messaging owner." } };
         let bytes: Uint8Array;
-        try { bytes = await getDesktopFederationRuntime().consumeMessagingFile(callerInstanceId, operation.file); }
+        try { bytes = await getMessagingOwner().consumeMessagingFile(callerInstanceId, operation.file); }
         catch { return { ok: false, error: { code: "forbidden", message: "No valid file receipt belongs to this source, or incoming files are disabled." } }; }
         return await this.handlePwrAgentMessagingRequest({ ...request, args: { ...request.args, path: "" } }, bytes);
       }
@@ -726,13 +726,13 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
   ): Promise<PwrAgentMessagingResponse> {
     const sourceOwner = request.context.causalMessagingSource?.instanceId;
     if ((request.operation === "list_messaging_attachments" || request.operation === "export_messaging_attachment")
-      && sourceOwner && sourceOwner !== getDesktopFederationRuntime().messagingSourceInstanceId()) {
-      return await getDesktopFederationRuntime().requestMessagingAttachments(sourceOwner, request);
+      && sourceOwner && sourceOwner !== getMessagingOwner().localFederationInstanceId()) {
+      return await getMessagingOwner().requestMessagingAttachments(sourceOwner, request);
     }
     if (["list_messaging_surfaces", "attach_thread_to_surface"].includes(request.operation)
-      && sourceOwner && sourceOwner !== getDesktopFederationRuntime().messagingSourceInstanceId()) {
+      && sourceOwner && sourceOwner !== getMessagingOwner().localFederationInstanceId()) {
       try {
-        const result = await getDesktopFederationRuntime().requestMessagingDestination(sourceOwner, { kind: "request", request });
+        const result = await getMessagingOwner().requestMessagingDestination(sourceOwner, { kind: "request", request });
         return "ok" in result ? result : { ok: false, error: { code: "internal_error", message: "Unexpected messaging owner response." } };
       } catch {
         return { ok: false, error: { code: "peer_unavailable", message: "The original messaging owner is unavailable or requires a retained-destination upgrade." } };
@@ -762,9 +762,9 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
   async discoverTools(context: PwrAgentMessagingContext, tools: DiscoveryTool[]): Promise<string[]> {
     if (!tools.length || tools.length > 512 || context.causalMessagingAmbiguous) return [];
     const source = context.causalMessagingSource;
-    if (source?.instanceId && source.instanceId !== getDesktopFederationRuntime().messagingSourceInstanceId()) {
+    if (source?.instanceId && source.instanceId !== getMessagingOwner().localFederationInstanceId()) {
       try {
-        const reply = await getDesktopFederationRuntime().requestMessagingDestination(source.instanceId, {
+        const reply = await getMessagingOwner().requestMessagingDestination(source.instanceId, {
           kind: "discover", context, tools,
         });
         if ("allowed" in reply && !reply.allowed && Array.isArray(reply.visibleTools)
@@ -775,7 +775,7 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
       return [];
     }
     const localSettings = source?.instanceId && !context.requestingInstanceId
-      && source.instanceId === getDesktopFederationRuntime().knownLocalInstanceId();
+      && source.instanceId === getMessagingOwner().knownLocalInstanceId();
     const candidates = tools.filter(t => localSettings
       || permissionForDynamicTool(t.category, t.tool) !== "tools.messaging_profile_settings");
     for (const controller of source ? this.controllersForTurn(context) : this.allControllers()) {
@@ -793,12 +793,12 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
     const sourceOwner = context.causalMessagingSource?.instanceId;
     if (permissionForDynamicTool(check.category, check.tool) === "tools.messaging_profile_settings"
       && (context.requestingInstanceId || !sourceOwner
-        || sourceOwner !== getDesktopFederationRuntime().knownLocalInstanceId())) {
+        || sourceOwner !== getMessagingOwner().knownLocalInstanceId())) {
       return { allowed: false, permission: "tools.messaging_profile_settings" };
     }
-    if (sourceOwner && sourceOwner !== getDesktopFederationRuntime().messagingSourceInstanceId()) {
+    if (sourceOwner && sourceOwner !== getMessagingOwner().localFederationInstanceId()) {
       try {
-        const result = await getDesktopFederationRuntime().requestMessagingDestination(sourceOwner, { kind: "authorize", context, check });
+        const result = await getMessagingOwner().requestMessagingDestination(sourceOwner, { kind: "authorize", context, check });
         if (check.category === "federation_placement" && "allowed" in result
           && result.allowed && result.federationPlacementAuthorized !== true) {
           return { allowed: false, permission: "placement authorization from the original messaging owner" };
@@ -2065,7 +2065,7 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
         && this.runningAdapters.get(adapter.channel)?.adapter === adapter ? this.appUpdateControls : undefined,
       resolveAutoCompactionRules: () => getDesktopSettingsService().resolveAutoCompactionRules(),
       requestStore: connection?.storage.requests ?? createMessagingRequestStorage(),
-      sourceInstanceId: getDesktopFederationRuntime().messagingSourceInstanceId(),
+      sourceInstanceId: getMessagingOwner().localFederationInstanceId(),
       attachmentPolicy: config.attachmentPolicy,
       authorizedActorIds,
       rbacPolicy: connection ? {
@@ -4118,7 +4118,7 @@ export function initializeDesktopMessagingRuntime(
       adapterFactory: createConfiguredAdapters,
       backendBridge: new DesktopMessagingBackendBridge(
         undefined,
-        getDesktopFederationRuntime(),
+        getMessagingOwner(),
       ),
       config: config ?? (() => loadDesktopMessagingConfig()),
       readDevelopmentWorkingUpdatesDefault,

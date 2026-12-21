@@ -22,7 +22,7 @@ import {
 import { getDesktopAutomationService } from "../../automations/desktop-automation-service";
 import { factoryWorkerGrants } from "../../factory/factory-worker-grants";
 import { defaultInstanceLabel } from "../../federation/federation-instance-label";
-import { getExistingDesktopFederationRuntime } from "../../federation/federation-runtime";
+import { existingFactoryOwner } from "../../federation/owner-access";
 import { resolvePwragentRoot } from "../../profile";
 import { PromptTemplateService } from "../../saved-prompts/prompt-template-service";
 import { getDesktopConfigStore } from "../../settings/desktop-settings-singleton";
@@ -113,7 +113,7 @@ async function directory(event: IpcMainInvokeEvent, input?: PersonaMutation): Pr
     originTitleFor: (ref) => registry.getCachedNavigationThread(ref)?.title,
   });
   return {
-    instanceId: getExistingDesktopFederationRuntime()?.factoryLocalIdentity()?.instanceId ?? "",
+    instanceId: existingFactoryOwner()?.factoryLocalIdentity()?.instanceId ?? "",
     machine: getDesktopConfigStore().read("federation").instanceLabel?.trim() || defaultInstanceLabel(),
     projectLabels: Object.fromEntries(localProjects.map(project => [project.key, project.label])),
     projects: keys, roles: snapshot.roles, queueDepth: snapshot.queueDepth, backends: catalog.backends,

@@ -32,7 +32,7 @@ import { compareCloudflaredVersions, createCloudflaredReleaseCheck } from "../..
 import { getCloudflareAccessSignIn } from "../../federation/cloudflare-access-sign-in";
 import { authorizeCloudflareAccount, setupClientId } from "../../federation/cloudflare-account-oauth";
 import { CloudflareSignInCancelledError } from "../../federation/cloudflare-access-oauth";
-import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
+import { getGatewayOwner } from "../../federation/owner-access";
 import { getDesktopSettingsService } from "../../settings/desktop-settings-singleton";
 import { getRuntimeLeaseManager } from "../../runtime-lease-manager";
 import { getMainLogger } from "../../log";
@@ -43,32 +43,32 @@ const setup = new CloudflareSetupService({
   load: loadCloudflareSetup,
   save: saveCloudflareSetup,
   clear: clearCloudflareSetup,
-  verifyListener: (port) => getDesktopFederationRuntime().cloudflareSecurityProbes(port),
-  listeningPort: () => getDesktopFederationRuntime().loopbackListenPort(),
+  verifyListener: (port) => getGatewayOwner().cloudflareSecurityProbes(port),
+  listeningPort: () => getGatewayOwner().loopbackListenPort(),
   connectorInstalled: () => cloudflareConnector.installed(),
   connectorRunning: () => cloudflareConnector.running(),
   gatewayEnabled: () => getDesktopSettingsService().readFederationConfig().cloudflareGatewayEnabled !== false,
-  startConnector: () => getDesktopFederationRuntime().startCloudflareGateway(),
-  stopConnector: () => getDesktopFederationRuntime().stopCloudflareGateway(),
+  startConnector: () => getGatewayOwner().cloudflareGateway.start(),
+  stopConnector: () => getGatewayOwner().cloudflareGateway.stop(),
   publishUrl: async (url) => {
     await getDesktopSettingsService().writeConfigPatchTargeted({ federation: { publicUrl: url } });
-    await getDesktopFederationRuntime().restart();
+    await getGatewayOwner().restart();
   },
   unpublishUrl: async (url) => {
     // Only the address this setup published: an operator-set one stays.
     if (getDesktopSettingsService().readFederationConfig().publicUrl !== url) return;
     await getDesktopSettingsService().writeConfigPatchTargeted({ federation: { publicUrl: "" } });
-    await getDesktopFederationRuntime().restart();
+    await getGatewayOwner().restart();
   },
   probeSignIn: (endpoint) => getCloudflareAccessSignIn().probe(endpoint),
-  revokeEnrollment: (enrollmentId) => getDesktopFederationRuntime().revokeEnrollment(enrollmentId),
+  revokeEnrollment: (enrollmentId) => getGatewayOwner().revokeEnrollment(enrollmentId),
 });
 
 const computerJoin = new ConnectComputerJoin({
   access: getCloudflareAccessSignIn,
   checkClient: async (endpoint) => {
     requireSecureStorage();
-    const enrollment = getDesktopFederationRuntime().clientEnrollment();
+    const enrollment = getGatewayOwner().clientEnrollment();
     const cfg = getDesktopSettingsService().readFederationConfig();
     if (enrollment) throw new Error("This profile is already paired. Disconnect its gateway before pairing another.");
     if (cfg.cloudflareAccessServiceAuthEnabled || cfg.cloudflareMtlsEnabled
@@ -85,7 +85,7 @@ const computerJoin = new ConnectComputerJoin({
       throw new Error("Another PwrAgent instance owns Federation for this profile. Pair there instead.");
     }
     try {
-      const runtime = getDesktopFederationRuntime();
+      const runtime = getGatewayOwner();
       if (runtime.clientEnrollment()) throw new Error("This profile is already paired.");
       const previous = await loadCloudflareAccessSession();
       await saveCloudflareAccessSession(session);
@@ -150,7 +150,7 @@ async function describe(message?: string, options: { refreshConnector?: boolean 
   const signIn = federation.cloudflareAccessOAuthEnabled && endpoint
     ? await getCloudflareAccessSignIn().status(endpoint)
     : undefined;
-  const clientConnection = endpoint ? getDesktopFederationRuntime().cloudflareClientConnection(endpoint) : undefined;
+  const clientConnection = endpoint ? getGatewayOwner().cloudflareClientConnection(endpoint) : undefined;
   const signInPending = getCloudflareAccessSignIn().pending() || undefined;
   const connectorVersion = status.connectorInstalled
     ? await cloudflareConnector.version().catch(() => undefined)
@@ -161,13 +161,13 @@ async function describe(message?: string, options: { refreshConnector?: boolean 
     : undefined;
   const connectorHealth = await cloudflareConnector.health();
   const gatewayListening = status.listenPort !== undefined
-    && getDesktopFederationRuntime().loopbackListenPort() === status.listenPort;
+    && getGatewayOwner().loopbackListenPort() === status.listenPort;
   const gatewayEnabled = federation.cloudflareGatewayEnabled !== false;
-  const gatewayConnection = await getDesktopFederationRuntime().cloudflareGatewayStatus(options.refreshConnector);
+  const gatewayConnection = await getGatewayOwner().cloudflareGateway.status(options.refreshConnector);
   return {
     ...status, connectorVersion, connectorUpdate, connectorHealth, gatewayListening, gatewayEnabled, gatewayConnection,
     draft, signIn, clientConnection, signInPending, gatewayProgress,
-    computerPairing: getDesktopFederationRuntime().clientEnrollment() ? "enrolled"
+    computerPairing: getGatewayOwner().clientEnrollment() ? "enrolled"
       : federation.cloudflareAccessServiceAuthEnabled || federation.cloudflareMtlsEnabled ? "private-credentials" : "available",
     browserAuthorization: Boolean(setupClientId),
     ...(message ? { message } : {}),
@@ -178,7 +178,7 @@ async function describe(message?: string, options: { refreshConnector?: boolean 
 async function awaitCloudflareConnection(endpoint: string) {
   const deadline = Date.now() + 10_000;
   for (;;) {
-    const connection = getDesktopFederationRuntime().cloudflareClientConnection(endpoint);
+    const connection = getGatewayOwner().cloudflareClientConnection(endpoint);
     if (connection.state === "connected" || connection.state === "rejected" || Date.now() >= deadline) return connection;
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
@@ -369,7 +369,7 @@ export function registerCloudflareSetupIpc(): void {
           gatewayProgress = [];
           // The renderer has saved the listener config; wait for runtime ownership
           // instead of racing the asynchronous settings-change subscription.
-          await getDesktopFederationRuntime().restart();
+          await getGatewayOwner().restart();
           await setup.provision(request.hostname, request.listenPort, request.gate, request.emails,
             step => { gatewayProgress.push(step); }, request.reviewedTeamDomain, request.reviewKey);
           // The setup record now holds everything the draft did.
@@ -419,14 +419,14 @@ export function registerCloudflareSetupIpc(): void {
         case "set-gateway-enabled":
           if (typeof request.enabled !== "boolean") throw new Error("Invalid Cloudflare gateway setting.");
           await getDesktopSettingsService().writeConfigPatchTargeted({ federation: { cloudflareGatewayEnabled: request.enabled } });
-          await getDesktopFederationRuntime().applyCloudflareGatewaySetting();
+          await getGatewayOwner().applyCloudflareGatewaySetting();
           return describe(request.enabled ? "Cloudflare Access enabled for this gateway." : "Cloudflare Access disabled for this gateway. External services were left running.");
         case "revoke-client":
           return describe(await setup.revoke(request.id)
             ? "Client revoked. Cloudflare no longer admits its credential, and the federation peer its setup file enrolled was revoked, which ends its session."
             : "Client revoked. Cloudflare no longer admits its credential. PwrAgent has no record of the peer its setup file enrolled, so a session already open continues until you revoke that peer under Federation Instances.");
         case "sign-in": {
-          const runtime = getDesktopFederationRuntime();
+          const runtime = getGatewayOwner();
           // Through the restart: it clears the requirement, so no window
           // offers Sign in again between the browser returning and reconnecting.
           runtime.setCloudflareSignInPending(true);
@@ -446,7 +446,7 @@ export function registerCloudflareSetupIpc(): void {
         }
         case "sign-out":
           await getCloudflareAccessSignIn().signOut();
-          await getDesktopFederationRuntime().restart();
+          await getGatewayOwner().restart();
           return describe("Signed out of Cloudflare Access on this instance.");
         case "start-computer": {
           const status = await setup.status();
@@ -457,7 +457,7 @@ export function registerCloudflareSetupIpc(): void {
           }
           const state = await setup.assertShareable();
           if (!state.teamDomain || !state.applicationAud || state.hostname !== request.hostname
-            || (await getDesktopFederationRuntime().cloudflareGatewayStatus()).state !== "connected") {
+            || (await getGatewayOwner().cloudflareGateway.status()).state !== "connected") {
             throw new Error("Check this gateway’s connection and Access settings before pairing.");
           }
           setup.requirePhonePairingAllowed();
@@ -497,7 +497,7 @@ export function registerCloudflareSetupIpc(): void {
           const signInLifetimeMs = gate === "oauth" ? await setup.signInLifetimeMs().catch(() => undefined) : undefined;
           const state = await loadCloudflareSetup();
           if (!state) throw new Error("Cloudflare setup is unavailable.");
-          const generated = await getDesktopFederationRuntime().generateInvite({ label: request.label, ttlMs: hours * 3_600_000 });
+          const generated = await getGatewayOwner().generateInvite({ label: request.label, ttlMs: hours * 3_600_000 });
           if (client) await setup.recordEnrollment(client.id, generated.enrollmentId);
           const endpoint = `wss://${state.hostname}`;
           const invite = encodeFederationInvite({ ...decodeFederationInvite(generated.invite), gatewayUrl: endpoint, gatewayEndpoints: [endpoint] });
@@ -537,7 +537,7 @@ export function registerCloudflareSetupIpc(): void {
           if (importGate === "oauth") {
             // Sign in before changing any setting: if the person cannot sign
             // in, this profile's federation config is left as it was.
-            const runtime = getDesktopFederationRuntime();
+            const runtime = getGatewayOwner();
             // A sign-in prompt in any window must show this one waiting.
             runtime.setCloudflareSignInPending(true);
             try {
@@ -581,8 +581,8 @@ export function registerCloudflareSetupIpc(): void {
             cloudflareAccessServiceAuthEnabled: importGate === "service-token",
             cloudflareAccessOAuthEnabled: importGate === "oauth",
           } });
-          await getDesktopFederationRuntime().restart();
-          await getDesktopFederationRuntime().importInvite(bundle.invite);
+          await getGatewayOwner().restart();
+          await getGatewayOwner().importInvite(bundle.invite);
           // Say whether it worked, not only that the file was read: enrollment
           // happens on the first connection, so wait briefly for it.
           const connection = await awaitCloudflareConnection(bundle.endpoint);

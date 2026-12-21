@@ -23,7 +23,7 @@ import {
   type ThreadGitActionsOwner,
   type ThreadGitActionThread,
 } from "../../app-server/thread-git-actions-federation";
-import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
+import { getGitOwner } from "../../federation/owner-access";
 import { isFederationWindowWebContents } from "../window";
 
 /**
@@ -39,7 +39,7 @@ async function runThreadGitAction<T>(
   const route = routeThreadGitAction(request, { fromFederationWindow: isFederationWindowWebContents(sender) });
   if (route.kind === "refused") return route.refusal;
   if (route.kind === "local") return await run(getDesktopBackendRegistry(), route.thread);
-  const runtime = getDesktopFederationRuntime();
+  const runtime = getGitOwner();
   const refused = remoteThreadGitActionRefusal(route.target, runtime);
   if (refused) return refused;
   return await run(runtime.remoteBackend(route.target), route.thread);
