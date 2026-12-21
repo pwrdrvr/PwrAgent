@@ -80740,7 +80740,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   cursor: pointer;
 }
 
-.artifact-review-modal__list-item:hover {
+.artifact-review-modal__list-item:hover:not(.artifact-review-modal__list-item--active) {
   background: var(--bg-panel-hover);
 }
 
@@ -81191,13 +81191,12 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 
 .artifact-review__btn--primary {
   border: 1px solid var(--accent);
-  background: var(--accent);
+  background: var(--accent-fill);
   color: var(--button-text);
 }
 
 .artifact-review__btn--primary:hover:not(:disabled) {
-  background: var(--accent-strong);
-  border-color: var(--accent-strong);
+  filter: brightness(1.06);
 }
 
 .artifact-review__btn--secondary {
@@ -81313,7 +81312,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   cursor: pointer;
 }
 
-.artifacts-panel__item:hover {
+.artifacts-panel__item:hover:not(.artifacts-panel__item--active) {
   background: var(--bg-panel-hover);
 }
 

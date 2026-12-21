@@ -1357,6 +1357,65 @@ const CODEX_MCP_SLASH_COMMANDS: SlashCommandSuggestion[] = [
   },
 ];
 
+function resolveLocalThreadSlashState(
+  isLaunchpad: boolean,
+  thread: NavigationThreadSummary | undefined,
+  onLockThread: ((note: string) => Promise<void>) | undefined,
+  onOpenArtifactReviewer: ((query?: string) => void) | undefined,
+  draft: string,
+): {
+  supportsLockCommand: boolean;
+  supportsArtifactCommand: boolean;
+  lockCommandNote: string | undefined;
+  artifactCommand: { query: string } | undefined;
+} {
+  const supportsLockCommand =
+    !isLaunchpad
+    && Boolean(thread)
+    && Boolean(onLockThread)
+    && (thread?.federation?.capabilities?.includes("turn_control") ?? true);
+  const supportsArtifactCommand =
+    !isLaunchpad && Boolean(thread) && Boolean(onOpenArtifactReviewer);
+  return {
+    supportsLockCommand,
+    supportsArtifactCommand,
+    lockCommandNote: supportsLockCommand ? parseLockCommandNote(draft) : undefined,
+    artifactCommand: supportsArtifactCommand ? parseArtifactSlashCommand(draft) : undefined,
+  };
+}
+
+function buildComposerSlashCommandSuggestions(params: {
+  providerCommands?: readonly ThreadProviderCommand[];
+  backends?: BackendSummary[];
+  localGoalThreadId?: string;
+  goalSupported?: boolean;
+  supportsReview: boolean;
+  supportsMcpInventory: boolean;
+  supportsForkOrSubthread: boolean;
+  supportsLockCommand: boolean;
+  supportsArtifactCommand: boolean;
+}): SlashCommandSuggestion[] {
+  const commands =
+    params.providerCommands?.filter((command) =>
+      command.backend !== "codex" || command.name.replace(/^\//, "") !== "goal"
+      || (params.localGoalThreadId && params.goalSupported !== false)
+    ).map((command) => providerCommandToSlashSuggestion(command, params.backends)) ?? [];
+  const localCommands = params.supportsReview ? [...SLASH_COMMANDS] : [];
+  if (params.supportsMcpInventory) {
+    localCommands.push(...CODEX_MCP_SLASH_COMMANDS);
+  }
+  if (params.supportsForkOrSubthread) {
+    localCommands.push(FORK_SLASH_COMMAND);
+  }
+  if (params.supportsLockCommand) {
+    localCommands.push(LOCK_SLASH_COMMAND);
+  }
+  if (params.supportsArtifactCommand) {
+    localCommands.push(ARTIFACT_SLASH_COMMAND);
+  }
+  return [...localCommands, ...commands];
+}
+
 function providerCommandToSlashSuggestion(
   command: ThreadProviderCommand,
   backends: BackendSummary[] = [],
@@ -4605,15 +4664,18 @@ function useComposerController(props: ComposerProps) {
       : undefined;
   // No `/unlock`: a locked thread's composer is disabled, and its lock card
   // carries Unlock.
-  const supportsLockCommand =
-    !isLaunchpad
-    && Boolean(props.thread)
-    && Boolean(props.onLockThread)
-    // A peer's thread locks only where the owner grants turn control, as in
-    // the sidebar's menu.
-    && (props.thread?.federation?.capabilities?.includes("turn_control") ?? true);
-  const supportsArtifactCommand =
-    !isLaunchpad && Boolean(props.thread) && Boolean(props.onOpenArtifactReviewer);
+  const {
+    supportsLockCommand,
+    supportsArtifactCommand,
+    lockCommandNote,
+    artifactCommand,
+  } = resolveLocalThreadSlashState(
+    isLaunchpad,
+    props.thread,
+    props.onLockThread,
+    props.onOpenArtifactReviewer,
+    draft,
+  );
 
   const selectionStart = Math.min(
     inputRef.current?.selectionStart ?? draft.length,
@@ -6468,38 +6530,31 @@ function useComposerController(props: ComposerProps) {
   // The folder card and the launchpad's folder notice. A peer's folders are
   // paths on that machine: no file manager here, and no move from here.
   const directoryReferenceCard = useComposerProjectFolders(props, filesystemFederationTarget?.scope !== "remote");
-  const slashCommandSuggestions = useMemo(() => {
-    const commands =
-      props.providerCommands?.filter((command) =>
-        command.backend !== "codex" || command.name.replace(/^\//, "") !== "goal"
-        || (localGoalThreadId && goalControls.state?.supported !== false)
-      ).map((command) => providerCommandToSlashSuggestion(command, props.backends)) ?? [];
-    const localCommands = supportsReview ? [...SLASH_COMMANDS] : [];
-    if (supportsMcpInventory) {
-      localCommands.push(...CODEX_MCP_SLASH_COMMANDS);
-    }
-    if (supportsForkCommand || supportsSubthreadCommand) {
-      localCommands.push(FORK_SLASH_COMMAND);
-    }
-    if (supportsLockCommand) {
-      localCommands.push(LOCK_SLASH_COMMAND);
-    }
-    if (supportsArtifactCommand) {
-      localCommands.push(ARTIFACT_SLASH_COMMAND);
-    }
-    return [...localCommands, ...commands];
-  }, [
-    goalControls.state?.supported,
-    localGoalThreadId,
-    props.backends,
-    props.providerCommands,
-    supportsArtifactCommand,
-    supportsLockCommand,
-    supportsMcpInventory,
-    supportsReview,
-    supportsForkCommand,
-    supportsSubthreadCommand,
-  ]);
+  const slashCommandSuggestions = useMemo(
+    () => buildComposerSlashCommandSuggestions({
+      providerCommands: props.providerCommands,
+      backends: props.backends,
+      localGoalThreadId,
+      goalSupported: goalControls.state?.supported,
+      supportsReview,
+      supportsMcpInventory,
+      supportsForkOrSubthread: supportsForkCommand || supportsSubthreadCommand,
+      supportsLockCommand,
+      supportsArtifactCommand,
+    }),
+    [
+      goalControls.state?.supported,
+      localGoalThreadId,
+      props.backends,
+      props.providerCommands,
+      supportsArtifactCommand,
+      supportsLockCommand,
+      supportsMcpInventory,
+      supportsReview,
+      supportsForkCommand,
+      supportsSubthreadCommand,
+    ],
+  );
   const slashPicker = useSlashPickerSources(
     slashCommandSuggestions,
     slashTrigger?.query,
@@ -6917,12 +6972,6 @@ function useComposerController(props: ComposerProps) {
       : supportsMcpInventory && draft.trim().toLowerCase() === "/mcp verbose"
         ? "full"
         : undefined;
-  const lockCommandNote = supportsLockCommand
-    ? parseLockCommandNote(draft)
-    : undefined;
-  const artifactCommand = supportsArtifactCommand
-    ? parseArtifactSlashCommand(draft)
-    : undefined;
   const isReviewComposerOpen = Boolean(
     supportsReview && reviewConfig && parsedReviewCommand
   );
