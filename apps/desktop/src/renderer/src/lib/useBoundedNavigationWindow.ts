@@ -25,6 +25,7 @@ import { navigationQueryEventRequiresRefresh } from "./navigation-query-events";
 import { prepareNavigationDemand, NavigationWindowQueries, type NavigationWindowQueriesState } from "./navigation-window-queries";
 
 type Demand = Omit<Parameters<typeof buildNavigationWindowDemand>[0], "directories" | "filterDirectories">;
+const NAVIGATION_NOTICE_INTERVAL_MS = 250;
 const EMPTY: NavigationWindowQueriesState = { resources: new Map() };
 
 /** Window-owned demand/readiness. No row set represents the complete owner population. */
@@ -227,7 +228,7 @@ export function useBoundedNavigationWindow(params: Demand & {
       loadedRowsByQuery: paramsRef.current.loadedRowsByQuery,
       onLoadMore: (key, rows) => paramsRef.current.onLoadMore?.(key, rows),
       onRangeReset: (key) => paramsRef.current.onRangeReset?.(key),
-    });
+    }, NAVIGATION_NOTICE_INTERVAL_MS);
     controllerRef.current = controller;
     selectedRangeCheckedRef.current.clear();
     const unsubscribe = controller.subscribe(() => setState(controller.getSnapshot()));
@@ -307,7 +308,7 @@ export function useBoundedNavigationWindow(params: Demand & {
         const owners = [...pendingOwners.values()];
         pendingOwners.clear();
         void controllerRef.current?.refresh(undefined, owners, true);
-      }, 250);
+      }, NAVIGATION_NOTICE_INTERVAL_MS);
     };
     const api = paramsRef.current.desktopApi;
     const unsubscribe = api?.onAgentEvent?.((event) => {

@@ -339,6 +339,8 @@ export class NavigationWindowQueries {
   private readonly contradictedAncestry = new WeakSet<NavigationQueryPage>();
   private readonly recentPinPublications = new Set<string>();
   private readonly readWaiters = new Map<Resource, (admitted: boolean) => void>();
+  private remoteNoticeWindow?: { ready: Promise<void>; finish: () => void };
+  private readonly remoteNoticeReads = new WeakMap<Resource, Promise<void>>();
   private readonly pendingWindowRefreshes = new Map<string, Promise<void>>();
   private readonly activeExplicitPaging = new Map<string, ExplicitPagingLifetime>();
   private snapshot: NavigationWindowQueriesState = { resources: new Map() };
@@ -352,7 +354,10 @@ export class NavigationWindowQueries {
       loadedRowsByQuery?: Readonly<Record<string, number>>;
       onLoadMore?: (queryKey: string, rows: number) => void;
       onRangeReset?: (queryKey: string) => void;
-    } = {}) {
+    } = {},
+    // Renderers choose their event cadence. Explicit query clients drive
+    // observation boundaries themselves.
+    private readonly remoteNoticeIntervalMs?: number) {
     navigationListingDiagnostics.record({ ...diagnostic, phase: "effect" });
   }
 
@@ -791,7 +796,10 @@ export class NavigationWindowQueries {
   setVisible(visible: boolean): void {
     if (this.disposed || this.visible === visible) return;
     this.pendingWindowRefreshes.clear();
-    if (!visible) this.activeExplicitPaging.clear();
+    if (!visible) {
+      this.remoteNoticeWindow?.finish();
+      this.activeExplicitPaging.clear();
+    }
     this.visible = visible;
     let budget: ResumeBudget | undefined;
     for (const resource of this.resources.values()) {
@@ -1033,6 +1041,10 @@ export class NavigationWindowQueries {
       resource.diagnosticTrigger = navigationDiagnosticTrigger(event);
       resource.diagnosticCause = navigationDiagnosticCause(event);
       this.fenceBaseline(resource);
+      if (this.remoteNoticeIntervalMs && this.visible && !this.disposed && event?.federationTarget?.scope === "remote"
+        && request.federationTarget?.scope === "remote") {
+        this.remoteNoticeReads.set(resource, this.collectRemoteNotices());
+      }
       if (fanout) fanout.reconciliationFenced++;
       changed = true;
     }
@@ -1069,6 +1081,23 @@ export class NavigationWindowQueries {
       if (this.hasThreadDependency(dependencies, key)) return true;
     }
     return false;
+  }
+
+  // One fixed window for affected remote pages. A notice still fences the
+  // previous generation immediately. Waiting at dispatch also covers automatic
+  // replacements of in-flight reads, which bypass the hook's refresh task.
+  private collectRemoteNotices(): Promise<void> {
+    if (!this.remoteNoticeWindow) {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      const finish = () => {
+        clearTimeout(timer);
+        this.remoteNoticeWindow = undefined;
+        resolve();
+      };
+      const timer = setTimeout(finish, this.remoteNoticeIntervalMs);
+      this.remoteNoticeWindow = { ready: promise, finish };
+    }
+    return this.remoteNoticeWindow.ready;
   }
 
   private fenceBaseline(resource: Resource): void {
@@ -1820,6 +1849,10 @@ export class NavigationWindowQueries {
         }, reply.generation);
       };
       try {
+        // Leave read slots free for new demand and explicit paging.
+        const ready = this.remoteNoticeReads.get(resource);
+        if (ready && reason === "refresh" && !explicitLoadMore && !explicitAnchor && !fromStart) await ready;
+        this.remoteNoticeReads.delete(resource);
         acquired = await this.acquireReadSlot(resource);
         if (!acquired || !this.isCurrent(resource)) return;
         const waitMs = Math.max(0, Date.now() - queuedAt);
@@ -2264,6 +2297,7 @@ export class NavigationWindowQueries {
     if (this.disposed) return;
     navigationListingDiagnostics.record({ ...this.diagnostic, phase: "dispose" });
     this.disposed = true;
+    this.remoteNoticeWindow?.finish();
     this.pendingWindowRefreshes.clear();
     this.activeExplicitPaging.clear();
     for (const resource of this.resources.values()) this.release(resource);

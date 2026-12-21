@@ -57,6 +57,39 @@ beforeEach(() => {
 });
 afterEach(() => vi.restoreAllMocks());
 
+it("bounds remote viewer page reads across separate tasks in one invalidation burst", async () => {
+  const target = { scope: "remote", instanceId: "owner" } as const;
+  vi.stubGlobal("__pwragentFederationTarget", target);
+  const f = fixture();
+  const listeners = new Set<(event: AgentEvent) => void>();
+  const api: DesktopApi = { ...f.api,
+    onAgentEvent: (listener) => { listeners.add(listener); return () => listeners.delete(listener); },
+  };
+  const { unmount } = renderHook(() => useThreadNavigation(api));
+  try {
+    await waitFor(() => expect(f.read).toHaveBeenCalled());
+    await act(async () => {});
+    f.read.mockClear();
+    vi.useFakeTimers();
+    for (let i = 0; i < 10; i++) {
+      await act(async () => {
+        for (const listener of listeners) listener({ backend: "codex", federationTarget: target, notification: {
+          method: "navigation/invalidated", params: { sourceMethod: "thread/backgroundTasks/updated", threadId: "thread-0" },
+        } });
+        await vi.advanceTimersByTimeAsync(20);
+      });
+    }
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    const queries = f.read.mock.calls.map(([request]) => JSON.stringify(request.query));
+    expect(queries.length).toBeGreaterThan(0);
+    expect(queries.length).toBe(new Set(queries).size);
+  } finally {
+    unmount();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});
+
 it.each([true, false])("retains startup failures with or without a preview (preview=%s)", async (hasPreview) => {
   const f = fixture();
   const listeners = new Set<(event: AgentEvent) => void>();
@@ -1456,6 +1489,7 @@ it("keeps one PR burst bounded across 36 open project collections and preserves 
     f.read.mockClear();
     commits = 0;
     staggerResponses = true;
+    vi.useFakeTimers();
     await act(async () => {
       prState = "passing";
       for (let index = 0; index < 4; index++) listener?.({ backend: "codex", federationTarget: target,
@@ -1464,6 +1498,7 @@ it("keeps one PR burst bounded across 36 open project collections and preserves 
       task = undefined;
       dispatch?.();
     });
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
     // Cross-process responses can land in separate turns and each cause a
     // commit. Advance one response at a time without using wall-clock delay.
     while (responses.length) await act(async () => { responses.shift()!(); });
@@ -1472,7 +1507,7 @@ it("keeps one PR burst bounded across 36 open project collections and preserves 
       page: projectQueries().flatMap(({ state }) => state.page?.entries ?? []).find(({ row }) => row.federation)?.row.prs?.[0]?.state })
       .toEqual({ reads: 2, commits: 6, row: "passing", page: "passing" });
     expect(result.current.selectedThreadKey).toBe("codex:selection");
-  } finally { unmount(); }
+  } finally { unmount(); vi.useRealTimers(); }
 });
 
 it.each([
