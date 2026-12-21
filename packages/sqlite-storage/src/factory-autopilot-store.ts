@@ -21,8 +21,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_factory_autopilot_runs_source
   ON factory_autopilot_runs(project_key, source_key);
 CREATE INDEX IF NOT EXISTS idx_factory_autopilot_runs_project
   ON factory_autopilot_runs(project_key, updated_at DESC);
-CREATE INDEX IF NOT EXISTS idx_factory_autopilot_runs_pr
-  ON factory_autopilot_runs(pr_number, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_factory_autopilot_runs_repository_pr
+  ON factory_autopilot_runs(pr_number, lower(json_extract(run_json, '$.repository')), updated_at DESC, created_at DESC)
+  WHERE pr_number IS NOT NULL;
+DROP INDEX IF EXISTS idx_factory_autopilot_runs_pr;
 
 CREATE TABLE IF NOT EXISTS factory_autopilot_observe_ledger (
   entry_id TEXT PRIMARY KEY NOT NULL,
@@ -71,7 +73,17 @@ export class SqliteFactoryAutopilotStore implements FactoryAutopilotStore {
     return rows.map((row) => JSON.parse(row.run_json) as FactoryRun);
   }
 
-  listRunsByPrNumber(prNumber: number, limit = 50): FactoryRun[] {
+  listRunsByPrNumber(prNumber: number, limit = 50, repository?: string): FactoryRun[] {
+    if (repository) {
+      // Scope before LIMIT. Another repository can have hundreds of newer PRs with the same number.
+      const matches = this.state.raw.prepare(`
+        SELECT run_json FROM factory_autopilot_runs
+        WHERE lower(json_extract(run_json, '$.repository')) = ? AND pr_number = ?
+        ORDER BY updated_at DESC, created_at DESC
+        LIMIT ?
+      `).all(repository.toLowerCase(), prNumber, limit) as Array<{ run_json: string }>;
+      return matches.map((row) => JSON.parse(row.run_json) as FactoryRun);
+    }
     const rows = this.state.raw.prepare(`
       SELECT run_json FROM factory_autopilot_runs
       WHERE pr_number = ?
@@ -82,13 +94,17 @@ export class SqliteFactoryAutopilotStore implements FactoryAutopilotStore {
   }
 
   listActiveConditionalMergeRuns(limit = 100): FactoryRun[] {
+    return [...this.iterateActiveConditionalMergeRuns(limit)];
+  }
+
+  *iterateActiveConditionalMergeRuns(limit = -1): IterableIterator<FactoryRun> {
     const rows = this.state.raw.prepare(`
       SELECT run_json FROM factory_autopilot_runs
       WHERE json_extract(run_json, '$.conditionalMergeGate.status') IN ('waiting_turn', 'waiting_review_and_ci')
       ORDER BY updated_at DESC, created_at DESC
       LIMIT ?
-    `).all(limit) as Array<{ run_json: string }>;
-    return rows.map((row) => JSON.parse(row.run_json) as FactoryRun);
+    `).iterate(limit) as Iterable<{ run_json: string }>;
+    for (const row of rows) yield JSON.parse(row.run_json) as FactoryRun;
   }
 
   saveRunAndObserveEntries(

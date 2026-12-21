@@ -1653,3 +1653,127 @@ it.each(["unchanged", "model", "diff", "unavailable"] as const)(
     expect(saved?.lowRiskOnly).toBe(true);
   },
 );
+
+it("arms equal PR numbers independently when one project tracks two repositories", async () => {
+  const engine = new FactoryAutopilotEngine(createMemoryAutopilotStore());
+  const policy = defaultFactoryPolicy({ ref: "main", commitOid: BASE_SHA, found: true });
+  const reads: string[] = [];
+  const coordinator = createFactoryConditionalMergeCoordinator(engine, {
+    readPolicy: async () => policy,
+    readGuards: () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
+    readLiveObservation: async (gate) => {
+      reads.push(gate.repository);
+      return { headOid: HEAD_A, checksState: "pending", independentReviewCoversHead: true };
+    },
+    mergePullRequest: async () => { throw new Error("Unexpected merge"); },
+    raiseDecisionTodo: async () => ({}),
+  });
+  const repositories = [REPO, "northwind-labs/other"];
+  const armed = await Promise.all(repositories.map((repository) => coordinator.armGate({
+    projectKey: PROJECT_KEY, repository, prNumber: 42, prUrl: `https://github.com/${repository}/pull/42`,
+    method: "squash", threadBackend: "codex", threadId: repository, threadRef: repository,
+    instructions: "", requestedSkills: [],
+  })));
+  expect(armed.map(({ gate }) => gate.repository)).toEqual(repositories);
+  for (const { run } of armed) await coordinator.evaluateGate(PROJECT_KEY, run.id, "completed");
+  reads.length = 0;
+  await coordinator.observeReviewSettled({ projectKey: PROJECT_KEY, prNumber: 42, repository: REPO });
+  expect(reads).toEqual([REPO]);
+});
+
+async function replaySiblingTurns(siblings: number, deliveries: number) {
+  const store = createMemoryAutopilotStore();
+  const engine = new FactoryAutopilotEngine(store);
+  const policy = defaultFactoryPolicy({ ref: "main", commitOid: BASE_SHA, found: true });
+  const coordinator = createFactoryConditionalMergeCoordinator(engine, {
+    readPolicy: async () => policy,
+    readGuards: () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
+    readLiveObservation: async () => ({ headOid: HEAD_A, checksState: "pending", independentReviewCoversHead: true }),
+    mergePullRequest: async () => { throw new Error("Unexpected merge"); },
+    raiseDecisionTodo: async () => ({}),
+  });
+  const thread = { backend: "codex", threadId: "builder" };
+  for (let i = 1; i <= siblings; i++) {
+    await coordinator.armGate({
+      projectKey: PROJECT_KEY, repository: REPO, prNumber: i, prUrl: `https://github.com/${REPO}/pull/${i}`,
+      method: "squash", threadBackend: thread.backend, threadId: thread.threadId, threadRef: "fixture",
+      turnId: `turn-${i}`, instructions: "", requestedSkills: [], policy,
+    });
+  }
+  let reads = 0;
+  const read = store.readRun;
+  store.readRun = (...args) => { reads++; return read(...args); };
+  for (let i = 0; i < deliveries; i++) {
+    await coordinator.observeTurnEvent({ ...thread, turnId: "turn-1", status: "completed" });
+  }
+  const runs = store.listRuns(PROJECT_KEY);
+  expect(runs.filter(run => run.conditionalMergeGate?.status === "waiting_review_and_ci")
+    .map(run => run.prNumber)).toEqual([1]);
+  return reads;
+}
+
+it("reads only the bound turn once across sibling gates and duplicate completions", async () => {
+  expect(await replaySiblingTurns(8, 8)).toEqual(await replaySiblingTurns(1, 1));
+});
+
+it("recovers the 101st active gate on the first turn notification after restart", async () => {
+  const store = createMemoryAutopilotStore();
+  const engine = new FactoryAutopilotEngine(store);
+  const policy = defaultFactoryPolicy({ ref: "main", commitOid: BASE_SHA, found: true });
+  const ports = {
+    readPolicy: async () => policy,
+    readGuards: () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
+    readLiveObservation: async () => ({ headOid: HEAD_A, checksState: "pending" as const, independentReviewCoversHead: true }),
+    mergePullRequest: async () => { throw new Error("Unexpected merge"); },
+    raiseDecisionTodo: async () => ({}),
+  };
+  const before = createFactoryConditionalMergeCoordinator(engine, ports);
+  const { run } = await before.armGate({
+    projectKey: PROJECT_KEY, repository: REPO, prNumber: 1, prUrl: `https://github.com/${REPO}/pull/1`,
+    method: "squash", threadBackend: "codex", threadId: "1", threadRef: "first",
+    turnId: "turn", instructions: "", requestedSkills: [], policy,
+  });
+  for (let index = 2; index <= 101; index++) {
+    const id = String(index);
+    store.saveRunAndObserveEntries(undefined, {
+      ...run, id, prNumber: index,
+      conditionalMergeGate: { ...run.conditionalMergeGate!, id, prNumber: index, threadId: id },
+    }, []);
+  }
+  const after = createFactoryConditionalMergeCoordinator(engine, ports);
+  await after.observeTurnEvent({ backend: "codex", threadId: "101", turnId: "turn", status: "completed" });
+  expect(engine.readRun(PROJECT_KEY, "101")?.conditionalMergeGate?.status).toBe("waiting_review_and_ci");
+});
+
+it("does not deliver a buffered archive to a gate rearmed on another thread", async () => {
+  const engine = new FactoryAutopilotEngine(createMemoryAutopilotStore());
+  const policy = defaultFactoryPolicy({ ref: "main", commitOid: BASE_SHA, found: true });
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const coordinator = createFactoryConditionalMergeCoordinator(engine, {
+    readPolicy: async () => policy,
+    readGuards: () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
+    readLiveObservation: async (gate) => {
+      if (gate.prNumber === 1) {
+        started.resolve();
+        await release.promise;
+      }
+      return { headOid: HEAD_A };
+    },
+    mergePullRequest: async () => { throw new Error("Unexpected merge"); },
+    raiseDecisionTodo: async () => ({}),
+  });
+  const arm = (prNumber: number, threadId: string) => coordinator.armGate({
+    projectKey: PROJECT_KEY, repository: REPO, prNumber, prUrl: `https://github.com/${REPO}/pull/${prNumber}`,
+    method: "squash", threadBackend: "codex", threadId, threadRef: threadId, turnId: threadId,
+    instructions: "", requestedSkills: [], policy,
+  });
+  await arm(1, "old");
+  await arm(2, "old");
+  const archive = coordinator.observeTurnEvent({ backend: "codex", threadId: "old", status: "archived" });
+  await started.promise;
+  const { run } = await arm(2, "new");
+  release.resolve();
+  await archive;
+  expect(engine.readRun(PROJECT_KEY, run.id)?.conditionalMergeGate?.status).toBe("waiting_turn");
+});

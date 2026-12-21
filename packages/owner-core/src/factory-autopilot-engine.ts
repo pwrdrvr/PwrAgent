@@ -58,8 +58,9 @@ export interface FactoryAutopilotStore {
   readRun(projectKey: string, runId: string): FactoryRun | undefined;
   readRunBySource(projectKey: string, sourceKey: string): FactoryRun | undefined;
   listRuns(projectKey: string, limit?: number): FactoryRun[];
-  listRunsByPrNumber?(prNumber: number, limit?: number): FactoryRun[];
+  listRunsByPrNumber?(prNumber: number, limit?: number, repository?: string): FactoryRun[];
   listActiveConditionalMergeRuns?(limit?: number): FactoryRun[];
+  iterateActiveConditionalMergeRuns?(): Iterable<FactoryRun>;
   saveRunAndObserveEntries(
     previousRevision: number | undefined,
     nextRun: FactoryRun,
@@ -2701,12 +2702,13 @@ export class FactoryAutopilotEngine {
     return this.store.listRuns(projectKey, limit);
   }
 
-  listRunsByPrNumber(prNumber: number, limit?: number): FactoryRun[] {
-    return this.store.listRunsByPrNumber?.(prNumber, limit) ?? [];
+  listRunsByPrNumber(prNumber: number, limit?: number, repository?: string): FactoryRun[] {
+    return this.store.listRunsByPrNumber?.(prNumber, limit, repository) ?? [];
   }
 
-  listActiveConditionalMergeRuns(limit?: number): FactoryRun[] {
-    return this.store.listActiveConditionalMergeRuns?.(limit) ?? [];
+  iterateActiveConditionalMergeRuns(): Iterable<FactoryRun> {
+    return this.store.iterateActiveConditionalMergeRuns?.()
+      ?? this.store.listActiveConditionalMergeRuns?.(Number.MAX_SAFE_INTEGER) ?? [];
   }
 
   readProjectSnapshot(input: {

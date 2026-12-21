@@ -114,6 +114,7 @@ export interface ConditionalMergeCoordinator {
   }): Promise<void>;
   observeReviewSettled(params: {
     projectKey?: string;
+    repository?: string;
     prNumber: number;
   }): Promise<void>;
   observeThreadReviewSettled?: (params: {
@@ -155,16 +156,17 @@ export function createFactoryConditionalMergeCoordinator(
     generation: number;
     promise: Promise<{ run: FactoryRun; gate: FactoryConditionalMergeGate }>;
   }>();
-  const triggeredReviews = new Set<string>();
-  const trackedRunsByThread = new Map<string, Array<{ projectKey: string; runId: string }>>();
+  const triggeredReviews = new Map<string, Set<string>>();
+  type Target = { projectKey: string; runId: string; gateId: string };
+  const tracked = new Map<string, Map<string, Target>>();
   const recentTurnEvents: Array<{ receivedAt: number; event: ConditionalMergeTurnEvent }> = [];
   const MAX_BUFFERED_TURN_EVENTS = 64;
   const BUFFERED_TURN_EVENT_TTL_MS = 60_000;
   const MAX_REEVAL_PASSES = 16;
   let hydrated = false;
 
-  function prArmKey(projectKey: string, prNumber: number): string {
-    return `${projectKey}\0${prNumber}`;
+  function prArmKey(projectKey: string, repository: string, prNumber: number): string {
+    return `${projectKey}\0${repository.toLowerCase()}\0${prNumber}`;
   }
 
   function readCurrentGate(
@@ -193,7 +195,7 @@ export function createFactoryConditionalMergeCoordinator(
   }
 
   function threadKey(backend: string, threadId: string, instanceId?: string): string {
-    return `${instanceId ?? "local"}:${backend}:${threadId}`;
+    return JSON.stringify([instanceId, backend, threadId]);
   }
 
   function bufferRecentTurnEvent(event: ConditionalMergeTurnEvent): void {
@@ -210,34 +212,41 @@ export function createFactoryConditionalMergeCoordinator(
 
   function ensureHydrated(): void {
     if (hydrated) return;
-    hydrated = true;
-    for (const run of engine.listActiveConditionalMergeRuns(100)) {
+    for (const run of engine.iterateActiveConditionalMergeRuns()) {
       const gate = run.conditionalMergeGate;
       if (!gate || !ACTIVE_STATUSES.has(gate.status)) continue;
       trackRun(gate, run.id);
     }
+    hydrated = true;
+  }
+
+  // Review and archive notifications are thread-wide. A turn delivery only
+  // needs the matching bindings and gates still waiting for an unbound turn.
+  function trackingKeys(gate: FactoryConditionalMergeGate) {
+    const thread = threadKey(gate.threadBackend, gate.threadId, gate.threadInstanceId);
+    const keys = [thread];
+    if (gate.status === "waiting_turn") {
+      if (gate.turnId) keys.push(`${thread}:turn:${gate.turnId}`);
+      if (gate.queueEntryId) keys.push(`${thread}:queue:${gate.queueEntryId}`);
+      if (!gate.turnId && !gate.queueEntryId) keys.push(`${thread}:unbound`);
+    }
+    return keys;
   }
 
   function trackRun(gate: FactoryConditionalMergeGate, runId: string): void {
-    const key = threadKey(gate.threadBackend, gate.threadId, gate.threadInstanceId);
-    const list = trackedRunsByThread.get(key) ?? [];
-    if (!list.some((entry) => entry.projectKey === gate.projectKey && entry.runId === runId)) {
-      list.push({ projectKey: gate.projectKey, runId });
-      trackedRunsByThread.set(key, list);
+    const target = { projectKey: gate.projectKey, runId, gateId: gate.id };
+    for (const key of trackingKeys(gate)) {
+      const targets = tracked.get(key) ?? new Map<string, Target>();
+      targets.set(gate.id, target);
+      tracked.set(key, targets);
     }
   }
 
-  function untrackRun(gate: FactoryConditionalMergeGate, runId: string): void {
-    const key = threadKey(gate.threadBackend, gate.threadId, gate.threadInstanceId);
-    const list = trackedRunsByThread.get(key);
-    if (list) {
-      const next = list.filter((entry) => !(entry.projectKey === gate.projectKey && entry.runId === runId));
-      if (next.length === 0) trackedRunsByThread.delete(key);
-      else trackedRunsByThread.set(key, next);
-    }
-    const reviewPrefix = `${gate.id}:`;
-    for (const reviewKey of triggeredReviews) {
-      if (reviewKey.startsWith(reviewPrefix)) triggeredReviews.delete(reviewKey);
+  function untrackRun(gate: FactoryConditionalMergeGate): void {
+    for (const key of trackingKeys(gate)) {
+      const targets = tracked.get(key);
+      targets?.delete(gate.id);
+      if (!targets?.size) tracked.delete(key);
     }
   }
 
@@ -266,14 +275,11 @@ export function createFactoryConditionalMergeCoordinator(
       throw error;
     }
     if (!transition.changed) return undefined;
-    if (previousGate && previousGate.id !== gate.id) {
-      untrackRun(previousGate, runId);
+    if (previousGate) {
+      untrackRun(previousGate);
+      if (previousGate.id !== gate.id || !ACTIVE_STATUSES.has(gate.status)) triggeredReviews.delete(previousGate.id);
     }
-    if (ACTIVE_STATUSES.has(gate.status)) {
-      trackRun(gate, runId);
-    } else {
-      untrackRun(gate, runId);
-    }
+    if (ACTIVE_STATUSES.has(gate.status)) trackRun(gate, runId);
     if (ports.onTransition) {
       await ports.onTransition(transition);
     }
@@ -282,7 +288,7 @@ export function createFactoryConditionalMergeCoordinator(
 
   function armGate(input: ArmConditionalMergeInput): Promise<{ run: FactoryRun; gate: FactoryConditionalMergeGate }> {
     const at = now();
-    const prKey = prArmKey(input.projectKey, input.prNumber);
+    const prKey = prArmKey(input.projectKey, input.repository, input.prNumber);
     const generation = (armGenerationByPr.get(prKey) ?? 0) + 1;
     armGenerationByPr.set(prKey, generation);
 
@@ -296,8 +302,8 @@ export function createFactoryConditionalMergeCoordinator(
           if (superseding && superseding.generation !== generation) {
             return await superseding.promise;
           }
-          const existingRun = engine.listRunsByPrNumber(input.prNumber, 25)
-            .find((r) => r.projectKey === input.projectKey);
+          const existingRun = engine.listRunsByPrNumber(input.prNumber, 25, input.repository)
+            .find((r) => r.projectKey === input.projectKey && r.repository.toLowerCase() === input.repository.toLowerCase());
           if (existingRun?.conditionalMergeGate) {
             return { run: existingRun, gate: existingRun.conditionalMergeGate };
           }
@@ -349,8 +355,7 @@ export function createFactoryConditionalMergeCoordinator(
           && threadKey(entry.event.backend, entry.event.threadId, entry.event.instanceId) === key,
         );
         for (const entry of matching) {
-          if (!readCurrentGate(input.projectKey, run.id, gate.id)) break;
-          await applyTurnEventToRun(input.projectKey, run.id, entry.event);
+          await applyTurnEventToRun(input.projectKey, run.id, entry.event, gate.id);
         }
         const latestRun = engine.readRun(input.projectKey, run.id) ?? run;
         return { run: latestRun, gate: latestRun.conditionalMergeGate ?? gate };
@@ -372,7 +377,7 @@ export function createFactoryConditionalMergeCoordinator(
       throw new Error("Publication identity does not match its GitHub URL.");
     }
     // A replay must never replace a manual gate or reset an uncertain merge.
-    const find = () => engine.listRunsByPrNumber(prNumber, 100)
+    const find = () => engine.listRunsByPrNumber(prNumber, 100, repository)
       .find((run) => run.projectKey === projectKey && run.repository.toLowerCase() === repository.toLowerCase());
     let run = find();
     if (!run) {
@@ -533,11 +538,12 @@ export function createFactoryConditionalMergeCoordinator(
             && ports.triggerIndependentReview
             && readCurrentGate(projectKey, runId, gate.id)
           ) {
-            const reviewKey = `${currentGate.id}:${evaluation.targetHeadOid}`;
-            if (!triggeredReviews.has(reviewKey)) {
-              triggeredReviews.add(reviewKey);
+            const heads = triggeredReviews.get(currentGate.id) ?? new Set<string>();
+            const reviewHead = evaluation.targetHeadOid;
+            if (!heads.has(reviewHead)) {
+              heads.add(reviewHead);
+              triggeredReviews.set(currentGate.id, heads);
               const started = await ports.triggerIndependentReview(nextGate, evaluation.targetHeadOid).catch((error) => {
-                triggeredReviews.delete(reviewKey);
                 ports.onError?.("Failed to start independent review for conditional merge gate", {
                   gateId: currentGate.id,
                   prNumber: currentGate.prNumber,
@@ -546,7 +552,7 @@ export function createFactoryConditionalMergeCoordinator(
                 return false;
               });
               if (started === false) {
-                triggeredReviews.delete(reviewKey);
+                heads.delete(reviewHead);
               }
             }
           }
@@ -756,10 +762,10 @@ export function createFactoryConditionalMergeCoordinator(
     projectKey: string,
     runId: string,
     event: ConditionalMergeTurnEvent,
+    gateId: string,
   ): Promise<void> {
-    const run = engine.readRun(projectKey, runId);
-    const gate = run?.conditionalMergeGate;
-    if (!run || !gate || gate.status !== "waiting_turn") return;
+    const gate = readCurrentGate(projectKey, runId, gateId);
+    if (gate?.status !== "waiting_turn") return;
 
     if (event.status === "started" && event.queueEntryId && gate.queueEntryId === event.queueEntryId && event.turnId) {
       if (gate.turnId === event.turnId) return;
@@ -779,8 +785,7 @@ export function createFactoryConditionalMergeCoordinator(
         && threadKey(entry.event.backend, entry.event.threadId, entry.event.instanceId) === key,
       );
       for (const entry of matchingTerminals) {
-        if (!readCurrentGate(projectKey, runId, updatedGate.id)) break;
-        await applyTurnEventToRun(projectKey, runId, entry.event);
+        await applyTurnEventToRun(projectKey, runId, entry.event, updatedGate.id);
       }
       return;
     }
@@ -809,13 +814,16 @@ export function createFactoryConditionalMergeCoordinator(
     // Always buffer recent turn events so a concurrent armGate awaiting readPolicy
     // or onTransition replays them even when sibling gates are already tracked on the thread.
     bufferRecentTurnEvent(event);
-    const targets = trackedRunsByThread.get(threadKey(event.backend, event.threadId, event.instanceId));
-    if (!targets || targets.length === 0) {
-      return;
+    const thread = threadKey(event.backend, event.threadId, event.instanceId);
+    const keys = event.status === "archived" ? [thread] : [`${thread}:unbound`];
+    if (event.turnId) keys.push(`${thread}:turn:${event.turnId}`);
+    if (event.queueEntryId) keys.push(`${thread}:queue:${event.queueEntryId}`);
+    const targets = new Set<Target>();
+    for (const key of keys) {
+      for (const target of tracked.get(key)?.values() ?? []) targets.add(target);
     }
-
-    for (const target of [...targets]) {
-      await applyTurnEventToRun(target.projectKey, target.runId, event);
+    for (const target of targets) {
+      await applyTurnEventToRun(target.projectKey, target.runId, event, target.gateId);
     }
   }
 
@@ -826,8 +834,8 @@ export function createFactoryConditionalMergeCoordinator(
   }
 
   async function observePrEvent(params: { prNumber: number; repository?: string }): Promise<void> {
-    const runs = engine.listRunsByPrNumber(params.prNumber, 25);
     const repoLower = params.repository?.trim().toLowerCase();
+    const runs = engine.listRunsByPrNumber(params.prNumber, 25, repoLower);
     for (const run of runs) {
       const gate = run.conditionalMergeGate;
       if (!shouldWakeForPrOrReview(gate)) continue;
@@ -836,23 +844,23 @@ export function createFactoryConditionalMergeCoordinator(
     }
   }
 
-  async function observeReviewSettled(params: { projectKey?: string; prNumber: number }): Promise<void> {
-    const runs = engine.listRunsByPrNumber(params.prNumber, 25);
+  async function observeReviewSettled(params: { projectKey?: string; repository?: string; prNumber: number }): Promise<void> {
+    const runs = engine.listRunsByPrNumber(params.prNumber, 25, params.repository);
     for (const run of runs) {
       const gate = run.conditionalMergeGate;
       if (!shouldWakeForPrOrReview(gate)) continue;
       if (params.projectKey && run.projectKey !== params.projectKey) continue;
+      if (params.repository && gate?.repository.toLowerCase() !== params.repository.toLowerCase()) continue;
       await evaluateGate(run.projectKey, run.id);
     }
   }
 
   async function observeThreadReviewSettled(params: { instanceId?: string; backend: string; threadId: string }): Promise<void> {
     ensureHydrated();
-    const targets = trackedRunsByThread.get(threadKey(params.backend, params.threadId, params.instanceId));
-    if (!targets || targets.length === 0) return;
-    for (const target of [...targets]) {
-      const run = engine.readRun(target.projectKey, target.runId);
-      if (shouldWakeForPrOrReview(run?.conditionalMergeGate)) {
+    const targets = tracked.get(threadKey(params.backend, params.threadId, params.instanceId));
+    if (!targets) return;
+    for (const target of [...targets.values()]) {
+      if (shouldWakeForPrOrReview(readCurrentGate(target.projectKey, target.runId, target.gateId))) {
         await evaluateGate(target.projectKey, target.runId);
       }
     }

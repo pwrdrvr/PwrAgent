@@ -1595,6 +1595,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
               if (run.prNumber !== undefined) {
                 await factoryConditionalMergeRef?.observeReviewSettled({
                   projectKey: run.projectKey,
+                  repository: run.repository,
                   prNumber: run.prNumber,
                 });
               }

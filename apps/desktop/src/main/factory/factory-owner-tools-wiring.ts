@@ -684,9 +684,11 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
 
   if (conditionalMerge) {
     ownerSubscriptions.add(service.onPrStatusTransition((event) => {
-      if (!event.pr.number) return;
+      const { provider, org, repo, number } = event.pr;
+      if (provider !== "github.com" || !org || !repo || !number) return;
       void conditionalMerge.observePrEvent({
-        prNumber: event.pr.number,
+        repository: `${org}/${repo}`,
+        prNumber: number,
       }).catch((error) => {
         log.warn("Conditional merge PR observer failed", {
           prNumber: event.pr.number,
