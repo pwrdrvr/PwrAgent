@@ -1036,7 +1036,7 @@ async function replayAnswers(ops: AnswerOp[]) {
         // The page holds each message's provider text minus a lagging suffix.
         const segments = [...provider].map(([id, text], index) => {
           const chars = [...text];
-          return { itemId: id, role: "assistant", origin: "message", offset: 0,
+          return { itemId: id, role: "assistant" as const, origin: "message" as const, offset: 0,
             content: chars.slice(0, Math.max(0, chars.length - (op.lag[index] ?? 0))).join("") };
         });
         const view = feed.capture({
