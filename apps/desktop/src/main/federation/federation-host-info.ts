@@ -2,7 +2,13 @@ import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { FederationHostInfo, FederationLoadStatus } from "@pwragent/shared/contracts/federation";
+import {
+  sanitizeFederationBuildInfo,
+  type FederationBuildInfo,
+  type FederationHostInfo,
+  type FederationLoadStatus,
+} from "@pwragent/shared/contracts/federation";
+import type { AppBuildMetadata } from "../../shared/app-metadata";
 import { getOptionalOwnerHostServices } from "../owner-host";
 import { resolvePwragentRoot } from "../profile";
 import { readAvailableMemoryBytes } from "./federation-available-memory";
@@ -55,21 +61,44 @@ export async function readOrCreateFederationMachineId(options?: {
 }
 
 /**
+ * Derive bounded, path-free federation build diagnostics from the startup
+ * `AppBuildMetadata` captured for local diagnostics. Never exposes `appPath`
+ * or `checkoutPath`.
+ */
+export function federationBuildInfoFromAppBuildMetadata(
+  metadata: Partial<AppBuildMetadata> | undefined,
+): FederationBuildInfo | undefined {
+  return sanitizeFederationBuildInfo(metadata?.buildIdentity);
+}
+
+/**
  * Static host facts advertised to enrolled federation peers.
  * `diskFreeBytes` measures the volume holding the PwrAgent root and is a
  * point-in-time snapshot — callers re-collect on reconnect/broadcast rather
- * than treating it as live.
+ * than treating it as live. Build diagnostics come from startup metadata and
+ * are never re-read from a moving checkout.
  */
 export async function collectFederationHostInfo(options?: {
   rootDir?: string;
   detectVirtualMachine?: () => Promise<boolean | undefined>;
   appVersion?: string;
+  buildMetadata?: Partial<AppBuildMetadata>;
+  readBuildMetadata?: () => Promise<Partial<AppBuildMetadata> | undefined>;
   isOutpost?: boolean;
   detectOutpostInstall?: () => OutpostInstallEnvironment;
 }): Promise<FederationHostInfo> {
   const rootDir = options?.rootDir ?? resolvePwragentRoot();
   const hostServices = getOptionalOwnerHostServices();
-  const appVersion = (options?.appVersion ?? hostServices?.application.getVersion())?.trim() || undefined;
+  const buildMetadataPending: Promise<Partial<AppBuildMetadata> | undefined> =
+    options?.buildMetadata !== undefined
+      ? Promise.resolve(options.buildMetadata)
+      : options?.readBuildMetadata
+        ? options.readBuildMetadata().catch(() => undefined)
+        : hostServices?.application.getBuildMetadata
+          ? hostServices.application.getBuildMetadata().catch(() => undefined)
+          : hostServices?.application.isPackaged === true
+            ? Promise.resolve({ buildIdentity: { kind: "packaged" } })
+            : Promise.resolve(undefined);
   const isOutpost = options?.isOutpost ?? Boolean(hostServices?.runtimePolicy);
   const outpostInstall = isOutpost
     ? (options?.detectOutpostInstall ?? detectOutpostInstallEnvironment)()
@@ -86,9 +115,19 @@ export async function collectFederationHostInfo(options?: {
   } catch {
     diskFreeBytes = undefined;
   }
-  const virtualMachine = await virtualMachinePending;
+  const [virtualMachine, buildMetadata] = await Promise.all([
+    virtualMachinePending,
+    buildMetadataPending,
+  ]);
+  const appVersion = (
+    options?.appVersion
+    ?? buildMetadata?.applicationVersion
+    ?? hostServices?.application.getVersion()
+  )?.trim() || undefined;
+  const build = federationBuildInfoFromAppBuildMetadata(buildMetadata);
   return {
     ...(appVersion ? { appVersion } : {}),
+    ...(build ? { build } : {}),
     ...(isOutpost
       ? {
           outpost: {

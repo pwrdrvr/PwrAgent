@@ -7,6 +7,7 @@ import { createOpenThreadInUi } from "./native-voice/open-thread-in-ui";
 import { getDesktopFederationRuntime } from "../federation/federation-runtime";
 import { createStorageMaintenanceView } from "./storage-maintenance-window";
 import { app, BrowserWindow, dialog, nativeImage, safeStorage, shell } from "electron";
+import { resolveAppBuildMetadata } from "./app-build-metadata";
 import { openExternal, openPath } from "./open-external";
 import type { OwnerHostServices } from "../owner-host";
 import { broadcastAppearanceChange } from "./appearance-broadcast";
@@ -52,6 +53,7 @@ export function createDesktopOwnerHostServices(): OwnerHostServices {
     application: {
       getVersion: () => app.getVersion(),
       get isPackaged() { return app.isPackaged; },
+      getBuildMetadata: () => resolveAppBuildMetadata(),
       getPath: (name) => app.getPath(name),
       relaunch: relaunchDesktop,
       quit: () => app.quit(),

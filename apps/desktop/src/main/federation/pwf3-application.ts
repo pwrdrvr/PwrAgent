@@ -17,7 +17,12 @@ import { PeerDirectoryPublisher } from "@pwragent/federation/pwf3-navigation/dir
 import { resize, tcpClose, tcpOpen, writeRealtime } from "@pwragent/federation/pwf3-streams/realtime-io";
 import type { FrameObserver, Session } from "@pwragent/federation/pwf3-transport/session";
 import type { ThreadDependency } from "@pwragent/shared/contracts/thread-dependencies";
-import type { FederationCapability, FederationPeerSummary, FederationRequestEnvelope } from "@pwragent/shared/contracts/federation";
+import {
+  HOST_BUILD_IDENTITY_CAPABILITY,
+  type FederationCapability,
+  type FederationPeerSummary,
+  type FederationRequestEnvelope,
+} from "@pwragent/shared/contracts/federation";
 import { getDesktopNavigationQueryPool } from "../app-server/navigation-query-pool";
 import { CollectionRevisions, LiveCollections } from "../app-server/pwf3-live-collections";
 import { localAttentionOrder } from "../app-server/pwf3-attention-order";
@@ -52,6 +57,7 @@ interface Host extends NativeHost {
   sessionOpened?(session: Session, direction: "incoming" | "outgoing"): FrameObserver | undefined;
   canPublishDirectory?(): boolean;
   publishedDirectory?(principal: string): DirectoryRow[];
+  supportsHostBuild?(peer: string): boolean;
   installDirectory?(peer: string, entries: readonly PeerDirectoryEntry[], removes?: readonly string[]): void;
   directory(peer: string): FederationPeerSummary[];
   callbacks(peer: string): Callbacks;
@@ -931,7 +937,16 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         publish(change: DirectoryChange, encoded: Map<string, Uint8Array>) {
           if (byPeer.get(peer) !== session || session.signal.aborted || !(session.receiveScopes & Pwf3GrantScope.SCOPE_NAV_READ)
             || host.routing?.revoked(peer) || !host.capabilities(peer, upstream)?.includes("thread_navigation")) return;
-          directory.publish(change.upserts.map(nativeEntry), change.removes, encoded, navigation.hasInterest);
+          const includeHostBuild = Boolean(
+            host.supportsHostBuild?.(peer)
+            ?? host.capabilities(peer, upstream)?.includes(HOST_BUILD_IDENTITY_CAPABILITY),
+          );
+          directory.publish(
+            change.upserts.map(row => nativeEntry(row, { includeHostBuild })),
+            change.removes,
+            encoded,
+            navigation.hasInterest,
+          );
           navigation.directoryReady();
         },
       };

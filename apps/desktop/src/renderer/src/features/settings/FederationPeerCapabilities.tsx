@@ -104,6 +104,8 @@ const FEDERATION_CAPABILITY_LABELS: Record<FederationCapability, string> = {
   // Federated Factory reads and actions ride on thread_navigation and turn_control.
   factory_federation_v1: "",
   factory_federation_v2: "",
+  // Host build diagnostics on PWF3 directory entries are negotiation, not a remote action.
+  host_build_identity_v1: "",
 };
 
 /**

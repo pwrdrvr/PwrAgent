@@ -20,7 +20,7 @@ import type {
   PwrAgentFactoryResponse,
 } from "@pwragent/shared/contracts/factory-tools";
 import type { WindowShowThreadRequest } from "../shared/window-show-thread";
-import type { AppUpdateCancelResult, AppUpdateCheckResult, AppUpdateInstallResult, AppUpdateNotice, AppUpdateStatus } from "../shared/app-metadata";
+import type { AppBuildMetadata, AppUpdateCancelResult, AppUpdateCheckResult, AppUpdateInstallResult, AppUpdateNotice, AppUpdateStatus } from "../shared/app-metadata";
 import type { ClaudeSessionReaderChild } from "./claude/claude-session-reader-contracts";
 import type { TerminalOutputSource } from "./terminal/terminal-output-reader";
 import type { OwnerReplayClients } from "./testing/replay-clients";
@@ -89,7 +89,14 @@ export interface OwnerHostServices {
   };
   /** Read-only adapter for local desktop integrated terminals; headless hosts omit it. */
   localTerminalOutputSource?: (ownerInstanceId: () => string) => TerminalOutputSource | undefined;
-  application: { getVersion(): string; isPackaged: boolean; getPath(name: "downloads"): string; relaunch(): void; quit(): void };
+  application: {
+    getVersion(): string;
+    isPackaged: boolean;
+    getBuildMetadata?(): Promise<AppBuildMetadata>;
+    getPath(name: "downloads"): string;
+    relaunch(): void;
+    quit(): void;
+  };
   secrets: SettingsSecretEncryption<Buffer>;
   links: { openExternal(url: string): Promise<void>; openPath(path: string): Promise<string>; showItemInFolder(path: string): void; trashItem(path: string): Promise<void> };
   images: {

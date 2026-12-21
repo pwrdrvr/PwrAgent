@@ -13,11 +13,16 @@ restart. Never log or export prompt text, thread content, or credentials.
 
 Call `get_federation_telemetry` first to diagnose traffic right away:
 
+- `localAppVersion` and `localBuild`: this instance's startup version and build
+  diagnostics (`kind`: `"packaged"` or `"development"`, plus startup `commitSha`
+  and optional `branch` or `detachedHead` for development builds, captured once
+  at startup without local paths).
 - `peers`: per-peer active protocol (`pwf3`, `legacy`, `relayed`, or
-  `disconnected`), `protocolVersion`, `appVersion`, `zstdEnabled`,
-  `pwf3Features`, `pwf3Profiles`, `uptimeMs`, `transfer` (wire bytes & frame
-  totals), and `compression` (`wireBytesSent/Received`,
-  `uncompressedBytesSent/Received`, `savedBytesSent/Received`).
+  `disconnected`), `protocolVersion`, `appVersion`, `build` (sanitized remote
+  startup build identity when advertised), `zstdEnabled`, `pwf3Features`,
+  `pwf3Profiles`, `uptimeMs`, `transfer` (wire bytes & frame totals), and
+  `compression` (`wireBytesSent/Received`, `uncompressedBytesSent/Received`,
+  `savedBytesSent/Received`).
 - `recentTraffic60s.topTalkers`: rolling 60-second breakdown grouped by
   `peerId`, `protocol`, `direction`, `lane`, `frameType`, and `method`, sorted
   by `wireBytes` descending.
@@ -175,6 +180,20 @@ session lifecycle / reset / refusal events to `/v1/logs`:
 For attribution, select one process instance and match `peers[].otlpPeer` in
 `get_federation_telemetry` to the chart labels. The first 64 machines receive
 opaque aliases for that process lifetime. Additional peers share `other`.
+
+Build diagnostics in OTLP stay strictly low-cardinality and privacy-bounded:
+
+- Exported resource attributes on `/v1/metrics`, `/v1/logs`, and `/v1/traces`
+  carry local startup identity: `service.version`, `pwragent.build.kind`
+  (`packaged` or `development`), and for development builds
+  `pwragent.build.commit` and `pwragent.build.detached_head`.
+- Connection lifecycle log events (`federation.pwf3.session.*`,
+  `federation.legacy.session.*`, and `federation.peer.identity`) carry the
+  opaque `peer` alias alongside `peer.version`, `peer.build.kind`,
+  `peer.build.commit`, and `peer.build.detached_head`.
+- Local paths, branch names, raw peer IDs, and per-frame build labels are never
+  exported to OTLP. Use `get_federation_telemetry` or local diagnostics when
+  you need sanitized development branch names.
 
 - `pwragent.federation.peer.wire.bytes` and `pwragent.federation.peer.frames`
   break down the existing totals by physical `peer`, `protocol` and `direction`.

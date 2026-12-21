@@ -12,6 +12,7 @@ import {
   filterKnownFederationCapabilities,
   isFederationGatewayEndpointUrl,
   isFederationInstanceId,
+  sanitizeFederationHostInfo,
 } from "@pwragent/shared/contracts/federation";
 import {
   verifyFederationMessageSignature,
@@ -234,7 +235,7 @@ export function completeFederationEnrollment(params: {
     endpoint: params.peer.endpoint ?? enrollment.endpoint,
     profileName: params.peer.profileName,
     notes: params.peer.notes?.trim() || undefined,
-    host: params.peer.host,
+    host: sanitizeFederationHostInfo(params.peer.host),
     receiverPermissions: params.peer.receiverPermissions,
     lastConnectedAt: params.now,
     lastActivityAt: params.now,
@@ -349,13 +350,21 @@ export function authenticateFederationReconnect(params: {
     };
   }
 
+  const preservedHostWithoutBuild = peer.host?.build !== undefined
+    ? (() => {
+        const { build: _staleBuild, ...rest } = peer.host;
+        return rest;
+      })()
+    : peer.host;
   const connectedPeer: FederationPeerSummary & { pinnedPublicKeyPem?: string } = {
     ...peer,
     label: params.label?.trim() || peer.label,
     profileName: params.profileName?.trim() || peer.profileName,
     notes:
       params.notes === undefined ? peer.notes : params.notes.trim() || undefined,
-    host: params.host ?? peer.host,
+    host: params.host !== undefined
+      ? sanitizeFederationHostInfo(params.host)
+      : preservedHostWithoutBuild,
     receiverPermissions: params.receiverPermissions,
     // Stored capabilities are informational, not an allowlist: refresh
     // them to what the peer's current build advertises so peer cards and

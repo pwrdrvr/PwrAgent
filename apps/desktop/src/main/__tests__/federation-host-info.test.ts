@@ -109,4 +109,70 @@ describe("federation host info", () => {
     expect(load.diskFreeBytes).toBeUndefined();
     expect(load.availableMemoryBytes).toBeGreaterThan(0);
   });
+
+  it("derives path-free build diagnostics from startup metadata without rereading a moving checkout", async () => {
+    const rootDir = makeRoot();
+    let reads = 0;
+    const startupPromise = Promise.resolve({
+      applicationVersion: "1.6.33",
+      buildIdentity: {
+        kind: "development" as const,
+        appPath: "/Users/operator/private-repo/apps/desktop",
+        checkoutPath: "/Users/operator/private-repo",
+        commitSha: "B565DFDC1234567890ABCDEF1234567890ABCDEF",
+        branch: "feat/build-diagnostics",
+      },
+    });
+    const readBuildMetadata = () => {
+      reads += 1;
+      return startupPromise;
+    };
+
+    const first = await collectFederationHostInfo({ rootDir, readBuildMetadata });
+    const second = await collectFederationHostInfo({ rootDir, readBuildMetadata });
+
+    expect(reads).toBe(2);
+    expect(first.appVersion).toBe("1.6.33");
+    expect(first.build).toEqual({
+      kind: "development",
+      commitSha: "b565dfdc1234567890abcdef1234567890abcdef",
+      branch: "feat/build-diagnostics",
+    });
+    expect(second.build).toEqual(first.build);
+    expect(JSON.stringify(first)).not.toContain("/Users/operator");
+    expect(JSON.stringify(first)).not.toContain("checkoutPath");
+    expect(JSON.stringify(first)).not.toContain("appPath");
+  });
+
+  it("emits packaged build kind without git fields and handles detached HEAD", async () => {
+    const rootDir = makeRoot();
+    const packaged = await collectFederationHostInfo({
+      rootDir,
+      buildMetadata: {
+        applicationVersion: "1.6.33",
+        buildIdentity: { kind: "packaged" },
+      },
+    });
+    expect(packaged.build).toEqual({ kind: "packaged" });
+
+    const detached = await collectFederationHostInfo({
+      rootDir,
+      buildMetadata: {
+        applicationVersion: "1.6.33",
+        buildIdentity: {
+          kind: "development",
+          appPath: "/repo/apps/desktop",
+          checkoutPath: "/repo",
+          commitSha: "0123456789abcdef",
+          detachedHead: true,
+          branch: "should-not-appear",
+        },
+      },
+    });
+    expect(detached.build).toEqual({
+      kind: "development",
+      commitSha: "0123456789abcdef",
+      detachedHead: true,
+    });
+  });
 });
