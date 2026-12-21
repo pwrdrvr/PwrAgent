@@ -56,6 +56,21 @@ export async function readFederationPinnedSnapshot(
       let patchBytes = 0;
       let bytes = 0;
       let pages = 0;
+      const getPage = backend.getNavigationQueryPage.bind(backend);
+      const read = async (request: FederationNavigationPageRequest): Promise<FederationNavigationPageResult> => {
+        rpcOptions.signal?.throwIfAborted();
+        if (++pages > 256 || (rpcOptions.deadlineAt !== undefined && Date.now() >= rpcOptions.deadlineAt)) {
+          throw new Error("Pinned navigation pagination exceeded its page/deadline budget.");
+        }
+        const wire = await getPage(request, rpcOptions);
+        rpcOptions.signal?.throwIfAborted();
+        const pageBytes = Buffer.byteLength(JSON.stringify(wire), "utf8");
+        bytes += pageBytes;
+        if (pageBytes > NAVIGATION_QUERY_MAX_RESULT_BYTES || bytes > 16 * 1024 * 1024) {
+          throw new Error("Pinned navigation returned an oversized collection.");
+        }
+        return wire;
+      };
       // The pin cache must use the same owner projection as visible rows.
       // The retired descendant-snapshot RPC leaves persisted unread flags
       // stuck forever on peers that correctly reject that old protocol.
@@ -73,10 +88,6 @@ export async function readFederationPinnedSnapshot(
         let revision: string | undefined;
         const cursors = new Set<string>();
         do {
-          rpcOptions.signal?.throwIfAborted();
-          if (++pages > 256 || (rpcOptions.deadlineAt !== undefined && Date.now() >= rpcOptions.deadlineAt)) {
-            throw new Error("Pinned navigation pagination exceeded its page/deadline budget.");
-          }
           // Continuations belong to an immutable generation. Never offer a prior
           // generation's first page as their base or retain a partial group.
           const offer = pageDeltas && state && !cursor;
@@ -87,13 +98,19 @@ export async function readFederationPinnedSnapshot(
             ...(cursor ? { cursor } : baseline ? { completeBaselineRevision: baseline.revision } : {}),
             ...(offer && { ownerPageBase: baseline?.patchBase?.token ?? "" }),
           };
-          const wire: FederationNavigationPageResult = await backend.getNavigationQueryPage(request, rpcOptions);
-          rpcOptions.signal?.throwIfAborted();
-          const pageBytes = Buffer.byteLength(JSON.stringify(wire), "utf8");
-          bytes += pageBytes;
-          const page = wire.ownerPagePatch && offer ? expandOwnerPage(wire, baseline?.patchBase) : wire;
-          if (!page || (wire.ownerPagePatch && !offer)) {
-            throw new Error("Pinned navigation returned an invalid page patch.");
+          let wire = await read(request);
+          let page: NavigationQueryPage | undefined = wire;
+          if (wire.ownerPagePatch) {
+            if (!offer) throw new Error("Pinned navigation returned an unexpected page patch.");
+            page = expandOwnerPage(wire, baseline?.patchBase);
+            if (!page) {
+              // Repair once, without either proof. Charge both replies to the
+              // same collection and never install a second dependent delta.
+              const { completeBaselineRevision: _revision, ...fresh } = request;
+              wire = await read({ ...fresh, ownerPageBase: "" });
+              page = expandOwnerPage(wire);
+              if (!page) throw new Error("Pinned navigation returned an invalid page patch.");
+            }
           }
           if (page.coverage.state === "checking") throw new PinnedNavigationCoveragePending();
           if (page.coverage.state !== "complete") {
@@ -104,8 +121,7 @@ export async function readFederationPinnedSnapshot(
           if (page.unchanged) {
             if (!baseline || cursor || page.protocol !== 2 || !page.complete || page.nextCursor !== undefined
               || page.rangeUnchanged || page.entries.length || page.directories?.length || page.modelGroups?.length
-              || page.queryKey !== baseline.queryKey || page.countsRevision !== baseline.revision
-              || pageBytes > NAVIGATION_QUERY_MAX_RESULT_BYTES || bytes > 16 * 1024 * 1024) {
+              || page.queryKey !== baseline.queryKey || page.countsRevision !== baseline.revision) {
               throw new Error("Pinned navigation returned an invalid unchanged baseline.");
             }
             batchThreads.push(...baseline.threads);
@@ -118,8 +134,7 @@ export async function readFederationPinnedSnapshot(
             break;
           }
           if (page.protocol !== 2 || page.rangeUnchanged
-            || pageBytes > NAVIGATION_QUERY_MAX_RESULT_BYTES || page.entries.length > NAVIGATION_QUERY_MAX_PAGE_ROWS
-            || bytes > 16 * 1024 * 1024 || (revision !== undefined && revision !== pageRevision)
+            || page.entries.length > NAVIGATION_QUERY_MAX_PAGE_ROWS || (revision !== undefined && revision !== pageRevision)
             || (!page.complete && (!page.nextCursor || cursors.has(page.nextCursor)))
             || (page.complete && page.nextCursor !== undefined)) {
             throw new Error("Pinned navigation returned an oversized, incomplete or inconsistent collection.");

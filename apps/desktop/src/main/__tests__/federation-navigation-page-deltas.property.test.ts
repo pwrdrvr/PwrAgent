@@ -352,8 +352,8 @@ function mountedGroup(size: number, negotiated = true, beforeIndex?: () => Promi
     f.threads[1] = { ...f.threads[1]!, title };
     f.publish();
   };
-  const read = (backend: Pick<FederationRemoteBackendClient, "getNavigationQueryPage"> = viewer.backend) =>
-    readFederationPinnedSnapshot(backend, ["codex:0"], {}, state, negotiated);
+  const read = (backend: Pick<FederationRemoteBackendClient, "getNavigationQueryPage"> = viewer.backend, deadlineAt?: number) =>
+    readFederationPinnedSnapshot(backend, ["codex:0"], { deadlineAt }, state, negotiated);
   return { ...viewer, read, edit };
 }
 
@@ -389,9 +389,62 @@ it("never offers a partial pin group as a baseline for a continuation", async ()
   expect(new Set(next.threads.map(row => row.id)).size).toBe(104);
   expect(next.threads.find(row => row.id === "1")?.title).toBe("changed");
   expect(group.results.map(page => page.entries.length)).toEqual([100, 4, 100, 4]);
-  expect(group.results[3]!.ownerPagePatch).toBeUndefined();
+  for (const page of group.results) expect(page.ownerPagePatch).toBeUndefined();
   expect((await group.read()).threads).toEqual(next.threads);
   expect(group.results.at(-1)!.unchanged).toBe(true);
+});
+
+it("can use the previous complete page when a mounted group grows past the page limit", async () => {
+  const f = fixture(100);
+  const viewer = f.connect("viewer");
+  const state: PinnedNavigationReadState = new Map();
+  const read = () => readFederationPinnedSnapshot(viewer.backend, ["codex:0"], {}, state, true);
+  for (let i = 1; i < 100; i++) f.threads[i] = { ...f.threads[i]!, parentThreadId: "0", parentThreadBackend: "codex" };
+  f.publish();
+  await read();
+  f.threads.push({ ...f.threads[1]!, id: "new" });
+  f.publish();
+  expect((await read()).threads).toHaveLength(101);
+  expect(viewer.results[1]!.complete).toBe(false);
+  expect(viewer.results[1]!.ownerPagePatch?.base).toBe(viewer.results[0]!.ownerPagePatch!.token);
+  expect(viewer.results[2]!.ownerPagePatch).toBeUndefined();
+});
+
+it.each([false, true])("repairs an invalid pin delta at most once (bad replacement %s)", async badReplacement => {
+  const group = mountedGroup(8);
+  await group.read();
+  group.edit("changed");
+  const sent: FederationNavigationPageRequest[] = [];
+  const read = group.read({ getNavigationQueryPage: async request => {
+    sent.push(request);
+    const wire = await group.backend.getNavigationQueryPage(request);
+    if (sent.length === 2 && !badReplacement) return wire;
+    return { ...wire, ownerPagePatch: { ...wire.ownerPagePatch!, slots: { 0: 1000 } } };
+  } });
+  if (badReplacement) await expect(read).rejects.toThrow("invalid page patch");
+  else expect((await read).threads.find(row => row.id === "1")?.title).toBe("changed");
+  expect(sent).toHaveLength(2);
+  expect(sent[0]!.ownerPageBase).toBeTruthy();
+  expect(sent[1]!.ownerPageBase).toBe("");
+  expect(sent[1]).not.toHaveProperty("completeBaselineRevision");
+  expect(group.requests()).toBe(3);
+});
+
+it("charges the invalid pin reply against the original deadline before requesting a repair", async () => {
+  const clock = createSimulatedClock();
+  try {
+    const group = mountedGroup(8);
+    await group.read();
+    group.edit("late");
+    await expect(group.read({ getNavigationQueryPage: async request => {
+      const wire = await group.backend.getNavigationQueryPage(request);
+      clock.advance(50);
+      return { ...wire, ownerPagePatch: { ...wire.ownerPagePatch!, slots: { 0: 1000 } } };
+    } }, clock.now() + 50)).rejects.toThrow("page/deadline budget");
+    expect(group.requests()).toBe(2);
+  } finally {
+    clock.restore();
+  }
 });
 
 it("keeps the viewer's confirmed base through a lost pin reply", async () => {

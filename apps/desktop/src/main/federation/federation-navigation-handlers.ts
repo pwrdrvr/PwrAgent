@@ -102,7 +102,9 @@ export function registerNavigationBackendHandlers(params: {
         const page = await read({ ...request,
           completeBaselineRevision: pins || ownerPageBase === "" ? request.completeBaselineRevision : undefined,
           retainedRange: undefined, windowPageBase: undefined });
-        if (page.unchanged) return page;
+        // The pin cache retains only complete groups. A group growing past
+        // one page may still reuse the complete base it just outgrew.
+        if (page.unchanged || (pins && !page.complete && ownerPageBase === "")) return page;
         return deltas.encode(envelope.sourceInstanceId, connection, { ...request, ownerPageBase }, page);
       }
       return read(request);
