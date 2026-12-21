@@ -76,7 +76,7 @@
     "@modelcontextprotocol/sdk": "^1.30.0",
     "@napi-rs/canvas": "1.2.1",
     "@octokit/graphql": "^9.0.3",
-    "@peculiar/x509": "^2.0.0",
+    "@peculiar/x509": "^3.1.0",
     "@pwragent/agent-tools": "workspace:*",
     "@pwragent/federation": "workspace:*",
     "@pwragent/messaging-interface": "workspace:*",
