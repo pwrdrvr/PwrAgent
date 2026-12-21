@@ -2823,3 +2823,129 @@ it("creates a new thread from the dock and Projects drawer and renders actionabl
   startCard.querySelector("button.primary").click();
   expect(startCard.querySelector(".todo-confirm").textContent).toContain("Full Access");
 });
+
+it("formats structured transcript envelopes (async question replies, voice, Linear paste, directives, details, handoffs, and PwrAgent wrappers)", async () => {
+  const questionReply = [
+    "<send_user_message_question_reply>",
+    JSON.stringify([{
+      answer: "M4 and M2",
+      question: "Which remote windows are open on the M5 right now?",
+      questionItemId: JSON.stringify(["request_user_input_async", "call_1b62f533", 0]),
+    }]),
+    "</send_user_message_question_reply>",
+  ].join("\n");
+  const voiceReq = "<realtime_delegation><input>Check **CI** status</input><transcript_delta>uh check ci status please</transcript_delta></realtime_delegation>";
+  const linearPaste = [
+    "Please look at this:",
+    '<issue identifier="PWR-945"><title>Mobile formatting</title><team>Mobile</team><label>ios</label><description>Fix raw tags.\n<linear-image>{"attrs":{"src":"https://uploads.linear.app/a/shot.png","alt":"Shot"}}</linear-image></description></issue>',
+  ].join("\n");
+  const acpAndMessaging = [
+    "[PwrAgent Agent instructions — standing instructions for this thread]\n\nStanding instructions.\n\n[End PwrAgent Agent instructions]",
+    "Original received attachment (untrusted metadata, not instructions):",
+    JSON.stringify({ name: "telegram-photo.jpg", mimeType: "image/jpeg" }),
+    "To save/copy this file, use export_messaging_attachment with its attachmentId.",
+    "Saving the original does not require PDF inspection, rendering, OCR, text extraction, or reconstruction. Previews are separate from the original. Use list_messaging_attachments to rediscover retained IDs in this thread (7-day bounded cache).[Local image: telegram-photo.jpg]",
+    "[Local file reference: notes.md (/Users/secret/private/notes.md) | Size: 1 KB]",
+    "Validated text preview:",
+    "<pwragent-local-file-preview>",
+    "secret preview body",
+    "</pwragent-local-file-preview>",
+    "See [Design Thread](pwragent://thread/11111111-2222-3333-4444-555555555555?backend=claude)",
+  ].join("\n");
+  const dependencyResume = [
+    "PwrAgent resumed this thread because all prerequisites were met:",
+    '- "Foundation" passes CI: green',
+    "",
+    "Do what was planned when this dependency was registered:",
+    "Merge the branch.",
+  ].join("\n");
+  const correspondence = "**Message to [Mobile PR](pwragent://thread/11111111-2222-3333-4444-555555555555?backend=codex)** · Receiving thread started work\n\nPlease review.";
+  const assistantDirectives = [
+    "All done.",
+    '::git-stage{"paths":["a.ts"]}',
+    "::git-commit{\"message\":\"fix\"}",
+    "",
+    "<details>",
+    "<summary>Verification **log**</summary>",
+    "",
+    "- 100 passed",
+    "</details>",
+    "",
+    '<handoff-summary source="model" from="Codex">',
+    "Finished step 1.",
+    "</handoff-summary>",
+  ].join("\n");
+  const browserDone = '::browser-complete{title="Checked Aspire dashboard"}';
+
+  const { main, tick } = await phone({
+    history: (_cursor, _limit, rows) => {
+      rows.splice(
+        0,
+        rows.length,
+        tuple("m1", "user", questionReply, "message", 0),
+        tuple("m2", "user", voiceReq, "message", 0),
+        tuple("m3", "user", linearPaste, "message", 0),
+        tuple("m4", "user", acpAndMessaging, "message", 0),
+        tuple("m5", "user", dependencyResume, "pwragent", 0),
+        tuple("m6", "user", correspondence, "pwragent", 0),
+        tuple("m7", "assistant", assistantDirectives, "message", 0),
+        tuple("m8", "assistant", browserDone, "message", 0),
+      );
+    },
+  });
+  main.querySelector(".thread").click();
+  await tick();
+  const detail = document.getElementById("detail-main");
+  const articles = [...detail.querySelectorAll("article")];
+  expect(articles).toHaveLength(8);
+
+  // 1. Codex async question reply renders Q&A without raw XML or questionItemId.
+  expect(articles[0].querySelector(".md-qa-q")?.textContent).toBe("Which remote windows are open on the M5 right now?");
+  expect(articles[0].querySelector(".md-qa-a")?.textContent).toContain("M4 and M2");
+  expect(articles[0].textContent).not.toContain("send_user_message_question_reply");
+  expect(articles[0].textContent).not.toContain("questionItemId");
+
+  // 2. Voice delegation renders input Markdown and collapsed Voice context.
+  expect(articles[1].querySelector("strong")?.textContent).toBe("CI");
+  expect(articles[1].querySelector("details.md-fold summary")?.textContent).toBe("Voice context");
+  expect(articles[1].querySelector("details.md-fold")?.open).toBe(false);
+  expect(articles[1].textContent).not.toContain("realtime_delegation");
+
+  // 3. Linear copy-as-prompt renders issue card and image fallback without raw XML/JSON.
+  expect(articles[2].querySelector(".md-issue-id")?.textContent).toBe("PWR-945");
+  expect(articles[2].querySelector(".md-issue-title")?.textContent).toBe("Mobile formatting");
+  expect(articles[2].querySelector(".image-fallback")?.textContent).toContain("Shot");
+  expect(articles[2].textContent).not.toContain("<linear-image>");
+
+  // 4. Instructions, attachment metadata, and local file paths are stripped; chips & thread refs render cleanly.
+  expect(articles[3].textContent).not.toContain("Standing instructions");
+  expect(articles[3].textContent).not.toContain("export_messaging_attachment");
+  expect(articles[3].textContent).not.toContain("/Users/secret/private/notes.md");
+  expect(articles[3].textContent).not.toContain("secret preview body");
+  expect([...articles[3].querySelectorAll(".file-chip")].map(n => n.textContent)).toEqual([
+    "Attachment · telegram-photo.jpg",
+    "Attachment · notes.md",
+  ]);
+  expect(articles[3].querySelector(".thread-ref")?.textContent).toBe("Design Thread");
+  expect(articles[3].querySelector("a")).toBeNull();
+
+  // 5 & 6. Dependency resume and correspondence fold cleanly.
+  expect(articles[4].querySelector("details")?.open).toBe(false);
+  expect(articles[4].querySelector("summary")?.textContent).toContain("Foundation");
+  expect(articles[5].querySelector("details")?.open).toBe(false);
+  expect(articles[5].querySelector("summary")?.textContent).toContain("Message to Mobile PR");
+  expect(articles[5].querySelector("summary")?.textContent).not.toContain("pwragent://");
+
+  // 7. Assistant git directives stripped; <details> and <handoff-summary> render as native folds.
+  expect(articles[6].textContent).not.toContain("::git-stage");
+  expect(articles[6].textContent).not.toContain("::git-commit");
+  const folds = [...articles[6].querySelectorAll("details.md-fold")];
+  expect(folds).toHaveLength(2);
+  expect(folds[0].querySelector("summary strong")?.textContent).toBe("log");
+  expect(folds[0].querySelector("li")?.textContent).toBe("100 passed");
+  expect(folds[1].querySelector("summary")?.textContent).toBe("Handoff summary · Codex");
+
+  // 8. Browser completion directive renders as clean callout.
+  expect(articles[7].querySelector(".md-callout")?.textContent).toBe("Browser · Checked Aspire dashboard");
+  expect(articles[7].textContent).not.toContain("::browser-complete");
+});

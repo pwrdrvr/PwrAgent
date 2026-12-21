@@ -907,3 +907,48 @@ it("property (Card 2): GFM Markdown renderer is strictly XSS-safe, protocol-safe
     globalThis.document = prevDoc;
   }
 });
+
+// Property: Codex async question replies never leak raw XML/JSON wrapper syntax
+// and always preserve every question and answer safely without unsafe DOM/hrefs.
+it("property: structured Codex async question replies render cleanly without leaking envelope markup", async () => {
+  const { messageArticle } = await import("../apps/ios/transcript");
+  const { formatCodexAsyncQuestionReply, codexAsyncQuestionItemId } = await import("../packages/shared/src/codex-async-questions");
+  const { JSDOM } = await import("jsdom");
+  const dom = new JSDOM("<!doctype html><html><body></body></html>");
+  const prevDoc = globalThis.document;
+  globalThis.document = dom.window.document;
+  try {
+    const nonBlank = fc.string({ minLength: 1, maxLength: 80 }).filter(s => s.trim().length > 0 && !s.includes("\r") && !s.includes("\n"));
+    const qaArb = fc.array(
+      fc.record({
+        question: nonBlank,
+        answer: nonBlank,
+      }),
+      { minLength: 1, maxLength: 6 },
+    );
+    fc.assert(fc.property(qaArb, fc.boolean(), (items, withIdePrefix) => {
+      const formatted = formatCodexAsyncQuestionReply(items.map((item, idx) => ({
+        questionItemId: codexAsyncQuestionItemId("call_test", idx),
+        question: item.question,
+        answer: item.answer,
+      })));
+      expect(formatted).toBeTruthy();
+      const raw = withIdePrefix
+        ? `# Context from my IDE setup:\nfoo\n## My request for Codex:\n${formatted}`
+        : formatted;
+      const article = messageArticle("user", "message", raw, false, () => {});
+      expect(article.querySelector("script, iframe, img, style, object, embed")).toBeNull();
+      expect(article.textContent).not.toContain("<send_user_message_question_reply>");
+      expect(article.textContent).not.toContain("questionItemId");
+      const renderedQuestions = [...article.querySelectorAll(".md-qa-q")].map(n => n.textContent);
+      expect(renderedQuestions).toEqual(items.map(i => i.question));
+      const renderedAnswers = [...article.querySelectorAll(".md-qa-a")].map(n => n.textContent?.trim());
+      expect(renderedAnswers).toEqual(items.map(i => i.answer.trim()));
+      for (const a of article.querySelectorAll("a")) {
+        expect(a.getAttribute("href")?.startsWith("https://")).toBe(true);
+      }
+    }), { numRuns: 50 });
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});

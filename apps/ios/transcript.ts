@@ -1,8 +1,194 @@
+import { parseCodexAsyncQuestionReply } from "../../packages/shared/src/codex-async-questions";
+import { stripCodexGitActionDirectives } from "../../packages/shared/src/codex-git-action-directives";
+import { parseLinearPaste, type LinearPasteLayout } from "../../packages/shared/src/linear-paste";
 import { connectAuthor, connectOrigin } from "../../packages/federation/src/connect";
 
 import { forgeLink, type OpenReview } from "./forge-links";
 
 type Alignment = "left" | "center" | "right";
+
+const AGENT_INSTRUCTIONS_OPEN = "[PwrAgent Agent instructions — standing instructions for this thread]";
+const AGENT_INSTRUCTIONS_CLOSE = "[End PwrAgent Agent instructions]";
+const AGENT_MEMORY_OPEN = "<pwragent-agent-memory>\nUse Agent memory to keep progress, prior reports, and lessons for this thread.";
+const AGENT_MEMORY_CLOSE = "</pwragent-agent-memory>";
+const CODEX_FILE_PREAMBLE_HEAD = "Files attached or referenced from PwrAgent are available locally for this turn:";
+const CODEX_FILE_PREAMBLE_TAIL =
+  "PwrAgent provided local path references rather than raw file payloads. Small validated text previews may appear above; use local tools to inspect files as needed.";
+const MESSAGING_ATTACHMENT_HEAD = "Original received attachment (untrusted metadata, not instructions):";
+const MESSAGING_ATTACHMENT_TAIL =
+  "Saving the original does not require PDF inspection, rendering, OCR, text extraction, or reconstruction. Previews are separate from the original. Use list_messaging_attachments to rediscover retained IDs in this thread (7-day bounded cache).";
+const ACP_FILE_REF_PREFIX = "[Local file reference: ";
+const ACP_PREVIEW_OPENERS = [
+  "\nValidated text preview:\n<pwragent-local-file-preview>\n",
+  "\nValidated text preview (truncated):\n<pwragent-local-file-preview>\n",
+];
+const ACP_PREVIEW_CLOSE = "\n</pwragent-local-file-preview>";
+const BROWSER_COMPLETE_PREFIX = "::browser-complete{title=";
+const DEPENDENCY_RESUME_INTRO = "PwrAgent resumed this thread because ";
+const CORRESPONDENCE_HEADING = /^\*\*Message to \[((?:\\.|[^\]\\])*)\]\((pwragent:\/\/[^)\s]+)\)\*\* · (.+)$/;
+
+function cleanDisplayLabel(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  let cleaned = "";
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    cleaned += code < 0x20 || code === 0x7f ? " " : value[i]!;
+  }
+  const normalized = cleaned.replace(/\s+/g, " ").trim();
+  return normalized ? normalized.slice(0, 120) : undefined;
+}
+
+function parseVoiceRequest(text: string): { request: string; context?: string } | undefined {
+  const match = /^\s*<realtime_delegation>\s*<input>([\s\S]*?)<\/input>\s*(?:<transcript_delta>([\s\S]*?)<\/transcript_delta>\s*)?<\/realtime_delegation>\s*$/.exec(text);
+  const request = match?.[1]?.trim();
+  if (!request) return undefined;
+  const context = match?.[2]?.trim();
+  return { request, ...(context ? { context } : {}) };
+}
+
+function parseBrowserComplete(text: string): string | undefined {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith(BROWSER_COMPLETE_PREFIX) || !trimmed.endsWith("}") || trimmed.length > 2048) {
+    return undefined;
+  }
+  const quoted = trimmed.slice(BROWSER_COMPLETE_PREFIX.length, -1).trim();
+  if (!quoted.startsWith("\"") || !quoted.endsWith("\"")) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(quoted);
+    if (typeof parsed !== "string") return undefined;
+    const title = parsed.trim();
+    return title && !/[\r\n]/.test(title) ? title : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function stripDelimitedBlock(text: string, openMarker: string, closeMarker: string): string {
+  let result = text;
+  for (;;) {
+    const start = result.indexOf(openMarker);
+    if (start < 0) return result;
+    const close = result.indexOf(closeMarker, start + openMarker.length);
+    if (close < 0) return result;
+    const before = result.slice(0, start).replace(/[ \t]+$/, "");
+    const after = result.slice(close + closeMarker.length).replace(/^\r?\n+/, "");
+    result = before && after ? `${before}\n\n${after}` : before || after;
+  }
+}
+
+function startsAbsolutePath(text: string, index: number): boolean {
+  return text[index] === "/"
+    || (text[index] === "\\" && text[index + 1] === "\\")
+    || (/[A-Za-z]/.test(text[index] ?? "") && text[index + 1] === ":"
+      && (text[index + 2] === "\\" || text[index + 2] === "/"));
+}
+
+function extractUserEnvelopes(raw: string): { text: string; attachments: string[] } {
+  const attachments: string[] = [];
+  let text = stripDelimitedBlock(raw, AGENT_INSTRUCTIONS_OPEN, AGENT_INSTRUCTIONS_CLOSE);
+  text = stripDelimitedBlock(text, AGENT_MEMORY_OPEN, AGENT_MEMORY_CLOSE);
+  text = stripDelimitedBlock(text, CODEX_FILE_PREAMBLE_HEAD, CODEX_FILE_PREAMBLE_TAIL);
+
+  // Replace agent-only messaging attachment guidance with a compact file chip.
+  for (;;) {
+    const start = text.indexOf(MESSAGING_ATTACHMENT_HEAD);
+    if (start < 0) break;
+    const tail = text.indexOf(MESSAGING_ATTACHMENT_TAIL, start + MESSAGING_ATTACHMENT_HEAD.length);
+    if (tail < 0) break;
+    const block = text.slice(start, tail + MESSAGING_ATTACHMENT_TAIL.length);
+    const jsonLine = block.split(/\r?\n/)[1]?.trim();
+    let name: string | undefined;
+    if (jsonLine?.startsWith("{") && jsonLine.endsWith("}")) {
+      try {
+        const parsed = JSON.parse(jsonLine) as { name?: unknown };
+        name = cleanDisplayLabel(parsed.name);
+      } catch { /* ignore malformed metadata */ }
+    }
+    if (name && attachments.length < 12) attachments.push(name);
+    let end = tail + MESSAGING_ATTACHMENT_TAIL.length;
+    // Also remove an immediately following `[Local image: <name>]` tag for the same attachment.
+    const trailingImage = /^\[Local image: ([^\]\n]{1,160})\]/.exec(text.slice(end));
+    if (trailingImage) {
+      if (!name && attachments.length < 12) {
+        const fallback = cleanDisplayLabel(trailingImage[1]);
+        if (fallback) attachments.push(fallback);
+      }
+      end += trailingImage[0].length;
+    }
+    const before = text.slice(0, start).replace(/[ \t\r\n]+$/, "");
+    const after = text.slice(end).replace(/^[ \t\r\n]+/, "");
+    text = before && after ? `${before}\n\n${after}` : before || after;
+  }
+
+  // Replace ACP `[Local file reference: <name> (<path>) ...]` (+ preview XML) with name-only chips.
+  let out = "";
+  let cursor = 0;
+  while (cursor < text.length) {
+    const start = text.indexOf(ACP_FILE_REF_PREFIX, cursor);
+    if (start < 0) {
+      out += text.slice(cursor);
+      break;
+    }
+    const lineEnd = text.indexOf("\n", start);
+    const limit = Math.min(lineEnd < 0 ? text.length : lineEnd, start + 8192);
+    const closeBracket = text.indexOf("]", start + ACP_FILE_REF_PREFIX.length);
+    if (closeBracket < 0 || closeBracket > limit) {
+      out += text.slice(cursor, start + ACP_FILE_REF_PREFIX.length);
+      cursor = start + ACP_FILE_REF_PREFIX.length;
+      continue;
+    }
+    const inner = text.slice(start + ACP_FILE_REF_PREFIX.length, closeBracket);
+    let pathOpen = -1;
+    for (let i = inner.indexOf(" ("); i >= 0; i = inner.indexOf(" (", i + 2)) {
+      if (startsAbsolutePath(inner, i + 2)) {
+        pathOpen = i;
+        break;
+      }
+    }
+    if (pathOpen <= 0 || inner.indexOf(")", pathOpen + 2) < 0) {
+      out += text.slice(cursor, start + ACP_FILE_REF_PREFIX.length);
+      cursor = start + ACP_FILE_REF_PREFIX.length;
+      continue;
+    }
+    const fileName = cleanDisplayLabel(inner.slice(0, pathOpen));
+    if (fileName && attachments.length < 12) attachments.push(fileName);
+    let end = closeBracket + 1;
+    for (const opener of ACP_PREVIEW_OPENERS) {
+      if (text.startsWith(opener, end)) {
+        const previewEnd = text.indexOf(ACP_PREVIEW_CLOSE, end + opener.length);
+        if (previewEnd >= 0) end = previewEnd + ACP_PREVIEW_CLOSE.length;
+        break;
+      }
+    }
+    out += text.slice(cursor, start);
+    cursor = end;
+    if (text[cursor] === "\r") cursor++;
+    if (text[cursor] === "\n") cursor++;
+  }
+  return { text: out.trim(), attachments };
+}
+
+function summarizeDependencyResume(text: string): string | undefined {
+  const lines = text.split(/\r?\n/);
+  const first = lines[0] ?? "";
+  if (!first.startsWith(DEPENDENCY_RESUME_INTRO)) return undefined;
+  const reason = first.slice(DEPENDENCY_RESUME_INTRO.length);
+  const evidence = lines[1]?.startsWith("- ") ? lines[1].slice(2).trim() : "";
+  if (evidence) return evidence.slice(0, 110);
+  const summary = reason.replace(/:$/, "").trim();
+  return (summary ? `Resumed · ${summary}` : "Resumed by dependency").slice(0, 110);
+}
+
+function parseCorrespondence(text: string): { summary: string; body: string } | undefined {
+  const nl = text.indexOf("\n");
+  const first = nl < 0 ? text : text.slice(0, nl);
+  const match = CORRESPONDENCE_HEADING.exec(first);
+  if (!match) return undefined;
+  const title = match[1]!.replace(/\\(.)/g, "$1").trim() || "thread";
+  const state = match[3]!.trim();
+  const body = nl < 0 ? "" : text.slice(nl + 1).replace(/^\n+/, "");
+  return { summary: `Message to ${title} · ${state}`.slice(0, 120), body };
+}
 
 // Split a GFM table row into cells while respecting escaped pipes and inline
 // code spans so `a | b` inside backticks does not break column alignment.
@@ -61,6 +247,11 @@ function isHorizontalRule(line: string): boolean {
     || /^(?:_[ \t]*){3,}$/.test(trimmed);
 }
 
+function readTagAttribute(attributes: string, name: string): string | undefined {
+  const match = new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, "i").exec(attributes);
+  return cleanDisplayLabel(match?.[1] ?? match?.[2]);
+}
+
 // The phone receives text, not trusted HTML or an attachment capability.
 // Limit parsing and node creation per item. Preserve the entire source on overflow.
 function markdown(text: string, openReview: OpenReview) {
@@ -88,6 +279,13 @@ function markdown(text: string, openReview: OpenReview) {
   }
 
   function link(parent: HTMLElement, raw: string, label: string | undefined, source: string) {
+    // Render PwrAgent thread links as non-navigating chips so raw pwragent://
+    // identifiers never clutter transcripts while keeping href strictly https://.
+    if (/^pwragent:\/\/thread\/[^\s]+$/i.test(raw) && label?.trim()) {
+      const chip = append(parent, "span", label.trim());
+      chip.className = "thread-ref";
+      return;
+    }
     // Use the same allowlist as the native navigation delegate. Never turn an
     // arbitrary relative URL into a link to another file in the app bundle.
     if (/^https:\/\//i.test(raw) && !/[\s\\]/.test(raw) && URL.canParse(raw)) {
@@ -197,6 +395,80 @@ function markdown(text: string, openReview: OpenReview) {
         clearLists();
         paragraph = undefined;
         continue;
+      }
+
+      // Collapsible `<handoff-summary ...>...</handoff-summary>` block.
+      const handoffOpen = depth < 4 ? /^ {0,3}<handoff-summary\b([^>]*)>\s*$/i.exec(line) : null;
+      if (handoffOpen) {
+        let closeIdx = -1;
+        for (let j = i + 1; j < sourceLines.length; j++) {
+          if (/^ {0,3}<\/handoff-summary>\s*$/i.test(sourceLines[j]!)) {
+            closeIdx = j;
+            break;
+          }
+        }
+        if (closeIdx > i) {
+          clearLists();
+          paragraph = undefined;
+          const from = readTagAttribute(handoffOpen[1]!, "from");
+          const fold = append(container, "details");
+          fold.className = "md-fold";
+          append(fold, "summary", from ? `Handoff summary · ${from}` : "Handoff summary");
+          const inner = append(fold, "div");
+          inner.className = "md-fold-body";
+          renderBlocks(inner, sourceLines.slice(i + 1, closeIdx), depth + 1);
+          i = closeIdx;
+          continue;
+        }
+      }
+
+      // Safe DOM-only `<details><summary>...</summary>...</details>` block.
+      const detailsOpen = depth < 4
+        ? /^ {0,3}<details(?:\s+(open)(?:=(?:"[^"]*"|'[^']*'|open))?)?\s*>\s*$/i.exec(line)
+        : null;
+      if (detailsOpen) {
+        let nested = 1;
+        let closeIdx = -1;
+        for (let j = i + 1; j < sourceLines.length; j++) {
+          const candidate = sourceLines[j]!;
+          if (/^ {0,3}<details(?:\s+open(?:=(?:"[^"]*"|'[^']*'|open))?)?\s*>\s*$/i.test(candidate)) nested++;
+          else if (/^ {0,3}<\/details>\s*$/i.test(candidate)) {
+            nested--;
+            if (nested === 0) {
+              closeIdx = j;
+              break;
+            }
+          }
+        }
+        if (closeIdx > i) {
+          clearLists();
+          paragraph = undefined;
+          const innerLines = sourceLines.slice(i + 1, closeIdx);
+          let summaryText = "Details";
+          let bodyStart = 0;
+          while (bodyStart < innerLines.length && !innerLines[bodyStart]!.trim()) bodyStart++;
+          const firstInner = innerLines[bodyStart] ?? "";
+          const singleLineSummary = /^ {0,3}<summary>(.*)<\/summary>\s*$/i.exec(firstInner);
+          if (singleLineSummary) {
+            summaryText = singleLineSummary[1]!.trim() || "Details";
+            bodyStart++;
+          } else if (/^ {0,3}<summary>\s*$/i.test(firstInner)) {
+            const sumClose = innerLines.findIndex((l, idx) => idx > bodyStart && /^ {0,3}<\/summary>\s*$/i.test(l));
+            if (sumClose > bodyStart) {
+              summaryText = innerLines.slice(bodyStart + 1, sumClose).join(" ").trim() || "Details";
+              bodyStart = sumClose + 1;
+            }
+          }
+          const fold = append(container, "details");
+          fold.className = "md-fold";
+          if (detailsOpen[1]) fold.open = true;
+          inline(append(fold, "summary"), summaryText);
+          const inner = append(fold, "div");
+          inner.className = "md-fold-body";
+          renderBlocks(inner, innerLines.slice(bodyStart), depth + 1);
+          i = closeIdx;
+          continue;
+        }
       }
 
       // Blockquote: group consecutive `>` lines and parse nested blocks (bounded depth).
@@ -329,24 +601,176 @@ function markdown(text: string, openReview: OpenReview) {
   return body;
 }
 
+function renderLinearPaste(layout: LinearPasteLayout, openReview: OpenReview): HTMLDivElement {
+  const body = document.createElement("div");
+  body.className = "message-body";
+  if (layout.before) body.append(markdown(layout.before, openReview));
+  const card = document.createElement("div");
+  card.className = "md-issue";
+  if (layout.issue) {
+    const head = document.createElement("div");
+    head.className = "md-issue-head";
+    if (layout.issue.identifier) {
+      const id = document.createElement("span");
+      id.className = "md-issue-id";
+      id.textContent = layout.issue.identifier;
+      head.append(id);
+    }
+    if (layout.issue.title) {
+      const title = document.createElement("span");
+      title.className = "md-issue-title";
+      title.textContent = layout.issue.title;
+      head.append(title);
+    }
+    if (head.childNodes.length) card.append(head);
+    const metaItems = [layout.issue.team, layout.issue.project, ...layout.issue.labels].filter((v): v is string => Boolean(v));
+    if (metaItems.length) {
+      const meta = document.createElement("div");
+      meta.className = "md-issue-meta";
+      for (const label of metaItems.slice(0, 12)) {
+        const tag = document.createElement("span");
+        tag.className = "md-issue-tag";
+        tag.textContent = label;
+        meta.append(tag);
+      }
+      card.append(meta);
+    }
+  }
+  for (const piece of layout.body.slice(0, 64)) {
+    if (piece.type === "image") {
+      const fallback = document.createElement("p");
+      const chip = document.createElement("span");
+      chip.className = "image-fallback";
+      chip.textContent = `${piece.name || "Image"} · Preview unavailable`;
+      fallback.append(chip);
+      card.append(fallback);
+    } else if (piece.text.trim()) {
+      card.append(markdown(piece.text, openReview));
+    }
+  }
+  body.append(card);
+  if (layout.after) body.append(markdown(layout.after, openReview));
+  return body;
+}
+
+function appendAttachmentChips(body: HTMLElement, attachments: readonly string[]) {
+  if (!attachments.length) return;
+  const row = document.createElement("div");
+  row.className = "md-issue-meta";
+  for (const name of attachments) {
+    const chip = document.createElement("span");
+    chip.className = "file-chip";
+    chip.textContent = `Attachment · ${name}`;
+    row.append(chip);
+  }
+  body.append(row);
+}
+
+function renderStructuredUserMessage(cleaned: string, attachments: readonly string[], openReview: OpenReview): HTMLElement {
+  const replies = parseCodexAsyncQuestionReply(cleaned);
+  if (replies) {
+    const body = document.createElement("div");
+    body.className = "message-body";
+    const list = document.createElement("div");
+    list.className = "md-qa";
+    for (const reply of replies.slice(0, 24)) {
+      const item = document.createElement("div");
+      item.className = "md-qa-item";
+      const q = document.createElement("p");
+      q.className = "md-qa-q";
+      q.textContent = reply.question;
+      const a = document.createElement("p");
+      a.className = "md-qa-a";
+      a.textContent = reply.answer;
+      item.append(q, a);
+      list.append(item);
+    }
+    body.append(list);
+    appendAttachmentChips(body, attachments);
+    return body;
+  }
+
+  const voice = parseVoiceRequest(cleaned);
+  if (voice) {
+    const body = document.createElement("div");
+    body.className = "message-body";
+    body.append(markdown(voice.request, openReview));
+    if (voice.context) {
+      const fold = document.createElement("details");
+      fold.className = "md-fold";
+      const sum = document.createElement("summary");
+      sum.textContent = "Voice context";
+      const inner = document.createElement("div");
+      inner.className = "md-fold-body";
+      inner.append(markdown(voice.context, openReview));
+      fold.append(sum, inner);
+      body.append(fold);
+    }
+    appendAttachmentChips(body, attachments);
+    return body;
+  }
+
+  const linear = parseLinearPaste(cleaned);
+  if (linear) {
+    const body = renderLinearPaste(linear, openReview);
+    appendAttachmentChips(body, attachments);
+    return body;
+  }
+
+  const body = cleaned ? markdown(cleaned, openReview) : Object.assign(document.createElement("div"), { className: "message-body" });
+  appendAttachmentChips(body, attachments);
+  return body;
+}
+
+function renderCollapsed(article: HTMLElement, author: HTMLElement, summaryText: string, buildBody: () => HTMLElement) {
+  const details = document.createElement("details");
+  const summary = document.createElement("summary");
+  summary.append(author, summaryText);
+  details.append(summary);
+  // Do not parse hidden reports until they are requested.
+  details.addEventListener("toggle", () => {
+    if (details.open && !summary.nextSibling) details.append(buildBody());
+  });
+  article.append(details);
+}
+
 export function messageArticle(role: string, origin: unknown, text: string, latest: boolean, openReview: OpenReview) {
   const article = document.createElement("article");
   const author = document.createElement("small");
   author.textContent = (latest ? "Latest answer · " : "") + connectAuthor(role, origin);
   article.classList.toggle("latest-answer", latest);
-  if (connectOrigin(origin) === "automation") {
-    const details = document.createElement("details");
-    const summary = document.createElement("summary");
-    summary.append(author, text.trim().split("\n", 1)[0]!.slice(0, 100));
-    details.append(summary);
-    // Do not parse hidden automation reports until they are requested.
-    details.addEventListener("toggle", () => {
-      if (details.open && !summary.nextSibling) details.append(markdown(text, openReview));
-    });
-    article.append(details);
-  } else {
-    article.classList.toggle("user", role === "user");
-    article.append(author, markdown(text, openReview));
+  const kind = connectOrigin(origin);
+  if (kind === "automation") {
+    renderCollapsed(article, author, text.trim().split("\n", 1)[0]!.slice(0, 100), () => markdown(text, openReview));
+    return article;
   }
+  if (role === "user") {
+    const { text: cleaned, attachments } = extractUserEnvelopes(text);
+    const dependencySummary = summarizeDependencyResume(cleaned);
+    if (dependencySummary) {
+      renderCollapsed(article, author, dependencySummary, () => markdown(cleaned, openReview));
+      return article;
+    }
+    const correspondence = parseCorrespondence(cleaned);
+    if (correspondence) {
+      renderCollapsed(article, author, correspondence.summary, () => markdown(correspondence.body || cleaned, openReview));
+      return article;
+    }
+    article.classList.add("user");
+    article.append(author, renderStructuredUserMessage(cleaned, attachments, openReview));
+    return article;
+  }
+  const browserTitle = parseBrowserComplete(text);
+  if (browserTitle) {
+    const body = document.createElement("div");
+    body.className = "message-body";
+    const callout = document.createElement("div");
+    callout.className = "md-callout";
+    callout.textContent = `Browser · ${browserTitle}`;
+    body.append(callout);
+    article.append(author, body);
+    return article;
+  }
+  article.append(author, markdown(stripCodexGitActionDirectives(text), openReview));
   return article;
 }
