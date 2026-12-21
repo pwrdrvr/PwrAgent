@@ -66,6 +66,24 @@ it.each([false, true])("inspects local settings independently of delivery owners
   expect(command).not.toHaveBeenCalled();
 });
 
+it.each([[], [0], [undefined], [0, undefined, 123]].map((measurements) => ({ measurements })))(
+  "retains the slot inventory when pool measurements are incomplete ($measurements)", async ({ measurements }) => {
+    const { ports } = fixture();
+    const slots = measurements.map((bytes, index) => ({ path: `/fixture/${index}`, state: "idle" as const, bytes }));
+    ports.inspectWorktreePool = async () => ({ slots });
+    const partial = slots.some((slot) => slot.bytes === undefined);
+    expect(await handleFactoryProjectSetup(ports, read)).toMatchObject({
+      ok: true, data: {
+        status: partial ? "partial" : "complete", ownership: { complete: true },
+        deliveryLoop: {
+          worktreePool: { slots },
+          ...(partial ? { worktreePoolWarning: expect.stringMatching(/unavailable/i) } : {}),
+        },
+      },
+    });
+  },
+);
+
 it("reports unavailable pool measurements separately from verified ownership", async () => {
   const { ports } = fixture();
   ports.inspectWorktreePool = async () => { throw new Error("Unavailable"); };

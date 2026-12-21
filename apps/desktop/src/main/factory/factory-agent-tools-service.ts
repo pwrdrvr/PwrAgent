@@ -166,6 +166,9 @@ export async function handleFactoryProjectSetup(
     if (ports.inspectWorktreePool && isFactoryProjectTracked(projectKey, env.config)) {
       try {
         worktreePool = await ports.inspectWorktreePool(projectKey);
+        if (worktreePool.slots.some((slot) => slot.bytes === undefined)) {
+          worktreePoolWarning = "Disk usage is unavailable for one or more local worktree pool slots.";
+        }
       } catch {
         worktreePoolWarning = "Local worktree pool inspection is unavailable.";
       }
