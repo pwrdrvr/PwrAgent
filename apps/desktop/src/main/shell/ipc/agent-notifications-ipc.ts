@@ -4,7 +4,7 @@ import {
   AGENT_NOTIFICATIONS_CHANGED_EVENT_CHANNEL,
   AGENT_NOTIFICATIONS_MANAGE_CHANNEL,
 } from "../../../shared/ipc";
-import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
+import { getNotificationsOwner } from "../../federation/owner-access";
 import { getMainLogger } from "../../log";
 import { ownerNotifications, requestShowThread } from "../../owner-host";
 import { manageLocalAgentNotifications } from "../../scheduled-actions/agent-notification-operations";
@@ -29,7 +29,7 @@ function broadcastChanged(): void {
  * `FederatedAgentNotifications`.
  */
 export function registerAgentNotificationIpcHandlers(): void {
-  const runtime = getDesktopFederationRuntime();
+  const runtime = getNotificationsOwner();
   const notices = new FederatedAgentNotifications({
     local: (request) => manageLocalAgentNotifications(request),
     remote: (target, request) => runtime.requestAgentNotifications(target, request),

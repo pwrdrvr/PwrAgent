@@ -4,7 +4,7 @@ import { broadcastInboundPreview } from "./ipc/messaging-status";
 import { broadcastManagedRuntimeProgress } from "./managed-runtime-progress-broadcast";
 import { broadcastAgentEvent, broadcastCodexEnvironmentSetupProgress } from "./ipc/agent-ipc";
 import { createOpenThreadInUi } from "./native-voice/open-thread-in-ui";
-import { getDesktopFederationRuntime } from "../federation/federation-runtime";
+import { getIdentityOwner } from "../federation/owner-access";
 import { createStorageMaintenanceView } from "./storage-maintenance-window";
 import { app, BrowserWindow, dialog, nativeImage, safeStorage, shell } from "electron";
 import { openExternal, openPath } from "./open-external";
@@ -81,7 +81,7 @@ export function createDesktopOwnerHostServices(): OwnerHostServices {
       managedRuntimeProgress: (event) => broadcastManagedRuntimeProgress(event),
     },
     appearance: { broadcast: broadcastAppearanceChange, syncDock: syncThemedDockIcon },
-    threads: { showThread: requestShowThread, openMaintenance: requestOpenThreadMaintenance, openThread: createOpenThreadInUi({ localInstanceId: async () => (await getDesktopFederationRuntime().health()).instanceId }) },
+    threads: { showThread: requestShowThread, openMaintenance: requestOpenThreadMaintenance, openThread: createOpenThreadInUi({ localInstanceId: async () => (await getIdentityOwner().health()).instanceId }) },
     notifications: {
       notifyAttention: (params) => getDesktopNotificationService().notifyAttention(params),
       notifyTerminal: (params) => getDesktopNotificationService().notifyTerminal(params),

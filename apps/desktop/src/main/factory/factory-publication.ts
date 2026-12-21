@@ -5,7 +5,7 @@ import { factoryWorkItemKey, parseFactoryWorkItem } from "@pwragent/shared/facto
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { guardFactoryLaunchLocalPr } from "../factory-launch-ingress";
 import { getExistingDesktopConfigStore } from "../settings/desktop-settings-singleton";
-import type { DesktopFederationRuntime } from "../federation/federation-runtime";
+import type { FactoryOwnerPort } from "../federation/owner-access";
 import type { ForgeCiClient } from "../pr-status/forge-ci-client";
 import { FORGE_BODY_MAX_CHARS } from "../pr-status/forge-pr-tool-contract";
 import { ForgeReadError, type ForgeRepository } from "../pr-status/forge-tool-contract";
@@ -112,7 +112,7 @@ export function readFactoryPublicationPlan(saved: FactoryPublicationRow): Factor
   return JSON.parse(saved.planJson) as FactoryPublicationPlan;
 }
 
-type OwnerOptions = { federation: DesktopFederationRuntime; leaseHeld(): boolean };
+type OwnerOptions = { federation: FactoryOwnerPort; leaseHeld(): boolean };
 
 export function createFactoryPublicationEvidence(options: OwnerOptions) {
   const admission = createFactoryAdmissionStorage();
@@ -202,7 +202,7 @@ type StandingPublication = {
 };
 
 export function createOwnerFactoryPublication(options: {
-  federation: DesktopFederationRuntime; leaseHeld(): boolean; github: ForgeCiClient["requestGithub"];
+  federation: FactoryOwnerPort; leaseHeld(): boolean; github: ForgeCiClient["requestGithub"];
   prepareCreatePolicy(threadId: string, repository: ForgeRepository, standing?: boolean): Promise<() => void>;
 }) {
   const { resolveApproval, verify } = createFactoryPublicationEvidence(options);

@@ -1718,27 +1718,7 @@ export class DesktopFederationRuntime {
     ) => Promise<FactoryControlThreadContinuationResult>;
   };
 
-  setFactoryPeerHandler(
-    handler:
-      | {
-          readPeerLocalItems: (request: FactoryPeerLocalItemsRequest) => Promise<FactoryPeerLocalItemsResponse>;
-          readPeerPrStates: (request: FactoryPeerPrStatesRequest) => Promise<FactoryPeerPrStatesResponse>;
-          advanceLocalStep: (
-            request: Omit<FactoryAdvanceLocalStepRequestPayload, "instanceId">,
-          ) => Promise<FactoryAdvanceLocalStepResultPayload>;
-          openLocalPullRequest: (
-            request: Omit<FactoryOpenLocalPrRequestPayload, "instanceId">,
-          ) => Promise<FactoryOpenLocalPrResultPayload>;
-          listPeerProjects?: (request: FactoryPeerProjectsRequest) => Promise<FactoryPeerProjectsResponse>;
-          readPeerPolicies?: (request: FactoryPeerPoliciesRequest) => Promise<FactoryPeerPoliciesResponse>;
-          setPeerAutopilotMode?: (request: FactorySetPeerAutopilotModeRequest) => Promise<FactorySetPeerAutopilotModeResponse>;
-          syncRefineryAssignment?: (request: FactorySyncRefineryAssignmentRequest) => Promise<FactorySyncRefineryAssignmentResponse>;
-          controlThreadContinuation?: (
-            request: Omit<FactoryControlThreadContinuationRequest, "instanceId">,
-          ) => Promise<FactoryControlThreadContinuationResult>;
-        }
-      | undefined,
-  ): void {
+  setFactoryPeerHandler(handler: DesktopFederationRuntime["factoryPeerHandler"]): void {
     this.factoryPeerHandler = handler;
   }
 
@@ -6357,13 +6337,14 @@ export class DesktopFederationRuntime {
         return this.factoryCpuHandler(gateway, request);
       },
     });
+    const backend = localBackendOperations(() => this.receiverPermissions());
     registerFederationBackendHandlers({
       router,
       ownerHost: () => ownerCapabilities(getDesktopBackendRegistry()),
       detailAuthority: (request, peer) => this.application?.detailAuthority(request, peer),
       sidebarAuthority: (request, peer) => this.application?.sidebarAuthority(request, peer),
       envelopeAuthority: (request, peer) => this.application?.envelopeAuthority(request, peer),
-      backend: localBackendOperations(() => this.receiverPermissions()),
+      backend,
       remoteProjects: async (source, action, input) => {
         const service = this.remoteProjectService;
         if (this.stopping || !service || !this.remoteProjectViewerIsUncontained(source)
@@ -6668,7 +6649,7 @@ export class DesktopFederationRuntime {
             desktop: {
               durableTurns: this.durableTurnRequestService(),
               registry: getDesktopBackendRegistry(),
-              backend: localBackendOperations(() => this.receiverPermissions()),
+              backend,
               reviews: localThreadTodoOperations,
               questions: localOperatorQuestionOperations,
               notices: manageLocalAgentNotifications,
@@ -6691,7 +6672,6 @@ export class DesktopFederationRuntime {
               recents: { listModelSettingsRecents, recordModelSettingsRecent },
               messagingPlatforms: async () => await messagingPlatformStatusReader?.() ?? [],
               handoff: () => this.threadHandoffService,
-              factoryPeer: () => this.factoryPeerHandler,
               factoryProjects: async () => {
                 if (!this.factoryPeerHandler?.listPeerProjects) throw new Error("Factory unavailable");
                 return await this.factoryPeerHandler.listPeerProjects({ includeUntracked: true });
@@ -10845,7 +10825,7 @@ export class DesktopFederationRuntime {
     const { transcripts, directory } = ownerCapabilities(registry);
     this.directory = directory;
     this.ownerText = transcripts.stream;
-    const off = FederationCoordinator.subscribeTranscript(transcripts,
+    const off = transcripts.subscribe(
       LegacyV2Engine.transcript(this.transcriptSubscribers, (event, flushed) => this.forwardLocalBackendEvent(event, flushed)));
     this.unsubscribeLocalBackendEvents = () => {
       off();

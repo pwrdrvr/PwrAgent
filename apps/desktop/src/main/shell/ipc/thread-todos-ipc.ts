@@ -1,5 +1,5 @@
 import { getThreadTodoService } from "../../thread-todos/thread-todo-runtime";
-import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
+import { getNotificationsOwner } from "../../federation/owner-access";
 import { FederatedThreadTodoService, type ThreadTodoOperation } from "../../federation/federation-thread-todos";
 import { localThreadTodoOperations } from "../../thread-todos/thread-todo-operations";
 import { ThreadTodoViewHub } from "../../thread-todos/thread-todo-views";
@@ -89,7 +89,7 @@ function hasThreadTodoViewers(target: FederationRemoteTarget | undefined): boole
 
 export function registerThreadTodoIpcHandlers(events: OwnerQueueEvents): void {
   disposeThreadTodoIpcHandlers();
-  const runtime = getDesktopFederationRuntime();
+  const runtime = getNotificationsOwner();
   let disposed = false;
   const mountedThreads = async () => {
     const pins = await getDesktopOverlayStore().listRemoteThreadPins();

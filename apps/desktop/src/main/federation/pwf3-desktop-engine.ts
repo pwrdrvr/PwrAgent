@@ -68,12 +68,11 @@ type Handoff = Pick<import("./thread-instance-handoff-service").ThreadInstanceHa
 interface Services extends Pick<DesktopServices, "admin" | "recents" | "navigation" | "factoryProjects" | "messagingPlatforms" | "projects"> {
   registry: DesktopBackendRegistry;
   overlay: DesktopPlatformServices["overlay"] & Pick<import("../storage/desktop-overlay-store").DesktopOwnerStorage, "readThreadPricing">;
-  factoryPeer: import("./federation-runtime").DesktopFederationRuntime["getFactoryPeerHandler"];
   checkoutCatalog(viewer: string, offset: number): unknown;
   handoff(): Handoff | undefined;
   reviewedStart: ReviewedTodoWorkflow;
   backend: Pick<import("./federation-backend-bridge").FederationBackendOperations,
-    "replaceQueuedMessage" | "materializeDirectoryLaunchpad" | "steerTurn" | "setThreadPin" | "setThreadReaction" | "listSkills" | "listMcpConnections" | "listRecentFileReferences" | "applicationWorkspaceExists">;
+    "readFactoryPeerLocalItems" | "readFactoryPeerPolicies" | "replaceQueuedMessage" | "materializeDirectoryLaunchpad" | "steerTurn" | "setThreadPin" | "setThreadReaction" | "listSkills" | "listMcpConnections" | "listRecentFileReferences" | "applicationWorkspaceExists">;
   reviews: typeof import("../thread-todos/thread-todo-operations").localThreadTodoOperations;
   questions: typeof import("../operator-requests/operator-request-runtime").localOperatorQuestionOperations;
   notices: typeof import("../scheduled-actions/agent-notification-operations").manageLocalAgentNotifications;
@@ -1639,7 +1638,7 @@ function platformServices(host: DesktopHost, origins: Application["origins"], pt
     factory: {
       async items(projectKey, { authenticatedOrigin }) {
         const repository = await project(projectKey, authenticatedOrigin);
-        const result = await desktop.factoryPeer()?.readPeerLocalItems({ repositoryKeys: [repository] });
+        const result = await desktop.backend.readFactoryPeerLocalItems?.({ repositoryKeys: [repository] });
         if (!result) throw new CommandError(E.ERR_INTERNAL);
         if (result.truncated) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
         return result.items.flatMap(row => {
@@ -1655,7 +1654,7 @@ function platformServices(host: DesktopHost, origins: Application["origins"], pt
       },
       async policies(key, { authenticatedOrigin }) {
         const repository = await project(key, authenticatedOrigin);
-        const result = await desktop.factoryPeer()?.readPeerPolicies?.({ repositoryKeys: [repository] });
+        const result = await desktop.backend.readFactoryPeerPolicies?.({ repositoryKeys: [repository] });
         if (!result) throw new CommandError(E.ERR_INTERNAL);
         return result.policies.filter(p => p.ownerProjectKey === key)
           .map(p => ({ enabled: p.effectiveMode !== "off", version: JSON.stringify(p) }));

@@ -40,7 +40,7 @@ import {
   FederationPairingService,
   type PairingRequestHeadersResult,
 } from "../../federation/federation-pairing-service";
-import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
+import { getPairingOwner } from "../../federation/owner-access";
 import { getFederationTailscaleService } from "../../federation/federation-tailscale";
 import { getDesktopSettingsService } from "../../settings/desktop-settings-singleton";
 import { isFederationWindowWebContents } from "../federation-window-registry";
@@ -79,7 +79,7 @@ async function readTailscaleWithPreview() {
     if (config.mode !== "gateway" && config.mode !== "dual") {
       return { status };
     }
-    const runtime = getDesktopFederationRuntime();
+    const runtime = getPairingOwner();
     const listenHost = config.listenHost?.trim() || "127.0.0.1";
     const listenPort = runtime.loopbackListenPort() ?? config.listenPort ?? 47830;
     const publicUrl = config.publicUrl?.trim() ?? "";
@@ -211,17 +211,17 @@ export function registerFederationPairingIpc(): void {
 
   const service = new FederationPairingService({
     generateInvite: async ({ permissionRole, ttlMs }) =>
-      await getDesktopFederationRuntime().generateInvite({
+      await getPairingOwner().generateInvite({
         permissionRole,
         ttlMs,
         readTailscaleAdvertisement: readPairingTailscaleAdvertisement,
       }),
     revokeEnrollment: async (enrollmentId) => {
-      await getDesktopFederationRuntime().revokeEnrollment(enrollmentId);
+      await getPairingOwner().revokeEnrollment(enrollmentId);
     },
     importInvite: async (invite) =>
-      await getDesktopFederationRuntime().importInvite(invite),
-    readHealth: async () => await getDesktopFederationRuntime().health(),
+      await getPairingOwner().importInvite(invite),
+    readHealth: async () => await getPairingOwner().health(),
     readTailscaleStatus: readTailscaleWithPreview,
     listOnlineTailscalePeers: async () =>
       await getFederationTailscaleService().listOnlinePeers(),
@@ -234,7 +234,7 @@ export function registerFederationPairingIpc(): void {
       };
     },
     getGatewaySecurityProbes: () =>
-      getDesktopFederationRuntime().gatewaySecurityProbes?.(),
+      getPairingOwner().gatewaySecurityProbes?.(),
     resolvePairingRequestHeaders: async (url) => {
       const settingsService = getDesktopSettingsService();
       const cfg = settingsService.readFederationConfig();
@@ -248,7 +248,7 @@ export function registerFederationPairingIpc(): void {
       });
     },
     requestPeerRouteProbe: async (params) =>
-      await getDesktopFederationRuntime().probeGatewayRoutesViaConnectedPeer?.(
+      await getPairingOwner().probeGatewayRoutesViaConnectedPeer?.(
         params,
       ),
     onPairingEvent: (event) => {
@@ -263,7 +263,7 @@ export function registerFederationPairingIpc(): void {
   });
 
   pairingService = service;
-  getDesktopFederationRuntime().setPairingSessions?.(service.sessions);
+  getPairingOwner().setPairingSessions?.(service.sessions);
 
   ipcMain.handle(
     FEDERATION_PAIRING_START_CHANNEL,
@@ -381,7 +381,7 @@ export function disposeFederationPairingIpc(): void {
   ipcMain.removeHandler(FEDERATION_PAIRING_CONSUME_DEEP_LINK_CHANNEL);
   ipcMain.removeHandler(FEDERATION_CHECK_ROUTES_CHANNEL);
   if (pairingService) {
-    getDesktopFederationRuntime().setPairingSessions?.(undefined);
+    getPairingOwner().setPairingSessions?.(undefined);
     pairingService.sessions.dispose();
     pairingService = undefined;
   }

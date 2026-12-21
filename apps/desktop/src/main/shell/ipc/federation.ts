@@ -110,7 +110,7 @@ import {
   showFederationActivityWindow,
   setFederationActivityTopmost,
 } from "../federation-activity-window";
-import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
+import { getAdministrationOwner } from "../../federation/owner-access";
 import {
   buildFederationAdvertisedEndpoints,
   collectFederationInterfaceAddresses,
@@ -169,13 +169,13 @@ export function registerFederationIpcHandlers(): void {
     if (!isFederationInstanceId(instanceId) || !request || !Object.hasOwn(REMOTE_PROJECT_METHODS, request.action)) {
       throw new Error("Invalid remote project request.");
     }
-    return await getDesktopFederationRuntime().remoteProject(
+    return await getAdministrationOwner().remoteProject(
       { scope: "remote", instanceId }, parseRemoteProjectRequest(request.action, request),
     );
   };
   ipcMain.handle(FEDERATION_REMOTE_PROJECT_CHANNEL, (_event, instanceId, request) => remoteProject(instanceId, request));
   ipcMain.handle(FEDERATION_READ_ACTIVITY_CHANNEL, (_event, request?: ReadFederationActivityRequest) =>
-    getDesktopFederationRuntime().activity({
+    getAdministrationOwner().activity({
       includeHistory: request?.includeHistory !== false,
       historyPeerId: typeof request?.historyPeerId === "string"
         ? request.historyPeerId.slice(0, 256)
@@ -187,9 +187,9 @@ export function registerFederationIpcHandlers(): void {
     }));
   ipcMain.handle(FEDERATION_SET_TRAFFIC_CAPTURE_CHANNEL, (_event, enabled: unknown) => {
     if (typeof enabled !== "boolean") throw new Error("Expected a boolean.");
-    return getDesktopFederationRuntime().setDetailedTrafficCapture(enabled);
+    return getAdministrationOwner().setDetailedTrafficCapture(enabled);
   });
-  ipcMain.handle(FEDERATION_RESET_ACTIVITY_CHANNEL, () => getDesktopFederationRuntime().resetActivity());
+  ipcMain.handle(FEDERATION_RESET_ACTIVITY_CHANNEL, () => getAdministrationOwner().resetActivity());
   ipcMain.handle(FEDERATION_OPEN_ACTIVITY_CHANNEL, (event) => {
     showFederationActivityWindow({
       sourceWindow: BrowserWindow.fromWebContents(event.sender) ?? undefined,
@@ -202,8 +202,8 @@ export function registerFederationIpcHandlers(): void {
   ipcMain.handle(FEDERATION_SET_ENABLED_CHANNEL, (_event, enabled: unknown) => {
     if (typeof enabled !== "boolean") throw new Error("Expected a boolean.");
     const change = activityToggle.catch(() => undefined).then(async () => {
-      await getDesktopFederationRuntime().setEnabledForSession(enabled);
-      return getDesktopFederationRuntime().activity();
+      await getAdministrationOwner().setEnabledForSession(enabled);
+      return getAdministrationOwner().activity();
     });
     activityToggle = change;
     return change;
@@ -237,7 +237,7 @@ export function registerFederationIpcHandlers(): void {
       _event,
       request: WatchFederatedDirectorySetRequest,
     ): Promise<WatchFederatedDirectorySetResponse> => ({
-      watch: getDesktopFederationRuntime().watchRemoteDirectorySet(request?.instanceId) ?? null,
+      watch: getAdministrationOwner().watchRemoteDirectorySet(request?.instanceId) ?? null,
     }),
   );
   ipcMain.handle(
@@ -246,7 +246,7 @@ export function registerFederationIpcHandlers(): void {
       event,
       request: SetFederationEventSubscriptionsRequest,
     ): Promise<SetFederationEventSubscriptionsResponse> => {
-      const runtime = getDesktopFederationRuntime();
+      const runtime = getAdministrationOwner();
       if (request.consumer === "queue_projection"
         && !/^[0-9]{1,16}$/.test(request.consumerInstanceId ?? "")) {
         throw new Error("Queue subscriptions require a bounded consumer identity.");
@@ -311,7 +311,7 @@ export function registerFederationIpcHandlers(): void {
       ) {
         throw new Error("Invalid celestial icon override request");
       }
-      return await getDesktopFederationRuntime().setCelestialIcon(request);
+      return await getAdministrationOwner().setCelestialIcon(request);
     },
   );
   ipcMain.handle(
@@ -321,7 +321,7 @@ export function registerFederationIpcHandlers(): void {
       request: SetFederationShortNameRequest,
     ): Promise<SetFederationShortNameResponse> =>
       // The runtime validates: it is also reached over federation RPC.
-      await getDesktopFederationRuntime().setFederationShortName(request),
+      await getAdministrationOwner().setFederationShortName(request),
   );
   ipcMain.handle(
     FEDERATION_TAILSCALE_STATUS_CHANNEL,
@@ -374,7 +374,7 @@ export function registerFederationIpcHandlers(): void {
       _event,
       request: ReadFederationDiagnosticsRequest = {},
     ): Promise<ReadFederationDiagnosticsResponse> =>
-      await getDesktopFederationRuntime().diagnostics(request),
+      await getAdministrationOwner().diagnostics(request),
   );
   ipcMain.handle(
     FEDERATION_OPEN_WINDOW_CHANNEL,
@@ -388,7 +388,7 @@ export function registerFederationIpcHandlers(): void {
       ) {
         throw new Error("Invalid federation window target");
       }
-      const runtime = getDesktopFederationRuntime();
+      const runtime = getAdministrationOwner();
       const peer = runtime.connectedPeerTargets().find(
         (candidate) =>
           candidate.target.instanceId === request.target.instanceId,
@@ -443,7 +443,7 @@ export function registerFederationIpcHandlers(): void {
       _request?: ReadFederationHealthRequest,
     ): Promise<ReadFederationHealthResponse> => {
       return {
-        health: await getDesktopFederationRuntime().health(),
+        health: await getAdministrationOwner().health(),
       };
     },
   );
@@ -451,18 +451,18 @@ export function registerFederationIpcHandlers(): void {
     FEDERATION_READ_OUTPOST_HOST_POLICY_CHANNEL,
     async (_event, request: ReadOutpostHostPolicyRequest): Promise<ReadOutpostHostPolicyResponse> => {
       if (!isFederationInstanceId(request?.instanceId)) throw new Error("Invalid federation instance id");
-      return await getDesktopFederationRuntime().readRemoteOutpostHostPolicy(request.instanceId);
+      return await getAdministrationOwner().readRemoteOutpostHostPolicy(request.instanceId);
     },
   );
   ipcMain.handle(
     FEDERATION_READ_OUTPOST_MODEL_PROXIES_CHANNEL,
     async (): Promise<ReadOutpostModelProxiesResponse> =>
-      getDesktopFederationRuntime().readOutpostModelProxies(),
+      getAdministrationOwner().readOutpostModelProxies(),
   );
   ipcMain.handle(
     FEDERATION_RECONCILE_OUTPOST_MODEL_PROXIES_CHANNEL,
     async (_event, options?: { retry: boolean }): Promise<ReadOutpostModelProxiesResponse> =>
-      await getDesktopFederationRuntime().reconcileOutpostModelProxies(options?.retry === true),
+      await getAdministrationOwner().reconcileOutpostModelProxies(options?.retry === true),
   );
   ipcMain.handle(
     FEDERATION_TRIGGER_OUTPOST_UPDATE_CHANNEL,
@@ -473,7 +473,7 @@ export function registerFederationIpcHandlers(): void {
       if (request.targetVersion !== undefined && typeof request.targetVersion !== "string") {
         throw new Error("Invalid Outpost target version.");
       }
-      return await getDesktopFederationRuntime().triggerOutpostUpdate(request);
+      return await getAdministrationOwner().triggerOutpostUpdate(request);
     },
   );
   ipcMain.handle(
@@ -503,7 +503,7 @@ export function registerFederationIpcHandlers(): void {
       } else {
         throw new Error("Invalid Outpost model proxy placeholder action.");
       }
-      const runtime = await getDesktopFederationRuntime().reconcileOutpostModelProxies();
+      const runtime = await getAdministrationOwner().reconcileOutpostModelProxies();
       return {
         runtime,
         ...(generatedPlaceholder ? { generatedPlaceholder } : {}),
@@ -521,7 +521,7 @@ export function registerFederationIpcHandlers(): void {
       if (instanceId !== undefined && !isFederationInstanceId(instanceId)) {
         throw new Error("Invalid federation instance id");
       }
-      const runtime = getDesktopFederationRuntime();
+      const runtime = getAdministrationOwner();
       const health = await runtime.health();
       try {
         if (!instanceId || instanceId === health.instanceId) {
@@ -553,7 +553,7 @@ export function registerFederationIpcHandlers(): void {
       if (request?.permissionRole !== undefined && request.permissionRole !== "full" && request.permissionRole !== "contained") {
         throw new Error("Invalid enrollment permission role.");
       }
-      const { invite, expiresAt } = await getDesktopFederationRuntime().generateInvite({
+      const { invite, expiresAt } = await getAdministrationOwner().generateInvite({
         permissionRole: request?.permissionRole,
         ...request,
         readTailscaleAdvertisement: readInviteTailscaleAdvertisement,
@@ -567,7 +567,7 @@ export function registerFederationIpcHandlers(): void {
       _event,
       request: ImportFederationInviteRequest,
     ): Promise<ImportFederationInviteResponse> =>
-      await getDesktopFederationRuntime().importInvite(request.invite),
+      await getAdministrationOwner().importInvite(request.invite),
   );
   ipcMain.handle(
     FEDERATION_RESET_ENROLLMENT_CHANNEL,
@@ -575,7 +575,7 @@ export function registerFederationIpcHandlers(): void {
       _event,
       request?: ResetFederationEnrollmentRequest,
     ): Promise<ResetFederationEnrollmentResponse> =>
-      await getDesktopFederationRuntime().resetEnrollment({
+      await getAdministrationOwner().resetEnrollment({
         pinDisposition: readPinDisposition(request?.pinDisposition),
       }),
   );
@@ -584,7 +584,7 @@ export function registerFederationIpcHandlers(): void {
     async (_event, request: SetFederationPeerRoleRequest): Promise<SetFederationPeerRoleResponse> => {
       if (!request || !isFederationInstanceId(request.peerId)
         || (request.role !== "full" && request.role !== "contained")) throw new Error("Invalid peer role.");
-      return { peer: await getDesktopFederationRuntime().setPeerRole(request.peerId, request.role) };
+      return { peer: await getAdministrationOwner().setPeerRole(request.peerId, request.role) };
     },
   );
   ipcMain.handle(
@@ -597,7 +597,7 @@ export function registerFederationIpcHandlers(): void {
         throw new Error("Invalid federation peer id");
       }
       return {
-        peer: await getDesktopFederationRuntime().revokePeer(request.peerId, {
+        peer: await getAdministrationOwner().revokePeer(request.peerId, {
           pinDisposition: readPinDisposition(request.pinDisposition),
         }),
       };
@@ -617,7 +617,7 @@ export function registerFederationIpcHandlers(): void {
       } else if (scope?.kind !== "enrollment") {
         throw new Error("Invalid federation pin impact scope");
       }
-      return await getDesktopFederationRuntime().readRemoteThreadPinImpact({
+      return await getAdministrationOwner().readRemoteThreadPinImpact({
         scope,
       });
     },
@@ -663,7 +663,7 @@ async function readAdvertisedEndpointsPreview(
     if (config.mode !== "gateway" && config.mode !== "dual") {
       return undefined;
     }
-    const runtime = getDesktopFederationRuntime();
+    const runtime = getAdministrationOwner();
     const listenHost = config.listenHost?.trim() || "127.0.0.1";
     const listenPort = runtime.loopbackListenPort() ?? config.listenPort ?? 47830;
     const publicUrl = config.publicUrl?.trim() ?? "";

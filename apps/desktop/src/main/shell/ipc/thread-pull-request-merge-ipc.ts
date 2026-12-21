@@ -1,7 +1,7 @@
 import { ipcMain } from "electron";
 import type { ThreadPullRequestMergeTarget } from "@pwragent/shared/contracts/navigation";
 import { getDesktopAppServerService } from "../../app-server/desktop-app-server-service";
-import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
+import { getGitOwner } from "../../federation/owner-access";
 import { desktopThreadPullRequestMergeDeps } from "../../pr-status/desktop-thread-pull-request-merge";
 import {
   mergeThreadPullRequest,
@@ -34,13 +34,13 @@ export function registerThreadPullRequestMergeIpcHandlers(): void {
   ipcMain.removeHandler(THREAD_PULL_REQUEST_READ_MERGE_CHANNEL);
   ipcMain.handle(THREAD_PULL_REQUEST_READ_MERGE_CHANNEL, async (event, request: ThreadPullRequestMergeTarget) => {
     const owner = readThreadPullRequestMergeOwner(request, federationTargetForChannelSubscriber(event.sender));
-    if (owner) return await readRemoteThreadPullRequestMerge(request, owner, getDesktopFederationRuntime());
+    if (owner) return await readRemoteThreadPullRequestMerge(request, owner, getGitOwner());
     return await readThreadPullRequestMerge(localMergeDeps(), request);
   });
   ipcMain.removeHandler(THREAD_PULL_REQUEST_MERGE_CHANNEL);
   ipcMain.handle(THREAD_PULL_REQUEST_MERGE_CHANNEL, async (event, request: ThreadPullRequestMergeTarget) => {
     const owner = readThreadPullRequestMergeOwner(request, federationTargetForChannelSubscriber(event.sender));
-    if (owner) return await mergeRemoteThreadPullRequest(request, owner, getDesktopFederationRuntime());
+    if (owner) return await mergeRemoteThreadPullRequest(request, owner, getGitOwner());
     return await mergeThreadPullRequest(localMergeDeps(), request);
   });
 }

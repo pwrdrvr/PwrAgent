@@ -147,8 +147,8 @@ import { type ListBackendsRequest, type ListBackendsResponse } from "@pwragent/s
 import { isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
 import {
   federationEventClassForMethod,
-  getDesktopFederationRuntime,
-} from "../../federation/federation-runtime";
+  getAgentOwner,
+} from "../../federation/owner-access";
 import {
   QUEUED_TURN_PAUSE_UNSUPPORTED_MESSAGE,
   QUEUED_TURN_REORDER_UNSUPPORTED_MESSAGE,
@@ -450,7 +450,7 @@ function remotePrStatusEventIsSupersededLocally(event: AgentEvent): boolean {
 }
 
 export function broadcastAgentEvent(event: AgentEvent, ownerFlushed = false): void {
-  const federationRuntime = getDesktopFederationRuntime();
+  const federationRuntime = getAgentOwner();
   const hydratedEvent = federationRuntime.hydrateLiveThreadMessageOrigin(event);
   const eventSummary = summarizeAgentEvent(hydratedEvent);
   if (eventSummary) {
@@ -548,7 +548,7 @@ export function registerAgentIpcHandlers(): void {
             && isRemoteFederationTarget(request.federationTarget)
           ) {
             try {
-              return await getDesktopFederationRuntime()
+              return await getAgentOwner()
                 .remoteBackend(request.federationTarget)
                 .listBackends(stripFederationTarget(request));
             } catch (error) {
@@ -588,7 +588,7 @@ export function registerAgentIpcHandlers(): void {
         // The pending dispatch and its fingerprint only exist in the
         // owning instance's coordinator; cancelling locally would report
         // a no-op while the owner still fires the scheduled repair turn.
-        return await getDesktopFederationRuntime()
+        return await getAgentOwner()
           .remoteBackend(request.federationTarget)
           .cancelThreadPrAutoDispatch(stripFederationTarget(request));
       }
@@ -609,7 +609,7 @@ export function registerAgentIpcHandlers(): void {
       ) {
         // Same as cancel: only the owner holds the pending dispatch, so
         // "send now" has to run there to promote the scheduled turn.
-        return await getDesktopFederationRuntime()
+        return await getAgentOwner()
           .remoteBackend(request.federationTarget)
           .sendThreadPrAutoDispatchNow(stripFederationTarget(request));
       }
@@ -631,7 +631,7 @@ export function registerAgentIpcHandlers(): void {
         request.federationTarget &&
         isRemoteFederationTarget(request.federationTarget)
       ) {
-        return await getDesktopFederationRuntime()
+        return await getAgentOwner()
           .remoteBackend(request.federationTarget)
           .startThread(stripFederationTarget(request));
       }
@@ -650,7 +650,7 @@ export function registerAgentIpcHandlers(): void {
         request.federationTarget &&
         isRemoteFederationTarget(request.federationTarget)
       ) {
-        return await getDesktopFederationRuntime()
+        return await getAgentOwner()
           .remoteBackend(request.federationTarget)
           .forkThread(stripFederationTarget(request));
       }
@@ -685,7 +685,7 @@ export function registerAgentIpcHandlers(): void {
           request.federationTarget &&
           isRemoteFederationTarget(request.federationTarget)
         ) {
-          return await getDesktopFederationRuntime()
+          return await getAgentOwner()
             .remoteBackend(request.federationTarget)
             .startTurn({
               ...stripFederationTarget(request),
@@ -740,7 +740,7 @@ export function registerAgentIpcHandlers(): void {
       try {
         const { federationTarget, ...local } = request;
         const target = federationTarget ?? federationTargetForChannelSubscriber(event.sender);
-        if (target) return await getDesktopFederationRuntime().requestOperatorQuestionOperation(target, "reply", local);
+        if (target) return await getAgentOwner().requestOperatorQuestionOperation(target, "reply", local);
         const submitted = await registry.submitThreadReply({
           backend: request.backend,
           threadId: request.threadId,
@@ -775,7 +775,7 @@ export function registerAgentIpcHandlers(): void {
         && isRemoteFederationTarget(request.federationTarget)
       ) {
         const { federationTarget, ...remoteRequest } = request;
-        const response = await getDesktopFederationRuntime()
+        const response = await getAgentOwner()
           .remoteBackend(federationTarget)
           .readQueuedTurn(remoteRequest);
         const stagedInput = request.forEdit
@@ -809,7 +809,7 @@ export function registerAgentIpcHandlers(): void {
         && isRemoteFederationTarget(request.federationTarget)
       ) {
         const { federationTarget, ...remoteRequest } = request;
-        return await getDesktopFederationRuntime()
+        return await getAgentOwner()
           .remoteBackend(federationTarget)
           .cancelQueuedTurn(remoteRequest);
       }
@@ -833,7 +833,7 @@ export function registerAgentIpcHandlers(): void {
         && isRemoteFederationTarget(request.federationTarget)
       ) {
         const { federationTarget, ...remoteRequest } = request;
-        const runtime = getDesktopFederationRuntime();
+        const runtime = getAgentOwner();
         // The renderer offers no drag without the capability; this answers a
         // stale window without a round trip to an owner that cannot move.
         if (!runtime.remoteTargetSupportsCapability(federationTarget, "turn_queue_reorder")) {
@@ -859,7 +859,7 @@ export function registerAgentIpcHandlers(): void {
         && isRemoteFederationTarget(request.federationTarget)
       ) {
         const { federationTarget, ...remoteRequest } = request;
-        const runtime = getDesktopFederationRuntime();
+        const runtime = getAgentOwner();
         // The renderer offers no pause without the capability; this answers
         // a stale window without a round trip to an owner that cannot pause.
         if (!runtime.remoteTargetSupportsCapability(federationTarget, "turn_queue_pause")) {
@@ -885,7 +885,7 @@ export function registerAgentIpcHandlers(): void {
         && isRemoteFederationTarget(request.federationTarget)
       ) {
         const { federationTarget, ...remoteRequest } = request;
-        return await getDesktopFederationRuntime()
+        return await getAgentOwner()
           .remoteBackend(federationTarget)
           .releaseQueuedTurn(remoteRequest);
       }
@@ -907,7 +907,7 @@ export function registerAgentIpcHandlers(): void {
         && isRemoteFederationTarget(request.federationTarget)
       ) {
         const { federationTarget, ...remoteRequest } = request;
-        return await getDesktopFederationRuntime()
+        return await getAgentOwner()
           .remoteBackend(federationTarget)
           .controlThreadTurnRecovery(remoteRequest);
       }
@@ -938,7 +938,7 @@ export function registerAgentIpcHandlers(): void {
           request.federationTarget &&
           isRemoteFederationTarget(request.federationTarget)
         ) {
-          return await getDesktopFederationRuntime()
+          return await getAgentOwner()
             .remoteBackend(request.federationTarget)
             .startReview(stripFederationTarget(request));
         }
@@ -991,7 +991,7 @@ export function registerAgentIpcHandlers(): void {
           request.federationTarget &&
           isRemoteFederationTarget(request.federationTarget)
         ) {
-          const response = await getDesktopFederationRuntime()
+          const response = await getAgentOwner()
             .remoteBackend(request.federationTarget)
             .compactThread(stripFederationTarget(request));
           logDebug("compactThreadResult", {
@@ -1026,7 +1026,7 @@ export function registerAgentIpcHandlers(): void {
     if (event.senderFrame !== event.sender.mainFrame) throw new Error("Open this app from the transcript.");
     const target = request.federationTarget ?? federationTargetForChannelSubscriber(event.sender);
     if (target && isRemoteFederationTarget(target)) {
-      return await getDesktopFederationRuntime().remoteBackend(target)
+      return await getAgentOwner().remoteBackend(target)
         .readMcpApp(stripFederationTarget(request));
     }
     return await registry.readMcpApp(request);
@@ -1037,7 +1037,7 @@ export function registerAgentIpcHandlers(): void {
     if (event.senderFrame !== event.sender.mainFrame) throw new Error("Open this app from the transcript.");
     const target = request.federationTarget ?? federationTargetForChannelSubscriber(event.sender);
     if (target && isRemoteFederationTarget(target)) {
-      return await getDesktopFederationRuntime().remoteBackend(target)
+      return await getAgentOwner().remoteBackend(target)
         .callMcpAppTool(stripFederationTarget(request));
     }
     return await registry.callMcpAppTool(request);
@@ -1054,7 +1054,7 @@ export function registerAgentIpcHandlers(): void {
         request.federationTarget
         && isRemoteFederationTarget(request.federationTarget)
       ) {
-        return await getDesktopFederationRuntime()
+        return await getAgentOwner()
           .remoteBackend(request.federationTarget)
           .listThreadMcpServers(stripFederationTarget(request));
       }
@@ -1073,7 +1073,7 @@ export function registerAgentIpcHandlers(): void {
         request.federationTarget
         && isRemoteFederationTarget(request.federationTarget)
       ) {
-        return await getDesktopFederationRuntime()
+        return await getAgentOwner()
           .remoteBackend(request.federationTarget)
           .reloadCodexMcpConfig(stripFederationTarget(request));
       }
@@ -1131,7 +1131,7 @@ export function registerAgentIpcHandlers(): void {
   ipcMain.handle(AGENT_STOP_THREAD_CHANNEL, async (event, request: StopThreadRequest): Promise<void> => {
     const target = request.federationTarget ?? federationTargetForChannelSubscriber(event.sender);
     const owner = target && isRemoteFederationTarget(target)
-      ? getDesktopFederationRuntime().remoteBackend(target)
+      ? getAgentOwner().remoteBackend(target)
       : registry;
     const result = await owner.controlActiveTurn({
       backend: request.backend,
@@ -1160,7 +1160,7 @@ export function registerAgentIpcHandlers(): void {
           request.federationTarget &&
           isRemoteFederationTarget(request.federationTarget)
         ) {
-          return await getDesktopFederationRuntime()
+          return await getAgentOwner()
             .remoteBackend(request.federationTarget)
             .interruptTurn(stripFederationTarget(request));
         }
@@ -1183,7 +1183,7 @@ export function registerAgentIpcHandlers(): void {
     async (_event, request: DismissFailedSubAgentsRequest): Promise<DismissFailedSubAgentsResponse> => {
       const target = request?.federationTarget;
       if (target && isRemoteFederationTarget(target)) {
-        return await getDesktopFederationRuntime()
+        return await getAgentOwner()
           .remoteBackend(target)
           .dismissFailedSubAgents(stripFederationTarget(request));
       }
@@ -1209,7 +1209,7 @@ export function registerAgentIpcHandlers(): void {
           request.federationTarget
           && isRemoteFederationTarget(request.federationTarget)
         ) {
-          return await getDesktopFederationRuntime()
+          return await getAgentOwner()
             .remoteBackend(request.federationTarget)
             .stopSubAgent(stripFederationTarget(request));
         }
@@ -1246,7 +1246,7 @@ export function registerAgentIpcHandlers(): void {
           request.federationTarget &&
           isRemoteFederationTarget(request.federationTarget)
         ) {
-          return await getDesktopFederationRuntime()
+          return await getAgentOwner()
             .remoteBackend(request.federationTarget)
             .steerTurn({
               ...stripFederationTarget(request),
@@ -1290,7 +1290,7 @@ export function registerAgentIpcHandlers(): void {
         request.federationTarget
         && isRemoteFederationTarget(request.federationTarget)
       ) {
-        return await getDesktopFederationRuntime()
+        return await getAgentOwner()
           .remoteBackend(request.federationTarget)
           .previewThreadRewind(stripFederationTarget(request));
       }
@@ -1310,7 +1310,7 @@ export function registerAgentIpcHandlers(): void {
           request.federationTarget
           && isRemoteFederationTarget(request.federationTarget)
         ) {
-          return await getDesktopFederationRuntime()
+          return await getAgentOwner()
             .remoteBackend(request.federationTarget)
             .rewindThread(stripFederationTarget(request));
         }
@@ -1372,7 +1372,7 @@ export function registerAgentIpcHandlers(): void {
           request.federationTarget
           && isRemoteFederationTarget(request.federationTarget)
         ) {
-          return await getDesktopFederationRuntime()
+          return await getAgentOwner()
             .remoteBackend(request.federationTarget)
             .undoThreadRewind(stripFederationTarget(request));
         }
@@ -1399,7 +1399,7 @@ export function registerAgentIpcHandlers(): void {
         request.federationTarget &&
         isRemoteFederationTarget(request.federationTarget)
       ) {
-        return await getDesktopFederationRuntime()
+        return await getAgentOwner()
           .remoteBackend(request.federationTarget)
           .setThreadExecutionMode(stripFederationTarget(request));
       }
@@ -1418,7 +1418,7 @@ export function registerAgentIpcHandlers(): void {
         request.federationTarget &&
         isRemoteFederationTarget(request.federationTarget)
       ) {
-        return await getDesktopFederationRuntime()
+        return await getAgentOwner()
           .remoteBackend(request.federationTarget)
           .queueThreadExecutionMode(stripFederationTarget(request));
       }
@@ -1437,7 +1437,7 @@ export function registerAgentIpcHandlers(): void {
         request.federationTarget &&
         isRemoteFederationTarget(request.federationTarget)
       ) {
-        return await getDesktopFederationRuntime()
+        return await getAgentOwner()
           .remoteBackend(request.federationTarget)
           .cancelThreadExecutionModeQueue(stripFederationTarget(request));
       }
@@ -1456,7 +1456,7 @@ export function registerAgentIpcHandlers(): void {
         request.federationTarget &&
         isRemoteFederationTarget(request.federationTarget)
       ) {
-        return await getDesktopFederationRuntime()
+        return await getAgentOwner()
           .remoteBackend(request.federationTarget)
           .setAcpSessionRuntimeOption(stripFederationTarget(request));
       }
@@ -1475,7 +1475,7 @@ export function registerAgentIpcHandlers(): void {
         request.federationTarget &&
         isRemoteFederationTarget(request.federationTarget)
       ) {
-        return await getDesktopFederationRuntime()
+        return await getAgentOwner()
           .remoteBackend(request.federationTarget)
           .setThreadModelSettings(stripFederationTarget(request));
       }
@@ -1499,7 +1499,7 @@ export function registerAgentIpcHandlers(): void {
         // the owner keeps dispatching (or not).
         if (
           request.prKey !== undefined
-          && !getDesktopFederationRuntime().remoteTargetSupportsCapability(
+          && !getAgentOwner().remoteTargetSupportsCapability(
             request.federationTarget,
             "thread_pull_request_auto_fix_v1",
           )
@@ -1507,7 +1507,7 @@ export function registerAgentIpcHandlers(): void {
           // An older owner ignores prKey and would toggle the whole thread.
           throw new Error("That machine cannot switch Auto-fix for one pull request yet.");
         }
-        return await getDesktopFederationRuntime()
+        return await getAgentOwner()
           .remoteBackend(request.federationTarget)
           .setThreadPrAutoDispatch(stripFederationTarget(request));
       }
@@ -1559,7 +1559,7 @@ export function registerAgentIpcHandlers(): void {
         request.federationTarget &&
         isRemoteFederationTarget(request.federationTarget)
       ) {
-        result = await getDesktopFederationRuntime()
+        result = await getAgentOwner()
           .remoteBackend(request.federationTarget)
           .checkThreadBranchDrift(stripFederationTarget(request));
       } else {
@@ -1588,7 +1588,7 @@ export function registerAgentIpcHandlers(): void {
         request.federationTarget &&
         isRemoteFederationTarget(request.federationTarget)
       ) {
-        return await getDesktopFederationRuntime()
+        return await getAgentOwner()
           .remoteBackend(request.federationTarget)
           .updateThreadExpectedBranch(stripFederationTarget(request));
       }
@@ -1607,7 +1607,7 @@ export function registerAgentIpcHandlers(): void {
         request.federationTarget &&
         isRemoteFederationTarget(request.federationTarget)
       ) {
-        return await getDesktopFederationRuntime()
+        return await getAgentOwner()
           .remoteBackend(request.federationTarget)
           .retainThreadBranchDrift(stripFederationTarget(request));
       }
@@ -1618,7 +1618,7 @@ export function registerAgentIpcHandlers(): void {
   ipcMain.removeHandler(AGENT_LAUNCHPAD_CREATION_CHANNEL);
   ipcMain.handle(AGENT_LAUNCHPAD_CREATION_CHANNEL, async (_event, request: import("@pwragent/shared/contracts/agent").LaunchpadCreationRequest) => {
     if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
-      return await getDesktopFederationRuntime().remoteBackend(request.federationTarget)
+      return await getAgentOwner().remoteBackend(request.federationTarget)
         .manageLaunchpadCreation(stripFederationTarget(request));
     }
     return await registry.manageLaunchpadCreation(request);
@@ -1634,7 +1634,7 @@ export function registerAgentIpcHandlers(): void {
         request.federationTarget &&
         isRemoteFederationTarget(request.federationTarget)
       ) {
-        return await getDesktopFederationRuntime()
+        return await getAgentOwner()
           .remoteBackend(request.federationTarget)
           .materializeDirectoryLaunchpad(stripFederationTarget(request));
       }
@@ -1658,7 +1658,7 @@ export function registerAgentIpcHandlers(): void {
         request.federationTarget &&
         isRemoteFederationTarget(request.federationTarget)
       ) {
-        return await getDesktopFederationRuntime()
+        return await getAgentOwner()
           .remoteBackend(request.federationTarget)
           .runCodexEnvironmentAction(stripFederationTarget(request));
       }
@@ -1669,7 +1669,7 @@ export function registerAgentIpcHandlers(): void {
   ipcMain.removeHandler(AGENT_LIST_BACKGROUND_TERMINALS_CHANNEL);
   ipcMain.handle(AGENT_LIST_BACKGROUND_TERMINALS_CHANNEL, async (_event, request: ListBackgroundTerminalsRequest): Promise<ListBackgroundTerminalsResponse> => {
     if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
-      return await getDesktopFederationRuntime().remoteBackend(request.federationTarget)
+      return await getAgentOwner().remoteBackend(request.federationTarget)
         .listBackgroundTerminals(stripFederationTarget(request));
     }
     return await registry.listBackgroundTerminals(request);
@@ -1677,7 +1677,7 @@ export function registerAgentIpcHandlers(): void {
   ipcMain.removeHandler(AGENT_TERMINATE_BACKGROUND_TERMINAL_CHANNEL);
   ipcMain.handle(AGENT_TERMINATE_BACKGROUND_TERMINAL_CHANNEL, async (_event, request: TerminateBackgroundTerminalRequest): Promise<TerminateBackgroundTerminalResponse> => {
     if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
-      return await getDesktopFederationRuntime().remoteBackend(request.federationTarget)
+      return await getAgentOwner().remoteBackend(request.federationTarget)
         .terminateBackgroundTerminal(stripFederationTarget(request));
     }
     return await registry.terminateBackgroundTerminal(request);
@@ -1694,7 +1694,7 @@ export function registerAgentIpcHandlers(): void {
         request.federationTarget
         && isRemoteFederationTarget(request.federationTarget)
       ) {
-        return await getDesktopFederationRuntime()
+        return await getAgentOwner()
           .remoteBackend(request.federationTarget)
           .approveGuardianDeniedAction(stripFederationTarget(request));
       }
@@ -1772,7 +1772,7 @@ export function registerAgentIpcHandlers(): void {
         request.federationTarget &&
         isRemoteFederationTarget(request.federationTarget)
       ) {
-        return await getDesktopFederationRuntime()
+        return await getAgentOwner()
           .remoteBackend(request.federationTarget)
           .stopCodexEnvironmentAction(stripFederationTarget(request));
       }
@@ -1791,7 +1791,7 @@ export function registerAgentIpcHandlers(): void {
         request.federationTarget &&
         isRemoteFederationTarget(request.federationTarget)
       ) {
-        return await getDesktopFederationRuntime()
+        return await getAgentOwner()
           .remoteBackend(request.federationTarget)
           .setCodexThreadEnvironment(stripFederationTarget(request));
       }
@@ -1825,7 +1825,7 @@ export function registerAgentIpcHandlers(): void {
       if (
         remoteTarget
         && answerImageUploads?.length
-        && !getDesktopFederationRuntime().remoteTargetSupportsCapability(
+        && !getAgentOwner().remoteTargetSupportsCapability(
           remoteTarget,
           "questionnaire_answer_images_v1",
         )
@@ -1838,7 +1838,7 @@ export function registerAgentIpcHandlers(): void {
         ...(answerImages.length > 0 ? { answerImages } : {}),
       };
       if (remoteTarget) {
-        return await getDesktopFederationRuntime()
+        return await getAgentOwner()
           .remoteBackend(remoteTarget)
           .submitServerRequest(stripFederationTarget(request));
       }
@@ -1857,7 +1857,7 @@ export function registerAgentIpcHandlers(): void {
         request.federationTarget &&
         isRemoteFederationTarget(request.federationTarget)
       ) {
-        return await getDesktopFederationRuntime()
+        return await getAgentOwner()
           .remoteBackend(request.federationTarget)
           .trustCodexProject(stripFederationTarget(request));
       }

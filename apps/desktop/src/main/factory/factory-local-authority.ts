@@ -2,7 +2,7 @@ import path from "node:path";
 import type { FactoryAdmissionRow, FactoryOwner } from "@pwragent/owner-core/factory-admission";
 import type { FactoryLocalProjectPolicy } from "@pwragent/shared/factory-autopilot";
 import { parseFactoryWorkItem } from "@pwragent/shared/factory-work-item";
-import type { DesktopFederationRuntime } from "../federation/federation-runtime";
+import type { FactoryOwnerPort } from "../federation/owner-access";
 import { getExistingDesktopConfigStore } from "../settings/desktop-settings-singleton";
 import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
 
@@ -11,7 +11,7 @@ export interface FactoryTrackingConfigSlice {
   projectPolicies?: Readonly<Record<string, FactoryLocalProjectPolicy>>;
 }
 
-export function localFactoryOwner(federation: DesktopFederationRuntime, leaseHeld: () => boolean): FactoryOwner | undefined {
+export function localFactoryOwner(federation: FactoryOwnerPort, leaseHeld: () => boolean): FactoryOwner | undefined {
   if (!leaseHeld()) return undefined;
   const { instanceId, machineId } = federation.factoryLocalIdentity();
   return machineId ? { instanceId, machineId } : undefined;

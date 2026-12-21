@@ -18,7 +18,7 @@ import type { HotCpuRearmableCapture } from "../../../shared/hot-cpu-profile";
 import { captureHeapSnapshot } from "../diagnostics/manual-heap-snapshot";
 import type { TelemetryExportStatusRequest } from "@pwragent/shared/otlp-export";
 import { getDesktopBackendRegistry } from "../../app-server/backend-registry";
-import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
+import { getTelemetryOwner } from "../../federation/owner-access";
 import { getMainLogger } from "../../log";
 import { resolveActiveProfilePath } from "../../profile";
 import { isFederationWindowWebContents } from "../federation-window-registry";
@@ -117,7 +117,7 @@ export function registerDiagnosticsIpcHandlers(
     async (event, request?: TelemetryExportStatusRequest) => {
       // Telemetry export belongs to this machine: a remote viewer sees none.
       if (isFederationWindowWebContents(event?.sender)) return undefined;
-      return await getDesktopFederationRuntime().readTelemetryExportStatus({
+      return await getTelemetryOwner().readTelemetryExportStatus({
         flushNow: request?.flushNow === true,
         endAgentSession: request?.endAgentSession === true,
       });

@@ -1,6 +1,5 @@
 import type { FederationThreadReadData, FederationThreadReadRequest } from "./federation-thread-read";
 import type { DirectoryChange, DirectoryRow, DirectorySink } from "@pwragent/owner-core/owner-directory";
-import type { OwnerTranscripts, TranscriptSink } from "@pwragent/owner-core/owner-transcripts";
 import { isRemoteFederationTarget, type FederationRemoteTarget, type FederationTarget } from "@pwragent/shared/contracts/federation";
 import type { NavigationQueueProjection, NavigationQueueProjectionRequest, FederationNavigationPageRequest, FederationNavigationPageResult, NavigationSelectedDetailRequest, NavigationSelectedDetailResponse } from "@pwragent/shared/contracts/navigation";
 import type { FederationRpcRequestOptions } from "./federation-rpc";
@@ -48,10 +47,6 @@ export class FederationCoordinator {
   }): DirectorySink {
     const engine = engines.native() ?? engines.legacy();
     return { ...scope, deliver: (change, snapshot) => engine.publish(change, snapshot) };
-  }
-
-  static subscribeTranscript(host: OwnerTranscripts, engine: TranscriptSink) {
-    return host.subscribe(engine);
   }
 
   static select(target: FederationTarget | undefined, ports: {

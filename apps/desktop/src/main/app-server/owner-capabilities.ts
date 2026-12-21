@@ -1,6 +1,6 @@
 import { decideThreadAuthority } from "@pwragent/owner-core/thread-origin";
 import type { DurableTurnRequestService } from "@pwragent/owner-core/durable-turn-request-service";
-import { FederationCoordinator, type FederationProtocolEngine, type TurnEngine } from "../federation/federation-coordinator";
+import type { FederationProtocolEngine, TurnEngine } from "../federation/federation-coordinator";
 import { getDesktopNavigationQueryStore } from "./navigation-query-store";
 import { isExplicitSettledPrRequest, navigationPullRequestProjection } from "./navigation-query-source";
 import { createOwnerCapabilitiesHost, OwnerHistory, OwnerNavigationService, type SidebarContext, type SidebarSource, type OwnerCapabilitiesHost } from "@pwragent/owner-core/owner-capabilities";
@@ -56,10 +56,10 @@ export function ownerCapabilities(registry: Registry): OwnerCapabilitiesHost {
 }
 
 export function subscribeLocalTranscript(registry: Registry,
-  deliver: Parameters<typeof FederationCoordinator.subscribeTranscript>[1]["deliver"],
+  deliver: import("@pwragent/owner-core/owner-transcripts").TranscriptSink["deliver"],
   onMembershipChange?: (flush: () => void) => () => void) {
   const { transcripts } = ownerCapabilities(registry);
-  const stop = FederationCoordinator.subscribeTranscript(transcripts, {
+  const stop = transcripts.subscribe({
     interested: () => true,
     deliver,
   });

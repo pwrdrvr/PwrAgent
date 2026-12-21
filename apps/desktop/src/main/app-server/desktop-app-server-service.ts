@@ -1,6 +1,5 @@
 import { detailReadKey, queueReadKey } from "./detail-admission";
 import { localEngine, ownerCapabilities } from "./owner-capabilities";
-import { FederationCoordinator } from "../federation/federation-coordinator";
 import { recorder } from "@pwragent/shared/app-observability";
 import { describeTurnError, terminalTurnError } from "@pwragent/shared/turn-error";
 import { DesktopAssignedAgents } from "../assigned-agents/desktop-assigned-agents";
@@ -716,12 +715,13 @@ import {
 } from "../../shared/ipc";
 import { githubPrAccessTargetKey } from "../../shared/github-pr-access";
 import {
-  getDesktopFederationRuntime,
-  getExistingDesktopFederationRuntime,
-} from "../federation/federation-runtime";
+  type RemoteOwner,
+  threadCommands,
+  getThreadOwner,
+  existingThreadOwner,
+} from "../federation/owner-access";
 import {
   PROJECT_FORGE_AUTOMATION_UNSUPPORTED_MESSAGE,
-  type FederationRemoteBackendClient,
 } from "../federation/federation-backend-bridge";
 import {
   pickRegistryReadThreadRequest,
@@ -944,10 +944,10 @@ const appServerLog = getMainLogger("pwragent:app-server");
  */
 function remoteProjectForgeOwner(request: {
   federationTarget?: FederationTarget;
-}): FederationRemoteBackendClient | undefined {
+}): RemoteOwner | undefined {
   const target = request?.federationTarget;
   if (!target || !isRemoteFederationTarget(target)) return undefined;
-  const runtime = getDesktopFederationRuntime();
+  const runtime = getThreadOwner();
   if (!runtime.remoteTargetSupportsCapability(target, "project_forge_automation")) {
     throw new Error(PROJECT_FORGE_AUTOMATION_UNSUPPORTED_MESSAGE);
   }
@@ -962,8 +962,8 @@ function remoteProjectForgeOwner(request: {
  * not advertise Settle, or grants this machine no `thread_navigation`, is
  * refused here rather than asked.
  */
-function remoteSettleOwner(target: FederationRemoteTarget): FederationRemoteBackendClient {
-  const runtime = getDesktopFederationRuntime();
+function remoteSettleOwner(target: FederationRemoteTarget): RemoteOwner {
+  const runtime = getThreadOwner();
   if (!runtime.remoteTargetSupportsCapability(target, THREAD_SETTLE_FEDERATION_CAPABILITY)) {
     throw new Error("The owning instance does not support Settle. Update PwrAgent there to settle its threads.");
   }
@@ -2037,7 +2037,7 @@ class DesktopAppServerService {
     request: AppServerListThreadsRequest = {}
   ): Promise<AppServerListThreadsResponse> {
     if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
-      return await getDesktopFederationRuntime()
+      return await getThreadOwner()
         .remoteBackend(request.federationTarget)
         .listThreads({
           backend: request.backend,
@@ -2085,7 +2085,7 @@ class DesktopAppServerService {
     onProgress?: (response: ThreadSearchResponse) => void,
     signal?: AbortSignal,
   ): Promise<ThreadSearchResponse> {
-    return await getDesktopFederationRuntime().searchThreadContent(
+    return await getThreadOwner().searchThreadContent(
       request,
       async (localRequest, localSignal) => await this.getThreadSearchService().search(localRequest, localSignal),
       onProgress,
@@ -2099,7 +2099,7 @@ class DesktopAppServerService {
     if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
       // A peer's skill paths are on the peer's machine, so this machine's
       // bundled skill root must never classify them, whatever the peer sent.
-      const { bundledSkillRoots: _peerRoots, ...remote } = await getDesktopFederationRuntime()
+      const { bundledSkillRoots: _peerRoots, ...remote } = await getThreadOwner()
         .remoteBackend(request.federationTarget)
         .listSkills({
           backend: request.backend,
@@ -2145,7 +2145,7 @@ class DesktopAppServerService {
     request: AppServerReadThreadRequest
   ): Promise<AppServerReadThreadResponse> {
     if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
-      return await getDesktopFederationRuntime()
+      return await getThreadOwner()
         .remoteBackend(request.federationTarget)
         .readThread(pickRemoteReadThreadRequest(request));
     }
@@ -2167,7 +2167,7 @@ class DesktopAppServerService {
       threadStatus: response.threadStatus ?? response.replay.threadStatus,
     });
 
-    const hydrated = await getDesktopFederationRuntime()
+    const hydrated = await getThreadOwner()
       .hydrateThreadMessageOrigins(response);
     const materialized = await materializeTranscriptImageUrlsForRenderer(
       hydrated,
@@ -2199,7 +2199,7 @@ class DesktopAppServerService {
   async readUsageActivity(request: ReadUsageActivityRequest): Promise<ReadUsageActivityResponse> {
     if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
       const { federationTarget, ...remoteRequest } = request;
-      return await getDesktopFederationRuntime().remoteBackend(federationTarget).readUsageActivity(remoteRequest);
+      return await getThreadOwner().remoteBackend(federationTarget).readUsageActivity(remoteRequest);
     }
     return await getDesktopBackendRegistry().readUsageActivity(request);
   }
@@ -2217,7 +2217,7 @@ class DesktopAppServerService {
     if (request.lineageOnly && !request.federationTarget) {
       return { readAt: Date.now(), members: [], lineage: readLineage() };
     }
-    const federation = getDesktopFederationRuntime();
+    const federation = getThreadOwner();
     // Without health, pins still resolve by their recorded owner; only the
     // alias for this machine's own id is lost.
     const health = await Promise.resolve().then(() => federation.health()).catch(() => undefined);
@@ -2239,7 +2239,7 @@ class DesktopAppServerService {
   async analyzeUsageActivity(request: AnalyzeUsageActivityRequest): Promise<AnalyzeUsageActivityResponse> {
     if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
       const { federationTarget, ...remoteRequest } = request;
-      return await getDesktopFederationRuntime().remoteBackend(federationTarget).analyzeUsageActivity(remoteRequest);
+      return await getThreadOwner().remoteBackend(federationTarget).analyzeUsageActivity(remoteRequest);
     }
     return await getDesktopBackendRegistry().analyzeUsageActivity(request);
   }
@@ -2249,7 +2249,7 @@ class DesktopAppServerService {
   ): Promise<InspectTokenMiserOutputResponse> {
     if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
       const { federationTarget, ...remoteRequest } = request;
-      return await getDesktopFederationRuntime().remoteBackend(federationTarget)
+      return await getThreadOwner().remoteBackend(federationTarget)
         .inspectTokenMiserOutput(remoteRequest);
     }
     return await getDesktopBackendRegistry().inspectTokenMiserOutput(request);
@@ -2265,7 +2265,7 @@ class DesktopAppServerService {
       && isRemoteFederationTarget(request.federationTarget)
     ) {
       const { federationTarget, ...remoteRequest } = request;
-      return await getDesktopFederationRuntime()
+      return await getThreadOwner()
         .remoteBackend(federationTarget)
         .analyzeThreadToolHistory(remoteRequest);
     }
@@ -2299,7 +2299,7 @@ class DesktopAppServerService {
       const ref = { backend: request.backend, threadId: request.threadId, target: federationTarget };
       const store = captureViewerMount ? this.getOverlayStore() : undefined;
       const original = await store?.readRemoteThreadPin(ref);
-      const response = await getDesktopFederationRuntime()
+      const response = await getThreadOwner()
         .remoteBackend(federationTarget)
         .archiveThread({ ...remoteRequest, acceptsRefusal: true });
       if (response.refusal) return response;
@@ -2315,7 +2315,7 @@ class DesktopAppServerService {
     }
     const backend = request.backend ?? "codex";
     const response = await archiveLocalThreadUnlessBusy({ ...request, backend }, async () => {
-      await getDesktopFederationRuntime().ungroupRemoteChildrenOfArchivedThread({
+      await getThreadOwner().ungroupRemoteChildrenOfArchivedThread({
         backend, parentThreadId: request.threadId, expectedParent: request.expectedParent,
       });
     });
@@ -2340,7 +2340,7 @@ class DesktopAppServerService {
       // skip the ungrouping the remaining threads still need, nor reject a
       // call whose result the caller uses to report what happened.
       try {
-        await getDesktopFederationRuntime().ungroupRemoteChildrenOfArchivedThread({
+        await getThreadOwner().ungroupRemoteChildrenOfArchivedThread({
           backend: "codex",
           parentThreadId: threadId,
         });
@@ -2364,7 +2364,7 @@ class DesktopAppServerService {
   ): Promise<RestoreThreadResponse> {
     const { federationTarget, ...ownerRequest } = request;
     if (federationTarget && isRemoteFederationTarget(federationTarget)) {
-      return await getDesktopFederationRuntime().remoteBackend(federationTarget).restoreThread(ownerRequest);
+      return await getThreadOwner().remoteBackend(federationTarget).restoreThread(ownerRequest);
     }
     const backend = request.backend ?? "codex";
     const response = await getDesktopBackendRegistry().restoreThread({
@@ -2437,7 +2437,7 @@ class DesktopAppServerService {
   ): Promise<HandoffThreadWorkspaceResponse> {
     if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
       const { federationTarget: _federationTarget, ...remoteRequest } = request;
-      const response = await getDesktopFederationRuntime()
+      const response = await getThreadOwner()
         .remoteBackend(request.federationTarget)
         .handoffThreadWorkspace(remoteRequest);
       logDebug("handoffThreadWorkspace", {
@@ -2468,7 +2468,7 @@ class DesktopAppServerService {
   ): Promise<RecreateThreadWorktreeResponse> {
     if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
       const { federationTarget, ...remoteRequest } = request;
-      return await getDesktopFederationRuntime()
+      return await getThreadOwner()
         .remoteBackend(federationTarget)
         .recreateThreadWorktree(remoteRequest);
     }
@@ -2481,7 +2481,7 @@ class DesktopAppServerService {
   ): Promise<MoveThreadToMainCheckoutResponse> {
     if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
       const { federationTarget, ...remoteRequest } = request;
-      return await getDesktopFederationRuntime()
+      return await getThreadOwner()
         .remoteBackend(federationTarget)
         .moveThreadToMainCheckout(remoteRequest);
     }
@@ -2496,7 +2496,7 @@ class DesktopAppServerService {
   ): Promise<ReadThreadWorktreeLockResponse> {
     if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
       const { federationTarget, ...remoteRequest } = request;
-      return await getDesktopFederationRuntime()
+      return await getThreadOwner()
         .remoteBackend(federationTarget)
         .readThreadWorktreeLock(remoteRequest);
     }
@@ -2510,7 +2510,7 @@ class DesktopAppServerService {
   ): Promise<RemoveLockedThreadWorktreesResponse> {
     if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
       const { federationTarget, ...remoteRequest } = request;
-      return await getDesktopFederationRuntime()
+      return await getThreadOwner()
         .remoteBackend(federationTarget)
         .removeLockedThreadWorktrees(remoteRequest);
     }
@@ -2522,12 +2522,9 @@ class DesktopAppServerService {
     request: RenameThreadRequest,
   ): Promise<RenameThreadResponse> {
     const { federationTarget, backend = "codex", ...input } = request;
-    const engine = FederationCoordinator.select(federationTarget, {
-      local: () => localEngine(getExistingDesktopFederationRuntime()?.knownLocalInstanceId() ?? "local",
-        ownerCapabilities(getDesktopBackendRegistry())),
-      remote: target => getDesktopFederationRuntime().remoteBackend(target),
-    });
-    const response = await engine.renameThread({ ...input, backend });
+    const commands = threadCommands(federationTarget, () =>
+      localEngine(existingThreadOwner()?.knownLocalInstanceId() ?? "local", ownerCapabilities(getDesktopBackendRegistry())));
+    const response = await commands.renameThread({ ...input, backend });
     logDebug("renameThread", {
       backend, threadId: request.threadId,
       ...(federationTarget?.scope === "remote" && { federationTarget: federationTarget.instanceId }),
@@ -2669,7 +2666,7 @@ class DesktopAppServerService {
     if (request.query.kind === "exact" && request.query.resolveFromOwners) {
       throw new Error("Owner-resolved navigation is available only to this machine's viewer inventory.");
     }
-    const runtime = getDesktopFederationRuntime();
+    const runtime = getThreadOwner();
     const read = runtime.remoteNavigationReader(request.federationTarget, request, rpcOptions);
     const negotiated = request.consumer === "main-sidebar"
       && runtime.remoteTargetSupportsCapability(request.federationTarget, "navigation_page_deltas_v1");
@@ -2694,7 +2691,7 @@ class DesktopAppServerService {
     if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
       if (!ownerPage) throw new Error("Missing remote navigation page");
       const target = request.federationTarget;
-      const runtime = getDesktopFederationRuntime();
+      const runtime = getThreadOwner();
       rpcOptions?.signal.throwIfAborted();
       // The owner's rows are returned untouched. Everything this viewer adds
       // goes in one block, so the page costs here what it cost its owner.
@@ -2769,10 +2766,10 @@ class DesktopAppServerService {
         await awaitStartupProviderCoverage({ query: request.query, consumer: request.consumer, readReason: request.readReason,
           deadlineAt: rpcOptions?.deadlineAt ?? request.deadlineAt, signal: rpcOptions?.signal });
         const summaries = request.inventory === "viewer"
-          ? getDesktopFederationRuntime().remoteThreadSummaries() : undefined;
+          ? getThreadOwner().remoteThreadSummaries() : undefined;
         const prepare = async () => {
           const pins = await loadViewerNavigationPins(getDesktopOverlayStore(), summaries!);
-          const localInstanceId = pins.length ? (await getDesktopFederationRuntime().health()).instanceId : undefined;
+          const localInstanceId = pins.length ? (await getThreadOwner().health()).instanceId : undefined;
           return (local: NavigationQueryIndex) => pins.length ? appendViewerNavigationPins({ ...local, localInstanceId }, pins) : local;
         };
         const archivePlanning = request.query.kind === "group-members" || isArchivePlanningQuery(request);
@@ -2798,7 +2795,7 @@ class DesktopAppServerService {
             ? loadViewerWatchedNavigationRows(summaries, request.query.identities, index.threads,
                 { cacheOnly: request.consumer === "exact-link" }) : [];
           if (!watched.length) return index;
-          const localInstanceId = index.localInstanceId ?? (await getDesktopFederationRuntime().health()).instanceId;
+          const localInstanceId = index.localInstanceId ?? (await getThreadOwner().health()).instanceId;
           rpcOptions?.signal.throwIfAborted();
           // Watched rows join local project groups as pins do, so a selected
           // draft resolves its project. The index serves this one read only.
@@ -2819,7 +2816,7 @@ class DesktopAppServerService {
 
   async releaseNavigationAttentionView(request: NavigationAttentionViewReleaseRequest): Promise<void> {
     if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
-      return getDesktopFederationRuntime().remoteReleaseNavigationAttentionView(request.federationTarget, request);
+      return getThreadOwner().remoteReleaseNavigationAttentionView(request.federationTarget, request);
     }
     getDesktopNavigationQueryStore().releaseAttentionView("renderer-local", request.viewId);
     getDesktopNavigationQueryStore().releaseAttentionView("renderer-viewer", request.viewId);
@@ -2829,11 +2826,11 @@ class DesktopAppServerService {
     const target = request.federationTarget;
     try {
       if (target && isRemoteFederationTarget(target)) {
-        return await getDesktopFederationRuntime().remoteMarkNavigationDirectorySeen(target, request);
+        return await getThreadOwner().remoteMarkNavigationDirectorySeen(target, request);
       }
       return await markLocalNavigationDirectorySeen(request);
     } catch (error) {
-      const owner = getDesktopFederationRuntime().navigationActionOwnerLabel(target);
+      const owner = getThreadOwner().navigationActionOwnerLabel(target);
       const message = error instanceof Error ? error.message : String(error);
       throw new Error(`Could not mark ${request.directoryKey} read on ${owner}: ${message}`);
     }
@@ -2841,7 +2838,7 @@ class DesktopAppServerService {
 
   async removeNavigationDirectory(request: RemoveNavigationDirectoryRequest): Promise<RemoveNavigationDirectoryResponse> {
     if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
-      return getDesktopFederationRuntime().remoteRemoveNavigationDirectory(request.federationTarget, request);
+      return getThreadOwner().remoteRemoveNavigationDirectory(request.federationTarget, request);
     }
     return removeLocalNavigationDirectory(request, (member) => this.archiveThread(member));
   }
@@ -2860,7 +2857,7 @@ class DesktopAppServerService {
         operation: JSON.stringify([request.knownRevision ?? null]),
         load: async (options) => {
           if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
-            return getDesktopFederationRuntime().remoteNavigationLaunchpadConfig(request.federationTarget, request, options);
+            return getThreadOwner().remoteNavigationLaunchpadConfig(request.federationTarget, request, options);
           }
           return getDesktopNavigationDetailService().readLaunchpadConfig(request, { includeLocalAgentDraft: true });
         },
@@ -2880,7 +2877,7 @@ class DesktopAppServerService {
         owner: request.federationTarget, ...detailReadKey(request),
         load: async (options) => {
           if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
-            return getDesktopFederationRuntime().remoteNavigationSelectedDetail(request.federationTarget, request, options);
+            return getThreadOwner().remoteNavigationSelectedDetail(request.federationTarget, request, options);
           }
           return localEngine("local", ownerCapabilities(getDesktopBackendRegistry())).selectedDetail(request, options);
         },
@@ -2901,7 +2898,7 @@ class DesktopAppServerService {
         deadlineAt: request.deadlineAt,
         load: async (options) => {
           if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
-            return getDesktopFederationRuntime().remoteNavigationQueueProjection(request.federationTarget, request, options);
+            return getThreadOwner().remoteNavigationQueueProjection(request.federationTarget, request, options);
           }
           return localEngine("local", ownerCapabilities(getDesktopBackendRegistry())).queue(request, options);
         },
@@ -2993,12 +2990,12 @@ class DesktopAppServerService {
       // federation restart between the two drops the cache, and the rebuilt
       // one counts from zero — every later refresh would then lose to this
       // one snapshot's high sequence and peer renames would stop appearing.
-      const remoteThreadSummaries = getDesktopFederationRuntime()
+      const remoteThreadSummaries = getThreadOwner()
         .remoteThreadSummaries();
       const nameObservationSequence =
         remoteThreadSummaries.reserveThreadNameObservation();
       try {
-        const snapshot = await getDesktopFederationRuntime()
+        const snapshot = await getThreadOwner()
           .remoteNavigationSnapshot(
             federationTarget,
             {
@@ -3279,7 +3276,7 @@ class DesktopAppServerService {
           ? await overlayStore.listRemoteThreadPins({ includeMountTokens: true })
           : [];
       if (pins.length > 0) {
-        const cache = getDesktopFederationRuntime().remoteThreadSummaries();
+        const cache = getThreadOwner().remoteThreadSummaries();
         const resolution = await cache.resolvePinnedThreads(pins);
         // The owner's pinnedRank describes ITS pinned section — carrying it
         // over would promote the row into the viewer's Pins section by a
@@ -3427,7 +3424,7 @@ class DesktopAppServerService {
           "Remote unpublished commit reads require an owning thread identity.",
         );
       }
-      return await getDesktopFederationRuntime()
+      return await getThreadOwner()
         .remoteBackend(request.federationTarget)
         .listWorktreeUnpublishedCommits({
           backend: request.backend,
@@ -3467,7 +3464,7 @@ class DesktopAppServerService {
           "Remote unpublished commit reads require an owning thread identity.",
         );
       }
-      return await getDesktopFederationRuntime()
+      return await getThreadOwner()
         .remoteBackend(request.federationTarget)
         .getWorktreeUnpublishedCommitDiff({
           backend: request.backend,
@@ -4274,7 +4271,7 @@ class DesktopAppServerService {
     request: RefreshThreadGitWorkingStateRequest,
     federationTarget: FederationRemoteTarget,
   ): Promise<RefreshThreadGitWorkingStateResponse> {
-    const federationRuntime = getDesktopFederationRuntime();
+    const federationRuntime = getThreadOwner();
     // Capabilities can survive a disconnect in remembered peer metadata.
     // Hover and scheduled refreshes stay silent until the owner reconnects.
     const connected = federationRuntime.connectedPeerTargets().some(
@@ -4753,7 +4750,7 @@ class DesktopAppServerService {
       && isRemoteFederationTarget(request.federationTarget)
     ) {
       const { federationTarget, ...remoteRequest } = request;
-      return await getDesktopFederationRuntime()
+      return await getThreadOwner()
         .remoteBackend(federationTarget)
         .markThreadSeen(remoteRequest);
     }
@@ -5036,7 +5033,7 @@ class DesktopAppServerService {
 
   async readFactorySetupEnvironment(projectKey: string, origin?: FactorySetupOrigin): Promise<FactorySetupEnvironment> {
     const store = getDesktopConfigStore();
-    const identity = getExistingDesktopFederationRuntime()?.factoryLocalIdentity();
+    const identity = existingThreadOwner()?.factoryLocalIdentity();
     const label = store.read("federation").instanceLabel?.trim() || defaultInstanceLabel();
     const warnings: string[] = [];
     const repositoryKey = origin && normalizeCanonicalRepositoryKey(`${origin.host}/${origin.owner}/${origin.repo}`);
@@ -5214,7 +5211,7 @@ class DesktopAppServerService {
       this.readFactoryCachedPeerOwnershipObservation(),
       setup ? setup.repositoryKey : this.resolveCanonicalRepositoryKeyForProject(projectKey),
     ]);
-    const federation = getExistingDesktopFederationRuntime();
+    const federation = existingThreadOwner();
     const peers = federation?.connectedPeerTargets().filter((peer) =>
       peer.capabilities.includes(FACTORY_FEDERATION_CAPABILITY) && peer.capabilities.includes("thread_navigation")) ?? [];
     const peerIds = new Set(peers.map((peer) => peer.target.instanceId));
@@ -5524,7 +5521,7 @@ class DesktopAppServerService {
       }
     }
 
-    const federation = getExistingDesktopFederationRuntime();
+    const federation = existingThreadOwner();
     const connectedPeers = federation?.connectedPeerTargets() ?? [];
     const factoryPeers = connectedPeers.filter(
       (peer) =>
@@ -5809,7 +5806,7 @@ class DesktopAppServerService {
   }
 
   private resolveRemoteFactoryPeer(instanceId: string) {
-    const federation = getExistingDesktopFederationRuntime();
+    const federation = existingThreadOwner();
     if (!federation) {
       throw new Error("Federation runtime is unavailable.");
     }
@@ -6444,7 +6441,7 @@ class DesktopAppServerService {
           // Registry may not be active in isolated unit tests.
         }
         try {
-          getExistingDesktopFederationRuntime()?.publishThreadTodosChanged({
+          existingThreadOwner()?.publishThreadTodosChanged({
             backend: identity.backend,
             threadId: identity.threadId,
             at,
@@ -6666,7 +6663,7 @@ class DesktopAppServerService {
     });
     // 2. Prompt any connected remote owning peer to refresh the merged PR's status
     // so its own owner-side continuation observer catches up immediately.
-    const federation = getExistingDesktopFederationRuntime();
+    const federation = existingThreadOwner();
     if (federation) {
       const federatedThreads = await this.readFactoryFederatedThreads().catch(() => []);
       const remoteOwners = federatedThreads.filter((thread) =>
@@ -7026,7 +7023,7 @@ class DesktopAppServerService {
       readFederatedThreads: params.readFederatedThreads,
     });
 
-    const federation = getExistingDesktopFederationRuntime();
+    const federation = existingThreadOwner();
     const factoryPeers = (federation?.connectedPeerTargets() ?? []).filter(
       (peer) =>
         peer.capabilities.includes(FACTORY_FEDERATION_CAPABILITY)
@@ -7479,7 +7476,7 @@ class DesktopAppServerService {
     const threads: NavigationThreadSummary[] = [];
     let connectedByInstanceId = new Map<string, string>();
     try {
-      const federation = getDesktopFederationRuntime();
+      const federation = getThreadOwner();
       connectedByInstanceId = new Map(
         federation.connectedPeerTargets().map((peer) => [peer.target.instanceId, peer.label]),
       );
@@ -7855,7 +7852,7 @@ class DesktopAppServerService {
     isAlwaysOn: boolean;
     contained: boolean;
   } {
-    const federation = getExistingDesktopFederationRuntime();
+    const federation = existingThreadOwner();
     const config = getExistingDesktopConfigStore();
     const fedConfig = config?.read("federation");
     const instanceId = federation?.knownLocalInstanceId() ?? "local";
@@ -8034,7 +8031,7 @@ class DesktopAppServerService {
     const localProjects = await this.listLocalFactoryProjects(includePinned);
     const config = getExistingDesktopConfigStore();
     const tracking = config?.read("factory").tracking;
-    const federation = getExistingDesktopFederationRuntime();
+    const federation = existingThreadOwner();
     const connectedPeers = federation?.connectedPeerTargets() ?? [];
     const v2Peers = connectedPeers.filter(
       (peer) =>
@@ -8118,7 +8115,7 @@ class DesktopAppServerService {
       observedAssignment?: FactoryRefineryAssignment;
     }>,
   ): FactoryRefineryPeerObservation[] {
-    const federation = getExistingDesktopFederationRuntime();
+    const federation = existingThreadOwner();
     if (!federation) return [];
     const localId = federation.knownLocalInstanceId();
     const visible = typeof federation.listVisiblePeers === "function"
@@ -8296,7 +8293,7 @@ class DesktopAppServerService {
     request: FactoryPeerPoliciesRequest,
   ): Promise<FactoryPeerPoliciesResponse> {
     const { instanceId, instanceLabel, isAlwaysOn, contained } = this.localFactoryIdentity();
-    const localPlacement = getExistingDesktopFederationRuntime()?.localPlacementHostInfo?.();
+    const localPlacement = existingThreadOwner()?.localPlacementHostInfo?.();
     const isOutpost = localPlacement?.isOutpost ?? false;
     const effectiveRole = contained ? "contained" : (localPlacement?.effectiveRole ?? "full");
     const isContainedOutpost = isOutpost && effectiveRole === "contained";
@@ -8429,7 +8426,7 @@ class DesktopAppServerService {
   }
 
   async syncRefineryAssignmentsToPeer(instanceId: string): Promise<void> {
-    const federation = getExistingDesktopFederationRuntime();
+    const federation = existingThreadOwner();
     if (!federation) return;
     const peer = federation.connectedPeerTargets().find(
       (candidate) =>
@@ -8485,7 +8482,7 @@ class DesktopAppServerService {
     });
     const localByRepo = new Map(localPoliciesResponse.policies.map((entry) => [entry.repositoryKey, entry]));
 
-    const federation = getExistingDesktopFederationRuntime();
+    const federation = existingThreadOwner();
     const connectedPeers = federation?.connectedPeerTargets() ?? [];
     const visiblePeers = federation && typeof federation.listVisiblePeers === "function"
       ? federation.listVisiblePeers()
@@ -8719,7 +8716,7 @@ class DesktopAppServerService {
         ...(request.ownerProjectKey ? { ownerProjectKey: request.ownerProjectKey } : {}),
       });
     }
-    const federation = getExistingDesktopFederationRuntime();
+    const federation = existingThreadOwner();
     if (!federation) throw new Error("Federation runtime is unavailable.");
     const peer = federation.connectedPeerTargets().find(
       (candidate) => candidate.target.instanceId === request.instanceId,
@@ -8774,7 +8771,7 @@ class DesktopAppServerService {
     request: FactoryViewerSetRefineryHostRequest,
   ): Promise<FactoryViewerSetRefineryHostResponse> {
     const { instanceId: localId, instanceLabel: localLabel } = this.localFactoryIdentity();
-    const federation = getExistingDesktopFederationRuntime();
+    const federation = existingThreadOwner();
     const connectedPeers = federation?.connectedPeerTargets() ?? [];
     const syncablePeers = connectedPeers.filter(
       (peer) =>
@@ -10814,7 +10811,7 @@ class DesktopAppServerService {
    */
   async catchUpPeerPrerequisiteNotices(instanceId: string): Promise<void> {
     if (!getAppStateMode()) return;
-    const runtime = getDesktopFederationRuntime();
+    const runtime = getThreadOwner();
     const threads = await untoldThreadsNamedByPeer(runtime, instanceId, runtime.knownLocalInstanceId()).catch(() => []);
     for (const thread of threads) {
       if (!isAppServerBackendKind(thread.backend)) continue;
@@ -10848,7 +10845,7 @@ class DesktopAppServerService {
     onlyInstanceId?: string,
   ): Promise<void> {
     try {
-      const runtime = getDesktopFederationRuntime();
+      const runtime = getThreadOwner();
       const { marked, failed } = await markPeerWaitsOnSettledThreadsDone({
         runtime, localInstanceId: runtime.knownLocalInstanceId(), isSettled: isEnded, note,
         ...(onlyInstanceId !== undefined ? { onlyInstanceId } : {}),
@@ -11236,7 +11233,7 @@ class DesktopAppServerService {
       // would only write a phantom row into the viewer's overlay store
       // that the next remote snapshot reverts.
       const { federationTarget, ...remoteRequest } = request;
-      return await getDesktopFederationRuntime()
+      return await getThreadOwner()
         .remoteBackend(federationTarget)
         .detachThreadPullRequest(remoteRequest);
     }
@@ -13836,7 +13833,7 @@ class DesktopAppServerService {
   ): Promise<ContinueThreadEnvironmentStartupResponse> {
     if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
       const { federationTarget, ...remoteRequest } = request;
-      return await getDesktopFederationRuntime().remoteBackend(federationTarget)
+      return await getThreadOwner().remoteBackend(federationTarget)
         .continueThreadEnvironmentStartup(remoteRequest);
     }
     return await getDesktopBackendRegistry().continueThreadEnvironmentStartup(request, "desktop");
@@ -13847,7 +13844,7 @@ class DesktopAppServerService {
   ): Promise<AcknowledgeThreadEnvironmentFailureResponse> {
     if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
       const { federationTarget, ...remoteRequest } = request;
-      return await getDesktopFederationRuntime().remoteBackend(federationTarget)
+      return await getThreadOwner().remoteBackend(federationTarget)
         .acknowledgeThreadEnvironmentFailure(remoteRequest);
     }
     return await getDesktopBackendRegistry().acknowledgeThreadEnvironmentFailure(request);
@@ -13861,7 +13858,7 @@ class DesktopAppServerService {
       && isRemoteFederationTarget(request.federationTarget)
     ) {
       const { federationTarget, ...remoteRequest } = request;
-      return await getDesktopFederationRuntime()
+      return await getThreadOwner()
         .remoteBackend(federationTarget)
         .setThreadReaction(remoteRequest);
     }
@@ -14052,7 +14049,7 @@ class DesktopAppServerService {
       && isRemoteFederationTarget(request.federationTarget)
     ) {
       const { federationTarget, ...remoteRequest } = request;
-      return await getDesktopFederationRuntime()
+      return await getThreadOwner()
         .remoteBackend(federationTarget)
         .setThreadLock(remoteRequest);
     }
@@ -14072,7 +14069,7 @@ class DesktopAppServerService {
       && isRemoteFederationTarget(request.federationTarget)
     ) {
       const { federationTarget, ...remoteRequest } = request;
-      return await getDesktopFederationRuntime()
+      return await getThreadOwner()
         .remoteBackend(federationTarget)
         .setThreadCheckoutHibernation(remoteRequest);
     }
@@ -14096,9 +14093,9 @@ class DesktopAppServerService {
       // that the next remote snapshot overwrites.
       const { federationTarget, ...remoteRequest } = request;
       if (request.pinned !== undefined) {
-        getDesktopFederationRuntime().assertRemoteNavigationQueryProtocol(federationTarget);
+        getThreadOwner().assertRemoteNavigationQueryProtocol(federationTarget);
       }
-      return await getDesktopFederationRuntime()
+      return await getThreadOwner()
         .remoteBackend(federationTarget)
         .setThreadPin(remoteRequest);
     }
@@ -14347,7 +14344,7 @@ class DesktopAppServerService {
   async accessAgentMemory(request: AgentMemoryRequest): Promise<AgentMemoryResult> {
     const { federationTarget, ...ownerRequest } = request;
     if (federationTarget && isRemoteFederationTarget(federationTarget)) {
-      return await getDesktopFederationRuntime().remoteBackend(federationTarget).accessAgentMemory(ownerRequest);
+      return await getThreadOwner().remoteBackend(federationTarget).accessAgentMemory(ownerRequest);
     }
     return await getDesktopBackendRegistry().accessAgentMemorySettings(ownerRequest);
   }
@@ -14357,7 +14354,7 @@ class DesktopAppServerService {
   ): Promise<SetThreadAgentResponse> {
     if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
       const { federationTarget, ...remoteRequest } = request;
-      return await getDesktopFederationRuntime().remoteBackend(federationTarget)
+      return await getThreadOwner().remoteBackend(federationTarget)
         .setThreadAgent(remoteRequest);
     }
     const backend = request.backend ?? "codex";
@@ -14381,7 +14378,7 @@ class DesktopAppServerService {
   ): Promise<SetThreadTokenMiserResponse> {
     if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
       const { federationTarget, ...remoteRequest } = request;
-      return await getDesktopFederationRuntime().remoteBackend(federationTarget)
+      return await getThreadOwner().remoteBackend(federationTarget)
         .setThreadTokenMiser(remoteRequest);
     }
     return await getDesktopBackendRegistry().setThreadTokenMiser(request);
@@ -14430,7 +14427,7 @@ class DesktopAppServerService {
       if (ownerRequest.backend !== undefined && ownerRequest.backend !== "codex") {
         throw new Error("Federated Job Monitor controls require a Codex thread.");
       }
-      const runtime = getDesktopFederationRuntime();
+      const runtime = getThreadOwner();
       if (!runtime.remoteTargetSupportsCapability(federationTarget, "thread_job_monitor_control")
         || !runtime.remoteTargetSupportsCapability(federationTarget, "turn_control")) {
         throw new Error("The owning instance does not offer Job Monitor controls over Federation.");
@@ -14449,11 +14446,11 @@ class DesktopAppServerService {
     ) {
       const { federationTarget, ...remoteRequest } = request;
       if (request.move) {
-        getDesktopFederationRuntime().assertRemoteNavigationQueryProtocol(federationTarget);
+        getThreadOwner().assertRemoteNavigationQueryProtocol(federationTarget);
       }
       const ownerPrefix = `remote:${federationTarget.instanceId}:`;
       const ownerKey = (key: string): string => key.startsWith(ownerPrefix) ? key.slice(ownerPrefix.length) : key;
-      const result = await getDesktopFederationRuntime()
+      const result = await getThreadOwner()
         .remoteBackend(federationTarget)
         .reorderThreadPins({
           ...remoteRequest,
@@ -14543,7 +14540,7 @@ class DesktopAppServerService {
       ?? instanceId;
     let localInstanceId: string | undefined;
     try {
-      localInstanceId = getDesktopFederationRuntime().localFederationInstanceId();
+      localInstanceId = getThreadOwner().localFederationInstanceId();
     } catch {
       // Without a federation identity no remote child can match a local parent.
     }
@@ -14635,7 +14632,7 @@ class DesktopAppServerService {
       return undefined;
     }
     try {
-      const localInstanceId = (await getDesktopFederationRuntime().health()).instanceId;
+      const localInstanceId = (await getThreadOwner().health()).instanceId;
       if (parentInstanceId === localInstanceId) {
         return undefined;
       }
@@ -14863,7 +14860,7 @@ class DesktopAppServerService {
     onProgress?: (progress: FederationJumpSearchProgress) => void,
   ): Promise<FederationJumpSearchResponse> {
     return await searchNavigationOwners({ request, onProgress,
-      owners: getDesktopFederationRuntime().connectedPeerTargets().filter((peer) => peer.capabilities.includes("thread_navigation")),
+      owners: getThreadOwner().connectedPeerTargets().filter((peer) => peer.capabilities.includes("thread_navigation")),
       readPage: async (query) => {
         const consumer = `jump-search:${randomUUID()}`;
         try { return await this.getNavigationQueryPage(query, consumer); }
@@ -14880,7 +14877,7 @@ class DesktopAppServerService {
       && isRemoteFederationTarget(request.federationTarget)
     ) {
       const { federationTarget, ...ownerRequest } = request;
-      const federationRuntime = getDesktopFederationRuntime();
+      const federationRuntime = getThreadOwner();
       if (request.expectedParent !== undefined) {
         federationRuntime.assertRemoteNavigationQueryProtocol(federationTarget);
       }
@@ -14990,12 +14987,12 @@ class DesktopAppServerService {
       && isRemoteFederationTarget(request.federationTarget)
     ) {
       const { federationTarget, ...ownerRequest } = request;
-      return await getDesktopFederationRuntime()
+      return await getThreadOwner()
         .remoteBackend(federationTarget)
         .updateSubthreadOrder(ownerRequest);
     }
     const response = await updateLocalSubthreadOrder(request, {
-      peers: getDesktopFederationRuntime().peerChildSource(),
+      peers: getThreadOwner().peerChildSource(),
     });
     logDebug("updateSubthreadOrder", {
       backend: response.backend,
@@ -15016,7 +15013,7 @@ class DesktopAppServerService {
       && isRemoteFederationTarget(request.federationTarget)
     ) {
       const { federationTarget, ...ownerRequest } = request;
-      return await getDesktopFederationRuntime()
+      return await getThreadOwner()
         .remoteBackend(federationTarget)
         .setSubthreadsCollapsed(ownerRequest);
     }
@@ -15056,7 +15053,7 @@ class DesktopAppServerService {
   ): Promise<SetDirectoryPinResponse> {
     if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
       const { federationTarget, ...remoteRequest } = request;
-      return await getDesktopFederationRuntime().remoteBackend(federationTarget).setDirectoryPin(remoteRequest);
+      return await getThreadOwner().remoteBackend(federationTarget).setDirectoryPin(remoteRequest);
     }
     return await setLocalDirectoryPin(request);
   }
@@ -15066,7 +15063,7 @@ class DesktopAppServerService {
   ): Promise<ReorderDirectoryPinsResponse> {
     if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
       const { federationTarget, ...remoteRequest } = request;
-      return await getDesktopFederationRuntime().remoteBackend(federationTarget).reorderDirectoryPins(remoteRequest);
+      return await getThreadOwner().remoteBackend(federationTarget).reorderDirectoryPins(remoteRequest);
     }
     return await reorderLocalDirectoryPins(request);
   }
@@ -15408,7 +15405,7 @@ class DesktopAppServerService {
         gitStatus: snapshotGitStatus,
         ...ownerRequest
       } = request;
-      const federationRuntime = getDesktopFederationRuntime();
+      const federationRuntime = getThreadOwner();
       const ownerResponse =
         federationRuntime.remoteTargetSupportsCapability(
           federationTarget,
@@ -15637,7 +15634,7 @@ class DesktopAppServerService {
       request.federationTarget
       && isRemoteFederationTarget(request.federationTarget)
     ) {
-      return await getDesktopFederationRuntime()
+      return await getThreadOwner()
         .remoteBackend(request.federationTarget)
         .listRecentFileReferences();
     }
@@ -15657,7 +15654,7 @@ class DesktopAppServerService {
       && isRemoteFederationTarget(request.federationTarget)
     ) {
       const { federationTarget, ...ownerRequest } = request;
-      await getDesktopFederationRuntime()
+      await getThreadOwner()
         .remoteBackend(federationTarget)
         .recordRecentFileReferences(ownerRequest);
       return;
@@ -15673,7 +15670,7 @@ class DesktopAppServerService {
       && isRemoteFederationTarget(request.federationTarget)
     ) {
       const { federationTarget, ...ownerRequest } = request;
-      return await getDesktopFederationRuntime()
+      return await getThreadOwner()
         .remoteBackend(federationTarget)
         .listModelSettingsRecents(ownerRequest);
     }
@@ -15690,7 +15687,7 @@ class DesktopAppServerService {
       && isRemoteFederationTarget(request.federationTarget)
     ) {
       const { federationTarget, ...ownerRequest } = request;
-      await getDesktopFederationRuntime()
+      await getThreadOwner()
         .remoteBackend(federationTarget)
         .recordModelSettingsRecent(ownerRequest);
       return;
@@ -15886,7 +15883,7 @@ class DesktopAppServerService {
       && isRemoteFederationTarget(request.federationTarget)
     ) {
       const { federationTarget, ...ownerRequest } = request;
-      return await getDesktopFederationRuntime()
+      return await getThreadOwner()
         .remoteBackend(federationTarget)
         .attachDirectoryToThread(ownerRequest);
     }
@@ -15946,7 +15943,7 @@ class DesktopAppServerService {
       && isRemoteFederationTarget(request.federationTarget)
     ) {
       const { federationTarget, ...ownerRequest } = request;
-      return await getDesktopFederationRuntime()
+      return await getThreadOwner()
         .remoteBackend(federationTarget)
         .detachDirectoryFromThread(ownerRequest);
     }
@@ -16638,9 +16635,9 @@ class DesktopAppServerService {
           publish: (todo) => getThreadTodoService().publish(todo),
         },
         readThread: (condition, mergeBuildRead) => this.readDependencyThread(condition, mergeBuildRead),
-        readRemoteTurn: (condition, brief, compare) => readRemoteDependencyTurn(getDesktopFederationRuntime(), condition, brief, compare),
+        readRemoteTurn: (condition, brief, compare) => readRemoteDependencyTurn(getThreadOwner(), condition, brief, compare),
         subscribeRemoteTurns: (subscriptions) => {
-          getDesktopFederationRuntime().setEventSubscriptions("continue-after-turns", subscriptions);
+          getThreadOwner().setEventSubscriptions("continue-after-turns", subscriptions);
         },
         authorizeLocalFile: async ({ backend, threadId }, file) => authorizeLocalFile(
           await getDesktopBackendRegistry().resolveThreadWorkspaceCwd(backend, threadId), file),
@@ -16691,9 +16688,9 @@ class DesktopAppServerService {
           return this.cachedDependencyPr(prUrl);
         },
         notifyPrerequisite: async (target, waits, context) => await this.notifyDependencyPrerequisite(target, waits, context),
-        peerMayNameThread: (target) => this.peerNamedThreads.has(target) && hasPeerNoticeOwners(getDesktopFederationRuntime()),
+        peerMayNameThread: (target) => this.peerNamedThreads.has(target) && hasPeerNoticeOwners(getThreadOwner()),
         hintPeerPrerequisites: (dependency) => {
-          const runtime = getDesktopFederationRuntime();
+          const runtime = getThreadOwner();
           void hintPeerPrerequisiteOwners(runtime, dependency, runtime.knownLocalInstanceId()).catch(() => undefined);
         },
         readPrerequisiteActivity: async (target) => {
@@ -17233,7 +17230,7 @@ class DesktopAppServerService {
     if (!this.ownerNavigationActive || registry.isRestartGateClosed?.()) return "busy";
     if (registry.getActiveTurnForThread(target) || await registry.isThreadLocked(target)) return "busy";
     // Peer waits first: with none and no local wait, the thread is not read.
-    const runtime = getDesktopFederationRuntime();
+    const runtime = getThreadOwner();
     const localInstanceId = context.lookupPeers ? runtime.knownLocalInstanceId() : undefined;
     const peerWaits = localInstanceId
       ? await peerNoticeWaitsToTell(runtime, this.sentPeerNotices, target, localInstanceId)
@@ -17331,7 +17328,7 @@ class DesktopAppServerService {
     // Before a profile's state opens there is nothing to list, not an error.
     if (!getAppStateMode()) return { dependencies: [] };
     const dependencies = this.getThreadDependencyCoordinator().active();
-    const peerActive = await collectPeerActiveDependencies(getDesktopFederationRuntime());
+    const peerActive = await collectPeerActiveDependencies(getThreadOwner());
     return peerActive.length ? { dependencies, peerActive } : { dependencies };
   }
 
@@ -17346,7 +17343,7 @@ class DesktopAppServerService {
     // A peer's window reads its owner's registrations, not this machine's.
     if (request?.action === "active" && request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
       return await manageRemoteThreadDependencies({ action: "active" }, request.federationTarget,
-        (await getDesktopFederationRuntime().health().catch(() => undefined))?.instanceId, getDesktopFederationRuntime());
+        (await getThreadOwner().health().catch(() => undefined))?.instanceId, getThreadOwner());
     }
     if (!request || typeof request.backend !== "string" || !isAppServerBackendKind(request.backend) || typeof request.threadId !== "string" || !request.threadId.trim()) {
       throw new Error("A local backend and waiting threadId are required.");
@@ -17368,7 +17365,7 @@ class DesktopAppServerService {
     }
     const { federationTarget, ...owned } = request;
     const isAgent = actor.startsWith("agent:");
-    const runtime = getDesktopFederationRuntime();
+    const runtime = getThreadOwner();
     const localInstanceId = (await runtime.health().catch(() => undefined))?.instanceId;
     if (federationTarget && isRemoteFederationTarget(federationTarget) && federationTarget.instanceId !== localInstanceId) {
       // The owner sends the contact's tool calls back here for authorization.
@@ -17461,7 +17458,7 @@ class DesktopAppServerService {
       // turn start, longer than the peer waits for a reply.
       if (!requesterInstanceId || !getAppStateMode() || typeof owned.backend !== "string" || !isAppServerBackendKind(owned.backend)
         || typeof owned.threadId !== "string" || !owned.threadId.trim()) return { dependencies: [] };
-      invalidatePeerActiveDependencies(getDesktopFederationRuntime(), requesterInstanceId);
+      invalidatePeerActiveDependencies(getThreadOwner(), requesterInstanceId);
       const thread = { backend: owned.backend, threadId: owned.threadId.trim() };
       this.peerNamedThreads.note(thread);
       void this.getThreadDependencyCoordinator().checkPrerequisiteNotices(thread)
@@ -17472,7 +17469,7 @@ class DesktopAppServerService {
     if (owned.action !== "list") return response;
     // Relay the waits other machines, the requester included, keep on this
     // thread; the requester names its own as local.
-    const runtime = getDesktopFederationRuntime();
+    const runtime = getThreadOwner();
     const localInstanceId = (await runtime.health().catch(() => undefined))?.instanceId;
     return await appendPeerDependents(response, owned as { backend: string; threadId: string }, localInstanceId, runtime);
   }

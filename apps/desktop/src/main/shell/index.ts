@@ -115,7 +115,7 @@ import {
   disposeStarMapIpcHandlers,
   registerStarMapIpcHandlers,
 } from "./ipc/star-map";
-import { getDesktopFederationRuntime } from "../federation/federation-runtime";
+import { getPeerWindowOwner } from "../federation/owner-access";
 import {
   createAllMachinesWindow,
   createFederationWindow,
@@ -1004,7 +1004,7 @@ function refreshProfileMenus(): void {
 }
 
 type ConnectedPeerTargets = ReturnType<
-  ReturnType<typeof getDesktopFederationRuntime>["connectedPeerTargets"]
+  ReturnType<typeof getPeerWindowOwner>["connectedPeerTargets"]
 >;
 
 let federationMenuRefreshGeneration = 0;
@@ -1044,7 +1044,7 @@ function installApplicationMenu(options?: {
   try {
     const connectedPeers =
       options?.connectedPeers
-      ?? getDesktopFederationRuntime().connectedPeerTargets();
+      ?? getPeerWindowOwner().connectedPeerTargets();
     federationPeers = connectedPeers
       .filter((peer) => peer.capabilities.includes("remote_window"))
       .map((peer) => ({
@@ -1113,7 +1113,7 @@ function installApplicationMenu(options?: {
         createAllMachinesWindow();
       },
       openFederationWindow: (peer) => {
-        const connectedPeer = getDesktopFederationRuntime()
+        const connectedPeer = getPeerWindowOwner()
           .connectedPeerTargets()
           .find((candidate) => candidate.target.instanceId === peer.instanceId);
         if (!connectedPeer) {
@@ -1227,7 +1227,7 @@ function installFederationMenuRefreshHandlers(): void {
       federationMenuRefreshPending = false;
       let connectedPeers: ConnectedPeerTargets;
       try {
-        connectedPeers = getDesktopFederationRuntime().connectedPeerTargets();
+        connectedPeers = getPeerWindowOwner().connectedPeerTargets();
       } catch {
         connectedPeers = [];
       }
@@ -1236,9 +1236,9 @@ function installFederationMenuRefreshHandlers(): void {
     });
   };
   unsubscribeFederationPeerStatus =
-    getDesktopFederationRuntime().onPeerStatusChanged(scheduleRefreshPeerLabels);
+    getPeerWindowOwner().onPeerStatusChanged(scheduleRefreshPeerLabels);
   unsubscribeFederationPeerLabels =
-    getDesktopFederationRuntime().onPeerLabelsChanged(scheduleRefreshPeerLabels);
+    getPeerWindowOwner().onPeerLabelsChanged(scheduleRefreshPeerLabels);
 }
 
 function installWindowMenuRefreshHandlers(): void {
@@ -1838,7 +1838,7 @@ export function bootstrapApp(): void {
     registerAppMetadataIpcHandlers();
     const resolveFederatedTranscriptImage = createCachedFederatedImageResolver(
       async ({ instanceId, url }) =>
-        await getDesktopFederationRuntime()
+        await getPeerWindowOwner()
           .remoteBackend({ scope: "remote", instanceId })
           .readTranscriptImage({ url }),
     );

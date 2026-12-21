@@ -13,7 +13,7 @@ import {
 } from "@pwragent/shared/project-forge-automation";
 import { DEFAULT_PULL_REQUEST_PROVIDER, buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import { isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
-import { getDesktopFederationRuntime } from "../federation/federation-runtime";
+import { getGitOwner } from "../federation/owner-access";
 import { isFederationPeerUnavailableError } from "../federation/federation-peer-unavailable-error";
 import { getMainLogger } from "../log";
 import type { ForgePrFetcher } from "../pr-status/forge-pr-fetcher";
@@ -325,7 +325,7 @@ export class ThreadPullRequestLookup {
       && isRemoteFederationTarget(request.federationTarget)
     ) {
       const federationTarget = request.federationTarget;
-      const federationRuntime = getDesktopFederationRuntime();
+      const federationRuntime = getGitOwner();
       const connectedPeer = federationRuntime.connectedPeerTargets().find(
         (peer) => peer.target.instanceId === federationTarget.instanceId,
       );

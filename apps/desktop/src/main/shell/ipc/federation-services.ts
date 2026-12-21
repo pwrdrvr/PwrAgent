@@ -2,7 +2,7 @@ import { ipcMain } from "electron";
 import { openExternal } from "../open-external";
 import type { ServiceUiRequest, ServiceUiResponse } from "@pwragent/shared/contracts/federation-services";
 import { FEDERATION_SERVICES_CHANNEL } from "../../../shared/ipc";
-import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
+import { getServicesOwner } from "../../federation/owner-access";
 
 const watchedWindows = new Map<number, () => void>();
 
@@ -19,7 +19,7 @@ export function registerFederationServicesIpc(): void {
       || (input.instanceId !== undefined && (typeof input.instanceId !== "string" || input.instanceId.length > 256))) {
       throw new Error("Invalid service action.");
     }
-    const runtime = getDesktopFederationRuntime();
+    const runtime = getServicesOwner();
     const windowId = event.sender.id;
     if (event.sender.isDestroyed()) {
       runtime.leaveThreadServices(windowId);
@@ -28,7 +28,7 @@ export function registerFederationServicesIpc(): void {
     if (!watchedWindows.has(windowId)) {
       const sender = event.sender;
       const leaveWindow = (): void => {
-        getDesktopFederationRuntime().leaveThreadServices(windowId);
+        getServicesOwner().leaveThreadServices(windowId);
       };
       const onNavigation = (_event: unknown, _url: string, isInPlace: boolean, isMainFrame: boolean): void => {
         if (isMainFrame && !isInPlace) leaveWindow();

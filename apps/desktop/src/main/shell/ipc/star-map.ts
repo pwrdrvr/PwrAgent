@@ -43,7 +43,7 @@ import {
   stageTurnInputAttachments,
   type TurnInputAttachmentUpload,
 } from "../../app-server/turn-input-attachment-files";
-import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
+import { getStarMapOwner } from "../../federation/owner-access";
 import {
   primaryMainWindowWebContents,
   requestShowThreadInPrimaryMainWindow,
@@ -188,7 +188,7 @@ export function registerStarMapIpcHandlers(): void {
       if (federationTarget && isRemoteFederationTarget(federationTarget)) {
         // Execute on the owning instance: its directory registry, defaults,
         // and AGENTS.md preferences are the ones the intake must consult.
-        return await getDesktopFederationRuntime()
+        return await getStarMapOwner()
           .remoteBackend(federationTarget)
           .starMapIntake(intake);
       }
@@ -252,7 +252,7 @@ export function registerStarMapIpcHandlers(): void {
       _event,
       request: SetStarMapCardPositionRequest,
     ): Promise<ReadStarMapArrangementResponse> => {
-      const runtime = getDesktopFederationRuntime();
+      const runtime = getStarMapOwner();
       const entry: StarMapArrangementEntry = {
         instanceId: request.instanceId,
         threadKey: request.threadKey,

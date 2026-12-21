@@ -6,7 +6,7 @@ import type { ResourceAdvertisement, ResourceOwnershipConflict, ResourceThreadRe
 import { getMainLogger } from "../log";
 import { readOrCreateFederationMachineId } from "../federation/federation-host-info";
 import { defaultInstanceLabel } from "../federation/federation-instance-label";
-import type { DesktopFederationRuntime } from "../federation/federation-runtime";
+import type { CheckoutOwner } from "../federation/owner-access";
 import { buildDockProfileSnapshot, findLiveProfileRuntimeMarkers, resolveActiveProfileName, resolvePwragentRoot } from "../profile";
 import {
   adoptMachineCheckoutStorage,
@@ -45,7 +45,7 @@ export async function checkoutRootCanHostMachine(root: string, primaryRoot: stri
 }
 
 export async function initializeResourceCheckouts(
-  federation: DesktopFederationRuntime,
+  federation: CheckoutOwner,
   approvedLabCheckouts?: ReadonlyMap<string, ApprovedLabCheckout>,
   isPackaged = true,
   localThreadTitle?: (thread: Pick<ResourceThreadRef, "backend" | "threadId">) => string | undefined,

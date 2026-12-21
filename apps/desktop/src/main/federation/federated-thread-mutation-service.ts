@@ -16,9 +16,9 @@ import {
 import { hasFederationErrorCode } from "./federation-rpc";
 import { lookupFederationArchivedThreads } from "./federation-collection-client";
 import {
-  getDesktopFederationRuntime,
-  type DesktopFederationRuntime,
-} from "./federation-runtime";
+  getThreadToolsOwner,
+  type ThreadToolsOwner,
+} from "./owner-access";
 
 /**
  * The grant each change needs on the owning peer: the same capability the
@@ -52,11 +52,11 @@ function capabilitiesForMutation(
 
 export function createFederatedThreadMutationHandler(
   options: {
-    runtime?: () => DesktopFederationRuntime;
+    runtime?: () => ThreadToolsOwner;
     targetStore?: RemoteThreadTargetStore;
   } = {},
 ): PwrAgentFederatedThreadMutationHandler {
-  const runtime = options.runtime ?? getDesktopFederationRuntime;
+  const runtime = options.runtime ?? getThreadToolsOwner;
   return async (request) => {
     let match: ResolvedFederatedThreadTarget | undefined;
     try {
