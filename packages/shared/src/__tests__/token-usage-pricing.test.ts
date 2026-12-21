@@ -1,3 +1,4 @@
+import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
   estimateOpenAiCodexCreditUsage,
@@ -60,7 +61,29 @@ describe("token usage pricing", () => {
     expect(resolveTokenUsagePriceUnavailableReason({ ...params, serviceTier: "priority" })).toBe("unsupported-service-tier");
     expect(estimateOpenAiTokenUsageCost(params)).toBeUndefined();
     expect(listTokenUsagePricingRates().filter((rate) => rate.model === "claude-haiku-5-5")).toHaveLength(2);
-    expect(listTokenUsagePricingRates().filter((rate) => rate.provider === "anthropic")).toHaveLength(4);
+    expect(listTokenUsagePricingRates().filter((rate) => rate.provider === "anthropic")).toHaveLength(6);
+  });
+
+  // Anthropic lists Opus 5.6 and Sonnet 5.6 at the 5.5 rates.
+  it.each([
+    ["claude-opus-5-6", "claude-opus-5-5"],
+    ["claude-sonnet-5-6", "claude-sonnet-5-5"],
+  ])("prices %s at the %s rates from its release", (model, previous) => {
+    const at = Date.UTC(2026, 11, 21);
+    fc.assert(fc.property(
+      // Cache writes are part of the uncached input.
+      fc.nat({ max: 2_000_000 }).chain((uncached) => fc.tuple(fc.constant(uncached), fc.nat({ max: uncached }))),
+      fc.nat({ max: 2_000_000 }), fc.nat({ max: 200_000 }), fc.constantFrom("", "-low", "-medium", "-high"),
+      ([uncachedInputTokens, cacheWriteInputTokens], cachedInputTokens, outputTokens, effort) => {
+        const params = { at, cacheWriteInputTokens, cachedInputTokens, outputTokens, uncachedInputTokens };
+        const cost = estimateTokenUsageCost({ ...params, model: `${model}${effort}` });
+        const reference = estimateTokenUsageCost({ ...params, model: previous });
+        expect(cost).toMatchObject({ provider: "anthropic", rateId: `anthropic:2026-12-21:${model}:standard` });
+        expect(cost?.totalCostMicros).toBe(reference?.totalCostMicros);
+      },
+    ), { numRuns: 50 });
+    const params = { model, cachedInputTokens: 0, outputTokens: 1_000, uncachedInputTokens: 1_000 };
+    expect(estimateTokenUsageCost({ ...params, at: at - 1 })).toBeUndefined();
   });
 
   it("prices standard usage with persisted micro-unit cost components", () => {
