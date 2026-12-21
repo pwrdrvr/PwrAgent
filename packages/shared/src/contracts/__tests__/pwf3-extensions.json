@@ -3,6 +3,8 @@
   "command.dispatch/turn.start": "+CJl/ebNKu//oBGFYKPj8NfaAGnFIOxtLjcUAhYzQ08=",
   "command.receipt/turn.start": "vEix3zHtLzy1bTqaiytMGsfkkInzo0Sq5ZNAfkQJBBA=",
   "directory": "ui+oUC3goqz7EZrQi4R2E/0qmFTH+a57NmIIetR1w4s=",
+  "domain.read/navigation.workspace": "gZzRYs7frIjMHktlX+ZwkoRQVuZlOuC8iLtdcbz3weI=",
+  "domain.read/search.metadata": "CrfJJxfmYjV4WMXno7P72Ksl0L741sI/80i7aHBKOy8=",
   "events.subscribe/command": "d+VxY9/wV4Ht1KmEyHuaLGbgxT7R/zqmN/olffSDyKU=",
   "thread.history": "cMvKC3OtCiiF2doUJvFn2+dcot80fJv1Hcru9qVHPKA="
 }
