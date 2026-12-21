@@ -5623,7 +5623,7 @@ export class DesktopFederationRuntime {
           return {};
         }
       },
-      hasNavigationSubscription: (instanceId) => this.hasNavigationSubscription(instanceId),
+      hasNavigationSubscription: (instanceId, peer) => this.hasNavigationSubscription(instanceId, peer),
       onPeerInterestChanged: (interests) => {
         const byInstanceId = new Map(
           interests.map((interest) => [interest.instanceId, interest]),
@@ -10199,14 +10199,17 @@ export class DesktopFederationRuntime {
     return !!gateway && !!this.router?.getConnection(gateway)?.peerDirectoryPaging;
   }
 
-  private hasNavigationSubscription(instanceId: FederationInstanceId): boolean {
+  private hasNavigationSubscription(
+    instanceId: FederationInstanceId,
+    connectedPeer?: { target: FederationRemoteTarget; capabilities: FederationCapability[] },
+  ): boolean {
     // Navigation-only subscriptions have no stream acknowledgement. Require a
     // successful send and a connected, capable owner; sequenced streams must
     // additionally have recovered any detected gap.
     return this.sentNavigationSubscriptions.has(instanceId)
       && Boolean(this.desiredEventSubscriptions.get(REMOTE_THREAD_SUMMARY_EVENT_CONSUMER_ID)
         ?.get(instanceId)?.eventClasses.has("navigation"))
-      && this.connectedPeerTargets().some((peer) => peer.target.instanceId === instanceId
+      && (connectedPeer ? [connectedPeer] : this.connectedPeerTargets()).some((peer) => peer.target.instanceId === instanceId
         && peer.capabilities.includes("event_subscriptions"))
       && (!this.desiredEventStreams.has(instanceId) || this.receivedEventStreams.has(instanceId));
   }

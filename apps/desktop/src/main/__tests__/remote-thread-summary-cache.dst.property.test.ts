@@ -336,6 +336,135 @@ const dstOpArb: fc.Arbitrary<DstOp> = fc.oneof(
 );
 
 describe("RemoteThreadSummaryCache DST", () => {
+  it.each(["dirty timer", "pending provider"] as const)("does not let a removed mount's %s delay a new mount", async (cause) => {
+    const clock = createVirtualClock(1_700_000_000_000);
+    const timers = new VirtualTimerDriver(clock.now);
+    const reads: string[][] = [];
+    const cache = new RemoteThreadSummaryCache({
+      peers: () => [makePeer(PEER_ID)],
+      peerStatus: () => ({ status: "connected" }),
+      hasNavigationSubscription: () => true,
+      fetchSnapshot: async () => snapshotOf([]),
+      fetchPinnedSnapshot: async (_target, keys) => {
+        reads.push(keys);
+        if (cause === "pending provider" && keys.includes("codex:first")) throw new PinnedNavigationCoveragePending();
+        const threadId = keys.includes("codex:first") ? "first" : "second";
+        return snapshotOf([stampedThread({ instanceId: PEER_ID, threadId, title: threadId })]);
+      },
+      fetchArchivedThreads: async () => [],
+      now: clock.now, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout,
+    });
+    try {
+      cache.readPinnedThreads([makePin(PEER_ID, "first")]);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      const notices = cause === "dirty timer" ? 2 : 0;
+      for (let i = 0; i < notices; i++) {
+        cache.invalidate(PEER_ID, { backend: "codex", notification: { method: "navigation/invalidated",
+          params: { sourceMethod: "thread/name/updated", threadId: "first" } } });
+        await new Promise<void>(resolve => setImmediate(resolve));
+      }
+      cache.readPinnedThreads([]);
+      cache.readPinnedThreads([makePin(PEER_ID, "second")]);
+      expect(reads.at(-1)).toEqual(["codex:second"]);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      clock.advance(1_000);
+      expect(timers.fireDue()).toBe(0);
+      expect(cache.cachedRemoteThreads().map(row => row.id)).toEqual(["second"]);
+    } finally { cache.dispose(); }
+  });
+
+  it("does not rebuild unrelated subscriptions for a settled row edit", async () => {
+    const owners = ["owner-a", "owner-b", "owner-c"];
+    const pins = owners.map(owner => makePin(owner, "root"));
+    let title = "before";
+    let subscriptions = 0;
+    const reads: string[] = [];
+    const cache = new RemoteThreadSummaryCache({
+      peers: () => owners.map(owner => makePeer(owner)),
+      peerStatus: () => ({ status: "connected" }), hasNavigationSubscription: () => true,
+      fetchSnapshot: async () => snapshotOf([]),
+      fetchPinnedSnapshot: async ({ instanceId }) => {
+        reads.push(instanceId);
+        return snapshotOf([stampedThread({ instanceId, threadId: "root", title })]);
+      },
+      fetchArchivedThreads: async () => [],
+      onPeerInterestChanged: interests => { subscriptions += interests.length; },
+    });
+    try {
+      cache.readPinnedThreads(pins);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      const cold = subscriptions;
+      reads.length = subscriptions = 0;
+      title = "after";
+      cache.invalidate("owner-a", { backend: "codex", notification: { method: "navigation/invalidated",
+        params: { sourceMethod: "thread/name/updated", threadId: "root" } } });
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(cache.readPinnedThreads(pins).threads.map(row => row.title)).toEqual(["after", "before", "before"]);
+      expect(reads).toEqual(["owner-a"]);
+      expect(subscriptions).toBe(0);
+      // Initial broad demand and one narrowing after concurrent replies.
+      expect(cold).toBe(2 * owners.length);
+    } finally { cache.dispose(); }
+  });
+
+  it("publishes one broad subscription set before widening several mounts together", async () => {
+    const owners = ["owner-a", "owner-b", "owner-c", "owner-d"];
+    const pins = owners.map(owner => makePin(owner, "root"));
+    const widened = [...pins, ...owners.map(owner => makePin(owner, "added"))];
+    const publications: string[][] = [];
+    const cache = new RemoteThreadSummaryCache({
+      peers: () => owners.map(owner => makePeer(owner)),
+      peerStatus: () => ({ status: "connected" }), hasNavigationSubscription: () => true,
+      fetchSnapshot: async () => snapshotOf([]),
+      fetchPinnedSnapshot: async ({ instanceId }, keys) => snapshotOf(["root", "added"]
+        .filter(id => keys.includes("codex:" + id))
+        .map(threadId => stampedThread({ instanceId, threadId, title: threadId }))),
+      fetchArchivedThreads: async () => [],
+      onPeerInterestChanged: interests => publications.push(interests.map(({ threadSelection }) =>
+        threadSelection.kind === "all" ? "all" : threadSelection.threads.map(row => row.threadId).join(","))),
+    });
+    try {
+      cache.readPinnedThreads(pins);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      publications.length = 0;
+      cache.readPinnedThreads(widened);
+      expect(publications).toEqual([owners.map(() => "all")]);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(publications).toEqual([owners.map(() => "all"), owners.map(() => "added,root")]);
+      expect(cache.readPinnedThreads(widened).refreshed).toHaveLength(widened.length);
+    } finally { cache.dispose(); }
+  });
+
+  it("fences a pending archive proof when the last pin is removed and another mounted", async () => {
+    const scheduler = fc.schedulerFor([1, 2, 3]);
+    const reads: string[][] = [];
+    const publications: string[][] = [];
+    const cache = new RemoteThreadSummaryCache({
+      peers: () => [makePeer(PEER_ID)],
+      peerStatus: () => ({ status: "connected" }), hasNavigationSubscription: () => true,
+      fetchSnapshot: async () => snapshotOf([]),
+      fetchPinnedSnapshot: (_target, keys) => {
+        reads.push(keys);
+        const rows = keys.includes("codex:second")
+          ? [stampedThread({ instanceId: PEER_ID, threadId: "second", title: "Current" })] : [];
+        return scheduler.schedule(Promise.resolve(snapshotOf(rows)), "mounted rows");
+      },
+      fetchArchivedThreads: () => scheduler.schedule(Promise.resolve([{ source: "codex" as const, id: "first" }]), "archive"),
+      onPinnedSummariesRefreshed: () => publications.push(cache.cachedRemoteThreads().map(row => row.id)),
+    });
+    try {
+      cache.readPinnedThreads([makePin(PEER_ID, "first")]);
+      await scheduler.waitOne();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(scheduler.count()).toBe(1);
+      cache.readPinnedThreads([]);
+      cache.readPinnedThreads([makePin(PEER_ID, "second")]);
+      await drainSchedulerUntil(scheduler, () => scheduler.count() === 0);
+      expect(reads).toEqual([["codex:first"], ["codex:second"]]);
+      expect(publications).toEqual([["second"]]);
+    } finally { cache.dispose(); }
+  });
+
   it("indexes the mounted worktree paths once across unrelated notices", async () => {
     const { warmVisits } = await replayWorkingStateNotices(fc.schedulerFor([1, 2, 3, 4]), 8, 8, "working-state");
     expect(warmVisits).toBeLessThanOrEqual(8);

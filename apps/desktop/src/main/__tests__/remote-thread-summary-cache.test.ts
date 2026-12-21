@@ -2500,7 +2500,7 @@ it("rejects unrelated peer notices without walking an already observed mount clo
   expect(outcomes.map(({ visits, reads }) => [visits, reads])).toEqual(outcomes.map(() => [0, 0]));
 });
 
-it("takes one peer capability snapshot per interest publication", async () => {
+it("shares one connected-peer inventory across warm subscription checks", async () => {
   const sizes = process.env.SIDEBAR_PEER_SIZES?.split(",").map(Number) ?? [4];
   const counts = [];
   for (const size of sizes) {
@@ -2512,21 +2512,23 @@ it("takes one peer capability snapshot per interest publication", async () => {
     const fetchPinnedSnapshot = vi.fn(async (target: FederationRemoteTarget) => snapshotOf([
       stampedThread({ instanceId: target.instanceId, threadId: "root", title: "Root" }),
     ]));
+    const subscribed = vi.fn(() => true);
     const cache = new RemoteThreadSummaryCache({
       peers, fetchSnapshot: vi.fn(), fetchPinnedSnapshot, onPeerInterestChanged: vi.fn(),
-      fetchArchivedThreads: noArchivedThreads, hasNavigationSubscription: () => true, peerStatus: () => ({ status: "connected" }),
+      fetchArchivedThreads: noArchivedThreads, hasNavigationSubscription: subscribed, peerStatus: () => ({ status: "connected" }),
     });
     try {
       cache.readPinnedThreads(pins);
       await settle();
       peers.mockClear();
+      subscribed.mockClear();
       fetchPinnedSnapshot.mockClear();
       expect(cache.readPinnedThreads(pins).threads).toHaveLength(size);
       expect(fetchPinnedSnapshot).not.toHaveBeenCalled();
       if (process.env.SIDEBAR_PEER_SIZES) console.log("peer inventory reads", { owners: size, reads: peers.mock.calls.length });
+      expect(subscribed.mock.calls).toEqual(owners.map(owner => [owner.target.instanceId, owner]));
       counts.push(peers.mock.calls.length);
     } finally { cache.dispose(); }
   }
-  // One inventory for the mounted read and one for subscription capabilities.
-  expect(counts).toEqual(sizes.map(() => 2));
+  expect(counts).toEqual(sizes.map(() => 1));
 });

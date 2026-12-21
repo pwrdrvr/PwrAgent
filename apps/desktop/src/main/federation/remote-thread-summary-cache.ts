@@ -235,6 +235,7 @@ export class RemoteThreadSummaryCache {
       selection: FederationThreadSelection;
     }
   >();
+  private narrowingQueued = false;
   private readonly mountedRefreshWindows = new Map<string, {
     timer: ReturnType<typeof setTimeout>;
     dirty: boolean;
@@ -345,7 +346,7 @@ export class RemoteThreadSummaryCache {
         capabilities?: FederationCapability[];
       };
       /** True only while owner navigation invalidations can reach this cache. */
-      hasNavigationSubscription?: (instanceId: string) => boolean;
+      hasNavigationSubscription?: (instanceId: string, connectedPeer?: RemoteThreadSummaryPeer) => boolean;
       /** Exact navigation collections currently retained by cache consumers. */
       onPeerInterestChanged?: (interests: Array<{
         instanceId: string;
@@ -472,11 +473,31 @@ export class RemoteThreadSummaryCache {
       this.refreshMountedPins();
       return;
     }
-    this.pendingProviderChecks.delete(instanceId);
-    this.peerGenerations.set(
-      instanceId,
-      (this.peerGenerations.get(instanceId) ?? 0) + 1,
-    );
+    this.expireOwner(instanceId);
+    // Fence stale reads immediately, including a response already on the
+    // wire. Mount changes, reconnects and subscription repairs are explicit
+    // invalidations and must never wait behind background row traffic.
+    if (event) {
+      // Row notices do not change demand. The accepted owner observation
+      // below is responsible for any change to the subscribed closure.
+      if (!this.hasMountedDemand(instanceId)) return;
+      const window = this.mountedRefreshWindows.get(instanceId);
+      if (window) {
+        window.dirty = true;
+        return;
+      }
+      const peer = this.navigationPeers().find(({ target }) => target.instanceId === instanceId);
+      if (!peer) return;
+      this.startMountedRefreshWindow(instanceId);
+      this.refreshPeerSummariesInBackground(peer.target);
+      return;
+    }
+    this.cancelMountedRefreshWindow(instanceId);
+    this.refreshMountedPins(instanceId);
+  }
+
+  private expireOwner(instanceId: string): void {
+    this.fenceOwner(instanceId);
     this.expirePeerSnapshot(instanceId);
     this.provenArchived.delete(instanceId);
     this.provenSettled.delete(instanceId);
@@ -485,20 +506,23 @@ export class RemoteThreadSummaryCache {
         this.archivedCache.delete(key);
       }
     }
-    // Fence stale reads immediately, including a response already on the
-    // wire. Mount changes, reconnects and subscription repairs are explicit
-    // invalidations and must never wait behind background row traffic.
-    if (event && this.hasMountedDemand(instanceId)) {
-      const window = this.mountedRefreshWindows.get(instanceId);
-      if (window) {
-        window.dirty = true;
-        return;
-      }
-      this.startMountedRefreshWindow(instanceId);
-    } else {
-      this.cancelMountedRefreshWindow(instanceId);
-    }
-    this.refreshMountedPins(instanceId);
+  }
+
+  private fenceOwner(instanceId: string): void {
+    this.pendingProviderChecks.delete(instanceId);
+    this.peerGenerations.set(instanceId, (this.peerGenerations.get(instanceId) ?? 0) + 1);
+  }
+
+  private forgetMountedOwner(instanceId: string): void {
+    // A read stays active through archive verification, even after its
+    // snapshot left inFlight. A remount must receive its own observation.
+    this.fenceOwner(instanceId);
+    this.cancelMountedRefreshWindow(instanceId);
+    if (!this.peerInterests.has(instanceId)) this.cache.delete(instanceId);
+    this.pinnedReadStates.delete(instanceId);
+    this.uncertainPinnedMembership.delete(instanceId);
+    this.unpublishedPinnedRows.delete(instanceId);
+    this.publishedPinnedRows.delete(instanceId);
   }
 
   private cancelMountedRefreshWindow(instanceId: string): void {
@@ -899,9 +923,15 @@ export class RemoteThreadSummaryCache {
       group.map(({ summary: _summary, ...pin }) => pin),
     ]));
     const changedOwners: string[] = [];
+    let demandChanged = false;
     for (const [owner, previous] of previousDemand) {
-      if (!this.hasMountedDemand(owner)) continue;
+      if (!this.hasMountedDemand(owner)) {
+        this.forgetMountedOwner(owner);
+        demandChanged = true;
+        continue;
+      }
       const nextSelectionKey = this.mountedSelectionKey(owner);
+      demandChanged ||= previous !== nextSelectionKey || changedMounts.has(owner);
       const needsChange = previous
         ? changedMounts.has(owner) || previous !== nextSelectionKey
         : Boolean(this.cache.get(owner)?.descendants || this.inFlight.get(owner)?.descendants);
@@ -983,17 +1013,18 @@ export class RemoteThreadSummaryCache {
         this.cache.delete(owner);
       }
     }
-    for (const owner of this.pinnedReadStates.keys()) {
-      if (!this.hasMountedDemand(owner)) {
-        this.pinnedReadStates.delete(owner);
-        this.uncertainPinnedMembership.delete(owner);
-      }
+    // Install all fences before publishing the new demand. One pin list
+    // can widen many owners, including owners now retained only by watches.
+    for (const owner of changedOwners) {
+      this.uncertainPinnedMembership.add(owner);
+      this.expireOwner(owner);
+      this.cancelMountedRefreshWindow(owner);
     }
-    for (const owner of this.publishedPinnedRows.keys()) {
-      if (!this.hasMountedDemand(owner)) this.publishedPinnedRows.delete(owner);
+    if (demandChanged) this.notifyPeerInterestChanged();
+    for (const owner of changedOwners) {
+      const peer = connectedByInstanceId.get(owner);
+      if (peer) this.refreshPeerSummariesInBackground(peer.target);
     }
-    for (const owner of changedOwners) this.invalidate(owner);
-    this.notifyPeerInterestChanged();
     // These sets span owners; per-owner archive and subscription keys do not.
     const directPinKeys = new Set(
       pins.map((pin) => federatedThreadIdentityKey(pin.ref)),
@@ -1002,7 +1033,7 @@ export class RemoteThreadSummaryCache {
 
     for (const [instanceId, group] of pinsByInstanceId) {
       const peer = connectedByInstanceId.get(instanceId);
-      const satisfies = peer && this.revalidateMountedSnapshot(peer.target, group.map((pin) => pin.ref));
+      const satisfies = peer && this.revalidateMountedSnapshot(peer, group.map((pin) => pin.ref));
       const cached = this.cache.get(instanceId);
       // Widened demand and a reconnect keep the last verified intersection.
       // Missing coverage for a new mount says nothing about the existing ones.
@@ -1206,7 +1237,7 @@ export class RemoteThreadSummaryCache {
       }
       const peer = connectedByInstanceId.get(instanceId);
       if (peer && !options.cacheOnly) {
-        this.revalidateMountedSnapshot(peer.target, this.mountedRefs(instanceId));
+        this.revalidateMountedSnapshot(peer, this.mountedRefs(instanceId));
       }
       const failed = this.refreshFailures.has(instanceId);
       for (const key of keys) {
@@ -1231,11 +1262,7 @@ export class RemoteThreadSummaryCache {
     const snapshot = this.cache.get(instanceId);
     if (snapshot) this.noticeMembership.delete(snapshot);
     if (!this.hasMountedDemand(instanceId)) {
-      if (!this.peerInterests.has(instanceId)) this.cache.delete(instanceId);
-      this.pinnedReadStates.delete(instanceId);
-      this.uncertainPinnedMembership.delete(instanceId);
-      this.publishedPinnedRows.delete(instanceId);
-      this.pendingProviderChecks.delete(instanceId);
+      this.forgetMountedOwner(instanceId);
     } else if (previous !== this.mountedSelectionKey(instanceId)) {
       this.invalidate(instanceId);
     }
@@ -1249,9 +1276,10 @@ export class RemoteThreadSummaryCache {
    * subscription. Never awaits the peer.
    */
   private revalidateMountedSnapshot(
-    target: FederationRemoteTarget,
+    peer: RemoteThreadSummaryPeer,
     refs: ReadonlyArray<Pick<RemoteThreadPin["ref"], "backend" | "threadId">>,
   ): boolean {
+    const { target } = peer;
     const instanceId = target.instanceId;
     const now = this.now();
     const ttlMs = this.options.ttlMs ?? REMOTE_SNAPSHOT_TTL_MS;
@@ -1264,7 +1292,7 @@ export class RemoteThreadSummaryCache {
     if (
       !cacheSatisfies
       || (cached && (cached.fetchedAt === Number.NEGATIVE_INFINITY
-        || ((!cached.descendants || !this.options.hasNavigationSubscription?.(instanceId))
+        || ((!cached.descendants || !this.options.hasNavigationSubscription?.(instanceId, peer))
           && (now < cached.fetchedAt || now - cached.fetchedAt >= ttlMs))))
     ) {
       this.refreshPeerSummariesInBackground(target);
@@ -1337,11 +1365,7 @@ export class RemoteThreadSummaryCache {
         // Read the narrower demand so membership filtering stays exact.
         this.invalidate(instanceId);
       } else {
-        if (!this.peerInterests.has(instanceId)) this.cache.delete(instanceId);
-        this.pinnedReadStates.delete(instanceId);
-        this.uncertainPinnedMembership.delete(instanceId);
-        this.publishedPinnedRows.delete(instanceId);
-        this.pendingProviderChecks.delete(instanceId);
+        this.forgetMountedOwner(instanceId);
       }
     }
     this.notifyPeerInterestChanged();
@@ -1926,14 +1950,23 @@ export class RemoteThreadSummaryCache {
       this.refreshFailures.delete(target.instanceId);
       if (interestKey === "pins") {
         this.uncertainPinnedMembership.delete(target.instanceId);
-        this.notifyPeerInterestChanged();
-        if (knownMembers && threads.some((thread) => !knownMembers.has(buildThreadIdentityKey(thread.source, thread.id)))) {
+        const expanded = knownMembers && threads.some((thread) => !knownMembers.has(buildThreadIdentityKey(thread.source, thread.id)));
+        if (expanded) {
           // A new child may have changed between the owner snapshot and this
           // expanded subscription. Revalidate after subscribing; do not toggle
           // unchanged closures through broad subscriptions on every event.
           this.unpublishedPinnedRows.add(target.instanceId);
           this.invalidate(target.instanceId);
           return threads;
+        }
+        if (missingPinnedRoots.length) {
+          // Missing roots need broad discovery immediately.
+          this.notifyPeerInterestChanged();
+        } else if (!knownMembers || knownMembers.size !== this.pinnedThreadKeys(target.instanceId).size) {
+          // With no additions, only a shrink (or the first complete read)
+          // can change interest. Keep broad coverage until sibling owners
+          // returning in the same turn can narrow in a single publication.
+          this.queueInterestNarrowing();
         }
       }
       if (interestKey !== "pins") {
@@ -2128,7 +2161,16 @@ export class RemoteThreadSummaryCache {
     return members;
   }
 
+  private queueInterestNarrowing(): void {
+    if (this.narrowingQueued || !this.options.onPeerInterestChanged) return;
+    this.narrowingQueued = true;
+    queueMicrotask(() => {
+      if (this.narrowingQueued) this.notifyPeerInterestChanged();
+    });
+  }
+
   private notifyPeerInterestChanged(): void {
+    this.narrowingQueued = false;
     if (this.disposed || !this.options.onPeerInterestChanged) return;
     const owners = new Set([...this.peerInterests.keys(), ...this.mountedOwners()]);
     const groupInvalidationPeers = new Set(this.navigationPeers()
