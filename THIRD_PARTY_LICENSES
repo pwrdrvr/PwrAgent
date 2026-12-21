@@ -1171,8 +1171,7 @@ ISC
 - pixelmatch@8.0.0 | https://github.com/mapbox/pixelmatch
 - proc-log@7.0.0 | https://github.com/npm/proc-log
 - qrcode.react@4.2.0 | https://github.com/zpao/qrcode.react
-- semver@7.7.4 | https://github.com/npm/node-semver
-- semver@7.8.5 | https://github.com/npm/node-semver
+- semver@7.8.6 | https://github.com/npm/node-semver
 - setprototypeof@1.2.0 | https://github.com/wesleytodd/setprototypeof
 - signal-exit@3.0.7 | https://github.com/tapjs/signal-exit
 - ssri@14.0.0 | https://github.com/npm/ssri
@@ -9246,8 +9245,7 @@ Applies to:
 - minipass-pipeline@1.2.4 (ISC)
 - minipass-sized@2.0.0 (ISC)
 - once@1.4.0 (ISC)
-- semver@7.7.4 (ISC)
-- semver@7.8.5 (ISC)
+- semver@7.8.6 (ISC)
 - which@2.0.2 (ISC)
 - wrappy@1.0.2 (ISC)
 - yallist@4.0.0 (ISC)
