@@ -722,7 +722,7 @@ import {
 } from "../federation/owner-access";
 import {
   PROJECT_FORGE_AUTOMATION_UNSUPPORTED_MESSAGE,
-} from "../federation/federation-backend-bridge";
+} from "../federation/owner-operations";
 import {
   pickRegistryReadThreadRequest,
   pickRemoteReadThreadRequest,

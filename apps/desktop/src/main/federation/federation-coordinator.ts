@@ -1,42 +1,11 @@
 import { LegacyV2Engine } from "./legacy-thread-engine";
 import { Pwf3Engine } from "./pwf3-thread-engine";
-import type { FederationThreadReadData, FederationThreadReadRequest } from "./federation-thread-read";
-import type { DirectoryChange, DirectoryRow, DirectorySink } from "@pwragent/owner-core/owner-directory";
+import type { DirectorySink } from "@pwragent/owner-core/owner-directory";
 import { isRemoteFederationTarget, type FederationRemoteTarget, type FederationTarget } from "@pwragent/shared/contracts/federation";
-import type { NavigationQueueProjection, NavigationQueueProjectionRequest, FederationNavigationPageRequest, FederationNavigationPageResult, NavigationSelectedDetailRequest, NavigationSelectedDetailResponse } from "@pwragent/shared/contracts/navigation";
-import type { FederationRpcRequestOptions } from "./federation-rpc";
-import type { RenameThread } from "@pwragent/owner-core/owner-capabilities";
-import type { RenameThreadResponse } from "@pwragent/shared/contracts/normalized-app-server";
+import type { FederationNavigationPageRequest } from "@pwragent/shared/contracts/navigation";
+import type { DirectoryEngine, FederationProtocolEngine, HistoryEngine, TurnEngine } from "./owner-operations";
 
-import type { FederationStartTurnRequest } from "./federation-turn-ingress";
-import type { StartTurnResponse } from "@pwragent/shared/contracts/agent";
-import type { DurableTurnReceipt, FederationSubmitDurableTurnRequest, FederationGetDurableTurnRequest } from "@pwragent/shared/contracts/durable-turn-requests";
-
-export interface TurnEngine {
-  start(request: FederationStartTurnRequest & { mountCreatedThreads?: false }): Promise<StartTurnResponse>;
-  submit(request: FederationSubmitDurableTurnRequest): Promise<DurableTurnReceipt>;
-  get(request: FederationGetDurableTurnRequest): Promise<DurableTurnReceipt | null>;
-}
-
-// Like transcripts, a directory is bound to a transport lifetime rather
-// than to each backend RPC facade for that peer.
-export interface DirectoryEngine {
-  publish(change: DirectoryChange, snapshot: () => IterableIterator<DirectoryRow>): void;
-}
-
-export type HistoryEngine = (request: FederationThreadReadRequest) => Promise<FederationThreadReadData>;
-
-export interface FederationProtocolEngine {
-  history: HistoryEngine;
-  readonly turns: TurnEngine;
-  sidebar(request: FederationNavigationPageRequest,
-    options?: FederationRpcRequestOptions): Promise<FederationNavigationPageResult>;
-  queue(request: NavigationQueueProjectionRequest,
-    options?: FederationRpcRequestOptions): Promise<NavigationQueueProjection>;
-  selectedDetail(request: NavigationSelectedDetailRequest,
-    options?: FederationRpcRequestOptions): Promise<NavigationSelectedDetailResponse>;
-  renameThread(request: RenameThread): Promise<RenameThreadResponse>;
-}
+export type { DirectoryEngine, FederationProtocolEngine, HistoryEngine, TurnEngine } from "./owner-operations";
 
 // Supplied only at composition. A resolver returns a live authenticated
 // binding or undefined before execution. A thrown error is terminal.

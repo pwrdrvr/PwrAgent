@@ -152,7 +152,7 @@ import {
 import {
   QUEUED_TURN_PAUSE_UNSUPPORTED_MESSAGE,
   QUEUED_TURN_REORDER_UNSUPPORTED_MESSAGE,
-} from "../../federation/federation-backend-bridge";
+} from "../../federation/owner-operations";
 import { getDesktopBackendRegistry } from "../../app-server/backend-registry";
 import { buildLiveDiffActivityEntry } from "../../app-server/live-diff-activity";
 import { timeStartupProfileOperation } from "../../diagnostics/startup-profile-events";

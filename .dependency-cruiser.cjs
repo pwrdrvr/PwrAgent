@@ -18,12 +18,12 @@ module.exports = {
         path: "^apps/desktop/src/(?!main/federation/)",
         pathNot: "(?:^|/)__tests__/|\\.test\\.[cm]?tsx?$",
       },
-      to: { path: "^apps/desktop/src/main/federation/(?:pwf3-(?:application|desktop-engine|thread-engine|production-policy)|legacy-thread-engine|federation-coordinator)\\.ts$" },
+      to: { path: "^apps/desktop/src/main/federation/(?:pwf3-(?:application|desktop-engine|thread-engine|production-policy)|legacy-thread-engine|federation-coordinator|federation-backend-bridge)\\.ts$" },
     },
     {
       name: "desktop-federation-engines-use-ports",
       severity: "error",
-      from: { path: "^apps/desktop/src/main/federation/(?:pwf3-.*engine|legacy-thread-engine|federation-coordinator)\\.ts$" },
+      from: { path: "^apps/desktop/src/main/federation/(?:pwf3-.*engine|legacy-thread-engine|federation-coordinator|federation-backend-bridge)\\.ts$" },
       to: { path: "^apps/desktop/src/main/federation/(?:federation-runtime|owner-access)\\.ts$" },
     },
     {

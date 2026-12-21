@@ -138,6 +138,19 @@ process.stdout.write(JSON.stringify(graph.summary));
     ]);
 });
 
+it("keeps protocol construction out of desktop and headless callers even through type-only edges", () => {
+  for (const [caller, source, rule] of [
+    ["shell/ipc/view.ts", 'import type { DesktopFederationRuntime } from "../../federation/federation-runtime";', "desktop-federation-construction"],
+    ["headless/outpost.ts", 'type Remote = import("../federation/federation-backend-bridge").FederationRemoteBackendClient;', "desktop-federation-engine-isolation"],
+    ["app-server/view.ts", 'export * from "../federation/pwf3-desktop-engine";', "desktop-federation-engine-isolation"],
+    ["federation/pwf3-desktop-engine.ts", 'type Runtime = import("./federation-runtime").DesktopFederationRuntime;', "desktop-federation-engines-use-ports"],
+  ]) {
+    const file = fileURLToPath(new URL("../" + caller, import.meta.url));
+    expect(findOwnerImports(source, file).map(finding => finding.rule)).toEqual([rule]);
+  }
+  expect(findOwnerImports('import { getThreadOwner } from "../federation/owner-access";', shellFile)).toEqual([]);
+});
+
 it("rejects type-only, dynamic and re-exported owner imports without restricting tests or the thin shell entry", () => {
   const ownerFile = fileURLToPath(new URL("../negative-owner.ts", import.meta.url));
   for (const source of [

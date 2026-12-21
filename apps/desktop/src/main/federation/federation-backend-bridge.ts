@@ -1,3 +1,13 @@
+import {
+  QUEUED_TURN_REORDER_UNSUPPORTED_MESSAGE,
+  PROJECT_FORGE_AUTOMATION_UNSUPPORTED_MESSAGE,
+  QUEUED_TURN_PAUSE_UNSUPPORTED_MESSAGE,
+} from "./owner-operations";
+export {
+  QUEUED_TURN_REORDER_UNSUPPORTED_MESSAGE,
+  PROJECT_FORGE_AUTOMATION_UNSUPPORTED_MESSAGE,
+  QUEUED_TURN_PAUSE_UNSUPPORTED_MESSAGE,
+} from "./owner-operations";
 import { assertPortableTurnInput, createOwnerThreadCommands } from "@pwragent/owner-core/owner-capabilities";
 import type { EngineResolver, TurnEngine } from "./federation-coordinator";
 import { FederationCoordinator, type FederationProtocolEngine } from "./federation-coordinator";
@@ -969,14 +979,6 @@ function parseRemoveLockedThreadWorktrees(worktrees: unknown): RemoveLockedThrea
   });
 }
 
-/** What a viewer hears when the owning instance cannot reorder its queue. */
-export const QUEUED_TURN_REORDER_UNSUPPORTED_MESSAGE =
-  "Update PwrAgent on the owning instance to reorder its queued messages.";
-
-/** What a viewer hears when the owning instance has no project Forge Automation. */
-export const PROJECT_FORGE_AUTOMATION_UNSUPPORTED_MESSAGE =
-  "Update PwrAgent on the owning instance to change its project Forge Automation.";
-
 /** The owner's own requests: a viewer's window target is never sent on. */
 export type FederationSetProjectForgeAutomationRequest =
   Omit<SetProjectForgeAutomationRequest, "federationTarget">;
@@ -1003,10 +1005,6 @@ async function withExtendedReviewOwner<T>(
     throw error;
   }
 }
-
-/** What a viewer hears when the owning instance cannot pause its queue. */
-export const QUEUED_TURN_PAUSE_UNSUPPORTED_MESSAGE =
-  "Update PwrAgent on the owning instance to pause its queued messages.";
 
 // The owner method table lives in @pwragent/federation, shared with the
 // Outpost. Re-exported here so existing desktop imports keep working.

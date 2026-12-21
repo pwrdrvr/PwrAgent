@@ -1481,6 +1481,24 @@ function eventClassAllowedByCapabilities(
   }
 }
 
+type FactoryPeerHandler = {
+  readPeerLocalItems: (request: FactoryPeerLocalItemsRequest) => Promise<FactoryPeerLocalItemsResponse>;
+  readPeerPrStates: (request: FactoryPeerPrStatesRequest) => Promise<FactoryPeerPrStatesResponse>;
+  advanceLocalStep: (
+    request: Omit<FactoryAdvanceLocalStepRequestPayload, "instanceId">,
+  ) => Promise<FactoryAdvanceLocalStepResultPayload>;
+  openLocalPullRequest: (
+    request: Omit<FactoryOpenLocalPrRequestPayload, "instanceId">,
+  ) => Promise<FactoryOpenLocalPrResultPayload>;
+  listPeerProjects?: (request: FactoryPeerProjectsRequest) => Promise<FactoryPeerProjectsResponse>;
+  readPeerPolicies?: (request: FactoryPeerPoliciesRequest) => Promise<FactoryPeerPoliciesResponse>;
+  setPeerAutopilotMode?: (request: FactorySetPeerAutopilotModeRequest) => Promise<FactorySetPeerAutopilotModeResponse>;
+  syncRefineryAssignment?: (request: FactorySyncRefineryAssignmentRequest) => Promise<FactorySyncRefineryAssignmentResponse>;
+  controlThreadContinuation?: (
+    request: Omit<FactoryControlThreadContinuationRequest, "instanceId">,
+  ) => Promise<FactoryControlThreadContinuationResult>;
+};
+
 export class DesktopFederationRuntime {
   constructor(private readonly preferredEngine?: OwnerEngineProvider) {}
 
@@ -1603,25 +1621,9 @@ export class DesktopFederationRuntime {
     this.factoryCpuHandler = handler;
   }
 
-  factoryPeerHandler?: {
-    readPeerLocalItems: (request: FactoryPeerLocalItemsRequest) => Promise<FactoryPeerLocalItemsResponse>;
-    readPeerPrStates: (request: FactoryPeerPrStatesRequest) => Promise<FactoryPeerPrStatesResponse>;
-    advanceLocalStep: (
-      request: Omit<FactoryAdvanceLocalStepRequestPayload, "instanceId">,
-    ) => Promise<FactoryAdvanceLocalStepResultPayload>;
-    openLocalPullRequest: (
-      request: Omit<FactoryOpenLocalPrRequestPayload, "instanceId">,
-    ) => Promise<FactoryOpenLocalPrResultPayload>;
-    listPeerProjects?: (request: FactoryPeerProjectsRequest) => Promise<FactoryPeerProjectsResponse>;
-    readPeerPolicies?: (request: FactoryPeerPoliciesRequest) => Promise<FactoryPeerPoliciesResponse>;
-    setPeerAutopilotMode?: (request: FactorySetPeerAutopilotModeRequest) => Promise<FactorySetPeerAutopilotModeResponse>;
-    syncRefineryAssignment?: (request: FactorySyncRefineryAssignmentRequest) => Promise<FactorySyncRefineryAssignmentResponse>;
-    controlThreadContinuation?: (
-      request: Omit<FactoryControlThreadContinuationRequest, "instanceId">,
-    ) => Promise<FactoryControlThreadContinuationResult>;
-  };
+  private factoryPeerHandler?: FactoryPeerHandler;
 
-  setFactoryPeerHandler(handler: DesktopFederationRuntime["factoryPeerHandler"]): void {
+  setFactoryPeerHandler(handler: FactoryPeerHandler | undefined): void {
     this.factoryPeerHandler = handler;
   }
 
@@ -1790,7 +1792,7 @@ export class DesktopFederationRuntime {
   private durableTurnRequestService(): DurableTurnRequestService {
     if (!this.durableTurnRequests) {
       const binding = bindOwnerTurnInbox(this.ensureLocalInstanceId(), getDesktopBackendRegistry(),
-        localBackendOperations(), this.turnViewers, createDurableTurnRequestStorage(),
+        this.localBackend(), this.turnViewers, createDurableTurnRequestStorage(),
         id => this.resolveThreadMessageOriginInstance(id));
       this.durableTurnRequests = binding.service;
       this.unsubscribeDurableTurnEvents = binding.unsubscribe;
@@ -4582,7 +4584,7 @@ export class DesktopFederationRuntime {
    * treat local and remote targets uniformly.
    */
   localBackend(): FederationBackendOperations {
-    return localBackendOperations();
+    return localBackendOperations(() => this.factoryPeerHandler);
   }
 
   threadServices(): FederationServices {
@@ -6167,14 +6169,14 @@ export class DesktopFederationRuntime {
         return this.factoryCpuHandler(gateway, request);
       },
     });
-    const backend = localBackendOperations(() => this.receiverPermissions());
+    const ownerBackend = localBackendOperations(() => this.factoryPeerHandler, () => this.receiverPermissions());
     registerFederationBackendHandlers({
       router,
       ownerHost: () => ownerCapabilities(getDesktopBackendRegistry()),
       detailAuthority: (request, peer) => this.application?.detailAuthority(request, peer),
       sidebarAuthority: (request, peer) => this.application?.sidebarAuthority(request, peer),
       envelopeAuthority: (request, peer) => this.application?.envelopeAuthority(request, peer),
-      backend,
+      backend: ownerBackend,
       remoteProjects: async (source, action, input) => {
         const service = this.remoteProjectService;
         if (this.stopping || !service || !this.remoteProjectViewerIsUncontained(source)
@@ -6228,7 +6230,7 @@ export class DesktopFederationRuntime {
         if (peer.receiverPermissions?.filePush !== true) throw new Error("Enable Allow file push on the receiving instance.");
       },
       assertMovable: async (threadId, backend = "codex") => {
-        const scheduled = await localBackendOperations().listScheduledThreadActions({ backend, threadId });
+        const scheduled = await ownerBackend.listScheduledThreadActions({ backend, threadId });
         if (scheduled.actions.length) throw new Error("Cancel the source thread's scheduled actions before Move, or use Copy.");
       },
       continuation: this.continuationHandoffBackend = createContinuationHandoffBackend({
@@ -6479,7 +6481,7 @@ export class DesktopFederationRuntime {
             desktop: {
               durableTurns: this.durableTurnRequestService(),
               registry: getDesktopBackendRegistry(),
-              backend,
+              backend: ownerBackend,
               reviews: localThreadTodoOperations,
               questions: localOperatorQuestionOperations,
               notices: manageLocalAgentNotifications,
@@ -11272,6 +11274,7 @@ const registryBindings = Object.fromEntries(registryOperations.map(key => [
 ])) as RegistryOperations;
 
 function localBackendOperations(
+  factoryPeer: () => FactoryPeerHandler | undefined,
   peerFilePermissions?: () => { filePull: boolean; filePullOutsideThreadDirectories: boolean },
 ): FederationBackendOperations {
   const messagingBridge = new DesktopMessagingBackendBridge();
@@ -12261,7 +12264,7 @@ function localBackendOperations(
     async readFactoryPeerLocalItems(
       request: FactoryPeerLocalItemsRequest,
     ): Promise<FactoryPeerLocalItemsResponse> {
-      const handler = getDesktopFederationRuntime().factoryPeerHandler;
+      const handler = factoryPeer();
       if (!handler) {
         throw new Error("Factory peer reads are unavailable on this instance.");
       }
@@ -12270,7 +12273,7 @@ function localBackendOperations(
     async readFactoryPeerPrStates(
       request: FactoryPeerPrStatesRequest,
     ): Promise<FactoryPeerPrStatesResponse> {
-      const handler = getDesktopFederationRuntime().factoryPeerHandler;
+      const handler = factoryPeer();
       if (!handler) {
         throw new Error("Factory peer PR state reads are unavailable on this instance.");
       }
@@ -12279,7 +12282,7 @@ function localBackendOperations(
     async advanceFactoryLocalStep(
       request: Omit<FactoryAdvanceLocalStepRequestPayload, "instanceId">,
     ): Promise<FactoryAdvanceLocalStepResultPayload> {
-      const handler = getDesktopFederationRuntime().factoryPeerHandler;
+      const handler = factoryPeer();
       if (!handler) {
         throw new Error("Factory remote step execution is unavailable on this instance.");
       }
@@ -12288,7 +12291,7 @@ function localBackendOperations(
     async openFactoryLocalPullRequest(
       request: Omit<FactoryOpenLocalPrRequestPayload, "instanceId">,
     ): Promise<FactoryOpenLocalPrResultPayload> {
-      const handler = getDesktopFederationRuntime().factoryPeerHandler;
+      const handler = factoryPeer();
       if (!handler) {
         throw new Error("Factory remote PR opening is unavailable on this instance.");
       }
@@ -12297,7 +12300,7 @@ function localBackendOperations(
     async listFactoryPeerProjects(
       request: FactoryPeerProjectsRequest = { includeUntracked: true },
     ): Promise<FactoryPeerProjectsResponse> {
-      const handler = getDesktopFederationRuntime().factoryPeerHandler;
+      const handler = factoryPeer();
       if (!handler?.listPeerProjects) {
         throw new Error("Factory peer project discovery is unavailable on this instance.");
       }
@@ -12306,7 +12309,7 @@ function localBackendOperations(
     async readFactoryPeerPolicies(
       request: FactoryPeerPoliciesRequest,
     ): Promise<FactoryPeerPoliciesResponse> {
-      const handler = getDesktopFederationRuntime().factoryPeerHandler;
+      const handler = factoryPeer();
       if (!handler?.readPeerPolicies) {
         throw new Error("Factory peer policy reads are unavailable on this instance.");
       }
@@ -12315,7 +12318,7 @@ function localBackendOperations(
     async setFactoryPeerAutopilotMode(
       request: FactorySetPeerAutopilotModeRequest,
     ): Promise<FactorySetPeerAutopilotModeResponse> {
-      const handler = getDesktopFederationRuntime().factoryPeerHandler;
+      const handler = factoryPeer();
       if (!handler?.setPeerAutopilotMode) {
         throw new Error("Factory peer Autopilot control is unavailable on this instance.");
       }
@@ -12324,7 +12327,7 @@ function localBackendOperations(
     async syncFactoryRefineryAssignment(
       request: FactorySyncRefineryAssignmentRequest,
     ): Promise<FactorySyncRefineryAssignmentResponse> {
-      const handler = getDesktopFederationRuntime().factoryPeerHandler;
+      const handler = factoryPeer();
       if (!handler?.syncRefineryAssignment) {
         throw new Error("Factory Refinery assignment sync is unavailable on this instance.");
       }
@@ -12333,7 +12336,7 @@ function localBackendOperations(
     async controlFactoryThreadContinuation(
       request: Omit<FactoryControlThreadContinuationRequest, "instanceId">,
     ): Promise<FactoryControlThreadContinuationResult> {
-      const handler = getDesktopFederationRuntime().factoryPeerHandler;
+      const handler = factoryPeer();
       if (!handler?.controlThreadContinuation) {
         throw new Error("Factory post-merge continuation is unavailable on this instance.");
       }

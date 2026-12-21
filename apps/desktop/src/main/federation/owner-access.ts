@@ -3,7 +3,7 @@ import {
   getExistingDesktopFederationRuntime,
   type DesktopFederationRuntime,
 } from "./federation-runtime";
-import type { FederationRemoteBackendClient } from "./federation-backend-bridge";
+import type { FederationRemoteBackendClient, FederationBackendOperations } from "./federation-backend-bridge";
 import { FederationCoordinator, type FederationProtocolEngine } from "./federation-coordinator";
 import type { FederationRemoteTarget, FederationTarget } from "@pwragent/shared/contracts/federation";
 
@@ -32,6 +32,7 @@ export type ThreadBackend = Pick<FederationRemoteBackendClient,
   | "setThreadTokenMiser" | "settleDirectoryUnpinnedV1" | "syncFactoryRefineryAssignment"
   | "undoThreadPlacementV1" | "updateSubthreadOrder"
 >;
+export type BackendPort<K extends keyof FederationBackendOperations> = Pick<FederationBackendOperations, K>;
 type Port<K extends Exclude<keyof DesktopFederationRuntime, "remoteBackend">> = Pick<DesktopFederationRuntime, K>;
 type Remote<K extends keyof FederationRemoteBackendClient> = {
   remoteBackend(target: FederationRemoteTarget): Pick<FederationRemoteBackendClient, K>;
@@ -67,7 +68,7 @@ export type FactoryOwnerPort = Port<
   | "knownLocalInstanceId" | "localFederationInstanceId"
   | "onRemoteBackendEvent" | "submitDurableTurnRequest"
 > & Remote<"getLoadStatus" | "resolveThreadAdmissionState" | "controlActiveTurn" | "cancelQueuedTurn" | "startTurn" | "startReview"> & {
-  localBackend(): Pick<import("./federation-backend-bridge").FederationBackendOperations,
+  localBackend(): BackendPort<
     "getLoadStatus" | "resolveThreadAdmissionState" | "controlActiveTurn" | "cancelQueuedTurn">;
 };
 export const getFactoryOwner = (): FactoryOwnerPort => getDesktopFederationRuntime();
@@ -194,7 +195,7 @@ export type AdministrationOwner = Port<
   | "setFederationShortName" | "setPeerRole" | "setRendererEventSubscriptions"
   | "triggerOutpostUpdate" | "watchRemoteDirectorySet"
 > & Remote<"getLoadStatus"> & {
-  localBackend(): Pick<import("./federation-backend-bridge").FederationBackendOperations, "getLoadStatus">;
+  localBackend(): BackendPort< "getLoadStatus">;
 };
 export const getAdministrationOwner = (): AdministrationOwner => getDesktopFederationRuntime();
 
@@ -243,7 +244,7 @@ export type ConnectOwner = Port<
 >;
 export const getConnectOwner = (): ConnectOwner => getDesktopFederationRuntime();
 
-export type ThreadToolBackend = Pick<import("./federation-backend-bridge").FederationBackendOperations,
+export type ThreadToolBackend = BackendPort<
   "readForge" | "lookupArchivedThreads" | "resolveThread" | "setThreadReaction" | "readThread" | "mutateThreadParentV1" | "archiveThread"
   | "restoreThread" | "setThreadLock" | "handoffThreadWorkspace" | "setThreadSettledV1" | "renameThread"
   | "setThreadModelSettings" | "setThreadExecutionMode" | "setThreadPin" | "markThreadSeen" | "startTurn"

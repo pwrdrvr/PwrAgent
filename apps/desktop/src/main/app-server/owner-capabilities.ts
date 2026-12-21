@@ -1,6 +1,6 @@
 import { decideThreadAuthority } from "@pwragent/owner-core/thread-origin";
 import type { DurableTurnRequestService } from "@pwragent/owner-core/durable-turn-request-service";
-import type { FederationProtocolEngine, TurnEngine } from "../federation/federation-coordinator";
+import type { FederationProtocolEngine, TurnEngine } from "../federation/owner-operations";
 import { getDesktopNavigationQueryStore } from "./navigation-query-store";
 import { isExplicitSettledPrRequest, navigationPullRequestProjection } from "./navigation-query-source";
 import { createOwnerCapabilitiesHost, OwnerHistory, OwnerNavigationService, type SidebarContext, type SidebarSource, type OwnerCapabilitiesHost } from "@pwragent/owner-core/owner-capabilities";

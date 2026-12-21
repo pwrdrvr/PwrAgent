@@ -4,7 +4,6 @@ import { BrowserWindow, ipcMain } from "electron";
 import { openExternal } from "../open-external";
 import { hostname } from "node:os";
 import type { InvokeRemoteProject } from "@pwragent/shared/contracts/remote-projects";
-import { REMOTE_PROJECT_METHODS } from "../../federation/federation-backend-bridge";
 import { parseRemoteProjectRequest } from "../../federation/remote-project-input";
 import { disposeCloudflareSetupIpc, registerCloudflareSetupIpc } from "./federation-cloudflare";
 import {
@@ -166,7 +165,7 @@ export function registerFederationIpcHandlers(): void {
     ipcMain.removeHandler(channel);
   }
   const remoteProject: InvokeRemoteProject = async (instanceId, request) => {
-    if (!isFederationInstanceId(instanceId) || !request || !Object.hasOwn(REMOTE_PROJECT_METHODS, request.action)) {
+    if (!isFederationInstanceId(instanceId) || !request) {
       throw new Error("Invalid remote project request.");
     }
     return await getAdministrationOwner().remoteProject(

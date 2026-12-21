@@ -143,7 +143,7 @@ import {
   materializeFederatedTranscriptMessageImagesForMessaging,
   materializeTranscriptMessageImagesForMessaging,
 } from "../transcript-images";
-import type { FederationBackendOperations } from "../federation/federation-backend-bridge";
+import type { BackendPort } from "../federation/owner-access";
 import { searchFederatedThreadsOnOwner } from "../federation/federated-search-service";
 import {
   FederatedThreadTargetError,
@@ -153,7 +153,7 @@ import { getScheduledThreadActionService } from "../scheduled-actions/scheduled-
 import { bundledSkillRootAliases } from "../agent-tools/bundled-skill-root";
 import { selectStaleDirectoryGitStatusKeys } from "../app-server/directory-git-status-refresh-policy";
 
-type MessagingBackend = Pick<FederationBackendOperations,
+type MessagingBackend = BackendPort<
   "readMessagingPlatformStatuses" | "resolveThread" | "lookupArchivedThreads" |
   "approveGuardianDeniedAction" | "cancelQueuedTurn" | "cancelScheduledThreadAction"
   | "cancelThreadExecutionModeQueue" | "compactThread" | "createScheduledThreadAction"
