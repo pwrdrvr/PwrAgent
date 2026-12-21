@@ -1356,6 +1356,7 @@ export class RemoteThreadSummaryCache {
    */
   private refreshPeerSummariesInBackground(
     target: FederationRemoteTarget,
+    retryBases?: PinnedNavigationReadState,
   ): void {
     if (this.disposed) return;
     const instanceId = target.instanceId;
@@ -1384,12 +1385,21 @@ export class RemoteThreadSummaryCache {
     // a watched thread the owner no longer lists simply leaves the lens.
     const pins = this.pinnedByInstanceId.get(instanceId) ?? [];
     const refs = this.mountedRefs(instanceId);
+    // Stage wire bases separately from the accepted rows and membership proofs.
+    // The collection client matches exact root batches and replaces this map
+    // only after all pages have been validated.
+    const pinState = this.options.fetchPinnedSnapshot
+      ? new Map(retryBases ?? this.pinnedReadStates.get(instanceId)) : undefined;
+    let completedBases: PinnedNavigationReadState | undefined;
     this.threadsForPeer(
       target,
       this.options.fetchPinnedSnapshot ? threadSelection(refs) : { kind: "all" },
       "pins",
+      undefined,
+      pinState,
     ).then(
       async (threads) => {
+        completedBases = pinState;
         if (this.disposed || generation !== this.generationFor(instanceId) || !this.hasMountedDemand(instanceId)) return;
         this.refreshFailures.delete(instanceId);
         const provedArchived = await this.proveArchivedPins(
@@ -1442,7 +1452,10 @@ export class RemoteThreadSummaryCache {
       this.pinnedRefreshes.delete(instanceId);
       if (!this.disposed && this.hasMountedDemand(instanceId) && generation !== this.generationFor(instanceId)
         && this.navigationPeers().some((peer) => peer.target.instanceId === instanceId)) {
-        this.refreshPeerSummariesInBackground(target);
+        // An invalidation fences publication, but the next authorized owner
+        // read can still validate the completed collection. Never reuse the
+        // scratch map of a failed or timed-out read.
+        this.refreshPeerSummariesInBackground(target, completedBases);
       }
     });
   }
@@ -1732,6 +1745,7 @@ export class RemoteThreadSummaryCache {
     selection: FederationThreadSelection,
     interestKey: string,
     deadlineAt?: number,
+    pinState?: PinnedNavigationReadState,
   ): Promise<NavigationThreadSummary[]> {
     if (this.disposed) return [];
     const now = this.now();
@@ -1778,6 +1792,7 @@ export class RemoteThreadSummaryCache {
         selection,
         interestKey,
         deadlineAt,
+        pinState,
       );
     }
     // Reserved before the fetch, not after it: a snapshot that starts first and
@@ -1787,9 +1802,6 @@ export class RemoteThreadSummaryCache {
     const promise = (async () => {
       const rpcOptions = deadlineAt !== undefined ? { deadlineAt }
         : descendants ? { deadlineAt: this.now() + REMOTE_SNAPSHOT_PEER_TIMEOUT_MS } : undefined;
-      // A late, fenced response must never replace the proofs for a newer
-      // accepted pin snapshot. Stage batch baselines alongside this read.
-      const pinState = descendants ? new Map(this.pinnedReadStates.get(target.instanceId)) : undefined;
       const snapshot = await this.awaitPeerSnapshot(
         descendants && selection.kind === "threads"
           ? this.options.fetchPinnedSnapshot!(target, selection.threads.map((thread) =>

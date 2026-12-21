@@ -11,7 +11,11 @@ import { NavigationQueryStore } from "../app-server/navigation-query-store";
 import { FEDERATION_BACKEND_METHOD_CAPABILITIES, type FederationBackendOperations } from "../federation/federation-backend-bridge";
 import { registerNavigationBackendHandlers } from "../federation/federation-navigation-handlers";
 
-it("negotiates pin deltas through the runtime cache and serves the full mounted group after a child edit", async () => {
+it.each(["after publication", "during pagination", "unchanged refresh"] as const)(
+  "revalidates the complete pin group without replaying stable rows (%s)", exercisePinRefresh,
+);
+
+async function exercisePinRefresh(timing: "after publication" | "during pagination" | "unchanged refresh") {
   const runtime = new DesktopFederationRuntime();
   const viewer = runtime as unknown as {
     localInstanceId: string;
@@ -30,11 +34,19 @@ it("negotiates pin deltas through the runtime cache and serves the full mounted 
   } });
   owner.registerConnection({ peerId: "viewer", capabilities: [...capabilities], sendEnvelope: frame => {
     const wire = JSON.parse(JSON.stringify(frame));
-    if (wire.kind === "response") results.push(wire.result);
+    if (wire.kind === "response") {
+      results.push(wire.result);
+      if (results.length === 1) {
+        if (timing === "during pagination") rename();
+        if (timing === "unchanged refresh") cache.invalidate("owner", { backend: "codex", notification: {
+          method: "navigation/invalidated", params: { sourceMethod: "navigation/providerThreads/refreshed" },
+        } });
+      }
+    }
     void viewer.receiveEnvelope(wire, "owner");
   } });
   const store = new NavigationQueryStore();
-  const threads = ["root", "child", "sibling"].map(id => ({
+  const threads = ["root", "child", ...Array.from({ length: 102 }, (_, i) => "sibling-" + i)].map(id => ({
     id, title: id, source: "codex" as const, titleSource: "explicit" as const, linkedDirectories: [], inbox: { inInbox: false },
     ...(id !== "root" && { parentThreadId: "root", parentThreadBackend: "codex" as const }),
   }));
@@ -45,31 +57,46 @@ it("negotiates pin deltas through the runtime cache and serves the full mounted 
     }) }),
   } });
   let published = Promise.withResolvers<void>();
+  const publications: Array<string | undefined> = [];
   const registry = vi.spyOn(await import("../app-server/backend-registry"), "getDesktopBackendRegistry")
-    .mockReturnValue({ publishLocalEvent: async () => published.resolve() } as never);
+    .mockReturnValue({ publishLocalEvent: async () => {
+      publications.push(cache.cachedRemoteThreads().find(row => row.id === "child")?.title);
+      published.resolve();
+    } } as never);
   const cache = runtime.remoteThreadSummaries();
   const pins = [{ ref: buildFederatedThreadRef({ backend: "codex", instanceId: "owner", threadId: "root" }),
     addedAt: 1, instanceLabel: "Owner" }];
-  try {
-    cache.readPinnedThreads(pins);
-    await published.promise;
-    expect(results[0]?.entries).toHaveLength(3);
-    published = Promise.withResolvers<void>();
+  function rename() {
     threads[1] = { ...threads[1]!, title: "renamed" };
     cache.invalidate("owner", { backend: "codex", notification: {
       method: "navigation/invalidated", params: { sourceMethod: "thread/name/updated", threadId: "child" },
     } });
+  }
+  try {
+    cache.readPinnedThreads(pins);
+    if (timing === "after publication") {
+      await published.promise;
+      published = Promise.withResolvers<void>();
+      rename();
+    }
     await published.promise;
-    expect(results.map(page => page.entries.length)).toEqual([3, 1]);
-    expect(results[1]!.entries[0]!.row.id).toBe("child");
     // Only the root is directly pinned. Same-owner children live in the summary cache.
     expect(Object.fromEntries(cache.cachedRemoteThreads().map(row => [row.id, row.title])))
-      .toEqual({ root: "root", child: "renamed", sibling: "sibling" });
+      .toEqual(Object.fromEntries(threads.map(row => [row.id, row.title])));
+    if (timing === "unchanged refresh") {
+      expect(publications).toEqual(["child"]);
+      expect(results.map(page => page.entries.length)).toEqual([100, 4, 0]);
+      expect(results[2]!.unchanged).toBe(true);
+      return;
+    }
+    expect(publications).toEqual(timing === "after publication" ? ["child", "renamed"] : ["renamed"]);
+    expect(results.map(page => page.entries.length)).toEqual([100, 4, 1, 0]);
+    expect(results[2]!.entries[0]!.row.id).toBe("child");
   } finally {
     cache.dispose();
     registry.mockRestore();
   }
-});
+}
 
 // Four viewers on one owner, matching the reported fan-out. Measures actual
 // protocol-2 page JSON, excluding transport envelopes, encryption and relays.
