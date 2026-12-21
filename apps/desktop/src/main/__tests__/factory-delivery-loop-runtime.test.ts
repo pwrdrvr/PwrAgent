@@ -1646,7 +1646,7 @@ it("uses fresh PR evidence when a coordinator registers an unlinked tracker issu
 async function replayAdoptionScopeChange(
   scheduler: fc.Scheduler,
   pendingRead: "tracker" | "threads",
-  operation: "stay" | "change" | "round_trip",
+  operation: "stay" | "change" | "round_trip" | "lost_workspace",
 ) {
   const projectKey = "directory:/example/aster";
   const threadRef = "pwragent://thread/coordinator?backend=codex";
@@ -1657,6 +1657,7 @@ async function replayAdoptionScopeChange(
     updatedAt: clock.now(), blockedBy: [], preflightStatus: "posted", attempts: createEmptyDeliveryLoopAttempts(),
   };
   let readStarted = false;
+  let inWorkspace = true;
   const runtime = createFactoryDeliveryLoopRuntime({
     store, now: clock.now, leaseHeld: () => true,
     syncProjectIssues: ({ config }) => {
@@ -1667,7 +1668,7 @@ async function replayAdoptionScopeChange(
     readRepoThreads: () => {
       if (pendingRead === "threads") readStarted = true;
       return scheduler.schedule(Promise.resolve([{
-        title: "Archive coordinator", threadRef, hostLabel: "Local", status: "active" as const,
+        title: "Archive coordinator", adoptionAllowed: inWorkspace, threadRef, hostLabel: "Local", status: "active" as const,
         branches: [], issueReferences: [], pullRequests: [],
       }]), "threads");
     },
@@ -1678,7 +1679,13 @@ async function replayAdoptionScopeChange(
     const adoption = runtime.adoptCoordinatorThread({ projectKey, threadRef, issueKeys: [issue.key] })
       .then(() => "accepted" as const, () => "rejected" as const).finally(() => { settled = true; });
     await drainSchedulerUntil(scheduler, () => readStarted);
-    if (operation !== "stay") {
+    if (operation === "lost_workspace") {
+      inWorkspace = false;
+      const refresh = runtime.command({ action: "snapshot", projectKey });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await scheduler.waitOne();
+      await refresh;
+    } else if (operation !== "stay") {
       clock.advance(1);
       await runtime.command({ action: "set_linear_scope", projectKey, linearProjectId: "other" });
       if (operation === "round_trip") {
@@ -1695,6 +1702,9 @@ async function replayAdoptionScopeChange(
     clock.restore();
   }
 }
+
+it("rejects a delayed adoption after a newer snapshot loses the checkout", () =>
+  replayAdoptionScopeChange(fc.schedulerFor([1, 3, 2]), "threads", "lost_workspace"));
 
 it("rejects coordinator adoption when a new Linear scope lands during the tracker read", () =>
   replayAdoptionScopeChange(fc.schedulerFor([1, 2]), "tracker", "change"));
@@ -1776,4 +1786,86 @@ it("requires complete inventory and reports only accepted turns in manual dispat
   reply = owned;
   expect((await run()).lastTick?.dispatchedIssueIds ?? []).toEqual([]);
   expect(dispatchTask).toHaveBeenCalledOnce();
+});
+
+async function replayOwnershipReads(scheduler: fc.Scheduler, replies: readonly ("owner" | "empty" | "missing")[]) {
+  const projectKey = "directory:/example/aster";
+  const store = createMemoryStore();
+  const clock = createSimulatedClock();
+  const issue: FactoryDeliveryLoopIssueInput = {
+    id: "25", key: "AST-25", title: "Ship archive", state: "todo", labels: [],
+    updatedAt: 1, blockedBy: [], preflightStatus: "posted", attempts: createEmptyDeliveryLoopAttempts(),
+  };
+  const owner = {
+    threadRef: "pwragent://thread/coordinator?backend=codex", title: "Coordinate AST-25", hostLabel: "dev",
+    status: "active" as const, branches: [], issueReferences: [], pullRequests: [],
+  };
+  const observations = ["empty", "empty", ...replies];
+  let started = 0;
+  let newestCompleted = -1;
+  let newestComplete = -1;
+  const dispatches: number[] = [];
+  const runtime = createFactoryDeliveryLoopRuntime({
+    store, now: clock.now, leaseHeld: () => true,
+    ports: {
+      dispatchTask: async ({ reserveDispatch }) => {
+        await scheduler.schedule(Promise.resolve(), "placement");
+        reserveDispatch?.();
+        dispatches.push(newestCompleted);
+        return { taskId: "accepted" };
+      },
+    },
+    readRepoThreads: async () => {
+      const index = started++;
+      const observation = await scheduler.schedule(Promise.resolve(observations[index]), `inventory ${index}`);
+      newestCompleted = Math.max(index, newestCompleted);
+      if (observation === "missing") throw new Error("Incomplete peer inventory");
+      newestComplete = Math.max(index, newestComplete);
+      return observation === "owner" ? [owner] : [];
+    },
+  });
+  try {
+    await runtime.command({ action: "enroll", projectKey });
+    await runtime.command({ action: "set_mode", projectKey, mode: "live" });
+    store.saveIssuesBatch(projectKey, [issue]);
+    const tick = runtime.evaluateTick({ projectKey });
+    // Overlap the final dispatch check with newer reads of the same repository.
+    await drainSchedulerUntil(scheduler, () => started === 2);
+    const reads = replies.map(() => runtime.command({ action: "snapshot", projectKey }));
+    let done = false;
+    const results = Promise.allSettled([tick, ...reads]).finally(() => { done = true; });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await drainSchedulerUntil(scheduler, () => done);
+    const settled = await results;
+    expect(started).toBe(observations.length);
+    for (const [i, reply] of replies.entries()) {
+      expect(settled[i + 1]?.status).toBe(reply === "missing" ? "rejected" : "fulfilled");
+    }
+    // Only a complete, unowned observation may authorize a dispatch. A late
+    // response cannot erase a newer owner, even when other reads failed.
+    if (settled[0]?.status === "rejected") expect(String(settled[0].reason)).toMatch(/ownership was rechecked/);
+    for (const index of dispatches) expect(observations[index]).toBe("empty");
+    const cached = await runtime.command({ action: "snapshot", projectKey, cached: true });
+    expect(cached.externalThreads?.map((thread) => thread.threadRef))
+      .toEqual(observations[newestComplete] === "owner" ? [owner.threadRef] : []);
+    return dispatches.length;
+  } finally {
+    clock.restore();
+  }
+}
+
+it("a delayed empty dispatch check cannot displace a newer peer owner", async () => {
+  expect(await replayOwnershipReads(fc.schedulerFor([1, 3, 2, 4]), ["owner"])).toBe(0);
+});
+
+it("rechecks ownership after placement and still dispatches when placement finishes first", async () => {
+  expect(await replayOwnershipReads(fc.schedulerFor([1, 2, 3, 4]), ["owner"])).toBe(0);
+  expect(await replayOwnershipReads(fc.schedulerFor([1, 2, 4, 3]), ["owner"])).toBe(1);
+});
+
+it("keeps ownership evidence ordered across overlapping snapshots and dispatch", async () => {
+  await fc.assert(fc.asyncProperty(
+    fc.scheduler(), fc.array(fc.constantFrom("owner", "empty", "missing"), { minLength: 1, maxLength: 5, size: "max" }),
+    async (scheduler, replies) => { await replayOwnershipReads(scheduler, replies); },
+  ), { numRuns: dstRunCount(5) });
 });
