@@ -5875,7 +5875,7 @@ export class DesktopBackendRegistry {
     const withSession = observed && appliedSession
       ? { ...observed, acpRuntime: appliedSession.acpRuntime, executionMode: appliedSession.executionMode ?? observed.executionMode }
       : observed;
-    if (!withSession) return undefined;
+    if (!withSession || !this.context || !this.managedReviewService) return withSession;
     const threadStatus = this.navigationThreadStatus(withSession);
     return threadStatus !== withSession.threadStatus
       ? { ...withSession, threadStatus }
