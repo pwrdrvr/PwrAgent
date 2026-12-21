@@ -10845,6 +10845,10 @@ export class DesktopFederationRuntime {
       this.receivedEventStreams.set(envelope.sourceInstanceId, {
         epoch: params.epoch, sequence: 0, accounting: new FederationAccountingStream(),
       });
+      // Recovery listeners may read synchronously. Even a continuous navigation
+      // cursor says nothing about transcript pages still hydrating in another window.
+      const rpc = this.rpcByPeer.get(envelope.sourceInstanceId);
+      if (rpc) this.pendingReadsByRpc.get(rpc)?.clear();
       // The acknowledgement is ordered before subsequent live events. Repair
       // an unproven navigation baseline even if the owner never emits again.
       if (!navigationContinuous) this.remoteThreadSummaryCache?.invalidate(envelope.sourceInstanceId);

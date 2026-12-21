@@ -1,5 +1,7 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
+import { FEDERATION_PROTOCOL_VERSION, type FederationNotificationEnvelope } from "@pwragent/shared/contracts/federation";
+import { FEDERATION_EVENT_STREAM_METHOD } from "../federation/federation-event-stream";
 import {
   FEDERATION_BACKEND_METHOD_CAPABILITIES,
   registerFederationBackendHandlers,
@@ -62,6 +64,50 @@ it("keeps a pending read separate from two identical reads on a replacement endp
   replace();
   const results = await Promise.all([old, read(), read()]);
   expect(results.map(value => value.fetchedAt)).toEqual([1, 2, 2]);
+});
+
+async function recover(scheduler: fc.Scheduler) {
+  const { runtime, read, connect } = viewer();
+  const stream = Object.assign(runtime as object, {
+    localInstanceId: "viewer",
+    desiredEventStreams: new Map([["owner", { id: "live" }]]),
+  }) as unknown as { publishRemoteBackendEvent(envelope: FederationNotificationEnvelope, peer: string): void };
+  let version = 1;
+  const dispatched: number[] = [];
+  const request = () => {
+    dispatched.push(version);
+    return scheduler.schedule(Promise.resolve(response(version)), "owner reply");
+  };
+  connect({ request } as unknown as FederationRpcEndpoint);
+  runtime.hydrateThreadMessageOrigins = value => scheduler.schedule(Promise.resolve(value), "origin hydration");
+  const reads = [read()];
+  runtime.onRemoteBackendEvent(event => {
+    if (event.notification.method === "federation/eventStream/changed") reads.push(read());
+  });
+  let done = false;
+  const result = scheduler.schedule(Promise.resolve(), "stream acknowledgement").then(() => {
+    version++;
+    const ack: FederationNotificationEnvelope = {
+      id: "ack", kind: "notification", method: FEDERATION_EVENT_STREAM_METHOD,
+      params: { subscriptionId: "live", epoch: "next" },
+      protocolVersion: FEDERATION_PROTOCOL_VERSION, createdAt: 1,
+      sourceInstanceId: "owner", targetInstanceId: "viewer",
+    };
+    stream.publishRemoteBackendEvent(ack, "owner");
+    stream.publishRemoteBackendEvent(ack, "owner");
+    // A duplicate acknowledgement must leave the recovery read shareable.
+    return Promise.all([...reads, read()]);
+  }).finally(() => { done = true; });
+  await drainSchedulerUntil(scheduler, () => done);
+  expect((await result).map(value => value.fetchedAt)).toEqual([1, 2, 2]);
+  expect(dispatched).toEqual([1, 2]);
+}
+
+it("starts a fresh recovery read while the previous window is hydrating origins", () =>
+  recover(fc.schedulerFor([1, 2, 3, 4, 5])));
+
+it("isolates recovery from earlier reads across reply and hydration schedules", async () => {
+  await fc.assert(fc.asyncProperty(fc.scheduler(), recover), { numRuns: dstRunCount(5) });
 });
 
 it("stops sharing pending reads when a gateway changes grants on the same route", async () => {
