@@ -902,3 +902,69 @@ it("records the Jira status a live tick moved an issue to in that tick's single 
     writes,
   });
 });
+
+it.each(["handoff", "expiry"])("persists a released lease when the post-%s ownership refresh fails", async (cause) => {
+  const previous = process.env[SQLITE_WRITE_METRICS_ENV];
+  process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+  const dir = await mkdtemp(path.join(tmpdir(), "pwragent-lease-refresh-"));
+  const db = StateDb.open(path.join(dir, "state.db"));
+  cleanups.push(async () => {
+    if (previous === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
+    else process.env[SQLITE_WRITE_METRICS_ENV] = previous;
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const projectKey = "directory:/example/aster";
+  const store = new SqliteFactoryDeliveryLoopStore(db);
+  const released: string[] = [];
+  let starts = 0;
+  let now = 1_790_000_000_000;
+  let epoch = 1;
+  let peerAvailable = true;
+  const runtime = createFactoryDeliveryLoopRuntime({
+    store, now: () => now, leaseHeld: () => true, leaseTtlMs: 60_000, leaseGraceMs: 15_000,
+    evaluateRefineryAuthority: async () => ({
+      repositoryKey: projectKey, authorized: true, role: "primary", mode: "auto", reason: "elected_auto", epoch, detail: "Primary",
+    }),
+    ports: {
+      dispatchTask: async () => ({ taskId: `task-${++starts}`, cpuCheckoutRequestId: "checkout" }),
+    },
+    checkLeaseReality: async () => ({ kind: "abandoned", reason: "Thread gone", clearOwningThread: true }),
+    releaseCpuCheckout: async (lease) => {
+      released.push(lease.threadRef);
+      peerAvailable = false;
+    },
+    readRepoThreads: async () => {
+      if (!peerAvailable) throw new Error("Peer offline");
+      return [];
+    },
+  });
+  await runtime.command({ action: "enroll", projectKey });
+  await runtime.command({ action: "set_mode", projectKey, mode: "live" });
+  store.saveIssuesBatch(projectKey, [makeIssue({ id: "25", key: "AST-25" })]);
+  await runtime.evaluateTick({ projectKey });
+  expect(store.listIssues(projectKey)[0]?.executionLease?.threadRef).toBe("task-1");
+  if (cause === "handoff") epoch++;
+  else now += 80_000;
+
+  // Once the CPU checkout is released, neither the persisted issue nor the
+  // blocked snapshot may still claim its lease, even if peer evidence is lost.
+  const { writes } = await measureSqliteWrites(async () => {
+    const blocked = await runtime.evaluateTick({ projectKey });
+    expect(blocked.tick.blockedBy).toMatchObject({ check: "sync", fix: "retry_sync" });
+    expect(blocked.snapshot.issues[0]?.executionLease).toBeUndefined();
+    expect(store.listIssues(projectKey)[0]).toMatchObject({ lastCompletedTask: { taskId: "task-1", status: "cancelled" } });
+    expect(store.listIssues(projectKey)[0]?.executionLease).toBeUndefined();
+    expect(starts).toBe(1);
+  });
+  expect(released).toEqual(["task-1"]);
+  peerAvailable = true;
+  await runtime.evaluateTick({ projectKey });
+  expect(released).toEqual(["task-1"]);
+  expect(writes.commits).toBe(1);
+  expectSqliteWriteBudget({
+    scenario: "factory-delivery-loop-reconciled-lease-refresh-failed",
+    note: "Persist the reconciled issue batch once when the final ownership check fails.",
+    writes,
+  });
+});

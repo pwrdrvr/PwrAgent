@@ -1,4 +1,4 @@
-import type { FactoryDeliveryLoopCommand, FactoryDeliveryLoopSnapshot } from "@pwragent/shared/factory-delivery-loop";
+import type { FactoryDeliveryLoopCommand, FactoryDeliveryLoopSnapshot, FactoryWorktreePoolSnapshot } from "@pwragent/shared/factory-delivery-loop";
 import { buildPullRequestStatusKey, isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { FACTORY_TODO_FOCUS_UNAVAILABLE } from "@pwragent/shared/contracts/factory-tools";
 import type {
@@ -116,8 +116,9 @@ export interface FactoryProjectSetupPorts {
   readLibrary(): FactoryWorkflowLibrarySnapshot;
   saveAssignment(projectKey: string, assignment: FactoryProjectWorkflowAssignment, revision: string): Promise<FactoryWorkflowLibrarySnapshot>;
   listSkills(projectKey: string, directory?: string): Promise<FactoryProjectSkill[]>;
+  inspectWorktreePool?(projectKey: string): Promise<FactoryWorktreePoolSnapshot>;
   worktreePool?(command: Extract<FactoryDeliveryLoopCommand, {
-    action: "snapshot" | "set_worktree_pool_size" | "purge_worktree_pool";
+    action: "set_worktree_pool_size" | "purge_worktree_pool";
   }>): Promise<FactoryDeliveryLoopSnapshot>;
   readLoopConfig(projectKey: string): FactoryDeliveryLoopConfig | undefined;
   enroll(args: Extract<ConfigureFactoryProjectWorkflowArgs, { action: "enroll_dry_run" }>): Promise<FactoryDeliveryLoopConfig>;
@@ -159,12 +160,17 @@ export async function handleFactoryProjectSetup(
       ownership: { complete: false, warnings: ["Ownership inventory unavailable."] }, localThreadRefs: [],
       modelPlan: () => ({ digest: "", summaries: [], holds: ["Model identities unavailable."] }),
     };
-    let worktreePool: FactoryDeliveryLoopSnapshot | undefined;
-    if (env.ownership.complete && isFactoryProjectTracked(projectKey, env.config)) {
+    // A delivery snapshot would repeat the ownership read and require complete peer evidence.
+    let worktreePool: FactoryWorktreePoolSnapshot | undefined;
+    let worktreePoolWarning: string | undefined;
+    if (ports.inspectWorktreePool && isFactoryProjectTracked(projectKey, env.config)) {
       try {
-        worktreePool = await ports.worktreePool?.({ action: "snapshot", projectKey, inspectWorktreePool: true });
+        worktreePool = await ports.inspectWorktreePool(projectKey);
+        if (worktreePool.slots.some((slot) => slot.bytes === undefined)) {
+          worktreePoolWarning = "Disk usage is unavailable for one or more local worktree pool slots.";
+        }
       } catch {
-        env.ownership = { complete: false, warnings: [...env.ownership.warnings, "Delivery inventory unavailable. Check peer connectivity."] };
+        worktreePoolWarning = "Local worktree pool inspection is unavailable.";
       }
     }
     const linearTeamKey = config.linearTeamKey === undefined ? policy.intake.linearTeam : config.linearTeamKey;
@@ -226,6 +232,7 @@ export async function handleFactoryProjectSetup(
     }, project);
     return { ok: true, data: {
       ...snapshot,
+      status: snapshot.ownership.complete && !worktreePoolWarning ? "complete" : "partial",
       setupRoute: { authorizedAgent: authorized, canConfigure: authorized && snapshot.ownership.complete && snapshot.tracked, guidance: route },
       policy: {
         path, ref, commitOid, found, warnings,
@@ -248,7 +255,8 @@ export async function handleFactoryProjectSetup(
       deliveryLoop: {
         ...config,
         worktreePoolSize: config.worktreePoolSize ?? policy.worktreePoolSize ?? 0,
-        ...(worktreePool?.worktreePool ? { worktreePool: worktreePool.worktreePool } : {}),
+        ...(worktreePool ? { worktreePool } : {}),
+        ...(worktreePoolWarning ? { worktreePoolWarning } : {}),
         linearTeamKey,
         linearProjectId,
         enabledTrackers,

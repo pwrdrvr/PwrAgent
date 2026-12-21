@@ -82,7 +82,7 @@ import {
   trackedFactoryPath,
 } from "../factory/factory-local-authority";
 import type { FactoryRun } from "@pwragent/shared/factory-autopilot";
-import { checkedPeerInventory } from "../factory/factory-setup-inventory";
+import { checkedPeerInventory, IncompleteFactoryPeerInventory } from "../factory/factory-setup-inventory";
 import { factoryModelPlan, operatorProjectSetup, type FactorySetupEnvironment, type FactorySetupOrigin } from "../factory/factory-project-setup";
 import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
 import { defaultInstanceLabel } from "../federation/federation-instance-label";
@@ -156,6 +156,7 @@ import {
   collectFactoryProjectSkills,
   FactoryWorkflowAuthorityChanged,
   indexFactoryOwnershipThreads,
+  projectFactoryPeerOwnership,
   normalizeFactoryLocalProjectKey,
   openFactoryLocalPullRequest,
   projectFactoryRepoThreads,
@@ -5234,7 +5235,9 @@ class DesktopAppServerService {
         });
       }).map((pending, index) => pending.catch((error: unknown) => {
         if (!warnings) throw error;
-        warnings.push(`Factory ownership inventory from ${peers[index]!.label} is missing, incomplete or oversized.`);
+        warnings.push(error instanceof IncompleteFactoryPeerInventory
+          ? error.message
+          : `Factory ownership inventory from ${peers[index]!.label} is unavailable.`);
         return [];
       }))) : [];
     const visible = projectFactoryRepoThreads({
@@ -5416,37 +5419,12 @@ class DesktopAppServerService {
     const projects = await (request.deliveryOwnership ? projectRead : projectRead.catch(() => [] as FactoryProjectOption[]));
     const matched = matchOwnerProjectsByRepositoryKeys(projects, request.repositoryKeys);
     if (request.deliveryOwnership) {
-      const deliveryOwnership: NonNullable<FactoryPeerLocalItemsResponse["deliveryOwnership"]> = Object.fromEntries(
-        request.repositoryKeys.map((repositoryKey) => [repositoryKey, []]),
-      );
       const localIndex = await this.readFactoryOwnershipObservation();
       const registry = getDesktopBackendRegistry();
-      const byRepo = new Map<string, Map<string, NonNullable<FactoryPeerLocalItemsResponse["deliveryOwnership"]>[string][number]>>();
-      let count = 0;
-      const registered = new Set(matched.values());
-      const targets = [...matched.entries(), ...request.repositoryKeys
-        .filter((repositoryKey) => !registered.has(repositoryKey))
-        .map((repositoryKey): [string, string] => [`repo:${repositoryKey}`, repositoryKey])];
-      for (const [projectKey, repositoryKey] of targets) {
-        const byThread = byRepo.get(repositoryKey) ?? new Map();
-        byRepo.set(repositoryKey, byThread);
-        for (const thread of projectFactoryRepoThreads({
-          projectKey, repositoryKey, localHostLabel: "This machine",
-          threads: localIndex(projectKey, repositoryKey),
-          hasActiveTurn: (ref) => registry.getActiveTurnForThread(ref) !== undefined,
-        })) {
-          const existing = byThread.get(thread.threadRef);
-          if (existing) {
-            if (!existing.adoptionAllowed && thread.adoptionAllowed) byThread.set(thread.threadRef, thread);
-            continue;
-          }
-          if (count >= FACTORY_PEER_LOCAL_ITEMS_LIMIT) return { items: [], deliveryOwnership, truncated: true };
-          byThread.set(thread.threadRef, thread);
-          count += 1;
-        }
-      }
-      for (const [repositoryKey, byThread] of byRepo) deliveryOwnership[repositoryKey] = [...byThread.values()];
-      return { items: [], deliveryOwnership };
+      return projectFactoryPeerOwnership({
+        repositoryKeys: request.repositoryKeys, matched, localIndex,
+        hasActiveTurn: (ref) => registry.getActiveTurnForThread(ref) !== undefined,
+      });
     }
     if (matched.size === 0) return { items: [] };
     const allItems = await this.readLocalOnlyFactoryItems([...matched.keys()], {

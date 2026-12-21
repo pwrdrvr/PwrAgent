@@ -12,6 +12,7 @@ import {
   advanceFactoryLocalStep,
   collectFactoryLocalItems,
   indexFactoryOwnershipThreads,
+  projectFactoryPeerOwnership,
   projectFactoryRepoThreads,
   openFactoryLocalPullRequest,
   reconcileSettledWorkflowRun,
@@ -647,6 +648,30 @@ it.each([false, true])("keeps short issue numbers in the thread's repository (fe
   });
   expect(read("directory:/work/aster", "github.com/fixture/aster")[0]?.issueReferences).toEqual(["#17"]);
   expect(read("directory:/work/birch", "github.com/other/birch")[0]?.issueReferences).toEqual([]);
+});
+
+it("projects a shared thread once per repository and permits adoption only in its effective clone", () => {
+  const repo = "github.com/fixture/aster";
+  const other = "github.com/fixture/birch";
+  const dirs = [
+    { id: "a", path: "/work/a", label: "A", repositoryKey: repo, gitBranch: "unrelated" },
+    { id: "b", path: "/work/b", label: "B", repositoryKey: repo, gitBranch: "active" },
+    { id: "c", path: "/work/c", label: "C", repositoryKey: other, gitBranch: "other" },
+  ];
+  const thread = {
+    ...makeThread({ projectKey: "directory:/work/a", linkedDirectories: dirs.map((dir) => ({ ...dir, kind: "local" })) }),
+    factoryTurnCwd: "/work/b",
+  };
+  const hasActiveTurn = vi.fn(() => false);
+  const response = projectFactoryPeerOwnership({
+    repositoryKeys: [repo, other], localIndex: indexFactoryOwnershipThreads([thread]), hasActiveTurn,
+    matched: new Map(dirs.map((dir) => [`directory:${dir.path}`, dir.repositoryKey])),
+  });
+  expect(response.deliveryOwnership).toMatchObject({
+    [repo]: [{ adoptionAllowed: true, branches: ["active"] }],
+    [other]: [{ adoptionAllowed: false, branches: ["other"] }],
+  });
+  expect(hasActiveTurn).toHaveBeenCalledTimes(2);
 });
 
 it("indexes every thread workspace once for a fleet of distinct projects", () => {

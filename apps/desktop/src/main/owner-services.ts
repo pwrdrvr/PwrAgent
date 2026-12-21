@@ -9,6 +9,7 @@ import { resolveActiveProfileDir, resolvePwragentRoot } from "./profile";
 import { resolveScratchProjectsRoots } from "./app-server/scratch-projects";
 import { tmpdir } from "node:os";
 import { factoryOpenPrAuthority, resolveEffectiveProjectWorkflow } from "@pwragent/shared/factory-workflow";
+import { checkedPeerInventory } from "./factory/factory-setup-inventory";
 import { wireFactoryWorktreePool } from "./factory/factory-worktree-pool-owner";
 import { factoryPoolBranchName } from "./factory/factory-worktree-pool-git";
 import { FactoryProfileOwner } from "@pwragent/owner-core/factory-profile-owner";
@@ -2667,7 +2668,7 @@ wireOwnerRendererEvents();
                 { repositoryKeys: [repositoryKey], deliveryOwnership: true }, { deadlineAt: Date.now() + 8_000 },
               );
               const expectedPath = existingWorktreePath ?? projectDirFromKey(ownerProjectKey);
-              const verified = !inventory?.truncated && inventory?.deliveryOwnership?.[repositoryKey]?.some((row) => {
+              const verified = checkedPeerInventory(inventory, repositoryKey, hostLabel ?? instanceId).some((row) => {
                 const candidate = parseThreadUrl(row.threadRef);
                 return candidate?.threadId === rawThreadId && candidate.backend === remoteBackendKind
                   && row.adoptionAllowed && row.status === "idle" && row.worktreePath === expectedPath;
