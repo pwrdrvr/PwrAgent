@@ -86,6 +86,12 @@ export interface FactoryAutomaticSchedulerPorts {
   now?: () => number;
 }
 
+// These deadlines can become active again after a wall-clock correction,
+// even if the durable run is identical to the original observation.
+function held(item: FactoryLocalItem, now: number) {
+  return (item.snoozedUntil ?? 0) > now || (item.run?.heldUntil ?? 0) > now;
+}
+
 function launchStep(item: FactoryLocalItem, now: number, approval?: FactoryAdvanceLocalStepRequestPayload) {
   const { git, disposition, run } = item;
   if (item.workflowId !== BUILTIN_PR_LATE_WORKFLOW_ID || item.prMode !== "late"
@@ -93,7 +99,7 @@ function launchStep(item: FactoryLocalItem, now: number, approval?: FactoryAdvan
     || !item.worktreePath || !item.headOid || !git.baseTipCommit || !item.policyKey
     || git.dirtyFiles !== 0 || git.untrackedFiles !== 0 || !(Number(git.baseAheadCommitCount) > 0)
     || git.rebaseInProgress || git.conflictedFiles?.length || item.continuation
-    || (item.snoozedUntil ?? 0) > now || (run?.heldUntil ?? 0) > now
+    || held(item, now)
     || (item.ownerProjectKey && item.ownerProjectKey !== item.projectKey)
     || (approval && (approval.approval?.headOid !== item.headOid || approval.approval.baseOid !== git.baseTipCommit
       || approval.approval.policyKey !== item.policyKey))) return;
@@ -256,7 +262,7 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
         || setup.automation.paused || !setup.eligibleThreadRefs.includes(item.threadRef)
         || setup.automation.excludedThreadRefs.includes(item.threadRef))) return;
       await ports.confirm(item, selection);
-      if (disposed || !ports.ready(item, setup) || !isDeepStrictEqual(read(item), item.run)) return;
+      if (disposed || held(item, now()) || !ports.ready(item, setup) || !isDeepStrictEqual(read(item), item.run)) return;
       const claim = previous ?? {
         claimId: randomUUID(), projectKey, worktreePath, branch, baseBranch, headOid, baseOid, policyKey, planDigest, approved,
       };
@@ -308,7 +314,7 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
         }
         await ports.confirm(item, selection, reservation);
         checkReservation();
-        if (disposed || !ports.ready(item, live, reservation) || !isDeepStrictEqual(read(item), claimed)) {
+        if (disposed || held(item, now()) || !ports.ready(item, live, reservation) || !isDeepStrictEqual(read(item), claimed)) {
           throw new Error("The thread or its Factory claim changed. Refresh the workflow.");
         }
       };
