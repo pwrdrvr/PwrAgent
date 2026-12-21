@@ -9,7 +9,7 @@ import {
   type NavigationQueryPage,
   type NavigationQueryRequest,
 } from "@pwragent/shared/contracts/navigation";
-import { navigationPageFingerprints, navigationPageSlots, type PageFingerprints } from "../navigation-page-slots";
+import { navigationMetadataHash, navigationPageFingerprints, navigationPageSlots, type PageFingerprints } from "../navigation-page-slots";
 
 export function ownerPageKey(ownerOrRequester: string, request: NavigationQueryRequest): string {
   return createHash("sha256").update(JSON.stringify([ownerOrRequester, request.consumer, navigationQueryKey(request),
@@ -60,6 +60,7 @@ type OwnerBaseline = PageFingerprints & {
 export class FederationNavigationPageDeltas {
   private readonly baselines = new NavigationBaselineCache<{
     offered: OwnerBaseline;
+    overlapping?: OwnerBaseline;
     confirmed?: OwnerBaseline;
   }>(1024 * 1024, 128);
 
@@ -69,15 +70,16 @@ export class FederationNavigationPageDeltas {
     const key = ownerPageKey(requester, request);
     const kind = collection(page);
     const scope = JSON.stringify([page.ownerEpoch, page.queryKey, page.rangeStart ?? 0, kind]);
-    // Sending a response doesn't prove the viewer installed it. Keep just
-    // the last base it echoed alongside the newest offer, charged together.
+    // Two reads can echo the same token and finish in either order. Keep
+    // both offers until the viewer echoes one, charging all fingerprints
+    // together to the same cache limit. Never infer acceptance from send order.
     const held = this.baselines.get(key);
-    const prior = held?.offered.token === request.ownerPageBase ? held?.offered : held?.confirmed;
-    const confirmed = prior && prior.connection.deref() === connection && prior.scope === scope
-      && prior.token === request.ownerPageBase ? prior : undefined;
+    const confirmed = held && [held.offered, held.overlapping, held.confirmed].find(prior =>
+      prior && prior.token === request.ownerPageBase && prior.scope === scope && prior.connection.deref() === connection);
+    const overlapping = held && held.offered !== confirmed && held.offered.scope === scope
+      && held.offered.connection.deref() === connection ? held.offered : undefined;
     const current = navigationPageFingerprints(page);
-    const metadataHash = page.metadataDependencies
-      ? createHash("sha256").update(JSON.stringify(page.metadataDependencies)).digest("base64url") : undefined;
+    const metadataHash = navigationMetadataHash(page);
     const token = randomUUID();
     let result: FederationNavigationPageResult = { ...page, ownerPagePatch: { token } };
     if (confirmed) {
@@ -99,7 +101,7 @@ export class FederationNavigationPageDeltas {
       }
     }
     if (Buffer.byteLength(JSON.stringify(result)) > NAVIGATION_QUERY_MAX_RESULT_BYTES) return page;
-    const baseline = { offered: { ...current, metadataHash, token, scope, connection: new WeakRef(connection) }, confirmed };
+    const baseline = { offered: { ...current, metadataHash, token, scope, connection: new WeakRef(connection) }, overlapping, confirmed };
     this.baselines.set(key, baseline, Buffer.byteLength(JSON.stringify(baseline)) + key.length);
     return result;
   }

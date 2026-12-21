@@ -13,7 +13,7 @@ import { FederationNavigationPageDeltas } from "../federation/federation-navigat
 import { RemoteNavigationPageBaselines } from "../federation/remote-navigation-page-baselines";
 import { NavigationWindowPageDeltas } from "../app-server/navigation-window-page-deltas";
 import { expandNavigationRemoteOwner } from "@pwragent/shared/navigation-remote-owner";
-import { NavigationWindowQueries } from "../../renderer/src/lib/navigation-window-queries";
+import { expandWindowNavigationPage, NavigationWindowQueries } from "../../renderer/src/lib/navigation-window-queries";
 import { readFederationPinnedSnapshot, type PinnedNavigationReadState } from "../federation/federation-collection-client";
 import { createSimulatedClock, drainSchedulerUntil, dstRunCount, SimulatedEnvelopeQueue } from "./helpers/dst-kit";
 
@@ -61,10 +61,10 @@ function fixture(inventory: number, beforeIndex?: () => Promise<void>) {
     const raw = async (sent: FederationNavigationPageRequest): Promise<FederationNavigationPageResult> =>
       backend.getNavigationQueryPage(navigationRequestForOwner(sent, target));
     const read = (request: NavigationQueryRequest) => cache.read(request, raw, negotiated);
-    const windowApi = { getNavigationQueryPage: async (request: NavigationQueryRequest) => {
+    const windowApi = { getNavigationQueryPage: async (request: NavigationQueryRequest, consumerId?: string) => {
       const page = await read(request);
       const mounted = { ...page, remoteOwner: { instanceId: "owner", instanceLabel: "Owner" } };
-      const patch = window.encode(viewer, request.windowPageBase ?? "", mounted);
+      const patch = window.encode(consumerId ?? viewer, request.windowPageBase ?? "", mounted);
       ipc.push(JSON.parse(JSON.stringify(patch)));
       return expandNavigationRemoteOwner(patch);
     } };
@@ -554,7 +554,9 @@ async function directoryBurst(groups: number, size: number, edits: number) {
       expect(page.entries.find(entry => entry.row.id === String(index))?.row.title).toBe("Edit " + i);
     }
     const replies = viewer.results.slice(cold);
+    const ipc = viewer.ipc.slice(cold);
     return { calls: replies.length, bytes: replies.reduce((total, page) => total + Buffer.byteLength(JSON.stringify(page)), 0),
+      ipcKeys: ipc.reduce((total, page) => total + (page.metadataDependencies?.threadKeys.length ?? 0), 0),
       repeatedKeys: replies.reduce((total, page) => total + (page.metadataDependencies?.threadKeys.length ?? 0), 0) };
   } finally { window.dispose(); }
 }
@@ -563,6 +565,27 @@ it("one unscoped remote row edit reads only the owning directory and reuses unch
   const result = await directoryBurst(8, 16, 2);
   expect(result.calls).toBe(2);
   expect(result.repeatedKeys).toBe(0);
+  expect(result.ipcKeys).toBe(0);
+});
+
+it("restores an empty directory's dependencies only from the matching renderer page", async () => {
+  const f = directoryFixture(1, 8);
+  const raw = await f.fresh(f.demand.get("directory:/project-0")!);
+  const page = { ...raw, entries: [], remoteOwner: { instanceId: "owner", instanceLabel: "Owner" } };
+  const ipc = new NavigationWindowPageDeltas();
+  const first = expandNavigationRemoteOwner(ipc.encode("window", "", page));
+  const base = first.windowPagePatch!.token;
+  const other = ipc.encode("other", base, page);
+  expect(other.metadataDependencies).toEqual(raw.metadataDependencies);
+  const next = expandNavigationRemoteOwner(ipc.encode("window", base, page));
+  expect(next.metadataDependencies).toBeUndefined();
+  expect(expandWindowNavigationPage(next, first, base)).toEqual(expandNavigationRemoteOwner(page));
+  expect(expandWindowNavigationPage(next, first, "stale")).toBeUndefined();
+  expect(expandWindowNavigationPage(next, { ...first, metadataDependencies: undefined }, base)).toBeUndefined();
+  const changed = { ...raw.metadataDependencies!, threadKeys: raw.metadataDependencies!.threadKeys.slice(1) };
+  const replacement = ipc.encode("window", next.windowPagePatch!.token, { ...page, metadataDependencies: changed });
+  expect(replacement.metadataDependencies).toEqual(changed);
+  expect(replacement.windowPagePatch?.metadataUnchanged).toBeUndefined();
 });
 
 it("resends directory metadata when membership changes, even outside the visible page", async () => {
@@ -643,4 +666,67 @@ it("keeps off-page membership authoritative across overlapping replies and recon
     expect(newer.metadataDependencies).toEqual(expected);
     expect((await cache.read(query, viewer.raw, true)).metadataDependencies).toEqual(expected);
   }), { numRuns: dstRunCount(4) });
+});
+
+it("keeps the accepted directory delta when an older request reaches the owner last", async () => {
+  const f = directoryFixture(1, 8);
+  const query = f.demand.get("directory:/project-0")!;
+  const viewer = f.connect("viewer");
+  const cache = new RemoteNavigationPageBaselines();
+  await cache.read(query, viewer.raw, true);
+  const gate = Promise.withResolvers<void>();
+  const older = cache.read(query, async sent => {
+    await gate.promise;
+    return viewer.raw(sent);
+  }, true);
+  const accepted = await cache.read(query, viewer.raw, true);
+  const index = Number(accepted.entries[0]!.row.id);
+  f.threads[index] = { ...f.threads[index]!, title: "new title" };
+  f.publish();
+  gate.resolve();
+  await older;
+  const latest = await cache.read(query, viewer.raw, true);
+  expect(latest.entries[0]!.row.title).toBe("new title");
+  expect(viewer.results.at(-1)!.entries).toHaveLength(1);
+  expect(viewer.results.at(-1)!.metadataDependencies).toBeUndefined();
+});
+
+it("keeps a usable baseline after overlapping reads in either delivery order or a lost reply", async () => {
+  await fc.assert(fc.asyncProperty(fc.scheduler(), fc.integer({ min: -1, max: 1 }), async (scheduler, loss) => {
+    let scheduled = false;
+    const f = directoryFixture(1, 8, async () => {
+      if (scheduled) await scheduler.schedule(Promise.resolve(), "owner index");
+    });
+    const query = f.demand.get("directory:/project-0")!;
+    const viewer = f.connect("viewer");
+    const cache = new RemoteNavigationPageBaselines();
+    const start = await cache.read(query, viewer.raw, true);
+    const index = Number(start.entries[0]!.row.id);
+    const edit = (title: string) => {
+      f.threads[index] = { ...f.threads[index]!, title };
+      f.publish();
+    };
+    scheduled = true;
+    const reads = [0, 1].map(i => cache.read(query, async sent => {
+      await scheduler.schedule(Promise.resolve(), "request " + i);
+      const wire = await viewer.raw(sent);
+      await scheduler.schedule(Promise.resolve(), "reply " + i);
+      if (loss === i) throw new Error("lost reply");
+      return wire;
+    }, true).catch(error => {
+      if (error.message !== "lost reply") throw error;
+    }));
+    let done = false;
+    const settled = Promise.all([...reads, scheduler.schedule(Promise.resolve(), "edit").then(() => edit("during"))])
+      .finally(() => { done = true; });
+    await drainSchedulerUntil(scheduler, () => done);
+    await settled;
+    scheduled = false;
+    edit("final");
+    const page = await cache.read(query, viewer.raw, true);
+    expect(page.entries).toEqual((await f.fresh(query)).entries);
+    expect(page.metadataDependencies).toEqual(start.metadataDependencies);
+    expect(viewer.results.at(-1)!.entries).toHaveLength(1);
+    expect(viewer.results.at(-1)!.metadataDependencies).toBeUndefined();
+  }), { numRuns: dstRunCount(3) });
 });

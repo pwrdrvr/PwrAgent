@@ -3449,7 +3449,16 @@ export type NavigationQueryPage = {
   entries: NavigationQueryEntry[];
   /** Local window transport, expanded before applying owner paging semantics.
    * Negative slots consume the next changed entry. Others copy a baseline slot. */
-  windowPagePatch?: { token: string; ownerContentBytes?: number; base?: string; slots?: number[]; directories?: true; orderKeys?: Record<number, string> };
+  windowPagePatch?: {
+    token: string;
+    ownerContentBytes?: number;
+    base?: string;
+    slots?: number[];
+    directories?: true;
+    orderKeys?: Record<number, string>;
+    /** Restore dependencies from this exact window base, independently of the peer's patch. */
+    metadataUnchanged?: true;
+  };
   /** Offset of this page in its immutable owner generation. Omitted means zero. */
   rangeStart?: number;
   directories?: NavigationDirectoryRow[];

@@ -6,9 +6,9 @@ import {
   navigationQueryPageBudgetBytes,
   navigationRemoteOwnerBytes,
 } from "@pwragent/shared/navigation-remote-owner";
-import { navigationPageFingerprints, navigationPageSlots, type PageFingerprints } from "../navigation-page-slots";
+import { navigationMetadataHash, navigationPageFingerprints, navigationPageSlots, type PageFingerprints } from "../navigation-page-slots";
 
-type Baseline = PageFingerprints & { scope: string; token: string };
+type Baseline = PageFingerprints & { scope: string; token: string; metadataHash?: string };
 
 /** Row baselines retain fingerprints. The bounded proof dictionary can resend a lost definition. */
 export class NavigationWindowPageDeltas {
@@ -52,7 +52,10 @@ export class NavigationWindowPageDeltas {
     if (page.unchanged || page.rangeUnchanged) return page;
     const directories = Boolean(page.directories?.length && !page.entries.length);
     const collection = directories ? page.directories! : page.entries;
-    if (!collection.length) return page;
+    // A peer patch has already been expanded. Each renderer has its own
+    // baseline, including when a filtered directory has no visible rows.
+    const metadataHash = page.remoteOwner && !page.modelGroups ? navigationMetadataHash(page) : undefined;
+    if (!collection.length && !metadataHash) return page;
     // Filled rows share the viewer's owner label, capabilities and disclosure
     // preferences. A change to that block invalidates every filled row.
     const scope = createHash("sha256").update(JSON.stringify([page.ownerEpoch, page.queryKey, page.remoteOwner, directories])).digest("base64url");
@@ -62,11 +65,16 @@ export class NavigationWindowPageDeltas {
     let result: NavigationQueryPage = { ...page, windowPagePatch: { token } };
     if (base && prior?.scope === scope && prior.token === base) {
       const { slots, orderKeys } = navigationPageSlots(prior, fingerprints);
-      if (slots.some((slot) => slot >= 0)) {
+      const reuseMetadata = metadataHash && prior.metadataHash === metadataHash;
+      if (reuseMetadata || slots.some((slot) => slot >= 0)) {
         const changed = (_: unknown, position: number) => slots[position] === -1;
         result = { ...page, ...(directories ? { directories: page.directories!.filter(changed) } : { entries: page.entries.filter(changed) }),
           windowPagePatch: { token, base, slots, ...(directories ? { directories: true } : {}),
             ...(Object.keys(orderKeys).length ? { orderKeys } : {}) } };
+        if (reuseMetadata) {
+          result.windowPagePatch!.metadataUnchanged = true;
+          delete result.metadataDependencies;
+        }
       }
     }
     if (page.remoteOwner) result.windowPagePatch!.ownerContentBytes = navigationQueryPageBudgetBytes(page);
@@ -80,7 +88,7 @@ export class NavigationWindowPageDeltas {
       || navigationRemoteOwnerBytes(result) > NAVIGATION_REMOTE_OWNER_MAX_BYTES) return page;
     this.baselines.delete(consumer);
     if (this.baselines.size >= 128) this.baselines.delete(this.baselines.keys().next().value!);
-    this.baselines.set(consumer, { token, scope, ...fingerprints });
+    this.baselines.set(consumer, { token, scope, metadataHash, ...fingerprints });
     return result;
   }
 }
