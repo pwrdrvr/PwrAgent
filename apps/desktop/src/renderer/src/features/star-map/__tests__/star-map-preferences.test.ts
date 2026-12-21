@@ -1,7 +1,11 @@
+import fc from "fast-check";
 import { afterEach, describe, expect, it } from "vitest";
+import type { PrSummary } from "@pwragent/shared/contracts/navigation";
 import {
   DEFAULT_STAR_MAP_PREFERENCES,
+  isOpenPullRequest,
   readStoredPreferences,
+  visiblePullRequests,
   writeStoredPreferences,
 } from "../star-map-preferences";
 
@@ -76,5 +80,39 @@ describe("star map view preferences", () => {
       hideOfflineInstances: false,
     });
     expect(readStoredPreferences().hideOfflineInstances).toBe(false);
+  });
+
+  it("always keeps every open PR visible regardless of terminalPullRequests", () => {
+    const specArb = fc.record({
+      lifecycle: fc.constantFrom("open" as const, "merged" as const, "closed" as const),
+      checks: fc.constantFrom("passing" as const, "failing" as const, "pending" as const),
+    });
+    fc.assert(fc.property(
+      fc.array(specArb, { minLength: 1, maxLength: 12 }),
+      fc.boolean(),
+      (specs, terminalPullRequests) => {
+        const prs: PrSummary[] = specs.map((spec, index) => ({
+          provider: "github.com",
+          org: "example",
+          repo: "greenhouse",
+          number: 100 + index,
+          url: `https://github.com/example/greenhouse/pull/${100 + index}`,
+          state: spec.lifecycle === "open" ? spec.checks : spec.lifecycle,
+          checkState: spec.checks,
+          lifecycleState: spec.lifecycle,
+        }));
+        const visible = visiblePullRequests(prs, {
+          ...DEFAULT_STAR_MAP_PREFERENCES.cardFields,
+          terminalPullRequests,
+        });
+        const openPrs = prs.filter(isOpenPullRequest);
+        expect(visible).toEqual(expect.arrayContaining(openPrs));
+        if (terminalPullRequests) {
+          expect(visible).toEqual(prs);
+        } else {
+          expect(visible).toEqual(openPrs);
+        }
+      },
+    ));
   });
 });

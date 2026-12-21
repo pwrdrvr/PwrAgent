@@ -3,7 +3,6 @@ import { useEventCallback } from "../../lib/useEventCallback";
 import { buildThreadIdentityKey, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { type CelestialIconId } from "@pwragent/shared/contracts/celestial";
 import { CelestialIcon } from "../../icons";
-import { stackHoldForPr } from "../stacks/stack-presentation";
 import { ThreadRowPrChip } from "../navigation/ThreadRowPrChips";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import {
@@ -354,7 +353,7 @@ const StarMapThreadCardContent = memo(function StarMapThreadCardContent(
           />
           {(() => {
             const matchesRepoPrefix = createRepoPrefixMatcher(thread, thread.prs ?? []);
-            return visiblePullRequests(thread.prs, props.cardFields).filter((pr) => !stackHoldForPr(thread, pr)).map((pr) => (
+            return visiblePullRequests(thread.prs, props.cardFields).map((pr) => (
               // The sidebar row's chip: its watch, stack tag, and enterable
               // card with Copy URL and merge. The card opens beside the chip,
               // not beside a sidebar, and portals out of the map's DOM; it
