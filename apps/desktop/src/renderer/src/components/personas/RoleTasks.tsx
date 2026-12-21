@@ -199,8 +199,13 @@ export function SendTaskForm({
         projectKey: effectiveProject,
       });
       requestIdRef.current = createDispatchRequestId();
+      if (result.status === "failed") {
+        setError(result.error || "Task dispatch failed.");
+        return;
+      }
       onAccepted(result);
     } catch (failure) {
+      requestIdRef.current = createDispatchRequestId();
       setError(failure instanceof Error ? failure.message : String(failure));
     } finally {
       setSending(false);
@@ -220,7 +225,10 @@ export function SendTaskForm({
         value={taskText}
         disabled={sending}
         placeholder="Describe what this role should do…"
-        onChange={(event) => setTaskText(event.target.value)}
+        onChange={(event) => {
+          requestIdRef.current = createDispatchRequestId();
+          setTaskText(event.target.value);
+        }}
       />
     </label>
     {role.scope === "project" ? (
@@ -236,7 +244,10 @@ export function SendTaskForm({
           value={selectedProject}
           disabled={sending}
           options={projectOptions}
-          onChange={setSelectedProject}
+          onChange={(value) => {
+            requestIdRef.current = createDispatchRequestId();
+            setSelectedProject(value);
+          }}
         />
       </label>
     )}

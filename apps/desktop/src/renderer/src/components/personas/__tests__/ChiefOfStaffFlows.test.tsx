@@ -2,9 +2,15 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
-import type { PersonaDirectory } from "@pwragent/shared/persona-directory";
+import type { PersonaDirectory, PersonaDispatchRequest } from "@pwragent/shared/persona-directory";
 import { AgentsPanel } from "../PersonaPanels";
-import { eligibleRolesForThread, ThreadDelegations, ThreadDelegateSection } from "../ThreadDelegations";
+import {
+  eligibleRolesForThread,
+  notifyDelegationsFocus,
+  ThreadDelegations,
+  ThreadDelegateSection,
+  useDelegationResultJump,
+} from "../ThreadDelegations";
 
 const PROJECT_A = "directory:/work/alpha";
 const PROJECT_B = "directory:/work/beta";
@@ -650,4 +656,133 @@ it("queues a follow-up directory refresh when personas:changed arrives during an
   // After mutation settles, the queued refresh runs and surfaces the completed task.
   expect(await screen.findByText("Completed while edit was in flight")).toBeInTheDocument();
   expect(readCount).toBe(2);
+});
+
+it("rotates requestId after a failed dispatch and on edits so retries are never silently dropped", async () => {
+  const seenRequestIds: string[] = [];
+  let attempt = 0;
+  vi.stubGlobal("pwragent", {
+    readPersonaDirectory: async () => baseDirectory,
+    mutatePersona: vi.fn(),
+    dispatchPersona: vi.fn(async (req: PersonaDispatchRequest) => {
+      seenRequestIds.push(req.requestId);
+      attempt += 1;
+      if (attempt === 1) throw new Error("Template render failed");
+      if (attempt === 2) {
+        return {
+          requestId: req.requestId,
+          roleId: req.roleId,
+          roleSlug: "chief-of-staff",
+          roleName: "Chief of Staff",
+          status: "failed" as const,
+          duplicate: true,
+          error: "Stale failed dispatch",
+        };
+      }
+      return {
+        requestId: req.requestId,
+        roleId: req.roleId,
+        roleSlug: "chief-of-staff",
+        roleName: "Chief of Staff",
+        status: "running" as const,
+      };
+    }),
+  });
+
+  render(<AgentsPanel onOpenThread={vi.fn()} />);
+  fireEvent.click(await screen.findByText("Chief of Staff"));
+  fireEvent.click(screen.getByRole("button", { name: "Send task" }));
+
+  const taskInput = screen.getByLabelText("Task");
+  fireEvent.change(taskInput, { target: { value: "First attempt" } });
+  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  expect(await screen.findByText("Template render failed")).toBeInTheDocument();
+
+  // Retry after rejection sends a fresh requestId; if server returns status: "failed", form stays open with error.
+  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  expect(await screen.findByText("Stale failed dispatch")).toBeInTheDocument();
+
+  // Editing and retrying again sends yet another distinct requestId and succeeds.
+  fireEvent.change(taskInput, { target: { value: "Edited retry" } });
+  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  await waitFor(() => expect(seenRequestIds).toHaveLength(3));
+  expect(new Set(seenRequestIds).size).toBe(3);
+});
+
+it("jumps to the exact clicked task for a standing worker and buffers focusDelegations across thread switches", async () => {
+  const entries = [
+    { type: "message" as const, id: "m-task-1", role: "user" as const, text: 'Chief of Staff finished "Task One".\nWorker: [Chief of Staff](pwragent://thread/worker-chief-1?backend=codex)' },
+    { type: "message" as const, id: "m-task-2", role: "user" as const, text: 'Chief of Staff finished "Task Two".\nWorker: [Chief of Staff](pwragent://thread/worker-chief-1?backend=codex)' },
+  ];
+  const expandLimit = vi.fn();
+  const jumped: Array<string | undefined> = [];
+
+  function JumpHarness() {
+    const { linked, jumpToResult } = useDelegationResultJump(entries, expandLimit, "codex:origin-alpha");
+    if (linked?.messageId) jumped.push(linked.messageId);
+    return <ThreadDelegations
+      origin={{ backend: "codex", threadId: "origin-alpha" }}
+      onJumpToResult={jumpToResult}
+    />;
+  }
+
+  const twoTaskDir: PersonaDirectory = {
+    ...baseDirectory,
+    tasks: [
+      {
+        id: "dispatch:req-2",
+        requestId: "req-2",
+        roleId: "role-chief",
+        roleSlug: "chief-of-staff",
+        roleName: "Chief of Staff",
+        agentMode: "singleton",
+        projectKey: PROJECT_A,
+        title: "Task Two",
+        status: "completed",
+        startedAt: 2000,
+        finishedAt: 2500,
+        parent: { backend: "codex", threadId: "origin-alpha" },
+        child: { backend: "codex", threadId: "worker-chief-1", turnId: "turn-2" },
+        resultDelivered: true,
+        deliveryState: "delivered",
+      },
+      {
+        id: "dispatch:req-1",
+        requestId: "req-1",
+        roleId: "role-chief",
+        roleSlug: "chief-of-staff",
+        roleName: "Chief of Staff",
+        agentMode: "singleton",
+        projectKey: PROJECT_A,
+        title: "Task One",
+        status: "completed",
+        startedAt: 1000,
+        finishedAt: 1500,
+        parent: { backend: "codex", threadId: "origin-alpha" },
+        child: { backend: "codex", threadId: "worker-chief-1", turnId: "turn-1" },
+        resultDelivered: true,
+        deliveryState: "delivered",
+      },
+    ],
+  };
+
+  vi.stubGlobal("pwragent", {
+    readPersonaDirectory: async () => twoTaskDir,
+    mutatePersona: vi.fn(),
+    dispatchPersona: vi.fn(),
+  });
+
+  // Fire focus event BEFORE mounting ThreadDelegations (simulating switching threads/views).
+  notifyDelegationsFocus("codex:origin-alpha");
+  render(<JumpHarness />);
+
+  const heading = await screen.findByRole("heading", { name: "Delegations" });
+  await waitFor(() => expect(heading).toHaveFocus());
+
+  // Clicking "Result in conversation" on older Task One jumps to m-task-1 (NOT newer m-task-2).
+  const jumpButtons = screen.getAllByRole("button", { name: "Result in conversation" });
+  expect(jumpButtons).toHaveLength(2);
+  fireEvent.click(jumpButtons[1]!);
+  await waitFor(() => expect(jumped).toContain("m-task-1"));
+  expect(jumped[jumped.length - 1]).toBe("m-task-1");
 });

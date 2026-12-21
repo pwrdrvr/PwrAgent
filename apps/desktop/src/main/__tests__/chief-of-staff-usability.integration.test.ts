@@ -1201,3 +1201,130 @@ it("compares two distinct roles given identical tasks with empty allowlists befo
     removeTempStateDbDir(tempDir);
   }
 });
+
+it("refuses default-mode delegation to an existing full-access singleton worker and passes repo context for restricted callers", async () => {
+  const { dbPath, tempDir } = createTempStateDb("cos-security-and-repo-context-");
+  const db = StateDb.open(dbPath);
+  try {
+    const harness = createHarness(db, tempDir);
+    await harness.promptService.upsert({
+      name: "reviewer-repo-template",
+      body: "Inspect repo {{repo.name}} at {{repo.path}}.",
+      description: "Reviewer instructions using repo context tokens",
+    });
+
+    const chief = harness.store.upsert({
+      name: "Chief of Staff",
+      slug: "chief-of-staff",
+      description: "Default-mode coordinator",
+      mode: "singleton",
+      scope: "project",
+      projectKey: PROJECT_A,
+      defaultBackend: "codex",
+      defaultModel: "gpt-5.5",
+      defaultReasoningEffort: "medium",
+      toolAllowlist: ["assigned_agent_dispatch"],
+    });
+    const fullAccessSingleton = harness.store.upsert({
+      name: "Privileged Ops",
+      slug: "privileged-ops",
+      description: "Pre-bound full-access singleton",
+      mode: "singleton",
+      scope: "project",
+      projectKey: PROJECT_A,
+      defaultBackend: "codex",
+      defaultModel: "gpt-5.5",
+      defaultReasoningEffort: "medium",
+      toolAllowlist: [],
+    });
+    const reviewer = harness.store.upsert({
+      name: "Repo Reviewer",
+      slug: "repo-reviewer",
+      description: "Isolated reviewer using {{repo.name}}",
+      mode: "isolated",
+      scope: "project",
+      projectKey: PROJECT_A,
+      defaultBackend: "codex",
+      defaultModel: "gpt-5.5",
+      defaultReasoningEffort: "medium",
+      instructionsTemplateId: "reviewer-repo-template",
+      toolAllowlist: [],
+    });
+
+    const chiefWorker = { backend: "codex" as const, threadId: "worker-chief-default" };
+    const privWorker = { backend: "codex" as const, threadId: "worker-priv-full" };
+    harness.store.bind(chief, chiefWorker);
+    harness.store.restrict(chiefWorker, ["assigned_agent_dispatch"]);
+    harness.store.start({
+      parent: { backend: "codex", threadId: "origin-alpha", turnId: "t0" },
+      child: { ...chiefWorker, turnId: "t-chief-0" },
+      roleId: chief.id,
+      roleSlug: chief.slug,
+      roleName: chief.name,
+      agentMode: "singleton",
+      model: "gpt-5.5",
+      title: "Chief boot",
+      startedAt: Date.now(),
+      status: "completed",
+    });
+    harness.store.bind(fullAccessSingleton, privWorker);
+    harness.threadExecutionModes.set("codex:worker-chief-default", "default");
+    harness.threadExecutionModes.set("codex:worker-priv-full", "full-access");
+    harness.threadSummaries.set("codex:worker-chief-default", {
+      projectKey: PROJECT_A,
+      title: "Chief worker",
+    });
+    harness.threadSummaries.set("codex:worker-priv-full", {
+      projectKey: PROJECT_A,
+      title: "Privileged worker",
+    });
+
+    // 1. Default-mode Chief MUST NOT escalate into an existing full-access singleton worker.
+    await expect(
+      harness.service.handle(
+        "assigned_agent_dispatch",
+        { slug: "privileged-ops", task: "Run privileged command" },
+        {
+          backend: "codex",
+          threadId: chiefWorker.threadId,
+          turnId: "t-chief-1",
+          signal: new AbortController().signal,
+        } as never,
+      ),
+    ).rejects.toThrow(/full-access|exceeds|elevated|access/i);
+    expect(harness.turnCalls.filter((c) => c.threadId === privWorker.threadId)).toHaveLength(0);
+
+    // 2. Default-mode operator dispatch MUST also refuse escalating into a full-access singleton worker.
+    await expect(
+      harness.service.dispatchOperator(
+        {
+          requestId: "req-op-escalate",
+          roleId: fullAccessSingleton.id,
+          updatedAt: fullAccessSingleton.updatedAt,
+          projectKey: PROJECT_A,
+          task: "Attempt default-mode dispatch to full-access worker",
+        },
+        { registeredProjects: [PROJECT_A], pwragentRoot: tempDir },
+      ),
+    ).rejects.toThrow(/full-access|exceeds|elevated|access/i);
+    expect(harness.turnCalls.filter((c) => c.threadId === privWorker.threadId)).toHaveLength(0);
+
+    // 3. Restricted Chief (no prompt_template_render) delegating to Repo Reviewer renders {{repo.name}} and {{repo.path}}!
+    const delegated = await harness.service.handle(
+      "assigned_agent_dispatch",
+      { slug: reviewer.slug, task: "Check release diff" },
+      {
+        backend: "codex",
+        threadId: chiefWorker.threadId,
+        turnId: "t-chief-2",
+        signal: new AbortController().signal,
+      } as never,
+    );
+    expect(delegated).toBeDefined();
+    const reviewerTurn = harness.turnCalls.find((c) => c.input[0]?.text?.includes("Check release diff"));
+    expect(reviewerTurn?.input[0]?.text).toBe("Inspect repo project-alpha at /work/project-alpha.\n\nCheck release diff");
+  } finally {
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});

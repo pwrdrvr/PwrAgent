@@ -200,7 +200,7 @@ export function ThreadDelegateSection({
     setSending(true);
     setError(undefined);
     try {
-      await dispatch({
+      const result = await dispatch({
         requestId: requestIdRef.current,
         roleId: selectedRole.id,
         updatedAt: selectedRole.updatedAt,
@@ -209,8 +209,14 @@ export function ThreadDelegateSection({
         projectKey: effectiveProjectKey,
         origin: { backend: thread.source, threadId: thread.id },
       });
+      if (result.status === "failed") {
+        requestIdRef.current = createDispatchRequestId();
+        setError(result.error || "Task dispatch failed.");
+        return;
+      }
       closeForm();
     } catch (failure) {
+      requestIdRef.current = createDispatchRequestId();
       setError(failure instanceof Error ? failure.message : String(failure));
     } finally {
       setSending(false);
@@ -255,7 +261,10 @@ export function ThreadDelegateSection({
                 value={selectedRole?.id ?? ""}
                 disabled={sending}
                 options={roleOptions}
-                onChange={setSelectedRoleId}
+                onChange={(value) => {
+                  requestIdRef.current = createDispatchRequestId();
+                  setSelectedRoleId(value);
+                }}
               />
             </label>
             {selectedRole?.paused && <PersonaWarning>
@@ -281,7 +290,10 @@ export function ThreadDelegateSection({
                 value={selectedProjectKey}
                 disabled={sending}
                 options={projectOptions}
-                onChange={setSelectedProjectKey}
+                onChange={(value) => {
+                  requestIdRef.current = createDispatchRequestId();
+                  setSelectedProjectKey(value);
+                }}
               />
             </label>}
             <label htmlFor={taskFieldId}>
@@ -293,7 +305,10 @@ export function ThreadDelegateSection({
                 value={taskText}
                 disabled={sending}
                 placeholder="What should this role handle?"
-                onChange={(event) => setTaskText(event.target.value)}
+                onChange={(event) => {
+                  requestIdRef.current = createDispatchRequestId();
+                  setTaskText(event.target.value);
+                }}
               />
             </label>
             {selectedRole?.mode === "singleton" && ((directory?.queueDepth[selectedRole.id] ?? 0) > 0
@@ -327,8 +342,10 @@ export function ThreadDelegateSection({
 }
 
 const DELEGATIONS_FOCUS_EVENT = "pwragent:focus-delegations";
+let pendingDelegationsFocusKey: string | undefined;
 
 export function notifyDelegationsFocus(threadKey: string): void {
+  pendingDelegationsFocusKey = threadKey;
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent<string>(DELEGATIONS_FOCUS_EVENT, { detail: threadKey }));
   }
@@ -351,17 +368,27 @@ export function useDelegationResultJump(
     const failedPrefix = task.roleName ? `${task.roleName} could not finish "${task.title}"` : undefined;
     const workerId = task.child?.threadId;
     let matchIndex = -1;
-    for (let index = entries.length - 1; index >= 0; index -= 1) {
-      const entry = entries[index];
-      if (entry?.type !== "message") continue;
-      const text = entry.text ?? "";
-      if (
-        (finishedPrefix && text.includes(finishedPrefix))
-        || (failedPrefix && text.includes(failedPrefix))
-        || (workerId && text.includes(workerId))
-      ) {
-        matchIndex = index;
-        break;
+    // Pass 1: exact role + task title match so standing workers with multiple tasks jump to the clicked task.
+    if (finishedPrefix || failedPrefix) {
+      for (let index = entries.length - 1; index >= 0; index -= 1) {
+        const entry = entries[index];
+        if (entry?.type !== "message") continue;
+        const text = entry.text ?? "";
+        if ((finishedPrefix && text.includes(finishedPrefix)) || (failedPrefix && text.includes(failedPrefix))) {
+          matchIndex = index;
+          break;
+        }
+      }
+    }
+    // Pass 2: fallback to workerId only if no exact title match exists.
+    if (matchIndex < 0 && workerId) {
+      for (let index = entries.length - 1; index >= 0; index -= 1) {
+        const entry = entries[index];
+        if (entry?.type !== "message") continue;
+        if ((entry.text ?? "").includes(workerId)) {
+          matchIndex = index;
+          break;
+        }
       }
     }
     if (matchIndex < 0) {
@@ -404,12 +431,17 @@ export function ThreadDelegations({
 }) {
   const { directory } = usePersonaDirectory();
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
-  const [eventFocusNonce, setEventFocusNonce] = useState(0);
+  const [eventFocusNonce, setEventFocusNonce] = useState(() =>
+    pendingDelegationsFocusKey === `${origin.backend}:${origin.threadId}` ? 1 : 0,
+  );
   const cardRef = useRef<HTMLElement>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const originKey = `${origin.backend}:${origin.threadId}`;
 
   useEffect(() => {
+    if (pendingDelegationsFocusKey === originKey) {
+      setEventFocusNonce((prev) => prev + 1);
+    }
     const onFocusEvent = (event: Event) => {
       if ((event as CustomEvent<string>).detail === originKey) {
         setEventFocusNonce((prev) => prev + 1);
@@ -446,10 +478,13 @@ export function ThreadDelegations({
 
   useEffect(() => {
     if (!effectiveFocusNonce || tasks.length === 0) return;
+    if (pendingDelegationsFocusKey === originKey) {
+      pendingDelegationsFocusKey = undefined;
+    }
     cardRef.current?.scrollIntoView?.({ block: "nearest" });
     headingRef.current?.focus();
     onFocusHandled?.();
-  }, [effectiveFocusNonce, tasks.length, onFocusHandled]);
+  }, [effectiveFocusNonce, originKey, tasks.length, onFocusHandled]);
 
   if (tasks.length === 0) return null;
 

@@ -54,10 +54,6 @@ export const ASSIGNED_AGENT_SCHEMA = `
   CREATE INDEX IF NOT EXISTS assigned_dispatches_origin ON assigned_dispatches(origin_backend, origin_thread_id, created_at DESC);
   CREATE INDEX IF NOT EXISTS assigned_dispatches_active_owner ON assigned_dispatches(owner_pid)
     WHERE status IN ('queued', 'submitting', 'running');
-  CREATE INDEX IF NOT EXISTS assigned_dispatches_delivery_submitting ON assigned_dispatches(owner_pid)
-    WHERE delivery_state = 'submitting';
-  CREATE INDEX IF NOT EXISTS assigned_dispatches_delivery_pending ON assigned_dispatches(updated_at)
-    WHERE delivery_state = 'pending';
 `;
 
 // An expression index on threads.payload dirties a page even for a seen
@@ -269,7 +265,8 @@ export class AssignedAgentStore {
     const staleDeliveryIds = submittingDeliveries
       .filter((row) =>
         !this.alive(row.owner_pid)
-        || (activeDeliveryClaimPrefix !== undefined
+        || (row.owner_pid === process.pid
+          && activeDeliveryClaimPrefix !== undefined
           && (!row.delivery_claim || !row.delivery_claim.startsWith(activeDeliveryClaimPrefix + ":"))),
       )
       .map((row) => row.request_id);

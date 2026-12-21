@@ -387,7 +387,9 @@ export class DesktopAssignedAgents {
             const targetProject = (agent.projectKey ?? project)?.replace(/^directory:/, "");
             service = new PromptTemplateService(
               this.pwragentRoot ?? resolvePwragentRoot(),
-              targetProject ? { projectPath: targetProject } : {},
+              targetProject
+                ? { projectPath: targetProject, repo: { name: path.basename(targetProject), path: targetProject } }
+                : {},
             );
           }
           let role: PromptReceipt | undefined;
@@ -439,7 +441,9 @@ export class DesktopAssignedAgents {
           throw new Error("Assigned worker is outside the Forge project");
         }
         await choose(agent, ref.backend);
-        await authorizeRole(agent);
+        const callerMode = await authorizeRole(agent);
+        const accessRefusal = checkAgentAccessRequest(callerMode, { executionMode });
+        if (accessRefusal) throw new Error(accessRefusal.message);
         recheck();
         const startedAt = Date.now();
         return this.observe(ref, signal, agent.mode === "isolated" ? actor : undefined, async () => {
@@ -458,9 +462,12 @@ export class DesktopAssignedAgents {
                 workflow?.submitting?.(false);
                 await routeOwner?.recheck?.();
                 workflow?.recheck?.();
-                await authorizeRole(agent);
+                const retryCallerMode = await authorizeRole(agent);
+                const retryWorkerMode = await this.host.resolveAgentCallerExecutionMode(ref);
+                const retryRefusal = checkAgentAccessRequest(retryCallerMode, { executionMode: retryWorkerMode });
+                if (retryRefusal) throw new Error(retryRefusal.message);
                 if ((forgeProject !== undefined && await this.host.resolveThreadWorkspaceCwd(ref.backend, ref.threadId) !== forgeProject)
-                  || executionMode !== await this.host.resolveAgentCallerExecutionMode(ref)) {
+                  || executionMode !== retryWorkerMode) {
                   throw Error("Assigned worker changed during dispatch.");
                 }
                 signal.throwIfAborted();
@@ -820,6 +827,8 @@ export class DesktopAssignedAgents {
                   ? await this.host.buildAgentMessageOrigin(origin)
                   : { kind: "pwragent" as const };
                 const workerMode = await this.host.resolveAgentCallerExecutionMode(ref);
+                const operatorAccessRefusal = checkAgentAccessRequest(executionMode, { executionMode: workerMode });
+                if (operatorAccessRefusal) throw new Error(operatorAccessRefusal.message);
                 verifyLiveRole();
                 recheck();
                 const startedAt = Date.now();

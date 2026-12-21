@@ -465,4 +465,92 @@ describe("Chief of Staff lifecycle DST audit", () => {
       removeTempStateDbDir(tempDir);
     }
   });
+
+  it("migrates legacy assigned_dispatches tables lacking delivery_state and preserves live peer PID delivery claims", async () => {
+    const { dbPath, tempDir } = createTempStateDb("cos-legacy-migrate-");
+    try {
+      // Seed a legacy pre-delivery_state assigned_dispatches table directly using better-sqlite3 via StateDb's raw handle.
+      const seedDb = StateDb.open(dbPath);
+      seedDb.raw.exec(`
+        DROP TABLE assigned_dispatches;
+        CREATE TABLE assigned_dispatches (
+          request_id TEXT PRIMARY KEY,
+          role_id TEXT NOT NULL,
+          role_slug TEXT NOT NULL,
+          role_name TEXT NOT NULL,
+          project_key TEXT,
+          origin_backend TEXT,
+          origin_thread_id TEXT,
+          worker_backend TEXT,
+          worker_thread_id TEXT,
+          worker_turn_id TEXT,
+          title TEXT NOT NULL,
+          status TEXT NOT NULL,
+          error TEXT,
+          owner_pid INTEGER NOT NULL,
+          result_delivered INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        INSERT INTO assigned_dispatches VALUES (
+          'req-legacy-1', 'role-1', 'chief', 'Chief', 'directory:/work/alpha',
+          'codex', 'origin-1', 'codex', 'worker-1', 'turn-1',
+          'Legacy delivered task', 'completed', NULL, 12345, 1, 1000, 2000
+        );
+      `);
+      seedDb.close();
+
+      // Reopen StateDb: migration must succeed without "no such column: delivery_state".
+      const migrated = StateDb.open(dbPath);
+      try {
+        const peerPid = process.pid + 1000;
+        const store = new AssignedAgentStore(migrated, (pid) => pid === process.pid || pid === peerPid);
+        const legacy = store.getDispatch("req-legacy-1");
+        expect(legacy?.deliveryState).toBe("delivered");
+        expect(legacy?.resultDelivered).toBe(true);
+
+        // Insert a live peer PID's in-flight submitting delivery claim AND a stale same-PID claim.
+        store.beginDispatch({
+          requestId: "req-peer-live",
+          roleId: "role-1",
+          roleSlug: "chief",
+          roleName: "Chief",
+          projectKey: PROJECT_A,
+          origin: ORIGIN,
+          worker: { backend: "codex", threadId: "worker-1", turnId: "turn-peer" },
+          title: "Peer in-flight delivery",
+          status: "completed",
+          deliveryState: "pending",
+        });
+        expect(store.claimDispatchDelivery("req-peer-live", ORIGIN, "peer-prefix:req-peer-live")).toBeDefined();
+        migrated.raw.prepare("UPDATE assigned_dispatches SET owner_pid = ? WHERE request_id = ?")
+          .run(peerPid, "req-peer-live");
+
+        store.beginDispatch({
+          requestId: "req-same-pid-stale",
+          roleId: "role-1",
+          roleSlug: "chief",
+          roleName: "Chief",
+          projectKey: PROJECT_A,
+          origin: ORIGIN,
+          worker: { backend: "codex", threadId: "worker-1", turnId: "turn-stale" },
+          title: "Stale same-PID delivery",
+          status: "completed",
+          deliveryState: "pending",
+        });
+        expect(store.claimDispatchDelivery("req-same-pid-stale", ORIGIN, "old-same-pid-prefix:req-same-pid-stale")).toBeDefined();
+
+        // Another live instance's reconcileDispatches must NOT clobber peerPid's claim,
+        // while reconciling the stale same-PID claim to uncertain.
+        const changes = store.reconcileDispatches("new-same-pid-prefix");
+        expect(changes).toBe(1);
+        expect(store.getDispatch("req-peer-live")?.deliveryState).toBe("submitting");
+        expect(store.getDispatch("req-same-pid-stale")?.deliveryState).toBe("uncertain");
+      } finally {
+        migrated.close();
+      }
+    } finally {
+      removeTempStateDbDir(tempDir);
+    }
+  });
 });
