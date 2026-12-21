@@ -138,6 +138,14 @@ function setsEqual(left: ReadonlySet<string> | undefined, right: ReadonlySet<str
   return true;
 }
 
+function requestKeysEqual(left: NavigationQueryIndex, right: NavigationQueryIndex): boolean {
+  // Snapshot membership sets are proxies. Compare their entries explicitly.
+  return setsEqual(left.inputRequestThreadKeys, right.inputRequestThreadKeys)
+    && setsEqual(left.openQuestionThreadKeys, right.openQuestionThreadKeys)
+    && setsEqual(left.approvalRequestThreadKeys, right.approvalRequestThreadKeys)
+    && setsEqual(left.userInputRequestThreadKeys, right.userInputRequestThreadKeys);
+}
+
 function jsonBytes(value: unknown): number {
   return value === undefined ? 0 : Buffer.byteLength(JSON.stringify(value));
 }
@@ -622,8 +630,17 @@ export class LiveNavigationIndex {
             this.viewerBytes = index === currentOwner ? 0 : this.charge(index, undefined, undefined, this.viewerSharedRows(currentOwner, index, viewer.appendsPins));
             this.reportRetention();
           }
+          // An equivalent owner reconciliation can advance the observation
+          // during pin recovery. Keep the fresh baseline for reads, but only
+          // announce a change to what those reads can display.
+          const evaluatedAt = index.evaluatedAt ?? 0;
+          const equivalent = former && former.owner !== currentOwner && former.index.coverage?.state === "complete"
+            && index.coverage?.state === "complete" && evaluatedAt >= (former.index.evaluatedAt ?? 0)
+            && !this.hasExpiredSnoozeIn(former.index, evaluatedAt)
+            && requestKeysEqual(former.index, index)
+            && isDeepStrictEqual({ ...former.index, observedAt: index.observedAt, evaluatedAt: index.evaluatedAt }, index);
           // Viewer-mounted remote pins only affect this host's local sidebar projection.
-          this.source.notify(undefined, { localOnly: true });
+          if (!equivalent) this.source.notify(undefined, { localOnly: true });
         }
         if (former && former.index !== this.snapshot) setNavigationQuerySnapshotTrayBudget(former.index, 0);
       }).catch((error: unknown) => {
@@ -955,10 +972,7 @@ export class LiveNavigationIndex {
           || !isDeepStrictEqual(prior.worktreeProjectAliases, index.worktreeProjectAliases)
           || !isDeepStrictEqual(prior.worktreeRepositorySources, index.worktreeRepositorySources)
           || (index.evaluatedAt !== undefined && this.hasExpiredSnoozeIn(prior, index.evaluatedAt))
-          || !setsEqual(prior.inputRequestThreadKeys, index.inputRequestThreadKeys)
-          || !setsEqual(prior.openQuestionThreadKeys, index.openQuestionThreadKeys)
-          || !setsEqual(prior.approvalRequestThreadKeys, index.approvalRequestThreadKeys)
-          || !setsEqual(prior.userInputRequestThreadKeys, index.userInputRequestThreadKeys)
+          || !requestKeysEqual(prior, index)
           || !rowsEqual(prior.threads, index.threads)
         );
         const change = stateChanged || (index && reconcileDirectories(prior.directories, index.directories, this.source.backend));
