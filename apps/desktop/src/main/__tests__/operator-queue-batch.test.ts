@@ -156,13 +156,55 @@ it("accounts once per shared capture and distinguishes routed fallback from ackn
     "list/complete": 2, "listPending/complete": 4, "list/fallback": 2, "list/thread": 1 });
 });
 
-it("preserves both scopes for preview viewers that still send additionalThreads", async () => {
-  const { rpc } = fixture(threads);
+it.each(["fallback", "split"])("keeps successful mounted reads across a failed %s sibling", async mode => {
+  const rows = [...threads, { backend: "codex" as const, threadId: "last" }];
+  const { queue, owner, sent } = fixture(rows, true);
+  for (const op of ["list", "listPending"] as const) {
+    owner.registerHandler("operatorRequests." + op, envelope => {
+      const { backend, threadId, batchThreads } = envelope.params as OperatorRequestThread & { batchThreads?: OperatorRequestThread[] };
+      if (mode === "split" && batchThreads) return { batch: "split" };
+      if (op === "list" && backend === "claude") throw new Error("question timeout");
+      if (op === "listPending" && threadId === "last") throw new Error("approval timeout");
+      return localOperatorQuestionOperations[op]({ backend, threadId });
+    });
+  }
+  const result = await queue.list();
+  // A failed read removes only that operation's contribution to the union.
+  const listed = [rows[0]!, rows[2]!];
+  expect(result.questions.map(q => [q.backend, q.threadId])).toEqual(listed.map(row => [row.backend, row.threadId]));
+  expect(result.serverRequests.map(q => [q.backend, q.notification.params.threadId]))
+    .toEqual(threads.map(row => [row.backend, row.threadId]));
+  expect(result.seenKeys.sort()).toEqual(listed.flatMap(({ backend, threadId }) => [
+    operatorQuestionItemKey(backend, threadId, "q"), operatorServerRequestItemKey(backend, threadId, "ask"),
+  ]).map(key => projectOperatorItemKey(key, target)).sort());
+  expect(result.errors).toHaveLength(2);
+  expect(sent).toHaveLength(mode === "split" ? 10 : 6);
+});
+
+it("preserves both scopes and records batch mode for preview viewers that still send additionalThreads", async () => {
+  const { rpc, owner } = fixture(threads);
+  const exporter = new Pwf3OtlpExporter({ endpoint: "http://127.0.0.1:4318" });
+  const route = owner.routeEnvelope.bind(owner);
+  const requests: Promise<unknown>[] = [];
+  vi.spyOn(owner, "routeEnvelope").mockImplementation(input => {
+    if (input.envelope.kind !== "request") return route(input);
+    const request = exporter.traceRequest("viewer", input.envelope, () => route(input));
+    requests.push(request);
+    return request;
+  });
   const params = { ...threads[0], additionalThreads: [threads[1]] };
   const result = await rpc.request<{ questions: unknown[] }>({ method: "operatorRequests.list", params });
   expect(result.questions).toHaveLength(2);
   const pending = await rpc.request<unknown[]>({ method: "operatorRequests.listPending", params });
   expect(pending).toHaveLength(2);
+  await Promise.all(requests);
+  const counters = exporter.buildMetricsPayload().resourceMetrics[0].scopeMetrics[0].metrics
+    .find(metric => metric.name === "pwragent.federation.requests");
+  if (!counters || !("sum" in counters)) throw new Error("Missing request counters");
+  expect(counters.sum.dataPoints).toHaveLength(2);
+  for (const point of counters.sum.dataPoints) {
+    expect(point.attributes).toContainEqual({ key: "mode", value: { stringValue: "batch" } });
+  }
 });
 
 it.each(["legacy", "pwf3"])("splits only oversized pending replies before the %s carrier and keeps the session usable", async protocol => {

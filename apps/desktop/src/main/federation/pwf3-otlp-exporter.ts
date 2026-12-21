@@ -75,7 +75,7 @@ function requestMode(method: string, request: FederationRequestEnvelope, result:
   const reply = result.status === "handled" ? result.response?.result as Record<string, unknown> | undefined : undefined;
   if (method === "operatorRequests.list" || method === "operatorRequests.listPending") {
     if (reply?.batch === "split") return "split";
-    if (Array.isArray(input?.batchThreads)) return "batch";
+    if (Array.isArray(input?.batchThreads) || Array.isArray(input?.additionalThreads)) return "batch";
     return input?.threadId ? "thread" : "full";
   }
   if (method === "resourceCheckouts.authority.v2" && input?.operation === "catalog") {

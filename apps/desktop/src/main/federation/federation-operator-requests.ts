@@ -30,10 +30,11 @@ export class FederatedOperatorRequestService {
     onUnavailable?: (error: unknown) => void;
   }) {}
 
-  private async readOwner(target: FederationRemoteTarget, filter: QueueRead): Promise<ListOperatorRequestsResponse> {
+  private async readOwner(target: FederationRemoteTarget, filter: QueueRead,
+    onFailure?: (error: unknown) => void): Promise<ListOperatorRequestsResponse> {
     const [lists, approvals] = await Promise.all([
-      readParts<ListOperatorRequestsResponse>(filter, query => this.options.remote(target, "list", query)),
-      readParts<OperatorServerRequest[]>(filter, query => this.options.remote(target, "listPending", query)),
+      readParts<ListOperatorRequestsResponse>(filter, query => this.options.remote(target, "list", query), onFailure),
+      readParts<OperatorServerRequest[]>(filter, query => this.options.remote(target, "listPending", query), onFailure),
     ]);
     const result: ListOperatorRequestsResponse = { questions: [], serverRequests: [], seenKeys: [] };
     for (const list of lists) {
@@ -105,11 +106,19 @@ export class FederatedOperatorRequestService {
       }
     }
     const remote = await Promise.all(reads.map(async ({ target, query }) => {
-      try {
-        return await this.readOwner(target, query);
-      } catch (error) {
+      // A disconnected owner can fail every fallback with the same message.
+      const reported = new Set<string>();
+      const report = (error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error);
+        if (reported.has(message)) return;
+        reported.add(message);
         this.options.onUnavailable?.(error);
-        (response.errors ??= []).push(`${this.options.peerLabel?.(target.instanceId) ?? "Unknown peer"}: ${error instanceof Error ? error.message : String(error)}`);
+        (response.errors ??= []).push(`${this.options.peerLabel?.(target.instanceId) ?? "Unknown peer"}: ${message}`);
+      };
+      try {
+        return await this.readOwner(target, query, report);
+      } catch (error) {
+        report(error);
         return undefined;
       }
     }));
@@ -151,23 +160,31 @@ export class FederatedOperatorRequestService {
 
 // Never infer support from a saved migration or a routed directory entry.
 // Questions and approvals are independently authorized and independently split.
-async function readParts<T extends object>(query: QueueRead, read: (request: QueueRead) => Promise<QueueReply<T>>): Promise<T[]> {
-  const reply = await read(query);
+async function readParts<T extends object>(query: QueueRead, read: (request: QueueRead) => Promise<QueueReply<T>>,
+  onFailure?: (error: unknown) => void): Promise<T[]> {
   const rest = query.batchThreads;
-  if (!("batch" in reply)) {
-    if (!rest?.length) return [reply];
-    // An older owner returned just the first thread. Reuse it and issue
-    // ordinary single-thread reads for the remaining exact pairs.
-    const remaining = await Promise.all(rest.map(thread => readParts(thread, read)));
-    return [reply, ...remaining.flat()];
-  }
-  if (reply.batch === "complete") return [reply.value];
-  if (reply.batch !== "split" || !rest?.length || !query.backend || !query.threadId) {
-    throw new Error("Invalid operator queue batch response.");
+  try {
+    const reply = await read(query);
+    if (!("batch" in reply)) {
+      if (!rest?.length) return [reply];
+      // An older owner returned just the first thread. Reuse it and issue
+      // ordinary single-thread reads for the remaining exact pairs.
+      const remaining = await Promise.all(rest.map(thread => readParts(thread, read, onFailure)));
+      return [reply, ...remaining.flat()];
+    }
+    if (reply.batch === "complete") return [reply.value];
+    if (reply.batch !== "split" || !rest?.length || !query.backend || !query.threadId) {
+      throw new Error("Invalid operator queue batch response.");
+    }
+  } catch (error) {
+    // Mounted reads contribute independently. Explicit owner windows still reject.
+    if (!onFailure) throw error;
+    onFailure(error);
+    return [];
   }
   const rows = [{ backend: query.backend, threadId: query.threadId }, ...rest];
   const middle = Math.ceil(rows.length / 2);
   const parts = await Promise.all([rows.slice(0, middle), rows.slice(middle)].map(([first, ...tail]) =>
-    readParts(tail.length ? { ...first!, batchThreads: tail } : first!, read)));
+    readParts(tail.length ? { ...first!, batchThreads: tail } : first!, read, onFailure)));
   return parts.flat();
 }
