@@ -74,6 +74,8 @@ import { localEngine, ownerCapabilities } from "../app-server/owner-capabilities
 import { NavigationDirectoryScope } from "@pwragent/owner-core/navigation-directory-scope";
 import * as namedBindings from "../messaging/named-messaging-bindings";
 import { NavigationWindowQueries } from "../../renderer/src/lib/navigation-window-queries";
+import { navigationListingDiagnostics } from "../../renderer/src/lib/navigation-listing-diagnostics";
+import { listingDiagnostics, listingRequestFields } from "../diagnostics/listing-diagnostics";
 import { navigationDirectoryGitRevisions, projectNavigationQuery } from "@pwragent/owner-core/navigation-query-projection";
 
 function createSource(coverage: "complete" | "checking" | "degraded" = "complete") {
@@ -111,8 +113,9 @@ function createSource(coverage: "complete" | "checking" | "degraded" = "complete
   };
 }
 
-it.each(["equivalent pins", "renamed pin", "snooze wakes"] as const)("settles viewer recovery over a new owner observation (%s)", async (scenario) => {
+it.each(["equivalent pins", "renamed pin", "snooze wakes", "overlapping waves"] as const)("settles viewer recovery over a new owner observation (%s)", async (scenario) => {
   const source = createSource();
+  const overlap = scenario === "overlapping waves";
   const row = (id: string): NavigationThreadSummary => ({ id, source: "codex", title: id, titleSource: "explicit",
     linkedDirectories: [], inbox: { inInbox: true } });
   const parents = Array.from({ length: 4 }, (_, i) => row(`parent-${i}`));
@@ -142,11 +145,16 @@ it.each(["equivalent pins", "renamed pin", "snooze wakes"] as const)("settles vi
   const readIndex = (viewer = false) => loadSidebarNavigationQueryIndex({ registry: source.registry,
     callerReason: "renderer-navigation-query", viewerPins: viewer ? viewerPins : undefined });
   const host = ownerCapabilities(source.registry);
+  const pool = new NavigationQueryPool();
   const readPage = vi.fn((request: NavigationQueryRequest) => localEngine("local", host, {
     scopeKey: request.inventory === "viewer" ? "renderer-viewer" : "renderer-local",
     loadIndex: () => readIndex(request.inventory === "viewer"),
   }).sidebar(request));
-  const window = new NavigationWindowQueries({ getNavigationQueryPage: readPage });
+  const window = new NavigationWindowQueries({ getNavigationQueryPage: (request, consumerId) => {
+    if (!overlap) return readPage(request);
+    if (!consumerId) throw new Error("Expected an admitted renderer consumer");
+    return listingDiagnostics.trace("ipc", listingRequestFields(request), () => pool.read({ request, consumerId, load: () => readPage(request) }));
+  }, releaseNavigationQuery: async (consumerId) => { pool.release(consumerId); } });
   const notices = vi.fn();
   let refresh: Promise<void> | undefined;
   const emit = (notification: AgentEvent["notification"]) => {
@@ -157,7 +165,7 @@ it.each(["equivalent pins", "renamed pin", "snooze wakes"] as const)("settles vi
       || event.notification.params.sourceMethod !== NAVIGATION_LIVE_INDEX_RECONCILED_METHOD) return;
     notices(event);
     window.invalidate(undefined, undefined, event);
-    refresh = window.refresh(undefined, undefined, true);
+    if (!overlap || notices.mock.calls.length === 2) refresh = window.refresh(undefined, undefined, true);
   };
   const exact: NavigationQueryRequest = { protocol: 2, consumer: "main-sidebar", inventory: "viewer",
     query: { kind: "exact", identities: [{ backend: "codex", threadId: pin.id, ownerInstanceId: peer.instanceId }] } };
@@ -182,9 +190,15 @@ it.each(["equivalent pins", "renamed pin", "snooze wakes"] as const)("settles vi
     expect(native.threads.some(({ id }) => id === pin.id)).toBe(false);
 
     prepared = gate.promise;
-    pinRows = [{ ...pin, title: scenario === "renamed pin" ? "Recovered peer title" : pin.title }];
+    pinRows = [{ ...pin, title: overlap || scenario === "renamed pin" ? "Recovered peer title" : pin.title }];
     emit({ method: "federation/eventStream/changed", params: { instanceId: peer.instanceId, epoch: "reconnected" } });
     expect(await readIndex(true)).toBe(mounted);
+    if (overlap) {
+      listingDiagnostics.setEnabled(true);
+      navigationListingDiagnostics.setEnabled(true);
+      source.listThreads.mockResolvedValue([{ ...parents[0]!, title: "Updated owner title" },
+        ...parents.slice(1), ...Array.from(childParents.keys(), row)]);
+    }
     emit({ method: "navigation/providerThreads/refreshed", params: { failedProviders: 0 } });
     let reconciled = native;
     for (let turn = 0; turn < 8 && reconciled === native; turn++) {
@@ -192,8 +206,9 @@ it.each(["equivalent pins", "renamed pin", "snooze wakes"] as const)("settles vi
       reconciled = await readIndex();
     }
     expect(reconciled.observedAt).toBeGreaterThan(native.observedAt!);
-    expect(reconciled.threads).toEqual(native.threads);
-    expect(notices).not.toHaveBeenCalled();
+    if (overlap) expect(reconciled.threads.find(({ id }) => id === parents[0]!.id)?.title).toBe("Updated owner title");
+    else expect(reconciled.threads).toEqual(native.threads);
+    expect(notices).toHaveBeenCalledTimes(overlap ? 1 : 0);
     readPage.mockClear();
 
     if (scenario === "snooze wakes") clock.mockReturnValue(wakeAt);
@@ -203,14 +218,39 @@ it.each(["equivalent pins", "renamed pin", "snooze wakes"] as const)("settles vi
     const changed = scenario !== "equivalent pins";
     expect(mountedPage()?.entries[0]?.row.title).toBe(pinRows[0]!.title);
     if (scenario === "snooze wakes") expect(mountedPage()?.counts.unread).toBe(1);
-    expect(notices).toHaveBeenCalledTimes(changed ? 1 : 0);
+    expect(notices).toHaveBeenCalledTimes(overlap ? 2 : changed ? 1 : 0);
     expect(readPage).toHaveBeenCalledTimes(changed ? demand.size : 0);
     const recovered = await readIndex(true);
     expect(recovered.threads.at(-1)?.title).toBe(pinRows[0]!.title);
     expect(recovered.observedAt).toBeGreaterThan(mounted.observedAt!);
+    if (overlap) {
+      const main = listingDiagnostics.snapshot().events;
+      const renderer = navigationListingDiagnostics.snapshot().events;
+      const publications = main.filter(({ stage }) => stage === "reconciliation");
+      const invalidations = renderer.filter(({ phase }) => phase === "invalidate");
+      const dispatches = renderer.filter(({ phase }) => phase === "dispatch");
+      expect(publications.map(({ reconciliation }) => reconciliation)).toMatchObject([
+        { notice: expect.stringMatching(/^[0-9a-f]{16}$/), producer: "owner-reconcile", reason: "row-delta", gap: true, provider: "all", proof: "none", proofKeys: 0 },
+        { notice: expect.stringMatching(/^[0-9a-f]{16}$/), producer: "viewer-pins", reason: "pin-recovery", gap: true, provider: "all", proof: "none", proofKeys: 0 },
+      ]);
+      expect(publications[0]?.reconciliation?.notice).not.toBe(publications[1]?.reconciliation?.notice);
+      expect(invalidations.map(({ reconciliation }) => reconciliation?.notice)).toEqual(publications.map(({ reconciliation }) => reconciliation?.notice));
+      expect(invalidations.map(({ count, reconciliationFallbacks, reconciliationFenced }) => [count, reconciliationFallbacks, reconciliationFenced]))
+        .toEqual([[demand.size, demand.size, demand.size], [demand.size, demand.size, 0]]);
+      expect(dispatches).toHaveLength(demand.size);
+      expect(dispatches.every(({ batch, invalidations: merged }) => batch === invalidations[0]?.batch && merged === 2)).toBe(true);
+      expect(main.filter(({ stage, phase }) => stage === "ipc" && phase === "start")).toHaveLength(demand.size);
+      expect(main.filter(({ stage, phase }) => stage === "owner-page" && phase === "start")).toHaveLength(demand.size);
+      const serialized = JSON.stringify([main, renderer]);
+      for (const content of ["mounted-peer", "parent-0", "Updated owner title", "Recovered peer title"]) expect(serialized).not.toContain(content);
+    }
   } finally {
     gate.resolve();
     window.dispose();
+    if (overlap) {
+      listingDiagnostics.setEnabled(false);
+      navigationListingDiagnostics.setEnabled(false);
+    }
   }
 });
 

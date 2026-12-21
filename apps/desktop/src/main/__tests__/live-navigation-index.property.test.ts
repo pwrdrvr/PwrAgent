@@ -1209,7 +1209,8 @@ it("does not publish an unchanged viewer projection when Federation revalidates 
     await changed;
     const after = await f.live.viewer(owner, viewer, "1");
     expect(after.threads.find(({ id }) => id === "mount")?.inbox.inInbox).toBe(true);
-    expect(f.notified).toHaveBeenCalledExactlyOnceWith(undefined, { localOnly: true });
+    expect(f.notified).toHaveBeenCalledExactlyOnceWith(undefined, { localOnly: true,
+      reconciliation: { producer: "viewer-pins", reason: "pin-recovery", gap: true, proof: "none", proofKeys: 0 } });
   } finally { prepared.resolve(); f.close(); }
 });
 
@@ -1245,7 +1246,8 @@ it.each(["inputRequestThreadKeys", "approvalRequestThreadKeys", "userInputReques
 
       gate.resolve();
       await new Promise<void>((resolve) => setImmediate(resolve));
-      expect(f.notified).toHaveBeenCalledExactlyOnceWith(undefined, { localOnly: true });
+      expect(f.notified).toHaveBeenCalledExactlyOnceWith(undefined, { localOnly: true,
+        reconciliation: { producer: "viewer-pins", reason: "pin-recovery", gap: true, proof: "none", proofKeys: 0 } });
       expect([...(await f.live.viewer(nextOwner, viewer, "1"))[field]!]).toEqual(["codex:b"]);
     } finally { gate.resolve(); f.close(); }
   });

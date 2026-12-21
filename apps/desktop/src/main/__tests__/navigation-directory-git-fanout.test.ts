@@ -6,10 +6,13 @@ import { buildDirectorySummaries } from "@pwragent/shared/directory-navigation";
 import { NAVIGATION_LIVE_INDEX_RECONCILED_METHOD } from "@pwragent/shared/navigation-query-events";
 import { NavigationQueryStore } from "@pwragent/owner-core/navigation-query-store";
 import { NavigationWindowQueries } from "../../renderer/src/lib/navigation-window-queries";
+import { navigationListingDiagnostics } from "../../renderer/src/lib/navigation-listing-diagnostics";
 import { DesktopDirectoryGitStatus } from "../app-server/desktop-directory-git-status";
 import { LiveNavigationIndex } from "../app-server/live-navigation-index";
 import { appendViewerNavigationPins } from "../app-server/navigation-viewer-pins";
-import { navigationInvalidationForLocalEvent } from "../federation/federation-runtime";
+import { navigationInvalidationForLocalEvent, projectLocalEventForFederation } from "../federation/federation-runtime";
+import { FederationAccountingStream } from "../federation/federation-event-stream";
+import { ListingDiagnostics } from "../diagnostics/listing-diagnostics";
 
 const peerCount = 2;
 const projectLink = (i: number) => ({ id: String(i), label: `Project ${i}`, kind: "local" as const, path: `/fixture/${i}` });
@@ -47,6 +50,17 @@ it.each([
   if (keyLength) expect(changedKey).toHaveLength(keyLength);
   const store = new NavigationQueryStore();
   const target = mode === "federated" || mode === "long federated key" ? { scope: "remote" as const, instanceId: "tested-owner" } : undefined;
+  const record = mode === "federated" || mode === "filtered" || mode === "overlong reconciliation key";
+  const publisher = new ListingDiagnostics();
+  const receiver = new ListingDiagnostics();
+  const encoder = new FederationAccountingStream();
+  const decoder = new FederationAccountingStream();
+  let sequence = 0;
+  if (record) {
+    publisher.setEnabled(true);
+    receiver.setEnabled(true);
+    navigationListingDiagnostics.setEnabled(true);
+  }
   const owners = [target ?? { scope: "local" as const }];
   const coverage = { state: "complete" as const };
   const reads: NavigationQueryRequest[] = [];
@@ -78,9 +92,19 @@ it.each([
     },
     projectRows: async () => threads, directories: async () => ({ directories }),
     notify: (_, options) => {
-      const event: AgentEvent = { backend: "codex", federationTarget: target, notification: { method: "navigation/invalidated",
-        params: { sourceMethod: NAVIGATION_LIVE_INDEX_RECONCILED_METHOD, ...options?.directoryGit } } };
-      window.invalidate(undefined, owners, event);
+      const diagnostic = options?.reconciliation && publisher.publishReconciliation({ ...options.reconciliation, provider: "all" });
+      const event: AgentEvent = { backend: "codex", notification: { method: "navigation/invalidated",
+        params: { sourceMethod: NAVIGATION_LIVE_INDEX_RECONCILED_METHOD, ...options?.directoryGit,
+          ...(diagnostic ? { reconciliationDiagnostic: diagnostic } : {}) } } };
+      let delivered = event;
+      if (target) {
+        const projected = projectLocalEventForFederation(event, target.instanceId);
+        const frame = encoder.encode(projected, { epoch: "synthetic", sequence: ++sequence });
+        const decoded = decoder.decode(JSON.parse(JSON.stringify(frame)));
+        if (!decoded) throw new Error("The synthetic peer could not decode the reconciliation");
+        delivered = receiver.receiveReconciliation({ ...decoded, federationTarget: target });
+      }
+      window.invalidate(undefined, owners, delivered);
       reconciled = window.refresh(undefined, owners, true);
     },
     failed: (error) => { throw error; },
@@ -161,11 +185,30 @@ it.each([
       const expectedReads = fallback ? (i === 2 ? 1 : 2) : mode === "overlong reconciliation key" ? directoryCount
         : keyLength ? 1 : published.length + Number(mode === "filtered");
       expect(reads).toHaveLength(expectedReads);
+      if (record && i === 0) {
+        const overflow = mode === "overlong reconciliation key";
+        const publishedDiagnostic = publisher.snapshot().events.at(-1)?.reconciliation;
+        const invalidation = navigationListingDiagnostics.snapshot().events.findLast(({ phase }) => phase === "invalidate");
+        expect(publishedDiagnostic).toMatchObject({ producer: "owner-reconcile", reason: "git-delta", gap: true, provider: "all",
+          proof: overflow ? "overflow" : "directory-git", proofKeys: 1 });
+        if (target) expect(receiver.snapshot().events.at(-1)).toMatchObject({ stage: "reconciliation", phase: "receive", reconciliation: publishedDiagnostic });
+        // The raw Git notice fenced the changed project before the reconciled
+        // notice. Only the filtered or overflow fallback adds a new fence.
+        expect(invalidation).toMatchObject({ reconciliation: publishedDiagnostic, count: expectedReads, proofAdmitted: !overflow,
+          reconciliationProofs: overflow ? 0 : 1, reconciliationFallbacks: expectedReads,
+          reconciliationDeferred: 0, reconciliationFenced: expectedReads - 1 });
+        const dispatches = navigationListingDiagnostics.snapshot().events.filter(({ phase, batch }) => phase === "dispatch" && batch === invalidation?.batch);
+        expect(dispatches).toHaveLength(expectedReads - 1);
+      }
     }
     reads.length = 0;
     await status.writeDirectoryGitStatusEntry({ directoryKey: changedKey, fetchedAt: 4, gitStatus: states[2] });
     expect(reads).toEqual([]);
     expect(reconciliations).toBe(4);
     expect(providerReads).toBe(1);
-  } finally { window.dispose(); live.close(); }
+  } finally {
+    window.dispose();
+    live.close();
+    if (record) navigationListingDiagnostics.setEnabled(false);
+  }
 });

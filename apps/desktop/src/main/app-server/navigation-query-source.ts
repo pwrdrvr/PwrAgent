@@ -2071,13 +2071,16 @@ function liveOwnerIndex(registry: DesktopBackendRegistry, backend: AppServerBack
       : {}),
     openQuestionKeys: () => getLocalOpenQuestionThreadKeys(),
     notify: (row, options) => {
+      const reconciliationDiagnostic = options?.reconciliation && listingDiagnostics.publishReconciliation({ ...options.reconciliation, localOnly: options.localOnly,
+        provider: backend === "all" || backend === "codex" || backend === "claude" ? backend : "acp" });
       void registry.publishLocalEvent?.({
         backend: row?.backend ?? (backend === "all" ? "codex" : backend),
         ...(options?.localOnly ? { federationLocalOnly: true as const } : {}),
         notification: {
           method: "navigation/invalidated", params: row
             ? { sourceMethod: NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD, threadId: row.threadId }
-            : { sourceMethod: NAVIGATION_LIVE_INDEX_RECONCILED_METHOD, ...options?.directoryGit },
+            : { sourceMethod: NAVIGATION_LIVE_INDEX_RECONCILED_METHOD, ...options?.directoryGit,
+              ...(reconciliationDiagnostic ? { reconciliationDiagnostic } : {}) },
         },
       }).catch((error: unknown) => navigationQueryLog.warn("navigation reconciliation notification failed", { error: String(error) }));
     },

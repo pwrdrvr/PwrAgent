@@ -235,6 +235,12 @@ type OwnerPageProof = {
   bytes: number;
 };
 type DirectoryGitChanges = ReadonlyMap<string, NavigationDirectoryGitRevisions>;
+type ReconciliationFanout = {
+  reconciliationProofs: number;
+  reconciliationFallbacks: number;
+  reconciliationDeferred: number;
+  reconciliationFenced: number;
+};
 type RetainableState = { state: NavigationPageState; ownerProof?: OwnerPageProof };
 
 function directoryGitChanged(proof: NonNullable<NavigationQueryPage["directoryGitProof"]>, changes: DirectoryGitChanges): boolean {
@@ -913,8 +919,10 @@ export class NavigationWindowQueries {
     const workingState = method === "navigation/threadGitWorkingState/updated";
     const activityIndex = !id && (method === "turn/started" || method === "navigation/thread/seen")
       ? activityDirectoryIndex(this.resources.get("directory-index")?.value.state, this.activityDirectoryKeys) : undefined;
-    const reconciledBackend = notification?.method === "navigation/invalidated" && method === NAVIGATION_LIVE_INDEX_RECONCILED_METHOD
-      ? notification.params.directoryGitBackend : undefined;
+    const reconciled = notification?.method === "navigation/invalidated" && method === NAVIGATION_LIVE_INDEX_RECONCILED_METHOD ? notification.params : undefined;
+    const reconciledBackend = reconciled?.directoryGitBackend;
+    const fanout: ReconciliationFanout | undefined = reconciled && navigationListingDiagnostics.isRecording()
+      ? { reconciliationProofs: 0, reconciliationFallbacks: 0, reconciliationDeferred: 0, reconciliationFenced: 0 } : undefined;
     const gitRevisions = notification?.method === "navigation/directoryGitStatus/updated"
       || (notification?.method === "navigation/invalidated" && method === "navigation/directoryGitStatus/updated")
       ? readDirectoryGitRevisions(notification.params?.directoryGitRevisions) : undefined;
@@ -931,8 +939,9 @@ export class NavigationWindowQueries {
       if (owners && !owners.some((owner) => federationTargetsEqual(owner, request.federationTarget))) continue;
       // Project keys can differ between the full inventory and a provider filter.
       const git = reconciledBackend === undefined || reconciledBackend === (request.backend ?? "all") ? directoryGit : undefined;
+      const proofsBefore = fanout?.reconciliationProofs;
       const affected = enrichment ? this.sidebarEnrichmentAffectsResource(resource, enrichment, enrichmentOwner)
-        : event ? this.eventAffectsResource(resource, event, directoryScope, git, activityIndex) : true;
+        : event ? this.eventAffectsResource(resource, event, directoryScope, git, activityIndex, fanout) : true;
       if (!affected) continue;
       if (correlatedPinPublication) resource.pinPublicationPending = true;
       count++;
@@ -950,6 +959,7 @@ export class NavigationWindowQueries {
           // cannot exclude row updates while this read or its replacement runs.
           if (navigationInvalidationMayChangeMembership(method)) resource.membershipUncertain = true;
           resource.directoryGitRead.notice ??= { key, revisions, batch, trigger: navigationDiagnosticTrigger(event) };
+          if (fanout) fanout.reconciliationDeferred++;
           continue;
         }
       }
@@ -1004,6 +1014,7 @@ export class NavigationWindowQueries {
       // including when another event has already invalidated that section.
       if (event && this.movePinAnchor(resource, event)) changed = true;
       resource.diagnosticInvalidations = (resource.diagnosticInvalidations ?? 0) + 1;
+      if (fanout && fanout.reconciliationProofs === proofsBefore) fanout.reconciliationFallbacks++;
       // Fence each physical read once. Further events before its replacement
       // are covered at dispatch and keep their own diagnostic records.
       if (resource.invalidated) continue;
@@ -1011,10 +1022,13 @@ export class NavigationWindowQueries {
       resource.diagnosticTrigger = navigationDiagnosticTrigger(event);
       resource.diagnosticCause = navigationDiagnosticCause(event);
       this.fenceBaseline(resource);
+      if (fanout) fanout.reconciliationFenced++;
       changed = true;
     }
     navigationListingDiagnostics.record({ ...this.diagnostic, phase: "invalidate", batch, count,
       cause: navigationDiagnosticCause(event), trigger: navigationDiagnosticTrigger(event),
+      ...(fanout ? { ...fanout, reconciliation: reconciled?.reconciliationDiagnostic,
+        proofPresent: reconciled?.directoryGitChanges !== undefined, proofAdmitted: directoryGit !== undefined } : {}),
       source: event ? event.federationTarget?.scope === "remote" ? "remote" : "local" : undefined });
     if (changed) {
       this.pendingWindowRefreshes.clear();
@@ -1253,7 +1267,7 @@ export class NavigationWindowQueries {
   }
 
   private eventAffectsResource(resource: Resource, event: AgentEvent, directoryScope?: readonly string[],
-    directoryGit?: DirectoryGitChanges, activityIndex?: ActivityDirectoryIndex): boolean | NavigationSeenReason {
+    directoryGit?: DirectoryGitChanges, activityIndex?: ActivityDirectoryIndex, fanout?: ReconciliationFanout): boolean | NavigationSeenReason {
     const request = resource.value.state.request;
     const params = event.notification.params as { sourceMethod?: unknown; threadId?: unknown; worktreePath?: unknown; directoryKey?: unknown; instanceId?: string;
       rowChanges?: Array<{ backend: AgentEvent["backend"]; threadId: string; ownerInstanceId: string }> };
@@ -1321,7 +1335,10 @@ export class NavigationWindowQueries {
     if (directoryGit?.size && federationTargetsEqual(request.federationTarget, event.federationTarget)
       && !resource.membershipUncertain && !resource.pending && !resource.value.state.stale && page?.coverage.state === "complete") {
       const proof = this.ownerPageProofs.get(page)?.directoryGitProof;
-      if (proof) return directoryGitChanged(proof, directoryGit);
+      if (proof) {
+        if (fanout) fanout.reconciliationProofs++;
+        return directoryGitChanged(proof, directoryGit);
+      }
     }
     const trayCoveredByIndex = indexCoversTrayActivity(activityIndex, request, page, Boolean(childRows));
     const scopedActivity = method === "turn/started" && directoryScope !== undefined && request.query.kind === "children"
