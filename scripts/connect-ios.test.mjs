@@ -3587,3 +3587,130 @@ it.each([[3, 50], [30, 50], [3, 200], [30, 200]])("streams %i-row history with %
   expect(historyReads(reads)).toBe(before);
   observer.disconnect();
 });
+
+// DST: the Keychain write, the local draft save, the dispatch reply and the
+// receipt read are real awaits in the client. Under fc.scheduler each one
+// settles only when the generated sequence releases it, so typing, taps,
+// rotations and link loss land between them. Promises, at every step: a
+// reply is dispatched only once its receipt is durable, once per receipt and
+// never two at a time; the tapped text stays in the composer, the Keychain
+// or with an owner that accepted it; and once quiet, Send equals its blockers.
+const seamCommand = fc.oneof(
+  fc.record({ op: fc.constant("type"), text: fc.constantFrom("", "Reply", "λ😀 two") }),
+  fc.record({ op: fc.constant("send"), now: fc.constantFrom("dispatched", "queued", "failed", "lost"), later: fc.constantFrom("dispatched", "queued", "failed") }),
+  fc.record({ op: fc.constant("owner"), state: fc.constantFrom("dispatched", "queued", "failed") }),
+  fc.constant({ op: "check" }),
+  fc.constant({ op: "rotate" }),
+  fc.constant({ op: "offline" }),
+  fc.constant({ op: "step" }),
+  fc.constant({ op: "step" }),
+  fc.record({ op: fc.constant("tick"), ms: fc.constantFrom(0, 450, 1100) }),
+);
+
+async function replaySeams(commands, scheduler) {
+  const owner = new Map(), sent = new Map();
+  let outcome = { now: "dispatched", later: "dispatched" }, inFlight = 0;
+  const shape = (id, state) => state === "queued"
+    ? tuple(id, ownerId, undefined, "accepted", undefined, undefined, undefined, 1)
+    : state === "failed"
+      ? tuple(id, ownerId, undefined, "completed", undefined, undefined, undefined, undefined, undefined, "failed")
+      : tuple(id, ownerId, undefined, state === "lost" ? "accepted" : state);
+  dom?.window.close();
+  vi.resetModules();
+  let receipt = () => undefined;
+  const fixture = await phone({ durableVault: true,
+    write: action => scheduler.schedule(Promise.resolve(), action),
+    async reply(id) {
+      // A receipt must be durable before its reply leaves the phone.
+      expect(receipt()?.id).toBe(id);
+      expect(owner.has(id)).toBe(false);
+      expect(inFlight).toBe(0);
+      inFlight++;
+      // The owner answers with now; a lost answer leaves it at later.
+      const { now, later } = outcome;
+      owner.set(id, now === "lost" ? later : now);
+      sent.set(id, receipt().text);
+      try {
+        await scheduler.schedule(Promise.resolve(), "dispatch");
+      } finally { inFlight--; }
+      if (now === "lost") throw new Error("Lost reply");
+      return shape(id, now);
+    },
+    configureViewer(viewer) {
+      const read = viewer.read;
+      viewer.read = async (method, args) => {
+        if (method !== "command.receipt") return read(method, args);
+        await scheduler.schedule(Promise.resolve(), "receipt");
+        const state = owner.get(args.get(3));
+        if (state === undefined) throw new Error("Unknown receipt");
+        return shape(args.get(3), state);
+      };
+    } });
+  receipt = fixture.receipt;
+  const { main, tick, calls, reads, push, disconnect } = fixture;
+  const drain = async () => {
+    for (let round = 0; round < 50; round++) {
+      while (scheduler.count()) {
+        await scheduler.waitOne();
+        await tick();
+      }
+      await tick(1100);
+      if (!scheduler.count()) return;
+    }
+  };
+  main.querySelector(".thread").click();
+  await drain();
+  const editor = document.querySelector("footer textarea");
+  const line = document.getElementById("receipt");
+  let link = 0, down = false, taps = 0;
+  const kept = text => editor.value === text || receipt()?.text === text
+    || [...sent].some(([id, value]) => value === text && ["dispatched", "queued"].includes(owner.get(id)));
+  const tapped = new Set();
+  const check = command => {
+    expect(dispatches(calls)).toBeLessThanOrEqual(taps);
+    for (const text of tapped) expect({ command, text, kept: kept(text) }).toEqual({ command, text, kept: true });
+  };
+  for (const command of commands) {
+    if (command.op === "type") {
+      // The operator replaces a restored draft on purpose.
+      if (!receipt()) tapped.clear();
+      type(command.text);
+    } else if (command.op === "send") {
+      outcome = command;
+      const blocked = sendBlocked(), text = editor.value;
+      document.getElementById("send").click();
+      if (!blocked) {
+        taps++;
+        tapped.clear();
+        tapped.add(text);
+      }
+    } else if (command.op === "owner") {
+      // Only a reply the phone still holds a receipt for can change state.
+      const held = receipt()?.id;
+      if (held && owner.has(held)) owner.set(held, command.state);
+    } else if (command.op === "check") {
+      [...line.querySelectorAll("button")].find(node => node.textContent === "Check delivery")?.click();
+    } else if (command.op === "rotate") push(answer("0", "dup", true));
+    else if (command.op === "offline") {
+      if (!down) disconnect(ownerId);
+      down = true;
+      link = historyReads(reads);
+    } else if (command.op === "step") {
+      if (scheduler.count()) await scheduler.waitOne();
+    } else await tick(command.ms);
+    await tick();
+    if (down && historyReads(reads) > link) down = false;
+    check(command);
+  }
+  await drain();
+  if (down && historyReads(reads) > link) down = false;
+  check("quiet");
+  const text = editor.value;
+  const blocked = !text.trim() || !!receipt() || down;
+  expect({ quiet: true, blocked: sendBlocked() }).toEqual({ quiet: true, blocked });
+  if (blocked && text.trim()) expect(line.textContent).not.toBe("");
+}
+
+it("keeps receipts durable and dispatches once across interleaved Keychain, dispatch and receipt awaits", async () => {
+  await fc.assert(fc.asyncProperty(fc.array(seamCommand, { minLength: 4, maxLength: 20 }), fc.scheduler(), replaySeams), { numRuns: 5 });
+});
