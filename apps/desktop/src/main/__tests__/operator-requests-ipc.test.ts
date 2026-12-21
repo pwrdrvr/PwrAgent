@@ -20,6 +20,7 @@ const fixture = vi.hoisted(() => {
     remoteListener: undefined as ((event: AgentEvent) => void) | undefined,
     peerListener: undefined as ((instanceId: string) => void) | undefined,
     mountedCounts: new Map<string, { live: number; revoked: number }>(),
+    pins: [] as Array<{ ref: { target: typeof target; backend: string; threadId: string } }>,
   };
 });
 
@@ -28,7 +29,7 @@ vi.mock("electron", () => ({ ipcMain: {
   handle: (channel: string, handler: (event: unknown, request: unknown) => Promise<unknown>) => fixture.handlers.set(channel, handler),
 } }));
 vi.mock("../storage/desktop-overlay-store", () => ({ getDesktopOverlayStore: () => ({
-  listRemoteThreadPins: async () => [],
+  listRemoteThreadPins: async () => fixture.pins,
   countRemoteThreadPinsByInstance: async () => fixture.mountedCounts,
 }) }));
 vi.mock("../operator-requests/operator-request-runtime", () => ({
@@ -64,6 +65,7 @@ function registerTestWindows(): void {
 beforeEach(() => {
   vi.clearAllMocks();
   fixture.mountedCounts.clear();
+  fixture.pins.length = 0;
   registerTestWindows();
   registerOperatorRequestIpcHandlers({
     operatorRequests: { list: () => ({ serverRequests: [], questions: [], seenKeys: [] }), markSeen: vi.fn() },
@@ -74,6 +76,31 @@ beforeEach(() => {
 const question = { backend: "codex", threadId: "thread-1", messageId: "question-1" };
 
 describe("operator question IPC ownership", () => {
+  it("reads one pair per bounded owner batch while older owners keep exact thread reads", async () => {
+    const older = { ...fixture.target, instanceId: "older" };
+    for (const target of [fixture.target, older]) {
+      for (const threadId of ["a", "b", "a"]) fixture.pins.push({ ref: { target, backend: "codex", threadId } });
+    }
+    const list = fixture.handlers.get(OPERATOR_REQUESTS_LIST_CHANNEL)!;
+    fixture.remote.mockImplementation(async (target, operation) => {
+      const value = operation === "list" ? { serverRequests: [], questions: [], seenKeys: [] } : [];
+      return target === fixture.target ? { batch: "complete", value } : value;
+    });
+    try {
+      await list({ sender: fixture.windows[0] }, {});
+      for (const operation of ["list", "listPending"]) {
+        expect(fixture.remote).toHaveBeenCalledWith(fixture.target, operation, {
+          backend: "codex", threadId: "a", batchThreads: [{ backend: "codex", threadId: "b" }],
+        });
+        expect(fixture.remote).toHaveBeenCalledWith(older, operation, expect.objectContaining({ backend: "codex", threadId: "a" }));
+        expect(fixture.remote).toHaveBeenCalledWith(older, operation, { backend: "codex", threadId: "b" });
+      }
+      expect(fixture.remote).toHaveBeenCalledTimes(6);
+    } finally {
+      fixture.remote.mockRestore();
+    }
+  });
+
   it.each([false, true])("routes a dismissal and its saved state to the owner (remote window: %s)", async (remoteWindow) => {
     const sender = fixture.windows[remoteWindow ? 1 : 0];
     const request = { ...question, ...(!remoteWindow ? { federationTarget: fixture.target } : {}) };
@@ -114,6 +141,16 @@ describe("operator question IPC ownership", () => {
     events.emit("operatorRequestsChanged", { reason: "questions", backend: "codex", threadId: "thread-1" });
     expect(fixture.windows[0]!.send).toHaveBeenCalledOnce();
     expect(fixture.windows[1]!.send).not.toHaveBeenCalled();
+  });
+
+  it("keeps continuous owner queues through transcript switches but refreshes on partial coverage and gaps", () => {
+    const ack = (proof: object) => fixture.remoteListener!({ backend: "codex", federationTarget: fixture.target,
+      notification: { method: "federation/eventStream/changed", params: { instanceId: "owner", epoch: "next", ...proof } },
+    });
+    ack({ navigationContinuous: true, fullNavigationContinuous: true });
+    ack({ navigationContinuous: true });
+    ack({});
+    for (const window of fixture.windows.slice(0, 2)) expect(window.send).toHaveBeenCalledTimes(2);
   });
 
   it("refreshes the correct viewers on remote changes, stream recovery and reconnection", async () => {

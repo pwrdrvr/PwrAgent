@@ -1,5 +1,5 @@
 import type { DurableTurnRequestService } from "@pwragent/owner-core/durable-turn-request-service";
-import type { TurnEngine } from "./federation-coordinator";
+import type { EngineResolver, TurnEngine } from "./federation-coordinator";
 import { durableFileGrants, durableFileLayout, receiveDurableFiles } from "./pwf3-durable-turn";
 import { ownerCapabilities } from "../app-server/owner-capabilities";
 import { REMOTE_PROJECT_CLONE_CANCELLED_MESSAGE } from "@pwragent/shared/contracts/remote-projects";
@@ -68,12 +68,11 @@ type Handoff = Pick<import("./thread-instance-handoff-service").ThreadInstanceHa
 interface Services extends Pick<DesktopServices, "admin" | "recents" | "navigation" | "factoryProjects" | "messagingPlatforms" | "projects"> {
   registry: DesktopBackendRegistry;
   overlay: DesktopPlatformServices["overlay"] & Pick<import("../storage/desktop-overlay-store").DesktopOwnerStorage, "readThreadPricing">;
-  factoryPeer: import("./federation-runtime").DesktopFederationRuntime["getFactoryPeerHandler"];
   checkoutCatalog(viewer: string, offset: number): unknown;
   handoff(): Handoff | undefined;
   reviewedStart: ReviewedTodoWorkflow;
   backend: Pick<import("./federation-backend-bridge").FederationBackendOperations,
-    "replaceQueuedMessage" | "materializeDirectoryLaunchpad" | "steerTurn" | "setThreadPin" | "setThreadReaction" | "listSkills" | "listMcpConnections" | "listRecentFileReferences" | "applicationWorkspaceExists">;
+    "readFactoryPeerLocalItems" | "readFactoryPeerPolicies" | "replaceQueuedMessage" | "materializeDirectoryLaunchpad" | "steerTurn" | "setThreadPin" | "setThreadReaction" | "listSkills" | "listMcpConnections" | "listRecentFileReferences" | "applicationWorkspaceExists">;
   reviews: typeof import("../thread-todos/thread-todo-operations").localThreadTodoOperations;
   questions: typeof import("../operator-requests/operator-request-runtime").localOperatorQuestionOperations;
   notices: typeof import("../scheduled-actions/agent-notification-operations").manageLocalAgentNotifications;
@@ -1639,7 +1638,7 @@ function platformServices(host: DesktopHost, origins: Application["origins"], pt
     factory: {
       async items(projectKey, { authenticatedOrigin }) {
         const repository = await project(projectKey, authenticatedOrigin);
-        const result = await desktop.factoryPeer()?.readPeerLocalItems({ repositoryKeys: [repository] });
+        const result = await desktop.backend.readFactoryPeerLocalItems?.({ repositoryKeys: [repository] });
         if (!result) throw new CommandError(E.ERR_INTERNAL);
         if (result.truncated) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
         return result.items.flatMap(row => {
@@ -1655,7 +1654,7 @@ function platformServices(host: DesktopHost, origins: Application["origins"], pt
       },
       async policies(key, { authenticatedOrigin }) {
         const repository = await project(key, authenticatedOrigin);
-        const result = await desktop.factoryPeer()?.readPeerPolicies?.({ repositoryKeys: [repository] });
+        const result = await desktop.backend.readFactoryPeerPolicies?.({ repositoryKeys: [repository] });
         if (!result) throw new CommandError(E.ERR_INTERNAL);
         return result.policies.filter(p => p.ownerProjectKey === key)
           .map(p => ({ enabled: p.effectiveMode !== "off", version: JSON.stringify(p) }));
@@ -2102,9 +2101,10 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   private readonly searches = new Map<string, AbortController | null>();
 
   constructor(private readonly native: () => Client | undefined,
-    private readonly roots: () => readonly string[], ...args: Args) {
-    super(args[0], args[1], args[2], args[3], native);
-    this.localId = args[3];
+    private readonly roots: () => readonly string[], rpc: Args[0],
+    transform?: Args[1], prepare?: Args[2], localId?: Args[3], preferred?: EngineResolver, pendingReads?: Args[6]) {
+    super(rpc, transform, prepare, localId, native, preferred, pendingReads);
+    this.localId = localId;
   }
 
   private readonly localId: Args[3];
@@ -2327,8 +2327,8 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   }
 
   override async readThread(request: Input<"readThread">): ReturnType<Backend["readThread"]> {
-    const native = this.engines().native();
-    if (native) return native.history(request);
+    const selected = this.engines().available();
+    if (selected) return selected.history(request);
     if (request.before?.startsWith(historyPrefix)) throw new CommandError(E.ERR_CURSOR_EXPIRED);
     return super.readThread(request);
   }

@@ -619,6 +619,34 @@ it("counts legacy sockets without projecting them or refreshing gauges on a stal
   expect(gauges).toHaveBeenCalledWith("pwf3", 0);
 });
 
+it("maps both link protocols to bounded local aliases and preserves total bytes and frames", () => {
+  const exporter = new Pwf3OtlpExporter({ endpoint: "http://127.0.0.1:4318" });
+  const hub = new Pwf3ObservabilityHub({ otlpExporter: exporter });
+  const peers: FederationPeerSummary[] = [];
+  for (let i = 0; i < 128; i++) {
+    const id = "private-peer-" + i;
+    peers.push({ id, label: id, role: "client", status: "connected", capabilities: [] });
+    hub.recordLegacyTransfer({ peerId: id, direction: "sent", wireBytes: 3, frameType: "request" });
+    exporter.recordFrame({ peerId: id, direction: "received", protocol: "pwf3", wireBytes: 5, lane: "rpc", frameType: "RPC_OK" });
+  }
+  const health = buildFederationHealthStatus({ config: { mode: "gateway", publicUrl: "" }, instanceId: "local", peers });
+  const first = hub.snapshotTelemetry({ health }).peers[0].otlpPeer;
+  expect(first).toMatch(/^peer-/);
+  const payload = exporter.buildMetricsPayload();
+  expect(JSON.stringify(payload)).not.toContain("private-peer-");
+  const metrics = payload.resourceMetrics[0].scopeMetrics[0].metrics;
+  for (const [suffix, total] of [["wire.bytes", 128 * 8], ["frames", 128 * 2]] as const) {
+    const metric = metrics.find(row => row.name === "pwragent.federation.peer." + suffix);
+    if (!metric || !("sum" in metric)) throw new Error("Missing peer counters");
+    const points = metric.sum.dataPoints;
+    expect(points.reduce((sum, point) => sum + Number(point.asInt), 0)).toBe(total);
+    expect(points.length).toBeLessThanOrEqual(2 * 65);
+    const aliases = points.map(point => point.attributes.find(attr => attr.key === "peer")?.value);
+    expect(aliases).toContainEqual({ stringValue: "other" });
+    expect(aliases.filter(alias => alias && "stringValue" in alias && alias.stringValue === first)).toHaveLength(2);
+  }
+});
+
 it("reports the router code on both telemetry surfaces without exporting the peer", () => {
   const exporter = new Pwf3OtlpExporter({ endpoint: "http://127.0.0.1:4318" });
   const hub = new Pwf3ObservabilityHub({ otlpExporter: exporter });

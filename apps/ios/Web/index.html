@@ -35,11 +35,14 @@
     <nav><button id="back" hidden>Back</button><strong id="detail-title" role="heading" aria-level="1"></strong><button id="watch" hidden aria-label="Watch on this iPhone">☆</button><button id="refresh" hidden aria-label="Refresh">↻</button></nav>
     <aside id="detail-status" role="status"></aside>
     <div id="detail-todos" hidden></div>
-    <div id="detail-main"></div>
-    <button id="latest" hidden>↓ New messages</button>
+    <div class="stage">
+      <div id="detail-main"></div>
+      <button id="latest" hidden><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3.5 8.5 8 13l4.5-4.5"/></svg><span>Latest</span></button>
+    </div>
     <div id="receipt" role="status"></div>
     <footer hidden>
-      <div class="row"><textarea rows="2" placeholder="Message" aria-label="Message"></textarea><button class="primary" id="send">Send</button></div>
+      <div id="composer"><textarea rows="1" placeholder="Message" aria-label="Message"></textarea><button id="send" aria-label="Send" aria-disabled="true" aria-describedby="receipt"><span class="dot"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg></span></button></div>
+      <p id="read-only"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="3.5" y="7" width="9" height="6.5" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg><span>Read only</span></p>
     </footer>
   </section>
   <dialog id="filter-sheet" tabindex="-1" aria-labelledby="filter-title">

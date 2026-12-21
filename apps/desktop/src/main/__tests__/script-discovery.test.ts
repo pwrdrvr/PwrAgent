@@ -125,7 +125,7 @@ it("makes one federated projection request per listing and fails closed on older
   Object.assign(host, { messagingAgentToolService: service, readCausalMessagingContext: async () => origin });
   initializeDesktopFederationRuntime();
   const federation = getDesktopFederationRuntime();
-  vi.spyOn(federation, "messagingSourceInstanceId").mockReturnValue("local");
+  vi.spyOn(federation, "localFederationInstanceId").mockReturnValue("local");
   const rpc = vi.spyOn(federation, "requestMessagingDestination").mockResolvedValue({ allowed: false, visibleTools: ["get_thread_status"] });
   const list = await server.scriptCatalog(actor);
   expect(rpc).toHaveBeenCalledOnce();

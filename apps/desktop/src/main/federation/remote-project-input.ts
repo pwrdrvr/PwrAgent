@@ -89,6 +89,7 @@ function cloneRequestId(value: unknown): string {
 }
 
 export function parseRemoteProjectRequest(action: RemoteProjectAction, raw: unknown): RemoteProjectRequest {
+  if (!Object.hasOwn(REQUEST_FIELDS, action)) throw new Error("Invalid remote project request.");
   const input = record(raw);
   assertFields(input, REQUEST_FIELDS[action]);
   if (input.action !== action) throw new Error("Invalid remote project action.");

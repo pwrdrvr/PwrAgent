@@ -1342,7 +1342,7 @@ MIT
 - @types/mdast@4.0.4 | https://github.com/DefinitelyTyped/DefinitelyTyped
 - @types/ms@2.1.0 | https://github.com/DefinitelyTyped/DefinitelyTyped
 - @types/nlcst@2.0.3 | https://github.com/DefinitelyTyped/DefinitelyTyped
-- @types/node@24.19.4 | https://github.com/DefinitelyTyped/DefinitelyTyped
+- @types/node@24.19.5 | https://github.com/DefinitelyTyped/DefinitelyTyped
 - @types/react@19.3.3 | https://github.com/DefinitelyTyped/DefinitelyTyped
 - @types/react-dom@19.3.0 | https://github.com/DefinitelyTyped/DefinitelyTyped
 - @types/retry@0.12.0 | https://github.com/DefinitelyTyped/DefinitelyTyped
@@ -1779,15 +1779,15 @@ Python-2.0
 
 SEE LICENSE IN README.md
 ~~~~~~~~~~~~~~~~~~~~~~~~
-- @anthropic-ai/claude-agent-sdk@0.3.346 | https://github.com/anthropics/claude-agent-sdk-typescript
-- @anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.346 | https://github.com/anthropics/claude-agent-sdk-typescript
-- @anthropic-ai/claude-agent-sdk-darwin-x64@0.3.346 | https://github.com/anthropics/claude-agent-sdk-typescript
-- @anthropic-ai/claude-agent-sdk-linux-arm64@0.3.346 | https://github.com/anthropics/claude-agent-sdk-typescript
-- @anthropic-ai/claude-agent-sdk-linux-arm64-musl@0.3.346 | https://github.com/anthropics/claude-agent-sdk-typescript
-- @anthropic-ai/claude-agent-sdk-linux-x64@0.3.346 | https://github.com/anthropics/claude-agent-sdk-typescript
-- @anthropic-ai/claude-agent-sdk-linux-x64-musl@0.3.346 | https://github.com/anthropics/claude-agent-sdk-typescript
-- @anthropic-ai/claude-agent-sdk-win32-arm64@0.3.346 | https://github.com/anthropics/claude-agent-sdk-typescript
-- @anthropic-ai/claude-agent-sdk-win32-x64@0.3.346 | https://github.com/anthropics/claude-agent-sdk-typescript
+- @anthropic-ai/claude-agent-sdk@0.3.354 | https://github.com/anthropics/claude-agent-sdk-typescript
+- @anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.354 | https://github.com/anthropics/claude-agent-sdk-typescript
+- @anthropic-ai/claude-agent-sdk-darwin-x64@0.3.354 | https://github.com/anthropics/claude-agent-sdk-typescript
+- @anthropic-ai/claude-agent-sdk-linux-arm64@0.3.354 | https://github.com/anthropics/claude-agent-sdk-typescript
+- @anthropic-ai/claude-agent-sdk-linux-arm64-musl@0.3.354 | https://github.com/anthropics/claude-agent-sdk-typescript
+- @anthropic-ai/claude-agent-sdk-linux-x64@0.3.354 | https://github.com/anthropics/claude-agent-sdk-typescript
+- @anthropic-ai/claude-agent-sdk-linux-x64-musl@0.3.354 | https://github.com/anthropics/claude-agent-sdk-typescript
+- @anthropic-ai/claude-agent-sdk-win32-arm64@0.3.354 | https://github.com/anthropics/claude-agent-sdk-typescript
+- @anthropic-ai/claude-agent-sdk-win32-x64@0.3.354 | https://github.com/anthropics/claude-agent-sdk-typescript
 
 Unlicense
 ~~~~~~~~~
@@ -2176,21 +2176,21 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-@anthropic-ai/claude-agent-sdk@0.3.346 (SEE LICENSE IN README.md)
+@anthropic-ai/claude-agent-sdk@0.3.354 (SEE LICENSE IN README.md)
 -----------------------------------------------------------------
 
 Applies to:
-- @anthropic-ai/claude-agent-sdk@0.3.346 (SEE LICENSE IN README.md)
-- @anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.346 (SEE LICENSE IN README.md)
-- @anthropic-ai/claude-agent-sdk-darwin-x64@0.3.346 (SEE LICENSE IN README.md)
-- @anthropic-ai/claude-agent-sdk-linux-arm64@0.3.346 (SEE LICENSE IN README.md)
-- @anthropic-ai/claude-agent-sdk-linux-arm64-musl@0.3.346 (SEE LICENSE IN README.md)
-- @anthropic-ai/claude-agent-sdk-linux-x64@0.3.346 (SEE LICENSE IN README.md)
-- @anthropic-ai/claude-agent-sdk-linux-x64-musl@0.3.346 (SEE LICENSE IN README.md)
-- @anthropic-ai/claude-agent-sdk-win32-arm64@0.3.346 (SEE LICENSE IN README.md)
-- @anthropic-ai/claude-agent-sdk-win32-x64@0.3.346 (SEE LICENSE IN README.md)
+- @anthropic-ai/claude-agent-sdk@0.3.354 (SEE LICENSE IN README.md)
+- @anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.354 (SEE LICENSE IN README.md)
+- @anthropic-ai/claude-agent-sdk-darwin-x64@0.3.354 (SEE LICENSE IN README.md)
+- @anthropic-ai/claude-agent-sdk-linux-arm64@0.3.354 (SEE LICENSE IN README.md)
+- @anthropic-ai/claude-agent-sdk-linux-arm64-musl@0.3.354 (SEE LICENSE IN README.md)
+- @anthropic-ai/claude-agent-sdk-linux-x64@0.3.354 (SEE LICENSE IN README.md)
+- @anthropic-ai/claude-agent-sdk-linux-x64-musl@0.3.354 (SEE LICENSE IN README.md)
+- @anthropic-ai/claude-agent-sdk-win32-arm64@0.3.354 (SEE LICENSE IN README.md)
+- @anthropic-ai/claude-agent-sdk-win32-x64@0.3.354 (SEE LICENSE IN README.md)
 
-Representative file: @anthropic-ai/claude-agent-sdk@0.3.346/LICENSE.md
+Representative file: @anthropic-ai/claude-agent-sdk@0.3.354/LICENSE.md
 
 © Anthropic PBC. All rights reserved. Use is subject to the Legal Agreements outlined here: https://code.claude.com/docs/en/legal-and-compliance.
 
@@ -5736,7 +5736,7 @@ Applies to:
 - @types/mdast@4.0.4 (MIT)
 - @types/ms@2.1.0 (MIT)
 - @types/nlcst@2.0.3 (MIT)
-- @types/node@24.19.4 (MIT)
+- @types/node@24.19.5 (MIT)
 - @types/react@19.3.3 (MIT)
 - @types/react-dom@19.3.0 (MIT)
 - @types/retry@0.12.5 (MIT)

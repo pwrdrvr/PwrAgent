@@ -1,12 +1,13 @@
 import { WireErrorCode } from "../../packages/shared/src/contracts/pwf3";
 import {
   ReadError, createThreadDispatch, inventory, openViewer, projectTargets, readHistory, selectedReview, selectedRow,
-  threadTodos, transcriptItems, turnDispatch, tuple, type PhoneIdentity, type ViewerSocket,
+  threadTodos, transcriptItems, turnDispatch, tuple, type LiveChange, type PhoneIdentity, type ViewerSocket,
 } from "../../packages/federation/relay/viewer";
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
 import type { OpenReview, ReviewLink } from "./forge-links";
 import { messageArticle } from "./transcript";
-import { connectAuthor, connectKey, hostId } from "../../packages/federation/src/connect";
+import { composerCap, grow, pillLabel, receiptLine, SEND_ARC, SEND_ARROW, sendBlocker, type Icon, type Tone } from "./composer";
+import { connectKey, hostId } from "../../packages/federation/src/connect";
 import { bindBack, bindSheetDismiss, listControls, openModalDialog, reducedMotion } from "./list-controls";
 import { DashboardSupervisor, RetrySchedule } from "./connection-supervisor";
 import { DashboardState, type Tab } from "./dashboard-state";
@@ -105,6 +106,15 @@ const refresh = byId("refresh");
 const footer = document.querySelector("footer")!;
 const editor = document.querySelector("textarea")!;
 const send = byId("send") as HTMLButtonElement;
+const readOnlyLabel = document.querySelector("#read-only span")!;
+// The keyboard leaves less room: five lines instead of six. Refit a grown
+// draft too, or it keeps a taller inline height with its overflow hidden.
+const fitComposer = () => {
+  document.documentElement.style.setProperty("--composer-cap", composerCap() + "px");
+  if (editor.style.height) grow(editor);
+};
+window.visualViewport?.addEventListener("resize", fitComposer);
+fitComposer();
 const receipt = byId("receipt");
 const computersSheet = byId("computers-sheet") as HTMLDialogElement;
 const computersList = byId("computers-list");
@@ -280,11 +290,14 @@ function setBaseInert(inert: boolean) {
 
 function clearDetailControls() {
   watchButton.hidden = latest.hidden = refresh.hidden = footer.hidden = true;
-  send.disabled = true;
+  send.setAttribute("aria-disabled", "true");
   receipt.replaceChildren();
+  receipt.className = "";
   detailTodos.hidden = true;
   detailTodos.replaceChildren();
   editor.value = "";
+  editor.style.height = editor.style.overflowY = "";
+  footer.classList.remove("read-only");
   detailStatus.textContent = "";
   back.textContent = "Back";
   back.hidden = true;
@@ -2300,7 +2313,17 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   let retry: ReturnType<typeof setTimeout> | undefined;
   let update: ReturnType<typeof setTimeout> | undefined;
   let pending: Pending | undefined;
-  let resolving = false, stale = true, denied = false;
+  // A reply carries no transcript position. Only stick follows the reader:
+  // it says whether new items should scroll into view or raise the pill.
+  let resolving = false, denied = false, stick = true;
+  // Composer facts beyond the receipt itself. A view shows its composer once
+  // it has connected; offline keeps the draft and the last known scope.
+  let connected = false, replyScope = false, derived = false;
+  // New message rows and streamed growth that arrived while scrolled away.
+  let arrived = 0, grew = false;
+  let sentClear: ReturnType<typeof setTimeout> | undefined;
+  // The informational line a blocker's reason covers, restored when it clears.
+  let covered: { tone: string; nodes: Node[] } | undefined;
   let pairing = invite;
   const backup = computers.find(item => item.id === host.via && item.hostname);
   let ingressVia = activeRoutes.get(host) ?? (!host.hostname ? backup : undefined);
@@ -2342,6 +2365,104 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     connect(host, selected, pairing, returnTo);
   };
   const online = () => { detailStatus.textContent = "Encrypted · " + displayName(host); };
+  const distance = () => detailContent.scrollHeight - detailContent.scrollTop - detailContent.clientHeight;
+  const nearBottom = () => distance() < 70;
+  // The pill is only a scroll affordance. It never gates or starts a read.
+  const updatePill = () => {
+    if (stick) {
+      arrived = 0;
+      grew = false;
+    }
+    const show = !stick && distance() > 100 && (arrived > 0 || grew);
+    if (show) latest.querySelector("span")!.textContent = pillLabel(arrived);
+    latest.hidden = !show;
+  };
+  const toBottom = () => {
+    detailContent.scrollTop = detailContent.scrollHeight;
+    stick = true;
+    updatePill();
+  };
+  const onScroll = () => {
+    stick = nearBottom();
+    updatePill();
+  };
+  // The keyboard shrinks the transcript without a scroll event, and WebKit
+  // reports it on the visual viewport rather than the window. Keep a reader
+  // who was at the newest message there.
+  const onResize = () => { if (stick && !footer.hidden) detailContent.scrollTop = detailContent.scrollHeight; };
+  // Fit the field to its text and keep a reader at the bottom pinned there.
+  const fit = () => {
+    const pinned = nearBottom();
+    grow(editor);
+    if (pinned) detailContent.scrollTop = detailContent.scrollHeight;
+  };
+  detailContent.addEventListener("scroll", onScroll);
+  window.addEventListener("resize", onResize);
+  window.visualViewport?.addEventListener("resize", onResize);
+  signal.addEventListener("abort", () => {
+    detailContent.removeEventListener("scroll", onScroll);
+    window.removeEventListener("resize", onResize);
+    window.visualViewport?.removeEventListener("resize", onResize);
+  }, { once: true });
+
+  const replyable = () => !!viewer && (viewer.scopes & 7) === 7;
+  const blocker = () => sendBlocker({
+    open: !signal.aborted && !denied && !!selected && !pairing && connected,
+    online: !!viewer, replyable: viewer ? replyable() : replyScope,
+    submitting, pending: !!pending, text: editor.value,
+  });
+  // Receipt flows own the line while they run. A blocker line is derived
+  // from current facts and replaced or cleared on every update.
+  function line(tone: Tone, name: Icon, text: string, ...actions: HTMLElement[]) {
+    clearTimeout(sentClear);
+    derived = false;
+    covered = undefined;
+    receiptLine(receipt, tone, name, text, ...actions);
+  }
+  function clearLine() {
+    clearTimeout(sentClear);
+    derived = false;
+    covered = undefined;
+    receipt.replaceChildren();
+    receipt.className = "";
+  }
+  function deriveLine(tone: Tone, name: Icon, text: string) {
+    if (!derived && receipt.firstChild) covered = { tone: receipt.className, nodes: [...receipt.childNodes] };
+    receiptLine(receipt, tone, name, text);
+    derived = true;
+  }
+  function uncover() {
+    const previous = covered;
+    if (!previous) return clearLine();
+    covered = undefined;
+    derived = false;
+    receipt.className = previous.tone;
+    receipt.replaceChildren(...previous.nodes);
+  }
+  // Send availability depends only on real blockers, never on transcript
+  // freshness. aria-disabled is presentation; send.onclick re-checks.
+  function updateSend() {
+    if (signal.aborted) return;
+    if (viewer) replyScope = replyable();
+    const open = !denied && !!selected && !pairing && connected;
+    footer.hidden = !open;
+    footer.classList.toggle("read-only", !replyScope);
+    readOnlyLabel.textContent = "Read only · " + displayName(host);
+    const reason = blocker();
+    send.setAttribute("aria-disabled", String(reason !== undefined));
+    if (submitting) send.setAttribute("aria-busy", "true");
+    else send.removeAttribute("aria-busy");
+    send.querySelector("path")!.setAttribute("d", submitting ? SEND_ARC : SEND_ARROW);
+    if (reason === "offline") deriveLine("mute", "offline", "Offline · reconnecting. Your draft stays on this iPhone.");
+    else if (reason === "too-long") deriveLine("fail", "alert", "Too long to send · 16 KiB max");
+    else if (derived) uncover();
+  }
+  function pulse() {
+    receipt.classList.remove("pulse");
+    void receipt.offsetWidth;
+    receipt.classList.add("pulse");
+  }
+  receipt.onanimationend = () => receipt.classList.remove("pulse");
 
   let pendingInitialPrompt = initialPrompt?.trim() || undefined;
   let detailTodosKey = "";
@@ -2395,11 +2516,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   function showPending(outcome?: "failed" | "cancelled") {
     if (!pending) return;
     resolving = false;
-    send.disabled = true;
-    const label = outcome ? "Turn " + outcome : "Unconfirmed reply";
-    receipt.replaceChildren(element("span", denied ? label : label + " · " + pending.thread.title));
-    if (!denied) receipt.append(button("Check delivery", () => void checkDelivery()));
-    receipt.append(button("Resolve", () => resolvePending(outcome)));
+    const actions = denied ? [] : [button("Check delivery", () => void checkDelivery())];
+    line(outcome ? "fail" : "warn", "alert", outcome ? "Turn " + outcome + " · Resolve before resending" : "Reply not confirmed",
+      ...actions, button("Resolve", () => resolvePending(outcome)));
+    updateSend();
   }
 
   function resolvePending(outcome?: "failed" | "cancelled") {
@@ -2418,42 +2538,59 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         // A newer draft belongs to the operator. Keep both texts available.
         if (hasDraft()) return resolvePending(outcome);
         setDraft(key, item.text);
-        if (same(item.thread)) editor.value = item.text;
+        if (same(item.thread)) {
+          editor.value = item.text;
+          fit();
+        }
       }
       submitting = true;
+      updateSend();
       try {
         // An earlier restore can have failed while the receipt survived.
         // Flush the visible draft even when the operator now chooses Clear.
         await saveLocal(host);
-        await finish(item, restore ? "Draft restored. Check the thread before sending again." : "Receipt cleared");
+        await finish(item, () => line(undefined, restore ? "alert" : "check",
+          restore ? "Draft restored. Check the thread before sending again." : "Receipt cleared"));
       } catch { storageFailure(); }
-      finally { submitting = false; }
+      finally {
+        submitting = false;
+        updateSend();
+      }
     };
     const warning = outcome ? "Turn " + outcome + "." : "This reply may have arrived.";
-    receipt.replaceChildren(element("span", warning + " Check the thread before resending."), original,
-      button("Back", () => showPending(outcome)));
+    line("warn", "alert", warning + " Check the thread before resending.", button("Back", () => showPending(outcome)));
+    receipt.append(original);
     if (!hasDraft()) {
       receipt.append(button("Restore draft", () => void resolve(true)));
     } else receipt.append(element("span", "Copy the original above to keep your newer draft."));
     receipt.append(button("Clear local receipt", () => void resolve(false)));
   }
 
-  async function finish(item: Pending, message: string) {
+  async function finish(item: Pending, show: () => void) {
     if (signal.aborted || pending !== item) return;
     await vault("write", host.id, "");
     if (signal.aborted) return;
     pending = undefined;
     resolving = false;
-    receipt.textContent = message;
-    send.disabled = stale;
+    show();
+    updateSend();
+  }
+  function sent() {
+    line(undefined, "check", "Sent");
+    const shown = receipt.firstChild;
+    sentClear = setTimeout(() => {
+      if (receipt.firstChild === shown) clearLine();
+      // A reason covering it must not bring a stale "Sent" back.
+      else if (covered?.nodes[0] === shown) covered = undefined;
+    }, 4000);
   }
 
   async function checkDelivery(submit = false) {
     const item = pending;
     if (!item || submitting || resolving || !viewer || (viewer.scopes & 7) !== 7 || signal.aborted) return;
     submitting = true;
-    send.disabled = true;
-    receipt.textContent = submit ? "Sending…" : "Checking delivery…";
+    line(undefined, "clock", submit ? "Sending…" : "Checking delivery…");
+    updateSend();
     try {
       check(item.device === host.device && item.host === host.id);
       if (submit) {
@@ -2461,7 +2598,11 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         if (signal.aborted) return;
         const key = draftKey(item.thread);
         if (drafts.get(key) === item.text) setDraft(key, "");
-        if (same(item.thread) && editor.value === item.text) editor.value = "";
+        if (same(item.thread) && editor.value === item.text) {
+          editor.value = "";
+          fit();
+        }
+        updateSend();
         // The pending receipt is already durable. Commit the draft transition
         // before dispatch so even a lost reply cannot revive a sent draft.
         await saveLocal(host);
@@ -2479,17 +2620,24 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       if (state === "completed" && (outcome === "failed" || outcome === "cancelled")) {
         if (drafts.get(draftKey(item.thread))) return showPending(outcome);
         setDraft(draftKey(item.thread), item.text);
-        if (same(item.thread) && !editor.value) editor.value = item.text;
+        if (same(item.thread) && !editor.value) {
+          editor.value = item.text;
+          fit();
+        }
         await saveLocal(host);
-        await finish(item, "Turn " + outcome + ". Check the thread before resending.");
+        await finish(item, () => line("fail", "alert", "Turn " + outcome + ". Draft restored. Check the thread before resending.",
+          button("Dismiss", clearLine)));
       } else if (state === "dispatched" || state === "completed") {
-        await finish(item, state === "completed" ? "Completed" : "Sent");
+        await finish(item, sent);
       } else if (state === "accepted" && result.has(8)) {
-        receipt.replaceChildren(element("span", "Queued on computer"), button("Check delivery", () => void checkDelivery()));
+        line(undefined, "clock", "Queued on " + displayName(host), button("Check delivery", () => void checkDelivery()));
       } else showPending();
     } catch {
       if (!signal.aborted && viewer && (viewer.scopes & 7) === 7) showPending();
-    } finally { submitting = false; }
+    } finally {
+      submitting = false;
+      updateSend();
+    }
   }
 
   function clearUpdate() {
@@ -2625,6 +2773,67 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     void read();
   };
 
+  // Render a live entry exactly as a snapshot would render the same row.
+  function render(key: string, entry: MessageEntry) {
+    const node = messageArticle(entry.role, entry.origin, entry.text, entry.answer, openReview);
+    node.dataset.key = key;
+    entry.node.replaceWith(node);
+    entry.node = node;
+    entry.streaming = false;
+  }
+  function settle() {
+    for (const [key, entry] of displayed) if (entry.streaming) render(key, entry);
+  }
+  // Apply one pushed change in place. Returning false asks the viewer to
+  // stop this binding and recover with a single coalesced snapshot read.
+  function applyLive(change: LiveChange, latestAnswer: MessageEntry | undefined, answered: (entry: MessageEntry) => void) {
+    const follow = stick;
+    if (change.kind === "turn") {
+      // Turn boundaries complete every streamed message: render Markdown.
+      settle();
+      return true;
+    }
+    const { id, role, origin, text } = change;
+    let entry = displayed.get(id);
+    if (change.fresh) {
+      if (entry) return false;
+      // Match the snapshot rule for the latest answer exactly.
+      const answer = role === "assistant" && origin !== "automation";
+      if (answer && latestAnswer) {
+        latestAnswer.answer = false;
+        render(latestAnswer.node.dataset.key!, latestAnswer);
+      }
+      detailContent.querySelector(":scope > .empty-transcript")?.remove();
+      const node = messageArticle(role, origin, text, answer, openReview);
+      node.dataset.key = id;
+      // A pushed answer arrives as its first streamed bytes.
+      const streaming = role === "assistant" && !!node.querySelector(":scope > .message-body");
+      node.classList.toggle("streaming", streaming);
+      entry = { role, origin, text, answer, node, streaming };
+      displayed.set(id, entry);
+      detailContent.append(node);
+      if (answer) answered(entry);
+    } else {
+      if (!entry || entry.role !== role || entry.origin !== origin) return false;
+      if (!text) return true;
+      entry.text += text;
+      const body = entry.node.querySelector(":scope > .message-body");
+      if (role === "assistant" && body) {
+        // Append raw text while streaming. settle() renders the Markdown.
+        entry.streaming = true;
+        entry.node.classList.add("streaming");
+        body.append(text);
+      } else render(id, entry);
+    }
+    if (follow) toBottom();
+    else {
+      if (change.fresh) arrived++;
+      else grew = true;
+      updatePill();
+    }
+    return true;
+  }
+
   function clearPage() {
     dismissReview();
     displayed.clear();
@@ -2632,13 +2841,16 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     detailContent.replaceChildren();
   }
 
-  editor.oninput = () => { if (selected) changeDraft(host, draftKey(selected), editor.value); };
+  editor.oninput = () => {
+    if (selected) changeDraft(host, draftKey(selected), editor.value);
+    fit();
+    updateSend();
+  };
   send.onclick = () => {
-    if (!viewer || (viewer.scopes & 7) !== 7 || footer.hidden || !selected || stale || pending || submitting || !editor.value.trim() || signal.aborted) return;
-    if (new TextEncoder().encode(editor.value).length > 16384) {
-      receipt.textContent = "Your message exceeds 16 KiB.";
-      return;
-    }
+    updateSend();
+    const reason = blocker();
+    if (reason === "empty") return editor.focus();
+    if (reason !== undefined || !viewer || !selected) return pulse();
     pending = { id: crypto.randomUUID(), created: Date.now(), text: editor.value,
       thread: selected, device: host.device, host: host.id };
     void checkDelivery(true);
@@ -2668,21 +2880,22 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     try {
       // The exact summary already includes the title needed by the transcript.
       const sheet = reviewSheet;
-      const [header, page] = await Promise.all([
-        cursor ? undefined : selectedRow(session, thread, sheet ? "summary" : "compact").then(row => {
-          sheet?.reconcile(row);
-          return row;
-        }).catch(error => {
-          // A failed summary cannot confirm the attachment. A replacement
-          // sheet owns its own check, even if it names the same review.
-          if (sheet && sheet === reviewSheet && session === viewer && version === revision) dismissReview();
-          return handleRefusal(error);
-        }),
-        readHistory(session, thread, cursor).catch(handleRefusal),
-      ]);
+      const title = cursor ? undefined : selectedRow(session, thread, sheet ? "summary" : "compact").then(row => {
+        sheet?.reconcile(row);
+        return row;
+      }).catch(error => {
+        // A failed summary cannot confirm the attachment. A replacement
+        // sheet owns its own check, even if it names the same review.
+        if (sheet && sheet === reviewSheet && session === viewer && version === revision) dismissReview();
+        return handleRefusal(error);
+      });
+      // Awaited below, after the page binds. Observe it if the page fails.
+      title?.catch(() => {});
+      // Render and bind the page as soon as it arrives. Its feed batches can
+      // follow the reply before a slower title read finishes.
+      const page = await readHistory(session, thread, cursor).catch(handleRefusal);
       if (signal.aborted || revision !== version) return;
       const rows = transcriptItems(page.get(1));
-      if (header) detailTitle.textContent = thread.title = String(header.get(4) || "Untitled thread");
       const lastAnswer = cursor ? -1 : rows.findLastIndex(row =>
         row.get(2) === "assistant" && row.get(4) !== "automation");
       const incoming = new Map<string, MessageEntry>();
@@ -2706,7 +2919,24 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       // Measure immediately before committing the response. The operator
       // can move or focus a link while the owner is reading history.
       const top = detailContent.scrollTop, height = detailContent.scrollHeight;
-      const wasBottom = height - top - detailContent.clientHeight < 70;
+      const wasBottom = stick;
+      // Keep the first visible message at the same screen position when a
+      // resync replaces or grows anything above it.
+      const frame = detailContent.getBoundingClientRect().top;
+      let anchorKey: string | undefined, anchorAt = 0;
+      if (!cursor && !wasBottom) {
+        for (const node of detailContent.children) {
+          const key = (node as HTMLElement).dataset.key;
+          if (key === undefined || displayed.get(key)?.node !== node) continue;
+          const box = node.getBoundingClientRect();
+          if (box.bottom > frame) {
+            anchorKey = key;
+            anchorAt = box.top - frame;
+            break;
+          }
+        }
+      }
+      const added = cursor || wasBottom ? 0 : [...incoming.keys()].filter(key => !displayed.has(key)).length;
       const next = page.get(2) as Cursor | undefined;
       if (next) {
         const earlier = () => void load(next);
@@ -2733,59 +2963,37 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         else detailContent.insertBefore(entry.node, anchor);
       }
       if (!displayed.size && !cursor) detailContent.append(element("p", "No messages yet.", "empty-transcript"));
-      footer.hidden = (viewer.scopes & 7) !== 7;
-      if (!cursor) latest.hidden = true;
       if (!cursor && !dirty) {
-        stale = false;
         let latestAnswer = lastAnswer < 0 ? undefined : incoming.get(String(rows[lastAnswer].get(1)));
-        session.followText(page, (id, text, fresh) => {
-          if (signal.aborted || session !== viewer || selected !== thread || stale || denied) return false;
-          const bottom = detailContent.scrollHeight - detailContent.scrollTop - detailContent.clientHeight < 70;
-          let entry = displayed.get(id);
-          if (fresh) {
-            if (entry) return false;
-            if (latestAnswer) {
-              latestAnswer.answer = false;
-              latestAnswer.node.classList.remove("latest-answer");
-              latestAnswer.node.querySelector("small")!.textContent = connectAuthor("assistant", latestAnswer.origin);
-            }
-            detailContent.querySelector(":scope > .empty-transcript")?.remove();
-            const node = messageArticle("assistant", "message", "", true, openReview);
-            node.dataset.key = id;
-            entry = { role: "assistant", origin: "message", text: "", answer: true, node };
-            latestAnswer = entry;
-            displayed.set(id, entry);
-            detailContent.append(node);
-          }
-          if (!entry || entry.role !== "assistant" || entry.origin === "automation") return false;
-          // Append once per batch. The next authoritative snapshot renders
-          // Markdown for the completed message, including any split links.
-          entry.streaming = true;
-          entry.node.querySelector(".message-body")!.append(text);
-          if (bottom) detailContent.scrollTop = detailContent.scrollHeight;
-          return true;
-        });
+        session.followThread(page, change =>
+          !signal.aborted && session === viewer && selected === thread && !denied
+          && applyLive(change, latestAnswer, next => { latestAnswer = next; }));
       }
-      send.disabled = stale || !!pending;
       if (cursor) detailContent.scrollTop = top + detailContent.scrollHeight - height;
-      else if (wasBottom) detailContent.scrollTop = detailContent.scrollHeight;
-      else detailContent.scrollTop = top;
-      if (!footer.hidden && pending && same(pending.thread)) void checkDelivery();
-      else if (!footer.hidden && !pending && !stale && pendingInitialPrompt) {
+      else if (wasBottom) toBottom();
+      else {
+        const anchor = anchorKey === undefined ? undefined : displayed.get(anchorKey)?.node;
+        detailContent.scrollTop = top + (anchor?.isConnected ? anchor.getBoundingClientRect().top - frame - anchorAt : 0);
+        arrived += added;
+        updatePill();
+      }
+      updateSend();
+      if (replyable() && pending && same(pending.thread)) void checkDelivery();
+      else if (replyable() && !pending && !dirty && pendingInitialPrompt) {
         const text = pendingInitialPrompt;
         pendingInitialPrompt = undefined;
         pending = { id: crypto.randomUUID(), created: Date.now(), text, thread, device: host.device, host: host.id };
         void checkDelivery(true);
       }
       if (!cursor) void refreshDetailTodos(session);
-      if (stale) detailStatus.textContent = "New activity · Refresh for latest";
-      else if (footer.hidden) detailStatus.textContent = "Read only · " + displayName(host);
+      if (!replyable()) detailStatus.textContent = "Read only · " + displayName(host);
       else online();
+      const header = await title;
+      if (signal.aborted || revision !== version) return;
+      if (header) detailTitle.textContent = thread.title = String(header.get(4) || "Untitled thread");
     } catch {
-      if (!signal.aborted && version === revision) {
-        stale = send.disabled = true;
-        detailStatus.textContent = "Couldn’t load these messages · Try again";
-      }
+      // A failed read never blocks a reply. The status says what failed.
+      if (!signal.aborted && version === revision) detailStatus.textContent = "Couldn’t load these messages · Try again";
     } finally {
       loading = false;
       if (dirty) changed();
@@ -2796,26 +3004,20 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     // A pending summary may predate an attachment change. Stop sharing it
     // immediately, even when transcript refresh is deferred or coalesced.
     opening = undefined;
-    if (viewer && (viewer.scopes & 7) !== 7) {
-      footer.hidden = true;
-      receipt.replaceChildren();
-    }
-    if (selected) {
-      stale = true;
-      send.disabled = true;
-    }
+    // A grant downgrade shows the read-only bar at once, before any reread.
+    if (viewer && !replyable()) clearLine();
+    updateSend();
     if (loading) { dirty = true; return; }
     // Coalesce from the first event. A busy owner may never be quiet for 400 ms.
+    // The resync keeps the reader's position, so it runs even when scrolled up.
     if (update !== undefined) return;
     update = setTimeout(() => {
       update = undefined;
-      if (detailContent.scrollHeight - detailContent.scrollTop - detailContent.clientHeight > 100) {
-        reviewSheet?.check();
-        latest.hidden = false;
-      } else void load();
+      void load();
     }, 400);
   }
-  latest.onclick = () => { detailContent.scrollTop = detailContent.scrollHeight; void load(); };
+  // The pill only scrolls. It never gates or triggers a read.
+  latest.onclick = toBottom;
   refresh.onclick = () => void load();
   function denyRead(threadOnly = false) {
     if (denied || signal.aborted) return;
@@ -2827,9 +3029,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     clearTimeout(retry);
     revision++;
     dirty = false;
-    stale = send.disabled = true;
-    footer.hidden = refresh.hidden = latest.hidden = watchButton.hidden = true;
-    receipt.replaceChildren();
+    refresh.hidden = latest.hidden = watchButton.hidden = true;
+    clearLine();
+    updateSend();
     clearPage();
     detailTitle.textContent = displayName(host);
     detailStatus.textContent = threadOnly ? "No access to this thread" : displayName(host) + " removed access";
@@ -2845,9 +3047,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     clearUpdate();
     revision++;
     viewer = undefined;
-    footer.hidden = refresh.hidden = latest.hidden = true;
-    send.disabled = true;
-    receipt.replaceChildren();
+    refresh.hidden = latest.hidden = true;
+    // Keep the composer and its draft. The line says the reply waits.
+    clearLine();
+    updateSend();
     if (!pairing) clearPage();
     // Only transport loss can switch paths. A refusal ends the read, and
     // reconnecting recovers an outstanding receipt without submitting again.
@@ -2972,14 +3175,17 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         if (same(pending.thread)) showPending();
         else {
           const target = pending.thread;
-          receipt.replaceChildren(button("Resolve reply in " + target.title, () => connect(host, target)));
+          line("warn", "alert", "Reply not confirmed in " + target.title, button("Resolve reply in " + target.title, () => connect(host, target)));
         }
       }
-      stale = send.disabled = true;
       attempts = 0;
       refresh.hidden = false;
       online();
       editor.value = drafts.get(draftKey(selected)) ?? "";
+      // The composer does not wait for the transcript read.
+      connected = stick = true;
+      updateSend();
+      fit();
       void load();
     } catch {
       socket.close();
@@ -3008,13 +3214,14 @@ document.addEventListener("visibilitychange", () => {
     detailLifetime.abort();
     lifetime.abort();
     activeDashboard = undefined;
-    send.disabled = true;
+    send.setAttribute("aria-disabled", "true");
     content.replaceChildren();
     detailContent.replaceChildren();
     detailPane.hidden = true;
     document.body.classList.remove("has-detail");
     setBaseInert(false);
     receipt.replaceChildren();
+    receipt.className = "";
     footer.hidden = true;
   } else if (!document.hidden) {
     if (!lifetime.signal.aborted && dashboardSupervisor?.resume() === false) lifetime.abort();

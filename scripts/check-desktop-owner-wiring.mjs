@@ -3,6 +3,12 @@ import { readFileSync, readdirSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import ts from "typescript";
+import boundaries from "../.dependency-cruiser.cjs";
+
+// Dependency-cruiser sees emitted edges. Apply the very same path rules to
+// erased type edges, re-exports and literal dynamic imports as well.
+const federationRules = boundaries.forbidden.filter(rule => rule.name.startsWith("desktop-federation-"))
+  .map(rule => ({ name: rule.name, from: new RegExp(rule.from.path), to: new RegExp(rule.to.path) }));
 
 export const RULE = "desktop-shell-does-not-wire-owners";
 const bindingSuffix = /(?:Handlers?|Resolvers?|Publishers?|Canonicalizers?|Readers?|Writers?|Cleaners?|Services?|Actions|Projectors?|Advisory)$/;
@@ -127,13 +133,14 @@ let resolutionOptions;
 const resolvedImports = new Map();
 
 /** Type-only imports must obey the same boundary as emitted JavaScript imports. */
-export function findOwnerImports(source, filename) {
-  const main = resolve(import.meta.dirname, "../apps/desktop/src/main");
-  const shell = resolve(main, "shell");
-  const relativeName = relative(main, filename).replaceAll("\\", "/");
-  if (relativeName.startsWith("../") || isAbsolute(relativeName) || relativeName.startsWith("shell/")
+export function findOwnerImports(source, filename, src = resolve(import.meta.dirname, "../apps/desktop/src")) {
+  const shell = resolve(src, "main/shell");
+  const relativeName = relative(src, filename).replaceAll("\\", "/");
+  if (relativeName.startsWith("../") || isAbsolute(relativeName)
     || relativeName.includes("/__tests__/") || relativeName.startsWith("__tests__/")
     || /\.test\.[cm]?tsx?$/.test(relativeName)) return [];
+  const owner = relativeName.startsWith("main/") && !relativeName.startsWith("main/shell/");
+  const from = "apps/desktop/src/" + relativeName;
   const file = ts.createSourceFile(filename, source, ts.ScriptTarget.Latest, true);
   const findings = [];
   function inspect(node) {
@@ -146,11 +153,12 @@ export function findOwnerImports(source, filename) {
     if (argument && ts.isStringLiteralLike(argument)) {
       const specifier = argument.text;
       let rule;
-      if (specifier === "electron" || specifier.startsWith("electron/")) rule = "desktop-electron-is-shell-only";
-      else if (relativeName !== "index.ts") {
+      if (specifier === "electron" || specifier.startsWith("electron/")) {
+        if (owner) rule = "desktop-electron-is-shell-only";
+      } else {
         const key = `${dirname(filename)}\0${specifier}`;
         if (!resolvedImports.has(key)) {
-          resolutionOptions ??= ts.getParsedCommandLineOfConfigFile(resolve(main, "../../tsconfig.json"), {}, {
+          resolutionOptions ??= ts.getParsedCommandLineOfConfigFile(resolve(import.meta.dirname, "../apps/desktop/tsconfig.json"), {}, {
             ...ts.sys, onUnRecoverableConfigFileDiagnostic: () => {},
           })?.options ?? {};
           const target = ts.resolveModuleName(specifier, filename, resolutionOptions, ts.sys).resolvedModule?.resolvedFileName;
@@ -158,7 +166,12 @@ export function findOwnerImports(source, filename) {
         }
         const target = resolvedImports.get(key);
         const path = target ? relative(shell, target).replaceAll("\\", "/") : "../";
-        if (path === "" || (!path.startsWith("../") && !isAbsolute(path))) rule = "desktop-owner-does-not-import-shell";
+        if (owner && relativeName !== "main/index.ts" && (path === "" || (!path.startsWith("../") && !isAbsolute(path)))) {
+          rule = "desktop-owner-does-not-import-shell";
+        } else if (target) {
+          const to = "apps/desktop/src/" + relative(src, target).replaceAll("\\", "/");
+          rule = federationRules.find(edge => edge.from.test(from) && edge.to.test(to))?.name;
+        }
       }
       if (rule) {
         const { line, character } = file.getLineAndCharacterOfPosition(argument.getStart(file));
@@ -175,17 +188,17 @@ function filesUnder(directory) {
   return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
     const path = resolve(directory, entry.name);
     if (entry.isDirectory()) return entry.name === "__tests__" ? [] : filesUnder(path);
-    return /\.tsx?$/.test(entry.name) && !/\.test\.tsx?$/.test(entry.name) ? [path] : [];
+    return /\.[cm]?tsx?$/.test(entry.name) && !/\.test\.[cm]?tsx?$/.test(entry.name) ? [path] : [];
   });
 }
 
 export function checkOwnerWiring(repoRoot) {
-  const shell = resolve(repoRoot, "apps/desktop/src/main/shell");
-  const files = [...filesUnder(shell), resolve(repoRoot, "apps/desktop/src/main/index.ts")];
+  const src = resolve(repoRoot, "apps/desktop/src");
+  const files = [...filesUnder(resolve(src, "main/shell")), resolve(src, "main/index.ts")];
   const calls = files.flatMap((path) => findOwnerWiring(readFileSync(path, "utf8"), path)
     .map((finding) => ({ ...finding, path: relative(repoRoot, path) })));
-  const imports = filesUnder(resolve(repoRoot, "apps/desktop/src/main")).flatMap((path) =>
-    findOwnerImports(readFileSync(path, "utf8"), path).map((finding) => ({ ...finding, path: relative(repoRoot, path) })));
+  const imports = filesUnder(src).flatMap((path) =>
+    findOwnerImports(readFileSync(path, "utf8"), path, src).map((finding) => ({ ...finding, path: relative(repoRoot, path) })));
   return [...calls, ...imports];
 }
 

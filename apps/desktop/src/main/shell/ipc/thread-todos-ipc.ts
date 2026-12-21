@@ -1,5 +1,5 @@
 import { getThreadTodoService } from "../../thread-todos/thread-todo-runtime";
-import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
+import { getNotificationsOwner } from "../../federation/owner-access";
 import { FederatedThreadTodoService, type ThreadTodoOperation } from "../../federation/federation-thread-todos";
 import { localThreadTodoOperations } from "../../thread-todos/thread-todo-operations";
 import { ThreadTodoViewHub } from "../../thread-todos/thread-todo-views";
@@ -89,7 +89,7 @@ function hasThreadTodoViewers(target: FederationRemoteTarget | undefined): boole
 
 export function registerThreadTodoIpcHandlers(events: OwnerQueueEvents): void {
   disposeThreadTodoIpcHandlers();
-  const runtime = getDesktopFederationRuntime();
+  const runtime = getNotificationsOwner();
   let disposed = false;
   const mountedThreads = async () => {
     const pins = await getDesktopOverlayStore().listRemoteThreadPins();
@@ -134,6 +134,8 @@ export function registerThreadTodoIpcHandlers(events: OwnerQueueEvents): void {
     onUnavailable,
   });
   const unsubscribeRemoteTodos = runtime.onRemoteBackendEvent((event) => {
+    // A transcript switch alone requires neither a new feed snapshot nor a list per pin.
+    if (event.notification.method === "federation/eventStream/changed" && event.notification.params.fullNavigationContinuous) return;
     hub.handleRemoteEvent(event);
     if (event.notification.method === "thread/todos/changed" || event.notification.method === "thread/todoDetails/changed") {
       broadcastThreadTodosChanged({ ...(event.notification.params as ThreadTodosChangedEvent), federationTarget: event.federationTarget?.scope === "remote"

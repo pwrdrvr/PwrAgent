@@ -76,6 +76,32 @@ it("only reads owner-named directory pages while hidden descendant counts follow
   }), { numRuns: 25 });
 });
 
+it("uses unscoped owner events for hidden descendants and retains discovery without a proof", async () => {
+  const target = { scope: "remote", instanceId: "a" } as const;
+  const read = vi.fn(async (sent: NavigationQueryRequest) => {
+    const result = page(sent, 0);
+    const group = sent.query.kind === "directory" && sent.query.directoryKey;
+    if (group !== "project-2") {
+      const members = [result.entries[0]!.row.id];
+      if (group === "project-0") members.push("hidden-descendant");
+      result.metadataDependencies = { version: 1, threadKeys: members.map(id => JSON.stringify([null, "codex", id])).sort(), prKeys: [] };
+    }
+    return result;
+  });
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: read });
+  try {
+    queries.setDemand(new Map([0, 1, 2].map(i => [String(i), { ...request(i), federationTarget: target }])));
+    await advance();
+    for (const method of ["thread/backgroundTasks/updated", "thread/started"]) {
+      read.mockClear();
+      queries.invalidate(undefined, [target], { ...event([], method, "a"), navigationDirectoryScope: undefined });
+      await queries.refresh(undefined, [target], true);
+      expect(read.mock.calls.map(([sent]) => sent.query.kind === "directory" && sent.query.directoryKey).sort())
+        .toEqual(method === "thread/started" ? ["project-0", "project-1", "project-2"] : ["project-0", "project-2"]);
+    }
+  } finally { queries.dispose(); }
+});
+
 it("keeps unknown peers, membership transitions and viewer placements conservative", async () => {
   const read = vi.fn(async (sent: NavigationQueryRequest) => page(sent, 0));
   const queries = new NavigationWindowQueries({ getNavigationQueryPage: read });

@@ -3,7 +3,7 @@ import type { OperatorRequestsChangedEvent } from "@pwragent/shared/contracts/op
 import type { ThreadTodoFeedDelta, ThreadTodosChangedEvent } from "@pwragent/shared/contracts/thread-todos";
 import { getDesktopBackendRegistry } from "./app-server/backend-registry";
 import { readLocalNavigationDirectoryIndex } from "./app-server/navigation-directory-index";
-import type { DesktopFederationRuntime } from "./federation/federation-runtime";
+import type { QueueOwner } from "./federation/owner-access";
 import {
   createDesktopOperatorRequestService,
   installOperatorRequestService,
@@ -34,7 +34,7 @@ async function listLocalProjects(key?: string): Promise<ThreadTodoProjectCandida
   }));
 }
 
-function isLocalTodoInstance(runtime: DesktopFederationRuntime, instanceId: string): boolean {
+function isLocalTodoInstance(runtime: QueueOwner, instanceId: string): boolean {
   try {
     return instanceId === runtime.localFederationInstanceId();
   } catch {
@@ -47,7 +47,7 @@ type TodoRuntimeOptions = Pick<Parameters<typeof installThreadTodoRuntime>[0],
   "registry" | "readDefaultMergeMethod" | "federation" | "federationWithOrigin" | "readReviewStackHold" | "registerContinueAfter">;
 
 /** Federation and the desktop windows serve the same owner-local queues. */
-export function startOwnerQueues(runtime: DesktopFederationRuntime, options: TodoRuntimeOptions) {
+export function startOwnerQueues(runtime: QueueOwner, options: TodoRuntimeOptions) {
   const events: OwnerQueueEvents = new EventEmitter();
   installThreadTodoRuntime({
     ...options,

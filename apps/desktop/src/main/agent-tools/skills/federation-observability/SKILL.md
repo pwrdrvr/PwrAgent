@@ -172,6 +172,30 @@ session lifecycle / reset / refusal events to `/v1/logs`:
 - `pwragent.federation.refusals` (by `surface`, `reason`)
 - `pwragent.federation.connections.active` (gauge by `protocol`: `pwf3` or `legacy`)
 
+For attribution, select one process instance and match `peers[].otlpPeer` in
+`get_federation_telemetry` to the chart labels. The first 64 machines receive
+opaque aliases for that process lifetime. Additional peers share `other`.
+
+- `pwragent.federation.peer.wire.bytes` and `pwragent.federation.peer.frames`
+  break down the existing totals by physical `peer`, `protocol` and `direction`.
+  Adding them to the original totals would double count traffic.
+- `pwragent.federation.requests` and sampled `federation.request` spans cover
+  inbound routed envelopes. Compare `peer` (the link), `origin` (the verified
+  viewer), `owner` (destination), `method`, `mode` and `route`. A relay records
+  forwarding, while the owner records handling. Refused requests have unknown
+  origin and owner. Native frames outside this router have link counters only.
+  For navigation bursts, group sampled request spans by `navigation.query`
+  and `navigation.trigger` (event or read reason). Owner responses also show
+  `navigation.reply` (full, delta or unchanged) and `navigation.metadata`
+  (inline, reused or none). These labels do not split the request counters.
+- On the viewer, group `pwragent.operator.queue.operations` and
+  `pwragent.operator.queue.scopes` by `owner`, `operation` and `mode`.
+  Each shared `refresh` counts once per affected owner. Scopes count distinct
+  mounted backend/thread pairs. Window-wide reads have zero explicit scopes.
+  Compare `list` and `listPending` RPCs with their attempted scope totals.
+  `complete` confirms a batch, `fallback` indicates a plain reply to a batch,
+  and `split` indicates a request to divide the batch into smaller reads.
+
 PromQL top talkers (bytes/sec over 1 minute):
 
 ```promql

@@ -20,7 +20,7 @@ import { localOperatorQuestionOperations } from "../../operator-requests/operato
 import type { OwnerQueueEvents } from "../../owner-queue-services";
 import { FederatedOperatorRequestService } from "../../federation/federation-operator-requests";
 import { getDesktopOverlayStore } from "../../storage/desktop-overlay-store";
-import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
+import { getNotificationsOwner } from "../../federation/owner-access";
 import { federationTargetForChannelSubscriber, subscribersForChannel } from "../window-channels";
 
 const operatorRequestLog = getMainLogger("pwragent:operator-requests");
@@ -61,7 +61,7 @@ export function registerOperatorRequestIpcHandlers({ operatorRequests, events }:
   unsubscribeLocal?.();
   events.on("operatorRequestsChanged", broadcastOperatorRequestsChanged);
   unsubscribeLocal = () => { events.off("operatorRequestsChanged", broadcastOperatorRequestsChanged); };
-  const runtime = getDesktopFederationRuntime();
+  const runtime = getNotificationsOwner();
   const queue = new FederatedOperatorRequestService({
     localList: () => operatorRequests.list(),
     localMarkSeen: (keys) => operatorRequests.markSeen(keys),
@@ -74,11 +74,14 @@ export function registerOperatorRequestIpcHandlers({ operatorRequests, events }:
   });
   unsubscribeRemote?.();
   unsubscribeRemote = runtime.onRemoteBackendEvent((event) => {
+    // The transcript changed, but every owner queue marker was covered.
+    if (event.notification.method === "federation/eventStream/changed" && event.notification.params.fullNavigationContinuous) return;
     if (event.notification.method !== "thread/operatorQuestions/changed"
       && event.notification.method !== "thread/operatorRequests/changed"
       && event.notification.method !== "thread/operatorRequestDetails/changed"
       && event.notification.method !== "federation/eventStream/changed") return;
     broadcastOperatorRequestsChanged({ reason: "questions",
+      ...(!event.federationTarget && { mountsChanged: true }),
       ...(event.notification.method !== "federation/eventStream/changed" ? event.notification.params : {}),
       federationTarget: event.federationTarget?.scope === "remote" ? event.federationTarget : undefined,
     });

@@ -6,7 +6,7 @@ import { type ThreadMaintenanceRun } from "@pwragent/shared/thread-maintenance";
 import { getDesktopBackendRegistry } from "./app-server/backend-registry";
 import { checkoutHibernationReviewDeps, lockedWorktreesKeptBy, ThreadMaintenanceService } from "./app-server/thread-maintenance-service";
 import { MAX_WORKTREE_SNAPSHOT_BYTES } from "./app-server/worktree-archive-service";
-import { getDesktopFederationRuntime } from "./federation/federation-runtime";
+import { getMaintenanceOwner } from "./federation/owner-access";
 import { getMainLogger } from "./log";
 import { measureMaintenanceAllocation } from "./app-server/maintenance-disk-usage";
 import { scanCargoBuildOutputs, removeCargoBuildOutput } from "./app-server/maintenance-cargo-output";
@@ -23,7 +23,7 @@ export function getThreadMaintenanceService(): ThreadMaintenanceService {
     getPolicy: () => getDesktopBackendRegistry().getThreadArchivePolicy(),
     snapshotLimitBytes: MAX_WORKTREE_SNAPSHOT_BYTES,
     listCandidates: async (onProgress) => await getDesktopBackendRegistry().listAutoArchiveCandidates(onProgress),
-    listPeerSubthreads: async () => await getDesktopFederationRuntime().peerSubthreadsOfLocalThreads(),
+    listPeerSubthreads: async () => await getMaintenanceOwner().peerSubthreadsOfLocalThreads(),
     resolveProject: async (candidate) => await getDesktopBackendRegistry().resolveAutoArchiveProject(candidate),
     refreshCandidate: async (candidate, options) => await getDesktopBackendRegistry().refreshArchiveCandidate(candidate, options),
     isBusy: (candidate) => getDesktopBackendRegistry().isArchiveCandidateBusy(candidate),
@@ -41,7 +41,7 @@ export function getThreadMaintenanceService(): ThreadMaintenanceService {
       const { thread } = family[0]!;
       const registry = getDesktopBackendRegistry();
       // The same path as the Archive button: peers ungroup the children first.
-      await getDesktopFederationRuntime().ungroupRemoteChildrenOfArchivedThread({
+      await getMaintenanceOwner().ungroupRemoteChildrenOfArchivedThread({
         backend: thread.source, parentThreadId: thread.id,
       });
       if (options.snapshotLimitBytes) {

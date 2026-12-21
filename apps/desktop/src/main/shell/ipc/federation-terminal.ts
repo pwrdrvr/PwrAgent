@@ -26,7 +26,7 @@ import {
 } from "../../federation/federation-pty-service";
 import { terminalsForThread } from "../../terminal/integrated-terminal-service";
 import { PtyResizeCoalescer } from "../../terminal/pty-resize";
-import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
+import { getTerminalOwner } from "../../federation/owner-access";
 import { getMainLogger } from "../../log";
 import { federationWindowTargetForWebContents } from "../window";
 
@@ -144,7 +144,7 @@ export class FederationTerminalBridge {
       if (request.resume && (existing.status === "restored" || existing.status === "exited")) {
         return await this.resumeRemote(existing, request);
       }
-      const client = getDesktopFederationRuntime().remotePty(existing.target);
+      const client = getTerminalOwner().remotePty(existing.target);
       if (client.snapshot) {
         try {
           const response = await client.snapshot({ sessionId: existing.ownerSessionId });
@@ -184,7 +184,7 @@ export class FederationTerminalBridge {
         // The viewer sends only the thread identity and dimensions. Shell and
         // cwd are resolved by the owning instance from ITS thread state.
         this.ensureStreamSubscription();
-        const client = getDesktopFederationRuntime().remotePty(target);
+        const client = getTerminalOwner().remotePty(target);
         // Discover owner-held sessions when first opening a thread after viewer
         // restart. New explicitly skips discovery and creates another shell.
         const discovered = !request.newSession && !request.attachOnly && client.list
@@ -216,7 +216,7 @@ export class FederationTerminalBridge {
           // flight. Registering + broadcasting the session anyway would make
           // the renderer re-adopt a shell the user already closed — the exact
           // regression the local service's pendingClose hardening fixed.
-          void getDesktopFederationRuntime()
+          void getTerminalOwner()
             .remotePty(target)
             .close({ sessionId: opened.sessionId })
             .catch(() => {
@@ -230,7 +230,7 @@ export class FederationTerminalBridge {
         // that same grid straight back — spent a round trip restating it.
         const resizes: PtyResizeCoalescer = new PtyResizeCoalescer({
           apply: (cols, rows) => {
-            void getDesktopFederationRuntime()
+            void getTerminalOwner()
               .remotePty(target)
               .resize({ sessionId: opened.sessionId, cols, rows })
               .catch((error) => {
@@ -298,7 +298,7 @@ export class FederationTerminalBridge {
   write(request: IntegratedTerminalWriteRequest, webContents: WebContents): void {
     const session = this.ownedSession(webContents, request.sessionId);
     if (!session || (session.status && session.status !== "running")) return;
-    void getDesktopFederationRuntime()
+    void getTerminalOwner()
       .remotePty(session.target)
       .input({
         sessionId: session.ownerSessionId,
@@ -363,7 +363,7 @@ export class FederationTerminalBridge {
     }
     this.broadcastSessions(webContents);
     for (const session of sessions) {
-      void getDesktopFederationRuntime()
+      void getTerminalOwner()
         .remotePty(session.target)
         .close({ sessionId: session.ownerSessionId })
         .catch((error) => {
@@ -379,7 +379,7 @@ export class FederationTerminalBridge {
     const session = this.ownedSession(webContents, sessionId);
     if (!session) return;
     session.name = name.trim().replace(/[\x00-\x1f\x7f]/g, "").slice(0, 80);
-    void getDesktopFederationRuntime().remotePty(session.target)
+    void getTerminalOwner().remotePty(session.target)
       .rename?.({ sessionId: session.ownerSessionId, name: session.name }).catch((error) => this.sendError(session, error));
     this.broadcastSessions(webContents);
   }
@@ -506,14 +506,14 @@ export class FederationTerminalBridge {
       if (!isFederationInstanceId(requested.instanceId)) {
         throw new Error("Invalid remote terminal federation target.");
       }
-      const peer = getDesktopFederationRuntime()
+      const peer = getTerminalOwner()
         .connectedPeerTargets()
         .find(
           (candidate) => candidate.target.instanceId === requested.instanceId,
         );
       if (!peer) {
         throw new Error(
-          `${getDesktopFederationRuntime().peerErrorLabel(requested.instanceId)} is not connected.`,
+          `${getTerminalOwner().peerErrorLabel(requested.instanceId)} is not connected.`,
         );
       }
       if (!peer.capabilities.includes("remote_pty")) {
@@ -550,7 +550,7 @@ export class FederationTerminalBridge {
   }
 
   private ensureStreamSubscription(): void {
-    this.unsubscribeStreamEvents ??= getDesktopFederationRuntime()
+    this.unsubscribeStreamEvents ??= getTerminalOwner()
       .onRemotePtyEvent((event) => this.handleStreamEvent(event));
   }
 
@@ -597,7 +597,7 @@ export class FederationTerminalBridge {
       if (acknowledge && session.consumedBytes >= FEDERATION_PTY_ACK_INTERVAL_BYTES) {
         const bytes = session.consumedBytes;
         session.consumedBytes = 0;
-        void getDesktopFederationRuntime()
+        void getTerminalOwner()
           .remotePty(session.target)
           .ack({ sessionId: session.ownerSessionId, bytes })
           .catch((error) => {
@@ -648,7 +648,7 @@ export class FederationTerminalBridge {
         if (session.webContents !== webContents) continue;
         this.dropSession(session);
         // Closing the remote window ends the PTY (owner applies its grace).
-        void getDesktopFederationRuntime()
+        void getTerminalOwner()
           .remotePty(session.target)
           .close({ sessionId: session.ownerSessionId, retainHistory: true })
           .catch(() => {
@@ -736,7 +736,7 @@ export class FederationTerminalBridge {
   ): Promise<IntegratedTerminalCreateResponse> {
     const identity = parseThreadIdentityKey(session.threadKey);
     if (!identity?.threadId) throw new Error("Remote terminal thread key is malformed.");
-    const client = getDesktopFederationRuntime().remotePty(session.target);
+    const client = getTerminalOwner().remotePty(session.target);
     this.ensureStreamSubscription();
     const savedOwnerSessionId = session.ownerSessionId;
     session.resumeQueue = [];
@@ -854,7 +854,7 @@ export class FederationTerminalBridge {
     if (instanceIds.size === 0) {
       return identities;
     }
-    const runtime = getDesktopFederationRuntime();
+    const runtime = getTerminalOwner();
     let labelByInstanceId = new Map<string, string>();
     try {
       labelByInstanceId = new Map(

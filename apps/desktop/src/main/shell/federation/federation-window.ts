@@ -1,5 +1,5 @@
 import type { FederationCapability, FederationRemoteTarget } from "@pwragent/shared/contracts/federation";
-import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
+import { getPeerWindowOwner } from "../../federation/owner-access";
 import { createMainWindow } from "../window";
 import { mainWindowTitle, updateLockedMainWindowTitle } from "../main-window-title";
 import type { WindowShowThreadRequest } from "../../../shared/window-show-thread";
@@ -134,7 +134,7 @@ export function createFederationWindow(options: {
   }
 
   const instanceId = peer.target.instanceId;
-  const runtime = getDesktopFederationRuntime();
+  const runtime = getPeerWindowOwner();
   const existing = federationWindows.get(instanceId);
   if (existing && !existing.window.isDestroyed()) {
     runtime.setRemoteWindowEventSubscription(

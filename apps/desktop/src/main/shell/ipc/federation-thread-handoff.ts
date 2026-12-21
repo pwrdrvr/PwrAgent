@@ -18,7 +18,7 @@ import {
   FEDERATION_STOP_HANDOFF_THREAD_WAIT_CHANNEL,
   THREAD_HANDOFF_CANCELLED_MESSAGE,
 } from "../../../shared/ipc";
-import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
+import { getHandoffOwner } from "../../federation/owner-access";
 import {
   THREAD_HANDOFF_RETRY_NOW_EVENT,
   THREAD_HANDOFF_STOP_NOW_EVENT,
@@ -229,7 +229,7 @@ export function registerThreadHandoffIpc(): void {
   disposeThreadHandoffIpc();
   const active = createThreadHandoffController({
     send: async (request, sendOptions) =>
-      await getDesktopFederationRuntime().handoffInstanceThread(request, undefined, sendOptions),
+      await getHandoffOwner().handoffInstanceThread(request, undefined, sendOptions),
   });
   controller = active;
   ipcMain.handle(

@@ -13,17 +13,17 @@ import {
   type ResolvedFederatedThreadTarget,
 } from "./federated-thread-target-service";
 import {
-  getDesktopFederationRuntime,
-  type DesktopFederationRuntime,
-} from "./federation-runtime";
+  getThreadToolsOwner,
+  type ThreadToolsOwner,
+} from "./owner-access";
 
 export function createFederatedThreadInspectionHandler(
   options: {
-    runtime?: () => DesktopFederationRuntime;
+    runtime?: () => ThreadToolsOwner;
     targetStore?: RemoteThreadTargetStore;
   } = {},
 ): PwrAgentFederatedThreadInspectionHandler {
-  const runtime = options.runtime ?? getDesktopFederationRuntime;
+  const runtime = options.runtime ?? getThreadToolsOwner;
   return async (request) => {
     const activeRuntime = runtime();
     let match: ResolvedFederatedThreadTarget | undefined;

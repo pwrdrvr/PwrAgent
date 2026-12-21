@@ -7,11 +7,7 @@ import {
   type RuntimeLeaseManagerOptions,
 } from "./runtime-lease-manager";
 
-/**
- * The slice of DesktopFederationRuntime the coordinator drives. Structural
- * (rather than importing the runtime class) so this module and
- * federation-runtime.ts stay acyclic for dependency-cruiser.
- */
+/** The lease controls lifecycle only. The owner supplies both operations. */
 export type FederationLeaseRuntime = {
   stop(): Promise<void>;
   restart(): Promise<void>;

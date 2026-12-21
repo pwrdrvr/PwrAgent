@@ -1,4 +1,4 @@
-import { setFederationMessagingPlatformStatusReader } from "./federation/federation-runtime";
+import { setFederationMessagingPlatformStatusReader } from "./federation/owner-access";
 import { setInboundPreviewSink } from "./messaging/inbound-preview-bus";
 import type { DesktopMessagingRuntime } from "./messaging/messaging-runtime";
 import { getOwnerHostServices } from "./owner-host";

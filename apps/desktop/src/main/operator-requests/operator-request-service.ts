@@ -6,7 +6,7 @@ import type {
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
   ListOperatorRequestsResponse,
-  ListOperatorRequestsRequest,
+  FederationOperatorQueueRead,
   OperatorRequestsChangedEvent,
   OperatorServerRequest,
   OperatorQuestionThreadRequest,
@@ -110,15 +110,14 @@ export class OperatorRequestService {
     return keys;
   }
 
-  list(filter: ListOperatorRequestsRequest = {}): ListOperatorRequestsResponse {
-    const matches = (backend: AppServerBackendKind, threadId: string) =>
-      (!filter.backend || backend === filter.backend) && (!filter.threadId || threadId === filter.threadId);
-    const serverRequests = this.listServerRequests().filter((entry) => matches(entry.backend, entry.notification.params.threadId));
-    const questions = this.store.listOpenQuestions({ backend: filter.backend || undefined, threadId: filter.threadId || undefined })
+  list(filter: FederationOperatorQueueRead = {}): ListOperatorRequestsResponse {
+    const serverRequests = this.listPending(filter);
+    const scopes = queueScopes(filter);
+    const questions = scopes.flatMap(scope => this.store.listOpenQuestions(scope))
       .map((entry) => ({ ...entry, threadTitle: this.registry.getThreadInfo(entry)?.title }));
     const seenKeys = filter.backend || filter.threadId
       ? this.store.listSeenKeys([
-        ...this.store.listTodoItemKeys(filter),
+        ...scopes.flatMap(scope => this.store.listTodoItemKeys(scope)),
         ...questions.map((entry) => operatorQuestionItemKey(entry.backend, entry.threadId, entry.messageId)),
         ...serverRequests.map((entry) => operatorServerRequestItemKey(entry.backend, entry.notification.params.threadId, entry.notification.params.requestId)),
       ])
@@ -242,8 +241,12 @@ export class OperatorRequestService {
     this.broadcast({ reason: "requests" });
   }
 
-  private listServerRequests(): OperatorServerRequest[] {
+  listPending(filter: FederationOperatorQueueRead): OperatorServerRequest[] {
+    const keys = filter.additionalThreads && new Set(queueScopes(filter).map(row => JSON.stringify([row.backend, row.threadId])));
     return this.registry.listPendingServerRequests()
+      .filter(({ backend, notification: { params: { threadId } } }) => keys
+        ? keys.has(JSON.stringify([backend, threadId]))
+        : (!filter.backend || backend === filter.backend) && (!filter.threadId || threadId === filter.threadId))
       .map(({ backend, notification }) => {
         const key = operatorServerRequestItemKey(
           backend,
@@ -264,6 +267,13 @@ export class OperatorRequestService {
       })
       .sort((left, right) => right.createdAt - left.createdAt);
   }
+}
+
+function queueScopes({ backend, threadId, additionalThreads }: FederationOperatorQueueRead) {
+  const first = { backend: backend || undefined, threadId: threadId || undefined };
+  if (!additionalThreads) return [first];
+  const scopes = [first, ...additionalThreads];
+  return [...new Map(scopes.map(({ backend, threadId }) => [JSON.stringify([backend, threadId]), { backend, threadId }])).values()];
 }
 
 /** `item/agentMessage/delta`, `item/commandExecution/outputDelta`, and kin. */

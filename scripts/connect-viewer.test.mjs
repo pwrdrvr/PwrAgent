@@ -1,5 +1,6 @@
 import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { pack, unpackPacket } from "../packages/federation/src/pwf3-transport/connect-channel";
+import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { PWF3_MAGIC, WireErrorCode } from "../packages/shared/src/contracts/pwf3";
 import { createThreadDispatch, inventory, openViewer, transcriptItems, tuple } from "../packages/federation/relay/viewer";
@@ -729,4 +730,150 @@ it("applies contiguous native message bytes once and invalidates a bad offset", 
     expect(apply.mock.calls).toEqual([["item", "λ", true], ["item", "😀", false]]);
     expect(peer.changed).toHaveBeenCalledOnce();
   } finally { peer.close(); }
+});
+
+it("pushes turns and items of every role in feed order and retires the binding once on an older turn", async () => {
+  const peer = await connect();
+  try {
+    const changes = [];
+    peer.viewer.followThread(peer.page, change => {
+      changes.push(change.kind === "turn" ? [change.turnId, change.fresh] : [change.id, change.role, change.text, change.fresh]);
+      return true;
+    });
+    const part = (id, role, text, offset) => tuple(id, role, text, "message", offset);
+    const batches = [
+      [tuple("t1", [])],
+      [tuple("t1", [part("u", "user", "Hi", 0), part("a", "assistant", "λ", 0)])],
+      [tuple("t1", [part("a", "assistant", "😀", 2)]), tuple("t1", [])],
+      [tuple("t2", [part("b", "tool", "ran", 0)])],
+      // A turn the binding already passed cannot be appended in place.
+      [tuple("t1", [part("c", "user", "late", 0)])],
+      [tuple("t2", [part("b", "tool", "!", 3)])],
+    ];
+    for (const [seq, events] of batches.entries()) peer.send(message(3, 1, 1, seq, seq + 1, events, undefined, 1));
+    peer.send(frame(1, 3, 1));
+    expect(peer.rx.receive(await peer.take())).toEqual(message(3, 4, 1));
+    expect(peer.rx.receive(await peer.take())[7]).toBe(4);
+    expect(changes).toEqual([
+      ["t1", true], ["u", "user", "Hi", true], ["a", "assistant", "λ", true],
+      ["a", "assistant", "😀", false], ["t1", false], ["t2", true], ["b", "tool", "ran", true],
+    ]);
+    expect(peer.changed).toHaveBeenCalledOnce();
+  } finally { peer.close(); }
+});
+
+it("retires a pushed binding on a byte offset gap and on a refused change", async () => {
+  for (const refuse of [false, true]) {
+    const peer = await connect();
+    try {
+      const apply = vi.fn(change => !(refuse && change.kind === "item" && change.text === "b"));
+      peer.viewer.followThread(peer.page, apply);
+      const part = (text, offset) => tuple("i", "assistant", text, "message", offset);
+      peer.send(message(3, 1, 1, 0, 1, [tuple("t", [part("a", 0)])], undefined, 1));
+      peer.send(message(3, 1, 1, 1, 2, [tuple("t", [part("b", refuse ? 1 : 5)])], undefined, 1));
+      peer.send(message(3, 1, 1, 2, 3, [tuple("t", [part("c", 2)])], undefined, 1));
+      peer.send(frame(1, 3, 1));
+      expect(peer.rx.receive(await peer.take())).toEqual(message(3, 4, 1));
+      expect(peer.rx.receive(await peer.take())[7]).toBe(4);
+      expect(apply.mock.calls.filter(([change]) => change.kind === "item").map(([change]) => change.text))
+        .toEqual(refuse ? ["a", "b"] : ["a"]);
+      expect(peer.changed).toHaveBeenCalledOnce();
+    } finally { peer.close(); }
+  }
+});
+
+// Model: an owner streams turns and items of any role, in UTF-8 segments at
+// their byte offsets, grouped into batches arbitrarily. One generated fault
+// may follow: an older turn, a byte gap, an item re-sent from offset 0, or a
+// change the page refuses. The binding applies exactly the changes before the fault, in
+// feed order, then retires once: one cancel, one invalidation, nothing more.
+const unit = fc.oneof(
+  fc.record({ kind: fc.constant("turn") }),
+  fc.record({ kind: fc.constant("boundary") }),
+  fc.record({ kind: fc.constant("item"), role: fc.constantFrom("user", "assistant", "tool"), text: fc.constantFrom("a", "λ", "😀", " ok") }),
+  fc.record({ kind: fc.constant("more"), text: fc.constantFrom("b", "é", "😀") }),
+);
+const stream = fc.record({
+  units: fc.array(unit, { minLength: 1, maxLength: 16 }),
+  sizes: fc.array(fc.integer({ min: 1, max: 3 }), { minLength: 16, maxLength: 16 }),
+  fault: fc.option(fc.record({ kind: fc.constantFrom("older", "gap", "resend", "refuse"), at: fc.nat(16) }), { nil: undefined }),
+});
+
+async function replayFeed({ units, sizes, fault }) {
+  const bytes = text => new TextEncoder().encode(text).length;
+  // The owner's stream as feed events and the changes each one implies.
+  const events = [], expected = [];
+  let turn, turns = 0, items = 0, lengths = new Map(), last;
+  for (const step of units) {
+    if (step.kind === "turn" || !turn) {
+      turn = "t" + ++turns;
+      lengths = new Map();
+      last = undefined;
+      events.push({ event: tuple(turn, []), change: [turn, true] });
+      if (step.kind === "turn") continue;
+    }
+    if (step.kind === "boundary") {
+      events.push({ event: tuple(turn, []), change: [turn, false] });
+    } else if (step.kind === "item" || !last) {
+      const id = "i" + ++items, role = step.role ?? "assistant", text = step.text;
+      last = { id, role };
+      lengths.set(id, bytes(text));
+      events.push({ event: tuple(turn, [tuple(id, role, text, "message", 0)]), change: [id, role, text, true] });
+    } else {
+      const offset = lengths.get(last.id);
+      lengths.set(last.id, offset + bytes(step.text));
+      events.push({ event: tuple(turn, [tuple(last.id, last.role, step.text, "message", offset)]), change: [last.id, last.role, step.text, false] });
+    }
+  }
+  // An older turn, gap or resend follows the valid stream, keeping it
+  // internally consistent up to the fault. A refusal lands on any change.
+  let refused, faultAt;
+  if (fault) {
+    const id = last?.id ?? "x";
+    const offset = lengths.get(id) ?? 0;
+    const gap = tuple(turn, [tuple(id, "assistant", "gap", "message", offset + 1)]);
+    const faulty = fault.kind === "older" ? (turns > 1 ? tuple("t1", [tuple("late", "user", "late", "message", 0)]) : gap)
+      : fault.kind === "gap" ? gap
+      : fault.kind === "resend" ? tuple(turn, [tuple(id, "assistant", "again", "message", offset ? 0 : 1)])
+      : undefined;
+    if (faulty) {
+      events.push({ event: faulty, change: undefined });
+      faultAt = events.length - 1;
+    } else refused = faultAt = Math.min(fault.at, events.length - 1);
+  }
+  const peer = await connect();
+  try {
+    const applied = [];
+    let index = 0;
+    peer.viewer.followThread(peer.page, change => {
+      applied.push(change.kind === "turn" ? [change.turnId, change.fresh] : [change.id, change.role, change.text, change.fresh]);
+      return index++ !== refused;
+    });
+    let seq = 0;
+    for (let start = 0, batch = 0; start < events.length; batch++) {
+      const size = sizes[batch % sizes.length];
+      const group = events.slice(start, start + size).map(entry => entry.event);
+      peer.send(message(3, 1, 1, seq, seq + 1, group, undefined, 1));
+      seq++;
+      start += size;
+    }
+    peer.send(frame(1, 3, 1));
+    // The pong ends the run. The subscription cancel shares its type byte.
+    const frames = [], cancel = JSON.stringify(message(3, 4, 1));
+    for (;;) {
+      const received = peer.rx.receive(await peer.take());
+      if (received[7] === 4 && JSON.stringify(received) !== cancel) break;
+      frames.push(received);
+    }
+    const valid = events.slice(0, faultAt ?? events.length).map(entry => entry.change);
+    const changes = refused === undefined ? valid : [...valid, events[refused].change];
+    expect(applied).toEqual(changes);
+    const failed = faultAt !== undefined;
+    expect({ cancels: frames.filter(sent => JSON.stringify(sent) === cancel).length, changed: peer.changed.mock.calls.length })
+      .toEqual({ cancels: Number(failed), changed: Number(failed) });
+  } finally { peer.close(); }
+}
+
+it("applies exactly the owner's stream up to the first fault and retires the binding once", async () => {
+  await fc.assert(fc.asyncProperty(stream, replayFeed), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
 });

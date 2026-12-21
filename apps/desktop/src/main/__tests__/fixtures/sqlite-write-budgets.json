@@ -1,4 +1,5 @@
 {
+  "factory-delivery-loop-reconciled-lease-refresh-failed": {"commits": 1, "note": "Persist the reconciled issue batch once when the final ownership check fails.", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
   "persona-dispatch-reconcile-idle": {"commits": 0, "note": "Reconciling with no active dispatches performs zero writes", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "persona-dispatch-duplicate": {"commits": 0, "note": "Idempotent retry of an existing requestId performs zero writes", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "persona-dispatch-first": {"commits": 16, "note": "Admit, run, delegate Reviewer sub-task, and deliver Chief of Staff task", "observedWalBytes": 160680, "rowsChanged": 18, "statements": 18},

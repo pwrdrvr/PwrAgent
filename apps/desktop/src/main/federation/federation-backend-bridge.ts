@@ -1,8 +1,17 @@
-import { Pwf3Engine } from "./pwf3-thread-engine";
+import {
+  QUEUED_TURN_REORDER_UNSUPPORTED_MESSAGE,
+  PROJECT_FORGE_AUTOMATION_UNSUPPORTED_MESSAGE,
+  QUEUED_TURN_PAUSE_UNSUPPORTED_MESSAGE,
+} from "./owner-operations";
+export {
+  QUEUED_TURN_REORDER_UNSUPPORTED_MESSAGE,
+  PROJECT_FORGE_AUTOMATION_UNSUPPORTED_MESSAGE,
+  QUEUED_TURN_PAUSE_UNSUPPORTED_MESSAGE,
+} from "./owner-operations";
 import { assertPortableTurnInput, createOwnerThreadCommands } from "@pwragent/owner-core/owner-capabilities";
-import type { TurnEngine } from "./federation-coordinator";
+import type { EngineResolver, TurnEngine } from "./federation-coordinator";
 import { FederationCoordinator, type FederationProtocolEngine } from "./federation-coordinator";
-import { singleFlightRpcKey, LegacyV2Engine, legacyTurnContext, registerLegacyThreads, type EnvelopeAuthority } from "./legacy-thread-engine";
+import { singleFlightRpcKey, legacyTurnContext, registerLegacyThreads, type EnvelopeAuthority } from "./legacy-thread-engine";
 import type { CommandTag, Dispatch, DomainRead, Lookup, Receipt } from "@pwragent/shared/contracts/pwf3-registry";
 import type { QueryResult } from "../app-server/pwf3-domain-dispatch";
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
@@ -970,14 +979,6 @@ function parseRemoveLockedThreadWorktrees(worktrees: unknown): RemoveLockedThrea
   });
 }
 
-/** What a viewer hears when the owning instance cannot reorder its queue. */
-export const QUEUED_TURN_REORDER_UNSUPPORTED_MESSAGE =
-  "Update PwrAgent on the owning instance to reorder its queued messages.";
-
-/** What a viewer hears when the owning instance has no project Forge Automation. */
-export const PROJECT_FORGE_AUTOMATION_UNSUPPORTED_MESSAGE =
-  "Update PwrAgent on the owning instance to change its project Forge Automation.";
-
 /** The owner's own requests: a viewer's window target is never sent on. */
 export type FederationSetProjectForgeAutomationRequest =
   Omit<SetProjectForgeAutomationRequest, "federationTarget">;
@@ -1004,10 +1005,6 @@ async function withExtendedReviewOwner<T>(
     throw error;
   }
 }
-
-/** What a viewer hears when the owning instance cannot pause its queue. */
-export const QUEUED_TURN_PAUSE_UNSUPPORTED_MESSAGE =
-  "Update PwrAgent on the owning instance to pause its queued messages.";
 
 // The owner method table lives in @pwragent/federation, shared with the
 // Outpost. Re-exported here so existing desktop imports keep working.
@@ -1062,7 +1059,165 @@ export function additionalFederationBackendCapabilities(
   return required;
 }
 
-export type FederationBackendOperations = NavigationBackendOperations & {
+interface DirectBackendOperations {
+  resolveThread(
+    request: ResolveThreadRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<ResolveThreadResponse>;
+  readUsageActivity(request: ReadUsageActivityRequest): Promise<ReadUsageActivityResponse>;
+  analyzeUsageActivity(request: AnalyzeUsageActivityRequest): Promise<AnalyzeUsageActivityResponse>;
+  inspectTokenMiserOutput(request: InspectTokenMiserOutputRequest): Promise<InspectTokenMiserOutputResponse>;
+  analyzeThreadToolHistory(
+    request: AnalyzeThreadToolHistoryRequest,
+  ): Promise<AnalyzeThreadToolHistoryResponse>;
+  readTranscriptImage(
+    request: FederationReadTranscriptImageRequest,
+  ): Promise<FederatedTranscriptImageResponse>;
+  markThreadSeen(request: MarkThreadSeenRequest): Promise<MarkThreadSeenResponse>;
+  setThreadReaction(
+    request: SetThreadReactionRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<SetThreadReactionResponse>;
+  setThreadPin(request: SetThreadPinRequest): Promise<SetThreadPinResponse>;
+  reorderThreadPins(
+    request: ReorderThreadPinsRequest,
+  ): Promise<ReorderThreadPinsResponse>;
+  mountRemoteChild(
+    request: FederationMountRemoteChildRequest,
+  ): Promise<FederationMountRemoteChildResponse>;
+  mutateThreadParentV1(request: MutateThreadParentV1Request): Promise<PwrAgentThreadInspectionResponse>;
+  setThreadParent(
+    request: SetThreadParentRequest,
+  ): Promise<SetThreadParentResponse>;
+  updateSubthreadOrder(
+    request: UpdateSubthreadOrderRequest,
+  ): Promise<UpdateSubthreadOrderResponse>;
+  setSubthreadsCollapsed(
+    request: SetSubthreadsCollapsedRequest,
+  ): Promise<SetSubthreadsCollapsedResponse>;
+  detachThreadPullRequest(
+    request: DetachThreadPullRequestRequest,
+  ): Promise<DetachThreadPullRequestResponse>;
+  setThreadPrAutoDispatch(
+    request: SetThreadPrAutoDispatchRequest,
+  ): Promise<SetThreadPrAutoDispatchResponse>;
+  cancelThreadPrAutoDispatch(
+    request: CancelThreadPrAutoDispatchRequest,
+  ): Promise<CancelThreadPrAutoDispatchResponse>;
+  sendThreadPrAutoDispatchNow(
+    request: SendThreadPrAutoDispatchNowRequest,
+  ): Promise<SendThreadPrAutoDispatchNowResponse>;
+  readQueuedTurn(
+    request: ReadQueuedTurnRequest,
+  ): Promise<ReadQueuedTurnResponse>;
+  cancelQueuedTurn(
+    request: CancelQueuedTurnRequest,
+  ): Promise<CancelQueuedTurnResponse>;
+  releaseQueuedTurn(
+    request: ReleaseQueuedTurnRequest,
+  ): Promise<ReleaseQueuedTurnResponse>;
+  cancelScheduledThreadAction(
+    request: ScheduledThreadActionIdRequest,
+  ): Promise<ScheduledThreadActionMutationResponse>;
+  sendScheduledThreadActionNow(
+    request: ScheduledThreadActionIdRequest,
+  ): Promise<ScheduledThreadActionMutationResponse>;
+  compactThread(request: CompactThreadRequest): Promise<CompactThreadResponse>;
+  rewindThread(request: RewindThreadRequest): Promise<RewindThreadResponse>;
+  previewThreadRewind(request: PreviewThreadRewindRequest): Promise<PreviewThreadRewindResponse>;
+  undoThreadRewind(request: UndoThreadRewindRequest): Promise<UndoThreadRewindResponse>;
+  listMcpConnections(): Promise<ListMcpConnectionsResponse>;
+  readThreadMcpConnections(
+    request: ReadThreadMcpConnectionsRequest,
+  ): Promise<SetThreadMcpConnectionsResponse>;
+  setThreadMcpConnections(
+    request: SetThreadMcpConnectionsRequest,
+  ): Promise<SetThreadMcpConnectionsResponse>;
+  describeThreadMcpConnections(
+    request: DescribeThreadMcpConnectionsRequest,
+  ): Promise<DescribeThreadMcpConnectionsResponse>;
+  readMcpApp(request: ReadMcpAppRequest): Promise<ReadMcpAppResponse>;
+  callMcpAppTool(request: CallMcpAppToolRequest): Promise<unknown>;
+  listThreadMcpServers(
+    request: ListThreadMcpServersRequest,
+  ): Promise<ListThreadMcpServersResponse>;
+  reloadCodexMcpConfig(
+    request: ReloadCodexMcpConfigRequest,
+  ): Promise<ReloadCodexMcpConfigResponse>;
+  resolveActiveTurn(
+    request: ResolveActiveTurnRequest,
+  ): Promise<ResolveActiveTurnResponse>;
+  interruptTurn(request: InterruptTurnRequest): Promise<InterruptTurnResponse>;
+  dismissFailedSubAgents(request: DismissFailedSubAgentsRequest): Promise<DismissFailedSubAgentsResponse>;
+  stopSubAgent(request: StopSubAgentRequest): Promise<StopSubAgentResponse>;
+  setThreadExecutionMode(
+    request: SetThreadExecutionModeRequest,
+  ): Promise<SetThreadExecutionModeResponse>;
+  queueThreadExecutionMode(
+    request: QueueThreadExecutionModeRequest,
+  ): Promise<QueueThreadExecutionModeResponse>;
+  cancelThreadExecutionModeQueue(
+    request: CancelThreadExecutionModeQueueRequest,
+  ): Promise<CancelThreadExecutionModeQueueResponse>;
+  setAcpSessionRuntimeOption(
+    request: SetAcpSessionRuntimeOptionRequest,
+  ): Promise<SetAcpSessionRuntimeOptionResponse>;
+  setThreadModelSettings(
+    request: SetThreadModelSettingsRequest,
+  ): Promise<SetThreadModelSettingsResponse>;
+  checkThreadBranchDrift(
+    request: CheckThreadBranchDriftRequest,
+  ): Promise<CheckThreadBranchDriftResponse>;
+  updateThreadExpectedBranch(
+    request: UpdateThreadExpectedBranchRequest,
+  ): Promise<UpdateThreadExpectedBranchResponse>;
+  retainThreadBranchDrift(
+    request: RetainThreadBranchDriftRequest,
+  ): Promise<RetainThreadBranchDriftResponse>;
+  approveGuardianDeniedAction(
+    request: ApproveGuardianDeniedActionRequest,
+  ): Promise<ApproveGuardianDeniedActionResponse>;
+  runCodexEnvironmentAction(
+    request: RunCodexEnvironmentActionRequest,
+  ): Promise<RunCodexEnvironmentActionResponse>;
+  stopCodexEnvironmentAction(
+    request: StopCodexEnvironmentActionRequest,
+  ): Promise<StopCodexEnvironmentActionResponse>;
+  refreshDirectoryGitStatuses(
+    request: RefreshDirectoryGitStatusesRequest,
+  ): Promise<RefreshDirectoryGitStatusesResponse>;
+  listRecentFileReferences(): Promise<ListRecentFileReferencesResponse>;
+  listModelSettingsRecents(
+    request: ListModelSettingsRecentsRequest,
+  ): Promise<ListModelSettingsRecentsResponse>;
+  attachDirectoryToThread(
+    request: AttachDirectoryToThreadRequest,
+  ): Promise<AttachDirectoryToThreadResponse>;
+  detachDirectoryFromThread(
+    request: DetachDirectoryFromThreadRequest,
+  ): Promise<DetachDirectoryFromThreadResponse>;
+  listWorktreeUnpublishedCommits(
+    request: ListWorktreeUnpublishedCommitsRequest,
+  ): Promise<ListWorktreeUnpublishedCommitsResponse>;
+  getWorktreeUnpublishedCommitDiff(
+    request: GetWorktreeUnpublishedCommitDiffRequest,
+  ): Promise<GetWorktreeUnpublishedCommitDiffResponse>;
+  readApplications(): Promise<DesktopApplicationsSnapshot>;
+  openApplication(
+    request: OpenDesktopApplicationRequest,
+  ): Promise<OpenDesktopApplicationResponse>;
+  readMessagingPlatformStatuses(): Promise<MessagingPlatformStatus[]>;
+  readPwrSnapConnectionStatus(): Promise<PwrSnapConnectionStatus>;
+  getLoadStatus(): Promise<FederationLoadStatus>;
+  trustCodexProject(
+    request: TrustCodexProjectRequest,
+  ): Promise<TrustCodexProjectResponse>;
+  setCelestialIcon(
+    request: SetCelestialIconRequest,
+  ): Promise<SetCelestialIconResponse>;
+}
+
+export type FederationBackendOperations = NavigationBackendOperations & DirectBackendOperations & {
   releaseNavigationAttentionView?(request: NavigationAttentionViewReleaseRequest, rpcOptions?: FederationRpcRequestOptions): Promise<void>;
   markNavigationDirectorySeen?(request: MarkNavigationDirectorySeenRequest, rpcOptions?: FederationRpcRequestOptions): Promise<MarkNavigationDirectorySeenResponse>;
   removeNavigationDirectory?(request: RemoveNavigationDirectoryRequest, rpcOptions?: FederationRpcRequestOptions): Promise<RemoveNavigationDirectoryResponse>;
@@ -1107,10 +1262,6 @@ export type FederationBackendOperations = NavigationBackendOperations & {
     request?: AppServerListThreadsRequest,
     rpcOptions?: FederationRpcRequestOptions,
   ): Promise<AppServerListThreadsResponse>;
-  resolveThread(
-    request: ResolveThreadRequest,
-    rpcOptions?: FederationRpcRequestOptions,
-  ): Promise<ResolveThreadResponse>;
   isCodexThreadActive?(threadId: string): Promise<boolean>;
   resolveThreadAdmissionState?(request: {
     backend: AppServerBackendKind;
@@ -1126,16 +1277,7 @@ export type FederationBackendOperations = NavigationBackendOperations & {
   readTurnAssistantReply?(
     request: FederationReadTurnAssistantReplyRequest,
   ): Promise<FederationReadTurnAssistantReplyResponse>;
-  readUsageActivity(request: ReadUsageActivityRequest): Promise<ReadUsageActivityResponse>;
   readThreadFamilyPricing(request: ReadThreadFamilyPricingRequest, rpcOptions?: FederationRpcRequestOptions): Promise<ReadThreadFamilyPricingResponse>;
-  analyzeUsageActivity(request: AnalyzeUsageActivityRequest): Promise<AnalyzeUsageActivityResponse>;
-  inspectTokenMiserOutput(request: InspectTokenMiserOutputRequest): Promise<InspectTokenMiserOutputResponse>;
-  analyzeThreadToolHistory(
-    request: AnalyzeThreadToolHistoryRequest,
-  ): Promise<AnalyzeThreadToolHistoryResponse>;
-  readTranscriptImage(
-    request: FederationReadTranscriptImageRequest,
-  ): Promise<FederatedTranscriptImageResponse>;
   readTranscriptAudio?(request: { path: string }): Promise<string>;
   renderTranscriptPdfCover?(
     request: RenderTranscriptPdfCoverRequest,
@@ -1148,13 +1290,8 @@ export type FederationBackendOperations = NavigationBackendOperations & {
     request?: AppServerListSkillsRequest,
   ): Promise<AppServerListSkillsResponse>;
   listBackends(request?: ListBackendsRequest): Promise<ListBackendsResponse>;
-  markThreadSeen(request: MarkThreadSeenRequest): Promise<MarkThreadSeenResponse>;
   continueThreadEnvironmentStartup?(request: ContinueThreadEnvironmentStartupRequest, fallbackInputSource?: TurnInputSource): Promise<ContinueThreadEnvironmentStartupResponse>;
   acknowledgeThreadEnvironmentFailure?(request: AcknowledgeThreadEnvironmentFailureRequest): Promise<AcknowledgeThreadEnvironmentFailureResponse>;
-  setThreadReaction(
-    request: SetThreadReactionRequest,
-    rpcOptions?: FederationRpcRequestOptions,
-  ): Promise<SetThreadReactionResponse>;
   /**
    * Wait Until Done, which v1.3.15 folded into Continue After. Peers on
    * v1.3.13–14 still call it: reads answer that nothing waits, and changes
@@ -1171,44 +1308,15 @@ export type FederationBackendOperations = NavigationBackendOperations & {
     options?: { requesterInstanceId?: string },
   ): Promise<SetThreadLockResponse>;
   setThreadCheckoutHibernation?(request: SetThreadCheckoutHibernationRequest): Promise<SetThreadCheckoutHibernationResponse>;
-  setThreadPin(request: SetThreadPinRequest): Promise<SetThreadPinResponse>;
   /** Settle on this owner's threads; absent on owners that predate `thread_settle_snooze`. */
   setThreadSettledV1?(request: Omit<SetThreadSettledRequest, "federationTarget">): Promise<SetThreadSettledResponse>;
   settleDirectoryUnpinnedV1?(request: Omit<SettleDirectoryUnpinnedRequest, "federationTarget">): Promise<SettleDirectoryUnpinnedResponse>;
   /** Snooze on this owner's threads; absent on owners that predate `thread_settle_snooze`. */
   undoThreadPlacementV1?(tokens: string[]): Promise<UndoThreadPlacementResponse>;
   setThreadSnoozeV1?(request: Omit<SetThreadSnoozeRequest, "federationTarget">): Promise<SetThreadSnoozeResponse>;
-  reorderThreadPins(
-    request: ReorderThreadPinsRequest,
-  ): Promise<ReorderThreadPinsResponse>;
   setDirectoryPin?(request: Omit<SetDirectoryPinRequest, "federationTarget">): Promise<SetDirectoryPinResponse>;
   reorderDirectoryPins?(request: Omit<ReorderDirectoryPinsRequest, "federationTarget">): Promise<ReorderDirectoryPinsResponse>;
-  mountRemoteChild(
-    request: FederationMountRemoteChildRequest,
-  ): Promise<FederationMountRemoteChildResponse>;
-  mutateThreadParentV1(request: MutateThreadParentV1Request): Promise<PwrAgentThreadInspectionResponse>;
-  setThreadParent(
-    request: SetThreadParentRequest,
-  ): Promise<SetThreadParentResponse>;
-  updateSubthreadOrder(
-    request: UpdateSubthreadOrderRequest,
-  ): Promise<UpdateSubthreadOrderResponse>;
-  setSubthreadsCollapsed(
-    request: SetSubthreadsCollapsedRequest,
-  ): Promise<SetSubthreadsCollapsedResponse>;
   readForge(request: ForgeReadRequest, options?: FederationRpcRequestOptions): Promise<unknown>;
-  detachThreadPullRequest(
-    request: DetachThreadPullRequestRequest,
-  ): Promise<DetachThreadPullRequestResponse>;
-  setThreadPrAutoDispatch(
-    request: SetThreadPrAutoDispatchRequest,
-  ): Promise<SetThreadPrAutoDispatchResponse>;
-  cancelThreadPrAutoDispatch(
-    request: CancelThreadPrAutoDispatchRequest,
-  ): Promise<CancelThreadPrAutoDispatchResponse>;
-  sendThreadPrAutoDispatchNow(
-    request: SendThreadPrAutoDispatchNowRequest,
-  ): Promise<SendThreadPrAutoDispatchNowResponse>;
   /**
    * Optional on owner adapters so a viewer of an older owner receives
    * method_not_found and keeps the watches read-only.
@@ -1262,15 +1370,6 @@ export type FederationBackendOperations = NavigationBackendOperations & {
   ): Promise<ForkThreadResponse>;
   startTurn(request: FederationStartTurnRequest, turnInputSource?: TurnInputSource): Promise<StartTurnResponse>;
   replaceQueuedMessage?(request: FederationReplaceQueuedMessageRequest): Promise<StartTurnResponse>;
-  readQueuedTurn(
-    request: ReadQueuedTurnRequest,
-  ): Promise<ReadQueuedTurnResponse>;
-  cancelQueuedTurn(
-    request: CancelQueuedTurnRequest,
-  ): Promise<CancelQueuedTurnResponse>;
-  releaseQueuedTurn(
-    request: ReleaseQueuedTurnRequest,
-  ): Promise<ReleaseQueuedTurnResponse>;
   /** Optional so older owners answer method_not_found cleanly. */
   controlThreadTurnRecovery?(
     request: ControlThreadTurnRecoveryRequest,
@@ -1297,56 +1396,10 @@ export type FederationBackendOperations = NavigationBackendOperations & {
   updateScheduledThreadAction(
     request: UpdateScheduledThreadActionRequest,
   ): Promise<ScheduledThreadActionMutationResponse>;
-  cancelScheduledThreadAction(
-    request: ScheduledThreadActionIdRequest,
-  ): Promise<ScheduledThreadActionMutationResponse>;
-  sendScheduledThreadActionNow(
-    request: ScheduledThreadActionIdRequest,
-  ): Promise<ScheduledThreadActionMutationResponse>;
-  compactThread(request: CompactThreadRequest): Promise<CompactThreadResponse>;
-  rewindThread(request: RewindThreadRequest): Promise<RewindThreadResponse>;
-  previewThreadRewind(request: PreviewThreadRewindRequest): Promise<PreviewThreadRewindResponse>;
-  undoThreadRewind(request: UndoThreadRewindRequest): Promise<UndoThreadRewindResponse>;
-  listMcpConnections(): Promise<ListMcpConnectionsResponse>;
-  readThreadMcpConnections(
-    request: ReadThreadMcpConnectionsRequest,
-  ): Promise<SetThreadMcpConnectionsResponse>;
-  setThreadMcpConnections(
-    request: SetThreadMcpConnectionsRequest,
-  ): Promise<SetThreadMcpConnectionsResponse>;
-  describeThreadMcpConnections(
-    request: DescribeThreadMcpConnectionsRequest,
-  ): Promise<DescribeThreadMcpConnectionsResponse>;
-  readMcpApp(request: ReadMcpAppRequest): Promise<ReadMcpAppResponse>;
-  callMcpAppTool(request: CallMcpAppToolRequest): Promise<unknown>;
-  listThreadMcpServers(
-    request: ListThreadMcpServersRequest,
-  ): Promise<ListThreadMcpServersResponse>;
-  reloadCodexMcpConfig(
-    request: ReloadCodexMcpConfigRequest,
-  ): Promise<ReloadCodexMcpConfigResponse>;
   controlActiveTurn?(
     request: ControlActiveTurnRequest,
   ): Promise<ControlActiveTurnResponse>;
-  resolveActiveTurn(
-    request: ResolveActiveTurnRequest,
-  ): Promise<ResolveActiveTurnResponse>;
-  interruptTurn(request: InterruptTurnRequest): Promise<InterruptTurnResponse>;
-  dismissFailedSubAgents(request: DismissFailedSubAgentsRequest): Promise<DismissFailedSubAgentsResponse>;
-  stopSubAgent(request: StopSubAgentRequest): Promise<StopSubAgentResponse>;
   steerTurn(request: SteerTurnRequest, fallbackInputSource?: SteerFallbackInputSource): Promise<SteerTurnResponse>;
-  setThreadExecutionMode(
-    request: SetThreadExecutionModeRequest,
-  ): Promise<SetThreadExecutionModeResponse>;
-  queueThreadExecutionMode(
-    request: QueueThreadExecutionModeRequest,
-  ): Promise<QueueThreadExecutionModeResponse>;
-  cancelThreadExecutionModeQueue(
-    request: CancelThreadExecutionModeQueueRequest,
-  ): Promise<CancelThreadExecutionModeQueueResponse>;
-  setAcpSessionRuntimeOption(
-    request: SetAcpSessionRuntimeOptionRequest,
-  ): Promise<SetAcpSessionRuntimeOptionResponse>;
   accessAgentMemory(request: AgentMemoryRequest): Promise<AgentMemoryResult>;
   setThreadAgent(
     request: SetThreadAgentRequest,
@@ -1357,32 +1410,11 @@ export type FederationBackendOperations = NavigationBackendOperations & {
   setThreadJobMonitorCreation(
     request: Omit<SetThreadJobMonitorCreationRequest, "federationTarget">,
   ): Promise<SetThreadJobMonitorCreationResponse>;
-  setThreadModelSettings(
-    request: SetThreadModelSettingsRequest,
-  ): Promise<SetThreadModelSettingsResponse>;
-  checkThreadBranchDrift(
-    request: CheckThreadBranchDriftRequest,
-  ): Promise<CheckThreadBranchDriftResponse>;
-  updateThreadExpectedBranch(
-    request: UpdateThreadExpectedBranchRequest,
-  ): Promise<UpdateThreadExpectedBranchResponse>;
-  retainThreadBranchDrift(
-    request: RetainThreadBranchDriftRequest,
-  ): Promise<RetainThreadBranchDriftResponse>;
   submitServerRequest(
     request: SubmitServerRequestRequest,
   ): Promise<SubmitServerRequestResponse>;
-  approveGuardianDeniedAction(
-    request: ApproveGuardianDeniedActionRequest,
-  ): Promise<ApproveGuardianDeniedActionResponse>;
-  runCodexEnvironmentAction(
-    request: RunCodexEnvironmentActionRequest,
-  ): Promise<RunCodexEnvironmentActionResponse>;
   listBackgroundTerminals(request: ListBackgroundTerminalsRequest): Promise<ListBackgroundTerminalsResponse>;
   terminateBackgroundTerminal(request: TerminateBackgroundTerminalRequest): Promise<TerminateBackgroundTerminalResponse>;
-  stopCodexEnvironmentAction(
-    request: StopCodexEnvironmentActionRequest,
-  ): Promise<StopCodexEnvironmentActionResponse>;
   setCodexThreadEnvironment(
     request: SetCodexThreadEnvironmentRequest,
     onSetupProgress?: (event: CodexEnvironmentSetupProgressEvent) => void,
@@ -1390,37 +1422,18 @@ export type FederationBackendOperations = NavigationBackendOperations & {
   refreshThreadPullRequests(
     request: FederationRefreshThreadPullRequestsRequest,
   ): Promise<RefreshThreadPullRequestsResponse>;
-  refreshDirectoryGitStatuses(
-    request: RefreshDirectoryGitStatusesRequest,
-  ): Promise<RefreshDirectoryGitStatusesResponse>;
   refreshThreadGitWorkingState(
     request: RefreshOwnedThreadGitWorkingStateRequest,
   ): Promise<RefreshThreadGitWorkingStateResponse>;
   ensureDirectoryLaunchpad(
     request: EnsureDirectoryLaunchpadRequest,
   ): Promise<EnsureDirectoryLaunchpadResponse>;
-  listRecentFileReferences(): Promise<ListRecentFileReferencesResponse>;
   recordRecentFileReferences(
     request: RecordRecentFileReferencesRequest,
   ): Promise<void>;
-  listModelSettingsRecents(
-    request: ListModelSettingsRecentsRequest,
-  ): Promise<ListModelSettingsRecentsResponse>;
   recordModelSettingsRecent(
     request: RecordModelSettingsRecentRequest,
   ): Promise<void>;
-  attachDirectoryToThread(
-    request: AttachDirectoryToThreadRequest,
-  ): Promise<AttachDirectoryToThreadResponse>;
-  detachDirectoryFromThread(
-    request: DetachDirectoryFromThreadRequest,
-  ): Promise<DetachDirectoryFromThreadResponse>;
-  listWorktreeUnpublishedCommits(
-    request: ListWorktreeUnpublishedCommitsRequest,
-  ): Promise<ListWorktreeUnpublishedCommitsResponse>;
-  getWorktreeUnpublishedCommitDiff(
-    request: GetWorktreeUnpublishedCommitDiffRequest,
-  ): Promise<GetWorktreeUnpublishedCommitDiffResponse>;
   materializeDirectoryLaunchpad(
     request: MaterializeDirectoryLaunchpadRequest,
     options?: MaterializeDirectoryLaunchpadOptions & {
@@ -1449,19 +1462,6 @@ export type FederationBackendOperations = NavigationBackendOperations & {
   ): Promise<RemoveLockedThreadWorktreesResponse>;
   renameThread(request: RenameThreadRequest): Promise<RenameThreadResponse>;
   applicationWorkspaceExists(targetPath: string): Promise<boolean>;
-  readApplications(): Promise<DesktopApplicationsSnapshot>;
-  openApplication(
-    request: OpenDesktopApplicationRequest,
-  ): Promise<OpenDesktopApplicationResponse>;
-  readMessagingPlatformStatuses(): Promise<MessagingPlatformStatus[]>;
-  readPwrSnapConnectionStatus(): Promise<PwrSnapConnectionStatus>;
-  getLoadStatus(): Promise<FederationLoadStatus>;
-  trustCodexProject(
-    request: TrustCodexProjectRequest,
-  ): Promise<TrustCodexProjectResponse>;
-  setCelestialIcon(
-    request: SetCelestialIconRequest,
-  ): Promise<SetCelestialIconResponse>;
   /**
    * Optional so test doubles need not implement it; without it the handler
    * is not registered and callers receive method_not_found, which is also
@@ -1532,6 +1532,99 @@ function agentMemoryMethod(request: AgentMemoryRequest) {
   return read ? FEDERATION_BACKEND_METHODS.readAgentMemory : FEDERATION_BACKEND_METHODS.writeAgentMemory;
 }
 
+// A single list selects the operations whose wire params are exactly the
+// owner request. Keep transformations, validation, authority and optional
+// registrations explicit. IDs come from the shipped method catalog.
+type DirectMode<K extends keyof DirectBackendOperations> =
+  Parameters<DirectBackendOperations[K]> extends [] ? "empty" | "load"
+    : 2 extends Parameters<DirectBackendOperations[K]>["length"] ? "demand"
+      : "request" | "unlimited" | number;
+
+const directRequests = {
+  readUsageActivity: "request",
+  inspectTokenMiserOutput: "request",
+  analyzeThreadToolHistory: "request",
+  readTranscriptImage: "request",
+  setThreadPin: "request",
+  reorderThreadPins: "request",
+  mountRemoteChild: "request",
+  mutateThreadParentV1: "request",
+  setThreadParent: "request",
+  updateSubthreadOrder: "request",
+  setSubthreadsCollapsed: "request",
+  markThreadSeen: "request",
+  detachThreadPullRequest: "request",
+  setThreadPrAutoDispatch: "request",
+  cancelThreadPrAutoDispatch: "request",
+  sendThreadPrAutoDispatchNow: "request",
+  readQueuedTurn: "request",
+  cancelQueuedTurn: "request",
+  releaseQueuedTurn: "request",
+  cancelScheduledThreadAction: "request",
+  sendScheduledThreadActionNow: "request",
+  compactThread: "request",
+  rewindThread: "request",
+  previewThreadRewind: "request",
+  undoThreadRewind: "request",
+  readThreadMcpConnections: "request",
+  setThreadMcpConnections: "request",
+  describeThreadMcpConnections: "request",
+  listThreadMcpServers: "request",
+  reloadCodexMcpConfig: "request",
+  resolveActiveTurn: "request",
+  interruptTurn: "request",
+  dismissFailedSubAgents: "request",
+  stopSubAgent: "request",
+  setThreadExecutionMode: "request",
+  queueThreadExecutionMode: "request",
+  cancelThreadExecutionModeQueue: "request",
+  setAcpSessionRuntimeOption: "request",
+  setThreadModelSettings: "request",
+  checkThreadBranchDrift: "request",
+  updateThreadExpectedBranch: "request",
+  retainThreadBranchDrift: "request",
+  approveGuardianDeniedAction: "request",
+  runCodexEnvironmentAction: "request",
+  stopCodexEnvironmentAction: "request",
+  refreshDirectoryGitStatuses: "request",
+  listModelSettingsRecents: "request",
+  attachDirectoryToThread: "request",
+  detachDirectoryFromThread: "request",
+  listWorktreeUnpublishedCommits: "request",
+  getWorktreeUnpublishedCommitDiff: "request",
+  openApplication: "request",
+  trustCodexProject: "request",
+  setCelestialIcon: "request",
+  resolveThread: "demand",
+  setThreadReaction: "demand",
+  readMcpApp: "unlimited",
+  callMcpAppTool: "unlimited",
+  analyzeUsageActivity: 120_000,
+  listMcpConnections: "empty",
+  listRecentFileReferences: "empty",
+  readApplications: "empty",
+  readMessagingPlatformStatuses: "empty",
+  readPwrSnapConnectionStatus: "empty",
+  getLoadStatus: "load",
+} as const satisfies { [K in keyof DirectBackendOperations]: DirectMode<K> };
+
+type DirectRequest = keyof typeof directRequests;
+const directKeys = Object.keys(directRequests) as DirectRequest[];
+
+function registerDirectRequests(router: FederationRouter, backend: FederationBackendOperations) {
+  for (const key of directKeys) {
+    const mode = directRequests[key];
+    router.registerHandler(FEDERATION_BACKEND_METHODS[key], async envelope => {
+      // Preserve the receiver and look up the live service at dispatch time.
+      // The router selects the key. Only the wire payload lacks a static type.
+      if (mode === "empty" || mode === "load") {
+        return (backend[key] as () => Promise<unknown>)();
+      }
+      return backend[key](envelope.params as never);
+    });
+  }
+}
+
 export function registerFederationBackendHandlers(params: {
   historyPaging?: "entry" | "provider";
   ownerHost?: () => ReturnType<typeof createOwnerThreadCommands>;
@@ -1561,6 +1654,7 @@ export function registerFederationBackendHandlers(params: {
     outcome: TurnInputOutcome,
   ) => void;
 }): void {
+  registerDirectRequests(params.router, params.backend);
   const remoteProjects = params.remoteProjects;
   if (remoteProjects) {
     for (const action of Object.keys(REMOTE_PROJECT_METHODS) as RemoteProjectAction[]) {
@@ -1711,13 +1805,6 @@ export function registerFederationBackendHandlers(params: {
     },
   );
   params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.resolveThread,
-    async (envelope) =>
-      await params.backend.resolveThread(
-        envelope.params as ResolveThreadRequest,
-      ),
-  );
-  params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.resolveThreadAdmissionState,
     async (envelope) => {
       if (!params.backend.resolveThreadAdmissionState) {
@@ -1731,25 +1818,8 @@ export function registerFederationBackendHandlers(params: {
       );
     },
   );
-  params.router.registerHandler(FEDERATION_BACKEND_METHODS.readUsageActivity,
-    async (envelope) => await params.backend.readUsageActivity(envelope.params as ReadUsageActivityRequest));
   params.router.registerHandler(FEDERATION_BACKEND_METHODS.readThreadFamilyPricing,
     async (envelope) => await params.backend.readThreadFamilyPricing(envelope.params as ReadThreadFamilyPricingRequest));
-  params.router.registerHandler(FEDERATION_BACKEND_METHODS.analyzeUsageActivity,
-    async (envelope) => await params.backend.analyzeUsageActivity(envelope.params as AnalyzeUsageActivityRequest));
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.inspectTokenMiserOutput,
-    async (envelope) => await params.backend.inspectTokenMiserOutput(
-      envelope.params as InspectTokenMiserOutputRequest,
-    ),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.analyzeThreadToolHistory,
-    async (envelope) =>
-      await params.backend.analyzeThreadToolHistory(
-        envelope.params as AnalyzeThreadToolHistoryRequest,
-      ),
-  );
   params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.readThread,
     async (envelope) => {
@@ -1806,13 +1876,6 @@ export function registerFederationBackendHandlers(params: {
         ),
     );
   }
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.readTranscriptImage,
-    async (envelope) =>
-      await params.backend.readTranscriptImage(
-        envelope.params as FederationReadTranscriptImageRequest,
-      ),
-  );
   params.router.registerHandler(FEDERATION_BACKEND_METHODS.readTranscriptAudio, async (envelope) => {
     const request = envelope.params as { path?: unknown } | undefined;
     if (!params.backend.readTranscriptAudio || typeof request?.path !== "string") {
@@ -1867,13 +1930,6 @@ export function registerFederationBackendHandlers(params: {
       ),
   );
   params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.markThreadSeen,
-    async (envelope) =>
-      await params.backend.markThreadSeen(
-        envelope.params as MarkThreadSeenRequest,
-      ),
-  );
-  params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.continueThreadEnvironmentStartup,
     async (envelope) => {
       if (!params.backend.continueThreadEnvironmentStartup) throw new Error("Upgrade the thread owner to continue environment startup.");
@@ -1907,13 +1963,6 @@ export function registerFederationBackendHandlers(params: {
     },
   );
   params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.setThreadReaction,
-    async (envelope) =>
-      await params.backend.setThreadReaction(
-        envelope.params as SetThreadReactionRequest,
-      ),
-  );
-  params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.manageThreadMergeHolds,
     async (envelope) => await params.backend.legacyManageThreadMergeHolds(
       envelope.params,
@@ -1938,20 +1987,6 @@ export function registerFederationBackendHandlers(params: {
       });
     });
   }
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.setThreadPin,
-    async (envelope) =>
-      await params.backend.setThreadPin(
-        envelope.params as SetThreadPinRequest,
-      ),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.reorderThreadPins,
-    async (envelope) =>
-      await params.backend.reorderThreadPins(
-        envelope.params as ReorderThreadPinsRequest,
-      ),
-  );
   if (params.backend.setDirectoryPin) {
     params.router.registerHandler(FEDERATION_BACKEND_METHODS.setDirectoryPin, async (envelope) => {
       const request = envelope.params as SetDirectoryPinRequest;
@@ -1968,38 +2003,6 @@ export function registerFederationBackendHandlers(params: {
       return await params.backend.reorderDirectoryPins!({ directoryKeys: request.directoryKeys, move: request.move });
     });
   }
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.mountRemoteChild,
-    async (envelope) =>
-      await params.backend.mountRemoteChild(
-        envelope.params as FederationMountRemoteChildRequest,
-      ),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.mutateThreadParentV1,
-    async (envelope) => await params.backend.mutateThreadParentV1(envelope.params as MutateThreadParentV1Request),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.setThreadParent,
-    async (envelope) =>
-      await params.backend.setThreadParent(
-        envelope.params as SetThreadParentRequest,
-      ),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.updateSubthreadOrder,
-    async (envelope) =>
-      await params.backend.updateSubthreadOrder(
-        envelope.params as UpdateSubthreadOrderRequest,
-      ),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.setSubthreadsCollapsed,
-    async (envelope) =>
-      await params.backend.setSubthreadsCollapsed(
-        envelope.params as SetSubthreadsCollapsedRequest,
-      ),
-  );
   params.router.registerHandler(FEDERATION_BACKEND_METHODS.readForge, async (envelope) => {
     try {
       return { ok: true, data: await params.backend.readForge(envelope.params as ForgeReadRequest, { deadlineAt: envelope.deadlineAt }) };
@@ -2008,34 +2011,6 @@ export function registerFederationBackendHandlers(params: {
       throw error;
     }
   });
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.detachThreadPullRequest,
-    async (envelope) =>
-      await params.backend.detachThreadPullRequest(
-        envelope.params as DetachThreadPullRequestRequest,
-      ),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.setThreadPrAutoDispatch,
-    async (envelope) =>
-      await params.backend.setThreadPrAutoDispatch(
-        envelope.params as SetThreadPrAutoDispatchRequest,
-      ),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.cancelThreadPrAutoDispatch,
-    async (envelope) =>
-      await params.backend.cancelThreadPrAutoDispatch(
-        envelope.params as CancelThreadPrAutoDispatchRequest,
-      ),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.sendThreadPrAutoDispatchNow,
-    async (envelope) =>
-      await params.backend.sendThreadPrAutoDispatchNow(
-        envelope.params as SendThreadPrAutoDispatchNowRequest,
-      ),
-  );
   if (params.backend.setThreadSettledV1) {
     params.router.registerHandler(FEDERATION_BACKEND_METHODS.setThreadSettledV1, async (envelope) => {
       const request = readSetThreadSettledRequest(envelope.params);
@@ -2238,27 +2213,6 @@ export function registerFederationBackendHandlers(params: {
       );
     },
   );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.readQueuedTurn,
-    async (envelope) =>
-      await params.backend.readQueuedTurn(
-        envelope.params as ReadQueuedTurnRequest,
-      ),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.cancelQueuedTurn,
-    async (envelope) =>
-      await params.backend.cancelQueuedTurn(
-        envelope.params as CancelQueuedTurnRequest,
-      ),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.releaseQueuedTurn,
-    async (envelope) =>
-      await params.backend.releaseQueuedTurn(
-        envelope.params as ReleaseQueuedTurnRequest,
-      ),
-  );
   if (params.backend.controlThreadTurnRecovery) {
     params.router.registerHandler(
       FEDERATION_BACKEND_METHODS.controlThreadTurnRecovery,
@@ -2379,95 +2333,6 @@ export function registerFederationBackendHandlers(params: {
       },
     );
   }
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.cancelScheduledThreadAction,
-    async (envelope) =>
-      await params.backend.cancelScheduledThreadAction(
-        envelope.params as ScheduledThreadActionIdRequest,
-      ),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.sendScheduledThreadActionNow,
-    async (envelope) =>
-      await params.backend.sendScheduledThreadActionNow(
-        envelope.params as ScheduledThreadActionIdRequest,
-      ),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.compactThread,
-    async (envelope) =>
-      await params.backend.compactThread(
-        envelope.params as CompactThreadRequest,
-      ),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.rewindThread,
-    async (envelope) =>
-      await params.backend.rewindThread(
-        envelope.params as RewindThreadRequest,
-      ),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.previewThreadRewind,
-    async (envelope) =>
-      await params.backend.previewThreadRewind(
-        envelope.params as PreviewThreadRewindRequest,
-      ),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.undoThreadRewind,
-    async (envelope) =>
-      await params.backend.undoThreadRewind(
-        envelope.params as UndoThreadRewindRequest,
-      ),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.listMcpConnections,
-    async () => await params.backend.listMcpConnections(),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.readThreadMcpConnections,
-    async (envelope) =>
-      await params.backend.readThreadMcpConnections(
-        envelope.params as ReadThreadMcpConnectionsRequest,
-      ),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.setThreadMcpConnections,
-    async (envelope) =>
-      await params.backend.setThreadMcpConnections(
-        envelope.params as SetThreadMcpConnectionsRequest,
-      ),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.describeThreadMcpConnections,
-    async (envelope) =>
-      await params.backend.describeThreadMcpConnections(
-        envelope.params as DescribeThreadMcpConnectionsRequest,
-      ),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.readMcpApp,
-    async (envelope) => await params.backend.readMcpApp(envelope.params as ReadMcpAppRequest),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.callMcpAppTool,
-    async (envelope) => await params.backend.callMcpAppTool(envelope.params as CallMcpAppToolRequest),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.listThreadMcpServers,
-    async (envelope) =>
-      await params.backend.listThreadMcpServers(
-        envelope.params as ListThreadMcpServersRequest,
-      ),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.reloadCodexMcpConfig,
-    async (envelope) =>
-      await params.backend.reloadCodexMcpConfig(
-        envelope.params as ReloadCodexMcpConfigRequest,
-      ),
-  );
   if (params.backend.controlActiveTurn) {
     params.router.registerHandler(
       FEDERATION_BACKEND_METHODS.controlActiveTurn,
@@ -2502,32 +2367,6 @@ export function registerFederationBackendHandlers(params: {
     );
   }
   params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.resolveActiveTurn,
-    async (envelope) =>
-      await params.backend.resolveActiveTurn(
-        envelope.params as ResolveActiveTurnRequest,
-      ),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.interruptTurn,
-    async (envelope) =>
-      await params.backend.interruptTurn(
-        envelope.params as InterruptTurnRequest,
-      ),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.dismissFailedSubAgents,
-    async (envelope) =>
-      await params.backend.dismissFailedSubAgents(envelope.params as DismissFailedSubAgentsRequest),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.stopSubAgent,
-    async (envelope) =>
-      await params.backend.stopSubAgent(
-        envelope.params as StopSubAgentRequest,
-      ),
-  );
-  params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.steerTurn,
     async (envelope) => {
       const rawRequest = envelope.params as SteerTurnRequest & { mountCreatedThreads?: false };
@@ -2539,34 +2378,6 @@ export function registerFederationBackendHandlers(params: {
       }
       return response;
     },
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.setThreadExecutionMode,
-    async (envelope) =>
-      await params.backend.setThreadExecutionMode(
-        envelope.params as SetThreadExecutionModeRequest,
-      ),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.queueThreadExecutionMode,
-    async (envelope) =>
-      await params.backend.queueThreadExecutionMode(
-        envelope.params as QueueThreadExecutionModeRequest,
-      ),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.cancelThreadExecutionModeQueue,
-    async (envelope) =>
-      await params.backend.cancelThreadExecutionModeQueue(
-        envelope.params as CancelThreadExecutionModeQueueRequest,
-      ),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.setAcpSessionRuntimeOption,
-    async (envelope) =>
-      await params.backend.setAcpSessionRuntimeOption(
-        envelope.params as SetAcpSessionRuntimeOptionRequest,
-      ),
   );
   for (const method of [
     FEDERATION_BACKEND_METHODS.readAgentMemory, FEDERATION_BACKEND_METHODS.writeAgentMemory,
@@ -2611,34 +2422,6 @@ export function registerFederationBackendHandlers(params: {
     return await params.backend.setThreadJobMonitorCreation({ threadId, enabled });
   });
   params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.setThreadModelSettings,
-    async (envelope) =>
-      await params.backend.setThreadModelSettings(
-        envelope.params as SetThreadModelSettingsRequest,
-      ),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.checkThreadBranchDrift,
-    async (envelope) =>
-      await params.backend.checkThreadBranchDrift(
-        envelope.params as CheckThreadBranchDriftRequest,
-      ),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.updateThreadExpectedBranch,
-    async (envelope) =>
-      await params.backend.updateThreadExpectedBranch(
-        envelope.params as UpdateThreadExpectedBranchRequest,
-      ),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.retainThreadBranchDrift,
-    async (envelope) =>
-      await params.backend.retainThreadBranchDrift(
-        envelope.params as RetainThreadBranchDriftRequest,
-      ),
-  );
-  params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.submitServerRequest,
     async (envelope) => {
       const {
@@ -2656,32 +2439,11 @@ export function registerFederationBackendHandlers(params: {
       });
     },
   );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.approveGuardianDeniedAction,
-    async (envelope) =>
-      await params.backend.approveGuardianDeniedAction(
-        envelope.params as ApproveGuardianDeniedActionRequest,
-      ),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.runCodexEnvironmentAction,
-    async (envelope) =>
-      await params.backend.runCodexEnvironmentAction(
-        envelope.params as RunCodexEnvironmentActionRequest,
-      ),
-  );
   params.router.registerHandler(FEDERATION_BACKEND_METHODS.listBackgroundTerminals, async (envelope) =>
     await params.backend.listBackgroundTerminals(envelope.params as ListBackgroundTerminalsRequest),
   );
   params.router.registerHandler(FEDERATION_BACKEND_METHODS.terminateBackgroundTerminal, async (envelope) =>
     await params.backend.terminateBackgroundTerminal(envelope.params as TerminateBackgroundTerminalRequest),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.stopCodexEnvironmentAction,
-    async (envelope) =>
-      await params.backend.stopCodexEnvironmentAction(
-        envelope.params as StopCodexEnvironmentActionRequest,
-      ),
   );
   params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.setCodexThreadEnvironment,
@@ -2703,13 +2465,6 @@ export function registerFederationBackendHandlers(params: {
       ),
   );
   params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.refreshDirectoryGitStatuses,
-    async (envelope) =>
-      await params.backend.refreshDirectoryGitStatuses(
-        envelope.params as RefreshDirectoryGitStatusesRequest,
-      ),
-  );
-  params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.refreshThreadGitWorkingState,
     async (envelope) =>
       await params.backend.refreshThreadGitWorkingState(
@@ -2728,10 +2483,6 @@ export function registerFederationBackendHandlers(params: {
     },
   );
   params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.listRecentFileReferences,
-    async () => await params.backend.listRecentFileReferences(),
-  );
-  params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.recordRecentFileReferences,
     async (envelope) =>
       await params.backend.recordRecentFileReferences(
@@ -2739,45 +2490,10 @@ export function registerFederationBackendHandlers(params: {
       ),
   );
   params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.listModelSettingsRecents,
-    async (envelope) =>
-      await params.backend.listModelSettingsRecents(
-        envelope.params as ListModelSettingsRecentsRequest,
-      ),
-  );
-  params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.recordModelSettingsRecent,
     async (envelope) =>
       await params.backend.recordModelSettingsRecent(
         envelope.params as RecordModelSettingsRecentRequest,
-      ),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.attachDirectoryToThread,
-    async (envelope) =>
-      await params.backend.attachDirectoryToThread(
-        envelope.params as AttachDirectoryToThreadRequest,
-      ),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.detachDirectoryFromThread,
-    async (envelope) =>
-      await params.backend.detachDirectoryFromThread(
-        envelope.params as DetachDirectoryFromThreadRequest,
-      ),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.listWorktreeUnpublishedCommits,
-    async (envelope) =>
-      await params.backend.listWorktreeUnpublishedCommits(
-        envelope.params as ListWorktreeUnpublishedCommitsRequest,
-      ),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.getWorktreeUnpublishedCommitDiff,
-    async (envelope) =>
-      await params.backend.getWorktreeUnpublishedCommitDiff(
-        envelope.params as GetWorktreeUnpublishedCommitDiffRequest,
       ),
   );
   if (params.backend.manageLaunchpadCreation) {
@@ -2895,43 +2611,6 @@ export function registerFederationBackendHandlers(params: {
   params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.applicationWorkspaceExists,
     async (envelope) => await params.backend.applicationWorkspaceExists((envelope.params as { targetPath: string }).targetPath),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.readApplications,
-    async () => await params.backend.readApplications(),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.readMessagingPlatformStatuses,
-    async () => await params.backend.readMessagingPlatformStatuses(),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.readPwrSnapConnectionStatus,
-    async () => await params.backend.readPwrSnapConnectionStatus(),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.getLoadStatus,
-    async () => await params.backend.getLoadStatus(),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.openApplication,
-    async (envelope) =>
-      await params.backend.openApplication(
-        envelope.params as OpenDesktopApplicationRequest,
-      ),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.trustCodexProject,
-    async (envelope) =>
-      await params.backend.trustCodexProject(
-        envelope.params as TrustCodexProjectRequest,
-      ),
-  );
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.setCelestialIcon,
-    async (envelope) =>
-      await params.backend.setCelestialIcon(
-        envelope.params as SetCelestialIconRequest,
-      ),
   );
   const setFederationShortName = params.backend.setFederationShortName?.bind(params.backend);
   if (setFederationShortName) {
@@ -3074,10 +2753,37 @@ export interface DesktopDomainClient {
   receipt(lookup: Lookup, signal?: AbortSignal): Promise<Receipt>;
 }
 
-export class FederationRemoteBackendClient implements FederationBackendOperations {
-  private readonly pendingThreadReads = new Map<string, Promise<AppServerReadThreadResponse>>();
+// Install once on the prototype so constructing a peer costs no per-method
+// closures and native specializations can still call the compatibility binding.
+class DirectClient {
+  constructor(protected readonly rpc: FederationRpcEndpoint) {}
+
+  static {
+    for (const key of directKeys) {
+      const method = FEDERATION_BACKEND_METHODS[key];
+      const mode = directRequests[key];
+      Object.defineProperty(this.prototype, key, {
+        configurable: true,
+        writable: true,
+        async value(this: DirectClient, request: unknown, demand?: FederationRpcRequestOptions) {
+          if (mode === "request") return this.rpc.request({ method, params: request });
+          if (mode === "demand") return this.rpc.request({ method, params: request, ...demand });
+          if (mode === "empty") return this.rpc.request({ method, params: {} });
+          if (mode === "load") return this.rpc.request({ method, params: {}, timeoutMs: FEDERATION_LOAD_STATUS_TIMEOUT_MS });
+          return this.rpc.request({ method, params: request, timeoutMs: mode === "unlimited" ? null : mode });
+        },
+      });
+    }
+  }
+}
+
+// Object.defineProperty cannot add members to a static type. The exhaustive
+// descriptor above and this constructor share the same method interface.
+const BoundClient = DirectClient as new (rpc: FederationRpcEndpoint) => DirectClient & DirectBackendOperations;
+
+export class FederationRemoteBackendClient extends BoundClient implements FederationBackendOperations {
   constructor(
-    private readonly rpc: FederationRpcEndpoint,
+    rpc: FederationRpcEndpoint,
     protected readonly transformReadThreadResponse: (
       response: AppServerReadThreadResponse,
     ) =>
@@ -3086,7 +2792,11 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     private readonly prepareTurnInput?: PrepareOutgoingFederationTurnInput,
     private readonly senderInstanceId?: () => FederationInstanceId,
     private readonly desktop?: () => DesktopDomainClient | undefined,
-  ) {}
+    private readonly preferred?: EngineResolver,
+    private readonly pendingThreadReads = new Map<string, Promise<AppServerReadThreadResponse>>(),
+  ) {
+    super(rpc);
+  }
 
   protected nativeTurns(_client: DesktopDomainClient, _legacy: TurnEngine): TurnEngine | undefined {
     return undefined;
@@ -3097,17 +2807,18 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
   }
 
   protected engines() {
-    const legacy = () => new LegacyV2Engine(this.rpc, async input => {
-      const items = this.qualifyThreadLinks(input);
-      return this.prepareTurnInput ? this.prepareTurnInput(items) : items;
-    });
-    return {
-      native: () => {
-        const client = this.desktop?.();
-        return client && new Pwf3Engine(client, 100, this.nativeTurns(client, legacy().turns), this.nativeHistory(client));
+    return FederationCoordinator.bind({
+      preferred: this.preferred,
+      client: () => this.desktop?.(),
+      rpc: () => this.rpc,
+      pageSize: 100,
+      prepare: async input => {
+        const items = this.qualifyThreadLinks(input);
+        return this.prepareTurnInput ? this.prepareTurnInput(items) : items;
       },
-      legacy,
-    };
+      turns: (client, legacy) => this.nativeTurns(client, legacy),
+      history: client => this.nativeHistory(client),
+    });
   }
 
   protocolEngine(): FederationProtocolEngine {
@@ -3296,17 +3007,6 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     throw new Error("Upgrade the requesting PwrAgent instance: full federation thread lists are retired; use bounded navigation queries or exact resolution.");
   }
 
-  async resolveThread(
-    request: ResolveThreadRequest,
-    rpcOptions?: FederationRpcRequestOptions,
-  ): Promise<ResolveThreadResponse> {
-    return await this.rpc.request<ResolveThreadResponse>({
-      method: FEDERATION_BACKEND_METHODS.resolveThread,
-      params: request,
-      ...rpcOptions,
-    });
-  }
-
   async resolveThreadAdmissionState(request: {
     backend: AppServerBackendKind;
     threadId: string;
@@ -3358,10 +3058,6 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     return { message: transformed.replay.messages[0] ?? null };
   }
 
-  async readUsageActivity(request: ReadUsageActivityRequest): Promise<ReadUsageActivityResponse> {
-    return await this.rpc.request<ReadUsageActivityResponse>({ method: FEDERATION_BACKEND_METHODS.readUsageActivity, params: request });
-  }
-
   async readThreadFamilyPricing(
     request: ReadThreadFamilyPricingRequest,
     rpcOptions?: FederationRpcRequestOptions,
@@ -3371,35 +3067,6 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
       params: request,
       ...(rpcOptions?.deadlineAt !== undefined ? { deadlineAt: rpcOptions.deadlineAt } : {}),
       ...(rpcOptions?.signal ? { signal: rpcOptions.signal } : {}),
-    });
-  }
-
-  async analyzeUsageActivity(request: AnalyzeUsageActivityRequest): Promise<AnalyzeUsageActivityResponse> {
-    return await this.rpc.request<AnalyzeUsageActivityResponse>({ method: FEDERATION_BACKEND_METHODS.analyzeUsageActivity, params: request, timeoutMs: 120_000 });
-  }
-
-  async inspectTokenMiserOutput(request: InspectTokenMiserOutputRequest): Promise<InspectTokenMiserOutputResponse> {
-    return await this.rpc.request<InspectTokenMiserOutputResponse>({
-      method: FEDERATION_BACKEND_METHODS.inspectTokenMiserOutput,
-      params: request,
-    });
-  }
-
-  async analyzeThreadToolHistory(
-    request: AnalyzeThreadToolHistoryRequest,
-  ): Promise<AnalyzeThreadToolHistoryResponse> {
-    return await this.rpc.request<AnalyzeThreadToolHistoryResponse>({
-      method: FEDERATION_BACKEND_METHODS.analyzeThreadToolHistory,
-      params: request,
-    });
-  }
-
-  async readTranscriptImage(
-    request: FederationReadTranscriptImageRequest,
-  ): Promise<FederatedTranscriptImageResponse> {
-    return await this.rpc.request<FederatedTranscriptImageResponse>({
-      method: FEDERATION_BACKEND_METHODS.readTranscriptImage,
-      params: request,
     });
   }
 
@@ -3560,15 +3227,6 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     });
   }
 
-  async setThreadPin(
-    request: SetThreadPinRequest,
-  ): Promise<SetThreadPinResponse> {
-    return await this.rpc.request<SetThreadPinResponse>({
-      method: FEDERATION_BACKEND_METHODS.setThreadPin,
-      params: request,
-    });
-  }
-
   async continueThreadEnvironmentStartup(request: ContinueThreadEnvironmentStartupRequest): Promise<ContinueThreadEnvironmentStartupResponse> {
     const qualified = request.fallbackTurn ? this.qualifyThreadLinks(request.fallbackTurn.input) : undefined;
     const input = qualified && this.prepareTurnInput ? await this.prepareTurnInput(qualified) : qualified;
@@ -3582,17 +3240,6 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     return await this.rpc.request<AcknowledgeThreadEnvironmentFailureResponse>({
       method: FEDERATION_BACKEND_METHODS.acknowledgeThreadEnvironmentFailure,
       params: request,
-    });
-  }
-
-  async setThreadReaction(
-    request: SetThreadReactionRequest,
-    rpcOptions?: FederationRpcRequestOptions,
-  ): Promise<SetThreadReactionResponse> {
-    return await this.rpc.request<SetThreadReactionResponse>({
-      method: FEDERATION_BACKEND_METHODS.setThreadReaction,
-      params: request,
-      ...rpcOptions,
     });
   }
 
@@ -3647,15 +3294,6 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     });
   }
 
-  async reorderThreadPins(
-    request: ReorderThreadPinsRequest,
-  ): Promise<ReorderThreadPinsResponse> {
-    return await this.rpc.request<ReorderThreadPinsResponse>({
-      method: FEDERATION_BACKEND_METHODS.reorderThreadPins,
-      params: request,
-    });
-  }
-
   async setDirectoryPin(
     request: Omit<SetDirectoryPinRequest, "federationTarget">,
   ): Promise<SetDirectoryPinResponse> {
@@ -3679,58 +3317,6 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     }
   }
 
-  async mountRemoteChild(
-    request: FederationMountRemoteChildRequest,
-  ): Promise<FederationMountRemoteChildResponse> {
-    return await this.rpc.request<FederationMountRemoteChildResponse>({
-      method: FEDERATION_BACKEND_METHODS.mountRemoteChild,
-      params: request,
-    });
-  }
-
-  async mutateThreadParentV1(request: MutateThreadParentV1Request): Promise<PwrAgentThreadInspectionResponse> {
-    return await this.rpc.request<PwrAgentThreadInspectionResponse>({
-      method: FEDERATION_BACKEND_METHODS.mutateThreadParentV1,
-      params: request,
-    });
-  }
-
-  async setThreadParent(
-    request: SetThreadParentRequest,
-  ): Promise<SetThreadParentResponse> {
-    return await this.rpc.request<SetThreadParentResponse>({
-      method: FEDERATION_BACKEND_METHODS.setThreadParent,
-      params: request,
-    });
-  }
-
-  async updateSubthreadOrder(
-    request: UpdateSubthreadOrderRequest,
-  ): Promise<UpdateSubthreadOrderResponse> {
-    return await this.rpc.request<UpdateSubthreadOrderResponse>({
-      method: FEDERATION_BACKEND_METHODS.updateSubthreadOrder,
-      params: request,
-    });
-  }
-
-  async setSubthreadsCollapsed(
-    request: SetSubthreadsCollapsedRequest,
-  ): Promise<SetSubthreadsCollapsedResponse> {
-    return await this.rpc.request<SetSubthreadsCollapsedResponse>({
-      method: FEDERATION_BACKEND_METHODS.setSubthreadsCollapsed,
-      params: request,
-    });
-  }
-
-  async markThreadSeen(
-    request: MarkThreadSeenRequest,
-  ): Promise<MarkThreadSeenResponse> {
-    return await this.rpc.request<MarkThreadSeenResponse>({
-      method: FEDERATION_BACKEND_METHODS.markThreadSeen,
-      params: request,
-    });
-  }
-
   async readForge(request: ForgeReadRequest, options?: FederationRpcRequestOptions): Promise<unknown> {
     try {
       const reply = await this.rpc.request<{ ok: true; data: unknown } | { ok: false; error: { code: string; message: string } }>({
@@ -3742,42 +3328,6 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
       if (hasFederationErrorCode(error, "method_not_found")) throw new ForgeReadError("unavailable", "Update PwrAgent on the owning instance to use forge read tools.");
       throw error;
     }
-  }
-
-  async detachThreadPullRequest(
-    request: DetachThreadPullRequestRequest,
-  ): Promise<DetachThreadPullRequestResponse> {
-    return await this.rpc.request<DetachThreadPullRequestResponse>({
-      method: FEDERATION_BACKEND_METHODS.detachThreadPullRequest,
-      params: request,
-    });
-  }
-
-  async setThreadPrAutoDispatch(
-    request: SetThreadPrAutoDispatchRequest,
-  ): Promise<SetThreadPrAutoDispatchResponse> {
-    return await this.rpc.request<SetThreadPrAutoDispatchResponse>({
-      method: FEDERATION_BACKEND_METHODS.setThreadPrAutoDispatch,
-      params: request,
-    });
-  }
-
-  async cancelThreadPrAutoDispatch(
-    request: CancelThreadPrAutoDispatchRequest,
-  ): Promise<CancelThreadPrAutoDispatchResponse> {
-    return await this.rpc.request<CancelThreadPrAutoDispatchResponse>({
-      method: FEDERATION_BACKEND_METHODS.cancelThreadPrAutoDispatch,
-      params: request,
-    });
-  }
-
-  async sendThreadPrAutoDispatchNow(
-    request: SendThreadPrAutoDispatchNowRequest,
-  ): Promise<SendThreadPrAutoDispatchNowResponse> {
-    return await this.rpc.request<SendThreadPrAutoDispatchNowResponse>({
-      method: FEDERATION_BACKEND_METHODS.sendThreadPrAutoDispatchNow,
-      params: request,
-    });
   }
 
   async manageThreadPrWatchesV1(
@@ -4029,33 +3579,6 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     }));
   }
 
-  async readQueuedTurn(
-    request: ReadQueuedTurnRequest,
-  ): Promise<ReadQueuedTurnResponse> {
-    return await this.rpc.request<ReadQueuedTurnResponse>({
-      method: FEDERATION_BACKEND_METHODS.readQueuedTurn,
-      params: request,
-    });
-  }
-
-  async cancelQueuedTurn(
-    request: CancelQueuedTurnRequest,
-  ): Promise<CancelQueuedTurnResponse> {
-    return await this.rpc.request<CancelQueuedTurnResponse>({
-      method: FEDERATION_BACKEND_METHODS.cancelQueuedTurn,
-      params: request,
-    });
-  }
-
-  async releaseQueuedTurn(
-    request: ReleaseQueuedTurnRequest,
-  ): Promise<ReleaseQueuedTurnResponse> {
-    return await this.rpc.request<ReleaseQueuedTurnResponse>({
-      method: FEDERATION_BACKEND_METHODS.releaseQueuedTurn,
-      params: request,
-    });
-  }
-
   async controlThreadTurnRecovery(
     request: ControlThreadTurnRecoveryRequest,
   ): Promise<ControlThreadTurnRecoveryResponse> {
@@ -4167,120 +3690,6 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     }));
   }
 
-  async cancelScheduledThreadAction(
-    request: ScheduledThreadActionIdRequest,
-  ): Promise<ScheduledThreadActionMutationResponse> {
-    return await this.rpc.request<ScheduledThreadActionMutationResponse>({
-      method: FEDERATION_BACKEND_METHODS.cancelScheduledThreadAction,
-      params: request,
-    });
-  }
-
-  async sendScheduledThreadActionNow(
-    request: ScheduledThreadActionIdRequest,
-  ): Promise<ScheduledThreadActionMutationResponse> {
-    return await this.rpc.request<ScheduledThreadActionMutationResponse>({
-      method: FEDERATION_BACKEND_METHODS.sendScheduledThreadActionNow,
-      params: request,
-    });
-  }
-
-  async compactThread(
-    request: CompactThreadRequest,
-  ): Promise<CompactThreadResponse> {
-    return await this.rpc.request<CompactThreadResponse>({
-      method: FEDERATION_BACKEND_METHODS.compactThread,
-      params: request,
-    });
-  }
-
-  async rewindThread(
-    request: RewindThreadRequest,
-  ): Promise<RewindThreadResponse> {
-    return await this.rpc.request<RewindThreadResponse>({
-      method: FEDERATION_BACKEND_METHODS.rewindThread,
-      params: request,
-    });
-  }
-
-  async previewThreadRewind(
-    request: PreviewThreadRewindRequest,
-  ): Promise<PreviewThreadRewindResponse> {
-    return await this.rpc.request<PreviewThreadRewindResponse>({
-      method: FEDERATION_BACKEND_METHODS.previewThreadRewind,
-      params: request,
-    });
-  }
-
-  async undoThreadRewind(
-    request: UndoThreadRewindRequest,
-  ): Promise<UndoThreadRewindResponse> {
-    return await this.rpc.request<UndoThreadRewindResponse>({
-      method: FEDERATION_BACKEND_METHODS.undoThreadRewind,
-      params: request,
-    });
-  }
-
-  async listMcpConnections(): Promise<ListMcpConnectionsResponse> {
-    return await this.rpc.request<ListMcpConnectionsResponse>({
-      method: FEDERATION_BACKEND_METHODS.listMcpConnections,
-      params: {},
-    });
-  }
-
-  async readThreadMcpConnections(
-    request: ReadThreadMcpConnectionsRequest,
-  ): Promise<SetThreadMcpConnectionsResponse> {
-    return await this.rpc.request<SetThreadMcpConnectionsResponse>({
-      method: FEDERATION_BACKEND_METHODS.readThreadMcpConnections,
-      params: request,
-    });
-  }
-
-  async setThreadMcpConnections(
-    request: SetThreadMcpConnectionsRequest,
-  ): Promise<SetThreadMcpConnectionsResponse> {
-    return await this.rpc.request<SetThreadMcpConnectionsResponse>({
-      method: FEDERATION_BACKEND_METHODS.setThreadMcpConnections,
-      params: request,
-    });
-  }
-
-  async describeThreadMcpConnections(
-    request: DescribeThreadMcpConnectionsRequest,
-  ): Promise<DescribeThreadMcpConnectionsResponse> {
-    return await this.rpc.request<DescribeThreadMcpConnectionsResponse>({
-      method: FEDERATION_BACKEND_METHODS.describeThreadMcpConnections,
-      params: request,
-    });
-  }
-
-  async readMcpApp(request: ReadMcpAppRequest): Promise<ReadMcpAppResponse> {
-    return await this.rpc.request<ReadMcpAppResponse>({ method: FEDERATION_BACKEND_METHODS.readMcpApp, params: request, timeoutMs: null });
-  }
-
-  async callMcpAppTool(request: CallMcpAppToolRequest): Promise<unknown> {
-    return await this.rpc.request<unknown>({ method: FEDERATION_BACKEND_METHODS.callMcpAppTool, params: request, timeoutMs: null });
-  }
-
-  async listThreadMcpServers(
-    request: ListThreadMcpServersRequest,
-  ): Promise<ListThreadMcpServersResponse> {
-    return await this.rpc.request<ListThreadMcpServersResponse>({
-      method: FEDERATION_BACKEND_METHODS.listThreadMcpServers,
-      params: request,
-    });
-  }
-
-  async reloadCodexMcpConfig(
-    request: ReloadCodexMcpConfigRequest,
-  ): Promise<ReloadCodexMcpConfigResponse> {
-    return await this.rpc.request<ReloadCodexMcpConfigResponse>({
-      method: FEDERATION_BACKEND_METHODS.reloadCodexMcpConfig,
-      params: request,
-    });
-  }
-
   async controlActiveTurn(
     request: ControlActiveTurnRequest,
   ): Promise<ControlActiveTurnResponse> {
@@ -4294,84 +3703,12 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     });
   }
 
-  async resolveActiveTurn(
-    request: ResolveActiveTurnRequest,
-  ): Promise<ResolveActiveTurnResponse> {
-    return await this.rpc.request<ResolveActiveTurnResponse>({
-      method: FEDERATION_BACKEND_METHODS.resolveActiveTurn,
-      params: request,
-    });
-  }
-
-  async interruptTurn(
-    request: InterruptTurnRequest,
-  ): Promise<InterruptTurnResponse> {
-    return await this.rpc.request<InterruptTurnResponse>({
-      method: FEDERATION_BACKEND_METHODS.interruptTurn,
-      params: request,
-    });
-  }
-
-  async dismissFailedSubAgents(
-    request: DismissFailedSubAgentsRequest,
-  ): Promise<DismissFailedSubAgentsResponse> {
-    return await this.rpc.request<DismissFailedSubAgentsResponse>({
-      method: FEDERATION_BACKEND_METHODS.dismissFailedSubAgents,
-      params: request,
-    });
-  }
-
-  async stopSubAgent(
-    request: StopSubAgentRequest,
-  ): Promise<StopSubAgentResponse> {
-    return await this.rpc.request<StopSubAgentResponse>({
-      method: FEDERATION_BACKEND_METHODS.stopSubAgent,
-      params: request,
-    });
-  }
-
   async steerTurn(request: SteerTurnRequest & { mountCreatedThreads?: false }): Promise<SteerTurnResponse> {
     // The owner's steer handler resolves no attachment blobs, so steer input
     // gets only the link pass, not `prepareTurnInput`.
     return await this.rpc.request<SteerTurnResponse>({
       method: FEDERATION_BACKEND_METHODS.steerTurn,
       params: { ...request, input: this.qualifyThreadLinks(request.input) },
-    });
-  }
-
-  async setThreadExecutionMode(
-    request: SetThreadExecutionModeRequest,
-  ): Promise<SetThreadExecutionModeResponse> {
-    return await this.rpc.request<SetThreadExecutionModeResponse>({
-      method: FEDERATION_BACKEND_METHODS.setThreadExecutionMode,
-      params: request,
-    });
-  }
-
-  async queueThreadExecutionMode(
-    request: QueueThreadExecutionModeRequest,
-  ): Promise<QueueThreadExecutionModeResponse> {
-    return await this.rpc.request<QueueThreadExecutionModeResponse>({
-      method: FEDERATION_BACKEND_METHODS.queueThreadExecutionMode,
-      params: request,
-    });
-  }
-
-  async cancelThreadExecutionModeQueue(
-    request: CancelThreadExecutionModeQueueRequest,
-  ): Promise<CancelThreadExecutionModeQueueResponse> {
-    return await this.rpc.request<CancelThreadExecutionModeQueueResponse>({
-      method: FEDERATION_BACKEND_METHODS.cancelThreadExecutionModeQueue,
-      params: request,
-    });
-  }
-
-  async setAcpSessionRuntimeOption(
-    request: SetAcpSessionRuntimeOptionRequest,
-  ): Promise<SetAcpSessionRuntimeOptionResponse> {
-    return await this.rpc.request<SetAcpSessionRuntimeOptionResponse>({
-      method: FEDERATION_BACKEND_METHODS.setAcpSessionRuntimeOption,
-      params: request,
     });
   }
 
@@ -4418,15 +3755,6 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     }
   }
 
-  async setThreadModelSettings(
-    request: SetThreadModelSettingsRequest,
-  ): Promise<SetThreadModelSettingsResponse> {
-    return await this.rpc.request<SetThreadModelSettingsResponse>({
-      method: FEDERATION_BACKEND_METHODS.setThreadModelSettings,
-      params: request,
-    });
-  }
-
   async setThreadJobMonitorCreation(
     request: Omit<SetThreadJobMonitorCreationRequest, "federationTarget">,
   ): Promise<SetThreadJobMonitorCreationResponse> {
@@ -4441,33 +3769,6 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
       }
       throw error;
     }
-  }
-
-  async checkThreadBranchDrift(
-    request: CheckThreadBranchDriftRequest,
-  ): Promise<CheckThreadBranchDriftResponse> {
-    return await this.rpc.request<CheckThreadBranchDriftResponse>({
-      method: FEDERATION_BACKEND_METHODS.checkThreadBranchDrift,
-      params: request,
-    });
-  }
-
-  async updateThreadExpectedBranch(
-    request: UpdateThreadExpectedBranchRequest,
-  ): Promise<UpdateThreadExpectedBranchResponse> {
-    return await this.rpc.request<UpdateThreadExpectedBranchResponse>({
-      method: FEDERATION_BACKEND_METHODS.updateThreadExpectedBranch,
-      params: request,
-    });
-  }
-
-  async retainThreadBranchDrift(
-    request: RetainThreadBranchDriftRequest,
-  ): Promise<RetainThreadBranchDriftResponse> {
-    return await this.rpc.request<RetainThreadBranchDriftResponse>({
-      method: FEDERATION_BACKEND_METHODS.retainThreadBranchDrift,
-      params: request,
-    });
   }
 
   async submitServerRequest(
@@ -4504,24 +3805,6 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     });
   }
 
-  async approveGuardianDeniedAction(
-    request: ApproveGuardianDeniedActionRequest,
-  ): Promise<ApproveGuardianDeniedActionResponse> {
-    return await this.rpc.request<ApproveGuardianDeniedActionResponse>({
-      method: FEDERATION_BACKEND_METHODS.approveGuardianDeniedAction,
-      params: request,
-    });
-  }
-
-  async runCodexEnvironmentAction(
-    request: RunCodexEnvironmentActionRequest,
-  ): Promise<RunCodexEnvironmentActionResponse> {
-    return await this.rpc.request<RunCodexEnvironmentActionResponse>({
-      method: FEDERATION_BACKEND_METHODS.runCodexEnvironmentAction,
-      params: request,
-    });
-  }
-
   async listBackgroundTerminals(request: ListBackgroundTerminalsRequest): Promise<ListBackgroundTerminalsResponse> {
     try {
       return await this.rpc.request<ListBackgroundTerminalsResponse>({
@@ -4553,15 +3836,6 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     }
   }
 
-  async stopCodexEnvironmentAction(
-    request: StopCodexEnvironmentActionRequest,
-  ): Promise<StopCodexEnvironmentActionResponse> {
-    return await this.rpc.request<StopCodexEnvironmentActionResponse>({
-      method: FEDERATION_BACKEND_METHODS.stopCodexEnvironmentAction,
-      params: request,
-    });
-  }
-
   async setCodexThreadEnvironment(
     request: SetCodexThreadEnvironmentRequest,
   ): Promise<SetCodexThreadEnvironmentResponse> {
@@ -4569,15 +3843,6 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
       method: FEDERATION_BACKEND_METHODS.setCodexThreadEnvironment,
       params: request,
       timeoutMs: null,
-    });
-  }
-
-  async refreshDirectoryGitStatuses(
-    request: RefreshDirectoryGitStatusesRequest,
-  ): Promise<RefreshDirectoryGitStatusesResponse> {
-    return await this.rpc.request<RefreshDirectoryGitStatusesResponse>({
-      method: FEDERATION_BACKEND_METHODS.refreshDirectoryGitStatuses,
-      params: request,
     });
   }
 
@@ -4616,13 +3881,6 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     });
   }
 
-  async listRecentFileReferences(): Promise<ListRecentFileReferencesResponse> {
-    return await this.rpc.request<ListRecentFileReferencesResponse>({
-      method: FEDERATION_BACKEND_METHODS.listRecentFileReferences,
-      params: {},
-    });
-  }
-
   async recordRecentFileReferences(
     request: RecordRecentFileReferencesRequest,
   ): Promise<void> {
@@ -4632,56 +3890,11 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     });
   }
 
-  async listModelSettingsRecents(
-    request: ListModelSettingsRecentsRequest,
-  ): Promise<ListModelSettingsRecentsResponse> {
-    return await this.rpc.request<ListModelSettingsRecentsResponse>({
-      method: FEDERATION_BACKEND_METHODS.listModelSettingsRecents,
-      params: request,
-    });
-  }
-
   async recordModelSettingsRecent(
     request: RecordModelSettingsRecentRequest,
   ): Promise<void> {
     await this.rpc.request<void>({
       method: FEDERATION_BACKEND_METHODS.recordModelSettingsRecent,
-      params: request,
-    });
-  }
-
-  async attachDirectoryToThread(
-    request: AttachDirectoryToThreadRequest,
-  ): Promise<AttachDirectoryToThreadResponse> {
-    return await this.rpc.request<AttachDirectoryToThreadResponse>({
-      method: FEDERATION_BACKEND_METHODS.attachDirectoryToThread,
-      params: request,
-    });
-  }
-
-  async detachDirectoryFromThread(
-    request: DetachDirectoryFromThreadRequest,
-  ): Promise<DetachDirectoryFromThreadResponse> {
-    return await this.rpc.request<DetachDirectoryFromThreadResponse>({
-      method: FEDERATION_BACKEND_METHODS.detachDirectoryFromThread,
-      params: request,
-    });
-  }
-
-  async listWorktreeUnpublishedCommits(
-    request: ListWorktreeUnpublishedCommitsRequest,
-  ): Promise<ListWorktreeUnpublishedCommitsResponse> {
-    return await this.rpc.request<ListWorktreeUnpublishedCommitsResponse>({
-      method: FEDERATION_BACKEND_METHODS.listWorktreeUnpublishedCommits,
-      params: request,
-    });
-  }
-
-  async getWorktreeUnpublishedCommitDiff(
-    request: GetWorktreeUnpublishedCommitDiffRequest,
-  ): Promise<GetWorktreeUnpublishedCommitDiffResponse> {
-    return await this.rpc.request<GetWorktreeUnpublishedCommitDiffResponse>({
-      method: FEDERATION_BACKEND_METHODS.getWorktreeUnpublishedCommitDiff,
       params: request,
     });
   }
@@ -4792,66 +4005,10 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     return this.protocolEngine().renameThread(request);
   }
 
-  async openApplication(
-    request: OpenDesktopApplicationRequest,
-  ): Promise<OpenDesktopApplicationResponse> {
-    return await this.rpc.request<OpenDesktopApplicationResponse>({
-      method: FEDERATION_BACKEND_METHODS.openApplication,
-      params: request,
-    });
-  }
-
   async applicationWorkspaceExists(targetPath: string): Promise<boolean> {
     return await this.rpc.request<boolean>({
       method: FEDERATION_BACKEND_METHODS.applicationWorkspaceExists,
       params: { targetPath },
-    });
-  }
-
-  async readApplications(): Promise<DesktopApplicationsSnapshot> {
-    return await this.rpc.request<DesktopApplicationsSnapshot>({
-      method: FEDERATION_BACKEND_METHODS.readApplications,
-      params: {},
-    });
-  }
-
-  async readMessagingPlatformStatuses(): Promise<MessagingPlatformStatus[]> {
-    return await this.rpc.request<MessagingPlatformStatus[]>({
-      method: FEDERATION_BACKEND_METHODS.readMessagingPlatformStatuses,
-      params: {},
-    });
-  }
-
-  async readPwrSnapConnectionStatus(): Promise<PwrSnapConnectionStatus> {
-    return await this.rpc.request<PwrSnapConnectionStatus>({
-      method: FEDERATION_BACKEND_METHODS.readPwrSnapConnectionStatus,
-      params: {},
-    });
-  }
-
-  async getLoadStatus(): Promise<FederationLoadStatus> {
-    return await this.rpc.request<FederationLoadStatus>({
-      method: FEDERATION_BACKEND_METHODS.getLoadStatus,
-      params: {},
-      timeoutMs: FEDERATION_LOAD_STATUS_TIMEOUT_MS,
-    });
-  }
-
-  async trustCodexProject(
-    request: TrustCodexProjectRequest,
-  ): Promise<TrustCodexProjectResponse> {
-    return await this.rpc.request<TrustCodexProjectResponse>({
-      method: FEDERATION_BACKEND_METHODS.trustCodexProject,
-      params: request,
-    });
-  }
-
-  async setCelestialIcon(
-    request: SetCelestialIconRequest,
-  ): Promise<SetCelestialIconResponse> {
-    return await this.rpc.request<SetCelestialIconResponse>({
-      method: FEDERATION_BACKEND_METHODS.setCelestialIcon,
-      params: request,
     });
   }
 

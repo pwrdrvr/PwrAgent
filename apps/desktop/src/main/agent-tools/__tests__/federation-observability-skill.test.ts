@@ -11,7 +11,7 @@ describe("federation-observability skill", () => {
     expect(PWRAGENT_NATIVE_SKILLS.map((entry) => entry.name)).toContain("federation-observability");
   });
 
-  it("references only real federation observability tools and exported OTLP metric names", () => {
+  it("references only real federation observability tools and exported OTLP metric names", async () => {
     const body = skill!.body;
     expect(body).toContain("get_federation_telemetry");
     expect(body).toContain("configure_federation_observability");
@@ -47,12 +47,23 @@ describe("federation-observability skill", () => {
       error: "ERR_OVERLOADED_BUSY",
     });
     exporter.recordRefusal({ peerId: "peer-1", reason: "contained_egress", surface: "egress" });
+    await exporter.traceRequest("peer-1", {
+      kind: "request",
+      id: "queue-read",
+      protocolVersion: 1,
+      sourceInstanceId: "peer-1",
+      targetInstanceId: "peer-2",
+      createdAt: 1_700_000_000_000,
+      method: "operatorRequests.list",
+      params: { backend: "codex", threadId: "thread-1" },
+    }, async () => ({ status: "relayed", targetInstanceId: "peer-2" }));
+    exporter.operatorQueue("peer-2", "list", "thread", 1);
 
     const emittedMetrics = new Set(
       exporter.buildMetricsPayload().resourceMetrics[0].scopeMetrics[0].metrics.map((m) => m.name),
     );
-    const documentedMetrics = [...body.matchAll(/`(pwragent\.federation\.[a-z0-9._]+)`/gu)].map(([, m]) => m);
-    expect(documentedMetrics.length).toBeGreaterThanOrEqual(8);
+    const documentedMetrics = [...body.matchAll(/`(pwragent\.(?:federation|operator\.queue)\.[a-z0-9._]+)`/gu)].map(([, m]) => m);
+    expect(new Set(documentedMetrics).size).toBeGreaterThanOrEqual(13);
     for (const metricName of documentedMetrics) {
       expect(emittedMetrics.has(metricName), metricName).toBe(true);
     }

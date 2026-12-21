@@ -26,7 +26,7 @@ import {
   isTailscaleUlaIpv6,
   type FederationInterfaceAddress,
 } from "./federation-advertised-endpoints";
-import { getDesktopFederationRuntime } from "./federation-runtime";
+import { getGatewayOwner } from "./owner-access";
 
 export const PWRAGENT_TAILSCALE_PATH = "/pwragent-federation";
 const COMMAND_TIMEOUT_MS = 15_000;
@@ -1226,7 +1226,7 @@ async function pathExists(target: string): Promise<boolean> {
 }
 
 async function verifyPwrAgentListener(listenPort: number): Promise<void> {
-  const health = await getDesktopFederationRuntime().health();
+  const health = await getGatewayOwner().health();
   if (!isListenerReachableByTailscaleServe(health.listenUrl, listenPort)) {
     throw new Error(
       `Federation isn't listening on port ${listenPort} yet. Save federation settings, then try again.`,
@@ -1236,7 +1236,7 @@ async function verifyPwrAgentListener(listenPort: number): Promise<void> {
 
 async function readDefaultExpectedListenPort(): Promise<number | undefined> {
   try {
-    const runtime = getDesktopFederationRuntime();
+    const runtime = getGatewayOwner();
     const loopbackPort = runtime.loopbackListenPort();
     if (loopbackPort !== undefined) return loopbackPort;
     const health = await runtime.health();
@@ -1264,7 +1264,7 @@ async function clearPublicUrlIfMatchingDefault(serveUrl: string): Promise<void> 
     await settings.writeConfigPatchTargeted({
       federation: { publicUrl: "" },
     });
-    await getDesktopFederationRuntime().restart();
+    await getGatewayOwner().restart();
   } catch {
     // Non-fatal migration cleanup: Serve removal already succeeded.
   }

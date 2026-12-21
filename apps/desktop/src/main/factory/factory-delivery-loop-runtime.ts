@@ -461,6 +461,7 @@ export interface FactoryDeliveryLoopRuntimeOptions {
 }
 
 export interface FactoryDeliveryLoopRuntime {
+  inspectWorktreePool(projectKey: string): Promise<FactoryWorktreePoolSnapshot>;
   enrollDryRun(args: { projectKey: string; linearTeamKey?: string; linearProjectId?: string }): Promise<FactoryDeliveryLoopConfig>;
   command(rawRequest: unknown): Promise<FactoryDeliveryLoopSnapshot>;
   readLinearScopeOptions(rawTeamKey?: unknown): Promise<FactoryLinearScopeOptions>;
@@ -2179,6 +2180,8 @@ function applyPlannedActionToIssue(
   };
 }
 
+class SupersededFactoryOwnershipError extends Error {}
+
 const PAUSED_BLOCKER = {
   check: "paused", detail: "The delivery loop is paused.", fix: "go_live",
 } as const satisfies FactoryDeliveryLoopBlocker;
@@ -2216,7 +2219,14 @@ export function createFactoryDeliveryLoopRuntime(
   const leaseTtlMs = Math.max(1_000, options.leaseTtlMs ?? DEFAULT_FACTORY_LEASE_TTL_MS);
   const leaseGraceMs = Math.max(0, options.leaseGraceMs ?? DEFAULT_FACTORY_LEASE_GRACE_MS);
   const inFlightByProject = new Set<string>();
-  const lastRepoThreadsByProject = new Map<string, readonly FactoryRepoThread[]>();
+  // Snapshot reads may overlap a tick or adoption. Order evidence by when
+  // each read started, independently of the order in which peers replied.
+  let repoReadSequence = 0;
+  const repoReads = new Map<string, {
+    settled: number;
+    verified: number;
+    threads: readonly FactoryRepoThread[];
+  }>();
   let dispatchRunSeq = 0;
   let schedulerTimer: ReturnType<typeof setInterval> | undefined;
   let stopped = false;
@@ -2439,10 +2449,29 @@ export function createFactoryDeliveryLoopRuntime(
     };
   }
 
-  async function observeRepoThreads(projectKey: string): Promise<readonly FactoryRepoThread[]> {
-    const threads = await options.readRepoThreads?.(projectKey) ?? [];
-    lastRepoThreadsByProject.set(projectKey, threads);
-    return threads;
+  async function observeRepoThreads(projectKey: string) {
+    const sequence = ++repoReadSequence;
+    const state = repoReads.get(projectKey) ?? { settled: 0, verified: 0, threads: [] };
+    repoReads.set(projectKey, state);
+    try {
+      const threads = await options.readRepoThreads?.(projectKey) ?? [];
+      if (sequence > state.verified) {
+        state.verified = sequence;
+        state.threads = threads;
+      }
+      return {
+        threads: state.threads,
+        assertCurrent() {
+          if (options.readRepoThreads && state.settled > sequence) {
+            throw new SupersededFactoryOwnershipError("Factory ownership was rechecked during delivery. Refresh and try again.");
+          }
+        },
+      };
+    } finally {
+      // A newer failed read also fences old authority, but cannot erase the
+      // last complete inventory used for display.
+      state.settled = Math.max(state.settled, sequence);
+    }
   }
 
   function projectOwnership(
@@ -2634,10 +2663,10 @@ export function createFactoryDeliveryLoopRuntime(
 
     let threads: readonly FactoryRepoThread[];
     try {
-      threads = await observeRepoThreads(input.projectKey);
+      threads = (await observeRepoThreads(input.projectKey)).threads;
     } catch (error) {
       runSignal.throwIfAborted();
-      threads = lastRepoThreadsByProject.get(input.projectKey) ?? [];
+      threads = repoReads.get(input.projectKey)?.threads ?? [];
       syncWarnings.push(`Factory thread ownership could not be verified: ${error instanceof Error ? error.message : String(error)}`);
     }
     const ownership = projectOwnership(input.projectKey, currentIssues, threads, openPullRequests);
@@ -2819,6 +2848,12 @@ export function createFactoryDeliveryLoopRuntime(
     };
 
     const preTickLeaseMutations = new Map<string, FactoryDeliveryLoopIssueInput>();
+    const saveReconciledLeases = () => {
+      if (!preTickLeaseMutations.size) return;
+      assertCurrentScope();
+      store.saveIssuesBatch(input.projectKey, [...preTickLeaseMutations.values()]);
+      lastSyncedIssuesByProject.delete(input.projectKey);
+    };
     if (
       currentRefineryEpoch > 0
       && lastReconciledRefineryEpochByProject.get(input.projectKey) !== currentRefineryEpoch
@@ -2843,10 +2878,7 @@ export function createFactoryDeliveryLoopRuntime(
           preTickLeaseMutations.set(mutated.id, mutated);
         }
         if (!handoff.readyForAdmission) {
-          if (preTickLeaseMutations.size > 0) {
-            store.saveIssuesBatch(input.projectKey, [...preTickLeaseMutations.values()]);
-            lastSyncedIssuesByProject.delete(input.projectKey);
-          }
+          saveReconciledLeases();
           const detail = `Refinery handoff (epoch ${currentRefineryEpoch}) is holding admission fail-closed until ${handoff.heldUncertainCount} active remote lease(s) are reconciled.`;
           const reconcilingTick: FactoryDeliveryLoopTickResult = {
             ...tick,
@@ -2918,12 +2950,25 @@ export function createFactoryDeliveryLoopRuntime(
     // Re-evaluate planned actions if Refinery handoff reconciliation or stale-lease
     // reclamation mutated issue lease/task state before port execution.
     const mayDispatch = tick.actions.some((action) => !action.deferredByTickCap && action.action.startsWith("dispatch_"));
+    let dispatchInventory: Awaited<ReturnType<typeof observeRepoThreads>> | undefined;
     if (preTickLeaseMutations.size > 0 || (mayDispatch && options.readRepoThreads)) {
       // Authority and lease reconciliation can await other owners. Refresh
       // the thread inventory once after those waits, before any dispatch port.
-      const latestThreads = mayDispatch && options.readRepoThreads
-        ? await observeRepoThreads(input.projectKey)
-        : threads;
+      if (options.readRepoThreads) {
+        try {
+          dispatchInventory = await observeRepoThreads(input.projectKey);
+        } catch (error) {
+          // Reconciliation may already have released CPU checkouts. Persist
+          // only those changes before leaving the normal live write path.
+          saveReconciledLeases();
+          runSignal.throwIfAborted();
+          eligibleIssues = scopedCandidates();
+          const detail = `Factory thread ownership could not be verified: ${error instanceof Error ? error.message : String(error)}`;
+          syncWarnings.push(detail);
+          return finishBlocked({ check: "sync", detail, fix: "retry_sync" });
+        }
+      }
+      const latestThreads = dispatchInventory?.threads ?? threads;
       runSignal.throwIfAborted();
       requireLease();
       if (hydratedFromSync) {
@@ -2992,6 +3037,7 @@ export function createFactoryDeliveryLoopRuntime(
     let finishDispatch: (() => void) | undefined;
     const reserveDispatch = () => {
       assertCurrentScope();
+      dispatchInventory?.assertCurrent();
       finishDispatch ??= options.reserveDispatch?.();
     };
     function acquireDispatchLease(
@@ -3243,6 +3289,7 @@ export function createFactoryDeliveryLoopRuntime(
                 assertCurrentScope();
                 let result: FactoryDeliveryLoopDispatchResult | void;
                 try {
+                  dispatchInventory?.assertCurrent();
                   result = await ports.dispatchTask({
                     projectKey: input.projectKey,
                     action: planned,
@@ -3252,11 +3299,10 @@ export function createFactoryDeliveryLoopRuntime(
                     config,
                   });
                 } catch (error) {
-                  dispatchFailure ??= {
-                    check: "harness",
-                    detail: error instanceof Error ? error.message : String(error),
-                    fix: "configure_harness",
-                  };
+                  const detail = error instanceof Error ? error.message : String(error);
+                  dispatchFailure ??= error instanceof SupersededFactoryOwnershipError
+                    ? { check: "sync", detail, fix: "retry_sync" }
+                    : { check: "harness", detail, fix: "configure_harness" };
                   throw error;
                 }
                 if (result && typeof result === "object") {
@@ -3705,7 +3751,9 @@ export function createFactoryDeliveryLoopRuntime(
       if (synced?.warnings?.length) {
         throw new Error(`Factory could not verify the tracker issues. ${synced.warnings.join(" ")}`);
       }
-      const threads = await observeRepoThreads(projectKey);
+      const inventory = await observeRepoThreads(projectKey);
+      inventory.assertCurrent();
+      const { threads } = inventory;
       signal.throwIfAborted();
       requireLease();
       const current = mergeStoredConfig(projectKey, store.readConfig(projectKey), policy, policyTeamKey);
@@ -3835,7 +3883,9 @@ export function createFactoryDeliveryLoopRuntime(
       const projected = readyFrontIdsOverride !== undefined
         ? { issues: scoped, readyFrontIds: readyFrontIdsOverride }
         : projectIssuesWithDag(cmd.projectKey, scoped);
-      const threads = cmd.cached ? lastRepoThreadsByProject.get(cmd.projectKey) ?? [] : await observeRepoThreads(cmd.projectKey);
+      const threads = cmd.cached
+        ? repoReads.get(cmd.projectKey)?.threads ?? []
+        : (await observeRepoThreads(cmd.projectKey)).threads;
       const ownership = projectOwnership(cmd.projectKey, projected.issues, threads);
       const cachedTick = lastTickByProject.get(cmd.projectKey) ?? (
         projected.issues.length > 0
@@ -4442,7 +4492,7 @@ export function createFactoryDeliveryLoopRuntime(
     const projected = projectIssuesWithDag(cmd.projectKey, restrictLinearIntake(
       nextConfig, baseIssues, observed?.scope === linearScopeKey(nextConfig) ? observed.ids : undefined,
     ));
-    const ownership = projectOwnership(cmd.projectKey, projected.issues, lastRepoThreadsByProject.get(cmd.projectKey) ?? []);
+    const ownership = projectOwnership(cmd.projectKey, projected.issues, repoReads.get(cmd.projectKey)?.threads ?? []);
     const tick = projected.issues.length > 0
       ? evaluateDeliveryLoopTick({
         config: { ...nextConfig, enrolled: true },
@@ -4473,6 +4523,10 @@ export function createFactoryDeliveryLoopRuntime(
 
   return {
     command,
+    async inspectWorktreePool(projectKey) {
+      if (!options.worktreePool) throw new Error("Factory worktree pool is unavailable.");
+      return options.worktreePool.inspect(projectKey);
+    },
     readLinearScopeOptions: async (rawTeamKey) => {
       const teamKey = rawTeamKey === undefined ? undefined : requireText(rawTeamKey, "Linear team", 64);
       return await options.readLinearScopeOptions?.(teamKey, abortController.signal) ?? {};

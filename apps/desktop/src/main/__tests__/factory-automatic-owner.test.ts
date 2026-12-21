@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import * as runtime from "../storage/desktop-runtime-storage";
 import * as registry from "../app-server/backend-registry";
+import * as launchCheckout from "../factory/factory-launch-checkout";
 import * as admission from "../storage/factory-admission-storage";
 import { automaticFixture } from "./helpers/factory-automatic-fixture";
 import { resolveEffectiveProjectWorkflow } from "@pwragent/shared/factory-workflow";
@@ -29,8 +30,10 @@ it("the real owner wakes for an automatic investigation before Open PR", () => {
   vi.spyOn(leases, "getExistingRuntimeLeaseManager").mockReturnValue({
     snapshot: () => ({ leaseHeld: true }),
   } as unknown as ReturnType<typeof leases.getExistingRuntimeLeaseManager>);
+  const { item, library, setup } = automaticFixture();
+  const config = { tracking: { [projectKey]: true }, projectPolicies: { [projectKey]: setup.localPolicy }, workflowLibrary: library };
   vi.spyOn(settings, "getExistingDesktopConfigStore").mockReturnValue({
-    read: () => ({ tracking: { [projectKey]: true }, projectPolicies: { [projectKey]: { autopilotMode: "semi_auto" } } }),
+    read: () => config,
   } as unknown as ReturnType<typeof settings.getExistingDesktopConfigStore>);
   const owner = appServerService as unknown as {
     factoryLaunchScheduler: { request(): void };
@@ -38,10 +41,24 @@ it("the real owner wakes for an automatic investigation before Open PR", () => {
   };
   const request = vi.fn();
   owner.factoryLaunchScheduler = { request };
-  owner.scheduleAutomaticFactorySteps([{
-    projectKey, backend: "codex", threadId: "ordinary", headOid, workflowId: "pr-late", prMode: "late",
-    git: { baseTipCommit: baseOid }, disposition: { auto: true, nextStep: { step } },
-  } as FactoryLocalItem]);
+  const ready = item();
+  const peer = { ...ready, peer: { instanceId: "remote", instanceLabel: "Peer" } };
+  const held = { ...ready, run: {
+    backend: ready.backend, threadId: ready.threadId, workflowId: ready.workflowId,
+    heldUntil: Number.MAX_SAFE_INTEGER, updatedAt: 1, done: [], resumedGates: [],
+  } };
+  owner.scheduleAutomaticFactorySteps([peer, held, { ...ready, ownerProjectKey: "directory:/other" }]);
+  config.tracking[projectKey] = false;
+  owner.scheduleAutomaticFactorySteps([ready]);
+  config.tracking[projectKey] = true;
+  setup.automation.paused = true;
+  owner.scheduleAutomaticFactorySteps([ready]);
+  setup.automation.paused = false;
+  setup.automation.excludedThreadRefs.push(ready.threadRef);
+  owner.scheduleAutomaticFactorySteps([ready]);
+  setup.automation.excludedThreadRefs.length = 0;
+  expect(request).not.toHaveBeenCalled();
+  owner.scheduleAutomaticFactorySteps([peer, held, ready]);
   expect(request).toHaveBeenCalledOnce();
 });
 
@@ -90,12 +107,13 @@ it("starts without a Factory window and rechecks a real linked checkout and the 
     let active = true;
     let granted = true;
     let status = "in_progress";
+    let latestTurnId = "implement";
     const backend = {
       listThreads: async () => [thread], isRestartGateClosed: () => false, getStartupProviderRefreshStatus: () => ({ state: "ready" }),
       getActiveTurnForThread: () => active ? "implement" : undefined, reviewsInProgress: () => [],
       stackThreadActive: () => active, threadSettleBusy: () => undefined, resolvePausedThreadProject: () => undefined,
       resolveThreadWorkspaceCwd: async () => linked, isThreadLocked: async () => false,
-      readThread: async () => ({ replay: { entries: [{ turn: { id: "implement", status } }] } }),
+      readThread: async () => ({ replay: { entries: [{ turn: { id: latestTurnId, status } }] } }),
     };
     vi.spyOn(registry, "getDesktopBackendRegistry").mockReturnValue(backend as never);
     vi.spyOn(leases, "getExistingRuntimeLeaseManager").mockReturnValue({ snapshot: () => ({ leaseHeld: granted }) } as never);
@@ -181,7 +199,41 @@ it("starts without a Factory window and rechecks a real linked checkout and the 
     const published = ports.store.get(identity.backend, identity.threadId)!;
     expect(published.done.at(-1)).toMatchObject({ prNumber: 88, prUrl: "https://example.com/pull/88" });
     const interrupted = events.find((input) => input.step.kind === "verify")!.item.run!;
-    expect(ports.store.compareAndSet(published, interrupted)).toBe(true);
+    // A failed implementing turn can settle only its own claimed prompt or
+    // repair. Failed unrelated turns cannot settle or authorize anything.
+    // Reuse the checkout already verified above while varying terminal metadata.
+    const checkout = vi.spyOn(launchCheckout, "confirmFactoryLaunchCheckout").mockResolvedValue(undefined);
+    const read = () => ports.store.get(identity.backend, identity.threadId);
+    const claims = events.slice(0, 2).map((input) => input.item.run!);
+    events.length = 0;
+    for (const claim of claims) {
+      for (status of ["failed", "interrupted", "cancelled"]) {
+        const turnId = claim.running!.stepId === "review" ? "repair" : "investigation";
+        const running = { ...claim, running: { ...claim.running!, turnId } };
+        expect(ports.store.compareAndSet(read(), running)).toBe(true);
+        latestTurnId = "unrelated";
+        await appServerService.requestFactoryLaunch();
+        expect(read()).toEqual(running);
+        latestTurnId = turnId;
+        await appServerService.requestFactoryLaunch();
+        const stopped = read()!;
+        expect(stopped.running).toBeUndefined();
+        expect(stopped.failed).toMatchObject({ stepId: claim.running!.stepId, reason: expect.stringContaining(status) });
+        await appServerService.requestFactoryLaunch();
+        expect(read()).toEqual(stopped);
+        expect(events).toEqual([]);
+      }
+    }
+    checkout.mockRestore();
+    expect(ports.store.compareAndSet(read(), interrupted)).toBe(true);
+    // Restart may recover a claim, but it cannot use an idle thread as
+    // permission for effects after a newer unsuccessful or unknown turn.
+    events.length = 0;
+    for (status of ["failed", "cancelled", ""]) {
+      await appServerService.requestFactoryLaunch();
+      expect(events).toEqual([]);
+      expect(ports.store.get(identity.backend, identity.threadId)).toEqual(interrupted);
+    }
     git(linked, "commit", "--allow-empty", "-m", "Work after a cancelled turn");
     for (status of ["failed", "cancelled"]) {
       await appServerService.requestFactoryLaunch();
@@ -331,4 +383,75 @@ it("normal Factory rows keep primary checkout changes when the execution worktre
   expect(await host.hydrateFactoryLocalThreadSummaries([thread], backend, true)).toMatchObject([{
     factoryTurnCwd: "/secondary", gitWorkingState: { dirtyFiles: 7 },
   }]);
+});
+
+it.each([4, 8, 16])("coalesces %i desktop notifications through rebase, failed checks, restart and new work", async (size) => {
+  const { item, library, projectKey: key, ports, setup, checkout, events, activity } = automaticFixture();
+  const config = { tracking: { [key]: true }, projectPolicies: { [key]: setup.localPolicy }, workflowLibrary: library };
+  vi.spyOn(settings, "getExistingDesktopConfigStore").mockReturnValue({ read: () => config } as never);
+  vi.spyOn(admission, "createFactoryWorkflowRunStorage").mockReturnValue(ports.store as never);
+  vi.spyOn(leases, "getExistingRuntimeLeaseManager").mockReturnValue({ snapshot: () => ({ leaseHeld: true }) } as never);
+  vi.spyOn(registry, "getDesktopBackendRegistry").mockReturnValue({
+    isRestartGateClosed: () => false, getStartupProviderRefreshStatus: () => ({ state: "ready" }),
+    stackThreadActive: () => activity.agentRunning, threadSettleBusy: () => false, resolvePausedThreadProject: () => false,
+  } as never);
+  const original = checkout.headOid;
+  const rebased = "c".repeat(40);
+  const revised = "d".repeat(40);
+  const complete = ports.owner.advance;
+  ports.owner.advance = async (input) => {
+    const result = await complete(input);
+    if (input.step.kind === "rebase" && input.headOid === original && result.status === "completed") {
+      checkout.headOid = rebased;
+      result.evidence.headOid = rebased;
+    }
+    if (input.step.kind === "verify" && input.headOid === rebased) return { status: "blocked", reason: "Lint failed" };
+    return result;
+  };
+  const inventory = vi.fn(async () => [item()]);
+  function start() {
+    resetAppServerServiceForTests();
+    const host = appServerService as unknown as {
+      ownerNavigationActive: boolean;
+      readLocalOnlyFactoryItems: typeof inventory;
+      confirmFactoryLaunch: typeof ports.confirm;
+      factoryLaunchScheduler: { drain(): Promise<void> };
+      scheduleAutomaticFactorySteps(items: FactoryLocalItem[]): void;
+    };
+    host.ownerNavigationActive = true;
+    host.readLocalOnlyFactoryItems = inventory;
+    host.confirmFactoryLaunch = ports.confirm;
+    appServerService.installFactoryLaunchOwner(ports.owner);
+    return host;
+  }
+  activity.agentRunning = true;
+  let host = start();
+  const wake = async (row: FactoryLocalItem) => {
+    for (let i = 0; i < size; i++) host.scheduleAutomaticFactorySteps([row]);
+    await host.factoryLaunchScheduler.drain();
+  };
+  try {
+    await host.factoryLaunchScheduler.drain();
+    activity.agentRunning = false;
+    const stale = item();
+    await wake(stale);
+    expect(item().run?.failed?.reason).toBe("Lint failed");
+    appServerService.preparePrPollingShutdown();
+    host = start();
+    await host.factoryLaunchScheduler.drain();
+    await wake(stale);
+    expect(events.some((event) => event.step.kind === "open_pr")).toBe(false);
+    checkout.headOid = revised;
+    await wake(item());
+    await wake(stale);
+    const steps = (head: string) => events.filter((event) => event.headOid === head).map((event) => event.step.id);
+    expect(steps(original)).toEqual(["investigate", "review", "rebase"]);
+    expect(steps(rebased)).toEqual(["investigate", "review", "rebase", "verify"]);
+    expect(steps(revised)).toEqual(["investigate", "review", "rebase", "verify", "open_pr"]);
+    // One discovery per admitted step plus startup and stale bursts, independent of burst length.
+    if (process.env.FACTORY_LAUNCH_METRICS === "1") console.info({ size, effects: events.length, inventories: inventory.mock.calls.length });
+    expect(inventory.mock.calls.length).toBeLessThanOrEqual(events.length + 4);
+  } finally {
+    appServerService.preparePrPollingShutdown();
+  }
 });

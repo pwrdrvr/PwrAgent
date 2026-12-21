@@ -59,6 +59,67 @@ it("discards a response that arrives after revocation and rejects competing owne
   expect(catalog.hasClaim("lab:one")).toBe(false);
 });
 
+it("reuses only unchanged operator pages, even with a stable owner generation and epoch", async () => {
+  const keys = Array.from({ length: 5 }, (_, i) => `lab:key-${i}`);
+  const pages: number[] = [];
+  let changed = false;
+  const catalog = new CheckoutPeerCatalog(() => new Map([["owner", "connected"]]), async <T>(id: string, input: unknown) => {
+    const request = input as { offset: number; ifRevision?: string; subject?: unknown; publicationKey?: string };
+    if (request.subject || request.publicationKey) expect(request.ifRevision).toBeUndefined();
+    const reply = catalogPage("session", keys, request.offset, key => {
+      const row = view(id, key);
+      if (changed && key === keys[4]) row.resource.displayName = "Changed";
+      return row;
+    }, request.ifRevision);
+    pages.push(reply.views?.length ?? 0);
+    return reply as T;
+  }, () => 1);
+  expect((await catalog.refresh()).size).toBe(5);
+  expect((await catalog.refresh()).size).toBe(5);
+  changed = true;
+  expect((await catalog.refresh()).get(keys[4]!)?.view.resource.displayName).toBe("Changed");
+  expect(pages).toEqual([4, 1, 0, 0, 0, 1]);
+  await catalog.refresh({ backend: "codex", threadId: "thread" });
+  await catalog.probePublication("lab:other");
+  catalog.connectionLost("owner");
+  await catalog.refresh();
+  expect(pages.slice(-6)).toEqual([4, 1, 4, 1, 4, 1]);
+});
+
+it("drops the page validator after an inconsistent unchanged response", async () => {
+  let generation = "old";
+  const validators: unknown[] = [];
+  const catalog = new CheckoutPeerCatalog(() => new Map([["owner", "connected"]]), async <T>(id: string, input: unknown) => {
+    const { ifRevision } = input as { ifRevision: string };
+    validators.push(ifRevision);
+    const reply = catalogPage("old", ["lab:one"], 0, key => view(id, key), ifRevision);
+    return { ...reply, generation } as T;
+  }, () => 1);
+  await catalog.refresh();
+  generation = "new";
+  expect((await catalog.refresh()).get("lab:one")?.view.authority.status).toBe("unreachable");
+  await catalog.refresh();
+  expect(validators).toEqual(["", expect.stringMatching(/.+/), ""]);
+});
+
+it.each([1, 2, 4])("keeps the authority poll cadence with compact unchanged responses for %i peers", async count => {
+  const peers = new Map(Array.from({ length: count }, (_, i) => [String(i), "connected"] as const));
+  let bytes = 0, fullBytes = 0, polls = 0;
+  const catalog = new CheckoutPeerCatalog(() => peers, async <T>(id: string, input: unknown) => {
+    const request = input as { ifRevision: string };
+    const row = view(id, "lab:key-" + id);
+    const reply = catalogPage("session", [row], 0, item => item, request.ifRevision);
+    const full = catalogPage("session", [row], 0, item => item);
+    polls++;
+    bytes += Buffer.byteLength(JSON.stringify([request, reply]));
+    fullBytes += Buffer.byteLength(JSON.stringify([{ ...request, ifRevision: undefined }, full]));
+    return reply as T;
+  }, () => 1);
+  for (let tick = 0; tick < 30; tick++) expect((await catalog.refresh()).size).toBe(count);
+  expect(polls).toBe(30 * count);
+  expect(bytes).toBeLessThan(fullBytes / 2);
+});
+
 it("fetches each owner in bounded pages, and caches a confirmed empty catalog", async () => {
   const peers = new Map<string, "connected">([["one", "connected"], ["two", "connected"], ["empty", "connected"]]);
   const calls = new Map<string, number>();

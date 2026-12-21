@@ -313,7 +313,7 @@ import {
   federationWindowTargetForWebContents,
   isFederationWindowWebContents,
 } from "../window";
-import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
+import { getProjectionOwner } from "../../federation/owner-access";
 import { manageRemoteThreadPrWatches, readThreadPrWatchesRemoteTarget } from "../../pr-status/thread-pr-watches-federation";
 
 import { getDesktopNavigationQueryPool } from "../../app-server/navigation-query-pool";
@@ -483,7 +483,7 @@ export function registerAppServerIpcHandlers(
     // A peer's thread is managed on its owner, from any window.
     const remoteTarget = readThreadPrWatchesRemoteTarget(request);
     if (remoteTarget && request.action !== "active") {
-      return await manageRemoteThreadPrWatches(request, remoteTarget, getDesktopFederationRuntime());
+      return await manageRemoteThreadPrWatches(request, remoteTarget, getProjectionOwner());
     }
     if (isFederationWindowWebContents(event.sender)) {
       return {
@@ -542,7 +542,7 @@ export function registerAppServerIpcHandlers(
           error: { code: "federation_unsupported", message: "A peer's pending wakes come with its thread detail." },
         };
       }
-      const runtime = getDesktopFederationRuntime();
+      const runtime = getProjectionOwner();
       const owner = { backend: request.backend, threadId: request.threadId };
       return await stopRemoteThreadPendingWake({
         cancelPrWatch: async (watchId) => {
@@ -1045,7 +1045,7 @@ export function registerAppServerIpcHandlers(
     dependencies: async thread => (await appServerService.manageThreadDependencies({
       action: "list", backend: thread.source, threadId: thread.id,
     })).dependencies,
-    peers: () => getDesktopFederationRuntime().listVisiblePeers().map(peer => ({
+    peers: () => getProjectionOwner().listVisiblePeers().map(peer => ({
       peerId: peer.instanceId, displayName: peer.label, coreFeatures: 0n,
       domainProfiles: new Map(), statusFlags: peer.status === "connected" ? 1 : 0,
     })),
@@ -1055,13 +1055,13 @@ export function registerAppServerIpcHandlers(
   ipcMain.handle("pwf3:thread.describe", (event, bytes: Uint8Array) => {
     const target = federationWindowTargetForWebContents(event.sender);
     return describeThreadIpc(bytes, async request => target
-      ? getDesktopFederationRuntime().describePwf3Thread(target, request)
+      ? getProjectionOwner().describePwf3Thread(target, request)
       : { ok: true, value: await collections.describe(request, AbortSignal.timeout(5000)) });
   });
   ipcMain.handle("pwf3:collection.read", async (event, bytes: Uint8Array) => {
     const target = federationWindowTargetForWebContents(event.sender);
     if (target) {
-      return readRemoteCollectionIpc(bytes, request => getDesktopFederationRuntime().readPwf3Collection(target, request));
+      return readRemoteCollectionIpc(bytes, request => getProjectionOwner().readPwf3Collection(target, request));
     }
     return readCollectionIpc(collections, getDesktopNavigationQueryPool(), bytes);
   });
@@ -1906,7 +1906,7 @@ export function registerAppServerIpcHandlers(
   ipcMain.removeHandler(NAVIGATION_RENDER_TRANSCRIPT_PDF_COVER_CHANNEL);
   ipcMain.handle(NAVIGATION_READ_TRANSCRIPT_AUDIO_CHANNEL, async (event, request: ReadTranscriptAudioRequest) => {
     if (request?.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
-      return await getDesktopFederationRuntime().remoteBackend(request.federationTarget).readTranscriptAudio(request);
+      return await getProjectionOwner().remoteBackend(request.federationTarget).readTranscriptAudio(request);
     }
     if (isFederationWindowWebContents(event?.sender)) throw new Error("Audio must be read on its owner.");
     return await readRetainedTranscriptAudio(request);
@@ -1920,7 +1920,7 @@ export function registerAppServerIpcHandlers(
       // The retained copy lives with the thread's owner, so a peer thread's
       // cover is rendered there.
       if (request?.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
-        return await getDesktopFederationRuntime()
+        return await getProjectionOwner()
           .remoteBackend(request.federationTarget)
           .renderTranscriptPdfCover({ path: request.path });
       }
@@ -1968,7 +1968,7 @@ export function registerAppServerIpcHandlers(
         const onDestroyed = () => controller.abort(new Error("PDF viewer window closed."));
         sender?.once?.("destroyed", onDestroyed);
         try {
-          return await getDesktopFederationRuntime()
+          return await getProjectionOwner()
             .remoteBackend(request.federationTarget)
             .readTranscriptPdfBytes(
               { path: request.path },

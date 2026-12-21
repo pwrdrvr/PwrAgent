@@ -201,6 +201,12 @@ async function digest(data: Uint8Array<ArrayBuffer>) {
 
 // WebCrypto implementation of the fixed Connect profile of PWF3 §3.2.4.
 // Never sign a client identity until the encrypted server proof matches the pin.
+// One live thread feed change, in feed order. A fresh turn ends the
+// previous one. A repeated turn ID with no items marks its completion.
+export type LiveChange =
+  | { kind: "turn"; turnId: string; fresh: boolean }
+  | { kind: "item"; turnId: string; id: string; role: string; origin: DetCbor | undefined; text: string; fresh: boolean };
+
 export interface ViewerSocket extends EventTarget {
   readonly protocol: string;
   readonly bufferedAmount: number;
@@ -744,6 +750,55 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         if (!sameTurn) offsets.clear();
         turnId = turn.get(1);
         offsets.set(id, offset + encoder.encode(text).length);
+        return true;
+      };
+    },
+    // Apply every append-consistent feed event to the installed page: new
+    // items at offset 0 in any role, contiguous UTF-8 appends, and turn
+    // boundaries. Any other shape (gap, resource, older turn, mismatched
+    // offset) returns false, and the caller recovers with one snapshot read.
+    followThread(page: Fields, apply: (change: LiveChange) => boolean) {
+      if (!feed || currentPage !== page || stopped || page.has(3)) return;
+      const turns = page.get(1);
+      check(Array.isArray(turns));
+      const known = new Set<unknown>();
+      for (const turn of turns) known.add(fields(turn).get(1));
+      const last = turns.length ? fields(turns.at(-1)) : undefined;
+      let turnId = last?.get(1);
+      const offsets = new Map<string, number>();
+      for (const value of (last?.get(2) ?? []) as DetCbor[]) {
+        const item = fields(value);
+        const id = String(item.get(1)), text = item.get(3), offset = Number(item.get(5));
+        // A resource segment ends a text run. It cannot be extended here.
+        const end = typeof text === "string" ? offset + encoder.encode(text).length : -1;
+        offsets.set(id, offsets.get(id) === -1 || end < 0 ? -1 : Math.max(offsets.get(id) ?? 0, end));
+      }
+      appendText = body => {
+        const events = body.get(4);
+        if (!Array.isArray(events) || (keys!.scopes & 3) !== 3) return false;
+        for (const value of events) {
+          const turn = fields(value);
+          const id = turn.get(1), items = turn.get(2);
+          if (typeof id !== "string" || turn.has(3) || !Array.isArray(items)) return false;
+          if (id !== turnId) {
+            if (known.has(id)) return false;
+            known.add(id);
+            turnId = id;
+            offsets.clear();
+            if (!apply({ kind: "turn", turnId: id, fresh: true })) return false;
+          } else if (!items.length && !apply({ kind: "turn", turnId: id, fresh: false })) return false;
+          for (const raw of items) {
+            const item = fields(raw);
+            const itemId = item.get(1), role = item.get(2), text = item.get(3), offset = item.get(5);
+            if (typeof itemId !== "string" || typeof role !== "string" || typeof text !== "string") return false;
+            const previous = offsets.get(itemId);
+            if (offset !== (previous ?? 0)) return false;
+            if (!apply({ kind: "item", turnId: id, id: itemId, role, origin: item.get(4), text, fresh: previous === undefined })) {
+              return false;
+            }
+            offsets.set(itemId, offset + encoder.encode(text).length);
+          }
+        }
         return true;
       };
     },

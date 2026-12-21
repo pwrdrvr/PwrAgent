@@ -26,6 +26,28 @@ describe("Federation detailed traffic capture", () => {
 
 
 describe("retrospective traffic metadata", () => {
+  it("keeps hop and logical endpoints distinct when optional metadata fills the record", () => {
+    const history = new FederationTrafficHistory();
+    const extra = Object.fromEntries(Array.from({ length: 50 }, (_, i) => [`detail${i}`, "value"]));
+    for (const direction of ["sent", "received"] as const) {
+      history.record(direction, {
+        ...extra, peerId: "relay", sourceInstanceId: "owner", targetInstanceId: "viewer",
+        byteCount: 120, dataByteCount: 240, envelopeKind: "response", method: "backend.getNavigationQueryPage",
+      }, 1000);
+    }
+    const summary = history.summarize(1001, { peerId: "relay" });
+    expect(summary.topTalkers).toHaveLength(2);
+    for (const row of summary.topTalkers) {
+      expect(row).toMatchObject({ peerId: "relay", wireBytes: 120, uncompressedBytes: 240,
+        method: "backend.getNavigationQueryPage", frameType: "response" });
+    }
+    for (const line of history.snapshot(1001).trim().split("\n").slice(1)) {
+      const row = JSON.parse(line);
+      expect(row).toMatchObject({ peerId: "relay", sourceInstanceId: "owner", targetInstanceId: "viewer" });
+      expect(Object.keys(row).length).toBeLessThanOrEqual(42);
+    }
+  });
+
   it("retains the preceding minute without capture enabled, and expires idle history on dump", () => {
     const history = new FederationTrafficHistory();
     history.record("sent", { method: "backend.readThread", byteCount: 400 }, 1_000);

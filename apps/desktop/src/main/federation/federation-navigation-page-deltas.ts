@@ -9,7 +9,7 @@ import {
   type NavigationQueryPage,
   type NavigationQueryRequest,
 } from "@pwragent/shared/contracts/navigation";
-import { navigationPageFingerprints, navigationPageSlots, type PageFingerprints } from "../navigation-page-slots";
+import { navigationMetadataHash, navigationPageFingerprints, navigationPageSlots, type PageFingerprints } from "../navigation-page-slots";
 
 export function ownerPageKey(ownerOrRequester: string, request: NavigationQueryRequest): string {
   return createHash("sha256").update(JSON.stringify([ownerOrRequester, request.consumer, navigationQueryKey(request),
@@ -50,6 +50,7 @@ function collection(page: NavigationQueryPage) {
 }
 
 type OwnerBaseline = PageFingerprints & {
+  metadataHash?: string;
   token: string;
   scope: string;
   connection: WeakRef<object>;
@@ -57,7 +58,11 @@ type OwnerBaseline = PageFingerprints & {
 
 /** Fingerprints only. Every read still runs the authorized owner projection, including cursor validation. */
 export class FederationNavigationPageDeltas {
-  private readonly baselines = new NavigationBaselineCache<OwnerBaseline>(1024 * 1024, 128);
+  private readonly baselines = new NavigationBaselineCache<{
+    offered: OwnerBaseline;
+    overlapping?: OwnerBaseline;
+    confirmed?: OwnerBaseline;
+  }>(1024 * 1024, 128);
 
   encode(
     requester: string, connection: object, request: FederationNavigationPageRequest, page: NavigationQueryPage,
@@ -65,25 +70,38 @@ export class FederationNavigationPageDeltas {
     const key = ownerPageKey(requester, request);
     const kind = collection(page);
     const scope = JSON.stringify([page.ownerEpoch, page.queryKey, page.rangeStart ?? 0, kind]);
-    const prior = this.baselines.get(key);
+    // Two reads can echo the same token and finish in either order. Keep
+    // both offers until the viewer echoes one, charging all fingerprints
+    // together to the same cache limit. Never infer acceptance from send order.
+    const held = this.baselines.get(key);
+    const confirmed = held && [held.offered, held.overlapping, held.confirmed].find(prior =>
+      prior && prior.token === request.ownerPageBase && prior.scope === scope && prior.connection.deref() === connection);
+    const overlapping = held && held.offered !== confirmed && held.offered.scope === scope
+      && held.offered.connection.deref() === connection ? held.offered : undefined;
     const current = navigationPageFingerprints(page);
+    const metadataHash = navigationMetadataHash(page);
     const token = randomUUID();
     let result: FederationNavigationPageResult = { ...page, ownerPagePatch: { token } };
-    if (prior && prior.connection.deref() === connection && prior.scope === scope && prior.token === request.ownerPageBase) {
-      const { slots, orderKeys } = navigationPageSlots(prior, current);
+    if (confirmed) {
+      const { slots, orderKeys } = navigationPageSlots(confirmed, current);
       const changes = Object.fromEntries(slots.flatMap((slot, i) => slot === i ? [] : [[i, slot]]));
-      const patch: FederationNavigationPagePatch = { token, base: prior.token,
-        ...(slots.length !== prior.hashes.length ? { length: slots.length } : {}),
+      const patch: FederationNavigationPagePatch = { token, base: confirmed.token,
+        ...(slots.length !== confirmed.hashes.length ? { length: slots.length } : {}),
         ...(Object.keys(changes).length ? { slots: changes } : {}),
         ...(Object.keys(orderKeys).length ? { orderKeys } : {}),
       };
-      // A full replacement already records every new position.
-      if (!slots.length || slots.some(slot => slot >= 0)) {
+      // Even if every visible row changed, the off-page dependencies may be identical.
+      const reuseMetadata = request.reuseOwnerMetadata === true && metadataHash && metadataHash === confirmed.metadataHash;
+      if (reuseMetadata || !slots.length || slots.some(slot => slot >= 0)) {
         result = { ...page, [kind]: page[kind]!.filter((_, i) => slots[i] === -1), ownerPagePatch: patch };
+        if (reuseMetadata) {
+          patch.metadataUnchanged = true;
+          delete result.metadataDependencies;
+        }
       }
     }
     if (Buffer.byteLength(JSON.stringify(result)) > NAVIGATION_QUERY_MAX_RESULT_BYTES) return page;
-    const baseline = { ...current, token, scope, connection: new WeakRef(connection) };
+    const baseline = { offered: { ...current, metadataHash, token, scope, connection: new WeakRef(connection) }, overlapping, confirmed };
     this.baselines.set(key, baseline, Buffer.byteLength(JSON.stringify(baseline)) + key.length);
     return result;
   }
@@ -109,9 +127,14 @@ export function expandOwnerPage(
   if (page.protocol !== 2 || page.windowPagePatch || page.windowProjectProof || page.remoteOwner || page.unchanged || page.rangeUnchanged) return undefined;
   if (!patch) return page;
   if (typeof patch.token !== "string" || !patch.token.length || patch.token.length > 128) return undefined;
-  if (patch.base === undefined) return patch.slots || patch.orderKeys || patch.length !== undefined ? undefined : page;
+  if (patch.base === undefined) return patch.slots || patch.orderKeys || patch.length !== undefined
+    || patch.metadataUnchanged !== undefined ? undefined : page;
   if (!baseline || patch.base !== baseline.token || page.ownerEpoch !== baseline.page.ownerEpoch
     || page.queryKey !== baseline.page.queryKey || (page.rangeStart ?? 0) !== (baseline.page.rangeStart ?? 0)) return undefined;
+  if (patch.metadataUnchanged !== undefined) {
+    if (patch.metadataUnchanged !== true || page.metadataDependencies !== undefined || !baseline.page.metadataDependencies) return undefined;
+    page.metadataDependencies = baseline.page.metadataDependencies;
+  }
   // Patched entries can be empty. The original page determines their collection type.
   const kind = collection(baseline.page);
   if (kind !== collection(page)) return undefined;

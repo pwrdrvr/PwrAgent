@@ -953,6 +953,37 @@ describe("federation live event and image delivery properties", () => {
     });
   });
 
+  it.each([false, true])("proves owner-wide queue continuity only across a fully covered transcript switch (gateway=%s)", viaGateway => {
+    const { viewer, owner, published, dropNextEvent } = createFederationHarness({ viaGateway, sequenced: true });
+    const select = (threadId: string) => viewer.setRendererEventSubscriptions(7, "thread-view", [{
+      sourceInstanceId: OWNER_ID, eventClasses: ["transcript", "navigation"],
+      threadSelection: { kind: "threads", threads: [{ backend: "codex", threadId }] },
+    }]);
+    const acks = () => published.flatMap(({ notification }) =>
+      notification.method === "federation/eventStream/changed" ? [notification.params] : []);
+    viewer.setRendererEventSubscriptions(8, "remote-window", [{
+      sourceInstanceId: OWNER_ID, eventClasses: ["navigation"], threadSelection: { kind: "all" },
+    }]);
+    select("first");
+    const change = () => {
+      owner.forwardLocalBackendEvent({ backend: "codex", notification: {
+        method: "thread/operatorRequests/changed", params: { reason: "questions", backend: "codex", threadId: "elsewhere" },
+      } });
+      owner.localEventStream.flush();
+    };
+    change();
+    expect(published.at(-1)?.notification.method).toBe("thread/operatorRequests/changed");
+    select("second");
+    dropNextEvent();
+    change();
+    select("third");
+    expect(acks().map(ack => ack.fullNavigationContinuous)).toEqual([undefined, true, true, undefined]);
+    viewer.setRendererEventSubscriptions(8, "remote-window", []);
+    select("fourth");
+    expect(acks().length).toBeGreaterThan(4);
+    for (const ack of acks().slice(4)) expect(ack.fullNavigationContinuous).toBeUndefined();
+  });
+
   it("enforces epoch length bounds, navigationContinuous, unsequenced plan rejection, cache invalidation, and ownerFlushed on publishRemoteBackendEvent", () => {
     const harness = createFederationHarness({ viaGateway: false, sequenced: true });
     const flushedFlags: Array<{ method: string; ownerFlushed: boolean | undefined }> = [];
@@ -962,8 +993,8 @@ describe("federation live event and image delivery properties", () => {
     });
 
     const desiredSubId = (
-      harness.viewer as unknown as { desiredEventStreamIds: Map<string, string> }
-    ).desiredEventStreamIds.get(OWNER_ID)!;
+      harness.viewer as unknown as { desiredEventStreams: Map<string, { id: string }> }
+    ).desiredEventStreams.get(OWNER_ID)!.id;
 
     // Epoch > 128 chars must be ignored; exact 128-char epoch is accepted.
     const countBeforeTooLong = harness.published.length;

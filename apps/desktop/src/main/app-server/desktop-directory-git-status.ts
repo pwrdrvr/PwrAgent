@@ -14,7 +14,7 @@ import {
   type RefreshDirectoryGitStatusesRequest,
   type RefreshDirectoryGitStatusesResponse,
 } from "@pwragent/shared/contracts/navigation";
-import { getDesktopFederationRuntime } from "../federation/federation-runtime";
+import { getGitOwner } from "../federation/owner-access";
 import type { GitReadRequest } from "../git-info/read-cache";
 import { getMainLogger } from "../log";
 import type { DesktopOwnerStorage, DirectoryGitStatusCacheEntry } from "../storage/desktop-overlay-store";
@@ -77,7 +77,7 @@ export class DesktopDirectoryGitStatus {
       && isRemoteFederationTarget(request.federationTarget)
     ) {
       const { federationTarget, ...remoteRequest } = request;
-      return await getDesktopFederationRuntime()
+      return await getGitOwner()
         .remoteBackend(federationTarget)
         .refreshDirectoryGitStatuses(remoteRequest);
     }

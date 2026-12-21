@@ -4,7 +4,7 @@ import { directorySummary } from "./pwf3-directory";
 import { LegacyDirectoryReceivers, type LegacyPeer, directoryDelta, directoryPage as FEDERATION_PEER_DIRECTORY_PAGE_METHOD } from "./legacy-directory";
 import type { PeerDirectoryEntry } from "@pwragent/shared/contracts/pwf3-domain";
 import { TranscriptDelivery } from "./transcript-delivery";
-import { FederationCoordinator } from "./federation-coordinator";
+import { FederationCoordinator, type OwnerEngineProvider } from "./federation-coordinator";
 import { LegacyV2Engine } from "./legacy-thread-engine";
 import { Pwf3Engine } from "./pwf3-thread-engine";
 import { admittedDetails, admittedQueues, detailReadKey, queueReadKey } from "../app-server/detail-admission";
@@ -66,6 +66,7 @@ import type {
   FactoryPeerLocalItemsResponse,
 } from "@pwragent/shared/factory-workflow";
 import { CHECKOUT_FEDERATION_METHOD } from "../resource-checkouts/resource-checkout-service";
+import { recorder as appRecorder, type QueueMode } from "@pwragent/shared/app-observability";
 import { FACTORY_CPU_FEDERATION_METHOD, registerFactoryCpuFederationHandler } from "../resource-checkouts/factory-cpu-federation";
 import { readDirectoryGitRevisions } from "@pwragent/shared/navigation-metadata-dependencies";
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
@@ -182,18 +183,6 @@ import {
 import { FederationServices, registerFederationServices, SERVICE_METHOD_CAPABILITIES, serviceThread } from "./federation-services";
 import { FederationServiceForwarder } from "./federation-service-forwarder";
 import { serviceDataEnvelope } from "./federation-service-stream";
-import type {
-  ListBackgroundTerminalsRequest,
-  ListBackgroundTerminalsResponse,
-  TerminateBackgroundTerminalRequest,
-  TerminateBackgroundTerminalResponse,
-} from "@pwragent/shared/contracts/background-terminals";
-import type {
-  ReadUsageActivityRequest,
-  ReadUsageActivityResponse,
-  AnalyzeUsageActivityRequest,
-  AnalyzeUsageActivityResponse,
-} from "@pwragent/shared/contracts/usage-activity";
 import { pullDesktopMarkdown, FederationFilePullReader, FILE_PULL_MARKDOWN_METHOD, FILE_RESOLVE_TRANSCRIPT_METHOD, readFederatedAcpSkills, resolveFilePullThread } from "./federation-file-pull";
 import type {
   HandoffInstanceThreadRequest,
@@ -275,8 +264,6 @@ import type {
   FederationEventClass,
   FederationEventSubscription,
   FederationThreadSelection,
-  FederatedSearchRequest,
-  FederatedSearchResponse,
   FederationHealthStatus,
   FederationHostInfo,
   FederationInstanceId,
@@ -301,44 +288,16 @@ import type {
 import type {
   AgentEvent,
   CancelQueuedTurnResponse,
-  MoveQueuedTurnResponse,
-  SetQueuedTurnPausedResponse,
   ReleaseQueuedTurnResponse,
-  CancelThreadExecutionModeQueueResponse,
-  CheckThreadBranchDriftResponse,
-  CompactThreadResponse,
-  ControlActiveTurnResponse,
-  RewindThreadResponse,
-  PreviewThreadRewindResponse,
-  UndoThreadRewindResponse,
   CodexEnvironmentSetupProgressEvent,
   ForkThreadResponse,
-  InterruptTurnResponse,
-  ReadMcpAppRequest,
-  ReadMcpAppResponse,
-  CallMcpAppToolRequest,
-  ListThreadMcpServersResponse,
   MaterializeDirectoryLaunchpadResponse,
   ListModelSettingsRecentsRequest,
   ListModelSettingsRecentsResponse,
   ListRecentFileReferencesResponse,
-  QueueThreadExecutionModeResponse,
-  RetainThreadBranchDriftResponse,
-  ReloadCodexMcpConfigResponse,
-  RunCodexEnvironmentActionResponse,
-  SetAcpSessionRuntimeOptionResponse,
   SetCodexThreadEnvironmentResponse,
-  SetThreadExecutionModeResponse,
-  SetThreadModelSettingsResponse,
-  StartReviewResponse,
   StartThreadResponse,
   SteerTurnResponse,
-  StopCodexEnvironmentActionResponse,
-  DismissFailedSubAgentsResponse,
-  StopSubAgentResponse,
-  SubmitServerRequestResponse,
-  TrustCodexProjectResponse,
-  UpdateThreadExpectedBranchResponse,
 } from "@pwragent/shared/contracts/agent";
 import type {
   ArchiveSubthreadPromotion,
@@ -346,31 +305,17 @@ import type {
   DetachDirectoryFromThreadRequest,
   DetachDirectoryFromThreadResponse,
   MarkThreadSeenResponse,
-  RefreshDirectoryGitStatusesResponse,
   RefreshOwnedThreadGitWorkingStateRequest,
   RefreshThreadGitWorkingStateResponse,
   RefreshThreadPullRequestsResponse,
   SetThreadAgentRequest,
   SetThreadAgentResponse,
-  SetThreadTokenMiserRequest,
-  SetThreadTokenMiserResponse,
-  SetThreadJobMonitorCreationRequest,
-  SetThreadJobMonitorCreationResponse,
 } from "@pwragent/shared/contracts/navigation";
 import type {
   AppServerListSkillsResponse,
   AppServerListThreadsResponse,
   AppServerReadThreadResponse,
   AppServerThreadSummary,
-  HandoffThreadWorkspaceResponse,
-  MoveThreadToMainCheckoutRequest,
-  MoveThreadToMainCheckoutResponse,
-  ReadThreadWorktreeLockRequest,
-  ReadThreadWorktreeLockResponse,
-  RemoveLockedThreadWorktreesRequest,
-  RemoveLockedThreadWorktreesResponse,
-  RecreateThreadWorktreeRequest,
-  RecreateThreadWorktreeResponse,
   RenameThreadResponse,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
@@ -437,8 +382,6 @@ import {
   type MarkThreadSeenRequest,
   type SetThreadPinRequest,
   type SetThreadPinResponse,
-  type AcknowledgeThreadEnvironmentFailureRequest,
-  type AcknowledgeThreadEnvironmentFailureResponse,
   type SetThreadReactionRequest,
   type SetThreadLockRequest,
   type SetThreadCheckoutHibernationRequest,
@@ -462,7 +405,6 @@ import {
   type NavigationSnapshot,
   type NavigationSnapshotTransportResponse,
   type NavigationThreadSummary,
-  type RefreshDirectoryGitStatusesRequest,
   type SetThreadParentRequest,
   type SetSubthreadsCollapsedRequest,
   type SetSubthreadsCollapsedResponse,
@@ -490,69 +432,34 @@ import {
 import {
   type AppServerListSkillsRequest,
   type AppServerBackendKind,
-  type HandoffThreadWorkspaceRequest,
   type RenameThreadRequest,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import {
   type CancelQueuedTurnRequest,
-  type MoveQueuedTurnRequest,
-  type SetQueuedTurnPausedRequest,
   type ReleaseQueuedTurnRequest,
   type ControlThreadTurnRecoveryRequest,
   type ControlThreadTurnRecoveryResponse,
-  type CancelThreadExecutionModeQueueRequest,
-  type CheckThreadBranchDriftRequest,
-  type CompactThreadRequest,
-  type ControlActiveTurnRequest,
-  type RewindThreadRequest,
-  type PreviewThreadRewindRequest,
-  type UndoThreadRewindRequest,
   type ForkThreadRequest,
   type EnsureDirectoryLaunchpadRequest,
-  type InterruptTurnRequest,
-  type ListThreadMcpServersRequest,
   type MaterializeDirectoryLaunchpadRequest,
   type MaterializeDirectoryLaunchpadOptions,
-  type ReloadCodexMcpConfigRequest,
   type ContinueThreadEnvironmentStartupRequest,
   type ContinueThreadEnvironmentStartupResponse,
-  type SetThreadPrAutoDispatchRequest,
-  type SetThreadPrAutoDispatchResponse,
   type CancelThreadPrAutoDispatchRequest,
   type CancelThreadPrAutoDispatchResponse,
   type SendThreadPrAutoDispatchNowRequest,
   type SendThreadPrAutoDispatchNowResponse,
-  type QueueThreadExecutionModeRequest,
   type RecordModelSettingsRecentRequest,
   type RecordRecentFileReferencesRequest,
-  type RetainThreadBranchDriftRequest,
   type ResolveActiveTurnRequest,
   type ResolveActiveTurnResponse,
-  type RunCodexEnvironmentActionRequest,
-  type SetAcpSessionRuntimeOptionRequest,
   type SetCodexThreadEnvironmentRequest,
-  type SetThreadExecutionModeRequest,
-  type SetThreadModelSettingsRequest,
-  type StartReviewRequest,
   type StartThreadRequest,
   type SteerTurnRequest,
   type StartTurnResponse,
-  type SubmitServerRequestRequest,
-  type ApproveGuardianDeniedActionRequest,
-  type ApproveGuardianDeniedActionResponse,
-  type StopCodexEnvironmentActionRequest,
-  type DismissFailedSubAgentsRequest,
-  type StopSubAgentRequest,
-  type TrustCodexProjectRequest,
-  type UpdateThreadExpectedBranchRequest,
 } from "@pwragent/shared/contracts/agent";
 import {
   type ListMcpConnectionsResponse,
-  type ReadThreadMcpConnectionsRequest,
-  type SetThreadMcpConnectionsRequest,
-  type SetThreadMcpConnectionsResponse,
-  type DescribeThreadMcpConnectionsRequest,
-  type DescribeThreadMcpConnectionsResponse,
 } from "@pwragent/shared/contracts/mcp-connections";
 import {
   type SetFederationShortNameRequest,
@@ -666,7 +573,6 @@ import {
 } from "./federation-enrollment";
 import { searchFederatedContent } from "./federated-content-search-service";
 import type { ThreadSearchRequest, ThreadSearchResponse } from "@pwragent/shared/contracts/thread-search";
-import { FederatedSearchService } from "./federated-search-service";
 import {
   collectFederationHostInfo,
   collectFederationLoadStatus,
@@ -1575,7 +1481,27 @@ function eventClassAllowedByCapabilities(
   }
 }
 
+type FactoryPeerHandler = {
+  readPeerLocalItems: (request: FactoryPeerLocalItemsRequest) => Promise<FactoryPeerLocalItemsResponse>;
+  readPeerPrStates: (request: FactoryPeerPrStatesRequest) => Promise<FactoryPeerPrStatesResponse>;
+  advanceLocalStep: (
+    request: Omit<FactoryAdvanceLocalStepRequestPayload, "instanceId">,
+  ) => Promise<FactoryAdvanceLocalStepResultPayload>;
+  openLocalPullRequest: (
+    request: Omit<FactoryOpenLocalPrRequestPayload, "instanceId">,
+  ) => Promise<FactoryOpenLocalPrResultPayload>;
+  listPeerProjects?: (request: FactoryPeerProjectsRequest) => Promise<FactoryPeerProjectsResponse>;
+  readPeerPolicies?: (request: FactoryPeerPoliciesRequest) => Promise<FactoryPeerPoliciesResponse>;
+  setPeerAutopilotMode?: (request: FactorySetPeerAutopilotModeRequest) => Promise<FactorySetPeerAutopilotModeResponse>;
+  syncRefineryAssignment?: (request: FactorySyncRefineryAssignmentRequest) => Promise<FactorySyncRefineryAssignmentResponse>;
+  controlThreadContinuation?: (
+    request: Omit<FactoryControlThreadContinuationRequest, "instanceId">,
+  ) => Promise<FactoryControlThreadContinuationResult>;
+};
+
 export class DesktopFederationRuntime {
+  constructor(private readonly preferredEngine?: OwnerEngineProvider) {}
+
   private readonly messagingAttachmentExports = new FederationMessagingAttachmentExports({
     directory: path.join(resolveActiveProfileDir(), "state", "messaging-attachment-exports"),
     native: peer => this.application?.client(peer),
@@ -1614,10 +1540,6 @@ export class DesktopFederationRuntime {
 
   setResourceCheckoutHandler(handler: (source: string, request: unknown) => unknown): void {
     this.resourceCheckoutHandler = handler;
-  }
-
-  resourceCheckoutInstanceId(): FederationInstanceId {
-    return this.ensureLocalInstanceId();
   }
 
   // Only a directory received from the enrolled upstream gateway may vouch for a sibling.
@@ -1699,50 +1621,10 @@ export class DesktopFederationRuntime {
     this.factoryCpuHandler = handler;
   }
 
-  private factoryPeerHandler?: {
-    readPeerLocalItems: (request: FactoryPeerLocalItemsRequest) => Promise<FactoryPeerLocalItemsResponse>;
-    readPeerPrStates: (request: FactoryPeerPrStatesRequest) => Promise<FactoryPeerPrStatesResponse>;
-    advanceLocalStep: (
-      request: Omit<FactoryAdvanceLocalStepRequestPayload, "instanceId">,
-    ) => Promise<FactoryAdvanceLocalStepResultPayload>;
-    openLocalPullRequest: (
-      request: Omit<FactoryOpenLocalPrRequestPayload, "instanceId">,
-    ) => Promise<FactoryOpenLocalPrResultPayload>;
-    listPeerProjects?: (request: FactoryPeerProjectsRequest) => Promise<FactoryPeerProjectsResponse>;
-    readPeerPolicies?: (request: FactoryPeerPoliciesRequest) => Promise<FactoryPeerPoliciesResponse>;
-    setPeerAutopilotMode?: (request: FactorySetPeerAutopilotModeRequest) => Promise<FactorySetPeerAutopilotModeResponse>;
-    syncRefineryAssignment?: (request: FactorySyncRefineryAssignmentRequest) => Promise<FactorySyncRefineryAssignmentResponse>;
-    controlThreadContinuation?: (
-      request: Omit<FactoryControlThreadContinuationRequest, "instanceId">,
-    ) => Promise<FactoryControlThreadContinuationResult>;
-  };
+  private factoryPeerHandler?: FactoryPeerHandler;
 
-  setFactoryPeerHandler(
-    handler:
-      | {
-          readPeerLocalItems: (request: FactoryPeerLocalItemsRequest) => Promise<FactoryPeerLocalItemsResponse>;
-          readPeerPrStates: (request: FactoryPeerPrStatesRequest) => Promise<FactoryPeerPrStatesResponse>;
-          advanceLocalStep: (
-            request: Omit<FactoryAdvanceLocalStepRequestPayload, "instanceId">,
-          ) => Promise<FactoryAdvanceLocalStepResultPayload>;
-          openLocalPullRequest: (
-            request: Omit<FactoryOpenLocalPrRequestPayload, "instanceId">,
-          ) => Promise<FactoryOpenLocalPrResultPayload>;
-          listPeerProjects?: (request: FactoryPeerProjectsRequest) => Promise<FactoryPeerProjectsResponse>;
-          readPeerPolicies?: (request: FactoryPeerPoliciesRequest) => Promise<FactoryPeerPoliciesResponse>;
-          setPeerAutopilotMode?: (request: FactorySetPeerAutopilotModeRequest) => Promise<FactorySetPeerAutopilotModeResponse>;
-          syncRefineryAssignment?: (request: FactorySyncRefineryAssignmentRequest) => Promise<FactorySyncRefineryAssignmentResponse>;
-          controlThreadContinuation?: (
-            request: Omit<FactoryControlThreadContinuationRequest, "instanceId">,
-          ) => Promise<FactoryControlThreadContinuationResult>;
-        }
-      | undefined,
-  ): void {
+  setFactoryPeerHandler(handler: FactoryPeerHandler | undefined): void {
     this.factoryPeerHandler = handler;
-  }
-
-  getFactoryPeerHandler() {
-    return this.factoryPeerHandler;
   }
 
   async requestFactoryCpu(instanceId: FederationInstanceId, request: FactoryCpuRequest): Promise<FactoryCpuStatus | null> {
@@ -1752,10 +1634,6 @@ export class DesktopFederationRuntime {
     return await this.rpcFor({ scope: "remote", instanceId }).request({
       method: FACTORY_CPU_FEDERATION_METHOD, params: request, timeoutMs: 1_500,
     });
-  }
-
-  messagingSourceInstanceId(): FederationInstanceId {
-    return this.ensureLocalInstanceId();
   }
 
   /**
@@ -1914,7 +1792,7 @@ export class DesktopFederationRuntime {
   private durableTurnRequestService(): DurableTurnRequestService {
     if (!this.durableTurnRequests) {
       const binding = bindOwnerTurnInbox(this.ensureLocalInstanceId(), getDesktopBackendRegistry(),
-        localBackendOperations(), this.turnViewers, createDurableTurnRequestStorage(),
+        this.localBackend(), this.turnViewers, createDurableTurnRequestStorage(),
         id => this.resolveThreadMessageOriginInstance(id));
       this.durableTurnRequests = binding.service;
       this.unsubscribeDurableTurnEvents = binding.unsubscribe;
@@ -1927,14 +1805,6 @@ export class DesktopFederationRuntime {
   private server?: FederationGatewayWebSocketServer;
   pwf3Config?: CarrierConfig;
   readonly pwf3Policy = new ProductionPolicy();
-  registerPwf3LaneHandler(...args: Parameters<ProductionPolicy["registerPwf3LaneHandler"]>) {
-    return this.pwf3Policy.registerPwf3LaneHandler(...args);
-  }
-
-  setPwf3RpcDelegate(...args: Parameters<ProductionPolicy["setPwf3RpcDelegate"]>) {
-    return this.pwf3Policy.setPwf3RpcDelegate(...args);
-  }
-
   private productionCarrier?: CarrierConfig;
   private application?: ReturnType<typeof bindDesktopEngine>;
   private gatewayCapabilities?: FederationCapability[];
@@ -2074,7 +1944,7 @@ export class DesktopFederationRuntime {
       this.migratingPwf3Client = false;
     }
   }
-  private readonly cloudflareGateway = new CloudflareGateway({
+  readonly cloudflareGateway = new CloudflareGateway({
     load: loadCloudflareSetup,
     enabled: () => getDesktopSettingsService().readFederationConfig().cloudflareGatewayEnabled !== false,
     probes: (port) => this.loopbackListenPort() === port ? this.server?.securityProbes : undefined,
@@ -2123,6 +1993,9 @@ export class DesktopFederationRuntime {
   }
 
   private readonly rpcByPeer = new Map<FederationInstanceId, FederationRpcEndpoint>();
+  // Windows resolve independent adapters. Only share pending compatibility
+  // reads within one endpoint lifetime, including the origin hydration await.
+  private readonly pendingReadsByRpc = new WeakMap<FederationRpcEndpoint, Map<string, Promise<AppServerReadThreadResponse>>>();
   private directory = new OwnerDirectory();
   private readonly directorySenders = new WeakMap<FederationRouterConnection, ReturnType<typeof LegacyV2Engine.directory>>();
   private readonly pendingTerminalRecovery = new Map<string, {
@@ -2306,7 +2179,7 @@ export class DesktopFederationRuntime {
    */
   private readonly todoFeedWatches = new Map<FederationInstanceId, { route?: FederationInstanceId }>();
   private readonly sentNavigationSubscriptions = new Set<FederationInstanceId>();
-  private readonly desiredEventStreamIds = new Map<FederationInstanceId, string>();
+  private readonly desiredEventStreams = new Map<FederationInstanceId, { id: string; fullNavigation: boolean }>();
   private readonly receivedEventStreams = new Map<FederationInstanceId, {
     epoch: string;
     sequence: number;
@@ -2968,7 +2841,7 @@ export class DesktopFederationRuntime {
       this.unacknowledgeDirectorySetWatch(instanceId);
     }
     for (const watch of this.todoFeedWatches.values()) delete watch.route;
-    this.desiredEventStreamIds.clear();
+    this.desiredEventStreams.clear();
     this.receivedEventStreams.clear();
     this.relayedEventSubscriptions.clear();
     this.reconnectAttempt = 0;
@@ -3007,10 +2880,6 @@ export class DesktopFederationRuntime {
       running: Boolean(this.listenUrl || this.pwf3Session || this.client || this.reconnectTimer || this.connectionAttempt || this.parked),
     };
   }
-
-  cloudflareGatewayStatus(refresh = false) { return this.cloudflareGateway.status(refresh); }
-  startCloudflareGateway() { return this.cloudflareGateway.start(); }
-  stopCloudflareGateway() { return this.cloudflareGateway.stop(); }
 
   async applyCloudflareGatewaySetting(): Promise<void> {
     if (getDesktopSettingsService().readFederationConfig().cloudflareGatewayEnabled === false) {
@@ -3763,7 +3632,7 @@ export class DesktopFederationRuntime {
    * its keys and connects to declare it, changes nothing. Only this
    * instance's operator relaxes a role, with setPeerRole.
    */
-  async receiveMemberRoleDeclaration(
+  private async receiveMemberRoleDeclaration(
     sourceInstanceId: string,
     sourcePeerId: string | undefined,
     params: unknown,
@@ -4296,20 +4165,38 @@ export class DesktopFederationRuntime {
   ): Promise<OperatorQuestionOperationResponse<K>> {
     const queueOperation = operation === "list" || operation === "listPending" || operation === "markSeen" || operation === "reply";
     const unavailable = this.todoQueueUnavailableInstance(target, queueOperation ? "operator_requests" : "operator_questions");
+    // A local refusal covers every scope. A plain reply would cause a
+    // compatibility retry for each thread against the same unavailable peer.
+    const emptyRead = (value: unknown) => ("batchThreads" in request && request.batchThreads
+      ? { batch: "complete", value } : value) as OperatorQuestionOperationResponse<K>;
     if (unavailable) {
       if (operation === "list") {
-        return { serverRequests: [], questions: [], seenKeys: [], unavailableInstances: [unavailable] } as OperatorQuestionOperationResponse<K>;
+        return emptyRead({ serverRequests: [], questions: [], seenKeys: [], unavailableInstances: [unavailable] });
       }
-      if (operation === "listPending") return [] as OperatorQuestionOperationResponse<K>;
+      if (operation === "listPending") return emptyRead([]);
       if (unavailable.reason === "disconnected") throw new Error(`${unavailable.label} is disconnected.`);
       throw new Error(`This Federation owner does not support ${queueOperation ? "the operator request queue" : "question dismissals"}. Update that PwrAgent instance.`);
     }
     if (operation === "listPending" && !this.remotePeerAdvertisesCapability(target.instanceId, "pending_request_control")) {
-      return [] as OperatorQuestionOperationResponse<K>;
+      return emptyRead([]);
     }
-    return await this.rpcFor(target).request({
-      method: FEDERATION_OPERATOR_QUESTION_METHODS[operation], params: request,
-    });
+    const rpc = this.rpcFor(target);
+    const input = { method: FEDERATION_OPERATOR_QUESTION_METHODS[operation], params: request };
+    const observer = appRecorder;
+    if (!observer?.operatorQueue || (operation !== "list" && operation !== "listPending")) {
+      return await rpc.request(input);
+    }
+    const extra = "batchThreads" in request ? request.batchThreads?.length ?? 0 : 0;
+    const scopes = "threadId" in request && request.threadId ? 1 + extra : 0;
+    let mode: QueueMode = "error";
+    try {
+      const reply = await rpc.request<OperatorQuestionOperationResponse<K>>(input);
+      const batch = (reply as { batch?: unknown } | null)?.batch;
+      mode = batch === "complete" || batch === "split" ? batch : extra ? "fallback" : scopes ? "thread" : "full";
+      return reply;
+    } finally {
+      if (observer === appRecorder) observer.operatorQueue(target.instanceId, operation, mode, scopes);
+    }
   }
 
   /**
@@ -4482,10 +4369,16 @@ export class DesktopFederationRuntime {
   }
 
   remoteBackend(target: FederationRemoteTarget): FederationRemoteBackendClient {
+    const rpc = this.rpcFor(target);
+    let pendingReads = this.pendingReadsByRpc.get(rpc);
+    if (!pendingReads) {
+      pendingReads = new Map();
+      this.pendingReadsByRpc.set(rpc, pendingReads);
+    }
     return new DesktopRemoteBackend(
       () => this.application?.client(target.instanceId),
       () => getDesktopBackendRegistry().getLocalFilePrivateStorageRoots(),
-      this.rpcFor(target),
+      rpc,
       async (response) =>
         await this.hydrateThreadMessageOrigins(
           rewriteFederatedTranscriptImageUrlsForRenderer(
@@ -4525,6 +4418,8 @@ export class DesktopFederationRuntime {
         });
       },
       () => this.ensureLocalInstanceId(),
+      this.preferredEngine && (() => this.preferredEngine?.(target)),
+      pendingReads,
     );
   }
 
@@ -4699,7 +4594,7 @@ export class DesktopFederationRuntime {
    * treat local and remote targets uniformly.
    */
   localBackend(): FederationBackendOperations {
-    return localBackendOperations();
+    return localBackendOperations(() => this.factoryPeerHandler);
   }
 
   threadServices(): FederationServices {
@@ -5172,7 +5067,8 @@ export class DesktopFederationRuntime {
     request: NavigationQueryRequest,
     rpcOptions?: FederationRpcRequestOptions,
   ): Promise<NavigationQueryPage> {
-    return this.stampRemoteNavigationQueryPage(target, await this.remoteNavigationReader(target, request, rpcOptions)(request));
+    const page = await this.remoteNavigationReader(target, request, rpcOptions)(request);
+    return expandNavigationRemoteOwner({ ...page, remoteOwner: this.remoteNavigationOwner(target) });
   }
 
   /** Bind one engine across legacy page resizing and baseline repair. */
@@ -5185,16 +5081,7 @@ export class DesktopFederationRuntime {
     if (request.query.kind === "exact" && request.query.resolveFromOwners) {
       throw new Error("Owner-resolved navigation is available only to this machine's viewer inventory.");
     }
-    const engine = FederationCoordinator.sidebar(request, {
-      native: () => {
-        const navigation = this.nativeReader(target);
-        return navigation ? new Pwf3Engine({ navigation, peer: target.instanceId }) : undefined;
-      },
-      legacy: () => {
-        this.assertRemoteNavigationQueryProtocol(target);
-        return new LegacyV2Engine(this.rpcFor(target));
-      },
-    });
+    const engine = FederationCoordinator.sidebar(request, this.navigationEngines(target));
     return async page => {
       try {
         const result = await engine.sidebar(navigationRequestForOwner(page, target), rpcOptions);
@@ -5270,10 +5157,6 @@ export class DesktopFederationRuntime {
     };
   }
 
-  stampRemoteNavigationQueryPage(target: FederationRemoteTarget, page: NavigationQueryPage): NavigationQueryPage {
-    return expandNavigationRemoteOwner({ ...page, remoteOwner: this.remoteNavigationOwner(target) });
-  }
-
   async remoteReleaseNavigationAttentionView(target: FederationRemoteTarget, request: NavigationAttentionViewReleaseRequest): Promise<void> {
     this.assertRemoteNavigationQueryProtocol(target);
     const { federationTarget: _target, ...ownerRequest } = request;
@@ -5319,15 +5202,16 @@ export class DesktopFederationRuntime {
     }
   }
 
-  private navigationEngine(target: FederationRemoteTarget) {
-    return FederationCoordinator.remote({
-      native: () => {
+  private navigationEngines(target: FederationRemoteTarget) {
+    return FederationCoordinator.bind({
+      preferred: this.preferredEngine && (() => this.preferredEngine?.(target)),
+      client: () => {
         const navigation = this.nativeReader(target);
-        return navigation && new Pwf3Engine({ navigation, peer: target.instanceId });
+        return navigation && { navigation, peer: target.instanceId };
       },
-      legacy: () => {
+      rpc: () => {
         this.assertRemoteNavigationQueryProtocol(target);
-        return new LegacyV2Engine(this.rpcFor(target));
+        return this.rpcFor(target);
       },
     });
   }
@@ -5337,7 +5221,7 @@ export class DesktopFederationRuntime {
     request: NavigationSelectedDetailRequest,
     rpcOptions?: FederationRpcRequestOptions,
   ): Promise<NavigationSelectedDetailResponse> {
-    const engine = this.navigationEngine(target);
+    const engine = FederationCoordinator.remote(this.navigationEngines(target));
     let response: NavigationSelectedDetailResponse;
     try {
       response = await engine.selectedDetail(request, rpcOptions);
@@ -5378,7 +5262,7 @@ export class DesktopFederationRuntime {
     request: NavigationQueueProjectionRequest,
     rpcOptions?: FederationRpcRequestOptions,
   ): Promise<NavigationQueueProjection> {
-    const engine = this.navigationEngine(target);
+    const engine = FederationCoordinator.remote(this.navigationEngines(target));
     try {
       const page = await engine.queue(request, rpcOptions);
       rpcOptions?.signal?.throwIfAborted();
@@ -5461,13 +5345,9 @@ export class DesktopFederationRuntime {
     target: FederationRemoteTarget,
     capability: FederationCapability,
   ): TodoUnavailableInstance | undefined {
-    let peer: FederationPeerSummary | undefined;
-    try {
-      peer = this.visiblePeers().find((candidate) => candidate.id === target.instanceId);
-    } catch {
-      // Direct connections are also authoritative during startup.
-    }
-    const connected = this.router?.getConnection(target.instanceId) || peer?.status === "connected";
+    const direct = this.router?.getConnection(target.instanceId);
+    const peer = direct ? undefined : this.visiblePeerForCapabilities(target.instanceId);
+    const connected = direct || peer?.status === "connected";
     const reason = !connected ? "disconnected"
       : !this.viewerCapabilitiesFor(target.instanceId, peer).includes(capability) ? "unsupported"
         : undefined;
@@ -5478,18 +5358,17 @@ export class DesktopFederationRuntime {
     instanceId: FederationInstanceId,
     capability: FederationCapability,
   ): boolean {
-    let visiblePeer: FederationPeerSummary | undefined;
+    const direct = this.router?.getConnection(instanceId);
+    return (direct?.capabilities ?? this.visiblePeerForCapabilities(instanceId)?.capabilities ?? []).includes(capability);
+  }
+
+  private visiblePeerForCapabilities(instanceId: FederationInstanceId): FederationPeerSummary | undefined {
     try {
-      visiblePeer = this.visiblePeers().find(
-        (candidate) => candidate.id === instanceId,
-      );
+      return this.visiblePeers(new Set([instanceId]))[0];
     } catch {
-      // Direct connection metadata remains available during early boot and
-      // in store-injected harnesses where the app-state database is absent.
+      // The peer store may be unavailable early in startup.
+      return undefined;
     }
-    return this.viewerCapabilitiesFor(instanceId, visiblePeer).includes(
-      capability,
-    );
   }
 
   private async stampRemotePinnedSummaryPage(
@@ -5514,20 +5393,6 @@ export class DesktopFederationRuntime {
         ),
       })),
     };
-  }
-
-  /** Stamp cached viewer rows from current routing state without any remote read. */
-  stampViewerNavigationPins(threads: readonly NavigationThreadSummary[]): NavigationThreadSummary[] {
-    const byOwner = new Map<string, NavigationThreadSummary[]>();
-    for (const thread of threads) {
-      const target = thread.federation?.ref.target;
-      if (target?.scope !== "remote") continue;
-      const ownerRows = byOwner.get(target.instanceId) ?? [];
-      ownerRows.push(thread);
-      byOwner.set(target.instanceId, ownerRows);
-    }
-    return [...byOwner].flatMap(([instanceId, ownerRows]) =>
-      this.stampRemoteNavigationThreads({ scope: "remote", instanceId }, ownerRows).threads);
   }
 
   private stampRemoteNavigationThreads(
@@ -5654,7 +5519,8 @@ export class DesktopFederationRuntime {
         this.remoteNavigationSnapshot(target, {}, selection, rpcOptions),
       fetchPinnedSnapshot: async (target, threadKeys, rpcOptions, state) =>
         await this.stampRemotePinnedSummaryPage(target,
-          await readFederationPinnedSnapshot(this.remoteBackend(target), threadKeys, rpcOptions, state)),
+          await readFederationPinnedSnapshot(this.remoteBackend(target), threadKeys, rpcOptions, state,
+            this.remoteTargetSupportsCapability(target, "navigation_page_deltas_v1"))),
       onPinnedRefreshProblem: (problem) => {
         log.warn("remote thread pin navigation refresh could not supply mounted rows", problem);
       },
@@ -6045,35 +5911,6 @@ export class DesktopFederationRuntime {
     });
   }
 
-  async searchConnectedPeers(
-    request: FederatedSearchRequest,
-  ): Promise<FederatedSearchResponse> {
-    const service = new FederatedSearchService({
-      includeLocal: false,
-      local: localBackendOperations(),
-      peers: () => {
-        const visible = this.visiblePeers();
-        return visible
-          .filter(
-            (peer) =>
-              peer.status === "connected" &&
-              peer.capabilities.includes("federated_search"),
-          )
-          .map((peer) => ({
-            instanceId: peer.id,
-            label: formatFederationPeerDisplayLabel(peer),
-            status: peer.status,
-            supportsThreadFilter: peer.capabilities.includes("thread_search_filter_v1"),
-            backend: this.remoteBackend({
-              scope: "remote",
-              instanceId: peer.id,
-            }),
-          }));
-      },
-    });
-    return await service.search(request);
-  }
-
   private async restartNow(): Promise<void> {
     try {
       // A queued restart can replace the reconnect timer after migration.
@@ -6342,13 +6179,14 @@ export class DesktopFederationRuntime {
         return this.factoryCpuHandler(gateway, request);
       },
     });
+    const ownerBackend = localBackendOperations(() => this.factoryPeerHandler, () => this.receiverPermissions());
     registerFederationBackendHandlers({
       router,
       ownerHost: () => ownerCapabilities(getDesktopBackendRegistry()),
       detailAuthority: (request, peer) => this.application?.detailAuthority(request, peer),
       sidebarAuthority: (request, peer) => this.application?.sidebarAuthority(request, peer),
       envelopeAuthority: (request, peer) => this.application?.envelopeAuthority(request, peer),
-      backend: localBackendOperations(() => this.receiverPermissions()),
+      backend: ownerBackend,
       remoteProjects: async (source, action, input) => {
         const service = this.remoteProjectService;
         if (this.stopping || !service || !this.remoteProjectViewerIsUncontained(source)
@@ -6402,7 +6240,7 @@ export class DesktopFederationRuntime {
         if (peer.receiverPermissions?.filePush !== true) throw new Error("Enable Allow file push on the receiving instance.");
       },
       assertMovable: async (threadId, backend = "codex") => {
-        const scheduled = await localBackendOperations().listScheduledThreadActions({ backend, threadId });
+        const scheduled = await ownerBackend.listScheduledThreadActions({ backend, threadId });
         if (scheduled.actions.length) throw new Error("Cancel the source thread's scheduled actions before Move, or use Copy.");
       },
       continuation: this.continuationHandoffBackend = createContinuationHandoffBackend({
@@ -6653,7 +6491,7 @@ export class DesktopFederationRuntime {
             desktop: {
               durableTurns: this.durableTurnRequestService(),
               registry: getDesktopBackendRegistry(),
-              backend: localBackendOperations(() => this.receiverPermissions()),
+              backend: ownerBackend,
               reviews: localThreadTodoOperations,
               questions: localOperatorQuestionOperations,
               notices: manageLocalAgentNotifications,
@@ -6676,7 +6514,6 @@ export class DesktopFederationRuntime {
               recents: { listModelSettingsRecents, recordModelSettingsRecent },
               messagingPlatforms: async () => await messagingPlatformStatusReader?.() ?? [],
               handoff: () => this.threadHandoffService,
-              factoryPeer: () => this.factoryPeerHandler,
               factoryProjects: async () => {
                 if (!this.factoryPeerHandler?.listPeerProjects) throw new Error("Factory unavailable");
                 return await this.factoryPeerHandler.listPeerProjects({ includeUntracked: true });
@@ -7958,7 +7795,7 @@ export class DesktopFederationRuntime {
     this.shutdown.disconnected(peerId);
     this.retireDirectoryBinding(peerId);
     this.receivedEventStreams.delete(peerId);
-    this.desiredEventStreamIds.delete(peerId);
+    this.desiredEventStreams.delete(peerId);
     this.sentNavigationSubscriptions.delete(peerId);
     this.directory.forget(peerId);
     this.removeEventSubscriptionsForPeer(peerId);
@@ -8004,7 +7841,7 @@ export class DesktopFederationRuntime {
     }
     if (this.router?.getConnection(peerId)) return;
     this.receivedEventStreams.delete(peerId);
-    this.desiredEventStreamIds.delete(peerId);
+    this.desiredEventStreams.delete(peerId);
     this.sentNavigationSubscriptions.delete(peerId);
     this.remoteThreadSummaryCache?.invalidate(peerId);
     this.services?.disconnect(peerId);
@@ -8241,7 +8078,13 @@ export class DesktopFederationRuntime {
       ));
       if (handled) return;
     }
-    await this.router?.routeEnvelope({ envelope, sourcePeerId });
+    const router = this.router;
+    const recorder = this.pwf3Observability.requestRecorder;
+    if (router && recorder && envelope.kind === "request") {
+      await recorder.traceRequest(sourcePeerId, envelope, () => router.routeEnvelope({ envelope, sourcePeerId }));
+    } else {
+      await router?.routeEnvelope({ envelope, sourcePeerId });
+    }
   }
 
   /** Owner → viewer PTY stream frame, routed directly when possible and
@@ -9184,15 +9027,20 @@ export class DesktopFederationRuntime {
       const hints = this.advertisedSupport.get(peer);
       const replaced = (previous && this.advertisedRevision.get(previous)) !== this.advertisedRevision.get(peer);
       if (replaced || !isDeepStrictEqual(previous, peer) || !isDeepStrictEqual(previousHints, hints)) directoryChanged = true;
-      if (replaced) nativeGrantsChanged = true;
-      if (!nativeGrantsChanged && (!previous
+      // Grants may change without replacing the endpoint. A later request
+      // must go through admission again, even during an earlier hydration.
+      const rpc = this.rpcByPeer.get(peerId);
+      const reads = rpc && this.pendingReadsByRpc.get(rpc);
+      const checkGrants = !nativeGrantsChanged || reads?.size;
+      if (replaced || (checkGrants && (!previous
         || previousRoutes.get(peerId) !== nextRoute
         || previous.status !== peer.status
         || previous.revokedAt !== peer.revokedAt
         || previous.permissionRole !== peer.permissionRole
         || previous.capabilities.length !== peer.capabilities.length
-        || previous.capabilities.some((capability, index) => capability !== peer.capabilities[index]))) {
+        || previous.capabilities.some((capability, index) => capability !== peer.capabilities[index])))) {
         nativeGrantsChanged = true;
+        reads?.clear();
       }
       if (
         !previous
@@ -10246,7 +10094,7 @@ export class DesktopFederationRuntime {
         ?.get(instanceId)?.eventClasses.has("navigation"))
       && this.connectedPeerTargets().some((peer) => peer.target.instanceId === instanceId
         && peer.capabilities.includes("event_subscriptions"))
-      && (!this.desiredEventStreamIds.has(instanceId) || this.receivedEventStreams.has(instanceId));
+      && (!this.desiredEventStreams.has(instanceId) || this.receivedEventStreams.has(instanceId));
   }
 
   private sendDesiredEventSubscription(
@@ -10262,9 +10110,13 @@ export class DesktopFederationRuntime {
     const eventClassSelections = eventClassSelectionsForWire(subscription, supportsSelection);
     const subscriptionId = randomUUID();
     if (subscription.eventClasses.has("transcript")) {
-      this.desiredEventStreamIds.set(sourceInstanceId, subscriptionId);
+      this.desiredEventStreams.set(sourceInstanceId, {
+        id: subscriptionId,
+        fullNavigation: subscription.eventClasses.has("navigation")
+          && selectionForEventClass(subscription, "navigation").kind === "all",
+      });
     } else {
-      this.desiredEventStreamIds.delete(sourceInstanceId);
+      this.desiredEventStreams.delete(sourceInstanceId);
       this.receivedEventStreams.delete(sourceInstanceId);
     }
     try {
@@ -10820,7 +10672,7 @@ export class DesktopFederationRuntime {
     const { transcripts, directory } = ownerCapabilities(registry);
     this.directory = directory;
     this.ownerText = transcripts.stream;
-    const off = FederationCoordinator.subscribeTranscript(transcripts,
+    const off = transcripts.subscribe(
       LegacyV2Engine.transcript(this.transcriptSubscribers, (event, flushed) => this.forwardLocalBackendEvent(event, flushed)));
     this.unsubscribeLocalBackendEvents = () => {
       off();
@@ -10983,8 +10835,9 @@ export class DesktopFederationRuntime {
       if (envelope.targetInstanceId !== this.ensureLocalInstanceId()
         || (envelope.sourceInstanceId !== sourcePeerId && !this.authenticatesRelayedEnvelope(envelope, sourcePeerId))) return true;
       const params = envelope.params as { subscriptionId?: string; epoch?: string; previousNavigationCursor?: FederationEventStreamCursor };
+      const desired = this.desiredEventStreams.get(envelope.sourceInstanceId);
       if (!params || typeof params.epoch !== "string" || params.epoch.length > 128
-        || !params.subscriptionId || this.desiredEventStreamIds.get(envelope.sourceInstanceId) !== params.subscriptionId) return true;
+        || !desired || desired.id !== params.subscriptionId) return true;
       const previous = this.receivedEventStreams.get(envelope.sourceInstanceId);
       if (previous?.epoch === params.epoch) return true;
       const navigationContinuous = previous && previous.epoch === params.previousNavigationCursor?.epoch
@@ -10992,6 +10845,10 @@ export class DesktopFederationRuntime {
       this.receivedEventStreams.set(envelope.sourceInstanceId, {
         epoch: params.epoch, sequence: 0, accounting: new FederationAccountingStream(),
       });
+      // Recovery listeners may read synchronously. Even a continuous navigation
+      // cursor says nothing about transcript pages still hydrating in another window.
+      const rpc = this.rpcByPeer.get(envelope.sourceInstanceId);
+      if (rpc) this.pendingReadsByRpc.get(rpc)?.clear();
       // The acknowledgement is ordered before subsequent live events. Repair
       // an unproven navigation baseline even if the owner never emits again.
       if (!navigationContinuous) this.remoteThreadSummaryCache?.invalidate(envelope.sourceInstanceId);
@@ -11001,7 +10858,8 @@ export class DesktopFederationRuntime {
         notification: {
           method: "federation/eventStream/changed",
           params: { instanceId: envelope.sourceInstanceId, epoch: params.epoch,
-            ...(navigationContinuous ? { navigationContinuous: true } : {}) },
+            ...(navigationContinuous ? { navigationContinuous: true } : {}),
+            ...(navigationContinuous && desired.fullNavigation ? { fullNavigationContinuous: true } : {}) },
         },
       });
       return true;
@@ -11406,11 +11264,41 @@ async function withFederationNavigationConsumer<T>(
   }
 }
 
+// Resolve the live registry on each invocation, just like the bespoke
+// adapters below. A restarted host must not retain a previous registry.
+type Registry = ReturnType<typeof getDesktopBackendRegistry>;
+type RegistryKey = {
+  [K in keyof FederationBackendOperations & keyof Registry]: Registry[K] extends NonNullable<FederationBackendOperations[K]> ? K : never
+}[keyof FederationBackendOperations & keyof Registry];
+const registryOperations = [
+  "readUsageActivity", "analyzeUsageActivity", "acknowledgeThreadEnvironmentFailure",
+  "setThreadPrAutoDispatch", "mutateThreadParentV1", "restoreThread", "startReview",
+  "moveQueuedTurn", "setQueuedTurnPaused", "compactThread", "rewindThread", "previewThreadRewind",
+  "undoThreadRewind", "readThreadMcpConnections", "setThreadMcpConnections",
+  "describeThreadMcpConnections", "readMcpApp", "callMcpAppTool", "listThreadMcpServers",
+  "reloadCodexMcpConfig", "controlActiveTurn", "interruptTurn", "dismissFailedSubAgents",
+  "stopSubAgent", "setThreadExecutionMode", "queueThreadExecutionMode",
+  "cancelThreadExecutionModeQueue", "setAcpSessionRuntimeOption", "setThreadTokenMiser",
+  "setThreadJobMonitorCreation", "setThreadModelSettings", "checkThreadBranchDrift",
+  "updateThreadExpectedBranch", "retainThreadBranchDrift", "submitServerRequest",
+  "approveGuardianDeniedAction", "runCodexEnvironmentAction", "listBackgroundTerminals",
+  "terminateBackgroundTerminal", "stopCodexEnvironmentAction", "refreshDirectoryGitStatuses",
+  "handoffThreadWorkspace", "recreateThreadWorktree", "moveThreadToMainCheckout",
+  "readThreadWorktreeLock", "removeLockedThreadWorktrees", "trustCodexProject",
+] as const satisfies readonly RegistryKey[];
+
+type RegistryOperations = Pick<FederationBackendOperations, typeof registryOperations[number]>;
+const registryBindings = Object.fromEntries(registryOperations.map(key => [
+  key, async (request: never) => getDesktopBackendRegistry()[key](request),
+])) as RegistryOperations;
+
 function localBackendOperations(
+  factoryPeer: () => FactoryPeerHandler | undefined,
   peerFilePermissions?: () => { filePull: boolean; filePullOutsideThreadDirectories: boolean },
 ): FederationBackendOperations {
   const messagingBridge = new DesktopMessagingBackendBridge();
   return {
+    ...registryBindings,
     async getNavigationQueryPage(request, rpcOptions) {
       const sidebar = isSidebarDisplayQuery(request);
       return withFederationNavigationConsumer(rpcOptions, (consumerId, scopeKey) =>
@@ -11564,9 +11452,6 @@ function localBackendOperations(
     async readTurnAssistantReply(request) {
       return await readTurnAssistantReplyForPeer(getDesktopBackendRegistry(), request);
     },
-    async readUsageActivity(request: ReadUsageActivityRequest): Promise<ReadUsageActivityResponse> {
-      return await getDesktopBackendRegistry().readUsageActivity(request);
-    },
     async readThreadFamilyPricing(request) {
       // An owner answers for its own threads only. Its pins of other
       // instances' sub-threads go back as referrals; the reader asks those
@@ -11579,9 +11464,6 @@ function localBackendOperations(
       }
       return threadFamilyPricingForPeer(await createLocalThreadFamilyPricingReader(localInstanceId)(
         { backend: request.backend, threadId: request.threadId }));
-    },
-    async analyzeUsageActivity(request: AnalyzeUsageActivityRequest): Promise<AnalyzeUsageActivityResponse> {
-      return await getDesktopBackendRegistry().analyzeUsageActivity(request);
     },
     async inspectTokenMiserOutput(request: InspectTokenMiserOutputRequest): Promise<InspectTokenMiserOutputResponse> {
       return await getDesktopBackendRegistry().inspectTokenMiserOutput({
@@ -11757,9 +11639,6 @@ function localBackendOperations(
     async continueThreadEnvironmentStartup(request: ContinueThreadEnvironmentStartupRequest, fallbackInputSource?: TurnInputSource): Promise<ContinueThreadEnvironmentStartupResponse> {
       return await getDesktopBackendRegistry().continueThreadEnvironmentStartup(request, fallbackInputSource);
     },
-    async acknowledgeThreadEnvironmentFailure(request: AcknowledgeThreadEnvironmentFailureRequest): Promise<AcknowledgeThreadEnvironmentFailureResponse> {
-      return await getDesktopBackendRegistry().acknowledgeThreadEnvironmentFailure(request);
-    },
     async setThreadReaction(
       request: SetThreadReactionRequest,
     ): Promise<SetThreadReactionResponse> {
@@ -11806,11 +11685,6 @@ function localBackendOperations(
       // coordinator live there); the resulting thread/pullRequests/updated
       // event fans back out to remote viewers.
       return await getDesktopBackendRegistry().detachThreadPullRequest(request);
-    },
-    async setThreadPrAutoDispatch(
-      request: SetThreadPrAutoDispatchRequest,
-    ): Promise<SetThreadPrAutoDispatchResponse> {
-      return await getDesktopBackendRegistry().setThreadPrAutoDispatch(request);
     },
     async cancelThreadPrAutoDispatch(
       request: CancelThreadPrAutoDispatchRequest,
@@ -11921,9 +11795,6 @@ function localBackendOperations(
         },
       });
       return { mounted: true };
-    },
-    async mutateThreadParentV1(request) {
-      return await getDesktopBackendRegistry().mutateThreadParentV1(request);
     },
     async setThreadParent(
       request: SetThreadParentRequest,
@@ -12052,9 +11923,6 @@ function localBackendOperations(
       if (response.refusal && !request.acceptsRefusal) throw new Error(threadArchiveRefusalText(response.refusal));
       return response;
     },
-    async restoreThread(request) {
-      return await getDesktopBackendRegistry().restoreThread(request);
-    },
     async startThread(request: StartThreadRequest): Promise<StartThreadResponse> {
       return await getDesktopBackendRegistry().startThreadWithoutLaunchpad(request);
     },
@@ -12085,11 +11953,6 @@ function localBackendOperations(
       });
       return getDesktopBackendRegistry().replaceQueuedAgentMessage(request);
     },
-    async startReview(
-      request: StartReviewRequest,
-    ): Promise<StartReviewResponse> {
-      return await getDesktopBackendRegistry().startReview(request);
-    },
     async readQueuedTurn(request: ReadQueuedTurnRequest): Promise<ReadQueuedTurnResponse> {
       return getDesktopBackendRegistry().readQueuedTurn(request, request.forEdit === true);
     },
@@ -12117,16 +11980,6 @@ function localBackendOperations(
         threadId: request.threadId,
         action: request.action,
       });
-    },
-    async moveQueuedTurn(
-      request: MoveQueuedTurnRequest,
-    ): Promise<MoveQueuedTurnResponse> {
-      return await getDesktopBackendRegistry().moveQueuedTurn(request);
-    },
-    async setQueuedTurnPaused(
-      request: SetQueuedTurnPausedRequest,
-    ): Promise<SetQueuedTurnPausedResponse> {
-      return await getDesktopBackendRegistry().setQueuedTurnPaused(request);
     },
     async listScheduledThreadActions(
       request: ListScheduledThreadActionsRequest = {},
@@ -12178,68 +12031,12 @@ function localBackendOperations(
       );
       return await getScheduledThreadActionService().sendNow(request);
     },
-    async compactThread(
-      request: CompactThreadRequest,
-    ): Promise<CompactThreadResponse> {
-      return await getDesktopBackendRegistry().compactThread(request);
-    },
-    async rewindThread(
-      request: RewindThreadRequest,
-    ): Promise<RewindThreadResponse> {
-      return await getDesktopBackendRegistry().rewindThread(request);
-    },
-    async previewThreadRewind(
-      request: PreviewThreadRewindRequest,
-    ): Promise<PreviewThreadRewindResponse> {
-      return await getDesktopBackendRegistry().previewThreadRewind(request);
-    },
-    async undoThreadRewind(
-      request: UndoThreadRewindRequest,
-    ): Promise<UndoThreadRewindResponse> {
-      return await getDesktopBackendRegistry().undoThreadRewind(request);
-    },
     async listMcpConnections(): Promise<ListMcpConnectionsResponse> {
       return {
         connections: mcpConnectionsForPeer(
           await getMcpConnectionGatewayService().listConnections(),
         ),
       };
-    },
-    async readThreadMcpConnections(
-      request: ReadThreadMcpConnectionsRequest,
-    ): Promise<SetThreadMcpConnectionsResponse> {
-      return await getDesktopBackendRegistry().readThreadMcpConnections(request);
-    },
-    async setThreadMcpConnections(
-      request: SetThreadMcpConnectionsRequest,
-    ): Promise<SetThreadMcpConnectionsResponse> {
-      return await getDesktopBackendRegistry().setThreadMcpConnections(request);
-    },
-    async describeThreadMcpConnections(
-      request: DescribeThreadMcpConnectionsRequest,
-    ): Promise<DescribeThreadMcpConnectionsResponse> {
-      return await getDesktopBackendRegistry().describeThreadMcpConnections(request);
-    },
-    async readMcpApp(request: ReadMcpAppRequest): Promise<ReadMcpAppResponse> {
-      return await getDesktopBackendRegistry().readMcpApp(request);
-    },
-    async callMcpAppTool(request: CallMcpAppToolRequest): Promise<unknown> {
-      return await getDesktopBackendRegistry().callMcpAppTool(request);
-    },
-    async listThreadMcpServers(
-      request: ListThreadMcpServersRequest,
-    ): Promise<ListThreadMcpServersResponse> {
-      return await getDesktopBackendRegistry().listThreadMcpServers(request);
-    },
-    async reloadCodexMcpConfig(
-      request: ReloadCodexMcpConfigRequest,
-    ): Promise<ReloadCodexMcpConfigResponse> {
-      return await getDesktopBackendRegistry().reloadCodexMcpConfig(request);
-    },
-    async controlActiveTurn(
-      request: ControlActiveTurnRequest,
-    ): Promise<ControlActiveTurnResponse> {
-      return await getDesktopBackendRegistry().controlActiveTurn(request);
     },
     async resolveActiveTurn(
       request: ResolveActiveTurnRequest,
@@ -12250,21 +12047,6 @@ function localBackendOperations(
         threadId: request.threadId,
         ...(active ? { turnId: active.turnId } : {}),
       };
-    },
-    async interruptTurn(
-      request: InterruptTurnRequest,
-    ): Promise<InterruptTurnResponse> {
-      return await getDesktopBackendRegistry().interruptTurn(request);
-    },
-    async dismissFailedSubAgents(
-      request: DismissFailedSubAgentsRequest,
-    ): Promise<DismissFailedSubAgentsResponse> {
-      return await getDesktopBackendRegistry().dismissFailedSubAgents(request);
-    },
-    async stopSubAgent(
-      request: StopSubAgentRequest,
-    ): Promise<StopSubAgentResponse> {
-      return await getDesktopBackendRegistry().stopSubAgent(request);
     },
     async steerTurn(request: SteerTurnRequest, fallbackInputSource?: SteerFallbackInputSource): Promise<SteerTurnResponse> {
       const registry = getDesktopBackendRegistry();
@@ -12281,26 +12063,6 @@ function localBackendOperations(
         fallbackInputSource,
       );
     },
-    async setThreadExecutionMode(
-      request: SetThreadExecutionModeRequest,
-    ): Promise<SetThreadExecutionModeResponse> {
-      return await getDesktopBackendRegistry().setThreadExecutionMode(request);
-    },
-    async queueThreadExecutionMode(
-      request: QueueThreadExecutionModeRequest,
-    ): Promise<QueueThreadExecutionModeResponse> {
-      return await getDesktopBackendRegistry().queueThreadExecutionMode(request);
-    },
-    async cancelThreadExecutionModeQueue(
-      request: CancelThreadExecutionModeQueueRequest,
-    ): Promise<CancelThreadExecutionModeQueueResponse> {
-      return await getDesktopBackendRegistry().cancelThreadExecutionModeQueue(request);
-    },
-    async setAcpSessionRuntimeOption(
-      request: SetAcpSessionRuntimeOptionRequest,
-    ): Promise<SetAcpSessionRuntimeOptionResponse> {
-      return await getDesktopBackendRegistry().setAcpSessionRuntimeOption(request);
-    },
     async accessAgentMemory(request: AgentMemoryRequest): Promise<AgentMemoryResult> {
       return await getDesktopBackendRegistry().accessAgentMemorySettings(request);
     },
@@ -12313,68 +12075,11 @@ function localBackendOperations(
       });
       return { backend, threadId: request.threadId, agent: overlay.agent, agentChange: summarizeThreadAgentChange(overlay.queuedAgentChange) };
     },
-    async setThreadTokenMiser(request: SetThreadTokenMiserRequest): Promise<SetThreadTokenMiserResponse> {
-      return await getDesktopBackendRegistry().setThreadTokenMiser(request);
-    },
-    async setThreadJobMonitorCreation(request: SetThreadJobMonitorCreationRequest): Promise<SetThreadJobMonitorCreationResponse> {
-      return await getDesktopBackendRegistry().setThreadJobMonitorCreation(request);
-    },
-    async setThreadModelSettings(
-      request: SetThreadModelSettingsRequest,
-    ): Promise<SetThreadModelSettingsResponse> {
-      return await getDesktopBackendRegistry().setThreadModelSettings(request);
-    },
-    async checkThreadBranchDrift(
-      request: CheckThreadBranchDriftRequest,
-    ): Promise<CheckThreadBranchDriftResponse> {
-      return await getDesktopBackendRegistry().checkThreadBranchDrift(request);
-    },
-    async updateThreadExpectedBranch(
-      request: UpdateThreadExpectedBranchRequest,
-    ): Promise<UpdateThreadExpectedBranchResponse> {
-      return await getDesktopBackendRegistry().updateThreadExpectedBranch(request);
-    },
-    async retainThreadBranchDrift(
-      request: RetainThreadBranchDriftRequest,
-    ): Promise<RetainThreadBranchDriftResponse> {
-      return await getDesktopBackendRegistry().retainThreadBranchDrift(request);
-    },
-    async submitServerRequest(
-      request: SubmitServerRequestRequest,
-    ): Promise<SubmitServerRequestResponse> {
-      return await getDesktopBackendRegistry().submitServerRequest(request);
-    },
-    async approveGuardianDeniedAction(
-      request: ApproveGuardianDeniedActionRequest,
-    ): Promise<ApproveGuardianDeniedActionResponse> {
-      return await getDesktopBackendRegistry().approveGuardianDeniedAction(request);
-    },
-    async runCodexEnvironmentAction(
-      request: RunCodexEnvironmentActionRequest,
-    ): Promise<RunCodexEnvironmentActionResponse> {
-      return await getDesktopBackendRegistry().runCodexEnvironmentAction(request);
-    },
-    async listBackgroundTerminals(request: ListBackgroundTerminalsRequest): Promise<ListBackgroundTerminalsResponse> {
-      return await getDesktopBackendRegistry().listBackgroundTerminals(request);
-    },
-    async terminateBackgroundTerminal(request: TerminateBackgroundTerminalRequest): Promise<TerminateBackgroundTerminalResponse> {
-      return await getDesktopBackendRegistry().terminateBackgroundTerminal(request);
-    },
-    async stopCodexEnvironmentAction(
-      request: StopCodexEnvironmentActionRequest,
-    ): Promise<StopCodexEnvironmentActionResponse> {
-      return await getDesktopBackendRegistry().stopCodexEnvironmentAction(request);
-    },
     async setCodexThreadEnvironment(
       request: SetCodexThreadEnvironmentRequest,
       onSetupProgress?: (event: CodexEnvironmentSetupProgressEvent) => void,
     ): Promise<SetCodexThreadEnvironmentResponse> {
       return await getDesktopBackendRegistry().setCodexThreadEnvironment(request, onSetupProgress);
-    },
-    async refreshDirectoryGitStatuses(
-      request: RefreshDirectoryGitStatusesRequest,
-    ): Promise<RefreshDirectoryGitStatusesResponse> {
-      return await getDesktopBackendRegistry().refreshDirectoryGitStatuses(request);
     },
     async refreshThreadPullRequests(
       request: FederationRefreshThreadPullRequestsRequest,
@@ -12538,31 +12243,6 @@ function localBackendOperations(
       }
       return response;
     },
-    async handoffThreadWorkspace(
-      request: HandoffThreadWorkspaceRequest,
-    ): Promise<HandoffThreadWorkspaceResponse> {
-      return await getDesktopBackendRegistry().handoffThreadWorkspace(request);
-    },
-    async recreateThreadWorktree(
-      request: RecreateThreadWorktreeRequest,
-    ): Promise<RecreateThreadWorktreeResponse> {
-      return await getDesktopBackendRegistry().recreateThreadWorktree(request);
-    },
-    async moveThreadToMainCheckout(
-      request: MoveThreadToMainCheckoutRequest,
-    ): Promise<MoveThreadToMainCheckoutResponse> {
-      return await getDesktopBackendRegistry().moveThreadToMainCheckout(request);
-    },
-    async readThreadWorktreeLock(
-      request: ReadThreadWorktreeLockRequest,
-    ): Promise<ReadThreadWorktreeLockResponse> {
-      return await getDesktopBackendRegistry().readThreadWorktreeLock(request);
-    },
-    async removeLockedThreadWorktrees(
-      request: RemoveLockedThreadWorktreesRequest,
-    ): Promise<RemoveLockedThreadWorktreesResponse> {
-      return await getDesktopBackendRegistry().removeLockedThreadWorktrees(request);
-    },
     async renameThread(
       request: RenameThreadRequest,
     ): Promise<RenameThreadResponse> {
@@ -12584,11 +12264,6 @@ function localBackendOperations(
     async getLoadStatus(): Promise<FederationLoadStatus> {
       return await collectFederationLoadStatus();
     },
-    async trustCodexProject(
-      request: TrustCodexProjectRequest,
-    ): Promise<TrustCodexProjectResponse> {
-      return await getDesktopBackendRegistry().trustCodexProject(request);
-    },
     async setCelestialIcon(
       request: SetCelestialIconRequest,
     ): Promise<SetCelestialIconResponse> {
@@ -12608,7 +12283,7 @@ function localBackendOperations(
     async readFactoryPeerLocalItems(
       request: FactoryPeerLocalItemsRequest,
     ): Promise<FactoryPeerLocalItemsResponse> {
-      const handler = getDesktopFederationRuntime().getFactoryPeerHandler();
+      const handler = factoryPeer();
       if (!handler) {
         throw new Error("Factory peer reads are unavailable on this instance.");
       }
@@ -12617,7 +12292,7 @@ function localBackendOperations(
     async readFactoryPeerPrStates(
       request: FactoryPeerPrStatesRequest,
     ): Promise<FactoryPeerPrStatesResponse> {
-      const handler = getDesktopFederationRuntime().getFactoryPeerHandler();
+      const handler = factoryPeer();
       if (!handler) {
         throw new Error("Factory peer PR state reads are unavailable on this instance.");
       }
@@ -12626,7 +12301,7 @@ function localBackendOperations(
     async advanceFactoryLocalStep(
       request: Omit<FactoryAdvanceLocalStepRequestPayload, "instanceId">,
     ): Promise<FactoryAdvanceLocalStepResultPayload> {
-      const handler = getDesktopFederationRuntime().getFactoryPeerHandler();
+      const handler = factoryPeer();
       if (!handler) {
         throw new Error("Factory remote step execution is unavailable on this instance.");
       }
@@ -12635,7 +12310,7 @@ function localBackendOperations(
     async openFactoryLocalPullRequest(
       request: Omit<FactoryOpenLocalPrRequestPayload, "instanceId">,
     ): Promise<FactoryOpenLocalPrResultPayload> {
-      const handler = getDesktopFederationRuntime().getFactoryPeerHandler();
+      const handler = factoryPeer();
       if (!handler) {
         throw new Error("Factory remote PR opening is unavailable on this instance.");
       }
@@ -12644,7 +12319,7 @@ function localBackendOperations(
     async listFactoryPeerProjects(
       request: FactoryPeerProjectsRequest = { includeUntracked: true },
     ): Promise<FactoryPeerProjectsResponse> {
-      const handler = getDesktopFederationRuntime().getFactoryPeerHandler();
+      const handler = factoryPeer();
       if (!handler?.listPeerProjects) {
         throw new Error("Factory peer project discovery is unavailable on this instance.");
       }
@@ -12653,7 +12328,7 @@ function localBackendOperations(
     async readFactoryPeerPolicies(
       request: FactoryPeerPoliciesRequest,
     ): Promise<FactoryPeerPoliciesResponse> {
-      const handler = getDesktopFederationRuntime().getFactoryPeerHandler();
+      const handler = factoryPeer();
       if (!handler?.readPeerPolicies) {
         throw new Error("Factory peer policy reads are unavailable on this instance.");
       }
@@ -12662,7 +12337,7 @@ function localBackendOperations(
     async setFactoryPeerAutopilotMode(
       request: FactorySetPeerAutopilotModeRequest,
     ): Promise<FactorySetPeerAutopilotModeResponse> {
-      const handler = getDesktopFederationRuntime().getFactoryPeerHandler();
+      const handler = factoryPeer();
       if (!handler?.setPeerAutopilotMode) {
         throw new Error("Factory peer Autopilot control is unavailable on this instance.");
       }
@@ -12671,7 +12346,7 @@ function localBackendOperations(
     async syncFactoryRefineryAssignment(
       request: FactorySyncRefineryAssignmentRequest,
     ): Promise<FactorySyncRefineryAssignmentResponse> {
-      const handler = getDesktopFederationRuntime().getFactoryPeerHandler();
+      const handler = factoryPeer();
       if (!handler?.syncRefineryAssignment) {
         throw new Error("Factory Refinery assignment sync is unavailable on this instance.");
       }
@@ -12680,7 +12355,7 @@ function localBackendOperations(
     async controlFactoryThreadContinuation(
       request: Omit<FactoryControlThreadContinuationRequest, "instanceId">,
     ): Promise<FactoryControlThreadContinuationResult> {
-      const handler = getDesktopFederationRuntime().getFactoryPeerHandler();
+      const handler = factoryPeer();
       if (!handler?.controlThreadContinuation) {
         throw new Error("Factory post-merge continuation is unavailable on this instance.");
       }
@@ -12691,8 +12366,8 @@ function localBackendOperations(
 
 let runtime: DesktopFederationRuntime | undefined;
 
-export function initializeDesktopFederationRuntime(): DesktopFederationRuntime {
-  runtime ??= new DesktopFederationRuntime();
+export function initializeDesktopFederationRuntime(preferredEngine?: OwnerEngineProvider): DesktopFederationRuntime {
+  runtime ??= new DesktopFederationRuntime(preferredEngine);
   return runtime;
 }
 

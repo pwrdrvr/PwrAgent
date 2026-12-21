@@ -3491,7 +3491,16 @@ export type NavigationQueryPage = {
   entries: NavigationQueryEntry[];
   /** Local window transport, expanded before applying owner paging semantics.
    * Negative slots consume the next changed entry. Others copy a baseline slot. */
-  windowPagePatch?: { token: string; ownerContentBytes?: number; base?: string; slots?: number[]; directories?: true; orderKeys?: Record<number, string> };
+  windowPagePatch?: {
+    token: string;
+    ownerContentBytes?: number;
+    base?: string;
+    slots?: number[];
+    directories?: true;
+    orderKeys?: Record<number, string>;
+    /** Restore dependencies from this exact window base, independently of the peer's patch. */
+    metadataUnchanged?: true;
+  };
   /** Offset of this page in its immutable owner generation. Omitted means zero. */
   rangeStart?: number;
   directories?: NavigationDirectoryRow[];
@@ -3510,12 +3519,19 @@ export type NavigationQueryPage = {
 
 /** With navigation_page_deltas_v1, offer an empty string for a fresh bounded page or echo the
  * token of the raw owner page this viewer still holds. Window and revision proofs are separate. */
-export type FederationNavigationPageRequest = NavigationQueryRequest & { ownerPageBase?: string };
+export type FederationNavigationPageRequest = NavigationQueryRequest & {
+  ownerPageBase?: string;
+  /** This viewer can restore metadataDependencies from that exact raw owner page. */
+  reuseOwnerMetadata?: true;
+};
 /** No base means a full page. With a base, keep its collection order unless a slot or length
- * changes. A base with no edits acknowledges every retained row. The page shell is always fresh. */
+ * changes. A base with no edits acknowledges every retained row. Only metadataUnchanged
+ * permits reuse of dependencies. All other page fields are fresh. */
 export type FederationNavigationPagePatch = {
   token: string;
   base?: string;
+  /** Only on explicit opt-in with a matching base. Absence never implies reuse. */
+  metadataUnchanged?: true;
   /** Unspecified slots retain the same position. -1 consumes the next changed payload. */
   slots?: Record<number, number>;
   length?: number;

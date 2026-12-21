@@ -12,5 +12,5 @@ export interface OwnerImportFinding {
   line: number;
   column: number;
 }
-export function findOwnerImports(source: string, filename: string): OwnerImportFinding[];
+export function findOwnerImports(source: string, filename: string, src?: string): OwnerImportFinding[];
 export function checkOwnerWiring(repoRoot: string): Array<(OwnerWiringFinding | OwnerImportFinding) & { path: string }>;
