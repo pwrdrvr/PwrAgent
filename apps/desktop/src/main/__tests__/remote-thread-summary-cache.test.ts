@@ -1962,13 +1962,14 @@ it("revalidates a discovered child after expanding its subscription", async () =
 });
 
 it("scopes subagent metadata and worktree invalidations to mounted rows", async () => {
+  vi.useFakeTimers();
   const root = { ...stampedThread({ instanceId: "peer", threadId: "root", title: "Root" }), projectKey: "/mounted" };
   const fetchPinnedSnapshot = vi.fn(async () => snapshotOf([root]));
   const cache = new RemoteThreadSummaryCache({ peers: () => [peer("peer")], fetchSnapshot: vi.fn(), fetchPinnedSnapshot,
     fetchArchivedThreads: noArchivedThreads, peerStatus: () => ({ status: "connected" }), hasNavigationSubscription: () => true });
   try {
     await cache.resolvePinnedThreads([pin({ instanceId: "peer", threadId: "root" })]);
-    await settle();
+    await vi.advanceTimersByTimeAsync(0);
     fetchPinnedSnapshot.mockClear();
     for (let i = 0; i < 27; i++) {
       cache.invalidate("peer", { backend: "codex", notification: { method: "navigation/invalidated", params: {
@@ -1978,7 +1979,7 @@ it("scopes subagent metadata and worktree invalidations to mounted rows", async 
         sourceMethod: "navigation/threadGitWorkingState/updated", worktreePath: "/other",
       } } });
     }
-    await settle();
+    await vi.advanceTimersByTimeAsync(0);
     // A project's Forge Automation rides only on rows in that project, and
     // an owner that names no project names none on its rows either.
     cache.invalidate("peer", { backend: "codex", notification: { method: "navigation/invalidated", params: {
@@ -1987,20 +1988,23 @@ it("scopes subagent metadata and worktree invalidations to mounted rows", async 
     cache.invalidate("peer", { backend: "codex", notification: { method: "navigation/invalidated", params: {
       sourceMethod: "directory/forgeAutomation/updated", directoryKey: "directory:/other",
     } } });
-    await settle();
+    await vi.advanceTimersByTimeAsync(0);
     expect(fetchPinnedSnapshot).not.toHaveBeenCalled();
     cache.invalidate("peer", { backend: "codex", notification: { method: "navigation/invalidated", params: {
       sourceMethod: "navigation/threadGitWorkingState/updated", worktreePath: "/mounted",
     } } });
-    await settle();
+    await vi.advanceTimersByTimeAsync(0);
     expect(fetchPinnedSnapshot).toHaveBeenCalledTimes(1);
     // A peer without a repository revision or group proof cannot exclude a changed origin.
     cache.invalidate("peer", { backend: "codex", notification: { method: "navigation/invalidated", params: {
       sourceMethod: "navigation/directoryGitStatus/updated", directoryKey: "directory:/mounted",
     } } });
-    await settle();
+    await vi.advanceTimersByTimeAsync(1_000);
     expect(fetchPinnedSnapshot).toHaveBeenCalledTimes(2);
-  } finally { cache.dispose(); }
+  } finally {
+    cache.dispose();
+    vi.useRealTimers();
+  }
 });
 
 it("shares a warm pin snapshot across sidebar enrichment outside the mounted group", async () => {

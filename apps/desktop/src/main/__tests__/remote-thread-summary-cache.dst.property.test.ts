@@ -177,7 +177,17 @@ async function replayWorkingStateNotices(scheduler: fc.Scheduler, mounts: number
     setTimeout: timers.setTimeout,
     clearTimeout: timers.clearTimeout,
   });
-  const drain = () => drainSchedulerUntil(scheduler, () => scheduler.count() === 0 && timers.active.size === 0);
+  const drain = async () => {
+    // Drain the leading observation, then let a fenced read's trailing
+    // window run. Never advance into the owner's ten-second RPC timeout.
+    await drainSchedulerUntil(scheduler, () => scheduler.count() === 0);
+    for (let i = 0; i < 2 && timers.active.size; i++) {
+      clock.advance(1_000);
+      timers.fireDue();
+      await drainSchedulerUntil(scheduler, () => scheduler.count() === 0);
+    }
+    expect(timers.active.size).toBe(0);
+  };
   const row = () => cache.cachedRemoteThreads().find(({ id }) => id === "mount-0");
   const notice = (worktreePath: string) => cache.invalidate(PEER_ID, { backend: "codex", notification: {
     method: "navigation/invalidated", params: { sourceMethod: "navigation/threadGitWorkingState/updated", worktreePath },

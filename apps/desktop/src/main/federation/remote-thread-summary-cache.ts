@@ -111,6 +111,8 @@ export type ResolvedRemotePins = {
  * snapshots per call.
  */
 const REMOTE_SNAPSHOT_TTL_MS = 15_000;
+// An active owner can send many row notices between consecutive sidebar paints.
+const MOUNTED_REFRESH_INTERVAL_MS = 1_000;
 /** Mirrors the federated-search per-peer deadline. */
 const REMOTE_SNAPSHOT_PEER_TIMEOUT_MS = 10_000;
 /**
@@ -233,6 +235,11 @@ export class RemoteThreadSummaryCache {
       selection: FederationThreadSelection;
     }
   >();
+  private readonly mountedRefreshWindows = new Map<string, {
+    timer: ReturnType<typeof setTimeout>;
+    dirty: boolean;
+    retryBases?: PinnedNavigationReadState;
+  }>();
   private readonly pinnedRefreshes = new Set<string>();
   private readonly uncertainPinnedMembership = new Set<string>();
   private readonly unpublishedPinnedRows = new Set<string>();
@@ -455,6 +462,7 @@ export class RemoteThreadSummaryCache {
       for (const owner of instanceId ? [instanceId] : this.mountedOwners()) this.uncertainPinnedMembership.add(owner);
     }
     if (instanceId === undefined) {
+      for (const id of this.mountedRefreshWindows.keys()) this.cancelMountedRefreshWindow(id);
       this.pendingProviderChecks.clear();
       this.globalGeneration += 1;
       for (const id of this.cache.keys()) this.expirePeerSnapshot(id);
@@ -477,7 +485,42 @@ export class RemoteThreadSummaryCache {
         this.archivedCache.delete(key);
       }
     }
+    // Fence stale reads immediately, including a response already on the
+    // wire. Mount changes, reconnects and subscription repairs are explicit
+    // invalidations and must never wait behind background row traffic.
+    if (event && this.hasMountedDemand(instanceId)) {
+      const window = this.mountedRefreshWindows.get(instanceId);
+      if (window) {
+        window.dirty = true;
+        return;
+      }
+      this.startMountedRefreshWindow(instanceId);
+    } else {
+      this.cancelMountedRefreshWindow(instanceId);
+    }
     this.refreshMountedPins(instanceId);
+  }
+
+  private cancelMountedRefreshWindow(instanceId: string): void {
+    this.clearTimer(this.mountedRefreshWindows.get(instanceId)?.timer);
+    this.mountedRefreshWindows.delete(instanceId);
+  }
+
+  private startMountedRefreshWindow(instanceId: string): void {
+    // Leading read, then one trailing read per interval under sustained load.
+    // Never move the deadline when another notice arrives.
+    const timer = this.scheduleTimer(() => {
+      const window = this.mountedRefreshWindows.get(instanceId);
+      if (!window || window.timer !== timer) return;
+      this.mountedRefreshWindows.delete(instanceId);
+      if (!window.dirty || this.disposed || !this.hasMountedDemand(instanceId)) return;
+      const peer = this.navigationPeers().find(({ target }) => target.instanceId === instanceId);
+      if (!peer) return;
+      this.startMountedRefreshWindow(instanceId);
+      this.refreshPeerSummariesInBackground(peer.target, window.retryBases);
+    }, MOUNTED_REFRESH_INTERVAL_MS);
+    timer.unref?.();
+    this.mountedRefreshWindows.set(instanceId, { timer, dirty: false });
   }
 
   private refreshMountedPins(instanceId?: string): void {
@@ -514,6 +557,7 @@ export class RemoteThreadSummaryCache {
     this.peerInterests.clear();
     this.pinnedByInstanceId.clear();
     this.watchedByInstanceId.clear();
+    for (const id of this.mountedRefreshWindows.keys()) this.cancelMountedRefreshWindow(id);
     this.clearTimer(this.watchedExpiryTimer);
     this.watchedExpiryTimer = undefined;
     for (const cancel of [...this.activeTimeoutCancels]) cancel();
@@ -1363,6 +1407,14 @@ export class RemoteThreadSummaryCache {
     // Keep one complete refresh (including archive proof) per owner. A newer
     // invalidation fences its result and is consumed by one follow-up below.
     if (this.pinnedRefreshes.has(instanceId)) return;
+    // Both a synchronous viewer read of expired rows and the finally block
+    // of a fenced refresh must join the trailing read. Preserve only complete
+    // wire bases for revalidation, never publish the fenced rows.
+    const window = this.mountedRefreshWindows.get(instanceId);
+    if (window?.dirty) {
+      if (retryBases) window.retryBases = retryBases;
+      return;
+    }
     const now = this.now();
     const ttlMs = this.options.ttlMs ?? REMOTE_SNAPSHOT_TTL_MS;
     const retryAt = this.pendingProviderChecks.get(instanceId);
