@@ -1002,7 +1002,9 @@ export class DesktopResourceCheckoutService {
           bindings = binding && this.hosted.has(key) ? [binding] : [];
         }
       }
-      return catalogPage(this.catalogGeneration, bindings, request.offset, (binding) => this.labelView(this.externalView(binding, actor)));
+      return catalogPage(this.catalogGeneration, bindings, request.offset, binding => this.labelView(this.externalView(binding, actor)),
+        request.subject === undefined && request.publicationKey === undefined && typeof request.ifRevision === "string"
+          ? request.ifRevision : undefined);
     }
     const id = text(request.resourceId, "resource ID");
     const binding = this.localBindings.get(id);
