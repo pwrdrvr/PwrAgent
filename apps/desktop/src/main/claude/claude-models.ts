@@ -345,7 +345,8 @@ const SDK_GATEWAY_RELEASES = {
 // stops compiling once the SDK's Model union has it; then move it above.
 type NewerGatewayRelease = Exclude<"claude-opus-5-6", GatewayRelease>;
 const NEWER_GATEWAY_RELEASES: readonly NewerGatewayRelease[] = ["claude-opus-5-6"];
-// Newest first, so the validation deadline cuts off the oldest releases.
+// Releases newer than the SDK go first, so the validation deadline cuts off
+// older ones before them.
 const GATEWAY_RELEASES = [...NEWER_GATEWAY_RELEASES, ...Object.keys(SDK_GATEWAY_RELEASES)];
 
 /** Let the signed-in CLI validate each missing wire ID before using its selected row. */

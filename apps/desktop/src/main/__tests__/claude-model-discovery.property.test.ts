@@ -240,6 +240,36 @@ describe("Claude model discovery under a gateway sign-in", () => {
       .toEqual(["claude-opus-5-6[200k]", "claude-opus-5-6[1m]"]);
   });
 
+  // Oracle: public releases the bundled Claude Code 2.1.354 serves, written
+  // independently of the code's table. The bootstrap drops each of them, so
+  // discovery must try every one the catalog does not already represent.
+  const SERVED_RELEASES = [
+    "claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
+    "claude-opus-5", "claude-opus-4-8", "claude-sonnet-5", "claude-haiku-4-5",
+  ];
+  it("tries every served release that the gateway catalog lacks", async () => {
+    await fc.assert(fc.asyncProperty(fc.subarray(SERVED_RELEASES), async (listed) => {
+      const setModel = vi.fn(async () => { throw new Error("model not served"); });
+      const catalog = [...builtIn, ...listed.map((id) => model(id, id))];
+      let override: ModelInfo[] | undefined;
+      await discoverClaudeModels({
+        executable: "/fixture/claude", context: { authMethod: "gateway" },
+        env: { CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: "1", CLAUDE_CONFIG_DIR: "/fixture/claude-config" },
+        query: ({ options }) => ({
+          supportedModels: async () => { await writeFile(options!.debugFile!, GATEWAY_LOG); return catalog; },
+          applyFlagSettings: async ({ modelPicker }: Parameters<Query["applyFlagSettings"]>[0]) => {
+            override = modelPicker?.options.map(({ model: id, label }) => model(id, label ?? id));
+          },
+          reinitialize: async () => ({ models: override ?? catalog }),
+          setModel, close: vi.fn(),
+        } as unknown as Query),
+      });
+      const tried = new Set(setModel.mock.calls.flat());
+      expect(SERVED_RELEASES.filter((id) => !listed.includes(id) && !tried.has(id))).toEqual([]);
+      expect(listed.filter((id) => tried.has(id))).toEqual([]);
+    }), { numRuns: 20 });
+  });
+
   it("returns the initial and confirmed models before the discovery deadline after slow initialization", async () => {
     vi.useFakeTimers();
     const stalled = Promise.withResolvers<void>();
