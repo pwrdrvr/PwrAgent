@@ -1,6 +1,6 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
-import { createFactoryAutomaticScheduler } from "../factory-automatic-scheduler";
+import { createFactoryAutomaticScheduler, FactoryLaunchHeld } from "../factory-automatic-scheduler";
 import { automaticFixture } from "./helpers/factory-automatic-fixture";
 import { createSimulatedClock, drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 
@@ -31,8 +31,8 @@ async function replayClock(scheduler: fc.Scheduler, deltas: number[]) {
     try {
       await input.authorize();
     } catch (error) {
-      if (clock.now() >= until) throw error;
-      return { status: "blocked", reason: "Held" };
+      if (!(error instanceof FactoryLaunchHeld) || clock.now() >= until) throw error;
+      return { status: "deferred", reason: error.message };
     }
     effects.push(clock.now());
     await leaf(undefined, "accepted");
@@ -54,6 +54,7 @@ async function replayClock(scheduler: fc.Scheduler, deltas: number[]) {
     await work;
     expect(scheduler.count()).toBe(0);
     expect(errors).toEqual([]);
+    expect(item().run?.failed).toBeUndefined();
     expect(claims.filter((time) => time < until)).toEqual([]);
     expect(effects.filter((time) => time < until)).toEqual([]);
     if (deltas.every((delta) => delta >= 0)) expect(effects).toHaveLength(1);

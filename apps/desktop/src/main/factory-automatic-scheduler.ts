@@ -49,7 +49,11 @@ export interface FactoryLaunchInput {
   authorizeReserved?: (reservation: FactoryLaunchReservation) => Promise<void>;
 }
 
+/** A temporary deadline became active before an effect was authorized. */
+export class FactoryLaunchHeld extends Error {}
+
 export type FactoryLaunchResult =
+  | { status: "deferred"; reason: string }
   | { status: "running"; turnId?: string; detail?: string; attempt?: FactoryWorkflowLogEntry["attempt"] }
   | { status: "blocked"; reason: string }
   | {
@@ -316,7 +320,8 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
         const blocked = await ports.confirm(item, selection, reservation);
         if (blocked) throw new Error(blocked.reason);
         checkReservation();
-        if (disposed || held(item, now()) || !ports.ready(item, live, reservation) || !isDeepStrictEqual(read(item), claimed)) {
+        if (held(item, now())) throw new FactoryLaunchHeld("Factory is on hold. Waiting to start this step.");
+        if (disposed || !ports.ready(item, live, reservation) || !isDeepStrictEqual(read(item), claimed)) {
           throw new Error("The thread or its Factory claim changed. Refresh the workflow.");
         }
       };
@@ -332,6 +337,14 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
         : await owner.advance(input));
       // A lost acknowledgement is uncertain. Leave the claim intact for the adapter to reconcile.
       if (disposed || !(ports.ownsClaim?.() ?? ports.ready(item))) return;
+      if (result.status === "deferred") {
+        // Only a fresh, positively unsubmitted provider step can relinquish
+        // its claim. Never discard a previous turn or retry an uncertain effect.
+        if (!previous && (step.kind === "prompt" || step.kind === "review")) {
+          store.compareAndSet(run, append({ ...run, running: undefined }, step, "note", headOid, now(), result.reason));
+        }
+        return;
+      }
       if (selection.reconcileOnly) {
         if (result.status === "running") return result;
         const done = step.kind === "open_pr" && result.status === "completed" && result.evidence.stepId === step.id
