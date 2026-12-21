@@ -107,8 +107,12 @@ const footer = document.querySelector("footer")!;
 const editor = document.querySelector("textarea")!;
 const send = byId("send") as HTMLButtonElement;
 const readOnlyLabel = document.querySelector("#read-only span")!;
-// The keyboard leaves less room: five lines instead of six.
-const fitComposer = () => document.documentElement.style.setProperty("--composer-cap", composerCap() + "px");
+// The keyboard leaves less room: five lines instead of six. Refit a grown
+// draft too, or it keeps a taller inline height with its overflow hidden.
+const fitComposer = () => {
+  document.documentElement.style.setProperty("--composer-cap", composerCap() + "px");
+  if (editor.style.height) grow(editor);
+};
 window.visualViewport?.addEventListener("resize", fitComposer);
 fitComposer();
 const receipt = byId("receipt");
@@ -2380,8 +2384,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     stick = nearBottom();
     updatePill();
   };
-  // The keyboard shrinks the transcript without a scroll event. Keep a
-  // reader who was at the newest message there.
+  // The keyboard shrinks the transcript without a scroll event, and WebKit
+  // reports it on the visual viewport rather than the window. Keep a reader
+  // who was at the newest message there.
   const onResize = () => { if (stick && !footer.hidden) detailContent.scrollTop = detailContent.scrollHeight; };
   // Fit the field to its text and keep a reader at the bottom pinned there.
   const fit = () => {
@@ -2391,9 +2396,11 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   };
   detailContent.addEventListener("scroll", onScroll);
   window.addEventListener("resize", onResize);
+  window.visualViewport?.addEventListener("resize", onResize);
   signal.addEventListener("abort", () => {
     detailContent.removeEventListener("scroll", onScroll);
     window.removeEventListener("resize", onResize);
+    window.visualViewport?.removeEventListener("resize", onResize);
   }, { once: true });
 
   const replyable = () => !!viewer && (viewer.scopes & 7) === 7;
@@ -2856,21 +2863,22 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     try {
       // The exact summary already includes the title needed by the transcript.
       const sheet = reviewSheet;
-      const [header, page] = await Promise.all([
-        cursor ? undefined : selectedRow(session, thread, sheet ? "summary" : "compact").then(row => {
-          sheet?.reconcile(row);
-          return row;
-        }).catch(error => {
-          // A failed summary cannot confirm the attachment. A replacement
-          // sheet owns its own check, even if it names the same review.
-          if (sheet && sheet === reviewSheet && session === viewer && version === revision) dismissReview();
-          return handleRefusal(error);
-        }),
-        readHistory(session, thread, cursor).catch(handleRefusal),
-      ]);
+      const title = cursor ? undefined : selectedRow(session, thread, sheet ? "summary" : "compact").then(row => {
+        sheet?.reconcile(row);
+        return row;
+      }).catch(error => {
+        // A failed summary cannot confirm the attachment. A replacement
+        // sheet owns its own check, even if it names the same review.
+        if (sheet && sheet === reviewSheet && session === viewer && version === revision) dismissReview();
+        return handleRefusal(error);
+      });
+      // Awaited below, after the page binds. Observe it if the page fails.
+      title?.catch(() => {});
+      // Render and bind the page as soon as it arrives. Its feed batches can
+      // follow the reply before a slower title read finishes.
+      const page = await readHistory(session, thread, cursor).catch(handleRefusal);
       if (signal.aborted || revision !== version) return;
       const rows = transcriptItems(page.get(1));
-      if (header) detailTitle.textContent = thread.title = String(header.get(4) || "Untitled thread");
       const lastAnswer = cursor ? -1 : rows.findLastIndex(row =>
         row.get(2) === "assistant" && row.get(4) !== "automation");
       const incoming = new Map<string, MessageEntry>();
@@ -2963,6 +2971,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       if (!cursor) void refreshDetailTodos(session);
       if (!replyable()) detailStatus.textContent = "Read only · " + displayName(host);
       else online();
+      const header = await title;
+      if (signal.aborted || revision !== version) return;
+      if (header) detailTitle.textContent = thread.title = String(header.get(4) || "Untitled thread");
     } catch {
       // A failed read never blocks a reply. The status says what failed.
       if (!signal.aborted && version === revision) detailStatus.textContent = "Couldn’t load these messages · Try again";

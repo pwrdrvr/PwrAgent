@@ -109,6 +109,8 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
       const exact = method === "collection.read" && args.get(2).get(1) === "exact";
       const target = method === "command.dispatch" ? args.get(6) : method === "thread.history" ? args.get(1) : args;
       calls.push([_host.id, method, target.get(1), target.get(2)]);
+      // Like the viewer, a new selection read retires the previous binding.
+      if (method === "thread.history" && !args.has(3)) live = undefined;
       if (method === "command.dispatch") return reply?.(args.get(3)) ?? tuple(args.get(3), _host.id, args.get(5), "dispatched");
       const cursor = Number(args.get(3) ?? 0);
       if (exact && args.get(2).get(2) === "compact") {
@@ -3152,10 +3154,10 @@ function layout(detail, { rowHeight = 100, viewport = 500 } = {}) {
       detail.dispatchEvent(new window.Event("scroll"));
     },
     // The keyboard shrinks the transcript without a scroll event.
-    resize(value) {
+    resize(value, event = true) {
       client = value;
       detail.scrollTop = top;
-      window.dispatchEvent(new window.Event("resize"));
+      if (event) window.dispatchEvent(new window.Event("resize"));
     },
   };
 }
@@ -3713,4 +3715,67 @@ async function replaySeams(commands, scheduler) {
 
 it("keeps receipts durable and dispatches once across interleaved Keychain, dispatch and receipt awaits", async () => {
   await fc.assert(fc.asyncProperty(fc.array(seamCommand, { minLength: 4, maxLength: 20 }), fc.scheduler(), replaySeams), { numRuns: 5 });
+});
+
+// The iOS keyboard shrinks the visual viewport, not the window. Both the
+// composer's cap and the reader's bottom pin must follow it.
+function keyboardViewport() {
+  let height = 800;
+  return {
+    beforeImport(win) {
+      const visual = Object.defineProperty(new win.EventTarget(), "height", { get: () => height });
+      Object.defineProperty(win, "visualViewport", { configurable: true, value: visual });
+    },
+    open(next = 500) {
+      height = next;
+      window.visualViewport.dispatchEvent(new window.Event("resize"));
+    },
+  };
+}
+
+it("refits a grown draft to the smaller cap when the keyboard opens", async () => {
+  const keyboard = keyboardViewport();
+  const { main, tick } = await phone({ beforeImport: keyboard.beforeImport });
+  main.querySelector(".thread").click();
+  await tick();
+  const editor = document.querySelector("footer textarea");
+  Object.defineProperty(editor, "scrollHeight", { configurable: true,
+    get: () => (editor.style.height === "auto" ? 22 * editor.value.split("\n").length + 22 : 0) });
+  type(Array.from({ length: 6 }, (_, i) => "line " + i).join("\n"));
+  expect([editor.style.height, editor.style.overflowY]).toEqual(["154px", "hidden"]);
+  keyboard.open();
+  // Clipped at 132px with overflow hidden, the last line would be unreachable.
+  expect([editor.style.height, editor.style.overflowY]).toEqual(["132px", "auto"]);
+});
+
+it("keeps a reader at the newest message when the keyboard shrinks the visual viewport", async () => {
+  const keyboard = keyboardViewport();
+  const { main, detail, tick } = await phone({ width: 8, beforeImport: keyboard.beforeImport });
+  main.querySelector(".thread").click();
+  await tick();
+  const view = layout(detail);
+  view.scroll(detail.scrollHeight);
+  // WebKit fires no window resize for the keyboard.
+  view.resize(200, false);
+  keyboard.open();
+  expect(detail.scrollTop).toBe(detail.scrollHeight - 200);
+});
+
+// The page binds as soon as its history arrives. A slower title read must
+// not leave a window in which a pushed change costs another read.
+it("binds pushed changes before a slow title read finishes", async () => {
+  let release, slow = false;
+  const { main, detail, tick, reads, push } = await phone({ header: () => slow && new Promise(resolve => { release = resolve; }) });
+  main.querySelector(".thread").click();
+  await tick();
+  slow = true;
+  const before = historyReads(reads);
+  document.getElementById("refresh").click();
+  await tick();
+  expect(historyReads(reads)).toBe(before + 1);
+  expect(push(item("u", "user", "While the title loads", true))).toBe(true);
+  release();
+  await tick(1000);
+  expect(historyReads(reads)).toBe(before + 1);
+  expect(detail.querySelector('[data-key="u"]')?.textContent).toContain("While the title loads");
 });
