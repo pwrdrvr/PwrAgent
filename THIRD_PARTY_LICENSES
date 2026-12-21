@@ -1106,7 +1106,7 @@ BSD-3-Clause
 - @protobufjs/path@1.1.2 | https://github.com/dcodeIO/protobuf.js
 - @protobufjs/pool@1.1.0 | https://github.com/dcodeIO/protobuf.js
 - @protobufjs/utf8@1.1.2 | https://github.com/protobufjs/protobuf.js
-- asn1js@3.0.10 | https://github.com/PeculiarVentures/ASN1.js
+- asn1js@4.1.0 | https://github.com/PeculiarVentures/ASN1.js
 - d3-array@2.12.1 | https://github.com/d3/d3-array
 - d3-ease@3.0.1 | https://github.com/d3/d3-ease
 - d3-path@1.0.9 | https://github.com/d3/d3-path
@@ -1233,20 +1233,20 @@ MIT
 - @octokit/request@10.0.16 | github:octokit/request.js
 - @octokit/request-error@7.1.2 | github:octokit/request-error.js
 - @octokit/types@18.0.0 | github:octokit/types.ts
-- @peculiar/asn1-asym-key@2.11.0 | https://github.com/PeculiarVentures/asn1-schema
-- @peculiar/asn1-cms@2.11.0 | https://github.com/PeculiarVentures/asn1-schema
-- @peculiar/asn1-csr@2.11.0 | https://github.com/PeculiarVentures/asn1-schema
-- @peculiar/asn1-ecc@2.11.0 | https://github.com/PeculiarVentures/asn1-schema
-- @peculiar/asn1-pfx@2.11.0 | https://github.com/PeculiarVentures/asn1-schema
-- @peculiar/asn1-pkcs8@2.11.0 | https://github.com/PeculiarVentures/asn1-schema
-- @peculiar/asn1-pkcs9@2.11.0 | https://github.com/PeculiarVentures/asn1-schema
-- @peculiar/asn1-rsa@2.11.0 | https://github.com/PeculiarVentures/asn1-schema
-- @peculiar/asn1-schema@2.11.0 | https://github.com/PeculiarVentures/asn1-schema
-- @peculiar/asn1-x509@2.11.0 | https://github.com/PeculiarVentures/asn1-schema
-- @peculiar/asn1-x509-attr@2.11.0 | https://github.com/PeculiarVentures/asn1-schema
-- @peculiar/asn1-x509-post-quantum@2.11.0 | https://github.com/PeculiarVentures/asn1-schema
-- @peculiar/utils@2.0.3 | https://github.com/PeculiarVentures/pvtsutils
-- @peculiar/x509@2.2.0 | https://github.com/PeculiarVentures/x509
+- @peculiar/asn1-asym-key@3.1.0 | https://github.com/PeculiarVentures/asn1-schema
+- @peculiar/asn1-cms@3.1.0 | https://github.com/PeculiarVentures/asn1-schema
+- @peculiar/asn1-csr@3.1.0 | https://github.com/PeculiarVentures/asn1-schema
+- @peculiar/asn1-ecc@3.1.0 | https://github.com/PeculiarVentures/asn1-schema
+- @peculiar/asn1-pfx@3.1.0 | https://github.com/PeculiarVentures/asn1-schema
+- @peculiar/asn1-pkcs8@3.1.0 | https://github.com/PeculiarVentures/asn1-schema
+- @peculiar/asn1-pkcs9@3.1.0 | https://github.com/PeculiarVentures/asn1-schema
+- @peculiar/asn1-rsa@3.1.0 | https://github.com/PeculiarVentures/asn1-schema
+- @peculiar/asn1-schema@3.1.0 | https://github.com/PeculiarVentures/asn1-schema
+- @peculiar/asn1-x509@3.1.0 | https://github.com/PeculiarVentures/asn1-schema
+- @peculiar/asn1-x509-attr@3.1.0 | https://github.com/PeculiarVentures/asn1-schema
+- @peculiar/asn1-x509-post-quantum@3.1.0 | https://github.com/PeculiarVentures/asn1-schema
+- @peculiar/utils@4.1.1 | https://github.com/PeculiarVentures/pvtsutils
+- @peculiar/x509@3.1.0 | https://github.com/PeculiarVentures/x509
 - @pwrdrvr/agent-acp@0.17.3 | https://github.com/pwrdrvr/agent-kit
 - @pwrdrvr/agent-client@0.8.3 | https://github.com/pwrdrvr/agent-kit
 - @pwrdrvr/agent-core@0.2.0 | https://github.com/pwrdrvr/agent-kit
@@ -1659,8 +1659,6 @@ MIT
 - proxy-addr@2.0.8 | jshttp/proxy-addr
 - proxy-agent-negotiate@1.1.0 | https://github.com/TooTallNate/proxy-agents
 - proxy-from-env@2.1.0 | https://github.com/Rob--W/proxy-from-env
-- pvtsutils@1.3.6 | https://github.com/PeculiarVentures/pvtsutils
-- pvutils@1.2.0 | https://github.com/PeculiarVentures/pvutils
 - quickjs-emscripten-core@0.32.0 | https://github.com/justjake/quickjs-emscripten
 - range-parser@1.3.0 | jshttp/range-parser
 - raw-body@3.0.2 | stream-utils/raw-body
@@ -4893,14 +4891,14 @@ The above copyright notice and this permission notice (including the next paragr
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-@peculiar/asn1-asym-key@2.11.0 (MIT)
-------------------------------------
+@peculiar/asn1-asym-key@3.1.0 (MIT)
+-----------------------------------
 
 Applies to:
-- @peculiar/asn1-asym-key@2.11.0 (MIT)
-- @peculiar/asn1-x509-post-quantum@2.11.0 (MIT)
+- @peculiar/asn1-asym-key@3.1.0 (MIT)
+- @peculiar/asn1-x509-post-quantum@3.1.0 (MIT)
 
-Representative file: @peculiar/asn1-asym-key@2.11.0/LICENSE
+Representative file: @peculiar/asn1-asym-key@3.1.0/LICENSE
 
 MIT License
 
@@ -4924,21 +4922,21 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-@peculiar/asn1-cms@2.11.0 (MIT)
--------------------------------
+@peculiar/asn1-cms@3.1.0 (MIT)
+------------------------------
 
 Applies to:
-- @peculiar/asn1-cms@2.11.0 (MIT)
-- @peculiar/asn1-csr@2.11.0 (MIT)
-- @peculiar/asn1-ecc@2.11.0 (MIT)
-- @peculiar/asn1-pfx@2.11.0 (MIT)
-- @peculiar/asn1-pkcs8@2.11.0 (MIT)
-- @peculiar/asn1-rsa@2.11.0 (MIT)
-- @peculiar/asn1-schema@2.11.0 (MIT)
-- @peculiar/asn1-x509@2.11.0 (MIT)
-- @peculiar/asn1-x509-attr@2.11.0 (MIT)
+- @peculiar/asn1-cms@3.1.0 (MIT)
+- @peculiar/asn1-csr@3.1.0 (MIT)
+- @peculiar/asn1-ecc@3.1.0 (MIT)
+- @peculiar/asn1-pfx@3.1.0 (MIT)
+- @peculiar/asn1-pkcs8@3.1.0 (MIT)
+- @peculiar/asn1-rsa@3.1.0 (MIT)
+- @peculiar/asn1-schema@3.1.0 (MIT)
+- @peculiar/asn1-x509@3.1.0 (MIT)
+- @peculiar/asn1-x509-attr@3.1.0 (MIT)
 
-Representative file: @peculiar/asn1-cms@2.11.0/LICENSE
+Representative file: @peculiar/asn1-cms@3.1.0/LICENSE
 
 MIT License
 
@@ -4962,13 +4960,13 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-@peculiar/asn1-pkcs9@2.11.0 (MIT)
----------------------------------
+@peculiar/asn1-pkcs9@3.1.0 (MIT)
+--------------------------------
 
 Applies to:
-- @peculiar/asn1-pkcs9@2.11.0 (MIT)
+- @peculiar/asn1-pkcs9@3.1.0 (MIT)
 
-Representative file: @peculiar/asn1-pkcs9@2.11.0/LICENSE
+Representative file: @peculiar/asn1-pkcs9@3.1.0/LICENSE
 
 MIT License
 
@@ -4992,13 +4990,13 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-@peculiar/utils@2.0.3 (MIT)
+@peculiar/utils@4.1.1 (MIT)
 ---------------------------
 
 Applies to:
-- @peculiar/utils@2.0.3 (MIT)
+- @peculiar/utils@4.1.1 (MIT)
 
-Representative file: @peculiar/utils@2.0.3/LICENSE
+Representative file: @peculiar/utils@4.1.1/LICENSE
 
 MIT License
 
@@ -5022,13 +5020,13 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-@peculiar/x509@2.2.0 (MIT)
+@peculiar/x509@3.1.0 (MIT)
 --------------------------
 
 Applies to:
-- @peculiar/x509@2.2.0 (MIT)
+- @peculiar/x509@3.1.0 (MIT)
 
-Representative file: @peculiar/x509@2.2.0/LICENSE
+Representative file: @peculiar/x509@3.1.0/LICENSE
 
 MIT License
 
@@ -6617,13 +6615,13 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-asn1js@3.0.10 (BSD-3-Clause)
-----------------------------
+asn1js@4.1.0 (BSD-3-Clause)
+---------------------------
 
 Applies to:
-- asn1js@3.0.10 (BSD-3-Clause)
+- asn1js@4.1.0 (BSD-3-Clause)
 
-Representative file: asn1js@3.0.10/LICENSE
+Representative file: asn1js@4.1.0/LICENSE
 
 Copyright (c) 2014, GMO GlobalSign
 Copyright (c) 2015-2022, Peculiar Ventures
@@ -12646,69 +12644,6 @@ FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
 COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-
-pvtsutils@1.3.6 (MIT)
----------------------
-
-Applies to:
-- pvtsutils@1.3.6 (MIT)
-
-Representative file: pvtsutils@1.3.6/LICENSE
-
-MIT License
-
-Copyright (c) 2017-2024 Peculiar Ventures, LLC
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-pvutils@1.2.0 (MIT)
--------------------
-
-Applies to:
-- pvutils@1.2.0 (MIT)
-
-Representative file: pvutils@1.2.0/LICENSE
-
-MIT License
-
-Copyright (c) 2016-2019, Peculiar Ventures
-All rights reserved.
-
-Author 2016-2019, Yury Strozhevsky
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
 
 qrcode.react@4.2.0 (ISC)
 ------------------------
