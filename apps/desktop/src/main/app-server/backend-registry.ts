@@ -11245,17 +11245,30 @@ export class DesktopBackendRegistry {
     }
 
     if (params.backend === "acp:antigravity") {
-      const session = this.acpBackend.getSession("acp:antigravity", params.threadId);
-      for (const brainRoot of antigravityThreadBrainRoots({
-        backend: params.backend,
-        threadId: params.threadId,
-        agentSessionId: session?.agentSessionId,
-      })) {
+      for (const brainRoot of this.getAntigravityThreadBrainRoots(params.threadId)) {
         roots.add(brainRoot);
       }
     }
 
     return [...roots];
+  }
+
+  /**
+   * Returns the owning Antigravity brain root(s) for one thread, matching the
+   * exact session scoping used by transcript image reads.
+   */
+  getAntigravityThreadBrainRoots(threadId: string): string[] {
+    const session = this.acpBackend.getSession("acp:antigravity", threadId);
+    return antigravityThreadBrainRoots({
+      backend: "acp:antigravity",
+      threadId,
+      agentSessionId: session?.agentSessionId,
+    });
+  }
+
+  /** Returns the resolved Antigravity agent session id for a thread when known. */
+  getAntigravityAgentSessionId(threadId: string): string | undefined {
+    return this.acpBackend.getSession("acp:antigravity", threadId)?.agentSessionId;
   }
 
   /**

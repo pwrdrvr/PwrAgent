@@ -166,8 +166,11 @@ import {
 } from "../../lib/federation-peer-offline";
 import { resolvePreferredEditor } from "../../lib/preferred-application";
 import { backendDefaultModel } from "@pwragent/shared/model-defaults";
+import type { ThreadArtifactDocument } from "@pwragent/shared/artifact-review";
 import { Composer, type ComposerProps, type ComposerReviewSetup } from "../composer/Composer";
 import { ComposerTerminalToggle } from "../composer/ComposerTerminalToggle";
+import { ArtifactReviewModal } from "./ArtifactReviewModal";
+import { useThreadArtifacts } from "./useThreadArtifacts";
 import { usePlanReviewHandlers } from "./usePlanReviews";
 import type { EnvironmentSetupRowModel } from "../composer/EnvironmentSetupRow";
 import {
@@ -2059,6 +2062,60 @@ export function ThreadView(props: ThreadViewProps) {
     directoryPaths: selectedThreadDirectoryPaths,
     fileViewerContext,
   } = useThreadFileViewerContext(selectedThread, selectedThreadKey);
+  const antigravityArtifactsSupported = selectedThread?.source === "acp:antigravity";
+  const reviewableArtifacts = useThreadArtifacts({
+    thread: selectedThread,
+    desktopApi: props.desktopApi,
+    enabled: antigravityArtifactsSupported,
+  });
+  const [artifactModalState, setArtifactModalState] = useState<{
+    open: boolean;
+    query?: string;
+    path?: string;
+  }>({ open: false });
+  useEffect(() => {
+    setArtifactModalState({ open: false });
+  }, [selectedThreadKey]);
+  const openArtifactReviewer = useEventCallback(
+    (options?: { query?: string; path?: string }) => {
+      reviewableArtifacts.refresh();
+      setArtifactModalState({
+        open: true,
+        query: options?.query,
+        path: options?.path,
+      });
+    },
+  );
+  const closeArtifactReviewer = useEventCallback(() => {
+    setArtifactModalState({ open: false });
+  });
+  const popOutArtifactToFilesWindow = useEventCallback(
+    (artifact: ThreadArtifactDocument) => {
+      if (!fileViewerContext || !props.desktopApi?.openMarkdownFileViewer) {
+        return;
+      }
+      const artifactFiles = reviewableArtifacts.artifacts.map((item) => ({
+        path: item.path,
+        label: item.name,
+        artifact: item,
+      }));
+      void props.desktopApi.openMarkdownFileViewer({
+        context: fileViewerContext,
+        file: { path: artifact.path, label: artifact.name, artifact },
+        files: artifactFiles,
+        artifactReview: true,
+        editorApplication: preferredEditor,
+      }).catch((error: unknown) => {
+        console.error("Failed to open artifact in Files window", error);
+      });
+    },
+  );
+  const sendArtifactReviewReply = useEventCallback(async (text: string): Promise<boolean> => {
+    if (props.composerDisabled || threadLock) {
+      return false;
+    }
+    return await handleAnswerAsyncQuestions(text, "queue");
+  });
   const {
     open: selectedThreadTerminalOpen,
     running: selectedThreadTerminalRunning,
@@ -3308,6 +3365,9 @@ export function ThreadView(props: ThreadViewProps) {
           onShowMcpInventory: showMcpInventory,
           onShowRunningMonitors: showRunningMonitors,
           onLockThread: lockThreadFromComposer,
+          onOpenArtifactReviewer: antigravityArtifactsSupported
+            ? (query?: string) => openArtifactReviewer({ query })
+            : undefined,
           mcpConnectionCount: threadMcpConnectionCount,
           replySubmission: asyncQuestionReply,
           draftRestore: rewoundPromptRestore,
@@ -3980,6 +4040,32 @@ export function ThreadView(props: ThreadViewProps) {
               onSetThreadPrAutoDispatch: props.onSetThreadPrAutoDispatch,
             },
           } : undefined,
+          artifactReviewer: antigravityArtifactsSupported && selectedThread ? {
+            artifacts: reviewableArtifacts.artifacts,
+            loading: reviewableArtifacts.loading,
+            error: reviewableArtifacts.error,
+            unavailableReason: reviewableArtifacts.unavailableReason,
+            hasFeedbackRequest: reviewableArtifacts.hasFeedbackRequest,
+            thread: { backend: selectedThread.source, threadId: selectedThread.id },
+            federationTarget: selectedThread.federation?.ref.target ?? props.activeFederationTarget,
+            applications: props.applications,
+            editorApplication: preferredEditor,
+            desktopApi: props.desktopApi,
+            directoryPaths: selectedThreadDirectoryPaths,
+            fileViewerContext,
+            reviewDisabled: Boolean(props.composerDisabled || threadLock),
+            reviewDisabledReason: threadLock
+              ? "Unlock this thread to send artifact review replies."
+              : props.composerDisabled
+                ? "Replies are currently disabled for this thread."
+                : undefined,
+            onRefresh: reviewableArtifacts.refresh,
+            onSendReply: props.composerDisabled || threadLock ? undefined : sendArtifactReviewReply,
+            onOpenModal: (artifact) => openArtifactReviewer({ path: artifact?.path }),
+            onPopOut: fileViewerContext && props.desktopApi?.openMarkdownFileViewer
+              ? popOutArtifactToFilesWindow
+              : undefined,
+          } : undefined,
           todos: threadTodos ? {
             view: threadTodos.view,
             threadKey: threadTodos.threadKey,
@@ -4164,6 +4250,41 @@ export function ThreadView(props: ThreadViewProps) {
         )}
 
         {composerView ? imageLightbox : null}
+
+        {threadView && antigravityArtifactsSupported && selectedThread ? (
+          <ArtifactReviewModal
+            open={artifactModalState.open}
+            artifacts={reviewableArtifacts.artifacts}
+            loading={reviewableArtifacts.loading}
+            error={reviewableArtifacts.error}
+            unavailableReason={reviewableArtifacts.unavailableReason}
+            initialQuery={artifactModalState.query}
+            initialArtifactPath={artifactModalState.path}
+            thread={{ backend: selectedThread.source, threadId: selectedThread.id }}
+            federationTarget={selectedThread.federation?.ref.target ?? props.activeFederationTarget}
+            applications={props.applications}
+            editorApplication={preferredEditor}
+            desktopApi={props.desktopApi}
+            directoryPaths={selectedThreadDirectoryPaths}
+            fileViewerContext={fileViewerContext}
+            reviewDisabled={Boolean(props.composerDisabled || threadLock)}
+            reviewDisabledReason={
+              threadLock
+                ? "Unlock this thread to send artifact review replies."
+                : props.composerDisabled
+                  ? "Replies are currently disabled for this thread."
+                  : undefined
+            }
+            onRefresh={reviewableArtifacts.refresh}
+            onSendReply={props.composerDisabled || threadLock ? undefined : sendArtifactReviewReply}
+            onPopOut={
+              fileViewerContext && props.desktopApi?.openMarkdownFileViewer
+                ? popOutArtifactToFilesWindow
+                : undefined
+            }
+            onClose={closeArtifactReviewer}
+          />
+        ) : null}
 
         {threadView && branchDriftDialog && selectedThread ? (
           <div className="workspace-handoff-modal">

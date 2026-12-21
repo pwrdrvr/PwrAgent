@@ -1,3 +1,4 @@
+import { parseArtifactSlashCommand } from "@pwragent/shared/artifact-review";
 import { useAccessReset } from "./CyberAccess";
 import { isDaybreak, isRetiredDaybreakAlias, modelCyberPrograms, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import { useTokenMiserComposerConsent } from "./useTokenMiserComposerConsent";
@@ -919,6 +920,8 @@ export type ComposerProps = {
   onShowMcpInventory?: (detail: CodexMcpInventoryDetail) => void;
   /** `/lock [note]`: locks this thread. Rejects with the error to show. */
   onLockThread?: (note: string) => Promise<void>;
+  /** `/artifact [query]`: opens the thread's artifact reviewer. */
+  onOpenArtifactReviewer?: (query?: string) => void;
   onShowMcpAccess?: () => void;
   onShowRunningMonitors?: () => void;
   /** Managed connections this thread has selected, for the composer badge. */
@@ -1315,6 +1318,16 @@ const LOCK_SLASH_COMMAND: SlashCommandSuggestion = {
   label: "/lock",
   insertText: "/lock",
   description: "Lock this thread, with an optional note on why",
+  source: "pwragent",
+  sourceLabel: "PwrAgent",
+};
+
+const ARTIFACT_SLASH_COMMAND: SlashCommandSuggestion = {
+  id: "artifact-review",
+  label: "/artifact",
+  aliases: ["artifacts"],
+  insertText: "/artifact",
+  description: "Review artifacts created in this thread",
   source: "pwragent",
   sourceLabel: "PwrAgent",
 };
@@ -4599,6 +4612,8 @@ function useComposerController(props: ComposerProps) {
     // A peer's thread locks only where the owner grants turn control, as in
     // the sidebar's menu.
     && (props.thread?.federation?.capabilities?.includes("turn_control") ?? true);
+  const supportsArtifactCommand =
+    !isLaunchpad && Boolean(props.thread) && Boolean(props.onOpenArtifactReviewer);
 
   const selectionStart = Math.min(
     inputRef.current?.selectionStart ?? draft.length,
@@ -6469,12 +6484,16 @@ function useComposerController(props: ComposerProps) {
     if (supportsLockCommand) {
       localCommands.push(LOCK_SLASH_COMMAND);
     }
+    if (supportsArtifactCommand) {
+      localCommands.push(ARTIFACT_SLASH_COMMAND);
+    }
     return [...localCommands, ...commands];
   }, [
     goalControls.state?.supported,
     localGoalThreadId,
     props.backends,
     props.providerCommands,
+    supportsArtifactCommand,
     supportsLockCommand,
     supportsMcpInventory,
     supportsReview,
@@ -6900,6 +6919,9 @@ function useComposerController(props: ComposerProps) {
         : undefined;
   const lockCommandNote = supportsLockCommand
     ? parseLockCommandNote(draft)
+    : undefined;
+  const artifactCommand = supportsArtifactCommand
+    ? parseArtifactSlashCommand(draft)
     : undefined;
   const isReviewComposerOpen = Boolean(
     supportsReview && reviewConfig && parsedReviewCommand
@@ -10655,6 +10677,11 @@ function useComposerController(props: ComposerProps) {
       await lockThreadFromCommand(lockCommandNote);
       return;
     }
+    if (artifactCommand !== undefined) {
+      consumeLocalCommandDraft();
+      props.onOpenArtifactReviewer?.(artifactCommand.query || undefined);
+      return;
+    }
 
     if (shouldQueueThreadSubmit()) {
       if (
@@ -11106,6 +11133,13 @@ function useComposerController(props: ComposerProps) {
 
     if (command.id === "review-current") {
       enterReviewComposer();
+      return;
+    }
+
+    if (command.id === "artifact-review") {
+      consumeLocalCommandDraft();
+      setDismissedAutocompleteKey(undefined);
+      props.onOpenArtifactReviewer?.();
       return;
     }
 
@@ -12873,7 +12907,7 @@ function useComposerController(props: ComposerProps) {
     );
     // Only recognized commands that dispatch no chat turn can bypass admission.
     // Unknown slash-prefixed text still goes to the model.
-    const commandWithoutTurn = goalCommand || lockCommandNote !== undefined || mcpInventoryDetail
+    const commandWithoutTurn = goalCommand || lockCommandNote !== undefined || artifactCommand !== undefined || mcpInventoryDetail
       || forkCommand || draftOpensCodeReviewPanel || (parsedReviewCommand && isBareReviewCommand);
     const cyberBlocksSubmit = cyberBlocked && !commandWithoutTurn;
     const sendBlocked =
@@ -12904,7 +12938,7 @@ function useComposerController(props: ComposerProps) {
       (!props.thread && !props.launchpad) ||
       Boolean(props.launchpad && !props.onMaterializeLaunchpad) ||
       isCompactCommand || Boolean(forkCommand) ||
-      lockCommandNote !== undefined || Boolean(goalCommand);
+      lockCommandNote !== undefined || artifactCommand !== undefined || Boolean(goalCommand);
     // Only surface the schedule caret where scheduling actually applies. In the
     // compact command or a thread-less composer there is nothing to schedule,
     // so the split collapses to a plain Send pill instead of parking a
@@ -12915,7 +12949,7 @@ function useComposerController(props: ComposerProps) {
       Boolean(
         props.thread
         || (props.launchpad && props.onMaterializeLaunchpad)
-      ) && !isCompactCommand && !forkCommand && !goalCommand && lockCommandNote === undefined;
+      ) && !isCompactCommand && !forkCommand && !goalCommand && lockCommandNote === undefined && artifactCommand === undefined;
     // A pending draft schedule (e.g. after editing a scheduled item) surfaces as
     // a checkable toggle between the caret and Send rather than hijacking the
     // Send label into a countdown. Armed → Send keeps the schedule; unarmed →

@@ -3,6 +3,10 @@ import { basename, dirname, join } from "node:path";
 import { access, open, realpath, rename, unlink, writeFile } from "node:fs/promises";
 import { BrowserWindow, dialog, ipcMain, shell } from "electron";
 import { openPath } from "../open-external";
+import {
+  type ListThreadArtifactsRequest,
+  type ListThreadArtifactsResponse,
+} from "@pwragent/shared/artifact-review";
 import { filePreviewKind, isFilePreviewPath, MAX_TEXT_FILE_PREVIEW_BYTES } from "@pwragent/shared/file-preview";
 import { isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
 import {
@@ -40,6 +44,7 @@ import {
   MARKDOWN_COPY_REVEAL_CHANNEL,
   MARKDOWN_COPY_SAVE_CHANNEL,
   MARKDOWN_FILE_READ_CHANNEL,
+  THREAD_ARTIFACTS_LIST_CHANNEL,
   PLAN_SAVE_TO_WORKSPACE_CHANNEL,
   HTML_PREVIEW_ASSETS_READ_CHANNEL,
   TRANSCRIPT_FILES_RESOLVE_CHANNEL,
@@ -58,6 +63,7 @@ import {
 } from "../markdown-files-window";
 import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
 import { getDesktopBackendRegistry } from "../../app-server/backend-registry";
+import { listAntigravityThreadArtifacts } from "../../acp/antigravity-artifacts";
 import { resolveFilePullThread } from "../../federation/federation-file-pull";
 import {
   isThreadWorkspaceFile,
@@ -400,6 +406,7 @@ export function registerApplicationIpcHandlers(): void {
   ipcMain.removeHandler(MARKDOWN_COPY_REVEAL_CHANNEL);
   ipcMain.removeHandler(MARKDOWN_COPY_SAVE_CHANNEL);
   ipcMain.removeHandler(MARKDOWN_FILE_READ_CHANNEL);
+  ipcMain.removeHandler(THREAD_ARTIFACTS_LIST_CHANNEL);
   // Remote viewers cannot reveal arbitrary local paths. A receipt is good for
   // one reveal from the same window, shortly after a successful local save.
   const savedCopies = new WeakMap<Electron.WebContents, Map<string, string>>();
@@ -444,6 +451,13 @@ export function registerApplicationIpcHandlers(): void {
       _event,
       request: ReadMarkdownFileRequest,
     ): Promise<ReadMarkdownFileResponse> => readMarkdownFile(request),
+  );
+  ipcMain.handle(
+    THREAD_ARTIFACTS_LIST_CHANNEL,
+    async (
+      _event,
+      request: ListThreadArtifactsRequest,
+    ): Promise<ListThreadArtifactsResponse> => listThreadArtifacts(request),
   );
 
   ipcMain.removeHandler(PLAN_SAVE_TO_WORKSPACE_CHANNEL);
@@ -530,6 +544,42 @@ export function registerApplicationIpcHandlers(): void {
   );
 }
 
+async function listThreadArtifacts(
+  request: ListThreadArtifactsRequest,
+): Promise<ListThreadArtifactsResponse> {
+  if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
+    return {
+      artifacts: [],
+      unavailableReason: "Artifacts live on the machine that runs this thread.",
+    };
+  }
+  const backend = request.thread?.backend;
+  const threadId = request.thread?.threadId?.trim();
+  if (!backend || !threadId) {
+    return { artifacts: [] };
+  }
+  if (backend !== "acp:antigravity") {
+    return { artifacts: [] };
+  }
+  try {
+    const registry = getDesktopBackendRegistry();
+    const agentSessionId = typeof registry.getAntigravityAgentSessionId === "function"
+      ? registry.getAntigravityAgentSessionId(threadId)
+      : undefined;
+    const artifacts = await listAntigravityThreadArtifacts({
+      backend,
+      threadId,
+      agentSessionId,
+    });
+    return { artifacts };
+  } catch (error) {
+    return {
+      artifacts: [],
+      error: error instanceof Error ? error.message : "Could not list thread artifacts.",
+    };
+  }
+}
+
 export function disposeApplicationIpcHandlers(): void {
   ipcMain.removeHandler(APPLICATION_WORKSPACE_EXISTS_CHANNEL);
   ipcMain.removeHandler(TRANSCRIPT_FILES_RESOLVE_CHANNEL);
@@ -539,6 +589,7 @@ export function disposeApplicationIpcHandlers(): void {
   ipcMain.removeHandler(MARKDOWN_COPY_REVEAL_CHANNEL);
   ipcMain.removeHandler(MARKDOWN_COPY_SAVE_CHANNEL);
   ipcMain.removeHandler(MARKDOWN_FILE_READ_CHANNEL);
+  ipcMain.removeHandler(THREAD_ARTIFACTS_LIST_CHANNEL);
   ipcMain.removeHandler(MARKDOWN_FILE_VIEWER_OPEN_CHANNEL);
   ipcMain.removeHandler(MARKDOWN_FILE_VIEWER_SNAPSHOT_READ_CHANNEL);
   ipcMain.removeHandler(SUB_AGENT_TRANSCRIPT_WINDOW_OPEN_CHANNEL);

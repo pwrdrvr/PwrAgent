@@ -1,3 +1,4 @@
+import type { ThreadArtifactDocument } from "../artifact-review";
 import type { EmbeddingSettings } from "../embeddings";
 import type { CodexSkillProfile } from "./codex-skill-profiles";
 import type { HotCpuCaptureRules, HotCpuRulePlan } from "../hot-cpu-rules";
@@ -3666,6 +3667,8 @@ export type MarkdownFileViewerFile = {
    * through the retained-PDF read, which checks the bytes.
    */
   viewerKind?: "pdf";
+  /** Artifact metadata when this file is a reviewable thread artifact. */
+  artifact?: ThreadArtifactDocument;
   line?: number;
   endLine?: number;
   column?: number;
@@ -3684,6 +3687,10 @@ export type MarkdownFileViewerContext = {
 export type OpenMarkdownFileViewerRequest = {
   context: MarkdownFileViewerContext;
   file: MarkdownFileViewerFile;
+  /** Additional files to seed into the viewer sidebar (e.g. sibling thread artifacts). */
+  files?: MarkdownFileViewerFile[];
+  /** Enables the artifact reviewer chrome (inline section comments, approve, send feedback). */
+  artifactReview?: boolean;
   editorApplication?: DesktopApplicationDiscoveryCandidate;
 };
 
@@ -3695,6 +3702,7 @@ export type MarkdownFileViewerSnapshot = {
   context: MarkdownFileViewerContext;
   files: MarkdownFileViewerFile[];
   selectedPath: string;
+  artifactReview?: boolean;
   editorApplication?: DesktopApplicationDiscoveryCandidate;
   /** Advances on each explicit open, including when the selected path is unchanged. */
   openSequence?: number;
