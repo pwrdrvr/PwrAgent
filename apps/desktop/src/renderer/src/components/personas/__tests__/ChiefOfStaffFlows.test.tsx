@@ -356,7 +356,7 @@ it("excludes roles from other projects in Thread Info Delegate form and renders 
   // ThreadDelegations card appears with task title, status subtitle, sub-task count, Result in conversation, and distinct Open worker labels.
   const delegations = await screen.findByRole("region", { name: "Delegations" });
   expect(within(delegations).getByText("Triage unfinished work")).toBeInTheDocument();
-  expect(within(delegations).getByText(/Chief of Staff · Done · Chief worker/)).toBeInTheDocument();
+  expect(within(delegations).getByText(/Chief of Staff · Chief worker/)).toBeInTheDocument();
   expect(within(delegations).getByText("1 sub-task")).toBeInTheDocument();
   fireEvent.click(within(delegations).getByRole("button", { name: "Result in conversation" }));
   expect(onJumpToResult).toHaveBeenCalledWith(expect.objectContaining({ id: "req-1" }));

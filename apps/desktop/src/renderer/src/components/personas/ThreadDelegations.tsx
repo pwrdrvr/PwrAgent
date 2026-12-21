@@ -470,7 +470,7 @@ export function ThreadDelegations({
             </button>
           </div>
           <div className="persona-task-meta">
-            <span>{task.roleName ?? "Role"} · {status} · {workerLabel}</span>
+            <span>{task.roleName ?? "Role"} · {workerLabel}</span>
             {subtasks.length > 0 && (
               <span>{subtasks.length} {subtasks.length === 1 ? "sub-task" : "sub-tasks"}</span>
             )}

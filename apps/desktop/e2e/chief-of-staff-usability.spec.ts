@@ -134,7 +134,7 @@ function buildChiefReplayFixture() {
         },
       },
       {
-        id: "turn-start-wakeup",
+        id: "turn-start-wakeup-1",
         kind: "response",
         method: "turn/start",
         result: { threadId: "thread-smoke", turnId: "turn-wakeup-1" },
@@ -153,7 +153,7 @@ function buildChiefReplayFixture() {
           params: {
             threadId: "worker-chief-1",
             turnId: "turn-live-2",
-            item: { type: "agentMessage", id: "chief-msg-2", text: "Follow-up triage accepted from Agents." },
+            item: { type: "agentMessage", id: "chief-msg-2", text: "Blocker #3 verified after restart." },
           },
         },
       },
@@ -166,6 +166,36 @@ function buildChiefReplayFixture() {
             threadId: "worker-chief-1",
             turnId: "turn-live-2",
             turn: { id: "turn-live-2", status: "completed" },
+          },
+        },
+      },
+      {
+        id: "turn-start-3",
+        kind: "response",
+        method: "turn/start",
+        result: { threadId: "worker-chief-1", turnId: "turn-live-3" },
+      },
+      {
+        id: "item-completed-3",
+        kind: "notification",
+        notification: {
+          method: "item/completed",
+          params: {
+            threadId: "worker-chief-1",
+            turnId: "turn-live-3",
+            item: { type: "agentMessage", id: "chief-msg-3", text: "Follow-up triage completed from Agents." },
+          },
+        },
+      },
+      {
+        id: "turn-completed-3",
+        kind: "notification",
+        notification: {
+          method: "turn/completed",
+          params: {
+            threadId: "worker-chief-1",
+            turnId: "turn-live-3",
+            turn: { id: "turn-live-3", status: "completed" },
           },
         },
       },
@@ -385,18 +415,6 @@ for (const theme of themes) {
             { backend: "codex", threadId: "worker-reviewer-1", turnId: "turn-rev-1" },
             "completed",
           );
-
-          roles.beginDispatch({
-            requestId: "req-running-2",
-            roleId: chief.id,
-            roleSlug: chief.slug,
-            roleName: chief.name,
-            projectKey: alphaKey,
-            origin: { backend: "codex", threadId: "thread-smoke" },
-            worker: { backend: "codex", threadId: "worker-chief-1", turnId: "turn-run-2" },
-            title: "Follow up on release blocker #3 after restart",
-            status: "running",
-          });
         } finally {
           db.close();
         }
@@ -437,7 +455,6 @@ for (const theme of themes) {
       await openMainThread("thread-smoke");
       const delegations = app.window.getByRole("region", { name: "Delegations" });
       await expect(delegations).toBeVisible();
-      await expect(delegations).toContainText("Follow up on release blocker #3 after restart");
       await expect(delegations).toContainText("Triage unfinished work and return top three decisions");
 
       // Open Delegate task… from Thread Info → Agent: Role combobox focused first, Beta Lead excluded.
@@ -446,22 +463,28 @@ for (const theme of themes) {
       await expect(app.window.getByText("Beta Lead")).toHaveCount(0);
       await snap(app.window, "thread-info-delegate-form");
 
-      // Pick Chief of Staff and send a real live task from Release planning!
+      // Pick Chief of Staff and send live task #1 ("Review launch checklist"), then complete it.
       const threadPanel = app.window.getByRole("tabpanel", { name: "Thread" });
       await threadPanel.getByRole("combobox", { name: "Role" }).click();
       await app.window.getByRole("option", { name: "Chief of Staff" }).click();
       await threadPanel.getByRole("textbox", { name: "Task", exact: true }).fill("Review launch checklist");
       await threadPanel.getByRole("button", { name: "Send", exact: true }).click();
       await expect(delegations).toContainText("Review launch checklist");
-
-      // Advance replay driver to stream the Chief's assistant output and complete turn-live-1.
       await app.advance({ stepId: "item-completed-1" });
       await app.advance({ stepId: "turn-completed-1" });
-
-      // Live result summary appears right next to "Result in conversation" in ThreadDelegations!
       await expect(delegations).toContainText("Top 3 decisions:");
+
+      // Send live task #2 ("Follow up on release blocker #3 after restart") and leave turn-live-2 actively running!
+      await delegateTrigger.click();
+      await threadPanel.getByRole("combobox", { name: "Role" }).click();
+      await app.window.getByRole("option", { name: "Chief of Staff" }).click();
+      await threadPanel.getByRole("textbox", { name: "Task", exact: true }).fill("Follow up on release blocker #3 after restart");
+      await threadPanel.getByRole("button", { name: "Send", exact: true }).click();
+      const runningDelegationBtn = delegations.getByRole("button", { name: /Follow up on release blocker #3 after restart/ });
+      await expect(runningDelegationBtn).toContainText("Running");
+
       // Expand the running follow-up row to verify "Open worker" is visible alongside the done result row.
-      await delegations.getByRole("button", { name: /Follow up on release blocker #3 after restart/ }).click();
+      await runningDelegationBtn.click();
       await expect(delegations.getByRole("button", { name: "Open Chief of Staff worker" })).toBeVisible();
       await snap(app.window, "thread-delegations-running-and-result");
 
@@ -515,7 +538,12 @@ for (const theme of themes) {
       await expect(panel.getByRole("button", { name: "Open Chief of Staff thread" }).first()).toBeVisible();
       await snap(automations, "role-details-subtask");
 
-      // Send a task from Agents: shows "Runs after the current task", accepts, closes form, and focuses new task row!
+      // Standing role currently has 1 Running task and 0 queued: header must NOT show "Queue 1"!
+      await expect(panel.getByText(/Queue 1/)).toHaveCount(0);
+
+      // Send a task from Agents while worker-chief-1 is genuinely busy with turn-live-2:
+      // shows "Runs after the current task", accepts as Queued, closes form, focuses the new Queued row,
+      // and updates the role header to "Queue 1"!
       await panel.getByRole("button", { name: "Send task", exact: true }).click();
       const taskBox = panel.getByRole("textbox", { name: "Task", exact: true });
       await expect(taskBox).toBeFocused();
@@ -525,10 +553,23 @@ for (const theme of themes) {
       await panel.getByRole("button", { name: "Send", exact: true }).click();
       const newTaskToggle = panel.getByRole("button", { name: /Check follow-up status from Agents/ });
       await expect(newTaskToggle).toBeVisible();
+      await expect(newTaskToggle).toContainText("Queued");
+      await expect(panel.getByRole("button", { name: /Follow up on release blocker #3 after restart/ })).toContainText("Running");
+      await expect(panel.getByText(/Queue 1/).first()).toBeVisible();
       await expect(newTaskToggle).toBeFocused();
       await snap(automations, "send-task-accepted-focused");
+
+      // Complete turn-live-2 -> queued task promotes Queued -> Running and Queue 1 clears!
       await app.advance({ stepId: "item-completed-2" });
       await app.advance({ stepId: "turn-completed-2" });
+      await expect(panel.getByRole("button", { name: /Follow up on release blocker #3 after restart/ })).toContainText("Done");
+      await expect(newTaskToggle).toContainText("Running");
+      await expect(panel.getByText(/Queue 1/)).toHaveCount(0);
+
+      // Complete turn-live-3 -> task finishes cleanly before Add tools / Pause checks.
+      await app.advance({ stepId: "item-completed-3" });
+      await app.advance({ stepId: "turn-completed-3" });
+      await expect(newTaskToggle).toContainText("Done");
 
       // Add tools grouped checklist & confirmation with updated plain §18 descriptions.
       await panel.getByRole("button", { name: "Add tools…" }).click();

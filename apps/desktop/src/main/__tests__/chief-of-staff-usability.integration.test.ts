@@ -791,3 +791,110 @@ it("guarantees idempotent dispatch admission, exactly-once delivery fencing, and
     { numRuns: 5 },
   );
 });
+
+it("keeps standing queueDepth and task statuses consistent across Running -> Queued -> Running -> Done", async () => {
+  const { dbPath, tempDir } = createTempStateDb("chief-queue-");
+  const db = StateDb.open(dbPath);
+  try {
+    const harness = createHarness(db, tempDir);
+    const chief = harness.store.upsert({
+      name: "Chief of Staff",
+      slug: "chief-of-staff",
+      description: "Standing triage",
+      mode: "singleton",
+      scope: "project",
+      projectKey: PROJECT_A,
+      defaultBackend: "codex",
+      defaultModel: "test-model",
+      defaultReasoningEffort: "medium",
+      toolAllowlist: [],
+    });
+
+    const releaseTurn = new Map<string, () => void>();
+    const startedTurns = new Map<string, Promise<void>>();
+    const startedResolvers = new Map<string, () => void>();
+    const waitForTurnStart = (turnId: string) => {
+      let existing = startedTurns.get(turnId);
+      if (!existing) {
+        existing = new Promise<void>((resolve) => startedResolvers.set(turnId, resolve));
+        startedTurns.set(turnId, existing);
+      }
+      return existing;
+    };
+
+    harness.setTurnBehavior(async (call, turnId, emit) => {
+      startedResolvers.get(turnId)?.();
+      await new Promise<void>((resolve) => {
+        releaseTurn.set(turnId, resolve);
+      });
+      emit({
+        backend: call.backend,
+        notification: {
+          method: "item/completed",
+          params: {
+            threadId: call.threadId,
+            turnId,
+            item: { type: "agentMessage", id: `msg-${turnId}`, text: `Done ${turnId}` },
+          },
+        },
+      } as AgentEvent);
+      emit({
+        backend: call.backend,
+        notification: {
+          method: "turn/completed",
+          params: { threadId: call.threadId, turnId, turn: { id: turnId, status: "completed" } },
+        },
+      } as AgentEvent);
+    });
+
+    // 1. First task starts running: 1 active task, 0 queued (queueDepth must NOT report 1!).
+    const turn1Started = waitForTurnStart("turn-1");
+    const first = await harness.service.dispatchOperator(
+      {
+        requestId: "req-q-1",
+        roleId: chief.id,
+        updatedAt: chief.updatedAt,
+        task: "First standing task",
+        projectKey: PROJECT_A,
+      },
+      { registeredProjects: [PROJECT_A], pwragentRoot: tempDir },
+    );
+    await turn1Started;
+    expect(first.status).toBe("running");
+    expect(harness.store.directory().queueDepth[chief.id]).toBeUndefined();
+    expect(harness.store.getDispatch("req-q-1")?.status).toBe("running");
+
+    // 2. Second task sent while busy: resolves immediately as "queued" with queueDepth === 1!
+    const turn2Started = waitForTurnStart("turn-2");
+    const second = await harness.service.dispatchOperator(
+      {
+        requestId: "req-q-2",
+        roleId: chief.id,
+        updatedAt: chief.updatedAt,
+        task: "Second standing task",
+        projectKey: PROJECT_A,
+      },
+      { registeredProjects: [PROJECT_A], pwragentRoot: tempDir },
+    );
+    expect(second.status).toBe("queued");
+    expect(harness.store.directory().queueDepth[chief.id]).toBe(1);
+    expect(harness.store.getDispatch("req-q-1")?.status).toBe("running");
+    expect(harness.store.getDispatch("req-q-2")?.status).toBe("queued");
+
+    // 3. Finish task 1 -> task 2 promotes from Queued -> Running, queueDepth drops to 0.
+    releaseTurn.get("turn-1")!();
+    await harness.service.waitForDispatch("req-q-1");
+    await turn2Started;
+    await expect.poll(() => harness.store.getDispatch("req-q-2")?.status).toBe("running");
+    expect(harness.store.directory().queueDepth[chief.id]).toBeUndefined();
+
+    // 4. Finish task 2 -> both completed cleanly.
+    releaseTurn.get("turn-2")!();
+    await harness.service.waitForDispatch("req-q-2");
+    expect(harness.store.getDispatch("req-q-2")?.status).toBe("completed");
+    expect(harness.store.directory().queueDepth[chief.id]).toBeUndefined();
+  } finally {
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});

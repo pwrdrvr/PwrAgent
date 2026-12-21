@@ -674,6 +674,11 @@ export class DesktopAssignedAgents {
           role.scope === "project" ? role.projectKey : undefined,
           {
             caller: origin,
+            onQueued: () => {
+              const queued = this.store.getDispatch(requestId);
+              options.onChanged?.();
+              if (queued) resolveAdmittedOnce(this.toDispatchResult(queued));
+            },
             wait: async (waitSignal) => { await sleep(200, undefined, { signal: waitSignal }); },
             active: async (ref) => {
               if (this.host.getThreadInfo(ref)?.archived) return false;

@@ -178,10 +178,28 @@ export class AssignedAgentStore {
     // Recent delegation evidence, not a scan of every historical turn.
     const recent = (this.state.raw.prepare("SELECT metadata FROM task_edges ORDER BY rowid DESC LIMIT 200")
       .pluck().all() as string[]).map(value => JSON.parse(value) as TaskEdge);
-    const queues = this.state.raw.prepare("SELECT agent, count(*) AS depth FROM assigned_waiters GROUP BY agent")
-      .all() as { agent: string; depth: number }[];
-    const queueDepth = Object.fromEntries(queues.map(row => [row.agent, row.depth]));
+    const waiterRows = this.state.raw.prepare("SELECT agent, pid FROM assigned_waiters")
+      .all() as { agent: string; pid: number }[];
+    const liveWaiters = new Map<string, number>();
+    for (const row of waiterRows) {
+      if (!this.alive(row.pid)) continue;
+      liveWaiters.set(row.agent, (liveWaiters.get(row.agent) ?? 0) + 1);
+    }
     const dispatches = this.listDispatches({ limit: 100 });
+    const queuedDispatches = new Map<string, number>();
+    for (const dispatch of dispatches) {
+      if (dispatch.status === "queued") {
+        queuedDispatches.set(dispatch.roleId, (queuedDispatches.get(dispatch.roleId) ?? 0) + 1);
+      }
+    }
+    const queueDepth: Record<string, number> = {};
+    for (const roleId of new Set([...liveWaiters.keys(), ...queuedDispatches.keys()])) {
+      const depth = Math.max(
+        queuedDispatches.get(roleId) ?? 0,
+        Math.max(0, (liveWaiters.get(roleId) ?? 0) - 1),
+      );
+      if (depth > 0) queueDepth[roleId] = depth;
+    }
     return { roles, agents, recent, queueDepth, dispatches };
   }
 
