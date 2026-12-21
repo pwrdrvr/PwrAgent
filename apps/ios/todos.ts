@@ -248,7 +248,7 @@ export type TodoCardHandlers = {
 export function renderTodoCard(todo: ConnectTodo, handlers: TodoCardHandlers): HTMLElement {
   const card = el("section", "", "todo-card");
   card.dataset.todoId = todo.id;
-  const canAct = !!handlers.viewer && (handlers.viewer.scopes & 7) === 7 && !todo.running;
+  const canAct = !!handlers.viewer && (handlers.viewer.scopes & 15) === 15 && !todo.running;
 
   const top = el("div", "", "todo-head");
   const badge = el("span", actionBadge(todo), "todo-badge todo-badge-" + (todo.action?.type ?? "note"));
@@ -307,7 +307,7 @@ export function renderTodoCard(todo: ConnectTodo, handlers: TodoCardHandlers): H
   const setBusy = (next: boolean) => {
     busy = next;
     for (const btn of card.querySelectorAll<HTMLButtonElement>("button.todo-act, button.todo-step")) {
-      btn.disabled = next || !canAct;
+      btn.disabled = next || !canAct || btn.dataset.blocked === "1";
     }
   };
 
@@ -324,7 +324,7 @@ export function renderTodoCard(todo: ConnectTodo, handlers: TodoCardHandlers): H
       if (step.prerequisite) btn.append(el("small", "Required", "todo-req"));
       btn.onclick = async () => {
         const viewer = handlers.viewer;
-        if (busy || !viewer || (viewer.scopes & 7) !== 7) return;
+        if (busy || !viewer || (viewer.scopes & 15) !== 15) return;
         setBusy(true);
         setFeedback("", false);
         try {
@@ -355,7 +355,7 @@ export function renderTodoCard(todo: ConnectTodo, handlers: TodoCardHandlers): H
 
   const runPrimary = async () => {
     const viewer = handlers.viewer;
-    if (busy || !viewer || (viewer.scopes & 7) !== 7) return;
+    if (busy || !viewer || (viewer.scopes & 15) !== 15) return;
     setBusy(true);
     confirming = false;
     confirmBox.hidden = true;
@@ -408,7 +408,7 @@ export function renderTodoCard(todo: ConnectTodo, handlers: TodoCardHandlers): H
         }
       }
     } catch (error) {
-      pendingRequestId = undefined;
+      if (error instanceof ReadError && !error.retryable) pendingRequestId = undefined;
       const message = error instanceof ReadError && error.detail
         ? error.detail
         : error instanceof Error ? error.message : "Action failed.";
@@ -423,8 +423,11 @@ export function renderTodoCard(todo: ConnectTodo, handlers: TodoCardHandlers): H
   if (canAct) {
     const primary = el("button", todo.running ? "Running…" : primaryLabel(todo), "primary todo-act");
     primary.type = "button";
+    if (hasBlockingPrereq) {
+      primary.dataset.blocked = "1";
+      primary.title = "Check required items first";
+    }
     primary.disabled = busy || hasBlockingPrereq;
-    if (hasBlockingPrereq) primary.title = "Check required items first";
     primary.onclick = () => {
       if (busy || hasBlockingPrereq) return;
       if (confirmPrompt && !confirming) {
@@ -453,7 +456,7 @@ export function renderTodoCard(todo: ConnectTodo, handlers: TodoCardHandlers): H
     dismiss.disabled = busy;
     dismiss.onclick = async () => {
       const viewer = handlers.viewer;
-      if (busy || !viewer || (viewer.scopes & 7) !== 7) return;
+      if (busy || !viewer || (viewer.scopes & 15) !== 15) return;
       setBusy(true);
       setFeedback("Dismissing…", false);
       try {

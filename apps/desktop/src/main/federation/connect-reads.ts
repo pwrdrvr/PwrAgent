@@ -208,8 +208,7 @@ function formatTodoAction(todo: ThreadTodo, todos: ConnectTodoPort) {
   return undefined;
 }
 
-function todoRow(todo: ThreadTodo, index: Inventory, todos: ConnectTodoPort) {
-  const thread = findLocalNavigationThread(index, todo.backend, todo.threadId);
+function todoRow(todo: ThreadTodo, thread: NavigationThreadSummary, todos: ConnectTodoPort) {
   const projectLabel = todo.targetProject?.label ?? todo.sourceProject?.label;
   const action = formatTodoAction(todo, todos);
   const steps = todo.items?.length
@@ -219,7 +218,7 @@ function todoRow(todo: ThreadTodo, index: Inventory, todos: ConnectTodoPort) {
     todo.id,
     todo.backend,
     todo.threadId,
-    thread?.title ? boundedText(thread.title, 160) : undefined,
+    thread.title ? boundedText(thread.title, 160) : undefined,
     projectLabel ? boundedText(projectLabel, 100) : undefined,
     boundedText(todo.title, 200),
     todo.detail ? boundedText(todo.detail, 1000) : undefined,
@@ -230,6 +229,33 @@ function todoRow(todo: ThreadTodo, index: Inventory, todos: ConnectTodoPort) {
     action,
     steps,
   );
+}
+
+function buildLocalThreadLookup(index: Inventory): (backend: string, threadId: string) => NavigationThreadSummary | undefined {
+  // For multi-todo scans on unaccelerated snapshots, avoid O(M * N) findLast scans.
+  let map: Map<string, NavigationThreadSummary> | undefined;
+  return (backend, threadId) => {
+    if (!map) {
+      map = new Map();
+      for (const thread of index.threads) {
+        if (!thread.federation) map.set(`${thread.source}\0${thread.id}`, thread);
+      }
+    }
+    return isAppServerBackendKind(backend) ? map.get(`${backend}\0${threadId}`) : undefined;
+  };
+}
+
+function refuseCommandError(error: unknown, refuse: (code: E, message?: string) => void) {
+  if (error instanceof ThreadTodoError) {
+    const code = error.code === "conflict" ? E.ERR_CONFLICT
+      : error.code === "not_found" ? E.ERR_RESOURCE_NOT_FOUND : E.ERR_INVALID_REQUEST;
+    return refuse(code, boundedText(error.message, 240));
+  }
+  if (error instanceof Error && "wireCode" in error && typeof (error as { wireCode?: unknown }).wireCode === "number") {
+    return refuse((error as { wireCode: E }).wireCode, boundedText(error.message, 240));
+  }
+  const message = error instanceof Error ? boundedText(error.message, 240) : undefined;
+  return refuse(E.ERR_INVALID_REQUEST, message);
 }
 
 function todoRevisionBytes(updatedAt: number): Buffer {
@@ -426,11 +452,18 @@ export class ConnectReads {
     const pending = this.commandInFlight.get(cacheKey);
     if (pending) {
       if (!pending.hash.equals(digest)) return refuse(E.ERR_CONFLICT);
-      const snapshot = await pending.promise;
-      if (!signal.aborted) session.send({ lane: 2, streamId, flags: 0, frameType: 2, payload: fields(snapshot) });
+      try {
+        const snapshot = await pending.promise;
+        if (!signal.aborted) session.send({ lane: 2, streamId, flags: 0, frameType: 2, payload: fields(snapshot) });
+      } catch (error) {
+        return refuseCommandError(error, refuse);
+      }
       return;
     }
 
+    // Decouple accepted in-flight mutation from the first stream's abort signal
+    // so an idempotent retry coalesced onto `commandInFlight` still settles cleanly.
+    const opSignal = AbortSignal.timeout(30_000);
     const execute = async (): Promise<Map<number, DetCbor>> => {
       const acceptedAt = Date.now();
       if (tag === "thread.create") {
@@ -447,7 +480,7 @@ export class ConnectReads {
         }
         const backendRaw = string(input.get(1));
         const availableBackends = await this.owner.backends!();
-        signal.throwIfAborted();
+        opSignal.throwIfAborted();
         if (!isAppServerBackendKind(backendRaw) || !availableBackends.some(b => b.id === backendRaw)) {
           throw Object.assign(new Error("Selected provider is unavailable on this computer."), { wireCode: E.ERR_INVALID_REQUEST });
         }
@@ -457,7 +490,7 @@ export class ConnectReads {
         let cwd: string | undefined;
         let resolvedProjectKey: string | undefined;
         if (projectKeyRaw && projectKeyRaw !== "scratch") {
-          const index = await this.inventory(signal);
+          const index = await this.inventory(opSignal);
           const dir = (index.directories ?? []).find(candidate =>
             candidate.key === projectKeyRaw && candidate.kind !== "unlinked" && candidate.kind !== "workspace"
             && candidate.localAvailability !== "unconfigured" && Boolean(candidate.path));
@@ -495,7 +528,7 @@ export class ConnectReads {
       if (!isAppServerBackendKind(backendRaw)) {
         throw Object.assign(new Error("Invalid backend"), { wireCode: E.ERR_INVALID_REQUEST });
       }
-      const index = await this.inventory(signal);
+      const index = await this.inventory(opSignal);
       const thread = findLocalNavigationThread(index, backendRaw, threadId);
       session.refresh();
       if (!thread || (session.scopes & 15n) !== 15n) {
@@ -571,16 +604,7 @@ export class ConnectReads {
       this.cacheCommand(cacheKey, { hash: digest, snapshot });
       if (!signal.aborted) session.send({ lane: 2, streamId, flags: 0, frameType: 2, payload: fields(snapshot) });
     } catch (error) {
-      if (error instanceof ThreadTodoError) {
-        const code = error.code === "conflict" ? E.ERR_CONFLICT
-          : error.code === "not_found" ? E.ERR_RESOURCE_NOT_FOUND : E.ERR_INVALID_REQUEST;
-        return refuse(code, boundedText(error.message, 240));
-      }
-      if (error instanceof Error && "wireCode" in error && typeof (error as { wireCode?: unknown }).wireCode === "number") {
-        return refuse((error as { wireCode: E }).wireCode, boundedText(error.message, 240));
-      }
-      const message = error instanceof Error ? boundedText(error.message, 240) : undefined;
-      return refuse(E.ERR_INVALID_REQUEST, message);
+      return refuseCommandError(error, refuse);
     } finally {
       this.commandInFlight.delete(cacheKey);
     }
@@ -687,16 +711,22 @@ export class ConnectReads {
             list = await this.owner.todos.list({ backend, threadId });
           }
           abort.throwIfAborted();
-          const openTodos = list
-            .filter(item => item.status === "open" && Boolean(findLocalNavigationThread(index, item.backend, item.threadId)))
-            .sort((a, b) => {
-              const pa = TODO_PRIORITY[connectTodoActionType(a) ?? ""] ?? 99;
-              const pb = TODO_PRIORITY[connectTodoActionType(b) ?? ""] ?? 99;
-              if (pa !== pb) return pa - pb;
-              return b.updatedAt - a.updatedAt || a.id.localeCompare(b.id);
-            })
-            .slice(0, 100);
-          const rows = openTodos.map(item => todoRow(item, index, this.owner.todos!));
+          const lookupThread = list.length > 4
+            ? buildLocalThreadLookup(index)
+            : (b: string, id: string) => findLocalNavigationThread(index, b, id);
+          const openTodos: Array<{ item: ThreadTodo; thread: NavigationThreadSummary }> = [];
+          for (const item of list) {
+            if (item.status !== "open") continue;
+            const thread = lookupThread(item.backend, item.threadId);
+            if (thread) openTodos.push({ item, thread });
+          }
+          openTodos.sort((a, b) => {
+            const pa = TODO_PRIORITY[connectTodoActionType(a.item) ?? ""] ?? 99;
+            const pb = TODO_PRIORITY[connectTodoActionType(b.item) ?? ""] ?? 99;
+            if (pa !== pb) return pa - pb;
+            return b.item.updatedAt - a.item.updatedAt || a.item.id.localeCompare(b.item.id);
+          });
+          const rows = openTodos.slice(0, 100).map(({ item, thread }) => todoRow(item, thread, this.owner.todos!));
           const snapshot = projectCollection(rows, this.sequence);
           session.refresh();
           abort.throwIfAborted();

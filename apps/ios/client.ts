@@ -642,7 +642,7 @@ function openDashboard(returnTo?: ReviewReturn) {
   }, { once: true });
 
   const creatableOwners = () => owners.filter(owner =>
-    owner.state === "Live" && !!owner.viewer && (owner.viewer.scopes & 7) === 7 && (owner.viewer.navigation ?? 0) >= 5);
+    owner.state === "Live" && !!owner.viewer && (owner.viewer.scopes & 15) === 15 && (owner.viewer.navigation ?? 0) >= 5);
 
   function openNewThreadSheet(preferredProject?: string) {
     const eligible = creatableOwners();
@@ -687,8 +687,15 @@ function openDashboard(returnTo?: ReviewReturn) {
     );
 
     let loadingTargets = false;
+    let targetLoadGen = 0;
     let creating = false;
     let cachedTargets: ConnectLaunchTargets | undefined;
+    let createRequestId: string | undefined;
+
+    const resetRequestId = () => { createRequestId = undefined; };
+    projectSelect.onchange = resetRequestId;
+    backendSelect.onchange = resetRequestId;
+    promptInput.oninput = resetRequestId;
 
     const populateOptions = (targets: ConnectLaunchTargets) => {
       cachedTargets = targets;
@@ -718,6 +725,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     const loadOwnerTargets = async (owner: Owner) => {
       const viewer = owner.viewer;
       if (!viewer) return;
+      const gen = ++targetLoadGen;
       loadingTargets = true;
       submitBtn.disabled = true;
       errorNode.hidden = true;
@@ -729,18 +737,20 @@ function openDashboard(returnTo?: ReviewReturn) {
       }
       try {
         const page = await projectTargets(viewer);
-        if (signal.aborted || !newThreadSheet.open || selectedOwner !== owner) return;
+        if (signal.aborted || !newThreadSheet.open || gen !== targetLoadGen || selectedOwner !== owner) return;
         const decoded = decodeLaunchTargets(page);
         owner.targets = decoded;
         populateOptions(decoded);
       } catch (error) {
-        if (signal.aborted || !newThreadSheet.open || selectedOwner !== owner) return;
+        if (signal.aborted || !newThreadSheet.open || gen !== targetLoadGen || selectedOwner !== owner) return;
         errorNode.hidden = false;
         errorNode.textContent = error instanceof ReadError && error.detail
           ? error.detail : "Couldn’t load projects from " + displayName(owner.host) + ".";
       } finally {
-        loadingTargets = false;
-        submitBtn.disabled = creating || !backendSelect.options.length;
+        if (gen === targetLoadGen) {
+          loadingTargets = false;
+          submitBtn.disabled = creating || !backendSelect.options.length || !backendSelect.value;
+        }
       }
     };
 
@@ -748,13 +758,13 @@ function openDashboard(returnTo?: ReviewReturn) {
       const match = eligible.find(o => o.host.id === ownerSelect.value);
       if (!match) return;
       selectedOwner = match;
+      resetRequestId();
       void loadOwnerTargets(selectedOwner);
     };
 
-    let createRequestId: string | undefined;
     submitBtn.onclick = async () => {
       const viewer = selectedOwner.viewer;
-      if (creating || loadingTargets || !viewer || (viewer.scopes & 7) !== 7) return;
+      if (creating || loadingTargets || !viewer || (viewer.scopes & 15) !== 15) return;
       const backend = backendSelect.value;
       const projectKey = projectSelect.value || "scratch";
       if (!backend) return;
@@ -792,14 +802,14 @@ function openDashboard(returnTo?: ReviewReturn) {
         }
         connect(selectedOwner.host, thread, undefined, undefined, initialPrompt || undefined);
       } catch (error) {
-        createRequestId = undefined;
+        if (error instanceof ReadError && !error.retryable) createRequestId = undefined;
         if (signal.aborted || !newThreadSheet.open) return;
         errorNode.hidden = false;
         errorNode.textContent = error instanceof ReadError && error.detail
           ? error.detail : error instanceof Error ? error.message : "Couldn’t start thread.";
       } finally {
         creating = false;
-        submitBtn.disabled = !backendSelect.options.length;
+        submitBtn.disabled = loadingTargets || !backendSelect.options.length || !backendSelect.value;
         submitBtn.textContent = "Start thread";
       }
     };
@@ -1858,14 +1868,22 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, gateway: O
       owner.load = load;
       if ((viewer.navigation ?? 0) >= 5 && viewer.todos >= 1) {
         let readingTodos = false;
+        let todoRefreshQueued = false;
         owner.loadTodos = async () => {
-          if (signal.aborted || stopped || owner.viewer !== viewer || readingTodos) return;
+          if (signal.aborted || stopped || owner.viewer !== viewer) return;
+          if (readingTodos) {
+            todoRefreshQueued = true;
+            return;
+          }
           readingTodos = true;
           try {
-            const page = await threadTodos(viewer);
-            if (signal.aborted || stopped || owner.viewer !== viewer) return;
-            owner.todos = decodeTodos(host, page);
-            render();
+            do {
+              todoRefreshQueued = false;
+              const page = await threadTodos(viewer);
+              if (signal.aborted || stopped || owner.viewer !== viewer) return;
+              owner.todos = decodeTodos(host, page);
+              render();
+            } while (todoRefreshQueued && !signal.aborted && !stopped && owner.viewer === viewer);
           } catch {
             // Keep existing to-do list across transient refresh failures.
           } finally {
@@ -2310,37 +2328,45 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   let pendingInitialPrompt = initialPrompt?.trim() || undefined;
   let detailTodosKey = "";
   let loadingDetailTodos = false;
+  let detailTodosQueued = false;
 
   async function refreshDetailTodos(session: Viewer) {
     if (signal.aborted || !selected || session !== viewer || (session.navigation ?? 0) < 5
-      || session.todos < 1 || loadingDetailTodos) return;
+      || session.todos < 1) return;
+    if (loadingDetailTodos) {
+      detailTodosQueued = true;
+      return;
+    }
     loadingDetailTodos = true;
     try {
-      const page = await threadTodos(session, selected);
-      if (signal.aborted || session !== viewer || !selected) return;
-      const cards = decodeTodos(host, page);
-      const sig = JSON.stringify(cards.map(c => [c.id, c.updatedAt, c.error, c.running, session.scopes, c.items.map(s => [s.id, s.checked])]));
-      if (sig === detailTodosKey && detailTodos.hidden === !cards.length) return;
-      detailTodosKey = sig;
-      detailTodos.hidden = !cards.length;
-      if (!cards.length) {
-        detailTodos.replaceChildren();
-        return;
-      }
-      const frag = document.createDocumentFragment();
-      for (const card of cards) {
-        frag.append(renderTodoCard(card, {
-          hostLabel: displayName(host),
-          viewer: session,
-          showThreadLink: false,
-          onOpenThread: (targetHost, thread) => connect(targetHost, thread),
-          onRefresh: () => {
-            void refreshDetailTodos(session);
-            void load();
-          },
-        }));
-      }
-      detailTodos.replaceChildren(frag);
+      do {
+        detailTodosQueued = false;
+        const page = await threadTodos(session, selected);
+        if (signal.aborted || session !== viewer || !selected) return;
+        const cards = decodeTodos(host, page);
+        const sig = JSON.stringify(cards.map(c => [c.id, c.updatedAt, c.error, c.running, session.scopes, c.items.map(s => [s.id, s.checked])]));
+        if (sig === detailTodosKey && detailTodos.hidden === !cards.length) continue;
+        detailTodosKey = sig;
+        detailTodos.hidden = !cards.length;
+        if (!cards.length) {
+          detailTodos.replaceChildren();
+          continue;
+        }
+        const frag = document.createDocumentFragment();
+        for (const card of cards) {
+          frag.append(renderTodoCard(card, {
+            hostLabel: displayName(host),
+            viewer: session,
+            showThreadLink: false,
+            onOpenThread: (targetHost, thread) => connect(targetHost, thread),
+            onRefresh: () => {
+              void refreshDetailTodos(session);
+              void load();
+            },
+          }));
+        }
+        detailTodos.replaceChildren(frag);
+      } while (detailTodosQueued && !signal.aborted && session === viewer && Boolean(selected));
     } catch {
       // Keep current thread to-do strip if a background refresh fails.
     } finally {

@@ -83,6 +83,10 @@ export function bindSheetDismiss(dialog: HTMLDialogElement, options: AddEventLis
     if (!drag || drag.id !== event.pointerId || !dialog.open) return;
     const dy = event.clientY - drag.y;
     if (!drag.tracking) {
+      if (dy <= -10 || dialog.scrollTop > 0) {
+        drag = undefined;
+        return;
+      }
       if (dy < 10) return;
       drag.tracking = true;
       stopAnim();
@@ -691,7 +695,7 @@ function bindDrawer(open: () => void, fill: () => void, choose: (name: string) =
       window.cancelAnimationFrame(scroll);
       // Allow pulling left past the cancel threshold or flinging left to
       // back out of a snapped scrub cleanly.
-      if (snapped && (cancels(velocity) || dx < Math.min(24, snapDx - 72))) {
+      if (snapped && (cancels(velocity) || dx < Math.max(24, snapDx - 72))) {
         snapped = scrubbing = false;
         selectedName = lastHighlightY = anchorY = undefined;
         applyHighlight();

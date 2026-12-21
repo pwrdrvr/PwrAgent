@@ -29,10 +29,12 @@ async function connectPair(options: {
   navigationVersion?: number;
   includeTodosProfile?: boolean;
   reads: ConnectReads;
+  host?: ReturnType<typeof makeIdentity>;
+  device?: ReturnType<typeof makeIdentity>;
 }) {
-  const hostId = randomUUID();
-  const host = makeIdentity(hostId);
-  const device = makeIdentity("phone");
+  const host = options.host ?? makeIdentity(randomUUID());
+  const hostId = host.id;
+  const device = options.device ?? makeIdentity("phone");
   const controller = new AbortController();
   const scopes = options.scopes ?? 15n;
   const pin = { id: "device-" + device.key.toString("base64url"), key: device.key, scopes };
@@ -124,6 +126,7 @@ async function connectPair(options: {
 
 function makeFixture(overrides: {
   backends?: ConnectBackendChoice[];
+  threads?: Array<{ id: string; source: "codex" | "claude"; title: string; updatedAt: number }>;
   todos?: ThreadTodo[];
   createThread?: (req: { backend: string; projectKey?: string; cwd?: string; model?: string; title?: string }) => Promise<{ backend: "codex" | "claude"; threadId: string; executionMode: "default" | "auto" | "full-access" }>;
   runAction?: ConnectTodoPort["runAction"];
@@ -171,7 +174,7 @@ function makeFixture(overrides: {
     createThread: createdCalls,
     todos: todosPort,
     index: async () => ({
-      threads: [
+      threads: overrides.threads ?? [
         {
           id: "thread-1",
           source: "codex",
@@ -505,5 +508,102 @@ describe("Connect v5 thread creation and to-do cards", () => {
         }
       },
     ), { numRuns: 20 });
+  });
+
+  it("DST: coalesced in-flight retries preserve exact ThreadTodoError codes and survive first-stream disconnect", async () => {
+    const todo: ThreadTodo = {
+      id: "todo-race",
+      backend: "codex",
+      threadId: "thread-1",
+      kind: "review",
+      status: "open",
+      title: "Review PR #99",
+      createdAt: 1000,
+      updatedAt: 5000,
+      action: { type: "start_review" },
+    };
+
+    // Case 1: coalesced retry during a failing in-flight command receives the exact ERR_CONFLICT + detail.
+    const gateFail = Promise.withResolvers<void>();
+    const runAction = vi.fn(async () => {
+      await gateFail.promise;
+      throw new ThreadTodoError("conflict", "Card already updated");
+    });
+    const { reads: failReads } = makeFixture({ todos: [todo], runAction });
+    const conn1 = await connectPair({ reads: failReads, scopes: 15n });
+    try {
+      const reqId = randomUUID();
+      const req = await todoActionDispatch(conn1.hostId, { id: "thread-1", backend: "codex" }, reqId, Date.now(), "todo-race", 5000, "start_review");
+      const p1 = conn1.viewer.read("command.dispatch", req);
+      await vi.waitFor(() => expect(runAction).toHaveBeenCalledTimes(1));
+      const p2 = conn1.viewer.read("command.dispatch", req);
+      await new Promise(resolve => setTimeout(resolve, 10));
+      gateFail.resolve();
+      await expect(p1).rejects.toMatchObject({ code: WireErrorCode.ERR_CONFLICT, detail: "Card already updated" });
+      await expect(p2).rejects.toMatchObject({ code: WireErrorCode.ERR_CONFLICT, detail: "Card already updated" });
+      expect(runAction).toHaveBeenCalledTimes(1);
+    } finally {
+      conn1.close();
+    }
+
+    // Case 2: first stream disconnects mid-create while second stream retries same requestId -> single creation.
+    const gateCreate = Promise.withResolvers<void>();
+    const createThread = vi.fn(async () => {
+      await gateCreate.promise;
+      return { threadId: "created-once", backend: "codex" as const, executionMode: "default" as const };
+    });
+    const { reads: createReads } = makeFixture({ createThread });
+    const sharedHost = makeIdentity(randomUUID());
+    const sharedDevice = makeIdentity("phone");
+    const cA = await connectPair({ reads: createReads, scopes: 15n, host: sharedHost, device: sharedDevice });
+    const cB = await connectPair({ reads: createReads, scopes: 15n, host: sharedHost, device: sharedDevice });
+    try {
+      const reqId = randomUUID();
+      const reqA = await createThreadDispatch(cA.hostId, reqId, 1700000000000, "codex", "scratch");
+      const reqB = await createThreadDispatch(cB.hostId, reqId, 1700000000000, "codex", "scratch");
+      const pA = cA.viewer.read("command.dispatch", reqA).catch(() => "aborted");
+      // Wait for request A to enter createThread before retrying on connection B and dropping A.
+      await vi.waitFor(() => expect(createThread).toHaveBeenCalledTimes(1));
+      const pB = cB.viewer.read("command.dispatch", reqB);
+      cA.close();
+      gateCreate.resolve();
+      const [resA, resB] = await Promise.all([pA, pB]);
+      expect(resA).toBe("aborted");
+      expect((resB.get(9) as Map<number, unknown>).get(1)).toBe("created-once");
+      expect(createThread).toHaveBeenCalledTimes(1);
+    } finally {
+      cA.close();
+      cB.close();
+    }
+  });
+
+  it("scaling: Id.THREAD_TODOS resolves 100 todos over 2,000 unaccelerated threads in linear time", async () => {
+    const threads = Array.from({ length: 2000 }, (_, i) => ({
+      id: `thread-${i}`,
+      source: "codex" as const,
+      title: `Thread ${i}`,
+      updatedAt: 1000 + i,
+    }));
+    const todos: ThreadTodo[] = Array.from({ length: 120 }, (_, i) => ({
+      id: `todo-${i}`,
+      backend: "codex",
+      threadId: `thread-${i * 15}`,
+      kind: "review",
+      status: "open",
+      title: `Review #${i}`,
+      createdAt: 1000 + i,
+      updatedAt: 2000 + i,
+      action: { type: "start_review" },
+    }));
+    const { reads } = makeFixture({ threads, todos });
+    const conn = await connectPair({ reads, scopes: 15n });
+    try {
+      const page = await threadTodos(conn.viewer);
+      const rows = page.get(6) as Map<number, unknown>[];
+      expect(rows).toHaveLength(100);
+      expect(rows[0]!.get(4)).toBe("Thread 1785");
+    } finally {
+      conn.close();
+    }
   });
 });

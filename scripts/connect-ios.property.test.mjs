@@ -952,3 +952,135 @@ it("property: structured Codex async question replies render cleanly without lea
     globalThis.document = prevDoc;
   }
 });
+
+// Scaling & node-budget regression: unmatched <details>/<handoff-summary> lines
+// stay linear and multi-piece Linear pastes share the 1,200-node DOM budget.
+it("scaling: unmatched fold tags and multi-piece Linear pastes stay linear and within the shared DOM budget", async () => {
+  const { messageArticle } = await import("../apps/ios/transcript");
+  const { JSDOM } = await import("jsdom");
+  const dom = new JSDOM("<!doctype html><html><body></body></html>");
+  const prevDoc = globalThis.document;
+  globalThis.document = dom.window.document;
+  try {
+    const unclosedDetails = "<details>\n".repeat(400) + "<handoff-summary from=\"Codex\">\n".repeat(400);
+    const foldArticle = messageArticle("assistant", "message", unclosedDetails, false, () => {});
+    expect(foldArticle.querySelectorAll("*").length).toBeLessThanOrEqual(1250);
+
+    const linearPieces = Array.from({ length: 40 }, (_, i) =>
+      `- **item ${i}** with \`code\` and [ok](https://example.com/${i})\n<linear-image>{"attrs":{"src":"https://uploads.linear.app/a/${i}.png","alt":"img${i}"}}</linear-image>`,
+    ).join("\n");
+    const linear = `<issue identifier="PWR-999"><title>Dense</title><description>${linearPieces}</description></issue>`;
+    const linearArticle = messageArticle("user", "message", linear, false, () => {});
+    expect(linearArticle.querySelectorAll("*").length).toBeLessThanOrEqual(1350);
+    expect(linearArticle.querySelector(".md-issue-id")?.textContent).toBe("PWR-999");
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
+
+// MBT & DST regressions for To-do scope gating, blocked prereqs, idempotent retries,
+// sheet scroll-vs-drag guard, and snapped drawer pull-back cancel.
+it("MBT: to-do cards enforce scope 15, preserve blocked prerequisites after failures, and keep requestId on retryable errors", async () => {
+  const { renderTodoCard } = await import("../apps/ios/todos");
+  const { ReadError } = await import("../packages/federation/relay/viewer");
+  const { JSDOM } = await import("jsdom");
+  const dom = new JSDOM("<!doctype html><html><body></body></html>");
+  const prevDoc = globalThis.document;
+  globalThis.document = dom.window.document;
+  try {
+    const baseTodo = {
+      host: { id: "00000000-0000-4000-8000-000000000001", name: "Studio", key: "k", hostname: "h", device: "d" },
+      id: "todo-1",
+      backend: "codex",
+      threadId: "t1",
+      title: "Merge PR #42",
+      kind: "pull_request",
+      updatedAt: 5000,
+      running: false,
+      action: { type: "merge_pull_request", label: "Merge PR", mergeMethod: "squash" },
+      items: [{ id: "req", text: "CI green", checked: false, prerequisite: true }],
+    };
+
+    // Scope 7 (without SCOPE_THREAD_MANAGE bit 8) must render read-only.
+    const scope7Card = renderTodoCard(baseTodo, {
+      hostLabel: "Studio",
+      viewer: { scopes: 7, read: vi.fn() },
+      showThreadLink: false,
+      onOpenThread: () => {},
+      onRefresh: () => {},
+    });
+    expect(scope7Card.querySelector("button.primary")).toBeNull();
+    expect(scope7Card.textContent).toContain("Read-only");
+
+    // Scope 15: primary stays disabled after a failed Dismiss when required prereq is unchecked.
+    const failingViewer = {
+      scopes: 15,
+      read: vi.fn(async () => { throw new ReadError(500, "temporary failure", true); }),
+    };
+    const prereqCard = renderTodoCard(baseTodo, {
+      hostLabel: "Studio",
+      viewer: failingViewer,
+      showThreadLink: false,
+      onOpenThread: () => {},
+      onRefresh: () => {},
+    });
+    const primary = prereqCard.querySelector("button.primary");
+    expect(primary.disabled).toBe(true);
+    prereqCard.querySelector("button.todo-dismiss").click();
+    await new Promise(r => setTimeout(r, 10));
+    expect(primary.disabled).toBe(true);
+
+    // Retryable failure preserves the same requestId across retries on confirmed primary action.
+    const seenReqIds = [];
+    const retryViewer = {
+      scopes: 15,
+      read: vi.fn(async (_method, req) => {
+        seenReqIds.push(req.get(3));
+        if (seenReqIds.length === 1) throw new ReadError(503, "network drop", true);
+        return new Map([[9, new Map()]]);
+      }),
+    };
+    const retryCard = renderTodoCard({ ...baseTodo, items: [] }, {
+      hostLabel: "Studio",
+      viewer: retryViewer,
+      showThreadLink: false,
+      onOpenThread: () => {},
+      onRefresh: () => {},
+    });
+    retryCard.querySelector("button.primary").click();
+    retryCard.querySelector(".todo-confirm button.primary").click();
+    await new Promise(r => setTimeout(r, 10));
+    retryCard.querySelector("button.primary").click();
+    retryCard.querySelector(".todo-confirm button.primary").click();
+    await new Promise(r => setTimeout(r, 10));
+    expect(seenReqIds).toHaveLength(2);
+    expect(seenReqIds[0]).toBe(seenReqIds[1]);
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
+
+it("MBT: sheet swipe-down ignores gestures that start by scrolling upward and snapped drawer un-snaps on slow pull-back", async () => {
+  const ui = await mountPhone({ width: 3 });
+  Object.defineProperty(window, "innerWidth", { configurable: true, value: 390 });
+  const sheet = document.getElementById("filter-sheet");
+  vi.spyOn(sheet, "getBoundingClientRect").mockReturnValue({ top: 200, bottom: 844, left: 0, right: 390, width: 390, height: 644 });
+  sheet.showModal();
+  sendPointer(sheet, "pointerdown", 180, 300, 10);
+  sendPointer(ui.dom.window, "pointermove", 180, 280, 20);
+  sendPointer(ui.dom.window, "pointermove", 180, 420, 40);
+  sendPointer(ui.dom.window, "pointerup", 180, 420, 50);
+  expect(sheet.open).toBe(true);
+  sheet.close();
+
+  // Verify snapped drawer cleanly un-snaps when slowly pulled back left near start.
+  sendPointer(ui.main, "pointerdown", 100, 160, 100);
+  sendPointer(ui.dom.window, "pointermove", 160, 160, 120);
+  sendPointer(ui.dom.window, "pointermove", 160, 180, 140);
+  expect(ui.drawer.style.transform).toBe("translateX(0px)");
+  // Slowly pull back to dx = 10 (< 24) without fast velocity; should un-snap and cancel on release.
+  sendPointer(ui.dom.window, "pointermove", 110, 180, 340);
+  sendPointer(ui.dom.window, "pointerup", 110, 180, 350);
+  await ui.tick();
+  expect(ui.drawer.open).toBe(false);
+});

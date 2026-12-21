@@ -39,10 +39,24 @@ function cleanDisplayLabel(value: unknown): string | undefined {
 }
 
 function parseVoiceRequest(text: string): { request: string; context?: string } | undefined {
-  const match = /^\s*<realtime_delegation>\s*<input>([\s\S]*?)<\/input>\s*(?:<transcript_delta>([\s\S]*?)<\/transcript_delta>\s*)?<\/realtime_delegation>\s*$/.exec(text);
-  const request = match?.[1]?.trim();
+  const trimmed = text.trim();
+  const open = "<realtime_delegation>";
+  const close = "</realtime_delegation>";
+  if (!trimmed.startsWith(open) || !trimmed.endsWith(close)) return undefined;
+  let inner = trimmed.slice(open.length, trimmed.length - close.length).trim();
+  const inputOpen = "<input>";
+  const inputClose = "</input>";
+  if (!inner.startsWith(inputOpen)) return undefined;
+  const inputEnd = inner.indexOf(inputClose, inputOpen.length);
+  if (inputEnd < 0) return undefined;
+  const request = inner.slice(inputOpen.length, inputEnd).trim();
   if (!request) return undefined;
-  const context = match?.[2]?.trim();
+  inner = inner.slice(inputEnd + inputClose.length).trim();
+  if (!inner) return { request };
+  const deltaOpen = "<transcript_delta>";
+  const deltaClose = "</transcript_delta>";
+  if (!inner.startsWith(deltaOpen) || !inner.endsWith(deltaClose)) return undefined;
+  const context = inner.slice(deltaOpen.length, inner.length - deltaClose.length).trim();
   return { request, ...(context ? { context } : {}) };
 }
 
@@ -64,16 +78,26 @@ function parseBrowserComplete(text: string): string | undefined {
 }
 
 function stripDelimitedBlock(text: string, openMarker: string, closeMarker: string): string {
-  let result = text;
-  for (;;) {
-    const start = result.indexOf(openMarker);
-    if (start < 0) return result;
-    const close = result.indexOf(closeMarker, start + openMarker.length);
-    if (close < 0) return result;
-    const before = result.slice(0, start).replace(/[ \t]+$/, "");
-    const after = result.slice(close + closeMarker.length).replace(/^\r?\n+/, "");
-    result = before && after ? `${before}\n\n${after}` : before || after;
+  if (!text.includes(openMarker)) return text;
+  const parts: string[] = [];
+  let cursor = 0;
+  while (cursor < text.length) {
+    const start = text.indexOf(openMarker, cursor);
+    if (start < 0) {
+      parts.push(text.slice(cursor));
+      break;
+    }
+    const close = text.indexOf(closeMarker, start + openMarker.length);
+    if (close < 0) {
+      parts.push(text.slice(cursor));
+      break;
+    }
+    const before = text.slice(cursor, start).replace(/[ \t]+$/, "");
+    if (before) parts.push(before);
+    cursor = close + closeMarker.length;
+    while (cursor < text.length && (text[cursor] === "\r" || text[cursor] === "\n")) cursor++;
   }
+  return parts.join("\n\n");
 }
 
 function startsAbsolutePath(text: string, index: number): boolean {
@@ -89,35 +113,46 @@ function extractUserEnvelopes(raw: string): { text: string; attachments: string[
   text = stripDelimitedBlock(text, AGENT_MEMORY_OPEN, AGENT_MEMORY_CLOSE);
   text = stripDelimitedBlock(text, CODEX_FILE_PREAMBLE_HEAD, CODEX_FILE_PREAMBLE_TAIL);
 
-  // Replace agent-only messaging attachment guidance with a compact file chip.
-  for (;;) {
-    const start = text.indexOf(MESSAGING_ATTACHMENT_HEAD);
-    if (start < 0) break;
-    const tail = text.indexOf(MESSAGING_ATTACHMENT_TAIL, start + MESSAGING_ATTACHMENT_HEAD.length);
-    if (tail < 0) break;
-    const block = text.slice(start, tail + MESSAGING_ATTACHMENT_TAIL.length);
-    const jsonLine = block.split(/\r?\n/)[1]?.trim();
-    let name: string | undefined;
-    if (jsonLine?.startsWith("{") && jsonLine.endsWith("}")) {
-      try {
-        const parsed = JSON.parse(jsonLine) as { name?: unknown };
-        name = cleanDisplayLabel(parsed.name);
-      } catch { /* ignore malformed metadata */ }
-    }
-    if (name && attachments.length < 12) attachments.push(name);
-    let end = tail + MESSAGING_ATTACHMENT_TAIL.length;
-    // Also remove an immediately following `[Local image: <name>]` tag for the same attachment.
-    const trailingImage = /^\[Local image: ([^\]\n]{1,160})\]/.exec(text.slice(end));
-    if (trailingImage) {
-      if (!name && attachments.length < 12) {
-        const fallback = cleanDisplayLabel(trailingImage[1]);
-        if (fallback) attachments.push(fallback);
+  // Replace agent-only messaging attachment guidance with a compact file chip in O(n).
+  if (text.includes(MESSAGING_ATTACHMENT_HEAD)) {
+    const kept: string[] = [];
+    let cursor = 0;
+    while (cursor < text.length) {
+      const start = text.indexOf(MESSAGING_ATTACHMENT_HEAD, cursor);
+      if (start < 0) {
+        kept.push(text.slice(cursor));
+        break;
       }
-      end += trailingImage[0].length;
+      const tail = text.indexOf(MESSAGING_ATTACHMENT_TAIL, start + MESSAGING_ATTACHMENT_HEAD.length);
+      if (tail < 0) {
+        kept.push(text.slice(cursor));
+        break;
+      }
+      const before = text.slice(cursor, start).replace(/[ \t\r\n]+$/, "");
+      if (before) kept.push(before);
+      const block = text.slice(start, tail + MESSAGING_ATTACHMENT_TAIL.length);
+      const jsonLine = block.split(/\r?\n/)[1]?.trim();
+      let name: string | undefined;
+      if (jsonLine?.startsWith("{") && jsonLine.endsWith("}")) {
+        try {
+          const parsed = JSON.parse(jsonLine) as { name?: unknown };
+          name = cleanDisplayLabel(parsed.name);
+        } catch { /* ignore malformed metadata */ }
+      }
+      if (name && attachments.length < 12) attachments.push(name);
+      let end = tail + MESSAGING_ATTACHMENT_TAIL.length;
+      const trailingImage = /^\[Local image: ([^\]\n]{1,160})\]/.exec(text.slice(end, end + 192));
+      if (trailingImage) {
+        if (!name && attachments.length < 12) {
+          const fallback = cleanDisplayLabel(trailingImage[1]);
+          if (fallback) attachments.push(fallback);
+        }
+        end += trailingImage[0].length;
+      }
+      while (end < text.length && (text[end] === " " || text[end] === "\t" || text[end] === "\r" || text[end] === "\n")) end++;
+      cursor = end;
     }
-    const before = text.slice(0, start).replace(/[ \t\r\n]+$/, "");
-    const after = text.slice(end).replace(/^[ \t\r\n]+/, "");
-    text = before && after ? `${before}\n\n${after}` : before || after;
+    text = kept.join("\n\n");
   }
 
   // Replace ACP `[Local file reference: <name> (<path>) ...]` (+ preview XML) with name-only chips.
@@ -252,21 +287,73 @@ function readTagAttribute(attributes: string, name: string): string | undefined 
   return cleanDisplayLabel(match?.[1] ?? match?.[2]);
 }
 
+const DETAILS_OPEN_RE = /^ {0,3}<details(?:\s+(open)(?:=(?:"[^"]*"|'[^']*'|open))?)?\s*>\s*$/i;
+const DETAILS_CLOSE_RE = /^ {0,3}<\/details>\s*$/i;
+const HANDOFF_OPEN_RE = /^ {0,3}<handoff-summary\b([^>]*)>\s*$/i;
+const HANDOFF_CLOSE_RE = /^ {0,3}<\/handoff-summary>\s*$/i;
+
+// Single O(n) pass matching balanced `<details>` and `<handoff-summary>` lines
+// outside fenced code blocks so unmatched openers never degrade to O(n²).
+function indexFoldBlocks(sourceLines: readonly string[]): {
+  details: Map<number, number>;
+  handoff: Map<number, number>;
+} {
+  const details = new Map<number, number>();
+  const handoff = new Map<number, number>();
+  const detailsStack: number[] = [];
+  let handoffOpenAt = -1;
+  let fence: { char: string; length: number } | undefined;
+
+  for (let i = 0; i < sourceLines.length; i++) {
+    const line = sourceLines[i]!;
+    if (fence) {
+      const trimmed = line.trim();
+      if (trimmed.length >= fence.length && trimmed.startsWith(fence.char.repeat(fence.length))
+        && new RegExp("^" + fence.char + "+$").test(trimmed)) {
+        fence = undefined;
+      }
+      continue;
+    }
+    const fenceOpen = /^ {0,3}(`{3,}|~{3,})[ \t]*([A-Za-z0-9_+#.-]{0,32})/.exec(line);
+    if (fenceOpen) {
+      const marker = fenceOpen[1]!;
+      fence = { char: marker[0]!, length: marker.length };
+      continue;
+    }
+    if (handoffOpenAt >= 0) {
+      if (HANDOFF_CLOSE_RE.test(line)) {
+        handoff.set(handoffOpenAt, i);
+        handoffOpenAt = -1;
+      }
+      continue;
+    }
+    if (HANDOFF_OPEN_RE.test(line)) {
+      handoffOpenAt = i;
+      continue;
+    }
+    if (DETAILS_OPEN_RE.test(line)) {
+      detailsStack.push(i);
+    } else if (DETAILS_CLOSE_RE.test(line) && detailsStack.length > 0) {
+      details.set(detailsStack.pop()!, i);
+    }
+  }
+  return { details, handoff };
+}
+
 // The phone receives text, not trusted HTML or an attachment capability.
 // Limit parsing and node creation per item. Preserve the entire source on overflow.
-function markdown(text: string, openReview: OpenReview) {
+function markdown(text: string, openReview: OpenReview, budget: { remaining: number } = { remaining: 1200 }) {
   const body = document.createElement("div");
   body.className = "message-body";
-  if (text.length > 32768) {
+  if (text.length > 32768 || budget.remaining <= 0) {
     body.textContent = text;
     return body;
   }
   // Count literal fragments and elements, including rejected link tokens.
   // Sized so realistic multi-column tables and structured replies render fully
   // while keeping adversarial input strictly bounded.
-  let remaining = 1200;
   function append<K extends keyof HTMLElementTagNameMap>(parent: HTMLElement, tag: K, value?: string) {
-    if (--remaining < 0) throw new RangeError("Message element limit");
+    if (--budget.remaining < 0) throw new RangeError("Message element limit");
     const node = document.createElement(tag);
     if (value !== undefined) node.textContent = value;
     parent.append(node);
@@ -274,7 +361,7 @@ function markdown(text: string, openReview: OpenReview) {
   }
 
   function literal(parent: HTMLElement, value: string) {
-    if (--remaining < 0) throw new RangeError("Message fragment limit");
+    if (--budget.remaining < 0) throw new RangeError("Message fragment limit");
     parent.append(value);
   }
 
@@ -369,6 +456,10 @@ function markdown(text: string, openReview: OpenReview) {
       listStack.length = 0;
     }
 
+    const folds = depth < 4 && sourceLines.some(l => l.includes("<details") || l.includes("<handoff-summary"))
+      ? indexFoldBlocks(sourceLines)
+      : undefined;
+
     for (let i = 0; i < sourceLines.length; i++) {
       const line = sourceLines[i]!;
       if (fence) {
@@ -398,16 +489,10 @@ function markdown(text: string, openReview: OpenReview) {
       }
 
       // Collapsible `<handoff-summary ...>...</handoff-summary>` block.
-      const handoffOpen = depth < 4 ? /^ {0,3}<handoff-summary\b([^>]*)>\s*$/i.exec(line) : null;
-      if (handoffOpen) {
-        let closeIdx = -1;
-        for (let j = i + 1; j < sourceLines.length; j++) {
-          if (/^ {0,3}<\/handoff-summary>\s*$/i.test(sourceLines[j]!)) {
-            closeIdx = j;
-            break;
-          }
-        }
-        if (closeIdx > i) {
+      const handoffClose = folds?.handoff.get(i);
+      if (handoffClose !== undefined && handoffClose > i) {
+        const handoffOpen = HANDOFF_OPEN_RE.exec(line);
+        if (handoffOpen) {
           clearLists();
           paragraph = undefined;
           const from = readTagAttribute(handoffOpen[1]!, "from");
@@ -416,34 +501,20 @@ function markdown(text: string, openReview: OpenReview) {
           append(fold, "summary", from ? `Handoff summary · ${from}` : "Handoff summary");
           const inner = append(fold, "div");
           inner.className = "md-fold-body";
-          renderBlocks(inner, sourceLines.slice(i + 1, closeIdx), depth + 1);
-          i = closeIdx;
+          renderBlocks(inner, sourceLines.slice(i + 1, handoffClose), depth + 1);
+          i = handoffClose;
           continue;
         }
       }
 
       // Safe DOM-only `<details><summary>...</summary>...</details>` block.
-      const detailsOpen = depth < 4
-        ? /^ {0,3}<details(?:\s+(open)(?:=(?:"[^"]*"|'[^']*'|open))?)?\s*>\s*$/i.exec(line)
-        : null;
-      if (detailsOpen) {
-        let nested = 1;
-        let closeIdx = -1;
-        for (let j = i + 1; j < sourceLines.length; j++) {
-          const candidate = sourceLines[j]!;
-          if (/^ {0,3}<details(?:\s+open(?:=(?:"[^"]*"|'[^']*'|open))?)?\s*>\s*$/i.test(candidate)) nested++;
-          else if (/^ {0,3}<\/details>\s*$/i.test(candidate)) {
-            nested--;
-            if (nested === 0) {
-              closeIdx = j;
-              break;
-            }
-          }
-        }
-        if (closeIdx > i) {
+      const detailsClose = folds?.details.get(i);
+      if (detailsClose !== undefined && detailsClose > i) {
+        const detailsOpen = DETAILS_OPEN_RE.exec(line);
+        if (detailsOpen) {
           clearLists();
           paragraph = undefined;
-          const innerLines = sourceLines.slice(i + 1, closeIdx);
+          const innerLines = sourceLines.slice(i + 1, detailsClose);
           let summaryText = "Details";
           let bodyStart = 0;
           while (bodyStart < innerLines.length && !innerLines[bodyStart]!.trim()) bodyStart++;
@@ -466,7 +537,7 @@ function markdown(text: string, openReview: OpenReview) {
           const inner = append(fold, "div");
           inner.className = "md-fold-body";
           renderBlocks(inner, innerLines.slice(bodyStart), depth + 1);
-          i = closeIdx;
+          i = detailsClose;
           continue;
         }
       }
@@ -595,7 +666,7 @@ function markdown(text: string, openReview: OpenReview) {
   try {
     renderBlocks(body, text.split(/\r?\n/), 0);
   } catch (error) {
-    if (remaining >= 0) throw error;
+    if (budget.remaining >= 0) throw error;
     body.textContent = text;
   }
   return body;
@@ -604,7 +675,8 @@ function markdown(text: string, openReview: OpenReview) {
 function renderLinearPaste(layout: LinearPasteLayout, openReview: OpenReview): HTMLDivElement {
   const body = document.createElement("div");
   body.className = "message-body";
-  if (layout.before) body.append(markdown(layout.before, openReview));
+  const budget = { remaining: 1200 };
+  if (layout.before) body.append(markdown(layout.before, openReview, budget));
   const card = document.createElement("div");
   card.className = "md-issue";
   if (layout.issue) {
@@ -645,11 +717,11 @@ function renderLinearPaste(layout: LinearPasteLayout, openReview: OpenReview): H
       fallback.append(chip);
       card.append(fallback);
     } else if (piece.text.trim()) {
-      card.append(markdown(piece.text, openReview));
+      card.append(markdown(piece.text, openReview, budget));
     }
   }
   body.append(card);
-  if (layout.after) body.append(markdown(layout.after, openReview));
+  if (layout.after) body.append(markdown(layout.after, openReview, budget));
   return body;
 }
 
@@ -694,7 +766,8 @@ function renderStructuredUserMessage(cleaned: string, attachments: readonly stri
   if (voice) {
     const body = document.createElement("div");
     body.className = "message-body";
-    body.append(markdown(voice.request, openReview));
+    const budget = { remaining: 1200 };
+    body.append(markdown(voice.request, openReview, budget));
     if (voice.context) {
       const fold = document.createElement("details");
       fold.className = "md-fold";
@@ -702,7 +775,7 @@ function renderStructuredUserMessage(cleaned: string, attachments: readonly stri
       sum.textContent = "Voice context";
       const inner = document.createElement("div");
       inner.className = "md-fold-body";
-      inner.append(markdown(voice.context, openReview));
+      inner.append(markdown(voice.context, openReview, budget));
       fold.append(sum, inner);
       body.append(fold);
     }

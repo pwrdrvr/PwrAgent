@@ -2750,6 +2750,7 @@ it("creates a new thread from the dock and Projects drawer and renders actionabl
     configureViewer: viewer => {
       Object.defineProperty(viewer, "navigation", { value: 5 });
       Object.defineProperty(viewer, "todos", { value: 1 });
+      Object.defineProperty(viewer, "scopes", { value: 15 });
       const origRead = viewer.read;
       viewer.read = vi.fn(async (method, params) => {
         if (method === "collection.read" && params.get(1) === 2) {
@@ -2948,4 +2949,59 @@ it("formats structured transcript envelopes (async question replies, voice, Line
   // 8. Browser completion directive renders as clean callout.
   expect(articles[7].querySelector(".md-callout")?.textContent).toBe("Browser · Checked Aspire dashboard");
   expect(articles[7].textContent).not.toContain("::browser-complete");
+});
+
+it("coalesces a trailing to-do refresh when a dismiss completes while an older read is in flight", async () => {
+  let todoReads = 0;
+  let openCards = [tuple(
+    "todo-race", "codex", "t1", "Thread 1", "PwrAgnt", "Dismiss me", undefined, "reminder",
+    5000n, undefined, undefined, undefined, undefined,
+  )];
+  let gateFirstRead;
+  const { main, tick } = await phone({
+    page: page => {
+      page.delete(7);
+      return page;
+    },
+    configureViewer: viewer => {
+      Object.defineProperty(viewer, "navigation", { value: 5 });
+      Object.defineProperty(viewer, "todos", { value: 1 });
+      Object.defineProperty(viewer, "scopes", { value: 15 });
+      const origRead = viewer.read;
+      viewer.read = vi.fn(async (method, params) => {
+        if (method === "collection.read" && params.get(1) === 11) {
+          todoReads++;
+          if (todoReads === 2) {
+            // Hold the second read open while dismiss runs, returning the stale snapshot.
+            const stale = [...openCards];
+            await new Promise(resolve => { gateFirstRead = resolve; });
+            return tuple(3, new Uint8Array(32), tuple(1n, 2n), new Uint8Array(32), new Uint8Array(16), stale);
+          }
+          return tuple(3, new Uint8Array(32), tuple(1n, BigInt(todoReads)), new Uint8Array(32), new Uint8Array(16), [...openCards]);
+        }
+        if (method === "command.dispatch" && params.get(1) === "todo.resolve") {
+          openCards = [];
+          return tuple(params.get(3), "host", new Uint8Array(32), "todo.resolve", params.get(6), 1, 1000, 1001, tuple(new Uint8Array(16)));
+        }
+        return origRead(method, params);
+      });
+    },
+  });
+  await tick();
+  selectTab("Attention");
+  await tick();
+  expect(main.querySelectorAll(".todo-card")).toHaveLength(1);
+
+  // Trigger a background reload (starts read #2 and pauses at gateFirstRead).
+  document.getElementById("refresh").click();
+  await vi.waitFor(() => expect(gateFirstRead).toBeTypeOf("function"));
+
+  // Dismiss while read #2 is in-flight -> queues a trailing refresh instead of dropping it.
+  main.querySelector(".todo-dismiss").click();
+  await tick();
+  gateFirstRead();
+  await tick();
+  await tick();
+  expect(todoReads).toBeGreaterThanOrEqual(3);
+  expect(main.querySelectorAll(".todo-card")).toHaveLength(0);
 });

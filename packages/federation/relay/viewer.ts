@@ -336,7 +336,7 @@ function cipher(counter: Uint8Array, epoch: number) {
 }
 
 export class ReadError extends Error {
-  constructor(readonly code: number, readonly detail?: string) {
+  constructor(readonly code: number, readonly detail?: string, readonly retryable = false) {
     super(detail || "PWF3 read refused");
   }
 }
@@ -630,7 +630,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
       } else if (type === 2) finish(fields(body.get(1)));
       else {
         const detail = body.get(5);
-        finish(undefined, new ReadError(Number(body.get(1)), typeof detail === "string" ? detail : undefined));
+        finish(undefined, new ReadError(Number(body.get(1)), typeof detail === "string" ? detail : undefined, body.get(2) === true));
       }
     }
     // Only lane 3 stream 0 persists. Even a maximum frame fits the
@@ -770,7 +770,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         // to cross the wire, then cancel just this RPC and probe liveness
         // separately. Concurrent timeouts share one outstanding PING.
         const timeout = phoneRead ? setTimeout(() => {
-          pending.get(id)?.(undefined, new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED));
+          pending.get(id)?.(undefined, new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED, undefined, true));
           if (expired.size >= 32) expired.delete(expired.values().next().value!);
           expired.add(id);
           try {
