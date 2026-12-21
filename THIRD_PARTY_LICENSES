@@ -1356,7 +1356,7 @@ MIT
 - @vladfrangu/async_event_emitter@2.4.7 | https://github.com/vladfrangu/async_event_emitter
 - @xterm/addon-fit@0.12.0-beta.336 | https://github.com/xtermjs/xterm.js/tree/master/addons/addon-fit
 - @xterm/addon-search@0.17.0-beta.334 | https://github.com/xtermjs/xterm.js/tree/master/addons/addon-search
-- @xterm/addon-serialize@0.15.0-beta.331 | https://github.com/xtermjs/xterm.js/tree/master/addons/addon-serialize
+- @xterm/addon-serialize@0.15.0-beta.334 | https://github.com/xtermjs/xterm.js/tree/master/addons/addon-serialize
 - @xterm/addon-unicode11@0.10.0-beta.334 | https://github.com/xtermjs/xterm.js/tree/master/addons/addon-unicode11
 - @xterm/addon-web-links@0.13.0-beta.331 | https://github.com/xtermjs/xterm.js/tree/master/addons/addon-web-links
 - @xterm/addon-webgl@0.20.0-beta.330 | https://github.com/xtermjs/xterm.js/tree/master/addons/addon-webgl
@@ -5951,13 +5951,13 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-@xterm/addon-serialize@0.15.0-beta.331 (MIT)
+@xterm/addon-serialize@0.15.0-beta.334 (MIT)
 --------------------------------------------
 
 Applies to:
-- @xterm/addon-serialize@0.15.0-beta.331 (MIT)
+- @xterm/addon-serialize@0.15.0-beta.334 (MIT)
 
-Representative file: @xterm/addon-serialize@0.15.0-beta.331/package metadata
+Representative file: @xterm/addon-serialize@0.15.0-beta.334/package metadata
 
 The installed package does not include a separate license file. Its package metadata declares MIT.
 
