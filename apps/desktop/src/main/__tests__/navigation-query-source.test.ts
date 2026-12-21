@@ -70,6 +70,7 @@ import { filterStoredDiscoveredPullRequests, type PrAttachmentDemand } from "../
 import { resolveWorktreeRepositoryDirectory } from "../git-info/worktree-store";
 import { NavigationQueryPool } from "../app-server/navigation-query-pool";
 import { NavigationQueryStore } from "../app-server/navigation-query-store";
+import { localEngine, ownerCapabilities } from "../app-server/owner-capabilities";
 import { NavigationDirectoryScope } from "@pwragent/owner-core/navigation-directory-scope";
 import * as namedBindings from "../messaging/named-messaging-bindings";
 import { NavigationWindowQueries } from "../../renderer/src/lib/navigation-window-queries";
@@ -109,6 +110,109 @@ function createSource(coverage: "complete" | "checking" | "degraded" = "complete
     },
   };
 }
+
+it.each(["equivalent pins", "renamed pin", "snooze wakes"] as const)("settles viewer recovery over a new owner observation (%s)", async (scenario) => {
+  const source = createSource();
+  const row = (id: string): NavigationThreadSummary => ({ id, source: "codex", title: id, titleSource: "explicit",
+    linkedDirectories: [], inbox: { inInbox: true } });
+  const parents = Array.from({ length: 4 }, (_, i) => row(`parent-${i}`));
+  const childParents = new Map(parents.map(({ id }) => [`child-of-${id}`, id]));
+  source.listThreads.mockResolvedValue([...parents, ...Array.from(childParents.keys(), row)]);
+  using _join = vi.spyOn(mocks.store, "readNavigationQueryIndex").mockImplementation(({ threads }) => ({
+    threads: threads.map((thread) => ({ ...thread, inbox: { inInbox: true },
+      ...(childParents.has(thread.id) ? { parentThreadId: childParents.get(thread.id), parentThreadBackend: "codex" as const } : {}),
+    })),
+    directories: [],
+  }));
+  const peer = { scope: "remote" as const, instanceId: "mounted-peer" };
+  const start = Date.now();
+  using clock = vi.spyOn(Date, "now").mockReturnValue(start);
+  const wakeAt = start + 10_000;
+  const pin = { ...row("mounted"), pinnedRank: "100", ...(scenario === "snooze wakes" ? { snoozedUntil: wakeAt } : {}),
+    federation: { instanceLabel: "Peer",
+    ref: buildFederatedThreadRef({ backend: "codex", threadId: "mounted", instanceId: peer.instanceId }) } };
+  let pinRows = [pin];
+  let prepared = Promise.resolve();
+  const gate = Promise.withResolvers<void>();
+  const viewerPins = { source: {}, appendsPins: true as const, prepare: async () => {
+    await prepared;
+    const pins = pinRows;
+    return (index: NavigationQueryIndex) => appendViewerNavigationPins({ ...index, localInstanceId: "viewer" }, pins);
+  } };
+  const readIndex = (viewer = false) => loadSidebarNavigationQueryIndex({ registry: source.registry,
+    callerReason: "renderer-navigation-query", viewerPins: viewer ? viewerPins : undefined });
+  const host = ownerCapabilities(source.registry);
+  const readPage = vi.fn((request: NavigationQueryRequest) => localEngine("local", host, {
+    scopeKey: request.inventory === "viewer" ? "renderer-viewer" : "renderer-local",
+    loadIndex: () => readIndex(request.inventory === "viewer"),
+  }).sidebar(request));
+  const window = new NavigationWindowQueries({ getNavigationQueryPage: readPage });
+  const notices = vi.fn();
+  let refresh: Promise<void> | undefined;
+  const emit = (notification: AgentEvent["notification"]) => {
+    for (const listener of source.listeners) listener({ backend: "codex", notification });
+  };
+  source.registry.publishLocalEvent = async (event) => {
+    if (event.notification.method !== "navigation/invalidated"
+      || event.notification.params.sourceMethod !== NAVIGATION_LIVE_INDEX_RECONCILED_METHOD) return;
+    notices(event);
+    window.invalidate(undefined, undefined, event);
+    refresh = window.refresh(undefined, undefined, true);
+  };
+  const exact: NavigationQueryRequest = { protocol: 2, consumer: "main-sidebar", inventory: "viewer",
+    query: { kind: "exact", identities: [{ backend: "codex", threadId: pin.id, ownerInstanceId: peer.instanceId }] } };
+  try {
+    const demand = new Map<string, NavigationQueryRequest>(parents.map(({ id }) => [id, {
+      protocol: 2, consumer: "main-sidebar", inventory: "viewer",
+      query: { kind: "children", parent: { backend: "codex", threadId: id } },
+    }]));
+    demand.set("mounted", exact);
+    window.setDemand(demand);
+    await window.refresh();
+    for (const { id } of parents) {
+      const state = window.getSnapshot().resources.get(id)?.state;
+      expect(state?.error).toBeUndefined();
+      expect(state?.page?.entries.map(({ row }) => row.id)).toEqual([`child-of-${id}`]);
+    }
+    const mountedPage = () => window.getSnapshot().resources.get("mounted")?.state.page;
+    expect(mountedPage()?.entries[0]?.row.title).toBe(pin.title);
+    if (scenario === "snooze wakes") expect(mountedPage()?.counts.unread).toBe(0);
+    const native = await readIndex();
+    const mounted = await readIndex(true);
+    expect(native.threads.some(({ id }) => id === pin.id)).toBe(false);
+
+    prepared = gate.promise;
+    pinRows = [{ ...pin, title: scenario === "renamed pin" ? "Recovered peer title" : pin.title }];
+    emit({ method: "federation/eventStream/changed", params: { instanceId: peer.instanceId, epoch: "reconnected" } });
+    expect(await readIndex(true)).toBe(mounted);
+    emit({ method: "navigation/providerThreads/refreshed", params: { failedProviders: 0 } });
+    let reconciled = native;
+    for (let turn = 0; turn < 8 && reconciled === native; turn++) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      reconciled = await readIndex();
+    }
+    expect(reconciled.observedAt).toBeGreaterThan(native.observedAt!);
+    expect(reconciled.threads).toEqual(native.threads);
+    expect(notices).not.toHaveBeenCalled();
+    readPage.mockClear();
+
+    if (scenario === "snooze wakes") clock.mockReturnValue(wakeAt);
+    gate.resolve();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await refresh;
+    const changed = scenario !== "equivalent pins";
+    expect(mountedPage()?.entries[0]?.row.title).toBe(pinRows[0]!.title);
+    if (scenario === "snooze wakes") expect(mountedPage()?.counts.unread).toBe(1);
+    expect(notices).toHaveBeenCalledTimes(changed ? 1 : 0);
+    expect(readPage).toHaveBeenCalledTimes(changed ? demand.size : 0);
+    const recovered = await readIndex(true);
+    expect(recovered.threads.at(-1)?.title).toBe(pinRows[0]!.title);
+    expect(recovered.observedAt).toBeGreaterThan(mounted.observedAt!);
+  } finally {
+    gate.resolve();
+    window.dispose();
+  }
+});
 
 it("fences retained owner indexes on resume before a peer rereads its pin", async () => {
   const source = createSource();
