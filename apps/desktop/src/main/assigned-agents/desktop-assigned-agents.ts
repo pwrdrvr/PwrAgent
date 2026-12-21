@@ -85,6 +85,7 @@ export class DesktopAssignedAgents {
   private readonly liveTurnExcerpts = new Map<string, string>();
   private readonly activeOperatorDispatches = new Map<string, Promise<PersonaDispatchResult>>();
   private readonly activeDeliveries = new Map<string, Promise<void>>();
+  private activeRecovery?: Promise<void>;
   private readonly deliveryClaimPrefix = randomUUID();
   private readonly changeListeners = new Set<() => void>();
 
@@ -96,8 +97,12 @@ export class DesktopAssignedAgents {
   }
 
   private notifyChanged(extra?: () => void) {
-    extra?.();
-    for (const listener of this.changeListeners) listener();
+    if (extra) {
+      try { extra(); } catch { /* A closed or faulty viewer listener must never break dispatch state. */ }
+    }
+    for (const listener of [...this.changeListeners]) {
+      try { listener(); } catch { /* A closed or faulty viewer listener must never break dispatch state. */ }
+    }
   }
 
   /**
@@ -727,205 +732,212 @@ export class DesktopAssignedAgents {
     };
 
     const runPromise = (async (): Promise<PersonaDispatchResult> => {
+      let terminalRecord: AssignedDispatchRecord | undefined;
+      let terminalExcerpt: string | undefined;
+      let terminalResult: PersonaDispatchResult;
+
       try {
-        const outcome = await this.lifecycle.dispatch(
-          role.slug,
-          role.scope === "project" ? role.projectKey : undefined,
-          {
-            caller: origin,
-            onQueued: () => {
-              const queued = this.store.getDispatch(requestId);
-              options.onChanged?.();
-              if (queued) resolveAdmittedOnce(this.toDispatchResult(queued));
-            },
-            wait: async (waitSignal) => { await sleep(200, undefined, { signal: waitSignal }); },
-            active: async (ref) => {
-              if (this.host.getThreadInfo(ref)?.archived) return false;
-              if (ref.backend !== "claude") return this.host.isThreadActiveForService(ref, "assigned");
-              const current = await this.host.resolveThread(ref);
-              return !!current && current.archivedAt === undefined;
-            },
-            busy: (ref) => !!this.host.getActiveTurnForThread(ref),
-            prepare: async (agent) => {
-              const live = verifyLiveRole();
-              if (live.id !== agent.id) throw new Error("Role changed during dispatch.");
-              prompt = task;
-              if (live.instructionsTemplateId) {
-                const templateService = new PromptTemplateService(
-                  options.pwragentRoot ?? this.pwragentRoot ?? resolvePwragentRoot(),
-                  { projectPath, repo: { name: path.basename(projectPath), path: projectPath } },
-                );
-                try {
-                  const rendered = await templateService.render(live.instructionsTemplateId);
-                  prompt = rendered + "\n\n" + task;
-                } catch (error) {
-                  if (!(error instanceof PromptSkipped)) throw error;
-                  prompt = task;
+        try {
+          const outcome = await this.lifecycle.dispatch(
+            role.slug,
+            role.scope === "project" ? role.projectKey : undefined,
+            {
+              caller: origin,
+              onQueued: () => {
+                const queued = this.store.getDispatch(requestId);
+                this.notifyChanged(options.onChanged);
+                if (queued) resolveAdmittedOnce(this.toDispatchResult(queued));
+              },
+              wait: async (waitSignal) => { await sleep(200, undefined, { signal: waitSignal }); },
+              active: async (ref) => {
+                if (this.host.getThreadInfo(ref)?.archived) return false;
+                if (ref.backend !== "claude") return this.host.isThreadActiveForService(ref, "assigned");
+                const current = await this.host.resolveThread(ref);
+                return !!current && current.archivedAt === undefined;
+              },
+              busy: (ref) => !!this.host.getActiveTurnForThread(ref),
+              prepare: async (agent) => {
+                const live = verifyLiveRole();
+                if (live.id !== agent.id) throw new Error("Role changed during dispatch.");
+                prompt = task;
+                if (live.instructionsTemplateId) {
+                  const templateService = new PromptTemplateService(
+                    options.pwragentRoot ?? this.pwragentRoot ?? resolvePwragentRoot(),
+                    { projectPath, repo: { name: path.basename(projectPath), path: projectPath } },
+                  );
+                  try {
+                    const rendered = await templateService.render(live.instructionsTemplateId);
+                    prompt = rendered + "\n\n" + task;
+                  } catch (error) {
+                    if (!(error instanceof PromptSkipped)) throw error;
+                    prompt = task;
+                  }
                 }
-              }
-            },
-            create: async (agent, recheck) => {
-              verifyLiveRole();
-              recheck();
-              let restricted = false;
-              const { backend, threadId } = await this.host.startThread({
-                backend: agent.defaultBackend,
-                model: agent.defaultModel,
-                reasoningEffort: agent.defaultReasoningEffort,
-                executionMode,
-                rejectExecutionModePromotion: true,
-                cwd: projectPath,
-                directoryKey: effectiveProjectKey,
-                workMode: "local",
-                agent: { name: agent.name },
-                prAutoDispatchEnabled: false,
-                mcpConnectionIds: [],
-                mcpProviderServersEnabled: false,
-                ...(agent.toolAllowlist ? {
-                  restrictWorker: (child: TaskThread) => {
-                    this.store.restrict(child, agent.toolAllowlist!);
-                    restricted = true;
-                  },
-                } : {}),
-                ...(agent.mode === "isolated" && origin
-                  ? { parentThreadBackend: origin.backend, parentThreadId: origin.threadId }
-                  : {}),
-              });
-              const ref = { backend, threadId };
-              if (!restricted && agent.toolAllowlist) this.store.restrict(ref, agent.toolAllowlist);
-              this.store.updateDispatch(requestId, { worker: ref });
-              options.onChanged?.();
-              return ref;
-            },
-            run: async (agent, ref, recheck) => {
-              verifyLiveRole();
-              recheck();
-              if (role.scope === "project") {
-                const workerCwd = await this.host.resolveThreadWorkspaceCwd(ref.backend, ref.threadId).catch(() => undefined);
-                if (workerCwd && workerCwd !== projectPath) {
-                  throw new Error("Assigned worker is outside the role’s project scope.");
-                }
-              }
-              const messageOrigin = origin
-                ? await this.host.buildAgentMessageOrigin(origin)
-                : { kind: "pwragent" as const };
-              const workerMode = await this.host.resolveAgentCallerExecutionMode(ref);
-              verifyLiveRole();
-              recheck();
-              const startedAt = Date.now();
-              return this.observe(ref, signal, agent.mode === "isolated" ? origin : undefined, async () => {
+              },
+              create: async (agent, recheck) => {
                 verifyLiveRole();
                 recheck();
-                this.store.updateDispatch(requestId, { status: "submitting", worker: ref });
-                const turn = await this.host.startAssignedTurn({
-                  ...ref,
-                  executionMode: workerMode,
-                  messageOrigin,
-                  input: [{ type: "text", text: prompt }],
+                let restricted = false;
+                const { backend, threadId } = await this.host.startThread({
+                  backend: agent.defaultBackend,
                   model: agent.defaultModel,
                   reasoningEffort: agent.defaultReasoningEffort,
-                  routing: {
-                    callerKind: "assigned_agent",
-                    role: agent.slug,
-                    stepKind: agent.slug,
-                    projectKey: effectiveProjectKey,
-                  },
-                }, "agent");
-                if (turn === "busy") {
-                  const queued = this.store.updateDispatch(requestId, { status: "queued", worker: ref });
-                  options.onChanged?.();
-                  if (queued) resolveAdmittedOnce(this.toDispatchResult(queued));
-                  return turn;
-                }
-                return {
-                  parent: parentActor,
-                  child: { ...ref, turnId: turn.turnId },
-                  roleName: agent.name,
-                  roleSlug: agent.slug,
-                  roleId: agent.id,
-                  agentMode: agent.mode,
-                  model: agent.defaultModel,
-                  startedAt,
-                  status: "running",
-                  title,
-                  startedByLabel: origin ? (originSummary?.title?.trim() || "conversation") : "Agents",
-                };
-              }, (acceptedWorker) => {
-                const updated = this.store.updateDispatch(requestId, {
-                  status: "running",
-                  worker: acceptedWorker,
+                  executionMode,
+                  rejectExecutionModePromotion: true,
+                  cwd: projectPath,
+                  directoryKey: effectiveProjectKey,
+                  workMode: "local",
+                  agent: { name: agent.name },
+                  prAutoDispatchEnabled: false,
+                  mcpConnectionIds: [],
+                  mcpProviderServersEnabled: false,
+                  ...(agent.toolAllowlist ? {
+                    restrictWorker: (child: TaskThread) => {
+                      this.store.restrict(child, agent.toolAllowlist!);
+                      restricted = true;
+                    },
+                  } : {}),
+                  ...(agent.mode === "isolated" && origin
+                    ? { parentThreadBackend: origin.backend, parentThreadId: origin.threadId }
+                    : {}),
                 });
-                options.onChanged?.();
-                if (updated) resolveAdmittedOnce(this.toDispatchResult(updated));
-              });
+                const ref = { backend, threadId };
+                if (!restricted && agent.toolAllowlist) this.store.restrict(ref, agent.toolAllowlist);
+                this.store.updateDispatch(requestId, { worker: ref });
+                this.notifyChanged(options.onChanged);
+                return ref;
+              },
+              run: async (agent, ref, recheck) => {
+                verifyLiveRole();
+                recheck();
+                if (role.scope === "project") {
+                  const workerCwd = await this.host.resolveThreadWorkspaceCwd(ref.backend, ref.threadId).catch(() => undefined);
+                  if (workerCwd && workerCwd !== projectPath) {
+                    throw new Error("Assigned worker is outside the role’s project scope.");
+                  }
+                }
+                const messageOrigin = origin
+                  ? await this.host.buildAgentMessageOrigin(origin)
+                  : { kind: "pwragent" as const };
+                const workerMode = await this.host.resolveAgentCallerExecutionMode(ref);
+                verifyLiveRole();
+                recheck();
+                const startedAt = Date.now();
+                return this.observe(ref, signal, agent.mode === "isolated" ? origin : undefined, async () => {
+                  verifyLiveRole();
+                  recheck();
+                  this.store.updateDispatch(requestId, { status: "submitting", worker: ref });
+                  const turn = await this.host.startAssignedTurn({
+                    ...ref,
+                    executionMode: workerMode,
+                    messageOrigin,
+                    input: [{ type: "text", text: prompt }],
+                    model: agent.defaultModel,
+                    reasoningEffort: agent.defaultReasoningEffort,
+                    routing: {
+                      callerKind: "assigned_agent",
+                      role: agent.slug,
+                      stepKind: agent.slug,
+                      projectKey: effectiveProjectKey,
+                    },
+                  }, "agent");
+                  if (turn === "busy") {
+                    const queued = this.store.updateDispatch(requestId, { status: "queued", worker: ref });
+                    this.notifyChanged(options.onChanged);
+                    if (queued) resolveAdmittedOnce(this.toDispatchResult(queued));
+                    return turn;
+                  }
+                  return {
+                    parent: parentActor,
+                    child: { ...ref, turnId: turn.turnId },
+                    roleName: agent.name,
+                    roleSlug: agent.slug,
+                    roleId: agent.id,
+                    agentMode: agent.mode,
+                    model: agent.defaultModel,
+                    startedAt,
+                    status: "running",
+                    title,
+                    startedByLabel: origin ? (originSummary?.title?.trim() || "conversation") : "Agents",
+                  };
+                }, (acceptedWorker) => {
+                  const updated = this.store.updateDispatch(requestId, {
+                    status: "running",
+                    worker: acceptedWorker,
+                  });
+                  this.notifyChanged(options.onChanged);
+                  if (updated) resolveAdmittedOnce(this.toDispatchResult(updated));
+                });
+              },
             },
-          },
-          signal,
-        );
-        const excerpt = outcome.text ? this.rememberExcerpt(this.liveExcerpts, requestId, outcome.text) : undefined;
-        const completed = this.store.updateDispatch(requestId, {
-          status: "completed",
-          worker: { backend: outcome.backend, threadId: outcome.threadId, turnId: outcome.turnId },
-          error: null,
-          deliveryState: origin ? "pending" : "none",
-          deliveryError: null,
-        });
-        this.notifyChanged(options.onChanged);
-        const finalResult = completed
-          ? this.toDispatchResult(completed)
-          : {
-              requestId,
-              roleId: role.id,
-              roleSlug: role.slug,
-              roleName: role.name,
-              projectKey: effectiveProjectKey,
-              status: "completed" as const,
-              worker: { backend: outcome.backend, threadId: outcome.threadId, turnId: outcome.turnId },
-              origin,
-              ...(origin ? { deliveryState: "pending" as const } : {}),
-              resultExcerpt: excerpt,
-            };
-        resolveAdmittedOnce(finalResult);
-        if (origin && completed) {
-          // Isolated from worker execution: a wake failure must NEVER rewrite a completed worker task as failed.
-          await this.deliverResultForRecord(completed, { excerpt, onChanged: options.onChanged });
-          const refreshed = this.store.getDispatch(requestId);
-          return refreshed ? this.toDispatchResult(refreshed) : finalResult;
+            signal,
+          );
+          terminalExcerpt = outcome.text ? this.rememberExcerpt(this.liveExcerpts, requestId, outcome.text) : undefined;
+          terminalRecord = this.store.updateDispatch(requestId, {
+            status: "completed",
+            worker: { backend: outcome.backend, threadId: outcome.threadId, turnId: outcome.turnId },
+            error: null,
+            deliveryState: origin ? "pending" : "none",
+            deliveryError: null,
+          });
+          this.notifyChanged(options.onChanged);
+          terminalResult = terminalRecord
+            ? this.toDispatchResult(terminalRecord)
+            : {
+                requestId,
+                roleId: role.id,
+                roleSlug: role.slug,
+                roleName: role.name,
+                projectKey: effectiveProjectKey,
+                status: "completed" as const,
+                worker: { backend: outcome.backend, threadId: outcome.threadId, turnId: outcome.turnId },
+                origin,
+                ...(origin ? { deliveryState: "pending" as const } : {}),
+                resultExcerpt: terminalExcerpt,
+              };
+          resolveAdmittedOnce(terminalResult);
+        } catch (error) {
+          const message = error instanceof Error
+            ? redactSecretStringValue(error.message).slice(0, 512)
+            : "Task dispatch failed.";
+          const current = this.store.getDispatch(requestId);
+          const failedStatus = current?.status === "submitting" ? "uncertain" : "failed";
+          const shouldNotifyOrigin = Boolean(origin && resolvedAdmitted && failedStatus === "failed");
+          terminalRecord = this.store.updateDispatch(requestId, {
+            status: failedStatus,
+            error: message,
+            deliveryState: shouldNotifyOrigin ? "pending" : "none",
+            deliveryError: null,
+          });
+          this.notifyChanged(options.onChanged);
+          if (!resolvedAdmitted) {
+            rejectAdmittedOnce(error instanceof Error ? error : new Error(message));
+          }
+          terminalResult = terminalRecord
+            ? this.toDispatchResult(terminalRecord)
+            : {
+                requestId,
+                roleId: role.id,
+                roleSlug: role.slug,
+                roleName: role.name,
+                projectKey: effectiveProjectKey,
+                status: failedStatus,
+                origin,
+                error: message,
+              };
         }
-        return finalResult;
-      } catch (error) {
-        const message = error instanceof Error
-          ? redactSecretStringValue(error.message).slice(0, 512)
-          : "Task dispatch failed.";
-        const current = this.store.getDispatch(requestId);
-        const failedStatus = current?.status === "submitting" ? "uncertain" : "failed";
-        const shouldNotifyOrigin = Boolean(origin && resolvedAdmitted && failedStatus === "failed");
-        const failed = this.store.updateDispatch(requestId, {
-          status: failedStatus,
-          error: message,
-          deliveryState: shouldNotifyOrigin ? "pending" : "none",
-          deliveryError: null,
-        });
-        this.notifyChanged(options.onChanged);
-        if (!resolvedAdmitted) {
-          rejectAdmittedOnce(error instanceof Error ? error : new Error(message));
-        } else if (shouldNotifyOrigin && failed) {
-          await this.deliverResultForRecord(failed, { onChanged: options.onChanged });
+
+        // Origin delivery runs strictly outside worker execution try/catch so a wake
+        // error can NEVER rewrite a completed or failed worker task's own status.
+        if (origin && terminalRecord && terminalRecord.deliveryState === "pending") {
+          await this.deliverResultForRecord(terminalRecord, {
+            excerpt: terminalExcerpt,
+            onChanged: options.onChanged,
+          });
           const refreshed = this.store.getDispatch(requestId);
-          if (refreshed) return this.toDispatchResult(refreshed);
+          return refreshed ? this.toDispatchResult(refreshed) : terminalResult;
         }
-        return failed
-          ? this.toDispatchResult(failed)
-          : {
-              requestId,
-              roleId: role.id,
-              roleSlug: role.slug,
-              roleName: role.name,
-              projectKey: effectiveProjectKey,
-              status: failedStatus,
-              origin,
-              error: message,
-            };
+        return terminalResult;
       } finally {
         this.activeOperatorDispatches.delete(requestId);
       }
@@ -942,15 +954,22 @@ export class DesktopAssignedAgents {
    * Zero writes when idle; never blindly retries claimed/uncertain deliveries; never re-invokes workers.
    */
   async recoverPendingDeliveries(onChanged?: () => void): Promise<void> {
-    const reconciled = this.store.reconcileDispatches(this.deliveryClaimPrefix);
-    if (reconciled > 0) this.notifyChanged(onChanged);
-    const pending = this.store.pendingDeliveries(this.deliveryClaimPrefix);
-    for (const record of pending) {
-      await this.deliverResultForRecord(record, {
-        excerpt: this.liveExcerpts.get(record.requestId),
-        onChanged,
-      });
-    }
+    if (this.activeRecovery) return this.activeRecovery;
+    const recovery = (async () => {
+      const reconciled = this.store.reconcileDispatches(this.deliveryClaimPrefix);
+      if (reconciled > 0) this.notifyChanged(onChanged);
+      const pending = this.store.pendingDeliveries(this.deliveryClaimPrefix);
+      for (const record of pending) {
+        await this.deliverResultForRecord(record, {
+          excerpt: this.liveExcerpts.get(record.requestId),
+          onChanged,
+        });
+      }
+    })().finally(() => {
+      if (this.activeRecovery === recovery) this.activeRecovery = undefined;
+    });
+    this.activeRecovery = recovery;
+    return recovery;
   }
 
   private buildOriginWakeupText(record: AssignedDispatchRecord, excerpt?: string): { text: string; title: string } {
@@ -993,6 +1012,8 @@ export class DesktopAssignedAgents {
       const usesHostFence = Boolean(this.host.usesDurableRoleDeliveryFence);
 
       if (usesHostFence) {
+        const beforeState = live.deliveryState;
+        const beforeError = live.deliveryError;
         try {
           await this.host.deliverOwnerWakeup({ ...live.origin, text }, queueEntryId, title, requestId);
         } catch (error) {
@@ -1009,7 +1030,10 @@ export class DesktopAssignedAgents {
             });
           }
         } finally {
-          this.notifyChanged(options?.onChanged);
+          const latest = this.store.getDispatch(requestId);
+          if (!latest || latest.deliveryState !== beforeState || latest.deliveryError !== beforeError) {
+            this.notifyChanged(options?.onChanged);
+          }
         }
         return;
       }

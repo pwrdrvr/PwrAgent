@@ -600,3 +600,54 @@ it("preserves Done status and displays honest pending, failed, and uncertain del
   expect(within(agents).getByText("Couldn’t confirm the result reached Release planning. Check that conversation or the worker thread.")).toBeInTheDocument();
   expect(within(agents).getAllByRole("button", { name: "Return to conversation" })).toHaveLength(3);
 });
+
+it("queues a follow-up directory refresh when personas:changed arrives during an in-flight mutation", async () => {
+  let changeHandler: (() => void) | undefined;
+  let readCount = 0;
+  let resolveMutation!: (value: PersonaDirectory) => void;
+  const freshAfterMutation: PersonaDirectory = {
+    ...baseDirectory,
+    tasks: [
+      {
+        id: "dispatch:req-concurrent",
+        requestId: "req-concurrent",
+        roleId: "role-chief",
+        roleSlug: "chief-of-staff",
+        roleName: "Chief of Staff",
+        agentMode: "singleton",
+        projectKey: PROJECT_A,
+        title: "Completed while edit was in flight",
+        status: "completed",
+        startedAt: 1700000004000,
+        finishedAt: 1700000004500,
+        resultDelivered: true,
+        deliveryState: "delivered",
+      },
+    ],
+  };
+
+  vi.stubGlobal("pwragent", {
+    readPersonaDirectory: vi.fn(async () => {
+      readCount += 1;
+      return readCount === 1 ? baseDirectory : freshAfterMutation;
+    }),
+    mutatePersona: vi.fn(() => new Promise<PersonaDirectory>((resolve) => { resolveMutation = resolve; })),
+    dispatchPersona: vi.fn(),
+    onPersonaDirectoryChanged: (cb: () => void) => {
+      changeHandler = cb;
+      return () => { changeHandler = undefined; };
+    },
+  });
+
+  render(<AgentsPanel onOpenThread={vi.fn()} />);
+  fireEvent.click(await screen.findByText("Chief of Staff"));
+  fireEvent.click(screen.getByRole("button", { name: "Pause" }));
+
+  // Background worker completes and emits personas:changed while Pause mutation is still in flight.
+  changeHandler?.();
+  resolveMutation(baseDirectory);
+
+  // After mutation settles, the queued refresh runs and surfaces the completed task.
+  expect(await screen.findByText("Completed while edit was in flight")).toBeInTheDocument();
+  expect(readCount).toBe(2);
+});

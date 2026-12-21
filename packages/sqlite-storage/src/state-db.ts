@@ -3408,6 +3408,14 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
       db.exec("ALTER TABLE assigned_dispatches ADD COLUMN delivery_error TEXT");
       db.exec("UPDATE assigned_dispatches SET delivery_state = 'delivered' WHERE result_delivered != 0");
     }
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS assigned_dispatches_active_owner ON assigned_dispatches(owner_pid)
+        WHERE status IN ('queued', 'submitting', 'running');
+      CREATE INDEX IF NOT EXISTS assigned_dispatches_delivery_submitting ON assigned_dispatches(owner_pid)
+        WHERE delivery_state = 'submitting';
+      CREATE INDEX IF NOT EXISTS assigned_dispatches_delivery_pending ON assigned_dispatches(updated_at)
+        WHERE delivery_state = 'pending';
+    `);
     db.exec(SETUP_PROPOSAL_SCHEMA);
     db.exec(SETUP_BOOTSTRAP_SCHEMA);
     if (tableExists(db, "threads") && !tableColumnExists(db, "task_handoffs", "parent_turn")) {

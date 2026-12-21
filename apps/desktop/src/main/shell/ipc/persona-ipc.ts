@@ -9,16 +9,15 @@ import type {
   PersonaMutation,
   PersonaPromptOption,
 } from "@pwragent/shared/persona-directory";
-import { toSavedPromptName } from "@pwragent/shared/saved-prompts";
 import type { SetupProposalDecision, SetupProposalOperator } from "@pwragent/shared/setup-proposal";
 import { getDesktopBackendRegistry } from "../../app-server/backend-registry";
 import { getDesktopAppServerService } from "../../app-server/desktop-app-server-service";
 import {
   describeTasks,
   describeWorkers,
+  preparePersonaMutationWithPrompts,
   resolveConfigurableRoleTools,
   resolveRoleInstructions,
-  roleChange,
 } from "../../assigned-agents/persona-directory";
 import { getDesktopAutomationService } from "../../automations/desktop-automation-service";
 import { factoryWorkerGrants } from "../../factory/factory-worker-grants";
@@ -49,16 +48,6 @@ function invalidate(channel: "personas:changed" | "setup-proposals:changed") {
   }
 }
 
-function uniqueManagedPromptName(baseName: string, usedNames: ReadonlySet<string>): string {
-  const base = toSavedPromptName(baseName) || "role-instructions";
-  if (!usedNames.has(base)) return base;
-  for (let i = 2; i <= 99; i++) {
-    const candidate = `${base.slice(0, 60)}-${i}`;
-    if (!usedNames.has(candidate)) return candidate;
-  }
-  return `${base.slice(0, 52)}-${Date.now().toString(36)}`;
-}
-
 async function directory(event: IpcMainInvokeEvent, input?: PersonaMutation): Promise<PersonaDirectory> {
   const registry = operator(event);
   const [projects, catalog] = await Promise.all([
@@ -70,7 +59,8 @@ async function directory(event: IpcMainInvokeEvent, input?: PersonaMutation): Pr
   const store = assignedAgents?.store;
   if (!store || !assignedAgents) throw new Error("Assigned roles unavailable");
   subscribeAssignedAgents(assignedAgents);
-  await assignedAgents.recoverPendingDeliveries(() => invalidate("personas:changed"));
+  // Run pending delivery recovery in the background so UI reads never stall on queued wakeups.
+  void assignedAgents.recoverPendingDeliveries(() => invalidate("personas:changed")).catch(() => undefined);
   const localProjects = projects.filter(project => !project.remoteOnly);
   const keys = localProjects.map(project => project.key);
   const root = resolvePwragentRoot();
@@ -80,73 +70,13 @@ async function directory(event: IpcMainInvokeEvent, input?: PersonaMutation): Pr
 
   let snapshot = store.directory();
   if (input) {
-    const initialCatalog = await promptService.catalog();
-    const promptNames = new Set(initialCatalog.prompts.map((item) => item.name));
-    let effectiveInput: PersonaMutation = input;
-
-    if (input.action === "create" && typeof input.instructions === "string") {
-      const text = input.instructions.trim();
-      if (text) {
-        const usedByRoles = new Set(
-          snapshot.roles.map((role) => role.instructionsTemplateId).filter((id): id is string => Boolean(id)),
-        );
-        const promptName = uniqueManagedPromptName(
-          `${input.definition.name.trim() || input.definition.slug} instructions`,
-          new Set([...promptNames, ...usedByRoles]),
-        );
-        const saved = await promptService.upsert({
-          name: promptName,
-          body: text,
-          description: `${input.definition.name.trim() || input.definition.slug} instructions`,
-          reason: "Create role instructions",
-        });
-        promptNames.add(saved.name);
-        effectiveInput = {
-          ...input,
-          definition: { ...input.definition, instructionsTemplateId: saved.name },
-        };
-      }
-    } else if (input.action === "edit" && typeof input.instructions === "string") {
-      const previous = snapshot.roles.find((role) => role.id === input.id);
-      if (!previous || previous.updatedAt !== input.updatedAt) {
-        throw new Error("Role changed. Refresh the directory.");
-      }
-      const text = input.instructions.trim();
-      if (text) {
-        const displayName = (input.name ?? previous.name).trim() || previous.slug;
-        const requestedTarget = typeof input.instructionsTemplateId === "string" && input.instructionsTemplateId.trim()
-          ? input.instructionsTemplateId.trim()
-          : undefined;
-        const existingPersonal = previous.instructionsTemplateId
-          ? initialCatalog.prompts.find((item) =>
-              item.name === previous.instructionsTemplateId && item.source === "personal",
-            )
-          : undefined;
-        const targetName = requestedTarget
-          ?? existingPersonal?.name
-          ?? uniqueManagedPromptName(`${displayName} instructions`, promptNames);
-        const saved = await promptService.upsert({
-          name: targetName,
-          body: text,
-          description: `${displayName} instructions`,
-          reason: "Update role instructions",
-        });
-        promptNames.add(saved.name);
-        effectiveInput = {
-          ...input,
-          instructionsTemplateId: saved.name,
-        };
-      } else if (input.instructionsTemplateId === undefined) {
-        effectiveInput = {
-          ...input,
-          instructionsTemplateId: null,
-        };
-      }
-    }
-
-    const change = roleChange(effectiveInput, snapshot.roles, keys, {
-      availablePromptNames: promptNames,
+    const change = await preparePersonaMutationWithPrompts({
+      input,
+      roles: snapshot.roles,
+      projects: keys,
       allowedGrantTools,
+      promptService,
+      isRoleWritable: (roleId) => store.isRoleWritable(roleId),
     });
     store.changeRole(change.definition, change.previous, change.remove);
     invalidate("personas:changed");

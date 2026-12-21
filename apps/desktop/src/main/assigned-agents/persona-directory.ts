@@ -11,6 +11,7 @@ import type {
   PersonaToolOption,
   PersonaWorker,
 } from "@pwragent/shared/persona-directory";
+import { toSavedPromptName } from "@pwragent/shared/saved-prompts";
 import type { AssignedDispatchRecord } from "@pwragent/sqlite-storage/assigned-agent-store";
 import { PromptTemplateService } from "../saved-prompts/prompt-template-service";
 
@@ -291,6 +292,127 @@ export function describeWorkers(input: DirectoryInput): Pick<PersonaDirectory, "
   return { workers, relationships };
 }
 
+export function uniqueManagedPromptName(baseName: string, usedNames: ReadonlySet<string>): string {
+  const base = toSavedPromptName(baseName) || "role-instructions";
+  if (!usedNames.has(base)) return base;
+  for (let i = 2; i <= 99; i++) {
+    const candidate = `${base.slice(0, 60)}-${i}`;
+    if (!usedNames.has(candidate)) return candidate;
+  }
+  return `${base.slice(0, 52)}-${Date.now().toString(36)}`;
+}
+
+/**
+ * Validate a role mutation before creating or updating prompt templates on disk,
+ * and fork a new managed prompt if an inline edit would overwrite a template shared
+ * by another role.
+ */
+export async function preparePersonaMutationWithPrompts(params: {
+  input: PersonaMutation;
+  roles: AssignedAgent[];
+  projects: string[];
+  allowedGrantTools: ReadonlySet<string>;
+  promptService: Pick<PromptTemplateService, "catalog" | "upsert">;
+  isRoleWritable?: (roleId: string) => boolean;
+}): Promise<{
+  definition: AgentDefinition;
+  previous?: AssignedAgent;
+  remove?: boolean;
+}> {
+  const { input, roles, projects, allowedGrantTools, promptService, isRoleWritable } = params;
+  const initialCatalog = await promptService.catalog();
+  const promptNames = new Set(initialCatalog.prompts.map((item) => item.name));
+  let effectiveInput: PersonaMutation = input;
+
+  if (input.action === "create" && typeof input.instructions === "string") {
+    const text = input.instructions.trim();
+    if (text) {
+      // Validate all role fields BEFORE writing a prompt template to disk so rejected creates leave zero orphans.
+      roleChange(
+        { action: "create", definition: { ...input.definition, instructionsTemplateId: undefined } },
+        roles,
+        projects,
+        { availablePromptNames: promptNames, allowedGrantTools },
+      );
+      const usedByRoles = new Set(
+        roles.map((role) => role.instructionsTemplateId).filter((id): id is string => Boolean(id)),
+      );
+      const promptName = uniqueManagedPromptName(
+        `${input.definition.name.trim() || input.definition.slug} instructions`,
+        new Set([...promptNames, ...usedByRoles]),
+      );
+      const saved = await promptService.upsert({
+        name: promptName,
+        body: text,
+        description: `${input.definition.name.trim() || input.definition.slug} instructions`,
+        reason: "Create role instructions",
+      });
+      promptNames.add(saved.name);
+      effectiveInput = {
+        ...input,
+        definition: { ...input.definition, instructionsTemplateId: saved.name },
+      };
+    }
+  } else if (input.action === "edit" && typeof input.instructions === "string") {
+    const previous = roles.find((role) => role.id === input.id);
+    if (!previous || previous.updatedAt !== input.updatedAt) {
+      throw new Error("Role changed. Refresh the directory.");
+    }
+    if (isRoleWritable && !isRoleWritable(previous.id)) {
+      throw new Error("Assigned agent has pending work");
+    }
+    // Validate editable fields BEFORE mutating any prompt template on disk.
+    roleChange(
+      { action: "edit", id: input.id, updatedAt: input.updatedAt, name: input.name, description: input.description },
+      roles,
+      projects,
+      { availablePromptNames: promptNames, allowedGrantTools },
+    );
+    const text = input.instructions.trim();
+    if (text) {
+      const displayName = (input.name ?? previous.name).trim() || previous.slug;
+      const requestedTarget = typeof input.instructionsTemplateId === "string" && input.instructionsTemplateId.trim()
+        ? input.instructionsTemplateId.trim()
+        : undefined;
+      const existingPersonal = previous.instructionsTemplateId
+        ? initialCatalog.prompts.find((item) =>
+            item.name === previous.instructionsTemplateId && item.source === "personal",
+          )
+        : undefined;
+      const sharedWithOtherRole = Boolean(
+        existingPersonal && roles.some((other) => other.id !== previous.id && other.instructionsTemplateId === existingPersonal.name),
+      );
+      const usedByRoles = new Set(
+        roles.map((role) => role.instructionsTemplateId).filter((id): id is string => Boolean(id)),
+      );
+      const targetName = requestedTarget
+        ?? (!sharedWithOtherRole ? existingPersonal?.name : undefined)
+        ?? uniqueManagedPromptName(`${displayName} instructions`, new Set([...promptNames, ...usedByRoles]));
+      const saved = await promptService.upsert({
+        name: targetName,
+        body: text,
+        description: `${displayName} instructions`,
+        reason: "Update role instructions",
+      });
+      promptNames.add(saved.name);
+      effectiveInput = {
+        ...input,
+        instructionsTemplateId: saved.name,
+      };
+    } else if (input.instructionsTemplateId === undefined) {
+      effectiveInput = {
+        ...input,
+        instructionsTemplateId: null,
+      };
+    }
+  }
+
+  return roleChange(effectiveInput, roles, projects, {
+    availablePromptNames: promptNames,
+    allowedGrantTools,
+  });
+}
+
 /** Build a bounded, linear-time task summary list combining durable operator dispatches and recent task edges. */
 export function describeTasks(input: {
   roles: AssignedAgent[];
@@ -302,12 +424,14 @@ export function describeTasks(input: {
 }): PersonaTaskSummary[] {
   const roleById = new Map(input.roles.map(role => [role.id, role]));
   const childrenByParentTurn = new Map<string, PersonaTaskSummary[]>();
-  const childrenByParentThread = new Map<string, PersonaTaskSummary[]>();
+  const edgeSummaries: Array<{ key: string; edge: TaskEdge; summary: PersonaTaskSummary }> = [];
 
-  const toEdgeTask = (edge: TaskEdge): PersonaTaskSummary => {
+  for (const edge of input.recent) {
+    if (!edge.roleId && !edge.roleSlug) continue;
     const role = edge.roleId ? roleById.get(edge.roleId) : undefined;
-    return {
-      id: taskKey(edge.child),
+    const key = taskKey(edge.child);
+    const summary: PersonaTaskSummary = {
+      id: key,
       roleId: edge.roleId,
       roleSlug: edge.roleSlug ?? role?.slug,
       roleName: edge.roleName ?? role?.name,
@@ -323,21 +447,12 @@ export function describeTasks(input: {
       startedByLabel: edge.startedByLabel,
       resultExcerpt: input.excerptForTurn?.(edge.child),
     };
-  };
-
-  for (const edge of input.recent) {
-    if (!edge.roleId && !edge.roleSlug) continue;
-    const summary = toEdgeTask(edge);
+    edgeSummaries.push({ key, edge, summary });
     if (edge.parent.turnId) {
       const pKey = taskKey(edge.parent);
       const list = childrenByParentTurn.get(pKey) ?? [];
       list.push(summary);
       childrenByParentTurn.set(pKey, list);
-    } else {
-      const pKey = taskKey({ backend: edge.parent.backend, threadId: edge.parent.threadId });
-      const list = childrenByParentThread.get(pKey) ?? [];
-      list.push(summary);
-      childrenByParentThread.set(pKey, list);
     }
   }
 
@@ -383,11 +498,8 @@ export function describeTasks(input: {
     });
   }
 
-  for (const edge of input.recent) {
-    if (!edge.roleId && !edge.roleSlug) continue;
-    const key = taskKey(edge.child);
+  for (const { key, edge, summary } of edgeSummaries) {
     if (dispatchByTurn.has(key) || attachedChildren.has(key)) continue;
-    const summary = toEdgeTask(edge);
     const childKey = edge.child.turnId ? key : undefined;
     const children = childKey ? childrenByParentTurn.get(childKey) : undefined;
     if (children?.length) summary.children = children;
@@ -403,7 +515,7 @@ const PROJECT_CONTEXT_TOKEN_RE = /\{\{\s*(?:project|repo|git)\b/;
 /**
  * Resolve each role's instructions preview, distinguishing template source from
  * rendered output (as dispatched to the worker) and surfacing render errors or
- * turned-off overrides before dispatch.
+ * turned-off overrides before dispatch. Deduplicates disk reads per (project, template).
  */
 export async function resolveRoleInstructions(
   root: string,
@@ -412,12 +524,20 @@ export async function resolveRoleInstructions(
 ): Promise<Record<string, PersonaInstructionSummary>> {
   const result: Record<string, PersonaInstructionSummary> = {};
   const projectServices = new Map<string, PromptTemplateService>();
+  const resolvedCache = new Map<string, PersonaInstructionSummary>();
   const globalService = new PromptTemplateService(root);
 
   for (const role of roles) {
     if (!role.instructionsTemplateId) continue;
     const templateId = role.instructionsTemplateId;
     const isProjectScoped = role.scope === "project" && Boolean(role.projectKey);
+    const cacheKey = `${isProjectScoped ? role.projectKey : ""}\0${templateId}`;
+    const cached = resolvedCache.get(cacheKey);
+    if (cached) {
+      result[role.id] = cached;
+      continue;
+    }
+
     let service = globalService;
     if (isProjectScoped && role.projectKey) {
       const projectPath = role.projectKey.replace(/^directory:/, "");
@@ -447,7 +567,9 @@ export async function resolveRoleInstructions(
         version = globalHit.version;
         scope = globalHit.scope;
       } else {
-        result[role.id] = { templateId, missing: true };
+        const missingSummary: PersonaInstructionSummary = { templateId, missing: true };
+        resolvedCache.set(cacheKey, missingSummary);
+        result[role.id] = missingSummary;
         continue;
       }
     }
@@ -467,7 +589,7 @@ export async function resolveRoleInstructions(
       const renderError = !skipped && preview.errors.length > 0 ? preview.errors.join("\n") : undefined;
       const rendered = !skipped && !renderError && !dependsOnProject ? preview.text : undefined;
       const renderedDiffers = rendered !== undefined && rendered !== rawBody;
-      result[role.id] = {
+      const summary: PersonaInstructionSummary = {
         templateId,
         body: rawBody,
         ...(rendered !== undefined ? { rendered } : {}),
@@ -478,9 +600,11 @@ export async function resolveRoleInstructions(
         version,
         scope,
       };
+      resolvedCache.set(cacheKey, summary);
+      result[role.id] = summary;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      result[role.id] = {
+      const summary: PersonaInstructionSummary = {
         templateId,
         body: rawBody,
         ...(dependsOnProject ? { dependsOnProject: true } : {}),
@@ -488,6 +612,8 @@ export async function resolveRoleInstructions(
         version,
         scope,
       };
+      resolvedCache.set(cacheKey, summary);
+      result[role.id] = summary;
     }
   }
   return result;

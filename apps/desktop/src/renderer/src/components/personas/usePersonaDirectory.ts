@@ -18,9 +18,14 @@ export function usePersonaDirectory() {
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
   const mutating = useRef(false);
+  const pendingRefresh = useRef(false);
   const serial = useRef(0);
   const refresh = useCallback(async () => {
-    if (!api?.readPersonaDirectory || mutating.current) return;
+    if (!api?.readPersonaDirectory) return;
+    if (mutating.current) {
+      pendingRefresh.current = true;
+      return;
+    }
     const request = ++serial.current;
     try {
       const result = await api.readPersonaDirectory();
@@ -46,6 +51,7 @@ export function usePersonaDirectory() {
   async function mutate(input: PersonaMutation) {
     if (!api?.mutatePersona || mutating.current) return;
     mutating.current = true;
+    pendingRefresh.current = false;
     serial.current++;
     setBusy(true);
     setError(undefined);
@@ -58,6 +64,10 @@ export function usePersonaDirectory() {
     } finally {
       mutating.current = false;
       setBusy(false);
+      if (pendingRefresh.current) {
+        pendingRefresh.current = false;
+        void refresh();
+      }
     }
   }
   async function dispatch(input: PersonaDispatchRequest): Promise<PersonaDispatchResult> {

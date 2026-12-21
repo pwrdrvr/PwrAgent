@@ -52,6 +52,12 @@ export const ASSIGNED_AGENT_SCHEMA = `
   );
   CREATE INDEX IF NOT EXISTS assigned_dispatches_role ON assigned_dispatches(role_id, created_at DESC);
   CREATE INDEX IF NOT EXISTS assigned_dispatches_origin ON assigned_dispatches(origin_backend, origin_thread_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS assigned_dispatches_active_owner ON assigned_dispatches(owner_pid)
+    WHERE status IN ('queued', 'submitting', 'running');
+  CREATE INDEX IF NOT EXISTS assigned_dispatches_delivery_submitting ON assigned_dispatches(owner_pid)
+    WHERE delivery_state = 'submitting';
+  CREATE INDEX IF NOT EXISTS assigned_dispatches_delivery_pending ON assigned_dispatches(updated_at)
+    WHERE delivery_state = 'pending';
 `;
 
 // An expression index on threads.payload dirties a page even for a seen
@@ -280,7 +286,7 @@ export class AssignedAgentStore {
               error = COALESCE(error, CASE WHEN status = 'submitting'
                 THEN 'Previous dispatch may have reached the provider before restart. Check the worker before retrying.'
                 ELSE 'The task was interrupted before completion.' END),
-              updated_at = ?
+              updated_at = MAX(?, updated_at, created_at)
           WHERE status IN ('queued', 'submitting', 'running')
             AND owner_pid IN (SELECT value FROM json_each(?))
         `).run(now, deadJson);
@@ -293,7 +299,7 @@ export class AssignedAgentStore {
           SET delivery_state = 'uncertain',
               result_delivered = 0,
               delivery_error = COALESCE(delivery_error, 'Result delivery may have reached the conversation before restart. Check the conversation or worker thread.'),
-              updated_at = ?
+              updated_at = MAX(?, updated_at, created_at)
           WHERE delivery_state = 'submitting'
             AND request_id IN (SELECT value FROM json_each(?))
         `).run(now, staleJson);
@@ -397,7 +403,16 @@ export class AssignedAgentStore {
       const existing = this.state.raw.prepare("SELECT * FROM assigned_dispatches WHERE request_id = ?")
         .get(requestId) as RawDispatchRow | undefined;
       if (!existing) return undefined;
-      const now = Date.now();
+      const existingTerminal = existing.status === "completed"
+        || existing.status === "failed"
+        || existing.status === "interrupted"
+        || existing.status === "uncertain";
+      // Monotonicity: a terminal worker outcome can never be overwritten to a different status.
+      const nextStatus = existingTerminal ? existing.status : (patch.status ?? existing.status);
+      const nextError = existingTerminal
+        ? existing.error
+        : (patch.error === undefined ? existing.error : patch.error);
+      const now = Math.max(Date.now(), existing.updated_at, existing.created_at);
       const nextDeliveryState: AssignedDispatchDeliveryState = patch.deliveryState
         ?? existing.delivery_state
         ?? (existing.result_delivered !== 0 ? "delivered" : "none");
@@ -415,11 +430,11 @@ export class AssignedAgentStore {
             updated_at = ?
         WHERE request_id = ?
       `).run(
-        patch.status ?? existing.status,
+        nextStatus,
         patch.worker ? patch.worker.backend : existing.worker_backend,
         patch.worker ? patch.worker.threadId : existing.worker_thread_id,
         patch.worker?.turnId ?? existing.worker_turn_id,
-        patch.error === undefined ? existing.error : patch.error,
+        nextError,
         nextDeliveryState,
         patch.deliveryClaim === undefined ? existing.delivery_claim : patch.deliveryClaim,
         patch.deliveryError === undefined ? existing.delivery_error : patch.deliveryError,
@@ -449,7 +464,7 @@ export class AssignedAgentStore {
         SET delivery_state = 'submitting',
             delivery_claim = ?,
             owner_pid = ?,
-            updated_at = ?
+            updated_at = MAX(?, updated_at, created_at)
         WHERE request_id = ?
           AND origin_backend = ?
           AND origin_thread_id = ?
@@ -482,7 +497,7 @@ export class AssignedAgentStore {
           SET delivery_state = 'failed',
               result_delivered = 0,
               delivery_error = ?,
-              updated_at = ?
+              updated_at = MAX(?, updated_at, created_at)
           WHERE request_id = ?
             AND delivery_state = 'pending'
             AND delivery_claim IS NULL
@@ -495,7 +510,7 @@ export class AssignedAgentStore {
             SET delivery_state = ?,
                 result_delivered = ?,
                 delivery_error = ?,
-                updated_at = ?
+                updated_at = MAX(?, updated_at, created_at)
             WHERE request_id = ?
               AND delivery_state = 'submitting'
               AND delivery_claim = ?
@@ -505,7 +520,7 @@ export class AssignedAgentStore {
             SET delivery_state = ?,
                 result_delivered = ?,
                 delivery_error = ?,
-                updated_at = ?
+                updated_at = MAX(?, updated_at, created_at)
             WHERE request_id = ?
               AND delivery_state = 'submitting'
           `).run(result, result === "delivered" ? 1 : 0, options?.error ?? null, now, requestId);
@@ -532,10 +547,17 @@ export class AssignedAgentStore {
   markDispatchResultDelivered(requestId: string): boolean {
     const info = this.state.raw.prepare(`
       UPDATE assigned_dispatches
-      SET result_delivered = 1, delivery_state = 'delivered', delivery_error = NULL, updated_at = ?
+      SET result_delivered = 1, delivery_state = 'delivered', delivery_error = NULL, updated_at = MAX(?, updated_at, created_at)
       WHERE request_id = ? AND result_delivered = 0 AND delivery_state IN ('none', 'pending', 'submitting')
     `).run(Date.now(), requestId);
     return info.changes > 0;
+  }
+
+  /** Read-only check for whether a role currently has no live waiters blocking edits. */
+  isRoleWritable(roleId: string): boolean {
+    const owners = this.state.raw.prepare("SELECT DISTINCT pid FROM assigned_waiters WHERE agent = ?")
+      .pluck().all(roleId) as number[];
+    return !owners.some((pid) => this.alive(pid));
   }
 
   private writable(agent: AssignedAgent) {
