@@ -2305,7 +2305,7 @@ export class DesktopFederationRuntime {
    */
   private readonly todoFeedWatches = new Map<FederationInstanceId, { route?: FederationInstanceId }>();
   private readonly sentNavigationSubscriptions = new Set<FederationInstanceId>();
-  private readonly desiredEventStreamIds = new Map<FederationInstanceId, string>();
+  private readonly desiredEventStreams = new Map<FederationInstanceId, { id: string; fullNavigation: boolean }>();
   private readonly receivedEventStreams = new Map<FederationInstanceId, {
     epoch: string;
     sequence: number;
@@ -2967,7 +2967,7 @@ export class DesktopFederationRuntime {
       this.unacknowledgeDirectorySetWatch(instanceId);
     }
     for (const watch of this.todoFeedWatches.values()) delete watch.route;
-    this.desiredEventStreamIds.clear();
+    this.desiredEventStreams.clear();
     this.receivedEventStreams.clear();
     this.relayedEventSubscriptions.clear();
     this.reconnectAttempt = 0;
@@ -7946,7 +7946,7 @@ export class DesktopFederationRuntime {
     this.shutdown.disconnected(peerId);
     this.retireDirectoryBinding(peerId);
     this.receivedEventStreams.delete(peerId);
-    this.desiredEventStreamIds.delete(peerId);
+    this.desiredEventStreams.delete(peerId);
     this.sentNavigationSubscriptions.delete(peerId);
     this.directory.forget(peerId);
     this.removeEventSubscriptionsForPeer(peerId);
@@ -7992,7 +7992,7 @@ export class DesktopFederationRuntime {
     }
     if (this.router?.getConnection(peerId)) return;
     this.receivedEventStreams.delete(peerId);
-    this.desiredEventStreamIds.delete(peerId);
+    this.desiredEventStreams.delete(peerId);
     this.sentNavigationSubscriptions.delete(peerId);
     this.remoteThreadSummaryCache?.invalidate(peerId);
     this.services?.disconnect(peerId);
@@ -10240,7 +10240,7 @@ export class DesktopFederationRuntime {
         ?.get(instanceId)?.eventClasses.has("navigation"))
       && this.connectedPeerTargets().some((peer) => peer.target.instanceId === instanceId
         && peer.capabilities.includes("event_subscriptions"))
-      && (!this.desiredEventStreamIds.has(instanceId) || this.receivedEventStreams.has(instanceId));
+      && (!this.desiredEventStreams.has(instanceId) || this.receivedEventStreams.has(instanceId));
   }
 
   private sendDesiredEventSubscription(
@@ -10256,9 +10256,13 @@ export class DesktopFederationRuntime {
     const eventClassSelections = eventClassSelectionsForWire(subscription, supportsSelection);
     const subscriptionId = randomUUID();
     if (subscription.eventClasses.has("transcript")) {
-      this.desiredEventStreamIds.set(sourceInstanceId, subscriptionId);
+      this.desiredEventStreams.set(sourceInstanceId, {
+        id: subscriptionId,
+        fullNavigation: subscription.eventClasses.has("navigation")
+          && selectionForEventClass(subscription, "navigation").kind === "all",
+      });
     } else {
-      this.desiredEventStreamIds.delete(sourceInstanceId);
+      this.desiredEventStreams.delete(sourceInstanceId);
       this.receivedEventStreams.delete(sourceInstanceId);
     }
     try {
@@ -10977,8 +10981,9 @@ export class DesktopFederationRuntime {
       if (envelope.targetInstanceId !== this.ensureLocalInstanceId()
         || (envelope.sourceInstanceId !== sourcePeerId && !this.authenticatesRelayedEnvelope(envelope, sourcePeerId))) return true;
       const params = envelope.params as { subscriptionId?: string; epoch?: string; previousNavigationCursor?: FederationEventStreamCursor };
+      const desired = this.desiredEventStreams.get(envelope.sourceInstanceId);
       if (!params || typeof params.epoch !== "string" || params.epoch.length > 128
-        || !params.subscriptionId || this.desiredEventStreamIds.get(envelope.sourceInstanceId) !== params.subscriptionId) return true;
+        || !desired || desired.id !== params.subscriptionId) return true;
       const previous = this.receivedEventStreams.get(envelope.sourceInstanceId);
       if (previous?.epoch === params.epoch) return true;
       const navigationContinuous = previous && previous.epoch === params.previousNavigationCursor?.epoch
@@ -10995,7 +11000,8 @@ export class DesktopFederationRuntime {
         notification: {
           method: "federation/eventStream/changed",
           params: { instanceId: envelope.sourceInstanceId, epoch: params.epoch,
-            ...(navigationContinuous ? { navigationContinuous: true } : {}) },
+            ...(navigationContinuous ? { navigationContinuous: true } : {}),
+            ...(navigationContinuous && desired.fullNavigation ? { fullNavigationContinuous: true } : {}) },
         },
       });
       return true;

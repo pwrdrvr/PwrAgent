@@ -2637,7 +2637,13 @@ export type FederationPeerStatusChangedNotification = {
 
 export type FederationEventStreamChangedNotification = {
   method: "federation/eventStream/changed";
-  params: { instanceId: string; epoch: string; navigationContinuous?: true };
+  params: {
+    instanceId: string;
+    epoch: string;
+    navigationContinuous?: true;
+    /** Local acknowledgement covers all of this owner's navigation markers, including queue changes. */
+    fullNavigationContinuous?: true;
+  };
 };
 
 export type FederationCelestialIconsChangedNotification = {

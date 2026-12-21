@@ -143,6 +143,16 @@ describe("operator question IPC ownership", () => {
     expect(fixture.windows[1]!.send).not.toHaveBeenCalled();
   });
 
+  it("keeps continuous owner queues through transcript switches but refreshes on partial coverage and gaps", () => {
+    const ack = (proof: object) => fixture.remoteListener!({ backend: "codex", federationTarget: fixture.target,
+      notification: { method: "federation/eventStream/changed", params: { instanceId: "owner", epoch: "next", ...proof } },
+    });
+    ack({ navigationContinuous: true, fullNavigationContinuous: true });
+    ack({ navigationContinuous: true });
+    ack({});
+    for (const window of fixture.windows.slice(0, 2)) expect(window.send).toHaveBeenCalledTimes(2);
+  });
+
   it("refreshes the correct viewers on remote changes, stream recovery and reconnection", async () => {
     fixture.mountedCounts.set("owner", { live: 1, revoked: 0 });
     fixture.remoteListener!({ backend: "codex", federationTarget: fixture.target,

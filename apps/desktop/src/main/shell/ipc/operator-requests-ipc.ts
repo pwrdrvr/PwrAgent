@@ -74,6 +74,8 @@ export function registerOperatorRequestIpcHandlers({ operatorRequests, events }:
   });
   unsubscribeRemote?.();
   unsubscribeRemote = runtime.onRemoteBackendEvent((event) => {
+    // The transcript changed, but every owner queue marker was covered.
+    if (event.notification.method === "federation/eventStream/changed" && event.notification.params.fullNavigationContinuous) return;
     if (event.notification.method !== "thread/operatorQuestions/changed"
       && event.notification.method !== "thread/operatorRequests/changed"
       && event.notification.method !== "thread/operatorRequestDetails/changed"
