@@ -122,6 +122,7 @@ type RuntimeHarness = {
   hasNavigationSubscription: (instanceId: FederationInstanceId) => boolean;
   onRemoteBackendEvent: (listener: (event: AgentEvent) => void) => () => void;
   remoteThreadSummaryCache?: {
+    reconcileMountedSubscriptions?: () => boolean;
     invalidate: (instanceId?: string) => void;
   };
   publishRemoteEnvironmentSetupProgress: (
@@ -1021,7 +1022,7 @@ describe("DesktopFederationRuntime", () => {
       runtime.router = new FederationRouter({ localInstanceId: id });
     }
     const invalidate = vi.fn();
-    viewer.remoteThreadSummaryCache = { invalidate };
+    viewer.remoteThreadSummaryCache = { invalidate, reconcileMountedSubscriptions: () => false };
     const navigationListener = vi.fn();
     viewer.onRemoteBackendEvent(navigationListener);
     viewer.gatewayInstanceId = viaGateway ? "gateway_one" : undefined;
@@ -3812,6 +3813,34 @@ describe("DesktopFederationRuntime", () => {
       { eventClasses: ["navigation"] },
       { eventClasses: ["navigation"] },
     ]);
+  });
+
+  it("replays only unchanged subscriptions when a replacement connection requires broader discovery", () => {
+    const sent: FederationProtocolEnvelope[] = [];
+    const runtime = new DesktopFederationRuntime() as unknown as RuntimeHarness;
+    runtime.localInstanceId = "viewer_one";
+    runtime.router = new FederationRouter({ localInstanceId: "viewer_one" });
+    const connection = () => createConnection({
+      peerId: "owner_one",
+      capabilities: ["thread_navigation", "event_subscriptions", "navigation_snapshot_deltas"],
+      sendEnvelope: envelope => sent.push(envelope),
+    });
+    runtime.registerGatewayConnection(connection());
+    const subscribe = (threadSelection: FederationThreadSelection) => runtime.setEventSubscriptions("remote-thread-summary-cache", [{
+      sourceInstanceId: "owner_one", eventClasses: ["navigation"], threadSelection,
+    }]);
+    subscribe({ kind: "threads", threads: [{ backend: "codex", threadId: "root" }] });
+    runtime.remoteThreadSummaryCache = {
+      invalidate: vi.fn(),
+      reconcileMountedSubscriptions: () => {
+        subscribe({ kind: "all" });
+        return true;
+      },
+    };
+    sent.length = 0;
+    runtime.registerGatewayConnection(connection());
+    const subscriptions = sent.filter(frame => frame.kind === "notification" && frame.method === "federation.eventSubscription");
+    expect(subscriptions).toMatchObject([{ params: { threadSelection: { kind: "all" } } }]);
   });
 
   it("subscribes once when the gateway socket opens before the routed owner is advertised", () => {

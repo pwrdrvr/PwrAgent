@@ -435,6 +435,45 @@ describe("RemoteThreadSummaryCache DST", () => {
     } finally { cache.dispose(); }
   });
 
+  it("reconciles unchanged mounts once per change in subscription capabilities", async () => {
+    const pins = [makePin(PEER_ID, "root")];
+    const peer = makePeer(PEER_ID, ["thread_navigation", "event_subscriptions", "navigation_group_invalidations"]);
+    const interests: string[] = [];
+    let gatewayGroups = true;
+    const cache = new RemoteThreadSummaryCache({
+      peers: () => [peer],
+      routeSupportsGroupInvalidations: () => gatewayGroups,
+      peerStatus: () => ({ status: "connected" }), hasNavigationSubscription: () => true,
+      fetchSnapshot: async () => snapshotOf([]),
+      fetchPinnedSnapshot: async () => snapshotOf([stampedThread({ instanceId: PEER_ID, threadId: "root", title: "root" })]),
+      fetchArchivedThreads: async () => [],
+      onPeerInterestChanged: owners => interests.push(owners[0]?.threadSelection.kind ?? "none"),
+    });
+    try {
+      cache.readPinnedThreads(pins);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(interests.at(-1)).toBe("threads");
+      interests.length = 0;
+      peer.capabilities = ["thread_navigation", "event_subscriptions"];
+      for (let i = 0; i < 8; i++) cache.readPinnedThreads(pins);
+      expect(interests).toEqual(["all"]);
+      peer.capabilities.push("navigation_group_invalidations");
+      cache.readPinnedThreads(pins);
+      expect(interests).toEqual(["all", "threads"]);
+      peer.capabilities = ["thread_navigation", "navigation_group_invalidations"];
+      cache.readPinnedThreads(pins);
+      peer.capabilities.push("event_subscriptions");
+      cache.readPinnedThreads(pins);
+      expect(interests).toHaveLength(4);
+      gatewayGroups = false;
+      expect(cache.reconcileMountedSubscriptions()).toBe(true);
+      expect(cache.reconcileMountedSubscriptions()).toBe(false);
+      gatewayGroups = true;
+      expect(cache.reconcileMountedSubscriptions()).toBe(true);
+      expect(interests.slice(4)).toEqual(["all", "threads"]);
+    } finally { cache.dispose(); }
+  });
+
   it("publishes identical replacement rows on remount after a retained archive check is fenced", async () => {
     const scheduler = fc.schedulerFor([1, 2, 3]);
     const publications: string[] = [];

@@ -5624,6 +5624,7 @@ export class DesktopFederationRuntime {
         }
       },
       hasNavigationSubscription: (instanceId, peer) => this.hasNavigationSubscription(instanceId, peer),
+      routeSupportsGroupInvalidations: instanceId => this.routeSupportsGroupInvalidations(instanceId),
       onPeerInterestChanged: (interests) => {
         const byInstanceId = new Map(
           interests.map((interest) => [interest.instanceId, interest]),
@@ -5643,12 +5644,7 @@ export class DesktopFederationRuntime {
                 eventClasses: ["navigation" as const],
                 // An older gateway also filters relayed notifications by ID;
                 // it must see broad demand until its discovery rules upgrade.
-                threadSelection: (this.router?.getConnection(peer.target.instanceId)
-                  ?? (() => {
-                    const nextHop = this.nextHopPeerId(peer.target.instanceId);
-                    return nextHop ? this.router?.getConnection(nextHop) : undefined;
-                  })())
-                  ?.capabilities.includes("navigation_group_invalidations") ? interest.threadSelection : { kind: "all" as const },
+                threadSelection: this.routeSupportsGroupInvalidations(peer.target.instanceId) ? interest.threadSelection : { kind: "all" as const },
               };
             }),
         );
@@ -9265,7 +9261,7 @@ export class DesktopFederationRuntime {
     if (policyReadInvalidated) this.publishHealthChanged();
     // Re-send any desired and relayed subscriptions for peers whose relayed
     // route just came up or changed.
-    this.restoreSubscriptions(newlyRoutedPeers);
+    if (directoryChanged || newlyRoutedPeers.length) this.restoreSubscriptions(newlyRoutedPeers);
     // A dual hub's clients reach the root gateway's view this way. Same
     // guard as the connect path: unit harnesses install directories
     // without app state.
@@ -10140,7 +10136,7 @@ export class DesktopFederationRuntime {
     return { assignments: this.celestialIconAssignments() };
   }
 
-  private aggregateDesiredEventSubscriptions(): Map<
+  private aggregateDesiredEventSubscriptions(owners?: ReadonlySet<FederationInstanceId>): Map<
     FederationInstanceId,
     DesiredEventSubscription
   > {
@@ -10149,7 +10145,10 @@ export class DesktopFederationRuntime {
       DesiredEventSubscription
     >();
     for (const subscriptions of this.desiredEventSubscriptions.values()) {
-      for (const [sourceInstanceId, subscription] of subscriptions) {
+      // A single route change only needs the subscriptions for that route.
+      for (const sourceInstanceId of owners ?? subscriptions.keys()) {
+        const subscription = subscriptions.get(sourceInstanceId);
+        if (!subscription) continue;
         const current = aggregated.get(sourceInstanceId);
         aggregated.set(sourceInstanceId, mergeEventSubscription(current, subscription));
       }
@@ -10197,6 +10196,13 @@ export class DesktopFederationRuntime {
     if (this.router?.getConnection(owner) || this.remotePeerRoutes.has(owner)) return false;
     const gateway = this.configuredGatewayInstanceId();
     return !!gateway && !!this.router?.getConnection(gateway)?.peerDirectoryPaging;
+  }
+
+  private routeSupportsGroupInvalidations(instanceId: FederationInstanceId): boolean {
+    const direct = this.router?.getConnection(instanceId);
+    if (direct) return direct.capabilities.includes("navigation_group_invalidations");
+    const hop = this.nextHopPeerId(instanceId);
+    return Boolean(hop && this.router?.getConnection(hop)?.capabilities.includes("navigation_group_invalidations"));
   }
 
   private hasNavigationSubscription(
@@ -10264,20 +10270,32 @@ export class DesktopFederationRuntime {
     }
   }
 
+  private subscriptionsForReplay(owners?: ReadonlySet<FederationInstanceId>): Map<FederationInstanceId, DesiredEventSubscription> {
+    const previous = this.aggregateDesiredEventSubscriptions(owners);
+    if (!this.remoteThreadSummaryCache?.reconcileMountedSubscriptions()) return previous;
+    // setEventSubscriptions sends each changed aggregate synchronously.
+    // Replay only the unchanged ones that still need the new connection.
+    const next = this.aggregateDesiredEventSubscriptions(owners);
+    for (const [id, subscription] of next) {
+      if (!equalEventSubscriptions(previous.get(id), subscription)) next.delete(id);
+    }
+    return next;
+  }
+
   private restoreSubscriptions(ids: string[]) {
-    if (!ids.length) return;
+    if (!ids.length) {
+      this.remoteThreadSummaryCache?.reconcileMountedSubscriptions();
+      return;
+    }
     const changed = new Set(ids);
     for (const [key, pending] of this.pendingTerminalRecovery) {
       if (!changed.has(pending.peer)) continue;
       this.dropTerminalRecovery(key);
       if (this.remotePeerRoutes.get(pending.peer) === pending.via) this.restoreTerminal(pending.peer, pending.session);
     }
+    const replay = this.subscriptionsForReplay(changed);
     for (const peerId of changed) {
-      let subscription: DesiredEventSubscription | undefined;
-      for (const consumer of this.desiredEventSubscriptions.values()) {
-        const interest = consumer.get(peerId);
-        if (interest) subscription = mergeEventSubscription(subscription, interest);
-      }
+      const subscription = replay.get(peerId);
       if (subscription) this.sendDesiredEventSubscription(peerId, subscription);
     }
     for (const subscription of this.relayedEventSubscriptions.values()) {
@@ -10289,8 +10307,7 @@ export class DesktopFederationRuntime {
   }
 
   private syncDesiredEventSubscriptions(hop: string): void {
-    for (const [sourceInstanceId, subscription] of
-      this.aggregateDesiredEventSubscriptions()) {
+    for (const [sourceInstanceId, subscription] of this.subscriptionsForReplay()) {
       if ((this.router?.getConnection(sourceInstanceId) ? sourceInstanceId : this.nextHopPeerId(sourceInstanceId)) !== hop) continue;
       this.sendDesiredEventSubscription(sourceInstanceId, subscription);
     }

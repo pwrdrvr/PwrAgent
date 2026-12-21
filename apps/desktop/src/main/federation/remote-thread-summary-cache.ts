@@ -236,6 +236,7 @@ export class RemoteThreadSummaryCache {
     }
   >();
   private narrowingQueued = false;
+  private readonly publishedMountCapabilities = new Map<string, { events: boolean; groups: boolean }>();
   private readonly mountedRefreshWindows = new Map<string, {
     timer: ReturnType<typeof setTimeout>;
     dirty: boolean;
@@ -347,6 +348,7 @@ export class RemoteThreadSummaryCache {
       };
       /** True only while owner navigation invalidations can reach this cache. */
       hasNavigationSubscription?: (instanceId: string, connectedPeer?: RemoteThreadSummaryPeer) => boolean;
+      routeSupportsGroupInvalidations?: (instanceId: string) => boolean;
       /** Exact navigation collections currently retained by cache consumers. */
       onPeerInterestChanged?: (interests: Array<{
         instanceId: string;
@@ -579,6 +581,7 @@ export class RemoteThreadSummaryCache {
       }
     }
     this.peerInterests.clear();
+    this.publishedMountCapabilities.clear();
     this.pinnedByInstanceId.clear();
     this.watchedByInstanceId.clear();
     for (const id of this.mountedRefreshWindows.keys()) this.cancelMountedRefreshWindow(id);
@@ -1020,7 +1023,8 @@ export class RemoteThreadSummaryCache {
       this.expireOwner(owner);
       this.cancelMountedRefreshWindow(owner);
     }
-    if (demandChanged) this.notifyPeerInterestChanged();
+    if (demandChanged) this.notifyPeerInterestChanged(connectedByInstanceId);
+    else this.reconcileMountedSubscriptions(connectedByInstanceId);
     for (const owner of changedOwners) {
       const peer = connectedByInstanceId.get(owner);
       if (peer) this.refreshPeerSummariesInBackground(peer.target);
@@ -1198,6 +1202,7 @@ export class RemoteThreadSummaryCache {
     const connectedByInstanceId = new Map(
       this.navigationPeers().map((peer) => [peer.target.instanceId, peer]),
     );
+    if (!options.cacheOnly) this.reconcileMountedSubscriptions(connectedByInstanceId);
     const threads: NavigationThreadSummary[] = [];
     for (const [instanceId, keys] of keysByInstanceId) {
       const previous = this.mountedSelectionKey(instanceId);
@@ -2173,13 +2178,44 @@ export class RemoteThreadSummaryCache {
     });
   }
 
-  private notifyPeerInterestChanged(): void {
+  private mountCapabilities(peer?: RemoteThreadSummaryPeer) {
+    return {
+      events: Boolean(peer?.capabilities.includes("event_subscriptions")),
+      groups: Boolean(peer?.capabilities.includes("navigation_group_invalidations")
+        && (this.options.routeSupportsGroupInvalidations?.(peer.target.instanceId) ?? true)),
+    };
+  }
+
+  // A direct replacement or a different gateway can change sparse delivery
+  // without a status transition. Compare only capabilities that affect demand.
+  reconcileMountedSubscriptions(connected?: ReadonlyMap<string, RemoteThreadSummaryPeer>): boolean {
+    if (this.disposed || !this.publishedMountCapabilities.size) return false;
+    const peers = connected ?? new Map(this.navigationPeers().map(peer => [peer.target.instanceId, peer]));
+    const changed: string[] = [];
+    for (const [owner, previous] of this.publishedMountCapabilities) {
+      const next = this.mountCapabilities(peers.get(owner));
+      if (next.groups !== previous.groups || next.events !== previous.events) changed.push(owner);
+    }
+    if (!changed.length) return false;
+    // Repair any membership notices missed before the new selection took effect.
+    this.notifyPeerInterestChanged(peers);
+    for (const owner of changed) {
+      this.expireOwner(owner);
+      this.cancelMountedRefreshWindow(owner);
+      const peer = peers.get(owner);
+      if (peer) this.refreshPeerSummariesInBackground(peer.target);
+    }
+    return true;
+  }
+
+  private notifyPeerInterestChanged(connected?: ReadonlyMap<string, RemoteThreadSummaryPeer>): void {
     this.narrowingQueued = false;
     if (this.disposed || !this.options.onPeerInterestChanged) return;
-    const owners = new Set([...this.peerInterests.keys(), ...this.mountedOwners()]);
-    const groupInvalidationPeers = new Set(this.navigationPeers()
-      .filter((peer) => peer.capabilities.includes("navigation_group_invalidations"))
-      .map((peer) => peer.target.instanceId));
+    const mounted = this.mountedOwners();
+    const owners = new Set([...this.peerInterests.keys(), ...mounted]);
+    const peers = connected ?? new Map(this.navigationPeers().map(peer => [peer.target.instanceId, peer]));
+    this.publishedMountCapabilities.clear();
+    for (const owner of mounted) this.publishedMountCapabilities.set(owner, this.mountCapabilities(peers.get(owner)));
     this.options.onPeerInterestChanged(
       [...owners].sort().map((instanceId) => ({
         instanceId,
@@ -2190,7 +2226,7 @@ export class RemoteThreadSummaryCache {
         threadSelection: this.hasMountedDemand(instanceId)
           && (!this.hasRetainedPinnedMembership(instanceId)
             || this.cache.get(instanceId)?.missingPinnedRoots?.length
-            || !groupInvalidationPeers.has(instanceId)) ? { kind: "all" } : mergeSelections([
+            || !this.publishedMountCapabilities.get(instanceId)?.groups) ? { kind: "all" } : mergeSelections([
           ...[...(this.peerInterests.get(instanceId)?.values() ?? [])].map((interest) => interest.selection),
           ...(this.hasMountedDemand(instanceId) ? [threadSelection(
             [...this.pinnedThreadKeys(instanceId)].map((key) => parseThreadIdentityKey(key)!),
