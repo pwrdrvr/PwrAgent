@@ -6,7 +6,32 @@ const WINDOW_MS = 60_000;
 const MAX_SUMMARY_GROUPS = 256;
 const DEFAULT_TOP_TALKERS_LIMIT = 20;
 const MAX_TOP_TALKERS_LIMIT = 50;
+const MAX_RECORD_FIELDS = 40;
+// A correlated navigation response can fill a record before the transport
+// appends its peer ID. Keep hop, logical endpoints and accounting first.
+const CORE_FIELDS = [
+  "peerId", "sourceInstanceId", "targetInstanceId", "protocol", "lane", "frameType", "envelopeKind",
+  "messageKind", "method", "wireBytes", "byteCount", "uncompressedBytes", "dataByteCount", "compressed",
+  "requestId", "envelopeId",
+];
 type FrameFields = Record<string, string | number | boolean | undefined>;
+
+function boundedFrameFields(fields: FrameFields): FrameFields {
+  const result: FrameFields = Object.create(null);
+  let count = 0;
+  const retain = (key: string) => {
+    const value = fields[key];
+    if (value === undefined || Object.hasOwn(result, key)) return;
+    result[key] = typeof value === "string" ? value.slice(0, 256) : value;
+    count++;
+  };
+  for (const key of CORE_FIELDS) retain(key);
+  for (const key of Object.keys(fields)) {
+    if (count >= MAX_RECORD_FIELDS) break;
+    retain(key);
+  }
+  return result;
+}
 
 export type FederationTrafficTopTalker = {
   peerId: string;
@@ -112,8 +137,7 @@ export class FederationTrafficHistory {
 
   record(direction: "sent" | "received", fields: FrameFields, now = Date.now()): void {
     this.prune(now);
-    const bounded = Object.fromEntries(Object.entries(fields).slice(0, 40).map(([key, value]) =>
-      [key, typeof value === "string" ? value.slice(0, 256) : value]));
+    const bounded = boundedFrameFields(fields);
     const json = JSON.stringify({ at: now, direction, ...bounded });
     const bytes = Buffer.byteLength(json);
     if (bytes > this.maxBytes) { this.dropped += 1; return; }
