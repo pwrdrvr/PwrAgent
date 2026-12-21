@@ -697,7 +697,7 @@ it("replans after a base-only change using the shared owner observation without 
   const { policyKey } = await read();
   ports.readWorkflowRun = () => ({
     workflowId: "pr-late", threadId: thread.id, backend: "codex", updatedAt: NOW, resumedGates: [],
-    done: [{ stepId: "investigate", at: NOW, headOid: HEAD_A, baseOid: BASE_COMMIT, policyKey }],
+    done: [{ stepId: "investigate", turnId: "investigate-turn", at: NOW, headOid: HEAD_A, baseOid: BASE_COMMIT, policyKey }],
   });
   expect((await read()).disposition.nextStep?.step.id).toBe("review");
   ports.readLaunchBase = async () => ({ baseTipCommit: HEAD_B, baseAheadCommitCount: 1, baseBehindCommitCount: 1 });
