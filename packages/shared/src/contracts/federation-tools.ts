@@ -431,6 +431,8 @@ export type FederationTelemetryPeerCompression = {
 };
 
 export type FederationTelemetryPeerSummary = {
+  /** Process-local OTLP label. Raw peer identities stay on the local diagnostic surface. */
+  otlpPeer?: string;
   peerId: FederationInstanceId;
   label?: string;
   status: FederationConnectionState;

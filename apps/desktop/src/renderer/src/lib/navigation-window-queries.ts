@@ -95,7 +95,7 @@ export type NavigationWindowQueriesState = {
   resources: ReadonlyMap<string, NavigationWindowResource>;
   admissionError?: string;
 };
-type WindowPageRows = Pick<NavigationQueryPage, "ownerEpoch" | "queryKey" | "remoteOwner" | "entries" | "directories">;
+type WindowPageRows = Pick<NavigationQueryPage, "ownerEpoch" | "queryKey" | "remoteOwner" | "entries" | "directories" | "metadataDependencies">;
 type ActivityDirectoryIndex = { request: NavigationQueryRequest; keys: ReadonlySet<string> };
 
 function activityDirectoryIndex(state: NavigationPageState | undefined,
@@ -131,20 +131,31 @@ function rememberWindowPage(page: NavigationQueryPage, token: string) {
   const { ownerEpoch, queryKey, remoteOwner } = page;
   const entries = page.entries.map((row) => new WeakRef(row));
   const directories = page.directories?.map((row) => new WeakRef(row));
+  // Proof eviction must also retire the offer. Hold the proof strongly only
+  // for the duration of a read that actually echoes this token.
+  const proof = remoteOwner && page.metadataDependencies && typeof page.metadataDependencies === "object"
+    ? new WeakRef(page.metadataDependencies) : undefined;
   return { token, rows(): WindowPageRows | undefined {
+    const metadataDependencies = proof?.deref();
+    if (proof && !metadataDependencies) return undefined;
     const liveEntries = entries.map((ref) => ref.deref());
     const liveDirectories = directories?.map((ref) => ref.deref());
     if (!liveEntries.every((row) => row !== undefined) || (liveDirectories && !liveDirectories.every((row) => row !== undefined))) return undefined;
-    return { ownerEpoch, queryKey, remoteOwner, entries: liveEntries, directories: liveDirectories };
+    return { ownerEpoch, queryKey, remoteOwner, entries: liveEntries, directories: liveDirectories, metadataDependencies };
   } };
 }
 
 export function expandWindowNavigationPage(page: NavigationQueryPage, baseline?: WindowPageRows,
   token?: string): NavigationQueryPage | undefined {
   const { windowPagePatch: patch, ...result } = page;
-  if (!patch?.slots) return patch?.base ? undefined : result;
+  if (!patch?.slots) return patch?.base || patch?.metadataUnchanged !== undefined ? undefined : result;
   if (!baseline || token !== patch.base || page.ownerEpoch !== baseline.ownerEpoch || page.queryKey !== baseline.queryKey
     || page.remoteOwner?.instanceId !== baseline.remoteOwner?.instanceId || patch.slots.length > NAVIGATION_QUERY_MAX_PAGE_ROWS) return undefined;
+  if (patch.metadataUnchanged !== undefined) {
+    if (patch.metadataUnchanged !== true || !patch.base || !page.remoteOwner || page.metadataDependencies !== undefined
+      || !baseline.metadataDependencies) return undefined;
+    result.metadataDependencies = baseline.metadataDependencies;
+  }
   function expand<T>(previous: T[], replacements: T[], slots: number[]): T[] | undefined {
     let changed = 0;
     const rows: T[] = [];
@@ -1404,6 +1415,21 @@ export class NavigationWindowQueries {
     }
     const directoryScopedKey = request.query.kind === "directory" ? request.query.directoryKey
       : request.query.kind === "children" && !completeChildSet ? request.query.directoryKey : undefined;
+    // A compact owner notice may lack a directory scope. The owner's page
+    // proof includes off-page members and count dependencies, even when the
+    // viewer has loaded only the first few roots. A pending membership change
+    // withdraws that proof until its replacement has been accepted.
+    if (!directoryScope && request.query.kind === "directory" && request.federationTarget?.scope === "remote"
+      && request.federationTarget.instanceId === sourceOwner && !resource.membershipUncertain
+      && page?.coverage.state === "complete" && typeof params?.threadId === "string" && params.threadId
+      && !workingState && method !== "navigation/directoryGitStatus/updated"
+      && !navigationInvalidationMayChangeMembership(method)) {
+      const dependencies = this.ownerPageProofs.get(page)?.dependencies ?? this.metadataDependencies(page);
+      if (dependencies) {
+        const key = navigationIdentityKey({ backend: event.backend, threadId: params.threadId });
+        return this.hasThreadDependency(dependencies, key) && (seen ? "thread-dependency" : true);
+      }
+    }
     if (directoryScopedKey && directoryScope && !resource.membershipUncertain
       && (!request.backend || request.backend === "all")
       && !navigationInvalidationMayChangeMembership(method)

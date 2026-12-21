@@ -638,6 +638,9 @@ describe("federation transport", () => {
   it.each([[false, false, false], [true, false, false], [false, false, true], [true, false, true], [false, true, false], [true, true, false]])("reports correlated frames at both ends (Noise: %s, capture: %s, large: %s)", async (encrypted, capture, large) => {
     const instanceLabel = vi.fn((id: string) => id === "gateway_one" ? "Gateway" : "Client");
     const beforeHistory = snapshotFederationTrafficHistory().trim().split("\n").length;
+    // Correlated navigation responses have more diagnostic fields than a
+    // history row can retain. Both ends must still identify their peer.
+    const method = !capture && !large ? "backend.getNavigationQueryPage" : "thread.list";
     setFederationTrafficCapture(capture);
     const prefix = capture ? "federation captured frame" : "large federation frame";
     const gatewayNoise = generateNoiseStaticKeyPair();
@@ -712,7 +715,7 @@ describe("federation transport", () => {
         client.sendEnvelope({
           id: "request-transfer",
           kind: "request",
-          method: "thread.list",
+          method,
           params: {},
           protocolVersion: 1,
           sourceInstanceId: "client_one",
@@ -729,6 +732,10 @@ describe("federation transport", () => {
     const history = snapshotFederationTrafficHistory().trim().split("\n");
     const recent = history.slice(beforeHistory).map((line) => JSON.parse(line));
     expect(recent.filter((record) => record.requestId === "request-transfer")).toHaveLength(4);
+    expect(recent.filter((record) => record.envelopeKind === "response")).toEqual(expect.arrayContaining([
+      expect.objectContaining({ method, direction: "sent", peerId: "client_one" }),
+      expect.objectContaining({ method, direction: "received", peerId: "gateway_one" }),
+    ]));
     expect(recent.filter((record) => record.envelopeKind === "request").map((record) => record.direction).sort()).toEqual(["received", "sent"]);
     expect(history.join("\n")).not.toContain("privatePayload");
     expect(JSON.stringify(recent)).not.toContain("InstanceLabel");

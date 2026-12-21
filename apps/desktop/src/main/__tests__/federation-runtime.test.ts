@@ -66,6 +66,8 @@ import {
   FederationPeerUnavailableError,
 } from "../federation/federation-peer-unavailable-error";
 import { FederationRouter } from "../federation/federation-router";
+import { Pwf3OtlpExporter } from "../federation/pwf3-otlp-exporter";
+import { Pwf3ObservabilityHub } from "../federation/pwf3-observability";
 import type { FederationGatewayConnection } from "../federation/federation-transport";
 import { replacementPages } from "../federation/federation-replacement-pages";
 import { FEDERATION_EVENT_STREAM_METHOD } from "../federation/federation-event-stream";
@@ -318,6 +320,68 @@ function applyEventSubscription(params: {
 }
 
 describe("DesktopFederationRuntime", () => {
+  it("separates the inbound link, authenticated viewer and destination on request metrics and sampled traces", async () => {
+    const payloads: string[] = [];
+    const exporter = new Pwf3OtlpExporter({
+      endpoint: "http://127.0.0.1:4318",
+      fetchImpl: async (_, init) => {
+        payloads.push(init?.body ?? "");
+        return { ok: true, status: 200 };
+      },
+    });
+    const hub = new Pwf3ObservabilityHub({ otlpExporter: exporter });
+    const runtime = new DesktopFederationRuntime() as unknown as RuntimeHarness;
+    Object.assign(runtime, { pwf3Observability: hub });
+    const router = runtime.router = new FederationRouter({ localInstanceId: "local", trustedRelayPeerId: "private-hop" });
+    for (const peerId of ["private-hop", "private-owner"]) router.registerConnection(createConnection({ peerId }));
+    router.registerHandler("operatorRequests.list", () => {
+      exporter.recordOperation("owner.navigation", 1, "ok");
+      return { batch: "split" };
+    });
+    router.registerHandler("backend.getNavigationQueryPage", () => ({
+      ownerPagePatch: { token: "private-token", base: "private-base", metadataUnchanged: true },
+    }));
+    const request = { kind: "request", protocolVersion: 1, id: "private-id", createdAt: Date.now(),
+      method: "operatorRequests.list", sourceInstanceId: "private-origin", hopCount: 1,
+      params: { batchThreads: [{ threadId: "private-thread" }] } } as const;
+    const sample = vi.spyOn(Math, "random").mockReturnValue(0);
+    try {
+      await runtime.receiveEnvelope(request, "private-hop");
+      await runtime.receiveEnvelope({ ...request, targetInstanceId: "private-owner" }, "private-hop");
+      await runtime.receiveEnvelope({ ...request, method: "private-method" }, "private-hop");
+      // An unauthenticated claimed origin is dropped before reaching the router.
+      await runtime.receiveEnvelope({ ...request, hopCount: 0 }, "private-hop");
+      for (const [kind, trigger] of [["directory", "thread/name/updated"], ["private-kind", "private-trigger"]]) {
+        await runtime.receiveEnvelope({ ...request, method: "backend.getNavigationQueryPage",
+          params: { query: { kind, directoryKey: "private-directory" }, diagnostic: { trigger } } }, "private-hop");
+      }
+      expect(await exporter.flush()).toBe(true);
+    } finally {
+      sample.mockRestore();
+    }
+    expect(payloads.join("")).not.toContain("private-");
+    const [metrics, traces] = payloads.map(body => JSON.parse(body));
+    const points = metrics.resourceMetrics[0].scopeMetrics[0].metrics
+      .find((metric: { name: string }) => metric.name === "pwragent.federation.requests")?.sum.dataPoints;
+    const fields = (item: { attributes: { key: string; value: { stringValue: string } }[] }) =>
+      Object.fromEntries(item.attributes.map(({ key, value }) => [key, value.stringValue]));
+    expect(points).toHaveLength(4);
+    expect(points.map((point: { asInt: string }) => point.asInt)).toEqual(["1", "1", "1", "2"]);
+    expect(JSON.stringify(metrics)).not.toMatch(/navigation\.(query|trigger|reply|metadata)/);
+    const [local, relay, rejected] = points.map(fields);
+    expect(local).toMatchObject({ peer: expect.stringMatching(/^peer-/), origin: expect.stringMatching(/^peer-/),
+      owner: "local", method: "operatorRequests.list", route: "handled", mode: "split" });
+    expect(relay).toMatchObject({ peer: local.peer, origin: local.origin, route: "relayed", mode: "batch" });
+    expect(new Set([relay.peer, relay.origin, relay.owner]).size).toBe(3);
+    expect(rejected).toMatchObject({ origin: "unknown", owner: "unknown", route: "rejected", method: "other" });
+    const spans = traces.resourceSpans[0].scopeSpans[0].spans;
+    expect(fields(spans[0])).toMatchObject(local);
+    expect(spans[1]).toMatchObject({ name: "owner.navigation", parentSpanId: spans[0].spanId });
+    expect(fields(spans.at(-2))).toMatchObject({ "navigation.query": "directory", "navigation.trigger": "thread/name/updated",
+      "navigation.reply": "delta", "navigation.metadata": "reused" });
+    expect(fields(spans.at(-1))).toMatchObject({ "navigation.query": "other", "navigation.trigger": "other" });
+  });
+
   it("admits streaming work only while a subscriber selects the emitting thread", () => {
     const owner = new DesktopFederationRuntime() as unknown as RuntimeHarness;
     owner.localInstanceId = "owner";
@@ -2979,8 +3043,14 @@ describe("DesktopFederationRuntime", () => {
     harness.router = new FederationRouter({ localInstanceId: "viewer" });
     const send = vi.fn();
     const target = { scope: "remote" as const, instanceId: "owner" };
+    const listPeers = vi.fn(() => []);
+    harness.store = () => ({ listPeers, getPeer: () => undefined });
     harness.router.registerConnection(createConnection({ peerId: "owner", capabilities: ["thread_detail", "operator_requests"], sendEnvelope: send }));
     await expect(runtime.requestOperatorQuestionOperation(target, "listPending", {})).resolves.toEqual([]);
+    await expect(runtime.requestOperatorQuestionOperation(target, "listPending", {
+      backend: "codex", threadId: "first", batchThreads: [{ backend: "codex", threadId: "second" }],
+    })).resolves.toEqual({ batch: "complete", value: [] });
+    expect(listPeers).not.toHaveBeenCalled();
     expect(send).not.toHaveBeenCalled();
     harness.router.registerConnection(createConnection({ peerId: "owner", capabilities: ["thread_detail", "turn_control", "operator_questions"], sendEnvelope: send }));
     await expect(runtime.requestOperatorQuestionOperation(target, "list", {})).resolves.toMatchObject({
@@ -3006,14 +3076,16 @@ describe("DesktopFederationRuntime", () => {
     });
     for (const response of [await runtime.requestThreadTodoOperation(target, "listTodos", {}),
       await runtime.requestOperatorQuestionOperation(target, "list", {})]) {
+      if ("batch" in response) throw new Error("Ordinary queue reads must preserve the original response shape");
       expect(response.unavailableInstances).toMatchObject([{ instanceId: "owner", label: expect.stringContaining("Studio Mac"), reason: "disconnected" }]);
       expect(response.errors).toBeUndefined();
     }
     harness.router.registerConnection(createConnection({ peerId: "owner", capabilities: ["thread_detail"], sendEnvelope: send }));
     expect((await runtime.requestThreadTodoOperation(target, "listTodos", {})).unavailableInstances)
       .toMatchObject([{ instanceId: "owner", reason: "unsupported" }]);
-    expect((await runtime.requestOperatorQuestionOperation(target, "list", {})).unavailableInstances)
-      .toMatchObject([{ instanceId: "owner", reason: "unsupported" }]);
+    await expect(runtime.requestOperatorQuestionOperation(target, "list", {})).resolves.toMatchObject({
+      unavailableInstances: [{ instanceId: "owner", reason: "unsupported" }],
+    });
     await expect(runtime.requestThreadTodoOperation(target, "resolveTodo", { id: "card", status: "done" }))
       .rejects.toThrow("does not support To-dos");
     expect(send).not.toHaveBeenCalled();

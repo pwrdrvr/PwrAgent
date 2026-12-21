@@ -30,6 +30,74 @@ function fixture() {
 }
 
 describe("federated operator queue", () => {
+  it.each([16, 32, 64])("avoids refreshing %i unrelated mounted owners on a scoped change", async count => {
+    const remote = vi.fn(async (_peer, op) => op === "list" ? { ...local, serverRequests: [] } : []);
+    const mountedThreads = vi.fn(async () => Array.from({ length: count + 1 }, (_, i) => ({
+      target: i ? { ...target, instanceId: String(i) } : target, backend: "codex" as const, threadId: "thread",
+    })));
+    const service = new FederatedOperatorRequestService({ localList: () => structuredClone(local), localMarkSeen: vi.fn(),
+      remote: remote as ConstructorParameters<typeof FederatedOperatorRequestService>[0]["remote"], mountedThreads });
+    await service.list({ refreshOwners: [] });
+    expect(remote).not.toHaveBeenCalled();
+    expect(mountedThreads).not.toHaveBeenCalled();
+    const results = await Promise.all(Array.from({ length: 4 }, () => service.list({ refreshOwners: ["owner"] })));
+    expect(remote).toHaveBeenCalledTimes(2);
+    expect(results[0]?.questions.map(q => q.federationTarget?.instanceId)).toEqual([undefined, "owner"]);
+    const window = await service.list({ refreshOwners: [] }, target);
+    expect(window.questions).toEqual([{ ...local.questions[0], federationTarget: target }]);
+    expect(remote).toHaveBeenLastCalledWith(target, "listPending", {});
+  });
+
+  it("unions 256,000 batched seen keys without a function argument per key", async () => {
+    const keys = Array.from({ length: 256_000 }, (_, i) => "todo:" + i);
+    const service = new FederatedOperatorRequestService({
+      localList: () => ({ questions: [], serverRequests: [], seenKeys: ["local"] }),
+      localMarkSeen: vi.fn(),
+      mountedThreads: async () => Array.from({ length: 128 }, (_, i) => ({ target, backend: "codex", threadId: String(i) })),
+      remote: vi.fn(async (_target, op) => ({ batch: "complete", value: op === "list" ? {
+        questions: [], serverRequests: [], seenKeys: keys,
+      } : [] })) as ConstructorParameters<typeof FederatedOperatorRequestService>[0]["remote"],
+    });
+    const { seenKeys } = await service.list();
+    expect(seenKeys).toHaveLength(keys.length + 1);
+    expect(seenKeys[0]).toBe("local");
+    expect(keys.every((key, i) => seenKeys[i + 1] === projectOperatorItemKey(key, target))).toBe(true);
+  });
+
+  it("shares simultaneous window refreshes only before capture and within the same target", async () => {
+    const { service, localList, remote } = fixture();
+    const other = { ...target, instanceId: "other" };
+    const results = await Promise.all([
+      ...Array.from({ length: 4 }, () => service.list()),
+      service.list({}, target), service.list({}, target), service.list({}, other),
+      service.list({ backend: "claude" }),
+    ]);
+    expect(results.map(row => row.questions.map(q => q.federationTarget?.instanceId))).toEqual([
+      ...Array.from({ length: 4 }, () => [undefined, "owner"]),
+      ["owner"], ["owner"], ["other"], [],
+    ]);
+    expect(localList).toHaveBeenCalledTimes(2);
+    expect(remote).toHaveBeenCalledTimes(6);
+  });
+
+  it("starts a fresh read after capture even while a previous response is in flight", async () => {
+    const { service, remote } = fixture();
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    remote.mockImplementationOnce(async () => {
+      started.resolve();
+      await release.promise;
+      return { questions: [], serverRequests: [], seenKeys: [] };
+    });
+    const first = service.list({}, target);
+    await started.promise;
+    const second = service.list({}, target);
+    release.resolve();
+    expect((await first).questions).toEqual([]);
+    expect((await second).questions).toEqual([{ ...local.questions[0], federationTarget: target }]);
+    expect(remote).toHaveBeenCalledTimes(4);
+  });
+
   it("aggregates exact mounted threads once and keeps colliding item identities and seen state separate", async () => {
     const { service, remote } = fixture();
     const response = await service.list();

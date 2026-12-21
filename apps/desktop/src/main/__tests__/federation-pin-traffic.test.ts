@@ -1,14 +1,75 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { FederationProtocolEnvelope } from "@pwragent/shared/contracts/federation";
-import type { NavigationThreadSummary, NavigationSnapshot } from "@pwragent/shared/contracts/navigation";
+import type { FederationNavigationPageResult, NavigationThreadSummary, NavigationSnapshot } from "@pwragent/shared/contracts/navigation";
 import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
 import { DesktopFederationRuntime } from "../federation/federation-runtime";
 import { FederationRouter } from "../federation/federation-router";
 import { RemoteThreadSummaryCache } from "../federation/remote-thread-summary-cache";
 import { readFederationPinnedSnapshot } from "../federation/federation-collection-client";
 import { NavigationQueryStore } from "../app-server/navigation-query-store";
-import type { FederationBackendOperations } from "../federation/federation-backend-bridge";
+import { FEDERATION_BACKEND_METHOD_CAPABILITIES, type FederationBackendOperations } from "../federation/federation-backend-bridge";
+import { registerNavigationBackendHandlers } from "../federation/federation-navigation-handlers";
+
+it("negotiates pin deltas through the runtime cache and serves the full mounted group after a child edit", async () => {
+  const runtime = new DesktopFederationRuntime();
+  const viewer = runtime as unknown as {
+    localInstanceId: string;
+    router: FederationRouter;
+    visiblePeers: () => unknown[];
+    receiveEnvelope: (frame: FederationProtocolEnvelope, peer: string) => Promise<void>;
+  };
+  const capabilities = ["thread_navigation", "navigation_page_deltas_v1"] as const;
+  viewer.localInstanceId = "viewer";
+  viewer.router = new FederationRouter({ localInstanceId: "viewer" });
+  viewer.visiblePeers = () => [{ id: "owner", label: "Owner", status: "connected", capabilities, navigationQueryProtocol: 2 }];
+  const owner = new FederationRouter({ localInstanceId: "owner", methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES });
+  const results: FederationNavigationPageResult[] = [];
+  viewer.router.registerConnection({ peerId: "owner", capabilities: [...capabilities], sendEnvelope: frame => {
+    void owner.routeEnvelope({ sourcePeerId: "viewer", envelope: JSON.parse(JSON.stringify(frame)) });
+  } });
+  owner.registerConnection({ peerId: "viewer", capabilities: [...capabilities], sendEnvelope: frame => {
+    const wire = JSON.parse(JSON.stringify(frame));
+    if (wire.kind === "response") results.push(wire.result);
+    void viewer.receiveEnvelope(wire, "owner");
+  } });
+  const store = new NavigationQueryStore();
+  const threads = ["root", "child", "sibling"].map(id => ({
+    id, title: id, source: "codex" as const, titleSource: "explicit" as const, linkedDirectories: [], inbox: { inInbox: false },
+    ...(id !== "root" && { parentThreadId: "root", parentThreadBackend: "codex" as const }),
+  }));
+  registerNavigationBackendHandlers({ router: owner, backend: {
+    getNavigationQueryPage: request => store.readPage({ request, scopeKey: "viewer", loadIndex: async () => ({
+      backend: "all", fetchedAt: 1, unchanged: false, threads, inboxThreadKeys: [], directories: [],
+      launchpadDefaults: { backend: "codex", executionMode: "default" },
+    }) }),
+  } });
+  let published = Promise.withResolvers<void>();
+  const registry = vi.spyOn(await import("../app-server/backend-registry"), "getDesktopBackendRegistry")
+    .mockReturnValue({ publishLocalEvent: async () => published.resolve() } as never);
+  const cache = runtime.remoteThreadSummaries();
+  const pins = [{ ref: buildFederatedThreadRef({ backend: "codex", instanceId: "owner", threadId: "root" }),
+    addedAt: 1, instanceLabel: "Owner" }];
+  try {
+    cache.readPinnedThreads(pins);
+    await published.promise;
+    expect(results[0]?.entries).toHaveLength(3);
+    published = Promise.withResolvers<void>();
+    threads[1] = { ...threads[1]!, title: "renamed" };
+    cache.invalidate("owner", { backend: "codex", notification: {
+      method: "navigation/invalidated", params: { sourceMethod: "thread/name/updated", threadId: "child" },
+    } });
+    await published.promise;
+    expect(results.map(page => page.entries.length)).toEqual([3, 1]);
+    expect(results[1]!.entries[0]!.row.id).toBe("child");
+    // Only the root is directly pinned. Same-owner children live in the summary cache.
+    expect(Object.fromEntries(cache.cachedRemoteThreads().map(row => [row.id, row.title])))
+      .toEqual({ root: "root", child: "renamed", sibling: "sibling" });
+  } finally {
+    cache.dispose();
+    registry.mockRestore();
+  }
+});
 
 // Four viewers on one owner, matching the reported fan-out. Measures actual
 // protocol-2 page JSON, excluding transport envelopes, encryption and relays.

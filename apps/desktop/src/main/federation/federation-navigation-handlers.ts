@@ -66,7 +66,7 @@ export function registerNavigationBackendHandlers(params: {
   if (params.backend.getNavigationQueryPage) {
     const deltas = new FederationNavigationPageDeltas();
     params.router.registerHandler(FEDERATION_BACKEND_METHODS.getNavigationQueryPage, async (envelope, sourcePeerId) => {
-      const { ownerPageBase, ...request } = envelope.params as FederationNavigationPageRequest;
+      const { ownerPageBase, reuseOwnerMetadata, ...request } = envelope.params as FederationNavigationPageRequest;
       if (request.inventory === "viewer" && !params.localContext?.(envelope)) {
         throw new Error("Viewer navigation inventory is available only on its local machine.");
       }
@@ -96,12 +96,16 @@ export function registerNavigationBackendHandlers(params: {
       };
       if (connection && !params.localContext && request.consumer === "main-sidebar" && typeof ownerPageBase === "string"
         && ownerPageBase.length <= 128 && connection.capabilities.includes("navigation_page_deltas_v1")) {
-        // A viewer without a token may still hold a complete page that filled the byte budget.
+        // Pins offer both proofs. A matching complete revision skips fingerprinting;
+        // otherwise the token can still save the unchanged siblings.
+        const pins = request.readReason === "pins" && request.query.kind === "group-members";
         const page = await read({ ...request,
-          completeBaselineRevision: ownerPageBase === "" ? request.completeBaselineRevision : undefined,
+          completeBaselineRevision: pins || ownerPageBase === "" ? request.completeBaselineRevision : undefined,
           retainedRange: undefined, windowPageBase: undefined });
-        if (page.unchanged) return page;
-        return deltas.encode(envelope.sourceInstanceId, connection, { ...request, ownerPageBase }, page);
+        // The pin cache retains only complete groups. A group growing past
+        // one page may still reuse the complete base it just outgrew.
+        if (page.unchanged || (pins && !page.complete && ownerPageBase === "")) return page;
+        return deltas.encode(envelope.sourceInstanceId, connection, { ...request, ownerPageBase, reuseOwnerMetadata }, page);
       }
       return read(request);
     });

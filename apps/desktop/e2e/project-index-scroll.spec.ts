@@ -121,7 +121,12 @@ test("Project Index tracks live directory geometry during navigation and scroll"
       // An owner pin moves a late project above the currently open section and adds a divider.
       await projects.getByRole("button", { name: projectName(4), exact: true }).click({ button: "right" });
       await page.getByRole("menuitem", { name: "Pin Directory", exact: true }).click();
-      await expect(projects.locator(".directory-row").first()).toContainText(projectName(4));
+      // Closing the menu can leave the pointer holding a different row in place.
+      // Measure settled geometry here. sidebar-hover-user-actions covers pinning under hover.
+      await page.mouse.move(1000, 400);
+      const firstProject = projects.locator(".directory-row").first();
+      await expect(firstProject).toContainText(projectName(4));
+      await expect(firstProject).toHaveAttribute("data-directory-pinned", "true");
       await expectIndexMatchesViewport(page);
 
       // Reactions use the owner navigation update path while scroll crosses sections.

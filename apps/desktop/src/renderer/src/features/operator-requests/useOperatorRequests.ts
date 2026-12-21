@@ -9,10 +9,10 @@ import {
 } from "react";
 import type { DismissOperatorQuestionRequest } from "@pwragent/shared/contracts/operator-requests";
 import type { TodoUnavailableInstance } from "@pwragent/shared/contracts/thread-todos";
-import { operatorQuestionItemKey } from "@pwragent/shared/contracts/operator-requests";
+import { operatorQuestionItemKey, parseRemoteOperatorItemKey } from "@pwragent/shared/contracts/operator-requests";
 import { useThreadItemGroups } from "../../lib/thread-item-groups";
 import type { DesktopApi } from "../../lib/desktop-api";
-import { buildOperatorWaits, type OperatorWait } from "./operator-waits";
+import { buildOperatorWaits, compareOperatorWaits, type OperatorWait } from "./operator-waits";
 
 export type OperatorRequestsController = {
   ready: boolean;
@@ -70,7 +70,9 @@ export function useOperatorRequests(
   const [waits, setWaits] = useState<OperatorWait[]>(EMPTY_WAITS);
   const [seenKeys, setSeenKeys] = useState<ReadonlySet<string>>(EMPTY_SET);
   const loadingRef = useRef<Promise<void> | undefined>(undefined);
-  const reloadQueuedRef = useRef(false);
+  // A full refresh supersedes any pending owner-specific invalidations.
+  const queued = useRef<Set<string> | "all" | undefined>(undefined);
+  const baseline = useRef(false);
   const pendingSeenRef = useRef(new Set<string>());
   // Viewing an item is a local fact even if saving it on the owner fails.
   // Keep it separate from confirmed storage so panel effects and refetches
@@ -80,41 +82,61 @@ export function useOperatorRequests(
   const storedSeenRef = useRef<ReadonlySet<string>>(EMPTY_SET);
   const flushScheduledRef = useRef(false);
 
-  const reload = useCallback((): Promise<void> => {
+  const reload = useCallback((owners?: Set<string>): Promise<void> => {
     const list = api?.listOperatorRequests;
     if (!list) return Promise.resolve();
+    if (!owners) queued.current = "all";
+    else if (queued.current !== "all") {
+      const pending = queued.current ?? new Set<string>();
+      for (const owner of owners) pending.add(owner);
+      queued.current = pending;
+    }
     // A read in flight may predate the change, so it loops once more, and
     // the caller waits for that pass.
-    if (loadingRef.current) {
-      reloadQueuedRef.current = true;
-      return loadingRef.current;
-    }
+    if (loadingRef.current) return loadingRef.current;
     const run = (async (): Promise<void> => {
       do {
-        reloadQueuedRef.current = false;
+        const pending = queued.current;
+        queued.current = undefined;
         try {
-          const response = await list();
+          const response = baseline.current && pending instanceof Set
+            ? await list({ refreshOwners: [...pending].sort() }) : await list();
+          baseline.current = !response.errors?.length;
+          const changed = response.refreshedOwners && new Set(response.refreshedOwners);
+          const retain = (id?: string) => changed && id && !changed.has(id);
           const next = buildOperatorWaits(response);
           setReady(true);
           setError(response.errors?.join("\n"));
-          setUnavailableInstances(response.unavailableInstances ?? EMPTY_UNAVAILABLE);
+          setUnavailableInstances(current => changed
+            ? current.filter(peer => retain(peer.instanceId)).concat(response.unavailableInstances ?? [])
+            : response.unavailableInstances ?? EMPTY_UNAVAILABLE);
           // A reload that changed no wait keeps the same array, so the
           // sidebar's rows, which read it through context, do not re-render.
-          setWaits((current) => sameWaits(current, next)
-            ? current
-            : next.length > 0 ? next : EMPTY_WAITS);
-          storedSeenRef.current = new Set(response.seenKeys);
+          setWaits(current => {
+            const merged = changed
+              ? current.filter(wait => retain(wait.federationTarget?.instanceId)).concat(next).sort(compareOperatorWaits)
+              : next;
+            return sameWaits(current, merged) ? current : merged.length ? merged : EMPTY_WAITS;
+          });
+          const stored = new Set(response.seenKeys);
+          if (changed) {
+            for (const key of storedSeenRef.current) {
+              if (retain(parseRemoteOperatorItemKey(key)?.target.instanceId)) stored.add(key);
+            }
+          }
+          storedSeenRef.current = stored;
           // Preserve this window's observations across owner snapshots, including
           // failed saves, without treating them as confirmed owner state.
-          const seen = new Set([...response.seenKeys, ...viewedSeenRef.current]);
+          const seen = new Set([...stored, ...viewedSeenRef.current]);
           setSeenKeys((current) =>
             current.size === seen.size && [...seen].every((key) => current.has(key))
               ? current
               : seen);
         } catch (error) {
+          baseline.current = false;
           setError(error instanceof Error ? error.message : String(error));
         }
-      } while (reloadQueuedRef.current);
+      } while (queued.current);
     })().finally(() => {
       loadingRef.current = undefined;
     });
@@ -128,11 +150,28 @@ export function useOperatorRequests(
     queueMicrotask(() => {
       if (!cancelled) void reload();
     });
-    const unsubscribe = api?.onOperatorRequestsChanged?.(() => {
-      void reload();
+    // A question can arrive via both the owner queue and the selected
+    // thread feed. Collect both in one fixed window without delaying replies.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const dirty = new Set<string>();
+    const unsubscribe = api?.onOperatorRequestsChanged?.(event => {
+      if (event.mountsChanged || !event.federationTarget) {
+        if (timer) clearTimeout(timer);
+        timer = undefined;
+        void reload(event.mountsChanged ? undefined : new Set(dirty));
+        dirty.clear();
+        return;
+      }
+      dirty.add(event.federationTarget.instanceId);
+      timer ??= setTimeout(() => {
+        timer = undefined;
+        void reload(new Set(dirty));
+        dirty.clear();
+      }, 25);
     });
     return () => {
       cancelled = true;
+      if (timer) clearTimeout(timer);
       unsubscribe?.();
     };
   }, [api, reload]);
@@ -191,7 +230,7 @@ export function useOperatorRequests(
       waits,
       waitsByThreadKey,
       seenKeys,
-      refresh: reload,
+      refresh: () => reload(),
       markSeen,
       dismissQuestion,
       dismissedQuestionKeys,

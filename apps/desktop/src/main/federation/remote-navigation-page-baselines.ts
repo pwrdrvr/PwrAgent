@@ -29,7 +29,7 @@ export class RemoteNavigationPageBaselines {
   }
 
   async read(request: NavigationQueryRequest, load: Load, negotiated = false): Promise<NavigationQueryPage> {
-    const { ownerPageBase: _peer, windowPageBase: _window, windowProjectProofView: _projectProof, retainedRange, completeBaselineRevision: _revision,
+    const { ownerPageBase: _peer, reuseOwnerMetadata: _reuse, windowPageBase: _window, windowProjectProofView: _projectProof, retainedRange, completeBaselineRevision: _revision,
       ...ownerRequest } = request as FederationNavigationPageRequest;
     const target = request.federationTarget;
     const peer = target?.scope === "remote" ? target.instanceId : "";
@@ -47,6 +47,7 @@ export class RemoteNavigationPageBaselines {
     const sequence = ++pending.issued;
     try {
       let wire = await load({ ...ownerRequest, completeBaselineRevision: revisionBase?.countsRevision,
+        ...(negotiated && prior?.token && prior.page.metadataDependencies ? { reuseOwnerMetadata: true } : {}),
         ...(negotiated ? { ownerPageBase: prior?.token ?? "" } : {}) });
       const admission = sidebarAdmission(wire);
       let page: NavigationQueryPage | undefined;

@@ -134,6 +134,8 @@ export function registerThreadTodoIpcHandlers(events: OwnerQueueEvents): void {
     onUnavailable,
   });
   const unsubscribeRemoteTodos = runtime.onRemoteBackendEvent((event) => {
+    // A transcript switch alone requires neither a new feed snapshot nor a list per pin.
+    if (event.notification.method === "federation/eventStream/changed" && event.notification.params.fullNavigationContinuous) return;
     hub.handleRemoteEvent(event);
     if (event.notification.method === "thread/todos/changed" || event.notification.method === "thread/todoDetails/changed") {
       broadcastThreadTodosChanged({ ...(event.notification.params as ThreadTodosChangedEvent), federationTarget: event.federationTarget?.scope === "remote"

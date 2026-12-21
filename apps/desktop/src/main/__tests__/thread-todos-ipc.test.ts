@@ -84,6 +84,24 @@ beforeEach(() => {
 });
 
 describe("owner-routed To-do IPC", () => {
+  it.each([16, 32, 64])("avoids reloading %i pins and the full To-do window during a continuous transcript switch", async pins => {
+    fixture.listRemoteThreadPins.mockResolvedValueOnce(Array.from({ length: pins }, (_, index) => ({
+      ref: { target: fixture.target, backend: "codex", threadId: `pin-${index}` },
+    })));
+    const snapshot = fixture.handlers.get(THREAD_TODOS_SNAPSHOT_CHANNEL)!;
+    await snapshot({ sender: fixture.windows[0] });
+    await snapshot({ sender: fixture.windows[1] });
+    expect(fixture.remote).toHaveBeenCalledTimes(pins + 1);
+    fixture.remote.mockClear();
+    fixture.remoteListener!({ backend: "codex", federationTarget: fixture.target, notification: {
+      method: "federation/eventStream/changed", params: { instanceId: "owner", epoch: "next",
+        navigationContinuous: true, fullNavigationContinuous: true },
+    } });
+    await Promise.resolve();
+    expect(fixture.remote).not.toHaveBeenCalled();
+    for (const window of fixture.windows) expect(window.send).not.toHaveBeenCalled();
+  });
+
   it.each([1, 16, 64, 256])("starts no mounted reads on disconnect after IPC disposal (%i pins)", async (pins) => {
     fixture.listRemoteThreadPins.mockResolvedValueOnce(Array.from({ length: pins }, (_, index) => ({
       ref: { target: fixture.target, backend: "codex", threadId: `pinned-${index}` },

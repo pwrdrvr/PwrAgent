@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { ResourceAuthority, ResourceDomain } from "@pwragent/shared/contracts/resource-checkouts";
 import { canonicalKey, object, text } from "./checkout-input";
 import { MAX_EXTERNAL_DOMAINS } from "./checkout-configuration";
@@ -9,11 +10,19 @@ export type CheckoutRpc = <T>(owner: string, request: unknown) => Promise<T>;
 const PAGE_SIZE = 4;
 const EMPTY_CATALOG_TTL_MS = 60_000;
 
-export function catalogPage<T>(generation: string, bindings: readonly T[], offset: unknown, project: (binding: T) => CheckoutView) {
+export function catalogPage<T>(generation: string, bindings: readonly T[], offset: unknown, project: (binding: T) => CheckoutView,
+  ifRevision?: string) {
   if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0
     || offset > MAX_EXTERNAL_DOMAINS || offset % PAGE_SIZE !== 0) throw new Error("Invalid checkout catalog offset.");
   const views = bindings.slice(offset, offset + PAGE_SIZE).map(project);
-  return { version: 1, generation, views, more: offset + views.length < bindings.length };
+  const page = { version: 1, generation, views, more: offset + views.length < bindings.length };
+  if (ifRevision === undefined) return page;
+  // Epoch and generation alone miss leases, queue position, labels and changed
+  // permissions. Compare the actual projection after checking this caller.
+  const revision = createHash("sha256").update(JSON.stringify(page)).digest("base64url");
+  return revision === ifRevision
+    ? { version: 1, generation, more: page.more, revision, unchanged: true, views: undefined }
+    : { ...page, revision };
 }
 
 function stale(view: CheckoutView, agent = false): CheckoutView {
@@ -39,10 +48,15 @@ function destination(id: string, { authority, resource }: CheckoutView): Destina
   return { owner: id, epoch: authority.epoch, reachable: authority.status === "reachable", counted: resource.sharing.mode === "counted" };
 }
 
+type PageValidator = { generation: string; revision: string };
+
 export type CheckoutRoute = { owner: string; view: CheckoutView };
 
 /** The directory supplies permission and reachability. Only the addressed owner supplies resource rows. */
 export class CheckoutPeerCatalog {
+  // Revisions belong to exactly the validated array installed by refresh().
+  // A failed poll, disconnect or filtered view replaces that array.
+  private readonly revisions = new WeakMap<CheckoutView[], Map<number, PageValidator>>();
   private readonly owners = new Map<string, Owner>();
   private observation = 0;
   private index?: { destinations: Map<string, Destination>; operator: Map<string, CheckoutRoute> };
@@ -99,17 +113,38 @@ export class CheckoutPeerCatalog {
 
   private async readOwner(id: string, owner: Owner, subject?: unknown, publicationKey?: string): Promise<CheckoutView[]> {
     const views: CheckoutView[] = [];
+    const conditional = subject === undefined && publicationKey === undefined;
+    const base = owner.views;
+    const revisions = new Map<number, PageValidator>();
+    if (conditional) this.revisions.set(views, revisions);
     const keys = new Set<string>();
     let generation: string | undefined;
     for (let offset = 0; offset < MAX_EXTERNAL_DOMAINS; offset += PAGE_SIZE) {
+      const prior = conditional ? this.revisions.get(base)?.get(offset) : undefined;
       const page = object(await this.request(id, {
         operation: "catalog", offset, subject, ...(publicationKey ? { publicationKey, claimOnly: true } : {}),
+        ...(conditional ? { ifRevision: prior?.revision ?? "" } : {}),
       }));
       const received = text(page.generation, "catalog generation");
       if (generation !== undefined && generation !== received) throw new Error("The checkout owner restarted during discovery.");
       generation = received;
-      if (page.version !== 1 || !Array.isArray(page.views) || page.views.length > PAGE_SIZE
-        || typeof page.more !== "boolean" || (page.more && page.views.length !== PAGE_SIZE)) break;
+      if (page.version !== 1 || typeof page.more !== "boolean" || this.owners.get(id) !== owner) break;
+      if (page.unchanged === true) {
+        if (!prior || received !== prior.generation || page.revision !== prior.revision
+          || page.views !== undefined || page.more !== (base.length > offset + PAGE_SIZE)) break;
+        revisions.set(offset, prior);
+        for (const view of base.slice(offset, offset + PAGE_SIZE)) {
+          if (keys.has(view.resource.resourceId)) throw new Error("Duplicate checkout catalog key.");
+          keys.add(view.resource.resourceId);
+          views.push(view);
+        }
+        if (!page.more) return views;
+        continue;
+      }
+      if (!Array.isArray(page.views) || page.views.length > PAGE_SIZE || (page.more && page.views.length !== PAGE_SIZE)) break;
+      if (typeof page.revision === "string" && /^[A-Za-z0-9_-]{43}$/.test(page.revision)) {
+        revisions.set(offset, { generation: received, revision: page.revision });
+      }
       if (!page.views.length) return views;
       // The headless owner loads the schema only when a peer sends resource rows.
       const { checkoutCatalogView } = await import("./checkout-catalog-view");

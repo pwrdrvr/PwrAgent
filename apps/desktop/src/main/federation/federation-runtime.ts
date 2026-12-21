@@ -66,6 +66,7 @@ import type {
   FactoryPeerLocalItemsResponse,
 } from "@pwragent/shared/factory-workflow";
 import { CHECKOUT_FEDERATION_METHOD } from "../resource-checkouts/resource-checkout-service";
+import { recorder as appRecorder, type QueueMode } from "@pwragent/shared/app-observability";
 import { FACTORY_CPU_FEDERATION_METHOD, registerFactoryCpuFederationHandler } from "../resource-checkouts/factory-cpu-federation";
 import { readDirectoryGitRevisions } from "@pwragent/shared/navigation-metadata-dependencies";
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
@@ -2306,7 +2307,7 @@ export class DesktopFederationRuntime {
    */
   private readonly todoFeedWatches = new Map<FederationInstanceId, { route?: FederationInstanceId }>();
   private readonly sentNavigationSubscriptions = new Set<FederationInstanceId>();
-  private readonly desiredEventStreamIds = new Map<FederationInstanceId, string>();
+  private readonly desiredEventStreams = new Map<FederationInstanceId, { id: string; fullNavigation: boolean }>();
   private readonly receivedEventStreams = new Map<FederationInstanceId, {
     epoch: string;
     sequence: number;
@@ -2968,7 +2969,7 @@ export class DesktopFederationRuntime {
       this.unacknowledgeDirectorySetWatch(instanceId);
     }
     for (const watch of this.todoFeedWatches.values()) delete watch.route;
-    this.desiredEventStreamIds.clear();
+    this.desiredEventStreams.clear();
     this.receivedEventStreams.clear();
     this.relayedEventSubscriptions.clear();
     this.reconnectAttempt = 0;
@@ -4296,20 +4297,38 @@ export class DesktopFederationRuntime {
   ): Promise<OperatorQuestionOperationResponse<K>> {
     const queueOperation = operation === "list" || operation === "listPending" || operation === "markSeen" || operation === "reply";
     const unavailable = this.todoQueueUnavailableInstance(target, queueOperation ? "operator_requests" : "operator_questions");
+    // A local refusal covers every scope. A plain reply would cause a
+    // compatibility retry for each thread against the same unavailable peer.
+    const emptyRead = (value: unknown) => ("batchThreads" in request && request.batchThreads
+      ? { batch: "complete", value } : value) as OperatorQuestionOperationResponse<K>;
     if (unavailable) {
       if (operation === "list") {
-        return { serverRequests: [], questions: [], seenKeys: [], unavailableInstances: [unavailable] } as OperatorQuestionOperationResponse<K>;
+        return emptyRead({ serverRequests: [], questions: [], seenKeys: [], unavailableInstances: [unavailable] });
       }
-      if (operation === "listPending") return [] as OperatorQuestionOperationResponse<K>;
+      if (operation === "listPending") return emptyRead([]);
       if (unavailable.reason === "disconnected") throw new Error(`${unavailable.label} is disconnected.`);
       throw new Error(`This Federation owner does not support ${queueOperation ? "the operator request queue" : "question dismissals"}. Update that PwrAgent instance.`);
     }
     if (operation === "listPending" && !this.remotePeerAdvertisesCapability(target.instanceId, "pending_request_control")) {
-      return [] as OperatorQuestionOperationResponse<K>;
+      return emptyRead([]);
     }
-    return await this.rpcFor(target).request({
-      method: FEDERATION_OPERATOR_QUESTION_METHODS[operation], params: request,
-    });
+    const rpc = this.rpcFor(target);
+    const input = { method: FEDERATION_OPERATOR_QUESTION_METHODS[operation], params: request };
+    const observer = appRecorder;
+    if (!observer?.operatorQueue || (operation !== "list" && operation !== "listPending")) {
+      return await rpc.request(input);
+    }
+    const extra = "batchThreads" in request ? request.batchThreads?.length ?? 0 : 0;
+    const scopes = "threadId" in request && request.threadId ? 1 + extra : 0;
+    let mode: QueueMode = "error";
+    try {
+      const reply = await rpc.request<OperatorQuestionOperationResponse<K>>(input);
+      const batch = (reply as { batch?: unknown } | null)?.batch;
+      mode = batch === "complete" || batch === "split" ? batch : extra ? "fallback" : scopes ? "thread" : "full";
+      return reply;
+    } finally {
+      if (observer === appRecorder) observer.operatorQueue(target.instanceId, operation, mode, scopes);
+    }
   }
 
   /**
@@ -5461,13 +5480,9 @@ export class DesktopFederationRuntime {
     target: FederationRemoteTarget,
     capability: FederationCapability,
   ): TodoUnavailableInstance | undefined {
-    let peer: FederationPeerSummary | undefined;
-    try {
-      peer = this.visiblePeers().find((candidate) => candidate.id === target.instanceId);
-    } catch {
-      // Direct connections are also authoritative during startup.
-    }
-    const connected = this.router?.getConnection(target.instanceId) || peer?.status === "connected";
+    const direct = this.router?.getConnection(target.instanceId);
+    const peer = direct ? undefined : this.visiblePeerForCapabilities(target.instanceId);
+    const connected = direct || peer?.status === "connected";
     const reason = !connected ? "disconnected"
       : !this.viewerCapabilitiesFor(target.instanceId, peer).includes(capability) ? "unsupported"
         : undefined;
@@ -5478,18 +5493,17 @@ export class DesktopFederationRuntime {
     instanceId: FederationInstanceId,
     capability: FederationCapability,
   ): boolean {
-    let visiblePeer: FederationPeerSummary | undefined;
+    const direct = this.router?.getConnection(instanceId);
+    return (direct?.capabilities ?? this.visiblePeerForCapabilities(instanceId)?.capabilities ?? []).includes(capability);
+  }
+
+  private visiblePeerForCapabilities(instanceId: FederationInstanceId): FederationPeerSummary | undefined {
     try {
-      visiblePeer = this.visiblePeers().find(
-        (candidate) => candidate.id === instanceId,
-      );
+      return this.visiblePeers(new Set([instanceId]))[0];
     } catch {
-      // Direct connection metadata remains available during early boot and
-      // in store-injected harnesses where the app-state database is absent.
+      // The peer store may be unavailable early in startup.
+      return undefined;
     }
-    return this.viewerCapabilitiesFor(instanceId, visiblePeer).includes(
-      capability,
-    );
   }
 
   private async stampRemotePinnedSummaryPage(
@@ -5654,7 +5668,8 @@ export class DesktopFederationRuntime {
         this.remoteNavigationSnapshot(target, {}, selection, rpcOptions),
       fetchPinnedSnapshot: async (target, threadKeys, rpcOptions, state) =>
         await this.stampRemotePinnedSummaryPage(target,
-          await readFederationPinnedSnapshot(this.remoteBackend(target), threadKeys, rpcOptions, state)),
+          await readFederationPinnedSnapshot(this.remoteBackend(target), threadKeys, rpcOptions, state,
+            this.remoteTargetSupportsCapability(target, "navigation_page_deltas_v1"))),
       onPinnedRefreshProblem: (problem) => {
         log.warn("remote thread pin navigation refresh could not supply mounted rows", problem);
       },
@@ -7958,7 +7973,7 @@ export class DesktopFederationRuntime {
     this.shutdown.disconnected(peerId);
     this.retireDirectoryBinding(peerId);
     this.receivedEventStreams.delete(peerId);
-    this.desiredEventStreamIds.delete(peerId);
+    this.desiredEventStreams.delete(peerId);
     this.sentNavigationSubscriptions.delete(peerId);
     this.directory.forget(peerId);
     this.removeEventSubscriptionsForPeer(peerId);
@@ -8004,7 +8019,7 @@ export class DesktopFederationRuntime {
     }
     if (this.router?.getConnection(peerId)) return;
     this.receivedEventStreams.delete(peerId);
-    this.desiredEventStreamIds.delete(peerId);
+    this.desiredEventStreams.delete(peerId);
     this.sentNavigationSubscriptions.delete(peerId);
     this.remoteThreadSummaryCache?.invalidate(peerId);
     this.services?.disconnect(peerId);
@@ -8241,7 +8256,13 @@ export class DesktopFederationRuntime {
       ));
       if (handled) return;
     }
-    await this.router?.routeEnvelope({ envelope, sourcePeerId });
+    const router = this.router;
+    const recorder = this.pwf3Observability.requestRecorder;
+    if (router && recorder && envelope.kind === "request") {
+      await recorder.traceRequest(sourcePeerId, envelope, () => router.routeEnvelope({ envelope, sourcePeerId }));
+    } else {
+      await router?.routeEnvelope({ envelope, sourcePeerId });
+    }
   }
 
   /** Owner → viewer PTY stream frame, routed directly when possible and
@@ -10246,7 +10267,7 @@ export class DesktopFederationRuntime {
         ?.get(instanceId)?.eventClasses.has("navigation"))
       && this.connectedPeerTargets().some((peer) => peer.target.instanceId === instanceId
         && peer.capabilities.includes("event_subscriptions"))
-      && (!this.desiredEventStreamIds.has(instanceId) || this.receivedEventStreams.has(instanceId));
+      && (!this.desiredEventStreams.has(instanceId) || this.receivedEventStreams.has(instanceId));
   }
 
   private sendDesiredEventSubscription(
@@ -10262,9 +10283,13 @@ export class DesktopFederationRuntime {
     const eventClassSelections = eventClassSelectionsForWire(subscription, supportsSelection);
     const subscriptionId = randomUUID();
     if (subscription.eventClasses.has("transcript")) {
-      this.desiredEventStreamIds.set(sourceInstanceId, subscriptionId);
+      this.desiredEventStreams.set(sourceInstanceId, {
+        id: subscriptionId,
+        fullNavigation: subscription.eventClasses.has("navigation")
+          && selectionForEventClass(subscription, "navigation").kind === "all",
+      });
     } else {
-      this.desiredEventStreamIds.delete(sourceInstanceId);
+      this.desiredEventStreams.delete(sourceInstanceId);
       this.receivedEventStreams.delete(sourceInstanceId);
     }
     try {
@@ -10983,8 +11008,9 @@ export class DesktopFederationRuntime {
       if (envelope.targetInstanceId !== this.ensureLocalInstanceId()
         || (envelope.sourceInstanceId !== sourcePeerId && !this.authenticatesRelayedEnvelope(envelope, sourcePeerId))) return true;
       const params = envelope.params as { subscriptionId?: string; epoch?: string; previousNavigationCursor?: FederationEventStreamCursor };
+      const desired = this.desiredEventStreams.get(envelope.sourceInstanceId);
       if (!params || typeof params.epoch !== "string" || params.epoch.length > 128
-        || !params.subscriptionId || this.desiredEventStreamIds.get(envelope.sourceInstanceId) !== params.subscriptionId) return true;
+        || !desired || desired.id !== params.subscriptionId) return true;
       const previous = this.receivedEventStreams.get(envelope.sourceInstanceId);
       if (previous?.epoch === params.epoch) return true;
       const navigationContinuous = previous && previous.epoch === params.previousNavigationCursor?.epoch
@@ -11001,7 +11027,8 @@ export class DesktopFederationRuntime {
         notification: {
           method: "federation/eventStream/changed",
           params: { instanceId: envelope.sourceInstanceId, epoch: params.epoch,
-            ...(navigationContinuous ? { navigationContinuous: true } : {}) },
+            ...(navigationContinuous ? { navigationContinuous: true } : {}),
+            ...(navigationContinuous && desired.fullNavigation ? { fullNavigationContinuous: true } : {}) },
         },
       });
       return true;

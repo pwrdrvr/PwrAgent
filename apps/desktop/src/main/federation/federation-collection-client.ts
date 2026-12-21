@@ -1,6 +1,9 @@
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import { readDirectoryGitProof } from "@pwragent/shared/navigation-metadata-dependencies";
-import type { NavigationDirectoryGitProof, NavigationSnapshot, NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import type {
+  FederationNavigationPageRequest, FederationNavigationPageResult, NavigationDirectoryGitProof,
+  NavigationQueryPage, NavigationSnapshot, NavigationThreadSummary,
+} from "@pwragent/shared/contracts/navigation";
 import {
   buildThreadIdentityKey,
   parseThreadIdentityKey,
@@ -9,6 +12,7 @@ import {
 } from "@pwragent/shared/contracts/navigation";
 import { federatedThreadIdentityKey } from "@pwragent/shared/contracts/federation";
 import type { FederationBackendOperations } from "./federation-backend-bridge";
+import { expandOwnerPage } from "./federation-navigation-page-deltas";
 import { FEDERATION_COLLECTION_PAGE_ROWS } from "./federation-collection-reads";
 import { hasFederationErrorCode, type FederationRpcRequestOptions } from "./federation-rpc";
 
@@ -18,6 +22,8 @@ export type PinnedNavigationReadState = Map<string, {
   revision: string;
   ownerEpoch: string;
   directoryGitProof?: NavigationDirectoryGitProof;
+  /** Raw single-page owner projection. Its rows are shared with threads, before viewer stamping. */
+  patchBase?: { token: string; page: NavigationQueryPage };
   threads: NavigationThreadSummary[];
 }>;
 
@@ -30,6 +36,7 @@ export async function readFederationPinnedSnapshot(
   threadKeys: string[],
   rpcOptions: FederationRpcRequestOptions = { deadlineAt: Date.now() + 10_000 },
   state?: PinnedNavigationReadState,
+  pageDeltas = false,
 ): Promise<NavigationSnapshot> {
   if (backend.getNavigationQueryPage) {
     try {
@@ -46,8 +53,24 @@ export async function readFederationPinnedSnapshot(
       };
       const nextState: PinnedNavigationReadState = new Map();
       let proofBytes = 0;
+      let patchBytes = 0;
       let bytes = 0;
       let pages = 0;
+      const getPage = backend.getNavigationQueryPage.bind(backend);
+      const read = async (request: FederationNavigationPageRequest): Promise<FederationNavigationPageResult> => {
+        rpcOptions.signal?.throwIfAborted();
+        if (++pages > 256 || (rpcOptions.deadlineAt !== undefined && Date.now() >= rpcOptions.deadlineAt)) {
+          throw new Error("Pinned navigation pagination exceeded its page/deadline budget.");
+        }
+        const wire = await getPage(request, rpcOptions);
+        rpcOptions.signal?.throwIfAborted();
+        const pageBytes = Buffer.byteLength(JSON.stringify(wire), "utf8");
+        bytes += pageBytes;
+        if (pageBytes > NAVIGATION_QUERY_MAX_RESULT_BYTES || bytes > 16 * 1024 * 1024) {
+          throw new Error("Pinned navigation returned an oversized collection.");
+        }
+        return wire;
+      };
       // The pin cache must use the same owner projection as visible rows.
       // The retired descendant-snapshot RPC leaves persisted unread flags
       // stuck forever on peers that correctly reject that old protocol.
@@ -55,6 +78,7 @@ export async function readFederationPinnedSnapshot(
         const batch = roots.slice(offset, offset + NAVIGATION_QUERY_MAX_PAGE_ROWS);
         const batchKey = JSON.stringify(batch);
         const baseline = state?.get(batchKey);
+        let patchBase: { token: string; page: NavigationQueryPage } | undefined;
         const batchThreads: NavigationThreadSummary[] = [];
         let batchProof: NavigationDirectoryGitProof | undefined;
         let ownerEpoch: string | undefined;
@@ -64,19 +88,30 @@ export async function readFederationPinnedSnapshot(
         let revision: string | undefined;
         const cursors = new Set<string>();
         do {
-          rpcOptions.signal?.throwIfAborted();
-          if (++pages > 256 || (rpcOptions.deadlineAt !== undefined && Date.now() >= rpcOptions.deadlineAt)) {
-            throw new Error("Pinned navigation pagination exceeded its page/deadline budget.");
-          }
-          const page = await backend.getNavigationQueryPage({
+          // Continuations belong to an immutable generation. Never offer a prior
+          // generation's first page as their base or retain a partial group.
+          const offer = pageDeltas && state && !cursor;
+          const request: FederationNavigationPageRequest = {
             protocol: 2, consumer: "main-sidebar", inventory: "owner", readReason: "pins",
             query: { kind: "group-members", roots: batch },
             pageSize: NAVIGATION_QUERY_MAX_PAGE_ROWS,
             ...(cursor ? { cursor } : baseline ? { completeBaselineRevision: baseline.revision } : {}),
-          }, rpcOptions);
-          rpcOptions.signal?.throwIfAborted();
-          const pageBytes = Buffer.byteLength(JSON.stringify(page), "utf8");
-          bytes += pageBytes;
+            ...(offer && { ownerPageBase: baseline?.patchBase?.token ?? "" }),
+          };
+          let wire = await read(request);
+          let page: NavigationQueryPage | undefined = wire;
+          if (wire.ownerPagePatch) {
+            if (!offer) throw new Error("Pinned navigation returned an unexpected page patch.");
+            page = expandOwnerPage(wire, baseline?.patchBase);
+            if (!page) {
+              // Repair once, without either proof. Charge both replies to the
+              // same collection and never install a second dependent delta.
+              const { completeBaselineRevision: _revision, ...fresh } = request;
+              wire = await read({ ...fresh, ownerPageBase: "" });
+              page = expandOwnerPage(wire);
+              if (!page) throw new Error("Pinned navigation returned an invalid page patch.");
+            }
+          }
           if (page.coverage.state === "checking") throw new PinnedNavigationCoveragePending();
           if (page.coverage.state !== "complete") {
             throw new Error(`Pinned navigation owner coverage is ${page.coverage.state} (pending providers: ${page.coverage.pendingProviders ?? "unknown"}, failed providers: ${page.coverage.failedProviders ?? "unknown"}).`);
@@ -86,24 +121,28 @@ export async function readFederationPinnedSnapshot(
           if (page.unchanged) {
             if (!baseline || cursor || page.protocol !== 2 || !page.complete || page.nextCursor !== undefined
               || page.rangeUnchanged || page.entries.length || page.directories?.length || page.modelGroups?.length
-              || page.queryKey !== baseline.queryKey || page.countsRevision !== baseline.revision
-              || pageBytes > NAVIGATION_QUERY_MAX_RESULT_BYTES || bytes > 16 * 1024 * 1024) {
+              || page.queryKey !== baseline.queryKey || page.countsRevision !== baseline.revision) {
               throw new Error("Pinned navigation returned an invalid unchanged baseline.");
             }
             batchThreads.push(...baseline.threads);
-            if (ownerEpoch === baseline.ownerEpoch) batchProof = baseline.directoryGitProof;
+            if (ownerEpoch === baseline.ownerEpoch) {
+              batchProof = baseline.directoryGitProof;
+              if (offer) patchBase = baseline.patchBase;
+            }
             batchRevision = baseline.revision;
             batchQueryKey = baseline.queryKey;
             break;
           }
           if (page.protocol !== 2 || page.rangeUnchanged
-            || pageBytes > NAVIGATION_QUERY_MAX_RESULT_BYTES || page.entries.length > NAVIGATION_QUERY_MAX_PAGE_ROWS
-            || bytes > 16 * 1024 * 1024 || (revision !== undefined && revision !== pageRevision)
+            || page.entries.length > NAVIGATION_QUERY_MAX_PAGE_ROWS || (revision !== undefined && revision !== pageRevision)
             || (!page.complete && (!page.nextCursor || cursors.has(page.nextCursor)))
             || (page.complete && page.nextCursor !== undefined)) {
             throw new Error("Pinned navigation returned an oversized, incomplete or inconsistent collection.");
           }
           revision = pageRevision;
+          if (wire.ownerPagePatch && page.complete && (page.rangeStart ?? 0) === 0) {
+            patchBase = { token: wire.ownerPagePatch.token, page };
+          }
           if (state && !batchProof) batchProof = readDirectoryGitProof(page.directoryGitProof);
           batchThreads.push(...page.entries.map(({ row }) => row));
           batchRevision = page.countsRevision;
@@ -113,7 +152,13 @@ export async function readFederationPinnedSnapshot(
         } while (cursor !== undefined);
         result.threads.push(...batchThreads);
         if (batchRevision && batchQueryKey && ownerEpoch) {
-          nextState.set(batchKey, { queryKey: batchQueryKey, revision: batchRevision, ownerEpoch, threads: batchThreads, directoryGitProof: batchProof });
+          // Charge a full admitted page plus its token, avoiding another serialization
+          // of the retained group on every compact acknowledgement.
+          if (patchBase) patchBytes += NAVIGATION_QUERY_MAX_RESULT_BYTES + 1024;
+          nextState.set(batchKey, {
+            queryKey: batchQueryKey, revision: batchRevision, ownerEpoch, threads: batchThreads,
+            directoryGitProof: batchProof, patchBase,
+          });
           if (batchProof) proofBytes += Buffer.byteLength(JSON.stringify({ directoryGitProof: batchProof })) - 1;
         }
       }
@@ -135,6 +180,7 @@ export async function readFederationPinnedSnapshot(
           && rowBytes + proofBytes <= 16 * 1024 * 1024;
         for (const [key, baseline] of nextState) {
           if (!admitProofs) delete baseline.directoryGitProof;
+          if (rowBytes + proofBytes + patchBytes > 16 * 1024 * 1024) delete baseline.patchBase;
           state.set(key, baseline);
         }
       }

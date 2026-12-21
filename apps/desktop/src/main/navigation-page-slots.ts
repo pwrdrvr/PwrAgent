@@ -3,6 +3,11 @@ import type { NavigationQueryPage } from "@pwragent/shared/contracts/navigation"
 
 export type PageFingerprints = { hashes: string[]; order: string[] };
 
+export function navigationMetadataHash(page: NavigationQueryPage): string | undefined {
+  return page.metadataDependencies
+    ? createHash("sha256").update(JSON.stringify(page.metadataDependencies)).digest("base64url") : undefined;
+}
+
 /** Compare the whole enriched payload. A move can reuse it with a new opaque order key. */
 export function navigationPageFingerprints(page: NavigationQueryPage): PageFingerprints {
   const rows = page.entries.length ? page.entries : page.modelGroups ?? page.directories ?? page.entries;
