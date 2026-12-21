@@ -343,8 +343,8 @@ const SDK_GATEWAY_RELEASES = {
 } satisfies Record<GatewayRelease, true>;
 // Releases the bundled CLI serves before the Messages SDK names them. An entry
 // stops compiling once the SDK's Model union has it; then move it above.
-type NewerGatewayRelease = Exclude<"claude-opus-5-6", GatewayRelease>;
-const NEWER_GATEWAY_RELEASES: readonly NewerGatewayRelease[] = ["claude-opus-5-6"];
+type NewerGatewayRelease = Exclude<"claude-opus-5-6" | "claude-sonnet-5-6", GatewayRelease>;
+const NEWER_GATEWAY_RELEASES: readonly NewerGatewayRelease[] = ["claude-opus-5-6", "claude-sonnet-5-6"];
 // Releases newer than the SDK go first, so the validation deadline cuts off
 // older ones before them.
 const GATEWAY_RELEASES = [...NEWER_GATEWAY_RELEASES, ...Object.keys(SDK_GATEWAY_RELEASES)];

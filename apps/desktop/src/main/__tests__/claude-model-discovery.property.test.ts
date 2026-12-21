@@ -244,7 +244,7 @@ describe("Claude model discovery under a gateway sign-in", () => {
   // independently of the code's table. The bootstrap drops each of them, so
   // discovery must try every one the catalog does not already represent.
   const SERVED_RELEASES = [
-    "claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
+    "claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
     "claude-opus-5", "claude-opus-4-8", "claude-sonnet-5", "claude-haiku-4-5",
   ];
   it("tries every served release that the gateway catalog lacks", async () => {

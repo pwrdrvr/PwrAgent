@@ -163,9 +163,9 @@ never calls the gateway itself.
 - The interactive gateway bootstrap omits recognized non-Fable IDs. For an
   automatic lineup, PwrAgent checks the missing public Opus, Sonnet and Haiku
   releases named by the bundled Messages SDK. Releases the bundled Claude
-  Code serves before that SDK names them, such as `claude-opus-5-6`, are
-  listed in `NEWER_GATEWAY_RELEASES` and checked first. An entry stops
-  compiling once the SDK names it. In the discovery session,
+  Code serves before that SDK names them, such as `claude-opus-5-6` and
+  `claude-sonnet-5-6`, are listed in `NEWER_GATEWAY_RELEASES` and checked
+  first. An entry stops compiling once the SDK names it. In the discovery session,
   `setModel(id)` asks Claude Code to select an exact wire ID. Claude Code
   2.1.330 validates the switch with a gateway Messages request capped at one
   output token. After an accepted switch, `reinitialize().models` supplies
