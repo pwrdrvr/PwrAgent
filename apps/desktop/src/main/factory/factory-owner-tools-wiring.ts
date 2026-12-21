@@ -459,14 +459,9 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
           threadId: run.conditionalMergeGate?.threadId,
         }),
         readLiveObservation: async (gate, run, turnOutcomeOverride) => {
-          const live = settings.isForgeEnabled("github")
-            ? await fetchGithubPrLiveSnapshot({
-                requestGithub: (...args) => service.getForgeCiClient().requestGithub(...args),
-                repository: gate.repository,
-                prNumber: gate.prNumber,
-                includePatch: true,
-              }).catch(() => undefined)
-            : undefined;
+          const live = await readLivePrSnapshot({
+            repository: gate.repository, prNumber: gate.prNumber, includePatch: true,
+          }).catch(() => undefined);
           const headOid = live?.headOid?.toLowerCase();
           const [owner = "", repo = ""] = gate.repository.split("/");
           let projection = owner && repo

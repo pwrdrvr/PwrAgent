@@ -108,6 +108,8 @@ export type MergeFactoryPrToolArgs = {
 };
 
 export type ScheduleFactoryMergeAfterReadyToolArgs = {
+  /** Pin a verified low-risk decision through dispatch. This can only narrow admission. */
+  lowRiskOnly?: true;
   projectKey?: string;
   repository?: string;
   prNumber?: number;

@@ -313,6 +313,7 @@ describe("wireOwnerFactoryTools production wiring", () => {
     const policy = defaultFactoryPolicy({ ref: "refs/remotes/origin/main", commitOid: BASE_SHA, found: true });
     const engine = new FactoryAutopilotEngine(new SqliteFactoryAutopilotStore(db), { now: () => ++clock });
 
+    policy.seats.byBand.medium = 0;
     const localListeners: Array<(event: AgentEvent) => void> = [];
     const remoteListeners: Array<(event: AgentEvent) => void> = [];
     const prListeners: Array<(event: { pr: { number?: number } }) => void> = [];
@@ -416,7 +417,8 @@ describe("wireOwnerFactoryTools production wiring", () => {
         };
       }
       if (req.path.includes("/files")) return [{
-        filename: "docs/voice.md", status: "added", changes: 1, additions: 1, deletions: 0,
+        filename: "docs/voice.md", changes: 1, additions: 1, deletions: 0,
+        ...(mode === "off-page" ? { status: "renamed", previous_filename: "src/voice.ts" } : { status: "added" }),
         patch: "@@ -0,0 +1 @@\n+Updated documentation",
       }];
       return undefined;
@@ -493,6 +495,7 @@ describe("wireOwnerFactoryTools production wiring", () => {
       threadId: "remote-t42",
       threadInstanceId: "peer-mac",
       turnId: "turn-remote-1",
+      lowRiskOnly: true,
       method: "squash",
       instructions: "Run MBT",
       requestedSkills: ["$model-based-bug-hunt"],
@@ -584,6 +587,22 @@ describe("wireOwnerFactoryTools production wiring", () => {
     expect(finalRun?.conditionalMergeGate?.status).toBe("waiting_review_and_ci");
     expect(finalRun?.conditionalMergeGate?.reason).toContain("activity");
     expect(finalRun?.prLifecycle).not.toBe("merged");
+    expect(finalRun?.conditionalMergeGate).toMatchObject({
+      lowRiskOnly: true, riskBand: mode === "off-page" ? "medium" : "low", requiredHumanSeats: 0,
+      assessment: {
+        headOid: HEAD_B, baseOid: BASE_SHA, additions: 1, deletions: 0,
+        files: [{ path: "docs/voice.md", ...(mode === "off-page" ? { previousPath: "src/voice.ts" } : {}) }],
+      },
+    });
+    // Cached answers must lose their authority when the enrolled provider is unavailable.
+    mocks.readDecisionProvidersReadiness.mockResolvedValue({ providers: [] });
+    await wired.conditionalMerge!.observeReviewSettled({ projectKey: PROJECT_KEY, prNumber: 42 });
+    const held = engine.readRun(PROJECT_KEY, armed.run.id)?.conditionalMergeGate;
+    expect(held?.assessment?.status).toBe("hold");
+    expect(held?.riskBand).toBeUndefined();
+    expect(held?.requiredHumanSeats).toBeUndefined();
+    expect(invokeFactoryAssessment).toHaveBeenCalledTimes(1);
+    expect(mocks.ghMergePullRequest).not.toHaveBeenCalled();
   });
 
   it("shares review coverage between wired agent tools and conditional merge for rebase-only vs outside-scope head moves", async () => {

@@ -1495,6 +1495,50 @@ describe("publication approval belongs to a single run and revision", () => {
     expect(gate).toMatchObject({ status: "aborted", recommendation: "hold" });
   });
 
+  it.each(["head", "base"] as const)("discards a claimed assessment if the %s moves before dispatch", async (side) => {
+    const { coordinator, state, publication, policy, current } = fixture();
+    state.grant = true;
+    state.onClaim = () => {
+      if (side === "head") state.live = HEAD_B;
+      else state.base = policy.source.commitOid = HEAD_B;
+    };
+    await coordinator.observePublication(publication);
+    expect(state.merges).toEqual([]);
+    const saved = current().conditionalMergeGate!;
+    expect(saved.recommendation).toBe("hold");
+    expect(saved.assessment).toBeUndefined();
+    expect(saved.riskBand).toBeUndefined();
+    expect(saved.requiredHumanSeats).toBeUndefined();
+  });
+
+  it.each(["head", "base"] as const)("rejects a %s advance at the final synchronous guard", async (side) => {
+    const { coordinator, state, publication, engine, current } = fixture();
+    state.grant = true;
+    state.beforeDispatch = () => {
+      engine.applyEvent(PROJECT_KEY, current().id, {
+        kind: "pr_observed", prNumber: 42, prUrl: publication.prUrl, at: 2,
+        headOid: side === "head" ? HEAD_B : HEAD_A,
+        baseOid: side === "base" ? HEAD_B : BASE_SHA,
+      });
+    };
+    await coordinator.observePublication(publication);
+    expect(state.merges).toEqual([]);
+    expect(current().conditionalMergeGate?.assessment).toBeUndefined();
+  });
+
+  it("drops a saved recommendation when the base changes before the next wake", async () => {
+    const { coordinator, publication, engine, current } = fixture();
+    expect((await coordinator.observePublication(publication))?.recommendation).toBe("merge");
+    engine.applyEvent(PROJECT_KEY, current().id, {
+      kind: "pr_observed", prNumber: 42, prUrl: publication.prUrl, at: 2,
+      headOid: HEAD_A, baseOid: HEAD_B,
+    });
+    const saved = current().conditionalMergeGate!;
+    expect(saved.recommendation).toBe("hold");
+    expect(saved.assessment).toBeUndefined();
+    expect(saved.riskBand).toBeUndefined();
+  });
+
   it("revalidates policy and base identity after the durable claim", async () => {
     const { coordinator, state, publication, policy } = fixture();
     state.grant = true;
@@ -1568,3 +1612,44 @@ it.each(["observation", "decision"] as const)("retains one archive decision when
     status: "aborted", decisionTodoId: "todo-1", turnId: "turn",
   });
 });
+
+it.each(["unchanged", "model", "diff", "unavailable"] as const)(
+  "pins the scheduled low-risk decision across a delayed claim (%s)", async (delivery) => {
+    const engine = new FactoryAutopilotEngine(createMemoryAutopilotStore());
+    const policy = defaultFactoryPolicy({ ref: "main", commitOid: BASE_SHA, found: true });
+    const claim = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const evidence = mergeEvidence(HEAD_A, BASE_SHA);
+    let merges = 0;
+    const coordinator = createFactoryConditionalMergeCoordinator(engine, {
+      readPolicy: async () => policy,
+      readGuards: () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
+      readLiveObservation: async () => ({
+        ...structuredClone(evidence), lifecycle: "open", draft: false, headOid: HEAD_A,
+        checksHeadOid: HEAD_A, checksState: "passed", mergeableState: "clean",
+        independentReviewCoversHead: true, openReviewBlockers: 0, riskBand: "low", assessmentImpact: "limited",
+      }),
+      onTransition: async ({ run }) => {
+        if (run.conditionalMergeGate?.status !== "merging") return;
+        claim.resolve();
+        await resume.promise;
+      },
+      mergePullRequest: async () => { merges++; return { merged: true, summary: "fixture" }; },
+      raiseDecisionTodo: async () => ({}),
+    });
+    const { run } = await coordinator.armGate({
+      projectKey: PROJECT_KEY, repository: REPO, prNumber: 42, prUrl: `https://github.com/${REPO}/pull/42`,
+      method: "squash", threadBackend: "codex", threadId: "t", threadRef: "fixture",
+      instructions: "", requestedSkills: [], policy, lowRiskOnly: true,
+    });
+    const result = coordinator.evaluateGate(PROJECT_KEY, run.id, "completed");
+    await claim.promise;
+    if (delivery === "diff") evidence.assessment.diffSha256 = "2".repeat(64);
+    if (delivery === "model") evidence.assessment.model = "replacement";
+    if (delivery === "unavailable") evidence.assessment.provider = "";
+    resume.resolve();
+    const saved = await result;
+    expect(merges).toBe(delivery === "unchanged" ? 1 : 0);
+    expect(saved?.lowRiskOnly).toBe(true);
+  },
+);

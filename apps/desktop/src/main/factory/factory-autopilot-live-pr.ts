@@ -13,7 +13,7 @@ import type {
   FactoryWalkthroughReviewTiming,
 } from "@pwragent/shared/factory-autopilot";
 import type { LandingRiskJevOverrides } from "@pwragent/shared/factory-landing-risk";
-import { normalizeGithubMergeableState } from "@pwragent/shared/factory-projection";
+import { isFactoryBotAuthor, normalizeGithubMergeableState } from "@pwragent/shared/factory-projection";
 import { isLastNonTerminalPrOnThread } from "@pwragent/shared/factory-walkthrough";
 import type { GithubRequest } from "../pr-status/forge-ci-client";
 import type { ForgeRepository } from "../pr-status/forge-tool-contract";
@@ -277,10 +277,8 @@ export async function fetchGithubPrLiveSnapshot(params: {
   for (const node of reviewNodes) {
     if ((node?.state ?? "").toUpperCase() !== "APPROVED") continue;
     const actor = node?.author?.login?.trim();
-    const commitOid = node?.commit?.oid ?? headOid;
-    if (!actor || !commitOid) continue;
-    const isBot = node?.author?.__typename === "Bot" || actor.endsWith("[bot]");
-    if (isBot) continue;
+    const commitOid = node?.commit?.oid;
+    if (!actor || !commitOid || node?.author?.__typename !== "User" || isFactoryBotAuthor(actor)) continue;
     const submittedMs = node?.submittedAt ? Date.parse(node.submittedAt) : Date.now();
     humanApprovals.push({
       actor,

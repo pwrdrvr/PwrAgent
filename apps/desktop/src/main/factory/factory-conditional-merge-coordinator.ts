@@ -58,6 +58,7 @@ export interface ConditionalMergeCoordinatorPorts {
 }
 
 export interface ArmConditionalMergeInput {
+  lowRiskOnly?: true;
   projectKey: string;
   repository: string;
   repositoryId?: string;
@@ -320,6 +321,7 @@ export function createFactoryConditionalMergeCoordinator(
           prNumber: input.prNumber,
           prUrl: input.prUrl,
           method: input.method,
+          ...(input.lowRiskOnly ? { lowRiskOnly: true } : {}),
           requestedSkills: [...input.requestedSkills],
           instructions: input.instructions,
           ...(input.initialHeadOid ? { initialHeadOid: input.initialHeadOid.toLowerCase() } : {}),
@@ -461,7 +463,7 @@ export function createFactoryConditionalMergeCoordinator(
           break;
         }
 
-        const inspected = await inspect(latestRun, latestGate, activeOverride).catch((error) => {
+        let inspected = await inspect(latestRun, latestGate, activeOverride).catch((error) => {
           ports.onError?.("Conditional merge verification failed", { gateId: gate.id, error: String(error) });
           return undefined;
         });
@@ -475,6 +477,11 @@ export function createFactoryConditionalMergeCoordinator(
         // flight. Re-evaluate the terminal event against the new binding.
         if (saved.status !== latestGate.status || saved.updatedAt !== latestGate.updatedAt
           || saved.turnId !== latestGate.turnId) continue;
+        // A run observation can advance without changing the gate ID or timestamp.
+        if (inspected && ((observed.headOid !== latestRun.headOid && observed.headOid !== inspected.observation.headOid)
+          || (observed.baseOid !== latestRun.baseOid && observed.baseOid !== inspected.observation.baseOid))) {
+          inspected = undefined;
+        }
         const currentGate: FactoryConditionalMergeGate = {
           ...saved, assessment: undefined, riskBand: undefined, filledHumanSeats: undefined,
           requiredHumanSeats: undefined, recommendation: "hold", ...inspected?.evidence,
@@ -603,8 +610,9 @@ export function createFactoryConditionalMergeCoordinator(
             const assertCurrent = () => {
               const current = engine.readRun(projectKey, runId);
               if (!current || runStopped(current) || reviewPending(current)
-                || current.conditionalMergeGate?.id !== gate.id || current.conditionalMergeGate.status !== "merging") {
-                throw new Error("Conditional merge stopped, superseded or awaiting review.");
+                || current.conditionalMergeGate?.id !== gate.id || current.conditionalMergeGate.status !== "merging"
+                || !current.conditionalMergeGate.assessment) {
+                throw new Error("Conditional merge stopped, superseded, awaiting review or missing a current assessment.");
               }
             };
             const revalidate = async () => {
@@ -614,6 +622,12 @@ export function createFactoryConditionalMergeCoordinator(
               if (fresh.evaluation.outcome !== "merge" || fresh.evaluation.headOid !== evaluation.headOid
                 || !fresh.observation.baseOid || fresh.observation.baseOid !== mergingGate.baseOid) {
                 throw new Error("reason" in fresh.evaluation ? fresh.evaluation.reason : "Head or base changed before merge.");
+              }
+              const prior = mergingGate.assessment;
+              const latest = fresh.observation.assessment;
+              if ((mergingGate.lowRiskOnly || mergingGate.publication)
+                && (latest?.diffSha256 !== prior?.diffSha256 || latest?.provider !== prior?.provider || latest?.model !== prior?.model)) {
+                throw new Error("The assessed diff or decision model changed before merge.");
               }
               assertCurrent();
               return fresh.observation;
@@ -699,6 +713,10 @@ export function createFactoryConditionalMergeCoordinator(
             }
             const abortedGate: FactoryConditionalMergeGate = {
               ...mergingGate,
+              assessment: undefined,
+              riskBand: undefined,
+              requiredHumanSeats: undefined,
+              filledHumanSeats: undefined,
               recommendation: "hold",
               status: "aborted",
               ...(raised.todoId ? { decisionTodoId: raised.todoId } : {}),

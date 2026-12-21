@@ -719,6 +719,18 @@ function applyReviewTriageCompleted(input: {
   return true;
 }
 
+function invalidateConditionalAssessment(run: FactoryRun, headOid?: string, baseOid?: string): void {
+  const gate = run.conditionalMergeGate;
+  if (!gate?.assessment || (gate.status !== "waiting_review_and_ci" && gate.status !== "merging")) return;
+  if ((!headOid || gate.assessment.headOid === headOid) && (!baseOid || gate.assessment.baseOid === baseOid)) return;
+  delete gate.assessment;
+  delete gate.riskBand;
+  delete gate.requiredHumanSeats;
+  delete gate.filledHumanSeats;
+  gate.recommendation = "hold";
+  gate.reason = "The PR head or base changed. Waiting for a current assessment.";
+}
+
 function observePrFiles(run: FactoryRun, event: Extract<FactoryRunEvent, { kind: "pr_observed" }>, headChanged: boolean): void {
   const { changedFiles, headOid } = event;
   if (event.filesIncomplete || (headOid && headOid !== run.prFilesHeadOid && changedFiles === undefined)) {
@@ -1210,6 +1222,7 @@ export function reduceFactoryRun(
         next.prFilesIncomplete = true;
         next.verification = undefined;
       }
+      invalidateConditionalAssessment(next, event.headOid, event.baseOid);
       observePrFiles(next, event, headChanged);
       if (!headChanged && next.seats && next.prFilesIncomplete && !next.seats.jevMissing) {
         next.seats = evaluateSeats({
@@ -1721,6 +1734,7 @@ export function reduceFactoryRun(
       if (isStopped() || next.prLifecycle !== "open") return { run: current, changed: false, effects: [], observeEntries: [] };
       if (event.threadRef) next.threads.steward = event.threadRef;
       if (event.spendUsd) next.spendUsd = roundUsd(next.spendUsd + event.spendUsd);
+      invalidateConditionalAssessment(next, event.headOid);
       const undoNote = event.undoNote?.trim() || buildStewardUndoNote(event.headOid, next.prNumber);
       const addressed = new Set(next.review.addressedCommentIds ?? []);
       for (const comment of next.review.pendingComments ?? []) {

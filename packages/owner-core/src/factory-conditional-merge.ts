@@ -13,6 +13,8 @@ import type {
   FactoryRiskBand,
 } from "@pwragent/shared/factory-autopilot";
 import { sensitiveKind } from "@pwragent/shared/factory-landing-risk";
+import { isFactoryBotAuthor } from "@pwragent/shared/factory-projection";
+import { isSmallFactoryChange } from "@pwragent/shared/factory-proof";
 import { isGitObjectId } from "@pwragent/shared/git-object-id";
 import type { FactoryAutopilotGuardState } from "./factory-autopilot-engine";
 import { matchAlwaysHumanPaths } from "./factory-policy";
@@ -321,13 +323,13 @@ export function conditionalHumanSeats(observation: ConditionalMergeObservation, 
   const band = observation.riskBand;
   const configured = band && policy.seats.byBand[band];
   const requiredHumanSeats = band && configured !== undefined && [0, 1, 2].includes(configured)
-    ? Math.max(configured, { low: 0, medium: 1, high: 2 }[band]) : undefined;
+    ? configured : undefined;
   const actors = new Set<string>();
   for (const approval of observation.approvals ?? []) {
     if (approval.actorKind !== "human" || approval.source !== "github" || approval.directedRun
       || approval.commitOid.toLowerCase() !== observation.headOid?.toLowerCase()) continue;
     const actor = approval.actor.trim().toLowerCase();
-    if (actor && !actor.endsWith("[bot]")) actors.add(actor);
+    if (actor && !isFactoryBotAuthor(actor)) actors.add(actor);
   }
   return { requiredHumanSeats, filledHumanSeats: observation.approvals ? actors.size : undefined };
 }
@@ -339,8 +341,7 @@ function smallDocumentationOrTestChange(
 ): boolean {
   const paths = new Set(changedFiles);
   const files = assessment.files;
-  if (!files.length || files.length > Math.min(5, policy.riskRouting?.lowRiskMaxFiles ?? 5)
-    || policy.riskRouting?.allowLowRiskFastPath === false) return false;
+  if (paths.size !== changedFiles.length) return false;
   let additions = 0;
   let deletions = 0;
   for (const file of files) {
@@ -353,7 +354,7 @@ function smallDocumentationOrTestChange(
     deletions += file.deletions;
   }
   return paths.size === 0 && additions === assessment.additions && deletions === assessment.deletions
-    && additions + deletions > 0 && additions + deletions <= Math.min(80, policy.riskRouting?.lowRiskMaxLines ?? 80);
+    && additions + deletions > 0 && isSmallFactoryChange(files, additions + deletions, policy.riskRouting);
 }
 
 /**
@@ -608,6 +609,12 @@ export function evaluateConditionalMergeGate(input: {
     || !assessment.tests.length || !assessment.reviews.length || !assessment.intent?.trim()
     || !observation.assessmentImpact || observation.assessmentImpact === "unknown") {
     return wait("Refresh model, test and review evidence for the current head and base.");
+  }
+  if ((gate.lowRiskOnly || gate.publication) && (
+    (assessment.provider !== "jev" && assessment.provider !== "openai")
+    || assessment.fallback !== undefined || !/^[a-f0-9]{64}$/.test(assessment.diffSha256 ?? "")
+  )) {
+    return wait("Verify the decision provider and complete diff for this low-risk merge.");
   }
   if (policy.source.commitOid.toLowerCase() !== observation.baseOid) {
     return wait("Refresh Factory policy from the current base commit.");

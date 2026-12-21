@@ -724,8 +724,8 @@ export interface EvaluateSeatsInput {
  * - An approval covers ONLY one commit (`approval.commitOid === input.commitOid`).
  * - Always-human paths (AGENTS.md, CLAUDE.md, skills, workflows, FACTORY.md)
  *   ALWAYS require at least 1 human seat.
- * - Sensitive paths or high band ALWAYS require 2 human seats.
- * - A missing Jev answer uses the stricter seat count (at least high band / 2).
+ * - Sensitive paths ALWAYS require 2 human seats. Otherwise use the configured band count.
+ * - A missing Jev answer uses the configured high count with at least one human.
  */
 export function evaluateSeats(input: EvaluateSeatsInput): FactorySeatEvaluation {
   const alwaysHumanMatches = matchAlwaysHumanPaths(input.changedFiles, input.policy);

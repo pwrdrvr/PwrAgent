@@ -382,6 +382,9 @@ describe("GitHub live PR snapshot, Jev overrides, undo comment, and linked threa
               nodes: [
                 { state: "APPROVED", submittedAt: "2026-11-29T10:00:00Z", commit: { oid: HEAD_A }, author: { __typename: "User", login: "alice" } },
                 { state: "APPROVED", submittedAt: "2026-11-29T10:01:00Z", commit: { oid: HEAD_A }, author: { __typename: "Bot", login: "dependabot" } },
+                { state: "APPROVED", commit: null, author: { __typename: "User", login: "unbound" } },
+                { state: "APPROVED", commit: { oid: HEAD_A }, author: { login: "unidentified" } },
+                { state: "APPROVED", commit: { oid: HEAD_A }, author: { __typename: "User", login: "renovate" } },
               ],
             },
             reviewThreads: {

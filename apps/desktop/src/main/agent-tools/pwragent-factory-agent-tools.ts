@@ -298,6 +298,10 @@ function inputSchemaForOperation(operation: PwrAgentFactoryOperationName): Recor
           instructions: { type: "string", minLength: 1, maxLength: 4000 },
           skills: { type: "array", items: { type: "string", minLength: 1, maxLength: 120 }, maxItems: 10 },
           method: { type: "string", enum: [...FACTORY_MERGE_METHODS] },
+          lowRiskOnly: {
+            type: "boolean", enum: [true],
+            description: "Require the same verified low-risk model and diff through dispatch. Holds on uncertainty. Grants no merge authority.",
+          },
           createIsolatedWorktree: { type: "boolean" },
         },
       };
@@ -568,7 +572,7 @@ async function parseArgs(
     }
     case "schedule_factory_merge_after_ready": {
       const unknown = rejectUnknownKeys(obj, [
-        "projectKey", "repository", "prNumber", "expectedHeadSha", "instructions", "skills", "method", "createIsolatedWorktree",
+        "projectKey", "repository", "prNumber", "expectedHeadSha", "instructions", "skills", "method", "createIsolatedWorktree", "lowRiskOnly",
       ]);
       if (unknown) return { error: unknown };
       const projectKey = optionalText(obj.projectKey, "projectKey");
@@ -592,7 +596,11 @@ async function parseArgs(
       if ("error" in method) return method;
       const createIsolatedWorktree = optionalBool(obj.createIsolatedWorktree, "createIsolatedWorktree");
       if ("error" in createIsolatedWorktree) return createIsolatedWorktree;
+      if (obj.lowRiskOnly !== undefined && obj.lowRiskOnly !== true) {
+        return { error: "lowRiskOnly must be true when provided." };
+      }
       const parsed: ScheduleFactoryMergeAfterReadyToolArgs = {
+        ...(obj.lowRiskOnly === true ? { lowRiskOnly: true } : {}),
         ...(projectKey.value !== undefined ? { projectKey: projectKey.value } : {}),
         ...(repository.value !== undefined ? { repository: repository.value } : {}),
         ...(prNumber.value !== undefined ? { prNumber: prNumber.value } : {}),

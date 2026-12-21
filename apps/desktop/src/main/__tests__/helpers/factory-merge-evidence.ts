@@ -23,6 +23,8 @@ export function mergeEvidence(headOid: string, baseOid: string, path = "docs/exa
       tests: ["unit"],
       reviews: ["managed"],
       intent: "Update manual",
+      provider: "jev",
+      diffSha256: "1".repeat(64),
       model: "fixture",
     },
   } satisfies Partial<ConditionalMergeObservation>;

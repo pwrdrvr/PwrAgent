@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { evaluateConditionalMergeGate, type ConditionalMergeObservation } from "@pwragent/owner-core/factory-conditional-merge";
+import { conditionalHumanSeats, evaluateConditionalMergeGate, type ConditionalMergeObservation } from "@pwragent/owner-core/factory-conditional-merge";
 import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import type { FactoryConditionalMergeGate, FactoryRiskBand } from "@pwragent/shared/factory-autopilot";
 import { mergeEvidence } from "./helpers/factory-merge-evidence";
@@ -32,12 +32,19 @@ describe("conditional merge admission", () => {
       for (const count of [0, 1, 2]) {
         const approvals = [
           { ...approved, actor: "Lee", commitOid: base },
+          { ...approved, actor: "Director", directedRun: true },
+          { ...approved, actor: "helper[bot]" },
+          { ...approved, actor: "github-actions" },
           { ...approved, actor: "Agent", actorKind: "agent" as const },
           ...[approved, { ...approved, actor: "Bo" }].slice(0, count),
           ...(count ? [{ ...approved, actor: " ana " }] : []),
         ];
-        const result = evaluate({ riskBand: band, assessment: { ...green.assessment!, band }, approvals }, seats);
-        const required = Math.max(seats, { low: 0, medium: 1, high: 2 }[band]);
+        const observation = { ...green, riskBand: band, assessment: { ...green.assessment!, band }, approvals };
+        const policy = defaultFactoryPolicy({ ref: "main", commitOid: base, found: true });
+        policy.seats.byBand[band] = seats;
+        const required = policy.seats.byBand[band];
+        expect(conditionalHumanSeats(observation, policy)).toEqual({ requiredHumanSeats: required, filledHumanSeats: count });
+        const result = evaluateConditionalMergeGate({ gate, observation, policy, guards });
         expect(result.outcome === "merge").toBe(band === "low" && count >= required);
         if (count < required && "reason" in result) expect(result.reason).toContain(`${count}/${required}`);
       }
@@ -81,4 +88,22 @@ describe("conditional merge admission", () => {
   ] satisfies [string, Partial<ConditionalMergeObservation>][])("holds even with green summary for %s", (_, delta) => {
     expect(evaluate(delta).outcome).not.toBe("merge");
   });
+});
+
+it("requires verified decision evidence when the caller explicitly requests low risk only", () => {
+  const policy = defaultFactoryPolicy({ ref: "main", commitOid: base, found: true });
+  const evaluateStrict = (observation: ConditionalMergeObservation) => evaluateConditionalMergeGate({
+    gate: { ...gate, lowRiskOnly: true }, observation, policy, guards,
+  }).outcome;
+  const assessment = green.assessment!;
+  expect(evaluateStrict(green)).toBe("merge");
+  for (const delta of [
+    { provider: undefined }, { diffSha256: undefined }, { fallback: "unavailable" },
+    { status: "hold" as const }, { headOid: base }, { baseOid: head },
+  ]) expect(evaluateStrict({ ...green, assessment: { ...assessment, ...delta } })).toBe("wait");
+  expect(evaluateStrict({ ...green, independentReviewCoversHead: false })).toBe("wait");
+  expect(evaluateStrict({ ...green, successfulChecks: [] })).toBe("wait");
+  expect(evaluateStrict({ ...green, assessmentImpact: "unknown" })).toBe("wait");
+  policy.seats.byBand.low = 1;
+  expect(evaluateStrict(green)).toBe("wait");
 });
