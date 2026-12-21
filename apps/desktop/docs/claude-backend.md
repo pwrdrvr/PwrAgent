@@ -165,11 +165,12 @@ never calls the gateway itself.
   releases named by the bundled Messages SDK. Releases the bundled Claude
   Code serves before that SDK names them, such as `claude-opus-5-6` and
   `claude-sonnet-5-6`, are listed in `NEWER_GATEWAY_RELEASES` and checked
-  first. An entry stops compiling once the SDK names it. In the discovery session,
-  `setModel(id)` asks Claude Code to select an exact wire ID. Claude Code
-  2.1.330 validates the switch with a gateway Messages request capped at one
-  output token. After an accepted switch, `reinitialize().models` supplies
-  the selected row and its effort levels. Older releases use the same check.
+  first. An entry stops compiling once the SDK names it. In the discovery
+  session, `setModel(id)` asks Claude Code to select an exact wire ID.
+  Claude Code 2.1.330 validates the switch with a gateway Messages request
+  capped at one output token. After an accepted switch,
+  `reinitialize().models` supplies the selected row and its effort levels.
+  Older releases use the same check.
   If a release alias fails, discovery tries the dated ID from the Messages
   SDK when available. The picker retains the exact ID that worked. Validation
   gets up to 45 seconds within the overall discovery deadline and returns
