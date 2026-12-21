@@ -23,6 +23,7 @@ export type AllMachinesNavigationResult = AllMachinesEngineSnapshot & {
   machineFilter: NavigationMachineFilter | undefined;
   setMachineFilter: (next: NavigationMachineFilter | undefined) => void;
   refreshNow: () => void;
+  refreshLocalNow: () => void;
 };
 
 /**
@@ -38,6 +39,7 @@ export function useAllMachinesNavigation(params: {
   directoryFilter?: NavigationThreadFilter;
   attentionScope?: NavigationAttentionScope;
   reactionFilter?: NavigationReactionFilter;
+  expandedGroupKeys?: readonly string[];
   attentionPromoteOnTurnEnd?: boolean;
 }): AllMachinesNavigationResult {
   const {
@@ -49,6 +51,7 @@ export function useAllMachinesNavigation(params: {
     directoryFilter,
     attentionScope,
     reactionFilter,
+    expandedGroupKeys,
     attentionPromoteOnTurnEnd,
   } = params;
 
@@ -112,6 +115,32 @@ export function useAllMachinesNavigation(params: {
     };
   }, []);
 
+  // Push query parameter updates BEFORE topology so initial mount issues a
+  // single directory-index per owner with the exact browseMode & expandedGroupKeys.
+  useEffect(() => {
+    if (!enabled) return;
+    engineRef.current?.setQueryParams({
+      browseMode,
+      directoryFilter,
+      attentionScope,
+      reactionFilter,
+      machineFilter,
+      expandedGroupKeys,
+      draftIdentities,
+      attentionPromoteOnTurnEnd,
+    });
+  }, [
+    enabled,
+    browseMode,
+    directoryFilter,
+    attentionScope,
+    reactionFilter,
+    machineFilter,
+    expandedGroupKeys,
+    draftIdentities,
+    attentionPromoteOnTurnEnd,
+  ]);
+
   // Push live federation health topology when provided by App.tsx, or fetch once on mount.
   useEffect(() => {
     if (!enabled) return;
@@ -158,31 +187,12 @@ export function useAllMachinesNavigation(params: {
     };
   }, [enabled, desktopApi]);
 
-  // Push query parameter updates (browseMode, filters, machineFilter, drafts, turn-end order).
-  useEffect(() => {
-    if (!enabled) return;
-    engineRef.current?.setQueryParams({
-      browseMode,
-      directoryFilter,
-      attentionScope,
-      reactionFilter,
-      machineFilter,
-      draftIdentities,
-      attentionPromoteOnTurnEnd,
-    });
-  }, [
-    enabled,
-    browseMode,
-    directoryFilter,
-    attentionScope,
-    reactionFilter,
-    machineFilter,
-    draftIdentities,
-    attentionPromoteOnTurnEnd,
-  ]);
-
   const refreshNow = useCallback(() => {
     engineRef.current?.refreshNow();
+  }, []);
+
+  const refreshLocalNow = useCallback(() => {
+    engineRef.current?.refreshLocalNow();
   }, []);
 
   const snapshot = engineRef.current.getSnapshot();
@@ -191,5 +201,6 @@ export function useAllMachinesNavigation(params: {
     machineFilter,
     setMachineFilter,
     refreshNow,
+    refreshLocalNow,
   };
 }

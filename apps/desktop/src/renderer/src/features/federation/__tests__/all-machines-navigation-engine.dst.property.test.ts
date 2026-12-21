@@ -8,6 +8,11 @@ import type {
   NavigationThreadSummary,
 } from "@pwragent/shared/contracts/navigation";
 import {
+  resolveAllMachinesLocalDirectory,
+  resolveAllMachinesLocalDirectoryKey,
+  resolveAllMachinesPinMove,
+} from "../all-machines-directory-actions";
+import {
   AllMachinesNavigationEngine,
   type AllMachinesClock,
   type AllMachinesLocalInfo,
@@ -758,6 +763,162 @@ describe("AllMachinesNavigationEngine DST & scaling audit", () => {
       activeRemote: 8,
       review: 1,
     });
+    engine.dispose();
+  });
+
+  it("loads expanded Directories on demand (even past #25) without fetching collapsed projects or re-fetching directory-index", async () => {
+    const clock = new VirtualClock();
+    const peer = makePeer("peer-a", "M2 Max");
+    const indexCalls: string[] = [];
+    const dirCalls: Array<{ owner: string; key: string }> = [];
+
+    const makeManyDirs = (prefix: string) =>
+      Array.from({ length: 35 }, (_, idx) => {
+        const name = idx === 34 ? "PwrAgnt" : `proj-${String(idx).padStart(2, "0")}`;
+        return makeDirRow(`directory:/${prefix}/${name}`, name, `github.com/pwrdrvr/${name.toLowerCase()}`, {
+          counts: { total: 2, active: 0, unread: 1, review: 1 },
+        });
+      });
+
+    const engine = new AllMachinesNavigationEngine({
+      clock,
+      queryPage: async (req) => {
+        const ownerId = req.federationTarget?.scope === "remote" ? req.federationTarget.instanceId : "local-mac";
+        if (req.query.kind === "directory-index") {
+          indexCalls.push(ownerId);
+          return makePage(req.query, { total: 70, directories: makeManyDirs(ownerId) });
+        }
+        if (req.query.kind === "directory") {
+          dirCalls.push({ owner: ownerId, key: req.query.directoryKey });
+          return makePage(req.query, {
+            entries: [makeThread(`t-${ownerId}-${req.query.directoryKey}`)],
+          });
+        }
+        return makePage(req.query, { entries: [] });
+      },
+    });
+
+    engine.setQueryParams({ browseMode: "directories", expandedGroupKeys: [] });
+    engine.setTopology(localInfo, [peer]);
+    await flushMicrotasks();
+
+    // Collapsed Directories issues ONLY directory-index per owner (zero directory page fan-out).
+    expect(indexCalls).toEqual(["local-mac", "peer-a"]);
+    expect(dirCalls).toHaveLength(0);
+
+    // Expanding the 35th project ("PwrAgnt") fetches ONLY PwrAgnt across both owners without re-fetching directory-index.
+    const pwrAgntKey = "consolidated:repo:github.com/pwrdrvr/pwragnt";
+    engine.setQueryParams({ browseMode: "directories", expandedGroupKeys: [pwrAgntKey] });
+    await flushMicrotasks();
+
+    expect(indexCalls).toEqual(["local-mac", "peer-a"]);
+    expect(dirCalls).toEqual([
+      { owner: "local-mac", key: "directory:/local-mac/PwrAgnt" },
+      { owner: "peer-a", key: "directory:/peer-a/PwrAgnt" },
+    ]);
+    const pwrAgntDir = engine.getSnapshot().directories.find((d) => d.key === pwrAgntKey);
+    expect(pwrAgntDir?.threadKeys).toHaveLength(2);
+    engine.dispose();
+  });
+
+  it("prunes legacy v1 peer directories with zero active/review counts during multi-state active+review filtering", async () => {
+    const clock = new VirtualClock();
+    const v1Peer = makePeer("peer-v1", "Legacy Peer", {
+      capabilities: ["thread_navigation"],
+    });
+    const fetchedKeys: string[] = [];
+
+    const engine = new AllMachinesNavigationEngine({
+      clock,
+      queryPage: async (req) => {
+        const ownerId = req.federationTarget?.scope === "remote" ? req.federationTarget.instanceId : "local-mac";
+        if (req.query.kind === "directory-index") {
+          if (ownerId === "local-mac") {
+            return makePage(req.query, { total: 0, directories: [] });
+          }
+          return makePage(req.query, {
+            total: 30,
+            directories: [
+              makeDirRow("dir:idle-1", "IdleOne", "github.com/org/idle1", {
+                counts: { total: 10, active: 0, unread: 0, review: 0 },
+              }),
+              makeDirRow("dir:idle-2", "IdleTwo", "github.com/org/idle2", {
+                counts: { total: 10, active: 0, unread: 0, review: 0 },
+              }),
+              makeDirRow("dir:hot", "HotRepo", "github.com/org/hot", {
+                counts: { total: 10, active: 1, unread: 1, review: 1 },
+              }),
+            ],
+          });
+        }
+        if (req.query.kind === "directory") {
+          fetchedKeys.push(req.query.directoryKey);
+          return makePage(req.query, {
+            entries: [makeThread("hot-1", { threadStatus: "active" })],
+          });
+        }
+        return makePage(req.query, { entries: [] });
+      },
+    });
+
+    engine.setTopology(localInfo, [v1Peer]);
+    engine.setQueryParams({
+      browseMode: "directories",
+      directoryFilter: { states: { include: ["active", "review"] } },
+    });
+    await flushMicrotasks();
+
+    // Only dir:hot had active/review > 0; dir:idle-1 and dir:idle-2 were pruned without RPCs.
+    expect(fetchedKeys).toEqual(["dir:hot"]);
+    engine.dispose();
+  });
+
+  it("resolves consolidated directory keys to local owner keys for pin/preference mutations and marks remote-only groups unconfigured", async () => {
+    const clock = new VirtualClock();
+    const peer = makePeer("peer-a", "M2 Max");
+
+    const engine = new AllMachinesNavigationEngine({
+      clock,
+      queryPage: async (req) => {
+        const ownerId = req.federationTarget?.scope === "remote" ? req.federationTarget.instanceId : "local-mac";
+        if (req.query.kind === "directory-index") {
+          return makePage(req.query, {
+            total: 2,
+            directories: ownerId === "local-mac"
+              ? [makeDirRow("directory:/local/PwrAgnt", "PwrAgnt", "github.com/pwrdrvr/pwragent")]
+              : [
+                  makeDirRow("directory:/peer/PwrAgnt", "PwrAgnt", "github.com/pwrdrvr/pwragent"),
+                  makeDirRow("directory:/peer/RemoteOnly", "RemoteOnly", "github.com/pwrdrvr/remote-only"),
+                ],
+          });
+        }
+        return makePage(req.query, { entries: [] });
+      },
+    });
+
+    engine.setQueryParams({ browseMode: "directories", expandedGroupKeys: [] });
+    engine.setTopology(localInfo, [peer]);
+    await flushMicrotasks();
+
+    const snap = engine.getSnapshot();
+    const sharedDir = snap.directories.find((d) => d.label === "PwrAgnt")!;
+    const remoteOnlyDir = snap.directories.find((d) => d.label === "RemoteOnly")!;
+
+    expect(sharedDir.localAvailability).toBeUndefined();
+    expect(remoteOnlyDir.localAvailability).toBe("unconfigured");
+    expect(remoteOnlyDir.peerProject).toEqual({
+      target: { scope: "remote", instanceId: "peer-a" },
+      directoryKey: "directory:/peer/RemoteOnly",
+    });
+
+    // Local pin resolution maps consolidated:* -> directory:/local/PwrAgnt and returns undefined for remote-only.
+    expect(resolveAllMachinesLocalDirectoryKey(sharedDir.key, snap.consolidatedGroups)).toBe("directory:/local/PwrAgnt");
+    expect(resolveAllMachinesLocalDirectoryKey(remoteOnlyDir.key, snap.consolidatedGroups)).toBeUndefined();
+    expect(resolveAllMachinesLocalDirectory(sharedDir, snap.consolidatedGroups)?.key).toBe("directory:/local/PwrAgnt");
+    expect(resolveAllMachinesLocalDirectory(remoteOnlyDir, snap.consolidatedGroups)).toBeUndefined();
+    expect(
+      resolveAllMachinesPinMove({ key: sharedDir.key, direction: "up" }, snap.consolidatedGroups),
+    ).toEqual({ key: "directory:/local/PwrAgnt", direction: "up" });
     engine.dispose();
   });
 });

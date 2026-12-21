@@ -221,6 +221,7 @@ import {
   type AllMachinesViewContextValue,
 } from "./features/federation/AllMachinesControls";
 import { useAllMachinesNavigation } from "./features/federation/useAllMachinesNavigation";
+import { buildAllMachinesDirectoryActions } from "./features/federation/all-machines-directory-actions";
 import { useFederationPeerConnectivity } from "./lib/useFederationPeerConnectivity";
 import { resolveRemotePeerOfflineState } from "./lib/federation-peer-offline";
 import { useFederationHealth } from "./lib/useFederationHealth";
@@ -753,6 +754,14 @@ function useAllMachinesShell(params: {
   attentionPromoteOnTurnEnd: boolean;
 }) {
   const isAllMachinesWindow = useMemo(() => isAllMachinesViewerWindow(), []);
+  const expandedGroupKeys = useMemo(() => {
+    if (!isAllMachinesWindow) return undefined;
+    const keys: string[] = [];
+    for (const [key, open] of Object.entries(params.navigation.directoryDisclosure.expandedByKey)) {
+      if (open) keys.push(key);
+    }
+    return keys.sort();
+  }, [isAllMachinesWindow, params.navigation.directoryDisclosure.expandedByKey]);
   const allMachinesNav = useAllMachinesNavigation({
     enabled: params.enabled && isAllMachinesWindow,
     desktopApi: params.desktopApi,
@@ -762,6 +771,7 @@ function useAllMachinesShell(params: {
     directoryFilter: params.navigation.directoryFilter,
     attentionScope: params.navigation.attentionScope,
     reactionFilter: params.navigation.reactionFilter,
+    expandedGroupKeys,
     attentionPromoteOnTurnEnd: params.attentionPromoteOnTurnEnd,
   });
   const selectedDirectoryKeys = useMemo(
@@ -786,6 +796,20 @@ function useAllMachinesShell(params: {
     params.navigation,
     selectedDirectoryKeys,
   );
+  const directoryActions = useMemo(
+    () => buildAllMachinesDirectoryActions({
+      isAllMachinesWindow,
+      consolidatedGroups: allMachinesNav.consolidatedGroups,
+      navigation: params.navigation,
+      refreshLocal: allMachinesNav.refreshLocalNow,
+    }),
+    [
+      isAllMachinesWindow,
+      allMachinesNav.consolidatedGroups,
+      params.navigation,
+      allMachinesNav.refreshLocalNow,
+    ],
+  );
   const searchExtras = {
     allMachines: isAllMachinesWindow,
     machineOptions: buildSearchMachineOptions(isAllMachinesWindow, allMachinesNav, params.health),
@@ -797,6 +821,7 @@ function useAllMachinesShell(params: {
     allMachinesNav,
     windowThreads: isAllMachinesWindow ? allMachinesNav.threads : params.navigation.threads,
     sidebarExtras,
+    directoryActions,
     searchExtras,
   };
 }
@@ -5161,7 +5186,7 @@ function DesktopAppShell(props: {
             jumpPaletteSettings={jumpPaletteSettings}
             onOpenLaunchpad={async (directory, preferredBackend) => {
               setMainView("thread");
-              await navigation.openDirectoryLaunchpad(directory, preferredBackend);
+              await allMachinesShell.directoryActions.openDirectoryLaunchpad(directory, preferredBackend);
             }}
             onOpenSettings={() => {
               openSettingsSection(undefined);
@@ -5190,7 +5215,7 @@ function DesktopAppShell(props: {
             onJumpToProject={(directory) => {
               setSidebarHiddenPersisted(false);
               setMainView("thread");
-              void navigation.openDirectoryLaunchpad(directory);
+              void allMachinesShell.directoryActions.openDirectoryLaunchpad(directory);
             }}
             onJumpToThread={(thread) => {
               setMainView("thread");
@@ -5273,18 +5298,18 @@ function DesktopAppShell(props: {
             onUnlinkThreads={navigation.unlinkThreads}
             onUpdateSubthreadOrder={navigation.updateSubthreadOrder}
             onSetSubthreadsCollapsed={navigation.setSubthreadsCollapsed}
-            onSetDirectoryPin={navigation.setDirectoryPin}
+            onSetDirectoryPin={allMachinesShell.directoryActions.setDirectoryPin}
             onSetProjectCheckoutGroup={desktopApi?.setProjectCheckoutGroup}
             onPickProjectCheckout={desktopApi?.pickDirectoryFromDisk ? async () => {
               const picked = await desktopApi.pickDirectoryFromDisk!();
               return picked.canceled ? undefined : picked.path;
             } : undefined}
-            onReorderDirectoryPins={navigation.reorderDirectoryPins}
+            onReorderDirectoryPins={allMachinesShell.directoryActions.reorderDirectoryPins}
             onSetDirectoryThreadsCollapsed={
-              navigation.setDirectoryThreadsCollapsed
+              allMachinesShell.directoryActions.setDirectoryThreadsCollapsed
             }
-            onSetDirectorySettledCollapsed={navigation.setDirectorySettledCollapsed}
-            onSetDirectorySnoozedCollapsed={navigation.setDirectorySnoozedCollapsed}
+            onSetDirectorySettledCollapsed={allMachinesShell.directoryActions.setDirectorySettledCollapsed}
+            onSetDirectorySnoozedCollapsed={allMachinesShell.directoryActions.setDirectorySnoozedCollapsed}
             onSetThreadSettled={desktopApi?.setThreadSettled ? threadPlacementActions.settle : undefined}
             onThreadPlacementUndo={threadPlacementActions.offer}
             onSetThreadSnooze={desktopApi?.setThreadSnooze ? threadPlacementActions.snooze : undefined}
@@ -5293,7 +5318,7 @@ function DesktopAppShell(props: {
             federationOwnerSettle={federationOwnerSettle}
             onSetProjectForgeAutomation={
               desktopApi?.setProjectForgeAutomation
-                ? navigation.setProjectForgeAutomation
+                ? allMachinesShell.directoryActions.setProjectForgeAutomation
                 : undefined
             }
             onListProjectHeldWakeups={navigation.listProjectHeldWakeups}
@@ -5301,7 +5326,7 @@ function DesktopAppShell(props: {
             federationOwnerForgeAutomation={federationOwnerForgeAutomation}
             peerForgeAutomationInstanceIds={peerForgeAutomationInstanceIds}
             onRemoveDirectory={(directory) =>
-              navigation.removeDirectory(directory.key)}
+              allMachinesShell.directoryActions.removeDirectory(directory)}
             onOpenForgePermissions={readRendererFederationTarget()
               ? undefined
               : (repository) => openSettingsSection("git", encodeForgeRulesRoute(repository))}

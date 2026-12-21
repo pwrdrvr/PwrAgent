@@ -49,6 +49,7 @@ export const REFRESH_DEBOUNCE_MS = 250;
 export const ALL_MACHINES_DIRECTORY_PAGE_SIZE = 50;
 export const ALL_MACHINES_LENS_PAGE_SIZE = 50;
 export const ALL_MACHINES_UNFILTERED_DIR_CAP = 25;
+export const ALL_MACHINES_MAX_CONCURRENT_DIR_QUERIES = 6;
 
 export type AllMachinesBrowseMode = "attention" | "drafts" | "inbox" | "recents" | "directories";
 
@@ -77,6 +78,14 @@ export type AllMachinesQueryParams = {
   attentionScope?: NavigationAttentionScope;
   reactionFilter?: NavigationReactionFilter;
   machineFilter?: NavigationMachineFilter;
+  /**
+   * Consolidated group keys (or raw directory keys) currently expanded in the
+   * Directories sidebar. When provided in unfiltered Directories mode, only
+   * expanded projects fetch `kind: "directory"` thread pages (on demand),
+   * avoiding eager fan-out over collapsed projects and allowing projects beyond
+   * the first 25 alphabetically to load on expand.
+   */
+  expandedGroupKeys?: readonly string[];
   /** Window-local unsent draft thread identities, resolved per owner on the Drafts lens. */
   draftIdentities?: readonly NavigationIdentity[];
   /** Whether Attention promotes a thread on turn end (defaults to true). */
@@ -298,6 +307,54 @@ function machineFilterSignature(filter: NavigationMachineFilter | undefined): st
   return [...new Set(filter.include)].sort().join(",");
 }
 
+function expandedGroupKeysSignature(keys: readonly string[] | undefined): string {
+  if (keys === undefined) return "\u0000unset";
+  if (keys.length === 0) return "";
+  return [...new Set(keys)].sort().join("\u001f");
+}
+
+/**
+ * Pre-prune directories on a legacy v1 owner (which lacks server-side v2
+ * filtering) using the required `active` / `review` counts present on every
+ * `NavigationCounts` payload.
+ */
+function canV1DirectoryMatchFilter(
+  dir: NavigationDirectoryRow,
+  filter: NavigationThreadFilter,
+): boolean {
+  if (dir.counts.total <= 0) return false;
+  const includeStates = filter.states?.include;
+  if (includeStates && includeStates.length > 0) {
+    const onlyRequiredCounters = includeStates.every((kind) => kind === "active" || kind === "review");
+    if (onlyRequiredCounters) {
+      const hasMatch = includeStates.some((kind) =>
+        kind === "active" ? dir.counts.active > 0 : dir.counts.review > 0,
+      );
+      if (!hasMatch) return false;
+    }
+  }
+  return true;
+}
+
+async function runWithConcurrency<T>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) return;
+  let index = 0;
+  const workerCount = Math.min(Math.max(1, limit), items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (index < items.length) {
+        const current = items[index]!;
+        index += 1;
+        await worker(current);
+      }
+    }),
+  );
+}
+
 /**
  * Host-independent multi-owner navigation state machine for the consolidated
  * **All Machines** viewer window.
@@ -334,11 +391,13 @@ export class AllMachinesNavigationEngine {
   private attentionScope: NavigationAttentionScope | undefined;
   private normalizedReactions: NavigationReactionFilter | undefined;
   private machineFilter: NavigationMachineFilter | undefined;
+  private expandedGroupKeys: ReadonlySet<string> | undefined;
   private draftIdentities: readonly NavigationIdentity[] = [];
   private attentionPromoteOnTurnEnd = true;
   private attentionOrderState: AttentionOrderState = createAttentionOrderState();
   private coreSig = "";
   private machineSig = "";
+  private expandedSig = "\u0000unset";
 
   private queryEpoch = 0;
   private readonly ownerGen = new Map<string, number>();
@@ -523,22 +582,32 @@ export class AllMachinesNavigationEngine {
       attentionPromoteOnTurnEnd: nextPromoteOnTurnEnd,
     });
     const nextMachineSig = machineFilterSignature(params.machineFilter);
+    const nextExpandedSig = expandedGroupKeysSignature(params.expandedGroupKeys);
 
-    if (nextCoreSig === this.coreSig && nextMachineSig === this.machineSig) {
+    if (
+      nextCoreSig === this.coreSig
+      && nextMachineSig === this.machineSig
+      && nextExpandedSig === this.expandedSig
+    ) {
       return;
     }
 
     const coreChanged = nextCoreSig !== this.coreSig;
+    const expandedChanged = nextExpandedSig !== this.expandedSig;
     const modeChanged = params.browseMode !== this.browseMode;
     this.browseMode = params.browseMode;
     this.normalizedFilter = nextNormalizedFilter;
     this.attentionScope = params.attentionScope;
     this.normalizedReactions = nextNormalizedReactions;
     this.machineFilter = params.machineFilter;
+    this.expandedGroupKeys = params.expandedGroupKeys === undefined
+      ? undefined
+      : new Set(params.expandedGroupKeys);
     this.draftIdentities = nextDraftIdentities;
     this.attentionPromoteOnTurnEnd = nextPromoteOnTurnEnd;
     this.coreSig = nextCoreSig;
     this.machineSig = nextMachineSig;
+    this.expandedSig = nextExpandedSig;
 
     if (modeChanged && params.browseMode !== "attention") {
       this.attentionOrderState = createAttentionOrderState();
@@ -558,6 +627,13 @@ export class AllMachinesNavigationEngine {
       const existing = this.ownersById.get(owner.instanceId);
       if (coreChanged || !existing || existing.queryEpoch !== this.queryEpoch) {
         void this.loadOwner(owner);
+      } else if (
+        expandedChanged
+        && this.browseMode === "directories"
+        && !this.normalizedFilter
+        && existing.hydrated
+      ) {
+        void this.loadMissingExpandedDirectories(owner, existing);
       }
     }
   }
@@ -599,6 +675,15 @@ export class AllMachinesNavigationEngine {
     for (const owner of this.buildQueriedOwners()) {
       void this.loadOwner(owner);
     }
+  }
+
+  /** Refresh only the local owner (e.g. after persisting a local pin or fold preference). */
+  refreshLocalNow(): void {
+    if (this.disposed) return;
+    const localOwner = this.buildQueriedOwners().find((owner) => owner.isLocal);
+    if (!localOwner) return;
+    this.cancelOwnerTimer(localOwner.instanceId);
+    void this.loadOwner(localOwner);
   }
 
   reopen(): void {
@@ -667,6 +752,88 @@ export class AllMachinesNavigationEngine {
     });
   }
 
+  private resolveExpandedDirectoriesForOwner(
+    owner: QueriedOwnerDescriptor,
+    ownerDirectories: readonly NavigationDirectoryRow[],
+  ): NavigationDirectoryRow[] {
+    const expanded = this.expandedGroupKeys;
+    if (!expanded) {
+      return ownerDirectories
+        .filter((d) => d.counts.total > 0)
+        .slice(0, ALL_MACHINES_UNFILTERED_DIR_CAP);
+    }
+    if (expanded.size === 0) return [];
+
+    // Consolidate with this owner's fresh directory list alongside other known
+    // owners so consolidated group keys map cleanly to this owner's raw keys.
+    const inputs: ConsolidatedProjectOwnerInput[] = [];
+    for (const candidate of this.buildQueriedOwners()) {
+      const dirs = candidate.instanceId === owner.instanceId
+        ? ownerDirectories
+        : (this.ownersById.get(candidate.instanceId)?.directories ?? []);
+      if (dirs.length === 0) continue;
+      inputs.push({
+        instanceId: candidate.instanceId,
+        isLocal: candidate.isLocal,
+        directories: dirs,
+      });
+    }
+    const groups = consolidateFederationProjects(inputs);
+    const wantedKeys = new Set<string>();
+    for (const group of groups) {
+      if (!expanded.has(group.groupKey)) continue;
+      for (const member of group.members) {
+        if (member.instanceId === owner.instanceId) {
+          wantedKeys.add(member.directoryKey);
+        }
+      }
+    }
+    return ownerDirectories.filter(
+      (dir) => dir.counts.total > 0 && (wantedKeys.has(dir.key) || expanded.has(dir.key)),
+    );
+  }
+
+  private async loadMissingExpandedDirectories(
+    owner: QueriedOwnerDescriptor,
+    existing: OwnerNavigationState,
+  ): Promise<void> {
+    const qEpoch = this.queryEpoch;
+    const oGen = this.ownerGen.get(owner.instanceId) ?? 0;
+    const expandedDirs = this.resolveExpandedDirectoriesForOwner(owner, existing.directories);
+    const missingDirs = expandedDirs.filter((dir) => !existing.threadsByDirectoryKey.has(dir.key));
+    if (missingDirs.length === 0) return;
+
+    const promoteOnTurnEnd = this.attentionPromoteOnTurnEnd;
+    let updated = false;
+
+    await runWithConcurrency(missingDirs, ALL_MACHINES_MAX_CONCURRENT_DIR_QUERIES, async (dir) => {
+      try {
+        const page = await this.runQueryWithTimeout({
+          protocol: NAVIGATION_QUERY_PROTOCOL_VERSION,
+          inventory: "owner",
+          consumer: "main-sidebar",
+          ...(owner.federationTarget ? { federationTarget: owner.federationTarget } : {}),
+          attentionView: { id: this.attentionViewId, promoteOnTurnEnd },
+          pageSize: ALL_MACHINES_DIRECTORY_PAGE_SIZE,
+          query: { kind: "directory", directoryKey: dir.key },
+        });
+        if (!this.isRunCurrent(owner.instanceId, qEpoch, oGen)) return;
+        const currentState = this.ownersById.get(owner.instanceId);
+        if (!currentState || currentState.queryEpoch !== qEpoch) return;
+        const stamped = page.entries.map((entry) => stampThreadForAllMachines(entry.row, owner));
+        currentState.threadsByDirectoryKey.set(dir.key, stamped);
+        updated = true;
+      } catch {
+        // Ignore individual expanded-directory fetch failures; stale state is
+        // tracked on full owner loads.
+      }
+    });
+
+    if (updated && this.isRunCurrent(owner.instanceId, qEpoch, oGen)) {
+      this.emit();
+    }
+  }
+
   private async loadOwner(owner: QueriedOwnerDescriptor): Promise<void> {
     const qEpoch = this.queryEpoch;
     const oGen = this.bumpOwnerGen(owner.instanceId);
@@ -717,34 +884,30 @@ export class AllMachinesNavigationEngine {
         const dirsToFetch = normalizedFilter
           ? (filterDirectories
             ? filterDirectories.filter((d) => (d.threadFilterMatchCount ?? 0) > 0)
-            : directories.filter((d) => d.counts.total > 0))
-          : directories
-              .filter((d) => d.counts.total > 0)
-              .slice(0, ALL_MACHINES_UNFILTERED_DIR_CAP);
+            : directories.filter((d) => canV1DirectoryMatchFilter(d, normalizedFilter)))
+          : this.resolveExpandedDirectoriesForOwner(owner, directories);
 
-        await Promise.all(
-          dirsToFetch.map(async (dir) => {
-            const page = await this.runQueryWithTimeout(
-              baseReq(
-                {
-                  kind: "directory",
-                  directoryKey: dir.key,
-                  ...(wired.threadFilter ? { threadFilter: wired.threadFilter } : {}),
-                },
-                ALL_MACHINES_DIRECTORY_PAGE_SIZE,
-              ),
+        await runWithConcurrency(dirsToFetch, ALL_MACHINES_MAX_CONCURRENT_DIR_QUERIES, async (dir) => {
+          const page = await this.runQueryWithTimeout(
+            baseReq(
+              {
+                kind: "directory",
+                directoryKey: dir.key,
+                ...(wired.threadFilter ? { threadFilter: wired.threadFilter } : {}),
+              },
+              ALL_MACHINES_DIRECTORY_PAGE_SIZE,
+            ),
+          );
+          if (!this.isRunCurrent(owner.instanceId, qEpoch, oGen)) return;
+          const stamped = page.entries
+            .map((entry) => stampThreadForAllMachines(entry.row, owner))
+            .filter((row) =>
+              !normalizedFilter || !wired.viewerFilters
+                ? true
+                : passesNavigationThreadFilter(row, normalizedFilter),
             );
-            if (!this.isRunCurrent(owner.instanceId, qEpoch, oGen)) return;
-            const stamped = page.entries
-              .map((entry) => stampThreadForAllMachines(entry.row, owner))
-              .filter((row) =>
-                !normalizedFilter || !wired.viewerFilters
-                  ? true
-                  : passesNavigationThreadFilter(row, normalizedFilter),
-              );
-            threadsByDirectoryKey.set(dir.key, stamped);
-          }),
-        );
+          threadsByDirectoryKey.set(dir.key, stamped);
+        });
 
         // For older v1 owners using viewer-side post-filtering, synthesize
         // per-directory match counts from the locally filtered pages so mixed
@@ -827,6 +990,19 @@ export class AllMachinesNavigationEngine {
         hydrated: true,
       });
       this.emit();
+
+      // If this owner's arrival merged a name-only or fork peer directory into
+      // an already-expanded consolidated group, hydrate those newly matched
+      // peer directories on demand.
+      if (browseMode === "directories" && !normalizedFilter && this.expandedGroupKeys?.size) {
+        for (const peerOwner of this.buildQueriedOwners()) {
+          if (peerOwner.instanceId === owner.instanceId) continue;
+          const peerState = this.ownersById.get(peerOwner.instanceId);
+          if (peerState?.hydrated && peerState.queryEpoch === this.queryEpoch) {
+            void this.loadMissingExpandedDirectories(peerOwner, peerState);
+          }
+        }
+      }
     } catch {
       if (!this.isRunCurrent(owner.instanceId, qEpoch, oGen)) return;
       const existing = this.ownersById.get(owner.instanceId);
@@ -988,6 +1164,9 @@ export class AllMachinesNavigationEngine {
       }
 
       const localMember = group.members.find((m) => m.isLocal);
+      const firstRemoteMember = !localMember
+        ? group.members.find((m) => !m.isLocal)
+        : undefined;
       directories.push({
         key: group.groupKey,
         kind: group.kind,
@@ -997,6 +1176,19 @@ export class AllMachinesNavigationEngine {
         repositoryKey: group.repositoryKey,
         repositoryKeys: group.repositoryKeys,
         ...(localMember?.row.pinnedRank ? { pinnedRank: localMember.row.pinnedRank } : {}),
+        ...(!localMember && group.kind === "directory"
+          ? {
+              localAvailability: "unconfigured" as const,
+              ...(firstRemoteMember
+                ? {
+                    peerProject: {
+                      target: { scope: "remote" as const, instanceId: firstRemoteMember.instanceId },
+                      directoryKey: firstRemoteMember.directoryKey,
+                    },
+                  }
+                : {}),
+            }
+          : {}),
         counts: group.counts,
         threadKeys: groupThreads.map((t) => threadSummaryIdentityKey(t)),
         needsAttentionCount: group.counts.active + group.counts.review,

@@ -2641,7 +2641,13 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
                     ) : null}
                   </div>
                 ) : (
-                  <p className="sidebar-empty directory-row__empty">{directory.counts ? "No threads in this directory yet." : "Loading directory counts…"}</p>
+                  <p className="sidebar-empty directory-row__empty">
+                    {directory.counts
+                      ? (directory.counts.total > 0 && "consolidatedGroup" in directory
+                          ? "Loading threads…"
+                          : "No threads in this directory yet.")
+                      : "Loading directory counts…"}
+                  </p>
                 )}
                 {/* `directory-row__empty` reads as "empty" but means "a status
                     line in a directory's lane" — the sibling above already
