@@ -22,14 +22,19 @@ export function factoryLaunchStages(
         case "review":
           return review.advance(input);
         case "verify":
-          // Refresh and Verify can be separated by a restart or an operator
-          // pause. A stored review ID alone cannot prove a live verdict.
+          // Verify authorizes before preparation, before every command and
+          // before certifying the result. Re-read the pinned verdict each time.
           try {
-            await review.validate(input);
+            return await verification.advance({
+              ...input,
+              async authorize() {
+                await review.validate(input);
+                await input.authorize();
+              },
+            });
           } catch (error) {
             return { status: "blocked", reason: error instanceof Error ? error.message : "Cannot confirm managed review." };
           }
-          return verification.advance(input);
         case "rebase":
         case "open_pr":
           return publisher.advance(input);
