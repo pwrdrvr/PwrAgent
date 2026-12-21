@@ -82,7 +82,7 @@ import {
   trackedFactoryPath,
 } from "../factory/factory-local-authority";
 import type { FactoryRun } from "@pwragent/shared/factory-autopilot";
-import { checkedPeerInventory } from "../factory/factory-setup-inventory";
+import { checkedPeerInventory, IncompleteFactoryPeerInventory } from "../factory/factory-setup-inventory";
 import { factoryModelPlan, operatorProjectSetup, type FactorySetupEnvironment, type FactorySetupOrigin } from "../factory/factory-project-setup";
 import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
 import { defaultInstanceLabel } from "../federation/federation-instance-label";
@@ -5236,7 +5236,9 @@ class DesktopAppServerService {
         });
       }).map((pending, index) => pending.catch((error: unknown) => {
         if (!warnings) throw error;
-        warnings.push(`Factory ownership inventory from ${peers[index]!.label} is missing, incomplete or oversized.`);
+        warnings.push(error instanceof IncompleteFactoryPeerInventory
+          ? error.message
+          : `Factory ownership inventory from ${peers[index]!.label} is unavailable.`);
         return [];
       }))) : [];
     const visible = projectFactoryRepoThreads({

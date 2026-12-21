@@ -35,10 +35,13 @@ import type { FactoryReviewCoverageSummary } from "@pwragent/shared/factory-revi
 import {
   FACTORY_FEDERATION_CAPABILITY,
   type FactoryLocalItem,
+  type FactoryPeerLocalItemsResponse,
 } from "@pwragent/shared/factory-workflow";
 import { parseFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { appServerService, resetAppServerServiceForTests } from "../app-server/desktop-app-server-service";
 import * as threadGitActions from "../app-server/thread-git-actions";
+import * as leaseModule from "../runtime-lease-manager";
+import { indexFactoryOwnershipThreads } from "../factory/factory-local-threads";
 import * as registryModule from "../app-server/backend-registry";
 import * as federationRuntimeModule from "../federation/federation-runtime";
 import * as desktopSettingsModule from "../settings/desktop-settings-singleton";
@@ -721,16 +724,15 @@ describe("factory-federation-peer", () => {
       expect(env.modelPlan({ decision }).holds.some((message) => message.includes("decision model"))).toBe(!named);
     });
 
-    it("checks the current delivery remote even with an obsolete cached repository identity", async () => {
+    function ownershipPeer(repositoryKey: string) {
       resetAppServerServiceForTests();
-      const key = "directory:/fixture";
       const local = appServerService as unknown as {
         resolveCanonicalRepositoryKeyForProject(key: string): Promise<string>;
         readFactoryOwnershipObservation(): Promise<() => never[]>;
         readFactoryCachedPeerOwnershipObservation(): Promise<() => never[]>;
       };
-      const inventory = vi.fn(async () => ({ items: [], deliveryOwnership: { "github.com/fixture/current": [] } }));
-      vi.spyOn(local, "resolveCanonicalRepositoryKeyForProject").mockResolvedValue("github.com/fixture/old");
+      const inventory = vi.fn<() => Promise<FactoryPeerLocalItemsResponse>>();
+      vi.spyOn(local, "resolveCanonicalRepositoryKeyForProject").mockResolvedValue(repositoryKey);
       vi.spyOn(local, "readFactoryOwnershipObservation").mockResolvedValue(() => []);
       vi.spyOn(local, "readFactoryCachedPeerOwnershipObservation").mockResolvedValue(() => []);
       vi.spyOn(registryModule, "getDesktopBackendRegistry").mockReturnValue({
@@ -739,7 +741,7 @@ describe("factory-federation-peer", () => {
       vi.spyOn(federationRuntimeModule, "getExistingDesktopFederationRuntime").mockReturnValue({
         factoryLocalIdentity: () => ({ instanceId: "local" }),
         connectedPeerTargets: () => [{
-          capabilities: [FACTORY_FEDERATION_CAPABILITY, "thread_navigation"], target: { instanceId: "remote" }, label: "peer",
+          capabilities: [FACTORY_FEDERATION_CAPABILITY, "thread_navigation"], target: { instanceId: "remote" }, label: "Harold-MBP-M5-Max / dev",
         }],
         remoteBackend: () => ({ readFactoryPeerLocalItems: inventory }),
       } as unknown as ReturnType<typeof federationRuntimeModule.getExistingDesktopFederationRuntime>);
@@ -749,6 +751,16 @@ describe("factory-federation-peer", () => {
       vi.spyOn(desktopSettingsModule, "getDesktopSettingsService").mockReturnValue({
         readFactoryDecisionBindings: async () => ({}),
       } as unknown as ReturnType<typeof desktopSettingsModule.getDesktopSettingsService>);
+      vi.spyOn(leaseModule, "getExistingRuntimeLeaseManager").mockReturnValue({
+        snapshot: () => ({ leaseHeld: true }),
+      } as unknown as ReturnType<typeof leaseModule.getExistingRuntimeLeaseManager>);
+      return inventory;
+    }
+
+    it("checks the current delivery remote even with an obsolete cached repository identity", async () => {
+      const key = "directory:/fixture";
+      const inventory = ownershipPeer("github.com/fixture/old");
+      inventory.mockResolvedValue({ items: [], deliveryOwnership: { "github.com/fixture/current": [] } });
       const remote = { host: "github.com", owner: "fixture", repo: "current" };
       await appServerService.readFactorySetupEnvironment(key, remote);
       expect(inventory).toHaveBeenCalledWith({
@@ -758,6 +770,61 @@ describe("factory-federation-peer", () => {
       expect(invalid.ownership.complete).toBe(false);
       expect(invalid.ownership.warnings.join(" ")).toMatch(/repository/i);
       expect(inventory).toHaveBeenCalledTimes(1);
+    });
+
+    it("distinguishes missing keys and the peer bound from verified absence, then recovers", async () => {
+      const key = "directory:/Users/huntharo/github/PwrAgnt";
+      const origin = { host: "github.com", owner: "pwrdrvr", repo: "PwrAgent" };
+      const repo = "github.com/pwrdrvr/pwragent";
+      const inventory = ownershipPeer(repo);
+      const rows = Array.from({ length: 101 }, (_, id) => ({
+        threadRef: `pwragent://thread/t-${id}?backend=codex`, title: "Fixture", hostLabel: "dev",
+        status: "idle" as const, branches: [], issueReferences: [], pullRequests: [],
+      }));
+      const strict = () => appServerService.readFactoryDeliveryRepoThreads(key, "local");
+      const inspect = () => appServerService.readFactorySetupEnvironment(key, origin);
+      for (const [reply, reason] of [
+        [{ items: [], deliveryOwnership: { other: [] } }, /missing.*github.com\/pwrdrvr\/pwragent/i],
+        [{ items: [], deliveryOwnership: { [repo]: [] }, truncated: true }, /truncated.*100/i],
+        [{ items: [], deliveryOwnership: { [repo]: rows } }, /101.*100/],
+      ] satisfies [FactoryPeerLocalItemsResponse, RegExp][]) {
+        inventory.mockResolvedValue(reply);
+        await expect(strict()).rejects.toThrow(/Harold-MBP-M5-Max \/ dev is incomplete/);
+        const { ownership } = await inspect();
+        expect(ownership.complete).toBe(false);
+        expect(ownership.warnings.join(" ")).toMatch(reason);
+      }
+      inventory.mockRejectedValueOnce(new Error("private transport details"));
+      const unavailable = await inspect();
+      expect(unavailable.ownership).toEqual({
+        complete: false, warnings: ["Factory ownership inventory from Harold-MBP-M5-Max / dev is unavailable."],
+      });
+      for (const count of [100, 0]) {
+        inventory.mockResolvedValue({ items: [], deliveryOwnership: { [repo]: rows.slice(0, count) } });
+        expect(await strict()).toHaveLength(count);
+        expect((await inspect()).ownership).toEqual({ complete: true, warnings: [] });
+      }
+    });
+
+    it.each([0, 100, 101])("bounds replies for %i distinct peer owners, even without a registered project", async (count) => {
+      const repo = "github.com/pwrdrvr/pwragent";
+      const local = appServerService as unknown as {
+        listLocalFactoryProjects(): Promise<FactoryProjectOption[]>;
+        readFactoryOwnershipObservation(): Promise<ReturnType<typeof indexFactoryOwnershipThreads>>;
+      };
+      const rows = Array.from({ length: count }, (_, id) => ({
+        id: `owner-${id}`, source: "codex", title: "Fixture", primaryGitRepository: repo, linkedDirectories: [],
+      } as unknown as NavigationThreadSummary));
+      vi.spyOn(local, "listLocalFactoryProjects").mockResolvedValue([]);
+      vi.spyOn(local, "readFactoryOwnershipObservation").mockResolvedValue(indexFactoryOwnershipThreads(rows));
+      vi.spyOn(registryModule, "getDesktopBackendRegistry").mockReturnValue({
+        getActiveTurnForThread: () => undefined,
+      } as unknown as ReturnType<typeof registryModule.getDesktopBackendRegistry>);
+      const response = await appServerService.readFactoryPeerLocalItemsForFederation({
+        repositoryKeys: [repo], deliveryOwnership: true,
+      });
+      expect(Boolean(response.truncated)).toBe(count > 100);
+      if (count <= 100) expect(response.deliveryOwnership?.[repo]).toHaveLength(count);
     });
 
     it("resolves untracked sidebar peer repo origin and .pwragent/factory.toml workflows without local Factory tracking", async () => {
