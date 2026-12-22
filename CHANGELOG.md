@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.6.35 - 2026-12-22
+- Desktop Startup - Fix a launch error in v1.6.34 caused by missing Cloudflare certificate dependencies in the packaged app.
+- Artifact Review - Open Antigravity thread artifacts with `/artifact` and leave inline comments before approving.
+- All Machines - Browse threads across connected computers in one window, search full thread content, and filter by directory or working tree.
+- Agent Roles and Factory - Configure Agent roles in Automations, delegate through the Chief of Staff, and set up Factory from chat. PR publication and merges now check that required reviews, approvals, and verification are current.
+- iPhone - Create threads, work with to-do cards, and read GitHub-flavored Markdown. Thread updates arrive live, and you can reply while the transcript catches up.
+- Federation - Load remote navigation and queues in batches, reuse unchanged pages, and recover transcript reads after a reconnect.
+- Providers and Diagnostics - Keep Claude turns running when optional MCP servers fail, update support for Opus 5.6 and Sonnet 5.6, and configure telemetry export from Settings.
+
 ## v1.6.34 - 2026-12-22
 - Artifact Review - Open Antigravity thread artifacts with `/artifact`, review them in a dedicated view, and leave inline comments before approving.
 - All Machines - Browse threads across connected computers in one window. Filter by directory or working tree, search across full thread content on the owning computer, and see which computer will receive your reply.
