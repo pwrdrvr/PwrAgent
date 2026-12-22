@@ -10,6 +10,7 @@ import {
   type DesktopSettingsSecretState,
   type DesktopSettingsSnapshot,
 } from "@pwragent/shared/contracts/settings";
+import { resolveActiveDictationProvider } from "../../../../shared/audio-transcription";
 
 // The providers' routes, names and on/off state live here rather than in
 // their panes, so the nav and the jump palette's Settings results can list
@@ -176,6 +177,31 @@ function localServerNav(
     : { dot: "bad", chip: "error" };
 }
 
+/** The Audio transcription nav row: green when dictation has an engine, as
+ *  the composer microphone decides it. Apple Speech runs on this Mac with no
+ *  key, so its row says "local" rather than asking for one. */
+function audioTranscriptionNav(
+  snapshot: DesktopSettingsSnapshot,
+  keyReady: boolean,
+): ModelServiceEntry["nav"] {
+  const enabled = snapshot.models.audioTranscriptionEnabled?.value;
+  if (enabled === false) return OFF_NAV;
+  const provider = snapshot.models.audioTranscriptionProvider?.value ?? "auto";
+  const appleAvailability = snapshot.models.audioTranscriptionAppleStatus?.availability;
+  const active = resolveActiveDictationProvider({
+    enabled,
+    provider,
+    appleAvailability,
+    hasOpenAiKey: keyReady,
+  });
+  if (active === "apple") return { dot: "ok", chip: "local" };
+  if (active === "openai") return { dot: "ok" };
+  if (provider !== "openai" && appleAvailability === "assets-missing") {
+    return { dot: "off", chip: "no model" };
+  }
+  return { dot: "off", chip: provider === "apple" ? "not ready" : "no key" };
+}
+
 /** Every non-harness provider, in display order. The nav and the AI
  *  Providers page both read this list, so one cannot gain a row the other
  *  lacks. `localDecisionListing` is the local server's latest model-list
@@ -219,9 +245,7 @@ export function modelServiceEntries(
       name: "Audio transcription",
       kind: "direct-api",
       keyReady: transcriptionKeyReady,
-      nav: snapshot.models.audioTranscriptionEnabled?.value === false
-        ? OFF_NAV
-        : navState(transcriptionKeyReady, undefined),
+      nav: audioTranscriptionNav(snapshot, transcriptionKeyReady),
     },
     {
       focus: EMBEDDINGS_FOCUS,
