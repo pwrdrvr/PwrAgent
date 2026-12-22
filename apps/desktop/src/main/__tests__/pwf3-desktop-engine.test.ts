@@ -964,17 +964,20 @@ it.each([false, true])("releases a partially committed batch and recovers a lost
 });
 
 it.each([false, true])("filters project candidates before counting distinct threads (gateway %s)", async routed => {
-  const { backend, owner, legacy } = await network(routed);
+  // Owners keep serving search.content for 1.6.x viewers that walk it.
+  const { client, owner, legacy } = await network(routed);
   const inventory = vi.spyOn(navigation, "loadLocalNavigationQueryIndex").mockResolvedValue({
     threads: [{ source: "claude", id: "other", projectKey: "p" },
       ...["first", "second"].map(id => ({ source: "codex", id, projectKey: "p" }))],
   } as never);
   onTestFinished(() => inventory.mockRestore());
   owner.entries.push({ id: "again", type: "message", role: "user", text: "needle", turn: { id: "old" } });
-  const result = await backend.searchThreadContent({
-    searchId: "two", request: { query: "needle", filters: { projectKeys: ["p"], backend: "codex" }, limit: 2 },
-  });
-  expect(result.results.map(row => row.threadId)).toEqual(["first", "second"]);
+  const threads: string[] = [];
+  const result = await client.history.callStream({
+    scope: { kind: "project", projectKey: "p", backend: "codex" }, query: "needle", limit: 2,
+  }, 30_000, new AbortController().signal, hit => { threads.push(hit.thread.threadId); });
+  expect(result).toEqual({ ok: true, value: { count: 2 } });
+  expect(threads).toEqual(["first", "second"]);
   expect(legacy).not.toHaveBeenCalled();
 });
 

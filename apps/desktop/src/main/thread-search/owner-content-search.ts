@@ -19,14 +19,19 @@ export class OwnerContentSearch {
     if (options.deadlineAt !== undefined && options.deadlineAt <= Date.now()) {
       throw new Error("Content search timed out.");
     }
+    if (options.signal?.aborted) throw new Error("Content search cancelled.");
     this.running.set(key, controller);
     const timer = setTimeout(() => controller.abort(new Error("Content search timed out.")),
       Math.max(0, (options.deadlineAt ?? Date.now() + 120_000) - Date.now()));
     timer.unref();
+    // The requester's session can close without sending a cancel.
+    const abandon = () => controller.abort(new Error("Content search cancelled."));
+    options.signal?.addEventListener("abort", abandon, { once: true });
     try {
       return await awaitThreadSearchRead(() => this.search(request.request, controller.signal), controller.signal);
     } finally {
       clearTimeout(timer);
+      options.signal?.removeEventListener("abort", abandon);
       this.running.delete(key);
     }
   }

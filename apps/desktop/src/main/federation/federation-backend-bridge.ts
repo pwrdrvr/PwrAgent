@@ -1777,10 +1777,22 @@ export function registerFederationBackendHandlers(params: {
     );
   }
   if (params.backend.searchThreadContent) {
-    params.router.registerHandler(FEDERATION_BACKEND_METHODS.searchThreadContent, async (envelope) =>
-      await params.backend.searchThreadContent!(envelope.params as FederationContentSearchRequest, {
+    params.router.registerHandler(FEDERATION_BACKEND_METHODS.searchThreadContent, async (envelope, peer) => {
+      // Results disclose transcript text. Recheck the admitted detail grant
+      // before replying, so a revocation during the search fails closed.
+      const connection = peer ? params.router.getConnection(peer) : undefined;
+      const session = peer ? params.detailAuthority?.(envelope, peer) : undefined;
+      const permitted = () => !!peer && !!connection && params.router.getConnection(peer) === connection
+        && params.router.authenticatesOrigin(envelope, peer) && connection.capabilities.includes("thread_detail")
+        && (session?.current().detail ?? connection.wireVersion !== 3);
+      if (!permitted()) throw new Error("Content search permission denied");
+      const result = await params.backend.searchThreadContent!(envelope.params as FederationContentSearchRequest, {
         deadlineAt: envelope.deadlineAt, requesterInstanceId: envelope.sourceInstanceId,
-      }));
+        ...(session?.signal && { signal: session.signal }),
+      });
+      if (!permitted()) throw new Error("Content search permission withdrawn");
+      return result;
+    });
   }
   if (params.backend.cancelThreadContentSearch) {
     params.router.registerHandler(FEDERATION_BACKEND_METHODS.cancelThreadContentSearch, async (envelope) =>

@@ -25,12 +25,10 @@ import {
 } from "@pwragent/shared/contracts/durable-turn-requests";
 import type { FederationCapability, FederationReceiverPermissions } from "@pwragent/shared/contracts/federation";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
-import { Pwf3CollectionId as Id, Pwf3GrantScope, WireErrorCode as E, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
-import { collections, type Dispatch, type DomainRead, type Lookup, type Receipt, type ReplayCursor, type ResourceRef, type SubscriptionChange, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
-import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import { Pwf3GrantScope, WireErrorCode as E, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
+import { type Dispatch, type DomainRead, type Lookup, type Receipt, type ReplayCursor, type ResourceRef, type SubscriptionChange, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
 import type { AppServerThreadEntry, AppServerThreadMessage } from "@pwragent/shared/contracts/normalized-app-server";
 import { qualifyThreadUrlsInText } from "@pwragent/shared/contracts/thread-link";
-import { normalizeThreadSearchLimit, type ThreadSearchResponse } from "@pwragent/shared/contracts/thread-search";
 import { MCP_RESOURCE_IMAGE_MIME_TYPES } from "@pwragent/shared/transcript-image-sources";
 import type { HistorySegment, HistoryWindow } from "../app-server/pwf3-history-projection";
 import { parseRemoteProjectRequest } from "./remote-project-input";
@@ -2103,8 +2101,6 @@ async function projectNames(read: (cursor?: Uint8Array) => Promise<{ items: { na
 // Select on every call. A backend can outlive the connection it was created
 // on, including a successful migration from the standalone listener.
 export class DesktopRemoteBackend extends FederationRemoteBackendClient {
-  private readonly searches = new Map<string, AbortController | null>();
-
   constructor(private readonly native: () => Client | undefined,
     private readonly roots: () => readonly string[], rpc: Args[0],
     transform?: Args[1], prepare?: Args[2], localId?: Args[3], preferred?: EngineResolver, pendingReads?: Args[6]) {
@@ -2575,81 +2571,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     return { backend: request.backend, threadId: request.threadId, turnId: request.turnId };
   }
 
-  override async cancelThreadContentSearch(request: Input<"cancelThreadContentSearch">) {
-    const controller = this.searches.get(request.searchId);
-    if (controller) controller.abort();
-    else if (controller === null || !this.native()) await super.cancelThreadContentSearch(request);
-  }
-
-  override async searchThreadContent(...args: Parameters<Backend["searchThreadContent"]>): Promise<ThreadSearchResponse> {
-    const client = this.native();
-    if (!client) return super.searchThreadContent(...args);
-    const [{ request, searchId }, options] = args;
-    const query = request.query?.trim() ?? "";
-    const filters = request.filters ?? {};
-    if (!query || request.contentMode === "metadata" || request.semanticMode === "required"
-      || filters.models?.length || filters.directoryIds?.length || filters.directoryPaths?.length || filters.dateRange) {
-      this.searches.get(searchId)?.abort();
-      this.searches.set(searchId, null);
-      try { return await super.searchThreadContent(...args); }
-      finally { if (this.searches.get(searchId) === null) this.searches.delete(searchId); }
-    }
-    const limit = normalizeThreadSearchLimit(request.limit);
-    const results: ThreadSearchResponse["results"] = [];
-    const deadline = options?.deadlineAt ?? Date.now() + 30000;
-    const remaining = () => Math.max(1, deadline - Date.now());
-    const task = new AbortController();
-    const signal = AbortSignal.any([task.signal, AbortSignal.timeout(remaining()), ...(options?.signal ? [options.signal] : [])]);
-    this.searches.get(searchId)?.abort();
-    this.searches.set(searchId, task);
-    let truncated = false;
-    const found = new Set<string>();
-    const search = async (scope: import("../app-server/pwf3-search-projection").SearchRequest["scope"], title?: string) => {
-      const count = unwrap(await client.history.callStream({ scope, query, limit }, remaining(), signal, hit => {
-        const { backend, threadId } = hit.thread;
-        const identityKey = JSON.stringify([backend, threadId]);
-        if (!isAppServerBackendKind(backend) || found.has(identityKey)
-          || (filters.backend && filters.backend !== "all" && filters.backend !== backend)) return;
-        if (results.length >= limit) { truncated = true; return; }
-        found.add(identityKey);
-        results.push({
-          backend, threadId, identityKey, title: title ?? threadId, source: backend, linkedDirectories: [],
-          confidence: "high", score: 1, matchReasons: [{ kind: "provider_content_match" }],
-          snippets: [{ scope: "provider_content", text: hit.excerpt, turnId: hit.turnId }],
-        });
-      }));
-      truncated ||= count.count === limit;
-    };
-    try {
-      if (filters.projectKeys?.length) {
-        for (const projectKey of filters.projectKeys) {
-          await search({ kind: "project", projectKey, ...(filters.backend && filters.backend !== "all" && { backend: filters.backend }) });
-          if (results.length >= limit) { truncated = true; break; }
-        }
-      } else {
-        // An owner-wide search has no single native selector. Use only
-        // viewer-visible identities, bounded by one inventory page.
-        const schema = collections[Id.THREAD_LIST];
-        const page = unwrap(await client.navigation.read({
-          collection_id: Id.THREAD_LIST, page_limit: 200,
-          scope_params: encodeValue(schema.scope, { kind: "lens", projection: "full", selector: { lensId: "inventory" } }),
-        }, remaining(), signal));
-        if (page.kind !== "Page") unsupported();
-        truncated = !!page.next_cursor;
-        for (const item of page.items) {
-          const { backend, threadId, title } = decodeValue(schema.item, item);
-          if (filters.backend && filters.backend !== "all" && filters.backend !== backend) continue;
-          await search({ kind: "thread", thread: { backend, threadId } }, title);
-          if (results.length >= limit) { truncated = true; break; }
-        }
-      }
-      return {
-        backend: filters.backend ?? "all", fetchedAt: Date.now(), query, filters, results, truncated,
-        contentMode: request.contentMode ?? "available", semanticMode: "disabled",
-        searchedScopes: ["provider_content"], unavailableScopes: [],
-      };
-    } finally {
-      if (this.searches.get(searchId) === task) this.searches.delete(searchId);
-    }
-  }
+  // Content search keeps the owner's full search. search.content has no
+  // owner-wide selector and no metadata matches: see
+  // docs/rfc/search-content-owner-scope.md.
 }
