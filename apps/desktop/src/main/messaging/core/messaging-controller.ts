@@ -679,13 +679,19 @@ export class MessagingController {
     await this.monitorWorkflow.startMonitoringForEnabledBindings();
   }
 
+  // Host accessors cannot be arrow functions, so each host builder reads the
+  // controller through a typed parameter; TypeScript and lint see each field
+  // it reads.
   private accessHost(): MessagingAccessHost {
-    const readController = () => this;
+    return this.accessHostFor(this);
+  }
+
+  private accessHostFor(controller: MessagingController): MessagingAccessHost {
     return {
       desktopActivityLog: (...args) => this.desktopActivityLog(...args),
       deliver: (...args) => this.deliver(...args),
       newIntentId: (...args) => this.newIntentId(...args),
-      get activeAgentMessagingOriginsByTurnKey() { return readController().activeAgentMessagingOriginsByTurnKey; },
+      get activeAgentMessagingOriginsByTurnKey() { return controller.activeAgentMessagingOriginsByTurnKey; },
       storePendingIntent: (...args) => this.storePendingIntent(...args),
       isChannelInScope: (...args) => this.isChannelInScope(...args),
     };
@@ -963,11 +969,14 @@ export class MessagingController {
   private backendEventPorts?: MessagingBackendEventHost;
 
   private inboundHost(): MessagingInboundHost {
-    const readController = () => this;
+    return this.inboundHostFor(this);
+  }
+
+  private inboundHostFor(controller: MessagingController): MessagingInboundHost {
     return this.inboundHostPorts ??= {
-      get commandHandlers() { return readController().commandHandlers; },
-      get interactionMapper() { return readController().interactionMapper; },
-      get callbackHandlers() { return readController().callbackHandlers; },
+      get commandHandlers() { return controller.commandHandlers; },
+      get interactionMapper() { return controller.interactionMapper; },
+      get callbackHandlers() { return controller.callbackHandlers; },
       presentSkillsBrowser: (...args) => this.presentSkillsBrowser(...args),
       presentUnavailableModelPicker: (...args) => this.threadSettings.presentUnavailableModelPicker(...args),
       handleReviewTextAnswer: (...args) => this.reviewWorkflow.handleReviewTextAnswer(...args),
@@ -980,30 +989,30 @@ export class MessagingController {
       requirePermission: (...args) => this.accessControl.requirePermission(...args),
       requireFullAccessReply: (...args) => this.accessControl.requireFullAccessReply(...args),
       requireRemoteScopeForBinding: (...args) => this.accessControl.requireRemoteScopeForBinding(...args),
-      get bindingService() { return readController().bindingService; },
+      get bindingService() { return controller.bindingService; },
       defaultAgentRouteBinding: (...args) => this.defaultAgentRouteBinding(...args),
-      get privateReplyClaims() { return readController().privateReplyClaims; },
+      get privateReplyClaims() { return controller.privateReplyClaims; },
       rememberHumanMessagingSource: (...args) => this.rememberHumanMessagingSource(...args),
-      get turnAdmission() { return readController().turnAdmission; },
+      get turnAdmission() { return controller.turnAdmission; },
       completePrivateReplyContinuation: (...args) => this.completePrivateReplyContinuation(...args),
       clearPendingSkillSelection: (...args) => this.clearPendingSkillSelection(...args),
       filterBindingsForChannel: (...args) => this.filterBindingsForChannel(...args),
       buildAgentMessagingOrigin: (...args) => this.buildAgentMessagingOrigin(...args),
-      get startingAgentMessagingOriginsByThreadKey() { return readController().startingAgentMessagingOriginsByThreadKey; },
+      get startingAgentMessagingOriginsByThreadKey() { return controller.startingAgentMessagingOriginsByThreadKey; },
       resolveFullAccessControls: (...args) => this.accessControl.resolveFullAccessControls(...args),
       deliverFullAccessPolicyError: (...args) => this.accessControl.deliverFullAccessPolicyError(...args),
       beginTurnPreparationActivity: (...args) => this.beginTurnPreparationActivity(...args),
       rememberQueuedAgentMessagingOrigin: (...args) => this.rememberQueuedAgentMessagingOrigin(...args),
       applySharedQueueNoticeEvent: (...args) => this.applySharedQueueNoticeEvent(...args),
       deliverQueuedTurnNotice: (...args) => this.deliverQueuedTurnNotice(...args),
-      get pdfAttachmentStore() { return readController().pdfAttachmentStore; },
+      get pdfAttachmentStore() { return controller.pdfAttachmentStore; },
       rememberAgentMessagingOrigin: (...args) => this.rememberAgentMessagingOrigin(...args),
       setActiveTurn: (...args) => this.setActiveTurn(...args),
       acceptStartedTurn: (...args) => this.turns.accept(...args),
       getActiveTurn: (...args) => this.getActiveTurn(...args),
       signalTurnActivity: (...args) => this.signalTurnActivity(...args),
       reconcileActiveTurnFromThreadStatus: (...args) => this.reconcileActiveTurnFromThreadStatus(...args),
-      get backendEventRouter() { return readController().backendEventRouter; },
+      get backendEventRouter() { return controller.backendEventRouter; },
       observeManagedTopicFromInbound: (...args) => this.monitorWorkflow.observeManagedTopicFromInbound(...args),
       requireRemoteScope: (...args) => this.accessControl.requireRemoteScope(...args),
       loadNewThreadBackendChoices: (...args) => this.newThreadWorkflow.loadNewThreadBackendChoices(...args),
@@ -1011,7 +1020,7 @@ export class MessagingController {
       resolveNewThreadBackendForSession: (...args) => this.newThreadWorkflow.resolveNewThreadBackendForSession(...args),
       ensureNewThreadProjectLaunchpad: (...args) => this.newThreadWorkflow.ensureNewThreadProjectLaunchpad(...args),
       resolveNewThreadToolUpdateMode: (...args) => this.newThreadWorkflow.resolveNewThreadToolUpdateMode(...args),
-      get streamingResponsesDefault() { return readController().streamingResponsesDefault; },
+      get streamingResponsesDefault() { return controller.streamingResponsesDefault; },
       resolveFullAccessRiskForSession: (...args) => this.accessControl.resolveFullAccessRiskForSession(...args),
       presentFullAccessRiskWarning: (...args) => this.accessControl.presentFullAccessRiskWarning(...args),
     };
@@ -1242,7 +1251,10 @@ export class MessagingController {
   }
 
   private bindingHost(): MessagingBindingHost {
-    const readController = () => this;
+    return this.bindingHostFor(this);
+  }
+
+  private bindingHostFor(controller: MessagingController): MessagingBindingHost {
     return this.bindingHostPorts ??= {
       filterBindingsForChannel: (...args) => this.filterBindingsForChannel(...args),
       storePendingIntent: (...args) => this.storePendingIntent(...args),
@@ -1255,13 +1267,13 @@ export class MessagingController {
       flushToolUpdatesForBinding: (...args) => this.flushToolUpdatesForBinding(...args),
       stopMonitoringForBinding: (...args) => this.monitorWorkflow.stopMonitoringForBinding(...args),
       isChannelInScope: (...args) => this.isChannelInScope(...args),
-      get showStreamingOptionConfig() { return readController().showStreamingOptionConfig; },
+      get showStreamingOptionConfig() { return controller.showStreamingOptionConfig; },
       contextUsageSummaryForBinding: (...args) => this.contextUsageSummaryForBinding(...args),
       responseModeForConversation: (...args) => this.inboundTurns.responseModeForConversation(...args),
       reconcileActiveTurnFromBackendStatus: (...args) => this.reconcileActiveTurnFromBackendStatus(...args),
       getBackendSummary: (...args) => this.getBackendSummary(...args),
       resolveFullAccessControls: (...args) => this.accessControl.resolveFullAccessControls(...args),
-      get streamingResponsesDefault() { return readController().streamingResponsesDefault; },
+      get streamingResponsesDefault() { return controller.streamingResponsesDefault; },
       requireRemoteScope: (...args) => this.accessControl.requireRemoteScope(...args),
       desktopActivityLog: (...args) => this.desktopActivityLog(...args),
       readOpenTodoCount: (...args) => this.todoWorkflow.readOpenTodoCount(...args),
@@ -1270,9 +1282,12 @@ export class MessagingController {
   }
 
   private callbackHost(): MessagingCallbackHost {
-    const readController = () => this;
+    return this.callbackHostFor(this);
+  }
+
+  private callbackHostFor(controller: MessagingController): MessagingCallbackHost {
     return this.callbackHostPorts ??= {
-      get commandHandlers() { return readController().commandHandlers; },
+      get commandHandlers() { return controller.commandHandlers; },
       presentDefaultAgentAssignmentBrowser: (...args) => this.browse.presentDefaultAgentAssignmentBrowser(...args),
       clearDefaultAgentAssignment: (...args) => this.clearDefaultAgentAssignment(...args),
       requireRemoteScope: (...args) => this.accessControl.requireRemoteScope(...args),
@@ -1291,10 +1306,10 @@ export class MessagingController {
       handleQuestionnaireAction: (...args) => this.pendingRequests.handleQuestionnaireAction(...args),
       handlePlanReviewAction: (...args) => this.planReviews.handleAction(...args),
       handleReviewAction: (...args) => this.reviewWorkflow.handleReviewAction(...args),
-      get turnAdmission() { return readController().turnAdmission; },
+      get turnAdmission() { return controller.turnAdmission; },
       isDisposed: () => this.disposed,
-      get queueRecoveries() { return readController().queueRecoveries; },
-      get sharedQueueNotices() { return readController().sharedQueueNotices; },
+      get queueRecoveries() { return controller.queueRecoveries; },
+      get sharedQueueNotices() { return controller.sharedQueueNotices; },
       requireRemoteScopeForBinding: (...args) => this.accessControl.requireRemoteScopeForBinding(...args),
       startPreparedInput: (...args) => this.inboundTurns.startPreparedInput(...args),
       retireQueuedTurnNotice: (...args) => this.retireQueuedTurnNotice(...args),
@@ -1312,7 +1327,7 @@ export class MessagingController {
       handleAgentPresetPicker: (...args) => this.newThreadWorkflow.handleAgentPresetPicker(...args),
       presentNewThreadBranchPicker: (...args) => this.newThreadWorkflow.presentNewThreadBranchPicker(...args),
       getBackendSummary: (...args) => this.getBackendSummary(...args),
-      get streamingResponsesDefault() { return readController().streamingResponsesDefault; },
+      get streamingResponsesDefault() { return controller.streamingResponsesDefault; },
       presentNewThreadAcpRuntimeModePicker: (...args) => this.newThreadWorkflow.presentNewThreadAcpRuntimeModePicker(...args),
       presentNewThreadPermissionsPicker: (...args) => this.newThreadWorkflow.presentNewThreadPermissionsPicker(...args),
       setNewThreadPermissions: (...args) => this.newThreadWorkflow.setNewThreadPermissions(...args),
@@ -1374,7 +1389,7 @@ export class MessagingController {
       syncConversationName: (...args) => this.bindingService.syncConversationName(...args),
       deliverInvalidStatusSelection: (...args) => this.deliverInvalidStatusSelection(...args),
       deliverStaleFullAccessWarning: (...args) => this.deliverStaleFullAccessWarning(...args),
-      get pendingFullAccessNewThreadPrompts() { return readController().inboundTurns.pendingFullAccessNewThreadPrompts; },
+      get pendingFullAccessNewThreadPrompts() { return controller.inboundTurns.pendingFullAccessNewThreadPrompts; },
       withNewThreadPromptCaptureExpiry: (...args) => this.newThreadWorkflow.withNewThreadPromptCaptureExpiry(...args),
       resolveFullAccessControls: (...args) => this.accessControl.resolveFullAccessControls(...args),
       resolveFullAccessWarning: (...args) => this.accessControl.resolveFullAccessWarning(...args),
@@ -1387,11 +1402,11 @@ export class MessagingController {
       presentTodos: (...args) => this.todoWorkflow.presentTodosCommand(...args),
       recordFullAccessPolicyViolation: (...args) => this.accessControl.recordFullAccessPolicyViolation(...args),
       queueAuditKey: (...args) => this.queueAuditKey(...args),
-      get pendingQueueAuditMessages() { return readController().pendingQueueAuditMessages; },
+      get pendingQueueAuditMessages() { return controller.pendingQueueAuditMessages; },
       agentMessagingOriginForPendingIntent: (...args) => this.agentMessagingOriginForPendingIntent(...args),
       readBackendThreadStatus: (...args) => this.readBackendThreadStatus(...args),
       reconcileActiveTurnFromBackendStatus: (...args) => this.reconcileActiveTurnFromBackendStatus(...args),
-      get privateReplyClaims() { return readController().privateReplyClaims; },
+      get privateReplyClaims() { return controller.privateReplyClaims; },
       deliverPrivateReplyButtonState: (...args) => this.deliverPrivateReplyButtonState(...args),
       completePrivateReplyContinuation: (...args) => this.completePrivateReplyContinuation(...args),
       admitTurnInput: (...args) => this.inboundTurns.admitTurnInput(...args),
@@ -1399,8 +1414,11 @@ export class MessagingController {
   }
 
   private backendEventHost(): MessagingBackendEventHost {
+    return this.backendEventHostFor(this);
+  }
+
+  private backendEventHostFor(controller: MessagingController): MessagingBackendEventHost {
     if (this.backendEventPorts) return this.backendEventPorts;
-    const readController = () => this;
     return this.backendEventPorts = {
       refreshStatusSurfacesForBackend: (...args) => this.refreshStatusSurfacesForBackend(...args),
       retireAnsweredAsyncQuestionnaires: (...args) => this.pendingRequests.retireAnsweredAsyncQuestionnaires(...args),
@@ -1421,9 +1439,9 @@ export class MessagingController {
       isPrivateResponseFallbackTurn: (...args) => this.isPrivateResponseFallbackTurn(...args),
       isPrivateReplyCompletionTurn: (...args) => this.isPrivateReplyCompletionTurn(...args),
       isAutomationTurn: (...args) => this.isAutomationTurn(...args),
-      get deliveredThreadNoticeKeys() { return readController().deliveredThreadNoticeKeys; },
+      get deliveredThreadNoticeKeys() { return controller.deliveredThreadNoticeKeys; },
       resolveToolUpdateDefaultMode: (...args) => this.bindingService.resolveToolUpdateDefaultMode(...args),
-      get toolUpdatePolicy() { return readController().toolUpdatePolicy; },
+      get toolUpdatePolicy() { return controller.toolUpdatePolicy; },
       deliverToolUpdateDelivery: (...args) => this.deliverToolUpdateDelivery(...args),
       deliverIncomingWork: (...args) => this.deliverIncomingWork(...args),
       suppressTaskMonitorLifecycle: (...args) => this.suppressTaskMonitorLifecycle(...args),
@@ -1439,14 +1457,14 @@ export class MessagingController {
       finalizeWorkingCard: (...args) => this.finalizeWorkingCard(...args),
       clearTurnProse: (...args) => this.clearTurnProse(...args),
       turnProseKey: (...args) => this.turnProseKey(...args),
-      get workingUpdateCancellationSignals() { return readController().workingUpdateCancellationSignals; },
-      get workingUpdateDeliveries() { return readController().workingUpdateDeliveries; },
-      get workingUpdateSurfaces() { return readController().workingUpdateSurfaces; },
-      get workingUpdateCancellationFailures() { return readController().workingUpdateCancellationFailures; },
+      get workingUpdateCancellationSignals() { return controller.workingUpdateCancellationSignals; },
+      get workingUpdateDeliveries() { return controller.workingUpdateDeliveries; },
+      get workingUpdateSurfaces() { return controller.workingUpdateSurfaces; },
+      get workingUpdateCancellationFailures() { return controller.workingUpdateCancellationFailures; },
       waitForAssistantStreamDeliveriesForEvent: (...args) => this.assistantStreams.waitForAssistantStreamDeliveriesForEvent(...args),
       discardAssistantStreamItemForEvent: (...args) => this.assistantStreams.discardAssistantStreamItemForEvent(...args),
       deliverAssistantStreamUpdate: (...args) => this.assistantStreams.deliverAssistantStreamUpdate(...args),
-      get privateResponses() { return readController().privateResponses; },
+      get privateResponses() { return controller.privateResponses; },
       deliverPrivateResponseFallback: (...args) => this.deliverPrivateResponseFallback(...args),
       takeBufferedAssistantTextForTerminalEvent: (...args) => this.assistantStreams.takeBufferedAssistantTextForTerminalEvent(...args),
       markAssistantMessageDelivered: (...args) => this.markAssistantMessageDelivered(...args),
@@ -1466,7 +1484,7 @@ export class MessagingController {
       renderAutomaticBindingStatus: (...args) => this.bindingService.renderAutomaticBindingStatus(...args),
       threadContextWithNameFromEvent: (...args) => this.bindingService.threadContextWithNameFromEvent(...args),
       signalTurnActivity: (...args) => this.signalTurnActivity(...args),
-      get activeAgentMessagingOriginsByTurnKey() { return readController().activeAgentMessagingOriginsByTurnKey; },
+      get activeAgentMessagingOriginsByTurnKey() { return controller.activeAgentMessagingOriginsByTurnKey; },
       completePrivateReplyContinuation: (...args) => this.completePrivateReplyContinuation(...args),
       forgetAutomationTurn: (...args) => this.forgetAutomationTurn(...args),
       forgetAgentMessagingOrigin: (...args) => this.forgetAgentMessagingOrigin(...args),

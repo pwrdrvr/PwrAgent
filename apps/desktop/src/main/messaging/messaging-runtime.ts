@@ -1155,11 +1155,13 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
         fullAccessControls: undefined,
       };
       if (!runtime) {
-        runtime = new DesktopMessagingRuntime({
+        // The connection's config loader runs only from its lifecycle, after construction.
+        const connection = new DesktopMessagingRuntime({
           ...this.options,
-          config: () => runtime?.currentConnectionConfig ?? scopedConfig,
+          config: () => connection.currentConnectionConfig ?? scopedConfig,
           connection: { id, accountId, isRegistered, storage, syncFederationEventSubscriptions: () => this.syncFederationEventSubscriptions() },
         });
+        runtime = connection;
         runtime.onBindingsChanged(() => this.broadcastBindingsChanged());
         runtime.onPlatformStatus((event) => {
           if (event.kind === "health-changed") {
