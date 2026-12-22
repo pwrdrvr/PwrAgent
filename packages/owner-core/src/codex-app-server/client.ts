@@ -9094,7 +9094,11 @@ export class CodexAppServerClient {
   private readonly archivedThreadMetadataScheduledByFilter = new Set<string>();
   private readonly archivedMetadataFailures = new Map<string, number>();
   private pinnedArchiveActiveIds?: { generation: number; ids: ReadonlySet<string> };
-  private pinnedArchiveDisplayCheck?: { ids: ReadonlySet<string>; checkedAt?: number };
+  private pinnedArchiveDisplayCheck?: {
+    ids: ReadonlySet<string>;
+    checkedAt?: number;
+    fallbacks: Map<"all" | "codex", () => void>;
+  };
   private initialized = false;
   private skillExtraRoots?: { roots: readonly string[]; registered: boolean };
   private tokenMiserActivationNegotiated = false;
@@ -11937,6 +11941,7 @@ export class CodexAppServerClient {
   /** A negative scoped check can avoid display work for these active IDs.
    * Keep it separate from the full display cache and archive authority. */
   checkPinnedNavigationArchiveDisplay(
+    scope: "all" | "codex",
     displayed: ReadonlySet<string>,
     diagnostics: JsonRpcObserverDiagnostics,
     fallback: () => void,
@@ -11952,11 +11957,19 @@ export class CodexAppServerClient {
     const previous = this.pinnedArchiveDisplayCheck;
     const cached = this.archivedThreadMetadataByFilter.get("");
     if ([...ids].some((id) => cached?.rows.has(id))) return false;
-    if (previous && [...ids].every((id) => previous.ids.has(id))
-      && (previous.checkedAt === undefined || this.isArchivedThreadMetadataFresh(previous.checkedAt))) return true;
+    if (previous && [...ids].every((id) => previous.ids.has(id))) {
+      if (previous.checkedAt === undefined) {
+        // A turn can replace this scope's active observation while leaving the
+        // probe valid. Request fallback through the most recent reader in
+        // each scope, as the registry can refuse an evicted observation.
+        previous.fallbacks.set(scope, fallback);
+        return true;
+      }
+      if (this.isArchivedThreadMetadataFresh(previous.checkedAt)) return true;
+    }
     if (previous && previous.checkedAt === undefined) return false;
 
-    const check: NonNullable<typeof this.pinnedArchiveDisplayCheck> = { ids };
+    const check: NonNullable<typeof this.pinnedArchiveDisplayCheck> = { ids, fallbacks: new Map([[scope, fallback]]) };
     this.pinnedArchiveDisplayCheck = check;
     const server = this.serverGeneration;
     setTimeout(() => {
@@ -11967,8 +11980,9 @@ export class CodexAppServerClient {
         if (overlap?.size === 0) check.checkedAt = Date.now();
         else {
           this.pinnedArchiveDisplayCheck = undefined;
-          fallback();
+          for (const requestFullRefresh of check.fallbacks.values()) requestFullRefresh();
         }
+        check.fallbacks.clear();
       };
       if (!current() || this.shouldDeferArchivedThreadMetadataRefresh()) {
         if (this.pinnedArchiveDisplayCheck === check) this.pinnedArchiveDisplayCheck = undefined;

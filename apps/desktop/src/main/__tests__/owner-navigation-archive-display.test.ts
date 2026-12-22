@@ -191,6 +191,101 @@ it.each(["unsupported", "incomplete", "same-ID title", "missing pin", "wide inve
   },
 );
 
+it("keeps a required full refresh when a second viewer joins after a turn evicts the first observation", async () => {
+  const provider = vi.spyOn(ArchiveCleanupTransport.prototype, "userAgent", "get").mockReturnValue("codex_cli_rs/0.179.0");
+  const f = await fixture();
+  try {
+    const admit = vi.spyOn(f.registry, "checkPinnedNavigationArchiveDisplay");
+    f.transport.listReply = ({ includedThreadIds }) => includedThreadIds
+      ? { result: { data: [{ id: "target", name: "Archive title", updatedAt: 2 }], nextCursor: null } } : undefined;
+    f.transport.holdNextListing(true);
+    const viewer = connectPinnedViewer(f);
+    await viewer.read(["target"]);
+    await f.transport.whenListing(true);
+    const observed = Promise.withResolvers<void>();
+    const off = f.registry.onEvent(({ notification }) => {
+      if (notification.method === "turn/started") observed.resolve();
+    });
+    try {
+      f.transport.emitNotification({ method: "turn/started", params: { threadId: "target", turnId: "new-turn", turn: { id: "new-turn" } } });
+      await observed.promise;
+    } finally { off(); }
+    await localPins(f, ["target"]);
+    expect(admit.mock.results.map(({ value }) => value)).toEqual([true, true]);
+    expect(f.cursors()).toEqual([undefined]);
+    f.transport.releaseListings(true);
+    await waitForCondition(() => f.cursors().includes("50"));
+    expect(f.cursors()).toEqual([undefined, undefined, "50"]);
+  } finally {
+    await f.close();
+    provider.mockRestore();
+  }
+});
+
+function addClaudeNavigationRows(f: Awaited<ReturnType<typeof fixture>>, count: number) {
+  const read = f.overlay.readNavigationQueryIndex.bind(f.overlay);
+  const claudeRows = Array.from({ length: count }, (_, i) => ({
+    id: `claude-${i}`, source: "claude" as const, title: `Claude ${i}`, titleSource: "explicit" as const,
+    linkedDirectories: [], inbox: { inInbox: true },
+  }));
+  vi.spyOn(f.overlay, "readNavigationQueryIndex").mockImplementation((params) => {
+    const index = read(params);
+    if (params.backend !== "codex") index.threads.push(...claudeRows);
+    return index;
+  });
+}
+
+it("does not start a Codex probe when the Pinned query is scoped to Claude", async () => {
+  const provider = vi.spyOn(ArchiveCleanupTransport.prototype, "userAgent", "get").mockReturnValue("codex_cli_rs/0.179.0");
+  const f = await fixture();
+  try {
+    addClaudeNavigationRows(f, 1);
+    await loadLocalNavigationQueryIndex({ callerReason: "owner-navigation-metadata" });
+    f.transport.listReply = ({ includedThreadIds }) => includedThreadIds ? { result: { data: [], nextCursor: null } } : undefined;
+    const page = await f.service.getNavigationQueryPage({
+      protocol: 2, consumer: "main-sidebar", inventory: "owner", backend: "claude", readReason: "pins",
+      query: { kind: "group-members", roots: [{ backend: "claude", threadId: "claude-0" }] },
+    });
+    expect(page.entries.map(({ row }) => row.id)).toEqual(["claude-0"]);
+    await flushAsync();
+    expect(f.cursors()).toEqual([]);
+  } finally {
+    await f.close();
+    provider.mockRestore();
+  }
+});
+
+it("reuses the active archive eligibility scan on an unchanged mixed-provider Pinned snapshot", async () => {
+  const provider = vi.spyOn(ArchiveCleanupTransport.prototype, "userAgent", "get").mockReturnValue("codex_cli_rs/0.179.0");
+  const f = await fixture();
+  try {
+    addClaudeNavigationRows(f, 128);
+    f.transport.listReply = ({ includedThreadIds }) => includedThreadIds ? { result: { data: [], nextCursor: null } } : undefined;
+    const viewer = connectPinnedViewer(f);
+    const state = new Map();
+    await viewer.read(["target"], state);
+    const index = await loadLocalNavigationQueryIndex({ callerReason: "federation-navigation-query", reuseSettledLive: true });
+    expect(index.threads).toHaveLength(129);
+    const descriptor = Object.getOwnPropertyDescriptor(Array.prototype, Symbol.iterator)!;
+    const iterator = Array.prototype[Symbol.iterator];
+    let fullScans = 0;
+    Object.defineProperty(Array.prototype, Symbol.iterator, {
+      ...descriptor,
+      value(this: unknown[]) {
+        if (this === index.threads) fullScans++;
+        return iterator.call(this);
+      },
+    });
+    try {
+      await viewer.read(["target"], state);
+    } finally { Object.defineProperty(Array.prototype, Symbol.iterator, descriptor); }
+    expect(fullScans).toBe(0);
+  } finally {
+    await f.close();
+    provider.mockRestore();
+  }
+});
+
 it.each([
   { cursorShape: "canonical", displayTiming: "before" },
   { cursorShape: "legacy", displayTiming: "before" },

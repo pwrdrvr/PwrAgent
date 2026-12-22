@@ -29,7 +29,7 @@ export { isExplicitSettledPrRequest } from "@pwragent/owner-core/navigation-quer
 import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import { hydrateMissingLinkedDirectoriesFromSiblingRepos } from "@pwragent/owner-core/codex-app-server/thread-directory-fallback";
 import { CODEX_THREAD_DISCOVERY_PAGE_SIZE } from "@pwragent/owner-core/codex-app-server/client";
-import { createNavigationQuerySnapshot, navigationQuerySnapshotSharedThreads, navigationSettledThreadKeys, navigationSettledThreadResolver } from "@pwragent/owner-core/navigation-query-projection";
+import { createNavigationQuerySnapshot, findLocalNavigationThread, navigationQuerySnapshotSharedThreads, navigationSettledThreadKeys, navigationSettledThreadResolver } from "@pwragent/owner-core/navigation-query-projection";
 import type { NavigationPrValidationScope, NavigationPullRequestProjection } from "@pwragent/owner-core/navigation-query-store";
 import { resolveScratchProjectsRoots } from "./scratch-projects";
 import { buildNavigationIndexMessagingBindings } from "../messaging/messaging-bindings-snapshot";
@@ -745,6 +745,24 @@ export async function loadLocalNavigationQueryIndex(params: {
   return readNavigationQueryIndex(params, display);
 }
 
+const pinnedArchiveCandidates = new WeakMap<readonly NavigationThreadSummary[], ReadonlySet<string> | null>();
+
+function activePinnedArchiveCandidates(threads: readonly NavigationThreadSummary[]): ReadonlySet<string> | null {
+  const cached = pinnedArchiveCandidates.get(threads);
+  if (cached !== undefined) return cached;
+  const ids = new Set<string>();
+  for (const thread of threads) {
+    if (thread.source === "codex") ids.add(thread.id);
+    if (ids.size > CODEX_THREAD_DISCOVERY_PAGE_SIZE
+      || thread.archivedAt !== undefined || thread.federation?.ref.target.scope === "remote") {
+      pinnedArchiveCandidates.set(threads, null);
+      return null;
+    }
+  }
+  pinnedArchiveCandidates.set(threads, ids);
+  return ids;
+}
+
 /** Pinned groups can preflight display enrichment on complete active input.
  * An archived-only provider row cannot enter this index through the display
  * cache. A same-ID archived row can change more than a title, so check the
@@ -753,30 +771,22 @@ export async function loadLocalNavigationDisplayIndex(
   request: NavigationQueryRequest,
   params: Parameters<typeof loadLocalNavigationQueryIndex>[0],
 ): Promise<NavigationQueryIndex> {
-  if (request.query.kind !== "group-members" || request.readReason !== "pins" || request.inventory === "viewer") {
+  const scope = params.backend ?? "all";
+  if (request.query.kind !== "group-members" || request.readReason !== "pins" || request.inventory === "viewer"
+    || (scope !== "all" && scope !== "codex")) {
     return loadLocalNavigationQueryIndex(params);
   }
   const archiveDisplay = new ArchiveDisplayDemand();
   const index = await loadLocalNavigationQueryIndex({ ...params, archiveDisplay });
   params.signal?.throwIfAborted();
   const fallback = () => archiveDisplay.request(params.callerReason);
-  const activeCodex = new Set<string>();
-  const roots = new Set(request.query.roots.map(({ backend, threadId, ownerInstanceId }) =>
-    ownerInstanceId === undefined || ownerInstanceId === index.localInstanceId
-      ? buildThreadIdentityKey(backend, threadId) : undefined));
-  let eligible = index.coverage?.state === "complete";
-  if (eligible) {
-    for (const thread of index.threads) {
-      if (thread.source === "codex") activeCodex.add(thread.id);
-      if (activeCodex.size > CODEX_THREAD_DISCOVERY_PAGE_SIZE
-        || thread.archivedAt !== undefined || thread.federation?.ref.target.scope === "remote") {
-        eligible = false;
-        break;
-      }
-      if (thread.codexNativeSubAgent === undefined) roots.delete(buildThreadIdentityKey(thread.source, thread.id));
-    }
-    if (eligible && !roots.size
-      && getDesktopBackendRegistry().checkPinnedNavigationArchiveDisplay?.(activeCodex, params.callerReason, fallback)) return index;
+  if (index.coverage?.state === "complete" && request.query.roots.every(({ backend, threadId, ownerInstanceId }) => {
+    if (ownerInstanceId !== undefined && ownerInstanceId !== index.localInstanceId) return false;
+    const thread = findLocalNavigationThread(index, backend, threadId);
+    return thread !== undefined && thread.codexNativeSubAgent === undefined;
+  })) {
+    const ids = activePinnedArchiveCandidates(index.threads);
+    if (ids && getDesktopBackendRegistry().checkPinnedNavigationArchiveDisplay?.(scope, ids, params.callerReason, fallback)) return index;
   }
   fallback();
   return index;
