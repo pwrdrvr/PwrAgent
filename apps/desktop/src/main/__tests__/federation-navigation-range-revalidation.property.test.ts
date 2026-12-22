@@ -17,6 +17,7 @@ import { FederationRouter } from "../federation/federation-router";
 import { FederationRpcEndpoint, type FederationRpcRequestOptions } from "../federation/federation-rpc";
 import { navigationRequestForOwner } from "../federation/federation-navigation-query";
 import { RemoteNavigationPageBaselines } from "../federation/remote-navigation-page-baselines";
+import { readFederationPinnedSnapshot, type PinnedNavigationReadState } from "../federation/federation-collection-client";
 import { NavigationWindowPageDeltas } from "../app-server/navigation-window-page-deltas";
 import { NavigationWindowQueries } from "../../renderer/src/lib/navigation-window-queries";
 import { createSimulatedClock, drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
@@ -515,4 +516,79 @@ it("serves each completed walk from one owner generation through interleaved edi
       expect(contents(pages)).toEqual(contents(await o.fresh(200)));
       expect(viewer.traffic.rpcs).toBeLessThanOrEqual(2);
     }), { numRuns: dstRunCount(4) });
+});
+
+function pinnedGroup(size: number) {
+  const o = owner(size);
+  for (let i = 1; i < size; i++) o.threads[i] = { ...o.threads[i]!, parentThreadId: "0", parentThreadBackend: "codex" };
+  o.publish();
+  return o;
+}
+
+it.each([false, true])("revalidates a 304-row pinned group after one edit (range %s)", async (range) => {
+  const o = pinnedGroup(304);
+  const viewer = o.connect();
+  const backend = { getNavigationQueryPage: viewer.raw };
+  const state: PinnedNavigationReadState = new Map();
+  const read = () => readFederationPinnedSnapshot(backend, ["codex:0"], {}, state, true, range);
+  const first = await read();
+  expect(first.threads).toHaveLength(304);
+  o.rename(250, "pinned edit");
+  viewer.clear();
+  const next = await read();
+  expect(next.threads.find(row => row.id === "250")?.title).toBe("pinned edit");
+  expect(next.threads.map(row => row.id)).toEqual(first.threads.map(row => row.id));
+  expect([viewer.traffic.rpcs, viewer.traffic.rows]).toEqual([range ? 1 : 4, 1]);
+  // An unchanged group still costs one revision acknowledgment.
+  viewer.clear();
+  expect((await read()).threads).toEqual(next.threads);
+  expect(viewer.traffic.rpcs).toBe(1);
+  expect(viewer.results[0]!.unchanged).toBe(true);
+});
+
+it("discards a pinned range batch when its head page needs a repair", async () => {
+  const o = pinnedGroup(204);
+  const viewer = o.connect();
+  const state: PinnedNavigationReadState = new Map();
+  let corrupt = false;
+  const backend = { getNavigationQueryPage: async (sent: FederationNavigationPageRequest) => {
+    const wire = await viewer.raw(sent);
+    if (!corrupt || sent.cursor || !wire.ownerPagePatch) return wire;
+    corrupt = false;
+    return { ...wire, ownerPagePatch: { ...wire.ownerPagePatch, slots: { 0: 1000 } } };
+  } };
+  const read = () => readFederationPinnedSnapshot(backend, ["codex:0"], {}, state, true, true);
+  await read();
+  o.rename(150, "repaired");
+  corrupt = true;
+  viewer.clear();
+  const next = await read();
+  expect(next.threads.find(row => row.id === "150")?.title).toBe("repaired");
+  // Batched head, its fresh repair, then each continuation of the new generation.
+  expect(viewer.traffic.rpcs).toBe(4);
+  expect(viewer.sent[1]!.ownerRange).toBeUndefined();
+});
+
+it("reads the owner for a batched pinned page that does not continue the group", async () => {
+  const o = pinnedGroup(304);
+  const viewer = o.connect();
+  const state: PinnedNavigationReadState = new Map();
+  let shift = false;
+  const backend = { getNavigationQueryPage: async (sent: FederationNavigationPageRequest) => {
+    const wire = await viewer.raw(sent);
+    if (!shift || !wire.ownerRangePages) return wire;
+    shift = false;
+    return { ...wire, ownerRangePages: wire.ownerRangePages.map(page => ({ ...page, rangeStart: page.rangeStart! + 1 })) };
+  } };
+  const read = () => readFederationPinnedSnapshot(backend, ["codex:0"], {}, state, true, true);
+  const first = await read();
+  // Full pages after the owner loses its bases, so no patch base can catch the offset.
+  viewer.reconnect();
+  o.rename(250, "shifted");
+  shift = true;
+  viewer.clear();
+  const next = await read();
+  expect(next.threads.map(row => row.id)).toEqual(first.threads.map(row => row.id));
+  expect(next.threads.find(row => row.id === "250")?.title).toBe("shifted");
+  expect(viewer.traffic.rpcs).toBe(4);
 });
