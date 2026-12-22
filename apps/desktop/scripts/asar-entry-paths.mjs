@@ -7,6 +7,15 @@ export function normalizeAsarListing(listing) {
 const windowsX64CanvasBindingRoot =
   "/node_modules/@napi-rs/canvas-win32-x64-msvc";
 
+// X.509 3.x imports asn1-schema as a peer, and asn1-schema imports asn1js
+// as a peer. Both must resolve from the packaged app's node_modules.
+const x509PeerFiles = ["@peculiar/asn1-schema", "asn1js"].flatMap((name) =>
+  ["package.json", "build/index.js"].map((file) => ({
+    entry: `/node_modules/${name}/${file}`,
+    unpacked: false,
+  })),
+);
+
 // beforePack stages these from each package's Node-API prebuilds, which are
 // themselves excluded from the package. Both loaders fall back to
 // build/Release, so a missing file here is a startup failure, not a warning.
@@ -20,13 +29,14 @@ function stagedNativeFiles(platform) {
 
 export function requiredPackagedRuntimeFiles(platform, arch) {
   const claudePackage = `@anthropic-ai/claude-agent-sdk-${platform}-${arch}`;
-  const stagedNatives = [
+  const runtimeFiles = [
     ...stagedNativeFiles(platform),
+    ...x509PeerFiles,
     { entry: `/node_modules/${claudePackage}/${platform === "win32" ? "claude.exe" : "claude"}`, unpacked: true },
   ];
-  if (platform === "win32") stagedNatives.push({ entry: "/out/main/pwragent-windows-job.exe", unpacked: true });
+  if (platform === "win32") runtimeFiles.push({ entry: "/out/main/pwragent-windows-job.exe", unpacked: true });
   if (platform !== "win32" || arch !== "x64") {
-    return stagedNatives;
+    return runtimeFiles;
   }
 
   return [
@@ -42,7 +52,7 @@ export function requiredPackagedRuntimeFiles(platform, arch) {
       entry: `${windowsX64CanvasBindingRoot}/skia.win32-x64-msvc.node`,
       unpacked: true,
     },
-    ...stagedNatives,
+    ...runtimeFiles,
   ];
 }
 
