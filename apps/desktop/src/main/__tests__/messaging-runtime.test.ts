@@ -4765,6 +4765,173 @@ describe("DesktopMessagingRuntime", () => {
       await replayUnbindModel(commands);
     });
 
+    // DST over the revoke queue's real seams. Store reads resolve late with
+    // the value they read, store revokes start late, and generated faults
+    // fail one store revoke, throw from the platform pipeline once,
+    // duplicate a peer's request envelope, or stop the owner's runtime
+    // mid-flight. Promise: every request settles; the binding is retired at
+    // most once with at most one "Thread detached"; the store agrees with
+    // what the requests reported; only an injected fault fails a request.
+    type DstFaults = { storeRevokeFailsOnce: boolean; pipelineThrowsOnce: boolean; duplicateEnvelope: boolean;
+      stopAtStep?: number };
+    type DstRequest = { via: Via; ownThread: boolean };
+
+    async function simulateRacingUnbinds(scheduler: fc.Scheduler, requests: DstRequest[], faults: DstFaults) {
+      const { drainSchedulerUntil } = await import("./helpers/dst-kit");
+      const { runtime, adapter } = await createRuntimeHarness();
+      await runtime.start();
+      const { getDesktopMessagingStore } = await import("../messaging/desktop-messaging-store");
+      const { FederationRouter } = await import("../federation/federation-router");
+      const { FederationRpcEndpoint } = await import("../federation/federation-rpc");
+      const { FEDERATION_BACKEND_METHOD_CAPABILITIES, FederationRemoteBackendClient, registerFederationBackendHandlers } =
+        await import("../federation/federation-backend-bridge");
+      const { revokeOwnedThreadMessagingBinding, revokePeerThreadMessagingBinding } =
+        await import("../messaging/thread-binding-revoke");
+      const { unbindRemoteThreadMessagingBinding } = await import("../messaging/thread-binding-revoke-federation");
+      const store = getDesktopMessagingStore();
+      await store.upsertBinding({
+        id: "binding-dst",
+        channel: { channel: "telegram", conversation: { kind: "topic", id: "topic-dst", title: "DST" } },
+        backend: "codex",
+        threadId: "t1",
+        authorizedActorIds: ["user-1"],
+        createdAt: 1,
+        updatedAt: 1,
+      });
+      const router = new FederationRouter({ localInstanceId: "owner", methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES });
+      const rpc = new FederationRpcEndpoint({ localInstanceId: "viewer", remoteInstanceId: "owner",
+        sendEnvelope: (envelope) => {
+          void router.routeEnvelope({ envelope, sourcePeerId: "viewer" });
+          if (faults.duplicateEnvelope && envelope.kind === "request") void router.routeEnvelope({ envelope, sourcePeerId: "viewer" });
+        } });
+      router.registerConnection({ peerId: "viewer", capabilities: ["turn_control"],
+        sendEnvelope: (envelope) => { rpc.receiveEnvelope(envelope); } });
+      registerFederationBackendHandlers({ router, backend: {
+        revokeThreadMessagingBindingV1: (forwarded: Parameters<typeof revokePeerThreadMessagingBinding>[1]) =>
+          revokePeerThreadMessagingBinding(runtime, forwarded),
+      } as never });
+      const owner = { scope: "remote", instanceId: "owner" } as const;
+      const viewer = {
+        connectedPeerTargets: () => [{ target: owner, capabilities: ["messaging_binding_revoke_v1", "turn_control"] as const }],
+        remoteBackend: () => new FederationRemoteBackendClient(rpc),
+      };
+
+      const getBinding = store.getBinding.bind(store);
+      const revokeBinding = store.revokeBinding.bind(store);
+      let failedRevoke = false;
+      const reads = vi.spyOn(store, "getBinding").mockImplementation((id) => scheduler.schedule(getBinding(id), "read"));
+      const writes = vi.spyOn(store, "revokeBinding").mockImplementation(async (request) => {
+        await scheduler.schedule(Promise.resolve(), "revoke");
+        if (faults.storeRevokeFailsOnce && !failedRevoke) {
+          failedRevoke = true;
+          throw new Error("disk full");
+        }
+        return await revokeBinding(request);
+      });
+      const [controller] = (runtime as unknown as { controllers: Array<{ handleBindingRevokeRequest(binding: unknown): Promise<boolean> }> })
+        .controllers;
+      if (faults.pipelineThrowsOnce && controller) {
+        const handle = controller.handleBindingRevokeRequest.bind(controller);
+        let thrown = false;
+        vi.spyOn(controller, "handleBindingRevokeRequest").mockImplementation(async (binding) => {
+          if (!thrown) {
+            thrown = true;
+            throw new Error("platform unavailable");
+          }
+          return await handle(binding);
+        });
+      }
+      adapter.delivered.length = 0;
+
+      const outcomes: Array<{ settled: boolean; revoked?: boolean; failed?: boolean }> = requests.map(() => ({ settled: false }));
+      requests.forEach((request, index) => {
+        const ask = { bindingId: "binding-dst", backend: "codex" as const, threadId: request.ownThread ? "t1" : "t2" };
+        const sent = request.via === "local"
+          ? revokeOwnedThreadMessagingBinding(runtime, ask, "ui").then((result) => result.revoked)
+          : unbindRemoteThreadMessagingBinding({ ...ask, federationTarget: owner }, owner, viewer).then((result) => result.revoked);
+        sent.then(
+          (revoked) => { outcomes[index] = { settled: true, revoked }; },
+          () => { outcomes[index] = { settled: true, failed: true }; },
+        );
+      });
+      const revokeQueue = (runtime as unknown as { bindingRevokes: Map<string, unknown> }).bindingRevokes;
+      let step = 0;
+      let stopped: Promise<void> | undefined;
+      let stopSettled = faults.stopAtStep === undefined;
+      try {
+        // A duplicated envelope's second revoke can still be running after
+        // the viewer took the first answer, so drain until the owner's queue
+        // is empty too. A queue that never empties times the drain out.
+        await drainSchedulerUntil(scheduler, () => {
+          if (step++ === faults.stopAtStep) {
+            stopped = runtime.stop().finally(() => { stopSettled = true; });
+          }
+          return stopSettled && outcomes.every((outcome) => outcome.settled) && revokeQueue.size === 0;
+        }, 2_000);
+        await stopped;
+        reads.mockRestore();
+        writes.mockRestore();
+        const stored = await store.getBinding("binding-dst");
+        const revokes = outcomes.filter((outcome) => outcome.revoked).length;
+        const failures = outcomes.filter((outcome) => outcome.failed).length;
+        const resolvedOwn = requests.some((request, index) => request.ownThread && outcomes[index]!.revoked !== undefined);
+        const detached = adapter.delivered.filter((intent) => (intent as { title?: string }).title === "Thread detached").length;
+        // A duplicated envelope is a retry the viewer never sees: when the
+        // first copy fails on the injected store fault, the viewer keeps that
+        // answer while the second copy retires the binding.
+        const unseenRetry = faults.duplicateEnvelope
+          && requests.some((request, index) => request.via === "federated" && request.ownThread && outcomes[index]!.failed);
+        expect({
+          atMostOneRevoke: revokes <= 1,
+          atMostOneDetached: detached <= 1,
+          storeAgrees: revokes === 1 ? Boolean(stored?.revokedAt) : !stored?.revokedAt || unseenRetry,
+          ownThreadResolvedMeansRetired: !resolvedOwn || Boolean(stored?.revokedAt),
+          otherThreadNeverRevokes: requests.every((request, index) => request.ownThread || outcomes[index]!.revoked !== true),
+          onlyInjectedFailures: failures <= (faults.storeRevokeFailsOnce ? 1 : 0),
+        }).toEqual({
+          atMostOneRevoke: true, atMostOneDetached: true, storeAgrees: true, ownThreadResolvedMeansRetired: true,
+          otherThreadNeverRevokes: true, onlyInjectedFailures: true,
+        });
+      } finally {
+        reads.mockRestore();
+        writes.mockRestore();
+        if (!stopped) await runtime.stop();
+      }
+    }
+
+    const dstRequests = fc.array(fc.record({ via: fc.constantFrom<Via>("local", "federated"), ownThread: fc.boolean() }),
+      { minLength: 1, maxLength: 4 });
+    const dstFaults: fc.Arbitrary<DstFaults> = fc.record({
+      storeRevokeFailsOnce: fc.boolean(),
+      pipelineThrowsOnce: fc.boolean(),
+      duplicateEnvelope: fc.boolean(),
+      stopAtStep: fc.option(fc.nat({ max: 12 }), { nil: undefined }),
+    }, { requiredKeys: ["storeRevokeFailsOnce", "pipelineThrowsOnce", "duplicateEnvelope"] });
+
+    // Shrunk inputs, each replayed over a few generated schedules. Two clicks
+    // in this window retired the chip twice before revokes queued per
+    // binding. A peer's duplicated request after a failed store write showed
+    // that the second copy can outlive the viewer's answer and retire the
+    // binding the viewer was told stayed bound.
+    it.each<[string, DstRequest[], DstFaults]>([
+      ["two clicks in this window", [{ via: "local", ownThread: true }, { via: "local", ownThread: true }],
+        { storeRevokeFailsOnce: false, pipelineThrowsOnce: false, duplicateEnvelope: false }],
+      ["a peer's duplicated request after a failed store write", [{ via: "federated", ownThread: true }],
+        { storeRevokeFailsOnce: true, pipelineThrowsOnce: false, duplicateEnvelope: true, stopAtStep: 0 }],
+    ])("settles racing Unbinds once for %s", async (_name, requests, faults) => {
+      const { dstRunCount } = await import("./helpers/dst-kit");
+      await fc.assert(fc.asyncProperty(fc.scheduler(), (scheduler) => simulateRacingUnbinds(scheduler, requests, faults)), {
+        numRuns: dstRunCount(3),
+      });
+    });
+
+    it("settles racing Unbinds once under scheduled store, pipeline and transport faults", async () => {
+      const { dstRunCount } = await import("./helpers/dst-kit");
+      await fc.assert(fc.asyncProperty(fc.scheduler(), dstRequests, dstFaults, simulateRacingUnbinds), {
+        numRuns: dstRunCount(5),
+      });
+    }, 120_000);
+
     it("revokes exactly the named thread's chips across binds, Unbinds and archives", async () => {
       await fc.assert(fc.asyncProperty(fc.array(modelCommand, { minLength: 1, maxLength: 12, size: "max" }), replayUnbindModel), {
         numRuns: Number(process.env.MBT_RUNS ?? 5),
