@@ -742,12 +742,12 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       return session && get(session).navigation;
     },
     terminalExited(peer: string, id: string, side: "owner" | "viewer") {
+      const key = terminalKey(peer, id);
+      if (side === "viewer") requestedSizes.delete(key);
       const session = realtime.resolve(peer);
       if (!session) return;
       const state = get(session);
       const index = side === "owner" ? state.ownerStreams : state.viewerStreams;
-      const key = terminalKey(peer, id);
-      if (side === "viewer") requestedSizes.delete(key);
       const stream = index.get(key);
       if (stream === undefined) return;
       index.delete(key);
@@ -937,8 +937,11 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         },
         async close(request) {
           const streamId = lookup(request.sessionId);
-          await legacy().close(request);
-          requestedSizes.delete(terminalKey(peer, request.sessionId));
+          try {
+            await legacy().close(request);
+          } finally {
+            requestedSizes.delete(terminalKey(peer, request.sessionId));
+          }
           if (streamId && viewerStreams.get(terminalKey(peer, request.sessionId)) === streamId) {
             realtime.stop(session, streamId);
             viewerStreams.delete(terminalKey(peer, request.sessionId));
