@@ -923,6 +923,7 @@ describe("factory-federation-peer", () => {
       });
       expect(readPolicySpy).toHaveBeenCalledWith("/Users/m2max/sidebar/PwrAgnt");
       expect(policies.get(untrackedKey)?.workflow?.name).toBe("Repo Custom");
+      expect(policies.get(untrackedKey)?.workflow?.steps).toHaveLength(3);
 
       const ctx = await service.resolveOwnedFactoryProjectContext(
         untrackedKey,
