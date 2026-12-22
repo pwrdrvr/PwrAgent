@@ -908,15 +908,16 @@ export class Pwf3ObservabilityHub {
 
     const peersTruncated = allPeers.length > MAX_TELEMETRY_PEERS_RESULT;
     const peers = allPeers.slice(0, MAX_TELEMETRY_PEERS_RESULT);
-    if (this.otlp) {
-      for (const peer of peers) peer.otlpPeer = knownFederationPeerAlias(peer.peerId);
-    }
     // Navigation groups name a peer by its process-lifetime OTLP alias.
+    // Summarize first: it can allocate the alias `peers` then reports.
     const recentTraffic60s = summarizeFederationTrafficHistory(
       { peerId: filterPeer, limit: params.topTalkersLimit, localInstanceId: params.health.instanceId,
         peerAlias: federationPeerAlias },
       capturedAt,
     );
+    if (this.otlp) {
+      for (const peer of peers) peer.otlpPeer = knownFederationPeerAlias(peer.peerId);
+    }
 
     const localAppVersion = sanitizeFederationAppVersion(params.localAppVersion);
     const localBuild = sanitizeFederationBuildInfo(params.localBuild);

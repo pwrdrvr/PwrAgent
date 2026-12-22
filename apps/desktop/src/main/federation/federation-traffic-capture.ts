@@ -155,7 +155,8 @@ export class FederationTrafficHistory {
     const navigation = summary.protocol === "legacy"
       ? navigationTrafficFrame(direction, fields, summary.wireBytes) : undefined;
     const json = JSON.stringify({ at: now, direction, ...bounded });
-    const bytes = Buffer.byteLength(json);
+    // The retained navigation frame counts against the same budget.
+    const bytes = Buffer.byteLength(json) + (navigation ? Buffer.byteLength(JSON.stringify(navigation)) : 0);
     if (bytes > this.maxBytes) { this.dropped += 1; return; }
     while (this.records.size >= this.maxRecords || this.bytes + bytes > this.maxBytes) {
       this.removeOldest();

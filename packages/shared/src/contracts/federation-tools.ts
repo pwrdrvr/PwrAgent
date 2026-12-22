@@ -498,7 +498,10 @@ export type FederationTelemetryNavigationGroup = FederationTelemetryNavigationCo
   page: "first" | "continuation";
 };
 
-/** Bounded, content-free accounting of the same 60-second frame window. */
+/**
+ * Bounded, content-free accounting of the same 60-second frame window.
+ * Totals sum every link: a read this gateway relays counts once on each hop.
+ */
 export type FederationTelemetryNavigationSummary = FederationTelemetryNavigationCounts & {
   groups: FederationTelemetryNavigationGroup[];
   truncated: boolean;
