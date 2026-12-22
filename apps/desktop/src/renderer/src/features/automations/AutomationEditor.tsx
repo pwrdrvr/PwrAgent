@@ -31,7 +31,7 @@ import type {
   MessagingConversationKind,
   MessagingSenderSuggestion,
 } from "@pwragent/shared/contracts/messaging";
-import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import type { NavigationQuery, NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import {
   AUTOMATION_COALESCE_WINDOW_SECONDS_OPTIONS,
   AUTOMATION_RUN_RATE_PER_HOUR_OPTIONS,
@@ -50,7 +50,13 @@ import {
 } from "@pwragent/shared/contracts/automations";
 import { buildThreadIdentityKey, parseThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import type { DesktopApi } from "../../lib/desktop-api";
-import { readRendererFederationTarget } from "../../lib/federation-window";
+import { offlinePeerFailure } from "../../lib/federation-error";
+import { readRendererFederationLabel, readRendererFederationTarget } from "../../lib/federation-window";
+import {
+  isNavigationPeerUnavailable,
+  navigationPageErrorKind,
+  type NavigationPageState,
+} from "../../lib/navigation-query-state";
 import { useNavigationQueryResource } from "../../lib/useNavigationQueryResource";
 import { useDismissOnOutsidePointer } from "../../lib/useDismissOnOutsidePointer";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
@@ -238,6 +244,29 @@ function useDismissablePicker(open: boolean, setOpen: (open: boolean) => void) {
   return ref;
 }
 
+/**
+ * What a failed directory read tells the operator, never the owner's raw
+ * message. An update can't be retried; anything else can.
+ */
+function directoryReadFailureCopy(
+  state: Pick<NavigationPageState, "error" | "errorCode" | "errorDetail">,
+  read: "search" | "first" | "later",
+  ownerLabel = readRendererFederationLabel(),
+): { message: string; retryable: boolean } {
+  if (isNavigationPeerUnavailable(state.error, state.errorCode)) {
+    const owner = offlinePeerFailure(state.error)?.label ?? ownerLabel;
+    return { message: `${owner ?? "The other instance"} is offline.`, retryable: true };
+  }
+  const kind = navigationPageErrorKind(state.error, state.errorCode, state.errorDetail);
+  if (kind === "owner-upgrade") return { message: "Update the other instance to search its directories.", retryable: false };
+  if (kind === "viewer-upgrade") return { message: "Update PwrAgent to search these directories.", retryable: false };
+  return {
+    message: read === "later" ? "Couldn’t load more directories."
+      : read === "search" ? "Couldn’t search directories." : "Couldn’t load directories.",
+    retryable: true,
+  };
+}
+
 function WorkingDirectoryPicker({ desktopApi, directories, cwd, savedPath, select, browse }: {
   desktopApi?: DesktopApi;
   directories?: NavigationDirectorySummary[];
@@ -250,6 +279,13 @@ function WorkingDirectoryPicker({ desktopApi, directories, cwd, savedPath, selec
   const [filter, setFilter] = useState("");
   const [selected, setSelected] = useState<NavigationDirectorySummary>();
   const [previous, setPrevious] = useState<NavigationDirectorySummary[]>([]);
+  // Whether the last read we asked for continued the page. A new query or a
+  // reopened picker starts from the first page.
+  const [continued, setContinued] = useState(false);
+  const openChanged = useCallback((next: boolean) => {
+    setOpen(next);
+    setContinued(false);
+  }, []);
   const ownerSearch = !!desktopApi?.getNavigationQueryPage;
   const federationTarget = readRendererFederationTarget();
   // Resolve the stored path independently so browsing never changes its label.
@@ -260,33 +296,64 @@ function WorkingDirectoryPicker({ desktopApi, directories, cwd, savedPath, selec
       query: { kind: "directory-index", paths: [savedPath] }, pageSize: 1,
     } : undefined,
   });
+  // The owner's index is in label order. With no query, ask for its recency
+  // ranking so the first rows are the most recently updated directories.
+  const query: NavigationQuery = filter.trim()
+    ? { kind: "directory-index", filter }
+    : { kind: "directory-index", match: "mention" };
   const inventory = useNavigationQueryResource({
     desktopApi, active: open,
     request: ownerSearch ? {
-      protocol: 2, consumer: "settings", federationTarget,
-      query: { kind: "directory-index", filter }, pageSize: 100,
+      protocol: 2, consumer: "settings", federationTarget, query, pageSize: 100,
     } : undefined,
   });
-  const state = inventory.state;
-  const page = state?.request.query.kind === "directory-index" && state.request.query.filter === filter
-    ? state.page : undefined;
+  // Until the effect adopts a new query, the published state is the last one's.
+  const current = inventory.state && JSON.stringify(inventory.state.request.query) === JSON.stringify(query)
+    ? inventory.state : undefined;
+  const page = current?.page;
+  const failed = current?.error !== undefined && !inventory.loading;
+  const laterPage = failed && continued && !!page;
   useEffect(() => {
     if (page) setPrevious(page.directories ?? []);
   }, [page]);
-  const rows = ownerSearch ? (page ? page.directories ?? [] : previous) : directories ?? [];
+  // A failed later page keeps what loaded. A failed search or first page
+  // shows no rows: the last query's rows don't answer this one.
+  const rows = !ownerSearch ? directories ?? []
+    : failed ? laterPage ? page?.directories ?? [] : []
+      : page ? page.directories ?? [] : previous;
+  const failure = failed && current ? directoryReadFailureCopy(current, laterPage ? "later" : filter.trim() ? "search" : "first")
+    : undefined;
   const value = selected?.path === cwd ? selected
     : saved.state?.page?.directories?.find(row => row.path === cwd || row.checkoutPaths?.includes(cwd))
       ?? rows.find(row => row.path === cwd);
   return <ProjectPicker
     directories={rows}
     value={value}
-    onOpenChange={setOpen}
-    onQueryChange={setFilter}
+    onOpenChange={openChanged}
+    onQueryChange={next => {
+      setFilter(next);
+      setContinued(false);
+    }}
     ownerPage={ownerSearch ? {
-      pending: !page || inventory.loading,
-      loadMore: page?.nextCursor && !inventory.loading ? () => void inventory.loadMore() : undefined,
+      pending: !failed && (!page || inventory.loading),
+      loadMore: page?.nextCursor && !inventory.loading ? () => {
+        setContinued(true);
+        void inventory.loadMore();
+      } : undefined,
+      failure: failure && {
+        message: failure.message,
+        laterPage,
+        // The same request again: the same query, or the same cursor.
+        retry: failure.retryable ? () => {
+          if (laterPage) {
+            void inventory.loadMore();
+          } else {
+            setContinued(false);
+            void inventory.refresh();
+          }
+        } : undefined,
+      },
     } : undefined}
-    pickError={state?.error}
     onSelect={directory => {
       if (!directory.path) return;
       setSelected(directory);

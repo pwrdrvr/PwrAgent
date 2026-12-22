@@ -64038,6 +64038,47 @@ button.composer__subthread-source-parent:hover {
   font-size: calc(12px + var(--menu-text-offset));
 }
 
+/* A failed directory read reads like the empty state, with a text-button
+   retry. In the list's place it takes the list's space, so "Add directory…"
+   stays at the bottom; after a later page it follows the loaded rows. */
+.project-picker__read-failure {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  align-items: baseline;
+  column-gap: 8px;
+  padding-right: 12px;
+}
+
+.project-picker__read-failure--list {
+  flex: 1 1 0;
+}
+
+.project-picker__read-failure .project-picker__empty {
+  margin: 0;
+}
+
+.project-picker__retry {
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: calc(12px + var(--menu-text-offset));
+  cursor: pointer;
+}
+
+.project-picker__retry:hover {
+  color: var(--accent-bright);
+}
+
+.project-picker__retry:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
 .project-picker__error {
   flex: 0 0 auto;
   margin: 4px 8px 6px;

@@ -7,8 +7,9 @@ import type {
   AutomationRunSummary,
   GetAutomationRunArtifactResponse,
 } from "@pwragent/shared/contracts/automations";
-import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import type { NavigationQueryRequest, NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { DesktopApi } from "../../../lib/desktop-api";
+import { navigationQueryFixture } from "../../../test/navigation-query-fixture";
 import { DataTooltipLayer } from "../../../lib/DataTooltipLayer";
 import { AutomationsScreen } from "../AutomationsScreen";
 import { ThreadProviderCatalogsContext } from "../../../lib/thread-provider-label";
@@ -472,6 +473,191 @@ describe("automation working directory inventory", () => {
     await within(list).findByRole("option", { name: /Project 99/ });
     fireEvent.scroll(list, { target: { scrollTop: 1000 } });
     await within(list).findByRole("option", { name: /Project 100/ });
+  });
+});
+
+describe("automation working directory picker against an owner index", () => {
+  // The owner's index is in label order (`buildNavigationDirectorySummaries`).
+  // Activity follows a different order, and the two most recent directories
+  // sit past the first page of 100.
+  const index = Array.from({ length: 102 }, (_, position) => ({
+    key: "d" + position,
+    kind: "directory" as const,
+    label: "Project " + String(position).padStart(3, "0"),
+    path: "/work/project-" + String(position).padStart(3, "0"),
+    latestUpdatedAt: position >= 100 ? 1_000 + position : (position * 41) % 100,
+  })).sort((left, right) => left.label.localeCompare(right.label));
+  const rawRejection = "Error invoking remote method 'navigation:query-page': NavigationQueryError: navigation_invalid_request";
+
+  function owner(script: Record<string, () => Promise<void>> = {}) {
+    return vi.fn(async (request: NavigationQueryRequest) => {
+      const query = request.query.kind === "directory-index" ? request.query : undefined;
+      const gate = script[`${query?.filter ?? ""}@${request.cursor ?? ""}`];
+      if (gate) await gate();
+      const directories = query?.paths ? index.filter(row => query.paths?.includes(row.path)) : index;
+      return navigationQueryFixture(request, { directories });
+    });
+  }
+
+  async function openPicker(read: ReturnType<typeof owner>, saved?: string) {
+    const api = {
+      listAutomations: async () => ({ automations: [{ ...automation, executionProfile: { cwd: saved } }] }),
+      getNavigationQueryPage: read,
+    } as unknown as DesktopApi;
+    render(<AutomationsScreen desktopApi={api} threads={[thread]} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+    fireEvent.click(screen.getByText(/^Advanced settings/));
+    fireEvent.click(await screen.findByRole("button", { name: saved ? /^Project: / : "Choose a project" }));
+    return screen.getByRole("listbox", { name: "Tracked directories" });
+  }
+
+  const names = (list: HTMLElement) => within(list).queryAllByRole("option")
+    .map(option => option.querySelector(".project-picker__row-name")?.textContent);
+
+  const header = () => document.querySelector(".project-picker__section")?.textContent ?? null;
+  const failOnce = (message: string) => {
+    let failed = false;
+    return async () => {
+      if (failed) return;
+      failed = true;
+      throw new Error(message);
+    };
+  };
+
+  it("lists the ten most recently updated directories first with no query, then pages the rest", async () => {
+    const recent = [...index].sort((left, right) => right.latestUpdatedAt - left.latestUpdatedAt)
+      .slice(0, 10).map(row => row.label);
+    // The oracle differs from label order and reaches past the first page.
+    expect(recent).not.toEqual(index.slice(0, 10).map(row => row.label));
+    expect(recent.slice(0, 4)).toEqual(["Project 101", "Project 100", "Project 039", "Project 078"]);
+    const list = await openPicker(owner());
+    await waitFor(() => expect(names(list).length).toBeGreaterThanOrEqual(10));
+    expect(names(list).slice(0, 10)).toEqual(recent);
+    expect(header()).toBe("Recent directories");
+    fireEvent.scroll(list, { target: { scrollTop: 10_000 } });
+    await waitFor(() => expect(names(list)).toHaveLength(102));
+    expect(new Set(names(list)).size).toBe(102);
+  });
+
+  it("keeps a filtered owner search in label order and the saved off-page directory", async () => {
+    const read = owner();
+    const list = await openPicker(read, "/work/project-101");
+    expect(screen.getByRole("button", { name: "Project: Project 101" })).toBeInTheDocument();
+    fireEvent.change(screen.getByPlaceholderText("Find a directory"), { target: { value: "project-10" } });
+    await waitFor(() => expect(names(list)).toEqual(["Project 100", "Project 101"]));
+    expect(header()).toBe("Matching directories");
+    expect(read.mock.calls.some(([request]) => request.query.kind === "directory-index"
+      && request.query.filter === "project-10" && !request.query.match && request.pageSize === 100)).toBe(true);
+    fireEvent.change(screen.getByPlaceholderText("Find a directory"), { target: { value: "missing" } });
+    await screen.findByText("No matches.");
+    expect(header()).toBeNull();
+  });
+
+  it("settles a rejected search with an alert and Try again, and recovers on the next keystroke", async () => {
+    const read = owner({ "orchard@": failOnce(rawRejection) });
+    const list = await openPicker(read);
+    await waitFor(() => expect(names(list).length).toBeGreaterThan(0));
+    const input = screen.getByPlaceholderText("Find a directory");
+    fireEvent.change(input, { target: { value: "orchard" } });
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Couldn’t search directories.");
+    // The search never returned: it is not empty, and older rows don't answer it.
+    expect(names(list)).toEqual([]);
+    expect(list).toHaveAttribute("aria-busy", "false");
+    expect(list).toHaveAttribute("hidden");
+    expect(list.previousElementSibling).toContainElement(alert);
+    expect(screen.queryByText("No matches.")).toBeNull();
+    expect(header()).toBeNull();
+    expect(document.querySelector(".project-picker__error")).toBeNull();
+    expect(document.body.textContent).not.toContain("Error invoking remote method");
+
+    const searches = () => read.mock.calls.map(([request]) => request)
+      .filter(request => request.query.kind === "directory-index" && request.query.filter === "orchard");
+    expect(searches()).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    // The same request again; this time the owner answers, and nothing matches.
+    await screen.findByText("No matches.");
+    expect(searches()).toHaveLength(2);
+    expect(searches()[1]).toMatchObject({ query: searches()[0].query, cursor: undefined });
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    fireEvent.change(input, { target: { value: "project-05" } });
+    await waitFor(() => expect(names(list)).toEqual(["Project 050", "Project 051", "Project 052",
+      "Project 053", "Project 054", "Project 055", "Project 056", "Project 057", "Project 058", "Project 059"]));
+    expect(list).toHaveAttribute("aria-busy", "false");
+    expect(list).not.toHaveAttribute("hidden");
+  });
+
+  it("drops a rejection for a query that a newer one has replaced", async () => {
+    const stale = Promise.withResolvers<void>();
+    const list = await openPicker(owner({
+      "late@": async () => {
+        await stale.promise;
+        throw new Error(rawRejection);
+      },
+    }));
+    await waitFor(() => expect(names(list).length).toBeGreaterThan(0));
+    const input = screen.getByPlaceholderText("Find a directory");
+    fireEvent.change(input, { target: { value: "late" } });
+    fireEvent.change(input, { target: { value: "project-05" } });
+    await waitFor(() => expect(names(list)).toHaveLength(10));
+    await act(async () => {
+      stale.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(names(list)).toHaveLength(10);
+    expect(list).toHaveAttribute("aria-busy", "false");
+  });
+
+  it("retries a rejected first page with no query", async () => {
+    const list = await openPicker(owner({ "@": failOnce(rawRejection) }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn’t load directories.");
+    expect(screen.queryByText("No tracked directories yet.")).toBeNull();
+    expect(list).toHaveAttribute("aria-busy", "false");
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(names(list)).toHaveLength(100));
+    expect(names(list)[0]).toBe("Project 101");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("keeps loaded rows when a later page is rejected and retries that page", async () => {
+    const read = owner({ "@100": failOnce(rawRejection) });
+    const list = await openPicker(read);
+    await waitFor(() => expect(names(list)).toHaveLength(100));
+    fireEvent.scroll(list, { target: { scrollTop: 10_000 } });
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Couldn’t load more directories.");
+    expect(list.nextElementSibling).toContainElement(alert);
+    expect(names(list)).toHaveLength(100);
+    expect(header()).toBe("Recent directories");
+    expect(list).toHaveAttribute("aria-busy", "false");
+    expect(document.body.textContent).not.toContain("Error invoking remote method");
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(names(list)).toHaveLength(102));
+    expect(read.mock.calls.filter(([request]) => request.cursor === "100")).toHaveLength(2);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it.each([
+    ["an owner that needs an update",
+      "Error invoking remote method 'navigation:query-page': Error: navigation_upgrade_required: Upgrade the owning instance to read directories.",
+      "Update the other instance to search its directories.", false],
+    ["a viewer that needs an update",
+      "Error invoking remote method 'navigation:query-page': Error: This instance does not support directory reads. Upgrade it to continue.",
+      "Update PwrAgent to search these directories.", false],
+    ["an offline owner with a name",
+      "Error invoking remote method 'navigation:query-page': Error: Federation peer “Studio Mac” is not connected.",
+      "Studio Mac is offline.", true],
+    ["an offline owner without a name",
+      "Error invoking remote method 'navigation:query-page': Error: Target federation peer is not connected.",
+      "The other instance is offline.", true],
+  ])("names %s in plain words", async (_case, message, copy, retry) => {
+    await openPicker(owner({ "orchard@": async () => { throw new Error(message); } }));
+    fireEvent.change(screen.getByPlaceholderText("Find a directory"), { target: { value: "orchard" } });
+    expect(await screen.findByRole("alert")).toHaveTextContent(copy);
+    expect(screen.queryAllByRole("button", { name: "Try again" })).toHaveLength(retry ? 1 : 0);
+    expect(document.body.textContent).not.toContain("Error invoking remote method");
   });
 });
 

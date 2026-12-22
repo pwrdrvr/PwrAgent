@@ -41,7 +41,15 @@ export type ProjectPickerProps = {
   /** Optional owner-side search for a bounded directory page. */
   onQueryChange?: (query: string) => void;
   /** The owner filters before paging. Keep the last page visible during a search. */
-  ownerPage?: { pending: boolean; loadMore?: () => void };
+  ownerPage?: {
+    pending: boolean;
+    loadMore?: () => void;
+    /**
+     * A read that failed is not an empty answer. Its message takes the list's
+     * place, or follows the loaded rows when a later page failed.
+     */
+    failure?: { message: string; laterPage: boolean; retry?: () => void };
+  };
   /** Disabled while a thread is being materialized, etc. */
   disabled?: boolean;
   /** Inline error string from the most-recent register attempt. */
@@ -167,6 +175,23 @@ export function ProjectPicker(props: ProjectPickerProps): ReactElement {
     ? props.directories.filter(isPickable)
     : projectPickerRows(props.directories, query), [paged, props.directories, query]);
 
+  const failure = props.ownerPage?.failure;
+  const listFailed = failure !== undefined && !failure.laterPage;
+  // An owner-paged list names what it shows and has no heading without rows.
+  const sectionLabel = !paged ? "Recent directories"
+    : sorted.length === 0 ? undefined
+      : query.trim() ? "Matching directories" : "Recent directories";
+  const failureBlock = failure ? (
+    <div className={`project-picker__read-failure${listFailed ? " project-picker__read-failure--list" : ""}`}>
+      <p role="alert" className="project-picker__empty">{failure.message}</p>
+      {failure.retry ? (
+        <button type="button" className="project-picker__retry" onClick={failure.retry}>
+          Try again
+        </button>
+      ) : null}
+    </div>
+  ) : null;
+
   const buttonLabel = props.value ? formatLabel(props.value) : props.emptyLabel ?? SCRATCH_WORKSPACE_LABEL;
   const isEmpty = !props.value;
 
@@ -256,19 +281,21 @@ export function ProjectPicker(props: ProjectPickerProps): ReactElement {
             </button>
           ) : null}
 
-          <div className="project-picker__section">Recent directories</div>
+          {sectionLabel ? <div className="project-picker__section">{sectionLabel}</div> : null}
+          {listFailed ? failureBlock : null}
           <ul
             className="project-picker__list"
             id={listboxId}
             role="listbox"
             aria-label="Tracked directories"
             aria-busy={props.ownerPage?.pending}
+            hidden={listFailed}
             onScroll={props.ownerPage?.loadMore ? event => {
               const list = event.currentTarget;
               if (list.scrollTop + list.clientHeight >= list.scrollHeight - 1) props.ownerPage?.loadMore?.();
             } : undefined}
           >
-            {sorted.length === 0 && !props.ownerPage?.pending ? (
+            {sorted.length === 0 && !props.ownerPage?.pending && !failure ? (
               <li className="project-picker__empty" role="presentation">
                 {query ? "No matches." : "No tracked directories yet."}
               </li>
@@ -308,6 +335,7 @@ export function ProjectPicker(props: ProjectPickerProps): ReactElement {
               })
             )}
           </ul>
+          {failure && !listFailed ? failureBlock : null}
 
           {props.onPickFromDisk ? (
             <>
