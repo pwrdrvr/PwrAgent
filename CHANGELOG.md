@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.6.34 - 2026-12-22
+- Artifact Review - Open Antigravity thread artifacts with `/artifact`, review them in a dedicated view, and leave inline comments before approving.
+- All Machines - Browse threads across connected computers in one window. Filter by directory or working tree, search across full thread content on the owning computer, and see which computer will receive your reply.
+- Agent Roles and Factory - Configure Agent roles in Automations, delegate through the Chief of Staff, and set up Factory from chat. PR publication and merge decisions now check that required reviews, approvals, and verification are current.
+- iPhone - Create threads, work with to-do cards, and read GitHub-flavored Markdown. Thread updates arrive live, and you can send a reply while the transcript catches up.
+- Federation - Batch remote navigation and queue reads, reuse unchanged pages, and recover transcript reads when a connection restarts.
+- Providers and Diagnostics - Keep Claude turns running when optional MCP servers fail, update support for Opus 5.6 and Sonnet 5.6, and configure telemetry export from Settings.
+
 ## v1.6.33 - 2026-12-20
 - AI Providers - Register third-party models and share them with Outposts from the same settings editor. Recent model choices are dimmed when their provider is unavailable.
 - PwrAgent Connect - Resume the trusted iPhone dashboard from the last applied update and refresh remote summaries without reloading unchanged pages. Read Markdown in transcripts and open verified review cards from thread links.
