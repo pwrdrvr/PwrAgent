@@ -244,3 +244,5 @@ patchedDependencies:
   dependency-cruiser@18.9.1: patches/dependency-cruiser@18.9.1.patch
   # Finish hashing downloaded headers before tar 8 extracts them.
   node-gyp@12.4.0: patches/node-gyp@12.4.0.patch
+  # Keep jsdom's rendering loop on host timers when a test fakes the clock.
+  jsdom@31.3.0: patches/jsdom@31.3.0.patch
