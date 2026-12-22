@@ -48,6 +48,10 @@ const stops: Record<Stop, { access: Node; failed: Step; message: string }> = {
     access: ["fail", "Values not returned"], failed: "read",
     message: "Cloudflare answered without the Access values. Repair again; if this repeats, run Audit Cloudflare settings under Cloudflare Access for details.",
   },
+  checks: {
+    access: ["fail", "Checks failed"], failed: "read",
+    message: "Some Cloudflare Access checks failed, so the iPhone route stays closed. Fix the failed checks listed for this gateway, then repair again.",
+  },
   renewal: {
     access: ["fail", "Token not renewed"], failed: "read",
     message: "Cloudflare didn’t extend the gateway’s service token. In Cloudflare Zero Trust, open Service credentials and refresh the token ending in “Endpoint validator”, then choose Retry Connect.",

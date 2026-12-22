@@ -185,10 +185,10 @@ export type ConnectRepairStep = "sign-in" | "read" | "check";
 /**
  * Why the one-click iPhone repair stopped before checking Connect: no browser
  * sign-in in this build and no account authorization, the team-domain read
- * failed, Cloudflare returned the values without saying why, or it did not
- * extend the gateway's validator token.
+ * failed, Cloudflare returned the values without saying why, another gateway
+ * check failed, or Cloudflare did not extend the gateway's validator token.
  */
-export type ConnectRepairStop = "account-token" | AccessTeamDomainReadFailure | "missing" | "renewal";
+export type ConnectRepairStop = "account-token" | AccessTeamDomainReadFailure | "missing" | "checks" | "renewal";
 
 /**
  * Why PwrAgent Connect could not use this computer's gateway for phones. It

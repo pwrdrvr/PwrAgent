@@ -153,6 +153,7 @@ for (const theme of ["dark", "light"] as const) {
       { query: "cloudflare=expired", name: "Renew and reconnect" },
       { query: "cloudflare=expired&repair=read", name: "Cancel" },
       { query: "cloudflare=expired&repair=renewal", name: "Repair again" },
+      { query: "cloudflare=expired&repair=checks", name: "Repair again" },
       { query: "cloudflare=expiring", name: "Renew token" },
     ]) {
       await openPane(page, `theme=${theme}&${query}`);

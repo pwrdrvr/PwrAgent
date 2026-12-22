@@ -303,11 +303,12 @@ export function registerCloudflareSetupIpc(): void {
               audit: async () => { logFailedChecks("audit", await setup.audit()); },
               // The full check renews the token, then proves the live boundary
               // that an earlier refused token left unconfirmed.
-              renew: async () => {
+              validate: async () => {
                 await setup.validate();
                 const status = await setup.status();
                 logFailedChecks("validation", status.checks);
-                return !status.accessVerification?.renewBy;
+                if (status.checks?.some(check => !check.passed && check.id !== "validator-expiry")) return "checks";
+                return status.accessVerification?.renewBy ? "renewal" : undefined;
               },
               linked: () => getManagedConnect().status.linked,
               connect: (action) => {

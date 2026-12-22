@@ -14,10 +14,10 @@ type World = {
   reauthorize: boolean; audit: (typeof audits)[number]; linked: boolean; abort: (typeof abortAt)[number];
   /** The held authorization has expired: Cloudflare refuses the first read with it. */
   expired: boolean;
-  /** The validator token is due: Cloudflare extends it, does not, or someone already refreshed it there. */
-  renewal: "none" | "extends" | "fails" | "already";
+  /** The validator token is due: Cloudflare extends it, does not, someone already refreshed it there, or another check fails. */
+  renewal: "none" | "extends" | "fails" | "already" | "blocked";
 };
-const renewals: World["renewal"][] = ["none", "extends", "fails", "already"];
+const renewals: World["renewal"][] = ["none", "extends", "fails", "already", "blocked"];
 
 function* worlds(): Generator<World> {
   for (const published of [true, false])
@@ -72,9 +72,9 @@ async function simulate(world: World) {
           read = world.audit === "silent" ? undefined : world.audit;
         }
       },
-      renew: async () => {
-        calls.push("renew");
-        return world.renewal === "extends";
+      validate: async () => {
+        calls.push("validate");
+        return world.renewal === "fails" ? "renewal" : world.renewal === "blocked" ? "checks" : undefined;
       },
       linked: () => world.linked,
       connect: async (action) => { calls.push(action); },
@@ -103,10 +103,10 @@ it("reaches Connect only with every Access value saved, signs in only when it mu
     const read = !needsValues || (reads && authorized && world.audit === "saves");
     const aborted = (signsIn && world.abort === "sign-in") || (reads && authorized && world.abort === "read");
 
-    const renews = read && !aborted && world.published && (world.renewal === "extends" || world.renewal === "fails");
-    const saved = read && !(renews && world.renewal === "fails");
-    // Oracle: a token is extended once, only when due and only after the audit.
-    expect(calls.filter(call => call === "renew").length, label).toBe(renews ? 1 : 0);
+    const validates = read && !aborted && world.published && world.renewal !== "none";
+    const saved = read && !(validates && (world.renewal === "fails" || world.renewal === "blocked"));
+    // Oracle: the full check runs once, only for a token that was due and only after the audit.
+    expect(calls.filter(call => call === "validate").length, label).toBe(validates ? 1 : 0);
     // Oracle: the browser opens only when values are missing and no usable authorization is held.
     expect(calls.includes("authorize"), label).toBe(signsIn);
     expect(calls.filter(call => call === "audit").length, label).toBe(reads ? rereads ? 2 : 1 : 0);
@@ -115,7 +115,7 @@ it("reaches Connect only with every Access value saved, signs in only when it mu
     expect(connects, label).toEqual(saved && !aborted ? [world.linked ? "connect-retry" : "connect-gateway"] : []);
     if (aborted) expect(outcome, label).toBe("aborted");
     else if ((needsSignIn || expiredRead) && !world.browser) expect(outcome, label).toBe("account-token");
-    else if (read && !saved) expect(outcome, label).toBe("renewal");
+    else if (read && !saved) expect(outcome, label).toBe(world.renewal === "blocked" ? "checks" : "renewal");
     else if (!saved) expect(outcome, label).toBe(world.audit === "silent" ? "missing" : world.audit);
     else expect(outcome, label).toBeUndefined();
     // Steps are reported in order, and only for work that ran; an expired

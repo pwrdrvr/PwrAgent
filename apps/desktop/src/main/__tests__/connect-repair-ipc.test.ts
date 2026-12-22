@@ -124,3 +124,38 @@ it("does not link or restart Connect when repair recovered the metadata but gate
   await expect(invoke({ action: "connect-repair" })).rejects.toThrow("Gateway checks failed.");
   expect(ipc.run).not.toHaveBeenCalled();
 });
+
+const check = (label: string, passed: boolean, id?: "validator-expiry") => ({ label, passed, detail: "", ...(id && { id }) });
+it.each([
+  // The policy stops the check before any renewal, so the token is not what to repair.
+  ["a failed audit", [check("Allowed people", false), check("Validator token expiry", false, "validator-expiry")], "2020-01-01T00:00:00.000Z", "checks"],
+  ["a failed audit before the token lapses", [check("Tunnel origin", false), check("Validator token expiry", true, "validator-expiry")], "2020-01-01T00:00:00.000Z", "checks"],
+  ["a failed live check after renewal", [check("HTTPS request without sign-in", false)], undefined, "checks"],
+  ["a refused renewal", [check("Allowed people", true), check("Validator token expiry", false, "validator-expiry")], "2020-01-01T00:00:00.000Z", "renewal"],
+] as const)("names %s as why a token repair stopped", async (_name, checks, renewBy, stopped) => {
+  let checked = false;
+  vi.spyOn(CloudflareSetupService.prototype, "status").mockImplementation(async () => checked
+    ? status({ accessVerification: { missing: [], renewBy }, checks: [...checks] })
+    : status({ accessVerification: { missing: [], renewBy: "2020-01-01T00:00:00.000Z" } }));
+  vi.spyOn(CloudflareSetupService.prototype, "audit").mockResolvedValue([]);
+  vi.spyOn(CloudflareSetupService.prototype, "validate").mockImplementation(async () => { checked = true; });
+  registerCloudflareSetupIpc();
+  const result = await invoke({ action: "connect-repair" });
+  expect(result.connectRepair).toMatchObject({ stopped });
+  expect(ipc.run).not.toHaveBeenCalled();
+});
+
+it("runs the full check for a token already refreshed in Cloudflare, so an earlier failed check cannot block Connect", async () => {
+  let audited = false;
+  let checked = false;
+  vi.spyOn(CloudflareSetupService.prototype, "status").mockImplementation(async () =>
+    status({ accessVerification: { missing: [], ...(!audited && { renewBy: "2020-01-01T00:00:00.000Z" }) } }));
+  vi.spyOn(CloudflareSetupService.prototype, "audit").mockImplementation(async () => { audited = true; return []; });
+  vi.spyOn(CloudflareSetupService.prototype, "validate").mockImplementation(async () => { checked = true; });
+  vi.spyOn(CloudflareSetupService.prototype, "requirePhonePairingAllowed").mockImplementation(() => {
+    if (!checked) throw new Error("Gateway checks failed.");
+  });
+  registerCloudflareSetupIpc();
+  await invoke({ action: "connect-repair" });
+  expect(ipc.run).toHaveBeenCalledExactlyOnceWith({ action: "connect-retry" });
+});

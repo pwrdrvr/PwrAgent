@@ -13,8 +13,12 @@ export type ConnectRepairPort = {
   verification(): Promise<{ missing: readonly ConnectVerificationField[]; teamDomainRead?: AccessTeamDomainReadFailure; renewBy?: string } | undefined>;
   /** Reads the Access values back from Cloudflare and saves them. Changes nothing in Cloudflare. */
   audit(): Promise<void>;
-  /** Checks the gateway in full, extending its validator token. False when Cloudflare did not extend it. */
-  renew(): Promise<boolean>;
+  /**
+   * Checks the gateway in full, extending its validator token if it is still
+   * due. Names a failed check before an unextended token, because the token is
+   * extended only once every other audit check passes.
+   */
+  validate(): Promise<"checks" | "renewal" | undefined>;
   linked(): boolean;
   connect(action: "connect-gateway" | "connect-retry"): Promise<void>;
   step(step: ConnectRepairStep): void;
@@ -22,11 +26,11 @@ export type ConnectRepairPort = {
 
 /**
  * Take a sign-in gateway that lacks the Access values phones are checked
- * against, or whose validator token is due for renewal, to a running Connect: sign in only when no account authorization is
- * held (or the operator asked to replace one, or Cloudflare refuses the one
- * held), read the values back, then check Connect. Connect never starts
- * while a value is still missing; the returned reason says why the repair
- * stopped, naming no value.
+ * against, or whose validator token is due for renewal, to a running Connect:
+ * sign in only when no account authorization is held (or the operator asked to
+ * replace one, or Cloudflare refuses the one held), read the values back, then
+ * check Connect. Connect never starts while a value is still missing; the
+ * returned reason says why the repair stopped, naming no value.
  */
 export async function repairConnect(
   port: ConnectRepairPort,
@@ -62,9 +66,12 @@ export async function repairConnect(
     signal.throwIfAborted();
     const after = await port.verification();
     if (after?.missing.length) return after.teamDomainRead ?? "missing";
-    // The audit read the live expiry, so a token already refreshed in Cloudflare is not extended again.
-    if (after?.renewBy && !await port.renew()) return "renewal";
-    signal.throwIfAborted();
+    // Even a token someone already refreshed in Cloudflare needs the live
+    // check: the refused token may have left an earlier check failed.
+    if (before?.renewBy || after?.renewBy) {
+      const failed = await port.validate();
+      if (failed) return failed;
+    }
   }
   signal.throwIfAborted();
   port.step("check");
