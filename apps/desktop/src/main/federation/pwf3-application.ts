@@ -97,6 +97,17 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   // Cohort epoch, rotated before any principal can replace a lost log.
   let directoryEpoch = randomBytes(8).readBigUInt64BE();
   const terminalKey = (peer: string, id: string) => JSON.stringify([peer, id]);
+  // The grid each viewer terminal last asked for. A resize resolves once its
+  // frame is written to the local carrier, but a stream torn down before the
+  // owner reads it discards the frame: a relay leg stops, the owner revokes
+  // it, or the session is replaced. Input then reattaches on a new stream,
+  // and the size has to travel ahead of it there.
+  const requestedSizes = new Map<string, { cols: number; rows: number }>();
+  const requestSize = (key: string, size: { cols: number; rows: number }) => {
+    requestedSizes.delete(key);
+    if (requestedSizes.size >= 256) requestedSizes.delete(requestedSizes.keys().next().value!);
+    requestedSizes.set(key, { cols: size.cols, rows: size.rows });
+  };
   const origins = new ThreadOrigins(host.originRoot);
   // The legacy router also serves standalone / connections. Only requests
   // delivered by this carrier inherit its authenticated session.
@@ -736,6 +747,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       const state = get(session);
       const index = side === "owner" ? state.ownerStreams : state.viewerStreams;
       const key = terminalKey(peer, id);
+      if (side === "viewer") requestedSizes.delete(key);
       const stream = index.get(key);
       if (stream === undefined) return;
       index.delete(key);
@@ -863,9 +875,19 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
             outputs.delete(previous);
             realtime.stop(session, previous);
           }
-          viewerStreams.set(terminalKey(peer, result.sessionId), streamId);
+          const key = terminalKey(peer, result.sessionId);
+          viewerStreams.set(key, streamId);
           output.id = result.sessionId;
           for (const { seq, bytes } of output.queued.splice(0)) host.output(peer, result.sessionId, seq, bytes);
+          if (!("sessionId" in request)) requestSize(key, request);
+          else {
+            // Ahead of any input on this stream, so the shell reads it at
+            // the size the viewer was already told it has.
+            const size = requestedSizes.get(key);
+            if (size && (size.cols !== result.snapshot?.cols || size.rows !== result.snapshot?.rows)) {
+              await session.sendStream(resize(streamId, size.cols, size.rows));
+            }
+          }
           return result;
         } catch (error) {
           output.dispose();
@@ -902,10 +924,12 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
             frame => session.sendStream(frame), session.streamSignal(64n, streamId));
         },
         async resize(request) {
-          let streamId = lookup(request.sessionId);
+          requestSize(terminalKey(peer, request.sessionId), request);
+          const streamId = lookup(request.sessionId);
           if (!streamId && host.consumedPty) {
+            // Reattaching sends the size recorded above.
             await attachPty({ sessionId: request.sessionId });
-            streamId = lookup(request.sessionId);
+            if (lookup(request.sessionId)) return;
           }
           if (!(session.peerReceiveScopes & 64n)) throw new Error("Terminal grant unavailable");
           if (!streamId) return legacy().resize(request);
@@ -914,6 +938,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         async close(request) {
           const streamId = lookup(request.sessionId);
           await legacy().close(request);
+          requestedSizes.delete(terminalKey(peer, request.sessionId));
           if (streamId && viewerStreams.get(terminalKey(peer, request.sessionId)) === streamId) {
             realtime.stop(session, streamId);
             viewerStreams.delete(terminalKey(peer, request.sessionId));

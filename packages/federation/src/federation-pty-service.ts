@@ -649,6 +649,11 @@ export class FederationPtyService {
 
   inputBytes(peerId: FederationInstanceId, sessionId: string, bytes: Uint8Array): void {
     const session = this.requireSession(peerId, sessionId);
+    // The shell must be at every size this owner has accepted before it
+    // reads the next input. A paced resize is applied now, and the size is
+    // set again in case the shell wrote an older one back.
+    session.resizes.flush();
+    this.reassertSize(session);
     session.decoder ??= new TextDecoder("utf-8", { ignoreBOM: true });
     const text = session.decoder.decode(bytes, { stream: true });
     if (text) session.pty.write(text);
@@ -793,6 +798,27 @@ export class FederationPtyService {
       await Promise.all([...this.checkpoints.values()].flatMap((pending) => [...pending]));
     })();
     return this.disposePromise;
+  }
+
+  /**
+   * GNU readline reads the window size and writes it straight back before
+   * each line it reads (`set_winsize` in rltty.c), so bash can undo a resize
+   * that lands between those two calls. Setting an unchanged size is a no-op
+   * for the kernel, with no SIGWINCH; after such a write-back it restores
+   * the size. ConPTY keeps the console size itself.
+   */
+  private reassertSize(session: FederationPtySession): void {
+    if ((this.options.platform ?? process.platform) === "win32") return;
+    const size = session.resizes.appliedSize;
+    if (!size) return;
+    try {
+      session.pty.resize(size.cols, size.rows);
+    } catch (error) {
+      this.options.log?.warn("remote pty resize failed", {
+        error: error instanceof Error ? error.message : String(error),
+        sessionId: session.sessionId,
+      });
+    }
   }
 
   private requireSession(

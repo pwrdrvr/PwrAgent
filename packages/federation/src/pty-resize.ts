@@ -141,6 +141,11 @@ export class PtyResizeCoalescer {
     };
   }
 
+  /** The size last applied, or `undefined` once `forget` withdrew it. */
+  get appliedSize(): PtySize | undefined {
+    return this.applied && { ...this.applied };
+  }
+
   /**
    * Throws only when the request is applied synchronously and the PTY rejects
    * it — that throw belongs to the caller that asked. A deferred apply that
@@ -174,6 +179,21 @@ export class PtyResizeCoalescer {
     }
     this.pending = next;
     this.arm(now);
+  }
+
+  /**
+   * Applies a paced size at once. A caller that has accepted a resize must
+   * not let later input reach the shell first: a command that reads the
+   * window size, or a full-screen program that starts, would see the old
+   * grid. Write input only after this returns. A failed apply goes to
+   * `onDeferredError`; the caller that asked for the size has already
+   * returned.
+   */
+  flush(): void {
+    if (this.timer === undefined) return;
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    this.applyPending();
   }
 
   /** Stops a queued resize from reaching a PTY that is being torn down. */
@@ -221,15 +241,19 @@ export class PtyResizeCoalescer {
     );
     this.timer = setTimeout(() => {
       this.timer = undefined;
-      const next = this.pending;
-      this.pending = undefined;
-      if (!next || this.matchesApplied(next)) return;
-      try {
-        this.applyNow(next);
-      } catch (error) {
-        this.onDeferredError?.(error);
-      }
+      this.applyPending();
     }, wait);
+  }
+
+  private applyPending(): void {
+    const next = this.pending;
+    this.pending = undefined;
+    if (!next || this.matchesApplied(next)) return;
+    try {
+      this.applyNow(next);
+    } catch (error) {
+      this.onDeferredError?.(error);
+    }
   }
 
   private applyNow(next: PtySize): void {
