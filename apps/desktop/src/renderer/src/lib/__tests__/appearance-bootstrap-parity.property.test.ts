@@ -35,12 +35,14 @@ function resetRoot(): void {
 }
 
 /** The font state of <html>: its attributes (bar the scheme's own) and the
- *  inline custom properties. */
+ *  inline custom properties. Under the default "system" theme the script
+ *  resolves the scheme through matchMedia into `data-theme`, which
+ *  `applyAppearanceAttributes` owns, not `applyFontAttributes`. */
 function fontState(): Record<string, string> {
   const root = document.documentElement;
   const state: Record<string, string> = {};
   for (const name of root.getAttributeNames()) {
-    if (name === "lang" || name === "style") continue;
+    if (name === "lang" || name === "style" || name === "data-theme") continue;
     state[name] = root.getAttribute(name) ?? "";
   }
   for (const property of ["--interface-font-family", "--editor-font-family"]) {

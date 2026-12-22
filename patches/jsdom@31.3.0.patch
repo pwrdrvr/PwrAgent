@@ -1,0 +1,17 @@
+diff --git a/lib/jsdom/browser/RenderingScheduler.js b/lib/jsdom/browser/RenderingScheduler.js
+index d23def453b92f71266afc9f76a7a3e1796de146b..8bf83aaca73c1029d4ea953db88b5c79a85743c4 100644
+--- a/lib/jsdom/browser/RenderingScheduler.js
++++ b/lib/jsdom/browser/RenderingScheduler.js
+@@ -1,5 +1,12 @@
+ "use strict";
+ 
++// PwrAgent: the rendering loop belongs to the host, not the page. Capture the
++// host timers at load so a test's fake clock, installed later on the shared
++// global, cannot keep a rendering update that never fires after real timers
++// return. That stalled animation frames, focus fixup and media query changes
++// for every later test in the window.
++const { setTimeout, clearTimeout } = globalThis;
++
+ // Each top-level window and its descendant frames share one rendering opportunity.
+ // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering
+ module.exports = class RenderingScheduler {

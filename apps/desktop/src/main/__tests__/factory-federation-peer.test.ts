@@ -876,10 +876,10 @@ describe("factory-federation-peer", () => {
             policy: { workflow?: { name?: string; steps: Array<{ id: string; kind: string; label: string; gate: string; enabled: boolean }> } };
           }>;
         };
-        readRepoFactoryWorkflows: (
+        readEffectiveFactoryProjectPolicies: (
           projectKeys: readonly string[],
           options?: { allowUntrackedProjects?: boolean },
-        ) => Promise<Map<string, { name?: string; steps: unknown[] }>>;
+        ) => Promise<Map<string, { workflow?: { name?: string; steps: unknown[] } }>>;
         resolveOwnedFactoryProjectContext: (
           directoryKey: string,
           fallbackWorktreePath?: string,
@@ -918,11 +918,12 @@ describe("factory-federation-peer", () => {
         },
       });
 
-      const workflows = await service.readRepoFactoryWorkflows([untrackedKey], {
+      const policies = await service.readEffectiveFactoryProjectPolicies([untrackedKey], {
         allowUntrackedProjects: true,
       });
       expect(readPolicySpy).toHaveBeenCalledWith("/Users/m2max/sidebar/PwrAgnt");
-      expect(workflows.get(untrackedKey)?.name).toBe("Repo Custom");
+      expect(policies.get(untrackedKey)?.workflow?.name).toBe("Repo Custom");
+      expect(policies.get(untrackedKey)?.workflow?.steps).toHaveLength(3);
 
       const ctx = await service.resolveOwnedFactoryProjectContext(
         untrackedKey,
