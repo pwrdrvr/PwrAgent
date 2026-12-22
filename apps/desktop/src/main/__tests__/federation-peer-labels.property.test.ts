@@ -38,7 +38,7 @@ type RuntimeInternals = {
     getPeer: (id: FederationInstanceId) => FederationPeerSummary | undefined;
     listPeers: () => FederationPeerSummary[];
   };
-  remoteThreadSummaryCache?: { invalidate: (instanceId?: string) => void };
+  remoteThreadSummaryCache?: { invalidate: (instanceId?: string) => void; reconcileMountedSubscriptions: () => void };
   recordClientConnection: (params: {
     gatewayInstanceId: FederationInstanceId;
     gatewayUrl: string;
@@ -108,6 +108,7 @@ function createHarness() {
   });
   internals.remoteThreadSummaryCache = {
     invalidate: (instanceId) => invalidated.push(instanceId),
+    reconcileMountedSubscriptions: () => undefined,
   };
   runtime.setAgentEventPublisher((event) => publishedEvents.push(event));
 
