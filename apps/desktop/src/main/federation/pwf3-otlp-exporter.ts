@@ -41,6 +41,14 @@ let processInstanceId: string | undefined;
 // Never recycle a label for a different machine in the same time series.
 const peers = new Map<string, string>();
 const MAX_PEERS = 64;
+/** The opaque process-lifetime alias that OTLP and local aggregates share. */
+export function federationPeerAlias(id: string): string {
+  return peerLabel(id);
+}
+/** An alias already allocated, without allocating one. */
+export function knownFederationPeerAlias(id: string): string | undefined {
+  return peers.get(id) ?? (peers.size >= MAX_PEERS ? "other" : undefined);
+}
 function peerLabel(id: string): string {
   const known = peers.get(id);
   if (known) return known;
@@ -482,10 +490,6 @@ export class Pwf3OtlpExporter {
   readonly navigationBytes = new WeakMap<object, number>();
   private readonly rows = new Map<string, CounterEntry>();
   private readonly bytes = new Map<string, CounterEntry>();
-
-  knownPeer(id: string): string | undefined {
-    return peers.get(id) ?? (peers.size >= MAX_PEERS ? "other" : undefined);
-  }
 
   /** Resolve or allocate the process-lifetime opaque peer alias for OTLP logs/metrics. */
   peerAlias(id: string): string {

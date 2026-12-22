@@ -30,6 +30,8 @@ import { snapshotPwf3Telemetry } from "./pwf3-telemetry";
 import { clampOtlpExportIntervalMs, normalizeOtlpEndpoint } from "@pwragent/shared/otlp-export";
 import {
   FEDERATION_BYTE_ACCOUNTING,
+  federationPeerAlias,
+  knownFederationPeerAlias,
   PWF3_OTLP_ALLOW_REMOTE_ENV,
   PWF3_OTLP_ENDPOINT_ENV,
   PWF3_OTLP_INTERVAL_MS_ENV,
@@ -907,10 +909,12 @@ export class Pwf3ObservabilityHub {
     const peersTruncated = allPeers.length > MAX_TELEMETRY_PEERS_RESULT;
     const peers = allPeers.slice(0, MAX_TELEMETRY_PEERS_RESULT);
     if (this.otlp) {
-      for (const peer of peers) peer.otlpPeer = this.otlp.knownPeer(peer.peerId);
+      for (const peer of peers) peer.otlpPeer = knownFederationPeerAlias(peer.peerId);
     }
+    // Navigation groups name a peer by its process-lifetime OTLP alias.
     const recentTraffic60s = summarizeFederationTrafficHistory(
-      { peerId: filterPeer, limit: params.topTalkersLimit },
+      { peerId: filterPeer, limit: params.topTalkersLimit, localInstanceId: params.health.instanceId,
+        peerAlias: federationPeerAlias },
       capturedAt,
     );
 

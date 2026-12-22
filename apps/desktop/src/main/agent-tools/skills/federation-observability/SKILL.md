@@ -26,6 +26,18 @@ Call `get_federation_telemetry` first to diagnose traffic right away:
 - `recentTraffic60s.topTalkers`: rolling 60-second breakdown grouped by
   `peerId`, `protocol`, `direction`, `lane`, `frameType`, and `method`, sorted
   by `wireBytes` descending.
+- `recentTraffic60s.navigation`: every legacy `backend.getNavigationQueryPage`
+  RPC in the same window, not a trace sample. Groups carry `peer` (the opaque
+  alias `peers[].otlpPeer` shows while OTLP export is on; otherwise pass
+  `peerId` to attribute one peer), `role` (`outbound` sent, `inbound` served), `route`
+  (`relay` when this gateway only forwarded it), `query` kind, `trigger` (the
+  invalidating event or refresh caller, else the read reason), and `page`
+  (`first` or `continuation`). Counts are `requests`, request and reply wire
+  bytes, `rows`, reply shapes (`full`, `delta`, `emptyDelta`, `unchanged`,
+  `rangeUnchanged`, `errors`), `duplicateRefreshes` (the same page from the same
+  bases after an answer that changed nothing) and `staleRetries` (after an
+  answer that did). It holds no identities, fingerprints or row content. PWF3
+  links are not included.
 - `resetsAndRefusals`: `subResetsSent`, `subResetsReceived`,
   `subResetsByReason`, `refusalsTotal`, `refusalsByReason`.
 - `otlpExporter`: whether OTLP export is currently active (`source`: `"runtime"`
