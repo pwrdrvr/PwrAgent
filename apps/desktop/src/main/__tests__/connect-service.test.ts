@@ -636,6 +636,33 @@ it("brings a paired phone's route back after any transient outage, however long,
   ), { numRuns: 20, examples: [[Array.from({ length: 7 }, () => "edge" as const)]] });
 });
 
+it("blames an expired validator only when the edge refused it and the saved date has passed", async () => {
+  await prepare();
+  await getManagedConnect().run({ action: "connect-gateway" });
+  const ids = ["https-auth", "https-anon", "wss-auth", "wss-anon"];
+  await fc.assert(fc.asyncProperty(
+    fc.array(fc.constantFrom("passed", "failed", "transient"), { minLength: 4, maxLength: 4 }),
+    fc.constantFrom(-86_400_000, 86_400_000, undefined),
+    async (outcomes, offset) => {
+      await disposeManagedConnect();
+      const expiresAt = offset === undefined ? undefined : new Date(Date.now() + offset).toISOString();
+      state.load.mockResolvedValue({ ...setup, verifier: { ...setup.verifier, expiresAt } });
+      state.boundary.mockResolvedValue(outcomes.map((outcome, index) => ({
+        id: ids[index], label: ids[index], passed: outcome === "passed", ...(outcome === "transient" && { transient: true }),
+      })));
+      const service = getManagedConnect();
+      await service.run({ action: "restore" });
+      // A stale saved date never takes a proven route down.
+      const kind = outcomes.every(outcome => outcome === "passed") ? undefined
+        : !outcomes.includes("failed") ? "edge-unavailable"
+        : (outcomes[0] === "failed" || outcomes[2] === "failed") && offset !== undefined && offset < 0 ? "validator-expired"
+        : "access-checks";
+      expect(service.status.readiness?.kind).toBe(kind);
+      expect(service.status.state === "online").toBe(kind === undefined);
+    },
+  ), { numRuns: 100, examples: [[["failed", "failed", "failed", "failed"], -86_400_000]] });
+});
+
 it("notes a likely build mismatch only for a paired phone that broke the session role exchange", async () => {
   const attach = vi.spyOn(FederationGatewayWebSocketServer.prototype, "attachPhone");
   await prepare();

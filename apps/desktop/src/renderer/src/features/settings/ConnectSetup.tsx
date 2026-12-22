@@ -48,6 +48,10 @@ const stops: Record<Stop, { access: Node; failed: Step; message: string }> = {
     access: ["fail", "Values not returned"], failed: "read",
     message: "Cloudflare answered without the Access values. Repair again; if this repeats, run Audit Cloudflare settings under Cloudflare Access for details.",
   },
+  renewal: {
+    access: ["fail", "Token not renewed"], failed: "read",
+    message: "Cloudflare didn’t extend the gateway’s service token. In Cloudflare Zero Trust, open Service credentials and refresh the token ending in “Endpoint validator”, then choose Retry Connect.",
+  },
 };
 
 const glyphs = {
@@ -74,12 +78,14 @@ function RouteNode({ glyph, label, node: [tone, note] }: { glyph: ReactNode; lab
   </div>;
 }
 
-export function ConnectSetup({ api, enabled = true, checking = false, repair = false, canRepair = false, showToken, onRepaired, pairRef }: {
+export function ConnectSetup({ api, enabled = true, checking = false, repair = false, renewBy, canRepair = false, showToken, onRepaired, pairRef }: {
   api?: DesktopApi;
   enabled?: boolean;
   checking?: boolean;
   /** The saved sign-in gateway lacks the values Connect checks phones against. */
   repair?: boolean;
+  /** Saved expiry of the gateway’s own Cloudflare token, once it is due for renewal. */
+  renewBy?: string;
   canRepair?: boolean;
   showToken?: () => void;
   onRepaired?: () => void;
@@ -193,9 +199,10 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
     void configure?.({ action: "cancel-authorization" }).catch(() => undefined);
   };
 
+  const expired = status?.readiness?.kind === "validator-expired";
   useImperativeHandle(pairRef, () => () => {
-    if (enabled) void run({ action: repair ? "connect-repair" : "connect-gateway" }, true);
-  }, [enabled, repair, run]);
+    if (enabled) void run({ action: repair || expired ? "connect-repair" : "connect-gateway" }, true);
+  }, [enabled, repair, expired, run]);
 
   const button = (label: string, request: Request, primary = false) => (
     <button type="button" className={primary ? "button button--primary" : "button button--secondary"}
@@ -222,7 +229,7 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
     node.scrollIntoView?.({ block: "center", inline: "nearest" });
   }, [qrNonce]);
   const repairing = busy === "connect-repair";
-  const showRepair = !status?.viaOnly && available && ((repair && !repaired) || readiness === "verification-metadata" || !!stopped || repairing);
+  const showRepair = !status?.viaOnly && available && ((repair && !repaired) || readiness === "verification-metadata" || expired || !!stopped || repairing);
   if (!enabled && !showRepair && !status?.linked) {
     if (repair) return <p role="status">Repair and pair iPhone appears here once the gateway checks pass.</p>;
     // Unlinking a legacy tunnel leaves the DNS record and tunnel to remove.
@@ -231,24 +238,27 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
         {button("Offer this computer through trusted gateways", { action: "connect-owner" })}
       </div>}</>;
   }
+  // Renewing only extends a token. The saved Access values are complete.
+  const renewing = !repair && (expired || !!renewBy);
   const stop = stopped && stops[stopped];
   // A step the repair passed without stopping to show it was not needed.
   const current = repairing ? step : stop?.failed;
   const position = current ? steps.findIndex(([id]) => id === current) : -1;
   const route: Record<"phone" | "access" | "mac", Node> = repairing && step === "check"
-    ? { phone: ["active", "Checking…"], access: ["ok", "Signed in"], mac: ["ok", "Values saved"] }
+    ? { phone: ["active", "Checking…"], access: ["ok", "Signed in"], mac: ["ok", renewing ? "Token renewed" : "Values saved"] }
     : {
-      phone: ["dim", "Not paired"],
+      phone: status?.devices?.length ? ["idle", "Paired"] : ["dim", "Not paired"],
       access: stop ? stop.access
         : repairing && step === "sign-in" ? ["active", "Finish in your browser…"]
         : repairing && step === "read" ? ["ok", "Signed in"]
         : ["idle", "Checks each sign-in"],
-      mac: repairing && step === "read" ? ["active", "Saving values…"] : ["warn", "Access values missing"],
+      mac: repairing && step === "read" ? ["active", renewing ? "Renewing token…" : "Saving values…"]
+        : ["warn", renewing ? "Gateway token expired" : "Access values missing"],
     };
   const repairButton = (label: string, primary: boolean, reauthorize = false) => <button type="button"
     className={primary ? "button button--primary" : "button button--secondary"}
     disabled={!configure || !status || !!busy}
-    onClick={() => void run(reauthorize ? { action: "connect-repair", reauthorize } : { action: "connect-repair" }, true)}>{label}</button>;
+    onClick={() => void run(reauthorize ? { action: "connect-repair", reauthorize } : { action: "connect-repair" }, !renewing || !status?.devices?.length)}>{label}</button>;
   const repairView = showRepair && <div className="connect-repair">
     <div className="connect-route" role="group" aria-label="iPhone route">
       <RouteNode glyph={glyphs.phone} label="iPhone" node={route.phone} />
@@ -263,20 +273,22 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
       {steps.map(([id, title, note], index) => {
         const state = index < position ? "done" : index > position ? "pending" : repairing ? "current" : "failed";
         const skipped = state === "done" && !reached.has(id);
+        const renews = renewing && id === "read";
         return <li key={id} className={`connect-repair__step connect-repair__step--${state}`}
           aria-current={state === "current" ? "step" : undefined}>
           <span className="connect-repair__dot">
             {state === "current" ? <PendingSpinner pairing="paired" size="sm" />
               : state === "done" ? badges.ok : state === "failed" ? badges.fail : index + 1}
           </span>
-          <span>{title}<small>{skipped ? "Not needed" : note}</small></span>
+          <span>{renews ? "Renew gateway token" : title}
+            <small>{skipped ? "Not needed" : renews ? "Keeps every pairing" : note}</small></span>
           {state === "current" && id !== "check" && <button type="button" className="button button--ghost"
             onClick={cancelRepair}>Cancel</button>}
         </li>;
       })}
     </ol>}
     {!repairing && <div className="settings-button-row">
-      {!stop && repairButton("Repair and pair iPhone", true)}
+      {!stop && repairButton(renewing ? "Renew and reconnect" : "Repair and pair iPhone", true)}
       {stopped === "account-token" && <button type="button" className="button button--primary"
         onClick={showToken ?? (() => open({ action: "account-token-link", gate: "oauth" }))}>Connect with an account token</button>}
       {stopped === "refused" && repairButton("Sign in with Cloudflare instead", true, true)}
@@ -298,6 +310,12 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
         </div>
       </> : <>
         <p>End-to-end encrypted · {status.viaOnly ? "Through a paired gateway" : status.hostname}</p>
+        {status.state === "online" && !status.viaOnly && !showRepair && available && renewBy && Date.parse(renewBy) > Date.now() && <>
+          <p role="note">This gateway’s Cloudflare token expires {new Date(renewBy).toLocaleDateString()}. After that, iPhones cannot reconnect until it is renewed.</p>
+          <div className="settings-button-row">
+            {button("Renew token", { action: "connect-repair" })}
+          </div>
+        </>}
         {(status.state === "online" || status.share) && <>
           {status.state !== "online" && <p>Direct access is unavailable. Pairing through trusted gateways is still available.</p>}
           <p>Offering shares this computer’s name with trusted gateways. Each phone still needs your approval here.</p>
@@ -335,7 +353,7 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
           </div>
         </>}
         <div className="settings-button-row">
-          {status.state === "failed" && !showRepair && button("Retry Connect", { action: "connect-retry" }, true)}
+          {status.state === "failed" && (!showRepair || (renewing && !repairing)) && button("Retry Connect", { action: "connect-retry" }, !showRepair)}
           {enabled && !status.viaOnly && !showRepair && status.state === "online" && !invite && button("Pair iPhone", { action: "connect-pair" }, true)}
           {status.invite && button("Cancel pairing", { action: "connect-dismiss" })}
           {!confirmUnlink && <button type="button" className="button button--secondary"

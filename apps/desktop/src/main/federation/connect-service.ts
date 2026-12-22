@@ -101,6 +101,12 @@ async function protectedGateway(record: ConnectRegistration | undefined, signal:
     if (checks.length === 4 && checks.every(check => check.passed || check.transient)) {
       throw new GatewayPending({ kind: "edge-unavailable" });
     }
+    // The saved date alone proves nothing: the token may have been refreshed
+    // in Cloudflare. Blame the expiry only once the edge refused the token.
+    if (checks.some(check => (check.id === "https-auth" || check.id === "wss-auth") && !check.passed && !check.transient)
+      && Date.parse(setup.verifier.expiresAt) <= Date.now()) {
+      throw unready({ kind: "validator-expired" });
+    }
     const failed = checks.filter(check => !check.passed && !check.transient).map(check => check.label);
     throw unready({ kind: "access-checks", failed: failed.length ? failed : ["incomplete validation"] });
   }

@@ -53,6 +53,40 @@ it("keeps pairing unavailable when Access could not be verified", async () => {
   expect(configure.mock.calls.some(([r]) => r.action === "connect-pair")).toBe(false);
 });
 
+const linked = { connected: false, connectorRunning: true, connectorInstalled: true, clients: [] };
+const phone = { key: "A".repeat(43), send: true };
+it("renews an expired gateway token and reconnects the paired phone without a new pairing code", async () => {
+  let current: CloudflareSetupStatus = { ...linked, connect: { linked: true, state: "failed", hostname: "gateway.example.com",
+    devices: [phone], detail: "The Cloudflare service token has expired.", readiness: { kind: "validator-expired" } } };
+  const configure = vi.fn(async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
+    if (request.action === "connect-repair") {
+      current = { ...linked, connect: { linked: true, state: "online", hostname: "gateway.example.com", devices: [phone] } };
+    }
+    return current;
+  });
+  // Failed gateway checks disable pairing. Renewal is their remedy, so it stays available.
+  render(<ConnectSetup enabled={false} canRepair renewBy="2020-01-01T00:00:00.000Z" api={{ configureFederationCloudflare: configure } as DesktopApi} />);
+  const renew = await screen.findByRole("button", { name: "Renew and reconnect" });
+  expect(screen.getByRole("group", { name: "iPhone route" })).toHaveTextContent("Gateway token expired");
+  expect(screen.getByRole("group", { name: "iPhone route" })).not.toHaveTextContent("Not paired");
+  expect(screen.getByRole("button", { name: "Retry Connect" })).toBeEnabled();
+  expect(screen.queryByRole("button", { name: "Repair and pair iPhone" })).not.toBeInTheDocument();
+  fireEvent.click(renew);
+  await screen.findByText("iPhones · Online");
+  expect(configure.mock.calls.filter(([r]) => r.action === "connect-repair")).toHaveLength(1);
+  expect(configure.mock.calls.some(([r]) => r.action === "connect-pair")).toBe(false);
+  // The saved date can lag a refresh made in Cloudflare. An online route is not called expired.
+  expect(screen.queryByRole("note")).not.toBeInTheDocument();
+});
+it("warns before the gateway token lapses while phones still connect", async () => {
+  const configure = vi.fn(async (_request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => ({ ...linked,
+    connect: { linked: true, state: "online", hostname: "gateway.example.com", devices: [phone] } }));
+  render(<ConnectSetup canRepair renewBy={new Date(Date.now() + 5 * 86_400_000).toISOString()}
+    api={{ configureFederationCloudflare: configure } as DesktopApi} />);
+  expect(await screen.findByRole("note")).toHaveTextContent(/token expires .* iPhones cannot reconnect until it is renewed/);
+  fireEvent.click(screen.getByRole("button", { name: "Renew token" }));
+  await waitFor(() => expect(configure).toHaveBeenCalledWith({ action: "connect-repair" }));
+});
 it("repairs an older sign-in gateway in one click, showing each step, then shows the pairing code", async () => {
   const detail = "The saved gateway is missing the Access application audience and Access team domain.";
   let current = off;

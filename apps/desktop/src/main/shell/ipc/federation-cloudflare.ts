@@ -301,6 +301,14 @@ export function registerCloudflareSetupIpc(): void {
               },
               verification: async () => (await setup.status()).accessVerification,
               audit: async () => { logFailedChecks("audit", await setup.audit()); },
+              // The full check renews the token, then proves the live boundary
+              // that an earlier refused token left unconfirmed.
+              renew: async () => {
+                await setup.validate();
+                const status = await setup.status();
+                logFailedChecks("validation", status.checks);
+                return !status.accessVerification?.renewBy;
+              },
               linked: () => getManagedConnect().status.linked,
               connect: (action) => {
                 // The audit may have restored the phone metadata while still

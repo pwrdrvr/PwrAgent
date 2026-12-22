@@ -63,6 +63,14 @@ it("tells an older sign-in gateway what still works and how to refresh it withou
   expect(detail).not.toMatch(/from scratch|set up browser sign-in/i);
 });
 
+it("tells a gateway with an expired validator token how to renew it without re-pairing", () => {
+  const detail = connectReadinessDetail({ kind: "validator-expired" });
+  expect(detail).toContain("has expired");
+  expect(detail).toContain("Choose Renew and reconnect");
+  expect(detail).toContain("stay paired");
+  expect(detail).not.toMatch(/Access policy|recreat|unlink/i);
+});
+
 it("reports what an audit did for iPhone pairing, staying quiet when nothing was missing", () => {
   const both = ["audience", "team-domain"] as const;
   expect(phoneVerificationMessage(both, undefined)).toBeUndefined();

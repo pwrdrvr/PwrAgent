@@ -187,6 +187,15 @@ validation token so endpoint validation can run with no person present. The
 audit fails if any third policy, an https redirect URI, or a changed email
 list appears.
 
+The validation token lasts 90 days. With a Cloudflare account connected,
+**Check now** extends it once it is within 14 days of expiry, and the audit
+reports it once it has lapsed. Extending keeps the token's ID and secret, so nothing is paired again.
+Computers that sign in do not use this token, but PwrAgent Connect does: the
+iPhone route opens only after a live check with it. If the token has lapsed
+when Connect starts, Settings offers **Renew and reconnect**. The token can
+also be refreshed in Cloudflare Zero Trust under **Service credentials**;
+then choose **Retry Connect**.
+
 A client signs in in the system browser (authorization code with PKCE S256 and
 an RFC 8707 resource indicator) and stores the grant encrypted under the
 profile's `state/`. Before each connection it refreshes the 15-minute access
