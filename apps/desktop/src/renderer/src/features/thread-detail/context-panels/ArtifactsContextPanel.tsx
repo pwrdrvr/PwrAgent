@@ -164,13 +164,14 @@ export function ArtifactsContextPanel(props: ArtifactsContextPanelProps) {
         <div className="artifacts-panel__empty">
           <p>No artifacts yet for this thread.</p>
           <p className="artifacts-panel__empty-hint">
-            Run <code>/artifact</code> or open this tab once Antigravity creates a report or plan.
+            Plans, reports, and walkthroughs Antigravity writes in this thread appear here for
+            review. Once one exists, <code>/artifact</code> opens it in a larger reviewer.
           </p>
         </div>
       ) : (
         <>
           {artifacts.length > 1 ? (
-            <div className="artifacts-panel__selector" role="list" aria-label="Artifact list">
+            <div className="artifacts-panel__selector" role="group" aria-label="Thread artifacts">
               {artifacts.map((artifact) => {
                 const active = artifact.path === selectedArtifact?.path;
                 const updated = formatArtifactTime(artifact.updatedAtMs);

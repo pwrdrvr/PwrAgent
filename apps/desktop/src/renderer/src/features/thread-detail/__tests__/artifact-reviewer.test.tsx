@@ -126,6 +126,41 @@ describe("Artifact Reviewer", () => {
     expect(onSendReply.mock.calls[0]?.[0]).toContain("Approved artifact `otlp.md`");
   });
 
+  it("never lets Approve discard pending inline comments, and returns focus to the opener", async () => {
+    const onSendReply = vi.fn<(text: string) => Promise<boolean>>(async () => true);
+
+    render(
+      <ArtifactsContextPanel
+        artifacts={[ARTIFACT]}
+        loading={false}
+        desktopApi={makeDesktopApi()}
+        onRefresh={vi.fn()}
+        onSendReply={onSendReply}
+      />,
+    );
+
+    await screen.findByText(/Keep the custom exporter/i);
+    const commentButton = screen.getByRole("button", { name: "Add comment on Recommendation" });
+    fireEvent.click(commentButton);
+    fireEvent.change(screen.getByLabelText("Comment on Recommendation"), {
+      target: { value: "Name the rollback owner." },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Add comment" }));
+
+    // Saving the comment hands focus back to the button that opened the editor.
+    expect(document.activeElement).toBe(commentButton);
+
+    // An approval reply carries no inline comments, so Approve waits for them.
+    const approve = screen.getByRole("button", { name: /approve/i });
+    expect(approve).toHaveProperty("disabled", true);
+    fireEvent.click(approve);
+    expect(onSendReply).not.toHaveBeenCalled();
+    expect(screen.getByText("Name the rollback owner.")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear comments" }));
+    expect(screen.getByRole("button", { name: /approve/i })).toHaveProperty("disabled", false);
+  });
+
   it("renders ArtifactReviewerBody inside MarkdownFilesWindow and submits reviews via submitThreadReply", async () => {
     const submitThreadReply = vi.fn(async () => ({
       backend: "acp:antigravity" as const,

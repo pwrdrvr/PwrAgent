@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
   type KeyboardEvent,
+  type MouseEvent,
 } from "react";
 import {
   parseArtifactReviewSections,
@@ -90,6 +91,10 @@ export function ArtifactReviewerBody(props: ArtifactReviewerBodyProps) {
   const [status, setStatus] = useState<{ text: string; tone: "ok" | "error" }>();
   const inlineInputRef = useRef<HTMLTextAreaElement>(null);
   const inlineEditorRef = useRef<HTMLDivElement>(null);
+  // The Comment or Edit button that opened the inline editor. Escape returns
+  // focus here through the dismissable layer; Save and Cancel do it by hand,
+  // so closing the editor never drops focus to the document body.
+  const commentOpenerRef = useRef<HTMLElement | null>(null);
   const feedbackFieldId = useId();
   const inlineFieldId = useId();
 
@@ -144,14 +149,16 @@ export function ArtifactReviewerBody(props: ArtifactReviewerBodyProps) {
     [artifact.path],
   );
 
-  const openNewComment = (section: ArtifactReviewSection) => {
+  const openNewComment = (section: ArtifactReviewSection, event: MouseEvent<HTMLElement>) => {
+    commentOpenerRef.current = event.currentTarget;
     setEditingSectionIndex(section.index);
     setEditingCommentId(undefined);
     setInlineCommentText("");
     setStatus(undefined);
   };
 
-  const openEditComment = (comment: ArtifactReviewComment) => {
+  const openEditComment = (comment: ArtifactReviewComment, event: MouseEvent<HTMLElement>) => {
+    commentOpenerRef.current = event.currentTarget;
     setEditingSectionIndex(comment.sectionIndex);
     setEditingCommentId(comment.id);
     setInlineCommentText(comment.comment);
@@ -164,10 +171,19 @@ export function ArtifactReviewerBody(props: ArtifactReviewerBodyProps) {
     setInlineCommentText("");
   }, []);
 
+  const closeInlineCommentAndRefocus = () => {
+    cancelInlineComment();
+    const opener = commentOpenerRef.current;
+    if (opener?.isConnected) {
+      opener.focus({ preventScroll: true });
+    }
+  };
+
   useDismissableLayer({
     open: editingSectionIndex !== undefined,
     onDismiss: cancelInlineComment,
     surfaceRef: inlineEditorRef,
+    triggerRef: commentOpenerRef,
   });
 
   const saveInlineComment = (section: ArtifactReviewSection) => {
@@ -195,7 +211,7 @@ export function ArtifactReviewerBody(props: ArtifactReviewerBodyProps) {
         comments: [...draft.comments, nextComment],
       };
     });
-    cancelInlineComment();
+    closeInlineCommentAndRefocus();
   };
 
   const removeComment = (commentId: string) => {
@@ -224,7 +240,7 @@ export function ArtifactReviewerBody(props: ArtifactReviewerBodyProps) {
   };
 
   const handleApprove = async () => {
-    if (!props.onApprove || props.reviewDisabled || busy) {
+    if (!props.onApprove || props.reviewDisabled || busy || comments.length > 0) {
       return;
     }
     setSending("approve");
@@ -285,13 +301,21 @@ export function ArtifactReviewerBody(props: ArtifactReviewerBodyProps) {
     }
   };
 
-  const updatedLabel = formatArtifactTime(artifact.updatedAtMs);
+  // A Files-window entry with no artifact metadata carries 0: show no time
+  // rather than the epoch.
+  const updatedLabel = artifact.updatedAtMs > 0
+    ? formatArtifactTime(artifact.updatedAtMs)
+    : undefined;
+  const saveShortcutLabel = props.desktopApi?.platform === "darwin" ? "⌘↩" : "Ctrl+Enter";
   const relativeLinkBase = useMemo(
     () => splitFilePath(artifact.path).folder || undefined,
     [artifact.path],
   );
   const hasReviewContent = comments.length > 0 || generalFeedback.trim().length > 0;
   const canReview = Boolean((props.onApprove || props.onSendFeedback) && !props.reviewDisabled);
+  // An approval carries no inline comments, so Approve waits until they are
+  // sent or cleared instead of silently discarding them.
+  const approveBlockedByComments = comments.length > 0;
 
   return (
     <div className={`artifact-review${compact ? " artifact-review--compact" : ""}`}>
@@ -413,7 +437,7 @@ export function ArtifactReviewerBody(props: ArtifactReviewerBodyProps) {
                     className="artifact-review__comment-trigger"
                     aria-label={`Add comment on ${sectionLabel}`}
                     disabled={busy}
-                    onClick={() => openNewComment(section)}
+                    onClick={(event) => openNewComment(section, event)}
                   >
                     <PlusIcon size={12} aria-hidden="true" />
                     <span>Comment</span>
@@ -442,7 +466,7 @@ export function ArtifactReviewerBody(props: ArtifactReviewerBodyProps) {
                           className="artifact-review__ghost-btn"
                           aria-label={`Edit comment on ${sectionLabel}`}
                           disabled={busy}
-                          onClick={() => openEditComment(item)}
+                          onClick={(event) => openEditComment(item, event)}
                         >
                           <PencilIcon size={12} aria-hidden="true" />
                           <span>Edit</span>
@@ -476,15 +500,19 @@ export function ArtifactReviewerBody(props: ArtifactReviewerBodyProps) {
                     value={inlineCommentText}
                     placeholder="Write specific feedback for this section…"
                     disabled={busy}
+                    aria-keyshortcuts="Meta+Enter Control+Enter"
                     onChange={(event) => setInlineCommentText(event.target.value)}
                     onKeyDown={(event) => handleInlineKeyDown(event, section)}
                   />
                   <div className="artifact-review__inline-editor-actions">
+                    <span className="artifact-review__shortcut-hint" aria-hidden="true">
+                      {saveShortcutLabel} to save
+                    </span>
                     <button
                       type="button"
                       className="artifact-review__btn artifact-review__btn--secondary"
                       disabled={busy}
-                      onClick={cancelInlineComment}
+                      onClick={closeInlineCommentAndRefocus}
                     >
                       Cancel
                     </button>
@@ -510,6 +538,7 @@ export function ArtifactReviewerBody(props: ArtifactReviewerBodyProps) {
             <div className="artifact-review__draft-summary">
               <span>
                 {comments.length} inline {comments.length === 1 ? "comment" : "comments"} ready
+                {props.onApprove ? " · send or clear to approve" : ""}
               </span>
               <button
                 type="button"
@@ -589,7 +618,7 @@ export function ArtifactReviewerBody(props: ArtifactReviewerBodyProps) {
                       ? "artifact-review__btn--secondary"
                       : "artifact-review__btn--primary"
                   }`}
-                  disabled={!canReview || busy}
+                  disabled={!canReview || busy || approveBlockedByComments}
                   onClick={() => void handleApprove()}
                 >
                   <CheckIcon size={14} aria-hidden="true" />

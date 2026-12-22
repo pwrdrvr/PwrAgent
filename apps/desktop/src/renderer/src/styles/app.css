@@ -80963,6 +80963,8 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 
 .artifact-review__section {
   position: relative;
+  /* Contains the floated section bar so it never spills into the next section. */
+  display: flow-root;
   padding: 8px 10px;
   border: 1px solid transparent;
   border-radius: 6px;
@@ -80974,17 +80976,35 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   background: var(--surface-overlay-hover);
 }
 
-.artifact-review__section--commented {
+.artifact-review__section--commented,
+.artifact-review__section--commented:hover,
+.artifact-review__section--commented:focus-within {
   border-color: var(--accent-border);
   background: var(--bg-panel-elevated);
 }
 
+/* Floats beside the section's first line instead of reserving a row above
+   every section, and stays quiet until the section is hovered or holds focus.
+   A section with comments keeps it visible beside its count. Opacity, not
+   visibility: the trigger stays in the Tab order and reveals itself on focus. */
 .artifact-review__section-bar {
+  float: right;
   display: flex;
   align-items: center;
-  justify-content: flex-end;
   gap: 8px;
-  margin-bottom: 4px;
+  margin: 0 0 4px 8px;
+  opacity: 0;
+}
+
+.artifact-review__section:hover .artifact-review__section-bar,
+.artifact-review__section:focus-within .artifact-review__section-bar,
+.artifact-review__section--commented .artifact-review__section-bar {
+  opacity: 1;
+}
+
+.artifact-review__comment-list,
+.artifact-review__inline-editor {
+  clear: both;
 }
 
 .artifact-review__section-count {
@@ -81040,9 +81060,12 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   justify-content: space-between;
   gap: 10px;
   padding: 8px 10px;
-  border: 1px solid var(--accent-border);
+  /* The section's accent border already marks it; the card stays neutral with
+     one accent rule so several comments do not turn the pane orange. */
+  border: 1px solid var(--border-subtle);
+  border-left: 2px solid var(--accent);
   border-radius: 6px;
-  background: var(--bg-row-active);
+  background: var(--bg-panel);
 }
 
 .artifact-review__comment-text {
@@ -81107,8 +81130,16 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 
 .artifact-review__inline-editor-actions {
   display: flex;
+  align-items: center;
   justify-content: flex-end;
   gap: 6px;
+}
+
+.artifact-review__shortcut-hint {
+  margin-right: auto;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
 }
 
 .artifact-review__footer {
@@ -81130,7 +81161,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   justify-content: space-between;
   gap: 8px;
   font-size: 12px;
-  color: var(--accent-strong);
+  color: var(--text-secondary);
 }
 
 .artifact-review__footer-bar {
