@@ -25,8 +25,8 @@ exports[`budgets same-owner invalidation fan-out across four pinned viewers 1`] 
   },
   "unchanged": {
     "notifications": 108,
-    "requests": 108,
-    "responseBytes": 41904,
+    "requests": 8,
+    "responseBytes": 3104,
     "responseRows": 0,
     "subscriptions": 0,
   },

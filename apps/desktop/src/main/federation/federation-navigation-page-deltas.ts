@@ -11,9 +11,9 @@ import {
 } from "@pwragent/shared/contracts/navigation";
 import { navigationMetadataHash, navigationPageFingerprints, navigationPageSlots, type PageFingerprints } from "../navigation-page-slots";
 
-export function ownerPageKey(ownerOrRequester: string, request: NavigationQueryRequest): string {
+export function ownerPageKey(ownerOrRequester: string, request: NavigationQueryRequest, offset?: number): string {
   return createHash("sha256").update(JSON.stringify([ownerOrRequester, request.consumer, navigationQueryKey(request),
-    request.pageSize, request.cursor, request.anchor, request.readReason === "pins"])).digest("base64url");
+    request.pageSize, offset ?? request.cursor, request.anchor, request.readReason === "pins"])).digest("base64url");
 }
 
 export class NavigationBaselineCache<T> {
@@ -67,7 +67,9 @@ export class FederationNavigationPageDeltas {
   encode(
     requester: string, connection: object, request: FederationNavigationPageRequest, page: NavigationQueryPage,
   ): FederationNavigationPageResult {
-    const key = ownerPageKey(requester, request);
+    // Cursors change with every generation. Only after the authorized read
+    // validates one can its actual offset identify a prior continuation.
+    const key = ownerPageKey(requester, request, request.cursor ? page.rangeStart : undefined);
     const kind = collection(page);
     const scope = JSON.stringify([page.ownerEpoch, page.queryKey, page.rangeStart ?? 0, kind]);
     // Two reads can echo the same token and finish in either order. Keep

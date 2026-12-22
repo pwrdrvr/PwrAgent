@@ -1630,6 +1630,86 @@ it("does not recreate a remote resource for equivalent object and identity-set o
   } finally { queries.dispose(); }
 });
 
+it.each(["navigation/directoryGitStatus/updated", "navigation/threadGitWorkingState/updated", "navigation/thread/seen"] as const)(
+  "paces a deferred %s replacement from the first notice when the owner omits proof", async (sourceMethod) => {
+    vi.useFakeTimers();
+    const target = { scope: "remote" as const, instanceId: "owner" };
+    const parent = { backend: "codex" as const, threadId: "parent", ownerInstanceId: target.instanceId };
+    const pending = deferred<NavigationQueryPage>();
+    const complete = { complete: true, nextCursor: undefined };
+    const read = vi.fn(async () => page({ ...complete, generation: "current" }))
+      .mockResolvedValueOnce(page({ ...complete, generation: "original", metadataDependencies: {
+        version: 1, threadKeys: [], prKeys: [], workingStatePaths: [],
+      } }))
+      .mockReturnValueOnce(pending.promise);
+    const queries = new NavigationWindowQueries({ getNavigationQueryPage: read }, undefined, {}, 250);
+    try {
+      queries.setDemand(new Map([["tray", { ...request(), inventory: "owner", federationTarget: target,
+        query: { kind: "children", parent } }]]));
+      await vi.advanceTimersByTimeAsync(0);
+      queries.invalidate(undefined, [target], { backend: "codex", federationTarget: target,
+        notification: { method: "federation/eventStream/changed", params: { instanceId: target.instanceId, epoch: "recovered" } } });
+      const refresh = queries.refresh(undefined, [target], true);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(read).toHaveBeenCalledTimes(2);
+      const before = queries.getSnapshot();
+      const params = { sourceMethod, threadId: "new-child", worktreePath: "/checkout", directoryKey: "/directory",
+        directoryGitRevisions: { version: 1 as const, repository: "a".repeat(43), descriptor: "b".repeat(43) } };
+      for (let i = 0; i < 5; i++) {
+        queries.invalidate(undefined, [target], { backend: "codex", federationTarget: target,
+          notification: { method: "navigation/invalidated", params } });
+        await vi.advanceTimersByTimeAsync(20);
+      }
+      expect(queries.getSnapshot()).toBe(before);
+      pending.resolve(page({ ...complete, generation: "unproved", coverage: { state: "checking" } }));
+      await vi.advanceTimersByTimeAsync(149);
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(queries.getSnapshot().resources.get("tray")?.state.page?.generation).toBe("original");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(read).toHaveBeenCalledTimes(3);
+      await refresh;
+      expect(queries.getSnapshot().resources.get("tray")?.state.page?.generation).toBe("current");
+    } finally {
+      queries.dispose();
+      vi.useRealTimers();
+    }
+  },
+);
+
+it("paces replacement reads when each remote reply races a newer notice", async () => {
+  vi.useFakeTimers();
+  const target = { scope: "remote" as const, instanceId: "owner" };
+  const replies: ReturnType<typeof deferred<NavigationQueryPage>>[] = [];
+  const read = vi.fn(() => {
+    const reply = deferred<NavigationQueryPage>();
+    replies.push(reply);
+    return reply.promise;
+  });
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: read }, undefined, {}, 250);
+  try {
+    queries.setDemand(new Map([["lens", { ...request(), federationTarget: target }]]));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(read).toHaveBeenCalledOnce();
+    for (let i = 0; i < 10; i++) {
+      queries.invalidate(undefined, [target], { backend: "codex", federationTarget: target,
+        notification: { method: "navigation/invalidated", params: { sourceMethod: "thread/status/changed", threadId: "one" } } });
+      replies.at(-1)!.resolve(page({ generation: "stale" }));
+      await vi.advanceTimersByTimeAsync(20);
+    }
+    expect(queries.getSnapshot().resources.get("lens")?.state.page).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(read).toHaveBeenCalledTimes(2);
+    const joined = queries.refresh(undefined, [target], true);
+    replies.at(-1)!.resolve(page({ generation: "current" }));
+    await vi.advanceTimersByTimeAsync(0);
+    await joined;
+    expect(queries.getSnapshot().resources.get("lens")?.state.page?.generation).toBe("current");
+  } finally {
+    queries.dispose();
+    vi.useRealTimers();
+  }
+});
+
 it("consumes an invalidation once when a scheduled refresh overlaps its replacement", async () => {
   const first = deferred<NavigationQueryPage>();
   const second = deferred<NavigationQueryPage>();

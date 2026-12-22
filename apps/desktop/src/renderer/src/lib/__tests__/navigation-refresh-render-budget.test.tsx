@@ -290,10 +290,12 @@ it.each([4, 8, 16, 48, 128].flatMap((groups) => [0, 1, 2, 3].map((kind) => ({ gr
       const ownerPages = [...navigation.pagedNavigation.resources.values()].filter((resource) =>
         resource.state.request.inventory === "owner" && resource.state.request.federationTarget?.scope === "remote").length;
       read.mockClear(); publish.mockClear(); commits = 0; rowRenders = 0; gated = true;
+      if (kind === 2) vi.useFakeTimers();
       await act(async () => {
         for (const listener of listeners) listener(event);
         const scheduled = [...tasks]; tasks.clear(); scheduled.forEach((task) => task());
       });
+      if (kind === 2) await act(async () => { await vi.advanceTimersByTimeAsync(250); });
       for (let i = 0; i < 200 && !idle(); i++) await act(async () => { replies.shift()?.(); });
       expect(idle()).toBe(true);
       const requests = read.mock.calls.map(([sent]) => sent);
@@ -319,5 +321,5 @@ it.each([4, 8, 16, 48, 128].flatMap((groups) => [0, 1, 2, 3].map((kind) => ({ gr
       }
       expect(rowRenders).toBe(0);
     }
-  } finally { mounted.unmount(); rows.restore(); replies.splice(0).forEach((reply) => reply()); }
+  } finally { mounted.unmount(); rows.restore(); replies.splice(0).forEach((reply) => reply()); vi.useRealTimers(); }
 }, 30_000);

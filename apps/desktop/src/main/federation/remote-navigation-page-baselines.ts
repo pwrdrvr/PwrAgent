@@ -2,7 +2,7 @@ import { recordSidebarAdmission, sidebarAdmission } from "./sidebar-admission";
 import { deserialize, serialize } from "node:v8";
 import { NavigationBaselineLruCache, baselineByteLimit } from "@pwragent/owner-core/navigation-baseline-lru-cache";
 import type { NavigationQueryPage, NavigationQueryRequest, FederationNavigationPageRequest, FederationNavigationPageResult } from "@pwragent/shared/contracts/navigation";
-import { expandOwnerPage, hasNavigationPageRows, ownerPageKey } from "./federation-navigation-page-deltas";
+import { expandOwnerPage, hasNavigationPageRows, NavigationBaselineCache, ownerPageKey } from "./federation-navigation-page-deltas";
 
 type Baseline = { page: NavigationQueryPage; token?: string; codecBytes?: number };
 type Load = (request: FederationNavigationPageRequest) => Promise<FederationNavigationPageResult>;
@@ -20,6 +20,9 @@ function acknowledgesCompletePage(wire: FederationNavigationPageResult, previous
  */
 export class RemoteNavigationPageBaselines {
   private readonly entries: NavigationBaselineLruCache;
+  // An opaque cursor is only a lookup hint. Retain bounded digests, never
+  // cursors or extra row sets. The owner validates the original request.
+  private readonly continuationOffsets = new NavigationBaselineCache<number>(8 * 1024, 128);
   private readonly recency = new Map<string, string>();
   /** Shared only while reads for this key overlap. Evicting a page cannot erase their acceptance order. */
   private readonly pending = new Map<string, { active: number; issued: number; accepted: number }>();
@@ -33,7 +36,12 @@ export class RemoteNavigationPageBaselines {
       ...ownerRequest } = request as FederationNavigationPageRequest;
     const target = request.federationTarget;
     const peer = target?.scope === "remote" ? target.instanceId : "";
-    const key = ownerPageKey(peer, ownerRequest);
+    // The next request can ask for a different page size. Omit it from the
+    // cursor lookup only, keeping size and anchor in the actual baseline key.
+    const cursorKey = (cursor: string) =>
+      ownerPageKey(peer, { ...ownerRequest, cursor, pageSize: undefined, anchor: undefined });
+    const offset = negotiated && request.cursor ? this.continuationOffsets.get(cursorKey(request.cursor)) : undefined;
+    const key = ownerPageKey(peer, ownerRequest, offset);
     const bytes = this.entries.get(peer, key);
     const prior: Baseline | undefined = bytes && deserialize(bytes);
     this.recency.delete(key);
@@ -66,6 +74,14 @@ export class RemoteNavigationPageBaselines {
         wire = await load(negotiated ? { ...ownerRequest, ownerPageBase: "" } : ownerRequest);
         page = negotiated || !wire?.ownerPagePatch ? expandOwnerPage(wire) : undefined;
         if (!page) throw new Error("Remote navigation did not return a fresh owner page.");
+      }
+      if (negotiated && page.nextCursor && !page.complete) {
+        const count = Math.max(page.entries.length, page.directories?.length ?? 0, page.modelGroups?.length ?? 0);
+        const start = (page.rangeStart ?? 0) + count;
+        const digest = cursorKey(page.nextCursor);
+        if (count && Number.isSafeInteger(start) && start > 0) {
+          this.continuationOffsets.set(digest, start, digest.length + 8);
+        }
       }
       const codecBytes = admission && (wire.unchanged ? prior?.codecBytes : admission.bytes);
       if (codecBytes !== undefined) recordSidebarAdmission(page, codecBytes);

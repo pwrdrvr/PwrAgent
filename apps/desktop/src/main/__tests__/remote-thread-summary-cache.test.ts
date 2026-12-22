@@ -1962,13 +1962,14 @@ it("revalidates a discovered child after expanding its subscription", async () =
 });
 
 it("scopes subagent metadata and worktree invalidations to mounted rows", async () => {
+  vi.useFakeTimers();
   const root = { ...stampedThread({ instanceId: "peer", threadId: "root", title: "Root" }), projectKey: "/mounted" };
   const fetchPinnedSnapshot = vi.fn(async () => snapshotOf([root]));
   const cache = new RemoteThreadSummaryCache({ peers: () => [peer("peer")], fetchSnapshot: vi.fn(), fetchPinnedSnapshot,
     fetchArchivedThreads: noArchivedThreads, peerStatus: () => ({ status: "connected" }), hasNavigationSubscription: () => true });
   try {
     await cache.resolvePinnedThreads([pin({ instanceId: "peer", threadId: "root" })]);
-    await settle();
+    await vi.advanceTimersByTimeAsync(0);
     fetchPinnedSnapshot.mockClear();
     for (let i = 0; i < 27; i++) {
       cache.invalidate("peer", { backend: "codex", notification: { method: "navigation/invalidated", params: {
@@ -1978,7 +1979,7 @@ it("scopes subagent metadata and worktree invalidations to mounted rows", async 
         sourceMethod: "navigation/threadGitWorkingState/updated", worktreePath: "/other",
       } } });
     }
-    await settle();
+    await vi.advanceTimersByTimeAsync(0);
     // A project's Forge Automation rides only on rows in that project, and
     // an owner that names no project names none on its rows either.
     cache.invalidate("peer", { backend: "codex", notification: { method: "navigation/invalidated", params: {
@@ -1987,20 +1988,23 @@ it("scopes subagent metadata and worktree invalidations to mounted rows", async 
     cache.invalidate("peer", { backend: "codex", notification: { method: "navigation/invalidated", params: {
       sourceMethod: "directory/forgeAutomation/updated", directoryKey: "directory:/other",
     } } });
-    await settle();
+    await vi.advanceTimersByTimeAsync(0);
     expect(fetchPinnedSnapshot).not.toHaveBeenCalled();
     cache.invalidate("peer", { backend: "codex", notification: { method: "navigation/invalidated", params: {
       sourceMethod: "navigation/threadGitWorkingState/updated", worktreePath: "/mounted",
     } } });
-    await settle();
+    await vi.advanceTimersByTimeAsync(0);
     expect(fetchPinnedSnapshot).toHaveBeenCalledTimes(1);
     // A peer without a repository revision or group proof cannot exclude a changed origin.
     cache.invalidate("peer", { backend: "codex", notification: { method: "navigation/invalidated", params: {
       sourceMethod: "navigation/directoryGitStatus/updated", directoryKey: "directory:/mounted",
     } } });
-    await settle();
+    await vi.advanceTimersByTimeAsync(1_000);
     expect(fetchPinnedSnapshot).toHaveBeenCalledTimes(2);
-  } finally { cache.dispose(); }
+  } finally {
+    cache.dispose();
+    vi.useRealTimers();
+  }
 });
 
 it("shares a warm pin snapshot across sidebar enrichment outside the mounted group", async () => {
@@ -2496,7 +2500,7 @@ it("rejects unrelated peer notices without walking an already observed mount clo
   expect(outcomes.map(({ visits, reads }) => [visits, reads])).toEqual(outcomes.map(() => [0, 0]));
 });
 
-it("takes one peer capability snapshot per interest publication", async () => {
+it("shares one connected-peer inventory across warm subscription checks", async () => {
   const sizes = process.env.SIDEBAR_PEER_SIZES?.split(",").map(Number) ?? [4];
   const counts = [];
   for (const size of sizes) {
@@ -2508,21 +2512,23 @@ it("takes one peer capability snapshot per interest publication", async () => {
     const fetchPinnedSnapshot = vi.fn(async (target: FederationRemoteTarget) => snapshotOf([
       stampedThread({ instanceId: target.instanceId, threadId: "root", title: "Root" }),
     ]));
+    const subscribed = vi.fn(() => true);
     const cache = new RemoteThreadSummaryCache({
       peers, fetchSnapshot: vi.fn(), fetchPinnedSnapshot, onPeerInterestChanged: vi.fn(),
-      fetchArchivedThreads: noArchivedThreads, hasNavigationSubscription: () => true, peerStatus: () => ({ status: "connected" }),
+      fetchArchivedThreads: noArchivedThreads, hasNavigationSubscription: subscribed, peerStatus: () => ({ status: "connected" }),
     });
     try {
       cache.readPinnedThreads(pins);
       await settle();
       peers.mockClear();
+      subscribed.mockClear();
       fetchPinnedSnapshot.mockClear();
       expect(cache.readPinnedThreads(pins).threads).toHaveLength(size);
       expect(fetchPinnedSnapshot).not.toHaveBeenCalled();
       if (process.env.SIDEBAR_PEER_SIZES) console.log("peer inventory reads", { owners: size, reads: peers.mock.calls.length });
+      expect(subscribed.mock.calls).toEqual(owners.map(owner => [owner.target.instanceId, owner]));
       counts.push(peers.mock.calls.length);
     } finally { cache.dispose(); }
   }
-  // One inventory for the mounted read and one for subscription capabilities.
-  expect(counts).toEqual(sizes.map(() => 2));
+  expect(counts).toEqual(sizes.map(() => 1));
 });

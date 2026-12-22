@@ -16,6 +16,7 @@ import type { MessagingBindingRecord } from "@pwragent/messaging-interface";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import type { FederationBackendOperations } from "../federation/federation-backend-bridge";
 import { isolateProcessGitEnvironment, runIsolatedGitSync } from "./helpers/isolated-git";
+import { createVirtualTimers } from "./helpers/virtual-timers";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 
@@ -188,6 +189,7 @@ describe("main-process CPU burst MBT and scaling oracles", () => {
     );
 
     await fc.assert(fc.asyncProperty(scheduleArb, async (steps) => {
+      const timers = createVirtualTimers();
       const db = openInMemoryStateDb();
       const overlayStore = new SqliteOverlayStore(db);
       mocks.profileStore = overlayStore;
@@ -313,6 +315,7 @@ describe("main-process CPU burst MBT and scaling oracles", () => {
           };
 
           entry.cache = new RemoteThreadSummaryCache({
+            now: timers.now, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout,
             peers: () => entry.connected
               ? [{ target: { scope: "remote", instanceId: "owner_mbt" }, label: "Owner", capabilities: [...FEDERATION_CAPABILITIES] }]
               : [],
@@ -450,6 +453,12 @@ describe("main-process CPU burst MBT and scaling oracles", () => {
             expect(counters.reconnectRequests - beforeReqs).toBeLessThanOrEqual(1);
           }
         }
+
+        // Let the owner's trailing refresh reach the viewer before checking
+        // eventual state; unrelated events must not cause their own work.
+        activeBucket = "other";
+        timers.advance(1_000);
+        await settleMicrotasks();
 
         // Scaling oracles: zero spurious fan-out on unrelated PRs, unrelated row-only updates, or local reconciliation.
         expect(counters.unrelatedPrNotifications).toBe(0);

@@ -108,6 +108,34 @@ it("sends only a visible unread edit and then acknowledges the retained first pa
     expect(viewer.results.map(page => page.entries.length)).toEqual([8, 1, 0]);
   } finally { window.dispose(); }
 });
+
+it("sends one changed row across a viewer range when the owner rotates its cursors", async () => {
+  const f = fixture(208);
+  const viewer = f.connect("viewer");
+  const window = new NavigationWindowQueries(viewer.windowApi);
+  const rows = () => window.getSnapshot().resources.get("inbox")!.state.page!.entries.map(entry => entry.row);
+  try {
+    window.setDemand(new Map([["inbox", request(8)]]));
+    await window.refresh();
+    await window.loadMore("inbox");
+    await window.loadMore("inbox");
+    const before = rows();
+    expect(before).toHaveLength(208);
+    f.threads[9] = { ...f.threads[9]!, title: "changed at the owner" };
+    f.publish();
+    window.invalidate(undefined, [target], { backend: "codex", federationTarget: target,
+      notification: { method: "navigation/invalidated", params: { sourceMethod: "thread/name/updated", threadId: "9" } } });
+    await window.refresh(undefined, [target], true);
+    expect(rows().map(row => [row.id, row.title])).toEqual(f.threads.map(row => [row.id, row.title]));
+    const cursor = viewer.results[0]!.nextCursor;
+    expect(viewer.results[3]!.nextCursor).not.toBe(cursor);
+    expect(viewer.results.map(page => page.entries.length)).toEqual([8, 100, 100, 0, 1, 0]);
+    // The older cursor still selects its immutable snapshot.
+    const old = await viewer.read({ ...request(100), cursor });
+    expect(old.entries.map(entry => entry.row.title)).toEqual(before.slice(8, 108).map(row => row.title));
+  } finally { window.dispose(); }
+});
+
 it("keeps owner cursors immutable through edits, and falls back on restart, reconnect and viewer eviction", async () => {
   const f = fixture(32);
   const viewer = f.connect("viewer", true, 1);
@@ -348,8 +376,8 @@ function mountedGroup(size: number, negotiated = true, beforeIndex?: () => Promi
   f.publish();
   const viewer = f.connect("viewer", negotiated);
   const state: PinnedNavigationReadState = new Map();
-  const edit = (title: string) => {
-    f.threads[1] = { ...f.threads[1]!, title };
+  const edit = (title: string, index = 1) => {
+    f.threads[index] = { ...f.threads[index]!, title };
     f.publish();
   };
   const read = (backend: Pick<FederationRemoteBackendClient, "getNavigationQueryPage"> = viewer.backend, deadlineAt?: number) =>
@@ -381,17 +409,45 @@ it("refreshes a changed mounted child without resending its siblings and rebasel
   expect(legacy.results[2]!.unchanged).toBe(true);
 });
 
-it("never offers a partial pin group as a baseline for a continuation", async () => {
+it("sends only a changed child across a complete multi-page pin refresh", async () => {
   const group = mountedGroup(104);
   await group.read();
   group.edit("changed");
   const next = await group.read();
   expect(new Set(next.threads.map(row => row.id)).size).toBe(104);
   expect(next.threads.find(row => row.id === "1")?.title).toBe("changed");
-  expect(group.results.map(page => page.entries.length)).toEqual([100, 4, 100, 4]);
-  for (const page of group.results) expect(page.ownerPagePatch).toBeUndefined();
+  expect(group.results.map(page => page.entries.length)).toEqual([100, 4, 1, 0]);
+  expect(group.results[3]!.ownerPagePatch?.base).toBe(group.results[1]!.ownerPagePatch!.token);
   expect((await group.read()).threads).toEqual(next.threads);
   expect(group.results.at(-1)!.unchanged).toBe(true);
+  const last = group.results[1]!.entries.at(-1)!.row.id;
+  group.edit("tail", Number(last));
+  const refreshed = await group.read();
+  expect(refreshed.threads.find(row => row.id === last)?.title).toBe("tail");
+  expect(group.results.slice(-2).map(page => page.entries.length)).toEqual([0, 1]);
+});
+
+it("keeps the last complete pin group after a lost continuation and rebaselines on reconnect", async () => {
+  const group = mountedGroup(104);
+  const first = await group.read();
+  group.edit("missed");
+  await expect(group.read({ getNavigationQueryPage: async request => {
+    const page = await group.backend.getNavigationQueryPage(request);
+    if (request.cursor) throw new Error("lost continuation");
+    return page;
+  } })).rejects.toThrow("lost continuation");
+  group.edit("latest");
+  const latest = await group.read();
+  expect(latest.threads).toEqual(first.threads.map(row =>
+    row.id === "1" ? expect.objectContaining({ id: "1", title: "latest" }) : row));
+  expect(group.results.slice(-2).map(page => page.entries.length)).toEqual([1, 0]);
+  for (let i = 0; i < 2; i++) {
+    expect(group.results[i + 4]!.ownerPagePatch?.base).toBe(group.results[i]!.ownerPagePatch!.token);
+  }
+  group.reconnect();
+  group.edit("replacement");
+  await group.read();
+  expect(group.results.slice(-2).map(page => page.entries.length)).toEqual([100, 4]);
 });
 
 it("can use the previous complete page when a mounted group grows past the page limit", async () => {
@@ -407,7 +463,7 @@ it("can use the previous complete page when a mounted group grows past the page 
   expect((await read()).threads).toHaveLength(101);
   expect(viewer.results[1]!.complete).toBe(false);
   expect(viewer.results[1]!.ownerPagePatch?.base).toBe(viewer.results[0]!.ownerPagePatch!.token);
-  expect(viewer.results[2]!.ownerPagePatch).toBeUndefined();
+  expect(viewer.results[2]!.ownerPagePatch).toEqual({ token: expect.any(String) });
 });
 
 it.each([false, true])("repairs an invalid pin delta at most once (bad replacement %s)", async badReplacement => {

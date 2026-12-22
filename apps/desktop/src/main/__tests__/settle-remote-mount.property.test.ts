@@ -3,6 +3,7 @@ import { expect, it, vi } from "vitest";
 import { buildFederatedThreadRef, federatedThreadIdentityKey } from "@pwragent/shared/contracts/federation";
 import type { NavigationSnapshot, NavigationThreadSummary, RemoteThreadPin } from "@pwragent/shared/contracts/navigation";
 import { RemoteThreadSummaryCache } from "../federation/remote-thread-summary-cache";
+import { createVirtualTimers } from "./helpers/virtual-timers";
 
 type ThreadId = "t1" | "t2" | "t3";
 
@@ -58,6 +59,7 @@ const scenarioArb: fc.Arbitrary<Scenario> = fc.tuple(
 );
 
 async function replay([hasChildUnderT1, ops]: Scenario): Promise<void> {
+  const timers = createVirtualTimers();
   const ownerSettledAt = new Map<ThreadId, number>();
   const viewerPins = new Map<string, RemoteThreadPin>();
   const pendingFetches: Array<{ snapshot: NavigationSnapshot; resolve: (snapshot: NavigationSnapshot) => void }> = [];
@@ -92,6 +94,7 @@ async function replay([hasChildUnderT1, ops]: Scenario): Promise<void> {
   });
 
   const cache = new RemoteThreadSummaryCache({
+    now: timers.now, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout,
     peers: () => [{ target: { scope: "remote", instanceId: "peer" }, label: "Peer", capabilities: ["thread_navigation", "navigation_group_invalidations"] }],
     fetchSnapshot: vi.fn(),
     fetchPinnedSnapshot,
@@ -128,6 +131,7 @@ async function replay([hasChildUnderT1, ops]: Scenario): Promise<void> {
 
   const drainAll = async () => {
     for (let round = 0; round < 16; round++) {
+      timers.advance(1_000);
       applyViewerRead();
       if (pendingFetches.length === 0) {
         await new Promise((resolve) => setImmediate(resolve));
@@ -237,6 +241,18 @@ async function replay([hasChildUnderT1, ops]: Scenario): Promise<void> {
     cache.dispose();
   }
 }
+
+it("retires a settled mount after repeated notices and a trailing refresh", async () => {
+  await replay([false, [
+    { kind: "viewerMount", id: "t1", pinned: false },
+    { kind: "viewerRead" },
+    { kind: "ownerSettle", id: "t1" },
+    { kind: "ownerSettle", id: "t1" },
+    { kind: "sync" },
+    { kind: "ownerUnsettle", id: "t1" },
+    { kind: "ownerUnrelatedSettle" },
+  ]]);
+});
 
 it("preserves remote-mount settle/unsettle/echo invariants under out-of-order fetches", async () => {
   await fc.assert(fc.asyncProperty(scenarioArb, replay), {
