@@ -2673,6 +2673,9 @@ class DesktopAppServerService {
     const read = runtime.remoteNavigationReader(request.federationTarget, request, rpcOptions);
     const negotiated = request.consumer === "main-sidebar"
       && runtime.remoteTargetSupportsCapability(request.federationTarget, "navigation_page_deltas_v1");
+    // Checked per read: a revoked or disconnected owner never serves a batched page.
+    const range = negotiated
+      && runtime.remoteTargetSupportsCapability(request.federationTarget, "navigation_range_revalidation_v1");
     return readRemoteNavigationPageWithinBudget({
       request,
       read: async sized => this.readNavigationQueryPageOnce(sized, rpcOptions,
@@ -2682,7 +2685,7 @@ class DesktopAppServerService {
             : await read(ownerRequest);
           rpcOptions?.signal.throwIfAborted();
           return result;
-        }, negotiated)),
+        }, negotiated, range)),
     });
   }
 

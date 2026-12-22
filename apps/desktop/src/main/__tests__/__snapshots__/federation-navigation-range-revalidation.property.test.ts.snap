@@ -1,0 +1,24 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`revalidates an expanded 400-row range after one edit in one owner reply, not one per 50-row page 1`] = `
+{
+  "cold": {
+    "bytes": 177735,
+    "requestBytes": 2512,
+    "rows": 400,
+    "rpcs": 8,
+  },
+  "pageByPage": {
+    "bytes": 6208,
+    "requestBytes": 2800,
+    "rows": 1,
+    "rpcs": 8,
+  },
+  "ranged": {
+    "bytes": 3687,
+    "requestBytes": 597,
+    "rows": 1,
+    "rpcs": 1,
+  },
+}
+`;

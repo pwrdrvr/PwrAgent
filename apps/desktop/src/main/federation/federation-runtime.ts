@@ -836,6 +836,7 @@ function rewriteLiveTranscriptImagesForFederation(
 /** What this instance advertises to every peer it connects to. */
 export const DEFAULT_CAPABILITIES: FederationCapability[] = [
   "navigation_page_deltas_v1",
+  "navigation_range_revalidation_v1",
   "navigation_group_invalidations",
   "remote_window",
   "thread_navigation",
