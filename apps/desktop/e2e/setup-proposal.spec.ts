@@ -71,7 +71,7 @@ function launchProposal(
               { setting: "Signed commits", value: "Already enforced by the pr-late launch" },
               { setting: "Included in pr-late", value: "CI repair and conflict recovery" },
               { setting: "Merge", value: "Unchanged: observe" },
-              { setting: "Spend cap", value: "Not set" },
+              ...(spending ? [] : [{ setting: "Spend cap", value: "Not set" }]),
             ],
             prerequisites: [
               ...(spending ? [] : [{ grant: "route_jev" as const, reason: "Jev account unavailable" }]),
