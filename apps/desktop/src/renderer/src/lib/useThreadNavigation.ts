@@ -4762,7 +4762,9 @@ export function useThreadNavigation(
       // A late exact, lens or tray reply can still be current for its own
       // query. Keep its membership but do not use older shared row metadata.
       const observations = new Map<string, NavigationQueryPage>();
-      const projectChildCounts = new Map<string, { page: NavigationQueryPage; count: number; fromSelection: boolean }>();
+      // A retained selection can outlive a serving owner epoch. Keep each
+      // epoch's project evidence available for exact replies from that epoch.
+      const projectChildCounts = new Map<string, Map<string, { page: NavigationQueryPage; count: number; fromSelection: boolean }>>();
       for (const [id, page] of pages) {
         if (page.observation === undefined || page.coverage.state !== "complete") continue;
         const resource = boundedNavigation.resources.get(id);
@@ -4776,16 +4778,20 @@ export function useThreadNavigation(
           && !resource?.restoredFromCache;
         const projectScope = browseMode === "directories" && (query?.kind === "directory"
           || (query?.kind === "children" && query.directoryKey !== undefined) || fromSelection);
+        let scopedCounts = projectScope ? projectChildCounts.get(page.ownerEpoch) : undefined;
+        if (projectScope && !scopedCounts) {
+          scopedCounts = new Map();
+          projectChildCounts.set(page.ownerEpoch, scopedCounts);
+        }
         for (const { row } of page.entries) {
           const key = prefix + threadSummaryIdentityKey(row);
           const previous = observations.get(key);
           if (!previous || navigationPagePredates(previous, page)) observations.set(key, page);
-          if (!projectScope) continue;
-          const scoped = projectChildCounts.get(key);
+          if (!scopedCounts) continue;
+          const scoped = scopedCounts.get(key);
           if (!scoped || navigationPagePredates(scoped.page, page)
-            || (scoped.fromSelection && !fromSelection && scoped.page.ownerEpoch === page.ownerEpoch
-              && scoped.page.observation === page.observation)) {
-            projectChildCounts.set(key, { page, count: row.ordinaryChildCount, fromSelection });
+            || (scoped.fromSelection && !fromSelection && scoped.page.observation === page.observation)) {
+            scopedCounts.set(key, { page, count: row.ordinaryChildCount, fromSelection });
           }
         }
       }
@@ -4893,8 +4899,8 @@ export function useThreadNavigation(
                 viewerChildCount: row.viewerChildCount,
                 ordinaryChildCount: (previous.ownerOrdinaryChildCount ?? 0) + (row.viewerChildCount ?? 0) } : row
             : row;
-          const scoped = projectChildCounts.get(observationKey);
-          if (scoped && page.ownerEpoch === scoped.page.ownerEpoch && page.observation === scoped.page.observation
+          const scoped = projectChildCounts.get(page.ownerEpoch)?.get(observationKey);
+          if (scoped && page.observation === scoped.page.observation
             && boundedNavigation.resources.get(id)?.state.request.query.kind === "exact"
             && (!row.ref.ownerInstanceId || currentOwner)) {
             // Exact rows can count children outside the disclosed project.

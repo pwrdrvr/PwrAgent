@@ -1585,7 +1585,10 @@ async (scenario) => {
   } finally { unmount(); }
 });
 
-it("keeps the selected directory child count when draft enrichment lands first", async () => {
+it.each([
+  { scenario: "within one owner epoch", restart: false },
+  { scenario: "after the owner restarts", restart: true },
+])("keeps the selected directory child count when draft enrichment lands first $scenario", async ({ restart }) => {
   const f = fixture();
   const read = f.read.getMockImplementation()!;
   const backend = "acp:antigravity" as const;
@@ -1596,15 +1599,25 @@ it("keeps the selected directory child count when draft enrichment lands first",
     directoryThreadsCollapsed: true };
   const listeners = new Set<(event: AgentEvent) => void>();
   const hold = Promise.withResolvers<void>();
+  let reconnect: Promise<void> | undefined;
   let phase: "initial" | "enrichment" | "refresh" | "empty" = "initial";
+  const target = restart ? { scope: "remote", instanceId: "fixture-owner" } as const : undefined;
+  if (target) vi.stubGlobal("__pwragentFederationTarget", target);
   const pr: PrSummary = { provider: "github.com", org: "fixture", repo: "project", number: 1,
     url: "https://github.com/fixture/project/pull/1", state: "passing" };
   f.read.mockImplementation(async (request) => {
+    const restarted = restart && phase !== "initial";
     const base = { ...await read(request), complete: true, nextCursor: undefined, entries: [],
-      observation: phase === "empty" ? 41 : 40 };
+      ownerEpoch: restarted ? "restarted-owner" : "owner",
+      observation: (restarted ? 1 : 40) + Number(phase === "empty") };
     const query = request.query;
     if (query.kind === "directory-index") return { ...base, directories: [phase === "empty"
       ? { ...project, settledRootCount: 0 } : project] };
+    if (query.kind === "directory" && query.roots === "unpinned") {
+      if (phase === "enrichment" && reconnect) await hold.promise;
+      return { ...base, entries: [{ row: { ...parent, ordinaryChildCount: phase === "empty" ? 0 : 5 },
+        placement: { kind: "root" }, orderKey: parent.id }] };
+    }
     if (query.kind !== "exact" || !query.identities.some(({ threadId }) => threadId === parent.id)) return base;
     const scoped = query.ancestryScope === "directory";
     if (scoped && phase === "enrichment") await hold.promise;
@@ -1631,7 +1644,7 @@ it("keeps the selected directory child count when draft enrichment lands first",
   });
   try {
     await waitFor(() => expect(result.current.navigation.directories).toHaveLength(1));
-    act(() => result.current.composerDraftStore.set(buildThreadComposerScopeKey(backend, parent.id), {
+    act(() => result.current.composerDraftStore.set(buildThreadComposerScopeKey(backend, parent.id, target), {
       draft: "Fixture draft", imageAttachments: [], skillTokens: [],
     }));
     await waitFor(() => expect(result.current.projected?.ordinaryChildCount).toBe(0));
@@ -1641,14 +1654,25 @@ it("keeps the selected directory child count when draft enrichment lands first",
       result.current.navigation.selectThread(parent);
     });
     await waitFor(() => expect(result.current.projected?.ordinaryChildCount).toBe(5));
-    frames.length = 0;
     phase = "enrichment";
-    act(() => listeners.forEach((listener) => listener({ backend, notification: {
-      method: "navigation/sidebarEnrichment/updated", params: { sidebarEnrichmentRows: [parent.ref] },
-    } })));
+    if (restart) {
+      // Keep the old selected ancestry while opening the collection against
+      // the restarted owner. Its fresh count should qualify the next draft read.
+      act(() => result.current.navigation.directoryDisclosure.setUnpinnedExpandedByKey({ [project.key]: true }));
+      await waitFor(() => expect(result.current.navigation.pagedNavigation.resources.get(`directory:${project.key}`)
+        ?.state.page?.ownerEpoch).toBe("restarted-owner"));
+      expect(result.current.navigation.pagedNavigation.resources.get("selected-context")?.state.page?.ownerEpoch).toBe("owner");
+    }
+    frames.length = 0;
+    act(() => {
+      if (restart) reconnect = result.current.navigation.refresh();
+      else listeners.forEach((listener) => listener({ backend, notification: {
+        method: "navigation/sidebarEnrichment/updated", params: { sidebarEnrichmentRows: [parent.ref] },
+      } }));
+    });
     await waitFor(() => expect(result.current.projected?.prs).toEqual([pr]));
     phase = "refresh";
-    await act(async () => { hold.resolve(); await result.current.navigation.refresh(); });
+    await act(async () => { hold.resolve(); await (reconnect ?? result.current.navigation.refresh()); });
     // A draft read may refresh row metadata. At the same owner observation it
     // cannot replace the selected directory's child count with its active count.
     expect([...new Set(frames)]).toEqual([5]);
@@ -1656,7 +1680,7 @@ it("keeps the selected directory child count when draft enrichment lands first",
     phase = "empty";
     await act(() => result.current.navigation.refresh());
     expect(result.current.projected?.ordinaryChildCount).toBe(0);
-  } finally { hold.resolve(); unmount(); }
+  } finally { hold.resolve(); unmount(); if (target) vi.unstubAllGlobals(); }
 });
 
 it("shows healthy provider updates while retaining unproven rows and reporting degraded coverage", async () => {
