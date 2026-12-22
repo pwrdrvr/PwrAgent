@@ -34,17 +34,19 @@ export type MessagingUnbindFederationRuntime = {
 
 /**
  * The instance that holds the binding a request names: the request's own
- * remote target, else the peer the sending window fronts. Undefined means
- * this instance. A peer's window never falls through to this instance's
- * runtime, which holds none of the bindings that window shows.
+ * remote target, else, for a thread's chip, the peer the sending window
+ * fronts. Undefined means this instance. A chip in a peer's window never
+ * falls through to this instance's runtime, which holds none of the bindings
+ * that window shows. A request naming no thread comes from Settings' route
+ * list, which shows this instance's routes in every window.
  */
 export function readMessagingUnbindOwner(
-  request: Pick<UnbindMessagingThreadRequest, "federationTarget"> | undefined,
+  request: Pick<UnbindMessagingThreadRequest, "federationTarget" | "threadId"> | undefined,
   windowTarget: FederationRemoteTarget | undefined,
 ): FederationRemoteTarget | undefined {
   const target = request?.federationTarget;
   if (target && isRemoteFederationTarget(target)) return target;
-  return windowTarget;
+  return request?.threadId === undefined ? undefined : windowTarget;
 }
 
 /**

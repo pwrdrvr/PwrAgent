@@ -1202,6 +1202,23 @@ describe("messaging status ipc", () => {
       expect(runtimeMock.requestBindingRevoke).not.toHaveBeenCalled();
     });
 
+    // Settings' route list shows this instance's routes in every window, and
+    // its Unbind names no thread. Routed by the window, a peer's window sent
+    // it to the peer, which refused it for lacking a thread.
+    it("keeps a route's Unbind from Settings on this instance in a peer's window", async () => {
+      windowChannelsMock.federationTargetForChannelSubscriber.mockReturnValue(owner);
+      federationMock.connectedPeerTargets.mockReturnValue([{ target: owner, capabilities: takesUnbind }]);
+
+      await expect(unbind({ bindingId: "binding-1", connectionId: chip.connectionId }))
+        .resolves.toEqual({ revoked: true, bindingId: "binding-1" });
+      expect(runtimeMock.requestBindingRevoke).toHaveBeenCalledExactlyOnceWith({
+        bindingId: "binding-1",
+        connectionId: chip.connectionId,
+        origin: "ui",
+      });
+      expect(federationMock.revokeThreadMessagingBindingV1).not.toHaveBeenCalled();
+    });
+
     it("reports a binding the owner no longer has as not revoked", async () => {
       federationMock.connectedPeerTargets.mockReturnValue([{ target: owner, capabilities: takesUnbind }]);
       federationMock.revokeThreadMessagingBindingV1.mockResolvedValueOnce({ outcome: "not_found", notifiedPlatform: false });
