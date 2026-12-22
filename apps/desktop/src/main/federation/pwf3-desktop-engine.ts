@@ -30,9 +30,14 @@ import { collections, type Dispatch, type DomainRead, type Lookup, type Receipt,
 import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import type { AppServerThreadEntry, AppServerThreadMessage } from "@pwragent/shared/contracts/normalized-app-server";
 import { qualifyThreadUrlsInText } from "@pwragent/shared/contracts/thread-link";
-import { normalizeThreadSearchLimit, type ThreadSearchResponse } from "@pwragent/shared/contracts/thread-search";
+import {
+  normalizeThreadSearchLimit, type ThreadSearchFilters, type ThreadSearchRequest, type ThreadSearchResponse,
+} from "@pwragent/shared/contracts/thread-search";
+import { normalizeNavigationThreadFilter } from "@pwragent/shared/navigation-thread-filter";
+import { parseThreadSearchFilterQuery } from "@pwragent/shared/thread-search-query";
 import { MCP_RESOURCE_IMAGE_MIME_TYPES } from "@pwragent/shared/transcript-image-sources";
 import type { HistorySegment, HistoryWindow } from "../app-server/pwf3-history-projection";
+import { isSingleTranscriptWord } from "../thread-search/thread-search-provider-adapters";
 import { parseRemoteProjectRequest } from "./remote-project-input";
 import { federationTurnInputSource, FederationRemoteBackendClient, type DesktopCommand } from "./federation-backend-bridge";
 import { federationReadThreadDedupKey } from "./federation-thread-read";
@@ -2095,6 +2100,28 @@ async function projectNames(read: (cursor?: Uint8Array) => Promise<{ items: { na
   return names;
 }
 
+// search.content selects threads and matches one literal substring. Every
+// other filter or query form needs the owner's full search. A new filter must
+// choose before it compiles.
+const NATIVE_SEARCH_FILTERS = {
+  backend: "native", projectKeys: "native", machines: "viewer", includeArchived: "owner", dateRange: "owner",
+  directoryIds: "owner", directoryPaths: "owner", models: "owner", threadFilter: "owner",
+} as const satisfies Record<keyof Required<ThreadSearchFilters>, "native" | "viewer" | "owner">;
+
+function needsOwnerSearch({ query = "", filters = {}, contentMode, semanticMode }: ThreadSearchRequest) {
+  // The owner strips @project, is: and has: tokens, then matches every term,
+  // phrase or alternative. Only a single word has the same substring hits.
+  const inline = parseThreadSearchFilterQuery(query);
+  return !isSingleTranscriptWord(query.trim()) || contentMode === "metadata" || semanticMode === "required"
+    || inline.projects.length > 0 || !!inline.threadFilter
+    || (Object.keys(NATIVE_SEARCH_FILTERS) as (keyof ThreadSearchFilters)[]).some(key => {
+      if (NATIVE_SEARCH_FILTERS[key] !== "owner") return false;
+      const value = filters[key];
+      return key === "threadFilter" ? !!normalizeNavigationThreadFilter(filters.threadFilter)
+        : Array.isArray(value) ? value.length > 0 : !!value;
+    });
+}
+
 // Select on every call. A backend can outlive the connection it was created
 // on, including a successful migration from the standalone listener.
 export class DesktopRemoteBackend extends FederationRemoteBackendClient {
@@ -2582,8 +2609,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const [{ request, searchId }, options] = args;
     const query = request.query?.trim() ?? "";
     const filters = request.filters ?? {};
-    if (!query || request.contentMode === "metadata" || request.semanticMode === "required"
-      || filters.models?.length || filters.directoryIds?.length || filters.directoryPaths?.length || filters.dateRange) {
+    if (needsOwnerSearch(request)) {
       this.searches.get(searchId)?.abort();
       this.searches.set(searchId, null);
       try { return await super.searchThreadContent(...args); }
@@ -2599,8 +2625,8 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     this.searches.set(searchId, task);
     let truncated = false;
     const found = new Set<string>();
-    const search = async (scope: import("../app-server/pwf3-search-projection").SearchRequest["scope"], title?: string) => {
-      const count = unwrap(await client.history.callStream({ scope, query, limit }, remaining(), signal, hit => {
+    const search = async (scope: import("../app-server/pwf3-search-projection").SearchRequest["scope"], hits: number, title?: string) => {
+      const { count } = unwrap(await client.history.callStream({ scope, query, limit: hits }, remaining(), signal, hit => {
         const { backend, threadId } = hit.thread;
         const identityKey = JSON.stringify([backend, threadId]);
         if (!isAppServerBackendKind(backend) || found.has(identityKey)
@@ -2613,13 +2639,16 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
           snippets: [{ scope: "provider_content", text: hit.excerpt, turnId: hit.turnId }],
         });
       }));
-      truncated ||= count.count === limit;
+      return count;
     };
     try {
       if (filters.projectKeys?.length) {
-        for (const projectKey of filters.projectKeys) {
-          await search({ kind: "project", projectKey, ...(filters.backend && filters.backend !== "all" && { backend: filters.backend }) });
-          if (results.length >= limit) { truncated = true; break; }
+        for (const projectKey of new Set(filters.projectKeys)) {
+          // Project hits are distinct threads. A full answer may have more.
+          const wanted = limit - results.length;
+          const scope = { kind: "project" as const, projectKey, ...(filters.backend && filters.backend !== "all" && { backend: filters.backend }) };
+          if (await search(scope, wanted) === wanted) truncated = true;
+          if (results.length >= limit) break;
         }
       } else {
         // An owner-wide search has no single native selector. Use only
@@ -2634,10 +2663,14 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
         for (const item of page.items) {
           const { backend, threadId, title } = decodeValue(schema.item, item);
           if (filters.backend && filters.backend !== "all" && filters.backend !== backend) continue;
-          await search({ kind: "thread", thread: { backend, threadId } }, title);
-          if (results.length >= limit) { truncated = true; break; }
+          // A result keeps one excerpt per thread. More hits in the same
+          // thread would only stream and scan items the viewer discards.
+          await search({ kind: "thread", thread: { backend, threadId } }, 1, title);
+          if (results.length >= limit) break;
         }
       }
+      // Match the owner's full search: a full page may have more results.
+      truncated ||= results.length >= limit;
       return {
         backend: filters.backend ?? "all", fetchedAt: Date.now(), query, filters, results, truncated,
         contentMode: request.contentMode ?? "available", semanticMode: "disabled",

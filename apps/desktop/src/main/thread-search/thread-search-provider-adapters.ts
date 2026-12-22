@@ -374,6 +374,13 @@ function turnIdForMessage(
   return undefined;
 }
 
+/** One literal word, whose word-start matches a plain substring search also finds. */
+export function isSingleTranscriptWord(query: string): boolean {
+  const [alternative, ...others] = parseTranscriptAlternatives(query);
+  const term = alternative?.terms.length === 1 ? alternative.terms[0] : undefined;
+  return !others.length && term?.kind === "word" && alternative?.phrase === term.bare;
+}
+
 function parseTranscriptAlternatives(query: string): TranscriptAlternative[] {
   const alternatives: TranscriptAlternative[] = [];
   let remaining = 8;
