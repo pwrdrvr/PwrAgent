@@ -24,7 +24,7 @@ export type NavigationTrafficFrame = {
   query: string;
   trigger: string;
   page: FederationTelemetryNavigationGroup["page"];
-  /** Fingerprints of the query, cursor and both bases. */
+  /** The read's fingerprint: its query, page shape and bases. */
   question: string;
   reply?: Reply;
   rows: number;
@@ -59,8 +59,7 @@ export function navigationTrafficFrame(direction: "sent" | "received", fields: F
     source: text(fields.sourceInstanceId), target: text(fields.targetInstanceId),
     query: query && QUERY_KINDS.has(query) ? query : "other", trigger,
     page: fields.navigationCursor === "true" ? "continuation" : "first",
-    question: JSON.stringify([fields.navigationQueryFingerprint, fields.navigationCursorFingerprint,
-      fields.navigationBaseline, fields.navigationPageBase]),
+    question: String(fields.navigationReadFingerprint ?? ""),
     ...(request ? {} : { reply: reply === "delta" && !rows ? "emptyDelta" : reply ?? "full" }),
     rows: request ? 0 : rows, wireBytes,
   };

@@ -1473,8 +1473,8 @@ export class NavigationWindowQueries {
       && !resource.membershipUncertain && !resource.value.state.stale && page?.coverage.state === "complete"
       && page.complete && (page.rangeStart ?? 0) === 0 && page.collectionSize !== undefined
       && typeof params?.threadId === "string" && params.threadId && !navigationInvalidationMayChangeMembership(method)) {
-      return page.entries.some(({ row }) => row.ref.backend === event.backend && row.ref.threadId === params.threadId
-        && (row.ref.ownerInstanceId ?? undefined) === sourceOwner) && (seen ? "thread-dependency" : true);
+      const ref = { backend: event.backend, threadId: params.threadId, ownerInstanceId: sourceOwner };
+      return navigationPageContainsIdentity(page, navigationIdentityKey(ref)) && (seen ? "thread-dependency" : true);
     }
     if (directoryScopedKey && directoryScope && !resource.membershipUncertain
       && (!request.backend || request.backend === "all")

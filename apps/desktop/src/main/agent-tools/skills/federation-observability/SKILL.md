@@ -34,9 +34,10 @@ Call `get_federation_telemetry` first to diagnose traffic right away:
   invalidating event or refresh caller, else the read reason), and `page`
   (`first` or `continuation`). Counts are `requests`, request and reply wire
   bytes, `rows`, reply shapes (`full`, `delta`, `emptyDelta`, `unchanged`,
-  `rangeUnchanged`, `errors`), `duplicateRefreshes` (the same page from the same
-  bases after an answer that changed nothing) and `staleRetries` (after an
-  answer that did). It holds no identities, fingerprints or row content. PWF3
+  `rangeUnchanged`, `errors`), `duplicateRefreshes` (the same read, meaning
+  query, cursor, page size, anchor, range and bases, after an answer that
+  changed nothing or is still pending) and `staleRetries` (after an answer that
+  did). It holds no identities, fingerprints or row content. PWF3
   links are not included.
 - `resetsAndRefusals`: `subResetsSent`, `subResetsReceived`,
   `subResetsByReason`, `refusalsTotal`, `refusalsByReason`.

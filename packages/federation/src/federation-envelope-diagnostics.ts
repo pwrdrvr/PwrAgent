@@ -243,8 +243,12 @@ function navigationRequestLogFields(envelope: FederationProtocolEnvelope): Feder
     navigationTrigger: typeof diagnostic?.trigger === "string" && /^[A-Za-z][A-Za-z0-9/_.-]{0,99}$/.test(diagnostic.trigger)
       ? diagnostic.trigger : undefined,
     navigationCause: token(diagnostic?.cause),
-    navigationPageBase: params.ownerPageBase === "" ? "fresh"
-      : typeof params.ownerPageBase === "string" ? fingerprint(params.ownerPageBase) : undefined,
+    // Everything that names the page the viewer asked for, from which bases.
+    // A repeat of this fingerprint repeats the read.
+    navigationReadFingerprint: fingerprint({ query, backend: params.backend ?? "all", inventory: params.inventory ?? "owner",
+      attentionView: params.attentionView, consumer: params.consumer, cursor: params.cursor,
+      baseline: params.completeBaselineRevision, pageBase: params.ownerPageBase, pageSize: params.pageSize,
+      anchor: params.anchor, retainedRange: params.retainedRange }),
     navigationQueryFingerprint: fingerprint({ query, backend: params.backend ?? "all", inventory: params.inventory ?? "owner", attentionView: params.attentionView }),
     navigationBaseline: typeof params.completeBaselineRevision === "string" ? fingerprint(params.completeBaselineRevision) : undefined,
     navigationConditional: String(Boolean(params.completeBaselineRevision)),

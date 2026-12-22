@@ -479,9 +479,9 @@ export type FederationTelemetryNavigationCounts = {
   unchanged: number;
   rangeUnchanged: number;
   errors: number;
-  /** The same query, cursor and bases again after an earlier unchanged, empty or overlapping answer. */
+  /** The same read (query, page shape and bases) again after an unchanged, empty or still-pending answer. */
   duplicateRefreshes: number;
-  /** The same query, cursor and bases again after an answer with new rows: that answer was discarded. */
+  /** The same read again after an answer with new rows: that answer was not applied. */
   staleRetries: number;
 };
 

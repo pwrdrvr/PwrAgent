@@ -174,9 +174,8 @@ describe("navigation read classification", () => {
           const peer = `secret-peer-${item.peer}`;
           const id = `secret-request-${index}`;
           const fields = { method: METHOD, envelopeKind: "request", requestId: id, peerId: peer,
-            navigationQuery: "lens", navigationQueryFingerprint: `secret-question-${item.question}`,
-            navigationCursor: String(item.continuation),
-            ...(item.continuation ? { navigationCursorFingerprint: "secret-cursor" } : {}) };
+            navigationQuery: "lens", navigationReadFingerprint: `secret-question-${item.question}-${item.continuation}`,
+            navigationCursor: String(item.continuation) };
           frames.push(navigationTrafficFrame("sent", fields, 10)!);
           const question = `${peer}:${item.question}:${item.continuation}`;
           const previous = known.get(question);
@@ -191,7 +190,7 @@ describe("navigation read classification", () => {
         if (!pending.length) continue;
         const [answered] = pending.splice(item.pick % pending.length, 1);
         const fields = { method: METHOD, envelopeKind: item.reply === "errors" ? "error" : "response",
-          requestId: answered!.id, peerId: answered!.peer, navigationQueryFingerprint: "secret-q",
+          requestId: answered!.id, peerId: answered!.peer, navigationReadFingerprint: "secret-q",
           ...REPLY_FIELDS[item.reply] };
         frames.push(navigationTrafficFrame("received", fields, 100)!);
         known.set(answered!.question, item.reply);
@@ -213,6 +212,65 @@ describe("navigation read classification", () => {
       for (const group of groups) for (const key of Object.keys(summed) as (keyof typeof summed)[]) summed[key] += group[key];
       expect(summed).toEqual(expected);
       expect(JSON.stringify(summary)).not.toContain("secret-");
+    }), { numRuns: Number(process.env.MBT_RUNS ?? 100) });
+  });
+});
+
+// Real envelopes through the transport's diagnostics: a repeat is the same
+// read the viewer sent before, including its page size, anchor and range.
+type Read = { query: number; consumer: number; cursor: number; base: number; pageSize: number; anchor: number;
+  range: number; reply: Reply };
+const readArb = fc.record({ query: fc.nat(1), consumer: fc.nat(1), cursor: fc.nat(1), base: fc.nat(2),
+  pageSize: fc.nat(1), anchor: fc.nat(1), range: fc.nat(1),
+  reply: fc.constantFrom<Reply>("full", "delta", "emptyDelta", "unchanged", "rangeUnchanged", "errors") });
+const readParams = (read: Read): Params => ({ protocol: 2, inventory: "owner", readReason: "refresh",
+  consumer: ["main-sidebar", "star-map"][read.consumer],
+  query: read.query ? { kind: "exact", identities: [{ backend: "codex", threadId: "private-a" }] } : { kind: "directory-index" },
+  pageSize: [10, 100][read.pageSize],
+  ...(read.cursor ? { cursor: "private-cursor" } : {}),
+  ...(read.base ? { completeBaselineRevision: `private-revision-${read.base}`, ownerPageBase: `private-token-${read.base}` } : {}),
+  ...(read.anchor ? { anchor: { kind: "thread", ref: { backend: "codex", threadId: "private-anchor" } } } : {}),
+  ...(read.range ? { retainedRange: { start: 0, end: 20 } } : {}) });
+const readResult = (reply: Reply): Result => reply === "errors" ? { error: "timeout" }
+  : reply === "unchanged" ? { unchanged: true, entries: [] }
+    : reply === "rangeUnchanged" ? { rangeUnchanged: true, entries: [] }
+      : reply === "full" ? { entries: [row("private-a")], complete: true }
+        : { ownerPagePatch: { token: "private-next", base: "private-token-1" },
+          entries: reply === "delta" ? [row("private-a")] : [], complete: true };
+
+describe("navigation read classification through real envelopes", () => {
+  // Shrunk counterexample: a rebuild that keeps the loaded range asks for a
+  // different page than the first read, and is not a retry of it.
+  it("does not count a retained-range rebuild as a stale retry", () => {
+    const viewer = new Process("node-m5");
+    const first: Read = { query: 1, consumer: 0, cursor: 1, base: 2, pageSize: 0, anchor: 0, range: 0, reply: "full" };
+    for (const read of [first, { ...first, range: 1 }, { ...first, pageSize: 1 }, { ...first, anchor: 1 }]) {
+      viewerRead(viewer, "node-m4", readParams(read), readResult(read.reply));
+    }
+    expect(viewer.summary()).toMatchObject({ requests: 4, staleRetries: 0, duplicateRefreshes: 0 });
+    viewerRead(viewer, "node-m4", readParams(first), readResult("unchanged"));
+    expect(viewer.summary()).toMatchObject({ requests: 5, staleRetries: 1 });
+  });
+
+  it("names a repeat only when the viewer sent the same read", () => {
+    fc.assert(fc.property(fc.array(readArb, { minLength: 1, maxLength: 12 }), (reads) => {
+      const viewer = new Process("node-m5");
+      const known = new Map<string, Reply>();
+      let duplicateRefreshes = 0;
+      let staleRetries = 0;
+      for (const read of reads) {
+        const { reply, ...sent } = read;
+        const key = JSON.stringify(sent);
+        const previous = known.get(key);
+        if (previous === "full" || previous === "delta") staleRetries++;
+        else if (previous !== undefined && previous !== "errors") duplicateRefreshes++;
+        known.set(key, reply);
+        viewerRead(viewer, "node-m4", readParams(read), readResult(reply));
+      }
+      const summary = viewer.summary();
+      expect({ requests: summary.requests, duplicateRefreshes: summary.duplicateRefreshes,
+        staleRetries: summary.staleRetries }).toEqual({ requests: reads.length, duplicateRefreshes, staleRetries });
+      assertContentFree(summary);
     }), { numRuns: Number(process.env.MBT_RUNS ?? 100) });
   });
 });
