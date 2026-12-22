@@ -1,3 +1,7 @@
+import type {
+  ListThreadArtifactsRequest,
+  ListThreadArtifactsResponse,
+} from "@pwragent/shared/artifact-review";
 import type { PersonaDirectory, PersonaMutation } from "@pwragent/shared/persona-directory";
 import type { SetupProposal, SetupProposalDecision } from "@pwragent/shared/setup-proposal";
 import type { PlanStreamFrame } from "@pwragent/shared/plan-step-stream";
@@ -2227,6 +2231,9 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   readMarkdownFile?: (
     request: ReadMarkdownFileRequest
   ) => Promise<ReadMarkdownFileResponse>;
+  listThreadArtifacts?: (
+    request: ListThreadArtifactsRequest
+  ) => Promise<ListThreadArtifactsResponse>;
   /** Saves a proposed plan into its local thread's working folder. */
   savePlanToWorkspace?: (
     request: SavePlanToWorkspaceRequest

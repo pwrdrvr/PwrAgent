@@ -1,4 +1,10 @@
 import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
+import {
+  formatArtifactApprovalReply,
+  formatArtifactReviewReply,
+  type ArtifactReviewComment,
+  type ThreadArtifactDocument,
+} from "@pwragent/shared/artifact-review";
 import { fileViewerKind, type FilePreviewKind } from "@pwragent/shared/file-preview";
 import { formatThreadFilePath } from "@pwragent/shared/path-display";
 import { isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
@@ -23,6 +29,7 @@ import { FilePreviewBody, FilePreviewCopyButton } from "./FilePreview";
 import { FileViewerHeader, splitFilePath } from "./FileViewerHeader";
 import { HtmlFilePreview } from "./HtmlFilePreview";
 import { PdfFilePreview } from "./PdfFilePreview";
+import { ArtifactReviewerBody } from "./ArtifactReviewerBody";
 
 export function MarkdownFilesWindow() {
   const desktopApi = useDesktopApi();
@@ -50,6 +57,25 @@ export function MarkdownFilesWindow() {
   // A PDF has its own owner-side read; it never goes through the text read.
   const pdfSelected = viewerKind === "pdf";
   const previewKind: FilePreviewKind = pdfSelected ? "markdown" : viewerKind;
+  const activeReviewArtifact = useMemo<ThreadArtifactDocument | undefined>(() => {
+    if (!selectedFile || previewKind !== "markdown" || pdfSelected) {
+      return undefined;
+    }
+    if (selectedFile.artifact) {
+      return selectedFile.artifact;
+    }
+    if (!snapshot?.artifactReview) {
+      return undefined;
+    }
+    return {
+      id: selectedFile.path,
+      name: selectedFile.label,
+      title: selectedFile.label.replace(/\.(?:md|markdown)$/i, ""),
+      path: selectedFile.path,
+      provider: "antigravity",
+      updatedAtMs: 0,
+    };
+  }, [pdfSelected, previewKind, selectedFile, snapshot?.artifactReview]);
   // The HTML preview renders its permissions into the header row.
   const [headerControls, setHeaderControls] = useState<HTMLDivElement | null>(null);
   const markdownApplications = useMemo(
@@ -166,6 +192,44 @@ export function MarkdownFilesWindow() {
     return true;
   }, [viewerApi, snapshot?.editorApplication]);
 
+  const sendArtifactReviewReply = useCallback(async (text: string): Promise<boolean> => {
+    if (!thread || !viewerApi?.submitThreadReply) {
+      return false;
+    }
+    const response = await viewerApi.submitThreadReply({
+      backend: thread.backend,
+      threadId: thread.threadId,
+      input: [{ type: "text", text }],
+    });
+    return Boolean(response.queueEntryId);
+  }, [thread, viewerApi]);
+
+  const handleApproveArtifact = useCallback(
+    async (note?: string): Promise<boolean> => {
+      if (!activeReviewArtifact) {
+        return false;
+      }
+      return await sendArtifactReviewReply(
+        formatArtifactApprovalReply(activeReviewArtifact, note),
+      );
+    },
+    [activeReviewArtifact, sendArtifactReviewReply],
+  );
+
+  const handleSendArtifactFeedback = useCallback(
+    async (params: {
+      comments: ArtifactReviewComment[];
+      generalFeedback: string;
+    }): Promise<boolean> => {
+      if (!activeReviewArtifact) {
+        return false;
+      }
+      const reply = formatArtifactReviewReply(activeReviewArtifact, params);
+      return reply ? await sendArtifactReviewReply(reply) : false;
+    },
+    [activeReviewArtifact, sendArtifactReviewReply],
+  );
+
   // A PDF here is a thread's retained copy: open only that, through the
   // owner's check, never an arbitrary path through the default handler.
   const openTranscriptPdf = viewerApi?.openTranscriptPdf;
@@ -204,8 +268,10 @@ export function MarkdownFilesWindow() {
   }, [menuState, sidebarMenu, closeSidebarMenu]);
 
   const sidebar = useMemo(() => (
-    <aside className="markdown-files-window__sidebar" aria-label="Open files">
-      <p className="markdown-files-window__sidebar-label">Files</p>
+    <aside className="markdown-files-window__sidebar" aria-label={snapshot?.artifactReview ? "Thread artifacts" : "Open files"}>
+      <p className="markdown-files-window__sidebar-label">
+        {snapshot?.artifactReview ? "Artifacts" : "Files"}
+      </p>
       <div className="markdown-files-window__file-list">
         {(snapshot?.files ?? []).map((file) => (
           <button
@@ -303,7 +369,26 @@ export function MarkdownFilesWindow() {
           />
 
           <article className="markdown-files-window__content">
-            <FileViewerHeader
+            {activeReviewArtifact ? (
+              <ArtifactReviewerBody
+                artifact={activeReviewArtifact}
+                loadState={loadState}
+                applications={markdownApplications}
+                desktopApi={viewerApi}
+                directoryPaths={viewerDirectoryPaths}
+                fileViewerContext={snapshot?.context}
+                editorApplication={snapshot?.editorApplication}
+                onApprove={thread && viewerApi?.submitThreadReply ? handleApproveArtifact : undefined}
+                onSendFeedback={thread && viewerApi?.submitThreadReply ? handleSendArtifactFeedback : undefined}
+                onOpenInEditor={
+                  snapshot?.editorApplication && selectedFile
+                    ? () => openFileInEditor(selectedFile)
+                    : undefined
+                }
+              />
+            ) : (
+              <>
+                <FileViewerHeader
               actions={(
                 <>
                   {loadState.status === "loaded" ? (
@@ -428,6 +513,8 @@ export function MarkdownFilesWindow() {
                 />
               )) : null}
             </div>
+              </>
+            )}
           </article>
         </main>
       </div>

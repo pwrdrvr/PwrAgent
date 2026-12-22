@@ -1,3 +1,7 @@
+import type {
+  ListThreadArtifactsRequest,
+  ListThreadArtifactsResponse,
+} from "@pwragent/shared/artifact-review";
 import type { PersonaDirectory, PersonaMutation } from "@pwragent/shared/persona-directory";
 import type { SetupProposal, SetupProposalDecision } from "@pwragent/shared/setup-proposal";
 import { describePwf3Thread, desktopNavigationReads, readCollection } from "./pwf3-collection";
@@ -1308,6 +1312,7 @@ import {
   MARKDOWN_COPY_REVEAL_CHANNEL,
   MARKDOWN_COPY_SAVE_CHANNEL,
   MARKDOWN_FILE_READ_CHANNEL,
+  THREAD_ARTIFACTS_LIST_CHANNEL,
   PLAN_SAVE_TO_WORKSPACE_CHANNEL,
   HTML_PREVIEW_ASSETS_READ_CHANNEL,
   TRANSCRIPT_FILES_RESOLVE_CHANNEL,
@@ -3082,6 +3087,10 @@ const desktopApi = Object.freeze({
     request: ReadMarkdownFileRequest,
   ): Promise<ReadMarkdownFileResponse> =>
     await ipcRenderer.invoke(MARKDOWN_FILE_READ_CHANNEL, request),
+  listThreadArtifacts: async (
+    request: ListThreadArtifactsRequest,
+  ): Promise<ListThreadArtifactsResponse> =>
+    await ipcRenderer.invoke(THREAD_ARTIFACTS_LIST_CHANNEL, request),
   savePlanToWorkspace: async (
     request: SavePlanToWorkspaceRequest,
   ): Promise<SavePlanToWorkspaceResponse> =>

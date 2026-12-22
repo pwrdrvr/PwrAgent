@@ -168,6 +168,7 @@ import { resolvePreferredEditor } from "../../lib/preferred-application";
 import { backendDefaultModel } from "@pwragent/shared/model-defaults";
 import { Composer, type ComposerProps, type ComposerReviewSetup } from "../composer/Composer";
 import { ComposerTerminalToggle } from "../composer/ComposerTerminalToggle";
+import { useThreadArtifactReviewer } from "./useThreadArtifactReviewer";
 import { usePlanReviewHandlers } from "./usePlanReviews";
 import type { EnvironmentSetupRowModel } from "../composer/EnvironmentSetupRow";
 import {
@@ -2055,10 +2056,11 @@ export function ThreadView(props: ThreadViewProps) {
     selectedThreadKey,
     transcriptTurnPageRequestPending,
   ]);
+  const fileViewer = useThreadFileViewerContext(selectedThread, selectedThreadKey);
   const {
     directoryPaths: selectedThreadDirectoryPaths,
     fileViewerContext,
-  } = useThreadFileViewerContext(selectedThread, selectedThreadKey);
+  } = fileViewer;
   const {
     open: selectedThreadTerminalOpen,
     running: selectedThreadTerminalRunning,
@@ -2608,6 +2610,15 @@ export function ThreadView(props: ThreadViewProps) {
   const preferredEditor = useMemo(
     () => resolvePreferredEditor(applications),
     [applications],
+  );
+  const artifactReviewerController = useThreadArtifactReviewer(
+    props,
+    selectedThread,
+    selectedThreadKey,
+    threadView,
+    fileViewer,
+    Boolean(threadLock),
+    handleAnswerAsyncQuestions,
   );
   const handleOpenEditedFile = useCallback(
     (absolutePath: string) => {
@@ -3308,6 +3319,7 @@ export function ThreadView(props: ThreadViewProps) {
           onShowMcpInventory: showMcpInventory,
           onShowRunningMonitors: showRunningMonitors,
           onLockThread: lockThreadFromComposer,
+          onOpenArtifactReviewer: artifactReviewerController.composerOpenHandler,
           mcpConnectionCount: threadMcpConnectionCount,
           replySubmission: asyncQuestionReply,
           draftRestore: rewoundPromptRestore,
@@ -3945,41 +3957,18 @@ export function ThreadView(props: ThreadViewProps) {
           worktreeArchiveError: props.worktreeArchiveError,
           onRestoreWorktree: props.onRestoreWorktree,
           initialLoadDurationMs: props.initialLoadDurationMs,
-          detailsControls: selectedThread ? {
-            machineLabel: selectedThread.federation?.instanceLabel
-              ?? (readRendererFederationTarget()
-                ? readRendererFederationLabel() ?? "Owner"
-                : props.localMachineLabel ?? "This machine"),
-            ...(selectedThread.federation
-              ? { peer: { status: selectedThread.federation.peerStatus } }
-              : readRendererFederationTarget() ? { peer: {} } : {}),
-            applications: props.applications,
-            integratedTerminal,
-            // The dialog lives in the composer; with it replaced, nothing could answer.
-            onRequestWorkspaceHandoff: props.onHandoffThreadWorkspace && !composerReplacedByRecovery
-              ? requestWorkspaceHandoff
-              : undefined,
-            workspaceHandoffAvailability,
-            workspaceHandoffBlocked: Boolean(
-              props.pendingRequest || props.pendingUserInput || props.pendingMcpInteraction,
-            ),
-            workspaceActionsBlocked: props.workspaceActionsBlocked,
-            onEditEnvironments: props.onEditEnvironments,
-            environmentSetup: selectedThreadEnvironmentSetup?.phase === "setup"
-              && selectedThreadEnvironmentSetup.status === "running"
-              ? selectedThreadEnvironmentSetup
-              : undefined,
-            configurationReadOnly: props.threadConfigurationReady === false,
-            directories: props.directories,
-            workspaceDirectories: props.selectedWorkspaceDirectories,
-            autoFix: {
-              backgroundPrPollingEnabled: props.backgroundPrPollingEnabled,
-              prAutoDispatchAllowed: props.prAutoDispatchAllowed,
-              watchMergeBuildsDefault: props.watchMergeBuildsDefault,
-              directories: props.directories,
-              onSetThreadPrAutoDispatch: props.onSetThreadPrAutoDispatch,
-            },
-          } : undefined,
+          detailsControls: selectedThread
+            ? buildThreadDetailsControls(
+                props,
+                selectedThread,
+                integratedTerminal,
+                composerReplacedByRecovery,
+                requestWorkspaceHandoff,
+                workspaceHandoffAvailability,
+                selectedThreadEnvironmentSetup,
+              )
+            : undefined,
+          artifactReviewer: artifactReviewerController.contextPanelProps,
           todos: threadTodos ? {
             view: threadTodos.view,
             threadKey: threadTodos.threadKey,
@@ -4164,6 +4153,7 @@ export function ThreadView(props: ThreadViewProps) {
         )}
 
         {composerView ? imageLightbox : null}
+        {artifactReviewerController.modal}
 
         {threadView && branchDriftDialog && selectedThread ? (
           <div className="workspace-handoff-modal">
@@ -4349,6 +4339,54 @@ export function ThreadView(props: ThreadViewProps) {
   }
 
   return renderThreadLayout();
+}
+
+type ThreadDetailsControls = NonNullable<ComponentProps<typeof ThreadContextPanel>["detailsControls"]>;
+
+function buildThreadDetailsControls(
+  props: ThreadViewProps,
+  selectedThread: NavigationThreadSummary,
+  integratedTerminal: ComponentProps<typeof Composer>["integratedTerminal"],
+  composerReplacedByRecovery: boolean,
+  requestWorkspaceHandoff: ThreadDetailsControls["onRequestWorkspaceHandoff"],
+  workspaceHandoffAvailability: WorkspaceHandoffAvailability | undefined,
+  selectedThreadEnvironmentSetup: { phase: string; status: string } & ThreadDetailsControls["environmentSetup"] | undefined,
+): ThreadDetailsControls {
+  return {
+    machineLabel: selectedThread.federation?.instanceLabel
+      ?? (readRendererFederationTarget()
+        ? readRendererFederationLabel() ?? "Owner"
+        : props.localMachineLabel ?? "This machine"),
+    ...(selectedThread.federation
+      ? { peer: { status: selectedThread.federation.peerStatus } }
+      : readRendererFederationTarget() ? { peer: {} } : {}),
+    applications: props.applications,
+    integratedTerminal,
+    // The dialog lives in the composer; with it replaced, nothing could answer.
+    onRequestWorkspaceHandoff: props.onHandoffThreadWorkspace && !composerReplacedByRecovery
+      ? requestWorkspaceHandoff
+      : undefined,
+    workspaceHandoffAvailability,
+    workspaceHandoffBlocked: Boolean(
+      props.pendingRequest || props.pendingUserInput || props.pendingMcpInteraction,
+    ),
+    workspaceActionsBlocked: props.workspaceActionsBlocked,
+    onEditEnvironments: props.onEditEnvironments,
+    environmentSetup: selectedThreadEnvironmentSetup?.phase === "setup"
+      && selectedThreadEnvironmentSetup.status === "running"
+      ? selectedThreadEnvironmentSetup
+      : undefined,
+    configurationReadOnly: props.threadConfigurationReady === false,
+    directories: props.directories,
+    workspaceDirectories: props.selectedWorkspaceDirectories,
+    autoFix: {
+      backgroundPrPollingEnabled: props.backgroundPrPollingEnabled,
+      prAutoDispatchAllowed: props.prAutoDispatchAllowed,
+      watchMergeBuildsDefault: props.watchMergeBuildsDefault,
+      directories: props.directories,
+      onSetThreadPrAutoDispatch: props.onSetThreadPrAutoDispatch,
+    },
+  };
 }
 
 function useThreadFileViewerContext(
