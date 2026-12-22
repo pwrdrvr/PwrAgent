@@ -6,7 +6,9 @@ import { defaultFactoryPolicy, parseFactoryPolicy } from "@pwragent/owner-core/f
 import { createSetupProposalService } from "@pwragent/owner-core/setup-proposal-service";
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
-import type { FactorySetupGrant, FactorySpendingApproval, SetupProposal } from "@pwragent/shared/setup-proposal";
+import {
+  effectiveDailyUsd, type FactorySetupGrant, type FactorySpendingApproval, type SetupProposal,
+} from "@pwragent/shared/setup-proposal";
 import { SqliteFactoryLaunchSpendStore } from "@pwragent/sqlite-storage/factory-launch-spend-store";
 import { SetupProposalStore } from "@pwragent/sqlite-storage/setup-proposal-store";
 import type { GithubPrLiveSnapshot } from "../factory/factory-autopilot-live-pr";
@@ -185,6 +187,7 @@ async function harness(toml = jevModels() + accounts + project()) {
     propose: () => proposals.requester.request({ ...caller, turnId: `turn-${++turn}` }, key),
     approve: (p: SetupProposal, grants: FactorySetupGrant[], spending?: FactorySpendingApproval) =>
       proposals.operator.decide({ action: "approve", id: p.id, version: p.version, grants, spending }),
+    deny: (p: SetupProposal) => proposals.operator.decide({ action: "deny", id: p.id, version: p.version }),
     decide: async (prNumber: number) => (await assess(pullRequest(prNumber).input)).assessment,
     /** A new process: no in-memory answer cache, settings and ledger read from disk. */
     restart() {
@@ -300,6 +303,17 @@ it("admits concurrent decisions only up to the shared limit", async () => {
   expect(h.spent()).toBe(4);
 });
 
+it("reserves the shared limit atomically when callers skip the balance check", async () => {
+  const h = await harness();
+  await approveFive(h);
+  const { planDigest } = (await h.snapshot()).decisionCalls!;
+  const results = await Promise.allSettled([1, 2, 3, 4, 5].map((id) => h.authority().reserveSpend({
+    projectKey: key, threadRef, planDigest, claimId: `claim-${id}`, maxUsd: 2, kind: "decision",
+  })));
+  expect(results.filter((entry) => entry.status === "fulfilled")).toHaveLength(2);
+  expect(h.spent()).toBe(4);
+});
+
 it("keeps a failed or interrupted call reserved and refuses to repeat it after restart", async () => {
   const h = await harness();
   await approveFive(h);
@@ -377,6 +391,27 @@ it("enforces a narrower machine limit and shows it before approval", async () =>
   expect(h.wire).toHaveBeenCalledTimes(1);
 });
 
+it("shows every limit that applies, from the source that set it", async () => {
+  const h = await harness();
+  const saved = await h.toml();
+  for (const repository of [undefined, "", 1, 3, 100] as const) {
+    for (const machine of [undefined, 3, 80] as const) {
+      h.machine.policy = repository === undefined ? undefined
+        : `---\nautopilot:\n  mode: observe\n${repository === "" ? "" : `  daily_spend_usd: ${repository}\n`}---\n`;
+      await h.edit(saved.replace("tracked = true\n", `tracked = true\n${machine ? `daily_spend_usd = ${machine}\n` : ""}`));
+      const p = await h.propose();
+      const limits = [
+        ...typeof repository === "number" ? [{ source: "repository", usd: repository }] : [],
+        ...machine ? [{ source: "machine", usd: machine }] : [],
+      ];
+      expect(p.plan.spending?.limits).toEqual(limits.length ? limits : [{ source: "default", usd: 60 }]);
+      const result = await h.approve(p, ["daily_spend"], { dailyUsd: 500 });
+      expect(value(result, "effectiveSpendUsd")).toBe(effectiveDailyUsd(p.plan.spending!, 500));
+      expect((await h.snapshot()).automation.spendUsd).toBe(effectiveDailyUsd(p.plan.spending!, 500));
+    }
+  }
+});
+
 it("gives decision calls no coding, publication or merge authority", async () => {
   const h = await harness();
   const result = await approveFive(h);
@@ -392,4 +427,67 @@ it("gives decision calls no coding, publication or merge authority", async () =>
     publication: {}, threadBackend: "codex", threadId: "worker", threadRef, projectKey: key, repository: "owner/repo",
   } as never)).toBe("blocked");
   expect(h.spent()).toBe(0);
+});
+
+/** Approvals, account and limit edits, restarts and calls in any order, against plain arithmetic. */
+type Step = { do: "approve"; daily: number; max: number } | { do: "account"; id: string }
+  | { do: "limit"; usd: number } | { do: "call"; pr: number } | { do: "restart" };
+const approve = (daily: number, max: number): Step => ({ do: "approve", daily, max });
+const call = (pr: number): Step => ({ do: "call", pr });
+const useAccount = (id: string): Step => ({ do: "account", id });
+const limitTo = (usd: number): Step => ({ do: "limit", usd });
+
+it.each<[string, Step[]]>([
+  ["edits between calls", [
+    call(1), approve(0, 2), approve(5, 2), call(1), call(1), useAccount("ak_jevsecond"), call(2), { do: "restart" },
+    useAccount("ak_jevfirst"), call(2), call(3), limitTo(9), approve(9, 2), call(3), call(4),
+  ]],
+  ["a narrower limit, then a new account", [
+    limitTo(0.5), approve(5, 2), approve(1, 0.5), call(1), call(2), limitTo(3), call(2), useAccount("ak_jevsecond"),
+    call(3), approve(3, 2), call(3), { do: "restart" }, call(3), call(4),
+  ]],
+])("sends a call only under a current approval with room for its full maximum: %s", async (_name, steps) => {
+  const h = await harness();
+  const model = { daily: 0, limit: Infinity, account: "ak_jevfirst", spent: 0, sent: 0, claimed: new Set<string>() };
+  let approval: { account: string; max: number } | undefined;
+  const current = () => approval?.account === model.account ? approval : undefined;
+  for (const next of steps) {
+    if (next.do === "approve") {
+      const p = await h.propose();
+      const grants = spendGrants.filter((grant) => grant === "daily_spend" || !current());
+      expect(p.plan.optIns?.map((change) => change.grant)).toEqual(grants);
+      const cap = Math.min(next.daily, model.limit);
+      const valid = next.daily > 0 && (!!current() || (next.max > 0 && next.max <= cap));
+      const result = h.approve(p, grants, { dailyUsd: next.daily, ...current() ? {} : { decisionMaxUsd: next.max } });
+      if (!valid) {
+        // The proposal stays open, so close it rather than reuse its older plan.
+        await expect(result).rejects.toThrow();
+        await h.deny(p);
+        continue;
+      }
+      expect((await result).reason).toBeUndefined();
+      approval = current() ?? { account: model.account, max: next.max };
+      model.daily = next.daily;
+    } else if (next.do === "account") {
+      await h.edit((await h.toml()).replace(/jev_api_key_id = "\w+"/, `jev_api_key_id = "${next.id}"`));
+      model.account = next.id;
+    } else if (next.do === "limit") {
+      await h.edit((await h.toml()).replace(/^daily_spend_usd = .*\n/m, "")
+        .replace("tracked = true\n", `tracked = true\ndaily_spend_usd = ${next.usd}\n`));
+      model.limit = next.usd;
+    } else if (next.do === "restart") {
+      h.restart();
+    } else {
+      await h.decide(next.pr);
+      const allowed = current();
+      const claim = allowed && [next.pr, allowed.account, allowed.max].join();
+      if (allowed && claim && !model.claimed.has(claim) && model.spent + allowed.max <= Math.min(model.daily, model.limit)) {
+        model.claimed.add(claim);
+        model.spent += allowed.max;
+        model.sent++;
+      }
+    }
+    expect(h.wire).toHaveBeenCalledTimes(model.sent);
+    expect(h.spent()).toBe(model.spent);
+  }
 });

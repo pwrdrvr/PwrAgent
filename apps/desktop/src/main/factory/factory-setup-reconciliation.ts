@@ -83,10 +83,15 @@ function describeSpending(
   const hold = (grant: FactorySpendingGrant, reason: string) => {
     if (!holds.some((entry) => entry.grant === grant)) holds.push({ grant, reason });
   };
+  // The resolved policy already merges both limits. Read the repository's own value without this machine's.
+  const { rawMarkdown } = policy.source;
+  const repositoryUsd = rawMarkdown === undefined ? Infinity
+    : parseFactoryPolicy(rawMarkdown, policy.source, { dailySpendUsd: Infinity }).policy.autopilot.dailySpendUsd;
   const limits: FactorySetupSpending["limits"] = [
-    ...policy.source.found ? [{ source: "repository" as const, usd: policy.autopilot.dailySpendUsd }] : [],
+    ...Number.isFinite(repositoryUsd) ? [{ source: "repository" as const, usd: repositoryUsd }] : [],
     ...localPolicy?.dailySpendUsd !== undefined ? [{ source: "machine" as const, usd: localPolicy.dailySpendUsd }] : [],
   ];
+  if (!limits.length) limits.push({ source: "default", usd: policy.autopilot.dailySpendUsd });
   for (const grant of ["daily_spend", "decision_calls"] as const) {
     if (!env.ownership.complete || !snapshot.owner.instanceId) hold(grant, "Verify the local owner lease and complete thread inventory.");
     if (!policyReadable) hold(grant, "Refresh the default branch policy.");

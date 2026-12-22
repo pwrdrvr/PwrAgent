@@ -31,7 +31,8 @@ it("forwards only the operation's own inputs, with no operator, role or caller o
     expect(tool.inputSchema.additionalProperties).toBe(false);
     for (const key of [
       "caller", "origin", "threadId", "turnId", "backend", "instanceId", "role", "agent", "executionMode",
-      "grants", "approvedGrants", "action", "approve", "version", "plan", "__proto__", status ? "projectKey" : "proposalId",
+      "grants", "approvedGrants", "action", "approve", "version", "plan", "__proto__",
+      "spending", "dailyUsd", "decisionMaxUsd", "approvedSpending", "decisionCalls", status ? "projectKey" : "proposalId",
     ]) {
       expect(await tool.dispatch({ ...input, [key]: "forged" }, context), key).toMatchObject({ ok: false });
     }

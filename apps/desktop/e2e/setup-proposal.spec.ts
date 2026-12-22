@@ -4,6 +4,7 @@ import { writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createSetupProposalService } from "@pwragent/owner-core/setup-proposal-service";
+import type { FactorySetupSpending } from "@pwragent/shared/setup-proposal";
 import { SetupProposalStore } from "@pwragent/sqlite-storage/setup-proposal-store";
 import { StateDb } from "@pwragent/sqlite-storage/state-db";
 import { launchElectronApp } from "./fixtures/electron-app";
@@ -27,6 +28,7 @@ function launchProposal(
   status?: typeof previews[number] | "denied",
   flags?: typeof uncertain[keyof typeof uncertain],
   fullyBlocked = false,
+  spending?: FactorySetupSpending,
 ) {
   return launchElectronApp({
     windowSize: { width: 1440, height: capture ? 2250 : 940 },
@@ -57,6 +59,13 @@ function launchProposal(
               { grant: "open_ready_pr", setting: "openPrAuthority", before: "ask", after: "auto_ready" },
               { grant: "route_jev", setting: "decisionModel", before: null, after: "jev-latest" },
             ],
+            ...(spending ? {
+              spending,
+              optIns: [
+                { grant: "daily_spend" as const, setting: "dailySpendUsd", before: 0, after: spending.offeredDailyUsd },
+                { grant: "decision_calls" as const, setting: "decisionCallsApproved", before: false, after: true },
+              ],
+            } : {}),
             info: [
               { setting: "Intake", value: "Linked local branches (idle, clean, ahead)" },
               { setting: "Signed commits", value: "Already enforced by the pr-late launch" },
@@ -65,7 +74,7 @@ function launchProposal(
               { setting: "Spend cap", value: "Not set" },
             ],
             prerequisites: [
-              { grant: "route_jev", reason: "Jev account unavailable" },
+              ...(spending ? [] : [{ grant: "route_jev" as const, reason: "Jev account unavailable" }]),
               ...(fullyBlocked ? [
                 { grant: "pr_late" as const, reason: "Workflow unavailable" },
                 { grant: "open_ready_pr" as const, reason: "Repository requires review" },
@@ -150,6 +159,54 @@ test("offer refresh without approval when all setup changes are blocked", async 
     await expect(card.getByRole("button", { name: "Approve" })).toHaveCount(0);
     await expect(card.getByRole("button", { name: "Deny" })).toBeEnabled();
     if (capture) await card.screenshot({ path: path.join(capture, "fully-blocked.png") });
+  } finally {
+    await app.close();
+  }
+});
+
+test("offer a daily limit and decision calls without selecting either", async () => {
+  const app = await launchProposal(undefined, undefined, false, {
+    period: "utc_day", scope: "project", currentDailyUsd: 0, offeredDailyUsd: 5,
+    limits: [{ source: "repository", usd: 60 }, { source: "machine", usd: 3 }],
+    decision: {
+      provider: "jev", model: "jev-latest", account: "Fixture Jev", bound: "operator", enabled: false, requiresRoute: true,
+    },
+    codingTurns: { confirmed: false },
+    requestCeilings: { threadsPerProjectDay: 24, turnsPerThreadDay: 8, decisionsPerThreadDay: 8 },
+    holds: [],
+  });
+  try {
+    const card = app.window.getByRole("article", { name: "Setup proposal" });
+    const section = card.getByRole("region", { name: "Spending" });
+    const approve = card.getByRole("button", { name: /^Approve/ });
+    const limit = section.getByRole("checkbox", { name: "Set a daily limit for this project" });
+    const calls = section.getByRole("checkbox", { name: "Allow decision calls" });
+    await expect(limit).not.toBeChecked();
+    await expect(calls).not.toBeChecked();
+    await expect(section).toContainText("No spending allowed");
+    await expect(approve).toBeEnabled();
+    if (capture) await card.screenshot({ path: path.join(capture, "spending-offered.png") });
+    await calls.check();
+    await expect(approve).toBeDisabled();
+    await expect(card).toContainText("Decision calls need a daily limit above $0.");
+    await limit.check();
+    await expect(section.getByRole("textbox", { name: "Daily limit (USD)" })).toHaveValue("5");
+    await expect(section).toContainText("This machine allows $3.00 · $3.00 per day applies");
+    const perCall = section.getByRole("textbox", { name: "Most one call can cost (USD)" });
+    await expect(perCall).toHaveValue("");
+    await expect(approve).toBeDisabled();
+    await perCall.fill("4");
+    await expect(card).toContainText("The per-call maximum is above the daily limit.");
+    await expect(approve).toBeDisabled();
+    await perCall.fill("0.25");
+    await expect(approve).toBeEnabled();
+    expect(await section.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+    if (capture) {
+      await card.screenshot({ path: path.join(capture, "spending-selected.png") });
+      await app.window.getByRole("button", { name: "Hide sidebar" }).click();
+      await app.window.setViewportSize({ width: 560, height: 2250 });
+      await card.screenshot({ path: path.join(capture, "spending-560.png"), animations: "disabled" });
+    }
   } finally {
     await app.close();
   }
