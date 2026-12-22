@@ -464,6 +464,49 @@ export type FederationTelemetryTopTalker = {
   compressedCount?: number;
 };
 
+/** Physical `backend.getNavigationQueryPage` envelopes that crossed one link. */
+export type FederationTelemetryNavigationCounts = {
+  requests: number;
+  requestWireBytes: number;
+  replies: number;
+  replyWireBytes: number;
+  /** Rows and project descriptors the replies carried; a delta carries only changed ones. */
+  rows: number;
+  full: number;
+  delta: number;
+  /** A page delta that confirmed the viewer's base without changing a row. */
+  emptyDelta: number;
+  unchanged: number;
+  rangeUnchanged: number;
+  errors: number;
+  /** The same read (query, page shape and bases) again after an unchanged, empty or still-pending answer. */
+  duplicateRefreshes: number;
+  /** The same read again after an answer with new rows: that answer was not applied. */
+  staleRetries: number;
+};
+
+export type FederationTelemetryNavigationGroup = FederationTelemetryNavigationCounts & {
+  /** The process-lifetime OTLP peer alias (`peers[].otlpPeer` while export is on), never a raw identity. */
+  peer: string;
+  /** `outbound`: this process sent the request (viewer or relay); `inbound`: it received one. */
+  role: "outbound" | "inbound";
+  /** `relay` when neither logical endpoint is this process. */
+  route: "local" | "relay";
+  query: string;
+  /** The invalidating event or refresh caller when the viewer sent one, else the read reason. */
+  trigger: string;
+  page: "first" | "continuation";
+};
+
+/**
+ * Bounded, content-free accounting of the same 60-second frame window.
+ * Totals sum every link: a read this gateway relays counts once on each hop.
+ */
+export type FederationTelemetryNavigationSummary = FederationTelemetryNavigationCounts & {
+  groups: FederationTelemetryNavigationGroup[];
+  truncated: boolean;
+};
+
 export type FederationTelemetryWindowSummary = {
   windowMs: number;
   capturedAt: number;
@@ -475,6 +518,8 @@ export type FederationTelemetryWindowSummary = {
   totalUncompressedBytesReceived: number;
   topTalkers: FederationTelemetryTopTalker[];
   truncated: boolean;
+  /** Present when the window holds legacy navigation page reads. */
+  navigation?: FederationTelemetryNavigationSummary;
 };
 
 export type Pwf3TelemetryCounterSnapshot = {

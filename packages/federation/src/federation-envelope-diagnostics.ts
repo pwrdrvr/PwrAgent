@@ -233,11 +233,22 @@ function navigationRequestLogFields(envelope: FederationProtocolEnvelope): Feder
   const params = envelope.params as Record<string, unknown> | undefined;
   if (!params || typeof params !== "object") return {};
   const query = params.query as Record<string, unknown> | undefined;
+  const diagnostic = params.diagnostic as Record<string, unknown> | undefined;
   const token = (value: unknown) => typeof value === "string" && /^[a-z][a-z-]{0,39}$/.test(value) ? value : undefined;
   return {
     navigationQuery: token(query?.kind), navigationConsumer: token(params.consumer),
     navigationReadReason: ["demand", "refresh", "continuation", "rebaseline", "pins"].includes(String(params.readReason))
       ? String(params.readReason) : undefined,
+    // Protocol method shapes only; consumers apply their own vocabulary.
+    navigationTrigger: typeof diagnostic?.trigger === "string" && /^[A-Za-z][A-Za-z0-9/_.-]{0,99}$/.test(diagnostic.trigger)
+      ? diagnostic.trigger : undefined,
+    navigationCause: token(diagnostic?.cause),
+    // Everything that names the page the viewer asked for, from which bases.
+    // A repeat of this fingerprint repeats the read.
+    navigationReadFingerprint: fingerprint({ query, backend: params.backend ?? "all", inventory: params.inventory ?? "owner",
+      attentionView: params.attentionView, consumer: params.consumer, cursor: params.cursor,
+      baseline: params.completeBaselineRevision, pageBase: params.ownerPageBase, pageSize: params.pageSize,
+      anchor: params.anchor, retainedRange: params.retainedRange }),
     navigationQueryFingerprint: fingerprint({ query, backend: params.backend ?? "all", inventory: params.inventory ?? "owner", attentionView: params.attentionView }),
     navigationBaseline: typeof params.completeBaselineRevision === "string" ? fingerprint(params.completeBaselineRevision) : undefined,
     navigationConditional: String(Boolean(params.completeBaselineRevision)),
@@ -251,7 +262,11 @@ function navigationResponseLogFields(envelope: FederationProtocolEnvelope): Fede
   if (envelope.kind !== "response" || !envelope.result || typeof envelope.result !== "object") return {};
   const page = envelope.result as Record<string, unknown>;
   const coverage = page.coverage as Record<string, unknown> | undefined;
+  const patch = page.ownerPagePatch as Record<string, unknown> | undefined;
   return {
+    navigationReply: page.unchanged === true ? "unchanged" : page.rangeUnchanged ? "range-unchanged"
+      : patch && typeof patch.base === "string" ? "delta" : "full",
+    navigationPageToken: typeof patch?.token === "string" ? fingerprint(patch.token) : undefined,
     navigationUnchanged: String(page.unchanged === true), navigationRangeUnchanged: String(Boolean(page.rangeUnchanged)),
     navigationComplete: String(page.complete === true), navigationNextCursor: String(Boolean(page.nextCursor)),
     navigationOwnerEpoch: typeof page.ownerEpoch === "string" ? fingerprint(page.ownerEpoch) : undefined,

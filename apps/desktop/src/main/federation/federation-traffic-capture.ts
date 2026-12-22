@@ -1,4 +1,6 @@
+import type { FederationTelemetryNavigationSummary } from "@pwragent/shared/contracts/federation-tools";
 import { getMainLogger } from "../log";
+import { navigationTrafficFrame, summarizeNavigationTraffic, type NavigationTrafficFrame } from "./federation-navigation-traffic";
 
 const log = getMainLogger("pwragent:federation-transport");
 let expiresAt = 0;
@@ -57,6 +59,15 @@ export type FederationTrafficWindowSummary = {
   totalUncompressedBytesReceived: number;
   topTalkers: FederationTrafficTopTalker[];
   truncated: boolean;
+  /** Legacy navigation RPCs, by peer alias. Absent without an alias function. */
+  navigation?: FederationTelemetryNavigationSummary;
+};
+
+export type FederationTrafficSummaryOptions = {
+  peerId?: string;
+  limit?: number;
+  localInstanceId?: string;
+  peerAlias?: (peerId: string) => string;
 };
 
 type TrafficRecordSummary = {
@@ -124,6 +135,7 @@ export class FederationTrafficHistory {
     json: string;
     bytes: number;
     summary: TrafficRecordSummary;
+    navigation?: NavigationTrafficFrame;
   }>();
   private sequence = 0;
   private bytes = 0;
@@ -138,8 +150,13 @@ export class FederationTrafficHistory {
   record(direction: "sent" | "received", fields: FrameFields, now = Date.now()): void {
     this.prune(now);
     const bounded = boundedFrameFields(fields);
+    const summary = buildRecordSummary(direction, bounded);
+    // A navigation reply can carry more fields than a record keeps.
+    const navigation = summary.protocol === "legacy"
+      ? navigationTrafficFrame(direction, fields, summary.wireBytes) : undefined;
     const json = JSON.stringify({ at: now, direction, ...bounded });
-    const bytes = Buffer.byteLength(json);
+    // The retained navigation frame counts against the same budget.
+    const bytes = Buffer.byteLength(json) + (navigation ? Buffer.byteLength(JSON.stringify(navigation)) : 0);
     if (bytes > this.maxBytes) { this.dropped += 1; return; }
     while (this.records.size >= this.maxRecords || this.bytes + bytes > this.maxBytes) {
       this.removeOldest();
@@ -149,14 +166,15 @@ export class FederationTrafficHistory {
       at: now,
       json,
       bytes,
-      summary: buildRecordSummary(direction, bounded),
+      summary,
+      ...(navigation ? { navigation } : {}),
     });
     this.bytes += bytes;
   }
 
   summarize(
     now = Date.now(),
-    options?: { peerId?: string; limit?: number },
+    options?: FederationTrafficSummaryOptions,
   ): FederationTrafficWindowSummary {
     this.prune(now);
     const limit = Math.max(
@@ -221,6 +239,10 @@ export class FederationTrafficHistory {
     const sorted = [...groups.values()].sort(
       (a, b) => b.wireBytes - a.wireBytes || b.count - a.count || a.peerId.localeCompare(b.peerId),
     );
+    const peerAlias = options?.peerAlias;
+    const navigation = peerAlias ? summarizeNavigationTraffic(this.navigationFrames(cutoff, filterPeer), {
+      localInstanceId: options.localInstanceId, peerAlias, limit,
+    }) : undefined;
     return {
       windowMs: WINDOW_MS,
       capturedAt: now,
@@ -232,7 +254,14 @@ export class FederationTrafficHistory {
       totalUncompressedBytesReceived,
       topTalkers: sorted.slice(0, limit),
       truncated: sorted.length > limit,
+      ...(navigation ? { navigation } : {}),
     };
+  }
+
+  private *navigationFrames(cutoff: number, peerId: string | undefined): Generator<NavigationTrafficFrame> {
+    for (const { at, summary, navigation } of this.records.values()) {
+      if (at > cutoff && navigation && (!peerId || summary.peerId === peerId)) yield navigation;
+    }
   }
 
   reset(): void {
@@ -274,7 +303,7 @@ export function snapshotFederationTrafficHistory(): string {
 }
 
 export function summarizeFederationTrafficHistory(
-  options?: { peerId?: string; limit?: number },
+  options?: FederationTrafficSummaryOptions,
   now = Date.now(),
 ): FederationTrafficWindowSummary {
   return history.summarize(now, options);
