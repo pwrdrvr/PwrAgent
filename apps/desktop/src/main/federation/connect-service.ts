@@ -15,6 +15,7 @@ import {
 import { navigationQueryEventRequiresRefresh } from "@pwragent/shared/navigation-query-events";
 import { getDesktopBackendRegistry } from "../app-server/backend-registry";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
+import { getMainLogger } from "../log";
 import { getRuntimeLeaseManager } from "../runtime-lease-manager";
 import { getThreadTodoService } from "../thread-todos/thread-todo-runtime";
 import { ThreadTodoError } from "../thread-todos/thread-todo-service";
@@ -32,6 +33,12 @@ import type { ForgeObservation } from "../pr-status/forge-read-service";
 import { ConnectReads } from "./connect-reads";
 import { getConnectOwner } from "./owner-access";
 import { Pwf3IdentityKeyStore } from "./pwf3-identity-key-store";
+
+const log = getMainLogger("pwragent:federation-connect");
+
+/** Transient failures shown as "reconnecting" before the operator is told. */
+const QUIET_RETRIES = 5;
+const MAX_RETRY_MS = 60_000;
 
 type Status = NonNullable<CloudflareSetupStatus["connect"]>;
 type Action = Extract<CloudflareSetupRequest, { action: `connect-${string}` }> | { action: "restore" };
@@ -124,6 +131,8 @@ class ManagedConnect {
   private work = Promise.resolve();
   private retry?: NodeJS.Timeout;
   private failures = 0;
+  /** The last failure logged, so a long outage writes one line per reason. */
+  private logged?: string;
   private held = false;
   private stopped = false;
   /** When each paired phone, by session peer id, last broke the role exchange. */
@@ -330,6 +339,8 @@ class ManagedConnect {
       this.attach(target);
       this.state = { linked: true, state: "online" };
       this.failures = 0;
+      if (this.logged) log.info("Connect phone route restored", { after: this.logged });
+      this.logged = undefined;
     } catch (error) {
       const cancelled = signal.aborted;
       if (keepOwner && this.active?.()) this.detach();
@@ -339,10 +350,26 @@ class ManagedConnect {
         return;
       }
       const readiness = error instanceof SetupFailure || error instanceof GatewayPending ? error.readiness : undefined;
-      if (linked && !cancelled && !(error instanceof SetupFailure) && action !== "connect-unlink" && this.failures < 5) {
-        this.state = { linked, state: "reconnecting", ...(readiness && { readiness, detail: connectReadinessDetail(readiness) }) };
-        this.retry = setTimeout(() => void this.run({ action: "connect-retry" }), 2000 * 2 ** this.failures++);
-        return;
+      const reason = readiness?.kind ?? (error instanceof SetupFailure ? "setup" : "unexpected");
+      const retrying = linked && !cancelled && !(error instanceof SetupFailure) && action !== "connect-unlink";
+      if (linked && !cancelled && this.logged !== reason) {
+        this.logged = reason;
+        // Kinds and check labels only. Error text can name the account's hosts.
+        log.warn("Connect phone route unavailable", { reason, retrying,
+          ...(readiness?.kind === "access-checks" && { failedChecks: readiness.failed }) });
+      }
+      if (retrying) {
+        // A paired phone cannot repair this computer. Keep checking at a slow
+        // pace after the quiet retries, or one long outage strands the phone
+        // until someone clicks Retry here.
+        const quiet = this.failures < QUIET_RETRIES;
+        this.retry = setTimeout(() => void this.run({ action: "connect-retry" }),
+          Math.min(MAX_RETRY_MS, 2000 * 2 ** Math.min(this.failures, QUIET_RETRIES)));
+        this.failures++;
+        if (quiet) {
+          this.state = { linked, state: "reconnecting", ...(readiness && { readiness, detail: connectReadinessDetail(readiness) }) };
+          return;
+        }
       }
       this.state = { linked, state: "failed", ...(readiness && { readiness }),
         detail: error instanceof SetupFailure || error instanceof GatewayPending ? error.message

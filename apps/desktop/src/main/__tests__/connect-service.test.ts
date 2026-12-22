@@ -586,6 +586,56 @@ it("keeps retrying a linked gateway through transient problems and says why", as
   expect(service.status.readiness).toBeUndefined();
 });
 
+it("brings a paired phone's route back after any transient outage, however long, without an operator", async () => {
+  await fc.assert(fc.asyncProperty(
+    fc.array(fc.constantFrom("gateway", "edge", "discovery", "network"), { minLength: 1, maxLength: 12 }),
+    async outages => {
+      await prepare();
+      await getManagedConnect().run({ action: "connect-gateway" });
+      await disposeManagedConnect();
+      let next: typeof outages[number] | undefined;
+      let attempts = 0;
+      state.load.mockImplementation(async () => {
+        next = outages[attempts++];
+        state.offline = next === "gateway";
+        return setup;
+      });
+      state.boundary.mockImplementation(async () => {
+        if (next === "network") throw new Error("Endpoint probe failed (ENOTFOUND)");
+        return next === "edge" ? failing("HTTPS request with service token", true)
+          : Array.from({ length: 4 }, () => ({ passed: true }));
+      });
+      state.probe.mockImplementation(async () => {
+        if (next === "discovery") throw new Error("unavailable");
+        return hostname;
+      });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const service = getManagedConnect();
+        await service.run({ action: "restore" });
+        for (let failed = 1; failed <= outages.length; failed++) {
+          // Quiet at first, then visible to the operator, but never abandoned.
+          expect(service.status).toMatchObject({ linked: true, state: failed <= 5 ? "reconnecting" : "failed" });
+          expect(attempts).toBe(failed);
+          // Exactly one check per period, so a long outage stays cheap.
+          await vi.advanceTimersByTimeAsync(Math.min(60_000, 2000 * 2 ** (failed - 1)) - 1);
+          expect(attempts).toBe(failed);
+          await vi.advanceTimersByTimeAsync(1);
+          await service.run({ action: "connect-status" });
+        }
+        expect(attempts).toBe(outages.length + 1);
+        expect(service.status).toMatchObject({ linked: true, state: "online" });
+      } finally {
+        await disposeManagedConnect();
+        vi.useRealTimers();
+        state.offline = false;
+        state.saved = undefined;
+        await gateway.stop();
+      }
+    },
+  ), { numRuns: 20, examples: [[Array.from({ length: 7 }, () => "edge" as const)]] });
+});
+
 it("notes a likely build mismatch only for a paired phone that broke the session role exchange", async () => {
   const attach = vi.spyOn(FederationGatewayWebSocketServer.prototype, "attachPhone");
   await prepare();
