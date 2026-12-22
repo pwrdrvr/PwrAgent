@@ -205,6 +205,8 @@ test("offer a daily limit and decision calls without selecting either", async ()
       await card.screenshot({ path: path.join(capture, "spending-selected.png") });
       await app.window.getByRole("button", { name: "Hide sidebar" }).click();
       await app.window.setViewportSize({ width: 560, height: 2250 });
+      await perCall.scrollIntoViewIfNeeded();
+      expect(await section.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
       await card.screenshot({ path: path.join(capture, "spending-560.png"), animations: "disabled" });
     }
   } finally {
