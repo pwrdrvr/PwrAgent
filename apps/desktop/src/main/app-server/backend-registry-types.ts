@@ -242,6 +242,7 @@ export type BackendClient = {
   invalidateThreadListings?: CodexAppServerClient["invalidateThreadListings"];
   shouldDeferArchivedThreadMetadataRefresh?: CodexAppServerClient["shouldDeferArchivedThreadMetadataRefresh"];
   scheduleArchivedThreadMetadataRefresh?: CodexAppServerClient["scheduleArchivedThreadMetadataRefresh"];
+  checkPinnedNavigationArchiveDisplay?: CodexAppServerClient["checkPinnedNavigationArchiveDisplay"];
   listThreads(
     params?: {
       archived?: boolean;

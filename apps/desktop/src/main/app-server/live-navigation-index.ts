@@ -549,7 +549,7 @@ export class LiveNavigationIndex {
    * degraded, checking, or has structural gaps so callers fall back directly
    * to a fresh complete read.
    */
-  async readComplete(displayCaller?: string): Promise<NavigationQueryIndex | undefined> {
+  async readComplete(display?: string | ArchiveDisplayDemand): Promise<NavigationQueryIndex | undefined> {
     if (this.disposed) return undefined;
     this.observeVersion();
     const now = Date.now();
@@ -559,8 +559,11 @@ export class LiveNavigationIndex {
     if (this.source.recheckMs && now - this.lastDiscovery >= this.source.recheckMs) return undefined;
     if (this.summaryCheckpoint !== this.source.summaryCheckpoint?.()) return undefined;
     if (this.gaps.size || this.reconciling) return undefined;
-    if (displayCaller) this.archiveObservation?.request(displayCaller);
-    if (!this.pending && !this.changes.size) return current;
+    if (typeof display === "string") this.archiveObservation?.request(display);
+    if (!this.pending && !this.changes.size) {
+      if (display instanceof ArchiveDisplayDemand && this.archiveObservation) display.bind(this.archiveObservation.request);
+      return current;
+    }
     try {
       const pending = this.start();
       await Promise.race([pending, this.background!.promise]);
@@ -572,6 +575,7 @@ export class LiveNavigationIndex {
       || this.gaps.size || this.reconciling) return undefined;
     if (this.summaryCheckpoint !== this.source.summaryCheckpoint?.()) return undefined;
     if (this.version !== this.source.version() || this.hasExpiredSnooze(Date.now())) return undefined;
+    if (display instanceof ArchiveDisplayDemand && this.archiveObservation) display.bind(this.archiveObservation.request);
     return settled;
   }
 
