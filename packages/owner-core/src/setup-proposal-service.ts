@@ -3,8 +3,9 @@ import { isAbsolute } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import {
-  factorySetupGrants, offeredSetupGrants, setupSpendingError,
-  type FactorySetupGrant, type FactorySpendingApproval, type FactorySetupOutcome, type FactorySetupPlan, type SetupCaller,
+  approvableSetupGrants, factorySetupGrants, missingSetupInputs, offeredSetupGrants, setupNeedsInput, setupSpendingError,
+  type FactorySetupBlocker, type FactorySetupGrant, type FactorySetupOutcome, type FactorySetupPlan,
+  type FactorySpendingApproval, type SetupAppliedChanges, type SetupCaller,
   type SetupProposal, type SetupProposalDecision, type SetupProposalOperator, type SetupProposalRequester,
   type SetupThread,
 } from "@pwragent/shared/setup-proposal";
@@ -88,6 +89,38 @@ function checkPlan(plan: FactorySetupPlan, project: string) {
     || plan.optIns?.some(change => !factorySetupGrants.includes(change.grant) || plan.requiredGrants.includes(change.grant))) {
     throw new Error("Invalid Factory setup scope or grant set.");
   }
+}
+
+function inputKeys(plan: FactorySetupPlan, blockers?: FactorySetupBlocker[]) {
+  return missingSetupInputs(plan, blockers).map(({ grant, reason }) => grant + ":" + reason).sort();
+}
+
+/**
+ * Whether a refresh would only renumber what the operator already sees. An
+ * open request compares everything an approval binds. A partial result is no
+ * longer approvable, so any offer or changed blocker needs a new version.
+ */
+function unchanged(record: SetupRecord, next: SetupRecord) {
+  const { proposal: p } = record;
+  const { proposal: fresh } = next;
+  if (p.status === "blocked") {
+    return fresh.status === "blocked" && isDeepStrictEqual(fresh.plan, p.plan) && isDeepStrictEqual(fresh.agent, p.agent)
+      && next.stamp === record.stamp && next.originStamp === record.originStamp;
+  }
+  return p.status === "partial" && setupNeedsInput(fresh.plan) && !fresh.plan.optIns?.length
+    && isDeepStrictEqual(inputKeys(fresh.plan), inputKeys(fresh.plan, p.outcome?.remaining ?? []));
+}
+
+/** A new version must not lose sight of what the operator already approved and the owner confirmed. */
+function appliedChanges(p: SetupProposal): SetupAppliedChanges | undefined {
+  if (p.status !== "partial" || !p.outcome) return p.applied;
+  const { readback, remaining } = p.outcome;
+  const confirmed = p.approvedGrants.filter(grant => !remaining.some(entry => entry.grant === grant));
+  if (!confirmed.length) return p.applied;
+  return {
+    version: p.version, readback, readbackAt: p.readbackAt,
+    grants: [...new Set([...p.applied?.grants ?? [], ...confirmed])],
+  };
 }
 
 // An application may outlive a viewer or a service wrapper, but not its
@@ -207,6 +240,7 @@ export function createSetupProposalService(ports: SetupPorts): {
     if (!source || candidate && same(candidate, origin) || owner.instanceId !== plan.instanceId
       || !isDeepStrictEqual(owner, requireOwner(previous))) throw new Error("Setup origin or owner changed.");
     const createdAt = ports.now();
+    const applied = previous && appliedChanges(previous.proposal);
     return {
       sequence: previous?.sequence ?? 0,
       turnId: previous?.turnId ?? caller.turnId,
@@ -218,6 +252,7 @@ export function createSetupProposalService(ports: SetupPorts): {
         origin, originTitle: source.title, agent: agentRef(candidate), plan, createdAt,
         expiresAt: createdAt + 15 * 60_000, authority: "one-shot", approvedGrants: [],
         status: uncertainty ? "failed" : plan.prerequisites.length ? "blocked" : "pending",
+        ...(applied ? { applied } : {}),
         ...(uncertainty ? { bootstrapUncertain: true, reason: uncertainty.message } : {}),
       },
     };
@@ -254,28 +289,44 @@ export function createSetupProposalService(ports: SetupPorts): {
     if (p !== record.proposal) return p;
     if (p.version !== input.version) throw new Error("Proposal version changed.");
     if (input.action === "refresh" || input.action === "retry") {
-      if (input.action === "retry" ? p.status !== "failed" : !["partial", "stale", "expired", "blocked"].includes(p.status)) {
+      if (input.action === "retry" ? p.status !== "failed"
+        : p.closedAt === undefined && !["partial", "stale", "expired", "blocked"].includes(p.status)) {
         throw new Error("Proposal cannot be refreshed.");
       }
       const next = await prepare(p.origin, p.plan.projectKey, record);
+      if (unchanged(record, next)) {
+        const { closedAt, ...reopened } = p;
+        if (closedAt !== undefined) return publish(record, reopened).proposal;
+        const latest = await observed(read(p.id));
+        if (latest.version !== p.version) throw new Error("Proposal version changed.");
+        return latest;
+      }
       return publish(next, next.proposal).proposal;
     }
     if (input.action === "deny" && (p.status === "stale" || p.status === "failed")) {
       // This result already woke the origin. Dismiss without replaying that delivery or discarding readback.
       return publish(record, { ...p, status: "denied", dismissedFrom: p.status }).proposal;
     }
+    if (input.action === "deny" && p.status === "partial") {
+      // The partial result already woke the origin. Keep its settings, readback and remaining reasons.
+      return p.closedAt === undefined ? publish(record, { ...p, closedAt: ports.now() }).proposal : p;
+    }
     if (!open(p)) return p;
     if (input.action === "deny") {
-      return finish(record, { status: "denied", reason: input.reason?.trim().slice(0, 512) || "Denied by operator." });
+      const reason = input.reason?.trim().slice(0, 512);
+      // Nothing was up for approval, so closing it is not a refusal.
+      return finish(record, setupNeedsInput(p.plan)
+        ? { status: "denied", closedAt: ports.now(), reason: reason || "Closed by operator." }
+        : { status: "denied", reason: reason || "Denied by operator." });
     }
     if (input.action !== "approve" || !Array.isArray(input.grants)
       || new Set(input.grants).size !== input.grants.length
       || input.grants.some(grant => ![...p.plan.requiredGrants, ...offeredSetupGrants(p.plan)].includes(grant))) {
       throw new Error("Invalid setup grants.");
     }
-    const grants = [...p.plan.requiredGrants, ...offeredSetupGrants(p.plan)].filter(grant =>
+    const grants = [...approvableSetupGrants(p.plan), ...offeredSetupGrants(p.plan)].filter(grant =>
       input.grants.includes(grant) && !p.plan.prerequisites.some(blocker => blocker.grant === grant));
-    if (!grants.length && p.plan.requiredGrants.length) throw new Error("Select at least one unblocked grant.");
+    if (!grants.length && (p.plan.requiredGrants.length || setupNeedsInput(p.plan))) throw new Error("Select at least one unblocked grant.");
     const { dailyUsd, decisionMaxUsd } = input.spending ?? {};
     const spending = dailyUsd === undefined && decisionMaxUsd === undefined ? undefined : {
       ...(dailyUsd === undefined ? {} : { dailyUsd }), ...(decisionMaxUsd === undefined ? {} : { decisionMaxUsd }),

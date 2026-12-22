@@ -1,6 +1,9 @@
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
 import type { AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
-import type { SetupProposalRequester } from "@pwragent/shared/setup-proposal";
+import {
+  approvableSetupGrants, missingSetupInputs, setupNeedsInput, setupNextStep,
+  type FactorySetupBlocker, type FactorySetupGrant, type FactorySetupRemedy, type SetupDiscovery, type SetupProposal, type SetupProposalRequester,
+} from "@pwragent/shared/setup-proposal";
 import { redactSecretStringValue } from "../util/redact-mcp-tool-args";
 import { agentToolFailure, agentToolSuccess, type AgentToolCallContext, type AgentToolDefinition } from "./agent-tool-definition";
 
@@ -23,6 +26,80 @@ const operations = {
   setup_request: "Request one Setup Proposal for operator review from this thread. Does not approve, grant access or apply settings.",
   setup_status: "Read this thread's Setup Proposal status and actual settings readback by proposal ID.",
 } as const satisfies Record<`setup_${keyof Pick<SetupProposalRequester, "discover" | "request" | "status">}`, string>;
+
+const allows: Record<FactorySetupGrant, string> = {
+  track_project: "Track this project in Factory",
+  pr_late: "Use PR Late for eligible linked branches",
+  route_jev: "Use Jev for project recovery and risk classifications",
+  observe_merge: "Observe merges only",
+  open_ready_pr: "Open one ready PR automatically",
+  repair_push: "Push repairs to a PR branch automatically",
+  semi_auto: "Run PR Late semi-automatically within the daily budget",
+  daily_spend: "Set the project's daily spending limit to an amount the operator enters",
+  decision_calls: "Pay for recovery and risk classifications within the daily limit. No coding turn, publication or merge",
+  auto_merge_low: "Merge a low-risk PR automatically after fresh checks and required approvals",
+};
+
+/** The card has a button for each of these. Named here so a thread can point the operator to it. */
+const remedies: Record<FactorySetupRemedy, string> = {
+  project_setup: "Models and costs, from the Setup Proposal card",
+  factory: "Factory",
+  decision_account: "Settings, Models, Jev",
+  github: "Settings, Git, Agent forge tools",
+  pr_automation: "Settings, Git, Pull request automation",
+  skills: "Settings, Models, Codex skills",
+};
+
+const nextSteps = {
+  approve: "The operator can approve the listed changes in the Setup Proposal card.",
+  resolve_blockers: "None of the remaining changes can be approved yet. The operator resolves the missing inputs, then checks again in the card.",
+  refresh: "This version can no longer be approved. The operator can request a current one in the card.",
+  wait: "The approved changes are being applied.",
+  none: "Nothing is waiting for the operator.",
+  request: "Call setup_request to ask the operator to review this.",
+} as const;
+
+/** One summary of what is effective, what can be approved and what is missing. It describes authority and grants none. */
+function preview(result: SetupDiscovery | SetupProposal) {
+  const { plan } = result;
+  const proposal = "status" in result ? result : undefined;
+  // An operator who already set a daily limit can change it, but nothing is left to ask for.
+  const settled = !plan.requiredGrants.length && !plan.prerequisites.length
+    && !plan.optIns?.some(({ grant, before }) => grant !== "daily_spend" || !before);
+  const next = proposal ? setupNextStep(proposal)
+    : setupNeedsInput(plan) ? "resolve_blockers" : settled ? "none" : "request";
+  const outcome = proposal?.outcome;
+  const describe = (grant: FactorySetupGrant) => ({
+    grant, allows: allows[grant], changes: plan.changes.filter((change) => change.grant === grant)
+      .map(({ setting, before, after }) => ({ setting, before, after })),
+  });
+  const missing = (blockers: FactorySetupBlocker[]) => blockers.map(({ grant, reason, kind, remedy }) => ({
+    grant, reason, ...(kind ? { kind } : {}), ...(remedy ? { resolveIn: remedies[remedy] } : {}),
+  }));
+  return {
+    project: { projectKey: plan.projectKey, repository: plan.repositoryKey ?? null, machine: plan.instanceLabel ?? plan.instanceId },
+    modelPlan: plan.info?.find(({ setting }) => setting === "Models and accounts")?.value ?? null,
+    nextStep: next,
+    nextStepDetail: nextSteps[next],
+    ...(outcome ? {
+      approved: proposal.approvedGrants,
+      verified: { status: outcome.status, at: proposal.readbackAt ?? null, settings: outcome.readback },
+      remaining: missing(outcome.remaining),
+    } : {
+      canApprove: approvableSetupGrants(plan).map(describe),
+      missing: missing(missingSetupInputs(plan)),
+      // Never implied by the changes above, by a role or by text in a thread.
+      separateChoices: (plan.optIns ?? []).map(({ grant, setting, before, after }) => ({
+        grant, allows: allows[grant], changes: [{ setting, before, after }],
+      })),
+    }),
+    ...(proposal?.applied ? { alreadyApplied: {
+      version: proposal.applied.version, grants: proposal.applied.grants, at: proposal.applied.readbackAt ?? null,
+    } } : {}),
+  };
+}
+
+const success = (result: SetupDiscovery | SetupProposal) => agentToolSuccess({ preview: preview(result), ...result });
 
 export function setupTools(bridge?: SetupProposalBridge): AgentToolDefinition[] {
   if (!bridge) return [];
@@ -61,9 +138,9 @@ export function setupTools(bridge?: SetupProposalBridge): AgentToolDefinition[] 
               if (typeof version !== "number" || !Number.isSafeInteger(version) || version < 1) {
                 return agentToolFailure({ code: "invalid_arguments", message: "Expected a positive proposal version." });
               }
-              return agentToolSuccess(await bridge.requester.status(caller, value, version));
+              return success(await bridge.requester.status(caller, value, version));
             }
-            return agentToolSuccess(await bridge.requester.status(caller, value));
+            return success(await bridge.requester.status(caller, value));
           }
           // Use the owning checkout, never a worktree CWD, a role, or the first of several links.
           const links = bridge.readThread(caller)?.linkedDirectories ?? [];
@@ -79,7 +156,7 @@ export function setupTools(bridge?: SetupProposalBridge): AgentToolDefinition[] 
               data: { projectKeys: [...keys] },
             });
           }
-          return agentToolSuccess(name === "setup_request"
+          return success(name === "setup_request"
             ? await bridge.requester.request(caller, key)
             : await bridge.requester.discover(caller, key));
         } catch (error) {

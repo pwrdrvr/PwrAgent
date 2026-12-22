@@ -981,6 +981,12 @@ function useDesktopComposerFocus(params: {
   const parkJumpFocus = (): void => {
     mainRef.current?.focus({ preventScroll: true });
   };
+  const handleReceiptComposerFocus = useEventCallback(() => {
+    const origin = mainRef.current;
+    if (mainView !== "thread" || !selectedItemKey || !origin) return;
+    parkJumpFocus();
+    requestComposerFocus(selectedItemKey, origin);
+  });
   const requestJumpComposerFocus = (thread: NavigationThreadSummary): void => {
     const origin = mainRef.current;
     if (!origin || document.activeElement !== origin) return;
@@ -1011,6 +1017,7 @@ function useDesktopComposerFocus(params: {
     requestComposerFocus,
     handleComposerFocusRequestHandled,
     handleSidebarComposerFocus,
+    handleReceiptComposerFocus,
     parkJumpFocus,
     requestJumpComposerFocus,
   };
@@ -4370,6 +4377,7 @@ function DesktopAppShell(props: {
     requestComposerFocus,
     handleComposerFocusRequestHandled,
     handleSidebarComposerFocus,
+    handleReceiptComposerFocus,
     parkJumpFocus,
     requestJumpComposerFocus,
   } = useDesktopComposerFocus({
@@ -4749,6 +4757,8 @@ function DesktopAppShell(props: {
         onOpenMcpImport: () => openSettingsSection("plugins", "import"),
         decisionSettings: props.settings,
         onOpenDecisionSettings: (focus?: string) => openSettingsSection("models", focus),
+        onOpenSetupSettings: openSettingsSection,
+        onFocusComposer: handleReceiptComposerFocus,
         onOpenResearchSettings: () => openSettingsSection("experimental"),
         onRevealSelectedThreadInList: revealSelectedThreadInList,
         onRevealSelectedProjectInList: revealSelectedProjectInList,

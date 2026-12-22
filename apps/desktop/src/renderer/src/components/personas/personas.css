@@ -189,11 +189,11 @@
   color: var(--text-secondary);
 }
 
-.persona-card:is([data-status="denied"], [data-status="expired"]) {
+.persona-card:is([data-status="denied"], [data-status="expired"], [data-status="closed"]) {
   --proposal-tone: var(--text-muted);
 }
 
-.persona-card:is([data-status="partial"], [data-status="blocked"], [data-status="stale"]) {
+.persona-card:is([data-status="partial"], [data-status="blocked"], [data-status="needs_input"], [data-status="stale"]) {
   --proposal-tone: var(--status-warning);
 }
 
@@ -625,4 +625,101 @@
   .persona-row > .button {
     width: 100%;
   }
+}
+
+/* A settled result in the thread. One header row and one line until it is opened. */
+.persona-card.transcript-request[data-collapsed="true"] {
+  grid-template-rows: auto;
+  padding: 6px 10px;
+}
+
+.persona-receipt {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.persona-icon-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  padding-inline: 6px;
+}
+
+.persona-inputs ul {
+  margin: 2px 0 6px;
+  padding-inline-start: 18px;
+}
+
+.persona-opt-in {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 4px 0;
+}
+
+.persona-opt-in input {
+  accent-color: var(--accent);
+}
+
+.persona-checked {
+  color: var(--text-secondary);
+}
+
+/* The live region stays mounted while empty, so it must not add a grid gap. */
+.persona-checked:empty {
+  margin-top: -6px;
+}
+
+.setup-project-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--scrim-strong);
+}
+
+:root:is([data-platform="win32"], [data-platform="linux"]) .setup-project-scrim {
+  top: var(--win-titlebar-h);
+}
+
+.setup-project-dialog {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  box-sizing: border-box;
+  width: min(760px, 100%);
+  max-height: 100%;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel);
+  box-shadow: var(--shadow-popover);
+}
+
+.setup-project-dialog > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.setup-project-dialog h2 {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 15px;
+  line-height: 1.2;
+}
+
+.setup-project-dialog__body {
+  min-height: 0;
+  padding: 12px 16px;
+  overflow: auto;
 }

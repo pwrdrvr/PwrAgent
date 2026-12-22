@@ -1,8 +1,10 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import { parseFactoryPolicy } from "@pwragent/owner-core/factory-policy";
-import { FACTORY_PR_LATE_SKILLS, resolveFactoryProjectAutomation } from "@pwragent/shared/factory-workflow";
-import type { FactorySetupGrant } from "@pwragent/shared/setup-proposal";
+import {
+  allFactoryWorkflows, BUILTIN_PR_LATE_WORKFLOW_ID, FACTORY_PR_LATE_SKILLS, resolveFactoryProjectAutomation,
+} from "@pwragent/shared/factory-workflow";
+import { offeredSetupGrants, type FactorySetupGrant } from "@pwragent/shared/setup-proposal";
 import type { FactorySetupEnvironment } from "../factory/factory-project-setup";
 import { createFactorySetupReconciler, type FactoryReconciliationPorts } from "../factory/factory-setup-reconciliation";
 import { factorySettingsRevision } from "../settings/factory-project-automation";
@@ -238,4 +240,85 @@ it("reports failed saves using the actual state without leaking private errors",
   expect(result.status).toBe("failed");
   expect(JSON.stringify(result)).not.toContain("sensitive settings error");
   expect(result.readback).toContainEqual({ setting: "workflowId", value: "pr-early" });
+});
+
+it("keeps PR Late available after Factory saves the models and costs it asked for", async () => {
+  const { engine, env } = fixture();
+  const assignment = env.config.workflowLibrary!.assignments[projectKey]!;
+  const library = allFactoryWorkflows(env.config.workflowLibrary!.workflows);
+  const preset = library.find((workflow) => workflow.id === BUILTIN_PR_LATE_WORKFLOW_ID)!;
+  // The Factory editor saves the PR Late steps as an override of the preset every time.
+  assignment.workflowId = preset.id;
+  assignment.override = { basedOnRevision: preset.revision, steps: structuredClone(preset.steps) };
+  const plan = await engine.plan(projectKey);
+  expect(plan.prerequisites).toEqual([]);
+  expect(plan.requiredGrants).toContain("semi_auto");
+});
+
+it("still holds PR Late when switching would discard the steps of another workflow", async () => {
+  const { engine, env } = fixture();
+  const assignment = env.config.workflowLibrary!.assignments[projectKey]!;
+  assignment.override = { basedOnRevision: 1, steps: [] };
+  expect((await engine.plan(projectKey)).prerequisites).toContainEqual(expect.objectContaining({ grant: "pr_late" }));
+});
+
+const automatic = "auto_merge_low" as const;
+
+it("saves low-risk auto-merge only with its own approval and every grant it depends on", async () => {
+  const { engine, ports } = fixture();
+  const plan = await engine.plan(projectKey);
+  expect(plan.requiredGrants).not.toContain(automatic);
+  expect(plan.optIns?.filter(({ grant }) => grant === automatic))
+    .toEqual([{ grant: automatic, setting: "mergeAuthority", before: "auto_low", after: "auto_low" }]);
+  const dependencies: FactorySetupGrant[] = ["track_project", "pr_late", "observe_merge", "semi_auto"];
+  for (let i = 0; i < 2 ** plan.requiredGrants.length; i++) {
+    const approved = plan.requiredGrants.filter((_, index) => i & (1 << index));
+    for (const optedIn of [false, true]) {
+      let saved: FactorySetupGrant[] = [];
+      ports.save = async ({ grants }) => { saved = grants; };
+      const outcome = await engine.apply(plan, optedIn ? [...approved, automatic] : approved);
+      const allowed = optedIn && dependencies.every((grant) => approved.includes(grant));
+      expect(saved.includes(automatic)).toBe(allowed);
+      // Leaving a separate choice out is complete; asking for it and not getting it is not.
+      if (!optedIn) expect(outcome.remaining.map(({ grant }) => grant)).not.toContain(automatic);
+      else if (!allowed) expect(outcome.remaining).toContainEqual(expect.objectContaining({ grant: automatic }));
+    }
+  }
+});
+
+it("offers low-risk auto-merge only when nothing it depends on is held", async () => {
+  const holds: [string, (f: ReturnType<typeof fixture>) => void][] = [
+    ["models", ({ env }) => { env.modelPlan = () => ({ digest: "test", summaries: [], holds: ["Select a review model."] }); }],
+    ["budget", ({ env }) => { env.config.workflowLibrary!.assignments[projectKey]!.automation!.spendUsd = 0; }],
+    ["pause", ({ env }) => { env.config.workflowLibrary!.assignments[projectKey]!.automation!.paused = true; }],
+    ["skills", ({ state }) => { state.skills.pop(); }],
+    ["policy", ({ state }) => { state.markdown = "---\nautopilot:\n  mode: off\n---"; }],
+    ["ownership", ({ env }) => { env.ownership.complete = false; }],
+    ["account", ({ env }) => { env.jevModel = undefined; }],
+  ];
+  for (const [name, hold] of holds) {
+    const f = fixture();
+    hold(f);
+    const plan = await f.engine.plan(projectKey);
+    expect(offeredSetupGrants(plan), name).not.toContain(automatic);
+    expect(plan.prerequisites.every(({ kind }) => kind), name).toBe(true);
+    // A caller cannot approve what the plan did not offer.
+    expect((await f.engine.apply(plan, [...plan.requiredGrants, automatic])).status, name).toBe("stale");
+    expect(f.state.commits, name).toEqual([]);
+  }
+});
+
+it("keeps an existing live choice but lowers dormant merge authority before semi-auto starts", async () => {
+  const live = fixture();
+  live.env.config.tracking = { [projectKey]: true };
+  live.env.config.projectPolicies = { [projectKey]: { autopilotMode: "semi_auto" } };
+  const assignment = live.env.config.workflowLibrary!.assignments[projectKey]!;
+  assignment.workflowId = BUILTIN_PR_LATE_WORKFLOW_ID;
+  assignment.automation = { ...assignment.automation!, mode: "live" };
+  const kept = await live.engine.plan(projectKey);
+  expect(kept.requiredGrants).not.toContain("observe_merge");
+  expect(offeredSetupGrants(kept)).not.toContain(automatic);
+  assignment.automation = { ...assignment.automation, mode: "observe" };
+  const dormant = await live.engine.plan(projectKey);
+  expect(dormant.changes).toContainEqual({ grant: "observe_merge", setting: "mergeAuthority", before: "auto_low", after: "observe" });
 });

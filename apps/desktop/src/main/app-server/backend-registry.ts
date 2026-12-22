@@ -143,7 +143,7 @@ import {
   changeThreadStartupStage,
   settleThreadStartupStages,
 } from "@pwragent/shared/thread-startup-stages";
-import type { SetupProposalRequester } from "@pwragent/shared/setup-proposal";
+import { awaitsSetupApproval, type SetupProposalRequester } from "@pwragent/shared/setup-proposal";
 import type { SetupProposalBridge } from "../agent-tools/pwragent-setup-tools";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
 import { TASK_MONITOR_TOOL_NAMESPACE, type TaskMonitorRequest, type TaskMonitorResponse } from "@pwragent/shared/contracts/task-monitor-tools";
@@ -1758,7 +1758,7 @@ export class DesktopBackendRegistry {
       const revision = ++generation;
       void service.list().then(rows => {
         if (revision !== generation) return;
-        const pending = rows.filter(p => p.status === "pending" || p.status === "blocked");
+        const pending = rows.filter(awaitsSetupApproval);
         const next = new Set(pending.map(p => buildThreadIdentityKey(p.origin.backend, p.origin.threadId)));
         clearTimeout(expiration);
         if (pending.length) {

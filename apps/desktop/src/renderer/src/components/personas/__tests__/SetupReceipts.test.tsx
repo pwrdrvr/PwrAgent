@@ -1,0 +1,144 @@
+import "@testing-library/jest-dom/vitest";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import * as fc from "fast-check";
+import type { SetupProposal, SetupProposalDecision } from "@pwragent/shared/setup-proposal";
+import { ApprovalsPanel, ThreadSetup } from "../SetupProposalCard";
+import { setupReceiptKey, setupSettled } from "../setup-receipts";
+
+const origin = { backend: "codex", threadId: "origin" } as const;
+const blocked: SetupProposal = {
+  id: "setup", version: 7, status: "blocked", origin, createdAt: 100, expiresAt: Date.now() + 600_000,
+  agent: null, approvedGrants: [],
+  applied: { version: 3, grants: ["track_project", "pr_late", "route_jev", "open_ready_pr"],
+    readback: [{ setting: "pr_late", value: true }] },
+  plan: {
+    projectKey: "directory:/fixture/widgets", repositoryKey: "org/widgets", instanceId: "fixture", revision: "1", head: "abc",
+    requiredGrants: ["semi_auto"], info: [],
+    changes: [{ grant: "semi_auto", setting: "autopilotMode", before: null, after: "semi_auto" }],
+    prerequisites: [{ grant: "semi_auto", reason: "Select an explicit review model.", kind: "configuration", remedy: "project_setup" }],
+  },
+};
+const denied: SetupProposal = { ...blocked, status: "denied", closedAt: 200, reason: "Closed by operator." };
+
+/** An owner that answers one decision at a time and announces its changes. */
+function owner(initial: SetupProposal[]) {
+  let proposals = initial;
+  const listeners = new Set<() => void>();
+  const decide = vi.fn(async (input: SetupProposalDecision) => {
+    proposals = proposals.map((item) => item.id === input.id && input.action === "deny"
+      ? { ...item, status: "denied" as const, closedAt: 200, reason: "Closed by operator." } : item);
+    return proposals[0];
+  });
+  vi.stubGlobal("pwragent", {
+    listSetupProposals: async () => proposals,
+    decideSetupProposal: decide,
+    onSetupProposalsChanged: (listener: () => void) => { listeners.add(listener); return () => listeners.delete(listener); },
+  });
+  return {
+    decide,
+    async set(next: SetupProposal[]) {
+      proposals = next;
+      await act(async () => listeners.forEach((listener) => listener()));
+    },
+  };
+}
+
+const toggle = () => screen.getByRole("button", { name: "Details" });
+const dismiss = () => screen.getByRole("button", { name: "Dismiss setup proposal" });
+
+beforeEach(() => window.localStorage.clear());
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+it("collapses to a receipt as soon as a blocked request is closed, and keeps the keyboard there", async () => {
+  const { decide } = owner([blocked]);
+  render(<ThreadSetup origin={origin} onOpenSettings={vi.fn()} />);
+  const close = await screen.findByRole("button", { name: "Close" });
+  expect(screen.queryByRole("button", { name: "Details" })).toBeNull();
+  close.focus();
+  await act(async () => fireEvent.click(close));
+  expect(decide).toHaveBeenCalledExactlyOnceWith({ id: "setup", version: 7, action: "deny" });
+  expect(toggle()).toHaveAttribute("aria-expanded", "false");
+  expect(toggle()).toHaveFocus();
+  const article = screen.getByRole("article");
+  expect(article.querySelector(".persona-body, footer")).toBeNull();
+  expect(article).toHaveTextContent("Changes applied in v3 stay in effect.");
+  expect(article).not.toHaveTextContent("Select an explicit review model.");
+});
+
+it("mounts an already denied request collapsed, and opening or closing it decides nothing", async () => {
+  const { decide } = owner([denied]);
+  render(<ThreadSetup origin={origin} />);
+  await screen.findByRole("article");
+  expect(toggle()).toHaveAttribute("aria-expanded", "false");
+  fireEvent.click(toggle());
+  expect(toggle()).toHaveAttribute("aria-expanded", "true");
+  expect(screen.getByLabelText("Already applied")).toBeVisible();
+  fireEvent.click(toggle());
+  expect(screen.queryByLabelText("Already applied")).toBeNull();
+  fireEvent.click(dismiss());
+  expect(screen.queryByRole("article")).toBeNull();
+  expect(decide).not.toHaveBeenCalled();
+});
+
+it("keeps a dismissed version away after switching threads and reopening, but shows the next one", async () => {
+  const source = owner([denied]);
+  const onFocusComposer = vi.fn();
+  const view = render(<ThreadSetup key="origin" origin={origin} onFocusComposer={onFocusComposer} />);
+  await screen.findByRole("article");
+  dismiss().focus();
+  fireEvent.click(dismiss());
+  expect(onFocusComposer).toHaveBeenCalledTimes(1);
+  await act(async () => view.rerender(<ThreadSetup key="other" origin={{ ...origin, threadId: "other" }} />));
+  await act(async () => view.rerender(<ThreadSetup key="origin" origin={origin} />));
+  expect(screen.queryByRole("article")).toBeNull();
+  view.unmount();
+  render(<ThreadSetup origin={origin} />);
+  await act(async () => {});
+  expect(screen.queryByRole("article")).toBeNull();
+  await source.set([{ ...blocked, version: 8 }]);
+  expect(screen.getByRole("status")).toHaveTextContent("Needs input");
+  await source.set([{ ...denied, version: 8 }]);
+  expect(toggle()).toBeVisible();
+});
+
+it("keeps the full history in Approvals after a receipt is dismissed", async () => {
+  owner([denied]);
+  window.localStorage.setItem("pwragent.setup.dismissedReceipts", JSON.stringify([setupReceiptKey(denied)]));
+  render(<ApprovalsPanel onOpenThread={vi.fn()} />);
+  expect(await screen.findByLabelText("Already applied")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Details" })).toBeNull();
+});
+
+it("shows unresolved warnings in the summary, and brings back a receipt that gains one", async () => {
+  const source = owner([{ ...denied, bootstrapUncertain: true }]);
+  render(<ThreadSetup origin={origin} />);
+  await screen.findByRole("article");
+  expect(toggle()).toHaveAttribute("aria-expanded", "false");
+  expect(screen.getByText(/A Setup Agent may have been created/)).toBeVisible();
+  fireEvent.click(dismiss());
+  expect(screen.queryByRole("article")).toBeNull();
+  await source.set([{ ...denied, bootstrapUncertain: true, deliveryFailed: true }]);
+  expect(screen.getByText("Couldn’t post this result to the origin thread.")).toBeVisible();
+});
+
+it("never collapses or hides a request that still needs the operator", () => {
+  const statuses: SetupProposal["status"][] = [
+    "pending", "applying", "applied", "partial", "denied", "stale", "expired", "failed", "blocked",
+  ];
+  const item = fc.record({
+    version: fc.integer({ min: 1, max: 3 }), status: fc.constantFrom(...statuses), closed: fc.boolean(),
+    deliveryFailed: fc.boolean(), bootstrapUncertain: fc.boolean(),
+  }).map(({ closed, ...rest }): SetupProposal => ({ ...blocked, ...rest, ...(closed ? { closedAt: 200 } : {}) }));
+  fc.assert(fc.property(item, item, (first, next) => {
+    // Oracle: finished means nothing is left to decide, retry or refresh into effect.
+    const finished = ["denied", "applied", "expired"].includes(first.status)
+      || first.status === "partial" && first.closedAt !== undefined;
+    expect(setupSettled(first)).toBe(finished);
+    const shown = (p: SetupProposal) => [p.version, p.status, p.closedAt, p.deliveryFailed, p.bootstrapUncertain].join();
+    expect(setupReceiptKey(first) === setupReceiptKey(next)).toBe(shown(first) === shown(next));
+  }), { numRuns: 200 });
+});

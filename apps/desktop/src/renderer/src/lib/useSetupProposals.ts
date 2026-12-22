@@ -1,6 +1,6 @@
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import { useMemo, useSyncExternalStore } from "react";
-import type { SetupProposal, SetupProposalDecision } from "@pwragent/shared/setup-proposal";
+import { awaitsSetupApproval, type SetupProposal, type SetupProposalDecision } from "@pwragent/shared/setup-proposal";
 import { type DesktopApi, getDesktopApi } from "./desktop-api";
 import { isFederationViewerWindow } from "./federation-window";
 
@@ -112,7 +112,7 @@ export function useSetupApprovals() {
   const { state, operator } = useSetupProposals();
   const proposals = state?.proposals;
   return useMemo(() => operator ? proposals?.flatMap(({ origin, status, id, version, plan, selfApprovalRefused }) =>
-    status === "pending" || status === "blocked" ? [{
+    awaitsSetupApproval({ status, plan }) ? [{
       key: JSON.stringify(["setup", id, version]),
       threadKey: buildThreadIdentityKey(origin.backend, origin.threadId),
       origin, project: plan.projectKey, selfApprovalRefused,

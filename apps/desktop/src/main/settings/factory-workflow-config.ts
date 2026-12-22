@@ -213,7 +213,7 @@ function approvedProjectEdit(
   const row: TomlRow = { project_key: projectKey };
   const remove: string[] = [];
   if (!before?.automation && grants.some((grant) => grant === "route_jev" || grant === "repair_push" || grant === "semi_auto"
-    || grant === "daily_spend" || grant === "decision_calls")) {
+    || grant === "daily_spend" || grant === "decision_calls" || grant === "auto_merge_low")) {
     Object.assign(row, projectAutomationFields({
       workflowId: before?.workflowId ?? BUILTIN_PR_EARLY_WORKFLOW_ID, automation: resolveFactoryProjectAutomation(),
     }));
@@ -246,6 +246,8 @@ function approvedProjectEdit(
     row.autopilot_mode = "semi_auto";
     row.automation_mode = "live";
   }
+  // The operator's separate opt-in outranks the observation default approved with it.
+  if (grants.includes("auto_merge_low")) row.merge_authority = "auto_low";
   return {
     op: "setTableArray", path: ["factory", "projects"], identityKey: "project_key",
     replaceRowsWhere: { field: "project_key", equals: projectKey, ownedFields: remove },
