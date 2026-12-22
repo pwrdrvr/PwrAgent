@@ -552,6 +552,7 @@ import {
   getNavigationDirectorySetAnnouncer,
   isArchivePlanningQuery,
   loadLocalNavigationQueryIndex,
+  loadLocalNavigationDisplayIndex,
   loadSidebarNavigationQueryIndex,
   isSidebarDisplayQuery,
   nonLiveNavigationSummaryRevision,
@@ -11438,7 +11439,9 @@ function localBackendOperations(
           load: ({ signal, deadlineAt }) => {
             const loadIndex = async () => {
               await awaitStartupProviderCoverage({ query: request.query, consumer: request.consumer, readReason: request.readReason, deadlineAt, signal });
-              const load = sidebar ? loadSidebarNavigationQueryIndex : loadLocalNavigationQueryIndex;
+              const load = sidebar ? loadSidebarNavigationQueryIndex : request.readReason === "pins" && request.query.kind === "group-members"
+                ? (params: Parameters<typeof loadLocalNavigationQueryIndex>[0]) => loadLocalNavigationDisplayIndex(request, params)
+                : loadLocalNavigationQueryIndex;
               const archivePlanning = request.query.kind === "group-members" || isArchivePlanningQuery(request);
               return load({ backend: request.backend,
                 ...(sidebar ? { federated: true } : {}),
