@@ -8,6 +8,7 @@ import type {
   GetAutomationRunArtifactResponse,
 } from "@pwragent/shared/contracts/automations";
 import type { NavigationQueryRequest, NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { navigationQueryFixture } from "../../../test/navigation-query-fixture";
 import { DataTooltipLayer } from "../../../lib/DataTooltipLayer";
@@ -523,6 +524,30 @@ describe("automation working directory picker against an owner index", () => {
       throw new Error(message);
     };
   };
+  const settle = () => act(async () => {
+    await new Promise(resolve => setTimeout(resolve, 0));
+  });
+  // Each first page issues a cursor generation. An eviction or an owner
+  // restart ends it, and only a later first page issues one the owner honors.
+  const generations = () => {
+    let issued = 0;
+    let ended = 0;
+    return {
+      first: async () => {
+        issued += 1;
+      },
+      end: () => {
+        ended = issued;
+      },
+      honored: () => issued > ended,
+    };
+  };
+  const expired = () => Object.assign(new Error("Navigation cursor expired; rebaseline around the visible anchor."),
+    { code: WireErrorCode.ERR_CURSOR_EXPIRED, retryable: false });
+  // A 1.6.x router keeps only the owner's message.
+  const legacyExpired = "Error invoking remote method 'navigation:query-page': Error: handler_failed: [navigation_cursor_expired] Navigation cursor expired; rebaseline around the visible anchor.";
+  const firstPages = (read: ReturnType<typeof owner>) => read.mock.calls.filter(([request]) =>
+    request.query.kind === "directory-index" && request.query.match === "mention" && !request.cursor);
 
   it("lists the ten most recently updated directories first with no query, then pages the rest", async () => {
     const recent = [...index].sort((left, right) => right.latestUpdatedAt - left.latestUpdatedAt)
@@ -615,7 +640,11 @@ describe("automation working directory picker against an owner index", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("Couldn’t load directories.");
     expect(screen.queryByText("No tracked directories yet.")).toBeNull();
     expect(list).toHaveAttribute("aria-busy", "false");
-    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    const retry = screen.getByRole("button", { name: "Try again" });
+    retry.focus();
+    fireEvent.click(retry);
+    // The button leaves with the failure; focus stays in the picker.
+    expect(document.activeElement).toBe(screen.getByPlaceholderText("Find a directory"));
     await waitFor(() => expect(names(list)).toHaveLength(100));
     expect(names(list)[0]).toBe("Project 101");
     expect(screen.queryByRole("alert")).toBeNull();
@@ -633,10 +662,66 @@ describe("automation working directory picker against an owner index", () => {
     expect(header()).toBe("Recent directories");
     expect(list).toHaveAttribute("aria-busy", "false");
     expect(document.body.textContent).not.toContain("Error invoking remote method");
+    // Scrolling doesn't repeat the failed read; Try again does.
+    fireEvent.scroll(list, { target: { scrollTop: 10_000 } });
+    await settle();
+    expect(read.mock.calls.filter(([request]) => request.cursor === "100")).toHaveLength(1);
+    expect(names(list)).toHaveLength(100);
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     await waitFor(() => expect(names(list)).toHaveLength(102));
     expect(read.mock.calls.filter(([request]) => request.cursor === "100")).toHaveLength(2);
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("starts the list again when the owner ends a later page's cursor", async () => {
+    const owned = generations();
+    const read = owner({
+      "@": owned.first,
+      "@100": async () => {
+        if (!owned.honored()) throw expired();
+      },
+    });
+    const list = await openPicker(read);
+    await waitFor(() => expect(names(list)).toHaveLength(100));
+    owned.end();
+    fireEvent.scroll(list, { target: { scrollTop: 10_000 } });
+    // Nothing failed for the operator: the picker asks for a first page again.
+    await waitFor(() => expect(firstPages(read)).toHaveLength(2));
+    await waitFor(() => expect(list).toHaveAttribute("aria-busy", "false"));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(names(list)).toHaveLength(100);
+    fireEvent.scroll(list, { target: { scrollTop: 10_000 } });
+    await waitFor(() => expect(names(list)).toHaveLength(102));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("retries a failed later page, and starts again when its cursor ended meanwhile", async () => {
+    const owned = generations();
+    let continuations = 0;
+    const read = owner({
+      "@": owned.first,
+      "@100": async () => {
+        continuations += 1;
+        // The owner restarts while the first continuation fails.
+        if (continuations === 1) {
+          owned.end();
+          throw new Error(rawRejection);
+        }
+        if (!owned.honored()) throw new Error(legacyExpired);
+      },
+    });
+    const list = await openPicker(read);
+    await waitFor(() => expect(names(list)).toHaveLength(100));
+    fireEvent.scroll(list, { target: { scrollTop: 10_000 } });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn’t load more directories.");
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(firstPages(read)).toHaveLength(2));
+    await waitFor(() => expect(list).toHaveAttribute("aria-busy", "false"));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(document.body.textContent).not.toContain("navigation_cursor_expired");
+    fireEvent.scroll(list, { target: { scrollTop: 10_000 } });
+    await waitFor(() => expect(names(list)).toHaveLength(102));
+    expect(continuations).toBe(3);
   });
 
   it.each([

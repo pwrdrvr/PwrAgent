@@ -53,6 +53,7 @@ import type { DesktopApi } from "../../lib/desktop-api";
 import { offlinePeerFailure } from "../../lib/federation-error";
 import { readRendererFederationLabel, readRendererFederationTarget } from "../../lib/federation-window";
 import {
+  isNavigationContinuationInvalid,
   isNavigationPeerUnavailable,
   navigationPageErrorKind,
   type NavigationPageState,
@@ -311,8 +312,20 @@ function WorkingDirectoryPicker({ desktopApi, directories, cwd, savedPath, selec
   const current = inventory.state && JSON.stringify(inventory.state.request.query) === JSON.stringify(query)
     ? inventory.state : undefined;
   const page = current?.page;
-  const failed = current?.error !== undefined && !inventory.loading;
+  const settledError = current?.error !== undefined && !inventory.loading;
+  // An expired cursor, or one that no longer matches the loaded page, fails
+  // the same way every time. The owner let the page go; nothing failed for
+  // the operator to retry. Only a new first page issues a cursor again.
+  const restart = settledError && continued && !!page && (current?.rebaselineRequired === true
+    || isNavigationContinuationInvalid(current?.errorCode === undefined ? current?.error : { code: current.errorCode }));
+  const failed = settledError && !restart;
   const laterPage = failed && continued && !!page;
+  const refresh = inventory.refresh;
+  useEffect(() => {
+    if (!restart) return;
+    setContinued(false);
+    void refresh();
+  }, [refresh, restart]);
   useEffect(() => {
     if (page) setPrevious(page.directories ?? []);
   }, [page]);
@@ -335,8 +348,9 @@ function WorkingDirectoryPicker({ desktopApi, directories, cwd, savedPath, selec
       setContinued(false);
     }}
     ownerPage={ownerSearch ? {
-      pending: !failed && (!page || inventory.loading),
-      loadMore: page?.nextCursor && !inventory.loading ? () => {
+      pending: restart || (!failed && (!page || inventory.loading)),
+      // A failed read waits for Try again; scrolling doesn't repeat it.
+      loadMore: page?.nextCursor && !inventory.loading && !settledError ? () => {
         setContinued(true);
         void inventory.loadMore();
       } : undefined,
@@ -349,7 +363,7 @@ function WorkingDirectoryPicker({ desktopApi, directories, cwd, savedPath, selec
             void inventory.loadMore();
           } else {
             setContinued(false);
-            void inventory.refresh();
+            void refresh();
           }
         } : undefined,
       },

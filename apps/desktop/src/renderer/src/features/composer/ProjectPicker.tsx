@@ -126,6 +126,7 @@ export function ProjectPicker(props: ProjectPickerProps): ReactElement {
   const containerRef = useRef<HTMLSpanElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
   const listboxId = useId();
   const errorId = useId();
   const portal = props.portal === true;
@@ -185,7 +186,11 @@ export function ProjectPicker(props: ProjectPickerProps): ReactElement {
     <div className={`project-picker__read-failure${listFailed ? " project-picker__read-failure--list" : ""}`}>
       <p role="alert" className="project-picker__empty">{failure.message}</p>
       {failure.retry ? (
-        <button type="button" className="project-picker__retry" onClick={failure.retry}>
+        <button type="button" className="project-picker__retry" onClick={() => {
+          // The button leaves with the failure; keep focus in the picker.
+          searchRef.current?.focus();
+          failure.retry?.();
+        }}>
           Try again
         </button>
       ) : null}
@@ -244,6 +249,7 @@ export function ProjectPicker(props: ProjectPickerProps): ReactElement {
               <SearchIcon size={13} />
             </span>
             <input
+              ref={searchRef}
               type="text"
               autoFocus
               placeholder="Find a directory"
