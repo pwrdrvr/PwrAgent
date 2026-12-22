@@ -1463,6 +1463,19 @@ export class NavigationWindowQueries {
         return this.hasThreadDependency(dependencies, key) && (seen ? "thread-dependency" : true);
       }
     }
+    // An owner that honors a lens split (`collectionSize`) lists and counts
+    // only its own bucket, a pinned root's subtree with it. A complete page
+    // holds that whole bucket, and child counts change only with membership.
+    // A row notice about any other thread cannot change it.
+    if (request.query.kind === "lens" && request.query.roots !== undefined && request.query.lens !== "attention"
+      && !request.query.filter?.trim() && !(method === "thread/reactions/updated" && request.query.reactions)
+      && request.federationTarget?.scope === "remote" && request.federationTarget.instanceId === sourceOwner
+      && !resource.membershipUncertain && !resource.value.state.stale && page?.coverage.state === "complete"
+      && page.complete && (page.rangeStart ?? 0) === 0 && page.collectionSize !== undefined
+      && typeof params?.threadId === "string" && params.threadId && !navigationInvalidationMayChangeMembership(method)) {
+      return page.entries.some(({ row }) => row.ref.backend === event.backend && row.ref.threadId === params.threadId
+        && (row.ref.ownerInstanceId ?? undefined) === sourceOwner) && (seen ? "thread-dependency" : true);
+    }
     if (directoryScopedKey && directoryScope && !resource.membershipUncertain
       && (!request.backend || request.backend === "all")
       && !navigationInvalidationMayChangeMembership(method)
