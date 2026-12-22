@@ -107,6 +107,8 @@ const FEDERATION_CAPABILITY_LABELS: Record<FederationCapability, string> = {
   factory_federation_v2: "",
   // Host build diagnostics on PWF3 directory entries are negotiation, not a remote action.
   host_build_identity_v1: "",
+  // Rides on turn_control, which the operator grants, as merging does.
+  messaging_binding_revoke_v1: "unbind messaging conversations",
 };
 
 /**

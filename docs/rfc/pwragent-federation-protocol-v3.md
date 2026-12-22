@@ -1010,6 +1010,7 @@ The [backend registry](../../packages/federation/src/federation-backend-methods.
 | 5 | D handoff, new worktree, recreate, move and removal | `handoffThreadWorkspace`, `handoffThreadWorkspaceToNewWorktree`, `recreateThreadWorktree`, `moveThreadToMainCheckout`, `removeLockedThreadWorktrees` |
 | 10 | Q / D background terminal inventory and termination | `listBackgroundTerminals`, `terminateBackgroundTerminal` |
 | 7 | Q PDF support and platform status | `supportsMessagingPdfTools`, `readMessagingPlatformStatuses` |
+| 7 | D revoke one binding of an owned thread (2048). Added after `9e206c5bd`; no native opcode is allocated yet, so it rides the legacy envelope. | `revokeThreadMessagingBindingV1` |
 | 1 admin | Q applications, capture and load | `applicationWorkspaceExists`, `readApplications`, `readPwrSnapConnectionStatus`, `getLoadStatus` |
 | 1 admin | D MCP reload, app launch, trust, identity and intake | `reloadCodexMcpConfig`, `openApplication`, `trustCodexProject`, `setCelestialIcon`, `setFederationShortName`, `starMapIntake` |
 | 8 | Q items, PR states, projects and policies | `readFactoryPeerLocalItems`, `readFactoryPeerPrStates`, `listFactoryPeerProjects`, `readFactoryPeerPolicies` |

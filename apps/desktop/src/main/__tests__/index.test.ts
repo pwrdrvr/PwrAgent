@@ -704,6 +704,7 @@ vi.mock("../messaging/messaging-runtime", () => { const mocked = {
 vi.mock("../federation/federation-runtime", () => { const mocked = {
   federationEventClassForMethod: vi.fn(() => "transcript"),
   setFederationMessagingPlatformStatusReader: vi.fn(),
+  setFederationMessagingBindingRevoker: vi.fn(),
   getDesktopFederationRuntime: vi.fn(() => ({
     onRemoteBackendEvent: vi.fn(() => () => {}),
     setAgentEventPublisher: vi.fn(),
@@ -1036,6 +1037,7 @@ describe("bootstrapApp", async () => {
       ...recordCall("setNavigationDetailPendingWakesProjector", projectorSpy),
       ...recordCall("subscribeManagedRuntimeProgress", progressSpy),
       ...recordCall("setFederationMessagingPlatformStatusReader", federation.setFederationMessagingPlatformStatusReader),
+      ...recordCall("setFederationMessagingBindingRevoker", federation.setFederationMessagingBindingRevoker),
       ...recordCall("setInboundPreviewSink", previewSpy),
       ...recordCall("state.initialize", initializeAppStateMock),
       ...recordCall("maintenance.start", runStartupStorageMaintenanceMock),
@@ -1058,7 +1060,8 @@ describe("bootstrapApp", async () => {
       .replace(/getDesktopFederationRuntime\(\)/g, "federation"));
     const isHandler = (name: string) => /^(registry|federation)\.set/.test(name)
       || ["setBundledGitLfsAdvisory", "setNavigationDetailPendingWakesProjector",
-        "setFederationMessagingPlatformStatusReader", "setInboundPreviewSink"].includes(name);
+        "setFederationMessagingPlatformStatusReader", "setFederationMessagingBindingRevoker",
+        "setInboundPreviewSink"].includes(name);
     const legacyHandlers = legacy.filter(isHandler);
     // Include the owner handlers added after the boot recording.
     const coreHandlers = legacyHandlers.flatMap((name) => {
@@ -1070,6 +1073,7 @@ describe("bootstrapApp", async () => {
       if (name === "registry.setFederatedThreadMutationHandler") return [name, "registry.setFederatedThreadReactionsHandler"];
       if (name === "setNavigationDetailPendingWakesProjector") return [name, "federation.setFactoryPeerHandler"];
       if (name === "registry.setMessagingAgentToolService") return [name, "registry.setMessagingWorkingUpdatesSettings"];
+      if (name === "setFederationMessagingPlatformStatusReader") return [name, "setFederationMessagingBindingRevoker"];
       return [name];
     });
     const handlers = [

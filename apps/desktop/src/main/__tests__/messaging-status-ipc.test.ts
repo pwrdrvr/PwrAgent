@@ -13,6 +13,7 @@ const runtimeMock = vi.hoisted(() => ({
   onPairingChanged: vi.fn(() => vi.fn()),
   getPairingAccountStatus: vi.fn<() => "current" | "different" | "unavailable">(() => "current"),
   onPlatformStatus: vi.fn(() => vi.fn()),
+  requestBindingRevoke: vi.fn(async (_request: unknown) => ({ revoked: true, notifiedPlatform: true })),
   stop: vi.fn(async () => undefined),
 }));
 const settingsServiceMock = vi.hoisted(() => ({
@@ -72,12 +73,22 @@ const messagingRoutesServiceMock = vi.hoisted(() => ({
 }));
 const federationMock = vi.hoisted(() => {
   const readMessagingPlatformStatuses = vi.fn(async () => [] as unknown[]);
+  const revokeThreadMessagingBindingV1 = vi.fn(async (_request: unknown) => ({
+    outcome: "revoked" as "revoked" | "not_found",
+    notifiedPlatform: true,
+  }));
   return {
+    connectedPeerTargets: vi.fn((): Array<{ target: { scope: "remote"; instanceId: string }; capabilities: string[] }> => []),
     readMessagingPlatformStatuses,
-    remoteBackend: vi.fn(() => ({ readMessagingPlatformStatuses })),
+    revokeThreadMessagingBindingV1,
+    remoteBackend: vi.fn((_target: unknown) => ({ readMessagingPlatformStatuses, revokeThreadMessagingBindingV1 })),
+    setBindingRevoker: vi.fn(),
     setStatusReader: vi.fn(),
   };
 });
+const windowChannelsMock = vi.hoisted(() => ({
+  federationTargetForChannelSubscriber: vi.fn((_sender: unknown): { scope: "remote"; instanceId: string } | undefined => undefined),
+}));
 
 vi.mock("electron", () => ({
   BrowserWindow: {
@@ -101,8 +112,10 @@ vi.mock("../messaging/messaging-runtime", () => ({
 
 vi.mock("../federation/federation-runtime", () => ({
   getDesktopFederationRuntime: vi.fn(() => ({
+    connectedPeerTargets: federationMock.connectedPeerTargets,
     remoteBackend: federationMock.remoteBackend,
   })),
+  setFederationMessagingBindingRevoker: federationMock.setBindingRevoker,
   setFederationMessagingPlatformStatusReader: federationMock.setStatusReader,
 }));
 
@@ -136,6 +149,7 @@ vi.mock("../log", () => ({
 }));
 
 vi.mock("../shell/window-channels", () => ({
+  federationTargetForChannelSubscriber: windowChannelsMock.federationTargetForChannelSubscriber,
   subscribersForChannel: vi.fn(() => []),
 }));
 
@@ -214,6 +228,15 @@ describe("messaging status ipc", () => {
     federationMock.readMessagingPlatformStatuses.mockResolvedValue([]);
     federationMock.remoteBackend.mockClear();
     federationMock.setStatusReader.mockClear();
+    federationMock.setBindingRevoker.mockClear();
+    federationMock.connectedPeerTargets.mockReset();
+    federationMock.connectedPeerTargets.mockReturnValue([]);
+    federationMock.revokeThreadMessagingBindingV1.mockReset();
+    federationMock.revokeThreadMessagingBindingV1.mockResolvedValue({ outcome: "revoked", notifiedPlatform: true });
+    runtimeMock.requestBindingRevoke.mockReset();
+    runtimeMock.requestBindingRevoke.mockResolvedValue({ revoked: true, notifiedPlatform: true });
+    windowChannelsMock.federationTargetForChannelSubscriber.mockReset();
+    windowChannelsMock.federationTargetForChannelSubscriber.mockReturnValue(undefined);
   });
 
   it("serves the last remote platform status during an expected disconnect", async () => {
@@ -1142,6 +1165,83 @@ describe("messaging status ipc", () => {
     await expect(
       handlers.get(MESSAGING_SHUTDOWN_RUNTIME_CHANNEL)?.(),
     ).resolves.toBeUndefined();
+  });
+
+  describe("Unbind", () => {
+    const owner = { scope: "remote" as const, instanceId: "peer_owner" };
+    const chip = { bindingId: "binding-1", connectionId: `mc_${"a".repeat(32)}`, backend: "codex" as const, threadId: "thread-1" };
+    const takesUnbind = ["turn_control", "messaging_binding_revoke_v1"];
+    const unbind = async (request: unknown, sender: unknown = {}) => {
+      const { MESSAGING_UNBIND_THREAD_CHANNEL } = await import("../../shared/ipc");
+      registerMessagingStatusIpcHandlers();
+      return await handlers.get(MESSAGING_UNBIND_THREAD_CHANNEL)!({ sender }, request);
+    };
+
+    it("revokes this instance's binding through its runtime, scoped to the chip's thread", async () => {
+      await expect(unbind(chip)).resolves.toEqual({ revoked: true, bindingId: "binding-1" });
+      expect(runtimeMock.requestBindingRevoke).toHaveBeenCalledExactlyOnceWith({
+        bindingId: "binding-1",
+        connectionId: chip.connectionId,
+        thread: { backend: "codex", threadId: "thread-1" },
+        origin: "ui",
+      });
+      expect(federationMock.revokeThreadMessagingBindingV1).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["a peer's row in this instance's window", { ...chip, federationTarget: owner }, undefined],
+      ["any row in the peer's own window", chip, owner],
+    ])("sends %s to its owner with only the forwarded fields", async (_name, request, windowTarget) => {
+      windowChannelsMock.federationTargetForChannelSubscriber.mockReturnValue(windowTarget);
+      federationMock.connectedPeerTargets.mockReturnValue([{ target: owner, capabilities: takesUnbind }]);
+
+      await expect(unbind(request)).resolves.toEqual({ revoked: true, bindingId: "binding-1" });
+      expect(federationMock.remoteBackend).toHaveBeenCalledExactlyOnceWith(owner);
+      // Only the binding and its thread cross; the target stays here.
+      expect(federationMock.revokeThreadMessagingBindingV1).toHaveBeenCalledExactlyOnceWith(chip);
+      expect(runtimeMock.requestBindingRevoke).not.toHaveBeenCalled();
+    });
+
+    it("reports a binding the owner no longer has as not revoked", async () => {
+      federationMock.connectedPeerTargets.mockReturnValue([{ target: owner, capabilities: takesUnbind }]);
+      federationMock.revokeThreadMessagingBindingV1.mockResolvedValueOnce({ outcome: "not_found", notifiedPlatform: false });
+
+      await expect(unbind({ ...chip, federationTarget: owner })).resolves.toEqual({ revoked: false, bindingId: "binding-1" });
+    });
+
+    it.each([
+      ["is offline", [], "The owning instance is offline."],
+      ["predates the request", [{ target: owner, capabilities: ["turn_control"] }], "Update PwrAgent on the owning instance"],
+      ["withholds turn control", [{ target: owner, capabilities: ["messaging_binding_revoke_v1"] }], "does not let this one unbind"],
+    ])("refuses before sending when the owner %s", async (_name, peers, message) => {
+      federationMock.connectedPeerTargets.mockReturnValue(peers);
+
+      await expect(unbind({ ...chip, federationTarget: owner })).rejects.toThrow(message);
+      expect(federationMock.revokeThreadMessagingBindingV1).not.toHaveBeenCalled();
+      expect(runtimeMock.requestBindingRevoke).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["drops its route", async () => {
+        const { FederationPeerUnavailableError } = await import("../federation/federation-peer-unavailable-error");
+        return new FederationPeerUnavailableError("peer_owner");
+      }],
+      ["is refused by the gateway", async () => Object.assign(new Error("Target federation peer is not connected."), {
+        code: "target_unavailable",
+      })],
+    ])("says the owner is offline when it %s mid-request", async (_name, failure) => {
+      federationMock.connectedPeerTargets.mockReturnValue([{ target: owner, capabilities: takesUnbind }]);
+      federationMock.revokeThreadMessagingBindingV1.mockRejectedValueOnce(await failure());
+
+      await expect(unbind({ ...chip, federationTarget: owner })).rejects.toThrow("The owning instance is offline.");
+    });
+
+    it("never sends a peer's Unbind without its thread", async () => {
+      federationMock.connectedPeerTargets.mockReturnValue([{ target: owner, capabilities: takesUnbind }]);
+
+      await expect(unbind({ bindingId: "binding-1", federationTarget: owner })).rejects.toThrow("backend, threadId and bindingId");
+      expect(federationMock.revokeThreadMessagingBindingV1).not.toHaveBeenCalled();
+    });
   });
 });
 

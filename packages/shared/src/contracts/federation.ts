@@ -279,6 +279,13 @@ export const FEDERATION_CAPABILITIES = [
    * `host.build` on PWF3 until the recipient advertises this capability.
    */
   "host_build_identity_v1",
+  /**
+   * The owner answers `backend.revokeThreadMessagingBindingV1`, unbinding one
+   * messaging conversation from a thread it owns as its own window's Unbind
+   * does. A viewer offers no Unbind on an older owner's threads. See
+   * `MESSAGING_BINDING_REVOKE_FEDERATION_CAPABILITY`.
+   */
+  "messaging_binding_revoke_v1",
 ] as const;
 
 export const FEDERATION_SHUTDOWN_METHOD = "federation/shutdown";

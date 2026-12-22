@@ -212,7 +212,10 @@ it("enforces numeric, text, size, recursion and projection boundaries", () => {
 type Disposition = ["domain.read", keyof typeof queries]
   | ["command.dispatch" | "command.receipt", keyof typeof commands]
   | ["collection.read", keyof typeof collections]
-  | ["thread.describe" | "thread.history" | "resource.prepare" | "search.content" | "retired"];
+  | ["thread.describe" | "thread.history" | "resource.prepare" | "search.content" | "retired"]
+  // RFC §8.9 names its profile and family, but the frozen ABI has no opcode
+  // for it yet. Allocating one is a published protocol change.
+  | ["unallocated", 7, "D"];
 const inventory: Record<string, Disposition> = {
   getNavigationQueryPage: ["collection.read", 1],
   getProjectPage: ["collection.read", 1],
@@ -379,6 +382,7 @@ const inventory: Record<string, Disposition> = {
   terminateBackgroundTerminal: ["command.dispatch", "pty.close"],
   supportsMessagingPdfTools: ["domain.read", "messaging.pdf"],
   readMessagingPlatformStatuses: ["domain.read", "messaging.platforms"],
+  revokeThreadMessagingBindingV1: ["unallocated", 7, "D"],
   applicationWorkspaceExists: ["domain.read", "admin.workspace"],
   readApplications: ["domain.read", "admin.applications"],
   readPwrSnapConnectionStatus: ["domain.read", "admin.capture"],
@@ -407,8 +411,10 @@ it("accounts for each backend name once, including four retired handlers", () =>
   expect(new Set(names).size).toBe(names.length);
   expect(Object.keys(inventory).sort()).toEqual(names.sort());
   expect(Object.values(inventory).filter(([m]) => m === "retired")).toHaveLength(4);
+  expect(Object.keys(inventory).filter(name => inventory[name][0] === "unallocated"))
+    .toEqual(["revokeThreadMessagingBindingV1"]);
   for (const [name, [method, tag]] of Object.entries(inventory)) {
-    if (method !== "retired") {
+    if (method !== "retired" && method !== "unallocated") {
       expect(tag === undefined ? getPwf3Operation(method) : getPwf3Operation(method, tag), name).toBeDefined();
     }
     expect(getPwf3Operation("backend." + name)).toBeUndefined();

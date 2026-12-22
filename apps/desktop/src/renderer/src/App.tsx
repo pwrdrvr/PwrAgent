@@ -48,7 +48,6 @@ import {
 import {
   buildThreadIdentityKey,
   parseThreadIdentityKey,
-  type MessagingThreadBindingSummary,
   type NavigationThreadSummary,
   type PrSummary,
   SUBTHREAD_LAUNCHPAD_KEY_PREFIX,
@@ -210,6 +209,7 @@ import { useSidebarOwnerBackends } from "./lib/useSidebarOwnerBackends";
 import { useDesktopApi, type DesktopApi } from "./lib/desktop-api";
 import { remoteApplicationInstanceIdFor, useDesktopApplications } from "./lib/useDesktopApplications";
 import { useEventCallback } from "./lib/useEventCallback";
+import { useMessagingBindingUnbind } from "./lib/useMessagingBindingUnbind";
 import {
   isAllMachinesViewerWindow,
   readRendererFederationLabel,
@@ -2335,19 +2335,12 @@ function DesktopAppShell(props: {
   });
   const { isAllMachinesWindow, allMachinesNav, windowThreads } = allMachinesShell;
   const sidebarThreadActions = useSidebarThreadActions(desktopApi, showAppNotice, navigation.refresh);
-  const unbindMessagingBinding = useEventCallback(
-    async (
-      _thread: NavigationThreadSummary,
-      binding: MessagingThreadBindingSummary,
-    ) => {
-      if (!desktopApi?.unbindMessagingThread) return;
-      await desktopApi.unbindMessagingThread({
-        bindingId: binding.bindingId,
-        ...(binding.connectionId === undefined ? {} : { connectionId: binding.connectionId }),
-      });
-      await navigation.refresh?.("action/messaging-unbind");
-    },
-  );
+  const unbindMessagingBinding = useMessagingBindingUnbind({
+    desktopApi,
+    health: liveFederationHealth,
+    showAppNotice,
+    refreshNavigation: navigation.refresh,
+  });
   usePendingThreadSpendAlerts({
     acknowledge: acknowledgeThreadSpendAlert,
     desktopApi,

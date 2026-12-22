@@ -126,6 +126,7 @@
     "backend.resolveThreadAdmissionState",
     "backend.restoreThread",
     "backend.retainThreadBranchDrift",
+    "backend.revokeThreadMessagingBindingV1",
     "backend.rewindThread",
     "backend.runCodexEnvironmentAction",
     "backend.searchFederatedThreads",

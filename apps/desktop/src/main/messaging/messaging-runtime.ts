@@ -14,6 +14,7 @@ import type {
 } from "./core/messaging-controller";
 import { isMessagingInteractivePendingRequest } from "./core/messaging-pending-request";
 import { bindingMatchesFederationTarget } from "./core/messaging-backend-event-helpers";
+import { isBindingShownOnThread } from "./core/messaging-binding-thread-match";
 import type { FederationTarget } from "@pwragent/shared/contracts/federation";
 import { getRbacPolicyService } from "./rbac-policy-service";
 import { getDesktopAutomationService } from "../automations/desktop-automation-service";
@@ -426,6 +427,8 @@ export type MessagingPairingChangedEvent = {
  */
 export type BindingRevokeOrigin =
   | "ui"
+  /** A peer's window asked this owner over Federation. */
+  | "peer-ui"
   | "platform-command"
   | "thread-archive"
   | "thread-settle"
@@ -435,6 +438,16 @@ export type BindingRevokeRequest = {
   bindingId: string;
   connectionId?: string;
   origin: BindingRevokeOrigin;
+  /**
+   * The thread whose chip named the binding. When present, a binding that
+   * row does not show (`isBindingShownOnThread`) is left alone and reads as
+   * already gone, so a stale or forged id cannot reach another thread's
+   * conversation.
+   */
+  thread?: {
+    backend: MessagingBindingRecord["backend"];
+    threadId: MessagingBindingRecord["threadId"];
+  };
 };
 
 export type BindingRevokeAllForThreadRequest = {
@@ -1674,7 +1687,8 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
     const runtime = request.connectionId === undefined ? this : this.namedConnections.get(request.connectionId);
     const revoke = async (store: MessagingStoreLike, owner?: DesktopMessagingRuntime) => {
       const binding = await store.getBinding(request.bindingId);
-      if (!binding || binding.revokedAt || binding.channel.connectionId !== request.connectionId) {
+      if (!binding || binding.revokedAt || binding.channel.connectionId !== request.connectionId
+        || (request.thread && !isBindingShownOnThread(binding, request.thread))) {
         return { revoked: false, notifiedPlatform: false };
       }
       return await (owner ?? this).revokeBinding(binding, request.origin, store, owner !== undefined);

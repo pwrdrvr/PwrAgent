@@ -189,6 +189,9 @@ export const FEDERATION_BACKEND_METHODS = {
   readApplications: "backend.readApplications",
   openApplication: "backend.openApplication",
   readMessagingPlatformStatuses: "backend.readMessagingPlatformStatuses",
+  // Owners advertising `messaging_binding_revoke_v1`. A new method, so an
+  // owner that predates it answers method_not_found.
+  revokeThreadMessagingBindingV1: "backend.revokeThreadMessagingBindingV1",
   readPwrSnapConnectionStatus: "backend.readPwrSnapConnectionStatus",
   getLoadStatus: "backend.getLoadStatus",
   trustCodexProject: "backend.trustCodexProject",
@@ -414,6 +417,10 @@ export const FEDERATION_BACKEND_METHOD_CAPABILITIES: Record<
   // Read-only peer messaging health for the remote window's MSG chip.
   // messaging_route stays reserved for messaging-originated remote control.
   [FEDERATION_BACKEND_METHODS.readMessagingPlatformStatuses]: "remote_window",
+  // Unbinding ends a conversation's control of the owner's thread and posts
+  // to the owner's chat. Archiving revokes the same bindings under
+  // turn_control, so Unbind takes that grant, not the remote window's.
+  [FEDERATION_BACKEND_METHODS.revokeThreadMessagingBindingV1]: "turn_control",
   [FEDERATION_BACKEND_METHODS.readPwrSnapConnectionStatus]: "pwrsnap_connection",
   // On-demand load readings (CPU load averages, available RAM, free
   // disk) are read-only health facts at the same sensitivity tier as
@@ -621,6 +628,7 @@ export const FEDERATION_BACKEND_CONTAINED_DECISIONS = {
   [FEDERATION_BACKEND_METHODS.readApplications]: "deny",
   [FEDERATION_BACKEND_METHODS.openApplication]: "deny",
   [FEDERATION_BACKEND_METHODS.readMessagingPlatformStatuses]: "deny",
+  [FEDERATION_BACKEND_METHODS.revokeThreadMessagingBindingV1]: "deny",
   [FEDERATION_BACKEND_METHODS.readPwrSnapConnectionStatus]: "deny",
   [FEDERATION_BACKEND_METHODS.getLoadStatus]: "deny",
   [FEDERATION_BACKEND_METHODS.trustCodexProject]: "deny",

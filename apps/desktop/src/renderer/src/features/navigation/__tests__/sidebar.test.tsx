@@ -2758,6 +2758,57 @@ describe("Sidebar", () => {
     expect(onRemoveRemoteThreadPin).toHaveBeenCalledWith(remotePinnedThread);
   });
 
+  it.each([
+    ["a local thread", undefined, true],
+    ["a connected peer that takes Unbind", { peerStatus: "connected", capabilities: ["messaging_binding_revoke_v1", "turn_control"] }, true],
+    ["an offline peer", { peerStatus: "disconnected", capabilities: ["messaging_binding_revoke_v1", "turn_control"] }, false],
+    ["a peer that predates Unbind", { peerStatus: "connected", capabilities: ["turn_control"] }, false],
+  ] as const)("offers Unbind from the platform for %s and hands the click to the host", async (_case, peer, offered) => {
+    const onUnbindMessagingBinding = vi.fn(async () => undefined);
+    const binding = { bindingId: "binding-1", platform: "telegram", conversationTitle: "Ops" } as never;
+    const bound: NavigationThreadSummary = {
+      ...sharedThread,
+      id: "thread-bound",
+      title: "Bound thread",
+      messagingBindings: [binding],
+      ...(peer ? {
+        federation: {
+          ref: { backend: "codex", target: { scope: "remote", instanceId: "peer-laptop" }, threadId: "thread-bound" },
+          instanceLabel: "Laptop",
+          peerStatus: peer.peerStatus,
+          capabilities: [...peer.capabilities],
+        },
+      } : {}),
+    };
+    render(
+      <Sidebar
+        backends={backends}
+        browseMode="inbox"
+        directories={directories}
+        inboxThreads={[bound]}
+        loading={false}
+        selectedItemKey="codex:thread-bound"
+        threads={[bound]}
+        onBrowseModeChange={() => undefined}
+        onCreateThread={async () => undefined}
+        onOpenLaunchpad={async () => undefined}
+        onSelectThread={() => undefined}
+        onUnbindMessagingBinding={onUnbindMessagingBinding}
+      />,
+    );
+
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Bound thread" }));
+    const item = screen.queryByRole("menuitem", { name: /^Unbind from Telegram/ });
+    if (!offered) {
+      expect(item).toBeNull();
+      return;
+    }
+    await act(async () => {
+      fireEvent.click(item!);
+    });
+    expect(onUnbindMessagingBinding).toHaveBeenCalledExactlyOnceWith(bound, binding);
+  });
+
   it("does not offer removal for a child derived from a mounted parent", () => {
     const derivedChild: NavigationThreadSummary = {
       ...sharedThread,

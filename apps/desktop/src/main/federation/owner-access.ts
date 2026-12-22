@@ -7,7 +7,11 @@ import type { FederationRemoteBackendClient, FederationBackendOperations } from 
 import { FederationCoordinator, type FederationProtocolEngine } from "./federation-coordinator";
 import type { FederationRemoteTarget, FederationTarget } from "@pwragent/shared/contracts/federation";
 
-export { federationEventClassForMethod, setFederationMessagingPlatformStatusReader } from "./federation-runtime";
+export {
+  federationEventClassForMethod,
+  setFederationMessagingBindingRevoker,
+  setFederationMessagingPlatformStatusReader,
+} from "./federation-runtime";
 
 // Structural ports preserve optional startup and runtime replacement. No proxy,
 // method copying or per-request allocation. Protocol controls stay in the adapter.
@@ -79,6 +83,10 @@ export type MessagingOwner = Port<
   | "receiverPermissions" | "requestMessagingAttachments" | "requestMessagingDestination"
 > & import("../messaging/desktop-backend-bridge").DesktopMessagingFederationBridge;
 export const getMessagingOwner = (): MessagingOwner => getDesktopFederationRuntime();
+
+/** A viewer's Unbind of a peer thread's messaging conversation. */
+export type MessagingUnbindOwner = Port<"connectedPeerTargets"> & Remote<"revokeThreadMessagingBindingV1">;
+export const getMessagingUnbindOwner = (): MessagingUnbindOwner => getDesktopFederationRuntime();
 
 export type QueueOwner = Port<
   "localFederationInstanceId" | "publishOperatorQuestionsChanged"
