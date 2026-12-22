@@ -51,7 +51,7 @@ export function claudeSelfStartedTurn(
  */
 export function claudeSelfStartedTurnHooks(
   hold: (input: UserPromptSubmitHookInput) => Promise<boolean>,
-  readAgentMemory?: () => Promise<string | undefined>,
+  readAgentMemory?: (prompt: string) => Promise<string | undefined>,
 ): Partial<Record<HookEvent, HookCallbackMatcher[]>> {
   return {
     UserPromptSubmit: [{
@@ -70,7 +70,7 @@ export function claudeSelfStartedTurnHooks(
             hookSpecificOutput: { hookEventName: "UserPromptSubmit" as const, suppressOriginalPrompt: true },
           };
         }
-        const context = readAgentMemory ? await readAgentMemory() : undefined;
+        const context = readAgentMemory ? await readAgentMemory(input.prompt) : undefined;
         return context ? { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: context } } : {};
       }],
     }],

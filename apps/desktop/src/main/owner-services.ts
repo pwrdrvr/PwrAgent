@@ -653,6 +653,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   const { embeddings, mcp: mcpEmbeddings } = createOwnerEmbeddingRuntime(
     settings, isRunning, undefined, managedEmbeddings?.connection,
   );
+  registry.setMemoryEmbeddings(embeddings);
   registry.setEmbeddingAgentTool(() => embeddingAgentTool(
     mcpEmbeddings,
     async (caller) => Boolean(caller.turnId) && await registry.resolveAgentCallerExecutionMode(caller) === "full-access",

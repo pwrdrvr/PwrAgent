@@ -310,3 +310,92 @@ Permanent deletion removes the owning thread's files. Clearing the Agent
 designation suspends memory access until the thread is designated again.
 A federated settings viewer reads and saves through explicit requests to the
 owner. The files are excluded from synchronization and handoff bundles.
+
+### Shared role and project memory
+
+The owner request can select `role` or `project`. Omitting the scope
+keeps the thread-only behavior. Federated viewers use separate read and
+write methods for shared memory. An older owner without these methods
+rejects the request. The viewer never retries against private thread files.
+
+A role is the assigned definition, independent
+of the thread's display name. PwrAgent records the binding before starting
+the assigned turn and checks it against the current definition on access.
+A new isolated run shares the role's notes. A singleton keeps them on reuse.
+Permanent thread deletion removes its assignment and leaves shared files
+intact. Deleting and recreating a definition gives it a new identity.
+Project memory and assigned role dispatch follow the committed workspace
+handoff even while the provider reports the old checkout. Otherwise they
+use the owner's project key, falling back to the primary checkout path.
+Discovering a worktree's parent repository keeps that checkout's identity.
+
+The active profile holds one Markdown snapshot under
+`state/roles/<qualified-slug>/memory/index.md` or
+`state/projects/<project-key-hash>/memory/index.md`. Role slugs include
+a digest of the definition ID to separate same-named project overrides on
+case-insensitive disks. The first section holds the index. Length-delimited
+note and archive sections follow it so a rename can apply a plan atomically.
+Edit through **Thread info → Agent → Memory** to preserve the section lengths.
+Use `- note-id: description` or `* note-id: description` for index references.
+The bullet and the space after the colon distinguish references from URLs
+and plain labels during consolidation and startup recall.
+At dispatch, each backend includes task-specific excerpts from the current
+role and project alongside the private index. The complete encoded block
+fits in 8 KiB, reserving half the payload for thread memory and a quarter
+each for role and project memory. Threads without shared content retain the
+original private envelope.
+
+Use `agent_memory` with `{"scope":"project","action":"recall","query":"release staging"}`
+to search one authorized scope. The owner ranks index lines and notes with
+BM25, exact identifiers, recency, consultation frequency and pinned status.
+Read the full note with `read_note`. Dispatch and default search run offline.
+
+Selecting **Local** under Settings → AI Providers → Embeddings enables
+semantic ranking for task dispatch and explicit shared memory searches.
+Memory uses the owner service independently of the embedding tool grant.
+Off and hosted configurations stay lexical. The owner never sends memory
+to a hosted embedding provider. The private thread index is unchanged.
+
+Each search compares a query vector with the eligible notes in one scope.
+The owner encodes up to 16 documents per batch, using at most 2 KiB per
+note including the document prefix. A search has one 1.5 second embedding
+deadline. An unavailable encoder or a changed embedding space leaves the
+lexical results intact. Completed batches are reusable on the next search.
+The derived file `memory/vectors.json` contains document vectors keyed by
+scope, exact embedding space and a digest of the encoded input. It contains
+no query or note text. Treat this file as private. The owner ignores
+unmatched entries and rebuilds missing vectors on demand. Removing it
+does not affect Markdown, revisions, consolidation or undo.
+
+The optional usage section stores counts and last timestamps for note reads
+and selected excerpts. It contains no query text. Listing and previewing
+never count as use. Only a runtime that already owns the profile records
+hits. A passive read leaves the lease untouched. The owner batches hits
+for up to 30 seconds, folds them into the next edit and flushes pending
+batches before releasing ownership. A crash or failed eviction at the
+64-scope limit can lose recent hits. Replacing a note resets its counters.
+
+An assigned tool allowlist must include `agent_memory`. Agent writes to
+shared memory require Full Access. The operator can protect a note by putting
+`<!-- pinned -->` or `<!-- locked -->` on its first line. The same markers
+protect individual index lines. Writes containing recognized credentials
+are rejected. The owner redacts credentials from reads and previews. If a
+file edited outside the app contains a credential, remove it before applying
+a plan. The owner refuses to preserve a secret in an undo snapshot.
+
+The built-in `memory-consolidate` script defaults to
+`{"scope":"project","dryRun":true}`. A preview returns a revision, proposed
+changes and similar entries for review. Applying a plan always requires
+its revision and `"dryRun":false`. Only identical content after line-ending
+normalization merges automatically. Case, spacing and punctuation variants
+remain available for review. Unprotected notes with fewer than three
+consultations expire 90 days after the latest edit, read or retrieval.
+Their first lines become summaries in a rolling 16 KiB archive.
+
+Before replacing the current file, the owner writes the full previous state
+to one of three private slots under `memory/snapshots/`. Use **Undo last
+consolidation** or send `rollback` with the returned `undoRevision` as
+`revision` to restore the index, notes, archive and usage. Later edits
+invalidate undo. An expired or altered backup cannot be restored.
+The script calls no model and creates no thread. It skips the script history
+journal so the plan stays out of SQLite.

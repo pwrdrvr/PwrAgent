@@ -23,6 +23,7 @@ import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import {
   finalTextFromTerminalNotification, readTurnStatus, turnIdFromTerminalNotification,
 } from "../app-server/backend-registry-notifications";
+import { AssignedMemory } from "./assigned-memory";
 import { resolvePwragentRoot } from "../profile";
 import { assignedAgentStorage } from "../storage/desktop-assigned-agent-storage";
 import { redactSecretStringValue } from "../util/redact-mcp-tool-args";
@@ -152,6 +153,7 @@ export class DesktopAssignedAgents {
     private readonly host: DesktopBackendRegistry,
     readonly store = assignedAgentStorage(),
     private readonly pwragentRoot?: string,
+    private readonly memory = new AssignedMemory(),
   ) {
     this.lifecycle = new AssignedAgentService(store);
     if (host.turnRouting) host.turnRouting.workerDefaults = (slug, projectKey) => {
@@ -221,15 +223,28 @@ export class DesktopAssignedAgents {
     return saved ? this.toDispatchResult(saved) : undefined;
   }
 
-  private project(ref: TaskThread) {
-    const summary = this.host.getCachedThreadSummary(ref);
-    const key = summary?.projectKey ?? summary?.linkedDirectories[0]?.path;
+  private async project(ref: TaskThread) {
+    // A committed move outranks both cold and enriched provider summaries.
+    // Without a move, keep the project key across worktree discovery.
+    const handoff = await this.host.committedHandoffDirectory(ref.backend, ref.threadId);
+    const summary = handoff ? undefined : this.host.getCachedNavigationThread(ref) ?? await this.host.readMemoryThreadSummary(ref);
+    const primary = handoff ?? summary?.linkedDirectories[0];
+    const key = summary?.projectKey ?? primary?.worktreePath ?? primary?.path;
     return key && !key.startsWith("directory:") ? "directory:" + key : key;
   }
 
+  async memoryScopes(ref: TaskThread) {
+    const project = await this.project(ref);
+    return this.memory.scopes(ref, project, (slug, key) => this.store.get(slug, key, true));
+  }
+
+  purgeMemoryAssignment(ref: TaskThread, assertOwner: () => void) {
+    return this.memory.purge(ref, assertOwner);
+  }
+
   /** Project election for a manual run. Never create or claim a singleton here. */
-  previewWorker(actor: TaskThread, slug: string, allowed?: ReadonlySet<string>) {
-    const projectKey = this.project(actor);
+  async previewWorker(actor: TaskThread, slug: string, allowed?: ReadonlySet<string>) {
+    const projectKey = await this.project(actor);
     const agent = this.store.get(slug, projectKey);
     if (!agent || agent.paused || (allowed && (!agent.toolAllowlist || agent.toolAllowlist.some(name => !allowed.has(name))))
       || (agent.activeSingletonThreadRef?.threadId === actor.threadId && agent.defaultBackend === actor.backend)) return;
@@ -276,7 +291,7 @@ export class DesktopAssignedAgents {
   readonly handle: AssignedAgentHandler = async (operation, args, caller) => {
     const { backend, threadId, turnId } = caller;
     const actor = { backend, threadId, turnId };
-    const project = this.project(actor);
+    const project = await this.project(actor);
     if ((args.projectKey !== undefined && args.projectKey !== project) || (args.scope === "project" && !project)
       || (args.scope === "profile" && args.projectKey !== undefined)) throw new Error("Invalid role project");
     const projectKey = args.scope === "profile" ? undefined : project;
@@ -284,7 +299,9 @@ export class DesktopAssignedAgents {
     if (operation === "assigned_agent_dispatch") {
       const selection = args.selection === undefined ? undefined : parseFactorySelection(args.selection);
       if (selection && (selection.worker || args.scope)) throw Error("Conflicting assigned worker or scope");
-      return this.dispatch(actor, slug, args.task as string, args.vars as PromptValues ?? {}, "assigned_agent",
+      const script = caller.scriptRouting?.taskOnly ? undefined : caller.scriptRouting;
+      return this.dispatchInProject(script?.projectKey ?? project, actor, slug, args.task as string,
+        args.vars as PromptValues ?? {}, "assigned_agent",
         caller.signal, args.title as string | undefined, args.scope as AgentDefinition["scope"] | undefined, undefined,
         selection && { ...selection, worker: { kind: "role", role: slug } }, caller.scriptRouting?.report, caller.scriptRouting);
     }
@@ -310,7 +327,20 @@ export class DesktopAssignedAgents {
     }
   };
 
-  dispatch(actor: TaskActor, slug: string, task: string, vars: PromptValues, callerKind: "assigned_agent" | "workflow",
+  async dispatch(actor: TaskActor, slug: string, task: string, vars: PromptValues, callerKind: "assigned_agent" | "workflow",
+    cancellation?: AbortSignal, title?: string, scope?: AgentDefinition["scope"], workflow?: WorkflowDispatch,
+    selection?: FactorySelection, report?: (decision: TurnRouteDecision) => void,
+    routeOwner?: import("../agent-tools/agent-tool-definition").AgentToolCallContext["scriptRouting"],
+    admitted?: WorkflowDispatch["accepted"]) {
+    const script = routeOwner?.taskOnly ? undefined : routeOwner;
+    const project = workflow?.forgeProject !== undefined
+      ? "directory:" + workflow.forgeProject : script?.projectKey ?? await this.project(actor);
+    return this.dispatchInProject(project, actor, slug, task, vars, callerKind, cancellation, title, scope, workflow,
+      selection, report, routeOwner, admitted);
+  }
+
+  private dispatchInProject(project: string | undefined, actor: TaskActor, slug: string, task: string,
+    vars: PromptValues, callerKind: "assigned_agent" | "workflow",
     cancellation?: AbortSignal, title?: string, scope?: AgentDefinition["scope"], workflow?: WorkflowDispatch,
     selection?: FactorySelection, report?: (decision: TurnRouteDecision) => void,
     routeOwner?: import("../agent-tools/agent-tool-definition").AgentToolCallContext["scriptRouting"],
@@ -319,7 +349,6 @@ export class DesktopAssignedAgents {
     if (selection && factoryAgent(selection.worker) !== slug) throw Error("Conflicting assigned worker.");
     const script = routeOwner?.taskOnly ? undefined : routeOwner;
     const forgeProject = workflow?.forgeProject;
-    const project = forgeProject !== undefined ? "directory:" + forgeProject : script?.projectKey ?? this.project(actor);
     const projectKey = scope === "profile" ? undefined : project;
     const initial = this.store.get(slug, projectKey, scope !== undefined);
     if (!initial || (scope && initial.scope !== scope)) throw new Error("Unknown assigned agent");
@@ -444,6 +473,8 @@ export class DesktopAssignedAgents {
         const callerMode = await authorizeRole(agent);
         const accessRefusal = checkAgentAccessRequest(callerMode, { executionMode });
         if (accessRefusal) throw new Error(accessRefusal.message);
+        recheck();
+        await this.memory.bind(ref, agent);
         recheck();
         const startedAt = Date.now();
         return this.observe(ref, signal, agent.mode === "isolated" ? actor : undefined, async () => {
@@ -829,6 +860,9 @@ export class DesktopAssignedAgents {
                 const workerMode = await this.host.resolveAgentCallerExecutionMode(ref);
                 const operatorAccessRefusal = checkAgentAccessRequest(executionMode, { executionMode: workerMode });
                 if (operatorAccessRefusal) throw new Error(operatorAccessRefusal.message);
+                verifyLiveRole();
+                recheck();
+                await this.memory.bind(ref, agent);
                 verifyLiveRole();
                 recheck();
                 const startedAt = Date.now();

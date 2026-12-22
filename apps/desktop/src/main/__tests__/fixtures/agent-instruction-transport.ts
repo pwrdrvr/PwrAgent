@@ -12,6 +12,7 @@ export class AgentInstructionCodexTransport implements JsonRpcTransport {
   static capabilities: Record<string, unknown> | undefined;
   /** The next request with this method is answered with an error, once. */
   static failNext: string | undefined;
+  private static readonly directories = new Map<string, string>();
   private static nextThread = 0;
   private static nextTurn = 0;
   private handler: (message: string) => void = () => {};
@@ -25,6 +26,7 @@ export class AgentInstructionCodexTransport implements JsonRpcTransport {
     AgentInstructionCodexTransport.instances = [];
     AgentInstructionCodexTransport.capabilities = undefined;
     AgentInstructionCodexTransport.failNext = undefined;
+    AgentInstructionCodexTransport.directories.clear();
     AgentInstructionCodexTransport.nextThread = 0;
     AgentInstructionCodexTransport.nextTurn = 0;
   }
@@ -53,7 +55,7 @@ export class AgentInstructionCodexTransport implements JsonRpcTransport {
     const params = request.params ?? {};
     AgentInstructionCodexTransport.requests.push({ method: request.method, params });
     const thread = (id: string) => ({
-      id, cwd: String(params.cwd ?? "/fixture"), source: "cli", name: id, createdAt: 1, updatedAt: 2,
+      id, cwd: String(params.cwd ?? AgentInstructionCodexTransport.directories.get(id) ?? "/fixture"), source: "cli", name: id, createdAt: 1, updatedAt: 2,
       modelProvider: "openai", threadSource: "user", turns: [],
     });
     if (AgentInstructionCodexTransport.failNext === request.method) {
@@ -65,7 +67,9 @@ export class AgentInstructionCodexTransport implements JsonRpcTransport {
     if (request.method === "initialize") {
       result = { userAgent: "agent-instruction-fixture/1.0", codexHome: "/fixture", platformFamily: "unix", platformOs: "linux" };
     } else if (request.method === "thread/start") {
-      result = { thread: thread(`codex-thread-${++AgentInstructionCodexTransport.nextThread}`), model: "fixture-model" };
+      const started = thread(`codex-thread-${++AgentInstructionCodexTransport.nextThread}`);
+      AgentInstructionCodexTransport.directories.set(started.id, started.cwd);
+      result = { thread: started, model: "fixture-model" };
     } else if (request.method === "thread/resume" || request.method === "thread/read") {
       result = { thread: thread(String(params.threadId)), model: "fixture-model" };
     } else if (request.method === "turn/start") {

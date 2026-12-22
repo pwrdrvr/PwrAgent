@@ -35,7 +35,7 @@ function routeReader(host: Host, actor: WorkflowActor, allowed?: ReadonlySet<str
       if (!routing) return;
       const provenance = host.currentTurnInputSource?.(actor) ?? "unknown";
       if (worker) {
-        const initial = host.assignedAgents?.previewWorker(actor, worker, allowed);
+        const initial = await host.assignedAgents?.previewWorker(actor, worker, allowed);
         if (!initial) return;
         const { projectKey, backend, model, reasoningEffort } = initial;
         const context = {
@@ -45,7 +45,7 @@ function routeReader(host: Host, actor: WorkflowActor, allowed?: ReadonlySet<str
         };
         const result = await routing.test(turn.selection ? context : { ...context, model, reasoningEffort },
           undefined, !!turn.selection && !initial.pinned, turn.selection);
-        const current = host.assignedAgents?.previewWorker(actor, worker, allowed);
+        const current = await host.assignedAgents?.previewWorker(actor, worker, allowed);
         if (!result.diagnostics.length && JSON.stringify(initial) === JSON.stringify(current)) return modelSummary(result);
         return;
       }

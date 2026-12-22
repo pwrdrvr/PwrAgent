@@ -3,6 +3,7 @@ import { expect, it, vi } from "vitest";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { AssignedAgentStore } from "@pwragent/sqlite-storage/assigned-agent-store";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
+import { AssignedMemory } from "../assigned-agents/assigned-memory";
 import { DesktopAssignedAgents } from "../assigned-agents/desktop-assigned-agents";
 import {
   describeTasks,
@@ -105,6 +106,12 @@ function createHarness(db: StateDb, tempDir: string, options?: { turnPrefix?: st
     }),
     getCachedThreadSummary: (ref: { backend: string; threadId: string }) =>
       threadSummaries.get(`${ref.backend}:${ref.threadId}`),
+    committedHandoffDirectory: async () => undefined,
+    getCachedNavigationThread: (ref: { backend: string; threadId: string }) => {
+      const summary = threadSummaries.get(`${ref.backend}:${ref.threadId}`);
+      return summary && { ...summary, linkedDirectories: [] };
+    },
+    readMemoryThreadSummary: async () => undefined,
     resolveAgentCallerExecutionMode: async (ref: { backend: string; threadId: string }) =>
       threadExecutionModes.get(`${ref.backend}:${ref.threadId}`) ?? "default",
     getThreadAgentMetadata: async () => ({}),
@@ -148,7 +155,7 @@ function createHarness(db: StateDb, tempDir: string, options?: { turnPrefix?: st
     },
   } as unknown as DesktopBackendRegistry;
 
-  const service = new DesktopAssignedAgents(host, store, tempDir);
+  const service = new DesktopAssignedAgents(host, store, tempDir, new AssignedMemory(tempDir));
   host.assignedAgents = service;
 
   return {
@@ -640,6 +647,8 @@ it("enforces denial, pause, revocation (preserving standing identity), cross-pro
     const liveWorker = { backend: "codex" as const, threadId: "worker-2", turnId: "turn-2", transport: "mcp" as const };
     const grantedLiveTools = harness.store.tools(liveWorker, { liveAssignment: true }) ?? [];
     expect(grantedLiveTools).toContain("agent_memory");
+    expect((await harness.service.memoryScopes(liveWorker)).role).toBeDefined();
+    expect((await harness.service.memoryScopes(chiefWorker)).role).toBeUndefined();
     expect(grantedLiveTools).toContain("assigned_agent_dispatch");
     // Un-granted tool still denied.
     expect(grantedLiveTools).not.toContain("handoff_task");
@@ -665,6 +674,7 @@ it("enforces denial, pause, revocation (preserving standing identity), cross-pro
     expect(chief.activeSingletonThreadRef).toEqual({ backend: "codex", threadId: "worker-2" });
     const postRevokeTools = harness.store.tools(liveWorker, { liveAssignment: true }) ?? [];
     expect(postRevokeTools).not.toContain("agent_memory");
+    expect((await harness.service.memoryScopes(liveWorker)).role).toBeUndefined();
     expect(postRevokeTools).toContain("assigned_agent_dispatch");
 
     // 6. Pause: pausing Chief immediately blocks operator dispatch AND denies live worker tool calls

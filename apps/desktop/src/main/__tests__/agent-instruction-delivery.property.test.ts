@@ -1,3 +1,10 @@
+import type { IncomingMessage } from "node:http";
+import { Readable } from "node:stream";
+import { createEmbeddingRuntime } from "../embeddings/embedding-runtime";
+import { AssignedAgentStore } from "@pwragent/sqlite-storage/assigned-agent-store";
+import { DesktopAssignedAgents } from "../assigned-agents/desktop-assigned-agents";
+import { AssignedMemory } from "../assigned-agents/assigned-memory";
+import { ScopedMemoryStore } from "../app-server/scoped-memory-store";
 import { ProfileThreadOwnerAdmission } from "@pwragent/owner-core/thread-owner-admission";
 import { RuntimeLeaseManager } from "@pwragent/owner-core/runtime-lease-manager";
 import { AppRuntimeInstanceStore } from "@pwragent/sqlite-storage/app-runtime-instance-store";
@@ -15,6 +22,7 @@ import { AcpAgentClient } from "../acp/acp-client";
 import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
+import { claudeSelfStartedTurnHooks } from "../claude/claude-self-started-turns";
 import { ClaudeSessionStore } from "../claude/claude-session-store";
 import { CodexAppServerClient } from "../codex-app-server/desktop-client";
 import {
@@ -117,7 +125,9 @@ function recordingClaudeQuery(launches: ClaudeLaunch[]) {
         for (const matcher of args.options?.hooks?.UserPromptSubmit ?? []) {
           for (const hook of matcher.hooks) {
             const result = await hook({
-              hook_event_name: "UserPromptSubmit", session_id: "fixture", transcript_path: "", cwd: "/", prompt: "fixture",
+              hook_event_name: "UserPromptSubmit", session_id: "fixture", transcript_path: "", cwd: "/",
+              prompt: typeof message.message.content === "string" ? message.message.content
+                : message.message.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n"),
             }, undefined, { signal: AbortSignal.abort() });
             if ("hookSpecificOutput" in result && result.hookSpecificOutput?.hookEventName === "UserPromptSubmit") {
               launch.memory.push(result.hookSpecificOutput.additionalContext);
@@ -181,7 +191,7 @@ async function createFixture() {
       if (event.backend === "claude" && event.notification.method === "turn/completed") completedClaudeTurns.count += 1;
     });
     registries.push(registry);
-    return { registry, overlayStore };
+    return { registry, overlayStore, db };
   };
   return { root, open, acpTransport, claudeLaunches, completedClaudeTurns };
 }
@@ -866,12 +876,46 @@ describe("the ACP instruction block", () => {
   });
 });
 
+function installLocalEncoder(registry: DesktopBackendRegistry) {
+  const encoded: string[] = [];
+  const { embeddings } = createEmbeddingRuntime({
+    readSettings: () => ({
+      provider: "local", endpoint: "http://127.0.0.1:8080/v1", model: "fixture", dimensions: 2,
+      queryPrefix: "query:", documentPrefix: "document:",
+    }),
+    readKeyRecords: () => [], keyPresent: () => false, resolveKey: async () => undefined, recordAuthError: () => {},
+    request: async (url, headers, body) => {
+      expect(url.pathname).toBe("/v1/embeddings");
+      expect(headers.Authorization).toBeUndefined();
+      const { input } = JSON.parse(body) as { input: string[] };
+      encoded.push(...input);
+      const data = input.map((value, index) => ({
+        index, embedding: value === "query:unrelated" ? [0, 1] : [1, 0],
+      }));
+      return Object.assign(Readable.from([Buffer.from(JSON.stringify({ data }))]), { statusCode: 200 }) as unknown as IncomingMessage;
+    },
+  });
+  registry.setMemoryEmbeddings(embeddings);
+  return encoded;
+}
+
 describe("Agent memory at the provider boundary", () => {
+  it("passes each current Claude prompt to recall even when the same hook is reused", async () => {
+    const read = vi.fn(async (_prompt?: string) => "context");
+    const hook = claudeSelfStartedTurnHooks(async () => false, read).UserPromptSubmit![0]!.hooks[0]!;
+    for (const prompt of ["release", "test"]) {
+      await hook({ hook_event_name: "UserPromptSubmit", session_id: "fixture", transcript_path: "", cwd: "/", prompt },
+        undefined, { signal: AbortSignal.abort() });
+    }
+    expect(read.mock.calls).toEqual([["release"], ["test"]]);
+  });
+
   it.each(["codex", "claude", ACP] as const)("%s sends the current index on start and resume", async (backend) => {
-    const { root, open, acpTransport, claudeLaunches } = await createFixture();
+    const { root, open, acpTransport, claudeLaunches, completedClaudeTurns } = await createFixture();
     const first = open();
     const started = await first.registry.startThread({ backend, cwd: root, agent: agent(FIRST) });
     const identity = { backend, threadId: started.threadId };
+    const encoded = installLocalEncoder(first.registry);
     const input = text("next work");
     const observe = () => backend === "codex"
       ? JSON.stringify(codexFrames("turn/start").at(-1))
@@ -880,19 +924,72 @@ describe("Agent memory at the provider boundary", () => {
           ? { memory: claudeLaunches.at(-1)?.memory.at(-1) }
           : {})
         : acpTransport.prompts().at(-1) ?? "";
+    const store = new AssignedAgentStore(first.db, () => true);
+    const bindings = new AssignedMemory();
+    const lead = store.upsert({ slug: "lead", name: "Lead", description: "", scope: "profile", mode: "singleton",
+      defaultBackend: backend, defaultModel: "test", defaultReasoningEffort: "low", toolAllowlist: ["agent_memory"] });
+    store.bind(lead, identity);
+    store.restrict(identity, ["agent_memory"]);
+    await bindings.bind(identity, lead);
+    first.registry.assignedAgents = new DesktopAssignedAgents(first.registry, store, undefined, bindings);
+    for (const scope of ["role", "project"] as const) {
+      const current = await first.registry.accessAgentMemorySettings({ ...identity, scope, operation: { action: "read_index" } });
+      if (!("revision" in current)) throw Error("Expected index");
+      await first.registry.accessAgentMemorySettings({ ...identity, scope,
+        operation: { action: "write_index", revision: current.revision, content: scope + "-fixture" + "z".repeat(2800) } });
+      const read = await first.registry.accessAgentMemorySettings({ ...identity, scope,
+        operation: { action: "read_note", noteId: "dispatch" } });
+      if (!("revision" in read)) throw Error("Expected note");
+      await first.registry.accessAgentMemorySettings({ ...identity, scope, operation: {
+        action: "write_note", noteId: "dispatch", revision: read.revision, content: "assignment " + scope + "-recall",
+      } });
+    }
     await first.registry.accessAgentMemory(identity, { action: "write_index", content: "first-memory-fixture" });
     const turn = await first.registry.startTurn({ ...identity, input });
     await vi.waitFor(() => expect(observe()).toContain("first-memory-fixture"));
-    if (backend === "codex") completeCodexTurn(turn.threadId, turn.turnId);
-    await first.registry.accessAgentMemory(identity, { action: "write_index", content: "resumed-memory-fixture" });
-    if (backend === ACP) {
-      await vi.waitFor(() => expect(acpTransport.prompts()).toHaveLength(1));
+    for (const scope of ["role", "project"]) {
+      expect(observe().split(scope + "-fixture")).toHaveLength(2);
+      expect(observe().split(scope + "-recall")).toHaveLength(2);
     }
+    if (backend === "codex") completeCodexTurn(turn.threadId, turn.turnId);
+    if (backend === "claude") await vi.waitFor(() => expect(completedClaudeTurns.count).toBe(1));
+    const reloads = () => [claudeLaunches.length, codexFrames("thread/resume").length,
+      acpTransport.requests.filter((r) => r.method === "session/load" || r.method === "session/new").length];
+    if (backend === ACP) await vi.waitFor(() => expect(first.registry.getActiveTurnForThread(identity)).toBeFalsy());
+    const before = reloads();
+    const control = await first.registry.startTurn({ ...identity, input: text("unrelated") });
+    if (backend === "codex") completeCodexTurn(control.threadId, control.turnId);
+    if (backend === "claude") await vi.waitFor(() => expect(completedClaudeTurns.count).toBe(2));
+    if (backend === ACP) await vi.waitFor(() => expect(acpTransport.prompts()).toHaveLength(2));
+    if (backend === ACP) await vi.waitFor(() => expect(first.registry.getActiveTurnForThread(identity)).toBeFalsy());
+    expect(observe()).not.toContain("project-recall");
+    const baseline = reloads();
+    const current = await first.registry.accessAgentMemory(identity, { scope: "role", action: "read_index" });
+    if (!("revision" in current)) throw Error("Expected role index");
+    await first.registry.accessAgentMemorySettings({ ...identity, scope: "role",
+      operation: { action: "write_index", content: "updated-role-fixture", revision: current.revision } });
+    const next = await first.registry.startTurn({ ...identity, input });
+    await vi.waitFor(() => expect(observe()).toContain("updated-role-fixture"));
+    expect(observe()).toContain("project-fixture");
+    expect(observe()).toContain("role-recall");
+    expect(encoded.filter((v) => v.startsWith("document:")).sort()).toEqual([
+      "document:assignment project-recall", "document:assignment role-recall",
+    ]);
+    expect(encoded.filter((v) => v.startsWith("query:"))).toEqual(["query:next work", "query:unrelated", "query:next work"]);
+    // A normal turn may itself resume the provider. An index edit may not
+    // introduce an additional resume, launch or session load.
+    reloads().forEach((count, i) => expect(count - baseline[i]!).toBeLessThanOrEqual(baseline[i]! - before[i]!));
+    if (backend === "codex") completeCodexTurn(next.threadId, next.turnId);
+    if (backend === "claude") await vi.waitFor(() => expect(completedClaudeTurns.count).toBe(3));
+    await first.registry.accessAgentMemory(identity, { action: "write_index", content: "resumed-memory-fixture" });
     await first.registry.close();
     registries.splice(registries.indexOf(first.registry), 1);
     const second = open();
+    second.registry.assignedAgents = new DesktopAssignedAgents(second.registry, new AssignedAgentStore(second.db, () => true));
     await second.registry.startTurn({ ...identity, input });
     await vi.waitFor(() => expect(observe()).toContain("resumed-memory-fixture"));
+    expect(observe()).toContain("updated-role-fixture");
+    expect(observe()).toContain("project-fixture");
     expect(observe()).not.toContain("first-memory-fixture");
     if (backend === "codex") expect(codexFrames("thread/resume").at(-1)?.threadId).toBe(started.threadId);
     if (backend === "claude") expect(claudeLaunches.at(-1)?.resume).toBeDefined();
@@ -948,4 +1045,239 @@ it("gates memory mutations on the profile owner across independent database conn
     .rejects.toThrow("Agent memory changed");
   await expect(second.accessAgentMemorySettings({ ...identity, operation: { action: "read_index" } }))
     .resolves.toMatchObject({ content: "winner" });
+});
+
+it("preserves the assigned project across cold reads and worktree discovery", async () => {
+  const { root, open } = await createFixture();
+  const { registry, db } = open();
+  const store = new AssignedAgentStore(db, () => true);
+  const bindings = new AssignedMemory();
+  const assigned = new DesktopAssignedAgents(registry, store, undefined, bindings);
+  const backend = "codex";
+  const { threadId } = await registry.startThread({ backend, cwd: root, agent: agent(FIRST), executionMode: "full-access" });
+  const owner = { backend, threadId } as const;
+  const summary = registry.getCachedNavigationThread(owner)!;
+  const projectKey = "directory:" + root;
+  const def = store.upsert({ slug: "lead", name: "Lead", description: "", scope: "project", projectKey, mode: "isolated",
+    defaultBackend: backend, defaultModel: "test", defaultReasoningEffort: "low", toolAllowlist: ["agent_memory"] });
+  await bindings.bind(owner, def);
+  const expected = await bindings.scopes(owner, projectKey, (slug, key) => store.get(slug, key, true));
+  expect(expected.role).toBeTruthy();
+  const primary = { id: "checkout", label: "Checkout", path: root, kind: "local" } as const;
+  const cold = { ...summary, projectKey: root, linkedDirectories: [primary] };
+  const cached = vi.spyOn(registry, "getCachedNavigationThread").mockReturnValue(undefined);
+  const read = vi.spyOn(registry, "readMemoryThreadSummary").mockResolvedValue(cold);
+  vi.spyOn(registry, "resolveAgentCallerExecutionMode").mockResolvedValue("full-access");
+  const lookup = () => assigned.handle("assigned_agent_get", { scope: "project", slug: def.slug, projectKey },
+    { ...owner, turnId: "turn", transport: "mcp" });
+  expect(await assigned.memoryScopes(owner)).toEqual(expected);
+  await expect.soft(lookup()).resolves.toMatchObject({ id: def.id });
+  read.mockClear();
+  const worktree = { ...primary, kind: "worktree", path: path.dirname(root), worktreePath: root } as const;
+  for (const key of [root, projectKey, undefined]) {
+    cached.mockReturnValue({ ...cold, projectKey: key, linkedDirectories: [worktree] });
+    expect.soft(await assigned.memoryScopes(owner)).toEqual(expected);
+    await expect.soft(lookup()).resolves.toMatchObject({ id: def.id });
+  }
+  expect(read).not.toHaveBeenCalled();
+  cached.mockReturnValue({ ...cold, projectKey: path.dirname(root) });
+  expect(await assigned.memoryScopes(owner)).toEqual({});
+});
+
+it("permanent deletion forgets only the deleted thread's role binding", async () => {
+  const { root, open } = await createFixture();
+  const { registry, db } = open();
+  const store = new AssignedAgentStore(db, () => true);
+  const bindings = new AssignedMemory();
+  registry.assignedAgents = new DesktopAssignedAgents(registry, store, undefined, bindings);
+  const backend = "codex";
+  const { threadId } = await registry.startThread({ backend, cwd: root, agent: agent(FIRST), executionMode: "full-access" });
+  const owner = { backend, threadId } as const;
+  const other = { backend, threadId: "other" } as const;
+  const def = store.upsert({ slug: "lead", name: "Lead", description: "", scope: "profile", mode: "isolated",
+    defaultBackend: backend, defaultModel: "test", defaultReasoningEffort: "low" });
+  await bindings.bind(owner, def);
+  await bindings.bind(other, def);
+  const role = async (ref: typeof owner) => (await bindings.scopes(ref, undefined, () => def)).role;
+  const key = await role(owner);
+  if (!key) throw new Error("Expected an assigned role");
+  vi.spyOn(registry, "resolveAgentCallerExecutionMode").mockResolvedValue("full-access");
+  await registry.accessAgentMemory(owner, { scope: "role", action: "write_index", content: "Keep" });
+  await registry.publishLocalEvent({ backend, notification: { method: "thread/archived", params: { threadId } } });
+  expect(await role(owner)).toBe(key);
+  await registry.publishLocalEvent({ backend, notification: { method: "thread/deleted", params: { threadId } } });
+  expect(await role(owner)).toBeUndefined();
+  expect(await role(other)).toBe(key);
+  await expect(new ScopedMemoryStore().access({ scope: "role", key }, { action: "read_index" }, async () => {}))
+    .resolves.toMatchObject({ content: "Keep" });
+});
+
+it("checks device names on qualified role directories and validates the raw assignment slug", async () => {
+  const { open } = await createFixture();
+  const { db } = open();
+  const store = new AssignedAgentStore(db, () => true);
+  const bindings = new AssignedMemory();
+  const owner = { backend: "codex", threadId: "worker" } as const;
+  const def = store.upsert({ slug: "lead", name: "Lead", description: "", scope: "profile", mode: "isolated",
+    defaultBackend: owner.backend, defaultModel: "test", defaultReasoningEffort: "low" });
+  for (const slug of ["con", "aux", "COM1", "a".repeat(80)]) {
+    const agent = { ...def, slug };
+    await bindings.bind(owner, agent);
+    const scopes = await bindings.scopes(owner, "directory:/a", () => agent);
+    expect(scopes.role).toMatch(new RegExp("^" + slug + "-[a-f0-9]{32}$"));
+    expect(scopes.project).toBeTruthy();
+  }
+  for (const slug of ["../other", "a".repeat(81)]) {
+    await bindings.bind(owner, { ...def, slug });
+    const lookup = vi.fn(() => def);
+    await expect(bindings.scopes(owner, undefined, lookup)).rejects.toThrow();
+    expect(lookup).not.toHaveBeenCalled();
+  }
+});
+
+it("resolves isolated workers by owner assignment and enforces role and project boundaries without SQLite mutations", async () => {
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+  const { root, open } = await createFixture();
+  const { registry, db } = open();
+  const store = new AssignedAgentStore(db, () => true);
+  const bindings = new AssignedMemory();
+  const assigned = new DesktopAssignedAgents(registry, store, undefined, bindings);
+  registry.assignedAgents = assigned;
+  const backend = "codex";
+  const started = await registry.startThread({ backend, cwd: root, agent: agent(FIRST), executionMode: "full-access" });
+  const owner = { backend, threadId: started.threadId } as const;
+  const worker = { ...owner, threadId: "second-run" };
+  const def = store.upsert({ slug: "lead", name: "Lead", description: "", scope: "profile", mode: "isolated",
+    defaultBackend: backend, defaultModel: "test", defaultReasoningEffort: "low", toolAllowlist: ["agent_memory"] });
+  const other = store.upsert({ ...def, slug: "planner" });
+  store.restrict(owner, ["agent_memory"]);
+  const mode = vi.spyOn(registry, "resolveAgentCallerExecutionMode").mockResolvedValue("full-access");
+  const encoded = installLocalEncoder(registry);
+  const { writes } = await measureSqliteWrites(async () => {
+    await bindings.bind(owner, def);
+    await bindings.bind(worker, def);
+    const lookup = (slug: string, key?: string) => store.get(slug, key, true);
+    const first = await bindings.scopes(owner, "directory:/a", lookup);
+    expect(await bindings.scopes(worker, "directory:/a", lookup)).toEqual(first);
+    expect((await bindings.scopes(worker, "directory:/b", lookup)).project).not.toBe(first.project);
+    await bindings.bind(worker, other);
+    expect((await bindings.scopes(worker, "directory:/a", lookup)).role).not.toBe(first.role);
+    for (const scope of ["role", "project"] as const) {
+      const write = { action: "write_index", scope, content: scope + "\n" + scope } as const;
+      await registry.accessAgentMemory(owner, write);
+      await registry.accessAgentMemory(owner, { scope, action: "write_note", noteId: "ship", content: "Neptune" });
+      const recall = { scope, action: "recall", query: "Neptune" } as const;
+      expect(await registry.accessAgentMemory(owner, recall)).toMatchObject({ content: "ship: Neptune" });
+      expect(await registry.accessAgentMemory(owner, { scope, action: "read_note", noteId: "ship" }))
+        .toMatchObject({ usage: { readCount: 1, recallCount: 1 } });
+      const preview = await registry.accessAgentMemory(owner, { scope, action: "consolidate", dryRun: true });
+      if (!("revision" in preview)) throw Error("Missing preview");
+      const applied = await registry.accessAgentMemory(owner, { scope, action: "consolidate", dryRun: false, revision: preview.revision });
+      if (!("undoRevision" in applied) || !applied.undoRevision) throw Error("Missing undo");
+      const restore = { scope, action: "rollback", revision: applied.undoRevision } as const;
+      expect(await registry.accessAgentMemory(owner, { scope, action: "read_index" })).toMatchObject({ content: scope });
+      await expect(registry.accessAgentMemory(owner, { ...write, ...{ projectKey: "other" } })).rejects.toThrow();
+      mode.mockResolvedValue("default");
+      await expect(registry.accessAgentMemory(owner, write)).rejects.toThrow(/access/);
+      await expect(registry.accessAgentMemory(owner, restore)).rejects.toThrow(/access/);
+      mode.mockResolvedValue("full-access");
+      expect(await registry.accessAgentMemory(owner, restore)).toMatchObject({ content: write.content });
+    }
+  });
+  expect(encoded).toEqual(["query:Neptune", "document:Neptune", "query:Neptune", "document:Neptune"]);
+  expectSqliteWriteBudget({ scenario: "scoped-memory", note: "Bind, edit, preview and consolidate role and project memory", writes });
+  vi.spyOn(store, "tools").mockReturnValue([]);
+  for (const scope of ["role", "project"] as const) {
+    await expect(registry.accessAgentMemory(owner, { action: "read_index", scope })).rejects.toThrow(/access/);
+  }
+});
+
+it("uses the committed handoff for dispatch and memory while both provider summaries still point to the old checkout", async () => {
+  const { root, open } = await createFixture();
+  const { registry, db, overlayStore } = open();
+  const backend = "codex";
+  const { threadId } = await registry.startThread({ backend, cwd: root, agent: agent(FIRST), executionMode: "full-access" });
+  const owner = { backend, threadId } as const;
+  const stale = registry.getCachedNavigationThread(owner)!;
+  const store = new AssignedAgentStore(db, () => true);
+  const assigned = new DesktopAssignedAgents(registry, store);
+  registry.assignedAgents = assigned;
+  vi.spyOn(registry, "resolveAgentCallerExecutionMode").mockResolvedValue("full-access");
+  const write = { scope: "project", action: "write_index", content: "previous" } as const;
+  const old = await registry.accessAgentMemory(owner, write);
+  if (!("revision" in old)) throw Error("Missing index revision");
+  const worktreePath = path.join(root, "new");
+  const projectKey = "directory:" + worktreePath;
+  const role = store.upsert({ slug: "lead", name: "Lead", description: "", scope: "project", projectKey, mode: "isolated",
+    defaultBackend: backend, defaultModel: "test", defaultReasoningEffort: "low" });
+  await overlayStore.replaceWorkspaceLinkedDirectory({ ...owner,
+    directory: { id: "sibling", label: "Sibling", path: path.join(root, "other"), kind: "local" } });
+  await overlayStore.replaceWorkspaceLinkedDirectory({ ...owner,
+    directory: { id: "pwragent-handoff:new", label: "New", path: root, worktreePath, kind: "worktree" } });
+  const cached = vi.spyOn(registry, "getCachedNavigationThread");
+  vi.spyOn(registry, "readMemoryThreadSummary").mockResolvedValue(stale);
+  for (const summary of [stale, undefined]) {
+    cached.mockReturnValue(summary);
+    expect(await registry.accessAgentMemory(owner, { scope: "project", action: "read_index" })).toMatchObject({ content: "" });
+    await expect(registry.accessAgentMemory(owner, { ...write, revision: old.revision, content: "wrong" })).rejects.toThrow(/changed/);
+    const lookup = (key: string) => assigned.handle("assigned_agent_get", { scope: "project", slug: role.slug, projectKey: key },
+      { ...owner, turnId: "turn", transport: "mcp" });
+    expect(await lookup(projectKey)).toMatchObject({ id: role.id });
+    await expect(lookup("directory:" + root)).rejects.toThrow(/Invalid role project/);
+  }
+});
+
+async function sharedMemoryFixture() {
+  const { root, open } = await createFixture();
+  const { registry, db } = open("active-owner");
+  registry.assignedAgents = new DesktopAssignedAgents(registry, new AssignedAgentStore(db, () => true));
+  const backend = "claude";
+  const { threadId } = await registry.startThread({ backend, cwd: root, agent: agent(FIRST), executionMode: "full-access" });
+  const identity = { backend, threadId, scope: "project" } as const;
+  const read = { ...identity, operation: { action: "read_note", noteId: "decision" } } as const;
+  const recall = { ...identity, operation: { action: "recall", query: "Neptune" } } as const;
+  const current = await registry.accessAgentMemorySettings(read);
+  if (!("revision" in current)) throw Error("Expected empty note");
+  await registry.accessAgentMemorySettings({ ...identity,
+    operation: { action: "write_note", noteId: "decision", content: "Neptune", revision: current.revision } });
+  const closeOwner = async () => {
+    await registry.close();
+    registries.splice(registries.indexOf(registry), 1);
+  };
+  return { open, registry, read, recall, closeOwner };
+}
+
+it("drains admitted feedback on real owner shutdown before releasing the profile", async () => {
+  const { open, registry, read, recall, closeOwner } = await sharedMemoryFixture();
+  await registry.accessAgentMemorySettings(read);
+  await registry.accessAgentMemorySettings(recall);
+  await closeOwner();
+  const next = open("next-owner");
+  next.registry.assignedAgents = new DesktopAssignedAgents(next.registry, new AssignedAgentStore(next.db, () => true));
+  next.registry.assertOwnerAdmission();
+  expect(await next.registry.accessAgentMemorySettings(read)).toMatchObject({ usage: { readCount: 2, recallCount: 1 } });
+});
+
+it("never claims the profile or writes SQLite for passive note reads and recall across a flush interval", async () => {
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+  const { open, read, recall, closeOwner } = await sharedMemoryFixture();
+  await closeOwner();
+  const { registry, db } = open("passive-viewer");
+  registry.assignedAgents = new DesktopAssignedAgents(registry, new AssignedAgentStore(db, () => true));
+  const leases = new AppRuntimeInstanceStore(db);
+  const before = leases.getFederationLease();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const { writes } = await measureSqliteWrites(async () => {
+      expect(await registry.accessAgentMemorySettings(read)).toMatchObject({ content: "Neptune" });
+      expect(await registry.accessAgentMemorySettings(recall)).toMatchObject({ content: "decision: Neptune" });
+      await vi.advanceTimersByTimeAsync(30001);
+      await registry["scopedMemory"].drainMutations();
+    });
+    expect(leases.getFederationLease()).toEqual(before);
+    expect(writes).toMatchObject({ commits: 0, rowsChanged: 0, statements: 0 });
+  } finally {
+    vi.useRealTimers();
+  }
+  expect(open("other-owner").registry.tryAcquireThreadOwnership()).toBe(true);
 });

@@ -1304,7 +1304,7 @@ export type ThreadReadEvaluationTokenMiser = {
 
 export type PwrAgentThreadInspectionToolArgsByOperation = {
   manage_thread_dependencies: import("./thread-dependencies").ManageThreadDependenciesRequest;
-  agent_memory: import("./agent-memory").AgentMemoryArgs;
+  agent_memory: import("./agent-memory").AgentMemoryArgs & { scope?: import("./agent-memory").SharedMemoryScope };
   schedule_follow_up: import("./scheduled-thread-actions").ScheduleFollowUpToolArgs;
   notify_operator: import("./scheduled-thread-actions").NotifyOperatorToolArgs;
   search_threads: SearchThreadsToolArgs;

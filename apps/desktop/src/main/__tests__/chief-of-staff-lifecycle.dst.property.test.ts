@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { AssignedAgentStore, type AssignedDispatchRecord } from "@pwragent/sqlite-storage/assigned-agent-store";
 import { StateDb } from "@pwragent/sqlite-storage/state-db";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
+import { AssignedMemory } from "../assigned-agents/assigned-memory";
 import { DesktopAssignedAgents } from "../assigned-agents/desktop-assigned-agents";
 import { preparePersonaMutationWithPrompts } from "../assigned-agents/persona-directory";
 import { PromptTemplateService } from "../saved-prompts/prompt-template-service";
@@ -192,7 +193,12 @@ async function runLifecycleDst(scenario: DstScenario, scheduler: fc.Scheduler) {
       },
     } as unknown as DesktopBackendRegistry;
 
-    assigned = new DesktopAssignedAgents(host, store, tempDir);
+    class ScheduledMemory extends AssignedMemory {
+      override bind(...args: Parameters<AssignedMemory["bind"]>) {
+        return scheduler.schedule(super.bind(...args), "bind-role-memory");
+      }
+    }
+    assigned = new DesktopAssignedAgents(host, store, tempDir, new ScheduledMemory(tempDir));
     let listenerThrew = false;
     assigned.subscribe(() => {
       changeNotifications += 1;

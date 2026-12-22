@@ -92,6 +92,7 @@
     "backend.readMessagingPlatformStatuses",
     "backend.readPwrSnapConnectionStatus",
     "backend.readQueuedTurn",
+    "backend.readScopedMemory",
     "backend.readThread",
     "backend.readThreadCommitPushPlan",
     "backend.readThreadFamilyPricing",
@@ -183,7 +184,8 @@
     "backend.updateScheduledThreadAction",
     "backend.updateSubthreadOrder",
     "backend.updateThreadExpectedBranch",
-    "backend.writeAgentMemory"
+    "backend.writeAgentMemory",
+    "backend.writeScopedMemory"
   ],
   "differences": []
 }
