@@ -730,7 +730,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   const digests = new SubmissionDigests(join(host.originRoot, "outbound"));
   const recoveringTerminals = new WeakMap<Session, Set<string>>();
   const terminalCatalogs = new WeakMap<Session, Map<string, string>>();
-  const pending = new Map<string, { link: Session; read: ReturnType<Backend["readThread"]> }>();
+  const pending = new Map<string, { peer: string; link: Session; read: ReturnType<Backend["readThread"]> }>();
   return {
     ...app, publisher,
     async openRaw(...args: Parameters<Application["openRaw"]>) {
@@ -893,6 +893,11 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         for (const feed of feeds.get(viewer)?.all.values() ?? []) feed.close();
       }
     },
+    // A new event-stream epoch on the same session can follow owner changes
+    // that a pending capture missed. Recovery reads must not join it.
+    retireReads(peer: string) {
+      for (const [id, entry] of pending) if (entry.peer === peer) pending.delete(id);
+    },
     client(peer: string) {
       // Test transport identity before authorization. A denied native call
       // must never become an envelope request on the same route.
@@ -915,7 +920,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         const prior = pending.get(id);
         if (prior?.link === link) return prior.read;
         if (pending.size >= 32) return load();
-        const entry = { link, read: load() };
+        const entry = { peer, link, read: load() };
         pending.set(id, entry);
         try { return await entry.read; }
         finally {
