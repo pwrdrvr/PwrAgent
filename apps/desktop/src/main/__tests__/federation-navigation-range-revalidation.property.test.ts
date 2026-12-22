@@ -17,6 +17,7 @@ import { FederationRouter } from "../federation/federation-router";
 import { FederationRpcEndpoint, type FederationRpcRequestOptions } from "../federation/federation-rpc";
 import { navigationRequestForOwner } from "../federation/federation-navigation-query";
 import { RemoteNavigationPageBaselines } from "../federation/remote-navigation-page-baselines";
+import { type NavigationBaselineCache, ownerPageKey } from "../federation/federation-navigation-page-deltas";
 import { readFederationPinnedSnapshot, type PinnedNavigationReadState } from "../federation/federation-collection-client";
 import { NavigationWindowPageDeltas } from "../app-server/navigation-window-page-deltas";
 import { NavigationWindowQueries } from "../../renderer/src/lib/navigation-window-queries";
@@ -371,7 +372,10 @@ it("never serves a batched page once the viewer loses the owner's grant", async 
   expect(contents(pages)).toEqual(contents(await o.fresh(200)));
 });
 
-it("expires batched pages and reads the owner for a cursor the renderer follows late", async () => {
+it.each([
+  ["late", 5_001],
+  ["after the clock moves back", -60_000],
+] as const)("expires batched pages and reads the owner for a cursor the renderer follows %s", async (_case, jump) => {
   const clock = createSimulatedClock();
   try {
     const o = owner(150);
@@ -380,13 +384,85 @@ it("expires batched pages and reads the owner for a cursor the renderer follows 
     o.rename(120, "late");
     viewer.clear();
     const head = await viewer.read(request(50));
-    clock.advance(10_001);
+    expect(viewer.results[0]!.ownerRangePages).toHaveLength(2);
+    clock.jump(jump);
     const next = await viewer.read(request(50, head.nextCursor));
     expect(viewer.traffic.rpcs).toBe(2);
     expect(next.rangeStart).toBe(50);
   } finally {
     clock.restore();
   }
+});
+
+type Viewer = ReturnType<ReturnType<typeof owner>["connect"]>;
+
+it.each([
+  ["a later head read", (viewer: Viewer) => viewer.read(request(50))],
+  // A withdrawn grant fails the next read, wherever it goes.
+  ["a failed read", (viewer: Viewer) => viewer.cache().read(request(25), async () => { throw new Error("lost"); }, true, true)
+    .catch(() => undefined)],
+] as const)("retires batched pages after %s", async (_case, interpose) => {
+  const o = owner(200);
+  const viewer = o.connect();
+  await walk(viewer.read, 200);
+  o.rename(150, "batched");
+  viewer.clear();
+  const head = await viewer.read(request(50));
+  expect(viewer.results[0]!.ownerRangePages).toHaveLength(3);
+  await interpose(viewer);
+  viewer.clear();
+  const pages = [head];
+  while (pages.at(-1)!.nextCursor) pages.push(await viewer.read(request(50, pages.at(-1)!.nextCursor)));
+  expect(contents(pages)).toEqual(contents(await o.fresh(200)));
+  expect(viewer.traffic.rpcs).toBe(3);
+});
+
+it("stops offering a range once a refresh reads only the head page", async () => {
+  const o = owner(400);
+  const viewer = o.connect();
+  await walk(viewer.read, 400);
+  o.rename(320, "collapsed");
+  viewer.clear();
+  // The window keeps only its first page. Its first refresh still offers the last walk.
+  await viewer.read(request(50));
+  expect(viewer.sent[0]!.ownerRange).toHaveLength(7);
+  o.rename(321, "still collapsed");
+  viewer.clear();
+  await viewer.read(request(50));
+  expect(viewer.sent[0]!.ownerRange).toBeUndefined();
+  expect(viewer.results[0]!.ownerRangePages).toBeUndefined();
+  // Expanding again walks page by page once. The next edit is one reply again.
+  viewer.clear();
+  expect(contents(await walk(viewer.read, 400))).toEqual(contents(await o.fresh(400)));
+  expect(viewer.traffic.rpcs).toBe(8);
+  o.rename(322, "expanded");
+  viewer.clear();
+  await walk(viewer.read, 400);
+  expect(viewer.traffic.rpcs).toBe(1);
+});
+
+it("drops a walk's chain when an earlier step was evicted, never pairing a base with another page", async () => {
+  const o = owner(400);
+  const viewer = o.connect();
+  await walk(viewer.read, 400);
+  o.rename(320, "evicted chain");
+  viewer.clear();
+  const ranges = (viewer.cache() as unknown as { ranges: NavigationBaselineCache<unknown> }).ranges;
+  const pages = [await viewer.read(request(50))];
+  for (let depth = 0; pages.at(-1)!.nextCursor; depth++) {
+    // Other walks evict this one's chain while the renderer follows its fourth cursor.
+    if (depth === 3) ranges.delete(ownerPageKey(target.instanceId, request(50)));
+    pages.push(await viewer.read(request(50, pages.at(-1)!.nextCursor)));
+  }
+  expect(contents(pages)).toEqual(contents(await o.fresh(400)));
+  o.rename(321, "after eviction");
+  viewer.clear();
+  await walk(viewer.read, 400);
+  expect(viewer.sent[0]!.ownerRange).toBeUndefined();
+  o.rename(322, "rebuilt");
+  viewer.clear();
+  await walk(viewer.read, 400);
+  expect(viewer.traffic.rpcs).toBe(1);
 });
 
 it("spends at most half the remaining deadline on range pages and leaves the rest to the viewer", async () => {

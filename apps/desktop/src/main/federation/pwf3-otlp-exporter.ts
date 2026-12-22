@@ -69,7 +69,9 @@ function navigationSpanAttributes(request: FederationRequestEnvelope, result: Fe
   if (page) {
     attrs.push(kvString("navigation.reply", page.unchanged || page.rangeUnchanged ? "unchanged"
       : page.ownerPagePatch?.base !== undefined ? "delta" : "full"),
-    kvString("navigation.metadata", page.ownerPagePatch?.metadataUnchanged ? "reused" : page.metadataDependencies ? "inline" : "none"));
+    kvString("navigation.metadata", page.ownerPagePatch?.metadataUnchanged ? "reused" : page.metadataDependencies ? "inline" : "none"),
+    // At most NAVIGATION_RANGE_REVALIDATION_MAX_PAGES pages ride on one reply.
+    kvString("navigation.range", String(page.ownerRangePages?.length ?? 0)));
   }
   return attrs;
 }

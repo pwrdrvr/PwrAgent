@@ -379,7 +379,7 @@ describe("DesktopFederationRuntime", () => {
     expect(fields(spans[0])).toMatchObject(local);
     expect(spans[1]).toMatchObject({ name: "owner.navigation", parentSpanId: spans[0].spanId });
     expect(fields(spans.at(-2))).toMatchObject({ "navigation.query": "directory", "navigation.trigger": "thread/name/updated",
-      "navigation.reply": "delta", "navigation.metadata": "reused" });
+      "navigation.reply": "delta", "navigation.metadata": "reused", "navigation.range": "0" });
     expect(fields(spans.at(-1))).toMatchObject({ "navigation.query": "other", "navigation.trigger": "other" });
   });
 
