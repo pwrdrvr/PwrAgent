@@ -404,12 +404,12 @@ test("close the blocked remainder by keyboard in a small window and give the spa
     await expect(details).toBeFocused();
     await expect(details).toHaveAttribute("aria-expanded", "false");
     await expect(card).toContainText("Changes applied in v3 stay in effect.");
+    if (capture) await window.screenshot({ path: path.join(capture, "small-closed.png") });
     const compact = await height(card);
     expect(compact).toBeLessThan(100);
     expect(compact).toBeLessThan(open);
     await expect(attachment).toBeInViewport();
     await expect(reply).toBeInViewport();
-    if (capture) await window.screenshot({ path: path.join(capture, "small-closed.png") });
 
     const settled = storedDecisions(app.homeRoot);
     expect(settled).toMatchObject([{ version: 7, status: "denied", approvedGrants: [], applied: { version: 3 } }]);

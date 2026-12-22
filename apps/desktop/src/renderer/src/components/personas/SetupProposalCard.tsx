@@ -141,7 +141,7 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, onOp
   const collapsed = receipt !== undefined && !receipt.expanded;
   const summary = [
     status === "denied" && proposal.reason,
-    status === "denied" && !proposal.dismissedFrom && !readback.length && "No changes made.",
+    status === "denied" && !proposal.dismissedFrom && !readback.length && !kept && "No changes made.",
     status === "expired" && !proposal.approvedGrants.length && "Nothing was applied.",
     status === "stale" && "Settings changed since this was proposed.",
     (status === "applied" || status === "partial") && "Approved changes are in effect.",
@@ -153,7 +153,9 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, onOp
     {proposal.deliveryFailed
       ? <PersonaWarning>Couldn’t post this result to the origin thread.</PersonaWarning>
       : proposal.deliveryUncertain && (
-        <PersonaWarning>This result may not have reached the origin thread. It wasn’t sent again, to avoid a duplicate.</PersonaWarning>
+        <PersonaWarning>
+          This result may not have reached the origin thread.{!collapsed && " It wasn’t sent again, to avoid a duplicate."}
+        </PersonaWarning>
       )}
     {unconfirmedAgent && (
       <PersonaWarning>
@@ -230,6 +232,7 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, onOp
         </div>}
         {status === "stale" && <div>Settings changed since this was proposed.</div>}
         {warnings}
+        {inputs.length > 0 && <SetupInputs blockers={inputs} />}
         <div>Who applies it · {agent ? agent.name + " · Existing Agent"
           : unconfirmedAgent ? "New Setup Agent (not confirmed)"
           : status === "failed" || proposal.dismissedFrom || status === "applying" ? "New Setup Agent"
@@ -239,7 +242,6 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, onOp
           <span className="tooltip-target" data-tooltip={scope} data-tooltip-format="identifier">{projectName}</span>
           {plan.repositoryKey && <span className="persona-repository">{plan.repositoryKey}</span>}
         </div>
-        {inputs.length > 0 && <SetupInputs blockers={inputs} />}
         {!resolving && status === "blocked" && remedies.length > 0 && <div className="persona-row">
           {remedies.map((entry) => <button key={entry.remedy} className="button button--secondary" disabled={busy}
             onClick={entry.open}>{entry.label}</button>)}
@@ -268,7 +270,7 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, onOp
                   onChange={() => setExcluded((prev) => prev.includes(grant)
                     ? prev.filter((item) => item !== grant) : [...prev, grant])} />}
                 <code>{setting}</code>
-                {blocker && !inputs.length && Array.from(blocker, (reason) => <span key={reason}>Blocked · {reason}</span>)}
+                {blocker && !needsInput && Array.from(blocker, (reason) => <span key={reason}>Blocked · {reason}</span>)}
               </label>
               <code data-column={actual ? "Was" : "Now"}>{change ? valueText(change.before) : "—"}</code>
               <code data-column={actual ? "Effective now" : "Proposed"}>{actual ? observed.has(setting) ? valueText(observed.get(setting)) : "—" : valueText(change?.after)}

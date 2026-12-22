@@ -461,6 +461,19 @@ it("asks a fully blocked request for its missing inputs, not for approval", () =
   expect(decide).toHaveBeenLastCalledWith({ id: "setup", version: 2, action: "deny" });
 });
 
+it("marks the blocked change on a request that can still be approved", () => {
+  const mixed: SetupProposal = {
+    ...semiAutoBlocked,
+    plan: {
+      ...semiAutoBlocked.plan, requiredGrants: ["track_project", "semi_auto"],
+      changes: [{ grant: "track_project", setting: "tracking", before: false, after: true }, ...semiAutoBlocked.plan.changes],
+    },
+  };
+  render(<SetupProposalCard proposal={mixed} busy={false} decide={vi.fn()} />);
+  expect(screen.getByText("Approve")).toBeEnabled();
+  expect(screen.getAllByText(/^Blocked · /)).toHaveLength(2);
+});
+
 it("approves only a chosen daily limit while the listed changes stay blocked", () => {
   const decide = vi.fn();
   const { optIns, spending } = spendingProposal.plan;

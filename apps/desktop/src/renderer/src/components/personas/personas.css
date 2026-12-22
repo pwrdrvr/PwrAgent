@@ -630,13 +630,28 @@
 /* A settled result in the thread. One header row and one line until it is opened. */
 .persona-card.transcript-request[data-collapsed="true"] {
   grid-template-rows: auto;
+  gap: 4px;
   padding: 6px 10px;
+}
+
+.persona-card.transcript-request[data-collapsed="true"] > header {
+  align-items: center;
+  font-size: 13px;
+}
+
+.persona-card.transcript-request[data-collapsed="true"] .button {
+  min-height: 28px;
+}
+
+.persona-receipt .persona-warning-row {
+  padding: 4px 8px;
+  font-size: 12px;
 }
 
 .persona-receipt {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 6px;
+  gap: 4px;
   color: var(--text-secondary);
   font-size: 12px;
   line-height: 1.4;
