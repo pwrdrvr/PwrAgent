@@ -129,6 +129,16 @@ const configureInputSchema = {
     executionTarget: { anyOf: [{ type: "string", enum: FACTORY_EXECUTION_TARGETS }, { type: "null" }] },
     pinnedInstanceId: { type: "string", minLength: 1, maxLength: 256 },
     pinnedHostLabel: { type: "string", minLength: 1, maxLength: 256 },
+    takeoverFromInstanceId: {
+      type: "string",
+      minLength: 1,
+      maxLength: 256,
+      description: "Move the item off this unreachable machine. Its unfinished work may still exist there, so use only when the operator asked.",
+    },
+    ignoreSoftAvailability: {
+      type: "boolean",
+      description: "Use a machine despite battery power, a metered network, or an upcoming departure.",
+    },
   },
 };
 

@@ -757,7 +757,15 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
         if (!deliveryLoop) throw new Error("Factory delivery loop is unavailable.");
         return (await deliveryLoop.adoptCoordinatorThread(input)).config;
       },
-      setItemPlacement: async ({ projectKey, issueId, executionTarget, pinnedInstanceId, pinnedHostLabel }) => {
+      setItemPlacement: async ({
+        projectKey,
+        issueId,
+        executionTarget,
+        pinnedInstanceId,
+        pinnedHostLabel,
+        takeoverFromInstanceId,
+        ignoreSoftAvailability,
+      }) => {
         const deliveryLoop = getDeliveryLoop();
         if (!deliveryLoop) throw new Error("Factory delivery loop is unavailable.");
         return await deliveryLoop.command({
@@ -770,6 +778,8 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
               executionTarget,
               ...(pinnedInstanceId ? { pinnedInstanceId } : {}),
               ...(pinnedHostLabel ? { pinnedHostLabel } : {}),
+              ...(takeoverFromInstanceId ? { takeoverFromInstanceId } : {}),
+              ...(ignoreSoftAvailability ? { ignoreSoftAvailability } : {}),
             },
         });
       },

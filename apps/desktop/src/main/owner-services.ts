@@ -39,7 +39,12 @@ import {
   createFactoryDeliveryLoopStorage,
   createFactoryWorkItemDagStorage,
 } from "./storage/factory-admission-storage";
-import { createFactoryFederationPlacementService } from "./factory/factory-federation-placement";
+import {
+  createFactoryFederationPlacementService,
+  factoryPeerLoad,
+  FactoryPeerUnsupportedError,
+} from "./factory/factory-federation-placement";
+import { collectFederationLoadStatus } from "./federation/federation-host-info";
 import {
   createCachedOperatorReplyChecker,
   createFactoryDeliveryLoopOwnerWiring,
@@ -2446,7 +2451,7 @@ wireOwnerRendererEvents();
       ),
       discoverPeerProject: async (instanceId, repositoryKey) => {
         const backend = federationRuntime.remoteBackend({ scope: "remote", instanceId });
-        if (!backend.listFactoryPeerProjects) return undefined;
+        if (!backend.listFactoryPeerProjects) throw new FactoryPeerUnsupportedError();
         const response = await backend.listFactoryPeerProjects({ includeUntracked: true });
         const normalizedTarget = repositoryKey.toLowerCase();
         const matched = response.projects.filter(
@@ -2459,12 +2464,9 @@ wireOwnerRendererEvents();
       probePeerLoadStatus: async (instanceId) => {
         const backend = federationRuntime.remoteBackend({ scope: "remote", instanceId });
         if (!backend.getLoadStatus) return undefined;
-        const load = await backend.getLoadStatus();
-        return {
-          loadAvg1m: load.loadAvg1,
-          cpuCount: load.cpuCount,
-        };
+        return factoryPeerLoad(await backend.getLoadStatus());
       },
+      probeLocalLoadStatus: async () => factoryPeerLoad(await collectFederationLoadStatus()),
       ...(resourceCheckouts ? {
         factoryCpu: {
           resource: (machineId) => resourceCheckouts.factoryCpuResource(machineId),

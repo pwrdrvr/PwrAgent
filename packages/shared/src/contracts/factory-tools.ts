@@ -154,6 +154,10 @@ export type ConfigureFactoryProjectWorkflowArgs =
     executionTarget: FactoryExecutionTarget | null;
     pinnedInstanceId?: string;
     pinnedHostLabel?: string;
+    /** Moves the item off this unreachable machine, accepting that its work may still exist there. */
+    takeoverFromInstanceId?: string;
+    /** Uses a machine despite battery, metered network, or an upcoming departure. */
+    ignoreSoftAvailability?: boolean;
   };
 
 export type PwrAgentFactoryToolArgsByOperation = {

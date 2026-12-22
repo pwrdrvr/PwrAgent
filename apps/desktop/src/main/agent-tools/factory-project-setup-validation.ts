@@ -129,6 +129,8 @@ const setItemPlacement = setupRead.extend({
   executionTarget: z.enum(FACTORY_EXECUTION_TARGETS).nullable(),
   pinnedInstanceId: z.string().trim().min(1).max(256).optional(),
   pinnedHostLabel: z.string().trim().min(1).max(256).optional(),
+  takeoverFromInstanceId: z.string().trim().min(1).max(256).optional(),
+  ignoreSoftAvailability: z.boolean().optional(),
 });
 const adoptCurrentThread = setupRead.extend({
   action: z.literal("adopt_current_thread"),

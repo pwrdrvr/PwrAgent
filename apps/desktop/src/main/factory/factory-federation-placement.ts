@@ -10,20 +10,31 @@ import type {
 } from "@pwragent/owner-core/resource-checkout-authority";
 import type {
   FederationConnectionState,
+  FederationLoadStatus,
   FederationPeerRole,
 } from "@pwragent/shared/contracts/federation";
 import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
+import {
+  resolveFactoryAvailability,
+  unknownFactoryAvailability,
+  type FactoryAvailabilitySnapshot,
+  type ResolvedFactoryAvailability,
+} from "@pwragent/shared/factory-availability";
 import type { FactoryPolicy } from "@pwragent/shared/factory-autopilot";
 import type {
   FactoryDeliveryLoopConfig,
   FactoryDeliveryLoopIssueInput,
   FactoryDeliveryLoopPlannedAction,
   FactoryExecutionLease,
+  FactoryHostResources,
+  FactoryPeerReachState,
   FactoryPlacementBlockReason,
+  FactoryPlacementExplanation,
   FactoryPlacementHostSummary,
 } from "@pwragent/shared/factory-delivery-loop";
 import { normalizeCanonicalRepositoryKey } from "@pwragent/shared/factory-federation";
 import type { ObservedDeliveryLoopTaskStatus } from "./factory-delivery-loop-github";
+import { hasFederationErrorCode } from "../federation/federation-rpc";
 import { isMissingOrArchivedThreadError } from "./factory-delivery-loop-wiring";
 
 export interface FactoryPlacementPeerInfo {
@@ -52,6 +63,28 @@ export interface FactoryPlacementLocalIdentity {
   availableBackends?: readonly string[];
 }
 
+export interface FactoryPeerProjectMatch {
+  ownerProjectKey: string;
+  availableBackends?: readonly string[];
+}
+
+export interface FactoryPeerLoad {
+  loadAvg1m?: number;
+  cpuCount?: number;
+  activeTurnCount?: number;
+  availableMemoryBytes?: number;
+  totalMemoryBytes?: number;
+  sampledAt?: number;
+}
+
+/** The peer's version has no method for the request, as opposed to refusing it or failing to answer. */
+export class FactoryPeerUnsupportedError extends Error {
+  constructor(message = "This machine's PwrAgent version does not support Factory federation.") {
+    super(message);
+    this.name = "FactoryPeerUnsupportedError";
+  }
+}
+
 export interface FactoryFederationPlacementDeps {
   localIdentity: () => FactoryPlacementLocalIdentity;
   resolveRepositoryKey: (projectKey: string) => Promise<string | undefined>;
@@ -59,13 +92,16 @@ export interface FactoryFederationPlacementDeps {
   readDeliveryLoopConfig: (projectKey: string) => FactoryDeliveryLoopConfig | undefined;
   listPersistedIssues: (projectKey: string) => readonly FactoryDeliveryLoopIssueInput[];
   listPlacementPeers: () => readonly FactoryPlacementPeerInfo[];
+  /** Undefined means the peer answered and has no checkout. Throw when it could not or would not answer. */
   discoverPeerProject: (
     instanceId: string,
     repositoryKey: string,
-  ) => Promise<{ ownerProjectKey: string; availableBackends?: readonly string[] } | undefined>;
-  probePeerLoadStatus?: (
-    instanceId: string,
-  ) => Promise<{ loadAvg1m?: number; cpuCount?: number; activeTurnCount?: number } | undefined>;
+  ) => Promise<FactoryPeerProjectMatch | undefined>;
+  probePeerLoadStatus?: (instanceId: string) => Promise<FactoryPeerLoad | undefined>;
+  probeLocalLoadStatus?: () => Promise<FactoryPeerLoad | undefined>;
+  readLocalAvailability?: () => FactoryAvailabilitySnapshot | undefined;
+  /** Undefined means the peer's version has no availability plan. Throw when it did not answer. */
+  readPeerAvailability?: (instanceId: string) => Promise<FactoryAvailabilitySnapshot | undefined>;
   factoryCpu?: {
     resource: (machineId: string) => string | undefined;
     perform: (request: FactoryCpuRequest) => Promise<FactoryCpuStatus | null>;
@@ -149,6 +185,7 @@ export interface FactoryFederationPlacementService {
     placed?: boolean;
     blockReason?: FactoryPlacementBlockReason;
     blockDetail?: string;
+    explanations?: FactoryPlacementExplanation[];
     threadId?: string;
     worktreePath?: string;
     hostLabel?: string;
@@ -181,6 +218,8 @@ export interface FactoryFederationPlacementService {
 
 const PEER_DISCOVERY_CACHE_TTL_MS = 15_000;
 const PEER_LOAD_CACHE_TTL_MS = 5_000;
+/** Shorter than the success TTL: long enough that one tick asks a failing peer once, not once per item. */
+const PEER_FAILURE_CACHE_TTL_MS = 5_000;
 const PENDING_LEASE_TTL_MS = 60_000;
 const MAX_PEER_PROJECT_CACHE_ENTRIES = 512;
 const MAX_PEER_LOAD_CACHE_ENTRIES = 256;
@@ -198,26 +237,65 @@ function setBoundedCacheEntry<K, V>(map: Map<K, V>, key: K, value: V, maxEntries
   map.set(key, value);
 }
 
+type PeerProjectLookup =
+  | { reach: "ready"; project: FactoryPeerProjectMatch }
+  | { reach: Exclude<FactoryPeerReachState, "ready">; detail: string };
+
+/** Explains why a connected peer could not name its checkout. */
+export function classifyFactoryPeerFailure(
+  error: unknown,
+): { reach: "denied" | "unsupported" | "stale"; detail: string } {
+  if (error instanceof FactoryPeerUnsupportedError || hasFederationErrorCode(error, "method_not_found")) {
+    return {
+      reach: "unsupported",
+      detail: "Its PwrAgent version does not support Factory federation. Update PwrAgent on that machine.",
+    };
+  }
+  if (hasFederationErrorCode(error, "capability_denied") || hasFederationErrorCode(error, "forbidden")) {
+    return {
+      reach: "denied",
+      detail: "Its owner has not granted this machine Factory access.",
+    };
+  }
+  return {
+    reach: "stale",
+    detail: "It is connected but did not answer, so its checkout is unconfirmed.",
+  };
+}
+
+export function factoryPeerLoad(load: FederationLoadStatus): FactoryPeerLoad {
+  return {
+    loadAvg1m: load.loadAvg1,
+    ...(load.cpuCount !== undefined ? { cpuCount: load.cpuCount } : {}),
+    availableMemoryBytes: load.availableMemoryBytes,
+    ...(load.totalMemoryBytes !== undefined ? { totalMemoryBytes: load.totalMemoryBytes } : {}),
+    sampledAt: load.sampledAt,
+  };
+}
+
+function hostResources(load: FactoryPeerLoad | undefined, now: number): FactoryHostResources | undefined {
+  if (!load) return undefined;
+  return {
+    sampledAt: load.sampledAt ?? now,
+    ...(load.availableMemoryBytes !== undefined ? { availableMemoryBytes: load.availableMemoryBytes } : {}),
+    ...(load.totalMemoryBytes !== undefined ? { totalMemoryBytes: load.totalMemoryBytes } : {}),
+    ...(load.cpuCount !== undefined ? { cpuCount: load.cpuCount } : {}),
+    // Windows always reports 0, which would read as an idle machine.
+    ...(load.loadAvg1m ? { loadAvg1m: load.loadAvg1m } : {}),
+  };
+}
+
 export function createFactoryFederationPlacementService(
   deps: FactoryFederationPlacementDeps,
 ): FactoryFederationPlacementService {
   const now = deps.now ?? Date.now;
-  const peerProjectCache = new Map<
-    string,
-    { fetchedAt: number; project?: { ownerProjectKey: string; availableBackends?: readonly string[] } }
-  >();
-  const inFlightPeerProjects = new Map<
-    string,
-    Promise<{ ownerProjectKey: string; availableBackends?: readonly string[] } | undefined>
-  >();
-  const peerLoadCache = new Map<
-    string,
-    { fetchedAt: number; load?: { cpuCount?: number; activeTurnCount?: number } }
-  >();
-  const inFlightPeerLoads = new Map<
-    string,
-    Promise<{ cpuCount?: number; activeTurnCount?: number } | undefined>
-  >();
+  const peerProjectCache = new Map<string, { expiresAt: number; lookup: PeerProjectLookup }>();
+  const inFlightPeerProjects = new Map<string, Promise<PeerProjectLookup>>();
+  const peerLoadCache = new Map<string, { fetchedAt: number; load?: FactoryPeerLoad }>();
+  const inFlightPeerLoads = new Map<string, Promise<FactoryPeerLoad | undefined>>();
+  /** Kept after a peer disconnects, so a planned departure still explains its absence. */
+  const lastPeerAvailability = new Map<string, { fetchedAt: number; snapshot?: FactoryAvailabilitySnapshot }>();
+  const inFlightPeerAvailability = new Map<string, Promise<ResolvedFactoryAvailability | undefined>>();
   /**
    * Tracks leases dispatched earlier in the same tick (before `saveIssuesBatch` commits)
    * so sequential multi-dispatch ticks spread across hosts instead of piling onto one host.
@@ -269,44 +347,49 @@ export function createFactoryFederationPlacementService(
   async function resolvePeerProjectCached(
     instanceId: string,
     repositoryKey: string,
-  ): Promise<{ ownerProjectKey: string; availableBackends?: readonly string[] } | undefined> {
+  ): Promise<PeerProjectLookup> {
     const cacheKey = `${instanceId}\0${repositoryKey}`;
     const cached = peerProjectCache.get(cacheKey);
-    const currentNow = now();
-    if (cached && currentNow - cached.fetchedAt < PEER_DISCOVERY_CACHE_TTL_MS) {
-      return cached.project;
+    if (cached && now() < cached.expiresAt) {
+      return cached.lookup;
     }
     const existingInFlight = inFlightPeerProjects.get(cacheKey);
     if (existingInFlight) {
       return await existingInFlight;
     }
     const fetchPromise = (async () => {
+      let lookup: PeerProjectLookup;
+      let ttlMs = PEER_DISCOVERY_CACHE_TTL_MS;
       try {
         const project = await deps.discoverPeerProject(instanceId, repositoryKey);
-        setBoundedCacheEntry(
-          peerProjectCache,
-          cacheKey,
-          { fetchedAt: now(), project },
-          MAX_PEER_PROJECT_CACHE_ENTRIES,
-        );
-        return project;
-      } catch {
-        return undefined;
+        lookup = project
+          ? { reach: "ready", project }
+          : { reach: "no_checkout", detail: "It has no checkout of this repository." };
+      } catch (error) {
+        lookup = classifyFactoryPeerFailure(error);
+        ttlMs = PEER_FAILURE_CACHE_TTL_MS;
       } finally {
         inFlightPeerProjects.delete(cacheKey);
       }
+      setBoundedCacheEntry(
+        peerProjectCache,
+        cacheKey,
+        { expiresAt: now() + ttlMs, lookup },
+        MAX_PEER_PROJECT_CACHE_ENTRIES,
+      );
+      return lookup;
     })();
     inFlightPeerProjects.set(cacheKey, fetchPromise);
     return await fetchPromise;
   }
 
-  async function probePeerLoadCached(
+  async function probeLoadCached(
     instanceId: string,
-  ): Promise<{ cpuCount?: number; activeTurnCount?: number } | undefined> {
-    if (!deps.probePeerLoadStatus) return undefined;
+    probe: (() => Promise<FactoryPeerLoad | undefined>) | undefined,
+  ): Promise<FactoryPeerLoad | undefined> {
+    if (!probe) return undefined;
     const cached = peerLoadCache.get(instanceId);
-    const currentNow = now();
-    if (cached && currentNow - cached.fetchedAt < PEER_LOAD_CACHE_TTL_MS) {
+    if (cached && now() - cached.fetchedAt < PEER_LOAD_CACHE_TTL_MS) {
       return cached.load;
     }
     const existingInFlight = inFlightPeerLoads.get(instanceId);
@@ -314,23 +397,63 @@ export function createFactoryFederationPlacementService(
       return await existingInFlight;
     }
     const probePromise = (async () => {
+      let load: FactoryPeerLoad | undefined;
       try {
-        const load = await deps.probePeerLoadStatus!(instanceId);
-        setBoundedCacheEntry(
-          peerLoadCache,
-          instanceId,
-          { fetchedAt: now(), load },
-          MAX_PEER_LOAD_CACHE_ENTRIES,
-        );
-        return load;
+        load = await probe();
       } catch {
-        return undefined;
+        load = undefined;
       } finally {
         inFlightPeerLoads.delete(instanceId);
       }
+      setBoundedCacheEntry(peerLoadCache, instanceId, { fetchedAt: now(), load }, MAX_PEER_LOAD_CACHE_ENTRIES);
+      return load;
     })();
     inFlightPeerLoads.set(instanceId, probePromise);
     return await probePromise;
+  }
+
+  async function probePeerLoadCached(instanceId: string): Promise<FactoryPeerLoad | undefined> {
+    const probe = deps.probePeerLoadStatus;
+    return await probeLoadCached(instanceId, probe ? async () => await probe(instanceId) : undefined);
+  }
+
+  /**
+   * The owner's plan, resolved with this machine's clock. Silence from a peer
+   * that has a plan never reads as willingness: it falls back to the last plan
+   * received, and otherwise declines new work.
+   */
+  async function resolvePeerAvailability(
+    instanceId: string,
+    connected: boolean,
+  ): Promise<ResolvedFactoryAvailability | undefined> {
+    const read = deps.readPeerAvailability;
+    if (!read) return undefined;
+    const known = lastPeerAvailability.get(instanceId);
+    const resolveKnown = (): ResolvedFactoryAvailability | undefined =>
+      known?.snapshot ? resolveFactoryAvailability(known.snapshot, now()) : undefined;
+    if (!connected) return resolveKnown();
+    if (known && now() - known.fetchedAt < PEER_LOAD_CACHE_TTL_MS) return resolveKnown();
+    const existingInFlight = inFlightPeerAvailability.get(instanceId);
+    if (existingInFlight) return await existingInFlight;
+    const readPromise = (async () => {
+      try {
+        const snapshot = await read(instanceId);
+        setBoundedCacheEntry(
+          lastPeerAvailability,
+          instanceId,
+          { fetchedAt: now(), ...(snapshot ? { snapshot } : {}) },
+          MAX_PEER_LOAD_CACHE_ENTRIES,
+        );
+        return snapshot ? resolveFactoryAvailability(snapshot, now()) : undefined;
+      } catch {
+        return resolveKnown()
+          ?? unknownFactoryAvailability("It did not report whether it is accepting work.");
+      } finally {
+        inFlightPeerAvailability.delete(instanceId);
+      }
+    })();
+    inFlightPeerAvailability.set(instanceId, readPromise);
+    return await readPromise;
   }
 
   async function probeCandidateCpuCapacity(input: {
@@ -394,6 +517,20 @@ export function createFactoryFederationPlacementService(
     return { status: freeSlots > 0 ? "available" : "busy", freeSlots, totalSlots: defaultSlots, sampledAt };
   }
 
+  async function lookUpPeerProject(
+    peer: FactoryPlacementPeerInfo,
+    repositoryKey: string,
+    canDispatch: boolean,
+  ): Promise<PeerProjectLookup> {
+    if (peer.status !== "connected") {
+      return { reach: "disconnected", detail: "It is not connected to this machine." };
+    }
+    const lookup = await resolvePeerProjectCached(peer.instanceId, repositoryKey);
+    return lookup.reach === "ready" && !canDispatch
+      ? { reach: "denied", detail: "Its owner has not granted this machine permission to start work." }
+      : lookup;
+  }
+
   async function discoverCandidates(input: {
     projectKey: string;
     repositoryKey: string;
@@ -413,6 +550,12 @@ export function createFactoryFederationPlacementService(
       machineId: local.machineId,
       machineActiveLeases: localMachineLeases,
     });
+
+    const localResources = hostResources(
+      await probeLoadCached(local.instanceId, deps.probeLocalLoadStatus),
+      now(),
+    );
+    const localAvailability = deps.readLocalAvailability?.();
 
     const candidates: FactoryPlacementCandidateHost[] = [
       {
@@ -434,6 +577,9 @@ export function createFactoryFederationPlacementService(
         cpuCapacity: localCpu,
         activeLeaseCount: byInstance.get(local.instanceId) ?? 0,
         machineActiveLeaseCount: localMachineLeases,
+        reach: "ready",
+        ...(localAvailability ? { availability: resolveFactoryAvailability(localAvailability, now()) } : {}),
+        ...(localResources ? { resources: localResources } : {}),
         ...(input.existingOwningInstanceId === local.instanceId ? { ownsExistingThread: true } : {}),
       },
     ];
@@ -442,16 +588,21 @@ export function createFactoryFederationPlacementService(
     const peerCandidates = await Promise.all(
       peers.map(async (peer): Promise<FactoryPlacementCandidateHost | undefined> => {
         if (!peer.instanceId || peer.instanceId === local.instanceId) return undefined;
-        const canDispatch = peer.status === "connected"
+        const connected = peer.status === "connected";
+        const canDispatch = connected
           && peer.capabilities.includes("turn_control")
           && peer.capabilities.includes("thread_navigation");
-        const peerProject = peer.status === "connected"
-          ? await resolvePeerProjectCached(peer.instanceId, normalizedRepoKey)
-          : undefined;
+        const lookup = await lookUpPeerProject(peer, normalizedRepoKey, canDispatch);
+        const peerProject = lookup.reach === "ready" ? lookup.project : undefined;
+        const [availability, load] = await Promise.all([
+          resolvePeerAvailability(peer.instanceId, connected && lookup.reach !== "denied"),
+          peerProject ? probePeerLoadCached(peer.instanceId) : undefined,
+        ]);
+        const resources = hostResources(load, now());
         const peerMachineLeases = peer.machineId
           ? (byMachine.get(peer.machineId) ?? byInstance.get(peer.instanceId) ?? 0)
           : (byInstance.get(peer.instanceId) ?? 0);
-        const cpuCapacity = peer.status === "connected" && peerProject
+        const cpuCapacity = peerProject
           ? await probeCandidateCpuCapacity({
             instanceId: peer.instanceId,
             isLocal: false,
@@ -480,6 +631,10 @@ export function createFactoryFederationPlacementService(
           cpuCapacity,
           activeLeaseCount: byInstance.get(peer.instanceId) ?? 0,
           machineActiveLeaseCount: peerMachineLeases,
+          reach: lookup.reach,
+          ...(lookup.reach !== "ready" ? { reachDetail: lookup.detail } : {}),
+          ...(availability ? { availability } : {}),
+          ...(resources ? { resources } : {}),
           ...(input.existingOwningInstanceId === peer.instanceId ? { ownsExistingThread: true } : {}),
         };
       }),
@@ -509,6 +664,10 @@ export function createFactoryFederationPlacementService(
       ...(host.isInteractive !== undefined ? { isInteractive: host.isInteractive } : {}),
       cpuAvailable: host.cpuCapacity.status === "available" && (host.cpuCapacity.freeSlots ?? 1) > 0,
       activeLeaseCount: host.activeLeaseCount,
+      ...(host.reach ? { reach: host.reach } : {}),
+      ...(host.reachDetail ? { reachDetail: host.reachDetail } : {}),
+      ...(host.availability ? { availability: host.availability } : {}),
+      ...(host.resources ? { resources: host.resources } : {}),
     }));
   }
 
@@ -606,6 +765,7 @@ export function createFactoryFederationPlacementService(
       ownerLogins: config?.ownerLogins ?? [],
       candidates,
       ...(existingOwningInstanceId ? { existingThreadHostInstanceId: existingOwningInstanceId } : {}),
+      holdForExistingThread: Boolean(input.existingThreadId),
     });
 
     if (!selection.ok) {
@@ -613,6 +773,7 @@ export function createFactoryFederationPlacementService(
         placed: false,
         blockReason: selection.blockReason,
         blockDetail: selection.detail,
+        explanations: selection.explanations,
       };
     }
 
@@ -686,6 +847,7 @@ export function createFactoryFederationPlacementService(
           isContainedOutpost: chosen.isContainedOutpost,
           ...(cpuReservation.requestId ? { cpuCheckoutRequestId: cpuReservation.requestId } : {}),
           refineryEpoch,
+          explanations: selection.explanations,
           ...(result.reusedOwningThread !== undefined ? { reusedOwningThread: result.reusedOwningThread } : {}),
         };
       }
@@ -724,6 +886,7 @@ export function createFactoryFederationPlacementService(
         isContainedOutpost: chosen.isContainedOutpost,
         ...(cpuReservation.requestId ? { cpuCheckoutRequestId: cpuReservation.requestId } : {}),
         refineryEpoch,
+        explanations: selection.explanations,
         ...(remoteResult.reusedOwningThread !== undefined
           ? { reusedOwningThread: remoteResult.reusedOwningThread }
           : {}),

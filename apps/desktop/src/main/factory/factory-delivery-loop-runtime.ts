@@ -728,6 +728,11 @@ function parsePlacementPolicy(raw: unknown, field = "placement"): FactoryPlaceme
   return policy;
 }
 
+function parseOverrideFlag(raw: unknown, field: string): boolean {
+  if (typeof raw !== "boolean") throw new Error(`Invalid Factory delivery loop ${field}.`);
+  return raw;
+}
+
 function parseItemPlacementOverride(raw: unknown, field = "override"): FactoryItemPlacementOverride {
   const input = asRecord(raw);
   if (!isFactoryExecutionTarget(input.executionTarget)) {
@@ -740,6 +745,12 @@ function parseItemPlacementOverride(raw: unknown, field = "override"): FactoryIt
       : {}),
     ...(input.pinnedHostLabel !== undefined
       ? { pinnedHostLabel: requireText(input.pinnedHostLabel, `${field}.pinnedHostLabel`, 256) }
+      : {}),
+    ...(input.takeoverFromInstanceId !== undefined
+      ? { takeoverFromInstanceId: requireText(input.takeoverFromInstanceId, `${field}.takeoverFromInstanceId`, 256) }
+      : {}),
+    ...(input.ignoreSoftAvailability !== undefined
+      ? { ignoreSoftAvailability: parseOverrideFlag(input.ignoreSoftAvailability, `${field}.ignoreSoftAvailability`) }
       : {}),
     ...(input.updatedAt !== undefined ? { updatedAt: parseFiniteNumber(input.updatedAt, `${field}.updatedAt`) } : {}),
   };
@@ -3581,11 +3592,13 @@ export function createFactoryDeliveryLoopRuntime(
       const placementItem = placement ? appliedByIssueId.get(placement.issueId) : undefined;
       const waitingItem = tick.actions.find((action) => action.state === "todo" && action.action === "hold");
       const hadDispatchPlan = tick.actions.some((action) => action.action.startsWith("dispatch_"));
+      const waitsForCapacity = placement?.placementBlockedReason === "no_eligible_host_with_capacity"
+        || placement?.placementBlockedReason === "hosts_not_accepting_work";
       const blockedBy: FactoryDeliveryLoopBlocker | undefined = placement
         ? {
-          check: placement.placementBlockedReason === "no_eligible_host_with_capacity" ? "capacity" : "harness",
+          check: waitsForCapacity ? "capacity" : "harness",
           detail: placementItem?.placementBlockedDetail ?? "No eligible Factory host can start this item.",
-          fix: placement.placementBlockedReason === "no_eligible_host_with_capacity" ? "retry_sync" : "reconnect",
+          fix: waitsForCapacity ? "retry_sync" : "reconnect",
         }
         : deferred ? {
           check: "capacity",

@@ -1,4 +1,5 @@
 import type { FederationConnectionState, FederationPeerRole } from "./contracts/federation";
+import type { ResolvedFactoryAvailability } from "./factory-availability";
 
 export const FACTORY_EXECUTION_TARGETS = [
   "any",
@@ -84,6 +85,17 @@ export interface FactoryItemPlacementOverride {
   executionTarget: FactoryExecutionTarget;
   pinnedInstanceId?: string;
   pinnedHostLabel?: string;
+  /**
+   * Operator decision to stop waiting for the machine that owns this item's
+   * thread. It applies only while that machine is still the owner, so a later
+   * owner is protected again.
+   */
+  takeoverFromInstanceId?: string;
+  /**
+   * Places work despite battery, metered-network and upcoming-departure limits.
+   * It never overrides an owner's own draining or unavailable setting.
+   */
+  ignoreSoftAvailability?: boolean;
   updatedAt?: number;
 }
 
@@ -94,6 +106,9 @@ export const FACTORY_PLACEMENT_BLOCK_REASONS = [
   "external_pr_requires_contained_outpost",
   "pinned_host_unavailable",
   "no_eligible_host_with_capacity",
+  "owning_host_unavailable",
+  "dispatch_unconfirmed",
+  "hosts_not_accepting_work",
 ] as const;
 
 export type FactoryPlacementBlockReason = (typeof FACTORY_PLACEMENT_BLOCK_REASONS)[number];
@@ -173,6 +188,34 @@ export interface FactoryLeaseReclaimResult {
   entries: FactoryLeaseReclaimEntry[];
 }
 
+/** How well the coordinator can see a machine. Never collapse these into "offline". */
+export const FACTORY_PEER_REACH_STATES = [
+  "ready",
+  "disconnected",
+  "stale",
+  "denied",
+  "unsupported",
+  "no_checkout",
+] as const;
+export type FactoryPeerReachState = (typeof FACTORY_PEER_REACH_STATES)[number];
+
+/** Measured resources of one physical machine. */
+export interface FactoryHostResources {
+  sampledAt: number;
+  availableMemoryBytes?: number;
+  totalMemoryBytes?: number;
+  cpuCount?: number;
+  loadAvg1m?: number;
+}
+
+/** Why one machine was or was not chosen for an item. */
+export interface FactoryPlacementExplanation {
+  instanceId: string;
+  instanceLabel: string;
+  outcome: "selected" | "eligible" | "excluded";
+  detail: string;
+}
+
 /** Candidate host snapshot surfaced for placement inspection and UI selectors. */
 export interface FactoryPlacementHostSummary {
   instanceId: string;
@@ -189,4 +232,9 @@ export interface FactoryPlacementHostSummary {
   isInteractive?: boolean;
   cpuAvailable?: boolean;
   activeLeaseCount?: number;
+  reach?: FactoryPeerReachState;
+  /** Operator-facing reason when `reach` is not `ready`. */
+  reachDetail?: string;
+  availability?: ResolvedFactoryAvailability;
+  resources?: FactoryHostResources;
 }

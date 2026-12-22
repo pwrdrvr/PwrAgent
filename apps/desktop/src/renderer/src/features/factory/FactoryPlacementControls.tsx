@@ -201,6 +201,21 @@ export function formatPlacementBlockDisplay(
         targetLabel: "eligible host",
         message: detail ?? "No eligible connected host currently has free CPU capacity.",
       };
+    case "hosts_not_accepting_work":
+      return {
+        targetLabel: "available host",
+        message: detail ?? "Every host that could run this item is declining new work. It starts when one accepts work again.",
+      };
+    case "owning_host_unavailable":
+      return {
+        targetLabel: "owning host",
+        message: detail ?? "The host that owns this item's thread can't be reached. Work waits for it so nothing runs twice.",
+      };
+    case "dispatch_unconfirmed":
+      return {
+        targetLabel: "dispatch confirmation",
+        message: detail ?? "The last dispatch was sent but not confirmed. Work waits for that host to answer so nothing runs twice.",
+      };
   }
 }
 
