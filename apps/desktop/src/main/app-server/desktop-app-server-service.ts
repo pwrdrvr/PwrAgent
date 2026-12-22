@@ -10,6 +10,7 @@ import { WorkflowService } from "../workflows/workflow-service";
 import { createFactoryLaunchRecovery, type FactoryRecoveryOwnerPorts } from "../factory-launch-recovery";
 import { createRecoveryCi } from "../factory-recovery-ci";
 import { recoveryWorktree } from "../factory-recovery-owner";
+import { createFactoryLaunchSpendStorage } from "../storage/factory-admission-storage";
 import { createFactoryRecoveryStorage } from "../storage/factory-recovery-storage";
 import { getResourceCheckoutService } from "../resource-checkouts/checkout-runtime";
 import { allowsForgeRepair, forgeObserverOrder, forgeProviderBlock, readForgeRouting } from "./forge-routing";
@@ -83,6 +84,7 @@ import {
 } from "../factory/factory-local-authority";
 import type { FactoryRun } from "@pwragent/shared/factory-autopilot";
 import { checkedPeerInventory, IncompleteFactoryPeerInventory } from "../factory/factory-setup-inventory";
+import { factorySpentTodayUsd } from "../factory/factory-launch-spend";
 import { factoryModelPlan, operatorProjectSetup, type FactorySetupEnvironment, type FactorySetupOrigin } from "../factory/factory-project-setup";
 import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
 import { defaultInstanceLabel } from "../federation/federation-instance-label";
@@ -5074,6 +5076,7 @@ class DesktopAppServerService {
     return {
       ...env,
       githubEnabled: getDesktopSettingsService().isForgeEnabled("github"),
+      spentTodayUsd: factorySpentTodayUsd(createFactoryLaunchSpendStorage(), projectKey, Date.now()),
       recoveryEnabled: this.isPrAutoDispatchAvailable() && projectAllowsAutoFixKind(rules, "ci-failure")
         && projectAllowsAutoFixKind(rules, "merge-conflict")
         && !findHandsOffMatch(rules, { org: origin?.owner ?? "", repo: origin?.repo ?? "", labels: [] }),

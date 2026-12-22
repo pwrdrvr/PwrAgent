@@ -4,8 +4,6 @@ import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized
 import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
-import { selectFactoryDecisionRoute, type FactoryRiskAutomation } from "@pwragent/shared/factory-landing-risk";
-import { readyDecisionProviders, resolveDecisionModelSettings } from "@pwragent/shared/decision-models";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { isAtlassianMcpConnection } from "@pwragent/shared/atlassian-mcp";
 import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
@@ -14,7 +12,6 @@ import type { getDesktopAppServerService } from "../app-server/desktop-app-serve
 import type { FactoryOwnerPort } from "../federation/owner-access";
 import { getMainLogger } from "../log";
 import type { OpenAIDecisionsService } from "../openai-decisions/openai-decisions-service";
-import { readDecisionProvidersReadiness } from "../openai-decisions/decision-provider-targets";
 import type { OwnerHostServices } from "../owner-host";
 import { mergeFactoryGithubHead } from "./factory-pull-request-actions";
 import { getDesktopConfigStore } from "../settings/desktop-settings-singleton";
@@ -47,11 +44,12 @@ import {
   type ConditionalMergeCoordinator,
   type ConditionalMergeCoordinatorPorts,
 } from "./factory-conditional-merge-coordinator";
+import { factoryDecisionAuthority, type FactoryDecisionSpending } from "./factory-decision-authority";
 import type { EvaluateFactoryReviewCoverage } from "./factory-review-coverage-runtime";
 
 const log = getMainLogger("pwragent:factory-tools");
 
-export interface WireOwnerFactoryToolsOptions {
+export interface WireOwnerFactoryToolsOptions extends FactoryDecisionSpending {
   host: OwnerHostServices;
   registry: DesktopBackendRegistry;
   service: ReturnType<typeof getDesktopAppServerService>;
@@ -64,11 +62,6 @@ export interface WireOwnerFactoryToolsOptions {
   getDeliveryLoop?: () => FactoryDeliveryLoopRuntime | undefined;
   mcpGateway?: Pick<McpConnectionGatewayService, "peekConnectionDiscovery">;
   factoryAutopilotLanding?: FactoryAutopilotLanding;
-  readRiskAutomation?: (projectKey: string, threadRef: string) =>
-    Promise<(FactoryRiskAutomation & { planDigest: string; dailySpendUsd: number }) | undefined>;
-  reserveSpend?: (request: {
-    projectKey: string; threadRef: string; claimId: string; planDigest: string; maxUsd: number; kind: "decision";
-  }) => Promise<(actualUsd: number) => Promise<void>>;
   evaluateReviewCoverage?: EvaluateFactoryReviewCoverage;
   recordTerminalPrLifecycle: (prUrl: string, lifecycle: "closed" | "merged") => void;
   ownerSubscriptions: Set<() => void>;
@@ -301,57 +294,7 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
     });
   };
 
-  const resolveDecisionAuthority: FactoryRiskPorts["resolveDecisionAuthority"] = async (projectKey, threadRef, claimId) => {
-    const { readRiskAutomation, reserveSpend } = options;
-    if (!readRiskAutomation || !reserveSpend) return undefined;
-    const automation = await readRiskAutomation(projectKey, threadRef);
-    if (!automation?.planDigest) return undefined;
-    const ready = readyDecisionProviders(await readDecisionProvidersReadiness(settings));
-    const route = selectFactoryDecisionRoute({
-      ...automation,
-      // Revalidate the enrolled route against the authorized limit. Only a
-      // new invocation needs room for another reservation in today's balance.
-      spendUsd: automation.dailySpendUsd,
-      jevModel: ready.includes("jev") ? resolveDecisionModelSettings(settings.resolveDecisionModelSettings()).jevModel : undefined,
-      openaiReady: ready.includes("openai"),
-    });
-    if ("hold" in route) return route;
-    const expectedApiKeyId = route.provider === "jev"
-      ? settings.resolveDecisionModelSettings().jev?.apiKeyId
-      : settings.resolveOpenAIDecisionsSettings().apiKeyId;
-    if (!expectedApiKeyId) return { hold: "Bind the selected decision provider to the authorized account." };
-    const { planDigest } = automation;
-    let settle: ((actualUsd: number) => Promise<void>) | undefined;
-    let previouslyClaimed = false;
-    return {
-      ...route,
-      expectedApiKeyId,
-      planDigest,
-      remainingUsd: automation.spendUsd,
-      reserved: () => Boolean(settle),
-      previouslyClaimed: () => previouslyClaimed,
-      prepareDispatch: async () => {
-        // The Decisions service checks the actual wire model before admission.
-        const current = await readRiskAutomation(projectKey, threadRef);
-        if (!current || current.planDigest !== planDigest || current.models?.decision !== route.model
-          || !(current.spendUsd > 0) || current.spendUsd < route.maxUsd
-          || route.provider === "jev" && current.jevMaxUsd !== route.maxUsd) throw new Error("Decision authority changed.");
-        try {
-          settle = await reserveSpend({
-            projectKey, threadRef, planDigest, kind: "decision", claimId: `${claimId}:${planDigest}`, maxUsd: route.maxUsd,
-          });
-        } catch (error) {
-          previouslyClaimed = error instanceof Error && error.message === "Factory charge already claimed";
-          throw error;
-        }
-        return () => {};
-      },
-      settle: async (actualUsd) => {
-        if (!settle) throw new Error("Missing Factory decision reservation.");
-        await settle(actualUsd);
-      },
-    };
-  };
+  const resolveDecisionAuthority = factoryDecisionAuthority(settings, options);
   const riskPorts: FactoryRiskPorts = {
     readLivePrSnapshot,
     resolveDecisionAuthority,

@@ -8,6 +8,7 @@ import {
   resolveFactoryProjectAutomation, type FactoryProjectAutomation, type FactoryProjectModelRole,
   type FactoryProjectWorkflowAssignment, type FactoryWorkflowLibrarySnapshot,
 } from "@pwragent/shared/factory-workflow";
+import { isSpendAmount } from "@pwragent/shared/setup-proposal";
 
 export type FactorySetupConfig = {
   tracking?: Readonly<Record<string, boolean>>;
@@ -36,6 +37,11 @@ export function factoryDecisionBinding(
   };
 }
 
+/** Binds one operator-reviewed decision call bound. A new model, account or maximum needs a new approval. */
+export function factoryDecisionCallDigest(model: string, accountRevision: string, maxUsd: number): string {
+  return setupDigest(["decision_calls", model === OPENAI_DECISIONS_MODEL ? "OpenAI" : "Jev", model, accountRevision, maxUsd]);
+}
+
 /** Include referenced presets and snippets but allow other projects to save independently. */
 export function factorySettingsRevision(config: FactorySetupConfig, key: string): string {
   const library = config.workflowLibrary;
@@ -54,17 +60,22 @@ export const modelRoles = Object.keys(modelFields) as FactoryProjectModelRole[];
 export const automationFields = [
   "automation_mode", "automation_paused", "excluded_thread_refs", "repair_authority",
   "merge_authority", "automation_spend_usd", "jev_max_usd", "turn_max_usd", "attested_plan_digest",
+  "decision_call_plan_digest", "decision_call_max_usd",
   ...Object.values(modelFields),
 ];
 
+const isDigest = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 const cost = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0;
 
-export function readProjectAutomation(row: Record<string, unknown>): Pick<FactoryProjectWorkflowAssignment, "automation" | "attestedPlanDigest"> {
+export function readProjectAutomation(row: Record<string, unknown>): Pick<
+  FactoryProjectWorkflowAssignment, "automation" | "attestedPlanDigest" | "decisionCalls"
+> {
   if (!automationFields.some((key) => row[key] !== undefined)) return {};
   const invalid = { automation: { ...resolveFactoryProjectAutomation(), paused: true } };
   const { automation_mode: mode, automation_paused: paused, excluded_thread_refs: excludedThreadRefs,
     repair_authority: repairAuthority, merge_authority: mergeAuthority, automation_spend_usd: spendUsd,
-    jev_max_usd: jevMaxUsd, turn_max_usd: turnMaxUsd, attested_plan_digest: digest } = row;
+    jev_max_usd: jevMaxUsd, turn_max_usd: turnMaxUsd, attested_plan_digest: digest,
+    decision_call_plan_digest: callDigest, decision_call_max_usd: callMaxUsd } = row;
   if ((mode !== "observe" && mode !== "live") || typeof paused !== "boolean"
     || !Array.isArray(excludedThreadRefs) || !excludedThreadRefs.every((ref) => typeof ref === "string" && ref.trim())
     || (repairAuthority !== "ask" && repairAuthority !== "auto_push")
@@ -77,7 +88,7 @@ export function readProjectAutomation(row: Record<string, unknown>): Pick<Factor
     if (typeof value !== "string" || !value.trim() || value.length > 128) return invalid;
     models[role] = value;
   }
-  const attested = typeof digest === "string" && /^[a-f0-9]{64}$/.test(digest);
+  const attested = isDigest(digest);
   return {
     automation: {
       mode, paused, excludedThreadRefs, repairAuthority, mergeAuthority, spendUsd, models,
@@ -85,10 +96,12 @@ export function readProjectAutomation(row: Record<string, unknown>): Pick<Factor
       ...(attested && turnMaxUsd !== undefined ? { turnMaxUsd } : {}),
     },
     ...(attested ? { attestedPlanDigest: digest } : {}),
+    ...(isDigest(callDigest) && isSpendAmount(callMaxUsd)
+      ? { decisionCalls: { planDigest: callDigest, maxUsd: callMaxUsd } } : {}),
   };
 }
 
-export function projectAutomationFields({ automation, attestedPlanDigest }: FactoryProjectWorkflowAssignment) {
+export function projectAutomationFields({ automation, attestedPlanDigest, decisionCalls }: FactoryProjectWorkflowAssignment) {
   const row: Record<string, string | string[] | number | boolean> = {};
   if (!automation) return row;
   Object.assign(row, {
@@ -100,6 +113,10 @@ export function projectAutomationFields({ automation, attestedPlanDigest }: Fact
     row.attested_plan_digest = attestedPlanDigest;
     if (automation.jevMaxUsd !== undefined) row.jev_max_usd = automation.jevMaxUsd;
     if (automation.turnMaxUsd !== undefined) row.turn_max_usd = automation.turnMaxUsd;
+  }
+  if (decisionCalls) {
+    row.decision_call_plan_digest = decisionCalls.planDigest;
+    row.decision_call_max_usd = decisionCalls.maxUsd;
   }
   for (const role of modelRoles) {
     const value = automation.models[role];
@@ -119,5 +136,7 @@ export function raisesProjectAutomation(before: FactoryProjectWorkflowAssignment
     || b.spendUsd > a.spendUsd || (b.jevMaxUsd !== undefined && a.jevMaxUsd !== b.jevMaxUsd)
     || (b.turnMaxUsd !== undefined && a.turnMaxUsd !== b.turnMaxUsd)
     || (next.attestedPlanDigest !== undefined && before?.attestedPlanDigest !== next.attestedPlanDigest)
+    || (next.decisionCalls !== undefined && (before?.decisionCalls?.planDigest !== next.decisionCalls.planDigest
+      || before.decisionCalls.maxUsd !== next.decisionCalls.maxUsd || a.models.decision !== b.models.decision))
     || (next.attestedPlanDigest !== undefined && modelRoles.some((role) => a.models[role] !== b.models[role]));
 }

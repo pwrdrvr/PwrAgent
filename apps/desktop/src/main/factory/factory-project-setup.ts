@@ -8,8 +8,10 @@ import {
   type FactoryProjectAutomation, type FactoryProjectSetupRequest, type FactoryProjectSetupSnapshot,
   type FactoryProjectWorkflowAssignment, type FactoryWorkflowLibrarySnapshot,
 } from "@pwragent/shared/factory-workflow";
+import { OPENAI_FACTORY_DECISION_MAX_USD } from "@pwragent/shared/factory-landing-risk";
+import { isSpendAmount } from "@pwragent/shared/setup-proposal";
 import {
-  factorySettingsRevision, modelRoles, setupDigest, type FactorySetupConfig,
+  factoryDecisionCallDigest, factorySettingsRevision, modelRoles, setupDigest, type FactorySetupConfig,
 } from "../settings/factory-project-automation";
 import { isFactoryProjectTracked } from "./factory-local-authority";
 
@@ -29,6 +31,7 @@ export interface FactorySetupEnvironment {
   githubEnabled?: boolean;
   recoveryEnabled?: boolean;
   decisionRevision?(model?: string): string | undefined;
+  spentTodayUsd?: number;
   owner: Setup["owner"];
   ownership: Setup["ownership"];
   localThreadRefs: string[];
@@ -90,11 +93,40 @@ export function setupRevision(key: string, env: FactorySetupEnvironment, { polic
     policy.source, policy.workflow, policy.autopilot]);
 }
 
+/** The saved decision-call approval, only while it matches the current model, account and bound. */
+function currentDecisionCalls(assignment: Assignment | undefined, env: Pick<FactorySetupEnvironment, "decisionRevision">) {
+  const approval = assignment?.decisionCalls;
+  const model = assignment?.automation?.models.decision;
+  const revision = model && env.decisionRevision?.(model);
+  if (!approval || !model || !revision || !isSpendAmount(approval.maxUsd)
+    || (model === OPENAI_DECISIONS_MODEL && approval.maxUsd !== OPENAI_FACTORY_DECISION_MAX_USD)
+    || factoryDecisionCallDigest(model, revision, approval.maxUsd) !== approval.planDigest) return undefined;
+  return approval;
+}
+
+/** An operator save can keep, turn off or re-price decision calls. It never turns them on. */
+function retainDecisionCalls(
+  before: Assignment | undefined, proposed: Assignment, env: FactorySetupEnvironment, reattest: boolean,
+): Assignment["decisionCalls"] {
+  const kept = proposed.decisionCalls && before?.decisionCalls;
+  if (!kept || proposed.decisionCalls?.planDigest !== kept.planDigest
+    || !currentDecisionCalls({ ...proposed, decisionCalls: kept }, env)) return undefined;
+  const model = proposed.automation?.models.decision;
+  const maxUsd = proposed.automation?.jevMaxUsd;
+  if (!reattest || !model || model === OPENAI_DECISIONS_MODEL || maxUsd === undefined || maxUsd === kept.maxUsd) return kept;
+  const revision = env.decisionRevision?.(model);
+  return revision && isSpendAmount(maxUsd)
+    ? { maxUsd, planDigest: factoryDecisionCallDigest(model, revision, maxUsd) } : undefined;
+}
+
 function applyAttestation(
-  before: Assignment | undefined, proposed: Assignment, plan: Plan, reattest: boolean,
+  before: Assignment | undefined, proposed: Assignment, plan: Plan, reattest: boolean, env: FactorySetupEnvironment,
 ): Assignment {
   const assignment = { ...proposed };
   delete assignment.attestedPlanDigest;
+  const decisionCalls = retainDecisionCalls(before, proposed, env, reattest && !plan.holds.length);
+  if (decisionCalls) assignment.decisionCalls = decisionCalls;
+  else delete assignment.decisionCalls;
   if (!assignment.automation) return assignment;
   const automation = { ...assignment.automation };
   assignment.automation = automation;
@@ -125,7 +157,7 @@ export function projectSetupSnapshot(
   // Runtime eligibility is still checked against the current model plan below.
   const assignment = proposed?.preserveAutomation
     ? { ...selected, ...(current?.attestedPlanDigest ? { attestedPlanDigest: current.attestedPlanDigest } : {}) }
-    : proposed ? applyAttestation(current, selected, plan, proposed.reattestCosts === true) : selected;
+    : proposed ? applyAttestation(current, selected, plan, proposed.reattestCosts === true, env) : selected;
   const effective = proposed ? { ...library, assignments: { ...library.assignments, [projectKey]: assignment } } : library;
   const workflow = resolveEffectiveProjectWorkflow(projectKey, effective, policy.workflow, localOnly);
   const profileWorkflow = resolveEffectiveProjectWorkflow(projectKey, effective, undefined, localOnly);
@@ -137,6 +169,11 @@ export function projectSetupSnapshot(
     delete automation.turnMaxUsd;
     if (assignment.attestedPlanDigest !== plan.digest) plan.holds.push("Preview and confirm the current model costs in Factory setup.");
   }
+  // A missing policy file defaults to off without anyone choosing it. An explicit
+  // off, or a policy that could not be read, still withholds approved calls.
+  const callsOff = localPolicy?.autopilotMode === "off"
+    || (policy.source.found && (policy.autopilot.mode === "off" || policy.source.rawMarkdown === undefined));
+  const decisionCalls = callsOff ? undefined : currentDecisionCalls(assignment, env);
   const excluded = new Set(automation.excludedThreadRefs);
   const eligibleThreadRefs = tracked ? [...new Set(localThreadRefs)].filter((ref) => !excluded.has(ref)) : [];
   const openPrAuthority = factoryOpenPrAuthority(workflow.steps.find((s) => s.kind === "open_pr"));
@@ -165,6 +202,7 @@ export function projectSetupSnapshot(
   });
   return { projectKey, owner, ownership, tracked, eligibleThreadRefs, localPolicy, effectiveMode, assignment,
     requestCeilings: FACTORY_LAUNCH_REQUEST_CEILINGS,
+    ...(decisionCalls ? { decisionCalls } : {}),
     automation, workflow, profileWorkflow, preview, plan, openPrAuthority, revision: setupRevision(projectKey, env, parsed) };
 }
 
@@ -191,7 +229,7 @@ export async function operatorProjectSetup(ports: FactorySetupOwnerPorts, input:
   if (request.reattestCosts && (request.expectedPlanDigest !== preview.plan.digest || preview.plan.holds.length)) {
     throw new Error("Preview the verified model plan again before confirming costs.");
   }
-  const decisionRevision = preview.assignment.attestedPlanDigest
+  const decisionRevision = preview.assignment.attestedPlanDigest || preview.assignment.decisionCalls
     ? env.decisionRevision?.(preview.assignment.automation?.models.decision)
     : undefined;
   const saved = await ports.saveAssignment(

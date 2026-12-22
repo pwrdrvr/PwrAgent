@@ -16,19 +16,26 @@ function amount(usd: number, round = Math.ceil) {
   return micros;
 }
 
+const utcDay = (now: number) => Math.floor(now / 86_400_000);
+
+/** Reserved plus settled charges for the current UTC day. */
+export function factorySpentTodayUsd(store: Pick<ReturnType<typeof createFactoryLaunchSpendStorage>, "used">, project: string, now: number) {
+  return store.used(project, utcDay(now)) / 1_000_000;
+}
+
 export function factoryLaunchSpend(
   store: ReturnType<typeof createFactoryLaunchSpendStorage>,
-  read: (project: string, thread: string) => Promise<{ spendUsd: number; planDigest: string } | undefined>,
+  read: (project: string, thread: string, charge: Pick<Admission, "kind" | "planDigest">) => Promise<{ spendUsd: number; planDigest: string } | undefined>,
   clock = Date.now,
 ) {
-  const day = () => Math.floor(clock() / 86_400_000);
+  const day = () => utcDay(clock());
   return {
     remaining(project: string, dailyUsd: number) {
       return Math.max(0, amount(dailyUsd, Math.floor) - store.used(project, day())) / 1_000_000;
     },
     async reserveSpend({ projectKey, threadRef, claimId, planDigest, maxUsd, kind }: Admission) {
       const reserved = amount(maxUsd);
-      const current = await read(projectKey, threadRef);
+      const current = await read(projectKey, threadRef, { kind, planDigest });
       if (!projectKey || !threadRef || !claimId || !current || !planDigest || planDigest !== current.planDigest
         || !(current.spendUsd > 0)) throw new Error("Factory spending is paused or the provider plan changed");
       const key = createHash("sha256").update(claimId).digest("hex");

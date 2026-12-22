@@ -79,7 +79,7 @@
   margin-inline: 0;
 }
 
-.persona-form input, .persona-form textarea {
+.persona-form input, .persona-form textarea, .persona-spending__amount input {
   min-width: 0;
   padding: 8px;
   font: inherit;
@@ -156,8 +156,28 @@
   gap: 4px;
 }
 
-.persona-diff input {
+.persona-diff input, .persona-spending__choice input {
   accent-color: var(--accent);
+}
+
+.persona-spending, .persona-spending > div {
+  display: grid;
+  gap: 4px;
+}
+
+.persona-spending {
+  gap: 8px;
+}
+
+.persona-spending__choice, .persona-spending__amount {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.persona-spending__amount input {
+  width: 96px;
 }
 
 .persona-diff[data-blocked="true"] {

@@ -234,6 +234,7 @@ function LaunchSummary({ snapshot }: { snapshot: Snapshot }) {
             Repairs · {automation.repairAuthority === "auto_push" ? "Allow pushes" : "Ask"} ·
             Merge · {automation.mergeAuthority === "auto_low" ? "Low risk only" : "Observe"}</p>
           <p>Effective daily limit · ${automation.spendUsd} · Turn guarantee · {usd(automation.turnMaxUsd)} · Jev guarantee · {usd(automation.jevMaxUsd)}</p>
+          <p>Decision calls · {snapshot.decisionCalls ? "Allowed · Up to " + usd(snapshot.decisionCalls.maxUsd) + " each" : "Not separately allowed"}</p>
           <ul>{Object.entries(launchRoles).map(([role, label]) => (
             <li key={role}>{label} · {automation.models[role as keyof typeof launchRoles] || "Unspecified"}</li>
           ))}</ul>

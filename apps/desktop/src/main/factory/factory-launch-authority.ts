@@ -27,12 +27,30 @@ export function factoryLaunchAuthority(ports: Ports) {
       || !Number.isFinite(automation.spendUsd) || automation.spendUsd < 0) return;
     return { ...automation, planDigest: plan.digest };
   }
-  const ledger = factoryLaunchSpend(ports.store, readAutomation);
+  /** Risk and recovery classifications only. This needs neither Semi-auto nor confirmed coding
+   * costs, so it must never admit a coding turn, publication or merge. */
+  async function readDecisionCalls(projectKey: string, threadRef: string) {
+    if (!ports.leaseHeld() || !projectKey || !threadRef) return;
+    const current = await ports.readSetup(projectKey);
+    const { automation, decisionCalls, owner, ownership } = current;
+    if (!decisionCalls || !ports.leaseHeld() || !current.tracked || current.projectKey !== projectKey || !owner.instanceId
+      || !ownership.complete || automation.paused
+      || !current.eligibleThreadRefs.includes(threadRef) || automation.excludedThreadRefs.includes(threadRef)
+      || !Number.isFinite(automation.spendUsd) || !(automation.spendUsd > 0)) return;
+    return {
+      spendUsd: automation.spendUsd, models: { decision: automation.models.decision },
+      jevMaxUsd: decisionCalls.maxUsd, planDigest: decisionCalls.planDigest,
+    };
+  }
+  const ledger = factoryLaunchSpend(ports.store, async (projectKey, threadRef, { kind, planDigest }) => {
+    const calls = kind === "decision" ? await readDecisionCalls(projectKey, threadRef) : undefined;
+    return calls?.planDigest === planDigest ? calls : readAutomation(projectKey, threadRef);
+  });
   return {
     readAutomation,
     reserveSpend: (input: Parameters<typeof ledger.reserveSpend>[0]) => ledger.reserveSpend(input),
     async readRiskAutomation(this: void, projectKey: string, threadRef: string) {
-      const automation = await readAutomation(projectKey, threadRef);
+      const automation = await readDecisionCalls(projectKey, threadRef) ?? await readAutomation(projectKey, threadRef);
       if (!automation) return;
       return { ...automation, dailySpendUsd: automation.spendUsd, spendUsd: ledger.remaining(projectKey, automation.spendUsd) };
     },

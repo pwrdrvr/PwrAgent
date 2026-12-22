@@ -97,7 +97,7 @@ export function desktopSetupProposals(
   const service = createSetupProposalService({
     store, owner, inspect, now: Date.now, alive: isProcessAlive,
     plan: project => reconciler.plan(project),
-    apply: (plan, grants, authorize) => reconciler.apply(plan, grants, authorize),
+    apply: (plan, grants, authorize, spending) => reconciler.apply(plan, grants, authorize, spending),
     origin(thread, project, turnId) {
       if (turnId && registry.getActiveTurnForThread(thread)?.turnId !== turnId) return;
       const row = local(thread, project);

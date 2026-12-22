@@ -87,6 +87,9 @@ export function launchRequest(
     assignment: {
       workflowId: preset.id, openPrAuthority, automation,
       override: { basedOnRevision: preset.revision, steps },
+      // The owner drops this when the decision model or account changes.
+      ...(saved.assignment.workflowId === preset.id && saved.assignment.decisionCalls
+        ? { decisionCalls: saved.assignment.decisionCalls } : {}),
     },
   };
 }

@@ -3,8 +3,8 @@ import { isAbsolute } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import {
-  factorySetupGrants,
-  type FactorySetupGrant, type FactorySetupOutcome, type FactorySetupPlan, type SetupCaller,
+  factorySetupGrants, offeredSetupGrants, setupSpendingError,
+  type FactorySetupGrant, type FactorySpendingApproval, type FactorySetupOutcome, type FactorySetupPlan, type SetupCaller,
   type SetupProposal, type SetupProposalDecision, type SetupProposalOperator, type SetupProposalRequester,
   type SetupThread,
 } from "@pwragent/shared/setup-proposal";
@@ -50,7 +50,9 @@ export interface SetupPorts {
   ): Promise<SetupThread>;
   inspect(thread: SetupThread, project: string): Promise<Candidate | null>;
   plan(project: string): Promise<FactorySetupPlan>;
-  apply(plan: FactorySetupPlan, grants: readonly FactorySetupGrant[], authorize: () => Promise<void>): Promise<FactorySetupOutcome>;
+  apply(
+    plan: FactorySetupPlan, grants: readonly FactorySetupGrant[], authorize: () => Promise<void>, spending?: FactorySpendingApproval,
+  ): Promise<FactorySetupOutcome>;
   resume(proposal: SetupProposal): Promise<void>;
 }
 
@@ -82,7 +84,8 @@ function checkPlan(plan: FactorySetupPlan, project: string) {
   if (plan.projectKey !== project || !plan.head || !plan.revision
     || new Set(plan.requiredGrants).size !== plan.requiredGrants.length
     || plan.requiredGrants.some(grant => !factorySetupGrants.includes(grant))
-    || plan.changes.some(change => !plan.requiredGrants.includes(change.grant))) {
+    || plan.changes.some(change => !plan.requiredGrants.includes(change.grant))
+    || plan.optIns?.some(change => !factorySetupGrants.includes(change.grant) || plan.requiredGrants.includes(change.grant))) {
     throw new Error("Invalid Factory setup scope or grant set.");
   }
 }
@@ -267,10 +270,19 @@ export function createSetupProposalService(ports: SetupPorts): {
     }
     if (input.action !== "approve" || !Array.isArray(input.grants)
       || new Set(input.grants).size !== input.grants.length
-      || input.grants.some(grant => !p.plan.requiredGrants.includes(grant))) throw new Error("Invalid setup grants.");
-    const grants = p.plan.requiredGrants.filter(grant =>
+      || input.grants.some(grant => ![...p.plan.requiredGrants, ...offeredSetupGrants(p.plan)].includes(grant))) {
+      throw new Error("Invalid setup grants.");
+    }
+    const grants = [...p.plan.requiredGrants, ...offeredSetupGrants(p.plan)].filter(grant =>
       input.grants.includes(grant) && !p.plan.prerequisites.some(blocker => blocker.grant === grant));
     if (!grants.length && p.plan.requiredGrants.length) throw new Error("Select at least one unblocked grant.");
+    const { dailyUsd, decisionMaxUsd } = input.spending ?? {};
+    const spending = dailyUsd === undefined && decisionMaxUsd === undefined ? undefined : {
+      ...(dailyUsd === undefined ? {} : { dailyUsd }), ...(decisionMaxUsd === undefined ? {} : { decisionMaxUsd }),
+    };
+    // Refuse before claiming the proposal, so a mistyped amount leaves it open.
+    const problem = setupSpendingError(p.plan, grants, spending);
+    if (problem) throw new Error(problem);
     const applicationId = randomUUID();
     const applicationLease = requireOwner(record).leaseId;
     activeApplications.add(applicationId);
@@ -278,7 +290,7 @@ export function createSetupProposalService(ports: SetupPorts): {
     try {
       record = publish({ ...record, applyingPid: process.pid, applicationId, applicationLease }, { ...p, status: "applying" });
       claimed = true;
-      return await applyReceipt(record, grants);
+      return await applyReceipt(record, grants, spending);
     } finally {
       activeApplications.delete(applicationId);
       // A failed terminal commit can leave this process alive with no task.
@@ -287,10 +299,11 @@ export function createSetupProposalService(ports: SetupPorts): {
     }
   }
 
-  async function applyReceipt(initial: SetupRecord, grants: FactorySetupGrant[]) {
+  async function applyReceipt(initial: SetupRecord, grants: FactorySetupGrant[], spending?: FactorySpendingApproval) {
     let record = initial;
     let p = record.proposal;
     let accepted: SetupProposal["agent"] = null;
+    const approval = { approvedGrants: grants, ...(spending ? { approvedSpending: spending } : {}) };
     const project = p.plan.projectKey;
     const sameLease = () => {
       if (requireOwner(record).leaseId !== initial.applicationLease) throw new Error("Setup ownership changed.");
@@ -326,16 +339,16 @@ export function createSetupProposalService(ports: SetupPorts): {
         if (!agent || !same(agent, created)) throw new SetupBootstrapUncertain();
         accepted = agentRef(agent);
         current();
-        record = publish({ ...record, stamp: agent.stamp }, { ...p, agent: agentRef(agent), approvedGrants: grants });
+        record = publish({ ...record, stamp: agent.stamp }, { ...p, agent: agentRef(agent), ...approval });
         p = record.proposal;
       } else if (grants.length) {
         await authorize();
-        record = publish(record, { ...p, approvedGrants: grants });
+        record = publish(record, { ...p, ...approval });
         p = record.proposal;
       }
       if (grants.length) await authorize();
       current();
-      const outcome = await ports.apply(structuredClone(p.plan), [...grants], authorize);
+      const outcome = await ports.apply(structuredClone(p.plan), [...grants], authorize, spending && { ...spending });
       result = { status: outcome.status, outcome, readbackAt: ports.now() };
     } catch (error) {
       result = error instanceof SetupBootstrapUncertain

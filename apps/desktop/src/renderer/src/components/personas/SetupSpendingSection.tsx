@@ -1,0 +1,103 @@
+import { useState } from "react";
+import {
+  effectiveDailyUsd, offeredSetupGrants, setupSpendingError,
+  type FactorySetupGrant, type FactorySetupPlan, type FactorySpendingApproval, type FactorySpendingGrant,
+} from "@pwragent/shared/setup-proposal";
+
+const providers = { jev: "Jev", openai: "OpenAI" };
+const sources = { repository: "Repository policy", machine: "This machine" };
+
+/** Blank and malformed text stay invalid instead of becoming zero. */
+function amount(text: string) {
+  return /^(?:\d+\.?\d*|\.\d+)$/.test(text.trim()) ? Number(text) : Number.NaN;
+}
+
+function usd(value: number) {
+  return "$" + (Number.isInteger(value * 100) ? value.toFixed(2) : String(value));
+}
+
+/** Spending choices start off. The operator selects each one and enters its amount. */
+export function useSetupSpending(plan: FactorySetupPlan, grants: readonly FactorySetupGrant[]) {
+  const [selected, setSelected] = useState<FactorySpendingGrant[]>([]);
+  const [daily, setDaily] = useState(() => plan.spending ? String(plan.spending.offeredDailyUsd) : "");
+  const [perCall, setPerCall] = useState("");
+  const decision = plan.spending?.decision;
+  const spending: FactorySpendingApproval = {
+    ...(selected.includes("daily_spend") ? { dailyUsd: amount(daily) } : {}),
+    ...(selected.includes("decision_calls") && decision?.bound === "operator" ? { decisionMaxUsd: amount(perCall) } : {}),
+  };
+  return {
+    selected, daily, setDaily, perCall, setPerCall,
+    toggle: (grant: FactorySpendingGrant) => setSelected((prev) => prev.includes(grant)
+      ? prev.filter((item) => item !== grant) : [...prev, grant]),
+    approval: selected.length ? spending : undefined,
+    error: setupSpendingError(plan, [...grants, ...selected], spending),
+  };
+}
+
+export function SetupSpendingSection({ plan, state, editable, busy, approved }: {
+  plan: FactorySetupPlan;
+  state: ReturnType<typeof useSetupSpending>;
+  editable: boolean;
+  busy: boolean;
+  approved?: FactorySpendingApproval;
+}) {
+  const { spending } = plan;
+  if (!spending) return null;
+  const { decision, codingTurns, requestCeilings: ceilings } = spending;
+  const offered = offeredSetupGrants(plan);
+  const selected = (grant: FactorySpendingGrant) => state.selected.includes(grant);
+  const entered = selected("daily_spend") ? amount(state.daily) : spending.currentDailyUsd;
+  const effective = Number.isFinite(entered) ? effectiveDailyUsd(spending, entered) : undefined;
+  const narrower = spending.limits.filter((limit) => limit.usd < entered);
+  const held = (grant: FactorySpendingGrant) => spending.holds.filter((hold) => hold.grant === grant)
+    .map(({ reason }) => <div key={reason}>Unavailable · {reason}</div>);
+  const choice = (grant: FactorySpendingGrant, label: string) => editable && offered.includes(grant)
+    ? <label className="persona-spending__choice">
+      <input type="checkbox" checked={selected(grant)} disabled={busy} onChange={() => state.toggle(grant)} />{label}
+    </label>
+    : <span>{label}</span>;
+  return (
+    <section className="persona-spending" aria-label="Spending">
+      <strong>Spending</strong>
+      <div>
+        {choice("daily_spend", "Set a daily limit for this project")}
+        {editable && selected("daily_spend") && <label className="persona-spending__amount">
+          Daily limit (USD)
+          <input inputMode="decimal" value={state.daily} disabled={busy} onChange={(event) => state.setDaily(event.target.value)} />
+        </label>}
+        <div>Current limit · {usd(spending.currentDailyUsd)}{spending.currentDailyUsd > 0 ? " per day" : " · No spending allowed"}</div>
+        {approved?.dailyUsd !== undefined && <div>Approved limit · {usd(approved.dailyUsd)} per day</div>}
+        {editable && effective !== undefined && narrower.map((limit) => <div key={limit.source}>
+          {sources[limit.source]} allows {usd(limit.usd)} · {usd(effective)} per day applies
+        </div>)}
+        <div>All approved models on this project share the limit. It resets at 00:00 UTC.</div>
+        {held("daily_spend")}
+      </div>
+      <div>
+        {decision?.enabled ? <span>Decision calls are allowed</span> : choice("decision_calls", "Allow decision calls")}
+        {decision && <div>{providers[decision.provider]} · <code>{decision.model}</code> · Account <code>{decision.account}</code></div>}
+        {editable && selected("decision_calls") && decision?.bound === "operator" && <label className="persona-spending__amount">
+          Most one call can cost (USD)
+          <input inputMode="decimal" value={state.perCall} disabled={busy} onChange={(event) => state.setPerCall(event.target.value)} />
+        </label>}
+        {decision?.maxUsd !== undefined && <div>Per-call maximum · {usd(decision.maxUsd)}</div>}
+        {approved?.decisionMaxUsd !== undefined && <div>Approved per-call maximum · {usd(approved.decisionMaxUsd)}</div>}
+        {decision?.bound === "operator" && <div>
+          Jev doesn’t report what a call costs, so each call counts at your maximum. If a call costs more, the daily limit can be exceeded.
+        </div>}
+        {decision && <div>A call that would pass the daily limit is held before it’s sent. No other provider is used instead.</div>}
+        {decision && <div>Decision calls also assess risk for merges you’ve already approved. They don’t allow new merges.</div>}
+        {held("decision_calls")}
+      </div>
+      <div>
+        <div>Coding turns · {codingTurns.confirmed
+          ? "Costs confirmed. They share this limit, up to " + usd(codingTurns.maxUsd ?? 0) + " counted per turn. A running turn isn’t stopped at that amount."
+          : "Costs not confirmed. They stay held."}</div>
+        <div>Up to {ceilings.threadsPerProjectDay} threads per day, each with {ceilings.turnsPerThreadDay} turns
+          and {ceilings.decisionsPerThreadDay} decision calls.</div>
+        <div>Limits set in your provider account aren’t visible here and may stop calls sooner.</div>
+      </div>
+    </section>
+  );
+}

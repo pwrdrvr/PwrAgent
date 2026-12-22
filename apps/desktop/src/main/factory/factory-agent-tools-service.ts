@@ -384,6 +384,8 @@ export async function handleFactoryProjectSetup(
     workflowId: preset.id,
     openPrAuthority: args.openPrAuthority ?? previous?.openPrAuthority,
     ...(automation ? { automation } : {}),
+    // Keep the operator's approval. A changed model or account drops it below; an Agent cannot supply one.
+    ...(previous?.decisionCalls ? { decisionCalls: previous.decisionCalls } : {}),
     ...(args.steps ? { override: { basedOnRevision: preset.revision, steps: normalizeWorkflowSteps(args.steps) } } : {}),
   };
   const proposed = projectSetupSnapshot(projectKey, environment, project, {
