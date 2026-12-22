@@ -615,20 +615,26 @@ describe("automation working directory picker against an owner index", () => {
 
   it("drops a rejection for a query that a newer one has replaced", async () => {
     const stale = Promise.withResolvers<void>();
-    const list = await openPicker(owner({
+    const read = owner({
       "late@": async () => {
         await stale.promise;
         throw new Error(rawRejection);
       },
-    }));
+    });
+    const list = await openPicker(read);
     await waitFor(() => expect(names(list).length).toBeGreaterThan(0));
     const input = screen.getByPlaceholderText("Find a directory");
     fireEvent.change(input, { target: { value: "late" } });
+    // The owner has the request before a newer query replaces it; a query
+    // replaced in the same tick is never sent.
+    await waitFor(() => expect(read.mock.calls.some(([request]) => request.query.kind === "directory-index"
+      && request.query.filter === "late")).toBe(true));
     fireEvent.change(input, { target: { value: "project-05" } });
     await waitFor(() => expect(names(list)).toHaveLength(10));
     await act(async () => {
       stale.resolve();
-      await Promise.resolve();
+      // The rejection passes through the gate, the mock and the hook first.
+      await new Promise(resolve => setTimeout(resolve, 0));
     });
     expect(screen.queryByRole("alert")).toBeNull();
     expect(names(list)).toHaveLength(10);
