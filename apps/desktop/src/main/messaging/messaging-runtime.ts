@@ -517,6 +517,8 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
   private previewScopesChangedUnsubscribe?: () => void;
   private controllers: MessagingController[] = [];
   private readonly namedConnections = new Map<string, DesktopMessagingRuntime>();
+  /** The revoke in progress for each binding id; see `revokeBinding`. */
+  private readonly bindingRevokes = new Map<string, Promise<BindingRevokeResult>>();
   private readonly desiredConnections = new Map<string, string>();
   private connectionConfigRevision = 0;
   private latestConfigApplyRevision = 0;
@@ -1703,11 +1705,38 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
     return { revoked: false, notifiedPlatform: false };
   }
 
+  /**
+   * Revoke one binding at a time. This window's Unbind, a peer's, an archive
+   * and a settle can all ask for the same binding at once. Each waits for the
+   * one before it and re-reads the binding, so only the first retires it and
+   * posts "Thread detached"; the rest read as already gone.
+   */
   private async revokeBinding(
     binding: MessagingBindingRecord,
     origin: BindingRevokeRequest["origin"],
     store = this.bindingStore(),
     notify = true,
+  ): Promise<BindingRevokeResult> {
+    const previous = this.bindingRevokes.get(binding.id);
+    const turn = (async () => {
+      await previous?.catch(() => undefined);
+      const current = await store.getBinding(binding.id);
+      if (!current || current.revokedAt) return { revoked: false, notifiedPlatform: false };
+      return await this.retireBinding(current, origin, store, notify);
+    })();
+    this.bindingRevokes.set(binding.id, turn);
+    try {
+      return await turn;
+    } finally {
+      if (this.bindingRevokes.get(binding.id) === turn) this.bindingRevokes.delete(binding.id);
+    }
+  }
+
+  private async retireBinding(
+    binding: MessagingBindingRecord,
+    origin: BindingRevokeRequest["origin"],
+    store: MessagingStoreLike,
+    notify: boolean,
   ): Promise<BindingRevokeResult> {
     const notifiedPlatform = notify && await this.dispatchRevokeToControllers(binding);
     if (!notifiedPlatform) {
@@ -1764,8 +1793,7 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
         for (const binding of bindings) {
           if (binding.channel.connectionId !== id) continue;
           if (!bindingMatchesFederationTarget(binding, request.federationTarget)) continue;
-          await this.revokeBinding(binding, request.origin, store, false);
-          count++;
+          if ((await this.revokeBinding(binding, request.origin, store, false)).revoked) count++;
         }
         return count;
       }) ?? 0;
@@ -1818,8 +1846,7 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
           if (binding.channel.connectionId !== id) continue;
           if (!bindingMatchesFederationTarget(binding, request.federationTarget)) continue;
           if (!targetKeys.has(buildThreadIdentityKey(binding.backend, binding.threadId))) continue;
-          await this.revokeBinding(binding, request.origin, store, false);
-          count++;
+          if ((await this.revokeBinding(binding, request.origin, store, false)).revoked) count++;
         }
         return count;
       }) ?? 0;

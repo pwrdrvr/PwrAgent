@@ -4591,6 +4591,185 @@ describe("DesktopMessagingRuntime", () => {
       // The binding that drives a peer's thread is never this Unbind's to take.
       expect(local.values.activeAfter).toContain("binding-peer-thread");
     });
+
+    // Model: a binding is a chip on a thread while it is active, matches the
+    // thread and does not drive a peer's thread. An Unbind, from this window
+    // or a peer's, revokes exactly a chip of the thread it names, posts one
+    // "Thread detached" per revoke, and the chips then match the model.
+    type ModelThread = { backend: "codex" | "claude"; threadId: string };
+    const MODEL_THREADS: ModelThread[] = [
+      { backend: "codex", threadId: "t1" },
+      { backend: "codex", threadId: "t2" },
+      { backend: "claude", threadId: "t1" },
+    ];
+    type Via = "local" | "federated";
+    type ModelCommand =
+      | { kind: "bind"; thread: number; peer: boolean }
+      | { kind: "unbind"; via: Via; binding: number; thread: number }
+      | { kind: "concurrent"; vias: [Via, Via]; binding: number; thread: number }
+      | { kind: "archive"; thread: number }
+      | { kind: "archiveDuringUnbind"; via: Via; binding: number; thread: number }
+      | { kind: "read" };
+
+    async function replayUnbindModel(commands: ModelCommand[]) {
+      const { runtime, adapter } = await createRuntimeHarness();
+      await runtime.start();
+      const { getDesktopMessagingStore } = await import("../messaging/desktop-messaging-store");
+      const { buildNavigationIndexMessagingBindings } = await import("../messaging/messaging-bindings-snapshot");
+      const { FederationRouter } = await import("../federation/federation-router");
+      const { FederationRpcEndpoint } = await import("../federation/federation-rpc");
+      const { FEDERATION_BACKEND_METHOD_CAPABILITIES, FederationRemoteBackendClient, registerFederationBackendHandlers } =
+        await import("../federation/federation-backend-bridge");
+      const { revokeOwnedThreadMessagingBinding, revokePeerThreadMessagingBinding } =
+        await import("../messaging/thread-binding-revoke");
+      const { unbindRemoteThreadMessagingBinding } = await import("../messaging/thread-binding-revoke-federation");
+      const store = getDesktopMessagingStore();
+      const router = new FederationRouter({ localInstanceId: "owner", methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES });
+      const rpc = new FederationRpcEndpoint({ localInstanceId: "viewer", remoteInstanceId: "owner",
+        sendEnvelope: (envelope) => { void router.routeEnvelope({ envelope, sourcePeerId: "viewer" }); } });
+      router.registerConnection({ peerId: "viewer", capabilities: ["turn_control"],
+        sendEnvelope: (envelope) => { rpc.receiveEnvelope(envelope); } });
+      registerFederationBackendHandlers({ router, backend: {
+        revokeThreadMessagingBindingV1: (forwarded: Parameters<typeof revokePeerThreadMessagingBinding>[1]) =>
+          revokePeerThreadMessagingBinding(runtime, forwarded),
+      } as never });
+      const owner = { scope: "remote", instanceId: "owner" } as const;
+      const viewer = {
+        connectedPeerTargets: () => [{ target: owner, capabilities: ["messaging_binding_revoke_v1", "turn_control"] as const }],
+        remoteBackend: () => new FederationRemoteBackendClient(rpc),
+      };
+      const unbind = async (via: Via, request: { bindingId: string; backend: ModelThread["backend"]; threadId: string }) =>
+        via === "local"
+          ? (await revokeOwnedThreadMessagingBinding(runtime, request, "ui")).revoked
+          : (await unbindRemoteThreadMessagingBinding({ ...request, federationTarget: owner }, owner, viewer)).revoked;
+
+      const model = new Map<string, { thread: number; peer: boolean; active: boolean }>();
+      const ids: string[] = [];
+      const shown = (id: string, thread: number) => {
+        const binding = model.get(id);
+        if (!binding?.active || binding.peer) return false;
+        const at = MODEL_THREADS[binding.thread]!;
+        const asked = MODEL_THREADS[thread]!;
+        return at.threadId === asked.threadId && at.backend === asked.backend;
+      };
+      const pick = (index: number) => (ids.length === 0 || index >= ids.length ? "binding:missing" : ids[index]!);
+      let expectedDetached = 0;
+      const detached = () => adapter.delivered
+        .filter((intent) => (intent as { title?: string }).title === "Thread detached").length;
+
+      async function check(label: string) {
+        const rows = MODEL_THREADS.map((thread) => ({ id: thread.threadId, source: thread.backend }));
+        const chips = await buildNavigationIndexMessagingBindings(rows as never);
+        const actual = Object.fromEntries(MODEL_THREADS.map((thread) => [`${thread.backend}:${thread.threadId}`,
+          (chips.get(`${thread.backend}:${thread.threadId}`) ?? []).map((chip) => chip.bindingId).sort()]));
+        const expected = Object.fromEntries(MODEL_THREADS.map((thread, index) => [`${thread.backend}:${thread.threadId}`,
+          ids.filter((id) => shown(id, index)).sort()]));
+        expect({ label, chips: actual, detached: detached() }).toEqual({ label, chips: expected, detached: expectedDetached });
+      }
+
+      try {
+        for (const [step, command] of commands.entries()) {
+          const label = `${step}: ${JSON.stringify(command)}`;
+          if (command.kind === "bind") {
+            const id = `binding-${ids.length}`;
+            const thread = MODEL_THREADS[command.thread]!;
+            await store.upsertBinding({
+              id,
+              channel: { channel: "telegram", conversation: { kind: "topic", id: `topic-${ids.length}`, title: `Topic ${ids.length}` } },
+              backend: thread.backend,
+              threadId: thread.threadId,
+              ...(command.peer
+                ? { federatedThread: { ...thread, target: { scope: "remote" as const, instanceId: "peer-mini" } } }
+                : {}),
+              authorizedActorIds: ["user-1"],
+              createdAt: ids.length + 1,
+              updatedAt: ids.length + 1,
+            });
+            ids.push(id);
+            model.set(id, { thread: command.thread, peer: command.peer, active: true });
+          } else if (command.kind === "unbind") {
+            const id = pick(command.binding);
+            const expected = shown(id, command.thread);
+            const thread = MODEL_THREADS[command.thread]!;
+            expect({ label, revoked: await unbind(command.via, { bindingId: id, ...thread }) })
+              .toEqual({ label, revoked: expected });
+            if (expected) {
+              model.get(id)!.active = false;
+              expectedDetached += 1;
+            }
+            await check(label);
+          } else if (command.kind === "concurrent") {
+            const id = pick(command.binding);
+            const expected = shown(id, command.thread);
+            const thread = MODEL_THREADS[command.thread]!;
+            const results = await Promise.all(command.vias.map((via) => unbind(via, { bindingId: id, ...thread })));
+            // Two windows asking at once: one revoke, one "already gone".
+            expect({ label, revokes: results.filter(Boolean).length }).toEqual({ label, revokes: expected ? 1 : 0 });
+            if (expected) {
+              model.get(id)!.active = false;
+              expectedDetached += 1;
+            }
+            await check(label);
+          } else if (command.kind === "archive" || command.kind === "archiveDuringUnbind") {
+            const thread = MODEL_THREADS[command.thread]!;
+            const archive = runtime.requestBindingRevokeAllForThread({ ...thread, origin: "thread-archive" });
+            if (command.kind === "archiveDuringUnbind") {
+              // Either may retire the chip first; together they retire it once.
+              const [, archived] = await Promise.all([unbind(command.via, { bindingId: pick(command.binding), ...thread }), archive]);
+              expect({ label, notifiedAtMost: archived.revokedCount <= ids.filter((id) => shown(id, command.thread)).length })
+                .toEqual({ label, notifiedAtMost: true });
+            } else {
+              await archive;
+            }
+            for (const id of ids) {
+              if (shown(id, command.thread)) {
+                model.get(id)!.active = false;
+                expectedDetached += 1;
+              }
+            }
+            await check(label);
+          } else {
+            await check(label);
+          }
+        }
+        await check("final");
+      } finally {
+        await runtime.stop();
+      }
+    }
+
+    const modelCommand: fc.Arbitrary<ModelCommand> = fc.oneof(
+      fc.record({ kind: fc.constant("bind" as const), thread: fc.nat({ max: 2 }), peer: fc.boolean() }),
+      fc.record({ kind: fc.constant("unbind" as const), via: fc.constantFrom<Via>("local", "federated"),
+        binding: fc.nat({ max: 4 }), thread: fc.nat({ max: 2 }) }),
+      fc.record({ kind: fc.constant("concurrent" as const),
+        vias: fc.tuple(fc.constantFrom<Via>("local", "federated"), fc.constantFrom<Via>("local", "federated")),
+        binding: fc.nat({ max: 4 }), thread: fc.nat({ max: 2 }) }),
+      fc.record({ kind: fc.constant("archive" as const), thread: fc.nat({ max: 2 }) }),
+      fc.record({ kind: fc.constant("archiveDuringUnbind" as const), via: fc.constantFrom<Via>("local", "federated"),
+        binding: fc.nat({ max: 4 }), thread: fc.nat({ max: 2 }) }),
+      fc.constant({ kind: "read" as const }),
+    );
+
+    // Shrunk counterexamples. Before revokes queued per binding, two requests
+    // for one chip both read it active, both reported a revoke and both
+    // posted "Thread detached".
+    it.each<[string, ModelCommand[]]>([
+      ["two clicks in this window", [{ kind: "bind", thread: 2, peer: false },
+        { kind: "concurrent", vias: ["local", "local"], binding: 0, thread: 2 }]],
+      ["this window and a peer's at once", [{ kind: "bind", thread: 0, peer: false },
+        { kind: "concurrent", vias: ["local", "federated"], binding: 0, thread: 0 }]],
+      ["a peer's Unbind during an archive", [{ kind: "bind", thread: 1, peer: false },
+        { kind: "archiveDuringUnbind", via: "federated", binding: 0, thread: 1 }]],
+    ])("retires a chip once for %s", async (_name, commands) => {
+      await replayUnbindModel(commands);
+    });
+
+    it("revokes exactly the named thread's chips across binds, Unbinds and archives", async () => {
+      await fc.assert(fc.asyncProperty(fc.array(modelCommand, { minLength: 1, maxLength: 12, size: "max" }), replayUnbindModel), {
+        numRuns: Number(process.env.MBT_RUNS ?? 5),
+      });
+    }, 120_000);
   });
 
   it.each(["detach", "archive"] as const)("lists and revokes offline named bindings on %s", async (action) => {
