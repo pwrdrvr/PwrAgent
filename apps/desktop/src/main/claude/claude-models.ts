@@ -435,7 +435,12 @@ export async function readClaudeCatalog(params: {
       const [commands, context] = await Promise.all([
         session.supportedCommands(),
         // Summary detail answers locally, without token-count requests.
-        session.getContextUsage({ detail: "summary" }).catch(() => undefined),
+        session.getContextUsage({ detail: "summary" }).catch((error: unknown) => {
+          claudeModelLog.warn("Claude did not list its skills; using the skill folders alone", {
+            cwd: params.cwd, error: error instanceof Error ? error.message : String(error),
+          });
+          return undefined;
+        }),
       ]);
       return { commands, skills: context?.skills?.skillFrontmatter ?? [] };
     },
