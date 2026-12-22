@@ -222,6 +222,46 @@ it("keeps a required full refresh when a second viewer joins after a turn evicts
   }
 });
 
+it("keeps archive work scoped when a newer Pinned head sees an added active thread", async () => {
+  const provider = vi.spyOn(ArchiveCleanupTransport.prototype, "userAgent", "get").mockReturnValue("codex_cli_rs/0.179.0");
+  const f = await fixture();
+  try {
+    const probes: string[][] = [];
+    f.transport.listReply = ({ includedThreadIds }) => {
+      if (!includedThreadIds) return undefined;
+      probes.push([...includedThreadIds].sort());
+      return { result: { data: [], nextCursor: includedThreadIds.length === 1 ? "obsolete-partial" : null } };
+    };
+    f.transport.holdNextListing(true);
+    const viewer = connectPinnedViewer(f);
+    expect((await viewer.read(["target"])).threads.map(({ id }) => id)).toEqual(["target"]);
+    await f.transport.whenListing(true);
+
+    f.transport.rows!.active.push({ id: "new-active", cwd: "/fixture/project" });
+    const observed = Promise.withResolvers<void>();
+    const off = f.registry.onEvent(({ notification }) => {
+      if (notification.method === "thread/started") observed.resolve();
+    });
+    try {
+      f.transport.emitNotification({ method: "thread/started", params: { thread: { id: "new-active", name: "New active", cwd: "/fixture/project" } } });
+      await observed.promise;
+    } finally { off(); }
+    const inventory = await f.client.listThreads({ cacheOnlyArchivedMetadata: true, enrichDirectories: false });
+    expect(inventory.map(({ id }) => id).sort()).toEqual(["new-active", "target"]);
+    expect((await localPins(f, ["target"])).entries.map(({ row }) => row.id)).toEqual(["target"]);
+    f.transport.releaseListings(true);
+    await waitForCondition(() => f.cursors().length > 1);
+    await flushAsync();
+    expect({ probes, archivePages: f.cursors() }).toEqual({
+      probes: [["target"], ["new-active", "target"]],
+      archivePages: [undefined, undefined],
+    });
+  } finally {
+    await f.close();
+    provider.mockRestore();
+  }
+});
+
 function addClaudeNavigationRows(f: Awaited<ReturnType<typeof fixture>>, count: number) {
   const read = f.overlay.readNavigationQueryIndex.bind(f.overlay);
   const claudeRows = Array.from({ length: count }, (_, i) => ({

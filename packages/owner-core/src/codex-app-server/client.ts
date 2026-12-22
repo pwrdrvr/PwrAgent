@@ -8849,6 +8849,8 @@ type RawThreadInventory = ThreadPageWalk<RawCodexThreadSummary> & {
   completeArchiveMetadata: boolean;
 };
 
+type PinnedArchiveDisplayReaders = Map<"all" | "codex", { ids: ReadonlySet<string>; fallback: () => void }>;
+
 function matchesArchiveMetadataScope(payload: unknown, filter?: string): boolean {
   const params = asRecord(payload);
   return params?.archived === true && params.searchTerm === (filter?.trim() || undefined);
@@ -9097,7 +9099,7 @@ export class CodexAppServerClient {
   private pinnedArchiveDisplayCheck?: {
     ids: ReadonlySet<string>;
     checkedAt?: number;
-    fallbacks: Map<"all" | "codex", () => void>;
+    readers: PinnedArchiveDisplayReaders;
   };
   private initialized = false;
   private skillExtraRoots?: { roots: readonly string[]; registered: boolean };
@@ -11579,13 +11581,23 @@ export class CodexAppServerClient {
       this.archivedThreadMetadataScheduledByFilter.clear();
       this.archivedMetadataFailures.clear();
       this.pinnedArchiveDisplayCheck = undefined;
-      // A thread can be archived and restored between active observations.
-      // Reuse fresh display metadata only if it overlaps no current active ID.
-      if (typeof scope !== "object" || !unfiltered || !this.isArchivedThreadMetadataFresh(unfiltered.refreshedAt)) return;
+      if (typeof scope !== "object") return;
+      // Complete active additions can hide a restore. Discard the old archive
+      // check, but carry the raw active census forward if the owner just
+      // published that exact complete inventory. Only the census survives.
+      const observed = this.pinnedArchiveActiveIds;
+      let unmatched = observed?.generation === this.activeThreadListingGeneration - 1 ? new Set(observed.ids) : undefined;
+      let reusableMetadata = this.isArchivedThreadMetadataFresh(unfiltered?.refreshedAt) ? unfiltered : undefined;
+      if (!unmatched && !reusableMetadata) return;
       for (const id of scope.activeThreadIds) {
-        if (unfiltered.rows.has(id)) return;
+        if (unmatched && !unmatched.delete(id)) unmatched = undefined;
+        if (reusableMetadata?.rows.has(id)) reusableMetadata = undefined;
+        if (!unmatched && !reusableMetadata) return;
       }
-      this.archivedThreadMetadataByFilter.set("", unfiltered);
+      if (observed && unmatched?.size === 0) {
+        this.pinnedArchiveActiveIds = { ids: observed.ids, generation: this.activeThreadListingGeneration };
+      }
+      if (reusableMetadata) this.archivedThreadMetadataByFilter.set("", reusableMetadata);
     }
   }
 
@@ -11957,19 +11969,25 @@ export class CodexAppServerClient {
     const previous = this.pinnedArchiveDisplayCheck;
     const cached = this.archivedThreadMetadataByFilter.get("");
     if ([...ids].some((id) => cached?.rows.has(id))) return false;
-    if (previous && [...ids].every((id) => previous.ids.has(id))) {
-      if (previous.checkedAt === undefined) {
-        // A turn can replace this scope's active observation while leaving the
-        // probe valid. Request fallback through the most recent reader in
-        // each scope, as the registry can refuse an evicted observation.
-        previous.fallbacks.set(scope, fallback);
-        return true;
-      }
-      if (this.isArchivedThreadMetadataFresh(previous.checkedAt)) return true;
+    if (previous && previous.checkedAt === undefined) {
+      // Keep the latest observation per scope. The in-flight reply can answer
+      // subsets; wider observations share one follow-up after it settles.
+      previous.readers.set(scope, { ids, fallback });
+      return true;
     }
-    if (previous && previous.checkedAt === undefined) return false;
+    if (previous && this.isArchivedThreadMetadataFresh(previous.checkedAt)
+      && [...ids].every((id) => previous.ids.has(id))) return true;
 
-    const check: NonNullable<typeof this.pinnedArchiveDisplayCheck> = { ids, fallbacks: new Map([[scope, fallback]]) };
+    this.schedulePinnedArchiveDisplayCheck(ids, new Map([[scope, { ids, fallback }]]), diagnostics);
+    return true;
+  }
+
+  private schedulePinnedArchiveDisplayCheck(
+    ids: ReadonlySet<string>,
+    readers: PinnedArchiveDisplayReaders,
+    diagnostics: JsonRpcObserverDiagnostics,
+  ): void {
+    const check: NonNullable<typeof this.pinnedArchiveDisplayCheck> = { ids, readers };
     this.pinnedArchiveDisplayCheck = check;
     const server = this.serverGeneration;
     setTimeout(() => {
@@ -11977,12 +11995,26 @@ export class CodexAppServerClient {
         && this.initialized && !this.pendingCloses && !this.retired && !this.isAuthenticationRequired();
       const finish = (overlap?: ReadonlySet<string>) => {
         if (!current()) return;
-        if (overlap?.size === 0) check.checkedAt = Date.now();
-        else {
+        if (overlap?.size !== 0) {
           this.pinnedArchiveDisplayCheck = undefined;
-          for (const requestFullRefresh of check.fallbacks.values()) requestFullRefresh();
+          for (const reader of readers.values()) reader.fallback();
+          return;
         }
-        check.fallbacks.clear();
+
+        check.checkedAt = Date.now();
+        const followUpIds = new Set<string>();
+        const followUpReaders: typeof readers = new Map();
+        for (const [scope, reader] of readers) {
+          if ([...reader.ids].every((id) => ids.has(id))) continue;
+          for (const id of reader.ids) followUpIds.add(id);
+          followUpReaders.set(scope, reader);
+        }
+        readers.clear();
+        if (followUpIds.size > CODEX_THREAD_DISCOVERY_PAGE_SIZE) {
+          for (const reader of followUpReaders.values()) reader.fallback();
+        } else if (followUpIds.size) {
+          this.schedulePinnedArchiveDisplayCheck(followUpIds, followUpReaders, diagnostics);
+        }
       };
       if (!current() || this.shouldDeferArchivedThreadMetadataRefresh()) {
         if (this.pinnedArchiveDisplayCheck === check) this.pinnedArchiveDisplayCheck = undefined;
@@ -11992,7 +12024,6 @@ export class CodexAppServerClient {
         ...diagnostics, callerReason: `${diagnostics.callerReason}:pinned-archive-display-check`,
       })).then(finish, () => finish());
     }, 0);
-    return true;
   }
 
   /** Request display metadata for an active observation the caller already has. */
