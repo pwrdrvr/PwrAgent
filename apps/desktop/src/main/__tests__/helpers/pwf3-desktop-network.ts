@@ -327,7 +327,7 @@ export function legacyClient({ owner, first, last, gateway }: Graph, embedded: b
   registerFederationBackendHandlers({
     router, backend: owner.desktop.backend as Parameters<typeof registerFederationBackendHandlers>[0]["backend"],
     ownerHost: () => ownerCapabilities(owner.desktop.registry), envelopeAuthority: owner.engine.envelopeAuthority,
-    durableTurnRequests: owner.desktop.durableTurns,
+    detailAuthority: owner.engine.detailAuthority, durableTurnRequests: owner.desktop.durableTurns,
   });
   return { engine: new FederationRemoteBackendClient(rpc, transform), capabilities, router, rpc, relay };
 }
