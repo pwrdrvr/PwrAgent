@@ -5,6 +5,13 @@ import {
   requiredPackagedRuntimeFiles,
 } from "./asar-entry-paths.mjs";
 
+const x509PeerFiles = [
+  "/node_modules/@peculiar/asn1-schema/package.json",
+  "/node_modules/@peculiar/asn1-schema/build/index.js",
+  "/node_modules/asn1js/package.json",
+  "/node_modules/asn1js/build/index.js",
+].map((entry) => ({ entry, unpacked: false }));
+
 describe("ASAR entry paths", () => {
   it("normalizes Windows separators for platform-independent checks", () => {
     const listing = normalizeAsarListing([
@@ -56,6 +63,7 @@ describe("ASAR entry paths", () => {
         entry: "/node_modules/node-pty/build/Release/conpty_console_list.node",
         unpacked: true,
       },
+      ...x509PeerFiles,
       { entry: "/node_modules/@anthropic-ai/claude-agent-sdk-win32-x64/claude.exe", unpacked: true },
       { entry: "/out/main/pwragent-windows-job.exe", unpacked: true },
     ]);
@@ -75,6 +83,7 @@ describe("ASAR entry paths", () => {
         entry: "/node_modules/node-pty/build/Release/spawn-helper",
         unpacked: true,
       },
+      ...x509PeerFiles,
       { entry: "/node_modules/@anthropic-ai/claude-agent-sdk-darwin-arm64/claude", unpacked: true },
     ]);
     expect(requiredPackagedRuntimeFiles("linux", "arm64")).toEqual([
@@ -86,6 +95,7 @@ describe("ASAR entry paths", () => {
         entry: "/node_modules/node-pty/build/Release/pty.node",
         unpacked: true,
       },
+      ...x509PeerFiles,
       { entry: "/node_modules/@anthropic-ai/claude-agent-sdk-linux-arm64/claude", unpacked: true },
     ]);
   });
@@ -97,6 +107,7 @@ describe("ASAR entry paths", () => {
       "\\node_modules\\better-sqlite3\\build\\Release\\better_sqlite3.node",
       "\\node_modules\\node-pty\\build\\Release\\conpty.node",
       "\\node_modules\\node-pty\\build\\Release\\conpty_console_list.node",
+      ...x509PeerFiles.map(({ entry }) => entry.replaceAll("/", "\\")),
       "\\node_modules\\@anthropic-ai\\claude-agent-sdk-win32-x64\\claude.exe",
       "\\out\\main\\pwragent-windows-job.exe",
     ], "win32", "x64");
