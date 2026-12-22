@@ -219,6 +219,96 @@ it.each([false, true])("withdraws a busy exact page after the trays confirm repa
   } finally { controller.dispose(); }
 });
 
+type AncestryChange = "keep" | "move" | "remove";
+
+async function replaySelectionAndTrays(scheduler: fc.Scheduler, change: AncestryChange): Promise<void> {
+  const former = request({ kind: "children", parent: ref("former"), directoryKey: directory.key });
+  const next = request({ kind: "children", parent: ref("next"), directoryKey: directory.key });
+  const demand = (id: string) => new Map([["selected-viewer-mount", exact(id)], ["former", former], ["next", next]]);
+  const selected = ref("sibling");
+  let changed = false;
+  const controller = new NavigationWindowQueries({ getNavigationQueryPage: async (req) => {
+    const population = [thread("former"), thread("next"), thread("sibling", "former")];
+    if (!changed || change !== "remove") population.push(thread("first", changed && change === "move" ? "next" : "former"));
+    const page = navigationQueryFixture(req, { directories: [directory], threads: population });
+    return changed ? scheduler.schedule(Promise.resolve(page), JSON.stringify(req.query)) : page;
+  } });
+  try {
+    controller.setDemand(demand("first"));
+    await controller.refresh();
+    const cached = controller.getSnapshot().resources;
+    const borrowed = cached.get("selected-viewer-mount")?.state.page;
+    expect(borrowed?.entries.map(({ row }) => row.id)).toContain("first");
+    changed = true;
+    controller.setDemand(demand(selected.threadId));
+    controller.invalidate("former");
+    controller.invalidate("next");
+    const replies = Promise.all([controller.refresh("selected-viewer-mount"), controller.refresh("former"), controller.refresh("next")]);
+    const check = () => {
+      const snapshot = controller.getSnapshot();
+      const current = snapshot.resources.get("selected-viewer-mount")?.state.page;
+      const formerReplied = snapshot.resources.get("former")?.state.page !== cached.get("former")?.state.page;
+      const nextReplied = snapshot.resources.get("next")?.state.page !== cached.get("next")?.state.page;
+      const disproved = (change !== "keep" && formerReplied) || (change === "move" && nextReplied);
+      expect(controller.selectionAncestry(selected, undefined, snapshot)).toBe(current ?? (disproved ? undefined : borrowed));
+    };
+    check();
+    let done = false;
+    void replies.then(() => { done = true; });
+    for (let step = 0; step < 24 && !done; step++) {
+      if (scheduler.count()) await scheduler.waitOne();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      check();
+    }
+    expect(done).toBe(true);
+  } finally { controller.dispose(); }
+}
+
+// The tray reply can prove old placement obsolete while the newly clicked
+// sibling's exact read is still pending, whichever tray reports it first.
+it.each([
+  { proof: "former tray loss", order: [2, 1, 3] },
+  { proof: "new tray placement", order: [3, 1, 2] },
+])("withdraws borrowed ancestry after $proof", ({ order }) => replaySelectionAndTrays(fc.schedulerFor(order), "move"));
+
+it("models selection and tray replies landing in either order", async () => {
+  await fc.assert(fc.asyncProperty(fc.scheduler(), fc.constantFrom<AncestryChange>("keep", "move", "remove"), replaySelectionAndTrays),
+    { numRuns: Number(process.env.MBT_RUNS ?? 5) });
+});
+
+async function countAncestryResourceVisits(priorSelections: number, trayCount: number): Promise<number> {
+  const projects = Array.from({ length: trayCount }, (_, index) => ({ ...directory, key: `directory:/project-${index}`,
+    path: `/project-${index}`, label: `Project ${index}` }));
+  const population = projects.flatMap((project, index) => [thread(`parent-${index}`), thread(`child-${index}`, `parent-${index}`)]
+    .map((row) => ({ ...row, linkedDirectories: [{ id: project.key, kind: "local" as const, path: project.path, label: project.label }] })));
+  const controller = new NavigationWindowQueries({ getNavigationQueryPage: async (req) =>
+    navigationQueryFixture(req, { directories: projects, threads: population }) });
+  try {
+    for (let index = 0; index < priorSelections; index++) {
+      controller.setDemand(new Map([["selected-viewer-mount", exact(`parent-${index}`)]]));
+      await controller.refresh();
+    }
+    controller.setDemand(new Map(projects.map(({ key }, index) => [`tray-${index}`,
+      request({ kind: "children", directoryKey: key, parent: ref(`parent-${index}`) })])));
+    await controller.refresh();
+    const snapshot = controller.getSnapshot();
+    let visits = 0;
+    const resources = new Map(snapshot.resources);
+    const values = resources.values.bind(resources);
+    vi.spyOn(resources, "values").mockImplementation(function* () {
+      for (const item of values()) { visits++; yield item; }
+      return undefined;
+    });
+    const presented = controller.selectionAncestry(ref("child-0"), undefined, { ...snapshot, resources });
+    expect(presented?.selectionDirectory?.key).toBe(projects[0]?.key);
+    return visits;
+  } finally { controller.dispose(); }
+}
+
+it("visits active tray resources once across retained selections in different projects", async () => {
+  expect(await countAncestryResourceVisits(2, 3)).toBe(3);
+});
+
 it.each([6, 12].flatMap((count) => [false, true].map((cachedEmpty) => ({ count, cachedEmpty }))))(
   "borrows bounded ancestry with $count children, cachedEmpty=$cachedEmpty, and zero additional reads", async ({ count, cachedEmpty }) => {
   const population = [thread("parent"), ...Array.from({ length: count }, (_, i) => thread(`child-${i}`, "parent"))];

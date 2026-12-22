@@ -431,7 +431,7 @@ export class NavigationWindowQueries {
       // A busy refresh leaves the accepted placement as the sidebar's
       // baseline until an authority failure or a newer tray supersedes it.
       const page = selected.page;
-      if (page && selected.stale && this.traysContradictAncestry(page, selected.request, snapshot)) return undefined;
+      if (page && selected.stale && this.traysContradictAncestry(page, selected.request, snapshot.resources.values())) return undefined;
       return page;
     }
     const ownerResource = snapshot.resources.get("selected-context");
@@ -445,6 +445,7 @@ export class NavigationWindowQueries {
     if (freshOwner && owner?.page && !ownerRow) return undefined;
     const candidates = [selected, ...[...this.retained.values()].reverse().map((entry) => entry.state)];
     const scopedPlacements = new Map<string, Map<string, NavigationQueryEntry>>();
+    let traysByDirectory: Map<string, NavigationWindowResource[]> | undefined;
     for (const candidate of candidates) {
       const query = candidate?.request.query;
       const page = candidate?.page;
@@ -454,14 +455,25 @@ export class NavigationWindowQueries {
         || this.contradictedAncestry.has(page)) continue;
       const root = page.entries.find((entry) => entry.placement.kind === "root");
       if (!root) continue;
-      let placements = scopedPlacements.get(page.selectionDirectory.key);
-      if (!placements) {
-        placements = new Map();
-        scopedPlacements.set(page.selectionDirectory.key, placements);
+      if (!traysByDirectory) {
+        traysByDirectory = new Map();
         for (const resource of snapshot.resources.values()) {
           const request = resource.state.request;
-          if (request.query.kind !== "children" || request.query.directoryKey !== page.selectionDirectory.key
+          if (request.query.kind !== "children" || request.query.directoryKey === undefined
             || !federationTargetsEqual(request.federationTarget, target)) continue;
+          const key = request.query.directoryKey;
+          const trays = traysByDirectory.get(key);
+          if (trays) trays.push(resource);
+          else traysByDirectory.set(key, [resource]);
+        }
+      }
+      const directory = page.selectionDirectory.key;
+      const trays = traysByDirectory.get(directory) ?? [];
+      let placements = scopedPlacements.get(directory);
+      if (!placements) {
+        placements = new Map();
+        scopedPlacements.set(directory, placements);
+        for (const resource of trays) {
           for (const entry of resource.state.page?.entries ?? []) placements.set(navigationIdentityKey(entry.row.ref), entry);
         }
       }
@@ -479,7 +491,12 @@ export class NavigationWindowQueries {
       const visited = new Set<string>();
       let ref = selection;
       while (!visited.has(navigationIdentityKey(ref))) {
-        if (navigationIdentitiesEqual(ref, root.row.ref)) return page;
+        if (navigationIdentitiesEqual(ref, root.row.ref)) {
+          // Another admitted child can still reach this root after a newer
+          // tray has proved one of the borrowed page's placements obsolete.
+          if (!this.traysContradictAncestry(page, candidate.request, trays)) return page;
+          break;
+        }
         visited.add(navigationIdentityKey(ref));
         const entry = placements.get(navigationIdentityKey(ref));
         if (entry?.placement.kind !== "child") break;
@@ -490,7 +507,7 @@ export class NavigationWindowQueries {
   }
 
   private traysContradictAncestry(page: NavigationQueryPage, exact: NavigationQueryRequest,
-    snapshot: NavigationWindowQueriesState): boolean {
+    resources: Iterable<NavigationWindowResource>): boolean {
     if (this.contradictedAncestry.has(page)) return true;
     const epoch = this.placementEpochs.get(page);
     const directory = page.selectionDirectory?.key;
@@ -498,7 +515,7 @@ export class NavigationWindowQueries {
     const placements = new Map(page.entries.map((entry) => [navigationIdentityKey(entry.row.ref), entry.placement]));
     const children = new Map(page.entries.flatMap(({ row, placement }) => placement.kind === "child"
       ? [[navigationIdentityKey(placement.parent), navigationIdentityKey(row.ref)] as const] : []));
-    for (const { state, restoredFromCache } of snapshot.resources.values()) {
+    for (const { state, restoredFromCache } of resources) {
       const { query, federationTarget, backend, inventory } = state.request;
       const tray = state.page;
       if (query.kind !== "children" || query.directoryKey !== directory || !federationTargetsEqual(federationTarget, exact.federationTarget)
