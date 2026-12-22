@@ -43,6 +43,11 @@ export type ProjectPickerProps = {
   /** The owner filters before paging. Keep the last page visible during a search. */
   ownerPage?: {
     pending: boolean;
+    /**
+     * Whether the rows answer a typed search. While a search is pending they
+     * can be the last query's, so the typed text alone can't say.
+     */
+    matching?: boolean;
     loadMore?: () => void;
     /**
      * A read that failed is not an empty answer. Its message takes the list's
@@ -181,7 +186,7 @@ export function ProjectPicker(props: ProjectPickerProps): ReactElement {
   // An owner-paged list names what it shows and has no heading without rows.
   const sectionLabel = !paged ? "Recent directories"
     : sorted.length === 0 ? undefined
-      : query.trim() ? "Matching directories" : "Recent directories";
+      : (props.ownerPage?.matching ?? query.trim()) ? "Matching directories" : "Recent directories";
   const failureBlock = failure ? (
     <div className={`project-picker__read-failure${listFailed ? " project-picker__read-failure--list" : ""}`}>
       <p role="alert" className="project-picker__empty">{failure.message}</p>

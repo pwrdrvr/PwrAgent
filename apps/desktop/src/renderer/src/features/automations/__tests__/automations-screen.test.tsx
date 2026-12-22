@@ -750,6 +750,55 @@ describe("automation working directory picker against an owner index", () => {
     expect(screen.queryAllByRole("button", { name: "Try again" })).toHaveLength(retry ? 1 : 0);
     expect(document.body.textContent).not.toContain("Error invoking remote method");
   });
+
+  it.each([
+    ["a denied scope", WireErrorCode.ERR_SCOPE_DENIED, false],
+    ["a directory too large to send", WireErrorCode.ERR_ITEM_TOO_LARGE, false],
+    ["an invalid request", WireErrorCode.ERR_INVALID_REQUEST, false],
+    ["an owner's internal error", WireErrorCode.ERR_INTERNAL, true],
+  ])("offers Try again for %s only when the owner says it can pass", async (_case, code, retry) => {
+    await openPicker(owner({
+      "orchard@": async () => {
+        throw Object.assign(new Error("Navigation read failed."), { code, retryable: retry });
+      },
+    }));
+    fireEvent.change(screen.getByPlaceholderText("Find a directory"), { target: { value: "orchard" } });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn’t search directories.");
+    expect(screen.queryAllByRole("button", { name: "Try again" })).toHaveLength(retry ? 1 : 0);
+  });
+
+  it("shows a reopened picker no failure from its last visit", async () => {
+    await openPicker(owner({ "orchard@": failOnce(rawRejection) }));
+    fireEvent.change(screen.getByPlaceholderText("Find a directory"), { target: { value: "orchard" } });
+    await screen.findByRole("alert");
+    const trigger = screen.getByRole("button", { name: "Choose a project" });
+    fireEvent.click(trigger);
+    // Record every node the reopening adds or removes, even within one act.
+    const changes = new MutationObserver(() => undefined);
+    changes.observe(document.body, { childList: true, subtree: true });
+    fireEvent.click(trigger);
+    const alerted = changes.takeRecords().flatMap(record => [...record.addedNodes, ...record.removedNodes])
+      .some(node => node instanceof Element && (node.matches("[role=alert]") || node.querySelector("[role=alert]") !== null));
+    changes.disconnect();
+    expect(alerted).toBe(false);
+    // The reopened picker asks again, and this time the owner answers.
+    await screen.findByText("No matches.");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("keeps the recent heading over recent rows while a search is pending", async () => {
+    const slow = Promise.withResolvers<void>();
+    const list = await openPicker(owner({ "orchard@": () => slow.promise }));
+    await waitFor(() => expect(names(list)).toHaveLength(100));
+    fireEvent.change(screen.getByPlaceholderText("Find a directory"), { target: { value: "orchard" } });
+    await waitFor(() => expect(list).toHaveAttribute("aria-busy", "true"));
+    // The rows shown are still the recent ones, and none matches "orchard".
+    expect(names(list)[0]).toBe("Project 101");
+    expect(header()).toBe("Recent directories");
+    await act(async () => slow.resolve());
+    await screen.findByText("No matches.");
+    expect(header()).toBeNull();
+  });
 });
 
 describe("editor stack", () => {

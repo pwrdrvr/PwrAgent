@@ -49,6 +49,7 @@ import {
   validateAutomationScheduleDefinition,
 } from "@pwragent/shared/contracts/automations";
 import { buildThreadIdentityKey, parseThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
+import { wireRetryable } from "@pwragent/shared/contracts/pwf3";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { offlinePeerFailure } from "../../lib/federation-error";
 import { readRendererFederationLabel, readRendererFederationTarget } from "../../lib/federation-window";
@@ -247,7 +248,8 @@ function useDismissablePicker(open: boolean, setOpen: (open: boolean) => void) {
 
 /**
  * What a failed directory read tells the operator, never the owner's raw
- * message. An update can't be retried; anything else can.
+ * message. An update can't be retried, nor can a read the owner says would
+ * fail the same way again; anything else can.
  */
 function directoryReadFailureCopy(
   state: Pick<NavigationPageState, "error" | "errorCode" | "errorDetail">,
@@ -264,7 +266,8 @@ function directoryReadFailureCopy(
   return {
     message: read === "later" ? "Couldn’t load more directories."
       : read === "search" ? "Couldn’t search directories." : "Couldn’t load directories.",
-    retryable: true,
+    // A 1.6.x router passes only the message, so an untyped failure may pass.
+    retryable: state.errorCode === undefined || wireRetryable[state.errorCode],
   };
 }
 
@@ -279,13 +282,21 @@ function WorkingDirectoryPicker({ desktopApi, directories, cwd, savedPath, selec
   const [open, setOpen] = useState(false);
   const [filter, setFilter] = useState("");
   const [selected, setSelected] = useState<NavigationDirectorySummary>();
-  const [previous, setPrevious] = useState<NavigationDirectorySummary[]>([]);
+  // The last rows an owner page answered, and whether they answered a search.
+  const [previous, setPrevious] = useState<{ rows: NavigationDirectorySummary[]; matching: boolean }>({
+    rows: [], matching: false,
+  });
   // Whether the last read we asked for continued the page. A new query or a
   // reopened picker starts from the first page.
   const [continued, setContinued] = useState(false);
+  // What the picker showed as it closed. Its failure belongs to that visit:
+  // a reopened picker reports only what its own reads find.
+  const [dismissed, setDismissed] = useState<NavigationPageState>();
+  const stateRef = useRef<NavigationPageState>(undefined);
   const openChanged = useCallback((next: boolean) => {
     setOpen(next);
     setContinued(false);
+    if (!next) setDismissed(stateRef.current);
   }, []);
   const ownerSearch = !!desktopApi?.getNavigationQueryPage;
   const federationTarget = readRendererFederationTarget();
@@ -308,11 +319,13 @@ function WorkingDirectoryPicker({ desktopApi, directories, cwd, savedPath, selec
       protocol: 2, consumer: "settings", federationTarget, query, pageSize: 100,
     } : undefined,
   });
+  stateRef.current = inventory.state;
   // Until the effect adopts a new query, the published state is the last one's.
   const current = inventory.state && JSON.stringify(inventory.state.request.query) === JSON.stringify(query)
     ? inventory.state : undefined;
   const page = current?.page;
-  const settledError = current?.error !== undefined && !inventory.loading;
+  const searching = !!filter.trim();
+  const settledError = current?.error !== undefined && current !== dismissed && !inventory.loading;
   // An expired cursor, or one that no longer matches the loaded page, fails
   // the same way every time. The owner let the page go; nothing failed for
   // the operator to retry. Only a new first page issues a cursor again.
@@ -327,14 +340,14 @@ function WorkingDirectoryPicker({ desktopApi, directories, cwd, savedPath, selec
     void refresh();
   }, [refresh, restart]);
   useEffect(() => {
-    if (page) setPrevious(page.directories ?? []);
-  }, [page]);
+    if (page) setPrevious({ rows: page.directories ?? [], matching: searching });
+  }, [page, searching]);
   // A failed later page keeps what loaded. A failed search or first page
   // shows no rows: the last query's rows don't answer this one.
   const rows = !ownerSearch ? directories ?? []
     : failed ? laterPage ? page?.directories ?? [] : []
-      : page ? page.directories ?? [] : previous;
-  const failure = failed && current ? directoryReadFailureCopy(current, laterPage ? "later" : filter.trim() ? "search" : "first")
+      : page ? page.directories ?? [] : previous.rows;
+  const failure = failed && current ? directoryReadFailureCopy(current, laterPage ? "later" : searching ? "search" : "first")
     : undefined;
   const value = selected?.path === cwd ? selected
     : saved.state?.page?.directories?.find(row => row.path === cwd || row.checkoutPaths?.includes(cwd))
@@ -349,8 +362,10 @@ function WorkingDirectoryPicker({ desktopApi, directories, cwd, savedPath, selec
     }}
     ownerPage={ownerSearch ? {
       pending: restart || (!failed && (!page || inventory.loading)),
+      // During a search the rows shown can still be the last query's.
+      matching: failed || page ? searching : previous.matching,
       // A failed read waits for Try again; scrolling doesn't repeat it.
-      loadMore: page?.nextCursor && !inventory.loading && !settledError ? () => {
+      loadMore: page?.nextCursor && !inventory.loading && current?.error === undefined ? () => {
         setContinued(true);
         void inventory.loadMore();
       } : undefined,
