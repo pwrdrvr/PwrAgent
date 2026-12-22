@@ -163,6 +163,31 @@ it("revalidates an expanded 400-row range after one edit in one owner reply, not
   expect({ cold: ranged.cold, pageByPage: pageByPage.edited, ranged: ranged.edited }).toMatchSnapshot();
 });
 
+// Bases are per offset, so a row crossing page boundaries is resent once per boundary.
+it("budgets reorder, membership and insertion changes across a retained 400-row range", async () => {
+  const changes = {
+    "title edit": (o: ReturnType<typeof owner>) => o.rename(350, "renamed"),
+    "row 350 moves to the top": (o: ReturnType<typeof owner>) => { o.threads[350] = { ...o.threads[350]!, updatedAt: 1_000 }; },
+    "row 10 is removed": (o: ReturnType<typeof owner>) => { o.threads.splice(10, 1); },
+    "new row at the top": (o: ReturnType<typeof owner>) => { o.threads.push({ ...o.threads[0]!, id: "new", updatedAt: 1_000 }); },
+  };
+  const measured: Record<string, Record<string, number>> = {};
+  for (const [name, change] of Object.entries(changes)) {
+    for (const range of [false, true]) {
+      const o = owner(400);
+      const viewer = o.connect("viewer", { viewerRange: range });
+      await walk(viewer.read, 400);
+      change(o);
+      o.publish();
+      viewer.clear();
+      const pages = await walk(viewer.read, 400);
+      expect(contents(pages)).toEqual(contents(await o.fresh(400)));
+      measured[`${name} (${range ? "range" : "page by page"})`] = { ...viewer.traffic };
+    }
+  }
+  expect(measured).toMatchSnapshot();
+});
+
 it("keeps one RPC per revalidation as the retained range grows to the batch limit", async () => {
   const counts: Record<number, [number, number]> = {};
   for (const inventory of [100, 200, 400, 800]) {
