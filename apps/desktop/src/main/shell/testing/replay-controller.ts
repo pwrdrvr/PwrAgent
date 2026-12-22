@@ -31,7 +31,7 @@ export class ReplayController {
   private readonly completedResponses = new Set<string>();
   private readonly reusableResponses = new Map<string, ReplayResponseStep>();
 
-  constructor(private readonly fixture: ReplayFixture) {
+  constructor(fixture: ReplayFixture) {
     validateReplayFixture(fixture);
     this.steps = [...fixture.steps];
   }

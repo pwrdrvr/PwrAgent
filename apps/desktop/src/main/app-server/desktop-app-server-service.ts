@@ -5675,23 +5675,6 @@ class DesktopAppServerService {
     return this.resolveContinuationPolicyFromMap(projectKey, policies);
   }
 
-  private async readRepoFactoryWorkflows(
-    projectKeys: readonly string[],
-    options?: {
-      allowUntrackedProjects?: boolean;
-      pathByProjectKey?: ReadonlyMap<string, string>;
-    },
-  ): Promise<Map<string, { name?: string; steps: import("@pwragent/shared/factory-workflow").FactoryWorkflowStep[] }>> {
-    const policies = await this.readEffectiveFactoryProjectPolicies(projectKeys, options);
-    const map = new Map<string, { name?: string; steps: import("@pwragent/shared/factory-workflow").FactoryWorkflowStep[] }>();
-    for (const [projectKey, policy] of policies.entries()) {
-      if (policy.workflow && policy.workflow.steps.length > 0) {
-        map.set(projectKey, policy.workflow);
-      }
-    }
-    return map;
-  }
-
   private async settleFactoryWorkflowRunForThread(
     identity: { backend: AppServerBackendKind; threadId: string },
     options?: { turnFailed?: { message?: string } },

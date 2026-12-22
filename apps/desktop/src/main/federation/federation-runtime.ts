@@ -10173,15 +10173,6 @@ export class DesktopFederationRuntime {
     return false;
   }
 
-  private desiredThreadSelectionFor(
-    sourceInstanceId: FederationInstanceId,
-    eventClass: FederationEventClass = "navigation",
-  ): FederationThreadSelection | undefined {
-    const subscription = this.aggregateDesiredEventSubscriptions().get(sourceInstanceId);
-    return subscription?.eventClasses.has(eventClass)
-      ? selectionForEventClass(subscription, eventClass) : undefined;
-  }
-
   private remotePeerSupportsThreadSelection(instanceId: FederationInstanceId): boolean {
     const peer = this.router?.getConnection(instanceId)
       ?? this.resolveEffectivePeer(instanceId, this.safeGetStoredPeer(instanceId),
