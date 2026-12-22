@@ -1788,6 +1788,7 @@ export function registerFederationBackendHandlers(params: {
       if (!permitted()) throw new Error("Content search permission denied");
       const result = await params.backend.searchThreadContent!(envelope.params as FederationContentSearchRequest, {
         deadlineAt: envelope.deadlineAt, requesterInstanceId: envelope.sourceInstanceId,
+        ...(session?.signal && { signal: session.signal }),
       });
       if (!permitted()) throw new Error("Content search permission withdrawn");
       return result;

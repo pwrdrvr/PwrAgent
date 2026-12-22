@@ -55,8 +55,10 @@ stopped with zero further requests and owner reads. Revocation behaved the same 
 `search.content`, which rechecks every hit and the terminal reply. Before this change,
 the owner's full search checked authorization only at admission. A viewer that lost
 `thread_detail` or its route during the search still received every result. The
-handler now rechecks the detail grant before it replies and fails closed. Owner reads
-still run to the end of the candidate window first.
+handler now rechecks the detail grant before it replies and fails closed. A cancel
+request stops owner reads within a few transcripts, and so does closing the session
+that carried the search. A revoked grant has no signal of its own, so owner reads
+still run to the end of the candidate window before the refusal.
 
 ## Proposal
 

@@ -47,14 +47,19 @@ async function owner(routed: boolean, threads: readonly OwnedThread[], onRead?: 
     new ProviderTranscriptThreadSearchAdapter(async request =>
       await graph.owner.desktop.registry.readThread(request as never) as never));
   const search = new OwnerContentSearch(async (request, signal) => await service.search(request, signal));
+  const runs: Array<Promise<ThreadSearchResponse>> = [];
   Object.assign(graph.owner.desktop.backend, {
-    searchThreadContent: (request: never, options: never) => search.run(request, options),
+    searchThreadContent: (request: never, options: never) => {
+      const run = search.run(request, options);
+      runs.push(run);
+      return run;
+    },
     cancelThreadContentSearch: async ({ searchId }: { searchId: string }, options: never) => search.cancel(searchId, options),
   });
   const embedded = legacyClient(graph, true);
   embedded.capabilities.push("thread_detail");
   const native = new DesktopRemoteBackend(() => graph.viewer.engine.client("owner"), () => [], embedded.rpc);
-  return { native, legacy: embedded.engine, reads, graph };
+  return { native, legacy: embedded.engine, service, reads, runs, graph };
 }
 
 const threads: OwnedThread[] = [
@@ -72,7 +77,9 @@ function outcome(response: ThreadSearchResponse) {
 
 const requests: Array<[string, ThreadSearchRequest]> = [
   ["a complete owner-wide search", { query: "needle", limit: 5 }],
-  ["a title-only match", { query: "needle" }],
+  ["a limit below the matches", { query: "needle", limit: 2 }],
+  // Model-hunt counterexample: only a title matches, and no transcript does.
+  ["a title-only match", { query: "Find" }],
   ["a project filter", { query: "needle", limit: 4, filters: { projectKeys: ["alpha"] } }],
   ["an explicit thread filter", { query: "needle", filters: { threadFilter: { reactions: { include: ["👍"] } } } }],
   ["an inline project mention", { query: "@beta needle" }],
@@ -86,8 +93,10 @@ const requests: Array<[string, ThreadSearchRequest]> = [
 
 it.each([false, true].flatMap(routed => requests.map(([name, request]) => [name, routed, request] as const)))(
   "matches the owner's full search for %s (gateway %s)", async (_name, routed, request) => {
-    const { native, legacy } = await owner(routed, threads);
-    const expected = outcome(await legacy.searchThreadContent({ searchId: "legacy", request }));
+    const { native, legacy, service } = await owner(routed, threads);
+    const expected = outcome(await service.search(request));
+    expect(expected.threads).not.toEqual([]);
+    expect(outcome(await legacy.searchThreadContent({ searchId: "legacy", request }))).toEqual(expected);
     expect(outcome(await native.searchThreadContent({ searchId: "native", request }))).toEqual(expected);
   });
 
@@ -98,6 +107,7 @@ it.each([false, true])("searches a whole owner with one owner request (gateway %
   graph.methods.length = 0;
   await native.searchThreadContent({ searchId: "quiet", request: { query: "needle" } });
   expect(graph.methods.filter(method => method === "search.content" || method === "collection.read")).toEqual([]);
+  expect(graph.methods.filter(method => method === "federation.envelope")).toHaveLength(1);
   expect(reads.mock.calls.length).toBeLessThanOrEqual(50);
 });
 
@@ -106,7 +116,26 @@ it.each([false, true])("withholds results when the viewer loses detail access du
   const { native, graph } = await owner(routed, threads, read => { if (read === 2) revoke(); });
   revoke = routed
     ? () => graph.owner.sourceCapabilities.set("viewer", ["thread_navigation"])
-    : () => graph.owner.caps.splice(graph.owner.caps.indexOf("thread_detail"), 1);
+    : () => {
+      const index = graph.owner.caps.indexOf("thread_detail");
+      expect(index).toBeGreaterThanOrEqual(0);
+      graph.owner.caps.splice(index, 1);
+    };
   await expect(native.searchThreadContent({ searchId: "revoked", request: { query: "needle found" } }))
     .rejects.toThrow("Content search permission withdrawn");
+});
+
+it.each([false, true])("stops owner reads when the viewer's session closes during a search (gateway %s)", async routed => {
+  let close = () => {};
+  const quiet = Array.from({ length: 60 }, (_, index) => ({ id: `t${index}`, hits: 0 }));
+  const { native, reads, runs, graph } = await owner(routed, quiet, read => { if (read === 3) close(); });
+  close = () => graph.last.disconnect();
+  const viewer = new AbortController();
+  const pending = native.searchThreadContent({ searchId: "closed", request: { query: "needle" } },
+    { signal: viewer.signal, deadlineAt: Date.now() + 30_000 }).catch(() => undefined);
+  await vi.waitFor(() => expect(runs).toHaveLength(1));
+  await expect(runs[0]).rejects.toThrow("Content search cancelled");
+  expect(reads.mock.calls.length).toBeLessThan(quiet.length);
+  viewer.abort();
+  await pending;
 });
