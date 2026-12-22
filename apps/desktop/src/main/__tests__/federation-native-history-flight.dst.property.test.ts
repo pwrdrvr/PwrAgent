@@ -90,7 +90,7 @@ function viewer(graph: Graph, routed: boolean) {
     }, routed && source === "owner" ? "gateway" : source);
   }
   // Each window or card resolves its own backend object.
-  const read = () => runtime.remoteBackend(target).readThread({ ...thread, limit: 10 }) as Promise<Transcript>;
+  const read = (limit = 10) => runtime.remoteBackend(target).readThread({ ...thread, limit }) as Promise<Transcript>;
   // The window opened on an established stream.
   acknowledge("first");
   const recovery: Promise<Transcript>[] = [];
@@ -225,6 +225,107 @@ it("keeps a pending native read on a replaced route separate from reads on the r
   const oracle = await graph.transcript();
   expect((await results).map(texts)).toEqual([oracle, oracle]);
   expect(graph.requests).toHaveLength(2);
+});
+
+type Command = "read" | "page" | "change" | "epoch" | "duplicate" | "unrelated" | "refresh"
+  | "provide" | "fail" | "deliver" | "hydrate";
+const commands: Command[] = ["read", "page", "change", "epoch", "duplicate", "unrelated", "refresh",
+  "provide", "fail", "deliver", "hydrate"];
+
+// Model: a read joins the newest pending read of its shape in the current
+// generation, else it costs one owner request. A new epoch or a grant refresh
+// starts a generation; a duplicate or another owner's epoch does not. Every
+// read returns a prefix of the owner transcript at least as new as its
+// generation's start. Only an owner change in flight explains ERR_CONFLICT.
+async function replay(graph: Graph, routed: boolean, steps: Command[]) {
+  graph.reset();
+  const before = graph.requests.length;
+  const { runtime, acknowledge, read, recovery } = viewer(graph, routed);
+  const hydrations: PromiseWithResolvers<void>[] = [];
+  const providers: PromiseWithResolvers<void>[] = [];
+  const replies: PromiseWithResolvers<void>[] = [];
+  const held = (queue: PromiseWithResolvers<void>[]) => {
+    const gate = Promise.withResolvers<void>();
+    queue.push(gate);
+    return gate;
+  };
+  runtime.hydrateThreadMessageOrigins = async value => {
+    await held(hydrations).promise;
+    return value;
+  };
+  graph.delayProvider(() => held(providers).promise);
+  const replyGates = new Map<number, PromiseWithResolvers<void>>();
+  graph.delayReplies(id => {
+    if (!replyGates.has(id)) replyGates.set(id, held(replies));
+    return replyGates.get(id)!.promise;
+  });
+  type Group = { generation: number; limit: number; settled: boolean; changed: boolean; faulted: boolean };
+  type Read = { step: string; floor: number; group: Group; outcome?: (string | undefined)[] | number };
+  const groups: Group[] = [];
+  const reads: Read[] = [];
+  let version = 0, generation = 0, floor = 0, epoch = "first";
+  function issue(pending: Promise<Transcript>, step: string, limit = 10) {
+    let group = groups.findLast(candidate => candidate.generation === generation && candidate.limit === limit && !candidate.settled);
+    if (!group) groups.push(group = { generation, limit, settled: false, changed: false, faulted: false });
+    const entry: Read = { step, floor, group };
+    reads.push(entry);
+    const joined = group;
+    void pending.then(value => { entry.outcome = texts(value); }, (error: { code?: number }) => { entry.outcome = error.code ?? -1; })
+      .finally(() => { joined.settled = true; });
+  }
+  try {
+    for (const [index, command] of steps.entries()) {
+      const step = index + ":" + command;
+      const open = groups.filter(group => !group.settled);
+      if (command === "read") issue(read(), step);
+      else if (command === "page") issue(read(20), step, 20);
+      else if (command === "change") {
+        graph.change("c" + ++version);
+        for (const group of open) group.changed = true;
+      } else if (command === "epoch" || command === "refresh") {
+        generation++;
+        floor = version;
+        const start = recovery.length;
+        if (command === "epoch") acknowledge(epoch = "e" + generation);
+        else graph.viewer.engine.refreshNative();
+        for (const pending of recovery.slice(start)) issue(pending, step);
+      } else if (command === "duplicate") acknowledge(epoch);
+      else if (command === "unrelated") acknowledge("u" + index, "other");
+      else if (command === "provide") providers.shift()?.resolve();
+      else if (command === "fail") {
+        const gate = providers.shift();
+        if (gate) for (const group of open) group.faulted = true;
+        gate?.reject(new Error("Provider failed"));
+      } else if (command === "deliver") replies.shift()?.resolve();
+      else hydrations.shift()?.resolve();
+      for (let turn = 0; turn < 4; turn++) await drain();
+    }
+  } finally {
+    for (let turn = 0; turn < 200 && reads.some(entry => entry.outcome === undefined); turn++) {
+      for (const gate of [...providers.splice(0), ...replies.splice(0), ...hydrations.splice(0)]) gate.resolve();
+      await drain();
+    }
+    graph.delayProvider();
+    graph.delayReplies();
+  }
+  const oracle = await graph.transcript();
+  const checked = reads.map(({ step, floor, group, outcome }) => typeof outcome === "number"
+    ? { step, explained: group.faulted || (outcome === E.ERR_CONFLICT && group.changed) }
+    : { step, explained: !!outcome && outcome.length - 1 >= floor && JSON.stringify(outcome) === JSON.stringify(oracle.slice(0, outcome.length)) });
+  expect(checked).toEqual(reads.map(({ step }) => ({ step, explained: true })));
+  const outcomes = groups.map(group => new Set(reads.filter(entry => entry.group === group).map(entry => JSON.stringify(entry.outcome))).size);
+  expect({ requests: graph.requests.length - before, outcomes }).toEqual({ requests: groups.length, outcomes: groups.map(() => 1) });
+}
+
+// Shrunk from main, where a read after the acknowledgement joined the earlier one.
+it.each([false, true])("model counterexample: read, epoch, read (gateway %s)", async routed => {
+  await replay(await owner(routed), routed, ["read", "epoch", "read"]);
+});
+
+it.each([false, true])("model: native reads share only within a generation (gateway %s)", async routed => {
+  const graph = await owner(routed);
+  await fc.assert(fc.asyncProperty(fc.array(fc.constantFrom(...commands), { minLength: 1, maxLength: 16 }),
+    steps => replay(graph, routed, steps)), { numRuns: dstRunCount(5) });
 });
 
 // The fixture opens real sessions and a StateDb, so build it once per route
