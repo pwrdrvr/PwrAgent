@@ -3,9 +3,11 @@ import { navigationQueryKey } from "@pwragent/owner-core/navigation-query-projec
 import {
   NAVIGATION_QUERY_MAX_PAGE_ROWS,
   NAVIGATION_QUERY_MAX_RESULT_BYTES,
+  NAVIGATION_RANGE_INHERITED_FIELDS,
   type FederationNavigationPagePatch,
   type FederationNavigationPageRequest,
   type FederationNavigationPageResult,
+  type FederationNavigationRangePage,
   type NavigationQueryPage,
   type NavigationQueryRequest,
 } from "@pwragent/shared/contracts/navigation";
@@ -67,6 +69,16 @@ export class FederationNavigationPageDeltas {
   encode(
     requester: string, connection: object, request: FederationNavigationPageRequest, page: NavigationQueryPage,
   ): FederationNavigationPageResult {
+    const offer = this.offer(requester, connection, request, page);
+    offer.commit();
+    return offer.result;
+  }
+
+  /** Encode without recording the offer. Commit before the next await, or a range reply
+   * that omits this page would leave the cache holding a token the viewer never saw. */
+  offer(
+    requester: string, connection: object, request: FederationNavigationPageRequest, page: NavigationQueryPage,
+  ): { result: FederationNavigationRangePage; bytes: number; commit(): void } {
     // Cursors change with every generation. Only after the authorized read
     // validates one can its actual offset identify a prior continuation.
     const key = ownerPageKey(requester, request, request.cursor ? page.rangeStart : undefined);
@@ -83,7 +95,7 @@ export class FederationNavigationPageDeltas {
     const current = navigationPageFingerprints(page);
     const metadataHash = navigationMetadataHash(page);
     const token = randomUUID();
-    let result: FederationNavigationPageResult = { ...page, ownerPagePatch: { token } };
+    let result: FederationNavigationRangePage = { ...page, ownerPagePatch: { token } };
     if (confirmed) {
       const { slots, orderKeys } = navigationPageSlots(confirmed, current);
       const changes = Object.fromEntries(slots.flatMap((slot, i) => slot === i ? [] : [[i, slot]]));
@@ -102,11 +114,43 @@ export class FederationNavigationPageDeltas {
         }
       }
     }
-    if (Buffer.byteLength(JSON.stringify(result)) > NAVIGATION_QUERY_MAX_RESULT_BYTES) return page;
+    const bytes = Buffer.byteLength(JSON.stringify(result));
+    if (bytes > NAVIGATION_QUERY_MAX_RESULT_BYTES) {
+      return { result: page, bytes: Buffer.byteLength(JSON.stringify(page)), commit: () => undefined };
+    }
     const baseline = { offered: { ...current, metadataHash, token, scope, connection: new WeakRef(connection) }, overlapping, confirmed };
-    this.baselines.set(key, baseline, Buffer.byteLength(JSON.stringify(baseline)) + key.length);
-    return result;
+    return { result, bytes, commit: () => {
+      this.baselines.set(key, baseline, Buffer.byteLength(JSON.stringify(baseline)) + key.length);
+    } };
   }
+}
+
+/** Omit each generation-wide field a range page repeats from its raw head page. */
+export function compactRangePage(page: FederationNavigationRangePage, head: NavigationQueryPage): FederationNavigationRangePage {
+  if (!page.ownerPagePatch) return page;
+  const compact: Record<string, unknown> = { ...page };
+  let inherit = 0;
+  for (const [bit, field] of NAVIGATION_RANGE_INHERITED_FIELDS.entries()) {
+    if (page[field] === undefined || head[field] === undefined || JSON.stringify(page[field]) !== JSON.stringify(head[field])) continue;
+    delete compact[field];
+    inherit |= 1 << bit;
+  }
+  return inherit ? { ...compact, ownerPagePatch: { ...page.ownerPagePatch, inherit } } as FederationNavigationRangePage : page;
+}
+
+/** Restore inherited fields from the expanded head. A field the owner says it omitted must be absent. */
+export function inheritRangePage(wire: FederationNavigationRangePage, head: NavigationQueryPage): FederationNavigationRangePage | undefined {
+  const inherit = wire?.ownerPagePatch?.inherit;
+  if (inherit === undefined) return wire;
+  if (!Number.isInteger(inherit) || inherit < 1 || inherit >= 2 ** NAVIGATION_RANGE_INHERITED_FIELDS.length) return undefined;
+  const page: Record<string, unknown> = { ...wire };
+  for (const [bit, field] of NAVIGATION_RANGE_INHERITED_FIELDS.entries()) {
+    if (!(inherit & (1 << bit))) continue;
+    if (Object.hasOwn(wire, field) || head[field] === undefined) return undefined;
+    page[field] = head[field];
+  }
+  const { inherit: _inherit, ...patch } = wire.ownerPagePatch!;
+  return { ...page, ownerPagePatch: patch } as FederationNavigationRangePage;
 }
 
 function validPosition(key: string, length: number): boolean {
@@ -125,10 +169,13 @@ export function expandOwnerPage(
   baseline?: { token?: string; page: NavigationQueryPage },
 ): NavigationQueryPage | undefined {
   if (!wire || !hasNavigationPageRows(wire)) return undefined;
-  const { ownerPagePatch: patch, ...page } = wire;
+  // Range pages are read separately, each against its own base.
+  const { ownerPagePatch: patch, ownerRangePages: _range, ...page } = wire as FederationNavigationPageResult;
   if (page.protocol !== 2 || page.windowPagePatch || page.windowProjectProof || page.remoteOwner || page.unchanged || page.rangeUnchanged) return undefined;
   if (!patch) return page;
   if (typeof patch.token !== "string" || !patch.token.length || patch.token.length > 128) return undefined;
+  // Only a range reply can resolve inherited fields, before its pages reach here.
+  if (patch.inherit !== undefined) return undefined;
   if (patch.base === undefined) return patch.slots || patch.orderKeys || patch.length !== undefined
     || patch.metadataUnchanged !== undefined ? undefined : page;
   if (!baseline || patch.base !== baseline.token || page.ownerEpoch !== baseline.page.ownerEpoch

@@ -1,7 +1,7 @@
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import { readDirectoryGitProof } from "@pwragent/shared/navigation-metadata-dependencies";
 import type {
-  FederationNavigationPageRequest, FederationNavigationPageResult, NavigationDirectoryGitProof,
+  FederationNavigationPageRequest, FederationNavigationPageResult, FederationNavigationRangePage, NavigationDirectoryGitProof,
   NavigationQueryPage, NavigationSnapshot, NavigationThreadSummary,
 } from "@pwragent/shared/contracts/navigation";
 import {
@@ -9,10 +9,11 @@ import {
   parseThreadIdentityKey,
   NAVIGATION_QUERY_MAX_PAGE_ROWS,
   NAVIGATION_QUERY_MAX_RESULT_BYTES,
+  NAVIGATION_RANGE_REVALIDATION_MAX_PAGES,
 } from "@pwragent/shared/contracts/navigation";
 import { federatedThreadIdentityKey } from "@pwragent/shared/contracts/federation";
 import type { FederationBackendOperations } from "./federation-backend-bridge";
-import { expandOwnerPage } from "./federation-navigation-page-deltas";
+import { expandOwnerPage, inheritRangePage } from "./federation-navigation-page-deltas";
 import { FEDERATION_COLLECTION_PAGE_ROWS } from "./federation-collection-reads";
 import { hasFederationErrorCode, type FederationRpcRequestOptions } from "./federation-rpc";
 
@@ -39,6 +40,7 @@ export async function readFederationPinnedSnapshot(
   rpcOptions: FederationRpcRequestOptions = { deadlineAt: Date.now() + 10_000 },
   state?: PinnedNavigationReadState,
   pageDeltas = false,
+  rangeRevalidation = false,
 ): Promise<NavigationSnapshot> {
   if (backend.getNavigationQueryPage) {
     try {
@@ -89,19 +91,36 @@ export async function readFederationPinnedSnapshot(
         let cursor: string | undefined;
         let revision: string | undefined;
         const cursors = new Set<string>();
+        // Continuations the head reply already carried, in owner order, and the head they inherit from.
+        let batched: FederationNavigationRangePage[] = [];
+        let head: NavigationQueryPage | undefined;
         do {
           // Follow only this generation's cursor. A previous complete read can
           // supply rows for the same offset, never a cursor or a partial group.
           const offer = pageDeltas && state !== undefined;
           const base = baseline?.patchBases?.get(batchThreads.length);
+          const ranged = offer && rangeRevalidation && !cursor && baseline?.patchBases
+            ? [...baseline.patchBases].filter(([start]) => start > 0).sort(([a], [b]) => a - b)
+              .slice(0, NAVIGATION_RANGE_REVALIDATION_MAX_PAGES)
+              .map(([, held]) => ({ pageSize: NAVIGATION_QUERY_MAX_PAGE_ROWS, base: held.token }))
+            : [];
           const request: FederationNavigationPageRequest = {
             protocol: 2, consumer: "main-sidebar", inventory: "owner", readReason: "pins",
             query: { kind: "group-members", roots: batch },
             pageSize: NAVIGATION_QUERY_MAX_PAGE_ROWS,
             ...(cursor ? { cursor } : baseline ? { completeBaselineRevision: baseline.revision } : {}),
             ...(offer && { ownerPageBase: base?.token ?? "" }),
+            ...(ranged.length && { ownerRange: ranged }),
           };
-          let wire = await read(request);
+          const carried = cursor ? batched.shift() : undefined;
+          // A batched page must continue exactly where the group stands. Restore
+          // the fields it shares with its head. Otherwise read the owner instead.
+          const inherited = carried && head && (carried.rangeStart ?? 0) === batchThreads.length
+            ? inheritRangePage(carried, head) : undefined;
+          if (carried && !inherited) batched = [];
+          if (inherited) rpcOptions.signal?.throwIfAborted();
+          let wire: FederationNavigationPageResult = inherited ?? await read(request);
+          if (!cursor) batched = ranged.length ? wire.ownerRangePages ?? [] : [];
           let page: NavigationQueryPage | undefined = wire;
           if (wire.ownerPagePatch) {
             if (!offer) throw new Error("Pinned navigation returned an unexpected page patch.");
@@ -109,12 +128,18 @@ export async function readFederationPinnedSnapshot(
             if (!page) {
               // Repair once, without either proof. Charge both replies to the
               // same collection and never install a second dependent delta.
-              const { completeBaselineRevision: _revision, ...fresh } = request;
+              // A repaired head starts a new generation. Its batch is unusable.
+              const { completeBaselineRevision: _revision, ownerRange: _range, ...fresh } = request;
+              if (!cursor) batched = [];
               wire = await read({ ...fresh, ownerPageBase: "" });
               page = expandOwnerPage(wire);
               if (!page) throw new Error("Pinned navigation returned an invalid page patch.");
             }
+          } else if (wire.ownerRangePages) {
+            const { ownerRangePages: _pages, ...owned } = wire;
+            page = owned;
           }
+          if (!cursor) head = page;
           if (page.coverage.state === "checking") throw new PinnedNavigationCoveragePending();
           if (page.coverage.state !== "complete") {
             throw new Error(`Pinned navigation owner coverage is ${page.coverage.state} (pending providers: ${page.coverage.pendingProviders ?? "unknown"}, failed providers: ${page.coverage.failedProviders ?? "unknown"}).`);

@@ -244,6 +244,7 @@ function navigationRequestLogFields(envelope: FederationProtocolEnvelope): Feder
     navigationCursorFingerprint: typeof params.cursor === "string" ? fingerprint(params.cursor) : undefined,
     navigationCursor: String(Boolean(params.cursor)), navigationRetainedRange: String(Boolean(params.retainedRange)),
     navigationPageSize: typeof params.pageSize === "number" ? String(params.pageSize) : undefined,
+    navigationRangeOffered: Array.isArray(params.ownerRange) ? String(params.ownerRange.length) : undefined,
   };
 }
 function navigationResponseLogFields(envelope: FederationProtocolEnvelope): FederationEnvelopeLogFields {
@@ -262,5 +263,15 @@ function navigationResponseLogFields(envelope: FederationProtocolEnvelope): Fede
     navigationFailedProviders: typeof coverage?.failedProviders === "number" ? String(coverage.failedProviders) : undefined,
     navigationRows: Array.isArray(page.entries) ? String(page.entries.length) : undefined,
     navigationDirectories: Array.isArray(page.directories) ? String(page.directories.length) : undefined,
+    // One reply can revalidate a whole retained range. Count its pages and their rows.
+    navigationRangePages: Array.isArray(page.ownerRangePages) ? String(page.ownerRangePages.length) : undefined,
+    navigationRangeRows: Array.isArray(page.ownerRangePages)
+      ? String(page.ownerRangePages.reduce((total: number, item: unknown) => total + pageRows(item), 0)) : undefined,
   };
+}
+
+function pageRows(page: unknown): number {
+  if (!page || typeof page !== "object") return 0;
+  const { entries, directories, modelGroups } = page as Record<string, unknown>;
+  return [entries, directories, modelGroups].reduce((total: number, rows) => total + (Array.isArray(rows) ? rows.length : 0), 0);
 }

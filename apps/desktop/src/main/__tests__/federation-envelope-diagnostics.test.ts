@@ -218,6 +218,22 @@ it("records bounded navigation source methods without source payloads", () => {
   expect(diagnostics.describe(envelope).sourceMethod).toBeUndefined();
 });
 
+it("counts the bases a read offers and the pages and rows its range reply carries, without payloads", () => {
+  const diagnostics = new FederationEnvelopeDiagnostics();
+  const read = { ...request, method: "backend.getNavigationQueryPage", params: {
+    protocol: 2, consumer: "main-sidebar", readReason: "refresh", query: { kind: "lens", lens: "inbox" }, pageSize: 50,
+    ownerRange: [{ pageSize: 50, base: "private-base" }, { pageSize: 50, base: "private-other" }],
+  } };
+  diagnostics.observe(read);
+  expect(diagnostics.describe(read)).toMatchObject({ navigationRangeOffered: "2" });
+  const reply = diagnostics.describe({ ...response, result: { entries: [{ id: "private-row" }], ownerRangePages: [
+    { entries: [{ id: "private-a" }, { id: "private-b" }] }, { entries: [], directories: [{ path: "private-path" }] }, "private",
+  ] } });
+  expect(reply).toMatchObject({ navigationRows: "1", navigationRangePages: "3", navigationRangeRows: "3" });
+  expect(diagnostics.describe({ ...response, result: { entries: [] } }).navigationRangePages).toBeUndefined();
+  expect(JSON.stringify(reply)).not.toContain("private");
+});
+
 it("correlates navigation identity, reason, baselines and coverage without payloads", () => {
   const diagnostics = new FederationEnvelopeDiagnostics();
   const read = { ...request, method: "backend.getNavigationQueryPage", params: {

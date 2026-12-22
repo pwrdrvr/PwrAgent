@@ -3517,12 +3517,34 @@ export type NavigationQueryPage = {
   remoteOwner?: NavigationRemoteOwner;
 };
 
+/** Continuation pages one range revalidation can serve with its head page. */
+export const NAVIGATION_RANGE_REVALIDATION_MAX_PAGES = 16;
+
+/** Frozen for navigation_range_revalidation_v1. Bit i of a range page's `inherit` names field i. */
+export const NAVIGATION_RANGE_INHERITED_FIELDS = [
+  "protocol", "queryKey", "generation", "ownerEpoch", "countsRevision", "observation", "coverage", "counts",
+  "collectionSize", "directoryMatch", "selectionDirectory", "metadataDependencies", "childRowDependencies",
+  "viewerRowOwners", "directoryGitProof", "facets", "attentionReactionFacets", "lensReactionFacets",
+] as const satisfies readonly (keyof NavigationQueryPage)[];
+
+/** A continuation page the viewer still holds, by the page size it was read with. */
+export type FederationNavigationRangeBase = {
+  pageSize: number;
+  /** That raw owner page's token. The owner compares only its own fingerprints. */
+  base: string;
+  reuseOwnerMetadata?: true;
+};
+
 /** With navigation_page_deltas_v1, offer an empty string for a fresh bounded page or echo the
  * token of the raw owner page this viewer still holds. Window and revision proofs are separate. */
 export type FederationNavigationPageRequest = NavigationQueryRequest & {
   ownerPageBase?: string;
   /** This viewer can restore metadataDependencies from that exact raw owner page. */
   reuseOwnerMetadata?: true;
+  /** With navigation_range_revalidation_v1, on a head read only: the continuations this
+   * viewer holds, in order. It sends no cursors. The owner follows its own, authorizes each
+   * page and may stop early. The viewer reads whatever the reply omits page by page. */
+  ownerRange?: FederationNavigationRangeBase[];
 };
 /** No base means a full page. With a base, keep its collection order unless a slot or length
  * changes. A base with no edits acknowledges every retained row. Only metadataUnchanged
@@ -3536,8 +3558,16 @@ export type FederationNavigationPagePatch = {
   slots?: Record<number, number>;
   length?: number;
   orderKeys?: Record<number, string>;
+  /** Range pages only: these NAVIGATION_RANGE_INHERITED_FIELDS bits are absent here and equal the
+   * head page's, as the viewer expanded it. Restored before the patch is checked. */
+  inherit?: number;
 };
-export type FederationNavigationPageResult = NavigationQueryPage & { ownerPagePatch?: FederationNavigationPagePatch };
+export type FederationNavigationRangePage = NavigationQueryPage & { ownerPagePatch?: FederationNavigationPagePatch };
+export type FederationNavigationPageResult = FederationNavigationRangePage & {
+  /** Head replies only: the continuations of this generation, in order, each patched against
+   * the matching ownerRange base. The whole reply fits NAVIGATION_QUERY_MAX_RESULT_BYTES. */
+  ownerRangePages?: FederationNavigationRangePage[];
+};
 
 /** One owner's facts for a whole page, as its viewer knows them. */
 export type NavigationRemoteOwner = {

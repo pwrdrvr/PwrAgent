@@ -1,0 +1,77 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`budgets reorder, membership and insertion changes across a retained 400-row range 1`] = `
+{
+  "new row at the top (page by page)": {
+    "bytes": 19613,
+    "requestBytes": 2800,
+    "rows": 8,
+    "rpcs": 8,
+  },
+  "new row at the top (range)": {
+    "bytes": 17092,
+    "requestBytes": 597,
+    "rows": 8,
+    "rpcs": 1,
+  },
+  "row 10 is removed (page by page)": {
+    "bytes": 18751,
+    "requestBytes": 2800,
+    "rows": 7,
+    "rpcs": 8,
+  },
+  "row 10 is removed (range)": {
+    "bytes": 16230,
+    "requestBytes": 597,
+    "rows": 7,
+    "rpcs": 1,
+  },
+  "row 350 moves to the top (page by page)": {
+    "bytes": 18147,
+    "requestBytes": 2800,
+    "rows": 8,
+    "rpcs": 8,
+  },
+  "row 350 moves to the top (range)": {
+    "bytes": 15626,
+    "requestBytes": 597,
+    "rows": 8,
+    "rpcs": 1,
+  },
+  "title edit (page by page)": {
+    "bytes": 6193,
+    "requestBytes": 2800,
+    "rows": 1,
+    "rpcs": 8,
+  },
+  "title edit (range)": {
+    "bytes": 3672,
+    "requestBytes": 597,
+    "rows": 1,
+    "rpcs": 1,
+  },
+}
+`;
+
+exports[`revalidates an expanded 400-row range after one edit in one owner reply, not one per 50-row page 1`] = `
+{
+  "cold": {
+    "bytes": 177735,
+    "requestBytes": 2512,
+    "rows": 400,
+    "rpcs": 8,
+  },
+  "pageByPage": {
+    "bytes": 6208,
+    "requestBytes": 2800,
+    "rows": 1,
+    "rpcs": 8,
+  },
+  "ranged": {
+    "bytes": 3687,
+    "requestBytes": 597,
+    "rows": 1,
+    "rpcs": 1,
+  },
+}
+`;
