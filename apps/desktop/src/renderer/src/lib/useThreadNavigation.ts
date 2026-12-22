@@ -4762,21 +4762,31 @@ export function useThreadNavigation(
       // A late exact, lens or tray reply can still be current for its own
       // query. Keep its membership but do not use older shared row metadata.
       const observations = new Map<string, NavigationQueryPage>();
-      const projectChildCounts = new Map<string, { page: NavigationQueryPage; count: number }>();
+      const projectChildCounts = new Map<string, { page: NavigationQueryPage; count: number; fromSelection: boolean }>();
       for (const [id, page] of pages) {
         if (page.observation === undefined || page.coverage.state !== "complete") continue;
-        const request = boundedNavigation.resources.get(id)?.state.request;
+        const resource = boundedNavigation.resources.get(id);
+        const request = resource?.state.request;
         const prefix = request?.federationTarget?.scope === "remote" ? "owner:" : "local:";
         const query = request?.query;
+        // A selected root can be visible while its directory section is folded.
+        // Its admitted ancestry is then the only project-scoped count for it.
+        const fromSelection = query?.kind === "exact" && query.ancestryScope === "directory"
+          && page === boundedNavigation.selectionAncestry && page.selectionDirectory !== undefined
+          && !resource?.restoredFromCache;
         const projectScope = browseMode === "directories" && (query?.kind === "directory"
-          || (query?.kind === "children" && query.directoryKey !== undefined));
+          || (query?.kind === "children" && query.directoryKey !== undefined) || fromSelection);
         for (const { row } of page.entries) {
           const key = prefix + threadSummaryIdentityKey(row);
           const previous = observations.get(key);
           if (!previous || navigationPagePredates(previous, page)) observations.set(key, page);
           if (!projectScope) continue;
           const scoped = projectChildCounts.get(key);
-          if (!scoped || navigationPagePredates(scoped.page, page)) projectChildCounts.set(key, { page, count: row.ordinaryChildCount });
+          if (!scoped || navigationPagePredates(scoped.page, page)
+            || (scoped.fromSelection && !fromSelection && scoped.page.ownerEpoch === page.ownerEpoch
+              && scoped.page.observation === page.observation)) {
+            projectChildCounts.set(key, { page, count: row.ordinaryChildCount, fromSelection });
+          }
         }
       }
       const retainedKeys = new Set([

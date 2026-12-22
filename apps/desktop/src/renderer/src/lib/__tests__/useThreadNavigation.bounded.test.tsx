@@ -20,6 +20,7 @@ import type { DesktopApi } from "../desktop-api";
 import { useThreadNavigation } from "../useThreadNavigation";
 import { Sidebar } from "../../features/navigation/Sidebar";
 import { useHoverStableSnapshot } from "../../features/navigation/useHoverStableSnapshot";
+import { buildThreadComposerScopeKey, useComposerDraftStore } from "../../features/composer/useComposerDraftStore";
 import { navigationIdentityKey } from "../navigation-query-state";
 
 const counts = { total: 1000, active: 40, unread: 90, review: 50 };
@@ -1582,6 +1583,80 @@ async (scenario) => {
     expect(frames.at(-1)).toEqual({ keys: [project.key], children: staleChildren, unread: !unread });
     expect(result.current.threads.some(({ id }) => id === selected.id)).toBe(false);
   } finally { unmount(); }
+});
+
+it("keeps the selected directory child count when draft enrichment lands first", async () => {
+  const f = fixture();
+  const read = f.read.getMockImplementation()!;
+  const backend = "acp:antigravity" as const;
+  const parent = { ...row("parent"), source: backend, ref: { backend, threadId: "parent" },
+    linkedDirectories: [{ id: "project", label: "Project", path: "/project", kind: "local" as const }] };
+  const project = { key: "directory:/project", kind: "directory" as const, label: "Project", path: "/project",
+    counts, unpinnedRootCount: 1, pinnedRootCount: 0, settledRootCount: 5, launchpadPresent: false,
+    directoryThreadsCollapsed: true };
+  const listeners = new Set<(event: AgentEvent) => void>();
+  const hold = Promise.withResolvers<void>();
+  let phase: "initial" | "enrichment" | "refresh" | "empty" = "initial";
+  const pr: PrSummary = { provider: "github.com", org: "fixture", repo: "project", number: 1,
+    url: "https://github.com/fixture/project/pull/1", state: "passing" };
+  f.read.mockImplementation(async (request) => {
+    const base = { ...await read(request), complete: true, nextCursor: undefined, entries: [],
+      observation: phase === "empty" ? 41 : 40 };
+    const query = request.query;
+    if (query.kind === "directory-index") return { ...base, directories: [phase === "empty"
+      ? { ...project, settledRootCount: 0 } : project] };
+    if (query.kind !== "exact" || !query.identities.some(({ threadId }) => threadId === parent.id)) return base;
+    const scoped = query.ancestryScope === "directory";
+    if (scoped && phase === "enrichment") await hold.promise;
+    // The owner counts all five ordinary children in directory ancestry, even
+    // though they are filed separately under Settled. The draft's active exact
+    // projection excludes them. Enrichment changes only the PR observation.
+    const projected = { ...parent, ordinaryChildCount: scoped && phase !== "empty" ? 5 : 0,
+      ...(scoped && phase !== "empty" ? { settledChildCount: 5 } : {}),
+      ...(phase === "initial" ? {} : { prs: [pr] }) };
+    return { ...base, entries: [{ row: projected, placement: { kind: "root" }, orderKey: parent.id }],
+      ...(scoped ? { selectionDirectory: project } : {}) };
+  });
+  const api: DesktopApi = { ...f.api,
+    onAgentEvent: (listener) => { listeners.add(listener); return () => listeners.delete(listener); } };
+  const frames: Array<number | undefined> = [];
+  const { result, unmount } = renderHook(() => {
+    const composerDraftStore = useComposerDraftStore();
+    const navigation = useThreadNavigation(api, { composerDraftStore });
+    const projected = navigation.loadedRows?.threadRows.get(`${backend}:${parent.id}`);
+    useLayoutEffect(() => {
+      frames.push(projected?.ordinaryChildCount);
+    }, [projected]);
+    return { navigation, composerDraftStore, projected };
+  });
+  try {
+    await waitFor(() => expect(result.current.navigation.directories).toHaveLength(1));
+    act(() => result.current.composerDraftStore.set(buildThreadComposerScopeKey(backend, parent.id), {
+      draft: "Fixture draft", imageAttachments: [], skillTokens: [],
+    }));
+    await waitFor(() => expect(result.current.projected?.ordinaryChildCount).toBe(0));
+    act(() => {
+      result.current.navigation.setBrowseMode("directories");
+      result.current.navigation.directoryDisclosure.setExpandedByKey({ [project.key]: true });
+      result.current.navigation.selectThread(parent);
+    });
+    await waitFor(() => expect(result.current.projected?.ordinaryChildCount).toBe(5));
+    frames.length = 0;
+    phase = "enrichment";
+    act(() => listeners.forEach((listener) => listener({ backend, notification: {
+      method: "navigation/sidebarEnrichment/updated", params: { sidebarEnrichmentRows: [parent.ref] },
+    } })));
+    await waitFor(() => expect(result.current.projected?.prs).toEqual([pr]));
+    phase = "refresh";
+    await act(async () => { hold.resolve(); await result.current.navigation.refresh(); });
+    // A draft read may refresh row metadata. At the same owner observation it
+    // cannot replace the selected directory's child count with its active count.
+    expect([...new Set(frames)]).toEqual([5]);
+
+    phase = "empty";
+    await act(() => result.current.navigation.refresh());
+    expect(result.current.projected?.ordinaryChildCount).toBe(0);
+  } finally { hold.resolve(); unmount(); }
 });
 
 it("shows healthy provider updates while retaining unproven rows and reporting degraded coverage", async () => {

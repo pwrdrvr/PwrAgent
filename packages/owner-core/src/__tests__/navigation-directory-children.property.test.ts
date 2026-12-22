@@ -198,6 +198,31 @@ it("pages scoped children independently from the global group", async () => {
   expect(next.nextCursor).toBeUndefined();
 });
 
+it("counts settled children in selected directory ancestry and omits them from active draft ancestry", async () => {
+  const backend = "acp:antigravity" as const;
+  const base = inventory([0, 0, 0, 0, 0, 0], [-1, 0, 0, 0, 0, 0]);
+  const index = createNavigationQuerySnapshot({
+    ...base,
+    observedAt: 40,
+    threads: base.threads.map((thread) => thread.parentThreadId
+      ? { ...thread, source: backend, parentThreadBackend: backend, settledAt: 10 }
+      : { ...thread, source: backend }),
+    directories: base.directories.map((directory) => ({ ...directory,
+      threadKeys: directory.threadKeys.map((key) => key.replace(/^codex:/, `${backend}:`)),
+    })),
+  });
+  const store = new NavigationQueryStore();
+  const query = { kind: "exact" as const, identities: [{ backend, threadId: "thread-0" }], includeAncestry: true };
+  const read = (query: NavigationQueryRequest["query"]) => store.readPage({ scopeKey: "viewer", loadIndex: async () => index,
+    request: { protocol: 2, inventory: "viewer", consumer: "main-sidebar", query } });
+  const selected = await read({ ...query, ancestryScope: "directory" });
+  const draft = await read({ ...query, settled: "exclude", resolveFromOwners: true });
+  expect(selected.selectionDirectory?.key).toBe(index.directories[0]?.key);
+  expect(selected.observation).toBe(draft.observation);
+  expect(selected.entries[0]?.row).toMatchObject({ ordinaryChildCount: 5, settledChildCount: 5 });
+  expect(draft.entries[0]?.row.ordinaryChildCount).toBe(0);
+});
+
 it("keeps a cross-project audit and its fixes in their own directory", () => {
   const index = inventory([0, 1, 1], [-1, 0, 1]);
   const root = { backend: "codex" as const, threadId: "thread-0" };
