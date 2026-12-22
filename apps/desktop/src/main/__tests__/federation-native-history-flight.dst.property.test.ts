@@ -25,9 +25,14 @@ async function settle(done: () => boolean) {
 
 async function owner(routed: boolean) {
   const requests: number[] = [];
-  const graph = await network(routed, false, undefined, (receiver, _sender, frame) => {
-    if (receiver === "owner" && frame.lane === 2 && frame.frameType === 1
-      && String(body(frame.payload).get(1)) === "thread.history") requests.push(frame.streamId);
+  // Only requests on the spied owner session can have their replies held.
+  const holdable = new Set<number>();
+  const spied = routed ? "gateway" : "viewer";
+  const graph = await network(routed, false, undefined, (receiver, sender, frame) => {
+    if (receiver !== "owner" || frame.lane !== 2 || frame.frameType !== 1
+      || String(body(frame.payload).get(1)) !== "thread.history") return;
+    requests.push(frame.streamId);
+    if (sender === spied) holdable.add(frame.streamId);
   });
   const entries = graph.owner.entries as Entry[];
   const base = entries.slice();
@@ -45,7 +50,7 @@ async function owner(routed: boolean) {
   const send = graph.last.server.send.bind(graph.last.server);
   vi.spyOn(graph.last.server, "send").mockImplementation((frame: Pwf3Frame, collection?: number) => {
     const delay = reply;
-    if (!delay || frame.lane !== 2 || !requests.includes(frame.streamId)) return send(frame, collection);
+    if (!delay || frame.lane !== 2 || !holdable.has(frame.streamId)) return send(frame, collection);
     const chain = (chains.get(frame.streamId) ?? Promise.resolve())
       .then(() => delay(frame.streamId)).then(() => send(frame, collection));
     chains.set(frame.streamId, chain);
@@ -123,6 +128,7 @@ it.each([false, true])("starts a fresh native recovery read after a new stream e
   graph.delayReplies(replies.wait);
   const earlier = read();
   await settle(() => replies.held.size === 1);
+  expect(replies.held.size).toBe(1);
   const [first] = replies.held.keys();
   // The owner verified and sent the old capture. Its stream then misses this.
   graph.change("fresh");
@@ -169,6 +175,7 @@ it("keeps sharing a pending native read when another owner's stream changes epoc
   graph.delayReplies(replies.wait);
   const earlier = read();
   await settle(() => replies.held.size === 1);
+  expect(replies.held.size).toBe(1);
   acknowledge("unrelated", "other");
   const later = read();
   await drain();
@@ -194,6 +201,7 @@ it("stops sharing a pending native read when a gateway changes grants on the sam
   graph.delayReplies(replies.wait);
   const earlier = read();
   await settle(() => replies.held.size === 1);
+  expect(replies.held.size).toBe(1);
   reconcile();
   const unchanged = read();
   directory.set("owner", { ...advertised, capabilities: ["thread_detail"] });
@@ -214,6 +222,7 @@ it("keeps a pending native read on a replaced route separate from reads on the r
   graph.delayReplies(replies.wait);
   const earlier = read();
   await settle(() => replies.held.size === 1);
+  expect(replies.held.size).toBe(1);
   const replacement = await graph.alternate("relay");
   replacement.select();
   graph.change("fresh");
@@ -229,8 +238,10 @@ it("keeps a pending native read on a replaced route separate from reads on the r
 
 type Command = "read" | "page" | "change" | "epoch" | "duplicate" | "unrelated" | "refresh"
   | "provide" | "fail" | "deliver" | "hydrate";
-const commands: Command[] = ["read", "page", "change", "epoch", "duplicate", "unrelated", "refresh",
-  "provide", "fail", "deliver", "hydrate"];
+const commands: Command[] = [
+  "read", "page", "change", "epoch", "duplicate", "unrelated", "refresh",
+  "provide", "fail", "deliver", "hydrate",
+];
 
 // Model: a read joins the newest pending read of its shape in the current
 // generation, else it costs one owner request. A new epoch or a grant refresh
