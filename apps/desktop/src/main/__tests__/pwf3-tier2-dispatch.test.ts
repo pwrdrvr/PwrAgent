@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { FEDERATION_BACKEND_METHODS } from "@pwragent/federation/federation-backend-methods";
+import { DesktopRemoteBackend } from "../federation/pwf3-desktop-engine";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { decodeCbor, encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { decodeNativeRequest, decodeNativeResponse, encodeNativeRequest, encodeNativeResponse } from "@pwragent/federation/pwf3-transport/native-rpc";
@@ -174,3 +177,38 @@ it.each([false, true])("transports every selector, command and receipt to the ow
   }
   expect(graph.legacy).not.toHaveBeenCalled();
 }, 35000);
+
+// Companion to the shared method-to-operation table. Keep inherited calls
+// explicit so extending the old client cannot silently inherit an RPC.
+it("accounts for RFC 8.9, subsequent backend additions and consolidated desktop entry points", () => {
+  const rfc = readFileSync(new URL("../../../../../docs/rfc/pwragent-federation-protocol-v3.md", import.meta.url), "utf8")
+    .split("### 8.9 Complete backend disposition")[1].split("**Outside the 183.")[0];
+  const names = Object.keys(FEDERATION_BACKEND_METHODS);
+  const documented = new Set(Array.from(rfc.matchAll(/`(\w+)`/g), match => match[1]));
+  expect(names.filter(name => documented.has(name))).toHaveLength(183);
+  expect(names.filter(name => !documented.has(name)).sort()).toEqual([
+    "configureFactoryPeer", "createMessagingReviewTodo", "dispatchFactoryPeerThread", "readFactoryPeerStatus",
+  ]);
+  const retired = new Set(["getNavigationDescendantPage", "getNavigationSnapshot", "listThreads", "manageThreadMergeHolds"]);
+  const combined: Record<string, string[]> = {
+    removeNavigationDirectory: ["archiveNavigationDirectory"],
+    remoteProject: ["browseRemoteProjectFolders", "cancelRemoteProjectClone", "cloneRemoteProjectRepository",
+      "listRemoteProjectRoots", "registerRemoteProjectFolder"],
+    createScheduledThreadAction: ["createMessagingReviewTodo", "createScheduledExtendedReview", "createScheduledPullRequestReview"],
+    updateScheduledThreadAction: ["updateScheduledExtendedReview", "updateScheduledPullRequestReview"],
+    getNavigationSelectedDetail: ["getNavigationThreadLinkDetail"],
+    handoffThreadWorkspace: ["handoffThreadWorkspaceToNewWorktree"],
+    accessAgentMemory: ["readAgentMemory", "writeAgentMemory"],
+    startReview: ["startExtendedReview", "startMessagingClaudeReview", "startPullRequestReview"],
+    restoreThread: ["undoArchiveThreadV1"],
+  };
+  const inherited = new Set(["getNavigationSelectedDetail", "getNavigationQueueProjection", "getTurnRequest",
+    "renameThread", "startTurn", "submitTurnRequest"]);
+  const prototype = DesktopRemoteBackend.prototype;
+  for (const name of names) {
+    if (retired.has(name)) continue;
+    const method = Object.keys(combined).find(key => combined[key].includes(name)) ?? name;
+    expect(typeof Reflect.get(prototype, method), name).toBe("function");
+    if (!inherited.has(method)) expect(Object.hasOwn(prototype, method), name).toBe(true);
+  }
+});

@@ -34,6 +34,8 @@ import type { ChangeTarget, createDesktopEventPublisher } from "./pwf3-desktop-e
 import type { FederationPtyService } from "./federation-pty-service";
 
 type Thread = ReturnType<typeof local>;
+type BackendOperation<K extends keyof import("./federation-backend-bridge").FederationBackendOperations> =
+  NonNullable<import("./federation-backend-bridge").FederationBackendOperations[K]>;
 type Read = OwnerContext & { signal: AbortSignal };
 type Write = OwnerContext & CommandWork;
 type Selector<K extends keyof typeof queries> = Infer<(typeof queries)[K]["selector"]>;
@@ -153,19 +155,19 @@ export interface DesktopPlatformServices extends DesktopServices {
     messageId(thread: Thread, turnId: string): Promise<string | undefined>;
     recover(request: ControlThreadTurnRecoveryRequest): Promise<ControlThreadTurnRecoveryResponse>;
     review(request: StartReviewRequest): Promise<StartReviewResponse>;
-    control: ThreadChange<"turn.control">;
-    dismissFailed: ThreadChange<"agent.dismissFailed">;
+    control: BackendOperation<"controlActiveTurn">;
+    dismissFailed: BackendOperation<"dismissFailedSubAgents">;
     compact(request: Thread): Promise<CompactThreadResponse>;
     schedule(request: Thread & Input<"schedule.upsert">, caller: Write): Promise<string | undefined>;
     cancel: ThreadChange<"schedule.cancel">;
     run: ThreadChange<"schedule.run">;
-    execution: ThreadChange<"execution.set">;
-    queueExecution: ThreadChange<"execution.queue">;
-    cancelExecution: ThreadChange<"execution.cancel">;
-    option: ThreadChange<"runtime.option">;
+    execution: BackendOperation<"setThreadExecutionMode">;
+    queueExecution: BackendOperation<"queueThreadExecutionMode">;
+    cancelExecution: BackendOperation<"cancelThreadExecutionModeQueue">;
+    option: BackendOperation<"setAcpSessionRuntimeOption">;
     agent(agentId: string, caller: Write): NavigationLaunchpadAgent | undefined;
-    decide: ThreadChange<"approval.decide">;
-    guardian: ThreadChange<"approval.guardian">;
+    decide: BackendOperation<"submitServerRequest">;
+    guardian: BackendOperation<"approveGuardianDeniedAction">;
     continueEnvironment: ThreadChange<"environment.continue">;
     acknowledgeEnvironment: ThreadChange<"environment.acknowledge">;
     dependency: ThreadChange<"dependency.write">;
@@ -925,14 +927,38 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     reviewPr: review,
     reviewExtended: review,
     reviewMessaging: review,
-    turnControl: (t, i, c, w) => confirm(turns.control({ ...local(t), ...i }, { ...c, ...w })),
+    async turnControl(t, i, c, w) {
+      const thread = local(t);
+      if (!("operation" in i)) {
+        if (i.action !== "stop" || !current(thread, i.expectedTurnId)) return failed;
+        const result = await turns.control({ ...thread, operation: "stop", expectedTurnId: i.expectedTurnId, requestId: w.workId });
+        return result.ok ? completed : failed;
+      }
+      const { resources, texts, messageOrigin, ...control } = i;
+      if (i.operation === "stop" && (resources || texts || messageOrigin)) return failed;
+      const input = resources?.length ? await d.input(c, t, texts?.join("\n") ?? "", resources)
+        : texts?.map(text => ({ type: "text" as const, text }));
+      const controlResult = omitUndefinedFields(await turns.control({
+        ...thread, ...control, ...(input && { input }),
+        ...(messageOrigin && { messageOrigin: authenticateMessageOrigin({ messageOrigin, sourceInstanceId: c.authenticatedOrigin }) }),
+      }));
+      if (controlResult.requestId !== i.requestId || !same(t, controlResult)) return failed;
+      return { ...completed, result: { revision: revision(controlResult), controlResult } };
+    },
     async agentStop(t, i) {
       const thread = local(t);
-      if (registry.getActiveTurnForThread(thread)?.turnId !== i.expectedTurnId) return failed;
-      await registry.stopSubAgent({ ...thread, monitorId: i.agentId });
-      return completed;
+      if (!current(thread, i.expectedTurnId)) return failed;
+      const result = await registry.stopSubAgent({ ...thread, monitorId: i.agentId });
+      if (!i.stopDetails) return completed;
+      if (result.monitorId !== i.agentId || !same(t, result)) return failed;
+      return { ...completed, result: { revision: revision(result), stoppedAt: result.stoppedAt } };
     },
-    agentDismissFailed: (t, i, c, w) => confirm(turns.dismissFailed({ ...local(t), ...i }, { ...c, ...w })),
+    async agentDismissFailed(t, i) {
+      const thread = local(t);
+      if (!current(thread, i.expectedTurnId) || !i.attempts) return failed;
+      const { dismissedCount } = await turns.dismissFailed({ ...thread, attempts: i.attempts });
+      return { ...completed, result: { revision: revision(dismissedCount), dismissedCount } };
+    },
     async threadCompact(t, i) {
       const thread = local(t);
       if (!current(thread, i.expectedTurnId)) return failed;
@@ -957,10 +983,27 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     },
     scheduleCancel: (t, i, c, w) => confirm(turns.cancel({ ...local(t), ...i }, { ...c, ...w })),
     scheduleRun: (t, i, c, w) => confirm(turns.run({ ...local(t), ...i }, { ...c, ...w })),
-    executionSet: (t, i, c, w) => confirm(turns.execution({ ...local(t), ...i }, { ...c, ...w })),
-    executionQueue: (t, i, c, w) => confirm(turns.queueExecution({ ...local(t), ...i }, { ...c, ...w })),
-    executionCancel: (t, i, c, w) => confirm(turns.cancelExecution({ ...local(t), ...i }, { ...c, ...w })),
-    runtimeOption: (t, i, c, w) => confirm(turns.option({ ...local(t), ...i }, { ...c, ...w })),
+    async executionSet(t, { mode, acpMode, modeDetails }) {
+      if (mode !== "default" && mode !== "auto") reject(E.ERR_SCOPE_DENIED);
+      const modeResult = await turns.execution({ ...local(t), executionMode: mode, ...(acpMode && { acpMode }) });
+      return modeDetails ? { ...completed, result: { revision: revision(modeResult), modeResult } } : completed;
+    },
+    async executionQueue(t, { mode, expectedTurnId, modeDetails }) {
+      if (mode !== "default" && mode !== "auto") reject(E.ERR_SCOPE_DENIED);
+      const thread = local(t);
+      if (!current(thread, expectedTurnId)) return failed;
+      const queuedMode = await turns.queueExecution({ ...thread, executionMode: mode });
+      return modeDetails ? { ...completed, result: { revision: revision(queuedMode), queuedMode } } : completed;
+    },
+    async executionCancel(t, i) {
+      const modeResult = await turns.cancelExecution(local(t));
+      return i.modeDetails ? { ...completed, result: { revision: revision(modeResult), modeResult } } : completed;
+    },
+    async runtimeOption(t, { name, source, value }) {
+      if (!source || typeof value !== "string") return failed;
+      const runtimeResult = omitUndefinedFields(await turns.option({ ...local(t), source, optionId: name, value }));
+      return { ...completed, result: { revision: revision(runtimeResult), runtimeResult } };
+    },
     async threadAgent(t, i, c, w) {
       const agent = turns.agent(i.agentId, { ...c, ...w });
       if (!agent) return failed;
@@ -985,8 +1028,36 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       await registry.callMcpAppTool(request);
       return completed;
     },
-    approvalDecide: (t, i, c, w) => confirm(turns.decide({ ...local(t), ...i }, { ...c, ...w })),
-    approvalGuardian: (t, i, c, w) => confirm(turns.guardian({ ...local(t), ...i }, { ...c, ...w })),
+    async approvalDecide(t, i, c) {
+      const thread = local(t);
+      if (!current(thread, i.expectedTurnId)) return failed;
+      const response = i.answer ?? { decision: i.decision };
+      let answerImages;
+      if (i.screenshots) {
+        const [, ...items] = await d.input(c, t, "", i.screenshots.map(s => s.ref));
+        const staged = await stageIntakeAttachments(items);
+        if (staged.length !== i.screenshots.length) return failed;
+        answerImages = i.screenshots.map(({ questionId }, n) => {
+          const file = staged[n];
+          if (file.type !== "localImage") return reject(E.ERR_INVALID_REQUEST);
+          return { questionId, image: { type: "localImage" as const, path: file.path, name: file.name } };
+        });
+        if (!current(thread, i.expectedTurnId)) return failed;
+      }
+      const answered = omitUndefinedFields(await turns.decide({
+        ...thread, requestId: i.requestId, response, ...(answerImages && { answerImages }),
+        ...(i.expectedTurnId !== "idle" && { turnId: i.expectedTurnId }),
+      }));
+      if (answered.requestId !== i.requestId || !same(t, answered)) return failed;
+      return i.answer ? { ...completed, result: { revision: revision(answered), answered } } : completed;
+    },
+    async approvalGuardian(t, i) {
+      const thread = local(t);
+      if (!i.event || i.decision !== "approve" || i.event.status !== "denied" || i.event.id !== i.requestId
+        || i.event.turn_id !== i.expectedTurnId || !current(thread, i.expectedTurnId)) return failed;
+      const { approved } = await turns.guardian({ ...thread, event: i.event });
+      return { ...completed, result: { revision: revision(approved), approved } };
+    },
     environmentContinue: (t, i, c, w) => confirm(turns.continueEnvironment({ ...local(t), ...i }, { ...c, ...w })),
     environmentAcknowledge: (t, i, c, w) => confirm(turns.acknowledgeEnvironment({ ...local(t), ...i }, { ...c, ...w })),
     async environmentStop(t, i) {

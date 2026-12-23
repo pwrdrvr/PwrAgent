@@ -655,14 +655,8 @@ function bindTurnPorts(desktop: DesktopEngineServices): DesktopPlatformServices[
       }
       return requireFn(backend.startReview)(request);
     },
-    async control({ backend: b, threadId, expectedTurnId, action }) {
-      await requireFn(backend.controlActiveTurn)({ backend: b, threadId, turnId: expectedTurnId, action } as unknown as Parameters<NonNullable<FederationBackendOperations["controlActiveTurn"]>>[0]);
-      return true;
-    },
-    async dismissFailed({ backend: b, threadId }) {
-      await requireFn(backend.dismissFailedSubAgents)({ backend: b, threadId, attempts: [] });
-      return true;
-    },
+    control: request => requireFn(backend.controlActiveTurn)(request),
+    dismissFailed: request => requireFn(backend.dismissFailedSubAgents)(request),
     compact: request => requireFn(backend.compactThread)(request),
     async schedule({ backend: b, threadId, existing, scheduledAt, target, scheduleWrite, repeatMs }, caller) {
       if (repeatMs !== undefined) return;
@@ -715,45 +709,15 @@ function bindTurnPorts(desktop: DesktopEngineServices): DesktopPlatformServices[
       await requireFn(backend.sendScheduledThreadActionNow)({ id: input.actionId });
       return true;
     },
-    async execution({ backend: b, threadId, mode, acpMode }) {
-      if (mode === "full-access") throw new CommandError(E.ERR_SCOPE_DENIED);
-      await requireFn(backend.setThreadExecutionMode)({
-        backend: b, threadId, executionMode: mode, ...(acpMode && { acpMode }),
-      } as unknown as Parameters<NonNullable<FederationBackendOperations["setThreadExecutionMode"]>>[0]);
-      return true;
-    },
-    async queueExecution({ backend: b, threadId, mode }) {
-      if (mode === "full-access") throw new CommandError(E.ERR_SCOPE_DENIED);
-      await requireFn(backend.queueThreadExecutionMode)({
-        backend: b, threadId, executionMode: mode,
-      } as unknown as Parameters<NonNullable<FederationBackendOperations["queueThreadExecutionMode"]>>[0]);
-      return true;
-    },
-    async cancelExecution({ backend: b, threadId }) {
-      await requireFn(backend.cancelThreadExecutionModeQueue)({ backend: b, threadId });
-      return true;
-    },
-    async option({ backend: b, threadId, name, value }) {
-      await requireFn(backend.setAcpSessionRuntimeOption)({
-        backend: b, threadId, optionId: name, value: String(value),
-      } as unknown as Parameters<NonNullable<FederationBackendOperations["setAcpSessionRuntimeOption"]>>[0]);
-      return true;
-    },
+    execution: request => requireFn(backend.setThreadExecutionMode)(request),
+    queueExecution: request => requireFn(backend.queueThreadExecutionMode)(request),
+    cancelExecution: request => requireFn(backend.cancelThreadExecutionModeQueue)(request),
+    option: request => requireFn(backend.setAcpSessionRuntimeOption)(request),
     agent(agentId) {
       return desktop.resolveAgent?.(agentId) ?? { name: agentId };
     },
-    async decide({ backend: b, threadId, requestId, decision }) {
-      await requireFn(backend.submitServerRequest)({
-        backend: b, threadId, requestId, decision,
-      } as unknown as Parameters<NonNullable<FederationBackendOperations["submitServerRequest"]>>[0]);
-      return true;
-    },
-    async guardian({ backend: b, threadId, requestId, decision }) {
-      await requireFn(backend.approveGuardianDeniedAction)({
-        backend: b, threadId, requestId, approved: decision === "approve",
-      } as unknown as Parameters<NonNullable<FederationBackendOperations["approveGuardianDeniedAction"]>>[0]);
-      return true;
-    },
+    decide: request => requireFn(backend.submitServerRequest)(request),
+    guardian: request => requireFn(backend.approveGuardianDeniedAction)(request),
     async continueEnvironment({ backend: b, threadId }) {
       await requireFn(backend.continueThreadEnvironmentStartup)({ backend: b, threadId } as unknown as Parameters<NonNullable<FederationBackendOperations["continueThreadEnvironmentStartup"]>>[0]);
       return true;

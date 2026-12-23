@@ -32,7 +32,7 @@ const decimal: Schema<number> = {
 
 // Provider approval evidence is a data record. Its keys are data, never
 // operation fields. Preserve nulls, arrays and nested records distinctly.
-const record: Schema<Record<string, unknown>> = {
+export const approvalEvidence: Schema<Record<string, unknown>> = {
   describe: () => ({ kind: "ref", name: "approval evidence" }),
   parse(input, mode, path) {
     function visit(v: unknown, depth: number): { value: unknown; wire: DetCbor } {
@@ -212,7 +212,7 @@ const guardianReviewDetail = row({
   reviewId: body, threadId: body, turnId: opt(body),
   status: one("in_progress", "approved", "denied", "timed_out", "aborted"), actionSummary: body,
   riskLevel: opt(body), userAuthorization: opt(body), rationale: opt(body), decisionSource: opt(body),
-  approvalEvent: opt(record),
+  approvalEvent: opt(approvalEvidence),
 });
 const imageGenerationDetail = row({
   status: body, revisedPrompt: opt(body), savedPath: opt(body), transparentBackground: opt(bool),

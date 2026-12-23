@@ -680,6 +680,12 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         // Start acceptance is recorded at the single owner effect. Replays
         // of its receipt must never remount viewers or duplicate queue work.
         if (request.tag === "turn.start" || (request.tag === "turn.steer" && request.typedInput.mountCreatedThreads === false)) return receipt;
+        if (receipt.tag === "turn.control" && receipt.result?.controlResult) {
+          const result = receipt.result.controlResult;
+          if (result.ok && !result.idempotentReplay && result.disposition !== "interrupted") {
+            desktop.turnViewers.accepted(context.authenticatedOrigin, local(receipt.target), steerInputOutcome(result));
+          }
+        }
         if (receipt.tag === "turn.steer" || receipt.tag === "turn.queue") {
           const { backend, threadId } = receipt.target;
           if (receipt.tag === "turn.steer" && receipt.result && isAppServerBackendKind(backend)) {
@@ -3347,54 +3353,92 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async controlActiveTurn(request: Input<"controlActiveTurn">) {
     const client = this.native();
     if (!client) return super.controlActiveTurn(request);
-    const req = request as unknown as { backend?: string; threadId: string; turnId?: string; action?: string };
-    await confirmed(client, {
-      ...admission(client), tag: "turn.control", target: { backend: req.backend ?? "codex", threadId: req.threadId },
-      typedInput: { expectedTurnId: req.turnId ?? "active", action: req.action === "pause" ? "pause" : req.action === "resume" ? "resume" : "stop" },
-    });
-    return {} as Awaited<ReturnType<Backend["controlActiveTurn"]>>;
+    const target = identity(request);
+    const { requestId, operation, expectedTurnId, input, messageOrigin } = structuredClone(request);
+    const sender = this.localId?.();
+    const qualified = input?.map(item => sender && item.type === "text"
+      ? { ...item, text: qualifyThreadUrlsInText(item.text, sender) } : item);
+    const texts = qualified?.flatMap(item => item.type === "text" ? [item.text] : []);
+    const signal = AbortSignal.timeout(60000);
+    const staged = qualified && texts?.length !== qualified.length
+      ? await prepareDesktopTurnInput(qualified, this.roots(), signal) : undefined;
+    const resources = await staged?.upload(client.resources, client.peer, target);
+    try {
+      const typedInput = commands["turn.control"].input.parse(omitUndefinedFields({
+        operation, requestId, expectedTurnId, texts, messageOrigin, resources,
+      }), "encode", []).value;
+      const receipt = await confirmed(client, { ...admission(client), tag: "turn.control", target, typedInput }, signal);
+      if (receipt.tag !== "turn.control" || receipt.result?.controlResult?.requestId !== requestId) {
+        throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+      }
+      return receipt.result.controlResult;
+    } catch (error) {
+      await Promise.all(resources?.map(ref => client.transfers.releaseUpload(ref)) ?? []);
+      throw error;
+    }
   }
 
   override async dismissFailedSubAgents(request: Input<"dismissFailedSubAgents">) {
     const client = this.native();
     if (!client) return super.dismissFailedSubAgents(request);
-    await confirmed(client, { ...admission(client), tag: "agent.dismissFailed", target: identity(request), typedInput: { expectedTurnId: "active" } });
-    return {} as Awaited<ReturnType<Backend["dismissFailedSubAgents"]>>;
+    const target = identity(request);
+    const attempts = structuredClone(request.attempts);
+    const expectedTurnId = (await client.read({ tag: "turn.active", selector: target })).turnId ?? "idle";
+    const receipt = await confirmed(client, { ...admission(client), tag: "agent.dismissFailed", target, typedInput: { expectedTurnId, attempts } });
+    if (receipt.tag !== "agent.dismissFailed" || receipt.result?.dismissedCount === undefined) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return { dismissedCount: receipt.result.dismissedCount };
   }
 
   override async stopSubAgent(request: Input<"stopSubAgent">) {
     const client = this.native();
     if (!client) return super.stopSubAgent(request);
-    await confirmed(client, { ...admission(client), tag: "agent.stop", target: identity(request), typedInput: { expectedTurnId: "active", agentId: request.monitorId } });
-    return {} as Awaited<ReturnType<Backend["stopSubAgent"]>>;
+    const { backend, threadId, monitorId } = request;
+    const target = { backend, threadId };
+    const expectedTurnId = (await client.read({ tag: "turn.active", selector: target })).turnId ?? "idle";
+    const receipt = await confirmed(client, { ...admission(client), tag: "agent.stop", target,
+      typedInput: { expectedTurnId, agentId: monitorId, stopDetails: true } });
+    if (receipt.tag !== "agent.stop" || receipt.result?.stoppedAt === undefined) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return { ...target, monitorId, stoppedAt: receipt.result.stoppedAt };
   }
 
   override async setThreadExecutionMode(request: Input<"setThreadExecutionMode">) {
     const client = this.native();
     if (!client) return super.setThreadExecutionMode(request);
-    await confirmed(client, { ...admission(client), tag: "execution.set", target: identity(request), typedInput: { mode: request.executionMode } });
-    return {} as Awaited<ReturnType<Backend["setThreadExecutionMode"]>>;
+    const receipt = await confirmed(client, { ...admission(client), tag: "execution.set", target: identity(request),
+      typedInput: { mode: request.executionMode, modeDetails: true, ...(request.acpMode && { acpMode: request.acpMode }) } });
+    if (receipt.tag !== "execution.set" || !receipt.result?.modeResult) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return receipt.result.modeResult;
   }
 
   override async queueThreadExecutionMode(request: Input<"queueThreadExecutionMode">) {
     const client = this.native();
     if (!client) return super.queueThreadExecutionMode(request);
-    await confirmed(client, { ...admission(client), tag: "execution.queue", target: identity(request), typedInput: { mode: request.executionMode, expectedTurnId: "active" } });
-    return {} as Awaited<ReturnType<Backend["queueThreadExecutionMode"]>>;
+    const target = identity(request);
+    const mode = request.executionMode;
+    const expectedTurnId = (await client.read({ tag: "turn.active", selector: target })).turnId ?? "idle";
+    const receipt = await confirmed(client, { ...admission(client), tag: "execution.queue", target,
+      typedInput: { mode, expectedTurnId, modeDetails: true } });
+    if (receipt.tag !== "execution.queue" || !receipt.result?.queuedMode) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return receipt.result.queuedMode;
   }
 
   override async cancelThreadExecutionModeQueue(request: Input<"cancelThreadExecutionModeQueue">) {
     const client = this.native();
     if (!client) return super.cancelThreadExecutionModeQueue(request);
-    await confirmed(client, { ...admission(client), tag: "execution.cancel", target: identity(request), typedInput: { requestId: request.threadId } });
-    return {} as Awaited<ReturnType<Backend["cancelThreadExecutionModeQueue"]>>;
+    const key = admission(client);
+    const receipt = await confirmed(client, { ...key, tag: "execution.cancel", target: identity(request),
+      typedInput: { requestId: key.requestId, modeDetails: true } });
+    if (receipt.tag !== "execution.cancel" || !receipt.result?.modeResult) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return receipt.result.modeResult;
   }
 
   override async setAcpSessionRuntimeOption(request: Input<"setAcpSessionRuntimeOption">) {
     const client = this.native();
     if (!client) return super.setAcpSessionRuntimeOption(request);
-    await confirmed(client, { ...admission(client), tag: "runtime.option", target: identity(request), typedInput: { name: request.optionId, value: request.value } });
-    return {} as Awaited<ReturnType<Backend["setAcpSessionRuntimeOption"]>>;
+    const receipt = await confirmed(client, { ...admission(client), tag: "runtime.option", target: identity(request),
+      typedInput: { name: request.optionId, value: request.value, source: request.source } });
+    if (receipt.tag !== "runtime.option" || !receipt.result?.runtimeResult) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return receipt.result.runtimeResult;
   }
 
   override async accessAgentMemory(request: Input<"accessAgentMemory">) {
@@ -3420,32 +3464,55 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async setThreadModelSettings(request: Input<"setThreadModelSettings">) {
     const client = this.native();
     if (!client) return super.setThreadModelSettings(request);
-    await confirmed(client, {
-      ...admission(client), tag: "thread.model", target: identity(request),
-      typedInput: { backend: request.backend, model: request.model ?? "", ...(request.reasoningEffort && { effort: request.reasoningEffort }) },
+    const { backend, threadId, federationTarget: _, ...modelOptions } = request;
+    const receipt = await confirmed(client, {
+      ...admission(client), tag: "thread.model", target: { backend, threadId },
+      typedInput: { backend, model: request.model ?? "inherit", modelOptions: omitUndefinedFields(modelOptions) },
     });
-    return {} as Awaited<ReturnType<Backend["setThreadModelSettings"]>>;
+    if (receipt.tag !== "thread.model" || !receipt.result?.modelResult) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return receipt.result.modelResult;
   }
 
   override async submitServerRequest(request: Input<"submitServerRequest">) {
     const client = this.native();
     if (!client) return super.submitServerRequest(request);
-    await confirmed(client, {
-      ...admission(client), tag: "approval.decide", target: identity(request),
-      typedInput: { expectedTurnId: "active", requestId: String(request.requestId), decision: "approve" },
-    });
-    return {} as Awaited<ReturnType<Backend["submitServerRequest"]>>;
+    const { turnId, requestId, response, answerImages } = structuredClone(request);
+    const target = identity(request);
+    const expectedTurnId = turnId ?? (await client.read({ tag: "turn.active", selector: target })).turnId ?? "idle";
+    const signal = AbortSignal.timeout(60000);
+    const staged = answerImages?.length
+      ? await prepareDesktopTurnInput(answerImages.map(item => item.image), this.roots(), signal) : undefined;
+    const resources = await staged?.upload(client.resources, client.peer, target);
+    const decision = "decision" in response ? response.decision : response.action;
+    try {
+      const receipt = await confirmed(client, {
+        ...admission(client), tag: "approval.decide", target,
+        typedInput: { expectedTurnId, requestId, decision: decision === "decline" || decision === "cancel" ? decision : "approve",
+          answer: omitUndefinedFields(response), ...(resources && answerImages && {
+            screenshots: resources.map((ref, n) => ({ ref, questionId: answerImages[n].questionId })),
+          }) },
+      }, signal);
+      if (receipt.tag !== "approval.decide" || receipt.result?.answered?.requestId !== requestId) {
+        throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+      }
+      return receipt.result.answered;
+    } catch (error) {
+      await Promise.all(resources?.map(ref => client.transfers.releaseUpload(ref)) ?? []);
+      throw error;
+    }
   }
 
   override async approveGuardianDeniedAction(request: Input<"approveGuardianDeniedAction">) {
     const client = this.native();
     if (!client) return super.approveGuardianDeniedAction(request);
-    const req = request as unknown as { backend?: string; threadId: string; requestId?: string; approved?: boolean };
-    await confirmed(client, {
-      ...admission(client), tag: "approval.guardian", target: { backend: req.backend ?? "codex", threadId: req.threadId },
-      typedInput: { expectedTurnId: "active", requestId: req.requestId ?? "guardian", decision: req.approved === false ? "decline" : "approve" },
-    });
-    return {} as Awaited<ReturnType<Backend["approveGuardianDeniedAction"]>>;
+    const { event } = request;
+    if (typeof event.id !== "string" || typeof event.turn_id !== "string" || event.status !== "denied") {
+      throw new CommandError(E.ERR_INVALID_REQUEST);
+    }
+    const receipt = await confirmed(client, { ...admission(client), tag: "approval.guardian", target: identity(request),
+      typedInput: { expectedTurnId: event.turn_id, requestId: event.id, decision: "approve", event } });
+    if (receipt.tag !== "approval.guardian" || receipt.result?.approved === undefined) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return { approved: receipt.result.approved };
   }
 
   override async continueThreadEnvironmentStartup(request: Input<"continueThreadEnvironmentStartup">) {

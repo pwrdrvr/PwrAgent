@@ -1,3 +1,4 @@
+import { approvalEvidence } from "./pwf3-history-entry";
 import { CELESTIAL_ICON_IDS } from "./celestial";
 import { fleetConfiguration, fleetConfigured, fleetDispatch, fleetDispatched, fleetRequest, fleetStatus } from "./pwf3-factory-fleet";
 import {
@@ -1036,7 +1037,25 @@ function buildCommands() {
     ["prReview", row({ kind: lit("prReview"), pull })],
     ["extendedReview", row({ kind: lit("extendedReview"), instructions: body })],
   ]);
-  const approval = row({ ...expected, requestId: id, decision: one("approve", "decline", "cancel") });
+  const approval = { ...expected, requestId: id, decision: one("approve", "decline", "cancel") };
+  const executionMode = one("default", "auto", "full-access");
+  const modeResult = row({ revision, modeResult: opt(row({ backend: nativeBackend, threadId: id, executionMode })) });
+  const modelOptions = {
+    model: opt(id), serviceTier: opt(id), reasoningEffort: opt(id), fastMode: opt(bool),
+    cyberAccessProgram: opt(one("standard", "daybreakBlue", "daybreakRed")), resetCyberAccess: opt(lit(true)),
+  };
+  const controlled = { backend: nativeBackend, threadId: id, requestId: id };
+  const controlResult = union(
+    row({ ok: lit(true), ...controlled, turnId: id, disposition: one("interrupted", "queued", "steered"),
+      idempotentReplay: opt(bool), queueEntryId: opt(id), position: opt(u32), sendPosition: opt(u32),
+      queueBlocker: opt(one("review_auto_fix", "earlier_turn", "active_turn", "held", "paused",
+        "provider_capacity", "dispatch_in_flight", "dispatch_suspended")) }),
+    row({ ok: lit(false), ...controlled, error: row({
+      code: one("forbidden", "invalid_arguments", "no_active_turn", "stale_target", "unsupported_backend",
+        "unsupported_capability", "project_paused", "provider_automation_restricted"),
+      message: body, activeTurnId: opt(id), expectedTurnId: opt(id),
+    }) }),
+  );
   const branch = row({ branch: id, expectedHead: id });
   const move = row({ dirId: id, destination: id, expectedHead: id });
   const work = row({ runId: id, itemId: id, revision });
@@ -1055,7 +1074,7 @@ function buildCommands() {
   const binding = { lease: id, streamId: bindingId };
   const tcpBinding = row({ ...binding, port: positive, expiresAtMs: u64 });
 
-  return {
+  const placementCommands = () => ({
     "directory.register": place(ownerTarget, row({ path: text(4096, 1), name: label }), row({ dirId: text(4106, 1) })),
     "directory.remove": place(directory, row({ revision, placementInput: opt(placement.directory) }),
       row({ revision, placementResult: opt(placement.removed) })),
@@ -1113,6 +1132,8 @@ function buildCommands() {
     "thread.parent": manage(threadKey, row({ parent: opt(threadKey), revision })),
     "thread.order": manage(threadKey, order),
     "thread.collapse": manage(threadKey, flag),
+  });
+  const turnCommands = () => ({
     "turn.start": submit(row({ threadId: id, backend: id, factoryAdmission: opt(lit(true)), durableFiles: opt(lit(true)) }), turnInput, row({ turnId: id })),
     "turn.steer": submit(threadKey, row({
       ...message, ...expected, fallback: one("none", "queue", "start"), delivery: opt(one("next", "now")),
@@ -1160,10 +1181,14 @@ function buildCommands() {
     "review.extended": operate(threadKey, row({ ...expected, instructions: body, scope: id, reviewOptions: opt(reviewOptions) }), reviewReceipt),
     "review.messaging": command(2, 2052n)(threadKey, row({ ...expected, destination,
       reviewOptions: opt(reviewOptions), reviewSource: opt(reviewSource) }), reviewReceipt),
-    "turn.control": operate(threadKey, row({ ...expected, action: one("pause", "resume", "stop") })),
+    "turn.control": operate(threadKey, union(row({ ...expected, action: one("pause", "resume", "stop") }),
+      row({ operation: one("stop", "steer"), requestId: id, expectedTurnId: opt(id), texts: opt(array(body, 128)),
+        messageOrigin: opt(attribution), resources: opt(resources) })), row({ revision, controlResult: opt(controlResult) })),
     "turn.interrupt": operate(threadKey, row(expected)),
-    "agent.stop": operate(threadKey, row({ ...expected, agentId: id })),
-    "agent.dismissFailed": operate(threadKey, row(expected)),
+    "agent.stop": operate(threadKey, row({ ...expected, agentId: id, stopDetails: opt(lit(true)) }),
+      row({ revision, stoppedAt: opt(u53) })),
+    "agent.dismissFailed": operate(threadKey, row({ ...expected, attempts: opt(array(row({ monitorId: id, attemptId: id }), 256)) }),
+      row({ revision, dismissedCount: opt(u32) })),
     "thread.compact": operate(threadKey, row({ ...expected, compactDetails: opt(lit(true)) }),
       row({ revision, compactResult: opt(row({ backend: nativeBackend, threadId: id, turnId: id, itemId: opt(id) })) })),
     "thread.rewind": operate(threadKey, row({ ...expected, toTurnId: id })),
@@ -1176,19 +1201,25 @@ function buildCommands() {
     "mcp.configure": manage(threadKey, row({ connections: array(id, 100) })),
     "execution.set": manage(threadKey, row({ mode: id, acpMode: opt(row({
       source: one("configOption", "mode", "model"), optionId: id, value: id,
-    })) })),
-    "execution.queue": manage(threadKey, row({ mode: id, ...expected })),
-    "execution.cancel": manage(threadKey, request),
-    "runtime.option": manage(threadKey, setting),
+    })), modeDetails: opt(lit(true)) }), modeResult),
+    "execution.queue": manage(threadKey, row({ mode: id, ...expected, modeDetails: opt(lit(true)) }),
+      row({ revision, queuedMode: opt(row({ backend: nativeBackend, threadId: id, queuedExecutionMode: executionMode, queuedAt: u53 })) })),
+    "execution.cancel": manage(threadKey, row({ requestId: id, modeDetails: opt(lit(true)) }), modeResult),
+    "runtime.option": manage(threadKey, row({ name: id, value: union(id, bool, u32), source: opt(one("configOption", "mode", "model")) }),
+      row({ revision, runtimeResult: opt(row({ backend: nativeBackend, threadId: id, runtimeState: opt(acpRuntime) })) })),
     "thread.agent": manage(threadKey, row({ agentId: id })),
     "agent.writeMemory": manage(threadKey, row({ text: body, revision })),
     "thread.tokenMiser": manage(threadKey, row({ enabled: union(bool, lit("inherit")) })),
     "thread.jobMonitor": manage(threadKey, flag),
-    "thread.model": manage(threadKey, model),
+    "thread.model": manage(threadKey, row({ backend: id, model: id, effort: opt(id), modelOptions: opt(row(modelOptions)) }),
+      row({ revision, modelResult: opt(row({ backend: nativeBackend, threadId: id, ...modelOptions })) })),
     "model.record": manage(ownerTarget, model),
     "mcp.call": operate(threadKey, row({ ...expected, appId: id, tool: id, arguments: array(setting, 64) })),
-    "approval.decide": operate(threadKey, approval),
-    "approval.guardian": operate(threadKey, approval),
+    "approval.decide": operate(threadKey, row({ ...approval, answer: opt(approvalEvidence),
+      screenshots: opt(array(row({ questionId: id, ref: resourceRef }), 8, 1)) }),
+      row({ revision, answered: opt(row({ ...controlled, turnId: opt(id) })) })),
+    "approval.guardian": operate(threadKey, row({ ...approval, event: opt(approvalEvidence) }),
+      row({ revision, approved: opt(bool) })),
     "environment.continue": operate(threadKey, action),
     "environment.acknowledge": operate(threadKey, action),
     "environment.run": operate(threadKey, action),
@@ -1226,6 +1257,8 @@ function buildCommands() {
     })),
     "launchpad.manage": manage(directory, row({ action: one("create", "cancel"), revision, operationId: opt(id) })),
     "files.record": manage(threadKey, row({ files: array(file, 100) })),
+  });
+  const workspaceCommands = () => ({
     "git.clone": writeGit(union(project, ownerTarget), row({
       repository: text(2048, 1), branch: opt(id), root: opt(text(4096, 1)), folderName: opt(text(255, 1)),
     }), union(row({ directoryKey: text(4106, 1), directoryPath: text(4096, 1), directoryLabel: label }), row({ cancelled: lit(true) }))),
@@ -1328,6 +1361,8 @@ function buildCommands() {
     "checkout.release": checkout(allocation, row({ authorityAction: opt(checkoutAction) }), union(changed, checkoutOutcome)),
     "checkout.cancel": checkout(ownerTarget, row({ requestId: id, authorityAction: opt(checkoutAction) }), union(changed, checkoutOutcome)),
     "checkout.delegate": checkout(allocation, row({ delegate: peer, authorityAction: opt(checkoutAction) }), union(allocation, checkoutOutcome)),
+  });
+  const administration = () => ({
     "admin.reloadMcp": host(ownerTarget, empty),
     "admin.launch": host(ownerTarget, row({ applicationId: id, launch: opt(row({
       kind: one("editor", "terminal"), targetPath: label, targetLine: opt(u32), targetColumn: opt(u32),
@@ -1355,7 +1390,8 @@ function buildCommands() {
         currentVersion: opt(id), targetVersion: opt(id), restarting: opt(bool), message: body })),
     })),
     "outpost.shutdown": host(ownerTarget, row({ drainMs: u32 })),
-  };
+  });
+  return { ...placementCommands(), ...turnCommands(), ...workspaceCommands(), ...administration() };
 }
 
 export const commands = /* @__PURE__ */ buildCommands();
@@ -1739,6 +1775,17 @@ function buildRegistry() {
         return { additionalProfiles: [[2, 5]] as const, requiredGrantScopes: messaging ? mask | 2048n : mask };
       }
       if ("authorityAction" in v.typedInput || "placementInput" in v.typedInput) return { additionalProfiles: [[2, 5]] as const };
+      if (tag === "approval.decide" && "screenshots" in v.typedInput) {
+        return { profileVersion: 5, requiredGrantScopes: mask | 512n };
+      }
+      if (tag === "turn.control" && "operation" in v.typedInput) {
+        return { profileVersion: 5, requiredGrantScopes: attached(v.typedInput) ? mask | 512n : mask };
+      }
+      if ((tag === "runtime.option" && "source" in v.typedInput)
+        || (tag === "approval.decide" && "answer" in v.typedInput)
+        || (tag === "approval.guardian" && "event" in v.typedInput)
+        || "stopDetails" in v.typedInput || "attempts" in v.typedInput || "modeDetails" in v.typedInput
+        || "modelOptions" in v.typedInput) return { profileVersion: 5 };
       if ("queueOptions" in v.typedInput || "reviewOptions" in v.typedInput || "reviewSource" in v.typedInput || "recoveryAction" in v.typedInput
         || "recoverNow" in v.typedInput || "compactDetails" in v.typedInput) return { profileVersion: 5 };
       const gate = turnGate(v.target);

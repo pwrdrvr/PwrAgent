@@ -581,6 +581,10 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
     },
     async threadModel(thread, model) {
       if (model.backend !== thread.backend) return failed;
+      if (model.modelOptions) {
+        const modelResult = omitUndefinedFields(await registry.setThreadModelSettings({ ...local(thread), ...model.modelOptions }));
+        return { ...completed, result: { revision: revision(modelResult), modelResult } };
+      }
       await registry.setThreadModelSettings({ ...local(thread), model: model.model, reasoningEffort: model.effort });
       return completed;
     },

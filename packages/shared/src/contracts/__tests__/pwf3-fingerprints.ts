@@ -21,6 +21,8 @@ export function fingerprints(operations: readonly Operation[], portable = false)
       if (value?.kind === "union" && value.variants.length === 2
         && value.variants[1].fields?.[0]?.name === "authorityOutcome"
         && (key.includes("/checkout.") || key === "events.subscribe/command")) return value.variants[0];
+      if (key === "command.dispatch/turn.control" && value?.kind === "union" && value.variants.length === 2
+        && value.variants[1].fields?.[0]?.name === "operation") return value.variants[0];
       if (name !== "fields") return value;
       return value.filter((field: { name: string; key: number; optional: boolean }) =>
         !field.optional || !suffixes.includes(field.name + "/" + field.key));
@@ -96,6 +98,26 @@ const optionalSuffixes = new Map([
   ["command.receipt/turn.restart", ["recoveryResult/2"]],
   ["command.dispatch/turn.recover", ["recoveryAction/3", "recoveryResult/2"]],
   ["command.receipt/turn.recover", ["recoveryResult/2"]],
+  ["command.dispatch/turn.control", ["controlResult/2"]],
+  ["command.receipt/turn.control", ["controlResult/2"]],
+  ["command.dispatch/agent.stop", ["stopDetails/3", "stoppedAt/2"]],
+  ["command.receipt/agent.stop", ["stoppedAt/2"]],
+  ["command.dispatch/agent.dismissFailed", ["attempts/2", "dismissedCount/2"]],
+  ["command.receipt/agent.dismissFailed", ["dismissedCount/2"]],
+  ["command.dispatch/execution.set", ["modeDetails/3", "modeResult/2"]],
+  ["command.receipt/execution.set", ["modeResult/2"]],
+  ["command.dispatch/execution.queue", ["modeDetails/3", "queuedMode/2"]],
+  ["command.receipt/execution.queue", ["queuedMode/2"]],
+  ["command.dispatch/execution.cancel", ["modeDetails/2", "modeResult/2"]],
+  ["command.receipt/execution.cancel", ["modeResult/2"]],
+  ["command.dispatch/runtime.option", ["source/3", "runtimeResult/2"]],
+  ["command.receipt/runtime.option", ["runtimeResult/2"]],
+  ["command.dispatch/thread.model", ["modelOptions/4", "modelResult/2"]],
+  ["command.receipt/thread.model", ["modelResult/2"]],
+  ["command.dispatch/approval.decide", ["answer/4", "screenshots/5", "answered/2"]],
+  ["command.receipt/approval.decide", ["answered/2"]],
+  ["command.dispatch/approval.guardian", ["event/4", "approved/2"]],
+  ["command.receipt/approval.guardian", ["approved/2"]],
   ["command.dispatch/queue.cancel", ["queueOptions/3", "queueResult/2"]],
   ["command.receipt/queue.cancel", ["queueResult/2"]],
   ["command.dispatch/queue.release", ["queueOptions/3", "queueResult/2"]],
@@ -136,7 +158,9 @@ const optionalSuffixes = new Map([
   ["command.receipt/outpost.update", ["installation/2"]],
   ["events.subscribe/command", ["durableFiles/4", "reply/2", "sync/2", "installation/2", "placementResult/2",
     "reviewResult/2", "recoveryResult/2", "compactResult/2", "queueResult/2", "dispatched/2", "configured/2",
-    "trustResult/2", "assignments/2", "entries/2", "intakeResult/2"]],
+    "trustResult/2", "assignments/2", "entries/2", "intakeResult/2",
+    "controlResult/2", "stoppedAt/2", "dismissedCount/2", "modeResult/2", "queuedMode/2",
+    "runtimeResult/2", "modelResult/2", "answered/2", "approved/2"]],
   ["events.subscribe/dashboard", ["access/3", "name/4", "version/5"]],
   ["thread.subscribe/thread", ["status/4"]],
   ["resource.prepare", ["preview/5", "offset/6", "maxBytes/7", "media/3"]],
