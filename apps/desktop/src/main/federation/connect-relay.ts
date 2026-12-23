@@ -75,7 +75,7 @@ export class ConnectRelay {
       const reply = await owner.call(method, call.value.request, budget, signal, {
         target: route.destination, path: [phone.peer!, local], effectiveScopeMask: mask, delegatedCaller: caller,
       });
-      // Consent, the link or a grant can change while the owner works. A
+      // The link or a grant can change while the owner works. A
       // stale authorization delivers nothing, including a refusal's detail.
       const current = this.live(phone, route.destination);
       if (current === "offline") return failure(E.ERR_PEER_DISCONNECTED);

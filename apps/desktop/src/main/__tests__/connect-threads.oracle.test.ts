@@ -172,11 +172,11 @@ const ownerIds = ["00000000-0000-4000-8000-000000000001", "00000000-0000-4000-80
 async function topology(id = gatewayId, ids: readonly string[] = ownerIds) {
   const gateway = await computer(id);
   const owners = await Promise.all(ids.map(computer));
-  const consent = { open: true };
+  const circuits = { on: false };
   const abort = new AbortController();
   onTestFinished(() => abort.abort());
   gateway.connectBridge.activate({
-    offer: () => undefined, forward: () => true, open: () => consent.open,
+    offer: () => undefined, forward: () => circuits.on,
   } as unknown as Parameters<ConnectBridge["activate"]>[0], abort.signal);
   const { connectBridge: bridge } = gateway;
   const reads = new ConnectReads({
@@ -187,8 +187,8 @@ async function topology(id = gatewayId, ids: readonly string[] = ownerIds) {
     },
   });
   onTestFinished(() => reads.dispose());
-  return { gateway, owners, consent, reads,
-    // The runtime calls these when any policy, consent or link changes.
+  return { gateway, owners, circuits, reads,
+    // The runtime calls these when any policy, option or link changes.
     refresh() {
       for (const { app, connectBridge } of [gateway, ...owners]) {
         app.refreshNative();
@@ -222,14 +222,15 @@ const step = fc.oneof(
   { weight: 4, arbitrary: fc.record({ kind: fc.constant("send" as const), who, again: fc.boolean() }) },
   { weight: 2, arbitrary: fc.record({ kind: fc.constant("grant" as const), who, side: fc.constantFrom("gateway" as const, "owner" as const), level }) },
   { weight: 2, arbitrary: fc.record({ kind: fc.constant("link" as const), who, version: fc.constantFrom(0, 4, 5) }) },
-  { weight: 1, arbitrary: fc.record({ kind: fc.constant("consent" as const), on: fc.boolean() }) },
+  { weight: 1, arbitrary: fc.record({ kind: fc.constant("circuits" as const), on: fc.boolean() }) },
   { weight: 1, arbitrary: fc.record({ kind: fc.constant("phone" as const), scopes: fc.constantFrom(3n, 7n, 15n) }) },
 );
 type Step = typeof step extends fc.Arbitrary<infer T> ? T : never;
 
 // The oracle states the rule directly: a call reaches an owner only while the
-// phone's grant, its consent, the gateway's policy, the owner's own policy
-// and both builds allow it. It shares no code with the bridge or the owner.
+// phone's pairing, the gateway's policy, the owner's own policy and both
+// builds allow it. Pairing is the phone's only approval: the private circuit
+// option never matters. It shares no code with the bridge or the owner.
 async function run(steps: readonly Step[]) {
   const t = await topology();
   const links = await Promise.all(t.owners.map(async owner => {
@@ -238,7 +239,7 @@ async function run(steps: readonly Step[]) {
     return link(t.gateway, owner, 5);
   }));
   const model = {
-    scopes: 7n, consent: true,
+    scopes: 7n,
     owners: [0, 1].map(() => ({ version: 5, gateway: 7 as Grant, owner: 7 as Grant, sent: [] as number[] })),
   };
   let active = await phone(t.gateway, t.reads, model.scopes);
@@ -246,15 +247,15 @@ async function run(steps: readonly Step[]) {
   const expected = (index: 0 | 1, need: 3 | 7) => {
     const owner = model.owners[index]!;
     // This phone's own limits come first. They reveal nothing about an owner.
-    if (!model.consent || (Number(model.scopes) & need) !== need) return E.ERR_SCOPE_DENIED;
+    if ((Number(model.scopes) & need) !== need) return E.ERR_SCOPE_DENIED;
     // A computer this gateway may not list looks like one that is not there.
     if (!owner.version || (owner.gateway & 3) !== 3) return E.ERR_PEER_OFFLINE;
     const grant = owner.gateway & owner.owner;
     return owner.version >= 5 && (grant & need) === need ? 0 : E.ERR_SCOPE_DENIED;
   };
   for (const action of steps) {
-    if (action.kind === "consent") {
-      t.consent.open = model.consent = action.on;
+    if (action.kind === "circuits") {
+      t.circuits.on = action.on;
       t.refresh();
     } else if (action.kind === "phone") {
       model.scopes = action.scopes;
@@ -295,7 +296,7 @@ async function run(steps: readonly Step[]) {
     const access = t.gateway.connectBridge.threadAccess(active.session);
     t.owners.forEach((owner, i) => {
       const { version, gateway } = model.owners[i]!;
-      const grant = model.consent && version >= 5 ? gateway & Number(model.scopes) & 7 : 0;
+      const grant = version >= 5 ? gateway & Number(model.scopes) & 7 : 0;
       expect(access.get(owner.id) ?? 0).toBe(grant);
     });
   }
@@ -322,7 +323,7 @@ it("reaches a thread only where every authority allows it, and sends each reply 
         { kind: "link", who, version: 4 }, { kind: "read", who },
       ])],
       [[{ kind: "phone", scopes: 3n }, { kind: "read", who: 0 }, { kind: "send", who: 0, again: false },
-        { kind: "consent", on: false }, { kind: "read", who: 1 }, { kind: "phone", scopes: 15n }, { kind: "read", who: 1 }]],
+        { kind: "circuits", on: true }, { kind: "read", who: 1 }, { kind: "circuits", on: false }, { kind: "phone", scopes: 15n }, { kind: "read", who: 1 }]],
     ],
   });
 }, 20000);
@@ -364,13 +365,12 @@ it("tells the open thread about its own owner's changes, and about losing that o
   expect(await code(readHistory(active.viewer, { ...thread, remote: second!.id }))).toBe(0);
 });
 
-it.each(["owner", "gateway", "consent"] as const)("ends an open thread's feed when the %s revokes it", async side => {
-  const { gateway, owners: [owner], consent, active, refresh } = await connected();
+it.each(["owner", "gateway"] as const)("ends an open thread's feed when the %s revokes it", async side => {
+  const { gateway, owners: [owner], active, refresh } = await connected();
   await readHistory(active.viewer, { ...thread, remote: owner!.id });
   await new Promise(resolve => setTimeout(resolve, 20));
   if (side === "owner") owner!.grants.set(gateway.id, 0);
-  else if (side === "gateway") gateway.grants.set(owner!.id, 0);
-  else consent.open = false;
+  else gateway.grants.set(owner!.id, 0);
   refresh();
   await vi.waitFor(() => expect(active.changed).toHaveBeenCalledWith(true));
   expect(await code(readHistory(active.viewer, { ...thread, remote: owner!.id })))

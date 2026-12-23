@@ -354,15 +354,14 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
           </div>
         </>}
         {status.devices?.length ? <div className="connect-devices">
-          {status.devices.map(({ key, send, forward, open: opens }) => <div key={key} className="cloudflare-setup__client">
+          {status.devices.map(({ key, send, forward }) => <div key={key} className="cloudflare-setup__client">
             <span>iPhone · {key.slice(0, 8)} · {send ? "Read and send" : "Read only"}</span>
-            {!status.viaOnly && forward && !opens && button("Allow opening their threads", { action: "connect-forward", key, enabled: true })}
-            {!status.viaOnly && (enabled || checking || forward) && button(forward ? "Stop forwarding" : "Allow other computers",
+            {!status.viaOnly && (enabled || checking || forward) && button(forward ? "Stop direct pairing" : "Allow direct pairing",
               { action: "connect-forward", key, enabled: !forward })}
             {button("Revoke " + key.slice(0, 8), { action: "connect-revoke", key })}
           </div>)}
         </div> : null}
-        {status.devices?.length && !status.viaOnly ? <p>Allow other computers lets an iPhone open threads on your other connected computers. It can reply there only if it can send here.</p> : null}
+        {status.devices?.length && !status.viaOnly ? <p>A paired iPhone also opens threads on your other connected computers, with the same access it has here. Direct pairing is optional. It also lets the iPhone pair with one of them through this computer.</p> : null}
         {status.omitted?.length ? <Omitted computers={status.omitted} /> : null}
         {!enabled && status.invite && !status.invite.routed && !checkingQr && <p role="status">Pairing is paused until gateway checks pass.</p>}
         {invite?.routed && !candidate && <p role="status">On your iPhone, open Settings and add this computer through your gateway. Compare the code here within five minutes.</p>}

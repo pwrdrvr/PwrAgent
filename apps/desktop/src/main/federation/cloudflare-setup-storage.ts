@@ -25,9 +25,7 @@ export interface ConnectRegistration {
   gateway?: { applicationId: string; audience: string; team: string };
   viaOnly?: boolean;
   share?: boolean;
-  // forward covers private circuits to computers that paired this phone
-  // themselves. open covers threads on any computer that trusts this gateway.
-  devices: { key: string; send: boolean; forward?: boolean; open?: boolean }[];
+  devices: { key: string; send: boolean; forward?: boolean }[];
   privateKeyPem: string;
 }
 

@@ -329,29 +329,15 @@ it("keeps forwarding controls in place without allowing new grants during a gate
   } };
   const api = { configureFederationCloudflare: async () => status } as DesktopApi;
   const view = render(<ConnectSetup api={api} />);
-  const allow = await screen.findByRole("button", { name: "Allow other computers" });
+  const allow = await screen.findByRole("button", { name: "Allow direct pairing" });
   expect(allow).toBeEnabled();
   view.rerender(<ConnectSetup api={api} checking enabled={false} />);
   expect(allow).toBeInTheDocument();
   expect(allow).toBeDisabled();
-  expect(screen.getByRole("button", { name: "Stop forwarding" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "Stop direct pairing" })).toBeEnabled();
   expect(screen.queryByRole("button", { name: "Pair through a gateway" })).toBeNull();
   view.rerender(<ConnectSetup api={api} />);
   expect(allow).toBeEnabled();
-});
-
-it("asks again before an earlier forwarding choice covers opening threads", async () => {
-  let devices = [{ key: "earlier", send: true, forward: true, open: false }, { key: "current", send: true, forward: true, open: true }];
-  const configure = vi.fn(async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
-    if (request.action === "connect-forward") devices = devices.map(device => device.key === request.key
-      ? { ...device, forward: request.enabled, open: request.enabled } : device);
-    return { ...off, connect: { linked: true, state: "online", devices } };
-  });
-  render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
-  fireEvent.click(await screen.findByRole("button", { name: "Allow opening their threads" }));
-  await waitFor(() => expect(screen.queryByRole("button", { name: "Allow opening their threads" })).toBeNull());
-  expect(configure).toHaveBeenCalledWith({ action: "connect-forward", key: "earlier", enabled: true });
-  expect(screen.getAllByRole("button", { name: "Stop forwarding" })).toHaveLength(2);
 });
 
 it.each([false, true])("pauses an open phone invitation on failed checks and keeps management available (candidate %s)", async candidate => {
@@ -414,7 +400,7 @@ it("names each computer missing from iPhones once, with its own remedy", async (
     const configure = vi.fn(async (): Promise<CloudflareSetupStatus> => ({ ...linked,
       connect: { linked: true, state: "online", hostname: "gateway.example.com", devices: [phone], omitted } }));
     const { unmount } = render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
-    await screen.findByText(/Allow other computers lets an iPhone/);
+    await screen.findByText(/also opens threads on your other connected computers/);
     const group = screen.queryByRole("group", { name: "Computers missing from iPhones" });
     if (omitted.length) {
       const lines = [...group!.querySelectorAll("li")];

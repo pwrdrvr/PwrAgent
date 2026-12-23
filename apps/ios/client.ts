@@ -1582,8 +1582,7 @@ function explainClosed(item: Work, machine: string) {
   const gateway = displayName(item.host);
   detailStatus.textContent = "Summary only · " + machine;
   detailContent.append(element("h1", "Can’t open this thread here yet"),
-    element("p", "On " + gateway + ", open Settings → Federation → PwrAgent Connect. Allow this iPhone to open threads on other computers."),
-    element("p", "If it is already on, update PwrAgent on " + machine + "."));
+    element("p", "Update PwrAgent on " + machine + " and " + gateway + "."));
 }
 
 // The owner behind the gateway verifies nothing for this view. Show the
@@ -2093,7 +2092,7 @@ function availableOwners(owners: Owner[]) {
     const gateway = displayName(host);
     if (!viewer?.offers?.length) {
       area.append(element("p", viewer?.forwarding
-        ? "To find computers through " + gateway + ", allow other computers for this phone in PwrAgent Connect on " + gateway + "."
+        ? "To find computers through " + gateway + ", allow direct pairing for this phone in PwrAgent Connect on " + gateway + "."
         : "Update PwrAgent on " + gateway + " to reach other computers through it."));
       continue;
     }

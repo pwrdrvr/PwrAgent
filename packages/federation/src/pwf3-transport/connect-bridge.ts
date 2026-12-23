@@ -10,9 +10,6 @@ type Local = {
   offer(): Offer | undefined;
   owner: Options;
   forward(peer: string): boolean;
-  // Whether this phone may open other owners' threads through this gateway.
-  // Separate from forward: a private circuit needs that owner's own pairing.
-  open?(peer: string): boolean;
 };
 type SummaryReader = ((phone: Session, limit: number, cursor: Uint8Array | undefined,
   signal: AbortSignal, knownRev?: Uint8Array) => Promise<Pwf3IpcResult<CollectionResponse>>)
@@ -128,12 +125,12 @@ export class ConnectBridge {
     return true;
   }
 
-  // What the operator allowed this phone to do on other owners. Consent given
-  // for private circuits alone, before CONNECT v5, does not extend to it.
-  private consent(phone: Session) {
+  // What this phone may do on other owners. Pairing it with this gateway is
+  // the operator's one approval, so its pairing grant applies to them too.
+  private phoneGrant(phone: Session) {
     if (!phone.authenticatedConnectIngress || (phone.profiles?.get(Pwf3ProfileId.CONNECT) ?? 0) < 5
       || phone.signal.aborted || ![...this.phones].some(link => link.session === phone)
-      || !this.local?.open?.(phone.peer!)) return 0;
+      || !this.local) return 0;
     return Number(phone.receiveScopes & 7n);
   }
 
@@ -146,21 +143,21 @@ export class ConnectBridge {
   // Resolve one owner's threads for a phone. An owner this phone's dashboard
   // cannot list looks disconnected, so an answer never confirms it exists.
   ownerThreads(phone: Session, owner: string): OwnerThreads | "denied" | "offline" {
-    const consent = this.consent(phone);
-    if ((consent & 3) !== 3) return "denied";
+    const allowed = this.phoneGrant(phone);
+    if ((allowed & 3) !== 3) return "denied";
     const links = [...this.peers].filter(link => link.session.peer === owner);
     if (!links.length || !this.summaryLinks()?.has(owner)) return "offline";
     const link = links[0]!;
-    const grant = links.length === 1 ? this.threadGrant(link) & consent : 0;
+    const grant = links.length === 1 ? this.threadGrant(link) & allowed : 0;
     if ((grant & 3) !== 3) return "denied";
     return { session: link.session, grant, call: link.threads! };
   }
 
   threadAccess(phone: Session) {
     const access = new Map<string, number>();
-    const consent = this.consent(phone);
-    if ((consent & 3) === 3) for (const link of this.peers) {
-      const grant = this.threadGrant(link) & consent;
+    const allowed = this.phoneGrant(phone);
+    if ((allowed & 3) === 3) for (const link of this.peers) {
+      const grant = this.threadGrant(link) & allowed;
       if (link.session.peer && (grant & 3) === 3) access.set(link.session.peer, grant);
     }
     return access;

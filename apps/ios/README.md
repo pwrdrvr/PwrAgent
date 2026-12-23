@@ -101,11 +101,10 @@ summaries. A partial response is marked as catching up. Remote rows include
 the federation instance ID, so they never open the gateway’s similarly named
 threads, reviews, drafts or reply routes.
 
-On CONNECT v5 a remote row opens its own thread through the gateway when
-**Allow other computers** is on for this phone in the gateway’s PwrAgent
-Connect settings. The gateway and the owner each authorize the phone on every
-read and reply. A row shows Summary only when that switch is off or when
-either computer needs an update. Remote reviews show the owner’s last saved
+On CONNECT v5 a remote row opens its own thread through the gateway. Pairing
+the phone is the only approval: Read only or Read and send applies to every
+connected computer, within the access that computer already gives the
+gateway. A row shows Summary only when either computer needs an update. Remote reviews show the owner’s last saved
 status, and to-dos stay on the paired computer. If the owner goes offline, the
 draft stays and the phone reads again when it returns. An unconfirmed reply is
 looked up and never sent twice.
