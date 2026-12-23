@@ -1061,7 +1061,7 @@ async function features({ a, phone }: Graph, { domain, send }: Client) {
   expect(await resources.commit(ref)).toEqual(ref);
 }
 
-async function transfer({ phone, a, trace }: Graph, { domain, view }: Client) {
+async function transfer({ phone, a, trace }: Graph, { domain, view }: Client, viaG2 = false) {
   const bytes = Buffer.alloc(2 * MiB, 0xff);
   bytes.writeUInt32BE(123);
   const { resources } = phone.app;
@@ -1084,7 +1084,8 @@ async function transfer({ phone, a, trace }: Graph, { domain, view }: Client) {
   };
   await Promise.all([upload, concurrent()]);
   trace.upload = undefined;
-  expect(trace.raw).toEqual(new Map([["G1", bytes.length], ["A", bytes.length]]));
+  const hops = viaG2 ? ["G1", "G2", "A"] : ["G1", "A"];
+  expect(trace.raw).toEqual(new Map(hops.map(hop => [hop, bytes.length])));
   const frames = trace.frames.slice(start).filter(f => f.to === C || f.from === C);
   const bulk = frames.map(f => f.lane === 5 && f.type === 2);
   const during = frames.slice(bulk.indexOf(true), bulk.lastIndexOf(true));
@@ -1117,6 +1118,33 @@ async function longTurn({ trace, a }: Graph, { view, segments }: Client) {
     expect(view.current).toEqual(a.log.snapshot());
   }
 }
+
+it.each([true, false])("keeps foreground traffic moving on a fixed path (via G2 %s)", async viaG2 => {
+  // The failure scenario switches both preference orders to G1 → A at
+  // reconnect. Measure each steady path separately, in the opposite order.
+  const net = await graph();
+  const { phone, a, trace, bindings } = net;
+  net.prefer(viaG2);
+  const stop = await busyOwner(net);
+  await net.directory(true);
+  const client = contract(phone, a);
+  await client.view.resume();
+  await client.pty.open(size);
+  await until(() => a.log["listeners"].size === 1, "subscription ready");
+  const path = viaG2 ? "G1-G2-A" : "G1-A";
+  const start = trace.frames.length;
+  await trace.measure(path + " long turn", 2 * MiB, () => longTurn(net, client));
+  const events = trace.frames.slice(start).filter(f => f.from === "A" && f.lane === 3 && f.type === 1);
+  expect(events).toHaveLength(56);
+  expect(events.every(f => f.to === (viaG2 ? "G2" : "G1"))).toBe(true);
+  await trace.measure(path + " PTY/file", 7 * MiB, () => transfer(net, client, viaG2));
+  await client.pty.close(terminal);
+  client.view.suspend();
+  await stop();
+  await vi.waitFor(() => expect(bindings()).toEqual(Array(5).fill([0, 0])), { interval: 2 });
+  expect(client.failed).not.toHaveBeenCalled();
+  expect(trace.errors).toEqual([]);
+});
 
 it.each([false, true])("keeps a single owner through gateway loss (indirect first %s)", async indirect => {
   const net = await graph();

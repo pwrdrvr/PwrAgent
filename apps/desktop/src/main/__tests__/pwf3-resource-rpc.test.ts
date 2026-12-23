@@ -23,14 +23,14 @@ function identity(id: string) {
 async function pair(resources?: ResourceHost["resources"]) {
   const viewer = identity("viewer");
   const owner = identity("owner");
-  const policy = { revoked: false, filePush: true, filePull: true };
+  const policy = { connected: true, revoked: false, filePush: true, filePull: true };
   function side(local: typeof viewer, remote: typeof viewer, link: () => Session) {
     const blobs = new BlobBridge(() => { throw new Error("Unexpected compatibility stream"); });
     const rpc = new ResourceRpc({
       resources, session: () => link(), capabilities: () => ["turn_input_blobs", "messaging_files", "file_pull"],
       permissions: () => policy, full: () => true,
       routing: { local: local.id, revoked: id => id === "viewer" && policy.revoked,
-        source: () => undefined, next: () => undefined },
+        source: () => undefined, next: id => policy.connected && id === remote.id ? id : undefined },
     }, blobs);
     const options: Options = {
       identity: local, pins: () => [remote], scopes: 8191n, now: Date.now,
@@ -174,6 +174,27 @@ it("drops the stage when the viewer is revoked between the chunk and final barri
   policy.revoked = false;
   expect((await sender.status(ref)).state).toBe("aborted");
   await expect(sender.commit(ref)).rejects.toMatchObject({ code: E.ERR_CONFLICT });
+});
+
+it("discards a late prepare reply after route withdrawal even if the socket remains open", async () => {
+  const started = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const { sender, client, prepare, policy } = await pair({
+    async download() {
+      started.resolve();
+      await finish.promise;
+      return { bytes, name: "small", mediaType: "text/plain" };
+    },
+  });
+  const pending = sender.prepare("owner", { direction: "download", target, purpose: "filePull", selector: { path: "/data" } });
+  await started.promise;
+  policy.connected = false;
+  finish.resolve();
+  await expect(pending).rejects.toMatchObject({ code: E.ERR_PEER_DISCONNECTED });
+  await expect(prepare()).rejects.toMatchObject({ code: E.ERR_PEER_DISCONNECTED });
+  expect(client.signal.aborted).toBe(false);
+  policy.connected = true;
+  await expect(prepare()).resolves.toBeDefined();
 });
 
 it("charges outstanding reads against the shared byte limit and refunds unused capacity", async () => {

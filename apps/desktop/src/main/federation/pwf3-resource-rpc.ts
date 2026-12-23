@@ -197,7 +197,9 @@ export class ResourceRpc {
 
   private next(owner: string) {
     const routing = this.host.routing;
-    const peer = this.host.session(owner) ? owner : routing?.next(owner);
+    // A direct socket may outlive its route. Follow the same selected hop
+    // as domain reads and subscriptions, including a withdrawn route.
+    const peer = routing?.next(owner);
     const session = peer && this.host.session(peer);
     if (this.disposed || !routing || routing.revoked(owner) || (peer && routing.revoked(peer))) fail();
     if (!peer || !session || session.signal.aborted) fail(E.ERR_PEER_DISCONNECTED);
@@ -234,11 +236,13 @@ export class ResourceRpc {
     }
   }
 
-  private request(owner: string, method: string, request: unknown, signal?: AbortSignal) {
+  private async request(owner: string, method: string, request: unknown, signal?: AbortSignal) {
     const session = this.next(owner);
     const call = value(encodeNativeRequest(session, method, request));
     const route = session.peer === owner ? undefined : { target: owner, path: [this.host.routing!.local] };
-    return this.call(session, call, signal ?? session.signal, route);
+    const reply = await this.call(session, call, signal ?? session.signal, route);
+    if (session !== this.next(owner)) fail(E.ERR_PEER_DISCONNECTED);
+    return reply;
   }
 
   async prepare(owner: string, request: Prepare, signal?: AbortSignal) {
