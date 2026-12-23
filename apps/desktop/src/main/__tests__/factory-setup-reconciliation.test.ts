@@ -3,6 +3,7 @@ import path from "node:path";
 import { expect, it } from "vitest";
 import { parseFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { FACTORY_PR_LATE_SKILLS } from "@pwragent/shared/factory-workflow";
+import { offeredSetupGrants } from "@pwragent/shared/setup-proposal";
 import { factoryModelPlan } from "../factory/factory-project-setup";
 import { createFactorySetupReconciler } from "../factory/factory-setup-reconciliation";
 import { DesktopConfigStore } from "../settings/config-store/desktop-config-store";
@@ -173,6 +174,35 @@ it("a changed Jev route clears only the obsolete confirmation and never resumes 
     });
     expect(assignment?.attestedPlanDigest).toBeUndefined();
     expect(await readFile(f.configPath, "utf8")).not.toMatch(/turn_max_usd|jev_max_usd|attested_plan_digest/);
+  } finally {
+    await f.close();
+  }
+});
+
+it("records separately approved low-risk auto-merge and reads it back after restart", async () => {
+  const f = await setup(existing);
+  try {
+    const digest = f.modelPlan(models).digest;
+    await writeFile(f.configPath, header + existing + 'attested_plan_digest = "' + digest + '"\ntracked = false\n');
+    f.restart();
+    const value = (outcome: { readback: { setting: string; value: unknown }[] }, name: string) =>
+      outcome.readback.find(({ setting }) => setting === name)?.value;
+    const first = await f.engine.plan(key);
+    const observed = await f.engine.apply(first, first.requiredGrants);
+    expect(observed.status).toBe("applied");
+    expect(value(observed, "mergeAuthority")).toBe("observe");
+    // The choice stays available on its own after everything else has been applied.
+    const second = await f.engine.plan(key);
+    expect(second.requiredGrants).toEqual([]);
+    expect(await f.engine.apply(second, ["auto_merge_low"])).toMatchObject({ status: "applied", remaining: [] });
+    f.restart();
+    const after = await f.engine.plan(key);
+    expect(after).toMatchObject({ requiredGrants: [], changes: [] });
+    expect(offeredSetupGrants(after)).not.toContain("auto_merge_low");
+    expect(value(await f.engine.apply(after, []), "mergeAuthority")).toBe("auto_low");
+    expect(f.config().workflowLibrary?.assignments[key]?.automation).toMatchObject({
+      mergeAuthority: "auto_low", spendUsd: 3, excludedThreadRefs: ["two"],
+    });
   } finally {
     await f.close();
   }

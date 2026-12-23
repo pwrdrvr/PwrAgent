@@ -6,9 +6,9 @@ import {
   type FactoryProjectSetupSnapshot,
 } from "@pwragent/shared/factory-workflow";
 import {
-  factorySetupGrants, offeredSetupGrants, setupSpendingError,
-  type FactorySetupBlocker, type FactorySetupGrant, type FactorySetupOutcome, type FactorySetupPlan, type FactorySetupSpending,
-  type FactorySpendingApproval, type FactorySpendingGrant,
+  approvableSetupGrants, factorySetupGrants, offeredSetupGrants, setupSpendingError,
+  type FactorySetupBlocker, type FactorySetupGrant, type FactorySetupOutcome, type FactorySetupPlan, type FactorySetupRemedy,
+  type FactorySetupSpending, type FactorySpendingApproval, type FactorySpendingGrant,
 } from "@pwragent/shared/setup-proposal";
 import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
 import type { getDesktopAppServerService } from "../app-server/desktop-app-server-service";
@@ -20,6 +20,10 @@ import { projectSetupSnapshot, type FactorySetupEnvironment, type FactorySetupOr
 type Project = ParsedFactoryPolicy & { directory: string; origin?: FactorySetupOrigin };
 type Grant = FactorySetupGrant;
 type Snapshot = FactoryProjectSetupSnapshot;
+
+// Everything an automatic merge relies on. Approving one of these alone, or a
+// thread asking for it, never carries merge authority.
+const autoMergeRequires: readonly Grant[] = ["track_project", "pr_late", "route_jev", "observe_merge", "semi_auto"];
 
 // Compare repository evidence independently of the local settings just saved.
 // Applying semi-auto can legitimately change the effective mode.
@@ -63,6 +67,10 @@ function settings(snapshot: Snapshot) {
     decisionCallsApproved: !!snapshot.decisionCalls,
     decisionCallMaxUsd: snapshot.decisionCalls?.maxUsd ?? null,
   };
+}
+
+function isLive({ automationMode, autopilotMode }: ReturnType<typeof settings>) {
+  return automationMode === "live" && autopilotMode === "semi_auto";
 }
 
 /** A starting amount for an operator with no limit. The operator reviews and submits it. */
@@ -142,12 +150,16 @@ function describe(snapshot: Snapshot, project: Project, env: FactorySetupEnviron
     const before = current[setting];
     if (before !== after) changes.push({ grant, setting, before, after });
   }
-  function hold(grant: Grant, reason: string) {
-    prerequisites.push({ grant, reason });
+  function hold(grant: Grant, reason: string, kind: FactorySetupBlocker["kind"], remedy?: FactorySetupRemedy) {
+    prerequisites.push({ grant, reason, kind, ...(remedy ? { remedy } : {}) });
   }
   change("track_project", "tracked", true);
   change("pr_late", "workflowId", BUILTIN_PR_LATE_WORKFLOW_ID);
-  change("observe_merge", "mergeAuthority", "observe");
+  // An operator who already opted in keeps that choice only where it is live.
+  // Dormant authority must not wake up because this setup turns semi-auto on.
+  const autoMerge = current.mergeAuthority === "auto_low" && !current.standingMergeAuthority && current.tracked
+    && current.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID && isLive(current);
+  if (!autoMerge) change("observe_merge", "mergeAuthority", "observe");
   change("observe_merge", "standingMergeAuthority", false);
   change("open_ready_pr", "openPrAuthority", "auto_ready");
   change("repair_push", "repairAuthority", "auto_push");
@@ -159,56 +171,85 @@ function describe(snapshot: Snapshot, project: Project, env: FactorySetupEnviron
   const jev = env.jevModel;
   const decisionRevision = jev && env.decisionRevision?.(jev);
   if (!jev?.startsWith("jev-") || !decisionRevision) {
-    hold("route_jev", "Select a named Jev account and model in Settings on this machine.");
+    hold("route_jev", "Select a named Jev account and model in Settings on this machine.", "configuration", "decision_account");
   } else if (current.decisionModel !== jev) {
     change("route_jev", "decisionModel", jev);
     change("route_jev", "costsConfirmed", false);
     change("route_jev", "turnMaxUsd", null);
     change("route_jev", "jevMaxUsd", null);
-    hold("semi_auto", "Confirm the new Jev and coding model costs in Factory after changing the route.");
+    hold("semi_auto", "Confirm the new Jev and coding model costs in Factory after changing the route.", "authority", "project_setup");
   }
   if (!env.ownership.complete || !owner.instanceId) {
-    for (const grant of factorySetupGrants) if (grant !== "daily_spend" && grant !== "decision_calls") hold(grant, "Verify the local owner lease and complete thread inventory.");
+    // Spending reports its own holds, so a missing amount never blocks the rest.
+    for (const grant of factorySetupGrants) if (grant !== "daily_spend" && grant !== "decision_calls") hold(grant, "Verify the local owner lease and complete thread inventory.", "evidence");
   }
-  if (assignment.override) hold("pr_late", "Review the existing custom steps in Factory before switching to PR Late Standard.");
+  // Factory saves the models and costs this setup asks for together with the
+  // workflow steps. Only another workflow's steps would be lost by switching.
+  if (assignment.override && current.workflowId !== BUILTIN_PR_LATE_WORKFLOW_ID) {
+    hold("pr_late", "Review the existing custom steps in Factory before switching to PR Late Standard.", "configuration", "project_setup");
+  }
   if (env.localOnly || project.origin?.host !== "github.com" || !env.repositoryKey) {
-    hold("pr_late", "Select a registered project with a verified GitHub delivery remote.");
+    hold("pr_late", "Select a registered project with a verified GitHub delivery remote.", "configuration");
   }
   if (!env.githubEnabled) {
-    hold("open_ready_pr", "Enable GitHub on the owning machine. Publication also checks the repository and thread.");
-    hold("repair_push", "Enable GitHub on the owning machine before allowing repair pushes.");
+    hold("open_ready_pr", "Enable GitHub on the owning machine. Publication also checks the repository and thread.", "configuration", "github");
+    hold("repair_push", "Enable GitHub on the owning machine before allowing repair pushes.", "configuration", "github");
   }
   if (!env.recoveryEnabled) {
-    hold("repair_push", "Check background PR polling, Auto-fix availability and project CI, conflict and hands-off rules.");
+    hold("repair_push", "Check background PR polling, Auto-fix availability and project CI, conflict and hands-off rules.", "configuration", "pr_automation");
   }
   if (workflow?.steps.length && factoryOpenPrAuthority(workflow.steps.find((step) => step.kind === "open_pr")) !== "auto_ready") {
-    hold("open_ready_pr", "The default branch requires operator approval for publication.");
+    hold("open_ready_pr", "The default branch requires operator approval for publication.", "policy");
   }
   const policyReadable = !!source.commitOid && !/^0+$/.test(source.commitOid) && (!source.found || source.rawMarkdown !== undefined);
-  const { spending, optIns, ...calls } = describeSpending(snapshot, project, env, policyReadable);
+  const { spending, optIns: spendingOptIns, ...calls } = describeSpending(snapshot, project, env, policyReadable);
   if (!policyReadable) {
-    for (const grant of ["semi_auto", "repair_push", "open_ready_pr"] as const) hold(grant, "Refresh the default branch policy.");
+    for (const grant of ["semi_auto", "repair_push", "open_ready_pr"] as const) hold(grant, "Refresh the default branch policy.", "evidence");
   } else {
     const proposed = parseFactoryPolicy(source.rawMarkdown, source, { ...localPolicy, autopilotMode: "semi_auto" });
     if (proposed.policy.autopilot.mode !== "semi_auto" && proposed.policy.autopilot.mode !== "enforce") {
-      hold("semi_auto", "The default branch restricts automatic execution.");
+      hold("semi_auto", "The default branch restricts automatic execution.", "policy");
     }
   }
   for (const name of FACTORY_PR_LATE_SKILLS) {
-    if (!skills.includes(name)) hold("semi_auto", "Enable " + name + " on the implementing harness.");
+    if (!skills.includes(name)) hold("semi_auto", "Enable " + name + " on the implementing harness.", "configuration", "skills");
   }
-  if (automation.paused) hold("semi_auto", "Automation is paused. Resume separately in Factory.");
-  for (const reason of snapshot.plan.holds) hold("semi_auto", reason);
+  if (automation.paused) hold("semi_auto", "Automation is paused. Resume separately in Factory.", "authority", "factory");
+  for (const reason of snapshot.plan.holds) hold("semi_auto", reason, "configuration", "project_setup");
   if (!automation.spendUsd || automation.turnMaxUsd === undefined || automation.turnMaxUsd > automation.spendUsd) {
-    hold("semi_auto", "Authorize a daily budget and confirm a per-turn maximum within it.");
+    hold("semi_auto", "Authorize a daily budget and confirm a per-turn maximum within it.", "authority", "project_setup");
   }
   const route = selectFactoryDecisionRoute({ ...automation, jevModel: jev, openaiReady: false });
-  if ("hold" in route) hold("semi_auto", route.hold);
+  if ("hold" in route) hold("semi_auto", route.hold, "configuration", "project_setup");
+  // The write keeps a grant only together with the grants it relies on. Hold it
+  // for the same inputs, so an approval never offers a change it would leave out.
+  function relies(grants: readonly Grant[], on: readonly Grant[]) {
+    for (const cause of prerequisites.filter((entry) => on.includes(entry.grant))) {
+      for (const grant of grants) {
+        // A grant that is already saved has nothing left to hold.
+        if (changes.some((entry) => entry.grant === grant)
+          && !prerequisites.some((entry) => entry.grant === grant && entry.reason === cause.reason)) prerequisites.push({ ...cause, grant });
+      }
+    }
+  }
+  if (isLive(current)) relies(["track_project", "pr_late", "repair_push", "open_ready_pr"], ["observe_merge", "pr_late", "route_jev", "semi_auto"]);
+  relies(["semi_auto"], ["observe_merge", "pr_late", "route_jev"]);
+  relies(["open_ready_pr", "repair_push", "semi_auto"], ["pr_late", "observe_merge", "track_project"]);
   const requiredGrants = factorySetupGrants.filter((grant) => changes.some((change) => change.grant === grant));
+  // Decision calls need tracking in the same approval. Without it, the choice could only be refused.
+  if (requiredGrants.includes("track_project") && prerequisites.some((entry) => entry.grant === "track_project")
+    && !spending.holds.some((entry) => entry.grant === "decision_calls")) {
+    spending.holds.push({ grant: "decision_calls", reason: "Project tracking can’t be approved yet." });
+  }
+  const offeredSpending = spendingOptIns.filter(({ grant }) => !spending.holds.some((entry) => entry.grant === grant));
+  const offerAutoMerge = !autoMerge && !prerequisites.some((entry) => autoMergeRequires.includes(entry.grant));
+  const optIns: NonNullable<FactorySetupPlan["optIns"]> = [...offeredSpending, ...offerAutoMerge
+    ? [{ grant: "auto_merge_low" as const, setting: "mergeAuthority", before: current.mergeAuthority, after: "auto_low" }] : []];
   const plan = {
     projectKey, instanceId: owner.instanceId, instanceLabel: owner.label, head, changes, requiredGrants, prerequisites,
     ...(optIns.length ? { optIns } : {}), spending,
     info: [
+      { setting: "Models and accounts", value: snapshot.plan.summaries.join("; ") || "None selected" },
       { setting: "Branch intake", value: "PR Late checks idle local threads for a linked, clean branch ahead of its base. Unlinked branches are excluded." },
       { setting: "Signed commits", value: "Already enforced by the pr-late launch" },
       { setting: "Included in pr-late", value: "CI repair and conflict recovery" },
@@ -218,7 +259,11 @@ function describe(snapshot: Snapshot, project: Project, env: FactorySetupEnviron
       { setting: "Separate workflow", value: "Does not enroll ci-red-triage-and-fix." },
       { setting: "Jev", value: "Project recovery and risk classifications only. Machine defaults and coding models stay unchanged." },
       { setting: "Coding model costs", value: "Confirm separately in Factory project setup. A changed decision model needs a fresh confirmation." },
-      ...changes.some(change => change.grant === "observe_merge") ? [] : [{ setting: "Merge", value: "Unchanged: observe" }],
+      ...changes.some(change => change.grant === "observe_merge") ? []
+        : [{ setting: "Merge", value: autoMerge ? "Unchanged: automatic for low-risk PRs" : "Unchanged: observe" }],
+      ...autoMerge ? [] : [{ setting: "Low-risk auto-merge", value: offerAutoMerge
+        ? "Off unless you allow it separately. Each merge still needs fresh checks, required approvals and a low-risk assessment."
+        : "Not offered until semi-auto is ready. It always needs a separate approval." }],
     ],
     ...(env.repositoryKey ? { repositoryKey: env.repositoryKey } : {}),
     revision: setupDigest([
@@ -252,8 +297,7 @@ type Observation = ReturnType<typeof describe>;
 
 function selectedGrants(state: Observation, approved: readonly Grant[], spending?: FactorySpendingApproval) {
   const { plan, current } = state;
-  const selected = new Set(plan.requiredGrants.filter((grant) =>
-    approved.includes(grant) && !plan.prerequisites.some((entry) => entry.grant === grant)));
+  const selected = new Set(approvableSetupGrants(plan).filter((grant) => approved.includes(grant)));
   // Don't activate dormant authority by tracking a previously untracked live
   // project. A partial approval must never substitute another workflow or route.
   function ready(grant: Grant) {
@@ -261,7 +305,7 @@ function selectedGrants(state: Observation, approved: readonly Grant[], spending
       && (!plan.requiredGrants.includes(grant) || selected.has(grant));
   }
   if (!ready("observe_merge") || !ready("pr_late") || !ready("route_jev") || !ready("semi_auto")) {
-    if (current.automationMode === "live" && current.autopilotMode === "semi_auto") {
+    if (isLive(current)) {
       selected.delete("track_project");
       selected.delete("pr_late");
       selected.delete("repair_push");
@@ -276,8 +320,8 @@ function selectedGrants(state: Observation, approved: readonly Grant[], spending
   }
   // Recheck after the rules above removed grants, so calls never outlive the
   // route, tracking or limit they were approved with.
-  const optIns = offeredSetupGrants(plan).filter((grant) => approved.includes(grant));
-  for (const grant of optIns) {
+  const spendingGrants = offeredSetupGrants(plan).filter((grant) => grant !== "auto_merge_low" && approved.includes(grant));
+  for (const grant of spendingGrants) {
     const next = [...selected, grant];
     const amounts = {
       ...next.includes("daily_spend") ? { dailyUsd: spending?.dailyUsd } : {},
@@ -285,6 +329,9 @@ function selectedGrants(state: Observation, approved: readonly Grant[], spending
     };
     if (!setupSpendingError(plan, next, amounts)) selected.add(grant);
   }
+  // Last, so a grant removed above also withholds the merge authority built on it.
+  if (approved.includes("auto_merge_low") && offeredSetupGrants(plan).includes("auto_merge_low")
+    && autoMergeRequires.every(ready)) selected.add("auto_merge_low");
   return [...selected];
 }
 
@@ -319,8 +366,8 @@ export function createFactorySetupReconciler(ports: FactoryReconciliationPorts) 
     }
     const grants = selectedGrants(before, approved, spending);
     // The operator's amounts, not the offered ones, are what the readback must show.
-    const expected = new Map(before.plan.changes.filter((change) => grants.includes(change.grant))
-      .map((change) => [change.setting, change]));
+    const expected = new Map([...before.plan.changes, ...before.plan.optIns ?? []]
+      .filter((change) => grants.includes(change.grant)).map((change) => [change.setting, change]));
     let after = before;
     if (grants.length) {
       const { assignment, automation } = before.snapshot;
@@ -385,7 +432,9 @@ export function createFactorySetupReconciler(ports: FactoryReconciliationPorts) 
     // An offered setting the operator left out is not unfinished work.
     for (const grant of offeredSetupGrants(before.plan)) {
       if (approved.includes(grant) && !grants.includes(grant)) {
-        remaining.push({ grant, reason: setupSpendingError(before.plan, grants.concat(grant), spending) ?? "Not approved." });
+        remaining.push({ grant, reason: grant === "auto_merge_low"
+          ? "Requires semi-auto, PR Late and project tracking in the same approval."
+          : setupSpendingError(before.plan, grants.concat(grant), spending) ?? "Not approved." });
       }
     }
     for (const grant of after.plan.requiredGrants) {

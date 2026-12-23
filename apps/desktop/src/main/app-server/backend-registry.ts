@@ -143,7 +143,7 @@ import {
   changeThreadStartupStage,
   settleThreadStartupStages,
 } from "@pwragent/shared/thread-startup-stages";
-import type { SetupProposalRequester } from "@pwragent/shared/setup-proposal";
+import { awaitsSetupApproval, type SetupProposalRequester } from "@pwragent/shared/setup-proposal";
 import type { SetupProposalBridge } from "../agent-tools/pwragent-setup-tools";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
 import { TASK_MONITOR_TOOL_NAMESPACE, type TaskMonitorRequest, type TaskMonitorResponse } from "@pwragent/shared/contracts/task-monitor-tools";
@@ -1758,11 +1758,14 @@ export class DesktopBackendRegistry {
       const revision = ++generation;
       void service.list().then(rows => {
         if (revision !== generation) return;
-        const pending = rows.filter(p => p.status === "pending" || p.status === "blocked");
-        const next = new Set(pending.map(p => buildThreadIdentityKey(p.origin.backend, p.origin.threadId)));
+        const next = new Set(rows.filter(awaitsSetupApproval)
+          .map(p => buildThreadIdentityKey(p.origin.backend, p.origin.threadId)));
+        // Reading an overdue request settles it and tells its thread, so every
+        // open request needs this, including one with nothing to approve yet.
+        const open = rows.filter(p => p.status === "pending" || p.status === "blocked");
         clearTimeout(expiration);
-        if (pending.length) {
-          const first = pending.reduce((time, item) => Math.min(time, item.expiresAt), Infinity);
+        if (open.length) {
+          const first = open.reduce((time, item) => Math.min(time, item.expiresAt), Infinity);
           expiration = setTimeout(refresh, Math.max(1, first - Date.now()));
           expiration.unref();
         }

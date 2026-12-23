@@ -1,5 +1,5 @@
 import { expect, it, vi } from "vitest";
-import type { SetupDiscovery, SetupProposalRequester } from "@pwragent/shared/setup-proposal";
+import type { FactorySetupPlan, SetupDiscovery, SetupProposal, SetupProposalRequester } from "@pwragent/shared/setup-proposal";
 import { setupTools, type SetupProposalBridge } from "../pwragent-setup-tools";
 
 const caller = { backend: "codex", threadId: "origin", turnId: "turn" } as const;
@@ -8,11 +8,19 @@ const projectKey = "directory:/repo";
 const proposalId = "659f31a8-3971-4ce7-9b3f-bfdb11a6ab4a";
 const linked = (path: string) => ({ id: path, label: path, path, kind: "worktree" as const, worktreePath: path + "-work" });
 
+const emptyPlan: FactorySetupPlan = {
+  projectKey, instanceId: "fixture", revision: "1", head: "abc", changes: [], requiredGrants: [], prerequisites: [],
+};
+const proposal = (plan: FactorySetupPlan, status: SetupProposal["status"] = "pending"): SetupProposal => ({
+  id: proposalId, version: 1, origin: { backend: "codex", threadId: "origin" }, agent: null, plan, status,
+  createdAt: 0, expiresAt: 1, approvedGrants: [],
+});
+
 function fixture(paths: string[]) {
   const requester = {
-    discover: vi.fn<SetupProposalRequester["discover"]>(),
-    request: vi.fn<SetupProposalRequester["request"]>(),
-    status: vi.fn<SetupProposalRequester["status"]>(),
+    discover: vi.fn<SetupProposalRequester["discover"]>(async () => ({ agent: null, plan: emptyPlan })),
+    request: vi.fn<SetupProposalRequester["request"]>(async () => proposal(emptyPlan)),
+    status: vi.fn<SetupProposalRequester["status"]>(async () => proposal(emptyPlan)),
   };
   const bridge: SetupProposalBridge = { requester, readThread: () => ({ linkedDirectories: paths.map(linked) }) };
   const tools = setupTools(bridge);
@@ -79,9 +87,7 @@ it("never uses a late discovery to authorize a request after a relink", async ()
   paths[0] = "/replacement";
   const replacement = "directory:/replacement";
   await discover.dispatch({}, { ...context, turnId: "later" });
-  delayed.resolve({
-    agent: null, plan: { projectKey, instanceId: "fixture", revision: "1", head: "abc", changes: [], requiredGrants: [], prerequisites: [] },
-  });
+  delayed.resolve({ agent: null, plan: emptyPlan });
   expect(await pending).toMatchObject({ ok: true, data: { plan: { projectKey } } });
   expect(requester.discover.mock.calls).toEqual([[caller, projectKey], [{ ...caller, turnId: "later" }, replacement]]);
   expect(await request.dispatch({ projectKey }, context)).toMatchObject({ ok: false });
@@ -95,11 +101,64 @@ it.each([8, 16, 32])("selects among %d links with one thread read and one owner 
     get path() { ++visits; return "/" + i; },
   }));
   const readThread = vi.fn(() => ({ linkedDirectories }));
-  const request = vi.fn();
+  const request = vi.fn(async () => proposal(emptyPlan));
   const [, submit] = setupTools({ requester: { discover: vi.fn(), request, status: vi.fn() }, readThread });
   const key = "directory:/" + (count - 1);
   await submit.dispatch({ projectKey: key }, context);
   expect(request).toHaveBeenCalledExactlyOnceWith(caller, key);
   expect(readThread).toHaveBeenCalledOnce();
   expect(visits).toBeLessThanOrEqual(count);
+});
+
+it("previews what can be approved, what is missing and where, without implying merge authority", async () => {
+  const { tools: [discover, , status], requester } = fixture(["/repo"]);
+  const plan: FactorySetupPlan = {
+    ...emptyPlan, repositoryKey: "github.com/org/repo", instanceLabel: "Workstation",
+    info: [{ setting: "Models and accounts", value: "Review: coder" }],
+    requiredGrants: ["pr_late", "semi_auto"],
+    changes: [
+      { grant: "pr_late", setting: "workflowId", before: "pr-early", after: "pr-late" },
+      { grant: "semi_auto", setting: "autopilotMode", before: null, after: "semi_auto" },
+    ],
+    prerequisites: [{ grant: "semi_auto", reason: "Authorize a daily budget.", kind: "authority", remedy: "project_setup" }],
+  };
+  requester.discover.mockResolvedValue({ agent: null, plan });
+  expect(await discover.dispatch({}, context)).toMatchObject({ ok: true, data: { plan, preview: {
+    project: { projectKey, repository: "github.com/org/repo", machine: "Workstation" }, modelPlan: "Review: coder",
+    nextStep: "request", canApprove: [{ grant: "pr_late" }], separateChoices: [],
+    missing: [{ grant: "semi_auto", kind: "authority", resolveIn: "Models and costs, from the Setup Proposal card" }],
+  } } });
+
+  const blocked = { ...plan, requiredGrants: ["semi_auto" as const], changes: plan.changes.slice(1) };
+  requester.status.mockResolvedValueOnce(proposal(blocked, "blocked"));
+  expect(await status.dispatch({ proposalId }, context)).toMatchObject({ data: { preview: {
+    nextStep: "resolve_blockers", canApprove: [], missing: [{ grant: "semi_auto" }],
+  } } });
+
+  const offered = { ...emptyPlan, optIns: [{ grant: "auto_merge_low" as const, setting: "mergeAuthority", before: "observe", after: "auto_low" }] };
+  requester.status.mockResolvedValueOnce(proposal(offered));
+  expect(await status.dispatch({ proposalId }, context)).toMatchObject({ data: { preview: {
+    canApprove: [], separateChoices: [{ grant: "auto_merge_low" }],
+  } } });
+
+  // A saved limit can be changed later, but it isn't something left to request.
+  for (const [before, nextStep] of [[0, "request"], [5, "none"]] as const) {
+    requester.discover.mockResolvedValueOnce({ agent: null, plan: {
+      ...emptyPlan, optIns: [{ grant: "daily_spend", setting: "dailySpendUsd", before, after: 5 }],
+    } });
+    expect(await discover.dispatch({}, context)).toMatchObject({ data: { preview: { nextStep } } });
+  }
+
+  // Only the owner's readback counts as verified, never the values that were proposed.
+  requester.status.mockResolvedValueOnce({ ...proposal(plan, "partial"), approvedGrants: ["pr_late"], readbackAt: 5, outcome: {
+    status: "partial", readback: [{ setting: "autopilotMode", value: null }],
+    remaining: [{ grant: "semi_auto", reason: "Authorize a daily budget.", kind: "authority", remedy: "project_setup" }],
+  } });
+  const settled = await status.dispatch({ proposalId }, context);
+  expect(settled).toMatchObject({ data: { preview: {
+    nextStep: "resolve_blockers", approved: ["pr_late"],
+    verified: { status: "partial", at: 5, settings: [{ setting: "autopilotMode", value: null }] },
+    remaining: [{ grant: "semi_auto", kind: "authority" }],
+  } } });
+  expect(settled).not.toHaveProperty("data.preview.canApprove");
 });
