@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
@@ -376,5 +376,46 @@ it.each([false, true])("keeps review targets typed and returns the owner's recov
     expect(controlThreadTurnRecovery).toHaveBeenLastCalledWith({ ...thread, action });
   }
   expect(await backend.compactThread(thread)).toEqual({ ...thread, turnId: "compact", itemId: "item" });
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("preserves the admin target, reset and intake decisions (gateway %s)", async routed => {
+  const { backend, owner, legacy } = await network(routed, false, undefined, undefined, undefined, true);
+  const icon = { instanceId: "viewer", icon: null };
+  const name = { instanceId: "viewer", shortLabel: "build" };
+  const launch = { kind: "editor", applicationId: "vscode", targetPath: "/repo/a", targetLine: 7, targetColumn: 1 } as const;
+  const trust = { projectPath: "/repo", configPath: "/config" };
+  const intake = { requestId: "ask", request: "fix", directoryKey: "p", input: "details" };
+  const response = { requestId: "ask", status: "needs_disambiguation", candidateSource: "resolver",
+    candidates: [{ directoryKey: "p", label: "Project", reason: "matches" }] };
+  const bindings = {
+    openApplication: vi.fn(async () => ({ opened: true })),
+    trustCodexProject: vi.fn(async () => ({ ...trust, trusted: true })),
+    setCelestialIcon: vi.fn(async () => ({ assignments: [{ instanceId: "viewer", icon: "moon", source: "auto", updatedAt: 12 }] })),
+    setFederationShortName: vi.fn(async () => ({ entries: [{ ...name, basis: "runner", source: "override", updatedAt: 18 }] })),
+    starMapIntake: vi.fn(async (_request: import("@pwragent/shared/contracts/star-map").StarMapIntakeRequest) => response),
+  };
+  Object.assign(owner.desktop.backend, bindings);
+  expect(await backend.openApplication(launch)).toEqual({ opened: true });
+  expect(bindings.openApplication).toHaveBeenCalledWith(launch);
+  expect(await backend.trustCodexProject(trust)).toEqual({ ...trust, trusted: true });
+  expect(bindings.trustCodexProject).toHaveBeenCalledWith(trust);
+  expect(await backend.setCelestialIcon(icon)).toMatchObject({ assignments: [{ icon: "moon" }] });
+  expect(bindings.setCelestialIcon).toHaveBeenCalledWith(icon);
+  expect(await backend.setFederationShortName(name)).toMatchObject({ entries: [name] });
+  expect(bindings.setFederationShortName).toHaveBeenCalledWith(name);
+  expect(await backend.starMapIntake(intake)).toEqual(response);
+  expect(bindings.starMapIntake).toHaveBeenCalledWith(intake, "federation");
+  const dir = mkdtempSync(join(tmpdir(), "intake-"));
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "details.txt");
+  const bytes = Buffer.from("owner-only staged intake");
+  writeFileSync(path, bytes);
+  expect(await backend.starMapIntake({ ...intake, attachments: [{ type: "localFile", path }] })).toEqual(response);
+  const received = vi.mocked(bindings.starMapIntake).mock.calls.at(-1)?.[0];
+  expect(received?.attachments).toHaveLength(1);
+  const staged = received!.attachments![0];
+  expect(staged.path).not.toBe(path);
+  expect(readFileSync(staged.path)).toEqual(bytes);
   expect(legacy).not.toHaveBeenCalled();
 });

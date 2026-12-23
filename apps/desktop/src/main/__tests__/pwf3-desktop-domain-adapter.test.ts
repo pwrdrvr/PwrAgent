@@ -390,7 +390,7 @@ it.each([false, true])("keeps a listener after a submit exception only for obser
 
 it("binds the desktop platform behind authorization and deduplicates service calls after reopen", async () => {
   const open = profile();
-  const name = vi.fn(async () => true);
+  const name = vi.fn(async () => [{ instanceId: "owner", shortLabel: "studio", basis: "host", source: "override", updatedAt: 1 }]);
   const probe = vi.fn(async () => ({ reachable: true, latencyMs: 2 }));
   const deps = { host: { name, probe } } as unknown as DesktopPlatformServices;
   const owner = open({}, deps);
@@ -406,7 +406,7 @@ it("binds the desktop platform behind authorization and deduplicates service cal
   request.payloadHash = await commandHash(request, encodeCbor);
   const first = await owner.dispatch(request, context);
   expect(first).toMatchObject({ state: "completed", outcome: "completed" });
-  expect(name).toHaveBeenCalledWith("studio", expect.objectContaining({
+  expect(name).toHaveBeenCalledWith({ shortName: "studio" }, expect.objectContaining({
     authenticatedOrigin: "viewer", workId: expect.any(String),
   }));
   const restarted = open({}, deps);

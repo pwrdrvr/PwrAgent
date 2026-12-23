@@ -1,3 +1,4 @@
+import { isCelestialIconId } from "@pwragent/shared/contracts/celestial";
 import { authenticateMessageOrigin } from "@pwragent/federation/federation-message-origin";
 import { authenticateClaudeReviewSource } from "./review-source";
 import { validateFactoryPeerStatusRequest, validateFactoryPeerDispatchRequest,
@@ -626,7 +627,8 @@ function scheduledPayload(thread: ThreadKey, write: NonNullable<Infer<typeof com
 function bindTurnPorts(desktop: DesktopEngineServices): DesktopPlatformServices["turns"] {
   const { registry, backend } = desktop;
   async function current(thread: ThreadKey, input: { actionId: string; expectedRevision: Uint8Array }) {
-    const action = await requireFn(desktop.scheduledAction)(input.actionId);
+    if (!desktop.scheduledAction) unsupported();
+    const action = await desktop.scheduledAction(input.actionId);
     return action && action.id === input.actionId && action.backend === thread.backend && action.threadId === thread.threadId
       && Buffer.from(input.expectedRevision).equals(revision([action.id, action.updatedAt, action.status])) ? action : undefined;
   }
@@ -1140,25 +1142,27 @@ function bindHostPorts(desktop: DesktopEngineServices, owner: string): DesktopPl
     policy: () => adminHost?.hostPolicy ? adminHost.hostPolicy() : unsupported(),
     peers: () => adminHost?.peers ? adminHost.peers() : unsupported(),
     probe: () => adminHost?.probe ? adminHost.probe(owner) : unsupported(),
-    async launch(applicationId) {
-      await requireFn(backend.openApplication)({ applicationId } as unknown as Parameters<NonNullable<FederationBackendOperations["openApplication"]>>[0]);
-      return true;
+    async launch({ applicationId, launch }) {
+      if (!launch) return false;
+      return (await requireFn(backend.openApplication)({ applicationId, ...launch })).opened === true;
     },
-    async trust(projectKey, enabled) {
-      await requireFn(backend.trustCodexProject)({ projectPath: projectKey, trusted: enabled } as unknown as Parameters<NonNullable<FederationBackendOperations["trustCodexProject"]>>[0]);
-      return true;
+    trust(projectPath, { enabled, trust }) {
+      if (!enabled) throw new CommandError(E.ERR_INVALID_REQUEST);
+      return requireFn(backend.trustCodexProject)({ projectPath, ...trust });
     },
-    async icon(icon) {
-      await requireFn(backend.setCelestialIcon)({ icon } as unknown as Parameters<NonNullable<FederationBackendOperations["setCelestialIcon"]>>[0]);
-      return true;
+    async icon({ icon, assignment }) {
+      if (!assignment?.clear && !isCelestialIconId(icon)) throw new CommandError(E.ERR_INVALID_REQUEST);
+      return (await requireFn(backend.setCelestialIcon)({
+        instanceId: assignment?.instanceId ?? owner, icon: isCelestialIconId(icon) && !assignment?.clear ? icon : null,
+      })).assignments;
     },
-    async name(shortName) {
-      await requireFn(backend.setFederationShortName)({ shortName } as unknown as Parameters<NonNullable<FederationBackendOperations["setFederationShortName"]>>[0]);
-      return true;
+    async name({ shortName, assignment }) {
+      return (await requireFn(backend.setFederationShortName)({
+        instanceId: assignment?.instanceId ?? owner, shortLabel: assignment?.clear ? null : shortName,
+      })).entries;
     },
-    async intake(peerId) {
-      await requireFn(backend.starMapIntake)({ peerId } as unknown as Parameters<NonNullable<FederationBackendOperations["starMapIntake"]>>[0], "federation");
-      return true;
+    intake(intake) {
+      return requireFn(backend.starMapIntake)(intake, "federation");
     },
     peerPolicy: (input, caller) => adminHost?.peerPolicy ? adminHost.peerPolicy(input, caller.authenticatedOrigin) : unsupported(),
     membership: (input, caller) => adminHost?.membership ? adminHost.membership(input, caller.authenticatedOrigin) : unsupported(),

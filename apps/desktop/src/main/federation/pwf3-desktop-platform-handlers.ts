@@ -1,3 +1,4 @@
+import { stageIntakeAttachments } from "./federation-turn-input-attachments";
 import type {
   CompactThreadResponse, ControlThreadTurnRecoveryRequest, ControlThreadTurnRecoveryResponse, StartReviewRequest, StartReviewResponse,
 } from "@pwragent/shared/contracts/agent";
@@ -303,11 +304,11 @@ export interface DesktopPlatformServices extends DesktopServices {
     policy(caller: Read): Promise<Policy & { facts?: QueryResult<"admin.hostPolicy">["facts"] }>;
     peers(caller: Read): List<QueryResult<"admin.peers">["items"][number]>;
     probe(caller: Read): Promise<QueryResult<"admin.probe">>;
-    launch(applicationId: string, caller: Write): Promise<boolean>;
-    trust(projectKey: string, enabled: boolean, caller: Write): Promise<boolean>;
-    icon(icon: string, caller: Write): Promise<boolean>;
-    name(name: string, caller: Write): Promise<boolean>;
-    intake(peerId: string, caller: Write): Promise<boolean>;
+    launch(input: Input<"admin.launch">, caller: Write): Promise<boolean>;
+    trust(projectKey: string, input: Input<"admin.trust">, caller: Write): Promise<NonNullable<Result<"admin.trust">["trustResult"]>>;
+    icon(input: Input<"admin.icon">, caller: Write): Promise<NonNullable<Result<"admin.icon">["assignments"]>>;
+    name(input: Input<"admin.name">, caller: Write): Promise<NonNullable<Result<"admin.name">["entries"]>>;
+    intake(input: import("@pwragent/shared/contracts/star-map").StarMapIntakeRequest, caller: Write): Promise<NonNullable<Result<"admin.intake">["intakeResult"]>>;
     peerPolicy: Change<Input<"admin.peerPolicy">>;
     membership: Change<Input<"admin.membership">>;
   };
@@ -1178,11 +1179,35 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       return result ? { ...completed, result } : failed;
     },
     adminReloadMcp: (_, __, c, w) => confirm(d.mcp.reload({ ...c, ...w })),
-    adminLaunch: (_, i, c, w) => confirm(host.launch(i.applicationId, { ...c, ...w })),
-    adminTrust: (t, i, c, w) => confirm(host.trust(t.projectKey, i.enabled, { ...c, ...w })),
-    adminIcon: (_, i, c, w) => confirm(host.icon(i.icon, { ...c, ...w })),
-    adminName: (_, i, c, w) => confirm(host.name(i.shortName, { ...c, ...w })),
-    adminIntake: (_, i, c, w) => confirm(host.intake(i.peerId, { ...c, ...w })),
+    adminLaunch: (_, i, c, w) => confirm(host.launch(i, { ...c, ...w })),
+    async adminTrust(t, i, c, w) {
+      const trustResult = omitUndefinedFields(await host.trust(t.projectKey, i, { ...c, ...w }));
+      if (!i.trust) return trustResult.trusted ? completed : failed;
+      return { ...completed, result: { revision: revision(trustResult), trustResult } };
+    },
+    async adminIcon(_, i, c, w) {
+      const assignments = omitUndefinedFields(await host.icon(i, { ...c, ...w }));
+      return i.assignment ? { ...completed, result: { revision: revision(assignments), assignments } } : completed;
+    },
+    async adminName(_, i, c, w) {
+      const entries = omitUndefinedFields(await host.name(i, { ...c, ...w }));
+      return i.assignment ? { ...completed, result: { revision: revision(entries), entries } } : completed;
+    },
+    async adminIntake(t, i, c, w) {
+      if (i.peerId !== t.owner || !i.intake) return failed;
+      const caller = { ...c, ...w };
+      const { intake, resources } = i;
+      let attachments;
+      if (resources?.length) {
+        if (!d.launchpadInput || resources.some(ref => ref.purpose !== "turnInput")) return failed;
+        const [prompt, ...items] = await d.launchpadInput(caller, "intake:" + intake.requestId, "", resources);
+        if (prompt.type !== "text" || prompt.text !== "" || items.length !== resources.length) return failed;
+        attachments = await stageIntakeAttachments(items);
+        caller.signal?.throwIfAborted();
+      }
+      const intakeResult = omitUndefinedFields(await host.intake({ ...intake, ...(attachments && { attachments }) }, caller));
+      return { ...completed, result: { revision: revision(intakeResult), intakeResult } };
+    },
     adminPeerPolicy: (_, i, c, w) => confirm(host.peerPolicy(i, { ...c, ...w })),
     adminMembership: (_, i, c, w) => confirm(host.membership(i, { ...c, ...w })),
     async outpostModelSync(_, i, c, w) {

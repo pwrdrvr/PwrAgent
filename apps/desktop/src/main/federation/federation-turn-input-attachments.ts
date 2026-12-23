@@ -144,6 +144,19 @@ export function hasFederationTurnInputAttachments(
   );
 }
 
+export async function stageIntakeAttachments(items: AppServerTurnInputItem[]) {
+  const attachments: import("@pwragent/shared/contracts/star-map").StarMapIntakeAttachment[] = [];
+  for (const item of items) {
+    if (item.type !== "file" && !(item.type === "image" && item.url.startsWith("data:"))) {
+      throw new Error("Expected verified intake bytes.");
+    }
+    const file = await stageTransferableInput(item, {});
+    if (!file) throw new Error("The intake attachment could not be staged.");
+    attachments.push({ type: file.type, path: file.path, name: file.name });
+  }
+  return attachments;
+}
+
 async function stageTransferableInput(
   item: AppServerTurnInputItem,
   options: { privateStorageRoots?: readonly string[] },

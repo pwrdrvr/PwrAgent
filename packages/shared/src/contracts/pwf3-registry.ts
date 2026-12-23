@@ -1,3 +1,4 @@
+import { CELESTIAL_ICON_IDS } from "./celestial";
 import { fleetConfiguration, fleetConfigured, fleetDispatch, fleetDispatched, fleetRequest, fleetStatus } from "./pwf3-factory-fleet";
 import {
   Pwf3CollectionId as Id, Pwf3CoreFeature as Feature, Pwf3GrantScope, PWF3_CORE_FEATURE_MASK,
@@ -980,6 +981,15 @@ function buildCommands() {
   const forward = command(11, 128n);
   const checkout = command(12, 1024n);
   const host = command(1, 4096n);
+  const assignment = { instanceId: peer, source: one("auto", "override"), updatedAt: u53, removed: opt(bool) };
+  const override = row({ instanceId: peer, clear: bool });
+  const intakeResult = union(
+    row({ status: lit("created"), requestId: id, backend: id, threadId: id }),
+    row({ status: lit("failed"), requestId: id, error: body }),
+    row({ status: lit("needs_disambiguation"), requestId: id, input: opt(body),
+      candidateSource: one("resolver", "label", "recent", "unresolved"),
+      candidates: array(row({ directoryKey: label, label, path: opt(label), reason: opt(label) }), 200) }),
+  );
 
   const expected = { expectedTurnId: id };
   const reviewReceipt = row({ revision, reviewResult: opt(row({ backend: nativeBackend, threadId: id, reviewThreadId: id, turnId: id })) });
@@ -1319,11 +1329,18 @@ function buildCommands() {
     "checkout.cancel": checkout(ownerTarget, row({ requestId: id, authorityAction: opt(checkoutAction) }), union(changed, checkoutOutcome)),
     "checkout.delegate": checkout(allocation, row({ delegate: peer, authorityAction: opt(checkoutAction) }), union(allocation, checkoutOutcome)),
     "admin.reloadMcp": host(ownerTarget, empty),
-    "admin.launch": host(ownerTarget, row({ applicationId: id })),
-    "admin.trust": host(project, flag),
-    "admin.icon": host(ownerTarget, row({ icon: id })),
-    "admin.name": host(ownerTarget, row({ shortName: id })),
-    "admin.intake": host(ownerTarget, row({ peerId: peer })),
+    "admin.launch": host(ownerTarget, row({ applicationId: id, launch: opt(row({
+      kind: one("editor", "terminal"), targetPath: label, targetLine: opt(u32), targetColumn: opt(u32),
+    })) })),
+    "admin.trust": host(project, row({ enabled: bool, trust: opt(row({ configPath: opt(label) })) }),
+      row({ revision, trustResult: opt(row({ projectPath: label, configPath: opt(label), trusted: bool })) })),
+    "admin.icon": host(ownerTarget, row({ icon: id, assignment: opt(override) }),
+      row({ revision, assignments: opt(array(row({ ...assignment, icon: one(...CELESTIAL_ICON_IDS) }), 256)) })),
+    "admin.name": host(ownerTarget, row({ shortName: id, assignment: opt(override) }),
+      row({ revision, entries: opt(array(row({ ...assignment, basis: label, shortLabel: label }), 256)) })),
+    "admin.intake": host(ownerTarget, row({ peerId: peer, intake: opt(row({
+      requestId: id, request: body, directoryKey: opt(label), input: opt(body),
+    })), resources: opt(resources) }), row({ revision, intakeResult: opt(intakeResult) })),
     "admin.peerPolicy": host(ownerTarget, access),
     "admin.membership": host(ownerTarget, row({ peerId: peer, member: bool })),
     "outpost.modelSync": host(ownerTarget, row({
@@ -1711,6 +1728,10 @@ function buildRegistry() {
       if ((tag === "factory.step" && "dispatch" in v.typedInput)
         || (tag === "factory.autopilot" && "configure" in v.typedInput)) {
         return { additionalProfiles: [[2, 5]] as const, requiredGrantScopes: mask | 4n };
+      }
+      if (tag.startsWith("admin.") && ("launch" in v.typedInput || "trust" in v.typedInput
+        || "assignment" in v.typedInput || "intake" in v.typedInput)) {
+        return { additionalProfiles: [[2, 5]] as const, requiredGrantScopes: attached(v.typedInput) ? mask | 512n : mask };
       }
       if (tag === "schedule.upsert" && "scheduleWrite" in v.typedInput && v.typedInput.scheduleWrite) {
         const write = v.typedInput.scheduleWrite;

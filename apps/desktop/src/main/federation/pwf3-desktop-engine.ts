@@ -3792,8 +3792,10 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async openApplication(request: Input<"openApplication">) {
     const client = this.native();
     if (!client) return super.openApplication(request);
-    await confirmed(client, { ...admission(client), tag: "admin.launch", target: { owner: client.peer }, typedInput: { applicationId: request.applicationId } });
-    return {} as Awaited<ReturnType<Backend["openApplication"]>>;
+    const { applicationId, federationTarget: _, ...launch } = request;
+    await confirmed(client, { ...admission(client), tag: "admin.launch", target: { owner: client.peer },
+      typedInput: { applicationId, launch: omitUndefinedFields(launch) } });
+    return { opened: true as const };
   }
 
   override async readMessagingPlatformStatuses() {
@@ -3820,30 +3822,49 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async trustCodexProject(request: Input<"trustCodexProject">) {
     const client = this.native();
     if (!client) return super.trustCodexProject(request);
-    const req = request as unknown as { projectPath?: string; trusted?: boolean };
-    await confirmed(client, { ...admission(client), tag: "admin.trust", target: { kind: "project", projectKey: req.projectPath ?? "" }, typedInput: { enabled: req.trusted !== false } });
-    return {} as Awaited<ReturnType<Backend["trustCodexProject"]>>;
+    const { projectPath, configPath } = request;
+    const receipt = await confirmed(client, { ...admission(client), tag: "admin.trust", target: { kind: "project", projectKey: projectPath },
+      typedInput: { enabled: true, trust: omitUndefinedFields({ configPath }) } });
+    if (receipt.tag !== "admin.trust" || !receipt.result?.trustResult) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return receipt.result.trustResult;
   }
 
   override async setCelestialIcon(request: Input<"setCelestialIcon">) {
     const client = this.native();
     if (!client) return super.setCelestialIcon(request);
-    await confirmed(client, { ...admission(client), tag: "admin.icon", target: { owner: client.peer }, typedInput: { icon: String(request.icon ?? "") } });
-    return {} as Awaited<ReturnType<Backend["setCelestialIcon"]>>;
+    const receipt = await confirmed(client, { ...admission(client), tag: "admin.icon", target: { owner: client.peer },
+      typedInput: { icon: request.icon ?? "auto", assignment: { instanceId: request.instanceId, clear: request.icon === null } } });
+    if (receipt.tag !== "admin.icon" || !receipt.result?.assignments) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return { assignments: receipt.result.assignments };
   }
 
   override async setFederationShortName(request: Input<"setFederationShortName">) {
     const client = this.native();
     if (!client) return super.setFederationShortName(request);
-    await confirmed(client, { ...admission(client), tag: "admin.name", target: { owner: client.peer }, typedInput: { shortName: String(request.shortLabel ?? "") } });
-    return {} as Awaited<ReturnType<Backend["setFederationShortName"]>>;
+    const receipt = await confirmed(client, { ...admission(client), tag: "admin.name", target: { owner: client.peer },
+      typedInput: { shortName: request.shortLabel ?? "auto", assignment: { instanceId: request.instanceId, clear: request.shortLabel === null } } });
+    if (receipt.tag !== "admin.name" || !receipt.result?.entries) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return { entries: receipt.result.entries };
   }
 
   override async starMapIntake(request: Input<"starMapIntake">) {
     const client = this.native();
     if (!client) return super.starMapIntake(request);
-    await confirmed(client, { ...admission(client), tag: "admin.intake", target: { owner: client.peer }, typedInput: { peerId: client.peer } });
-    return {} as Awaited<ReturnType<Backend["starMapIntake"]>>;
+    const { attachments, ...intake } = structuredClone(request);
+    const signal = AbortSignal.timeout(120000);
+    const staged = attachments?.length && await prepareDesktopTurnInput(attachments, this.roots(), signal);
+    const resources = staged ? await staged.upload(client.resources, client.peer, "intake:" + intake.requestId) : undefined;
+    try {
+      const receipt = await confirmed(client, { ...admission(client), tag: "admin.intake", target: { owner: client.peer },
+        typedInput: { peerId: client.peer, intake: omitUndefinedFields(intake), ...(resources && { resources }) } }, signal);
+      if (receipt.tag !== "admin.intake" || receipt.result?.intakeResult?.requestId !== intake.requestId) {
+        throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+      }
+      return receipt.result.intakeResult;
+    } catch (error) {
+      await Promise.all(resources?.map(ref => client.transfers.releaseUpload(ref)) ?? []);
+      throw error;
+    }
   }
 
   override async readFactoryPeerStatus(...args: Parameters<Backend["readFactoryPeerStatus"]>) {
