@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { Socket } from "node:net";
 import type {
   AdvertiseServiceArgs,
+  ServiceLinkDeclaration,
   ServiceThread,
   ThreadService,
   ServiceExchange,
@@ -21,8 +22,9 @@ import {
 } from "@pwragent/shared/contracts/federation-services";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import type { FederationRouter } from "./federation-router";
+import { SERVICE_MIN_PORT, serviceForLink } from "./federation-service-links";
 import {
-  decodeServiceData, readServiceData, waitServiceFlushed, waitServiceReadable, writeServiceData,
+  decodeServiceData, loopbackPortAnswers, readServiceData, waitServiceFlushed, waitServiceReadable, writeServiceData,
   SERVICE_CHUNK_BYTES, SERVICE_LEASE_MS, SERVICE_MAX_STREAMS, SERVICE_MAX_PEER_STREAMS,
 } from "./federation-service-socket";
 import {
@@ -46,6 +48,10 @@ export type ServiceStreamReceiver = {
   receiveData(peerId: string, frame: ServiceStreamData): boolean;
 };
 
+/** How long a declaration made from a link outlives its last live forward. */
+const LINK_TTL_SECONDS = 3600;
+const LINK_PROBE_MS = 2000;
+
 type Lease = { leaseId: string; peerId: string; service: ThreadService; expiresAt: number };
 type Stream = {
   streamId: string; lease: Lease; socket: Socket; seq: number; busy: boolean;
@@ -65,7 +71,7 @@ export function parseServiceAdvertisement(value: unknown): AdvertiseServiceArgs 
   const input = value as AdvertiseServiceArgs;
   if (!input || typeof input !== "object"
     || Object.keys(input).some((key) => !["port", "name", "protocol", "address", "description", "ttlSeconds"].includes(key))
-    || !Number.isInteger(input.port) || input.port < 1024 || input.port > 65535
+    || !Number.isInteger(input.port) || input.port < SERVICE_MIN_PORT || input.port > 65535
     || typeof input.name !== "string" || !input.name.trim() || input.name.length > 80
     || !["http", "https", "tcp"].includes(input.protocol)
     || (input.address !== undefined && input.address !== "127.0.0.1" && input.address !== "::1")
@@ -87,6 +93,8 @@ function id(value: unknown): string {
 /** Owner-side allowlist. No persistent state, DNS resolution, or agent-controlled destination in tunnel RPCs. */
 export class FederationServices {
   private readonly services = new Map<string, ThreadService>();
+  /** Declared from a link, not by the agent: a live forward keeps these from expiring. */
+  private readonly linkServices = new Set<string>();
   private readonly leases = new Map<string, Lease>();
   private readonly leasesByService = new Map<string, Set<Lease>>();
   private readonly streams = new Map<string, Stream>();
@@ -107,6 +115,8 @@ export class FederationServices {
     threadExists: (thread: ServiceThread) => Promise<boolean>;
     now?: () => number;
     blockedPorts?: () => readonly number[];
+    /** Whether the thread's agent or terminals named this loopback port. */
+    threadNamesPort?: (thread: ServiceThread, port: number) => Promise<boolean>;
     /** Windowed streams: per-stream receive window, total receive memory, frame size. */
     streamWindow?: number;
     streamBudgetBytes?: number;
@@ -138,7 +148,48 @@ export class FederationServices {
       expiresAt: this.now() + (args.ttlSeconds ?? 3600) * 1000,
     };
     this.services.set(record.serviceId, record);
+    // The agent's own expiry governs a port it declares.
+    this.linkServices.delete(record.serviceId);
     return { ...record };
+  }
+
+  /**
+   * Declare the port of a loopback link the thread shows, so a viewer's click
+   * can forward it. The viewer names only the endpoint: this owner checks that
+   * its thread named the port, before a probe could reveal what listens here.
+   */
+  async declareLink(input: ServiceLinkDeclaration): Promise<ThreadService> {
+    this.assertForwardingAllowed();
+    const thread = serviceThread(input);
+    const { port, protocol, host } = input;
+    if (!Number.isInteger(port) || port < SERVICE_MIN_PORT || port > 65535
+      || (protocol !== "http" && protocol !== "https")
+      || (host !== "localhost" && host !== "127.0.0.1" && host !== "::1")) {
+      throw new Error("Only HTTP and HTTPS links to a loopback port from 1024 to 65535 can be forwarded.");
+    }
+    const declared = async () => serviceForLink({ protocol, host, port }, await this.list(thread));
+    const existing = await declared();
+    if (existing) return existing;
+    if (!await this.options.threadNamesPort?.(thread, port)) {
+      throw new Error(`This thread has not mentioned port ${port}. Ask its agent to advertise the port, then use Ports.`);
+    }
+    let address: "127.0.0.1" | "::1" | undefined;
+    for (const candidate of host === "localhost" ? ["127.0.0.1", "::1"] as const : [host]) {
+      if (await loopbackPortAnswers(candidate, port, LINK_PROBE_MS)) {
+        address = candidate;
+        break;
+      }
+    }
+    if (!address) throw new Error(`Nothing is listening on port ${port}. The server may have stopped.`);
+    this.assertForwardingAllowed();
+    // The agent, or another viewer's click, may have declared it meanwhile.
+    const raced = await declared();
+    if (raced) return raced;
+    const service = await this.advertise(thread, {
+      port, protocol, address, name: `Port ${port}`, description: "Opened from a link in this thread.", ttlSeconds: LINK_TTL_SECONDS,
+    });
+    this.linkServices.add(service.serviceId);
+    return service;
   }
 
   async list(threadInput: ServiceThread): Promise<ThreadService[]> {
@@ -165,6 +216,7 @@ export class FederationServices {
     if (!service) return;
     if (!sameThread(service, thread)) throw new Error("Service does not belong to this thread.");
     this.services.delete(serviceId);
+    this.linkServices.delete(serviceId);
     for (const lease of [...(this.leasesByService.get(serviceId) ?? [])]) this.release(lease.peerId, lease.leaseId);
   }
 
@@ -208,7 +260,11 @@ export class FederationServices {
   }
 
   renew(peerId: string, leaseId: string): void {
-    this.getLease(peerId, leaseId).expiresAt = this.now() + SERVICE_LEASE_MS;
+    const lease = this.getLease(peerId, leaseId);
+    lease.expiresAt = this.now() + SERVICE_LEASE_MS;
+    const { serviceId } = lease.service;
+    const service = this.linkServices.has(serviceId) ? this.services.get(serviceId) : undefined;
+    if (service) service.expiresAt = this.now() + LINK_TTL_SECONDS * 1000;
   }
 
   release(peerId: string, leaseId: string): void {
@@ -432,6 +488,7 @@ export class FederationServices {
     clearInterval(this.timer);
     for (const lease of this.leases.values()) this.release(lease.peerId, lease.leaseId);
     this.leasesByService.clear();
+    this.linkServices.clear();
     this.services.clear();
   }
 
@@ -524,6 +581,7 @@ export function registerFederationServices(router: FederationRouter, service: Fe
       if (!args || typeof args !== "object") throw new Error("Invalid service request.");
       switch (action) {
         case "list": return service.list(serviceThread(args));
+        case "declareLink": return service.declareLink(args as ServiceLinkDeclaration);
         case "remove": return service.remove(serviceThread(args), id(args.serviceId));
         case "lease": return service.lease(peerId, serviceThread(args), id(args.serviceId));
         case "renew": return service.renew(peerId, id(args.leaseId));

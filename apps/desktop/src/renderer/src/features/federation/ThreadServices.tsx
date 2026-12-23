@@ -21,7 +21,7 @@ type Props = {
   onOpenFederationSettings?: () => void;
 };
 
-const LIFETIME_NOTE = "Forwarding stops when you leave this thread or close the window.";
+const LIFETIME_NOTE = "Forwarding stops when you click Stop Forwarding or close this window.";
 const REMOVE_NOTE = "Withdraw this port for every viewer. Ends their forwards.";
 const SERVICE_WATCH_BASE_POLL_MS = 3_000;
 const SERVICE_WATCH_MAX_ERROR_BACKOFF_MS = 30_000;

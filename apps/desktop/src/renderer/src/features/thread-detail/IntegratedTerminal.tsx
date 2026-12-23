@@ -16,7 +16,7 @@ import {
   ensureBundledNerdFontLoaded,
   withNerdFontFallback,
 } from "../../lib/nerd-font-fallback";
-import { openExternalUrl } from "../../lib/open-external-url";
+import { useOpenThreadLink } from "../federation/thread-links";
 import {
   createOsc8LinkHandler,
   createWorkspaceFileLinkProvider,
@@ -191,6 +191,10 @@ export function IntegratedTerminal({
   // must not tear down a live xterm when the pane object identity changes.
   const remoteTargetRef = useRef(remote?.target);
   remoteTargetRef.current = remote?.target;
+  // The xterm outlives renders, so its link handlers read the current opener.
+  const openThreadLink = useOpenThreadLink();
+  const openThreadLinkRef = useRef(openThreadLink);
+  openThreadLinkRef.current = openThreadLink;
   // A display preference, applied live: read at creation from the ref, then
   // pushed into the running xterm by the effect below.
   const minimumContrast = useTerminalMinimumContrast();
@@ -357,7 +361,7 @@ export function IntegratedTerminal({
           fontSize: 12,
           lineHeight: 1.25,
           linkHandler: createOsc8LinkHandler(() => terminalRef.current, {
-            onOpenUrl: openExternalUrl,
+            onOpenUrl: (url) => openThreadLinkRef.current(url),
             onOpenFile: openTerminalFile,
           }),
           macOptionIsMeta: true,
@@ -443,7 +447,8 @@ export function IntegratedTerminal({
           setFindResult({ index: event.resultIndex, count: event.resultCount });
         });
         const webLinksDisposable = typeof terminal.registerLinkProvider === "function"
-          ? loadGuardedWebLinksAddon(terminal, webLinksModule.WebLinksAddon, openExternalUrl)
+          ? loadGuardedWebLinksAddon(terminal, webLinksModule.WebLinksAddon,
+            (url) => openThreadLinkRef.current(url))
           : undefined;
         const fileLinksDisposable = typeof terminal.registerLinkProvider === "function"
           ? terminal.registerLinkProvider(

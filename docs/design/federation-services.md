@@ -14,7 +14,9 @@ port, protocol, expiry, and active local mapping. An explicit **Connect** create
 a viewer-bound lease and a listener on `127.0.0.1`, with an OS-assigned port.
 **Open** separately opens that exact generated HTTP(S) URL. **Disconnect** closes
 the listener, sockets, and lease. **Remove** revokes the declaration and every
-lease. Neither agent tools nor automatic reconnect can activate forwarding.
+lease. Clicking a loopback link in the thread does the same in one step; see
+[Links](#links). Neither agent tools nor automatic reconnect can activate
+forwarding.
 
 Federation currently trusts enrolled instances as the same operator
 (`federation-policy.ts`), not individual remote users. The new protocol preserves
@@ -40,10 +42,42 @@ should be removed when stopped; expiry bounds forgotten declarations. A refused
 TCP connection fails visibly. A restart requires another declaration.
 
 Viewer leases expire without renewal. Peer/route loss closes active forwards;
-reconnect requires a fresh click. Closing the viewing window or leaving the thread
-releases that window's forwards. Other windows have independent leases. Removing
+reconnect requires a fresh click. Closing or reloading the viewing window releases
+that window's forwards. Showing another thread does not, since a browser tab may
+still be using one. Other windows have independent leases. Removing
 a service or expiring it destroys every socket using it. No state is persisted;
 new SQLite commits and projected WAL cost are zero (0 MB/day).
+
+## Links
+
+A loopback link (`http://127.0.0.1:43117/`) in a thread names a port on the
+machine that runs the thread. When the viewer is another machine, a click on it
+in the transcript, terminal, or an HTML preview forwards the port and opens the
+link through the forward (`open_link`, `thread-links.tsx`). The agent does not
+need to declare anything. Path, query, and fragment are kept.
+
+1. The viewer uses the thread's existing declaration for the port, if any. This
+   works with an owner that predates links.
+2. Otherwise it sends `services.v1.declare_link` with the scheme, host, and port.
+   The owner declares the port only if Allow port forwarding is on, its own
+   transcript or terminals for that thread spell out a loopback URL with that
+   port, and something answers there. User messages do not count, because a peer
+   can send one. The mention is checked before the probe, so a refusal does not
+   reveal what listens on the machine. The transcript search reads at most ten
+   pages, and only on a click.
+3. `localhost` tries `127.0.0.1`, then `::1`, where some dev servers listen alone.
+
+A declaration made this way expires an hour after its last live forward. One the
+agent made keeps the agent's expiry. A peer that shares this machine's
+`machineId`, and is not an Outpost, shares its loopback, so the link opens as
+written. When a link cannot be forwarded, the thread says why and offers **Open
+Here Anyway**, for example for a tunnel the operator runs.
+
+Every forward listens on the service's own port number when nothing on the
+viewer answers there on `127.0.0.1` or `::1`, so sign-in callbacks, allowed
+origins, and hot reload keep working. Otherwise the system assigns a port. The
+check connects instead of binding: macOS lets `127.0.0.1` bind over a server on
+all interfaces, which would hide the operator's own server.
 
 ## Wire protocol v1
 
@@ -75,6 +109,7 @@ and optional per-hop Noise apply; payloads must never enter diagnostic captures.
 | `exchange` | Ordered bidirectional bounded data + independent FIN bits |
 | `close` | Cancel one stream |
 | `remove` | Withdraw a declaration in the selected thread |
+| `declare_link` | Declare the port of a loopback link the thread shows; older owners answer `method_not_found` |
 
 Use one outstanding exchange per stream, a 16 KiB raw-byte quantum per direction,
 strict canonical base64 validation, monotonically increasing sequence numbers,
@@ -154,7 +189,7 @@ The local-to-owner address mapping stays visible. An advertisement is a separate
 step and opens no listener; the agent tool names retain that distinction.
 This is terminology and workflow alignment, not VS Code protocol interoperability.
 Unlike VS Code’s optional restored forwards and configurable local port, v1 always
-requires a fresh user action and assigns an available loopback port. It provides
+requires a fresh user action. It takes the service's port when free, or assigns one. It provides
 no public URL or Microsoft dev-tunnel visibility modes.
 
 ## Browser and other protocols
@@ -165,7 +200,8 @@ application terminates TLS and its certificate must match the local URL; PwrAgen
 does not issue certificates or disable validation. Raw TCP is supported, UDP and
 Unix sockets are not. Raw TCP has no browser Open action.
 
-The browser sees `127.0.0.1:<assigned-port>`. Host, Origin, cookies, redirects,
+The browser sees `127.0.0.1:<local-port>`, or `localhost` when a link says so and
+the port did not change. Host, Origin, cookies, redirects,
 absolute asset URLs, and CORS rules are unchanged bytes. Apps must accept/configure
 that origin; hardcoded owner ports/hostnames and HMR URLs are not automatically
 rewritten. Secure cookies still require HTTPS; domain cookies for the owner's
@@ -224,8 +260,7 @@ thread, expand **Ports**, click **Forward Port**, then **Open in Browser**.
 **Stop Forwarding** closes only this viewer’s forward. **Remove** (accessible
 name Remove Advertisement) withdraws the declaration for every viewer. A local
 owner shows declarations and Remove; it does not create a redundant local tunnel.
-Open is available only for HTTP(S). Leaving the thread or closing the window
-disconnects its forwards. Removal revokes all viewers.
+Open is available only for HTTP(S). Closing the window disconnects its forwards. Removal revokes all viewers.
 
 The **Ports** bar appears only when the thread has an advertisement or a live
 forward. Its collapsed status shows the state without expanding:

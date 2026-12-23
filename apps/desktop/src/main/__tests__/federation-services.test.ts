@@ -419,6 +419,8 @@ it("moves bulk data one chunk per exchange without sitting out long-polls", asyn
       upload = { exchanges: exchanges(), timedOut: waits.timedOut };
       socket.end(Buffer.alloc(size, "d"));
     });
+    // The viewer shares this host, so its local port check connects here too.
+    socket.on("end", () => { if (!received) socket.end(); });
   });
   const port = await listen(server);
   const declaration = await service.advertise(thread, { port, name: "bulk", protocol: "tcp" });

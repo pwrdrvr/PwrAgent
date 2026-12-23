@@ -221,7 +221,8 @@ describe("windowed flow control", () => {
     const done = new Promise<void>((resolve) => { finished = resolve; });
     const server = createServer({ allowHalfOpen: true }, (socket) => {
       socket.on("data", (data: Buffer) => uploaded.push(data));
-      socket.on("end", () => { socket.end(); finished(); });
+      // The viewer shares this host, so its local port check connects here too.
+      socket.on("end", () => { socket.end(); if (uploaded.length) finished(); });
     });
     const port = await listen(server);
     const service = owner({ streamWindow: window, streamFrameBytes: frameBytes });

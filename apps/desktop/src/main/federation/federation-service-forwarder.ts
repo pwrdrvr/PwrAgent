@@ -15,7 +15,7 @@ import {
   FEDERATION_SERVICE_V2_NOTIFICATIONS as FRAMES,
 } from "@pwragent/shared/contracts/federation-services";
 import {
-  decodeServiceData, readServiceData, waitServiceReadable, writeServiceData, SERVICE_MAX_PEER_STREAMS,
+  decodeServiceData, loopbackPortAnswers, readServiceData, waitServiceReadable, writeServiceData, SERVICE_MAX_PEER_STREAMS,
 } from "./federation-service-socket";
 import {
   ServiceStreamBudget, ServiceStreamEndpoint, ServiceStreamScheduler, SERVICE_STREAM_FRAME_BYTES,
@@ -49,6 +49,22 @@ type WindowedStream = { forward: Forward; endpoint: ServiceStreamEndpoint };
 function unsupported(error: unknown): boolean {
   const code = (error as { code?: unknown } | undefined)?.code;
   return code === "method_not_found" || code === "capability_denied";
+}
+
+const LOCAL_PROBE_MS = 250;
+
+/**
+ * Sign-in callbacks, allowed origins and hot reload name the service's own
+ * port, so a forward takes the same one when nothing here answers on it. Both
+ * families count: `localhost` reaches a server on ::1 before this listener,
+ * and macOS lets 127.0.0.1 bind over a server on every interface.
+ */
+async function preferredLocalPort(port: number): Promise<number> {
+  const taken = await Promise.all([
+    loopbackPortAnswers("127.0.0.1", port, LOCAL_PROBE_MS),
+    loopbackPortAnswers("::1", port, LOCAL_PROBE_MS),
+  ]);
+  return taken.includes(true) ? 0 : port;
 }
 
 /** Viewer-owned listeners; never binds any interface except literal IPv4 loopback. */
@@ -126,7 +142,7 @@ export class FederationServiceForwarder {
       }, timeoutMs: 5000 });
       forward.leaseId = lease.leaseId;
       if (forward.abort.signal.aborted) throw new Error("Forwarding was cancelled.");
-      await new Promise<void>((resolve, reject) => {
+      const listen = (port: number) => new Promise<void>((resolve, reject) => {
         const finish = (error?: Error): void => {
           server.off("error", failed);
           forward.abort.signal.removeEventListener("abort", cancelled);
@@ -137,8 +153,17 @@ export class FederationServiceForwarder {
         const cancelled = (): void => finish(new Error("Forwarding was cancelled."));
         server.once("error", failed);
         forward.abort.signal.addEventListener("abort", cancelled, { once: true });
-        server.listen({ host: "127.0.0.1", port: 0, exclusive: true }, () => finish());
+        server.listen({ host: "127.0.0.1", port, exclusive: true }, () => finish());
       });
+      const preferred = await preferredLocalPort(service.port);
+      if (forward.abort.signal.aborted) throw new Error("Forwarding was cancelled.");
+      try {
+        await listen(preferred);
+      } catch (error) {
+        // Bound without answering, or reserved by the system: any free port still reaches the service.
+        if (!preferred || forward.abort.signal.aborted) throw error;
+        await listen(0);
+      }
       if (forward.abort.signal.aborted) throw new Error("Forwarding was cancelled.");
       server.on("error", () => this.disconnect(windowId, forward.view.forwardId));
       const address = server.address();
@@ -161,11 +186,8 @@ export class FederationServiceForwarder {
     this.cleanup(forward);
   }
 
-  leave(windowId: number, thread?: ServiceThread, instanceId?: string): void {
-    for (const forward of this.forwards.values()) {
-      if (forward.windowId === windowId && (!thread || (forward.view.service.backend === thread.backend
-        && forward.view.service.threadId === thread.threadId && forward.view.service.ownerInstanceId === instanceId))) this.cleanup(forward);
-    }
+  leave(windowId: number): void {
+    for (const forward of this.forwards.values()) if (forward.windowId === windowId) this.cleanup(forward);
   }
   disconnectPeer(instanceId: string): void {
     for (const forward of this.forwards.values()) if (forward.view.service.ownerInstanceId === instanceId) this.cleanup(forward);

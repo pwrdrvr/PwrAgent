@@ -672,7 +672,7 @@ describe("DesktopFederationRuntime", () => {
     const runtime = new DesktopFederationRuntime();
     (runtime as unknown as RuntimeHarness).localInstanceId = "service-owner";
     vi.spyOn(runtime, "threadServices").mockReturnValue({ list: async () => [] } as never);
-    const leave = vi.spyOn(runtime, "leaveThreadServices");
+    const leave = vi.spyOn(runtime as unknown as { leaveServiceView: (windowId: number) => void }, "leaveServiceView");
     const watch = { action: "watch" as const, viewId: "mounted-view", backend: "codex" as const, threadId: "service-thread" };
     try {
       await runtime.threadServiceAction(1, watch);
@@ -705,7 +705,7 @@ describe("DesktopFederationRuntime", () => {
     vi.spyOn(runtime, "receiverPermissions").mockReturnValue({
       remoteShells: false, portForwarding: true, filePush: false, filePull: false, filePullOutsideThreadDirectories: false,
     });
-    const leave = vi.spyOn(runtime, "leaveThreadServices");
+    const leave = vi.spyOn(runtime as unknown as { leaveServiceView: (windowId: number) => void }, "leaveServiceView");
     try {
       const watch1 = runtime.threadServiceAction(1, { action: "watch", viewId: "view-1", backend: "codex", threadId: "thread-1" });
       await runtime.threadServiceAction(1, { action: "leave", viewId: "view-1", backend: "codex", threadId: "thread-1" });
