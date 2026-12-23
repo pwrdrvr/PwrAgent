@@ -15,9 +15,27 @@ import { ConsumedCredit, Credit, flow, Mux, protocol, receivePauseBytes, reverse
 type Keys = ReturnType<ReturnType<typeof crypto.initiate>["accept"]>["session"];
 export interface Port {
   write(bytes: Buffer, done: () => void): void;
+  /** Present when the carrier authenticates the peer and encrypts frames itself. */
+  frames?: FramePort;
   pause(): void;
   resume(): void;
   close(code: E): void;
+}
+
+/** Independent ordered streams, one per lane. A blocked lane must not stop another. */
+export interface FramePort {
+  writable(lane: number): boolean;
+  write(bytes: Buffer, frame: Pwf3Frame, method?: string): void;
+}
+
+/** Result of a carrier handshake that proved the peer's pinned identity. */
+export interface Established {
+  initiator: boolean;
+  peer: crypto.Peer;
+  features: bigint;
+  profiles: ReadonlyMap<number, number>;
+  scopes: bigint;
+  sessionBindingId: Buffer<ArrayBuffer>;
 }
 
 export interface FrameMeta {
@@ -156,7 +174,8 @@ function responseValid(call: NativeCall, frame: Pwf3Frame) {
 export class Session {
   private client?: ReturnType<typeof crypto.initiate>;
   private server?: ReturnType<typeof crypto.respond>;
-  private keys?: Keys;
+  private keys?: Pick<Keys, "peer" | "scopes" | "profiles" | "sessionBindingId" | "zeroize">;
+  private readonly initiator: boolean;
   private tx?: crypto.RecordCipher;
   private rx?: crypto.RecordCipher;
   private frameTime = 0;
@@ -223,9 +242,11 @@ export class Session {
   private remoteRole?: PeerRole;
   readonly role: PeerRole;
 
-  constructor(private readonly port: Port, private readonly options: Options, pin?: crypto.Pin) {
+  constructor(private readonly port: Port, private readonly options: Options, pin?: crypto.Pin, established?: Established) {
     this.role = options.role ?? PeerRole.dual;
-    if (pin) this.client = crypto.initiate(options.identity, options, pin);
+    this.initiator = established?.initiator ?? !!pin;
+    if (!established !== !port.frames) throw protocol;
+    if (pin && !established) this.client = crypto.initiate(options.identity, options, pin);
     this.timer = setInterval(() => {
       if (this.keys && !this.remoteRole) return this.close(protocol);
       if (!this.keys || this.ping !== undefined) return this.close();
@@ -233,6 +254,20 @@ export class Session {
       this.send(control(3, this.ping));
     }, 20000);
     if (this.client) port.write(crypto.encodeClientInit(this.client.init), () => {});
+    if (established) {
+      const { features, scopes, sessionBindingId } = established;
+      this.keys = { ...established, zeroize: () => { sessionBindingId.fill(0); } };
+      this.selected = features;
+      this.localGrant = this.initiator ? this.initiatorGrant(established.peer) : scopes;
+      this.start(false);
+    }
+  }
+
+  // The initiator offers its own receive ceiling. The responder's grant was
+  // already limited to the pinned scopes by the handshake.
+  private initiatorGrant(peer: crypto.Peer) {
+    return this.role === PeerRole.client ? 0n
+      : (this.options.receiveScopes ?? 0n) & crypto.pinnedScopes(peer, this.options.pins()) & 8191n;
   }
 
   private connectFrame?: (frame: Pwf3Frame) => void | Promise<void>;
@@ -248,7 +283,7 @@ export class Session {
   get localId() { return this.options.identity.id; }
   get peer() { return this.keys?.peer.id; }
   get authenticatedConnectIngress() {
-    if (!this.options.verifiedConnectIngress || this.client || this.closed || !this.keys) return false;
+    if (!this.options.verifiedConnectIngress || this.initiator || this.closed || !this.keys) return false;
     const { peer } = this.keys;
     return peer.id === "device-" + Buffer.from(peer.key).toString("base64url");
   }
@@ -258,7 +293,7 @@ export class Session {
   get receiveScopes() { return this.localGrant; }
   get peerReceiveScopes() { return this.remoteGrant; }
   // Existing transfer bindings follow the original initiator -> responder grant.
-  get scopes() { return this.client ? this.remoteGrant : this.localGrant; }
+  get scopes() { return this.initiator ? this.remoteGrant : this.localGrant; }
   get profiles() { return this.keys?.profiles; }
 
   // Outbound transfers can be waiting for their first ACK before dispatch
@@ -275,7 +310,7 @@ export class Session {
   allocateBulkId() {
     // Keep native bindings clear of the compatibility stream allocator
     // and of simultaneous opens in the other direction.
-    const id = this.allocateRpcId() * 2 + Number(!!this.client);
+    const id = this.allocateRpcId() * 2 + Number(this.initiator);
     if (id >= 0x40000000) throw flow;
     return 0x40000000 + id;
   }
@@ -283,7 +318,7 @@ export class Session {
   bindBulk(streamId: number, scope: bigint, incoming: boolean) {
     if (this.closed || this.bulk.has(streamId) || this.bulk.size >= 8
       || (scope & ~(incoming ? this.localGrant : this.remoteGrant))) throw new Error("Bulk binding unavailable");
-    const reverse = incoming === !!this.client;
+    const reverse = incoming === this.initiator;
     const signal = this.dataSignal(scope, reverse);
     this.bulk.set(streamId, { scope, reverse, signal });
     return { signal, release: () => this.bulk.delete(streamId) };
@@ -357,7 +392,7 @@ export class Session {
   streamSignal(scope: bigint, streamId = 0) {
     const reverse = reverseRelay(streamId)
       || (!!this.options.directionalStreams && streamId !== 0 && streamId % 2 === 0);
-    const grant = reverse ? (this.client ? this.localGrant : this.remoteGrant) : this.scopes;
+    const grant = reverse ? (this.initiator ? this.localGrant : this.remoteGrant) : this.scopes;
     if (this.closed || (scope & ~grant) || this.retiredRelays.has(streamId)) return AbortSignal.abort();
     const signal = this.dataSignal(scope, reverse);
     if (streamId < 0x40000000) return signal;
@@ -402,7 +437,7 @@ export class Session {
     if (!lost) return;
     if (local) this.localGrant = next;
     else this.remoteGrant = next;
-    const transfer = local !== !!this.client;
+    const transfer = local !== this.initiator;
     this.mux.discardRevoked(lost, local, transfer);
     if (!transfer) this.mux.discardRevoked(lost << reverseMaskShift);
     this.subscriptions.revoke(local, lost);
@@ -457,12 +492,12 @@ export class Session {
     const { identity, profiles, features } = this.options;
     const scopes = this.role === PeerRole.client ? 0n : this.options.scopes;
     let renew = false;
+    let keys: Keys;
     if (this.client) {
       const reply = crypto.decodeServerAccept(bytes);
       const { finish, session } = this.client.accept(reply);
-      this.keys = session;
-      this.localGrant = this.role === PeerRole.client ? 0n
-        : (this.options.receiveScopes ?? 0n) & crypto.pinnedScopes(session.peer, this.options.pins()) & 8191n;
+      this.keys = keys = session;
+      this.localGrant = this.initiatorGrant(session.peer);
       this.selected = reply.features;
       this.port.write(crypto.encodeClientFinish({ auth: finish }), () => {});
     } else if (this.server) {
@@ -470,7 +505,7 @@ export class Session {
         finish: crypto.decodeClientFinish(bytes).auth, pins: this.options.pins(),
         observePairing: this.options.observePairing,
       });
-      this.keys = result;
+      this.keys = keys = result;
       this.localGrant = result.scopes;
       renew = result.grantRenewRequired;
     } else {
@@ -487,14 +522,18 @@ export class Session {
       this.port.write(crypto.encodeServerAccept(this.server.reply), () => {});
       return;
     }
-    if (this.selected & Pwf3CoreFeature.CORE_STREAM_RELAY) this.mux.enableRelays();
-    this.codec.zstd = (this.selected & Pwf3CoreFeature.CORE_ZSTD) !== 0n;
-    const { c2s, s2c } = this.keys;
+    const { c2s, s2c } = keys;
     this.frameTime = this.options.now();
     this.tx = new crypto.RecordCipher(this.client ? c2s : s2c, "send", () => this.frameTime);
     this.rx = new crypto.RecordCipher(this.client ? s2c : c2s, "receive", () => this.options.now());
     c2s.fill(0);
     s2c.fill(0);
+    this.start(renew);
+  }
+
+  private start(renew: boolean) {
+    if (this.selected & Pwf3CoreFeature.CORE_STREAM_RELAY) this.mux.enableRelays();
+    this.codec.zstd = (this.selected & Pwf3CoreFeature.CORE_ZSTD) !== 0n;
     this.mux.push(control(Pwf3FrameType.Control.SESSION_ROLE, this.role, this.localGrant), this.options.now());
     if (renew) this.mux.push(control(10, this.localGrant), this.options.now());
     this.flush();
@@ -555,7 +594,7 @@ export class Session {
   // dialed the socket. Inbound sessions reverse the usual data direction.
   get directorySignal() {
     if (this.closed || !(this.remoteGrant & 1n)) return AbortSignal.abort();
-    return this.dataSignal(1n, !this.client);
+    return this.dataSignal(1n, !this.initiator);
   }
 
   sendPeerDirDelta(payload: Uint8Array) {
@@ -636,7 +675,7 @@ export class Session {
   }
 
   private enqueue(frame: Pwf3Frame, eventCollection?: number, complete?: (sent: boolean) => void, consumed?: () => void) {
-    if (this.closed || !this.tx) return complete?.(false);
+    if (this.closed || !this.protected) return complete?.(false);
     try {
       if (!this.remoteRole && frame.lane !== 1) throw protocol;
       let required = dataScope(frame);
@@ -708,6 +747,15 @@ export class Session {
     }
   }
 
+  private get protected() {
+    return !!this.tx || !!this.port.frames;
+  }
+
+  /** A carrier lane drained and can accept queued frames again. */
+  resumeWrites() {
+    this.scheduleFlush();
+  }
+
   private scheduleFlush() {
     // A burst of cancellations and the writer completion share one mux check.
     if (this.flushScheduled) return;
@@ -733,8 +781,9 @@ export class Session {
   }
 
   private flush(now = this.options.now()) {
-    if (this.closed || this.writing || !this.tx) return;
-    const item = this.mux.take();
+    if (this.closed || this.writing || !this.protected) return;
+    const { frames } = this.port;
+    const item = this.mux.take(frames && (lane => frames.writable(lane)));
     if (!item) return;
     const { frame } = item;
     let encodedFrame = frame;
@@ -791,26 +840,33 @@ export class Session {
       queue.add({ remaining: bytes.length, done: item.consumed });
       this.realtimeCredit.set(frame.streamId, queue);
     }
+    const size = bytes.length;
+    const written = () => {
+      this.observer?.sent(frame.lane, frame.frameType, size, method, sentMeta);
+      item.complete?.(true);
+      this.scheduleFlush();
+    };
+    if (frames) {
+      frames.write(bytes, encodedFrame, method);
+      return written();
+    }
     this.writing = true;
     // Hold the time-based rotation decision stable across a segmented frame.
     this.frameTime = now;
     const records: Buffer[] = [];
     for (let offset = 0; offset < bytes.length; offset += 65535) {
       const next = (this.txEpoch + 1) & 255;
-      const sealed = this.tx.send(bytes.subarray(offset, offset + 65535), unwrap(Pwf3Codec.encode(control(7, next))));
+      const sealed = this.tx!.send(bytes.subarray(offset, offset + 65535), unwrap(Pwf3Codec.encode(control(7, next))));
       if (sealed.length === 2) this.txEpoch = next;
       records.push(...sealed);
     }
-    const size = bytes.length;
     const write = () => {
       if (this.closed) return;
       const record = records.shift();
       if (record) this.port.write(record, write);
       else {
         this.writing = false;
-        this.observer?.sent(frame.lane, frame.frameType, size, method, sentMeta);
-        item.complete?.(true);
-        this.scheduleFlush();
+        written();
       }
     };
     write();
@@ -851,6 +907,16 @@ export class Session {
           return;
         }
       }
+      this.receiveFrame(data);
+    } catch (error) {
+      this.close(error instanceof crypto.NegotiationError ? error.code : error === flow ? flow : protocol);
+    }
+  }
+
+  /** Accept one complete frame from a record layer or an encrypted lane stream. */
+  receiveFrame(data: Buffer) {
+    if (this.closed) return;
+    try {
       const frame = unwrap(Pwf3Codec.decode(data, this.codec));
       if (!this.remoteRole && (frame.lane !== 1 || frame.frameType !== Pwf3FrameType.Control.SESSION_ROLE)) throw protocol;
       if (frame.lane === 1) {
@@ -887,7 +953,7 @@ export class Session {
         this.deliver(frame, data.length);
       }
     } catch (error) {
-      this.close(error instanceof crypto.NegotiationError ? error.code : error === flow ? flow : protocol);
+      this.close(error === flow ? flow : protocol);
     }
   }
 
@@ -898,7 +964,7 @@ export class Session {
       case Pwf3FrameType.Control.SESSION_ROLE: {
         if (this.remoteRole || frame.flags) throw protocol;
         const { role, receiveScopes } = decodeValue(sessionRole, map);
-        if (this.client && (receiveScopes & ~this.keys!.scopes)) throw protocol;
+        if (this.initiator && (receiveScopes & ~this.keys!.scopes)) throw protocol;
         this.remoteRole = role;
         this.remoteGrant = receiveScopes;
         this.options.ready?.(this);
@@ -935,10 +1001,12 @@ export class Session {
         break;
       }
       case 7:
+        // Only the record layer has epochs. An encrypted stream rotates its own keys.
+        if (!this.rx) throw protocol;
         if (first !== ((this.rxEpoch + 1) & 255)) throw protocol;
         this.rxEpoch = first;
         this.expected = 0n;
-        this.rx!.acceptKeyUpdate();
+        this.rx.acceptKeyUpdate();
         break;
       case 8:
         void this.dispatch(frame).catch(() => this.close(protocol));

@@ -424,7 +424,8 @@ export class Mux {
     }
   }
 
-  take() {
+  // `writable` lets a carrier with one stream per lane skip a full lane.
+  take(writable?: (lane: number) => boolean) {
     const control = this.lanes[1]!.streams.get(0);
     if (control) return this.remove(control, control.items.first!);
     const available = this.dataAvailable;
@@ -433,7 +434,7 @@ export class Mux {
     while (idle < order.length) {
       const lane = order[this.cursor]!;
       const queue = this.lanes[lane]!;
-      const stream = queue.firstFitting(available, this.credit);
+      const stream = !writable || writable(lane) ? queue.firstFitting(available, this.credit) : undefined;
       if (stream) {
         const link = stream.items.first!;
         if (queue.deficit >= link.value.bytes.length) {
