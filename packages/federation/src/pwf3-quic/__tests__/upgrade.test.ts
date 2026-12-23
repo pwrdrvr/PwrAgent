@@ -106,6 +106,16 @@ it("moves an authenticated session to QUIC and replaces the first one", async ()
   await path.closed;
 });
 
+it("honors a revocation between the gateway's answer and its first use of the session", async () => {
+  const test = await pair(link(), link());
+  const { session, release } = await test.upgrade();
+  // The dialer is ready here. The gateway still waits for the dialer's role.
+  test.setPins([]);
+  release();
+  await vi.waitFor(() => expect(session.signal.aborted).toBe(true));
+  expect(test.active.every(active => active.signal.aborted)).toBe(true);
+});
+
 it("waits for a call in flight, then switches without sending it again", async () => {
   const test = await pair(link(), link());
   test.holdReplies(true);

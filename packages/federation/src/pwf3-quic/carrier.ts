@@ -252,7 +252,15 @@ export async function bindLanes(link: LaneLink, options: Options, bind: BindOpti
       for (const stream of streams) stream.end();
       link.close();
     },
-  }, options, undefined, established);
+  }, {
+    ...options,
+    ready(active) {
+      // The pins may have changed since the handshake read them, and no caller
+      // could tell this session about it before now.
+      active.refresh();
+      if (active.closeCode === undefined) options.ready?.(active);
+    },
+  }, undefined, established);
   for (const stream of streams) {
     stream.on("readable", pump);
     stream.on("drain", () => session.resumeWrites());

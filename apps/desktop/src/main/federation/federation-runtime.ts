@@ -1959,6 +1959,8 @@ export class DesktopFederationRuntime {
           unsubscribe();
           controller.signal.removeEventListener("abort", stop);
         }, { once: true });
+        // A pin change while the session waited here had no listener.
+        session.refresh();
         prepared.release();
       } else if (carrier.quic) {
         this.quicUpgrade.start({
