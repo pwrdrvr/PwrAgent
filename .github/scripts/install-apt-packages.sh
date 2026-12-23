@@ -23,14 +23,27 @@ mirrors_file="$apt_dir/apt-mirrors.txt"
 # Seconds per attempt. A healthy download takes under 15 seconds.
 read -r -a limits <<< "${APT_DOWNLOAD_LIMITS:-60 150}"
 
-download() {
-  local limit=$1
+# Run a command as root until the deadline. `timeout` must start apt-get
+# itself: with a shell in between, a stuck apt-get outlives the shell, never
+# gets the SIGKILL, and can still hold apt's lock during the next attempt.
+run_until() {
+  local remaining=$(($1 - SECONDS))
   shift
-  # `timeout` runs as root so it can signal apt and its download processes.
-  sudo timeout --kill-after=10 "$limit" bash -c '
-    apt-get update &&
-      apt-get install --no-install-recommends --download-only -y "$@"
-  ' bash "$@"
+  ((remaining > 0)) || return 124
+  sudo timeout --kill-after="${APT_KILL_AFTER:-10}" "$remaining" "$@"
+}
+
+download() {
+  local deadline=$((SECONDS + $1))
+  shift
+  local update=(apt-get update)
+  # The image also lists third-party sources such as packages.microsoft.com.
+  # Skip them, because a slow one would use up every attempt.
+  if [[ -f "$apt_dir/sources.list.d/ubuntu.sources" ]]; then
+    update+=(-o "Dir::Etc::sourcelist=$apt_dir/sources.list.d/ubuntu.sources" -o "Dir::Etc::sourceparts=-")
+  fi
+  run_until "$deadline" "${update[@]}" &&
+    run_until "$deadline" apt-get install --no-install-recommends --download-only -y "$@"
 }
 
 # The image lists mirrors in priority order, so the first one is in use. The
@@ -59,5 +72,5 @@ for ((attempt = 0; attempt < ${#limits[@]}; attempt++)); do
   echo "::warning::apt download attempt $((attempt + 1)) of ${#limits[@]} failed with status $status (124 or 137 means it passed ${limits[attempt]}s)."
 done
 
-echo "::error::Could not download $* from any apt mirror in time."
+echo "::error::Could not download $* with apt. See the attempt warnings above."
 exit 1

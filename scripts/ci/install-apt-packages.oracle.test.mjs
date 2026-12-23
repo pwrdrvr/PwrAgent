@@ -10,12 +10,16 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 // one uses a different mirror, and only the offline install runs unlimited.
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const scriptPath = path.join(repoRoot, ".github/scripts/install-apt-packages.sh");
-const LIMIT_SECONDS = 2;
+// Only attempts that never finish get the short limit, so a loaded runner
+// cannot time out a healthy one.
+const attemptLimit = (host) => (/trickle|stuck/.test(host) ? 2 : 20);
 const PACKAGES = ["openbox", "x11-utils"];
 
 // Stand-in apt-get. It uses the first listed mirror, or the source's own host
 // when the sources do not use the mirror list. The host's name says which
-// command it breaks and how, as in `trickle-update`; `once-` recovers.
+// command it breaks and how, as in `trickle-update`; `once-` recovers and
+// `stuck-` also ignores SIGTERM. Like apt, it fails while an earlier process
+// is still running, and an update that includes third-party sources stalls.
 const APT_GET = `#!/usr/bin/env bash
 mirror="$(sed -n 's/^URIs: //p' "$APT_CONFIG_DIR/sources.list.d/ubuntu.sources")"
 if [[ "$mirror" == mirror+file:* ]]; then mirror="$(head -n 1 "\${mirror#mirror+file:}")"; fi
@@ -29,9 +33,19 @@ else
   behavior="$mirror"
 fi
 echo "$phase $mirror" >> "$APT_LOG"
+stuck_pid="$(cat "$APT_CONFIG_DIR/stuck.pid" 2>/dev/null)"
+if [[ -n "$stuck_pid" ]]; then
+  for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$stuck_pid" 2>/dev/null || break; sleep 0.1; done
+  if kill -0 "$stuck_pid" 2>/dev/null; then echo "locked" >> "$APT_LOG"; exit 100; fi
+fi
+if [[ "$phase" == update && " $* " != *" Dir::Etc::sourceparts=- "* ]]; then behavior=trickle-update; fi
 if [[ "$phase" != install ]]; then
   case "$behavior" in
     trickle-$phase) while :; do echo byte; sleep 0.1; done ;;
+    stuck-$phase)
+      trap "" TERM
+      echo $$ > "$APT_CONFIG_DIR/stuck.pid"
+      for _ in {1..100}; do sleep 0.1; done ;;
     error-$phase) exit 100 ;;
   esac
 fi
@@ -67,12 +81,13 @@ async function install(mirrors, directSource) {
     `Types: deb\nURIs: ${directSource ?? `mirror+file:${mirrorsFile}`}\nSuites: noble\n`,
   );
   writeFileSync(log, "");
-  const startedAt = performance.now();
+  const hosts = directSource ? [directSource, directSource] : mirrors;
   const child = spawn("bash", [scriptPath, ...PACKAGES], {
     env: {
       ...process.env,
       PATH: `${binDir}${path.delimiter}${process.env.PATH}`,
-      APT_DOWNLOAD_LIMITS: `${LIMIT_SECONDS} ${LIMIT_SECONDS}`,
+      APT_DOWNLOAD_LIMITS: hosts.map((host, attempt) => attemptLimit(attempt ? host.replace(/^once-.*/, "") : host)).join(" "),
+      APT_KILL_AFTER: "1",
       APT_LOG: log,
       APT_CONFIG_DIR: caseDir,
     },
@@ -84,14 +99,13 @@ async function install(mirrors, directSource) {
   });
   return {
     code,
-    seconds: (performance.now() - startedAt) / 1000,
     log: readFileSync(log, "utf8").trim().split("\n"),
     mirrors: readFileSync(mirrorsFile, "utf8").trim().split("\n"),
   };
 }
 
 const GOOD = "good";
-const BROKEN = ["trickle-update", "trickle-download", "error-update", "error-download"];
+const BROKEN = ["trickle-update", "trickle-download", "stuck-update", "stuck-download", "error-update", "error-download"];
 const cases = [
   [GOOD, GOOD],
   ...BROKEN.map((first) => [first, GOOD]),
@@ -103,7 +117,7 @@ const canRun = process.platform === "linux"
 
 describe.skipIf(!canRun)("install-apt-packages.sh", () => {
   it.concurrent.each(cases)("mirrors %s then %s", async (first, second) => {
-    const { code, seconds, log } = await install([first, second]);
+    const { code, log } = await install([first, second]);
     const used = first === GOOD ? [first] : [first, second];
     const succeeds = used.at(-1) === GOOD;
 
@@ -113,8 +127,7 @@ describe.skipIf(!canRun)("install-apt-packages.sh", () => {
     expect(log.filter((line) => line.startsWith("args "))).toEqual(
       succeeds ? [`args install --no-install-recommends --no-download -y ${PACKAGES.join(" ")}`] : [],
     );
-    // Generous slack for a loaded runner; a trickling mirror never finishes.
-    expect(seconds).toBeLessThan(2 * LIMIT_SECONDS + 10);
+    expect(log).not.toContain("locked");
   }, 30_000);
 
   // The arm64 image lists mirrors that its sources do not use.
@@ -123,11 +136,10 @@ describe.skipIf(!canRun)("install-apt-packages.sh", () => {
     ["once-error-update", 0],
     ["trickle-download", 1],
   ])("retries %s when the sources do not use the mirror list", async (source, expectedCode) => {
-    const { code, seconds, log, mirrors } = await install([GOOD, GOOD], source);
+    const { code, log, mirrors } = await install([GOOD, GOOD], source);
     expect(code).toBe(expectedCode);
     expect(log.filter((line) => line.startsWith("update "))).toEqual([`update ${source}`, `update ${source}`]);
     expect(mirrors).toEqual([GOOD, GOOD]);
-    expect(seconds).toBeLessThan(2 * LIMIT_SECONDS + 10);
   }, 30_000);
 });
 
