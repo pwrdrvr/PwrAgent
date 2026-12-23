@@ -11,6 +11,7 @@ import type { ManageAgentNotificationsRequest, ManageAgentNotificationsResponse 
 import type { ResolveTranscriptFilesRequest, ResolveTranscriptFilesResponse } from "@pwragent/shared/contracts/settings";
 import type { PwrAgentMessagingRequest, PwrAgentMessagingResponse } from "@pwragent/shared/contracts/messaging-tools";
 import type { ThreadService } from "@pwragent/shared/contracts/federation-services";
+import { destinationCall, unpackDestination } from "./pwf3-destinations";
 import type { FederationMessagingDestinationOperation, FederationMessagingDestinationResult } from "./federation-messaging-tools";
 import { omitUndefinedFields } from "./pwf3-desktop-domain-adapter";
 
@@ -492,22 +493,34 @@ export async function requestNativeMessagingDestination(
   client: NativeClient,
   operation: FederationMessagingDestinationOperation,
 ): Promise<FederationMessagingDestinationResult> {
-  if (operation.kind === "discover") {
-    const res = await client.read({ tag: "messaging.destinations", selector: {} });
-    return { ok: true, data: { destinations: res.items } } as unknown as FederationMessagingDestinationResult;
+  if (operation.kind === "request" && operation.request.operation === "list_messaging_attachments") {
+    return requestNativeMessagingOriginals(client, operation.request);
   }
-  if (operation.kind === "request") {
-    const req = operation.request as unknown as { platform?: string; channelId?: string; text?: string; input?: string };
-    const target = { platform: req.platform ?? "default", channelId: req.channelId ?? "default" };
-    const r = await client.command({
-      ...admission(client.peer), tag: "messaging.deliver", target,
-      typedInput: { input: req.text ?? req.input ?? "" },
-    });
-    return { ok: r.outcome === "completed", data: {} } as unknown as FederationMessagingDestinationResult;
+  const source = operation.kind === "request" ? operation.request.context : operation.context;
+  const context = omitUndefinedFields({
+    thread: { backend: source.backend, threadId: source.threadId },
+    turnId: source.turnId, causalMessagingSource: source.causalMessagingSource,
+    causalMessagingAmbiguous: source.causalMessagingAmbiguous, messagingTurn: source.messagingTurn,
+  });
+  const call = destinationCall(operation);
+  if ("query" in call) {
+    const response = await client.read({ tag: "messaging.destinations", selector: { lookup: { context, query: call.query } } });
+    if (!response.reply) throw new CommandError(E.ERR_PROFILE_UNSUPPORTED);
+    const result = unpackDestination(response.reply);
+    if (operation.kind !== "request" && (!("allowed" in result) || (operation.kind === "discover" && result.allowed))) {
+      throw new CommandError(E.ERR_INVALID_REQUEST);
+    }
+    return result;
   }
-  const dest = { platform: operation.check.backend, channelId: operation.check.threadId };
-  const binding = await client.read({ tag: "messaging.binding", selector: dest });
-  return { allowed: binding.status !== "denied" } as unknown as FederationMessagingDestinationResult;
+  const receipt = await client.command({
+    ...admission(client.peer), tag: "messaging.deliver",
+    target: { platform: "retained", channelId: source.threadId, bindingId: source.backend },
+    typedInput: { input: call.action.kind, delivery: { context, action: call.action } },
+  });
+  if (receipt.tag !== "messaging.deliver" || receipt.outcome !== "completed" || !receipt.result?.reply) {
+    throw new CommandError(E.ERR_PROFILE_UNSUPPORTED);
+  }
+  return unpackDestination(receipt.result.reply);
 }
 
 export async function requestNativeMessagingOriginals(

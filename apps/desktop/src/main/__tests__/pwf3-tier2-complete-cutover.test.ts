@@ -5,7 +5,8 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { commands, queries, type ResourceRef } from "@pwragent/shared/contracts/pwf3-registry";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { createDesktopPlatformHandlers } from "../federation/pwf3-desktop-platform-handlers";
-import { requestNativeOutpostHostPolicy } from "../federation/pwf3-desktop-remote-services";
+import type { FederationMessagingDestinationOperation as DestinationOperation } from "../federation/federation-messaging-tools";
+import { requestNativeMessagingDestination, requestNativeOutpostHostPolicy } from "../federation/pwf3-desktop-remote-services";
 import { buildDesktopPlatformServices } from "../federation/pwf3-desktop-owner-bindings";
 import { prepareDesktopTurnInput } from "../federation/federation-turn-input-attachments";
 import { network } from "./helpers/pwf3-desktop-network";
@@ -223,4 +224,41 @@ it("recovers multi-file attachment batches after a lost commit reply and rebinds
   expect(statusCalls).toContain("tx-one.txt");
   expect(committedOnOwner.get("tx-one.txt")?.sessionGen).toBe(2);
   expect(committedOnOwner.get("tx-two.txt")?.sessionGen).toBe(2);
+});
+
+it.each([false, true])("asks the retained owner for discovery, authorization and delivery (routed=%s)", async routed => {
+  const { client, owner, viewer, gateway, legacy } = await network(routed);
+  for (const node of [owner, viewer, gateway]) node?.caps.push("messaging_destinations");
+  const context = {
+    backend: "codex" as const, threadId: "t", turnId: "turn", requestingInstanceId: "spoof", containedPeer: true,
+    causalMessagingSource: { ownerId: "provider", requestId: "event", instanceId: "owner" },
+  };
+  const resolve = vi.fn(async (source: string, operation: DestinationOperation) => {
+    expect(source).toBe("viewer");
+    const current = operation.kind === "request" ? operation.request.context : operation.context;
+    expect(current).toEqual({ backend: "codex", threadId: "t", turnId: "turn", causalMessagingSource: context.causalMessagingSource });
+    if (operation.kind === "discover") return { allowed: false, visibleTools: ["send_private_response"] };
+    if (operation.kind === "authorize") {
+      expect(operation.check.arguments).toEqual({ executionMode: "full-access", includeRemote: true, pinned: true });
+      return { allowed: false, permission: "thread.execution.full_access" };
+    }
+    expect(operation.request.args).toEqual({ text: "hello", awaitReply: true });
+    return { ok: true, data: { channel: "slack", deliveredAt: 10, recipient: { platformUserId: "actor" }, outcome: "delivered" } } as const;
+  });
+  Object.assign(owner.desktop, { messagingDestinations: { resolve } });
+  const discover = () => requestNativeMessagingDestination(client, {
+    kind: "discover", context, tools: [{ tool: "send_private_response", category: "messaging_context" }],
+  });
+  expect(await discover()).toEqual({ allowed: false, visibleTools: ["send_private_response"] });
+  expect(await requestNativeMessagingDestination(client, {
+    kind: "authorize", context, check: { tool: "mutate_thread", category: "thread_inspection", threadId: "t", backend: "codex",
+      arguments: { executionMode: "full-access", pinned: false, targets: [{ instanceId: "elsewhere" }] } },
+  })).toEqual({ allowed: false, permission: "thread.execution.full_access" });
+  expect(await requestNativeMessagingDestination(client, {
+    kind: "request", request: { context, operation: "send_private_response", args: { text: "hello", awaitReply: true } },
+  })).toMatchObject({ ok: true, data: { outcome: "delivered", recipient: { platformUserId: "actor" } } });
+  owner.caps.splice(owner.caps.indexOf("messaging_destinations"), 1);
+  await expect(discover()).rejects.toThrow();
+  expect(resolve).toHaveBeenCalledTimes(3);
+  expect(legacy).not.toHaveBeenCalled();
 });

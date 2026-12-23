@@ -461,6 +461,11 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           }
         }
         if ((request.tag === "thread.skills" || request.tag.startsWith("files.")) && !host.permissions().filePull) return false;
+        if (request.tag === "messaging.deliver" && "typedInput" in request && request.typedInput.delivery) {
+          if (!caps.includes("messaging_destinations")) return false;
+          if (request.typedInput.delivery.action.kind === "send_messaging_file"
+            && (!caps.includes("messaging_files") || !host.permissions().filePush)) return false;
+        }
         if (request.tag.startsWith("pty.") && !host.permissions().remoteShells) return false;
         if (request.tag.startsWith("tcp.") && !host.permissions().portForwarding) return false;
         if (request.tag.startsWith("handoff.")) {

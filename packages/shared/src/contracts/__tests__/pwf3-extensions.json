@@ -13,9 +13,12 @@
   "directory": "rIvkn1GyzV7jr8Nbar1sKUoxEXlgVv0ArBpQIGren0I=",
   "domain.read/navigation.workspace": "gZzRYs7frIjMHktlX+ZwkoRQVuZlOuC8iLtdcbz3weI=",
   "domain.read/search.metadata": "CrfJJxfmYjV4WMXno7P72Ksl0L741sI/80i7aHBKOy8=",
-  "events.subscribe/command": "d+VxY9/wV4Ht1KmEyHuaLGbgxT7R/zqmN/olffSDyKU=",
+  "events.subscribe/command": "9pnNjaIYGan/KG5KOM3J57zDvGKAPk56yjoODnwbscY=",
   "events.subscribe/dashboard": "6P7O4y9Mf3/FVyAQQzEmM94m8kfqhQncxpYb/CesiBo=",
   "thread.subscribe/thread": "AK2NgEiz3RVYuXqk7tHbm/51f2C4lNK9CBsGLSNZCKY=",
   "resource.prepare": "U0WTfu37KE7kqCOo8aBOpn/evZ7e78xASHg+6fC4ESY=",
-  "thread.history": "cMvKC3OtCiiF2doUJvFn2+dcot80fJv1Hcru9qVHPKA="
+  "thread.history": "cMvKC3OtCiiF2doUJvFn2+dcot80fJv1Hcru9qVHPKA=",
+  "command.dispatch/messaging.deliver": "5kiIi8AKInq00Kzl0/tX3N0blBY6L4DLNtE/QU1BQ8g=",
+  "command.receipt/messaging.deliver": "wzkLCYyycH5H/xvvndCw211bkQpqqKky6zFX5yhR0jY=",
+  "domain.read/messaging.destinations": "Uk8FJw6qO990Mt9vRXH+U3UcDmEehcyWk0U5IJF9SuU="
 }

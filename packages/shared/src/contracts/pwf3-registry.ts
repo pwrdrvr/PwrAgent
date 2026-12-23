@@ -13,6 +13,7 @@ import { FACTORY_BUILDER_ISOLATION } from "./durable-turn-requests";
 import { QUEUED_DISPLAY_TEXT_MAX_RAW } from "../queued-display-text";
 import { acpRuntime, runtime, selection, selectionRequest } from "./pwf3-selected-detail";
 import { family, familyOptions, pricing } from "./pwf3-pricing";
+import { deliveryAction, destinationQuery, destinationReply } from "./pwf3-messaging";
 import { accounting, coverage } from "./pwf3-accounting";
 import { NAVIGATION_ATTENTION_SCOPES, NAVIGATION_GIT_FILTER_KINDS } from "./navigation";
 import { THREAD_SEARCH_SCOPE_NAMES, THREAD_SEARCH_MATCH_REASON_KINDS } from "./thread-search";
@@ -763,7 +764,8 @@ function buildQueries() {
     "tcp.services": query(11, 128n)(row({ ...page, thread: opt(threadKey) }), list(row({ serviceId: id, name: id, port: positive }))),
     "messaging.pdf": messaging(destination, flag),
     "messaging.platforms": messaging(listing, list(state)),
-    "messaging.destinations": messaging(listing, list(destination)),
+    "messaging.destinations": messaging(row({ ...page, lookup: opt(row({ context: originalContext, query: destinationQuery })) }),
+      row({ items: array(destination, 200), nextCursor: opt(cursor), reply: opt(destinationReply) })),
     "messaging.binding": messaging(destination, state),
     "admin.workspace": admin(directory, flag),
     "admin.applications": admin(listing, list(named)),
@@ -1178,7 +1180,8 @@ function buildCommands() {
     "handoff.import": receiveHandoff(ownerTarget, row({
       handoffId: id, file: pushedFile, targetRepositoryPath: opt(text(4096, 1)), automatedInitiator: opt(bool),
     }), handoffResult),
-    "messaging.deliver": deliver(destination, row(message)),
+    "messaging.deliver": deliver(destination, row({ ...message, delivery: opt(row({ context: originalContext, action: deliveryAction })) }),
+      row({ revision, reply: opt(destinationReply) })),
     "file.push": command(2, 512n)(ownerTarget, row({ ref: row({ ...resourceIdentity, purpose: lit("filePush") }) }),
       pushedFile),
     "messaging.exportOriginal": deliver(originalContext, row({ attachmentId: id, receiptId: id }), original),
@@ -1494,6 +1497,11 @@ function buildRegistry() {
     });
   for (const tag of Object.keys(queries) as QueryTag[]) {
     const q = queries[tag];
+    if (tag === "messaging.destinations") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        selector.lookup ? { profileVersion: 2 } : {});
+      continue;
+    }
     if (tag === "admin.hostPolicy") {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
         selector.facts ? { additionalProfiles: [[2, 5]] } : {});
@@ -1542,6 +1550,10 @@ function buildRegistry() {
       } : undefined;
     }
     register("command.dispatch", profileId, mask, dispatch, receipt, shared, v => {
+      if (tag === "messaging.deliver" && "delivery" in v.typedInput && typeof v.typedInput.delivery === "object") {
+        return { profileVersion: 2, requiredGrantScopes: mask
+          | (v.typedInput.delivery.action.kind === "send_messaging_file" ? Pwf3GrantScope.SCOPE_BLOB_WRITE : 0n) };
+      }
       const gate = turnGate(v.target);
       if (tag === "turn.start") {
         const files = "durableFiles" in v.target;

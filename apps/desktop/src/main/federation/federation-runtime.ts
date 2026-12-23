@@ -7162,11 +7162,7 @@ export class DesktopFederationRuntime {
                 },
               },
               messagingDestinations: {
-                destinations: async viewer => {
-                  const res = await handleFederationMessagingDestination({ kind: "list_destinations" } as unknown as FederationMessagingDestinationOperation, viewer, this.peerRole(viewer) === "contained");
-                  const list = (res as { data?: { destinations?: Array<{ platform: string; channelId: string; bindingId?: string }> } }).data?.destinations ?? [];
-                  return list;
-                },
+                resolve: (viewer, operation) => handleFederationMessagingDestination(operation, viewer, this.peerRole(viewer) === "contained"),
               },
               recents: { listModelSettingsRecents, recordModelSettingsRecent },
               messagingPlatforms: async () => await messagingPlatformStatusReader?.() ?? [],

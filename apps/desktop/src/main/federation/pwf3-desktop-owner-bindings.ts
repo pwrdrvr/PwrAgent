@@ -60,6 +60,8 @@ export interface DesktopMessagingOriginalsPorts {
 }
 
 export interface DesktopMessagingDestinationPorts {
+  resolve?(viewer: string, operation: import("./federation-messaging-tools").FederationMessagingDestinationOperation):
+    Promise<import("./federation-messaging-tools").FederationMessagingDestinationResult>;
   destinations?(viewer: string): Promise<readonly Destination[]>;
   binding?(viewer: string, destination: Destination): Promise<{ id: string; status: string; version: string | number }>;
   deliver?(viewer: string, destination: Destination, input: CommandInput<"messaging.deliver">): Promise<boolean>;
@@ -1391,6 +1393,8 @@ export function buildDesktopPlatformServices(params: {
           threadId: dest.channelId,
         });
       },
+      resolve: (operation, caller) => desktop.messagingDestinations?.resolve
+        ? desktop.messagingDestinations.resolve(caller.authenticatedOrigin, operation) : unsupported(),
       destinations: caller => desktop.messagingDestinations?.destinations
         ? desktop.messagingDestinations.destinations(caller.authenticatedOrigin) : unsupported(),
       binding: (dest, caller) => desktop.messagingDestinations?.binding

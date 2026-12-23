@@ -1,4 +1,4 @@
-import { expect, it, onTestFinished } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { decodeCbor, encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { decodeNativeRequest, decodeNativeResponse, encodeNativeRequest, encodeNativeResponse } from "@pwragent/federation/pwf3-transport/native-rpc";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
@@ -8,6 +8,9 @@ import { commands, queries, PeerRole, ProfileId, type Dispatch, type DomainRead 
 import type { Descriptor } from "@pwragent/shared/contracts/pwf3-schema";
 import { SqliteCommandReceiptStore } from "@pwragent/sqlite-storage/pwf3-command-receipt-store";
 import { DomainDispatcher, type OwnerCommands, type OwnerQueries } from "../app-server/pwf3-domain-dispatch";
+import { FEDERATION_CAPABILITIES } from "@pwragent/shared/contracts/federation";
+import * as adapter from "../federation/pwf3-desktop-domain-adapter";
+import { network } from "./helpers/pwf3-desktop-network";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
 
 // An independent minimum record for each registered shape. This matrix tests
@@ -124,3 +127,50 @@ it("dispatches every command once, then retries and recovers the exact receipt f
     }
   }
 });
+
+it.each([false, true])("transports every selector, command and receipt to the owner (routed=%s)", async routed => {
+  const calls: unknown[] = [];
+  const reads = Object.fromEntries(Object.entries(queries).map(([tag, q]) => [
+    port(tag), async (selector: unknown) => {
+      calls.push([tag, selector]);
+      return sample(q.result.describe());
+    },
+  ])) as unknown as OwnerQueries;
+  const writes = Object.fromEntries(Object.keys(commands).map(tag => [
+    port(tag), async (target: unknown, input: unknown) => {
+      calls.push([tag, target, input]);
+      return { state: "completed", outcome: "completed" };
+    },
+  ])) as unknown as OwnerCommands;
+  const install = vi.spyOn(adapter, "createDesktopDomainDispatcher").mockImplementation(
+    options => new DomainDispatcher(options.owner, options.store, reads, writes),
+  );
+  onTestFinished(() => { install.mockRestore(); });
+  const graph = await network(routed, false, undefined, undefined, undefined, true);
+  for (const node of [graph.viewer, graph.gateway, graph.owner]) {
+    if (!node) continue;
+    node.caps.push(...FEDERATION_CAPABILITIES);
+    Object.assign(node.permissions, { remoteShells: true, portForwarding: true, filePush: true });
+  }
+  const { domain } = graph.client;
+  const signal = AbortSignal.timeout(30000);
+  for (const [tag, q] of Object.entries(queries)) {
+    const selector = sample(q.selector.describe());
+    const response = await domain.read({ tag, selector } as DomainRead, 5000, signal);
+    expect(response, tag).toEqual({ ok: true, value: sample(q.result.describe()) });
+    expect(calls.splice(0)).toEqual([[tag, selector]]);
+  }
+  for (const [tag, c] of Object.entries(commands)) {
+    const target = sample(c.target.describe());
+    const typedInput = sample(c.input.describe());
+    const key = { tag, owner: "owner", requestId: tag, target };
+    const command = { ...key, typedInput, createdAtMs: BigInt(Date.now()), payloadHash: new Uint8Array(32) } as Dispatch;
+    command.payloadHash = await commandHash(command, encodeCbor);
+    const receipt = await domain.dispatch(command, 5000, signal);
+    expect(receipt, tag).toMatchObject({ ok: true, value: { ...key, state: "completed", outcome: "completed" } });
+    expect(await domain.dispatch(command, 5000, signal), tag).toEqual(receipt);
+    expect(await domain.receipt(key as Dispatch, 5000, signal), tag).toEqual(receipt);
+    expect(structuredClone(calls.splice(0))).toEqual(structuredClone([[tag, target, typedInput]]));
+  }
+  expect(graph.legacy).not.toHaveBeenCalled();
+}, 35000);

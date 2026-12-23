@@ -21,6 +21,8 @@ import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import type { OwnerContext, QueryResult } from "../app-server/pwf3-domain-dispatch";
 import type { DesktopOwnerStorage } from "../storage/desktop-overlay-store";
 import { PerKeyAsyncLock } from "../util/per-key-async-lock";
+import { destinationOperation, packDestination } from "./pwf3-destinations";
+import type { FederationMessagingDestinationOperation, FederationMessagingDestinationResult } from "./federation-messaging-tools";
 import { local, page, revision, omitUndefinedFields, type DesktopServices, type PlatformReads, type PlatformWrites } from "./pwf3-desktop-domain-adapter";
 import { runReviewedTodoStart, type ReviewedTodoWorkflow } from "./pwf3-todo-start";
 import type { ChangeTarget, createDesktopEventPublisher } from "./pwf3-desktop-event-publisher";
@@ -239,6 +241,7 @@ export interface DesktopPlatformServices extends DesktopServices {
     import(input: Input<"handoff.import">, caller: Write): Promise<Result<"handoff.import">>;
   };
   messaging: {
+    resolve?(operation: FederationMessagingDestinationOperation, caller: Read | Write): Promise<FederationMessagingDestinationResult>;
     originals?(selector: Selector<"messaging.originals">, caller: Read): Promise<QueryResult<"messaging.originals">>;
     exportOriginal?(context: Selector<"messaging.originals">["context"], input: Input<"messaging.exportOriginal">,
       caller: Write): Promise<Result<"messaging.exportOriginal">>;
@@ -616,7 +619,14 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
     },
     ptySnapshot: (s, c) => terminalSnapshot(d, c.authenticatedOrigin, s.sessionId, s.lease, s.lastOutputSeq),
     messagingPdf: async (s, c) => ({ enabled: await messaging.supportsPdf(s, c) }),
-    messagingDestinations: async (s, c) => page([...await messaging.destinations(c)], s),
+    async messagingDestinations(s, c) {
+      if (!s.lookup) return page([...await messaging.destinations(c)], s);
+      if (!messaging.resolve || s.cursor || s.limit) reject(E.ERR_INVALID_REQUEST);
+      const { context: { thread, ...facts }, query } = s.lookup;
+      const result = await messaging.resolve(destinationOperation({ ...facts, ...local(thread) }, query), c);
+      if (query.kind === "discover" && "allowed" in result && result.allowed) reject();
+      return { items: [], reply: packDestination(result) };
+    },
     messagingBinding: async (s, c) => status(await messaging.binding(s, c)),
     adminWorkspace: async (s, c) => ({ enabled: await d.workspace.available(s.dirId, c) }),
     adminCapture: async (_, c) => status(await host.capture(c)),
@@ -976,7 +986,16 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       d.recordCreation(c.threadAuthority, { backend: result.backend, threadId: result.threadId });
       return { ...completed, result };
     },
-    messagingDeliver: (t, i, c, w) => confirm(d.messaging.deliver({ ...t, ...i }, { ...c, ...w })),
+    async messagingDeliver(t, i, c, w) {
+      if (!i.delivery) return confirm(d.messaging.deliver({ ...t, ...i }, { ...c, ...w }));
+      const { context: { thread, ...facts }, action } = i.delivery;
+      if (!d.messaging.resolve || i.resources || i.input !== action.kind || t.platform !== "retained"
+        || t.channelId !== thread.threadId || t.bindingId !== thread.backend) return failed;
+      const operation = destinationOperation({ ...facts, ...local(thread) }, action);
+      const reply = packDestination(await d.messaging.resolve(operation, { ...c, ...w }));
+      if (reply.kind === "permission") return failed;
+      return { ...completed, result: { revision: revision([w.workId, action.kind]), reply } };
+    },
     async messagingExportOriginal(t, i, c, w) {
       local(t.thread);
       if (!d.messaging.exportOriginal) return failed;
