@@ -254,7 +254,8 @@ the `evals` package.
 Use `pnpm --filter @pwragent/desktop typecheck`
 for desktop and its dependencies, or run an individual package's typecheck
 script. Add workspace projects to `tsconfig.typecheck.json` and declare their
-direct TypeScript references in the consuming configs.
+direct TypeScript references in the consuming configs. `evals` is the exception:
+`scripts/typecheck.mjs` runs it separately because nothing references it.
 
 Workspace packages emit declarations and build state to their local
 `node_modules/.cache/pwragent-typecheck/` directories. Project references

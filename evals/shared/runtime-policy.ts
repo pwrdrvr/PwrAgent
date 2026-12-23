@@ -1,6 +1,6 @@
 import { createOutpostRuntimePolicy, type OwnerRuntimePolicy } from "@pwragent/desktop-main/owner-runtime-policy";
 
-/** Agent network stays off in every eval, so callers cannot set it. */
+/** Agent network stays off in every sandboxed eval, so callers cannot set it. */
 export type EvalRuntimePolicyOverrides = Omit<Partial<OwnerRuntimePolicy>, "agentNetworkByMode">
   & { agentNetworkByMode?: never };
 
@@ -13,6 +13,8 @@ export type EvalRuntimePolicyOverrides = Omit<Partial<OwnerRuntimePolicy>, "agen
  *
  * Codex keys network by sandbox: `default` covers read-only and `auto` covers
  * workspace-write, so both must be off even when only one mode is allowed.
+ * Neither covers `danger-full-access`: a matrix run with `--allow-full-access`
+ * has no sandbox, so its full-access reviewers can reach the network.
  */
 export function createEvalRuntimePolicy(
   overrides: EvalRuntimePolicyOverrides,

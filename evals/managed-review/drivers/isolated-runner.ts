@@ -44,6 +44,7 @@ import {
   isAppStateInitialized,
 } from "@pwragent/desktop-main/storage/desktop-state-lifecycle";
 import { issueProviderDiscoveryPermit } from "@pwragent/desktop-main/settings/provider-discovery-permit";
+import type { OwnerRuntimePolicy } from "@pwragent/desktop-main/owner-runtime-policy";
 import { createHeadlessOwnerHostServices } from "@pwragent/desktop-main/headless/owner-host-services";
 import {
   disposeOwnerServices,
@@ -393,7 +394,7 @@ async function main(): Promise<void> {
     ]),
   ];
 
-  const runtimePolicy = {
+  const runtimePolicy: OwnerRuntimePolicy = {
     ...basePolicy,
     codexProtectedRoots: mergedProtectedRoots,
     codexReadOnlyRoots: mergedReadOnlyRoots,
