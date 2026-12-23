@@ -187,6 +187,7 @@ import type {
   ServiceThread,
   ServiceUiRequest,
   ServiceUiResponse,
+  ThreadServer,
   ThreadService,
 } from "@pwragent/shared/contracts/federation-services";
 import {
@@ -199,6 +200,7 @@ import {
   forwardedLinkUrl, parseServiceLink, SERVICE_MIN_PORT, serviceForLink, threadNamesLoopbackPort,
 } from "./federation-service-links";
 import { FederationServiceForwarder } from "./federation-service-forwarder";
+import { ThreadServers, THREAD_SERVER_SCAN_MS } from "./thread-servers";
 import { serviceDataEnvelope } from "./federation-service-stream";
 import { pullDesktopMarkdown, FederationFilePullReader, FILE_PULL_MARKDOWN_METHOD, FILE_RESOLVE_TRANSCRIPT_METHOD, readFederatedAcpSkills, resolveFilePullThread } from "./federation-file-pull";
 import type {
@@ -1525,6 +1527,13 @@ type FactoryPeerHandler = {
   ) => Promise<FactoryControlThreadContinuationResult>;
 };
 
+/** The thread whose ports a window shows. */
+type ServiceView = {
+  viewId: string; instanceId: string; thread: ServiceThread;
+  /** The remote owner's last answer; `found` is undefined when it cannot tell. */
+  servers?: { at: number; found?: ThreadServer[] };
+};
+
 /** Covers the owner's transcript search and its probe of the port. */
 const SERVICE_LINK_TIMEOUT_MS = 20_000;
 
@@ -2188,7 +2197,7 @@ export class DesktopFederationRuntime {
     log: (event, fields) => log.info("outpost model proxy", { event, ...fields }),
     onStatusChanged: () => this.publishHealthChanged(),
   });
-  private readonly serviceViews = new Map<number, { viewId: string; instanceId: string; thread: ServiceThread }>();
+  private readonly serviceViews = new Map<number, ServiceView>();
   private readonly pendingServiceLists = new Map<string, {
     key: string;
     instanceId: string;
@@ -4699,23 +4708,30 @@ export class DesktopFederationRuntime {
     return localBackendOperations(() => this.factoryPeerHandler);
   }
 
+  /** Federation's own listeners, which no thread may forward or stop. */
+  private readonly controlPorts = (): number[] => {
+    const ports = new Set<number>([
+      getDesktopSettingsService().readFederationConfig().listenPort ?? 47830,
+    ]);
+    for (const port of this.outpostModelProxyManager.activeAndConfiguredPorts()) {
+      ports.add(port);
+    }
+    return [...ports];
+  };
+
+  private readonly threadServers = new ThreadServers({ blockedPorts: () => this.controlPorts() });
+
   threadServices(): FederationServices {
     this.services ??= new DesktopThreadServices({
       instanceId: this.ensureLocalInstanceId(),
       allowForwarding: () => this.receiverPermissions().portForwarding,
-      blockedPorts: () => {
-        const ports = new Set<number>([
-          getDesktopSettingsService().readFederationConfig().listenPort ?? 47830,
-        ]);
-        for (const port of this.outpostModelProxyManager.activeAndConfiguredPorts()) {
-          ports.add(port);
-        }
-        return [...ports];
-      },
+      blockedPorts: this.controlPorts,
+      servers: this.threadServers,
       threadExists: async (thread) => await getDesktopBackendRegistry().isThreadActiveForService(thread),
-      threadNamesPort: (thread, port) => {
+      threadNamesPort: async (thread, port) => {
+        if (await this.threadServers.listens(thread, port)) return true;
         const registry = getDesktopBackendRegistry();
-        return threadNamesLoopbackPort(port, {
+        return await threadNamesLoopbackPort(port, {
           readTerminals: () => registry.readThreadTerminalScreens(thread),
           readPage: async (before) => (await registry.readThread({
             ...thread, ...(before ? { before } : {}), limit: 100, viewOnly: true, includeAccounting: false,
@@ -4874,6 +4890,19 @@ export class DesktopFederationRuntime {
         this.threadServices().remove(thread, input.serviceId);
       }
     }
+    if (input.action === "stop_server") {
+      const { serverId, port } = input;
+      if (typeof serverId !== "string" || !Number.isInteger(port)) throw new Error("Select a server to stop.");
+      if (rpc) {
+        await rpc.request({ method: FEDERATION_SERVICE_METHODS.stopServer, params: { ...thread, serverId, port }, timeoutMs: SERVICE_LINK_TIMEOUT_MS });
+      } else {
+        await this.threadServers.stop(thread, serverId, port!);
+      }
+      if (view) view.servers = undefined;
+      assertViewing();
+    }
+    const finding = view && (input.discover || input.action === "stop_server")
+      ? this.findThreadServers(view, rpc) : undefined;
     let services: ThreadService[];
     try {
       services = rpc
@@ -4909,12 +4938,14 @@ export class DesktopFederationRuntime {
       }
     }
     const forwards = this.serviceForwarder.list(windowId, instanceId, thread).filter((forward) => forward.localPort > 0);
-    // Most threads advertise nothing; their viewers poll without reading
+    const servers = await finding;
+    const found = servers && { servers };
+    // Most threads have no ports; their viewers poll without reading
     // permissions or peers.
-    if (!services.length) return { services, forwards };
+    if (!services.length && !servers?.length) return { services, forwards, ...found };
     if (remote) {
       const allowed = remotePeer?.receiverPermissions?.portForwarding;
-      return { services, forwards, forwarding: allowed === undefined ? "unknown" : allowed ? "allowed" : "blocked" };
+      return { services, forwards, ...found, forwarding: allowed === undefined ? "unknown" : allowed ? "allowed" : "blocked" };
     }
     // The owner shows which peers hold a lease, so its operator can see that
     // a port is in use. Lease state is in memory; this reads no storage.
@@ -4935,9 +4966,32 @@ export class DesktopFederationRuntime {
     return {
       services,
       forwards,
+      ...found,
       forwarding: this.receiverPermissions().portForwarding ? "allowed" : "blocked",
       inbound,
     };
+  }
+
+  /** The viewed thread's running servers, or undefined when its owner cannot tell. */
+  private async findThreadServers(
+    view: ServiceView,
+    rpc: FederationRpcEndpoint | undefined,
+  ): Promise<ThreadServer[] | undefined> {
+    if (!rpc) return await this.threadServers.list(view.thread);
+    // The owner scans no more often than this, so asking sooner learns nothing.
+    if (view.servers && Date.now() - view.servers.at < THREAD_SERVER_SCAN_MS) return view.servers.found;
+    let found: ThreadServer[] | undefined;
+    try {
+      const reply = await rpc.request<ThreadServer[]>({
+        method: FEDERATION_SERVICE_METHODS.listServers, params: view.thread, timeoutMs: SERVICE_LINK_TIMEOUT_MS,
+      });
+      found = Array.isArray(reply) ? reply.slice(0, 64).filter((server) => typeof server?.serverId === "string"
+        && Number.isInteger(server.port) && typeof server.command === "string") : undefined;
+    } catch {
+      // An owner without this answers `method_not_found`. Declared ports still show.
+    }
+    view.servers = { at: Date.now(), found };
+    return found;
   }
 
   private assertPeerForwards(peer: FederationPeerSummary | undefined): void {

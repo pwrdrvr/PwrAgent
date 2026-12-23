@@ -8,6 +8,7 @@ import {
   type OwnedChildProcess,
 } from "../process-tree.js";
 import { resolveCanonicalWorkspacePath } from "./acp-client-request-handler.js";
+import { threadProcessEnv } from "../child-process-env.js";
 import { resolveHostSpawnEnv } from "../host-spawn-env.js";
 
 export const MAX_LIVE_ACP_CLIENT_TERMINALS = 16;
@@ -282,6 +283,8 @@ type TerminalRecord = {
 };
 
 export type AcpClientTerminalHostOptions = {
+  /** With the session, names the thread in each command's environment. */
+  backendId?: string;
   spawn?: AcpClientTerminalSpawn;
   maxLiveTerminals?: number;
   maxUnreleasedTerminals?: number;
@@ -301,6 +304,7 @@ export class AcpClientTerminalHost {
   private readonly maxRetainedTerminals: number;
   private readonly maxGlobalRetainedBytes: number;
   private readonly now: () => number;
+  private readonly backendId?: string;
   private readonly explicitBaseEnv?: NodeJS.ProcessEnv;
   private readonly resolveBaseEnv?: AcpClientTerminalHostOptions["resolveBaseEnv"];
   private onTerminalChange?: (event: AcpClientTerminalChangeEvent) => void;
@@ -310,6 +314,7 @@ export class AcpClientTerminalHost {
 
   constructor(options: AcpClientTerminalHostOptions = {}) {
     this.spawnProcess = options.spawn ?? spawn;
+    this.backendId = options.backendId;
     this.maxLiveTerminals = options.maxLiveTerminals ?? MAX_LIVE_ACP_CLIENT_TERMINALS;
     this.maxUnreleasedTerminals = options.maxUnreleasedTerminals ?? MAX_UNRELEASED_ACP_CLIENT_TERMINALS;
     this.maxRetainedTerminals = options.maxRetainedTerminals ?? MAX_RETAINED_ACP_CLIENT_TERMINALS;
@@ -397,7 +402,10 @@ export class AcpClientTerminalHost {
 
     const byteLimit = clampOutputByteLimit(request.outputByteLimit);
     const terminalId = `acp-term-${randomUUID()}`;
-    const env = buildTerminalChildEnv(baseEnv, request.env);
+    const env = {
+      ...buildTerminalChildEnv(baseEnv, request.env),
+      ...(this.backendId ? threadProcessEnv({ backend: this.backendId, threadId: request.sessionId }) : {}),
+    };
     const args = request.args ?? [];
     const child = this.spawnProcess(request.command, args, {
       cwd: resolved.canonicalPath,

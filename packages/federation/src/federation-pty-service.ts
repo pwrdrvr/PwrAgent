@@ -197,6 +197,7 @@ export type FederationPtyProcess = {
 
 export type FederationPtySpawn = (params: {
   cwd?: string;
+  thread: { backend: AppServerBackendKind; threadId: string };
   cols: number;
   rows: number;
 }) => Promise<{
@@ -545,6 +546,7 @@ export class FederationPtyService {
       if (this.options.allowOpen?.() === false) throw new Error("This machine does not allow remote shells.");
       spawned = await this.options.spawnPty({
         cwd,
+        thread: { backend: request.backend, threadId },
         cols: clampTerminalColumns(request.cols),
         rows: clampTerminalRows(request.rows),
       });

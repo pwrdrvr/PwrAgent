@@ -510,6 +510,16 @@ describe("resolveTerminalShell", () => {
     },
   );
 
+  it.each([
+    ["codex:thread-a", { PWRAGENT_BACKEND: "codex", PWRAGENT_THREAD_ID: "thread-a" }],
+    ["acp:gemini:session-1", { PWRAGENT_BACKEND: "acp:gemini", PWRAGENT_THREAD_ID: "session-1" }],
+  ])("names the thread %s in its shell's environment, so a server started there is found", async (threadKey, env) => {
+    const spawn = vi.fn((..._args: Parameters<typeof import("node-pty").spawn>) => fakePty());
+    const service = new IntegratedTerminalService({ loadNodePty: async () => ({ spawn }) });
+    await service.createOrAttach({ threadKey, cwd: os.tmpdir(), cols: 80, rows: 24 }, fakeWebContents());
+    expect(spawn.mock.calls[0]![2].env).toMatchObject(env);
+  });
+
   it("reports native node-pty load failures without creating a session", async () => {
     const service = new IntegratedTerminalService({
       loadNodePty: async () => {

@@ -26,6 +26,7 @@ import type {
   IntegratedTerminalSetPanelHiddenRequest,
   IntegratedTerminalWriteRequest,
 } from "../../shared/integrated-terminal";
+import { parseThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import { getMainLogger } from "../log";
 import {
   clampTerminalColumns,
@@ -33,7 +34,7 @@ import {
   PtyResizeCoalescer,
 } from "./pty-resize";
 import { getDesktopSettingsService } from "../settings/desktop-settings-singleton";
-import { buildPwrAgentChildProcessEnv } from "../child-process-env";
+import { buildPwrAgentChildProcessEnv, threadProcessEnv } from "../child-process-env";
 import { resolveBundledClaudeExecutable } from "../claude/claude-bundled-executable";
 import { resolveClaudeExecutable } from "../claude/claude-executable";
 import { resolvePwragentRoot } from "../profile";
@@ -428,6 +429,7 @@ export class IntegratedTerminalService {
         // A resumed terminal starts where it was launched, not wherever the
         // pane happens to suggest.
         cwd: archived?.summary.cwd ?? request.cwd,
+        thread: parseThreadIdentityKey(threadKey),
         cols: request.cols,
         rows: request.rows,
         platform: this.platform,
@@ -1021,6 +1023,8 @@ export type SpawnedTerminalPty = {
  */
 export async function spawnTerminalPty(params: {
   cwd?: string;
+  /** Named in the shell's environment, so a server it starts can be traced to the thread. */
+  thread?: { backend: string; threadId: string };
   cols: number;
   rows: number;
   platform?: NodeJS.Platform;
@@ -1062,7 +1066,7 @@ export async function spawnTerminalPty(params: {
     env: buildPwrAgentChildProcessEnv(env, {
       TERM: "xterm-256color",
       COLORTERM: "truecolor",
-    }),
+    }, params.thread && threadProcessEnv(params.thread)),
   });
   return { pty, shell, ...directory };
 }

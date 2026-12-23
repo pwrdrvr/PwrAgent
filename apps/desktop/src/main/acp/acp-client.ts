@@ -879,6 +879,7 @@ export class AcpAgentClient {
     this.dialect = resolveAcpDialect(options.backendId);
     this.clientTerminals = options.clientTerminalHost ?? new AcpClientTerminalHost({
       now: this.now,
+      backendId: options.backendId,
       ...(options.terminalBaseEnv ? { baseEnv: options.terminalBaseEnv } : {}),
       ...(options.resolveTerminalBaseEnv ? { resolveBaseEnv: options.resolveTerminalBaseEnv } : {}),
     });

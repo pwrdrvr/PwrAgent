@@ -1110,4 +1110,47 @@ describe("federation thread-services IPC cancellation", () => {
       await harness.close();
     }
   });
+
+  it("asks an owner for running servers only when a visible window polls, at most every 10 seconds", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const harness = createHarness();
+    const event = makeSender(1);
+    const server = { serverId: "200:start", port: 3000, command: "node" };
+    const calls: string[] = [];
+    let answer: () => unknown = () => [server, { serverId: 1, port: "x" }];
+    vi.spyOn(harness.internals, "rpcFor").mockReturnValue({
+      request: async <T>({ method }: { method: string; params: unknown }): Promise<T> => {
+        calls.push(method);
+        return (method === FEDERATION_SERVICE_METHODS.listServers ? answer() : []) as T;
+      },
+    });
+    const target = { viewId: "view-1", backend: "codex" as const, threadId: "thread-1", instanceId: REMOTE_OWNER };
+    const scans = () => calls.filter((method) => method === FEDERATION_SERVICE_METHODS.listServers).length;
+    try {
+      const hidden = await harness.handleCall(event, { action: "watch", ...target, discover: false });
+      expect([hidden, scans()]).toEqual([{ services: [], forwards: [] }, 0]);
+      for (let second = 0; second < 30; second += 3) {
+        await expect(harness.handleCall(event, { action: "watch", ...target, discover: true }))
+          .resolves.toEqual({ services: [], forwards: [], servers: [server], forwarding: "allowed" });
+        vi.setSystemTime(Date.now() + 3000);
+      }
+      expect(scans()).toBe(3);
+
+      // Stopping one asks again at once.
+      answer = () => [];
+      await expect(harness.handleCall(event, { action: "stop_server", ...target, serverId: server.serverId, port: server.port }))
+        .resolves.toEqual({ services: [], forwards: [], servers: [] });
+      expect(calls).toContain(FEDERATION_SERVICE_METHODS.stopServer);
+      expect(scans()).toBe(4);
+
+      // An owner from before this feature still lists its declared ports.
+      answer = () => { throw new Error("method_not_found"); };
+      vi.setSystemTime(Date.now() + 10_000);
+      await expect(harness.handleCall(event, { action: "watch", ...target, discover: true })).resolves.toEqual({ services: [], forwards: [] });
+      await expect(harness.handleCall(event, { action: "stop_server", ...target })).rejects.toThrow("Select a server to stop.");
+    } finally {
+      vi.useRealTimers();
+      await harness.close();
+    }
+  });
 });

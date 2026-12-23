@@ -16,7 +16,7 @@ function destroyedViewerResponse(action: ServiceUiRequest["action"]): ServiceUiR
 export function registerFederationServicesIpc(): void {
   ipcMain.removeHandler(FEDERATION_SERVICES_CHANNEL);
   ipcMain.handle(FEDERATION_SERVICES_CHANNEL, async (event, input: ServiceUiRequest) => {
-    if (!input || typeof input.viewId !== "string" || !input.viewId || input.viewId.length > 128 || !["watch", "list", "connect", "disconnect", "open", "remove", "leave", "open_link"].includes(input.action)
+    if (!input || typeof input.viewId !== "string" || !input.viewId || input.viewId.length > 128 || !["watch", "list", "connect", "disconnect", "open", "remove", "leave", "open_link", "stop_server"].includes(input.action)
       || (input.instanceId !== undefined && (typeof input.instanceId !== "string" || input.instanceId.length > 256))) {
       throw new Error("Invalid service action.");
     }
