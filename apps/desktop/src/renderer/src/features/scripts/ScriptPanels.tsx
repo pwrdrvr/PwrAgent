@@ -185,7 +185,8 @@ export function ConnectorDiscovery({ actor, api, access, declare }: Session & {
     ? response.grants.filter(g => g.toolName.toLowerCase().includes(query.toLowerCase())) : [];
   return <>
     <h4>Selected connectors</h4>
-    {!access?.connectors.length ? <p>No selected connectors available.</p> :
+    {!access ? <p>Connectors appear once script SDK access is confirmed.</p>
+      : !access.connectors.length ? <p>No selected connectors available.</p> :
       <p>Find tools contacts the selected server for its catalog. No script source or inputs are sent.</p>}
     {access?.connectors.map(c => <div className="sw-row" key={c.connectionId}>
       <b>{c.name}</b><code>{c.connectionId}</code>

@@ -61,7 +61,8 @@ export default function ScriptWorkbench({ desktopApi, api, pin, close }: {
         <button onClick={() => setDiscard(false)}>Keep editing</button>
         <button disabled={busy} onClick={close}>Discard and close</button>
       </div>}
-      {owner ? <OwnerWorkspace key={owner.value} actor={owner.actor} owner={owner.label} api={api} pin={pin}
+      {/* Inventory rows build a new actor each render. Reads key on identity, so pass the selected one. */}
+      {owner && actor ? <OwnerWorkspace key={owner.value} actor={actor} owner={owner.label} api={api} pin={pin}
         locked={dirty || busy} setDirty={value => { setDirty(value); setDiscard(false); }} setBusy={setBusy} />
         : <div className="sw-empty"><h3>{page && !owners.length ? "No matching local Agents" : "Choose a script owner"}</h3>
           <p>{pin ? "Select the Agent that owns this workflow to verify the pinned revision."

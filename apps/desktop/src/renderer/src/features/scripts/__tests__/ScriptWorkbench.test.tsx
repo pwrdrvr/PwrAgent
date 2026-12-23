@@ -10,6 +10,20 @@ const item: ScriptSummary = {
   name: "Echo", slug: "echo", version: 2, revision: "a".repeat(64), scope: "agent", sourceHash: "b".repeat(64),
   description: "Echo a value", inputSchema: {}, capabilities: { tools: ["get_forge_status"] }, timeoutMs: 3000,
 };
+const newer: ScriptSummary = { ...item, version: 3, revision: "c".repeat(64) };
+// The owner list that the desktop loads. Its rows are projected again on every render.
+const inventory = {
+  getNavigationQueryPage: async () => ({
+    protocol: 2, queryKey: "agents", generation: "1", ownerEpoch: "1", countsRevision: "1",
+    counts: { total: 1, active: 0, unread: 0, review: 0 }, coverage: { state: "complete" }, rangeStart: 0, complete: true,
+    entries: [{ orderKey: "0", placement: { kind: "root" }, row: {
+      id: actor.threadId, source: actor.backend, title: "Helper", titleSource: "explicit", ref: actor, rowRevision: "1",
+      agent: { name: "Helper", instructionLineCount: 0, instructionsTooLong: false, updatedAt: 1 }, linkedDirectories: [],
+      inbox: { inInbox: false }, ordinaryChildCount: 0, nativeSubAgentGroupPresent: false, queueCount: 0, queueState: "ready",
+    } }],
+  }),
+  releaseNavigationQuery: async () => undefined,
+} as unknown as DesktopApi;
 const pin = { actor, scriptId: item.slug, digest: item.revision, scope: item.scope, version: item.version, sourceHash: item.sourceHash };
 const source = "export default function(ctx) { return ctx.input }";
 const button = (name: string | RegExp) => screen.getByRole("button", { name });
@@ -32,11 +46,14 @@ const readsSettled = (api: ReturnType<typeof mount>["api"], sdkReads: number) =>
 function mount(options: {
   stale?: boolean; denied?: boolean; quarantine?: boolean; historical?: boolean;
   noSdk?: boolean; digestOnly?: boolean; revoke?: string; connector?: boolean;
+  inventory?: boolean; listFails?: "unavailable" | "denied"; retired?: boolean;
 } = {}) {
   const close = vi.fn();
   const operations = ["script_get", "script_list", "script_run", "script_runs", "script_test", "script_upsert", "script_restore", "script_history"];
   if (!options.noSdk) operations.push("script_sdk");
   let revoked = false;
+  let head = options.historical ? 3 : 2;
+  let rotated = false;
   const selected = options.connector ? { ...item, capabilities: { tools: ["call_mcp_tool"], connectorGrants: [
     { connectionId: "cal", toolName: "events", schemaRevision: "script-v1:" + "f".repeat(64) },
   ] } } : item;
@@ -55,19 +72,27 @@ function mount(options: {
         steps: [{ kind: "agentTask", outcome: "failed", replayed: true, labelDigest: "d".repeat(64) }],
       }] };
       case "get": return options.denied || revoked ? { op: "error", code: "denied", message: "Owner denied" }
-        : { op: "get", item: selected, source, head: options.historical ? 3 : 2, quarantined: !!options.quarantine };
+        : r.target.version === undefined && !r.target.revision && head === 0 ? { op: "error", code: "unavailable", message: "No current version" }
+        : { op: "get", item: (r.target.version ?? head) === newer.version && !options.historical ? newer : selected, source, head,
+          quarantined: !!options.quarantine };
       case "sdk": return options.noSdk ? { op: "error", code: "denied", message: "No SDK" } : { op: "sdk", access: { mode: "default", tools: ["get_forge_status"], operations,
         canShare: true, connectors: [{ name: "Calendar", connectionId: "cal" }] }, definitions: "type Tool = string" };
       case "connector": return { op: "connector", grants: [{
         connectionId: r.connectionId, toolName: "events", schemaRevision: "script-v1:" + "f".repeat(64),
       }] };
-      case "publish": return options.stale ? { op: "error", code: "stale", message: "Another publication" } : { op: "publish", item };
+      case "publish":
+        if (!options.stale) return { op: "publish", item };
+        head = options.retired ? 0 : newer.version;
+        return { op: "error", code: "stale", message: "Another publication" };
       case "test":
       case "run": return { op: r.op, record: {
         status: r.op === "test" ? "failed" : "succeeded", slug: item.slug, runId: "run", version: item.version,
         toolCallCount: 0, decisionCallCount: 0, agentPromptCount: 0, durationMs: 2, logs: [],
       } };
-      case "services": return { op: "services", workspace: "workspaceA", result: r.request.op === "rotate"
+      case "services":
+        if (r.request.op === "list" && rotated && options.listFails) return { op: "error", code: options.listFails, message: "List failed" };
+        rotated ||= r.request.op === "rotate";
+        return { op: "services", workspace: "workspaceA", result: r.request.op === "rotate"
         ? { op: "rotate", token: "show-only-once", api: endpoint }
         : r.request.op === "inspect" ? { op: "inspect", object: { ...object, state: { n: 42 } } }
         : { op: "list", apis: [endpoint], objects: [object] } };
@@ -76,8 +101,8 @@ function mount(options: {
   });
   const object = { key: "sample", version: 1, bytes: 8, updatedAt: 1 };
   const endpoint = { id: "sample", action: "echo", createdAt: 1, url: "http://localhost", revision: item.revision, enabled: true };
-  render(<ScriptWorkbench desktopApi={{} as DesktopApi} api={api} pin={options.digestOnly ? { ...pin, version: undefined } : pin} close={close} />);
-  return { close, api };
+  render(<ScriptWorkbench desktopApi={options.inventory ? inventory : {} as DesktopApi} api={api} pin={options.digestOnly ? { ...pin, version: undefined } : pin} close={close} />);
+  return { close, api, retire: () => { head = 0; } };
 }
 
 it("shows a caught and replayed step in the successful parent receipt", async () => {
@@ -116,7 +141,7 @@ it("protects a stale draft and refuses an unchecked overwrite even after fixture
   expect(screen.getByText(/Last fixture/).textContent).toContain("failed");
   fireEvent.click(button("Publish"));
   // The refusal starts a read of the current version to compare with the draft.
-  await screen.findByText("Compare current v2 with this draft");
+  await screen.findByText("Compare current v3 with this draft");
   expect(screen.getByText("Another publication")).toBeTruthy();
   expect(api).toHaveBeenCalledWith(expect.objectContaining({ op: "publish", expectedVersion: 2, draft: expect.objectContaining({ source: "edited" }) }));
   expect(button("Review publish").hasAttribute("disabled")).toBe(true);
@@ -237,6 +262,10 @@ it("uses operation grants for runs and deletion when SDK discovery is denied", a
     screen.getByText("1 shown · Page 1");
     expect(button("New script").hasAttribute("disabled")).toBe(false);
   });
+  tab("Permissions");
+  // Unknown access is not an empty selection.
+  expect(screen.queryByText("No selected connectors available.")).toBeNull();
+  screen.getByText("Connectors appear once script SDK access is confirmed.");
   tab("Test");
   expect(button("Review live run").hasAttribute("disabled")).toBe(false);
   tab("Services");
@@ -302,3 +331,66 @@ it("opens retired metadata before selecting a readable revision", async () => {
   await screen.findByDisplayValue(source);
   expect(api.mock.calls.some(([r]) => r.op === "get" && r.target.version === 1)).toBe(false);
 });
+
+it("never repeats a read when the dialog renders again", async () => {
+  const { api } = mount({ inventory: true });
+  await opened();
+  await screen.findByText("Helper · codex · owner");
+  fireEvent.click(button("Edit"));
+  enter("JavaScript source", "edited");
+  tab("Permissions");
+  fireEvent.click(button("Find tools on Calendar"));
+  await screen.findByText("events");
+  fireEvent.click(button("get_forge_status"));
+  await readsSettled(api, 2);
+  const reads = api.mock.calls.length;
+  for (let round = 0; round < 3; round++) {
+    fireEvent.click(button("Back to workflow"));
+    fireEvent.click(button("Keep editing"));
+  }
+  // The catalog read contacts the external MCP server.
+  expect(api.mock.calls.slice(reads).map(([r]) => r.op)).toEqual([]);
+});
+
+it("inspects an object without listing the services again", async () => {
+  const { api } = mount({ inventory: true });
+  await opened();
+  await screen.findByText("Helper · codex · owner");
+  tab("Services");
+  fireEvent.click(await screen.findByRole("button", { name: "Inspect" }));
+  await screen.findByText(/"n": 42/);
+  await waitFor(() => expect(button("Inspect").hasAttribute("disabled")).toBe(false));
+  expect(api.mock.calls.filter(([r]) => r.op === "services" && r.request.op === "list")).toHaveLength(1);
+});
+
+it.each([
+  ["the version that won", false, false, /· v3 ·(?!.*Retired)/],
+  ["its own version when the script was retired", true, false, /· v2 ·.*Retired/],
+  ["the compared version when the script is retired later", false, true, /· v3 ·.*Retired/],
+])("discards a stale draft and opens %s", async (_name, retired, retiredLater, heading) => {
+  const { retire } = mount({ stale: true, retired });
+  await opened();
+  fireEvent.click(button("Edit"));
+  enter("JavaScript source", "edited");
+  fireEvent.click(button("Review publish"));
+  fireEvent.click(button("Publish"));
+  await screen.findByText(retired ? /Could not read a current version/ : "Compare current v3 with this draft");
+  if (retiredLater) retire();
+  fireEvent.click(button("Discard"));
+  fireEvent.click(within(screen.getByRole("dialog", { name: "Discard echo" })).getByRole("button", { name: "Discard" }));
+  await waitFor(() => expect(document.querySelector(".sw-heading")?.textContent).toMatch(heading));
+  await opened();
+  expect(screen.queryByText("Unpublished draft")).toBeNull();
+});
+
+it.each([["unavailable", true], ["denied", false]] as const)(
+  "after a rotation, a services list that is %s keeps the only copy of the token: %s", async (listFails, kept) => {
+    const { api } = mount({ listFails });
+    await opened();
+    tab("Services");
+    fireEvent.click(await screen.findByRole("button", { name: "Rotate token" }));
+    fireEvent.click(button("Confirm rotate"));
+    await screen.findByText("List failed");
+    await waitFor(() => expect(api.mock.settledResults.every(result => result.type === "fulfilled")).toBe(true));
+    expect(!!screen.queryByText("show-only-once")).toBe(kept);
+  });
