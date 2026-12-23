@@ -47,6 +47,7 @@ interface Host extends NativeHost {
   connectBridge?: import("@pwragent/federation/pwf3-transport/connect-bridge").ConnectBridge;
   resources?: ResourceHost["resources"];
   navigationService?: typeof ownerNavigation;
+  schedules?: AuthorizedInventory["schedules"];
   originRoot: string;
   resourceCheckoutProtocol(peer: string, upstream: boolean): 2 | undefined;
   todos: AuthorizedInventory["todos"];
@@ -481,6 +482,12 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         requireCapability("thread_detail");
         return readPwf3Queue(thread);
       },
+      schedules: host.schedules && (async (request, signal) => {
+        requireCapability("scheduled_actions");
+        const page = await host.schedules!(request, signal);
+        requireCapability("scheduled_actions");
+        return page;
+      }),
       scheduled: (thread, signal) => {
         requireCapability("scheduled_actions");
         return readPwf3Scheduled(thread, signal);

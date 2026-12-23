@@ -33,7 +33,9 @@ export function fingerprints(operations: readonly Operation[], portable = false)
 // Filtering fields, never renumbering them, also catches insertions that
 // displaced existing keys. The unfiltered signature pins each new type.
 const optionalSuffixes = new Map([
-  ["events.subscribe/collection", ["inspect/4", "inspection/10"]],
+  ["events.subscribe/collection", ["inspect/4", "inspection/10", "scheduleSelection/3", "action/6"]],
+  ["collection.read/10", ["scheduleSelection/3", "action/6"]],
+  ["command.dispatch/schedule.upsert", ["scheduleWrite/5"]],
   ["collection.read/6", ["inspect/4", "inspection/10"]],
   ["collection.read/13", ["desktop/6"]],
   ["directory", ["desktop/6"]],

@@ -2,8 +2,8 @@ import {
   desktopEntry, entryFields, lensMetadata, queueMetadata, queueOptions, selectedSummary, summaryFields,
 } from "@pwragent/shared/contracts/pwf3-navigation-fields";
 import { configurationFields, selection } from "@pwragent/shared/contracts/pwf3-selected-detail";
-import { collections, detail, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
-import { decodeValue, encodeValue, SchemaError } from "@pwragent/shared/contracts/pwf3-schema";
+import { collections, detail, scheduleMetadata, type scheduleSelection, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
+import { decodeValue, encodeValue, SchemaError, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
 import type { DescribeRequest, DescribeResult } from "../../shared/pwf3-navigation";
 import { navigationAttentionIdentity } from "@pwragent/owner-core/navigation-attention-order";
 import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
@@ -58,6 +58,8 @@ export interface AuthorizedInventory {
   queueMode?(thread: NavigationThreadSummary): ReturnType<ReturnType<typeof getDesktopBackendRegistry>["getQueuedExecutionModeForThread"]>;
   readQueuedTurn?: ReturnType<typeof getDesktopBackendRegistry>["readQueuedTurn"];
   queue?(thread: NavigationThreadSummary): Iterable<ThreadQueuedTurnSummary>;
+  schedules?(request: Infer<typeof scheduleSelection>, signal: AbortSignal):
+    Promise<import("@pwragent/shared/contracts/scheduled-thread-actions").ListScheduledThreadActionsResponse>;
   scheduled?(thread: NavigationThreadSummary, signal: AbortSignal): AsyncIterable<ScheduledThreadAction>;
   peers(): readonly PeerDirectoryEntry[];
 }
@@ -636,6 +638,25 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
   const selector = id === Id.THREAD_LIST && scope !== null ? listSelector(scope) : undefined;
   if (!selector && unsupportedInventoryScope(request)) return unavailable();
   if (id === Id.PEER_DIRECTORY) return projectCollection(owner.peers().map(peerRow), seq);
+  if (id === Id.SCHEDULED_ACTIONS && scope instanceof Map && scope.get(1) === "project") {
+    const schema = collections[Id.SCHEDULED_ACTIONS];
+    const query = decodeValue(schema.scope, scope);
+    if (!owner.schedules || query.kind !== "project" || query.projectKey !== "scheduler" || !query.scheduleSelection) {
+      return unavailable();
+    }
+    owner.authorizeDetail?.();
+    const { actions, ...metadata } = await owner.schedules(query.scheduleSelection, signal);
+    signal.throwIfAborted();
+    owner.authorizeDetail?.();
+    function* rows() {
+      for (const action of actions) {
+        const { id, kind, status, scheduledFor, displayText } = action;
+        yield schema.item.parse(defined({ id, kind, status, scheduledTime: BigInt(scheduledFor),
+          displayText: displayText.slice(0, 512), action }), "encode", []).wire;
+      }
+    }
+    return projectCollection(rows(), seq, undefined, { scope, metadata: scheduleMetadata.parse(defined(metadata), "encode", []).wire });
+  }
   const service = owner.sidebar?.service ?? ownerNavigation;
   const context = owner.sidebar ? { ...owner.sidebar.context, signal } : {
     ...localSidebarContext("local", signal),

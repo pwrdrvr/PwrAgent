@@ -67,6 +67,6 @@ For charts, turn on OTLP export. The app log records
 | Gap | Effect | Blocks |
 | --- | --- | --- |
 | No soak on real machines at the current release | Tests use synthetic peers and loopback links | Changing the default |
-| 143 of 237 registered operations have no native v3 form | They work, as legacy messages inside the encrypted v3 session | Removing legacy code, not opt-in use |
+| Native dispatch coverage exceeds verified owner behavior | A registered operation can still lack a host service or reject a request variant. Verify each required workflow on the intended owner before migration. | Wider rollout |
 | Tests run current code in different modes, not old release binaries | Compatibility with older releases is not proven end to end | Changing the default |
 | The mobile dashboard shows summaries and has no delegated remote control (PWR-905) | A phone cannot act as a full remote client | Mobile remote control only |

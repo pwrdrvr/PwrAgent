@@ -92,10 +92,12 @@
   "command.receipt/queue.release": "t5P9k9QvSQStd8mT99f+izCugnK0BHb0CSWgqoDWQO8=",
   "command.receipt/queue.reorder": "hclrq/SlF9huTRF5gLzwsJ0Fy4hUSmJxjoeilETUP/Y=",
   "collection.read/6": "KSOS9lo0PZI1Kcy/1ucTN1ysd1rAFMq1oK+22c5JFO4=",
-  "events.subscribe/collection": "W/R85sdPb23Xw6Tzr/oWqf8MEy3WqAWt7VmfRLokEes=",
+  "events.subscribe/collection": "4sWg4qisHKIagd9ynLJq/yO/zd9r86hkFXG3/cX+1O8=",
   "command.dispatch/factory.autopilot": "hB/0s6ccrpPZhA6BYi4Srrx5Lme+SjEf7NnEv048p3A=",
   "command.dispatch/factory.step": "qWarAUpdfa+iZLdDrVux6wtgrXYFq6wLsOUlebQMamM=",
   "command.receipt/factory.autopilot": "8H1oe7+nW2GWdVywp/A0TBe+oPCTS0ODcJUNH6nwfTw=",
   "command.receipt/factory.step": "JEKYL5b+5M56XrxJGc2pH7mJqti5SFlJ8Z55t8F7Hk8=",
-  "domain.read/factory.policies": "sLXXvg6PaI3CK51wUar84/6R+7ppyLg5x34j1aRntR4="
+  "domain.read/factory.policies": "sLXXvg6PaI3CK51wUar84/6R+7ppyLg5x34j1aRntR4=",
+  "collection.read/10": "C4WGWonqaL9rHVtKV54kbroI8yoiap3kVxXe1wX39aA=",
+  "command.dispatch/schedule.upsert": "yvEs97Uqtx1ca6A9iW+gtH9wAx5VUtK8nUc//ZuDyW4="
 }

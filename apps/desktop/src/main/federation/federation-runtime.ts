@@ -7082,6 +7082,10 @@ export class DesktopFederationRuntime {
                 }
                 return this.resourceCheckoutHandler(source, { operation: "catalog", offset });
               },
+              scheduledAction: async id => {
+                const { getScheduledThreadActionService } = await import("../scheduled-actions/scheduled-thread-action-service.js");
+                return getScheduledThreadActionService().get(id);
+              },
               checkoutAction: (source, request) => {
                 if (!this.resourceCheckoutHandler || !this.resourceCheckoutPeerConnected(source)) {
                   throw new FederationRoleDeniedError("Checkout access requires a connected member.");

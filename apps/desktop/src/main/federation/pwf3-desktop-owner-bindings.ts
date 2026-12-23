@@ -1,3 +1,5 @@
+import { authenticateMessageOrigin } from "@pwragent/federation/federation-message-origin";
+import { authenticateClaudeReviewSource } from "./review-source";
 import { validateFactoryPeerStatusRequest, validateFactoryPeerDispatchRequest,
   validateFactoryPeerConfigureRequest } from "../factory/factory-federation-peer";
 import { bindCheckoutAuthority } from "./pwf3-checkout-operations";
@@ -22,7 +24,7 @@ import { assertDesktopProviderAutomationAllowed } from "../settings/provider-aut
 import { federationTurnInputSource, type FederationBackendOperations } from "./federation-backend-bridge";
 import type { FederationFilePullReader } from "./federation-file-pull";
 import type { FederationServices } from "./federation-services";
-import { local, omitUndefinedFields, type DesktopServices } from "./pwf3-desktop-domain-adapter";
+import { local, omitUndefinedFields, revision, type DesktopServices } from "./pwf3-desktop-domain-adapter";
 import {
   boundedBody, operatorText, policy as policyState, type DesktopPlatformServices,
 } from "./pwf3-desktop-platform-handlers";
@@ -82,6 +84,7 @@ export interface DesktopEngineServices extends Pick<DesktopServices,
     getDirectoryLaunchpad?: (request: { directoryKey: string }) => Promise<{ codexEnvironmentId?: string } | undefined>;
   };
   checkoutCatalog(viewer: string, offset: number): unknown;
+  scheduledAction?(id: string): Promise<import("@pwragent/shared/contracts/scheduled-thread-actions").ScheduledThreadAction | undefined>;
   checkoutAction?(viewer: string, request: unknown): unknown;
   handoff(): Handoff | undefined;
   reviewedStart: ReviewedTodoWorkflow;
@@ -600,8 +603,33 @@ function bindPlacementPorts(desktop: DesktopEngineServices): DesktopPlatformServ
   };
 }
 
+function scheduledPayload(thread: ThreadKey, write: NonNullable<Infer<typeof commands["schedule.upsert"]["input"]>["scheduleWrite"]>,
+  viewer: string) {
+  const { turn, review } = write;
+  if (turn) {
+    if (turn.executionMode === "full-access" || turn.sandbox === "danger-full-access" || turn.steerFallbackInputSource) {
+      throw new CommandError(E.ERR_SCOPE_DENIED);
+    }
+    return { turn: { ...turn, ...(turn.messageOrigin && { messageOrigin: authenticateMessageOrigin({
+      messageOrigin: turn.messageOrigin, sourceInstanceId: viewer,
+    }) }) } };
+  }
+  if (!review) return {};
+  const messaging = write.operation === "create" && write.origin === "messaging" && review.todo?.id;
+  if (review.messagingSource && !messaging) throw new CommandError(E.ERR_SCOPE_DENIED);
+  const messagingSource = messaging && (review.runMode === "claude-code-review" || review.messagingSource)
+    ? authenticateClaudeReviewSource(local(thread).backend, review.runMode, review.messagingSource, viewer) : undefined;
+  const target = review.target.type === "commit" ? { ...review.target, title: review.target.title ?? null } : review.target;
+  return { review: { ...review, target, ...(messagingSource && { messagingSource }) } };
+}
+
 function bindTurnPorts(desktop: DesktopEngineServices): DesktopPlatformServices["turns"] {
   const { registry, backend } = desktop;
+  async function current(thread: ThreadKey, input: { actionId: string; expectedRevision: Uint8Array }) {
+    const action = await requireFn(desktop.scheduledAction)(input.actionId);
+    return action && action.id === input.actionId && action.backend === thread.backend && action.threadId === thread.threadId
+      && Buffer.from(input.expectedRevision).equals(revision([action.id, action.updatedAt, action.status])) ? action : undefined;
+  }
   return {
     queueRevision(thread, entry) {
       const current = registry.getQueuedTurnsForThread(thread).find(row => row.queueEntryId === entry);
@@ -634,7 +662,30 @@ function bindTurnPorts(desktop: DesktopEngineServices): DesktopPlatformServices[
       return true;
     },
     compact: request => requireFn(backend.compactThread)(request),
-    async schedule({ backend: b, threadId, existing, scheduledAt, target }) {
+    async schedule({ backend: b, threadId, existing, scheduledAt, target, scheduleWrite, repeatMs }, caller) {
+      if (repeatMs !== undefined) return;
+      const thread = { backend: b, threadId };
+      if (existing && !await current(thread, existing)) return;
+      if (scheduleWrite) {
+        if (target.kind !== "thread" || target.input || target.resources || !Number.isSafeInteger(Number(scheduledAt))) return;
+        const { operation, review, turn } = scheduleWrite;
+        const payload = scheduledPayload(thread, scheduleWrite, caller.authenticatedOrigin);
+        if (operation === "create") {
+          if (existing || scheduleWrite.kind === "notification"
+            || (scheduleWrite.kind === "turn") !== !!turn || (scheduleWrite.kind === "review") !== !!review) return;
+          const { operation: _, review: _review, turn: _turn, ...fields } = scheduleWrite;
+          const result = await requireFn(backend.createScheduledThreadAction)({
+            ...thread, ...fields, ...payload, scheduledFor: Number(scheduledAt),
+          });
+          return result.action.id;
+        }
+        if (!existing) return;
+        const { operation: _, review: _review, turn: _turn, reschedule, ...fields } = scheduleWrite;
+        const result = await requireFn(backend.updateScheduledThreadAction)({
+          id: existing.actionId, ...fields, ...payload, ...(reschedule && { scheduledFor: Number(scheduledAt) }),
+        });
+        return result.action.id;
+      }
       const scheduledFor = Number(scheduledAt);
       const base = target.kind === "thread"
         ? { kind: "turn" as const, displayText: target.input, turn: { input: [{ type: "text" as const, text: target.input }] } }
@@ -652,12 +703,14 @@ function bindTurnPorts(desktop: DesktopEngineServices): DesktopPlatformServices[
       } as unknown as Parameters<NonNullable<FederationBackendOperations["createScheduledThreadAction"]>>[0]);
       return created.action?.id;
     },
-    async cancel({ actionId }) {
-      await requireFn(backend.cancelScheduledThreadAction)({ id: actionId });
+    async cancel(input) {
+      if (!await current(input, input)) return false;
+      await requireFn(backend.cancelScheduledThreadAction)({ id: input.actionId });
       return true;
     },
-    async run({ actionId }) {
-      await requireFn(backend.sendScheduledThreadActionNow)({ id: actionId });
+    async run(input) {
+      if (!await current(input, input)) return false;
+      await requireFn(backend.sendScheduledThreadActionNow)({ id: input.actionId });
       return true;
     },
     async execution({ backend: b, threadId, mode, acpMode }) {

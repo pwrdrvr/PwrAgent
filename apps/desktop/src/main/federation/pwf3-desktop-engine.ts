@@ -1,6 +1,6 @@
 import { buildDesktopPlatformServices, readCheckoutViews, type DesktopEngineServices } from "./pwf3-desktop-owner-bindings";
 import { type NavigationRow } from "@pwragent/shared/contracts/navigation";
-import { collections, fullRow } from "@pwragent/shared/contracts/pwf3-registry";
+import { collections, commands, fullRow, scheduleMetadata, type scheduleSelection } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
 import { Pwf3CollectionId as Id } from "@pwragent/shared/contracts/pwf3";
 import { normalizeThreadSearchLimit, type ThreadSearchResponse } from "@pwragent/shared/contracts/thread-search";
@@ -44,7 +44,7 @@ import { prepareDesktopTurnInput, prepareDurableFiles } from "./federation-turn-
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
 import { createPwf3CommandReceiptStore } from "../storage/desktop-federation-storage";
 import { bindApplication } from "./pwf3-application";
-import { createDesktopDomainDispatcher, local, omitUndefinedFields, page as desktopPage } from "./pwf3-desktop-domain-adapter";
+import { createDesktopDomainDispatcher, local, omitUndefinedFields, revision, page as desktopPage } from "./pwf3-desktop-domain-adapter";
 import { createDesktopEventPublisher } from "./pwf3-desktop-event-publisher";
 import { readImageDimensions } from "../image-dimensions";
 import { parseSupportedImageDataUrl } from "../transcript-images";
@@ -466,6 +466,12 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           }
         }
         if ((request.tag === "thread.skills" || request.tag.startsWith("files.")) && !host.permissions().filePull) return false;
+        if (request.tag.startsWith("schedule.") && context.callerNamespace) return false;
+        if (request.tag === "schedule.upsert" && "typedInput" in request) {
+          const write = request.typedInput.scheduleWrite;
+          if (write?.operation === "create" && write.origin === "messaging" && write.review?.todo
+            && !caps.includes("messaging_route")) return false;
+        }
         if (request.tag === "factory.policies" && request.selector.fleet) {
           if (context.callerNamespace || !caps.includes("factory_federation_v3") || !caps.includes("thread_navigation")) return false;
         }
@@ -644,6 +650,14 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   const app: Application = bindApplication(policy, carrier, {
     ...host,
     navigationService: ownerCapabilities(desktop.registry).navigation,
+    async schedules(request, signal) {
+      if ("actionId" in request) {
+        const action = await desktop.scheduledAction?.(request.actionId);
+        return { actions: action ? [action] : [] };
+      }
+      if (!desktop.backend.listScheduledThreadActions) throw new CommandError(E.ERR_PROFILE_UNSUPPORTED);
+      return desktop.backend.listScheduledThreadActions(request, { signal });
+    },
     consumedPty(viewer, session, streamId, sessionId, bytes) {
       const lease = terminals.lease(viewer, sessionId, streamId);
       if (!lease || !session.peerRole || session !== ingress(viewer) || !host.permissions().remoteShells
@@ -1555,6 +1569,41 @@ function nativeDurable({ request }: Durable, steer: boolean) {
   const [item] = request.input;
   return steer === ("expectedTurnId" in request)
     && request.input.length === 1 && item?.type === "text" && Object.keys(item).every(key => key === "type" || key === "text");
+}
+
+async function schedulePage(client: Client, selection: Infer<typeof scheduleSelection>, signal: AbortSignal) {
+  const schema = collections[Id.SCHEDULED_ACTIONS];
+  const scope_params = encodeValue(schema.scope, { kind: "project", projectKey: "scheduler", scheduleSelection: selection });
+  const actions: import("@pwragent/shared/contracts/scheduled-thread-actions").ScheduledThreadAction[] = [];
+  let metadata: Infer<typeof scheduleMetadata>;
+  let cursor: Uint8Array | undefined;
+  const seen = new Set<string>();
+  do {
+    const page = unwrap(await client.navigation.read({ collection_id: Id.SCHEDULED_ACTIONS, scope_params,
+      page_limit: 200, ...(cursor && { cursor }) }, 15000, signal));
+    if (page.kind !== "Page" || !page.metadata) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    metadata = decodeValue(scheduleMetadata, page.metadata);
+    for (const raw of page.items) {
+      const { id, action } = decodeValue(schema.item, raw);
+      if (!action || action.id !== id || seen.has(id)) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+      seen.add(id);
+      const { review, ...fields } = action;
+      if (!review) actions.push(fields);
+      else actions.push({ ...fields, review: { ...review, target: review.target.type === "commit"
+        ? { ...review.target, title: review.target.title ?? null } : review.target } });
+    }
+    cursor = page.next_cursor;
+    if (cursor && !page.items.length) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+  } while (cursor);
+  return { actions, ...metadata };
+}
+
+async function readAction(client: Client, actionId: string) {
+  const { actions } = await schedulePage(client, { actionId }, AbortSignal.timeout(15000));
+  const [action] = actions;
+  if (actions.length !== 1 || action.id !== actionId) throw new CommandError(E.ERR_CONFLICT);
+  return { action, target: identity(action),
+    existing: { actionId, expectedRevision: revision([action.id, action.updatedAt, action.status]) } };
 }
 
 function fleetSignal(options: Parameters<Backend["readFactoryPeerStatus"]>[1], budget: number) {
@@ -3016,86 +3065,58 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     return { dependencies: [] } as unknown as Awaited<ReturnType<Backend["manageThreadDependencies"]>>;
   }
 
-  override async listScheduledThreadActions(request?: Input<"listScheduledThreadActions">) {
+  override async listScheduledThreadActions(...args: Parameters<Backend["listScheduledThreadActions"]>) {
     const client = this.native();
-    if (!client) return super.listScheduledThreadActions(request);
-    const schema = collections[Id.SCHEDULED_ACTIONS];
-    const scope = request?.threadId
-      ? { kind: "thread" as const, thread: { backend: request.backend ?? "codex", threadId: request.threadId } }
-      : { kind: "project" as const, projectKey: "all" };
-    const page = unwrap(await client.navigation.read({
-      collection_id: Id.SCHEDULED_ACTIONS,
-      scope_params: encodeValue(schema.scope, scope),
-      page_limit: 200,
-    }, 10000, AbortSignal.timeout(10000)));
-    const actions = page.kind === "Page"
-      ? page.items.map(raw => {
-        const item = decodeValue(schema.item, raw);
-        return {
-          id: item.id, kind: item.kind, status: item.status, displayText: item.displayText,
-          scheduledFor: Number(item.scheduledTime),
-          ...(request?.threadId && { backend: request.backend ?? "codex", threadId: request.threadId }),
-        };
-      })
-      : [];
-    return { actions, complete: true } as unknown as Awaited<ReturnType<Backend["listScheduledThreadActions"]>>;
+    if (!client) return super.listScheduledThreadActions(...args);
+    const [request = {}, options] = args;
+    const { federationTarget: _, deadlineAt, ...query } = request;
+    const deadline = AbortSignal.timeout(Math.max(0, (options?.deadlineAt ?? deadlineAt ?? Date.now() + 15000) - Date.now()));
+    return schedulePage(client, omitUndefinedFields(query), options?.signal ? AbortSignal.any([options.signal, deadline]) : deadline);
   }
 
   override async createScheduledThreadAction(request: Input<"createScheduledThreadAction">) {
     const client = this.native();
     if (!client) return super.createScheduledThreadAction(request);
-    const target = { backend: request.backend ?? "codex", threadId: request.threadId };
-    const text = request.displayText || (request.kind === "turn" && request.turn?.input?.[0]?.type === "text" ? request.turn.input[0].text : "");
-    const receipt = await client.command({
-      ...admission(client), tag: "schedule.upsert", target,
-      typedInput: {
-        scheduledAt: BigInt(request.scheduledFor ?? Date.now()),
-        target: { kind: "thread", input: text },
-      },
-    });
-    if (receipt.tag !== "schedule.upsert" || receipt.outcome !== "completed" || !receipt.result) {
-      throw new Error("Scheduled action creation was not confirmed.");
-    }
-    return {
-      action: { id: receipt.result.actionId, ...target, kind: request.kind, status: "scheduled", displayText: text, scheduledFor: request.scheduledFor },
-    } as unknown as Awaited<ReturnType<Backend["createScheduledThreadAction"]>>;
+    const { backend, threadId, federationTarget: _, scheduledFor, ...fields } = request;
+    const typedInput = commands["schedule.upsert"].input.parse(omitUndefinedFields({
+      scheduledAt: BigInt(scheduledFor), target: { kind: "thread", input: "" },
+      scheduleWrite: { operation: "create", ...fields },
+    }), "encode", []).value;
+    const receipt = await confirmed(client, { ...admission(client), tag: "schedule.upsert", target: { backend, threadId }, typedInput });
+    if (receipt.tag !== "schedule.upsert" || !receipt.result) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    const { action } = await readAction(client, receipt.result.actionId);
+    if (action.backend !== backend || action.threadId !== threadId) throw new CommandError(E.ERR_CONFLICT);
+    return { action };
   }
 
   override async updateScheduledThreadAction(request: Input<"updateScheduledThreadAction">) {
     const client = this.native();
     if (!client) return super.updateScheduledThreadAction(request);
-    const req = request as unknown as { id: string; backend?: string; threadId?: string; scheduledFor?: number; displayText?: string };
-    const receipt = await client.command({
-      ...admission(client), tag: "schedule.upsert",
-      target: { backend: req.backend ?? "codex", threadId: req.threadId ?? req.id },
-      typedInput: {
-        existing: { actionId: req.id, expectedRevision: emptyRev() },
-        scheduledAt: BigInt(req.scheduledFor ?? Date.now()),
-        target: { kind: "thread", input: req.displayText ?? "" },
-      },
-    });
-    if (receipt.outcome !== "completed") throw new Error("Scheduled action update was not confirmed.");
-    return { action: { id: req.id } } as unknown as Awaited<ReturnType<Backend["updateScheduledThreadAction"]>>;
+    const { id, federationTarget: _, scheduledFor, ...fields } = structuredClone(request);
+    const { target, existing, action } = await readAction(client, id);
+    const typedInput = commands["schedule.upsert"].input.parse(omitUndefinedFields({
+      existing, scheduledAt: BigInt(scheduledFor ?? action.scheduledFor), target: { kind: "thread", input: "" },
+      scheduleWrite: { operation: "update", reschedule: scheduledFor !== undefined, ...fields },
+    }), "encode", []).value;
+    const receipt = await confirmed(client, { ...admission(client), tag: "schedule.upsert", target, typedInput });
+    if (receipt.tag !== "schedule.upsert" || receipt.result?.actionId !== id) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return { action: (await readAction(client, id)).action };
   }
 
   override async cancelScheduledThreadAction(request: Input<"cancelScheduledThreadAction">) {
     const client = this.native();
     if (!client) return super.cancelScheduledThreadAction(request);
-    await confirmed(client, {
-      ...admission(client), tag: "schedule.cancel", target: { backend: "codex", threadId: request.id },
-      typedInput: { actionId: request.id, expectedRevision: emptyRev() },
-    });
-    return { action: { id: request.id, status: "cancelled" } } as unknown as Awaited<ReturnType<Backend["cancelScheduledThreadAction"]>>;
+    const { target, existing } = await readAction(client, request.id);
+    await confirmed(client, { ...admission(client), tag: "schedule.cancel", target, typedInput: existing });
+    return { action: (await readAction(client, existing.actionId)).action };
   }
 
   override async sendScheduledThreadActionNow(request: Input<"sendScheduledThreadActionNow">) {
     const client = this.native();
     if (!client) return super.sendScheduledThreadActionNow(request);
-    await confirmed(client, {
-      ...admission(client), tag: "schedule.run", target: { backend: "codex", threadId: request.id },
-      typedInput: { actionId: request.id, expectedRevision: emptyRev() },
-    });
-    return { action: { id: request.id, status: "started" } } as unknown as Awaited<ReturnType<Backend["sendScheduledThreadActionNow"]>>;
+    const { target, existing } = await readAction(client, request.id);
+    await confirmed(client, { ...admission(client), tag: "schedule.run", target, typedInput: existing });
+    return { action: (await readAction(client, existing.actionId)).action };
   }
 
   override async readQueuedTurn(request: Input<"readQueuedTurn">) {

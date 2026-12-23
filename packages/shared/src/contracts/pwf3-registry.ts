@@ -220,6 +220,74 @@ const gitSummary = row({
 const pr = row({ org: id, repo: id, number: integer(1, 0xffffffff), title: label });
 const commit = row({ sha: id, summary: label, author: id, time: u64 });
 // Keep the owner's raw Markdown bound in UTF-16 units, including multibyte link targets.
+const collaborationMode = row({
+  mode: one("default", "plan"), settings: opt(row({ model: opt(id), reasoningEffort: opt(id), developerInstructions: opt(body) })),
+});
+const reviewTarget = tagged("type", 1, [
+  ["pullRequest", row({ type: lit("pullRequest"), url: text(4096, 1) })],
+  ["pullRequests", row({ type: lit("pullRequests"), pullRequests: array(row({ url: text(4096, 1) }), 32, 1) })],
+  ["branch", row({ type: lit("branch"), branch: id })],
+  ["path", row({ type: lit("path"), path: text(4096, 1) })],
+  ["uncommittedChanges", row({ type: lit("uncommittedChanges") })],
+  ["baseBranch", row({ type: lit("baseBranch"), branch: id })],
+  ["commit", row({ type: lit("commit"), sha: id, title: opt(label) })],
+  ["custom", row({ type: lit("custom"), instructions: body })],
+]);
+const reviewOptions = row({
+  target: reviewTarget, delivery: opt(one("inline", "detached")), cwd: opt(text(4096, 1)),
+  runMode: opt(one("codex-sub-agent", "pwragent-sub-agent", "claude-code-review")),
+  afterReview: opt(one("auto-fix", "wait")), reviewBackend: opt(nativeBackend), model: opt(id),
+  serviceTier: opt(id), reasoningEffort: opt(id), fastMode: opt(bool),
+});
+const reviewSource = row({ ownerId: id, requestId: id, connectionId: opt(id), surfaceSelector: opt(label), instanceId: opt(peer) });
+const attribution = row({
+  kind: one("agent", "sub-agent", "automation"),
+  sourceThread: opt(row({ backend: nativeBackend, threadId: id, messageId: opt(id), turnId: opt(id), rootTurnId: opt(id), title: opt(label) })),
+  threadTodo: opt(row({ id, title: opt(label) })),
+});
+const scheduledReview = row({
+  target: reviewTarget, delivery: opt(one("inline", "detached")), cwd: opt(text(4096, 1)),
+  runMode: opt(one("codex-sub-agent", "pwragent-sub-agent", "claude-code-review")),
+  afterReview: opt(one("auto-fix", "wait")), reviewBackend: opt(nativeBackend), model: opt(id),
+  serviceTier: opt(id), reasoningEffort: opt(id), fastMode: opt(bool), messagingSource: opt(reviewSource),
+  todo: opt(row({ id, allowOpenItems: opt(bool) })), draftText: opt(body),
+});
+const scheduleKind = one("turn", "review", "notification");
+const scheduleOrigin = one("desktop", "messaging", "agent");
+const scheduleContent = {
+  turn: opt(row({
+    input: array(union(row({ type: lit("text"), text: body }), row({ type: lit("skill"), name: label, path: label }),
+      row({ type: lit("image"), name: opt(label), url: body })), 128),
+    executionMode: opt(one("default", "auto", "full-access")), approvalPolicy: opt(id), sandbox: opt(id),
+    model: opt(id), collaborationMode: opt(collaborationMode), serviceTier: opt(id), reasoningEffort: opt(id),
+    fastMode: opt(bool), messageOrigin: opt(attribution), reviewFix: opt(bool),
+    steerFallbackInputSource: opt(one("desktop", "federation")),
+  })),
+  review: opt(scheduledReview),
+  fileAttachments: opt(array(row({ id, label, path: label }), 32)),
+  imageAttachments: opt(array(row({ id, name: label, type: id, url: body, height: opt(u53), width: opt(u53), size: u53 }), 32)),
+};
+const scheduleWrite = union(
+  row({ operation: lit("create"), kind: scheduleKind, origin: opt(scheduleOrigin), manualReleaseRequired: opt(bool),
+    displayText: body, ...scheduleContent }),
+  row({ operation: lit("update"), displayText: opt(body), reschedule: bool, ...scheduleContent }),
+);
+const scheduleAction = row({
+  id, backend: nativeBackend, threadId: id, kind: scheduleKind, origin: scheduleOrigin,
+  status: one("held", "scheduled", "dispatching", "queued", "started", "cancelled", "failed"),
+  scheduledFor: u53, displayText: body, ...scheduleContent,
+  notification: opt(row({ title: label, body, urgency: one("normal", "high"),
+    link: opt(union(row({ kind: lit("url"), url: label }), row({ kind: lit("file"), path: label }))) })),
+  queueEntryId: opt(id), turnId: opt(id), errorMessage: opt(body), manualReleaseRequired: opt(bool),
+  holdCause: opt(lit("thread_lock")), createdAt: u53, updatedAt: u53,
+});
+export const scheduleSelection = union(
+  row({ actionId: id }),
+  row({ projectionProtocol: opt(lit(2)), cursor: opt(label), backend: opt(nativeBackend), threadId: opt(id),
+    kind: opt(scheduleKind), includeTerminal: opt(bool), includeFailed: opt(bool), terminalUpdatedAfter: opt(u53) }),
+);
+export const scheduleMetadata = row({ projectionProtocol: opt(lit(2)), revision: opt(label), complete: opt(bool),
+  nextCursor: opt(label), observedAt: opt(u53) });
 const queueDisplay = refine(text(3 * QUEUED_DISPLAY_TEXT_MAX_RAW), "bounded queue display",
   value => value.length <= QUEUED_DISPLAY_TEXT_MAX_RAW);
 const queueFields = {
@@ -434,8 +502,9 @@ export const collections = {
   [Id.THREAD_AUDIT_LOGS]: collection(2, 3n, threadKey, row({
     transitionId: id, fromMode: id, toMode: id, status: id, time: u64,
   })),
-  [Id.SCHEDULED_ACTIONS]: collection(6, 1n, union(threadScope, project), row({
-    id, kind: id, status: id, displayText: label, scheduledTime: u64,
+  [Id.SCHEDULED_ACTIONS]: collection(6, 1n, union(threadScope,
+    row({ kind: lit("project"), projectKey: text(4106, 1), scheduleSelection: opt(scheduleSelection) })), row({
+    id, kind: id, status: id, displayText: label, scheduledTime: u64, action: opt(scheduleAction),
   })),
   [Id.THREAD_TODOS]: collection(3, 1n, workScope, todo),
   [Id.THREAD_DEPENDENCIES]: collection(4, 1n, workScope, edge),
@@ -603,31 +672,6 @@ const launchSettings = row({
   backend: id, model: opt(id), ...launch, codexModelProviderId: opt(id), codexEnvironmentId: opt(id),
   codexEnvironmentActionId: opt(id), codexEnvironmentExecutionTarget: opt(id), tokenMiserEnabled: opt(bool),
   prAutoDispatchEnabled: opt(bool), messagingToolUpdateMode: opt(id),
-});
-const collaborationMode = row({
-  mode: one("default", "plan"), settings: opt(row({ model: opt(id), reasoningEffort: opt(id), developerInstructions: opt(body) })),
-});
-const reviewTarget = tagged("type", 1, [
-  ["pullRequest", row({ type: lit("pullRequest"), url: text(4096, 1) })],
-  ["pullRequests", row({ type: lit("pullRequests"), pullRequests: array(row({ url: text(4096, 1) }), 32, 1) })],
-  ["branch", row({ type: lit("branch"), branch: id })],
-  ["path", row({ type: lit("path"), path: text(4096, 1) })],
-  ["uncommittedChanges", row({ type: lit("uncommittedChanges") })],
-  ["baseBranch", row({ type: lit("baseBranch"), branch: id })],
-  ["commit", row({ type: lit("commit"), sha: id, title: opt(label) })],
-  ["custom", row({ type: lit("custom"), instructions: body })],
-]);
-const reviewOptions = row({
-  target: reviewTarget, delivery: opt(one("inline", "detached")), cwd: opt(text(4096, 1)),
-  runMode: opt(one("codex-sub-agent", "pwragent-sub-agent", "claude-code-review")),
-  afterReview: opt(one("auto-fix", "wait")), reviewBackend: opt(nativeBackend), model: opt(id),
-  serviceTier: opt(id), reasoningEffort: opt(id), fastMode: opt(bool),
-});
-const reviewSource = row({ ownerId: id, requestId: id, connectionId: opt(id), surfaceSelector: opt(label), instanceId: opt(peer) });
-const attribution = row({
-  kind: one("agent", "sub-agent", "automation"),
-  sourceThread: opt(row({ backend: nativeBackend, threadId: id, messageId: opt(id), turnId: opt(id), rootTurnId: opt(id), title: opt(label) })),
-  threadTodo: opt(row({ id, title: opt(label) })),
 });
 const reactions = row({ include: opt(array(text(128), 32)), exclude: opt(array(text(128), 32)) });
 const triIds = row({ include: opt(array(id, 32)), exclude: opt(array(id, 32)) });
@@ -1115,7 +1159,7 @@ function buildCommands() {
     "thread.rewind": operate(threadKey, row({ ...expected, toTurnId: id })),
     "thread.undoRewind": operate(threadKey, request),
     "schedule.upsert": schedule(threadKey, row({
-      existing: opt(row(scheduled)), scheduledAt: u64, repeatMs: opt(bigint(1n)), target: scheduleTarget,
+      existing: opt(row(scheduled)), scheduledAt: u64, repeatMs: opt(bigint(1n)), target: scheduleTarget, scheduleWrite: opt(scheduleWrite),
     }), action),
     "schedule.cancel": schedule(threadKey, row(scheduled)),
     "schedule.run": schedule(threadKey, row(scheduled)),
@@ -1543,6 +1587,13 @@ function buildRegistry() {
         projection = connectTodoRow;
       } else if (key === Id.PEER_DIRECTORY && (navigationVersion ?? 0) < 2) {
         projection = portablePeer;
+      } else if (key === Id.SCHEDULED_ACTIONS) {
+        const selected = collections[Id.SCHEDULED_ACTIONS].scope.parse(value.scope, "encode", []).value;
+        if (selected.kind === "project" && selected.scheduleSelection) {
+          requiredGrantScopes = 3n;
+          return { requiredGrantScopes, additionalProfiles: [[1, 1], [2, 5]] as const,
+            responseSchema: collectionResponse(collections[Id.SCHEDULED_ACTIONS].item, scheduleMetadata) };
+        }
       } else if (key === Id.THREAD_QUEUE) {
         const selected = queueScope.parse(value.scope, "encode", []).value;
         const entry = selected.kind === "entry";
@@ -1660,6 +1711,11 @@ function buildRegistry() {
       if ((tag === "factory.step" && "dispatch" in v.typedInput)
         || (tag === "factory.autopilot" && "configure" in v.typedInput)) {
         return { additionalProfiles: [[2, 5]] as const, requiredGrantScopes: mask | 4n };
+      }
+      if (tag === "schedule.upsert" && "scheduleWrite" in v.typedInput && v.typedInput.scheduleWrite) {
+        const write = v.typedInput.scheduleWrite;
+        const messaging = write.operation === "create" && write.origin === "messaging" && write.review?.todo;
+        return { additionalProfiles: [[2, 5]] as const, requiredGrantScopes: messaging ? mask | 2048n : mask };
       }
       if ("authorityAction" in v.typedInput || "placementInput" in v.typedInput) return { additionalProfiles: [[2, 5]] as const };
       if ("queueOptions" in v.typedInput || "reviewOptions" in v.typedInput || "reviewSource" in v.typedInput || "recoveryAction" in v.typedInput
