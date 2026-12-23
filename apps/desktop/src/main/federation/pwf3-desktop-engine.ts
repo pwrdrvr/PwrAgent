@@ -394,9 +394,19 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       app.terminalExited(authenticatedOrigin, sessionId, "owner");
       return true;
     };
+    terminals.ports.terminateBackground = request => {
+      if (!desktop.backend.terminateBackgroundTerminal) throw new CommandError(E.ERR_PROFILE_UNSUPPORTED);
+      return desktop.backend.terminateBackgroundTerminal(request);
+    };
     const list = handlers.reads.ptyList;
     handlers.reads.ptyList = async (selector, context) => {
       const viewer = context.authenticatedOrigin;
+      if (selector.background) {
+        if (!selector.thread || !desktop.backend.listBackgroundTerminals) throw new CommandError(E.ERR_PROFILE_UNSUPPORTED);
+        const { supported, terminals } = await desktop.backend.listBackgroundTerminals(local(selector.thread));
+        const { items, nextCursor } = desktopPage(terminals, selector);
+        return omitUndefinedFields({ items: [], nextCursor, inventory: { supported, terminals: items } });
+      }
       if (selector.thread) {
         const session = ingress(viewer);
         const service = host.pty();
@@ -495,6 +505,13 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
             && (!caps.includes("messaging_files") || !host.permissions().filePush)) return false;
         }
         if (request.tag.startsWith("pty.") && !host.permissions().remoteShells) return false;
+        if (request.tag === "pty.list" && request.selector.background && (context.callerNamespace
+          || !request.selector.thread || !visible(context.authenticatedOrigin, request.selector.thread))) return false;
+        if (request.tag === "pty.close" && "typedInput" in request && "backgroundThread" in request.typedInput) {
+          const { backend, threadId } = request.typedInput.backgroundThread;
+          if (context.callerNamespace || !caps.includes("turn_control")
+            || !context.threadAuthority?.allows(() => [app.origins.get(backend, threadId)])) return false;
+        }
         if (request.tag.startsWith("tcp.") && !host.permissions().portForwarding) return false;
         if (request.tag.startsWith("handoff.")) {
           if ((request.tag === "handoff.import" && !context.threadAuthority)
@@ -3942,15 +3959,31 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async listBackgroundTerminals(request: Input<"listBackgroundTerminals">) {
     const client = this.native();
     if (!client) return super.listBackgroundTerminals(request);
-    const res = await client.read({ tag: "pty.list", selector: { thread: identity(request) } });
-    return { supported: true, terminals: res.items } as unknown as Awaited<ReturnType<Backend["listBackgroundTerminals"]>>;
+    const terminals: import("@pwragent/shared/contracts/background-terminals").CodexBackgroundTerminal[] = [];
+    const seen = new Set<string>();
+    let cursor: Uint8Array | undefined;
+    do {
+      const { inventory, nextCursor } = await client.read({ tag: "pty.list",
+        selector: { thread: identity(request), background: true, ...(cursor && { cursor }) } });
+      if (!inventory || (nextCursor && !inventory.terminals.length)) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+      for (const task of inventory.terminals) {
+        if (seen.has(task.processId)) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+        seen.add(task.processId);
+        terminals.push(task);
+      }
+      if (!nextCursor) return { supported: inventory.supported, terminals };
+      cursor = nextCursor;
+    } while (cursor);
+    throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
   }
 
   override async terminateBackgroundTerminal(request: Input<"terminateBackgroundTerminal">) {
     const client = this.native();
     if (!client) return super.terminateBackgroundTerminal(request);
-    await confirmed(client, { ...admission(client), tag: "pty.close", target: { sessionId: request.processId }, typedInput: { lease: "background" } });
-    return {} as Awaited<ReturnType<Backend["terminateBackgroundTerminal"]>>;
+    const receipt = await confirmed(client, { ...admission(client), tag: "pty.close", target: { sessionId: request.processId },
+      typedInput: { backgroundThread: identity(request) } });
+    if (receipt.tag !== "pty.close" || receipt.result?.terminated === undefined) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return { terminated: receipt.result.terminated };
   }
 
   override async applicationWorkspaceExists(targetPath: string) {

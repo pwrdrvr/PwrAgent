@@ -246,3 +246,27 @@ it.each([false, true])("retains approved lock reasons and recovery steps for eac
   }
   expect(legacy).not.toHaveBeenCalled();
 });
+
+it.each([false, true])("separates backend background tasks from interactive PTY leases (routed %s)", async routed => {
+  const { backend, owner, viewer, gateway, legacy } = await network(routed);
+  for (const node of [owner, viewer, gateway]) {
+    if (!node) continue;
+    node.caps.push("remote_pty");
+    node.permissions.remoteShells = true;
+  }
+  const thread = { backend: "codex", threadId: "t" } as const;
+  const processId = "opaque";
+  const task = { processId, itemId: "i", command: "make", cwd: "/work", osPid: 25, cpuPercent: 7.5, memoryKb: 24 };
+  const inventory = { supported: true, terminals: [task] };
+  const list = vi.fn(async () => inventory);
+  const stop = vi.fn(async () => ({ terminated: false }));
+  Object.assign(owner.desktop.backend, { listBackgroundTerminals: list, terminateBackgroundTerminal: stop });
+  expect(await backend.listBackgroundTerminals(thread)).toEqual(inventory);
+  expect(list).toHaveBeenCalledWith(thread);
+  expect(await backend.terminateBackgroundTerminal({ ...thread, processId })).toEqual({ terminated: false });
+  expect(stop).toHaveBeenCalledWith({ ...thread, processId });
+  owner.permissions.remoteShells = false;
+  await expect(backend.terminateBackgroundTerminal({ ...thread, processId })).rejects.toThrow();
+  expect(stop).toHaveBeenCalledTimes(1);
+  expect(legacy).not.toHaveBeenCalled();
+});

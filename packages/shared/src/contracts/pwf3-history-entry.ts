@@ -19,7 +19,7 @@ const nil: Schema<null> = {
 };
 // The deterministic profile is integer-only. Preserve fractional provider
 // timings with a canonical decimal string, never a rounded integer.
-const decimal: Schema<number> = {
+export const decimal: Schema<number> = {
   describe: () => ({ kind: "ref", name: "decimal" }),
   parse(input, mode, path) {
     const value = mode === "decode" && typeof input === "string" ? Number(input) : input;

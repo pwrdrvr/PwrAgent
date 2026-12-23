@@ -332,6 +332,7 @@ export type DesktopDomainOptions = Policy & {
     hasThread(viewer: string, thread: ThreadKey): boolean;
   };
   pty?: {
+    terminateBackground?: import("./federation-backend-bridge").FederationBackendOperations["terminateBackgroundTerminal"];
     service: Pick<FederationPtyService, "resize" | "close">;
     owns(viewer: string, session: string, lease: string, stream?: number): boolean;
   };
@@ -902,7 +903,13 @@ function bindPty(pty: NonNullable<DesktopDomainOptions["pty"]>, writes: Partial<
     pty.service.resize(viewer, { sessionId, cols: columns, rows });
     return completed;
   };
-  writes.ptyClose = async ({ sessionId }, { lease, retainHistory, streamId }, { authenticatedOrigin: viewer }) => {
+  writes.ptyClose = async ({ sessionId }, input, { authenticatedOrigin: viewer }) => {
+    if ("backgroundThread" in input) {
+      if (!pty.terminateBackground) unsupported();
+      const result = await pty.terminateBackground({ ...local(input.backgroundThread), processId: sessionId });
+      return { ...completed, result: { revision: revision(result), terminated: result.terminated } };
+    }
+    const { lease, retainHistory, streamId } = input;
     if (!pty.owns(viewer, sessionId, lease, streamId)) return failed;
     pty.service.close(viewer, { sessionId, ...(retainHistory !== undefined && { retainHistory }),
       ...(streamId !== undefined && { pwf3StreamId: streamId }) });

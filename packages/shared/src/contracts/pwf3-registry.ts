@@ -2,7 +2,7 @@ import {
   automationSettings, branchDrift, commitPlan, draftedMessage, heldWake, pushResult, resolveWake, retainedBranch,
   handedOff, handoff, lockState, moved, recreated, removal, removed, switchedBranch, updatedBranch, watchCommand, watchResult,
 } from "./pwf3-forge";
-import { approvalEvidence } from "./pwf3-history-entry";
+import { approvalEvidence, decimal } from "./pwf3-history-entry";
 import { CELESTIAL_ICON_IDS } from "./celestial";
 import { fleetConfiguration, fleetConfigured, fleetDispatch, fleetDispatched, fleetRequest, fleetStatus } from "./pwf3-factory-fleet";
 import {
@@ -853,7 +853,15 @@ function buildQueries() {
     "git.lock": git(union(directory, row({ gitThread: threadKey, worktreePath: id })),
       union(row({ holder: opt(threadKey), revision }), row({ gitResult: lockState }))),
     "pty.state": query(10, 64n)(terminalScope, atomic(terminalState)),
-    "pty.list": query(10, 64n)(row({ ...page, thread: opt(threadKey) }), list(pty)),
+    "pty.list": query(10, 64n)(row({ ...page, thread: opt(threadKey), background: opt(lit(true)) }), row({
+      items: array(pty, 200), nextCursor: opt(cursor), inventory: opt(row({
+        supported: bool, terminals: array(row({
+          itemId: id, processId: id, command: body, cwd: label, osPid: opt(u53), cpuPercent: opt(decimal),
+          memoryKb: opt(decimal), kind: opt(one("command", "agent", "task")), agentType: opt(label),
+          progress: opt(body), background: opt(bool), startedAt: opt(u53),
+        }), 200),
+      })),
+    })),
     "pty.snapshot": query(10, 64n)(row({ sessionId: id, lease: id, lastOutputSeq: u64 }), snapshot),
     "tcp.services": query(11, 128n)(row({ ...page, thread: opt(threadKey) }), list(row({ serviceId: id, name: id, port: positive }))),
     "messaging.pdf": messaging(destination, flag),
@@ -1342,7 +1350,8 @@ function buildCommands() {
     "pty.resize": shell(terminal, row({ ...binding, ...size })),
     "pty.detach": shell(terminal, row(binding)),
     "pty.reattach": shell(terminal, row({ lease: opt(id), streamId: bindingId, lastOutputSeq: u64 }), snapshot),
-    "pty.close": shell(terminal, row({ lease: id, retainHistory: opt(bool), streamId: opt(bindingId) })),
+    "pty.close": shell(terminal, union(row({ lease: id, retainHistory: opt(bool), streamId: opt(bindingId) }),
+      row({ backgroundThread: threadKey })), row({ revision, terminated: opt(bool) })),
     "tcp.lease": forward(service, row({ port: positive, requestedExpiry: u64 }), lease),
     "tcp.renew": forward(service, lease, lease),
     "tcp.release": forward(service, lease),
@@ -1744,6 +1753,11 @@ function buildRegistry() {
         selector.fleet ? { additionalProfiles: [[2, 5]], requiredGrantScopes: q.mask | 1n } : {});
       continue;
     }
+    if (tag === "pty.list") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        selector.background ? { additionalProfiles: [[2, 5]], requiredGrantScopes: q.mask | 1n } : {});
+      continue;
+    }
     if (tag === "git.heldWakes") {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
         selector.detailed ? { additionalProfiles: [[2, 5]] } : {});
@@ -1821,6 +1835,7 @@ function buildRegistry() {
       } : undefined;
     }
     register("command.dispatch", profileId, mask, dispatch, receipt, shared, v => {
+      if ("backgroundThread" in v.typedInput) return { additionalProfiles: [[2, 5]] as const, requiredGrantScopes: mask | 4n };
       if ("gitThread" in v.target || "gitAction" in v.typedInput || (tag.startsWith("git.") && ("fingerprint" in v.typedInput
         || "watchCommand" in v.typedInput || "automation" in v.typedInput || "resolutions" in v.typedInput
         || "rememberMethod" in v.typedInput || "provider" in v.typedInput))) {
