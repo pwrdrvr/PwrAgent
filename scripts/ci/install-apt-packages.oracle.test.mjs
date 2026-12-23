@@ -13,17 +13,24 @@ const scriptPath = path.join(repoRoot, ".github/scripts/install-apt-packages.sh"
 const LIMIT_SECONDS = 2;
 const PACKAGES = ["openbox", "x11-utils"];
 
-// Stand-in apt-get. It uses the first listed mirror, and that mirror's name
-// says which command it breaks and how, as in `trickle-update`.
+// Stand-in apt-get. It uses the first listed mirror, or the source's own host
+// when the sources do not use the mirror list. The host's name says which
+// command it breaks and how, as in `trickle-update`; `once-` recovers.
 const APT_GET = `#!/usr/bin/env bash
-mirror="$(head -n 1 "$APT_MIRRORS_FILE")"
+mirror="$(sed -n 's/^URIs: //p' "$APT_CONFIG_DIR/sources.list.d/ubuntu.sources")"
+if [[ "$mirror" == mirror+file:* ]]; then mirror="$(head -n 1 "\${mirror#mirror+file:}")"; fi
 phase=install
 [[ "$1" == update ]] && phase=update
 [[ " $* " == *" --download-only "* ]] && phase=download
 if [[ "$phase" == install && " $* " != *" --no-download "* ]]; then phase=download; fi
+if [[ "$mirror" == once-* ]] && ! grep -qx "$phase $mirror" "$APT_LOG"; then
+  behavior="\${mirror#once-}"
+else
+  behavior="$mirror"
+fi
 echo "$phase $mirror" >> "$APT_LOG"
 if [[ "$phase" != install ]]; then
-  case "$mirror" in
+  case "$behavior" in
     trickle-$phase) while :; do echo byte; sleep 0.1; done ;;
     error-$phase) exit 100 ;;
   esac
@@ -49,11 +56,16 @@ afterAll(() => {
   rmSync(workDir, { force: true, recursive: true });
 });
 
-async function install(mirrors) {
+async function install(mirrors, directSource) {
   const caseDir = mkdtempSync(path.join(workDir, "case-"));
-  const mirrorsFile = path.join(caseDir, "mirrors.txt");
+  const mirrorsFile = path.join(caseDir, "apt-mirrors.txt");
   const log = path.join(caseDir, "apt.log");
   writeFileSync(mirrorsFile, mirrors.map((mirror) => `${mirror}\n`).join(""));
+  mkdirSync(path.join(caseDir, "sources.list.d"));
+  writeFileSync(
+    path.join(caseDir, "sources.list.d/ubuntu.sources"),
+    `Types: deb\nURIs: ${directSource ?? `mirror+file:${mirrorsFile}`}\nSuites: noble\n`,
+  );
   writeFileSync(log, "");
   const startedAt = performance.now();
   const child = spawn("bash", [scriptPath, ...PACKAGES], {
@@ -62,7 +74,7 @@ async function install(mirrors) {
       PATH: `${binDir}${path.delimiter}${process.env.PATH}`,
       APT_DOWNLOAD_LIMITS: `${LIMIT_SECONDS} ${LIMIT_SECONDS}`,
       APT_LOG: log,
-      APT_MIRRORS_FILE: mirrorsFile,
+      APT_CONFIG_DIR: caseDir,
     },
     stdio: "ignore",
   });
@@ -74,6 +86,7 @@ async function install(mirrors) {
     code,
     seconds: (performance.now() - startedAt) / 1000,
     log: readFileSync(log, "utf8").trim().split("\n"),
+    mirrors: readFileSync(mirrorsFile, "utf8").trim().split("\n"),
   };
 }
 
@@ -103,17 +116,31 @@ describe.skipIf(!canRun)("install-apt-packages.sh", () => {
     // Generous slack for a loaded runner; a trickling mirror never finishes.
     expect(seconds).toBeLessThan(2 * LIMIT_SECONDS + 10);
   }, 30_000);
+
+  // The arm64 image lists mirrors that its sources do not use.
+  it.concurrent.each([
+    ["once-trickle-download", 0],
+    ["once-error-update", 0],
+    ["trickle-download", 1],
+  ])("retries %s when the sources do not use the mirror list", async (source, expectedCode) => {
+    const { code, seconds, log, mirrors } = await install([GOOD, GOOD], source);
+    expect(code).toBe(expectedCode);
+    expect(log.filter((line) => line.startsWith("update "))).toEqual([`update ${source}`, `update ${source}`]);
+    expect(mirrors).toEqual([GOOD, GOOD]);
+    expect(seconds).toBeLessThan(2 * LIMIT_SECONDS + 10);
+  }, 30_000);
 });
 
-it("installs the E2E window manager only through the time-limited script", () => {
-  const workflowsDir = path.join(repoRoot, ".github/workflows");
-  const installs = readdirSync(workflowsDir)
+it("installs apt packages in workflows only through the time-limited script", () => {
+  const githubDir = path.join(repoRoot, ".github");
+  const lines = readdirSync(githubDir, { recursive: true })
     .filter((name) => /\.ya?ml$/.test(name))
-    .flatMap((name) => readFileSync(path.join(workflowsDir, name), "utf8").split("\n"))
-    .filter((line) => !line.trimStart().startsWith("#") && /\b(openbox|x11-utils)\b/.test(line))
-    .map((line) => line.trim());
-  expect(installs.length).toBeGreaterThan(0);
-  expect(new Set(installs)).toEqual(
-    new Set(["run: bash .github/scripts/install-apt-packages.sh openbox x11-utils"]),
-  );
+    .flatMap((name) => readFileSync(path.join(githubDir, name), "utf8").split("\n"))
+    .map((line) => line.trim())
+    .filter((line) => !line.startsWith("#"));
+  expect(lines.filter((line) => /\bapt(-get)?\s+(-\S+\s+)*(update|install)\b/.test(line))).toEqual([]);
+  expect(lines.filter((line) => line.includes("install-apt-packages.sh")).sort()).toEqual([
+    ...Array(3).fill("run: bash .github/scripts/install-apt-packages.sh openbox x11-utils"),
+    ...Array(2).fill("run: bash .github/scripts/install-apt-packages.sh rpm libarchive-tools"),
+  ]);
 });

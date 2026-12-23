@@ -18,7 +18,8 @@ if [[ $# -eq 0 ]]; then
   exit 2
 fi
 
-mirrors_file="${APT_MIRRORS_FILE:-/etc/apt/apt-mirrors.txt}"
+apt_dir="${APT_CONFIG_DIR:-/etc/apt}"
+mirrors_file="$apt_dir/apt-mirrors.txt"
 # Seconds per attempt. A healthy download takes under 15 seconds.
 read -r -a limits <<< "${APT_DOWNLOAD_LIMITS:-60 150}"
 
@@ -32,10 +33,13 @@ download() {
   ' bash "$@"
 }
 
-# The image lists mirrors in priority order, so the first one is in use.
+# The image lists mirrors in priority order, so the first one is in use. The
+# 24.04 arm64 image also has the file, but its sources name ports.ubuntu.com
+# directly. The retry there can only open a new connection to the same host.
 drop_first_mirror() {
-  if [[ ! -f "$mirrors_file" ]] || (($(wc -l < "$mirrors_file") < 2)); then
-    echo "::warning::No other apt mirror in $mirrors_file; retrying the same source."
+  if ! grep -rqsF "mirror+file:$mirrors_file" "$apt_dir/sources.list" "$apt_dir/sources.list.d" ||
+    (($(wc -l < "$mirrors_file") < 2)); then
+    echo "::warning::No other apt mirror is configured; retrying the same source."
     return
   fi
   echo "Dropping apt mirror: $(head -n 1 "$mirrors_file")"
