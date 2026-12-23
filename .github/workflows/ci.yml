@@ -1430,9 +1430,8 @@ jobs:
           cache-electron: "true"
 
       - name: Install Linux window manager
-        run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y openbox x11-utils
+        timeout-minutes: 5
+        run: bash .github/scripts/install-apt-packages.sh openbox x11-utils
 
       - name: Run desktop replay-backed Electron tests
         id: e2e-tests
@@ -1536,9 +1535,8 @@ jobs:
           cache-electron: "true"
 
       - name: Install Linux window manager
-        run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y openbox x11-utils
+        timeout-minutes: 5
+        run: bash .github/scripts/install-apt-packages.sh openbox x11-utils
 
       - name: Download the test plan
         if: needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.e2e_mode == 'selected'
@@ -1662,9 +1660,8 @@ jobs:
           cache-electron: "true"
 
       - name: Install Linux window manager
-        run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y openbox x11-utils
+        timeout-minutes: 5
+        run: bash .github/scripts/install-apt-packages.sh openbox x11-utils
 
       - name: Run the accessibility audit
         id: e2e-tests
