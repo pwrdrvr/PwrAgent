@@ -131,7 +131,11 @@ it("dispatches every command once, then retries and recovers the exact receipt f
   }
 });
 
-it.each([false, true])("transports every selector, command and receipt to the owner (routed=%s)", async routed => {
+const offers = [undefined, ...([1, 3] as const).flatMap(connect =>
+  (["owner", "viewer"] as const).map(side => ({ side, connect })))];
+
+it.each(offers.flatMap(published => [false, true].map(routed => ({ routed, published }))))(
+  "transports every selector, command and receipt (routed=$routed, offer=$published)", async ({ routed, published }) => {
   const calls: unknown[] = [];
   const reads = Object.fromEntries(Object.entries(queries).map(([tag, q]) => [
     port(tag), async (selector: unknown) => {
@@ -149,17 +153,30 @@ it.each([false, true])("transports every selector, command and receipt to the ow
     options => new DomainDispatcher(options.owner, options.store, reads, writes),
   );
   onTestFinished(() => { install.mockRestore(); });
-  const graph = await network(routed, false, undefined, undefined, undefined, true);
+  const graph = await network(routed, false, undefined, undefined, undefined, true, false, published);
+  if (published) {
+    const leg = published.side === "owner" ? graph.last : graph.first;
+    expect(leg.server.profiles?.get(ProfileId.CONNECT)).toBe(published.connect);
+    expect(leg.client.profiles?.get(ProfileId.THREADS_CORE)).toBe(2);
+  }
   for (const node of [graph.viewer, graph.gateway, graph.owner]) {
     if (!node) continue;
     node.caps.push(...FEDERATION_CAPABILITIES);
     Object.assign(node.permissions, { remoteShells: true, portForwarding: true, filePush: true });
   }
   const { domain } = graph.client;
+  const requests: DomainRead[] = [];
+  const writesToRecover: Dispatch[] = [];
   const signal = AbortSignal.timeout(30000);
   for (const [tag, q] of Object.entries(queries)) {
     const selector = sample(q.selector.describe());
     const response = await domain.read({ tag, selector } as DomainRead, 5000, signal);
+    if (published && tag === "queue.lookup") {
+      expect(response, tag).toMatchObject({ ok: false, error: { code: E.ERR_PROFILE_UNSUPPORTED } });
+      expect(calls).toEqual([]);
+      continue;
+    }
+    requests.push({ tag, selector } as DomainRead);
     expect(response, tag).toEqual({ ok: true, value: sample(q.result.describe()) });
     expect(calls.splice(0)).toEqual([[tag, selector]]);
   }
@@ -169,12 +186,44 @@ it.each([false, true])("transports every selector, command and receipt to the ow
     const key = { tag, owner: "owner", requestId: tag, target };
     const command = { ...key, typedInput, createdAtMs: BigInt(Date.now()), payloadHash: new Uint8Array(32) } as Dispatch;
     command.payloadHash = await commandHash(command, encodeCbor);
+    writesToRecover.push(command);
     const receipt = await domain.dispatch(command, 5000, signal);
     expect(receipt, tag).toMatchObject({ ok: true, value: { ...key, state: "completed", outcome: "completed" } });
     expect(await domain.dispatch(command, 5000, signal), tag).toEqual(receipt);
     expect(await domain.receipt(key as Dispatch, 5000, signal), tag).toEqual(receipt);
     expect(structuredClone(calls.splice(0))).toEqual(structuredClone([[tag, target, typedInput]]));
   }
+  // The same authenticated caller may recover a committed outcome on a
+  // new ingress, but neither a stale client nor a revoked peer may use it.
+  const unavailable = async (client: typeof domain) => {
+    for (const request of requests) expect((await client.read(request, 5000, signal)).ok, request.tag).toBe(false);
+    for (const command of writesToRecover) {
+      const { owner, tag, requestId, target } = command;
+      expect((await client.receipt({ owner, tag, requestId, target } as Dispatch, 5000, signal)).ok, tag).toBe(false);
+      expect((await client.dispatch(command, 5000, signal)).ok, tag).toBe(false);
+    }
+    expect(calls).toEqual([]);
+  };
+  graph.first.disconnect();
+  await unavailable(domain);
+  const replacement = await graph.reconnect();
+  const restored = graph.viewer.engine.client("owner")!.domain;
+  for (const request of requests) {
+    expect((await restored.read(request, 5000, signal)).ok, request.tag).toBe(true);
+    expect(calls.splice(0)).toEqual([[request.tag, request.selector]]);
+  }
+  for (const command of writesToRecover) {
+    const { owner, tag, requestId, target } = command;
+    const key = { owner, tag, requestId, target };
+    expect(await restored.receipt(key as Dispatch, 5000, signal), tag)
+      .toMatchObject({ ok: true, value: { ...key, outcome: "completed" } });
+    expect((await restored.dispatch(command, 5000, signal)).ok, tag).toBe(true);
+    expect(calls).toEqual([]);
+  }
+  replacement.revoke();
+  expect(replacement.server.signal.aborted).toBe(true);
+  replacement.client.close(E.ERR_PEER_REVOKED);
+  await unavailable(restored);
   expect(graph.legacy).not.toHaveBeenCalled();
 }, 35000);
 

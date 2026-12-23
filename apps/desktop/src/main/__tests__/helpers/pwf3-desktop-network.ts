@@ -27,7 +27,8 @@ import { resetPwf3Telemetry } from "../../federation/pwf3-telemetry";
 type Host = Parameters<typeof bindDesktopEngine>[2];
 const thread = { backend: "codex", threadId: "t" } as const;
 export async function network(routed: boolean, queued = false, factoryGrant?: boolean,
-  observe?: (receiver: string, sender: string, frame: Pwf3Frame) => void, ownerThreadsVersion?: number, peerAdmin = false, gitWrite = false) {
+  observe?: (receiver: string, sender: string, frame: Pwf3Frame) => void, ownerThreadsVersion?: number, peerAdmin = false, gitWrite = false,
+  published?: { side: "viewer" | "owner"; connect: 1 | 3 }) {
   const root = mkdtempSync(join(tmpdir(), "pwf3-engine-"));
   const db = StateDb.open(join(root, "db"));
   attachSqliteWriteMetrics({ db: db.raw, dbPath: db.raw.name });
@@ -203,6 +204,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
 
   type Node = ReturnType<typeof node>;
   async function link(a: Node, b: Node) {
+    let revoked = false;
     let capture: ((deliver: () => void) => void) | undefined;
     let dispatch: number | undefined;
     const receive = vi.fn((envelope: FederationProtocolEnvelope): void => legacy(envelope));
@@ -225,7 +227,11 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
       }, {
         ...here.carrier,
         ...(ownerThreadsVersion && here === owner && { profiles: new Map(here.carrier.profiles).set(2, ownerThreadsVersion) }),
-        identity: here.identity, pins: () => [pin],
+        ...(published && here.identity.id === published.side && {
+          profiles: new Map(Array.from({ length: 13 }, (_, i) => [i + 1, i === 1 ? 2 : i === 12 ? published.connect : 1] as const)),
+          features: 0x1e8n,
+        }),
+        identity: here.identity, pins: () => revoked ? [] : [pin],
         scopes: dial && grants ? grants.requestScopes : here.carrier.scopes, receiveScopes: here.carrier.receiveScopes,
         async handle(frame, abort, session) {
           observe?.(here.identity.id, there.identity.id, frame);
@@ -264,7 +270,11 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
       client.close();
       server.close();
     }
-    return { server, client, receive, holdReply, disconnect, transport: transport!, pin: a.identity, send: vi.spyOn(client, "sendStream") };
+    function revoke() {
+      revoked = true;
+      server.refresh();
+    }
+    return { server, client, receive, holdReply, disconnect, revoke, transport: transport!, pin: a.identity, send: vi.spyOn(client, "sendStream") };
   }
   const viewer = node("viewer");
   const owner = node("owner");
