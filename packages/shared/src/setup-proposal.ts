@@ -33,6 +33,8 @@ export interface FactorySetupSpending {
     enabled: boolean;
     /** Approving calls also requires this route change. */
     requiresRoute: boolean;
+    /** An approval in effect now that the route change would end. */
+    replaces?: { model: string; maxUsd: number };
   };
   codingTurns: { confirmed: boolean; maxUsd?: number };
   requestCeilings: { threadsPerProjectDay: number; turnsPerThreadDay: number; decisionsPerThreadDay: number };
@@ -136,6 +138,12 @@ export function spendMicros(usd: number): number | undefined {
 /** Zero, missing, fractional-micro and non-finite amounts never authorize spending. */
 export function isSpendAmount(usd: unknown): usd is number {
   return typeof usd === "number" && usd > 0 && spendMicros(usd) !== undefined;
+}
+
+/** Whole cents, or every digit of a smaller amount. */
+export function formatSpendUsd(usd: number) {
+  const cents = usd.toFixed(2);
+  return "$" + (Number(cents) === usd ? cents : String(usd));
 }
 
 export function offeredSetupGrants(plan: FactorySetupPlan): FactorySetupGrant[] {

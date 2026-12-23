@@ -404,6 +404,29 @@ it.each([[4.1, "$4.10"], [1.15, "$1.15"], [0.125, "$0.125"]])("shows a limit of 
     .toHaveTextContent(`This machine allows ${shown} · ${shown} per day applies`);
 });
 
+it("shows a running approval that the offered route would end", () => {
+  const { decision } = spendingProposal.plan.spending!;
+  const spending = { ...spendingProposal.plan.spending!, decision: { ...decision!, requiresRoute: true,
+    replaces: { model: "gpt-6-luna", maxUsd: 0.08 } } };
+  render(<SetupProposalCard proposal={{ ...spendingProposal, plan: { ...spendingProposal.plan, spending } }}
+    busy={false} decide={vi.fn()} />);
+  expect(screen.getByRole("region", { name: "Spending" }))
+    .toHaveTextContent("Allowed now · gpt-6-luna · Up to $0.08 each. Changing the decision model ends this approval.");
+});
+
+it("doesn't say approved calls are allowed while they're held", () => {
+  const { decision } = spendingProposal.plan.spending!;
+  const spending = { ...spendingProposal.plan.spending!, decision: { ...decision!, enabled: true, maxUsd: 0.5 },
+    holds: [{ grant: "decision_calls" as const, reason: "The daily limit is $0." }] };
+  const plan = { ...spendingProposal.plan, optIns: [], spending };
+  const view = render(<SetupProposalCard proposal={{ ...spendingProposal, plan }} busy={false} decide={vi.fn()} />);
+  expect(screen.getByText("Decision calls are approved but held")).toBeVisible();
+  expect(screen.getByText("Held · The daily limit is $0.")).toBeVisible();
+  view.rerender(<SetupProposalCard proposal={{ ...spendingProposal, plan: { ...plan, spending: { ...spending, holds: [] } } }}
+    busy={false} decide={vi.fn()} />);
+  expect(screen.getByText("Decision calls are allowed")).toBeVisible();
+});
+
 it("states why spending can't be approved and offers no control for it", () => {
   const plan = { ...spendingProposal.plan, optIns: [], spending: { ...spendingProposal.plan.spending!,
     holds: [{ grant: "decision_calls" as const, reason: "Automation is paused. Resume separately in Factory." }] } };

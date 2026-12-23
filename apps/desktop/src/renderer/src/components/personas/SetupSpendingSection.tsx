@@ -1,6 +1,6 @@
 import { useState } from "react";
 import {
-  effectiveDailyUsd, offeredSetupGrants, setupSpendingError,
+  effectiveDailyUsd, formatSpendUsd as usd, offeredSetupGrants, setupSpendingError,
   type FactorySetupGrant, type FactorySetupPlan, type FactorySpendingApproval, type FactorySpendingGrant,
 } from "@pwragent/shared/setup-proposal";
 
@@ -10,11 +10,6 @@ const sources = { repository: "Repository policy", machine: "This machine", defa
 /** Blank and malformed text stay invalid instead of becoming zero. */
 function amount(text: string) {
   return /^(?:\d+\.?\d*|\.\d+)$/.test(text.trim()) ? Number(text) : Number.NaN;
-}
-
-function usd(value: number) {
-  const cents = value.toFixed(2);
-  return "$" + (Number(cents) === value ? cents : String(value));
 }
 
 /** Spending choices start off. The operator selects each one and enters its amount. */
@@ -51,8 +46,9 @@ export function SetupSpendingSection({ plan, state, editable, busy, approved }: 
   const entered = selected("daily_spend") ? amount(state.daily) : spending.currentDailyUsd;
   const effective = Number.isFinite(entered) ? effectiveDailyUsd(spending, entered) : undefined;
   const narrower = spending.limits.filter((limit) => limit.usd < entered);
-  const held = (grant: FactorySpendingGrant) => spending.holds.filter((hold) => hold.grant === grant)
-    .map(({ reason }) => <div key={reason}>Unavailable · {reason}</div>);
+  const callHolds = spending.holds.filter((hold) => hold.grant === "decision_calls");
+  const held = (grant: FactorySpendingGrant, label = "Unavailable") => spending.holds.filter((hold) => hold.grant === grant)
+    .map(({ reason }) => <div key={reason}>{label} · {reason}</div>);
   const choice = (grant: FactorySpendingGrant, label: string) => editable && offered.includes(grant)
     ? <label className="persona-spending__choice">
       <input type="checkbox" checked={selected(grant)} disabled={busy} onChange={() => state.toggle(grant)} />{label}
@@ -76,8 +72,14 @@ export function SetupSpendingSection({ plan, state, editable, busy, approved }: 
         {held("daily_spend")}
       </div>
       <div>
-        {decision?.enabled ? <span>Decision calls are allowed</span> : choice("decision_calls", "Allow decision calls")}
+        {decision?.enabled
+          ? <span>{callHolds.length ? "Decision calls are approved but held" : "Decision calls are allowed"}</span>
+          : choice("decision_calls", "Allow decision calls")}
         {decision && <div>{providers[decision.provider]} · <code>{decision.model}</code> · Account <code>{decision.account}</code></div>}
+        {decision?.replaces && <div>
+          Allowed now · <code>{decision.replaces.model}</code> · Up to {usd(decision.replaces.maxUsd)} each.
+          Changing the decision model ends this approval.
+        </div>}
         {editable && selected("decision_calls") && decision?.bound === "operator" && <label className="persona-spending__amount">
           Most one call can cost (USD)
           <input inputMode="decimal" value={state.perCall} disabled={busy} onChange={(event) => state.setPerCall(event.target.value)} />
@@ -89,7 +91,8 @@ export function SetupSpendingSection({ plan, state, editable, busy, approved }: 
         </div>}
         {decision && <div>A call that would pass the daily limit is held before it’s sent. No other provider is used instead.</div>}
         {decision && <div>Decision calls also assess risk for merges you’ve already approved. They don’t allow new merges.</div>}
-        {held("decision_calls")}
+        {held("decision_calls", decision?.enabled ? "Held" : undefined)}
+        {decision?.enabled && <div>To change the maximum, turn decision calls off in Factory setup, then approve a new proposal.</div>}
       </div>
       <div>
         <div>Coding turns · {codingTurns.confirmed

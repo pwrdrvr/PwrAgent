@@ -94,6 +94,13 @@ export function launchRequest(
   };
 }
 
+/** Leaving the approval out turns calls off. Everything else stays as the owner saved it. */
+export function decisionCallsOffRequest(saved: FactoryProjectSetupSnapshot): FactoryProjectSetupRequest {
+  const assignment = { ...saved.assignment };
+  delete assignment.decisionCalls;
+  return { projectKey: saved.projectKey, expectedRevision: saved.revision, action: "save", tracked: saved.tracked, assignment };
+}
+
 export function launchThreads(saved: FactoryProjectSetupSnapshot, items: readonly FactoryLocalItem[], excluded: string[]) {
   const local = new Map<string, FactoryLocalItem>();
   for (const item of items) {

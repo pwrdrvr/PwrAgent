@@ -211,3 +211,45 @@ it("requires another preview after a stale save attempted from the leave prompt"
   expect(await screen.findByRole("alertdialog", { name: "Unsaved changes to PR Late" })).toHaveTextContent(/preview/i);
   expect(screen.queryByText("Save changes")).toBeNull();
 });
+
+const approvedCalls = { planDigest: "calls", maxUsd: 0.1 };
+function approvedSnapshot(workflowId: string) {
+  const assignment = { workflowId, decisionCalls: approvedCalls };
+  return { ...snapshot({ projectKey, action: "preview", tracked: true, expectedRevision: "r1", assignment }), decisionCalls: approvedCalls };
+}
+
+it.each(["pr-late", "pr-early"])("turns approved decision calls off on %s without changing anything else", async (workflowId) => {
+  let current: FactoryProjectSetupSnapshot = approvedSnapshot(workflowId);
+  const setup = vi.fn(async (request: FactoryProjectSetupRequest) => {
+    if ("action" in request) current = snapshot(request);
+    return current;
+  });
+  mount(setup);
+  const turnOff = await screen.findByText("Turn off decision calls");
+  turnOff.focus();
+  fireEvent.click(turnOff);
+  await screen.findByText("Saved on Test owner");
+  expect(setup.mock.calls.slice(1)).toEqual([[
+    { projectKey, action: "save", tracked: true, expectedRevision: "r1", assignment: { workflowId } },
+  ]]);
+  // Factory can turn calls off. Only the setup proposal can turn them on.
+  expect(screen.queryByText("Turn off decision calls")).toBeNull();
+  expect(screen.queryByText(/Decision calls · Allowed/)).toBeNull();
+  // The pressed button is gone, so keyboard focus must not fall to the page.
+  expect(screen.getByText(workflowId === "pr-late" ? "Edit PR Late" : "Start from PR Late")).toHaveFocus();
+});
+
+it("keeps approved decision calls through an unrelated PR Late edit", async () => {
+  const setup = vi.fn(async (request: FactoryProjectSetupRequest) => "action" in request ? snapshot(request) : approvedSnapshot("pr-late"));
+  mount(setup);
+  fireEvent.click(await screen.findByText("Edit PR Late"));
+  fireEvent.click(screen.getByText("Pause automation"));
+  fireEvent.click(screen.getByText("Preview changes"));
+  await screen.findByText("Owner preview");
+  expect(setup.mock.calls.at(-1)![0]).toMatchObject({ action: "preview", assignment: { decisionCalls: approvedCalls } });
+});
+
+it("shows an active decision-call approval on every workflow", async () => {
+  mount(async () => approvedSnapshot("pr-early"));
+  expect(await screen.findByText("Decision calls · Allowed · Up to $0.10 each")).toBeVisible();
+});

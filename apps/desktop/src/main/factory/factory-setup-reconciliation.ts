@@ -104,6 +104,9 @@ function describeSpending(
   if (automation.paused) hold("decision_calls", "Automation is paused. Resume separately in Factory.");
   const requiresRoute = !!model && saved !== model;
   const enabled = !!decisionCalls && !requiresRoute;
+  // These refuse approved calls. Before approval, the operator can fix them in the same proposal.
+  if (enabled && !snapshot.tracked) hold("decision_calls", "This project isn’t tracked.");
+  if (enabled && !(automation.spendUsd > 0)) hold("decision_calls", "The daily limit is $0.");
   const spending: FactorySetupSpending = {
     period: "utc_day", scope: "project", currentDailyUsd, limits, holds,
     offeredDailyUsd: currentDailyUsd > 0 ? currentDailyUsd : OFFERED_DAILY_USD,
@@ -111,6 +114,7 @@ function describeSpending(
       provider: openai ? "openai" as const : "jev" as const, model, account: revision.slice(0, 8),
       bound: openai ? "computed" as const : "operator" as const, enabled, requiresRoute,
       ...openai ? { maxUsd: OPENAI_FACTORY_DECISION_MAX_USD } : enabled ? { maxUsd: decisionCalls.maxUsd } : {},
+      ...decisionCalls && saved && requiresRoute ? { replaces: { model: saved, maxUsd: decisionCalls.maxUsd } } : {},
     } } : {},
     codingTurns: {
       confirmed: automation.turnMaxUsd !== undefined,
@@ -309,7 +313,7 @@ export function createFactorySetupReconciler(ports: FactoryReconciliationPorts) 
   ): Promise<FactorySetupOutcome> {
     const { projectKey } = plan;
     const before = await inspect(projectKey).catch(() => undefined);
-    if (!before || setupDigest(before.plan) !== setupDigest(plan) 
+    if (!before || setupDigest(before.plan) !== setupDigest(plan)
       || approved.some((grant) => !plan.requiredGrants.includes(grant) && !offeredSetupGrants(plan).includes(grant))) {
       return failure("stale", "Refresh the project, HEAD and settings before approving.", before);
     }

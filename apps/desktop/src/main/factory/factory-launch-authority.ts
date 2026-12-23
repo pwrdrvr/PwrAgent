@@ -30,8 +30,8 @@ export function factoryLaunchAuthority(ports: Ports) {
       || !plan.digest || plan.holds.length || plan.digest !== assignment.attestedPlanDigest) return;
     return { ...automation, planDigest: plan.digest };
   }
-  /** Risk and recovery classifications only. This needs neither Semi-auto nor confirmed coding
-   * costs, so it must never admit a coding turn, publication or merge. */
+  /** Risk classifications only. This needs neither Semi-auto nor confirmed coding costs, so it
+   * must never admit a coding turn, publication or merge. Recovery still needs confirmed costs. */
   function approvedDecisionCalls({ automation, decisionCalls }: FactoryProjectSetupSnapshot) {
     if (!decisionCalls || !(automation.spendUsd > 0)) return;
     return {

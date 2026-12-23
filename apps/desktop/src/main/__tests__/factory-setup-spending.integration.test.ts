@@ -5,6 +5,7 @@ import { deriveFactoryEvidence } from "@pwragent/owner-core/factory-evidence";
 import { defaultFactoryPolicy, parseFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { createSetupProposalService } from "@pwragent/owner-core/setup-proposal-service";
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
+import type { FactoryProjectWorkflowAssignment } from "@pwragent/shared/factory-workflow";
 import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
 import {
   effectiveDailyUsd, type FactorySetupGrant, type FactorySpendingApproval, type SetupProposal,
@@ -15,7 +16,9 @@ import type { GithubPrLiveSnapshot } from "../factory/factory-autopilot-live-pr"
 import { factoryDecisionAuthority } from "../factory/factory-decision-authority";
 import { factoryLaunchAuthority } from "../factory/factory-launch-authority";
 import { factorySpentTodayUsd } from "../factory/factory-launch-spend";
-import { factoryModelPlan, projectSetupSnapshot, type FactorySetupEnvironment } from "../factory/factory-project-setup";
+import {
+  factoryModelPlan, operatorProjectSetup, projectSetupSnapshot, type FactorySetupEnvironment,
+} from "../factory/factory-project-setup";
 import { createFactoryRiskAssessor, type FactoryRiskInput } from "../factory/factory-risk-assessment";
 import { createFactorySetupReconciler } from "../factory/factory-setup-reconciliation";
 import { createOpenAIDecisionsAgentToolsHandler } from "../openai-decisions/openai-decisions-runtime";
@@ -147,6 +150,20 @@ async function harness(toml = jevModels() + accounts + project()) {
   });
   const snapshot = async () => projectSetupSnapshot(key, await environment(), await readRegisteredPolicy());
 
+  /** Factory setup's own save, which only the local operator can make. */
+  const factorySave = async (change: Partial<FactoryProjectWorkflowAssignment>) => {
+    const { assignment, revision } = await snapshot();
+    return operatorProjectSetup({
+      readRegisteredPolicy, environment,
+      async saveAssignment(projectKey, next, expectedRevision, operatorTracking, expectedDecisionRevision) {
+        await store.write({ factory: { projectWorkflow: { projectKey, assignment: next } } }, ["factory"], {
+          expectedFactoryRevision: expectedRevision, operatorTracking, expectedDecisionRevision,
+        });
+        return store.read("factory").workflowLibrary!;
+      },
+    }, { projectKey: key, action: "save", tracked: true, expectedRevision: revision, assignment: { ...assignment, ...change } });
+  };
+
   let proposals!: ReturnType<typeof createSetupProposalService>;
   let authority!: ReturnType<typeof factoryLaunchAuthority>;
   let assess!: ReturnType<typeof createFactoryRiskAssessor>;
@@ -181,7 +198,7 @@ async function harness(toml = jevModels() + accounts + project()) {
   connect();
   let turn = 0;
   const h = {
-    wire, machine, environment, snapshot, spent,
+    wire, machine, environment, snapshot, spent, factorySave,
     status: (id: string) => proposals.requester.status(caller, id),
     authority: () => authority,
     propose: () => proposals.requester.request({ ...caller, turnId: `turn-${++turn}` }, key),
@@ -302,6 +319,8 @@ it.each([["no earlier approval", false], ["an earlier OpenAI approval", true]])(
     await h.edit(jevModels() + await h.toml());
     const p = await h.propose();
     expect(p.plan.spending?.decision).toMatchObject({ provider: "jev", requiresRoute: true, enabled: false });
+    // The operator sees which running approval the new route would end.
+    expect(p.plan.spending?.decision?.replaces).toEqual(approvedBefore ? { model: OPENAI_DECISIONS_MODEL, maxUsd: 0.08 } : undefined);
     await expect(h.approve(p, spendGrants, { dailyUsd: 5, decisionMaxUsd: 2 })).rejects.toThrow();
     expect((await h.snapshot()).decisionCalls !== undefined).toBe(approvedBefore);
 
@@ -391,6 +410,49 @@ it("withdraws decision calls when the account changes and keeps the day's charge
   await h.approve(p, ["decision_calls"], { decisionMaxUsd: 2 });
   expect(await h.decide(2)).toMatchObject({ status: "assessed" });
   expect(await h.decide(3)).toMatchObject({ status: "hold", reason: "Insufficient decision budget." });
+});
+
+it("says approved calls are held exactly when the authority refuses them", async () => {
+  const h = await harness();
+  await approveFive(h, 1);
+  const approved = await h.toml();
+  const changes: [string, (toml: string) => string][] = [
+    ["tracked", (toml) => toml.replace("tracked = true\n", "tracked = false\n")],
+    ["limit", (toml) => toml.replace(/spend_usd = 5\b/, "spend_usd = 0")],
+    ["paused", (toml) => toml.replace(/paused = false/, "paused = true")],
+  ];
+  for (let mask = 0; mask < 1 << changes.length; mask++) {
+    const active = changes.filter((_, index) => mask & (1 << index));
+    const toml = active.reduce((text, [name, change]) => {
+      const next = change(text);
+      expect(next, name).not.toBe(text);
+      return next;
+    }, approved);
+    await h.edit(toml);
+    const p = await h.propose();
+    const { spending } = p.plan;
+    await h.deny(p);
+    const label = active.map(([name]) => name).join(" ") || "unchanged";
+    expect(spending?.decision?.enabled, label).toBe(true);
+    const held = spending!.holds.some(({ grant }) => grant === "decision_calls");
+    expect(held, label).toBe(!(await h.authority().readRiskAutomation(key, threadRef)));
+    expect(held, label).toBe(active.length > 0);
+  }
+});
+
+it("offers calls again with a corrected maximum after the operator turns them off", async () => {
+  const h = await harness();
+  await approveFive(h, 5);
+  const p = await h.propose();
+  expect(p.plan.optIns?.map(({ grant }) => grant)).toEqual(["daily_spend"]);
+  await h.deny(p);
+  // An unrelated Factory save keeps the approval. Leaving it out turns calls off.
+  await h.factorySave({});
+  expect((await h.snapshot()).decisionCalls?.maxUsd).toBe(5);
+  await h.factorySave({ decisionCalls: undefined });
+  expect(await h.decide(1)).toMatchObject({ status: "hold" });
+  await approveFive(h, 0.05);
+  expect(await h.decide(1)).toMatchObject({ status: "assessed", reservedUsd: 0.05 });
 });
 
 it("refuses an approval made stale by an account, limit or policy change", async () => {
