@@ -489,6 +489,7 @@ test("typing continues in the focused composer after environment setup completes
   try {
     await app.window.getByRole("tab", { name: "directories" }).click();
     await app.window.getByRole("button", { name: "Open new thread launchpad for FixtureRepo" }).click();
+    await expect(app.window.getByRole("textbox", { name: "New thread" })).toBeVisible();
     await chooseComposerOption(app.window, /^Environment(?::|$)/, "Fixture Env");
     await app.window.getByRole("textbox", { name: "New thread" }).fill("hello env");
     await app.window.getByRole("button", { name: "Start thread" }).click();

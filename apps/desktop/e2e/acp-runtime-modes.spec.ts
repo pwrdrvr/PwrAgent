@@ -683,7 +683,7 @@ test("keeps ACP config-option mode controls in sync when the agent echoes stale 
   });
 
   try {
-    await app.window.getByRole("button", { name: /ACP Config Mode Thread/i }).click();
+    await app.window.getByRole("button", { name: "ACP Config Mode Thread", exact: true }).click();
 
     // The composer's Access picker is the ACP runtime mode surface under
     // test here.
@@ -711,7 +711,7 @@ test("shows ACP tool progress while a turn is still running", async () => {
   });
 
   try {
-    await app.window.getByRole("button", { name: /ACP Live Tool Thread/i }).click();
+    await app.window.getByRole("button", { name: "ACP Live Tool Thread", exact: true }).click();
 
     await app.window.getByRole("textbox", { name: "Reply", exact: true }).fill("Inspect the project README.");
     await app.window.getByRole("button", { name: "Send" }).click();
@@ -754,7 +754,7 @@ test("completes an accepted ACP turn after managed-review context persistence re
   app.electronApp.process().stdout?.on("data", collect);
   const db = new Database(stateDbPathForHomeRoot(app.homeRoot));
   try {
-    await app.window.getByRole("button", { name: /ACP Live Tool Thread/i }).click();
+    await app.window.getByRole("button", { name: "ACP Live Tool Thread", exact: true }).click();
     // Reject only the consumption write, after the real ACP client accepts.
     // Other profile metadata remains writable throughout the running turn.
     db.exec(`CREATE TRIGGER reject_accepted_acp_review BEFORE UPDATE OF payload ON threads
@@ -805,7 +805,7 @@ test("repairs legacy ACP image prompts before assistant replies", async () => {
 
   try {
     await app.window
-      .getByRole("button", { name: /ACP Legacy Image Thread/i })
+      .getByRole("button", { name: "ACP Legacy Image Thread", exact: true })
       .click();
 
     const transcript = app.window.getByRole("region", { name: "Transcript" });
@@ -835,7 +835,7 @@ test("normalizes ACP replay noise without duplicate prompts or mode marker text"
 
   try {
     await app.window
-      .getByRole("button", { name: /ACP Replay Noise Thread/i })
+      .getByRole("button", { name: "ACP Replay Noise Thread", exact: true })
       .click();
 
     await expect(app.window.getByText("What is this project?")).toHaveCount(1);
@@ -856,7 +856,7 @@ test("disables workspace handoff for ACP threads after conversation history", as
   });
 
   try {
-    await app.window.getByRole("button", { name: /ACP Handoff Thread/i }).click();
+    await app.window.getByRole("button", { name: "ACP Handoff Thread", exact: true }).click();
 
     await expect(composerRowButton(app.window, /^Where:/)).toHaveAttribute("data-mode", "local");
     // Where still lists the directory; only its handoffs are off.
