@@ -124,7 +124,8 @@ if (!fork()) {
   my $zombie = fork();
   exit 0 if !$zombie;
   setpgrp(0, 0);
-  select(undef, undef, undef, 0.01) until \`ps -o stat= -p $zombie\` =~ /Z/;
+  my $tries = 0;
+  until (\`ps -o stat= -p $zombie\` =~ /Z/) { exit 1 if ++$tries > 200; select(undef, undef, undef, 0.01); }
   syswrite($signal, "x");
   close $signal;
   for (1 .. 200) { last if !-e $ARGV[0]; select(undef, undef, undef, 0.05); }
@@ -252,15 +253,23 @@ test("a descendant outside the group cannot hold the check past its deadline or 
 });
 
 test("an exit that the event loop was too busy to report beats the deadline", async (t) => {
+  const options = fixture(t, "");
+  const gate = path.join(options.workspace, "gate");
+  // The probe cannot exit, and so cannot be reaped, before the block below.
+  writeFileSync(options.command, `#!/bin/sh\nuntil [ -e "${gate}" ]; do sleep 0.01; done\n`);
   let child;
-  const pending = checkCodexSandbox({ ...fixture(t, ""), command: "/usr/bin/true", timeout: 50,
-    spawnProcess: (...args) => child = spawn(...args) });
+  const pending = checkCodexSandbox({ ...options, timeout: 250, spawnProcess: (...args) => child = spawn(...args) });
   // After a block in this phase, timers run before the exit is polled. Block
   // until the probe is a zombie and its deadline has passed.
-  setImmediate(() => {
-    const start = Date.now();
-    while (Date.now() - start < 60 || !/^Z/.test(spawnSync("ps", ["-o", "stat=", "-p", child.pid], { encoding: "utf8" }).stdout.trim()));
-  });
+  await new Promise(resolve => setImmediate(resolve));
+  writeFileSync(gate, "");
+  const start = Date.now();
+  let state;
+  do {
+    state = spawnSync("ps", ["-o", "stat=", "-p", child.pid], { encoding: "utf8" }).stdout.trim();
+    assert.ok(state, "the probe was reaped during the block");
+    assert.ok(Date.now() - start < 3000, `the probe did not exit: ${state}`);
+  } while (!state.startsWith("Z") || Date.now() - start <= 250);
   assert.equal((await pending).status, "ready");
 });
 
