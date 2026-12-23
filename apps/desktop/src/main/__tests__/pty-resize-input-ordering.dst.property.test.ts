@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import fc from "fast-check";
+import { Pwf3CoreFeature } from "@pwragent/shared/contracts/pwf3";
 import type { Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { afterEach, expect, it, vi } from "vitest";
@@ -151,8 +152,9 @@ it("applies a paced resize before the input that follows it", async () => {
  * per stream in order, at times the scheduler picks. Tearing a stream down
  * discards whatever it still holds, as a stopped relay leg does: the
  * viewer's write had already completed, so the viewer believes it was sent.
+ * `trip` delays each leg of a reattach: the request, then its response.
  */
-function viewerFixture(later: (label: string) => Promise<unknown>) {
+function viewerFixture(later: (label: string) => Promise<unknown>, trip: (label: string) => Promise<unknown> = async () => {}) {
   const policy = new ProductionPolicy();
   const carrier = {} as CarrierConfig;
   const originRoot = mkdtempSync(join(tmpdir(), "pty-resize-order-"));
@@ -183,7 +185,7 @@ function viewerFixture(later: (label: string) => Promise<unknown>) {
   let rpc = 0;
   carrier.adaptClient!({
     peer: "owner", sessionBindingId: Buffer.alloc(32), signal: connection.signal, peerReceiveScopes: 64n,
-    profiles: new Map([[10, 1]]), allocateRpcId: () => ++rpc, retireDirectStream: vi.fn(), close: () => connection.abort(),
+    features: Pwf3CoreFeature.CORE_STREAM_RELAY, profiles: new Map([[10, 1]]), allocateRpcId: () => ++rpc, retireDirectStream: vi.fn(), close: () => connection.abort(),
     streamSignal: (_scope: bigint, id: number) => grant(id).signal,
     discardQueuedRealtime: (id: number) => queues.delete(id),
     sendStream: async (frame: Pwf3Frame) => {
@@ -205,9 +207,12 @@ function viewerFixture(later: (label: string) => Promise<unknown>) {
       return snapshot();
     },
     async snapshot(request: FederationPtyCloseRequest) {
+      await trip("attach");
       // A reattach binds the new stream as the shell's only writer.
-      owner.stream = request.pwf3StreamId!;
-      return snapshot();
+      if (request.pwf3StreamId) owner.stream = request.pwf3StreamId;
+      const result = snapshot();
+      await trip("attached");
+      return result;
     },
     input: vi.fn(), resize: vi.fn(), ack: vi.fn(), close: vi.fn(),
   }));
@@ -277,4 +282,57 @@ it("sends the acknowledged size on the new stream when the old one drops it unre
   await pty.input({ sessionId, dataBase64: Buffer.from("stty size").toString("base64") });
   await release();
   expect(owner.inputs).toEqual(new Map([["stty size", { cols: 71, rows: 19 }]]));
+});
+
+// The rule: after a reconnect, every input the viewer accepted reaches the
+// shell once, in order. The owner announces the reconnect with a snapshot, and
+// the viewer reattaches for it at any time relative to the user's own input.
+// Two reattaches retire each other's stream, and the owner drops input that
+// arrives on a retired one, so the keystroke vanished without an error.
+type ReconnectStep = "input" | "recover" | "resize";
+
+async function reconnect(steps: readonly ReconnectStep[], later: (label: string) => Promise<unknown>,
+  drain: (done: () => boolean) => Promise<void>) {
+  const { owner, pty, tearDown } = viewerFixture(later, later);
+  const { sessionId } = await pty.open(open);
+  tearDown();
+  let done = false;
+  const accepted: string[] = [];
+  const calls = Promise.all(steps.map(async (next, index) => {
+    // Calls start in order. Nothing waits for the one before it.
+    await later("start");
+    if (next === "recover") await pty.snapshot!({ sessionId });
+    else if (next === "resize") await pty.resize({ sessionId, cols: 90 + index, rows: 30 });
+    else {
+      const tag = String(index);
+      accepted.push(tag);
+      await pty.input({ sessionId, dataBase64: Buffer.from(tag).toString("base64") });
+    }
+  })).finally(() => { done = true; });
+  await drain(() => done);
+  await calls;
+  return { owner, accepted };
+}
+
+it("delivers every accepted input in order while a reconnect reattaches the terminal", async () => {
+  const steps = fc.array(fc.constantFrom<ReconnectStep>("input", "recover", "resize"), { minLength: 1, maxLength: 5 });
+  await fc.assert(fc.asyncProperty(fc.scheduler(), steps, async (scheduler, next) => {
+    const { owner, accepted } = await reconnect(next, label => scheduler.schedule(Promise.resolve(), label),
+      done => drainSchedulerUntil(scheduler, done));
+    await scheduler.waitAll();
+    expect([...owner.inputs.keys()]).toEqual(accepted);
+    for (const dispose of cleanup.splice(0)) dispose();
+  }), { numRuns: dstRunCount(60) });
+});
+
+it.each([
+  ["input before the recovery reattach", ["input", "recover"]],
+  ["input after the recovery reattach", ["recover", "input"]],
+  ["two keystrokes at once", ["input", "input"]],
+] as const)("does not drop %s", async (_name, steps) => {
+  // Each leg takes one turn, so both calls are reattaching at the same time.
+  const later = () => new Promise<void>(resolve => setImmediate(resolve));
+  const { owner, accepted } = await reconnect(steps, later, async done => { while (!done()) await later(); });
+  await later();
+  expect([...owner.inputs.keys()]).toEqual(accepted);
 });

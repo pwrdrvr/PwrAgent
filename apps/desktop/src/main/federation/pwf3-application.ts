@@ -71,6 +71,14 @@ interface Host extends NativeHost {
   pty(): FederationPtyService | undefined;
   consumedPty?(peer: string, session: Session, stream: number, id: string, bytes: number): void;
   output(peer: string, id: string, seq: number, bytes: Uint8Array): void;
+  /** The screen a new stream continues from, before any output on it. */
+  reattached?(peer: string, id: string, snapshot: NonNullable<FederationPtyOpenResponse["snapshot"]>): void;
+}
+
+// Saved history never has a stream. An owner that predates "status" on an
+// open leaves it out for a running shell.
+function ended(request: FederationPtyOpenRequest | FederationPtyCloseRequest, { status }: FederationPtyOpenResponse) {
+  return status !== "running" && ("sessionId" in request || status !== undefined);
 }
 
 function negotiatedDirectory(session: Session) {
@@ -133,6 +141,11 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     // Opens in flight, each with the id it resumes. A new shell has none yet.
     opening: Map<Promise<unknown>, string | undefined>;
     attaching: Map<string, Promise<FederationPtyOpenResponse>>;
+    /** Terminals that exited while each attach still in progress was waiting. */
+    exits: Set<Set<string>>;
+    /** Replaced owner streams, by terminal id. They carry no output, but input
+     *  the viewer sent before it learned of the new stream can still arrive. */
+    draining: Map<number, string>;
     ownerStreams: Map<string, number>;
     upstream: boolean;
   }>();
@@ -243,8 +256,17 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       state.outputs.get(id)?.dispose();
       state.outputs.delete(id);
       state.terminals.delete(id);
+      state.draining.delete(id);
     },
   });
+  const stopDraining = (session: Session, id: string) => {
+    const { draining } = get(session);
+    for (const [streamId, terminal] of [...draining]) {
+      if (terminal !== id) continue;
+      draining.delete(streamId);
+      realtime.stop(session, streamId);
+    }
+  };
   policy.assertApplicationLanesAvailable();
   const native = nativeApplication(host, byPeer);
   const connectGrants = new WeakMap<Session, () => number>();
@@ -270,7 +292,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     if (!await delegation?.handle(frame, signal, session) && !await native.events(frame, signal, session)) await get(session).navigation.handle(frame, signal);
   });
   const streams: ReturnType<ProductionPolicy["attachStreams"]> = policy.attachStreams(async (session, event, signal, peer) => {
-    const { terminals, tunnels, outputs, upstream } = get(session);
+    const { terminals, draining, tunnels, outputs, upstream } = get(session);
     if (byPeer.get(session.peer!) !== session || !host.full(peer)) throw new Error("Remote stream denied");
     const { streamId } = event;
     if (event.frameType === 1 || event.frameType === 2) {
@@ -292,12 +314,14 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         }
         return;
       }
-      const id = terminals.get(streamId)?.id;
+      const id = terminals.get(streamId)?.id ?? draining.get(streamId);
       const service = host.pty();
       // Exit and input can cross in flight. A retired stream must never
       // reach a resumed shell sharing the same history id.
       if (id === undefined && streamId % 2 === Number(!upstream)) return;
       if (!host.permissions().remoteShells || !id || !service) throw new Error("Terminal unavailable");
+      // The viewer never goes back to a stream it replaced.
+      if (draining.size && terminals.has(streamId)) stopDraining(session, id);
       if (event.frameType === 1) service.inputBytes(peer, id, event.bytes);
       else if ("cols" in event) service.resize(peer, { sessionId: id, cols: event.cols, rows: event.rows });
       return;
@@ -529,7 +553,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     sessions.set(session, { revisions: new CollectionRevisions(), viewers: new Map(), link, navigation, directory,
       tunnels: new Map(), terminals: new Map(),
       outputs: new Map(), viewerStreams: new Map(), ownerStreams: new Map(),
-      opening: new Map(), attaching: new Map(),
+      opening: new Map(), attaching: new Map(), exits: new Set(), draining: new Map(),
       receivers: new Map(), upstream: !!callbacks });
     native.attach(session, !!callbacks);
     if (capabilities) {
@@ -772,6 +796,8 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       const session = realtime.resolve(peer);
       if (!session) return;
       const state = get(session);
+      if (side === "viewer") for (const exited of state.exits) exited.add(key);
+      if (side === "owner") stopDraining(session, id);
       const index = side === "owner" ? state.ownerStreams : state.viewerStreams;
       const stream = index.get(key);
       if (stream === undefined) return;
@@ -791,7 +817,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       const streamId = request.pwf3StreamId!;
       if (!session || !service || !host.full(peer) || !(session.receiveScopes & 64n) || !host.permissions().remoteShells
         || !Number.isInteger(streamId) || streamId <= 0 || streamId > 0x7fffffff) throw new Error("Terminal denied");
-      const { terminals, ownerStreams, upstream } = get(session);
+      const { terminals, draining, ownerStreams, upstream } = get(session);
       if (!realtime.owns(session, streamId, peer) || streamId % 2 !== Number(!upstream) || terminals.has(streamId)) throw new Error("Invalid terminal stream");
       const grant = session.streamSignal(64n, streamId);
       grant.throwIfAborted();
@@ -836,7 +862,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
           }
         }
         grant.throwIfAborted();
-        if (!terminals.has(streamId) || ("sessionId" in request && result.status !== "running")) {
+        if (!terminals.has(streamId) || ended(request, result)) {
           terminals.delete(streamId);
           realtime.stop(session, streamId);
           return result;
@@ -845,7 +871,10 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         if (previous !== undefined) {
           terminals.get(previous)?.detach?.();
           terminals.delete(previous);
-          realtime.stop(session, previous);
+          // Lane 4 is not ordered against the request that got here, so keep
+          // taking input on this stream until some arrives on a newer one.
+          // A relayed viewer also resets it, and the exit ends it.
+          draining.set(previous, result.sessionId);
         }
         grant.addEventListener("abort", revoke, { once: true });
         ownerStreams.set(terminalKey(peer, result.sessionId), streamId);
@@ -862,12 +891,12 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         selectPwf3Method("lane4", "direct", "legacy", "unavailable");
         return legacy();
       }
-      const { outputs, viewerStreams, opening, attaching } = get(session);
+      const { outputs, viewerStreams, opening, attaching, exits } = get(session);
       const lookup = (id: string) => {
         if (session.signal.aborted) return;
         return viewerStreams.get(terminalKey(peer, id));
       };
-      const attachPty = async (request: FederationPtyOpenRequest | FederationPtyCloseRequest) => {
+      const attachPty = async (request: FederationPtyOpenRequest | FederationPtyCloseRequest): Promise<FederationPtyOpenResponse> => {
         const invoke = (pwf3StreamId?: number) => "sessionId" in request
           ? legacy().snapshot!({ ...request, pwf3StreamId }) : legacy().open({ ...request, pwf3StreamId });
         const route = session.peer === peer ? "direct" : "routed";
@@ -885,6 +914,8 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
           outputs.delete(streamId);
         };
         const output: Output = { queued: [], size: 0, dispose: () => grant.removeEventListener("abort", revoke) };
+        const exited = new Set<string>();
+        exits.add(exited);
         grant.addEventListener("abort", revoke, { once: true });
         outputs.set(streamId, output);
         try {
@@ -893,11 +924,17 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
           grant.throwIfAborted();
           const result = await invoke(pwf3StreamId);
           grant.throwIfAborted();
-          if ("sessionId" in request && result.status !== "running") {
+          // Output printed while no stream was bound is only in this snapshot,
+          // and input or a resize that reattached has no use for its result.
+          if ("sessionId" in request && result.snapshot && result.status !== "restored") {
+            host.reattached?.(peer, result.sessionId, result.snapshot);
+          }
+          // The exit can also overtake this response on another lane.
+          if (ended(request, result) || exited.has(terminalKey(peer, result.sessionId))) {
             output.dispose();
             outputs.delete(streamId);
             realtime.stop(session, streamId);
-            return result;
+            return ended(request, result) ? result : { ...result, status: "exited" };
           }
           if (!outputs.has(streamId)) throw new Error("Terminal stream interrupted");
           // Resuming saved history reuses the session id, but never its stream.
@@ -930,6 +967,8 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
             return invoke();
           }
           throw error;
+        } finally {
+          exits.delete(exited);
         }
       };
       const open = (request: FederationPtyOpenRequest) => {

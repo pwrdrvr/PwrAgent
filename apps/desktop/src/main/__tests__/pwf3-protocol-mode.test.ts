@@ -770,6 +770,13 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
     expect(() => recovered.authorize(owner, { ...mutation, params: { backend: "codex", threadId: "thread_one" } }, "turn_control")).not.toThrow();
     expect(() => recovered.authorize(owner, { ...mutation, params: { link_origin: "client_one" } })).toThrow();
     expect(() => recovered.authorize(owner, { ...mutation, params: { linkOriginId: "client_one" } })).toThrow();
+    // "gateway first" switched allowFilePush off and on above without a
+    // settings event, and that permission is part of the gateway's row. Publish
+    // it before counting: a refresh still pending from startup would otherwise
+    // deliver it as its own, correct, change next to the rename.
+    gateway.broadcastPeerDirectory();
+    await vi.waitFor(() => expect(navigation.directory?.peers.get("gateway_one")?.desktop?.receiverPermissions?.filePush)
+      .toBe(settings.allowFilePush));
     const beforeRename = navigation.directory!.seq;
     const subscription = {
       current: { state: 0, rangeRev: new Uint8Array(32), resumeSeq: beforeRename },
@@ -824,6 +831,10 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
       await vi.waitFor(() => expect(events).toHaveBeenCalledWith(expect.objectContaining({
         kind: "output", params: expect.objectContaining({ sessionId, dataBase64: after, seq: snapshot!.seq + 2 }),
       })));
+      // The pane also gets the screen the new stream continues from.
+      expect(events).toHaveBeenCalledWith(expect.objectContaining({
+        kind: "output", reattached: true, params: expect.objectContaining({ sessionId, snapshot: expect.anything() }),
+      }));
     }
     await terminal.close({ sessionId });
     // Close schedules a reap. The owner can still receive data during grace.

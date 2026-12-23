@@ -6958,6 +6958,10 @@ export class DesktopFederationRuntime {
                 params: { sessionId, seq, dataBase64: Buffer.from(bytes).toString("base64") },
               }, peer);
             },
+            reattached: (peer, sessionId, snapshot) => this.emitRemotePtyEvent({
+              kind: "output", peerId: peer, reattached: true,
+              params: { sessionId, seq: snapshot.seq, dataBase64: "", snapshot },
+            }),
             services: () => this.threadServices(),
           });
         }
@@ -8608,17 +8612,21 @@ export class DesktopFederationRuntime {
       this.dropTerminalRecovery(JSON.stringify([originInstanceId, event.params.sessionId]));
       this.application?.terminalExited(originInstanceId, event.params.sessionId, "viewer");
     }
+    this.emitRemotePtyEvent(event);
+    return true;
+  }
+
+  private emitRemotePtyEvent(event: FederationPtyStreamEvent): void {
     for (const listener of this.remotePtyEventListeners) {
       try {
         listener(event);
       } catch (error) {
         log.warn("federation remote pty event listener failed", {
           error: error instanceof Error ? error.message : String(error),
-          method: envelope.method,
+          kind: event.kind,
         });
       }
     }
-    return true;
   }
 
   private sendEnvironmentSetupProgress(
