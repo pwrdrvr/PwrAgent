@@ -1,6 +1,6 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
-import { RelayPace } from "../shared-relay";
+import { RelayPace, RelaySilence } from "../shared-relay";
 
 // The service's rule: one bucket for both directions, filled at `rate`, with a
 // burst of two seconds. A frame that does not fit ends the session.
@@ -36,4 +36,33 @@ it("two sides sending as fast as they may never exhaust the bucket they share", 
       }
     },
   ), { numRuns: 100 });
+});
+
+// The promise: a revocation can always arrive. The link must end at the first
+// check where the service had a whole interval to answer and did not. It must
+// never end while answers arrive, or if the socket was paused in that interval.
+it("ends the link at the first check that follows a whole silent interval", () => {
+  const event = fc.constantFrom("answer", "pause", "resume", "check", "check", "check");
+  fc.assert(fc.property(fc.array(event, { minLength: 1, maxLength: 40, size: "max" }), events => {
+    const silence = new RelaySilence();
+    let paused = false;
+    // Before the first check no ping was sent, so nothing was owed yet.
+    let excused = true;
+    for (const next of events) {
+      if (next === "answer" && !paused) {
+        silence.hear();
+        excused = true;
+      } else if (next === "pause") {
+        paused = excused = true;
+      } else if (next === "resume" && paused) {
+        paused = false;
+        silence.hear();
+      } else if (next === "check") {
+        const ended = silence.check(paused);
+        expect(ended).toBe(!excused);
+        if (ended) return;
+        excused = paused;
+      }
+    }
+  }), { numRuns: 100 });
 });

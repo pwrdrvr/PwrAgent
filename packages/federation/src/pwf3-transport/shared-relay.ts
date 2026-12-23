@@ -53,7 +53,7 @@ export interface RelayOptions extends Options {
 
 export interface RelayLink {
   session: Session;
-  /** Settles when the service ends the session or its socket is lost. */
+  /** Settles when the service ends the session, goes silent, or its socket is lost. */
   ended: Promise<RelayEnd>;
   /**
    * Move to native QUIC. Only the side that asked for the session may call it.
@@ -87,6 +87,23 @@ export class RelayPace {
   }
 }
 
+/** Notices a service that stopped answering. Checked before each ping. */
+export class RelaySilence {
+  private heard = true;
+
+  /** Something arrived, or a pause ended and an answer may still be unread. */
+  hear() {
+    this.heard = true;
+  }
+
+  /** `paused`: the session holds the socket back, so an answer cannot be read. */
+  check(paused: boolean) {
+    const silent = !this.heard && !paused;
+    this.heard = false;
+    return silent;
+  }
+}
+
 /** Resolves once both devices are present and the peer is authenticated. */
 export function openRelay(join: RelayJoin, options: RelayOptions, signal: AbortSignal, waitMs = 30000): Promise<RelayLink> {
   const { pin, observeQuic, subscribePins, ...sessionOptions } = options;
@@ -111,8 +128,13 @@ export function openRelay(join: RelayJoin, options: RelayOptions, signal: AbortS
     let upgrades = 0;
     const stopping = new AbortController();
     const timers = new Set<ReturnType<typeof setTimeout>>();
+    // After a move to QUIC this socket only carries a revocation. If the service
+    // went silent, one could not arrive, so the connection must not outlive it.
+    const silence = new RelaySilence();
     const keepalive = setInterval(() => {
-      if (socket.readyState === WebSocket.OPEN) socket.send("ping");
+      if (socket.readyState !== WebSocket.OPEN) return;
+      if (silence.check(socket.isPaused)) return finish("lost");
+      socket.send("ping");
     }, keepaliveMs);
     keepalive.unref();
 
@@ -172,6 +194,10 @@ export function openRelay(join: RelayJoin, options: RelayOptions, signal: AbortS
       },
     });
 
+    const read = () => {
+      silence.hear();
+      socket.resume();
+    };
     const begin = () => {
       session = new Session({
         write(bytes, done) {
@@ -184,9 +210,11 @@ export function openRelay(join: RelayJoin, options: RelayOptions, signal: AbortS
           else send();
         },
         pause: () => socket.pause(),
-        resume: () => socket.resume(),
+        resume: read,
         close(code) {
           if (reason) return;
+          // A closed session never resumes, but the service can still revoke.
+          read();
           const notice = Buffer.alloc(closeBytes);
           notice.writeUInt16BE(code);
           socket.send(notice, { binary: true });
@@ -207,6 +235,7 @@ export function openRelay(join: RelayJoin, options: RelayOptions, signal: AbortS
     };
 
     socket.on("message", (data, binary) => {
+      silence.hear();
       if (reason || !Buffer.isBuffer(data)) return;
       if (binary) {
         if (data.length === closeBytes) session?.close();

@@ -32,6 +32,7 @@ async function service(rate = 4_000_000) {
   const seen: Buffer[] = [];
   const dropped: Buffer[] = [];
   let ended: string | undefined;
+  let silent = false;
   const capacity = Math.max(rate * 2, 131072);
   let bucket = { tokens: capacity, at: performance.now() };
   const tell = (socket: WebSocket | undefined, message: object) => socket?.send(JSON.stringify(message));
@@ -49,7 +50,7 @@ async function service(rate = 4_000_000) {
     tell(socket, { type: "peer", present: !!other() });
     tell(other(), { type: "peer", present: true });
     socket.on("message", (data: Buffer, binary) => {
-      if (ended) return;
+      if (ended || silent) return;
       if (!binary) return void (data.toString() === "ping" && socket.send("pong"));
       const now = performance.now();
       const tokens = Math.min(capacity, bucket.tokens + (now - bucket.at) / 1000 * rate);
@@ -70,11 +71,13 @@ async function service(rate = 4_000_000) {
     url: "ws://127.0.0.1:" + (server.address() as AddressInfo).port, ticket: side, iceServers: [],
     relay: { maxFrameBytes: 131072, bytesPerSecond: rate },
   });
-  return { join, end, seen, dropped, sides, get ended() { return ended; } };
+  return { join, end, seen, dropped, sides, get ended() { return ended; },
+    /** Keep TCP open but stop answering, as when the network is gone. */
+    vanish() { silent = true; } };
 }
 
 async function pair(room: Awaited<ReturnType<typeof service>>, native?: QuicOptions, trusted?: Pin,
-  viewerReady?: (session: Session) => void) {
+  viewerReady?: (session: Session) => void, hosted: { work?: Promise<void>; keepFirst?: () => void } = {}) {
   const host = identity("host");
   const viewer = identity("viewer");
   let pins: Pin[] = [trusted ?? viewer];
@@ -94,11 +97,13 @@ async function pair(room: Awaited<ReturnType<typeof service>>, native?: QuicOpti
     ready(session) {
       const old = active.at(-1);
       active.push(session);
-      old?.close();
+      if (!hosted.keepFirst) old?.close();
+      else if (old) hosted.keepFirst();
     },
     handle: async (frame, _signal, session) => {
       if (frame.lane !== 2 || frame.frameType !== 1) return;
       calls.push(frame.streamId);
+      await hosted.work;
       session.send({ lane: 2, frameType: 2, streamId: frame.streamId, flags: 0, payload: fields(1) });
     },
   }, stop.signal);
@@ -156,6 +161,119 @@ it("moves to QUIC, stops using the relay, and still ends when the service revoke
   expect(session.signal.aborted).toBe(true);
   await vi.waitFor(() => expect(test.active[1]!.signal.aborted).toBe(true));
   await link.closed;
+});
+
+/** Lets a test run each relay's own check by hand. Every other timer stays real. */
+function relayChecks() {
+  const checks: (() => void)[] = [];
+  const real = globalThis.setInterval;
+  const spy = vi.spyOn(globalThis, "setInterval").mockImplementation(((run: () => void, ms: number) => {
+    if (ms === 30000) checks.push(run);
+    return real(run, ms);
+  }) as typeof setInterval);
+  cleanup.push(() => spy.mockRestore());
+  return checks;
+}
+
+it("ends a QUIC session at the second check after the service goes silent, and not before", async () => {
+  const checks = relayChecks();
+  const emitted = vi.spyOn(WebSocket.prototype, "emit");
+  cleanup.push(() => emitted.mockRestore());
+  const answers = () => emitted.mock.calls.flatMap(([event, data], index) =>
+    event === "message" && String(data) === "pong" ? [emitted.mock.contexts[index] as WebSocket] : []);
+  const check = () => { for (const run of checks) run(); };
+  const answered = async (count: number) => vi.waitFor(() => expect(answers()).toHaveLength(count), 4000);
+
+  const room = await service();
+  const test = await pair(room, quic);
+  const link = await test.dialing();
+  const host = await test.hosting;
+  const { session, release } = await link.upgrade(new AbortController().signal);
+  release();
+  const alive = () => [session, test.active[1]!].map(({ signal }) => !signal.aborted);
+  expect(checks).toHaveLength(2);
+  for (let round = 1; round <= 3; round++) {
+    check();
+    await answered(round * 2);
+  }
+  // A socket that is held back cannot read the answer. That is not silence.
+  const sockets = new Set(answers());
+  check();
+  for (const socket of sockets) socket.pause();
+  check();
+  expect(alive()).toEqual([true, true]);
+  for (const socket of sockets) socket.resume();
+  await answered(10);
+  // From here a revocation could not reach either device.
+  room.vanish();
+  check();
+  expect(alive()).toEqual([true, true]);
+  check();
+  expect(alive()).toEqual([false, false]);
+  await expect(Promise.all([link.ended, host.ended])).resolves.toEqual(["lost", "lost"]);
+});
+
+it("does not take a pause that ends just before a check for silence", async () => {
+  const checks = relayChecks();
+  let finishWork!: () => void;
+  const work = new Promise<void>(resolve => { finishWork = resolve; });
+  const { pause, resume } = WebSocket.prototype;
+  const steps: string[] = [];
+  // The ping goes out just before the pause, so its answer stays unread. The
+  // next check runs after the pause, but before the socket is read again.
+  const held = vi.spyOn(WebSocket.prototype, "pause").mockImplementation(function (this: WebSocket) {
+    if (!steps.length) checks[0]!();
+    steps.push("pause");
+    pause.call(this);
+  });
+  const read = vi.spyOn(WebSocket.prototype, "resume").mockImplementation(function (this: WebSocket) {
+    resume.call(this);
+    if (steps.at(-1) === "pause") checks[0]!();
+    steps.push("resume");
+  });
+  cleanup.push(() => { held.mockRestore(); read.mockRestore(); finishWork(); });
+  const test = await pair(await service(40_000_000), undefined, undefined, undefined, { work });
+  const { session } = await test.dialing();
+  const host = await test.hosting;
+  const sent = Array.from({ length: 24 }, () => test.call(session, Buffer.alloc(120000)));
+  await vi.waitFor(() => expect(steps).toEqual(["pause"]), 4000);
+  finishWork();
+  await Promise.race([
+    vi.waitFor(() => expect(test.replies).toHaveLength(sent.length), 4000),
+    host.ended.then(reason => { throw new Error("The host ended: " + reason); }),
+  ]);
+  expect(steps.slice(0, 2)).toEqual(["pause", "resume"]);
+  expect(host.session.signal.aborted).toBe(false);
+});
+
+it("still hears a revocation when the first session closed while it was not reading", async () => {
+  const signal = () => {
+    let fire!: () => void;
+    const fired = new Promise<void>(resolve => { fire = resolve; });
+    return { fire, fired };
+  };
+  const [work, paused, moved] = [signal(), signal(), signal()];
+  const { pause } = WebSocket.prototype;
+  const spy = vi.spyOn(WebSocket.prototype, "pause").mockImplementation(function (this: WebSocket) {
+    pause.call(this);
+    paused.fire();
+  });
+  cleanup.push(() => { spy.mockRestore(); work.fire(); });
+  const room = await service(40_000_000);
+  const test = await pair(room, quic, undefined, session => {
+    if (session.carrier !== "quic") return;
+    for (let sent = 0; sent < 24; sent++) test.call(first, Buffer.alloc(120000));
+  }, { work: work.fired, keepFirst: moved.fire });
+  const { session: first, upgrade } = await test.dialing();
+  const host = await test.hosting;
+  // Settles only after the host closes the first session.
+  upgrade(new AbortController().signal).then(({ release }) => release(), () => {});
+  await Promise.all([paused.fired, moved.fired]);
+  test.active[0]!.close();
+  // Tell only the host. A revoked peer need not hang up by itself.
+  room.sides.get("host")!.close(4401);
+  await expect(host.ended).resolves.toBe("revoked");
+  expect(test.active[1]!.signal.aborted).toBe(true);
 });
 
 it("applies a pin change that arrives before the host has registered the QUIC session", async () => {
