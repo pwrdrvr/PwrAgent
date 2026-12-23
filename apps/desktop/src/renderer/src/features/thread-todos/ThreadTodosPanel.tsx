@@ -130,8 +130,6 @@ export type ThreadTodosPanelProps = {
     todo: ThreadTodo,
     options?: ThreadTodoDoHereOptions,
   ) => void | Promise<unknown>;
-  /** Cards whose Do it here has not settled yet. */
-  sendingHereIds?: ReadonlySet<string>;
   /** Answers a question in the thread on screen, through its composer. */
   onAnswerQuestion?: (text: string) => Promise<boolean>;
   /** Answers the composer took in that thread, by question item id. */
@@ -617,7 +615,6 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
                                 reviewSetup={props.reviewSetup}
                                 onShowReview={view.openReview}
                                 onDoHere={props.onDoHere}
-                                sendingHere={props.sendingHereIds?.has(todo.id)}
                                 onSetItemChecked={(target, item, checked) => {
                                   setActionError(undefined);
                                   void view.setItemChecked(target, item.id, checked).catch(

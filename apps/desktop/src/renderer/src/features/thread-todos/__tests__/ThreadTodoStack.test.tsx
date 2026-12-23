@@ -463,8 +463,13 @@ describe("ThreadTodoStack", () => {
     );
 
     fireEvent.click(screen.getByRole("button", { name: "Handoff options" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Do it here" }));
-    expect(onDoHere).toHaveBeenCalledWith(handoff, undefined);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("menuitem", { name: "Do it here" }));
+    });
+    expect(onDoHere).toHaveBeenCalledWith(handoff, undefined, { onBegin: expect.any(Function) });
+    // This fixture never resolves the card, so closing its row returns it.
+    expect(screen.getByText("Sent")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /^Close: / }));
 
     // The peer is the card's Machine now, not a submenu of the split.
     fireEvent.click(screen.getByRole("button", { name: "Handoff options" }));
@@ -531,8 +536,32 @@ describe("ThreadTodoStack", () => {
     await act(async () => {
       fireEvent.click(screen.getByRole("menuitem", { name: "Do it here" }));
     });
-    expect(onDoHere).toHaveBeenCalledWith(handoff, undefined);
+    expect(onDoHere).toHaveBeenCalledWith(handoff, undefined, { onBegin: expect.any(Function) });
     expect(screen.getByRole("status").textContent).toContain("The composer is busy.");
+  });
+
+  it("moves on to the next card while Do it here sends", async () => {
+    const cards = ["First task", "Second task"].map((title, index) => todo({
+      id: `here-${index}`, kind: "handoff", title, action: { type: "start_thread", prompt: title },
+    }));
+    let accept!: (sent: boolean) => void;
+    const onDoHere = vi.fn((_todo: ThreadTodo, _options: unknown, hooks?: { onBegin?: () => void }) => {
+      hooks?.onBegin?.();
+      return new Promise<boolean>((resolve) => { accept = resolve; });
+    });
+    render(
+      <ThreadTodoStack threadKey="codex:thread-a" todos={cards} view={createView(cards)} onStartReview={vi.fn()} onDoHere={onDoHere} />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Handoff options" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Do it here" }));
+    const tray = screen.getByRole("region", { name: "Started to-dos" });
+    expect(within(tray).getByText("First task")).toBeTruthy();
+    expect(within(tray).getByText("Sending…")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Second task" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Start thread" })).toBeTruthy();
+    await act(async () => accept(true));
+    expect(within(tray).getByText("Sent")).toBeTruthy();
   });
 
   it("copies the handoff prompt", async () => {

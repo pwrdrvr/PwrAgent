@@ -135,7 +135,9 @@ import { ThreadTodoStack } from "../thread-todos/ThreadTodoStack";
 import type { ThreadTodoReviewSetup } from "../thread-todos/ThreadTodoCard";
 import { useQueuedReviewTodoIds } from "../thread-todos/queued-review-todos";
 import type { ThreadTodoRevealRequest } from "../thread-todos/thread-todo-reveal";
+import { beginSendingTodoHere } from "../thread-todos/sending-here-todos";
 import type {
+  ThreadTodoDoHereHooks,
   ThreadTodoDoHereOptions,
   ThreadTodoResolveOptions,
   ThreadTodosView,
@@ -2328,7 +2330,7 @@ export function ThreadView(props: ThreadViewProps) {
     handleReviewRequestHandled,
     handleReviewStarted,
     doTodoHere,
-    sendingHereTodoIds,
+    handleReplySubmissionTaken,
     handleReplySubmissionSettled,
   } = useThreadQuestionReplies(props, setPendingRequestError);
   const retryMcpSignIn = useEventCallback((threadOwnerKey: string) =>
@@ -3331,6 +3333,7 @@ export function ThreadView(props: ThreadViewProps) {
           draftRestore: rewoundPromptRestore,
           onDraftRestoreHandled: handleDraftRestoreHandled,
           onReplySubmissionSettled: handleReplySubmissionSettled,
+          onReplySubmissionTaken: handleReplySubmissionTaken,
           reviewRequest: todoReviewRequest,
           onReviewRequestHandled: handleReviewRequestHandled,
           onReviewSetupChange: handleReviewSetupChange,
@@ -3698,7 +3701,6 @@ export function ThreadView(props: ThreadViewProps) {
               onStartReview={threadLock ? undefined : startTodoReview}
               reviewSetup={threadLock ? undefined : todoReviewSetup}
               onDoHere={threadLock ? undefined : doTodoHere}
-              sendingHereIds={sendingHereTodoIds}
               findOpen={props.findOpen}
               revealRequest={props.threadTodoRevealRequest}
               onFocusTranscript={() => {
@@ -3984,7 +3986,6 @@ export function ThreadView(props: ThreadViewProps) {
             onStartReview: threadLock ? undefined : startTodoReview,
             reviewSetup: threadLock ? undefined : todoReviewSetup,
             onDoHere: threadLock ? undefined : doTodoHere,
-            sendingHereIds: sendingHereTodoIds,
             // The card's own answer path: start, steer or queue.
             onAnswerQuestion: props.composerDisabled || threadLock ? undefined : handleAnswerAsyncQuestions,
             sentQuestionAnswers: threadSentAsyncQuestionAnswers,
@@ -5155,11 +5156,11 @@ function useThreadQuestionReplies(
   const asyncQuestionSubmissions = useRef(new Map<number, {
     threadKey: string;
     text: string;
+    /** The composer is sending it, so its outcome will arrive. */
+    taken?: boolean;
     /** Runs with the send's own outcome, even after the operator left the thread. */
     onSettled?: (accepted: boolean) => void;
   }>());
-  // Cards whose Do it here is still sending: the owner may be launching an agent.
-  const [sendingHereTodoIds, setSendingHereTodoIds] = useState<ReadonlySet<string>>(() => new Set());
   const [asyncQuestionReply, setAsyncQuestionReply] = useState<{
     id: number;
     threadId: string;
@@ -5218,13 +5219,17 @@ function useThreadQuestionReplies(
   }, [asyncQuestionThreadKey, panelSentAsyncQuestionAnswers, sentAsyncQuestionAnswers]);
   useEffect(() => {
     const settlers = asyncQuestionReplySettlers.current;
+    const submissions = asyncQuestionSubmissions.current;
     return () => {
       // The composer drops a reply addressed to a thread it no longer shows.
       for (const settle of settlers.values()) settle(false);
       settlers.clear();
       setAsyncQuestionReply(undefined);
-      // A reply the composer never picked up has no outcome to wait for.
-      setSendingHereTodoIds((current) => current.size > 0 ? new Set() : current);
+      for (const [id, submission] of submissions) {
+        if (submission.taken) continue;
+        submissions.delete(id);
+        submission.onSettled?.(false);
+      }
     };
   }, [asyncQuestionThreadKey]);
   const handleAnswerAsyncQuestions = useEventCallback((
@@ -5365,40 +5370,37 @@ function useThreadQuestionReplies(
   const doTodoHere = useEventCallback(async (
     todo: ThreadTodo,
     options?: ThreadTodoDoHereOptions,
+    hooks?: ThreadTodoDoHereHooks,
   ): Promise<boolean> => {
     const { prompt, reviewFix, ...resolveOptions } = options ?? {};
     const handoff = todo.action?.type === "start_thread" || todo.action?.type === "send_message" ? todo.action.prompt : undefined;
     const text = prompt ?? handoff;
     if (!text || !selectedThread || selectedThread.lock || threadTodoThreadKey(todo) !== threadSummaryIdentityKey(selectedThread)) return false;
     if (prompt !== undefined) return handleAnswerAsyncQuestions(text, "queue", reviewFix);
-    const setSending = (sending: boolean): void => setSendingHereTodoIds((current) => {
-      if (current.has(todo.id) === sending) return current;
-      const next = new Set(current);
-      if (sending) next.add(todo.id);
-      else next.delete(todo.id);
-      return next;
-    });
-    let settled = false;
-    const settle = async (accepted: boolean): Promise<void> => {
-      settled = true;
-      try {
-        if (accepted) await props.threadTodos?.resolve(todo, "done", "sent_here", resolveOptions);
-      } catch (error) {
-        props.onShowNotice?.({ id: `todo-dispatch:${todo.id}`, tone: "error", title: "To-do dispatch failed",
-          message: error instanceof Error ? error.message : String(error) });
-      } finally {
-        setSending(false);
-      }
-    };
     const previousReplyId = asyncQuestionReplyId.current;
-    const sent = handleAnswerAsyncQuestions(text, "queue", reviewFix, undefined, (accepted) => void settle(accepted));
+    let settle!: (accepted: boolean) => void;
+    const outcome = new Promise<boolean>((resolve) => { settle = resolve; });
+    void handleAnswerAsyncQuestions(text, "queue", reviewFix, undefined, settle);
     // A refused reply, as while another is still sending, takes no id.
-    const refused = asyncQuestionReplyId.current === previousReplyId;
-    if (!refused) setSending(true);
-    const accepted = await sent;
-    // Leaving the thread ends this wait before the send has an outcome. That
-    // is not a refusal: `settle` still closes the card when the owner accepts.
-    return accepted || (!refused && !settled);
+    if (asyncQuestionReplyId.current === previousReplyId) return false;
+    const endSending = beginSendingTodoHere(todo.id);
+    hooks?.onBegin?.();
+    try {
+      const accepted = await outcome;
+      if (accepted) await props.threadTodos?.resolve(todo, "done", "sent_here", resolveOptions);
+      return accepted;
+    } catch (error) {
+      props.onShowNotice?.({ id: `todo-dispatch:${todo.id}`, tone: "error", title: "To-do dispatch failed",
+        message: error instanceof Error ? error.message : String(error) });
+      // The message was sent. Only closing the card failed.
+      return true;
+    } finally {
+      endSending();
+    }
+  });
+  const handleReplySubmissionTaken = useEventCallback((id: number) => {
+    const submission = asyncQuestionSubmissions.current.get(id);
+    if (submission) submission.taken = true;
   });
   const handleReplySubmissionSettled = useEventCallback((id: number, accepted: boolean) => {
     const settle = asyncQuestionReplySettlers.current.get(id);
@@ -5499,7 +5501,7 @@ function useThreadQuestionReplies(
     handleReviewRequestHandled,
     handleReviewStarted,
     doTodoHere,
-    sendingHereTodoIds,
+    handleReplySubmissionTaken,
     handleReplySubmissionSettled,
   };
 }

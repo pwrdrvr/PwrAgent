@@ -106,6 +106,7 @@ import {
   threadTodosMarkdown,
 } from "./thread-todo-copy";
 import { PendingSpinner } from "../../components/PendingSpinner";
+import { useTodoSendingHere } from "./sending-here-todos";
 import { reviewCouldNotRunReasonLabel } from "@pwragent/shared/review-output";
 
 const KIND_ICONS: Record<ThreadTodoKind, ComponentType<IconProps> | undefined> = {
@@ -181,8 +182,6 @@ export type ThreadTodoCardProps = ThreadTodoCardHandlers & {
   cardRef?: Ref<HTMLElement>;
   todo: ThreadTodo;
   running: boolean;
-  /** Do it here is sending the prompt; its thread has not accepted it yet. */
-  sendingHere?: boolean;
   /** The owning thread has an active turn; another repair must wait. */
   threadRunning?: boolean;
   mergeMethods?: ThreadTodoMergeMethodPreferences;
@@ -726,7 +725,8 @@ function ThreadTodoCardPager(props: { pager: NonNullable<ThreadTodoCardProps["pa
 
 function ActionThreadTodoCard(props: ThreadTodoCardProps) {
   const { todo } = props;
-  const running = props.running || props.sendingHere === true;
+  const sendingHere = useTodoSendingHere(todo.id);
+  const running = props.running || sendingHere;
   const ciApprovals = todo.action ? [] : threadTodoCiApprovals(todo);
   const ciTitle = threadTodoCiApprovalTitle(ciApprovals);
   const dispatch = useTodoDispatchContext();
@@ -827,7 +827,7 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
   const prompt = action?.type === "start_thread" || action?.type === "send_message" ? action.prompt : undefined;
   const hasFacts = action?.type === "merge_pull_request" || action?.type === "add_forge_hands_off_rule";
   const runningLabel = ciTitle ? "Approving…"
-    : sendingMessage || props.sendingHere ? "Sending…"
+    : sendingMessage || sendingHere ? "Sending…"
     : action?.type === "merge_pull_request"
       ? mergeQueue
         ? mergeQueue.kind === "merge_train" ? "Adding to merge train…" : "Adding to queue…"

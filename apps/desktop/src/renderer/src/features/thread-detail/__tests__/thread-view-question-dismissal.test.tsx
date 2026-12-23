@@ -11,11 +11,15 @@ import {
   type OperatorRequestsChangedEvent,
 } from "@pwragent/shared/contracts/operator-requests";
 import { useIntegratedTerminals } from "../../../lib/useIntegratedTerminals";
+import { resetThreadTodoLaunchesForTests } from "../../thread-todos/thread-todo-launches";
 import { ThreadView, type ThreadViewProps } from "../ThreadView";
 
 const composer = vi.hoisted(() => ({ current: undefined as ComposerProps | undefined }));
 vi.mock("../../composer/Composer", () => ({ Composer: (props: ComposerProps) => { composer.current = props; return null; } }));
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  resetThreadTodoLaunchesForTests();
+});
 
 const target = { scope: "remote" as const, instanceId: "owner" };
 const thread: NavigationThreadSummary = {
@@ -73,24 +77,32 @@ describe("question dismissal ownership", () => {
       federationTarget: remote ? target : undefined,
     }));
     expect(resolve).not.toHaveBeenCalled();
-    // The send can wait on an agent launch. Until it settles the card says so
-    // and offers no second way to send the same work.
+    // The send can wait on an agent launch, so it reports in the tray as a
+    // new thread's start does, with no second way to send the same work.
     expect(screen.getByText("Sending…")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Start thread" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Handoff options" })).toBeNull();
     await act(async () => composer.current!.onReplySubmissionSettled!(submission.id, false));
     expect(resolve).not.toHaveBeenCalled();
-    expect(screen.queryByText("Sending…")).toBeNull();
+    expect(screen.getByText("Could not send")).toBeInTheDocument();
 
+    fireEvent.click(screen.getByRole("button", { name: "Review card: Implement follow-up" }));
     fireEvent.click(screen.getByRole("button", { name: "Handoff options" }));
     fireEvent.click(screen.getByRole("menuitem", { name: "Do it here" }));
     const retry = composer.current!.replySubmission!;
     expect(retry.id).not.toBe(submission.id);
     await act(async () => composer.current!.onReplySubmissionSettled!(retry.id, true));
     expect(resolve).toHaveBeenCalledExactlyOnceWith(todo, "done", "sent_here", {});
+    expect(screen.getByText("Sent")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Open thread/ })).toBeNull();
   });
 
-  it.each([false, true])("settles Do it here by the send's outcome after the operator leaves (accepted: %s)", async (accepted) => {
+  it.each([
+    { taken: true, accepted: true, ends: "Sent" },
+    { taken: true, accepted: false, ends: "Could not send" },
+    // The composer never sent it, so nothing will report an outcome later.
+    { taken: false, accepted: false, ends: "Could not send" },
+  ])("settles Do it here by the send's outcome after the operator leaves: %o", async ({ taken, accepted, ends }) => {
     const todo: ThreadTodo = { id: "todo-handoff", backend: "codex", threadId: thread.id, federationTarget: target,
       title: "Implement follow-up", kind: "handoff", status: "open", createdAt: 1, updatedAt: 1,
       action: { type: "start_thread", prompt: "Implement the follow-up task" } };
@@ -105,12 +117,19 @@ describe("question dismissal ownership", () => {
     fireEvent.click(screen.getByRole("button", { name: "Handoff options" }));
     fireEvent.click(screen.getByRole("menuitem", { name: "Do it here" }));
     const submission = composer.current!.replySubmission!;
+    if (taken) act(() => composer.current!.onReplySubmissionTaken!(submission.id));
     await act(async () => mounted.rerender(
       <View threadTodos={view} selectedThread={{ ...thread, id: "thread-2", federation: undefined }} />,
     ));
     expect(resolve).not.toHaveBeenCalled();
-    await act(async () => composer.current!.onReplySubmissionSettled!(submission.id, accepted));
+    expect(screen.queryByText("Sending…")).toBeNull();
+    // Coming back mid-send still shows it, and offers no second send.
+    await act(async () => mounted.rerender(<View threadTodos={view} />));
+    expect(screen.queryAllByText("Sending…")).toHaveLength(taken ? 1 : 0);
+    expect(screen.queryByRole("button", { name: "Handoff options" })).toBeNull();
+    if (taken) await act(async () => composer.current!.onReplySubmissionSettled!(submission.id, accepted));
     expect(resolve.mock.calls).toEqual(accepted ? [[todo, "done", "sent_here", {}]] : []);
+    expect(screen.getByText(ends)).toBeInTheDocument();
   });
 
   it("resolves the original remote review task when acceptance arrives after switching owners", async () => {

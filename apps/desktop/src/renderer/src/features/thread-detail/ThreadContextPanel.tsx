@@ -169,8 +169,6 @@ type ThreadContextPanelProps = {
     onStartReview?: (todo: ThreadTodo, options?: ThreadTodoResolveOptions) => void;
     reviewSetup?: ThreadTodoReviewSetup;
     onDoHere?: (todo: ThreadTodo, options?: ThreadTodoDoHereOptions) => void;
-    /** Cards whose Do it here has not settled yet. */
-    sendingHereIds?: ReadonlySet<string>;
     /** Answers a question in this thread through its composer. */
     onAnswerQuestion?: (text: string) => Promise<boolean>;
     /** This thread's answers the composer took, by question item id. */
@@ -1111,7 +1109,6 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
             onStartReview={props.todos.onStartReview}
             reviewSetup={props.todos.reviewSetup}
             onDoHere={props.todos.onDoHere}
-            sendingHereIds={props.todos.sendingHereIds}
             onAnswerQuestion={props.todos.onAnswerQuestion}
             sentQuestionAnswers={props.todos.sentQuestionAnswers}
             revealRequest={props.todos.revealRequest}

@@ -12762,11 +12762,13 @@ describe("Composer", () => {
         threadId: request.threadId,
         turnId: "turn-answer",
       }));
+      const onReplySubmissionTaken = vi.fn();
       const onReplySubmissionSettled = vi.fn();
       const props = {
         backends: [backendSummary("codex")],
         desktopApi: { onAgentEvent: () => () => undefined, startTurn },
         onReplySubmissionSettled,
+        onReplySubmissionTaken,
         replySubmission: { id: 1, threadId: thread.id, backend: "codex" as const, text: reply },
         skills: [],
         thread,
@@ -12775,10 +12777,12 @@ describe("Composer", () => {
       await act(async () => undefined);
       expect(startTurn).not.toHaveBeenCalled();
       expect(onReplySubmissionSettled).not.toHaveBeenCalled();
+      expect(onReplySubmissionTaken).not.toHaveBeenCalled();
 
       view.rerender(<Composer {...props} disabled={false} />);
       await waitFor(() => expect(onReplySubmissionSettled).toHaveBeenCalledWith(1, true));
       expect(startTurn).toHaveBeenCalledTimes(1);
+      expect(onReplySubmissionTaken).toHaveBeenCalledExactlyOnceWith(1);
       expect(startTurn).toHaveBeenCalledWith(expect.objectContaining({
         threadId: thread.id,
         input: [{ type: "text", text: reply }],

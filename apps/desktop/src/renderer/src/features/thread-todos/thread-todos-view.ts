@@ -71,6 +71,12 @@ export type ThreadTodoDoHereOptions = ThreadTodoResolveOptions & {
   reviewFix?: boolean;
 };
 
+/** What a hand-off's Do it here reports before it settles. */
+export type ThreadTodoDoHereHooks = {
+  /** The composer has the message. Never called when it refuses one. */
+  onBegin?: () => void;
+};
+
 /** What a card's project menu reads and writes. */
 export type ThreadTodoProjectMenu = {
   /** The projects a card can be for, fetched as the menu opens. */

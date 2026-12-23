@@ -676,6 +676,8 @@ export type ComposerProps = {
     collaborationMode?: AppServerCollaborationModeRequest;
   };
   onReplySubmissionSettled?: (id: number, accepted: boolean) => void;
+  /** The composer is sending this submission, so `settled` will follow. */
+  onReplySubmissionTaken?: (id: number) => void;
   /**
    * Opens the `/review` panel from outside the composer, as a to-do card's
    * Start review does. The operator still picks the target and reviewer.
@@ -5289,6 +5291,7 @@ function useComposerController(props: ComposerProps) {
     // that gate opens instead of consuming its id and rejecting it silently.
     if (props.disabled) return;
     appliedReplySubmissionId.current = submission.id;
+    props.onReplySubmissionTaken?.(submission.id);
     void submitReplyText(
       submission.text,
       submission.busyBehavior,
