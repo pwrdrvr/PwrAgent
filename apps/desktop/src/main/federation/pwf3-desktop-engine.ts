@@ -877,7 +877,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
                 ...(resumeSessionId !== undefined && { resumeSessionId }) },
             });
             if (receipt.tag !== "pty.open" || receipt.outcome !== "completed" || !receipt.result) {
-              throw new Error("Terminal open was not confirmed.");
+              throw new Error(`Terminal open was not confirmed (${receipt.state}, ${receipt.outcome ?? "pending"}).`);
             }
             remember(receipt.result);
             const { sessionId, lease, cwd, shell, foregroundCommand, status } = receipt.result;
@@ -1191,7 +1191,8 @@ function desktopClient(app: Application, peer: string, digests: SubmissionDigest
     async command(input: Dispatch, signal?: AbortSignal) {
       const long = ["handoff.import", "handoff.send", "thread.create", "thread.fork", "thread.hibernate",
         "launchpad.materialize"].includes(input.tag);
-      const budget = long ? 600000 : input.tag === "git.clone" ? 300000 : input.tag === "outpost.update" ? 130000 : input.tag === "turn.start" ? START_TURN_TIMEOUT_MS : 60000;
+      const budget = long ? 600000 : input.tag === "git.clone" ? 300000 : input.tag === "outpost.update" ? 130000
+        : input.tag === "thread.archive" ? 120000 : input.tag === "turn.start" ? START_TURN_TIMEOUT_MS : 60000;
       const started = performance.now();
       const deadline = AbortSignal.timeout(budget);
       const active = signal ? AbortSignal.any([signal, deadline]) : deadline;
@@ -1920,6 +1921,25 @@ function decodeFullRowEntry(item: Infer<typeof fullRow>) {
 
 // Select on every call. A backend can outlive the connection it was created
 // on, including a successful migration from the standalone listener.
+async function confirmed(client: Client, command: Dispatch, signal?: AbortSignal) {
+  const receipt = await client.command(command, signal);
+  if (receipt.tag !== command.tag || receipt.state !== "completed" || receipt.outcome !== "completed") {
+    throw new Error(`Owner did not confirm ${command.tag} (${receipt.outcome ?? receipt.state}).`);
+  }
+  return receipt;
+}
+
+type PlacementResults = {
+  [R in Receipt as R["tag"]]: NonNullable<R["result"]> extends { placementResult?: infer P } ? P : never;
+};
+
+async function placed<T extends Dispatch>(client: Client, command: T): Promise<PlacementResults[T["tag"]]> {
+  const { result } = await confirmed(client, command);
+  if (!result || !("placementResult" in result) || !result.placementResult) throw new CommandError(E.ERR_PROFILE_UNSUPPORTED);
+  // A receipt's result and tag are correlated by the native decoder.
+  return result.placementResult as PlacementResults[T["tag"]];
+}
+
 export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   constructor(private readonly native: () => Client | undefined,
     private readonly roots: () => readonly string[], rpc: Args[0],
@@ -2650,22 +2670,26 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async releaseNavigationAttentionView(request: Input<"releaseNavigationAttentionView">) {
     const client = this.native();
     if (!client) return super.releaseNavigationAttentionView(request);
-    await client.command({ ...admission(client), tag: "attention.release", target: { owner: client.peer },
+    await confirmed(client, { ...admission(client), tag: "attention.release", target: { owner: client.peer },
       typedInput: { lease: String((request as { viewId?: string }).viewId ?? "default") } });
   }
 
   override async markNavigationDirectorySeen(request: Input<"markNavigationDirectorySeen">) {
     const client = this.native();
     if (!client) return super.markNavigationDirectorySeen(request);
-    await client.command({ ...admission(client), tag: "directory.seen", target: { dirId: request.directoryKey }, typedInput: { revision: emptyRev() } });
-    return { directoryKey: request.directoryKey } as unknown as Awaited<ReturnType<Backend["markNavigationDirectorySeen"]>>;
+    return placed(client, {
+      ...admission(client), tag: "directory.seen", target: { dirId: request.directoryKey },
+      typedInput: { revision: emptyRev(), placementInput: omitUndefinedFields({ displayedMembershipRevision: request.displayedMembershipRevision }) },
+    });
   }
 
   override async removeNavigationDirectory(request: Input<"removeNavigationDirectory">) {
     const client = this.native();
     if (!client) return super.removeNavigationDirectory(request);
-    await client.command({ ...admission(client), tag: "directory.remove", target: { dirId: request.directoryKey }, typedInput: { revision: emptyRev() } });
-    return { directoryKey: request.directoryKey } as unknown as Awaited<ReturnType<Backend["removeNavigationDirectory"]>>;
+    return placed(client, {
+      ...admission(client), tag: request.archiveThreads ? "directory.archive" : "directory.remove", target: { dirId: request.directoryKey },
+      typedInput: { revision: emptyRev(), placementInput: omitUndefinedFields({ displayedMembershipRevision: request.displayedMembershipRevision }) },
+    });
   }
 
   override async resolveThreadAdmissionState(request: Input<"resolveThreadAdmissionState">) {
@@ -2745,98 +2769,123 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.markThreadSeen(request);
     const target = { backend: request.backend ?? "codex", threadId: request.threadId };
-    await client.command({ ...admission(client), tag: "thread.seen", target, typedInput: { seq: BigInt(request.seenUpdatedAt ?? Date.now()) } });
-    return target as unknown as Awaited<ReturnType<Backend["markThreadSeen"]>>;
+    return placed(client, {
+      ...admission(client), tag: "thread.seen", target,
+      typedInput: { seq: BigInt(request.seenUpdatedAt ?? 0),
+        placementInput: omitUndefinedFields({ seenAt: request.seenAt, keepWatermark: request.seenUpdatedAt === undefined }) },
+    });
   }
 
   override async archiveThread(request: Input<"archiveThread">) {
     const client = this.native();
     if (!client) return super.archiveThread(request);
-    const target = { backend: request.backend ?? "codex", threadId: request.threadId };
-    await client.command({ ...admission(client), tag: "thread.archive", target, typedInput: { revision: emptyRev() } });
-    return target as unknown as Awaited<ReturnType<Backend["archiveThread"]>>;
+    const { backend, threadId, expectedParent, backgroundCleanup, acceptsRefusal } = request;
+    return placed(client, {
+      ...admission(client), tag: "thread.archive", target: { backend, threadId },
+      typedInput: { revision: emptyRev(), placementInput: omitUndefinedFields({
+        acceptsRefusal, backgroundCleanup, expectedParent: expectedParent === null ? false as const : expectedParent,
+      }) },
+    });
   }
 
   override async restoreThread(request: Input<"restoreThread">) {
     const client = this.native();
     if (!client) return super.restoreThread(request);
-    const target = { backend: request.backend ?? "codex", threadId: request.threadId };
-    await client.command({ ...admission(client), tag: "thread.restore", target, typedInput: { revision: emptyRev() } });
-    return target as unknown as Awaited<ReturnType<Backend["restoreThread"]>>;
+    const { backend, threadId, expectedArchivedAt } = request;
+    if (expectedArchivedAt !== undefined) return placed(client, {
+      ...admission(client), tag: "thread.undoArchive", target: { backend, threadId },
+      typedInput: { requestId: String(expectedArchivedAt), placementInput: { expectedArchivedAt } },
+    });
+    return placed(client, {
+      ...admission(client), tag: "thread.restore", target: { backend, threadId },
+      typedInput: { revision: emptyRev(), placementInput: {} },
+    });
   }
 
   override async setThreadLock(request: Input<"setThreadLock">) {
     const client = this.native();
     if (!client) return super.setThreadLock(request);
-    const target = { backend: request.backend ?? "codex", threadId: request.threadId };
-    await client.command({ ...admission(client), tag: "thread.lock", target, typedInput: { enabled: request.locked } });
-    return { ...target, locked: request.locked } as unknown as Awaited<ReturnType<Backend["setThreadLock"]>>;
+    return placed(client, {
+      ...admission(client), tag: "thread.lock", target: { backend: request.backend ?? "codex", threadId: request.threadId },
+      typedInput: { enabled: request.locked, placementInput: omitUndefinedFields({ note: request.note }) },
+    });
   }
 
   override async setThreadSettledV1(request: Input<"setThreadSettledV1">) {
     const client = this.native();
     if (!client) return super.setThreadSettledV1(request);
-    const target = { backend: request.backend ?? "codex", threadId: request.threadId };
-    await client.command({ ...admission(client), tag: "thread.settle", target, typedInput: { enabled: request.settled } });
-    return target as unknown as Awaited<ReturnType<Backend["setThreadSettledV1"]>>;
+    return placed(client, {
+      ...admission(client), tag: "thread.settle", target: { backend: request.backend ?? "codex", threadId: request.threadId },
+      typedInput: { enabled: request.settled, placementInput: omitUndefinedFields({ seenUpdatedAt: request.seenUpdatedAt }) },
+    });
   }
 
   override async settleDirectoryUnpinnedV1(request: Input<"settleDirectoryUnpinnedV1">) {
     const client = this.native();
     if (!client) return super.settleDirectoryUnpinnedV1(request);
-    await client.command({ ...admission(client), tag: "directory.settle", target: { dirId: request.directoryKey }, typedInput: { revision: emptyRev() } });
-    return { directoryKey: request.directoryKey } as unknown as Awaited<ReturnType<Backend["settleDirectoryUnpinnedV1"]>>;
+    return placed(client, {
+      ...admission(client), tag: "directory.settle", target: { dirId: request.directoryKey },
+      typedInput: { revision: emptyRev(), placementInput: omitUndefinedFields({ threads: request.threads }) },
+    });
   }
 
   override async setThreadSnoozeV1(request: Input<"setThreadSnoozeV1">) {
     const client = this.native();
     if (!client) return super.setThreadSnoozeV1(request);
-    const target = { backend: request.backend ?? "codex", threadId: request.threadId };
-    await client.command({ ...admission(client), tag: "thread.snooze", target, typedInput: { until: BigInt(request.snoozedUntil ?? 0) } });
-    return target as unknown as Awaited<ReturnType<Backend["setThreadSnoozeV1"]>>;
+    return placed(client, {
+      ...admission(client), tag: "thread.snooze", target: { backend: request.backend ?? "codex", threadId: request.threadId },
+      typedInput: { until: BigInt(request.snoozedUntil ?? 0), placementInput: true },
+    });
   }
 
   override async undoThreadPlacementV1(tokens: Input<"undoThreadPlacementV1">) {
     const client = this.native();
     if (!client) return super.undoThreadPlacementV1(tokens);
-    await client.command({ ...admission(client), tag: "thread.undoPlacement", target: { backend: "codex", threadId: "undo" },
-      typedInput: { requestId: tokens[0] ?? "" } });
-    return { undone: true } as unknown as Awaited<ReturnType<Backend["undoThreadPlacementV1"]>>;
+    if (!tokens.length) throw new CommandError(E.ERR_INVALID_REQUEST);
+    return placed(client, {
+      ...admission(client), tag: "thread.undoPlacement", target: { backend: "codex", threadId: tokens[0] },
+      typedInput: { requestId: tokens[0], placementInput: { tokens } },
+    });
   }
 
   override async reorderThreadPins(request: Input<"reorderThreadPins">) {
     const client = this.native();
     if (!client) return super.reorderThreadPins(request);
-    const req = request as unknown as { directoryKey?: string; threads?: ThreadKey[] };
-    await client.command({
-      ...admission(client), tag: "thread.reorderPins",
-      target: { kind: "project", projectKey: req.directoryKey ?? "global" },
-      typedInput: { threads: req.threads ?? [], revision: emptyRev() },
+    if (!!request.move === !!request.threadKeys) throw new CommandError(E.ERR_INVALID_REQUEST);
+    const { entries } = await placed(client, {
+      ...admission(client), tag: "thread.reorderPins", target: { kind: "project", projectKey: "global" },
+      typedInput: { threads: [], revision: emptyRev(),
+        placementInput: request.move ? { move: request.move } : { threadKeys: request.threadKeys! } },
     });
-    return {} as Awaited<ReturnType<Backend["reorderThreadPins"]>>;
+    return { pinnedRanks: Object.fromEntries(entries.map(({ key, rank }) => [key, rank])) };
   }
 
   override async setDirectoryPin(request: Input<"setDirectoryPin">) {
     const client = this.native();
     if (!client) return super.setDirectoryPin(request);
-    const enabled = request.pinned ?? request.pinnedRank !== undefined;
-    await client.command({ ...admission(client), tag: "directory.pin", target: { dirId: request.directoryKey }, typedInput: { enabled } });
-    return { directoryKey: request.directoryKey, pinned: enabled } as unknown as Awaited<ReturnType<Backend["setDirectoryPin"]>>;
+    return placed(client, {
+      ...admission(client), tag: "directory.pin", target: { dirId: request.directoryKey },
+      typedInput: { enabled: request.pinned ?? request.pinnedRank != null,
+        placementInput: request.pinnedRank ? { rank: request.pinnedRank } : {} },
+    });
   }
 
   override async reorderDirectoryPins(request: Input<"reorderDirectoryPins">) {
     const client = this.native();
     if (!client) return super.reorderDirectoryPins(request);
-    const dirs = (request as unknown as { orderedDirectoryKeys?: string[] }).orderedDirectoryKeys ?? [];
-    await client.command({ ...admission(client), tag: "directory.reorderPins", target: { owner: client.peer }, typedInput: { dirs, revision: emptyRev() } });
-    return {} as Awaited<ReturnType<Backend["reorderDirectoryPins"]>>;
+    if (!!request.move === !!request.directoryKeys) throw new CommandError(E.ERR_INVALID_REQUEST);
+    const { entries } = await placed(client, {
+      ...admission(client), tag: "directory.reorderPins", target: { owner: client.peer },
+      typedInput: { dirs: request.directoryKeys ?? [], revision: emptyRev(), placementInput: request.move ? { move: request.move } : {} },
+    });
+    return { pinnedRanks: Object.fromEntries(entries.map(({ key, rank }) => [key, rank])) };
   }
 
   override async mountRemoteChild(request: Input<"mountRemoteChild">) {
     const client = this.native();
     if (!client) return super.mountRemoteChild(request);
     const req = request as unknown as { parentBackend?: string; parentThreadId?: string; childInstanceId?: string; childBackend?: string; childThreadId?: string };
-    await client.command({
+    await confirmed(client, {
       ...admission(client), tag: "thread.mount",
       target: { backend: req.parentBackend ?? "codex", threadId: req.parentThreadId ?? "" },
       typedInput: { owner: req.childInstanceId ?? client.peer, child: { backend: req.childBackend ?? "codex", threadId: req.childThreadId ?? "" } },
@@ -2848,7 +2897,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.setThreadParent(request);
     const target = { backend: request.backend ?? "codex", threadId: request.threadId };
-    await client.command({
+    await confirmed(client, {
       ...admission(client), tag: "thread.parent", target,
       typedInput: {
         ...(request.parentThreadId && { parent: { backend: request.parentThreadBackend ?? target.backend, threadId: request.parentThreadId } }),
@@ -2863,7 +2912,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     if (!client) return super.mutateThreadParentV1(request);
     const req = request as unknown as { backend?: string; threadId: string; parentThreadId?: string | null; parentThreadBackend?: string };
     const target = { backend: req.backend ?? "codex", threadId: req.threadId };
-    await client.command({
+    await confirmed(client, {
       ...admission(client), tag: "thread.parent", target,
       typedInput: {
         ...(req.parentThreadId && { parent: { backend: req.parentThreadBackend ?? target.backend, threadId: req.parentThreadId } }),
@@ -2878,7 +2927,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     if (!client) return super.updateSubthreadOrder(request);
     const req = request as unknown as { backend?: string; parentThreadId?: string; orderedChildIds?: string[] };
     const backend = req.backend ?? "codex";
-    await client.command({
+    await confirmed(client, {
       ...admission(client), tag: "thread.order",
       target: { backend, threadId: req.parentThreadId ?? "" },
       typedInput: { threads: (req.orderedChildIds ?? []).map(threadId => ({ backend, threadId })), revision: emptyRev() },
@@ -2890,7 +2939,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.setSubthreadsCollapsed(request);
     const target = { backend: request.backend ?? "codex", threadId: request.parentThreadId };
-    await client.command({ ...admission(client), tag: "thread.collapse", target, typedInput: { enabled: request.collapsed } });
+    await confirmed(client, { ...admission(client), tag: "thread.collapse", target, typedInput: { enabled: request.collapsed } });
     return { backend: target.backend, parentThreadId: request.parentThreadId, collapsed: request.collapsed } as unknown as Awaited<ReturnType<Backend["setSubthreadsCollapsed"]>>;
   }
 
@@ -3001,7 +3050,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async cancelScheduledThreadAction(request: Input<"cancelScheduledThreadAction">) {
     const client = this.native();
     if (!client) return super.cancelScheduledThreadAction(request);
-    await client.command({
+    await confirmed(client, {
       ...admission(client), tag: "schedule.cancel", target: { backend: "codex", threadId: request.id },
       typedInput: { actionId: request.id, expectedRevision: emptyRev() },
     });
@@ -3011,7 +3060,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async sendScheduledThreadActionNow(request: Input<"sendScheduledThreadActionNow">) {
     const client = this.native();
     if (!client) return super.sendScheduledThreadActionNow(request);
-    await client.command({
+    await confirmed(client, {
       ...admission(client), tag: "schedule.run", target: { backend: "codex", threadId: request.id },
       typedInput: { actionId: request.id, expectedRevision: emptyRev() },
     });
@@ -3023,7 +3072,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     if (!client) return super.cancelQueuedTurn(request);
     const req = request as unknown as { backend?: string; threadId?: string; queueEntryId: string };
     const target = { backend: req.backend ?? "codex", threadId: req.threadId ?? "queue" };
-    await client.command({ ...admission(client), tag: "queue.cancel", target, typedInput: { queueEntryId: req.queueEntryId, expectedRevision: emptyRev() } });
+    await confirmed(client, { ...admission(client), tag: "queue.cancel", target, typedInput: { queueEntryId: req.queueEntryId, expectedRevision: emptyRev() } });
     return { cancelled: true } as unknown as Awaited<ReturnType<Backend["cancelQueuedTurn"]>>;
   }
 
@@ -3032,7 +3081,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     if (!client) return super.releaseQueuedTurn(request);
     const req = request as unknown as { backend?: string; threadId?: string; queueEntryId: string };
     const target = { backend: req.backend ?? "codex", threadId: req.threadId ?? "queue" };
-    await client.command({ ...admission(client), tag: "queue.release", target, typedInput: { queueEntryId: req.queueEntryId, expectedRevision: emptyRev() } });
+    await confirmed(client, { ...admission(client), tag: "queue.release", target, typedInput: { queueEntryId: req.queueEntryId, expectedRevision: emptyRev() } });
     return { disposition: "started" } as unknown as Awaited<ReturnType<Backend["releaseQueuedTurn"]>>;
   }
 
@@ -3040,7 +3089,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.moveQueuedTurn(request);
     const req = request as unknown as { backend?: string; threadId?: string; queueEntryId: string; position?: number };
-    await client.command({
+    await confirmed(client, {
       ...admission(client), tag: "queue.reorder",
       target: { backend: req.backend ?? "codex", threadId: req.threadId ?? "queue" },
       typedInput: { queueEntryId: req.queueEntryId, expectedRevision: emptyRev(), position: req.position ?? 0 },
@@ -3052,7 +3101,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.setQueuedTurnPaused(request);
     const req = request as unknown as { backend?: string; threadId?: string; queueEntryId: string; paused: boolean };
-    await client.command({
+    await confirmed(client, {
       ...admission(client), tag: "queue.pause",
       target: { backend: req.backend ?? "codex", threadId: req.threadId ?? "queue" },
       typedInput: { queueEntryId: req.queueEntryId, expectedRevision: emptyRev(), paused: req.paused },
@@ -3064,7 +3113,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.controlThreadTurnRecovery(request);
     const req = request as unknown as { backend?: string; threadId: string; turnId?: string; action?: string };
-    await client.command({
+    await confirmed(client, {
       ...admission(client), tag: "turn.recover",
       target: { backend: req.backend ?? "codex", threadId: req.threadId },
       typedInput: { expectedTurnId: req.turnId ?? "active", action: req.action === "abandon" ? "abandon" : req.action === "retry" ? "retry" : "resume" },
@@ -3076,7 +3125,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.startReview(request);
     const target = { backend: request.backend ?? "codex", threadId: request.threadId };
-    await client.command({
+    await confirmed(client, {
       ...admission(client), tag: "review.start", target,
       typedInput: { expectedTurnId: "active", instructions: JSON.stringify(request.target ?? {}) },
     });
@@ -3086,7 +3135,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async compactThread(request: Input<"compactThread">) {
     const client = this.native();
     if (!client) return super.compactThread(request);
-    await client.command({ ...admission(client), tag: "thread.compact", target: identity(request), typedInput: { expectedTurnId: "active" } });
+    await confirmed(client, { ...admission(client), tag: "thread.compact", target: identity(request), typedInput: { expectedTurnId: "active" } });
     return {} as Awaited<ReturnType<Backend["compactThread"]>>;
   }
 
@@ -3112,7 +3161,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async undoThreadRewind(request: Input<"undoThreadRewind">) {
     const client = this.native();
     if (!client) return super.undoThreadRewind(request);
-    await client.command({ ...admission(client), tag: "thread.undoRewind", target: identity(request), typedInput: { requestId: request.rewindId } });
+    await confirmed(client, { ...admission(client), tag: "thread.undoRewind", target: identity(request), typedInput: { requestId: request.rewindId } });
     return {} as Awaited<ReturnType<Backend["undoThreadRewind"]>>;
   }
 
@@ -3133,7 +3182,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async setThreadMcpConnections(request: Input<"setThreadMcpConnections">) {
     const client = this.native();
     if (!client) return super.setThreadMcpConnections(request);
-    await client.command({ ...admission(client), tag: "mcp.configure", target: identity(request), typedInput: { connections: request.connectionIds } });
+    await confirmed(client, { ...admission(client), tag: "mcp.configure", target: identity(request), typedInput: { connections: request.connectionIds } });
     return { connectionIds: request.connectionIds } as unknown as Awaited<ReturnType<Backend["setThreadMcpConnections"]>>;
   }
 
@@ -3154,7 +3203,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async callMcpAppTool(request: Input<"callMcpAppTool">) {
     const client = this.native();
     if (!client) return super.callMcpAppTool(request);
-    await client.command({
+    await confirmed(client, {
       ...admission(client), tag: "mcp.call", target: identity(request),
       typedInput: {
         expectedTurnId: request.turnId ?? "active", appId: request.binding, tool: request.tool,
@@ -3174,7 +3223,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async reloadCodexMcpConfig(request: Input<"reloadCodexMcpConfig">) {
     const client = this.native();
     if (!client) return super.reloadCodexMcpConfig(request);
-    await client.command({ ...admission(client), tag: "admin.reloadMcp", target: { owner: client.peer }, typedInput: {} });
+    await confirmed(client, { ...admission(client), tag: "admin.reloadMcp", target: { owner: client.peer }, typedInput: {} });
     return {} as Awaited<ReturnType<Backend["reloadCodexMcpConfig"]>>;
   }
 
@@ -3182,7 +3231,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.controlActiveTurn(request);
     const req = request as unknown as { backend?: string; threadId: string; turnId?: string; action?: string };
-    await client.command({
+    await confirmed(client, {
       ...admission(client), tag: "turn.control", target: { backend: req.backend ?? "codex", threadId: req.threadId },
       typedInput: { expectedTurnId: req.turnId ?? "active", action: req.action === "pause" ? "pause" : req.action === "resume" ? "resume" : "stop" },
     });
@@ -3192,42 +3241,42 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async dismissFailedSubAgents(request: Input<"dismissFailedSubAgents">) {
     const client = this.native();
     if (!client) return super.dismissFailedSubAgents(request);
-    await client.command({ ...admission(client), tag: "agent.dismissFailed", target: identity(request), typedInput: { expectedTurnId: "active" } });
+    await confirmed(client, { ...admission(client), tag: "agent.dismissFailed", target: identity(request), typedInput: { expectedTurnId: "active" } });
     return {} as Awaited<ReturnType<Backend["dismissFailedSubAgents"]>>;
   }
 
   override async stopSubAgent(request: Input<"stopSubAgent">) {
     const client = this.native();
     if (!client) return super.stopSubAgent(request);
-    await client.command({ ...admission(client), tag: "agent.stop", target: identity(request), typedInput: { expectedTurnId: "active", agentId: request.monitorId } });
+    await confirmed(client, { ...admission(client), tag: "agent.stop", target: identity(request), typedInput: { expectedTurnId: "active", agentId: request.monitorId } });
     return {} as Awaited<ReturnType<Backend["stopSubAgent"]>>;
   }
 
   override async setThreadExecutionMode(request: Input<"setThreadExecutionMode">) {
     const client = this.native();
     if (!client) return super.setThreadExecutionMode(request);
-    await client.command({ ...admission(client), tag: "execution.set", target: identity(request), typedInput: { mode: request.executionMode } });
+    await confirmed(client, { ...admission(client), tag: "execution.set", target: identity(request), typedInput: { mode: request.executionMode } });
     return {} as Awaited<ReturnType<Backend["setThreadExecutionMode"]>>;
   }
 
   override async queueThreadExecutionMode(request: Input<"queueThreadExecutionMode">) {
     const client = this.native();
     if (!client) return super.queueThreadExecutionMode(request);
-    await client.command({ ...admission(client), tag: "execution.queue", target: identity(request), typedInput: { mode: request.executionMode, expectedTurnId: "active" } });
+    await confirmed(client, { ...admission(client), tag: "execution.queue", target: identity(request), typedInput: { mode: request.executionMode, expectedTurnId: "active" } });
     return {} as Awaited<ReturnType<Backend["queueThreadExecutionMode"]>>;
   }
 
   override async cancelThreadExecutionModeQueue(request: Input<"cancelThreadExecutionModeQueue">) {
     const client = this.native();
     if (!client) return super.cancelThreadExecutionModeQueue(request);
-    await client.command({ ...admission(client), tag: "execution.cancel", target: identity(request), typedInput: { requestId: request.threadId } });
+    await confirmed(client, { ...admission(client), tag: "execution.cancel", target: identity(request), typedInput: { requestId: request.threadId } });
     return {} as Awaited<ReturnType<Backend["cancelThreadExecutionModeQueue"]>>;
   }
 
   override async setAcpSessionRuntimeOption(request: Input<"setAcpSessionRuntimeOption">) {
     const client = this.native();
     if (!client) return super.setAcpSessionRuntimeOption(request);
-    await client.command({ ...admission(client), tag: "runtime.option", target: identity(request), typedInput: { name: request.optionId, value: request.value } });
+    await confirmed(client, { ...admission(client), tag: "runtime.option", target: identity(request), typedInput: { name: request.optionId, value: request.value } });
     return {} as Awaited<ReturnType<Backend["setAcpSessionRuntimeOption"]>>;
   }
 
@@ -3237,7 +3286,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const target = identity(request);
     if (request.operation.action === "write_index") {
       const current = await client.read({ tag: "agent.memory", selector: target });
-      await client.command({ ...admission(client), tag: "agent.writeMemory", target, typedInput: { text: request.operation.content, revision: current.revision } });
+      await confirmed(client, { ...admission(client), tag: "agent.writeMemory", target, typedInput: { text: request.operation.content, revision: current.revision } });
       return { content: request.operation.content, revision: Buffer.from(current.revision).toString("hex"), exists: true } as unknown as Awaited<ReturnType<Backend["accessAgentMemory"]>>;
     }
     const res = await client.read({ tag: "agent.memory", selector: target });
@@ -3247,14 +3296,14 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async setThreadAgent(request: Input<"setThreadAgent">) {
     const client = this.native();
     if (!client) return super.setThreadAgent(request);
-    await client.command({ ...admission(client), tag: "thread.agent", target: { backend: request.backend ?? "codex", threadId: request.threadId }, typedInput: { agentId: request.agent?.name ?? "" } });
+    await confirmed(client, { ...admission(client), tag: "thread.agent", target: { backend: request.backend ?? "codex", threadId: request.threadId }, typedInput: { agentId: request.agent?.name ?? "" } });
     return {} as Awaited<ReturnType<Backend["setThreadAgent"]>>;
   }
 
   override async setThreadModelSettings(request: Input<"setThreadModelSettings">) {
     const client = this.native();
     if (!client) return super.setThreadModelSettings(request);
-    await client.command({
+    await confirmed(client, {
       ...admission(client), tag: "thread.model", target: identity(request),
       typedInput: { backend: request.backend, model: request.model ?? "", ...(request.reasoningEffort && { effort: request.reasoningEffort }) },
     });
@@ -3264,7 +3313,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async submitServerRequest(request: Input<"submitServerRequest">) {
     const client = this.native();
     if (!client) return super.submitServerRequest(request);
-    await client.command({
+    await confirmed(client, {
       ...admission(client), tag: "approval.decide", target: identity(request),
       typedInput: { expectedTurnId: "active", requestId: String(request.requestId), decision: "approve" },
     });
@@ -3275,7 +3324,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.approveGuardianDeniedAction(request);
     const req = request as unknown as { backend?: string; threadId: string; requestId?: string; approved?: boolean };
-    await client.command({
+    await confirmed(client, {
       ...admission(client), tag: "approval.guardian", target: { backend: req.backend ?? "codex", threadId: req.threadId },
       typedInput: { expectedTurnId: "active", requestId: req.requestId ?? "guardian", decision: req.approved === false ? "decline" : "approve" },
     });
@@ -3285,56 +3334,56 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async continueThreadEnvironmentStartup(request: Input<"continueThreadEnvironmentStartup">) {
     const client = this.native();
     if (!client) return super.continueThreadEnvironmentStartup(request);
-    await client.command({ ...admission(client), tag: "environment.continue", target: identity(request), typedInput: { actionId: "startup" } });
+    await confirmed(client, { ...admission(client), tag: "environment.continue", target: identity(request), typedInput: { actionId: "startup" } });
     return {} as Awaited<ReturnType<Backend["continueThreadEnvironmentStartup"]>>;
   }
 
   override async acknowledgeThreadEnvironmentFailure(request: Input<"acknowledgeThreadEnvironmentFailure">) {
     const client = this.native();
     if (!client) return super.acknowledgeThreadEnvironmentFailure(request);
-    await client.command({ ...admission(client), tag: "environment.acknowledge", target: { backend: request.backend ?? "codex", threadId: request.threadId }, typedInput: { actionId: "failure" } });
+    await confirmed(client, { ...admission(client), tag: "environment.acknowledge", target: { backend: request.backend ?? "codex", threadId: request.threadId }, typedInput: { actionId: "failure" } });
     return {} as Awaited<ReturnType<Backend["acknowledgeThreadEnvironmentFailure"]>>;
   }
 
   override async runCodexEnvironmentAction(request: Input<"runCodexEnvironmentAction">) {
     const client = this.native();
     if (!client) return super.runCodexEnvironmentAction(request);
-    await client.command({ ...admission(client), tag: "environment.run", target: identity(request), typedInput: { actionId: request.actionId } });
+    await confirmed(client, { ...admission(client), tag: "environment.run", target: identity(request), typedInput: { actionId: request.actionId } });
     return {} as Awaited<ReturnType<Backend["runCodexEnvironmentAction"]>>;
   }
 
   override async stopCodexEnvironmentAction(request: Input<"stopCodexEnvironmentAction">) {
     const client = this.native();
     if (!client) return super.stopCodexEnvironmentAction(request);
-    await client.command({ ...admission(client), tag: "environment.stop", target: identity(request), typedInput: { actionId: request.runId } });
+    await confirmed(client, { ...admission(client), tag: "environment.stop", target: identity(request), typedInput: { actionId: request.runId } });
     return {} as Awaited<ReturnType<Backend["stopCodexEnvironmentAction"]>>;
   }
 
   override async setCodexThreadEnvironment(request: Input<"setCodexThreadEnvironment">) {
     const client = this.native();
     if (!client) return super.setCodexThreadEnvironment(request);
-    await client.command({ ...admission(client), tag: "environment.set", target: identity(request), typedInput: { environmentId: request.environmentId ?? "" } });
+    await confirmed(client, { ...admission(client), tag: "environment.set", target: identity(request), typedInput: { environmentId: request.environmentId ?? "" } });
     return {} as Awaited<ReturnType<Backend["setCodexThreadEnvironment"]>>;
   }
 
   override async ensureDirectoryLaunchpad(request: Input<"ensureDirectoryLaunchpad">) {
     const client = this.native();
     if (!client) return super.ensureDirectoryLaunchpad(request);
-    await client.command({ ...admission(client), tag: "launchpad.ensure", target: { dirId: request.directoryKey }, typedInput: {} });
+    await confirmed(client, { ...admission(client), tag: "launchpad.ensure", target: { dirId: request.directoryKey }, typedInput: {} });
     return {} as Awaited<ReturnType<Backend["ensureDirectoryLaunchpad"]>>;
   }
 
   override async attachDirectoryToThread(request: Input<"attachDirectoryToThread">) {
     const client = this.native();
     if (!client) return super.attachDirectoryToThread(request);
-    await client.command({ ...admission(client), tag: "directory.attach", target: { backend: request.backend ?? "codex", threadId: request.threadId }, typedInput: { dirId: request.path } });
+    await confirmed(client, { ...admission(client), tag: "directory.attach", target: { backend: request.backend ?? "codex", threadId: request.threadId }, typedInput: { dirId: request.path } });
     return { ok: true } as unknown as Awaited<ReturnType<Backend["attachDirectoryToThread"]>>;
   }
 
   override async detachDirectoryFromThread(request: Input<"detachDirectoryFromThread">) {
     const client = this.native();
     if (!client) return super.detachDirectoryFromThread(request);
-    await client.command({ ...admission(client), tag: "directory.detach", target: { backend: request.backend ?? "codex", threadId: request.threadId }, typedInput: { dirId: request.directory.path ?? request.directory.id } });
+    await confirmed(client, { ...admission(client), tag: "directory.detach", target: { backend: request.backend ?? "codex", threadId: request.threadId }, typedInput: { dirId: request.directory.path ?? request.directory.id } });
     return { ok: true } as unknown as Awaited<ReturnType<Backend["detachDirectoryFromThread"]>>;
   }
 
@@ -3345,7 +3394,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     if (req.action === "status" && req.operationId) {
       return await client.read({ tag: "launchpad.status", selector: { operationId: req.operationId } }) as unknown as Awaited<ReturnType<Backend["manageLaunchpadCreation"]>>;
     }
-    await client.command({
+    await confirmed(client, {
       ...admission(client), tag: "launchpad.manage", target: { dirId: req.directoryKey ?? "launchpad" },
       typedInput: { action: req.action === "cancel" ? "cancel" : "create", revision: emptyRev(), ...(req.operationId && { operationId: req.operationId }) },
     });
@@ -3362,7 +3411,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async recordRecentFileReferences(request: Input<"recordRecentFileReferences">) {
     const client = this.native();
     if (!client) return super.recordRecentFileReferences(request);
-    await client.command({
+    await confirmed(client, {
       ...admission(client), tag: "files.record", target: { backend: "codex", threadId: "recent" },
       typedInput: { files: request.paths.map(p => ({ path: p, name: posix.basename(p), length: 0n })) },
     });
@@ -3398,7 +3447,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.detachThreadPullRequest(request);
     const req = request as unknown as { backend?: string; threadId: string; org?: string; repo?: string; number?: number };
-    await client.command({ ...admission(client), tag: "git.detach", target: { backend: req.backend ?? "codex", threadId: req.threadId }, typedInput: { repository: `${req.org ?? ""}/${req.repo ?? ""}`, pr: req.number ?? 1 } });
+    await confirmed(client, { ...admission(client), tag: "git.detach", target: { backend: req.backend ?? "codex", threadId: req.threadId }, typedInput: { repository: `${req.org ?? ""}/${req.repo ?? ""}`, pr: req.number ?? 1 } });
     return {} as Awaited<ReturnType<Backend["detachThreadPullRequest"]>>;
   }
 
@@ -3406,7 +3455,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.setThreadPrAutoDispatch(request);
     const req = request as unknown as { repository?: string; prNumber?: number; enabled?: boolean };
-    await client.command({ ...admission(client), tag: "git.autoDispatch", target: { repository: req.repository ?? "org/repo", pr: req.prNumber ?? 1 }, typedInput: { enabled: Boolean(req.enabled) } });
+    await confirmed(client, { ...admission(client), tag: "git.autoDispatch", target: { repository: req.repository ?? "org/repo", pr: req.prNumber ?? 1 }, typedInput: { enabled: Boolean(req.enabled) } });
     return {} as Awaited<ReturnType<Backend["setThreadPrAutoDispatch"]>>;
   }
 
@@ -3414,7 +3463,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.cancelThreadPrAutoDispatch(request);
     const req = request as unknown as { repository?: string; prNumber?: number; requestId?: string };
-    await client.command({ ...admission(client), tag: "git.cancelDispatch", target: { repository: req.repository ?? "org/repo", pr: req.prNumber ?? 1 }, typedInput: { requestId: req.requestId ?? randomUUID() } });
+    await confirmed(client, { ...admission(client), tag: "git.cancelDispatch", target: { repository: req.repository ?? "org/repo", pr: req.prNumber ?? 1 }, typedInput: { requestId: req.requestId ?? randomUUID() } });
     return {} as Awaited<ReturnType<Backend["cancelThreadPrAutoDispatch"]>>;
   }
 
@@ -3422,7 +3471,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.sendThreadPrAutoDispatchNow(request);
     const req = request as unknown as { repository?: string; prNumber?: number; expectedHead?: string };
-    await client.command({ ...admission(client), tag: "git.dispatch", target: { repository: req.repository ?? "org/repo", pr: req.prNumber ?? 1 }, typedInput: { expectedHead: req.expectedHead ?? "head" } });
+    await confirmed(client, { ...admission(client), tag: "git.dispatch", target: { repository: req.repository ?? "org/repo", pr: req.prNumber ?? 1 }, typedInput: { expectedHead: req.expectedHead ?? "head" } });
     return {} as Awaited<ReturnType<Backend["sendThreadPrAutoDispatchNow"]>>;
   }
 
@@ -3430,7 +3479,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.manageThreadPrWatchesV1(request);
     const req = request as unknown as { action?: string; repository?: string; prNumber?: number };
-    await client.command({ ...admission(client), tag: "git.watch", target: { repository: req.repository ?? "org/repo", pr: req.prNumber ?? 1 }, typedInput: { enabled: req.action !== "stop" } });
+    await confirmed(client, { ...admission(client), tag: "git.watch", target: { repository: req.repository ?? "org/repo", pr: req.prNumber ?? 1 }, typedInput: { enabled: req.action !== "stop" } });
     return {} as Awaited<ReturnType<Backend["manageThreadPrWatchesV1"]>>;
   }
 
@@ -3438,7 +3487,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.setProjectForgeAutomation(request);
     const req = request as unknown as { projectKey?: string; enabled?: boolean };
-    await client.command({ ...admission(client), tag: "git.automation", target: { kind: "project", projectKey: req.projectKey ?? "default" }, typedInput: { enabled: Boolean(req.enabled), revision: emptyRev() } });
+    await confirmed(client, { ...admission(client), tag: "git.automation", target: { kind: "project", projectKey: req.projectKey ?? "default" }, typedInput: { enabled: Boolean(req.enabled), revision: emptyRev() } });
     return {} as Awaited<ReturnType<Backend["setProjectForgeAutomation"]>>;
   }
 
@@ -3454,7 +3503,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.resolveProjectHeldWakeups(request);
     const req = request as unknown as { projectKey?: string; wakeupIds?: string[]; action?: string };
-    await client.command({
+    await confirmed(client, {
       ...admission(client), tag: "git.resolveWake", target: { kind: "project", projectKey: req.projectKey ?? "default" },
       typedInput: { wakeId: req.wakeupIds?.[0] ?? "wake", decision: req.action === "dismiss" ? "dismiss" : "resume" },
     });
@@ -3472,7 +3521,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.updateThreadExpectedBranch(request);
     const req = request as unknown as { threadId: string; expectedBranch?: string };
-    await client.command({ ...admission(client), tag: "git.expectedBranch", target: { dirId: req.threadId }, typedInput: { branch: req.expectedBranch ?? "", expectedHead: "head" } });
+    await confirmed(client, { ...admission(client), tag: "git.expectedBranch", target: { dirId: req.threadId }, typedInput: { branch: req.expectedBranch ?? "", expectedHead: "head" } });
     return {} as Awaited<ReturnType<Backend["updateThreadExpectedBranch"]>>;
   }
 
@@ -3480,7 +3529,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.retainThreadBranchDrift(request);
     const req = request as unknown as { threadId: string; branch?: string };
-    await client.command({ ...admission(client), tag: "git.retainDrift", target: { dirId: req.threadId }, typedInput: { branch: req.branch ?? "", expectedHead: "head" } });
+    await confirmed(client, { ...admission(client), tag: "git.retainDrift", target: { dirId: req.threadId }, typedInput: { branch: req.branch ?? "", expectedHead: "head" } });
     return {} as Awaited<ReturnType<Backend["retainThreadBranchDrift"]>>;
   }
 
@@ -3488,7 +3537,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.switchThreadBranch(request);
     const req = request as unknown as { worktreePath?: string; threadId?: string; branch?: string; expectedHead?: string };
-    await client.command({ ...admission(client), tag: "git.switch", target: { dirId: req.worktreePath ?? req.threadId ?? "" }, typedInput: { branch: req.branch ?? "", expectedHead: req.expectedHead ?? "head" } });
+    await confirmed(client, { ...admission(client), tag: "git.switch", target: { dirId: req.worktreePath ?? req.threadId ?? "" }, typedInput: { branch: req.branch ?? "", expectedHead: req.expectedHead ?? "head" } });
     return {} as Awaited<ReturnType<Backend["switchThreadBranch"]>>;
   }
 
@@ -3512,7 +3561,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.commitAndPushThread(request);
     const req = request as unknown as { worktreePath?: string; threadId?: string; branch?: string; expectedHead?: string; message?: string };
-    await client.command({ ...admission(client), tag: "git.commitPush", target: { dirId: req.worktreePath ?? req.threadId ?? "" }, typedInput: { branch: req.branch ?? "HEAD", expectedHead: req.expectedHead ?? "head", message: req.message ?? "" } });
+    await confirmed(client, { ...admission(client), tag: "git.commitPush", target: { dirId: req.worktreePath ?? req.threadId ?? "" }, typedInput: { branch: req.branch ?? "HEAD", expectedHead: req.expectedHead ?? "head", message: req.message ?? "" } });
     return {} as Awaited<ReturnType<Backend["commitAndPushThread"]>>;
   }
 
@@ -3556,7 +3605,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.handoffThreadWorkspace(request);
     const req = request as unknown as { backend?: string; threadId: string; sourcePath?: string; targetBranch?: string; branchName?: string; mode?: string };
-    await client.command({
+    await confirmed(client, {
       ...admission(client), tag: req.mode === "new_worktree" ? "git.newWorktree" : "git.handoff",
       target: { backend: req.backend ?? "codex", threadId: req.threadId },
       typedInput: { dirId: req.sourcePath ?? "", destination: req.branchName ?? req.targetBranch ?? "", expectedHead: "head" },
@@ -3568,7 +3617,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.recreateThreadWorktree(request);
     const req = request as unknown as { backend?: string; threadId: string; worktreePath?: string; branchName?: string };
-    await client.command({ ...admission(client), tag: "git.recreate", target: { backend: req.backend ?? "codex", threadId: req.threadId }, typedInput: { dirId: req.worktreePath ?? "", destination: req.branchName ?? "", expectedHead: "head" } });
+    await confirmed(client, { ...admission(client), tag: "git.recreate", target: { backend: req.backend ?? "codex", threadId: req.threadId }, typedInput: { dirId: req.worktreePath ?? "", destination: req.branchName ?? "", expectedHead: "head" } });
     return {} as Awaited<ReturnType<Backend["recreateThreadWorktree"]>>;
   }
 
@@ -3576,7 +3625,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.moveThreadToMainCheckout(request);
     const req = request as unknown as { backend?: string; threadId: string; worktreePath?: string; branchName?: string };
-    await client.command({ ...admission(client), tag: "git.moveMain", target: { backend: req.backend ?? "codex", threadId: req.threadId }, typedInput: { dirId: req.worktreePath ?? "", destination: req.branchName ?? "", expectedHead: "head" } });
+    await confirmed(client, { ...admission(client), tag: "git.moveMain", target: { backend: req.backend ?? "codex", threadId: req.threadId }, typedInput: { dirId: req.worktreePath ?? "", destination: req.branchName ?? "", expectedHead: "head" } });
     return {} as Awaited<ReturnType<Backend["moveThreadToMainCheckout"]>>;
   }
 
@@ -3591,7 +3640,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.removeLockedThreadWorktrees(request);
     for (const entry of request.worktrees) {
-      await client.command({ ...admission(client), tag: "git.remove", target: { backend: entry.backend, threadId: entry.threadId }, typedInput: { dirId: entry.worktreePath, lease: "lock" } });
+      await confirmed(client, { ...admission(client), tag: "git.remove", target: { backend: entry.backend, threadId: entry.threadId }, typedInput: { dirId: entry.worktreePath, lease: "lock" } });
     }
     return { removed: request.worktrees.length } as unknown as Awaited<ReturnType<Backend["removeLockedThreadWorktrees"]>>;
   }
@@ -3606,7 +3655,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async terminateBackgroundTerminal(request: Input<"terminateBackgroundTerminal">) {
     const client = this.native();
     if (!client) return super.terminateBackgroundTerminal(request);
-    await client.command({ ...admission(client), tag: "pty.close", target: { sessionId: request.processId }, typedInput: { lease: "background" } });
+    await confirmed(client, { ...admission(client), tag: "pty.close", target: { sessionId: request.processId }, typedInput: { lease: "background" } });
     return {} as Awaited<ReturnType<Backend["terminateBackgroundTerminal"]>>;
   }
 
@@ -3626,7 +3675,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async openApplication(request: Input<"openApplication">) {
     const client = this.native();
     if (!client) return super.openApplication(request);
-    await client.command({ ...admission(client), tag: "admin.launch", target: { owner: client.peer }, typedInput: { applicationId: request.applicationId } });
+    await confirmed(client, { ...admission(client), tag: "admin.launch", target: { owner: client.peer }, typedInput: { applicationId: request.applicationId } });
     return {} as Awaited<ReturnType<Backend["openApplication"]>>;
   }
 
@@ -3655,28 +3704,28 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.trustCodexProject(request);
     const req = request as unknown as { projectPath?: string; trusted?: boolean };
-    await client.command({ ...admission(client), tag: "admin.trust", target: { kind: "project", projectKey: req.projectPath ?? "" }, typedInput: { enabled: req.trusted !== false } });
+    await confirmed(client, { ...admission(client), tag: "admin.trust", target: { kind: "project", projectKey: req.projectPath ?? "" }, typedInput: { enabled: req.trusted !== false } });
     return {} as Awaited<ReturnType<Backend["trustCodexProject"]>>;
   }
 
   override async setCelestialIcon(request: Input<"setCelestialIcon">) {
     const client = this.native();
     if (!client) return super.setCelestialIcon(request);
-    await client.command({ ...admission(client), tag: "admin.icon", target: { owner: client.peer }, typedInput: { icon: String(request.icon ?? "") } });
+    await confirmed(client, { ...admission(client), tag: "admin.icon", target: { owner: client.peer }, typedInput: { icon: String(request.icon ?? "") } });
     return {} as Awaited<ReturnType<Backend["setCelestialIcon"]>>;
   }
 
   override async setFederationShortName(request: Input<"setFederationShortName">) {
     const client = this.native();
     if (!client) return super.setFederationShortName(request);
-    await client.command({ ...admission(client), tag: "admin.name", target: { owner: client.peer }, typedInput: { shortName: String(request.shortLabel ?? "") } });
+    await confirmed(client, { ...admission(client), tag: "admin.name", target: { owner: client.peer }, typedInput: { shortName: String(request.shortLabel ?? "") } });
     return {} as Awaited<ReturnType<Backend["setFederationShortName"]>>;
   }
 
   override async starMapIntake(request: Input<"starMapIntake">) {
     const client = this.native();
     if (!client) return super.starMapIntake(request);
-    await client.command({ ...admission(client), tag: "admin.intake", target: { owner: client.peer }, typedInput: { peerId: client.peer } });
+    await confirmed(client, { ...admission(client), tag: "admin.intake", target: { owner: client.peer }, typedInput: { peerId: client.peer } });
     return {} as Awaited<ReturnType<Backend["starMapIntake"]>>;
   }
 
@@ -3715,7 +3764,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.advanceFactoryLocalStep(request);
     const req = request as unknown as { projectKey?: string; itemKey?: string; stepId?: string };
-    await client.command({
+    await confirmed(client, {
       ...admission(client), tag: "factory.step", target: { kind: "project", projectKey: req.projectKey ?? "default" },
       typedInput: { projectKey: req.projectKey ?? "default", runId: req.itemKey ?? "", step: req.stepId ?? "", generation: BigInt(Date.now()) },
     });
@@ -3726,7 +3775,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.openFactoryLocalPullRequest(request);
     const req = request as unknown as { projectKey?: string; itemKey?: string; branch?: string; base?: string; title?: string };
-    await client.command({
+    await confirmed(client, {
       ...admission(client), tag: "factory.pr", target: { kind: "project", projectKey: req.projectKey ?? "default" },
       typedInput: {
         factory: { projectKey: req.projectKey ?? "default", runId: req.itemKey ?? "", step: "pr", generation: BigInt(Date.now()) },
@@ -3740,7 +3789,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.setFactoryPeerAutopilotMode(request);
     const req = request as unknown as { ownerProjectKey?: string; mode?: string };
-    await client.command({
+    await confirmed(client, {
       ...admission(client), tag: "factory.autopilot", target: { kind: "project", projectKey: req.ownerProjectKey ?? "default" },
       typedInput: { enabled: req.mode !== "off", revision: emptyRev() },
     });
@@ -3751,7 +3800,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.syncFactoryRefineryAssignment(request);
     const req = request as unknown as { ownerProjectKey?: string; itemKey?: string; assignee?: string };
-    await client.command({
+    await confirmed(client, {
       ...admission(client), tag: "factory.refinery", target: { kind: "project", projectKey: req.ownerProjectKey ?? "default" },
       typedInput: {
         factory: { projectKey: req.ownerProjectKey ?? "default", runId: req.itemKey ?? "", step: "refinery", generation: BigInt(Date.now()) },
@@ -3765,7 +3814,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.controlFactoryThreadContinuation(request);
     const req = request as unknown as { backend?: string; threadId: string; action?: string };
-    await client.command({
+    await confirmed(client, {
       ...admission(client), tag: "factory.continuation", target: { backend: req.backend ?? "codex", threadId: req.threadId },
       typedInput: {
         factory: { projectKey: "default", runId: req.threadId, step: "continue", generation: BigInt(Date.now()) },

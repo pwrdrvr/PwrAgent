@@ -43,6 +43,8 @@ type Allocation = Result<"checkout.request">;
 type Session = Result<"pty.open">;
 type Usage = Pick<ThreadUsageLineRecord, "inputTokens" | "outputTokens" | "totalCostMicros">;
 type Change<T> = (request: T, caller: Write) => Promise<boolean>;
+type PlacementChange<K extends keyof typeof commands, T> =
+  (input: T & Input<K>, caller: Write) => Promise<NonNullable<Result<K>["placementResult" & keyof Result<K>]>>;
 type ThreadChange<K extends keyof typeof commands> = Change<Thread & Input<K>>;
 type ProjectChange<K extends keyof typeof commands> = Change<{ projectKey: string } & Input<K>>;
 type BranchChange<K extends keyof typeof commands> = Change<{ dirId: string } & Input<K>>;
@@ -110,10 +112,10 @@ export interface DesktopPlatformServices extends DesktopServices {
   workspace: {
     status?(operationId: string, caller: Read): Promise<QueryResult<"launchpad.status">>;
     launchpad(dirId: string, caller: Read): Promise<{ command: string; path: string }>;
-    remove: BranchChange<"directory.remove">;
-    archive: BranchChange<"directory.archive">;
-    seen: BranchChange<"directory.seen">;
-    settle: BranchChange<"directory.settle">;
+    remove: PlacementChange<"directory.remove", { dirId: string }>;
+    archive: PlacementChange<"directory.archive", { dirId: string }>;
+    seen: PlacementChange<"directory.seen", { dirId: string }>;
+    settle: PlacementChange<"directory.settle", { dirId: string }>;
     ensure(dirId: string, caller: Write): Promise<boolean>;
     attach: ThreadChange<"directory.attach">;
     detach: ThreadChange<"directory.detach">;
@@ -125,14 +127,14 @@ export interface DesktopPlatformServices extends DesktopServices {
   };
   placement: {
     releaseAttention(lease: string, caller: Write): Promise<boolean>;
-    archive: ThreadChange<"thread.archive">;
-    restore: ThreadChange<"thread.restore">;
-    undoArchive: ThreadChange<"thread.undoArchive">;
+    archive: PlacementChange<"thread.archive", Thread>;
+    restore: PlacementChange<"thread.restore", Thread>;
+    undoArchive: PlacementChange<"thread.undoArchive", Thread>;
     react: ThreadChange<"thread.reaction">;
     pin: Change<Thread & { pinned: boolean; rank?: string }>;
-    undo: ThreadChange<"thread.undoPlacement">;
-    reorderThreads: ProjectChange<"thread.reorderPins">;
-    reorderDirectories: Change<Input<"directory.reorderPins">>;
+    undo: PlacementChange<"thread.undoPlacement", Thread>;
+    reorderThreads: PlacementChange<"thread.reorderPins", { projectKey: string }>;
+    reorderDirectories: PlacementChange<"directory.reorderPins", object>;
     mount: ThreadChange<"thread.mount">;
     parent: ThreadChange<"thread.parent">;
     order: ThreadChange<"thread.order">;
@@ -701,6 +703,13 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
 
 const completed = { state: "completed", outcome: "completed" } as const;
 const failed = { state: "completed", outcome: "failed" } as const;
+async function placed<T extends object>(requested: unknown, effect: Promise<T>) {
+  const value = await effect;
+  if (!requested) return completed;
+  const placementResult = omitUndefinedFields(value);
+  return { ...completed, result: { revision: revision(placementResult), placementResult } };
+}
+
 async function confirm(result: Promise<boolean>) {
   return await result ? completed : failed;
 }
@@ -742,13 +751,13 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       const result = await d.projects.handle(viewer, "register", { action: "register", location: await location(d, viewer, path) });
       return result.action === "register" ? { ...completed, result: { dirId: result.project.directoryKey } } : failed;
     },
-    directoryRemove: (t, i, c, w) => confirm(workspace.remove({ ...t, ...i }, { ...c, ...w })),
-    directoryArchive: (t, i, c, w) => confirm(workspace.archive({ ...t, ...i }, { ...c, ...w })),
-    directorySeen: (t, i, c, w) => confirm(workspace.seen({ ...t, ...i }, { ...c, ...w })),
+    directoryRemove: (t, i, c, w) => placed(i.placementInput, workspace.remove({ ...t, ...i }, { ...c, ...w })),
+    directoryArchive: (t, i, c, w) => placed(i.placementInput, workspace.archive({ ...t, ...i }, { ...c, ...w })),
+    directorySeen: (t, i, c, w) => placed(i.placementInput, workspace.seen({ ...t, ...i }, { ...c, ...w })),
     attentionRelease: (_, i, c, w) => confirm(placement.releaseAttention(i.lease, { ...c, ...w })),
-    threadArchive: (t, i, c, w) => confirm(placement.archive({ ...local(t), ...i }, { ...c, ...w })),
-    threadRestore: (t, i, c, w) => confirm(placement.restore({ ...local(t), ...i }, { ...c, ...w })),
-    threadUndoArchive: (t, i, c, w) => confirm(placement.undoArchive({ ...local(t), ...i }, { ...c, ...w })),
+    threadArchive: (t, i, c, w) => placed(i.placementInput, placement.archive({ ...local(t), ...i }, { ...c, ...w })),
+    threadRestore: (t, i, c, w) => placed(i.placementInput, placement.restore({ ...local(t), ...i }, { ...c, ...w })),
+    threadUndoArchive: (t, i, c, w) => placed(i.placementInput, placement.undoArchive({ ...local(t), ...i }, { ...c, ...w })),
     threadReaction: (t, i, c, w) => confirm(placement.react({ ...local(t), ...i }, { ...c, ...w })),
     async threadHibernate(t, { enabled, restore }) {
       const response = await registry.setThreadCheckoutHibernation({
@@ -758,10 +767,10 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       return { ...completed, result: { hibernated, keepAwake, ...(restoreError && { restoreError }) } };
     },
     threadPin: (t, i, c, w) => confirm(placement.pin({ ...local(t), pinned: i.enabled, ...(i.rank && { rank: i.rank }) }, { ...c, ...w })),
-    directorySettle: (t, i, c, w) => confirm(workspace.settle({ ...t, ...i }, { ...c, ...w })),
-    threadUndoPlacement: (t, i, c, w) => confirm(placement.undo({ ...local(t), ...i }, { ...c, ...w })),
-    threadReorderPins: (t, i, c, w) => confirm(placement.reorderThreads({ projectKey: t.projectKey, ...i }, { ...c, ...w })),
-    directoryReorderPins: (_, i, c, w) => confirm(placement.reorderDirectories(i, { ...c, ...w })),
+    directorySettle: (t, i, c, w) => placed(i.placementInput, workspace.settle({ ...t, ...i }, { ...c, ...w })),
+    threadUndoPlacement: (t, i, c, w) => placed(i.placementInput, placement.undo({ ...local(t), ...i }, { ...c, ...w })),
+    threadReorderPins: (t, i, c, w) => placed(i.placementInput, placement.reorderThreads({ projectKey: t.projectKey, ...i }, { ...c, ...w })),
+    directoryReorderPins: (_, i, c, w) => placed(i.placementInput, placement.reorderDirectories(i, { ...c, ...w })),
     threadMount: (t, i, c, w) => confirm(placement.mount({ ...local(t), ...i }, { ...c, ...w })),
     threadParent: (t, i, c, w) => confirm(placement.parent({ ...local(t), ...i }, { ...c, ...w })),
     threadOrder: (t, i, c, w) => confirm(placement.order({ ...local(t), ...i }, { ...c, ...w })),

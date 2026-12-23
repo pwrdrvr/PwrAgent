@@ -1,3 +1,4 @@
+import { readSettleDirectoryUnpinnedRequest, readUndoThreadPlacementTokens } from "@pwragent/shared/contracts/thread-settle";
 import type { AsyncLocalStorage } from "node:async_hooks";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { lstat, opendir, realpath } from "node:fs/promises";
@@ -453,21 +454,19 @@ function bindWorkspacePorts(desktop: DesktopEngineServices): DesktopPlatformServ
       const command = config.launchpad?.codexEnvironmentActionId ?? config.launchpad?.model ?? "";
       return { command, path };
     },
-    async remove({ dirId }) {
-      await requireFn(backend.removeNavigationDirectory)({ directoryKey: dirId } as Parameters<NonNullable<FederationBackendOperations["removeNavigationDirectory"]>>[0]);
-      return true;
+    async remove({ dirId, placementInput }) {
+      return requireFn(backend.removeNavigationDirectory)({ directoryKey: dirId, ...placementInput });
     },
-    async archive({ dirId }) {
-      await requireFn(backend.removeNavigationDirectory)({ directoryKey: dirId, archive: true } as unknown as Parameters<NonNullable<FederationBackendOperations["removeNavigationDirectory"]>>[0]);
-      return true;
+    async archive({ dirId, placementInput }) {
+      return requireFn(backend.removeNavigationDirectory)({ directoryKey: dirId, archiveThreads: true, ...placementInput });
     },
-    async seen({ dirId }) {
-      await requireFn(backend.markNavigationDirectorySeen)({ directoryKey: dirId } as Parameters<NonNullable<FederationBackendOperations["markNavigationDirectorySeen"]>>[0]);
-      return true;
+    async seen({ dirId, placementInput }) {
+      return requireFn(backend.markNavigationDirectorySeen)({ directoryKey: dirId, ...placementInput });
     },
-    async settle({ dirId }) {
-      const result = await requireFn(backend.settleDirectoryUnpinnedV1)({ directoryKey: dirId });
-      return !(result as { refusal?: unknown }).refusal;
+    async settle({ dirId, placementInput }) {
+      const request = readSettleDirectoryUnpinnedRequest({ directoryKey: dirId, ...placementInput });
+      if (!request) throw new CommandError(E.ERR_INVALID_REQUEST);
+      return requireFn(backend.settleDirectoryUnpinnedV1)(request);
     },
     async ensure(dirId) {
       await requireFn(backend.ensureDirectoryLaunchpad)({ directoryKey: dirId } as unknown as Parameters<NonNullable<FederationBackendOperations["ensureDirectoryLaunchpad"]>>[0]);
@@ -528,17 +527,19 @@ function bindPlacementPorts(desktop: DesktopEngineServices): DesktopPlatformServ
       await requireFn(backend.releaseNavigationAttentionView)({ viewId: lease } as unknown as Parameters<NonNullable<FederationBackendOperations["releaseNavigationAttentionView"]>>[0]);
       return true;
     },
-    async archive({ backend: b, threadId }) {
-      await requireFn(backend.archiveThread)({ backend: b, threadId });
-      return true;
+    async archive({ backend: b, threadId, placementInput }) {
+      const { expectedParent, ...options } = placementInput ?? {};
+      const { viewerMount: _local, ...result } = await requireFn(backend.archiveThread)({
+        backend: b, threadId, ...options, ...(expectedParent !== undefined && { expectedParent: expectedParent || null }),
+      });
+      return result;
     },
-    async restore({ backend: b, threadId }) {
-      await requireFn(backend.restoreThread)({ backend: b, threadId });
-      return true;
+    async restore({ backend: b, threadId, placementInput }) {
+      return requireFn(backend.restoreThread)({ backend: b, threadId, ...placementInput });
     },
-    async undoArchive({ backend: b, threadId }) {
-      await requireFn(backend.restoreThread)({ backend: b, threadId });
-      return true;
+    async undoArchive({ backend: b, threadId, placementInput }) {
+      if (!placementInput?.expectedArchivedAt) throw new CommandError(E.ERR_INVALID_REQUEST);
+      return requireFn(backend.restoreThread)({ backend: b, threadId, expectedArchivedAt: placementInput.expectedArchivedAt });
     },
     async react({ backend: b, threadId, reaction, present }) {
       await requireFn(backend.setThreadReaction)({ backend: b, threadId, emoji: reaction, present: present ?? true });
@@ -548,21 +549,24 @@ function bindPlacementPorts(desktop: DesktopEngineServices): DesktopPlatformServ
       await requireFn(backend.setThreadPin)({ backend: b, threadId, ...(rank === undefined ? { pinned } : { pinnedRank: rank }) });
       return true;
     },
-    async undo({ requestId }) {
-      await requireFn(backend.undoThreadPlacementV1)([requestId]);
-      return true;
+    async undo({ requestId, placementInput }) {
+      const tokens = readUndoThreadPlacementTokens(placementInput?.tokens ?? [requestId]);
+      if (!tokens || tokens[0] !== requestId) throw new CommandError(E.ERR_INVALID_REQUEST);
+      return requireFn(backend.undoThreadPlacementV1)(tokens);
     },
-    async reorderThreads({ projectKey, threads }) {
-      await requireFn(backend.reorderThreadPins)({
-        directoryKey: projectKey,
-        orderedThreadKeys: threads.map(t => `${t.backend}:${t.threadId}`),
-        threads: threads.map(t => ({ backend: t.backend, threadId: t.threadId })),
-      } as unknown as Parameters<NonNullable<FederationBackendOperations["reorderThreadPins"]>>[0]);
-      return true;
+    async reorderThreads({ threads, placementInput }) {
+      if (placementInput && threads.length) throw new CommandError(E.ERR_INVALID_REQUEST);
+      const { pinnedRanks } = await requireFn(backend.reorderThreadPins)(
+        placementInput ?? { threadKeys: threads.map(t => `${t.backend}:${t.threadId}`) },
+      );
+      return { entries: Object.entries(pinnedRanks).map(([key, rank]) => ({ key, rank })) };
     },
-    async reorderDirectories({ dirs }) {
-      await requireFn(backend.reorderDirectoryPins)({ orderedDirectoryKeys: dirs } as unknown as Parameters<NonNullable<FederationBackendOperations["reorderDirectoryPins"]>>[0]);
-      return true;
+    async reorderDirectories({ dirs, placementInput }) {
+      if (placementInput?.move && dirs.length) throw new CommandError(E.ERR_INVALID_REQUEST);
+      const { pinnedRanks } = await requireFn(backend.reorderDirectoryPins)(
+        placementInput?.move ? { move: placementInput.move } : { directoryKeys: dirs },
+      );
+      return { entries: Object.entries(pinnedRanks).map(([key, rank]) => ({ key, rank })) };
     },
     async mount({ backend: b, threadId, owner, child }) {
       await requireFn(backend.mountRemoteChild)({

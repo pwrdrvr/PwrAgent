@@ -19,7 +19,7 @@ export const inbox = row({
   inInbox: bool, reason: opt(one("new-thread", "updated-since-seen")),
   lastSeenAt: opt(u53), lastSeenUpdatedAt: opt(u53),
 });
-const lock = row({
+export const lock = row({
   note: opt(path), lockedAt: u53, source: one("operator", "agent_tool", "peer", "messaging", "handoff"),
   sourceInstanceId: opt(id), continuation: opt(row({
     instanceId: id, backend, threadId: id, handoffId: id, instanceLabel: opt(label), title: opt(label), movedAt: u53,

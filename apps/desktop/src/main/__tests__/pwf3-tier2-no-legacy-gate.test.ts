@@ -81,11 +81,19 @@ it.each([false, true])("checks decoded desktop directory, history and raw resour
     }
   });
   const peers = [{ id: "owner", label: "Desktop", role: "client" as const, status: "connected" as const, capabilities: [] }];
-  for (let i = 0; i < 2; i++) {
-    owner.engine.update(gateway ? "gateway" : "viewer", peers);
-    gateway?.engine.update("viewer", peers);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    for (let i = 0; i < 2; i++) {
+      owner.engine.update(gateway ? "gateway" : "viewer", peers);
+      gateway?.engine.update("viewer", peers);
+      if (!i) await vi.advanceTimersByTimeAsync(99);
+    }
+    expect(upserts).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(viewer.engine.navigation(gateway ? "gateway" : "owner")?.directory?.peers.has("owner")).toBe(true);
+  } finally {
+    vi.useRealTimers();
   }
-  await vi.waitFor(() => expect(viewer.engine.navigation(gateway ? "gateway" : "owner")?.directory?.peers.has("owner")).toBe(true));
   owner.permissions.filePush = true;
   const data = Buffer.alloc(524297);
   for (let i = 0; i < data.length; i++) data[i] = i % 256;

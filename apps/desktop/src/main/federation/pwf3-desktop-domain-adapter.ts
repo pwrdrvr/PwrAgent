@@ -564,11 +564,11 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
       if (title !== undefined) await registry.renameThread({ ...result, name: title });
       return { ...completed, result: omitUndefinedFields(fork) };
     },
-    async threadLock(thread, { enabled }, context) {
-      await registry.setThreadLock({ ...local(thread), locked: enabled }, {
+    async threadLock(thread, { enabled, placementInput }, context) {
+      const result = await registry.setThreadLock({ ...local(thread), locked: enabled, ...placementInput }, {
         source: "peer", sourceInstanceId: context.authenticatedOrigin,
       });
-      return completed;
+      return placementInput ? placementResponse(result) : completed;
     },
     async threadTokenMiser(thread, { enabled }) {
       await registry.setThreadTokenMiser({ ...local(thread), enabled: enabled === "inherit" ? null : enabled });
@@ -973,24 +973,35 @@ function unsupported(): never {
   return deny(E.ERR_PROFILE_UNSUPPORTED);
 }
 
+function placementResponse<T extends object>(value: T) {
+  const placementResult = omitUndefinedFields(value);
+  return { ...completed, result: { revision: revision(placementResult), placementResult } };
+}
+
 function bindNavigation(nav: NonNullable<DesktopDomainOptions["navigation"]>, writes: Partial<OwnerCommands>) {
-  writes.threadSeen = async (thread, { seq }) => {
-    if (seq > BigInt(Number.MAX_SAFE_INTEGER)) return failed;
-    await nav.markLocalThreadSeen({ ...local(thread), seenUpdatedAt: Number(seq) });
-    return completed;
+  writes.threadSeen = async (thread, { seq, placementInput }) => {
+    if (seq > BigInt(Number.MAX_SAFE_INTEGER) || (placementInput?.keepWatermark && seq)) return failed;
+    const result = await nav.markLocalThreadSeen({
+      ...local(thread), ...(!placementInput?.keepWatermark && { seenUpdatedAt: Number(seq) }),
+      ...(placementInput?.seenAt !== undefined && { seenAt: placementInput.seenAt }),
+    });
+    return placementInput ? placementResponse(result) : completed;
   };
-  writes.directoryPin = async ({ dirId }, { enabled }) => {
-    await nav.setLocalDirectoryPin({ directoryKey: dirId, pinned: enabled });
-    return completed;
+  writes.directoryPin = async ({ dirId }, { enabled, placementInput }) => {
+    if (placementInput?.rank && !enabled) return failed;
+    const result = await nav.setLocalDirectoryPin({
+      directoryKey: dirId, ...(placementInput?.rank ? { pinnedRank: placementInput.rank } : { pinned: enabled }),
+    });
+    return placementInput ? placementResponse(result) : completed;
   };
-  writes.threadSnooze = async (thread, { until }) => {
+  writes.threadSnooze = async (thread, { until, placementInput }) => {
     if (until > BigInt(Number.MAX_SAFE_INTEGER)) return failed;
     const result = await nav.setLocalThreadSnooze({ ...local(thread), snoozedUntil: until ? Number(until) : null });
-    return result.refusal ? failed : completed;
+    return placementInput ? placementResponse(result) : result.refusal ? failed : completed;
   };
-  writes.threadSettle = async (thread, { enabled }) => {
-    const result = await nav.setLocalThreadSettled({ ...local(thread), settled: enabled });
-    return result.refusal ? failed : completed;
+  writes.threadSettle = async (thread, { enabled, placementInput }) => {
+    const { viewerMount: _local, ...result } = await nav.setLocalThreadSettled({ ...local(thread), settled: enabled, ...placementInput });
+    return placementInput ? placementResponse(result) : result.refusal ? failed : completed;
   };
 }
 

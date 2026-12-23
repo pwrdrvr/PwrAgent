@@ -13,6 +13,7 @@ import { FACTORY_BUILDER_ISOLATION } from "./durable-turn-requests";
 import { QUEUED_DISPLAY_TEXT_MAX_RAW } from "../queued-display-text";
 import { acpRuntime, runtime, selection, selectionRequest } from "./pwf3-selected-detail";
 import { family, familyOptions, pricing } from "./pwf3-pricing";
+import { placement } from "./pwf3-placement";
 import { deliveryAction, destinationQuery, destinationReply } from "./pwf3-messaging";
 import { accounting, coverage } from "./pwf3-accounting";
 import { NAVIGATION_ATTENTION_SCOPES, NAVIGATION_GIT_FILTER_KINDS } from "./navigation";
@@ -961,9 +962,12 @@ function buildCommands() {
 
   return {
     "directory.register": place(ownerTarget, row({ path: text(4096, 1), name: label }), row({ dirId: text(4106, 1) })),
-    "directory.remove": place(directory, changed),
-    "directory.archive": place(directory, changed),
-    "directory.seen": place(directory, changed),
+    "directory.remove": place(directory, row({ revision, placementInput: opt(placement.directory) }),
+      row({ revision, placementResult: opt(placement.removed) })),
+    "directory.archive": place(directory, row({ revision, placementInput: opt(placement.directory) }),
+      row({ revision, placementResult: opt(placement.removed) })),
+    "directory.seen": place(directory, row({ revision, placementInput: opt(placement.directory) }),
+      row({ revision, placementResult: opt(placement.marked) })),
     "attention.release": place(ownerTarget, row({ lease: id })),
     "thread.create": manage(ownerTarget, row({
       backend: nativeBackend, projectKey: opt(text(4106, 1)), model: opt(id), title: opt(label), ...launch,
@@ -981,23 +985,35 @@ function buildCommands() {
       ...createdThread, sourceThreadId: id, workMode: one("local", "worktree"), linkedDirectory: opt(linkedDirectory),
       gitBranch: opt(id), observedGitBranch: opt(id),
     })),
-    "thread.archive": manage(threadKey, changed),
-    "thread.restore": manage(threadKey, changed),
-    "thread.undoArchive": manage(threadKey, request),
+    "thread.archive": manage(threadKey, row({ revision, placementInput: opt(placement.archive) }),
+      row({ revision, placementResult: opt(placement.archived) })),
+    "thread.restore": manage(threadKey, row({ revision, placementInput: opt(placement.restore) }),
+      row({ revision, placementResult: opt(placement.restored) })),
+    "thread.undoArchive": manage(threadKey, row({ requestId: id, placementInput: opt(placement.restore) }),
+      row({ revision, placementResult: opt(placement.restored) })),
     "thread.rename": manage(threadKey, row({ title: label, expectedName: opt(label) })),
-    "thread.seen": manage(threadKey, row({ seq: u64 })),
+    "thread.seen": manage(threadKey, row({ seq: u64, placementInput: opt(row({ seenAt: opt(u53), keepWatermark: bool })) }),
+      row({ revision, placementResult: opt(placement.seen) })),
     "thread.reaction": manage(threadKey, row({ reaction: label, present: opt(bool) }), row({ reactions: array(text(128), 200) })),
-    "thread.lock": manage(threadKey, flag),
+    "thread.lock": manage(threadKey, row({ enabled: bool, placementInput: opt(placement.lock) }),
+      row({ revision, placementResult: opt(placement.locked) })),
     "thread.hibernate": manage(threadKey, row({ enabled: opt(bool), restore: opt(bool) }),
       row({ hibernated: bool, keepAwake: bool, restoreError: opt(body) })),
     "thread.pin": manage(threadKey, row({ enabled: bool, rank: opt(id) }), row({ pinnedRank: opt(id) })),
-    "thread.settle": manage(threadKey, flag),
-    "directory.settle": manage(directory, changed),
-    "thread.snooze": manage(threadKey, row({ until: u64 })),
-    "thread.undoPlacement": manage(threadKey, request),
-    "thread.reorderPins": manage(project, order),
-    "directory.pin": manage(directory, flag),
-    "directory.reorderPins": manage(ownerTarget, row({ dirs: array(id, 200), revision })),
+    "thread.settle": manage(threadKey, row({ enabled: bool, placementInput: opt(placement.settle) }),
+      row({ revision, placementResult: opt(placement.settled) })),
+    "directory.settle": manage(directory, row({ revision, placementInput: opt(placement.settleDirectory) }),
+      row({ revision, placementResult: opt(placement.settledDirectory) })),
+    "thread.snooze": manage(threadKey, row({ until: u64, placementInput: opt(lit(true)) }),
+      row({ revision, placementResult: opt(placement.snoozed) })),
+    "thread.undoPlacement": manage(threadKey, row({ requestId: id, placementInput: opt(placement.undo) }),
+      row({ revision, placementResult: opt(placement.undone) })),
+    "thread.reorderPins": manage(project, row({ threads: array(threadKey, 200), revision, placementInput: opt(placement.threadOrder) }),
+      row({ revision, placementResult: opt(placement.ranks) })),
+    "directory.pin": manage(directory, row({ enabled: bool, placementInput: opt(placement.pin) }),
+      row({ revision, placementResult: opt(placement.pinned) })),
+    "directory.reorderPins": manage(ownerTarget, row({ dirs: array(id, 200), revision, placementInput: opt(placement.directoryOrder) }),
+      row({ revision, placementResult: opt(placement.ranks) })),
     "thread.mount": manage(threadKey, row({ owner: peer, child: threadKey })),
     "thread.parent": manage(threadKey, row({ parent: opt(threadKey), revision })),
     "thread.order": manage(threadKey, order),
@@ -1565,6 +1581,7 @@ function buildRegistry() {
       }
       if ((tag === "outpost.modelSync" && "providers" in v.typedInput)
         || (tag === "outpost.update" && "details" in v.typedInput)) return { additionalProfiles: [[2, 5]] as const };
+      if ("placementInput" in v.typedInput) return { additionalProfiles: [[2, 5]] as const };
       const gate = turnGate(v.target);
       if (tag === "turn.start") {
         const files = "durableFiles" in v.target;

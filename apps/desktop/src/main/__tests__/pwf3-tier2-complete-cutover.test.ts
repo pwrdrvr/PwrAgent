@@ -286,3 +286,31 @@ it.each([false, true])("preserves direct-only Outpost operations and structured 
   }
   expect(legacy).not.toHaveBeenCalled();
 });
+
+it.each([false, true])("preserves placement guards, owner results and omitted read watermarks (routed=%s)", async routed => {
+  const { backend, owner, viewer, gateway, legacy } = await network(routed);
+  for (const node of [owner, viewer, gateway]) node?.caps.push("thread_settle_snooze");
+  const thread = { backend: "codex" as const, threadId: "t" };
+  const refusal = { ...thread, refusal: "running", archivedAt: 0, cleanup: [] };
+  const archiveThread = vi.fn(async () => refusal);
+  const restoreThread = vi.fn(async () => ({ ...thread, restoredAt: 63 }));
+  const reorderThreadPins = vi.fn(async () => ({ pinnedRanks: { "codex:t": "a", "claude:t": "b" } }));
+  const markLocalThreadSeen = vi.fn(async () => ({ ...thread, seenAt: 30, seenUpdatedAt: 27 }));
+  const setLocalThreadSettled = vi.fn(async () => ({ ...thread, refusal: "running" }));
+  Object.assign(owner.desktop.backend, { archiveThread, restoreThread, reorderThreadPins });
+  Object.assign(owner.desktop, { navigation: { markLocalThreadSeen, setLocalThreadSettled } });
+  expect(await backend.markThreadSeen({ ...thread, seenAt: 25 })).toEqual({ ...thread, seenAt: 30, seenUpdatedAt: 27 });
+  expect(markLocalThreadSeen).toHaveBeenCalledWith({ ...thread, seenAt: 25 });
+  await backend.markThreadSeen({ ...thread, seenUpdatedAt: 0 });
+  expect(markLocalThreadSeen).toHaveBeenLastCalledWith({ ...thread, seenUpdatedAt: 0 });
+  expect(await backend.archiveThread({ ...thread, acceptsRefusal: true, expectedParent: null, captureViewerMount: true })).toEqual(refusal);
+  expect(archiveThread).toHaveBeenCalledWith({ ...thread, acceptsRefusal: true, expectedParent: null });
+  expect(await backend.restoreThread({ ...thread, expectedArchivedAt: 62 })).toEqual({ ...thread, restoredAt: 63 });
+  expect(restoreThread).toHaveBeenCalledWith({ ...thread, expectedArchivedAt: 62 });
+  expect(await backend.setThreadSettledV1({ ...thread, settled: true, seenUpdatedAt: 44 })).toEqual({ ...thread, refusal: "running" });
+  expect(setLocalThreadSettled).toHaveBeenCalledWith({ ...thread, settled: true, seenUpdatedAt: 44 });
+  const move = { key: "claude:t", anchorKey: "codex:t", placement: "after" as const };
+  expect(await backend.reorderThreadPins({ move })).toEqual({ pinnedRanks: { "codex:t": "a", "claude:t": "b" } });
+  expect(reorderThreadPins).toHaveBeenCalledWith({ move });
+  expect(legacy).not.toHaveBeenCalled();
+});
