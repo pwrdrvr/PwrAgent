@@ -72,33 +72,54 @@ function greet(file: string): Promise<string | undefined> {
   });
 }
 
+interface Known {
+  key: string;
+  link: Promise<DormerLink>;
+  outdated?: boolean;
+}
+
 /** Finds Dormer again on each call, and starts it again only after it changed or when asked to. */
 export class DormerLinkFinder {
-  private known?: { key: string; link: Promise<DormerLink>; outdated?: boolean };
+  private readonly known = new Map<string, Known>();
 
   constructor(private readonly paths = dormerPaths(), private readonly probe = greet) {}
 
-  /** `again`: ask an unusable Dormer once more. A slow first start looks like an old version. */
+  /**
+   * The first usable Dormer, or else an outdated one.
+   * `again`: ask an unusable Dormer once more. A slow first start looks like an old version.
+   */
   async find(again = false): Promise<DormerLink | undefined> {
+    let outdated: DormerLink | undefined;
     for (const file of this.paths) {
       const found = await stat(file).catch(() => undefined);
-      if (!found?.isFile()) continue;
-      const key = [file, found.ino, found.size, found.mtimeMs].join(":");
-      if (this.known?.key !== key || (again && this.known.outdated)) {
-        const known: NonNullable<typeof this.known> = {
-          key,
-          link: this.probe(file).then(version => {
-            known.outdated = version === undefined;
-            return version === undefined
-              ? { state: "outdated", path: file }
-              : { state: "ready", command: [file, "pwr-link"], version };
-          }),
-        };
-        this.known = known;
+      if (!found?.isFile()) {
+        this.known.delete(file);
+        continue;
       }
-      return this.known.link;
+      const key = [found.ino, found.size, found.mtimeMs].join(":");
+      let known = this.known.get(file);
+      if (known?.key !== key || (again && known.outdated)) {
+        known = this.ask(file, key);
+        this.known.set(file, known);
+      }
+      const link = await known.link;
+      if (link.state === "ready") return link;
+      outdated ??= link;
     }
-    this.known = undefined;
-    return undefined;
+    return outdated;
+  }
+
+  private ask(file: string, key: string): Known {
+    const known: Known = {
+      key,
+      // `spawn` throws for a file the system cannot run, such as a damaged one.
+      link: this.probe(file).catch(() => undefined).then(version => {
+        known.outdated = version === undefined;
+        return version === undefined
+          ? { state: "outdated", path: file }
+          : { state: "ready", command: [file, "pwr-link"], version };
+      }),
+    };
+    return known;
   }
 }

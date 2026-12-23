@@ -123,6 +123,8 @@ and the default service, `https://connect.pwrapps.dev`, is for testing only.
   service's request limit is shared by all computers behind one address.
 - The device key and the refresh token are in `state/pwrdrvr-connect.enc`,
   encrypted by the system's secure storage. Access tokens stay in memory.
+  An account that this computer cannot decrypt counts as signed out. Its file
+  stays until the next sign-in replaces it.
 - Links that start over a direct WebSocket use Cloudflare's STUN server, but
   only while this computer is signed in.
 
@@ -138,8 +140,9 @@ Use two test profiles or machines, never a production profile.
 PwrAgent finds `pwr-link` in an installed Dormer that has the `dormer pwr-link`
 command. It looks in `/Applications` and `~/Applications` on macOS, at
 `/usr/bin/dormer` on Linux, and at `%LOCALAPPDATA%\Dormer\current\dormer.exe` on
-Windows. Turn on **Direct connections** in Settings → Experimental to use it. To
-use your own build instead:
+Windows, and uses the first one that has the command. Turn on **Direct
+connections** in Settings → Experimental to use it. To use your own build
+instead:
 
 1. Build `pwr-link` from the Dormer repository with
    `cargo build --release --locked -p pwr-link`.

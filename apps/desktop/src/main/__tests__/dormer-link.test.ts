@@ -70,6 +70,21 @@ it("asks an unusable Dormer again when the operator does", async () => {
   expect(probe).toHaveBeenCalledTimes(2);
 });
 
+it("prefers a usable Dormer over an old one that comes first", async () => {
+  const old = join(folder, "old");
+  const current = join(folder, "current");
+  writeFileSync(old, "old");
+  writeFileSync(current, "current");
+  const probe = vi.fn(async (file: string) => file === current ? "0.2.0" : undefined);
+  const finder = new DormerLinkFinder([old, current], probe);
+  expect(await finder.find()).toMatchObject({ state: "ready", command: [current, "pwr-link"] });
+  await finder.find();
+  expect(probe).toHaveBeenCalledTimes(2);
+  rmSync(current);
+  expect(await finder.find()).toEqual({ state: "outdated", path: old });
+  expect(probe).toHaveBeenCalledTimes(2);
+});
+
 // The stand-ins are shell scripts.
 describe.skipIf(process.platform === "win32")("a program that is started for real", () => {
   const program = (body: string) => {
@@ -91,5 +106,15 @@ describe.skipIf(process.platform === "win32")("a program that is started for rea
 
   it("calls a Dormer without the shared program outdated", async () => {
     expect(await program("echo \"error: unrecognized subcommand 'pwr-link'\" >&2; exit 2")).toMatchObject({ state: "outdated" });
+  });
+
+  it("calls a Dormer that the system cannot run outdated", async () => {
+    // Node throws from spawn for this one, where a missing file only emits an error.
+    const file = join(folder, "dormer");
+    writeFileSync(file, Buffer.from([0x7f, 0x00, 0x01, 0x02]));
+    chmodSync(file, 0o755);
+    const finder = new DormerLinkFinder([file]);
+    expect(await finder.find()).toEqual({ state: "outdated", path: file });
+    expect(await finder.find(true)).toEqual({ state: "outdated", path: file });
   });
 });

@@ -57,11 +57,21 @@ export interface PwrDrvrConnectAccount {
   login?: ConnectLogin;
 }
 
+/**
+ * An account that cannot be read, such as one from another computer's keychain,
+ * counts as none. Its file stays until a new sign-in replaces it.
+ */
 export async function loadPwrDrvrConnectAccount(): Promise<PwrDrvrConnectAccount | undefined> {
   const data = await readOptional(PWRDRVR_CONNECT_FILE);
   if (!data) return undefined;
   requireSecureStorage();
-  return JSON.parse(secretEncryption.decryptString(data)) as PwrDrvrConnectAccount;
+  try {
+    const account = JSON.parse(secretEncryption.decryptString(data)) as Partial<PwrDrvrConnectAccount> | null;
+    if (typeof account?.origin !== "string" || typeof account.privateKeyPem !== "string") return undefined;
+    return account as PwrDrvrConnectAccount;
+  } catch {
+    return undefined;
+  }
 }
 
 export async function savePwrDrvrConnectAccount(account?: PwrDrvrConnectAccount): Promise<void> {

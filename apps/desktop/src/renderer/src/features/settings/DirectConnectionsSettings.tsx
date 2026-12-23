@@ -123,7 +123,7 @@ export function DirectConnectionsSettings(props: {
   const { directConnections, mode, protocolMode, pwrdrvrConnectRoute } = props.snapshot.federation;
   const [status, setStatus] = useState<FederationDirectConnectionsStatus>();
   const [busy, setBusy] = useState<FederationDirectConnectionsAction>();
-  const [error, setError] = useState<string>();
+  const [error, setError] = useState<{ text: string; dormer?: boolean }>();
   const [copied, setCopied] = useState(false);
   // Only the newest answer counts, so a slow poll cannot undo an action.
   const newest = useRef(0);
@@ -142,7 +142,10 @@ export function DirectConnectionsSettings(props: {
     try {
       await request(action);
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : "That didn't work. Try again.");
+      setError({
+        text: failure instanceof Error ? failure.message : "That didn't work. Try again.",
+        dormer: action === "open-dormer" || action === "check-dormer",
+      });
     } finally {
       setBusy(undefined);
     }
@@ -176,7 +179,8 @@ export function DirectConnectionsSettings(props: {
   const signedIn = account === "signed_in";
   const chip = headerChip(status, enabled);
   const notice = accountNotice(connect);
-  const host = new URL(connect.origin).host;
+  // The operator's own text, which may not be a URL.
+  const host = URL.canParse(connect.origin) ? new URL(connect.origin).host : connect.origin;
   // A switch that is already on can always be turned off.
   const lockedReason = directConnections.value ? undefined
     : !v3 ? "Turn on Federation protocol v3 first."
@@ -199,7 +203,7 @@ export function DirectConnectionsSettings(props: {
           type="button"
           onClick={() => {
             void copyText(signInUrl, props.desktopApi).then(
-              () => setCopied(true), () => setError("The link could not be copied."));
+              () => setCopied(true), () => setError({ text: "The link could not be copied." }));
           }}
         >
           {copied ? "Copied" : "Copy link"}
@@ -267,6 +271,7 @@ export function DirectConnectionsSettings(props: {
           layout="value"
           label="Dormer"
           sub="PwrAgent uses the connection engine in your installed Dormer."
+          error={error?.dormer ? error.text : undefined}
           control={dormer.state === "ready" ? (
             <span className="settings-field__value">{dormer.version}</span>
           ) : (
@@ -303,7 +308,7 @@ export function DirectConnectionsSettings(props: {
               : signedIn && connect.presence === "stopped"
                 ? "Not in use. It starts with Federation, when protocol v3 and direct connections are on."
                 : undefined}
-            error={error}
+            error={error?.dormer ? undefined : error?.text}
             control={accountControl}
           />
         ) : null}

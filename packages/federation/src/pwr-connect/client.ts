@@ -232,7 +232,7 @@ export class ConnectClient {
     const answer = await this.call("GET", "/v1/devices");
     if (!isObject(answer) || !Array.isArray(answer.devices)) throw new ConnectError("protocol");
     return answer.devices.filter((device): device is Device => isObject(device) && isText(device.deviceId)
-      && isText(device.publicKey) && Array.isArray(device.roles));
+      && isText(device.publicKey) && isText(device.name) && Array.isArray(device.roles));
   }
 
   async offer(targetDeviceId: string, capabilities: string[]) {

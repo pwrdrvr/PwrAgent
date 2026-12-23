@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { ConnectError } from "@pwragent/federation/pwr-connect/errors";
 import { DesktopFederationRuntime } from "../federation/federation-runtime";
+import { PWRDRVR_CONNECT_ENDPOINT } from "../federation/pwrdrvr-connect";
 
 const metaStore = vi.hoisted(() => new Map<string, string>());
 
@@ -151,6 +153,17 @@ describe("federation endpoint fallback", () => {
       "Federation gateway is unreachable on every configured endpoint. "
       + "ws://192.168.1.20:47830: connect ECONNREFUSED 192.168.1.20:47830; "
       + "wss://studio.example.ts.net: getaddrinfo ENOTFOUND studio.example.ts.net",
+    );
+  });
+
+  it("names PwrDrvr Connect in a failure without its internal address", async () => {
+    const runtime = createHarness([LAN, PWRDRVR_CONNECT_ENDPOINT]);
+    runtime.connectClient = async (gatewayUrl) => {
+      throw gatewayUrl === LAN ? new Error("connect ECONNREFUSED 192.168.1.20:47830") : new ConnectError("offline");
+    };
+
+    await expect(runtime.connectToGateway()).rejects.toThrow(
+      /ws:\/\/192\.168\.1\.20:47830: connect ECONNREFUSED 192\.168\.1\.20:47830; PwrDrvr Connect: offline$/,
     );
   });
 

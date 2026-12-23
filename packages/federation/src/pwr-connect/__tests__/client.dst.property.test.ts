@@ -169,6 +169,15 @@ describe("Connect client", () => {
     await expect(client.token()).rejects.toMatchObject({ code: "http_error" });
   });
 
+  it("lists only devices whose name can be shown", async () => {
+    const device = { deviceId: "d", publicKey: "k", roles: ["host"], name: "Studio" };
+    const client = new ConnectClient({
+      origin, key, login: login("refresh-1"), fetch: async url => json(String(url).endsWith("/oauth/token") ? tokens(1)
+        : { devices: [device, { ...device, name: { text: "Studio" } }, { ...device, name: undefined }] }),
+    });
+    await expect(client.devices()).resolves.toEqual([device]);
+  });
+
   it("allows http only on this computer", () => {
     expect(connectOrigin("https://Connect.Example.com:443/")).toBe(origin);
     expect(connectOrigin("http://127.0.0.1:8790")).toBe("http://127.0.0.1:8790");

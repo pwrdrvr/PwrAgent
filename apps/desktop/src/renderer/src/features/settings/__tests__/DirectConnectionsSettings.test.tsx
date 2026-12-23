@@ -112,6 +112,21 @@ describe("DirectConnectionsSettings", () => {
     expect(chip(container)).toBe("Off");
   });
 
+  it.each(["Open Dormer", "Check again"])("says why %s failed while the account row is hidden", async (name) => {
+    await renderSettings(({ action }) => {
+      if (action !== "status") throw new Error("The app could not be opened.");
+      return status({ dormer: { state: "outdated", canOpen: true } });
+    }, { on: false });
+    expect(screen.queryByText("PwrDrvr Connect")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name }));
+    await waitFor(() => expect(screen.getByText("The app could not be opened.")).toBeVisible());
+  });
+
+  it("shows a service address that is not a URL as it is written", async () => {
+    await renderSettings(status({ connect: { ...signedIn, origin: "connect.example.test" } }));
+    expect(screen.getByText("connect.example.test")).toBeVisible();
+  });
+
   it("follows a browser sign-in to its end", async () => {
     vi.useFakeTimers();
     let stage: "before" | "open" | "done" = "before";

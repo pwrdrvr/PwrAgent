@@ -7147,8 +7147,10 @@ export class DesktopFederationRuntime {
         } catch {
           // Diagnostic formatting must not interrupt fallback for a bad URL.
         }
+        // PwrDrvr Connect has no address to show, and its errors name it.
         failures.push(
-          `${endpointLabel}: ${redactFederationDiagnostic(rawMessage)}`,
+          (endpoint === PWRDRVR_CONNECT_ENDPOINT ? "" : `${endpointLabel}: `)
+          + redactFederationDiagnostic(rawMessage),
         );
         this.endpointStatuses.set(endpoint, {
           ...this.endpointStatuses.get(endpoint),
