@@ -822,7 +822,14 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
           mute();
           if (exited) service.detachRawOutput(peer, result.sessionId, send);
         };
-        if (grant.aborted || !terminals.has(streamId)) detach();
+        if (grant.aborted || !terminals.has(streamId)) {
+          detach();
+          // The viewer never received this shell's id, so nobody else can
+          // end it. A resumed id was already the viewer's, with its history.
+          if (!("sessionId" in request)) {
+            service.close(peer, { sessionId: result.sessionId, retainHistory: request.resumeSessionId !== undefined });
+          }
+        }
         grant.throwIfAborted();
         if (!terminals.has(streamId) || ("sessionId" in request && result.status !== "running")) {
           terminals.delete(streamId);

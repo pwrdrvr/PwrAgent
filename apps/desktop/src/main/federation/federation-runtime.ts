@@ -9311,8 +9311,7 @@ export class DesktopFederationRuntime {
         } else {
           if (!direct && (previousRoutes.get(peerId) !== nextRoute || replaced)) {
             this.retireRelayedRoute(peerId);
-            this.ptyService?.notifyPeerDisconnected(peerId);
-            this.ptyService?.notifyPeerConnected(peerId);
+            this.ptyService?.notifyPeerRerouted(peerId);
             newlyRoutedPeers.push(peerId);
           }
           if (

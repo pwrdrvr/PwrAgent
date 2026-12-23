@@ -301,6 +301,9 @@ export class FederationPtyService {
   /** Bumped per peer on disconnect so an in-flight spawn can detect that its
    *  requester went away and kill the shell instead of leaking it. */
   private readonly peerEpochs = new Map<FederationInstanceId, number>();
+  /** Bumped when a connected peer's route is replaced. Only a reply without
+   *  its own stream depends on the route it was requested over. */
+  private readonly routeEpochs = new Map<FederationInstanceId, number>();
   /** Spawns that have not registered a session yet, counted toward the
    *  per-peer cap so concurrent opens cannot slip past it. */
   private readonly spawningCountByPeer = new Map<FederationInstanceId, number>();
@@ -525,6 +528,7 @@ export class FederationPtyService {
       throw new Error("Remote terminal session limit reached for this peer.");
     }
     const epoch = this.peerEpochs.get(peerId) ?? 0;
+    const routeEpoch = this.routeEpochs.get(peerId) ?? 0;
     this.spawningCountByPeer.set(
       peerId,
       (this.spawningCountByPeer.get(peerId) ?? 0) + 1,
@@ -554,8 +558,10 @@ export class FederationPtyService {
     }
     // The requester disconnected (or the service shut down) while the shell
     // was spawning: nobody can ever learn this sessionId, so a live shell
-    // here is a leak, not a session.
-    if (this.disposed || this.options.allowOpen?.() === false || (this.peerEpochs.get(peerId) ?? 0) !== epoch) {
+    // here is a leak, not a session. A raw output stream outlives a route
+    // notice, and its owner closes the shell if that stream ended meanwhile.
+    if (this.disposed || this.options.allowOpen?.() === false || (this.peerEpochs.get(peerId) ?? 0) !== epoch
+      || (!rawOutput && (this.routeEpochs.get(peerId) ?? 0) !== routeEpoch)) {
       await this.terminatePty(spawned.pty);
       throw new Error("Federation peer disconnected while the terminal was starting.");
     }
@@ -710,6 +716,19 @@ export class FederationPtyService {
 
   notifyPeerDisconnected(peerId: FederationInstanceId): void {
     this.peerEpochs.set(peerId, (this.peerEpochs.get(peerId) ?? 0) + 1);
+    this.detachPeer(peerId);
+  }
+
+  /** The peer stayed connected, but over a different route. The notice is
+   *  coalesced through every gateway, so an open that already uses the new
+   *  route can still be starting when it arrives. */
+  notifyPeerRerouted(peerId: FederationInstanceId): void {
+    this.routeEpochs.set(peerId, (this.routeEpochs.get(peerId) ?? 0) + 1);
+    this.detachPeer(peerId);
+    this.notifyPeerConnected(peerId);
+  }
+
+  private detachPeer(peerId: FederationInstanceId): void {
     for (const session of this.sessionsById.values()) {
       if (session.peerId === peerId) {
         // A raw stream belongs to one transport. A surviving shell resumes
