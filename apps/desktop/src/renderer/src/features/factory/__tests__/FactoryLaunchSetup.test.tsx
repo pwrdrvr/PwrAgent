@@ -34,6 +34,13 @@ function mount(setup: (request: FactoryProjectSetupRequest) => Promise<FactoryPr
     api={{ factoryProjectSetup: setup }} items={[]} snippets={[]} onSaved={vi.fn()} onPolicy={vi.fn()} />);
 }
 
+it("names an absent machine's branches without saying that dispatch is held", async () => {
+  const notice = "M5 Max is offline. Its branches stay with it: topic/shared.";
+  mount(async (request) => ({ ...snapshot(request), ownership: { complete: true, warnings: [notice] } }));
+  expect(await screen.findByText(notice)).toBeVisible();
+  expect(screen.queryByText("Dispatch held until ownership is confirmed")).toBeNull();
+});
+
 it("reads through partial peers, binds the preview and reopens with the owner's saved exclusions and prompt order", async () => {
   let current = snapshot({ projectKey });
   const setup = vi.fn(async (request: FactoryProjectSetupRequest) => {

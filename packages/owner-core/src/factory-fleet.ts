@@ -43,13 +43,21 @@ export function splitFactoryFleetGrants(
   return { allowed, withheld };
 }
 
-/** Whether several machines share this project, by its checkout or its repository. */
+/** The instances that share this project, matched by its checkout or its repository. */
+export function factoryFleetMembers(
+  fleet: Readonly<Record<string, FactoryFleetRecord>> | undefined,
+  project: { projectKey: string; repositoryKey?: string },
+): string[] {
+  return Object.values(fleet ?? {}).flatMap(({ workflow, ownerProjectKey }) => (
+    ownerProjectKey === project.projectKey || workflow.repositoryKey === project.repositoryKey ? workflow.members : []
+  ));
+}
+
 export function isFactoryFleetProject(
   fleet: Readonly<Record<string, FactoryFleetRecord>> | undefined,
   project: { projectKey: string; repositoryKey?: string },
 ): boolean {
-  return Object.values(fleet ?? {}).some(({ workflow, ownerProjectKey }) => workflow.members.length > 0
-    && (ownerProjectKey === project.projectKey || workflow.repositoryKey === project.repositoryKey));
+  return factoryFleetMembers(fleet, project).length > 0;
 }
 
 /**

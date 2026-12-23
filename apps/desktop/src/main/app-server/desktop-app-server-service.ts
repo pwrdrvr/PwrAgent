@@ -82,7 +82,8 @@ import {
   trackedFactoryPath,
 } from "../factory/factory-local-authority";
 import type { FactoryRun } from "@pwragent/shared/factory-autopilot";
-import { checkedPeerInventory, IncompleteFactoryPeerInventory } from "../factory/factory-setup-inventory";
+import { checkedPeerInventory, holdAbsentMemberBranches, IncompleteFactoryPeerInventory } from "../factory/factory-setup-inventory";
+import { factoryFleetMembers } from "@pwragent/owner-core/factory-fleet";
 import { factoryModelPlan, operatorProjectSetup, type FactorySetupEnvironment, type FactorySetupOrigin } from "../factory/factory-project-setup";
 import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
 import { defaultInstanceLabel } from "../federation/federation-instance-label";
@@ -5044,10 +5045,14 @@ class DesktopAppServerService {
     const identity = existingThreadOwner()?.factoryLocalIdentity();
     const label = store.read("federation").instanceLabel?.trim() || defaultInstanceLabel();
     const warnings: string[] = [];
+    const notices: string[] = [];
     const repositoryKey = origin && normalizeCanonicalRepositoryKey(`${origin.host}/${origin.owner}/${origin.repo}`);
     if (origin && !repositoryKey) warnings.push("Cannot verify the delivery repository for this project.");
     const [rows, summaries, bindings] = await Promise.all([
-      this.factoryOwnershipInventory(projectKey, label, { warnings, repositoryKey }).catch(() => {
+      this.factoryOwnershipInventory(projectKey, label, {
+        warnings, notices, repositoryKey,
+        members: factoryFleetMembers(store.read("factory").fleet, { projectKey, repositoryKey }),
+      }).catch(() => {
         warnings.push("Local ownership inventory unavailable.");
         return [];
       }),
@@ -5060,7 +5065,7 @@ class DesktopAppServerService {
     const decision = (model?: string) => model === OPENAI_DECISIONS_MODEL ? bindings?.openai : bindings?.jev;
     return {
       owner: { instanceId: identity?.instanceId ?? "", label },
-      ownership: { complete: !warnings.length, warnings },
+      ownership: { complete: !warnings.length, warnings: [...warnings, ...notices] },
       localThreadRefs: rows.filter((row) => row.adoptionAllowed && !parseThreadUrl(row.threadRef)?.instanceId)
         .map((row) => row.threadRef),
       config: store.read("factory"), localOnly: !origin, repositoryKey,
@@ -5210,7 +5215,8 @@ class DesktopAppServerService {
   }
 
   private async factoryOwnershipInventory(
-    projectKey: string, localHostLabel: string, setup?: { warnings: string[]; repositoryKey?: string },
+    projectKey: string, localHostLabel: string,
+    setup?: { warnings: string[]; notices: string[]; repositoryKey?: string; members: readonly string[] },
   ) {
     const warnings = setup?.warnings;
     const registry = getDesktopBackendRegistry();
@@ -5254,10 +5260,12 @@ class DesktopAppServerService {
       })],
       hasActiveTurn: (ref) => registry.getActiveTurnForThread(ref) !== undefined,
     });
-    if (warnings && visible.some((item) => item.status === "offline")) {
-      warnings.push("A peer with project threads is offline.");
-    }
-    return [...visible, ...peerRows.flat()];
+    const rows = [...visible, ...peerRows.flat()];
+    if (!setup) return rows;
+    const held = holdAbsentMemberBranches(rows, setup.members);
+    if (held.unverified) setup.warnings.push("A peer with project threads is offline.");
+    setup.notices.push(...held.notices);
+    return held.rows;
   }
 
   private async readLocalOnlyFactoryItems(

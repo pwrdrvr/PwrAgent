@@ -1,4 +1,5 @@
 import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
+import type { FactoryRepoThread } from "@pwragent/shared/factory-delivery-loop";
 import { FACTORY_PEER_LOCAL_ITEMS_LIMIT, type FactoryPeerLocalItemsResponse } from "@pwragent/shared/factory-workflow";
 
 /** Only locally constructed diagnostics are safe to include in setup responses. */
@@ -36,4 +37,48 @@ export function checkedPeerInventory(response: FactoryPeerLocalItemsResponse | u
         && optionalText(pr.headBranch) && (pr.issueReferences === undefined || strings(pr.issueReferences)));
   })) throw new IncompleteFactoryPeerInventory(label, `Invalid thread in inventory for ${repositoryKey}.`);
   return threads;
+}
+
+const NAMED_BRANCH_LIMIT = 5;
+
+/**
+ * An absent member of a shared project keeps the branches and pull requests its
+ * threads had when last seen. Local work on them waits; other work goes on.
+ * Any other absent instance leaves ownership unverified.
+ */
+export function holdAbsentMemberBranches(rows: readonly FactoryRepoThread[], members: readonly string[]) {
+  const branches = new Set<string>();
+  const pullRequests = new Set<number>();
+  const byHost = new Map<string, Set<string>>();
+  let unverified = false;
+  for (const row of rows) {
+    if (row.status !== "offline") continue;
+    const instanceId = parseThreadUrl(row.threadRef)?.instanceId;
+    if (!instanceId || !members.includes(instanceId)) {
+      unverified = true;
+      continue;
+    }
+    const names = byHost.get(row.hostLabel) ?? new Set<string>();
+    byHost.set(row.hostLabel, names);
+    for (const branch of row.branches) {
+      branches.add(branch);
+      names.add(branch);
+    }
+    for (const { number, headBranch } of row.pullRequests) {
+      pullRequests.add(number);
+      if (headBranch) branches.add(headBranch);
+      names.add(headBranch ?? `#${number}`);
+    }
+  }
+  const held = (row: FactoryRepoThread) => row.branches.some((branch) => branches.has(branch))
+    || row.pullRequests.some((pr) => pullRequests.has(pr.number) || Boolean(pr.headBranch && branches.has(pr.headBranch)));
+  const notices = [...byHost].filter(([, names]) => names.size).map(([label, names]) => {
+    const extra = names.size - NAMED_BRANCH_LIMIT;
+    const listed = [...names].slice(0, NAMED_BRANCH_LIMIT).join(", ");
+    return `${label} is offline. Its branches stay with it: ${listed}${extra > 0 ? ` and ${extra} more` : ""}.`;
+  });
+  return {
+    unverified, notices,
+    rows: rows.map((row) => row.adoptionAllowed && held(row) ? { ...row, adoptionAllowed: false } : row),
+  };
 }
