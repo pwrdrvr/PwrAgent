@@ -13,7 +13,7 @@ const workMode = one("local", "worktree");
 const base = { directoryKind, directoryLabel: path, directoryPath: opt(path), registeredAt: opt(u53),
   parentThreadId: opt(id), parentThreadBackend: opt(backend), parentThreadInstanceId: opt(id), parentThreadTitle: opt(path) };
 const branch = row({ name: path, lastCommitAt: opt(u53), inUse: opt(bool) });
-const gitStatus = row({
+export const gitStatus = row({
   currentBranch: opt(path), defaultBranch: opt(path), upstreamBranch: opt(path), worktreeCreationAvailable: opt(bool),
   worktreeCreationUnavailableReason: opt(body), ahead: opt(u32), behind: opt(u32), branches: opt(array(path, 4096)),
   branchDetails: opt(array(branch, 4096)), baseBranches: opt(array(path, 4096)), baseBranchDetails: opt(array(branch, 4096)),

@@ -655,3 +655,27 @@ it.each([false, true])("keeps admission evidence, bounded search variants and ow
   expect(workspace.mock.calls[0]?.[0]).toEqual(request);
   expect(legacy).not.toHaveBeenCalled();
 });
+
+it.each([false, true])("delivers complete workspace directories and typed ancestry (routed %s)", async routed => {
+  const { owner, backend, legacy } = await network(routed);
+  const counts = { total: 2, active: 1, unread: 1, review: 0 };
+  const directory = { key: "directory:/project", label: "tools", path: "/project", kind: "directory",
+    repositoryKey: "github.com/a/tools", counts, ownerMembershipRevision: "member-2", pinnedRootCount: 1,
+    unpinnedRootCount: 1, launchpadPresent: true, launchpadBackend: "claude", gitStatus: { currentBranch: "main" } };
+  const placement = { kind: "root", directoryAncestors: [{ backend: "claude", threadId: "prior" }] };
+  const row = { id: "t", source: "codex", title: "thread", titleSource: "explicit", inbox: { inInbox: true },
+    linkedDirectories: [], rowRevision: "r", ordinaryChildCount: 0, nativeSubAgentGroupPresent: false,
+    queueCount: 0, queueState: "unknown" };
+  const page = { protocol: 2, queryKey: "owner-key", generation: "rev", countsRevision: "counts", ownerEpoch: "epoch",
+    coverage: { state: "complete" }, counts, entries: [{ row, orderKey: "rank", placement }],
+    selectionDirectory: directory, directories: [directory], complete: true };
+  Object.assign(owner.desktop.backend, { getNavigationQueryPage: async () => page });
+  const result = await backend.getNavigationQueryPage({ protocol: 2, consumer: "main-sidebar",
+    query: { kind: "directory", directoryKey: directory.key } });
+  expect(result.directories).toEqual([directory]);
+  expect(result.selectionDirectory).toEqual(directory);
+  expect(result.entries[0].placement).toEqual(placement);
+  await expect(backend.getNavigationQueryPage({ protocol: 2, consumer: "main-sidebar", pageSize: 1,
+    query: { kind: "directory", directoryKey: directory.key } })).rejects.toThrow();
+  expect(legacy).not.toHaveBeenCalled();
+});

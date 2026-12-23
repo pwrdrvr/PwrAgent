@@ -60,7 +60,7 @@ type Destination = Selector<"messaging.binding">;
 type List<T> = Promise<readonly T[]>;
 type Pr = QueryResult<"git.forge">["items"][number];
 type Item = QueryResult<"research.readItem">;
-type Lifecycle = QueryResult<"admin.update">;
+type Lifecycle = QueryResult<"admin.update">["typedState"];
 
 // Owner ports, grouped by the service holding the authority. A mutation
 // returns false only for a confirmed refusal. A lost acknowledgement throws
@@ -750,8 +750,8 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
       const result = await host.capture(c);
       return { ...status(result), ...(selector.observation && result.capture && { capture: result.capture }) };
     },
-    adminShutdown: (_, c) => host.shutdown(c),
-    adminUpdate: (_, c) => host.update(c),
+    adminShutdown: (scope, c) => capture({ topic: "shutdown", scope }, c, () => host.shutdown(c)),
+    adminUpdate: (scope, c) => capture({ topic: "update", scope }, c, () => host.update(c)),
     async adminHostPolicy(selector, c) {
       const current = await host.policy(c);
       return { ...policy(current), ...(selector.facts && current.facts && { facts: current.facts }) };

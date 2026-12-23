@@ -927,7 +927,7 @@ export function projectWorkspaceFullRow(
     siblingOrder?: number;
     attentionRank?: number;
     parent?: { backend: NavigationThreadSummary["source"]; threadId: string };
-    directoryAncestors?: string[];
+    directoryAncestors?: import("@pwragent/shared/contracts/navigation").NavigationIdentity[];
   } = {},
 ) {
   const git = options.git ?? true;

@@ -33,7 +33,7 @@ import { deliveryAction, destinationQuery, destinationReply } from "./pwf3-messa
 import { accounting, coverage } from "./pwf3-accounting";
 import { NAVIGATION_ATTENTION_SCOPES, NAVIGATION_GIT_FILTER_KINDS } from "./navigation";
 import { THREAD_SEARCH_SCOPE_NAMES, THREAD_SEARCH_MATCH_REASON_KINDS } from "./thread-search";
-import { inbox, pullRequest, gitWorkingState, backend as nativeBackend, directory as linkedDirectory, desktopEntry, lensMetadata, lensSelector, queueMetadata, queueOptions, selectedSummary, summaryFields } from "./pwf3-navigation-fields";
+import { inbox, pullRequest, gitWorkingState, backend as nativeBackend, directory as linkedDirectory, desktopEntry, lensMetadata, lensSelector, queueMetadata, queueOptions, selectedSummary, summaryFields, forgeAutomation } from "./pwf3-navigation-fields";
 
 export const CORE_NATIVE = 0x100n;
 export const PeerRole = { client: 1, owner: 2, gateway: 3, dual: 4 } as const;
@@ -727,7 +727,7 @@ const terminalScope = row({ sessionId: id, lease: id });
 const terminalState = row({
   sessionId: id, state: one("attached", "detached", "exit", "interrupted"), exitCode: opt(u32),
 });
-const lifecycle = row({
+export const lifecycle = row({
   state: one("pending", "draining", "running", "completed", "failed"),
   progress: integer(0, 100), error: opt(wireError),
 });
@@ -847,18 +847,20 @@ const workspaceQuery = tagged("kind", 1, [
 // Preserve the lens field numbers without changing the collection profile.
 // Directory state counts include quiet threads outside Attention.
 const workspaceFacet = row({ emoji: text(128), count: u32 });
-const workspaceMetadata = row({
-  counts: row({
-    total: u32, active: u32, activeRemote: opt(u32), pinned: opt(u32), unread: u32, review: u32,
+const workspaceCounts = row({
+  total: u32, active: u32, activeRemote: opt(u32), pinned: opt(u32), unread: u32, review: u32,
+  approval: opt(u32), input: opt(u32), question: opt(u32), failed: opt(u32), held: opt(u32),
+  delivery: opt(u32), blocked: opt(u32), waiting: opt(u32),
+  threadStates: opt(row({
+    active: opt(u32), "active-local": opt(u32), "active-remote": opt(u32), review: opt(u32),
     approval: opt(u32), input: opt(u32), question: opt(u32), failed: opt(u32), held: opt(u32),
     delivery: opt(u32), blocked: opt(u32), waiting: opt(u32),
-    threadStates: opt(row({
-      active: opt(u32), "active-local": opt(u32), "active-remote": opt(u32), review: opt(u32),
-      approval: opt(u32), input: opt(u32), question: opt(u32), failed: opt(u32), held: opt(u32),
-      delivery: opt(u32), blocked: opt(u32), waiting: opt(u32),
-    })),
-    threadGitStates: opt(row({ uncommitted: u32, unpushed: u32, unknown: u32 })),
-  }),
+  })),
+  threadGitStates: opt(row({ uncommitted: u32, unpushed: u32, unknown: u32 })),
+  backends: opt(array(nativeBackend, 256)), providers: opt(array(id, 256)),
+});
+const workspaceMetadata = row({
+  counts: workspaceCounts,
   coverage: row({ state: one("checking", "degraded", "complete"), failedProviders: opt(u32), pendingProviders: opt(u32) }),
   collectionSize: opt(u32), attentionReactionFacets: opt(array(workspaceFacet, 64)), lensReactionFacets: opt(array(workspaceFacet, 64)),
 });
@@ -866,9 +868,32 @@ const modelGroup = row({
   backend: nativeBackend, model: opt(label), modelMigrationRevision: opt(id), threadCount: u32, fastThreadCount: u32,
 });
 const interval = { start: u32, count: integer(1, 0xffffffff) };
+const directoryFields = {
+  counts: workspaceCounts, checkoutPaths: opt(array(text(4096), 256)), emptyCheckoutGroupCount: opt(u32),
+  repositoryKey: opt(id), repositoryKeys: opt(array(id, 256)), localAvailability: opt(lit("unconfigured")),
+  ownerMembershipRevision: opt(id), pinnedRootCount: u32, unpinnedRootCount: u32,
+  unpinnedThreadCount: opt(u32), settledRootCount: opt(u32), settledThreadCount: opt(u32),
+  settledUnpinnedRootCount: opt(u32), settledUnpinnedThreadCount: opt(u32),
+  snoozedRootCount: opt(u32), snoozedThreadCount: opt(u32), snoozedPinnedRootCount: opt(u32),
+  snoozedUnpinnedRootCount: opt(u32), snoozedUnpinnedThreadCount: opt(u32),
+  nextSnoozeWakeAt: opt(u53), latestUpdatedAt: opt(u53), directoryThreadsCollapsed: opt(bool),
+  settledCollapsed: opt(bool), snoozedCollapsed: opt(bool), forgeAutomation: opt(forgeAutomation),
+  peerProject: opt(row({ target: row({ scope: lit("remote"), instanceId: peer }), directoryKey: id })),
+  gitStatus: opt(launchpadFields.gitStatus), launchpadPresent: bool, launchpadBackend: opt(nativeBackend),
+};
+const directoryIdentity = { key: id, label, path: opt(text(4096)), kind: one("directory", "workspace", "unlinked") };
+const directoryOrder = { threadFilterMatchCount: opt(u32), pinnedRank: opt(id) };
 const workspaceDirectory = row({
-  key: id, label, path: opt(text(4096)), kind: one("directory", "workspace", "unlinked"), git: opt(gitSummary),
-  threadCount: opt(u32), threadFilterMatchCount: opt(u32), pinnedRank: opt(id),
+  ...directoryIdentity, git: opt(gitSummary), threadCount: opt(u32), ...directoryOrder, directoryFields: opt(row(directoryFields)),
+});
+const selectionDirectory = row({ ...directoryIdentity, ...directoryOrder, ...directoryFields });
+const pageDependencies = row({
+  version: lit(1), threadKeys: array(text(4096), 4096), prKeys: array(text(4096), 0),
+  prKeysComplete: opt(lit(true)), workingStatePaths: opt(array(text(4096), 4096)),
+});
+const starMapFacets = row({
+  matches: row({ attention: u32, approval: u32, pr: u32, unpushed: u32, pinned: u32, agent: u32 }),
+  active: u32, unread: u32, attentionReactions: opt(array(workspaceFacet, 64)),
 });
 const navigationSummary = row({ id, source: nativeBackend, title: label, ...summaryFields });
 const admissionState = row({
@@ -1042,7 +1067,10 @@ function buildQueries() {
       revision: id, ownerEpoch: id, nextCursor: opt(text(4096, 1)), unchanged: opt(bool), metadata: opt(workspaceMetadata),
       threads: array(fullRow, 100), directories: array(workspaceDirectory, 100),
       modelGroups: opt(array(modelGroup, 100)), rangeUnchanged: opt(row(interval)), rangeStart: opt(u32),
-      identity: opt(row({ queryKey: body, countsRevision: id, observation: opt(u53), complete: bool, directoryMatch: opt(lit("mention")) })),
+      identity: opt(row({ queryKey: body, countsRevision: id, observation: opt(u53), complete: bool, directoryMatch: opt(lit("mention")),
+        selectionDirectory: opt(selectionDirectory), facets: opt(starMapFacets),
+        metadataDependencies: opt(pageDependencies), childRowDependencies: opt(pageDependencies),
+        directoryGitProof: opt(row({ version: lit(1), directories: array(pair(text(4096), id), 4096) })) })),
     })),
     "navigation.launchpad": nav(row({ directoryKey: opt(id), knownRevision: opt(id), configuration: opt(lit(true)) }), row({
       revision: id, unchanged: opt(bool), directoryKey: opt(id), defaults: opt(launchSettings),

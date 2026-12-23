@@ -34,14 +34,13 @@ export const gitWorkingState = row({
   upstreamBranch: opt(id), upstreamBehindCommitCount: opt(u32),
   prBaseDrifts: opt(array(row({ baseSha: id, headSha: id, behind: u32, ahead: u32 }), 64)),
 });
-const homeProject = row({
-  directoryKey: path, forgeAutomation: opt(row({
-    paused: bool, pausedAt: opt(u53), autoFixMergeConflicts: bool, autoFixCiFailures: bool, prWatches: bool,
-    mergeBuildWatches: opt(one("default", "on", "off")), prOffers: bool, neverMerge: opt(literal(true)),
-    mergeBranches: opt(array(id, 128)), handsOff: opt(array(row({ repository: id, label: opt(label) }), 128)),
-    refuseThreadMessages: bool, wakeupPolicy: one("hold", "discard"),
-  })),
+export const forgeAutomation = row({
+  paused: bool, pausedAt: opt(u53), autoFixMergeConflicts: bool, autoFixCiFailures: bool, prWatches: bool,
+  mergeBuildWatches: opt(one("default", "on", "off")), prOffers: bool, neverMerge: opt(literal(true)),
+  mergeBranches: opt(array(id, 128)), handsOff: opt(array(row({ repository: id, label: opt(label) }), 128)),
+  refuseThreadMessages: bool, wakeupPolicy: one("hold", "discard"),
 });
+const homeProject = row({ directoryKey: path, forgeAutomation: opt(forgeAutomation) });
 export const mergeQueue = row({
   kind: one("merge_queue", "merge_train"), state: one("not_queued", "queued", "group_checks_running",
     "merging", "unmergeable", "removed", "merged_by_queue"), position: opt(u32), enqueuedAt: opt(u53),

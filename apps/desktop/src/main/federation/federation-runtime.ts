@@ -18,7 +18,7 @@ import { THREAD_FILE_MIME } from "../app-server/thread-file-delivery";
 import type { DescribeRequest } from "../../shared/pwf3-navigation";
 import { dial as dialPwf3, Pwf3CarrierUnavailableError } from "@pwragent/federation/pwf3-transport/client-dialer";
 import type { Session as Pwf3Session } from "@pwragent/federation/pwf3-transport/session";
-import { PWF3_VERSION, Pwf3CoreFeature, Pwf3GrantScope, WireErrorCode, wireRetryable, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
+import { PWF3_VERSION, Pwf3PeerRole, Pwf3CoreFeature, Pwf3GrantScope, WireErrorCode, wireRetryable, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
 import type {
   ConfigureFederationObservabilityResult,
   ConfigureFederationObservabilityToolArgs,
@@ -248,6 +248,7 @@ import {
   type PushFederationFileOptions,
 } from "./federation-file-push";
 import { summarizeThreadAgentChange } from "@pwragent/shared/navigation-state";
+import { revision as nativeRevision } from "./pwf3-desktop-domain-adapter";
 import { FederationShutdown } from "./federation-shutdown";
 import {
   FEDERATION_HEALTH_CHANGED_METHOD,
@@ -2223,7 +2224,22 @@ export class DesktopFederationRuntime {
     string,
     Omit<FederationEndpointStatus, "url">
   >();
+  private nativeUpdate: import("../app-server/pwf3-domain-dispatch").QueryResult<"admin.update">["typedState"] = {
+    state: "pending", progress: 0,
+  };
+
+  private publishUpdate(state: typeof this.nativeUpdate.state) {
+    this.nativeUpdate = { state, progress: state === "completed" ? 100 : 0 };
+    this.application?.publisher.lifecycleChanged("update", this.nativeUpdate);
+  }
+
+  private localShutdownState() {
+    const state = this.shutdown.phase;
+    return { state, progress: state === "completed" ? 100 : 0 };
+  }
+
   readonly shutdown = new FederationShutdown({
+    localChanged: () => this.application?.publisher.lifecycleChanged("shutdown", this.localShutdownState()),
     instanceId: () => this.ensureLocalInstanceId(),
     connections: () => this.router?.listConnections() ?? [],
     label: (peerId) => this.visiblePeers().find((peer) => peer.id === peerId)?.label ?? peerId,
@@ -4027,7 +4043,7 @@ export class DesktopFederationRuntime {
       else if (this.isAuthorizedPeerDirectorySource(peerId)) port?.start();
     }
     if (role === "contained") this.retireDirectoryBinding(peerId);
-    if (this.router?.getConnection(peerId)) this.sendEnvelopeToTarget(peerId, { id: randomUUID(), kind: "notification",
+    if (connection && connection.wireVersion !== 3) this.sendEnvelopeToTarget(peerId, { id: randomUUID(), kind: "notification",
       method: FEDERATION_PEER_ROLE_CHANGED_METHOD, params: { role }, protocolVersion: FEDERATION_PROTOCOL_VERSION,
       sourceInstanceId: this.ensureLocalInstanceId(), targetInstanceId: peerId, createdAt: Date.now() });
     this.broadcastPeerDirectory();
@@ -7072,6 +7088,7 @@ export class DesktopFederationRuntime {
               },
             },
             allowThreadManage: peer => this.nativeManagePeers().has(peer),
+            draining: () => this.shutdown.draining,
             allowPeerAdmin: (peer, target) => target !== peer && this.nativeAdmins().has(peer)
               && this.peerRole(peer) === "full",
             desktop: {
@@ -7115,10 +7132,27 @@ export class DesktopFederationRuntime {
                 },
                 update: async ({ version }, viewer) => {
                   if (router.getConnection(viewer)?.wireVersion !== 3) return false;
-                  return installUpdate(viewer, viewer, { targetVersion: version });
+                  if (pinnedGatewayOnOutpost() !== viewer || this.nativeUpdate.state === "running") return false;
+                  this.publishUpdate("running");
+                  try {
+                    const result = await installUpdate(viewer, viewer, { targetVersion: version });
+                    this.publishUpdate(result.status === "updated" || result.status === "up_to_date" ? "completed" : "failed");
+                    return result;
+                  } catch (error) {
+                    this.publishUpdate("failed");
+                    throw error;
+                  }
+                },
+                shutdown: async ({ drainMs }, viewer) => {
+                  const authorized = () => pinnedGatewayOnOutpost() === viewer && this.nativeAdmins().has(viewer)
+                    && this.peerRole(viewer) === "full" && router.getConnection(viewer)?.wireVersion === 3
+                    && this.nativeUpdate.state !== "running";
+                  return this.shutdown.scheduleDrain(drainMs, authorized, () => app.quit());
                 },
               },
               adminHost: {
+                shutdownState: async () => this.localShutdownState(),
+                updateState: async () => this.nativeUpdate,
                 hostPolicy: async () => {
                   const { policy } = this.localOutpostHostPolicy();
                   return {
@@ -7126,11 +7160,10 @@ export class DesktopFederationRuntime {
                     ...(policy && { facts: { ...policy, executionModes: [...policy.executionModes] } }),
                   };
                 },
-                peers: async () => this.visiblePeers().map(p => ({
-                  peerId: p.id,
-                  role: (p.role === "gateway" ? 2 : 1) as 1 | 2 | 3 | 4,
-                  revision: new Uint8Array(16),
-                })),
+                peers: async () => this.visiblePeers().map(p => {
+                  const role = Pwf3PeerRole[p.role];
+                  return { peerId: p.id, role, revision: nativeRevision([p.id, role, p.permissionRole]) };
+                }),
                 probe: async targetId => {
                   const started = performance.now();
                   const reachable = targetId === localInstanceId || this.connectedOwnerGrants(targetId) !== undefined;

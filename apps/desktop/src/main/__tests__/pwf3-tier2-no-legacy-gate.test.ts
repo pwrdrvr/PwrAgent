@@ -54,10 +54,13 @@ it("does not send replacement pages to a peer already served by the native publi
   expect(broadcast).toContain("this.directory.invalidate(");
   expect(broadcast).not.toMatch(/replacementPages|sendEnvelope|application\??\.update/);
   expect(source).not.toContain("announceSelfDirectoryEntry(");
+  const role = source.match(/async setPeerRole\([\s\S]*?\n {2}\}/)?.[0];
+  expect(role).toContain("if (connection && connection.wireVersion !== 3) this.sendEnvelopeToTarget(");
 });
 
 it.each([false, true])("checks decoded desktop directory, history and raw resource frames (gateway %s)", async routed => {
   const chunks = new Map<string, Buffer[]>();
+  const offsets = new Map<string, bigint>();
   const upserts: string[] = [];
   const requests: string[] = [];
   const invalid: string[] = [];
@@ -75,7 +78,9 @@ it.each([false, true])("checks decoded desktop directory, history and raw resour
       const path = from + "/" + to;
       const current = chunks.get(path) ?? [];
       const raw = Buffer.from(payload);
-      if (raw.readBigUInt64BE() !== BigInt(current.reduce((n, part) => n + part.length, 0))) invalid.push(path);
+      const expected = offsets.get(path) ?? 0n;
+      if (raw.readBigUInt64BE() !== expected) invalid.push(path);
+      offsets.set(path, expected + BigInt(raw.length - 8));
       current.push(raw.subarray(8));
       chunks.set(path, current);
     }

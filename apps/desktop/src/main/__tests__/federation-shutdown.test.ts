@@ -104,3 +104,35 @@ describe("Federation shutdown", () => {
     await expect(router.routeEnvelope({ sourcePeerId: "client", envelope })).resolves.toMatchObject({ status: "handled", response: { result: "resumed" } });
   });
 });
+
+it("keeps native drains cancellable and bound to the live enrolled peer", () => {
+  vi.useFakeTimers();
+  try {
+    const { shutdown, connections, sent } = fixture();
+    Object.assign(connections[0], { wireVersion: 3 });
+    const quit = vi.fn();
+    let allowed = false;
+    const schedule = () => shutdown.scheduleDrain(80, () => allowed, quit);
+    expect(schedule()).toBe(false);
+    allowed = true;
+    expect(schedule()).toBe(true);
+    expect(schedule()).toBe(false);
+    vi.advanceTimersByTime(79);
+    expect(shutdown.phase).toBe("draining");
+    allowed = false;
+    vi.advanceTimersByTime(1);
+    expect(shutdown.draining).toBe(false);
+    allowed = true;
+    expect(schedule()).toBe(true);
+    shutdown.cancel();
+    vi.advanceTimersByTime(80);
+    expect(quit).not.toHaveBeenCalled();
+    expect(schedule()).toBe(true);
+    vi.advanceTimersByTime(80);
+    expect(quit).toHaveBeenCalledOnce();
+    expect(sent).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});

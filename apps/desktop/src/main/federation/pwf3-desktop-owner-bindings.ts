@@ -45,8 +45,8 @@ type CommandInput<K extends keyof typeof commands> = Infer<(typeof commands)[K][
 type CommandResult<K extends keyof typeof commands> = Infer<(typeof commands)[K]["result"]>;
 
 export interface DesktopAdminHostPorts {
-  shutdownState?(): Promise<QueryResult<"admin.shutdown">>;
-  updateState?(): Promise<QueryResult<"admin.update">>;
+  shutdownState?(): Promise<QueryResult<"admin.shutdown">["typedState"]>;
+  updateState?(): Promise<QueryResult<"admin.update">["typedState"]>;
   hostPolicy?(): Promise<{ enabled: boolean; version: string | number; facts?: QueryResult<"admin.hostPolicy">["facts"] }>;
   peers?(): Promise<readonly QueryResult<"admin.peers">["items"][number][]>;
   probe?(owner: string): Promise<QueryResult<"admin.probe">>;
@@ -1023,47 +1023,51 @@ export function buildDesktopPlatformServices(params: {
           ...(selector.completeBaselineRevision && { completeBaselineRevision: selector.completeBaselineRevision }),
         } as unknown as Parameters<NonNullable<FederationBackendOperations["getNavigationQueryPage"]>>[0], { signal: caller.signal });
         const limit = selector.pageSize ?? 100;
-        const threads = (result.entries ?? []).slice(0, limit).map(entry => projectWorkspaceFullRow(entry.row, {
+        if (result.entries.length + (result.directories?.length ?? 0) + (result.modelGroups?.length ?? 0) > limit) {
+          throw new CommandError(E.ERR_ITEM_TOO_LARGE);
+        }
+        const threads = result.entries.map(entry => projectWorkspaceFullRow(entry.row, {
           orderKey: entry.orderKey,
           siblingOrder: entry.siblingOrder,
           attentionRank: entry.attentionRank,
           ...(entry.placement.kind === "child"
             ? { parent: entry.placement.parent }
-            : { directoryAncestors: (entry.placement.directoryAncestors ?? []).map(a => typeof a === "string" ? a : a.threadId) }),
+            : { directoryAncestors: entry.placement.directoryAncestors }),
         }));
-        const remaining = Math.max(0, limit - threads.length);
-        const directories = (result.directories ?? []).slice(0, remaining).map(dir => omitUndefinedFields({
-          key: dir.key,
-          label: dir.label,
-          path: dir.path,
-          kind: dir.kind,
-          git: dir.gitStatus && dir.path ? projectWorkspaceGitSummary(dir.gitStatus, {
-            dirId: dir.key, path: dir.path, gitFlags: 0,
-            gitRev: wireRevision(Buffer.from(JSON.stringify(dir.gitStatus))).subarray(0, 16),
-          }) : undefined,
-          threadCount: dir.threadFilterMatchCount,
-          threadFilterMatchCount: dir.threadFilterMatchCount,
-          pinnedRank: dir.pinnedRank,
-        }));
-        const raw = result as unknown as {
-          modelGroups?: QueryResult<"navigation.workspace">["modelGroups"];
-          rangeUnchanged?: QueryResult<"navigation.workspace">["rangeUnchanged"];
-          rangeStart?: number;
-        };
-        const modelGroups = selector.query.kind === "model-inventory" && raw.modelGroups
-          ? raw.modelGroups.slice(0, Math.max(0, limit - threads.length - directories.length))
-          : undefined;
+        const directories = (result.directories ?? []).map(dir => {
+          const { key, label, path, kind, threadFilterMatchCount, pinnedRank, ...directoryFields } = dir;
+          return omitUndefinedFields({
+            key, label, path, kind, threadFilterMatchCount, pinnedRank,
+            ...(selector.pageIdentity ? { directoryFields } : {
+              threadCount: threadFilterMatchCount,
+              git: dir.gitStatus && path ? projectWorkspaceGitSummary(dir.gitStatus, {
+                dirId: key, path, gitFlags: 0,
+                gitRev: wireRevision(Buffer.from(JSON.stringify(dir.gitStatus))).subarray(0, 16),
+              }) : undefined,
+            }),
+          });
+        });
+        function dependencies(value: typeof result.metadataDependencies) {
+          if (!value || value.prKeys.length || value.threadKeys.length > 4096 || (value.workingStatePaths?.length ?? 0) > 4096) return;
+          return { ...value, threadKeys: [...value.threadKeys] };
+        }
+        const modelGroups = selector.query.kind === "model-inventory" ? result.modelGroups : undefined;
         return omitUndefinedFields({
           identity: selector.pageIdentity ? {
             queryKey: result.queryKey, countsRevision: result.countsRevision, observation: result.observation,
-            complete: result.complete, directoryMatch: result.directoryMatch,
+            complete: result.complete, directoryMatch: result.directoryMatch, selectionDirectory: result.selectionDirectory,
+            facets: result.facets, metadataDependencies: dependencies(result.metadataDependencies),
+            childRowDependencies: dependencies(result.childRowDependencies),
+            directoryGitProof: result.directoryGitProof && result.directoryGitProof.directories.length <= 4096 ? {
+              version: 1 as const, directories: result.directoryGitProof.directories.map(([key, hash]): [string, string] => [key, hash]),
+            } : undefined,
           } : undefined,
           revision: result.generation,
           ownerEpoch: result.ownerEpoch,
           nextCursor: result.nextCursor,
           unchanged: result.unchanged,
           metadata: result.counts && result.coverage ? omitUndefinedFields({
-            counts: result.counts,
+            counts: selector.pageIdentity ? result.counts : { ...result.counts, backends: undefined, providers: undefined },
             coverage: result.coverage,
             collectionSize: result.collectionSize,
             attentionReactionFacets: result.attentionReactionFacets,
@@ -1072,9 +1076,9 @@ export function buildDesktopPlatformServices(params: {
           threads,
           directories,
           modelGroups,
-          rangeUnchanged: raw.rangeUnchanged,
-          rangeStart: raw.rangeStart,
-        }) as unknown as QueryResult<"navigation.workspace">;
+          rangeUnchanged: result.rangeUnchanged,
+          rangeStart: result.rangeStart,
+        });
       } : undefined),
     launchpadConfig: desktop.launchpadConfig ?? (backend.getNavigationLaunchpadConfig
       ? async selector => {

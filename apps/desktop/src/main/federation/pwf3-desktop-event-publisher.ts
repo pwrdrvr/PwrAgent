@@ -11,7 +11,7 @@ import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { OperatorRequestsChangedEvent } from "@pwragent/shared/contracts/operator-requests";
 import { Pwf3CollectionId as Id, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import {
-  subscriptionChanges, type collections, type collectionResponse, type Lookup, type Receipt,
+  lifecycle, subscriptionChanges, type collections, type collectionResponse, type Lookup, type Receipt,
   type ReplayCursor, type SubscriptionChange, type ThreadKey,
 } from "@pwragent/shared/contracts/pwf3-registry";
 import { encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
@@ -35,6 +35,7 @@ type Terminal = { sessionId: string; lease: string };
 type Research = QueryResult<"research.readItem">;
 type Inbox = "operator" | "notifications";
 export type ChangeTarget =
+  | { topic: "shutdown" | "update"; scope: { owner: string } }
   | { topic: Inbox; scope: { owner: string }; thread?: ThreadKey }
   | { topic: "factory"; scope: { owner: string; projectKey: string } }
   | { topic: "checkout"; scope: { owner: string; resourceId: string } };
@@ -107,7 +108,8 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
   }
   function dependency(target: Target) {
     if (target.topic === "thread") return threadKey("thread", target.scope);
-    if (target.topic === "operator" || target.topic === "notifications") return target.topic;
+    if (target.topic === "operator" || target.topic === "notifications"
+      || target.topic === "shutdown" || target.topic === "update") return target.topic;
     if (target.topic === "factory") return changeKey(target.topic, target.scope.projectKey);
     if (target.topic === "checkout") return changeKey(target.topic, target.scope.resourceId);
     if (target.topic !== "collection") return;
@@ -350,7 +352,7 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
   }
 
   function changes(viewer: string, target: ChangeTarget, signal: AbortSignal, explicit = true) {
-    type Marker = SubscriptionChange[keyof SubscriptionChange];
+    type Marker = SubscriptionChange[keyof SubscriptionChange] | Infer<typeof lifecycle>;
     const log = new ReplayLog<Marker, null>(null, () => null, 64);
     const visible = (event: Marker) => !("thread" in event) || !event.thread
       || ((target.topic === "operator" || target.topic === "notifications")
@@ -358,7 +360,8 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     const registered = install<Marker, Marker>(viewer, target, signal, log, event => {
       if (!visible(event)) return;
       // Validate before committing a cursor, including while disconnected.
-      encodeValue<Marker>(subscriptionChanges[target.topic], event);
+      const schema = target.topic === "shutdown" || target.topic === "update" ? lifecycle : subscriptionChanges[target.topic];
+      encodeValue<Marker>(schema, event);
       log.append(event);
     }, visible);
     // An explicitly registered source stays pinned until its owner closes it.
@@ -562,6 +565,9 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
       feeds.get(key(viewer, { topic: "collection", scope: request }))?.emit(undefined);
     },
     capture,
+    lifecycleChanged(topic: "shutdown" | "update", state: Infer<typeof lifecycle>) {
+      publish(undefined, topic, state);
+    },
     visible(viewer: string, target: ChangeTarget) {
       return target.scope.owner === owner && authorized(viewer, target);
     },

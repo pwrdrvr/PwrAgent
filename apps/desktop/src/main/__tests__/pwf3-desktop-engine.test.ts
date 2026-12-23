@@ -1778,3 +1778,27 @@ it.each([false, true])("declares a thread link through the owner before leasing 
   expect(lease.port).toBe(port);
   expect(legacy).not.toHaveBeenCalled();
 });
+
+it.each([false, true])("captures shutdown and update before following native lifecycle changes (routed %s)", async routed => {
+  const { client, owner, legacy } = await network(routed, false, undefined, undefined, undefined, true);
+  const publisher = owner.engine.publisher;
+  const initial = { state: "running", progress: 0 } as const;
+  owner.desktop.adminHost = { shutdownState: async () => initial, updateState: async () => initial };
+  const install = vi.fn();
+  const failed = vi.fn();
+  const changed = vi.fn();
+  const subscriptions = (["shutdown", "update"] as const).map(topic =>
+    client.subscribeLifecycle(topic, install, changed, failed));
+  await Promise.all(subscriptions.map(sub => sub.resume()));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(install).toHaveBeenCalledTimes(2);
+  expect(install).toHaveBeenCalledWith(initial);
+  publisher.lifecycleChanged("shutdown", { state: "draining", progress: 0 });
+  publisher.lifecycleChanged("update", { state: "completed", progress: 100 });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(changed).toHaveBeenCalledWith({ state: "draining", progress: 0 });
+  expect(changed).toHaveBeenCalledWith({ state: "completed", progress: 100 });
+  expect(failed).not.toHaveBeenCalled();
+  expect(legacy).not.toHaveBeenCalled();
+  for (const sub of subscriptions) sub.suspend();
+});

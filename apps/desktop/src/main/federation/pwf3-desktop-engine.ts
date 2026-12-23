@@ -77,6 +77,7 @@ type DesktopHost = Omit<Host, "domain" | "nativeScopes" | "historySearch" | "res
   routing: NonNullable<Host["routing"]>;
   permissions(): FederationReceiverPermissions & ReturnType<Host["permissions"]>;
   routedThreadsVersion?(peer: string): number | undefined;
+  draining?(): boolean;
   allowPeerAdmin?: (viewer: string, target: string) => boolean;
   desktop: Services;
 };
@@ -768,6 +769,10 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     domain: {
       read: (...args) => get().read(...args),
       async dispatch(request, context) {
+        if (host.draining?.() && request.tag !== "outpost.shutdown" && request.tag !== "tcp.release"
+          && request.tag !== "tcp.close" && request.tag !== "pty.close" && request.tag !== "turn.interrupt") {
+          throw new CommandError(E.ERR_OVERLOADED_BUSY);
+        }
         if (request.tag === "turn.start") {
           if (request.target.durableFiles) return durableFiles(request, context);
           if (request.typedInput.durableFiles) throw new CommandError(E.ERR_INVALID_REQUEST);
@@ -923,6 +928,9 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           return caps.includes(target.topic === "operator" ? "operator_requests" : "agent_notifications")
             && (target.topic !== "operator" || caps.includes("pending_request_control"))
             && caps.includes("thread_detail") && (!target.thread || visible(viewer, target.thread));
+        case "shutdown":
+        case "update": return target.scope.owner === owner && caps.includes("peer_roles_v1")
+          && host.allowPeerAdmin?.(viewer, owner) === true;
         case "factory":
         case "checkout": return caps.includes("factory_federation_v2");
         case "terminal": return caps.includes("remote_pty") && host.permissions().remoteShells
@@ -1177,6 +1185,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
 type ThreadRead = ReturnType<Backend["readThread"]>;
 type ShareRead = (request: Input<"readThread">, load: () => ThreadRead) => ThreadRead;
 
+type HostLifecycle = QueryResult<"admin.shutdown">["typedState"];
 type ChangeInterest = {
   [K in keyof SubscriptionChange]: { topic: K } & (K extends "factory" ? { projectKey: string }
     : K extends "checkout" ? { resourceId: string } : object)
@@ -1203,6 +1212,25 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
     },
     // The owner snapshot supplies the cursor. Never synthesize one from
     // wall time or a separate read of a live event stream.
+    subscribeLifecycle(topic: "shutdown" | "update", install: (state: HostLifecycle) => void,
+      changed: (state: HostLifecycle) => void, failed: (error: unknown) => void) {
+      const scope = { owner: peer };
+      return app.subscriptions.create<null, HostLifecycle>({
+        owner: peer, topic, scope, failed,
+        async read(signal) {
+          const current = app.domain(peer) ?? unsupported();
+          const result = unwrap(await current.read({ tag: topic === "shutdown" ? "admin.shutdown" : "admin.update",
+            selector: scope }, 30000, signal));
+          signal.throwIfAborted();
+          install(result.typedState);
+          return { cursor: result.snapshot, state: null };
+        },
+        apply(_state, batch) {
+          for (const value of batch.events) changed(value);
+          return null;
+        },
+      });
+    },
     subscribeChanges<I extends ChangeInterest>(interest: I, install: (state: QueryResult<`${ChangeInterest["topic"]}.state`>["typedState"]) => void,
       changed: (marker: SubscriptionChange[I["topic"]]) => void, failed: (error: unknown) => void) {
       const { topic } = interest;
@@ -2619,12 +2647,13 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
       rangeStart: result.rangeStart,
       rangeUnchanged: result.rangeUnchanged,
       modelGroups: result.modelGroups,
-      ...(result.metadata ?? {}),
+      ...(result.metadata ?? unsupported()),
       entries: result.threads.map(decodeFullRowEntry),
-      directories: result.directories.map(d => ({ ...d })),
+      directories: result.directories.map(({ git: _, threadCount: _count, directoryFields, ...row }) =>
+        ({ ...row, ...(directoryFields ?? unsupported()) })),
       nextCursor: result.nextCursor,
       ...(result.unchanged && { unchanged: true }),
-    } as unknown as Awaited<ReturnType<Backend["getNavigationQueryPage"]>>;
+    };
   }
 
   override async getProjectPage(...args: Parameters<Backend["getProjectPage"]>) {
