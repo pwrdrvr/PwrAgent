@@ -36,13 +36,15 @@ it("counts dispatched RPCs and matches the codec's serialized frames without cou
     profiles: new Map([[1, 1], [4, 1], [10, 1], [11, 1], [12, 1]]), allocateRpcId: () => ++id,
     close: () => controller.abort(),
     observeFrames(value: FrameObserver) { observer = value; },
-    request(streamId: number, method: string, budget: number, params: DetCbor, _signal: AbortSignal, via?: typeof route) {
+    request(streamId: number, method: string, budget: number, params: DetCbor, _signal: AbortSignal, via?: typeof route,
+      written?: (sent: boolean) => void) {
       observer.selected(method, !!via);
       const frame = { lane: 2, streamId, frameType: 1, flags: 0, payload: fields(method, budget, params) } as const;
       const wire = Pwf3Codec.encode(frame);
       if (!wire.ok) throw new Error("Expected valid frame");
       bytes.push(wire.value.length);
       observer.sent(frame.lane, frame.frameType, wire.value.length, method);
+      written?.(true);
       if (frame.streamId === 1) queueMicrotask(() => {
         void link.handle({ ...frame, frameType: 2, payload: fields(true) }, controller.signal);
       });

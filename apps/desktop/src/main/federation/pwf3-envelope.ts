@@ -77,7 +77,7 @@ export class EnvelopeLink {
       if (this.count >= 1024 || signal.aborted) return Promise.reject(new Error("Federation link unavailable"));
       this.count++;
       hooks?.onQueued?.();
-      const work = this.outgoing.then(async () => {
+      const written = this.outgoing.then(async () => {
         signal.throwIfAborted();
         const next = hooks?.beforeWrite ? hooks.beforeWrite(envelope) : envelope;
         if (!next) return;
@@ -85,10 +85,18 @@ export class EnvelopeLink {
         if (carriesThreadFiles(next) && !pwf3ThreadFiles.canSend()) {
           throw new ThreadFileGrantLost("Thread attachments require PWF3 THREADS_CORE v2 with blob write.");
         }
-        await this.transmit(next);
+        return { acknowledged: await this.transmit(next) };
+      });
+      // The next envelope waits only for this one to reach the carrier. Its
+      // acknowledgement takes a round trip, so waiting for that would limit
+      // the link to one envelope per round trip.
+      const work = written.then(async sent => {
+        if (!sent) return;
+        await sent.acknowledged();
         hooks?.onDispatched?.();
       }).finally(() => { this.count--; });
-      this.outgoing = work.catch((error) => {
+      this.outgoing = written.then(() => {}, () => {});
+      void work.catch((error) => {
         if (!(error instanceof ThreadFileGrantLost)) session.close();
       });
       return work;
@@ -127,6 +135,7 @@ export class EnvelopeLink {
       ? this.reads.get(envelope.requestId) : undefined;
     const route = envelope.hopCount || (envelope.targetInstanceId && envelope.targetInstanceId !== this.session.peer)
       ? "routed" : "direct";
+    const acknowledgements: Promise<void>[] = [];
     if (respond) await respond(bytes);
     else {
       const read = envelope.kind === "request" && envelope.method === "backend.readThread";
@@ -134,19 +143,30 @@ export class EnvelopeLink {
         const last = offset + chunk >= bytes.length;
         const id = this.session.allocateRpcId();
         const streaming = read && last;
+        let release!: () => void;
+        const written = new Promise<void>(resolve => { release = resolve; });
         const ack = new Promise<void>((resolve, reject) => {
           this.pending.set(id, { resolve, reject, result: streaming ? new Parts() : undefined });
           const method = streaming ? "backend.readThread" : "federation.envelope";
           selectPwf3Method(method, route, "pwf3_ws");
           this.session.request(id, method, 60000,
-            tuple(offset / chunk, bytes.subarray(offset, offset + chunk), last), this.session.signal);
+            tuple(offset / chunk, bytes.subarray(offset, offset + chunk), last), this.session.signal,
+            undefined, release);
         });
         // A read may itself issue requests in the opposite direction.
         if (streaming) void ack.catch(() => this.session.close());
-        else await ack;
+        else acknowledgements.push(ack);
+        void ack.catch(() => {});
+        // Push the next frame after this one leaves the mux. Two queued frames
+        // could swap if only the smaller one fits the remaining credit. A
+        // refused or expired request settles its ACK without ever being sent.
+        await Promise.race([written, ack]);
       }
     }
-    this.sent(envelope, bytes.length);
+    return async () => {
+      await Promise.all(acknowledgements);
+      this.sent(envelope, bytes.length);
+    };
   }
 
   sent(envelope: Envelope, size: number) {

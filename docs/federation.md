@@ -15,6 +15,9 @@ the phone and approve the device on the computer for reading or reading and
 sending. Only local threads are available. This PWF3-only route leaves ad hoc
 Federation, desktop invites and the peer roster unchanged.
 
+To try the newer wire protocol on a few machines, or to go back, see
+[Federation Protocol v3 Rollout](federation-v3-rollout.md).
+
 ## Security Boundaries
 
 Federation uses two independent admission layers:

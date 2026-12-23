@@ -267,7 +267,7 @@ it.each(["unset", "legacy", "force_legacy", "auto", "experimental_v3", "unencryp
 );
 
 const upgradeCases = ["enroll once", "restart during enroll", "restart during migration", "restart after close",
-  "gateway first", "client first", "changed signing identity", "gateway key changed after override", "SSH fallback", "Cloudflare fallback", "OAuth", "mTLS",
+  "gateway first", "client first", "changed signing identity", "migration timeout", "migration refused", "gateway key changed after override", "SSH fallback", "Cloudflare fallback", "OAuth", "mTLS",
   "secure invite", "missing primary", "unreachable primary", "certificate has expired", "bad certificate",
   "new shell permission", "disconnect during a read", "mixed routes", "missing route", "handshake closed"] as const;
 it.each(upgradeCases)("honors the authenticated migration decision with %s", async first => {
@@ -495,7 +495,37 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
     // The live legacy listener retains its original key. A different identity
     // signing the migration response must not be accepted on that channel.
     if (first === "changed signing identity") gatewayKeys = generateFederationIdentityKeyPair();
+    const outage = first === "migration timeout" ? new Error("Federation request timed out.")
+      : first === "migration refused" ? new Error("Migration peer unavailable") : undefined;
+    let refusals = 0;
+    if (outage) {
+      vi.mocked(dial).mockClear();
+      const rpcFor = client.rpcFor.bind(client);
+      vi.spyOn(client, "rpcFor").mockImplementation(target => {
+        const rpc = rpcFor(target);
+        return new Proxy(rpc, { get(endpoint, key) {
+          if (key !== "request") return Reflect.get(endpoint, key);
+          return (input: { method: string }) => input.method === migrationMethod && !refusals++
+            ? Promise.reject(outage) : endpoint.request(input);
+        } });
+      });
+    }
     await client.startAfterLeaseAcquired("client", configure(false, "auto", [endpoint()], edge));
+    if (outage) {
+      // The pinned gateway is still authenticated on this link. Failing to
+      // prepare a migration is no evidence against its identity.
+      expect(refusals).toBe(1);
+      expect(client.migrationFailed).toBe(false);
+      expect(client.client, client.lastConnectionError).toBeDefined();
+      expect(client.gatewayProtocol()).toEqual({ state: "legacy_allowed", negotiated: "legacy" });
+      expect(dial).not.toHaveBeenCalled();
+      expect(viewer.getMeta("federation_gateway_pwf3_migration")).toBeFalsy();
+      // The next ordinary reconnect offers it again and completes.
+      client.client.close();
+      await vi.waitFor(() => expect(client.pwf3Session?.peer, client.lastConnectionError).toBe("gateway_one"), { timeout: 8000 });
+      expect(viewer.getMeta("federation_gateway_pwf3_migration")).toBeTruthy();
+      return;
+    }
     if (first === "changed signing identity") {
       expect(client.migrationFailed).toBe(true);
       await vi.waitFor(() => expect(client.client).toBeUndefined());
