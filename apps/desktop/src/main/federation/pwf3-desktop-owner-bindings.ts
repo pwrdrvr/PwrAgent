@@ -1,3 +1,5 @@
+import { validateFactoryPeerStatusRequest, validateFactoryPeerDispatchRequest,
+  validateFactoryPeerConfigureRequest } from "../factory/factory-federation-peer";
 import { bindCheckoutAuthority } from "./pwf3-checkout-operations";
 import { readSettleDirectoryUnpinnedRequest, readUndoThreadPlacementTokens } from "@pwragent/shared/contracts/thread-settle";
 import type { AsyncLocalStorage } from "node:async_hooks";
@@ -911,6 +913,18 @@ function bindFactoryPorts(
     return match.repositoryKey;
   }
   return {
+    status(request, caller) {
+      return requireFn(desktop.backend.readFactoryPeerStatus)(validateFactoryPeerStatusRequest(request),
+        { signal: caller.signal, deadlineAt: caller.deadlineAt }, caller.authenticatedOrigin);
+    },
+    dispatch(request, caller) {
+      return requireFn(desktop.backend.dispatchFactoryPeerThread)(validateFactoryPeerDispatchRequest(request),
+        { signal: caller.signal, deadlineAt: caller.deadlineAt }, caller.authenticatedOrigin);
+    },
+    configure(request, caller) {
+      return requireFn(desktop.backend.configureFactoryPeer)(validateFactoryPeerConfigureRequest(request),
+        { signal: caller.signal, deadlineAt: caller.deadlineAt }, caller.authenticatedOrigin);
+    },
     async items(projectKey, { authenticatedOrigin }) {
       const repository = await project(projectKey, authenticatedOrigin);
       const result = await desktop.backend.readFactoryPeerLocalItems?.({ repositoryKeys: [repository] });

@@ -1,3 +1,4 @@
+import { fleetConfiguration, fleetConfigured, fleetDispatch, fleetDispatched, fleetRequest, fleetStatus } from "./pwf3-factory-fleet";
 import {
   Pwf3CollectionId as Id, Pwf3CoreFeature as Feature, Pwf3GrantScope, PWF3_CORE_FEATURE_MASK,
   WireErrorCode as E, wireRetryable,
@@ -817,7 +818,8 @@ function buildQueries() {
     "factory.items": production(projectPage, list(factory)),
     "factory.prStates": production(projectPage, list(pr)),
     "factory.projects": production(listing, list(named)),
-    "factory.policies": production(projectPage, list(policy)),
+    "factory.policies": production(row({ projectKey: id, ...page, fleet: opt(fleetRequest) }),
+      row({ items: array(policy, 200), nextCursor: opt(cursor), fleetStatus: opt(fleetStatus) })),
     "todo.review": query(3, 1n)(workScope, list(review)),
     "todo.environment": query(3, 1n)(threadKey, state),
     "todo.autoFix": query(3, 1n)(threadKey, policy),
@@ -1253,10 +1255,12 @@ function buildCommands() {
     "messaging.exportOriginal": deliver(originalContext, row({ attachmentId: id, receiptId: id }), original),
     "pty.rename": shell(terminal, row({ lease: id, name: label })),
     "messaging.upload": deliver(destination, ref),
-    "factory.step": build(project, factory),
+    "factory.step": build(project, row({ projectKey: id, runId: id, step: id, generation: u64, dispatch: opt(fleetDispatch) }),
+      row({ revision, dispatched: opt(fleetDispatched) })),
     "factory.pr": command(8, 1056n)(project, row({ factory, branch: id, base: id, title: label })),
     "factory.continuation": build(threadKey, row({ factory, enabled: bool })),
-    "factory.autopilot": build(project, policy),
+    "factory.autopilot": build(project, row({ enabled: bool, revision, configure: opt(fleetConfiguration) }),
+      row({ revision, configured: opt(fleetConfigured) })),
     "factory.refinery": build(project, row({ factory, assignee: peer })),
     "research.work": investigate(run, work),
     "research.prepare": investigate(run, row({ instructions: body })),
@@ -1575,6 +1579,11 @@ function buildRegistry() {
     });
   for (const tag of Object.keys(queries) as QueryTag[]) {
     const q = queries[tag];
+    if (tag === "factory.policies") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        selector.fleet ? { additionalProfiles: [[2, 5]], requiredGrantScopes: q.mask | 1n } : {});
+      continue;
+    }
     if (tag === "queue.lookup") {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag, profileVersion: 5 });
       continue;
@@ -1648,6 +1657,10 @@ function buildRegistry() {
       }
       if ((tag === "outpost.modelSync" && "providers" in v.typedInput)
         || (tag === "outpost.update" && "details" in v.typedInput)) return { additionalProfiles: [[2, 5]] as const };
+      if ((tag === "factory.step" && "dispatch" in v.typedInput)
+        || (tag === "factory.autopilot" && "configure" in v.typedInput)) {
+        return { additionalProfiles: [[2, 5]] as const, requiredGrantScopes: mask | 4n };
+      }
       if ("authorityAction" in v.typedInput || "placementInput" in v.typedInput) return { additionalProfiles: [[2, 5]] as const };
       if ("queueOptions" in v.typedInput || "reviewOptions" in v.typedInput || "reviewSource" in v.typedInput || "recoveryAction" in v.typedInput
         || "recoverNow" in v.typedInput || "compactDetails" in v.typedInput) return { profileVersion: 5 };

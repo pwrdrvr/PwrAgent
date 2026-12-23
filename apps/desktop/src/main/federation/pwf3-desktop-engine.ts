@@ -466,6 +466,13 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           }
         }
         if ((request.tag === "thread.skills" || request.tag.startsWith("files.")) && !host.permissions().filePull) return false;
+        if (request.tag === "factory.policies" && request.selector.fleet) {
+          if (context.callerNamespace || !caps.includes("factory_federation_v3") || !caps.includes("thread_navigation")) return false;
+        }
+        if ("typedInput" in request && ((request.tag === "factory.step" && request.typedInput.dispatch)
+          || (request.tag === "factory.autopilot" && request.typedInput.configure))) {
+          if (context.callerNamespace || !caps.includes("factory_federation_v3") || !caps.includes("turn_control")) return false;
+        }
         if (request.tag.startsWith("checkout.")) {
           if (context.callerNamespace) return false;
           if ("target" in request && "authority" in request.target && request.target.authority !== owner) return false;
@@ -1204,7 +1211,7 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
       const long = ["handoff.import", "handoff.send", "thread.create", "thread.fork", "thread.hibernate",
         "launchpad.materialize"].includes(input.tag);
       const budget = long ? 600000 : input.tag === "git.clone" ? 300000 : input.tag === "outpost.update" ? 130000
-        : input.tag === "thread.archive" ? 120000 : input.tag === "turn.start" ? START_TURN_TIMEOUT_MS : 60000;
+        : input.tag === "thread.archive" || input.tag === "factory.step" ? 120000 : input.tag === "turn.start" ? START_TURN_TIMEOUT_MS : 60000;
       const started = performance.now();
       const deadline = AbortSignal.timeout(budget);
       const active = signal ? AbortSignal.any([signal, deadline]) : deadline;
@@ -1548,6 +1555,11 @@ function nativeDurable({ request }: Durable, steer: boolean) {
   const [item] = request.input;
   return steer === ("expectedTurnId" in request)
     && request.input.length === 1 && item?.type === "text" && Object.keys(item).every(key => key === "type" || key === "text");
+}
+
+function fleetSignal(options: Parameters<Backend["readFactoryPeerStatus"]>[1], budget: number) {
+  const deadline = AbortSignal.timeout(Math.max(0, Math.min(budget, (options?.deadlineAt ?? Infinity) - Date.now())));
+  return options?.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
 }
 
 function admission(client: { peer: string }, requestId: string = randomUUID()) {
@@ -3811,6 +3823,44 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     if (!client) return super.starMapIntake(request);
     await confirmed(client, { ...admission(client), tag: "admin.intake", target: { owner: client.peer }, typedInput: { peerId: client.peer } });
     return {} as Awaited<ReturnType<Backend["starMapIntake"]>>;
+  }
+
+  override async readFactoryPeerStatus(...args: Parameters<Backend["readFactoryPeerStatus"]>) {
+    const client = this.native();
+    if (!client) return super.readFactoryPeerStatus(...args);
+    const [request, options] = args;
+    const result = await client.read({ tag: "factory.policies", selector: {
+      projectKey: "fleet", fleet: omitUndefinedFields(request),
+    } }, fleetSignal(options, 15000));
+    if (!result.fleetStatus || result.fleetStatus.instanceId !== client.peer) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return result.fleetStatus;
+  }
+
+  override async dispatchFactoryPeerThread(...args: Parameters<Backend["dispatchFactoryPeerThread"]>) {
+    const client = this.native();
+    if (!client) return super.dispatchFactoryPeerThread(...args);
+    const [request, options] = args;
+    const start = request.operation === "start" ? request : undefined;
+    const projectKey = start?.repositoryKey ?? "fleet";
+    const receipt = await confirmed(client, {
+      ...admission(client), tag: "factory.step", target: { kind: "project", projectKey },
+      typedInput: { projectKey, runId: request.dispatchKey, step: start?.action ?? "settle",
+        generation: BigInt(start?.refineryEpoch ?? 0), dispatch: omitUndefinedFields(request) },
+    }, fleetSignal(options, 120000));
+    if (receipt.tag !== "factory.step" || !receipt.result?.dispatched) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return receipt.result.dispatched;
+  }
+
+  override async configureFactoryPeer(...args: Parameters<Backend["configureFactoryPeer"]>) {
+    const client = this.native();
+    if (!client) return super.configureFactoryPeer(...args);
+    const [request, options] = args;
+    const receipt = await confirmed(client, {
+      ...admission(client), tag: "factory.autopilot", target: { kind: "project", projectKey: "fleet" },
+      typedInput: { enabled: false, revision: emptyRev(), configure: omitUndefinedFields(request) },
+    }, fleetSignal(options, 30000));
+    if (receipt.tag !== "factory.autopilot" || !receipt.result?.configured) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return receipt.result.configured;
   }
 
   override async readFactoryPeerLocalItems(request: Input<"readFactoryPeerLocalItems">) {

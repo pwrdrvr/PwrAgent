@@ -255,6 +255,12 @@ export interface DesktopPlatformServices extends DesktopServices {
     upload: Change<Destination & Input<"messaging.upload">>;
   };
   factory: {
+    status(request: NonNullable<Selector<"factory.policies">["fleet"]>, caller: Read):
+      Promise<NonNullable<QueryResult<"factory.policies">["fleetStatus"]>>;
+    dispatch(request: NonNullable<Input<"factory.step">["dispatch"]>, caller: Write):
+      Promise<NonNullable<Result<"factory.step">["dispatched"]>>;
+    configure(request: NonNullable<Input<"factory.autopilot">["configure"]>, caller: Write):
+      Promise<NonNullable<Result<"factory.autopilot">["configured"]>>;
     items(projectKey: string, caller: Read): List<Input<"factory.step">>;
     pulls(projectKey: string, caller: Read): List<Pr>;
     policies(projectKey: string, caller: Read): List<Policy>;
@@ -669,7 +675,11 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
     adminProbe: (_, c) => host.probe(c),
     factoryItems: async (s, c) => page((await factory.items(s.projectKey, c)).filter(i => i.projectKey === s.projectKey), s),
     factoryPrStates: async (s, c) => page([...await factory.pulls(s.projectKey, c)], s),
-    factoryPolicies: async (s, c) => page((await factory.policies(s.projectKey, c)).map(policy), s),
+    async factoryPolicies(s, c) {
+      if (!s.fleet) return page((await factory.policies(s.projectKey, c)).map(policy), s);
+      if (s.cursor || s.limit || s.projectKey !== "fleet") reject(E.ERR_INVALID_REQUEST);
+      return { items: [], fleetStatus: omitUndefinedFields(await factory.status(s.fleet, c)) };
+    },
     async todoReview(scope, c) {
       const items = (await todos.reviews(scope, c)).filter(r => !r.federationTarget
         && (scope.kind !== "thread" || same(scope.thread, r))).map(r => ({
@@ -1110,6 +1120,13 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     messagingUpload: (t, i, c, w) => confirm(d.messaging.upload({ ...t, ...i }, { ...c, ...w })),
     async factoryStep(t, i, c, w) {
       if (i.projectKey !== t.projectKey) return failed;
+      if (i.dispatch) {
+        const start = i.dispatch.operation === "start" ? i.dispatch : undefined;
+        if (i.projectKey !== (start?.repositoryKey ?? "fleet") || i.runId !== i.dispatch.dispatchKey
+          || i.step !== (start?.action ?? "settle") || i.generation !== BigInt(start?.refineryEpoch ?? 0)) return failed;
+        const dispatched = omitUndefinedFields(await factory.dispatch(i.dispatch, { ...c, ...w }));
+        return { ...completed, result: { revision: revision(dispatched), dispatched } };
+      }
       return confirm(factory.step(i, { ...c, ...w }));
     },
     async factoryPr(t, i, c, w) {
@@ -1117,7 +1134,12 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       return confirm(factory.openPr({ projectKey: t.projectKey, ...i }, { ...c, ...w }));
     },
     factoryContinuation: (t, i, c, w) => confirm(factory.continuation({ ...local(t), ...i }, { ...c, ...w })),
-    factoryAutopilot: (t, i, c, w) => confirm(factory.autopilot({ projectKey: t.projectKey, ...i }, { ...c, ...w })),
+    async factoryAutopilot(t, i, c, w) {
+      if (!i.configure) return confirm(factory.autopilot({ projectKey: t.projectKey, ...i }, { ...c, ...w }));
+      if (t.projectKey !== "fleet" || i.enabled || i.revision.some(byte => byte !== 0)) return failed;
+      const configured = omitUndefinedFields(await factory.configure(i.configure, { ...c, ...w }));
+      return { ...completed, result: { revision: revision(configured), configured } };
+    },
     async factoryRefinery(t, i, c, w) {
       if (i.factory.projectKey !== t.projectKey) return failed;
       return confirm(factory.refinery({ projectKey: t.projectKey, ...i }, { ...c, ...w }));

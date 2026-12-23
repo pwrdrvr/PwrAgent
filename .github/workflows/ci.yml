@@ -594,7 +594,7 @@ jobs:
       - name: Enforce native PWF3 cutover and wire compatibility
         run: >-
           pnpm exec vitest run --config vitest.workspace.mts
-          pwf3-tier2-no-legacy-gate pwf3-tier2-complete-cutover pwf3-tier2-dispatch pwf3-tier2-checkouts pwf3-tier2-queue
+          pwf3-tier2-no-legacy-gate pwf3-tier2-complete-cutover pwf3-tier2-dispatch pwf3-tier2-checkouts pwf3-tier2-queue pwf3-tier2-factory
           pwf3-desktop-event-publisher.test.ts pwf3-compatibility pwf3-registry.test.ts
 
       - name: Run lint, bytecode, boundary, typecheck, and model request budgets in parallel
