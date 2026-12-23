@@ -63,11 +63,18 @@ export function buildAllMachinesPresentationOrder(params: {
     };
     const settled = (key: string) => isSettledThread(rowsByKey.get(key)!);
     // Snooze covers a thread's tray; settling is each thread's own.
+    const snoozedByKey = new Map<string, boolean>();
     const inSnoozed = (key: string): boolean => {
+      const walked: string[] = [];
+      let snoozed = false;
       for (let cursor: string | undefined = key; cursor !== undefined && !settled(cursor); cursor = parentOf(cursor)) {
-        if (isThreadSnoozed(rowsByKey.get(cursor)!, now)) return true;
+        const known = snoozedByKey.get(cursor);
+        walked.push(cursor);
+        snoozed = known ?? isThreadSnoozed(rowsByKey.get(cursor)!, now);
+        if (snoozed || known !== undefined) break;
       }
-      return false;
+      for (const walkedKey of walked) snoozedByKey.set(walkedKey, snoozed);
+      return snoozed;
     };
     const push = (section: string, entry: NavigationPresentationEntry) => {
       const id = `${section}:${directory.key}`;

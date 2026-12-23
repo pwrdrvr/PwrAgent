@@ -72,7 +72,9 @@ Read this before changing thread lenses, Attention membership/order, unread stat
 - Sub-threads nest under their parent whichever machine owns each, in every lens (`all-machines-thread-parents.ts`). A thread whose parent is not in the same list is its own row; it is never left out. A filtered Directories stays flat.
   - A chevron counts only the sub-threads the list draws. An owner's `ordinaryChildCount` also covers settled, other-project, and unloaded children, so it never draws a chevron here.
   - Links that cross machines can form a loop no owner can see. The loop's oldest thread becomes its root, so every member still shows. Owners' stored links are not changed.
-  - A project's page discloses every parent, folded ones included, so folding only hides rows. A sub-thread's saved order is its owner's; a merged tray sorts newest first and does not reorder.
+  - A project's page discloses up to 100 parents, folded ones included, so folding only hides rows. A sub-thread's saved order is its owner's; a merged tray sorts newest first and does not reorder.
+
+- An owner's events refresh only that owner, and only when `navigationQueryEventRequiresRefresh` says a row can change. An event that arrives during a read refreshes after it; replacing the read would leave a slow, busy peer's rows frozen. A refresh keeps the row objects it did not change.
 
 ### Attention order
 

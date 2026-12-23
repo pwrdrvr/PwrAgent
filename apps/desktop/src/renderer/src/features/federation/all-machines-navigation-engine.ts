@@ -1,4 +1,5 @@
 import type { CelestialIconId } from "@pwragent/shared/contracts/celestial";
+import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import {
   buildFederatedThreadRef,
   type FederationPeerSummary,
@@ -26,6 +27,7 @@ import {
   type ConsolidatedProjectGroup,
   type ConsolidatedProjectOwnerInput,
 } from "@pwragent/shared/federation-project-consolidation";
+import { navigationQueryEventRequiresRefresh } from "@pwragent/shared/navigation-query-events";
 import {
   mergeNavigationReactionFacets,
   normalizeNavigationReactionFilter,
@@ -133,6 +135,14 @@ type OwnerNavigationState = {
   lastKnownTotal?: number;
   /** True once at least one directory-index response has succeeded. */
   hydrated: boolean;
+};
+
+/** One read of an owner. A newer read of the same owner replaces it. */
+type OwnerLoad = {
+  epoch: number;
+  gen: number;
+  /** Projects opened, and read on their own, while this load was reading. */
+  openedRows: Map<string, NavigationThreadSummary[]>;
 };
 
 export type AllMachinesEngineSnapshot = {
@@ -269,6 +279,25 @@ function stampThreadForAllMachines(
       ...(owner.capabilities ? { capabilities: owner.capabilities } : {}),
     },
   };
+}
+
+/**
+ * Stamp a page's rows, keeping each earlier row object whose content did not
+ * change. A refresh rereads whole pages, and every new object is a sidebar row
+ * drawn again.
+ */
+function stampRowsForAllMachines(
+  entries: NavigationQueryPage["entries"],
+  owner: QueriedOwnerDescriptor,
+  previous: readonly NavigationThreadSummary[] | undefined,
+): NavigationThreadSummary[] {
+  const known = new Map((previous ?? []).map((row) => [buildThreadIdentityKey(row.source, row.id), row]));
+  return entries.map(({ row }) => {
+    const stamped = stampThreadForAllMachines(row, owner);
+    const kept = known.get(buildThreadIdentityKey(row.source, row.id));
+    // Not `rowRevision`: an owner attaches pull requests after hashing the row.
+    return kept && JSON.stringify(kept) === JSON.stringify(stamped) ? kept : stamped;
+  });
 }
 
 function peerTopologyKey(peer: FederationPeerSummary): string {
@@ -440,6 +469,11 @@ export class AllMachinesNavigationEngine {
   private readonly lastSeenAtById = new Map<string, number>();
   /** Parents whose sub-threads each owner's project page lists, so a refresh needs one read. */
   private readonly disclosedParents = new Map<string, readonly string[]>();
+  private readonly ownerLoads = new Map<string, OwnerLoad>();
+  /** Owners whose events arrived while a load was reading; they refresh once it ends. */
+  private readonly refreshAfterLoad = new Set<string>();
+  /** Opened projects being read on their own, by the owner generation reading them. */
+  private readonly openingDirectories = new Map<string, number>();
 
   private cachedSnapshot: AllMachinesEngineSnapshot | undefined;
 
@@ -653,6 +687,10 @@ export class AllMachinesNavigationEngine {
       for (const ownerId of this.ownerTimers.keys()) {
         this.cancelOwnerTimer(ownerId);
       }
+      // A full list has no room for new parents and may hold archived ones.
+      for (const [key, parents] of this.disclosedParents) {
+        if (parents.length >= ALL_MACHINES_MAX_DISCLOSED_PARENTS) this.disclosedParents.delete(key);
+      }
     }
 
     const nextQueried = this.buildQueriedOwners();
@@ -662,23 +700,24 @@ export class AllMachinesNavigationEngine {
       const existing = this.ownersById.get(owner.instanceId);
       if (coreChanged || !existing || existing.queryEpoch !== this.queryEpoch) {
         void this.loadOwner(owner);
-      } else if (
-        expandedChanged
-        && this.browseMode === "directories"
-        && !this.normalizedFilter
-        && existing.hydrated
-      ) {
-        void this.loadMissingExpandedDirectories(owner, existing);
       }
+    }
+    if (expandedChanged && !coreChanged && this.browseMode === "directories" && !this.normalizedFilter) {
+      this.loadAllMissingExpandedDirectories();
     }
   }
 
   /**
    * Scope an incoming agent event strictly to its owning instance so a noisy
-   * owner never triggers a global fan-out or starves slow peers.
+   * owner never triggers a global fan-out or starves slow peers. Streamed text
+   * and tool output change no row, so they read nothing.
    */
-  onAgentEvent(event?: { federationTarget?: FederationTarget }): void {
+  onAgentEvent(event?: Partial<Pick<AgentEvent, "federationTarget"> & {
+    notification: { method: string; params?: unknown };
+  }>): void {
     if (this.disposed) return;
+    if (event?.notification
+      && !navigationQueryEventRequiresRefresh(event.notification.method, event.notification.params)) return;
     const targetOwnerId = event?.federationTarget?.scope === "remote"
       ? event.federationTarget.instanceId
       : this.localInfo?.instanceId;
@@ -694,6 +733,13 @@ export class AllMachinesNavigationEngine {
     const handle = this.clock.setTimeout(() => {
       this.ownerTimers.delete(ownerId);
       if (this.disposed) return;
+      // Replacing a load on every event would never let one finish while a
+      // peer's answers take longer than its events do.
+      const load = this.ownerLoads.get(ownerId);
+      if (load && this.isRunCurrent(ownerId, load.epoch, load.gen)) {
+        this.refreshAfterLoad.add(ownerId);
+        return;
+      }
       const owner = this.buildQueriedOwners().find((o) => o.instanceId === ownerId);
       if (owner) {
         void this.loadOwner(owner);
@@ -787,9 +833,25 @@ export class AllMachinesNavigationEngine {
     });
   }
 
-  private resolveExpandedDirectoriesForOwner(
-    owner: QueriedOwnerDescriptor,
+  /** The open projects' directory keys on each machine. */
+  private expandedDirectoryKeysByOwner(
+    groups: readonly ConsolidatedProjectGroup[],
+  ): ReadonlyMap<string, ReadonlySet<string>> {
+    const keysByOwner = new Map<string, Set<string>>();
+    for (const group of groups) {
+      if (!this.expandedGroupKeys?.has(group.groupKey)) continue;
+      for (const member of group.members) {
+        const keys = keysByOwner.get(member.instanceId);
+        if (keys) keys.add(member.directoryKey);
+        else keysByOwner.set(member.instanceId, new Set([member.directoryKey]));
+      }
+    }
+    return keysByOwner;
+  }
+
+  private selectExpandedDirectories(
     ownerDirectories: readonly NavigationDirectoryRow[],
+    wantedKeys: ReadonlySet<string> | undefined,
   ): NavigationDirectoryRow[] {
     const expanded = this.expandedGroupKeys;
     if (!expanded) {
@@ -797,7 +859,16 @@ export class AllMachinesNavigationEngine {
         .filter((d) => d.counts.total > 0)
         .slice(0, ALL_MACHINES_UNFILTERED_DIR_CAP);
     }
-    if (expanded.size === 0) return [];
+    return ownerDirectories.filter(
+      (dir) => dir.counts.total > 0 && (wantedKeys?.has(dir.key) || expanded.has(dir.key)),
+    );
+  }
+
+  private resolveExpandedDirectoriesForOwner(
+    owner: QueriedOwnerDescriptor,
+    ownerDirectories: readonly NavigationDirectoryRow[],
+  ): NavigationDirectoryRow[] {
+    if (!this.expandedGroupKeys?.size) return this.selectExpandedDirectories(ownerDirectories, undefined);
 
     // Consolidate with this owner's fresh directory list alongside other known
     // owners so consolidated group keys map cleanly to this owner's raw keys.
@@ -813,18 +884,9 @@ export class AllMachinesNavigationEngine {
         directories: dirs,
       });
     }
-    const groups = consolidateFederationProjects(inputs);
-    const wantedKeys = new Set<string>();
-    for (const group of groups) {
-      if (!expanded.has(group.groupKey)) continue;
-      for (const member of group.members) {
-        if (member.instanceId === owner.instanceId) {
-          wantedKeys.add(member.directoryKey);
-        }
-      }
-    }
-    return ownerDirectories.filter(
-      (dir) => dir.counts.total > 0 && (wantedKeys.has(dir.key) || expanded.has(dir.key)),
+    return this.selectExpandedDirectories(
+      ownerDirectories,
+      this.expandedDirectoryKeysByOwner(consolidateFederationProjects(inputs)).get(owner.instanceId),
     );
   }
 
@@ -857,39 +919,56 @@ export class AllMachinesNavigationEngine {
         },
         disclosed.length > 0 ? ALL_MACHINES_TRAY_PAGE_SIZE : ALL_MACHINES_DIRECTORY_PAGE_SIZE,
       );
-      const entries: NavigationQueryPage["entries"] = [];
-      let cursor: string | undefined;
-      for (let pageCount = 1; ; pageCount += 1) {
-        const page = await this.runQueryWithTimeout(cursor ? { ...request, cursor } : request);
+      const known = new Set(disclosed);
+      const page = await this.runQueryWithTimeout(request);
+      if (!isCurrent()) return undefined;
+      const entries = [...page.entries];
+      let cursor = page.nextCursor;
+      // Sub-threads share the page with roots, so an older one can fall past
+      // its end. Without disclosures one page is all this window lists.
+      for (let pageCount = 1; cursor && known.size > 0 && pageCount < ALL_MACHINES_MAX_TRAY_PAGES
+        && directoryPageIsShort(entries, known); pageCount += 1) {
+        // Owners drop cursors under load. The machine answered, so keep what
+        // it sent rather than mark it stale.
+        const next: NavigationQueryPage | undefined = await this.runQueryWithTimeout({ ...request, cursor })
+          .catch(() => undefined);
         if (!isCurrent()) return undefined;
-        entries.push(...page.entries);
-        cursor = page.nextCursor;
-        // Sub-threads share the page with roots, so an older one can fall past
-        // its end. Without disclosures one page is all this window lists.
-        if (!cursor || disclosed.length === 0 || pageCount >= ALL_MACHINES_MAX_TRAY_PAGES
-          || !directoryPageIsShort(entries, new Set(disclosed))) break;
+        if (!next) break;
+        entries.push(...next.entries);
+        cursor = next.nextCursor;
       }
       const parents = entries.filter(({ row }) => trayChildCount(row) > 0)
-        .map(({ row }) => buildThreadIdentityKey(row.source, row.id))
-        .slice(0, ALL_MACHINES_MAX_DISCLOSED_PARENTS);
-      this.disclosedParents.set(memoryKey, parents);
-      const known = new Set(disclosed);
-      if (round >= ALL_MACHINES_MAX_TRAY_ROUNDS || parents.every((key) => known.has(key))) {
-        return entries.map((entry) => stampThreadForAllMachines(entry.row, owner));
+        .map(({ row }) => buildThreadIdentityKey(row.source, row.id));
+      const found = [...new Set(parents)].filter((key) => !known.has(key))
+        .slice(0, ALL_MACHINES_MAX_DISCLOSED_PARENTS - disclosed.length);
+      if (found.length > 0 && round < ALL_MACHINES_MAX_TRAY_ROUNDS) {
+        disclosed = [...disclosed, ...found];
+        continue;
       }
-      disclosed = parents;
+      // Listing sub-threads can push a parent past the last page read. Forget a
+      // parent only when the whole project was read; otherwise the next load
+      // would find it again, push it out again, and never settle to one read.
+      const present = new Set(parents);
+      this.disclosedParents.set(memoryKey, cursor ? [...disclosed, ...found]
+        : [...disclosed.filter((key) => present.has(key)), ...found]);
+      return stampRowsForAllMachines(entries, owner,
+        this.ownersById.get(owner.instanceId)?.threadsByDirectoryKey.get(directoryKey));
     }
   }
 
+  /** Read open projects this owner's rows lack. Each is read once however often this is asked. */
   private async loadMissingExpandedDirectories(
     owner: QueriedOwnerDescriptor,
     existing: OwnerNavigationState,
+    wantedKeys: ReadonlySet<string> | undefined,
   ): Promise<void> {
     const qEpoch = this.queryEpoch;
     const oGen = this.ownerGen.get(owner.instanceId) ?? 0;
-    const expandedDirs = this.resolveExpandedDirectoriesForOwner(owner, existing.directories);
-    const missingDirs = expandedDirs.filter((dir) => !existing.threadsByDirectoryKey.has(dir.key));
+    const openingKey = (dir: NavigationDirectoryRow) => JSON.stringify([owner.instanceId, dir.key]);
+    const missingDirs = this.selectExpandedDirectories(existing.directories, wantedKeys).filter((dir) =>
+      !existing.threadsByDirectoryKey.has(dir.key) && this.openingDirectories.get(openingKey(dir)) !== oGen);
     if (missingDirs.length === 0) return;
+    for (const dir of missingDirs) this.openingDirectories.set(openingKey(dir), oGen);
 
     const promoteOnTurnEnd = this.attentionPromoteOnTurnEnd;
     let updated = false;
@@ -909,10 +988,13 @@ export class AllMachinesNavigationEngine {
         const currentState = this.ownersById.get(owner.instanceId);
         if (!currentState || currentState.queryEpoch !== qEpoch) return;
         currentState.threadsByDirectoryKey.set(dir.key, rows);
+        this.ownerLoads.get(owner.instanceId)?.openedRows.set(dir.key, rows);
         updated = true;
       } catch {
         // Ignore individual expanded-directory fetch failures; stale state is
         // tracked on full owner loads.
+      } finally {
+        if (this.openingDirectories.get(openingKey(dir)) === oGen) this.openingDirectories.delete(openingKey(dir));
       }
     });
 
@@ -921,9 +1003,30 @@ export class AllMachinesNavigationEngine {
     }
   }
 
+  /** One consolidation for every machine; the snapshot has already made it. */
+  private loadAllMissingExpandedDirectories(): void {
+    const wantedByOwner = this.expandedDirectoryKeysByOwner(this.getSnapshot().consolidatedGroups);
+    for (const owner of this.buildQueriedOwners()) {
+      const state = this.ownersById.get(owner.instanceId);
+      if (state?.hydrated && state.queryEpoch === this.queryEpoch) {
+        void this.loadMissingExpandedDirectories(owner, state, wantedByOwner.get(owner.instanceId));
+      }
+    }
+  }
+
   private async loadOwner(owner: QueriedOwnerDescriptor): Promise<void> {
-    const qEpoch = this.queryEpoch;
-    const oGen = this.bumpOwnerGen(owner.instanceId);
+    const ownerId = owner.instanceId;
+    const load: OwnerLoad = { epoch: this.queryEpoch, gen: this.bumpOwnerGen(ownerId), openedRows: new Map() };
+    this.ownerLoads.set(ownerId, load);
+    this.refreshAfterLoad.delete(ownerId);
+    await this.readOwner(owner, load);
+    if (this.ownerLoads.get(ownerId) !== load) return;
+    this.ownerLoads.delete(ownerId);
+    if (this.refreshAfterLoad.delete(ownerId)) this.scheduleOwnerRefresh(ownerId);
+  }
+
+  private async readOwner(owner: QueriedOwnerDescriptor, load: OwnerLoad): Promise<void> {
+    const { epoch: qEpoch, gen: oGen } = load;
     const browseMode = this.browseMode;
     const normalizedFilter = this.normalizedFilter;
     const attentionScope = this.attentionScope;
@@ -1026,7 +1129,7 @@ export class AllMachinesNavigationEngine {
           ),
         );
         if (!this.isRunCurrent(owner.instanceId, qEpoch, oGen)) return;
-        lensThreads = lensPage.entries.map((entry) => stampThreadForAllMachines(entry.row, owner));
+        lensThreads = stampRowsForAllMachines(lensPage.entries, owner, this.ownersById.get(owner.instanceId)?.lensThreads);
       } else if (browseMode === "drafts") {
         // Drafts are window-local: resolve exact identities owned by this instance.
         const ownerDraftIdentities = draftIdentities
@@ -1065,6 +1168,10 @@ export class AllMachinesNavigationEngine {
       }
 
       if (!this.isRunCurrent(owner.instanceId, qEpoch, oGen)) return;
+      // A project opened after this load chose what to read is not in its rows.
+      for (const [directoryKey, rows] of load.openedRows) {
+        if (!threadsByDirectoryKey.has(directoryKey)) threadsByDirectoryKey.set(directoryKey, rows);
+      }
       this.ownersById.set(owner.instanceId, {
         instanceId: owner.instanceId,
         isLocal: owner.isLocal,
@@ -1088,15 +1195,10 @@ export class AllMachinesNavigationEngine {
 
       // If this owner's arrival merged a name-only or fork peer directory into
       // an already-expanded consolidated group, hydrate those newly matched
-      // peer directories on demand.
+      // peer directories on demand. This owner is asked too: a project can
+      // open before its first rows exist to be read into.
       if (browseMode === "directories" && !normalizedFilter && this.expandedGroupKeys?.size) {
-        for (const peerOwner of this.buildQueriedOwners()) {
-          if (peerOwner.instanceId === owner.instanceId) continue;
-          const peerState = this.ownersById.get(peerOwner.instanceId);
-          if (peerState?.hydrated && peerState.queryEpoch === this.queryEpoch) {
-            void this.loadMissingExpandedDirectories(peerOwner, peerState);
-          }
-        }
+        this.loadAllMissingExpandedDirectories();
       }
     } catch {
       if (!this.isRunCurrent(owner.instanceId, qEpoch, oGen)) return;
