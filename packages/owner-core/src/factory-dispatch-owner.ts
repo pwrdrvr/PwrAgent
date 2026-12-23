@@ -26,6 +26,15 @@ export interface FactoryDispatchIntentStore {
   clear(projectKey: string, issueId: string, dispatchKey: string): void;
 }
 
+/** A thread that already has one item's checkout. */
+export interface FactoryHeldThread {
+  backend: AppServerBackendKind;
+  threadId: string;
+  worktreePath?: string;
+  /** The step it last ran, when known. */
+  action?: string;
+}
+
 export interface FactoryDispatchOwnerPorts {
   store: FactoryDispatchReceiptStore;
   /** Applies this owner's own rules. Undefined means the work may start. */
@@ -44,6 +53,8 @@ export interface FactoryDispatchOwnerPorts {
   }): Promise<void>;
   /** False when the thread is archived or missing, so it no longer holds its item. */
   threadIsLive(thread: { backend: AppServerBackendKind; threadId: string }): Promise<boolean>;
+  /** The thread this instance's own Factory started here for the item. It has no receipt. */
+  ownThread?(repositoryKey: string, workItemKey: string): Promise<FactoryHeldThread | undefined>;
   now(): number;
 }
 
@@ -102,6 +113,25 @@ export function createFactoryDispatchOwner(ports: FactoryDispatchOwnerPorts) {
     return raced ? answer(raced) : { status: "not_started" };
   }
 
+  /** The live thread that has the item on this machine, whichever coordinator placed it. */
+  async function heldThread(
+    repositoryKey: string, workItemKey: string,
+  ): Promise<(FactoryHeldThread & { coordinatorId?: string }) | undefined> {
+    const receipt = ports.store.findWorkItem(repositoryKey, workItemKey);
+    if (receipt?.backend && receipt.threadId) {
+      const held = {
+        backend: receipt.backend,
+        threadId: receipt.threadId,
+        coordinatorId: receipt.coordinatorId,
+        ...(receipt.worktreePath ? { worktreePath: receipt.worktreePath } : {}),
+        ...(receipt.action ? { action: receipt.action } : {}),
+      };
+      if (await ports.threadIsLive(held)) return held;
+    }
+    const own = await ports.ownThread?.(repositoryKey, workItemKey);
+    return own && await ports.threadIsLive(own) ? own : undefined;
+  }
+
   async function begin(
     coordinatorId: string,
     request: FactoryPeerDispatchStartRequest,
@@ -118,14 +148,18 @@ export function createFactoryDispatchOwner(ports: FactoryDispatchOwnerPorts) {
       existingThread = undefined;
     }
     if (!existingThread && request.workMode === "worktree") {
-      const held = ports.store.findWorkItem(request.repositoryKey, request.workItemKey);
-      if (
-        held?.backend
-        && held.threadId
-        && await ports.threadIsLive({ backend: held.backend, threadId: held.threadId })
-      ) {
+      const held = await heldThread(request.repositoryKey, request.workItemKey);
+      if (held) {
         // A coordinator settles its own earlier keys first, so only another one can repeat a step unknowingly.
-        if (held.action === request.action && held.coordinatorId !== coordinatorId) return answer(held);
+        if (held.action === request.action && held.coordinatorId !== coordinatorId) {
+          return {
+            status: "started",
+            backend: held.backend,
+            threadId: held.threadId,
+            ...(held.worktreePath ? { worktreePath: held.worktreePath } : {}),
+            alreadyStarted: true,
+          };
+        }
         // The next step for the item belongs in the thread and checkout it already has.
         existingThread = { backend: held.backend, threadId: held.threadId };
       }
@@ -214,6 +248,7 @@ export function createFactoryDispatchOwner(ports: FactoryDispatchOwnerPorts) {
         ? await settle(coordinatorId, request.dispatchKey)
         : await start(coordinatorId, request);
     },
+    heldThread,
   };
 }
 

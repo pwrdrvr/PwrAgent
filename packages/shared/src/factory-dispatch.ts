@@ -102,3 +102,35 @@ export interface FactoryDispatchIntent {
   settleable: boolean;
   createdAt: number;
 }
+
+/** The same tracker item has this key on every coordinator. */
+export function factoryDispatchItemKey(issue: { id: string; source?: string }): string {
+  return `${issue.source ?? "linear"}:${issue.id}`;
+}
+
+/** Which machine holds one tracker item. Every machine of a shared project keeps a copy. */
+export interface FactoryWorkHolder {
+  repositoryKey: string;
+  workItemKey: string;
+  /** Absent once it is proven that the item never started there. */
+  holderInstanceId?: string;
+  holderLabel?: string;
+  /** The coordinator that placed the item. */
+  coordinatorId: string;
+  refineryEpoch: number;
+  updatedAt: number;
+}
+
+export const MAX_FACTORY_WORK_HOLDERS = 500;
+
+/** Positive when `left` replaces `right`. Total, so every machine keeps the same entry. */
+export function compareFactoryWorkHolders(left: FactoryWorkHolder, right: FactoryWorkHolder): number {
+  return left.refineryEpoch - right.refineryEpoch
+    || left.updatedAt - right.updatedAt
+    || compareText(left.coordinatorId, right.coordinatorId)
+    || compareText(left.holderInstanceId ?? "", right.holderInstanceId ?? "");
+}
+
+function compareText(left: string, right: string): number {
+  return left === right ? 0 : left < right ? -1 : 1;
+}

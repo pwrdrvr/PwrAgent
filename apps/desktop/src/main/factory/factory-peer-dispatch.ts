@@ -2,7 +2,7 @@ import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized
 import type { FactoryDispatchOwnerPorts } from "@pwragent/owner-core/factory-dispatch-owner";
 import type { FactoryAvailabilitySnapshot } from "@pwragent/shared/factory-availability";
 import { resolveFactoryAvailability } from "@pwragent/shared/factory-availability";
-import type { FactoryPeerDispatchStartRequest } from "@pwragent/shared/factory-dispatch";
+import { factoryDispatchItemKey, type FactoryPeerDispatchStartRequest } from "@pwragent/shared/factory-dispatch";
 import type { FactoryRefineryAssignment, FactoryRefineryAuthorityDecision } from "@pwragent/shared/factory-refinery";
 import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { hasFederationErrorCode } from "../federation/federation-rpc";
@@ -99,7 +99,7 @@ export function createFactoryRemoteDispatch(deps: FactoryRemoteDispatchDeps): Di
         operation: "start",
         dispatchKey: input.dispatchKey,
         repositoryKey,
-        workItemKey: factoryWorkItemKey(issue),
+        workItemKey: factoryDispatchItemKey(issue),
         action: input.action.action,
         refineryEpoch: input.refineryEpoch,
         backend,
@@ -163,11 +163,6 @@ export function createFactoryRemoteDispatch(deps: FactoryRemoteDispatchDeps): Di
     }
     return placed;
   };
-}
-
-/** The same tracker item has this key on every coordinator. */
-export function factoryWorkItemKey(issue: { id: string; source?: string }): string {
-  return `${issue.source ?? "linear"}:${issue.id}`;
 }
 
 export interface FactoryCoordinatorCheckDeps {

@@ -30,7 +30,9 @@ import {
 import { parseFactoryAvailabilityPlan, parseFactoryHostConditions } from "@pwragent/shared/factory-availability";
 import {
   MAX_FACTORY_DISPATCH_PROMPT_CHARS,
+  MAX_FACTORY_WORK_HOLDERS,
   type FactoryPeerDispatchRequest,
+  type FactoryWorkHolder,
 } from "@pwragent/shared/factory-dispatch";
 import {
   MAX_FACTORY_FLEET_BUDGET_USD,
@@ -920,6 +922,21 @@ export function validateFactoryBudgetShare(raw: unknown): FactoryBudgetShare {
   };
 }
 
+function validateFactoryWorkHolder(raw: unknown, repositoryKey: string): FactoryWorkHolder {
+  const record = assertRecord(raw, "Factory work holder");
+  const holderInstanceId = readBoundedString(record.holderInstanceId, "holderInstanceId", 200, false);
+  const holderLabel = readBoundedString(record.holderLabel, "holderLabel", 200, false);
+  return {
+    repositoryKey,
+    workItemKey: readBoundedString(record.workItemKey, "workItemKey", 300)!,
+    ...(holderInstanceId ? { holderInstanceId } : {}),
+    ...(holderLabel ? { holderLabel } : {}),
+    coordinatorId: readBoundedString(record.coordinatorId, "coordinatorId", 200)!,
+    refineryEpoch: readCount(record.refineryEpoch, "refineryEpoch"),
+    updatedAt: readCount(record.updatedAt, "updatedAt"),
+  };
+}
+
 export function validateFactoryPeerConfigureRequest(raw: unknown): FactoryPeerConfigureRequest {
   const record = assertRecord(raw, "Factory peer configure request");
   switch (record.operation) {
@@ -940,8 +957,19 @@ export function validateFactoryPeerConfigureRequest(raw: unknown): FactoryPeerCo
         replacesSequence: readCount(record.replacesSequence, "replacesSequence"),
         workflowKey: readBoundedString(record.workflowKey, "workflowKey", 300)!,
       };
+    case "holders": {
+      const repositoryKey = readRepositoryKey(record.repositoryKey);
+      if (!Array.isArray(record.holders) || record.holders.length > MAX_FACTORY_WORK_HOLDERS) {
+        throw new Error(`holders must list at most ${MAX_FACTORY_WORK_HOLDERS} items.`);
+      }
+      return {
+        operation: "holders",
+        repositoryKey,
+        holders: record.holders.map((entry) => validateFactoryWorkHolder(entry, repositoryKey)),
+      };
+    }
     default:
-      throw new Error("operation must be availability, workflow or share.");
+      throw new Error("operation must be availability, workflow, share or holders.");
   }
 }
 

@@ -1,6 +1,7 @@
 import type { FederationCapability } from "./contracts/federation";
 import type { FactoryAvailabilityPlan, FactoryAvailabilitySnapshot } from "./factory-availability";
 import type { FactoryPeerReachState } from "./factory-delivery-loop";
+import type { FactoryWorkHolder } from "./factory-dispatch";
 import type { FactoryProjectModelRole } from "./factory-workflow";
 import type { FactorySetupBlocker, FactorySetupGrant } from "./setup-proposal";
 
@@ -113,6 +114,8 @@ export type FactoryPeerConfigureRequest =
     plan: Omit<FactoryAvailabilityPlan, "revision" | "updatedAt">;
   }
   | { operation: "workflow"; workflow: FactoryFleetWorkflow }
+  /** Which machine holds each item, so a later coordinator does not start it again. */
+  | { operation: "holders"; repositoryKey: string; holders: FactoryWorkHolder[] }
   | {
     operation: "share";
     share: FactoryBudgetShare;

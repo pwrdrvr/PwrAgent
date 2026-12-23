@@ -5,6 +5,7 @@ import {
   type FactoryHostConditions,
 } from "@pwragent/shared/factory-availability";
 import type { FactoryPeerReachState } from "@pwragent/shared/factory-delivery-loop";
+import type { FactoryWorkHolder } from "@pwragent/shared/factory-dispatch";
 import {
   MAX_FACTORY_FLEET_REPOSITORIES,
   factoryFleetWorkflowKey,
@@ -35,6 +36,11 @@ import {
   newestFactoryFleetWorkflow,
   splitFactoryFleetGrants,
 } from "./factory-fleet";
+import {
+  createFactoryWorkHolders,
+  type FactoryPlacedWork,
+  type FactoryWorkHolderStore,
+} from "./factory-work-holders";
 
 /** Authorities that can be taken back without stopping work that is already running. */
 export const WITHDRAWABLE_FACTORY_GRANTS = [
@@ -93,6 +99,9 @@ export interface FactoryFleetOwnerPorts {
   repositoryHosts(repositoryKey: string): ReadonlyMap<string, "yes" | "no" | "unknown">;
   readPeer(instanceId: string, request: FactoryPeerStatusRequest): Promise<FactoryFleetPeerRead>;
   configurePeer(instanceId: string, request: FactoryPeerConfigureRequest): Promise<FactoryPeerConfigureResponse>;
+  workHolders: FactoryWorkHolderStore;
+  /** Items this instance's own Factory has already placed. */
+  placedWork(repositoryKey: string): Promise<FactoryPlacedWork[]>;
   now(): number;
   onError(message: string, error: unknown): void;
 }
@@ -344,6 +353,18 @@ export function createFactoryFleetOwner(ports: FactoryFleetOwnerPorts) {
     return { ok: true, ...(project ? { project } : {}) };
   }
 
+  function configureHolders(
+    repositoryKey: string, holders: readonly FactoryWorkHolder[], callerId: string,
+  ): FactoryPeerConfigureResponse {
+    const workflow = recordFor(repositoryKey)?.workflow;
+    if (!workflow) return refuse("stale", "This machine does not have the project's workflow yet.");
+    if (!workflow.members.includes(callerId) && !isManager(callerId)) {
+      return refuse("not_enrolled", "Only a machine of this project can say where its work runs.");
+    }
+    workHolders.receive(holders.filter((holder) => holder.repositoryKey === repositoryKey));
+    return { ok: true };
+  }
+
   async function configure(request: FactoryPeerConfigureRequest, callerId: string): Promise<FactoryPeerConfigureResponse> {
     const me = ports.local();
     if (!me) return refuse("stale", "This instance has no Federation identity yet.");
@@ -363,8 +384,13 @@ export function createFactoryFleetOwner(ports: FactoryFleetOwnerPorts) {
     }
     if (me.isContainedOutpost) return refuse("contained", "An isolated Outpost does not run Factory projects.");
     if (request.operation === "share") return await configureShare(request, callerId);
+    if (request.operation === "holders") return configureHolders(request.repositoryKey, request.holders, callerId);
+    const { repositoryKey } = request.workflow;
+    const before = recordFor(repositoryKey)?.workflow;
     const answer = await configureWorkflow(request.workflow, callerId);
-    if (answer.ok) runBudgets(request.workflow.repositoryKey);
+    if (answer.ok) runBudgets(repositoryKey);
+    const after = recordFor(repositoryKey)?.workflow;
+    if (after && (!before || factoryFleetWorkflowKey(before) !== factoryFleetWorkflowKey(after))) offerWork(repositoryKey);
     return answer;
   }
 
@@ -411,6 +437,26 @@ export function createFactoryFleetOwner(ports: FactoryFleetOwnerPorts) {
         || hosts.get(peer.instanceId) === "yes"
         || (hosts.get(peer.instanceId) !== "no" && !absent.has(`${peer.instanceId} ${repositoryKey}`))));
   }
+
+  const workHolders = createFactoryWorkHolders({
+    store: ports.workHolders,
+    localId,
+    isShared: (repositoryKey) => {
+      const members = recordFor(repositoryKey)?.workflow.members;
+      return !!members?.some((member) => member !== localId());
+    },
+    audience: (repositoryKey) => {
+      const members = recordFor(repositoryKey)?.workflow.members;
+      return members ? involvedPeers(repositoryKey, members).map((peer) => peer.instanceId) : [];
+    },
+    async send(instanceId, repositoryKey, holders) {
+      const answer = await ports.configurePeer(instanceId, { operation: "holders", repositoryKey, holders });
+      return answer.ok || answer.reason !== "stale";
+    },
+    placedWork: (repositoryKey) => ports.placedWork(repositoryKey),
+    now: () => ports.now(),
+    onError: (message, error) => ports.onError(message, error),
+  });
 
   function budgetReading(
     instanceId: string,
@@ -511,6 +557,15 @@ export function createFactoryFleetOwner(ports: FactoryFleetOwnerPorts) {
     void budgets.run(repositoryKey).catch((error: unknown) => ports.onError("Factory budget round failed", error));
   }
 
+  /** A changed workflow can bring in machines that have not heard which items are already placed. */
+  function offerWork(repositoryKey: string): void {
+    const members = recordFor(repositoryKey)?.workflow.members ?? [];
+    for (const { instanceId } of involvedPeers(repositoryKey, members)) {
+      void workHolders.offer(instanceId, repositoryKey)
+        .catch((error: unknown) => ports.onError("Factory work holders were not offered", error));
+    }
+  }
+
   /** The local operator's change. Machines that leave hear it first, because their share must come back. */
   async function setWorkflow(input: FactoryFleetWorkflowInput): Promise<FactoryFleetWorkflowResult> {
     const me = ports.local();
@@ -561,6 +616,7 @@ export function createFactoryFleetOwner(ports: FactoryFleetOwnerPorts) {
     if (!stored.ok) return { ok: false, detail: stored.detail, hosts: left };
     const hosts = await Promise.all(peers.map((peer) => peer.instanceId).filter((id) => !leaving.includes(id)).map(tell));
     runBudgets(repositoryKey);
+    offerWork(repositoryKey);
     return {
       ok: true, workflow,
       // The others only keep a copy, so their refusal is not the operator's problem.
@@ -614,6 +670,7 @@ export function createFactoryFleetOwner(ports: FactoryFleetOwnerPorts) {
         await ports.configurePeer(instanceId, { operation: "workflow", workflow: current }).catch(() => undefined);
       }
       runBudgets(repositoryKey);
+      await workHolders.offer(instanceId, repositoryKey);
     });
   }
 
@@ -676,6 +733,7 @@ export function createFactoryFleetOwner(ports: FactoryFleetOwnerPorts) {
     /** Finishes one budget round, when this instance coordinates the project. */
     runBudgets: (repositoryKey: string) => budgets.run(repositoryKey),
     localAvailability,
+    workHolders,
     /** Undefined when the peer has no plan to read. Rejects when it did not answer. */
     async peerAvailability(instanceId: string): Promise<FactoryAvailabilitySnapshot | undefined> {
       const read = await readPeer(instanceId, { repositoryKeys: [] });

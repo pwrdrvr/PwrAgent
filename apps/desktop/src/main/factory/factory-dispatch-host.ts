@@ -16,6 +16,8 @@ export interface FactoryDispatchHostDeps extends FactoryDispatchAuthorityDeps {
   overlay: Pick<PrAutoDispatchStorage, "getThreadOverlayState">;
   directoryFromKey(projectKey: string): string | undefined;
   assertAutomationAllowed(provider: AppServerBackendKind): void;
+  /** The thread this machine's own Factory started for the item. */
+  ownThread: NonNullable<FactoryDispatchOwnerPorts["ownThread"]>;
 }
 
 /** Runs work another instance dispatched, in this machine's own checkout and under its own rules. */
@@ -96,6 +98,7 @@ export function createFactoryDispatchHost(deps: FactoryDispatchHostDeps): Factor
     createThread,
     startTurn,
     threadIsLive,
+    ownThread: async (repositoryKey, workItemKey) => await deps.ownThread(repositoryKey, workItemKey),
     now: () => deps.now(),
   });
 }

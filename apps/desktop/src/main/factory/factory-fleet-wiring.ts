@@ -34,6 +34,8 @@ export interface DesktopFactoryFleetDeps {
   config: Pick<DesktopConfigStore, "read">;
   settings: Pick<DesktopSettingsService, "writeConfigPatchTargeted">;
   spend: { used(projectKey: string, day: number): number };
+  workHolders: FactoryFleetOwnerPorts["workHolders"];
+  placedWork: FactoryFleetOwnerPorts["placedWork"];
   localLabel(): string;
   leaseHeld(): boolean;
   /** Absent when the host cannot tell. */
@@ -147,6 +149,8 @@ export function createDesktopFactoryFleet(deps: DesktopFactoryFleetDeps): Factor
       if (!backend.configureFactoryPeer) throw new FactoryPeerUnsupportedError();
       return parseFactoryPeerConfigureResponse(await backend.configureFactoryPeer(request));
     },
+    workHolders: deps.workHolders,
+    placedWork: async (repositoryKey) => await deps.placedWork(repositoryKey),
     now: () => deps.now(),
     onError: (message, error) => deps.onError(message, error),
   });

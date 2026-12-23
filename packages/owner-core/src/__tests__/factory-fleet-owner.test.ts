@@ -1,6 +1,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { defaultFactoryAvailabilityPlan } from "@pwragent/shared/factory-availability";
+import { compareFactoryWorkHolders, type FactoryWorkHolder } from "@pwragent/shared/factory-dispatch";
 import type { FactoryFleetEnrollment, FactoryPeerConfigureRequest } from "@pwragent/shared/factory-fleet";
 import type { FactorySetupGrant } from "@pwragent/shared/setup-proposal";
 import { factoryFleetSpendLimit } from "../factory-fleet";
@@ -10,6 +11,7 @@ import {
   type FactoryFleetPeerRead,
   type FactoryFleetState,
 } from "../factory-fleet-owner";
+import type { FactoryPlacedWork, FactoryWorkHolderStore } from "../factory-work-holders";
 
 const REPO = "github.com/acme/widget";
 const M4 = "m4";
@@ -18,6 +20,22 @@ const M5 = "m5";
 const OUTPOST = "outpost";
 const ALL = [M4, M2, M5, OUTPOST];
 const COSTS = { planDigest: "plan-1", models: {}, turnMaxUsd: 1 } as unknown as FactoryFleetEnrollment["costs"];
+
+function memoryHolders(): FactoryWorkHolderStore {
+  const kept = new Map<string, FactoryWorkHolder>();
+  return {
+    read: (repositoryKey, workItemKey) => kept.get(`${repositoryKey} ${workItemKey}`),
+    list: (repositoryKey, limit) => [...kept.values()].filter((holder) => holder.repositoryKey === repositoryKey)
+      .sort((left, right) => right.updatedAt - left.updatedAt).slice(0, limit),
+    merge(holders) {
+      for (const holder of holders) {
+        const key = `${holder.repositoryKey} ${holder.workItemKey}`;
+        const known = kept.get(key);
+        if (!known || compareFactoryWorkHolders(holder, known) > 0) kept.set(key, holder);
+      }
+    },
+  };
+}
 
 interface Node {
   id: string;
@@ -33,6 +51,8 @@ interface Node {
   writes: number;
   /** Requests that arrived from other machines. */
   received: { from: string; request: FactoryPeerConfigureRequest }[];
+  /** Items this machine placed before the project was shared. */
+  placed: FactoryPlacedWork[];
   owner: FactoryFleetOwner;
 }
 
@@ -59,6 +79,7 @@ function makeNetwork() {
       pin: { host: M4, epoch: 1 },
       writes: 0,
       received: [],
+      placed: [],
       owner: undefined as never,
     };
     const limit = () => factoryFleetSpendLimit(node.state, { projectKey: node.checkout ?? "" }, id) ?? 0;
@@ -119,6 +140,8 @@ function makeNetwork() {
         to.received.push({ from: id, request });
         return to.owner.configure(structuredClone(request), id);
       }),
+      workHolders: memoryHolders(),
+      placedWork: async () => node.placed,
       now: () => now,
       onError: () => undefined,
     });
@@ -359,4 +382,76 @@ describe("the project's daily ceiling", () => {
       expect(versions[2]).toEqual(versions[0]);
     }), { numRuns: Number(process.env.MBT_RUNS ?? 60) });
   }, 30_000);
+});
+
+describe("which machine holds an item", () => {
+  const ITEM = "linear:ORC-1";
+  const claim = (holderInstanceId: string) =>
+    ({ repositoryKey: REPO, workItemKey: ITEM, holderInstanceId, refineryEpoch: 1 });
+
+  it("tells the other members and never the Outpost", async () => {
+    const net = makeNetwork();
+    await net.setUp(M4);
+    net.at(M4).owner.workHolders.claim(claim(M5));
+    await net.quiet();
+    expect(net.at(M2).owner.workHolders.placedByOther(REPO, ITEM)).toEqual({ instanceId: M5 });
+    expect(net.at(M4).owner.workHolders.placedByOther(REPO, ITEM)).toBeUndefined();
+    expect(net.at(OUTPOST).received).toEqual([]);
+  });
+
+  it("tells a machine that was away once it reconnects, and through a third machine", async () => {
+    const net = makeNetwork();
+    await net.setUp(M4);
+    net.at(M2).online = false;
+    net.at(M4).owner.workHolders.claim(claim(M5));
+    await net.quiet();
+    net.at(M4).online = false;
+    await net.connect(M2);
+    expect(net.at(M2).owner.workHolders.placedByOther(REPO, ITEM)).toEqual({ instanceId: M5 });
+  });
+
+  it("tells a machine that joins later, including work from before the project was shared", async () => {
+    const net = makeNetwork();
+    net.at(M4).placed = [{ workItemKey: ITEM, holderInstanceId: M4 }];
+    await net.setUp(M4, { members: [M4, M2] });
+    expect(net.at(M2).owner.workHolders.placedByOther(REPO, ITEM)).toEqual({ instanceId: M4 });
+    net.tick();
+    await net.setUp(M4, { members: [M4, M2, M5] });
+    expect(net.at(M5).owner.workHolders.placedByOther(REPO, ITEM)).toEqual({ instanceId: M4 });
+  });
+
+  it("accepts entries only from members and managers of a shared project", async () => {
+    const net = makeNetwork();
+    const entry = (updatedAt: number): FactoryPeerConfigureRequest => ({
+      operation: "holders", repositoryKey: REPO,
+      holders: [{ ...claim(M5), coordinatorId: M4, updatedAt }],
+    });
+    const at = Date.UTC(2026, 0, 5, 12);
+    expect(await net.at(M2).owner.configure(entry(at), M4)).toMatchObject({ ok: false, reason: "stale" });
+    await net.setUp(M4);
+    for (const stranger of ["stranger", OUTPOST]) {
+      expect(await net.at(M2).owner.configure(entry(at), stranger)).toMatchObject({ ok: false, reason: "not_enrolled" });
+    }
+    // An entry from the far future could never be replaced.
+    await net.at(M2).owner.configure(entry(at + 7 * 24 * 60 * 60_000), M4);
+    expect(net.at(M2).owner.workHolders.placedByOther(REPO, ITEM)).toBeUndefined();
+    expect(await net.at(M2).owner.configure(entry(at), M4)).toMatchObject({ ok: true });
+    expect(net.at(M2).owner.workHolders.placedByOther(REPO, ITEM)).toEqual({ instanceId: M5 });
+  });
+
+  it("ends with the same holder on every machine, whatever order the entries arrive in", () => {
+    const holder = fc.record({
+      repositoryKey: fc.constant(REPO), workItemKey: fc.constant(ITEM),
+      holderInstanceId: fc.option(fc.constantFrom(M4, M2, M5), { nil: undefined }),
+      coordinatorId: fc.constantFrom(M4, M2), refineryEpoch: fc.integer({ min: 1, max: 3 }), updatedAt: fc.integer({ min: 1, max: 3 }),
+    });
+    fc.assert(fc.property(fc.array(holder, { minLength: 1, maxLength: 8 }), fc.infiniteStream(fc.nat()), (entries, order) => {
+      const shuffled = entries.map((entry) => ({ entry, rank: order.next().value as number }))
+        .sort((left, right) => left.rank - right.rank).map(({ entry }) => entry);
+      const [left, right] = [memoryHolders(), memoryHolders()];
+      left.merge(entries, 0);
+      for (const entry of [...shuffled, ...entries]) right.merge([entry], 0);
+      expect(right.read(REPO, ITEM)).toEqual(left.read(REPO, ITEM));
+    }), { numRuns: 100 });
+  });
 });

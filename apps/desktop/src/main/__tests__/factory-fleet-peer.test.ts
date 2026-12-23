@@ -20,6 +20,9 @@ const workflow: FactoryFleetWorkflow = {
   members: ["m2", "m4"], grants: ["track_project", "pr_late"], dailyBudgetUsd: 20,
 };
 const share = { repositoryKey: REPO, usd: 10, ceilingUsd: 20, refineryEpoch: 4, sequence: 1, coordinatorId: "m4" };
+const holder = {
+  repositoryKey: REPO, workItemKey: "linear:PWR-1", holderInstanceId: "m5", coordinatorId: "m4", refineryEpoch: 1, updatedAt: 1,
+};
 const status: FactoryPeerStatusResponse = {
   instanceId: M2, instanceLabel: "M2 Max", sampledAt: 1_790_000_000_000,
   availability: { plan: defaultFactoryAvailabilityPlan() },
@@ -94,12 +97,23 @@ describe("shared Factory peer methods", () => {
     }
   });
 
+  it("files every holder under the project that the owner checks", async () => {
+    const { client, backend } = connect(["thread_navigation", "turn_control", FACTORY_FEDERATION_V3_CAPABILITY]);
+    await client.configureFactoryPeer({
+      operation: "holders", repositoryKey: REPO, holders: [{ ...holder, repositoryKey: "github.com/a/b" }],
+    });
+    expect(backend.configureFactoryPeer.mock.calls[0]?.[0]).toEqual({ operation: "holders", repositoryKey: REPO, holders: [holder] });
+  });
+
   it("rejects malformed requests before the owner acts", async () => {
     const { client, backend } = connect(["thread_navigation", "turn_control", FACTORY_FEDERATION_V3_CAPABILITY]);
     const bad: (() => Promise<unknown>)[] = [
       () => client.configureFactoryPeer({ operation: "workflow", workflow: { ...workflow, grants: ["merge_everything" as never] } }),
       () => client.configureFactoryPeer({ operation: "workflow", workflow: { ...workflow, dailyBudgetUsd: Number.MAX_VALUE } }),
       () => client.configureFactoryPeer({ operation: "enrollment", enrollment: { managers: ["caller"] } } as never),
+      () => client.configureFactoryPeer({ operation: "holders", repositoryKey: REPO, holders: [{ ...holder, workItemKey: "" }] }),
+      () => client.configureFactoryPeer({ operation: "holders", repositoryKey: REPO, holders: [{ ...holder, updatedAt: -1 }] }),
+      () => client.configureFactoryPeer({ operation: "holders", repositoryKey: REPO, holders: Array.from({ length: 501 }, () => holder) }),
       () => client.dispatchFactoryPeerThread({ ...start, prompt: "" }),
       () => client.dispatchFactoryPeerThread({ ...start, workMode: "anywhere" as never }),
       () => client.readFactoryPeerStatus({ repositoryKeys: Array.from({ length: 51 }, (_, index) => `github.com/a/b${index}`) }),

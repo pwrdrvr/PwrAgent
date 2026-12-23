@@ -11,8 +11,10 @@ import { tmpdir } from "node:os";
 import { factoryOpenPrAuthority, resolveEffectiveProjectWorkflow } from "@pwragent/shared/factory-workflow";
 import { createFactoryRemoteDispatch } from "./factory/factory-peer-dispatch";
 import { createFactoryDispatchHost } from "./factory/factory-dispatch-host";
+import { createFactoryHeldWork } from "./factory/factory-held-work";
 import { createDesktopFactoryFleet } from "./factory/factory-fleet-wiring";
 import { createFactoryFleetCommands } from "./factory/factory-fleet-command";
+import type { FactoryDispatchOwner } from "@pwragent/owner-core/factory-dispatch-owner";
 import type { FactoryFleetOwner } from "@pwragent/owner-core/factory-fleet-owner";
 import { wireFactoryWorktreePool } from "./factory/factory-worktree-pool-owner";
 import { factoryPoolBranchName } from "./factory/factory-worktree-pool-git";
@@ -43,6 +45,7 @@ import { createFactoryAtlassianClient } from "./factory/factory-tracker-atlassia
 import {
   createFactoryDeliveryLoopStorage,
   createFactoryDispatchIntentStorage,
+  createFactoryWorkHolderStorage,
   createFactoryDispatchReceiptStorage,
   createFactoryWorkItemDagStorage,
 } from "./storage/factory-admission-storage";
@@ -263,6 +266,8 @@ let federationLeaseReleasedSync = false;
 let shutdownOwner: ReturnType<typeof createShutdownBarrier> | undefined;
 let activeFactoryDeliveryLoop: FactoryDeliveryLoopRuntime | undefined;
 let activeFactoryFleet: FactoryFleetOwner | undefined;
+/** Set with the Federation peer handler. Finds the thread that has an item on this machine. */
+let findHeldFactoryThread: FactoryDispatchOwner["heldThread"] | undefined;
 const ownerSubscriptions = new Set<() => void>();
 
 export interface OwnerStartOptions {
@@ -1808,12 +1813,15 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     return (owner ? federationRuntime.factoryExecutorHost(owner.instanceId)?.hostname?.trim() : undefined)
       || owner?.machineId;
   };
+  const heldWork = factoryHeldWork(service, () => federationRuntime.knownLocalInstanceId());
   const factoryFleet = activeFactoryFleet = createDesktopFactoryFleet({
     service,
     federation: federationRuntime,
     config: getDesktopConfigStore(),
     settings: getDesktopSettingsService(),
     spend: { used: (projectKey, day) => createFactoryLaunchSpendStorage().used(projectKey, day) },
+    workHolders: createFactoryWorkHolderStorage(),
+    placedWork: async (repositoryKey) => await heldWork.placedWork(repositoryKey),
     localLabel: () => getDesktopConfigStore().read("federation").instanceLabel?.trim()
       || resolveDeliveryLoopHostLabel() || "This machine",
     leaseHeld: factoryLeaseHeld,
@@ -2645,6 +2653,8 @@ wireOwnerRendererEvents();
         requireLease: () => factoryProfileOwner.require(),
       }),
       dispatchIntents: createFactoryDispatchIntentStorage(),
+      workHolders: factoryFleet.workHolders,
+      findHeldThread: async (repositoryKey, workItemKey) => await findHeldFactoryThread?.(repositoryKey, workItemKey),
       settleRemoteDispatch: async (instanceId, dispatchKey) =>
         await federationRuntime.remoteBackend({ scope: "remote", instanceId })
           .dispatchFactoryPeerThread({ operation: "settle", dispatchKey }),
@@ -3139,12 +3149,25 @@ export async function disposeOwnerServicesForBootstrapGraduation(): Promise<void
   }
 }
 
-/** Owner bindings shared by the composition root and service contract tests. */
 function requireFactoryFleet(): FactoryFleetOwner {
   if (!activeFactoryFleet) throw new Error("Shared Factory projects are not ready on this machine.");
   return activeFactoryFleet;
 }
 
+function factoryHeldWork(
+  service: Pick<ReturnType<typeof getDesktopAppServerService>, "listFactoryProjects">,
+  localInstanceId: () => string | undefined,
+) {
+  return createFactoryHeldWork({
+    localInstanceId,
+    projectKeys: async (repositoryKey) => (await service.listFactoryProjects(true))
+      .filter((project) => project.repositoryKey === repositoryKey)
+      .map((project) => project.key),
+    listIssues: (projectKey) => createFactoryDeliveryLoopStorage().listIssues(projectKey),
+  });
+}
+
+/** Owner bindings shared by the composition root and service contract tests. */
 export function wireAppServerOwnerServices(): void {
   setBundledGitLfsAdvisory((repositoryPath) => {
     appServerService.publishBundledGitLfsAdvisory(repositoryPath);
@@ -3266,6 +3289,7 @@ export function wireAppServerOwnerServices(): void {
     listener => getDesktopConfigStore().subscribe(["factory"], listener),
     kind => federationRuntime.factoryRevision(kind),
   ));
+  const heldWork = factoryHeldWork(appServerService, () => federationRuntime.knownLocalInstanceId());
   let factoryDispatchHost: ReturnType<typeof createFactoryDispatchHost> | undefined;
   const dispatchHost = () => factoryDispatchHost ??= createFactoryDispatchHost({
     store: createFactoryDispatchReceiptStorage(),
@@ -3280,8 +3304,11 @@ export function wireAppServerOwnerServices(): void {
     readAssignment: (repositoryKey) => getDesktopConfigStore().read("factory").refineryAssignments?.[repositoryKey],
     evaluateAuthority: async (repositoryKey) => await appServerService.evaluateLocalFactoryRefineryAuthority(repositoryKey),
     readAvailability: () => requireFactoryFleet().localAvailability(),
+    ownThread: async (repositoryKey, workItemKey) => await heldWork.ownThread(repositoryKey, workItemKey),
     now: Date.now,
   });
+  findHeldFactoryThread = async (repositoryKey, workItemKey) => await dispatchHost().heldThread(repositoryKey, workItemKey);
+  ownerSubscriptions.add(() => { findHeldFactoryThread = undefined; });
   federationRuntime.setFactoryPeerHandler({
     readPeerStatus: async (request, callerId) => await requireFactoryFleet().status(request, callerId),
     configurePeer: async (request, callerId) => await requireFactoryFleet().configure(request, callerId),

@@ -3,6 +3,7 @@ import { SqliteFactoryAutopilotStore } from "@pwragent/sqlite-storage/factory-au
 import { SqliteFactoryDeliveryLoopStore } from "@pwragent/sqlite-storage/factory-delivery-loop-store";
 import {
   SqliteFactoryDispatchIntentStore,
+  SqliteFactoryWorkHolderStore,
   SqliteFactoryDispatchReceiptStore,
 } from "@pwragent/sqlite-storage/factory-dispatch-store";
 import { SqliteFactoryWorkItemDagStore } from "@pwragent/sqlite-storage/factory-work-item-dag-store";
@@ -57,6 +58,10 @@ export function createFactoryDispatchReceiptStorage(): SqliteFactoryDispatchRece
 
 export function createFactoryDispatchIntentStorage(): SqliteFactoryDispatchIntentStore {
   return new SqliteFactoryDispatchIntentStore(getAppStateDb());
+}
+
+export function createFactoryWorkHolderStorage(): SqliteFactoryWorkHolderStore {
+  return new SqliteFactoryWorkHolderStore(getAppStateDb());
 }
 
 export function createFactoryWorkItemDagStorage(): SqliteFactoryWorkItemDagStore {

@@ -2,10 +2,16 @@ import type {
   FactoryDispatchIntentStore,
   FactoryDispatchReceiptStore,
 } from "@pwragent/owner-core/factory-dispatch-owner";
-import type { FactoryDispatchIntent, FactoryDispatchReceipt } from "@pwragent/shared/factory-dispatch";
+import type { FactoryWorkHolderStore } from "@pwragent/owner-core/factory-work-holders";
+import {
+  compareFactoryWorkHolders,
+  type FactoryDispatchIntent,
+  type FactoryDispatchReceipt,
+  type FactoryWorkHolder,
+} from "@pwragent/shared/factory-dispatch";
 import type { StateDb } from "./state-db";
 
-/** One row per dispatch key on the owner, and one per item on the coordinator. */
+/** One row per dispatch key on the owner, one per item on the coordinator, and one per held item everywhere. */
 export const FACTORY_DISPATCH_SCHEMA = `
 CREATE TABLE IF NOT EXISTS factory_dispatch_receipts (
   coordinator_id TEXT NOT NULL,
@@ -26,6 +32,14 @@ CREATE TABLE IF NOT EXISTS factory_dispatch_intents (
   dispatch_key TEXT NOT NULL,
   intent_json TEXT NOT NULL,
   PRIMARY KEY (project_key, issue_id)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS factory_work_holders (
+  repository_key TEXT NOT NULL,
+  work_item TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  holder_json TEXT NOT NULL,
+  PRIMARY KEY (repository_key, work_item)
 ) WITHOUT ROWID;
 `;
 
@@ -110,5 +124,44 @@ export class SqliteFactoryDispatchIntentStore implements FactoryDispatchIntentSt
     durable(this.state, () => this.state.raw.prepare(`
       DELETE FROM factory_dispatch_intents WHERE project_key = ? AND issue_id = ? AND dispatch_key = ?
     `).run(projectKey, issueId, dispatchKey));
+  }
+}
+
+export class SqliteFactoryWorkHolderStore implements FactoryWorkHolderStore {
+  constructor(private readonly state: StateDb) {}
+
+  read(repositoryKey: string, workItemKey: string): FactoryWorkHolder | undefined {
+    const row = this.state.raw.prepare(`
+      SELECT holder_json FROM factory_work_holders WHERE repository_key = ? AND work_item = ?
+    `).get(repositoryKey, workItemKey) as { holder_json: string } | undefined;
+    return row ? JSON.parse(row.holder_json) as FactoryWorkHolder : undefined;
+  }
+
+  list(repositoryKey: string, limit: number): FactoryWorkHolder[] {
+    const rows = this.state.raw.prepare(`
+      SELECT holder_json FROM factory_work_holders WHERE repository_key = ? ORDER BY updated_at DESC LIMIT ?
+    `).all(repositoryKey, limit) as { holder_json: string }[];
+    return rows.map((row) => JSON.parse(row.holder_json) as FactoryWorkHolder);
+  }
+
+  merge(holders: readonly FactoryWorkHolder[], now: number): void {
+    const newer = holders.filter((holder) => {
+      const known = this.read(holder.repositoryKey, holder.workItemKey);
+      return !known || compareFactoryWorkHolders(holder, known) > 0;
+    });
+    if (!newer.length) return;
+    durable(this.state, () => {
+      this.state.raw.prepare("DELETE FROM factory_work_holders WHERE updated_at < ?")
+        .run(now - RECEIPT_RETENTION_MS);
+      const save = this.state.raw.prepare(`
+        INSERT INTO factory_work_holders (repository_key, work_item, updated_at, holder_json)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT (repository_key, work_item) DO UPDATE SET
+          updated_at = excluded.updated_at, holder_json = excluded.holder_json
+      `);
+      for (const holder of newer) {
+        save.run(holder.repositoryKey, holder.workItemKey, holder.updatedAt, JSON.stringify(holder));
+      }
+    });
   }
 }
