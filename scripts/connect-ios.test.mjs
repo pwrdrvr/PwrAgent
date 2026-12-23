@@ -4660,3 +4660,127 @@ it("lets Sent expire while a too-long reason covers it", async () => {
   type("Short");
   expect(receipt.textContent).toBe("");
 });
+
+/** One thread with `text`, over a viewer whose localhost calls `link` answers. */
+async function localhostThread({ text = "Preview at http://localhost:5173/app?tab=1#top", link, viewer = {} }) {
+  const linkCalls = [];
+  const view = await phone({
+    history(_cursor, _limit, rows) { rows[0].set(3, text); },
+    configureViewer(active) {
+      const { read } = active;
+      Object.assign(active, { links: true, ...viewer, read: async (method, params, owner) => {
+        if (method !== "connect.link") return read(method, params, owner);
+        linkCalls.push(params);
+        return link(params);
+      } });
+    },
+  });
+  view.main.querySelector(".thread").click();
+  await view.tick();
+  const native = () => window.webkit.messageHandlers.phone.postMessage.mock.calls.map(([message]) => message).filter(message => message.page);
+  const sheet = () => document.querySelector("dialog.forge-sheet");
+  return { ...view, linkCalls, native, sheet, tap: async () => { view.detail.querySelector(".localhost-link").click(); await view.tick(); } };
+}
+
+it("makes localhost links tappable and leaves every other http address as text", async () => {
+  const { detail } = await localhostThread({ link: () => new Map(), text: [
+    "Bare http://localhost:5173/app, then [Preview](http://127.0.0.1:3000/) and https://localhost:8443.",
+    "http://[::1]:4000/ http://app.localhost:9000/x http://192.168.1.4:80/ http://localhost.example.com/ http://evil-localhost:1/",
+    "`http://localhost:1111/` http://user:secret@localhost:2222/",
+  ].join("\n") });
+  expect(Array.from(detail.querySelectorAll(".localhost-link"), node => [node.textContent, node.dataset.localhost])).toEqual([
+    ["http://localhost:5173/app", "http://localhost:5173/app"], ["Preview", "http://127.0.0.1:3000/"],
+    ["https://localhost:8443", "https://localhost:8443/"], ["http://[::1]:4000/", "http://[::1]:4000/"],
+    ["http://app.localhost:9000/x", "http://app.localhost:9000/x"],
+  ]);
+  // The page that owns the bridge must never navigate to one.
+  expect(detail.querySelector("a")).toBeNull();
+  expect(detail.textContent).toContain("http://192.168.1.4:80/");
+});
+
+it("carries a tapped page's bytes both ways, and says why when the computer ends it", async () => {
+  const pulls = [];
+  const { tap, sheet, native, linkCalls, tick } = await localhostThread({ link(params) {
+    if (params.get(1) === "open") return tuple(7);
+    if (params.get(1) !== "pull") return new Map();
+    const next = Promise.withResolvers();
+    pulls.push(next);
+    return next.promise;
+  } });
+  await tap();
+  expect(linkCalls[0]).toEqual(tuple("open", tuple("0", "codex"), "http", "localhost", 5173));
+  const [opened] = native();
+  expect(opened).toEqual({ page: "open", id: expect.any(String), url: "http://localhost:5173/app?tab=1#top", computer: "Owner" });
+  expect(sheet()).toBeNull();
+
+  await window.localhostPage.receive(opened.id, 1, btoa("GET /"), false);
+  expect(linkCalls.at(-1)).toEqual(tuple("push", 7, [tuple(1, Uint8Array.from(Buffer.from("GET /")))]));
+  pulls.shift().resolve(tuple([tuple(1, Uint8Array.from(Buffer.from("Hello")), true)]));
+  await tick();
+  expect(native().slice(1)).toEqual([
+    { page: "write", id: opened.id, stream: "1", data: btoa("Hello") }, { page: "end", id: opened.id, stream: "1" },
+  ]);
+
+  pulls.shift().reject(new ReadError(WireErrorCode.ERR_INVALID_REQUEST, "The computer that runs this thread stopped forwarding the port."));
+  await tick();
+  expect(native().at(-1)).toEqual({ page: "fail", id: opened.id, message: "The computer that runs this thread stopped forwarding the port." });
+  window.localhostPage.closed(opened.id);
+  await tap();
+  expect(native().at(-1).page).toBe("open");
+});
+
+it("closes the port when the reader closes the page or leaves the thread", async () => {
+  const { tap, native, linkCalls, tick } = await localhostThread({
+    link: params => params.get(1) === "open" ? tuple(7) : params.get(1) === "pull" ? new Promise(() => {}) : new Map(),
+  });
+  const closes = () => linkCalls.filter(params => params.get(1) === "close").length;
+  await tap();
+  window.localhostPage.closed(native()[0].id);
+  expect(closes()).toBe(1);
+  await tap();
+  document.getElementById("back").click();
+  await tick(1000);
+  expect(closes()).toBe(2);
+  expect(native().at(-1)).toEqual({ page: "close", id: native().at(-2).id });
+});
+
+it("drops a page that opens after its sheet was closed", async () => {
+  const gate = Promise.withResolvers();
+  const { tap, sheet, native, linkCalls, tick } = await localhostThread({
+    link: params => params.get(1) === "open" ? gate.promise : new Map(),
+  });
+  await tap();
+  expect(sheet().textContent).toContain("Opening from Owner");
+  sheet().querySelector(".sheet-done").click();
+  gate.resolve(tuple(7));
+  await tick();
+  expect(linkCalls.at(-1)).toEqual(tuple("close", 7));
+  expect(native()).toEqual([]);
+});
+
+it.each([
+  ["the phone is read only", { scopes: 3 }, undefined, "paired as read only"],
+  ["the computer is older", { links: false }, undefined, "Update PwrAgent on Owner"],
+  ["the port is a system port", {}, "http://localhost/", "Port 80 cannot open here"],
+])("explains instead of opening when %s", async (_name, viewer, text, reason) => {
+  const { tap, sheet, linkCalls, native } = await localhostThread({ viewer, text, link: () => tuple(7) });
+  await tap();
+  expect(sheet().querySelector("[role=status]").textContent).toContain(reason);
+  expect([linkCalls, native()]).toEqual([[], []]);
+});
+
+it("shows the owner's own refusal and tries again on request", async () => {
+  let allowed = false;
+  const { tap, sheet, native, tick } = await localhostThread({ link(params) {
+    if (params.get(1) !== "open") return new Promise(() => {});
+    if (!allowed) throw new ReadError(WireErrorCode.ERR_INVALID_REQUEST, "Port forwarding is disabled on the owning machine.");
+    return tuple(7);
+  } });
+  await tap();
+  expect(sheet().textContent).toContain("Port forwarding is disabled on the owning machine.");
+  allowed = true;
+  Array.from(sheet().querySelectorAll("button")).find(node => node.textContent === "Try again").click();
+  await tick();
+  expect(native()[0].page).toBe("open");
+  expect(sheet()).toBeNull();
+});

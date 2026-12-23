@@ -11,8 +11,12 @@ import extensions from "./pwf3-extensions.json";
 it("preserves v1.6.32 with the three published v1.6.33 Connect changes after removing negotiated suffixes", () => {
   expect(Object.keys(connect)).toEqual(["collection.read/1", "events.subscribe/collection", "events.subscribe/dashboard"]);
   const published = { ...base, ...connect };
-  expect(pwf3Operations).toHaveLength(Object.keys(published).length);
-  expect(fingerprints(pwf3Operations, true)).toEqual(published);
+  // CONNECT v8 adds one family. No published operation may join it.
+  const added = pwf3Operations.filter(({ method }) => method === "connect.link");
+  expect(added.map(({ variant }) => variant)).toEqual(["open", "pull", "push", "close"]);
+  const earlier = pwf3Operations.filter(op => !added.includes(op));
+  expect(earlier).toHaveLength(Object.keys(published).length);
+  expect(fingerprints(earlier, true)).toEqual(published);
   expect(fingerprints(pwf3Operations)).toEqual({ ...published, ...extensions });
 });
 

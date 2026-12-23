@@ -133,6 +133,7 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
   private weak var view: WKWebView?
   private var invitation: String?
   private var ready = false
+  private var linkPage: LinkPage?
   private var page: URL { Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "Web")! }
 
   override init() {
@@ -191,6 +192,7 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
   func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
     connections.values.forEach { $0.dispose() }
     connections.removeAll()
+    linkPage?.close()
     ready = false
     webView.loadFileURL(page, allowingReadAccessTo: page.deletingLastPathComponent())
   }
@@ -209,11 +211,59 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
     decisionHandler(action.targetFrame?.isMainFrame == true && action.request.url == page ? .allow : .cancel)
   }
 
+  /// One page behind a localhost link. The client opened its port already.
+  private func link(_ action: String, _ input: [String: String], over window: UIWindow) async throws {
+    guard let id = input["id"], UUID(uuidString: id) != nil else { throw Vault.Failure.invalid }
+    if action == "open" {
+      guard linkPage == nil, let raw = input["url"], let url = URL(string: raw), ["http", "https"].contains(url.scheme),
+        let host = url.host, host == "localhost" || host.hasSuffix(".localhost") || ["127.0.0.1", "::1", "[::1]"].contains(host),
+        url.user == nil, url.password == nil else { throw Vault.Failure.invalid }
+      let opened = LinkPage(id: id, link: url, computer: input["computer"] ?? "Computer", client: { [weak self] script, arguments in
+        _ = try? await self?.view?.callAsyncJavaScript(script, arguments: arguments, in: nil, contentWorld: .page)
+      }, closed: { [weak self] in
+        guard let self, self.linkPage?.id == id else { return }
+        self.linkPage = nil
+        Task { _ = try? await self.view?.callAsyncJavaScript("window.localhostPage.closed(id)", arguments: ["id": id], in: nil, contentWorld: .page) }
+      })
+      linkPage = opened
+      do { try await opened.open(over: window) }
+      catch {
+        opened.close()
+        throw error
+      }
+      return
+    }
+    guard let linkPage, linkPage.id == id else { throw Vault.Failure.invalid }
+    switch action {
+    case "close": linkPage.close()
+    case "fail": linkPage.fail(input["message"] ?? "")
+    default:
+      guard let stream = Int(input["stream"] ?? "") else { throw Vault.Failure.invalid }
+      switch action {
+      case "write":
+        guard let data = Data(base64Encoded: input["data"] ?? "") else { throw Vault.Failure.invalid }
+        try await linkPage.write(stream, data)
+      case "end": linkPage.end(stream)
+      case "reset": linkPage.reset(stream)
+      default: throw Vault.Failure.invalid
+      }
+    }
+  }
+
   func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage,
     replyHandler: @escaping (Any?, String?) -> Void) {
     guard message.frameInfo.isMainFrame, message.webView === view, view?.url == page,
       let input = message.body as? [String: String] else {
       replyHandler(nil, "Invalid local client")
+      return
+    }
+    if let action = input["page"], let window = view?.window {
+      Task { @MainActor in
+        do {
+          try await self.link(action, input, over: window)
+          replyHandler("", nil)
+        } catch { replyHandler(nil, "This iPhone could not open the page.") }
+      }
       return
     }
     if input["action"] == "forget", let slot = input["slot"] {

@@ -4,6 +4,7 @@ import { parseLinearPaste, type LinearPasteLayout } from "../../packages/shared/
 import { connectAuthor, connectOrigin } from "../../packages/federation/src/connect";
 
 import { forgeLink, type OpenReview } from "./forge-links";
+import { loopbackLink } from "./links";
 
 type Alignment = "left" | "center" | "right";
 
@@ -383,6 +384,15 @@ function markdown(text: string, openReview: OpenReview, budget: { remaining: num
       chip.className = "thread-ref";
       return;
     }
+    // A localhost link names a port on the computer that runs this thread.
+    // The thread view opens it, or says why it cannot.
+    const loopback = loopbackLink(raw);
+    if (loopback) {
+      const opener = append(parent, "button", label || raw);
+      opener.className = "localhost-link";
+      opener.dataset.localhost = loopback.url;
+      return;
+    }
     // Use the same allowlist as the native navigation delegate. Never turn an
     // arbitrary relative URL into a link to another file in the app bundle.
     if (/^https:\/\//i.test(raw) && !/[\s\\]/.test(raw) && URL.canParse(raw)) {
@@ -414,7 +424,7 @@ function markdown(text: string, openReview: OpenReview, budget: { remaining: num
   function inline(parent: HTMLElement, line: string) {
     // Single-line delimiters with bounded lookahead. Unfinished input remains
     // literal until the owner's next snapshot closes the delimiter.
-    const token = /``([^`]+(?:`[^`]+)*)``|`([^`]+)`|(!?)\[([^[\]]{0,512})\]\(([^\s()]{1,2048})\)|\*\*\*([^*]+)\*\*\*|\*\*([^*]+)\*\*|__([^_]+)__|~~([^~]+)~~|\*([^*]+)\*|\b_([^_]+)_\b|\bhttps:\/\/[^\s<>"'`]+/gi;
+    const token = /``([^`]+(?:`[^`]+)*)``|`([^`]+)`|(!?)\[([^[\]]{0,512})\]\(([^\s()]{1,2048})\)|\*\*\*([^*]+)\*\*\*|\*\*([^*]+)\*\*|__([^_]+)__|~~([^~]+)~~|\*([^*]+)\*|\b_([^_]+)_\b|\bhttps:\/\/[^\s<>"'`]+|\bhttp:\/\/(?:[\w.-]*localhost|127\.0\.0\.1|\[::1\])(?![\w.-])[^\s<>"'`]*/gi;
     let start = 0;
     for (const match of line.matchAll(token)) {
       const [source, code2, code1, image, label, target, strongEm, strong, bold, strike, emphasis, italic] = match;

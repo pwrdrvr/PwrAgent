@@ -8,6 +8,7 @@ import { actionRefusal, ConnectActions, deniedSources, isConnectAction, type Con
 import { ConnectDashboard, type DashboardGateway } from "./connect-dashboard";
 import { DashboardStreams } from "./connect-dashboard-streams";
 import { ConnectFeed } from "./connect-feed";
+import { ConnectLinks, type ConnectLinksPort } from "./connect-links";
 import { ConnectRelay } from "./connect-relay";
 import { readConnectHistory, refusalCode, replyConnect, type ConnectCaller, type ConnectThreadOwner } from "./connect-threads";
 import { body, record, string, tuple } from "@pwragent/federation/pwf3-navigation/wire";
@@ -18,6 +19,7 @@ import { createCollectionService, MAX_PWF3_PROJECTION_BYTES, projectCollection }
 interface Owner extends ConnectThreadOwner, ConnectActionsPort {
   ownerName?(): string;
   gateway?: DashboardGateway;
+  links?: ConnectLinksPort;
 }
 
 export class ConnectReads {
@@ -31,6 +33,7 @@ export class ConnectReads {
 
   private readonly aggregate?: DashboardStreams;
   private readonly relay?: ConnectRelay;
+  private readonly links?: ConnectLinks;
 
   constructor(private readonly owner: Owner) {
     const { gateway } = owner;
@@ -39,6 +42,7 @@ export class ConnectReads {
     if (gateway?.threads) this.relay = new ConnectRelay({
       local: () => gateway.local(), threads: (phone, target) => gateway.threads!(phone, target),
     });
+    if (owner.links) this.links = new ConnectLinks(owner.links);
     if (owner.gateway) this.aggregate = new DashboardStreams(new ConnectDashboard(owner.gateway, async (session, cursor, signal, knownRev) => {
       const index = await this.inventory(signal);
       return this.collections.read("local:" + session.peer, {
@@ -91,7 +95,10 @@ export class ConnectReads {
     this.relay?.refresh();
     this.aggregate?.refresh();
   }
-  dispose() { this.aggregate?.dispose(); }
+  dispose() {
+    this.aggregate?.dispose();
+    this.links?.dispose();
+  }
 
   closed = (session: Session) => {
     this.feeds.delete(session);
@@ -126,6 +133,8 @@ export class ConnectReads {
     // The relay rebuilds every route from this session's verified identity.
     if (envelope.has(5)) return this.relay ? this.relay.handle(frame, signal, session) : refuse(E.ERR_SCOPE_DENIED);
     const method = envelope.get(1);
+    // A page keeps one call waiting. It must not use up a slot for reads.
+    if (method === "connect.link" && this.links) return this.links.handle(frame, signal, session);
     if (method !== "collection.read" && method !== "thread.history"
       && method !== "command.dispatch" && method !== "command.receipt") return refuse(E.ERR_SCOPE_DENIED);
     if (this.busy >= 8) return refuse(E.ERR_OVERLOADED_BUSY);

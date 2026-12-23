@@ -58,8 +58,9 @@ need to declare anything. Path, query, and fragment are kept.
 
 1. The viewer sends `services.v1.declare_link` with the scheme, host, and port.
    The owner requires Allow port forwarding, and either an existing declaration
-   for the port or a loopback URL with that port in its own transcript or
-   terminals for the thread. User messages do not count, because a peer can send
+   for the port, a server the thread runs on it (see
+   [Discovered servers](#discovered-servers)), or a loopback URL with that port in
+   its own transcript or terminals for the thread. User messages do not count, because a peer can send
    one. The transcript search reads at most ten pages, and only on a click.
 2. The owner then checks that something answers on the port. The order matters:
    a refusal in step 1 does not reveal what listens on the machine.
@@ -86,6 +87,54 @@ viewer answers there on `127.0.0.1` or `::1`, so sign-in callbacks, allowed
 origins, and hot reload keep working. Otherwise the system assigns a port. The
 check connects instead of binding: macOS lets `127.0.0.1` bind over a server on
 all interfaces, which would hide the operator's own server.
+
+## Discovered servers
+
+A thread also shows the servers it runs without a link or a declaration. The
+rows sit with its services under **Ports**. **Open in Browser** opens one like a
+link, through a forward when the thread runs elsewhere, and **Stop Server** ends it
+(`thread-servers.ts`, `ThreadServices.tsx`).
+
+**Attribution.** A listener belongs to a thread only when its process says so.
+Nothing is guessed from working directories or port numbers.
+
+| Started by | Evidence in the process environment |
+| --- | --- |
+| Claude | `PWRAGENT_BACKEND` and `PWRAGENT_THREAD_ID` |
+| Codex | `CODEX_THREAD_ID`, which Codex sets on each command |
+| ACP agent, through PwrAgent's client terminals | `PWRAGENT_BACKEND` and `PWRAGENT_THREAD_ID` |
+| Integrated or remote terminal | `PWRAGENT_BACKEND` and `PWRAGENT_THREAD_ID` |
+
+macOS hides the environment of system binaries, so a parent's is the fallback.
+An ACP agent that runs commands itself, in one process for several threads,
+leaves no evidence, and its servers are not listed. A link to one still opens.
+
+**Hidden listeners.** Ports below 1024, Federation's own ports, other addresses
+than loopback and all interfaces, and the agent CLIs and stdio MCP servers that
+share PwrAgent's process group.
+
+**Cost.** The owner looks only while a viewer shows the thread in a visible window.
+All viewers and threads share one scan, at most every ten seconds.
+
+| Owner | Work per scan |
+| --- | --- |
+| macOS | One `lsof`, about 50 ms. One `ps`, about 75 ms and 1 MB for 911 processes, only when an unfamiliar process listens |
+| Linux and Outposts | Reads `/proc`. Starts no process |
+| Windows | Not supported. Links and declarations still work |
+
+At most six `lsof` starts per minute, and none with no viewer. Opening or stopping
+needs a fresh scan, and requests that arrive together share one. A failed scan
+keeps the last list. It writes nothing to SQLite. A viewer waits 1.5 seconds for
+the servers, then shows the declared ports and adds the servers when they arrive.
+
+**Permission.** Another machine needs the owner's Allow port forwarding to list,
+forward, or stop a server. Without it the list is empty and starts no scan. The
+machine's own operator always sees them and can stop them.
+
+**Stop Server** names the process ID and start time from the listing. The owner
+scans again and signals only if the same process, with the same start time,
+still listens on that port for that thread. Otherwise nothing is signalled. When
+the owner cannot check that a live process stopped listening, it says so.
 
 ## Wire protocol v1
 
@@ -118,6 +167,8 @@ and optional per-hop Noise apply; payloads must never enter diagnostic captures.
 | `close` | Cancel one stream |
 | `remove` | Withdraw a declaration in the selected thread |
 | `declare_link` | Declare the port of a loopback link the thread shows; older owners answer `method_not_found` |
+| `list_servers` | Servers the thread runs; older owners answer `method_not_found` |
+| `stop_server` | Stop one of them, after the owner checks that it is the same process |
 
 Use one outstanding exchange per stream, a 16 KiB raw-byte quantum per direction,
 strict canonical base64 validation, monotonically increasing sequence numbers,
@@ -188,6 +239,31 @@ Frames are one-way and arrive in order on the same path; a FIN followed by
 other `close` resets the stream. The owner reaps streams that neither carry
 frames nor appear in a renewal for 30 seconds, and closes every stream with its
 reason when a lease is released or forwarding is disabled.
+
+## Links on the iPhone
+
+The iPhone app speaks PWF3 CONNECT over unary calls and feeds. It has no TCP
+lane, and `services.v1.*` belongs to the older protocol, so it cannot hold a
+forward itself. CONNECT v8 adds one method, `connect.link`, that carries the
+connections of one page ([specification](../rfc/pwragent-federation-protocol-v3.md)).
+The gateway acts as the viewer for the phone (`connect-links.ts`):
+
+- For its own thread it makes the `declare_link` checks, takes a lease, and
+  connects to the port.
+- For another computer's thread it sends `services.v1.declare_link` to that owner
+  and uses the desktop forwarder. That owner's Allow port forwarding decides, and
+  its refusal reaches the phone in the same words.
+
+The phone needs send access. It may have two links open, each with eight live
+connections. Both sides pause a stream that the other cannot drain. The gateway
+releases the lease when the page closes, the phone disconnects or is revoked, or
+45 seconds pass without a request. **Ports** shows the lease as **iPhone**.
+
+On the phone, a listener on `127.0.0.1` takes the server's own port when it can,
+and a separate web view without stored data loads the page through it. The
+bundled client numbers a connection when the page first sends on it, because
+WebKit opens spare ones and uses them in any order. The title names the computer
+only while the page comes from that listener, and any other site by its host.
 
 ## Familiar port-forwarding terminology
 
@@ -351,10 +427,9 @@ from 22% to 9–12%.
 - No OS process identity verification: a different process reusing the same port
   during an advertisement's lifetime is indistinguishable. No service restart
   replay, URL/header rewriting, public URL, UDP, automatic local port selection
-  matching the owner, certificate issuance, or mobile listener.
-- Known Federation listener ports are rejected. Other loopback APIs are not
-  auto-discovered or automatically authorized: only explicit declarations are
-  available. Local processes can access an active local listener. Application
+  matching the owner, or certificate issuance.
+- Known Federation listener ports are rejected. A discovered server is listed,
+  never forwarded, until an operator asks for it. Local processes can access an active local listener. Application
   authentication and browser-origin protections still belong to the app.
 - All enrolled peers share the same operator trust domain. Service names and
   descriptions are visible to trusted viewers of the thread; never put secrets

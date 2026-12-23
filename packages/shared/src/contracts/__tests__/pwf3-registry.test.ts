@@ -96,7 +96,7 @@ const sha256 = (data: Uint8Array) => Uint8Array.from(createHash("sha256").update
 const examples = vectors(codec, sha256);
 const fromHex = (s: string) => Uint8Array.from(Buffer.from(s, "hex"));
 const support = {
-  coreFeatureBits: PWF3_CORE_FEATURE_MASK, profiles: new Map(Object.values(ProfileId).map(k => [k, k === ProfileId.NAVIGATION ? 4 : 2])),
+  coreFeatureBits: PWF3_CORE_FEATURE_MASK, profiles: new Map(Object.values(ProfileId).map(k => [k, k === ProfileId.NAVIGATION ? 4 : k === ProfileId.CONNECT ? 8 : 2])),
 };
 const client = PeerRole.client;
 
@@ -459,7 +459,7 @@ it("admits every registered variant, then denies missing profiles, grants and cl
     const responder = resolved.allowedResponderRoles[0];
     const grant = resolved.requiredGrantScopes;
     const authorize = (profiles: ReadonlyMap<number, number>, mask: bigint, to: PeerRole) =>
-      authorizePwf3Operation(client, { ...support, profiles, authenticatedConnectIngress: op.variant === "dashboard" },
+      authorizePwf3Operation(client, { ...support, profiles, authenticatedConnectIngress: op.variant === "dashboard" || op.method === "connect.link" },
         mask, op.method, wire, to);
     expect(authorize(support.profiles, grant, responder), key).toBeUndefined();
     expect(authorize(support.profiles, 0n, responder), key).toBe(E.ERR_SCOPE_DENIED);

@@ -120,6 +120,13 @@ action once. After any failure, trying again repeats the same request.
 To-dos of each computer refresh when one of its own threads changes, after an
 action and when Attention opens, with at least five seconds between reads.
 
+On CONNECT v8, tap a `localhost` or `127.0.0.1` link in a thread to open the page
+from the computer that runs the thread. This needs **Read and send**, and **Allow
+port forwarding** on that computer. The thread must show the link or run the
+server. The page opens in a sheet over the thread. Close the sheet, or leave the
+app for long enough to disconnect, and the page stops. When a page cannot open,
+the phone says why. Ports below 1024 do not open.
+
 When a computer connects or disconnects, only its rows come and go. The rest
 of the list stays on screen. This needs CONNECT v6 on both the phone and the
 gateway. With an older one, the list clears and loads again when a computer
@@ -259,6 +266,12 @@ against the saved identities and its expiration time.
   A new head invalidates old continuations and the phone repairs the range
   it had loaded. An expired cursor starts a fresh read. A refusal purges
   the projection. The phone never replays a send during this process.
+* `connect.link` carries the TCP connections of one localhost page. The computer
+  that runs the thread decides which port may open, exactly as for a desktop
+  viewer, and the phone cannot name another. A listener on the iPhone's
+  `127.0.0.1` accepts the page's connections while the sheet is open. Another app
+  on the iPhone could reach that port during that time. The page loads in its own
+  web view, without the native bridge, saved cookies or the client's keys.
 * Grant 3 allows reading. With grant 7 the phone can also issue
   `command.dispatch` and `command.receipt` for a text-only `turn.start` on
   an authorized local thread. The owner checks the command hash and binds
@@ -309,7 +322,8 @@ PKCE, the loopback callback and token rotation. The app pairs with two PWF3
 owners with colliding thread IDs, opens the read-only copy first, then reads an automated message, recovers a refused submission, taps Send
 twice and loses the connection after dispatch. The owner reopens the SQLite
 ledger. The fixture models provisional and queued receipts before returning
-the saved dispatch result. The phone receives an update and disconnects on revocation.
+the saved dispatch result. The phone receives an update, opens a localhost page through its own listener with
+large transfers in both directions, and disconnects on revocation.
 The simulator and CA are deleted. Live Managed OAuth, physical-device behavior
 and public edge performance still need verification. A previous public test
 used the retired tunnel without Access and cannot verify this flow.

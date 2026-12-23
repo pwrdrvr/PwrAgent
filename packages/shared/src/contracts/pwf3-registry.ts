@@ -1205,6 +1205,27 @@ const streamId = integer(0x40000000, 0x7fffffff);
 const relay = row({ linkStreamId: streamId });
 const relayed = row({ ownerLinkStreamId: streamId });
 const ack = row({ subId: u32, current: replayCursor });
+
+// CONNECT v8: the TCP streams behind one localhost link, carried in calls
+// because a phone has no Lane 4. The phone numbers the streams. `end` is a
+// FIN, `reset` drops the stream, and `hold` asks the other side to pause it.
+export const linkStreams = array(refine(row({
+  stream: integer(1, 0xffffffff), data: opt(bytes(32768, 1)), end: opt(lit(true)), reset: opt(lit(true)), hold: opt(bool),
+}), "a stream change", item => item.data !== undefined || !!item.end || !!item.reset || item.hold !== undefined), 64);
+export type LinkStreams = Infer<typeof linkStreams>;
+const link = row({ link: u32 });
+const linkCalls = {
+  open: [row({
+    tag: lit("open"), thread: threadKey, protocol: one("http", "https"),
+    host: one("localhost", "127.0.0.1", "::1"), port: integer(1024, 65535),
+    // Absent for the gateway's own threads.
+    owner: opt(peer),
+  }), link],
+  pull: [row({ tag: lit("pull"), link: u32 }), row({ streams: linkStreams })],
+  push: [row({ tag: lit("push"), link: u32, streams: linkStreams }), empty],
+  close: [row({ tag: lit("close"), link: u32 }), empty],
+} as const;
+export type LinkOpen = Infer<(typeof linkCalls)["open"][0]>;
 export const reset = row({ subId: u32, current: replayCursor, reasonCode: u16 });
 export const close = row({ subId: u32, reasonCode: opt(u16) });
 export function eventBatch<T>(event: Schema<T>) {
@@ -1499,6 +1520,13 @@ function buildRegistry() {
     });
   }
 
+  // Direct only. The gateway opens the port as itself, and that owner's Allow
+  // port forwarding and thread checks decide, as they do for a desktop viewer.
+  for (const [tag, [request, response]] of Object.entries(linkCalls)) {
+    register<unknown>("connect.link", ProfileId.CONNECT, 7n, request, response, {
+      variant: tag, profileVersion: 8, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
+    });
+  }
   register("events.subscribe", ProfileId.CONNECT, 3n,
     refine(subscription("dashboard", dashboardScope), "direct dashboard", v => !v.route), ack, {
       variant: "dashboard", lane: 3, streaming: "server_stream", profileVersion: 2, requiresConnectIngress: true,

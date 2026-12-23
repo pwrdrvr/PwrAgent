@@ -12,5 +12,8 @@
     <key>CFBundleURLSchemes</key><array><string>pwragent-mobile</string></array>
   </dict></array>
   <key>UILaunchScreen</key><dict/>
+  <key>NSAppTransportSecurity</key><dict>
+    <key>NSAllowsLocalNetworking</key><true/>
+  </dict>
   <key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string></array>
 </dict></plist>

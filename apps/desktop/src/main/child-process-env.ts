@@ -38,6 +38,14 @@ export function buildPwrAgentChildProcessEnv(
   return mergePwrAgentChildProcessEnv({}, ...sources);
 }
 
+/**
+ * Names the thread that a command or terminal runs for. A server it starts
+ * keeps this after the shell exits, which is how `ThreadServers` finds it.
+ */
+export function threadProcessEnv(thread: { backend: string; threadId: string }): Record<string, string> {
+  return { PWRAGENT_BACKEND: thread.backend, PWRAGENT_THREAD_ID: thread.threadId };
+}
+
 function isParentDevRunnerEnvKey(upperKey: string): boolean {
   return (
     upperKey === "NODE_ENV" ||

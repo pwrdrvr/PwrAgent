@@ -205,6 +205,15 @@ describe("FederationPtyService worktree removal", () => {
     await service.disposeAll();
   });
 
+  it("spawns a remote shell for the thread that was asked for", async () => {
+    const pty = new FakePty();
+    const spawnPty = vi.fn(async (_params: unknown) => ({ pty, cwd: "/owner/worktree", shell: { file: "/bin/zsh", args: [] } }));
+    const { service } = createHarness({ spawnPty: spawnPty as never });
+    await service.open("viewer", OPEN_REQUEST);
+    expect(spawnPty.mock.calls[0]![0]).toMatchObject({ thread: { backend: OPEN_REQUEST.backend, threadId: OPEN_REQUEST.threadId } });
+    await service.disposeAll();
+  });
+
   it("drains an in-flight remote spawn before removing its worktree", async () => {
     const pty = new FakePty();
     let finishSpawn!: (value: { pty: FakePty; cwd: string; shell: { file: string; args: string[] } }) => void;

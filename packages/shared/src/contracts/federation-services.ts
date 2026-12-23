@@ -36,11 +36,24 @@ export type ServiceUiRequest = ServiceThread & {
   viewId: string;
   /** `open_link` opens a loopback URL the thread shows, through a forward when
    * another machine owns the thread. It needs no advertisement or prior watch. */
-  action: "watch" | "list" | "connect" | "disconnect" | "open" | "remove" | "leave" | "open_link";
+  action: "watch" | "list" | "connect" | "disconnect" | "open" | "remove" | "leave" | "open_link" | "stop_server";
   serviceId?: string;
   forwardId?: string;
   /** `open_link` only: the link as the thread shows it. */
   url?: string;
+  /** `watch` only: also find servers nobody declared. Costs a process scan, so only a visible window asks. */
+  discover?: boolean;
+  /** `stop_server` only, with `port`: from `ThreadServer`. */
+  serverId?: string;
+  port?: number;
+};
+/** A server that the thread's commands or terminals run, whether or not anyone declared it. */
+export type ThreadServer = {
+  /** Names one process, not whichever holds its number later. */
+  serverId: string;
+  port: number;
+  /** The process name, such as `node`. Never its arguments, which may hold secrets. */
+  command: string;
 };
 /** Asks the owner to declare the port of a loopback link its thread shows. */
 export type ServiceLinkDeclaration = ServiceThread & {
@@ -61,6 +74,8 @@ export type ServiceUiResponse = {
   forwarding?: "allowed" | "blocked" | "unknown";
   /** Owner view only: which peers are forwarding each local service. */
   inbound?: ServiceInboundForward[];
+  /** `watch` with `discover` only. Absent when the owner cannot tell. */
+  servers?: ThreadServer[];
   /** `open_link` only: the URL to open on the viewing machine. */
   linkUrl?: string;
 };
@@ -76,6 +91,9 @@ export const FEDERATION_SERVICE_METHODS = {
   remove: "services.v1.remove",
   /** Added after v1 shipped: an older owner answers `method_not_found`. */
   declareLink: "services.v1.declare_link",
+  /** Added after v1 shipped, as above. */
+  listServers: "services.v1.list_servers",
+  stopServer: "services.v1.stop_server",
 } as const;
 export type ServiceExchange = { streamId: string; seq: number; data: string; fin: boolean; receive: boolean };
 export type ServiceExchangeResult = { seq: number; data: string; fin: boolean; writable: boolean };

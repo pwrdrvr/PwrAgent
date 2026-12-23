@@ -104,8 +104,57 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
     items: [tuple("a", undefined, undefined, "Prepare the release", undefined, 1, undefined, Date.now() - 60000)
       .set(17, "codex").set(18, "recent").set(19, false)],
   } })]]);
+  // A dev server on the computer, on ::1 only. The app rewrites that host, so
+  // a request for 127.0.0.1 can only have come through the iPhone's listener.
+  const loaded = Promise.withResolvers<void>();
+  const upload = "u".repeat(700_000), download = "d".repeat(900_000);
+  let pageHost: string | undefined, opens = 0;
+  const preview = createOrigin(async (req, res) => {
+    pageHost ??= req.headers.host;
+    if (req.url === "/data") return res.end(download);
+    if (req.url === "/echo") {
+      let size = 0;
+      for await (const chunk of req) size += chunk.length;
+      return res.end(String(size));
+    }
+    if (req.url === "/done") {
+      let text = "";
+      for await (const chunk of req) text += chunk;
+      res.end();
+      return text === "ok" ? loaded.resolve() : loaded.reject(new Error("The page reported " + text));
+    }
+    res.setHeader("Content-Type", "text/html");
+    res.end(`<!doctype html><meta name="viewport" content="width=device-width"><title>Catalog</title>
+      <body style="font:17px -apple-system;padding:24px"><h1>Catalog preview</h1><p>Served by the computer.</p>
+      <p id="state">Loading…</p><script>(async () => {
+        const [data, echo] = await Promise.all([fetch("/data").then(r => r.text()),
+          fetch("/echo", { method: "POST", body: "u".repeat(${upload.length}) }).then(r => r.text())]);
+        const text = data.length !== ${download.length} ? "download " + data.length : echo !== "${upload.length}" ? "upload " + echo
+          : window.webkit?.messageHandlers?.phone ? "bridge" : "ok";
+        document.getElementById("state").textContent = text === "ok" ? "Both directions work." : text;
+        await fetch("/done", { method: "POST", body: text });
+      })();</script>`);
+  });
+  preview.listen(0, "::1");
+  await once(preview, "listening");
+  const previewPort = preview.address().port;
+  t.after(() => { preview.close(); preview.closeAllConnections(); });
   const service = new ConnectReads({
-    gateway: { local: () => "studio", owners: () => owners },
+    links: {
+      allows: () => !!approved,
+      open: async (device, link) => {
+        opens++;
+        assert.equal(device, "device-" + approved);
+        assert.equal(link.thread.threadId, "a");
+        assert.deepEqual([link.protocol, link.host, link.port], ["http", "::1", previewPort]);
+        return { check() {}, close() {}, connect: async () => {
+          const socket = connect(previewPort, "::1");
+          await once(socket, "connect");
+          return { socket, touch() {}, close: () => socket.destroy() };
+        } };
+      },
+    },
+    gateway: { local: () => "studio", owners: () => owners, labels: () => new Map([["Build Box", "Build Box"]]) },
     canonicalReview: async pr => pr,
     ownerName: () => "Studio",
     index: async () => {
@@ -151,7 +200,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
         const saved = await ledger.get(durableFederationCallerScope(id, scope), request);
         if (receipts <= 2) return { ...saved, state: receipts === 1 ? "accepted" : "dispatching", result: undefined };
         if (receipts === 3) return { ...saved, state: "accepted", result: { ...saved.result, queueStatus: "queued" } };
-        messages.push({ id: "4", role: "assistant", text: "Back online." });
+        messages.push({ id: "4", role: "assistant", text: "Back online. The [catalog preview](http://[::1]:" + previewPort + "/) is running." });
         service.invalidate(new Set([JSON.stringify(["codex", "a"])]));
         return saved;
       },
@@ -202,6 +251,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
       pagination: { hasPreviousPage: false } } }),
   });
   const office = createConnectRoute({
+    connected: new ConnectBridge().phone, dashboard: true,
     identity: secondIdentity, signal: lifetime.signal, origin: "null", handle: second.handle, closed: second.closed,
     local: {
       pins: () => secondApproved ? [{ id: "device-" + secondApproved, key: Buffer.from(secondApproved, "base64url"), scopes: 3n }] : [],
@@ -299,6 +349,15 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
       if (event === "forge-links" || event === "forge-sheet") capture(event);
       if (event === "activity") second.invalidate();
       if (event === "paged" || event === "transcript") capture(event);
+      if (event === "localhost") {
+        void loaded.promise.then(async () => {
+          await new Promise(done => setTimeout(done, 1500));
+          capture(event);
+          seen.add(event);
+          socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+        }, result.reject);
+        return;
+      }
       if (event === "switch-owner") {
         void rotationStarted.promise.then(() => socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"));
         return;
@@ -371,7 +430,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   assert.equal(origins, 0);
   const app = join(dir, "ios");
   mkdirSync(app);
-  for (const name of ["Web", "PwrAgent.swift", "Info.plist", "PwrAgent.xcodeproj", "Signing.xcconfig"]) {
+  for (const name of ["Web", "PwrAgent.swift", "LinkPage.swift", "Info.plist", "PwrAgent.xcodeproj", "Signing.xcconfig"]) {
     cpSync(resolve("apps/ios", name), join(app, name), { recursive: true });
   }
   cpSync("apps/desktop/build/icon.icon", join(dir, "desktop/build/icon.icon"), { recursive: true });
@@ -648,7 +707,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
           return;
         }
         if (inDetail && !readOnly && q("#detail-main article")?.textContent.includes("Read-only office")) {
-          if (!q("footer").hidden) return notify("error/office-grants");
+          if (q("footer").hidden || !q("footer").classList.contains("read-only")) return notify("error/office-grants");
           if (q("#back").textContent !== "‹ Review !16") return notify("error/review-back");
           capturing = true;
           const gate = new RealSocket("${endpoint}/test/review-thread");
@@ -659,9 +718,9 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
           };
           return;
         }
-        const editor = q("footer .row textarea");
+        const editor = q("#composer textarea");
         if (sent && q("#detail-status").textContent.includes("Offline") && !q("#detail-main article")) notify("revoked");
-        if (q("footer").hidden) return;
+        if (q("footer").hidden || q("footer").classList.contains("read-only")) return;
         if (step === 0 && q("#detail-main article")) {
           if (q("#detail-main article small").textContent !== "Automation") return notify("error/message-origin");
           if (!q("#detail-main article h2") || !q("#detail-main article pre code") || !q("#detail-main article li strong") || !q("#detail-main article a")
@@ -688,21 +747,27 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
           action("Resolve").click();
           if (!action("Restore draft")) return notify("error/no-recovery");
           action("Restore draft").click();
-        } else if (step === 3 && !q("#send").disabled) {
+        } else if (step === 3 && q("#send").ariaDisabled === "false") {
           if (editor.value !== "Recover this draft.") return notify("error/lost-text");
           step++;
           editor.value = "Check pairing first.";
           editor.dispatchEvent(new Event("input"));
           q("#send").click(); q("#send").click();
         } else if (step >= 4 && step <= 6 && action("Check delivery")) {
-          const queued = q("#receipt").textContent.includes("Queued on computer");
+          const queued = q("#receipt").textContent.includes("Queued on Studio");
           if (queued !== (step === 6)) return notify("error/wrong-queue-status-" + step);
           step++;
           action("Check delivery").click();
         }
         if (!sent && q("#detail-main").textContent.includes("Back online.") && q("#receipt").textContent === "Sent") {
-          if (q("#detail-title").textContent !== "Renamed thread" || q("#send").disabled) return notify("error/stale-view");
-          sent = true; notify("sent");
+          if (q("#detail-title").textContent !== "Renamed thread" ) return notify("error/stale-view");
+          const link = q("#detail-main button[data-localhost]");
+          if (!link) return notify("error/localhost-link");
+          capturing = true;
+          // Revocation follows with the page still open over the client.
+          const page = new RealSocket("${endpoint}/test/localhost");
+          page.onclose = () => { capturing = false; sent = true; notify("sent"); };
+          link.click();
         }
       }, 500);
     ` } });
@@ -730,6 +795,10 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   assert.ok([...seen].some(event => event.startsWith("visible/")));
   assert.ok(seen.has("locked"));
   assert.ok(seen.has("storage"));
+  assert.ok(seen.has("localhost"));
+  assert.equal(opens, 1);
+  // The listener took the server's own port, which nothing else held on 127.0.0.1.
+  assert.equal(pageHost, "127.0.0.1:" + previewPort);
   assert.ok(origins >= 3);
   assert.equal(refused, 1);
   assert.equal(signIns, 3);

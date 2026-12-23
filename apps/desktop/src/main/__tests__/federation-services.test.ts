@@ -9,6 +9,7 @@ import type { FederationCapability, FederationProtocolEnvelope } from "@pwragent
 import type { ServiceThread } from "@pwragent/shared/contracts/federation-services";
 import { FEDERATION_SERVICE_METHODS as METHODS } from "@pwragent/shared/contracts/federation-services";
 import { FederationServices, parseServiceAdvertisement, registerFederationServices, SERVICE_METHOD_CAPABILITIES } from "../federation/federation-services";
+import type { ThreadServers } from "../federation/thread-servers";
 import { FederationServiceForwarder } from "../federation/federation-service-forwarder";
 import { FederationRouter } from "../federation/federation-router";
 import { FederationRpcEndpoint } from "../federation/federation-rpc";
@@ -38,7 +39,7 @@ async function listen(server: Server, host = "127.0.0.1"): Promise<number> {
   cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
   return (server.address() as AddressInfo).port;
 }
-function owner(options: { allowForwarding?: () => boolean; now?: () => number; threadExists?: (value: ServiceThread) => Promise<boolean>; blockedPorts?: () => number[] } = {}) {
+function owner(options: { allowForwarding?: () => boolean; now?: () => number; threadExists?: (value: ServiceThread) => Promise<boolean>; blockedPorts?: () => number[]; servers?: Pick<ThreadServers, "list" | "stop"> } = {}) {
   const service = new FederationServices({ instanceId: "owner", allowForwarding: () => true, threadExists: async (value) => value.threadId === thread.threadId, ...options });
   cleanups.push(() => service.dispose());
   return service;
@@ -273,6 +274,28 @@ describe("service boundaries and lifecycle", () => {
     socket.end("request");
     await ended;
     expect(response).toBe("reply after FIN");
+  });
+
+  it("tells a peer about running servers, and stops one, only while forwarding is allowed", async () => {
+    const found = [{ serverId: "200:start", port: 3000, command: "node" }];
+    let allowed = true;
+    const servers = { list: vi.fn(async () => found), stop: vi.fn(async () => undefined) };
+    const service = owner({ servers, allowForwarding: () => allowed });
+    const { rpc } = routed(service, true);
+    const stop = { ...thread, serverId: "200:start", port: 3000 };
+    await expect(rpc.request({ method: METHODS.listServers, params: thread })).resolves.toEqual(found);
+    await rpc.request({ method: METHODS.stopServer, params: stop });
+    expect(servers.stop.mock.calls).toEqual([[thread, "200:start", 3000]]);
+    // A thread this owner no longer has.
+    const gone = { ...thread, threadId: "gone" };
+    await expect(rpc.request({ method: METHODS.listServers, params: gone })).resolves.toEqual([]);
+    await expect(rpc.request({ method: METHODS.stopServer, params: { ...stop, ...gone } })).rejects.toThrow();
+    allowed = false;
+    servers.list.mockClear();
+    await expect(rpc.request({ method: METHODS.listServers, params: thread })).resolves.toEqual([]);
+    await expect(rpc.request({ method: METHODS.stopServer, params: stop })).rejects.toThrow("Port forwarding is disabled");
+    expect(servers.list).not.toHaveBeenCalled();
+    expect(servers.stop).toHaveBeenCalledTimes(1);
   });
 
   it("rejects spoofed origins and missing capabilities before dispatch", async () => {

@@ -11,6 +11,7 @@ import type {
   ServiceStreamOpen,
   ServiceStreamOpened,
   ServiceStreamRenew,
+  ThreadServer,
 } from "@pwragent/shared/contracts/federation-services";
 import type { FederationCapability } from "@pwragent/shared/contracts/federation";
 import {
@@ -23,6 +24,7 @@ import {
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import type { FederationRouter } from "./federation-router";
 import { SERVICE_MIN_PORT, serviceForLink } from "./federation-service-links";
+import type { ThreadServers } from "./thread-servers";
 import {
   decodeServiceData, loopbackPortAnswers, readServiceData, waitServiceFlushed, waitServiceReadable, writeServiceData,
   SERVICE_CHUNK_BYTES, SERVICE_LEASE_MS, SERVICE_MAX_STREAMS, SERVICE_MAX_PEER_STREAMS,
@@ -118,6 +120,8 @@ export class FederationServices {
     blockedPorts?: () => readonly number[];
     /** Whether the thread's agent or terminals named this loopback port. */
     threadNamesPort?: (thread: ServiceThread, port: number) => Promise<boolean>;
+    /** Servers the thread's processes run, for peers to list and stop. */
+    servers?: Pick<ThreadServers, "list" | "stop">;
     /** Windowed streams: per-stream receive window, total receive memory, frame size. */
     streamWindow?: number;
     streamBudgetBytes?: number;
@@ -213,6 +217,25 @@ export class FederationServices {
     });
     this.linkServices.add(service.serviceId);
     return service;
+  }
+
+  /** For a peer. It learns of ports nobody declared only while it may forward them. */
+  async listServers(threadInput: ServiceThread): Promise<ThreadServer[]> {
+    const thread = serviceThread(threadInput);
+    if (!this.options.servers || !this.options.allowForwarding()) return [];
+    const servers = await this.options.servers.list(thread);
+    // An empty inventory must not scan provider history.
+    return servers.length && await this.options.threadExists(thread) ? servers : [];
+  }
+
+  /** For a peer: end one of the thread's servers. */
+  async stopServer(threadInput: ServiceThread, serverId: string, port: number): Promise<void> {
+    this.assertForwardingAllowed();
+    const thread = serviceThread(threadInput);
+    this.assertThread(await this.options.threadExists(thread));
+    this.assertForwardingAllowed();
+    if (!this.options.servers) throw new Error("This machine cannot stop servers.");
+    await this.options.servers.stop(thread, id(serverId), port);
   }
 
   async list(threadInput: ServiceThread): Promise<ThreadService[]> {
@@ -605,6 +628,8 @@ export function registerFederationServices(router: FederationRouter, service: Fe
       switch (action) {
         case "list": return service.list(serviceThread(args));
         case "declareLink": return service.declareLink(args as ServiceLinkDeclaration);
+        case "listServers": return service.listServers(serviceThread(args));
+        case "stopServer": return service.stopServer(serviceThread(args), id(args.serverId), Number(args.port));
         case "remove": return service.remove(serviceThread(args), id(args.serviceId));
         case "lease": return service.lease(peerId, serviceThread(args), id(args.serviceId));
         case "renew": return service.renew(peerId, id(args.leaseId));

@@ -6,6 +6,9 @@ import type { Session } from "./session";
 // CONNECT v5 added threads. v6 changed only the phone's dashboard. v7 adds
 // to-dos, launch targets, new threads and live review checks.
 export const connectActionsVersion = 7;
+// v8 adds connect.link between the phone and its own gateway. No owner leg
+// changes, so desktop links stay on v7.
+export const connectLinkVersion = 8;
 // The phone projections these reads use. A desktop link negotiates an older
 // NAVIGATION profile for its own reads, so CONNECT v7 implies this contract.
 export const connectNavigationVersion = 5;

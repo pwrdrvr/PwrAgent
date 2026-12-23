@@ -10,6 +10,7 @@
 		44C7A6E3196B572220CD2A4B /* icon.icon in Resources */ = {isa = PBXBuildFile; fileRef = 4C7A12801C217AEF2E1AEF61 /* icon.icon */; };
 		C7117CFFEB4CCC90C84A512D /* PwrAgent.swift in Sources */ = {isa = PBXBuildFile; fileRef = E063B6F984C8ABE3C8987E89 /* PwrAgent.swift */; };
 		EF08DCA3F77DD111D794F730 /* Access.swift in Sources */ = {isa = PBXBuildFile; fileRef = 992E9AF28388D8494981BBC4 /* Access.swift */; };
+		5B1D0C7E4A9F46D2B7E3A815 /* LinkPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E2F94A6C81B4D50A3D6F1B9 /* LinkPage.swift */; };
 		FAAE85802F96C0278EE744C3 /* Web in Resources */ = {isa = PBXBuildFile; fileRef = 8447C3EBF22B7656A57BF72F /* Web */; };
 /* End PBXBuildFile section */
 
@@ -20,6 +21,7 @@
 		D10C84D45E67031A0504B267 /* PwrAgent.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = PwrAgent.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		E063B6F984C8ABE3C8987E89 /* PwrAgent.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = PwrAgent.swift; sourceTree = "<group>"; };
 		992E9AF28388D8494981BBC4 /* Access.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Access.swift; sourceTree = "<group>"; };
+		7E2F94A6C81B4D50A3D6F1B9 /* LinkPage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = LinkPage.swift; sourceTree = "<group>"; };
 		E4DF87FCFF176F760C3177C7 /* Info.plist */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -41,6 +43,7 @@
 				9701A44F12537B80AD6F070E /* Frameworks */,
 				E063B6F984C8ABE3C8987E89 /* PwrAgent.swift */,
 				992E9AF28388D8494981BBC4 /* Access.swift */,
+				7E2F94A6C81B4D50A3D6F1B9 /* LinkPage.swift */,
 				EBF923DB13C100F00FAF0855 /* Signing.xcconfig */,
 				E4DF87FCFF176F760C3177C7 /* Info.plist */,
 				4C7A12801C217AEF2E1AEF61 /* icon.icon */,
@@ -162,6 +165,7 @@
 			files = (
 				C7117CFFEB4CCC90C84A512D /* PwrAgent.swift in Sources */,
 				EF08DCA3F77DD111D794F730 /* Access.swift in Sources */,
+				5B1D0C7E4A9F46D2B7E3A815 /* LinkPage.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

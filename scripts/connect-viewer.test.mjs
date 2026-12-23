@@ -56,6 +56,9 @@ async function handshake(grantReduced, navigation = 4) {
   expect(init.features).toBe(0x120n);
   expect(init.profiles.get(1)).toBe(5);
   expect(init.profiles.get(3)).toBe(1);
+  // Every view of a paired computer offers CONNECT. A thread view that did not
+  // told the reader to update a current computer to open its localhost links.
+  expect(init.profiles.get(13)).toBe(8);
   expect(init.pq).toBeUndefined();
   const server = respond(host, init, { ...init, profiles: new Map([[1, navigation], [2, 1]]) });
   deliver(encodeServerAccept(server.reply));
@@ -124,9 +127,9 @@ it.each([1, 5, 20])("resumes the encrypted phone dashboard with %i contributors 
       pause() {}, resume() {}, close() {},
     }, phoneOptions(options, pins, true));
     session.signal.addEventListener("abort", () => reads.closed(session));
-    const viewer = await openViewer(machine, { socket, key: device.key, sign: async data => device.sign(data),
-      dashboard: true }, life.signal, () => {}, () => {});
+    const viewer = await openViewer(machine, { socket, key: device.key, sign: async data => device.sign(data) }, life.signal, () => {}, () => {});
     expect(viewer.dashboard).toBe(true);
+    expect(viewer.links).toBe(true);
     expect(viewer.scopes).toBe(3);
     return viewer;
   }
@@ -326,6 +329,27 @@ it("gives command.dispatch a 30s deadline and cancels the RPC without closing th
     vi.advanceTimersByTime(10050);
     const err = await result;
     expect(err).toMatchObject({ code: WireErrorCode.ERR_DEADLINE_EXCEEDED, retryable: true });
+    expect(closed).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+    viewer.close();
+  }
+});
+
+it.each([
+  ["pull", tuple("pull", 1)],
+  ["push", tuple("push", 1, [tuple(1, new Uint8Array(32768))])],
+])("keeps a localhost page open while a slow network carries its %s", async (_name, params) => {
+  const { send, opening, closed } = await handshake(undefined, 5);
+  send(message(1, 11, 2, 15));
+  const viewer = await opening;
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const settled = vi.fn();
+    viewer.read("connect.link", params).then(settled, settled);
+    // The gateway may hold a pull for 8 seconds, then send 128 KB.
+    await vi.advanceTimersByTimeAsync(25000);
+    expect(settled).not.toHaveBeenCalled();
     expect(closed).not.toHaveBeenCalled();
   } finally {
     vi.useRealTimers();
