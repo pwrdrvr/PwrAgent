@@ -9,6 +9,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vite
 import {
   FEDERATION_PTY_EXIT_METHOD,
   FEDERATION_PTY_OUTPUT_METHOD,
+  FEDERATION_PTY_REAP_GRACE_MS,
   FederationPtyService,
   type FederationPtyCloseRequest,
   type FederationPtyOpenRequest,
@@ -30,8 +31,10 @@ import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 //    session on its current carrier.
 // 4. A failed reattach fails the call that made it, not every waiting one.
 // 5. No order of these steps makes an endpoint close the whole session.
+// 6. An exit follows everything the shell printed, however slowly the viewer
+//    returns credit for it.
 
-type Step = "input" | "resize" | "output" | "drop" | "reroute" | "exit" | "close";
+type Step = "input" | "resize" | "output" | "burst" | "drop" | "reroute" | "exit" | "close";
 type Later = (label: string) => Promise<unknown>;
 type Handler = (frame: Pwf3Frame, signal: AbortSignal, session: Session) => Promise<void>;
 
@@ -71,9 +74,9 @@ function endpoint(host: object) {
   return { app, carrier, streams };
 }
 
-async function network(later: Later, failReattach = 0) {
+async function network(later: Later, failReattach = 0, graceMs = 0) {
   // The pane's view of the stream, as the terminal IPC bridge keeps it.
-  const pane = { seq: 0, skipped: [] as string[] };
+  const pane = { seq: 0, skipped: [] as string[], exits: [] as { shown: number; printed: number }[] };
   const show = (params: Pick<FederationPtyOutputParams, "seq" | "snapshot">) => {
     if (params.snapshot) pane.seq = Math.max(pane.seq, params.snapshot.seq);
     else if (params.seq > pane.seq) {
@@ -82,7 +85,9 @@ async function network(later: Later, failReattach = 0) {
     }
   };
 
-  const shell = { inputs: [] as string[], emit: (_data: string) => {}, exit: () => {}, seq: 0 };
+  // A shell that ended prints nothing more, and never reports a second exit.
+  const shell = { inputs: [] as string[], emit: (_data: string) => {}, exit: () => {}, seq: 0, dead: false };
+  const alive = () => { if (shell.dead) throw new Error("The shell already ended"); };
   let link: { up: AbortController; viewer: Session; owner: Session } | undefined;
   // One lane delivers in order. Nothing orders one lane against another.
   const lane = (label: string, deliver: (item: never) => unknown) => {
@@ -101,14 +106,20 @@ async function network(later: Later, failReattach = 0) {
   };
 
   const service = new FederationPtyService({
-    graceMs: 0,
+    graceMs,
     platform: "linux",
     resolveThreadCwd: async () => "/owner",
     spawnPty: async () => ({ cwd: "/owner", shell: { file: "/bin/sh", args: [] }, pty: {
-      write: text => { shell.inputs.push(text); },
-      kill: () => shell.exit(), pause() {}, resume() {}, resize() {},
-      onData: listener => { shell.emit = data => { shell.seq++; listener(data); }; return { dispose() {} }; },
-      onExit: listener => { shell.exit = () => listener({ exitCode: 0 }); return { dispose() {} }; },
+      write: text => { alive(); shell.inputs.push(text); },
+      kill: () => shell.exit(), pause() {}, resume() {}, resize: alive,
+      onData: listener => {
+        shell.emit = data => { if (!shell.dead) { shell.seq++; listener(data); } };
+        return { dispose() {} };
+      },
+      onExit: listener => {
+        shell.exit = () => { if (!shell.dead) { shell.dead = true; listener({ exitCode: 0 }); } };
+        return { dispose() {} };
+      },
     } }),
     sendNotification: (_peer, method, params) => {
       // The runtime retires the owner's side before it sends the exit.
@@ -125,7 +136,11 @@ async function network(later: Later, failReattach = 0) {
     reattached: (_peer: string, _id: string, snapshot: FederationPtyOutputParams["snapshot"]) => show({ seq: 0, snapshot }),
   });
   const notify = lane("notify", ({ method, params }: { method: string; params: FederationPtyOutputParams }) => {
-    if (method === FEDERATION_PTY_EXIT_METHOD) viewer.app.terminalExited("owner", params.sessionId, "viewer");
+    if (method === FEDERATION_PTY_EXIT_METHOD) {
+      const show = () => { pane.exits.push({ shown: pane.seq, printed: shell.seq }); };
+      const settled = viewer.app.terminalExited("owner", params.sessionId, "viewer");
+      return settled ? settled.then(show) : show();
+    }
     if (method !== FEDERATION_PTY_OUTPUT_METHOD) return;
     show(params);
     if (params.snapshot) void pty().recover!({ sessionId: params.sessionId }).catch(() => undefined);
@@ -161,16 +176,42 @@ async function network(later: Later, failReattach = 0) {
   let rpc = 0;
   const connect = () => {
     const up = new AbortController();
-    const session = (peer: string, send: (frame: Pwf3Frame) => void) => ({
+    // A frame is written once the receiver has room for it, and its credit
+    // comes back once the receiver's handler has finished with it.
+    const credited = (label: string, receive: (frame: Pwf3Frame) => Promise<void>) => {
+      type Write = { frame: Pwf3Frame; consumed?: () => void; written(): void };
+      const waiting: Write[] = [];
+      let room = 2;
+      const credit = lane(label + " credit", (write: Write) => {
+        room++;
+        write.consumed?.();
+        flush();
+      });
+      const deliver = lane(label, (write: Write) => receive(write.frame).then(() => credit(write)));
+      const flush = () => {
+        while (room > 0 && waiting.length) {
+          const write = waiting.shift()!;
+          room--;
+          deliver(write);
+          write.written();
+        }
+      };
+      return (frame: Pwf3Frame, consumed?: () => void) => new Promise<void>((written, reject) => {
+        up.signal.addEventListener("abort", () => reject(new Error("Link dropped")), { once: true });
+        waiting.push({ frame, consumed, written });
+        flush();
+      });
+    };
+    const session = (peer: string, sendStream: ReturnType<typeof credited>) => ({
       peer, sessionBindingId: Buffer.alloc(32), signal: up.signal, close: () => { closed.push(peer); up.abort(); },
       features: Pwf3CoreFeature.CORE_STREAM_RELAY, profiles: new Map([[10, 1]]), allocateRpcId: () => ++rpc,
       scopes: 64n, receiveScopes: 64n, peerReceiveScopes: 64n, streamSignal: () => up.signal,
-      retireDirectStream: vi.fn(), discardQueuedRealtime: vi.fn(), sendStream: async (frame: Pwf3Frame) => send(frame),
+      retireDirectStream: vi.fn(), discardQueuedRealtime: vi.fn(), sendStream,
     } as unknown as Session);
     // A session closes when a lane handler fails.
-    const toOwner = lane("to owner", (frame: Pwf3Frame) =>
+    const toOwner = credited("to owner", frame =>
       owner.streams(frame, up.signal, sides.owner).catch(() => sides.owner.close()));
-    const toViewer = lane("to viewer", (frame: Pwf3Frame) =>
+    const toViewer = credited("to viewer", frame =>
       viewer.streams(frame, up.signal, sides.viewer).catch(() => sides.viewer.close()));
     const sides = { up, viewer: session("owner", toOwner), owner: session("viewer", toViewer) };
     link = sides;
@@ -214,6 +255,7 @@ async function replay(steps: readonly Step[], later: Later, drain: (done: () => 
       await later("start");
       const tag = `${index};`;
       if (step === "output") shell.emit(tag);
+      else if (step === "burst") for (let frame = 0; frame < 6; frame++) shell.emit(tag);
       else if (step === "drop") {
         // Input on the old link can be lost with it, but is never repeated.
         earlier = [...earlier, ...accepted];
@@ -244,8 +286,13 @@ async function replay(steps: readonly Step[], later: Later, drain: (done: () => 
     if (ended) expect(steps.some(step => step === "exit" || step === "close")).toBe(true);
     let quiet = 0;
     await drain(() => ++quiet > 40);
+    // The exit waits for a backlog. Stay far below the time after which the
+    // owner calls the viewer stalled, or that would hide a lost frame.
+    if (ended) await drain(() => ++quiet > 2_000 || (!busy().viewer && !busy().owner));
+    quiet = 0;
+    await drain(() => ++quiet > 40);
     return { closed: [...closed], reattaches: reattaches.count, pane, shell, accepted, earlier, dropped: steps.includes("drop"), rejected,
-      offline: !steps.some(step => step === "output" || step === "drop" || step === "close"), busy: busy(), ended };
+      reported: steps.includes("exit") && !steps.some(step => step === "drop" || step === "close"), busy: busy(), ended };
   } finally {
     // Shutdown waits for the terminal parser, so time has to keep moving.
     let disposed = false;
@@ -256,14 +303,14 @@ async function replay(steps: readonly Step[], later: Later, drain: (done: () => 
 }
 
 function check(result: Awaited<ReturnType<typeof replay>>, failures = 0) {
-  const { pane, shell, accepted, earlier, dropped, offline, rejected, busy, ended } = result;
+  const { pane, shell, accepted, earlier, dropped, reported, rejected, busy, ended } = result;
   expect(result.closed).toEqual([]);
   expect(new Set(shell.inputs).size).toBe(shell.inputs.length);
   if (ended) {
     expect(busy).toEqual({ viewer: false, owner: false });
-    // Output on a live stream can still lose a race with the exit, so this
-    // covers only what the recovery owes: everything printed offline.
-    if (offline) expect(pane.seq).toBe(shell.seq);
+    // The link can drop before the exit crosses it, and a closed pane has no
+    // use for the rest. Any other exit is shown once, after all the output.
+    if (reported) expect(pane.exits).toEqual([{ shown: shell.seq, printed: shell.seq }]);
     return;
   }
   const inputs = shell.inputs.filter(tag => !earlier.includes(tag));
@@ -272,7 +319,7 @@ function check(result: Awaited<ReturnType<typeof replay>>, failures = 0) {
 }
 
 it("keeps a reattaching terminal's input, output and streams whole", async () => {
-  const steps = fc.array(fc.constantFrom<Step>("input", "resize", "output", "drop", "reroute", "exit", "close"), { minLength: 1, maxLength: 5 });
+  const steps = fc.array(fc.constantFrom<Step>("input", "resize", "output", "burst", "drop", "reroute", "exit", "close"), { minLength: 1, maxLength: 5 });
   await fc.assert(fc.asyncProperty(fc.scheduler(), steps, fc.constantFrom(0, 1), fc.constantFrom(1, 5, 20), async (scheduler, next, failures, perMillisecond) => {
     Object.assign(clock, { turns: 0, perMillisecond });
     check(await replay(next, label => scheduler.schedule(Promise.resolve(), label),
@@ -345,6 +392,89 @@ it("leaves no stream behind when the exit overtakes the reattach response", asyn
     await turn();
   };
   check(await replay(["input", "exit"], later, turns));
+});
+
+it("shows everything a shell printed before its exit", async () => {
+  let starts = 0;
+  // The burst and the exit come once the terminal has recovered.
+  const later = async (label: string) => {
+    const hops = label === "start" ? 20 + starts++ : 1;
+    for (let hop = 0; hop < hops; hop++) await turn();
+  };
+  check(await replay(["burst", "exit"], later, turns));
+});
+
+it("leaves no stream behind when the shell exits as its owner answers a reattach", async () => {
+  const { owner, pane, shell, pty, connect, drop, busy, dispose } = await network(turn);
+  const opened = pty().open(open);
+  for (let hop = 0; hop < 20; hop++) await turn();
+  await opened;
+  const snapshot = owner.snapshot.bind(owner);
+  vi.spyOn(owner, "snapshot").mockImplementation(async (...request) => {
+    const answer = await snapshot(...request);
+    shell.exit();
+    return answer;
+  });
+  drop();
+  connect();
+  for (let hop = 0; hop < 40; hop++) await turn();
+  expect(pane.exits).toHaveLength(1);
+  expect(busy()).toEqual({ viewer: false, owner: false });
+  await dispose();
+});
+
+it("shows output that arrived ahead of the attach reply its shell's exit overtook", async () => {
+  let starts = 0;
+  let responses = 0;
+  // The second reply is the reattach. Output and exit cross the link first.
+  const later = async (label: string) => {
+    const hops = label === "start" ? [1, 20, 30][starts++]! : label === "response" && ++responses === 2 ? 60 : 1;
+    for (let hop = 0; hop < hops; hop++) await turn();
+  };
+  check(await replay(["input", "output", "exit"], later, turns));
+});
+
+it("does not keep a finished shell for a viewer whose link dropped", async () => {
+  let stalled = false;
+  const later = (label: string) => stalled && label === "to viewer credit" ? new Promise(() => {}) : turn();
+  // The reap comes too late to end it instead.
+  const { owner, shell, pty, drop, dispose } = await network(later, 0, 1_000);
+  const opened = pty().open(open);
+  for (let hop = 0; hop < 20; hop++) await turn();
+  const { sessionId } = await opened;
+  stalled = true;
+  // Both are on the link, so no queued write is left to report the drop.
+  shell.emit("x");
+  shell.emit("x");
+  await turn();
+  shell.exit();
+  drop();
+  for (let hop = 0; hop < 20; hop++) await turn();
+  // Saved history, not a live session that still waits.
+  await expect(owner.list("viewer", open)).resolves.toEqual([expect.objectContaining({ sessionId, status: "exited" })]);
+  await dispose();
+});
+
+it("ends a finished shell whose viewer stopped returning credit", async () => {
+  let stalled = false;
+  const later = (label: string) => stalled && label === "to viewer credit" ? new Promise(() => {}) : turn();
+  const { pane, shell, pty, busy, dispose } = await network(later);
+  const opened = pty().open(open);
+  for (let hop = 0; hop < 20; hop++) await turn();
+  await opened;
+  stalled = true;
+  for (let frame = 0; frame < 6; frame++) shell.emit("x");
+  shell.exit();
+  for (let hop = 0; hop < 20; hop++) await turn();
+  vi.advanceTimersByTime(FEDERATION_PTY_REAP_GRACE_MS - 100);
+  for (let hop = 0; hop < 20; hop++) await turn();
+  expect(pane.exits).toEqual([]);
+  expect(busy().owner).toBe(true);
+  vi.advanceTimersByTime(100);
+  for (let hop = 0; hop < 20; hop++) await turn();
+  expect(pane.exits).toHaveLength(1);
+  expect(busy()).toEqual({ viewer: false, owner: false });
+  await dispose();
 });
 
 // One read for the keystrokes and one for the reconnect notice.

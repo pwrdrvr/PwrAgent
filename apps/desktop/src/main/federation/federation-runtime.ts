@@ -8743,7 +8743,11 @@ export class DesktopFederationRuntime {
     }
     if (event.kind === "exit" && typeof event.params?.sessionId === "string") {
       this.dropTerminalRecovery(JSON.stringify([originInstanceId, event.params.sessionId]));
-      this.application?.terminalExited(originInstanceId, event.params.sessionId, "viewer");
+      const settled = this.application?.terminalExited(originInstanceId, event.params.sessionId, "viewer");
+      if (settled) {
+        void settled.then(() => this.emitRemotePtyEvent(event));
+        return true;
+      }
     }
     this.emitRemotePtyEvent(event);
     return true;

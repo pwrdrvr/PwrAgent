@@ -18,6 +18,7 @@ import {
   registerFederationPtyHandlers,
   type FederationPtyOutputParams,
   type FederationPtyProcess,
+  type RawOutput,
 } from "../federation/federation-pty-service";
 import { FederationRouter } from "../federation/federation-router";
 import { PTY_RESIZE_INTERVAL_MS } from "../terminal/pty-resize";
@@ -654,6 +655,38 @@ describe("FederationPtyService reaping", () => {
       { sessionId, seq: 1, dataBase64: Buffer.from("done").toString("base64") },
       expect.objectContaining({ sessionId, exitCode: null }),
     ]);
+  });
+
+  it("leaves an ended shell alone while its exit waits for the viewer", async () => {
+    const { pty, sent, service } = createHarness();
+    const drain = Promise.withResolvers<void>();
+    let outstanding = true;
+    const output: RawOutput = () => {};
+    output.drained = () => outstanding ? drain.promise : undefined;
+    const { sessionId } = await service.open("peer-a", OPEN_REQUEST, output);
+    pty.emitData("done");
+    const writes = pty.written.length;
+    const resizes = pty.resizes.length;
+    pty.emitExit(3);
+    service.input("peer-a", { sessionId, dataBase64: Buffer.from("late").toString("base64") });
+    service.resize("peer-a", { sessionId, cols: 100, rows: 40 });
+    expect([pty.written.length, pty.resizes.length]).toEqual([writes, resizes]);
+    await expect(service.snapshot("peer-a", { sessionId })).resolves.toMatchObject({ status: "exited" });
+    expect(sent).toEqual([]);
+    outstanding = false;
+    drain.resolve();
+    await vi.waitFor(() => expect(sent.map(({ params }) => params)).toEqual([{ sessionId, exitCode: 3, signal: null }]));
+  });
+
+  it("does not wait for a viewer, or kill a finished shell, at shutdown", async () => {
+    const { pty, sent, service } = createHarness();
+    const output: RawOutput = () => {};
+    output.drained = () => new Promise(() => {});
+    const { sessionId } = await service.open("peer-a", OPEN_REQUEST, output);
+    pty.emitExit(3);
+    await service.disposeAll();
+    expect(pty.killed).toBe(false);
+    expect(sent.map(({ params }) => params)).toEqual([{ sessionId, exitCode: 3, signal: null }]);
   });
 
   it("keeps a chatty shell running after recovery", async () => {
