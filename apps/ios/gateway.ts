@@ -169,12 +169,15 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
   }
 
   function invalidate(error: ReadError) {
-    // A binding change can reach the stream or an outstanding continuation
-    // first. Fence the other response and never reuse the old projection.
+    // A binding change can reach the stream or an outstanding read first.
+    // Fence the other response and never reuse the old projection.
     port.invalidate();
     view = undefined;
     depth = 1;
-    if ((viewer.scopes & 3) !== 3 || rebuilding) return port.fail(error);
+    // This phone lost access only if its own grant did. Otherwise a computer
+    // behind the gateway came, went or changed access. A second change can
+    // arrive before the rebuild settles, so that reconnects with backoff.
+    if ((viewer.scopes & 3) !== 3) return port.fail(error);
     rebuild();
   }
 
@@ -234,8 +237,10 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
         || error.code === WireErrorCode.ERR_PEER_REVOKED)) return port.fail(error);
       if (current !== generation) return;
       if (prior && error instanceof ReadError && error.code === WireErrorCode.ERR_SCOPE_DENIED) invalidate(error);
-      else if (prior && error instanceof ReadError && error.code === WireErrorCode.ERR_CURSOR_EXPIRED) {
-        if (prior === view) rebuild();
+      else if (error instanceof ReadError && error.code === WireErrorCode.ERR_CURSOR_EXPIRED) {
+        // The computers changed under a fresh head. Its rows are not current.
+        if (!prior) invalidate(error);
+        else if (prior === view) rebuild();
       } else port.fail(error);
     } finally {
       reading = false;

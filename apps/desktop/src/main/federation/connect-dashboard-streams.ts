@@ -124,8 +124,11 @@ export class DashboardStreams {
     this.views.set(device, view);
     try {
       const result = await this.aggregate.read(phone, request, signal, capture, view.history);
-      if (result.ok && this.views.get(device) !== view) return failure(E.ERR_SCOPE_DENIED);
-      return result;
+      if (result.ok ? this.views.get(device) === view : result.error.code !== E.ERR_SCOPE_DENIED) return result;
+      // The binding changed during this read, so its rows must not leave. It
+      // is a refusal only if the phone has no authority now. A computer that
+      // came or went leaves the page stale, and the phone may read again.
+      return failure(this.aggregate.binding(phone) ? E.ERR_CURSOR_EXPIRED : E.ERR_SCOPE_DENIED);
     } finally {
       if (!view.history.revision) this.drop(view);
     }

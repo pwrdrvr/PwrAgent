@@ -175,13 +175,22 @@ function displayName(host: Computer) {
 
 // A gateway names the other computers it may show. Two can share a name, and
 // a computer can have none, so fall back to a stable part of its identity.
+// Count names once per list. Every row on screen asks for its computer's name.
+const remoteNames = new WeakMap<Map<string, RemoteOwner>, Map<string, number>>();
 function remoteName(host: Computer, id: string, owners?: Map<string, RemoteOwner>) {
   const name = safeName(owners?.get(id)?.name);
   const short = id.slice(-6);
-  if (!name) return "Computer · " + short;
-  const taken = name === displayName(host)
-    || [...owners!].some(([other, owner]) => other !== id && safeName(owner.name) === name);
-  return taken ? name + " · " + short : name;
+  if (!owners || !name) return "Computer · " + short;
+  let uses = remoteNames.get(owners);
+  if (!uses) {
+    uses = new Map();
+    for (const owner of owners.values()) {
+      const used = safeName(owner.name);
+      if (used) uses.set(used, (uses.get(used) ?? 0) + 1);
+    }
+    remoteNames.set(owners, uses);
+  }
+  return name === displayName(host) || uses.get(name)! > 1 ? name + " · " + short : name;
 }
 
 // At most 32 paired computers. Resolve collisions once per name change,

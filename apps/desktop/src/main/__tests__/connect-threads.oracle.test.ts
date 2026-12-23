@@ -14,6 +14,8 @@ import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import {
   createThreadDispatch, openViewer, readHistory, ReadError, todoResolveDispatch, transcriptItems, turnDispatch, tuple,
 } from "../../../../../packages/federation/relay/viewer";
+import { gatewaySession, type GatewayWindow } from "../../../../../apps/ios/gateway";
+import type { Computer as Pairing } from "../../../../../apps/ios/dashboard";
 import type { ConnectThreadOwner } from "../federation/connect-threads";
 import { ConnectReads } from "../federation/connect-reads";
 import { bindApplication } from "../federation/pwf3-application";
@@ -45,11 +47,14 @@ async function computer(id: string) {
   const connectBridge = new ConnectBridge();
   const receipts = new Map<string, DurableTurnReceipt>();
   const submitted: string[] = [];
-  const state = { text: "Hello from " + id, listed: true, changed: () => {} };
+  const state = { text: "Hello from " + id, listed: true, changed: () => {}, indexed: async () => {} };
   const owner: ConnectThreadOwner = {
-    index: async () => ({ directories: [], threads: state.listed ? [{
-      id: thread.id, source: "codex", title: id, linkedDirectories: [], inbox: { inInbox: false },
-    }] : [] }) as unknown as NavigationQueryIndex,
+    async index() {
+      await state.indexed();
+      return { directories: [], threads: state.listed ? [{
+        id: thread.id, source: "codex", title: id, linkedDirectories: [], inbox: { inInbox: false },
+      }] : [] } as unknown as NavigationQueryIndex;
+    },
     read: async () => ({ replay: {
       messages: [{ id: "m", role: "assistant", text: state.text }], pagination: { hasPreviousPage: false },
     } }) as unknown as Awaited<ReturnType<ConnectThreadOwner["read"]>>,
@@ -474,3 +479,84 @@ it("refuses a phone origin the authenticated gateway did not attest", async () =
     expect(reply.frameType, String(index)).toBe(allowed ? 2 : 3);
   }
 });
+
+it("keeps one stalled computer's reads from using up another computer's", async () => {
+  const { gateway, reads, owners: [stalled, other], active } = await connected();
+  stalled!.owner.read = () => new Promise(() => {});
+  const phones = [active, await phone(gateway, reads, 7n)];
+  // Each call holds a slot until its own deadline.
+  for (const { viewer } of phones) for (let i = 0; i < 4; i++) {
+    void viewer.read("thread.history", tuple(tuple(thread.id, thread.backend), 10), stalled!.id).catch(() => {});
+  }
+  const third = await phone(gateway, reads, 7n);
+  await vi.waitFor(async () => expect(await code(readHistory(third.viewer, { ...thread, remote: stalled!.id }))).toBe(E.ERR_OVERLOADED_BUSY));
+  expect(await code(readHistory(third.viewer, { ...thread, remote: other!.id }))).toBe(0);
+});
+
+it("shows every character of a long message, whatever script it uses", async () => {
+  const { owners: [owner], active } = await connected();
+  // The owner cuts a message into segments of at most 10,000 UTF-16 units.
+  const unit = fc.constantFrom("a", "é", "日", "😀", "\ud800");
+  await fc.assert(fc.asyncProperty(fc.array(unit, { minLength: 1, maxLength: 5 }), fc.integer({ min: 1, max: 14000 }), async (units, length) => {
+    const text = owner!.state.text = units.join("").repeat(Math.ceil(length / units.length)).slice(0, length);
+    const rows = transcriptItems((await readHistory(active.viewer, { ...thread, remote: owner!.id })).get(1));
+    expect(rows.map(row => row.get(3) === text.toWellFormed())).toEqual([true]);
+  }), { numRuns: Number(process.env.MBT_RUNS ?? 5), examples: [[["é"], 10001], [["a", "😀"], 10001]] });
+});
+
+const move = fc.constantFrom("connect" as const, "disconnect" as const, "read" as const);
+/** The phone's own list code. A computer may come or go at any step of a read. */
+async function follow(moves: readonly ("connect" | "disconnect" | "read")[]) {
+  const t = await topology();
+  const [owner] = t.owners;
+  t.gateway.grants.set(owner!.id, 7);
+  owner!.grants.set(t.gateway.id, 7);
+  onTestFinished(t.gateway.connectBridge.onSummaryPolicyChanged(() => t.reads.refreshDashboard()));
+  let gate = Promise.withResolvers<void>();
+  t.gateway.state.indexed = () => gate.promise;
+  const user = device();
+  const refused: number[] = [];
+  let shown: GatewayWindow | undefined, stop = false;
+  let current: Awaited<ReturnType<typeof phone>> | undefined;
+  const dial = async () => {
+    const active = current = await phone(t.gateway, t.reads, 7n, user);
+    let ended = false;
+    await gatewaySession({ id: t.gateway.id } as Pairing, active.viewer, {
+      active: () => !ended && !stop, retained: () => shown,
+      invalidate() { shown = undefined; }, publish(view) { shown = view; },
+      fail(error) {
+        ended = true;
+        // The app shows "Access removed" for this code and never retries.
+        if ((error as ReadError).code === E.ERR_SCOPE_DENIED) return void refused.push(E.ERR_SCOPE_DENIED);
+        active.close();
+        setTimeout(() => void dial(), 1);
+      },
+    }).start();
+  };
+  void dial();
+  let entry: Awaited<ReturnType<typeof link>> | undefined;
+  for (const next of moves) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+    if (next === "connect") entry ??= await link(t.gateway, owner!, 5);
+    else if (next === "disconnect") { entry?.close(); entry = undefined; }
+    else { gate.resolve(); gate = Promise.withResolvers(); }
+  }
+  gate.resolve();
+  t.gateway.state.indexed = async () => {};
+  await vi.waitFor(() => expect({ refused, listed: shown?.items.size }).toEqual({ refused: [], listed: 1 }), 3000);
+  stop = true;
+  current?.close();
+  entry?.close();
+}
+
+it("never reports lost access while computers come and go during a list read", async () => {
+  await fc.assert(fc.asyncProperty(fc.array(move, { minLength: 1, maxLength: 8 }), follow), {
+    numRuns: Number(process.env.MBT_RUNS ?? 4),
+    examples: [
+      // A computer connects during the phone's first read.
+      [["connect"]],
+      // Another change arrives while the list is being rebuilt.
+      [["read", "connect", "disconnect"]],
+    ],
+  });
+}, 20000);

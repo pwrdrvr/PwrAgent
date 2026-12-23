@@ -10,8 +10,8 @@ import { decodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { route as routeSchema } from "@pwragent/shared/contracts/pwf3-registry";
 import { deviceCallerNamespace } from "./pwf3-thread-authority";
 
-// Slots are separate from the local reads. A stalled computer must never
-// keep any phone from reading this computer's own threads.
+// Slots are separate from the local reads and counted per owner. A stalled
+// computer must never keep any phone from reading threads anywhere else.
 const maxRelayed = 8;
 
 const methods = new Set<unknown>(["thread.history", "command.dispatch", "command.receipt"] satisfies Parameters<ThreadCall>[0][]);
@@ -23,7 +23,7 @@ const methods = new Set<unknown>(["thread.history", "command.dispatch", "command
  */
 export class ConnectRelay {
   private readonly servers = new Map<Session, NativeSubscriptionServer>();
-  private active = 0;
+  private readonly active = new Map<string, number>();
 
   constructor(private readonly port: { local(): string; threads: ConnectBridge["ownerThreads"] }) {}
 
@@ -69,8 +69,10 @@ export class ConnectRelay {
     if ((mask & required) !== required) return failure(E.ERR_SCOPE_DENIED);
     const budget = Number(envelope.get(2)) - Math.ceil(performance.now() - started);
     if (!(budget > 0)) return failure(E.ERR_DEADLINE_EXCEEDED);
-    if (this.active >= maxRelayed) return failure(E.ERR_OVERLOADED_BUSY);
-    this.active++;
+    const { destination } = route;
+    const active = this.active.get(destination) ?? 0;
+    if (active >= maxRelayed) return failure(E.ERR_OVERLOADED_BUSY);
+    this.active.set(destination, active + 1);
     try {
       const reply = await owner.call(method, call.value.request, budget, signal, {
         target: route.destination, path: [phone.peer!, local], effectiveScopeMask: mask, delegatedCaller: caller,
@@ -84,7 +86,9 @@ export class ConnectRelay {
       if (current.session !== owner.session) return failure(E.ERR_PEER_DISCONNECTED);
       return reply.ok ? encodeNativeResponse(call.value, reply.value, false) : failure(reply.error.code);
     } finally {
-      this.active--;
+      const left = this.active.get(destination)! - 1;
+      if (left) this.active.set(destination, left);
+      else this.active.delete(destination);
     }
   }
 

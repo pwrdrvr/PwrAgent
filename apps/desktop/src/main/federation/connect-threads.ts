@@ -73,11 +73,14 @@ export async function readConnectHistory(owner: ConnectThreadOwner, args: Fields
   const turns = replay.messages.map(message => {
     if (Buffer.byteLength(message.text) > 262144) throw new CborSizeError();
     const items = [];
-    for (let offset = 0; offset < message.text.length || !offset;) {
-      const text = boundedText(message.text.slice(offset), 10000);
+    // Offsets on the wire count UTF-8 bytes. The phone joins a segment only
+    // where the previous one ended, and drops the rest of a message otherwise.
+    for (let at = 0, offset = 0; at < message.text.length || !at;) {
+      const text = boundedText(message.text.slice(at), 10000);
       items.push(tuple(message.id, message.role, text, connectOrigin(message.origin?.kind) ?? "local", offset));
       if (!text) break;
-      offset += text.length;
+      at += text.length;
+      offset += Buffer.byteLength(text);
     }
     return tuple(message.id, items);
   });

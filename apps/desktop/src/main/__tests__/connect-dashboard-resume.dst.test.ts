@@ -654,3 +654,20 @@ it("revokes a live stream before the next event can publish", async () => {
   expect(m.index).toHaveBeenCalledTimes(1);
   expect(await m.connect().open(initial)).toEqual([SUB_RESET]);
 });
+
+it.each([["another computer changes", E.ERR_CURSOR_EXPIRED], ["this phone loses access", E.ERR_SCOPE_DENIED]] as const)(
+  "reports why a first page is withheld when %s during the read", async (change, expected) => {
+    let reader = async () => remotePage(1);
+    const late = Promise.withResolvers<void>();
+    const m = model(() => new Map([["alpha", reader]]));
+    const load = m.index.getMockImplementation()!;
+    m.index.mockImplementationOnce(async signal => { await late.promise; return load(signal); });
+    const client = m.connect();
+    const result = expect(client.read()).rejects.toMatchObject({ code: expected });
+    if (change === "another computer changes") reader = async () => remotePage(1);
+    else (client.phone as { receiveScopes: bigint }).receiveScopes = 1n;
+    m.reads.refreshDashboard();
+    late.resolve();
+    await result;
+    m.reads.dispose();
+  });

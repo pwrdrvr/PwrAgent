@@ -1577,6 +1577,32 @@ it.each([true, false])("purges a refused view before rechecking gateway access o
   expect(follow).toHaveBeenCalledTimes(allowed ? 2 : 1);
 });
 
+// Another computer can come or go at any point of a read, more than once.
+// None of it removes this phone's access, so the list always comes back.
+it.each(["the first read", "a rebuild's read", "a rebuild's subscription"])("recovers when computers change during %s", async when => {
+  const { follow, row, snapshot } = dashboardFixture();
+  const stale = new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED);
+  const refusal = new ReadError(WireErrorCode.ERR_SCOPE_DENIED);
+  const old = () => snapshot(0, [row("a", "Remote", 1, "remote")]);
+  const page = vi.fn(async () => snapshot(2, [row("b", "Local", 1)]));
+  if (when === "the first read") page.mockRejectedValueOnce(stale);
+  else page.mockResolvedValueOnce(old());
+  if (when === "a rebuild's read") page.mockRejectedValueOnce(stale);
+  const { main, tick, opened } = await phone({ page, followDashboard: follow });
+  if (when !== "the first read") {
+    expect(main.textContent).toContain("Remote");
+    // The rebuilt page arrives, but its subscription is refused too.
+    if (when === "a rebuild's subscription") follow.mockImplementationOnce((_cursor, listener) => listener.reset(refusal));
+    follow.mock.calls[0][1].reset(refusal);
+    expect(main.querySelector(".thread")).toBeNull();
+  }
+  await tick(5000);
+  expect(main.textContent).toContain("Local");
+  expect(main.textContent).not.toContain("Remote");
+  // One stale page is reread on the same connection. A second reconnects.
+  expect(opened).toHaveLength(when === "the first read" ? 1 : 2);
+});
+
 it.each([true, false])("purges once if contributor loss races a page denial (reset first=%s)", async resetFirst => {
   const { follow, row, snapshot, more } = dashboardFixture();
   const late = Promise.withResolvers();

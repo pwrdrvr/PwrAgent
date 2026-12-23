@@ -838,7 +838,7 @@ The gateway owns one THREAD_LIST projection across the caller’s authorized fed
 
 **CONNECT v5 on verified phone ingress.** A Coverage entry for another owner may add key 3 `access` (3 to open its threads, 7 to also reply) and key 4 `name` (the gateway's own label for it, same display rules as gatewayName). Never send `access` for gatewayOwner, or for an owner that is not-responding or needs-update. Absent means summaries only. Both keys describe owners already in authorized coverage and never add one. `access` is a hint for the phone's controls and authorizes nothing (§11.3.2). A change of `access` is a contributor binding change. Older phones receive neither key.
 
-A contributor binding change invalidates the entire dashboard. On an `ERR_SCOPE_DENIED` stream reset or continuation refusal, discard the projection and replay cursor immediately. If the authenticated phone still has read grants, it may request a fresh head once under current authority. A refusal of that read is terminal. Never carry rows or observations across this boundary.
+A contributor binding change invalidates the entire dashboard. On an `ERR_SCOPE_DENIED` stream reset or continuation refusal, discard the projection and replay cursor immediately. If the authenticated phone still has read grants, it may request a fresh head once under current authority. A refusal of that read is terminal. If a contributor binding changes during a head read, discard the page. Answer `ERR_CURSOR_EXPIRED` while the phone still has authority and `ERR_SCOPE_DENIED` only when it does not. Never carry rows or observations across this boundary.
 
 ### 8.3 Single-Boundary `O(k)` Byte Budget Invariant (Fixing P0-3 & P0-10 Bailouts)
 
