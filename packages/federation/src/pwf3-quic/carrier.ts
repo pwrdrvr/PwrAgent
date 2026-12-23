@@ -4,7 +4,7 @@ import { initiateExporter, maxHelloBytes, respondExporter } from "../pwf3-crypto
 import type { Pin } from "../pwf3-crypto/index";
 import { Pwf3Codec, type Pwf3Frame } from "../pwf3/codec";
 import { protocol, unwrap } from "../pwf3-transport/mux";
-import { Session, type Established, type Options } from "../pwf3-transport/session";
+import { Session, type CarrierPath, type Established, type Options } from "../pwf3-transport/session";
 import { decodePrefix, LaneReceiver, LaneSender, prefixBytes, type Requirement } from "./lane-order";
 
 export const laneCount = 5;
@@ -14,6 +14,7 @@ export interface LaneLink {
   /** Index 0 carries lane 1. */
   streams: readonly Duplex[];
   exporter: Buffer;
+  readonly path?: CarrierPath;
   /** Settles once the connection is gone, even while a lane still holds unread data. */
   closed: Promise<unknown>;
   close(): void;
@@ -240,6 +241,7 @@ export async function bindLanes(link: LaneLink, options: Options, bind: BindOpti
     frames: {
       writable: lane => !streams[lane - 1]!.writableNeedDrain,
       write,
+      path: () => link.path,
     },
     pause() { paused = true; },
     resume() {

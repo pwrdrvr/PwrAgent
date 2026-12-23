@@ -33,7 +33,7 @@ import type { FederationGatewayConnection } from "./federation-transport";
 import type { FederationServices } from "./federation-services";
 import type { FederationPtyService, FederationPtyOpenRequest, FederationPtyCloseRequest, FederationRemotePtyOperations } from "./federation-pty-service";
 import type { CarrierConfig } from "./pwf3-carrier-host";
-import { observePwf3Session, selectPwf3Method } from "./pwf3-telemetry";
+import { carrierLabel, observePwf3Session, selectPwf3Method } from "./pwf3-telemetry";
 import { ResourceRpc, resourceMethods, type ResourceHost } from "./pwf3-resource-rpc";
 import { EnvelopeLink } from "./pwf3-envelope";
 import { Pwf3NavigationBridge } from "./pwf3-navigation-bridge";
@@ -558,7 +558,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     const { receivers } = get(session);
     const streamId = realtime.allocate(session, peer !== session.peer);
     await realtime.open(session, streamId, peer, "relay.tcp");
-    selectPwf3Method("lane4", peer === session.peer ? "direct" : "routed", "pwf3_ws");
+    selectPwf3Method("lane4", peer === session.peer ? "direct" : "routed", carrierLabel(session));
     const grant = session.streamSignal(128n, streamId);
     grant.throwIfAborted();
     const remove = () => {
@@ -716,6 +716,12 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         throw cause;
       }
     },
+    /** Open streams and unanswered requests belong to one session, so a carrier switch waits for them. */
+    busy(session: Session) {
+      const state = sessions.get(session);
+      return !!state && (state.link.busy || [state.tunnels, state.receivers, state.terminals, state.outputs, state.viewerStreams, state.ownerStreams]
+        .some(streams => streams.size > 0));
+    },
     reader(peer: string) {
       const routing = host.routing;
       const hop = routing?.next(peer);
@@ -857,7 +863,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         outputs.set(streamId, output);
         try {
           const pwf3StreamId = await realtime.open(session, streamId, peer, "relay.pty");
-          selectPwf3Method("lane4", route, "pwf3_ws");
+          selectPwf3Method("lane4", route, carrierLabel(session));
           grant.throwIfAborted();
           const result = await invoke(pwf3StreamId);
           grant.throwIfAborted();

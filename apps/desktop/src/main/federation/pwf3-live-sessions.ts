@@ -55,10 +55,12 @@ export type Pwf3ActiveSessionInfo = {
   features: string[];
   profiles: Record<string, number>;
   zstdEnabled: boolean;
+  carrier: Session["carrier"];
 };
 
 type TrackedSession = Pwf3ActiveSessionInfo & {
   signal: AbortSignal;
+  readonly path: Session["carrierPath"];
   replaced: boolean;
   detachedByStop: boolean;
 };
@@ -82,6 +84,7 @@ export class Pwf3LiveSessions {
     const current: TrackedSession = {
       signal, peerId, direction, connectedAt, sessionId: formatSessionId(session),
       features, profiles: formatPwf3Profiles(session.profiles), zstdEnabled: features.includes("zstd"),
+      carrier: session.carrier ?? "websocket", get path() { return session.carrierPath; },
       replaced: false, detachedByStop: false,
     };
     this.links.set(peerId, current);

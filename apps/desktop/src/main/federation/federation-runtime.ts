@@ -33,6 +33,7 @@ import { migrationMethod, migrationProof, restoreGatewayMigration, verifyMigrati
 import { gatewayPin, pairingAuthorities, ProductionPolicy, trustedPeerPin } from "./pwf3-production-policy";
 import { resolveActiveProfilePath } from "../profile";
 import { prepareCarrier, type CarrierConfig } from "./pwf3-carrier-host";
+import { observeQuicUpgrade, Pwf3QuicUpgrader } from "./pwf3-quic-upgrade";
 import { readRetainedTranscriptAudio } from "../app-server/transcript-audio";
 import { parseTranscriptImageUrl } from "@pwragent/shared/transcript-image-sources";
 import { deliverFileChangeDeltaParts } from "@pwragent/shared/file-change-delta-parts";
@@ -1871,8 +1872,10 @@ export class DesktopFederationRuntime {
   }
 
   private carrierAbort?: AbortController;
+  private readonly quicUpgrade = new Pwf3QuicUpgrader();
   private reviewedStarts = new AbortController();
   private migratingPwf3Client = false;
+  private replacingWithQuic = false;
   pwf3Session?: Pwf3Session;
 
   private async connectPwf3(
@@ -1908,7 +1911,7 @@ export class DesktopFederationRuntime {
         ? carrier.features | Pwf3CoreFeature.CORE_ZSTD
         : carrier.features & ~Pwf3CoreFeature.CORE_ZSTD)
       : carrier.features;
-    const result = await dialPwf3({
+    const dialOptions = {
       ...carrier, features, endpoint: options.url, pin, identity, ready: undefined, requestScopes,
       headers: options.headers,
       clientCertificate: options.clientCertificate,
@@ -1919,7 +1922,13 @@ export class DesktopFederationRuntime {
         || !/^(http|ws):/i.test(options.url),
       pins: () => desktopFederationState.read("gatewayInstanceId") === id
         && desktopFederationState.read("gatewayPublicKey") === pem ? [pin] : [],
-    }, controller.signal);
+    };
+    const prepared = await this.quicUpgrade.take(id);
+    if (!current() || controller.signal.aborted) {
+      prepared?.session.close();
+      return;
+    }
+    const result = prepared ?? await dialPwf3(dialOptions, controller.signal);
     if (!result) return;
     const { session, closed } = result;
     if (!current() || controller.signal.aborted) {
@@ -1940,6 +1949,30 @@ export class DesktopFederationRuntime {
         },
       });
       carrier.ready?.(session);
+      if (prepared) {
+        // The gateway pins the same way for either carrier. A changed pin or a
+        // stop must also reach a session that no socket of ours owns.
+        const unsubscribe = carrier.subscribePins(() => session.refresh());
+        const stop = () => session.close();
+        controller.signal.addEventListener("abort", stop, { once: true });
+        session.signal.addEventListener("abort", () => {
+          unsubscribe();
+          controller.signal.removeEventListener("abort", stop);
+        }, { once: true });
+        prepared.release();
+      } else if (carrier.quic) {
+        this.quicUpgrade.start({
+          session, pin, quic: carrier.quic,
+          options: { ...dialOptions, scopes: dialOptions.scopes & requestScopes },
+          adopt: () => {
+            if (this.stopping || this.walkEpoch !== epoch) return;
+            // The gateway may have closed the old session already.
+            if (this.pwf3Session === session) this.replacingWithQuic = true;
+            if (this.client === client) client.close();
+            else this.expediteReconnect();
+          },
+        });
+      }
       return { client, session, closed };
     } catch (error) {
       session.close();
@@ -2730,6 +2763,8 @@ export class DesktopFederationRuntime {
     this.connectionAttempt = undefined;
     for (const peer of this.shutdown.snapshot()) this.shutdown.disconnected(peer.instanceId);
     this.carrierAbort?.abort();
+    this.quicUpgrade.stop();
+    this.replacingWithQuic = false;
     this.pwf3Session = undefined;
     this.liveSessions.clear();
     this.pwf3Observability.stop();
@@ -6453,6 +6488,13 @@ export class DesktopFederationRuntime {
         );
         const carrier = this.productionCarrier;
         if (carrier) {
+          const { quicLinkPath } = getDesktopSettingsService().readFederationConfig();
+          if (quicLinkPath) {
+            if (path.isAbsolute(quicLinkPath)) {
+              carrier.quic = { command: [quicLinkPath], busy: session => this.application?.busy(session) ?? false };
+              carrier.observeQuic = observeQuicUpgrade;
+            } else log.warn("quic_link_path must be an absolute path. QUIC stays off.");
+          }
           const consume = (id: string) => {
             const pairing = this.pairingSessions;
             const open = pairing?.getSnapshot().session;
@@ -7137,7 +7179,8 @@ export class DesktopFederationRuntime {
           ...this.endpointStatuses.get(gatewayUrl),
           state: "idle",
         });
-        this.scheduleReconnect(replacingLegacyWithPwf3);
+        this.scheduleReconnect(replacingLegacyWithPwf3 || this.replacingWithQuic);
+        this.replacingWithQuic = false;
       },
       onEnvelope: (envelope) => {
         if (
@@ -7671,6 +7714,13 @@ export class DesktopFederationRuntime {
       });
     }, delayMs);
     return delayMs;
+  }
+
+  private expediteReconnect() {
+    if (!this.reconnectTimer) return;
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = undefined;
+    this.scheduleReconnect(true);
   }
 
   private installEgressPolicy(connection: FederationGatewayConnection | FederationClientWebSocketClient): void {

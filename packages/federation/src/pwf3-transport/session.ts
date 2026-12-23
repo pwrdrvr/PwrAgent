@@ -26,6 +26,14 @@ export interface Port {
 export interface FramePort {
   writable(lane: number): boolean;
   write(bytes: Buffer, frame: Pwf3Frame, method?: string): void;
+  /** The network path in use now, without addresses. */
+  path?(): CarrierPath | undefined;
+}
+
+export interface CarrierPath {
+  kind: "direct-lan" | "direct-wan" | "turn-udp";
+  rttMs: number;
+  changes: number;
 }
 
 /** Result of a carrier handshake that proved the peer's pinned identity. */
@@ -768,6 +776,14 @@ export class Session {
 
   private get protected() {
     return !!this.tx || !!this.port.frames;
+  }
+
+  get carrier() {
+    return this.port.frames ? "quic" as const : "websocket" as const;
+  }
+
+  get carrierPath() {
+    return this.port.frames?.path?.();
   }
 
   /** A carrier lane drained and can accept queued frames again. */
