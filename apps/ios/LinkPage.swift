@@ -17,11 +17,16 @@ final class LinkPage: NSObject, WKNavigationDelegate, WKUIDelegate, UIAdaptivePr
   private let closed: () -> Void
   private var listener: NWListener?
   private var starting: CheckedContinuation<Void, Error>?
+  /// The link, at the address and port the listener got.
+  private var page: URL?
+  /// Settles the JavaScript dialog that is showing.
+  private var answer: ((Bool) -> Void)?
   private var connections: [Int: NWConnection] = [:]
   /// Connections whose page finished sending, and those the computer finished.
   private var sent: Set<Int> = [], received: Set<Int> = []
   private var last = 0
   private var done = false
+  private let computer: String
   private let content = UIViewController()
   private let web: WKWebView
   private var cover: UIView?
@@ -29,6 +34,7 @@ final class LinkPage: NSObject, WKNavigationDelegate, WKUIDelegate, UIAdaptivePr
   init(id: String, link: URL, computer: String, client: @escaping Client, closed: @escaping () -> Void) {
     self.id = id
     self.link = link
+    self.computer = computer
     self.client = client
     self.closed = closed
     let configuration = WKWebViewConfiguration()
@@ -40,10 +46,7 @@ final class LinkPage: NSObject, WKNavigationDelegate, WKUIDelegate, UIAdaptivePr
     web.uiDelegate = self
     web.allowsBackForwardNavigationGestures = true
     content.view = web
-    let port = link.port.map { ":\($0)" } ?? ""
-    let host = link.host ?? "localhost"
-    content.navigationItem.title = (host.contains(":") && !host.hasPrefix("[") ? "[" + host + "]" : host) + port
-    content.navigationItem.prompt = "From " + computer
+    name(link, from: computer)
     content.navigationItem.leftBarButtonItem = UIBarButtonItem(
       systemItem: .refresh, primaryAction: UIAction { [weak self] _ in self?.reload() })
     content.navigationItem.rightBarButtonItem = UIBarButtonItem(
@@ -60,6 +63,7 @@ final class LinkPage: NSObject, WKNavigationDelegate, WKUIDelegate, UIAdaptivePr
     if target.host == "[::1]" || target.host == "::1" { target.host = "127.0.0.1" }
     target.port = Int(port.rawValue)
     guard let url = target.url else { close(); throw PageError.closed }
+    page = url
     // The bundled client keeps running only while it stays in the window, so
     // cover it with a sheet and never with a full-screen presentation.
     let sheet = UINavigationController(rootViewController: content)
@@ -205,7 +209,7 @@ final class LinkPage: NSObject, WKNavigationDelegate, WKUIDelegate, UIAdaptivePr
   private func reload() {
     guard listener != nil else { return }
     content.contentUnavailableConfiguration = nil
-    if web.url == nil { web.load(URLRequest(url: link)) } else { web.reload() }
+    if web.url == nil, let page { web.load(URLRequest(url: page)) } else { web.reload() }
   }
 
   private func stopNetwork() {
@@ -226,6 +230,7 @@ final class LinkPage: NSObject, WKNavigationDelegate, WKUIDelegate, UIAdaptivePr
     NotificationCenter.default.removeObserver(self)
     stopNetwork()
     web.stopLoading()
+    answer?(false)
     content.navigationController?.dismiss(animated: true)
     closed()
   }
@@ -258,7 +263,7 @@ final class LinkPage: NSObject, WKNavigationDelegate, WKUIDelegate, UIAdaptivePr
     // iPhone's own loopback, and the encrypted session carries it from there.
     let space = challenge.protectionSpace
     guard space.authenticationMethod == NSURLAuthenticationMethodServerTrust, let trust = space.serverTrust,
-      ["localhost", "127.0.0.1"].contains(space.host), space.port == Int(listener?.port?.rawValue ?? 0)
+      isOwn(space.host, space.port)
     else { return (.performDefaultHandling, nil) }
     return (.useCredential, URLCredential(trust: trust))
   }
@@ -270,6 +275,22 @@ final class LinkPage: NSObject, WKNavigationDelegate, WKUIDelegate, UIAdaptivePr
 
   func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
     if listener != nil { content.contentUnavailableConfiguration = nil }
+    guard let url = webView.url, let host = url.host else { return }
+    // The page may lead anywhere. Only the listener's own pages come from the computer.
+    if isOwn(host, url.port ?? (url.scheme == "https" ? 443 : 80)) { name(link, from: computer) } else { name(url, from: nil) }
+  }
+
+  /// Whether an address reaches this page's listener.
+  private func isOwn(_ host: String, _ port: Int) -> Bool {
+    guard let bound = listener?.port?.rawValue else { return false }
+    return port == Int(bound) && (host == "localhost" || host.hasSuffix(".localhost") || host == "127.0.0.1")
+  }
+
+  private func name(_ url: URL, from computer: String?) {
+    let port = url.port.map { ":\($0)" } ?? ""
+    let host = url.host ?? "localhost"
+    content.navigationItem.title = (host.contains(":") && !host.hasPrefix("[") ? "[" + host + "]" : host) + port
+    content.navigationItem.prompt = computer.map { "From " + $0 } ?? "Another website"
   }
 
   func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
@@ -289,10 +310,15 @@ final class LinkPage: NSObject, WKNavigationDelegate, WKUIDelegate, UIAdaptivePr
 
   private func ask(_ message: String, cancel: Bool) async -> Bool {
     guard !done, content.viewIfLoaded?.window != nil, content.presentedViewController == nil else { return false }
-    return await withCheckedContinuation { answer in
+    return await withCheckedContinuation { waiting in
+      // Closing the page takes the dialog away without pressing a button.
+      answer = { [weak self] value in
+        self?.answer = nil
+        waiting.resume(returning: value)
+      }
       let alert = UIAlertController(title: content.navigationItem.title, message: message, preferredStyle: .alert)
-      if cancel { alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in answer.resume(returning: false) }) }
-      alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in answer.resume(returning: true) })
+      if cancel { alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { [weak self] _ in self?.answer?(false) }) }
+      alert.addAction(UIAlertAction(title: "OK", style: .default) { [weak self] _ in self?.answer?(true) })
       content.present(alert, animated: true)
     }
   }

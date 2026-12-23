@@ -122,8 +122,10 @@ All viewers and threads share one scan, at most every ten seconds.
 | Linux and Outposts | Reads `/proc`. Starts no process |
 | Windows | Not supported. Links and declarations still work |
 
-At most six `lsof` starts per minute, and none with no viewer. It writes nothing
-to SQLite.
+At most six `lsof` starts per minute, and none with no viewer. Opening or stopping
+needs a fresh scan, and requests that arrive together share one. A failed scan
+keeps the last list. It writes nothing to SQLite. A viewer waits 1.5 seconds for
+the servers, then shows the declared ports and adds the servers when they arrive.
 
 **Permission.** Another machine needs the owner's Allow port forwarding to list,
 forward, or stop a server. Without it the list is empty and starts no scan. The
@@ -131,7 +133,8 @@ machine's own operator always sees them and can stop them.
 
 **Stop Server** names the process ID and start time from the listing. The owner
 scans again and signals only if the same process, with the same start time,
-still listens on that port for that thread. Otherwise nothing is signalled.
+still listens on that port for that thread. Otherwise nothing is signalled. When
+the owner cannot check that a live process stopped listening, it says so.
 
 ## Wire protocol v1
 
@@ -257,7 +260,10 @@ releases the lease when the page closes, the phone disconnects or is revoked, or
 45 seconds pass without a request. **Ports** shows the lease as **iPhone**.
 
 On the phone, a listener on `127.0.0.1` takes the server's own port when it can,
-and a separate web view without stored data loads the page through it.
+and a separate web view without stored data loads the page through it. The
+bundled client numbers a connection when the page first sends on it, because
+WebKit opens spare ones and uses them in any order. The title names the computer
+only while the page comes from that listener, and any other site by its host.
 
 ## Familiar port-forwarding terminology
 

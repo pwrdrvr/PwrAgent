@@ -171,6 +171,22 @@ describe("a page behind an iPhone's localhost link", () => {
     expect(reply).toBe(createHash("sha256").update(sent).digest("hex"));
   });
 
+  it("serves connections in whatever order the page first uses them", async () => {
+    const echo = createServer((socket) => { socket.on("error", () => {}); socket.pipe(socket); });
+    const opened = await page(await setup(), await listen(echo));
+    const clients: Socket[] = [];
+    for (let count = 0; count < 4; count++) {
+      const client = connect(opened.port, "127.0.0.1");
+      clients.push(client);
+      await once(client, "connect");
+    }
+    for (const client of [2, 0, 3, 1].map((index) => clients[index]!)) {
+      client.write("hello " + clients.indexOf(client));
+      expect(String((await once(client, "data"))[0])).toBe("hello " + clients.indexOf(client));
+      client.destroy();
+    }
+  });
+
   it("pauses a connection the page is not reading, while others go on", async () => {
     let written = 0;
     const web = createHttpServer((request, response) => {

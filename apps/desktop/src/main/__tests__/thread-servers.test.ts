@@ -4,6 +4,7 @@ import {
   marksIn, owningMarks, parseLsof, parseProcNetTcp, parsePs, ThreadServers,
   type Listener, type ProcessRow, type ServerProbe,
 } from "../federation/thread-servers";
+import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 
 const APP = 100;
 const thread = { backend: "codex" as const, threadId: "thread-a" };
@@ -197,6 +198,79 @@ describe("ThreadServers", () => {
     const { servers, state } = running();
     state.onSignal = () => undefined;
     await expect(servers.stop(thread, "200:start-200", 3000)).rejects.toThrow("did not stop");
+  });
+
+  it("does not report a stop it could not check", async () => {
+    const { servers, probe, state } = running();
+    state.onSignal = () => { probe.listeners.mockRejectedValueOnce(new Error("lsof timed out")); };
+    await expect(servers.stop(thread, "200:start-200", 3000)).rejects.toThrow("could not check");
+    // An exited process needs no scan to prove it stopped, and its row goes too.
+    state.onSignal = () => { state.listeners = []; probe.listeners.mockRejectedValueOnce(new Error("lsof timed out")); };
+    await servers.stop(thread, "200:start-200", 3000);
+    await expect(servers.list(thread)).resolves.toEqual([]);
+  });
+
+  it("keeps showing the servers it knew when a later scan fails", async () => {
+    const { servers, probe, state } = running();
+    const before = await servers.list(thread);
+    probe.listeners.mockRejectedValueOnce(new Error("lsof timed out"));
+    state.clock.now += 10_000;
+    await expect(servers.list(thread)).resolves.toEqual(before);
+  });
+
+  it.each([4, 8, 16])("checks %i links tapped together with two scans, not one each", async (count) => {
+    const { servers, probe } = running();
+    const listing = servers.list(thread);
+    const answers = await Promise.all(Array.from({ length: count }, () => servers.listens(thread, 3000)));
+    expect(answers).toEqual(answers.map(() => true));
+    await listing;
+    expect([probe.listeners.mock.calls.length, probe.processes.mock.calls.length]).toEqual([2, 2]);
+  });
+
+  it("scans again for links tapped together after an earlier pair", async () => {
+    const { servers, state } = running();
+    const pair = () => Promise.all([servers.listens(thread, 3000), servers.listens(thread, 3000)]);
+    await expect(pair()).resolves.toEqual([true, true]);
+    state.listeners = [];
+    await expect(pair()).resolves.toEqual([false, false]);
+  });
+
+  it("vouches only for a port that was up at some moment after it was asked", async () => {
+    await fc.assert(fc.asyncProperty(fc.scheduler(), fc.array(fc.constantFrom("listens" as const, "list" as const, "toggle" as const),
+      { minLength: 2, maxLength: 16, size: "max" }), async (scheduler, steps) => {
+      const { servers, probe, state } = running();
+      const all = state.listeners;
+      // Each value the port had, with the first moment it had it.
+      const history: { at: number; up: boolean }[] = [{ at: 0, up: true }];
+      let tick = 0, waiting = 0;
+      probe.listeners.mockImplementation(async () => {
+        const seen = await scheduler.schedule(Promise.resolve().then(() => state.listeners), "lsof");
+        return seen;
+      });
+      probe.processes.mockImplementation(async () => {
+        await scheduler.schedule(Promise.resolve(), "ps");
+        return table(row(APP, 1, APP), ...state.rows);
+      });
+      for (const step of steps) {
+        tick += 1;
+        if (step === "toggle") {
+          const up = !history.at(-1)!.up;
+          history.push({ at: tick, up });
+          state.listeners = up ? all : [];
+        } else if (step === "list") void servers.list(thread);
+        else {
+          const asked = tick;
+          waiting += 1;
+          void servers.listens(thread, 3000).then((answer) => {
+            waiting -= 1;
+            const during = history.filter(({ at }, index) => at <= tick && (history[index + 1]?.at ?? Infinity) > asked);
+            expect(during.map(({ up }) => up)).toContain(answer);
+          });
+        }
+        if (scheduler.count()) await scheduler.waitOne();
+      }
+      await drainSchedulerUntil(scheduler, () => waiting === 0);
+    }), { numRuns: dstRunCount(5) });
   });
 
   it("lists nothing when a scan fails, and recovers on the next", async () => {

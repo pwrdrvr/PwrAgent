@@ -24,6 +24,9 @@ export type NativePage = {
 
 type Item = { stream: number; data?: Uint8Array; end?: true; reset?: true; hold?: boolean };
 type Stream = {
+  /** Swift's number for the connection, and the one the computer knows it by. */
+  readonly id: number;
+  readonly wire: number;
   /** Bytes from the computer that the page has not taken yet. */
   queued: number;
   holding: boolean;
@@ -51,6 +54,9 @@ function wire({ stream, data, end, reset, hold }: Item) {
  */
 export class LinkPage {
   private readonly streams = new Map<number, Stream>();
+  private readonly wires = new Map<number, Stream>();
+  /** Connections this side ended. Swift may still hand over a read that it had begun. */
+  private readonly ended = new Set<number>();
   private readonly outgoing: { item: Item; done?: () => void }[] = [];
   private pushing = false;
   private last = 0;
@@ -65,20 +71,25 @@ export class LinkPage {
   async receive(id: number, data: Uint8Array | undefined, end: boolean): Promise<void> {
     if (this.stopped) return;
     let stream = this.streams.get(id);
-    // Numbers only grow. A late one belongs to a connection that has ended.
-    if (!stream && id <= this.last) return;
-    this.last = Math.max(this.last, id);
-    if (!stream) this.streams.set(id, stream = { queued: 0, holding: false, sent: false, received: false, writing: Promise.resolve() });
+    if (this.ended.has(id)) return;
+    if (!stream) {
+      // WebKit opens spare connections and uses them in any order. The
+      // computer needs growing numbers, so number each at its first bytes.
+      stream = { id, wire: ++this.last, queued: 0, holding: false, sent: false, received: false, writing: Promise.resolve() };
+      this.streams.set(id, stream);
+      this.wires.set(stream.wire, stream);
+    }
     if (stream.sent) return;
+    const { wire } = stream;
     let last: Promise<void> | undefined;
     for (let at = 0; data && at < data.length; at += CHUNK_BYTES) {
-      const item: Item = { stream: id, data: data.slice(at, at + CHUNK_BYTES) };
+      const item: Item = { stream: wire, data: data.slice(at, at + CHUNK_BYTES) };
       last = new Promise(done => { this.outgoing.push({ item, done }); });
     }
     if (end) {
       stream.sent = true;
-      last = new Promise(done => { this.outgoing.push({ item: { stream: id, end: true }, done }); });
-      this.settle(id, stream);
+      last = new Promise(done => { this.outgoing.push({ item: { stream: wire, end: true }, done }); });
+      this.settle(stream);
     }
     void this.push();
     await last;
@@ -87,8 +98,18 @@ export class LinkPage {
 
   /** The page dropped a connection. */
   reset(id: number): void {
-    if (this.stopped || !this.streams.delete(id)) return;
-    this.queue({ stream: id, reset: true });
+    const stream = this.streams.get(id);
+    if (!stream) return;
+    this.forget(stream);
+    this.queue({ stream: stream.wire, reset: true });
+  }
+
+  private forget(stream: Stream): void {
+    this.streams.delete(stream.id);
+    this.wires.delete(stream.wire);
+    this.ended.add(stream.id);
+    // A read that waits for the computer must end with its connection.
+    stream.pause?.resolve();
   }
 
   close(): void {
@@ -99,8 +120,7 @@ export class LinkPage {
 
   private stop(): void {
     this.stopped = true;
-    for (const { pause } of this.streams.values()) pause?.resolve();
-    this.streams.clear();
+    for (const stream of [...this.streams.values()]) this.forget(stream);
     for (const { done } of this.outgoing.splice(0)) done?.();
   }
 
@@ -115,8 +135,8 @@ export class LinkPage {
     void this.push();
   }
 
-  private settle(id: number, stream: Stream): void {
-    if (stream.sent && stream.received && !stream.queued && this.streams.get(id) === stream) this.streams.delete(id);
+  private settle(stream: Stream): void {
+    if (stream.sent && stream.received && !stream.queued) this.forget(stream);
   }
 
   private async push(): Promise<void> {
@@ -157,14 +177,13 @@ export class LinkPage {
   }
 
   private deliver(item: Map<number, DetCbor>): void {
-    const id = item.get(1) as number;
-    const stream = this.streams.get(id);
-    // A connection the page already dropped.
+    // A connection the page already dropped has no stream.
+    const stream = this.wires.get(item.get(1) as number);
     if (!stream) return;
+    const { id, wire } = stream;
     const data = item.get(2);
     if (item.get(4)) {
-      this.streams.delete(id);
-      stream.pause?.resolve();
+      this.forget(stream);
       void this.native.reset(id).catch(() => {});
       return;
     }
@@ -177,25 +196,28 @@ export class LinkPage {
       stream.queued += data.length;
       if (!stream.holding && stream.queued > HOLD_BYTES) {
         stream.holding = true;
-        this.queue({ stream: id, hold: true });
+        this.queue({ stream: wire, hold: true });
       }
-      this.write(id, stream, async () => {
+      this.write(stream, async () => {
         await this.native.write(id, data);
         stream.queued -= data.length;
-        if (stream.holding && stream.queued < CHUNK_BYTES && this.streams.get(id) === stream) {
+        if (stream.holding && stream.queued < CHUNK_BYTES && this.wires.has(wire)) {
           stream.holding = false;
-          this.queue({ stream: id, hold: false });
+          this.queue({ stream: wire, hold: false });
         }
       });
     }
     if (item.get(3)) {
-      this.write(id, stream, () => this.native.end(id));
+      this.write(stream, () => this.native.end(id));
       stream.received = true;
     }
-    this.settle(id, stream);
+    this.settle(stream);
   }
 
-  private write(id: number, stream: Stream, work: () => Promise<unknown>): void {
-    stream.writing = stream.writing.then(work).then(() => this.settle(id, stream), () => this.reset(id));
+  private write(stream: Stream, work: () => Promise<unknown>): void {
+    stream.writing = stream.writing.then(work).then(() => this.settle(stream), () => {
+      this.reset(stream.id);
+      void this.native.reset(stream.id).catch(() => {});
+    });
   }
 }

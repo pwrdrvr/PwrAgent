@@ -1153,4 +1153,60 @@ describe("federation thread-services IPC cancellation", () => {
       await harness.close();
     }
   });
+
+  it("never shows a stopped server again from a list asked for before the stop", async () => {
+    const harness = createHarness();
+    const event = makeSender(1);
+    const server = { serverId: "200:start", port: 3000, command: "node" };
+    const lists: PromiseWithResolvers<unknown>[] = [];
+    let stopped = false;
+    vi.spyOn(harness.internals, "rpcFor").mockReturnValue({
+      request: async <T>({ method }: { method: string; params: unknown }): Promise<T> => {
+        if (method === FEDERATION_SERVICE_METHODS.stopServer) stopped = true;
+        if (method !== FEDERATION_SERVICE_METHODS.listServers) return [] as T;
+        if (stopped) return [] as T;
+        const list = Promise.withResolvers<unknown>();
+        lists.push(list);
+        return await list.promise as T;
+      },
+    });
+    const target = { viewId: "view-1", backend: "codex" as const, threadId: "thread-1", instanceId: REMOTE_OWNER };
+    const watch = () => harness.handleCall(event, { action: "watch", ...target, discover: true });
+    try {
+      const polling = watch();
+      await vi.waitFor(() => expect(lists).toHaveLength(1));
+      await expect(harness.handleCall(event, { action: "stop_server", ...target, serverId: server.serverId, port: server.port }))
+        .resolves.toMatchObject({ servers: [] });
+      lists[0]!.resolve([server]);
+      await polling;
+      await expect(watch()).resolves.toMatchObject({ servers: [] });
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it("shows declared ports without waiting for an owner that is slow to find servers", async () => {
+    const harness = createHarness();
+    const event = makeSender(1);
+    const server = { serverId: "200:start", port: 3000, command: "node" };
+    const list = Promise.withResolvers<unknown>();
+    const asked = vi.fn();
+    vi.spyOn(harness.internals, "rpcFor").mockReturnValue({
+      request: async <T>({ method }: { method: string; params: unknown }): Promise<T> => {
+        if (method !== FEDERATION_SERVICE_METHODS.listServers) return [] as T;
+        asked();
+        return await list.promise as T;
+      },
+    });
+    const target = { viewId: "view-1", backend: "codex" as const, threadId: "thread-1", instanceId: REMOTE_OWNER };
+    const watch = () => harness.handleCall(event, { action: "watch", ...target, discover: true });
+    try {
+      await expect(watch()).resolves.toEqual({ services: [], forwards: [] });
+      list.resolve([server]);
+      await expect(watch()).resolves.toMatchObject({ servers: [server] });
+      expect(asked).toHaveBeenCalledOnce();
+    } finally {
+      await harness.close();
+    }
+  }, 4000);
 });

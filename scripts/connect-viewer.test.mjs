@@ -336,6 +336,27 @@ it("gives command.dispatch a 30s deadline and cancels the RPC without closing th
   }
 });
 
+it.each([
+  ["pull", tuple("pull", 1)],
+  ["push", tuple("push", 1, [tuple(1, new Uint8Array(32768))])],
+])("keeps a localhost page open while a slow network carries its %s", async (_name, params) => {
+  const { send, opening, closed } = await handshake(undefined, 5);
+  send(message(1, 11, 2, 15));
+  const viewer = await opening;
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const settled = vi.fn();
+    viewer.read("connect.link", params).then(settled, settled);
+    // The gateway may hold a pull for 8 seconds, then send 128 KB.
+    await vi.advanceTimersByTimeAsync(25000);
+    expect(settled).not.toHaveBeenCalled();
+    expect(closed).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+    viewer.close();
+  }
+});
+
 it.each([2, 3, 4])("authenticates a phone with the owner's selected navigation v%i", async navigation => {
   const { send, opening, rx, tx, take } = await handshake(undefined, navigation);
   send(message(1, 11, 2, 3));

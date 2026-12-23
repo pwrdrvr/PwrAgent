@@ -1535,12 +1535,15 @@ type FactoryPeerHandler = {
 /** The thread whose ports a window shows. */
 type ServiceView = {
   viewId: string; instanceId: string; thread: ServiceThread;
-  /** The remote owner's last answer; `found` is undefined when it cannot tell. */
-  servers?: { at: number; found?: ThreadServer[] };
+  /** The remote owner's last answer, or the one it still owes. It is undefined when the owner cannot tell. */
+  servers?: { at: number; found: Promise<ThreadServer[] | undefined> };
 };
 
 /** Prefixes a paired phone's lease on a port of this machine. No Federation peer has this name. */
 const PHONE_PEER = "phone:";
+
+/** How long the declared ports wait for a machine that is slow to find its servers. */
+const FIND_SERVERS_WAIT_MS = 1500;
 
 /** Covers the owner's transcript search and its probe of the port. */
 const SERVICE_LINK_TIMEOUT_MS = 20_000;
@@ -4982,26 +4985,40 @@ export class DesktopFederationRuntime {
     };
   }
 
-  /** The viewed thread's running servers, or undefined when its owner cannot tell. */
+  /** The viewed thread's running servers, or undefined when its owner cannot tell, or not yet. */
   private async findThreadServers(
     view: ServiceView,
     rpc: FederationRpcEndpoint | undefined,
   ): Promise<ThreadServer[] | undefined> {
-    if (!rpc) return await this.threadServers.list(view.thread);
+    let asked = view.servers;
     // The owner scans no more often than this, so asking sooner learns nothing.
-    if (view.servers && Date.now() - view.servers.at < THREAD_SERVER_SCAN_MS) return view.servers.found;
-    let found: ThreadServer[] | undefined;
+    if (rpc && (!asked || Date.now() - asked.at >= THREAD_SERVER_SCAN_MS)) {
+      // The view keeps the request itself. One that a stop replaced has nowhere to write.
+      const next = asked = view.servers = { at: Infinity, found: this.listRemoteThreadServers(view.thread, rpc) };
+      void next.found.then(() => { next.at = Date.now(); });
+    }
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        rpc ? asked!.found : this.threadServers.list(view.thread),
+        new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), FIND_SERVERS_WAIT_MS); }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async listRemoteThreadServers(thread: ServiceThread, rpc: FederationRpcEndpoint): Promise<ThreadServer[] | undefined> {
     try {
       const reply = await rpc.request<ThreadServer[]>({
-        method: FEDERATION_SERVICE_METHODS.listServers, params: view.thread, timeoutMs: SERVICE_LINK_TIMEOUT_MS,
+        method: FEDERATION_SERVICE_METHODS.listServers, params: thread, timeoutMs: SERVICE_LINK_TIMEOUT_MS,
       });
-      found = Array.isArray(reply) ? reply.slice(0, 64).filter((server) => typeof server?.serverId === "string"
+      return Array.isArray(reply) ? reply.slice(0, 64).filter((server) => typeof server?.serverId === "string"
         && Number.isInteger(server.port) && typeof server.command === "string") : undefined;
     } catch {
       // An owner without this answers `method_not_found`. Declared ports still show.
+      return undefined;
     }
-    view.servers = { at: Date.now(), found };
-    return found;
   }
 
   private assertPeerForwards(peer: FederationPeerSummary | undefined): void {

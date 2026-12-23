@@ -173,7 +173,10 @@ function platformProbe(): ServerProbe | undefined {
 export class ThreadServers {
   private readonly probe: ServerProbe | undefined;
   private scanned?: { at: number; servers: FoundServer[] };
-  private pending?: Promise<FoundServer[]>;
+  /** The scan under way. It gives undefined when it fails. */
+  private pending?: Promise<FoundServer[] | undefined>;
+  /** The scan that everyone who asks for proof during this one will share. */
+  private proof?: Promise<FoundServer[]>;
   /** Owners of the processes listening now, so a repeated scan needs no process table. */
   private known = new Map<number, { started: string; marks: readonly string[] }>();
 
@@ -191,13 +194,15 @@ export class ThreadServers {
 
   async list(thread: ServiceThread): Promise<ThreadServer[]> {
     const { scanned } = this;
-    const servers = scanned && this.now() - scanned.at < THREAD_SERVER_SCAN_MS ? scanned.servers : await this.scan();
+    const servers = scanned && this.now() - scanned.at < THREAD_SERVER_SCAN_MS ? scanned.servers
+      : await this.scan() ?? this.scanned?.servers ?? [];
     return this.owned(servers, thread).map(({ serverId, port, command }) => ({ serverId, port, command }));
   }
 
   /** Whether the thread runs a server on `port` now. */
   async listens(thread: ServiceThread, port: number): Promise<boolean> {
-    return this.owned(await this.verify(), thread).some((server) => server.port === port);
+    // Links and declarations have other proof, so a failed scan only adds none.
+    return this.owned(await this.verify().catch(() => []), thread).some((server) => server.port === port);
   }
 
   /** Ends one server. A fresh scan proves the process is still the one that was listed. */
@@ -214,7 +219,13 @@ export class ThreadServers {
     const deadline = Date.now() + (this.options.stopWaitMs ?? STOP_WAIT_MS);
     while (alive(server.pid) && Date.now() < deadline) await new Promise<void>((resolve) => { setTimeout(resolve, 50); });
     // A server may stop listening and take longer to exit.
-    if (await find()) throw new Error(`The server on port ${port} did not stop. Stop it in its terminal, or ask the agent.`);
+    const still = await find().catch((error: unknown) => {
+      if (alive(server.pid)) throw error;
+      // It exited, which needs no scan to prove. Its row goes with it.
+      if (this.scanned) this.scanned.servers = this.scanned.servers.filter(({ pid }) => pid !== server.pid);
+      return undefined;
+    });
+    if (still) throw new Error(`The server on port ${port} did not stop. Stop it in its terminal, or ask the agent.`);
   }
 
   private owned(servers: readonly FoundServer[], thread: ServiceThread): FoundServer[] {
@@ -223,20 +234,29 @@ export class ThreadServers {
     return servers.filter((server) => server.marks.includes(mark) && !blocked.includes(server.port));
   }
 
-  private scan(verify = false): Promise<FoundServer[]> {
+  private scan(verify = false): Promise<FoundServer[] | undefined> {
     return this.pending ??= this.read(verify).finally(() => { this.pending = undefined; });
   }
 
   /** A scan that begins now and proves each process is still the one it knew. */
   private async verify(): Promise<FoundServer[]> {
-    while (this.pending) await this.pending;
-    return await this.scan(true);
+    const prove = async () => {
+      const servers = await this.scan(true);
+      if (!servers) throw new Error("This machine could not check its running servers. Try again.");
+      return servers;
+    };
+    if (!this.pending) return await prove();
+    return await (this.proof ??= (async () => {
+      while (this.pending) await this.pending;
+      // Whoever asks from here on needs a scan that begins later.
+      this.proof = undefined;
+      return await prove();
+    })());
   }
 
-  private async read(verify: boolean): Promise<FoundServer[]> {
+  private async read(verify: boolean): Promise<FoundServer[] | undefined> {
     const { probe } = this;
     if (!probe) return [];
-    let servers: FoundServer[] = [];
     try {
       const listeners = (await probe.listeners()).filter(({ port }) => port >= SERVICE_MIN_PORT);
       const known = new Map<number, { started: string; marks: readonly string[] }>();
@@ -251,16 +271,18 @@ export class ThreadServers {
         } else known.set(pid, { started: "", marks: [] });
       }
       this.known = known;
-      servers = listeners.flatMap((listener) => {
+      const servers = listeners.flatMap((listener) => {
         const { started, marks } = known.get(listener.pid)!;
         return marks.length ? [{ ...listener, serverId: `${listener.pid}:${started}`, marks }] : [];
       }).sort((left, right) => left.port - right.port);
+      this.scanned = { at: this.now(), servers };
+      return servers;
     } catch (error) {
-      // Discovery is an extra: links and declarations work without it.
       log.warn("could not list thread servers", { error: error instanceof Error ? error.message : String(error) });
+      // Discovery is an extra, so keep what the last scan found, and wait as long for the next.
+      this.scanned = { at: this.now(), servers: this.scanned?.servers ?? [] };
+      return undefined;
     }
-    this.scanned = { at: this.now(), servers };
-    return servers;
   }
 
   private now(): number { return this.options.now?.() ?? Date.now(); }

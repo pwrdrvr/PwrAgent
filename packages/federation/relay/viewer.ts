@@ -795,8 +795,9 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         const id = ++stream;
         const dispatch = method === "command.dispatch";
         const command = dispatch || method === "command.receipt";
-        // Opening a link searches the thread for its port on the owner.
-        const deadline = (dispatch && "sign" in pair) || (link && params.get(1) === "open") ? 30000 : 10000;
+        // Opening a link searches the thread for its port on the owner. A pull
+        // may wait there for 8 seconds, then send 128 KB over a slow network.
+        const deadline = (dispatch && "sign" in pair) || link ? 30000 : 10000;
         // Another owner can stall on any call. That never ends this session.
         const phoneRpc = "sign" in pair && (method === "collection.read" || method === "thread.history" || dispatch || link || !!owner);
         // Session can abort a read or command silently at its deadline. Allow an error
