@@ -20,7 +20,6 @@ type Command =
   | { kind: "recheck" }
   /** Lets some of the checks in flight finish before the next command. */
   | { kind: "run"; steps: number };
-type Scenario = { share: boolean; commands: Command[] };
 
 const hour = 3_600_000;
 const world = vi.hoisted(() => ({
@@ -32,6 +31,7 @@ vi.mock("../federation/owner-access", () => ({ getConnectOwner: () => ({
   connectBridge: world.bridge,
   connectGateway: () => (world.condition === "listener" ? undefined : world.gateway),
   localFederationDisplayName: () => "Studio",
+  phoneOmissions: () => [],
   onPeerLabelsChanged: () => () => {},
   onRemoteBackendEvent: () => () => {},
 }) }));
@@ -85,7 +85,7 @@ function inOrder(): Pick<fc.Scheduler, "count" | "waitOne" | "schedule"> {
   };
 }
 
-async function replay(scheduler: Pick<fc.Scheduler, "count" | "waitOne" | "schedule">, { share, commands }: Scenario, within = 302) {
+async function replay(scheduler: Pick<fc.Scheduler, "count" | "waitOne" | "schedule">, commands: Command[], within = 302) {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
   Object.assign(world, { condition: "ok", evidence: "ok", version: 1, leaseHeld: true, checks: 0, schedule: async () => {}, bridge: new ConnectBridge() });
   const violations: string[] = [];
@@ -106,7 +106,7 @@ async function replay(scheduler: Pick<fc.Scheduler, "count" | "waitOne" | "sched
     return () => !options.signal.aborted;
   } };
   world.gateway = gateway;
-  world.saved = { host: "00000000-0000-4000-8000-000000000001", hostname: "gateway.example.com", share,
+  world.saved = { host: "00000000-0000-4000-8000-000000000001", hostname: "gateway.example.com",
     gateway: { applicationId: "app", audience: "aud", team: "team.cloudflareaccess.com" },
     privateKeyPem: generateFederationIdentityKeyPair().privateKeyPem, devices: [{ key: "A".repeat(43), send: true }],
   } satisfies ConnectRegistration;
@@ -173,18 +173,15 @@ async function replay(scheduler: Pick<fc.Scheduler, "count" | "waitOne" | "sched
 }
 
 const condition = fc.constantFrom(...conditions);
-const scenario: fc.Arbitrary<Scenario> = fc.record({
-  share: fc.boolean(),
-  commands: fc.array(fc.oneof(
-    fc.record({ kind: fc.constant("becomes" as const), condition }),
-    fc.record({ kind: fc.constant("saved" as const), condition }),
-    fc.record({ kind: fc.constant("lease" as const), held: fc.boolean() }),
-    fc.record({ kind: fc.constant("wait" as const), seconds: fc.constantFrom(2, 4, 30, 90) }),
-    fc.constant({ kind: "retry" as const }),
-    fc.constant({ kind: "recheck" as const }),
-    fc.record({ kind: fc.constant("run" as const), steps: fc.integer({ min: 1, max: 4 }) }),
-  ), { minLength: 1, maxLength: 10, size: "max" }),
-});
+const scenario: fc.Arbitrary<Command[]> = fc.array(fc.oneof(
+  fc.record({ kind: fc.constant("becomes" as const), condition }),
+  fc.record({ kind: fc.constant("saved" as const), condition }),
+  fc.record({ kind: fc.constant("lease" as const), held: fc.boolean() }),
+  fc.record({ kind: fc.constant("wait" as const), seconds: fc.constantFrom(2, 4, 30, 90) }),
+  fc.constant({ kind: "retry" as const }),
+  fc.constant({ kind: "recheck" as const }),
+  fc.record({ kind: fc.constant("run" as const), steps: fc.integer({ min: 1, max: 4 }) }),
+), { minLength: 1, maxLength: 10, size: "max" });
 
 /** Shrunk from failures of the code before each fix, with how soon the route must be back. */
 const found: [string, Command[], within?: number][] = [
@@ -195,23 +192,19 @@ const found: [string, Command[], within?: number][] = [
   ["a Federation lease another instance took and gave back", [{ kind: "lease", held: false }, { kind: "wait", seconds: 4 }]],
   // The cancelled check cleared the timer that the lost lease had left.
   ["a lease lost while a check runs", [
-    { kind: "becomes", condition: "edge" }, { kind: "retry" }, { kind: "run", steps: 1 }, { kind: "lease", held: false }, { kind: "wait", seconds: 4 }]],
+    { kind: "becomes", condition: "edge" }, { kind: "retry" }, { kind: "run", steps: 2 }, { kind: "lease", held: false }, { kind: "wait", seconds: 4 }]],
   // Each background check replaced the reason, and Retry, with "starting".
   ["an outage whose reason must stay on screen", [{ kind: "becomes", condition: "edge" }, { kind: "retry" }, { kind: "wait", seconds: 90 }]],
   // The check read the old token, then blamed the setup saved while it ran.
   ["a renewal saved while a check runs", [
-    { kind: "becomes", condition: "expired" }, { kind: "retry" }, { kind: "run", steps: 2 }, { kind: "saved", condition: "ok" }], 4],
+    { kind: "becomes", condition: "expired" }, { kind: "retry" }, { kind: "run", steps: 3 }, { kind: "saved", condition: "ok" }], 4],
   // The click kept the one-minute pace of the outage before it.
   ["a click late in an outage", [
     { kind: "becomes", condition: "edge" }, { kind: "retry" }, ...Array<Command>(4).fill({ kind: "wait", seconds: 90 }), { kind: "retry" }], 4],
   // Queued behind the click that opened the route, this check closed it again.
   ["a check queued behind the one that opened it", [{ kind: "retry" }, { kind: "recheck" }, { kind: "wait", seconds: 4 }], 4],
 ];
-it.each(found.flatMap(([name, commands, within]) => [false, true].map(share => ({ name, share, within,
-  // A check of an owner that no gateway offers reads its registration first.
-  commands: commands.map(command => command.kind === "run" && !share ? { ...command, steps: command.steps + 1 } : command) }))))(
-  "returns the route after $name (also offered through gateways: $share)",
-  ({ share, commands, within }) => replay(inOrder(), { share, commands }, within));
+it.each(found)("returns the route after %s", (_, commands, within) => replay(inOrder(), commands, within));
 
 it("returns a paired phone's route under any order of outages, repairs and checks", async () => {
   await fc.assert(fc.asyncProperty(fc.scheduler(), scenario, (scheduler, commands) => replay(scheduler, commands)), { numRuns: dstRunCount(5) });

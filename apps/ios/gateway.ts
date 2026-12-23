@@ -8,7 +8,11 @@ import { route, work, type Computer, type Work } from "./dashboard";
 type Viewer = Awaited<ReturnType<typeof openViewer>>;
 type Fields = ReturnType<typeof fields>;
 type Ranked = { owner: string; time: bigint; item: Work };
+// Another computer the gateway may show this phone. Without access its
+// threads are summaries only. The name is a label, never an authority.
+export type RemoteOwner = { state: string; access?: number; name?: string };
 export type GatewayWindow = {
+  owners: Map<string, RemoteOwner>;
   local: string;
   name?: string;
   partial: boolean;
@@ -55,8 +59,14 @@ function coverage(value: DetCbor | undefined) {
   check(typeof local === "string" && local.length);
   const states = list(metadata.get(1)).map(fields);
   check(states.some(entry => entry.get(1) === local));
+  const owners = new Map<string, RemoteOwner>();
+  for (const entry of states) {
+    if (entry.get(1) !== local) owners.set(entry.get(1) as string, {
+      state: entry.get(2) as string, access: entry.get(3) as number | undefined, name: entry.get(4) as string | undefined,
+    });
+  }
   return {
-    local, name: metadata.get(4) as string | undefined,
+    local, owners, name: metadata.get(4) as string | undefined,
     included: states.filter(entry => entry.get(2) === "included").length,
     partial: states.some(entry => entry.get(2) !== "included"),
   };
@@ -159,12 +169,15 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
   }
 
   function invalidate(error: ReadError) {
-    // A binding change can reach the stream or an outstanding continuation
-    // first. Fence the other response and never reuse the old projection.
+    // A binding change can reach the stream or an outstanding read first.
+    // Fence the other response and never reuse the old projection.
     port.invalidate();
     view = undefined;
     depth = 1;
-    if ((viewer.scopes & 3) !== 3 || rebuilding) return port.fail(error);
+    // This phone lost access only if its own grant did. Otherwise a computer
+    // behind the gateway came, went or changed access. A second change can
+    // arrive before the rebuild settles, so that reconnects with backoff.
+    if ((viewer.scopes & 3) !== 3) return port.fail(error);
     rebuild();
   }
 
@@ -224,8 +237,10 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
         || error.code === WireErrorCode.ERR_PEER_REVOKED)) return port.fail(error);
       if (current !== generation) return;
       if (prior && error instanceof ReadError && error.code === WireErrorCode.ERR_SCOPE_DENIED) invalidate(error);
-      else if (prior && error instanceof ReadError && error.code === WireErrorCode.ERR_CURSOR_EXPIRED) {
-        if (prior === view) rebuild();
+      else if (error instanceof ReadError && error.code === WireErrorCode.ERR_CURSOR_EXPIRED) {
+        // The computers changed under a fresh head. Its rows are not current.
+        if (!prior) invalidate(error);
+        else if (prior === view) rebuild();
       } else port.fail(error);
     } finally {
       reading = false;

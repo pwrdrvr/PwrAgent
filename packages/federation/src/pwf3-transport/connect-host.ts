@@ -7,6 +7,7 @@ import { WebSocketServer } from "ws";
 import { accountId, connectKey, hostId, hostProof, type ConnectLink, type HostAction } from "../connect";
 import type { Identity, Pin } from "../pwf3-crypto/index";
 import { bindSocket, subprotocol } from "./ws-carrier";
+import { enableSubscriptionRouting } from "./subscriptions";
 import type { Options, Session } from "./session";
 
 export interface ConnectDevice {
@@ -77,13 +78,19 @@ export function phoneOptions(options: ConnectHostOptions, pins: Options["pins"],
   const profiles = new Map([[1, options.local ? 5 : 3], [2, 1]]);
   if (options.local) profiles.set(3, 1);
   const verifiedConnectIngress = verifiedAccess && !!options.local;
-  if (options.connected) profiles.set(13, verifiedConnectIngress && options.dashboard ? 4 : 1);
+  const dashboard = verifiedConnectIngress && !!options.dashboard;
+  if (dashboard) profiles.set(13, 5);
   return {
-    identity: options.identity, role: Pwf3PeerRole.owner, features: 0x120n, profiles, scopes: options.local ? 15n : 3n,
+    // Only the verified dashboard ingress can name another owner.
+    identity: options.identity, role: dashboard ? Pwf3PeerRole.dual : Pwf3PeerRole.owner, features: 0x120n, profiles, scopes: options.local ? 15n : 3n,
     supportsNative: method => method === "collection.read" || method === "thread.history"
       || method === "events.subscribe" || method === "thread.subscribe"
       || (!!options.local && (method === "command.dispatch" || method === "command.receipt")),
-    pins, ready: options.connected, verifiedConnectIngress,
+    pins, verifiedConnectIngress,
+    ready: !dashboard ? options.connected : session => {
+      enableSubscriptionRouting(session);
+      options.connected?.(session);
+    },
     observePairing: options.local?.observe,
     now: () => performance.now(),
     async handle(frame, abort, active) {
@@ -160,8 +167,7 @@ export function createConnectRoute(options: ConnectHostOptions, access?: Access)
       if (stopped || signal.aborted || (!pins().length && !options.local?.pairing()) || sessions.size >= 16 || socket.destroyed) return socket.destroy();
       socket.setTimeout(0);
       sockets.handleUpgrade(request, socket, head, ws => {
-        // Set this only after Access verification. Private circuits also
-        // use phoneOptions and must never inherit the gateway ingress.
+        // Set this only after Access verification.
         const session = bindSocket(ws, phoneOptions(options, pins, !!access));
         sessions.add(session);
         ws.once("close", () => {

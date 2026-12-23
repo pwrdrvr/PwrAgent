@@ -237,7 +237,7 @@ import { THREAD_TODO_FEED_ACKNOWLEDGED_METHOD } from "@pwragent/shared/thread-to
 import { mcpConnectionsForPeer } from "@pwragent/shared/contracts/mcp-connections";
 import { projectThreadDisplayEvent } from "../app-server/thread-display-events";
 import { federationTrafficCaptureUntil, setFederationTrafficCapture, saveFederationTrafficHistory } from "./federation-traffic-capture";
-import type { CloudflareClientConnection } from "@pwragent/shared/contracts/federation-cloudflare";
+import type { CloudflareClientConnection, ConnectOmission } from "@pwragent/shared/contracts/federation-cloudflare";
 import type { NavigationAttentionViewReleaseRequest } from "@pwragent/shared/contracts/navigation";
 import { cloudflareConnector } from "./cloudflare-connector";
 import { CloudflareGateway } from "./cloudflare-gateway";
@@ -2589,6 +2589,18 @@ export class DesktopFederationRuntime {
         capabilities: [...peer.capabilities],
         navigationQueryProtocol: peer.navigationQueryProtocol,
       };
+    });
+  }
+
+  /** Connected computers a phone paired here cannot fully reach, and why. */
+  phoneOmissions(): { label: string; reason: ConnectOmission }[] {
+    return this.connectedPeerTargets().flatMap(({ target: { instanceId }, label }) => {
+      const direct = this.router?.getConnection(instanceId);
+      const contribution = this.connectBridge.contribution(instanceId);
+      if (contribution === "open") return [];
+      const reason: ConnectOmission = !direct ? "relayed" : direct.wireVersion !== 3 ? "protocol"
+        : contribution === "list" ? "read-only" : contribution === "access" ? "access" : "update";
+      return [{ label, reason }];
     });
   }
 
@@ -6548,6 +6560,26 @@ export class DesktopFederationRuntime {
           };
           this.application = bindDesktopEngine(this.pwf3Policy, carrier, {
             connectBridge: this.connectBridge,
+            connectThreads: {
+              threads: {
+                index: signal => loadLocalNavigationQueryIndex({ callerReason: "connect", reuseSettledLive: true, signal }),
+                read: request => getDesktopBackendRegistry().readThread(request),
+                replies: {
+                  ownerId: () => this.localFederationInstanceId(),
+                  get: (scope, lookup) => this.getDurableTurnRequest(scope, lookup),
+                  submit: (scope, request, digest) => this.submitDurableTurnRequest(scope, request, undefined, digest),
+                },
+              },
+              onChanged: listener => getDesktopBackendRegistry().onEvent(event => {
+                if (event.federationLocalOnly || event.federationTarget?.scope === "remote") return;
+                const { method, params } = event.notification;
+                if (method !== "item/completed" && !navigationQueryEventRequiresRefresh(method, params)) return;
+                const id = (params as { threadId?: unknown } | undefined)?.threadId;
+                if (method !== "navigation/invalidated") {
+                  listener(typeof id === "string" ? event.backend : undefined, typeof id === "string" ? id : undefined);
+                }
+              }),
+            },
             routedThreadsVersion: peer => {
               const source = this.remotePeerSources.get(peer);
               const row = source && this.remotePeerDirectoriesBySource.get(source)?.get(peer);

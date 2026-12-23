@@ -293,6 +293,9 @@ export type DashboardItem = Infer<typeof dashboardItem>;
 export const dashboardMetadata = row({
   coverage: array(row({
     owner: peer, state: one("included", "catching-up", "not-responding", "needs-update"),
+    // CONNECT v5: what this phone may do with the owner's threads through
+    // the gateway. Absent means its summaries are read-only.
+    access: opt(one(3, 7)), name: opt(units(64)),
   }), 32),
   graceSeconds: lit(90),
   gatewayOwner: opt(peer),
@@ -318,8 +321,9 @@ function dashboardBefore(a: DashboardItem, b: DashboardItem) {
 function validDashboard(metadata: Infer<typeof dashboardMetadata>,
   items: DashboardItem[], order?: DashboardChange["order"]) {
   const coverage = new Map<string, boolean>();
-  for (const { owner, state } of metadata.coverage) {
+  for (const { owner, state, access } of metadata.coverage) {
     if (coverage.has(owner)) return false;
+    if (access !== undefined && (owner === metadata.gatewayOwner || (state !== "included" && state !== "catching-up"))) return false;
     coverage.set(owner, state === "included" || state === "catching-up");
   }
   if (metadata.gatewayOwner !== undefined ? !coverage.get(metadata.gatewayOwner) : metadata.gatewayName !== undefined) return false;

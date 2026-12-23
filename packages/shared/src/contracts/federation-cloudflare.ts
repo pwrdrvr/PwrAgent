@@ -71,9 +71,6 @@ export type CloudflareSignInStatus = {
 export type CloudflareSetupRequest =
   | { action: "connect-status" | "connect-unlink" | "connect-retry" | "connect-pair" | "connect-dismiss" }
   | { action: "connect-gateway" }
-  | { action: "connect-owner" | "connect-route-pair" }
-  | { action: "connect-share"; enabled: boolean }
-  | { action: "connect-forward"; key: string; enabled: boolean }
   /**
    * One click from Unavailable to Connect online for a sign-in gateway missing
    * its Access values: sign in if needed, read the values back, then check
@@ -211,6 +208,14 @@ export type ConnectGatewayReadiness =
   | { kind: "access-checks"; failed: string[] }
   | { kind: "sign-in-discovery" };
 
+/**
+ * Why a connected computer is missing from a phone's combined list: it speaks
+ * the legacy protocol, is reached through another gateway, runs an older
+ * build, or does not share threads here. `read-only` ones are listed but an
+ * older build cannot open their threads.
+ */
+export type ConnectOmission = "protocol" | "relayed" | "update" | "access" | "read-only";
+
 export type CloudflareSetupStatus = {
   connect?: {
     linked: boolean;
@@ -224,10 +229,14 @@ export type CloudflareSetupStatus = {
      */
     compatibility?: { observedAt: number; detail: string };
     hostname?: string;
-    viaOnly?: boolean;
-    share?: boolean;
-    devices?: { key: string; send: boolean; forward?: boolean }[];
-    invite?: { routed?: boolean; url: string; nonce: string; expires: number; candidate?: { key: string; code: string } };
+    devices?: { key: string; send: boolean }[];
+    /**
+     * Connected computers whose threads a phone paired here cannot list, or
+     * can list but not open. For this computer's settings only: a phone never
+     * learns the names or number of computers it cannot see.
+     */
+    omitted?: { label: string; reason: ConnectOmission }[];
+    invite?: { url: string; nonce: string; expires: number; candidate?: { key: string; code: string } };
   };
   /**
    * For a sign-in gateway: the saved Access values phones need that this

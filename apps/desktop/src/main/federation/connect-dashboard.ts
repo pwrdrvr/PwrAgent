@@ -14,6 +14,11 @@ import {
 export interface DashboardGateway {
   local(): string;
   owners: ConnectBridge["summaryOwners"];
+  // Live per-owner thread rights for this phone, and this computer's own
+  // display names for owners it already lists.
+  access?(phone: Session): ReadonlyMap<string, number>;
+  labels?(): ReadonlyMap<string, string>;
+  threads?: ConnectBridge["ownerThreads"];
   retained?(device: string, grants: bigint, owners: Readers): boolean;
   setEventSubscriptions?(consumer: string, subscriptions: readonly FederationEventSubscription[]): void;
 }
@@ -49,6 +54,12 @@ function candidate(owner: string, row: DetCbor): Candidate {
 function sameLinks(a: Readers, b: Readers | undefined) {
   if (!b || a.size !== b.size) return false;
   for (const [id, reader] of a) if (reader !== b.get(id)) return false;
+  return true;
+}
+
+function sameAccess(a: ReadonlyMap<string, number> | undefined, b: ReadonlyMap<string, number> | undefined) {
+  if ((a?.size ?? 0) !== (b?.size ?? 0)) return false;
+  if (a) for (const [id, grant] of a) if (b?.get(id) !== grant) return false;
   return true;
 }
 
@@ -110,13 +121,15 @@ export class ConnectDashboard {
     const owners = this.gateway.owners(phone);
     const local = this.gateway.local();
     if (owners && local && !owners.has(local)) return { owners, local, grants: phone.receiveScopes,
-      profile: phone.profiles?.get(Profile.CONNECT) };
+      profile: phone.profiles?.get(Profile.CONNECT), access: this.gateway.access?.(phone) };
   }
 
-  matches(phone: Session, binding: { owners: Readers; local: string; grants: bigint; profile: number | undefined }) {
+  matches(phone: Session, binding: { owners: Readers; local: string; grants: bigint; profile: number | undefined;
+    access: ReadonlyMap<string, number> | undefined }) {
     return allowed(phone) && phone.receiveScopes === binding.grants
       && binding.profile === phone.profiles?.get(Profile.CONNECT)
-      && this.gateway.local() === binding.local && sameLinks(binding.owners, this.gateway.owners(phone));
+      && this.gateway.local() === binding.local && sameLinks(binding.owners, this.gateway.owners(phone))
+      && sameAccess(binding.access, this.gateway.access?.(phone));
   }
 
   close(phone: Session | DashboardHistory) {
@@ -132,6 +145,7 @@ export class ConnectDashboard {
     const profile = phone.profiles?.get(Profile.CONNECT);
     const local = this.gateway.local();
     const owners = this.gateway.owners(phone);
+    const access = this.gateway.access?.(phone);
     if (!owners || !local || owners.has(local)) return failure(E.ERR_SCOPE_DENIED);
     const key = history ?? phone;
     const prior = request.cursor ? this.checkpoints.get(key) : undefined;
@@ -176,7 +190,7 @@ export class ConnectDashboard {
         }
       }
       signal.throwIfAborted();
-      if (history?.signal.aborted || !this.matches(phone, { grants, local, owners, profile })) {
+      if (history?.signal.aborted || !this.matches(phone, { grants, local, owners, profile, access })) {
         this.close(key);
         return failure(E.ERR_SCOPE_DENIED);
       }
@@ -205,7 +219,7 @@ export class ConnectDashboard {
         } else if (result.value.kind !== "Page") return failure(E.ERR_INVALID_REQUEST);
         pages.set(id, result.value);
       }
-      return this.merge(phone, owners, local, pages, partial, request.page_limit ?? 50, prior, capture, history);
+      return this.merge(phone, owners, local, access, pages, partial, request.page_limit ?? 50, prior, capture, history);
     } finally {
       clearTimeout(timer);
       this.reading = undefined;
@@ -213,16 +227,20 @@ export class ConnectDashboard {
     }
   }
 
-  private merge(phone: Session, owners: Readers, local: string, contributions: Map<string, Contribution>, partial: boolean,
+  private merge(phone: Session, owners: Readers, local: string,
+    access: ReadonlyMap<string, number> | undefined, contributions: Map<string, Contribution>, partial: boolean,
     limit: number, prior: Checkpoint | undefined, capture: (bytes: Uint8Array) => void, history?: DashboardHistory): Result {
     const coverage: DetCbor[] = [];
+    const detailed = (phone.profiles?.get(Profile.CONNECT) ?? 0) >= 5;
+    const labels = detailed ? this.gateway.labels?.() : undefined;
     const digest = createHash("sha256");
     const positions = new Map<string, Position>();
     const rows: Candidate[] = [];
     for (const [id, page] of contributions) {
       const state = (partial && id === local) || record(page.metadata).get(1) !== "complete" ? "catching-up" : "included";
-      coverage.push(tuple(id, state));
-      digest.update(encodeCbor([id, state, page.collection_rev]));
+      const entry = detailed && id !== local ? tuple(id, state, access?.get(id), labels?.get(id)) : tuple(id, state);
+      coverage.push(entry);
+      digest.update(encodeCbor([entry, page.collection_rev]));
     }
     const rev = digest.digest();
     if (prior && !prior.rev.equals(rev)) return failure(E.ERR_CURSOR_EXPIRED);

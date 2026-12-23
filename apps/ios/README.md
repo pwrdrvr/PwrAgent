@@ -1,6 +1,8 @@
 # PwrAgent Connect for iPhone
 
-Connect links an installed iPhone app to one or more PwrAgent computers.
+Connect links an installed iPhone app to a PwrAgent computer and, through it,
+to the other computers in its Federation. A phone can also pair with several
+computers that are not connected to each other.
 Each computer uses its owner's existing Federation gateway and Cloudflare
 Access application. Access authenticates the phone before the WebSocket
 upgrade enters the tunnel. PWF3 then authenticates the approved device and
@@ -61,7 +63,8 @@ and [Xcode configuration files](https://developer.apple.com/documentation/xcode/
    Sending can start agent work with the existing thread's permissions and
    incur provider charges. Browse local threads, open one, load earlier messages
    and send plain text. The dashboard reconnects saved computers when reopened.
-   Pair each additional computer independently.
+   Threads on computers connected to this one open through it, with the same
+   access. They need no pairing of their own.
 5. **Revoke** on the computer removes one phone's grant and closes its session.
    Already accepted work can continue. **Forget** on the phone clears its key,
    local Access grant and pending receipt. **Unlink this computer** removes all
@@ -98,10 +101,21 @@ ID. With one directly paired computer on CONNECT v3, the phone requests
 one recent dashboard from that gateway. Each authorized owner contributes
 its own summaries over an authenticated link. The gateway can read the
 summaries. A partial response is marked as catching up. Remote rows include
-the federation instance ID and remain summary-only. They cannot open the
-gateway’s similarly named threads, reviews, drafts or reply routes.
+the federation instance ID, so they never open the gateway’s similarly named
+threads, reviews, drafts or reply routes.
 
-Phones with multiple saved pairings, private circuits or older gateways
+On CONNECT v5 a remote row opens its own thread through the gateway. Pairing
+the phone is the only approval: Read only or Read and send applies to every
+connected computer, within the access that computer already gives the
+gateway. A row shows Summary only when either computer needs an update. Remote reviews show the owner’s last saved
+status, and to-dos stay on the paired computer. If the owner goes offline, the
+draft stays and the phone reads again when it returns. An unconfirmed reply is
+looked up and never sent twice.
+
+The phone is never told that a computer it cannot see exists. If one is
+missing, the gateway’s PwrAgent Connect settings name it and say what to do.
+
+Phones with multiple saved pairings or older gateways
 continue to read each paired owner's inventory directly. Neither path
 uses the desktop's cached copies of federated rows.
 
@@ -230,9 +244,10 @@ against the saved identities and its expiration time.
 * Grant 3 allows reading. With grant 7 the phone can also issue
   `command.dispatch` and `command.receipt` for a text-only `turn.start` on
   an authorized local thread. The owner checks the command hash and binds
-  delivery to the approved device key. Lookup keeps the same durable namespace
+  delivery to the approved device key. For a thread on another computer that
+  owner binds delivery to the device key and the gateway together. Lookup keeps the same durable namespace
   across upgrades. The phone cannot choose an execution mode, submit resources,
-  impersonate another caller or forward through this session.
+  impersonate another caller or name more than one computer behind the gateway.
 * Upgrade the owner and phone together. The shared endpoint uses the saved
   device pins and Access identity. An older phone requires an app update.
   There is no protocol downgrade.

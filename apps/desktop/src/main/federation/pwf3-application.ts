@@ -2,6 +2,8 @@ import { randomBytes } from "node:crypto";
 import type { DirectoryChange, DirectoryRow } from "@pwragent/owner-core/owner-directory";
 import type { PeerDirectoryEntry } from "@pwragent/shared/contracts/pwf3-domain";
 import { nativeEntry } from "./pwf3-directory";
+import { ConnectDelegation } from "./connect-delegation";
+import type { ConnectThreadOwner } from "./connect-threads";
 import { ownerNavigation } from "../app-server/owner-capabilities";
 import { FEDERATION_BACKEND_METHODS } from "@pwragent/federation/federation-backend-methods";
 import type { EnvelopeAuthority } from "./legacy-thread-engine";
@@ -57,6 +59,8 @@ interface Host extends NativeHost {
   sessionOpened?(session: Session, direction: "incoming" | "outgoing"): FrameObserver | undefined;
   canPublishDirectory?(): boolean;
   publishedDirectory?(principal: string): DirectoryRow[];
+  // Threads this owner serves to phones that a trusted gateway attests.
+  connectThreads?: { threads: ConnectThreadOwner; onChanged(listener: (backend?: string, threadId?: string) => void): () => void };
   supportsHostBuild?(peer: string): boolean;
   installDirectory?(peer: string, entries: readonly PeerDirectoryEntry[], removes?: readonly string[]): void;
   directory(peer: string): FederationPeerSummary[];
@@ -239,21 +243,27 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   });
   policy.assertApplicationLanesAvailable();
   const native = nativeApplication(host, byPeer);
+  const connectGrants = new WeakMap<Session, () => number>();
+  const delegation = host.connectThreads && new ConnectDelegation({
+    threads: host.connectThreads.threads, grant: session => connectGrants.get(session)?.() ?? 0,
+  });
+  const stopThreadChanges = host.connectThreads?.onChanged((...thread) => delegation!.invalidate(...thread));
   const stopRefresh = carrier.subscribePins?.(() => {
     native.refresh();
+    delegation?.refresh();
     host.connectBridge?.refresh();
   });
   const removeRpc = policy.setPwf3RpcDelegate(async (frame, signal, session) => {
     const started = performance.now();
     const { link, navigation } = get(session);
-    if (await native.handle(frame, signal, session)) return;
+    if (await delegation?.handle(frame, signal, session) || await native.handle(frame, signal, session)) return;
     if (await resources.handle(session, frame, signal) || await realtime.handle(session, frame, signal)) return;
     if (!await navigation.handle(frame, signal, relay(session, started), relayDescribe(session, started)) && (byPeer.get(session.peer!) !== session || !await link.handle(frame, signal))) {
       throw new Error("Unregistered federation RPC");
     }
   });
   const removeEvents = policy.registerPwf3LaneHandler(3, async (frame, signal, session) => {
-    if (!await native.events(frame, signal, session)) await get(session).navigation.handle(frame, signal);
+    if (!await delegation?.handle(frame, signal, session) && !await native.events(frame, signal, session)) await get(session).navigation.handle(frame, signal);
   });
   const streams: ReturnType<ProductionPolicy["attachStreams"]> = policy.attachStreams(async (session, event, signal, peer) => {
     const { terminals, tunnels, outputs, upstream } = get(session);
@@ -502,6 +512,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       if (!grants?.includes("gateway_relay") || !grants.includes("thread_navigation") || !grants.includes("thread_detail")) return 0;
       return grants.includes("turn_control") ? 15 : 3;
     };
+    connectGrants.set(session, connectGrant);
     const current = () => !session.signal.aborted && byPeer.get(peer) === session && !host.routing?.revoked(peer)
       && !!host.capabilities(peer, upstream)?.includes("thread_navigation");
     const navigation = new Pwf3NavigationBridge(session, getDesktopNavigationQueryPool(), owner,
@@ -547,7 +558,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       link.client.startReceiving();
     }
     host.connectBridge?.peer(session, connectGrant, (phone, limit, cursor, signal, knownRev) =>
-      navigation.readConnect(phone, limit, cursor, signal, knownRev));
+      navigation.readConnect(phone, limit, cursor, signal, knownRev), native.threads(session));
     return client;
   }
 
@@ -704,7 +715,10 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     history: native.history,
     domain: native.domain,
     subscriptions: native.subscriptions,
-    refreshNative: native.refresh,
+    refreshNative() {
+      native.refresh();
+      delegation?.refresh();
+    },
     resources,
     connectTcp,
     async tryTcp(...args: Parameters<typeof connectTcp>) {
@@ -1007,6 +1021,8 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       disposed = true;
       for (const session of sessions.keys()) session.close();
       stopRefresh?.();
+      stopThreadChanges?.();
+      delegation?.dispose();
       resources.dispose();
       streams.dispose();
       removeEvents();

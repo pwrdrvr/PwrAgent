@@ -40,7 +40,7 @@ const computerId = n => "00000000-0000-4000-8000-" + String(n).padStart(12, "0")
 const ownerId = computerId(1), officeId = computerId(2);
 const phoneKey = "A".repeat(43);
 
-async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = [], label = "Owner", navigation = 3, offers = [], page, header, history, write, reply, pending, updated, width = 3, multiple = false, reviews = [], local = new Map(), failVault = false, followDashboard, configureViewer, beforeImport, durableVault = false, vaultReply } = {}) {
+async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = [], label = "Owner", navigation = 3, page, header, history, write, reply, pending, updated, width = 3, multiple = false, reviews = [], local = new Map(), failVault = false, followDashboard, configureViewer, beforeImport, durableVault = false, vaultReply } = {}) {
   // Keep digest completion on the same microtask clock as the bridge mock.
   vi.spyOn(crypto.subtle, "digest").mockImplementation(async (_, bytes) =>
     Uint8Array.from(createHash("sha256").update(bytes).digest()).buffer);
@@ -114,8 +114,8 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
       followText(_page, apply) {
         live = change => change.kind === "item" && change.role === "assistant" && apply(change.id, change.text, change.fresh);
       },
-      navigation, offers, checkLiveness: probe, dashboard: !!followDashboard, followDashboard, closeDashboard() {},
-      openOwner: () => Object.assign(new window.EventTarget(), { close() {} }), close: () => identity.socket.close(), scopes: _host.id === officeId ? 3 : 7, read: async (method, args) => {
+      navigation, checkLiveness: probe, dashboard: !!followDashboard, followDashboard, closeDashboard() {},
+      close: () => identity.socket.close(), scopes: _host.id === officeId ? 3 : 7, read: async (method, args) => {
       const exact = method === "collection.read" && args.get(2).get(1) === "exact";
       const target = method === "command.dispatch" ? args.get(6) : method === "thread.history" ? args.get(1) : args;
       calls.push([_host.id, method, target.get(1), target.get(2)]);
@@ -337,7 +337,7 @@ it.each([
   ["missing record", () => "[null]"],
   ["duplicate", ([host]) => JSON.stringify([host, host])],
   ["invalid identity", ([host]) => JSON.stringify([host, { ...host, id: officeId, device: "bad" }])],
-  ["dangling route", ([host]) => JSON.stringify([{ ...host, via: officeId }])],
+  ["no address", ([host]) => JSON.stringify([{ ...host, hostname: "", team: "" }])],
 ])("blocks pairing and writes until a complete reread after malformed storage (%s)", async (_, bad) => {
   const readHosts = vi.fn(() => "[]").mockImplementationOnce(bad);
   const { main, tick } = await phone({ readHosts });
@@ -379,48 +379,23 @@ it.each([false, true])("checks a queued pairing link after recovery and keeps th
   expect(main.querySelector(".thread")).not.toBeNull();
 });
 
-it.each([1, 2, 4])("uses one gateway socket for %i independently paired owners with colliding IDs", async count => {
-  const extra = Array.from({ length: count }, (_, i) => ({
-    id: computerId(3 + i), label: "Target " + i, key: String(i).repeat(43), via: ownerId, hostname: "", team: "",
-  }));
-  const { main, calls, opened } = await phone({ extra, offers: extra, width: 1 });
-  expect(main.querySelectorAll(".thread")).toHaveLength(count + 1);
-  expect(calls.map(([id]) => id).sort()).toEqual([ownerId, ...extra.map(host => host.id)]);
-  expect(opened).toEqual([ownerId]);
-});
-
-it("reopens the selected thread through its paired backup after losing the direct path", async () => {
-  const target = { id: computerId(3), key: "B".repeat(43), via: ownerId, label: "Target" };
-  const { main, calls, opened, disconnect, tick } = await phone({ extra: [target], offers: [target], width: 1 });
-  const row = Array.from(main.querySelectorAll(".thread")).find(node => JSON.parse(node.dataset.key)[0] === target.id);
-  row.click();
+it("opens lists saved by builds that paired computers through a gateway", async () => {
+  const via = { id: computerId(3), key: "B".repeat(43), label: "Laptop", hostname: "", team: "", via: ownerId };
+  const backup = { id: officeId, key: "B".repeat(43), label: "Office", via: ownerId };
+  const key = JSON.stringify([via.id, "codex", "0"]);
+  const local = new Map([[via.id, JSON.stringify({ drafts: { [key]: "Unsent" } })]]);
+  const { main, opened, tick } = await phone({ extra: [via, backup], local, width: 1 });
+  await tick(60000);
+  // The computer that has its own address keeps it. The other one is now
+  // listed by its gateway, so it is no longer a computer of its own.
+  expect([...new Set(opened)].sort()).toEqual([ownerId, officeId]);
+  expect(main.querySelectorAll(".thread")).toHaveLength(2);
+  document.getElementById("settings").click();
   await tick();
-  expect(opened.at(-1)).toBe(target.id);
-  disconnect(target.id);
-  await tick(2200);
-  expect(opened.at(-1)).toBe(ownerId);
-  expect(calls.filter(([, method]) => method === "thread.history").map(([id]) => id)).toEqual([target.id, target.id]);
-});
-
-it("returns to the direct dashboard path when its backup disappears", async () => {
-  const target = { id: computerId(3), key: "B".repeat(43), via: ownerId, label: "Target" };
-  const offers = [target];
-  const { calls, opened, disconnect, tick } = await phone({ extra: [target], offers, width: 1 });
-  disconnect(target.id);
-  await tick();
-  expect(opened.filter(id => id === target.id)).toHaveLength(1);
-  expect(calls.filter(([id]) => id === target.id)).toHaveLength(2);
-  offers.length = 0;
-  disconnect(target.id);
-  await tick(2100);
-  expect(opened.filter(id => id === target.id)).toHaveLength(2);
-  expect(calls.filter(([id]) => id === target.id)).toHaveLength(3);
-});
-
-it("never connects to a routed owner when the gateway withdraws its offer", async () => {
-  const { calls, opened } = await phone({ extra: [{ id: computerId(3), via: ownerId, hostname: "", team: "" }] });
-  expect(calls.map(([id]) => id)).toEqual([ownerId]);
-  expect(opened).toEqual([ownerId]);
+  expect(document.getElementById("detail-main").textContent).not.toMatch(/Laptop|Through|direct pairing/);
+  // Nothing is erased. Pairing that computer directly finds its draft.
+  expect(startupActions().filter(name => /forget|write/.test(name))).toEqual([]);
+  expect(local.get(via.id)).toContain("Unsent");
 });
 
 it.each(["threads", "transcript"])("mounts each distinct row once while paging %s", async view => {
@@ -1032,6 +1007,240 @@ it("isolates remote summaries and resumes only the applied dashboard membership"
   expect(main.querySelectorAll(".thread")).toHaveLength(0);
 });
 
+// Two more computers behind the paired one. calls records each read with the
+// owner it was addressed to, and answer decides what that owner returns.
+async function remotePhone({ access = [7, 7], names = ["Laptop", "Office"], answer, reviews = [], ...options } = {}) {
+  const remotes = ["remote-a", "remote-b"];
+  const coverage = grants => tuple([tuple("local", "included"),
+    ...remotes.map((id, i) => tuple(id, "included", grants[i], names[i]))], 90, "local", "Studio");
+  const row = (owner, title, time) => tuple(owner, tuple("same", undefined, undefined, title, undefined, 1, undefined, time)
+    .set(17, "codex").set(18, "recent").set(19, false).set(21, owner === "local" ? [] : reviews));
+  const rows = [row("remote-a", "Task A", 3), row("remote-b", "Task B", 2), row("local", "Task L", 1)];
+  let revision = 0;
+  const follow = vi.fn((_cursor, listener) => listener.ready());
+  let grants = access;
+  const page = () => tuple(3, new Uint8Array(32).fill(revision), tuple(9, revision), undefined, undefined, rows).set(10, coverage(grants));
+  const routed = [], closes = [];
+  let changed;
+  const result = await phone({ page, followDashboard: follow, ...options, configureViewer(viewer) {
+    viewer.routing = true;
+    const read = viewer.read, close = viewer.close;
+    changed = openViewer.mock.calls.at(-1)[3];
+    viewer.close = () => { closes.push(1); close(); };
+    viewer.read = async (method, params, owner) => {
+      if (method === "collection.read") return read(method, params);
+      routed.push([method, owner, params]);
+      const reply = await answer?.(method, owner, params);
+      if (reply) return reply;
+      if (method === "command.receipt") return tuple(params.get(3), owner, new Uint8Array(32), "dispatched");
+      if (method === "command.dispatch") return tuple(params.get(3), owner, params.get(5), "dispatched");
+      return tuple([tuple("m", [tuple("m", "assistant", "From " + owner, "message", 0)])], undefined, undefined, tuple(1, 0));
+    };
+  } });
+  const thread = title => [...result.main.querySelectorAll(".thread")].find(node => node.textContent.includes(title));
+  return { ...result, routed, closes, thread, follow, invalidateThread: () => changed(true),
+    async setAccess(next) {
+      grants = next;
+      revision++;
+      follow.mock.calls.at(-1)[1].reset(new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED));
+      await result.tick();
+    },
+  };
+}
+const back = () => document.getElementById("back").click();
+
+it.each([undefined, 3, 7].flatMap(a => [undefined, 3, 7].map(b => [a, b])))(
+  "opens exactly the threads the gateway authorizes, on the computer that owns them (%s, %s)", async (...access) => {
+    const { thread, routed, tick, detail, detailStatus, calls } = await remotePhone({ access });
+    for (const [i, title, name] of [[0, "Task A", "Laptop"], [1, "Task B", "Office"]]) {
+      expect(thread(title).textContent).toContain(name);
+      expect(thread(title).textContent.includes("Summary only")).toBe(!access[i]);
+      const before = calls.length;
+      routed.length = 0;
+      thread(title).click();
+      await tick();
+      const owner = ["remote-a", "remote-b"][i];
+      if (!access[i]) {
+        // The explanation is local. It never tries a call it cannot make.
+        expect(routed).toEqual([]);
+        expect(detailStatus.textContent).toBe("Summary only · " + name);
+        expect(detail.textContent).toContain("Update PwrAgent on " + name);
+      } else {
+        expect(routed.map(([method, to]) => [method, to])).toEqual([["thread.history", owner]]);
+        // Rows, to-dos and reviews are never read for another owner.
+        expect(calls).toHaveLength(before);
+        expect(detail.textContent).toContain("From " + owner);
+        expect(detailStatus.textContent).toContain(name);
+        expect(readOnly()).toBe(access[i] === 3);
+        if (access[i] === 7) {
+          type("Hello " + name);
+          document.getElementById("send").click();
+          await tick();
+          const [method, to, params] = routed.at(-1);
+          expect([method, to, params.get(2), params.get(7).get(1)]).toEqual(["command.dispatch", owner, owner, "Hello " + name]);
+        }
+      }
+      back();
+      await tick();
+    }
+    // The paired computer's own thread keeps its direct route.
+    routed.length = 0;
+    thread("Task L").click();
+    await tick();
+    expect(routed.map(([method, to]) => [method, to])).toEqual([["thread.history", undefined]]);
+  });
+
+it("keeps the draft while another computer is away, and never sends a reply twice", async () => {
+  let offline = false;
+  const { thread, routed, tick, detail, detailStatus, invalidateThread, closes, opens } = await remotePhone({ durableVault: true,
+    answer(method) {
+      if (offline) throw new ReadError(WireErrorCode.ERR_PEER_OFFLINE);
+      if (method === "command.dispatch") throw new ReadError(WireErrorCode.ERR_PEER_DISCONNECTED);
+    } });
+  thread("Task A").click();
+  await tick();
+  type("Only once");
+  document.getElementById("send").click();
+  await tick();
+  expect(document.getElementById("receipt").textContent).toContain("Reply not confirmed");
+  offline = true;
+  invalidateThread();
+  await tick(400);
+  expect(detailStatus.textContent).toBe("Offline · Laptop · Reconnecting…");
+  expect(detail.textContent).not.toContain("From");
+  expect(sendBlocked()).toBe(true);
+  const session = opens();
+  // One read at a time, with a growing delay, on the same gateway session.
+  const before = routed.length;
+  await tick(60000);
+  expect(routed.length - before).toBeLessThanOrEqual(6);
+  offline = false;
+  await tick(32000);
+  expect(detail.textContent).toContain("From remote-a");
+  expect(opens()).toBe(session);
+  expect(closes).toEqual([]);
+  expect(routed.filter(([method]) => method === "command.dispatch")).toHaveLength(1);
+  expect(routed.filter(([method]) => method === "command.receipt").every(([, owner]) => owner === "remote-a")).toBe(true);
+  expect(document.getElementById("receipt").textContent).toContain("Sent");
+});
+
+it("follows a downgrade and its restoration while the thread is open", async () => {
+  const { thread, tick, setAccess, detail, detailStatus } = await remotePhone();
+  thread("Task A").click();
+  await tick();
+  type("Unsent");
+  expect(readOnly()).toBe(false);
+  await setAccess([3, 7]);
+  expect(readOnly()).toBe(true);
+  expect(document.getElementById("read-only").textContent).toBe("Read only · Laptop");
+  expect(detailStatus.textContent).toBe("Read only · Laptop");
+  expect(detail.textContent).toContain("From remote-a");
+  document.getElementById("send").click();
+  await setAccess([7, 7]);
+  expect(readOnly()).toBe(false);
+  expect(document.querySelector("footer textarea").value).toBe("Unsent");
+});
+
+it("treats another owner's refusal as this thread only, and a refused reply as read only", async () => {
+  let denied = false;
+  const { thread, tick, main, detail, detailStatus, invalidateThread, routed } = await remotePhone({
+    answer(method) { if (denied || method === "command.dispatch") throw new ReadError(WireErrorCode.ERR_SCOPE_DENIED); },
+  });
+  thread("Task A").click();
+  await tick();
+  type("Refused");
+  document.getElementById("send").click();
+  await tick();
+  expect(readOnly()).toBe(true);
+  // The owner may have accepted it before the refusal. Only the operator
+  // can clear it, and nothing sends it again.
+  expect(document.getElementById("receipt").textContent).toContain("Resolve");
+  denied = true;
+  invalidateThread();
+  await tick(400);
+  expect(detailStatus.textContent).toBe("No access to this thread");
+  expect(detail.textContent).toBe("");
+  back();
+  await tick();
+  // The gateway owns the list. Its summary can outlive access to messages.
+  expect(thread("Task A")).toBeDefined();
+  expect(thread("Task B")).toBeDefined();
+  expect(thread("Task L")).toBeDefined();
+  expect(main.textContent).not.toContain("removed access");
+  expect(routed.filter(([method]) => method === "command.dispatch")).toHaveLength(1);
+});
+
+it.each([
+  [WireErrorCode.ERR_DEADLINE_EXCEEDED, true], [WireErrorCode.ERR_PEER_DISCONNECTED, true],
+  [WireErrorCode.ERR_ITEM_TOO_LARGE, false], [WireErrorCode.ERR_RESOURCE_NOT_FOUND, false],
+])("rereads another computer's thread only after a passing failure (%s)", async (error, retries) => {
+  let failing = true;
+  const { thread, routed, tick, detail } = await remotePhone({
+    answer() { if (failing) throw new ReadError(error); },
+  });
+  thread("Task A").click();
+  await tick();
+  const before = routed.length;
+  await tick(60000);
+  expect(routed.length > before).toBe(retries);
+  failing = false;
+  if (!retries) document.getElementById("refresh").click();
+  await tick(32000);
+  expect(detail.textContent).toContain("From remote-a");
+});
+
+it("keeps loaded pages when an earlier page of another computer's thread fails", async () => {
+  const { thread, routed, tick, detail, detailStatus } = await remotePhone({ answer(_method, owner, params) {
+    const before = params.get(3);
+    if (before === "older") throw new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED);
+    const id = before ? "older" : "first";
+    return tuple([tuple(id, [tuple(id, "assistant", "Page " + id, "message", 0)])], id, undefined, tuple(1, 0));
+  } });
+  thread("Task A").click();
+  await tick();
+  const earlier = () => [...detail.querySelectorAll("button")].find(node => node.textContent === "Earlier messages").click();
+  earlier();
+  await tick();
+  expect(detail.textContent).toContain("Page older");
+  earlier();
+  await tick();
+  expect(detailStatus.textContent).toContain("Try again");
+  const reads = routed.length;
+  await tick(60000);
+  expect(routed).toHaveLength(reads);
+  expect(detail.textContent).toContain("Page older");
+  expect(detail.textContent).toContain("Page first");
+});
+
+it("lists other computers' reviews with their last saved status", async () => {
+  const review = new Map([[1, "github.com"], [2, "example"], [3, "app"], [4, 7], [5, "Ship it"], [6, "passing"], [7, "open"], [13, "github"]]);
+  const { main, tick, calls, routed, detail } = await remotePhone({ access: [7, undefined], reviews: [review] });
+  document.querySelector('[data-tab="Reviews"]').click();
+  await tick();
+  // Both computers attach the same review. It is one row.
+  expect(main.querySelectorAll(".review")).toHaveLength(1);
+  const before = calls.length;
+  main.querySelector(".review").click();
+  await tick();
+  expect(calls).toHaveLength(before);
+  expect(detail.textContent).toContain("Ship it");
+  [...detail.querySelectorAll("button")].find(node => node.textContent.startsWith("Task A")).click();
+  await tick();
+  expect(routed.map(([method, to]) => [method, to])).toEqual([["thread.history", "remote-a"]]);
+});
+
+it("names only the computers this phone may see, and points to the gateway for the rest", async () => {
+  const { tick } = await remotePhone({ access: [7, undefined], names: ["Same", "Same"] });
+  document.body.classList.add("compact");
+  document.getElementById("status").click();
+  await tick();
+  const sheet = document.getElementById("computers-list");
+  const names = [...sheet.querySelectorAll("strong")].map(node => node.textContent);
+  expect(names).toHaveLength(3);
+  expect(new Set(names).size).toBe(3);
+  expect(sheet.textContent).toContain("Missing a computer? On Studio, open Settings → Federation → PwrAgent Connect");
+});
+
 it("rechecks a window whose grace ended while waiting for the resume ACK", async () => {
   const metadata = tuple([tuple("local", "included")], 90, "local");
   const follow = vi.fn((_cursor, listener) => listener.ready());
@@ -1366,6 +1575,32 @@ it.each([true, false])("purges a refused view before rechecking gateway access o
   expect(main.textContent.includes("Local")).toBe(allowed);
   expect(main.textContent).not.toContain("Remote");
   expect(follow).toHaveBeenCalledTimes(allowed ? 2 : 1);
+});
+
+// Another computer can come or go at any point of a read, more than once.
+// None of it removes this phone's access, so the list always comes back.
+it.each(["the first read", "a rebuild's read", "a rebuild's subscription"])("recovers when computers change during %s", async when => {
+  const { follow, row, snapshot } = dashboardFixture();
+  const stale = new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED);
+  const refusal = new ReadError(WireErrorCode.ERR_SCOPE_DENIED);
+  const old = () => snapshot(0, [row("a", "Remote", 1, "remote")]);
+  const page = vi.fn(async () => snapshot(2, [row("b", "Local", 1)]));
+  if (when === "the first read") page.mockRejectedValueOnce(stale);
+  else page.mockResolvedValueOnce(old());
+  if (when === "a rebuild's read") page.mockRejectedValueOnce(stale);
+  const { main, tick, opened } = await phone({ page, followDashboard: follow });
+  if (when !== "the first read") {
+    expect(main.textContent).toContain("Remote");
+    // The rebuilt page arrives, but its subscription is refused too.
+    if (when === "a rebuild's subscription") follow.mockImplementationOnce((_cursor, listener) => listener.reset(refusal));
+    follow.mock.calls[0][1].reset(refusal);
+    expect(main.querySelector(".thread")).toBeNull();
+  }
+  await tick(5000);
+  expect(main.textContent).toContain("Local");
+  expect(main.textContent).not.toContain("Remote");
+  // One stale page is reread on the same connection. A second reconnects.
+  expect(opened).toHaveLength(when === "the first read" ? 1 : 2);
 });
 
 it.each([true, false])("purges once if contributor loss races a page denial (reset first=%s)", async resetFirst => {
@@ -1839,13 +2074,10 @@ it.each(["head", "thread"])("opens the current review after only its %s changes"
   expect(calls.at(-1)).toEqual([ownerId, "thread.history", change === "thread" ? "1" : "0", "codex"]);
 });
 
-it.each(["attached", "moved", "gateway"])("returns from a linked thread only to the original current review (%s)", async outcome => {
+it.each(["attached", "moved"])("returns from a linked thread only to the original current review (%s)", async outcome => {
   const pr = tuple("github.com", "org", "repo", 7, "Repair", "passing", "open");
   let updated = false, exact = 0;
-  const routed = outcome === "gateway" ? [{ id: computerId(3), key: "B".repeat(43), via: ownerId, hostname: "", team: "" }] : [];
-  const targetOwnerId = routed[0]?.id ?? ownerId;
-  const { main, detail, tick, invalidate } = await phone({ navigation: 4, extra: routed, offers: routed, page: async (page, _, id, review) => {
-    if (id !== targetOwnerId) return page;
+  const { main, detail, tick, invalidate } = await phone({ navigation: 4, page: async (page, _, id, review) => {
     const target = updated && outcome === "moved" ? 1 : 0;
     page.get(6)[target].set(21, [new Map(pr).set(12, updated ? "new-sha" : "old-sha")]);
     if (review) {
@@ -1867,7 +2099,7 @@ it.each(["attached", "moved", "gateway"])("returns from a linked thread only to 
   expect(back.textContent).toContain("Review #7");
   // Live update arrives on the still-mounted dashboard while inside the thread.
   updated = true;
-  invalidate(targetOwnerId);
+  invalidate();
   await tick(650);
   back.click();
   await tick();

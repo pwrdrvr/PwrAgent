@@ -4,6 +4,7 @@ import type { Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import { body } from "@pwragent/federation/pwf3-navigation/wire";
 import { NativeSubscriptionClient, type SubscriptionView } from "@pwragent/federation/pwf3-transport/native-subscriptions-client";
 import { NativeSubscriptionServer } from "@pwragent/federation/pwf3-transport/native-subscriptions-server";
+import type { ThreadCall } from "@pwragent/federation/pwf3-transport/connect-bridge";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import type { FederationCapability } from "@pwragent/shared/contracts/federation";
 import { Pwf3GrantScope, WireErrorCode as E, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
@@ -378,6 +379,18 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
     };
   }
 
+  // Connect attests the original phone itself. Reuse this link's clients so
+  // replies correlate, without the peer-identity checks in client().
+  function threads(session: Session): ThreadCall {
+    return async (method, request, budget, signal, route) => {
+      const state = sessions.get(session);
+      if (!state || session.signal.aborted) return failure(session.closeCode ?? E.ERR_PEER_DISCONNECTED);
+      if (method === "thread.history") return state.history.read(request as HistoryRequest, budget, signal, route);
+      return method === "command.dispatch" ? state.domain.dispatch(request as Dispatch, budget, signal, route)
+        : state.domain.receipt(request as Lookup, budget, signal, route);
+    };
+  }
+
   function create<S, T>(view: View<S, T>) {
     const owner = view.owner;
     let session: Session | undefined;
@@ -423,7 +436,7 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
   }
 
   return {
-    attach, refresh, handle, events: server.handle,
+    attach, refresh, handle, threads, events: server.handle,
     history: (peer: string) => client(peer)?.history,
     domain: (peer: string) => client(peer)?.domain,
     subscriptions: { register: server.register.bind(server), create },

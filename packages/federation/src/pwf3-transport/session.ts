@@ -316,12 +316,10 @@ export class Session {
       : (this.options.receiveScopes ?? 0n) & crypto.pinnedScopes(peer, this.options.pins()) & 8191n;
   }
 
-  private connectFrame?: (frame: Pwf3Frame) => void | Promise<void>;
   private connectNarrowed?: () => void;
 
-  bindConnect(receive: (frame: Pwf3Frame) => void | Promise<void>, narrowed: () => void) {
-    if (!this.profiles?.has(Profile.CONNECT) || this.connectFrame) throw protocol;
-    this.connectFrame = receive;
+  onConnectNarrowed(narrowed: () => void) {
+    if (!this.profiles?.has(Profile.CONNECT) || this.connectNarrowed) throw protocol;
     this.connectNarrowed = narrowed;
   }
 
@@ -728,7 +726,7 @@ export class Session {
       let required = dataScope(frame);
       let lifetime: AbortSignal | undefined;
       if (frame.lane === 4 && frame.frameType === Pwf3FrameType.RealtimeIo.CONNECT) {
-        if (!this.connectFrame || frame.streamId !== 1) throw protocol;
+        if (!this.profiles?.has(Profile.CONNECT) || frame.streamId !== 1) throw protocol;
       } else if (frame.lane === 4 && (!this.realtimeAllowed(required)
         || this.streamSignal(required, frame.streamId).aborted)) return complete?.(false);
       if (frame.lane === 3) {
@@ -1211,8 +1209,10 @@ export class Session {
     const { lane, streamId, frameType } = frame;
     if (lane !== 2) {
       if (lane === 4 && frameType === Pwf3FrameType.RealtimeIo.CONNECT) {
-        if (!this.connectFrame || streamId !== 1 || frame.route || frame.flags) throw protocol;
-        return this.connectFrame(frame);
+        // Builds 1.6.32 to 1.6.35 still offer the retired private circuits.
+        // Discard those frames. Nothing here answers or relays them.
+        if (!this.profiles?.has(Profile.CONNECT) || streamId !== 1 || frame.route || frame.flags) throw protocol;
+        return;
       }
       const scope = dataScope(frame);
       if (lane === 5) {

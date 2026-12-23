@@ -2152,6 +2152,23 @@ describe("DesktopFederationRuntime", () => {
     },
   );
 
+  it("reports why each connected computer is missing from a paired phone", () => {
+    const runtime = new DesktopFederationRuntime();
+    const reasons = [
+      ["open", 3, undefined], ["list", 3, "read-only"], ["access", 3, "access"], ["update", 3, "update"],
+      ["none", 3, "update"], ["none", 1, "protocol"], ["none", undefined, "relayed"],
+    ] as const;
+    vi.spyOn(runtime, "connectedPeerTargets").mockReturnValue(reasons.map((_, i) => (
+      { target: { scope: "remote", instanceId: String(i) }, label: "Computer " + i, capabilities: [] })));
+    vi.spyOn(runtime.connectBridge, "contribution").mockImplementation(id => reasons[Number(id)]![0]);
+    Object.assign(runtime, { router: { getConnection: (id: string) => {
+      const wireVersion = reasons[Number(id)]![1];
+      return wireVersion && { wireVersion };
+    } } });
+    expect(runtime.phoneOmissions()).toEqual(reasons.flatMap(([, , reason], i) => (
+      reason ? [{ label: "Computer " + i, reason }] : [])));
+  });
+
   it("invalidates Continue After snapshots on peer status transitions", async () => {
     const runtime = new DesktopFederationRuntime();
     const target = { scope: "remote", instanceId: "owner_one" } as const;

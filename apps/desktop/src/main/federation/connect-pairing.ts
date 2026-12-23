@@ -24,11 +24,11 @@ export class PhonePairing {
     return this.pending = { nonce: randomBytes(24).toString("base64url"), expires: this.now() + 300000 };
   }
 
-  observe = (peer: Peer, ownerKey?: string) => {
+  observe = (peer: Peer) => {
     const pending = this.current;
     if (!pending || pending.candidate || peer.id !== "pair-" + pending.nonce || peer.key.length !== 32) return;
     const key = Buffer.from(peer.key).toString("base64url");
-    const code = createHash("sha256").update("PwrAgent pairing v3/" + pending.nonce + "/" + key + (ownerKey ? "/" + ownerKey : ""))
+    const code = createHash("sha256").update("PwrAgent pairing v3/" + pending.nonce + "/" + key)
       .digest("hex").slice(0, 8).toUpperCase();
     pending.candidate = { key, code };
   };

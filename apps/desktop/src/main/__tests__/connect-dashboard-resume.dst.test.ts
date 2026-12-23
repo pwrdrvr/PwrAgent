@@ -396,12 +396,12 @@ it("retains only conditional contributors on mixed links while still displaying 
   const bridge = new ConnectBridge();
   const m = model(phone => bridge.summaryOwners(phone));
   const phone = m.connect();
-  bridge.phone(Object.assign(phone.phone, { bindConnect() {} }));
+  bridge.phone(Object.assign(phone.phone, { onConnectNarrowed() {} }));
   for (const [peer, version] of [["a", 2], ["z", 3]] as const) {
     const session = {
       peer, role: PeerRole.dual, peerRole: PeerRole.dual, features: CORE_NATIVE,
       signal: new AbortController().signal, profiles: new Map([[1, 3], [13, version]]),
-      receiveScopes: 3n, peerReceiveScopes: 3n, bindConnect() {}, send() {},
+      receiveScopes: 3n, peerReceiveScopes: 3n, onConnectNarrowed() {}, send() {},
     } as unknown as Session;
     const page = remotePage(1);
     page.value.items[0]!.set(8, 200);
@@ -654,3 +654,20 @@ it("revokes a live stream before the next event can publish", async () => {
   expect(m.index).toHaveBeenCalledTimes(1);
   expect(await m.connect().open(initial)).toEqual([SUB_RESET]);
 });
+
+it.each([["another computer changes", E.ERR_CURSOR_EXPIRED], ["this phone loses access", E.ERR_SCOPE_DENIED]] as const)(
+  "reports why a first page is withheld when %s during the read", async (change, expected) => {
+    let reader = async () => remotePage(1);
+    const late = Promise.withResolvers<void>();
+    const m = model(() => new Map([["alpha", reader]]));
+    const load = m.index.getMockImplementation()!;
+    m.index.mockImplementationOnce(async signal => { await late.promise; return load(signal); });
+    const client = m.connect();
+    const result = expect(client.read()).rejects.toMatchObject({ code: expected });
+    if (change === "another computer changes") reader = async () => remotePage(1);
+    else (client.phone as { receiveScopes: bigint }).receiveScopes = 1n;
+    m.reads.refreshDashboard();
+    late.resolve();
+    await result;
+    m.reads.dispose();
+  });
