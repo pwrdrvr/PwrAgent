@@ -2526,6 +2526,8 @@ wireOwnerRendererEvents();
       probeLocalLoadStatus: async () => factoryPeerLoad(await collectFederationLoadStatus()),
       readLocalAvailability: () => factoryFleet.localAvailability(),
       readPeerAvailability: async (instanceId) => await factoryFleet.peerAvailability(instanceId),
+      projectMembers: (repositoryKey) => factoryFleet.projectMembers(repositoryKey),
+      localEnrolled: () => factoryFleet.localEnrolled(),
       ...(resourceCheckouts ? {
         factoryCpu: {
           resource: (machineId) => resourceCheckouts.factoryCpuResource(machineId),
@@ -3304,6 +3306,7 @@ export function wireAppServerOwnerServices(): void {
     readAssignment: (repositoryKey) => getDesktopConfigStore().read("factory").refineryAssignments?.[repositoryKey],
     evaluateAuthority: async (repositoryKey) => await appServerService.evaluateLocalFactoryRefineryAuthority(repositoryKey),
     readAvailability: () => requireFactoryFleet().localAvailability(),
+    admitsCoordinator: (instanceId) => requireFactoryFleet().admitsCoordinator(instanceId),
     ownThread: async (repositoryKey, workItemKey) => await heldWork.ownThread(repositoryKey, workItemKey),
     now: Date.now,
   });

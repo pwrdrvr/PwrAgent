@@ -57,6 +57,8 @@ export interface FactoryPlacementCandidateHost {
   machineActiveLeaseCount?: number;
   /** True when this host already owns a live thread/worktree for the work item. */
   ownsExistingThread?: boolean;
+  /** Its owner lets this coordinator manage shared projects there. */
+  enrolled?: boolean;
   /** Why the coordinator can or cannot use this host, when it knows more than `status`. */
   reach?: FactoryPeerReachState;
   reachDetail?: string;
@@ -415,6 +417,8 @@ export interface SelectFactoryPlacementHostInput {
    * there, or waits, until that host is reachable or the operator takes over.
    */
   holdForExistingThread?: boolean;
+  /** The machines the operator chose for a shared project. Absent when the project is not shared. */
+  projectMembers?: readonly string[];
   candidates: readonly FactoryPlacementCandidateHost[];
 }
 
@@ -466,6 +470,8 @@ function shareAvailabilityByMachine(
  * - With `holdForExistingThread`, never starts elsewhere while the owning host may still
  *   have the thread, unless the operator names that host in a takeover.
  * - An owner's draining or unavailable setting declines new work and cannot be overridden here.
+ * - A shared project sends new work only to its enrolled members, and to a contained Outpost
+ *   only what needs isolation or is pinned there.
  * - Ranks measured memory and load first, then prefers always-on over interactive machines.
  */
 export function selectFactoryPlacementHost(
@@ -519,7 +525,20 @@ export function selectFactoryPlacementHost(
   const owner = takenOver ? undefined : annotated.find((candidate) => candidate.instanceId === ownerId);
   const held = Boolean(input.holdForExistingThread && ownerId && !takenOver);
 
+  /** A shared project uses the machines the operator chose and whose owners agreed. */
+  const outsideProject = (host: FactoryPlacementCandidateHost): string | undefined => {
+    // A machine that left the project finishes what it already has.
+    if (!input.projectMembers || (held && host.instanceId === ownerId)) return undefined;
+    if (host.isContainedOutpost) {
+      return requirement.requiredContainedOutpost || requirement.pinnedInstanceId === host.instanceId
+        ? undefined
+        : "An isolated Outpost takes only work that needs isolation.";
+    }
+    if (!input.projectMembers.includes(host.instanceId)) return "It is not one of this project's machines.";
+    return host.enrolled ? undefined : "Its owner has not enrolled it for this coordinator.";
+  };
   const acceptsWork = (host: FactoryPlacementCandidateHost): boolean => {
+    if (outsideProject(host)) return false;
     const { availability } = host;
     if (!availability || availability.state === "accepting") return true;
     // A draining machine finishes what it already has.
@@ -544,7 +563,7 @@ export function selectFactoryPlacementHost(
         return { ...base, outcome: "excluded", detail: `It does not match: ${requirement.reason}` };
       }
       if (!acceptsWork(host)) {
-        return { ...base, outcome: "excluded", detail: host.availability!.detail };
+        return { ...base, outcome: "excluded", detail: outsideProject(host) ?? host.availability!.detail };
       }
       if (!hasAvailableCpuCapacity(host)) {
         return { ...base, outcome: "excluded", detail: "It has no free Factory capacity." };
@@ -637,7 +656,7 @@ export function selectFactoryPlacementHost(
 
   const accepting = readyMatchingTarget.filter(acceptsWork);
   if (accepting.length === 0) {
-    const declined = readyMatchingTarget.map((host) => `${host.instanceLabel}: ${host.availability!.detail}`);
+    const declined = readyMatchingTarget.map((host) => `${host.instanceLabel}: ${outsideProject(host) ?? host.availability!.detail}`);
     return {
       ok: false,
       blockReason: requirement.requiredContainedOutpost

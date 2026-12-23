@@ -151,6 +151,44 @@ describe("Factory placement by owner availability and measured resources", () =>
     expect(takenOver).toMatchObject({ ok: true, reusingExistingHost: false, host: { instanceId: "m2" } });
   });
 
+  it("sends a shared project's work only where its operator and that machine's owner agreed", () => {
+    fc.assert(fc.property(
+      fc.tuple(...["a", "b", "c", "d"].map((id) => fc.tuple(
+        arbHost(id), fc.boolean(), fc.boolean(), fc.boolean(),
+      ))),
+      fc.option(fc.constantFrom("a", "b", "c", "d"), { nil: undefined }),
+      fc.boolean(),
+      (entries, owner, contained) => {
+        const hosts = entries.map(([candidate, enrolled, , outpost]) => ({
+          ...candidate, enrolled, machineId: `hw-${candidate.instanceId}`,
+          ...(outpost ? { isOutpost: true, isContainedOutpost: true, effectiveRole: "contained" as const } : {}),
+        }));
+        const projectMembers = entries.filter(([, , member]) => member).map(([candidate]) => candidate.instanceId);
+        const result = select(hosts, {
+          projectMembers,
+          ...(contained ? { localPolicy: { executionTarget: "outpost_contained" } as never } : {}),
+          ...(owner ? { existingThreadHostInstanceId: owner, holdForExistingThread: true } : {}),
+        });
+        if (!result.ok) return;
+        const { host: winner } = result;
+        if (contained) {
+          expect(winner.isContainedOutpost).toBe(true);
+          return;
+        }
+        if (winner.instanceId === owner) return;
+        expect(winner.isContainedOutpost).toBe(false);
+        expect(winner.enrolled).toBe(true);
+        expect(projectMembers).toContain(winner.instanceId);
+      },
+    ), { numRuns: PROP_RUNS });
+    // Without a shared project the earlier rules stand.
+    expect(select([M4]).ok).toBe(true);
+    expect(select([{ ...M4, enrolled: true }], { projectMembers: ["m4"] }).ok).toBe(true);
+    expect(select([{ ...M4, enrolled: true }], { projectMembers: ["m2"] })).toMatchObject({
+      ok: false, blockReason: "hosts_not_accepting_work",
+    });
+  });
+
   it("orders any fleet consistently whichever way the hosts arrive", () => {
     fc.assert(fc.property(arbFleet, (fleet) => {
       for (const a of fleet) {

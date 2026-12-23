@@ -197,6 +197,8 @@ export interface FactoryDispatchAuthorityDeps extends FactoryCoordinatorCheckDep
   /** This owner's own checkout for the repository. A caller never names a path. */
   resolveCheckout(repositoryKey: string): Promise<string | undefined>;
   readAvailability(): FactoryAvailabilitySnapshot;
+  /** False when this machine's operator enrolled it for other managers only. */
+  admitsCoordinator(instanceId: string): boolean;
   now(): number;
 }
 
@@ -212,6 +214,9 @@ export function createFactoryDispatchAuthority(
       deps, request.repositoryKey, coordinatorId, request.refineryEpoch,
     );
     if (refused) return { reason: "not_coordinator", detail: refused };
+    if (!deps.admitsCoordinator(coordinatorId)) {
+      return { reason: "not_enrolled", detail: "This machine's operator has not allowed this instance to manage Factory projects." };
+    }
     if (!await deps.resolveCheckout(request.repositoryKey)) {
       return { reason: "no_checkout", detail: `This machine has no checkout for ${request.repositoryKey}.` };
     }

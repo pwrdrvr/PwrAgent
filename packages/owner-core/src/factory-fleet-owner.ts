@@ -734,10 +734,14 @@ export function createFactoryFleetOwner(ports: FactoryFleetOwnerPorts) {
     runBudgets: (repositoryKey: string) => budgets.run(repositoryKey),
     localAvailability,
     workHolders,
+    /** A machine that never enrolled keeps the rules it had before projects were shared. */
+    admitsCoordinator: (instanceId: string): boolean => !ports.readState().enrollment || isManager(instanceId),
+    projectMembers: (repositoryKey: string): readonly string[] | undefined => recordFor(repositoryKey)?.workflow.members,
+    localEnrolled: (): boolean => ports.readState().enrollment !== undefined,
     /** Undefined when the peer has no plan to read. Rejects when it did not answer. */
-    async peerAvailability(instanceId: string): Promise<FactoryAvailabilitySnapshot | undefined> {
+    async peerAvailability(instanceId: string): Promise<(FactoryAvailabilitySnapshot & { enrolled: boolean }) | undefined> {
       const read = await readPeer(instanceId, { repositoryKeys: [] });
-      if (read.reach === "ready") return read.status.availability;
+      if (read.reach === "ready") return { ...read.status.availability, enrolled: read.status.enrollment !== undefined };
       if (read.reach === "unsupported") return undefined;
       throw new Error(read.detail);
     },

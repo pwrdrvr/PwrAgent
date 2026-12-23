@@ -123,10 +123,14 @@ const REFUSAL_BLOCK_REASON: Record<
 > = {
   not_coordinator: "refinery_not_authorized",
   not_accepting_work: "hosts_not_accepting_work",
+  not_enrolled: "hosts_not_accepting_work",
   no_checkout: "no_eligible_host_with_capacity",
   isolation_unavailable: "no_contained_outpost_available",
   key_retired: "dispatch_unconfirmed",
 };
+
+/** What a peer's owner decided: when it takes work, and whether this coordinator may manage it. */
+type FactoryPeerWillingness = FactoryAvailabilitySnapshot & { enrolled?: boolean };
 
 export interface FactoryFederationPlacementDeps {
   localIdentity: () => FactoryPlacementLocalIdentity;
@@ -144,7 +148,10 @@ export interface FactoryFederationPlacementDeps {
   probeLocalLoadStatus?: () => Promise<FactoryPeerLoad | undefined>;
   readLocalAvailability?: () => FactoryAvailabilitySnapshot | undefined;
   /** Undefined means the peer's version has no availability plan. Throw when it did not answer. */
-  readPeerAvailability?: (instanceId: string) => Promise<FactoryAvailabilitySnapshot | undefined>;
+  readPeerAvailability?: (instanceId: string) => Promise<FactoryPeerWillingness | undefined>;
+  /** The machines of a shared project. Undefined when the project is not shared. */
+  projectMembers?: (repositoryKey: string) => readonly string[] | undefined;
+  localEnrolled?: () => boolean;
   factoryCpu?: {
     resource: (machineId: string) => string | undefined;
     perform: (request: FactoryCpuRequest) => Promise<FactoryCpuStatus | null>;
@@ -359,7 +366,7 @@ export function createFactoryFederationPlacementService(
   const peerLoadCache = new Map<string, { fetchedAt: number; load?: FactoryPeerLoad }>();
   const inFlightPeerLoads = new Map<string, Promise<FactoryPeerLoad | undefined>>();
   /** Kept after a peer disconnects, so a planned departure still explains its absence. */
-  const lastPeerAvailability = new Map<string, { fetchedAt: number; snapshot?: FactoryAvailabilitySnapshot }>();
+  const lastPeerAvailability = new Map<string, { fetchedAt: number; snapshot?: FactoryPeerWillingness }>();
   const inFlightPeerAvailability = new Map<string, Promise<ResolvedFactoryAvailability | undefined>>();
   /**
    * Tracks leases dispatched earlier in the same tick (before `saveIssuesBatch` commits)
@@ -643,6 +650,7 @@ export function createFactoryFederationPlacementService(
         activeLeaseCount: byInstance.get(local.instanceId) ?? 0,
         machineActiveLeaseCount: localMachineLeases,
         reach: "ready",
+        enrolled: deps.localEnrolled?.() === true,
         ...(localAvailability ? { availability: resolveFactoryAvailability(localAvailability, now()) } : {}),
         ...(localResources ? { resources: localResources } : {}),
         ...(input.existingOwningInstanceId === local.instanceId ? { ownsExistingThread: true } : {}),
@@ -697,6 +705,7 @@ export function createFactoryFederationPlacementService(
           activeLeaseCount: byInstance.get(peer.instanceId) ?? 0,
           machineActiveLeaseCount: peerMachineLeases,
           reach: lookup.reach,
+          enrolled: lastPeerAvailability.get(peer.instanceId)?.snapshot?.enrolled === true,
           ...(lookup.reach !== "ready" ? { reachDetail: lookup.detail } : {}),
           ...(availability ? { availability } : {}),
           ...(resources ? { resources } : {}),
@@ -938,8 +947,10 @@ export function createFactoryFederationPlacementService(
       existingOwningInstanceId,
     });
 
+    const projectMembers = deps.projectMembers?.(repositoryKey);
     const selection = selectFactoryPlacementHost({
       repositoryKey,
+      ...(projectMembers ? { projectMembers } : {}),
       refineryAuthorized: refinery.authorized,
       refineryDetail: refinery.detail,
       issue: input.issue,

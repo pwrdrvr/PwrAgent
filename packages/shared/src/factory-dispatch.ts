@@ -42,6 +42,7 @@ export type FactoryPeerDispatchRequest =
 
 export const FACTORY_DISPATCH_REFUSALS = [
   "not_coordinator",
+  "not_enrolled",
   "not_accepting_work",
   "no_checkout",
   "isolation_unavailable",
