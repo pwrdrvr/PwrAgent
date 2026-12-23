@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import {
-  factorySetupGrants, setupSpendingError,
+  factorySetupGrants, isSpendAmount, setupSpendingError,
   type FactorySetupGrant, type FactorySetupPlan, type FactorySpendingApproval,
 } from "../setup-proposal";
 
@@ -55,4 +55,12 @@ it("accepts every complete, in-range approval", () => {
     const sent: FactorySpendingApproval = { dailyUsd: daily, decisionMaxUsd: max };
     expect(setupSpendingError(p!, ["track_project", "route_jev", "daily_spend", "decision_calls"], sent)).toBeUndefined();
   }), { numRuns: 50 });
+});
+
+it("accepts an amount only when it is a whole number of millionths", () => {
+  fc.assert(fc.property(fc.integer({ min: 1, max: 1_000_000_000 }), (micros) => {
+    expect(isSpendAmount(micros / 1e6)).toBe(true);
+  }));
+  // The ledger would count this at $2.010001 against a $2.01 limit, so the approved call could never run.
+  for (const usd of [2.0100000001, 0.0000005, 1e-7]) expect(isSpendAmount(usd)).toBe(false);
 });

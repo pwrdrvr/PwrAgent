@@ -13,7 +13,8 @@ function amount(text: string) {
 }
 
 function usd(value: number) {
-  return "$" + (Number.isInteger(value * 100) ? value.toFixed(2) : String(value));
+  const cents = value.toFixed(2);
+  return "$" + (Number(cents) === value ? cents : String(value));
 }
 
 /** Spending choices start off. The operator selects each one and enters its amount. */

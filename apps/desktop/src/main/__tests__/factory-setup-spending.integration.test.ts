@@ -294,6 +294,37 @@ it.each([
     expect(h.wire).not.toHaveBeenCalled();
   });
 
+// The route change clears any earlier call approval in the same write that records the new one.
+it.each([["no earlier approval", false], ["an earlier OpenAI approval", true]])(
+  "switches from OpenAI to Jev and approves its calls together, with %s", async (_name, approvedBefore) => {
+    const h = await harness(openaiModels + accounts + project("", OPENAI_DECISIONS_MODEL));
+    if (approvedBefore) await approveFive(h, null);
+    await h.edit(jevModels() + await h.toml());
+    const p = await h.propose();
+    expect(p.plan.spending?.decision).toMatchObject({ provider: "jev", requiresRoute: true, enabled: false });
+    await expect(h.approve(p, spendGrants, { dailyUsd: 5, decisionMaxUsd: 2 })).rejects.toThrow();
+    expect((await h.snapshot()).decisionCalls !== undefined).toBe(approvedBefore);
+
+    const result = await h.approve(p, ["route_jev", ...spendGrants], { dailyUsd: 5, decisionMaxUsd: 2 });
+    expect(result.reason).toBeUndefined();
+    expect(value(result, "decisionModel")).toBe("jev-latest");
+    expect(value(result, "decisionCallsApproved")).toBe(true);
+    expect(value(result, "decisionCallMaxUsd")).toBe(2);
+    h.restart();
+    expect(await h.decide(1)).toMatchObject({ status: "assessed", provider: "jev", reservedUsd: 2 });
+    expect(h.wire.mock.calls.map(([url]) => String(url))).toEqual(["https://api.typesafe.ai/v1/systemone"]);
+  });
+
+it("drops the call approval when only the route changes", async () => {
+  const h = await harness(openaiModels + accounts + project("", OPENAI_DECISIONS_MODEL));
+  await approveFive(h, null);
+  await h.edit(jevModels() + await h.toml());
+  await h.approve(await h.propose(), ["route_jev"]);
+  expect(await h.toml()).not.toContain("decision_call_");
+  expect(await h.decide(1)).toMatchObject({ status: "hold" });
+  expect(h.wire).not.toHaveBeenCalled();
+});
+
 it("admits concurrent decisions only up to the shared limit", async () => {
   const h = await harness();
   await approveFive(h);
@@ -445,6 +476,9 @@ it.each<[string, Step[]]>([
   ["a narrower limit, then a new account", [
     limitTo(0.5), approve(5, 2), approve(1, 0.5), call(1), call(2), limitTo(3), call(2), useAccount("ak_jevsecond"),
     call(3), approve(3, 2), call(3), { do: "restart" }, call(3), call(4),
+  ]],
+  ["a maximum equal to a fractional limit", [
+    approve(2.01, 2.01), call(1), call(2), approve(4.03, 2.01), call(2), call(3),
   ]],
 ])("sends a call only under a current approval with room for its full maximum: %s", async (_name, steps) => {
   const h = await harness();

@@ -395,6 +395,15 @@ it("sends only stated amounts above zero and shows the narrower limit", () => {
   });
 });
 
+it.each([[4.1, "$4.10"], [1.15, "$1.15"], [0.125, "$0.125"]])("shows a limit of %s as %s", (limit, shown) => {
+  const spending = { ...spendingProposal.plan.spending!, limits: [{ source: "machine" as const, usd: limit }] };
+  render(<SetupProposalCard proposal={{ ...spendingProposal, plan: { ...spendingProposal.plan, spending } }}
+    busy={false} decide={vi.fn()} />);
+  fireEvent.click(screen.getByLabelText("Set a daily limit for this project"));
+  expect(screen.getByRole("region", { name: "Spending" }))
+    .toHaveTextContent(`This machine allows ${shown} · ${shown} per day applies`);
+});
+
 it("states why spending can't be approved and offers no control for it", () => {
   const plan = { ...spendingProposal.plan, optIns: [], spending: { ...spendingProposal.plan.spending!,
     holds: [{ grant: "decision_calls" as const, reason: "Automation is paused. Resume separately in Factory." }] } };

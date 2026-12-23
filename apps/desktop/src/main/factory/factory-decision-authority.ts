@@ -29,9 +29,10 @@ export function factoryDecisionAuthority(
       openaiReady: ready.includes("openai"),
     });
     if ("hold" in route) return route;
-    const expectedApiKeyId = route.provider === "jev"
+    const accountId = () => route.provider === "jev"
       ? settings.resolveDecisionModelSettings().jev?.apiKeyId
       : settings.resolveOpenAIDecisionsSettings().apiKeyId;
+    const expectedApiKeyId = accountId();
     if (!expectedApiKeyId) return { hold: "Bind the selected decision provider to the authorized account." };
     const { planDigest } = automation;
     let settle: ((actualUsd: number) => Promise<void>) | undefined;
@@ -48,7 +49,9 @@ export function factoryDecisionAuthority(
         const current = await readRiskAutomation(projectKey, threadRef);
         if (!current || current.planDigest !== planDigest || current.models?.decision !== route.model
           || !(current.spendUsd > 0) || current.spendUsd < route.maxUsd
-          || route.provider === "jev" && current.jevMaxUsd !== route.maxUsd) throw new Error("Decision authority changed.");
+          || route.provider === "jev" && current.jevMaxUsd !== route.maxUsd
+          // The key was read after the plan. Switching accounts and back leaves the plan unchanged.
+          || accountId() !== expectedApiKeyId) throw new Error("Decision authority changed.");
         try {
           settle = await reserveSpend({
             projectKey, threadRef, planDigest, kind: "decision", claimId: `${claimId}:${planDigest}`, maxUsd: route.maxUsd,

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { spendMicros } from "@pwragent/shared/setup-proposal";
 import type { createFactoryLaunchSpendStorage } from "../storage/factory-admission-storage";
 
 type Admission = {
@@ -10,8 +11,9 @@ type Admission = {
   maxUsd: number;
 };
 
+/** Finer amounts round against the caller: charges up, limits down. */
 function amount(usd: number, round = Math.ceil) {
-  const micros = round(usd * 1_000_000);
+  const micros = spendMicros(usd) ?? round(usd * 1_000_000);
   if (!Number.isFinite(usd) || usd < 0 || !Number.isSafeInteger(micros)) throw new Error("Missing or invalid Factory cost bound");
   return micros;
 }

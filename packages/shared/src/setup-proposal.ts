@@ -126,11 +126,16 @@ export interface SetupProposalOperator {
   decide(input: SetupProposalDecision): Promise<SetupProposal>;
 }
 
+/** The exact millionths of a dollar an amount states, or undefined for a finer one. Multiplying alone
+ * is not exact: $2.01 becomes 2009999.9999999998 millionths and $4.03 becomes 4030000.0000000005. */
+export function spendMicros(usd: number): number | undefined {
+  const micros = Math.round(usd * 1_000_000);
+  return Number.isSafeInteger(micros) && micros / 1_000_000 === usd ? micros : undefined;
+}
+
 /** Zero, missing, fractional-micro and non-finite amounts never authorize spending. */
 export function isSpendAmount(usd: unknown): usd is number {
-  if (typeof usd !== "number" || !Number.isFinite(usd) || usd <= 0) return false;
-  const micros = Math.round(usd * 1_000_000);
-  return Number.isSafeInteger(micros) && micros > 0 && Math.abs(usd * 1_000_000 - micros) < 1e-3;
+  return typeof usd === "number" && usd > 0 && spendMicros(usd) !== undefined;
 }
 
 export function offeredSetupGrants(plan: FactorySetupPlan): FactorySetupGrant[] {

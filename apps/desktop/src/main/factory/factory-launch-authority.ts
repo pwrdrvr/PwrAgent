@@ -14,43 +14,48 @@ type Ports = {
 /** Obtain a new owner decision at each boundary. A pre-PR selection does
  * not give a later review, model call, repair or merge any authority. */
 export function factoryLaunchAuthority(ports: Ports) {
-  async function readAutomation(projectKey: string, threadRef: string) {
+  async function readProject(projectKey: string, threadRef: string) {
     if (!ports.leaseHeld() || !projectKey || !threadRef) return;
     const current = await ports.readSetup(projectKey);
-    const { automation, assignment, plan, owner, ownership } = current;
+    const { automation, owner, ownership } = current;
     if (!ports.leaseHeld() || !current.tracked || current.projectKey !== projectKey || !owner.instanceId
-      || !ownership.complete || automation.paused || automation.mode !== "live"
-      || current.localPolicy?.autopilotMode !== "semi_auto"
-      || !["semi_auto", "enforce"].includes(current.effectiveMode)
+      || !ownership.complete || automation.paused
       || !current.eligibleThreadRefs.includes(threadRef) || automation.excludedThreadRefs.includes(threadRef)
-      || !plan.digest || plan.holds.length || plan.digest !== assignment.attestedPlanDigest
       || !Number.isFinite(automation.spendUsd) || automation.spendUsd < 0) return;
+    return current;
+  }
+  function confirmedAutomation({ automation, assignment, plan, localPolicy, effectiveMode }: FactoryProjectSetupSnapshot) {
+    if (automation.mode !== "live" || localPolicy?.autopilotMode !== "semi_auto"
+      || !["semi_auto", "enforce"].includes(effectiveMode)
+      || !plan.digest || plan.holds.length || plan.digest !== assignment.attestedPlanDigest) return;
     return { ...automation, planDigest: plan.digest };
   }
   /** Risk and recovery classifications only. This needs neither Semi-auto nor confirmed coding
    * costs, so it must never admit a coding turn, publication or merge. */
-  async function readDecisionCalls(projectKey: string, threadRef: string) {
-    if (!ports.leaseHeld() || !projectKey || !threadRef) return;
-    const current = await ports.readSetup(projectKey);
-    const { automation, decisionCalls, owner, ownership } = current;
-    if (!decisionCalls || !ports.leaseHeld() || !current.tracked || current.projectKey !== projectKey || !owner.instanceId
-      || !ownership.complete || automation.paused
-      || !current.eligibleThreadRefs.includes(threadRef) || automation.excludedThreadRefs.includes(threadRef)
-      || !Number.isFinite(automation.spendUsd) || !(automation.spendUsd > 0)) return;
+  function approvedDecisionCalls({ automation, decisionCalls }: FactoryProjectSetupSnapshot) {
+    if (!decisionCalls || !(automation.spendUsd > 0)) return;
     return {
       spendUsd: automation.spendUsd, models: { decision: automation.models.decision },
       jevMaxUsd: decisionCalls.maxUsd, planDigest: decisionCalls.planDigest,
     };
   }
+  async function readAutomation(projectKey: string, threadRef: string) {
+    const current = await readProject(projectKey, threadRef);
+    return current && confirmedAutomation(current);
+  }
+  // Setup reads list every thread, model and account, so each check takes one and decides from it.
   const ledger = factoryLaunchSpend(ports.store, async (projectKey, threadRef, { kind, planDigest }) => {
-    const calls = kind === "decision" ? await readDecisionCalls(projectKey, threadRef) : undefined;
-    return calls?.planDigest === planDigest ? calls : readAutomation(projectKey, threadRef);
+    const current = await readProject(projectKey, threadRef);
+    if (!current) return;
+    const calls = kind === "decision" ? approvedDecisionCalls(current) : undefined;
+    return calls?.planDigest === planDigest ? calls : confirmedAutomation(current);
   });
   return {
     readAutomation,
     reserveSpend: (input: Parameters<typeof ledger.reserveSpend>[0]) => ledger.reserveSpend(input),
     async readRiskAutomation(this: void, projectKey: string, threadRef: string) {
-      const automation = await readDecisionCalls(projectKey, threadRef) ?? await readAutomation(projectKey, threadRef);
+      const current = await readProject(projectKey, threadRef);
+      const automation = current && (approvedDecisionCalls(current) ?? confirmedAutomation(current));
       if (!automation) return;
       return { ...automation, dailySpendUsd: automation.spendUsd, spendUsd: ledger.remaining(projectKey, automation.spendUsd) };
     },
