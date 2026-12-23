@@ -40,21 +40,29 @@ it("two sides sending as fast as they may never exhaust the bucket they share", 
 
 // The promise: a revocation can always arrive. The link must end at the first
 // check where the service had a whole interval to answer and did not. It must
-// never end while answers arrive, or while the socket could not be read.
+// never end while answers arrive, or if the socket was paused in that interval.
 it("ends the link at the first check that follows a whole silent interval", () => {
-  fc.assert(fc.property(
-    // One entry per check: what happened since the one before it.
-    fc.array(fc.record({ answers: fc.integer({ min: 0, max: 2 }), paused: fc.boolean() }), { minLength: 1, maxLength: 30 }),
-    intervals => {
-      const silence = new RelaySilence();
-      const ended = intervals.findIndex(({ answers, paused }) => {
-        for (let count = 0; count < answers; count++) silence.hear();
-        return silence.check(paused);
-      });
-      // Before the first check no ping was sent, so nothing was owed yet.
-      const expected = intervals.findIndex(({ answers, paused }, at) =>
-        at > 0 && !answers && !paused && !intervals[at - 1]!.paused);
-      expect(ended).toBe(expected);
-    },
-  ), { numRuns: 100 });
+  const event = fc.constantFrom("answer", "pause", "resume", "check", "check", "check");
+  fc.assert(fc.property(fc.array(event, { minLength: 1, maxLength: 40, size: "max" }), events => {
+    const silence = new RelaySilence();
+    let paused = false;
+    // Before the first check no ping was sent, so nothing was owed yet.
+    let excused = true;
+    for (const next of events) {
+      if (next === "answer" && !paused) {
+        silence.hear();
+        excused = true;
+      } else if (next === "pause") {
+        paused = excused = true;
+      } else if (next === "resume" && paused) {
+        paused = false;
+        silence.hear();
+      } else if (next === "check") {
+        const ended = silence.check(paused);
+        expect(ended).toBe(!excused);
+        if (ended) return;
+        excused = paused;
+      }
+    }
+  }), { numRuns: 100 });
 });

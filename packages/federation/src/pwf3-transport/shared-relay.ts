@@ -91,6 +91,7 @@ export class RelayPace {
 export class RelaySilence {
   private heard = true;
 
+  /** Something arrived, or a pause ended and an answer may still be unread. */
   hear() {
     this.heard = true;
   }
@@ -98,7 +99,7 @@ export class RelaySilence {
   /** `paused`: the session holds the socket back, so an answer cannot be read. */
   check(paused: boolean) {
     const silent = !this.heard && !paused;
-    this.heard = paused;
+    this.heard = false;
     return silent;
   }
 }
@@ -193,6 +194,10 @@ export function openRelay(join: RelayJoin, options: RelayOptions, signal: AbortS
       },
     });
 
+    const read = () => {
+      silence.hear();
+      socket.resume();
+    };
     const begin = () => {
       session = new Session({
         write(bytes, done) {
@@ -205,11 +210,11 @@ export function openRelay(join: RelayJoin, options: RelayOptions, signal: AbortS
           else send();
         },
         pause: () => socket.pause(),
-        resume: () => socket.resume(),
+        resume: read,
         close(code) {
           if (reason) return;
           // A closed session never resumes, but the service can still revoke.
-          socket.resume();
+          read();
           const notice = Buffer.alloc(closeBytes);
           notice.writeUInt16BE(code);
           socket.send(notice, { binary: true });

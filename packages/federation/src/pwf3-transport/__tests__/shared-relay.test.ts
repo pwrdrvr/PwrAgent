@@ -163,16 +163,22 @@ it("moves to QUIC, stops using the relay, and still ends when the service revoke
   await link.closed;
 });
 
-it("ends a QUIC session at the second check after the service goes silent, and not before", async () => {
-  // Run the relay's own check by hand. Every other timer stays real.
+/** Lets a test run each relay's own check by hand. Every other timer stays real. */
+function relayChecks() {
   const checks: (() => void)[] = [];
   const real = globalThis.setInterval;
-  const intervals = vi.spyOn(globalThis, "setInterval").mockImplementation(((run: () => void, ms: number) => {
+  const spy = vi.spyOn(globalThis, "setInterval").mockImplementation(((run: () => void, ms: number) => {
     if (ms === 30000) checks.push(run);
     return real(run, ms);
   }) as typeof setInterval);
+  cleanup.push(() => spy.mockRestore());
+  return checks;
+}
+
+it("ends a QUIC session at the second check after the service goes silent, and not before", async () => {
+  const checks = relayChecks();
   const emitted = vi.spyOn(WebSocket.prototype, "emit");
-  cleanup.push(() => { intervals.mockRestore(); emitted.mockRestore(); });
+  cleanup.push(() => emitted.mockRestore());
   const answers = () => emitted.mock.calls.flatMap(([event, data], index) =>
     event === "message" && String(data) === "pong" ? [emitted.mock.contexts[index] as WebSocket] : []);
   const check = () => { for (const run of checks) run(); };
@@ -205,6 +211,39 @@ it("ends a QUIC session at the second check after the service goes silent, and n
   check();
   expect(alive()).toEqual([false, false]);
   await expect(Promise.all([link.ended, host.ended])).resolves.toEqual(["lost", "lost"]);
+});
+
+it("does not take a pause that ends just before a check for silence", async () => {
+  const checks = relayChecks();
+  let finishWork!: () => void;
+  const work = new Promise<void>(resolve => { finishWork = resolve; });
+  const { pause, resume } = WebSocket.prototype;
+  const steps: string[] = [];
+  // The ping goes out just before the pause, so its answer stays unread. The
+  // next check runs after the pause, but before the socket is read again.
+  const held = vi.spyOn(WebSocket.prototype, "pause").mockImplementation(function (this: WebSocket) {
+    if (!steps.length) checks[0]!();
+    steps.push("pause");
+    pause.call(this);
+  });
+  const read = vi.spyOn(WebSocket.prototype, "resume").mockImplementation(function (this: WebSocket) {
+    resume.call(this);
+    if (steps.at(-1) === "pause") checks[0]!();
+    steps.push("resume");
+  });
+  cleanup.push(() => { held.mockRestore(); read.mockRestore(); finishWork(); });
+  const test = await pair(await service(40_000_000), undefined, undefined, undefined, { work });
+  const { session } = await test.dialing();
+  const host = await test.hosting;
+  const sent = Array.from({ length: 24 }, () => test.call(session, Buffer.alloc(120000)));
+  await vi.waitFor(() => expect(steps).toEqual(["pause"]), 4000);
+  finishWork();
+  await Promise.race([
+    vi.waitFor(() => expect(test.replies).toHaveLength(sent.length), 4000),
+    host.ended.then(reason => { throw new Error("The host ended: " + reason); }),
+  ]);
+  expect(steps.slice(0, 2)).toEqual(["pause", "resume"]);
+  expect(host.session.signal.aborted).toBe(false);
 });
 
 it("still hears a revocation when the first session closed while it was not reading", async () => {
