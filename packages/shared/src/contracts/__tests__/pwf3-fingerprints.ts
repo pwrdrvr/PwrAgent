@@ -79,6 +79,7 @@ const optionalSuffixes = new Map([
   ["domain.read/git.status", ["directoryRefresh/2"]],
   ["domain.read/git.pullRequests", ["refreshIntent/4", "pullRefresh/3"]],
   ["domain.read/git.workingState", ["refreshTrigger/4", "scheduled/3"]],
+  ["domain.read/git.forge", ["forgeRead/4", "forgeReply/3"]],
   ["domain.read/git.commits", ["unpublished/4", "worktreeCommits/3"]],
   ["domain.read/git.diff", ["unpublished/6", "worktreeDiff/3"]],
   ["domain.read/git.heldWakes", ["detailed/4", "wakeups/3"]],

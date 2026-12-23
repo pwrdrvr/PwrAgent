@@ -8,36 +8,13 @@ import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { commandHash } from "@pwragent/owner-core/pwf3-command-receipts";
 import { PWF3_CORE_FEATURE_MASK, WireErrorCode as E, type DetCbor, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { commands, queries, PeerRole, ProfileId, type Dispatch, type DomainRead } from "@pwragent/shared/contracts/pwf3-registry";
-import type { Descriptor } from "@pwragent/shared/contracts/pwf3-schema";
+import { sample } from "./helpers/pwf3-operation-sample";
 import { SqliteCommandReceiptStore } from "@pwragent/sqlite-storage/pwf3-command-receipt-store";
 import { DomainDispatcher, type OwnerCommands, type OwnerQueries } from "../app-server/pwf3-domain-dispatch";
 import { FEDERATION_CAPABILITIES } from "@pwragent/shared/contracts/federation";
 import * as adapter from "../federation/pwf3-desktop-domain-adapter";
 import { network } from "./helpers/pwf3-desktop-network";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
-
-// An independent minimum record for each registered shape. This matrix tests
-// the actual dispatcher, codec, authorization and receipt store. The terminal
-// owner ports record calls so no external service or workstation is mutated.
-function sample(d: Descriptor, field = ""): unknown {
-  switch (d.kind) {
-    case "integer": return Math.max(d.min, 0);
-    case "bigint": return BigInt(d.min) > 0n ? BigInt(d.min) : 0n;
-    case "boolean": return false;
-    case "bytes": return Buffer.alloc(d.min);
-    case "enum": return d.values[0];
-    case "text": return field === "backend" ? "codex" : field === "owner" ? "owner" : "a".repeat(Math.max(1, d.min));
-    case "array": return Array.from({ length: d.min }, () => sample(d.item));
-    case "map": return new Map();
-    case "record": return Object.fromEntries(d.fields.filter(f => !f.optional).map(f => [f.name, sample(f.type, f.name)]));
-    case "tagged": return sample(d.cases[0][1]);
-    case "union": return sample(d.variants[0]);
-    case "pair": return [sample(d.first), sample(d.second)];
-    case "refine":
-    case "recursive": return sample(d.type, field);
-    case "ref": throw new Error(d.name);
-  }
-}
 
 function value<T>(response: Pwf3IpcResult<T>) {
   if (!response.ok) throw new Error("native error " + response.error.code);

@@ -1,3 +1,4 @@
+import { forgeRead, forgeReply } from "./pwf3-forge-reads";
 import * as observations from "./pwf3-host-observations";
 import * as mcp from "./pwf3-mcp";
 import { dependency, dependencyMetadata, dependencyMutation, dependencyReply, dependencySelection } from "./pwf3-dependencies";
@@ -658,7 +659,6 @@ export const historyWindow = row({
 // exclusively in tests. Keep selector and result together for each query.
 const page = { cursor: opt(cursor), limit: opt(limit) };
 const threadPage = row({ thread: threadKey, ...page });
-const projectPage = row({ projectKey: id, ...page });
 const listing = row(page);
 function list<T>(item: Schema<T>) {
   return row({ items: array(item, 200), nextCursor: opt(cursor) });
@@ -1000,7 +1000,8 @@ function buildQueries() {
     "files.recent": sensitive(row({ thread: threadKey, ...page, references: opt(lit(true)) }),
       row({ items: array(file, 200), nextCursor: opt(cursor), recentFiles: opt(array(row({ path: text(4096), label }), 200)) })),
     "files.browse": sensitive(row({ thread: threadKey, path: id, ...page }), list(file)),
-    "git.forge": git(projectPage, list(pr)),
+    "git.forge": git(row({ projectKey: id, ...page, forgeRead: opt(forgeRead) }),
+      row({ items: array(pr, 200), nextCursor: opt(cursor), forgeReply: opt(forgeReply) })),
     "git.preflight": git(union(pull, row({ gitThread: threadKey, url: opt(label) })), union(
       row({ head: id, base: id, mergeable: bool, checksPassed: bool }),
       row({ gitPolicy: mergeSummary, snapshot: opt(row({ repository: id, pr: u32, head: id, base: id, ready: bool })) }),
@@ -2010,6 +2011,11 @@ function buildRegistry() {
     if (tag === "git.preflight" || tag === "git.drift" || tag === "git.plan" || tag === "git.lock") {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
         "gitThread" in selector ? { additionalProfiles: [[2, 5]] } : {});
+      continue;
+    }
+    if (tag === "git.forge") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        selector.forgeRead ? { requiredGrantScopes: q.mask | 2n, additionalProfiles: [[2, 5]] } : {});
       continue;
     }
     if (tag === "git.status" || tag === "git.pullRequests" || tag === "git.workingState" || tag === "git.commits" || tag === "git.diff") {

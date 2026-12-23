@@ -1,8 +1,9 @@
+import { ForgeReadError, validateForgeReadArgs } from "../pr-status/forge-tool-contract";
 import { dependency, dependencyMetadata, dependencyMutation, dependencySelection } from "@pwragent/shared/contracts/pwf3-dependencies";
 import { projectChildSummary } from "../app-server/pwf3-owner-projections";
 import { buildDesktopPlatformServices, readCheckoutViews, type DesktopEngineServices } from "./pwf3-desktop-owner-bindings";
 import { type NavigationRow } from "@pwragent/shared/contracts/navigation";
-import { collections, commands, fullRow, scheduleMetadata, type scheduleSelection } from "@pwragent/shared/contracts/pwf3-registry";
+import { collections, commands, fullRow, queries, scheduleMetadata, type scheduleSelection } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
 import { Pwf3CollectionId as Id } from "@pwragent/shared/contracts/pwf3";
 import { normalizeThreadSearchLimit, type ThreadSearchResponse } from "@pwragent/shared/contracts/thread-search";
@@ -535,6 +536,11 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         if (request.tag === "files.recent" && request.selector.references && !caps.includes("remote_window")) return false;
         if (request.tag === "thread.skills" && request.selector.skillRequest && !caps.includes("thread_detail")) return false;
         if ((request.tag === "thread.skills" || request.tag.startsWith("files.")) && !host.permissions().filePull) return false;
+        if (request.tag === "git.forge" && request.selector.forgeRead) {
+          const { forgeRead, projectKey, limit, cursor } = request.selector;
+          if (context.callerNamespace || !caps.includes("thread_detail") || projectKey !== forgeRead.threadId
+            || limit !== undefined || cursor !== undefined || !visible(context.authenticatedOrigin, forgeRead)) return false;
+        }
         if ((request.tag === "git.commits" || request.tag === "git.diff") && request.selector.unpublished
           && (context.callerNamespace || !visible(context.authenticatedOrigin, request.selector.unpublished.thread))) return false;
         if ((request.tag === "mcp.call" || request.tag === "mcp.app") && (!caps.includes("thread_detail") || context.callerNamespace)) return false;
@@ -1269,7 +1275,7 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
   return {
     peer, localInstanceId, domain, history, desktopHistory: threadsVersion >= 4, threadsVersion, navigation, transfers, shareRead, digests, fileSession, resources: app.resources, subscriptions: app.subscriptions,
     async read<Q extends DomainRead>(query: Q, signal?: AbortSignal) {
-      const budget = query.tag === "usage.analysis" ? 120000 : 30000;
+      const budget = query.tag === "usage.analysis" ? 120000 : query.tag === "git.forge" ? 60000 : 30000;
       return unwrap(await domain.read(query, budget, signal ?? AbortSignal.timeout(budget)));
     },
     async dispatch(command: DesktopCommand, signal?: AbortSignal) {
@@ -2179,15 +2185,17 @@ async function projectNames(read: (cursor?: Uint8Array) => Promise<{ items: { na
 // Select on every call. A backend can outlive the connection it was created
 // on, including a successful migration from the standalone listener.
 function decodeFullRowEntry(item: Infer<typeof fullRow>) {
-  const backend = isAppServerBackendKind(item.backend) ? item.backend : "codex";
+  const { backend } = item;
+  if (!isAppServerBackendKind(backend)) throw new Error("Unknown navigation backend.");
   const nav = item.navigation;
   const row: NavigationRow = nav
     ? { ...nav.fields, ref: { backend, threadId: item.threadId }, id: item.threadId, source: backend, title: item.title }
     : {
       ref: { backend, threadId: item.threadId }, id: item.threadId, source: backend, title: item.title,
       titleSource: "derived", inbox: { inInbox: item.unreadCount > 0 }, linkedDirectories: [],
-      updatedAt: Number(item.updatedAtMs),
-    } as unknown as NavigationRow;
+      updatedAt: Number(item.updatedAtMs), rowRevision: Buffer.from(item.rowRev).toString("base64url"),
+      ordinaryChildCount: 0, nativeSubAgentGroupPresent: false, queueCount: item.queueDepth, queueState: "unknown",
+    };
   return {
     row,
     orderKey: nav?.orderKey ?? "",
@@ -2706,19 +2714,19 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     }
     const result = await client.read({
       tag: "navigation.workspace",
-      selector: omitUndefinedFields({
-        pageIdentity: true as const,
+      selector: queries["navigation.workspace"].selector.parse(omitUndefinedFields({
+        pageIdentity: true,
         anchor: request.anchor?.kind === "thread" ? identity(request.anchor.ref)
           : request.anchor && { key: request.anchor.key },
         retainedRange: request.retainedRange,
-        query: request.query as never,
+        query: request.query,
         consumer: request.consumer,
         backend: request.backend,
         readReason: request.readReason,
         pageSize: request.pageSize,
         cursor: request.cursor,
         completeBaselineRevision: request.completeBaselineRevision,
-      }),
+      }), "encode", []).value,
     }, fleetSignal(options, 30000));
     return {
       protocol: 2 as const,
@@ -3845,11 +3853,44 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     });
   }
 
-  override async readForge(request: Input<"readForge">) {
+  override async readForge(request: Input<"readForge">, options?: Parameters<Backend["readForge"]>[1]) {
     const client = this.native();
-    if (!client) return super.readForge(request);
-    const req = request as unknown as { projectKey?: string };
-    return await client.read({ tag: "git.forge", selector: { projectKey: req.projectKey ?? "default" } });
+    if (!client) return super.readForge(request, options);
+    const { backend, threadId, operation } = request;
+    validateForgeReadArgs(operation, request.args);
+    const { backend: source, threadId: thread, instanceId, ...args } = request.args;
+    if (instanceId !== undefined || (source !== undefined && source !== backend) || (thread !== undefined && thread !== threadId)) {
+      throw new ForgeReadError("invalid_arguments", "Forge read target does not match the owner thread.");
+    }
+    const { forgeReply, items, nextCursor } = await client.read({
+      tag: "git.forge", selector: { projectKey: threadId, forgeRead: { backend, threadId, operation, args: omitUndefinedFields(args) } },
+    }, fleetSignal(options, 60_000));
+    if (!forgeReply || items.length || nextCursor !== undefined) throw new ForgeReadError("invalid_response", "Missing forge reply.");
+    if ("error" in forgeReply) throw new ForgeReadError(forgeReply.error.code, forgeReply.error.message);
+    if (forgeReply.operation !== operation) throw new ForgeReadError("invalid_response", "Unexpected forge operation.");
+    switch (forgeReply.operation) {
+      case "get_forge_status": {
+        const { observations, error } = forgeReply.result;
+        return { ...forgeReply.result, error: error ?? null, observations: observations.map(item => ({
+          ...item, fetchedAt: item.fetchedAt ?? null, ageMs: item.ageMs ?? null, error: null,
+        })) };
+      }
+      case "read_ci_job_log": {
+        const { log } = forgeReply.result;
+        return { ...forgeReply.result, log: { ...log, next: log.next ?? null } };
+      }
+      case "get_commit_checks": {
+        const { nextPage, statusesNextPage, checksNextPage } = forgeReply.result;
+        return { ...forgeReply.result, nextPage: nextPage ?? null, checksNextPage: checksNextPage ?? null,
+          statusesNextPage: statusesNextPage ?? null };
+      }
+      case "get_ci_run":
+      case "list_ci_runs":
+      case "list_ci_artifacts":
+        return { ...forgeReply.result, nextPage: forgeReply.result.nextPage ?? null };
+      default:
+        return forgeReply.result;
+    }
   }
 
   override async readThreadPullRequestMergeV1(request: Input<"readThreadPullRequestMergeV1">) {

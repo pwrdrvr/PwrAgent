@@ -12575,7 +12575,9 @@ function localBackendOperations(
     async readForge(request, options) {
       const deadline = options?.deadlineAt ?? Date.now() + 60_000;
       if (deadline <= Date.now()) throw new Error("Forge read deadline expired.");
-      return await getDesktopBackendRegistry().readForgeForPeer(request, AbortSignal.timeout(Math.min(60_000, deadline - Date.now())));
+      const timeout = AbortSignal.timeout(Math.max(0, Math.min(60_000, deadline - Date.now())));
+      const signal = options?.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+      return await getDesktopBackendRegistry().readForgeForPeer(request, signal);
     },
     async detachThreadPullRequest(
       request: DetachThreadPullRequestRequest,

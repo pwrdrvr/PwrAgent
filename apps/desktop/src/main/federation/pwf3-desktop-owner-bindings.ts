@@ -1,3 +1,5 @@
+import { forgeReply } from "@pwragent/shared/contracts/pwf3-forge-reads";
+import { ForgeReadError, validateForgeReadArgs } from "../pr-status/forge-tool-contract";
 import { parsePullRequestReferenceUrl } from "../pr-status/forge-reference";
 import { isCelestialIconId } from "@pwragent/shared/contracts/celestial";
 import { authenticateMessageOrigin } from "@pwragent/federation/federation-message-origin";
@@ -268,6 +270,29 @@ function bindGitPorts(desktop: DesktopEngineServices): DesktopPlatformServices["
     };
   }
   return {
+    async readForge({ backend: source, threadId, operation, args }, { signal }) {
+      try {
+        validateForgeReadArgs(operation, args);
+        const result = await requireFn(backend.readForge)({
+          backend: source, threadId, operation, args: { ...args, backend: source, threadId },
+        }, { signal, deadlineAt: Date.now() + 60_000 });
+        // The host API uses null for absent cursors and cache timestamps. Native
+        // records encode absence by omitting the optional key.
+        const reply = omitUndefinedFields({ operation, result });
+        function omitNull(value: unknown) {
+          if (!value || typeof value !== "object") return;
+          for (const [key, field] of Object.entries(value)) {
+            if (field === null) Reflect.deleteProperty(value, key);
+            else omitNull(field);
+          }
+        }
+        omitNull(reply);
+        return forgeReply.parse(reply, "encode", []).value;
+      } catch (error) {
+        if (error instanceof ForgeReadError) return { error: { code: error.code, message: error.message } };
+        throw error;
+      }
+    },
     async pulls(projectKey, { signal }) {
       const index = await loadLocalNavigationQueryIndex({ callerReason: "pwf3-navigation", registry, signal, reuseSettledLive: true });
       const seen = new Set<string>();
@@ -1173,11 +1198,13 @@ export function buildDesktopPlatformServices(params: {
         }, { signal: caller.signal });
         if (selector.rankedMetadata) {
           const matches = threads.map(thread => {
-            const { summary, isPinned, archiveRetentionStartedAt, archiveRetentionProtectedReason } = thread;
-            return omitUndefinedFields({
-              ...projectChildSummary({ inbox: { inInbox: false }, ...thread }),
-              summary, isPinned, archiveRetentionStartedAt, archiveRetentionProtectedReason,
-            });
+            // Local linked directories can carry explicit undefined optionals.
+            // Omit them before the child projection validates nested fields.
+            const { summary, isPinned, archiveRetentionStartedAt, archiveRetentionProtectedReason, ...candidate } = thread;
+            return {
+              ...projectChildSummary(omitUndefinedFields({ inbox: { inInbox: false }, ...candidate })),
+              ...omitUndefinedFields({ summary, isPinned, archiveRetentionStartedAt, archiveRetentionProtectedReason }),
+            };
           });
           return { threads: [], matches, totalCount, truncated };
         }

@@ -686,19 +686,26 @@ it.each([false, true])("delivers complete workspace directories and typed ancest
 });
 
 it.each([false, true])("keeps summary-only metadata hits and owner ranking at the page limit (routed %s)", async routed => {
-  const { backend, owner, first, legacy } = await network(routed);
-  const hit = { id: "t", title: "Unrelated", titleSource: "explicit", source: "codex", linkedDirectories: [],
+  const { backend, owner, client, first, legacy } = await network(routed);
+  const directory = { id: "repo", kind: "local", path: "/repo", label: "repo" } as const;
+  const hit = { id: "t", title: "Unrelated", titleSource: "explicit", source: "codex", linkedDirectories: [directory],
     projectKey: "proj", summary: "unique phrase", isPinned: true, updatedAt: 30 } as const;
   const listThreads = vi.fn(async () => ({ backend: "all" as const, fetchedAt: 45, threads: [
-    { ...hit, linkedDirectories: [] }, { ...hit, linkedDirectories: [], id: "earlier", updatedAt: 27 },
+    { ...hit, linkedDirectories: [{ ...directory, worktreePath: undefined, gitBranch: undefined }] },
+    { ...hit, linkedDirectories: [], id: "earlier", updatedAt: 27 },
     { ...hit, linkedDirectories: [], id: "other", projectKey: "ignored" },
   ] }));
   Object.assign(owner.desktop.backend, { searchFederatedThreads: searchFederatedThreadsOnOwner.bind(null, { listThreads }) });
   const query = { query: "unique", limit: 1, backend: "codex" as const, updatedAfter: 25, projectKeys: ["proj"] };
   expect(await backend.searchFederatedThreads(query)).toMatchObject({ threads: [hit], totalCount: 2, truncated: true });
   expect(listThreads).toHaveBeenCalledTimes(1);
-  first.revoke();
+  owner.caps.splice(owner.caps.indexOf("federated_search"), 1);
   await expect(backend.searchFederatedThreads(query)).rejects.toThrow();
+  first.revoke();
+  expect(first.server.signal.aborted).toBe(true);
+  // The in-memory wire does not propagate a socket close to the dialer.
+  first.client.close();
+  await expect(client.read({ tag: "search.metadata", selector: { query: "unique", limit: 1 } })).rejects.toThrow();
   expect(listThreads).toHaveBeenCalledTimes(1);
   expect(legacy).not.toHaveBeenCalled();
 });
