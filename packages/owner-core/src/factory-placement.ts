@@ -3,13 +3,12 @@ import {
   strictestFactoryAvailability,
   type ResolvedFactoryAvailability,
 } from "@pwragent/shared/factory-availability";
+import { isUntrustedExternalWorkItem } from "@pwragent/shared/factory-external-work";
 import { normalizeCanonicalRepositoryKey } from "@pwragent/shared/factory-federation";
 import {
   FACTORY_EXECUTION_TARGET_ISOLATION_RANK,
-  TRUSTED_AUTHOR_ASSOCIATIONS,
   type FactoryDeliveryLoopIssueInput,
   type FactoryExecutionTarget,
-  type FactoryGitHubAuthorAssociation,
   type FactoryHostResources,
   type FactoryItemPlacementOverride,
   type FactoryPeerReachState,
@@ -92,67 +91,6 @@ export type FactoryPlacementSelectionResult =
     explanations: FactoryPlacementExplanation[];
   };
 
-function normalizeLogin(login: string | undefined): string {
-  return (login ?? "").trim().replace(/^@/, "").toLowerCase();
-}
-
-function isTrustedAuthor(
-  authorLogin: string | undefined,
-  authorAssociation: FactoryGitHubAuthorAssociation | undefined,
-  ownerLogins: readonly string[],
-): boolean {
-  const normalized = normalizeLogin(authorLogin);
-  if (ownerLogins.length > 0) {
-    if (!normalized) return false;
-    for (const allowed of ownerLogins) {
-      if (normalizeLogin(allowed) === normalized) return true;
-    }
-    return false;
-  }
-  if (!authorAssociation) return false;
-  return TRUSTED_AUTHOR_ASSOCIATIONS.has(authorAssociation);
-}
-
-/**
- * Determines whether a work item or its attached pull request originates from
- * an untrusted 3rd-party external contributor (fail-closed when external PR
- * metadata is present and the author is not trusted).
- */
-export function isUntrustedExternalWorkItem(
-  issue: Pick<
-    FactoryDeliveryLoopIssueInput,
-    "source" | "authorLogin" | "authorAssociation" | "isExternalContributor" | "pr"
-  >,
-  config: { ownerLogins?: readonly string[] },
-): boolean {
-  if (issue.isExternalContributor === true) {
-    return true;
-  }
-  const ownerLogins = config.ownerLogins ?? [];
-
-  if (issue.pr) {
-    if (issue.pr.isCrossRepository === true) {
-      // Fork PRs are treated as external unless explicitly authored by a trusted maintainer.
-      if (!isTrustedAuthor(issue.pr.authorLogin, issue.pr.authorAssociation, ownerLogins)) {
-        return true;
-      }
-    }
-    if (issue.pr.authorAssociation !== undefined || issue.pr.authorLogin !== undefined) {
-      if (!isTrustedAuthor(issue.pr.authorLogin, issue.pr.authorAssociation, ownerLogins)) {
-        return true;
-      }
-    }
-  }
-
-  if (issue.authorAssociation !== undefined || (ownerLogins.length > 0 && issue.authorLogin !== undefined)) {
-    if (!isTrustedAuthor(issue.authorLogin, issue.authorAssociation, ownerLogins)) {
-      return true;
-    }
-  }
-
-  return false;
-}
-
 /**
  * Merges profile-local and repo `.pwragent/FACTORY.md` placement policies using
  * a strict one-way isolation ratchet:
@@ -222,7 +160,7 @@ export function mergePlacementPoliciesWithRatchet(
 export function resolveEffectivePlacementRequirement(input: {
   issue: Pick<
     FactoryDeliveryLoopIssueInput,
-    "source" | "authorLogin" | "authorAssociation" | "isExternalContributor" | "pr" | "placementOverride"
+    "source" | "kind" | "authorLogin" | "authorAssociation" | "isExternalContributor" | "pr" | "placementOverride"
   >;
   localPolicy?: FactoryPlacementPolicy;
   repoPolicy?: FactoryPlacementPolicy;
@@ -465,7 +403,7 @@ export interface SelectFactoryPlacementHostInput {
   reconcilingHandoff?: boolean;
   issue: Pick<
     FactoryDeliveryLoopIssueInput,
-    "source" | "authorLogin" | "authorAssociation" | "isExternalContributor" | "pr" | "placementOverride"
+    "source" | "kind" | "authorLogin" | "authorAssociation" | "isExternalContributor" | "pr" | "placementOverride"
   >;
   localPolicy?: FactoryPlacementPolicy;
   repoPolicy?: FactoryPlacementPolicy;

@@ -247,7 +247,7 @@ function parseIsoMs(raw: unknown): number | undefined {
   return Number.isFinite(ms) ? ms : undefined;
 }
 
-function parseAuthorAssociation(raw: unknown): FactoryGitHubAuthorAssociation {
+export function parseAuthorAssociation(raw: unknown): FactoryGitHubAuthorAssociation {
   const upper = typeof raw === "string" ? raw.toUpperCase() : "NONE";
   return VALID_ASSOCIATIONS.has(upper) ? upper as FactoryGitHubAuthorAssociation : "NONE";
 }
@@ -530,6 +530,8 @@ export interface HydratedGithubWorkItem {
   forceStateOverride?: boolean;
   labels: string[];
   updatedAt: number;
+  authorLogin?: string;
+  authorAssociation?: FactoryGitHubAuthorAssociation;
   blockedBy: FactoryDeliveryLoopBlockingIssueRef[];
   parentId?: string;
   parentKey?: string;
@@ -809,12 +811,18 @@ function applyOperatorReplyAssistantWatermark(
 function preservedPlacementAndLeaseFields(
   prev: FactoryDeliveryLoopIssueInput | undefined,
   liveTask: FactoryDeliveryLoopLiveTask | undefined,
+  fresh: Pick<FactoryDeliveryLoopIssueInput, "authorLogin" | "authorAssociation"> = {},
 ): Partial<FactoryDeliveryLoopIssueInput> {
-  if (!prev) return {};
+  // A fresh author replaces both stored fields, so an old login cannot vouch for a new association.
+  const { authorLogin, authorAssociation } = fresh.authorAssociation ? fresh : prev ?? {};
+  const author = {
+    ...(authorLogin ? { authorLogin } : {}),
+    ...(authorAssociation ? { authorAssociation } : {}),
+  };
+  if (!prev) return author;
   const taskRunning = liveTask?.status === "running";
   return {
-    ...(prev.authorLogin ? { authorLogin: prev.authorLogin } : {}),
-    ...(prev.authorAssociation ? { authorAssociation: prev.authorAssociation } : {}),
+    ...author,
     ...(prev.isExternalContributor !== undefined ? { isExternalContributor: prev.isExternalContributor } : {}),
     ...(prev.placementOverride ? { placementOverride: prev.placementOverride } : {}),
     // Always preserve prev.executionLease across hydration even when the task is no longer running
@@ -1251,7 +1259,7 @@ export function mergeHydratedDeliveryLoopIssues(input: {
       ...(nextIntakeTriage ? { intakeTriage: nextIntakeTriage } : {}),
       ...(nextOperatorReplyAt !== undefined ? { operatorReplyAt: nextOperatorReplyAt } : {}),
       ...(nextOperatorReplyText ? { operatorReplyText: nextOperatorReplyText } : {}),
-      ...preservedPlacementAndLeaseFields(effectivePrev, redMainRecurred ? undefined : reconciled.liveTask),
+      ...preservedPlacementAndLeaseFields(effectivePrev, redMainRecurred ? undefined : reconciled.liveTask, gh),
     });
   }
 

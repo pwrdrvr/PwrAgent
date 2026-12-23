@@ -429,6 +429,38 @@ describe("PWR-301 Factory placement, isolation, leases, and stage WIP caps UI", 
     expect(callOrder).toEqual(["settings:start", "settings:done", "deliveryLoop"]);
   });
 
+  it("keeps the external-work rule on while several machines share the project", () => {
+    const onUpdateLocalPolicy = vi.fn();
+    const base = makeAutopilotSnapshot().policy;
+    render(
+      <FactoryLocalAutopilotPanel
+        projects={[PROJECT]}
+        selectedProject={PROJECT}
+        snapshot={makeAutopilotSnapshot({
+          policy: {
+            ...base,
+            sharedProjectIsolation: true,
+            placement: { executionTarget: "any", requireOutpostForExternalPrs: true },
+            repoPlacement: { requireOutpostForExternalPrs: true },
+          },
+        })}
+        deliveryLoopSnapshot={makeLoopSnapshot()}
+        onSelectProject={vi.fn()}
+        onUpdateLocalPolicy={onUpdateLocalPolicy}
+        onOpenBacklog={vi.fn()}
+      />,
+    );
+
+    const toggle = screen.getByTestId("factory-require-outpost-external-toggle");
+    expect(toggle).toBeDisabled();
+    fireEvent.click(toggle);
+    expect(onUpdateLocalPolicy).not.toHaveBeenCalled();
+    // The reason is the shared project, not a repository file that may not exist.
+    const note = screen.getByTestId("factory-placement-repo-lock");
+    expect(note).toHaveTextContent("Always on while several machines share this project.");
+    expect(note).not.toHaveTextContent("FACTORY.md");
+  });
+
   it("scopes per-row placement lock, override target, and card capacity to each row's own project under All tracked", () => {
     const onDeliveryLoopCommand = vi.fn();
     const secondProject: FactoryProjectOption = {
@@ -505,6 +537,7 @@ describe("PWR-301 Factory placement, isolation, leases, and stage WIP caps UI", 
           title: "Update docs landing page",
           state: "todo",
           source: "github",
+          authorAssociation: "MEMBER",
           labels: [],
           updatedAt: 1_790_000_000_000,
           blockedBy: [],

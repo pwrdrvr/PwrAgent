@@ -23,6 +23,7 @@ import {
   type FactoryItemPlacementOverride,
   type FactoryTrackerKind,
 } from "@pwragent/shared/factory-delivery-loop";
+import { isUntrustedExternalWorkItem } from "@pwragent/shared/factory-external-work";
 import type { FactoryAutopilotProjectSnapshot } from "@pwragent/shared/factory-autopilot";
 import type { FactoryFederationRepositoryPolicySummary } from "@pwragent/shared/factory-refinery";
 import {
@@ -1736,9 +1737,9 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                 const rowPlacementUiHosts = rowPlacementMeta?.hosts ?? EMPTY_PLACEMENT_HOSTS;
                 const rowOnlineContainedCount = rowPlacementMeta?.onlineContainedCount ?? 0;
                 const rowProjectPlacementTarget = rowPlacementMeta?.projectPlacementTarget ?? "any";
-                const isExternalIssue = Boolean(row.issue?.isExternalContributor || row.issue?.pr?.isCrossRepository);
+                const isExternalIssue = Boolean(row.issue && isUntrustedExternalWorkItem(row.issue, rowSnapshot?.config ?? {}));
                 const lockedToOutpost = Boolean(
-                  row.issue && issueRequiresLockedOutpost(row.issue, rowSnapshot?.config.placement),
+                  row.issue && issueRequiresLockedOutpost(row.issue, rowSnapshot?.config),
                 );
                 const rowBlockDisplay = row.issue?.placementBlockedReason
                   ? formatPlacementBlockDisplay(row.issue.placementBlockedReason, row.issue.placementBlockedDetail)
@@ -2211,7 +2212,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                               ) : null}
                               {blockDisplay ? (
                                 <>
-                                  {issue.isExternalContributor || issue.pr?.isCrossRepository
+                                  {isUntrustedExternalWorkItem(issue, activeLoopSnapshot.config)
                                     ? <PlacementBadge kind="external" />
                                     : null}
                                   <PlacementBadge kind="blocked" targetLabel={blockDisplay.targetLabel} />

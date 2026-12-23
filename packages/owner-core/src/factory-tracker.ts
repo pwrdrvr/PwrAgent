@@ -8,6 +8,7 @@ import {
   type FactoryDeliveryLoopRedMainMetadata,
   type FactoryDeliveryLoopState,
   type FactoryDeliveryLoopTrackerAvailability,
+  type FactoryGitHubAuthorAssociation,
   type FactoryTrackerKind,
 } from "@pwragent/shared/factory-delivery-loop";
 
@@ -45,6 +46,8 @@ export interface FactoryTrackerWorkItem {
   /** Normalized priority: 0 urgent, 1 high, 2 medium, 3 low, 4 none. */
   priority?: number;
   updatedAt: number;
+  authorLogin?: string;
+  authorAssociation?: FactoryGitHubAuthorAssociation;
   blockedBy: FactoryTrackerRelationRef[];
   blocks?: FactoryTrackerRelationRef[];
   parent?: FactoryTrackerRelationRef;

@@ -14,6 +14,7 @@ import {
   parseFactoryWorkflowMarkdown,
   type ParsedFactoryPolicy,
 } from "@pwragent/owner-core/factory-policy";
+import { requireSharedProjectIsolation } from "@pwragent/owner-core/factory-fleet";
 import { isFactoryProjectKey, isRemoteFactoryProjectKey, parseRemoteFactoryProjectKey } from "@pwragent/shared/factory-federation";
 import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import {
@@ -429,6 +430,8 @@ export interface FactoryAutopilotRuntimeOptions {
   resolvePolicySelection?: (projectKey: string) => Promise<string | { remote: string } | undefined>;
   policyReader?: DefaultBranchPolicyReader;
   requireExactHeadReview?: () => boolean;
+  /** Whether several machines share the project, which isolates external work. */
+  isSharedProject?: (projectKey: string) => Promise<boolean>;
   readLocalPolicy?: (projectKey: string) => FactoryLocalProjectPolicy | undefined;
   updateLocalPolicy?: (projectKey: string, patch: FactoryLocalProjectPolicy) => Promise<void>;
   setProjectTracking?: (projectKey: string, tracked: boolean) => Promise<void>;
@@ -1267,6 +1270,15 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
   }
 
   async function readPolicy(projectKey: string): Promise<ParsedFactoryPolicy> {
+    const [result, shared] = await Promise.all([
+      readProjectPolicy(projectKey),
+      // An unreadable project must not lose its isolation.
+      options.isSharedProject?.(projectKey).catch(() => true),
+    ]);
+    return shared ? { ...result, policy: requireSharedProjectIsolation(result.policy) } : result;
+  }
+
+  async function readProjectPolicy(projectKey: string): Promise<ParsedFactoryPolicy> {
     if (isRemoteFactoryProjectKey(projectKey)) {
       const result = parseFactoryPolicy(
         undefined,

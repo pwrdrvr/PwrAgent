@@ -95,6 +95,7 @@ import {
   type FactoryPlacementPolicy,
   type FactoryTrackerKind,
 } from "@pwragent/shared/factory-delivery-loop";
+import { isUntrustedExternalWorkItem } from "@pwragent/shared/factory-external-work";
 import type { DeliveryLoopIntakeTriageResult } from "./factory-intake-triage";
 import { createFactoryDeliveryLoopStorage } from "../storage/factory-admission-storage";
 import {
@@ -3371,6 +3372,8 @@ export function createFactoryDeliveryLoopRuntime(
                   && planned.recordedDisposition.subtasks
                   && planned.recordedDisposition.subtasks.length > 0
                   && ports.createSubtasks
+                  // Subtasks carry no author, so an outsider's text would become trusted work.
+                  && !isUntrustedExternalWorkItem(issue, config)
                 ) {
                   assertCurrentScope();
                   createdSubtasks = await ports.createSubtasks({

@@ -1,5 +1,6 @@
 import { useId, useMemo, useState, type ReactNode } from "react";
 import type {
+  FactoryDeliveryLoopConfig,
   FactoryDeliveryLoopIssueInput,
   FactoryDeliveryLoopStageWipCaps,
   FactoryDeliveryLoopWipStage,
@@ -13,6 +14,7 @@ import type {
   FactoryPlacementHostSummary,
   FactoryPlacementPolicy,
 } from "@pwragent/shared/factory-delivery-loop";
+import { isUntrustedExternalWorkItem } from "@pwragent/shared/factory-external-work";
 import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { Select, type SelectOption } from "../../components/Select";
 import {
@@ -409,7 +411,8 @@ export function StageCapsTable(props: {
 export function PlacementIsolationSection(props: {
   policy: FactoryPlacementPolicy;
   hosts: readonly PlacementHostUiOption[];
-  requirementSource: "profile" | "repo";
+  /** `shared`: several machines work on this project, so the rule is always on. */
+  requirementSource: "profile" | "repo" | "shared";
   waitingCount: number;
   waitingExternalCount: number;
   caps: FactoryDeliveryLoopStageWipCaps;
@@ -453,7 +456,7 @@ export function PlacementIsolationSection(props: {
   const outposts = useMemo(() => hosts.filter((h) => h.kind === "outpost"), [hosts]);
   const onlineOutposts = useMemo(() => outposts.filter((h) => h.state !== "offline"), [outposts]);
   const isolationNeeded = target === "outpost_contained" || requireOutpostForExternalPrs;
-  const repoLocked = requirementSource === "repo";
+  const locked = requirementSource !== "profile";
   const pinHosts = target === "peer" ? peers : target === "outpost_contained" ? outposts : null;
 
   const pinOptions = useMemo<SelectOption<string>[]>(() => {
@@ -482,8 +485,8 @@ export function PlacementIsolationSection(props: {
     <div data-testid="factory-placement-isolation-section" className="factory-ap-local">
       <div className="factory-ap-section-head">
         <h3>Placement &amp; isolation</h3>
-        <span className="factory-ap-source-pill" data-source={repoLocked ? "repo" : "local"}>
-          {repoLocked ? "Repo .pwragent/FACTORY.md" : "Profile"}
+        <span className="factory-ap-source-pill" data-source={requirementSource === "repo" ? "repo" : "local"}>
+          {requirementSource === "repo" ? "Repo .pwragent/FACTORY.md" : requirementSource === "shared" ? "Shared project" : "Profile"}
         </span>
       </div>
 
@@ -538,7 +541,7 @@ export function PlacementIsolationSection(props: {
             aria-label="Require Contained Outpost for external PRs"
             aria-describedby={helpId}
             data-testid="factory-require-outpost-external-toggle"
-            disabled={disabled || repoLocked}
+            disabled={disabled || locked}
             onClick={() => onUpdatePlacement({
               ...policy,
               requireOutpostForExternalPrs: !requireOutpostForExternalPrs,
@@ -549,16 +552,18 @@ export function PlacementIsolationSection(props: {
             <div className="factory-ap-help" id={helpId}>
               PRs and issues from contributors outside this repository run only in a Contained Outpost.
               If none is online they wait; they never fall back to a trusted machine.
-              {repoLocked ? null : <> <code>.pwragent/FACTORY.md</code> can turn this on, never off.</>}
+              {locked ? null : <> <code>.pwragent/FACTORY.md</code> can turn this on, never off.</>}
             </div>
           </div>
         </div>
 
-        {repoLocked ? (
+        {locked ? (
           <div className="factory-ap-lock-note" data-testid="factory-placement-repo-lock">
             <LockIcon size={12} />
             <span>
-              Required by <code>.pwragent/FACTORY.md</code>. Repository policy can tighten isolation but never loosen it.
+              {requirementSource === "shared"
+                ? "Always on while several machines share this project."
+                : <>Required by <code>.pwragent/FACTORY.md</code>. Repository policy can tighten isolation but never loosen it.</>}
             </span>
           </div>
         ) : null}
@@ -989,11 +994,9 @@ export function ReclaimDisclosure(props: {
 
 export function issueRequiresLockedOutpost(
   issue: FactoryDeliveryLoopIssueInput,
-  placementPolicy: FactoryPlacementPolicy | undefined,
+  config: Pick<FactoryDeliveryLoopConfig, "placement" | "ownerLogins"> | undefined,
 ): boolean {
-  if (!placementPolicy?.requireOutpostForExternalPrs) return false;
-  if (issue.isExternalContributor) return true;
-  if (issue.pr?.isCrossRepository) return true;
-  if (issue.placementBlockedReason === "external_pr_requires_contained_outpost") return true;
-  return false;
+  if (!config?.placement?.requireOutpostForExternalPrs) return false;
+  return isUntrustedExternalWorkItem(issue, config)
+    || issue.placementBlockedReason === "external_pr_requires_contained_outpost";
 }

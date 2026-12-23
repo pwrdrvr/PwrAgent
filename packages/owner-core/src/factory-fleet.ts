@@ -1,3 +1,4 @@
+import type { FactoryPolicy } from "@pwragent/shared/factory-autopilot";
 import type {
   FactoryFleetEnrollment,
   FactoryFleetRecord,
@@ -40,6 +41,28 @@ export function splitFactoryFleetGrants(
     else withheld.push({ grant, reason: "This machine's operator has not allowed managers to set this." });
   }
   return { allowed, withheld };
+}
+
+/** Whether several machines share this project, by its checkout or its repository. */
+export function isFactoryFleetProject(
+  fleet: Readonly<Record<string, FactoryFleetRecord>> | undefined,
+  project: { projectKey: string; repositoryKey?: string },
+): boolean {
+  return Object.values(fleet ?? {}).some(({ workflow, ownerProjectKey }) => workflow.members.length > 0
+    && (ownerProjectKey === project.projectKey || workflow.repositoryKey === project.repositoryKey));
+}
+
+/**
+ * External work in a shared project always needs a Contained Outpost. Neither
+ * the profile nor `.pwragent/FACTORY.md` can turn this off.
+ */
+export function requireSharedProjectIsolation(policy: FactoryPolicy): FactoryPolicy {
+  return {
+    ...policy,
+    placement: { ...policy.placement, requireOutpostForExternalPrs: true },
+    repoPlacement: { ...policy.repoPlacement, requireOutpostForExternalPrs: true },
+    sharedProjectIsolation: true,
+  };
 }
 
 /**

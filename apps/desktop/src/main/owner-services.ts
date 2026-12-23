@@ -16,7 +16,7 @@ import { createFactoryFleetCommands } from "./factory/factory-fleet-command";
 import type { FactoryFleetOwner } from "@pwragent/owner-core/factory-fleet-owner";
 import { wireFactoryWorktreePool } from "./factory/factory-worktree-pool-owner";
 import { factoryPoolBranchName } from "./factory/factory-worktree-pool-git";
-import { factoryFleetSpendLimit } from "@pwragent/owner-core/factory-fleet";
+import { factoryFleetSpendLimit, isFactoryFleetProject } from "@pwragent/owner-core/factory-fleet";
 import { FactoryProfileOwner } from "@pwragent/owner-core/factory-profile-owner";
 import { factoryAdmissionSubject } from "@pwragent/owner-core/factory-admission";
 import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
@@ -991,6 +991,14 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     resolveProjectRepository: (projectKey) => service.resolveFactoryProjectOrigin(projectKey),
     resolvePolicySelection: (projectKey) => service.resolveFactoryPolicySelection(projectKey),
     requireExactHeadReview: () => settings.resolveFactoryRequireExactHeadReview(),
+    isSharedProject: async (projectKey) => {
+      const { fleet } = getDesktopConfigStore().read("factory");
+      if (!fleet || Object.keys(fleet).length === 0) return false;
+      if (isFactoryFleetProject(fleet, { projectKey })) return true;
+      const origin = await service.resolveFactoryProjectOrigin(projectKey);
+      return origin !== undefined
+        && isFactoryFleetProject(fleet, { projectKey, repositoryKey: `github.com/${origin.toLowerCase()}` });
+    },
     readLocalPolicy: (key) => getDesktopConfigStore().read("factory").projectPolicies?.[key],
     updateLocalPolicy: async (projectKey, patch) => {
       await settings.writeConfigPatchTargeted({ factory: { projectPolicy: { projectKey, patch } } });

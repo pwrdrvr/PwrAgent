@@ -11,6 +11,7 @@ import {
   type FactoryDeliveryLoopStageWipCaps,
   type FactoryPlacementPolicy,
 } from "@pwragent/shared/factory-delivery-loop";
+import { isUntrustedExternalWorkItem } from "@pwragent/shared/factory-external-work";
 import {
   deriveFactoryAuthoritySummary,
   deriveFactoryLandingGates,
@@ -477,8 +478,9 @@ export function FactoryLocalAutopilotPanel(props: {
     };
   }, [deliveryLoopSnapshot?.config.placement, snapshot?.policy.placement, snapshot?.policy.repoPlacement]);
 
-  const placementRequirementSource: "profile" | "repo" =
-    snapshot?.policy.repoPlacement?.requireOutpostForExternalPrs === true
+  const placementRequirementSource = snapshot?.policy.sharedProjectIsolation
+    ? "shared"
+    : snapshot?.policy.repoPlacement?.requireOutpostForExternalPrs === true
       ? "repo"
       : "profile";
 
@@ -491,13 +493,14 @@ export function FactoryLocalAutopilotPanel(props: {
         || item.placementBlockedReason === "no_contained_outpost_available"
       ) {
         waitingCount += 1;
-        if (item.placementBlockedReason === "external_pr_requires_contained_outpost" || item.isExternalContributor) {
+        if (item.placementBlockedReason === "external_pr_requires_contained_outpost"
+          || isUntrustedExternalWorkItem(item, deliveryLoopSnapshot?.config ?? {})) {
           waitingExternalCount += 1;
         }
       }
     }
     return { waitingCount, waitingExternalCount };
-  }, [deliveryLoopSnapshot?.issues]);
+  }, [deliveryLoopSnapshot?.config, deliveryLoopSnapshot?.issues]);
 
   const effectiveStageCaps = useMemo<FactoryDeliveryLoopStageWipCaps>(() => {
     const source = deliveryLoopSnapshot?.config.caps.stageWip

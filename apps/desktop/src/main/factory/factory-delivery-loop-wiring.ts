@@ -1,5 +1,6 @@
 import {
   isWorktreeBackedDeliveryLoopAction,
+  quoteUntrustedWorkItemAsData,
 } from "@pwragent/owner-core/factory-delivery-loop";
 import {
   createCompositeFactoryTracker,
@@ -11,6 +12,7 @@ import {
 import type { FactoryWorkItemDagStore } from "@pwragent/owner-core/factory-work-item-dag";
 import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { FactoryPolicy } from "@pwragent/shared/factory-autopilot";
+import { isUntrustedExternalWorkItem } from "@pwragent/shared/factory-external-work";
 import type { FactoryOpenPrAuthority } from "@pwragent/shared/factory-workflow";
 import type {
   AppServerBackendKind,
@@ -103,8 +105,10 @@ export function buildDeliveryLoopDispatchPrompt(input: {
   openPrAuthority?: DeliveryLoopPublication;
   /** Sanitized Confluence PRD excerpts from `formatPrdContextBlock`. */
   prdContext?: string;
+  ownerLogins?: readonly string[];
 }): string {
   const { action, issue, policy } = input;
+  const external = isUntrustedExternalWorkItem(issue, { ownerLogins: input.ownerLogins });
   const publication = isWorktreeBackedDeliveryLoopAction(action.action)
     ? `
 
@@ -139,11 +143,13 @@ Factory publication authority for this turn: ${DISPATCH_PUBLICATION_RULE[input.o
         : issue.source === "atlassian"
           ? "Jira issue"
           : "Linear issue";
-  const issueHeader = `${issue.key}: ${issue.title}`;
-  const descriptionBlock = issue.description?.trim()
-    ? `\n\nIssue description:\n${issue.description.trim()}`
-    : "";
-  const branchBlock = issue.branchName?.trim()
+  const issueHeader = external ? issue.key : `${issue.key}: ${issue.title}`;
+  const descriptionBlock = external
+    ? `\n\n${quoteUntrustedWorkItemAsData(issue)}`
+    : issue.description?.trim()
+      ? `\n\nIssue description:\n${issue.description.trim()}`
+      : "";
+  const branchBlock = !external && issue.branchName?.trim()
     ? `\nSuggested branch: ${issue.branchName.trim()}`
     : "";
   const prBlock = issue.pr
@@ -177,6 +183,7 @@ Factory publication authority for this turn: ${DISPATCH_PUBLICATION_RULE[input.o
         `Perform an independent code review for ${itemNoun} ${issueHeader}.${prBlock}`,
         "Inspect the exact head commit diff and tests. Conclude your final message with a fenced JSON verdict block:",
         '```json\n{"verdict": "approve" | "request_changes", "summary": "concise reason"}\n```',
+        external ? descriptionBlock : "",
         verifyCommandsBlock,
         repoInstructionsBlock,
       ].join("\n").trim();
@@ -908,6 +915,8 @@ function trackerItemToHydratedGithubWorkItem(item: FactoryTrackerWorkItem): Hydr
     ...(item.forceStateOverride ? { forceStateOverride: true } : {}),
     labels: [...item.labels],
     updatedAt: item.updatedAt,
+    ...(item.authorLogin ? { authorLogin: item.authorLogin } : {}),
+    ...(item.authorAssociation ? { authorAssociation: item.authorAssociation } : {}),
     blockedBy: item.blockedBy.map((ref) => ({ id: ref.id, key: ref.key, state: ref.state })),
     ...(item.parent ? { parentId: item.parent.id, parentKey: item.parent.key } : {}),
   };
@@ -1542,6 +1551,7 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
         openPrAuthority,
         ...(policy ? { policy } : {}),
         ...(prdContext ? { prdContext } : {}),
+        ...(config ? { ownerLogins: config.ownerLogins } : {}),
       });
       const result = await deps.dispatchThread({
         projectKey,

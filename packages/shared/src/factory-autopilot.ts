@@ -166,6 +166,8 @@ export interface FactoryPolicy {
   placement?: FactoryPlacementPolicy;
   /** Raw repository `.pwragent/FACTORY.md` placement policy before merging profile-local `config.toml` values. */
   repoPlacement?: FactoryPlacementPolicy;
+  /** Set when the project runs on several machines, so external work always needs a Contained Outpost. */
+  sharedProjectIsolation?: true;
   intake: {
     linearTeam?: string;
     linearProject?: string;

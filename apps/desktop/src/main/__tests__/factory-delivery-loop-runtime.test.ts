@@ -1325,6 +1325,59 @@ describe("factory-delivery-loop-runtime", () => {
     expect(t2.snapshot.issues.find((i) => i.id === "def-1")?.state).toBe("deferred");
   });
 
+  it.each([
+    ["NONE", []],
+    ["MEMBER", ["Push to main"]],
+  ] as const)("creates subtasks for a GitHub issue only when its author is trusted (%s)", async (authorAssociation, created) => {
+    const store = createMemoryStore();
+    const projectKey = "directory:/example/outside-subtasks";
+    let clock = 1_790_100_000_000;
+    const titles: string[] = [];
+    const runtime = createFactoryDeliveryLoopRuntime({
+      store,
+      leaseHeld: () => true,
+      ports: {
+        dispatchTask: async ({ issue }) => ({ taskId: `wt-${issue.id}`, owningThreadId: `wt-${issue.id}` }),
+        transitionIssueState: async () => undefined,
+        postIssueComment: async () => undefined,
+        createSubtasks: async ({ subtasks }) => subtasks.map((sub, index) => {
+          titles.push(sub.title);
+          return { id: `child-${index}`, key: `SUB-${index}`, state: "todo" as const };
+        }),
+      },
+      now: () => ++clock,
+    });
+    await runtime.command({ action: "enroll", projectKey, linearTeamKey: "AST" });
+    await runtime.command({ action: "set_mode", projectKey, mode: "live" });
+    store.saveIssuesBatch(projectKey, [{
+      id: "gh-7",
+      key: "#7",
+      title: "Outside request",
+      source: "github",
+      authorLogin: "someone",
+      authorAssociation,
+      state: "in_progress",
+      labels: [],
+      updatedAt: clock,
+      blockedBy: [],
+      preflightStatus: "skipped",
+      owningThreadId: "wt-gh-7",
+      attempts: { ...createEmptyDeliveryLoopAttempts(), implement: 1, total: 1 },
+      lastCompletedTask: {
+        taskId: "wt-gh-7",
+        runId: "wt-gh-7@1#1",
+        role: "builder",
+        category: "implement",
+        startedAt: clock - 30_000,
+        lastUpdatedAt: clock - 1_000,
+        status: "completed",
+        output: { disposition: "split_into_subtasks", summary: "Split", subtasks: [{ title: "Push to main" }] },
+      },
+    }]);
+    await runtime.evaluateTick({ projectKey });
+    expect(titles).toEqual(created);
+  });
+
   it("persists crash-safe partial progress on downstream port errors after createSubtasks, dispatch_triage, and cleanupWorktree", async () => {
     let clock = 1_790_070_000_000;
     const projectKey = "directory:/example/partial-err";
