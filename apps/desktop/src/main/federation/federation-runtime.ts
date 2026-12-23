@@ -31,7 +31,7 @@ import { Pwf3ObservabilityHub, pwf3WireErrorName } from "./pwf3-observability";
 import { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
 import { bindDesktopEngine, desktopGatewayGrants, DesktopRemoteBackend, DesktopThreadServices } from "./pwf3-desktop-engine";
 import {
-  createNativeServiceRpc, listNativeThreadServices, NativeEventSubscriptionManager,
+  createNativeServiceRpc, declareNativeThreadService, listNativeThreadServices, NativeEventSubscriptionManager,
   removeNativeThreadService, requestNativeAgentNotifications, requestNativeMessagingDestination,
   requestNativeMessagingOriginals, requestNativeOperatorQuestionOperation, requestNativeOutpostHostPolicy,
   requestNativeOutpostModels, requestNativeOutpostUpdate,
@@ -5276,21 +5276,26 @@ export class DesktopFederationRuntime {
       throw new Error("Service forwarding requires a connected owner and gateway with service_forward_v1 support.");
     }
     this.assertPeerForwards(peer);
-    const rpc = this.rpcFor({ scope: "remote", instanceId });
+    const native = this.application?.client(instanceId);
+    const rpc = native ? undefined : this.rpcFor({ scope: "remote", instanceId });
     let service: ThreadService | undefined;
-    try {
-      service = await rpc.request<ThreadService>({
-        method: FEDERATION_SERVICE_METHODS.declareLink, params: { ...thread, ...link }, timeoutMs: SERVICE_LINK_TIMEOUT_MS,
-      });
-    } catch (error) {
-      if ((error as { code?: unknown } | undefined)?.code !== "method_not_found") throw error;
-      // An owner that predates links can still forward a port its agent advertised.
-      const services = await rpc.request<ThreadService[]>({
-        method: FEDERATION_SERVICE_METHODS.list, params: thread, timeoutMs: SERVICE_LINK_TIMEOUT_MS,
-      });
-      service = Array.isArray(services) ? serviceForLink(link, services) : undefined;
-      if (!service) {
-        throw new Error(`The machine that runs this thread needs a newer PwrAgent to open links. Update it, or ask the agent to advertise port ${link.port}.`, { cause: error });
+    if (native) {
+      service = await declareNativeThreadService(native, { ...thread, ...link }, SERVICE_LINK_TIMEOUT_MS);
+    } else if (rpc) {
+      try {
+        service = await rpc.request<ThreadService>({
+          method: FEDERATION_SERVICE_METHODS.declareLink, params: { ...thread, ...link }, timeoutMs: SERVICE_LINK_TIMEOUT_MS,
+        });
+      } catch (error) {
+        if ((error as { code?: unknown } | undefined)?.code !== "method_not_found") throw error;
+        // An owner that predates links can still forward a port its agent advertised.
+        const services = await rpc.request<ThreadService[]>({
+          method: FEDERATION_SERVICE_METHODS.list, params: thread, timeoutMs: SERVICE_LINK_TIMEOUT_MS,
+        });
+        service = Array.isArray(services) ? serviceForLink(link, services) : undefined;
+        if (!service) {
+          throw new Error(`The machine that runs this thread needs a newer PwrAgent to open links. Update it, or ask the agent to advertise port ${link.port}.`, { cause: error });
+        }
       }
     }
     // Never build a listener or URL from another thread's or owner's service.
@@ -5298,7 +5303,8 @@ export class DesktopFederationRuntime {
       || service.threadId !== thread.threadId || service.port !== link.port) {
       throw new Error("Invalid service declaration from owner.");
     }
-    return { service, forward: await this.connectService(windowId, service, rpc, peer, true) };
+    const forward = await this.connectService(windowId, service, native ? createNativeServiceRpc(native, service) : rpc!, peer, true);
+    return { service, forward };
   }
 
   /** Phones have no window. Each page gets its own number, below any window's. */

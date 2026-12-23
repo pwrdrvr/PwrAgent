@@ -548,6 +548,8 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
             || !context.threadAuthority?.allows(() => [app.origins.get(backend, threadId)])) return false;
         }
         if (request.tag.startsWith("tcp.") && !host.permissions().portForwarding) return false;
+        if (request.tag === "tcp.declareLink"
+          && (context.callerNamespace || !visible(context.authenticatedOrigin, request.target))) return false;
         if (request.tag.startsWith("handoff.")) {
           if ((request.tag === "handoff.import" && !context.threadAuthority)
             || context.callerNamespace || !desktop.handoff() || !caps.includes("turn_control") || !caps.includes("environment_actions")

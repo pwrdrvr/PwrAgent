@@ -237,6 +237,7 @@ export const commandHandlers: CommandHandlers = {
   "pty.detach": (s, r, c, w) => s.ptyDetach(r.target, r.typedInput, c, w),
   "pty.reattach": (s, r, c, w) => s.ptyReattach(r.target, r.typedInput, c, w),
   "pty.close": (s, r, c, w) => s.ptyClose(r.target, r.typedInput, c, w),
+  "tcp.declareLink": (s, r, c, w) => s.tcpDeclareLink(r.target, r.typedInput, c, w),
   "tcp.lease": (s, r, c, w) => s.tcpLease(r.target, r.typedInput, c, w),
   "tcp.renew": (s, r, c, w) => s.tcpRenew(r.target, r.typedInput, c, w),
   "tcp.release": (s, r, c, w) => s.tcpRelease(r.target, r.typedInput, c, w),

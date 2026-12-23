@@ -16,6 +16,15 @@ export function fingerprints(operations: readonly Operation[], portable = false)
       String(requiredGrantScopes), String(coreFeatureBits), allowedCallerRoles, allowedResponderRoles,
       errorCodes, requestSchema.describe(), responseSchema.describe(), streamItemSchema?.describe(),
     ], suffixes && ((name, value) => {
+      // Link declarations append one negotiated case and its corresponding
+      // receipt. Compare every pre-existing case in its published position.
+      if (key === "events.subscribe/command" && value?.kind === "tagged" && value.name === "tag"
+        && value.cases.at(-1)?.[0] === "tcp.declareLink") return { ...value, cases: value.cases.slice(0, -1) };
+      if (key === "events.subscribe/command" && value?.kind === "union"
+        && value.variants.at(-1)?.name === "owner receipt lifecycle"
+        && value.variants.at(-1)?.type?.fields?.[10]?.type?.values?.[0] === "tcp.declareLink") {
+        return { ...value, variants: value.variants.slice(0, -1) };
+      }
       // Checkout v2 adds a disjoint second result for the authority's
       // queued, rejected and granted outcomes. Pin the entire original arm.
       if (value?.kind === "union" && value.variants.length === 2
@@ -153,7 +162,7 @@ const optionalSuffixes = new Map([
   ["domain.read/admin.applications", ["observation/3", "applications/3"]],
   ["domain.read/messaging.platforms", ["observation/3", "platforms/3"]],
   ["domain.read/admin.hostPolicy", ["facts/1", "facts/3"]],
-  ["domain.read/tcp.services", ["thread/3"]],
+  ["domain.read/tcp.services", ["thread/3", "declarations/4", "declarations/3"]],
   ["domain.read/thread.admission", ["ownerAdmission/3", "admissionState/4"]],
   ["domain.read/navigation.workspace", ["states/3", "git/4", "threadGitStates/16", "pageIdentity/10", "identity/11"]],
   ["domain.read/search.metadata", ["threadFilter/8", "jump/9", "jumpResults/4"]],

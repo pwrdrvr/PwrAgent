@@ -11,7 +11,7 @@ import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized
 import type { ManageAgentNotificationsRequest, ManageAgentNotificationsResponse } from "@pwragent/shared/contracts/scheduled-thread-actions";
 import type { ResolveTranscriptFilesRequest, ResolveTranscriptFilesResponse } from "@pwragent/shared/contracts/settings";
 import type { PwrAgentMessagingRequest, PwrAgentMessagingResponse } from "@pwragent/shared/contracts/messaging-tools";
-import type { ThreadService } from "@pwragent/shared/contracts/federation-services";
+import type { ServiceLinkDeclaration, ThreadService } from "@pwragent/shared/contracts/federation-services";
 import { destinationCall, unpackDestination } from "./pwf3-destinations";
 import type { FederationMessagingDestinationOperation, FederationMessagingDestinationResult } from "./federation-messaging-tools";
 import { omitUndefinedFields } from "./pwf3-desktop-domain-adapter";
@@ -531,10 +531,38 @@ export async function requestNativeMessagingOriginals(
   };
 }
 
+export async function declareNativeThreadService(client: NativeClient, input: ServiceLinkDeclaration, timeoutMs: number) {
+  const { backend, threadId, host, protocol, port } = input;
+  const receipt = await client.command({
+    ...admission(client.peer), tag: "tcp.declareLink", target: { backend, threadId }, typedInput: { host, protocol, port },
+  }, AbortSignal.timeout(timeoutMs));
+  if (receipt.tag !== "tcp.declareLink" || receipt.outcome !== "completed" || !receipt.result
+    || receipt.result.ownerInstanceId !== client.peer || receipt.result.threadId !== threadId
+    || receipt.result.backend !== backend || receipt.result.port !== port
+    || (host !== "localhost" && host !== receipt.result.address)) throw new CommandError(E.ERR_SCOPE_DENIED);
+  return receipt.result;
+}
+
 export async function listNativeThreadServices(
   client: NativeClient,
   thread: { backend: AppServerBackendKind; threadId: string },
 ): Promise<ThreadService[]> {
+  const services: ThreadService[] = [];
+  let cursor: Uint8Array | undefined;
+  try {
+    do {
+      const response = await client.read({ tag: "tcp.services", selector: { thread, declarations: true, ...(cursor && { cursor }) } });
+      if (!response.declarations || response.declarations.some(s => s.backend !== thread.backend
+        || s.threadId !== thread.threadId || s.ownerInstanceId !== client.peer)) throw new CommandError(E.ERR_SCOPE_DENIED);
+      services.push(...response.declarations);
+      cursor = response.nextCursor;
+      if (cursor && (!response.declarations.length || services.length >= 4096)) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
+    } while (cursor);
+    return services;
+  } catch (error) {
+    if (services.length || (error as { code?: unknown })?.code !== E.ERR_PROFILE_UNSUPPORTED) throw error;
+  }
+  // Older service profiles expose only the portable list projection.
   const result = await client.read({ tag: "tcp.services", selector: { thread } });
   const now = Date.now();
   return result.items.map(item => ({

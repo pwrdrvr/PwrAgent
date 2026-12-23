@@ -221,6 +221,7 @@ const commandBindings = {
   "pty.detach": ["ptyDetach", "remote_pty"],
   "pty.reattach": ["ptyReattach", "remote_pty"],
   "pty.close": ["ptyClose", "remote_pty"],
+  "tcp.declareLink": ["tcpDeclareLink", "service_forward_v2"],
   "tcp.lease": ["tcpLease", "service_forward_v2"],
   "tcp.renew": ["tcpRenew", "service_forward_v2"],
   "tcp.release": ["tcpRelease", "service_forward_v2"],
@@ -330,7 +331,7 @@ export type DesktopDomainOptions = Policy & {
   }>;
   projects?: Pick<RemoteProjectService, "handle">;
   tcp?: {
-    services: Pick<FederationServices, "list" | "lease" | "release" | "renew" | "remove" | "ownsLease">;
+    services: Pick<FederationServices, "list" | "lease" | "release" | "renew" | "remove" | "ownsLease"> & Partial<Pick<FederationServices, "declareLink">>;
     threads(viewer: string): Iterable<ThreadKey>;
     // Point lookup against the same live visibility index as threads().
     hasThread(viewer: string, thread: ThreadKey): boolean;
@@ -887,6 +888,13 @@ function bindTcp(tcp: NonNullable<DesktopDomainOptions["tcp"]>, reads: Partial<O
   }
   reads.tcpServices = async (selector, context) => {
     const items = [];
+    if (selector.declarations) {
+      if (!selector.thread) deny(E.ERR_INVALID_REQUEST);
+      const thread = local(selector.thread);
+      const servicesForThread = tcp.hasThread(context.authenticatedOrigin, thread) ? await services.list(thread) : [];
+      const { items: declarations, nextCursor } = page(servicesForThread, selector);
+      return { items: [], declarations, ...(nextCursor && { nextCursor }) };
+    }
     if (selector.thread) {
       const thread = local(selector.thread);
       if (tcp.hasThread(context.authenticatedOrigin, thread)) {
@@ -900,6 +908,10 @@ function bindTcp(tcp: NonNullable<DesktopDomainOptions["tcp"]>, reads: Partial<O
       items.push({ serviceId, name, port });
     }
     return page(items, selector);
+  };
+  writes.tcpDeclareLink = async (target, endpoint) => {
+    const result = await services.declareLink?.({ ...local(target), ...endpoint }) ?? unsupported();
+    return { ...completed, result };
   };
   writes.tcpLease = async ({ serviceId }, { port, requestedExpiry }, { authenticatedOrigin: viewer }) => {
     for await (const { service, thread } of visible(viewer)) {
@@ -1110,7 +1122,7 @@ export type PlatformWrites = Partial<Pick<OwnerCommands, OptionalWrites>> & Omit
   | "threadCreate" | "threadFork" | "threadRename" | "threadLock" | "threadTokenMiser" | "threadJobMonitor"
   | "threadModel" | "mcpConfigure" | "environmentRun" | "environmentSet" | "turnInterrupt" | "turnStart"
   | "turnQueue" | "turnSteer" | "modelRecord" | "threadSeen" | "directoryPin" | "threadSnooze" | "threadSettle"
-  | "gitClone" | "gitCancelClone" | "tcpLease" | "tcpRenew" | "tcpRelease" | "tcpRemove" | "ptyResize" | "ptyClose"
+  | "gitClone" | "gitCancelClone" | "tcpDeclareLink" | "tcpLease" | "tcpRenew" | "tcpRelease" | "tcpRemove" | "ptyResize" | "ptyClose"
   | "threadUndoRewind">;
 
 export function createDesktopDomainDispatcher(options: DesktopDomainOptions & DesktopServices & {

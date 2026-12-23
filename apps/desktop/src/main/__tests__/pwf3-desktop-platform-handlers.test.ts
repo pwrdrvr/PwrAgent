@@ -31,7 +31,7 @@ it("partitions every registry tag exactly once across built-ins, platform servic
     "thread.settle", "thread.snooze", "directory.pin", "turn.start", "turn.queue", "turn.steer", "turn.interrupt",
     "mcp.configure", "thread.tokenMiser", "thread.jobMonitor", "thread.model", "model.record", "environment.run",
     "environment.set", "git.clone", "git.cancelClone", "pty.resize", "pty.close", "tcp.lease", "tcp.renew", "tcp.release",
-    "tcp.remove", "thread.undoRewind",
+    "tcp.remove", "tcp.declareLink", "thread.undoRewind",
   ];
   const outpost = ["outpost.modelSync", "outpost.update", "outpost.shutdown"];
   const method = (tag: string) => tag.replace(/\.([a-z])/, (_, initial: string) => initial.toUpperCase());

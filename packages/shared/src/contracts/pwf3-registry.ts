@@ -691,6 +691,14 @@ const mergeOutcome = union(row({ ok: lit(true), summary: body, queued: opt(bool)
 const pull = row({ repository: id, pr: integer(1, 0xffffffff) });
 const run = row({ runId: id });
 const service = row({ serviceId: id });
+const threadService = row({
+  backend: nativeBackend, threadId: id, serviceId: id, ownerInstanceId: peer, ownerSessionId: id,
+  address: one("127.0.0.1", "::1"), port: positive, name: id, description: label,
+  protocol: one("http", "https", "tcp"), createdAt: u53, expiresAt: u53,
+});
+const linkEndpoint = row({
+  protocol: one("http", "https"), host: one("localhost", "127.0.0.1", "::1"), port: integer(1024, 65535),
+});
 const terminal = row({ sessionId: id });
 const size = { columns: positive, rows: positive };
 const pty = row({
@@ -980,7 +988,9 @@ function buildQueries() {
       })),
     })),
     "pty.snapshot": query(10, 64n)(row({ sessionId: id, lease: id, lastOutputSeq: u64 }), snapshot),
-    "tcp.services": query(11, 128n)(row({ ...page, thread: opt(threadKey) }), list(row({ serviceId: id, name: id, port: positive }))),
+    "tcp.services": query(11, 128n)(row({ ...page, thread: opt(threadKey), declarations: opt(lit(true)) }),
+      row({ items: array(row({ serviceId: id, name: id, port: positive }), 200), nextCursor: opt(cursor),
+        declarations: opt(array(threadService, 200)) })),
     "messaging.pdf": messaging(destination, flag),
     "messaging.platforms": messaging(row({ ...page, observation: opt(lit(true)) }),
       row({ items: array(state, 200), nextCursor: opt(cursor), platforms: opt(observations.platforms) })),
@@ -1596,6 +1606,7 @@ function buildCommands() {
         currentVersion: opt(id), targetVersion: opt(id), restarting: opt(bool), message: body })),
     })),
     "outpost.shutdown": host(ownerTarget, row({ drainMs: u32 })),
+    "tcp.declareLink": forward(threadKey, linkEndpoint, threadService),
   });
   return { ...placementCommands(), ...turnCommands(), ...workspaceCommands(), ...administration() };
 }
@@ -1999,7 +2010,8 @@ function buildRegistry() {
     }
     if (tag === "tools.history" || tag === "tcp.services" || tag === "usage.pricing") {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) => {
-        if (tag === "tcp.services") return "thread" in selector ? { profileVersion: 2 } : {};
+        if (tag === "tcp.services") return "declarations" in selector ? { profileVersion: 2, additionalProfiles: [[2, 5]] }
+          : "thread" in selector ? { profileVersion: 2 } : {};
         return "detail" in selector || "ledger" in selector || "lineage" in selector ? { profileVersion: 5 } : {};
       });
       continue;
@@ -2031,7 +2043,7 @@ function buildRegistry() {
     const { profileId, mask } = commands[tag];
     const { dispatch, lookup, receipt } = commandSchemas(tag);
     const additionalProfiles: Gate["additionalProfiles"] =
-      tag === "factory.pr" ? [[5, 1]] : tag === "review.messaging" ? [[7, 1]] : [];
+      tag === "tcp.declareLink" ? [[2, 5]] : tag === "factory.pr" ? [[5, 1]] : tag === "review.messaging" ? [[7, 1]] : [];
     const shared = {
       variant: tag, additionalProfiles,
       coreFeatureBits: tag === "pty.reattach" ? relayFeature : 0n,

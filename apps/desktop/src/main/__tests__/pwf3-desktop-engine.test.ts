@@ -1,3 +1,4 @@
+import { declareNativeThreadService, leaseNativeThreadService, listNativeThreadServices } from "../federation/pwf3-desktop-remote-services";
 import { entrySegments, installImages } from "../federation/pwf3-history-entry";
 import type { AppServerReadThreadResponse } from "@pwragent/shared/contracts/normalized-app-server";
 import { localEngine, ownerCapabilities } from "../app-server/owner-capabilities";
@@ -1750,4 +1751,30 @@ it("rejects noncanonical slot names even when they coerce to an existing index",
   expect(() => installImages({ id: "m", type: "message", text: "", role: "assistant",
     parts: [{ type: "image", url: "00" }] }, new Map([[0, "data:image/png;base64,eA=="]])))
     .toThrow(expect.objectContaining({ code: E.ERR_PROTOCOL_VIOLATION }));
+});
+
+it.each([false, true])("declares a thread link through the owner before leasing it (routed %s)", async routed => {
+  const { owner, client, legacy, viewer, gateway } = await network(routed);
+  for (const node of [owner, viewer, gateway]) node?.caps.push("service_forward_v2");
+  const server = createServer().listen(0, "127.0.0.1");
+  onTestFinished(() => { server.close(); });
+  await once(server, "listening");
+  const { port } = server.address() as AddressInfo;
+  const declare = vi.spyOn(owner.services, "declareLink");
+  const input = { ...thread, port, protocol: "http", host: "localhost" } as const;
+  await expect(declareNativeThreadService(client, input, 5000)).rejects.toThrow();
+  expect(declare).not.toHaveBeenCalled();
+  owner.permissions.portForwarding = true;
+  if (gateway) {
+    await expect(declareNativeThreadService(client, input, 5000)).rejects.toThrow();
+    expect(declare).not.toHaveBeenCalled();
+    gateway.permissions.portForwarding = true;
+  }
+  const service = await declareNativeThreadService(client, input, 5000);
+  expect(await listNativeThreadServices(client, thread)).toEqual([service]);
+  expect(declare).toHaveBeenCalledWith(input);
+  expect(service).toEqual((await owner.services.list(thread))[0]);
+  const lease = await leaseNativeThreadService(client, service.serviceId, port);
+  expect(lease.port).toBe(port);
+  expect(legacy).not.toHaveBeenCalled();
 });

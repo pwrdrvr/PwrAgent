@@ -186,8 +186,16 @@ it.each(offers.flatMap(published => [false, true].map(routed => ({ routed, publi
     const key = { tag, owner: "owner", requestId: tag, target };
     const command = { ...key, typedInput, createdAtMs: BigInt(Date.now()), payloadHash: new Uint8Array(32) } as Dispatch;
     command.payloadHash = await commandHash(command, encodeCbor);
-    writesToRecover.push(command);
     const receipt = await domain.dispatch(command, 5000, signal);
+    if (published && tag === "tcp.declareLink") {
+      expect(receipt, tag).toMatchObject({ ok: false, error: { code: E.ERR_PROFILE_UNSUPPORTED } });
+      expect(await domain.receipt(key as Dispatch, 5000, signal)).toMatchObject({
+        ok: false, error: { code: E.ERR_PROFILE_UNSUPPORTED },
+      });
+      expect(calls).toEqual([]);
+      continue;
+    }
+    writesToRecover.push(command);
     expect(receipt, tag).toMatchObject({ ok: true, value: { ...key, state: "completed", outcome: "completed" } });
     expect(await domain.dispatch(command, 5000, signal), tag).toEqual(receipt);
     expect(await domain.receipt(key as Dispatch, 5000, signal), tag).toEqual(receipt);
