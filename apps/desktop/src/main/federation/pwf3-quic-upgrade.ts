@@ -39,8 +39,9 @@ export class Pwf3QuicUpgrader {
   private attempt?: Promise<void>;
   private prepared?: Upgraded & { peer: string };
   private failures = 0;
+  private stops = 0;
 
-  constructor(private readonly delays = { firstMs: 1000, retryMs: 60 * 1000 }) {}
+  constructor(private readonly delays = { firstMs: 1000, retryMs: 60 * 1000 }, private readonly dial = dialUpgrade) {}
 
   /** Try now, then again with backoff for as long as this session lives. */
   start(request: UpgradeRequest) {
@@ -64,10 +65,14 @@ export class Pwf3QuicUpgrader {
     const { session, pin, options, quic, adopt } = request;
     if (session.signal.aborted) return;
     try {
-      const upgraded = await dialUpgrade(session, pin, options, quic, owner.signal);
-      const since = Date.now();
+      const upgraded = await this.dial(session, pin, options, quic, owner.signal);
+      // A stop can land in the same turn as the last handshake step.
+      if (owner.signal.aborted) return upgraded.session.close();
+      const { stops } = this;
+      const since = performance.now();
       void upgraded.link.closed.then(reason => {
-        this.failures = Date.now() - since < stableMs ? this.failures + 1 : 0;
+        // A stopped runtime closes its own link. That says nothing about the path.
+        if (stops === this.stops) this.failures = performance.now() - since < stableMs ? this.failures + 1 : 0;
         log.info("federation QUIC link closed", { reason });
       });
       this.prepared = { ...upgraded, peer: pin.id };
@@ -115,6 +120,7 @@ export class Pwf3QuicUpgrader {
   stop() {
     this.reset();
     this.discard();
+    this.stops++;
     this.failures = 0;
   }
 }
