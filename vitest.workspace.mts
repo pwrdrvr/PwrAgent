@@ -61,6 +61,14 @@ const DISPOSABLE_XDG_ROOT = path.join(
 const DISPOSABLE_XDG_CONFIG_HOME = path.join(DISPOSABLE_XDG_ROOT, "config");
 const DISPOSABLE_XDG_STATE_HOME = path.join(DISPOSABLE_XDG_ROOT, "state");
 
+// Codex's own root. The hourly sweep locks thread worktrees under
+// `$CODEX_HOME/worktrees`, so a test that runs a sweep would otherwise scan
+// the operator's real checkouts.
+const DISPOSABLE_CODEX_HOME = path.join(
+  os.tmpdir(),
+  `pwragent-vitest-codex-home-${process.pid}`,
+);
+
 // The executable search path every project runs with. The operator's shell
 // PATH puts version-manager shims (mise, asdf, nvm, volta) and personal bin
 // directories first, so a test that launches `node`, or a fixture with a
@@ -142,6 +150,7 @@ const DISPOSABLE_DESKTOP_ENV = {
   PWRAGENT_HOME: DISPOSABLE_PWRAGENT_HOME,
   XDG_CONFIG_HOME: DISPOSABLE_XDG_CONFIG_HOME,
   XDG_STATE_HOME: DISPOSABLE_XDG_STATE_HOME,
+  CODEX_HOME: DISPOSABLE_CODEX_HOME,
 };
 
 // Renderer `.test.ts` files that need a DOM. Every other renderer `.test.ts`

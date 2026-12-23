@@ -1,7 +1,7 @@
 import type { BigIntStats } from "node:fs";
 import { lstat, readdir, realpath, rmdir } from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
+import { codexWorktreesRoot } from "./worktree-volume-lock";
 
 export type WorktreeContainerCleanup = {
   worktreePath: string;
@@ -29,7 +29,7 @@ export class WorktreeContainerService {
   private readonly rootSpellings = new Map<string, string>();
 
   constructor(options: { codexHome?: string; managedRoots?: () => Promise<readonly string[]> } = {}) {
-    this.codexRoot = path.resolve(options.codexHome?.trim() || process.env.CODEX_HOME?.trim() || path.join(os.homedir(), ".codex"), "worktrees");
+    this.codexRoot = codexWorktreesRoot(options.codexHome);
     this.managedRoots = options.managedRoots ?? (async () => []);
   }
 

@@ -6,6 +6,7 @@ import { ThreadTurnStartLifecycle } from "@pwragent/owner-core/thread-turn-start
 import type { CodexEnvironmentOption, ThreadWorktreeRegistration } from "@pwragent/shared/contracts/navigation";
 import { sweepThreadArchiveRetention, archivedThreadFamily, archiveRetentionFamilyEligible } from "./thread-archive-retention";
 import { runGitCommand } from "./git-executable";
+import { protectCodexFolderWorktrees } from "./codex-folder-worktrees";
 import { removeManagedWorktree } from "./managed-worktree";
 import { ArchiveWorktreeReferences, canonicalWorktreePaths } from "./archive-worktree-references";
 import type { MaintenanceDiscoveryProgress } from "./unreferenced-worktrees";
@@ -933,6 +934,10 @@ export class ThreadArchiveCoordinator {
       },
       cleanupRetention: async (onFailure) => await this.sweepArchivedThreadRetention(onFailure),
       listCandidates: async (signal) => await this.listAutoArchiveCandidates(undefined, signal),
+      protectWorktrees: async (listCandidates, signal) => {
+        const locked = await protectCodexFolderWorktrees({ listCandidates, signal });
+        if (locked) backendRegistryLog.info("locked thread worktrees in the Codex worktree folder", { locked });
+      },
       hibernation: {
         disableAutomatic: this.disableAutomaticCheckoutHibernation,
         getPolicy: () => this.readCheckoutHibernationPolicy(),

@@ -11,6 +11,9 @@ import { checkWorktreeDirectory } from "./worktree-directory-probe";
 export type MissingThreadWorkspaceProbe = {
   pathExists: (target: string) => Promise<boolean>;
   readBranch: (repositoryPath: string) => Promise<string | undefined>;
+  /** Saved changes for a worktree with no snapshot record, such as one the
+   * ChatGPT app removed. Asked only when the worktree is gone. */
+  findCheckpoint: (params: { repositoryPath: string; worktreePath: string }) => Promise<ThreadMissingWorkspace["checkpoint"]>;
 };
 
 function namedBranch(value: string | undefined): string | undefined {
@@ -78,6 +81,10 @@ export async function detectMissingThreadWorkspace(
     ? await probe.readBranch(directory.path).catch(() => undefined)
     : undefined;
 
+  const unrecorded = !snapshot && repositoryAvailable
+    ? await probe.findCheckpoint?.({ repositoryPath: directory.path, worktreePath: directory.worktreePath }).catch(() => undefined)
+    : undefined;
+
   return {
     worktreePath: directory.worktreePath,
     repositoryPath: directory.path,
@@ -94,7 +101,7 @@ export async function detectMissingThreadWorkspace(
               ? { archivedAt: snapshot.archivedAt ?? snapshot.hibernatedAt } : {}),
           },
         }
-      : {}),
+      : unrecorded ? { checkpoint: unrecorded } : {}),
   };
 }
 

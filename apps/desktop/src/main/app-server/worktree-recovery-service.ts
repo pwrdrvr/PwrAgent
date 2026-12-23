@@ -11,7 +11,12 @@ import { buildPwrAgentChildProcessEnv } from "../child-process-env";
 import { runGitCommand } from "./git-executable";
 import { worktreeArchiveInternals } from "./worktree-archive-service";
 import { addManagedWorktree, removeManagedWorktree } from "./managed-worktree";
-import { isPwrAgentWorktreeLock } from "./worktree-volume-lock";
+import { isPwrAgentDriveLock, isPwrAgentWorktreeLock } from "./worktree-volume-lock";
+
+/** The ChatGPT app's commit for a checkout it removed: one parent, the HEAD it
+ * had, and the uncommitted files in its tree. It is written to the same
+ * path-derived ref PwrAgent uses for Codex threads. */
+const CODEX_SNAPSHOT_SUBJECT_PREFIX = "Codex worktree snapshot: ";
 
 type RecordedWorktree = {
   path: string;
@@ -182,10 +187,10 @@ export class WorktreeRecoveryService {
 
       const recorded = await this.listRecords(repositoryPath);
       const ownRecord = await findRecordedCheckout(recorded, ownPath, occupancy === "missing");
-      // PwrAgent's own drive lock is cleared below, with the other writes,
-      // and only while the drive is attached; a refusal changes nothing.
+      // PwrAgent's own lock is cleared below, with the other writes, and a
+      // drive lock only while the drive is attached; a refusal changes nothing.
       const ownLock = ownRecord !== undefined && isPwrAgentWorktreeLock(ownRecord);
-      if (ownLock && !await this.driveAttached(worktreePath)) {
+      if (ownRecord && isPwrAgentDriveLock(ownRecord) && !await this.driveAttached(worktreePath)) {
         throw new RecoveryRefusal(
           "record-locked",
           "clear-record",
@@ -346,8 +351,9 @@ export class WorktreeRecoveryService {
     const records = await this.listRecords(params.repositoryPath);
     const record = await findRecordedCheckout(records, ownPath, true);
     if (!record) return false;
-    // PwrAgent's own lock is cleared only while its drive is attached.
-    if (record.locked && !(isPwrAgentWorktreeLock(record) && await this.driveAttached(params.worktreePath))) {
+    // PwrAgent's drive lock is cleared only while its drive is attached.
+    if (record.locked && (!isPwrAgentWorktreeLock(record)
+      || (isPwrAgentDriveLock(record) && !await this.driveAttached(params.worktreePath)))) {
       throw new Error(`Git has a lock on the record of ${params.worktreePath}.`);
     }
     // Without --force, Git removes only a record whose folder is gone.
@@ -357,11 +363,30 @@ export class WorktreeRecoveryService {
     return true;
   }
 
+  /**
+   * The saved changes `recreate` would find for a checkout no record names,
+   * such as one the ChatGPT app removed. Undefined when nothing was saved, or
+   * the ref pins a commit that holds no uncommitted changes.
+   */
+  async findUnrecordedCheckpoint(params: { backend: AppServerBackendKind; repositoryPath: string; worktreePath: string }): Promise<
+    { snapshotRef: string; snapshotCommit: string; sourceHead: string; archivedAt?: number } | undefined
+  > {
+    const worktreePath = path.resolve(params.worktreePath);
+    const found = await this.resolveCheckpoint(params.repositoryPath, new Set([worktreePath, await comparablePath(worktreePath)]), {
+      ...params, threadId: "",
+    });
+    if (!found || found.base === found.commit) return undefined;
+    return {
+      snapshotRef: found.ref, snapshotCommit: found.commit, sourceHead: found.base,
+      ...(found.savedAt ? { archivedAt: found.savedAt } : {}),
+    };
+  }
+
   private async resolveCheckpoint(
     repositoryPath: string,
     worktreePaths: ReadonlySet<string>,
     params: RecreateWorktreeParams,
-  ): Promise<{ ref: string; commit: string; base: string } | undefined> {
+  ): Promise<{ ref: string; commit: string; base: string; savedAt?: number } | undefined> {
     if (params.checkpoint) {
       const refCommit = await this.resolveCommit(repositoryPath, params.checkpoint.snapshotRef);
       const { snapshotCommit, snapshotRef } = params.checkpoint;
@@ -378,7 +403,7 @@ export class WorktreeRecoveryService {
       }
       // Clean snapshots pin the saved HEAD itself. Dirty snapshots add a
       // commit on top of it. Older records may only have the snapshot commit.
-      const base = params.checkpoint.sourceHead ?? await this.inferCheckpointBase(repositoryPath, commit, worktreePaths);
+      const base = params.checkpoint.sourceHead ?? (await this.inferCheckpointBase(repositoryPath, commit, worktreePaths)).base;
       return { ref: refMatches ? snapshotRef : commit, commit, base };
     }
     // A checkpoint written by an archive whose record was lost is still
@@ -387,25 +412,30 @@ export class WorktreeRecoveryService {
       const ref = worktreeArchiveInternals.snapshotRefForBackend(params.backend, candidate);
       const commit = await this.resolveCommit(repositoryPath, ref);
       if (commit) {
-        return { ref, commit, base: await this.inferCheckpointBase(repositoryPath, commit, worktreePaths) };
+        return { ref, commit, ...await this.inferCheckpointBase(repositoryPath, commit, worktreePaths) };
       }
     }
     return undefined;
   }
 
-  private async inferCheckpointBase(repositoryPath: string, commit: string, worktreePaths: ReadonlySet<string>): Promise<string> {
+  private async inferCheckpointBase(repositoryPath: string, commit: string, worktreePaths: ReadonlySet<string>): Promise<{ base: string; savedAt?: number }> {
     // The archive writes paths as UTF-8. Read the commit without log recoding.
     const { stdout } = await this.git(repositoryPath, ["cat-file", "commit", commit]);
     const messageStart = stdout.indexOf("\n\n");
-    if (messageStart === -1) return commit;
+    if (messageStart === -1) return { base: commit };
+    // `committer Name <email> 1766518020 -0600`: when the changes were saved.
+    const seconds = Number(/^committer .*> (\d+) [+-]\d{4}$/m.exec(stdout.slice(0, messageStart))?.[1]);
+    const savedAt = Number.isSafeInteger(seconds) && seconds > 0 ? { savedAt: seconds * 1000 } : {};
     const parents = stdout.slice(0, messageStart).split("\n").filter((line) => line.startsWith("parent "));
-    if (parents.length !== 1) return commit;
+    if (parents.length !== 1) return { base: commit };
     const parent = parents[0]!.slice("parent ".length);
     const message = stdout.slice(messageStart + 2).trimEnd();
+    // The ref is named after this path, so the commit needs no path of its own.
+    if (message.startsWith(CODEX_SNAPSHOT_SUBJECT_PREFIX)) return { base: parent, ...savedAt };
     const subjectEnd = message.indexOf("\n");
     const subjectPrefix = worktreeArchiveInternals.snapshotCommitSubjectPrefix;
-    if (subjectEnd === -1 || !message.startsWith(subjectPrefix)) return commit;
-    if (!message.slice(subjectPrefix.length, subjectEnd).includes(":")) return commit;
+    if (subjectEnd === -1 || !message.startsWith(subjectPrefix)) return { base: commit };
+    if (!message.slice(subjectPrefix.length, subjectEnd).includes(":")) return { base: commit };
 
     // A synthetic snapshot names this checkout and its single parent. Keep
     // the pinned commit intact when those fields do not identify saved edits.
@@ -415,9 +445,9 @@ export class WorktreeRecoveryService {
       if (!body.startsWith(worktreeLine)) continue;
       const details = body.slice(worktreeLine.length);
       const source = details.startsWith("Branch: ") ? details.slice(details.indexOf("\n") + 1) : details;
-      if (source === `Source HEAD: ${parent}`) return parent;
+      if (source === `Source HEAD: ${parent}`) return { base: parent, ...savedAt };
     }
-    return commit;
+    return { base: commit };
   }
 
   private async assertCleanCheckpointInHistory(cwd: string, commit: string, tip: string, branch: string): Promise<void> {

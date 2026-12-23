@@ -51,6 +51,22 @@ function harness(candidates = [candidate()]) {
 }
 
 describe("ThreadArchiveSweeper", () => {
+  it.each(["unused", "listed", "failed"] as const)("lists threads once per sweep when worktree protection %s", async (use) => {
+    const { deps, hibernate } = harness();
+    const sweeper = new ThreadArchiveSweeper({
+      ...deps,
+      protectWorktrees: async (listCandidates) => {
+        if (use !== "unused") await listCandidates();
+        if (use === "failed") throw new Error("lock failed");
+      },
+    });
+    await sweeper.sweep();
+    // A failed pass never hands its list on, and never stops hibernation.
+    expect(deps.listCandidates).toHaveBeenCalledTimes(use === "failed" ? 2 : 1);
+    expect(hibernate).toHaveBeenCalledTimes(1);
+    expect(sweeper.getStatus().failed).toBe(use === "failed" ? 1 : 0);
+  });
+
   it("runs one explicit development sweep after overlapping an automatic sweep", async () => {
     const { deps, hibernate } = harness();
     const automaticCleanup = Promise.withResolvers<void>();

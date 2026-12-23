@@ -109,6 +109,10 @@ read the operator's real `~/.config` and `~/.local/state` — and a developer
 carrying pre-1.0 files then ran a different code path than CI on every
 `initializeAppState`. Set all three together when a suite needs its own roots.
 
+`CODEX_HOME` is pinned to `<os.tmpdir()>/pwragent-vitest-codex-home-<pid>`, guarded by the same test. The
+hourly sweep scans and locks worktrees under `$CODEX_HOME/worktrees`, so any test that runs a sweep would
+otherwise work on the operator's real checkouts.
+
 `PATH` is sandboxed on every project, including messaging and shared. The
 directory of the Node running the suite comes first, so `node` and a fixture's
 `#!/usr/bin/env node` shebang are always that Node. The repository's own

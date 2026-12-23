@@ -341,7 +341,7 @@ export type NavigationDetailRegistry = Pick<
   | "readNavigationThreadLink"
   | "readSelectedWorkspaceGitStatus"
   | "resolveThread"
-> & Partial<Pick<DesktopBackendRegistry, "resolveNativeSubAgentsForThread" | "queueGeneration">>;
+> & Partial<Pick<DesktopBackendRegistry, "findUnrecordedWorktreeCheckpoint" | "resolveNativeSubAgentsForThread" | "queueGeneration">>;
 
 type ActionHistorySnapshot = {
   version: string;
@@ -733,6 +733,7 @@ export class NavigationDetailService {
       restoringWorktree ? undefined : detectMissingThreadWorkspace(thread, {
         readBranch: async (repositoryPath) =>
           (await this.registry.readSelectedWorkspaceGitStatus(repositoryPath))?.currentBranch,
+        findCheckpoint: async (missing) => await this.registry.findUnrecordedWorktreeCheckpoint?.({ backend: summary.source, ...missing }),
         includeHibernated: Boolean(worktreePath && failedRestorePath
           && normalizeWorktreePathForComparison(worktreePath) === normalizeWorktreePathForComparison(failedRestorePath)),
       }),

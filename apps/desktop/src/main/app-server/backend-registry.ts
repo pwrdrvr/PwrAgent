@@ -9441,6 +9441,11 @@ export class DesktopBackendRegistry {
     now: () => Date.now(),
   });
 
+  findUnrecordedWorktreeCheckpoint(params: { backend: AppServerBackendKind; repositoryPath: string; worktreePath: string }):
+    ReturnType<WorktreeRecoveryService["findUnrecordedCheckpoint"]> {
+    return this.worktreeRecoveryService.findUnrecordedCheckpoint(params);
+  }
+
   async readSelectedWorkspaceGitStatus(path: string): Promise<NavigationDirectoryGitStatus | undefined> {
     return this.gitDirectoryService.readDirectoryStatus({ path }, { selected: true });
   }
