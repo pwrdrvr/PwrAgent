@@ -24,7 +24,7 @@ import {
 } from "../drivers/isolated-controller.mjs";
 import { reviewedMergeBase } from "../drivers/review-range.mjs";
 import { checkoutReviewSnapshot } from "../drivers/review-workspace.mjs";
-import { bundleDriverWithStubs } from "./support/stubbed-driver-bundle.mjs";
+import { bundleDriverWithStubs, shutdownStub } from "./support/stubbed-driver-bundle.mjs";
 
 const driversDir = fileURLToPath(new URL("../drivers/", import.meta.url));
 const runnerEntrySource = path.join(driversDir, "isolated-runner.ts");
@@ -261,16 +261,13 @@ test("build-driver emits a portable isolated runner without host-absolute node_m
   assert.doesNotMatch(runnerBundle, new RegExp(repoRoot.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
 });
 
-test("the isolated runner keeps agent network off when its environment turns it on", async () => {
-  const tmp = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), "iso-network-")));
-  onTestFinished(() => fs.rmSync(tmp, { recursive: true, force: true }));
+/** Bundle the runner over `stub`, and return a function that runs it on one synthetic codex job. */
+async function prepareRunner(tmp, stub) {
   const fixture = createSyntheticRepoWithCanaries(tmp);
-  const policyFile = path.join(tmp, "policy.json");
   const runner = path.join(tmp, "isolated-review-runner.cjs");
   await bundleDriverWithStubs({
     entryPoint: runnerEntrySource,
     outfile: runner,
-    // Stop once the owner would start: the policy it gets is all this test needs.
     stub: `
       import fs from "node:fs";
       export const initializeMainLogger = () => {};
@@ -278,27 +275,23 @@ test("the isolated runner keeps agent network off when its environment turns it 
       export const resolveActiveProfileDir = () => process.env.PWRAGENT_HOME;
       export const resolveActiveProfileName = () => "eval";
       export const createHeadlessOwnerHostServices = ({ runtimePolicy }) => ({ runtimePolicy });
-      export const startOwnerServices = ({ runtimePolicy }) => {
-        fs.writeFileSync(${JSON.stringify(policyFile)}, JSON.stringify(runtimePolicy));
-        process.exit(0);
-      };
-      export const getDesktopOverlayStore = () => {};
       export const isAppStateInitialized = () => false;
       export const disposeAppState = () => {};
       export const issueProviderDiscoveryPermit = () => {};
-      export const prepareOwnerShutdown = () => {};
-      export const disposeOwnerServices = () => {};
-      export const disposeOwnerServicesSync = () => {};
+      const onShutdown = () => {};
+      ${shutdownStub}
+      ${stub}
     `,
   });
+  const outputPath = path.join(tmp, "out.json");
   const jobFile = path.join(tmp, "job.json");
   fs.writeFileSync(jobFile, JSON.stringify({
     schemaVersion: 1,
-    cellToken: "cell-network",
+    cellToken: "cell-synthetic",
     arm: "codex",
     timeoutMs: 1000,
     workspacePath: fixture.repo,
-    outputPath: path.join(tmp, "out.json"),
+    outputPath,
     pwragentHome: path.join(tmp, "home"),
     runtimeRoot: path.join(tmp, "runtime"),
     snapshot: {
@@ -311,15 +304,59 @@ test("the isolated runner keeps agent network off when its environment turns it 
       mergeBaseCommit: fixture.mergeBase,
     },
   }));
+  const run = (env) => {
+    fs.rmSync(outputPath, { force: true });
+    return spawnSync(process.execPath, [runner, "--job", jobFile], {
+      env: { ...process.env, ...env }, encoding: "utf8", timeout: 10_000,
+    });
+  };
+  return { run, outputPath };
+}
 
-  const run = spawnSync(process.execPath, [runner, "--job", jobFile], {
-    env: { ...process.env, PWRAGENT_OUTPOST_AGENT_NETWORK: "on" },
-    encoding: "utf8",
-    timeout: 10_000,
-  });
-  assert.equal(run.status, 0, run.stderr);
+test("the isolated runner keeps agent network off when its environment turns it on", async () => {
+  const tmp = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), "iso-network-")));
+  onTestFinished(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const policyFile = path.join(tmp, "policy.json");
+  // Stop once the owner would start: the policy it gets is all this test needs.
+  const { run } = await prepareRunner(tmp, `
+    export const getDesktopOverlayStore = () => {};
+    export const startOwnerServices = ({ runtimePolicy }) => {
+      fs.writeFileSync(${JSON.stringify(policyFile)}, JSON.stringify(runtimePolicy));
+      process.exit(0);
+    };
+  `);
+  const result = run({ PWRAGENT_OUTPOST_AGENT_NETWORK: "on" });
+  assert.equal(result.status, 0, result.stderr);
   const policy = JSON.parse(fs.readFileSync(policyFile, "utf8"));
   assert.deepEqual(policy.agentNetworkByMode, { default: false, auto: false });
+});
+
+test("a failed runner shutdown fails the process but never hides the error that ended it", async () => {
+  const tmp = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), "iso-shutdown-")));
+  onTestFinished(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const { run, outputPath } = await prepareRunner(tmp, `
+    export const getDesktopOverlayStore = () => ({ setThreadPullRequests: async () => {} });
+    export const startOwnerServices = async () => ({ prewarm() {}, registry: {
+      listBackends: async () => {
+        if (process.env.EVAL_TEST_FAIL_BOOT) throw Error("backend listing failed");
+        return { backends: [{ kind: "codex", available: true, launchpadOptions: { models: [{ id: "gpt-6.2-sol" }] } }] };
+      },
+      onEvent: () => () => {},
+      startThread: async () => { throw Error("setup rejected"); },
+    } });
+  `);
+  for (const [shutdown, expected] of [["slow", /shutdown did not complete/], ["throws", /private shutdown detail/]]) {
+    const saved = run({ EVAL_TEST_SHUTDOWN: shutdown });
+    assert.equal(saved.status, 1, saved.stderr);
+    assert.match(saved.stderr, expected);
+    // The cell failed on its own terms, so its result was still written.
+    assert.equal(JSON.parse(fs.readFileSync(outputPath, "utf8")).error, "setup rejected");
+
+    const failed = run({ EVAL_TEST_SHUTDOWN: shutdown, EVAL_TEST_FAIL_BOOT: "1" });
+    assert.equal(failed.status, 1, failed.stderr);
+    assert.match(failed.stderr, /backend listing failed/);
+    assert.match(failed.stderr, expected);
+  }
 });
 
 test("provider auth staging strips sessions, history, skills, and MCP configs; Docker args isolate mounts", () => {

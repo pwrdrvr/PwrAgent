@@ -24,7 +24,7 @@ pnpm eval:review -- --cohort test-1 --arms codex,neon --out evals/runs/test-1-ca
 
 ### Safe workspace staging
 
-Staged Git snapshots default to `/tmp/pwragent-eval-workspaces` (outside `$HOME`, `CODEX_HOME`/`~/.codex`, `PWRAGENT_HOME`, and macOS `/private/var/folders`), so running from a worktree inside `~/.codex/worktrees/...` never trips Outpost's Codex sandbox working-directory guard. Ephemeral workspaces are removed after each cell completes unless `--keep-workspaces` is passed.
+Staged Git snapshots default to `/tmp/pwragent-eval-workspaces` (outside `$HOME`, `CODEX_HOME`/`~/.codex`, `PWRAGENT_HOME`, and macOS `/private/var/folders`), so running from a worktree inside `~/.codex/worktrees/...` never trips Outpost's Codex sandbox working-directory guard. Ephemeral workspaces are removed however a cell ends unless `--keep-workspaces` is passed.
 
 ### Antigravity Neon modes
 
