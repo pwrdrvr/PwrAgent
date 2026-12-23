@@ -108,14 +108,19 @@ function fixture(later: (label: string) => Promise<unknown>) {
 }
 
 type Step = "notice" | "input";
-async function replay(scheduler: fc.Scheduler, steps: Step[]) {
-  const viewer = fixture(label => scheduler.schedule(Promise.resolve(), label));
+async function replay(scheduler: fc.Scheduler, resumed: boolean, steps: Step[]) {
+  let scheduled = false;
+  const viewer = fixture(label => scheduled ? scheduler.schedule(Promise.resolve(), label) : flush());
+  // The viewer still knows the size of a shell whose exit notice it missed.
+  if (resumed) await viewer.pty.open(request);
+  const before = viewer.owner.attaches;
+  scheduled = true;
   const work: Promise<unknown>[] = [];
   let settled = 0;
   const track = (promise: Promise<unknown>) => { work.push(promise.finally(() => { settled++; })); };
   let openError: unknown;
   let opened = false;
-  track(viewer.pty.open(request).then(() => { opened = true; }, error => { openError = error; }));
+  track(viewer.pty.open({ ...request, ...(resumed && { resumeSessionId: "pty" }) }).then(() => { opened = true; }, error => { openError = error; }));
   for (const step of steps) {
     track(scheduler.schedule(Promise.resolve(), step).then(async () => {
       if (step === "notice") await viewer.notice();
@@ -129,12 +134,12 @@ async function replay(scheduler: fc.Scheduler, steps: Step[]) {
   expect(viewer.failures).toEqual([]);
   expect(await viewer.connected()).toBe(true);
   // Each notice needs at most one rebind, and input none of its own.
-  expect(viewer.owner.attaches).toBeLessThanOrEqual(1 + steps.filter(step => step === "notice").length);
+  expect(viewer.owner.attaches).toBeLessThanOrEqual(before + 1 + steps.filter(step => step === "notice").length);
   for (const dispose of cleanup.splice(0)) dispose();
 }
 
 it("reads the stream the owner writes after any order of late notices", async () => {
-  await fc.assert(fc.asyncProperty(fc.scheduler(), fc.array(fc.constantFrom<Step>("notice", "input"), { minLength: 1, maxLength: 5 }),
+  await fc.assert(fc.asyncProperty(fc.scheduler(), fc.boolean(), fc.array(fc.constantFrom<Step>("notice", "input"), { minLength: 1, maxLength: 5 }),
     replay), { numRuns: dstRunCount(60) });
 });
 
@@ -149,15 +154,20 @@ it("binds a new stream when a notice arrives after the open", async () => {
   expect(await viewer.connected()).toBe(true);
 });
 
-it("finishes an open whose stream the owner dropped before its reply", async () => {
-  const held = new Map<string, () => void>();
-  const viewer = fixture(label => label === "open reply" ? new Promise<void>(resolve => held.set(label, resolve)) : flush());
-  const opening = viewer.pty.open(request);
-  await vi.waitFor(() => expect(held.has("open reply")).toBe(true), { interval: 1 });
+it.each([false, true])("finishes an open whose stream the owner dropped before its reply (resumed %s)", async resumed => {
+  const held: (() => void)[] = [];
+  let hold = !resumed;
+  const viewer = fixture(label => label === "open reply" && hold ? new Promise<void>(resolve => held.push(resolve)) : flush());
+  // The viewer still knows the size of a shell whose exit notice it missed.
+  if (resumed) await viewer.pty.open(request);
+  hold = true;
+  const opening = viewer.pty.open({ ...request, ...(resumed && { resumeSessionId: "pty" }) });
+  const outcome = expect(opening).resolves.toMatchObject({ sessionId: "pty" });
+  await vi.waitFor(() => expect(held).toHaveLength(1), { interval: 1 });
   const recovery = viewer.notice();
   for (let turn = 0; turn < 10; turn++) await flush();
-  held.get("open reply")!();
-  await expect(opening).resolves.toMatchObject({ sessionId: "pty" });
+  held[0]!();
+  await outcome;
   await recovery;
   expect(viewer.failures).toEqual([]);
   expect(await viewer.connected()).toBe(true);

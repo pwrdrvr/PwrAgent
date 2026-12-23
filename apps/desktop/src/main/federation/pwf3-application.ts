@@ -129,7 +129,8 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     terminals: Map<number, { id: string; detach?: (exited?: boolean) => void }>;
     outputs: Map<number, Output>;
     viewerStreams: Map<string, number>;
-    opening: Set<Promise<unknown>>;
+    // Opens in flight, each with the id it resumes. A new shell has none yet.
+    opening: Map<Promise<unknown>, string | undefined>;
     attaching: Map<string, Promise<FederationPtyOpenResponse>>;
     ownerStreams: Map<string, number>;
     upstream: boolean;
@@ -527,7 +528,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     sessions.set(session, { revisions: new CollectionRevisions(), viewers: new Map(), link, navigation, directory,
       tunnels: new Map(), terminals: new Map(),
       outputs: new Map(), viewerStreams: new Map(), ownerStreams: new Map(),
-      opening: new Set(), attaching: new Map(),
+      opening: new Map(), attaching: new Map(),
       receivers: new Map(), upstream: !!callbacks });
     native.attach(session, !!callbacks);
     if (capabilities) {
@@ -932,7 +933,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       };
       const open = (request: FederationPtyOpenRequest) => {
         const pending = attachPty(request).finally(() => opening.delete(pending));
-        opening.add(pending);
+        opening.set(pending, request.resumeSessionId);
         return pending;
       };
       // Two reattaches would stop each other's stream. Join the one in flight.
@@ -949,9 +950,12 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       // this viewer still holds proves nothing, and a reattach in flight may
       // precede the drop. Start one after it, which a burst of notices joins.
       const recover = async (sessionId: string) => {
-        // An open learns its id last. Let it finish, or the owner would
-        // replace the stream that its reply is about to use.
-        if (!requestedSizes.has(terminalKey(peer, sessionId))) await Promise.allSettled(opening);
+        // Let an open of this terminal finish, or the owner would replace the
+        // stream that its reply is about to use. A new shell learns its id
+        // last, so an id without a known size could belong to any open. A
+        // known size does not rule out a resume: the viewer can miss the exit.
+        const known = requestedSizes.has(terminalKey(peer, sessionId));
+        await Promise.allSettled([...opening].filter(([, resumed]) => !known || resumed === sessionId).map(([pending]) => pending));
         await attached(sessionId);
         await reattach(sessionId);
       };
