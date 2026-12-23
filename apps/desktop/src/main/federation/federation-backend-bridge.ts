@@ -510,11 +510,15 @@ export const FEDERATION_LOAD_STATUS_TIMEOUT_MS = 2_500;
 
 export type FederationReadTranscriptImageRequest = {
   url: string;
+  /** Asks for a copy scaled to the inline frame. Older owners send the original. */
+  preview?: true;
 };
 
 export type FederatedTranscriptImageResponse = {
   dataBase64: string;
   mimeType: string;
+  /** Set when these bytes are a scaled preview rather than the original. */
+  preview?: true;
 };
 
 export type FederationReadTranscriptPdfRequest = ReadRetainedTranscriptPdfChunkRequest;

@@ -1,5 +1,6 @@
 import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
+import { transcriptImagePreviewSize } from "../../../../../shared/transcript-image-preview";
 import {
   ALPHA_PROBE_MAX_DIMENSION,
   AsyncAlphaProbeCoordinator,
@@ -17,6 +18,7 @@ import {
   computeAlphaProbeDimensions,
   computeSingleImageFrameLayout,
   computeTranscriptImageGridLayout,
+  isSquareTileImageIntrinsic,
   probeImageSourceAlpha,
   scanImageDataForAlpha,
   shouldSkipAlphaProbe,
@@ -756,4 +758,21 @@ describe("coalesced async alpha probe coordinator model", () => {
       { numRuns: Number(process.env.MBT_RUNS ?? 40) },
     );
   });
+});
+
+it("frames a preview exactly as it frames the original", () => {
+  fc.assert(fc.property(fc.integer({ min: 1, max: 8000 }), fc.integer({ min: 1, max: 8000 }), (width, height) => {
+    const size = transcriptImagePreviewSize(width, height);
+    if (!size) return;
+    const original = computeSingleImageFrameLayout({ naturalWidth: width, naturalHeight: height });
+    const preview = computeSingleImageFrameLayout({ naturalWidth: size.width, naturalHeight: size.height });
+    // Rounding the preview's sides moves its ratio by less than a pixel or two.
+    expect(Math.abs(preview.width - original.width)).toBeLessThanOrEqual(2);
+    expect(Math.abs(preview.height - original.height)).toBeLessThanOrEqual(2);
+    expect(preview.objectFit).toBe(original.objectFit);
+    expect(preview.cropAnchor).toBe(original.cropAnchor);
+    for (const tile of [GRID_TWO_COL_TILE_SIZE, GRID_THREE_COL_TILE_SIZE]) {
+      expect(isSquareTileImageIntrinsic({ naturalWidth: size.width, naturalHeight: size.height }, tile)).toBe(false);
+    }
+  }));
 });

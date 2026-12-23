@@ -3,6 +3,7 @@ import {
   formatBrowserHandoffLabel,
   formatBrowserUrlDisplay,
 } from "@pwragent/shared/codex-browser-use";
+import { transcriptImagePreviewUrl } from "@pwragent/shared/transcript-image-sources";
 import type {
   AppServerThreadActivityEntry,
   AppServerThreadBrowserUsePresentation,
@@ -193,7 +194,7 @@ export function TranscriptBrowserUseActivity(props: TranscriptBrowserUseActivity
           >
             <TranscriptImage
               className="transcript-browser-use__preview-image"
-              src={previewImage.url}
+              src={transcriptImagePreviewUrl(previewImage.url)}
               alt={previewImage.alt ?? "Browser preview"}
               loading="lazy"
             />

@@ -1,4 +1,5 @@
-import { clipboard, ClipboardItem, ipcMain, webContents } from "electron";
+import { clipboard, ClipboardItem, ipcMain, nativeImage, webContents } from "electron";
+import { transcriptImagePreviewOriginalUrl } from "@pwragent/shared/transcript-image-sources";
 import {
   PASTE_WITHOUT_FORMATTING_CHANNEL,
   PASTE_WITHOUT_FORMATTING_FALLBACK_CHANNEL,
@@ -58,9 +59,36 @@ async function writeRichText(
   ]);
 }
 
+let resolveFederatedImage: TranscriptImageProtocolInstallOptions["resolveFederatedImage"];
+
+/**
+ * Copies the original of an image shown as a preview. Returns false when
+ * `url` is not a preview or its original cannot be read, and the caller
+ * copies the pixels on screen instead.
+ */
+export async function copyTranscriptImagePreviewOriginal(url: string): Promise<boolean> {
+  const originalUrl = transcriptImagePreviewOriginalUrl(url);
+  if (!originalUrl) return false;
+  try {
+    const original = await readTranscriptImageForRenderer(originalUrl, { resolveFederatedImage });
+    const image = nativeImage.createFromBuffer(Buffer.from(original.dataBase64, "base64"));
+    if (image.isEmpty()) return false;
+    await clipboard.write([
+      new ClipboardItem({ "image/png": new Blob([new Uint8Array(image.toPNG())], { type: "image/png" }) }),
+    ]);
+    return true;
+  } catch (error) {
+    clipboardLog.warn("copy original transcript image failed", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return false;
+  }
+}
+
 export function registerClipboardIpcHandlers(
   options: Pick<TranscriptImageProtocolInstallOptions, "resolveFederatedImage"> = {},
 ): void {
+  resolveFederatedImage = options.resolveFederatedImage;
   ipcMain.removeAllListeners(PASTE_WITHOUT_FORMATTING_CHANNEL);
   ipcMain.on(PASTE_WITHOUT_FORMATTING_CHANNEL, (event) => {
     if (event.sender === webContents.getFocusedWebContents()) {

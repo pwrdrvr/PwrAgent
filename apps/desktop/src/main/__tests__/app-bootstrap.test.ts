@@ -737,6 +737,24 @@ describe("createMainWindow", () => {
   });
 
   it.each([
+    { copied: true, shownPixels: 0 },
+    { copied: false, shownPixels: 1 },
+  ])("copies the original of an image shown as a preview: %j", async ({ copied, shownPixels }) => {
+    const clipboardIpc = await import("../shell/ipc/clipboard");
+    const copyOriginal = vi.spyOn(clipboardIpc, "copyTranscriptImagePreviewOriginal").mockResolvedValue(copied);
+    const { createMainWindow } = await loadWindowModule();
+    createMainWindow();
+    const srcURL = `pwragent-image://federation/owner/${encodeURIComponent("pwragent-image://file/a.png")}?preview=1`;
+    emitWebContentsEvent("context-menu", {}, { mediaType: "image", hasImageContents: true, srcURL, x: 1, y: 2 });
+    const click = buildFromTemplateMock.mock.calls[0]?.[0]?.[0]?.click as (() => void) | undefined;
+    click?.();
+    await vi.waitFor(() => expect(copyOriginal).toHaveBeenCalledExactlyOnceWith(srcURL));
+    await Promise.resolve();
+    expect(copyImageAtMock).toHaveBeenCalledTimes(shownPixels);
+    copyOriginal.mockRestore();
+  });
+
+  it.each([
     { mediaType: "image", hasImageContents: false },
     { mediaType: "none", hasImageContents: false },
     { mediaType: "video", hasImageContents: true },

@@ -77,7 +77,24 @@ function webpDimensions(bytes: Uint8Array): ImageDimensions | undefined {
   }
 }
 
+/** A JPEG's EXIF orientation: 1 when upright, undefined for damaged input. */
+export async function readJpegOrientation(read: ImageByteSource): Promise<number | undefined> {
+  return (await readJpegFrame(read))?.orientation;
+}
+
 async function readJpegDimensions(read: ImageByteSource): Promise<ImageDimensions | undefined> {
+  const frame = await readJpegFrame(read);
+  if (!frame) return undefined;
+  const { width, height, orientation } = frame;
+  return orientation >= 5 && orientation <= 8
+    ? { width: height, height: width }
+    : { width, height };
+}
+
+/** The stored frame size, before orientation, and the EXIF orientation. */
+async function readJpegFrame(
+  read: ImageByteSource,
+): Promise<(ImageDimensions & { orientation: number }) | undefined> {
   let offset = 2;
   let orientation = 1;
   for (let segment = 0; segment < MAX_JPEG_SEGMENTS; segment += 1) {
@@ -100,11 +117,7 @@ async function readJpegDimensions(read: ImageByteSource): Promise<ImageDimension
     if (isStartOfFrame(code)) {
       const frame = await read(offset + 4, 5);
       if (frame.length < 5) return undefined;
-      const width = u16be(frame, 3);
-      const height = u16be(frame, 1);
-      return orientation >= 5 && orientation <= 8
-        ? { width: height, height: width }
-        : { width, height };
+      return { width: u16be(frame, 3), height: u16be(frame, 1), orientation };
     }
     if (code === 0xe1 && orientation === 1) {
       const data = await read(offset + 4, Math.min(length - 2, MAX_EXIF_BYTES));

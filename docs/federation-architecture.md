@@ -181,6 +181,13 @@ applies the same allowed-root checks as a local file fetch, accepts only signed
 PwrSnap media from its fixed loopback origin, and enforces image type and size
 limits before returning bytes.
 
+An inline frame loads `?preview=1` on that URL, which sends `preview: true` in
+the RPC. The owner replies with a copy of a large PNG or JPEG scaled to twice
+the largest inline frame and marks it `preview: true`. It replies with the
+original, unmarked, for small images, animations, EXIF-rotated photos, long
+strips, and other formats. Owners that predate the field always do. Opening
+the lightbox and Copy Image request the original.
+
 The scheduled-action RPC surface is part of federation protocol v1 while the
 protocol remains under development. Peers must authorize `scheduled_actions`
 explicitly; `turn_control` does not imply scheduler access.

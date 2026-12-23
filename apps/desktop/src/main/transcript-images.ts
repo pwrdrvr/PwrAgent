@@ -19,6 +19,7 @@ import {
   isWindowsFilesystemPath,
 } from "@pwragent/shared/path-display";
 import { fromMarkdown } from "mdast-util-from-markdown";
+import { encodeTranscriptImagePreview } from "./transcript-image-preview";
 import { splitFileLineSuffix } from "@pwragent/shared/transcript-file-reference";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type {
@@ -131,11 +132,15 @@ export type TranscriptImageProtocolOptions = {
 export type FederatedTranscriptImageRequest = {
   instanceId: FederationInstanceId;
   url: string;
+  /** Ask the owner for a copy scaled to the inline frame. */
+  preview?: true;
 };
 
 export type FederatedTranscriptImageResponse = {
   dataBase64: string;
   mimeType: string;
+  /** Set when these bytes are a scaled preview rather than the original. */
+  preview?: true;
 };
 
 export type TranscriptImageProtocolInstallOptions = {
@@ -1034,6 +1039,10 @@ const DEFAULT_FEDERATED_IMAGE_CACHE_MAX_BYTES = 32 * 1024 * 1024;
  * Coalesces concurrent Federation image RPCs and retains a bounded byte/entry
  * LRU of validated immutable image payloads so protocol `<img>` loads,
  * immediate alpha probes, and Copy Image share a single transfer.
+ *
+ * A preview and its original are separate entries. An owner may answer a
+ * preview request with the original (a small image, or an owner that predates
+ * previews); that answer is kept as the original, so it is never sent twice.
  */
 export function createCachedFederatedImageResolver(
   resolveFederatedImage: NonNullable<TranscriptImageProtocolInstallOptions["resolveFederatedImage"]>,
@@ -1046,14 +1055,18 @@ export function createCachedFederatedImageResolver(
   let totalBytes = 0;
 
   return async (request) => {
-    const key = `${request.instanceId}\u0000${request.url}`;
-    const hit = cache.get(key);
-    if (hit) {
-      cache.delete(key);
-      cache.set(key, hit);
-      return hit.response;
+    const originalKey = `${request.instanceId}\u0000${request.url}`;
+    const requestKey = request.preview ? `${originalKey}\u0000preview` : originalKey;
+    // The original also satisfies a preview request; never the reverse.
+    for (const key of new Set([requestKey, originalKey])) {
+      const hit = cache.get(key);
+      if (hit) {
+        cache.delete(key);
+        cache.set(key, hit);
+        return hit.response;
+      }
     }
-    const existing = inFlight.get(key);
+    const existing = inFlight.get(requestKey);
     if (existing) {
       return await existing;
     }
@@ -1061,6 +1074,7 @@ export function createCachedFederatedImageResolver(
       const response = await resolveFederatedImage(request);
       const decoded = decodeFederatedTranscriptImageResponse(response);
       if (decoded && decoded.bytes.byteLength <= maxBytes) {
+        const key = response.preview === true ? requestKey : originalKey;
         const canonical: FederatedTranscriptImageResponse = {
           dataBase64: decoded.bytes.toString("base64"),
           mimeType: decoded.mimeType,
@@ -1083,12 +1097,12 @@ export function createCachedFederatedImageResolver(
       }
       return response;
     })();
-    inFlight.set(key, pending);
+    inFlight.set(requestKey, pending);
     try {
       return await pending;
     } finally {
-      if (inFlight.get(key) === pending) {
-        inFlight.delete(key);
+      if (inFlight.get(requestKey) === pending) {
+        inFlight.delete(requestKey);
       }
     }
   };
@@ -2607,7 +2621,11 @@ export function decodeFederatedTranscriptImageProtocolRequest(
   if (parsed.kind !== "federated" || !parsed.ownerImage) {
     return undefined;
   }
-  return { instanceId: parsed.instanceId, url: parsed.ownerImageUrl };
+  return {
+    instanceId: parsed.instanceId,
+    url: parsed.ownerImageUrl,
+    ...(parsed.preview ? { preview: true } : {}),
+  };
 }
 
 export async function resolveTranscriptImageProtocolRequest(
@@ -2624,7 +2642,10 @@ export async function resolveTranscriptImageProtocolRequest(
 
 export async function readTranscriptImageProtocolRequest(
   requestUrl: string,
-  options?: TranscriptImageProtocolOptions,
+  options?: TranscriptImageProtocolOptions & {
+    /** Send a copy scaled to the inline frame when that is smaller. */
+    preview?: boolean;
+  },
 ): Promise<FederatedTranscriptImageResponse> {
   const resolution = await resolveTranscriptImageProtocolRequest(
     requestUrl,
@@ -2648,6 +2669,16 @@ export async function readTranscriptImageProtocolRequest(
   }
   if (!isValidImageContentForMimeType(bytes, resolution.mimeType)) {
     throw new Error("unsupported transcript image content");
+  }
+  const preview = options?.preview
+    ? await encodeTranscriptImagePreview({ bytes, mimeType: resolution.mimeType })
+    : undefined;
+  if (preview) {
+    return {
+      dataBase64: preview.bytes.toString("base64"),
+      mimeType: preview.mimeType,
+      preview: true,
+    };
   }
   return {
     dataBase64: bytes.toString("base64"),
@@ -2673,6 +2704,7 @@ export async function readTranscriptImageForRenderer(
         await options.resolveFederatedImage({
           instanceId: parsed.instanceId,
           url: parsed.ownerImageUrl,
+          ...(parsed.preview ? { preview: true } : {}),
         }),
       );
       if (!image) {

@@ -8,6 +8,7 @@ import {
   ZoomInIcon,
   ZoomOutIcon,
 } from "../../icons";
+import { transcriptImagePreviewUrl } from "@pwragent/shared/transcript-image-sources";
 import { ImageCopyButton } from "./ImageCopyButton";
 import { useLightboxGestures } from "./useLightboxGestures";
 import { useModalDialog } from "../../lib/useModalDialog";
@@ -253,6 +254,42 @@ export function ImageLightbox({
   );
 }
 
+/**
+ * A peer's image opens as the preview its transcript frame already loaded,
+ * drawn at the original's size, until the original arrives. Without a known
+ * size the original loads directly: a preview would open small, then jump.
+ */
+function usePreviewUntilLoaded(src: string): {
+  displaySrc: string;
+  /** The original's size while the preview stands in for it. */
+  naturalSize?: { width: number; height: number };
+} {
+  const [settledSrc, setSettledSrc] = useState<string>();
+  const [size, setSize] = useState(() => ({ src, metadata: getCachedTranscriptImageMetadata(src) }));
+  if (size.src !== src) setSize({ src, metadata: getCachedTranscriptImageMetadata(src) });
+  const previewSrc = transcriptImagePreviewUrl(src);
+  const metadata = size.src === src ? size.metadata : undefined;
+  const showsPreview = previewSrc !== src && metadata !== undefined && settledSrc !== src;
+
+  useEffect(() => {
+    if (!showsPreview) return;
+    const original = new Image();
+    // A failure settles too, so the visible image reports it.
+    const settle = () => setSettledSrc(src);
+    original.onload = settle;
+    original.onerror = settle;
+    original.src = src;
+    return () => {
+      original.onload = null;
+      original.onerror = null;
+    };
+  }, [showsPreview, src]);
+
+  return showsPreview
+    ? { displaySrc: previewSrc, naturalSize: { width: metadata.naturalWidth, height: metadata.naturalHeight } }
+    : { displaySrc: src };
+}
+
 function LightboxImage({ src, alt, meta, actions, tooltip, interactiveSvg, onClose }: {
   src: string;
   alt: string;
@@ -269,6 +306,7 @@ function LightboxImage({ src, alt, meta, actions, tooltip, interactiveSvg, onClo
   const [hasAlpha, setHasAlpha] = useState(
     () => getCachedTranscriptImageMetadata(src)?.hasAlpha ?? false,
   );
+  const { displaySrc, naturalSize } = usePreviewUntilLoaded(src);
   const [svgSource, setSvgSource] = useState<string>();
   const [svgDocument, setSvgDocument] = useState<string>();
   const [svgColorScheme, setSvgColorScheme] = useState<"light" | "dark">("light");
@@ -451,11 +489,14 @@ function LightboxImage({ src, alt, meta, actions, tooltip, interactiveSvg, onClo
           style={{ colorScheme: svgColorScheme }}
           srcDoc={svgDocument} />
       ) : (
-        <TranscriptImage className="image-lightbox__image" src={src} alt={alt}
+        <TranscriptImage className="image-lightbox__image" src={displaySrc} alt={alt}
           data-panning={gestures.panning} data-interact-on-click={interactOnClick}
           data-has-alpha={hasAlpha ? "true" : undefined}
           draggable={false} onDragStart={(event) => event.preventDefault()}
-          onLoad={(event) => gestures.onLoad(event.currentTarget)}
+          onLoad={(event) => {
+            if (naturalSize) gestures.setNaturalSize(naturalSize.width, naturalSize.height);
+            else gestures.onLoad(event.currentTarget);
+          }}
           onImageMetadata={(metadata) => setHasAlpha(metadata.hasAlpha)}
           style={gestures.imageStyle}
           {...gestures.imageHandlers}
