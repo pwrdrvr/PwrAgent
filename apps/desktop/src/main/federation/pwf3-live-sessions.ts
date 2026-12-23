@@ -11,6 +11,7 @@ const CORE_FEATURE_NAMES: ReadonlyArray<readonly [bigint, string]> = [
   [Pwf3CoreFeature.CORE_BULK_RESUME, "bulk_resume"],
   [Pwf3CoreFeature.CORE_STREAM_RELAY, "stream_relay"],
   [Pwf3CoreFeature.CORE_NATIVE, "native"],
+  [Pwf3CoreFeature.CORE_CARRIER_UPGRADE, "carrier_upgrade"],
 ];
 
 const PROFILE_NAMES = new Map<number, string>(

@@ -99,7 +99,19 @@ function readHello(input: LaneInput, expected: number, signal: AbortSignal) {
   });
 }
 
-async function authenticate(link: LaneLink, input: LaneInput, options: Options, pin: Pin | undefined, signal: AbortSignal):
+export interface BindOptions {
+  /** The responder to dial. Omit it to wait for a dialer. */
+  pin?: Pin;
+  signal?: AbortSignal;
+  /** How long to wait for the other side's proof. */
+  waitMs?: number;
+  /** Runs after a dialer's proof verifies and before the answer. False refuses it. */
+  admit?(): Promise<boolean>;
+  /** Keep received frames queued after SESSION_ROLE until this settles. */
+  hold?: Promise<unknown>;
+}
+
+async function authenticate(link: LaneLink, input: LaneInput, options: Options, { pin, admit }: BindOptions, signal: AbortSignal):
 Promise<Established> {
   if (pin) {
     const exchange = initiateExporter(options.identity, options, pin, link.exporter);
@@ -107,20 +119,28 @@ Promise<Established> {
     return { initiator: true, ...exchange.accept(await readHello(input, HELLO_ACK, signal)) };
   }
   const hello = await readHello(input, HELLO, signal);
-  // Read the pins after the wait, so a revocation during it is honored.
-  const { ack, ...result } = respondExporter(options.identity, options, options.pins(), link.exporter, hello);
+  const respond = () => respondExporter(options.identity, options, options.pins(), link.exporter, hello);
+  let answer = respond();
+  if (admit) {
+    if (!await admit()) throw new Error("PWF3 QUIC link was not admitted");
+    signal.throwIfAborted();
+    // Read the pins after the wait, so a revocation during it is honored.
+    answer = respond();
+  }
+  const { ack, ...result } = answer;
   input.stream.write(control(HELLO_ACK, ack));
   return { initiator: false, ...result };
 }
 
 /**
  * Bind a QUIC link to a Session. TLS 1.3 already encrypts it between the two
- * peers, so there is no inner record layer. Pass `pin` to dial.
+ * peers, so there is no inner record layer.
  */
-export async function bindLanes(link: LaneLink, options: Options, pin?: Pin, signal?: AbortSignal): Promise<Session> {
+export async function bindLanes(link: LaneLink, options: Options, bind: BindOptions = {}): Promise<Session> {
+  const { signal, waitMs = handshakeMs, hold } = bind;
   const { streams } = link;
   const lost = new AbortController();
-  const deadline = AbortSignal.any([AbortSignal.timeout(handshakeMs), lost.signal, ...(signal ? [signal] : [])]);
+  const deadline = AbortSignal.any([AbortSignal.timeout(waitMs), lost.signal, ...(signal ? [signal] : [])]);
   let session: Session | undefined;
   const fail = () => {
     lost.abort();
@@ -137,7 +157,7 @@ export async function bindLanes(link: LaneLink, options: Options, pin?: Pin, sig
   const inputs = streams.map((stream, index) => new LaneInput(index + 1, stream));
   let established: Established;
   try {
-    established = await authenticate(link, inputs[0]!, options, pin, deadline);
+    established = await authenticate(link, inputs[0]!, options, bind, deadline);
     signal?.throwIfAborted();
   } catch (error) {
     link.close();
@@ -151,6 +171,7 @@ export async function bindLanes(link: LaneLink, options: Options, pin?: Pin, sig
   let running = false;
   let scheduled = false;
   let unsettled = false;
+  let held = false;
 
   const schedule = () => {
     if (scheduled) return;
@@ -163,7 +184,7 @@ export async function bindLanes(link: LaneLink, options: Options, pin?: Pin, sig
   };
 
   function pump() {
-    if (running || !session || session.closeCode !== undefined) return;
+    if (running || held || !session || session.closeCode !== undefined) return;
     running = true;
     let frames = 0;
     let bytes = 0;
@@ -188,11 +209,16 @@ export async function bindLanes(link: LaneLink, options: Options, pin?: Pin, sig
           unsettled ||= frame.lane === 3 || frame.lane === 4;
           progress = true;
           bytes += data.length;
-          // The caller installs its handlers after SESSION_ROLE.
-          if (++frames >= turnFrames || bytes >= turnBytes
-            || (frame.lane === 1 && frame.frameType === Pwf3FrameType.Control.SESSION_ROLE)) {
-            return schedule();
+          if (frame.lane === 1 && frame.frameType === Pwf3FrameType.Control.SESSION_ROLE) {
+            // The caller installs its handlers now.
+            held = !!hold;
+            const release = () => {
+              held = false;
+              schedule();
+            };
+            return hold ? void hold.then(release, release) : schedule();
           }
+          if (++frames >= turnFrames || bytes >= turnBytes) return schedule();
         }
       }
     } catch {

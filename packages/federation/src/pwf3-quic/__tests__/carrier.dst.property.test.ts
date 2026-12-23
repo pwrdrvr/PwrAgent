@@ -42,7 +42,7 @@ async function connect({ pick = bound => bound - 1, exporters = [exporter, expor
   const network = new LaneNetwork(exporters, pick);
   const client = bindLanes(network.ends[0], {
     ...base(), identity: dialer, pins: () => [pinned], ...options.viewer,
-  }, pinned);
+  }, { pin: pinned });
   const server = bindLanes(network.ends[1], { ...base(), identity: host, pins, ...options.host });
   const results = Promise.allSettled([client, server]);
   await network.drain();

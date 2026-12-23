@@ -58,7 +58,7 @@ async function sessions(executable = command, loopback = false) {
     command: executable(), role, channel: ends[side]!, loopback,
   }, owner.signal)));
   const [client, server] = await Promise.all([
-    bindLanes(dial!, { ...base, identity: viewer, pins: () => [host], handle: async frame => { seen.push(frame); } }, host),
+    bindLanes(dial!, { ...base, identity: viewer, pins: () => [host], handle: async frame => { seen.push(frame); } }, { pin: host }),
     bindLanes(listen!, { ...base, identity: host, pins: () => [viewer], handle: async (frame, _signal, session: Session) => {
       if (frame.lane === 2) session.send({ lane: 2, frameType: 2, streamId: frame.streamId, flags: 0, payload: fields(1) });
     } }),

@@ -1,5 +1,5 @@
 import {
-  PWF3_HEADER_BYTES, PWF3_REKEY_RECORDS, Pwf3CollectionId as Id, Pwf3CoreFeature, Pwf3Flag, Pwf3FrameType,
+  PWF3_CORE_FEATURE_MASK, PWF3_HEADER_BYTES, PWF3_REKEY_RECORDS, Pwf3CollectionId as Id, Pwf3CoreFeature, Pwf3Flag, Pwf3FrameType,
   Pwf3ProfileId as Profile, WireErrorCode as E, wireRetryable, type DetCbor,
 } from "@pwragent/shared/contracts/pwf3";
 import { PeerRole, route as routeSchema, sessionRole, wireError } from "@pwragent/shared/contracts/pwf3-registry";
@@ -206,6 +206,25 @@ export class Session {
         try { observer.received(lane, type, size, error, meta); } catch { this.observer = undefined; }
       },
     };
+  }
+
+  private carrierSignal?: (attempt: number, payload: Uint8Array) => void;
+
+  /** Setup messages for a second carrier to the same peer. An empty payload ends an attempt. */
+  onCarrierSignal(receive: (attempt: number, payload: Uint8Array) => void) {
+    this.carrierSignal = receive;
+  }
+
+  sendCarrierSignal(attempt: number, payload: Uint8Array) {
+    if (this.selected & Pwf3CoreFeature.CORE_CARRIER_UPGRADE) {
+      this.send(control(Pwf3FrameType.Control.CARRIER_SIGNAL, attempt, payload));
+    }
+  }
+
+  /** No call, transfer or relayed stream would notice this session ending. */
+  get idle() {
+    return !this.pendingRpc.size && !this.running.size && !this.bulk.size && !this.relayLifetimes.size
+      && !this.pending && !this.writing && this.mux.idle;
   }
 
   allocateRpcId() {
@@ -515,7 +534,7 @@ export class Session {
         const local = profiles.get(id);
         if (local && id <= Profile.CONNECT) common.set(id, Math.min(local, version));
       }
-      this.selected = features & init.features & 511n;
+      this.selected = features & init.features & PWF3_CORE_FEATURE_MASK;
       this.server = crypto.respond(identity, init, {
         profiles: common, features: this.selected, scopes: scopes & init.scopes & 8191n,
       });
@@ -1020,6 +1039,13 @@ export class Session {
       case 9:
         this.close();
         break;
+      case 12: {
+        const payload = map.get(2);
+        if (!(this.selected & Pwf3CoreFeature.CORE_CARRIER_UPGRADE) || map.size !== 2
+          || !(payload instanceof Uint8Array)) throw protocol;
+        this.carrierSignal?.(uint(first), payload);
+        break;
+      }
       default:
         throw protocol;
     }

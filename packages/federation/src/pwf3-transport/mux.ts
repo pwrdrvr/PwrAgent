@@ -269,6 +269,10 @@ export class Mux {
   private reserve = 0;
   readonly credit = new Credit((lane, id) => this.refresh(lane, id));
 
+  get idle() {
+    return this.lanes.every(lane => !lane.count);
+  }
+
   enableRelays() {
     this.reserve = interruptReserve;
   }

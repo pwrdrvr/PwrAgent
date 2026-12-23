@@ -1,3 +1,4 @@
+import { PWF3_CORE_FEATURE_MASK } from "@pwragent/shared/contracts/pwf3";
 import { checkNegotiation, ProfileId } from "@pwragent/shared/contracts/pwf3-registry";
 import { CborReader, cborBytes, cborProfileMap, cborText, cborUint, cborUintMap } from "./cbor-mini";
 import { type Bytes, check, fixed, hash, join, lp, u64 } from "./errors";
@@ -106,7 +107,7 @@ export function respondExporter(identity: Identity, local: Negotiation, pins: re
     if (own && id <= ProfileId.CONNECT) profiles.set(id, Math.min(own, version));
   }
   const selection = {
-    features: local.features & offer.features & 511n, profiles,
+    features: local.features & offer.features & PWF3_CORE_FEATURE_MASK, profiles,
     scopes: local.scopes & offer.scopes & granted & knownScopes,
   };
   const error = checkNegotiation(
