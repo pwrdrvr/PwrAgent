@@ -560,7 +560,17 @@ export class IntegratedTerminalService {
 
   write(request: IntegratedTerminalWriteRequest): void {
     if (updateBlockingWorkIsHeld()) throw new Error("PwrAgent is restarting. Retry after it relaunches.");
-    this.sessionsById.get(request.sessionId)?.pty.write(request.data);
+    const session = this.sessionsById.get(request.sessionId);
+    if (!session) return;
+    // Set a recent resize again in case the shell wrote an older size back.
+    // ConPTY keeps the console size itself. A paced resize is left to its
+    // timer, at most one interval away: xterm's automatic replies arrive here
+    // too, so flushing would let a repaint that queries the terminal defeat
+    // the pacing during a window drag.
+    if (this.platform !== "win32") {
+      session.resizes.reassert((cols, rows) => session.pty.resize(cols, rows));
+    }
+    session.pty.write(request.data);
   }
 
   resize(request: IntegratedTerminalResizeRequest): void {

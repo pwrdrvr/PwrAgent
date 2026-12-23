@@ -3,6 +3,7 @@ import {
   clampTerminalColumns,
   clampTerminalRows,
   PTY_RESIZE_INTERVAL_MS,
+  PTY_RESIZE_SETTLE_MS,
   PtyResizeCoalescer,
 } from "../terminal/pty-resize";
 
@@ -299,5 +300,29 @@ describe("PtyResizeCoalescer", () => {
     vi.advanceTimersByTime(PTY_RESIZE_INTERVAL_MS * 4);
     coalescer.request(120, 40);
     expect(applied).toEqual([[100, 30], [120, 40]]);
+  });
+
+  it("stops setting a size again after a backwards clock step", () => {
+    const { coalescer, stepClock } = createCoalescer();
+    const set = vi.fn();
+    coalescer.request(100, 30);
+    coalescer.reassert(set);
+    expect(set).toHaveBeenCalledTimes(1);
+    // An unbounded wait would override the shell's own size for the hour.
+    stepClock(-3_600_000);
+    coalescer.reassert(set);
+    coalescer.reassert(set);
+    expect(set).toHaveBeenCalledTimes(2);
+  });
+
+  it("sets nothing again before the first resize or after dispose", () => {
+    const { coalescer } = createCoalescer();
+    const set = vi.fn();
+    coalescer.reassert(set);
+    coalescer.request(100, 30);
+    coalescer.dispose();
+    vi.advanceTimersByTime(PTY_RESIZE_SETTLE_MS);
+    coalescer.reassert(set);
+    expect(set).not.toHaveBeenCalled();
   });
 });
