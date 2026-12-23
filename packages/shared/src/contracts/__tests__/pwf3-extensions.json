@@ -245,5 +245,8 @@
   "domain.read/admin.capture": "/ONufp2Pe0aNapxtJYZV9AOpmc/0F6/TVZhg0gHsHa0=",
   "domain.read/admin.load": "FMhJiRN0dZJnMQSA6vwRLLuFb0qvmmXnwW5QpiR8ETc=",
   "domain.read/messaging.platforms": "qO8b/RvNo++zuiocV/g/EPvOAcWqMy5xZ21ondR8mUU=",
-  "domain.read/thread.admission": "WO+UGIR0tiFeE6USJymlI6bOOAxLGyPHLr1t+l599pI="
+  "domain.read/thread.admission": "WO+UGIR0tiFeE6USJymlI6bOOAxLGyPHLr1t+l599pI=",
+  "domain.read/factory.items": "aatXrW4j6HlR2a3uhmwKUt/0jEOR9NAjHPCnE49dYwA=",
+  "domain.read/factory.prStates": "DfF/4tRmzh4JHLZnjAqwKr4yGQw5Hgv+lex+CV3IgLo=",
+  "domain.read/thread.backends": "mFTdew/S8k0cyGCIVBPV5MBnRWIGNb6AITwHHri1ekU="
 }

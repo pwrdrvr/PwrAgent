@@ -77,3 +77,50 @@ it.each([false, true])("keeps v2 policy, step, PR, continuation and refinery out
   expect(control.mock.calls[0]?.at(0)).toEqual(pause);
   expect(legacy).not.toHaveBeenCalled();
 });
+
+it.each([false, true])("retains owner repository, ownership and PR keys (routed %s)", async routed => {
+  const { backend, owner, legacy } = await network(routed, false, true);
+  const request = { repositoryKeys: ["github.com/a/b", "github.com/x/y"], deliveryOwnership: true as const };
+  const response = { items: [], truncated: false, deliveryOwnership: { "github.com/x/y": [
+    { threadRef: "codex:t", title: "Builder", hostLabel: "M5", status: "active", branches: ["main"],
+      issueReferences: [], pullRequests: [] },
+  ] } };
+  const pullRequest = { repository: { host: "github.com" as const, owner: "a", name: "b" },
+    pullRequests: [{ number: 17, headOid: "a".repeat(40), baseOid: "b".repeat(40) }, { number: 18 }] };
+  const result = { states: { "17": { threads: [], agentRunning: true, settled: false, snoozed: false,
+    labels: ["ready"], checksStillRunning: true } } };
+  const items = vi.fn(async (_request: unknown) => response);
+  const pulls = vi.fn(async (_request: unknown) => result);
+  Object.assign(owner.desktop.backend, { readFactoryPeerLocalItems: items, readFactoryPeerPrStates: pulls });
+  expect(await backend.readFactoryPeerLocalItems(request)).toEqual(response);
+  expect(items.mock.calls[0]?.[0]).toEqual(request);
+  expect(await backend.readFactoryPeerPrStates(pullRequest)).toEqual(result);
+  expect(pulls.mock.calls[0]?.[0]).toEqual(pullRequest);
+  await expect(backend.readFactoryPeerPrStates({ ...pullRequest, pullRequests: [{ number: 17, headOid: "bad" }] })).rejects.toThrow();
+  expect(pulls).toHaveBeenCalledTimes(1);
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("reads typed provider capabilities and observed limits without ACP raw data (routed %s)", async routed => {
+  const { backend, owner, legacy } = await network(routed);
+  const request = { includeUnavailable: true, refreshModels: "codex" as const, discoveryIntent: "settings-user-action" as const };
+  const capabilities = { listThreads: true, createThread: true, resumeThread: true, renameThread: true, readThread: true,
+    startTurn: true, interruptTurn: true, steerTurn: true, transcriptPagination: true, toolUse: true,
+    approvalRequests: true, multiDirectoryThreads: false };
+  const response = { fetchedAt: 74, providerRefresh: { state: "degraded", failedProviders: 1 },
+    backends: [{ kind: "codex", label: "Codex", available: true, capabilities, methods: ["turn/start"],
+      executionModes: [{ mode: "auto", label: "Auto", available: true }], rateLimits: [{ name: "Primary", usedPercent: 42.7 }],
+      launchpadOptions: { models: [{ id: "example" }] } }] };
+  const acp = { registryId: "tools", distributionKinds: ["local"], installStatus: "installed",
+    authStatus: "authenticated", verificationStatus: "verified", runtime: { schemaVersion: 1, status: "discovered",
+      agentCapabilities: { loadSession: true } } };
+  const provider = { ...response.backends[0], kind: "acp:tools", acp };
+  const list = vi.fn(async (_request: unknown) => ({ ...response, backends: [...response.backends,
+    { ...provider, acp: { ...acp, runtime: { ...acp.runtime,
+      agentCapabilities: { loadSession: true, raw: { ownerOnly: true } } } } },
+  ] }));
+  Object.assign(owner.desktop.backend, { listBackends: list });
+  expect(await backend.listBackends(request)).toEqual({ ...response, backends: [...response.backends, provider] });
+  expect(list.mock.calls[0]?.[0]).toEqual(request);
+  expect(legacy).not.toHaveBeenCalled();
+});

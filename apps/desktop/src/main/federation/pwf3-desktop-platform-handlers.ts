@@ -272,6 +272,8 @@ export interface DesktopPlatformServices extends DesktopServices {
     items(projectKey: string, caller: Read): List<Extract<Input<"factory.step">, { runId: string }>>;
     pulls(projectKey: string, caller: Read): List<Pr>;
     policies(projectKey: string, caller: Read): List<Policy>;
+    peerItems?: BackendOperation<"readFactoryPeerLocalItems">;
+    peerPulls?: BackendOperation<"readFactoryPeerPrStates">;
     peerPolicies: BackendOperation<"readFactoryPeerPolicies">;
     advance: BackendOperation<"advanceFactoryLocalStep">;
     open: BackendOperation<"openFactoryLocalPullRequest">;
@@ -756,8 +758,26 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
     },
     adminPeers: async (s, c) => page([...await host.peers(c)], s),
     adminProbe: (_, c) => host.probe(c),
-    factoryItems: async (s, c) => page((await factory.items(s.projectKey, c)).filter(i => i.projectKey === s.projectKey), s),
-    factoryPrStates: async (s, c) => page([...await factory.pulls(s.projectKey, c)], s),
+    async factoryItems(s, c) {
+      if (!s.peerQuery) return page((await factory.items(s.projectKey, c)).filter(i => i.projectKey === s.projectKey), s);
+      if (s.projectKey !== "fleet" || s.cursor || s.limit) reject(E.ERR_INVALID_REQUEST);
+      const result = await factory.peerItems?.(s.peerQuery, { signal: c.signal, deadlineAt: c.deadlineAt })
+        ?? reject(E.ERR_PROFILE_UNSUPPORTED);
+      const requested = new Set(s.peerQuery.repositoryKeys);
+      if (result.items.some(item => item.peer || !item.repositoryKey || !requested.has(item.repositoryKey))
+        || (result.deliveryOwnership && (!s.peerQuery.deliveryOwnership
+          || Object.keys(result.deliveryOwnership).some(key => !requested.has(key))))) reject();
+      return { items: [], peerResult: omitUndefinedFields(result) };
+    },
+    async factoryPrStates(s, c) {
+      if (!s.peerQuery) return page([...await factory.pulls(s.projectKey, c)], s);
+      if (s.projectKey !== "fleet" || s.cursor || s.limit) reject(E.ERR_INVALID_REQUEST);
+      const result = await factory.peerPulls?.(s.peerQuery, { signal: c.signal, deadlineAt: c.deadlineAt })
+        ?? reject(E.ERR_PROFILE_UNSUPPORTED);
+      const requested = new Set(s.peerQuery.pullRequests.map(pr => String(pr.number)));
+      if (Object.keys(result.states).some(key => !requested.has(key))) reject();
+      return { items: [], peerResult: omitUndefinedFields(result) };
+    },
     async factoryPolicies(s, c) {
       if (s.repositories) {
         if (s.fleet || s.cursor || s.limit || s.projectKey !== "fleet") reject(E.ERR_INVALID_REQUEST);

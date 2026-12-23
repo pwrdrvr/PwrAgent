@@ -451,6 +451,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       turnService: ownerCapabilities(desktop.registry).turns,
       accepted: (...args) => desktop.turnViewers.accepted(...args),
       origin: ({ backend, threadId }) => app.origins.get(backend, threadId),
+      listProviders: request => desktop.backend.listBackends?.(request) ?? unsupported(),
       async admissionState(selector) {
         const target = local(selector);
         const state = await desktop.backend.resolveThreadAdmissionState?.(target) ?? unsupported();
@@ -2826,8 +2827,9 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async listBackends(request?: Input<"listBackends">) {
     const client = this.native();
     if (!client) return super.listBackends(request);
-    const res = await client.read({ tag: "thread.backends", selector: {} });
-    return { backends: res.items.map(i => ({ kind: i.id, label: i.name })) } as unknown as Awaited<ReturnType<Backend["listBackends"]>>;
+    const { federationTarget: _, ...query } = request ?? {};
+    const res = await client.read({ tag: "thread.backends", selector: { providerQuery: omitUndefinedFields(query) } });
+    return res.providers ?? unsupported();
   }
 
   override async readUsageActivity(request: Input<"readUsageActivity">) {
@@ -4188,20 +4190,22 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     return receipt.result.configured;
   }
 
-  override async readFactoryPeerLocalItems(request: Input<"readFactoryPeerLocalItems">) {
+  override async readFactoryPeerLocalItems(...args: Parameters<Backend["readFactoryPeerLocalItems"]>) {
     const client = this.native();
-    if (!client) return super.readFactoryPeerLocalItems(request);
-    const projectKey = request.repositoryKeys?.[0] ?? "default";
-    const res = await client.read({ tag: "factory.items", selector: { projectKey } });
-    return { items: res.items, truncated: Boolean(res.nextCursor) } as unknown as Awaited<ReturnType<Backend["readFactoryPeerLocalItems"]>>;
+    if (!client) return super.readFactoryPeerLocalItems(...args);
+    const res = await client.read({ tag: "factory.items", selector: {
+      projectKey: "fleet", peerQuery: omitUndefinedFields(args[0]),
+    } }, fleetSignal(args[1], 15000));
+    return res.peerResult ?? unsupported();
   }
 
-  override async readFactoryPeerPrStates(request: Input<"readFactoryPeerPrStates">) {
+  override async readFactoryPeerPrStates(...args: Parameters<Backend["readFactoryPeerPrStates"]>) {
     const client = this.native();
-    if (!client) return super.readFactoryPeerPrStates(request);
-    const projectKey = (request as unknown as { repositoryKeys?: string[] }).repositoryKeys?.[0] ?? "default";
-    const res = await client.read({ tag: "factory.prStates", selector: { projectKey } });
-    return { prs: res.items } as unknown as Awaited<ReturnType<Backend["readFactoryPeerPrStates"]>>;
+    if (!client) return super.readFactoryPeerPrStates(...args);
+    const res = await client.read({ tag: "factory.prStates", selector: {
+      projectKey: "fleet", peerQuery: omitUndefinedFields(args[0]),
+    } }, fleetSignal(args[1], 15000));
+    return res.peerResult ?? unsupported();
   }
 
   override async listFactoryPeerProjects(request?: Input<"listFactoryPeerProjects">) {

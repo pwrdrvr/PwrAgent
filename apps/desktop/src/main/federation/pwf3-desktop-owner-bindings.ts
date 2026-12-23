@@ -2,7 +2,7 @@ import { parsePullRequestReferenceUrl } from "../pr-status/forge-reference";
 import { isCelestialIconId } from "@pwragent/shared/contracts/celestial";
 import { authenticateMessageOrigin } from "@pwragent/federation/federation-message-origin";
 import { authenticateClaudeReviewSource } from "./review-source";
-import { validateFactoryPeerStatusRequest, validateFactoryPeerDispatchRequest,
+import { validateFactoryPeerLocalItemsRequest, validateFactoryPeerPrStatesRequest, validateFactoryPeerStatusRequest, validateFactoryPeerDispatchRequest,
   validateFactoryRemoteAdvanceStepRequest, validateFactoryRemoteOpenPrRequest, validateFactorySetPeerAutopilotModeRequest,
   validateFactorySyncRefineryAssignmentRequest, validateFactoryRemoteControlContinuationRequest, validateFactoryPeerPoliciesRequest,
   validateFactoryPeerConfigureRequest } from "../factory/factory-federation-peer";
@@ -833,6 +833,10 @@ function bindFactoryPorts(
       return result.policies.filter(p => p.ownerProjectKey === key)
         .map(p => ({ enabled: p.effectiveMode !== "off", version: JSON.stringify(p) }));
     },
+    peerItems: (request, options) => requireFn(desktop.backend.readFactoryPeerLocalItems)(
+      validateFactoryPeerLocalItemsRequest(request), options),
+    peerPulls: (request, options) => requireFn(desktop.backend.readFactoryPeerPrStates)(
+      validateFactoryPeerPrStatesRequest(request), options),
     peerPolicies: (request, options) => requireFn(desktop.backend.readFactoryPeerPolicies)(
       validateFactoryPeerPoliciesRequest(request), options),
     advance: (request, options) => requireFn(desktop.backend.advanceFactoryLocalStep)(

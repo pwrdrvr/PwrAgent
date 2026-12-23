@@ -305,7 +305,8 @@ export type DesktopDomainOptions = Policy & {
   // Supply SqliteCommandReceiptStore from the profile's storage adapter.
   store: CommandReceiptStore;
   registry?: Registry;
-  admissionState?: NonNullable<OwnerQueries["threadAdmission"]>;
+  admissionState?: OwnerQueries["threadAdmission"];
+  listProviders?: import("./federation-backend-bridge").FederationBackendOperations["listBackends"];
   admitSteer?: import("./federation-backend-bridge").FederationBackendOperations["steerTurn"];
   navigation?: {
     markLocalThreadSeen: typeof import("../app-server/mark-local-thread-seen").markLocalThreadSeen;
@@ -378,9 +379,20 @@ export function page<T>(items: T[], { cursor, limit = 200 }: { cursor?: Uint8Arr
 const completed = { state: "completed", outcome: "completed" } as const;
 const failed = { state: "completed", outcome: "failed" } as const;
 
-function registryReads(registry: Registry, admission: DesktopDomainOptions["admissionState"]): Partial<OwnerQueries> {
+function registryReads(registry: Registry, { admissionState: admission, listProviders }: DesktopDomainOptions): Partial<OwnerQueries> {
   return {
     async threadBackends(selector) {
+      if (selector.providerQuery) {
+        if (selector.cursor || selector.limit) deny(E.ERR_INVALID_REQUEST);
+        const result = await listProviders?.(selector.providerQuery) ?? unsupported();
+        const backends = result.backends.map(provider => {
+          const runtime = provider.acp?.runtime;
+          if (!runtime?.agentCapabilities || !provider.acp) return provider;
+          const { raw: _, ...agentCapabilities } = runtime.agentCapabilities;
+          return { ...provider, acp: { ...provider.acp, runtime: { ...runtime, agentCapabilities } } };
+        });
+        return { items: [], providers: omitUndefinedFields({ ...result, backends }) };
+      }
       const { backends } = await registry.listBackends();
       return page(backends.map(({ kind, label }) => ({ id: kind, name: label })), selector);
     },
@@ -972,6 +984,10 @@ function check(options: DesktopDomainOptions, context: OwnerContext, request: Re
     || ("owner" in target && target.owner !== options.owner)
     || !caps.includes(capability) || !options.authorize(context, request, caps)) deny();
   if (request.tag === "thread.admission" && request.selector.ownerAdmission && !(context.grants & 2048n)) deny();
+  if (request.tag === "thread.backends" && request.selector.providerQuery
+    && (context.callerNamespace || !caps.includes("thread_detail") || !(context.grants & 2n))) deny();
+  if ((request.tag === "factory.items" || request.tag === "factory.prStates") && request.selector.peerQuery
+    && (context.callerNamespace || !caps.includes("thread_navigation") || !(context.grants & 1n))) deny();
   if (request.tag === "dependency.write") {
     if (!caps.includes("turn_control")) deny();
     if ("typedInput" in request && "dependencyMutation" in request.typedInput) {
@@ -1105,7 +1121,7 @@ export function createDesktopDomainDispatcher(options: DesktopDomainOptions & De
 }
 
 export function createDesktopDomainAdapter(options: DesktopDomainOptions): DomainDispatcher {
-  const reads: Partial<OwnerQueries> = options.registry ? registryReads(options.registry, options.admissionState) : {};
+  const reads: Partial<OwnerQueries> = options.registry ? registryReads(options.registry, options) : {};
   const writes: Partial<OwnerCommands> = options.registry ? registryWrites(options.registry, options,
     (work, progress) => dispatcher.receipts.update(work, progress)) : {};
   const { admin, recents, threadService } = options;

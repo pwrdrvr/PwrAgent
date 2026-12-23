@@ -1,6 +1,8 @@
 import * as observations from "./pwf3-host-observations";
 import * as mcp from "./pwf3-mcp";
 import { dependency, dependencyMetadata, dependencyMutation, dependencyReply, dependencySelection } from "./pwf3-dependencies";
+import * as catalog from "./pwf3-backend-catalog";
+import * as factoryReads from "./pwf3-factory-reads";
 import * as factoryV2 from "./pwf3-factory-v2";
 import * as launchpadFields from "./pwf3-launchpad";
 import {
@@ -903,7 +905,8 @@ function buildQueries() {
       cwd: opt(text(4096)), cwds: opt(array(text(4096), 256)), threadId: opt(id),
       refresh: opt(bool), catalog: opt(one("skills", "commands")),
     })) }), row({ items: array(named, 200), nextCursor: opt(cursor), skillListing: opt(skillListing) })),
-    "thread.backends": metadata(listing, list(named)),
+    "thread.backends": metadata(row({ ...page, providerQuery: opt(catalog.listBackendsRequest) }),
+      row({ items: array(named, 200), nextCursor: opt(cursor), providers: opt(catalog.listBackendsResponse) })),
     "model.recents": metadata(row({ ...page, recentScope: opt(recentScope) }),
       row({ items: array(model, 200), nextCursor: opt(cursor), settings: opt(array(recentSetting, 200)) })),
     "usage.activity": sensitive(row({ thread: threadKey, ...page, window: opt(activityWindow) }),
@@ -1003,8 +1006,10 @@ function buildQueries() {
     })),
     "admin.peers": admin(listing, list(access)),
     "admin.probe": admin(ownerTarget, row({ reachable: bool, latencyMs: u32 })),
-    "factory.items": production(projectPage, list(factory)),
-    "factory.prStates": production(projectPage, list(pr)),
+    "factory.items": production(row({ projectKey: id, ...page, peerQuery: opt(factoryReads.factoryPeerLocalItemsRequest) }),
+      row({ items: array(factory, 200), nextCursor: opt(cursor), peerResult: opt(factoryReads.factoryPeerLocalItemsResponse) })),
+    "factory.prStates": production(row({ projectKey: id, ...page, peerQuery: opt(factoryReads.factoryPeerPrStatesRequest) }),
+      row({ items: array(pr, 200), nextCursor: opt(cursor), peerResult: opt(factoryReads.factoryPeerPrStatesResponse) })),
     "factory.projects": production(row({ ...page, projectSelection: opt(row({ includeUntracked: opt(bool) })) }),
       row({ items: array(named, 200), nextCursor: opt(cursor), catalog: opt(factoryV2.projects) })),
     "factory.policies": production(row({ projectKey: id, ...page, fleet: opt(fleetRequest), repositories: opt(array(id, 1024)) }),
@@ -1904,6 +1909,16 @@ function buildRegistry() {
     if (tag === "factory.projects") {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
         selector.projectSelection ? { additionalProfiles: [[2, 5]] } : {});
+      continue;
+    }
+    if (tag === "factory.items" || tag === "factory.prStates") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        selector.peerQuery ? { additionalProfiles: [[2, 5]], requiredGrantScopes: q.mask | 1n } : {});
+      continue;
+    }
+    if (tag === "thread.backends") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        selector.providerQuery ? { profileVersion: 5, requiredGrantScopes: q.mask | 2n } : {});
       continue;
     }
     if (tag === "factory.policies") {
