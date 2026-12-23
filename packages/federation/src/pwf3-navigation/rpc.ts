@@ -111,6 +111,7 @@ export function registeredProjection(request: CollectionRead) {
   const { collection_id: id, scope_params: scope } = request;
   if (!(scope instanceof Map)) return false;
   return (id === Id.PEER_DIRECTORY && scope.get(1) === "visible")
+    || (id === Id.THREAD_LIST && scope.has(4) && (scope.get(1) === "project" || scope.get(1) === "archive"))
     || (id === Id.THREAD_LIST && (scope.get(1) === "lens" || scope.get(1) === "exact" || scope.get(1) === "gateway" || connectOwnerRead(request)))
     || (id === Id.PROJECT_DIRS && scope.get(1) === "roots")
     || (id === Id.THREAD_QUEUE && scope.get(1) instanceof Map)

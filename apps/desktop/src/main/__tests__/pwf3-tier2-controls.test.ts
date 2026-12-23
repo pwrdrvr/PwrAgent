@@ -513,3 +513,30 @@ it.each([false, true])("keeps owner MCP state, redaction and invocation data (ro
   expect(callMcpAppTool).toHaveBeenCalledExactlyOnceWith({ ...invocation, ...tool });
   expect(legacy).not.toHaveBeenCalled();
 });
+
+it.each([false, true])("keeps project cursors and exact archived parent links (routed %s)", async routed => {
+  const { owner, backend, legacy } = await network(routed);
+  const lookup = { backend: "codex" as const, threadIds: ["old", "root"], includeParent: true as const };
+  const archived = {
+    threads: lookup.threadIds.map(id => ({ id, source: "codex", title: id, titleSource: "explicit", linkedDirectories: [], archivedAt: 2 })),
+    parentLinks: [{ backend: "codex", threadId: "old", parentThreadId: "other", parentThreadInstanceId: "third" },
+      { backend: "codex", threadId: "root" }],
+  };
+  const project = {
+    backend: "all", fetchedAt: 123, nextAfterKey: "project-b",
+    directories: [{ key: "project-b", kind: "directory", label: "B", path: "/b", threadKeys: [], needsAttentionCount: 2 }],
+    launchpadDefaults: { backend: "codex", executionMode: "default" },
+  };
+  const getProjectPage = vi.fn(async () => project);
+  const lookupArchivedThreads = vi.fn(async () => archived);
+  Object.assign(owner.desktop.backend, { getProjectPage, lookupArchivedThreads });
+  const request = { projectKey: "project-b", afterKey: "project-a" };
+  expect(await backend.getProjectPage(request)).toEqual(project);
+  expect(getProjectPage).toHaveBeenCalledWith(request, expect.objectContaining({ signal: expect.any(AbortSignal) }));
+  expect(await backend.lookupArchivedThreads(lookup)).toEqual(archived);
+  expect(lookupArchivedThreads).toHaveBeenCalledWith(lookup, expect.objectContaining({ signal: expect.any(AbortSignal) }));
+  await expect(backend.lookupArchivedThreads({ ...lookup, threadIds: ["missing"] })).rejects.toThrow();
+  await expect(backend.getProjectPage(request, { signal: AbortSignal.abort() })).rejects.toThrow();
+  expect(getProjectPage).toHaveBeenCalledTimes(1);
+  expect(legacy).not.toHaveBeenCalled();
+});

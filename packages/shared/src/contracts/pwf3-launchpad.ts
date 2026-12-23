@@ -48,7 +48,7 @@ const launchpad = row({
     actions: array(row({ id, name: path, icon: opt(path), command: body, shell: opt(lit("powershell")) }), 256),
   }), 128)),
 });
-const settings = row({ ...defaults, workMode: opt(workMode) });
+export const settings = row({ ...defaults, workMode: opt(workMode) });
 export const ensured = row({ launchpad, defaults: settings, gitStatus: opt(nullable(gitStatus)), preferredBackendFallback: opt(backend) });
 export const config = row({ defaults: opt(settings), launchpad: opt(launchpad), directoryGitStatus: opt(gitStatus) });
 const thread = { backend, threadId: id };

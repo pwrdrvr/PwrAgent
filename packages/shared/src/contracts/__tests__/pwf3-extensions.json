@@ -92,7 +92,7 @@
   "command.receipt/queue.release": "t5P9k9QvSQStd8mT99f+izCugnK0BHb0CSWgqoDWQO8=",
   "command.receipt/queue.reorder": "hclrq/SlF9huTRF5gLzwsJ0Fy4hUSmJxjoeilETUP/Y=",
   "collection.read/6": "KSOS9lo0PZI1Kcy/1ucTN1ysd1rAFMq1oK+22c5JFO4=",
-  "events.subscribe/collection": "7//YEVzRvAijpQhFmo/wHHpDNc7TYsw/v5w5nUExg08=",
+  "events.subscribe/collection": "C29hh1yNyMArTZZ9631EB4YIRdIH0QL7QHcvejZWkwg=",
   "command.dispatch/factory.autopilot": "xK7YGdcsMzglHzC9H7VrluESwFB/Rayo8Ohzw9cNJHA=",
   "command.dispatch/factory.step": "Mm7KSwVvPv1EwcMsgtfujvwHwAHKMGIZGia50hi6PXQ=",
   "command.receipt/factory.autopilot": "rDzyxwOA3pwl1cFKd8I0zFySHLna9D4UDojNDmJf1zk=",
@@ -230,5 +230,6 @@
   "domain.read/mcp.connections": "8PTCvtd6p9W+PTCQW3atyHTX73/lr2+dv3PmByHt2Mo=",
   "domain.read/mcp.describe": "wYWhl5MAK/LVWZAjvMZP51oUII+VYcddMcSgTyW/Id0=",
   "domain.read/mcp.servers": "sLZTD5fONAb+G3w/q+5Jaiv3kVt1PiNPxaPDVPDEp3Q=",
-  "domain.read/mcp.threadConnections": "nfPw5a0HNWC2oaxCUXG2xU+6ph2wadT1/14Xc5Bu6zY="
+  "domain.read/mcp.threadConnections": "nfPw5a0HNWC2oaxCUXG2xU+6ph2wadT1/14Xc5Bu6zY=",
+  "collection.read/1": "6iA4W9XXPErXh5FxgDfPdXgoElGFQ88b65Ji/7pWduM="
 }

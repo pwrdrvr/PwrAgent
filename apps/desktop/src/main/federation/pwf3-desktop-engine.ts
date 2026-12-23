@@ -707,6 +707,14 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   const app: Application = bindApplication(policy, carrier, {
     ...host,
     navigationService: ownerCapabilities(desktop.registry).navigation,
+    async picker(request, signal) {
+      if (!desktop.backend.getProjectPage) unsupported();
+      return desktop.backend.getProjectPage(request, { signal });
+    },
+    async archived(request, signal) {
+      if (!desktop.backend.lookupArchivedThreads) unsupported();
+      return desktop.backend.lookupArchivedThreads(request, { signal });
+    },
     async waitRegistrations(peer, request, signal) {
       signal.throwIfAborted();
       if (!desktop.backend.manageThreadDependencies) unsupported();
@@ -2608,42 +2616,13 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async getProjectPage(...args: Parameters<Backend["getProjectPage"]>) {
     const client = this.native();
     if (!client) return super.getProjectPage(...args);
-    const [, options] = args;
-    const deadline = options?.deadlineAt ?? Date.now() + 10000;
-    const signal = options?.signal ?? AbortSignal.timeout(Math.max(1, deadline - Date.now()));
-    const schema = collections[Id.PROJECT_DIRS];
-    const page = unwrap(await client.navigation.read({
-      collection_id: Id.PROJECT_DIRS,
-      scope_params: encodeValue(schema.scope, { kind: "roots" }),
-      page_limit: 200,
-    }, Math.max(1, deadline - Date.now()), signal));
-    const directories = page.kind === "Page"
-      ? page.items.map(raw => {
-        const dir = decodeValue(schema.item, raw);
-        return { key: dir.key, label: dir.label, path: dir.path, kind: "directory" as const };
-      })
-      : [];
-    return { directories, complete: true } as unknown as Awaited<ReturnType<Backend["getProjectPage"]>>;
+    return new Pwf3DesktopNavigation(client.navigation, client.peer, args[1]).projects(args[0]);
   }
 
   override async lookupArchivedThreads(...args: Parameters<Backend["lookupArchivedThreads"]>) {
     const client = this.native();
     if (!client) return super.lookupArchivedThreads(...args);
-    const [request, options] = args;
-    const deadline = options?.deadlineAt ?? Date.now() + 10000;
-    const signal = options?.signal ?? AbortSignal.timeout(Math.max(1, deadline - Date.now()));
-    const refs = (request as { refs?: ThreadKey[] }).refs ?? [];
-    if (!refs.length) return { threads: [] } as unknown as Awaited<ReturnType<Backend["lookupArchivedThreads"]>>;
-    const schema = collections[Id.THREAD_LIST];
-    const page = unwrap(await client.navigation.read({
-      collection_id: Id.THREAD_LIST,
-      scope_params: encodeValue(schema.scope, { kind: "archive", projection: "full", selector: refs }),
-      page_limit: Math.min(200, refs.length),
-    }, Math.max(1, deadline - Date.now()), signal));
-    const threads = page.kind === "Page"
-      ? page.items.map(raw => decodeFullRowEntry(decodeValue(fullRow, raw)).row)
-      : [];
-    return { threads } as unknown as Awaited<ReturnType<Backend["lookupArchivedThreads"]>>;
+    return new Pwf3DesktopNavigation(client.navigation, client.peer, args[1]).archived(args[0]);
   }
 
   override async getNavigationLaunchpadConfig(...args: Parameters<Backend["getNavigationLaunchpadConfig"]>) {

@@ -48,6 +48,8 @@ interface Host extends NativeHost {
   resources?: ResourceHost["resources"];
   navigationService?: typeof ownerNavigation;
   schedules?: AuthorizedInventory["schedules"];
+  picker?: AuthorizedInventory["picker"];
+  archived?: AuthorizedInventory["archived"];
   waitRegistrations?(peer: string, ...args: Parameters<NonNullable<AuthorizedInventory["waitRegistrations"]>>):
     ReturnType<NonNullable<AuthorizedInventory["waitRegistrations"]>>;
   originRoot: string;
@@ -484,6 +486,8 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         requireCapability("thread_detail");
         return readPwf3Queue(thread);
       },
+      picker: host.picker,
+      archived: host.archived,
       waitRegistrations: host.waitRegistrations && (async (request, signal) => {
         const authorize = () => {
           requireCapability("thread_dependencies_v1");

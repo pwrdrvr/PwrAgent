@@ -3,7 +3,7 @@ import {
   desktopEntry, entryFields, lensMetadata, queueMetadata, queueOptions, selectedSummary, summaryFields,
 } from "@pwragent/shared/contracts/pwf3-navigation-fields";
 import { configurationFields, selection } from "@pwragent/shared/contracts/pwf3-selected-detail";
-import { collections, detail, scheduleMetadata, type scheduleSelection, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
+import { archivedThread, archiveMetadata, pickerProject, pickerMetadata, collections, detail, scheduleMetadata, type scheduleSelection, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue, SchemaError, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
 import type { DescribeRequest, DescribeResult } from "../../shared/pwf3-navigation";
 import { navigationAttentionIdentity } from "@pwragent/owner-core/navigation-attention-order";
@@ -59,6 +59,11 @@ export interface AuthorizedInventory {
   queueMode?(thread: NavigationThreadSummary): ReturnType<ReturnType<typeof getDesktopBackendRegistry>["getQueuedExecutionModeForThread"]>;
   readQueuedTurn?: ReturnType<typeof getDesktopBackendRegistry>["readQueuedTurn"];
   queue?(thread: NavigationThreadSummary): Iterable<ThreadQueuedTurnSummary>;
+  picker?(request: { projectKey?: string; afterKey?: string }, signal: AbortSignal):
+    Promise<Pick<import("@pwragent/shared/contracts/navigation").NavigationSnapshot,
+      "backend" | "fetchedAt" | "directories" | "launchpadDefaults"> & { nextAfterKey?: string }>;
+  archived?(request: { backend: Infer<typeof archivedThread>["source"]; threadIds: string[]; includeParent?: true }, signal: AbortSignal):
+    Promise<Infer<typeof archiveMetadata> & { threads: Infer<typeof archivedThread>[] }>;
   waitRegistrations?(request: Infer<typeof dependencySelection>, signal: AbortSignal):
     Promise<import("@pwragent/shared/contracts/thread-dependencies").ManageThreadDependenciesResponse>;
   schedules?(request: Infer<typeof scheduleSelection>, signal: AbortSignal):
@@ -644,6 +649,29 @@ async function selectList(owner: AuthorizedInventory, index: NavigationQueryInde
 export async function ownerProjection(owner: AuthorizedInventory, request: CollectionRead, seq: bigint, signal: AbortSignal) {
   const { collection_id: id, scope_params: scope } = request;
   signal.throwIfAborted();
+  if (id === Id.THREAD_LIST && scope instanceof Map && scope.has(4)
+    && (scope.get(1) === "project" || scope.get(1) === "archive")) {
+    const query = decodeValue(collections[Id.THREAD_LIST].scope, scope);
+    owner.authorizeNavigation?.();
+    if (query.kind === "project" && query.projectPicker && owner.picker) {
+      const { directories, ...metadata } = await owner.picker(query.projectPicker, signal);
+      signal.throwIfAborted();
+      owner.authorizeNavigation?.();
+      const rows = directories.map(({ threadKeys: _keys, ...item }) => pickerProject.parse(defined(item), "encode", []).wire);
+      return projectCollection(rows, seq, undefined, { scope, metadata: pickerMetadata.parse(defined(metadata), "encode", []).wire });
+    }
+    if (query.kind === "archive" && query.archiveLookup && owner.archived) {
+      const backend = query.selector[0]?.backend;
+      if (!isAppServerBackendKind(backend) || query.selector.some(key => key.backend !== backend)) return unavailable();
+      const threadIds = query.selector.map(key => key.threadId);
+      const { threads, parentLinks } = await owner.archived({ backend, threadIds, ...query.archiveLookup }, signal);
+      signal.throwIfAborted();
+      owner.authorizeNavigation?.();
+      const rows = threads.map(item => archivedThread.parse(defined(item), "encode", []).wire);
+      return projectCollection(rows, seq, undefined, { scope, metadata: archiveMetadata.parse(defined({ parentLinks }), "encode", []).wire });
+    }
+    return unavailable();
+  }
   const selector = id === Id.THREAD_LIST && scope !== null ? listSelector(scope) : undefined;
   if (!selector && unsupportedInventoryScope(request)) return unavailable();
   if (id === Id.PEER_DIRECTORY) return projectCollection(owner.peers().map(peerRow), seq);

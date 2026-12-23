@@ -367,11 +367,29 @@ const projection = one("compact", "full");
 function listSelector<const K extends string, T>(kind: K, selector: Schema<T>) {
   return [kind, row({ kind: lit(kind), projection, selector })] as const;
 }
+const pickerKey = text(4106, 1);
+export const pickerProject = row({
+  key: pickerKey, kind: one("workspace", "directory"), label: text(4096), path: opt(text(4096)),
+  checkoutPaths: opt(array(text(4096), 512)), localAvailability: opt(lit("unconfigured")), repositoryKey: opt(pickerKey),
+  needsAttentionCount: u32, latestUpdatedAt: opt(u53), pinnedRank: opt(id),
+});
+export const pickerMetadata = row({
+  backend: union(nativeBackend, lit("all")), fetchedAt: u53, launchpadDefaults: launchpadFields.settings, nextAfterKey: opt(pickerKey),
+});
+export const archivedThread = row({
+  id: text(1024, 1), source: nativeBackend, title: body, titleSource: one("explicit", "derived", "fallback"),
+  projectKey: opt(pickerKey), createdAt: opt(u53), updatedAt: opt(u53), archivedAt: opt(u53),
+  linkedDirectories: array(linkedDirectory, 64),
+});
+export const archiveMetadata = row({ parentLinks: opt(array(row({ backend: nativeBackend, threadId: text(1024, 1),
+  parentThreadId: opt(text(1024, 1)), parentThreadBackend: opt(nativeBackend), parentThreadInstanceId: opt(id) }), 100)) });
 const baseListScope = tagged("kind", 1, [
   listSelector("lens", lensSelector),
-  listSelector("project", row({ projectKey: id, group: opt(id) })),
+  ["project", row({ kind: lit("project"), projection, selector: row({ projectKey: id, group: opt(id) }),
+    projectPicker: opt(row({ projectKey: opt(pickerKey), afterKey: opt(pickerKey) })) })],
   listSelector("exact", threadKey),
-  listSelector("archive", array(threadKey, 200, 1)),
+  ["archive", row({ kind: lit("archive"), projection, selector: array(threadKey, 200, 1),
+    archiveLookup: opt(row({ includeParent: opt(lit(true)) })) })],
   listSelector("search", row({ query: id, projectKey: opt(id), lensId: opt(id) })),
 ]);
 const reviewKey = row({ provider: id, org: id, repo: id, number: integer(1, 0xffffffff) });
@@ -1700,6 +1718,17 @@ function buildRegistry() {
       let requiredGrantScopes = mask;
       if (key === Id.THREAD_LIST) {
         const selected = listScope.parse(value.scope, "encode", []).value;
+        if ((selected.kind === "project" && selected.projectPicker) || (selected.kind === "archive" && selected.archiveLookup)) {
+          if (selected.projection !== "full" || value.anchor || value.knownRev || value.knownBaseline || value.resume
+            || (selected.kind === "project" && (selected.selector.projectKey !== "picker" || selected.selector.group))
+            || (selected.kind === "archive" && (selected.selector.length > 100
+              || selected.selector.some(key => key.backend !== selected.selector[0]?.backend)))) {
+            throw new SchemaError("constraint", ["collection.read"], "bounded project or archived lookup");
+          }
+          return { requiredGrantScopes: 1n, additionalProfiles: [[2, 5]] as const,
+            responseSchema: selected.kind === "project" ? collectionResponse(pickerProject, pickerMetadata)
+              : collectionResponse(archivedThread, archiveMetadata) };
+        }
         if (selected.kind === "connect-owner") {
           if ((value.pageLimit ?? 50) > 50 || value.anchor || (value.knownRev && value.cursor) || value.knownBaseline || value.resume) {
             throw new SchemaError("constraint", ["collection.read"], "bounded Connect owner page");
