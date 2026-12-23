@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import test from "node:test";
 import { checkCodexSandbox } from "../src/sandbox-preflight.js";
 
@@ -155,4 +158,120 @@ test("a zombie left in the probe's process group does not change its verdict", {
     else assert.match(result.error, expected);
   }
   assert.deepEqual(outcomes, PROBE_EXITS.map(() => process.platform === "darwin" ? "EPERM" : "signaled"));
+});
+
+// Every order in which the probe, its pipe, the deadline and a cancellation
+// can report. `close` always follows `exit`, and may never come.
+function eventOrders(exit) {
+  const orders = [];
+  const extend = (order, rest) => {
+    orders.push(order);
+    for (const event of rest) {
+      if (event === "close" && !order.includes(exit)) continue;
+      extend([...order, event], rest.filter(other => other !== event));
+    }
+  };
+  extend([], [exit, "close", "deadline", "abort"]);
+  return orders;
+}
+
+// Rule: the first of exit, deadline and cancellation decides the verdict, and
+// the check reports it as soon as it can: at once, except that a failed exit
+// waits for its diagnostics until the pipe closes or the check is stopped. The
+// group is signaled exactly once, because its ID can be reused after the exit.
+test("the first terminal event decides the verdict in every order", async (t) => {
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  for (const [code, exitVerdict] of [[0, "ready"], [86, "readable"], [7, "exit 7"]]) {
+    for (const order of eventOrders(`exit ${code}`)) {
+      const kill = t.mock.method(process, "kill", () => true);
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      const child = Object.assign(new EventEmitter(), { pid: 4242, stderr: new PassThrough() });
+      const controller = new AbortController();
+      let result;
+      void checkCodexSandbox({ command: "codex", home: "/", workspace: "/", profile: "p", protectedFile: "/lock",
+        permissionOverrides: ["a=1"], timeout: 100, signal: controller.signal, spawnProcess: () => child,
+      }).then(value => { result = value; });
+      let decided;
+      let reported = false;
+      for (const event of order) {
+        if (event === "deadline") t.mock.timers.tick(100);
+        else if (event === "abort") controller.abort();
+        else if (event === "close") child.emit("close", code, null);
+        else child.emit("exit", code, null);
+        await flush();
+        await flush();
+        if (!decided) {
+          decided = event === "deadline" ? "timed out after 100 ms" : event === "abort" ? "cancelled" : exitVerdict;
+          reported = decided !== "exit 7";
+        } else reported = true;
+        const label = `${order.join(", ")} at ${event}`;
+        const verdict = result && (result.status === "ready" ? "ready"
+          : /can read/.test(result.error) ? "readable" : /failed \((.*?)\)/.exec(result.error)[1]);
+        assert.equal(verdict, reported ? decided : undefined, label);
+        assert.equal(kill.mock.callCount(), 1, label);
+      }
+      controller.abort();
+      kill.mock.restore();
+      t.mock.timers.reset();
+    }
+  }
+});
+
+// Runs Perl as the probe: `child` runs in a forked descendant that inherits
+// the probe's stderr, `probe` in the probe itself. The descendant exits once
+// the fixture is gone.
+function perlFixture(t, { child, probe }) {
+  const options = fixture(t, "");
+  writeFileSync(options.command, `#!/usr/bin/env perl
+use strict; use POSIX ();
+pipe(my $ready, my $signal);
+if (!fork()) {
+  ${child}
+  syswrite($signal, "x"); close $signal;
+  for (1 .. 400) { last if !-e "${options.command}"; select(undef, undef, undef, 0.025); }
+  exit 0;
+}
+close $signal; sysread($ready, my $byte, 1);
+${probe}
+`, { mode: 0o755 });
+  return options;
+}
+
+test("a descendant holding the probe's stderr does not delay or fail a successful probe", { timeout: 5000 }, async (t) => {
+  for (const child of ["", "POSIX::setsid();"]) {
+    const result = await checkCodexSandbox({ ...perlFixture(t, { child, probe: "exit 0;" }), timeout: 4000 });
+    assert.equal(result.status, "ready", `${child} ${result.error}`);
+  }
+});
+
+test("a descendant outside the group cannot hold the check past its deadline or cancellation", { timeout: 5000 }, async (t) => {
+  const probe = "sleep 1 while 1;";
+  const hung = perlFixture(t, { child: "POSIX::setsid();", probe });
+  assert.match((await checkCodexSandbox({ ...hung, timeout: 100 })).error, /timed out after 100 ms/);
+  assert.match((await checkCodexSandbox({ ...hung, signal: AbortSignal.timeout(100) })).error, /cancelled/);
+});
+
+test("an exit that the event loop was too busy to report beats the deadline", async (t) => {
+  let child;
+  const pending = checkCodexSandbox({ ...fixture(t, ""), command: "/usr/bin/true", timeout: 50,
+    spawnProcess: (...args) => child = spawn(...args) });
+  // After a block in this phase, timers run before the exit is polled. Block
+  // until the probe is a zombie and its deadline has passed.
+  setImmediate(() => {
+    const start = Date.now();
+    while (Date.now() - start < 60 || !/^Z/.test(spawnSync("ps", ["-o", "stat=", "-p", child.pid], { encoding: "utf8" }).stdout.trim()));
+  });
+  assert.equal((await pending).status, "ready");
+});
+
+test("every launch error resolves to a failed check", async (t) => {
+  const options = fixture(t, "");
+  const tooLong = await checkCodexSandbox({ ...options, permissionOverrides: ["x".repeat(4 * 1024 * 1024)] });
+  assert.equal(tooLong.status, "failed");
+  assert.match(tooLong.error, /E2BIG/);
+  // Out of file descriptors, Node emits the error and leaves `stderr` unset.
+  const child = new EventEmitter();
+  const pending = checkCodexSandbox({ ...options, spawnProcess: () => child });
+  child.emit("error", new Error("spawn codex EMFILE"));
+  assert.match((await pending).error, /EMFILE/);
 });
