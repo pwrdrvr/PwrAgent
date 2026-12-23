@@ -34,6 +34,7 @@ export const Pwf3FrameType = {
     CLOSE: 0x09,
     GRANT_RENEW: 0x0A,
     SESSION_ROLE: 0x0B,
+    CARRIER_SIGNAL: 0x0C,
   },
   InteractiveRpc: {
     RPC_REQ: 0x01,
@@ -77,7 +78,9 @@ export const Pwf3CoreFeature = {
   CORE_BULK_RESUME: 64n,
   CORE_STREAM_RELAY: 128n,
   CORE_NATIVE: 256n,
+  CORE_CARRIER_UPGRADE: 512n,
 } as const;
+export const PWF3_CORE_FEATURE_MASK = 1023n;
 export type Pwf3CoreFeature = typeof Pwf3CoreFeature[keyof typeof Pwf3CoreFeature];
 
 export const Pwf3PeerRole = { client: 1, owner: 2, gateway: 3, dual: 4 } as const;

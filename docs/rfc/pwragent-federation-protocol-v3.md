@@ -293,12 +293,10 @@ Carrier B carries the **exact same `PWF3` 16-byte frames and lanes** over QUIC v
 - **ALPN:** `pwragent-fed/3` (using `pwragent-fed/3-exp` prior to IANA Expert Review registration).
 - **TLS 1.3 KEX:** Hybrid PQ `X25519MLKEM768` (`0x11ec`, RFC 10024) preferred; `X25519` fallback only if explicitly allowed by policy.
 - **Host & Client Identity Binding (Riser `QUIC_TLS_CERT_VALIDATION.md` Taxonomy):**
-  - Default mode (`peer-key`): Server presents a throwaway self-signed TLS 1.3 leaf (`SNI = pwragent.invalid` for privacy). Both peers export 32 bytes from `TLS-Exporter("EXPORTER-pwragent-fed-v3", "", 32)` (RFC 5705 / RFC 8446 §7.5) and exchange Ed25519 signatures over `"PWF3-quic-auth-v3\0" || role || exporter_32 || SHA-256(ClientHello || ServerHello)` on Stream 0.
+  - Default mode (`peer-key`): Server presents a throwaway self-signed TLS 1.3 leaf (`SNI = pwragent.invalid` for privacy). Both peers export 32 bytes from `TLS-Exporter("EXPORTER-pwragent-fed-v3", "", 32)` (RFC 5705 / RFC 8446 §7.5) and exchange Ed25519 signatures on the Control stream. The client signs `"PWF3-quic-client-v3\0" || exporter_32 || client || offer || server`. The server signs `"PWF3-quic-server-v3\0" || exporter_32 || SHA-256(HELLO) || server || selection`. The exporter already commits to the TLS handshake transcript, so the raw TLS messages are not signed again.
   - Optional enterprise dual-anchor mode (`tls-and-peer-key`): Validates BOTH a WebPKI/private-CA X.509 certificate (exact DNS SAN, wildcards off by default) AND the exporter-bound Ed25519 peer proof. Never allow opportunistic TLS-to-TOFU downgrade!
-- **Stream Mapping:**
-  - Bidirectional Stream `0`: Lane 1 (`Control`) + handshake.
-  - Unidirectional Server Stream `3`: Lane 3 (`EventStream`).
-  - Independent Client-Initiated Bidirectional Streams (`4, 8, 12, ...`): Lane 2 (`InteractiveRpc`), Lane 4 (`RealtimeIo`), Lane 5 (`BulkBlob`).
+- **Stream Mapping:** Five bidirectional streams, one per lane. Each frame carries a short prefix with the cross-lane order it depends on. See [Federation over Native QUIC](../federation-quic-carrier.md#frames-on-quic).
+- **Upgrade:** A session on Carrier A moves to Carrier B through Control `0x0C CARRIER_SIGNAL` when both peers select `CORE_CARRIER_UPGRADE` (bit 9). A responder that accepts the move must not start new work on the first session unless the move fails. A session with `CORE_PQ_MLKEM768` must not move to a link without a hybrid key exchange.
 - **Zero-Knowledge SNI Passthrough Relay (v3.1+):** Compatible verbatim with Dormer's `SniTicket` passthrough relay (`dormer relay`), terminating TLS 1.3 solely at the target peer (`1× E2EE`).
 
 ---
@@ -341,7 +339,7 @@ Carrier B carries the **exact same `PWF3` 16-byte frames and lanes** over QUIC v
 
 | Lane | ID | Encoding | `max_payload_len` (Wire & Decoded) | Priority | Frame Types (`FrameType: u8`) |
 |---|---:|---|---:|---:|---|
-| **`Control`** | `0x01` | Det. CBOR | **64 KiB** (`65,536` B; `4 KiB` pre-auth) | 1 (Highest, preemptive) | `0x01 HELLO`, `0x02 HELLO_ACK`, `0x03 PING`, `0x04 PONG`, `0x05 ERROR`, `0x06 WINDOW_UPDATE`, `0x07 KEY_UPDATE`, `0x08 PEER_DIR_DELTA`, `0x09 CLOSE`, `0x0A GRANT_RENEW`, `0x0B SESSION_ROLE` |
+| **`Control`** | `0x01` | Det. CBOR | **64 KiB** (`65,536` B; `4 KiB` pre-auth) | 1 (Highest, preemptive) | `0x01 HELLO`, `0x02 HELLO_ACK`, `0x03 PING`, `0x04 PONG`, `0x05 ERROR`, `0x06 WINDOW_UPDATE`, `0x07 KEY_UPDATE`, `0x08 PEER_DIR_DELTA`, `0x09 CLOSE`, `0x0A GRANT_RENEW`, `0x0B SESSION_ROLE`, `0x0C CARRIER_SIGNAL` |
 | **`InteractiveRpc`** | `0x02` | Det. CBOR | **256 KiB** (`262,144` B) | 2 (Interactive) | `0x01 RPC_REQ`, `0x02 RPC_OK`, `0x03 RPC_ERR`, `0x04 RPC_CANCEL`, `0x05 RPC_STREAM_ITEM` |
 | **`EventStream`** | `0x03` | Det. CBOR | **64 KiB** (`65,536` B) | 3 (Live updates) | `0x01 EVENT_BATCH`, `0x02 SUB_OPEN`, `0x03 SUB_ACK`, `0x04 SUB_CLOSE`, `0x05 SUB_RESET` |
 | **`RealtimeIo`** | `0x04` | **Raw binary** | **64 KiB** (`65,536` B) | 2 (Latency-sensitive, bounded quota) | `0x01 PTY_DATA`, `0x02 PTY_RESIZE`, `0x03 TCP_OPEN`, `0x04 TCP_DATA`, `0x05 TCP_CLOSE`, `0x06 PTY_RESET`, `0x07 CONNECT` (§11.3.1) |
@@ -373,6 +371,7 @@ Every CBOR-encoded `PWF3` frame payload MUST use **1-indexed positive integer ma
 | `Control 0x09 CLOSE` | `{ 1: code (u16), 2?: message (tstr <= 256 B) }` |
 | `Control 0x0A GRANT_RENEW` | `{ 1: effective_scopes (u64), 2?: expires_at_ms (u64) }` |
 | `Control 0x0B SESSION_ROLE` | `{ 1: role (u8), 2: receive_scopes (u64) }` (§6.1, new) |
+| `Control 0x0C CARRIER_SIGNAL` | `{ 1: attempt (u32), 2: payload (bstr) }`. An empty payload ends the attempt. Requires bit 9 |
 | `InteractiveRpc 0x01 RPC_REQ` | `{ 1: method (tstr), 2: remaining_budget_ms (u32), 3: params (DetCBOR), 4?: idempotency_key (tstr), 5?: route (§11.3) }` |
 | `InteractiveRpc 0x02 RPC_OK` | `{ 1: result (DetCBOR) }` (for `collection.read`, `CollectionResponse` keys `1..9` in §8.2) |
 | `InteractiveRpc 0x04 RPC_CANCEL` | `{ 1: reason_code (u16) }` |
@@ -519,7 +518,8 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 | `6` | `CORE_BULK_RESUME` | Resumable Lane 5 `BulkBlob` transfers supported |
 | `7` | `CORE_STREAM_RELAY` | Lane 4 relay setup, PTY reset and snapshot rebinding (§11.3) |
 | `8` | `CORE_NATIVE` | Required for all methods, topics, frames and roles after negotiation |
-| `9..63` | Reserved | Send zero and ignore unknown offers during intersection |
+| `9` | `CORE_CARRIER_UPGRADE` | Move the session to native QUIC (§3.3) |
+| `10..63` | Reserved | Send zero and ignore unknown offers during intersection |
 
 **Grant scopes** (`u64`, bit positions)
 

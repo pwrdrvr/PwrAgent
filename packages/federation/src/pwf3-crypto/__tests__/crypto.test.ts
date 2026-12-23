@@ -478,12 +478,12 @@ it("binds both native KEM flights within the pre-auth budget and rejects any dow
 
 it("ignores future offers but never selects reserved bits, unknown profiles or version zero", () => {
   const profiles = new Map([[1, 1], [12, 1], [13, 1], [14, 1]]);
-  const client = crypto.initiate(viewer, { ...offer, profiles, features: 0x301n }, host);
+  const client = crypto.initiate(viewer, { ...offer, profiles, features: 0x501n }, host);
   try {
     const allowed = { ...selection, profiles: new Map([[12, 1], [13, 1]]), features: 0x101n };
     crypto.respond(host, client.init, allowed).cancel();
     for (const change of [
-      { features: 0x301n }, { profiles: new Map([[14, 1]]) }, { profiles: new Map([[1, 0]]) },
+      { features: 0x501n }, { profiles: new Map([[14, 1]]) }, { profiles: new Map([[1, 0]]) },
     ]) expect(() => crypto.respond(host, client.init, { ...allowed, ...change })).toThrow();
   } finally {
     client.cancel();

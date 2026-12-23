@@ -1,6 +1,6 @@
 import { constants, zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import {
-  PWF3_HEADER_BYTES, PWF3_MAGIC, PWF3_PRE_AUTH_BYTES, PWF3_VERSION,
+  PWF3_CORE_FEATURE_MASK, PWF3_HEADER_BYTES, PWF3_MAGIC, PWF3_PRE_AUTH_BYTES, PWF3_VERSION,
   Pwf3Flag, Pwf3FrameType, Pwf3Lane, WireErrorCode, wireRetryable,
   type DetCbor, type Pwf3IpcResult, type WireError,
 } from "@pwragent/shared/contracts/pwf3";
@@ -94,7 +94,7 @@ function controlError(type: number, payload: Uint8Array) {
         return WireErrorCode.ERR_UNSUPPORTED_VERSION;
       }
       const message = decodeValue(hello, value);
-      if (type === HELLO_ACK && (message.features & ~511n)) return WireErrorCode.ERR_PROTOCOL_VIOLATION;
+      if (type === HELLO_ACK && (message.features & ~PWF3_CORE_FEATURE_MASK)) return WireErrorCode.ERR_PROTOCOL_VIOLATION;
     }
   } catch {
     return WireErrorCode.ERR_PROTOCOL_VIOLATION;
