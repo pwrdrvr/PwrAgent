@@ -2,6 +2,7 @@ import fc from "fast-check";
 import { afterEach, expect, it, vi } from "vitest";
 import type { CloudflareSetupState } from "../federation/cloudflare-setup-service";
 import { CloudflareTokenExpiryWatch } from "../federation/cloudflare-token-expiry";
+import { dstRunCount } from "./helpers/dst-kit";
 
 const day = 86_400_000;
 const hour = 3_600_000;
@@ -83,4 +84,74 @@ it("warns about exactly the admitted tokens that are due, through any order of t
     fc.array(fc.record({ days, revoked: fc.boolean() }), { maxLength: 4 }),
     fc.array(command, { maxLength: 8 }), replay,
   ), { numRuns: Number(process.env.MBT_RUNS ?? 15) });
+}, process.env.MBT_RUNS ? 600_000 : undefined);
+
+type Step = { kind: "save"; days: number } | { kind: "hour" | "stop" | "start" } | { kind: "enabled"; on: boolean } | { kind: "run"; steps: number };
+
+/** Saves, hourly checks and gateway restarts overlap reads that finish in any order. */
+async function overlap(scheduler: Pick<fc.Scheduler, "count" | "waitOne" | "schedule">, steps: Step[]) {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+  const at = (days: number) => new Date(Date.now() + days * day).toISOString();
+  let expiresAt = at(5.5);
+  let enabled = true;
+  let running = true;
+  let window: string[] = [];
+  const turn = () => new Promise<void>(resolve => setImmediate(resolve));
+  const drain = async (limit = 200) => {
+    for (let index = 0; index < limit; index++) {
+      await turn();
+      if (!scheduler.count()) return;
+      await scheduler.waitOne();
+    }
+  };
+  const watch = new CloudflareTokenExpiryWatch({
+    // The file is read when asked, and its answer arrives later.
+    load: () => scheduler.schedule(Promise.resolve({ gate: "oauth", dnsId: "dns", clients: [],
+      verifier: { id: "own", label: "own", expiresAt, revoked: false } } as unknown as CloudflareSetupState)),
+    enabled: () => enabled,
+    // A window reads health only when told to.
+    changed: () => { window = watch.expiring.map(token => token.expiresAt); },
+  });
+  try {
+    watch.start();
+    for (const step of steps) {
+      if (step.kind === "save") { expiresAt = at(step.days); void watch.refresh(); }
+      else if (step.kind === "enabled") { enabled = step.on; void watch.refresh(); }
+      else if (step.kind === "hour") vi.advanceTimersByTime(hour);
+      else if (step.kind === "run") await drain(step.steps);
+      else if (step.kind === "stop") { running = false; watch.stop(); }
+      else { running = true; watch.start(); }
+    }
+    await drain();
+    const expected = running && enabled && Date.parse(expiresAt) < Date.now() + 14 * day ? [expiresAt] : [];
+    expect({ watch: watch.expiring.map(token => token.expiresAt), window }).toEqual({ watch: expected, window: expected });
+  } finally {
+    watch.stop();
+    await drain();
+    vi.useRealTimers();
+  }
+}
+
+function inOrder(): Pick<fc.Scheduler, "count" | "waitOne" | "schedule"> {
+  const waiting: (() => void)[] = [];
+  return {
+    count: () => waiting.length,
+    waitOne: async () => waiting.shift()?.(),
+    schedule: <T>(value: Promise<T>) => new Promise<T>(resolve => waiting.push(() => resolve(value))),
+  };
+}
+
+it("clears the notice in open windows when the gateway stops, and when it returns renewed", async () => {
+  await overlap(inOrder(), [{ kind: "run", steps: 9 }, { kind: "stop" }]);
+  await overlap(inOrder(), [{ kind: "run", steps: 9 }, { kind: "stop" }, { kind: "save", days: 90 }, { kind: "start" }]);
+});
+
+it("shows every window the saved date, however reads and restarts overlap", async () => {
+  const step = fc.oneof(
+    fc.record({ kind: fc.constant("save" as const), days: fc.constantFrom(-1.5, 5.5, 90) }),
+    fc.record({ kind: fc.constantFrom("hour" as const, "stop" as const, "start" as const) }),
+    fc.record({ kind: fc.constant("enabled" as const), on: fc.boolean() }),
+    fc.record({ kind: fc.constant("run" as const), steps: fc.integer({ min: 1, max: 3 }) }),
+  );
+  await fc.assert(fc.asyncProperty(fc.scheduler(), fc.array(step, { maxLength: 10, size: "max" }), overlap), { numRuns: dstRunCount(10) });
 }, process.env.MBT_RUNS ? 600_000 : undefined);

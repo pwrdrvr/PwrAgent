@@ -11,14 +11,17 @@ export function CloudflareTokenExpiryNotice(props: {
   onOpenSettings: () => void;
 }) {
   const { onNoticeChanged, onOpenSettings } = props;
-  // Fresh health objects must not bring back a dismissed notice. Another token
-  // coming due, or this one lapsing, is news and does.
+  // Fresh health objects, a gateway restart, or renewing one of several tokens
+  // must not bring back a dismissed notice. Another token coming due, or a
+  // dismissed one lapsing, is news and does.
   const incident = JSON.stringify(props.health?.enabled ? props.health.cloudflareTokensExpiring ?? [] : []);
-  const [dismissed, setDismissed] = useState<string>();
+  const [dismissed, setDismissed] = useState<readonly string[]>([]);
 
   const notice = useMemo<AppNoticeToastNotice | undefined>(() => {
     const tokens = JSON.parse(incident) as CloudflareExpiringToken[];
-    if (!tokens.length || dismissed === incident) return undefined;
+    const keys = tokens.map(token => JSON.stringify(token));
+    if (keys.every(key => dismissed.includes(key))) return undefined;
+    const dismiss = () => setDismissed(keys);
     const expired = tokens.some(token => token.expired);
     return {
       id: CLOUDFLARE_TOKEN_EXPIRY_NOTICE_ID,
@@ -35,8 +38,8 @@ export function CloudflareTokenExpiryNotice(props: {
       ],
       autoDismiss: false,
       tone: "warning",
-      actions: [{ label: "Open Settings", tone: "primary", onClick: () => { setDismissed(incident); onOpenSettings(); } }],
-      onDismiss: () => setDismissed(incident),
+      actions: [{ label: "Open Settings", tone: "primary", onClick: () => { dismiss(); onOpenSettings(); } }],
+      onDismiss: dismiss,
     };
   }, [dismissed, incident, onOpenSettings]);
 

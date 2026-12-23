@@ -42,3 +42,18 @@ it("stays dismissed across health updates, returns when the token lapses, and cl
   view.rerender(<Harness health={health()} />);
   expect(screen.queryByRole("status")).not.toBeInTheDocument();
 });
+
+it("does not come back for a token that was already dismissed when another is renewed", () => {
+  const server = { label: "Build server", expiresAt: "2027-01-06T12:00:00.000Z", expired: false };
+  const view = render(<Harness health={health([laptop, server])} />);
+  fireEvent.click(screen.getByRole("button", { name: "Open Settings" }));
+  // The first of two renewals: the operator is already in Settings doing the second.
+  view.rerender(<Harness health={health([server])} />);
+  expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  // A gateway restart reports none for a moment.
+  view.rerender(<Harness health={health()} />);
+  view.rerender(<Harness health={health([server])} />);
+  expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  view.rerender(<Harness health={health([server, { ...laptop, label: "Studio desktop" }])} />);
+  expect(screen.getByRole("status")).toHaveTextContent("Studio desktop");
+});

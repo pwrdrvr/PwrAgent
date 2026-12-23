@@ -138,7 +138,8 @@ gateway shows a notice naming the computer (or itself, for its validation
 token), and **Renew token** appears beside that computer under
 "Add a computer or manage clients". Renewing needs a connected Cloudflare
 account and restarts the 90 days with the same ID and secret, so the computer
-needs no new setup file. A revoked client cannot be renewed. The audit names
+needs no new setup file. It runs the audit first, so a computer the policy does
+not admit is not renewed. A revoked client cannot be renewed. The audit names
 each lapsed client but does not fail the gateway for it. Certificates cannot be
 renewed; issue a new setup file.
 

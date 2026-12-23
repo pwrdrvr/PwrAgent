@@ -833,11 +833,12 @@ export class CloudflareSetupService {
       state.teamDomain = teamDomain;
       metadataUpdated = true;
     }
+    const live = new Map(credentials.map((token) => [token.id, token]));
     // A token can be refreshed in Cloudflare too, so its live date wins.
     for (const token of gate === "mtls" ? [] : [state.verifier, ...state.clients]) {
-      const live = token.revoked ? undefined : credentials.find(entry => entry.id === token.id)?.expires_at;
-      if (!live || !Number.isFinite(Date.parse(live)) || live === token.expiresAt) continue;
-      token.expiresAt = live;
+      const expiresAt = token.revoked ? undefined : live.get(token.id)?.expires_at;
+      if (!expiresAt || !Number.isFinite(Date.parse(expiresAt)) || expiresAt === token.expiresAt) continue;
+      token.expiresAt = expiresAt;
       metadataUpdated = true;
     }
     if (metadataUpdated) {
@@ -869,7 +870,6 @@ export class CloudflareSetupService {
     } else {
       // Every id the policy admits has to still exist as a live token. A policy
       // naming a deleted token would otherwise read as a passing allowlist.
-      const live = new Set(credentials.map((token) => token.id));
       checks.push({ label: "Issued service tokens", passed: admitted.length > 0 && admitted.every((id) => live.has(id)), detail: "Every token the policy admits still exists in this account." });
       // An expired token stays listed, so existing is not enough.
       checks.push({ id: "validator-expiry", label: "Validator token expiry", passed: !(Date.parse(state.verifier.expiresAt) <= Date.now()),
@@ -1126,6 +1126,7 @@ export class CloudflareSetupService {
       client.clientSecret = undefined;
     }
     await this.deps.save(state);
+    this.updateClientExpiry(state);
     this.invalidateChecks();
     // Access checks a credential only when a connection opens, so a session
     // that is already open outlives everything above. Revoking the peer the
@@ -1141,18 +1142,31 @@ export class CloudflareSetupService {
    * computer needs no new setup file. Resolves the client as saved.
    */
   async renewClient(id: string): Promise<Client> {
-    const state = await this.state();
-    const client = state.clients.find((entry) => entry.id === id);
+    const saved = await this.state();
+    const client = saved.clients.find((entry) => entry.id === id);
     if (!client) throw new Error("Client credential was not found.");
     if (client.revoked) throw new Error("This client was revoked. Issue a new client setup instead.");
-    if (cloudflareSetupGate(state) !== "service-token") {
+    if (cloudflareSetupGate(saved) !== "service-token") {
       throw new Error("A client certificate cannot be renewed. Issue a new client setup instead.");
     }
-    client.expiresAt = await this.refreshToken(state, client.id);
+    // Issuing or revoking can stop halfway and leave a token the policy does
+    // not admit. Extending it would promise access that Cloudflare refuses.
+    if ((await this.audit()).some((check) => blocksGateway(check) && check.id !== "validator-expiry")) {
+      throw new Error("Resolve the policy audit before renewing a client.");
+    }
+    const state = await this.state();
+    const expiresAt = await this.refreshToken(state, id);
+    state.clients = state.clients.map((entry) => entry.id === id ? { ...entry, expiresAt } : entry);
     await this.deps.save(state);
-    const expiry = this.checks?.find((check) => check.id === "client-expiry");
-    if (expiry) Object.assign(expiry, clientExpiryCheck(state));
-    return client;
+    this.updateClientExpiry(state);
+    return { ...client, expiresAt };
+  }
+
+  /** Keep the shown expiry result true after renewing or revoking a client. */
+  private updateClientExpiry(state: CloudflareSetupState): void {
+    const index = this.checks?.findIndex((check) => check.id === "client-expiry") ?? -1;
+    if (index < 0) return;
+    this.checks!.splice(index, 1, ...(state.clients.some((client) => !client.revoked) ? [clientExpiryCheck(state)] : []));
   }
 
   /** Remember which federation invite went out with an issued credential. */

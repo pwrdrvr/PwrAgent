@@ -42,7 +42,10 @@ export class CloudflareTokenExpiryWatch {
     clearInterval(this.timer);
     this.timer = undefined;
     this.generation++;
+    if (!this.tokens.length) return;
     this.tokens = [];
+    // A restart with nothing due publishes nothing, so clear open windows now.
+    this.deps.changed();
   }
 
   /** Read the saved dates again. Does nothing while the gateway is stopped. */
