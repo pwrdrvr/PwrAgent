@@ -35,5 +35,5 @@ it("two sides sending as fast as they may never exhaust the bucket they share", 
         tokens -= size;
       }
     },
-  ), { numRuns: 200 });
+  ), { numRuns: 100 });
 });

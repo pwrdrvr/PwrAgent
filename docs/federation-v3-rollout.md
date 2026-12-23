@@ -2,7 +2,8 @@
 
 Federation protocol v3 (PWF3) is off by default. This page covers turning it
 on for a few machines, watching it, and going back. It applies to the
-WebSocket and SSH carriers. The wire design is in the
+WebSocket and SSH carriers. Moving a session to
+[native QUIC](federation-quic-carrier.md) is a separate opt-in. The wire design is in the
 [protocol RFC](rfc/pwragent-federation-protocol-v3.md).
 
 ## Turn it on

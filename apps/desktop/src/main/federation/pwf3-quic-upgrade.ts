@@ -17,7 +17,7 @@ export interface UpgradeRequest {
   options: Options;
   quic: QuicOptions;
   /** Reconnect now. The next dial takes the prepared session. */
-  adopt(): void;
+  adopt: () => void;
 }
 
 const reasonOf = (error: unknown) => error instanceof LinkError ? error.reason : "handshake or busy session";

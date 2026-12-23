@@ -9,7 +9,7 @@ import type { Pwf3Frame } from "../../pwf3/codec";
 import { dial } from "../../pwf3-transport/client-dialer";
 import { createRoutes, type GatewayOptions } from "../../pwf3-transport/gateway";
 import { fields, type Session } from "../../pwf3-transport/session";
-import { dialUpgrade, type QuicOptions } from "../upgrade";
+import { dialUpgrade, supportsUpgrade, type QuicOptions } from "../upgrade";
 
 const fixture = fileURLToPath(new URL("fixture-link.mjs", import.meta.url));
 const real = process.env.PWR_LINK_BIN;
@@ -114,6 +114,12 @@ it("honors a revocation between the gateway's answer and its first use of the se
   release();
   await vi.waitFor(() => expect(session.signal.aborted).toBe(true));
   expect(test.active.every(active => active.signal.aborted)).toBe(true);
+});
+
+it("never moves a post-quantum session to a link with a classical key exchange", () => {
+  const upgradable = Pwf3CoreFeature.CORE_NATIVE | Pwf3CoreFeature.CORE_CARRIER_UPGRADE;
+  expect(supportsUpgrade({ features: upgradable })).toBe(true);
+  expect(supportsUpgrade({ features: upgradable | Pwf3CoreFeature.CORE_PQ_MLKEM768 })).toBe(false);
 });
 
 it("waits for a call in flight, then switches without sending it again", async () => {

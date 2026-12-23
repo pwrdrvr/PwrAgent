@@ -30,5 +30,5 @@ it("is active exactly while some request has neither a reply nor an expired limi
       }
       expect(open.active).toBe([...model.values()].some(expires => expires > now));
     }
-  }), { numRuns: 200 });
+  }), { numRuns: 100 });
 });

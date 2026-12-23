@@ -48,7 +48,7 @@ export interface RelayOptions extends Options {
   quic?: QuicOptions;
   observeQuic?: Parameters<typeof acceptUpgrades>[4];
   /** Pin changes must reach a live session, whichever carrier it uses. */
-  subscribePins(refresh: () => void): () => void;
+  subscribePins: (refresh: () => void) => () => void;
 }
 
 export interface RelayLink {

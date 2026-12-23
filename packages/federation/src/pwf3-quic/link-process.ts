@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { createHash, createPublicKey, generateKeyPairSync } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import { connect as connectSocket, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { isAbsolute } from "node:path";
@@ -172,7 +172,7 @@ export async function openLink(options: LinkOptions, signal: AbortSignal): Promi
   let sent = 0;
   let nextStats = 1;
   const pathListeners = new Set<(path: LinkPath) => void>();
-  const stats = new Map<number, { resolve(value: LinkStats): void; reject(error: Error): void }>();
+  const stats = new Map<number, { resolve: (value: LinkStats) => void; reject: (error: Error) => void }>();
   let sockets: Socket[] = [];
   const setup = new AbortController();
 

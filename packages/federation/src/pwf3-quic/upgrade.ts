@@ -29,8 +29,12 @@ export function offersUpgrade(features: bigint, quic: QuicOptions | undefined) {
   return quic ? features | upgradeBit : features & PWF3_CORE_FEATURE_MASK & ~upgradeBit;
 }
 
-export function supportsUpgrade(session: Session) {
-  return !!(session.features & upgradeBit);
+/**
+ * The link does not report its key exchange, and it is X25519 today. A session
+ * that negotiated post-quantum keys must not lose them by moving.
+ */
+export function supportsUpgrade(session: Pick<Session, "features">) {
+  return !!(session.features & upgradeBit) && !(session.features & Pwf3CoreFeature.CORE_PQ_MLKEM768);
 }
 
 /** Setup messages for one attempt. ICE restarts continue on the new session. */

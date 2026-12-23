@@ -107,7 +107,7 @@ export interface BindOptions {
   /** How long to wait for the other side's proof. */
   waitMs?: number;
   /** Runs after a dialer's proof verifies and before the answer. False refuses it. */
-  admit?(): Promise<boolean>;
+  admit?: () => Promise<boolean>;
   /** Keep received frames queued after SESSION_ROLE until this settles. */
   hold?: Promise<unknown>;
 }
