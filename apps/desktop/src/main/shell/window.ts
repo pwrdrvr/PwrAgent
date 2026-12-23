@@ -44,7 +44,7 @@ import { resolveAppBuildMetadata } from "./app-build-metadata";
 import { isSafeExternalOpenUrl } from "../external-url-policy";
 import { isAppRendererUrl, type RendererEntry } from "./renderer-entry-url";
 import { getMainLogger } from "../log";
-import { copyTranscriptImagePreviewOriginal } from "./ipc/clipboard";
+import { copyTranscriptImagePreviewOriginal, supersedePendingCopy } from "./ipc/clipboard";
 import { mainWindowChromeOptions } from "./main-window-chrome";
 import { lockMainWindowTitle, mainWindowTitle } from "./main-window-title";
 import { attachRendererProcessRecovery } from "./renderer-process-recovery";
@@ -315,7 +315,10 @@ function buildNativeContextMenuTemplate(
     template.push({
       label: "Copy Image",
       click: () => {
-        const copyShownPixels = () => window.webContents.copyImageAt(params.x, params.y);
+        const copyShownPixels = () => {
+          supersedePendingCopy();
+          window.webContents.copyImageAt(params.x, params.y);
+        };
         if (!transcriptImagePreviewOriginalUrl(params.srcURL ?? "")) {
           copyShownPixels();
           return;
@@ -336,6 +339,7 @@ function buildNativeContextMenuTemplate(
     template.push({
       label: "Copy Link",
       click: () => {
+        supersedePendingCopy();
         clipboard.writeText(params.linkURL).catch((error: unknown) => {
           mainLog.warn("copy link failed", {
             error: error instanceof Error ? error.message : String(error),

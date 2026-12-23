@@ -1,5 +1,6 @@
 import { clipboard, ClipboardItem, ipcMain, nativeImage, webContents } from "electron";
 import { transcriptImagePreviewOriginalUrl } from "@pwragent/shared/transcript-image-sources";
+import { CLIPBOARD_NATIVE_COPY_CHANNEL } from "../../../shared/clipboard-copy";
 import {
   PASTE_WITHOUT_FORMATTING_CHANNEL,
   PASTE_WITHOUT_FORMATTING_FALLBACK_CHANNEL,
@@ -40,10 +41,15 @@ function shouldKeepE2eClipboardWriteInMemory(
 }
 
 /**
- * Counts copies made through this module. An original can take seconds to
- * arrive from a peer, and must not replace something copied in the meantime.
+ * Counts the app's copies. An original can take seconds to arrive from a peer,
+ * and must not replace something copied in the meantime.
  */
 let latestCopy = 0;
+
+/** Call for a copy that this module does not make itself. */
+export function supersedePendingCopy(): void {
+  latestCopy += 1;
+}
 
 async function writeText(text: string): Promise<void> {
   latestCopy += 1;
@@ -121,6 +127,8 @@ export function registerClipboardIpcHandlers(
       event.sender.pasteAndMatchStyle();
     }
   });
+  ipcMain.removeAllListeners(CLIPBOARD_NATIVE_COPY_CHANNEL);
+  ipcMain.on(CLIPBOARD_NATIVE_COPY_CHANNEL, supersedePendingCopy);
   ipcMain.removeHandler(CLIPBOARD_WRITE_TEXT_CHANNEL);
   ipcMain.removeHandler(CLIPBOARD_WRITE_RICH_TEXT_CHANNEL);
   ipcMain.removeHandler(TRANSCRIPT_IMAGE_READ_CHANNEL);
@@ -157,6 +165,7 @@ export function registerClipboardIpcHandlers(
 export function disposeClipboardIpcHandlers(): void {
   ipcMain.removeAllListeners(PASTE_WITHOUT_FORMATTING_CHANNEL);
   ipcMain.removeAllListeners(PASTE_WITHOUT_FORMATTING_FALLBACK_CHANNEL);
+  ipcMain.removeAllListeners(CLIPBOARD_NATIVE_COPY_CHANNEL);
   ipcMain.removeHandler(CLIPBOARD_WRITE_TEXT_CHANNEL);
   ipcMain.removeHandler(CLIPBOARD_WRITE_RICH_TEXT_CHANNEL);
   ipcMain.removeHandler(TRANSCRIPT_IMAGE_READ_CHANNEL);

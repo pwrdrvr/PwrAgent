@@ -131,6 +131,7 @@ const stopProfileRuntimeHeartbeatRefreshMock = vi.fn();
 const isAppStateInitializedMock = vi.fn();
 const prewarmWindowsJobWrapperMock = vi.fn<() => Promise<void>>();
 const messagingRuntimeStartMock = vi.fn<() => Promise<void>>();
+const remoteBackendMock = vi.fn();
 const federationRuntimeRestartMock = vi.fn<() => Promise<void>>();
 const federationShutdownExitingMock = vi.fn();
 const disposeDesktopFederationRuntimeMock = vi.fn<() => Promise<void>>();
@@ -719,6 +720,7 @@ vi.mock("../federation/federation-runtime", () => { const mocked = {
     shutdown: { exiting: federationShutdownExitingMock },
     hydrateLiveThreadMessageOrigin: (event: AgentEvent) => event,
     restart: federationRuntimeRestartMock,
+    remoteBackend: remoteBackendMock,
     connectedPeerTargets: connectedPeerTargetsMock,
     onPeerStatusChanged: federationPeerStatusChangedMock,
     onPeerLabelsChanged: federationPeerLabelsChangedMock,
@@ -1667,6 +1669,21 @@ describe("bootstrapApp", async () => {
     expect(listThreadsMock).toHaveBeenCalledWith(expect.objectContaining({ callerReason: "archive-cleanup", archived: true, forceRefresh: true }));
     expect(listThreadsMock).toHaveBeenCalledWith(expect.objectContaining({ callerReason: "archive-cleanup", archived: false, forceRefresh: true }));
     expect(createMainWindowMock).toHaveBeenCalledOnce();
+  });
+
+  it("asks a peer for the preview or the original, as the image URL does", async () => {
+    const readTranscriptImage = vi.fn(async () => ({ dataBase64: "", mimeType: "image/png" }));
+    remoteBackendMock.mockReturnValue({ readTranscriptImage });
+    await import("../shell/index");
+    await flushMicrotasks();
+    const { resolveFederatedImage } = registerClipboardIpcHandlersMock.mock.calls.at(-1)![0] as {
+      resolveFederatedImage: (request: object) => Promise<unknown>;
+    };
+    const url = "pwragent-image://file/shot.png";
+    await resolveFederatedImage({ instanceId: "pwr_owner", url, preview: true });
+    await resolveFederatedImage({ instanceId: "pwr_owner", url });
+    expect(remoteBackendMock).toHaveBeenCalledWith({ scope: "remote", instanceId: "pwr_owner" });
+    expect(readTranscriptImage.mock.calls).toEqual([[{ url, preview: true }], [{ url }]]);
   });
 
   it("reports missing provider readiness to maintenance instead of an empty archive list", async () => {

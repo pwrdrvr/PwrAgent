@@ -7,6 +7,7 @@ import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 const mocks = vi.hoisted(() => ({
   clipboard: undefined as string | undefined,
   handlers: new Map<string, (event: unknown, payload: unknown) => Promise<unknown>>(),
+  listeners: new Map<string, () => void>(),
 }));
 
 vi.mock("electron", () => ({
@@ -21,7 +22,7 @@ vi.mock("electron", () => ({
     handle: (channel: string, handler: (event: unknown, payload: unknown) => Promise<unknown>) => {
       mocks.handlers.set(channel, handler);
     },
-    on: vi.fn(),
+    on: (channel: string, listener: () => void) => { mocks.listeners.set(channel, listener); },
     removeAllListeners: vi.fn(),
     removeHandler: vi.fn(),
   },
@@ -127,7 +128,14 @@ describe("overlapping reads of one peer image", () => {
   });
 });
 
-type Copy = { kind: "image"; name: string } | { kind: "text"; name: string };
+/** "native" is Cmd+C or a Copy menu item: the browser writes, the preload signals. */
+type Copy = { kind: "image" | "text" | "native"; name: string };
+
+function copyNatively(name: string): Promise<void> {
+  mocks.listeners.get("clipboard:native-copy")?.();
+  mocks.clipboard = name;
+  return Promise.resolve();
+}
 
 /** The clipboard holds whatever the operator copied last, however slow a peer is. */
 async function replayCopies(copies: Copy[], scheduler: fc.Scheduler) {
@@ -141,7 +149,9 @@ async function replayCopies(copies: Copy[], scheduler: fc.Scheduler) {
   const writeText = mocks.handlers.get("clipboard:write-text")!;
   let settled = 0;
   for (const { kind, name } of copies) {
-    const copied = kind === "text"
+    const copied = kind === "native"
+      ? copyNatively(name)
+      : kind === "text"
       ? writeText({}, name)
       : copyTranscriptImagePreviewOriginal(
           `pwragent-image://federation/owner/${encodeURIComponent(`pwragent-image://file/${name}`)}?preview=1`,
@@ -155,14 +165,14 @@ async function replayCopies(copies: Copy[], scheduler: fc.Scheduler) {
 describe("copying the original of a preview", () => {
   beforeEach(() => mocks.handlers.clear());
 
-  it("does not replace text copied while the original was loading", async () => {
-    await replayCopies([{ kind: "image", name: "slow" }, { kind: "text", name: "newer" }], fc.schedulerFor([1]));
+  it.each(["text", "native"] as const)("does not replace a %s copy made while the original was loading", async (kind) => {
+    await replayCopies([{ kind: "image", name: "slow" }, { kind, name: "newer" }], fc.schedulerFor([1]));
   });
 
   it("leaves the last copy on the clipboard in any completion order", async () => {
     await fc.assert(fc.asyncProperty(
       fc.array(fc.record({
-        kind: fc.constantFrom("image" as const, "text" as const),
+        kind: fc.constantFrom("image" as const, "text" as const, "native" as const),
         name: fc.constantFrom("one", "two", "three"),
       }), { minLength: 1, maxLength: 5, size: "max" }),
       fc.scheduler(),

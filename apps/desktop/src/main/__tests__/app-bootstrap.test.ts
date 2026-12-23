@@ -82,6 +82,7 @@ const mainMonitorStartMock = vi.fn();
 const mainMonitorStopMock = vi.fn();
 const shellOpenExternalMock = vi.fn();
 const clipboardWriteTextMock = vi.fn(async (_text: string) => {});
+const clipboardWriteMock = vi.fn(async (_items: unknown[]) => {});
 const addWordToSpellCheckerDictionaryMock = vi.fn();
 const replaceMisspellingMock = vi.fn();
 const copyImageAtMock = vi.fn();
@@ -228,8 +229,12 @@ vi.mock("electron", () => ({
     getVersion: vi.fn(() => "0.1.0")
   },
   clipboard: {
+    write: clipboardWriteMock,
     writeText: clipboardWriteTextMock
   },
+  ClipboardItem: class {},
+  ipcMain: { handle: vi.fn(), on: vi.fn(), removeAllListeners: vi.fn(), removeHandler: vi.fn() },
+  nativeImage: { createFromBuffer: (bytes: Buffer) => ({ isEmpty: () => false, toPNG: () => bytes }) },
   Menu: {
     buildFromTemplate: buildFromTemplateMock
   },
@@ -329,7 +334,8 @@ describe("createMainWindow", () => {
     getDisplayNearestPointMock.mockReturnValue({
       workArea: { x: 0, y: 0, width: 1920, height: 1080 },
     });
-    clipboardWriteTextMock.mockReset();
+    clipboardWriteTextMock.mockReset().mockResolvedValue(undefined);
+    clipboardWriteMock.mockReset().mockResolvedValue(undefined);
     addWordToSpellCheckerDictionaryMock.mockReset();
     replaceMisspellingMock.mockReset();
     copyImageAtMock.mockReset();
@@ -752,6 +758,31 @@ describe("createMainWindow", () => {
     await Promise.resolve();
     expect(copyImageAtMock).toHaveBeenCalledTimes(shownPixels);
     copyOriginal.mockRestore();
+  });
+
+  it.each([
+    ["Copy Image on a local image", { mediaType: "image", hasImageContents: true, srcURL: "blob:http://localhost/local" }],
+    ["Copy Link", { linkURL: "https://example.com/newer" }],
+  ])("drops a peer image still loading when the operator uses %s", async (_label, newer) => {
+    const { createMainWindow } = await loadWindowModule();
+    const clipboardIpc = await import("../shell/ipc/clipboard");
+    let finish!: (image: { dataBase64: string; mimeType: string }) => void;
+    clipboardIpc.registerClipboardIpcHandlers({
+      resolveFederatedImage: () => new Promise((resolve) => { finish = resolve; }),
+    });
+    createMainWindow();
+    const pending = clipboardIpc.copyTranscriptImagePreviewOriginal(
+      `pwragent-image://federation/owner/${encodeURIComponent("pwragent-image://file/a.png")}?preview=1`,
+    );
+    await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
+
+    emitWebContentsEvent("context-menu", {}, { ...newer, x: 1, y: 2 });
+    const click = buildFromTemplateMock.mock.calls[0]?.[0]?.[0]?.click as (() => void) | undefined;
+    click?.();
+    finish({ dataBase64: Buffer.from("89504e470d0a1a0a", "hex").toString("base64"), mimeType: "image/png" });
+
+    expect(await pending).toBe(true);
+    expect(clipboardWriteMock).not.toHaveBeenCalled();
   });
 
   it.each([
