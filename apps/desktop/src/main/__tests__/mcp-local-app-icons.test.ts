@@ -42,6 +42,7 @@ function makeFakeHostImage(tag: string): HostImage {
     resize: () => image,
     toPNG: () => Buffer.from(tag),
     toJPEG: () => Buffer.from(tag),
+    toBitmap: () => Buffer.alloc(4),
     toDataURL: () => `data:image/png;base64,${Buffer.from(tag).toString("base64")}`,
   };
   return image;

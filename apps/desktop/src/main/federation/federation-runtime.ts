@@ -11617,7 +11617,7 @@ function localBackendOperations(
       });
     },
     async readTranscriptImage(request) {
-      return await readTranscriptImageProtocolRequest(request.url);
+      return await readTranscriptImageProtocolRequest(request.url, { preview: request.preview === true });
     },
     readTranscriptAudio: readRetainedTranscriptAudio,
     async renderTranscriptPdfCover(request) {

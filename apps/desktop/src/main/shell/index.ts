@@ -1837,10 +1837,10 @@ export function bootstrapApp(): void {
     registerAutomationIpcHandlers();
     registerAppMetadataIpcHandlers();
     const resolveFederatedTranscriptImage = createCachedFederatedImageResolver(
-      async ({ instanceId, url }) =>
+      async ({ instanceId, ...request }) =>
         await getPeerWindowOwner()
           .remoteBackend({ scope: "remote", instanceId })
-          .readTranscriptImage({ url }),
+          .readTranscriptImage(request),
     );
     registerClipboardIpcHandlers({
       resolveFederatedImage: resolveFederatedTranscriptImage,

@@ -1,3 +1,4 @@
+import { transcriptImagePreviewUrl } from "@pwragent/shared/transcript-image-sources";
 import { codexAudioAttachmentLabel } from "@pwragent/shared/codex-audio";
 import { mayContainLinearPastedImages } from "@pwragent/shared/linear-paste";
 import {
@@ -827,7 +828,7 @@ export function CompactComposer(props: CompactComposerProps) {
               <img
                 alt={formatPastedImageAlt(attachment, index)}
                 className="compact-composer__attachment-preview"
-                src={attachment.url}
+                src={transcriptImagePreviewUrl(attachment.url)}
               />
               <button
                 aria-label={`Remove ${attachment.name}`}

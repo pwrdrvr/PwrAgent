@@ -14755,6 +14755,20 @@ describe("Composer", () => {
     expect(draftStore.getQueuedTurns(scopeKey)).toHaveLength(1);
   });
 
+  it("loads a peer's queued image as a preview", () => {
+    const draftStore = createComposerDraftStore();
+    const url = `pwragent-image://federation/owner_one/${encodeURIComponent("pwragent-image://file/shot.png")}`;
+    draftStore.setQueuedTurns(buildThreadComposerScopeKey("codex", "thread-1"), [{
+      id: "mirror", queueEntryId: "owner-entry", text: "Look at this", fileAttachments: [],
+      imageAttachments: [{ id: "image-1", name: "shot.png", url, type: "image/png", size: 1 }],
+    }]);
+    render(<Composer activeTurnId="active" backends={[backendSummary("codex")]} draftStore={draftStore}
+      desktopApi={{ onAgentEvent: () => () => undefined }} disabled={false} skills={[]}
+      thread={{ id: "thread-1", title: "Recipient", titleSource: "explicit", source: "codex", linkedDirectories: [], inbox: { inInbox: false } }} />);
+    const thumbnails = screen.getByLabelText("Queued image attachments: 1");
+    expect(thumbnails.querySelector("img")).toHaveAttribute("src", `${url}?preview=1`);
+  });
+
   it("inspects and edits mirrored long markdown from authoritative queue input", async () => {
     const draftStore = createComposerDraftStore();
     const prompt = `# Full message 漢字\n\n${"Paragraph **bold** Ω. ".repeat(80)}\n\nTail beyond preview.`;

@@ -48,6 +48,8 @@ export interface HostImage {
   resize(options: { width?: number; height?: number; quality?: "best" | "good" | "better" }): HostImage;
   toPNG(): Buffer;
   toJPEG(quality: number): Buffer;
+  /** Raw pixels, four bytes each with alpha last; color order is the host's. */
+  toBitmap(): Buffer;
   toDataURL(): string;
 }
 
