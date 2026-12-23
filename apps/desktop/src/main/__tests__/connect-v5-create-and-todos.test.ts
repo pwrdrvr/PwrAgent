@@ -14,7 +14,8 @@ import {
 } from "../../../../../packages/federation/relay/viewer";
 import { phoneOptions } from "@pwragent/federation/pwf3-transport/connect-host";
 import { Session } from "@pwragent/federation/pwf3-transport/session";
-import { ConnectReads, opaqueConnectProjectKey, type ConnectBackendChoice, type ConnectTodoPort } from "../federation/connect-reads";
+import { opaqueConnectProjectKey, type ConnectBackendChoice, type ConnectTodoPort } from "../federation/connect-actions";
+import { ConnectReads } from "../federation/connect-reads";
 import { ThreadTodoError, ThreadTodoService } from "../thread-todos/thread-todo-service";
 
 function makeIdentity(id: string) {

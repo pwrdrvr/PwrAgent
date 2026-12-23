@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
+import { connectActionsVersion } from "@pwragent/federation/pwf3-transport/connect-route";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { encodeCollectionPage } from "@pwragent/federation/pwf3/budget-encoder";
 import { encodeCbor, failure } from "@pwragent/federation/pwf3/cbor";
@@ -19,6 +20,8 @@ export interface DashboardGateway {
   // display names for owners it already lists.
   access?(phone: Session): ReadonlyMap<string, number>;
   labels?(): ReadonlyMap<string, string>;
+  /** The CONNECT version this phone's calls to an owner can use, end to end. */
+  version?(phone: Session, owner: string): number;
   threads?: ConnectBridge["ownerThreads"];
   // The links a detached phone had that are still there, or nothing once
   // its own pairing is gone.
@@ -290,10 +293,15 @@ export class ConnectDashboard {
     const coverage: DetCbor[] = [];
     const detailed = profile >= 5;
     const labels = detailed ? this.gateway.labels?.() : undefined;
+    const version = (id: string) => {
+      // Only a phone on v7 knows the field. Its absence means older calls only.
+      const shared = access?.has(id) ? this.gateway.version?.(phone, id) ?? 0 : 0;
+      return shared >= connectActionsVersion ? shared : undefined;
+    };
     const digest = createHash("sha256");
     for (const [id, { state, revision }] of [...contributors].sort(([a], [b]) => a < b ? -1 : 1)) {
       const shown = silent.size && id === local ? "catching-up" : state;
-      const entry = detailed && id !== local ? tuple(id, shown, access?.get(id), labels?.get(id)) : tuple(id, shown);
+      const entry = detailed && id !== local ? tuple(id, shown, access?.get(id), labels?.get(id), version(id)) : tuple(id, shown);
       coverage.push(entry);
       digest.update(encodeCbor([entry, revision]));
     }

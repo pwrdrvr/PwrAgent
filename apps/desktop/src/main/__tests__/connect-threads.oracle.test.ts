@@ -9,12 +9,17 @@ import { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridg
 import { Session } from "@pwragent/federation/pwf3-transport/session";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import type { DurableTurnReceipt } from "@pwragent/shared/contracts/durable-turn-requests";
-import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
+import { decodeCbor, encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import {
-  createThreadDispatch, readHistory, ReadError, todoResolveDispatch, transcriptItems, turnDispatch, tuple,
+  createThreadDispatch, projectTargets, readHistory, ReadError, selectedReview, threadTodos, todoResolveDispatch,
+  transcriptItems, turnDispatch, tuple,
 } from "../../../../../packages/federation/relay/viewer";
 import { gatewaySession, type GatewayWindow } from "../../../../../apps/ios/gateway";
 import type { Computer as Pairing } from "../../../../../apps/ios/dashboard";
+import type { PrSummary } from "@pwragent/shared/contracts/navigation";
+import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import type { ConnectActionsPort } from "../federation/connect-actions";
+import { ThreadTodoError } from "../thread-todos/thread-todo-service";
 import type { ConnectThreadOwner } from "../federation/connect-threads";
 import { ConnectReads } from "../federation/connect-reads";
 import { bindApplication } from "../federation/pwf3-application";
@@ -29,6 +34,10 @@ const capabilities: Record<0 | 3 | 7, string[]> = {
   0: ["thread_navigation"], 3: summaries, 7: [...summaries, "turn_control"],
 };
 const thread = { id: "same", backend: "codex" };
+const review: PrSummary = {
+  provider: "github", org: "acme", repo: "app", number: 7, title: "Review", url: "https://github.com/acme/app/pull/7",
+} as PrSummary;
+const observedAt = 1_800_000_000_000;
 type Grant = 0 | 3 | 7;
 
 /** A real encrypted computer. Only the provider and its receipt table are fakes. */
@@ -47,13 +56,34 @@ async function computer(id: string) {
   const connectBridge = new ConnectBridge();
   const receipts = new Map<string, DurableTurnReceipt>();
   const submitted: string[] = [];
+  const created: string[] = [], dismissed: string[] = [];
   const state = { text: "Hello from " + id, listed: true, changed: () => {}, indexed: async () => {} };
-  const owner: ConnectThreadOwner = {
+  const owner: ConnectThreadOwner & ConnectActionsPort = {
     async index() {
       await state.indexed();
-      return { directories: [], threads: state.listed ? [{
-        id: thread.id, source: "codex", title: id, linkedDirectories: [], inbox: { inInbox: false },
-      }] : [] } as unknown as NavigationQueryIndex;
+      return { directories: [{ key: "/work/" + id, label: "Project " + id, path: "/work/" + id, kind: "directory" }],
+        threads: state.listed ? [{
+          id: thread.id, source: "codex", title: id, linkedDirectories: [], inbox: { inInbox: false }, prs: [review],
+        }] : [] } as unknown as NavigationQueryIndex;
+    },
+    canonicalReview: async pr => pr,
+    verify: async (_thread, pr) => ({ pr, fetchedAt: observedAt }),
+    backends: () => [{ id: "codex", label: "Codex" }],
+    async createThread({ title }) {
+      created.push(title ?? "");
+      return { backend: "codex", threadId: "new-" + created.length, executionMode: "default" };
+    },
+    todos: {
+      list: () => [{ id: "card", backend: "codex", threadId: thread.id, title: "Card on " + id, kind: "reminder",
+        status: "open", updatedAt: 1 } as ThreadTodo],
+      async resolve({ revision }) {
+        if (revision !== 1) throw new ThreadTodoError("conflict", "This to-do changed. Refresh and try again.");
+        dismissed.push(id);
+        return { updatedAt: 2 };
+      },
+      check: async () => ({ updatedAt: 2 }),
+      approveCi: async () => ({ updatedAt: 2 }),
+      runAction: async () => ({ updatedAt: 2 }),
     },
     read: async () => ({ replay: {
       messages: [{ id: "m", role: "assistant", text: state.text }], pagination: { hasPreviousPage: false },
@@ -90,7 +120,7 @@ async function computer(id: string) {
     app.dispose();
     rmSync(root, { recursive: true, force: true });
   });
-  return { id, app, carrier, paired: new Set<string>(), connectBridge, grants, owner, receipts, submitted, state,
+  return { id, app, carrier, paired: new Set<string>(), connectBridge, grants, owner, receipts, submitted, created, dismissed, state,
     identity: await carrier.keys.loadOrCreate() };
 }
 type Computer = Awaited<ReturnType<typeof computer>>;
@@ -135,10 +165,11 @@ async function topology(id = gatewayId, ids: readonly string[] = ownerIds) {
   const owners = await Promise.all(ids.map(computer));
   const { connectBridge: bridge } = gateway;
   const reads = new ConnectReads({
-    ...gateway.owner, canonicalReview: async () => undefined,
+    ...gateway.owner,
     gateway: {
       local: () => gateway.id, owners: active => bridge.summaryOwners(active),
       access: active => bridge.threadAccess(active), threads: (active, owner) => bridge.ownerThreads(active, owner),
+      version: (active, owner) => bridge.ownerVersion(active, owner),
     },
   });
   onTestFinished(() => reads.dispose());
@@ -170,13 +201,46 @@ async function send(viewer: Awaited<ReturnType<typeof phone>>["viewer"], owner: 
 const lookup = (viewer: Awaited<ReturnType<typeof phone>>["viewer"], owner: string, n: number) =>
   viewer.read("command.receipt", tuple("turn.start", owner, requestId(n), tuple(thread.id, thread.backend)), owner);
 
+type Viewer = Awaited<ReturnType<typeof phone>>["viewer"];
+// Everything a phone does on a computer beyond messages and replies, with
+// the grant it needs and proof that the named computer answered.
+const reads = {
+  async todos(viewer: Viewer, owner: string) {
+    const rows = (await threadTodos(viewer, undefined, owner)).get(6) as Map<number, unknown>[];
+    expect(rows.map(row => row.get(6))).toEqual(["Card on " + owner]);
+  },
+  async card(viewer: Viewer, owner: string) {
+    const rows = (await threadTodos(viewer, thread, owner)).get(6) as Map<number, unknown>[];
+    expect(rows.map(row => row.get(1))).toEqual(["card"]);
+  },
+  async targets(viewer: Viewer, owner: string) {
+    const rows = (await projectTargets(viewer, owner)).get(6) as Map<number, unknown>[];
+    expect(rows.map(row => row.get(2))).toEqual(["Scratch", expect.stringContaining(owner)]);
+  },
+  async check(viewer: Viewer, owner: string) {
+    // The client reports a refusal as no result. Ask the wire directly.
+    const scope = tuple("exact", "summary", tuple(thread.id, thread.backend), tuple("github", "acme", "app", 7));
+    await viewer.read("collection.read", tuple(1, scope, undefined, 1), owner);
+    expect((await selectedReview(viewer, thread, review, owner))?.observed).toBe(observedAt);
+  },
+};
+const writes = {
+  create: (viewer: Viewer, owner: string, n: number) =>
+    createThreadDispatch(owner, requestId(n), 1, "codex", undefined, undefined, "thread " + n)
+      .then(params => viewer.read("command.dispatch", params, owner)),
+  dismiss: (viewer: Viewer, owner: string, n: number) =>
+    todoResolveDispatch(owner, thread, requestId(n), 1, "card", 1).then(params => viewer.read("command.dispatch", params, owner)),
+};
+
 const who = fc.constantFrom(0 as const, 1 as const);
 const level = fc.constantFrom<Grant>(0, 3, 7);
 const step = fc.oneof(
   { weight: 4, arbitrary: fc.record({ kind: fc.constant("read" as const), who }) },
   { weight: 4, arbitrary: fc.record({ kind: fc.constant("send" as const), who, again: fc.boolean() }) },
+  { weight: 4, arbitrary: fc.record({ kind: fc.constant("look" as const), who, at: fc.constantFrom("todos" as const, "card" as const, "targets" as const, "check" as const) }) },
+  { weight: 4, arbitrary: fc.record({ kind: fc.constant("act" as const), who, does: fc.constantFrom("create" as const, "dismiss" as const), again: fc.boolean() }) },
   { weight: 2, arbitrary: fc.record({ kind: fc.constant("grant" as const), who, side: fc.constantFrom("gateway" as const, "owner" as const), level }) },
-  { weight: 2, arbitrary: fc.record({ kind: fc.constant("link" as const), who, version: fc.constantFrom(0, 4, 5) }) },
+  { weight: 2, arbitrary: fc.record({ kind: fc.constant("link" as const), who, version: fc.constantFrom(0, 4, 5, 6, 7) }) },
   { weight: 1, arbitrary: fc.record({ kind: fc.constant("phone" as const), scopes: fc.constantFrom(3n, 7n, 15n) }) },
 );
 type Step = typeof step extends fc.Arbitrary<infer T> ? T : never;
@@ -189,22 +253,25 @@ async function run(steps: readonly Step[]) {
   const links = await Promise.all(t.owners.map(async owner => {
     t.gateway.grants.set(owner.id, 7);
     owner.grants.set(t.gateway.id, 7);
-    return link(t.gateway, owner, 5);
+    return link(t.gateway, owner, 7);
   }));
   const model = {
-    scopes: 7n,
-    owners: [0, 1].map(() => ({ version: 5, gateway: 7 as Grant, owner: 7 as Grant, sent: [] as number[] })),
+    scopes: 15n,
+    owners: [0, 1].map(() => ({ version: 7, gateway: 7 as Grant, owner: 7 as Grant, sent: [] as number[],
+      create: [] as number[], dismiss: [] as number[] })),
   };
   let active = await phone(t.gateway, t.reads, model.scopes);
   let sequence = 0;
-  const expected = (index: 0 | 1, need: 3 | 7) => {
+  const expected = (index: 0 | 1, need: 3 | 7 | 15, version = 5) => {
     const owner = model.owners[index]!;
     // This phone's own limits come first. They reveal nothing about an owner.
     if ((Number(model.scopes) & need) !== need) return E.ERR_SCOPE_DENIED;
     // A computer this gateway may not list looks like one that is not there.
     if (!owner.version || (owner.gateway & 3) !== 3) return E.ERR_PEER_OFFLINE;
     const grant = owner.gateway & owner.owner;
-    return owner.version >= 5 && (grant & need) === need ? 0 : E.ERR_SCOPE_DENIED;
+    // Two computers have no separate right to start a thread or run a card.
+    // Turn control covers those, as it does between their desktops.
+    return owner.version >= version && (grant & need & 7) === (need & 7) ? 0 : E.ERR_SCOPE_DENIED;
   };
   for (const action of steps) {
     if (action.kind === "phone") {
@@ -229,6 +296,15 @@ async function run(steps: readonly Step[]) {
         const page = readHistory(active.viewer, { ...thread, remote: owner.id });
         expect(await code(page), JSON.stringify(action)).toBe(want);
         if (!want) expect(transcriptItems((await page).get(1))[0]!.get(3)).toBe("Hello from " + owner.id);
+      } else if (action.kind === "look") {
+        expect(await code(reads[action.at](active.viewer, owner.id)), JSON.stringify(action)).toBe(expected(index, 3, 7));
+      } else if (action.kind === "act") {
+        const done = row[action.does];
+        const repeat = action.again && done.length;
+        const n = repeat ? done.at(-1)! : ++sequence;
+        const want = expected(index, 15, 7);
+        expect(await code(writes[action.does](active.viewer, owner.id, n)), JSON.stringify(action)).toBe(want);
+        if (!want && !repeat) done.push(n);
       } else {
         const repeat = action.again && row.sent.length;
         const n = repeat ? row.sent.at(-1)! : ++sequence;
@@ -240,14 +316,19 @@ async function run(steps: readonly Step[]) {
       }
     }
     // No refusal, repeat or reconnect ever adds a turn, on any computer.
-    expect(t.gateway.submitted).toEqual([]);
+    expect([t.gateway.submitted, t.gateway.created, t.gateway.dismissed]).toEqual([[], [], []]);
     t.owners.forEach((owner, i) => expect(owner.submitted).toEqual(model.owners[i]!.sent.map(n => "reply " + n)));
+    t.owners.forEach((owner, i) => {
+      expect(owner.created).toEqual(model.owners[i]!.create.map(n => "thread " + n));
+      expect(owner.dismissed).toEqual(model.owners[i]!.dismiss.map(() => owner.id));
+    });
     // The list promises exactly what a call would then allow.
     const access = t.gateway.connectBridge.threadAccess(active.session);
     t.owners.forEach((owner, i) => {
       const { version, gateway } = model.owners[i]!;
       const grant = version >= 5 ? gateway & Number(model.scopes) & 7 : 0;
       expect(access.get(owner.id) ?? 0).toBe(grant);
+      if (grant) expect(t.gateway.connectBridge.ownerVersion(active.session, owner.id)).toBe(version);
     });
   }
   active.close();
@@ -272,21 +353,41 @@ it("reaches a thread only where every authority allows it, and sends each reply 
         { kind: "send", who, again: true }, { kind: "link", who, version: 5 }, { kind: "send", who, again: true },
         { kind: "link", who, version: 4 }, { kind: "read", who },
       ])],
+      // Every action, then the same requests again after a reconnect.
+      [both(who => [
+        { kind: "look", who, at: "todos" }, { kind: "look", who, at: "card" }, { kind: "look", who, at: "targets" },
+        { kind: "look", who, at: "check" }, { kind: "act", who, does: "create", again: false },
+        { kind: "act", who, does: "dismiss", again: false }, { kind: "link", who, version: 0 },
+        { kind: "act", who, does: "create", again: true }, { kind: "link", who, version: 7 },
+        { kind: "act", who, does: "create", again: true }, { kind: "act", who, does: "dismiss", again: true },
+      ])],
+      // A computer on the previous build keeps threads and replies only.
+      [both(who => [
+        { kind: "link", who, version: 5 }, { kind: "read", who }, { kind: "send", who, again: false },
+        { kind: "look", who, at: "todos" }, { kind: "act", who, does: "create", again: false },
+      ])],
+      // Read-only access on either side still shows cards and live checks.
+      [both(who => [
+        { kind: "grant", who, side: "owner", level: 3 }, { kind: "look", who, at: "todos" }, { kind: "look", who, at: "check" },
+        { kind: "act", who, does: "dismiss", again: false }, { kind: "grant", who, side: "owner", level: 7 },
+        { kind: "phone", scopes: 3n }, { kind: "look", who, at: "targets" }, { kind: "act", who, does: "create", again: false },
+        { kind: "phone", scopes: 7n }, { kind: "act", who, does: "create", again: false }, { kind: "phone", scopes: 15n },
+      ])],
       [[{ kind: "phone", scopes: 3n }, { kind: "read", who: 0 }, { kind: "send", who: 0, again: false },
         { kind: "read", who: 1 }, { kind: "phone", scopes: 15n }, { kind: "read", who: 1 }]],
     ],
   });
 }, 20000);
 
-async function connected() {
+async function connected(version = 7) {
   const t = await topology();
   const links = [];
   for (const owner of t.owners) {
     t.gateway.grants.set(owner.id, 7);
     owner.grants.set(t.gateway.id, 7);
-    links.push(await link(t.gateway, owner, 5));
+    links.push(await link(t.gateway, owner, version));
   }
-  return { ...t, links, active: await phone(t.gateway, t.reads, 7n) };
+  return { ...t, links, active: await phone(t.gateway, t.reads, 15n) };
 }
 
 it("tells the open thread about its own owner's changes, and about losing that owner", async () => {
@@ -389,25 +490,100 @@ it("keeps receipts apart when two gateways attest the same phone", async () => {
   expect(await code(lookup(active.viewer, owner!.id, 1))).toBe(0);
 });
 
-it("carries only reads, text replies and their receipts to another owner", async () => {
+it("starts a thread at most once when the owner drops, and repeats only the same request", async () => {
+  const { gateway, owners: [owner], links, active, refresh } = await connected();
+  const create = owner!.owner.createThread!;
+  owner!.owner.createThread = async request => {
+    const result = await create(request);
+    links[0]!.close();
+    return result;
+  };
+  expect(await code(writes.create(active.viewer, owner!.id, 1))).toBe(E.ERR_PEER_DISCONNECTED);
+  await link(gateway, owner!, 7);
+  refresh();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  // Reconnecting sent nothing. A second tap carries the first request ID.
+  expect(owner!.created).toEqual(["thread 1"]);
+  const receipt = await writes.create(active.viewer, owner!.id, 1);
+  expect((receipt.get(9) as Map<number, unknown>).get(1)).toBe("new-1");
+  expect(owner!.created).toEqual(["thread 1"]);
+});
+
+it("explains why another computer refused an action, and only to the phone it still serves", async () => {
+  const { owners: [owner], active } = await connected();
+  const stale = await todoResolveDispatch(owner!.id, thread, requestId(1), 1, "card", 9);
+  await expect(active.viewer.read("command.dispatch", stale, owner!.id))
+    .rejects.toMatchObject({ code: E.ERR_CONFLICT, detail: "This to-do changed. Refresh and try again." });
+  expect(owner!.dismissed).toEqual([]);
+});
+
+it("runs nothing once the owner narrows access during an action", async () => {
+  const { gateway, owners: [owner], active, refresh } = await connected();
+  owner!.owner.backends = async () => {
+    owner!.grants.set(gateway.id, 3);
+    refresh();
+    return [{ id: "codex", label: "Codex" }];
+  };
+  expect(await code(writes.create(active.viewer, owner!.id, 1))).toBe(E.ERR_SCOPE_DENIED);
+  expect(owner!.created).toEqual([]);
+});
+
+it.each([5, 6])("keeps threads and replies through a gateway on CONNECT v%i", async version => {
+  const { gateway, reads, owners: [owner] } = await connected();
+  const { viewer, session } = await phone(gateway, reads, 15n, undefined, true, version);
+  expect([viewer.routing, viewer.actions]).toEqual([true, false]);
+  expect(await code(readHistory(viewer, { ...thread, remote: owner!.id }))).toBe(0);
+  expect(await code(send(viewer, owner!.id, 1))).toBe(0);
+  // The phone never sends an older gateway a call it does not know.
+  await expect(threadTodos(viewer, undefined, owner!.id)).rejects.toThrow("Invalid PWF3 value");
+  expect(gateway.connectBridge.ownerVersion(session, owner!.id)).toBe(version);
+});
+
+it.each([5, 6])("runs no action on a computer on CONNECT v%i", async version => {
+  const { gateway, owners: [owner], active: { viewer, session } } = await connected(version);
+  expect(viewer.actions).toBe(true);
+  expect(gateway.connectBridge.ownerVersion(session, owner!.id)).toBe(version);
+  expect(await code(readHistory(viewer, { ...thread, remote: owner!.id }))).toBe(0);
+  expect(await code(threadTodos(viewer, undefined, owner!.id))).toBe(E.ERR_SCOPE_DENIED);
+  expect(await code(writes.create(viewer, owner!.id, 1))).toBe(E.ERR_SCOPE_DENIED);
+  expect(owner!.created).toEqual([]);
+});
+
+it("refuses every other operation for another owner", async () => {
   const { owners: [owner], active, reads, gateway } = await connected();
-  const refused = [
-    createThreadDispatch(owner!.id, requestId(1), 1, "codex"),
-    todoResolveDispatch(owner!.id, thread, requestId(2), 1, "todo", 1),
+  const key = tuple(thread.id, thread.backend);
+  const refused: [string, ReturnType<typeof tuple>][] = [
     // Another owner's command cannot be addressed through this route.
-    turnDispatch(ownerIds[1], tuple(thread.id, thread.backend), requestId(3), 1, "Wrong owner"),
+    ["command.dispatch", await turnDispatch(ownerIds[1], key, requestId(3), 1, "Wrong owner")],
+    ["command.dispatch", await createThreadDispatch(ownerIds[1], requestId(4), 1, "codex")],
+    ["command.receipt", tuple("thread.rename", owner!.id, requestId(5), key)],
+    // Lists come from the gateway's view, and queues are not served to phones.
+    ["collection.read", tuple(1, tuple("lens", "summary", tuple("inventory")), undefined, 50)],
+    ["collection.read", tuple(1, tuple("gateway", "summary"), undefined, 50)],
+    ["collection.read", tuple(1, tuple("exact", "summary", key), undefined, 1)],
+    ["collection.read", tuple(2, tuple("children", "/work"), undefined, 50)],
+    ["collection.read", tuple(11, tuple("project", "/work"), undefined, 50)],
   ];
-  for (const params of refused) {
-    expect(await code(active.viewer.read("command.dispatch", await params, owner!.id))).toBe(E.ERR_SCOPE_DENIED);
+  // Hand the gateway raw frames, past every check in the phone's own client.
+  const sent = vi.spyOn(active.session, "send").mockImplementation(() => {});
+  for (const [index, [method, params]] of refused.entries()) {
+    const streamId = 200001 + index * 2;
+    await reads.handle({ lane: 2, streamId, frameType: 1, flags: 0, payload: encodeCbor(tuple(method, 5000, params,
+      undefined, tuple(owner!.id, [active.user.id], 15))) }, new AbortController().signal, active.session);
+    const reply = sent.mock.calls.map(([frame]) => frame).find(frame => frame.streamId === streamId);
+    expect([reply?.frameType, reply && (decodeCbor(reply.payload) as unknown as { value: Map<number, unknown> }).value.get(1)],
+      method + " " + index).toEqual([3, E.ERR_SCOPE_DENIED]);
   }
+  sent.mockRestore();
   // A stranger and a computer that is not connected are indistinguishable.
   const unknown = "00000000-0000-4000-8000-00000000000a";
   expect(await code(readHistory(active.viewer, { ...thread, remote: unknown }))).toBe(E.ERR_PEER_OFFLINE);
+  expect(await code(threadTodos(active.viewer, undefined, unknown))).toBe(E.ERR_PEER_OFFLINE);
   expect(await code(readHistory(active.viewer, { ...thread, remote: gatewayId }))).toBe(E.ERR_SCOPE_DENIED);
   // A phone that never passed the gateway's verified ingress cannot route.
-  const unverified = await phone(gateway, reads, 7n, undefined, false);
+  const unverified = await phone(gateway, reads, 15n, undefined, false);
   expect(unverified.viewer.routing).toBe(false);
-  expect(owner!.submitted).toEqual([]);
+  expect([owner!.submitted, owner!.created, owner!.dismissed]).toEqual([[], [], []]);
 });
 
 it("refuses a phone origin the authenticated gateway did not attest", async () => {

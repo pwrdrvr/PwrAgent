@@ -140,6 +140,7 @@ jobs:
             const iosClientInputs = new Set([
               "packages/federation/relay/viewer.ts",
               "packages/federation/src/connect.ts",
+              "packages/federation/src/pwf3-transport/connect-route.ts",
               "packages/federation/src/pwf3/cbor-values.ts",
               "packages/shared/src/codex-async-questions.ts",
               "packages/shared/src/codex-git-action-directives.ts",

@@ -1,0 +1,681 @@
+import { createHash } from "node:crypto";
+import { hostId } from "@pwragent/federation/connect";
+import { encodeCbor, failure } from "@pwragent/federation/pwf3/cbor";
+import type { Read } from "@pwragent/federation/pwf3-navigation/rpc";
+import { record, string, tuple } from "@pwragent/federation/pwf3-navigation/wire";
+import { findLocalNavigationThread, type NavigationQueryIndex as Inventory } from "@pwragent/owner-core/navigation-query-projection";
+import type { CollectionSources } from "@pwragent/owner-core/pwf3-collection-service";
+import { isAppServerBackendKind, type NavigationThreadSummary, type PrSummary } from "@pwragent/shared/contracts/navigation";
+import type { AppServerBackendKind, ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
+import { Pwf3CollectionId as Id, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import {
+  forgeMergeMethods,
+  settleMergeMethod,
+  threadTodoCiDeploymentReviewRequest,
+  threadTodoSeenExecutionMode,
+  threadTodoSeenNativeAccessMode,
+  type ThreadTodo,
+  type ThreadTodoMergeMethod,
+} from "@pwragent/shared/contracts/thread-todos";
+import { formatDirectoryDisplayLabel, SCRATCH_WORKSPACE_LABEL } from "@pwragent/shared/directory-navigation";
+import { createCollectionService, projectCollection } from "../app-server/pwf3-collection-service";
+import { prSummariesEqual } from "../app-server/thread-pull-request-summaries";
+import { ThreadTodoError } from "../thread-todos/thread-todo-service";
+import { boundedText, threadRow } from "./connect-inventory";
+import { refusal, refusalCode, type ConnectCaller } from "./connect-threads";
+
+// The phone has no general-purpose owner projection. Bind only the snapshot
+// from the local inventory that this request was authorized to see.
+export const deniedSources = {} as CollectionSources;
+for (const id of Object.values(Id)) {
+  deniedSources[id] = () => {
+    throw Object.assign(new Error("Collection unavailable"), { code: E.ERR_SCOPE_DENIED });
+  };
+}
+
+type Observation = { pr: PrSummary; fetchedAt: number };
+
+export interface ConnectBackendChoice {
+  id: AppServerBackendKind;
+  label: string;
+  defaultModel?: string;
+}
+
+export interface ConnectTodoStartedThread {
+  backend: string;
+  threadId: string;
+  instanceId?: string;
+  instanceLabel?: string;
+  setupFailure?: string;
+}
+
+export interface ConnectTodoPort {
+  list(thread?: { backend: AppServerBackendKind; threadId: string }): Promise<readonly ThreadTodo[]> | readonly ThreadTodo[];
+  isRunning?(id: string): boolean;
+  defaultMergeMethod?(): ThreadTodoMergeMethod;
+  projectMergeMethod?(projectKey: string): ThreadTodoMergeMethod | undefined;
+  runAction(request: {
+    id: string;
+    backend: AppServerBackendKind;
+    threadId: string;
+    revision: number;
+    actionId: string;
+    start?: {
+      model: string;
+      promptHash: Uint8Array;
+      executionMode: "inherit" | "default" | "auto" | "full-access";
+      nativeAccessMode?: string;
+    };
+  }): Promise<{ updatedAt: number; startedThread?: ConnectTodoStartedThread; result?: string }>;
+  resolve(request: {
+    id: string;
+    backend: AppServerBackendKind;
+    threadId: string;
+    revision: number;
+    status: "done" | "dismissed";
+  }): Promise<{ updatedAt: number }>;
+  check(request: {
+    id: string;
+    stepId: string;
+    backend: AppServerBackendKind;
+    threadId: string;
+    revision: number;
+    checked: boolean;
+  }): Promise<{ updatedAt: number }>;
+  approveCi(request: {
+    id: string;
+    backend: AppServerBackendKind;
+    threadId: string;
+    revision: number;
+    url: string;
+  }): Promise<{ updatedAt: number; result?: string }>;
+}
+
+/** This computer's own to-dos, launch targets and forge status. */
+export interface ConnectActionsPort {
+  index(signal: AbortSignal): Promise<Inventory>;
+  canonicalReview(pr: PrSummary, signal: AbortSignal): Promise<PrSummary | undefined>;
+  verify?(thread: NavigationThreadSummary, pr: PrSummary, signal: AbortSignal): Promise<Observation | undefined>;
+  backends?(): Promise<readonly ConnectBackendChoice[]> | readonly ConnectBackendChoice[];
+  createThread?(request: {
+    backend: AppServerBackendKind;
+    projectKey?: string;
+    cwd?: string;
+    model?: string;
+    title?: string;
+  }): Promise<{ backend: AppServerBackendKind; threadId: string; executionMode: ThreadExecutionMode }>;
+  todos?: ConnectTodoPort;
+}
+
+const actionTags = ["thread.create", "todo.action", "todo.resolve", "todo.check", "todo.deploy"] as const;
+export type ConnectActionTag = typeof actionTags[number];
+export function isConnectAction(tag: unknown): tag is ConnectActionTag {
+  return (actionTags as readonly unknown[]).includes(tag);
+}
+
+const maxReceipts = 128;
+const maxReceiptCallers = 64;
+
+type CachedCommand = {
+  hash: Buffer;
+  snapshot: Map<number, DetCbor>;
+};
+
+const TODO_PRIORITY: Record<string, number> = {
+  start_review: 1,
+  merge_pull_request: 2,
+  approve_ci: 3,
+  start_thread: 4,
+  send_message: 5,
+  mark_dependency_done: 6,
+  add_forge_hands_off_rule: 7,
+};
+
+function sameReview(left: PrSummary, right: PrSummary) {
+  return left.url === right.url && left.provider === right.provider && left.org === right.org
+    && left.repo === right.repo && left.number === right.number;
+}
+
+function sameStatus(left: PrSummary, right: PrSummary) {
+  return left.baseSha === right.baseSha && prSummariesEqual([left], [right]);
+}
+
+function attachment(thread: NavigationThreadSummary, key: ReturnType<typeof record>) {
+  return thread.prs?.slice(0, 8).find(pr => pr.provider === key.get(1) && pr.org === key.get(2)
+    && pr.repo === key.get(3) && pr.number === key.get(4));
+}
+
+export function opaqueConnectProjectKey(dirKey: string): string {
+  return "proj:" + createHash("sha256").update(dirKey, "utf8").digest("base64url").slice(0, 22);
+}
+
+function approvableCiEntries(todo: ThreadTodo) {
+  return (todo.ciApprovals ?? [])
+    .filter(entry =>
+      entry.environments.length > 0
+      && Buffer.byteLength(entry.url, "utf8") <= 512
+      && Boolean(threadTodoCiDeploymentReviewRequest(todo, entry)))
+    .slice(0, 8);
+}
+
+function connectTodoActionType(todo: ThreadTodo): string | undefined {
+  if (todo.action) return todo.action.type;
+  if (approvableCiEntries(todo).length) return "approve_ci";
+  return undefined;
+}
+
+function mergeLabel(method: ThreadTodoMergeMethod) {
+  return method === "squash" ? "Squash & merge" : method === "rebase" ? "Rebase & merge" : "Merge PR";
+}
+
+function formatTodoAction(todo: ThreadTodo, todos: ConnectTodoPort) {
+  const action = todo.action;
+  if (!action) {
+    const approvals = approvableCiEntries(todo);
+    if (!approvals.length) return undefined;
+    const rows = approvals.map(entry => tuple(
+      entry.url,
+      boundedText(entry.repository, 160),
+      BigInt(entry.runId),
+      entry.ref ? boundedText(entry.ref, 160) : undefined,
+      entry.environments.slice(0, 16).map(env => boundedText(env, 100)),
+    ));
+    return tuple("approve_ci", "Approve GHA", undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, rows);
+  }
+  if (action.type === "start_review") {
+    return tuple("start_review", "Start review", action.pullRequest ? boundedText(action.pullRequest, 240) : undefined);
+  }
+  if (action.type === "merge_pull_request") {
+    const projectKey = todo.targetProject?.key ?? todo.sourceProject?.key;
+    const method = settleMergeMethod({
+      offered: forgeMergeMethods(action.pullRequest.includes("/-/merge_requests/") ? "gitlab" : "github"),
+      remembered: projectKey ? todos.projectMergeMethod?.(projectKey) : undefined,
+      fallback: todos.defaultMergeMethod?.(),
+    });
+    return tuple("merge_pull_request", mergeLabel(method), boundedText(action.pullRequest, 240), method);
+  }
+  if (action.type === "start_thread") {
+    const preview = boundedText(action.prompt, 1000);
+    // Only emit promptHash when the phone receives the entire prompt verbatim;
+    // truncated prompts must be reviewed and started on desktop.
+    const promptHash = preview === action.prompt
+      ? createHash("sha256").update(action.prompt, "utf8").digest()
+      : undefined;
+    const executionMode = threadTodoSeenExecutionMode(action);
+    const nativeMode = threadTodoSeenNativeAccessMode(action);
+    return tuple("start_thread", "Start thread", undefined, undefined,
+      preview, promptHash,
+      action.backend ?? todo.dispatchDefaults?.thread.backend,
+      action.title ? boundedText(action.title, 160) : undefined,
+      executionMode, nativeMode);
+  }
+  if (action.type === "send_message") {
+    return tuple("send_message", "Send message", undefined, undefined,
+      boundedText(action.prompt, 1000), undefined,
+      action.target.backend,
+      action.target.title ? boundedText(action.target.title, 160) : undefined);
+  }
+  if (action.type === "mark_dependency_done") {
+    return tuple("mark_dependency_done", "Mark done");
+  }
+  if (action.type === "add_forge_hands_off_rule") {
+    return tuple("add_forge_hands_off_rule", "Add rule", boundedText(action.repository, 240));
+  }
+  return undefined;
+}
+
+function todoRow(todo: ThreadTodo, thread: NavigationThreadSummary, todos: ConnectTodoPort) {
+  const projectLabel = todo.targetProject?.label ?? todo.sourceProject?.label;
+  const action = formatTodoAction(todo, todos);
+  const githubOnlyNote = !action && todo.ciApprovals?.length
+    ? ["Review on GitHub:", ...todo.ciApprovals.slice(0, 2).map(e => e.url)].join(" ")
+    : undefined;
+  const detailText = [todo.detail, githubOnlyNote].filter(Boolean).join("\n") || undefined;
+  const steps = todo.items?.length
+    ? todo.items.slice(0, 32).map(step => tuple(step.id, boundedText(step.text, 300), step.checked, step.prerequisite || undefined))
+    : undefined;
+  return tuple(
+    todo.id,
+    todo.backend,
+    todo.threadId,
+    thread.title ? boundedText(thread.title, 160) : undefined,
+    projectLabel ? boundedText(projectLabel, 100) : undefined,
+    boundedText(todo.title, 200),
+    detailText ? boundedText(detailText, 1000) : undefined,
+    todo.kind,
+    BigInt(todo.updatedAt),
+    todo.error ? boundedText(todo.error, 400) : undefined,
+    todos.isRunning?.(todo.id) || undefined,
+    action,
+    steps,
+  );
+}
+
+function buildLocalThreadLookup(index: Inventory): (backend: string, threadId: string) => NavigationThreadSummary | undefined {
+  // For multi-todo scans on unaccelerated snapshots, avoid O(M * N) findLast scans.
+  let map: Map<string, NavigationThreadSummary> | undefined;
+  return (backend, threadId) => {
+    if (!map) {
+      map = new Map();
+      for (const thread of index.threads) {
+        if (!thread.federation) map.set(`${thread.source}\0${thread.id}`, thread);
+      }
+    }
+    return isAppServerBackendKind(backend) ? map.get(`${backend}\0${threadId}`) : undefined;
+  };
+}
+
+/** What a caller learns when an action fails. The message is for its operator. */
+export function actionRefusal(error: unknown): { code: E; message?: string } {
+  const message = error instanceof Error ? boundedText(error.message, 240) : undefined;
+  if (error instanceof ThreadTodoError) {
+    return { message, code: error.code === "conflict" ? E.ERR_CONFLICT
+      : error.code === "not_found" ? E.ERR_RESOURCE_NOT_FOUND : E.ERR_INVALID_REQUEST };
+  }
+  if (error instanceof Error && "wireCode" in error && typeof error.wireCode === "number") {
+    return { code: error.wireCode as E, message };
+  }
+  // A plain refusal states its code. Its text is for logs, not the phone.
+  if (error instanceof Error && "code" in error && typeof error.code === "number") return { code: refusalCode(error) };
+  return { code: E.ERR_INVALID_REQUEST, message };
+}
+
+function todoRevisionBytes(updatedAt: number): Buffer {
+  const bytes = Buffer.alloc(16);
+  bytes.writeBigUInt64BE(BigInt(Math.max(0, Math.trunc(updatedAt))), 0);
+  return bytes;
+}
+
+function parseTodoRevisionMs(value: unknown): number | undefined {
+  if (!(value instanceof Uint8Array) || value.length !== 16) return undefined;
+  for (let i = 8; i < 16; i++) if (value[i] !== 0) return undefined;
+  const view = new DataView(value.buffer, value.byteOffset, value.byteLength);
+  const ms = Number(view.getBigUint64(0));
+  return Number.isSafeInteger(ms) && ms >= 0 ? ms : undefined;
+}
+
+function makeReceiptSnapshot(params: {
+  requestId: string;
+  localId: string;
+  hash: Buffer;
+  tag: string;
+  target: ReadonlyMap<number, DetCbor>;
+  result?: Map<number, DetCbor>;
+  acceptedAt: number;
+  updatedAt: number;
+}) {
+  const snapshot = tuple(
+    params.requestId,
+    params.localId,
+    params.hash,
+    "completed",
+    params.acceptedAt,
+    params.updatedAt,
+    params.updatedAt + 3600_000,
+    undefined,
+    params.result,
+    "completed",
+    params.tag,
+    params.target,
+  );
+  const epoch = createHash("sha256").update(encodeCbor(snapshot)).digest().readBigUInt64BE();
+  snapshot.set(13, tuple(epoch, 0n));
+  return snapshot;
+}
+
+type Collection = Parameters<Read>[0];
+
+/**
+ * What an owner lets a phone do beyond reading and replying to threads. The
+ * same code serves a phone paired here and one that a trusted gateway attests.
+ */
+export class ConnectActions {
+  private readonly verifying = new Map<string, { pr: PrSummary; result: Promise<Observation | undefined> }>();
+  private readonly collections = createCollectionService();
+  // Bounded per caller. A busy phone never evicts another one's receipts,
+  // which would let that phone's retry run a second time.
+  private readonly receipts = new Map<string, Map<string, CachedCommand>>();
+  private readonly inFlight = new Map<string, { hash: Buffer; promise: Promise<Map<number, DetCbor>> }>();
+
+  /** An action reports the thread it changed, or nothing for the whole list. */
+  constructor(private readonly port: ConnectActionsPort,
+    private readonly changed: (backend?: string, threadId?: string) => void) {}
+
+  private async inventory(signal: AbortSignal) {
+    const index = await this.port.index(signal);
+    signal.throwIfAborted();
+    return index;
+  }
+
+  // A selection can only refresh a URL already attached by this owner.
+  // Coalesce duplicate taps across phones. Keep a slot until the provider
+  // settles even if a viewer times out or leaves the screen.
+  private async verify(thread: NavigationThreadSummary, pr: PrSummary, signal: AbortSignal) {
+    const key = JSON.stringify([thread.source, thread.id, pr.url]);
+    const active = this.verifying.get(key);
+    // A second viewer must not join a lookup started against older status.
+    if (active && !sameStatus(active.pr, pr)) return;
+    let pending = active?.result;
+    if (!pending) {
+      if (!this.port.verify || this.verifying.size >= 4) return;
+      pending = this.port.verify(thread, pr, AbortSignal.timeout(7000))
+        .catch(() => undefined).finally(() => this.verifying.delete(key));
+      this.verifying.set(key, { pr, result: pending });
+    }
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(7000)]);
+    return new Promise<Observation | undefined>(resolve => {
+      const finish = () => resolve(undefined);
+      deadline.addEventListener("abort", finish, { once: true });
+      void pending.then(result => {
+        deadline.removeEventListener("abort", finish);
+        resolve(result);
+      });
+    });
+  }
+
+  // Selectable projects, Scratch and providers for a new thread.
+  async projects(caller: ConnectCaller, request: Collection, abort: AbortSignal, page: Parameters<Read>[2]) {
+    const [index, backends] = await Promise.all([
+      this.inventory(abort),
+      Promise.resolve(this.port.backends?.() ?? []),
+    ]);
+    abort.throwIfAborted();
+    const seen = new Set<string>();
+    const dirs = (index.directories ?? [])
+      .filter(dir => dir.kind !== "unlinked" && dir.kind !== "workspace"
+        && dir.localAvailability !== "unconfigured" && Boolean(dir.path))
+      .map(dir => ({
+        key: opaqueConnectProjectKey(dir.key),
+        label: formatDirectoryDisplayLabel(dir) || dir.label || "Project",
+        defaultBackend: undefined as string | undefined,
+      }))
+      .filter(dir => {
+        if (seen.has(dir.key)) return false;
+        seen.add(dir.key);
+        return true;
+      })
+      .sort((a, b) => a.label.localeCompare(b.label));
+    const rows = [
+      tuple("scratch", SCRATCH_WORKSPACE_LABEL, "scratch"),
+      ...dirs.slice(0, 199).map(dir => tuple(dir.key, boundedText(dir.label, 100), "project", dir.defaultBackend)),
+    ];
+    const backendRows = backends.slice(0, 32).map(b => tuple(b.id, boundedText(b.label, 64), b.defaultModel));
+    const metadata = tuple(backendRows, backends[0]?.id);
+    const snapshot = projectCollection(rows, 1n, undefined, { scope: tuple("roots"), metadata });
+    abort.throwIfAborted();
+    if (!caller.allows(3n)) return failure(E.ERR_SCOPE_DENIED);
+    return this.collections.read("connect:" + caller.receipts, request, {
+      ...deniedSources,
+      [Id.PROJECT_DIRS]: () => ({
+        ...snapshot, epoch: Buffer.from(snapshot.revision).readBigUInt64BE(), seq: 0n,
+      }),
+    }, page, true);
+  }
+
+  // Open to-do cards, for one thread or for every thread on this computer.
+  // CollectionRpc unwraps `tuple("thread", threadKey)` to `threadKey`.
+  async todos(caller: ConnectCaller, request: Collection, abort: AbortSignal, page: Parameters<Read>[2]) {
+    const scope = request.scope_params;
+    if (!(scope instanceof Map) || !this.port.todos) return failure(E.ERR_SCOPE_DENIED);
+    const index = await this.inventory(abort);
+    let list: readonly ThreadTodo[];
+    if (scope.get(1) === "feed" && scope.get(2) === "connect") {
+      list = await this.port.todos.list();
+    } else {
+      const key = scope.get(1) === "thread" ? record(scope.get(2)) : scope;
+      if (key.size !== 2 || typeof key.get(1) !== "string" || typeof key.get(2) !== "string") {
+        return failure(E.ERR_SCOPE_DENIED);
+      }
+      const threadId = string(key.get(1));
+      const backend = string(key.get(2));
+      if (!isAppServerBackendKind(backend) || !findLocalNavigationThread(index, backend, threadId)) {
+        return failure(E.ERR_SCOPE_DENIED);
+      }
+      list = await this.port.todos.list({ backend, threadId });
+    }
+    abort.throwIfAborted();
+    const lookupThread = list.length > 4
+      ? buildLocalThreadLookup(index)
+      : (b: string, id: string) => findLocalNavigationThread(index, b, id);
+    const openTodos: Array<{ item: ThreadTodo; thread: NavigationThreadSummary }> = [];
+    for (const item of list) {
+      if (item.status !== "open") continue;
+      const thread = lookupThread(item.backend, item.threadId);
+      if (thread) openTodos.push({ item, thread });
+    }
+    openTodos.sort((a, b) => {
+      const pa = TODO_PRIORITY[connectTodoActionType(a.item) ?? ""] ?? 99;
+      const pb = TODO_PRIORITY[connectTodoActionType(b.item) ?? ""] ?? 99;
+      if (pa !== pb) return pa - pb;
+      return b.item.updatedAt - a.item.updatedAt || a.item.id.localeCompare(b.item.id);
+    });
+    const rows = openTodos.slice(0, 100).map(({ item, thread }) => todoRow(item, thread, this.port.todos!));
+    const snapshot = projectCollection(rows, 1n);
+    abort.throwIfAborted();
+    if (!caller.allows(3n)) return failure(E.ERR_SCOPE_DENIED);
+    return this.collections.read("connect:" + caller.receipts, request, {
+      ...deniedSources,
+      [Id.THREAD_TODOS]: () => ({
+        ...snapshot, epoch: Buffer.from(snapshot.revision).readBigUInt64BE(), seq: 0n,
+      }),
+    }, page, true);
+  }
+
+  // Check one attached review with its forge. Never fetches any other URL.
+  async review(caller: ConnectCaller, request: Collection, abort: AbortSignal, page: Parameters<Read>[2]) {
+    const scope = record(request.scope_params);
+    const key = record(scope.get(3)), selector = record(scope.get(4));
+    const thread = findLocalNavigationThread(await this.inventory(abort), string(key.get(2)), string(key.get(1)));
+    const linked = thread && attachment(thread, selector);
+    if (!linked) return failure(E.ERR_SCOPE_DENIED);
+    // The navigation index can stay unchanged across registry updates.
+    const before = await this.port.canonicalReview(linked, abort);
+    abort.throwIfAborted();
+    if (!caller.allows(3n) || (before && !sameReview(before, linked))) return failure(E.ERR_SCOPE_DENIED);
+    const observation = before && await this.verify(thread, before, abort);
+    const latest = await this.inventory(abort);
+    const current = findLocalNavigationThread(latest, thread.source, thread.id);
+    const attached = current && attachment(current, selector);
+    if (!current || !attached || attached.url !== linked.url) return failure(E.ERR_SCOPE_DENIED);
+    const after = await this.port.canonicalReview(attached, abort);
+    if (after && !sameReview(after, attached)) return failure(E.ERR_SCOPE_DENIED);
+    const valid = observation && before && after && sameStatus(before, after)
+      && sameReview(observation.pr, after);
+    const row = threadRow({ ...current, prs: [valid ? observation.pr : after ?? attached] }, latest,
+      latest.evaluatedAt ?? Date.now(), "exact");
+    const snapshot = projectCollection([row], 1n, undefined,
+      valid ? { scope, metadata: tuple(observation.fetchedAt) } : undefined);
+    abort.throwIfAborted();
+    if (!caller.allows(3n)) return failure(E.ERR_SCOPE_DENIED);
+    return this.collections.read("connect:" + caller.receipts, request, {
+      ...deniedSources, [Id.THREAD_LIST]: () => ({ ...snapshot, epoch: Buffer.from(snapshot.revision).readBigUInt64BE(), seq: 0n }),
+    }, page, true);
+  }
+
+  private remember(caller: string, key: string, entry: CachedCommand) {
+    const receipts = this.receipts.get(caller) ?? new Map<string, CachedCommand>();
+    // Keep the callers in order of use, and drop the least recent one.
+    this.receipts.delete(caller);
+    this.receipts.set(caller, receipts);
+    receipts.set(key, entry);
+    if (receipts.size > maxReceipts) receipts.delete(receipts.keys().next().value!);
+    if (this.receipts.size > maxReceiptCallers) this.receipts.delete(this.receipts.keys().next().value!);
+  }
+
+  /** Run one action at most once per request ID, or look up its receipt. */
+  async command(tag: ConnectActionTag, dispatch: boolean, args: ReturnType<typeof record>, caller: ConnectCaller) {
+    if (!caller.allows(15n) || args.get(2) !== caller.owner || args.has(dispatch ? 8 : 5)
+      || (tag === "thread.create" ? !this.port.createThread || !this.port.backends : !this.port.todos)) {
+      throw refusal(E.ERR_SCOPE_DENIED);
+    }
+    const requestId = string(args.get(3));
+    if (!hostId.test(requestId)) throw refusal(E.ERR_INVALID_REQUEST);
+    const target = record(args.get(dispatch ? 6 : 4));
+    // The receipt namespace covers every authority that attested the phone.
+    const cacheKey = `${caller.receipts}:${tag}:${requestId}`;
+    const existing = this.receipts.get(caller.receipts)?.get(cacheKey);
+    if (!dispatch) {
+      if (!existing) throw refusal(E.ERR_RESOURCE_NOT_FOUND);
+      return existing.snapshot;
+    }
+    const createdAt = args.get(4);
+    const hash = args.get(5);
+    const input = record(args.get(7));
+    const digest = createHash("sha256").update(encodeCbor(tuple(tag, caller.owner,
+      undefined, undefined, undefined, target, input))).digest();
+    if (!(hash instanceof Uint8Array) || !digest.equals(hash)
+      || typeof createdAt !== "number" || !Number.isSafeInteger(createdAt)) {
+      throw refusal(E.ERR_INVALID_REQUEST);
+    }
+    const pending = this.inFlight.get(cacheKey);
+    const known = existing ?? pending;
+    if (known && !known.hash.equals(digest)) throw refusal(E.ERR_CONFLICT);
+    if (existing) return existing.snapshot;
+    if (pending) return pending.promise;
+
+    // Decouple accepted in-flight mutation from the first stream's abort signal
+    // so an idempotent retry coalesced onto `inFlight` still settles cleanly.
+    const opSignal = AbortSignal.timeout(30_000);
+    const execute = async (): Promise<Map<number, DetCbor>> => {
+      const acceptedAt = Date.now();
+      if (tag === "thread.create") {
+        // Target must be this exact owner. Input may only specify backend,
+        // projectKey (or "scratch"), model, and optional title — never cwd or
+        // elevated executionMode.
+        if (target.size !== 1 || target.get(1) !== caller.owner) {
+          throw Object.assign(new Error("Owner target mismatch"), { wireCode: E.ERR_SCOPE_DENIED });
+        }
+        for (const key of input.keys()) {
+          if (key < 1 || key > 4) {
+            throw Object.assign(new Error("Disallowed thread creation option"), { wireCode: E.ERR_SCOPE_DENIED });
+          }
+        }
+        const backendRaw = string(input.get(1));
+        const availableBackends = await this.port.backends!();
+        opSignal.throwIfAborted();
+        if (!isAppServerBackendKind(backendRaw) || !availableBackends.some(b => b.id === backendRaw)) {
+          throw Object.assign(new Error("Selected provider is unavailable on this computer."), { wireCode: E.ERR_INVALID_REQUEST });
+        }
+        const projectKeyRaw = input.has(2) ? string(input.get(2)) : undefined;
+        const model = input.has(3) ? string(input.get(3)).trim() || undefined : undefined;
+        const title = input.has(4) ? string(input.get(4)).trim().slice(0, 200) || undefined : undefined;
+        let cwd: string | undefined;
+        let resolvedProjectKey: string | undefined;
+        if (projectKeyRaw && projectKeyRaw !== "scratch") {
+          const index = await this.inventory(opSignal);
+          const dir = (index.directories ?? []).find(candidate =>
+            opaqueConnectProjectKey(candidate.key) === projectKeyRaw && candidate.kind !== "unlinked" && candidate.kind !== "workspace"
+            && candidate.localAvailability !== "unconfigured" && Boolean(candidate.path));
+          if (!dir?.path) {
+            throw Object.assign(new Error("Selected project is unavailable on this computer."), { wireCode: E.ERR_SCOPE_DENIED });
+          }
+          cwd = dir.path;
+          resolvedProjectKey = dir.key;
+        }
+        if (!caller.allows(15n)) {
+          throw Object.assign(new Error("Send permission revoked"), { wireCode: E.ERR_SCOPE_DENIED });
+        }
+        const created = await this.port.createThread!({
+          backend: backendRaw,
+          projectKey: resolvedProjectKey,
+          cwd,
+          model,
+          title,
+        });
+        this.changed();
+        const result = tuple(created.threadId, created.backend, created.executionMode);
+        return makeReceiptSnapshot({
+          requestId, localId: caller.owner, hash: digest, tag, target, result, acceptedAt, updatedAt: Date.now(),
+        });
+      }
+
+      // All to-do commands must bind a verified local thread scope.
+      if (target.get(1) !== "thread") {
+        throw Object.assign(new Error("Thread target required"), { wireCode: E.ERR_SCOPE_DENIED });
+      }
+      const threadTuple = record(target.get(2));
+      const threadId = string(threadTuple.get(1));
+      const backendRaw = string(threadTuple.get(2));
+      if (!isAppServerBackendKind(backendRaw)) {
+        throw Object.assign(new Error("Invalid backend"), { wireCode: E.ERR_INVALID_REQUEST });
+      }
+      const index = await this.inventory(opSignal);
+      const thread = findLocalNavigationThread(index, backendRaw, threadId);
+      if (!thread || !caller.allows(15n)) {
+        throw Object.assign(new Error("Thread unavailable"), { wireCode: E.ERR_SCOPE_DENIED });
+      }
+      const itemId = string(input.get(1));
+      const revision = parseTodoRevisionMs(input.get(2));
+      if (revision === undefined) {
+        throw Object.assign(new Error("Invalid card revision"), { wireCode: E.ERR_INVALID_REQUEST });
+      }
+      const todos = this.port.todos!;
+      let result: Map<number, DetCbor>;
+      if (tag === "todo.resolve") {
+        const res = await todos.resolve({ id: itemId, backend: backendRaw, threadId, revision, status: "dismissed" });
+        result = tuple(todoRevisionBytes(res.updatedAt));
+      } else if (tag === "todo.check") {
+        const sep = itemId.indexOf(":");
+        const checked = input.get(3);
+        if (sep <= 0 || sep === itemId.length - 1 || typeof checked !== "boolean") {
+          throw Object.assign(new Error("Invalid checklist item"), { wireCode: E.ERR_INVALID_REQUEST });
+        }
+        const todoId = itemId.slice(0, sep);
+        const stepId = itemId.slice(sep + 1);
+        const res = await todos.check({ id: todoId, stepId, backend: backendRaw, threadId, revision, checked });
+        result = tuple(todoRevisionBytes(res.updatedAt));
+      } else if (tag === "todo.deploy") {
+        const url = string(input.get(3));
+        const res = await todos.approveCi({ id: itemId, backend: backendRaw, threadId, revision, url });
+        result = tuple(todoRevisionBytes(res.updatedAt));
+      } else {
+        const actionId = string(input.get(3));
+        let start: {
+          model: string;
+          promptHash: Uint8Array;
+          executionMode: "inherit" | "default" | "auto" | "full-access";
+          nativeAccessMode?: string;
+        } | undefined;
+        if (input.has(4)) {
+          const startRec = record(input.get(4));
+          const promptHash = startRec.get(3);
+          const executionMode = startRec.get(4);
+          if (!(promptHash instanceof Uint8Array) || promptHash.length !== 32
+            || (executionMode !== "inherit" && executionMode !== "default" && executionMode !== "auto" && executionMode !== "full-access")) {
+            throw Object.assign(new Error("Invalid start review payload"), { wireCode: E.ERR_INVALID_REQUEST });
+          }
+          start = {
+            model: string(startRec.get(1)),
+            promptHash,
+            executionMode,
+            nativeAccessMode: startRec.has(5) ? string(startRec.get(5)) : "none",
+          };
+        }
+        const res = await todos.runAction({ id: itemId, backend: backendRaw, threadId, revision, actionId, start });
+        const started = res.startedThread ? tuple(
+          res.startedThread.backend,
+          res.startedThread.threadId,
+          res.startedThread.instanceId,
+          res.startedThread.instanceLabel ? boundedText(res.startedThread.instanceLabel, 120) : undefined,
+          res.startedThread.setupFailure ? boundedText(res.startedThread.setupFailure, 500) : undefined,
+        ) : undefined;
+        result = tuple(todoRevisionBytes(res.updatedAt), started, res.result ? boundedText(res.result, 1000) : undefined);
+      }
+      this.changed(backendRaw, threadId);
+      return makeReceiptSnapshot({
+        requestId, localId: caller.owner, hash: digest, tag, target, result, acceptedAt, updatedAt: Date.now(),
+      });
+    };
+
+    const job = execute();
+    this.inFlight.set(cacheKey, { hash: digest, promise: job });
+    try {
+      const snapshot = await job;
+      this.remember(caller.receipts, cacheKey, { hash: digest, snapshot });
+      return snapshot;
+    } finally {
+      this.inFlight.delete(cacheKey);
+    }
+  }
+}

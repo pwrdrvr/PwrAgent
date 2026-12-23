@@ -35,6 +35,6 @@ const optionalSuffixes = new Map([
   ["domain.read/navigation.workspace", ["states/3", "git/4", "threadGitStates/16"]],
   ["domain.read/search.metadata", ["threadFilter/8"]],
   ["events.subscribe/command", ["durableFiles/4"]],
-  ["events.subscribe/dashboard", ["access/3", "name/4"]],
+  ["events.subscribe/dashboard", ["access/3", "name/4", "version/5"]],
   ["thread.history", ["desktop/5"]],
 ]);

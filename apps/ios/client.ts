@@ -13,7 +13,9 @@ import { DashboardSupervisor, RetrySchedule } from "./connection-supervisor";
 import { DashboardState, type Tab } from "./dashboard-state";
 import { gatewaySession, type GatewayWindow, type RemoteOwner } from "./gateway";
 import { age, groups, route, work, type Computer, type Review, type Thread, type Work } from "./dashboard";
-import { decodeLaunchTargets, decodeTodos, renderTodoCard, type ConnectLaunchTargets, type ConnectTodo } from "./todos";
+import { belongs, combine, pairedWith, serves, through } from "./combined";
+import { TodoReads } from "./todo-reads";
+import { decodeLaunchTargets, decodeTodos, refusalText, renderTodoCard, type ConnectLaunchTargets, type ConnectTodo } from "./todos";
 
 
 type Pending = { id: string; created: number; text: string; thread: Thread; device: string; host: string };
@@ -145,6 +147,8 @@ type ActiveDashboard = {
   currentTab(): Exclude<Tab, "Settings">;
   /** Current access to an owner behind host, or undefined before its list loads. */
   remote(host: Computer, id: string): RemoteOwner | undefined;
+  /** The listed row for an open thread, with its attached reviews. */
+  row(host: Computer, threadKey: string): Work | undefined;
 };
 let activeDashboard: ActiveDashboard | undefined;
 // The open thread follows access changes that the list learns first.
@@ -462,13 +466,16 @@ async function remember(next: Computer[]) {
 }
 
 const dashboard = new DashboardState();
-type Observation = { review: Review; observed: number; baseline: string };
+type Observation = { review: Review; observed: number; baseline: string; remote?: string };
 // Compare only fields shared by inventory and detail. The selected review
 // also carries a head, refs and other fields absent from inventory.
 function reviewBaseline(pr: Review) {
   return JSON.stringify([pr.title, pr.checks, pr.lifecycle, pr.review, pr.merge, pr.running, pr.queueState]);
 }
 const reviewKey = (pr: ReviewLink) => JSON.stringify([pr.provider, pr.org, pr.repo, pr.number]);
+// Two computers can check one review with different accounts. Keep each result
+// with the computer that answered.
+const observationKey = (item: Thread, key: string) => item.remote ? item.remote + key : key;
 
 function accessDenied(error: unknown) {
   return error instanceof ReadError && (error.code === WireErrorCode.ERR_SCOPE_DENIED
@@ -483,7 +490,9 @@ type Owner = {
   items: Map<string, Work>;
   todos?: ConnectTodo[];
   loadTodos?: () => Promise<void>;
-  targets?: ConnectLaunchTargets;
+  todoReads?: TodoReads;
+  /** Launch targets by owner, with this computer's own under "". */
+  targets?: Map<string, ConnectLaunchTargets>;
   next?: Cursor;
   updated?: number;
   lastSeen?: number;
@@ -536,7 +545,7 @@ function coverageSummary(owners: Owner[]) {
   const live = owners.filter(owner => owner.state === "Live");
   const problems = owners.filter(owner => owner.state !== "Live");
   if (!problems.length) {
-    const count = live.reduce((total, owner) => total + (owner.window?.included ?? 1), 0);
+    const count = live.length + [...through(live).values()].filter(({ owner }) => owner.state === "included").length;
     return count + (count === 1 ? " computer live" : " computers live");
   }
   const lead = live.length + " of " + owners.length + (owners.length === 1 ? " computer" : " computers");
@@ -564,18 +573,23 @@ function computerStatusDetail(owner: Owner) {
 }
 
 function renderComputersSheet(owners: Owner[]) {
+  const routes = through(owners);
   const entries = owners.flatMap(owner => [{
     name: displayName(owner.host),
     detail: computerStatusDetail(owner),
     live: owner.state === "Live",
-  }, ...[...owner.window?.owners ?? []].map(([id, { state, access }]) => ({
-    name: remoteName(owner.host, id, owner.window!.owners),
-    detail: owner.state !== "Live" ? "Through " + displayName(owner.host)
-      : state === "not-responding" ? "Not responding" : state === "needs-update" ? "Update PwrAgent"
-        : state !== "included" ? "Catching up"
-          : access === 7 ? "Live" : access ? "Live · Read only" : "Live · Summary only",
-    live: owner.state === "Live" && state === "included",
-  }))]);
+  }, ...[...owner.window?.owners ?? []]
+    // Two gateways can list one computer, and a paired one has its own entry.
+    .filter(([id]) => !pairedWith(owners, id) && routes.get(id)?.view === owner)
+    .map(([id, remote]) => ({
+      name: remoteName(owner.host, id, owner.window!.owners),
+      detail: owner.state !== "Live" ? "Through " + displayName(owner.host)
+        : remote.state === "not-responding" ? "Not responding" : remote.state === "needs-update" ? "Update PwrAgent"
+          : remote.state !== "included" ? "Catching up"
+            : remote.access !== 7 ? remote.access ? "Live · Read only" : "Live · Summary only"
+              : owner.viewer?.actions && !serves(remote) ? "Live · Update PwrAgent for to-dos and new threads" : "Live",
+      live: owner.state === "Live" && remote.state === "included",
+    }))]);
   const signature = JSON.stringify(entries);
   if (signature === computersSheetSignature && computersList.childElementCount > 0) return;
   computersSheetSignature = signature;
@@ -611,11 +625,7 @@ function openDashboard(returnTo?: ReviewReturn) {
   let picker: HTMLSelectElement | undefined;
   let settingsOpen = false;
   let autoFillWaves = 0;
-  if (filter && !computers.some(host => host.id === filter)) filter = "";
-  // A private inventory cannot take over a gateway's qualified rows.
-  if (computers.length > 1) {
-    for (const host of computers) if (dashboard.range(host).window) dashboard.purge(host);
-  }
+  if (filter && !computers.some(host => host.id === filter || dashboard.range(host).window?.owners.has(filter))) filter = "";
   const owners: Owner[] = computers.map(host => ({
     host, state: "Connecting", ...dashboard.range(host), observations: new Map(),
   }));
@@ -634,6 +644,7 @@ function openDashboard(returnTo?: ReviewReturn) {
   const versions = new WeakMap<HTMLElement, string>();
   let selectionId = 0;
   let reviewView: { owner: Owner; viewer: Viewer; item: Work; key: string; baseline: string } | undefined;
+  let routes = through(owners);
   const reviewRows = new Map<string, HTMLButtonElement>();
   const reviewVersions = new WeakMap<Review, { key: string; signature: string; displayed: Review }>();
   const threadVersions = new WeakMap<Work, string>();
@@ -653,7 +664,21 @@ function openDashboard(returnTo?: ReviewReturn) {
   }
   const clock = setInterval(refreshAges, 60000);
   signal.addEventListener("abort", () => clearInterval(clock), { once: true });
-  const all = () => owners.flatMap(owner => [...owner.items.values()]);
+  const all = () => combine(owners);
+  const nameOf = (host: Computer, id: string) => {
+    const paired = pairedWith(owners, id);
+    return paired ? displayName(paired.host) : remoteName(host, id, byHost.get(host)?.window?.owners);
+  };
+  // A filter names a pairing, or another computer by its own identity. While
+  // that pairing is away, a gateway can still list and load its threads.
+  const shows = (owner: Owner) => {
+    if (!filter || owner.host.id === filter) return true;
+    const paired = owners.find(({ host }) => host.id === filter);
+    return paired?.state !== "Live" && !!owner.window?.owners.has(paired ? paired.window?.local ?? "" : filter);
+  };
+  /** Whether this gateway can check a review with the computer that has it. */
+  const canCheck = (owner: Owner, item: Thread) => owner.state === "Live" && (item.remote
+    ? !!owner.viewer?.actions && serves(owner.window?.owners.get(item.remote)) : (owner.viewer?.navigation ?? 0) >= 4);
   rejoin = home;
   dock.hidden = false;
   const recheck = supervisor.recheck;
@@ -684,13 +709,27 @@ function openDashboard(returnTo?: ReviewReturn) {
     newThreadForm.replaceChildren();
   }, { once: true });
 
-  const creatableOwners = () => owners.filter(owner =>
-    owner.state === "Live" && !!owner.viewer && (owner.viewer.scopes & 15) === 15 && (owner.viewer.navigation ?? 0) >= 5);
+  type LaunchTarget = { owner: Owner; id: string; remote?: string; name: string };
+  const manages = (owner: Owner) => owner.state === "Live" && !!owner.viewer && (owner.viewer.scopes & 15) === 15;
+  const launchTargets = () => {
+    const targets: LaunchTarget[] = [];
+    for (const owner of owners) {
+      if (manages(owner) && (owner.viewer!.navigation ?? 0) >= 5) {
+        targets.push({ owner, id: owner.host.id, name: displayName(owner.host) });
+      }
+    }
+    for (const [remote, { view, owner }] of through(owners)) {
+      if (manages(view) && view.viewer!.actions && owner.state === "included" && owner.access === 7 && serves(owner)) {
+        targets.push({ owner: view, id: remote, remote, name: nameOf(view.host, remote) });
+      }
+    }
+    return targets;
+  };
 
   function openNewThreadSheet(preferredProject?: string) {
-    const eligible = creatableOwners();
+    const eligible = launchTargets();
     if (!eligible.length || signal.aborted) return;
-    let selectedOwner = (filter ? eligible.find(o => o.host.id === filter) : undefined) ?? eligible[0]!;
+    let selected = (filter ? eligible.find(target => target.id === filter) : undefined) ?? eligible[0]!;
     newThreadForm.replaceChildren();
 
     const errorNode = element("p", "", "new-thread-error");
@@ -698,9 +737,9 @@ function openDashboard(returnTo?: ReviewReturn) {
     const ownerSelect = document.createElement("select");
     ownerSelect.setAttribute("aria-label", "Computer");
     for (const candidate of eligible) {
-      ownerSelect.append(new window.Option(displayName(candidate.host), candidate.host.id));
+      ownerSelect.append(new window.Option(candidate.name, candidate.id));
     }
-    ownerSelect.value = selectedOwner.host.id;
+    ownerSelect.value = selected.id;
 
     const projectSelect = document.createElement("select");
     projectSelect.setAttribute("aria-label", "Project");
@@ -768,17 +807,20 @@ function openDashboard(returnTo?: ReviewReturn) {
       submitBtn.disabled = creating || !backendSelect.options.length || !backendSelect.value;
       if (!backendSelect.options.length) {
         errorNode.hidden = false;
-        errorNode.textContent = "No agent providers are ready on " + displayName(selectedOwner.host) + ".";
+        errorNode.textContent = "No agent providers are ready on " + selected.name + ".";
       }
     };
 
-    const loadOwnerTargets = async (owner: Owner) => {
+    const loadTargets = async (target: LaunchTarget) => {
+      const { owner, remote } = target;
       const viewer = owner.viewer;
       if (!viewer) return;
       const gen = ++targetLoadGen;
+      const current = () => !signal.aborted && newThreadSheet.open && gen === targetLoadGen;
       errorNode.hidden = true;
-      if (owner.targets) {
-        populateOptions(owner.targets);
+      const cached = owner.targets?.get(remote ?? "");
+      if (cached) {
+        populateOptions(cached);
       } else {
         cachedTargets = undefined;
         submitBtn.disabled = true;
@@ -786,16 +828,15 @@ function openDashboard(returnTo?: ReviewReturn) {
         backendSelect.replaceChildren(new window.Option("Loading providers…", ""));
       }
       try {
-        const page = await projectTargets(viewer);
-        if (signal.aborted || !newThreadSheet.open || gen !== targetLoadGen || selectedOwner !== owner) return;
+        const page = await projectTargets(viewer, remote);
+        if (!current()) return;
         const decoded = decodeLaunchTargets(page);
-        owner.targets = decoded;
+        if (owner.viewer === viewer) (owner.targets ??= new Map()).set(remote ?? "", decoded);
         populateOptions(decoded);
       } catch (error) {
-        if (signal.aborted || !newThreadSheet.open || gen !== targetLoadGen || selectedOwner !== owner) return;
+        if (!current()) return;
         errorNode.hidden = false;
-        errorNode.textContent = error instanceof ReadError && error.detail
-          ? error.detail : "Couldn’t load projects from " + displayName(owner.host) + ".";
+        errorNode.textContent = refusalText(error, target.name) ?? "Couldn’t load projects from " + target.name + ".";
       } finally {
         if (gen === targetLoadGen) {
           submitBtn.disabled = creating || !cachedTargets || !backendSelect.options.length || !backendSelect.value;
@@ -804,17 +845,18 @@ function openDashboard(returnTo?: ReviewReturn) {
     };
 
     ownerSelect.onchange = () => {
-      const match = eligible.find(o => o.host.id === ownerSelect.value);
+      const match = eligible.find(target => target.id === ownerSelect.value);
       if (!match) return;
-      selectedOwner = match;
+      selected = match;
       userPickedProject = false;
       userPickedBackend = false;
       resetRequestId();
-      void loadOwnerTargets(selectedOwner);
+      void loadTargets(selected);
     };
 
     submitBtn.onclick = async () => {
-      const viewer = selectedOwner.viewer;
+      const { owner, remote, name } = selected;
+      const viewer = owner.viewer;
       if (creating || !cachedTargets || !viewer || (viewer.scopes & 15) !== 15) return;
       const backend = backendSelect.value;
       const projectKey = projectSelect.value || "scratch";
@@ -834,9 +876,9 @@ function openDashboard(returnTo?: ReviewReturn) {
         const defaultModel = cachedTargets?.backends.find(b => b.id === backend)?.defaultModel;
         const titleHint = initialPrompt ? initialPrompt.split(/\r?\n/, 1)[0]!.slice(0, 80) : undefined;
         const req = await createThreadDispatch(
-          selectedOwner.host.id, reqId, Date.now(), backend, projectKey, defaultModel, titleHint,
+          remote ?? owner.host.id, reqId, Date.now(), backend, projectKey, defaultModel, titleHint,
         );
-        const receiptPage = await viewer.read("command.dispatch", req);
+        const receiptPage = await viewer.read("command.dispatch", req, remote);
         if (signal.aborted) return;
         const result = receiptPage.get(9);
         if (!(result instanceof Map)) throw new Error("Unexpected response from computer.");
@@ -845,19 +887,22 @@ function openDashboard(returnTo?: ReviewReturn) {
         if (!createdThreadId) throw new Error("Computer returned no thread ID.");
         createRequestId = undefined;
         newThreadSheet.close();
-        void selectedOwner.load?.();
-        const thread: Thread = { id: createdThreadId, backend: createdBackend, title: titleHint || "New thread" };
+        void owner.load?.();
+        const thread: Thread = { id: createdThreadId, backend: createdBackend, title: titleHint || "New thread",
+          ...(remote && { remote, machine: name }) };
         if (initialPrompt) {
-          setDraft(route(selectedOwner.host, thread), initialPrompt);
-          void saveLocal(selectedOwner.host).catch(storageFailure);
+          setDraft(route(owner.host, thread), initialPrompt);
+          void saveLocal(owner.host).catch(storageFailure);
         }
-        connect(selectedOwner.host, thread, undefined, undefined, initialPrompt || undefined);
+        connect(owner.host, thread, undefined, undefined, initialPrompt || undefined);
       } catch (error) {
-        if (error instanceof ReadError && !error.retryable) createRequestId = undefined;
+        // Keep the request ID after any failure. Access can change after the
+        // computer started the thread, so even a refusal proves nothing. It
+        // answers a repeated request once and runs one that never ran.
         if (signal.aborted || !newThreadSheet.open) return;
         errorNode.hidden = false;
-        errorNode.textContent = error instanceof ReadError && error.detail
-          ? error.detail : error instanceof Error ? error.message : "Couldn’t start thread.";
+        errorNode.textContent = refusalText(error, name)
+          ?? (error instanceof Error ? error.message : "Couldn’t start thread.");
       } finally {
         creating = false;
         submitBtn.disabled = !cachedTargets || !backendSelect.options.length || !backendSelect.value;
@@ -866,7 +911,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     };
 
     openModalDialog(newThreadSheet);
-    void loadOwnerTargets(selectedOwner);
+    void loadTargets(selected);
   }
   let focus: string | undefined;
   let restoring = true;
@@ -881,7 +926,7 @@ function openDashboard(returnTo?: ReviewReturn) {
   const controls = listControls(signal, {
     view: () => tab,
     items: all,
-    canCreate: () => creatableOwners().length > 0,
+    canCreate: () => launchTargets().length > 0,
     createThread: projectLabel => openNewThreadSheet(projectLabel),
     beforeFilterChange: () => {
       rememberView();
@@ -957,6 +1002,8 @@ function openDashboard(returnTo?: ReviewReturn) {
       dashboard.remember(tab, scope, filter, { scroll: 0 }, vf.project, vf.query);
     }
     restoring = true;
+    // A new to-do changes no row, so look for one when the operator does.
+    if (tab === "Attention") for (const owner of owners) owner.todoReads?.refresh();
     render();
   }
   function restored() {
@@ -970,7 +1017,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     // WebKit clamps the offset until enough replacement rows are mounted.
     // Repeat only while the relevant owner reads can still extend the list.
     if (desired > restoredOffset + 1 && owners.some(owner =>
-      (!filter || owner.host.id === filter) && (owner.busy || owner.state === "Connecting"
+      shows(owner) && (owner.busy || owner.state === "Connecting"
         || owner.state === "Catching up" || owner.state === "Offline"))) return;
     restoring = false;
     focus = saved?.focus;
@@ -991,7 +1038,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     let available = 4 - owners.filter(o => o.busy || o.reading?.()).length;
     for (const owner of owners) {
       if (available <= 0) break;
-      if ((filter && owner.host.id !== filter) || owner.busy || owner.reading?.() || owner.issue || !owner.next || !owner.load) continue;
+      if (!shows(owner) || owner.busy || owner.reading?.() || owner.issue || !owner.next || !owner.load) continue;
       available--;
       void owner.load(owner.next);
     }
@@ -1029,7 +1076,10 @@ function openDashboard(returnTo?: ReviewReturn) {
     returnTo = undefined;
     const viewer = owner.viewer;
     if (!viewer) return;
+    const { remote } = item;
+    const machine = remote ? nameOf(owner.host, remote) : undefined;
     const key = reviewKey(pr);
+    const saved = observationKey(item, key);
     const request = ++selectionId;
     const link = owner.items.get(route(owner.host, item))?.reviews.find(review => reviewKey(review) === key);
     if (!link) return;
@@ -1047,24 +1097,27 @@ function openDashboard(returnTo?: ReviewReturn) {
       }, { once: true });
     }
     const current = () => request === selectionId && !signal.aborted && viewer === owner.viewer && !!reviewView;
-    const previous = owner.observations.get(key);
+    const previous = owner.observations.get(saved);
+    const verifying = canCheck(owner, item);
     const paint = (selected: Work, review: Review, state: Verification, observed?: number) => {
       const threadButton = reviewDetail(selected, review, state, observed,
-        (viewer.navigation ?? 0) >= 4 && state !== "checking" ? () => void checkReview(owner, selected, review) : undefined);
+        verifying && state !== "checking" ? () => void checkReview(owner, selected, review) : undefined, machine, true);
       if (scroll !== undefined && state !== "checking" && state !== "reading") {
         detailContent.scrollTop = scroll;
         threadButton.focus({ preventScroll: true });
       }
     };
-    const verifying = (viewer.navigation ?? 0) >= 4;
     paint(item, previous?.review ?? pr, verifying ? "checking" : "reading", previous?.observed);
     try {
-      const result = await selectedReview(viewer, item, pr);
+      const result = await selectedReview(viewer, item, pr, remote);
       if (!current()) return;
-      const selected = result && work(owner.host, result.row);
+      // Another computer's refusal can also mean that its access changed. Its
+      // gateway withdraws the row itself when this phone may not list it.
+      if (!result && remote) return paint(item, previous?.review ?? pr, "failed", previous?.observed);
+      const selected = result && { ...work(owner.host, result.row), remote };
       const match = selected?.reviews.find(link => reviewKey(link) === key);
       if (!result || !selected || !match) {
-        owner.observations.delete(key);
+        owner.observations.delete(saved);
         const id = route(owner.host, item);
         const currentItem = owner.items.get(id);
         if (currentItem) owner.items.set(id, {
@@ -1080,14 +1133,15 @@ function openDashboard(returnTo?: ReviewReturn) {
         if (owner.observations.size >= 100 && !previous) {
           owner.observations.delete(owner.observations.keys().next().value!);
         }
-        owner.observations.set(key, { review: match, observed: result.observed, baseline });
+        owner.observations.set(saved, { review: match, observed: result.observed, baseline, remote });
         paint(selected, match, "checked", result.observed);
         render();
       } else {
         paint(selected, previous?.review ?? match, verifying ? "failed" : "unknown", previous?.observed);
       }
     } catch (error) {
-      if (owner.viewer === viewer && accessDenied(error)) return owner.deny?.();
+      // Only the paired computer can say that it removed this phone.
+      if (!remote && owner.viewer === viewer && accessDenied(error)) return owner.deny?.();
       if (current()) paint(item, previous?.review ?? pr, verifying ? "failed" : "unavailable", previous?.observed);
     }
   }
@@ -1130,6 +1184,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     dismissControls: () => controls.dismiss(),
     currentTab: () => tab,
     remote: (host, id) => byHost.get(host)?.window?.owners.get(id),
+    row: (host, threadKey) => byHost.get(host)?.items.get(threadKey),
   };
 
   let recovery: HTMLElement | undefined;
@@ -1195,14 +1250,27 @@ function openDashboard(returnTo?: ReviewReturn) {
     return panel;
   }
 
+  /** Every computer that has rows to filter by, paired ones first. */
+  function choicesByComputer() {
+    const names = new Map(owners.map(({ host }) => [host.id, displayName(host)]));
+    for (const [id, { view }] of routes) if (!pairedWith(owners, id)) names.set(id, nameOf(view.host, id));
+    // Keep a chosen computer that its gateway stopped listing.
+    if (filter && !names.has(filter)) names.set(filter, nameOf(owners[0]!.host, filter));
+    return [...names];
+  }
+
   function render() {
     if (signal.aborted) return;
+    routes = through(owners);
+    // A computer that this phone paired with later filters by its own pairing.
+    if (filter) filter = pairedWith(owners, filter)?.host.id ?? filter;
+    for (const owner of owners) if (owner.window) owner.todoReads?.follow(owner.window);
     if (reviewView) {
       const { owner, viewer, item, key } = reviewView;
       const live = owner.items.get(route(item.host, item));
       const link = live?.reviews.find(review => reviewKey(review) === key);
       if (owner.viewer !== viewer || !link || reviewBaseline(link) !== reviewView.baseline) {
-        owner.observations.delete(key);
+        owner.observations.delete(observationKey(item, key));
         leaveReview();
       }
     }
@@ -1233,32 +1301,38 @@ function openDashboard(returnTo?: ReviewReturn) {
       }
     };
     dock.hidden = false;
-    const filterHost = filter && owners.find(owner => owner.host.id === filter);
-    const matches = controls.update(items, scope, filterHost ? displayName(filterHost.host) : "", {
+    const computerChoices = owners.length > 1 ? choicesByComputer() : [];
+    const filterName = !filter ? "" : computerChoices.find(([id]) => id === filter)?.[1]
+      ?? displayName(owners.find(owner => owner.host.id === filter)?.host ?? owners[0]!.host);
+    const matches = controls.update(items, scope, filterName, {
       allLive: problems.length === 0,
       // A live socket can still be waiting for its first page after cache expiry.
       inventoryComplete: owners.every(owner => owner.state === "Access removed" || owner.state === "Identity changed"
         || (owner.state === "Live" && owner.depth > 0 && !owner.busy && !owner.next && !owner.issue && !owner.coverage)),
     });
-    const visible = items.filter(item => (!filter || item.host.id === filter) && (tab === "Reviews" || matches.thread(item)));
+    const visible = items.filter(item => belongs(owners, item, filter) && (tab === "Reviews" || matches.thread(item)));
     if (owners.length > 1 && !picker) {
       const select = element("select", "");
       select.setAttribute("aria-label", "Filter by computer");
       select.append(new window.Option("All computers", ""));
-      for (const { host } of owners) select.append(new window.Option(displayName(host), host.id));
-      select.value = filter;
       select.onchange = () => show(tab, { scope, filter: select.value });
       picker = select;
-    } else if (picker) {
-      if (picker.value !== filter) picker.value = filter;
-      // The owner order is fixed for the lifetime of this dashboard.
-      for (const [index, owner] of owners.entries()) {
-        const option = picker.options[index + 1];
-        const name = displayName(owner.host);
-        if (option.text !== name) option.text = name;
-      }
     }
-    const included = owners.filter(owner => !filter || filter === owner.host.id);
+    if (picker) {
+      // Paired computers keep their places. Change only what differs, so an
+      // open picker survives an ordinary update.
+      for (const [index, [id, name]] of computerChoices.entries()) {
+        const option = picker.options[index + 1];
+        if (!option) picker.append(new window.Option(name, id));
+        else {
+          if (option.value !== id) option.value = id;
+          if (option.text !== name) option.text = name;
+        }
+      }
+      while (picker.options.length > computerChoices.length + 1) picker.lastElementChild!.remove();
+      if (picker.value !== filter) picker.value = filter;
+    }
+    const included = owners.filter(shows);
     const panel = recoveryPanel(included);
     if (panel) nodes.push(panel);
     for (const owner of pending) {
@@ -1286,7 +1360,7 @@ function openDashboard(returnTo?: ReviewReturn) {
       const owner = byHost.get(item.host);
       const offline = owner ? owner.state !== "Live" : false;
       const key = route(item.host, item);
-      const machine = item.remote ? remoteName(item.host, item.remote, owner?.window?.owners) : undefined;
+      const machine = item.remote ? nameOf(item.host, item.remote) : undefined;
       const opens = !item.remote || !!owner?.window?.owners.get(item.remote)?.access;
       const label = machine ?? (duplicates.has(item.id) || filter
         ? displayName(item.host) : "");
@@ -1316,36 +1390,41 @@ function openDashboard(returnTo?: ReviewReturn) {
     if (tab === "Attention") {
       choices(["All", "Watched", ...groups.slice(0, 3), "Pinned"]);
       const term = controls.viewFilter("Attention").query.toLowerCase();
-      const openTodos = included.flatMap(owner => owner.todos ?? []).filter(todo =>
-        !term || [todo.title, todo.detail ?? "", todo.threadTitle ?? "", todo.project ?? "", todo.action?.label ?? ""]
-          .some(text => text.toLowerCase().includes(term)));
-      if (openTodos.length && scope === "All") {
-        const nextTodoKey = JSON.stringify(openTodos.map(todo => {
+      const openTodos = owners.flatMap(owner => [...owner.todos ?? [], ...[...owner.todoReads?.cards.values() ?? []].flat()]);
+      const shownTodos = openTodos.filter(todo => belongs(owners, todo, filter) && (!term || [todo.title, todo.detail ?? "", todo.threadTitle ?? "", todo.project ?? "", todo.action?.label ?? ""]
+          .some(text => text.toLowerCase().includes(term))));
+      if (shownTodos.length && scope === "All") {
+        const labelOf = ({ host, remote }: ConnectTodo) => remote ? nameOf(host, remote) : displayName(host);
+        const nextTodoKey = JSON.stringify(shownTodos.map(todo => {
           const owner = byHost.get(todo.host);
           return [
-            todo.host.id, displayName(todo.host), todo.id, todo.updatedAt, todo.error, todo.running,
+            todo.host.id, todo.remote, todo.remote && owner?.window?.owners.get(todo.remote)?.access, labelOf(todo), todo.id, todo.updatedAt, todo.error, todo.running,
             owner?.viewerGen ?? 0, owner?.viewer?.scopes ?? 0, todo.items.map(s => [s.id, s.checked]),
           ];
         }));
         if (nextTodoKey !== todoSectionKey || !todoSection) {
           todoSectionKey = nextTodoKey;
           const wrap = element("div", "", "todo-section");
-          for (const todo of openTodos) {
+          for (const todo of shownTodos) {
             const owner = byHost.get(todo.host);
+            const { remote } = todo;
+            const name = labelOf(todo);
             wrap.append(renderTodoCard(todo, {
-              hostLabel: displayName(todo.host),
+              hostLabel: name,
               viewer: owner?.viewer,
+              writable: !remote || owner?.window?.owners.get(remote)?.access === 7,
               showThreadLink: true,
-              onOpenThread: (targetHost, thread) => connect(targetHost, thread),
+              onOpenThread: (targetHost, thread) => connect(targetHost, remote ? { ...thread, machine: name } : thread),
               onRefresh: () => {
-                void owner?.loadTodos?.();
+                if (remote) owner?.todoReads?.refresh(remote);
+                else void owner?.loadTodos?.();
                 void owner?.load?.();
               },
             }));
           }
           todoSection = wrap;
         }
-        nodes.push(element("h2", "To-dos · " + openTodos.length), todoSection);
+        nodes.push(element("h2", "To-dos · " + shownTodos.length), todoSection);
       } else {
         todoSection = undefined;
         todoSectionKey = "";
@@ -1377,20 +1456,26 @@ function openDashboard(returnTo?: ReviewReturn) {
       todoSectionKey = "";
       choices(["All", "Needs action"]);
       const seen = new Set<string>();
-      // Prefer the paired computer's row for a shared review. It can check
-      // the forge, and another owner's saved status cannot.
-      const paired = new Set(visible.flatMap(item => item.remote ? [] : item.reviews.map(pr => item.host.id + reviewKey(pr))));
+      // Show a shared review once. Prefer a row that can check the forge now,
+      // then the paired computer's own.
+      const preferred = new Map<string, { item: Work; rank: number }>();
+      for (const item of visible) {
+        const rank = (canCheck(byHost.get(item.host)!, item) ? 2 : 0) + (item.remote ? 0 : 1);
+        for (const link of item.reviews) {
+          const key = reviewKey(link);
+          if (rank > (preferred.get(key)?.rank ?? -1)) preferred.set(key, { item, rank });
+        }
+      }
       for (const item of visible) {
         const owner = byHost.get(item.host)!;
         const offline = owner.state !== "Live";
-        const machine = item.remote ? remoteName(item.host, item.remote, owner.window?.owners) : undefined;
+        const machine = item.remote ? nameOf(item.host, item.remote) : undefined;
         const opens = !item.remote || !!owner.window?.owners.get(item.remote)?.access;
+        const live = canCheck(owner, item);
         for (const link of item.reviews) {
-          // Only the paired computer can check its forge for this phone.
-          // Another owner's row shows the status that computer last saved.
-          const observation = item.remote ? undefined : owner.observations.get(reviewKey(link));
+          const observation = owner.observations.get(observationKey(item, reviewKey(link)));
           const pr = observation?.review ?? link;
-          if (item.remote && paired.has(item.host.id + reviewKey(link))) continue;
+          if (preferred.get(reviewKey(link))!.item !== item) continue;
           if (!matches.review(pr, item.title)) continue;
           const needsAction = pr.checks === "failing" || pr.merge === "conflicting"
             || pr.queueState === "removed" || pr.queueState === "unmergeable";
@@ -1407,13 +1492,14 @@ function openDashboard(returnTo?: ReviewReturn) {
             reviewVersions.set(link, version);
           }
           const { key } = version;
-          const signature = version.signature + JSON.stringify([displayName(item.host), machine, opens]);
+          const signature = version.signature + JSON.stringify([displayName(item.host), machine, opens, live]);
           if (seen.has(key)) continue;
           seen.add(key);
           let row = reviewRows.get(key);
           if (!row || versions.get(row) !== signature) {
             row = button("", () => {
-              if (machine) savedReview(item, pr, machine, opens);
+              // An older computer shows the status that it last saved.
+              if (machine && !live) savedReview(item, pr, machine, opens);
               else void checkReview(owner, item, pr);
             }, offline ? "review offline" : "review");
             const failed = pr.checks === "failing";
@@ -1520,7 +1606,7 @@ function openDashboard(returnTo?: ReviewReturn) {
 
   render();
   // Bound concurrent handshakes. A slow computer cannot serialize the rest.
-  for (const owner of owners) watch(owner, signal, render, supervisor);
+  for (const owner of owners) watch(owner, signal, render, supervisor, () => routes);
 }
 
 // Measure at commit time so scrolling during a slow refresh wins. Use the
@@ -1669,7 +1755,7 @@ function reviewFacts(pr: Review) {
 }
 
 function reviewDetail(item: Work, pr: Review, state: Verification, observed: number | undefined,
-  retry?: () => void, machine = displayName(item.host)) {
+  retry?: () => void, machine = displayName(item.host), reopens = false) {
   // Keep the authenticated dashboard session alive and mounted underneath.
   detailContent.replaceChildren();
   detailContent.scrollTop = 0;
@@ -1689,7 +1775,7 @@ function reviewDetail(item: Work, pr: Review, state: Verification, observed: num
     element("p", repository(pr)), element("p", checkedAt(observed)));
   if (retry) detailContent.append(button(state === "failed" ? "Try again" : "Check now", retry));
   const thread = button(item.title + " ›", () => connect(item.host,
-    threadOf(item, machine), undefined, item.remote ? undefined : {
+    threadOf(item, machine), undefined, !reopens ? undefined : {
       host: item.host, threadKey: route(item.host, item), reviewKey: reviewKey(pr),
       label: "Review " + (pr.kind === "gitlab" ? "!" : "#") + pr.number, scroll: detailContent.scrollTop,
     }), "notice");
@@ -1700,9 +1786,9 @@ function reviewDetail(item: Work, pr: Review, state: Verification, observed: num
 // Replaying the inventory that preceded a check cannot supersede it.
 // Only a changed local baseline invalidates the dated result.
 function reconcileReviews(owner: Owner, item: Work) {
-  if (item.remote || !owner.observations.size) return;
+  if (!owner.observations.size) return;
   for (const link of item.reviews) {
-    const key = reviewKey(link);
+    const key = observationKey(item, reviewKey(link));
     const prior = owner.observations.get(key);
     if (prior && prior.baseline !== reviewBaseline(link)) owner.observations.delete(key);
   }
@@ -1721,7 +1807,8 @@ function armExpiry(owner: Owner, deadline: number | undefined, render: () => voi
   }, Math.max(0, deadline - Date.now()));
 }
 
-function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor: DashboardSupervisor) {
+function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor: DashboardSupervisor,
+  routes: () => ReturnType<typeof through<Owner>>) {
   const { host } = owner;
   const schedule = new RetrySchedule();
   let retry: ReturnType<typeof setTimeout> | undefined;
@@ -1757,7 +1844,8 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
       clearLoadRetry();
       owner.viewer = owner.next = owner.pending = undefined;
       owner.viewerGen = (owner.viewerGen ?? 0) + 1;
-      owner.todos = owner.loadTodos = owner.targets = undefined;
+      owner.todoReads?.stop();
+      owner.todos = owner.loadTodos = owner.todoReads = owner.targets = undefined;
       owner.busy = false;
       owner.issue = owner.load = owner.reading = owner.deny = undefined;
       if (state === "Offline") {
@@ -1911,7 +1999,7 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
       if (signal.aborted) return;
       if (!await socket.open(false)) return offline("Sign in");
       const viewer = await openViewer(host, {
-        dashboard: computers.length === 1,
+        dashboard: true,
         socket, key: from64(key), sign: async data => from64(await vault("sign", host.id, to64(data))),
       }, signal, changed, reason => offline(accessDenied(reason) ? "Access removed" : "Offline"), scopes => {
         if ((scopes & 3) !== 3) offline("Access removed");
@@ -1952,6 +2040,22 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
           }
         };
       }
+      const own = (viewer.navigation ?? 0) >= 5 && viewer.todos >= 1;
+      if (viewer.dashboard && (own || viewer.actions)) {
+        owner.todoReads = new TodoReads({
+          wanted: id => {
+            if (id === owner.window?.local) return !stopped && own;
+            if (!viewer.actions) return false;
+            const best = routes().get(id);
+            return !stopped && best?.view === owner && best.owner.state === "included" && serves(best.owner);
+          },
+          async read(id) {
+            const remote = id === owner.window?.local ? undefined : id;
+            return decodeTodos(host, await threadTodos(viewer, undefined, remote), remote);
+          },
+          changed: render,
+        }, signal);
+      }
       owner.deny = () => offline("Access removed");
       owner.state = owner.depth ? "Catching up" : "Live";
       if (owner.depth) render();
@@ -1973,6 +2077,10 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
               refreshNames();
               void saveLocal(host).catch(storageFailure);
             }
+            // A computer that left takes its live results along with its rows.
+            for (const [key, { remote }] of owner.observations) {
+              if (remote && !view.owners.has(remote)) owner.observations.delete(key);
+            }
             if (owner.observations.size) {
               for (const item of view.items.values()) reconcileReviews(owner, item);
             }
@@ -1987,11 +2095,12 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
             clearTimeout(owner.expiry);
             dashboard.commit(host, owner);
             schedule.applied();
-            void owner.loadTodos?.();
             if (!refreshing) supervisor.recheck.settle(owner);
             render();
           },
         });
+        // The dashboard says which computer changed. Read only that one.
+        owner.loadTodos = async () => { if (owner.window) owner.todoReads?.refresh(owner.window.local); };
         owner.load = session.load;
         owner.reading = session.reading;
         await session.start();
@@ -2272,6 +2381,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   // The list learns owner access first. Every call is still authorized by
   // the gateway and the owner, so a stale value never permits anything.
   let access = remote ? activeDashboard?.remote(host, remote)?.access : undefined;
+  // Whether that owner also takes to-do actions and review checks from here.
+  const remoteActions = () => !!remote && !refused && !!viewer?.actions && serves(activeDashboard?.remote(host, remote));
   let refused = false, away = false, awayAttempts = 0;
   let awayRetry: ReturnType<typeof setTimeout> | undefined;
   type MessageEntry = { streaming?: boolean; role: string; origin: unknown; text: string; answer: boolean; node: HTMLElement };
@@ -2421,8 +2532,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   let detailTodosQueued = false;
 
   async function refreshDetailTodos(session: Viewer) {
-    if (signal.aborted || !selected || remote || session !== viewer || (session.navigation ?? 0) < 5
-      || session.todos < 1) return;
+    if (signal.aborted || !selected || session !== viewer
+      || (remote ? !remoteActions() : (session.navigation ?? 0) < 5 || session.todos < 1)) return;
     if (loadingDetailTodos) {
       detailTodosQueued = true;
       return;
@@ -2431,10 +2542,11 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     try {
       do {
         detailTodosQueued = false;
-        const page = await threadTodos(session, selected);
+        const page = await threadTodos(session, selected, remote);
         if (signal.aborted || session !== viewer || !selected) return;
-        const cards = decodeTodos(host, page);
-        const sig = JSON.stringify(cards.map(c => [c.id, c.updatedAt, c.error, c.running, session.scopes, c.items.map(s => [s.id, s.checked])]));
+        const cards = decodeTodos(host, page, remote);
+        const writable = !remote || replyable();
+        const sig = JSON.stringify(cards.map(c => [c.id, c.updatedAt, c.error, c.running, session.scopes, writable, c.items.map(s => [s.id, s.checked])]));
         if (sig === detailTodosKey && detailTodos.hidden === !cards.length) continue;
         detailTodosKey = sig;
         detailTodos.hidden = !cards.length;
@@ -2445,10 +2557,11 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         const frag = document.createDocumentFragment();
         for (const card of cards) {
           frag.append(renderTodoCard(card, {
-            hostLabel: displayName(host),
+            hostLabel: named(),
             viewer: session,
+            writable,
             showThreadLink: false,
-            onOpenThread: (targetHost, thread) => connect(targetHost, thread),
+            onOpenThread: (targetHost, thread) => connect(targetHost, remote ? { ...thread, machine } : thread),
             onRefresh: () => {
               void refreshDetailTodos(session);
               void load();
@@ -2603,7 +2716,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   // Authored GitHub and GitLab paths can differ in case from the attachment.
   // Use the owner's spelling for the exact selector, never the link's.
   function attached(row: Awaited<ReturnType<typeof selectedRow>>, link: ReviewLink) {
-    return work(host, row).reviews.find(pr => pr.provider === link.provider && pr.number === link.number
+    return attachedTo(work(host, row), link);
+  }
+  function attachedTo(row: Work, link: ReviewLink) {
+    return row.reviews.find(pr => pr.provider === link.provider && pr.number === link.number
       && pr.org.toLowerCase() === link.org.toLowerCase() && pr.repo.toLowerCase() === link.repo.toLowerCase());
   }
   type Summary = Awaited<ReturnType<typeof selectedRow>>;
@@ -2676,13 +2792,37 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     };
     document.body.append(sheet);
     openModalDialog(sheet);
-    const read = async () => {
-      if (!current()) return;
-      body.replaceChildren();
-      if (remote) {
+    // Another owner checks one exact attachment. Its listed row has the
+    // owner's spelling, and no other row of that owner can be read here.
+    const readRemote = async () => {
+      const row = activeDashboard?.row(host, draftKey(thread));
+      const canonical = row && attachedTo(row, link);
+      if (!canonical || !remoteActions()) {
         state.textContent = "Open it on " + link.provider + " for its current status.";
         return;
       }
+      state.textContent = "Checking with " + named() + "…";
+      try {
+        const result = await selectedReview(session, thread, canonical, remote);
+        if (!current()) return;
+        const pr = result && attached(result.row, link);
+        if (!pr) {
+          state.textContent = "Review unavailable in this thread.";
+          return;
+        }
+        state.textContent = named() + " · " + checkedAt(result.observed);
+        body.append(element("h1", pr.title), reviewFacts(pr));
+      } catch {
+        // A refusal here covers this check only, never the open transcript.
+        if (!current()) return;
+        state.textContent = "Couldn’t load this review.";
+        body.append(button("Try again", () => void read()));
+      }
+    };
+    const read = async () => {
+      if (!current()) return;
+      body.replaceChildren();
+      if (remote) return readRemote();
       state.textContent = (session.navigation ?? 0) >= 4 ? "Checking with the owner…" : "Reading saved review…";
       // A switch between chips can reuse the thread summary. Only the
       // still-open sheet may start a forge read, using the attached identity.
@@ -3033,14 +3173,19 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     awayRetry = setTimeout(() => void load(), Math.min(30000, 2000 * 2 ** Math.min(4, awayAttempts++)));
   }
   if (remote) {
+    let acting = remoteActions();
     const follow = (changedHost: Computer) => {
       const owner = changedHost === host ? activeDashboard?.remote(host, remote) : undefined;
       const next = owner ? owner.access ?? 0 : access;
+      const acts = remoteActions();
+      if (acts && !acting && viewer) void refreshDetailTodos(viewer);
+      acting = acts;
       if (!owner || signal.aborted || next === access && !refused) return;
       const before = replyable();
       access = next;
       refused = false;
       if (replyable() === before) return;
+      if (viewer) void refreshDetailTodos(viewer);
       if (pending && same(pending.thread) && !submitting) showPending();
       if (!viewer || denied || away) return updateSend();
       if (replyable()) online();

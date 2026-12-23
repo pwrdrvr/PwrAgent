@@ -1305,7 +1305,7 @@ export class Session {
     }
     // A route must never fall through to a reader of this gateway's own inventory.
     if (envelope.has(5) && (method === "navigation.read"
-      || ((method === "collection.read" || method === "thread.describe") && !this.options.routedNavigation))) {
+      || ((method === "collection.read" || method === "thread.describe") && !this.options.routedNavigation && !native?.connect))) {
       return this.dispatchError(streamId, E.ERR_PROFILE_UNSUPPORTED, true);
     }
     if (!rule || (this.localGrant & rule[0]) !== rule[0] || (this.profiles?.get(rule[1]) ?? 0) < rule[2]) {

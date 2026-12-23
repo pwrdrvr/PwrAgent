@@ -1,4 +1,4 @@
-import type { DetCbor } from "../../packages/shared/src/contracts/pwf3";
+import { WireErrorCode, type DetCbor } from "../../packages/shared/src/contracts/pwf3";
 import {
   fields, ReadError, todoActionDispatch, todoCheckDispatch, todoDeployDispatch, todoResolveDispatch, tuple,
   type openViewer,
@@ -40,6 +40,8 @@ export type ConnectTodoAction = {
 
 export type ConnectTodo = {
   host: Computer;
+  /** The owner behind host, when it is another computer. */
+  remote?: string;
   id: string;
   backend: string;
   threadId: string;
@@ -73,6 +75,16 @@ export type ConnectLaunchTargets = {
   backends: ConnectBackendOption[];
   defaultBackend?: string;
 };
+
+/** Say why another computer did not answer, without claiming an outcome. */
+export function refusalText(error: unknown, name: string) {
+  if (!(error instanceof ReadError)) return;
+  if (error.detail) return error.detail;
+  if (error.code === WireErrorCode.ERR_PEER_OFFLINE) return name + " is offline. Try again when it reconnects.";
+  if (error.code === WireErrorCode.ERR_PEER_DISCONNECTED || error.code === WireErrorCode.ERR_DEADLINE_EXCEEDED) {
+    return name + " didn’t confirm this. Check it there before you try again.";
+  }
+}
 
 function str(value: DetCbor | undefined): string | undefined {
   return typeof value === "string" ? value : undefined;
@@ -114,7 +126,7 @@ export function decodeLaunchTargets(page: Fields): ConnectLaunchTargets {
   return { projects, backends, defaultBackend };
 }
 
-export function decodeTodos(host: Computer, page: Fields): ConnectTodo[] {
+export function decodeTodos(host: Computer, page: Fields, remote?: string): ConnectTodo[] {
   const rows = page.get(6);
   if (!Array.isArray(rows)) return [];
   const list: ConnectTodo[] = [];
@@ -177,6 +189,7 @@ export function decodeTodos(host: Computer, page: Fields): ConnectTodo[] {
       : [];
     list.push({
       host,
+      remote,
       id,
       backend,
       threadId,
@@ -240,6 +253,8 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, text = "", className 
 export type TodoCardHandlers = {
   hostLabel: string;
   viewer: Viewer | undefined;
+  /** False when the card's own computer accepts no changes from here. */
+  writable?: boolean;
   showThreadLink: boolean;
   onOpenThread: (host: Computer, thread: Thread) => void;
   onRefresh: () => void;
@@ -248,7 +263,9 @@ export type TodoCardHandlers = {
 export function renderTodoCard(todo: ConnectTodo, handlers: TodoCardHandlers): HTMLElement {
   const card = el("section", "", "todo-card");
   card.dataset.todoId = todo.id;
-  const canAct = !!handlers.viewer && (handlers.viewer.scopes & 15) === 15 && !todo.running;
+  const canAct = !!handlers.viewer && (handlers.viewer.scopes & 15) === 15 && handlers.writable !== false && !todo.running;
+  const { remote } = todo;
+  const owner = remote ?? todo.host.id;
 
   const top = el("div", "", "todo-head");
   const badge = el("span", actionBadge(todo), "todo-badge todo-badge-" + (todo.action?.type ?? "note"));
@@ -269,7 +286,7 @@ export function renderTodoCard(todo: ConnectTodo, handlers: TodoCardHandlers): H
     const open = el("button", todo.threadTitle + " ›", "todo-thread-link");
     open.type = "button";
     open.onclick = () => handlers.onOpenThread(todo.host, {
-      id: todo.threadId, backend: todo.backend, title: todo.threadTitle!,
+      id: todo.threadId, backend: todo.backend, title: todo.threadTitle!, remote,
     });
     card.append(open);
   }
@@ -329,7 +346,7 @@ export function renderTodoCard(todo: ConnectTodo, handlers: TodoCardHandlers): H
         setFeedback("", false);
         try {
           const req = await todoCheckDispatch(
-            todo.host.id,
+            owner,
             { id: todo.threadId, backend: todo.backend },
             crypto.randomUUID(),
             Date.now(),
@@ -337,10 +354,10 @@ export function renderTodoCard(todo: ConnectTodo, handlers: TodoCardHandlers): H
             todo.updatedAt,
             !step.checked,
           );
-          await viewer.read("command.dispatch", req);
+          await viewer.read("command.dispatch", req, remote);
           handlers.onRefresh();
         } catch (error) {
-          setFeedback(error instanceof ReadError && error.detail ? error.detail : "Couldn’t update step.", true);
+          setFeedback(refusalText(error, handlers.hostLabel) ?? "Couldn’t update step.", true);
           setBusy(false);
         }
       };
@@ -367,8 +384,8 @@ export function renderTodoCard(todo: ConnectTodo, handlers: TodoCardHandlers): H
       if (todo.action?.type === "approve_ci") {
         const target = todo.action.ciApprovals?.[0];
         if (!target) throw new Error("No deployment gate found.");
-        const req = await todoDeployDispatch(todo.host.id, thread, reqId, Date.now(), todo.id, todo.updatedAt, target.url);
-        receipt = await viewer.read("command.dispatch", req);
+        const req = await todoDeployDispatch(owner, thread, reqId, Date.now(), todo.id, todo.updatedAt, target.url);
+        receipt = await viewer.read("command.dispatch", req, remote);
       } else if (todo.action?.type === "start_thread") {
         if (!todo.action.promptHash) throw new Error("Missing proposal digest.");
         const start = tuple(
@@ -378,16 +395,16 @@ export function renderTodoCard(todo: ConnectTodo, handlers: TodoCardHandlers): H
           todo.action.executionMode ?? "inherit",
           todo.action.nativeAccessMode ?? "none",
         );
-        const req = await todoActionDispatch(todo.host.id, thread, reqId, Date.now(), todo.id, todo.updatedAt, "start_thread", start);
-        receipt = await viewer.read("command.dispatch", req);
+        const req = await todoActionDispatch(owner, thread, reqId, Date.now(), todo.id, todo.updatedAt, "start_thread", start);
+        receipt = await viewer.read("command.dispatch", req, remote);
       } else {
         const actionId = todo.action
           ? todo.action.type === "merge_pull_request" && todo.action.mergeMethod
             ? "merge_pull_request:" + todo.action.mergeMethod
             : todo.action.type
           : "done";
-        const req = await todoActionDispatch(todo.host.id, thread, reqId, Date.now(), todo.id, todo.updatedAt, actionId);
-        receipt = await viewer.read("command.dispatch", req);
+        const req = await todoActionDispatch(owner, thread, reqId, Date.now(), todo.id, todo.updatedAt, actionId);
+        receipt = await viewer.read("command.dispatch", req, remote);
       }
       pendingRequestId = undefined;
       const result = receipt.get(9);
@@ -404,15 +421,15 @@ export function renderTodoCard(todo: ConnectTodo, handlers: TodoCardHandlers): H
             id: startedId,
             backend: startedBackend,
             title: todo.action?.targetThreadTitle || todo.title,
+            remote,
           });
         }
       }
     } catch (error) {
-      if (error instanceof ReadError && !error.retryable) pendingRequestId = undefined;
-      const message = error instanceof ReadError && error.detail
-        ? error.detail
-        : error instanceof Error ? error.message : "Action failed.";
-      setFeedback(message, true);
+      // Even a refusal can follow an action that ran. A retry asks again
+      // with the same ID, and the computer runs it at most once.
+      setFeedback(refusalText(error, handlers.hostLabel)
+        ?? (error instanceof Error ? error.message : "Action failed."), true);
       setBusy(false);
     }
   };
@@ -467,17 +484,17 @@ export function renderTodoCard(todo: ConnectTodo, handlers: TodoCardHandlers): H
       setFeedback("Dismissing…", false);
       try {
         const req = await todoResolveDispatch(
-          todo.host.id,
+          owner,
           { id: todo.threadId, backend: todo.backend },
           crypto.randomUUID(),
           Date.now(),
           todo.id,
           todo.updatedAt,
         );
-        await viewer.read("command.dispatch", req);
+        await viewer.read("command.dispatch", req, remote);
         handlers.onRefresh();
       } catch (error) {
-        setFeedback(error instanceof ReadError && error.detail ? error.detail : "Couldn’t dismiss to-do.", true);
+        setFeedback(refusalText(error, handlers.hostLabel) ?? "Couldn’t dismiss to-do.", true);
         setBusy(false);
       }
     };

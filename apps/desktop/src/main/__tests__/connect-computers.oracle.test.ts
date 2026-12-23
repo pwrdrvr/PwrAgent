@@ -33,7 +33,8 @@ function fleet(computers: Computer[], localThreads = 1, version?: number) {
     gateway: {
       local: () => gatewayId, owners: phone => bridge.summaryOwners(phone),
       setEventSubscriptions() {}, retained: (_device, _grants, owners) => bridge.remainingSummaryOwners(owners),
-      access: phone => bridge.threadAccess(phone), threads: (phone, owner) => bridge.ownerThreads(phone, owner),
+      access: phone => bridge.threadAccess(phone), version: (phone, owner) => bridge.ownerVersion(phone, owner),
+      threads: (phone, owner) => bridge.ownerThreads(phone, owner),
     },
   });
   const stopPolicy = bridge.onSummaryPolicyChanged(() => reads.refreshDashboard());
@@ -173,6 +174,18 @@ it("clears everything, for good, when the phone itself loses access", async () =
   await vi.waitFor(() => expect(t.shown).toBeUndefined());
   await pause(250);
   expect(t.shown).toBeUndefined();
+});
+
+// CONNECT v6 changed only the phone's list. A side that has v6 but not v7
+// must never look able to run an action.
+it("names a computer's version only when every side can run actions", async () => {
+  for (const [phone, computers] of [[undefined, [5, 6, 7]], [6, [7]], [5, [7]]] as const) {
+    const t = fleet(computers.map((profile, n) => Object.assign(new Computer(name(n), 1), { profile })), 1, phone);
+    void t.dial();
+    await t.listed(computers.length + 1);
+    expect([...t.shown!.owners.values()].map(owner => [owner.access, owner.version]))
+      .toEqual(computers.map(profile => [7, !phone && profile === 7 ? 7 : undefined]));
+  }
 });
 
 it("still resets a phone that cannot remove one computer's rows, and still adds rows in place", async () => {

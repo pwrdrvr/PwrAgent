@@ -11,6 +11,8 @@ export class ScriptedComputer {
   link?: AbortController;
   grant = 7;
   refuses = false;
+  // The CONNECT version its link negotiates.
+  profile = 5;
   reads = 0;
   version = 0;
   // True once it has answered this phone over its current link.
@@ -26,7 +28,7 @@ export class ScriptedComputer {
     this.listed = false;
     const session = {
       peer: this.id, role: PeerRole.dual, peerRole: PeerRole.dual, features: CORE_NATIVE, signal: life.signal,
-      profiles: new Map([[1, 3], [13, 5]]), receiveScopes: 7n, peerReceiveScopes: 7n, onConnectNarrowed() {}, send() {},
+      profiles: new Map([[1, 3], [13, this.profile]]), receiveScopes: 7n, peerReceiveScopes: 7n, onConnectNarrowed() {}, send() {},
     } as unknown as Session;
     bridge.peer(session, () => this.grant, async (_phone, limit, cursor, signal, known) => {
       this.reads++;

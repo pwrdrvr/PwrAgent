@@ -1,4 +1,4 @@
-import { WireErrorCode as E, type DetCbor, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CoreFeature, Pwf3ProfileId, WireErrorCode as E, type DetCbor, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import {
   authorizePwf3Operation, getPwf3Operation, PeerRole, route as routeSchema,
   validatePwf3Request, validatePwf3Response, validatePwf3StreamItem,
@@ -7,6 +7,7 @@ import {
 } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
 import { failure } from "../pwf3/cbor";
+import { connectActionsVersion, connectLeg, connectLinkScopes, connectNavigationVersion } from "./connect-route";
 import type { Session } from "./session";
 
 type Direction = "incoming" | "outgoing";
@@ -29,6 +30,8 @@ export interface NativeCall<M extends string = string> {
   features: bigint;
   navigationVersion?: number;
   route?: NativeRoute;
+  /** Which leg of a phone's routed CONNECT call this is. */
+  connect?: "phone" | "owner";
 }
 
 // Cache only registered families. Constructing a tagged union for each
@@ -89,6 +92,31 @@ export function authorizeNative(session: Session, direction: Direction, method: 
     grants & route.effectiveScopeMask, method, params, forwarding ? PeerRole.owner : responder);
 }
 
+// A phone's call to another owner keeps the phone's contract on both legs.
+// The owner leg is authorized by CONNECT, with scopes the link can grant.
+function decodeConnect(session: Session, direction: Direction, method: string, params: DetCbor,
+  wireRoute: DetCbor): Pwf3IpcResult<NativeCall> | undefined {
+  // Decode a route once, and only for a method a phone could route.
+  if (method !== "collection.read" && method !== "command.dispatch" && method !== "command.receipt") return;
+  const leg = connectLeg(session, direction === "incoming", method, params, decodeValue(routeSchema, wireRoute));
+  if (!leg) return;
+  const { kind: connect, grants } = leg;
+  const navigationVersion = connectNavigationVersion;
+  const resolved = family(method)?.resolve(params, navigationVersion);
+  if (!resolved) return failure(E.ERR_INVALID_REQUEST);
+  const { requiredGrantScopes: scopes } = resolved;
+  const code = connect === "phone" ? authorizeNative(session, direction, method, params)
+    : session.features & Pwf3CoreFeature.CORE_NATIVE ? undefined : E.ERR_UNSUPPORTED_VERSION;
+  if (code) return failure(code);
+  if ((grants & scopes) !== scopes) return failure(E.ERR_SCOPE_DENIED);
+  const operation = connect === "phone" ? resolved : {
+    ...resolved, profileId: Pwf3ProfileId.CONNECT, profileVersion: connectActionsVersion, additionalProfiles: [],
+    requiredGrantScopes: connectLinkScopes(scopes),
+  };
+  const request = validatePwf3Request(method, params);
+  return { ok: true, value: { method, operation, params, request, features: session.features, navigationVersion, connect } };
+}
+
 // Values here are the inner RPC_REQ.params, RPC_OK.result and RPC_STREAM_ITEM.item.
 // Session owns canonical CBOR, deadlines, cancellation and stream IDs.
 export function decodeNativeRequest<M extends string>(session: Session, direction: Direction, method: M,
@@ -96,6 +124,8 @@ export function decodeNativeRequest<M extends string>(session: Session, directio
 export function decodeNativeRequest(session: Session, direction: Direction, method: string,
   params: DetCbor, wireRoute?: DetCbor): Pwf3IpcResult<NativeCall> {
   try {
+    const connect = wireRoute === undefined ? undefined : decodeConnect(session, direction, method, params, wireRoute);
+    if (connect) return connect;
     const navigationVersion = wireRoute === undefined ? session.profiles?.get(1) : undefined;
     const operation = family(method)?.resolve(params, navigationVersion);
     if (operation?.lane !== 2) return failure(E.ERR_INVALID_REQUEST);

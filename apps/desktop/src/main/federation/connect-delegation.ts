@@ -1,19 +1,26 @@
+import { encodeCbor, failure } from "@pwragent/federation/pwf3/cbor";
 import { encodeWireError, type Pwf3Frame } from "@pwragent/federation/pwf3/codec";
+import { CollectionRpc } from "@pwragent/federation/pwf3-navigation/rpc";
 import { body, record } from "@pwragent/federation/pwf3-navigation/wire";
+import { connectActionsVersion, connectCallVersion, connectDevice, connectGrants } from "@pwragent/federation/pwf3-transport/connect-route";
 import { fields, type Session } from "@pwragent/federation/pwf3-transport/session";
 import { eventFields, subscriptionReset } from "@pwragent/federation/pwf3-transport/subscriptions";
-import { Pwf3FrameType, Pwf3PeerRole, Pwf3ProfileId, WireErrorCode as E, wireRetryable, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CollectionId as Id, Pwf3FrameType, Pwf3PeerRole, Pwf3ProfileId, WireErrorCode as E, wireRetryable, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import { route as routeSchema } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
+import { actionRefusal, ConnectActions, isConnectAction, type ConnectActionsPort } from "./connect-actions";
 import { ConnectFeed } from "./connect-feed";
 import { readConnectHistory, refusal, refusalCode, replyConnect, type ConnectCaller, type ConnectThreadOwner } from "./connect-threads";
 import { deviceCallerNamespace } from "./pwf3-thread-authority";
 
 type Route = Infer<typeof routeSchema>;
 
-const device = /^device-[A-Za-z0-9_-]{43}$/;
 const maxFeeds = 16;
 const maxActive = 8;
+
+function connectVersion(session: Session) {
+  return session.profiles?.get(Pwf3ProfileId.CONNECT) ?? 0;
+}
 
 /** Whether a route names a phone as its origin. Such a route belongs here alone. */
 function originates(value: DetCbor | undefined) {
@@ -23,10 +30,11 @@ function originates(value: DetCbor | undefined) {
 }
 
 /**
- * The owner side of §11.3.2 thread access. The principal is the authenticated
- * gateway and the phone it attests, together. It reaches exactly what a phone
- * paired with this computer reaches: messages, their change feed and text
- * replies. Every other operation a phone origin names is refused.
+ * The owner side of §11.3.2 access. The principal is the authenticated gateway
+ * and the phone it attests, together. It reaches exactly what a phone paired
+ * with this computer reaches: messages, their change feed, text replies,
+ * to-dos, new threads and live review checks. Every other operation a phone
+ * origin names is refused.
  */
 export class ConnectDelegation {
   private readonly feeds = new Map<Session, Map<string, ConnectFeed>>();
@@ -34,24 +42,28 @@ export class ConnectDelegation {
   private all = false;
   private pending?: NodeJS.Timeout;
   private active = 0;
+  private readonly actions: ConnectActions;
+  private readonly rpc = new CollectionRpc(() => { throw new Error("Owner cannot initiate phone requests"); });
 
   constructor(private readonly port: {
-    threads: ConnectThreadOwner;
+    threads: ConnectThreadOwner & ConnectActionsPort;
     /** This owner's live policy for the gateway link, before its wire grants. */
     grant(session: Session): number;
-  }) {}
+  }) {
+    this.actions = new ConnectActions(port.threads, (...thread) => this.invalidate(...thread));
+  }
 
   private admit(session: Session, route: Route) {
     const [phone, gateway] = route.path;
-    const caller = device.test(phone!) ? deviceCallerNamespace(phone!) : undefined;
+    const caller = connectDevice.test(phone!) ? deviceCallerNamespace(phone!) : undefined;
     if (!caller || route.path.length !== 2 || gateway !== session.peer || route.destination !== session.localId
       || route.delegatedCaller !== caller) return;
     return { caller, grants: () => {
       if (session.signal.aborted || !session.sessionBindingId
         || (session.peerRole !== Pwf3PeerRole.gateway && session.peerRole !== Pwf3PeerRole.dual)
-        || (session.profiles?.get(Pwf3ProfileId.CONNECT) ?? 0) < 5) return 0n;
-      return BigInt(this.port.grant(session)) & session.receiveScopes & session.peerReceiveScopes
-        & route.effectiveScopeMask & 7n;
+        || connectVersion(session) < 5) return 0n;
+      const link = BigInt(this.port.grant(session)) & session.receiveScopes & session.peerReceiveScopes;
+      return (connectVersion(session) >= connectActionsVersion ? connectGrants(link) : link & 7n) & route.effectiveScopeMask;
     } };
   }
 
@@ -102,10 +114,9 @@ export class ConnectDelegation {
     this.active++;
     try {
       const method = envelope.get(1);
+      const version = connectCallVersion(method, envelope.get(3));
       const principal = this.admit(session, decodeValue(routeSchema, envelope.get(5)!));
-      if (!principal || (method !== "thread.history" && method !== "command.dispatch" && method !== "command.receipt")) {
-        throw refusal(E.ERR_SCOPE_DENIED);
-      }
+      if (!principal || !version || connectVersion(session) < version) throw refusal(E.ERR_SCOPE_DENIED);
       const caller: ConnectCaller = {
         owner: session.localId,
         // Another gateway cannot read or occupy this one's receipts, even
@@ -115,13 +126,25 @@ export class ConnectDelegation {
         // grant itself is read again here, on each step that uses it.
         allows: mask => (principal.grants() & mask) === mask,
       };
+      if (method === "collection.read") return await this.read(frame, envelope, signal, session, caller);
       const args = record(envelope.get(3));
+      const tag = args.get(1);
       if (method === "thread.history") {
         if (!caller.allows(3n)) throw refusal(E.ERR_SCOPE_DENIED);
         const target = record(args.get(1));
         const feed = this.feed(session, principal.caller, [String(target.get(2)), String(target.get(1))]);
         await readConnectHistory(this.port.threads, args, feed, caller, signal, page => reply(2, fields(page)));
-      } else reply(2, fields(await replyConnect(this.port.threads, method, args, caller, signal)));
+      } else if (isConnectAction(tag)) {
+        try {
+          reply(2, fields(await this.actions.command(tag, method === "command.dispatch", args, caller)));
+        } catch (error) {
+          const { code, message } = actionRefusal(error);
+          reply(3, encodeWireError({ code, retryable: wireRetryable[code], ...(message && { message }) }));
+        }
+      } else {
+        const dispatch = method === "command.dispatch";
+        reply(2, fields(await replyConnect(this.port.threads, dispatch ? "command.dispatch" : "command.receipt", args, caller, signal)));
+      }
     } catch (error) {
       const code = refusalCode(error);
       reply(3, encodeWireError({ code, retryable: wireRetryable[code] }));
@@ -129,6 +152,19 @@ export class ConnectDelegation {
       this.active--;
     }
     return true;
+  }
+
+  // The admitted principal replaces the route. From here the read is the one
+  // a phone paired with this computer makes.
+  private read(frame: Pwf3Frame, envelope: ReturnType<typeof body>, signal: AbortSignal, session: Session, caller: ConnectCaller) {
+    const direct = new Map(envelope);
+    direct.delete(5);
+    return this.rpc.handle(session, { ...frame, payload: encodeCbor(direct) }, signal, async (request, abort, page) => {
+      if (!caller.allows(3n)) return failure(E.ERR_SCOPE_DENIED);
+      if (request.collection_id === Id.PROJECT_DIRS) return this.actions.projects(caller, request, abort, page);
+      if (request.collection_id === Id.THREAD_TODOS) return this.actions.todos(caller, request, abort, page);
+      return this.actions.review(caller, request, abort, page);
+    });
   }
 
   private async open(frame: Pwf3Frame, signal: AbortSignal, session: Session) {

@@ -171,6 +171,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   // The read-only computer has the same backend and thread id.
   const updatedAt = Date.now();
   const second = new ConnectReads({
+    gateway: { local: () => "office", owners: () => new Map() },
     canonicalReview: async pr => pr,
     ownerName: () => "Office",
     verify: async (_, pr) => ({
@@ -564,9 +565,10 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
           }
           const rows = [...document.querySelectorAll(".thread")];
           if (q("#title").textContent === "Threads") {
-            if (q("#status").textContent !== "2 computers live") return;
+            // Both pairings and the computer behind the first one.
+            if (q("#status").textContent !== "3 computers live") return;
             if (!window.broadList) {
-              if (rows.length < 51) return;
+              if (rows.length < 52) return;
               const area = q("#main");
               const bounds = area.getBoundingClientRect();
               const dockRect = q("#dock").getBoundingClientRect();
@@ -596,7 +598,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
               area.dispatchEvent(new Event("scroll"));
               return;
             }
-            if (rows.length < 52) return;
+            if (rows.length < 53) return;
             q("[data-tab=Attention]").click();
             return;
           }
@@ -611,14 +613,11 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
             return;
           }
           if (!window.refreshed) {
-            const recover = q(".recovery button");
-            if (!recover) return;
-            if (!q("#main").textContent.includes("Office has new activity")
-              || q("#status").textContent !== "2 computers live"
-              || recover.getBoundingClientRect().height < 44) return notify("error/freshness");
+            // Every pairing follows its dashboard, so activity needs no refresh.
+            if (q(".recovery") || q("#status").textContent !== "3 computers live") return notify("error/freshness");
             capturing = true;
             const gate = new RealSocket("${endpoint}/test/paged");
-            gate.onclose = () => { window.refreshed = true; capturing = false; recover.click(); };
+            gate.onclose = () => { window.refreshed = true; capturing = false; };
             return;
           }
           if (!reviewed) {
