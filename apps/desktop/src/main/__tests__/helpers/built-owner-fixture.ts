@@ -134,6 +134,7 @@ export async function buildOwnerFixture(
         export const app = { isPackaged: true, getVersion: () => "fixture", getPath: () => process.cwd(), on() {}, once() {} };
         export const BrowserWindow = { getAllWindows: () => [], getFocusedWindow: () => undefined };
         export const nativeImage = {}, dialog = {}, shell = {};
+        export const powerMonitor = { isOnBatteryPower: () => false, on() {} };
         export const safeStorage = { isEncryptionAvailable: () => true, encryptString: value => Buffer.from(value), decryptString: value => value.toString() };`, loader: "js" }));
       builder.onResolve({ filter: /^\.\// }, args => {
         if (args.importer !== path.join(main, "shell/owner-host-services.ts")) return;
