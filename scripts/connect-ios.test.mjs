@@ -1089,7 +1089,7 @@ it.each([undefined, 3, 7].flatMap(a => [undefined, 3, 7].map(b => [a, b])))(
         // The explanation is local. It never tries a call it cannot make.
         expect(routed).toEqual([]);
         expect(detailStatus.textContent).toBe("Summary only · " + name);
-        expect(detail.textContent).toContain("Allow other computers");
+        expect(detail.textContent).toContain("Allow this iPhone to open threads on other computers");
       } else {
         expect(routed.map(([method, to]) => [method, to])).toEqual([["thread.history", owner]]);
         // Rows, to-dos and reviews are never read for another owner.

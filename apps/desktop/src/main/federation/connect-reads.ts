@@ -334,7 +334,10 @@ export class ConnectReads {
   private readonly relay?: ConnectRelay;
 
   constructor(private readonly owner: Owner) {
-    if (owner.gateway?.threads) this.relay = new ConnectRelay({ local: owner.gateway.local, threads: owner.gateway.threads });
+    const { gateway } = owner;
+    if (gateway?.threads) this.relay = new ConnectRelay({
+      local: () => gateway.local(), threads: (phone, target) => gateway.threads!(phone, target),
+    });
     if (owner.gateway) this.aggregate = new DashboardStreams(new ConnectDashboard(owner.gateway, async (session, cursor, signal, knownRev) => {
       const index = await this.inventory(signal);
       return this.collections.read("local:" + session.peer, {

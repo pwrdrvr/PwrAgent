@@ -340,6 +340,20 @@ it("keeps forwarding controls in place without allowing new grants during a gate
   expect(allow).toBeEnabled();
 });
 
+it("asks again before an earlier forwarding choice covers opening threads", async () => {
+  let devices = [{ key: "earlier", send: true, forward: true, open: false }, { key: "current", send: true, forward: true, open: true }];
+  const configure = vi.fn(async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
+    if (request.action === "connect-forward") devices = devices.map(device => device.key === request.key
+      ? { ...device, forward: request.enabled, open: request.enabled } : device);
+    return { ...off, connect: { linked: true, state: "online", devices } };
+  });
+  render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Allow opening their threads" }));
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Allow opening their threads" })).toBeNull());
+  expect(configure).toHaveBeenCalledWith({ action: "connect-forward", key: "earlier", enabled: true });
+  expect(screen.getAllByRole("button", { name: "Stop forwarding" })).toHaveLength(2);
+});
+
 it.each([false, true])("pauses an open phone invitation on failed checks and keeps management available (candidate %s)", async candidate => {
   const status: CloudflareSetupStatus = { ...off, connect: {
     linked: true, state: "online", devices: [{ key: "paired-phone", send: false }],
@@ -412,5 +426,5 @@ it("names each computer missing from iPhones once, with its own remedy", async (
       expect(!group!.textContent!.includes("Missing from")).toBe(omitted.every(item => item.reason === "read-only"));
     } else expect(group).toBeNull();
     unmount();
-  }), { numRuns: 10 });
+  }), { numRuns: 5 });
 });

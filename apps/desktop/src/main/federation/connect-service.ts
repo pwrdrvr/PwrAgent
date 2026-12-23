@@ -266,7 +266,7 @@ class ManagedConnect {
         }
         const updated = action === "connect-share" ? { ...record, share: request.enabled }
           : { ...record, devices: record.devices.map(device => device.key === request.key
-            ? { ...device, forward: request.enabled } : device) };
+            ? { ...device, forward: request.enabled, open: request.enabled } : device) };
         await saveConnectRegistration(updated);
         this.setRegistration(updated);
         if (!updated.share && this.routedInvite) this.pairing.cancel();
@@ -692,6 +692,7 @@ class ManagedConnect {
       bridge.activate({
         owner,
         forward: peer => !!this.direct?.active() && !!this.registration?.devices.some(d => d.forward && peer === "device-" + d.key),
+        open: peer => !!this.direct?.active() && !!this.registration?.devices.some(d => d.open && peer === "device-" + d.key),
         offer: () => {
           if (!active() || !this.registration?.share || !this.publicKey) return;
           const pending = this.routedInvite ? this.pairing.current : undefined;

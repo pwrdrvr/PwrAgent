@@ -354,8 +354,9 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
           </div>
         </>}
         {status.devices?.length ? <div className="connect-devices">
-          {status.devices.map(({ key, send, forward }) => <div key={key} className="cloudflare-setup__client">
+          {status.devices.map(({ key, send, forward, open: opens }) => <div key={key} className="cloudflare-setup__client">
             <span>iPhone · {key.slice(0, 8)} · {send ? "Read and send" : "Read only"}</span>
+            {!status.viaOnly && forward && !opens && button("Allow opening their threads", { action: "connect-forward", key, enabled: true })}
             {!status.viaOnly && (enabled || checking || forward) && button(forward ? "Stop forwarding" : "Allow other computers",
               { action: "connect-forward", key, enabled: !forward })}
             {button("Revoke " + key.slice(0, 8), { action: "connect-revoke", key })}

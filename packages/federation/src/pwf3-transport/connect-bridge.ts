@@ -10,6 +10,9 @@ type Local = {
   offer(): Offer | undefined;
   owner: Options;
   forward(peer: string): boolean;
+  // Whether this phone may open other owners' threads through this gateway.
+  // Separate from forward: a private circuit needs that owner's own pairing.
+  open?(peer: string): boolean;
 };
 type SummaryReader = ((phone: Session, limit: number, cursor: Uint8Array | undefined,
   signal: AbortSignal, knownRev?: Uint8Array) => Promise<Pwf3IpcResult<CollectionResponse>>)
@@ -125,12 +128,13 @@ export class ConnectBridge {
     return true;
   }
 
-  // The phone's own consent for other computers, off unless the operator
-  // allowed it here. It bounds every private circuit and every routed call.
+  // What the operator allowed this phone to do on other owners. Consent given
+  // for private circuits alone, before CONNECT v5, does not extend to it.
   private consent(phone: Session) {
-    if (!phone.authenticatedConnectIngress || (phone.profiles?.get(Pwf3ProfileId.CONNECT) ?? 0) < 5) return 0;
-    for (const link of this.phones) if (link.session === phone) return link.grant() & 7;
-    return 0;
+    if (!phone.authenticatedConnectIngress || (phone.profiles?.get(Pwf3ProfileId.CONNECT) ?? 0) < 5
+      || phone.signal.aborted || ![...this.phones].some(link => link.session === phone)
+      || !this.local?.open?.(phone.peer!)) return 0;
+    return Number(phone.receiveScopes & 7n);
   }
 
   private threadGrant(link: Link) {

@@ -24,12 +24,15 @@ function fixture(localId = "gateway") {
   };
   const local = vi.fn(async (_phone: Session, _cursor: Uint8Array | undefined, _signal: AbortSignal) => page([5, 2]));
   const peers = new Map<string, (session: Session, n: number, cursor: Uint8Array | undefined, signal: AbortSignal) => Promise<Result>>();
-  const dashboard = new ConnectDashboard({ local: () => localId, owners: () => new Map(peers) }, local);
+  const access = new Map<string, number>(), labels = new Map<string, string>();
+  const dashboard = new ConnectDashboard({
+    local: () => localId, owners: () => new Map(peers), access: () => new Map(access), labels: () => labels,
+  }, local);
   const capture = vi.fn();
   const signal = new AbortController().signal;
   const read = (cursor?: Uint8Array, active = phone) => dashboard.read(active as unknown as Session,
     { collection_id: Id.THREAD_LIST, scope_params: tuple("gateway", "summary"), page_limit: 2, cursor }, signal, capture);
-  return { phone, local, peers, capture, read };
+  return { phone, local, peers, access, labels, capture, read };
 }
 
 afterEach(() => { vi.useRealTimers(); });
@@ -138,12 +141,49 @@ it("bounds a stalled local read and releases the gateway for another phone", asy
   expect(local).toHaveBeenCalledTimes(2);
 });
 
+it("describes thread access only to phones that negotiated it, and only for owners they already list", async () => {
+  for (const profile of [2, 3, 4, 5]) {
+    const { phone, peers, access, labels, read } = fixture();
+    phone.profiles.set(13, profile);
+    peers.set("owner", async () => page([4]));
+    peers.set("refused", async () => failure(E.ERR_SCOPE_DENIED));
+    for (const id of ["gateway", "owner", "refused", "stranger"]) labels.set(id, "Name of " + id);
+    for (const id of ["owner", "refused", "stranger"]) access.set(id, 7);
+    const head = await read();
+    if (!head.ok || head.value.kind !== "Page" || !(head.value.metadata instanceof Map)) throw new Error("Expected page");
+    expect(head.value.metadata.get(1)).toEqual([tuple("gateway", "included"),
+      profile === 5 ? tuple("owner", "included", 7, "Name of owner") : tuple("owner", "included")]);
+    expect(JSON.stringify([...head.value.metadata.values()], (_, value: unknown) =>
+      value instanceof Map ? [...value] : value)).not.toMatch(/refused|stranger/);
+  }
+});
+
+it.each([undefined, 3])("discards a page when an owner's access changes to %s while it is read", async next => {
+  const { phone, peers, access, read, capture } = fixture();
+  phone.profiles.set(13, 5);
+  access.set("owner", 7);
+  const delayed = Promise.withResolvers<Result>();
+  peers.set("owner", () => delayed.promise);
+  const pending = read();
+  if (next) access.set("owner", next);
+  else access.delete("owner");
+  delayed.resolve(page([4]));
+  expect(await pending).toEqual(failure(E.ERR_SCOPE_DENIED));
+  expect(capture).not.toHaveBeenCalled();
+});
+
 it("fits all 32 coverage entries at the 128-byte federation identity limit", async () => {
   const ids = Array.from({ length: 32 }, (_, i) => "é".repeat(63) + String(i).padStart(2, "0"));
-  const { read, local, peers, capture } = fixture(ids[0]);
+  const { phone, read, local, peers, access, labels, capture } = fixture(ids[0]);
+  phone.profiles.set(13, 5);
   local.mockResolvedValue(page([]));
-  for (const id of ids.slice(1)) peers.set(id, async () => page([]));
-  const metadata = tuple(ids.map(id => tuple(id, "included")), 90);
+  const name = "界".repeat(64);
+  for (const id of ids.slice(1)) {
+    peers.set(id, async () => page([]));
+    access.set(id, 7);
+    labels.set(id, name);
+  }
+  const metadata = tuple(ids.map((id, i) => i ? tuple(id, "included", 7, name) : tuple(id, "included")), 90, ids[0]);
   expect(await read()).toMatchObject({ ok: true, value: { items: [], metadata } });
   const bytes = capture.mock.calls[0][0];
   expect(bytes.length + PWF3_HEADER_BYTES + 2).toBeLessThanOrEqual(256 * 1024);

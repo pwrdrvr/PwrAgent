@@ -172,11 +172,11 @@ const ownerIds = ["00000000-0000-4000-8000-000000000001", "00000000-0000-4000-80
 async function topology(id = gatewayId, ids: readonly string[] = ownerIds) {
   const gateway = await computer(id);
   const owners = await Promise.all(ids.map(computer));
-  const consent = { forward: true };
+  const consent = { open: true };
   const abort = new AbortController();
   onTestFinished(() => abort.abort());
   gateway.connectBridge.activate({
-    offer: () => undefined, forward: () => consent.forward,
+    offer: () => undefined, forward: () => true, open: () => consent.open,
   } as unknown as Parameters<ConnectBridge["activate"]>[0], abort.signal);
   const { connectBridge: bridge } = gateway;
   const reads = new ConnectReads({
@@ -253,7 +253,7 @@ async function run(steps: readonly Step[]) {
   };
   for (const action of steps) {
     if (action.kind === "consent") {
-      t.consent.forward = model.consent = action.on;
+      t.consent.open = model.consent = action.on;
       t.refresh();
     } else if (action.kind === "phone") {
       model.scopes = action.scopes;
@@ -369,7 +369,7 @@ it.each(["owner", "gateway", "consent"] as const)("ends an open thread's feed wh
   await new Promise(resolve => setTimeout(resolve, 20));
   if (side === "owner") owner!.grants.set(gateway.id, 0);
   else if (side === "gateway") gateway.grants.set(owner!.id, 0);
-  else consent.forward = false;
+  else consent.open = false;
   refresh();
   await vi.waitFor(() => expect(active.changed).toHaveBeenCalledWith(true));
   expect(await code(readHistory(active.viewer, { ...thread, remote: owner!.id }))).toBe(E.ERR_SCOPE_DENIED);

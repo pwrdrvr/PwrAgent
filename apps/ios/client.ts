@@ -1582,7 +1582,7 @@ function explainClosed(item: Work, machine: string) {
   const gateway = displayName(item.host);
   detailStatus.textContent = "Summary only · " + machine;
   detailContent.append(element("h1", "Can’t open this thread here yet"),
-    element("p", "On " + gateway + ", open Settings, then PwrAgent Connect. Turn on Allow other computers for this iPhone."),
+    element("p", "On " + gateway + ", open Settings, then PwrAgent Connect. Allow this iPhone to open threads on other computers."),
     element("p", "If it is already on, update PwrAgent on " + machine + "."));
 }
 

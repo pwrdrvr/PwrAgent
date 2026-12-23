@@ -98,8 +98,20 @@ ID. With one directly paired computer on CONNECT v3, the phone requests
 one recent dashboard from that gateway. Each authorized owner contributes
 its own summaries over an authenticated link. The gateway can read the
 summaries. A partial response is marked as catching up. Remote rows include
-the federation instance ID and remain summary-only. They cannot open the
-gateway’s similarly named threads, reviews, drafts or reply routes.
+the federation instance ID, so they never open the gateway’s similarly named
+threads, reviews, drafts or reply routes.
+
+On CONNECT v5 a remote row opens its own thread through the gateway when
+**Allow other computers** is on for this phone in the gateway’s PwrAgent
+Connect settings. The gateway and the owner each authorize the phone on every
+read and reply. A row shows Summary only when that switch is off or when
+either computer needs an update. Remote reviews show the owner’s last saved
+status, and to-dos stay on the paired computer. If the owner goes offline, the
+draft stays and the phone reads again when it returns. An unconfirmed reply is
+looked up and never sent twice.
+
+The phone is never told that a computer it cannot see exists. If one is
+missing, the gateway’s PwrAgent Connect settings name it and say what to do.
 
 Phones with multiple saved pairings, private circuits or older gateways
 continue to read each paired owner's inventory directly. Neither path
@@ -230,9 +242,10 @@ against the saved identities and its expiration time.
 * Grant 3 allows reading. With grant 7 the phone can also issue
   `command.dispatch` and `command.receipt` for a text-only `turn.start` on
   an authorized local thread. The owner checks the command hash and binds
-  delivery to the approved device key. Lookup keeps the same durable namespace
+  delivery to the approved device key. For a thread on another computer that
+  owner binds delivery to the device key and the gateway together. Lookup keeps the same durable namespace
   across upgrades. The phone cannot choose an execution mode, submit resources,
-  impersonate another caller or forward through this session.
+  impersonate another caller or name more than one computer behind the gateway.
 * Upgrade the owner and phone together. The shared endpoint uses the saved
   device pins and Access identity. An older phone requires an app update.
   There is no protocol downgrade.

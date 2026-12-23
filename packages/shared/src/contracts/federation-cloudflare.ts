@@ -232,7 +232,8 @@ export type CloudflareSetupStatus = {
     hostname?: string;
     viaOnly?: boolean;
     share?: boolean;
-    devices?: { key: string; send: boolean; forward?: boolean }[];
+    /** `open` is absent when forwarding was allowed before it covered opening threads. */
+    devices?: { key: string; send: boolean; forward?: boolean; open?: boolean }[];
     /**
      * Connected computers whose threads a phone paired here cannot list, or
      * can list but not open. For this computer's settings only: a phone never

@@ -4,7 +4,7 @@ import https from "node:https";
 import { once } from "node:events";
 import WebSocket from "ws";
 import fc from "fast-check";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { generateFederationIdentityKeyPair } from "@pwragent/federation/federation-identity";
 import { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
 import { bindSocket, subprotocol } from "@pwragent/federation/pwf3-transport/ws-carrier";
@@ -501,6 +501,31 @@ it.each([false, true])("restores only explicitly approved phone keys and persist
   await disposeManagedConnect();
   expect((await restore()).status.devices).toEqual([]);
   await expect(connect("device-" + key)).rejects.toBeDefined();
+});
+
+it("does not read an earlier forwarding choice as permission to open other computers' threads", async () => {
+  await prepare();
+  const activate = vi.spyOn(connectBridge, "activate");
+  await getManagedConnect().run({ action: "connect-gateway" });
+  const key = "A".repeat(43), peer = "device-" + key;
+  await disposeManagedConnect();
+  state.saved = { ...state.saved!, devices: [{ key, send: true, forward: true }] };
+  state.omissions = [{ label: "Laptop", reason: "protocol" }];
+  onTestFinished(() => { state.omissions = []; });
+  const service = getManagedConnect();
+  await service.run({ action: "restore" });
+  const local = activate.mock.calls.at(-1)![0];
+  expect([local.forward(peer), local.open!(peer)]).toEqual([true, false]);
+  expect(service.status.omitted).toEqual(state.omissions);
+  for (const enabled of [true, false]) {
+    await service.run({ action: "connect-forward", key, enabled });
+    expect([local.forward(peer), local.open!(peer)]).toEqual([enabled, enabled]);
+    expect(state.saved?.devices).toEqual([{ key, send: true, forward: enabled, open: enabled }]);
+  }
+  // Without a phone there is nothing to explain.
+  await service.run({ action: "connect-revoke", key });
+  expect(local.open!(peer)).toBe(false);
+  expect(service.status.omitted).toBeUndefined();
 });
 
 it("never restarts a tunnel with no edge authentication, even with approved phones", async () => {
