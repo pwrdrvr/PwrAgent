@@ -405,6 +405,9 @@ test("close the blocked remainder by keyboard in a small window and give the spa
     await expect(details).toHaveAttribute("aria-expanded", "false");
     await expect(card).toContainText("Changes applied in v3 stay in effect.");
     if (capture) await window.screenshot({ path: path.join(capture, "small-closed.png") });
+    // The replay cannot run the turn that reports the result, so a failed turn
+    // joins the transcript. Measure with it there: it takes space from Reply.
+    await expect(window.locator(".transcript-panel").getByText("Turn failed", { exact: true })).toBeVisible();
     const compact = await height(card);
     expect(compact).toBeLessThan(100);
     expect(compact).toBeLessThan(open);
@@ -417,8 +420,16 @@ test("close the blocked remainder by keyboard in a small window and give the spa
     await expect(details).toHaveAttribute("aria-expanded", "true");
     await expect(details).toBeFocused();
     await expect(card).toContainText("Already applied in v3");
-    await expect(reply).toBeInViewport();
+    // This narrow, the thread stacks and the page scrolls. Opening the receipt
+    // takes no more than the request did, and Reply is a scroll away.
+    expect(await height(card)).toBeLessThanOrEqual(open);
     if (capture) await window.screenshot({ path: path.join(capture, "small-expanded.png") });
+    await reply.scrollIntoViewIfNeeded();
+    await expect(reply).toBeInViewport({ ratio: 1 });
+    await window.setViewportSize({ width: 1200, height: 560 });
+    await expect(reply).toBeInViewport({ ratio: 1 });
+    await window.setViewportSize({ width: 720, height: 560 });
+    await expect(details).toBeFocused();
     await window.keyboard.press("Tab");
     await expect(card.getByRole("button", { name: "Dismiss setup proposal" })).toBeFocused();
     await window.keyboard.press("Enter");
