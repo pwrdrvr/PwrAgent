@@ -16,6 +16,19 @@ const button = (name: string | RegExp) => screen.getByRole("button", { name });
 const tab = (name: string) => fireEvent.click(screen.getByRole("tab", { name }));
 const enter = (name: string, value: string) => fireEvent.change(screen.getByLabelText(name), { target: { value } });
 
+// The list, source and access reads land independently, and the SDK read starts
+// only after access. The source alone does not mean the workbench is ready.
+const opened = () => waitFor(() => {
+  screen.getByDisplayValue(source);
+  screen.getByText("1 shown · Page 1");
+  screen.getByText("Base declarations");
+});
+// For views that hide the editor, where the SDK read has nothing to show.
+const readsSettled = (api: ReturnType<typeof mount>["api"], sdkReads: number) => waitFor(() => {
+  expect(api.mock.calls.filter(([r]) => r.op === "sdk")).toHaveLength(sdkReads);
+  expect(api.mock.settledResults.every(result => result.type === "fulfilled")).toBe(true);
+});
+
 function mount(options: {
   stale?: boolean; denied?: boolean; quarantine?: boolean; historical?: boolean;
   noSdk?: boolean; digestOnly?: boolean; revoke?: string; connector?: boolean;
@@ -69,7 +82,7 @@ function mount(options: {
 
 it("shows a caught and replayed step in the successful parent receipt", async () => {
   mount();
-  await screen.findByRole("button", { name: "Edit" });
+  await opened();
   tab("Runs");
   const steps = await screen.findByRole("group", { name: "Script steps" });
   fireEvent.click(within(steps).getByText(/agentTask · Failed · Replayed/));
@@ -80,6 +93,7 @@ it("shows a caught and replayed step in the successful parent receipt", async ()
 it("carries all pin fields and never loads a source after an owner refusal", async () => {
   const { api } = mount({ denied: true });
   await screen.findByText("Owner denied");
+  await readsSettled(api, 1);
   expect(api.mock.calls.filter(([r]) => r.op === "get")).toEqual([[{
     actor, op: "get", target: { slug: "echo", revision: item.revision, scope: item.scope, version: 2, sourceHash: item.sourceHash },
   }]]);
@@ -88,7 +102,8 @@ it("carries all pin fields and never loads a source after an owner refusal", asy
 
 it("protects a stale draft and refuses an unchecked overwrite even after fixture failure", async () => {
   const { api, close } = mount({ stale: true });
-  fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+  await opened();
+  fireEvent.click(button("Edit"));
   enter("JavaScript source", "edited");
   tab("Test");
   enter("Input JSON", "[]");
@@ -100,7 +115,9 @@ it("protects a stale draft and refuses an unchecked overwrite even after fixture
   fireEvent.click(button("Review publish"));
   expect(screen.getByText(/Last fixture/).textContent).toContain("failed");
   fireEvent.click(button("Publish"));
-  await screen.findByText("Another publication");
+  // The refusal starts a read of the current version to compare with the draft.
+  await screen.findByText("Compare current v2 with this draft");
+  expect(screen.getByText("Another publication")).toBeTruthy();
   expect(api).toHaveBeenCalledWith(expect.objectContaining({ op: "publish", expectedVersion: 2, draft: expect.objectContaining({ source: "edited" }) }));
   expect(button("Review publish").hasAttribute("disabled")).toBe(true);
   tab("Source");
@@ -113,8 +130,8 @@ it("protects a stale draft and refuses an unchecked overwrite even after fixture
 
 it("reviews live effects before one explicit run and keeps the historical target", async () => {
   const { api } = mount({ historical: true });
-  const sourceTab = await screen.findByRole("tab", { name: "Source" });
-  fireEvent.keyDown(sourceTab, { key: "ArrowRight" });
+  await opened();
+  fireEvent.keyDown(screen.getByRole("tab", { name: "Source" }), { key: "ArrowRight" });
   expect(document.activeElement?.textContent).toBe("Permissions");
   tab("Test");
   fireEvent.click(button("Review live run"));
@@ -130,7 +147,8 @@ it("reviews live effects before one explicit run and keeps the historical target
 
 it("blocks live runs of quarantined revisions while keeping fixture tests available", async () => {
   mount({ quarantine: true });
-  await screen.findByText(/Quarantined/);
+  await opened();
+  expect(screen.getByText(/Quarantined/)).toBeTruthy();
   tab("Test");
   expect(button("Review live run").hasAttribute("disabled")).toBe(true);
   expect(button("Test fixture").hasAttribute("disabled")).toBe(false);
@@ -138,7 +156,7 @@ it("blocks live runs of quarantined revisions while keeping fixture tests availa
 
 it("filters without catalog fanout and clears drafts only after confirmation", async () => {
   const { api, close } = mount();
-  await screen.findByDisplayValue(source);
+  await opened();
   enter("Find scripts on this page", "absent");
   expect(screen.queryByRole("button", { name: /Echo ·/ })).toBeNull();
   expect(api.mock.calls.filter(([r]) => r.op === "list")).toHaveLength(1);
@@ -152,7 +170,7 @@ it("filters without catalog fanout and clears drafts only after confirmation", a
 
 it("inspects the exact object without offering destruction to an Agent lacking script_delete", async () => {
   const { api } = mount();
-  await screen.findByDisplayValue(source);
+  await opened();
   tab("Services");
   fireEvent.click(await screen.findByRole("button", { name: "Inspect" }));
   await screen.findByText(/"n": 42/);
@@ -164,7 +182,7 @@ it("inspects the exact object without offering destruction to an Agent lacking s
 
 it("reveals the rotated bearer only until the operator leaves Services", async () => {
   const { api } = mount();
-  await screen.findByDisplayValue(source);
+  await opened();
   tab("Services");
   fireEvent.click(await screen.findByRole("button", { name: "Rotate token" }));
   fireEvent.click(button("Confirm rotate"));
@@ -179,7 +197,8 @@ it("reveals the rotated bearer only until the operator leaves Services", async (
 
 it("discovers only the selected connector and stages both grants and the exact schema in the draft", async () => {
   const { api } = mount();
-  fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+  await opened();
+  fireEvent.click(button("Edit"));
   tab("Permissions");
   expect(api.mock.calls.some(([r]) => r.op === "connector")).toBe(false);
   fireEvent.click(button("Find tools on Calendar"));
@@ -194,7 +213,7 @@ it("discovers only the selected connector and stages both grants and the exact s
 
 it("sends an exact revision without inventing a workflow version", async () => {
   const { api } = mount({ digestOnly: true });
-  await screen.findByDisplayValue(source);
+  await opened();
   expect(api.mock.calls.find(([r]) => r.op === "get")?.[0]).toEqual({
     op: "get", actor, target: { slug: "echo", scope: "agent", revision: item.revision, sourceHash: item.sourceHash },
   });
@@ -202,17 +221,22 @@ it("sends an exact revision without inventing a workflow version", async () => {
 });
 
 it.each(["Runs", "Services", "Versions"])("clears source when %s discovers a revoked owner", async name => {
-  mount({ revoke: name === "Runs" ? "runs" : name === "Versions" ? "history" : "services" });
-  await screen.findByDisplayValue(source);
+  const { api } = mount({ revoke: name === "Runs" ? "runs" : name === "Versions" ? "history" : "services" });
+  await opened();
   tab(name);
   await screen.findByText(/Source hidden/);
+  await readsSettled(api, 2);
   expect(screen.queryByRole("tab", { name: "Source" })).toBeNull();
   expect(screen.queryByDisplayValue(source)).toBeNull();
 });
 
 it("uses operation grants for runs and deletion when SDK discovery is denied", async () => {
   mount({ noSdk: true });
-  await screen.findByDisplayValue(source);
+  await waitFor(() => {
+    screen.getByDisplayValue(source);
+    screen.getByText("1 shown · Page 1");
+    expect(button("New script").hasAttribute("disabled")).toBe(false);
+  });
   tab("Test");
   expect(button("Review live run").hasAttribute("disabled")).toBe(false);
   tab("Services");
@@ -221,7 +245,7 @@ it("uses operation grants for runs and deletion when SDK discovery is denied", a
 
 it("allows a new destination after a slug collision without discarding source", async () => {
   const { api } = mount({ stale: true });
-  await screen.findByDisplayValue(source);
+  await opened();
   fireEvent.click(button("New script"));
   enter("Slug", "echo");
   enter("JavaScript source", "unpublished source");
@@ -240,7 +264,7 @@ it("allows a new destination after a slug collision without discarding source", 
 
 it("discloses runtime inference and unavailable connectors before a live run", async () => {
   mount({ connector: true });
-  await screen.findByDisplayValue(source);
+  await opened();
   tab("Test");
   fireEvent.click(button("Review live run"));
   const sheet = within(screen.getByRole("dialog", { name: "Run echo" }));
@@ -250,7 +274,7 @@ it("discloses runtime inference and unavailable connectors before a live run", a
 
 it("warns about token revocation even when restoring an older script without services", async () => {
   mount({ historical: true });
-  await screen.findByDisplayValue(source);
+  await opened();
   tab("Versions");
   await screen.findByRole("button", { name: "Open v2" });
   fireEvent.click(button("Restore v2"));
@@ -260,7 +284,7 @@ it("warns about token revocation even when restoring an older script without ser
 
 it("can retry the same connector and refresh the tool schema", async () => {
   const { api } = mount();
-  await screen.findByDisplayValue(source);
+  await opened();
   tab("Permissions");
   fireEvent.click(button("Find tools on Calendar"));
   await screen.findByText("events");
@@ -270,7 +294,7 @@ it("can retry the same connector and refresh the tool schema", async () => {
 
 it("opens retired metadata before selecting a readable revision", async () => {
   const { api } = mount();
-  await screen.findByDisplayValue(source);
+  await opened();
   fireEvent.click(button("Agent"));
   enter("Retired script slug", "echo");
   fireEvent.click(button("Open history"));
