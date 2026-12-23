@@ -1,6 +1,6 @@
 import { browserLogin } from "@pwragent/federation/pwr-connect/browser-login";
 import { ConnectClient, connectOrigin } from "@pwragent/federation/pwr-connect/client";
-import type { Device, DeviceRole, Join } from "@pwragent/federation/pwr-connect/contract";
+import type { DeviceRole, Join } from "@pwragent/federation/pwr-connect/contract";
 import { ConnectError } from "@pwragent/federation/pwr-connect/errors";
 import { DeviceKey, vouch } from "@pwragent/federation/pwr-connect/key";
 import { ConnectPresence, type PresenceState } from "@pwragent/federation/pwr-connect/presence";
@@ -33,7 +33,7 @@ export interface PwrDrvrConnectHost {
   /** Peers this computer answers. */
   trusted: (identity: string) => boolean;
   /** Peers in either direction, to show which computers are paired. */
-  paired: (identity: string) => boolean;
+  paired: () => ReadonlySet<string>;
   answer: (join: Join, signal: AbortSignal) => Promise<RelayLink>;
   /** A dial can work now. */
   online: () => void;
@@ -63,6 +63,14 @@ interface Active {
   rendezvous: ConnectRendezvous<RelayLink>;
 }
 
+/** A directory entry as `status` shows it. Checking its signature once is enough. */
+interface Computer {
+  name: string;
+  self: boolean;
+  online: boolean;
+  identity?: string;
+}
+
 export class PwrDrvrConnect {
   private account?: PwrDrvrConnectAccount;
   private loading?: Promise<void>;
@@ -71,7 +79,12 @@ export class PwrDrvrConnect {
   private client?: ConnectClient;
   private host?: PwrDrvrConnectHost;
   private active?: Active;
-  private devices: Device[] = [];
+  private computers: Computer[] = [];
+  /** Directory reads can overtake each other. */
+  private directoryReads = 0;
+  private directoryShown = 0;
+  /** The list on hand is older than the directory. The next `status` reads it again. */
+  private directoryStale = false;
   private notice?: PwrDrvrConnectNotice;
   private signingIn?: SigningIn;
 
@@ -81,6 +94,7 @@ export class PwrDrvrConnect {
     const origin = connectOrigin(this.deps.origin());
     if (origin !== this.origin) {
       this.origin = origin;
+      this.deactivate();
       this.client = undefined;
       this.loading = undefined;
     }
@@ -91,7 +105,7 @@ export class PwrDrvrConnect {
       if (this.origin !== origin) return;
       this.account = account;
       // A login for another service stays stored but is not used.
-      if (account?.origin === origin) this.client = this.createClient(account);
+      this.client = account?.origin === origin ? this.createClient(account) : undefined;
     })().catch(error => {
       // Secure storage can become available later in the same run.
       this.loading = undefined;
@@ -119,6 +133,11 @@ export class PwrDrvrConnect {
   async attach(host: PwrDrvrConnectHost) {
     this.detach();
     this.host = host;
+    const saved = await this.saving.then(() => true, () => false);
+    if (this.host !== host) return;
+    // Another process may have run Federation since the last read, and changed the account.
+    // Only this process has one that could not be stored, or that a sign-in is making.
+    if (saved && !this.signingIn) this.account = this.loading = undefined;
     await this.load();
     if (this.host === host) this.activate();
   }
@@ -132,7 +151,7 @@ export class PwrDrvrConnect {
   private deactivate() {
     const { active } = this;
     this.active = undefined;
-    this.devices = [];
+    this.computers = [];
     active?.presence.stop();
     active?.rendezvous.close();
   }
@@ -145,7 +164,7 @@ export class PwrDrvrConnect {
     const presence: ConnectPresence = new ConnectPresence({
       client: {
         key: client.key,
-        localTime: at => client.localTime(at), token: () => client.token(),
+        token: () => client.token(),
         offer: (target, capabilities) => client.offer(target, capabilities),
         session: id => client.session(id), end: id => client.end(id),
         // Enrolling shares the socket's retries.
@@ -163,7 +182,13 @@ export class PwrDrvrConnect {
       },
       offered: session => { void rendezvous.offered(session); },
       ended: id => rendezvous.ended(id),
-      directory: () => { void this.readDirectory(active); },
+      directory: () => {
+        if (this.active !== active) return;
+        // Only Settings shows the list. Reading it for every computer that comes or goes
+        // would use up the requests that all computers behind one address share.
+        if (this.computers.length) this.directoryStale = true;
+        else void this.readDirectory(active);
+      },
       state: state => this.moved(active, state),
     });
     const rendezvous = new ConnectRendezvous<RelayLink>({
@@ -194,12 +219,18 @@ export class PwrDrvrConnect {
   }
 
   private async readDirectory(active: Active) {
+    const read = ++this.directoryReads;
+    this.directoryStale = false;
     try {
       const devices = await active.client.devices();
-      if (this.active !== active) return;
-      this.devices = devices;
+      if (this.active !== active || read < this.directoryShown) return;
+      this.directoryShown = read;
+      this.computers = devices.map(device => ({
+        name: device.name, self: device.self, online: device.online, identity: active.client.identityOf(device),
+      }));
       this.deps.changed?.();
     } catch (error) {
+      if (this.active === active) this.directoryStale = true;
       this.deps.log?.("PwrDrvr Connect directory could not be read", { code: codeOf(error) });
     }
   }
@@ -223,7 +254,16 @@ export class PwrDrvrConnect {
         signing.url = url;
         void this.deps.openExternal(url).catch(() => undefined);
       }, signing.stopping.signal);
-      await this.saving;
+      try {
+        await this.saving;
+        signing.stopping.signal.throwIfAborted();
+        if (this.origin !== origin) throw new ConnectError("invalid_origin");
+      } catch (error) {
+        // Nothing here would use this login, so the service must not keep it.
+        await client.signOut().catch(() => undefined);
+        throw error;
+      }
+      this.deactivate();
       this.client = client;
       this.activate();
     } catch (error) {
@@ -253,12 +293,13 @@ export class PwrDrvrConnect {
     await this.load();
     this.notice = undefined;
     this.deactivate();
-    const signedOut = this.client?.signOut();
-    this.deps.changed?.();
-    await this.saving;
-    await signedOut?.catch(error => {
+    // Handled from the start: this can fail while the key store is still writing.
+    const signedOut = this.client?.signOut().catch(error => {
       this.deps.log?.("PwrDrvr Connect could not be told about the sign-out", { code: codeOf(error) });
     });
+    this.deps.changed?.();
+    await this.saving;
+    await signedOut;
   }
 
   /** Whether this route can be tried. */
@@ -281,20 +322,18 @@ export class PwrDrvrConnect {
   async status(): Promise<PwrDrvrConnectStatus> {
     await this.load().catch(() => undefined);
     const { active, client, host, notice, signingIn } = this;
+    if (active && this.directoryStale) void this.readDirectory(active);
     const login = client?.login;
+    const paired = this.computers.length ? host?.paired() : undefined;
     return {
       origin: this.deps.origin(),
       account: signingIn ? "signing_in" : login ? "signed_in" : "signed_out",
       ...(login ? { workspace: login.workspace.name } : {}),
       presence: active?.presence.state ?? "stopped",
       ...(notice ? { notice } : {}),
-      computers: this.devices.map(device => {
-        const identity = client?.identityOf(device);
-        return {
-          name: device.name, self: device.self, online: device.online,
-          paired: identity !== undefined && (host?.paired(identity) ?? false),
-        };
-      }),
+      computers: this.computers.map(({ identity, ...computer }) => (
+        { ...computer, paired: identity !== undefined && (paired?.has(identity) ?? false) }
+      )),
     };
   }
 }

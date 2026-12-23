@@ -68,8 +68,9 @@ export async function browserLogin(client: ConnectClient, opened: (url: string) 
       timer = setTimeout(() => reject(new ConnectError("expired")), waitMs);
       let used = false;
       server.on("request", (request, response) => {
-        const url = new URL(request.url ?? "/", redirect);
-        const found = request.method === "GET" && url.pathname === callbackPath && !used
+        // Any page in the browser can reach this port, also with a target like `//` that is no address.
+        const url = URL.canParse(request.url ?? "", redirect) ? new URL(request.url ?? "", redirect) : undefined;
+        const found = request.method === "GET" && url?.pathname === callbackPath && !used
           ? readCallback(url.searchParams, state, client.origin)
           : undefined;
         if (!found) return answer(response, 404, "Nothing here.");

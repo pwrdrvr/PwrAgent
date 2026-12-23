@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { connect } from "node:net";
 import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
 import { browserLogin, readCallback } from "../browser-login";
@@ -67,6 +68,23 @@ describe("Connect browser sign-in", () => {
     expect(sent.get("redirect_uri")).toBe(query.redirect_uri);
     // The listener is gone, so the address cannot be used again.
     await expect(callback(url, { state: query.state! })).rejects.toThrow();
+  });
+
+  it("survives a request whose target is no address", async () => {
+    // Any page in the browser can send these to a local port. One used to end the process.
+    const stopping = new AbortController();
+    const { url, done } = start(() => new Response(JSON.stringify(tokens)), stopping.signal);
+    const port = Number(new URL((await url).searchParams.get("redirect_uri")!).port);
+    for (const target of ["//", "///", "//[", "http://[", "*"]) {
+      const reply = await new Promise<string>((resolve, reject) => {
+        let text = "";
+        const socket = connect(port, "127.0.0.1", () => socket.write(`GET ${target} HTTP/1.1\r\nHost: x\r\n\r\n`));
+        socket.setEncoding("utf8").on("data", chunk => { text += chunk; }).on("end", () => resolve(text)).on("error", reject);
+      });
+      expect(reply).toMatch(/^HTTP\/1\.1 404/);
+    }
+    stopping.abort();
+    await expect(done).rejects.toMatchObject({ code: "cancelled" });
   });
 
   it("shows a page when the exchange is refused, and names the reason", async () => {

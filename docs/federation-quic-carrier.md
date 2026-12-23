@@ -117,6 +117,10 @@ and the default service, `https://connect.pwrapps.dev`, is for testing only.
 - The client looks for the directory entry whose Federation identity is its
   pinned gateway key. The gateway answers only identities of active members and
   declines everyone else.
+- An offer that the gateway does not answer within 30 seconds counts as failed,
+  so the other routes get their turn.
+- The list of computers in Settings is read while someone looks at it. The
+  service's request limit is shared by all computers behind one address.
 - The device key and the refresh token are in `state/pwrdrvr-connect.enc`,
   encrypted by the system's secure storage. Access tokens stay in memory.
 - Links that start over a direct WebSocket use Cloudflare's STUN server, but

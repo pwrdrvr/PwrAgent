@@ -9,7 +9,7 @@ afterEach(async () => { for (const step of cleanup.splice(0).reverse()) await st
 
 const host = (): PwrDrvrConnectHost => ({
   name: "Studio", roles: ["viewer"], identityPrivateKeyPem: generateFederationIdentityKeyPair().privateKeyPem,
-  trusted: () => false, paired: () => false, answer: () => Promise.reject(new Error("unused")), online: () => {},
+  trusted: () => false, paired: () => new Set(), answer: () => Promise.reject(new Error("unused")), online: () => {},
 });
 
 async function setup() {

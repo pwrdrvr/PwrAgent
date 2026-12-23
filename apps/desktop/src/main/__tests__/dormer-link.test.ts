@@ -56,6 +56,20 @@ it("starts Dormer again only after it changed", async () => {
   expect(await finder.find()).toBeUndefined();
 });
 
+it("asks an unusable Dormer again when the operator does", async () => {
+  // The first start after an install can outlast the probe while the system checks the new app.
+  const file = join(folder, "dormer");
+  writeFileSync(file, "new");
+  const probe = vi.fn(async (): Promise<string | undefined> => undefined);
+  const finder = new DormerLinkFinder([file], probe);
+  expect(await finder.find()).toMatchObject({ state: "outdated" });
+  probe.mockResolvedValue("0.2.0");
+  expect(await finder.find()).toMatchObject({ state: "outdated" });
+  expect(await finder.find(true)).toMatchObject({ state: "ready" });
+  await finder.find(true);
+  expect(probe).toHaveBeenCalledTimes(2);
+});
+
 // The stand-ins are shell scripts.
 describe.skipIf(process.platform === "win32")("a program that is started for real", () => {
   const program = (body: string) => {

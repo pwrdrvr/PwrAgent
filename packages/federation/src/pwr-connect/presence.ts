@@ -12,6 +12,9 @@ const lastRetryMs = 60_000;
 // A burst of devices coming online is one change to the reader.
 const directoryMs = 1500;
 const earlyLimit = 64;
+// A peer that is there answers at once. The service would hold the offer for two
+// minutes, and the caller has other routes to try.
+const answerMs = 30_000;
 
 export type PresenceState =
   | "stopped" | "connecting" | "online" | "waiting"
@@ -25,7 +28,7 @@ export type PresenceState =
   | "failed";
 
 export interface PresenceOptions {
-  client: Pick<ConnectClient, "openSocket" | "key" | "token" | "offer" | "session" | "end" | "localTime">;
+  client: Pick<ConnectClient, "openSocket" | "key" | "token" | "offer" | "session" | "end">;
   /** A device asks for a session. It may be delivered more than once. */
   offered: (session: Session) => void;
   /** Stop now, on every path. */
@@ -64,6 +67,8 @@ export class ConnectPresence {
   /** Answers that overtook the response which names their session. */
   private readonly early = new Map<string, Outcome>();
   private offering = 0;
+  /** Counts connections, to notice one that began while an offer was on its way. */
+  private greetings = 0;
   private directoryTimer?: ReturnType<typeof setTimeout>;
 
   constructor(private readonly options: PresenceOptions) {}
@@ -101,6 +106,7 @@ export class ConnectPresence {
     const { client } = this.options;
     // The answer arrives on the socket, so an offer without one is wasted.
     if (this.current !== "online") throw new ConnectError("offline");
+    const { greetings } = this;
     let session: Session;
     this.offering++;
     try {
@@ -117,27 +123,31 @@ export class ConnectPresence {
     else if (overtaken) outcome = overtaken;
     else if (session.state === "accepted") outcome = "accepted";
     else if (session.state === "ended") outcome = endedBy(session.endedReason);
-    else outcome = await this.wait(session, signal);
+    else {
+      const answer = this.wait(id, signal);
+      // The answer may have been sent while no socket was there to hear it.
+      if (this.greetings !== greetings) void this.reread(id);
+      outcome = await answer;
+    }
     if (outcome === "accepted") return session;
     // Nobody will use it, and open sessions are limited.
     if (outcome.code !== "declined") void client.end(id).catch(() => undefined);
     throw outcome;
   }
 
-  private wait(session: Session, signal: AbortSignal) {
+  private wait(id: string, signal: AbortSignal) {
     return new Promise<Outcome>(resolve => {
       const settle = (outcome: Outcome) => {
-        if (this.waiting.get(session.id) !== entry) return;
-        this.waiting.delete(session.id);
+        if (this.waiting.get(id) !== entry) return;
+        this.waiting.delete(id);
         clearTimeout(timer);
         signal.removeEventListener("abort", cancel);
         resolve(outcome);
       };
       const entry: Waiting = { settle };
       const cancel = () => settle(new ConnectError("cancelled"));
-      const left = this.options.client.localTime(session.expiresAt) - Date.now();
-      const timer = setTimeout(() => settle(new ConnectError("expired")), Math.max(0, left));
-      this.waiting.set(session.id, entry);
+      const timer = setTimeout(() => settle(new ConnectError("expired")), answerMs);
+      this.waiting.set(id, entry);
       signal.addEventListener("abort", cancel, { once: true });
       if (!this.stopping) settle(new ConnectError("cancelled"));
     });
@@ -192,6 +202,7 @@ export class ConnectPresence {
     let greeting: ReturnType<typeof setTimeout> | undefined;
     let stop: (() => void) | undefined;
     try {
+      signal.throwIfAborted();
       return await new Promise<never>((_resolve, reject) => {
         const fail = (closeCode: number) => reject(new ConnectError("closed", { closeCode }));
         stop = () => fail(1000);
@@ -220,6 +231,7 @@ export class ConnectPresence {
             return reject(new ConnectError("protocol"));
           }
           greeted = true;
+          this.greetings++;
           clearTimeout(greeting);
           this.become("online");
           this.directoryChanged();

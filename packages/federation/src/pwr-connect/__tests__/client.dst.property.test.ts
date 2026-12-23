@@ -126,7 +126,7 @@ describe("Connect client", () => {
       let now = 0;
       let calls = 0;
       const client = new ConnectClient({
-        origin, key, login: login("refresh-1"), now: () => now,
+        origin, key, login: login("refresh-1"), elapsed: () => now,
         fetch: async () => {
           calls++;
           return now < wait ? json({ error: "rate_limited" }, 429, headers) : json(tokens(1));
@@ -139,6 +139,27 @@ describe("Connect client", () => {
       now = wait;
       await expect(client.token()).resolves.toBe("access-1");
     }
+  });
+
+  it("stays quiet no longer than a 429 asks when the computer's clock moves", async () => {
+    // A clock that was an hour fast used to keep every request back for that hour.
+    await fc.assert(fc.asyncProperty(fc.integer({ min: -86_400_000, max: 86_400_000 }), async moved => {
+      let now = 1_700_000_000_000;
+      let elapsed = 0;
+      let limited = true;
+      const client = new ConnectClient({
+        origin, key, login: login("refresh-1"), now: () => now, elapsed: () => elapsed,
+        fetch: async () => limited ? json({ error: "rate_limited" }, 429, { "Retry-After": "60" }) : json(tokens(1)),
+      });
+      await expect(client.token()).rejects.toMatchObject({ code: "rate_limited" });
+      limited = false;
+      now += moved + 59_999;
+      elapsed += 59_999;
+      await expect(client.token()).rejects.toMatchObject({ code: "rate_limited" });
+      now += 1;
+      elapsed += 1;
+      await expect(client.token()).resolves.toBe("access-1");
+    }), { numRuns: 20 });
   });
 
   it("does not repeat what a refusal says unless it is a contract code", async () => {

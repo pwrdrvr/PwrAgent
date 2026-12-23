@@ -1938,31 +1938,30 @@ export class DesktopFederationRuntime {
 
   /** Looks again after the operator updated Dormer, and starts using it. */
   async recheckDormer() {
-    const dormer = await this.dormerLinks.find();
-    if (dormer?.state === "ready" && this.dormerWanted) await this.restart();
+    const dormer = await this.dormerLinks.find(true);
+    if (dormer?.state === "ready" && this.dormerWanted) {
+      // A second click while this restart runs must not ask for another.
+      this.dormerWanted = false;
+      await this.restart();
+    }
     return dormer;
   }
 
-  /** Whether an active Federation member uses this identity. Signing in to Connect is never enough. */
-  private pinsMemberIdentity(identity: string) {
-    return this.store().listPeerRecords().some(peer => {
-      if (!peer.pinnedPublicKeyPem || peer.revokedAt !== undefined || peer.status === "revoked"
-        || peer.status === "rejected" || peer.status === "disabled") return false;
+  /** The identities of active Federation members, and of the gateway. Signing in to Connect is never enough. */
+  private pinnedIdentities(members: boolean, gateway: boolean): ReadonlySet<string> {
+    const pems = members
+      ? this.store().listPeerRecords().filter(peer => peer.revokedAt === undefined && peer.status !== "revoked"
+        && peer.status !== "rejected" && peer.status !== "disabled").map(peer => peer.pinnedPublicKeyPem) : [];
+    if (gateway) pems.push(desktopFederationState.read("gatewayPublicKey"));
+    const identities = new Set<string>();
+    for (const pem of pems) {
       try {
-        return identityKeyOf(peer.pinnedPublicKeyPem) === identity;
+        if (pem) identities.add(identityKeyOf(pem));
       } catch {
-        return false;
+        // A pin that cannot be read matches nobody.
       }
-    });
-  }
-
-  private pinsGatewayIdentity(identity: string) {
-    const pem = desktopFederationState.read("gatewayPublicKey");
-    try {
-      return !!pem && identityKeyOf(pem) === identity;
-    } catch {
-      return false;
     }
+    return identities;
   }
 
   /** Adds PwrDrvr Connect as another route. A failure leaves every other route as it was. */
@@ -1978,8 +1977,8 @@ export class DesktopFederationRuntime {
         name: label || defaultInstanceLabel(),
         roles: answers ? ["host", "viewer"] : ["viewer"],
         identityPrivateKeyPem: privateKeyPem,
-        trusted: identity => answers && this.pinsMemberIdentity(identity),
-        paired: identity => (upstream && this.pinsGatewayIdentity(identity)) || (answers && this.pinsMemberIdentity(identity)),
+        trusted: identity => this.pinnedIdentities(answers, false).has(identity),
+        paired: () => this.pinnedIdentities(answers, upstream),
         answer: async (join, signal) => openRelay(join, { ...carrier, identity: await carrier.keys.loadOrCreate() }, signal),
         online: () => { if (!this.client) this.expediteReconnect(); },
       });

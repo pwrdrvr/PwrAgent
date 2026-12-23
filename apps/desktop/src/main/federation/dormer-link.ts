@@ -72,24 +72,29 @@ function greet(file: string): Promise<string | undefined> {
   });
 }
 
-/** Finds Dormer again on each call, and starts it again only after it changed. */
+/** Finds Dormer again on each call, and starts it again only after it changed or when asked to. */
 export class DormerLinkFinder {
-  private known?: { key: string; link: Promise<DormerLink> };
+  private known?: { key: string; link: Promise<DormerLink>; outdated?: boolean };
 
   constructor(private readonly paths = dormerPaths(), private readonly probe = greet) {}
 
-  async find(): Promise<DormerLink | undefined> {
+  /** `again`: ask an unusable Dormer once more. A slow first start looks like an old version. */
+  async find(again = false): Promise<DormerLink | undefined> {
     for (const file of this.paths) {
       const found = await stat(file).catch(() => undefined);
       if (!found?.isFile()) continue;
       const key = [file, found.ino, found.size, found.mtimeMs].join(":");
-      if (this.known?.key !== key) {
-        this.known = {
+      if (this.known?.key !== key || (again && this.known.outdated)) {
+        const known: NonNullable<typeof this.known> = {
           key,
-          link: this.probe(file).then(version => version === undefined
-            ? { state: "outdated", path: file }
-            : { state: "ready", command: [file, "pwr-link"], version }),
+          link: this.probe(file).then(version => {
+            known.outdated = version === undefined;
+            return version === undefined
+              ? { state: "outdated", path: file }
+              : { state: "ready", command: [file, "pwr-link"], version };
+          }),
         };
+        this.known = known;
       }
       return this.known.link;
     }

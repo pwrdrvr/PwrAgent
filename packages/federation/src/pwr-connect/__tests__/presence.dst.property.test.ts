@@ -53,7 +53,7 @@ class Service {
 
   get client() {
     return {
-      key, localTime: (at: number) => at, token: async () => "token",
+      key, token: async () => "token",
       openSocket: async () => {
         this.opened.push(Date.now());
         if (this.refuse) throw this.refuse;
@@ -108,14 +108,16 @@ describe("Connect device socket", () => {
 
   it("gives every offer the service's own answer, whatever is lost or overtaken on the way", async () => {
     const step = fc.oneof(
-      fc.record({ kind: fc.constant("offer" as const), responseMs: fc.integer({ min: 0, max: 400 }) }),
+      fc.record({ kind: fc.constant("offer" as const), responseMs: fc.integer({ min: 0, max: 5000 }) }),
       fc.record({ kind: fc.constant("decide" as const), accepted: fc.boolean() }),
       fc.record({ kind: fc.constantFrom("drop" as const, "silence" as const, "cancel" as const) }),
       fc.record({ kind: fc.constant("wait" as const), ms: fc.integer({ min: 1, max: 20_000 }) }),
     );
     await fc.assert(fc.asyncProperty(fc.array(step, { maxLength: 25 }), async steps => {
+      // A failed run must not leave timers for the runs that shrink it.
+      vi.clearAllTimers();
       const { service, presence } = setup();
-      const offers: { id?: string; cancelled: boolean; outcome?: string; stop: AbortController }[] = [];
+      const offers: { id?: string; cancelled: boolean; outcome?: string; ms?: number; stop: AbortController }[] = [];
       presence.start();
       await tick(1);
       for (const item of steps) {
@@ -125,9 +127,10 @@ describe("Connect device socket", () => {
           const offer: (typeof offers)[number] = { cancelled: false, stop: new AbortController() };
           service.responseMs = item.responseMs;
           offers.push(offer);
+          const from = Date.now() + item.responseMs;
+          const settled = (outcome: string) => Object.assign(offer, { outcome, ms: Date.now() - from });
           presence.offer("target", ["federation"], offer.stop.signal).then(
-            () => { offer.outcome = "accepted"; },
-            (error: unknown) => { offer.outcome = (error as ConnectError).code; },
+            () => settled("accepted"), (error: unknown) => settled((error as ConnectError).code),
           );
           offer.id = service.latest;
         } else if (item.kind === "decide") service.decide(item.accepted);
@@ -142,17 +145,34 @@ describe("Connect device socket", () => {
         await tick(1);
       }
       await tick(200_000);
-      for (const { id, outcome, cancelled } of offers) {
+      for (const { id, outcome, ms, cancelled } of offers) {
         const truth = service.sessions.get(id!)!;
         const answer = truth.state === "accepted" ? "accepted" : truth.state === "ended" ? "declined" : "expired";
-        expect(cancelled ? ["cancelled", answer] : [answer]).toContain(outcome);
+        // Later answers, and those a silent socket held back, find that the caller moved on.
+        expect(outcome === "expired" ? ms : 0).toBe(outcome === "expired" ? 30_000 : 0);
+        if (outcome !== "expired") expect(cancelled ? ["cancelled", answer] : [answer]).toContain(outcome);
+        // Losing the socket loses no answer that came in time.
+        else if (!steps.some(({ kind }) => kind === "silence" || kind === "wait")) expect(answer).toBe("expired");
         // Whatever nobody will use is given back, so that it does not count against the limit.
         expect(service.ended.includes(id!)).toBe(outcome !== "accepted" && outcome !== "declined");
       }
       presence.stop();
       await tick(3000);
       expect(vi.getTimerCount()).toBe(0);
-    }), { numRuns: 100 });
+    }), { numRuns: Number(process.env.MBT_RUNS ?? 100) });
+  });
+
+  it("hears an answer that was sent while it reconnected and its offer was still on its way", async () => {
+    const { service, presence } = setup();
+    presence.start();
+    await tick(1);
+    service.responseMs = 5000;
+    const offer = presence.offer("target", ["federation"], new AbortController().signal);
+    service.socket!.drop(1006);
+    service.decide(true);
+    await tick(5001);
+    await expect(offer).resolves.toMatchObject({ id: "s0" });
+    presence.stop();
   });
 
   it("notices a silent service within two pings and returns", async () => {

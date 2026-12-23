@@ -32,6 +32,8 @@ export interface ClientOptions {
   changed?: (login: ConnectLogin | undefined) => void;
   fetch?: typeof fetch;
   now?: () => number;
+  /** Milliseconds that no clock change moves. */
+  elapsed?: () => number;
 }
 
 /** `https://host[:port]`, or `http` on this computer for development. */
@@ -107,15 +109,18 @@ export class ConnectClient {
   private refreshing?: { login: ConnectLogin; token: Promise<string> };
   /** Server time minus local time. */
   private offset = 0;
-  private quietUntil = 0;
+  /** In `elapsed` time: a corrected clock must not turn one minute into an hour. */
+  private quietUntil = -Infinity;
   private readonly fetcher: typeof fetch;
   private readonly now: () => number;
+  private readonly elapsed: () => number;
 
   constructor(private readonly options: ClientOptions) {
     this.origin = connectOrigin(options.origin);
     this.key = options.key;
     this.fetcher = options.fetch ?? fetch;
     this.now = options.now ?? Date.now;
+    this.elapsed = options.elapsed ?? (() => performance.now());
     const { login } = options;
     // Its token must never leave for another service or be used with another key.
     if (login && login.origin === this.origin && login.deviceId === this.key.id) this.current = login;
@@ -356,12 +361,12 @@ export class ConnectClient {
   }
 
   private noted(error: ConnectError) {
-    if (error.detail.status === 429 && error.retryAfterMs) this.quietUntil = this.now() + error.retryAfterMs;
+    if (error.detail.status === 429 && error.retryAfterMs) this.quietUntil = this.elapsed() + error.retryAfterMs;
     return error;
   }
 
   private async send(method: string, path: string, headers: Record<string, string>, body?: string): Promise<unknown> {
-    const wait = this.quietUntil - this.now();
+    const wait = this.quietUntil - this.elapsed();
     // The limit counts every request, so asking again early only prolongs it.
     if (wait > 0) throw new ConnectError("rate_limited", { status: 429, retryAfterMs: wait });
     let response: Response;
