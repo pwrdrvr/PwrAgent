@@ -53,6 +53,22 @@ export function safeNonNegInt(value: number): number {
   return Number.isFinite(value) && value >= 0 ? Math.trunc(value) : 0;
 }
 
+export function safeNonNegFloat(value: number): number {
+  return Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
+function sameBuildInfo(
+  a: FederationBuildInfo | undefined,
+  b: FederationBuildInfo | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.kind !== b.kind) return false;
+  if (a.kind === "development" && b.kind === "development") {
+    return a.commitSha === b.commitSha && Boolean(a.detachedHead) === Boolean(b.detachedHead);
+  }
+  return true;
+}
+
 /** A content-free failure category: never the error message or URL. */
 export function classifyOtlpExportError(
   error: unknown,
@@ -87,8 +103,11 @@ export class DynamicOtlpResource implements Resource {
       changed = true;
     }
     if ("build" in identity) {
-      this.build = sanitizeFederationBuildInfo(identity.build);
-      changed = true;
+      const nextBuild = sanitizeFederationBuildInfo(identity.build);
+      if (!sameBuildInfo(this.build, nextBuild)) {
+        this.build = nextBuild;
+        changed = true;
+      }
     }
     if (changed) {
       this.current = this.buildResource();

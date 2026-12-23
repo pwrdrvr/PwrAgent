@@ -310,7 +310,7 @@ export class Pwf3OtlpExporter {
     // scan inactive windows, and repeated closes cannot subtract twice.
     const snapshot = previous ?? { transcripts: 0, items: 0, retained_bytes: 0 };
     for (const key of rendererGauges) {
-      const value = batch?.[key] ?? 0;
+      const value = safeNonNegInt(batch?.[key] ?? 0);
       this.live[key] += value - snapshot[key];
       snapshot[key] = value;
     }

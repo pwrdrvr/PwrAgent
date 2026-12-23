@@ -286,7 +286,10 @@ export class OtlpSdkTracePipeline {
       ? Math.trunc(measurement.endMs)
       : 0;
     const endNs = BigInt(safeEndMs) * 1_000_000n;
-    const durationNs = BigInt(Math.max(0, Math.round(measurement.elapsedMs * 1_000_000)));
+    const safeElapsedMs = Number.isFinite(measurement.elapsedMs) && measurement.elapsedMs > 0
+      ? measurement.elapsedMs
+      : 0;
+    const durationNs = BigInt(Math.round(safeElapsedMs * 1_000_000));
     const startNs = endNs > durationNs ? endNs - durationNs : 0n;
 
     const attributes: Attributes = {

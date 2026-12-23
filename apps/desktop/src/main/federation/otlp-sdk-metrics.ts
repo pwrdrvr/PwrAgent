@@ -3,6 +3,7 @@ import {
   type Counter,
   type Gauge,
   type Histogram,
+  type HrTime,
 } from "@opentelemetry/api";
 import {
   JsonMetricsSerializer,
@@ -20,6 +21,7 @@ import type { Operation, Outcome, QueueMode, Refresh } from "@pwragent/shared/ap
 import { rendererFields, type RendererBatch } from "@pwragent/shared/renderer-metrics";
 import {
   OtlpSdkJsonSignalExporter,
+  safeNonNegFloat,
   safeNonNegInt,
   sanitizeOtlpAttrValue,
   type DynamicOtlpResource,
@@ -136,6 +138,69 @@ export type OtlpMetricsPayload = {
 
 const textDecoder = new TextDecoder();
 
+const OVERFLOW_ATTRIBUTES = Object.freeze({ "otel.metric.overflow": true });
+
+/**
+ * Enforces a process-lifetime 512-series ceiling per instrument across all
+ * flushes. Upstream `@opentelemetry/sdk-metrics` only bounds cardinality within
+ * a single collection interval (`DeltaMetricProcessor`) and merges new keys
+ * unboundedly across flushes in `TemporalMetricProcessor`.
+ */
+class SeriesBounder {
+  private readonly seen = new Set<string>();
+
+  bound<T extends Record<string, string | boolean>>(
+    key: string,
+    attributes: T,
+  ): T | typeof OVERFLOW_ATTRIBUTES {
+    if (this.seen.has(key)) return attributes;
+    if (this.seen.size < MAX_METRIC_SERIES - 1) {
+      this.seen.add(key);
+      return attributes;
+    }
+    return OVERFLOW_ATTRIBUTES;
+  }
+}
+
+function isHrTimeBefore(a: HrTime, b: HrTime): boolean {
+  return a[0] < b[0] || (a[0] === b[0] && a[1] < b[1]);
+}
+
+function clampMetricDataPoints<TMetric extends ResourceMetrics["scopeMetrics"][number]["metrics"][number]>(
+  metric: TMetric,
+): TMetric {
+  let clamped = false;
+  for (const dp of metric.dataPoints) {
+    if (isHrTimeBefore(dp.endTime, dp.startTime)) {
+      clamped = true;
+      break;
+    }
+  }
+  if (!clamped) return metric;
+  return {
+    ...metric,
+    dataPoints: metric.dataPoints.map((dp) =>
+      isHrTimeBefore(dp.endTime, dp.startTime) ? { ...dp, endTime: dp.startTime } : dp,
+    ),
+  };
+}
+
+function clampDataPointTimestamps(resourceMetrics: ResourceMetrics): ResourceMetrics {
+  let changed = false;
+  const scopeMetrics = resourceMetrics.scopeMetrics.map((scope) => {
+    let scopeChanged = false;
+    const metrics = scope.metrics.map((metric) => {
+      const next = clampMetricDataPoints(metric);
+      if (next !== metric) scopeChanged = true;
+      return next;
+    });
+    if (!scopeChanged) return scope;
+    changed = true;
+    return { ...scope, metrics };
+  });
+  return changed ? { ...resourceMetrics, scopeMetrics } : resourceMetrics;
+}
+
 /**
  * Pull-on-flush SDK MetricReader with cumulative temporality for sums and
  * histograms, delta temporality for synchronous gauges (so LastValueAggregator
@@ -205,6 +270,19 @@ export class OtlpSdkMetricsPipeline {
   private readonly v8HeapUsedGauge: Gauge;
   private readonly eventLoopLagGauge: Gauge;
   private collectChain: Promise<unknown> = Promise.resolve();
+
+  private readonly refreshBounder = new SeriesBounder();
+  private readonly wireBytesBounder = new SeriesBounder();
+  private readonly peerBounder = new SeriesBounder();
+  private readonly requestsBounder = new SeriesBounder();
+  private readonly queueBounder = new SeriesBounder();
+  private readonly uncompressedBytesBounder = new SeriesBounder();
+  private readonly framesBounder = new SeriesBounder();
+  private readonly rpcErrorsBounder = new SeriesBounder();
+  private readonly subResetsBounder = new SeriesBounder();
+  private readonly refusalsBounder = new SeriesBounder();
+  private readonly rpcDurationBounder = new SeriesBounder();
+  private readonly operationDurationBounder = new SeriesBounder();
 
   constructor(options: {
     endpoint: string;
@@ -364,7 +442,7 @@ export class OtlpSdkMetricsPipeline {
   }
 
   addRefresh(operation: Refresh, trigger: string, rows: number, bytes: number): void {
-    const attrs = { operation, trigger };
+    const attrs = this.refreshBounder.bound(`${operation}\0${trigger}`, { operation, trigger });
     this.refreshRows.add(safeNonNegInt(rows), attrs);
     this.refreshBytes.add(safeNonNegInt(bytes), attrs);
   }
@@ -375,7 +453,11 @@ export class OtlpSdkMetricsPipeline {
     mode: QueueMode,
     scopes: number,
   ): void {
-    const attrs = { owner, operation, mode };
+    const attrs = this.queueBounder.bound(`${owner}\0${operation}\0${mode}`, {
+      owner,
+      operation,
+      mode,
+    });
     this.queueOperations.add(1, attrs);
     this.queueScopes.add(safeNonNegInt(scopes), attrs);
   }
@@ -388,13 +470,24 @@ export class OtlpSdkMetricsPipeline {
     mode: string;
     route: string;
   }): void {
-    this.requests.add(1, attrs);
+    const key = [
+      attrs.peer,
+      attrs.origin,
+      attrs.owner,
+      attrs.method,
+      attrs.mode,
+      attrs.route,
+    ].join("\0");
+    this.requests.add(1, this.requestsBounder.bound(key, attrs));
   }
 
   addRendererBatch(batch: RendererBatch): void {
     for (const key of rendererFields) {
       if (key === "transcripts" || key === "items" || key === "retained_bytes") continue;
-      this.rendererCounters[key].add(batch[key]);
+      const value = key === "commit_ms" || key === "paint_ms" || key === "long_task_ms"
+        ? safeNonNegFloat(batch[key])
+        : safeNonNegInt(batch[key]);
+      this.rendererCounters[key].add(value);
     }
   }
 
@@ -404,11 +497,12 @@ export class OtlpSdkMetricsPipeline {
     result: Outcome,
     trigger?: string,
   ): void {
-    const safeElapsed = Number.isFinite(elapsedMs) && elapsedMs >= 0 ? elapsedMs : 0;
+    const safeElapsed = safeNonNegFloat(elapsedMs);
     const attrs: Record<string, string> = trigger
       ? { operation: name, result, trigger }
       : { operation: name, result };
-    this.operationDuration.record(safeElapsed, attrs);
+    const key = trigger ? `${name}\0${result}\0${trigger}` : `${name}\0${result}`;
+    this.operationDuration.record(safeElapsed, this.operationDurationBounder.bound(key, attrs));
   }
 
   recordFrame(params: {
@@ -431,56 +525,90 @@ export class OtlpSdkMetricsPipeline {
       ? safeNonNegInt(params.uncompressedBytes)
       : wire;
 
-    const peerAttrs = {
-      peer: params.peer,
-      protocol: params.protocol,
-      direction: params.direction,
-    };
+    const peerAttrs = this.peerBounder.bound(
+      `${params.peer}\0${params.protocol}\0${params.direction}`,
+      {
+        peer: params.peer,
+        protocol: params.protocol,
+        direction: params.direction,
+      },
+    );
     this.peerWireBytes.add(wire, peerAttrs);
     this.peerFrames.add(1, peerAttrs);
 
-    this.wireBytes.add(wire, {
-      protocol: params.protocol,
-      direction: params.direction,
-      lane,
-      "frame.type": frameType,
-    });
-    this.uncompressedBytes.add(uncompressed, {
-      protocol: params.protocol,
-      direction: params.direction,
-      lane,
-    });
-    this.frames.add(1, {
-      protocol: params.protocol,
-      direction: params.direction,
-      lane,
-      "frame.type": frameType,
-      compressed: params.compressed === true,
-    });
+    this.wireBytes.add(
+      wire,
+      this.wireBytesBounder.bound(
+        `${params.protocol}\0${params.direction}\0${lane}\0${frameType}`,
+        {
+          protocol: params.protocol,
+          direction: params.direction,
+          lane,
+          "frame.type": frameType,
+        },
+      ),
+    );
+    this.uncompressedBytes.add(
+      uncompressed,
+      this.uncompressedBytesBounder.bound(
+        `${params.protocol}\0${params.direction}\0${lane}`,
+        {
+          protocol: params.protocol,
+          direction: params.direction,
+          lane,
+        },
+      ),
+    );
+    const compressed = params.compressed === true;
+    this.frames.add(
+      1,
+      this.framesBounder.bound(
+        `${params.protocol}\0${params.direction}\0${lane}\0${frameType}\0${compressed ? "1" : "0"}`,
+        {
+          protocol: params.protocol,
+          direction: params.direction,
+          lane,
+          "frame.type": frameType,
+          compressed,
+        },
+      ),
+    );
 
     if (params.latencyMs !== undefined && Number.isFinite(params.latencyMs) && params.latencyMs >= 0) {
       const method = sanitizeOtlpAttrValue(params.method ?? "other", 64);
       const outcome = params.error ? "error" : "ok";
-      this.rpcDuration.record(params.latencyMs, { method, outcome });
+      this.rpcDuration.record(
+        params.latencyMs,
+        this.rpcDurationBounder.bound(`${method}\0${outcome}`, { method, outcome }),
+      );
     }
 
     if (params.frameType === "RPC_ERR" && params.error) {
-      this.rpcErrors.add(1, {
-        method: sanitizeOtlpAttrValue(params.method ?? "other", 64),
-        "error.code": sanitizeOtlpAttrValue(params.error, 48),
-      });
+      const method = sanitizeOtlpAttrValue(params.method ?? "other", 64);
+      const code = sanitizeOtlpAttrValue(params.error, 48);
+      this.rpcErrors.add(
+        1,
+        this.rpcErrorsBounder.bound(`${method}\0${code}`, { method, "error.code": code }),
+      );
     }
 
     if (params.frameType === "SUB_RESET") {
-      this.subResets.add(1, {
-        direction: params.direction,
-        "error.code": sanitizeOtlpAttrValue(params.error ?? "unknown", 48),
-      });
+      const code = sanitizeOtlpAttrValue(params.error ?? "unknown", 48);
+      this.subResets.add(
+        1,
+        this.subResetsBounder.bound(`${params.direction}\0${code}`, {
+          direction: params.direction,
+          "error.code": code,
+        }),
+      );
     }
   }
 
   recordRefusal(reason: string, surface: string): void {
-    this.refusals.add(1, { reason, surface });
+    this.refusals.add(
+      1,
+      this.refusalsBounder.bound(`${reason}\0${surface}`, { reason, surface }),
+    );
   }
 
   collectResourceMetrics(snapshot: MetricsSnapshot): Promise<ResourceMetrics> {
@@ -497,7 +625,7 @@ export class OtlpSdkMetricsPipeline {
         this.eventLoopLagGauge.record(Math.round(snapshot.lag));
       }
       const { resourceMetrics } = await this.reader.collect();
-      return resourceMetrics;
+      return clampDataPointTimestamps(resourceMetrics);
     };
     const next = this.collectChain.then(run, run);
     this.collectChain = next.then(() => undefined, () => undefined);
