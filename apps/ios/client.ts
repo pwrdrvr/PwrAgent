@@ -466,7 +466,7 @@ async function remember(next: Computer[]) {
 }
 
 const dashboard = new DashboardState();
-type Observation = { review: Review; observed: number; baseline: string };
+type Observation = { review: Review; observed: number; baseline: string; remote?: string };
 // Compare only fields shared by inventory and detail. The selected review
 // also carries a head, refs and other fields absent from inventory.
 function reviewBaseline(pr: Review) {
@@ -1133,7 +1133,7 @@ function openDashboard(returnTo?: ReviewReturn) {
         if (owner.observations.size >= 100 && !previous) {
           owner.observations.delete(owner.observations.keys().next().value!);
         }
-        owner.observations.set(saved, { review: match, observed: result.observed, baseline });
+        owner.observations.set(saved, { review: match, observed: result.observed, baseline, remote });
         paint(selected, match, "checked", result.observed);
         render();
       } else {
@@ -2076,6 +2076,10 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
               ownerNames.set(host, name);
               refreshNames();
               void saveLocal(host).catch(storageFailure);
+            }
+            // A computer that left takes its live results along with its rows.
+            for (const [key, { remote }] of owner.observations) {
+              if (remote && !view.owners.has(remote)) owner.observations.delete(key);
             }
             if (owner.observations.size) {
               for (const item of view.items.values()) reconcileReviews(owner, item);

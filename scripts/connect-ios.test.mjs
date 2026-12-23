@@ -1440,6 +1440,40 @@ it("checks a review on another computer, and keeps the list when that computer r
   expect(main.querySelectorAll(".thread")).toHaveLength(3);
 });
 
+it("keeps no card or live review result of a computer across its departure", async () => {
+  const { main, tick, follow } = await remotePhone({ scopes: 15, versions: [7, 7], navigation: 5, todos: 1,
+    reviews: [pullRequest("passing")], answer: actionsAnswer() });
+  let seq = 0;
+  // CONNECT v6 removes and adds one computer without clearing the list.
+  const list = async (...present) => {
+    const [names, versioned] = [{ "remote-a": "Laptop", "remote-b": "Office" }, present.filter(id => id !== "local")];
+    const rows = versioned.map(id => tuple(id, tuple("same", undefined, undefined, "Task", undefined, 1, undefined, 10)
+      .set(17, "codex").set(18, "recent").set(19, false).set(21, [pullRequest("passing")])));
+    follow.mock.calls.at(-1)[1].batch(tuple(1, seq, ++seq, [tuple(new Uint8Array(32).fill(seq),
+      present.map(id => tuple(id, "codex", "same")), rows, tuple([tuple("local", "included"),
+        ...versioned.map(id => tuple(id, "included", 7, names[id], 7))], 90, "local", "Studio"))], undefined, 9));
+    await tick();
+  };
+  tab("Reviews");
+  await tick();
+  main.querySelector(".review").click();
+  await tick();
+  back();
+  await tick();
+  expect(main.querySelector(".review").textContent).toMatch(/failing/i);
+  tab("Attention");
+  await tick(10000);
+  expect(cards().sort()).toEqual(["Card on remote-a", "Card on remote-b", "Card on undefined"]);
+  await list("remote-b", "local");
+  expect(cards().sort()).toEqual(["Card on remote-b", "Card on undefined"]);
+  await list("remote-a", "remote-b", "local");
+  await tick(10000);
+  expect(cards().sort()).toEqual(["Card on remote-a", "Card on remote-b", "Card on undefined"]);
+  tab("Reviews");
+  await tick();
+  expect(main.querySelector(".review").textContent).not.toMatch(/failing/i);
+});
+
 it("asks an older computer for nothing that it cannot serve", async () => {
   const { main, tick, routed, thread, detail } = await remotePhone({ scopes: 15, navigation: 4, versions: [5, undefined],
     reviews: [pullRequest("passing")], answer: actionsAnswer() });

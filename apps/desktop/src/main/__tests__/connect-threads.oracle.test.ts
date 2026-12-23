@@ -528,15 +528,25 @@ it("runs nothing once the owner narrows access during an action", async () => {
   expect(owner!.created).toEqual([]);
 });
 
-it("keeps threads and replies through a gateway on the previous build", async () => {
+it.each([5, 6])("keeps threads and replies through a gateway on CONNECT v%i", async version => {
   const { gateway, reads, owners: [owner] } = await connected();
-  const { viewer, session } = await phone(gateway, reads, 15n, undefined, true, 5);
+  const { viewer, session } = await phone(gateway, reads, 15n, undefined, true, version);
   expect([viewer.routing, viewer.actions]).toEqual([true, false]);
   expect(await code(readHistory(viewer, { ...thread, remote: owner!.id }))).toBe(0);
   expect(await code(send(viewer, owner!.id, 1))).toBe(0);
   // The phone never sends an older gateway a call it does not know.
   await expect(threadTodos(viewer, undefined, owner!.id)).rejects.toThrow("Invalid PWF3 value");
-  expect(gateway.connectBridge.ownerVersion(session, owner!.id)).toBe(5);
+  expect(gateway.connectBridge.ownerVersion(session, owner!.id)).toBe(version);
+});
+
+it.each([5, 6])("runs no action on a computer on CONNECT v%i", async version => {
+  const { gateway, owners: [owner], active: { viewer, session } } = await connected(version);
+  expect(viewer.actions).toBe(true);
+  expect(gateway.connectBridge.ownerVersion(session, owner!.id)).toBe(version);
+  expect(await code(readHistory(viewer, { ...thread, remote: owner!.id }))).toBe(0);
+  expect(await code(threadTodos(viewer, undefined, owner!.id))).toBe(E.ERR_SCOPE_DENIED);
+  expect(await code(writes.create(viewer, owner!.id, 1))).toBe(E.ERR_SCOPE_DENIED);
+  expect(owner!.created).toEqual([]);
 });
 
 it("refuses every other operation for another owner", async () => {
