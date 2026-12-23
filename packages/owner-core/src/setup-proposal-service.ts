@@ -123,6 +123,8 @@ function appliedChanges(p: SetupProposal): SetupAppliedChanges | undefined {
   };
 }
 
+const OTHER_REQUEST = "Another setup request is open for this thread and project. Use that request.";
+
 // An application may outlive a viewer or a service wrapper, but not its
 // lease. PID liveness alone cannot distinguish a failed save from a live one.
 const activeApplications = new Set<string>();
@@ -150,7 +152,13 @@ export function createSetupProposalService(ports: SetupPorts): {
   function publish(record: SetupRecord, proposal: SetupProposal, enqueueReport = false, changed = notify) {
     requireOwner(record);
     const next = { ...record, proposal, sequence: record.sequence + 1 };
-    if (!store.write(next, enqueueReport)) throw new SetupChanged("Setup changed or another application is in progress.");
+    if (!store.write(next, enqueueReport)) {
+      // The store refuses a replaced record, a second open request for one
+      // thread and project, and a second application for one project.
+      throw new SetupChanged((store.get(proposal.id)?.sequence ?? 0) !== record.sequence ? "Proposal version changed."
+        : proposal.status === "applying" ? "Another setup request for this project is being applied. Try again when it finishes."
+          : OTHER_REQUEST);
+    }
     changed();
     return next;
   }
@@ -292,6 +300,13 @@ export function createSetupProposalService(ports: SetupPorts): {
       if (input.action === "retry" ? p.status !== "failed"
         : p.closedAt === undefined && !["partial", "stale", "expired", "blocked"].includes(p.status)) {
         throw new Error("Proposal cannot be refreshed.");
+      }
+      const other = store.list().find(({ proposal: entry }) => entry.id !== p.id && same(entry.origin, p.origin)
+        && entry.plan.projectKey === p.plan.projectKey && (open(entry) || entry.status === "applying"));
+      if (other) {
+        // Reading an overdue request closes it, which leaves this one free to continue.
+        const latest = await observed(other);
+        if (open(latest) || latest.status === "applying") throw new Error(OTHER_REQUEST);
       }
       const next = await prepare(p.origin, p.plan.projectKey, record);
       if (unchanged(record, next)) {

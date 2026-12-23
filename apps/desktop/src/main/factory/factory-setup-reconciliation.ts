@@ -69,6 +69,10 @@ function settings(snapshot: Snapshot) {
   };
 }
 
+function isLive({ automationMode, autopilotMode }: ReturnType<typeof settings>) {
+  return automationMode === "live" && autopilotMode === "semi_auto";
+}
+
 /** A starting amount for an operator with no limit. The operator reviews and submits it. */
 const OFFERED_DAILY_USD = 5;
 
@@ -154,7 +158,7 @@ function describe(snapshot: Snapshot, project: Project, env: FactorySetupEnviron
   // An operator who already opted in keeps that choice only where it is live.
   // Dormant authority must not wake up because this setup turns semi-auto on.
   const autoMerge = current.mergeAuthority === "auto_low" && !current.standingMergeAuthority && current.tracked
-    && current.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID && current.autopilotMode === "semi_auto" && current.automationMode === "live";
+    && current.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID && isLive(current);
   if (!autoMerge) change("observe_merge", "mergeAuthority", "observe");
   change("observe_merge", "standingMergeAuthority", false);
   change("open_ready_pr", "openPrAuthority", "auto_ready");
@@ -217,9 +221,29 @@ function describe(snapshot: Snapshot, project: Project, env: FactorySetupEnviron
   }
   const route = selectFactoryDecisionRoute({ ...automation, jevModel: jev, openaiReady: false });
   if ("hold" in route) hold("semi_auto", route.hold, "configuration", "project_setup");
+  // The write keeps a grant only together with the grants it relies on. Hold it
+  // for the same inputs, so an approval never offers a change it would leave out.
+  function relies(grants: readonly Grant[], on: readonly Grant[]) {
+    for (const cause of prerequisites.filter((entry) => on.includes(entry.grant))) {
+      for (const grant of grants) {
+        // A grant that is already saved has nothing left to hold.
+        if (changes.some((entry) => entry.grant === grant)
+          && !prerequisites.some((entry) => entry.grant === grant && entry.reason === cause.reason)) prerequisites.push({ ...cause, grant });
+      }
+    }
+  }
+  if (isLive(current)) relies(["track_project", "pr_late", "repair_push", "open_ready_pr"], ["observe_merge", "pr_late", "route_jev", "semi_auto"]);
+  relies(["semi_auto"], ["observe_merge", "pr_late", "route_jev"]);
+  relies(["open_ready_pr", "repair_push", "semi_auto"], ["pr_late", "observe_merge", "track_project"]);
   const requiredGrants = factorySetupGrants.filter((grant) => changes.some((change) => change.grant === grant));
+  // Decision calls need tracking in the same approval. Without it, the choice could only be refused.
+  if (requiredGrants.includes("track_project") && prerequisites.some((entry) => entry.grant === "track_project")
+    && !spending.holds.some((entry) => entry.grant === "decision_calls")) {
+    spending.holds.push({ grant: "decision_calls", reason: "Project tracking can’t be approved yet." });
+  }
+  const offeredSpending = spendingOptIns.filter(({ grant }) => !spending.holds.some((entry) => entry.grant === grant));
   const offerAutoMerge = !autoMerge && !prerequisites.some((entry) => autoMergeRequires.includes(entry.grant));
-  const optIns: NonNullable<FactorySetupPlan["optIns"]> = [...spendingOptIns, ...offerAutoMerge
+  const optIns: NonNullable<FactorySetupPlan["optIns"]> = [...offeredSpending, ...offerAutoMerge
     ? [{ grant: "auto_merge_low" as const, setting: "mergeAuthority", before: current.mergeAuthority, after: "auto_low" }] : []];
   const plan = {
     projectKey, instanceId: owner.instanceId, instanceLabel: owner.label, head, changes, requiredGrants, prerequisites,
@@ -281,7 +305,7 @@ function selectedGrants(state: Observation, approved: readonly Grant[], spending
       && (!plan.requiredGrants.includes(grant) || selected.has(grant));
   }
   if (!ready("observe_merge") || !ready("pr_late") || !ready("route_jev") || !ready("semi_auto")) {
-    if (current.automationMode === "live" && current.autopilotMode === "semi_auto") {
+    if (isLive(current)) {
       selected.delete("track_project");
       selected.delete("pr_late");
       selected.delete("repair_push");

@@ -17,6 +17,7 @@ export function setupStore(api: DesktopApi) {
   const listeners = new Set<() => void>();
   let unsubscribe: (() => void) | undefined;
   let generation = 0;
+  let latestRead = Promise.resolve();
   let expiration: ReturnType<typeof setTimeout> | undefined;
   function updateProposals(items: SetupProposal[]) {
     clearTimeout(expiration);
@@ -37,8 +38,11 @@ export function setupStore(api: DesktopApi) {
     state = { ...state, ...patch };
     listeners.forEach((listener) => listener());
   }
-  async function refresh() {
-    const request = ++generation;
+  function refresh() {
+    latestRead = load(++generation);
+    return latestRead;
+  }
+  async function load(request: number) {
     try {
       const proposals = await api.listSetupProposals!();
       if (generation === request) {
@@ -79,7 +83,13 @@ export function setupStore(api: DesktopApi) {
       } catch (error) {
         publish({ errors: new Map(state.errors).set(id, String(error)) });
       } finally {
-        await refresh();
+        void refresh();
+        // A newer read replaces this one. Wait for the one that is shown, or
+        // the actions return while the card still has its previous version.
+        for (let read; read !== latestRead;) {
+          read = latestRead;
+          await read;
+        }
         const busy = new Set(state.busy);
         busy.delete(id);
         publish({ busy });

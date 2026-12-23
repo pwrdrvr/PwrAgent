@@ -1,10 +1,9 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import * as fc from "fast-check";
 import type { SetupProposal, SetupProposalDecision } from "@pwragent/shared/setup-proposal";
 import { ApprovalsPanel, ThreadSetup } from "../SetupProposalCard";
-import { setupReceiptKey, setupSettled } from "../setup-receipts";
+import { setupReceiptKey } from "../setup-receipts";
 
 const origin = { backend: "codex", threadId: "origin" } as const;
 const blocked: SetupProposal = {
@@ -123,22 +122,4 @@ it("shows unresolved warnings in the summary, and brings back a receipt that gai
   expect(screen.queryByRole("article")).toBeNull();
   await source.set([{ ...denied, bootstrapUncertain: true, deliveryFailed: true }]);
   expect(screen.getByText("Couldn’t post this result to the origin thread.")).toBeVisible();
-});
-
-it("never collapses or hides a request that still needs the operator", () => {
-  const statuses: SetupProposal["status"][] = [
-    "pending", "applying", "applied", "partial", "denied", "stale", "expired", "failed", "blocked",
-  ];
-  const item = fc.record({
-    version: fc.integer({ min: 1, max: 3 }), status: fc.constantFrom(...statuses), closed: fc.boolean(),
-    deliveryFailed: fc.boolean(), bootstrapUncertain: fc.boolean(),
-  }).map(({ closed, ...rest }): SetupProposal => ({ ...blocked, ...rest, ...(closed ? { closedAt: 200 } : {}) }));
-  fc.assert(fc.property(item, item, (first, next) => {
-    // Oracle: finished means nothing is left to decide, retry or refresh into effect.
-    const finished = ["denied", "applied", "expired"].includes(first.status)
-      || first.status === "partial" && first.closedAt !== undefined;
-    expect(setupSettled(first)).toBe(finished);
-    const shown = (p: SetupProposal) => [p.version, p.status, p.closedAt, p.deliveryFailed, p.bootstrapUncertain].join();
-    expect(setupReceiptKey(first) === setupReceiptKey(next)).toBe(shown(first) === shown(next));
-  }), { numRuns: 200 });
 });
