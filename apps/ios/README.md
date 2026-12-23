@@ -112,6 +112,11 @@ status, and to-dos stay on the paired computer. If the owner goes offline, the
 draft stays and the phone reads again when it returns. An unconfirmed reply is
 looked up and never sent twice.
 
+When a computer connects or disconnects, only its rows come and go. The rest
+of the list stays on screen. This needs CONNECT v6 on both the phone and the
+gateway. With an older one, the list clears and loads again when a computer
+leaves.
+
 The phone is never told that a computer it cannot see exists. If one is
 missing, the gateway’s PwrAgent Connect settings name it and say what to do.
 

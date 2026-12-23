@@ -418,7 +418,7 @@ export class ConnectReads {
     }
   }
 
-  invalidateLabels() { this.aggregate?.invalidate(); }
+  invalidateLabels() { this.aggregate?.relabel(); }
   invalidateRemote(owner: string) { this.aggregate?.invalidate(owner); }
   refreshDashboard() {
     this.relay?.refresh();

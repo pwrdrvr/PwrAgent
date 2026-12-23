@@ -362,7 +362,7 @@ class ManagedConnect {
         })),
         retained: (device, grants, owners) => active()
           && this.pins.some(pin => !pin.revoked && pin.id === device && (pin.scopes & grants) === grants)
-          && runtime.connectBridge.retainsSummaryOwners(owners),
+          ? runtime.connectBridge.remainingSummaryOwners(owners) : undefined,
         setEventSubscriptions: (id, subscriptions) => runtime.setEventSubscriptions(id, subscriptions),
       },
       canonicalReview: async (pr, signal) => {

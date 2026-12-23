@@ -78,12 +78,10 @@ export class ConnectBridge {
   }
 
   // A detached phone has no authority to discover readers or perform a
-  // read. It may retain its epoch only while the original links still match.
-  retainsSummaryOwners(previous: ReadonlyMap<string, SummaryReader>) {
+  // read. Return only the links it already had, and never a new one.
+  remainingSummaryOwners(previous: ReadonlyMap<string, SummaryReader>) {
     const current = this.summaryLinks();
-    if (!current || current.size !== previous.size) return false;
-    for (const [id, read] of previous) if (current.get(id) !== read) return false;
-    return true;
+    return current && new Map([...previous].filter(([id, read]) => current.get(id) === read));
   }
 
   // What this phone may do on other owners. Pairing it with this gateway is
@@ -116,9 +114,10 @@ export class ConnectBridge {
   threadAccess(phone: Session) {
     const access = new Map<string, number>();
     const allowed = this.phoneGrant(phone);
+    const listed = this.summaryLinks();
     if ((allowed & 3) === 3) for (const link of this.peers) {
       const grant = this.threadGrant(link) & allowed;
-      if (link.session.peer && (grant & 3) === 3) access.set(link.session.peer, grant);
+      if (link.session.peer && listed?.has(link.session.peer) && (grant & 3) === 3) access.set(link.session.peer, grant);
     }
     return access;
   }
@@ -134,12 +133,17 @@ export class ConnectBridge {
 
   private summaryLinks() {
     const owners = new Map<string, SummaryReader>();
+    const conflicts = new Set<string>();
     for (const link of this.peers) {
       const { peer: id } = link.session;
       if (!id || !link.summaries || !supported(link, 2) || (link.grant() & 3) !== 3) continue;
-      if (owners.has(id) || owners.size >= 31) return;
-      owners.set(id, link.summaries);
+      // A computer that reconnects before its old link ends has two. Only
+      // that identity is ambiguous, so only its rows are withheld.
+      if (owners.has(id)) conflicts.add(id);
+      else if (owners.size >= 31) return;
+      else owners.set(id, link.summaries);
     }
+    for (const id of conflicts) owners.delete(id);
     return owners;
   }
 }

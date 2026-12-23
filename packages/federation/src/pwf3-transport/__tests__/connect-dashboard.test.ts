@@ -31,11 +31,17 @@ it("counts only native summary readers against the dashboard peer limit", () => 
   expect([...eligible.keys()]).toEqual(ids);
   expect(eligible.get("current-1")?.supportsKnownRev).toBe(false);
   bridge.refresh();
-  expect(bridge.retainsSummaryOwners(eligible)).toBe(true);
+  expect(bridge.remainingSummaryOwners(eligible)).toEqual(eligible);
   const replacement = new Map(eligible);
   replacement.set("current-1", async () => { throw new Error("Replaced link"); });
-  expect(bridge.retainsSummaryOwners(replacement)).toBe(false);
+  expect([...bridge.remainingSummaryOwners(replacement)!.keys()]).toEqual(ids.filter(id => id !== "current-1"));
+  // Two links for one computer withhold that computer alone.
+  const second = new AbortController();
+  bridge.peer(session("current-2", { signal: second.signal }), () => 3, reader);
+  expect([...bridge.summaryOwners(phone)!.keys()]).toEqual(ids.filter(id => id !== "current-2"));
+  second.abort();
+  expect(bridge.summaryOwners(phone)).toEqual(eligible);
   bridge.peer(session("over-limit"), () => 3, reader);
-  expect(bridge.retainsSummaryOwners(eligible)).toBe(false);
+  expect(bridge.remainingSummaryOwners(eligible)).toBeUndefined();
   expect(bridge.summaryOwners(phone)).toBeUndefined();
 });

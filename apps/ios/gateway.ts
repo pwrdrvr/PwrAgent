@@ -157,6 +157,7 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
           // Rebuild from the head on a discontinuous or unresolvable batch.
           return rebuild();
         }
+        withhold(view);
         advance();
       },
       reset(error) {
@@ -168,6 +169,19 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
     });
   }
 
+  // A computer that left takes its rows with it at once, even while the
+  // range below the head is still being read again.
+  function withhold({ owners }: GatewayWindow) {
+    const shown = port.retained();
+    const listed = ({ remote }: Work) => !remote || owners.has(remote);
+    if (!shown || [...shown.items.values()].every(listed)) return;
+    port.publish({ ...shown,
+      owners: new Map([...shown.owners].filter(([id]) => owners.has(id))),
+      items: new Map([...shown.items].filter(([, item]) => listed(item))),
+      head: shown.head.filter(({ item }) => listed(item)),
+    }, true);
+  }
+
   function invalidate(error: ReadError) {
     // A binding change can reach the stream or an outstanding read first.
     // Fence the other response and never reuse the old projection.
@@ -175,8 +189,10 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
     view = undefined;
     depth = 1;
     // This phone lost access only if its own grant did. Otherwise a computer
-    // behind the gateway came, went or changed access. A second change can
-    // arrive before the rebuild settles, so that reconnects with backoff.
+    // behind the gateway left or changed access. Gateways before CONNECT v6
+    // report every such change this way, and v6 only where it cannot remove
+    // that computer's rows alone. A second change can arrive before the
+    // rebuild settles, so that reconnects with backoff.
     if ((viewer.scopes & 3) !== 3) return port.fail(error);
     rebuild();
   }
@@ -230,7 +246,10 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
       const page = await viewer.read("collection.read", tuple(1, tuple("gateway", "summary"), cursor, 50));
       if (!port.active() || current !== generation || prior && prior !== view) return;
       view = dashboardPage(host, page, prior);
-      if (!prior) follow(view);
+      if (!prior) {
+        withhold(view);
+        follow(view);
+      }
     } catch (error) {
       if (!port.active()) return;
       if (error instanceof ReadError && (error.code === WireErrorCode.ERR_AUTH_FAILED
