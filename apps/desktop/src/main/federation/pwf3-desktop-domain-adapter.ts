@@ -305,6 +305,7 @@ export type DesktopDomainOptions = Policy & {
   // Supply SqliteCommandReceiptStore from the profile's storage adapter.
   store: CommandReceiptStore;
   registry?: Registry;
+  admissionState?: NonNullable<OwnerQueries["threadAdmission"]>;
   admitSteer?: import("./federation-backend-bridge").FederationBackendOperations["steerTurn"];
   navigation?: {
     markLocalThreadSeen: typeof import("../app-server/mark-local-thread-seen").markLocalThreadSeen;
@@ -377,13 +378,14 @@ export function page<T>(items: T[], { cursor, limit = 200 }: { cursor?: Uint8Arr
 const completed = { state: "completed", outcome: "completed" } as const;
 const failed = { state: "completed", outcome: "failed" } as const;
 
-function registryReads(registry: Registry): Partial<OwnerQueries> {
+function registryReads(registry: Registry, admission: DesktopDomainOptions["admissionState"]): Partial<OwnerQueries> {
   return {
     async threadBackends(selector) {
       const { backends } = await registry.listBackends();
       return page(backends.map(({ kind, label }) => ({ id: kind, name: label })), selector);
     },
-    async threadAdmission(thread) {
+    async threadAdmission(thread, context) {
+      if (thread.ownerAdmission) return admission ? admission(thread, context) : unsupported();
       const target = local(thread);
       const status = await registry.isThreadLocked(target) ? "locked"
         : registry.getActiveTurnForThread(target) ? "busy" : "idle";
@@ -958,7 +960,9 @@ function check(options: DesktopDomainOptions, context: OwnerContext, request: Re
   const read = "selector" in request;
   const target = read ? request.selector : request.target;
   const mask = read ? queries[request.tag].mask : commands[request.tag].mask;
-  const capability = read ? queryBindings[request.tag][1] : commandBindings[request.tag][1];
+  const capability = request.tag === "thread.admission" && request.selector.ownerAdmission ? "messaging_route"
+    : request.tag === "search.metadata" && request.selector.jump ? "thread_navigation"
+      : read ? queryBindings[request.tag][1] : commandBindings[request.tag][1];
   const live = context.currentAccess?.();
   if (context.currentAccess && !live) deny();
   if (live) context = { ...context, grants: context.grants & live.grants, threadAuthority: live.threadAuthority };
@@ -967,6 +971,7 @@ function check(options: DesktopDomainOptions, context: OwnerContext, request: Re
     || !viewer || viewer === options.owner || (mask & ~context.grants)
     || ("owner" in target && target.owner !== options.owner)
     || !caps.includes(capability) || !options.authorize(context, request, caps)) deny();
+  if (request.tag === "thread.admission" && request.selector.ownerAdmission && !(context.grants & 2048n)) deny();
   if (request.tag === "dependency.write") {
     if (!caps.includes("turn_control")) deny();
     if ("typedInput" in request && "dependencyMutation" in request.typedInput) {
@@ -1100,7 +1105,7 @@ export function createDesktopDomainDispatcher(options: DesktopDomainOptions & De
 }
 
 export function createDesktopDomainAdapter(options: DesktopDomainOptions): DomainDispatcher {
-  const reads: Partial<OwnerQueries> = options.registry ? registryReads(options.registry) : {};
+  const reads: Partial<OwnerQueries> = options.registry ? registryReads(options.registry, options.admissionState) : {};
   const writes: Partial<OwnerCommands> = options.registry ? registryWrites(options.registry, options,
     (work, progress) => dispatcher.receipts.update(work, progress)) : {};
   const { admin, recents, threadService } = options;

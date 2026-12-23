@@ -22,7 +22,7 @@ import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
 import { projectWorkspaceGitSummary } from "@pwragent/owner-core/pwf3-domain-projections";
 import { revision as wireRevision } from "@pwragent/federation/pwf3/cbor";
-import { projectWorkspaceFullRow, queueRow } from "../app-server/pwf3-owner-projections";
+import { projectChildSummary, projectWorkspaceFullRow, queueRow } from "../app-server/pwf3-owner-projections";
 import { checkHostFilePathSafety, resolveCanonicalPwragentRoots } from "../host-path-safety";
 import { assertDesktopProviderAutomationAllowed } from "../settings/provider-automation-policy-service";
 import { federationTurnInputSource, type FederationBackendOperations } from "./federation-backend-bridge";
@@ -1004,7 +1004,7 @@ export function buildDesktopPlatformServices(params: {
     ...desktop,
     input,
     workspacePage: desktop.workspacePage ?? (backend.getNavigationQueryPage
-      ? async selector => {
+      ? async (selector, caller) => {
         const result = await backend.getNavigationQueryPage!({
           protocol: 2,
           consumer: selector.consumer,
@@ -1013,8 +1013,11 @@ export function buildDesktopPlatformServices(params: {
           ...(selector.readReason && { readReason: selector.readReason }),
           ...(selector.pageSize && { pageSize: selector.pageSize }),
           ...(selector.cursor && { cursor: selector.cursor }),
+          ...(selector.anchor && { anchor: "key" in selector.anchor
+            ? { kind: "directory", key: selector.anchor.key } : { kind: "thread", ref: local(selector.anchor) } }),
+          ...(selector.retainedRange && { retainedRange: selector.retainedRange }),
           ...(selector.completeBaselineRevision && { completeBaselineRevision: selector.completeBaselineRevision }),
-        } as unknown as Parameters<NonNullable<FederationBackendOperations["getNavigationQueryPage"]>>[0]);
+        } as unknown as Parameters<NonNullable<FederationBackendOperations["getNavigationQueryPage"]>>[0], { signal: caller.signal });
         const limit = selector.pageSize ?? 100;
         const threads = (result.entries ?? []).slice(0, limit).map(entry => projectWorkspaceFullRow(entry.row, {
           orderKey: entry.orderKey,
@@ -1047,6 +1050,10 @@ export function buildDesktopPlatformServices(params: {
           ? raw.modelGroups.slice(0, Math.max(0, limit - threads.length - directories.length))
           : undefined;
         return omitUndefinedFields({
+          identity: selector.pageIdentity ? {
+            queryKey: result.queryKey, countsRevision: result.countsRevision, observation: result.observation,
+            complete: result.complete, directoryMatch: result.directoryMatch,
+          } : undefined,
           revision: result.generation,
           ownerEpoch: result.ownerEpoch,
           nextCursor: result.nextCursor,
@@ -1111,15 +1118,32 @@ export function buildDesktopPlatformServices(params: {
           }) : undefined,
         }) as unknown as QueryResult<"navigation.launchpad">;
       } : undefined),
-    searchMetadata: desktop.searchMetadata ?? (backend.searchFederatedThreads
-      ? async selector => {
-        const result = await backend.searchFederatedThreads!({
+    searchMetadata: desktop.searchMetadata ?? (backend.searchFederatedThreads || backend.searchNavigationThreads
+      ? async (selector, caller) => {
+        if (selector.jump) {
+          if (selector.limit > 50 || selector.backend || selector.projectKeys || selector.threadFilter
+            || selector.includeArchived !== undefined || selector.updatedAfter !== undefined || selector.updatedBefore !== undefined) {
+            throw new CommandError(E.ERR_INVALID_REQUEST);
+          }
+          const jump = await requireFn(backend.searchNavigationThreads)({
+            query: selector.query, limit: selector.limit,
+          }, { signal: caller.signal });
+          if (jump.results.length > selector.limit) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
+          return { threads: [], totalCount: jump.results.length, truncated: !!jump.incomplete,
+            jumpResults: omitUndefinedFields({
+              results: jump.results.map(projectChildSummary), notes: jump.notes, incomplete: jump.incomplete,
+            }) };
+        }
+        const result = await requireFn(backend.searchFederatedThreads)({
           query: selector.query,
           limit: selector.limit,
           ...(selector.backend && { backend: selector.backend }),
           ...(selector.includeArchived !== undefined && { includeArchived: selector.includeArchived }),
           ...(selector.projectKeys && { projectKeys: selector.projectKeys }),
-        } as unknown as Parameters<NonNullable<FederationBackendOperations["searchFederatedThreads"]>>[0]);
+          ...(selector.threadFilter && { threadFilter: selector.threadFilter }),
+          ...(selector.updatedAfter !== undefined && { updatedAfter: Number(selector.updatedAfter) }),
+          ...(selector.updatedBefore !== undefined && { updatedBefore: Number(selector.updatedBefore) }),
+        } as unknown as Parameters<NonNullable<FederationBackendOperations["searchFederatedThreads"]>>[0], { signal: caller.signal });
         const filtered = (result.threads ?? []).filter(t => !selector.backend || selector.backend === "all" || t.source === selector.backend);
         const sliced = filtered.slice(0, selector.limit);
         return {

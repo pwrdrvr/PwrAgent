@@ -451,6 +451,27 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       turnService: ownerCapabilities(desktop.registry).turns,
       accepted: (...args) => desktop.turnViewers.accepted(...args),
       origin: ({ backend, threadId }) => app.origins.get(backend, threadId),
+      async admissionState(selector) {
+        const target = local(selector);
+        const state = await desktop.backend.resolveThreadAdmissionState?.(target) ?? unsupported();
+        const { thread, pendingRequest, activeTurn, factoryBuilderIsolation, threadStatus } = state;
+        if ((thread && (thread.source !== target.backend || thread.id !== target.threadId))
+          || (activeTurn && (activeTurn.backend !== target.backend || activeTurn.threadId !== target.threadId))
+          || (pendingRequest && pendingRequest.params.threadId !== target.threadId)) throw new CommandError(E.ERR_SCOPE_DENIED);
+        const status = threadStatus ?? (activeTurn ? "active" : "idle");
+        const params = pendingRequest?.params;
+        const admissionState = omitUndefinedFields({
+          activeTurn, threadStatus, factoryBuilderIsolation, thread: thread && projectChildSummary(thread),
+          pendingRequest: pendingRequest && params && { method: pendingRequest.method, params: {
+            threadId: params.threadId, requestId: params.requestId, prompt: params.prompt, options: params.options,
+            ...(params.turnId === null ? { nullTurn: true as const } : { turnId: params.turnId }),
+            bypassSandbox: params.bypassSandbox, blockedPath: params.blockedPath, securityWarning: params.securityWarning,
+            justification: params.justification, acpMcpToolName: params.acpMcpToolName, acpMcpToolDetail: params.acpMcpToolDetail,
+            subAgent: params.subAgent,
+          } },
+        });
+        return { id: target.threadId, status, revision: revision([target, admissionState]), admissionState };
+      },
       admitSteer: (...args) => desktop.backend.steerTurn(...args),
       store: observe(desktop.store ?? createPwf3CommandReceiptStore()),
       allowExecutionOverrides(context, request, caps) {
@@ -2574,6 +2595,10 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const result = await client.read({
       tag: "navigation.workspace",
       selector: omitUndefinedFields({
+        pageIdentity: true as const,
+        anchor: request.anchor?.kind === "thread" ? identity(request.anchor.ref)
+          : request.anchor && { key: request.anchor.key },
+        retainedRange: request.retainedRange,
         query: request.query as never,
         consumer: request.consumer,
         backend: request.backend,
@@ -2582,17 +2607,18 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
         cursor: request.cursor,
         completeBaselineRevision: request.completeBaselineRevision,
       }),
-    });
+    }, fleetSignal(options, 30000));
     return {
       protocol: 2 as const,
-      queryKey: "",
+      ...(result.identity ?? unsupported()),
       generation: result.revision,
       ownerEpoch: result.ownerEpoch,
-      countsRevision: result.revision,
+      rangeStart: result.rangeStart,
+      rangeUnchanged: result.rangeUnchanged,
+      modelGroups: result.modelGroups,
       ...(result.metadata ?? {}),
       entries: result.threads.map(decodeFullRowEntry),
       directories: result.directories.map(d => ({ ...d })),
-      complete: !result.nextCursor,
       nextCursor: result.nextCursor,
       ...(result.unchanged && { unchanged: true }),
     } as unknown as Awaited<ReturnType<Backend["getNavigationQueryPage"]>>;
@@ -2635,8 +2661,11 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
         backend: request.backend,
         includeArchived: request.includeArchived,
         projectKeys: request.projectKeys,
+        threadFilter: request.threadFilter,
+        updatedAfter: request.updatedAfter === undefined ? undefined : BigInt(request.updatedAfter),
+        updatedBefore: request.updatedBefore === undefined ? undefined : BigInt(request.updatedBefore),
       }),
-    });
+    }, fleetSignal(args[1], 30000));
     return {
       threads: res.threads.map(decodeFullRowEntry).map(e => e.row),
       totalCount: res.totalCount,
@@ -2648,20 +2677,11 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.searchNavigationThreads(...args);
     const [request] = args;
-    const req = request as unknown as { query?: string; limit?: number; backend?: string };
     const res = await client.read({
       tag: "search.metadata",
-      selector: omitUndefinedFields({
-        query: req.query ?? "",
-        limit: Math.max(1, Math.min(200, req.limit ?? 50)),
-        backend: req.backend,
-      }),
-    });
-    return {
-      threads: res.threads.map(decodeFullRowEntry).map(e => e.row),
-      totalCount: res.totalCount,
-      truncated: res.truncated,
-    } as unknown as Awaited<ReturnType<Backend["searchNavigationThreads"]>>;
+      selector: { query: request.query, jump: true, limit: Math.max(1, Math.min(50, request.limit ?? 8)) },
+    }, fleetSignal(args[1], 30000));
+    return res.jumpResults ?? unsupported();
   }
 
   override async listThreads(...args: Parameters<Backend["listThreads"]>) {
@@ -2786,8 +2806,11 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async resolveThreadAdmissionState(request: Input<"resolveThreadAdmissionState">) {
     const client = this.native();
     if (!client) return super.resolveThreadAdmissionState(request);
-    const res = await client.read({ tag: "thread.admission", selector: identity(request) });
-    return { ...request, status: res.status } as unknown as Awaited<ReturnType<Backend["resolveThreadAdmissionState"]>>;
+    const res = await client.read({ tag: "thread.admission", selector: { ...identity(request), ownerAdmission: true } });
+    const { pendingRequest, ...state } = res.admissionState ?? unsupported();
+    if (!pendingRequest) return state;
+    const { nullTurn, ...params } = pendingRequest.params;
+    return { ...state, pendingRequest: { method: pendingRequest.method, params: { ...params, ...(nullTurn && { turnId: null }) } } };
   }
 
   override async listSkills(request?: Input<"listSkills">) {

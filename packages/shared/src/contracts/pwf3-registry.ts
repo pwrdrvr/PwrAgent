@@ -31,7 +31,7 @@ import { deliveryAction, destinationQuery, destinationReply } from "./pwf3-messa
 import { accounting, coverage } from "./pwf3-accounting";
 import { NAVIGATION_ATTENTION_SCOPES, NAVIGATION_GIT_FILTER_KINDS } from "./navigation";
 import { THREAD_SEARCH_SCOPE_NAMES, THREAD_SEARCH_MATCH_REASON_KINDS } from "./thread-search";
-import { inbox, pullRequest, gitWorkingState, backend as nativeBackend, directory as linkedDirectory, desktopEntry, lensMetadata, lensSelector, queueMetadata, queueOptions, selectedSummary } from "./pwf3-navigation-fields";
+import { inbox, pullRequest, gitWorkingState, backend as nativeBackend, directory as linkedDirectory, desktopEntry, lensMetadata, lensSelector, queueMetadata, queueOptions, selectedSummary, summaryFields } from "./pwf3-navigation-fields";
 
 export const CORE_NATIVE = 0x100n;
 export const PeerRole = { client: 1, owner: 2, gateway: 3, dual: 4 } as const;
@@ -860,6 +860,18 @@ const workspaceDirectory = row({
   key: id, label, path: opt(text(4096)), kind: one("directory", "workspace", "unlinked"), git: opt(gitSummary),
   threadCount: opt(u32), threadFilterMatchCount: opt(u32), pinnedRank: opt(id),
 });
+const navigationSummary = row({ id, source: nativeBackend, title: label, ...summaryFields });
+const admissionState = row({
+  activeTurn: opt(row({ backend: nativeBackend, threadId: id, turnId: id })),
+  factoryBuilderIsolation: opt(lit(FACTORY_BUILDER_ISOLATION)),
+  threadStatus: summaryFields.threadStatus, thread: opt(navigationSummary),
+  pendingRequest: opt(row({ method: id, params: row({
+    threadId: id, turnId: opt(id), nullTurn: opt(lit(true)), requestId: id, prompt: opt(body),
+    bypassSandbox: opt(bool), blockedPath: opt(body), securityWarning: opt(body), justification: opt(body),
+    acpMcpToolName: opt(label), acpMcpToolDetail: opt(body), options: opt(array(body, 100)),
+    subAgent: opt(row({ kind: one("codex-native", "claude"), threadId: opt(id), label: opt(label), role: opt(label) })),
+  }) })),
+});
 const originalContext = row({
   thread: threadKey, turnId: opt(id), causalMessagingSource: opt(row({
     ownerId: id, requestId: id, connectionId: opt(id), surfaceSelector: opt(label), instanceId: opt(peer),
@@ -885,7 +897,8 @@ function buildQueries() {
       items: array(row({ path: text(4352, 1), name: id, length: u64 }), 100), nextCursor: opt(cursor), truncated: bool,
     })),
     "directory.launchpad": nav(directory, row({ command: label, path: id })),
-    "thread.admission": metadata(threadKey, state),
+    "thread.admission": metadata(row({ threadId: id, backend: id, ownerAdmission: opt(lit(true)) }),
+      row({ id, status: id, revision, admissionState: opt(admissionState) })),
     "thread.skills": metadata(row({ thread: threadKey, ...page, skillRequest: opt(row({
       cwd: opt(text(4096)), cwds: opt(array(text(4096), 256)), threadId: opt(id),
       refresh: opt(bool), catalog: opt(one("skills", "commands")),
@@ -1008,12 +1021,13 @@ function buildQueries() {
     "navigation.workspace": nav(refine(row({
       query: workspaceQuery, consumer: id, backend: opt(id), readReason: opt(id), pageSize: opt(integer(1, 100)),
       cursor: opt(text(4096, 1)), anchor: opt(union(threadKey, row({ key: id }))), completeBaselineRevision: opt(id),
-      retainedRange: opt(row({ revision: id, ownerEpoch: id, ...interval })),
+      retainedRange: opt(row({ revision: id, ownerEpoch: id, ...interval })), pageIdentity: opt(lit(true)),
     }), "single continuation", s => !(s.anchor && (s.cursor || s.completeBaselineRevision))
       && !(s.retainedRange && (s.cursor || s.completeBaselineRevision))), row({
       revision: id, ownerEpoch: id, nextCursor: opt(text(4096, 1)), unchanged: opt(bool), metadata: opt(workspaceMetadata),
       threads: array(fullRow, 100), directories: array(workspaceDirectory, 100),
       modelGroups: opt(array(modelGroup, 100)), rangeUnchanged: opt(row(interval)), rangeStart: opt(u32),
+      identity: opt(row({ queryKey: body, countsRevision: id, observation: opt(u53), complete: bool, directoryMatch: opt(lit("mention")) })),
     })),
     "navigation.launchpad": nav(row({ directoryKey: opt(id), knownRevision: opt(id), configuration: opt(lit(true)) }), row({
       revision: id, unchanged: opt(bool), directoryKey: opt(id), defaults: opt(launchSettings),
@@ -1021,8 +1035,10 @@ function buildQueries() {
     })),
     "search.metadata": metadata(row({
       query: label, limit, backend: opt(id), includeArchived: opt(bool), projectKeys: opt(array(id, 100)),
-      updatedAfter: opt(u64), updatedBefore: opt(u64), threadFilter: opt(threadFilter),
-    }), row({ threads: array(fullRow, 200), totalCount: u32, truncated: bool })),
+      updatedAfter: opt(u64), updatedBefore: opt(u64), threadFilter: opt(threadFilter), jump: opt(lit(true)),
+    }), row({ threads: array(fullRow, 200), totalCount: u32, truncated: bool,
+      jumpResults: opt(row({ results: array(navigationSummary, 50), incomplete: opt(bool), notes: opt(array(body, 100)) })),
+    })),
     "files.resolve": query(2, 257n)(row({ thread: threadKey, references: array(text(4096, 1), 100, 1) }),
       row({ files: array(row({ reference: text(4096, 1), path: text(4096, 1), line: opt(u32), endLine: opt(u32),
         column: opt(u32), previewable: bool }), 100) })),
@@ -1973,8 +1989,15 @@ function buildRegistry() {
       });
       continue;
     }
+    if (tag === "thread.admission" || tag === "search.metadata") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        "ownerAdmission" in selector ? { profileVersion: 5, requiredGrantScopes: q.mask | 2048n }
+          : "jump" in selector ? { profileVersion: 5 } : {});
+      continue;
+    }
     if (tag === "navigation.workspace") {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) => ({
+        ...(selector.pageIdentity && { additionalProfiles: [[2, 5] as const] }),
         responseSchema: refine(queries[tag].result, "matching workspace page", page => !workspacePageError(selector, page)),
       }));
       continue;

@@ -626,3 +626,32 @@ it.each([false, true])("returns only owner-observed application, capture, load a
   expect(await backend.readMessagingPlatformStatuses()).toEqual(platforms);
   expect(legacy).not.toHaveBeenCalled();
 });
+
+it.each([false, true])("keeps admission evidence, bounded search variants and owner workspace revisions (routed %s)", async routed => {
+  const { owner, backend, legacy } = await network(routed);
+  const thread = { backend: "codex", threadId: "t" } as const;
+  const summary = { id: "t", source: "codex", title: "title", titleSource: "derived", inbox: { inInbox: true }, linkedDirectories: [] };
+  const state = { activeTurn: { ...thread, turnId: "busy" }, threadStatus: "active", thread: summary,
+    pendingRequest: { method: "approval", params: { threadId: "t", requestId: "r", prompt: "Continue?", turnId: null } } };
+  const search = vi.fn(async (_request: unknown) => ({ threads: [], totalCount: 9, truncated: true }));
+  const jump = vi.fn(async (_request: unknown) => ({ results: [summary], incomplete: true, notes: ["warming"] }));
+  const range = { revision: "rev", ownerEpoch: "epoch", start: 10, count: 3 };
+  const page = { protocol: 2, queryKey: "owner-key", generation: "rev", countsRevision: "counts", ownerEpoch: "epoch",
+    observation: 6, coverage: { state: "complete" }, counts: { total: 21, active: 1, unread: 1, review: 0 },
+    rangeUnchanged: { start: 10, count: 3 }, rangeStart: 10, entries: [], directories: [], nextCursor: "next", complete: false };
+  const workspace = vi.fn(async (_request: unknown) => page);
+  Object.assign(owner.desktop.backend, { resolveThreadAdmissionState: async () => state, searchFederatedThreads: search,
+    searchNavigationThreads: jump, getNavigationQueryPage: workspace });
+  expect(await backend.resolveThreadAdmissionState(thread)).toEqual(state);
+  expect(await backend.searchNavigationThreads({ query: "term" })).toEqual({
+    results: [summary], incomplete: true, notes: ["warming"],
+  });
+  expect(jump.mock.calls[0]?.[0]).toEqual({ query: "term", limit: 8 });
+  const query = { query: "term", limit: 8, updatedAfter: 22, updatedBefore: 240, includeArchived: false, projectKeys: ["proj"] };
+  expect(await backend.searchFederatedThreads(query)).toEqual({ threads: [], totalCount: 9, truncated: true });
+  expect(search.mock.calls[0]?.[0]).toEqual(query);
+  const request = { protocol: 2, consumer: "main-sidebar", query: { kind: "directory-index" }, retainedRange: range } as const;
+  expect(await backend.getNavigationQueryPage(request)).toEqual(page);
+  expect(workspace.mock.calls[0]?.[0]).toEqual(request);
+  expect(legacy).not.toHaveBeenCalled();
+});
