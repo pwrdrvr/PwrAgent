@@ -89,7 +89,11 @@ function ThreadTodoLaunchRow(props: {
     if (props.paused && launch.phase === "started") return pauseThreadTodoLaunchDismissal(launch);
   }, [launch, props.paused]);
   const started = launch.todo.startedThread;
-  const state = launch.phase === "starting" ? "Starting…"
+  const here = launch.destination === "here";
+  const state = here && launch.phase === "starting" ? "Sending…"
+    : here && launch.phase === "started" ? "Sent"
+    : here && launch.phase === "failed" ? "Could not send"
+    : launch.phase === "starting" ? "Starting…"
     : launch.phase === "started" ? (started?.instanceLabel ? `Started on ${started.instanceLabel}` : "Started")
     : launch.phase === "setup_failed" ? "Started · setup failed"
     : "Could not start";

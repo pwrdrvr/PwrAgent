@@ -22,6 +22,7 @@ import {
 } from "./thread-todo-launches";
 import { ThreadTodoLaunchTray } from "./ThreadTodoLaunchTray";
 import type {
+  ThreadTodoDoHereHooks,
   ThreadTodoDoHereOptions,
   ThreadTodoResolveOptions,
   ThreadTodoRunOptions,
@@ -73,9 +74,14 @@ export type ThreadTodoStackProps = {
   reviewSetup?: ThreadTodoReviewSetup;
   /**
    * Sends a handoff's prompt, or the given one, to this thread as a reply.
-   * Resolves false when the composer would not take it.
+   * Resolves false when the composer would not take it, or, after `onBegin`,
+   * when the thread did not accept it.
    */
-  onDoHere?: (todo: ThreadTodo, options?: ThreadTodoDoHereOptions) => Promise<boolean>;
+  onDoHere?: (
+    todo: ThreadTodo,
+    options?: ThreadTodoDoHereOptions,
+    hooks?: ThreadTodoDoHereHooks,
+  ) => Promise<boolean>;
   /** Moves the stack below the find bar while it is open. */
   findOpen?: boolean;
   /** A thread row's to-do chip asked to show this thread's cards. */
@@ -164,6 +170,8 @@ export function ThreadTodoStack(props: ThreadTodoStackProps) {
   const [, setCollapseVersion] = useState(0);
   const [notice, setNotice] = useState<ResolvedNotice>();
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const shownThreadKeyRef = useRef(threadKey);
+  useLayoutEffect(() => { shownThreadKeyRef.current = threadKey; }, [threadKey]);
 
   useEffect(() => () => clearTimeout(noticeTimerRef.current), []);
   useEffect(() => {
@@ -289,6 +297,8 @@ export function ThreadTodoStack(props: ThreadTodoStackProps) {
   if (!todo && !notice && launches.length === 0 && staleEntries.length === 0) return null;
 
   const showNotice = (next: ResolvedNotice): void => {
+    // A slow action can end over another thread, whose cards it is not about.
+    if (shownThreadKeyRef.current !== threadKey) return;
     clearTimeout(noticeTimerRef.current);
     setNotice(next);
     noticeTimerRef.current = setTimeout(
@@ -314,22 +324,24 @@ export function ThreadTodoStack(props: ThreadTodoStackProps) {
       showNotice({ todo: target, text: String(error), undoable: false });
     });
   };
+  // After a Full Access prompt this runs later, so it reads the deck as
+  // committed then, not as it was at the click.
+  const flyToTray = (target: ThreadTodo): void => {
+    const shown = previousDeckRef.current;
+    if (!shown.includes(target.id)) return;
+    const next = followDeckSelection(shown, shown.filter((id) => id !== target.id), target.id);
+    setSelectedId(next);
+    setRisingId(next);
+    const from = deckRef.current?.getBoundingClientRect();
+    setFlight(from && !prefersReducedMotion() ? { id: target.id, title: target.title, from } : undefined);
+  };
   const run = (target: ThreadTodo, options?: ThreadTodoRunOptions): void => {
     // A start leaves the deck at once and reports in the tray, so the
     // operator can go on to the card under it while setup runs.
     if (threadTodoStartActionForRun(target.action, options)) {
       void launchThreadTodo({ todo: target, threadKey }, (begin) => view.run(target, options, {
-        // After a Full Access prompt this runs later, so it reads the deck
-        // as committed then, not as it was at the click.
         onBegin: () => {
-          const shown = previousDeckRef.current;
-          if (shown.includes(target.id)) {
-            const next = followDeckSelection(shown, shown.filter((id) => id !== target.id), target.id);
-            setSelectedId(next);
-            setRisingId(next);
-            const from = deckRef.current?.getBoundingClientRect();
-            setFlight(from && !prefersReducedMotion() ? { id: target.id, title: target.title, from } : undefined);
-          }
+          flyToTray(target);
           begin();
         },
       }));
@@ -356,16 +368,39 @@ export function ThreadTodoStack(props: ThreadTodoStackProps) {
       }
     : undefined;
   const onDoHere = props.onDoHere;
+  const composerBusy = (target: ThreadTodo): void =>
+    showNotice({ todo: target, text: "The composer is busy. Try again once it is free.", undoable: false });
   const doHere = onDoHere
     ? async (target: ThreadTodo, options?: ThreadTodoDoHereOptions): Promise<boolean> => {
-        try {
-          const sent = await onDoHere(target, options);
-          if (!sent) showNotice({ todo: target, text: "The composer is busy. Try again once it is free.", undoable: false });
-          return sent;
-        } catch (error) {
-          showNotice({ todo: target, text: String(error), undoable: false });
-          return false;
+        // A review card stays in the deck: the agent's work settles it.
+        if (options?.prompt !== undefined) {
+          try {
+            const sent = await onDoHere(target, options);
+            if (!sent) composerBusy(target);
+            return sent;
+          } catch (error) {
+            showNotice({ todo: target, text: String(error), undoable: false });
+            return false;
+          }
         }
+        // The thread may launch its agent first, so a send reports in the
+        // tray as a new thread's start does.
+        let sent = false;
+        let begun = false;
+        await launchThreadTodo({ todo: target, threadKey, destination: "here" }, async (begin) => {
+          sent = await onDoHere(target, options, {
+            onBegin: () => {
+              begun = true;
+              flyToTray(target);
+              begin();
+            },
+          });
+          if (sent) return { ...target, status: "done" };
+          if (begun) throw new Error("The message was not sent. Review the card to try again.");
+          return { ...target, error: undefined };
+        });
+        if (!sent && !begun) composerBusy(target);
+        return sent;
       }
     : undefined;
   const className = `thread-todo-stack${props.findOpen ? " is-below-find" : ""}`;

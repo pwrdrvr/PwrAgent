@@ -46,6 +46,7 @@ export {
 } from "./federation-turn-ingress";
 import { isAgentMemoryRead } from "@pwragent/shared/contracts/agent-memory";
 import { registerNavigationBackendHandlers, type DetailAuthority, type NavigationBackendOperations } from "./federation-navigation-handlers";
+import { START_TURN_TIMEOUT_MS } from "./start-turn-timeout";
 import { startTurnInputOutcome, steerInputOutcome, type TurnInputOutcome } from "./turn-input-viewers";
 import type {
   ManageThreadDependenciesRequest,
@@ -3626,7 +3627,8 @@ export class FederationRemoteBackendClient extends BoundClient implements Federa
     if (request.runMode !== undefined) await this.assertReviewModeOwner(request.backend);
     if (request.messagingSource) {
       try {
-        return await this.rpc.request<StartReviewResponse>({ method: FEDERATION_BACKEND_METHODS.startMessagingClaudeReview, params: request });
+        return await this.rpc.request<StartReviewResponse>({ method: FEDERATION_BACKEND_METHODS.startMessagingClaudeReview,
+          params: request, timeoutMs: START_TURN_TIMEOUT_MS });
       } catch (error) {
         if (hasFederationErrorCode(error, "method_not_found")) {
           throw new Error("Update PwrAgent on the owning instance to preserve the messaging contact's permissions in Claude reviews.", { cause: error });
@@ -3644,6 +3646,8 @@ export class FederationRemoteBackendClient extends BoundClient implements Federa
         extended: FEDERATION_BACKEND_METHODS.startExtendedReview,
       }[route],
       params: request,
+      // A Claude review is a turn, so the owner launches the agent first.
+      timeoutMs: START_TURN_TIMEOUT_MS,
     }));
   }
 
