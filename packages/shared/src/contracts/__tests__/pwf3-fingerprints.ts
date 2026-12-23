@@ -16,6 +16,11 @@ export function fingerprints(operations: readonly Operation[], portable = false)
       String(requiredGrantScopes), String(coreFeatureBits), allowedCallerRoles, allowedResponderRoles,
       errorCodes, requestSchema.describe(), responseSchema.describe(), streamItemSchema?.describe(),
     ], suffixes && ((name, value) => {
+      // Checkout v2 adds a disjoint second result for the authority's
+      // queued, rejected and granted outcomes. Pin the entire original arm.
+      if (value?.kind === "union" && value.variants.length === 2
+        && value.variants[1].fields?.[0]?.name === "authorityOutcome"
+        && (key.includes("/checkout.") || key === "events.subscribe/command")) return value.variants[0];
       if (name !== "fields") return value;
       return value.filter((field: { name: string; key: number; optional: boolean }) =>
         !field.optional || !suffixes.includes(field.name + "/" + field.key));
@@ -88,6 +93,17 @@ const optionalSuffixes = new Map([
   ["command.receipt/review.extended", ["reviewResult/2"]],
   ["command.dispatch/review.messaging", ["reviewOptions/3", "reviewSource/4", "reviewResult/2"]],
   ["command.receipt/review.messaging", ["reviewResult/2"]],
+  ["domain.read/checkout.discovery", ["authorityQuery/3", "authorityReply/3"]],
+  ["command.dispatch/checkout.request", ["authorityAction/5"]],
+  ["command.receipt/checkout.request", []],
+  ["command.dispatch/checkout.extend", ["authorityAction/2"]],
+  ["command.receipt/checkout.extend", []],
+  ["command.dispatch/checkout.release", ["authorityAction/1"]],
+  ["command.receipt/checkout.release", []],
+  ["command.dispatch/checkout.cancel", ["authorityAction/2"]],
+  ["command.receipt/checkout.cancel", []],
+  ["command.dispatch/checkout.delegate", ["authorityAction/2"]],
+  ["command.receipt/checkout.delegate", []],
   ["command.dispatch/outpost.modelSync", ["providers/4", "sync/2"]],
   ["command.receipt/outpost.modelSync", ["sync/2"]],
   ["command.dispatch/outpost.update", ["details/2", "installation/2"]],

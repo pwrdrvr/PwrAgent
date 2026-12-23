@@ -1,3 +1,4 @@
+import { checkoutCommand, decodeCheckoutRequest } from "./pwf3-checkout-operations";
 import { randomUUID } from "node:crypto";
 import type { FederationInstanceId, FederationThreadSelection, ReadOutpostHostPolicyResponse } from "@pwragent/shared/contracts/federation";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
@@ -25,6 +26,13 @@ type NativeClient = {
 
 function admission(peer: string, requestId: string = randomUUID()) {
   return { owner: peer, requestId, createdAtMs: BigInt(Date.now()), payloadHash: new Uint8Array(32) };
+}
+
+async function confirmCommand(client: NativeClient, command: Dispatch) {
+  const receipt = await client.command(command);
+  if (receipt.tag !== command.tag || receipt.outcome !== "completed") {
+    throw new Error(`Owner did not confirm ${command.tag} (${receipt.outcome ?? receipt.state}).`);
+  }
 }
 
 function emptyRev() {
@@ -275,7 +283,7 @@ export async function requestNativeOperatorQuestionOperation(
       const keys = Array.isArray(request.keys) ? request.keys.map(String) : [];
       const target = thread ?? { backend: "codex", threadId: "inbox" };
       for (const key of keys) {
-        await client.command({
+        await confirmCommand(client, {
           ...admission(client.peer), tag: "notifications.seen", target, typedInput: { requestId: key },
         });
       }
@@ -283,7 +291,7 @@ export async function requestNativeOperatorQuestionOperation(
     }
     case "dismiss": {
       if (!thread) throw new CommandError(E.ERR_INVALID_REQUEST);
-      await client.command({
+      await confirmCommand(client, {
         ...admission(client.peer), tag: "notifications.dismiss", target: thread,
         typedInput: { requestId: String(request.messageId ?? "") },
       });
@@ -300,16 +308,16 @@ export async function requestNativeAgentNotifications(
 ): Promise<ManageAgentNotificationsResponse> {
   const target: ThreadKey = { backend: "codex", threadId: "notifications" };
   if (request.action === "dismiss") {
-    await client.command({
+    await confirmCommand(client, {
       ...admission(client.peer), tag: "notifications.dismiss", target, typedInput: { requestId: String(request.id) },
     });
   } else if (request.action === "cancel") {
-    await client.command({
+    await confirmCommand(client, {
       ...admission(client.peer), tag: "notifications.manage", target, typedInput: { requestId: String(request.id), enabled: false },
     });
   } else if (request.action === "dismiss_all" && Array.isArray(request.ids)) {
     for (const ref of request.ids) {
-      await client.command({
+      await confirmCommand(client, {
         ...admission(client.peer), tag: "notifications.dismiss", target, typedInput: { requestId: String(ref.id) },
       });
     }
@@ -373,7 +381,7 @@ export async function requestNativeResearchOperation(
     }
     case "work": {
       const cmd = request.command as { itemId?: string } | undefined;
-      await client.command({
+      await confirmCommand(client, {
         ...admission(client.peer, typeof request.requestId === "string" ? request.requestId : undefined),
         tag: "research.work", target: { runId },
         typedInput: { runId, itemId: cmd?.itemId ?? "item", revision: emptyRev() },
@@ -388,7 +396,7 @@ export async function requestNativeResearchOperation(
       return { intentId: r.requestId };
     }
     case "withdraw": {
-      await client.command({
+      await confirmCommand(client, {
         ...admission(client.peer), tag: "research.withdraw", target: { runId },
         typedInput: { runId, itemId: "run", revision: emptyRev() },
       });
@@ -424,91 +432,24 @@ export async function requestNativeResearchOperation(
   }
 }
 
-export async function requestNativeResourceCheckout<T = unknown>(
-  client: NativeClient,
+export async function requestNativeResourceCheckout<T>(
+  client: NativeClient & { localInstanceId: string },
   rawRequest: unknown,
 ): Promise<T> {
-  const request = (rawRequest ?? {}) as Record<string, unknown>;
-  const operation = String(request.operation ?? request.kind ?? "");
-  if (operation === "catalog" || operation === "discover") {
-    const res = await client.read({ tag: "checkout.discovery", selector: {} });
-    const views = [];
-    for (const item of res.items) {
-      const state = await client.read({ tag: "checkout.state", selector: { owner: client.peer, resourceId: item.id } });
-      views.push({
-        resource: {
-          resourceId: item.id, displayName: item.name,
-          allocations: state.typedState.allocations.map(a => ({
-            allocationId: a.allocationId, generation: Number(a.generation), deadlineAt: Number(a.expiry),
-            holder: { kind: "thread", thread: { instanceId: a.holder } },
-          })),
-        },
-      });
+  const request = decodeCheckoutRequest(rawRequest);
+  const signal = AbortSignal.timeout(1500);
+  if (request.operation === "perform" || request.operation === "lab_execution") {
+    const command = checkoutCommand(client.peer, client.localInstanceId, request);
+    const receipt = await client.command({ ...admission(client.peer), ...command }, signal);
+    if (receipt.tag !== command.tag || receipt.outcome !== "completed" || !receipt.result || !("authorityOutcome" in receipt.result)) {
+      throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
     }
-    return { version: 1, generation: String(Date.now()), more: false, views } as T;
+    return receipt.result.authorityOutcome as T;
   }
-  const action = (request.action ?? request) as Record<string, unknown>;
-  const kind = String(action.kind ?? operation);
-  const alloc = {
-    allocationId: String(action.allocationId ?? ""),
-    authority: client.peer,
-    holder: String(action.holder ?? client.peer),
-    generation: BigInt(Number(action.generation ?? 0)),
-    expiry: BigInt(Number(action.deadlineAt ?? Date.now() + 60000)),
-  };
-  switch (kind) {
-    case "request": {
-      const r = await client.command({
-        ...admission(client.peer, typeof action.idempotencyKey === "string" ? action.idempotencyKey : undefined),
-        tag: "checkout.request", target: { owner: client.peer },
-        typedInput: {
-          resourceId: String(action.resourceId ?? ""),
-          units: Math.max(1, Number(action.units ?? 1)),
-          durationMs: BigInt(Math.max(1, Number(action.expectedDurationMs ?? 60000))),
-          holder: client.peer,
-        },
-      });
-      if (r.tag !== "checkout.request" || r.outcome !== "completed" || !r.result) throw new Error("Checkout request failed.");
-      return { status: "granted", allocation: { allocationId: r.result.allocationId, generation: Number(r.result.generation), deadlineAt: Number(r.result.expiry) } } as T;
-    }
-    case "extend": {
-      const r = await client.command({
-        ...admission(client.peer, typeof action.idempotencyKey === "string" ? action.idempotencyKey : undefined),
-        tag: "checkout.extend", target: alloc,
-        typedInput: { expiry: BigInt(Number(action.deadlineAt ?? Date.now() + 60000)) },
-      });
-      if (r.tag !== "checkout.extend" || r.outcome !== "completed" || !r.result) throw new Error("Checkout extend failed.");
-      return { status: "granted", allocation: { allocationId: r.result.allocationId, generation: Number(r.result.generation), deadlineAt: Number(r.result.expiry) } } as T;
-    }
-    case "release": {
-      await client.command({
-        ...admission(client.peer, typeof action.idempotencyKey === "string" ? action.idempotencyKey : undefined),
-        tag: "checkout.release", target: alloc, typedInput: {},
-      });
-      return { status: "ended" } as T;
-    }
-    case "cancel_request": {
-      await client.command({
-        ...admission(client.peer, typeof action.idempotencyKey === "string" ? action.idempotencyKey : undefined),
-        tag: "checkout.cancel", target: { owner: client.peer },
-        typedInput: { requestId: String(action.queueEntryId ?? "") },
-      });
-      return { status: "cancelled" } as T;
-    }
-    case "delegate": {
-      const r = await client.command({
-        ...admission(client.peer, typeof action.idempotencyKey === "string" ? action.idempotencyKey : undefined),
-        tag: "checkout.delegate", target: alloc,
-        typedInput: { delegate: String(action.delegate ?? client.peer) },
-      });
-      if (r.tag !== "checkout.delegate" || r.outcome !== "completed" || !r.result) throw new Error("Checkout delegate failed.");
-      return { status: "granted", allocation: { allocationId: r.result.allocationId, generation: Number(r.result.generation), deadlineAt: Number(r.result.expiry) } } as T;
-    }
-    default: {
-      const status = await client.read({ tag: "checkout.status", selector: alloc });
-      return { status: status.status, allocationId: status.id } as T;
-    }
-  }
+  const { authorityReply: reply } = await client.read({ tag: "checkout.discovery", selector: { authorityQuery: request } }, signal);
+  if (!reply || reply.operation !== request.operation) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+  if (reply.operation === "catalog") return reply.page as T;
+  return (reply.operation === "read" ? reply.view : reply.status) as T;
 }
 
 export async function requestNativeMessagingDestination(
@@ -642,7 +583,7 @@ export async function releaseNativeThreadService(
   client: NativeClient,
   lease: { serviceId: string; lease: string; port: number; expiresAtMs: bigint },
 ) {
-  await client.command({
+  await confirmCommand(client, {
     ...admission(client.peer), tag: "tcp.release", target: { serviceId: lease.serviceId },
     typedInput: lease,
   });
@@ -654,7 +595,7 @@ export async function removeNativeThreadService(
   port = 1,
 ) {
   const lease = await leaseNativeThreadService(client, serviceId, port);
-  await client.command({
+  await confirmCommand(client, {
     ...admission(client.peer), tag: "tcp.remove", target: { serviceId }, typedInput: lease,
   });
 }

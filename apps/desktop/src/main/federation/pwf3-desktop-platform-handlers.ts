@@ -43,7 +43,7 @@ type Scope = Selector<"todo.review">;
 type FileEntry = { path: string; size: number | bigint };
 type Status = { id: string; status: string; version: string | number };
 type Policy = { enabled: boolean; version: string | number };
-type Allocation = Result<"checkout.request">;
+type Allocation = Selector<"checkout.status">;
 type Session = Result<"pty.open">;
 type Usage = Pick<ThreadUsageLineRecord, "inputTokens" | "outputTokens" | "totalCostMicros">;
 type Change<T> = (request: T, caller: Write) => Promise<boolean>;
@@ -281,6 +281,7 @@ export interface DesktopPlatformServices extends DesktopServices {
     reconcile: RunChange<"research.harnessReconcile">;
   };
   checkout: {
+    authority?: ReturnType<typeof import("./pwf3-checkout-operations").bindCheckoutAuthority>;
     discover(caller: Read): List<{ resourceId: string; displayName: string }>;
     status(allocation: Allocation, caller: Read): Promise<Status>;
     request(input: Input<"checkout.request">, caller: Write): Promise<Allocation | undefined>;
@@ -716,7 +717,12 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
     researchHarnessStatus: async (s, c) => status(await research.harnessStatus(s.runId, c)),
     researchHarnessCheck: async (s, c) => policy(await research.harnessCheck(s.runId, c)),
     researchListMathosSwarms: async (s, c) => page([...await research.swarms(c)], s),
-    checkoutDiscovery: async (s, c) => page((await d.checkout.discover(c)).map(r => ({ id: r.resourceId, name: r.displayName })), s),
+    async checkoutDiscovery(s, c) {
+      if (!s.authorityQuery) return page((await d.checkout.discover(c)).map(r => ({ id: r.resourceId, name: r.displayName })), s);
+      if (c.callerNamespace || s.cursor || s.limit || !d.checkout.authority) reject();
+      const authorityReply = await d.checkout.authority.query(c.authenticatedOrigin, s.authorityQuery);
+      return { items: [], authorityReply };
+    },
     checkoutStatus: async (s, c) => status(await d.checkout.status(s, c)),
   };
 }
@@ -741,6 +747,10 @@ class StaleQueueEdit extends Error {}
 
 function writesFor(d: DesktopPlatformServices): PlatformWrites {
   const { registry, workspace, placement, turns, git, pty, todos, factory, research, checkout, host } = d;
+  async function performCheckout(caller: OwnerContext, input: NonNullable<Input<"checkout.request">["authorityAction"]>) {
+    if (!checkout.authority || caller.callerNamespace) reject();
+    return { ...completed, result: await checkout.authority.act(caller.authenticatedOrigin, input) };
+  }
   function current(thread: Thread, expectedTurnId: string) {
     return (turns.latestTurnId(thread) ?? "idle") === expectedTurnId;
   }
@@ -1109,16 +1119,21 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       return t.runId === i.runId ? confirm(research.reconcile(i, { ...c, ...w })) : failed;
     },
     async checkoutRequest(_, i, c, w) {
+      if (i.authorityAction) return performCheckout(c, i.authorityAction);
       const result = await checkout.request(i, { ...c, ...w });
       return result ? { ...completed, result } : failed;
     },
     async checkoutExtend(t, i, c, w) {
+      if (i.authorityAction) return performCheckout(c, i.authorityAction);
       const result = await checkout.extend(t, i.expiry, { ...c, ...w });
       return result ? { ...completed, result } : failed;
     },
-    checkoutRelease: (t, _, c, w) => confirm(checkout.release(t, { ...c, ...w })),
-    checkoutCancel: (_, i, c, w) => confirm(checkout.cancel(i.requestId, { ...c, ...w })),
+    checkoutRelease: (t, i, c, w) => i.authorityAction ? performCheckout(c, i.authorityAction)
+      : confirm(checkout.release(t, { ...c, ...w })),
+    checkoutCancel: (_, i, c, w) => i.authorityAction ? performCheckout(c, i.authorityAction)
+      : confirm(checkout.cancel(i.requestId, { ...c, ...w })),
     async checkoutDelegate(t, i, c, w) {
+      if (i.authorityAction) return performCheckout(c, i.authorityAction);
       const result = await checkout.delegate(t, i.delegate, { ...c, ...w });
       return result ? { ...completed, result } : failed;
     },

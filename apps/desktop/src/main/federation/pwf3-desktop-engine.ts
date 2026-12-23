@@ -52,6 +52,7 @@ import { decodeEntry, installImages, replayImages, validateImageSlots } from "./
 import { fillHistoryTurn } from "./pwf3-history-search-rpc";
 import { createDesktopHistoryAdapter } from "./pwf3-desktop-history-adapter";
 import { setTimeout as waitForReceipt } from "node:timers/promises";
+import { checkoutCommand } from "./pwf3-checkout-operations";
 import { isDeepStrictEqual } from "node:util";
 import { terminalScreen, boundedBody, operatorText, policy as policyState, createDesktopPlatformHandlers, type DesktopPlatformServices } from "./pwf3-desktop-platform-handlers";
 import {
@@ -465,6 +466,15 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           }
         }
         if ((request.tag === "thread.skills" || request.tag.startsWith("files.")) && !host.permissions().filePull) return false;
+        if (request.tag.startsWith("checkout.")) {
+          if (context.callerNamespace) return false;
+          if ("target" in request && "authority" in request.target && request.target.authority !== owner) return false;
+          if ("typedInput" in request && "authorityAction" in request.typedInput && request.typedInput.authorityAction) {
+            const expected = checkoutCommand(owner, context.authenticatedOrigin, request.typedInput.authorityAction);
+            if (expected.tag !== request.tag || !isDeepStrictEqual(expected.target, request.target)
+              || !isDeepStrictEqual(expected.typedInput, request.typedInput)) return false;
+          }
+        }
         if (request.tag === "messaging.deliver" && "typedInput" in request && request.typedInput.delivery) {
           if (!caps.includes("messaging_destinations")) return false;
           if (request.typedInput.delivery.action.kind === "send_messaging_file"
@@ -999,7 +1009,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       const session = ingress(peer);
       const desktopHistory = (session?.profiles?.get(2) ?? 0) >= 4
         && (session?.peer === peer || (host.routedThreadsVersion?.(peer) ?? 0) >= 4);
-      return desktopClient(app, peer, digests, desktopHistory, session && (session.profiles?.get(2) ?? 0) >= 3
+      return desktopClient(app, peer, owner, digests, desktopHistory, session && (session.profiles?.get(2) ?? 0) >= 3
         ? (phase = "staging") => {
           const current = ingress(peer);
           if (!current || current.signal.aborted || (phase === "staging" && current !== session)) throw new CommandError(E.ERR_PEER_DISCONNECTED);
@@ -1047,14 +1057,14 @@ type ChangeInterest = {
     : K extends "checkout" ? { resourceId: string } : object)
 }[keyof SubscriptionChange];
 
-function desktopClient(app: Application, peer: string, digests: SubmissionDigests, desktopHistory: boolean, fileSession: ((phase?: "staging" | "delivery") => Session) | undefined, shareRead: ShareRead) {
+function desktopClient(app: Application, peer: string, localInstanceId: string, digests: SubmissionDigests, desktopHistory: boolean, fileSession: ((phase?: "staging" | "delivery") => Session) | undefined, shareRead: ShareRead) {
   const domain = app.domain(peer);
   const history = app.history(peer);
   const navigation = app.navigation(peer) ?? app.reader(peer);
   if (!domain || !history || !navigation) throw new CommandError(E.ERR_SCOPE_DENIED);
   const transfers = desktopTransfers(app.resources, peer);
   return {
-    peer, domain, history, desktopHistory, navigation, transfers, shareRead, digests, fileSession, resources: app.resources, subscriptions: app.subscriptions,
+    peer, localInstanceId, domain, history, desktopHistory, navigation, transfers, shareRead, digests, fileSession, resources: app.resources, subscriptions: app.subscriptions,
     async read<Q extends DomainRead>(query: Q, signal?: AbortSignal) {
       const budget = query.tag === "usage.analysis" ? 120000 : 30000;
       return unwrap(await domain.read(query, budget, signal ?? AbortSignal.timeout(budget)));

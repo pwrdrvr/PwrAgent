@@ -95,7 +95,7 @@ export const family: Schema<ReadThreadFamilyPricingResponse> = row({
 
 // Limit observations retain fractional units. Use canonical decimal strings
 // for values that cannot be represented by the integer-only CBOR profile.
-const quantity: Schema<number> = {
+export const quantity: Schema<number> = {
   describe: () => ({ kind: "refine", name: "finite decimal quantity", type: text(32).describe() }),
   parse(input, mode, path) {
     const value = mode === "encode" ? input : typeof input === "string" ? Number(input) : undefined;

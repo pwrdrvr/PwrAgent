@@ -1,3 +1,4 @@
+import { bindCheckoutAuthority } from "./pwf3-checkout-operations";
 import { readSettleDirectoryUnpinnedRequest, readUndoThreadPlacementTokens } from "@pwragent/shared/contracts/thread-settle";
 import type { AsyncLocalStorage } from "node:async_hooks";
 import { isAbsolute, join, relative, sep } from "node:path";
@@ -998,6 +999,7 @@ function bindCheckoutPorts(desktop: DesktopEngineServices, owner: string): Deskt
     return desktop.checkoutAction(viewer, payload);
   };
   return {
+    authority: bindCheckoutAuthority(act),
     async discover(caller) {
       return (await readCheckoutViews(desktop, caller)).map(({ resource }) => resource);
     },

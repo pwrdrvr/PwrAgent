@@ -13,6 +13,7 @@ import { FACTORY_BUILDER_ISOLATION } from "./durable-turn-requests";
 import { QUEUED_DISPLAY_TEXT_MAX_RAW } from "../queued-display-text";
 import { acpRuntime, runtime, selection, selectionRequest } from "./pwf3-selected-detail";
 import { activityReport, activityWindow, analysisOptions, analysisReport, family, familyOptions, pricing } from "./pwf3-pricing";
+import { checkoutAction, checkoutOutcome, checkoutQuery, checkoutReply } from "./pwf3-checkouts";
 import { placement } from "./pwf3-placement";
 import { deliveryAction, destinationQuery, destinationReply } from "./pwf3-messaging";
 import { accounting, coverage } from "./pwf3-accounting";
@@ -846,7 +847,8 @@ function buildQueries() {
     "research.harnessStatus": research(run, state),
     "research.harnessCheck": research(run, policy),
     "research.listMathosSwarms": research(listing, list(named)),
-    "checkout.discovery": query(12, 1024n)(listing, list(named)),
+    "checkout.discovery": query(12, 1024n)(row({ ...page, authorityQuery: opt(checkoutQuery) }),
+      row({ items: array(named, 200), nextCursor: opt(cursor), authorityReply: opt(checkoutReply) })),
     "checkout.status": query(12, 1024n)(allocation, state),
   };
 }
@@ -1236,11 +1238,12 @@ function buildCommands() {
     "research.update": investigate(run, researchItem),
     "research.harnessStart": investigate(run, model),
     "research.harnessReconcile": investigate(run, work),
-    "checkout.request": checkout(ownerTarget, row({ resourceId: id, units: positive, durationMs: bigint(1n), holder: peer }), allocation),
-    "checkout.extend": checkout(allocation, row({ expiry: u64 }), allocation),
-    "checkout.release": checkout(allocation, empty),
-    "checkout.cancel": checkout(ownerTarget, request),
-    "checkout.delegate": checkout(allocation, row({ delegate: peer }), allocation),
+    "checkout.request": checkout(ownerTarget, row({ resourceId: id, units: positive, durationMs: bigint(1n), holder: peer,
+      authorityAction: opt(checkoutAction) }), union(allocation, checkoutOutcome)),
+    "checkout.extend": checkout(allocation, row({ expiry: u64, authorityAction: opt(checkoutAction) }), union(allocation, checkoutOutcome)),
+    "checkout.release": checkout(allocation, row({ authorityAction: opt(checkoutAction) }), union(changed, checkoutOutcome)),
+    "checkout.cancel": checkout(ownerTarget, row({ requestId: id, authorityAction: opt(checkoutAction) }), union(changed, checkoutOutcome)),
+    "checkout.delegate": checkout(allocation, row({ delegate: peer, authorityAction: opt(checkoutAction) }), union(allocation, checkoutOutcome)),
     "admin.reloadMcp": host(ownerTarget, empty),
     "admin.launch": host(ownerTarget, row({ applicationId: id })),
     "admin.trust": host(project, flag),
@@ -1544,6 +1547,11 @@ function buildRegistry() {
     });
   for (const tag of Object.keys(queries) as QueryTag[]) {
     const q = queries[tag];
+    if (tag === "checkout.discovery") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        selector.authorityQuery ? { additionalProfiles: [[2, 5]] } : {});
+      continue;
+    }
     if (tag === "messaging.destinations") {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
         selector.lookup ? { profileVersion: 2 } : {});
@@ -1608,7 +1616,7 @@ function buildRegistry() {
       }
       if ((tag === "outpost.modelSync" && "providers" in v.typedInput)
         || (tag === "outpost.update" && "details" in v.typedInput)) return { additionalProfiles: [[2, 5]] as const };
-      if ("placementInput" in v.typedInput) return { additionalProfiles: [[2, 5]] as const };
+      if ("authorityAction" in v.typedInput || "placementInput" in v.typedInput) return { additionalProfiles: [[2, 5]] as const };
       if ("reviewOptions" in v.typedInput || "reviewSource" in v.typedInput || "recoveryAction" in v.typedInput
         || "recoverNow" in v.typedInput || "compactDetails" in v.typedInput) return { profileVersion: 5 };
       const gate = turnGate(v.target);
