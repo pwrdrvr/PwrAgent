@@ -501,7 +501,7 @@ for (const [jobName, firstNodeStep] of [
   ["publish-release-notes", "Publish changelog notes to GitHub Release"],
 ]) {
   for (const expected of [
-    "uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+    "uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
     'node-version: "^24.22.1"',
     "package-manager-cache: false",
   ]) {
