@@ -31,6 +31,7 @@ import type {
   FactoryPeerReachState,
   FactoryPlacementBlockReason,
   FactoryPlacementExplanation,
+  FactoryPlacementHolder,
   FactoryPlacementHostSummary,
 } from "@pwragent/shared/factory-delivery-loop";
 import { normalizeCanonicalRepositoryKey } from "@pwragent/shared/factory-federation";
@@ -238,6 +239,7 @@ export interface FactoryFederationPlacementService {
     blockReason?: FactoryPlacementBlockReason;
     blockDetail?: string;
     explanations?: FactoryPlacementExplanation[];
+    heldBy?: FactoryPlacementHolder;
     threadId?: string;
     worktreePath?: string;
     hostLabel?: string;
@@ -783,7 +785,7 @@ export function createFactoryFederationPlacementService(
 
   type SettledDispatch =
     | { kind: "clear" }
-    | { kind: "blocked"; detail: string }
+    | { kind: "blocked"; detail: string; heldBy: FactoryPlacementHolder }
     | { kind: "started"; intent: FactoryDispatchIntent; threadId: string; worktreePath?: string };
 
   /** Learns what became of the item's previous remote dispatch before anything else may start. */
@@ -826,7 +828,7 @@ export function createFactoryFederationPlacementService(
       deps.dispatchIntents?.clear(projectKey, issue.id, intent.dispatchKey);
       return { kind: "clear" };
     }
-    return { kind: "blocked", detail };
+    return { kind: "blocked", detail, heldBy: { instanceId: intent.hostInstanceId, label: host } };
   }
 
   async function dispatchThread(input: {
@@ -851,7 +853,12 @@ export function createFactoryFederationPlacementService(
     if (refinery.authorized) {
       const settled = await settlePreviousDispatch(input.projectKey, input.issue);
       if (settled.kind === "blocked") {
-        return { placed: false, blockReason: "dispatch_unconfirmed" as const, blockDetail: settled.detail };
+        return {
+          placed: false,
+          blockReason: "dispatch_unconfirmed" as const,
+          blockDetail: settled.detail,
+          heldBy: settled.heldBy,
+        };
       }
       if (settled.kind === "started") {
         const { intent, threadId, worktreePath } = settled;
@@ -914,6 +921,15 @@ export function createFactoryFederationPlacementService(
         blockReason: selection.blockReason,
         blockDetail: selection.detail,
         explanations: selection.explanations,
+        ...(selection.blockReason === "owning_host_unavailable" && existingOwningInstanceId
+          ? {
+            heldBy: {
+              instanceId: existingOwningInstanceId,
+              label: candidates.find((host) => host.instanceId === existingOwningInstanceId)?.instanceLabel
+                ?? existingOwningInstanceId,
+            },
+          }
+          : {}),
       };
     }
 
@@ -1083,6 +1099,7 @@ export function createFactoryFederationPlacementService(
             error instanceof Error ? error.message : String(error)
           }`,
           explanations: selection.explanations,
+          heldBy: { instanceId: chosen.instanceId, label: chosen.instanceLabel },
         };
       }
       if (intentSaved) deps.dispatchIntents?.clear(input.projectKey, input.issue.id, dispatchKey);

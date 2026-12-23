@@ -142,7 +142,12 @@ describe("Factory placement ownership", () => {
         const ownerState = peers.find((peer) => peer.instanceId === owner);
         if (ownerState?.status === "connected") return;
         expect(fleet.starts).toEqual([]);
-        expect(result).toMatchObject({ placed: false, blockReason: "owning_host_unavailable" });
+        expect(result).toMatchObject({
+          placed: false,
+          blockReason: "owning_host_unavailable",
+          // The operator can only take the item over from the machine named here.
+          heldBy: { instanceId: owner },
+        });
       },
     ), {
       numRuns: PROP_RUNS,

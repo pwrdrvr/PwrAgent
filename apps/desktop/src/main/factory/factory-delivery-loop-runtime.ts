@@ -89,6 +89,8 @@ import {
   type FactoryItemPlacementOverride,
   type FactoryLeaseReclaimResult,
   type FactoryPlacementBlockReason,
+  type FactoryPlacementExplanation,
+  type FactoryPlacementHolder,
   type FactoryPlacementHostSummary,
   type FactoryPlacementPolicy,
   type FactoryTrackerKind,
@@ -274,6 +276,10 @@ export interface FactoryDeliveryLoopDispatchResult {
   blockReason?: FactoryPlacementBlockReason;
   /** Human-readable explanation when placement blocked dispatch. */
   blockDetail?: string;
+  /** Why each machine was or was not chosen. */
+  explanations?: FactoryPlacementExplanation[];
+  /** The machine this item waits for. */
+  heldBy?: FactoryPlacementHolder;
   taskId?: string;
   /** Unique per-turn run identity so reused owning threads classify every turn independently. */
   runId?: string;
@@ -3327,12 +3333,14 @@ export function createFactoryDeliveryLoopRuntime(
                 }
                 if (result && typeof result === "object") {
                   dispatchMeta = result;
+                  if (result.explanations?.length) planned.placementExplanations = result.explanations;
                   if (result.placed === false) {
                     placementBlocked = {
                       reason: result.blockReason ?? "no_eligible_host_with_capacity",
                       ...(result.blockDetail ? { detail: result.blockDetail } : {}),
                     };
                     planned.placementBlockedReason = placementBlocked.reason;
+                    if (result.heldBy) planned.placementHeldBy = result.heldBy;
                   } else {
                     dispatchSucceeded = true;
                   }

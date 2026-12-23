@@ -216,6 +216,12 @@ export interface FactoryPlacementExplanation {
   detail: string;
 }
 
+/** The machine that may already have an item, so nothing else may start it. */
+export interface FactoryPlacementHolder {
+  instanceId: string;
+  label?: string;
+}
+
 /** Candidate host snapshot surfaced for placement inspection and UI selectors. */
 export interface FactoryPlacementHostSummary {
   instanceId: string;

@@ -94,7 +94,10 @@ import {
   type ProjectDeliveryLoopMeta,
 } from "./factory-backlog-aggregation";
 import {
+  BacklogBlockActions,
   BacklogBlockedReason,
+  BacklogPlacementExplanation,
+  backlogBlockRemedy,
   BacklogPlacementSelect,
   DeliveryLoopCapacityStrip,
   HostPill,
@@ -1742,6 +1745,16 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                   : (lockedToOutpost && rowPlacementUiHosts.length > 0 && rowOnlineContainedCount === 0
                     ? formatPlacementBlockDisplay("external_pr_requires_contained_outpost")
                     : undefined);
+                const rowTickAction = row.issue && !dispatched
+                  ? rowSnapshot?.lastTick?.actions.find((action) => action.issueId === row.issue!.id)
+                  : undefined;
+                const rowBlockRemedy = row.issue && onDeliveryLoopCommand && !ownerHold
+                  ? backlogBlockRemedy({
+                    issue: row.issue,
+                    heldBy: rowTickAction?.placementHeldBy,
+                    hosts: rowSnapshot?.placementHosts,
+                  })
+                  : undefined;
                 const lockedTooltip = lockedToOutpost
                   ? "External contributor · project requires a Contained Outpost"
                   : undefined;
@@ -1801,6 +1814,20 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                       </div>
                       {rowBlockDisplay ? (
                         <BacklogBlockedReason rowId={row.id}>{rowBlockDisplay.message}</BacklogBlockedReason>
+                      ) : null}
+                      {row.issue && rowSnapshot && rowBlockRemedy ? (
+                        <BacklogBlockActions
+                          key={rowBlockRemedy.kind === "take_over" ? rowBlockRemedy.instanceId : rowBlockRemedy.kind}
+                          rowTitle={row.title}
+                          remedy={rowBlockRemedy}
+                          override={row.issue.placementOverride}
+                          projectPlacement={rowSnapshot.config.placement}
+                          disabled={deliveryLoopBusy}
+                          onChange={(next) => handleSetItemPlacement(rowSnapshot.projectKey, row.issue!.id, next)}
+                        />
+                      ) : null}
+                      {rowTickAction?.placementExplanations?.length ? (
+                        <BacklogPlacementExplanation explanations={rowTickAction.placementExplanations} />
                       ) : null}
                     </div>
                     <div className="factory-brow__who" data-testid="factory-backlog-who-acts">

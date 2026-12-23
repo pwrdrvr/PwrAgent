@@ -7,6 +7,8 @@ import type {
   FactoryLeaseReclaimEntry,
   FactoryLeaseReclaimResult,
   FactoryPlacementBlockReason,
+  FactoryPlacementExplanation,
+  FactoryPlacementHolder,
   FactoryPlacementHostSummary,
   FactoryPlacementPolicy,
 } from "./factory-placement";
@@ -33,6 +35,7 @@ export {
   type FactoryPeerReachState,
   type FactoryPlacementBlockReason,
   type FactoryPlacementExplanation,
+  type FactoryPlacementHolder,
   type FactoryPlacementHostSummary,
   type FactoryPlacementPolicy,
 } from "./factory-placement";
@@ -728,6 +731,10 @@ export interface FactoryDeliveryLoopPlannedAction {
   };
   /** Non-empty when placement failed closed (e.g. no Contained Outpost available). */
   placementBlockedReason?: FactoryPlacementBlockReason;
+  /** Why each machine was or was not chosen when this action was dispatched. */
+  placementExplanations?: FactoryPlacementExplanation[];
+  /** The machine this action waits for. An operator can take the item over from it. */
+  placementHeldBy?: FactoryPlacementHolder;
   disarmAutoMerge: boolean;
   autoMergeDisarmed?: FactoryDeliveryLoopAutoMergeDisarm;
   /** Non-empty when a running turn must be interrupted (and optionally its terminal worktree cleaned up). */

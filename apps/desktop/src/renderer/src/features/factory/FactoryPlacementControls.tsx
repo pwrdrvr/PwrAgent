@@ -1,4 +1,4 @@
-import { useId, useMemo, type ReactNode } from "react";
+import { useId, useMemo, useState, type ReactNode } from "react";
 import type {
   FactoryDeliveryLoopIssueInput,
   FactoryDeliveryLoopStageWipCaps,
@@ -8,9 +8,12 @@ import type {
   FactoryItemPlacementOverride,
   FactoryLeaseReclaimEntry,
   FactoryPlacementBlockReason,
+  FactoryPlacementExplanation,
+  FactoryPlacementHolder,
   FactoryPlacementHostSummary,
   FactoryPlacementPolicy,
 } from "@pwragent/shared/factory-delivery-loop";
+import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { Select, type SelectOption } from "../../components/Select";
 import {
   GlobeIcon,
@@ -32,6 +35,8 @@ export interface PlacementHostUiOption {
   slotsFree: number;
   slotsTotal: number;
   lastSeenLabel?: string;
+  /** Why the host gets no new work although it may be connected. */
+  note?: string;
 }
 
 export type LeaseUiState = "fresh" | "late" | "expired" | "would-reclaim";
@@ -245,8 +250,17 @@ export function toPlacementHostUiOptions(
       state,
       slotsFree: free,
       slotsTotal: total,
+      ...placementHostNote(host),
     };
   });
+}
+
+function placementHostNote(host: FactoryPlacementHostSummary): { note?: string } {
+  if (host.reach && host.reach !== "ready" && host.reachDetail) return { note: host.reachDetail };
+  const { availability } = host;
+  return availability && (availability.state !== "accepting" || availability.avoid)
+    ? { note: availability.detail }
+    : {};
 }
 
 // ---------------------------------------------------------------------------
@@ -288,6 +302,7 @@ const TARGET_HELP: Record<FactoryExecutionTarget, string> = {
 };
 
 function hostDescription(host: PlacementHostUiOption): string {
+  if (host.note) return host.note;
   if (host.state === "offline") {
     return host.lastSeenLabel ? `Offline · last seen ${host.lastSeenLabel}` : "Offline";
   }
@@ -645,9 +660,9 @@ export function BacklogPlacementSelect(props: {
           value: `host:${host.instanceId}`,
           label: host.label,
           group: "Pin to host",
-          description: host.state === "offline"
+          description: host.note ?? (host.state === "offline"
             ? (host.lastSeenLabel ? `Offline · last seen ${host.lastSeenLabel}` : "Offline")
-            : `${host.kind === "outpost" ? "Contained · " : ""}${host.slotsFree} of ${host.slotsTotal} slots free`,
+            : `${host.kind === "outpost" ? "Contained · " : ""}${host.slotsFree} of ${host.slotsTotal} slots free`),
           leading: <HostDot state={host.state} />,
         })),
     ];
@@ -695,6 +710,11 @@ export function BacklogPlacementSelect(props: {
             onChange(null);
             return;
           }
+          // Choosing a host does not withdraw a takeover or "Run anyway".
+          const kept = {
+            ...(override?.takeoverFromInstanceId ? { takeoverFromInstanceId: override.takeoverFromInstanceId } : {}),
+            ...(override?.ignoreSoftAvailability ? { ignoreSoftAvailability: true } : {}),
+          };
           if (nextVal.startsWith("host:")) {
             const instanceId = nextVal.slice("host:".length);
             const matched = hosts.find((h) => h.instanceId === instanceId);
@@ -702,6 +722,7 @@ export function BacklogPlacementSelect(props: {
               executionTarget: matched?.kind === "outpost" ? "outpost_contained" : "peer",
               pinnedInstanceId: instanceId,
               ...(matched ? { pinnedHostLabel: matched.label } : {}),
+              ...kept,
             });
             return;
           }
@@ -711,7 +732,7 @@ export function BacklogPlacementSelect(props: {
             || nextVal === "peer"
             || nextVal === "outpost_contained"
           ) {
-            onChange({ executionTarget: nextVal });
+            onChange({ executionTarget: nextVal, ...kept });
           }
         }}
       />
@@ -725,6 +746,139 @@ export function BacklogBlockedReason(props: { rowId: string; children: string })
       <LockIcon size={12} />
       <span>{props.children}</span>
     </div>
+  );
+}
+
+export type BacklogBlockRemedy =
+  | { kind: "take_over"; instanceId: string; label: string }
+  | { kind: "run_anyway" };
+
+/**
+ * What the operator may do about a held item. Isolation holds have no remedy
+ * here: untrusted work waits for a Contained Outpost.
+ */
+export function backlogBlockRemedy(params: {
+  issue: FactoryDeliveryLoopIssueInput;
+  /** Who the last tick was waiting for. */
+  heldBy?: FactoryPlacementHolder;
+  hosts?: readonly FactoryPlacementHostSummary[];
+}): BacklogBlockRemedy | undefined {
+  const { issue, hosts } = params;
+  switch (issue.placementBlockedReason) {
+    case "owning_host_unavailable":
+    case "dispatch_unconfirmed": {
+      const instanceId = params.heldBy?.instanceId
+        ?? issue.executionLease?.hostInstanceId
+        ?? (issue.owningThreadId ? parseThreadUrl(issue.owningThreadId)?.instanceId : undefined);
+      if (!instanceId || issue.placementOverride?.takeoverFromInstanceId === instanceId) return undefined;
+      const label = params.heldBy?.label
+        ?? hosts?.find((host) => host.instanceId === instanceId)?.instanceLabel
+        ?? instanceId;
+      return { kind: "take_over", instanceId, label };
+    }
+    case "hosts_not_accepting_work":
+      return !issue.placementOverride?.ignoreSoftAvailability
+        && hosts?.some(({ availability }) => (
+          availability && availability.state !== "accepting" && availability.overridable
+        ))
+        ? { kind: "run_anyway" }
+        : undefined;
+    default:
+      return undefined;
+  }
+}
+
+export function BacklogBlockActions(props: {
+  rowTitle: string;
+  remedy: BacklogBlockRemedy;
+  override?: FactoryItemPlacementOverride;
+  /** The project's own target, kept when the item had no override. */
+  projectPlacement?: FactoryPlacementPolicy;
+  disabled?: boolean;
+  onChange: (override: FactoryItemPlacementOverride) => void;
+}) {
+  const { remedy, projectPlacement } = props;
+  // False only after the operator backed out, so focus returns to the first button.
+  const [confirming, setConfirming] = useState<boolean>();
+  const base: FactoryItemPlacementOverride = props.override ?? {
+    executionTarget: projectPlacement?.executionTarget ?? "any",
+    ...(projectPlacement?.pinnedInstanceId ? { pinnedInstanceId: projectPlacement.pinnedInstanceId } : {}),
+    ...(projectPlacement?.pinnedHostLabel ? { pinnedHostLabel: projectPlacement.pinnedHostLabel } : {}),
+  };
+  if (remedy.kind === "run_anyway") {
+    return (
+      <div className="factory-brow__remedy">
+        <button
+          type="button"
+          className="button button--secondary factory-btn--sm"
+          aria-label={`Run anyway: ${props.rowTitle}`}
+          disabled={props.disabled}
+          onClick={() => props.onChange({ ...base, ignoreSoftAvailability: true })}
+        >
+          Run anyway
+        </button>
+      </div>
+    );
+  }
+  if (!confirming) {
+    return (
+      <div className="factory-brow__remedy">
+        <button
+          type="button"
+          className="button button--secondary factory-btn--sm"
+          aria-label={`Take over from ${remedy.label}: ${props.rowTitle}`}
+          autoFocus={confirming === false}
+          disabled={props.disabled}
+          onClick={() => setConfirming(true)}
+        >
+          Take over from {remedy.label}
+        </button>
+      </div>
+    );
+  }
+  return (
+    <div className="factory-brow__remedy" role="group" aria-label={`Take ${props.rowTitle} over`}>
+      <span>
+        {remedy.label} may still be working on this. Taking over starts new work elsewhere, and both could push.
+      </span>
+      <button
+        type="button"
+        className="button button--secondary factory-btn--sm"
+        autoFocus
+        disabled={props.disabled}
+        onClick={() => {
+          setConfirming(false);
+          props.onChange({ ...base, takeoverFromInstanceId: remedy.instanceId });
+        }}
+      >
+        Take over
+      </button>
+      <button type="button" className="button button--ghost factory-btn--sm" onClick={() => setConfirming(false)}>
+        Keep waiting
+      </button>
+    </div>
+  );
+}
+
+const OUTCOME_LABELS: Record<FactoryPlacementExplanation["outcome"], string> = {
+  selected: "Chosen",
+  eligible: "Could run it",
+  excluded: "Not used",
+};
+
+/** Why each machine was or was not chosen on the last pass. */
+export function BacklogPlacementExplanation(props: { explanations: readonly FactoryPlacementExplanation[] }) {
+  return (
+    <details className="factory-brow__why">
+      <summary>How the machines compared</summary>
+      <ul>
+        {props.explanations.map((entry) => (
+          <li key={entry.instanceId}>
+            <strong>{entry.instanceLabel}</strong> · {OUTCOME_LABELS[entry.outcome]}: {entry.detail}
+          </li>
+        ))}
+      </ul>
+    </details>
   );
 }
 

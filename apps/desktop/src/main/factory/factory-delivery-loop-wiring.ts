@@ -27,6 +27,8 @@ import type {
   FactoryDeliveryLoopSubtaskProposal,
   FactoryDeliveryLoopTrackerAvailability,
   FactoryPlacementBlockReason,
+  FactoryPlacementExplanation,
+  FactoryPlacementHolder,
   FactoryTrackerKind,
 } from "@pwragent/shared/factory-delivery-loop";
 import type { DeliveryLoopIntakeTriageResult } from "./factory-intake-triage";
@@ -711,6 +713,8 @@ export interface FactoryDeliveryLoopOwnerWiringDeps {
     placed?: boolean;
     blockReason?: FactoryPlacementBlockReason;
     blockDetail?: string;
+    explanations?: FactoryPlacementExplanation[];
+    heldBy?: FactoryPlacementHolder;
     threadId?: string;
     worktreePath?: string;
     hostLabel?: string;
@@ -1556,6 +1560,8 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
           placed: false,
           ...(result.blockReason ? { blockReason: result.blockReason } : {}),
           ...(result.blockDetail ? { blockDetail: result.blockDetail } : {}),
+          ...(result.explanations ? { explanations: result.explanations } : {}),
+          ...(result.heldBy ? { heldBy: result.heldBy } : {}),
         };
       }
       if (!result.threadId) {
@@ -1572,6 +1578,7 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
         ...(result.cpuCheckoutRequestId ? { cpuCheckoutRequestId: result.cpuCheckoutRequestId } : {}),
         ...(result.refineryEpoch !== undefined ? { refineryEpoch: result.refineryEpoch } : {}),
         ...(result.dispatchKey ? { dispatchKey: result.dispatchKey } : {}),
+        ...(result.explanations ? { explanations: result.explanations } : {}),
         ...(!isWorktreeAction && result.recoveredOwningThread
           ? {
             owningThreadId: result.recoveredOwningThread.threadId,
