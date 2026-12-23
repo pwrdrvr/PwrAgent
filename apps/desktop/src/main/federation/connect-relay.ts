@@ -1,8 +1,9 @@
 import { failure } from "@pwragent/federation/pwf3/cbor";
 import { encodeWireError, type Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import { body } from "@pwragent/federation/pwf3-navigation/wire";
-import type { ConnectBridge, ThreadCall } from "@pwragent/federation/pwf3-transport/connect-bridge";
-import { decodeNativeRequest, encodeNativeResponse } from "@pwragent/federation/pwf3-transport/native-rpc";
+import type { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
+import { connectCallVersion } from "@pwragent/federation/pwf3-transport/connect-route";
+import { decodeNativeRequest, decodeNativeResponse } from "@pwragent/federation/pwf3-transport/native-rpc";
 import { NativeSubscriptionServer } from "@pwragent/federation/pwf3-transport/native-subscriptions-server";
 import { fields, type Session } from "@pwragent/federation/pwf3-transport/session";
 import { WireErrorCode as E, wireRetryable, type DetCbor, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
@@ -14,10 +15,8 @@ import { deviceCallerNamespace } from "./pwf3-thread-authority";
 // computer must never keep any phone from reading threads anywhere else.
 const maxRelayed = 8;
 
-const methods = new Set<unknown>(["thread.history", "command.dispatch", "command.receipt"] satisfies Parameters<ThreadCall>[0][]);
-
 /**
- * The gateway side of §11.3.2 thread access. Forward typed calls from a
+ * The gateway side of §11.3.2 access to other owners. Forward typed calls from a
  * verified phone to one directly connected owner. The owner authorizes the
  * attested phone again. A call is attempted once and never replayed.
  */
@@ -48,22 +47,26 @@ export class ConnectRelay {
 
   private async forward(envelope: ReturnType<typeof body>, signal: AbortSignal, phone: Session,
     started: number): Promise<Pwf3IpcResult<DetCbor>> {
-    const method = envelope.get(1) as Parameters<ThreadCall>[0];
+    const method = envelope.get(1);
     const params = envelope.get(3)!;
+    const version = connectCallVersion(method, params);
     const caller = phone.peer && deviceCallerNamespace(phone.peer);
     const local = this.port.local();
-    if (!methods.has(method) || !caller || !local) return failure(E.ERR_SCOPE_DENIED);
+    if (typeof method !== "string" || !version || !caller || !local) return failure(E.ERR_SCOPE_DENIED);
     const route = decodeValue(routeSchema, envelope.get(5)!);
     // The phone names a destination and a ceiling, never who it is.
     if (route.path.length !== 1 || route.path[0] !== phone.peer || route.delegatedCaller !== undefined
       || route.destination === local) return failure(E.ERR_SCOPE_DENIED);
-    if (method !== "thread.history" && !(params instanceof Map
-      && params.get(1) === "turn.start" && params.get(2) === route.destination)) return failure(E.ERR_SCOPE_DENIED);
-    const call = decodeNativeRequest(phone, "incoming", method, params);
+    // A command names the same owner as its route.
+    if (method.startsWith("command.") && !(params instanceof Map && params.get(2) === route.destination)) {
+      return failure(E.ERR_SCOPE_DENIED);
+    }
+    const call = decodeNativeRequest(phone, "incoming", method, params, envelope.get(5));
     if (!call.ok) return call;
     const owner = this.live(phone, route.destination);
     if (owner === "offline") return failure(E.ERR_PEER_OFFLINE);
-    if (owner === "denied") return failure(E.ERR_SCOPE_DENIED);
+    // An older owner refuses what its build does not serve to phones.
+    if (owner === "denied" || owner.version < version) return failure(E.ERR_SCOPE_DENIED);
     const required = call.value.operation.requiredGrantScopes;
     const mask = BigInt(owner.grant) & route.effectiveScopeMask & phone.receiveScopes;
     if ((mask & required) !== required) return failure(E.ERR_SCOPE_DENIED);
@@ -74,8 +77,8 @@ export class ConnectRelay {
     if (active >= maxRelayed) return failure(E.ERR_OVERLOADED_BUSY);
     this.active.set(destination, active + 1);
     try {
-      const reply = await owner.call(method, call.value.request, budget, signal, {
-        target: route.destination, path: [phone.peer!, local], effectiveScopeMask: mask, delegatedCaller: caller,
+      const reply = await owner.call(method, params, budget, signal, {
+        destination: route.destination, path: [phone.peer!, local], effectiveScopeMask: mask, delegatedCaller: caller,
       });
       // The link or a grant can change while the owner works. A
       // stale authorization delivers nothing, including a refusal's detail.
@@ -84,7 +87,16 @@ export class ConnectRelay {
       if (current === "denied" || (BigInt(current.grant) & phone.receiveScopes & required) !== required) return failure(E.ERR_SCOPE_DENIED);
       // A replaced link cannot vouch for an answer from the previous one.
       if (current.session !== owner.session) return failure(E.ERR_PEER_DISCONNECTED);
-      return reply.ok ? encodeNativeResponse(call.value, reply.value, false) : failure(reply.error.code);
+      if (!reply.ok) {
+        const { code, message } = reply.error;
+        // An authorized owner explains why it refused an action.
+        const refusal = failure(code);
+        return message === undefined || method !== "command.dispatch" ? refusal : { ok: false, error: { ...refusal.error, message } };
+      }
+      // The link checked this against the same contract. Check it again as
+      // this phone negotiated it before passing it on unchanged.
+      const checked = decodeNativeResponse(call.value, reply.value, false);
+      return checked.ok ? reply : checked;
     } finally {
       const left = this.active.get(destination)! - 1;
       if (left) this.active.set(destination, left);

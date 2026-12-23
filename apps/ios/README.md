@@ -97,7 +97,7 @@ reviews per thread. Filters and Reviews cover loaded pages only. Star a
 thread to include it in the phone’s Watched filter. Switching tabs, opening
 a thread or returning from the background keeps list positions and filters
 in memory. The thread key includes the pinned computer, backend and thread
-ID. With one directly paired computer on CONNECT v3, the phone requests
+ID. From each paired computer on CONNECT v3 or later, the phone requests
 one recent dashboard from that gateway. Each authorized owner contributes
 its own summaries over an authenticated link. The gateway can read the
 summaries. A partial response is marked as catching up. Remote rows include
@@ -107,10 +107,18 @@ threads, reviews, drafts or reply routes.
 On CONNECT v5 a remote row opens its own thread through the gateway. Pairing
 the phone is the only approval: Read only or Read and send applies to every
 connected computer, within the access that computer already gives the
-gateway. A row shows Summary only when either computer needs an update. Remote reviews show the owner’s last saved
-status, and to-dos stay on the paired computer. If the owner goes offline, the
-draft stays and the phone reads again when it returns. An unconfirmed reply is
-looked up and never sent twice.
+gateway. A row shows Summary only when either computer needs an update.
+If the owner goes offline, the draft stays and the phone reads again when it
+returns. An unconfirmed reply is looked up and never sent twice.
+
+On CONNECT v7 the phone also lists and runs that computer’s to-dos, starts
+threads on it and checks its reviews live. The work happens on the computer
+that has the thread, with its own projects, providers and forge account. A
+computer on an older version keeps threads and replies. Its reviews show the last
+saved status, and the computers sheet asks for an update. The phone sends each
+action once. If it cannot confirm one, trying again repeats the same request.
+To-dos from other computers refresh when one of their threads changes, after
+an action and when Attention opens.
 
 When a computer connects or disconnects, only its rows come and go. The rest
 of the list stays on screen. This needs CONNECT v6 on both the phone and the
@@ -120,9 +128,14 @@ leaves.
 The phone is never told that a computer it cannot see exists. If one is
 missing, the gateway’s PwrAgent Connect settings name it and say what to do.
 
-Phones with multiple saved pairings or older gateways
-continue to read each paired owner's inventory directly. Neither path
-uses the desktop's cached copies of federated rows.
+A phone with several pairings merges their dashboards into one list. Each
+thread shows once. Its own computer’s pairing comes first. Otherwise the
+phone uses a live gateway that can do the most. **Filter by computer** lists
+every computer, paired or not. If a pairing is away for more than 90 seconds,
+its threads come back through another paired gateway that is connected to it.
+
+Older gateways send only their own inventory. Neither path uses the desktop's
+cached copies of federated rows.
 
 Opening a review on a NAVIGATION v4 or newer owner checks just that attached PR or
 MR using the owner's forge read policy and shared request budget. The list
@@ -145,7 +158,7 @@ invalidations, including renames and rewinds. A scrolled transcript requires
 a refresh before sending when the owner reports changes. Updates arrive at
 turn and item boundaries, without token streaming or background push. Paged
 replay returns message text. It omits terminal access, tools, attachments,
-workspace transfers, new threads, steering, approvals and remote routing.
+workspace transfers, steering and approvals.
 A phone can save 32 computers. Initial dashboard connections and reconnects
 share four dial slots. Each owner allows up to 16 devices. Opening a thread
 pushes over the mounted dashboard while dashboard subscriptions stay live

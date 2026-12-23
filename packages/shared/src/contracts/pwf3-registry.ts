@@ -296,6 +296,9 @@ export const dashboardMetadata = row({
     // CONNECT v5: what this phone may do with the owner's threads through
     // the gateway. Absent means its summaries are read-only.
     access: opt(one(3, 7)), name: opt(units(64)),
+    // CONNECT v7: the version this phone's calls to the owner can use, when
+    // that is at least v7. It adds to-dos, new threads and review checks.
+    version: opt(integer(7, 255)),
   }), 32),
   graceSeconds: lit(90),
   gatewayOwner: opt(peer),
@@ -321,8 +324,8 @@ function dashboardBefore(a: DashboardItem, b: DashboardItem) {
 function validDashboard(metadata: Infer<typeof dashboardMetadata>,
   items: DashboardItem[], order?: DashboardChange["order"]) {
   const coverage = new Map<string, boolean>();
-  for (const { owner, state, access } of metadata.coverage) {
-    if (coverage.has(owner)) return false;
+  for (const { owner, state, access, version } of metadata.coverage) {
+    if (coverage.has(owner) || (version !== undefined && access === undefined)) return false;
     if (access !== undefined && (owner === metadata.gatewayOwner || (state !== "included" && state !== "catching-up"))) return false;
     coverage.set(owner, state === "included" || state === "catching-up");
   }

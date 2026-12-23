@@ -11,6 +11,7 @@ import { Pwf3GrantScope, WireErrorCode as E, type Pwf3IpcResult } from "@pwragen
 import { PeerRole, type Dispatch, type DomainRead, type Lookup } from "@pwragent/shared/contracts/pwf3-registry";
 import { HistoryProjection, type CaptureHistory, type HistoryRequest } from "../app-server/pwf3-history-projection";
 import { searchProjection, type ConsumeHit, type SearchIndex, type SearchRequest } from "../app-server/pwf3-search-projection";
+import { ConnectCalls } from "./connect-calls";
 import { deviceCallerNamespace, threadAuthority } from "./pwf3-thread-authority";
 import { DomainCommandRpc, type DomainServer } from "./pwf3-domain-command-rpc";
 import { HistorySearchRpc, supportsHistorySearch, type HistorySearchOwner } from "./pwf3-history-search-rpc";
@@ -60,6 +61,7 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
     upstream: boolean;
     domain: DomainCommandRpc;
     history: HistorySearchRpc;
+    connect: ConnectCalls;
     owners: Map<string, { path: string[]; projection: HistorySearchOwner }>;
   }>();
 
@@ -147,12 +149,14 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
 
   function attach(session: Session, upstream: boolean) {
     const domain = new DomainCommandRpc(session, () => session.allocateRpcId());
-    sessions.set(session, { upstream, domain, history: new HistorySearchRpc(session), owners: new Map() });
+    const connect = new ConnectCalls(session);
+    sessions.set(session, { upstream, domain, connect, history: new HistorySearchRpc(session), owners: new Map() });
     server.ready(session);
     // Clients and relays watch their own links. Reserve the full traversal
     // for routing and policy changes, especially during mass disconnects.
     session.signal.addEventListener("abort", () => {
       domain.close();
+      connect.close();
       sessions.delete(session);
     }, { once: true });
   }
@@ -176,8 +180,8 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
   }
 
   async function handle(frame: Pwf3Frame, signal: AbortSignal, session: Session) {
-    const { history, domain } = sessions.get(session)!;
-    if (frame.frameType !== 1) return await history.handle(frame, signal) || domain.handle(frame, signal, { local, authenticate: () => undefined });
+    const { history, domain, connect } = sessions.get(session)!;
+    if (frame.frameType !== 1) return connect.handle(frame) || await history.handle(frame, signal) || domain.handle(frame, signal, { local, authenticate: () => undefined });
     const request = body(frame.payload);
     const method = request.get(1);
     if (typeof method !== "string" || !supportsApplicationMethod(method)) return false;
@@ -379,16 +383,11 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
     };
   }
 
-  // Connect attests the original phone itself. Reuse this link's clients so
-  // replies correlate, without the peer-identity checks in client().
+  // Connect attests the original phone itself, so its calls skip the
+  // peer-identity checks in client().
   function threads(session: Session): ThreadCall {
-    return async (method, request, budget, signal, route) => {
-      const state = sessions.get(session);
-      if (!state || session.signal.aborted) return failure(session.closeCode ?? E.ERR_PEER_DISCONNECTED);
-      if (method === "thread.history") return state.history.read(request as HistoryRequest, budget, signal, route);
-      return method === "command.dispatch" ? state.domain.dispatch(request as Dispatch, budget, signal, route)
-        : state.domain.receipt(request as Lookup, budget, signal, route);
-    };
+    return async (...args) => sessions.get(session)?.connect.call(...args)
+      ?? failure(session.closeCode ?? E.ERR_PEER_DISCONNECTED);
   }
 
   function create<S, T>(view: View<S, T>) {

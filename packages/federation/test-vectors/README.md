@@ -17,7 +17,9 @@ The portable comparison removes just the listed optional suffixes without renumb
 
 The [v1.6.33 Connect signatures](../../shared/src/contracts/__tests__/pwf3-connect-v1.6.33.json) come from the same procedure on v1.6.33. They extend the thread list and collection subscription with Connect scopes and add a dashboard subscription. The test overlays those three signatures on v1.6.32 and checks all 434 resulting entries. Session tests use the published offers in both directions with current implementations. They exercise negotiation and admission, without launching historical binaries.
 
-CONNECT v6 changes no descriptor, so the fingerprints stay the same. Only the phone and its verified ingress offer it. Either older side selects v5 or lower and keeps the published whole-list reset when a computer leaves. [The computers oracle](../../../apps/desktop/src/main/__tests__/connect-computers.oracle.test.ts) runs the current phone client at v6 and at v5 against the gateway.
+CONNECT v6 changes no descriptor, so the fingerprints stay the same. Only the phone and its verified ingress offer it. Either older side selects v5 or lower and keeps the published whole-list reset when a computer leaves. [The computers oracle](../../../apps/desktop/src/main/__tests__/connect-computers.oracle.test.ts) runs the current phone client at v7 and at v5 against the gateway.
+
+CONNECT v7 adds the optional `version` suffix to the dashboard subscription. The routed operations keep their descriptors. A phone, gateway or owner on v6 or lower never sends or receives it, and [the threads oracle](../../../apps/desktop/src/main/__tests__/connect-threads.oracle.test.ts) checks that no action reaches such an owner.
 
 ## Executable examples
 

@@ -9,8 +9,9 @@ type Viewer = Awaited<ReturnType<typeof openViewer>>;
 type Fields = ReturnType<typeof fields>;
 type Ranked = { owner: string; time: bigint; item: Work };
 // Another computer the gateway may show this phone. Without access its
-// threads are summaries only. The name is a label, never an authority.
-export type RemoteOwner = { state: string; access?: number; name?: string };
+// threads are summaries only. The name is a label, never an authority. The
+// version is what the gateway and that computer can carry together.
+export type RemoteOwner = { state: string; access?: number; name?: string; version?: number };
 export type GatewayWindow = {
   owners: Map<string, RemoteOwner>;
   local: string;
@@ -63,6 +64,7 @@ function coverage(value: DetCbor | undefined) {
   for (const entry of states) {
     if (entry.get(1) !== local) owners.set(entry.get(1) as string, {
       state: entry.get(2) as string, access: entry.get(3) as number | undefined, name: entry.get(4) as string | undefined,
+      version: entry.get(5) as number | undefined,
     });
   }
   return {

@@ -240,6 +240,7 @@ import { federationTrafficCaptureUntil, setFederationTrafficCapture, saveFederat
 import type { CloudflareClientConnection, ConnectOmission } from "@pwragent/shared/contracts/federation-cloudflare";
 import type { NavigationAttentionViewReleaseRequest } from "@pwragent/shared/contracts/navigation";
 import { cloudflareConnector } from "./cloudflare-connector";
+import { connectOwnerPort } from "./connect-owner";
 import { CloudflareGateway } from "./cloudflare-gateway";
 import { CloudflareTokenExpiryWatch } from "./cloudflare-token-expiry";
 import {
@@ -6561,24 +6562,26 @@ export class DesktopFederationRuntime {
           this.application = bindDesktopEngine(this.pwf3Policy, carrier, {
             connectBridge: this.connectBridge,
             connectThreads: {
-              threads: {
-                index: signal => loadLocalNavigationQueryIndex({ callerReason: "connect", reuseSettledLive: true, signal }),
-                read: request => getDesktopBackendRegistry().readThread(request),
-                replies: {
-                  ownerId: () => this.localFederationInstanceId(),
-                  get: (scope, lookup) => this.getDurableTurnRequest(scope, lookup),
-                  submit: (scope, request, digest) => this.submitDurableTurnRequest(scope, request, undefined, digest),
-                },
+              threads: connectOwnerPort(getDesktopBackendRegistry(), this),
+              onChanged: listener => {
+                const stopEvents = getDesktopBackendRegistry().onEvent(event => {
+                  if (event.federationLocalOnly || event.federationTarget?.scope === "remote") return;
+                  const { method, params } = event.notification;
+                  if (method !== "item/completed" && !navigationQueryEventRequiresRefresh(method, params)) return;
+                  const id = (params as { threadId?: unknown } | undefined)?.threadId;
+                  if (method !== "navigation/invalidated") {
+                    listener(typeof id === "string" ? event.backend : undefined, typeof id === "string" ? id : undefined);
+                  }
+                });
+                // An open thread also shows its to-do cards.
+                const stopTodos = getThreadTodoService().addOnChangedListener(event => {
+                  if (!event.viewerOnly) listener(event.backend, event.threadId);
+                });
+                return () => {
+                  stopEvents();
+                  stopTodos();
+                };
               },
-              onChanged: listener => getDesktopBackendRegistry().onEvent(event => {
-                if (event.federationLocalOnly || event.federationTarget?.scope === "remote") return;
-                const { method, params } = event.notification;
-                if (method !== "item/completed" && !navigationQueryEventRequiresRefresh(method, params)) return;
-                const id = (params as { threadId?: unknown } | undefined)?.threadId;
-                if (method !== "navigation/invalidated") {
-                  listener(typeof id === "string" ? event.backend : undefined, typeof id === "string" ? id : undefined);
-                }
-              }),
             },
             routedThreadsVersion: peer => {
               const source = this.remotePeerSources.get(peer);

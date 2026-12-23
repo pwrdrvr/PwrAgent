@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import type { DirectoryChange, DirectoryRow } from "@pwragent/owner-core/owner-directory";
 import type { PeerDirectoryEntry } from "@pwragent/shared/contracts/pwf3-domain";
 import { nativeEntry } from "./pwf3-directory";
+import type { ConnectActionsPort } from "./connect-actions";
 import { ConnectDelegation } from "./connect-delegation";
 import type { ConnectThreadOwner } from "./connect-threads";
 import { ownerNavigation } from "../app-server/owner-capabilities";
@@ -59,8 +60,8 @@ interface Host extends NativeHost {
   sessionOpened?(session: Session, direction: "incoming" | "outgoing"): FrameObserver | undefined;
   canPublishDirectory?(): boolean;
   publishedDirectory?(principal: string): DirectoryRow[];
-  // Threads this owner serves to phones that a trusted gateway attests.
-  connectThreads?: { threads: ConnectThreadOwner; onChanged(listener: (backend?: string, threadId?: string) => void): () => void };
+  // Threads and actions this owner serves to phones that a trusted gateway attests.
+  connectThreads?: { threads: ConnectThreadOwner & ConnectActionsPort; onChanged(listener: (backend?: string, threadId?: string) => void): () => void };
   supportsHostBuild?(peer: string): boolean;
   installDirectory?(peer: string, entries: readonly PeerDirectoryEntry[], removes?: readonly string[]): void;
   directory(peer: string): FederationPeerSummary[];

@@ -1,18 +1,21 @@
 import {
-  Pwf3CoreFeature, Pwf3PeerRole, Pwf3ProfileId, type Pwf3IpcResult, type CollectionResponse,
+  Pwf3CoreFeature, Pwf3PeerRole, Pwf3ProfileId, type DetCbor, type Pwf3IpcResult, type CollectionResponse,
 } from "@pwragent/shared/contracts/pwf3";
-import type { CollectionRoute } from "../pwf3-navigation/rpc";
+import type { NativeRoute } from "./native-rpc";
+import { connectActionsVersion, connectGrants } from "./connect-route";
 import type { Session } from "./session";
 
 type SummaryReader = ((phone: Session, limit: number, cursor: Uint8Array | undefined,
   signal: AbortSignal, knownRev?: Uint8Array) => Promise<Pwf3IpcResult<CollectionResponse>>)
   & { readonly supportsKnownRev?: boolean };
 
-// One typed attempt on this link's own RPC clients. Never retried here.
-export type ThreadCall = (method: "thread.history" | "command.dispatch" | "command.receipt", request: unknown,
-  budget: number, signal: AbortSignal, route: CollectionRoute) => Promise<Pwf3IpcResult<unknown>>;
+// One attempt on this link with parameters the caller already validated. The
+// session checks the reply against the same operation. Never retried here.
+export type ThreadCall = (method: string, params: DetCbor, budget: number, signal: AbortSignal,
+  route: NativeRoute) => Promise<Pwf3IpcResult<DetCbor>>;
 
-export type OwnerThreads = { session: Session; grant: number; call: ThreadCall };
+/** What a phone may do on one owner, and the CONNECT version both legs share. */
+export type OwnerThreads = { session: Session; grant: number; version: number; call: ThreadCall };
 
 type Link = {
   summaries?: SummaryReader;
@@ -89,13 +92,25 @@ export class ConnectBridge {
   private phoneGrant(phone: Session) {
     if (!phone.authenticatedConnectIngress || (phone.profiles?.get(Pwf3ProfileId.CONNECT) ?? 0) < 5
       || phone.signal.aborted || !this.phones.has(phone)) return 0;
-    return Number(phone.receiveScopes & 7n);
+    return Number(phone.receiveScopes & 15n);
   }
 
   private threadGrant(link: Link) {
     if (!link.threads || !link.summaries || !supported(link, 5)) return 0;
     const grant = link.grant();
-    return grant === 7 || grant === 3 ? grant : 0;
+    if (grant !== 7 && grant !== 3) return 0;
+    return supported(link, connectActionsVersion) ? Number(connectGrants(BigInt(grant))) : grant;
+  }
+
+  /** The CONNECT version a phone's calls to this owner can use, end to end. */
+  ownerVersion(phone: Session, owner: string) {
+    const link = [...this.peers].find(entry => entry.session.peer === owner);
+    return link ? this.version(phone, link) : 0;
+  }
+
+  private version(phone: Session, { session }: Link) {
+    const version = (active: Session) => active.profiles?.get(Pwf3ProfileId.CONNECT) ?? 0;
+    return Math.min(version(phone), version(session));
   }
 
   // Resolve one owner's threads for a phone. An owner this phone's dashboard
@@ -108,7 +123,7 @@ export class ConnectBridge {
     const link = links[0]!;
     const grant = links.length === 1 ? this.threadGrant(link) & allowed : 0;
     if ((grant & 3) !== 3) return "denied";
-    return { session: link.session, grant, call: link.threads! };
+    return { session: link.session, grant, version: this.version(phone, link), call: link.threads! };
   }
 
   threadAccess(phone: Session) {
@@ -116,7 +131,8 @@ export class ConnectBridge {
     const allowed = this.phoneGrant(phone);
     const listed = this.summaryLinks();
     if ((allowed & 3) === 3) for (const link of this.peers) {
-      const grant = this.threadGrant(link) & allowed;
+      // The manage bit follows the phone's own pairing, which it already knows.
+      const grant = this.threadGrant(link) & allowed & 7;
       if (link.session.peer && listed?.has(link.session.peer) && (grant & 3) === 3) access.set(link.session.peer, grant);
     }
     return access;

@@ -6,6 +6,7 @@ import { replayCursor, replayDecision, reset, sessionRole, type ReplayCursor, va
 import { decodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { check, decodeCbor, encodeBytes } from "../src/pwf3/cbor-values";
 import { connectKey, hostId } from "../src/connect";
+import { connectActionsVersion, connectCallVersion } from "../src/pwf3-transport/connect-route";
 
 export interface Machine {
   id: string;
@@ -80,12 +81,13 @@ export async function selectedRow(viewer: Awaited<ReturnType<typeof openViewer>>
 }
 
 export async function selectedReview(viewer: Awaited<ReturnType<typeof openViewer>>,
-  thread: { id: string; backend: string }, review: { provider: string; org: string; repo: string; number: number }) {
+  thread: { id: string; backend: string }, review: { provider: string; org: string; repo: string; number: number },
+  owner?: string) {
   const verify = (viewer.navigation ?? 0) >= 4 ? tuple(review.provider, review.org, review.repo, review.number) : undefined;
   const scope = tuple("exact", "summary", tuple(thread.id, thread.backend), verify);
   let page: Fields;
   try {
-    page = await viewer.read("collection.read", tuple(1, scope, undefined, 1));
+    page = await viewer.read("collection.read", tuple(1, scope, undefined, 1), owner);
   } catch (error) {
     if (error instanceof ReadError && error.code === WireErrorCode.ERR_SCOPE_DENIED) return;
     throw error;
@@ -135,14 +137,14 @@ export async function turnDispatch(owner: string, target: Fields, id: string, cr
   return tuple("turn.start", owner, id, created, hash, target, input);
 }
 
-export async function projectTargets(viewer: Awaited<ReturnType<typeof openViewer>>) {
-  return viewer.read("collection.read", tuple(2, tuple("roots"), undefined, 200));
+export async function projectTargets(viewer: Awaited<ReturnType<typeof openViewer>>, owner?: string) {
+  return viewer.read("collection.read", tuple(2, tuple("roots"), undefined, 200), owner);
 }
 
 export async function threadTodos(viewer: Awaited<ReturnType<typeof openViewer>>,
-  thread?: { id: string; backend: string }) {
+  thread?: { id: string; backend: string }, owner?: string) {
   const scope = thread ? tuple("thread", tuple(thread.id, thread.backend)) : tuple("feed", "connect");
-  return viewer.read("collection.read", tuple(11, scope, undefined, 200));
+  return viewer.read("collection.read", tuple(11, scope, undefined, 200), owner);
 }
 
 async function commandDispatch(tag: string, owner: string, target: Fields, id: string, created: number, input: Fields) {
@@ -236,7 +238,7 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
   const nonce = crypto.getRandomValues(new Uint8Array(32));
   const offered = "sign" in identity ? 5 : 2;
   const offeredTodos = "sign" in identity ? 1 : 0;
-  const gateway = "sign" in identity && identity.dashboard && !identity.pairingNonce ? 6 : 0;
+  const gateway = "sign" in identity && identity.dashboard && !identity.pairingNonce ? 7 : 0;
   const profiles = (navigation: number, todosVer: number, routes: number) => {
     const entries: [number, number][] = [[1, navigation], [2, 1]];
     if (todosVer) entries.push([3, todosVer]);
@@ -662,6 +664,8 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     get todos() { return keys?.todos ?? 0; },
     // Whether this gateway can carry reads and replies for another owner.
     get routing() { return !!keys && keys.routes >= 5; },
+    // Whether it can also carry to-dos, new threads and review checks.
+    get actions() { return !!keys && keys.routes >= connectActionsVersion; },
     get dashboard() { return !!keys && keys.routes >= 3 && keys.navigation >= 3 && (keys.scopes & 3) === 3; },
     closeDashboard() {
       if (!dashboard) return;
@@ -768,7 +772,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     read(method: string, params: Fields, owner?: string) {
       return new Promise<Fields>((resolve, reject) => {
         check(!stopped && pending.size < 8);
-        check(!owner || caller && keys && keys.routes >= 5 && method !== "collection.read");
+        check(!owner || caller && keys && keys.routes >= (connectCallVersion(method, params) ?? Infinity));
         const via = (scopes: number) => owner ? tuple(owner, [caller!], scopes) : undefined;
         validatePwf3Request(method, params);
         const history = method === "thread.history";
@@ -785,6 +789,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         }
         const id = ++stream;
         const dispatch = method === "command.dispatch";
+        const command = dispatch || method === "command.receipt";
         const deadline = dispatch && "sign" in pair ? 30000 : 10000;
         // Another owner can stall on any call. That never ends this session.
         const phoneRpc = "sign" in pair && (method === "collection.read" || method === "thread.history" || dispatch || !!owner);
@@ -822,7 +827,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
           } catch (cause) { reject(cause); close(); }
         });
         try { send(2, 1, id, tuple(method, deadline, params, method === "command.dispatch" ? params.get(3) : undefined,
-          via(history ? 3 : 7))); } catch { close(); }
+          via(!command ? 3 : params.get(1) === "turn.start" ? 7 : 15))); } catch { close(); }
       });
     },
   };
