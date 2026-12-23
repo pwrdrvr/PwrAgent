@@ -37,6 +37,7 @@ import { StartupTiming } from "../composer/StartupTiming";
 import { ThreadStartupSteps } from "./ThreadStartupSteps";
 import { LaunchpadFirstTurnError, LaunchpadStartupCancelledError } from "../../lib/launchpad-creation-client";
 import { ThreadServices } from "../federation/ThreadServices";
+import { OpenThreadLinkProvider, useThreadLinks } from "../federation/thread-links";
 import type { BackgroundTerminalsViewProps } from "./BackgroundTerminalsView";
 import type { AgentCommandsStatus } from "../../lib/useThreadSessionState";
 import { useEventCallback } from "../../lib/useEventCallback";
@@ -3996,6 +3997,13 @@ export function ThreadView(props: ThreadViewProps) {
 
   const serviceTarget = selectedThread?.federation?.ref.target ?? props.activeFederationTarget;
   const serviceInstanceId = serviceTarget?.scope === "remote" ? serviceTarget.instanceId : undefined;
+  const threadLinks = useThreadLinks({
+    api: props.desktopApi?.threadServices,
+    backend: selectedThread?.source,
+    threadId: selectedThread?.id,
+    instanceId: serviceInstanceId,
+    ownerLabel: selectedThread?.federation?.instanceLabel ?? props.activeFederationOwnerLabel,
+  });
   // Compile JSX separately from setup so both functions stay optimizable by V8.
   function renderThreadLayout() {
     return (
@@ -4004,6 +4012,8 @@ export function ThreadView(props: ThreadViewProps) {
         className={`thread-view${
           emptyView || threadView ? "" : " thread-view--launchpad"
         }`}
+        onClickCapture={threadLinks.onLinkClick}
+        onAuxClickCapture={threadLinks.onLinkClick}
         style={
           emptyView
             ? undefined
@@ -4065,6 +4075,7 @@ export function ThreadView(props: ThreadViewProps) {
                 ownerLabel={props.activeFederationOwnerLabel}
                 onOpenFederationSettings={props.starMap?.onOpenFederationSettings}
               /> : null}
+              {threadLinks.notice}
               {selectedThread ? <ContinueAfterStatus thread={selectedThread} api={props.desktopApi} /> : null}
               {primaryContent}
               {selectedThread && threadOwnerTarget?.scope !== "remote" ? (
@@ -4352,7 +4363,7 @@ export function ThreadView(props: ThreadViewProps) {
     );
   }
 
-  return renderThreadLayout();
+  return <OpenThreadLinkProvider value={threadLinks.open}>{renderThreadLayout()}</OpenThreadLinkProvider>;
 }
 
 type ThreadDetailsControls = NonNullable<ComponentProps<typeof ThreadContextPanel>["detailsControls"]>;

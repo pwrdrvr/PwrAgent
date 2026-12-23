@@ -577,8 +577,10 @@ describe("federation thread-services IPC cancellation", () => {
     // every call that joined it, in join order.
     const listOwners = new WeakMap<PendingList, TrackedCall[]>();
     const connectOwners = new WeakMap<PendingConnect, TrackedCall>();
-    // Independently predicted forwards owned by the active view token (never mirrors harness.forwards).
-    const ownedForwards = new Map<string, number>();
+    // Independently predicted forwards, by the thread they serve (never mirrors harness.forwards).
+    // They outlive the view that opened them: a browser tab may still be using one.
+    const ownedForwards = new Map<string, string>();
+    const viewThread = (view: ModelView): string => `${view.instanceId}:${view.threadId}`;
 
     const track = (call: TrackedCall): void => {
       tracked.push(call);
@@ -613,10 +615,8 @@ describe("federation thread-services IPC cancellation", () => {
       }
       // Every live forward must match the model's independent forward ownership prediction.
       for (const [forwardId, entry] of harness.forwards) {
-        expect(currentView, `${step}: forward ${forwardId} survived without active view`).toBeDefined();
-        expect(entry.forward.service.ownerInstanceId, `${step}: forward owner mismatch`).toBe(currentView!.instanceId);
-        expect(entry.forward.service.threadId, `${step}: forward thread mismatch`).toBe(currentView!.threadId);
-        expect(ownedForwards.get(forwardId), `${step}: forward ${forwardId} belongs to stale view`).toBe(currentView!.token);
+        const { ownerInstanceId, threadId } = entry.forward.service;
+        expect(ownedForwards.get(forwardId), `${step}: forward ${forwardId} serves another thread`).toBe(`${ownerInstanceId}:${threadId}`);
       }
       expect(harness.activeForwardIds(), `${step}: forward set mismatch`).toEqual([...ownedForwards.keys()].sort());
     };
@@ -716,7 +716,8 @@ describe("federation thread-services IPC cancellation", () => {
       // Predict forward cleanup independently from model view ownership.
       const viewing = (owner: TrackedCall) => owner.viewToken !== undefined && currentView?.token === owner.viewToken;
       if (outcome === "empty" && owners!.some(viewing)) {
-        ownedForwards.clear();
+        // The owner withdrew this thread's service. Other threads' forwards stay.
+        for (const [forwardId, key] of ownedForwards) if (key === viewThread(currentView!)) ownedForwards.delete(forwardId);
       }
       // Each viewing connect that joined the list opens one lease, in join order.
       const connecting = outcome === "service" ? owners!.filter((owner) => owner.action === "connect" && viewing(owner)) : [];
@@ -736,7 +737,7 @@ describe("federation thread-services IPC cancellation", () => {
       const forward = harness.resolveConnect(index, outcome);
       // Predict forward ownership independently: only an active view's successful connect retains its forward.
       if (outcome === "ok" && forward && owner!.viewToken !== undefined && currentView?.token === owner!.viewToken) {
-        ownedForwards.set(forward.forwardId, currentView.token);
+        ownedForwards.set(forward.forwardId, viewThread(currentView));
       }
       await flushMicrotasks();
     };
@@ -751,7 +752,6 @@ describe("federation thread-services IPC cancellation", () => {
             && currentView.instanceId === instanceId
             && currentView.threadId === op.threadId;
           if (!matchesCurrent) {
-            ownedForwards.clear();
             currentView = { token: nextToken++, viewId: op.viewId, instanceId, threadId: op.threadId };
           }
           const viewToken = currentView!.token;
@@ -772,7 +772,6 @@ describe("federation thread-services IPC cancellation", () => {
         } else if (op.kind === "leave") {
           if (currentView?.viewId === op.viewId) {
             currentView = undefined;
-            ownedForwards.clear();
           }
           const result = await harness.handleCall(event, {
             action: "leave",

@@ -30,6 +30,12 @@ import { LiveCollections } from "../app-server/pwf3-live-collections";
 import { describeThreadIpc, readCollectionIpc, readRemoteCollectionIpc } from "../app-server/pwf3-collection-ipc";
 import { bindApplication } from "../federation/pwf3-application";
 import type { OwnerNavigationRequest } from "../../shared/owner-request";
+// Collection owns the cold load of the runtime graph. Imported inside a test, it
+// can outlast that test's timeout, and the late test then disturbs the next one.
+import { disposeDesktopAppServerService, initializeDesktopAppServerService } from "../app-server/desktop-app-server-service";
+import { disposeDesktopFederationRuntime, initializeDesktopFederationRuntime } from "../federation/federation-runtime";
+import { ownerNavigationTransport } from "../shell/ipc/navigation-reads";
+import { navigationBridgeReads } from "../../shared/navigation-ipc-result";
 import { Pwf3DesktopNavigation } from "../federation/pwf3-desktop-navigation";
 import { ProductionPolicy } from "../federation/pwf3-production-policy";
 import { resetPwf3Telemetry, snapshotPwf3Telemetry } from "../federation/pwf3-telemetry";
@@ -246,10 +252,6 @@ it("publishes directory changes only on Control", async () => {
 
 async function desktopWindow(routed: boolean) {
   const { viewer } = await topology(routed);
-  const { initializeDesktopFederationRuntime, disposeDesktopFederationRuntime } = await import("../federation/federation-runtime");
-  const { initializeDesktopAppServerService, disposeDesktopAppServerService } = await import("../app-server/desktop-app-server-service");
-  const { ownerNavigationTransport } = await import("../shell/ipc/navigation-reads");
-  const { navigationBridgeReads } = await import("../../shared/navigation-ipc-result");
   const runtime = initializeDesktopFederationRuntime();
   Object.assign(runtime, {
     localInstanceId: "client", application: viewer.app,

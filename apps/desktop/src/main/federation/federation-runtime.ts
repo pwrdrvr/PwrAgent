@@ -183,6 +183,7 @@ import {
 } from "./federation-research";
 import { createTerminalHistoryStore } from "../terminal/terminal-history";
 import type {
+  ServiceForward,
   ServiceThread,
   ServiceUiRequest,
   ServiceUiResponse,
@@ -194,6 +195,9 @@ import {
   FEDERATION_SERVICE_V2_CAPABILITY,
 } from "@pwragent/shared/contracts/federation-services";
 import { FederationServices, registerFederationServices, SERVICE_METHOD_CAPABILITIES, serviceThread } from "./federation-services";
+import {
+  forwardedLinkUrl, parseServiceLink, SERVICE_MIN_PORT, serviceForLink, threadNamesLoopbackPort,
+} from "./federation-service-links";
 import { FederationServiceForwarder } from "./federation-service-forwarder";
 import { serviceDataEnvelope } from "./federation-service-stream";
 import { pullDesktopMarkdown, FederationFilePullReader, FILE_PULL_MARKDOWN_METHOD, FILE_RESOLVE_TRANSCRIPT_METHOD, readFederatedAcpSkills, resolveFilePullThread } from "./federation-file-pull";
@@ -1520,6 +1524,9 @@ type FactoryPeerHandler = {
     request: Omit<FactoryControlThreadContinuationRequest, "instanceId">,
   ) => Promise<FactoryControlThreadContinuationResult>;
 };
+
+/** Covers the owner's transcript search and its probe of the port. */
+const SERVICE_LINK_TIMEOUT_MS = 20_000;
 
 export class DesktopFederationRuntime {
   constructor(private readonly preferredEngine?: OwnerEngineProvider) {}
@@ -4706,16 +4713,34 @@ export class DesktopFederationRuntime {
         return [...ports];
       },
       threadExists: async (thread) => await getDesktopBackendRegistry().isThreadActiveForService(thread),
+      threadNamesPort: (thread, port) => {
+        const registry = getDesktopBackendRegistry();
+        return threadNamesLoopbackPort(port, {
+          readTerminals: () => registry.readThreadTerminalScreens(thread),
+          readPage: async (before) => (await registry.readThread({
+            ...thread, ...(before ? { before } : {}), limit: 100, viewOnly: true, includeAccounting: false,
+            countsAsActivity: false, preserveAutomaticArchive: true,
+          })).replay,
+        });
+      },
     });
     return this.services;
   }
 
-  leaveThreadServices(windowId: number, thread?: ServiceThread, instanceId?: string): void {
-    this.serviceForwarder.leave(windowId, thread, instanceId);
-    if (!thread) this.serviceViews.delete(windowId);
+  /** The window closed or reloaded: end its forwards and its view. */
+  leaveThreadServices(windowId: number): void {
+    this.serviceForwarder.leave(windowId);
+    this.leaveServiceView(windowId);
+  }
+
+  /**
+   * The window shows another thread. Its forwards stay up, since a browser tab
+   * may be using one, until Stop Forwarding, the window closes, or the owner
+   * withdraws the port.
+   */
+  private leaveServiceView(windowId: number): void {
+    this.serviceViews.delete(windowId);
     for (const entry of [...this.activeServiceLists]) {
-      if (instanceId && entry.instanceId !== instanceId) continue;
-      if (thread && (entry.thread.backend !== thread.backend || entry.thread.threadId !== thread.threadId)) continue;
       for (const waiter of [...entry.waiters]) {
         if (waiter.windowId !== windowId) continue;
         entry.waiters.delete(waiter);
@@ -4803,11 +4828,12 @@ export class DesktopFederationRuntime {
     const thread = serviceThread(input);
     const instanceId = input.instanceId ?? this.ensureLocalInstanceId();
     const remote = instanceId !== this.ensureLocalInstanceId();
+    if (input.action === "open_link") return await this.openServiceLink(windowId, thread, instanceId, input.url);
     const previousView = this.serviceViews.get(windowId);
     if (input.action === "watch" && (!previousView || previousView.viewId !== input.viewId
       || previousView.instanceId !== instanceId || previousView.thread.backend !== thread.backend
       || previousView.thread.threadId !== thread.threadId)) {
-      this.leaveThreadServices(windowId);
+      this.leaveServiceView(windowId);
       this.serviceViews.set(windowId, { viewId: input.viewId, instanceId, thread });
     }
     const view = this.serviceViews.get(windowId);
@@ -4820,7 +4846,7 @@ export class DesktopFederationRuntime {
       if (!isViewing()) throw new Error("Service viewer closed or changed thread.");
     };
     if (input.action === "leave") {
-      if (view?.viewId === input.viewId) this.leaveThreadServices(windowId);
+      if (view?.viewId === input.viewId) this.leaveServiceView(windowId);
       return { services: [], forwards: [] };
     }
     assertViewing();
@@ -4834,9 +4860,7 @@ export class DesktopFederationRuntime {
         throw new Error("Service forwarding requires a connected owner and gateway with service_forward_v1 support.");
       }
     }
-    if (remote && input.action === "connect" && remotePeer?.receiverPermissions?.portForwarding === false) {
-      throw new Error("Port forwarding is disabled on the owning machine. Enable Allow port forwarding in its Federation settings.");
-    }
+    if (remote && input.action === "connect") this.assertPeerForwards(remotePeer);
     const rpc = remote ? this.rpcFor({ scope: "remote", instanceId }) : undefined;
     if (input.action === "remove") {
       if (typeof input.serviceId !== "string") throw new Error("Select a service to remove.");
@@ -4875,16 +4899,14 @@ export class DesktopFederationRuntime {
       if (!rpc) throw new Error("This service already runs on this machine. Connect from a remote thread viewer.");
       const service = services.find((entry) => entry.serviceId === input.serviceId);
       if (!service) throw new Error("Service is no longer advertised.");
-      // Windowed streams need both ends; an older gateway refuses the open and the forward falls back to v1.
-      const streams = this.viewerCapabilitiesFor(instanceId, remotePeer)
-        .includes(FEDERATION_SERVICE_V2_CAPABILITY) ? 2 : 1;
-      const forward = await this.serviceForwarder.connect(windowId, service, rpc, {
-        streams,
-        openTcp: streams === 2 ? async (lease, port, receive, closed, signal) =>
-          this.application?.tryTcp(instanceId, lease, port, receive, closed, signal) : undefined,
-      });
+      const live = new Set(this.serviceForwarder.list(windowId, instanceId, thread).map((forward) => forward.forwardId));
+      const forward = await this.connectService(windowId, service, rpc, remotePeer);
       try { assertViewing(); }
-      catch (error) { this.serviceForwarder.disconnect(windowId, forward.forwardId); throw error; }
+      catch (error) {
+        // A forward that was already up belongs to an earlier click.
+        if (!live.has(forward.forwardId)) this.serviceForwarder.disconnect(windowId, forward.forwardId);
+        throw error;
+      }
     }
     const forwards = this.serviceForwarder.list(windowId, instanceId, thread).filter((forward) => forward.localPort > 0);
     // Most threads advertise nothing; their viewers poll without reading
@@ -4916,6 +4938,80 @@ export class DesktopFederationRuntime {
       forwarding: this.receiverPermissions().portForwarding ? "allowed" : "blocked",
       inbound,
     };
+  }
+
+  private assertPeerForwards(peer: FederationPeerSummary | undefined): void {
+    if (peer?.receiverPermissions?.portForwarding !== false) return;
+    throw new Error("Port forwarding is disabled on the owning machine. Enable Allow port forwarding in its Federation settings.");
+  }
+
+  private connectService(
+    windowId: number,
+    service: ThreadService,
+    rpc: FederationRpcEndpoint,
+    peer: FederationPeerSummary | undefined,
+    fromLink = false,
+  ): Promise<ServiceForward> {
+    const instanceId = service.ownerInstanceId;
+    // Windowed streams need both ends; an older gateway refuses the open and the forward falls back to v1.
+    const streams = this.viewerCapabilitiesFor(instanceId, peer)
+      .includes(FEDERATION_SERVICE_V2_CAPABILITY) ? 2 : 1;
+    return this.serviceForwarder.connect(windowId, service, rpc, {
+      streams, fromLink,
+      openTcp: streams === 2 ? async (lease, port, receive, closed, signal) =>
+        this.application?.tryTcp(instanceId, lease, port, receive, closed, signal) : undefined,
+    });
+  }
+
+  /**
+   * A loopback link names a port on the machine that wrote it. For another
+   * machine's thread, forward that port and move the link to the forward.
+   */
+  private async openServiceLink(
+    windowId: number,
+    thread: ServiceThread,
+    instanceId: string,
+    url: string | undefined,
+  ): Promise<ServiceUiResponse> {
+    const link = parseServiceLink(url);
+    if (!url || !link) throw new Error("Only links to this thread's own machine can be forwarded.");
+    if (instanceId === this.ensureLocalInstanceId()) return { services: [], forwards: [], linkUrl: url };
+    const peer = this.visiblePeers().find((candidate) => candidate.id === instanceId);
+    const machineId = this.localHostInfo?.machineId;
+    if (machineId && peer?.host?.machineId === machineId && peer.host.outpost?.kind !== "outpost") {
+      // Another profile on this machine shares its loopback.
+      return { services: [], forwards: [], linkUrl: url };
+    }
+    if (link.port < SERVICE_MIN_PORT) throw new Error(`Port ${link.port} cannot be forwarded. Ports start at ${SERVICE_MIN_PORT}.`);
+    if (peer?.status !== "connected") throw new Error("The machine that runs this thread is not connected.");
+    if (!this.viewerCapabilitiesFor(instanceId, peer).includes(FEDERATION_SERVICE_CAPABILITY)) {
+      throw new Error("Service forwarding requires a connected owner and gateway with service_forward_v1 support.");
+    }
+    this.assertPeerForwards(peer);
+    const rpc = this.rpcFor({ scope: "remote", instanceId });
+    let service: ThreadService | undefined;
+    try {
+      service = await rpc.request<ThreadService>({
+        method: FEDERATION_SERVICE_METHODS.declareLink, params: { ...thread, ...link }, timeoutMs: SERVICE_LINK_TIMEOUT_MS,
+      });
+    } catch (error) {
+      if ((error as { code?: unknown } | undefined)?.code !== "method_not_found") throw error;
+      // An owner that predates links can still forward a port its agent advertised.
+      const services = await rpc.request<ThreadService[]>({
+        method: FEDERATION_SERVICE_METHODS.list, params: thread, timeoutMs: SERVICE_LINK_TIMEOUT_MS,
+      });
+      service = Array.isArray(services) ? serviceForLink(link, services) : undefined;
+      if (!service) {
+        throw new Error(`The machine that runs this thread needs a newer PwrAgent to open links. Update it, or ask the agent to advertise port ${link.port}.`, { cause: error });
+      }
+    }
+    // Never build a listener or URL from another thread's or owner's service.
+    if (!service || service.ownerInstanceId !== instanceId || service.backend !== thread.backend
+      || service.threadId !== thread.threadId || service.port !== link.port) {
+      throw new Error("Invalid service declaration from owner.");
+    }
+    const forward = await this.connectService(windowId, service, rpc, peer, true);
+    return { services: [service], forwards: [forward], linkUrl: forwardedLinkUrl(url, forward.localPort) };
   }
 
   receiverPermissions(config = getDesktopSettingsService().readFederationConfig()) {

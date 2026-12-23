@@ -34,9 +34,20 @@ export type ServiceForward = {
 export type ServiceUiRequest = ServiceThread & {
   instanceId?: string;
   viewId: string;
-  action: "watch" | "list" | "connect" | "disconnect" | "open" | "remove" | "leave";
+  /** `open_link` opens a loopback URL the thread shows, through a forward when
+   * another machine owns the thread. It needs no advertisement or prior watch. */
+  action: "watch" | "list" | "connect" | "disconnect" | "open" | "remove" | "leave" | "open_link";
   serviceId?: string;
   forwardId?: string;
+  /** `open_link` only: the link as the thread shows it. */
+  url?: string;
+};
+/** Asks the owner to declare the port of a loopback link its thread shows. */
+export type ServiceLinkDeclaration = ServiceThread & {
+  protocol: "http" | "https";
+  /** "localhost" covers `*.localhost`; the owner finds which family answers. */
+  host: "localhost" | "127.0.0.1" | "::1";
+  port: number;
 };
 /** Peers holding a forwarding lease on one of this machine's services. */
 export type ServiceInboundForward = { serviceId: string; peerLabels: string[] };
@@ -50,6 +61,8 @@ export type ServiceUiResponse = {
   forwarding?: "allowed" | "blocked" | "unknown";
   /** Owner view only: which peers are forwarding each local service. */
   inbound?: ServiceInboundForward[];
+  /** `open_link` only: the URL to open on the viewing machine. */
+  linkUrl?: string;
 };
 export const FEDERATION_SERVICE_CAPABILITY = "service_forward_v1" as const;
 export const FEDERATION_SERVICE_METHODS = {
@@ -61,6 +74,8 @@ export const FEDERATION_SERVICE_METHODS = {
   exchange: "services.v1.exchange",
   close: "services.v1.close",
   remove: "services.v1.remove",
+  /** Added after v1 shipped: an older owner answers `method_not_found`. */
+  declareLink: "services.v1.declare_link",
 } as const;
 export type ServiceExchange = { streamId: string; seq: number; data: string; fin: boolean; receive: boolean };
 export type ServiceExchangeResult = { seq: number; data: string; fin: boolean; writable: boolean };

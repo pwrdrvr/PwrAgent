@@ -680,6 +680,7 @@ import {
   type PwrAgentThreadTodoHandler,
 } from "../agent-tools/pwragent-thread-todo-agent-tools";
 import type { TerminalOutputToolHandler } from "../agent-tools/pwragent-terminal-output-tools";
+import { TERMINAL_OUTPUT_MAX_CHARS } from "../terminal/terminal-output-reader";
 import type { PwrAgentOpenAIDecisionsHandler } from "../agent-tools/pwragent-openai-decisions-agent-tools";
 import type { PromptTemplateOwner } from "../agent-tools/pwragent-prompt-template-agent-tools";
 import { PromptTemplateService } from "../saved-prompts/prompt-template-service";
@@ -5399,6 +5400,17 @@ export class DesktopBackendRegistry {
     }
     const descendants = await this.codexClient.listNativeSubAgentThreads({ all: true, archived: false }, diagnostics);
     return descendants.some((thread) => thread.id === threadId && thread.archivedAt === undefined);
+  }
+
+  /** The plain screens of the thread's own terminals, for checking what they printed. */
+  async readThreadTerminalScreens(thread: { backend: AppServerBackendKind; threadId: string }): Promise<string[]> {
+    const terminals = this.terminalOutputHandler;
+    if (!terminals) return [];
+    const { terminals: listed } = await terminals.list(thread);
+    const screens = await Promise.allSettled(listed.map(({ ownerInstanceId, terminalId }) =>
+      terminals.read(thread, { ownerInstanceId, terminalId, format: "plain", maxChars: TERMINAL_OUTPUT_MAX_CHARS })));
+    return screens.flatMap((screen) =>
+      screen.status === "fulfilled" && "data" in screen.value ? [screen.value.data] : []);
   }
 
   listThreads(params: RegistryThreadListParams = {}): Promise<AppServerThreadSummary[]> {
