@@ -22,10 +22,14 @@ export function checkCodexSandbox({ command, home, workspace, permissionOverride
     });
     let stderr = "";
     let failure;
+    // Best effort: the probe's exit, deadline or cancellation decides the
+    // verdict, never this cleanup. A group with nothing left to signal is
+    // ESRCH, but macOS reports EPERM while the group still exists, for example
+    // when it holds only a zombie that its parent has not reaped.
     const kill = () => {
       if (!child.pid) return;
       try { process.kill(-child.pid, "SIGKILL"); }
-      catch (error) { if (error.code !== "ESRCH") failure ||= error.message; }
+      catch { /* nothing left that this process can signal */ }
     };
     const abort = () => { failure = "cancelled"; kill(); };
     const timer = setTimeout(() => { failure = `timed out after ${timeout} ms`; kill(); }, timeout);

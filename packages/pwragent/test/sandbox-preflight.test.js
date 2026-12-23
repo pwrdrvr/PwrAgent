@@ -82,3 +82,77 @@ test("daemon shutdown cancels a pending sandbox check", { timeout: 5000 }, async
   assert.equal(result.status, "failed");
   assert.match(result.error, /cancelled/);
 });
+
+// Rule: the probe's own exit decides the verdict. Cleaning up its process
+// group afterward cannot change it, whatever the kill reports. The oracle is
+// the verdict of the same exit when the group is already gone (ESRCH).
+const PROBE_EXITS = [
+  { code: 0, expected: "ready" },
+  { code: 86, expected: /can read the Outpost's state directory/ },
+  { code: 7, expected: /failed \(exit 7\): refused/ },
+];
+
+test("no process-group cleanup error changes the probe's verdict", async (t) => {
+  for (const { code, expected } of PROBE_EXITS) {
+    const options = fixture(t, `process.stderr.write("refused"); process.exitCode = ${code};`);
+    const verdicts = [];
+    for (const errorCode of ["ESRCH", "EPERM"]) {
+      const kill = t.mock.method(process, "kill", () => {
+        throw Object.assign(new Error(`kill ${errorCode}`), { code: errorCode });
+      });
+      const { status, error } = await checkCodexSandbox(options);
+      assert.equal(kill.mock.callCount(), 1);
+      kill.mock.restore();
+      verdicts.push({ status, error });
+    }
+    if (expected === "ready") assert.equal(verdicts[0].status, "ready", verdicts[0].error);
+    else assert.match(verdicts[0].error, expected);
+    assert.deepEqual(verdicts[1], verdicts[0], `exit ${code}`);
+  }
+});
+
+// Leaves an unreaped zombie as the group's only member: its parent moves to
+// another group and never waits for it. macOS answers a kill of that group
+// with EPERM, Linux with success. The parent exits once the fixture is gone.
+const leaveZombie = `
+use strict;
+pipe(my $ready, my $signal);
+if (!fork()) {
+  my $zombie = fork();
+  exit 0 if !$zombie;
+  setpgrp(0, 0);
+  select(undef, undef, undef, 0.01) until \`ps -o stat= -p $zombie\` =~ /Z/;
+  syswrite($signal, "x");
+  close $signal;
+  for (1 .. 200) { last if !-e $ARGV[0]; select(undef, undef, undef, 0.05); }
+  exit 0;
+}
+close $signal;
+exit(sysread($ready, my $byte, 1) ? 0 : 1);
+`;
+
+test("a zombie left in the probe's process group does not change its verdict", { skip: process.platform === "win32" }, async (t) => {
+  const { kill } = process;
+  const outcomes = [];
+  t.mock.method(process, "kill", (...args) => {
+    try {
+      const result = kill.apply(process, args);
+      outcomes.push("signaled");
+      return result;
+    } catch (error) {
+      outcomes.push(error.code);
+      throw error;
+    }
+  });
+  for (const { code, expected } of PROBE_EXITS) {
+    const options = fixture(t, `
+      const { spawnSync } = require("node:child_process");
+      const left = spawnSync("perl", ["-e", ${JSON.stringify(leaveZombie)}, process.argv[1]], { stdio: "ignore" });
+      process.stderr.write("refused");
+      process.exitCode = left.status === 0 ? ${code} : 99;`);
+    const result = await checkCodexSandbox(options);
+    if (expected === "ready") assert.equal(result.status, "ready", result.error);
+    else assert.match(result.error, expected);
+  }
+  assert.deepEqual(outcomes, PROBE_EXITS.map(() => process.platform === "darwin" ? "EPERM" : "signaled"));
+});
