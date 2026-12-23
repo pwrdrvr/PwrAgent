@@ -20031,6 +20031,11 @@ ol.connect-grants { padding-left: 36px; margin: 0; }
   margin-left: auto;
 }
 
+/* A client row can hold Renew beside Revoke. Group both at the right edge so
+   Renew lines up from row to row. */
+.cloudflare-setup__funnel .cloudflare-setup__client > :first-child { margin-right: auto; }
+.cloudflare-setup__funnel .cloudflare-setup__client > .settings-pending { margin-left: 0; }
+
 /* Reference links. Rendered as buttons because opening one is an IPC call, not
    a navigation, but they must read as links beside the real actions. */
 .cloudflare-setup__link {

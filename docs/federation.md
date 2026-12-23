@@ -134,6 +134,18 @@ A client imports the encrypted `.pwrcf` file under "Connect this client". The
 file's enrollment invite expires after 1, 4, 8, or 24 hours, chosen when it
 is saved.
 
+A client's service token lasts 90 days, and nothing extends it on its own: a
+computer cannot renew its own token, and PwrAgent keeps no Cloudflare account
+authorization to do it unattended. From 14 days before a token lapses, the
+gateway shows a notice naming the computer (or itself, for its validation
+token), and **Renew token** appears beside that computer under
+"Add a computer or manage clients". Renewing needs a connected Cloudflare
+account and restarts the 90 days with the same ID and secret, so the computer
+needs no new setup file. It runs the audit first, so a computer the policy does
+not admit is not renewed. A revoked client cannot be renewed. The audit names
+each lapsed client but does not fail the gateway for it. Certificates cannot be
+renewed; issue a new setup file.
+
 Access checks a credential only when a connection opens, so removing it from
 the policy alone would leave an open session running. Revoking an issued
 client therefore also revokes the federation peer that enrolled with its

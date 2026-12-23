@@ -141,6 +141,8 @@ export type CloudflareSetupRequest =
   | { action: "join-computer"; attempt: string; code: string }
   | { action: "import-client"; password: string }
   | { action: "revoke-client"; id: string }
+  /** Restart one client's 90 days. Its service token keeps its id and secret. */
+  | { action: "renew-client"; id: string }
   | { action: "sign-in" }
   | { action: "cancel-sign-in" }
   /** Send the browser back to a waiting sign-in's authorization page. */
@@ -162,7 +164,7 @@ export type CloudflareClientConnection = {
 };
 
 export type CloudflareSecurityCheck = {
-  id?: "dns" | "https-auth" | "https-anon" | "wss-auth" | "wss-anon" | "signin" | "validator-expiry";
+  id?: "dns" | "https-auth" | "https-anon" | "wss-auth" | "wss-anon" | "signin" | "validator-expiry" | "client-expiry";
   transient?: boolean;
   label: string;
   passed: boolean;
@@ -292,7 +294,10 @@ export type CloudflareSetupStatus = {
    */
   connectorUpdate?: string;
   phase?: string;
-  clients: Array<{ id: string; label: string; expiresAt: string; revoked: boolean }>;
+  /** `renewalDue`: its service token has lapsed or soon will, and can be renewed. */
+  clients: Array<{ id: string; label: string; expiresAt: string; revoked: boolean; renewalDue?: boolean }>;
+  /** `service-token` gate only: when the gateway's own token lapses, once it is due. */
+  gatewayTokenRenewBy?: string;
   /**
    * This instance as a client of a Cloudflare endpoint: whether federation is
    * connected through it, in the terms Federation health uses.

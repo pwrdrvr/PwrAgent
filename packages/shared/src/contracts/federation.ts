@@ -1023,6 +1023,9 @@ export type FederationGatewayProtocol =
   | { state: "legacy_allowed" | "native_trial" | "native_required" | "explicit_legacy_override"; negotiated?: "legacy" | "pwf3" }
   | { state: "native_unavailable"; refusal: "migration_pinned"; negotiated?: never };
 
+/** A Cloudflare service token that has lapsed or soon will. Without a label it is the gateway's own. */
+export type CloudflareExpiringToken = { label?: string; expiresAt: string; expired: boolean };
+
 export type FederationHealthStatus = {
   gatewayProtocol?: FederationGatewayProtocol;
   shutdownNotices?: FederationPeerShutdown[];
@@ -1036,6 +1039,8 @@ export type FederationHealthStatus = {
    * again before then starts a new grant without a disconnected gap.
    */
   cloudflareSignInExpiring?: { endpoint: string; expiresAt: string; pending?: boolean };
+  /** Tokens this gateway's operator should renew, soonest first. Absent when none is due. */
+  cloudflareTokensExpiring?: CloudflareExpiringToken[];
   enabled: boolean;
   role: FederationInstanceRole;
   status: FederationConnectionState;

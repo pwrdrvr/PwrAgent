@@ -231,6 +231,7 @@ import type { CloudflareClientConnection } from "@pwragent/shared/contracts/fede
 import type { NavigationAttentionViewReleaseRequest } from "@pwragent/shared/contracts/navigation";
 import { cloudflareConnector } from "./cloudflare-connector";
 import { CloudflareGateway } from "./cloudflare-gateway";
+import { CloudflareTokenExpiryWatch } from "./cloudflare-token-expiry";
 import {
   CloudflareAccessVerificationTargetCache,
   loadCloudflareSetup,
@@ -1989,6 +1990,11 @@ export class DesktopFederationRuntime {
     probes: (port) => this.loopbackListenPort() === port ? this.server?.securityProbes : undefined,
     connector: cloudflareConnector,
   });
+  private readonly cloudflareTokenExpiry = new CloudflareTokenExpiryWatch({
+    load: loadCloudflareSetup,
+    enabled: () => getDesktopSettingsService().readFederationConfig().cloudflareGatewayEnabled !== false,
+    changed: () => this.publishHealthChanged(),
+  });
 
   private client?: FederationClientWebSocketClient;
   private localInstanceId?: FederationInstanceId;
@@ -2759,6 +2765,7 @@ export class DesktopFederationRuntime {
     this.blobLifetime.abort(new Error("Federation stopped."));
     this.parked = false;
     this.shortNames.dispose();
+    this.cloudflareTokenExpiry.stop();
     await this.cloudflareGateway.stop();
     this.outpostSync.reset();
     await this.outpostModelProxyManager.stop();
@@ -2931,7 +2938,13 @@ export class DesktopFederationRuntime {
     };
   }
 
+  /** Read the saved token dates again, after a setup change. */
+  refreshCloudflareTokenExpiry(): Promise<void> {
+    return this.cloudflareTokenExpiry.refresh();
+  }
+
   async applyCloudflareGatewaySetting(): Promise<void> {
+    void this.cloudflareTokenExpiry.refresh();
     if (getDesktopSettingsService().readFederationConfig().cloudflareGatewayEnabled === false) {
       this.server?.closeCloudflareConnections();
       await this.cloudflareGateway.stop();
@@ -3109,6 +3122,7 @@ export class DesktopFederationRuntime {
     });
     health.shutdownNotices = this.shutdown.snapshot();
     health.memberContainment = localMemberContainment();
+    if (this.cloudflareTokenExpiry.expiring.length) health.cloudflareTokensExpiring = this.cloudflareTokenExpiry.expiring;
     if (config.cloudflareAccessOAuthEnabled && this.cloudflareSignInRequiredEndpoint) {
       health.cloudflareSignInRequired = {
         endpoint: this.cloudflareSignInRequiredEndpoint,
@@ -6752,6 +6766,7 @@ export class DesktopFederationRuntime {
           pairingHosts.push(...pairingAuthorities(started.url, [...config.advertisedEndpoints, ...advertised]));
         }
         log.info("federation gateway listening", { url: started.url });
+        this.cloudflareTokenExpiry.start();
         try {
           const cloudflare = await loadCloudflareSetup();
           if (getDesktopSettingsService().readFederationConfig().cloudflareGatewayEnabled !== false

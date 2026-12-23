@@ -157,7 +157,7 @@ export type GatewayOwner = Port<
   "applyCloudflareGatewaySetting" | "clientEnrollment" | "cloudflareClientConnection"
   | "cloudflareSecurityProbes" | "generateInvite" | "health"
   | "importInvite" | "loopbackListenPort" | "restart" | "revokeEnrollment"
-  | "setCloudflareSignInPending"
+  | "refreshCloudflareTokenExpiry" | "setCloudflareSignInPending"
 > & {
   readonly cloudflareGateway: Pick<DesktopFederationRuntime["cloudflareGateway"], "status" | "start" | "stop">;
 };

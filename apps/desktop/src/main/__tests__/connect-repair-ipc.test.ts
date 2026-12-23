@@ -19,6 +19,7 @@ vi.mock("electron", () => ({
 vi.mock("../federation/federation-runtime", () => ({
   getDesktopFederationRuntime: () => ({
     clientEnrollment: () => undefined,
+    refreshCloudflareTokenExpiry: async () => {},
     cloudflareGateway: { status: async () => ({ state: "connected" }) },
   }),
 }));
