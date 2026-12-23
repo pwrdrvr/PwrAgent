@@ -599,6 +599,78 @@ describe("FederationPtyService reaping", () => {
     }
   });
 
+  it("sends output printed during recovery after the recovery snapshot", async () => {
+    const { pty, sent, service } = createHarness();
+    const { sessionId } = await service.open("peer-a", OPEN_REQUEST);
+    service.notifyPeerDisconnected("peer-a");
+    pty.emitData("offline");
+    sent.length = 0;
+    service.notifyPeerConnected("peer-a");
+    pty.emitData("back");
+    expect(sent).toEqual([]);
+    await service.snapshot("peer-a", { sessionId });
+    expect(sent.map(({ params }) => params)).toEqual([
+      expect.objectContaining({ seq: 1, snapshot: expect.objectContaining({ data: expect.stringContaining("offline") }) }),
+      { sessionId, seq: 2, dataBase64: Buffer.from("back").toString("base64") },
+    ]);
+    await service.disposeAll();
+  });
+
+  it("sends an exit during recovery after everything the shell printed", async () => {
+    const { pty, sent, service } = createHarness();
+    const { sessionId } = await service.open("peer-a", OPEN_REQUEST);
+    service.notifyPeerDisconnected("peer-a");
+    pty.emitData("offline");
+    service.notifyPeerConnected("peer-a");
+    sent.length = 0;
+    pty.emitData("done");
+    pty.emitExit(0);
+    await vi.waitFor(() => expect(sent).toHaveLength(3));
+    expect(sent.map(({ params }) => params)).toEqual([
+      expect.objectContaining({ seq: 1, snapshot: expect.objectContaining({ data: expect.stringContaining("offline") }) }),
+      { sessionId, seq: 2, dataBase64: Buffer.from("done").toString("base64") },
+      expect.objectContaining({ sessionId, exitCode: 0 }),
+    ]);
+    expect(service.sessionCountForPeer("peer-a")).toBe(0);
+  });
+
+  it("sends the last output when a shell is killed during recovery", async () => {
+    const { sent, pty, service } = createHarness();
+    const { sessionId } = await service.open("peer-a", OPEN_REQUEST);
+    service.notifyPeerDisconnected("peer-a");
+    service.notifyPeerConnected("peer-a");
+    pty.emitData("done");
+    await service.disposeAll();
+    expect(sent.map(({ params }) => params)).toEqual([
+      { sessionId, seq: 1, dataBase64: Buffer.from("done").toString("base64") },
+      expect.objectContaining({ sessionId, exitCode: null }),
+    ]);
+  });
+
+  it("keeps a chatty shell running after recovery", async () => {
+    const { pty, sent, service } = createHarness();
+    const { sessionId } = await service.open("peer-a", OPEN_REQUEST);
+    service.notifyPeerDisconnected("peer-a");
+    service.notifyPeerConnected("peer-a");
+    pty.emitData("x".repeat(1024 * 1024));
+    expect(pty.pauseCount).toBeGreaterThan(pty.resumeCount);
+    await service.snapshot("peer-a", { sessionId });
+    await vi.waitFor(() => expect(pty.resumeCount).toBe(pty.pauseCount));
+    expect(sent.length).toBeGreaterThan(1);
+    await service.disposeAll();
+  });
+
+  it("does not report a shell as running when it exits while its screen is read", async () => {
+    const { pty, service } = createHarness();
+    const { sessionId } = await service.open("peer-a", OPEN_REQUEST);
+    // The parser has this to read before it can answer.
+    pty.emitData("last words");
+    const reading = service.snapshot("peer-a", { sessionId });
+    for (let step = 0; step < 4; step++) await Promise.resolve();
+    pty.emitExit(0);
+    await expect(reading).resolves.toMatchObject({ sessionId, status: "exited" });
+  });
+
   it("applies the grace to explicit closes and does not let a reconnect cancel them", async () => {
     vi.useFakeTimers();
     try {

@@ -348,8 +348,9 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         ...local(thread), cols: columns, rows, pwf3StreamId: streamId, resumeSessionId,
       }, session.peer);
       if (!result.snapshot || session !== ingress(viewer)) throw new CommandError(E.ERR_PEER_DISCONNECTED);
-      terminals.attach(viewer, session, streamId, result.sessionId, result.snapshot);
-      const lease = terminals.lease(viewer, result.sessionId, streamId);
+      const running = result.status !== "exited";
+      if (running) terminals.attach(viewer, session, streamId, result.sessionId, result.snapshot);
+      const lease = running ? terminals.lease(viewer, result.sessionId, streamId) : terminals.history(viewer, result.sessionId, session);
       if (!lease) throw new CommandError(E.ERR_PEER_DISCONNECTED);
       const { cols, rows: height, seq } = result.snapshot;
       return omitUndefinedFields({
