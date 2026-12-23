@@ -132,6 +132,13 @@ export type ClaudeRateLimitsRecord = {
   plan?: string;
 };
 
+type UnsavedHistory = {
+  batches: { entries: AppServerThreadEntry[]; turnEnd?: ClaudeTurnEndRecord }[];
+  /** The cached history that already shows these batches. */
+  shownIn?: ClaudeTranscriptHistory;
+  saving?: Promise<void>;
+};
+
 /**
  * PwrAgent-owned metadata and append-only history. No transcript is stored in
  * SQLite, and no Claude authentication or provider-owned files are inspected.
@@ -142,6 +149,13 @@ export class ClaudeSessionStore {
   private readonly history = new ClaudeTranscriptCache();
   /** Ended ephemeral threads. A late write for one must not create a file. */
   private readonly forgotten = new Set<string>();
+  /**
+   * What a failed write left out of a thread's history, oldest first. Reads
+   * include it, and the thread's next write saves it.
+   */
+  private readonly unsaved = new Map<string, UnsavedHistory>();
+  /** Histories whose last write failed, which can have cut its line short. */
+  private readonly torn = new Set<string>();
   private readonly mutationContext = new AsyncLocalStorage<{ id: string; active: boolean }>();
 
   private readonly metadata: ClaudeSessionMetadataStorage<ClaudeSession>;
@@ -364,6 +378,8 @@ export class ClaudeSessionStore {
     await this.withMutation(id, async () => {
       const metadata = this.file(id, "json");
       await rm(this.file(id, "jsonl"), { force: true });
+      this.unsaved.delete(id);
+      this.torn.delete(id);
       await rm(this.rewindBackupDirectory(id), { recursive: true, force: true });
       await rm(path.join(this.imageRoot, id), { recursive: true, force: true });
       await rm(metadata, { force: true });
@@ -386,12 +402,66 @@ export class ClaudeSessionStore {
       return;
     }
     await this.withWrite(id, async () => {
-      const destination = this.file(id, "jsonl");
-      const retained = await persistTranscriptEntryImages(
-        entries, path.join(this.imageRoot, id),
-      );
-      await appendFile(destination, [...retained, ...record].map((line) => JSON.stringify(line)).join("\n") + "\n", { mode: 0o600 });
+      await this.saveUnsaved(id);
+      await this.appendLines(id, [...await this.persistImages(id, entries), ...record]);
     });
+  }
+
+  /**
+   * Keep entries, and the turn end when given, that a failed append could not
+   * save. The operator still sees them, and they are saved once there is room.
+   */
+  holdUnsaved(
+    id: string, entries: AppServerThreadEntry[],
+    turnEnd?: Omit<ClaudeTurnEndRecord, "type" | "createdAt">,
+  ): void {
+    if (this.forgotten.has(id) || this.memory.has(id)) return;
+    const held = this.unsaved.get(id) ?? { batches: [] };
+    held.batches.push({
+      // The caller goes on changing its rows.
+      entries: structuredClone(entries),
+      ...(turnEnd ? { turnEnd: { type: "pwragent_turn_end", ...turnEnd, createdAt: Date.now() } } : {}),
+    });
+    held.shownIn = undefined;
+    this.unsaved.set(id, held);
+  }
+
+  /** Last attempt before the process ends. Returns the threads still unsaved. */
+  async saveAllUnsaved(): Promise<string[]> {
+    const ids = [...this.unsaved.keys()];
+    await Promise.allSettled(ids.map((id) => this.withWrite(id, () => this.saveUnsaved(id))));
+    return ids.filter((id) => this.unsaved.has(id));
+  }
+
+  /** Concurrent writers wait for one save, so a later revision cannot land before an older one. */
+  private async saveUnsaved(id: string): Promise<void> {
+    const held = this.unsaved.get(id);
+    if (!held) return;
+    held.saving ??= (async () => {
+      while (held.batches.length > 0) {
+        const { entries, turnEnd } = held.batches[0]!;
+        await this.appendLines(id, [...await this.persistImages(id, entries), ...(turnEnd ? [turnEnd] : [])]);
+        held.batches.shift();
+      }
+      if (this.unsaved.get(id) === held) this.unsaved.delete(id);
+    })().finally(() => { held.saving = undefined; });
+    await held.saving;
+  }
+
+  private async persistImages(id: string, entries: AppServerThreadEntry[]): Promise<AppServerThreadEntry[]> {
+    return await persistTranscriptEntryImages(entries, path.join(this.imageRoot, id));
+  }
+
+  private async appendLines(id: string, lines: ClaudeHistoryLine[]): Promise<void> {
+    // Start on a new line after a failed write, or a cut-off line takes this one with it.
+    const text = `${this.torn.has(id) ? "\n" : ""}${lines.map((line) => JSON.stringify(line)).join("\n")}\n`;
+    try {
+      await appendFile(this.file(id, "jsonl"), text, { mode: 0o600 });
+      this.torn.delete(id);
+    } catch (error) {
+      this.torn.add(id);
+      throw error;
+    }
   }
 
   async appendChecklistDelta(id: string, delta: ClaudeChecklistDeltaRecord): Promise<void> {
@@ -401,7 +471,10 @@ export class ClaudeSessionStore {
       held.history.apply([structuredClone(delta)]);
       return;
     }
-    await this.withWrite(id, () => appendFile(this.file(id, "jsonl"), JSON.stringify(delta) + "\n", { mode: 0o600 }));
+    await this.withWrite(id, async () => {
+      await this.saveUnsaved(id);
+      await this.appendLines(id, [delta]);
+    });
   }
 
   /** Drop `beforeEntryId` and every entry recorded after it; returns the truncation's id. */
@@ -410,7 +483,8 @@ export class ClaudeSessionStore {
       type: "pwragent_truncation", id: `truncation:${randomUUID()}`, beforeEntryId, createdAt: Date.now(),
     };
     await this.withWrite(id, async () => {
-      await appendFile(this.file(id, "jsonl"), JSON.stringify(record) + "\n", { mode: 0o600 });
+      await this.saveUnsaved(id);
+      await this.appendLines(id, [record]);
     });
     return record.id;
   }
@@ -423,7 +497,8 @@ export class ClaudeSessionStore {
   async canUndoTruncation(id: string, truncationId: string): Promise<boolean> {
     let found = false;
     const undone = new Set<string>();
-    for (const line of await this.lines(id)) {
+    const unsaved = this.unsaved.get(id)?.batches.flatMap((batch) => batch.entries) ?? [];
+    for (const line of [...await this.lines(id), ...unsaved]) {
       if (line.type === "pwragent_truncation_undo") {
         undone.add(line.truncationId);
       } else if (line.type === "pwragent_turn_end") {
@@ -444,7 +519,8 @@ export class ClaudeSessionStore {
       type: "pwragent_truncation_undo", truncationId, createdAt: Date.now(),
     };
     await this.withWrite(id, async () => {
-      await appendFile(this.file(id, "jsonl"), JSON.stringify(record) + "\n", { mode: 0o600 });
+      await this.saveUnsaved(id);
+      await this.appendLines(id, [record]);
     });
   }
 
@@ -475,7 +551,16 @@ export class ClaudeSessionStore {
   }
 
   async transcript(id: string): Promise<ClaudeTranscriptHistory> {
-    return this.memory.get(id)?.history ?? await this.history.read(this.file(id, "jsonl"));
+    const held = this.memory.get(id);
+    if (held) return held.history;
+    const history = await this.history.read(this.file(id, "jsonl"));
+    const unsaved = this.unsaved.get(id);
+    if (unsaved && unsaved.shownIn !== history) {
+      // Saving these later reads the same rows again, which changes nothing.
+      history.apply(unsaved.batches.flatMap(({ entries, turnEnd }) => [...entries, ...(turnEnd ? [turnEnd] : [])]));
+      unsaved.shownIn = history;
+    }
+    return history;
   }
 
   async entries(id: string): Promise<AppServerThreadEntry[]> {

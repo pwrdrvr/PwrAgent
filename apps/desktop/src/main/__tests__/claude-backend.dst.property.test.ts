@@ -136,6 +136,12 @@ class MemoryClaudeSessionStore {
     this.sessions.delete(threadId);
   }
 
+  holdUnsaved(): void {}
+
+  async saveAllUnsaved(): Promise<string[]> {
+    return [];
+  }
+
   isForgotten(threadId: string): boolean {
     return this.forgotten.has(threadId);
   }

@@ -256,6 +256,17 @@ does not, the two directories differ.
 - After an Agent SDK or Electron upgrade, build, then run
   `pnpm --filter @pwragent/desktop probe:claude-session-reader`.
 
+## Turn ends that cannot be saved
+
+A full disk can stop PwrAgent from saving how a turn ended.
+
+- Only the session's live turn can be running. `readThread` settles any other
+  turn or row that saved history still shows as `in_progress`.
+- When a turn's end cannot be saved, pass it to `ClaudeSessionStore.holdUnsaved`.
+  Reads include it, and the thread's next write saves it first.
+- Always emit the terminal event. `TurnEventObservers` runs every observer at a
+  turn's end, even after one throws, because nothing sends that event again.
+
 ## Slash commands and skills
 
 `supportedCommands()` lists Claude Code's own commands, custom commands,
