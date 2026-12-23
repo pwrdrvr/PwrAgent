@@ -209,3 +209,40 @@ it.each([false, true])("uses the owner thread checkout and preserves push refusa
   expect(push).toHaveBeenCalledWith(request);
   expect(legacy).not.toHaveBeenCalled();
 });
+
+it.each([false, true])("retains approved lock reasons and recovery steps for each checkout (routed %s)", async routed => {
+  const { backend, owner, viewer, gateway, legacy } = await network(routed);
+  for (const node of [owner, viewer, gateway]) node?.caps.push("thread_git_actions_v1");
+  const thread = { backend: "codex", threadId: "t" } as const;
+  const worktreePath = "/work/t";
+  const approvedLockReason = "in use";
+  const lock = { worktreePath, lock: { reason: "worktree-locked", worktreePath, lockReason: approvedLockReason }, recentBranches: ["main"] };
+  const entry = { ...thread, worktreePath, approvedLockReason };
+  const removed = { results: [{ status: "kept", worktreePath, reason: "lock changed" }] };
+  const remove = vi.fn(async () => removed);
+  const linkedDirectory = { id: "d", label: "repo", path: "/work", kind: "local" };
+  const move = { ...thread, linkedDirectory, repositoryPath: "/work", completedAt: 3, warnings: ["kept"] };
+  const handoff = vi.fn(async (request: { direction: string }) => ({
+    ...move, direction: request.direction, targetPath: worktreePath, workMode: "worktree",
+  }));
+  const recovery = { ...thread, worktreePath, status: "failed", reason: "record-locked", message: "locked",
+    steps: [{ id: "check-path", status: "failed" }] };
+  const recreate = vi.fn(async () => recovery);
+  Object.assign(owner.desktop.backend, {
+    readThreadWorktreeLock: async () => lock, removeLockedThreadWorktrees: remove,
+    handoffThreadWorkspace: handoff, recreateThreadWorktree: recreate, moveThreadToMainCheckout: async () => move,
+  });
+  expect(await backend.readThreadWorktreeLock({ ...thread, worktreePath })).toEqual(lock);
+  expect(await backend.removeLockedThreadWorktrees({ worktrees: [entry] })).toEqual(removed);
+  expect(remove).toHaveBeenCalledWith({ worktrees: [entry] });
+  expect(await backend.moveThreadToMainCheckout(entry)).toEqual(move);
+  const request = { ...thread, worktreePath, detached: true, skipCheckpoint: true };
+  expect(await backend.recreateThreadWorktree(request)).toEqual(recovery);
+  expect(recreate).toHaveBeenCalledWith(request);
+  for (const direction of ["worktree-to-worktree", "local-to-worktree", "worktree-to-local", "to-project"] as const) {
+    const handover = { ...thread, direction, targetPath: worktreePath, approvedLockReason, sourceBranch: "feature" };
+    expect(await backend.handoffThreadWorkspace(handover)).toMatchObject({ ...move, direction });
+    expect(handoff).toHaveBeenCalledWith(handover);
+  }
+  expect(legacy).not.toHaveBeenCalled();
+});

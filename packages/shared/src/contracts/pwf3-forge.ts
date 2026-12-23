@@ -1,4 +1,5 @@
-import { backend } from "./pwf3-navigation-fields";
+import { snapshot } from "./pwf3-placement";
+import { backend, directory } from "./pwf3-navigation-fields";
 import { array, bool, enumeration as one, integer, literal as lit, optional as opt, struct as row, tagged, text, u32, u53, union } from "./pwf3-schema";
 
 const id = text(1024, 1);
@@ -98,3 +99,40 @@ export const commitPlan = union(row(refusal), row({
 export const draftedMessage = union(row(refusal), row({ ok: lit(true), message: body }));
 export const pushResult = union(row({ ...refusal, commit: opt(id) }),
   row({ ok: lit(true), branch: id, remote: id, commit: opt(id) }));
+
+const path = text(4096, 1);
+const lock = row({ reason: lit("worktree-locked"), worktreePath: path, lockReason: body });
+export const lockState = row({ worktreePath: path, lock: opt(lock), recentBranches: opt(array(id, 256)) });
+export const removal = row({ ...thread, worktreePath: path, approvedLockReason: body });
+export const removed = union(
+  row({ status: lit("removed"), worktreePath: path }),
+  row({ status: lit("kept"), worktreePath: path, reason: body, kept: opt(lock) }),
+  row({ status: lit("failed"), worktreePath: path, message: body }),
+);
+const direction = one("local-to-worktree", "worktree-to-local", "worktree-to-worktree", "to-project");
+const strategy = opt(one("move-branch", "detached-changes", "new-branch"));
+export const handoff = row({
+  direction, strategy, targetPath: opt(path), repositoryPath: opt(path), sourcePath: opt(path),
+  sourceBranch: opt(id), leaveLocalBranch: opt(id), leaveSourceBranch: opt(id), newBranchName: opt(id),
+  baseRef: opt(id), approvedLockReason: opt(body),
+});
+const stash = row({ ref: opt(label), message: body, path, applied: bool, dropped: bool });
+const completion = { branch: opt(id), warnings: array(body, 256), completedAt: u53 };
+const checkout = { ...thread, ...completion, linkedDirectory: directory, repositoryPath: path };
+export const handedOff = row({
+  ...checkout, direction, strategy, workMode: one("local", "worktree"), baseSha: opt(id), targetPath: path,
+  archivedSourceWorktree: opt(snapshot), keptSourceWorktree: opt(lock), sourceStash: opt(stash), destinationStash: opt(stash),
+});
+export const moved = row({ ...checkout, archivedWorktree: opt(snapshot), keptWorktree: opt(lock) });
+const steps = array(row({
+  id: one("check-path", "clear-record", "find-checkpoint", "add-worktree", "apply-checkpoint"),
+  status: one("done", "skipped", "failed"), detail: opt(body),
+}), 64);
+export const recreated = union(
+  row({ status: lit("recreated"), ...thread, worktreePath: path, steps, ...completion, checkpoint: opt(row({
+    snapshotCommit: id, restored: bool, changedFileCount: opt(u53),
+  })) }),
+  row({ status: lit("failed"), ...thread, worktreePath: path, steps, branch: opt(id), branchCheckedOutAt: opt(path),
+    reason: one("repository-missing", "branch-moved", "path-occupied", "record-locked", "checkpoint-missing",
+      "branch-missing", "branch-checked-out"), message: body }),
+);

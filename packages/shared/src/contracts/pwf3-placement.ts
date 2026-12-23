@@ -13,7 +13,7 @@ const cleanup = array(row({
   kept: opt(row({ reason: lit("worktree-locked"), worktreePath: path, lockReason: label })),
   blockingThreads: opt(array(row({ ...thread, title: opt(title) }), 1000)), unchanged: opt(bool),
 }), 1000);
-const snapshot = row({
+export const snapshot = row({
   id, ...thread, worktreePath: path, repositoryPath: path, snapshotRef: path, snapshotCommit: id, sourceBranch: opt(path),
   sourceHead: opt(id), createdAt: u53, archivedAt: opt(u53), hibernatedAt: opt(u53), changedFileCount: opt(u53),
   changedBytes: opt(u53), removedOutput: opt(array(path, 1000)), restoredAt: opt(u53),

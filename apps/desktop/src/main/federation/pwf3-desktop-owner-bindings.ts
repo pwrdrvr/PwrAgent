@@ -306,17 +306,7 @@ function bindGitPorts(desktop: DesktopEngineServices): DesktopPlatformServices["
       }
       return raw.diff ? [{ path: head, patch: boundedBody(raw.diff) }] : [];
     },
-    async lock(dirId, { signal }) {
-      const target = await resolveDirectoryThread(registry, dirId, signal);
-      const result = await requireFn(backend.readThreadWorktreeLock)({
-        backend: target.backend, threadId: target.threadId, worktreePath: target.worktreePath,
-      });
-      const raw = result as unknown as { lockedByThreadId?: string; lockedByBackend?: string; locked?: boolean; reason?: string };
-      const holder = raw.lockedByThreadId && isAppServerBackendKind(raw.lockedByBackend ?? target.backend)
-        ? { backend: (raw.lockedByBackend ?? target.backend) as ReturnType<typeof local>["backend"], threadId: raw.lockedByThreadId }
-        : undefined;
-      return { holder, version: JSON.stringify([Boolean(raw.locked), raw.reason ?? "", holder]) };
-    },
+    lock: request => requireFn(backend.readThreadWorktreeLock)(request),
     detach: request => requireFn(backend.detachThreadPullRequest)(request),
     autoDispatch: request => requireFn(backend.setThreadPrAutoDispatch)(request),
     cancelDispatch: request => requireFn(backend.cancelThreadPrAutoDispatch)(request),
@@ -343,36 +333,10 @@ function bindGitPorts(desktop: DesktopEngineServices): DesktopPlatformServices["
     switchBranch: request => requireFn(backend.switchThreadBranch)(request),
     draft: request => requireFn(backend.draftThreadCommitMessage)(request),
     commitPush: request => requireFn(backend.commitAndPushThread)(request),
-    async handoff({ backend: b, threadId, dirId, destination }) {
-      await requireFn(backend.handoffThreadWorkspace)({
-        backend: b, threadId, sourcePath: dirId, targetBranch: destination, mode: "existing",
-      } as unknown as Parameters<NonNullable<FederationBackendOperations["handoffThreadWorkspace"]>>[0]);
-      return true;
-    },
-    async newWorktree({ backend: b, threadId, dirId, destination }) {
-      await requireFn(backend.handoffThreadWorkspace)({
-        backend: b, threadId, sourcePath: dirId, branchName: destination, mode: "new_worktree",
-      } as unknown as Parameters<NonNullable<FederationBackendOperations["handoffThreadWorkspace"]>>[0]);
-      return true;
-    },
-    async recreate({ backend: b, threadId, dirId, destination }) {
-      await requireFn(backend.recreateThreadWorktree)({
-        backend: b, threadId, worktreePath: dirId, branchName: destination,
-      } as unknown as Parameters<NonNullable<FederationBackendOperations["recreateThreadWorktree"]>>[0]);
-      return true;
-    },
-    async moveMain({ backend: b, threadId, dirId, destination }) {
-      await requireFn(backend.moveThreadToMainCheckout)({
-        backend: b, threadId, worktreePath: dirId, branchName: destination,
-      } as unknown as Parameters<NonNullable<FederationBackendOperations["moveThreadToMainCheckout"]>>[0]);
-      return true;
-    },
-    async remove({ backend: b, threadId, dirId }) {
-      await requireFn(backend.removeLockedThreadWorktrees)({
-        worktrees: [{ backend: b, threadId, worktreePath: dirId }],
-      } as unknown as Parameters<NonNullable<FederationBackendOperations["removeLockedThreadWorktrees"]>>[0]);
-      return true;
-    },
+    handoff: request => requireFn(backend.handoffThreadWorkspace)(request),
+    recreate: request => requireFn(backend.recreateThreadWorktree)(request),
+    moveMain: request => requireFn(backend.moveThreadToMainCheckout)(request),
+    remove: request => requireFn(backend.removeLockedThreadWorktrees)(request),
   };
 }
 

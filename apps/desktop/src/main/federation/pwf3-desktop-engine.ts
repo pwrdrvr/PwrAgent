@@ -96,6 +96,7 @@ const originFencedTags = new Set<string>([
   "thread.order", "thread.collapse", "thread.dismissFailed", "thread.compact", "thread.schedule",
   "thread.cancelSchedule", "thread.runScheduled", "thread.execution", "thread.queueExecution",
   "thread.cancelExecution", "thread.option", "thread.agent", "thread.decision", "thread.guardian",
+  "git.handoff", "git.newWorktree", "git.remove", "git.recreate", "git.moveMain",
   "git.detach", "thread.continueEnvironment", "thread.acknowledgeEnvironment", "thread.dependency",
 ]);
 
@@ -515,6 +516,12 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         const target = "selector" in request ? request.selector : request.target;
         if ((request.tag === "git.heldWakes" || request.tag === "git.resolveWake" || request.tag === "git.automation")
           && (context.callerNamespace || !caps.includes("project_forge_automation") || !caps.includes("turn_control"))) return false;
+        if (request.tag === "git.remove" && "typedInput" in request && "gitAction" in request.typedInput) {
+          const entries = request.typedInput.gitAction;
+          if (context.callerNamespace || !authority?.allows(() => entries.map(entry => app.origins.get(entry.backend, entry.threadId)))) {
+            throw new CommandError(E.ERR_LINK_ORIGIN_FENCED);
+          }
+        }
         if ("gitThread" in target) {
           if (!target.gitThread || typeof target.gitThread !== "object" || !("backend" in target.gitThread)
             || !("threadId" in target.gitThread) || typeof target.gitThread.threadId !== "string" || typeof target.gitThread.backend !== "string") return false;
@@ -1246,7 +1253,8 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
       const long = ["handoff.import", "handoff.send", "thread.create", "thread.fork", "thread.hibernate",
         "launchpad.materialize"].includes(input.tag);
       const budget = long ? 600000 : input.tag === "git.clone" ? 300000 : input.tag === "outpost.update" ? 130000
-        : input.tag === "thread.archive" || input.tag === "factory.step" ? 120000 : input.tag === "turn.start" ? START_TURN_TIMEOUT_MS : 60000;
+        : input.tag === "turn.start" || input.tag.startsWith("review.") ? START_TURN_TIMEOUT_MS
+        : input.tag === "thread.archive" || input.tag === "factory.step" ? 120000 : 60000;
       const started = performance.now();
       const deadline = AbortSignal.timeout(budget);
       const active = signal ? AbortSignal.any([signal, deadline]) : deadline;
@@ -1783,7 +1791,7 @@ async function submitFiles(client: Client, submission: Input<"submitTurnRequest"
   const record = client.digests.startKey(client.peer, id);
   // Staging belongs to this link. Once dispatched, the RPC reports link
   // loss and may look up the receipt on a new link within the same deadline.
-  const deadline = AbortSignal.timeout(60000);
+  const deadline = AbortSignal.timeout(START_TURN_TIMEOUT_MS);
   const signal = AbortSignal.any([session.signal, deadline]);
   const result = await client.digests.run(record, payloadHash, async () => {
     const saved = await client.digests.readStart(record, client.digests.key(durableLookup(client, key, "turn.start")));
@@ -3881,45 +3889,54 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async handoffThreadWorkspace(request: Input<"handoffThreadWorkspace">) {
     const client = this.native();
     if (!client) return super.handoffThreadWorkspace(request);
-    const req = request as unknown as { backend?: string; threadId: string; sourcePath?: string; targetBranch?: string; branchName?: string; mode?: string };
-    await confirmed(client, {
-      ...admission(client), tag: req.mode === "new_worktree" ? "git.newWorktree" : "git.handoff",
-      target: { backend: req.backend ?? "codex", threadId: req.threadId },
-      typedInput: { dirId: req.sourcePath ?? "", destination: req.branchName ?? req.targetBranch ?? "", expectedHead: "head" },
-    });
-    return {} as Awaited<ReturnType<Backend["handoffThreadWorkspace"]>>;
+    const { backend, threadId, federationTarget: _target, ...gitAction } = request;
+    const target = { backend, threadId };
+    const tag = gitAction.direction === "worktree-to-worktree" ? "git.newWorktree" : "git.handoff";
+    const receipt = await confirmed(client, { ...admission(client), tag, target, typedInput: { gitAction } });
+    if (receipt.tag !== tag || !receipt.result || !("gitResult" in receipt.result)) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return receipt.result.gitResult;
   }
 
   override async recreateThreadWorktree(request: Input<"recreateThreadWorktree">) {
     const client = this.native();
     if (!client) return super.recreateThreadWorktree(request);
-    const req = request as unknown as { backend?: string; threadId: string; worktreePath?: string; branchName?: string };
-    await confirmed(client, { ...admission(client), tag: "git.recreate", target: { backend: req.backend ?? "codex", threadId: req.threadId }, typedInput: { dirId: req.worktreePath ?? "", destination: req.branchName ?? "", expectedHead: "head" } });
-    return {} as Awaited<ReturnType<Backend["recreateThreadWorktree"]>>;
+    const { backend, threadId, federationTarget: _target, ...gitAction } = request;
+    const target = { backend, threadId };
+    const tag = "git.recreate";
+    const receipt = await confirmed(client, { ...admission(client), tag, target, typedInput: { gitAction } });
+    if (receipt.tag !== tag || !receipt.result || !("gitResult" in receipt.result)) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return receipt.result.gitResult;
   }
 
   override async moveThreadToMainCheckout(request: Input<"moveThreadToMainCheckout">) {
     const client = this.native();
     if (!client) return super.moveThreadToMainCheckout(request);
-    const req = request as unknown as { backend?: string; threadId: string; worktreePath?: string; branchName?: string };
-    await confirmed(client, { ...admission(client), tag: "git.moveMain", target: { backend: req.backend ?? "codex", threadId: req.threadId }, typedInput: { dirId: req.worktreePath ?? "", destination: req.branchName ?? "", expectedHead: "head" } });
-    return {} as Awaited<ReturnType<Backend["moveThreadToMainCheckout"]>>;
+    const { backend, threadId, federationTarget: _target, ...gitAction } = request;
+    const target = { backend, threadId };
+    const tag = "git.moveMain";
+    const receipt = await confirmed(client, { ...admission(client), tag, target, typedInput: { gitAction } });
+    if (receipt.tag !== tag || !receipt.result || !("gitResult" in receipt.result)) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return receipt.result.gitResult;
   }
 
   override async readThreadWorktreeLock(request: Input<"readThreadWorktreeLock">) {
     const client = this.native();
     if (!client) return super.readThreadWorktreeLock(request);
-    const res = await client.read({ tag: "git.lock", selector: { dirId: request.worktreePath } });
-    return { worktreePath: request.worktreePath, locked: Boolean(res.holder), lockedByThreadId: res.holder?.threadId, lockedByBackend: res.holder?.backend } as unknown as Awaited<ReturnType<Backend["readThreadWorktreeLock"]>>;
+    const result = await client.read({ tag: "git.lock", selector: { gitThread: identity(request), worktreePath: request.worktreePath } });
+    if (!("gitResult" in result)) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return result.gitResult;
   }
 
   override async removeLockedThreadWorktrees(request: Input<"removeLockedThreadWorktrees">) {
     const client = this.native();
     if (!client) return super.removeLockedThreadWorktrees(request);
-    for (const entry of request.worktrees) {
-      await confirmed(client, { ...admission(client), tag: "git.remove", target: { backend: entry.backend, threadId: entry.threadId }, typedInput: { dirId: entry.worktreePath, lease: "lock" } });
-    }
-    return { removed: request.worktrees.length } as unknown as Awaited<ReturnType<Backend["removeLockedThreadWorktrees"]>>;
+    const gitAction = request.worktrees;
+    if (!gitAction.length) return { results: [] };
+    const target = identity(gitAction[0]!);
+    const tag = "git.remove";
+    const receipt = await confirmed(client, { ...admission(client), tag, target, typedInput: { gitAction } });
+    if (receipt.tag !== tag || !receipt.result || !("gitResult" in receipt.result)) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return receipt.result.gitResult;
   }
 
   override async listBackgroundTerminals(request: Input<"listBackgroundTerminals">) {

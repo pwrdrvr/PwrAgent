@@ -179,7 +179,7 @@ export interface DesktopPlatformServices extends DesktopServices {
     plan: BackendOperation<"readThreadCommitPushPlan">;
     commits(dirId: string, caller: Read): List<QueryResult<"git.commits">["items"][number]>;
     diff(dirId: string, base: string, head: string, caller: Read): List<{ path: string; patch: string }>;
-    lock(dirId: string, caller: Read): Promise<{ holder?: Thread; version: string }>;
+    lock: BackendOperation<"readThreadWorktreeLock">;
     detach: BackendOperation<"detachThreadPullRequest">;
     autoDispatch: BackendOperation<"setThreadPrAutoDispatch">;
     cancelDispatch: BackendOperation<"cancelThreadPrAutoDispatch">;
@@ -194,11 +194,10 @@ export interface DesktopPlatformServices extends DesktopServices {
     switchBranch: BackendOperation<"switchThreadBranch">;
     draft: BackendOperation<"draftThreadCommitMessage">;
     commitPush: BackendOperation<"commitAndPushThread">;
-    handoff: ThreadChange<"git.handoff">;
-    newWorktree: ThreadChange<"git.newWorktree">;
-    recreate: ThreadChange<"git.recreate">;
-    moveMain: ThreadChange<"git.moveMain">;
-    remove: ThreadChange<"git.remove">;
+    handoff: BackendOperation<"handoffThreadWorkspace">;
+    recreate: BackendOperation<"recreateThreadWorktree">;
+    moveMain: BackendOperation<"moveThreadToMainCheckout">;
+    remove: BackendOperation<"removeLockedThreadWorktrees">;
   };
   pty: DesktopServices["pty"] & {
     service: DesktopServices["pty"]["service"] & Pick<FederationPtyService, "snapshot"> & Partial<Pick<FederationPtyService, "ack">>;
@@ -651,9 +650,9 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
     },
     gitCommits: async (s, c) => page([...await git.commits(s.dirId, c)], s),
     gitDiff: async (s, c) => page([...await git.diff(s.dirId, s.base, s.head, c)], s),
-    async gitLock(s, c) {
-      const { holder, version } = await git.lock(s.dirId, c);
-      return { holder, revision: revision(version) };
+    async gitLock(s) {
+      if (!("gitThread" in s)) reject(E.ERR_PROFILE_UNSUPPORTED);
+      return { gitResult: omitUndefinedFields(await git.lock({ ...local(s.gitThread), worktreePath: s.worktreePath })) };
     },
     async ptyState({ sessionId, lease }, { authenticatedOrigin: viewer }) {
       if (!d.pty.owns(viewer, sessionId, lease)) reject();
@@ -1190,11 +1189,31 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       const gitResult = omitUndefinedFields(await git.commitPush({ ...local(t.gitThread), ...i.gitAction }));
       return { ...completed, result: { gitResult } };
     },
-    gitHandoff: (t, i, c, w) => confirm(git.handoff({ ...local(t), ...i }, { ...c, ...w })),
-    gitNewWorktree: (t, i, c, w) => confirm(git.newWorktree({ ...local(t), ...i }, { ...c, ...w })),
-    gitRecreate: (t, i, c, w) => confirm(git.recreate({ ...local(t), ...i }, { ...c, ...w })),
-    gitMoveMain: (t, i, c, w) => confirm(git.moveMain({ ...local(t), ...i }, { ...c, ...w })),
-    gitRemove: (t, i, c, w) => confirm(git.remove({ ...local(t), ...i }, { ...c, ...w })),
+    async gitHandoff(t, i) {
+      if (!("gitAction" in i) || i.gitAction.direction === "worktree-to-worktree") return failed;
+      const gitResult = omitUndefinedFields(await git.handoff({ ...local(t), ...i.gitAction }));
+      return { ...completed, result: { gitResult } };
+    },
+    async gitNewWorktree(t, i) {
+      if (!("gitAction" in i) || i.gitAction.direction !== "worktree-to-worktree") return failed;
+      const gitResult = omitUndefinedFields(await git.handoff({ ...local(t), ...i.gitAction }));
+      return { ...completed, result: { gitResult } };
+    },
+    async gitRecreate(t, i) {
+      if (!("gitAction" in i)) return failed;
+      const gitResult = omitUndefinedFields(await git.recreate({ ...local(t), ...i.gitAction }));
+      return { ...completed, result: { gitResult } };
+    },
+    async gitMoveMain(t, i) {
+      if (!("gitAction" in i)) return failed;
+      const gitResult = omitUndefinedFields(await git.moveMain({ ...local(t), ...i.gitAction }));
+      return { ...completed, result: { gitResult } };
+    },
+    async gitRemove(t, i) {
+      if (!("gitAction" in i) || i.gitAction[0]?.backend !== t.backend || i.gitAction[0].threadId !== t.threadId) return failed;
+      const gitResult = omitUndefinedFields(await git.remove({ worktrees: i.gitAction }));
+      return { ...completed, result: { gitResult } };
+    },
     async ptyRename(t, i, c, w) {
       if (!pty.rename || !pty.owns(c.authenticatedOrigin, t.sessionId, i.lease)) return failed;
       return confirm(pty.rename({ ...t, ...i }, { ...c, ...w }));

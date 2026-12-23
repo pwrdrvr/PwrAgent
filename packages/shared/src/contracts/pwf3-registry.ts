@@ -1,6 +1,6 @@
 import {
   automationSettings, branchDrift, commitPlan, draftedMessage, heldWake, pushResult, resolveWake, retainedBranch,
-  switchedBranch, updatedBranch, watchCommand, watchResult,
+  handedOff, handoff, lockState, moved, recreated, removal, removed, switchedBranch, updatedBranch, watchCommand, watchResult,
 } from "./pwf3-forge";
 import { approvalEvidence } from "./pwf3-history-entry";
 import { CELESTIAL_ICON_IDS } from "./celestial";
@@ -850,7 +850,8 @@ function buildQueries() {
     "git.workingState": git(threadPage, list(gitSummary)),
     "git.commits": git(row({ dirId: id, ...page }), list(commit)),
     "git.diff": git(row({ dirId: id, base: id, head: id, ...page }), list(row({ path: id, patch: body }))),
-    "git.lock": git(directory, row({ holder: opt(threadKey), revision })),
+    "git.lock": git(union(directory, row({ gitThread: threadKey, worktreePath: id })),
+      union(row({ holder: opt(threadKey), revision }), row({ gitResult: lockState }))),
     "pty.state": query(10, 64n)(terminalScope, atomic(terminalState)),
     "pty.list": query(10, 64n)(row({ ...page, thread: opt(threadKey) }), list(pty)),
     "pty.snapshot": query(10, 64n)(row({ sessionId: id, lease: id, lastOutputSeq: u64 }), snapshot),
@@ -1326,11 +1327,16 @@ function buildCommands() {
       row({ gitAction: lit(true) })), union(row({ message: body }), row({ gitResult: draftedMessage }))),
     "git.commitPush": writeGit(union(directory, gitThread), union(row({ expectedHead: id, message: body, branch: id }),
       row({ gitAction: row({ remote: id, message: body }) })), union(changed, row({ gitResult: pushResult }))),
-    "git.handoff": writeGit(threadKey, move),
-    "git.newWorktree": writeGit(threadKey, move),
-    "git.recreate": writeGit(threadKey, move),
-    "git.moveMain": writeGit(threadKey, move),
-    "git.remove": writeGit(threadKey, row({ dirId: id, lease: id })),
+    "git.handoff": writeGit(threadKey, union(move, row({ gitAction: handoff })), union(changed, row({ gitResult: handedOff }))),
+    "git.newWorktree": writeGit(threadKey, union(move, row({ gitAction: handoff })), union(changed, row({ gitResult: handedOff }))),
+    "git.recreate": writeGit(threadKey, union(move, row({ gitAction: row({
+      worktreePath: id, skipCheckpoint: opt(bool), detached: opt(bool),
+    }) })), union(changed, row({ gitResult: recreated }))),
+    "git.moveMain": writeGit(threadKey, union(move, row({ gitAction: row({
+      worktreePath: id, approvedLockReason: opt(body),
+    }) })), union(changed, row({ gitResult: moved }))),
+    "git.remove": writeGit(threadKey, union(row({ dirId: id, lease: id }), row({ gitAction: array(removal, 256, 1) })),
+      union(changed, row({ gitResult: row({ results: array(removed, 256) }) }))),
     "pty.open": shell(ownerTarget, row({ ...size, dirId: opt(id), thread: opt(threadKey),
       streamId: opt(bindingId), resumeSessionId: opt(id) }), pty),
     "pty.resize": shell(terminal, row({ ...binding, ...size })),
@@ -1743,7 +1749,7 @@ function buildRegistry() {
         selector.detailed ? { additionalProfiles: [[2, 5]] } : {});
       continue;
     }
-    if (tag === "git.preflight" || tag === "git.drift" || tag === "git.plan") {
+    if (tag === "git.preflight" || tag === "git.drift" || tag === "git.plan" || tag === "git.lock") {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
         "gitThread" in selector ? { additionalProfiles: [[2, 5]] } : {});
       continue;
