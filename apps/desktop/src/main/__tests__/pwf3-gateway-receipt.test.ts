@@ -1,3 +1,4 @@
+import { START_TURN_TIMEOUT_MS } from "../federation/start-turn-timeout";
 import { ThreadNamingLifecycle } from "@pwragent/owner-core/thread-naming-lifecycle";
 import type { RenameThreadRequest } from "@pwragent/shared/contracts/normalized-app-server";
 import { createHash } from "node:crypto";
@@ -354,13 +355,14 @@ it("keeps a committed file outcome uncertain when its staging deadline wins the 
   const controller = new AbortController();
   let staged = false;
   const spy = vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => {
-    if (ms !== 60000 || staged) return timeout(ms);
+    if (ms !== START_TURN_TIMEOUT_MS || staged) return timeout(ms);
     staged = true;
     return controller.signal;
   });
   try {
     const pending = backend.submitTurnRequest(turn(true));
     const deliver = await held;
+    expect(staged).toBe(true);
     expect(submitTurn).toHaveBeenCalledOnce();
     controller.abort(new DOMException("Staging deadline", "TimeoutError"));
     deliver();

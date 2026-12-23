@@ -1,7 +1,6 @@
 import { createPublicKey, generateKeyPairSync, sign } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import { fileURLToPath } from "node:url";
-import type { DetCbor } from "@pwragent/shared/contracts/pwf3";
 import { afterEach, expect, it, vi } from "vitest";
 import WebSocket, { WebSocketServer } from "ws";
 import type { Pin } from "../../pwf3-crypto/index";
@@ -125,7 +124,7 @@ async function pair(room: Awaited<ReturnType<typeof service>>, native?: QuicOpti
   };
   const call = (session: Session, bytes = Buffer.alloc(1)) => {
     const id = session.allocateRpcId();
-    session.request(id, "federation.envelope", 60000, new Map<number, DetCbor>([[1, 0], [2, bytes], [3, true]]), session.signal);
+    session.request(id, "navigation.read", 60000, bytes, session.signal);
     return id;
   };
   return { hosting, opening, dialing, call, active, calls, replies,
@@ -140,6 +139,7 @@ it("waits for the peer, then runs an encrypted session the service cannot read",
   const secret = Buffer.from("not for the service");
   const id = test.call(session, secret);
   await vi.waitFor(() => expect(test.replies).toEqual([id]));
+  expect(test.calls).toEqual([id]);
   expect(room.dropped).toEqual([]);
   expect(Buffer.concat(room.seen).includes(secret)).toBe(false);
   close();

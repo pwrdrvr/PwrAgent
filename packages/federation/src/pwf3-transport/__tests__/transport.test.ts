@@ -349,7 +349,7 @@ it("serializes PTY handlers per stream without blocking other streams", async ()
   expect(completed).toEqual([3, 1, 2]);
 });
 
-it("lets a crossed envelope ACK unblock a thread read with the same RPC ID", async () => {
+it("lets a crossed navigation reply unblock a read with the same RPC ID", async () => {
   let acknowledge!: () => void;
   const ack = new Promise<void>(resolve => { acknowledge = resolve; });
   const received: number[] = [];
