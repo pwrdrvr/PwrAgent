@@ -931,6 +931,15 @@ function check(options: DesktopDomainOptions, context: OwnerContext, request: Re
     || !viewer || viewer === options.owner || (mask & ~context.grants)
     || ("owner" in target && target.owner !== options.owner)
     || !caps.includes(capability) || !options.authorize(context, request, caps)) deny();
+  if (request.tag === "dependency.write") {
+    if (!caps.includes("turn_control")) deny();
+    if ("typedInput" in request && "dependencyMutation" in request.typedInput) {
+      const { action, provenance } = request.typedInput.dependencyMutation;
+      if (action === "hold" && !caps.includes("thread_dependency_holds_v1")) deny();
+      if ((action === "record_notice" || action === "check_notices") && !caps.includes("thread_dependency_notices_v1")) deny();
+      if (provenance && (action !== "create" || !caps.includes("thread_dependency_provenance_v1"))) deny();
+    }
+  }
   if (request.tag === "turn.start" && options.turnService) {
     if (!options.origin || request.target.durableFiles || ("typedInput" in request && request.typedInput.durableFiles)) deny();
     try {

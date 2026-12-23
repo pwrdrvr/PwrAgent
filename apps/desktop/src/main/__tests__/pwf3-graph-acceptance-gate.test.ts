@@ -300,7 +300,10 @@ function endpoint(id: NodeId, root: string, trace: Trace, services?: Pick<Federa
       return { state: "dispatched", result: { actionId: "scheduled" } };
     },
     async todoWrite(_, input) { return changed("todo:" + input.title); },
-    async dependencyWrite(_, input) { return changed("edge:" + input.edge.to.threadId); },
+    async dependencyWrite(_, input) {
+      if (!("edge" in input)) throw new Error("Expected a single prerequisite edge");
+      return changed("edge:" + input.edge.to.threadId);
+    },
     async ptyOpen() { effects.push("open"); return { state: "dispatched", result: shell }; },
     async ptyClose() { return changed("close"); },
   };

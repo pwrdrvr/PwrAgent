@@ -426,3 +426,54 @@ it.each([false, true])("uses the editor revision for every Agent memory write (r
   expect(await access({ action: "list" })).toEqual({ noteIds: [] });
   expect(legacy).not.toHaveBeenCalled();
 });
+
+it.each([false, true])("preserves dependency conditions, caller, evidence and action-specific permissions (routed %s)", async routed => {
+  const { owner, backend, viewer, gateway, legacy } = await network(routed);
+  for (const node of [owner, viewer, gateway]) node?.caps.push("thread_dependencies_v1", "thread_dependency_holds_v1",
+    "thread_dependency_turns_v1", "event_subscriptions", "thread_dependency_notices_v1", "thread_dependency_provenance_v1");
+  const thread = { backend: "codex", threadId: "t" } as const;
+  const conditions = [
+    { ...thread, threadId: "one", when: "marked_done" as const },
+    { ...thread, threadId: "two", when: "turn_completed" as const, turnId: "pin",
+      target: { scope: "remote" as const, instanceId: "third" } },
+  ];
+  const options = { ...thread, mode: "any", onFailure: "wait", continuation: "Resume", deliver: "agent" } as const;
+  const status = { dependencies: [{ ...options, conditions, id: "wait", status: "waiting", createdAt: 8, updatedAt: 9,
+    evidence: [{ condition: conditions[0], state: "waiting", reason: "open", observedAt: 8 }] }] };
+  const manage = vi.fn(async () => status);
+  Object.assign(owner.desktop.backend, { manageThreadDependencies: manage });
+  const create = { ...options, action: "create" as const, conditions,
+    provenance: { causalMessagingSource: { ownerId: "messages", requestId: "msg", instanceId: "viewer" } } };
+  const hold = { ...thread, action: "hold" as const, dependencyId: "wait", conditionIndex: 0, blockedOn: "operator" as const, note: "Review" };
+  for (const request of [create, { action: "active" }, { ...thread, action: "list", includeHistory: true, brief: true },
+    { ...thread, action: "read_turn", compareTurnIds: ["a", "b"] }, hold,
+    { ...thread, action: "record_notice", dependencyId: "wait", conditionIndex: 1 }, { ...thread, action: "check_notices" },
+    { ...thread, action: "mark_done", dependencyId: "wait", conditionIndex: 0, note: "done" },
+    { ...thread, action: "dismiss", dependencyIds: ["wait", "next"] },
+    { ...thread, action: "cancel", dependencyId: "wait" }] satisfies
+    import("@pwragent/shared/contracts/thread-dependencies").ManageThreadDependenciesRequest[]) {
+    expect(await backend.manageThreadDependencies(request)).toEqual(status);
+    expect(manage).toHaveBeenLastCalledWith(request, { requesterInstanceId: "viewer" });
+  }
+  owner.caps.splice(owner.caps.indexOf("thread_dependency_holds_v1"), 1);
+  await expect(backend.manageThreadDependencies(hold)).rejects.toThrow();
+  await expect(backend.manageThreadDependencies({ ...thread, action: "rearm_compaction" })).rejects.toThrow();
+  expect(manage).toHaveBeenCalledTimes(10);
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("refuses extended edits before an older owner can apply a partial request (routed %s)", async routed => {
+  const { backend, owner, viewer, gateway, legacy } = await network(routed, false, undefined, undefined, 2, true);
+  const thread = { backend: "codex", threadId: "t" } as const;
+  for (const node of [owner, viewer, gateway]) node?.caps.push("thread_dependencies_v1");
+  const effect = vi.fn(async () => ({ ...thread, queued: true, dependencies: [] }));
+  Object.assign(owner.desktop.registry, { setThreadAgent: effect, accessAgentMemorySettings: effect, previewThreadRewind: effect });
+  Object.assign(owner.desktop.backend, { reloadCodexMcpConfig: effect, manageThreadDependencies: effect });
+  await expect(backend.setThreadAgent({ ...thread, agent: null })).rejects.toThrow();
+  await expect(backend.accessAgentMemory({ ...thread, operation: { action: "list" } })).rejects.toThrow();
+  await expect(backend.previewThreadRewind({ ...thread, target: { messageId: "m" } })).rejects.toThrow();
+  await expect(backend.reloadCodexMcpConfig(thread)).rejects.toThrow();
+  await expect(backend.manageThreadDependencies({ ...thread, action: "cancel", dependencyId: "w" })).rejects.toThrow();
+  expect(effect).not.toHaveBeenCalled();
+  expect(legacy).not.toHaveBeenCalled();
+});

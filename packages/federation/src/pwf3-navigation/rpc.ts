@@ -15,6 +15,7 @@ function inspection(request: CollectionRead) {
   const scope = request.scope_params;
   if (!(scope instanceof Map)) return;
   if (request.collection_id === Id.THREAD_QUEUE && scope.get(2) === "entry") return { version: scope.has(4) ? 5 : 1 };
+  if (request.collection_id === Id.THREAD_DEPENDENCIES && scope.get(1) === "feed" && scope.has(3)) return { version: 5 };
   if (request.collection_id === Id.SCHEDULED_ACTIONS && scope.get(1) === "project" && scope.has(3)) return { version: 5 };
 }
 
@@ -76,6 +77,7 @@ function nativeScope({ collection_id: id, scope_params: scope }: CollectionRead)
     if (id === Id.PROJECT_DIRS) return tuple("roots");
     if (id === Id.PEER_DIRECTORY) return tuple("visible");
   } else if (scope instanceof Map && typeof scope.get(1) === "string" && typeof scope.get(2) === "string") {
+    if (id === Id.THREAD_DEPENDENCIES && scope.get(1) === "feed" && scope.has(3)) return scope;
     if (id === Id.SCHEDULED_ACTIONS && scope.get(1) === "project") return scope;
     if (id === Id.THREAD_QUEUE) return tuple(scope, "summary");
     if (id === Id.THREAD_TODOS || id === Id.THREAD_DEPENDENCIES || id === Id.SCHEDULED_ACTIONS) return tuple("thread", scope);
@@ -112,6 +114,7 @@ export function registeredProjection(request: CollectionRead) {
     || (id === Id.THREAD_LIST && (scope.get(1) === "lens" || scope.get(1) === "exact" || scope.get(1) === "gateway" || connectOwnerRead(request)))
     || (id === Id.PROJECT_DIRS && scope.get(1) === "roots")
     || (id === Id.THREAD_QUEUE && scope.get(1) instanceof Map)
+    || (id === Id.THREAD_DEPENDENCIES && scope.get(1) === "feed" && scope.has(3))
     || (id === Id.SCHEDULED_ACTIONS && scope.get(1) === "project" && scope.has(3))
     || ((id === Id.THREAD_TODOS || id === Id.THREAD_DEPENDENCIES || id === Id.SCHEDULED_ACTIONS) && scope.get(1) === "thread");
 }

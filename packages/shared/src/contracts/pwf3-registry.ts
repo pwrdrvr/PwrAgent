@@ -1,3 +1,4 @@
+import { dependency, dependencyMetadata, dependencyMutation, dependencyReply, dependencySelection } from "./pwf3-dependencies";
 import * as factoryV2 from "./pwf3-factory-v2";
 import * as launchpadFields from "./pwf3-launchpad";
 import {
@@ -515,7 +516,8 @@ export const collections = {
     id, kind: id, status: id, displayText: label, scheduledTime: u64, action: opt(scheduleAction),
   })),
   [Id.THREAD_TODOS]: collection(3, 1n, workScope, todo),
-  [Id.THREAD_DEPENDENCIES]: collection(4, 1n, workScope, edge),
+  [Id.THREAD_DEPENDENCIES]: collection(4, 1n, union(threadScope, project,
+    row({ kind: lit("feed"), feedId: id, dependencySelection: opt(dependencySelection) })), edge),
   [Id.PEER_DIRECTORY]: collection(1, 1n, row({ kind: lit("visible") }), peerSummary),
 } satisfies Record<Id, ReturnType<typeof collection>>;
 
@@ -1400,7 +1402,8 @@ function buildCommands() {
     "tcp.open": forward(service, tcpBinding, tcpBinding),
     "tcp.close": forward(service, tcpBinding),
     "tcp.remove": forward(service, lease),
-    "dependency.write": command(4, 8n)(threadKey, row({ action: one("upsert", "remove"), edge, revision })),
+    "dependency.write": command(4, 8n)(threadKey, union(row({ action: one("upsert", "remove"), edge, revision }),
+      row({ dependencyMutation })), row({ revision, dependencyReply: opt(dependencyReply) })),
     "todo.write": todos(workScope, row({ ...todoAction, title: label, status: id })),
     "todo.review": todos(workScope, review),
     "todo.resolve": todos(workScope, row(todoAction)),
@@ -1750,6 +1753,12 @@ function buildRegistry() {
         projection = connectTodoRow;
       } else if (key === Id.PEER_DIRECTORY && (navigationVersion ?? 0) < 2) {
         projection = portablePeer;
+      } else if (key === Id.THREAD_DEPENDENCIES) {
+        const selected = collections[Id.THREAD_DEPENDENCIES].scope.parse(value.scope, "encode", []).value;
+        if (selected.kind === "feed" && selected.dependencySelection) {
+          return { requiredGrantScopes: 3n, additionalProfiles: [[1, 1], [2, 5]] as const,
+            responseSchema: collectionResponse(dependency, dependencyMetadata) };
+        }
       } else if (key === Id.SCHEDULED_ACTIONS) {
         const selected = collections[Id.SCHEDULED_ACTIONS].scope.parse(value.scope, "encode", []).value;
         if (selected.kind === "project" && selected.scheduleSelection) {
@@ -1823,6 +1832,11 @@ function buildRegistry() {
         "gitThread" in selector ? { additionalProfiles: [[2, 5]] } : {});
       continue;
     }
+    if (tag === "agent.memory" || tag === "rewind.preview") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        "memoryRead" in selector || "promptTarget" in selector ? { profileVersion: 5 } : {});
+      continue;
+    }
     if (tag === "queue.lookup") {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag, profileVersion: 5 });
       continue;
@@ -1890,6 +1904,11 @@ function buildRegistry() {
       } : undefined;
     }
     register("command.dispatch", profileId, mask, dispatch, receipt, shared, v => {
+      if ("dependencyMutation" in v.typedInput || "reloadThread" in v.typedInput) {
+        return { additionalProfiles: [...additionalProfiles, [2, 5] as const] };
+      }
+      if ("agentEdit" in v.typedInput || "memoryEdit" in v.typedInput
+        || "rewindRequest" in v.typedInput || "undoDetails" in v.typedInput) return { profileVersion: 5 };
       if ("factoryAction" in v.typedInput) return {
         additionalProfiles: [...additionalProfiles, [2, 5] as const], requiredGrantScopes: mask | 4n,
       };

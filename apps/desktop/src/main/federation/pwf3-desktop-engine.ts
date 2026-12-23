@@ -1,3 +1,4 @@
+import { dependency, dependencyMetadata, dependencyMutation, dependencySelection } from "@pwragent/shared/contracts/pwf3-dependencies";
 import { projectChildSummary } from "../app-server/pwf3-owner-projections";
 import { buildDesktopPlatformServices, readCheckoutViews, type DesktopEngineServices } from "./pwf3-desktop-owner-bindings";
 import { type NavigationRow } from "@pwragent/shared/contracts/navigation";
@@ -704,6 +705,11 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   const app: Application = bindApplication(policy, carrier, {
     ...host,
     navigationService: ownerCapabilities(desktop.registry).navigation,
+    async waitRegistrations(peer, request, signal) {
+      signal.throwIfAborted();
+      if (!desktop.backend.manageThreadDependencies) unsupported();
+      return desktop.backend.manageThreadDependencies(request, { requesterInstanceId: peer });
+    },
     async schedules(request, signal) {
       if ("actionId" in request) {
         const action = await desktop.scheduledAction?.(request.actionId);
@@ -3084,43 +3090,40 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async manageThreadDependencies(request: Input<"manageThreadDependencies">) {
     const client = this.native();
     if (!client) return super.manageThreadDependencies(request);
-    const req = request as unknown as {
-      action: string; backend?: string; threadId?: string; dependencyId?: string; continuation?: string;
-      mode?: string; onFailure?: string; conditions?: Array<{ backend?: string; threadId?: string }>;
-    };
-    const thread = { backend: req.backend ?? "codex", threadId: req.threadId ?? "" };
-    if (req.action === "list" || req.action === "active") {
-      const schema = collections[Id.THREAD_DEPENDENCIES];
-      const page = unwrap(await client.navigation.read({
-        collection_id: Id.THREAD_DEPENDENCIES,
-        scope_params: encodeValue(schema.scope, { kind: "thread", thread }),
-        page_limit: 200,
-      }, 10000, AbortSignal.timeout(10000)));
-      const dependencies = page.kind === "Page"
-        ? page.items.map(raw => {
-          const item = decodeValue(schema.item, raw);
-          return { id: item.id, mode: item.mode, onFailure: item.onFailure, conditions: [{ backend: item.to.backend, threadId: item.to.threadId }] };
-        })
-        : [];
-      return { dependencies } as unknown as Awaited<ReturnType<Backend["manageThreadDependencies"]>>;
+    const { federationTarget: _target, ...fields } = request;
+    if (fields.action === "rearm_compaction") unsupported();
+    if (fields.action === "list" || fields.action === "active" || fields.action === "read_turn") {
+      const selection = dependencySelection.parse(omitUndefinedFields(fields), "encode", []).value;
+      const scope_params = encodeValue(collections[Id.THREAD_DEPENDENCIES].scope, {
+        kind: "feed", feedId: "registrations", dependencySelection: selection,
+      });
+      const dependencies: Infer<typeof dependency>[] = [];
+      const signal = AbortSignal.timeout(15000);
+      let cursor: Uint8Array | undefined;
+      let metadata: Infer<typeof dependencyMetadata>;
+      const seen = new Set<string>();
+      do {
+        const page = unwrap(await client.navigation.read({ collection_id: Id.THREAD_DEPENDENCIES,
+          scope_params, page_limit: 200, ...(cursor && { cursor }) }, 15000, signal));
+        if (page.kind !== "Page" || !page.metadata) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+        metadata = decodeValue(dependencyMetadata, page.metadata);
+        for (const raw of page.items) {
+          const item = decodeValue(dependency, raw);
+          if (seen.has(item.id)) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+          seen.add(item.id);
+          dependencies.push(item);
+        }
+        cursor = page.next_cursor;
+        if (cursor && !page.items.length) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+      } while (cursor);
+      return { dependencies, ...metadata };
     }
-    const cond = req.conditions?.[0];
-    const receipt = await client.command({
-      ...admission(client), tag: "dependency.write", target: thread,
-      typedInput: {
-        action: req.action === "remove" || req.action === "cancel" || req.action === "dismiss" ? "remove" : "upsert",
-        edge: {
-          id: req.dependencyId ?? req.continuation ?? randomUUID(),
-          mode: req.mode ?? "all",
-          onFailure: req.onFailure ?? "notify",
-          from: thread,
-          to: { backend: cond?.backend ?? thread.backend, threadId: cond?.threadId ?? thread.threadId },
-        },
-        revision: emptyRev(),
-      },
-    });
-    if (receipt.outcome !== "completed") throw new Error("Thread dependency update was not confirmed.");
-    return { dependencies: [] } as unknown as Awaited<ReturnType<Backend["manageThreadDependencies"]>>;
+    const { backend = "codex", threadId, ...operation } = fields;
+    if (!threadId) unsupported();
+    const receipt = await confirmed(client, { ...admission(client), tag: "dependency.write", target: { backend, threadId },
+      typedInput: { dependencyMutation: dependencyMutation.parse(omitUndefinedFields(operation), "encode", []).value } });
+    if (receipt.tag !== "dependency.write" || !receipt.result?.dependencyReply) unsupported();
+    return receipt.result.dependencyReply;
   }
 
   override async listScheduledThreadActions(...args: Parameters<Backend["listScheduledThreadActions"]>) {

@@ -48,6 +48,8 @@ interface Host extends NativeHost {
   resources?: ResourceHost["resources"];
   navigationService?: typeof ownerNavigation;
   schedules?: AuthorizedInventory["schedules"];
+  waitRegistrations?(peer: string, ...args: Parameters<NonNullable<AuthorizedInventory["waitRegistrations"]>>):
+    ReturnType<NonNullable<AuthorizedInventory["waitRegistrations"]>>;
   originRoot: string;
   resourceCheckoutProtocol(peer: string, upstream: boolean): 2 | undefined;
   todos: AuthorizedInventory["todos"];
@@ -482,6 +484,21 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         requireCapability("thread_detail");
         return readPwf3Queue(thread);
       },
+      waitRegistrations: host.waitRegistrations && (async (request, signal) => {
+        const authorize = () => {
+          requireCapability("thread_dependencies_v1");
+          requireCapability("turn_control");
+          if (request.action === "read_turn") {
+            requireCapability("thread_dependency_turns_v1");
+            requireCapability("event_subscriptions");
+            requireCapability("thread_navigation");
+          }
+        };
+        authorize();
+        const result = await host.waitRegistrations!(peer, request, signal);
+        authorize();
+        return result;
+      }),
       schedules: host.schedules && (async (request, signal) => {
         requireCapability("scheduled_actions");
         const page = await host.schedules!(request, signal);
@@ -520,6 +537,9 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
           requireCapability("thread_detail");
           const snapshot = ownerSummaries(index);
           return { ...this.sources, [Pwf3CollectionId.THREAD_LIST]: () => snapshot };
+        }
+        if (id === Pwf3CollectionId.THREAD_DEPENDENCIES && thread instanceof Map && thread.get(1) === "feed") {
+          return super.forRead(request, signal);
         }
         if (!registeredProjection(request) || (id !== Pwf3CollectionId.THREAD_TODOS
           && id !== Pwf3CollectionId.THREAD_DEPENDENCIES)) return super.forRead(request, signal);

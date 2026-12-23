@@ -1,3 +1,4 @@
+import { dependency, dependencyMetadata, type dependencySelection } from "@pwragent/shared/contracts/pwf3-dependencies";
 import {
   desktopEntry, entryFields, lensMetadata, queueMetadata, queueOptions, selectedSummary, summaryFields,
 } from "@pwragent/shared/contracts/pwf3-navigation-fields";
@@ -58,6 +59,8 @@ export interface AuthorizedInventory {
   queueMode?(thread: NavigationThreadSummary): ReturnType<ReturnType<typeof getDesktopBackendRegistry>["getQueuedExecutionModeForThread"]>;
   readQueuedTurn?: ReturnType<typeof getDesktopBackendRegistry>["readQueuedTurn"];
   queue?(thread: NavigationThreadSummary): Iterable<ThreadQueuedTurnSummary>;
+  waitRegistrations?(request: Infer<typeof dependencySelection>, signal: AbortSignal):
+    Promise<import("@pwragent/shared/contracts/thread-dependencies").ManageThreadDependenciesResponse>;
   schedules?(request: Infer<typeof scheduleSelection>, signal: AbortSignal):
     Promise<import("@pwragent/shared/contracts/scheduled-thread-actions").ListScheduledThreadActionsResponse>;
   scheduled?(thread: NavigationThreadSummary, signal: AbortSignal): AsyncIterable<ScheduledThreadAction>;
@@ -644,6 +647,20 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
   const selector = id === Id.THREAD_LIST && scope !== null ? listSelector(scope) : undefined;
   if (!selector && unsupportedInventoryScope(request)) return unavailable();
   if (id === Id.PEER_DIRECTORY) return projectCollection(owner.peers().map(peerRow), seq);
+  if (id === Id.THREAD_DEPENDENCIES && scope instanceof Map && scope.get(1) === "feed") {
+    const query = decodeValue(collections[Id.THREAD_DEPENDENCIES].scope, scope);
+    if (!owner.waitRegistrations || query.kind !== "feed" || query.feedId !== "registrations" || !query.dependencySelection) {
+      return unavailable();
+    }
+    owner.authorizeDetail?.();
+    const { dependencies, ...metadata } = await owner.waitRegistrations(query.dependencySelection, signal);
+    signal.throwIfAborted();
+    owner.authorizeDetail?.();
+    function* rows() {
+      for (const item of dependencies) yield dependency.parse(defined(item), "encode", []).wire;
+    }
+    return projectCollection(rows(), seq, undefined, { scope, metadata: dependencyMetadata.parse(defined(metadata), "encode", []).wire });
+  }
   if (id === Id.SCHEDULED_ACTIONS && scope instanceof Map && scope.get(1) === "project") {
     const schema = collections[Id.SCHEDULED_ACTIONS];
     const query = decodeValue(schema.scope, scope);

@@ -34,6 +34,8 @@ export function fingerprints(operations: readonly Operation[], portable = false)
         && value.variants[1].fields?.[0]?.name === "factoryAction") return value.variants[0];
       if (key === "command.dispatch/pty.close" && value?.kind === "union" && value.variants.length === 2
         && value.variants[1].fields?.[0]?.name === "backgroundThread") return value.variants[0];
+      if (key === "command.dispatch/dependency.write" && value?.kind === "union" && value.variants.length === 2
+        && value.variants[1].fields?.[0]?.name === "dependencyMutation") return value.variants[0];
       if (key === "command.dispatch/turn.control" && value?.kind === "union" && value.variants.length === 2
         && value.variants[1].fields?.[0]?.name === "operation") return value.variants[0];
       if (name !== "fields") return value;
@@ -48,7 +50,10 @@ export function fingerprints(operations: readonly Operation[], portable = false)
 // Filtering fields, never renumbering them, also catches insertions that
 // displaced existing keys. The unfiltered signature pins each new type.
 const optionalSuffixes = new Map([
-  ["events.subscribe/collection", ["inspect/4", "inspection/10", "scheduleSelection/3", "action/6"]],
+  ["collection.read/12", ["dependencySelection/3"]],
+  ["command.dispatch/dependency.write", ["dependencyReply/2"]],
+  ["command.receipt/dependency.write", ["dependencyReply/2"]],
+  ["events.subscribe/collection", ["dependencySelection/3", "inspect/4", "inspection/10", "scheduleSelection/3", "action/6"]],
   ["collection.read/10", ["scheduleSelection/3", "action/6"]],
   ["command.dispatch/schedule.upsert", ["scheduleWrite/5"]],
   ["collection.read/6", ["inspect/4", "inspection/10"]],
@@ -259,7 +264,7 @@ const optionalSuffixes = new Map([
   ["command.receipt/outpost.modelSync", ["sync/2"]],
   ["command.dispatch/outpost.update", ["details/2", "installation/2"]],
   ["command.receipt/outpost.update", ["installation/2"]],
-  ["events.subscribe/command", ["durableFiles/4", "reply/2", "sync/2", "installation/2", "placementResult/2",
+  ["events.subscribe/command", ["dependencyReply/2", "durableFiles/4", "reply/2", "sync/2", "installation/2", "placementResult/2",
     "reviewResult/2", "recoveryResult/2", "compactResult/2", "rewindResult/2", "undoneAt/2", "designationResult/2", "memoryVersion/2", "queueResult/2", "dispatched/2", "configured/2",
     "trustResult/2", "assignments/2", "entries/2", "intakeResult/2",
     "controlResult/2", "stoppedAt/2", "dismissedCount/2", "modeResult/2", "queuedMode/2",

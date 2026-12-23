@@ -169,7 +169,9 @@ export interface DesktopPlatformServices extends DesktopServices {
     guardian: BackendOperation<"approveGuardianDeniedAction">;
     continueEnvironment: BackendOperation<"continueThreadEnvironmentStartup">;
     acknowledgeEnvironment: BackendOperation<"acknowledgeThreadEnvironmentFailure">;
-    dependency: ThreadChange<"dependency.write">;
+    dependency: Change<Thread & Extract<Input<"dependency.write">, { action: string }>>;
+    manageDependency(request: Thread & Extract<Input<"dependency.write">, { dependencyMutation: unknown }>["dependencyMutation"],
+      caller: Write): Promise<NonNullable<Result<"dependency.write">["dependencyReply"]>>;
   };
   git: {
     pulls(projectKey: string, caller: Read): List<Pr>;
@@ -1349,7 +1351,16 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       return { ...completed, result };
     },
     tcpClose: (t, i, c, w) => confirm(d.streams.close(t.serviceId, i, { ...c, ...w })),
-    dependencyWrite: (t, i, c, w) => confirm(turns.dependency({ ...local(t), ...i }, { ...c, ...w })),
+    async dependencyWrite(t, i, c, w) {
+      if ("dependencyMutation" in i) {
+        const dependencyReply = omitUndefinedFields(await turns.manageDependency(
+          { ...local(t), ...i.dependencyMutation }, { ...c, ...w },
+        ));
+        return { ...completed, result: { revision: revision(dependencyReply), dependencyReply } };
+      }
+      if (!same(t, i.edge.from)) return failed;
+      return confirm(turns.dependency({ ...local(t), ...i }, { ...c, ...w }));
+    },
     todoWrite: (scope, i, c, w) => confirm(todos.write({ scope, ...i }, { ...c, ...w })),
     async todoReview(scope, i, c, w) {
       if (scope.kind === "thread" && !same(scope.thread, i.thread)) return failed;
