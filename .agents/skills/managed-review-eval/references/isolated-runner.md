@@ -19,7 +19,7 @@ The local matrix driver (`review-matrix-driver.js` in the built bundle) refuses 
 
 ## Isolation controls
 
-- **Default Access only:** `--allow-full-access` and `claude-native` are rejected. Both Codex arms run with `executionMode: "default"` and `sandboxByMode: { default: "read-only" }`. Neon runs with `mode: "plan"`, `fullAccess: false`, and `pinnedPatchFile`; `--neon-mode auto` is available only under OS isolation. Every approval request is declined.
+- **Default Access only:** The controller rejects `--allow-full-access` and `claude-native`. `pnpm eval:review` does not pass `--allow-full-access` on, so an isolated run keeps Default Access even with that flag. Both Codex arms run with `executionMode: "default"` and `sandboxByMode: { default: "read-only" }`. Neon runs with `mode: "plan"`, `fullAccess: false`, and `pinnedPatchFile`; `--neon-mode auto` is available only under OS isolation. Every approval request is declined.
 - **Agent network off:** Drivers get their policy from [`createEvalRuntimePolicy`](../../../../evals/shared/runtime-policy.ts). It sets `agentNetworkByMode` to `{ default: false, auto: false }` and ignores the `PWRAGENT_OUTPOST_AGENT_NETWORK*` variables in the operator's shell.
 - **Filesystem isolation:**
   - **macOS (`neon`):** Wraps the entire runner and `agy` process tree in `/usr/bin/sandbox-exec` (Seatbelt), denying reads across `/Users`, `/private/var/folders`, `/private/tmp`, the source repo (allowing only read-only `node_modules`), cohort dir, controller output dir, and any `--deny-path` roots, and denying writes across `/` except the cell's explicit writable state directories (`home`, `pwragent-home`, `result`, `tmp`, `.git/refs/pwragent`) and `/dev` null/tty nodes.

@@ -13,7 +13,7 @@ Preparation uses the same pinned merge-base-to-head range as the reviewer, write
 
 ## Invoke Decision batches
 
-Use PwrAgent's built-in `decisions_invoke` tool. `--judge-provider` accepts `jev` (the default), `local`, `openai` or `default`. Keep that choice fixed across comparisons. To score without an interactive agent, add `--mode direct`, which runs the batches from the command line and then aggregates. Coordinate provider usage with the operator before invoking batches. The selected provider receives the evidence.
+Use PwrAgent's built-in `decisions_invoke` tool. `--judge-provider` accepts `jev` (the default), `local`, `openai` or `default`. Keep that choice fixed across comparisons. To score without an interactive agent, add `--mode direct`, which runs the batches from the command line and then aggregates. Direct mode needs `jev`, `local` or `openai`, because `default` reads PwrAgent Settings. Coordinate provider usage with the operator before invoking batches. The selected provider receives the evidence.
 
 1. Discover `decisions_invoke` through PwrAgent tool search. The connected owner must advertise `inputsFile`, `outputFile`, and `inlineResults`. If those fields are missing, keep the prepared files for a session connected to an updated owner.
 2. Read the `pending` list that the command printed. It contains definitions and file paths. The case evidence and answers stay in files.

@@ -12,9 +12,9 @@
  * Usage:
  *   node evals/managed-review/drivers/aggregate-eval-scores.mjs \
  *     --cohort evals/managed-review/cohorts/dev-1.json \
- *     --results .local/managed-review-eval/runs/dev-1/results \
- *     --scoring .local/managed-review-eval/runs/dev-1/scoring \
- *     --out .local/managed-review-eval/runs/dev-1
+ *     --results evals/runs/dev-1/results \
+ *     --scoring evals/runs/dev-1/scoring \
+ *     --out evals/runs/dev-1
  */
 import { createHash } from "node:crypto";
 import fs from "node:fs";

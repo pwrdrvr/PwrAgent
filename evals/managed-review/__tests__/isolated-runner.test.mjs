@@ -18,7 +18,10 @@ import {
   stageIsolatedAntigravityHome,
   stageIsolatedCodexHome,
 } from "../drivers/isolated-sandbox.mjs";
-import { verifyIsolationWithSyntheticCanaries } from "../drivers/isolated-controller.mjs";
+import {
+  caseConcurrencyForIsolation,
+  verifyIsolationWithSyntheticCanaries,
+} from "../drivers/isolated-controller.mjs";
 import { reviewedMergeBase } from "../drivers/review-range.mjs";
 import { checkoutReviewSnapshot } from "../drivers/review-workspace.mjs";
 import { bundleDriverWithStubs } from "./support/stubbed-driver-bundle.mjs";
@@ -191,6 +194,25 @@ test("the canary proof fails on readable canaries, writable protected paths and 
     ...passingProbe,
     gitCommits: { futureMain: { absent: false } },
   }), /forbidden git commit reachable: futureMain/);
+});
+
+test("cells run one at a time whenever any arm relies on Codex's own sandbox", () => {
+  const backends = ["codex-sandbox", "seatbelt", "bwrap", "docker"];
+  for (const codex of backends) {
+    for (const neon of backends) {
+      for (const requested of [1, 2, 8]) {
+        const shared = codex === "codex-sandbox" || neon === "codex-sandbox";
+        assert.equal(caseConcurrencyForIsolation({ codex, neon }, requested), shared ? 1 : requested);
+      }
+    }
+  }
+});
+
+test.skipIf(process.platform !== "darwin")("macOS isolates both Codex arms with Codex's own sandbox", () => {
+  for (const arm of ["codex", "codex-native"]) {
+    assert.equal(resolveIsolationBackend({ requested: "auto", arm }), "codex-sandbox");
+  }
+  assert.equal(resolveIsolationBackend({ requested: "auto", arm: "neon" }), "seatbelt");
 });
 
 test("resolveDeniedRoots fails closed when runnerRoot overlaps home or platform temp roots", () => {
@@ -732,6 +754,8 @@ test.skipIf(isolatedArms.length === 0)("isolated controller runs each managed ar
     process.execPath,
     [
       controllerScript,
+      // The controller reads the first copy of a flag, so overrides go before the defaults.
+      ...extraArgs,
       "--repo", fixture.repo,
       "--cohort", canaryFiles.cohort,
       "--out", outDir,
@@ -740,7 +764,6 @@ test.skipIf(isolatedArms.length === 0)("isolated controller runs each managed ar
       "--deny-path", extraCanaryDir,
       "--concurrency", "1",
       "--timeout-ms", "15000",
-      ...extraArgs,
     ],
     {
       env: {
@@ -757,6 +780,10 @@ test.skipIf(isolatedArms.length === 0)("isolated controller runs each managed ar
 
   assert.notEqual(runController(["--arms", isolatedArms[0], "--allow-full-access"]).status, 0);
   assert.notEqual(runController(["--arms", "claude-native"]).status, 0);
+  const missingDist = path.join(controllerTmp, "missing-dist");
+  const unbuilt = runController(["--arms", isolatedArms[0], "--dist", missingDist]);
+  assert.notEqual(unbuilt.status, 0);
+  assert.ok(unbuilt.stderr.includes(`build-driver.mjs --out "${missingDist}"`), unbuilt.stderr);
   assert.notEqual(runController(["--arms", isolatedArms[0], "--cases", "pr9001-codex"]).status, 0);
   // Controller rejects --runner-root inside outDir, host $HOME, or macOS $TMPDIR.
   for (const badRoot of [

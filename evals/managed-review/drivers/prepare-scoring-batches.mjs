@@ -7,8 +7,8 @@
  *   node evals/managed-review/drivers/prepare-scoring-batches.mjs \
  *     --repo /path/to/PwrAgnt \
  *     --cohort evals/managed-review/cohorts/dev-1.json \
- *     --results .local/managed-review-eval/runs/dev-1/results \
- *     --out .local/managed-review-eval/runs/dev-1/scoring
+ *     --results evals/runs/dev-1/results \
+ *     --out evals/runs/dev-1/scoring
  */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";

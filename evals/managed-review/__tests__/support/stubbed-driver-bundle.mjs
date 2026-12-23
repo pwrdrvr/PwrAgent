@@ -11,7 +11,7 @@ const { build } = createRequire(path.join(repoRoot, "apps/desktop/package.json")
 
 // The policy decides what a reviewer may reach, so drivers bundle the real one.
 const REAL_POLICY_MODULE = "@pwragent/desktop-main/owner-runtime-policy";
-const REAL_PACKAGE_PREFIX = "@pwragent/shared/";
+const REAL_PACKAGE = "@pwragent/shared";
 
 /**
  * Bundle an eval driver with `stub` in place of the desktop modules it imports.
@@ -36,7 +36,8 @@ export async function bundleDriverWithStubs({ entryPoint, outfile, stub }) {
       setup(builder) {
         builder.onResolve({ filter: /^@pwragent\// }, (args) => {
           const real = args.path === REAL_POLICY_MODULE
-            || args.path.startsWith(REAL_PACKAGE_PREFIX)
+            || args.path === REAL_PACKAGE
+            || args.path.startsWith(`${REAL_PACKAGE}/`)
             || args.importer.startsWith(desktopMain)
             || args.importer.startsWith(packages);
           return real
