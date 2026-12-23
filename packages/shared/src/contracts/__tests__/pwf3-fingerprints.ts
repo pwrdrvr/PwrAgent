@@ -62,6 +62,9 @@ export function fingerprints(operations: readonly Operation[], portable = false)
 // displaced existing keys. The unfiltered signature pins each new type.
 const optionalSuffixes = new Map([
   ["collection.read/12", ["dependencySelection/3"]],
+  ["command.dispatch/admin.peerPolicy", ["assignedRole/4", "sequence/5"]],
+  ["command.dispatch/admin.membership", ["declaredRole/3", "assignedRole/2"]],
+  ["command.receipt/admin.membership", ["assignedRole/2"]],
   ["command.dispatch/dependency.write", ["dependencyReply/2"]],
   ["command.receipt/dependency.write", ["dependencyReply/2"]],
   ["collection.read/1", ["projectPicker/4", "archiveLookup/4"]],
@@ -165,7 +168,7 @@ const optionalSuffixes = new Map([
   ["domain.read/tcp.services", ["thread/3", "declarations/4", "declarations/3"]],
   ["domain.read/thread.admission", ["ownerAdmission/3", "admissionState/4"]],
   ["domain.read/navigation.workspace", ["states/3", "git/4", "threadGitStates/16", "pageIdentity/10", "identity/11", "directoryFields/9", "backends/17", "providers/18"]],
-  ["domain.read/search.metadata", ["threadFilter/8", "jump/9", "jumpResults/4"]],
+  ["domain.read/search.metadata", ["threadFilter/8", "jump/9", "rankedMetadata/10", "jumpResults/4", "matches/5"]],
   ["command.dispatch/directory.remove", ["placementInput/2", "placementResult/2"]],
   ["command.receipt/directory.remove", ["placementResult/2"]],
   ["command.dispatch/directory.archive", ["placementInput/2", "placementResult/2"]],
@@ -302,7 +305,7 @@ const optionalSuffixes = new Map([
   ["command.receipt/outpost.modelSync", ["sync/2"]],
   ["command.dispatch/outpost.update", ["details/2", "installation/2"]],
   ["command.receipt/outpost.update", ["installation/2"]],
-  ["events.subscribe/command", ["dependencyReply/2", "durableFiles/4", "reply/2", "sync/2", "installation/2", "placementResult/2",
+  ["events.subscribe/command", ["assignedRole/2", "dependencyReply/2", "durableFiles/4", "reply/2", "sync/2", "installation/2", "placementResult/2",
     "reviewResult/2", "recoveryResult/2", "compactResult/2", "rewindResult/2", "undoneAt/2", "designationResult/2", "memoryVersion/2", "mcpSelection/2", "toolReply/2", "queueResult/2", "dispatched/2", "configured/2",
     "trustResult/2", "assignments/2", "entries/2", "intakeResult/2",
     "controlResult/2", "stoppedAt/2", "dismissedCount/2", "modeResult/2", "queuedMode/2",

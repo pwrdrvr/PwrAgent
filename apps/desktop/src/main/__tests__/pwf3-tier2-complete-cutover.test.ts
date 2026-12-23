@@ -9,6 +9,7 @@ import type { FederationMessagingDestinationOperation as DestinationOperation } 
 import { requestNativeMessagingDestination, requestNativeOutpostHostPolicy, requestNativeOutpostModels, requestNativeOutpostUpdate } from "../federation/pwf3-desktop-remote-services";
 import { buildDesktopPlatformServices } from "../federation/pwf3-desktop-owner-bindings";
 import { prepareDesktopTurnInput } from "../federation/federation-turn-input-attachments";
+import { FederationShutdown } from "../federation/federation-shutdown";
 import { network } from "./helpers/pwf3-desktop-network";
 
 it("checks registry size and production Outpost and to-do bindings", () => {
@@ -144,11 +145,13 @@ it.each([false, true])("enforces explicit admin grants for admin.* and outpost.*
   await expect(adminNet.backend.readDesktop({ tag: "admin.load", selector: {} }))
     .resolves.toEqual({ busy: 2, capacity: 8 });
   const now = BigInt(Date.now());
-  await expect(adminNet.client.command({
+  const scheduled = adminNet.client.command({
     owner: "owner", tag: "outpost.shutdown", target: { owner: "owner" },
     requestId: "shut-1", createdAtMs: now, payloadHash: new Uint8Array(32),
     typedInput: { drainMs: 1000 },
-  })).resolves.toMatchObject({ outcome: "completed" });
+  });
+  if (routed) await expect(scheduled).rejects.toThrow();
+  else await expect(scheduled).resolves.toMatchObject({ outcome: "completed" });
   expect(adminNet.legacy).not.toHaveBeenCalled();
 });
 
@@ -418,4 +421,44 @@ it.each([false, true])("preserves the admin target, reset and intake decisions (
   expect(staged.path).not.toBe(path);
   expect(readFileSync(staged.path)).toEqual(bytes);
   expect(legacy).not.toHaveBeenCalled();
+});
+
+it("cancels a native Outpost drain across reconnect and recovers the admitted receipt without quitting twice", async () => {
+  const { owner, viewer, first, reconnect, client, legacy } = await network(false, false, undefined, undefined, undefined, true);
+  const quit = vi.fn();
+  const drain = new FederationShutdown({
+    instanceId: () => "owner", connections: () => [], label: peer => peer, changed: vi.fn(),
+  });
+  const shutdown = vi.fn(async (input: { drainMs: number }, peer: string, current: () => boolean) =>
+    drain.scheduleDrain(input.drainMs, () => peer === "viewer" && current(), quit));
+  Object.assign(owner.desktop.outpostHost!, { shutdown });
+  const request = { owner: "owner", tag: "outpost.shutdown", target: { owner: "owner" }, requestId: "native-drain",
+    createdAtMs: BigInt(Date.now()), payloadHash: new Uint8Array(32), typedInput: { drainMs: 500 } } as const;
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const receipt = await client.command(request);
+    expect(receipt.outcome).toBe("completed");
+    expect(drain.phase).toBe("draining");
+    first.disconnect();
+    const replacement = await reconnect();
+    vi.advanceTimersByTime(500);
+    expect(drain.phase).toBe("running");
+    expect(quit).not.toHaveBeenCalled();
+    const fresh = viewer.engine.client("owner")!;
+    expect(await fresh.command(request)).toEqual(receipt);
+    expect(shutdown).toHaveBeenCalledOnce();
+    await fresh.command({ ...request, requestId: "revoked" });
+    replacement.revoke();
+    vi.advanceTimersByTime(500);
+    expect(quit).not.toHaveBeenCalled();
+    expect(drain.phase).toBe("running");
+    await reconnect();
+    await viewer.engine.client("owner")!.command({ ...request, requestId: "final" });
+    vi.advanceTimersByTime(500);
+    expect(quit).toHaveBeenCalledOnce();
+    expect(legacy).not.toHaveBeenCalled();
+  } finally {
+    drain.cancel();
+    vi.useRealTimers();
+  }
 });

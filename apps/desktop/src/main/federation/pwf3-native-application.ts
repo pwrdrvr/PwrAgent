@@ -215,6 +215,9 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
           authenticate(link, route, call) {
             const path = route?.path ?? [link.peer!];
             const target = route?.target ?? local;
+            // Role notices refer to this session's enrolled peer only.
+            if (call.method !== "domain.read" && (call.request.tag === "admin.membership" || call.request.tag === "admin.peerPolicy")
+              && (target !== local || path.length !== 1 || path[0] !== link.peer)) return;
             const reviewed = call.method !== "domain.read" && call.request.tag === "todo.action";
             const current = access(link, path, target, reviewed);
             if (!current || (authorized && !authorized())) return;

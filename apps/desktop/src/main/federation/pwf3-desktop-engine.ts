@@ -39,7 +39,7 @@ import { qualifyThreadUrlsInText } from "@pwragent/shared/contracts/thread-link"
 import { MCP_RESOURCE_IMAGE_MIME_TYPES } from "@pwragent/shared/transcript-image-sources";
 import type { HistorySegment, HistoryWindow } from "../app-server/pwf3-history-projection";
 import { parseRemoteProjectRequest } from "./remote-project-input";
-import { FederationRemoteBackendClient, type DesktopCommand } from "./federation-backend-bridge";
+import { FederationRemoteBackendClient, MERGE_THREAD_PULL_REQUEST_TIMEOUT_MS, type DesktopCommand } from "./federation-backend-bridge";
 import { federationReadThreadDedupKey } from "./federation-thread-read";
 import { pickFederatedForkThreadIngress, pickFederatedStartThreadIngress, pickFederatedStartTurnIngress } from "./federation-turn-ingress";
 import { prepareDesktopTurnInput, prepareDurableFiles } from "./federation-turn-input-attachments";
@@ -118,6 +118,12 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   const owner = routing.local;
   const scopedPermissions = () => ({ ...host.permissions(), peerAdmin: host.allowPeerAdmin });
   const links = new Map<string, { session: Session; upstream: boolean }>();
+  const roleSequences = new WeakMap<Session, { sent: number; received: number }>();
+  function roleSequence(session: Session) {
+    const sequence = roleSequences.get(session) ?? { sent: 0, received: 0 };
+    roleSequences.set(session, sequence);
+    return sequence;
+  }
   const ingress = (viewer: string) => {
     const hop = links.has(viewer) ? viewer : routing.next(viewer);
     return hop ? links.get(hop)?.session : undefined;
@@ -444,6 +450,15 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       }
       return page;
     };
+    const assign = handlers.writes.adminPeerPolicy;
+    handlers.writes.adminPeerPolicy = async (target, input, context, work) => {
+      const session = links.get(context.authenticatedOrigin)?.session;
+      if (!session || !input.sequence) throw new CommandError(E.ERR_SCOPE_DENIED);
+      const state = roleSequence(session);
+      if (state.received >= input.sequence) throw new CommandError(E.ERR_CONFLICT);
+      state.received = input.sequence;
+      return assign(target, input, context, work);
+    };
     handlers.reads.ptyState = async ({ sessionId, lease }, context) =>
       terminals.ports.state(context.authenticatedOrigin, sessionId, lease);
     return createDesktopDomainDispatcher({
@@ -493,7 +508,23 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           && !context.callerNamespace && caps.includes("turn_control");
       },
       authorize(context, request, caps) {
-        if ((request.tag === "outpost.update" || request.tag === "outpost.modelSync")
+        if (request.tag === "admin.peerPolicy" || request.tag === "admin.membership") {
+          const viewer = context.authenticatedOrigin;
+          const direct = links.get(viewer)?.session;
+          if (!direct?.sessionBindingId || direct.signal.aborted || context.callerNamespace
+            || (context.route && (context.route.length !== 1 || context.route[0] !== viewer))) return false;
+          if ("typedInput" in request) {
+            if (request.typedInput.peerId !== viewer) return false;
+            if (request.tag === "admin.membership") {
+              if (!request.typedInput.member || !request.typedInput.declaredRole) return false;
+            } else {
+              const { sequence, assignedRole, role, revision: expected } = request.typedInput;
+              if (!sequence || !assignedRole || role !== direct.peerRole
+                || !revision([direct.sessionBindingId, sequence, assignedRole]).equals(expected)) return false;
+            }
+          }
+        }
+        if ((request.tag === "outpost.update" || request.tag === "outpost.modelSync" || request.tag === "outpost.shutdown")
           && (context.callerNamespace || (context.route && (context.route.length !== 1
             || context.route[0] !== context.authenticatedOrigin)))) return false;
         if (request.tag.startsWith("admin.") || request.tag.startsWith("outpost.")) {
@@ -961,6 +992,44 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   const pending = new Map<string, { peer: string; link: Session; read: ReturnType<Backend["readThread"]> }>();
   return {
     ...app, publisher,
+    // Only a direct peer can speak for its own containment or the role
+    // it assigns this host. Neither claim can set our receive grants.
+    peerRoles(peer: string) {
+      const session = links.get(peer)?.session;
+      if (!session?.sessionBindingId || session.signal.aborted || (session.profiles?.get(2) ?? 0) < 5
+        || !(session.peerReceiveScopes & Pwf3GrantScope.SCOPE_PEER_ADMIN)
+        || routing.next(peer) !== peer || !capabilities(peer).includes("peer_roles_v1")) return;
+      const client = this.client(peer);
+      if (!client) return;
+      const state = roleSequence(session);
+      const binding = session.sessionBindingId;
+      const current = () => links.get(peer)?.session === session && !session.signal.aborted
+        && routing.next(peer) === peer && capabilities(peer).includes("peer_roles_v1");
+      return {
+        async declare(declaredRole: "full" | "contained") {
+          const received = state.received;
+          if (!current()) throw new CommandError(E.ERR_PEER_DISCONNECTED);
+          const receipt = await client.dispatch({ tag: "admin.membership", requestId: randomUUID(),
+            createdAtMs: BigInt(Date.now()), target: { owner: peer }, typedInput: { peerId: owner, member: true, declaredRole },
+          }, session.signal);
+          if (!current() || received !== state.received) return;
+          if (receipt.tag !== "admin.membership" || receipt.outcome !== "completed" || !receipt.result?.assignedRole) {
+            throw new CommandError(E.ERR_SCOPE_DENIED);
+          }
+          return receipt.result.assignedRole;
+        },
+        async assign(assignedRole: "full" | "contained") {
+          if (!current()) throw new CommandError(E.ERR_PEER_DISCONNECTED);
+          const sequence = ++state.sent;
+          const receipt = await client.dispatch({ tag: "admin.peerPolicy", requestId: randomUUID(),
+            createdAtMs: BigInt(Date.now()), target: { owner: peer }, typedInput: {
+              peerId: owner, role: session.role, sequence, assignedRole, revision: revision([binding, sequence, assignedRole]),
+            },
+          }, session.signal);
+          if (receipt.outcome !== "completed") throw new CommandError(E.ERR_SCOPE_DENIED);
+        },
+      };
+    },
     async openRaw(...args: Parameters<Application["openRaw"]>) {
       const [peer, request, via = peer] = args;
       const session = links.get(via)?.session;
@@ -1140,9 +1209,9 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       // must never become an envelope request on the same route.
       if (!app.navigation(peer) && !app.reader(peer)) return;
       const session = ingress(peer);
-      const desktopHistory = (session?.profiles?.get(2) ?? 0) >= 4
-        && (session?.peer === peer || (host.routedThreadsVersion?.(peer) ?? 0) >= 4);
-      return desktopClient(app, peer, owner, digests, desktopHistory, session && (session.profiles?.get(2) ?? 0) >= 3
+      const threadsVersion = Math.min(session?.profiles?.get(2) ?? 0,
+        session?.peer === peer ? Infinity : host.routedThreadsVersion?.(peer) ?? 0);
+      return desktopClient(app, peer, owner, digests, threadsVersion, session && (session.profiles?.get(2) ?? 0) >= 3
         ? (phase = "staging") => {
           const current = ingress(peer);
           if (!current || current.signal.aborted || (phase === "staging" && current !== session)) throw new CommandError(E.ERR_PEER_DISCONNECTED);
@@ -1191,14 +1260,14 @@ type ChangeInterest = {
     : K extends "checkout" ? { resourceId: string } : object)
 }[keyof SubscriptionChange];
 
-function desktopClient(app: Application, peer: string, localInstanceId: string, digests: SubmissionDigests, desktopHistory: boolean, fileSession: ((phase?: "staging" | "delivery") => Session) | undefined, shareRead: ShareRead) {
+function desktopClient(app: Application, peer: string, localInstanceId: string, digests: SubmissionDigests, threadsVersion: number, fileSession: ((phase?: "staging" | "delivery") => Session) | undefined, shareRead: ShareRead) {
   const domain = app.domain(peer);
   const history = app.history(peer);
   const navigation = app.navigation(peer) ?? app.reader(peer);
   if (!domain || !history || !navigation) throw new CommandError(E.ERR_SCOPE_DENIED);
   const transfers = desktopTransfers(app.resources, peer);
   return {
-    peer, localInstanceId, domain, history, desktopHistory, navigation, transfers, shareRead, digests, fileSession, resources: app.resources, subscriptions: app.subscriptions,
+    peer, localInstanceId, domain, history, desktopHistory: threadsVersion >= 4, threadsVersion, navigation, transfers, shareRead, digests, fileSession, resources: app.resources, subscriptions: app.subscriptions,
     async read<Q extends DomainRead>(query: Q, signal?: AbortSignal) {
       const budget = query.tag === "usage.analysis" ? 120000 : 30000;
       return unwrap(await domain.read(query, budget, signal ?? AbortSignal.timeout(budget)));
@@ -1356,7 +1425,8 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
     async command(input: Dispatch, signal?: AbortSignal) {
       const long = ["handoff.import", "handoff.send", "thread.create", "thread.fork", "thread.hibernate",
         "launchpad.materialize"].includes(input.tag);
-      const budget = long ? 600000 : input.tag === "git.clone" ? 300000 : input.tag === "outpost.update" ? 130000
+      const budget = input.tag === "git.squashMerge" ? MERGE_THREAD_PULL_REQUEST_TIMEOUT_MS
+        : long ? 600000 : input.tag === "git.clone" ? 300000 : input.tag === "outpost.update" ? 130000
         : input.tag === "turn.start" || input.tag.startsWith("review.") ? START_TURN_TIMEOUT_MS
         : input.tag === "thread.archive" || input.tag === "factory.step" ? 120000 : 60000;
       const started = performance.now();
@@ -1695,6 +1765,17 @@ function nativeDurable({ request }: Durable, steer: boolean) {
   const [item] = request.input;
   return steer === ("expectedTurnId" in request)
     && request.input.length === 1 && item?.type === "text" && Object.keys(item).every(key => key === "type" || key === "text");
+}
+
+function scheduledReviewInput(review: Input<"createScheduledThreadAction">["review"]) {
+  if (!review) return;
+  const { target } = review;
+  if (target.type === "commit") return { ...review, target: { ...target, title: target.title ?? undefined } };
+  if (target.type === "pullRequest") return { ...review, target: { type: target.type, url: target.url } };
+  if (target.type === "pullRequests") return { ...review, target: {
+    type: target.type, pullRequests: target.pullRequests.map(({ url }) => ({ url })),
+  } };
+  return review;
 }
 
 async function schedulePage(client: Client, selection: Infer<typeof scheduleSelection>, signal: AbortSignal) {
@@ -2688,8 +2769,9 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const res = await client.read({
       tag: "search.metadata",
       selector: omitUndefinedFields({
-        query: request.query ?? "",
-        limit: Math.max(1, Math.min(200, request.limit ?? 50)),
+        ...(client.threadsVersion >= 5 && { rankedMetadata: true as const }),
+        query: request.query,
+        limit: Number.isFinite(request.limit) ? Math.max(1, Math.min(200, Math.floor(request.limit))) : 50,
         backend: request.backend,
         includeArchived: request.includeArchived,
         projectKeys: request.projectKeys,
@@ -2698,11 +2780,15 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
         updatedBefore: request.updatedBefore === undefined ? undefined : BigInt(request.updatedBefore),
       }),
     }, fleetSignal(args[1], 30000));
-    return {
-      threads: res.threads.map(decodeFullRowEntry).map(e => e.row),
-      totalCount: res.totalCount,
-      truncated: res.truncated,
-    } as unknown as Awaited<ReturnType<Backend["searchFederatedThreads"]>>;
+    if (client.threadsVersion >= 5 && !res.matches) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    const threads = res.matches ?? res.threads.map(item => {
+      if (!isAppServerBackendKind(item.backend)) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+      return {
+        titleSource: "derived" as const, linkedDirectories: [], updatedAt: Number(item.updatedAtMs),
+        ...item.navigation?.fields, id: item.threadId, source: item.backend, title: item.title,
+      };
+    });
+    return { threads, totalCount: res.totalCount, truncated: res.truncated };
   }
 
   override async searchNavigationThreads(...args: Parameters<Backend["searchNavigationThreads"]>) {
@@ -3154,7 +3240,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const { backend, threadId, federationTarget: _, scheduledFor, ...fields } = request;
     const typedInput = commands["schedule.upsert"].input.parse(omitUndefinedFields({
       scheduledAt: BigInt(scheduledFor), target: { kind: "thread", input: "" },
-      scheduleWrite: { operation: "create", ...fields },
+      scheduleWrite: { operation: "create", ...fields, review: scheduledReviewInput(fields.review) },
     }), "encode", []).value;
     const receipt = await confirmed(client, { ...admission(client), tag: "schedule.upsert", target: { backend, threadId }, typedInput });
     if (receipt.tag !== "schedule.upsert" || !receipt.result) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
@@ -3170,7 +3256,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const { target, existing, action } = await readAction(client, id);
     const typedInput = commands["schedule.upsert"].input.parse(omitUndefinedFields({
       existing, scheduledAt: BigInt(scheduledFor ?? action.scheduledFor), target: { kind: "thread", input: "" },
-      scheduleWrite: { operation: "update", reschedule: scheduledFor !== undefined, ...fields },
+      scheduleWrite: { operation: "update", reschedule: scheduledFor !== undefined, ...fields, review: scheduledReviewInput(fields.review) },
     }), "encode", []).value;
     const receipt = await confirmed(client, { ...admission(client), tag: "schedule.upsert", target, typedInput });
     if (receipt.tag !== "schedule.upsert" || receipt.result?.actionId !== id) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);

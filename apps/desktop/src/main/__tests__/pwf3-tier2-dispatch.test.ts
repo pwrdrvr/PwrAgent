@@ -187,6 +187,15 @@ it.each(offers.flatMap(published => [false, true].map(routed => ({ routed, publi
     const command = { ...key, typedInput, createdAtMs: BigInt(Date.now()), payloadHash: new Uint8Array(32) } as Dispatch;
     command.payloadHash = await commandHash(command, encodeCbor);
     const receipt = await domain.dispatch(command, 5000, signal);
+    if (routed && (tag === "admin.membership" || tag === "admin.peerPolicy")) {
+      // Even with a recording owner, the session authenticates only its
+      // direct peer. A relay may neither dispatch nor look up role changes.
+      const denied = { ok: false, error: { code: E.ERR_SCOPE_DENIED } };
+      expect(receipt, tag).toMatchObject(denied);
+      expect(await domain.receipt(key as Dispatch, 5000, signal), tag).toMatchObject(denied);
+      expect(calls).toEqual([]);
+      continue;
+    }
     if (published && tag === "tcp.declareLink") {
       expect(receipt, tag).toMatchObject({ ok: false, error: { code: E.ERR_PROFILE_UNSUPPORTED } });
       expect(await domain.receipt(key as Dispatch, 5000, signal)).toMatchObject({

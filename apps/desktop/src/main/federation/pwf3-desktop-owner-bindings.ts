@@ -15,14 +15,14 @@ import { resolveReadableLocalFilePath } from "@pwragent/agent-tools/local-file-a
 import { CommandError } from "@pwragent/owner-core/pwf3-command-receipts";
 import { isAppServerBackendKind, projectFederatedLaunchpad, redactLaunchpadAgentDraft, type NavigationLaunchpadAgent } from "@pwragent/shared/contracts/navigation";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
-import { type Dispatch, type ReplayCursor, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
+import { rankedThreadFilter, type Dispatch, type ReplayCursor, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
 import type { Infer } from "@pwragent/shared/contracts/pwf3-schema";
 import type { commands, queries } from "@pwragent/shared/contracts/pwf3-registry";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
 import { projectWorkspaceGitSummary } from "@pwragent/owner-core/pwf3-domain-projections";
-import { revision as wireRevision } from "@pwragent/federation/pwf3/cbor";
-import { projectChildSummary, projectWorkspaceFullRow, queueRow } from "../app-server/pwf3-owner-projections";
+import { encodeCbor, revision as wireRevision } from "@pwragent/federation/pwf3/cbor";
+import { projectChildSummary, projectWorkspaceFullRow, queueRow, scheduledRow } from "../app-server/pwf3-owner-projections";
 import { checkHostFilePathSafety, resolveCanonicalPwragentRoots } from "../host-path-safety";
 import { assertDesktopProviderAutomationAllowed } from "../settings/provider-automation-policy-service";
 import { federationTurnInputSource, type FederationBackendOperations } from "./federation-backend-bridge";
@@ -51,7 +51,7 @@ export interface DesktopAdminHostPorts {
   peers?(): Promise<readonly QueryResult<"admin.peers">["items"][number][]>;
   probe?(owner: string): Promise<QueryResult<"admin.probe">>;
   peerPolicy?(input: CommandInput<"admin.peerPolicy">, viewer: string): Promise<boolean>;
-  membership?(input: CommandInput<"admin.membership">, viewer: string): Promise<boolean>;
+  membership?(input: CommandInput<"admin.membership">, viewer: string): Promise<boolean | "full" | "contained">;
 }
 
 export interface DesktopOutpostHostPorts {
@@ -59,7 +59,7 @@ export interface DesktopOutpostHostPorts {
     Promise<boolean | NonNullable<CommandResult<"outpost.modelSync">["sync"]>>;
   update?(input: CommandInput<"outpost.update">, viewer: string):
     Promise<boolean | NonNullable<CommandResult<"outpost.update">["installation"]>>;
-  shutdown?(input: CommandInput<"outpost.shutdown">, viewer: string): Promise<boolean>;
+  shutdown?(input: CommandInput<"outpost.shutdown">, viewer: string, current: () => boolean): Promise<boolean>;
 }
 
 export interface DesktopMessagingOriginalsPorts {
@@ -260,7 +260,9 @@ function bindGitPorts(desktop: DesktopEngineServices): DesktopPlatformServices["
       || refreshed.providerAvailable === false) throw new CommandError(E.ERR_CONFLICT);
     return {
       repository: ref.org + "/" + ref.repo, pr: ref.number, head: pr.headSha, base: pr.baseSha,
-      ready: pr.lifecycleState === "open" && pr.reviewState !== "draft" && pr.mergeState === "mergeable"
+      ready: refreshed.provider === ref.provider && !refreshed.skippedReason && !refreshed.shortCircuited
+        && refreshed.refreshStarted !== false && (ref.kind !== "github" || refreshed.ghAvailable !== false)
+        && pr.lifecycleState === "open" && pr.reviewState !== "draft" && pr.mergeState === "mergeable"
         && pr.checkState === "passing" && !pr.checksStillRunning && pr.viewerCanMerge === true
         && (!pr.allowedMergeMethods || pr.allowedMergeMethods.includes("squash")),
     };
@@ -493,6 +495,12 @@ function scheduledPayload(thread: ThreadKey, write: NonNullable<Infer<typeof com
   return { review: { ...review, target, ...(messagingSource && { messagingSource }) } };
 }
 
+// An edit can fit in its RPC and still make the combined action impossible
+// to read. Reserve space for the collection header and owner status changes.
+function checkScheduleSize(action: Parameters<typeof scheduledRow>[0]) {
+  if (encodeCbor(scheduledRow(action)).length > 240 * 1024) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
+}
+
 function bindTurnPorts(desktop: DesktopEngineServices): DesktopPlatformServices["turns"] {
   const { registry, backend } = desktop;
   async function current(thread: ThreadKey, input: { actionId: string; expectedRevision: Uint8Array }) {
@@ -530,25 +538,28 @@ function bindTurnPorts(desktop: DesktopEngineServices): DesktopPlatformServices[
     async schedule({ backend: b, threadId, existing, scheduledAt, target, scheduleWrite, repeatMs }, caller) {
       if (repeatMs !== undefined) return;
       const thread = { backend: b, threadId };
-      if (existing && !await current(thread, existing)) return;
+      const prior = existing && await current(thread, existing);
+      if (existing && !prior) return;
+      if (!Number.isSafeInteger(Number(scheduledAt))) return;
       if (scheduleWrite) {
-        if (target.kind !== "thread" || target.input || target.resources || !Number.isSafeInteger(Number(scheduledAt))) return;
+        if (target.kind !== "thread" || target.input || target.resources) return;
         const { operation, review, turn } = scheduleWrite;
         const payload = scheduledPayload(thread, scheduleWrite, caller.authenticatedOrigin);
         if (operation === "create") {
           if (existing || scheduleWrite.kind === "notification"
             || (scheduleWrite.kind === "turn") !== !!turn || (scheduleWrite.kind === "review") !== !!review) return;
           const { operation: _, review: _review, turn: _turn, ...fields } = scheduleWrite;
-          const result = await requireFn(backend.createScheduledThreadAction)({
-            ...thread, ...fields, ...payload, scheduledFor: Number(scheduledAt),
-          });
+          const create = { ...thread, ...fields, ...payload, scheduledFor: Number(scheduledAt) };
+          checkScheduleSize({ ...create, id: "scheduled-action:" + "0".repeat(36), origin: create.origin ?? "desktop",
+            status: "scheduled", createdAt: 0, updatedAt: 0 });
+          const result = await requireFn(backend.createScheduledThreadAction)(create);
           return result.action.id;
         }
-        if (!existing) return;
+        if (!existing || !prior || (turn && prior.kind !== "turn") || (review && prior.kind !== "review")) return;
         const { operation: _, review: _review, turn: _turn, reschedule, ...fields } = scheduleWrite;
-        const result = await requireFn(backend.updateScheduledThreadAction)({
-          id: existing.actionId, ...fields, ...payload, ...(reschedule && { scheduledFor: Number(scheduledAt) }),
-        });
+        const update = { id: existing.actionId, ...fields, ...payload, ...(reschedule && { scheduledFor: Number(scheduledAt) }) };
+        checkScheduleSize({ ...prior, ...update });
+        const result = await requireFn(backend.updateScheduledThreadAction)(update);
         return result.action.id;
       }
       const scheduledFor = Number(scheduledAt);
@@ -558,14 +569,15 @@ function bindTurnPorts(desktop: DesktopEngineServices): DesktopPlatformServices[
           ? { kind: "review" as const, displayText: `PR #${target.pull.pr}`, review: { target: { type: "pullRequest" as const, url: `https://github.com/${target.pull.repository}/pull/${target.pull.pr}` } } }
           : { kind: "review" as const, displayText: target.instructions, review: { target: { type: "custom" as const, instructions: target.instructions } } };
       if (existing) {
-        const updated = await requireFn(backend.updateScheduledThreadAction)({
-          id: existing.actionId, scheduledFor, ...base,
-        } as unknown as Parameters<NonNullable<FederationBackendOperations["updateScheduledThreadAction"]>>[0]);
+        if (!prior || base.kind !== prior.kind) return;
+        const { kind: _, ...payload } = base;
+        checkScheduleSize({ ...prior, scheduledFor, ...payload });
+        const updated = await requireFn(backend.updateScheduledThreadAction)({ id: existing.actionId, scheduledFor, ...payload });
         return updated.action?.id ?? existing.actionId;
       }
       const created = await requireFn(backend.createScheduledThreadAction)({
         backend: b, threadId, scheduledFor, ...base,
-      } as unknown as Parameters<NonNullable<FederationBackendOperations["createScheduledThreadAction"]>>[0]);
+      });
       return created.action?.id;
     },
     async cancel(input) {
@@ -1129,7 +1141,7 @@ export function buildDesktopPlatformServices(params: {
     searchMetadata: desktop.searchMetadata ?? (backend.searchFederatedThreads || backend.searchNavigationThreads
       ? async (selector, caller) => {
         if (selector.jump) {
-          if (selector.limit > 50 || selector.backend || selector.projectKeys || selector.threadFilter
+          if (selector.rankedMetadata || selector.limit > 50 || selector.backend || selector.projectKeys || selector.threadFilter
             || selector.includeArchived !== undefined || selector.updatedAfter !== undefined || selector.updatedBefore !== undefined) {
             throw new CommandError(E.ERR_INVALID_REQUEST);
           }
@@ -1142,23 +1154,34 @@ export function buildDesktopPlatformServices(params: {
               results: jump.results.map(projectChildSummary), notes: jump.notes, incomplete: jump.incomplete,
             }) };
         }
-        const result = await requireFn(backend.searchFederatedThreads)({
-          query: selector.query,
-          limit: selector.limit,
-          ...(selector.backend && { backend: selector.backend }),
+        const { backend: scope, updatedAfter, updatedBefore } = selector;
+        if ((scope !== undefined && scope !== "all" && !isAppServerBackendKind(scope))
+          || [updatedAfter, updatedBefore].some(time => time !== undefined && time > BigInt(Number.MAX_SAFE_INTEGER))) {
+          throw new CommandError(E.ERR_INVALID_REQUEST);
+        }
+        // The original metadata selector allowed arbitrary string IDs. Check
+        // them against the same closed vocabulary as ranked content search.
+        const threadFilter = selector.threadFilter && rankedThreadFilter.parse(selector.threadFilter, "encode", []).value;
+        const { threads, totalCount, truncated } = await requireFn(backend.searchFederatedThreads)({
+          query: selector.query, limit: selector.limit,
+          ...(scope && { backend: scope }),
           ...(selector.includeArchived !== undefined && { includeArchived: selector.includeArchived }),
           ...(selector.projectKeys && { projectKeys: selector.projectKeys }),
-          ...(selector.threadFilter && { threadFilter: selector.threadFilter }),
-          ...(selector.updatedAfter !== undefined && { updatedAfter: Number(selector.updatedAfter) }),
-          ...(selector.updatedBefore !== undefined && { updatedBefore: Number(selector.updatedBefore) }),
-        } as unknown as Parameters<NonNullable<FederationBackendOperations["searchFederatedThreads"]>>[0], { signal: caller.signal });
-        const filtered = (result.threads ?? []).filter(t => !selector.backend || selector.backend === "all" || t.source === selector.backend);
-        const sliced = filtered.slice(0, selector.limit);
-        return {
-          threads: sliced.map(t => projectWorkspaceFullRow(t as unknown as import("@pwragent/shared/contracts/navigation").NavigationThreadSummary)),
-          totalCount: Math.max(sliced.length, (result as { totalCount?: number }).totalCount ?? filtered.length),
-          truncated: Boolean((result as { truncated?: boolean }).truncated || filtered.length > sliced.length),
-        } as unknown as QueryResult<"search.metadata">;
+          ...(threadFilter && { threadFilter }),
+          ...(updatedAfter !== undefined && { updatedAfter: Number(updatedAfter) }),
+          ...(updatedBefore !== undefined && { updatedBefore: Number(updatedBefore) }),
+        }, { signal: caller.signal });
+        if (selector.rankedMetadata) {
+          const matches = threads.map(thread => {
+            const { summary, isPinned, archiveRetentionStartedAt, archiveRetentionProtectedReason } = thread;
+            return omitUndefinedFields({
+              ...projectChildSummary({ inbox: { inInbox: false }, ...thread }),
+              summary, isPinned, archiveRetentionStartedAt, archiveRetentionProtectedReason,
+            });
+          });
+          return { threads: [], matches, totalCount, truncated };
+        }
+        return { threads: threads.map(t => projectWorkspaceFullRow({ inbox: { inInbox: false }, ...t })), totalCount, truncated };
       } : undefined),
     async inventory(_viewer, signal) {
       const index = await loadLocalNavigationQueryIndex({ callerReason: "pwf3-navigation", registry, signal, reuseSettledLive: true });
@@ -1312,7 +1335,8 @@ export function buildDesktopPlatformServices(params: {
           update: (req, caller) => desktop.outpostHost!.update!(req, caller.authenticatedOrigin),
         }),
         ...(desktop.outpostHost.shutdown && {
-          shutdown: (req, caller) => desktop.outpostHost!.shutdown!(req, caller.authenticatedOrigin),
+          shutdown: (req, caller) => desktop.outpostHost!.shutdown!(req, caller.authenticatedOrigin,
+            () => !!caller.currentAccess?.()?.caps.includes("outpost_host_policy_v1")),
         }),
       },
     }),

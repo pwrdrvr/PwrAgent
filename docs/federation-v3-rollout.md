@@ -59,6 +59,12 @@ client and offers a button to return to legacy when v3 is blocked.
   an error. A standalone legacy connection still uses its own protocol at
   `/`. The native listener remains at `/v3/fed/ws`.
 
+Peer administration requires an explicit local `native_peer_admins` entry
+under `[federation]` and a full peer. A v5 member can declare containment and
+receive its assigned role over a direct link with that grant. Relays cannot
+make these declarations for other members. A declaration can narrow local
+permissions. Only the local operator can widen them.
+
 For charts, turn on OTLP export. The app log records
 `PWF3 migration was not completed` when a client stays on legacy.
 

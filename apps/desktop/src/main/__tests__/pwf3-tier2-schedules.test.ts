@@ -1,4 +1,6 @@
 import { expect, it, vi } from "vitest";
+import { ScheduledThreadActionService } from "../scheduled-actions/scheduled-thread-action-service";
+import { ScheduledThreadActionStore } from "../storage/scheduled-thread-action-store";
 import { network } from "./helpers/pwf3-desktop-network";
 
 it.each([false, true])("preserves held reviews and uses owner actions on edit, release and cancel (gateway %s)", async routed => {
@@ -33,5 +35,51 @@ it.each([false, true])("preserves held reviews and uses owner actions on edit, r
   expect(update).toHaveBeenCalledWith(patch);
   expect(await backend.sendScheduledThreadActionNow({ id: "id" })).toMatchObject({ action: { status: "queued" } });
   expect(await backend.cancelScheduledThreadAction({ id: "id" })).toMatchObject({ action: { status: "cancelled" } });
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("persists only owner-captured review commits and bounded scheduled attachments (routed %s)", async routed => {
+  const { backend, owner, viewer, gateway, db, legacy } = await network(routed);
+  for (const node of [owner, viewer, gateway]) node?.caps.push("scheduled_actions");
+  const thread = { backend: "codex", threadId: "t" } as const;
+  const url = "https://github.com/fixture/project/pull/1";
+  const snapshot = {
+    pullRequest: { provider: "github.com", org: "fixture", repo: "project", number: 1, url },
+    baseCommit: "a".repeat(40), headCommit: "b".repeat(40), mergeBaseCommit: "a".repeat(40), capturedAt: 101,
+  };
+  const prepare = vi.fn(async (input) => ({ ...input, cwd: "/fixture", target: { ...input.target, snapshot } }));
+  const store = new ScheduledThreadActionStore(db);
+  const service = new ScheduledThreadActionService({
+    registry: Object.assign(owner.desktop.registry, { prepareReviewRequest: prepare, publishLocalEvent: vi.fn() }),
+    store, ownerId: "isolated-scheduler", now: () => 100,
+  });
+  Object.assign(owner.desktop, { scheduledAction: async (id: string) => service.get(id) });
+  Object.assign(owner.desktop.backend, {
+    createScheduledThreadAction: service.create.bind(service), updateScheduledThreadAction: service.update.bind(service),
+    listScheduledThreadActions: async (input: typeof thread) => service.list(input),
+  });
+  const review = { target: { type: "pullRequest", url }, runMode: "codex-sub-agent" } as const;
+  const { action } = await backend.createScheduledThreadAction({
+    ...thread, kind: "review", review, scheduledFor: 3000, displayText: "Review PR",
+  });
+  expect(action).toEqual(store.get(action.id));
+  expect(action.review?.target).toEqual({ ...review.target, snapshot });
+  expect(prepare).toHaveBeenCalledOnce();
+  const file = { id: "file", label: "image.txt", path: "/fixture/image.txt",
+    originalInput: { type: "localFile", path: "/fixture/image.txt", name: "image.txt" } } as const;
+  const create = { ...thread, kind: "turn" as const, scheduledFor: 4000, displayText: "Next",
+    turn: { input: [{ type: "text" as const, text: "Next" }] }, fileAttachments: [file] };
+  const turn = await backend.createScheduledThreadAction(create);
+  expect(turn.action.fileAttachments).toEqual([file]);
+  expect(turn.action).toEqual(store.get(turn.action.id));
+  const images = Array.from({ length: 8 }, (_, index) => ({
+    id: "image-" + index, size: 30000, name: "image", type: "image/png", url: "x".repeat(30000),
+  }));
+  const largeTurn = { input: [{ type: "text" as const, text: "x".repeat(16000) }] };
+  const stable = await backend.updateScheduledThreadAction({ id: turn.action.id, turn: largeTurn });
+  await expect(backend.updateScheduledThreadAction({ id: turn.action.id, imageAttachments: images })).rejects.toThrow();
+  expect(store.get(turn.action.id)).toEqual(stable.action);
+  await expect(backend.createScheduledThreadAction({ ...create, fileAttachments: Array(33).fill(file) })).rejects.toThrow();
+  expect(service.list(thread).actions).toHaveLength(2);
   expect(legacy).not.toHaveBeenCalled();
 });

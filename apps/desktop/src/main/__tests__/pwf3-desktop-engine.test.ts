@@ -26,6 +26,7 @@ import { pullDesktopMarkdown } from "../federation/federation-file-pull";
 import { snapshotPwf3Telemetry } from "../federation/pwf3-telemetry";
 import { ThreadOrigins } from "../federation/pwf3-thread-origins";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
+import { revision } from "../federation/pwf3-desktop-domain-adapter";
 import { network, legacyClient } from "./helpers/pwf3-desktop-network";
 import * as factoryStorage from "../storage/factory-admission-storage";
 import * as events from "../federation/pwf3-desktop-event-publisher";
@@ -1801,4 +1802,75 @@ it.each([false, true])("captures shutdown and update before following native lif
   expect(failed).not.toHaveBeenCalled();
   expect(legacy).not.toHaveBeenCalled();
   for (const sub of subscriptions) sub.suspend();
+});
+
+it.each([false, true])("accepts only a direct pinned peer's own role declaration and assignment (routed %s)", async routed => {
+  const { viewer, owner, legacy, client, last } = await network(routed, false, undefined, undefined, undefined, true);
+  const membership = vi.fn(async () => "contained" as const);
+  const peerPolicy = vi.fn(async () => true);
+  owner.desktop.adminHost = { membership, peerPolicy };
+  const direct = viewer.engine.peerRoles("owner");
+  if (routed) {
+    expect(direct).toBeUndefined();
+  } else {
+    expect(direct).toBeDefined();
+    const measured = await measureSqliteWrites(async () => {
+      expect(await direct!.declare("full")).toBe("contained");
+      await direct!.assign("contained");
+    });
+    expectSqliteWriteBudget({
+      scenario: "native-peer-role-exchange",
+      note: "One direct native membership declaration and one assignment with owner receipts",
+      writes: measured.writes,
+    });
+    expect(membership).toHaveBeenCalledWith({ peerId: "viewer", member: true, declaredRole: "full" }, "viewer");
+    expect(peerPolicy).toHaveBeenCalledWith(expect.objectContaining({ peerId: "viewer", assignedRole: "contained" }), "viewer");
+  }
+  await expect(client.command({
+    owner: "owner", tag: "admin.membership", target: { owner: "owner" }, requestId: "invalid-declaration",
+    createdAtMs: BigInt(Date.now()), payloadHash: new Uint8Array(32),
+    typedInput: { peerId: routed ? "viewer" : "another", member: true, declaredRole: "full" },
+  })).rejects.toThrow();
+  if (direct) {
+    // A different request ID cannot reuse the same sequence to undo a
+    // newer assignment, or transfer an assignment from another session.
+    for (const [sequence, binding] of [[1, last.client.sessionBindingId!], [2, Buffer.alloc(32)]] as const) {
+      const accepted = await client.dispatch({
+        tag: "admin.peerPolicy", target: { owner: "owner" }, requestId: "stale-" + sequence, createdAtMs: BigInt(Date.now()),
+        typedInput: { peerId: "viewer", role: last.client.role, sequence, assignedRole: "full",
+          revision: revision([binding, sequence, "full"]) },
+      }).then(receipt => receipt.outcome === "completed", () => false);
+      expect(accepted).toBe(false);
+    }
+    viewer.routes.set("owner", "gateway");
+    expect(viewer.engine.peerRoles("owner")).toBeUndefined();
+    await expect(direct.assign("full")).rejects.toThrow();
+    viewer.routes.set("owner", "owner");
+    last.disconnect();
+    await expect(direct.assign("full")).rejects.toThrow();
+    expect(peerPolicy).toHaveBeenCalledTimes(1);
+  }
+  expect(membership).toHaveBeenCalledTimes(routed ? 0 : 1);
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it("ignores a delayed role declaration reply after a direct peer reconnects", async () => {
+  const { viewer, owner, first, reconnect, legacy } = await network(false, false, undefined, undefined, undefined, true);
+  const membership = vi.fn().mockResolvedValueOnce("full").mockResolvedValueOnce("contained");
+  owner.desktop.adminHost = { membership };
+  const installed: string[] = [];
+  const declare = async () => {
+    const role = await viewer.engine.peerRoles("owner")!.declare("full");
+    if (role) installed.push(role);
+  };
+  const held = first.holdReply();
+  const pending = declare().catch(() => undefined);
+  const deliver = await held;
+  await reconnect();
+  await declare();
+  deliver();
+  await pending;
+  expect(installed).toEqual(["contained"]);
+  expect(membership).toHaveBeenCalledTimes(2);
+  expect(legacy).not.toHaveBeenCalled();
 });

@@ -272,13 +272,25 @@ const attribution = row({
   sourceThread: opt(row({ backend: nativeBackend, threadId: id, messageId: opt(id), turnId: opt(id), rootTurnId: opt(id), title: opt(label) })),
   threadTodo: opt(row({ id, title: opt(label) })),
 });
-const scheduledReview = row({
+const scheduledReview = {
   target: reviewTarget, delivery: opt(one("inline", "detached")), cwd: opt(text(4096, 1)),
   runMode: opt(one("codex-sub-agent", "pwragent-sub-agent", "claude-code-review")),
   afterReview: opt(one("auto-fix", "wait")), reviewBackend: opt(nativeBackend), model: opt(id),
   serviceTier: opt(id), reasoningEffort: opt(id), fastMode: opt(bool), messagingSource: opt(reviewSource),
   todo: opt(row({ id, allowOpenItems: opt(bool) })), draftText: opt(body),
-});
+};
+// Only the owner can capture a review. The write grammar deliberately
+// accepts URL references without a caller-supplied repository snapshot.
+const capturedReview = {
+  url: text(4096, 1),
+  snapshot: opt(row({
+    pullRequest: row({ provider: id, org: id, repo: id, number: u32, url: text(4096, 1), title: opt(body),
+      headRefName: opt(label), baseRefName: opt(label) }),
+    baseCommit: id, headCommit: id, mergeBaseCommit: id, capturedAt: u53, changedPaths: opt(array(text(4096), 500)),
+  })),
+};
+const scheduledReadTarget = union(reviewTarget, row({ type: lit("pullRequest"), ...capturedReview }),
+  row({ type: lit("pullRequests"), pullRequests: array(row(capturedReview), 32, 1) }));
 const scheduleKind = one("turn", "review", "notification");
 const scheduleOrigin = one("desktop", "messaging", "agent");
 const scheduleContent = {
@@ -290,9 +302,16 @@ const scheduleContent = {
     fastMode: opt(bool), messageOrigin: opt(attribution), reviewFix: opt(bool),
     steerFallbackInputSource: opt(one("desktop", "federation")),
   })),
-  review: opt(scheduledReview),
-  fileAttachments: opt(array(row({ id, label, path: label }), 32)),
-  imageAttachments: opt(array(row({ id, name: label, type: id, url: body, height: opt(u53), width: opt(u53), size: u53 }), 32)),
+  review: opt(row(scheduledReview)),
+  fileAttachments: opt(array(row({ id, label, path: text(4096),
+    originalInput: opt(row({ type: lit("localFile"), path: text(4096), name: opt(label), mimeType: opt(id),
+      sizeBytes: opt(u53), textPreview: opt(body), textPreviewTruncated: opt(bool),
+      pdfRenderProfile: opt(one("low", "medium", "high", "actual")) })),
+  }), 32)),
+  imageAttachments: opt(array(row({ id, name: label, type: id, url: body, height: opt(u53), width: opt(u53), size: u53,
+    originalInput: opt(union(row({ type: lit("localImage"), path: text(4096), name: opt(label) }),
+      row({ type: lit("image"), url: body, name: opt(label) }))),
+  }), 32)),
 };
 const scheduleWrite = union(
   row({ operation: lit("create"), kind: scheduleKind, origin: opt(scheduleOrigin), manualReleaseRequired: opt(bool),
@@ -302,7 +321,7 @@ const scheduleWrite = union(
 const scheduleAction = row({
   id, backend: nativeBackend, threadId: id, kind: scheduleKind, origin: scheduleOrigin,
   status: one("held", "scheduled", "dispatching", "queued", "started", "cancelled", "failed"),
-  scheduledFor: u53, displayText: body, ...scheduleContent,
+  scheduledFor: u53, displayText: body, ...scheduleContent, review: opt(row({ ...scheduledReview, target: scheduledReadTarget })),
   notification: opt(row({ title: label, body, urgency: one("normal", "high"),
     link: opt(union(row({ kind: lit("url"), url: label }), row({ kind: lit("file"), path: label }))) })),
   queueEntryId: opt(id), turnId: opt(id), errorMessage: opt(body), manualReleaseRequired: opt(bool),
@@ -785,14 +804,15 @@ const threadFilter = row({ state: opt(id), reactions: opt(reactions), states: op
 // searches keep their original literal matching, schema and operation IDs.
 const attention = one(...NAVIGATION_ATTENTION_SCOPES);
 const gitFilter = one(...NAVIGATION_GIT_FILTER_KINDS);
+export const rankedThreadFilter = row({
+  state: opt(attention), reactions: opt(reactions),
+  states: opt(row({ include: opt(array(attention, 32)), exclude: opt(array(attention, 32)) })),
+  git: opt(row({ include: opt(array(gitFilter, 32)), exclude: opt(array(gitFilter, 32)) })),
+});
 const searchFilters = row({
   backend: opt(id), includeArchived: opt(bool), dateRange: opt(row({ from: opt(u53), to: opt(u53) })),
   projectKeys: opt(array(id, 100)), directoryIds: opt(array(id, 100)), directoryPaths: opt(array(text(4096), 100)),
-  models: opt(array(id, 100)), threadFilter: opt(row({
-    state: opt(attention), reactions: opt(reactions),
-    states: opt(row({ include: opt(array(attention, 32)), exclude: opt(array(attention, 32)) })),
-    git: opt(row({ include: opt(array(gitFilter, 32)), exclude: opt(array(gitFilter, 32)) })),
-  })),
+  models: opt(array(id, 100)), threadFilter: opt(rankedThreadFilter),
 });
 const searchModes = { contentMode: one("metadata", "available", "required"), semanticMode: one("disabled", "available", "required") };
 const searchScope = one(...THREAD_SEARCH_SCOPE_NAMES);
@@ -1078,9 +1098,12 @@ function buildQueries() {
     })),
     "search.metadata": metadata(row({
       query: label, limit, backend: opt(id), includeArchived: opt(bool), projectKeys: opt(array(id, 100)),
-      updatedAfter: opt(u64), updatedBefore: opt(u64), threadFilter: opt(threadFilter), jump: opt(lit(true)),
+      updatedAfter: opt(u64), updatedBefore: opt(u64), threadFilter: opt(threadFilter), jump: opt(lit(true)), rankedMetadata: opt(lit(true)),
     }), row({ threads: array(fullRow, 200), totalCount: u32, truncated: bool,
       jumpResults: opt(row({ results: array(navigationSummary, 50), incomplete: opt(bool), notes: opt(array(body, 100)) })),
+      matches: opt(array(row({ id, source: nativeBackend, title: label, ...summaryFields,
+        summary: opt(body), isPinned: opt(bool), archiveRetentionStartedAt: opt(u53), archiveRetentionProtectedReason: opt(label),
+      }), 200)),
     })),
     "files.resolve": query(2, 257n)(row({ thread: threadKey, references: array(text(4096, 1), 100, 1) }),
       row({ files: array(row({ reference: text(4096, 1), path: text(4096, 1), line: opt(u32), endLine: opt(u32),
@@ -1620,8 +1643,12 @@ function buildCommands() {
     "admin.intake": host(ownerTarget, row({ peerId: peer, intake: opt(row({
       requestId: id, request: body, directoryKey: opt(label), input: opt(body),
     })), resources: opt(resources) }), row({ revision, intakeResult: opt(intakeResult) })),
-    "admin.peerPolicy": host(ownerTarget, access),
-    "admin.membership": host(ownerTarget, row({ peerId: peer, member: bool })),
+    "admin.peerPolicy": host(ownerTarget, row({
+      peerId: peer, role: one(...Object.values(PeerRole)), revision,
+      assignedRole: opt(one("full", "contained")), sequence: opt(u53),
+    })),
+    "admin.membership": host(ownerTarget, row({ peerId: peer, member: bool, declaredRole: opt(one("full", "contained")) }),
+      row({ revision, assignedRole: opt(one("full", "contained")) })),
     "outpost.modelSync": host(ownerTarget, row({
       backend: id, model: id, effort: opt(id), providers: opt(array(row({
         id, name: label, port: integer(1, 65535), placeholder: label, models: opt(array(id, 512)),
@@ -2047,7 +2074,7 @@ function buildRegistry() {
     if (tag === "thread.admission" || tag === "search.metadata") {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
         "ownerAdmission" in selector ? { profileVersion: 5, requiredGrantScopes: q.mask | 2048n }
-          : "jump" in selector ? { profileVersion: 5 } : {});
+          : "jump" in selector || "rankedMetadata" in selector ? { profileVersion: 5 } : {});
       continue;
     }
     if (tag === "navigation.workspace") {
@@ -2087,6 +2114,10 @@ function buildRegistry() {
       } : undefined;
     }
     register("command.dispatch", profileId, mask, dispatch, receipt, shared, v => {
+      if ((tag === "admin.membership" && "declaredRole" in v.typedInput)
+        || (tag === "admin.peerPolicy" && ("assignedRole" in v.typedInput || "sequence" in v.typedInput))) {
+        return { additionalProfiles: [[2, 5]] as const };
+      }
       if ("dependencyMutation" in v.typedInput || "reloadThread" in v.typedInput) {
         return { additionalProfiles: [...additionalProfiles, [2, 5] as const] };
       }

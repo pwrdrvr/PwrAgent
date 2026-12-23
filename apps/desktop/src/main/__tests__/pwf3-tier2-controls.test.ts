@@ -2,6 +2,11 @@ import { join } from "node:path";
 import type { AgentMemoryArgs, AgentMemoryRequest } from "@pwragent/shared/contracts/agent-memory";
 import { AgentMemoryStore } from "../app-server/agent-memory-store";
 import { expect, it, vi } from "vitest";
+import { mergeThreadPullRequestForPeer } from "../pr-status/thread-pull-request-merge-federation";
+import { mergeThreadPullRequest } from "../pr-status/thread-pull-request-merge";
+import { THREAD_DEPENDENCY_CONDITIONS, type ThreadDependencyCondition } from "@pwragent/shared/contracts/thread-dependencies";
+import { manageRemoteThreadDependencies, readFederationThreadDependenciesRequest, readRemoteDependencyTurn } from "../app-server/thread-dependencies-federation";
+import { searchFederatedThreadsOnOwner } from "../federation/federated-search-service";
 import { network } from "./helpers/pwf3-desktop-network";
 
 it.each([false, true])("binds approval evidence and steering to the owner request (routed %s)", async routed => {
@@ -677,5 +682,100 @@ it.each([false, true])("delivers complete workspace directories and typed ancest
   expect(result.entries[0].placement).toEqual(placement);
   await expect(backend.getNavigationQueryPage({ protocol: 2, consumer: "main-sidebar", pageSize: 1,
     query: { kind: "directory", directoryKey: directory.key } })).rejects.toThrow();
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("keeps summary-only metadata hits and owner ranking at the page limit (routed %s)", async routed => {
+  const { backend, owner, first, legacy } = await network(routed);
+  const hit = { id: "t", title: "Unrelated", titleSource: "explicit", source: "codex", linkedDirectories: [],
+    projectKey: "proj", summary: "unique phrase", isPinned: true, updatedAt: 30 } as const;
+  const listThreads = vi.fn(async () => ({ backend: "all" as const, fetchedAt: 45, threads: [
+    { ...hit, linkedDirectories: [] }, { ...hit, linkedDirectories: [], id: "earlier", updatedAt: 27 },
+    { ...hit, linkedDirectories: [], id: "other", projectKey: "ignored" },
+  ] }));
+  Object.assign(owner.desktop.backend, { searchFederatedThreads: searchFederatedThreadsOnOwner.bind(null, { listThreads }) });
+  const query = { query: "unique", limit: 1, backend: "codex" as const, updatedAfter: 25, projectKeys: ["proj"] };
+  expect(await backend.searchFederatedThreads(query)).toMatchObject({ threads: [hit], totalCount: 2, truncated: true });
+  expect(listThreads).toHaveBeenCalledTimes(1);
+  first.revoke();
+  await expect(backend.searchFederatedThreads(query)).rejects.toThrow();
+  expect(listThreads).toHaveBeenCalledTimes(1);
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("rechecks forge freshness and owner merge holds before submitting squash (routed %s)", async routed => {
+  const { backend, owner, viewer, gateway, legacy } = await network(routed);
+  for (const node of [owner, viewer, gateway]) node?.caps.push("thread_git_actions_v1", "thread_pull_request_merge_v1");
+  const thread = { backend: "codex", threadId: "t" } as const;
+  const url = "https://github.com/p/r/pull/8";
+  const request = { ...thread, url, method: "squash" } as const;
+  const pr = { provider: "github.com", org: "p", repo: "r", number: 8, headSha: "a", baseSha: "b",
+    viewerCanMerge: true, checkState: "passing", mergeState: "mergeable", lifecycleState: "open" };
+  const snapshot = { ...thread, provider: "github.com", prs: [pr], ghAvailable: true };
+  const refresh = vi.fn(async (): Promise<object> => snapshot);
+  const submit = vi.fn(async () => ({ summary: "Merged #8", mergedUrl: url }));
+  let held = false;
+  Object.assign(owner.desktop.backend, {
+    readThreadPullRequestMergeV1: async () => ({ fallback: "squash" }), refreshThreadPullRequests: refresh,
+    mergeThreadPullRequestV1: (input: unknown, options: { expectedHeadSha?: string }) =>
+      mergeThreadPullRequestForPeer(input, owned => mergeThreadPullRequest({
+        readThreadPullRequestUrls: () => [url], readPreference: async () => ({}), defaultMethod: () => "squash",
+        resolveCwd: async () => undefined, assertNotHeld: () => { if (held) throw new Error("Wait for owner"); },
+        merge: submit, refresh: async () => undefined,
+      }, owned, options)),
+  });
+  for (const stale of [{ shortCircuited: true }, { refreshStarted: false }, { skippedReason: "no_refresh_context" },
+    { provider: "gitlab.com" }, { prs: [{ ...pr, headSha: "next" }] }]) {
+    refresh.mockResolvedValueOnce(snapshot).mockResolvedValueOnce({ ...snapshot, ...stale });
+    expect(await backend.mergeThreadPullRequestV1(request)).toMatchObject({ ok: false });
+  }
+  held = true;
+  expect(await backend.mergeThreadPullRequestV1(request)).toEqual({ ok: false, message: "Wait for owner" });
+  expect(submit).not.toHaveBeenCalled();
+  held = false;
+  expect(await backend.mergeThreadPullRequestV1(request)).toMatchObject({ ok: true, summary: "Merged #8" });
+  expect(submit).toHaveBeenCalledWith(expect.objectContaining({ expectedHeadSha: "a", method: "squash" }), thread);
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("preserves threadless dependency evidence and qualifies peer waits and turns (routed %s)", async routed => {
+  const { backend, viewer, gateway, owner, legacy } = await network(routed);
+  for (const node of [viewer, gateway, owner]) node?.caps.push("thread_dependencies_v1", "thread_dependency_turns_v1", "event_subscriptions");
+  const thread = { backend: "codex", threadId: "t" } as const;
+  const target = { scope: "remote", instanceId: "owner" } as const;
+  const runtime = {
+    connectedPeerTargets: () => [], remoteTargetSupportsCapability: () => true, remoteBackend: () => backend,
+    connectedOwnerGrants: () => viewer.caps,
+  };
+  const conditions: ThreadDependencyCondition[] = THREAD_DEPENDENCY_CONDITIONS.map(when => {
+    const external = { backend: thread.backend, threadId: "", when };
+    switch (when) {
+      case "ci_run": return { ...external, ciRun: { url: "https://github.com/p/r/actions/runs/9" } };
+      case "resource_checkout": return { ...external, resourceCheckout: { resourceId: "cpu", requestKey: "item" } };
+      case "local_file": return { ...external, localFile: { path: "/fixture/ready", since: 5 } };
+      case "marked_done": return { ...external, subject: "ready" };
+      default: return { ...thread, when };
+    }
+  });
+  const dependency = { ...thread, id: "wait", conditions, mode: "all", onFailure: "wait", status: "waiting", createdAt: 9, updatedAt: 10,
+    evidence: conditions.map(condition => ({ condition, state: "waiting", reason: "pending", observedAt: 10 })) };
+  const result = { dependencies: [dependency], peerDependents: [
+    { dependency, owner: { scope: "local" } }, { dependency, owner: { scope: "remote", instanceId: "viewer" } },
+  ] };
+  const read = vi.fn(async (input: unknown) => {
+    const owned = readFederationThreadDependenciesRequest(input);
+    if (owned?.action === "list") return result;
+    if (owned?.action === "read_turn") return { dependencies: [], turnSnapshot: { turns: [{ id: "a", status: "completed" }] } };
+    throw new Error("Unexpected owner operation");
+  });
+  Object.assign(owner.desktop.backend, { manageThreadDependencies: read });
+  const list = await manageRemoteThreadDependencies({ ...thread, action: "list", includeHistory: true }, target, "viewer", runtime);
+  expect(list.dependencies).toEqual([dependency]);
+  expect(list.peerDependents?.map(peer => peer.owner)).toEqual([target, { scope: "local" }]);
+  const condition = { ...thread, when: "turn_completed", target, turnId: "a" } as const;
+  expect(await readRemoteDependencyTurn(runtime, condition, true, ["a"])).toEqual({ turns: [{ id: "a", status: "completed" }] });
+  owner.caps.splice(owner.caps.indexOf("thread_dependency_turns_v1"), 1);
+  await expect(readRemoteDependencyTurn(runtime, condition)).rejects.toThrow();
+  expect(read).toHaveBeenCalledTimes(2);
   expect(legacy).not.toHaveBeenCalled();
 });

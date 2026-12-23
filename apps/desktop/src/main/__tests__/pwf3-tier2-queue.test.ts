@@ -38,3 +38,26 @@ it.each([false, true])("uses the observed owner revision and preserves FIFO resu
   expect(await backend.releaseQueuedTurn({ queueEntryId: "gone" })).toEqual({ queueEntryId: "gone", disposition: "not_found" });
   expect(legacy).not.toHaveBeenCalled();
 });
+
+it.each([false, true])("rejects an unrepresentable FIFO receipt before moving an entry (routed %s)", async routed => {
+  const { backend, owner, viewer, gateway, legacy } = await network(routed);
+  for (const node of [owner, gateway, viewer]) node?.caps.push("turn_queue_reorder");
+  const thread = { backend: "codex", threadId: "owned" };
+  const rows = Array.from({ length: 4097 }, (_, position) => ({
+    ...thread, queueEntryId: String(position), position: position + 1, origin: "agent", createdAt: 12, displayText: "ready",
+  }));
+  const move = vi.fn(async (input, guard) => {
+    guard(thread);
+    return { queueEntryId: input.queueEntryId, queueEntryIds: rows.map(row => row.queueEntryId), disposition: "unchanged" };
+  });
+  Object.assign(owner.desktop.registry, {
+    locateQueuedEntry: () => ({ thread }), getQueuedTurnsForThread: () => rows, moveQueuedTurn: move,
+  });
+  const request = { queueEntryId: "0", beforeQueueEntryId: "1" };
+  await expect(backend.moveQueuedTurn(request)).rejects.toThrow();
+  expect(move).not.toHaveBeenCalled();
+  rows.pop();
+  expect((await backend.moveQueuedTurn(request)).queueEntryIds).toEqual(rows.map(row => row.queueEntryId));
+  expect(move).toHaveBeenCalledOnce();
+  expect(legacy).not.toHaveBeenCalled();
+});

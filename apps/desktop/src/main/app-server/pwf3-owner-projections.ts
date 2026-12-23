@@ -444,6 +444,16 @@ export async function describeThread(owner: AuthorizedInventory, request: Descri
   return result;
 }
 
+export function scheduledRow(action: ScheduledThreadAction) {
+  const { id, kind, status, scheduledFor, displayText, review } = action;
+  const target = review?.target;
+  const projected = target?.type === "commit" && target.title === null
+    ? { ...action, review: { ...review, target: { ...target, title: undefined } } } : action;
+  return collections[Id.SCHEDULED_ACTIONS].item.parse(defined({
+    id, kind, status, scheduledTime: BigInt(scheduledFor), displayText: displayText.slice(0, 512), action: projected,
+  }), "encode", []).wire;
+}
+
 export function queueRow(entry: ThreadQueuedTurnSummary) {
   const { queueEntryId, origin, displayText, createdAt, position, paused, model, manualReleaseRequired, holdReason,
     pauseRevision, concurrencyWait, title } = entry;
@@ -700,11 +710,7 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
     signal.throwIfAborted();
     owner.authorizeDetail?.();
     function* rows() {
-      for (const action of actions) {
-        const { id, kind, status, scheduledFor, displayText } = action;
-        yield schema.item.parse(defined({ id, kind, status, scheduledTime: BigInt(scheduledFor),
-          displayText: displayText.slice(0, 512), action }), "encode", []).wire;
-      }
+      for (const action of actions) yield scheduledRow(action);
     }
     return projectCollection(rows(), seq, undefined, { scope, metadata: scheduleMetadata.parse(defined(metadata), "encode", []).wire });
   }
@@ -782,7 +788,10 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
         if (item.type !== "file") return item;
         const { data, ...fields } = item;
         if (data.length > 43692) throw Object.assign(new Error("Queue file exceeds page"), { code: WireErrorCode.ERR_ITEM_TOO_LARGE });
-        return { ...fields, content: Buffer.from(data, "base64") };
+        const content = Buffer.from(data, "base64");
+        if (content.length > 32768) throw Object.assign(new Error("Queue file exceeds page"), { code: WireErrorCode.ERR_ITEM_TOO_LARGE });
+        if (content.toString("base64") !== data) return unavailable();
+        return { ...fields, content };
       });
       const { contentHash, imageParts, messageOrigin } = data;
       const provenance = messageOrigin && {

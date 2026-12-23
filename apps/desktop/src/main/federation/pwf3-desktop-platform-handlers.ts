@@ -320,7 +320,7 @@ export interface DesktopPlatformServices extends DesktopServices {
     name(input: Input<"admin.name">, caller: Write): Promise<NonNullable<Result<"admin.name">["entries"]>>;
     intake(input: import("@pwragent/shared/contracts/star-map").StarMapIntakeRequest, caller: Write): Promise<NonNullable<Result<"admin.intake">["intakeResult"]>>;
     peerPolicy: Change<Input<"admin.peerPolicy">>;
-    membership: Change<Input<"admin.membership">>;
+    membership(input: Input<"admin.membership">, caller: Write): Promise<boolean | "full" | "contained">;
   };
   outpost?: {
     modelSync?(input: Input<"outpost.modelSync">, caller: Write): Promise<boolean | NonNullable<Result<"outpost.modelSync">["sync"]>>;
@@ -531,6 +531,8 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
     },
     async searchMetadata(s, c) {
       const result = await d.searchMetadata?.(s, c) ?? reject(E.ERR_PROFILE_UNSUPPORTED);
+      if (s.rankedMetadata && (!result.matches || result.threads.length || result.matches.length > s.limit
+        || result.matches.length > result.totalCount || result.matches.some(item => s.backend && s.backend !== "all" && item.source !== s.backend))) reject();
       if (result.threads.length > s.limit || result.threads.length > result.totalCount
         || result.threads.some(item => s.backend && s.backend !== "all" && item.backend !== s.backend)) reject();
       return result;
@@ -933,7 +935,12 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
   function destination(t: ThreadKey, input: Input<"queue.reorder">) {
     const rows = queued(t, input);
     if (!rows) return;
-    if (input.queueOptions) return { queueEntryId: input.queueEntryId, beforeQueueEntryId: input.queueOptions.beforeQueueEntryId };
+    if (input.queueOptions) {
+      // A successful move returns the complete order. Refuse before the
+      // mutation and recheck inside the registry guard after lock waits.
+      if (rows.length > 4096) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
+      return { queueEntryId: input.queueEntryId, beforeQueueEntryId: input.queueOptions.beforeQueueEntryId };
+    }
     if (input.position >= rows.length) return;
     const before = rows.filter(row => row.queueEntryId !== input.queueEntryId)[input.position];
     return { queueEntryId: input.queueEntryId, beforeQueueEntryId: before?.queueEntryId };
@@ -1594,7 +1601,11 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       return { ...completed, result: { revision: revision(intakeResult), intakeResult } };
     },
     adminPeerPolicy: (_, i, c, w) => confirm(host.peerPolicy(i, { ...c, ...w })),
-    adminMembership: (_, i, c, w) => confirm(host.membership(i, { ...c, ...w })),
+    async adminMembership(_, input, c, w) {
+      const assignedRole = await host.membership(input, { ...c, ...w });
+      if (typeof assignedRole === "boolean") return assignedRole ? completed : failed;
+      return { ...completed, result: { revision: revision([input.peerId, assignedRole]), assignedRole } };
+    },
     async outpostModelSync(_, i, c, w) {
       const sync = await d.outpost!.modelSync!(i, { ...c, ...w });
       if (typeof sync === "boolean") return sync ? completed : failed;

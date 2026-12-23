@@ -1,5 +1,5 @@
 import { backend } from "./pwf3-navigation-fields";
-import { array, bool, enumeration as one, integer, literal as lit, optional as opt, struct as row,
+import { array, bool, enumeration as one, integer, literal as lit, optional as opt, refine, struct as row,
   text, u32, u53, union, type Schema } from "./pwf3-schema";
 import type { ManageThreadDependenciesResponse, ThreadDependency } from "./thread-dependencies";
 
@@ -14,15 +14,19 @@ const failure = row({
   turnId: id, message: body, category: one("refusal", "error"), occurredAt: opt(u53),
   errorCode: opt(union(label, integer(-2147483648, 2147483647))), codexErrorInfo: opt(body), httpStatusCode: opt(u32),
 });
-const condition = row({
-  ...thread, when: one("turn_completed", "pr_attached", "ci_passed", "pr_merged", "pr_terminal", "marked_done",
+// External waits use the empty thread ID. A registration itself and a
+// condition on another thread must still identify a real thread.
+const condition = refine(row({
+  backend, threadId: text(1024), when: one("turn_completed", "pr_attached", "ci_passed", "pr_merged", "pr_terminal", "marked_done",
     "compaction_completed", "ci_run", "local_file", "resource_checkout", "merge_build"),
   turnId: opt(id), prUrl: opt(label), headSha: opt(id), title: opt(label), subject: opt(label), target: opt(remote),
   ciRun: opt(row({ url: label, on: opt(array(one("approval_gate", "job_failed", "finished"), 3)),
     environments: opt(array(label, 8)) })),
   localFile: opt(row({ path: label, since: u53, exitPath: opt(label) })),
   resourceCheckout: opt(row({ resourceId: id, requestKey: id })),
-});
+}), "dependency subject", value => !!value.threadId || (value.when === "marked_done" && !!value.subject)
+  || (value.when === "ci_run" && !!value.ciRun) || (value.when === "local_file" && !!value.localFile)
+  || (value.when === "resource_checkout" && !!value.resourceCheckout));
 const observation = {
   error: opt(body), errorCode: opt(id), errorChecks: opt(u32), failingSince: opt(u53), checkedAt: u53,
 };

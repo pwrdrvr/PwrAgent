@@ -164,7 +164,7 @@ import type {
 } from "@pwragent/shared/contracts/thread-git-actions";
 
 /** A peer's PR card merge: `gh pr merge` (60s) plus merge-queue reads. */
-const MERGE_THREAD_PULL_REQUEST_TIMEOUT_MS = 180_000;
+export const MERGE_THREAD_PULL_REQUEST_TIMEOUT_MS = 180_000;
 // Each covers the owner's own worst case, so a viewer never reports a switch
 // or a push as failed while the owner is still running it. The owner gives
 // each Git read 15s and each write 120s (thread-git-actions.ts).

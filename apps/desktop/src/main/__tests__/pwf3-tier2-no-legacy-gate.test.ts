@@ -112,3 +112,36 @@ it.each([false, true])("checks decoded desktop directory, history and raw resour
   expect(invalid).toEqual([]);
   expect(legacy).not.toHaveBeenCalled();
 });
+
+it.each([false, true])("publishes the latest directory every 100 ms under continuous churn (gateway %s)", async routed => {
+  const upserts = new Map<string, string[]>();
+  const { viewer, owner, gateway, legacy } = await network(routed, false, undefined, (to, from, frame) => {
+    if (frame.lane !== 1 || frame.frameType !== 8) return;
+    for (const row of readDelta(frame.payload).upserts) {
+      const path = from + "/" + to;
+      const seen = upserts.get(path) ?? [];
+      seen.push(row.displayName);
+      upserts.set(path, seen);
+    }
+  });
+  const hop = gateway ? "gateway" : "owner";
+  const expected: string[] = [];
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    for (let ms = 0; ms < 500; ms += 10) {
+      const label = "Owner " + ms;
+      const peers = [{ id: "owner", label, role: "client" as const, status: "connected" as const, capabilities: [] }];
+      owner.engine.update(gateway ? "gateway" : "viewer", peers);
+      gateway?.engine.update("viewer", peers);
+      await vi.advanceTimersByTimeAsync(10);
+      if (ms % 100 === 90) expected.push(label);
+      expect(upserts.get(hop + "/viewer") ?? []).toEqual(expected);
+      if (gateway) expect(upserts.get("owner/gateway") ?? []).toEqual(expected);
+    }
+    expect(viewer.engine.navigation(hop)?.directory?.peers.get("owner")?.displayName).toBe("Owner 490");
+    expect(upserts.size).toBe(routed ? 2 : 1);
+    expect(legacy).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});

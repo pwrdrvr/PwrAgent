@@ -3972,7 +3972,13 @@ export class DesktopFederationRuntime {
    * The reply is the role that peer assigns.
    */
   private declareMemberRole(peerId: string, capabilities: readonly string[]): void {
-    if (this.router?.getConnection(peerId)?.wireVersion === 3) return;
+    if (this.router?.getConnection(peerId)?.wireVersion === 3) {
+      const roles = this.application?.peerRoles(peerId);
+      if (roles) void roles.declare(configuredMemberRole()).then(assigned => {
+        if (assigned) this.recordAssignedRole(peerId, assigned);
+      }).catch(() => log.warn("Native member role declaration was not confirmed", { peerId }));
+      return;
+    }
     // A peer from before declarations can still say how it treats us.
     const declares = capabilities.includes("member_role_declaration_v1");
     if (!declares && !capabilities.includes("peer_roles_v1")) return;
@@ -4038,6 +4044,8 @@ export class DesktopFederationRuntime {
       });
     }
     if (connection?.wireVersion === 3) {
+      const roles = this.application?.peerRoles(peerId);
+      if (roles) void roles.assign(role).catch(() => log.warn("Native peer role notice was not confirmed", { peerId }));
       const port = this.application?.directoryPort(peerId);
       if (role === "contained") port?.retire();
       else if (this.isAuthorizedPeerDirectorySource(peerId)) port?.start();
@@ -7143,14 +7151,27 @@ export class DesktopFederationRuntime {
                     throw error;
                   }
                 },
-                shutdown: async ({ drainMs }, viewer) => {
-                  const authorized = () => pinnedGatewayOnOutpost() === viewer && this.nativeAdmins().has(viewer)
+                shutdown: async ({ drainMs }, viewer, current) => {
+                  const authorized = () => current() && pinnedGatewayOnOutpost() === viewer && this.nativeAdmins().has(viewer)
                     && this.peerRole(viewer) === "full" && router.getConnection(viewer)?.wireVersion === 3
                     && this.nativeUpdate.state !== "running";
                   return this.shutdown.scheduleDrain(drainMs, authorized, () => app.quit());
                 },
               },
               adminHost: {
+                membership: async (input, viewer) => {
+                  if (input.peerId !== viewer || !input.member || !input.declaredRole
+                    || router.getConnection(viewer)?.wireVersion !== 3) return false;
+                  // The existing declaration handler can narrow an enrolled
+                  // peer, but cannot elevate a contained member to full.
+                  const result = await this.receiveMemberRoleDeclaration(viewer, viewer, { role: input.declaredRole });
+                  return result.role;
+                },
+                peerPolicy: async (input, viewer) => {
+                  if (input.peerId !== viewer || !input.assignedRole || router.getConnection(viewer)?.wireVersion !== 3) return false;
+                  this.recordAssignedRole(viewer, input.assignedRole);
+                  return true;
+                },
                 shutdownState: async () => this.localShutdownState(),
                 updateState: async () => this.nativeUpdate,
                 hostPolicy: async () => {

@@ -1447,3 +1447,20 @@ it("reports partial coverage when an encrypted owner read outlives the gateway d
     vi.useRealTimers();
   }
 });
+
+it.each([false, true])("checks the decoded queue file bound and rejects malformed base64 (gateway %s)", async routed => {
+  const { reader } = await topology(routed);
+  const client = new Pwf3DesktopNavigation(reader, "owner");
+  const read = (data: string) => {
+    readQueued.mockResolvedValue({ queueEntryId: "q", contentHash: "owner", input: [
+      { type: "file", name: "queue.bin", mimeType: "application/octet-stream", data },
+    ] });
+    return client.queueEntry({ backend: "codex", threadId: "same", queueEntryId: "q", forEdit: true });
+  };
+  const exact = Buffer.alloc(32768, 0xa5).toString("base64");
+  const over = Buffer.alloc(32769, 0xa5).toString("base64");
+  expect(over.length).toBe(exact.length);
+  expect((await read(exact)).input).toMatchObject([{ data: exact }]);
+  await expect(read(over)).rejects.toThrow();
+  await expect(read("AA!!")).rejects.toThrow();
+});
