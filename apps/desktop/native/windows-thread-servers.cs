@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
+using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -13,8 +15,13 @@ public static partial class PwrAgentWindowsJobRunner
     private const int AF_INET6 = 23;
     private const int TCP_TABLE_OWNER_PID_LISTENER = 3;
     private const uint ERROR_INSUFFICIENT_BUFFER = 122;
+    private const uint ERROR_ACCESS_DENIED = 5;
+    private const uint ERROR_INVALID_PARAMETER = 87;
+    private const uint PROCESS_TERMINATE = 0x0001;
+    private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
     private const uint PROCESS_VM_READ = 0x0010;
     private const uint PROCESS_QUERY_INFORMATION = 0x0400;
+    private const uint STILL_ACTIVE = 259;
     private const uint MEM_COMMIT = 0x1000;
     // Fixed in 64-bit Windows since Vista: PEB.ProcessParameters, and
     // RTL_USER_PROCESS_PARAMETERS.Environment. A wrong value names no thread.
@@ -151,6 +158,36 @@ public static partial class PwrAgentWindowsJobRunner
         finally
         {
             if (table != IntPtr.Zero) Marshal.FreeHGlobal(table);
+        }
+    }
+
+    /// `--end-process PID STARTED`: ends that process, and never another one
+    /// that has its ID now. Windows keeps the ID while this handle is open.
+    private static int EndProcess(string[] arguments)
+    {
+        uint id = UInt32.Parse(arguments[1], CultureInfo.InvariantCulture);
+        long started = Int64.Parse(arguments[2], CultureInfo.InvariantCulture);
+        IntPtr process = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, id);
+        if (process == IntPtr.Zero)
+        {
+            int error = Marshal.GetLastWin32Error();
+            if (error == ERROR_INVALID_PARAMETER) return 0; // It has exited.
+            throw new Win32Exception(error);
+        }
+        try
+        {
+            long created, exited, kernel, user;
+            if (!GetProcessTimes(process, out created, out exited, out kernel, out user)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            if (created != started || TerminateProcess(process, 1)) return 0;
+            int error = Marshal.GetLastWin32Error();
+            // A process that is already exiting refuses it too.
+            uint code;
+            if (error == ERROR_ACCESS_DENIED && GetExitCodeProcess(process, out code) && code != STILL_ACTIVE) return 0;
+            throw new Win32Exception(error);
+        }
+        finally
+        {
+            CloseHandle(process);
         }
     }
 

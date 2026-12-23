@@ -142,7 +142,7 @@ All viewers and threads share one scan, at most every ten seconds.
 | --- | --- |
 | macOS | One `lsof`, about 50 ms. One `ps`, about 75 ms and 1 MB for 911 processes, only when an unfamiliar process listens |
 | Linux and Outposts | Reads `/proc`. Starts no process |
-| Windows | One helper start, about 58 ms for 42 listeners, and a second one only when an unfamiliar process listens |
+| Windows | One helper start, about 58 ms for 42 listeners. It returns the listeners and their processes together |
 
 At most six scans per minute, and none with no viewer. Opening or stopping
 needs a fresh scan, and requests that arrive together share one. A failed scan
@@ -156,7 +156,9 @@ machine's own operator always sees them and can stop them.
 **Stop Server** names the process ID and start time from the listing. The owner
 scans again and signals only if the same process, with the same start time,
 still listens on that port for that thread. Otherwise nothing is signalled. When
-the owner cannot check that a live process stopped listening, it says so. Windows
+the owner cannot check that a live process stopped listening, it says so. On
+Windows the helper checks the start time and ends the process through one open
+handle, because Windows soon gives a free process ID to another process. Windows
 has no `SIGTERM`, so there the server ends at once, without its own cleanup.
 
 ## Wire protocol v1

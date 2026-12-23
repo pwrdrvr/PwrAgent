@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { AGENT_CLI_ENV, threadProcessEnv } from "../child-process-env";
 import { ThreadServers } from "../federation/thread-servers";
 import { isProcessIdAlive } from "../process-tree";
+import { windowsJobLauncherPath } from "../windows-job-launcher-path";
 import { resolveWindowsBashShell } from "../windows-shell";
 
 const windows = process.platform === "win32";
@@ -57,6 +58,19 @@ describe("on this machine", () => {
     const owner = thread("codex", "background");
     const { port } = await serve(threadProcessEnv(owner), true);
     expect((await new ThreadServers().list(owner)).map((server) => server.port)).toEqual([port]);
+  });
+
+  it.runIf(windows)("ends a process only by the time it started", async () => {
+    const owner = thread("codex", "end");
+    const { pid } = await serve(threadProcessEnv(owner));
+    const end = (started: string) => spawnSync(windowsJobLauncherPath()!, ["--end-process", String(pid), started], { encoding: "utf8", windowsHide: true });
+    expect([end("1").status, isProcessIdAlive(pid)]).toEqual([0, true]);
+    const [server] = await new ThreadServers().list(owner);
+    const started = server!.serverId.split(":")[1]!;
+    expect(end(started).status).toBe(0);
+    await vi.waitFor(() => { expect(isProcessIdAlive(pid)).toBe(false); }, { timeout: 4000 });
+    // Ending one that has exited is not an error.
+    expect(end(started)).toMatchObject({ status: 0, stderr: "" });
   });
 
   it.runIf(windows)("lists what Claude ran, and neither Claude nor its MCP servers", async () => {

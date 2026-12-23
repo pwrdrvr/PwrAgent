@@ -26,6 +26,11 @@ are always set, because PwrAgent depends on the output they turn on. Each of
 the others is set only when the operator's environment has not set it, so an
 operator's `0` wins.
 
+It also drops an inherited `CLAUDE_CODE_CHILD_SESSION`, which a PwrAgent started
+from a Claude Code terminal has. Together with the `PWRAGENT_AGENT_CLI` that turns
+set, that variable tells a Claude command from an MCP server on Windows
+([Discovered servers](../../../docs/design/federation-services.md#discovered-servers)).
+
 Without `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR`, a `cd` inside the working
 directories carries into later Bash calls, and the model is never told where
 the shell is. Once it has moved, it guards every later command with an
