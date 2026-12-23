@@ -12,7 +12,7 @@ Read this before changing Factory placement, enrolment, availability, project bu
 | Does this machine accept new work now? | The machine itself | `[factory.availability]`, `factory-availability.ts` |
 | May a turn run on this worktree? | The worktree's owner, at every step | `factory-launch-authority.ts` |
 
-A manager can only ask. The owner applies the intersection of the shared grants and its own enrolment, and reports each missing grant with a reason. An enrolment names its managers, grants and spending limit. It reuses model costs that its operator already confirmed for another project on the same machine.
+A manager can only ask. The owner applies the intersection of the shared grants and its own enrolment, and reports each missing grant with a reason. An enrolment names its managers, grants and spending limit. It reuses model costs that its operator already confirmed for another project on the same machine. Spending limits, decision calls and automatic low-risk merging are not shared grants: the first two come from the enrolment and budget share, and the last stays with the operator of each machine.
 
 `factory_federation_v3` adds `backend.readFactoryPeerStatus` (`thread_navigation`), `backend.dispatchFactoryPeerThread` and `backend.configureFactoryPeer` (both `turn_control`). Contained callers are denied all three.
 

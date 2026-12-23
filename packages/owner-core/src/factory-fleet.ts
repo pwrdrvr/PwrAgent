@@ -1,10 +1,11 @@
 import type { FactoryPolicy } from "@pwragent/shared/factory-autopilot";
 import type {
+  FactoryFleetBlocker,
   FactoryFleetEnrollment,
+  FactoryFleetGrant,
   FactoryFleetRecord,
   FactoryFleetWorkflow,
 } from "@pwragent/shared/factory-fleet";
-import type { FactorySetupBlocker, FactorySetupGrant } from "@pwragent/shared/setup-proposal";
 
 /** Total order, so every machine settles on the same workflow whatever order updates arrive in. */
 export function compareFactoryFleetWorkflows(a: FactoryFleetWorkflow, b: FactoryFleetWorkflow): number {
@@ -31,11 +32,11 @@ function compareText(a: string, b: string): number {
 
 /** What an owner lets a manager put in force, and what stays with its operator. */
 export function splitFactoryFleetGrants(
-  wanted: readonly FactorySetupGrant[],
+  wanted: readonly FactoryFleetGrant[],
   enrollment: FactoryFleetEnrollment | undefined,
-): { allowed: FactorySetupGrant[]; withheld: FactorySetupBlocker[] } {
-  const allowed: FactorySetupGrant[] = [];
-  const withheld: FactorySetupBlocker[] = [];
+): { allowed: FactoryFleetGrant[]; withheld: FactoryFleetBlocker[] } {
+  const allowed: FactoryFleetGrant[] = [];
+  const withheld: FactoryFleetBlocker[] = [];
   for (const grant of new Set(wanted)) {
     if (enrollment?.grants.includes(grant)) allowed.push(grant);
     else withheld.push({ grant, reason: "This machine's operator has not allowed managers to set this." });

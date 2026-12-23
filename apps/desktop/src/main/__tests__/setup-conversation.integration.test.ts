@@ -1,3 +1,4 @@
+import type { SetupProposal, SetupProposalOperator } from "@pwragent/shared/setup-proposal";
 import { ResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -52,10 +53,11 @@ it("takes an ordinary MCP request through a durable one-use approval and reports
     localOnly: false, localThreadRefs: [], repositoryKey: "github.com/example/fixture",
     config: settings.read("factory"), modelPlan: () => ({ digest: "test", summaries: [], holds: [] }),
   });
+  let installedSkills: string[] = [];
   const engine = createFactorySetupReconciler({
     readRegisteredPolicy: async () => registered,
     environment: async () => environment(),
-    head: async () => "b".repeat(40), skills: async () => [],
+    head: async () => "b".repeat(40), skills: async () => installedSkills,
     async save({ assignment, revision, grants, decisionRevision, preserveTracking }) {
       await settings.write({ factory: { projectWorkflow: { projectKey, assignment } } }, ["factory"], {
         expectedFactoryRevision: revision, operatorGrants: grants, expectedDecisionRevision: decisionRevision,
@@ -104,9 +106,9 @@ it("takes an ordinary MCP request through a durable one-use approval and reports
     const proposals = await operator.list();
     expect(proposals).toHaveLength(1);
     const [pending] = proposals;
-    expect((await call("setup_request", { projectKey })).structuredContent).toEqual(pending);
+    expect((await call("setup_request", { projectKey })).structuredContent).toEqual({ ...pending, preview: expect.any(Object) });
     expect(await operator.list()).toEqual(proposals);
-    expect(request.structuredContent).toEqual(pending);
+    expect(request.structuredContent).toEqual({ ...pending, preview: expect.any(Object) });
     expect(pending!.plan.requiredGrants).toContain("pr_late");
     expect(registry.getNavigationPendingRequestThreadKeysByKind().approvalRequestThreadKeys.has("codex:" + threadId)).toBe(true);
     expect((await call("setup_request", { projectKey, action: "approve" })).isError).toBe(true);
@@ -165,24 +167,29 @@ it("takes an ordinary MCP request through a durable one-use approval and reports
     receipts = StateDb.open(dbPath);
     const restarted = connectOwner();
     expect(await restarted.decide({ ...decision, grants: [...decision.grants] })).toEqual(result);
-    expect((await call("setup_status", { proposalId: result.id })).structuredContent).toEqual(result);
+    expect((await call("setup_status", { proposalId: result.id })).structuredContent).toEqual({ ...result, preview: expect.any(Object) });
     expect((await call("setup_discover")).structuredContent).toMatchObject({ agent: result.agent });
     expect(start).toHaveBeenCalledTimes(2);
     expect(save).toHaveBeenCalledOnce();
     expect(wake).toHaveBeenCalledOnce();
     expect(codexClient.startTurnCalls).toHaveLength(2);
     expect(wake.mock.calls[0]![0]).toMatchObject({ ...identity, text: expect.stringContaining(result.id) });
+    // The remainder still offers a spending choice. Once it is open, checking again keeps the same request.
+    const reopened = await restarted.decide({ action: "refresh", id: result.id, version: result.version });
+    expect(reopened).toMatchObject({ version: 2, status: "blocked", approvedGrants: [], applied: { version: 1 } });
+    expect(await restarted.decide({ action: "refresh", id: result.id, version: 2 })).toEqual(reopened);
     // A queued report can run after the operator has requested a new plan.
-    const refreshed = await restarted.decide({ action: "refresh", id: result.id, version: result.version });
-    expect(refreshed.version).toBe(2);
+    installedSkills = ["model-based-bug-hunt"];
+    const refreshed = await restarted.decide({ action: "refresh", id: result.id, version: 2 });
+    expect(refreshed.version).toBe(3);
     receipts.close();
     receipts = StateDb.open(dbPath);
     connectOwner();
     const statusAt = (version: number) => call("setup_status", { proposalId: result.id, version });
-    expect((await statusAt(1)).structuredContent).toEqual(result);
-    expect((await statusAt(2)).structuredContent).toEqual(refreshed);
-    expect((await statusAt(3)).isError).toBe(true);
-    expect((await call("setup_status", { proposalId: result.id })).structuredContent).toEqual(refreshed);
+    expect((await statusAt(1)).structuredContent).toEqual({ ...result, preview: expect.any(Object) });
+    expect((await statusAt(3)).structuredContent).toEqual({ ...refreshed, preview: expect.any(Object) });
+    expect((await statusAt(4)).isError).toBe(true);
+    expect((await call("setup_status", { proposalId: result.id })).structuredContent).toEqual({ ...refreshed, preview: expect.any(Object) });
     expect(wake.mock.calls[0]![0].text).toContain("setup_status with proposalId " + result.id + " and version 1");
     expect(await registry.getThreadAgentMetadata(identity)).toBeUndefined();
   } finally {
@@ -191,6 +198,89 @@ it("takes an ordinary MCP request through a durable one-use approval and reports
     await registry.close();
     settings.dispose();
     receipts.close();
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it("marks a thread for approval only while its request holds a change the operator can approve", async () => {
+  const { dbPath, tempDir } = createTempStateDb("setup-approval-key-");
+  const db = StateDb.open(dbPath);
+  const registry = createDesktopBackendRegistry({
+    codexClient: new MockBackendClient({ threads: [] }), overlayStore: new SqliteOverlayStore(db), threadTitleGenerationService: null,
+  });
+  const listeners = new Set<() => void>();
+  let rows: SetupProposal[] = [];
+  const show = (blocked: SetupProposal["plan"]["requiredGrants"]) => {
+    rows = [{
+      id: "setup", version: 7, origin: { backend: "codex", threadId: "origin" }, agent: null, createdAt: 1,
+      expiresAt: Date.now() + 60_000, status: "blocked", approvedGrants: [],
+      plan: {
+        projectKey: "directory:/fixture", instanceId: "fixture", revision: "1", head: "a", changes: [],
+        requiredGrants: ["semi_auto", "open_ready_pr"], prerequisites: blocked.map((grant) => ({ grant, reason: "Missing" })),
+      },
+    }];
+    listeners.forEach((listener) => listener());
+  };
+  const waiting = () => registry.getNavigationPendingRequestThreadKeysByKind().approvalRequestThreadKeys.has("codex:origin");
+  const list = vi.fn(async () => rows);
+  registry.setupProposalOperator = {
+    subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener); },
+    list, decide: async () => { throw new Error("Nothing decides in this test."); },
+  } satisfies SetupProposalOperator;
+  try {
+    show(["semi_auto"]);
+    await vi.waitFor(() => expect(waiting()).toBe(true));
+    show(["semi_auto", "open_ready_pr"]);
+    await vi.waitFor(() => expect(waiting()).toBe(false));
+    // Resolving one input makes the request actionable again.
+    show(["open_ready_pr"]);
+    await vi.waitFor(() => expect(waiting()).toBe(true));
+  } finally {
+    registry.setupProposalOperator = undefined;
+    await registry.close();
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it.each([
+  ["pending", []], ["blocked", ["semi_auto"]], ["blocked", ["semi_auto", "open_ready_pr"]],
+] as const)("reads an unattended %s request again when it expires, with %j held", async (status, held) => {
+  const { dbPath, tempDir } = createTempStateDb("setup-expiry-timer-");
+  const db = StateDb.open(dbPath);
+  const registry = createDesktopBackendRegistry({
+    codexClient: new MockBackendClient({ threads: [] }), overlayStore: new SqliteOverlayStore(db), threadTitleGenerationService: null,
+  });
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  try {
+    const expiresAt = Date.now() + 60_000;
+    // The owner settles an overdue request, and tells its thread, only when it is read.
+    let settled = false;
+    const row: SetupProposal = {
+      id: "setup", version: 1, origin: { backend: "codex", threadId: "origin" }, agent: null, createdAt: 1, expiresAt, status,
+      approvedGrants: [],
+      plan: {
+        projectKey: "directory:/fixture", instanceId: "fixture", revision: "1", head: "a", changes: [],
+        requiredGrants: ["semi_auto", "open_ready_pr"], prerequisites: held.map((grant) => ({ grant, reason: "Missing" })),
+      },
+    };
+    registry.setupProposalOperator = {
+      subscribe: () => () => {},
+      list: async () => {
+        settled ||= Date.now() >= expiresAt;
+        return [settled ? { ...row, status: "expired" } : row];
+      },
+      decide: async () => { throw new Error("Nothing decides in this test."); },
+    } satisfies SetupProposalOperator;
+    await vi.advanceTimersByTimeAsync(59_000);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(settled).toBe(true);
+  } finally {
+    vi.useRealTimers();
+    registry.setupProposalOperator = undefined;
+    await registry.close();
     db.close();
     removeTempStateDbDir(tempDir);
   }

@@ -3,7 +3,7 @@ import type { FactoryAvailabilityPlan, FactoryAvailabilitySnapshot } from "./fac
 import type { FactoryPeerReachState } from "./factory-delivery-loop";
 import type { FactoryWorkHolder } from "./factory-dispatch";
 import type { FactoryProjectModelRole } from "./factory-workflow";
-import type { FactorySetupBlocker, FactorySetupGrant } from "./setup-proposal";
+import type { FactorySetupGrant } from "./setup-proposal";
 
 export const FACTORY_FEDERATION_V3_CAPABILITY = "factory_federation_v3" satisfies FederationCapability;
 
@@ -11,6 +11,23 @@ export const MAX_FACTORY_FLEET_REPOSITORIES = 50;
 export const MAX_FACTORY_FLEET_MANAGERS = 16;
 export const MAX_FACTORY_FLEET_MEMBERS = 32;
 export const MAX_FACTORY_FLEET_BUDGET_USD = 10_000;
+
+/**
+ * The settings a project can share across machines. The daily limit and decision
+ * calls come from each enrolment and budget share, and merging without the operator
+ * is allowed only on the machine that does it.
+ */
+export const factoryFleetGrants = [
+  "track_project", "pr_late", "route_jev", "observe_merge", "open_ready_pr", "repair_push", "semi_auto",
+] as const satisfies readonly FactorySetupGrant[];
+
+export type FactoryFleetGrant = typeof factoryFleetGrants[number];
+
+/** A wanted setting that is not in force on one machine. */
+export interface FactoryFleetBlocker {
+  grant: FactoryFleetGrant;
+  reason: string;
+}
 
 /**
  * What one repository should run on every enrolled machine.
@@ -26,7 +43,7 @@ export interface FactoryFleetWorkflow {
   /** Instances that run the project. The others only keep a copy of the request. */
   members: string[];
   /** Authorities the project wants. Leaving one out withdraws it where that is safe. */
-  grants: FactorySetupGrant[];
+  grants: FactoryFleetGrant[];
   /** Daily ceiling for the whole project, across machines. Zero forbids spending. */
   dailyBudgetUsd: number;
 }
@@ -54,7 +71,7 @@ export interface FactoryBudgetShare {
  */
 export interface FactoryFleetEnrollment {
   managers: string[];
-  grants: FactorySetupGrant[];
+  grants: FactoryFleetGrant[];
   /** Largest daily ceiling a manager can set for one project here. */
   dailySpendUsd: number;
   /** The operator's cost confirmation. It holds only while the model plan digest still matches. */
@@ -73,7 +90,7 @@ export interface FactoryFleetRecord {
   ownerProjectKey?: string;
   share?: FactoryBudgetShare;
   /** Authorities already put in force for this request. A later local change stands. */
-  settled?: FactorySetupGrant[];
+  settled?: FactoryFleetGrant[];
 }
 
 export interface FactoryFleetProjectStatus {
@@ -84,7 +101,7 @@ export interface FactoryFleetProjectStatus {
   desired?: FactoryFleetWorkflow;
   share?: FactoryBudgetShare;
   /** Wanted authorities, when the caller asked for them. `remaining` says what is missing and why. */
-  settings?: { applied: FactorySetupGrant[]; remaining: FactorySetupBlocker[] };
+  settings?: { applied: FactoryFleetGrant[]; remaining: FactoryFleetBlocker[] };
   spend: { day: string; usedUsd: number; limitUsd: number };
   /** Set when the machine could not read this project's own state. */
   error?: string;
@@ -175,7 +192,7 @@ export interface FactoryFleetSnapshot {
 export interface FactoryFleetWorkflowInput {
   repositoryKey: string;
   members: string[];
-  grants: FactorySetupGrant[];
+  grants: FactoryFleetGrant[];
   dailyBudgetUsd: number;
   /** The version the operator was looking at. Absent when there was none. */
   expectedKey?: string;
@@ -200,7 +217,7 @@ export interface FactoryFleetWorkflowResult {
 /** What the operator of this machine allows. No Federation request can send it. */
 export interface FactoryFleetEnrollmentInput {
   managers: string[];
-  grants: FactorySetupGrant[];
+  grants: FactoryFleetGrant[];
   dailySpendUsd: number;
   /** Local project whose confirmed costs apply. Without it, the costs confirmed earlier stay. */
   costsFromProjectKey?: string;
@@ -223,7 +240,7 @@ export interface FactoryFleetView extends FactoryFleetSnapshot {
   /** This machine's own permission for managers. */
   enrollment?: {
     managers: string[];
-    grants: FactorySetupGrant[];
+    grants: FactoryFleetGrant[];
     dailySpendUsd: number;
     /** Largest cost of one automatic turn. Absent until the operator confirmed the costs. */
     turnMaxUsd?: number;

@@ -35,11 +35,14 @@ import {
   type FactoryWorkHolder,
 } from "@pwragent/shared/factory-dispatch";
 import {
+  FACTORY_CONFIGURE_REFUSALS,
   MAX_FACTORY_FLEET_BUDGET_USD,
   MAX_FACTORY_FLEET_MEMBERS,
   MAX_FACTORY_FLEET_REPOSITORIES,
-  FACTORY_CONFIGURE_REFUSALS,
+  factoryFleetGrants,
   type FactoryBudgetShare,
+  type FactoryFleetBlocker,
+  type FactoryFleetGrant,
   type FactoryFleetProjectStatus,
   type FactoryFleetWorkflow,
   type FactoryPeerConfigureRequest,
@@ -47,11 +50,6 @@ import {
   type FactoryPeerStatusRequest,
   type FactoryPeerStatusResponse,
 } from "@pwragent/shared/factory-fleet";
-import {
-  factorySetupGrants,
-  type FactorySetupBlocker,
-  type FactorySetupGrant,
-} from "@pwragent/shared/setup-proposal";
 import type {
   FactoryPeerConfigurableAutopilotMode,
   FactoryPeerPoliciesRequest,
@@ -882,11 +880,11 @@ export function validateFactoryPeerStatusRequest(raw: unknown): FactoryPeerStatu
   };
 }
 
-export function readSetupGrants(value: unknown): FactorySetupGrant[] {
-  if (!Array.isArray(value) || value.some((grant) => !factorySetupGrants.includes(grant as never))) {
-    throw new Error(`grants must be a list of: ${factorySetupGrants.join(", ")}.`);
+export function readSetupGrants(value: unknown): FactoryFleetGrant[] {
+  if (!Array.isArray(value) || value.some((grant) => !factoryFleetGrants.includes(grant as never))) {
+    throw new Error(`grants must be a list of: ${factoryFleetGrants.join(", ")}.`);
   }
-  return factorySetupGrants.filter((grant) => (value as FactorySetupGrant[]).includes(grant));
+  return factoryFleetGrants.filter((grant) => (value as FactoryFleetGrant[]).includes(grant));
 }
 
 /** One order, so two machines never hold different copies of the same revision. */
@@ -983,10 +981,10 @@ function readUsedUsd(value: unknown, field: string): number {
   return value;
 }
 
-function readSetupBlocker(raw: unknown): FactorySetupBlocker {
+function readSetupBlocker(raw: unknown): FactoryFleetBlocker {
   const { grant, reason } = assertRecord(raw, "Factory setup blocker");
-  if (!factorySetupGrants.includes(grant as never)) throw new Error("grant is not supported.");
-  return { grant: grant as FactorySetupGrant, reason: String(reason).slice(0, 1_000) };
+  if (!factoryFleetGrants.includes(grant as never)) throw new Error("grant is not supported.");
+  return { grant: grant as FactoryFleetGrant, reason: String(reason).slice(0, 1_000) };
 }
 
 function parseFactoryFleetProjectStatus(raw: unknown): FactoryFleetProjectStatus {
@@ -1011,9 +1009,9 @@ function parseFactoryFleetProjectStatus(raw: unknown): FactoryFleetProjectStatus
     ...(settings
       ? {
         settings: {
-          applied: factorySetupGrants.filter((grant) => Array.isArray(settings.applied) && settings.applied.includes(grant)),
+          applied: factoryFleetGrants.filter((grant) => Array.isArray(settings.applied) && settings.applied.includes(grant)),
           remaining: Array.isArray(settings.remaining)
-            ? settings.remaining.slice(0, factorySetupGrants.length).map(readSetupBlocker)
+            ? settings.remaining.slice(0, factoryFleetGrants.length).map(readSetupBlocker)
             : [],
         },
       }
@@ -1047,7 +1045,7 @@ export function parseFactoryPeerStatusResponse(raw: unknown, instanceId: string)
     ...(enrollment
       ? {
         enrollment: {
-          grants: factorySetupGrants.filter((grant) => Array.isArray(enrollment.grants) && enrollment.grants.includes(grant)),
+          grants: factoryFleetGrants.filter((grant) => Array.isArray(enrollment.grants) && enrollment.grants.includes(grant)),
           dailySpendUsd: readBudgetUsd(enrollment.dailySpendUsd, "dailySpendUsd"),
           costsConfirmed: enrollment.costsConfirmed === true,
         },

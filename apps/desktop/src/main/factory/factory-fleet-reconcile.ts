@@ -1,9 +1,7 @@
 import type { FactoryFleetOwnerPorts } from "@pwragent/owner-core/factory-fleet-owner";
-import type { FactoryFleetEnrollment } from "@pwragent/shared/factory-fleet";
+import { factoryFleetGrants, type FactoryFleetBlocker, type FactoryFleetEnrollment } from "@pwragent/shared/factory-fleet";
 import type { FactoryProjectSetupRequest, FactoryProjectSetupSnapshot } from "@pwragent/shared/factory-workflow";
-import {
-  factorySetupGrants, type FactorySetupBlocker, type FactorySetupGrant, type FactorySetupOutcome, type FactorySetupPlan,
-} from "@pwragent/shared/setup-proposal";
+import type { FactorySetupGrant, FactorySetupOutcome, FactorySetupPlan } from "@pwragent/shared/setup-proposal";
 
 export interface FactoryFleetSettingsPorts {
   /** Today's limit for this checkout. Zero or undefined holds all paid work. */
@@ -27,9 +25,9 @@ export function createFactoryFleetSettings(
 ): Pick<FactoryFleetOwnerPorts, "readMissingSettings" | "applySettings"> {
   const { reconciler } = ports;
 
-  async function readMissingSettings(projectKey: string): Promise<FactorySetupBlocker[]> {
+  async function readMissingSettings(projectKey: string): Promise<FactoryFleetBlocker[]> {
     const plan = await reconciler.plan(projectKey);
-    return factorySetupGrants.flatMap((grant) => {
+    return factoryFleetGrants.flatMap((grant) => {
       const reason = plan.prerequisites.find((entry) => entry.grant === grant)?.reason
         ?? (plan.requiredGrants.includes(grant) ? "Not in force on this machine." : undefined);
       return reason ? [{ grant, reason }] : [];

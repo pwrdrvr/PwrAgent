@@ -1,4 +1,5 @@
 import { ThreadSetup } from "../../components/personas/SetupProposalCard";
+import type { OpenSetupSettings } from "../../components/personas/SetupRemedies";
 import { ThreadDelegations, useDelegationResultJump } from "../../components/personas/ThreadDelegations";
 import { transcriptDirectoryPaths } from "../../lib/transcript-directory-paths";
 import {
@@ -997,6 +998,10 @@ export type ThreadViewProps = {
   decisionSettings?: DecisionSetupSettings;
   /** Opens Settings → AI Providers, at a decision provider's screen when one is named. */
   onOpenDecisionSettings?: (focus?: string) => void;
+  /** Opens the setting that a setup request is missing. */
+  onOpenSetupSettings?: OpenSetupSettings;
+  /** Returns the keyboard to the composer after the last setup receipt is dismissed. */
+  onFocusComposer?: () => void;
   /** Settings › Experimental, where Open Math Harness is configured. */
   onOpenResearchSettings?: () => void;
   onRevealSelectedThreadInList?: () => void;
@@ -4059,7 +4064,12 @@ export function ThreadView(props: ThreadViewProps) {
               {selectedThread ? <ContinueAfterStatus thread={selectedThread} api={props.desktopApi} /> : null}
               {primaryContent}
               {selectedThread && threadOwnerTarget?.scope !== "remote" ? (
-                <ThreadSetup origin={{ backend: selectedThread.source, threadId: selectedThread.id }} />
+                <ThreadSetup
+                  key={`${selectedThread.source}:${selectedThread.id}`}
+                  origin={{ backend: selectedThread.source, threadId: selectedThread.id }}
+                  onOpenSettings={props.onOpenSetupSettings}
+                  onFocusComposer={props.onFocusComposer}
+                />
               ) : null}
               {selectedThread && threadOwnerTarget?.scope !== "remote" ? (
                 <ThreadDelegations

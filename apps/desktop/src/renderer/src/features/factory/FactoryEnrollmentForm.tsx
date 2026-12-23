@@ -1,5 +1,4 @@
-import { factorySetupGrants } from "@pwragent/shared/setup-proposal";
-import type { FactoryFleetCommand, FactoryFleetView } from "@pwragent/shared/factory-fleet";
+import { factoryFleetGrants, type FactoryFleetCommand, type FactoryFleetView } from "@pwragent/shared/factory-fleet";
 import { Select } from "../../components/Select";
 import { useSettingsDraft } from "../settings/useSettingsDraft";
 import {
@@ -28,7 +27,7 @@ function enrollmentDraft(view: FactoryFleetView): FactoryWorkflowDraft {
   for (const id of new Set([...others.map((host) => host.instanceId), ...managers])) {
     draft[`manager:${id}`] = managers.has(id);
   }
-  for (const grant of factorySetupGrants) draft[`grant:${grant}`] = enrollment?.grants.includes(grant) ?? false;
+  for (const grant of factoryFleetGrants) draft[`grant:${grant}`] = enrollment?.grants.includes(grant) ?? false;
   return draft;
 }
 

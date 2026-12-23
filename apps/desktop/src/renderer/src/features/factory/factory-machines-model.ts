@@ -13,12 +13,13 @@ import {
 import type { FactoryPeerReachState } from "@pwragent/shared/factory-delivery-loop";
 import {
   MAX_FACTORY_FLEET_BUDGET_USD,
+  factoryFleetGrants,
+  type FactoryFleetGrant,
   type FactoryFleetHostView,
   type FactoryFleetWorkflow,
 } from "@pwragent/shared/factory-fleet";
-import { factorySetupGrants, type FactorySetupGrant } from "@pwragent/shared/setup-proposal";
 
-export const FACTORY_GRANT_LABELS: Record<FactorySetupGrant, string> = {
+export const FACTORY_GRANT_LABELS: Record<FactoryFleetGrant, string> = {
   track_project: "Track the project",
   pr_late: "Run PR Late",
   semi_auto: "Act on its own (Semi-auto)",
@@ -29,7 +30,7 @@ export const FACTORY_GRANT_LABELS: Record<FactorySetupGrant, string> = {
 };
 
 /** Reading order for the operator: from watching to acting. */
-export const FACTORY_GRANT_ORDER: readonly FactorySetupGrant[] = [
+export const FACTORY_GRANT_ORDER: readonly FactoryFleetGrant[] = [
   "track_project", "observe_merge", "pr_late", "route_jev", "repair_push", "open_ready_pr", "semi_auto",
 ];
 
@@ -92,7 +93,7 @@ export function factoryWorkflowDraft(
   for (const id of new Set([...hosts.map((host) => host.instanceId), ...members])) {
     draft[`member:${id}`] = members.has(id);
   }
-  for (const grant of factorySetupGrants) draft[`grant:${grant}`] = workflow?.grants.includes(grant) ?? false;
+  for (const grant of factoryFleetGrants) draft[`grant:${grant}`] = workflow?.grants.includes(grant) ?? false;
   return draft;
 }
 
@@ -102,8 +103,8 @@ export function factoryDraftSelection(draft: FactoryWorkflowDraft, prefix: "memb
     .map((key) => key.slice(prefix.length + 1));
 }
 
-export function factoryDraftGrants(draft: FactoryWorkflowDraft): FactorySetupGrant[] {
-  return factorySetupGrants.filter((grant) => draft[`grant:${grant}`] === true);
+export function factoryDraftGrants(draft: FactoryWorkflowDraft): FactoryFleetGrant[] {
+  return factoryFleetGrants.filter((grant) => draft[`grant:${grant}`] === true);
 }
 
 /** Reads a dollar field. An empty field is not zero: zero forbids spending. */

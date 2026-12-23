@@ -7,8 +7,7 @@ import {
   FACTORY_AVAILABILITY_MODES, FACTORY_CONDITION_POLICIES, FACTORY_OFFLINE_KINDS,
   defaultFactoryAvailabilityPlan, parseFactoryAvailabilityPlan, type FactoryAvailabilityPlan,
 } from "@pwragent/shared/factory-availability";
-import type { FactoryFleetEnrollment, FactoryFleetRecord } from "@pwragent/shared/factory-fleet";
-import { factorySetupGrants } from "@pwragent/shared/setup-proposal";
+import { factoryFleetGrants, type FactoryFleetEnrollment, type FactoryFleetRecord } from "@pwragent/shared/factory-fleet";
 import type { DesktopSettingsConfigPatch } from "@pwragent/shared/contracts/settings";
 import { modelRoles } from "../settings/factory-project-automation";
 import { applyDesktopSettingsPatch, parseDesktopSettingsToml } from "../settings/desktop-config";
@@ -36,7 +35,7 @@ function load() {
 const instant = fc.integer({ min: 1, max: 4_000_000_000_000 });
 const word = fc.constantFrom("Home", "Train \"quiet\" car", "a = b # c", "Ünïcode ✈");
 const usd = fc.integer({ min: 0, max: 1_000_000 }).map((cents) => cents / 100);
-const grantList = fc.subarray([...factorySetupGrants]);
+const grantList = fc.subarray([...factoryFleetGrants]);
 
 const planArb: fc.Arbitrary<FactoryAvailabilityPlan> = fc.record({
   revision: fc.nat(), updatedAt: instant,

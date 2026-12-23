@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { SetupProposal } from "@pwragent/shared/setup-proposal";
 import type { DesktopApi } from "../../../lib/desktop-api";
@@ -305,7 +305,7 @@ it("keeps a confirmed Agent identity ahead of an uncertain bootstrap flag", () =
   expect(screen.queryByText(/A Setup Agent may have been created/)).toBeNull();
 });
 
-it("can request a fresh version even when no grant is currently eligible", () => {
+it("checks again without offering a new version when an older request names no remedy", async () => {
   const decide = vi.fn();
   const blocked: SetupProposal = {
     ...proposal, status: "blocked",
@@ -314,16 +314,16 @@ it("can request a fresh version even when no grant is currently eligible", () =>
   };
   const view = render(<SetupProposalCard proposal={blocked} busy={false} decide={decide} />);
   expect(screen.getAllByRole("button").map((button) => button.textContent))
-    .toEqual(["Refresh proposal", "Review each", "Deny"]);
-  expect(screen.getByText("Refresh proposal")).toHaveClass("button--primary");
-  fireEvent.click(screen.getByRole("button", { name: "Refresh proposal" }));
+    .toEqual(["Check again", "Close"]);
+  expect(screen.getByText("Check again")).toHaveClass("button--primary");
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Check again" })));
   expect(decide).toHaveBeenCalledExactlyOnceWith({ id: blocked.id, version: blocked.version, action: "refresh" });
   view.rerender(<SetupProposalCard proposal={blocked} busy decide={decide} />);
-  expect(screen.getByText("Refresh proposal")).toBeDisabled();
+  expect(screen.getByText("Check again")).toBeDisabled();
   view.rerender(<SetupProposalCard proposal={{ ...blocked, version: 4 }} busy={false} decide={decide} />);
   expect(screen.getByText("v4")).toBeVisible();
-  expect(screen.getByRole("status")).toHaveTextContent("Missing prerequisite");
-  expect(screen.getByText("Refresh proposal")).toBeEnabled();
+  expect(screen.getByRole("status")).toHaveTextContent("Needs input");
+  expect(screen.getByText("Check again")).toBeEnabled();
 });
 
 it("keeps the accepted worker identity distinct from grants when approval expires", () => {
@@ -335,4 +335,206 @@ it("keeps the accepted worker identity distinct from grants when approval expire
   expect(screen.getByText("Who applies it · Late worker · Existing Agent")).toBeVisible();
   expect(screen.queryByText(/not created/)).toBeNull();
   expect(screen.queryByText("Approve")).toBeNull();
+});
+
+const spendingProposal: SetupProposal = {
+  ...proposal,
+  plan: {
+    ...proposal.plan, prerequisites: [], requiredGrants: ["track_project"],
+    changes: [{ grant: "track_project", setting: "tracking", before: false, after: true }],
+    optIns: [
+      { grant: "daily_spend", setting: "dailySpendUsd", before: 0, after: 5 },
+      { grant: "decision_calls", setting: "decisionCallsApproved", before: false, after: true },
+    ],
+    spending: {
+      period: "utc_day", scope: "project", currentDailyUsd: 0, offeredDailyUsd: 5, holds: [],
+      limits: [{ source: "machine", usd: 3 }],
+      decision: { provider: "jev", model: "jev-latest", account: "a1b2c3d4", bound: "operator", enabled: false, requiresRoute: false },
+      codingTurns: { confirmed: false },
+      requestCeilings: { threadsPerProjectDay: 24, turnsPerThreadDay: 8, decisionsPerThreadDay: 8 },
+    },
+  },
+};
+
+it("never approves the offered limit unless the operator selects it", () => {
+  const decide = vi.fn();
+  render(<SetupProposalCard proposal={spendingProposal} busy={false} decide={decide} />);
+  const section = screen.getByRole("region", { name: "Spending" });
+  expect(section).toHaveTextContent("No spending allowed");
+  expect(section).toHaveTextContent("resets at 00:00 UTC");
+  expect(screen.getByLabelText("Set a daily limit for this project")).not.toBeChecked();
+  expect(screen.getByLabelText("Allow decision calls")).not.toBeChecked();
+  fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+  expect(decide).toHaveBeenCalledWith({ action: "approve", id: "setup", version: 3, grants: ["track_project"] });
+});
+
+it("sends only stated amounts above zero and shows the narrower limit", () => {
+  const decide = vi.fn();
+  render(<SetupProposalCard proposal={spendingProposal} busy={false} decide={decide} />);
+  const approve = screen.getByRole("button", { name: "Approve" });
+  const enter = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
+  fireEvent.click(screen.getByLabelText("Set a daily limit for this project"));
+  expect(screen.getByLabelText("Daily limit (USD)")).toHaveValue("5");
+  expect(screen.getByRole("region", { name: "Spending" })).toHaveTextContent("This machine allows $3.00 · $3.00 per day applies");
+  for (const value of ["0", "", "-5", "five", "1e3", "Infinity"]) {
+    enter("Daily limit (USD)", value);
+    expect(approve, value).toBeDisabled();
+  }
+  enter("Daily limit (USD)", "5");
+  fireEvent.click(screen.getByLabelText("Allow decision calls"));
+  // No per-call amount is suggested, because no one but the operator can state it.
+  expect(screen.getByLabelText("Most one call can cost (USD)")).toHaveValue("");
+  expect(approve).toBeDisabled();
+  enter("Most one call can cost (USD)", "4");
+  expect(screen.getByText("The per-call maximum is above the daily limit.")).toBeInTheDocument();
+  enter("Most one call can cost (USD)", "0.50");
+  fireEvent.click(approve);
+  expect(decide).toHaveBeenCalledExactlyOnceWith({
+    action: "approve", id: "setup", version: 3, grants: ["track_project", "daily_spend", "decision_calls"],
+    spending: { dailyUsd: 5, decisionMaxUsd: 0.5 },
+  });
+});
+
+it.each([[4.1, "$4.10"], [1.15, "$1.15"], [0.125, "$0.125"]])("shows a limit of %s as %s", (limit, shown) => {
+  const spending = { ...spendingProposal.plan.spending!, limits: [{ source: "machine" as const, usd: limit }] };
+  render(<SetupProposalCard proposal={{ ...spendingProposal, plan: { ...spendingProposal.plan, spending } }}
+    busy={false} decide={vi.fn()} />);
+  fireEvent.click(screen.getByLabelText("Set a daily limit for this project"));
+  expect(screen.getByRole("region", { name: "Spending" }))
+    .toHaveTextContent(`This machine allows ${shown} · ${shown} per day applies`);
+});
+
+it("shows a running approval that the offered route would end", () => {
+  const { decision } = spendingProposal.plan.spending!;
+  const spending = { ...spendingProposal.plan.spending!, decision: { ...decision!, requiresRoute: true,
+    replaces: { model: "gpt-6-luna", maxUsd: 0.08 } } };
+  render(<SetupProposalCard proposal={{ ...spendingProposal, plan: { ...spendingProposal.plan, spending } }}
+    busy={false} decide={vi.fn()} />);
+  expect(screen.getByRole("region", { name: "Spending" }))
+    .toHaveTextContent("Allowed now · gpt-6-luna · Up to $0.08 each. Changing the decision model ends this approval.");
+});
+
+it("doesn't say approved calls are allowed while they're held", () => {
+  const { decision } = spendingProposal.plan.spending!;
+  const spending = { ...spendingProposal.plan.spending!, decision: { ...decision!, enabled: true, maxUsd: 0.5 },
+    holds: [{ grant: "decision_calls" as const, reason: "The daily limit is $0." }] };
+  const plan = { ...spendingProposal.plan, optIns: [], spending };
+  const view = render(<SetupProposalCard proposal={{ ...spendingProposal, plan }} busy={false} decide={vi.fn()} />);
+  expect(screen.getByText("Decision calls are approved but held")).toBeVisible();
+  expect(screen.getByText("Held · The daily limit is $0.")).toBeVisible();
+  view.rerender(<SetupProposalCard proposal={{ ...spendingProposal, plan: { ...plan, spending: { ...spending, holds: [] } } }}
+    busy={false} decide={vi.fn()} />);
+  expect(screen.getByText("Decision calls are allowed")).toBeVisible();
+});
+
+it("states why spending can't be approved and offers no control for it", () => {
+  const plan = { ...spendingProposal.plan, optIns: [], spending: { ...spendingProposal.plan.spending!,
+    holds: [{ grant: "decision_calls" as const, reason: "Automation is paused. Resume separately in Factory." }] } };
+  render(<SetupProposalCard proposal={{ ...spendingProposal, plan }} busy={false} decide={vi.fn()} />);
+  expect(screen.getByText("Unavailable · Automation is paused. Resume separately in Factory.")).toBeInTheDocument();
+  expect(screen.queryByLabelText("Allow decision calls")).not.toBeInTheDocument();
+});
+
+const semiAutoBlocked: SetupProposal = {
+  ...proposal, status: "blocked", version: 2,
+  plan: {
+    ...proposal.plan, projectKey: "directory:/fixture", requiredGrants: ["semi_auto"],
+    changes: [{ grant: "semi_auto", setting: "autopilotMode", before: null, after: "semi_auto" }],
+    prerequisites: [
+      { grant: "semi_auto", reason: "Select an explicit review model.", kind: "configuration", remedy: "project_setup" },
+      { grant: "semi_auto", reason: "Authorize a daily budget and confirm a per-turn maximum within it.", kind: "authority", remedy: "project_setup" },
+    ],
+  },
+};
+
+it("asks a fully blocked request for its missing inputs, not for approval", () => {
+  const decide = vi.fn();
+  render(<SetupProposalCard proposal={semiAutoBlocked} busy={false} decide={decide} onOpenSettings={vi.fn()} />);
+  const article = screen.getByRole("article");
+  expect(screen.getByRole("status")).toHaveTextContent("Needs input");
+  expect(within(article).getAllByRole("button").map((button) => button.textContent))
+    .toEqual(["Set up models and costs", "Check again", "Close"]);
+  expect(screen.getByText("Set up models and costs")).toHaveClass("button--primary");
+  expect(article).not.toHaveTextContent(/Approve|Expires|Deny|Refresh proposal|You’re raising/);
+  expect(screen.queryByLabelText("Reason for denial")).toBeNull();
+  fireEvent.click(screen.getByText("Close"));
+  expect(decide).toHaveBeenLastCalledWith({ id: "setup", version: 2, action: "deny" });
+});
+
+it("marks the blocked change on a request that can still be approved", () => {
+  const mixed: SetupProposal = {
+    ...semiAutoBlocked,
+    plan: {
+      ...semiAutoBlocked.plan, requiredGrants: ["track_project", "semi_auto"],
+      changes: [{ grant: "track_project", setting: "tracking", before: false, after: true }, ...semiAutoBlocked.plan.changes],
+    },
+  };
+  render(<SetupProposalCard proposal={mixed} busy={false} decide={vi.fn()} />);
+  expect(screen.getByText("Approve")).toBeEnabled();
+  expect(screen.getAllByText(/^Blocked · /)).toHaveLength(2);
+});
+
+it("approves only a chosen daily limit while the listed changes stay blocked", () => {
+  const decide = vi.fn();
+  const { optIns, spending } = spendingProposal.plan;
+  render(<SetupProposalCard proposal={{ ...semiAutoBlocked, plan: { ...semiAutoBlocked.plan, optIns, spending } }}
+    busy={false} decide={decide} />);
+  expect(screen.getByRole("status")).toHaveTextContent("Needs input");
+  expect(screen.queryByText("Approve")).toBeNull();
+  fireEvent.click(screen.getByLabelText("Set a daily limit for this project"));
+  fireEvent.click(screen.getByText("Approve"));
+  expect(decide).toHaveBeenCalledExactlyOnceWith({ id: "setup", version: 2, action: "approve",
+    grants: ["daily_spend"], spending: { dailyUsd: 5 } });
+});
+
+it("says so when checking again finds the same missing inputs", async () => {
+  const decide = vi.fn(async () => {});
+  render(<SetupProposalCard proposal={semiAutoBlocked} busy={false} decide={decide} />);
+  expect(screen.queryByText("Nothing has changed since the last check.")).toBeNull();
+  await act(async () => fireEvent.click(screen.getByText("Check again")));
+  expect(decide).toHaveBeenCalledExactlyOnceWith({ id: "setup", version: 2, action: "refresh" });
+  expect(screen.getByText("Nothing has changed since the last check.")).toBeVisible();
+});
+
+it("grants automatic merging only through its own unchecked choice", () => {
+  const decide = vi.fn();
+  const offered: SetupProposal = {
+    ...proposal,
+    plan: { ...proposal.plan, prerequisites: [],
+      optIns: [{ grant: "auto_merge_low", setting: "merge_authority", before: "observe", after: "auto_low" }] },
+  };
+  render(<SetupProposalCard proposal={offered} busy={false} decide={decide} />);
+  const choice = screen.getByRole("checkbox", { name: /Merge low-risk PRs automatically/ });
+  expect(choice).not.toBeChecked();
+  fireEvent.click(screen.getByText("Approve"));
+  expect(decide).toHaveBeenLastCalledWith({ id: "setup", version: 3, action: "approve", grants: proposal.plan.requiredGrants });
+  fireEvent.click(choice);
+  fireEvent.click(screen.getByText("Approve"));
+  expect(decide).toHaveBeenLastCalledWith({ id: "setup", version: 3, action: "approve",
+    grants: [...proposal.plan.requiredGrants, "auto_merge_low"] });
+});
+
+it("shows what an earlier version applied while the remainder waits", () => {
+  render(<SetupProposalCard proposal={{ ...semiAutoBlocked,
+    applied: { version: 1, grants: ["track_project", "pr_late"], readback: [{ setting: "pr_late", value: true }] } }}
+    busy={false} decide={vi.fn()} />);
+  expect(screen.getByLabelText("Already applied")).toHaveTextContent("Already applied in v1pr_late");
+});
+
+it("counts only requests with something to approve in Attention and notices", async () => {
+  const partlyBlocked: SetupProposal = {
+    ...semiAutoBlocked, id: "partly", origin: { backend: "codex", threadId: "partly" },
+    plan: { ...semiAutoBlocked.plan, requiredGrants: ["pr_late", "semi_auto"] },
+  };
+  vi.stubGlobal("pwragent", {
+    onSetupProposalsChanged: () => () => {}, decideSetupProposal: vi.fn(),
+    listSetupProposals: async () => [semiAutoBlocked, partlyBlocked],
+  });
+  const base = {};
+  const { result } = renderHook(() => ({
+    keys: useSetupApprovalKeys(base),
+    notices: useApprovalNotices({ waits: [], onReview: vi.fn(), threadTitleForKey: () => "Origin" }),
+  }));
+  await waitFor(() => expect(result.current.keys).toEqual({ [buildThreadIdentityKey("codex", "partly")]: true }));
+  expect(result.current.notices).toHaveLength(1);
 });

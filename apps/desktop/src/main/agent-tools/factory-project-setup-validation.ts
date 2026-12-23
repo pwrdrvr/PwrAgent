@@ -79,6 +79,7 @@ export const operatorSetup = z.union([setupRead, setupRead.extend({
     workflowId: stepId,
     openPrAuthority: z.enum(FACTORY_OPEN_PR_AUTHORITIES).optional(),
     attestedPlanDigest: stepId.optional(),
+    decisionCalls: z.strictObject({ planDigest: stepId, maxUsd: z.number().positive() }).optional(),
     automation: automation.extend({
       jevMaxUsd: z.number().nonnegative().optional(),
       turnMaxUsd: z.number().nonnegative().optional(),

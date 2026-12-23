@@ -1,5 +1,5 @@
 import { useId, type ReactNode } from "react";
-import type { FactorySetupGrant } from "@pwragent/shared/setup-proposal";
+import type { FactoryFleetGrant } from "@pwragent/shared/factory-fleet";
 import { FACTORY_GRANT_LABELS, FACTORY_GRANT_ORDER, type FactoryWorkflowDraft } from "./factory-machines-model";
 
 export function FactoryMachineCheck(props: {
@@ -34,7 +34,7 @@ export function FactoryGrantFields(props: {
   legend: string;
   draft: FactoryWorkflowDraft;
   disabled: boolean;
-  onChange: (grant: FactorySetupGrant, on: boolean) => void;
+  onChange: (grant: FactoryFleetGrant, on: boolean) => void;
 }) {
   return (
     <fieldset className="factory-machines__checks">

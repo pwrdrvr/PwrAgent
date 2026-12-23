@@ -6,8 +6,13 @@ import { FederationRouter } from "@pwragent/federation/federation-router";
 import type { FederationCapability } from "@pwragent/shared/contracts/federation";
 import { defaultFactoryAvailabilityPlan } from "@pwragent/shared/factory-availability";
 import type { FactoryPeerDispatchStartRequest } from "@pwragent/shared/factory-dispatch";
-import { FACTORY_FEDERATION_V3_CAPABILITY, type FactoryFleetWorkflow, type FactoryPeerStatusResponse } from "@pwragent/shared/factory-fleet";
-import { parseFactoryPeerConfigureResponse, parseFactoryPeerStatusResponse } from "../factory/factory-federation-peer";
+import {
+  FACTORY_FEDERATION_V3_CAPABILITY, factoryFleetGrants, type FactoryFleetWorkflow, type FactoryPeerStatusResponse,
+} from "@pwragent/shared/factory-fleet";
+import {
+  parseFactoryPeerConfigureResponse, parseFactoryPeerStatusResponse, validateFactoryFleetWorkflow,
+} from "../factory/factory-federation-peer";
+import { validateFactoryFleetCommand } from "../factory/factory-fleet-command";
 import {
   FederationRemoteBackendClient, registerFederationBackendHandlers, type FederationBackendOperations,
 } from "../federation/federation-backend-bridge";
@@ -147,5 +152,21 @@ describe("answers from another machine", () => {
       .toEqual({ ok: false, reason: "not_enrolled", detail: "x".repeat(1_000) });
     expect(() => parseFactoryPeerConfigureResponse({ ok: false, reason: "ask_again_with_full_access" })).toThrow();
     expect(() => parseFactoryPeerConfigureResponse("ok")).toThrow();
+  });
+});
+
+describe("shared project settings", () => {
+  const enroll = (grants: readonly string[]) => validateFactoryFleetCommand({
+    action: "enroll", enrollment: { managers: [M2], grants, dailySpendUsd: 5 },
+  });
+  const share = (grants: readonly string[]) => validateFactoryFleetWorkflow({ ...workflow, grants }).grants;
+
+  it.each(["daily_spend", "decision_calls", "auto_merge_low"])("cannot share %s, which no machine would put in force", (grant) => {
+    expect(() => enroll(["pr_late", grant])).toThrow("grants must be a list of");
+    expect(() => share(["pr_late", grant])).toThrow("grants must be a list of");
+  });
+
+  it("shares every other setting", () => {
+    expect(share(factoryFleetGrants)).toEqual(factoryFleetGrants);
   });
 });

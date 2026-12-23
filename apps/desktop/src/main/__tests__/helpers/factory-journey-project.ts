@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
@@ -8,6 +8,7 @@ import { resolveFactoryProjectAutomation, type FactoryProjectWorkflowAssignment 
 import { handleFactoryProjectSetup, type FactoryProjectSetupPorts } from "../../factory/factory-agent-tools-service";
 import { factoryModelPlan, operatorProjectSetup, type FactorySetupOwnerPorts } from "../../factory/factory-project-setup";
 import { DesktopConfigStore } from "../../settings/config-store/desktop-config-store";
+import { factoryDecisionBinding } from "../../settings/factory-project-automation";
 import { DurableConfigSnapshotStore } from "../../storage/durable-config-snapshot-store";
 import type { StateDb } from "../../state/state-db";
 import { runOwnedTextCommand } from "../../owned-text-command";
@@ -30,7 +31,8 @@ export async function runJourneyCheck(cwd: string, command: string[], signal?: A
 }
 
 // No global Git settings, external hosts, operator keys, or provider settings.
-export function journeyRepository(root: string, topics: string[]) {
+// `directory` holds the changed files. "tests" gives a pull request low-risk paths.
+export function journeyRepository(root: string, topics: string[], directory = "") {
   const git = (cwd: string, ...args: string[]) => execFileSync("git", args, {
     cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
   }).trim();
@@ -56,14 +58,20 @@ export function journeyRepository(root: string, topics: string[]) {
   writeFileSync(join(project, "package.json"), JSON.stringify({ private: true, scripts }));
   writeFileSync(join(project, "build.cjs"), "require('./count.cjs')\n");
   writeFileSync(join(project, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\nimporters:\n  .: {}\n");
-  writeFileSync(join(project, "check.cjs"), [
+  if (directory) {
+    mkdirSync(join(project, directory));
+    for (const name of ["check.cjs", "count.cjs"]) {
+      writeFileSync(join(project, name), `module.exports = require("./${directory}/${name}")\n`);
+    }
+  }
+  writeFileSync(join(project, directory, "check.cjs"), [
     "const count = require('./count.cjs')",
     "const assert = require('node:assert/strict')",
     "assert.equal(count(0, 3), 0, 'empty stock')",
     "assert.equal(count(4, 3), 2, 'partial box')",
   ].join("\n"));
   const correct = "module.exports = (n, size = 3) => Math.ceil(n / size)\n";
-  writeFileSync(join(project, "count.cjs"), "module.exports = (n, size) => Math.ceil(n / size)\n");
+  writeFileSync(join(project, directory, "count.cjs"), "module.exports = (n, size) => Math.ceil(n / size)\n");
   const base = commit(project, "Count boxes");
   git(project, "remote", "add", "origin", remote);
   git(project, "push", "origin", "main");
@@ -72,7 +80,7 @@ export function journeyRepository(root: string, topics: string[]) {
     const worktreePath = join(root, threadId);
     git(project, "worktree", "add", "-b", threadId, worktreePath);
     const save = (code: string, title: string) => {
-      writeFileSync(join(worktreePath, "count.cjs"), code);
+      writeFileSync(join(worktreePath, directory, "count.cjs"), code);
       return commit(worktreePath, title);
     };
     const check = () => execFileSync(process.execPath, ["check.cjs"], { cwd: worktreePath, stdio: "pipe" });
@@ -81,16 +89,16 @@ export function journeyRepository(root: string, topics: string[]) {
     // Give each branch its own default-size case. Identical trees, messages
     // and timestamps can otherwise yield the same signed commit on both refs.
     const boxes = index + 1;
-    writeFileSync(join(worktreePath, "check.cjs"), `\nassert.equal(count(${3 * boxes}), ${boxes}, 'default size')\n`, { flag: "a" });
+    writeFileSync(join(worktreePath, directory, "check.cjs"), `\nassert.equal(count(${3 * boxes}), ${boxes}, 'default size')\n`, { flag: "a" });
     const head = save("module.exports = (n, size = 3) => n === 0 ? 1 : Math.floor(n / size)\n", "Default to three items per box");
     return { threadId, worktreePath, head, save, check, correct };
   });
   return { root, projectKey: "directory:" + project, branches, base, remote, git };
 }
 
-export function journeySetup(root: string, projectKey: string, base: string, topics: string[], db: StateDb) {
+export function journeySetup(root: string, projectKey: string, base: string, topics: string[], db: StateDb, toml?: string) {
   const configPath = join(root, "config.toml");
-  writeFileSync(configPath, [
+  writeFileSync(configPath, toml ?? [
     "[[factory.projects]]", "project_key = " + JSON.stringify(projectKey), 'autopilot_mode = "semi_auto"',
     "tracked = true", "daily_spend_usd = 10", "standing_merge_authority = false", "",
   ].join("\n"));
@@ -100,6 +108,8 @@ export function journeySetup(root: string, projectKey: string, base: string, top
   let settings = open(db);
   const state = { complete: true, authorized: true, accountId: "test-account" };
   const refs = topics.map(threadId => buildThreadUrl({ backend: "codex", threadId }));
+  // Settings with their own provider account use it. Otherwise the plan binds a fixed one.
+  const decision = () => factoryDecisionBinding(false, settings.read("models"), settings.read("apiKeys").keys);
   const owner: FactorySetupOwnerPorts = {
     readRegisteredPolicy: async () => parseFactoryPolicy(undefined, {
       ref: "refs/remotes/origin/main", commitOid: base, found: false,
@@ -111,11 +121,15 @@ export function journeySetup(root: string, projectKey: string, base: string, top
       modelPlan: models => factoryModelPlan(models, [{
         kind: "codex", available: true, account: { accountId: state.accountId, planType: "pro" },
         launchpadOptions: { models: [{ id: "gpt-6.1-terra", reasoningEfforts: ["medium"] }] },
-      }], { model: "jev-1.14", accountRevision: "test-account-v1" }),
+      }], decision() ?? { model: "jev-1.14", accountRevision: "test-account-v1" }),
+      decisionRevision: model => {
+        const bound = decision();
+        return bound?.model === model ? bound?.accountRevision : undefined;
+      },
     }),
-    saveAssignment: async (key, assignment, expectedFactoryRevision, operatorTracking) => {
+    saveAssignment: async (key, assignment, expectedFactoryRevision, operatorTracking, decisionRevision) => {
       const result = await settings.write({ factory: { projectWorkflow: { projectKey: key, assignment } } },
-        ["factory"], { expectedFactoryRevision, operatorTracking });
+        ["factory"], { expectedFactoryRevision, operatorTracking, expectedDecisionRevision: decisionRevision });
       return result.values.factory.workflowLibrary!;
     },
   };
@@ -129,7 +143,7 @@ export function journeySetup(root: string, projectKey: string, base: string, top
   };
   const read = () => operatorProjectSetup(owner, { projectKey });
   return {
-    state, read, library, refs,
+    state, read, library, refs, owner, settings: () => settings, decision,
     dispose: () => settings.dispose(),
     reopen: (database: StateDb) => { settings = open(database); },
     agentRead: () => handleFactoryProjectSetup(agent, {

@@ -4,15 +4,17 @@ import {
   BUILTIN_PR_LATE_WORKFLOW_ID,
   FACTORY_LAUNCH_REQUEST_CEILINGS,
   type FactoryLocalItem,
+  type FactoryProjectSetupRequest,
   type FactoryProjectSetupSnapshot,
   type FactoryPromptSnippet,
 } from "@pwragent/shared/factory-workflow";
+import { formatSpendUsd } from "@pwragent/shared/setup-proposal";
 import { Select } from "../../components/Select";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { useUnsavedSettingsChanges } from "../settings/UnsavedSettingsChanges";
 import { FactoryLaunchSteps } from "./FactoryLaunchSteps";
 import {
-  changeLaunchModel, launchDraft, launchRequest, launchRoles, launchThreads, type LaunchDraft,
+  changeLaunchModel, decisionCallsOffRequest, launchDraft, launchRequest, launchRoles, launchThreads, type LaunchDraft,
 } from "./factory-launch-policy";
 
 type Snapshot = FactoryProjectSetupSnapshot;
@@ -105,17 +107,22 @@ function LaunchProject(props: Props & {
   }
   const saveHeld = Boolean(preview && (!preview.ownership.complete || (draft?.attest && preview.plan.holds.length)));
   async function submit(write: boolean) {
-    if (pending || !saved || !draft || !setup || inFlight.current || (write && (!preview || saveHeld))) return false;
+    if (!saved || !draft || (write && (!preview || saveHeld))) return false;
+    return send(() => launchRequest(saved, draft, write ? preview : undefined), write);
+  }
+  async function send(request: () => FactoryProjectSetupRequest, write: boolean) {
+    if (pending || !saved || !setup || inFlight.current) return false;
     const ticket = ++epoch.current;
-    // Disabling the fieldset blurs its primary button. Restore only if the
-    // operator has not already moved to a different control during the read.
-    restoreActionFocus.current = document.activeElement === actionButton.current;
+    // Disabling the pressed button blurs it, and turning decision calls off
+    // removes it. Focus the primary action again only if the operator has not
+    // already moved to a different control during the read.
+    restoreActionFocus.current = Boolean(document.activeElement?.closest(".factory-launch-actions"));
     inFlight.current = true;
     setPending(true);
     setBusy(true);
     setError(undefined);
     try {
-      const result = await setup(launchRequest(saved, draft, write ? preview : undefined));
+      const result = await setup(request());
       if (ticket !== epoch.current) return false;
       if (result.projectKey !== projectKey || result.owner.instanceId !== saved.owner.instanceId) {
         throw new Error("Project ownership changed. Reload the project before continuing.");
@@ -176,6 +183,8 @@ function LaunchProject(props: Props & {
               </button>
               {saved.tracked && <button type="button" className="button button--secondary" disabled={pending}
                 onClick={() => props.onPolicy(projectKey)}>Autopilot controls</button>}
+              {saved.assignment.decisionCalls && <button type="button" className="button button--secondary" disabled={pending}
+                onClick={() => void send(() => decisionCallsOffRequest(saved), true)}>Turn off decision calls</button>}
             </div>
           )}
           {draft && (
@@ -228,12 +237,14 @@ function LaunchSummary({ snapshot }: { snapshot: Snapshot }) {
       <p>{snapshot.eligibleThreadRefs.length} eligible threads · {automation.excludedThreadRefs.length} excluded</p>
       <p>Local Autopilot · {localPolicy?.autopilotMode ?? "Off"} · Effective mode · {snapshot.effectiveMode}</p>
       {localPolicy?.autopilotMode !== "semi_auto" && <p>Track this project and select Semi-auto in Autopilot controls to allow automatic steps.</p>}
+      {(current || snapshot.decisionCalls) && <p>Decision calls · {snapshot.decisionCalls
+        ? "Allowed · Up to " + usd(snapshot.decisionCalls.maxUsd) + " each" : "Not separately allowed"}</p>}
       {current && (
         <>
           <p>Open PR · {snapshot.openPrAuthority === "auto_ready" ? "Ready after verification" : "Ask"} ·
             Repairs · {automation.repairAuthority === "auto_push" ? "Allow pushes" : "Ask"} ·
             Merge · {automation.mergeAuthority === "auto_low" ? "Low risk only" : "Observe"}</p>
-          <p>Effective daily limit · ${automation.spendUsd} · Turn guarantee · {usd(automation.turnMaxUsd)} · Jev guarantee · {usd(automation.jevMaxUsd)}</p>
+          <p>Effective daily limit · {usd(automation.spendUsd)} · Turn guarantee · {usd(automation.turnMaxUsd)} · Jev guarantee · {usd(automation.jevMaxUsd)}</p>
           <ul>{Object.entries(launchRoles).map(([role, label]) => (
             <li key={role}>{label} · {automation.models[role as keyof typeof launchRoles] || "Unspecified"}</li>
           ))}</ul>
@@ -255,7 +266,7 @@ function LaunchSummary({ snapshot }: { snapshot: Snapshot }) {
 }
 
 function usd(value?: number) {
-  return value === undefined ? "Unconfirmed" : "$" + value;
+  return value === undefined ? "Unconfirmed" : formatSpendUsd(value);
 }
 
 function LaunchControls({ saved, draft, edit, items, snippets, disabled }: {

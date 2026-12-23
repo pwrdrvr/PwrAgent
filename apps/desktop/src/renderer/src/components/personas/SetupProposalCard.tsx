@@ -1,9 +1,15 @@
-import { useState } from "react";
+import { type FocusEvent, memo, useLayoutEffect, useRef, useState } from "react";
 import type { TaskThread } from "@pwragent/shared/assigned-agents";
-import type { FactorySetupGrant, SetupProposal, SetupProposalDecision } from "@pwragent/shared/setup-proposal";
+import {
+  type FactorySetupGrant, missingSetupInputs, setupNeedsInput, setupNextStep, type SetupProposal, type SetupProposalDecision,
+} from "@pwragent/shared/setup-proposal";
+import { CloseIcon } from "../../icons";
 import { SELF_APPROVAL_WARNING, useSetupProposals } from "../../lib/useSetupProposals";
 import { PendingSpinner } from "../PendingSpinner";
 import { PersonaWarning } from "./PersonaLabels";
+import { type OpenSetupSettings, SetupInputs, useSetupRemedies } from "./SetupRemedies";
+import { setupReceiptKey, setupSettled, threadSetupRows, useDismissedSetupReceipts } from "./setup-receipts";
+import { SetupSpendingSection, useSetupSpending } from "./SetupSpendingSection";
 import "./personas.css";
 
 export type PanelProps = {
@@ -18,22 +24,34 @@ export type PanelProps = {
 const labels = {
   pending: "Pending", applying: "Applying…", applied: "Applied", partial: "Partial",
   denied: "Denied", stale: "Stale", expired: "Expired", failed: "Failed", blocked: "Missing prerequisite",
+  closed: "Closed", needs_input: "Needs input",
+};
+
+const optInLabels: Partial<Record<FactorySetupGrant, string>> = {
+  auto_merge_low: "Merge low-risk PRs automatically",
 };
 
 function valueText(value: unknown) {
   return value === undefined ? "Unset" : JSON.stringify(value);
 }
 
-export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread }: {
+/** Viewer-local presentation. None of it reaches the owner. */
+type Receipt = { expanded: boolean; onToggle: () => void; onDismiss?: () => void };
+
+export function SetupProposalCard({ proposal, busy, error, decide, receipt, onOpenSettings, onOpenThread }: {
   proposal: SetupProposal;
   busy: boolean;
   error?: string;
-  decide?: (input: SetupProposalDecision) => void;
+  decide?: (input: SetupProposalDecision) => void | Promise<void>;
+  receipt?: Receipt;
+  onOpenSettings?: OpenSetupSettings;
 } & Partial<PanelProps>) {
   const { plan, origin, agent, id, version, expiresAt, outcome } = proposal;
   const [reason, setReason] = useState("");
   const [expanded, setExpanded] = useState(false);
   const [excluded, setExcluded] = useState<FactorySetupGrant[]>([]);
+  const [optedIn, setOptedIn] = useState<FactorySetupGrant[]>([]);
+  const [checked, setChecked] = useState(false);
   const expired = expiresAt <= Date.now();
   const status = expired && (proposal.status === "pending" || proposal.status === "blocked")
     ? "expired" : proposal.status;
@@ -48,13 +66,30 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
     blocked.set(grant, reasons.add(reason));
   }
   const grants = plan.requiredGrants.filter((grant) => !blocked.has(grant) && !excluded.includes(grant));
-  const fullyBlocked = status === "blocked" && !plan.requiredGrants.some((grant) => !blocked.has(grant));
-  const canApprove = pending && !expired && !busy && (grants.length > 0 || !plan.requiredGrants.length);
+  const needsInput = pending && setupNeedsInput(plan);
+  const spending = useSetupSpending(plan, grants);
+  // Spending has its own section, because the operator also enters its amounts.
+  const optIns = pending ? (plan.optIns ?? []).filter(({ grant }) => optInLabels[grant]) : [];
+  const approvals = [
+    ...grants, ...optIns.map(({ grant }) => grant).filter((grant) => optedIn.includes(grant)), ...spending.selected,
+  ];
+  const canApprove = pending && !expired && !busy && !spending.error
+    && (approvals.length > 0 || !plan.requiredGrants.length && !needsInput);
   function approve() {
-    if (canApprove && Date.now() < expiresAt) decide?.({ id, version, action: "approve", grants });
+    if (canApprove && Date.now() < expiresAt) void decide?.({
+      id, version, action: "approve", grants: approvals,
+      ...(spending.approval ? { spending: spending.approval } : {}),
+    });
   }
   function deny() {
-    if ((pending || status === "stale" || status === "failed") && !busy) decide?.({ id, version, action: "deny", ...(pending && reason.trim() ? { reason: reason.trim() } : {}) });
+    if ((pending || status === "stale" || status === "failed" || status === "partial") && !busy) void decide?.({ id, version, action: "deny", ...(pending && reason.trim() ? { reason: reason.trim() } : {}) });
+  }
+  async function refresh() {
+    if (busy) return;
+    setChecked(false);
+    // A changed request arrives as another version, which replaces this card.
+    await decide?.({ id, version, action: "refresh" });
+    setChecked(true);
   }
   const readback = outcome?.readback ?? [];
   const actual = status === "applied" || status === "partial" || readback.length > 0;
@@ -62,7 +97,15 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
   const remaining = outcome?.remaining ?? [];
   const gapsOnly = status === "partial" && remaining.length > 0
     && remaining.every((entry) => !approved.has(entry.grant));
-  const displayStatus = gapsOnly ? "applied" : status;
+  const resolving = needsInput || status === "partial" && setupNextStep({ ...proposal, status }) === "resolve_blockers";
+  const displayStatus = proposal.closedAt !== undefined ? "closed" : needsInput ? "needs_input"
+    : gapsOnly ? "applied" : status;
+  const inputs = needsInput || status === "blocked" ? missingSetupInputs(plan)
+    : resolving ? remaining : [];
+  const { remedies, dialog } = useSetupRemedies({
+    proposal, blockers: decide ? inputs : [], onOpenSettings, onSaved: () => void refresh(),
+  });
+  const kept = proposal.applied;
   const changes = new Map(plan.changes.map((change) => [change.setting, change]));
   const failures = new Map<FactorySetupGrant, Set<string>>();
   const omissions = new Set<string>();
@@ -95,73 +138,122 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
   for (const change of plan.changes) {
     if (failures.has(change.grant)) settings.add(change.setting);
   }
+  const collapsed = receipt !== undefined && !receipt.expanded;
+  const summary = [
+    status === "denied" && proposal.reason,
+    status === "denied" && !proposal.dismissedFrom && !readback.length && !kept && "No changes made.",
+    status === "expired" && !proposal.approvedGrants.length && "Nothing was applied.",
+    status === "stale" && "Settings changed since this was proposed.",
+    (status === "applied" || status === "partial") && "Approved changes are in effect.",
+    status === "partial" && remaining.length > 0 && "Some settings weren’t applied.",
+    kept && "Changes applied in v" + kept.version + " stay in effect.",
+  ].filter(Boolean).join(" · ");
+  const failure = status === "failed" && <PersonaWarning>Couldn’t apply: {failureMessage}</PersonaWarning>;
+  const warnings = <>
+    {proposal.deliveryFailed
+      ? <PersonaWarning>Couldn’t post this result to the origin thread.</PersonaWarning>
+      : proposal.deliveryUncertain && (
+        <PersonaWarning>
+          This result may not have reached the origin thread.{!collapsed && " It wasn’t sent again, to avoid a duplicate."}
+        </PersonaWarning>
+      )}
+    {unconfirmedAgent && (
+      <PersonaWarning>
+        A Setup Agent may have been created but wasn’t confirmed. No second one was started.
+        {status === "failed" && " Check your threads before you retry."}
+      </PersonaWarning>
+    )}
+  </>;
   const raises = plan.changes.filter((item) => grants.includes(item.grant)
     && (item.grant === "open_ready_pr" || item.grant === "repair_push" || item.grant === "semi_auto"));
   return (
     <article className="transcript-request persona-card" aria-label="Setup proposal"
-      data-kind="setup-proposal" data-status={displayStatus}>
+      data-kind="setup-proposal" data-status={displayStatus} data-collapsed={collapsed || undefined} tabIndex={-1}>
       <header className="persona-row">
-        <strong>Setup proposal · Configure PwrAgent on this machine</strong>
+        <strong>Setup proposal · {collapsed ? projectName : "Configure PwrAgent on this machine"}</strong>
         {version > 1 && <span className="chip">v{version}</span>}
         <span className="persona-row" role="status">{status === "applying" && <PendingSpinner pairing="paired" />}
           {labels[displayStatus]}
         </span>
+        {receipt && <button type="button" className="button button--ghost" data-setup-toggle aria-expanded={receipt.expanded}
+          onClick={receipt.onToggle}>Details</button>}
+        {receipt?.onDismiss && <button type="button" className="button button--ghost persona-icon-button"
+          aria-label="Dismiss setup proposal" onClick={receipt.onDismiss}><CloseIcon size={14} /></button>}
       </header>
+      {collapsed ? <div className="persona-receipt">
+        {summary && <div>{summary}</div>}
+        {failure}
+        {warnings}
+        {error && <div role="alert">{error}</div>}
+      </div> : <>
       <footer className="persona-actions">
-        {status === "failed" && <PersonaWarning>Couldn’t apply: {failureMessage}</PersonaWarning>}
+        {failure}
         {proposal.selfApprovalRefused && pending && <PersonaWarning>{SELF_APPROVAL_WARNING}</PersonaWarning>}
+        {pending && spending.error && <div role="status">{spending.error}</div>}
         {decide && <div className="persona-row">
-          {(status === "stale" || status === "expired" || fullyBlocked) &&
+          {(status === "stale" || status === "expired") &&
             <button className="button button--primary" disabled={busy}
-              onClick={() => decide({ id, version, action: "refresh" })}>Refresh proposal</button>}
+              onClick={() => void refresh()}>Refresh proposal</button>}
           {status === "stale" && <button className="button button--secondary" disabled={busy} onClick={deny}>Deny</button>}
-          {pending && <>
-            {!fullyBlocked && <button className="button button--primary" disabled={!canApprove} onClick={approve}>Approve</button>}
-            {status === "blocked" && !fullyBlocked &&
+          {pending && (!needsInput || approvals.length > 0) && <button className="button button--primary" disabled={!canApprove} onClick={approve}>Approve</button>}
+          {pending && !needsInput && <>
+            {status === "blocked" &&
               <button className="button button--secondary" disabled={busy}
-                onClick={() => decide({ id, version, action: "refresh" })}>Refresh proposal</button>}
+                onClick={() => void refresh()}>Refresh proposal</button>}
             <button className="button button--secondary" aria-expanded={expanded} aria-pressed={expanded}
               onClick={() => setExpanded(!expanded)}>Review each</button>
             <button className="button button--secondary" disabled={busy} onClick={deny}>Deny</button>
             <input aria-label="Reason for denial" maxLength={512} placeholder="Reason (optional)"
               value={reason} onChange={(event) => setReason(event.target.value)} />
           </>}
-          {status === "partial" &&
-            <button className="button button--primary" disabled={busy}
-              onClick={() => decide({ id, version, action: "refresh" })}>Propose remaining changes</button>}
+          {resolving && remedies.map((entry, i) => (
+            <button key={entry.remedy} disabled={busy} onClick={entry.open}
+              className={"button " + (i || approvals.length ? "button--secondary" : "button--primary")}>{entry.label}</button>
+          ))}
+          {(resolving || status === "partial") &&
+            <button className={"button " + (resolving && (remedies.length || approvals.length) ? "button--secondary" : "button--primary")}
+              disabled={busy} onClick={() => void refresh()}>
+              {status === "partial" && !resolving ? "Propose remaining changes" : "Check again"}</button>}
+          {status === "denied" && proposal.closedAt !== undefined &&
+            <button className="button button--secondary" disabled={busy} onClick={() => void refresh()}>Check again</button>}
+          {(needsInput || status === "partial" && proposal.closedAt === undefined) &&
+            <button className="button button--secondary" disabled={busy} onClick={deny}>Close</button>}
           {status === "failed" && <>
             <button className="button button--primary" disabled={busy}
-              onClick={() => decide({ id, version, action: "retry" })}>Retry</button>
+              onClick={() => void decide({ id, version, action: "retry" })}>Retry</button>
             <button className="button button--secondary" disabled={busy} onClick={deny}>Deny</button>
           </>}
         </div>}
+        <div aria-live="polite" className="persona-checked">
+          {checked && !busy && !error && resolving && "Nothing has changed since the last check."}
+        </div>
       </footer>
       <div className="persona-body">
         {status === "denied" && <div>
           {[proposal.reason, !proposal.dismissedFrom && !readback.length && "No changes made."].filter(Boolean).join(" · ")}
         </div>}
         {status === "stale" && <div>Settings changed since this was proposed.</div>}
-        {proposal.deliveryFailed
-          ? <PersonaWarning>Couldn’t post this result to the origin thread.</PersonaWarning>
-          : proposal.deliveryUncertain && (
-            <PersonaWarning>This result may not have reached the origin thread. It wasn’t sent again, to avoid a duplicate.</PersonaWarning>
-          )}
-        {unconfirmedAgent && (
-          <PersonaWarning>
-            A Setup Agent may have been created but wasn’t confirmed. No second one was started.
-            {status === "failed" && " Check your threads before you retry."}
-          </PersonaWarning>
-        )}
+        {warnings}
+        {inputs.length > 0 && <SetupInputs blockers={inputs} />}
         <div>Who applies it · {agent ? agent.name + " · Existing Agent"
           : unconfirmedAgent ? "New Setup Agent (not confirmed)"
           : status === "failed" || proposal.dismissedFrom || status === "applying" ? "New Setup Agent"
-          : status === "denied" || status === "expired" ? "New Setup Agent (not created)"
+          : status === "denied" || status === "expired" || needsInput ? "New Setup Agent (not created)"
             : "New Setup Agent (created if you approve)"}</div>
         <div className="persona-row">
           <span className="tooltip-target" data-tooltip={scope} data-tooltip-format="identifier">{projectName}</span>
           {plan.repositoryKey && <span className="persona-repository">{plan.repositoryKey}</span>}
         </div>
-        {pending && <div>Approve to apply these changes once. Expires {new Date(expiresAt).toLocaleString(undefined, {
+        {!resolving && status === "blocked" && remedies.length > 0 && <div className="persona-row">
+          {remedies.map((entry) => <button key={entry.remedy} className="button button--secondary" disabled={busy}
+            onClick={entry.open}>{entry.label}</button>)}
+        </div>}
+        {kept && <section aria-label="Already applied">
+          <strong>Already applied in v{kept.version}</strong>
+          {kept.readback.filter(({ setting }) => !changes.has(setting)).map(({ setting, value }) =>
+            <div className="persona-fact" key={setting}><code>{setting}</code> · <code>{valueText(value)}</code></div>)}
+        </section>}
+        {pending && !needsInput && <div>Approve to apply these changes once. Expires {new Date(expiresAt).toLocaleString(undefined, {
           dateStyle: "short", timeStyle: "short",
         })}</div>}
         <section aria-label={actual ? "Actual settings" : "Changes"}>
@@ -180,7 +272,7 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
                   onChange={() => setExcluded((prev) => prev.includes(grant)
                     ? prev.filter((item) => item !== grant) : [...prev, grant])} />}
                 <code>{setting}</code>
-                {blocker && Array.from(blocker, (reason) => <span key={reason}>Blocked · {reason}</span>)}
+                {blocker && !needsInput && Array.from(blocker, (reason) => <span key={reason}>Blocked · {reason}</span>)}
               </label>
               <code data-column={actual ? "Was" : "Now"}>{change ? valueText(change.before) : "—"}</code>
               <code data-column={actual ? "Effective now" : "Proposed"}>{actual ? observed.has(setting) ? valueText(observed.get(setting)) : "—" : valueText(change?.after)}
@@ -190,11 +282,22 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
           })}
           {plan.info?.map(({ setting, value }, i) => <div className="persona-fact" key={i}>{setting} · {value}</div>)}
         </section>
+        {optIns.length > 0 && <section aria-label="Separate choices">
+          <strong>Separate choices</strong>
+          {optIns.map(({ grant, setting, before, after }) => <label key={grant + setting} className="persona-opt-in">
+            <input type="checkbox" checked={optedIn.includes(grant)} disabled={busy || !decide}
+              onChange={() => setOptedIn((prev) => prev.includes(grant)
+                ? prev.filter((item) => item !== grant) : [...prev, grant])} />
+            <span>{optInLabels[grant]}<br />
+              <code>{setting}: {valueText(before)} → {valueText(after)}</code></span>
+          </label>)}
+        </section>}
         {raises.length > 0 && pending && <div><strong>You’re raising</strong>
           {raises.map(({ setting, after, grant }) => <div key={setting}>
             {grant === "open_ready_pr" && "Single ready PR · "}<code>{setting} → {valueText(after)}</code>
           </div>)}
         </div>}
+        <SetupSpendingSection plan={plan} state={spending} editable={Boolean(decide) && pending && !expired} busy={busy} approved={proposal.approvedSpending} />
         <strong>Not included</strong>
         <div>Unlinked branches aren’t picked up. Only branches a thread worked on.</div>
         {Array.from(omissions, (message) => <div key={message}>{message}</div>)}
@@ -203,35 +306,96 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
         {onOpenThread && <button className="button button--secondary"
           onClick={() => onOpenThread(origin.backend, origin.threadId)}>Open thread</button>}
       </div>
+      </>}
+      {dialog}
     </article>
   );
 }
 
-function SetupList({ origin, onOpenThread }: { origin?: TaskThread } & Partial<PanelProps>) {
+type ThreadProps = { onOpenSettings?: OpenSetupSettings; onFocusComposer?: () => void };
+
+function SetupList({ origin, onOpenThread, onOpenSettings, onFocusComposer }: {
+  origin?: TaskThread;
+} & Partial<PanelProps> & ThreadProps) {
   const { store, state, operator } = useSetupProposals();
+  const { dismissed, dismiss } = useDismissedSetupReceipts();
+  const [toggled, setToggled] = useState<ReadonlySet<string>>(new Set());
+  const list = useRef<HTMLElement>(null);
+  // The proposal whose control last had focus, while the operator is still there.
+  const focused = useRef<{ id: string; element: HTMLElement } | undefined>(undefined);
+  useLayoutEffect(() => {
+    const last = focused.current;
+    if (!last || document.activeElement !== document.body || state?.busy.has(last.id)) return;
+    // Deciding, dismissing or replacing a card removes the control that had focus.
+    if (last.element.isConnected && !last.element.matches(":disabled")) {
+      last.element.focus();
+      return;
+    }
+    const cards = Array.from(list.current?.querySelectorAll<HTMLElement>("[data-setup-id]") ?? []);
+    const card = cards.find((entry) => entry.dataset.setupId === last.id) ?? cards[0];
+    const target = card?.querySelector<HTMLElement>("[data-setup-toggle]") ?? card?.querySelector<HTMLElement>("article");
+    focused.current = undefined;
+    if (target) target.focus();
+    else onFocusComposer?.();
+  });
+  function track(id: string, event: FocusEvent<HTMLElement>) {
+    // A portaled dialog bubbles here through React, but it restores its own focus.
+    if (event.target instanceof HTMLElement && event.currentTarget.contains(event.target)) {
+      focused.current = { id, element: event.target };
+    }
+  }
+  function release(event: FocusEvent<HTMLElement>) {
+    // Leaving on purpose moves focus or blurs a control that still works.
+    if (event.relatedTarget || event.target.isConnected && !event.target.matches(":disabled") && document.hasFocus()) {
+      focused.current = undefined;
+    }
+  }
   if (!state || !store) return onOpenThread ? <p>Approvals unavailable</p> : null;
-  const rows = origin ? state.proposals?.filter((item) =>
-    item.origin.backend === origin.backend && item.origin.threadId === origin.threadId)
-    .sort((a, b) => b.createdAt - a.createdAt) : state.proposals;
-  if (!onOpenThread && !rows?.length) return null;
+  const rows = origin && state.proposals ? threadSetupRows(state.proposals, origin, dismissed) : state.proposals;
+  function receipt(proposal: SetupProposal): Receipt | undefined {
+    const { status } = proposal;
+    if (!origin || status === "pending" || status === "blocked" || status === "applying") return;
+    const key = setupReceiptKey(proposal);
+    const settled = setupSettled(proposal);
+    return {
+      // A settled result starts compact. One that still needs the operator starts open.
+      expanded: settled === toggled.has(key),
+      onToggle: () => setToggled((prev) => {
+        const next = new Set(prev);
+        if (!next.delete(key)) next.add(key);
+        return next;
+      }),
+      ...(settled ? { onDismiss: () => dismiss(key) } : {}),
+    };
+  }
+  // A failed read matters here only if this thread may have a request.
+  if (!onOpenThread && !rows?.length && (rows || !state.error)) return null;
   return (
-    <section className={onOpenThread ? "persona-panel" : "persona-inline"}
+    <section ref={list} className={onOpenThread ? "persona-panel" : "persona-inline"}
       aria-label={onOpenThread ? "Approvals" : "Thread setup"}>
       {state.error ? <div role="alert">{state.error}
         <button className="button button--secondary" onClick={store.refresh}>Reload</button>
       </div> : !rows ? "Loading approvals…" : !rows.length ? "No proposals" : null}
       {rows?.map((proposal) => (
-        <SetupProposalCard key={JSON.stringify([proposal.id, proposal.version])} proposal={proposal}
-          onOpenThread={onOpenThread} busy={state.busy.has(proposal.id) || Boolean(state.error)}
-          error={state.errors.get(proposal.id)} decide={operator ? store.decide : undefined} />
+        <div key={proposal.id} data-setup-id={proposal.id} onFocus={(event) => track(proposal.id, event)} onBlur={release}>
+          <SetupProposalCard key={proposal.version} proposal={proposal}
+            onOpenThread={onOpenThread} onOpenSettings={onOpenSettings} receipt={receipt(proposal)}
+            busy={state.busy.has(proposal.id) || Boolean(state.error)}
+            error={state.errors.get(proposal.id)} decide={operator ? store.decide : undefined} />
+        </div>
       ))}
     </section>
   );
 }
 
-export function ThreadSetup({ origin }: { origin: TaskThread }) {
-  return <SetupList origin={origin} />;
-}
+type ThreadSetupProps = { origin: TaskThread } & ThreadProps;
+
+// The thread view renders for every streamed update. These cards only change
+// with their proposals, which arrive through the store.
+export const ThreadSetup = memo(function ThreadSetup(props: ThreadSetupProps) {
+  return <SetupList {...props} />;
+}, (prev, next) => prev.origin.backend === next.origin.backend && prev.origin.threadId === next.origin.threadId
+  && prev.onOpenSettings === next.onOpenSettings && prev.onFocusComposer === next.onFocusComposer);
 
 export function ApprovalsPanel(props: PanelProps) {
   return <SetupList {...props} />;

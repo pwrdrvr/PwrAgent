@@ -2,12 +2,16 @@ import {
   defaultFactoryAvailabilityPlan, parseFactoryAvailabilityPlan, type FactoryAvailabilityPlan,
 } from "@pwragent/shared/factory-availability";
 import {
-  MAX_FACTORY_FLEET_BUDGET_USD, MAX_FACTORY_FLEET_MANAGERS,
-  type FactoryBudgetShare, type FactoryFleetEnrollment, type FactoryFleetRecord,
+  MAX_FACTORY_FLEET_BUDGET_USD,
+  MAX_FACTORY_FLEET_MANAGERS,
+  factoryFleetGrants,
+  type FactoryBudgetShare,
+  type FactoryFleetEnrollment,
+  type FactoryFleetGrant,
+  type FactoryFleetRecord,
 } from "@pwragent/shared/factory-fleet";
 import { normalizeCanonicalRepositoryKey } from "@pwragent/shared/factory-federation";
 import type { FactoryProjectModelRole } from "@pwragent/shared/factory-workflow";
-import { factorySetupGrants, type FactorySetupGrant } from "@pwragent/shared/setup-proposal";
 import type { DesktopSettingsConfigPatch } from "@pwragent/shared/contracts/settings";
 import { modelRoles } from "./factory-project-automation";
 import type { TomlEdit, TomlEditScalar, TomlTables, TomlValue } from "./toml-editor";
@@ -34,9 +38,9 @@ function strings(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
 }
 
-function grants(value: unknown): FactorySetupGrant[] {
+function grants(value: unknown): FactoryFleetGrant[] {
   const listed = new Set(strings(value));
-  return factorySetupGrants.filter((grant) => listed.has(grant));
+  return factoryFleetGrants.filter((grant) => listed.has(grant));
 }
 
 function rows(value: TomlValue | undefined): Row[] {

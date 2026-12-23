@@ -7,8 +7,7 @@ import {
   type FactoryAvailabilityPlan,
 } from "@pwragent/shared/factory-availability";
 import { FACTORY_PEER_REACH_STATES } from "@pwragent/shared/factory-delivery-loop";
-import type { FactoryFleetHostView } from "@pwragent/shared/factory-fleet";
-import { factorySetupGrants } from "@pwragent/shared/setup-proposal";
+import { factoryFleetGrants, type FactoryFleetHostView } from "@pwragent/shared/factory-fleet";
 import {
   FACTORY_GRANT_ORDER,
   factoryAvailabilityDraft,
@@ -105,7 +104,7 @@ describe("machines view model", () => {
     fc.assert(fc.property(
       fc.uniqueArray(fc.constantFrom("a", "b", "c", "d")),
       fc.uniqueArray(fc.constantFrom("a", "b", "c", "d")),
-      fc.subarray([...factorySetupGrants]),
+      fc.subarray([...factoryFleetGrants]),
       (members, visible, grants) => {
         const draft = factoryWorkflowDraft({
           repositoryKey: "github.com/pwrdrvr/pwragent", revision: 1, updatedAt: 1, updatedByInstanceId: "a",
@@ -137,7 +136,7 @@ describe("machines view model", () => {
   });
 
   it("shows every grant once", () => {
-    expect([...FACTORY_GRANT_ORDER].sort()).toEqual([...factorySetupGrants].sort());
+    expect([...FACTORY_GRANT_ORDER].sort()).toEqual([...factoryFleetGrants].sort());
   });
 
   it("does not read an empty or unclear budget as a number", () => {

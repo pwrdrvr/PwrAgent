@@ -8,9 +8,12 @@ import type { FactoryPeerReachState } from "@pwragent/shared/factory-delivery-lo
 import type { FactoryWorkHolder } from "@pwragent/shared/factory-dispatch";
 import {
   MAX_FACTORY_FLEET_REPOSITORIES,
+  factoryFleetGrants,
   factoryFleetWorkflowKey,
   type FactoryConfigureRefusal,
+  type FactoryFleetBlocker,
   type FactoryFleetEnrollment,
+  type FactoryFleetGrant,
   type FactoryFleetHostView,
   type FactoryFleetProjectStatus,
   type FactoryFleetRecord,
@@ -23,7 +26,6 @@ import {
   type FactoryPeerStatusRequest,
   type FactoryPeerStatusResponse,
 } from "@pwragent/shared/factory-fleet";
-import { factorySetupGrants, type FactorySetupBlocker, type FactorySetupGrant } from "@pwragent/shared/setup-proposal";
 import {
   createFactoryBudgetCoordinator,
   factoryBudgetShareApplies,
@@ -46,7 +48,7 @@ import { mapLimited } from "./map-limited";
 /** Authorities that can be taken back without stopping work that is already running. */
 export const WITHDRAWABLE_FACTORY_GRANTS = [
   "semi_auto", "open_ready_pr", "repair_push",
-] as const satisfies readonly FactorySetupGrant[];
+] as const satisfies readonly FactoryFleetGrant[];
 
 export interface FactoryFleetState {
   availability?: FactoryAvailabilityPlan;
@@ -82,11 +84,11 @@ export interface FactoryFleetOwnerPorts {
   /** Spent or reserved today. */
   usedUsd(projectKey: string): number;
   /** Authorities not in force for one checkout, and why. */
-  readMissingSettings(projectKey: string): Promise<FactorySetupBlocker[]>;
+  readMissingSettings(projectKey: string): Promise<FactoryFleetBlocker[]>;
   applySettings(input: {
     projectKey: string;
-    apply: FactorySetupGrant[];
-    withdraw: FactorySetupGrant[];
+    apply: FactoryFleetGrant[];
+    withdraw: FactoryFleetGrant[];
     /** Automatic work was applied before this enrollment, so its costs may have to be saved again. */
     renewCosts: boolean;
     enrollment: FactoryFleetEnrollment;
@@ -178,8 +180,8 @@ export function createFactoryFleetOwner(ports: FactoryFleetOwnerPorts) {
     }
     const { withheld } = splitFactoryFleetGrants(wanted, ports.readState().enrollment);
     const missing = await ports.readMissingSettings(ownerProjectKey);
-    const applied: FactorySetupGrant[] = [];
-    const remaining: FactorySetupBlocker[] = [];
+    const applied: FactoryFleetGrant[] = [];
+    const remaining: FactoryFleetBlocker[] = [];
     for (const grant of wanted) {
       const found = missing.find((entry) => entry.grant === grant);
       if (!found) applied.push(grant);
@@ -279,7 +281,7 @@ export function createFactoryFleetOwner(ports: FactoryFleetOwnerPorts) {
       await serialize(repositoryKey, async () => {
         const current = recordFor(repositoryKey);
         if (!current || factoryFleetWorkflowKey(current.workflow) !== factoryFleetWorkflowKey(workflow)) return;
-        const next = factorySetupGrants.filter((grant) => current.settled?.includes(grant) || reached.includes(grant));
+        const next = factoryFleetGrants.filter((grant) => current.settled?.includes(grant) || reached.includes(grant));
         await ports.write({ fleetRecord: { ...current, settled: next } });
       });
     });
@@ -623,7 +625,7 @@ export function createFactoryFleetOwner(ports: FactoryFleetOwnerPorts) {
       updatedAt: ports.now(),
       updatedByInstanceId: me.instanceId,
       members: [...new Set(input.members)].sort(),
-      grants: factorySetupGrants.filter((grant) => input.grants.includes(grant)),
+      grants: factoryFleetGrants.filter((grant) => input.grants.includes(grant)),
       dailyBudgetUsd: input.dailyBudgetUsd,
     };
     const labelFor = (id: string) => ports.peers().find((peer) => peer.instanceId === id)?.label ?? id;
