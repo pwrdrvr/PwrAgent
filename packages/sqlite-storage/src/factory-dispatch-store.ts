@@ -43,8 +43,24 @@ CREATE TABLE IF NOT EXISTS factory_work_holders (
 ) WITHOUT ROWID;
 `;
 
+const DAY_MS = 24 * 60 * 60_000;
+
 /** Far longer than a request can be in flight or a coordinator can keep an unsettled intent in use. */
-const RECEIPT_RETENTION_MS = 90 * 24 * 60 * 60_000;
+const RECEIPT_RETENTION_MS = 90 * DAY_MS;
+
+/** Nothing indexes the age of a row, so forgetting old ones reads the whole table. Once a day is enough. */
+class DailySweep {
+  private last: number | undefined;
+
+  /** Due again after a day, and also after the clock moved back by more than a day. */
+  isDue(now: number): boolean {
+    return this.last === undefined || Math.abs(now - this.last) >= DAY_MS;
+  }
+
+  done(now: number): void {
+    this.last = now;
+  }
+}
 
 /** The next step is an effect on another machine or a new thread, so the record must reach disk first. */
 function durable<T>(state: StateDb, write: () => T): T {
@@ -60,6 +76,8 @@ function parseReceipt(row: { receipt_json: string } | undefined): FactoryDispatc
 }
 
 export class SqliteFactoryDispatchReceiptStore implements FactoryDispatchReceiptStore {
+  private readonly sweep = new DailySweep();
+
   constructor(private readonly state: StateDb) {}
 
   read(coordinatorId: string, dispatchKey: string): FactoryDispatchReceipt | undefined {
@@ -77,9 +95,12 @@ export class SqliteFactoryDispatchReceiptStore implements FactoryDispatchReceipt
   }
 
   insert(receipt: FactoryDispatchReceipt): boolean {
-    return durable(this.state, () => {
-      this.state.raw.prepare("DELETE FROM factory_dispatch_receipts WHERE updated_at < ?")
-        .run(receipt.updatedAt - RECEIPT_RETENTION_MS);
+    const sweeps = this.sweep.isDue(receipt.updatedAt);
+    const inserted = durable(this.state, () => {
+      if (sweeps) {
+        this.state.raw.prepare("DELETE FROM factory_dispatch_receipts WHERE updated_at < ?")
+          .run(receipt.updatedAt - RECEIPT_RETENTION_MS);
+      }
       return this.state.raw.prepare(`
         INSERT INTO factory_dispatch_receipts
           (coordinator_id, dispatch_key, repository_key, work_item, state, updated_at, receipt_json)
@@ -89,6 +110,8 @@ export class SqliteFactoryDispatchReceiptStore implements FactoryDispatchReceipt
         receipt.state, receipt.updatedAt, JSON.stringify(receipt),
       ).changes === 1;
     });
+    if (sweeps) this.sweep.done(receipt.updatedAt);
+    return inserted;
   }
 
   advance(from: FactoryDispatchReceipt["state"], next: FactoryDispatchReceipt): boolean {
@@ -128,6 +151,8 @@ export class SqliteFactoryDispatchIntentStore implements FactoryDispatchIntentSt
 }
 
 export class SqliteFactoryWorkHolderStore implements FactoryWorkHolderStore {
+  private readonly sweep = new DailySweep();
+
   constructor(private readonly state: StateDb) {}
 
   read(repositoryKey: string, workItemKey: string): FactoryWorkHolder | undefined {
@@ -145,14 +170,18 @@ export class SqliteFactoryWorkHolderStore implements FactoryWorkHolderStore {
   }
 
   merge(holders: readonly FactoryWorkHolder[], now: number): void {
-    const newer = holders.filter((holder) => {
+    const isNewer = (holder: FactoryWorkHolder) => {
       const known = this.read(holder.repositoryKey, holder.workItemKey);
       return !known || compareFactoryWorkHolders(holder, known) > 0;
-    });
+    };
+    const newer = holders.filter(isNewer);
     if (!newer.length) return;
+    const sweeps = this.sweep.isDue(now);
     durable(this.state, () => {
-      this.state.raw.prepare("DELETE FROM factory_work_holders WHERE updated_at < ?")
-        .run(now - RECEIPT_RETENTION_MS);
+      if (sweeps) {
+        this.state.raw.prepare("DELETE FROM factory_work_holders WHERE updated_at < ?")
+          .run(now - RECEIPT_RETENTION_MS);
+      }
       const save = this.state.raw.prepare(`
         INSERT INTO factory_work_holders (repository_key, work_item, updated_at, holder_json)
         VALUES (?, ?, ?, ?)
@@ -160,8 +189,11 @@ export class SqliteFactoryWorkHolderStore implements FactoryWorkHolderStore {
           updated_at = excluded.updated_at, holder_json = excluded.holder_json
       `);
       for (const holder of newer) {
+        // The batch can name an item twice, and another window can have saved a later entry since the first look.
+        if (!isNewer(holder)) continue;
         save.run(holder.repositoryKey, holder.workItemKey, holder.updatedAt, JSON.stringify(holder));
       }
     });
+    if (sweeps) this.sweep.done(now);
   }
 }
