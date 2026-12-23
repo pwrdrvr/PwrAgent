@@ -2510,6 +2510,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     disableAutomaticCheckoutHibernation: getOwnerHostServices().disableAutomaticCheckoutHibernation,
     archiveCleanupCheckpointStore,
     worktreeContainerService,
+    codexHome,
   }, handlers, () => ports);
   const threadWorkspaceService = new ThreadWorkspaceService(context, {
     threadArchiveCoordinator,

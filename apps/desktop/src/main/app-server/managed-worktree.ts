@@ -1,5 +1,6 @@
-import path from "node:path";
+import { comparablePath } from "./comparable-path";
 import {
+  codexWorktreesRoots,
   isPwrAgentWorktreeLock,
   lockApprovalMatches,
   lockWorktreeInCodexFolder,
@@ -23,12 +24,12 @@ type GitRunner<T> = (args: string[]) => Promise<T>;
 /** A lock set between a removal's unlock and its remove would fail that
  * removal. So a removal waits for a lock being set, and an existing checkout
  * is not locked while it is being removed. Removals never wait for each
- * other: one that hangs must not hold up the next. */
+ * other: one that hangs must not hold up the next. Keyed by real path: a
+ * symlinked Codex home gives one checkout two spellings. */
 const removing = new Map<string, number>();
 const locking = new Map<string, Promise<unknown>>();
 
-async function setLock<T>(worktreePath: string, work: () => Promise<T>): Promise<T> {
-  const key = path.resolve(worktreePath);
+async function setLock<T>(key: string, work: () => Promise<T>): Promise<T> {
   const lock = work();
   locking.set(key, lock);
   try {
@@ -51,6 +52,8 @@ export async function addManagedWorktree<T>(params: {
   git: GitRunner<T>;
   /** Test seam: one temp directory cannot span two volumes. */
   separateVolume?: (repoRoot: string, worktreePath: string) => Promise<boolean>;
+  /** The selected Codex home, for a checkout that can be under it. */
+  codexHome?: string;
 }): Promise<T> {
   const result = await params.git(["worktree", "add", ...params.addArgs]);
   await lockAddedWorktree(params);
@@ -62,11 +65,12 @@ async function lockAddedWorktree(params: {
   worktreePath: string;
   git: GitRunner<unknown>;
   separateVolume?: (repoRoot: string, worktreePath: string) => Promise<boolean>;
+  codexHome?: string;
 }): Promise<void> {
   const { repoRoot, worktreePath, git, separateVolume } = params;
-  await setLock(worktreePath, async () => {
+  await setLock(await comparablePath(worktreePath), async () => {
     if (!await lockWorktreeOnSeparateVolume({ repoRoot, worktreePath, git, separateVolume })) {
-      await lockWorktreeInCodexFolder({ worktreePath, git });
+      await lockWorktreeInCodexFolder({ worktreePath, git, codexRoots: codexWorktreesRoots(params.codexHome) });
     }
   });
 }
@@ -77,10 +81,12 @@ async function lockAddedWorktree(params: {
 export async function protectCodexFolderWorktree(params: {
   worktreePath: string;
   git: GitRunner<unknown>;
-  codexRoot?: string;
+  codexRoot: string;
 }): Promise<boolean> {
-  if (removing.has(path.resolve(params.worktreePath))) return false;
-  return await setLock(params.worktreePath, () => lockWorktreeInCodexFolder(params));
+  const { worktreePath, git, codexRoot } = params;
+  const key = await comparablePath(worktreePath);
+  if (removing.has(key)) return false;
+  return await setLock(key, () => lockWorktreeInCodexFolder({ worktreePath, git, codexRoots: [codexRoot] }));
 }
 
 /**
@@ -107,7 +113,7 @@ export async function removeManagedWorktree<T>(params: {
    */
   removeGit?: GitRunner<T>;
 }): Promise<T> {
-  const key = path.resolve(params.worktreePath);
+  const key = await comparablePath(params.worktreePath);
   removing.set(key, (removing.get(key) ?? 0) + 1);
   try {
     const lock = locking.get(key);

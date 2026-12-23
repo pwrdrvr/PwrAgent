@@ -99,6 +99,8 @@ vi.mock("../settings/desktop-settings-singleton", () => ({
     resolveWorktreeStorage: () => "in-repo",
   }),
 }));
+const protectCodexFolderWorktrees = vi.hoisted(() => vi.fn(async (_params: { codexHome?: string }) => 0));
+vi.mock("../app-server/codex-folder-worktrees", () => ({ protectCodexFolderWorktrees }));
 const tempDirs: string[] = [];
 
 function createOverlayStoreMock() {
@@ -269,6 +271,18 @@ describe("DesktopBackendRegistry replay isolation", () => {
     );
 
     await registry.close();
+  });
+
+  it("protects worktrees under the selected Codex home", async () => {
+    const codexHome = path.join(os.tmpdir(), "pwragent-codex-profile-home");
+    settingsState.codexEnv = { CODEX_HOME: codexHome };
+    const registry = createDesktopBackendRegistry({ overlayStore: createOverlayStoreMock() });
+    try {
+      await registry.sweepInactiveThreads({ manual: false });
+      expect(protectCodexFolderWorktrees).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ codexHome }));
+    } finally {
+      await registry.close();
+    }
   });
 
   it("sets the Codex command shell PATH from the live client env", async () => {

@@ -5,7 +5,7 @@ import { protectCodexFolderWorktree } from "./managed-worktree";
 import { archiveWorkspacePaths } from "./thread-archive-helpers";
 import type { ThreadArchiveCandidate } from "./thread-archive-sweeper";
 import { listManagedWorktrees, nodeWorktreeRootReader } from "./unreferenced-worktrees";
-import { codexWorktreesRoot, readWorktreeLockAt } from "./worktree-volume-lock";
+import { codexWorktreesRoots, readWorktreeLockAt } from "./worktree-volume-lock";
 
 /** No PwrAgent build existed before this, so no folder id is older. */
 const EARLIEST_FOLDER_ID_MS = Date.UTC(2025, 0, 1);
@@ -24,16 +24,20 @@ export function isPwrAgentWorktreeFolderId(id: string, now = Date.now()): boolea
 /** Worktrees PwrAgent created in the folder the ChatGPT app cleans up that no
  * lock keeps. Reads two folder levels and one small file per checkout, and
  * starts no Git process. Quitting waits for the sweep, so an abort ends the
- * scan at its next read. */
-export async function listUnlockedCodexFolderWorktrees(root = codexWorktreesRoot(), signal?: AbortSignal): Promise<string[]> {
+ * scan at its next read. No count limit: nothing reports a cut-off list here,
+ * and a checkout past one would never get its lock. */
+export async function listUnlockedCodexFolderWorktrees(root: string, signal?: AbortSignal): Promise<string[]> {
   const { paths } = await listManagedWorktrees([root], {
-    listDirectories: async (folder) => signal?.aborted ? [] : await nodeWorktreeRootReader.listDirectories(folder),
+    listDirectories: async (folder) => {
+      if (signal?.aborted) return [];
+      const names = await nodeWorktreeRootReader.listDirectories(folder);
+      return folder === root ? names.filter((id) => isPwrAgentWorktreeFolderId(id)) : names;
+    },
     isLinkedWorktree: async (folder) => !signal?.aborted && await nodeWorktreeRootReader.isLinkedWorktree(folder),
-  });
+  }, Number.POSITIVE_INFINITY);
   const unlocked: string[] = [];
   for (const checkout of paths) {
     if (signal?.aborted) break;
-    if (!isPwrAgentWorktreeFolderId(path.basename(path.dirname(checkout)))) continue;
     // A checkout whose Git directory cannot be read is left alone.
     const lock = await readWorktreeLockAt(checkout).catch(() => undefined);
     if (lock?.holder === "none") unlocked.push(checkout);
@@ -65,26 +69,29 @@ export function worktreesInUse(
 }
 
 /**
- * Locks the worktrees earlier builds put in the folder the ChatGPT app cleans
+ * Locks the worktrees earlier builds put in a folder the ChatGPT app cleans
  * up, while a thread still uses them. Threads are listed only when one of
  * those worktrees has no lock, and each worktree costs one Git process once.
  */
 export async function protectCodexFolderWorktrees(params: {
   listCandidates: () => Promise<readonly Pick<ThreadArchiveCandidate, "thread" | "overlay">[]>;
   signal: AbortSignal;
-  root?: string;
+  /** The Codex home PwrAgent selected. The default one is always covered. */
+  codexHome?: string;
 }): Promise<number> {
-  const root = params.root ?? codexWorktreesRoot();
-  const unlocked = await listUnlockedCodexFolderWorktrees(root, params.signal);
-  if (!unlocked.length || params.signal.aborted) return 0;
-  const canonicalRoot = await realpath(root);
-  const inUse = worktreesInUse(unlocked, await params.listCandidates(), [...new Set([path.resolve(root), canonicalRoot])]);
   let locked = 0;
-  for (const worktreePath of inUse) {
+  for (const root of codexWorktreesRoots(params.codexHome)) {
+    const unlocked = await listUnlockedCodexFolderWorktrees(root, params.signal);
     if (params.signal.aborted) break;
-    if (await protectCodexFolderWorktree({
-      worktreePath, codexRoot: root, git: (args) => runGitCommand(worktreePath, args, { timeout: 10_000 }),
-    })) locked += 1;
+    if (!unlocked.length) continue;
+    const canonicalRoot = await realpath(root);
+    const inUse = worktreesInUse(unlocked, await params.listCandidates(), [...new Set([root, canonicalRoot])]);
+    for (const worktreePath of inUse) {
+      if (params.signal.aborted) break;
+      if (await protectCodexFolderWorktree({
+        worktreePath, codexRoot: root, git: (args) => runGitCommand(worktreePath, args, { timeout: 10_000 }),
+      })) locked += 1;
+    }
   }
   return locked;
 }

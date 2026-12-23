@@ -10,6 +10,7 @@ import type {
 import { buildPwrAgentChildProcessEnv } from "../child-process-env";
 import { runGitCommand } from "./git-executable";
 import { worktreeArchiveInternals } from "./worktree-archive-service";
+import { comparablePath } from "./comparable-path";
 import { addManagedWorktree, removeManagedWorktree } from "./managed-worktree";
 import { isPwrAgentDriveLock, isPwrAgentWorktreeLock } from "./worktree-volume-lock";
 
@@ -76,27 +77,6 @@ async function pathKind(target: string): Promise<"missing" | "empty-dir" | "occu
     if (code === "ENOENT") return "missing";
     if (code === "ENOTDIR") return "occupied";
     throw error;
-  }
-}
-
-/**
- * Git records a worktree by its real path, and a deleted folder has none to
- * resolve. Resolve the nearest ancestor that still exists instead, so
- * `/var/...` and `/private/var/...` name the same record on macOS.
- */
-async function comparablePath(target: string): Promise<string> {
-  const resolved = path.resolve(target);
-  const tail: string[] = [];
-  let current = resolved;
-  for (;;) {
-    try {
-      return path.join(await realpath(current), ...tail.reverse());
-    } catch {
-      const parent = path.dirname(current);
-      if (parent === current) return resolved;
-      tail.push(path.basename(current));
-      current = parent;
-    }
   }
 }
 
@@ -272,6 +252,7 @@ export class WorktreeRecoveryService {
         worktreePath,
         addArgs: detached ? ["--detach", worktreePath, startPoint] : [worktreePath, startPoint],
         git: (args) => this.git(repositoryPath, args),
+        codexHome: this.options.gitEnv?.CODEX_HOME,
       });
       if (cleanCommit && !detached) {
         try {

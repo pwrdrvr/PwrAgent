@@ -132,16 +132,19 @@ as Git's documentation advises for removable media.
 The ChatGPT app's cleanup skips a worktree Git has locked. Threads from earlier builds still work under
 `$CODEX_HOME/worktrees`, so PwrAgent locks those with `PWRAGENT_CODEX_FOLDER_LOCK_REASON`. It is PwrAgent's
 own lock like the drive lock: `readWorktreeLockHolder` reads `pwragent`, and every PwrAgent removal clears it.
+Both the selected Codex home and the process's default one are covered (`codexWorktreesRoots`): an auth profile
+has its own, and the ChatGPT app does not follow PwrAgent's selection.
 
 - `addManagedWorktree` sets it on a checkout restored or recreated there. The hourly sweep's first step
   (`codex-folder-worktrees.ts`, one minute after launch) sets it on the existing ones.
 - That step locks only a worktree PwrAgent created, by its folder id (a base-36 creation time; the ChatGPT
   app uses four hex digits), and only while an unarchived thread works in it. `codex-thread.json` does not
   tell the two apart: both write it. Any existing lock stays as it is.
-- It lists threads only when it finds such a worktree without a lock, and runs one Git command per
-  worktree, once.
+- It scans the whole folder, without the maintenance scan's limit of 1,000 worktrees. It lists threads only
+  when it finds such a worktree without a lock, and runs one Git command per worktree, once.
 - `managed-worktree.ts` never locks an existing checkout while PwrAgent is removing it, and a removal waits
-  for a lock command already running, so the step cannot lock a checkout between the unlock and the remove.
+  for a lock command already running, so the step cannot lock a checkout between the unlock and the remove. Checkouts are matched by real
+  path, since a symlinked Codex home gives one checkout two spellings.
 - It does not mean an unplugged drive, so recovery clears it when the whole `<hash>` folder is gone.
 - Builds through 1.6.36 read it as someone else's lock: they keep the worktree and ask before removing it.
 

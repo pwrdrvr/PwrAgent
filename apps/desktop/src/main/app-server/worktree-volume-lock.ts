@@ -74,7 +74,16 @@ export function codexWorktreesRoot(codexHome?: string): string {
 }
 
 /**
- * Locks a worktree in the folder the ChatGPT app cleans up. Returns false for
+ * Every folder that cleanup can run in: the Codex home PwrAgent selected, such
+ * as an auth profile's, and this process's default one. The ChatGPT app does
+ * not follow PwrAgent's selection, and earlier builds used either.
+ */
+export function codexWorktreesRoots(codexHome?: string): string[] {
+  return [...new Set([codexWorktreesRoot(codexHome), codexWorktreesRoot()])];
+}
+
+/**
+ * Locks a worktree in a folder the ChatGPT app cleans up. Returns false for
  * a worktree elsewhere, and for one that already has any lock: every lock
  * stops that cleanup, and another holder's reason must stay. Best effort,
  * like the drive lock.
@@ -82,12 +91,17 @@ export function codexWorktreesRoot(codexHome?: string): string {
 export async function lockWorktreeInCodexFolder(params: {
   worktreePath: string;
   git: GitRunner;
-  codexRoot?: string;
+  codexRoots: readonly string[];
 }): Promise<boolean> {
   try {
-    const [root, worktree] = await Promise.all([realpath(params.codexRoot ?? codexWorktreesRoot()), realpath(params.worktreePath)]);
-    const relative = path.relative(root, worktree);
-    if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return false;
+    const worktree = await realpath(params.worktreePath);
+    const roots = await Promise.all(params.codexRoots.map((root) => realpath(root).catch(() => undefined)));
+    const inside = roots.some((root) => {
+      if (root === undefined) return false;
+      const relative = path.relative(root, worktree);
+      return relative && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+    });
+    if (!inside) return false;
     if ((await readWorktreeLockAt(params.worktreePath)).holder !== "none") return false;
     await params.git(["worktree", "lock", "--reason", PWRAGENT_CODEX_FOLDER_LOCK_REASON, params.worktreePath]);
     return true;

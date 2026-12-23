@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import fc from "fast-check";
@@ -13,7 +13,8 @@ import {
 import * as gitBoundary from "../app-server/git-executable";
 import { addManagedWorktree, protectCodexFolderWorktree, removeManagedWorktree } from "../app-server/managed-worktree";
 import type { ThreadArchiveCandidate } from "../app-server/thread-archive-sweeper";
-import { nodeWorktreeRootReader } from "../app-server/unreferenced-worktrees";
+import { MAX_DISCOVERED_WORKTREES, nodeWorktreeRootReader } from "../app-server/unreferenced-worktrees";
+import { WorktreeArchiveService } from "../app-server/worktree-archive-service";
 import { WorktreeRecoveryService } from "../app-server/worktree-recovery-service";
 import {
   PWRAGENT_CODEX_FOLDER_LOCK_REASON,
@@ -99,11 +100,12 @@ describe("worktrees in the folder the ChatGPT app cleans up", () => {
       async (checkouts, aliasedRoot) => {
         const { root, repo, codexRoot } = await fixture();
         // Threads can record the folder through a symlinked home.
-        let recordedRoot = codexRoot;
+        let recordedHome = path.dirname(codexRoot);
         if (aliasedRoot && process.platform !== "win32") {
-          recordedRoot = path.join(root, "alias");
-          await symlink(codexRoot, recordedRoot);
+          recordedHome = path.join(root, "alias");
+          await symlink(path.dirname(codexRoot), recordedHome);
         }
+        const recordedRoot = path.join(recordedHome, "worktrees");
         const threads: Pick<ThreadArchiveCandidate, "thread" | "overlay">[] = [];
         const worktrees = checkouts.map((checkout, index) => {
           const id = checkout.madeBy === "pwragent" ? folderId(index) : (0xa100 + index).toString(16);
@@ -119,7 +121,7 @@ describe("worktrees in the folder the ChatGPT app cleans up", () => {
         });
 
         await protectCodexFolderWorktrees({
-          listCandidates: async () => threads, signal: new AbortController().signal, root: recordedRoot,
+          listCandidates: async () => threads, signal: new AbortController().signal, codexHome: recordedHome,
         });
 
         const locks = worktrees.map((worktree) => lockReason(repo, worktree));
@@ -150,8 +152,15 @@ describe("worktrees in the folder the ChatGPT app cleans up", () => {
     await fc.assert(fc.asyncProperty(
       // Which waiting command runs next, by position among those waiting.
       fc.array(fc.nat(1), { minLength: 5, maxLength: 5 }), fc.constantFrom("none", "pwragent", "operator"),
-      async (picks, initial) => {
-        const { repo, codexRoot } = await fixture();
+      fc.boolean(),
+      async (picks, initial, aliased) => {
+        const { root, repo, codexRoot } = await fixture();
+        // The pass scans the configured home; an archive removes the real path.
+        let scannedRoot = codexRoot;
+        if (aliased && process.platform !== "win32") {
+          await symlink(path.dirname(codexRoot), path.join(root, "alias"));
+          scannedRoot = path.join(root, "alias", "worktrees");
+        }
         const worktree = path.join(codexRoot, folderId(0), "atlas");
         git(repo, ["worktree", "add", "-q", "--detach", worktree]);
         if (initial !== "none") {
@@ -166,7 +175,9 @@ describe("worktrees in the folder the ChatGPT app cleans up", () => {
         // Either side can start first, and the other at any step after it.
         const remove = turn().then(() => removeManagedWorktree({ worktreePath: worktree, force: true, git: scheduledGit }))
           .then(() => "removed", () => "refused");
-        const protect = turn().then(() => protectCodexFolderWorktree({ worktreePath: worktree, codexRoot, git: scheduledGit }));
+        const protect = turn().then(() => protectCodexFolderWorktree({
+          worktreePath: path.join(scannedRoot, folderId(0), "atlas"), codexRoot: scannedRoot, git: scheduledGit,
+        }));
         let settled = false;
         const all = Promise.all([remove, protect]).finally(() => { settled = true; });
         for (let step = 0; !settled; step += 1) {
@@ -185,7 +196,10 @@ describe("worktrees in the folder the ChatGPT app cleans up", () => {
       numRuns: 5,
       // Orders that fail the removal without the guard: the lock lands after
       // the removal found none, after its unlock, or was already on its way.
-      examples: [[[0, 0, 1, 0, 0], "none"], [[0, 1, 0, 1, 0], "pwragent"], [[1, 0, 0, 0, 0], "none"]],
+      examples: [
+        [[0, 0, 1, 0, 0], "none", false], [[0, 1, 0, 1, 0], "pwragent", false], [[1, 0, 0, 0, 0], "none", false],
+        [[0, 0, 1, 0, 0], "none", true], [[1, 0, 0, 0, 0], "none", true],
+      ],
     });
   }, 60_000);
 
@@ -241,7 +255,7 @@ describe("worktrees in the folder the ChatGPT app cleans up", () => {
         threads.push(thread(`t${made}`, { worktreePath: worktree }));
       }
       const listCandidates = vi.fn(async () => threads);
-      const pass = () => protectCodexFolderWorktrees({ listCandidates, signal: new AbortController().signal, root: codexRoot });
+      const pass = () => protectCodexFolderWorktrees({ listCandidates, signal: new AbortController().signal });
       starts.mockClear();
       expect(await pass()).toBe(added);
       expect(starts).toHaveBeenCalledTimes(added);
@@ -278,15 +292,63 @@ describe("worktrees in the folder the ChatGPT app cleans up", () => {
       return await readdirNames(folder);
     });
     const listCandidates = vi.fn(async () => []);
-    expect(await protectCodexFolderWorktrees({ listCandidates, signal: quitting.signal, root: codexRoot })).toBe(0);
+    expect(await protectCodexFolderWorktrees({ listCandidates, signal: quitting.signal })).toBe(0);
     expect(reads).toHaveBeenCalledTimes(3);
     expect(listCandidates).not.toHaveBeenCalled();
   });
 
+  // An auth profile's Codex home differs from this process's default one, and
+  // the ChatGPT app can use either.
+  it("are locked under the selected Codex home and the default one", async () => {
+    const { root, repo, codexRoot } = await fixture();
+    const codexHome = path.join(root, "codex-home", "profiles", "work");
+    const worktrees = [codexRoot, path.join(codexHome, "worktrees")].map((folder, index) => path.join(folder, folderId(index), "atlas"));
+    for (const worktree of worktrees) git(repo, ["worktree", "add", "-q", "--detach", worktree]);
+    expect(await protectCodexFolderWorktrees({
+      listCandidates: async () => worktrees.map((worktreePath, index) => thread(`t${index}`, { worktreePath })),
+      signal: new AbortController().signal, codexHome,
+    })).toBe(2);
+    expect(worktrees.map((worktree) => lockReason(repo, worktree)))
+      .toEqual([PWRAGENT_CODEX_FOLDER_LOCK_REASON, PWRAGENT_CODEX_FOLDER_LOCK_REASON]);
+
+    const worktreePath = path.join(codexHome, "worktrees", folderId(2), "atlas");
+    git(repo, ["branch", "fix/retry"]);
+    expect(await new WorktreeRecoveryService({ gitEnv: { CODEX_HOME: codexHome } }).recreate({
+      backend: "codex", threadId: "t2", repositoryPath: repo, worktreePath, branch: "fix/retry",
+    })).toMatchObject({ status: "recreated" });
+    expect(lockReason(repo, worktreePath)).toBe(PWRAGENT_CODEX_FOLDER_LOCK_REASON);
+
+    await writeFile(path.join(worktreePath, "note.txt"), "keep\n");
+    const archive = new WorktreeArchiveService({ gitEnv: { CODEX_HOME: codexHome } });
+    const snapshot = await archive.archive({ backend: "codex", threadId: "t2", repositoryPath: repo, worktreePath });
+    expect(existsSync(worktreePath)).toBe(false);
+    await archive.restore({
+      backend: "codex", threadId: "t2", worktreePath, repositoryPath: repo,
+      snapshotRef: snapshot.snapshotRef, snapshotCommit: snapshot.snapshotCommit, snapshot,
+    });
+    expect(lockReason(repo, worktreePath)).toBe(PWRAGENT_CODEX_FOLDER_LOCK_REASON);
+  });
+
+  // Maintenance lists at most 1,000 worktrees; this scan reports to nobody.
+  it("are found past the maintenance discovery limit", async () => {
+    const { root, codexRoot } = await fixture();
+    const lockedGitDirectory = path.join(root, "locked-git-directory");
+    await mkdir(lockedGitDirectory);
+    await writeFile(path.join(lockedGitDirectory, "locked"), "keep");
+    const names = Array.from({ length: MAX_DISCOVERED_WORKTREES + 1 }, (_, index) => path.join(codexRoot, folderId(index), "atlas"));
+    await Promise.all(names.map(async (checkout, index) => {
+      await mkdir(checkout, { recursive: true });
+      const last = index === MAX_DISCOVERED_WORKTREES;
+      await writeFile(path.join(checkout, ".git"), `gitdir: ${last ? path.join(root, "unlocked-git-directory") : lockedGitDirectory}\n`);
+    }));
+    expect(await listUnlockedCodexFolderWorktrees(codexRoot)).toEqual([names.at(-1)]);
+  });
+
   it("are left alone when the folder does not exist", async () => {
     const listCandidates = vi.fn(async () => []);
+    process.env.CODEX_HOME = path.join(os.tmpdir(), "pwragent-no-such-codex-home");
     expect(await protectCodexFolderWorktrees({
-      listCandidates, signal: new AbortController().signal, root: path.join(os.tmpdir(), "pwragent-no-such-codex-folder"),
+      listCandidates, signal: new AbortController().signal,
     })).toBe(0);
     expect(listCandidates).not.toHaveBeenCalled();
   });
