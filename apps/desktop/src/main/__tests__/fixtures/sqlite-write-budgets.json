@@ -1,4 +1,6 @@
 {
+  "factory-work-holder-announcement": {"commits": 3, "note": "One item placed on the coordinator with two other machines: one holder row on each of the three. The next step and a reconnect add none.", "observedWalBytes": 12456, "rowsChanged": 3, "statements": 6},
+  "factory-remote-dispatch-lost-reply": {"commits": 3, "note": "One remote dispatch: the coordinator's intent, then the owner's reservation and thread receipt. Settling the lost reply only reads.", "observedWalBytes": 16512, "rowsChanged": 3, "statements": 4},
   "connect-repair-checks": {"commits": 2, "note": "gateway start, Connect restore and one hour of checks for a repair made in Cloudflare, gateway stop", "observedWalBytes": 16480, "rowsChanged": 2, "statements": 2},
   "factory-mixed-pr-revocation": {"commits": 2, "note": "One synchronous commit revokes the claim and queue together. One guarded commit applies the latest PR snapshot.", "observedWalBytes": 24720, "rowsChanged": 2, "statements": 2},
   "factory-base-only-invalidation": {"commits": 1, "note": "One commit to invalidate the saved assessment. Duplicate base notifications make zero writes.", "observedWalBytes": 12360, "rowsChanged": 1, "statements": 1},

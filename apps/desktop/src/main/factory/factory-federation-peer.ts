@@ -27,6 +27,29 @@ import {
   type FactoryProjectOption,
   type FactoryProjectPeerHost,
 } from "@pwragent/shared/factory-projection";
+import { parseFactoryAvailabilityPlan, parseFactoryHostConditions } from "@pwragent/shared/factory-availability";
+import {
+  MAX_FACTORY_DISPATCH_PROMPT_CHARS,
+  MAX_FACTORY_WORK_HOLDERS,
+  type FactoryPeerDispatchRequest,
+  type FactoryWorkHolder,
+} from "@pwragent/shared/factory-dispatch";
+import {
+  FACTORY_CONFIGURE_REFUSALS,
+  MAX_FACTORY_FLEET_BUDGET_USD,
+  MAX_FACTORY_FLEET_MEMBERS,
+  MAX_FACTORY_FLEET_REPOSITORIES,
+  factoryFleetGrants,
+  type FactoryBudgetShare,
+  type FactoryFleetBlocker,
+  type FactoryFleetGrant,
+  type FactoryFleetProjectStatus,
+  type FactoryFleetWorkflow,
+  type FactoryPeerConfigureRequest,
+  type FactoryPeerConfigureResponse,
+  type FactoryPeerStatusRequest,
+  type FactoryPeerStatusResponse,
+} from "@pwragent/shared/factory-fleet";
 import type {
   FactoryPeerConfigurableAutopilotMode,
   FactoryPeerPoliciesRequest,
@@ -58,11 +81,16 @@ const VALID_OVERRIDES = new Set<FactoryAdvanceLocalStepOverrideKind>([
   "commit_only",
 ]);
 
-function assertRecord(raw: unknown, label: string): Record<string, unknown> {
+export function assertObject(raw: unknown, label: string): Record<string, unknown> {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new Error(`${label} must be an object.`);
   }
-  const record = raw as Record<string, unknown>;
+  return raw as Record<string, unknown>;
+}
+
+/** For requests, which the caller must not address to a further machine. */
+function assertRecord(raw: unknown, label: string): Record<string, unknown> {
+  const record = assertObject(raw, label);
   if ("federationTarget" in record && record.federationTarget !== undefined) {
     throw new Error(`${label} must not carry a recursive federationTarget.`);
   }
@@ -72,7 +100,7 @@ function assertRecord(raw: unknown, label: string): Record<string, unknown> {
   return record;
 }
 
-function readBoundedString(
+export function readBoundedString(
   value: unknown,
   field: string,
   maxLength: number,
@@ -813,5 +841,278 @@ export function stampPeerPrStateForViewer(
     ...(snoozedUntil !== undefined ? { snoozedUntil } : { snoozedUntil: undefined }),
     settled,
     ...(managedReview ? { managedReview } : { managedReview: undefined }),
+  };
+}
+
+function readRepositoryKey(value: unknown): string {
+  const repositoryKey = normalizeCanonicalRepositoryKey(readBoundedString(value, "repositoryKey", 300)!);
+  if (!repositoryKey) {
+    throw new Error("repositoryKey must be a valid canonical host/owner/repo identifier.");
+  }
+  return repositoryKey;
+}
+
+export function readCount(value: unknown, field: string): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`${field} must be a whole number of zero or more.`);
+  }
+  return value;
+}
+
+export function readBudgetUsd(value: unknown, field: string): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > MAX_FACTORY_FLEET_BUDGET_USD) {
+    throw new Error(`${field} must be from 0 to ${MAX_FACTORY_FLEET_BUDGET_USD}.`);
+  }
+  return value;
+}
+
+export function validateFactoryPeerStatusRequest(raw: unknown): FactoryPeerStatusRequest {
+  const record = assertRecord(raw, "Factory peer status request");
+  if (!Array.isArray(record.repositoryKeys) || record.repositoryKeys.length > MAX_FACTORY_FLEET_REPOSITORIES) {
+    throw new Error(`repositoryKeys must be an array of at most ${MAX_FACTORY_FLEET_REPOSITORIES} entries.`);
+  }
+  if (record.includeSettings !== undefined && typeof record.includeSettings !== "boolean") {
+    throw new Error("includeSettings must be a boolean.");
+  }
+  return {
+    repositoryKeys: [...new Set(record.repositoryKeys.map(readRepositoryKey))],
+    ...(record.includeSettings ? { includeSettings: true } : {}),
+  };
+}
+
+export function readSetupGrants(value: unknown): FactoryFleetGrant[] {
+  if (!Array.isArray(value) || value.some((grant) => !factoryFleetGrants.includes(grant as never))) {
+    throw new Error(`grants must be a list of: ${factoryFleetGrants.join(", ")}.`);
+  }
+  return factoryFleetGrants.filter((grant) => (value as FactoryFleetGrant[]).includes(grant));
+}
+
+/** One order, so two machines never hold different copies of the same revision. */
+export function readInstanceIds(value: unknown, field: string, max = MAX_FACTORY_FLEET_MEMBERS): string[] {
+  if (!Array.isArray(value) || value.length > max) {
+    throw new Error(`${field} must be an array of at most ${max} instance ids.`);
+  }
+  return [...new Set(value.map((id) => readBoundedString(id, field, 200)!))].sort();
+}
+
+export function validateFactoryFleetWorkflow(raw: unknown): FactoryFleetWorkflow {
+  const record = assertRecord(raw, "Factory fleet workflow");
+  return {
+    repositoryKey: readRepositoryKey(record.repositoryKey),
+    revision: readCount(record.revision, "revision"),
+    updatedAt: readCount(record.updatedAt, "updatedAt"),
+    updatedByInstanceId: readBoundedString(record.updatedByInstanceId, "updatedByInstanceId", 200)!,
+    members: readInstanceIds(record.members, "members"),
+    grants: readSetupGrants(record.grants),
+    dailyBudgetUsd: readBudgetUsd(record.dailyBudgetUsd, "dailyBudgetUsd"),
+  };
+}
+
+export function validateFactoryBudgetShare(raw: unknown): FactoryBudgetShare {
+  const record = assertRecord(raw, "Factory budget share");
+  return {
+    repositoryKey: readRepositoryKey(record.repositoryKey),
+    usd: readBudgetUsd(record.usd, "usd"),
+    ceilingUsd: readBudgetUsd(record.ceilingUsd, "ceilingUsd"),
+    refineryEpoch: readCount(record.refineryEpoch, "refineryEpoch"),
+    sequence: readCount(record.sequence, "sequence"),
+    coordinatorId: readBoundedString(record.coordinatorId, "coordinatorId", 200)!,
+  };
+}
+
+function validateFactoryWorkHolder(raw: unknown, repositoryKey: string): FactoryWorkHolder {
+  const record = assertRecord(raw, "Factory work holder");
+  const holderInstanceId = readBoundedString(record.holderInstanceId, "holderInstanceId", 200, false);
+  const holderLabel = readBoundedString(record.holderLabel, "holderLabel", 200, false);
+  return {
+    repositoryKey,
+    workItemKey: readBoundedString(record.workItemKey, "workItemKey", 300)!,
+    ...(holderInstanceId ? { holderInstanceId } : {}),
+    ...(holderLabel ? { holderLabel } : {}),
+    coordinatorId: readBoundedString(record.coordinatorId, "coordinatorId", 200)!,
+    refineryEpoch: readCount(record.refineryEpoch, "refineryEpoch"),
+    updatedAt: readCount(record.updatedAt, "updatedAt"),
+  };
+}
+
+export function validateFactoryPeerConfigureRequest(raw: unknown): FactoryPeerConfigureRequest {
+  const record = assertRecord(raw, "Factory peer configure request");
+  switch (record.operation) {
+    case "availability": {
+      const parsed = parseFactoryAvailabilityPlan({
+        ...assertRecord(record.plan, "Factory availability plan"), revision: 0, updatedAt: 0,
+      });
+      if (!parsed) throw new Error("The availability plan is not valid.");
+      const { revision: _revision, updatedAt: _updatedAt, ...plan } = parsed;
+      return { operation: "availability", expectedRevision: readCount(record.expectedRevision, "expectedRevision"), plan };
+    }
+    case "workflow":
+      return {
+        operation: "workflow",
+        workflow: validateFactoryFleetWorkflow(record.workflow),
+        ...(record.announce === true ? { announce: true } : {}),
+      };
+    case "share":
+      return {
+        operation: "share",
+        share: validateFactoryBudgetShare(record.share),
+        replacesSequence: readCount(record.replacesSequence, "replacesSequence"),
+        workflowKey: readBoundedString(record.workflowKey, "workflowKey", 300)!,
+      };
+    case "holders": {
+      const repositoryKey = readRepositoryKey(record.repositoryKey);
+      if (!Array.isArray(record.holders) || record.holders.length > MAX_FACTORY_WORK_HOLDERS) {
+        throw new Error(`holders must list at most ${MAX_FACTORY_WORK_HOLDERS} items.`);
+      }
+      return {
+        operation: "holders",
+        repositoryKey,
+        holders: record.holders.map((entry) => validateFactoryWorkHolder(entry, repositoryKey)),
+      };
+    }
+    default:
+      throw new Error("operation must be availability, workflow, share or holders.");
+  }
+}
+
+function readUsedUsd(value: unknown, field: string): number {
+  // Spending can pass the ceiling by one turn, so only its shape is checked.
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) throw new Error(`${field} must be an amount.`);
+  return value;
+}
+
+function readSetupBlocker(raw: unknown): FactoryFleetBlocker {
+  const { grant, reason } = assertRecord(raw, "Factory setup blocker");
+  if (!factoryFleetGrants.includes(grant as never)) throw new Error("grant is not supported.");
+  return { grant: grant as FactoryFleetGrant, reason: String(reason).slice(0, 1_000) };
+}
+
+function parseFactoryFleetProjectStatus(raw: unknown): FactoryFleetProjectStatus {
+  const record = assertRecord(raw, "Factory project status");
+  const repositoryKey = readRepositoryKey(record.repositoryKey);
+  const spend = assertRecord(record.spend, "spend");
+  const ownerProjectKey = readBoundedString(record.ownerProjectKey, "ownerProjectKey", 4_096, false);
+  const label = readBoundedString(record.label, "label", 300, false);
+  const desired = record.desired === undefined ? undefined : validateFactoryFleetWorkflow(record.desired);
+  const share = record.share === undefined ? undefined : validateFactoryBudgetShare(record.share);
+  // A machine must not answer for one project with another one's budget.
+  if ((desired && desired.repositoryKey !== repositoryKey) || (share && share.repositoryKey !== repositoryKey)) {
+    throw new Error("The project status names two repositories.");
+  }
+  const settings = record.settings === undefined ? undefined : assertRecord(record.settings, "settings");
+  return {
+    repositoryKey,
+    ...(ownerProjectKey ? { ownerProjectKey } : {}),
+    ...(label ? { label } : {}),
+    ...(desired ? { desired } : {}),
+    ...(share ? { share } : {}),
+    ...(settings
+      ? {
+        settings: {
+          applied: factoryFleetGrants.filter((grant) => Array.isArray(settings.applied) && settings.applied.includes(grant)),
+          remaining: Array.isArray(settings.remaining)
+            ? settings.remaining.slice(0, factoryFleetGrants.length).map(readSetupBlocker)
+            : [],
+        },
+      }
+      : {}),
+    spend: {
+      day: readBoundedString(spend.day, "spend.day", 10)!,
+      usedUsd: readUsedUsd(spend.usedUsd, "spend.usedUsd"),
+      limitUsd: readUsedUsd(spend.limitUsd, "spend.limitUsd"),
+    },
+    ...(record.error === undefined ? {} : { error: String(record.error).slice(0, 1_000) }),
+  };
+}
+
+/** Another machine's answer is data: checked and bounded before it is stored or shown. */
+export function parseFactoryPeerStatusResponse(raw: unknown, instanceId: string): FactoryPeerStatusResponse {
+  const record = assertObject(raw, "Factory peer status");
+  if (record.instanceId !== instanceId) throw new Error("Another instance answered.");
+  const availability = assertRecord(record.availability, "availability");
+  const plan = parseFactoryAvailabilityPlan(availability.plan);
+  if (!plan) throw new Error("The availability plan is not valid.");
+  const conditions = parseFactoryHostConditions(availability.conditions);
+  if (!Array.isArray(record.projects) || record.projects.length > MAX_FACTORY_FLEET_REPOSITORIES) {
+    throw new Error("projects is not valid.");
+  }
+  const enrollment = record.enrollment === undefined ? undefined : assertRecord(record.enrollment, "enrollment");
+  return {
+    instanceId,
+    instanceLabel: String(record.instanceLabel).slice(0, 200),
+    sampledAt: readCount(record.sampledAt, "sampledAt"),
+    availability: { plan, ...(conditions ? { conditions } : {}) },
+    ...(enrollment
+      ? {
+        enrollment: {
+          grants: factoryFleetGrants.filter((grant) => Array.isArray(enrollment.grants) && enrollment.grants.includes(grant)),
+          dailySpendUsd: readBudgetUsd(enrollment.dailySpendUsd, "dailySpendUsd"),
+          costsConfirmed: enrollment.costsConfirmed === true,
+        },
+      }
+      : {}),
+    projects: record.projects.map(parseFactoryFleetProjectStatus),
+  };
+}
+
+export function parseFactoryPeerConfigureResponse(raw: unknown): FactoryPeerConfigureResponse {
+  const record = assertRecord(raw, "Factory peer configure response");
+  if (record.ok !== true) {
+    const reason = FACTORY_CONFIGURE_REFUSALS.find((entry) => entry === record.reason);
+    if (!reason) throw new Error("The refusal is not supported.");
+    return { ok: false, reason, detail: String(record.detail).slice(0, 1_000) };
+  }
+  const availability = record.availability === undefined ? undefined : parseFactoryAvailabilityPlan(record.availability);
+  return {
+    ok: true,
+    ...(availability ? { availability } : {}),
+    ...(record.project === undefined ? {} : { project: parseFactoryFleetProjectStatus(record.project) }),
+  };
+}
+
+export function validateFactoryPeerDispatchRequest(raw: unknown): FactoryPeerDispatchRequest {
+  const record = assertRecord(raw, "Factory peer dispatch request");
+  const dispatchKey = readBoundedString(record.dispatchKey, "dispatchKey", 200)!;
+  if (record.operation === "settle") return { operation: "settle", dispatchKey };
+  if (record.operation !== "start") throw new Error("operation must be start or settle.");
+  if (typeof record.backend !== "string" || !isAppServerBackendKind(record.backend)) {
+    throw new Error("backend is not supported.");
+  }
+  if (record.workMode !== "worktree" && record.workMode !== "local") {
+    throw new Error("workMode must be worktree or local.");
+  }
+  if (typeof record.prompt !== "string" || !record.prompt || record.prompt.length > MAX_FACTORY_DISPATCH_PROMPT_CHARS) {
+    throw new Error(`prompt must be text of at most ${MAX_FACTORY_DISPATCH_PROMPT_CHARS} characters.`);
+  }
+  for (const flag of ["requireExistingThread", "requiresContainment", "ignoreSoftAvailability"] as const) {
+    if (record[flag] !== undefined && typeof record[flag] !== "boolean") throw new Error(`${flag} must be a boolean.`);
+  }
+  let existingThread: { backend: typeof record.backend; threadId: string } | undefined;
+  if (record.existingThread !== undefined) {
+    const thread = assertRecord(record.existingThread, "existingThread");
+    if (typeof thread.backend !== "string" || !isAppServerBackendKind(thread.backend)) {
+      throw new Error("existingThread.backend is not supported.");
+    }
+    existingThread = {
+      backend: thread.backend,
+      threadId: readBoundedString(thread.threadId, "existingThread.threadId", 200)!,
+    };
+  }
+  const branchName = readBoundedString(record.branchName, "branchName", 255, false);
+  return {
+    operation: "start",
+    dispatchKey,
+    repositoryKey: readRepositoryKey(record.repositoryKey),
+    workItemKey: readBoundedString(record.workItemKey, "workItemKey", 300)!,
+    action: readBoundedString(record.action, "action", 100)!,
+    refineryEpoch: readCount(record.refineryEpoch, "refineryEpoch"),
+    backend: record.backend,
+    workMode: record.workMode,
+    ...(branchName ? { branchName } : {}),
+    prompt: record.prompt,
+    ...(existingThread ? { existingThread } : {}),
+    ...(record.requireExistingThread ? { requireExistingThread: true } : {}),
+    ...(record.requiresContainment ? { requiresContainment: true } : {}),
+    ...(record.ignoreSoftAvailability ? { ignoreSoftAvailability: true } : {}),
   };
 }

@@ -69,8 +69,8 @@ function schemaAtV80(db: StateDb): { sha256: string; objects: number; userVersio
   // action projections, app update notices, targeted managed membership,
   // subthread lookup indexes, pin mount tokens, lifetime automation cost,
   // transcript accounting indexes, pending ACP compaction storage, Factory
-  // workflow tables (including review coverage and launch spend), script
-  // service tables, the active merge-hold lookup, active notice protection,
+  // workflow tables (including review coverage, launch spend and shared project
+  // dispatch), script service tables, the active merge-hold lookup, active notice protection,
   // Factory owner device name, turn routing,
   // setup proposals, worker reservations, result history and reports,
   // workflow setup, bindings, event rules and action journal, cache-read
@@ -109,6 +109,9 @@ function schemaAtV80(db: StateDb): { sha256: string; objects: number; userVersio
     && row.tbl_name !== "factory_worktree_pool"
     && row.tbl_name !== "factory_work_item_dag_nodes"
     && row.tbl_name !== "factory_work_item_dag_edges"
+    && row.tbl_name !== "factory_dispatch_receipts"
+    && row.tbl_name !== "factory_dispatch_intents"
+    && row.tbl_name !== "factory_work_holders"
     && row.tbl_name !== "setup_proposals"
     && row.tbl_name !== "setup_bootstrap"
     && row.tbl_name !== "setup_reports"
@@ -311,6 +314,7 @@ it("binds desktop adapters and state compatibility exports to one portable imple
 // SQLite's schema, rather than a list of expected columns, is the oracle.
 const upgrades = [
   { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP TABLE pwf3_command_events" },
+  { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP TABLE factory_dispatch_receipts; DROP TABLE factory_dispatch_intents; DROP TABLE factory_work_holders" },
   { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP TABLE assigned_agents; DROP TABLE assigned_dispatches; DROP TABLE assigned_waiters; DROP TABLE assigned_isolated_starts; DROP TABLE assigned_threads; DROP TABLE task_edges; DROP TRIGGER task_handoff_insert; DROP TRIGGER task_handoff_update; DROP TRIGGER task_handoff_delete; DROP VIEW task_handoff_source; DROP TABLE task_handoffs" },
   { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP TABLE automation_savings; DROP VIEW automation_savings_usage; DROP INDEX automation_runs_completed; DROP INDEX automation_dreaming_schedule; ALTER TABLE factory_workflow_runs DROP COLUMN turn_ids_json" },
   { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP INDEX dreaming_corrections; DROP INDEX dreaming_reviews" },

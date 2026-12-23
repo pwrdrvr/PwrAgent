@@ -1,4 +1,5 @@
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
+import { factoryFleetSpendLimit } from "@pwragent/owner-core/factory-fleet";
 import type { ParsedFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
 import {
@@ -163,7 +164,10 @@ export function projectSetupSnapshot(
   const profileWorkflow = resolveEffectiveProjectWorkflow(projectKey, effective, undefined, localOnly);
   const localPolicy = config.projectPolicies?.[projectKey];
   const automation = { ...resolveFactoryProjectAutomation(assignment) };
-  automation.spendUsd = Math.min(automation.spendUsd, policy.autopilot.dailySpendUsd, localPolicy?.dailySpendUsd ?? Infinity);
+  automation.spendUsd = Math.min(
+    automation.spendUsd, policy.autopilot.dailySpendUsd, localPolicy?.dailySpendUsd ?? Infinity,
+    factoryFleetSpendLimit(config, { projectKey, repositoryKey: env.repositoryKey }, owner.instanceId) ?? Infinity,
+  );
   if (plan.holds.length || assignment.attestedPlanDigest !== plan.digest) {
     delete automation.jevMaxUsd;
     delete automation.turnMaxUsd;

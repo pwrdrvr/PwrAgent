@@ -207,6 +207,11 @@ export const FEDERATION_BACKEND_METHODS = {
   readFactoryPeerPolicies: "backend.readFactoryPeerPolicies",
   setFactoryPeerAutopilotMode: "backend.setFactoryPeerAutopilotMode",
   syncFactoryRefineryAssignment: "backend.syncFactoryRefineryAssignment",
+  // Owners advertising `factory_federation_v3`: availability and project status,
+  // dispatch that starts at most once, and management within the owner's enrollment.
+  readFactoryPeerStatus: "backend.readFactoryPeerStatus",
+  dispatchFactoryPeerThread: "backend.dispatchFactoryPeerThread",
+  configureFactoryPeer: "backend.configureFactoryPeer",
 } as const;
 
 export type FederationBackendMethod =
@@ -447,6 +452,9 @@ export const FEDERATION_BACKEND_METHOD_CAPABILITIES: Record<
   // Toggling a peer's Semi-auto mode or syncing a Refinery host assignment authorizes automated turns/merges.
   [FEDERATION_BACKEND_METHODS.setFactoryPeerAutopilotMode]: "turn_control",
   [FEDERATION_BACKEND_METHODS.syncFactoryRefineryAssignment]: "turn_control",
+  [FEDERATION_BACKEND_METHODS.readFactoryPeerStatus]: "thread_navigation",
+  [FEDERATION_BACKEND_METHODS.dispatchFactoryPeerThread]: "turn_control",
+  [FEDERATION_BACKEND_METHODS.configureFactoryPeer]: "turn_control",
 };
 
 // Explicit deny decisions are exhaustive over the owner contract. Adding a new
@@ -636,6 +644,9 @@ export const FEDERATION_BACKEND_CONTAINED_DECISIONS = {
   [FEDERATION_BACKEND_METHODS.readFactoryPeerPolicies]: "deny",
   [FEDERATION_BACKEND_METHODS.setFactoryPeerAutopilotMode]: "deny",
   [FEDERATION_BACKEND_METHODS.syncFactoryRefineryAssignment]: "deny",
+  [FEDERATION_BACKEND_METHODS.readFactoryPeerStatus]: "deny",
+  [FEDERATION_BACKEND_METHODS.dispatchFactoryPeerThread]: "deny",
+  [FEDERATION_BACKEND_METHODS.configureFactoryPeer]: "deny",
 } satisfies Record<(typeof FEDERATION_BACKEND_METHODS)[keyof typeof FEDERATION_BACKEND_METHODS], "deny" | "allow">;
 
 export const FEDERATION_PEER_ROLE_METHOD = "federation.peerRole.v1";

@@ -1289,6 +1289,7 @@ export const FACTORY_LANDING_CHANNEL = "factory:landing";
 export const FACTORY_ADMISSION_CHANNEL = "factory:admission";
 export const FACTORY_AUTOPILOT_CHANNEL = "factory:autopilot";
 export const FACTORY_DELIVERY_LOOP_CHANNEL = "factory:delivery-loop";
+export const FACTORY_FLEET_CHANNEL = "factory:fleet";
 export const FACTORY_LINEAR_SCOPE_OPTIONS_CHANNEL = "factory:linear-scope-options";
 export const FACTORY_ATLASSIAN_SCOPE_OPTIONS_CHANNEL = "factory:atlassian-scope-options";
 export const FACTORY_READ_LOCAL_ITEMS_CHANNEL = "factory:readLocalItems";

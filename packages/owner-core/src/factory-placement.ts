@@ -1,13 +1,19 @@
 import type { FederationConnectionState, FederationPeerRole } from "@pwragent/shared/contracts/federation";
+import {
+  strictestFactoryAvailability,
+  type ResolvedFactoryAvailability,
+} from "@pwragent/shared/factory-availability";
+import { isUntrustedExternalWorkItem } from "@pwragent/shared/factory-external-work";
 import { normalizeCanonicalRepositoryKey } from "@pwragent/shared/factory-federation";
 import {
   FACTORY_EXECUTION_TARGET_ISOLATION_RANK,
-  TRUSTED_AUTHOR_ASSOCIATIONS,
   type FactoryDeliveryLoopIssueInput,
   type FactoryExecutionTarget,
-  type FactoryGitHubAuthorAssociation,
+  type FactoryHostResources,
   type FactoryItemPlacementOverride,
+  type FactoryPeerReachState,
   type FactoryPlacementBlockReason,
+  type FactoryPlacementExplanation,
   type FactoryPlacementPolicy,
 } from "@pwragent/shared/factory-delivery-loop";
 
@@ -51,6 +57,15 @@ export interface FactoryPlacementCandidateHost {
   machineActiveLeaseCount?: number;
   /** True when this host already owns a live thread/worktree for the work item. */
   ownsExistingThread?: boolean;
+  /** Its owner lets this coordinator manage shared projects there. */
+  enrolled?: boolean;
+  /** Why the coordinator can or cannot use this host, when it knows more than `status`. */
+  reach?: FactoryPeerReachState;
+  reachDetail?: string;
+  /** The owner's willingness to take work, separate from connectivity. Absent means no plan applies. */
+  availability?: ResolvedFactoryAvailability;
+  /** Measured memory and load of the physical machine. */
+  resources?: FactoryHostResources;
 }
 
 export interface ResolvedPlacementRequirement {
@@ -68,74 +83,15 @@ export type FactoryPlacementSelectionResult =
     requirement: ResolvedPlacementRequirement;
     reusingExistingHost: boolean;
     reason: string;
+    explanations: FactoryPlacementExplanation[];
   }
   | {
     ok: false;
     blockReason: FactoryPlacementBlockReason;
     requirement: ResolvedPlacementRequirement;
     detail: string;
+    explanations: FactoryPlacementExplanation[];
   };
-
-function normalizeLogin(login: string | undefined): string {
-  return (login ?? "").trim().replace(/^@/, "").toLowerCase();
-}
-
-function isTrustedAuthor(
-  authorLogin: string | undefined,
-  authorAssociation: FactoryGitHubAuthorAssociation | undefined,
-  ownerLogins: readonly string[],
-): boolean {
-  const normalized = normalizeLogin(authorLogin);
-  if (ownerLogins.length > 0) {
-    if (!normalized) return false;
-    for (const allowed of ownerLogins) {
-      if (normalizeLogin(allowed) === normalized) return true;
-    }
-    return false;
-  }
-  if (!authorAssociation) return false;
-  return TRUSTED_AUTHOR_ASSOCIATIONS.has(authorAssociation);
-}
-
-/**
- * Determines whether a work item or its attached pull request originates from
- * an untrusted 3rd-party external contributor (fail-closed when external PR
- * metadata is present and the author is not trusted).
- */
-export function isUntrustedExternalWorkItem(
-  issue: Pick<
-    FactoryDeliveryLoopIssueInput,
-    "source" | "authorLogin" | "authorAssociation" | "isExternalContributor" | "pr"
-  >,
-  config: { ownerLogins?: readonly string[] },
-): boolean {
-  if (issue.isExternalContributor === true) {
-    return true;
-  }
-  const ownerLogins = config.ownerLogins ?? [];
-
-  if (issue.pr) {
-    if (issue.pr.isCrossRepository === true) {
-      // Fork PRs are treated as external unless explicitly authored by a trusted maintainer.
-      if (!isTrustedAuthor(issue.pr.authorLogin, issue.pr.authorAssociation, ownerLogins)) {
-        return true;
-      }
-    }
-    if (issue.pr.authorAssociation !== undefined || issue.pr.authorLogin !== undefined) {
-      if (!isTrustedAuthor(issue.pr.authorLogin, issue.pr.authorAssociation, ownerLogins)) {
-        return true;
-      }
-    }
-  }
-
-  if (issue.authorAssociation !== undefined || (ownerLogins.length > 0 && issue.authorLogin !== undefined)) {
-    if (!isTrustedAuthor(issue.authorLogin, issue.authorAssociation, ownerLogins)) {
-      return true;
-    }
-  }
-
-  return false;
-}
 
 /**
  * Merges profile-local and repo `.pwragent/FACTORY.md` placement policies using
@@ -206,7 +162,7 @@ export function mergePlacementPoliciesWithRatchet(
 export function resolveEffectivePlacementRequirement(input: {
   issue: Pick<
     FactoryDeliveryLoopIssueInput,
-    "source" | "authorLogin" | "authorAssociation" | "isExternalContributor" | "pr" | "placementOverride"
+    "source" | "kind" | "authorLogin" | "authorAssociation" | "isExternalContributor" | "pr" | "placementOverride"
   >;
   localPolicy?: FactoryPlacementPolicy;
   repoPolicy?: FactoryPlacementPolicy;
@@ -343,14 +299,37 @@ function hasAvailableCpuCapacity(host: FactoryPlacementCandidateHost): boolean {
   return true;
 }
 
+/** Memory one Factory task is assumed to need: an agent, a build and its tests. */
+export const FACTORY_TASK_MEMORY_BYTES = 8 * 1024 ** 3;
+const FACTORY_TASK_CPUS = 2;
+
+/**
+ * How many more Factory tasks a machine's measured memory and load leave room
+ * for. `undefined` when there is no memory reading, so an unmeasured machine is
+ * never mistaken for a large one.
+ */
+export function factoryTaskHeadroom(host: FactoryPlacementCandidateHost): number | undefined {
+  const memory = host.resources?.availableMemoryBytes;
+  if (memory === undefined || !Number.isFinite(memory) || memory < 0) return undefined;
+  const byMemory = Math.floor(memory / FACTORY_TASK_MEMORY_BYTES);
+  const cpuCount = host.resources?.cpuCount;
+  const byCpu = cpuCount !== undefined && cpuCount > 0
+    ? Math.floor(Math.max(0, cpuCount - (host.resources?.loadAvg1m ?? 0)) / FACTORY_TASK_CPUS)
+    : byMemory;
+  // Tasks placed moments ago have not reached the memory or load readings yet.
+  return Math.min(byMemory, byCpu) - (host.machineActiveLeaseCount ?? host.activeLeaseCount);
+}
+
 /**
  * Deterministic total order over eligible, capacity-available candidate hosts:
  * 1. Host already owning the work item's live thread/worktree (prevents duplicate worktrees)
- * 2. Always-on hosts (Outposts / servers) preferred over interactive desktops
- * 3. Non-interactive hosts preferred over interactive Macs
- * 4. Lower physical-machine active lease count
- * 5. Higher free CPU slots
- * 6. Lexicographically smallest `instanceId`
+ * 2. Hosts whose owner would rather avoid work now (battery, metered) go last
+ * 3. Measured hosts before unmeasured ones, then more room for tasks by memory and load
+ * 4. Always-on hosts (Outposts / servers) preferred over interactive desktops
+ * 5. Non-interactive hosts preferred over interactive Macs
+ * 6. Lower physical-machine active lease count
+ * 7. Higher free CPU slots
+ * 8. Lexicographically smallest `instanceId`
  */
 export function comparePlacementCandidates(
   left: FactoryPlacementCandidateHost,
@@ -359,6 +338,19 @@ export function comparePlacementCandidates(
   const leftOwns = left.ownsExistingThread === true;
   const rightOwns = right.ownsExistingThread === true;
   if (leftOwns !== rightOwns) return leftOwns ? -1 : 1;
+
+  const leftAvoid = left.availability?.avoid === true;
+  const rightAvoid = right.availability?.avoid === true;
+  if (leftAvoid !== rightAvoid) return leftAvoid ? 1 : -1;
+
+  const leftHeadroom = factoryTaskHeadroom(left);
+  const rightHeadroom = factoryTaskHeadroom(right);
+  if ((leftHeadroom === undefined) !== (rightHeadroom === undefined)) {
+    return leftHeadroom === undefined ? 1 : -1;
+  }
+  if (leftHeadroom !== undefined && rightHeadroom !== undefined && leftHeadroom !== rightHeadroom) {
+    return rightHeadroom - leftHeadroom;
+  }
 
   if (left.isAlwaysOn !== right.isAlwaysOn) {
     return left.isAlwaysOn ? -1 : 1;
@@ -413,14 +405,58 @@ export interface SelectFactoryPlacementHostInput {
   reconcilingHandoff?: boolean;
   issue: Pick<
     FactoryDeliveryLoopIssueInput,
-    "source" | "authorLogin" | "authorAssociation" | "isExternalContributor" | "pr" | "placementOverride"
+    "source" | "kind" | "authorLogin" | "authorAssociation" | "isExternalContributor" | "pr" | "placementOverride"
   >;
   localPolicy?: FactoryPlacementPolicy;
   repoPolicy?: FactoryPlacementPolicy;
   ownerLogins?: readonly string[];
   requiredBackend?: string;
   existingThreadHostInstanceId?: string;
+  /**
+   * The item has a live thread on `existingThreadHostInstanceId`. It then stays
+   * there, or waits, until that host is reachable or the operator takes over.
+   */
+  holdForExistingThread?: boolean;
+  /** The machines the operator chose for a shared project. Absent when the project is not shared. */
+  projectMembers?: readonly string[];
   candidates: readonly FactoryPlacementCandidateHost[];
+}
+
+const REACH_DETAIL: Record<Exclude<FactoryPeerReachState, "ready">, string> = {
+  disconnected: "Not connected.",
+  stale: "Its last answer is out of date.",
+  denied: "Its owner has not granted this coordinator access.",
+  unsupported: "Its PwrAgent version does not support Factory placement.",
+  no_checkout: "It has no checkout of this repository.",
+};
+
+function formatGib(bytes: number): string {
+  return `${Math.round(bytes / 1024 ** 3)} GB`;
+}
+
+function describeResources(host: FactoryPlacementCandidateHost): string {
+  const { resources } = host;
+  if (resources?.availableMemoryBytes === undefined) return "Memory and load not measured.";
+  const load = resources.cpuCount && resources.loadAvg1m !== undefined
+    ? `, load ${resources.loadAvg1m.toFixed(1)} on ${resources.cpuCount} CPUs`
+    : "";
+  return `${formatGib(resources.availableMemoryBytes)} memory available${load}.`;
+}
+
+/** Applies each machine's strictest owner setting to every profile on that machine. */
+function shareAvailabilityByMachine(
+  candidates: readonly FactoryPlacementCandidateHost[],
+): FactoryPlacementCandidateHost[] {
+  const byMachine = new Map<string, ResolvedFactoryAvailability[]>();
+  for (const candidate of candidates) {
+    const machineId = candidate.machineId?.trim();
+    if (!machineId || !candidate.availability) continue;
+    byMachine.set(machineId, [...(byMachine.get(machineId) ?? []), candidate.availability]);
+  }
+  return candidates.map((candidate) => {
+    const shared = strictestFactoryAvailability(byMachine.get(candidate.machineId?.trim() ?? "") ?? []);
+    return shared ? { ...candidate, availability: shared } : candidate;
+  });
 }
 
 /**
@@ -431,8 +467,12 @@ export interface SelectFactoryPlacementHostInput {
  * - Never falls back to a trusted Mac or uncontained peer when Contained Outpost
  *   isolation is required (by project policy, per-item override, or untrusted 3rd-party PR rule).
  * - Deduplicates co-hosted instances by `machineId` before ranking.
- * - Prefers reusing an existing owning host when it still satisfies isolation & capacity.
- * - Deprioritizes interactive Macs when an always-on/idle eligible peer has capacity.
+ * - With `holdForExistingThread`, never starts elsewhere while the owning host may still
+ *   have the thread, unless the operator names that host in a takeover.
+ * - An owner's draining or unavailable setting declines new work and cannot be overridden here.
+ * - A shared project sends new work only to its enrolled members, and to a contained Outpost
+ *   only what needs isolation or is pinned there.
+ * - Ranks measured memory and load first, then prefers always-on over interactive machines.
  */
 export function selectFactoryPlacementHost(
   input: SelectFactoryPlacementHostInput,
@@ -451,6 +491,7 @@ export function selectFactoryPlacementHost(
       requirement,
       detail: input.refineryDetail
         ?? "This host is not the authorized Singleton Refinery for this repository; skipping placement.",
+      explanations: [],
     };
   }
 
@@ -460,18 +501,96 @@ export function selectFactoryPlacementHost(
       blockReason: "refinery_handoff_reconciling",
       requirement,
       detail: "Reconciling active remote leases after Singleton Refinery handoff before admitting new work.",
+      explanations: [],
     };
   }
 
   const normalizedRepoKey = normalizeCanonicalRepositoryKey(input.repositoryKey)
     ?? input.repositoryKey.toLowerCase();
 
-  // Tag any candidate that already owns the item's thread.
-  const annotated = input.candidates.map((candidate) => (
-    input.existingThreadHostInstanceId && candidate.instanceId === input.existingThreadHostInstanceId
-      ? { ...candidate, ownsExistingThread: true }
-      : candidate
-  ));
+  const override = input.issue.placementOverride;
+  const ownerId = input.existingThreadHostInstanceId;
+  const takenOver = Boolean(
+    input.holdForExistingThread && ownerId && override?.takeoverFromInstanceId === ownerId,
+  );
+  // Tag any candidate that already owns the item's thread. A machine the
+  // operator took the item from no longer owns it and must not win it back.
+  const annotated = shareAvailabilityByMachine(input.candidates)
+    .filter((candidate) => !takenOver || candidate.instanceId !== ownerId)
+    .map((candidate) => (
+      ownerId && candidate.instanceId === ownerId
+        ? { ...candidate, ownsExistingThread: true }
+        : candidate
+    ));
+  const owner = takenOver ? undefined : annotated.find((candidate) => candidate.instanceId === ownerId);
+  const held = Boolean(input.holdForExistingThread && ownerId && !takenOver);
+
+  /** A shared project uses the machines the operator chose and whose owners agreed. */
+  const outsideProject = (host: FactoryPlacementCandidateHost): string | undefined => {
+    // A machine that left the project finishes what it already has.
+    if (!input.projectMembers || (held && host.instanceId === ownerId)) return undefined;
+    if (host.isContainedOutpost) {
+      return requirement.requiredContainedOutpost || requirement.pinnedInstanceId === host.instanceId
+        ? undefined
+        : "An isolated Outpost takes only work that needs isolation.";
+    }
+    if (!input.projectMembers.includes(host.instanceId)) return "It is not one of this project's machines.";
+    return host.enrolled ? undefined : "Its owner has not enrolled it for this coordinator.";
+  };
+  const acceptsWork = (host: FactoryPlacementCandidateHost): boolean => {
+    if (outsideProject(host)) return false;
+    const { availability } = host;
+    if (!availability || availability.state === "accepting") return true;
+    // A draining machine finishes what it already has.
+    if (availability.state === "draining" && held && host.instanceId === ownerId) return true;
+    return availability.overridable && override?.ignoreSoftAvailability === true;
+  };
+  const explain = (selected?: FactoryPlacementCandidateHost): FactoryPlacementExplanation[] => (
+    annotated.map((host) => {
+      const base = { instanceId: host.instanceId, instanceLabel: host.instanceLabel };
+      const reach = host.reach ?? (
+        !host.isLocal && host.status !== "connected"
+          ? "disconnected"
+          : host.hasCheckout ? "ready" : "no_checkout"
+      );
+      if (reach !== "ready") {
+        return { ...base, outcome: "excluded", detail: host.reachDetail ?? REACH_DETAIL[reach] };
+      }
+      if (!isHostConnectedAndReady(host, normalizedRepoKey, input.requiredBackend)) {
+        return { ...base, outcome: "excluded", detail: "It cannot start the required agent here." };
+      }
+      if (!hostMatchesTarget(host, requirement)) {
+        return { ...base, outcome: "excluded", detail: `It does not match: ${requirement.reason}` };
+      }
+      if (!acceptsWork(host)) {
+        return { ...base, outcome: "excluded", detail: outsideProject(host) ?? host.availability!.detail };
+      }
+      if (!hasAvailableCpuCapacity(host)) {
+        return { ...base, outcome: "excluded", detail: "It has no free Factory capacity." };
+      }
+      if (selected && host.instanceId === selected.instanceId) {
+        return { ...base, outcome: "selected", detail: describeResources(host) };
+      }
+      const sameMachine = selected?.machineId && host.machineId === selected.machineId;
+      return {
+        ...base,
+        outcome: "eligible",
+        detail: sameMachine
+          ? `Same computer as ${selected.instanceLabel}, so it adds no capacity.`
+          : host.availability?.avoid ? host.availability.detail : describeResources(host),
+      };
+    })
+  );
+
+  if (held && !(owner && (owner.isLocal || owner.status === "connected"))) {
+    return {
+      ok: false,
+      blockReason: "owning_host_unavailable",
+      requirement,
+      detail: `${owner ? `${owner.instanceLabel} owns` : "A machine that is no longer enrolled owns"} this item's thread and cannot be reached. Waiting avoids duplicate work; take the item over to run it elsewhere.`,
+      explanations: explain(),
+    };
+  }
 
   const pinnedHost = requirement.pinnedInstanceId
     ? annotated.find((host) => host.instanceId === requirement.pinnedInstanceId)?.instanceLabel : undefined;
@@ -482,6 +601,26 @@ export function selectFactoryPlacementHost(
       isHostConnectedAndReady(candidate, normalizedRepoKey, input.requiredBackend)
       && hostMatchesTarget(candidate, requirement),
   );
+
+  // A reachable owner keeps the item unless the operator's own placement rule
+  // now excludes it, for example when isolation was tightened.
+  if (held && owner && hostMatchesTarget(owner, requirement)) {
+    const ready = readyMatchingTarget.some((candidate) => candidate.instanceId === ownerId);
+    const reason = !ready
+      ? owner.reachDetail ?? "It cannot confirm its checkout of this repository."
+      : !acceptsWork(owner)
+        ? owner.availability!.detail
+        : hasAvailableCpuCapacity(owner) ? undefined : "It has no free Factory capacity.";
+    if (reason) {
+      return {
+        ok: false,
+        blockReason: "owning_host_unavailable",
+        requirement,
+        detail: `${owner.instanceLabel} owns this item's thread. ${reason}`,
+        explanations: explain(),
+      };
+    }
+  }
 
   if (readyMatchingTarget.length === 0) {
     if (requirement.requiredContainedOutpost) {
@@ -494,6 +633,7 @@ export function selectFactoryPlacementHost(
         detail: requirement.externalContributorTriggered
           ? "Blocked (fail-closed): untrusted external PR/issue requires an online Contained Outpost with this repository; refusing fallback to trusted hosts."
           : "Blocked (fail-closed): no online Contained Outpost with this repository is available; refusing fallback to trusted hosts.",
+        explanations: explain(),
       };
     }
     if (requirement.pinnedInstanceId) {
@@ -502,6 +642,7 @@ export function selectFactoryPlacementHost(
         blockReason: "pinned_host_unavailable",
         requirement,
         detail: `${pinnedLabel} is offline, lacks this repository, or cannot dispatch threads.`,
+        explanations: explain(),
       };
     }
     return {
@@ -509,10 +650,27 @@ export function selectFactoryPlacementHost(
       blockReason: "no_eligible_host_with_capacity",
       requirement,
       detail: `No eligible host matching '${requirement.executionTarget}' is connected with a checkout of ${normalizedRepoKey}.`,
+      explanations: explain(),
     };
   }
 
-  const withCapacity = readyMatchingTarget.filter(hasAvailableCpuCapacity);
+  const accepting = readyMatchingTarget.filter(acceptsWork);
+  if (accepting.length === 0) {
+    const declined = readyMatchingTarget.map((host) => `${host.instanceLabel}: ${outsideProject(host) ?? host.availability!.detail}`);
+    return {
+      ok: false,
+      blockReason: requirement.requiredContainedOutpost
+        ? (requirement.externalContributorTriggered
+          ? "external_pr_requires_contained_outpost"
+          : "no_contained_outpost_available")
+        : "hosts_not_accepting_work",
+      requirement,
+      detail: `Every eligible machine is declining new work. ${declined.join(" ")}`,
+      explanations: explain(),
+    };
+  }
+
+  const withCapacity = accepting.filter(hasAvailableCpuCapacity);
   const deduped = deduplicateCandidatesByMachine(withCapacity);
 
   if (deduped.length === 0) {
@@ -526,6 +684,7 @@ export function selectFactoryPlacementHost(
         detail: requirement.externalContributorTriggered
           ? "Blocked (fail-closed): Contained Outpost is online but has no available CPU capacity for untrusted external PR; refusing fallback."
           : "Blocked (fail-closed): Contained Outpost is online but has no available CPU capacity; refusing fallback.",
+        explanations: explain(),
       };
     }
     if (requirement.pinnedInstanceId) {
@@ -534,6 +693,7 @@ export function selectFactoryPlacementHost(
         blockReason: "pinned_host_unavailable",
         requirement,
         detail: `${pinnedLabel} has no available CPU capacity.`,
+        explanations: explain(),
       };
     }
     return {
@@ -541,6 +701,7 @@ export function selectFactoryPlacementHost(
       blockReason: "no_eligible_host_with_capacity",
       requirement,
       detail: "All eligible hosts are currently at CPU checkout capacity.",
+      explanations: explain(),
     };
   }
 
@@ -554,6 +715,7 @@ export function selectFactoryPlacementHost(
         : "no_contained_outpost_available",
       requirement,
       detail: "Blocked (fail-closed): selected host failed Contained Outpost verification.",
+      explanations: explain(),
     };
   }
 
@@ -572,5 +734,6 @@ export function selectFactoryPlacementHost(
         : winner.isLocal
           ? `Placed locally on ${winner.instanceLabel}.`
           : `Placed on connected peer ${winner.instanceLabel}.`,
+    explanations: explain(winner),
   };
 }

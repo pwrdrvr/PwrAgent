@@ -169,9 +169,9 @@ function LaunchProject(props: Props & {
             <p>{saved.projectKey}</p>
             <p>Saved · {saved.workflow.workflowName} · Revision <code>{saved.revision}</code></p>
           </div>
-          {!saved.ownership.complete && (
+          {(!saved.ownership.complete || saved.ownership.warnings.length > 0) && (
             <div role="status">
-              <strong>Dispatch held until ownership is confirmed</strong>
+              {!saved.ownership.complete && <strong>Dispatch held until ownership is confirmed</strong>}
               {saved.ownership.warnings.map((warning, index) => <p key={index}>{warning}</p>)}
             </div>
           )}

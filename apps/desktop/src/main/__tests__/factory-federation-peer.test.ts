@@ -807,6 +807,51 @@ describe("factory-federation-peer", () => {
       }
     });
 
+    it.each(["member", "outsider"] as const)("keeps local work going while an absent %s holds a branch", async (absent) => {
+      const repo = "github.com/pwrdrvr/pwragent";
+      const key = "directory:/fixture";
+      ownershipPeer(repo).mockResolvedValue({ items: [], deliveryOwnership: { [repo]: [] } });
+      const m5 = "pwr_00000000-0000-4000-8000-000000000005";
+      const threadId = (n: number) => `019f0000-0000-7000-8000-00000000000${n}`;
+      const thread = (n: number, gitBranch: string, instanceId?: string) => ({
+        id: threadId(n), source: "codex", title: `Thread ${n}`, primaryGitRepository: repo, gitBranch,
+        ...(instanceId ? {
+          linkedDirectories: [{ path: "/their/checkout", repositoryKey: repo, gitBranch }],
+          federation: { instanceLabel: "M5 Max", peerStatus: "disconnected", ref: { target: { scope: "remote", instanceId } } },
+        } : {
+          factoryTurnCwd: `/fixture-${n}`,
+          linkedDirectories: [{ path: "/fixture", worktreePath: `/fixture-${n}`, repositoryKey: repo, gitBranch }],
+        }),
+      }) as unknown as NavigationThreadSummary;
+      const local = appServerService as unknown as {
+        readFactoryOwnershipObservation(): Promise<ReturnType<typeof indexFactoryOwnershipThreads>>;
+        readFactoryCachedPeerOwnershipObservation(): Promise<ReturnType<typeof indexFactoryOwnershipThreads>>;
+      };
+      vi.spyOn(local, "readFactoryOwnershipObservation")
+        .mockResolvedValue(indexFactoryOwnershipThreads([thread(1, "topic/shared"), thread(2, "topic/mine")]));
+      vi.spyOn(local, "readFactoryCachedPeerOwnershipObservation")
+        .mockResolvedValue(indexFactoryOwnershipThreads([thread(3, "topic/shared", m5)]));
+      vi.spyOn(registryModule, "getDesktopBackendRegistry").mockReturnValue({
+        listBackends: async () => ({ backends: [] }), getActiveTurnForThread: () => undefined,
+      } as unknown as ReturnType<typeof registryModule.getDesktopBackendRegistry>);
+      const members = ["local", absent === "member" ? m5 : "m2"];
+      vi.spyOn(desktopSettingsModule, "getDesktopConfigStore").mockReturnValue({
+        read: (domain: string) => domain === "factory"
+          ? { fleet: { [repo]: { workflow: {
+            repositoryKey: repo, revision: 1, updatedAt: 1, updatedByInstanceId: "local", members, grants: [], dailyBudgetUsd: 1,
+          } } } }
+          : { instanceLabel: "local" },
+      } as unknown as ReturnType<typeof desktopSettingsModule.getDesktopConfigStore>);
+
+      const env = await appServerService.readFactorySetupEnvironment(key, { host: "github.com", owner: "pwrdrvr", repo: "PwrAgent" });
+      if (absent === "outsider") {
+        expect(env.ownership).toEqual({ complete: false, warnings: ["A peer with project threads is offline."] });
+        return;
+      }
+      expect(env.ownership).toEqual({ complete: true, warnings: ["M5 Max is offline. Its branches stay with it: topic/shared."] });
+      expect(env.localThreadRefs).toEqual([`pwragent://thread/${threadId(2)}?backend=codex`]);
+    });
+
     async function peerInventory(count: number, checkouts: number, directoryOnly = false) {
       resetAppServerServiceForTests();
       const repo = "github.com/pwrdrvr/pwragent";

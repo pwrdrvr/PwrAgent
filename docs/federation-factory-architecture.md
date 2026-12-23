@@ -64,6 +64,9 @@ flowchart LR
 * Live refresh on remote thread/git/review/PR events and clear peer host attribution (`M2 Max`) in Queue, Board, and `FactoryLocalDrawer`.
 * Resetting/scoping stale pre-PR workflow run state cleanly across successive PRs on the same long-lived thread so multi-PR audit threads re-enter Pre-PR cleanly after a PR merges.
 
+### Shared projects (`factory_federation_v3`)
+Enrolment, one shared workflow and budget, availability, placement and dispatch at most once are described in [One Factory project on several machines](factory-fleet.md).
+
 ### Explicitly deferred (follow-ups)
 * **Multi-PR post-merge continuation (child thread):** Detecting when a merged PR's owning thread has remaining plan/to-do waves and surfacing or dispatching the next chunk (built on top of the owner-side RPCs and clean wave-reset seam defined here).
 

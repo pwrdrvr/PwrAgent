@@ -6,7 +6,7 @@ import { broadcastAgentEvent, broadcastCodexEnvironmentSetupProgress } from "./i
 import { createOpenThreadInUi } from "./native-voice/open-thread-in-ui";
 import { getIdentityOwner } from "../federation/owner-access";
 import { createStorageMaintenanceView } from "./storage-maintenance-window";
-import { app, BrowserWindow, dialog, nativeImage, safeStorage, shell } from "electron";
+import { app, BrowserWindow, dialog, nativeImage, powerMonitor, safeStorage, shell } from "electron";
 import { resolveAppBuildMetadata } from "./app-build-metadata";
 import { openExternal, openPath } from "./open-external";
 import type { OwnerHostServices } from "../owner-host";
@@ -50,6 +50,7 @@ export function createDesktopOwnerHostServices(): OwnerHostServices {
       });
       return result.response === 1;
     },
+    isOnBattery: () => powerMonitor.isOnBatteryPower(),
     application: {
       getVersion: () => app.getVersion(),
       get isPackaged() { return app.isPackaged; },

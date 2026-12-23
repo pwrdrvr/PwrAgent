@@ -102,6 +102,13 @@ export class SqliteFactoryDeliveryLoopStore implements FactoryDeliveryLoopStore 
     return rows.map((row) => JSON.parse(row.issue_json) as FactoryDeliveryLoopIssueInput);
   }
 
+  readIssue(projectKey: string, issueId: string): FactoryDeliveryLoopIssueInput | undefined {
+    const row = this.state.raw.prepare(`
+      SELECT issue_json FROM factory_delivery_loop_issues WHERE project_key = ? AND issue_id = ?
+    `).get(projectKey, issueId) as { issue_json: string } | undefined;
+    return row ? JSON.parse(row.issue_json) as FactoryDeliveryLoopIssueInput : undefined;
+  }
+
   saveIssuesBatch(projectKey: string, issues: readonly FactoryDeliveryLoopIssueInput[]): number {
     if (issues.length === 0) return 0;
 

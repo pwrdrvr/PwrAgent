@@ -4,6 +4,7 @@ import type { DesktopOpenAIDecisionsSettings } from "@pwragent/shared/contracts/
 import { resolveDecisionModelSettings, type DesktopDecisionModelSettings } from "@pwragent/shared/decision-models";
 import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
 import type { FactoryLocalProjectPolicy } from "@pwragent/shared/factory-autopilot";
+import type { FactoryFleetEnrollment, FactoryFleetRecord } from "@pwragent/shared/factory-fleet";
 import {
   resolveFactoryProjectAutomation, type FactoryProjectAutomation, type FactoryProjectModelRole,
   type FactoryProjectWorkflowAssignment, type FactoryWorkflowLibrarySnapshot,
@@ -14,6 +15,8 @@ export type FactorySetupConfig = {
   tracking?: Readonly<Record<string, boolean>>;
   projectPolicies?: Readonly<Record<string, FactoryLocalProjectPolicy>>;
   workflowLibrary?: FactoryWorkflowLibrarySnapshot;
+  fleet?: Readonly<Record<string, FactoryFleetRecord>>;
+  enrollment?: FactoryFleetEnrollment;
 };
 
 export function setupDigest(value: unknown): string {

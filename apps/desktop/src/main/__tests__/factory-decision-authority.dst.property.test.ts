@@ -28,7 +28,8 @@ const evidence = (pr: number) => ({
 function simulate(projectKey: string, step: (label: string) => Promise<unknown>) {
   const store = new SqliteFactoryLaunchSpendStore(db);
   const world = { account: "A" as Account, paused: false, lease: true, dailyUsd: 5,
-    calls: undefined as { account: Account; maxUsd: number } | undefined, confirmed: undefined as Account | undefined };
+    calls: undefined as { account: Account; maxUsd: number } | undefined, confirmed: undefined as Account | undefined,
+    shareUsd: undefined as number | undefined };
   const reads = { setup: 0 };
   const wire: Account[] = [];
   const reserved: { plan: string; day: number; micros: number }[] = [];
@@ -48,7 +49,7 @@ function simulate(projectKey: string, step: (label: string) => Promise<unknown>)
       await step("setup");
       return snapshot;
     },
-    leaseHeld: () => world.lease, primaryRepository: async () => "owner/repo",
+    leaseHeld: () => world.lease, currentLimitUsd: () => world.shareUsd, primaryRepository: async () => "owner/repo",
     store: {
       used: (...args) => store.used(...args),
       reserve(input) {
@@ -175,3 +176,15 @@ it("reads the project setup once at each authority check", async () => {
   await h.authority.reserveSpend({ projectKey: "reads", threadRef, claimId: "c", planDigest: "turns-A", kind: "decision", maxUsd: 1 });
   expect(h.reads.setup).toBe(2);
 });
+
+it.each([{ shareUsd: 0.3, sent: 0 }, { shareUsd: 0.5, sent: 1 }])(
+  "caps an approved call at this machine's share when it drops to $shareUsd during the setup read",
+  async ({ shareUsd, sent }) => {
+    const h = simulate(`project-${trial++}`, async () => {
+      if (h.reads.setup === 3) h.world.shareUsd = shareUsd;
+    });
+    h.world.calls = { account: "A", maxUsd: 0.5 };
+    expect(await h.call(1)).toBe(sent === 1);
+    expect({ sent: h.wire.length, reads: h.reads.setup }).toEqual({ sent, reads: 3 });
+  },
+);

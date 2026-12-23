@@ -29,9 +29,10 @@ import type {
   FactoryAtlassianScopeOptions,
   FactoryAtlassianSiteOption,
   FactoryDeliveryLoopConfig,
-  FactoryDeliveryLoopIssueSource,
+  FactoryDeliveryLoopIssueInput,
   FactoryDeliveryLoopState,
 } from "@pwragent/shared/factory-delivery-loop";
+import { isUntrustedExternalWorkItem } from "@pwragent/shared/factory-external-work";
 import type { SandboxCleanupTransport } from "../mcp-connections/sandbox-pr-cleanup";
 import {
   extractMcpToolJson,
@@ -1384,11 +1385,13 @@ export async function readPrdPromptContext(
   input: {
     config?: FactoryDeliveryLoopConfig;
     policy?: FactoryPolicy;
-    issue: { id: string; source?: FactoryDeliveryLoopIssueSource; description?: string };
+    issue: Pick<FactoryDeliveryLoopIssueInput, "id" | "source" | "kind" | "description" | "authorLogin" | "authorAssociation" | "isExternalContributor" | "pr">;
     signal?: AbortSignal;
   },
 ): Promise<string> {
   if (!client) return "";
+  // An outsider must not choose which private pages this profile's account reads.
+  if (isUntrustedExternalWorkItem(input.issue, { ownerLogins: input.config?.ownerLogins })) return "";
   const policyPages = input.policy?.intake.atlassianPrdPages ?? [];
   const isJira = input.issue.source === "atlassian";
   const hasLinkedPage = Boolean(input.issue.description && collectPrdPageRefs({ description: input.issue.description }).length > 0);

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { factoryProjectKeysHere } from "../factory/factory-held-work";
 import type { FactoryLocalProjectPolicy } from "@pwragent/shared/factory-autopilot";
 import type {
   FactoryPeerProjectsResponse,
@@ -651,6 +652,32 @@ describe("DesktopAppServerService factory_federation_v2 integration", () => {
         remoteOnly: true,
         path: "",
       });
+    });
+
+    it.each([
+      ["with a checkout here", [{ key: "directory:/srv/orchard", repositoryKey: REMOTE_ONLY_REPO }]],
+      ["without a checkout here", []],
+    ])("names a repository's own project keys %s without asking any machine", async (_label, local) => {
+      const internals = appServerService as unknown as ServiceInternals;
+      vi.spyOn(internals, "listLocalFactoryProjects").mockResolvedValue(local as never);
+      const listFactoryPeerProjects = vi.fn(async (): Promise<FactoryPeerProjectsResponse> => ({
+        projects: [{
+          repositoryKey: REMOTE_ONLY_REPO, ownerProjectKey: "directory:/srv/outpost-only", label: "outpost-only",
+          origin: { owner: "pwrdrvr", repository: "outpost-only" }, tracked: true,
+        }],
+      }));
+      state.peers = ["a", "b", "c"].map((id) => makePeer(id, id, { backend: { listFactoryPeerProjects } }));
+
+      const keys = (await factoryProjectKeysHere(appServerService, [REMOTE_ONLY_REPO])).map((entry) => entry.projectKey);
+      expect(listFactoryPeerProjects).not.toHaveBeenCalled();
+
+      // The Projects list does ask, once for each machine.
+      const everyMachine = (await appServerService.listFactoryProjects(true))
+        .filter((project) => project.repositoryKey === REMOTE_ONLY_REPO)
+        .map((project) => project.key);
+      expect(listFactoryPeerProjects).toHaveBeenCalledTimes(3);
+      expect(everyMachine).not.toEqual([]);
+      expect(keys).toEqual(expect.arrayContaining(everyMachine));
     });
 
     it("reads cross-machine Semi-auto policies, marks repoPolicyFound peers non-toggleable, and routes toggles to peers", async () => {

@@ -345,6 +345,8 @@ export function convertGithubIssuesToWorkItems(
     forceStateOverride: gh.state === "closed",
     labels: gh.labels,
     updatedAt: gh.updatedAt,
+    ...(gh.authorLogin ? { authorLogin: gh.authorLogin } : {}),
+    authorAssociation: gh.authorAssociation,
     blockedBy: gh.blockedBy.map((ref) => ({
       id: ref.id,
       key: ref.key,

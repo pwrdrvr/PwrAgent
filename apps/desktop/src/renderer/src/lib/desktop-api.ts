@@ -1854,6 +1854,9 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
     request: import("@pwragent/shared/factory-refinery").FactoryViewerSetRefineryHostRequest,
   ) => Promise<import("@pwragent/shared/factory-refinery").FactoryViewerSetRefineryHostResponse>;
   factoryAutopilot?: <C extends FactoryAutopilotCommand>(request: C) => Promise<FactoryAutopilotCommandResult<C>>;
+  factoryFleet?: (
+    request: import("@pwragent/shared/factory-fleet").FactoryFleetCommand,
+  ) => Promise<import("@pwragent/shared/factory-fleet").FactoryFleetCommandResult>;
   factoryDeliveryLoop?: (request: FactoryDeliveryLoopCommand) => Promise<FactoryDeliveryLoopSnapshot>;
   readFactoryLinearScopeOptions?: (teamKey?: string) => Promise<FactoryLinearScopeOptions>;
   readFactoryAtlassianScopeOptions?: (site?: string) => Promise<FactoryAtlassianScopeOptions>;

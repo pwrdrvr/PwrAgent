@@ -429,6 +429,38 @@ describe("PWR-301 Factory placement, isolation, leases, and stage WIP caps UI", 
     expect(callOrder).toEqual(["settings:start", "settings:done", "deliveryLoop"]);
   });
 
+  it("keeps the external-work rule on while several machines share the project", () => {
+    const onUpdateLocalPolicy = vi.fn();
+    const base = makeAutopilotSnapshot().policy;
+    render(
+      <FactoryLocalAutopilotPanel
+        projects={[PROJECT]}
+        selectedProject={PROJECT}
+        snapshot={makeAutopilotSnapshot({
+          policy: {
+            ...base,
+            sharedProjectIsolation: true,
+            placement: { executionTarget: "any", requireOutpostForExternalPrs: true },
+            repoPlacement: { requireOutpostForExternalPrs: true },
+          },
+        })}
+        deliveryLoopSnapshot={makeLoopSnapshot()}
+        onSelectProject={vi.fn()}
+        onUpdateLocalPolicy={onUpdateLocalPolicy}
+        onOpenBacklog={vi.fn()}
+      />,
+    );
+
+    const toggle = screen.getByTestId("factory-require-outpost-external-toggle");
+    expect(toggle).toBeDisabled();
+    fireEvent.click(toggle);
+    expect(onUpdateLocalPolicy).not.toHaveBeenCalled();
+    // The reason is the shared project, not a repository file that may not exist.
+    const note = screen.getByTestId("factory-placement-repo-lock");
+    expect(note).toHaveTextContent("Always on while several machines share this project.");
+    expect(note).not.toHaveTextContent("FACTORY.md");
+  });
+
   it("scopes per-row placement lock, override target, and card capacity to each row's own project under All tracked", () => {
     const onDeliveryLoopCommand = vi.fn();
     const secondProject: FactoryProjectOption = {
@@ -505,6 +537,7 @@ describe("PWR-301 Factory placement, isolation, leases, and stage WIP caps UI", 
           title: "Update docs landing page",
           state: "todo",
           source: "github",
+          authorAssociation: "MEMBER",
           labels: [],
           updatedAt: 1_790_000_000_000,
           blockedBy: [],
@@ -594,5 +627,79 @@ describe("Autopilot drawer repository policy warnings", () => {
     expect(group).not.toBeNull();
     const items = within(group!).getAllByRole("listitem").map((item) => item.textContent);
     expect(items).toEqual(warnings);
+  });
+
+  describe("held items", () => {
+    type Issue = FactoryDeliveryLoopSnapshot["issues"][number];
+    const OWNER = "pwr_00000000-0000-4000-8000-000000000005";
+    const held = (more: Partial<Issue>): Issue => ({
+      id: "iss-1", key: "#7", title: "Fix the queue", source: "github", state: "todo", labels: [],
+      updatedAt: Date.now(), blockedBy: [], preflightStatus: "posted",
+      attempts: createEmptyDeliveryLoopAttempts(), ...more,
+    });
+    const renderHeld = (issue: Issue, more: Partial<FactoryDeliveryLoopSnapshot> = {}) => {
+      const onDeliveryLoopCommand = vi.fn();
+      const snapshot = makeLoopSnapshot({ issues: [issue], ...more });
+      render(
+        <FactoryBacklogView
+          scope={PROJECT.key}
+          projects={[PROJECT]}
+          todos={[]}
+          localInstanceId="mac-local"
+          localMachineLabel="Dev Mac"
+          startHostOptions={[]}
+          deliveryLoopSnapshot={snapshot}
+          deliveryLoopProject={PROJECT}
+          onDeliveryLoopCommand={onDeliveryLoopCommand}
+          onOpenThread={vi.fn()}
+        />,
+      );
+      return onDeliveryLoopCommand;
+    };
+
+    it("takes an item over only after a confirmation, and keeps the item's own target", () => {
+      const onCommand = renderHeld(held({
+        placementBlockedReason: "owning_host_unavailable",
+        owningThreadId: `pwragent://thread/t-1?backend=codex&instanceId=${OWNER}`,
+        placementOverride: { executionTarget: "local" },
+      }));
+      fireEvent.click(screen.getByRole("button", { name: `Take over from ${OWNER}: Fix the queue` }));
+      expect(onCommand).not.toHaveBeenCalled();
+      expect(screen.getByRole("group", { name: "Take Fix the queue over" })).toHaveTextContent("both could push");
+      fireEvent.click(screen.getByRole("button", { name: "Take over" }));
+      expect(onCommand).toHaveBeenCalledWith({
+        action: "set_item_placement", projectKey: PROJECT.key, issueId: "iss-1",
+        override: { executionTarget: "local", takeoverFromInstanceId: OWNER },
+      });
+    });
+
+    it("offers to run anyway only when a machine's own preference holds the item", () => {
+      const host = makeLoopSnapshot().placementHosts![0]!;
+      const declining = (overridable: boolean) => ({
+        placementHosts: [{
+          ...host,
+          availability: {
+            state: "draining" as const, reason: "on_battery" as const, detail: "Running on battery.",
+            avoid: false, overridable,
+          },
+        }],
+      });
+      const issue = held({ placementBlockedReason: "hosts_not_accepting_work" });
+      renderHeld(issue, declining(false));
+      expect(screen.queryByRole("button", { name: "Run anyway: Fix the queue" })).toBeNull();
+      cleanup();
+      const onCommand = renderHeld(issue, declining(true));
+      fireEvent.click(screen.getByRole("button", { name: "Run anyway: Fix the queue" }));
+      expect(onCommand).toHaveBeenCalledWith(expect.objectContaining({
+        override: { executionTarget: "any", ignoreSoftAvailability: true },
+      }));
+    });
+
+    it("offers no way around an isolation hold", () => {
+      renderHeld(held({
+        isExternalContributor: true, placementBlockedReason: "external_pr_requires_contained_outpost",
+      }));
+      expect(screen.queryByRole("button", { name: /^Take over|anyway/ })).toBeNull();
+    });
   });
 });

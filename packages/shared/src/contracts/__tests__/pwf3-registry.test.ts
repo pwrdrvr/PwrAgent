@@ -398,6 +398,9 @@ const inventory: Record<string, Disposition> = {
   controlFactoryThreadContinuation: ["command.dispatch", "factory.continuation"],
   setFactoryPeerAutopilotMode: ["command.dispatch", "factory.autopilot"],
   syncFactoryRefineryAssignment: ["command.dispatch", "factory.refinery"],
+  readFactoryPeerStatus: ["domain.read", "factory.policies"],
+  dispatchFactoryPeerThread: ["command.dispatch", "factory.step"],
+  configureFactoryPeer: ["command.dispatch", "factory.autopilot"],
 };
 
 it("accounts for each backend name once, including four retired handlers", () => {

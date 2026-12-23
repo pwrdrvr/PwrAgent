@@ -83,8 +83,9 @@ import {
   trackedFactoryPath,
 } from "../factory/factory-local-authority";
 import type { FactoryRun } from "@pwragent/shared/factory-autopilot";
-import { checkedPeerInventory, IncompleteFactoryPeerInventory } from "../factory/factory-setup-inventory";
+import { checkedPeerInventory, holdAbsentMemberBranches, IncompleteFactoryPeerInventory } from "../factory/factory-setup-inventory";
 import { factorySpentTodayUsd } from "../factory/factory-launch-spend";
+import { factoryFleetMembers } from "@pwragent/owner-core/factory-fleet";
 import { factoryModelPlan, operatorProjectSetup, type FactorySetupEnvironment, type FactorySetupOrigin } from "../factory/factory-project-setup";
 import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
 import { defaultInstanceLabel } from "../federation/federation-instance-label";
@@ -1700,6 +1701,8 @@ class DesktopAppServerService {
   private readonly refineryHandoffInFlightCounts = new Map<string, number>();
   private readonly refineryHandoffChains = new Map<string, Promise<unknown>>();
   private readonly refineryWriteChains = new Map<string, Promise<unknown>>();
+  /** Told after a repository's coordinator changed here. Must not throw or wait on the handoff. */
+  onFactoryRefineryChange: ((repositoryKey: string) => void) | undefined;
   private inFlightLocalFactoryProjects: Promise<FactoryProjectOption[]> | undefined;
   private readonly automaticFactorySteps = new Map<string, string>();
   private factoryLaunchOwner?: FactoryLaunchOwner;
@@ -5044,10 +5047,14 @@ class DesktopAppServerService {
     const identity = existingThreadOwner()?.factoryLocalIdentity();
     const label = store.read("federation").instanceLabel?.trim() || defaultInstanceLabel();
     const warnings: string[] = [];
+    const notices: string[] = [];
     const repositoryKey = origin && normalizeCanonicalRepositoryKey(`${origin.host}/${origin.owner}/${origin.repo}`);
     if (origin && !repositoryKey) warnings.push("Cannot verify the delivery repository for this project.");
     const [rows, summaries, bindings] = await Promise.all([
-      this.factoryOwnershipInventory(projectKey, label, { warnings, repositoryKey }).catch(() => {
+      this.factoryOwnershipInventory(projectKey, label, {
+        warnings, notices, repositoryKey,
+        members: factoryFleetMembers(store.read("factory").fleet, { projectKey, repositoryKey }),
+      }).catch(() => {
         warnings.push("Local ownership inventory unavailable.");
         return [];
       }),
@@ -5060,7 +5067,7 @@ class DesktopAppServerService {
     const decision = (model?: string) => model === OPENAI_DECISIONS_MODEL ? bindings?.openai : bindings?.jev;
     return {
       owner: { instanceId: identity?.instanceId ?? "", label },
-      ownership: { complete: !warnings.length, warnings },
+      ownership: { complete: !warnings.length, warnings: [...warnings, ...notices] },
       localThreadRefs: rows.filter((row) => row.adoptionAllowed && !parseThreadUrl(row.threadRef)?.instanceId)
         .map((row) => row.threadRef),
       config: store.read("factory"), localOnly: !origin, repositoryKey,
@@ -5211,7 +5218,8 @@ class DesktopAppServerService {
   }
 
   private async factoryOwnershipInventory(
-    projectKey: string, localHostLabel: string, setup?: { warnings: string[]; repositoryKey?: string },
+    projectKey: string, localHostLabel: string,
+    setup?: { warnings: string[]; notices: string[]; repositoryKey?: string; members: readonly string[] },
   ) {
     const warnings = setup?.warnings;
     const registry = getDesktopBackendRegistry();
@@ -5255,10 +5263,12 @@ class DesktopAppServerService {
       })],
       hasActiveTurn: (ref) => registry.getActiveTurnForThread(ref) !== undefined,
     });
-    if (warnings && visible.some((item) => item.status === "offline")) {
-      warnings.push("A peer with project threads is offline.");
-    }
-    return [...visible, ...peerRows.flat()];
+    const rows = [...visible, ...peerRows.flat()];
+    if (!setup) return rows;
+    const held = holdAbsentMemberBranches(rows, setup.members);
+    if (held.unverified) setup.warnings.push("A peer with project threads is offline.");
+    setup.notices.push(...held.notices);
+    return held.rows;
   }
 
   private async readLocalOnlyFactoryItems(
@@ -7944,6 +7954,7 @@ class DesktopAppServerService {
         this.refineryWriteChains.delete(repoKey);
       }
     }
+    if (result.changed) this.onFactoryRefineryChange?.(repoKey);
     return result;
   }
 
@@ -8056,7 +8067,7 @@ class DesktopAppServerService {
     });
   }
 
-  private async resolveCanonicalRepositoryKeyForProject(projectKey: string): Promise<string | undefined> {
+  async resolveCanonicalRepositoryKeyForProject(projectKey: string): Promise<string | undefined> {
     const remote = parseRemoteFactoryProjectKey(projectKey);
     if (remote) return remote.repositoryKey;
     const direct = normalizeCanonicalRepositoryKey(projectKey);
@@ -8267,6 +8278,53 @@ class DesktopAppServerService {
     };
   }
 
+  /** One local checkout per repository, whichever paths this machine uses. */
+  async resolveFactoryOwnerCheckouts(
+    repositoryKeys: readonly string[], required = false,
+  ): Promise<Map<string, FactoryProjectOption>> {
+    const localProjects = await this.listLocalFactoryProjects(true).catch((error: unknown) => {
+      if (required) throw error;
+      return [] as FactoryProjectOption[];
+    });
+    const matched = matchOwnerProjectsByRepositoryKeys(localProjects, repositoryKeys);
+    const projectByKey = new Map(localProjects.map((project) => [project.key, project]));
+    // Pick one representative local checkout per canonical repositoryKey (prefer tracked, non-worktree).
+    const bestByRepoKey = new Map<string, FactoryProjectOption>();
+    for (const [projectKey, repoKey] of matched.entries()) {
+      const candidate = projectByKey.get(projectKey);
+      if (!candidate) continue;
+      const existing = bestByRepoKey.get(repoKey);
+      if (!existing) {
+        bestByRepoKey.set(repoKey, candidate);
+        continue;
+      }
+      const candTracked = Boolean(candidate.tracked ?? !candidate.requiresRegistration);
+      const existingTracked = Boolean(existing.tracked ?? !existing.requiresRegistration);
+      if (candTracked !== existingTracked) {
+        if (candTracked) bestByRepoKey.set(repoKey, candidate);
+      } else if (Boolean(candidate.linkedWorktree) !== Boolean(existing.linkedWorktree) && !candidate.linkedWorktree) {
+        bestByRepoKey.set(repoKey, candidate);
+      }
+    }
+    return bestByRepoKey;
+  }
+
+  /** The checkout a shared project uses here. Rejects when the inventory cannot be read. */
+  async findFactoryFleetCheckout(
+    repositoryKey: string, ownerProjectKey?: string,
+  ): Promise<FactoryProjectOption | undefined> {
+    if (!ownerProjectKey) return (await this.resolveFactoryOwnerCheckouts([repositoryKey], true)).get(repositoryKey);
+    const projects = await this.listLocalFactoryProjects(true);
+    const matched = matchOwnerProjectsByRepositoryKeys(projects, [repositoryKey]);
+    return projects.find((project) => project.key === ownerProjectKey && matched.has(project.key));
+  }
+
+  /** Whether each peer has the repository, as last observed. */
+  factoryRepositoryHosts(repositoryKey: string): Map<string, "yes" | "no" | "unknown"> {
+    return new Map(this.buildRefineryPeerObservations(repositoryKey)
+      .map((peer) => [peer.instanceId, peer.hasRepository]));
+  }
+
   async readFactoryPeerPoliciesForFederation(
     request: FactoryPeerPoliciesRequest,
   ): Promise<FactoryPeerPoliciesResponse> {
@@ -8295,30 +8353,7 @@ class DesktopAppServerService {
         policies: [],
       };
     }
-    const localProjects = await this.listLocalFactoryProjects(true).catch(
-      () => [] as FactoryProjectOption[],
-    );
-    const matched = matchOwnerProjectsByRepositoryKeys(localProjects, request.repositoryKeys);
-    const projectByKey = new Map(localProjects.map((project) => [project.key, project]));
-    // Pick one representative local checkout per canonical repositoryKey (prefer tracked, non-worktree).
-    const bestByRepoKey = new Map<string, FactoryProjectOption>();
-    for (const [projectKey, repoKey] of matched.entries()) {
-      const candidate = projectByKey.get(projectKey);
-      if (!candidate) continue;
-      const existing = bestByRepoKey.get(repoKey);
-      if (!existing) {
-        bestByRepoKey.set(repoKey, candidate);
-        continue;
-      }
-      const candTracked = Boolean(candidate.tracked ?? !candidate.requiresRegistration);
-      const existingTracked = Boolean(existing.tracked ?? !existing.requiresRegistration);
-      if (candTracked !== existingTracked) {
-        if (candTracked) bestByRepoKey.set(repoKey, candidate);
-      } else if (Boolean(candidate.linkedWorktree) !== Boolean(existing.linkedWorktree) && !candidate.linkedWorktree) {
-        bestByRepoKey.set(repoKey, candidate);
-      }
-    }
-
+    const bestByRepoKey = await this.resolveFactoryOwnerCheckouts(request.repositoryKeys);
     const policies = await Promise.all(
       [...bestByRepoKey.entries()].map(([repoKey, project]) =>
         this.readLocalProjectPolicyStatus(project, repoKey),
@@ -8740,6 +8775,8 @@ class DesktopAppServerService {
     } finally {
       if (this.refineryHandoffChains.get(repoKey) === runHandoff) {
         this.refineryHandoffChains.delete(repoKey);
+        // The coordinator refuses to act while its handoff runs, so tell it again now.
+        this.onFactoryRefineryChange?.(repoKey);
       }
     }
   }

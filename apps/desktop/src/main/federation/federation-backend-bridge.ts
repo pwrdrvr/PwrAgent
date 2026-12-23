@@ -118,6 +118,16 @@ import type {
   FactorySyncRefineryAssignmentResponse,
 } from "@pwragent/shared/factory-refinery";
 import type {
+  FactoryPeerConfigureRequest,
+  FactoryPeerConfigureResponse,
+  FactoryPeerStatusRequest,
+  FactoryPeerStatusResponse,
+} from "@pwragent/shared/factory-fleet";
+import type {
+  FactoryPeerDispatchRequest,
+  FactoryPeerDispatchResponse,
+} from "@pwragent/shared/factory-dispatch";
+import type {
   FactoryAdvanceLocalStepRequestPayload,
   FactoryAdvanceLocalStepResultPayload,
   FactoryOpenLocalPrRequestPayload,
@@ -135,6 +145,9 @@ import {
   validateFactoryRemoteOpenPrRequest,
   validateFactorySetPeerAutopilotModeRequest,
   validateFactorySyncRefineryAssignmentRequest,
+  validateFactoryPeerConfigureRequest,
+  validateFactoryPeerDispatchRequest,
+  validateFactoryPeerStatusRequest,
 } from "../factory/factory-federation-peer";
 import type {
   CommitAndPushThreadRequest,
@@ -1512,6 +1525,25 @@ export type FederationBackendOperations = NavigationBackendOperations & DirectBa
     request: FactorySyncRefineryAssignmentRequest,
     rpcOptions?: FederationRpcRequestOptions,
   ): Promise<FactorySyncRefineryAssignmentResponse>;
+  /**
+   * Federated Factory v3 RPCs (`factory_federation_v3`). `callerInstanceId` is
+   * the authenticated peer on the owner, and is ignored on the client.
+   */
+  readFactoryPeerStatus?(
+    request: FactoryPeerStatusRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+    callerInstanceId?: string,
+  ): Promise<FactoryPeerStatusResponse>;
+  dispatchFactoryPeerThread?(
+    request: FactoryPeerDispatchRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+    callerInstanceId?: string,
+  ): Promise<FactoryPeerDispatchResponse>;
+  configureFactoryPeer?(
+    request: FactoryPeerConfigureRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+    callerInstanceId?: string,
+  ): Promise<FactoryPeerConfigureResponse>;
   controlFactoryThreadContinuation?(
     request: Omit<FactoryControlThreadContinuationRequest, "instanceId">,
     rpcOptions?: FederationRpcRequestOptions,
@@ -2728,6 +2760,39 @@ export function registerFederationBackendHandlers(params: {
       async (envelope) =>
         await params.backend.syncFactoryRefineryAssignment!(
           validateFactorySyncRefineryAssignmentRequest(envelope.params),
+        ),
+    );
+  }
+  if (params.backend.readFactoryPeerStatus) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.readFactoryPeerStatus,
+      async (envelope) =>
+        await params.backend.readFactoryPeerStatus!(
+          validateFactoryPeerStatusRequest(envelope.params),
+          undefined,
+          envelope.sourceInstanceId,
+        ),
+    );
+  }
+  if (params.backend.dispatchFactoryPeerThread) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.dispatchFactoryPeerThread,
+      async (envelope) =>
+        await params.backend.dispatchFactoryPeerThread!(
+          validateFactoryPeerDispatchRequest(envelope.params),
+          undefined,
+          envelope.sourceInstanceId,
+        ),
+    );
+  }
+  if (params.backend.configureFactoryPeer) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.configureFactoryPeer,
+      async (envelope) =>
+        await params.backend.configureFactoryPeer!(
+          validateFactoryPeerConfigureRequest(envelope.params),
+          undefined,
+          envelope.sourceInstanceId,
         ),
     );
   }
@@ -4141,6 +4206,45 @@ export class FederationRemoteBackendClient extends BoundClient implements Federa
       method: FEDERATION_BACKEND_METHODS.syncFactoryRefineryAssignment,
       params: request,
       timeoutMs: 10_000,
+      ...(rpcOptions?.deadlineAt !== undefined ? { deadlineAt: rpcOptions.deadlineAt } : {}),
+      ...(rpcOptions?.signal ? { signal: rpcOptions.signal } : {}),
+    });
+  }
+
+  async readFactoryPeerStatus(
+    request: FactoryPeerStatusRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryPeerStatusResponse> {
+    return await this.rpc.request<FactoryPeerStatusResponse>({
+      method: FEDERATION_BACKEND_METHODS.readFactoryPeerStatus,
+      params: request,
+      timeoutMs: 15_000,
+      ...(rpcOptions?.deadlineAt !== undefined ? { deadlineAt: rpcOptions.deadlineAt } : {}),
+      ...(rpcOptions?.signal ? { signal: rpcOptions.signal } : {}),
+    });
+  }
+
+  async dispatchFactoryPeerThread(
+    request: FactoryPeerDispatchRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryPeerDispatchResponse> {
+    return await this.rpc.request<FactoryPeerDispatchResponse>({
+      method: FEDERATION_BACKEND_METHODS.dispatchFactoryPeerThread,
+      params: request,
+      timeoutMs: 120_000,
+      ...(rpcOptions?.deadlineAt !== undefined ? { deadlineAt: rpcOptions.deadlineAt } : {}),
+      ...(rpcOptions?.signal ? { signal: rpcOptions.signal } : {}),
+    });
+  }
+
+  async configureFactoryPeer(
+    request: FactoryPeerConfigureRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryPeerConfigureResponse> {
+    return await this.rpc.request<FactoryPeerConfigureResponse>({
+      method: FEDERATION_BACKEND_METHODS.configureFactoryPeer,
+      params: request,
+      timeoutMs: 30_000,
       ...(rpcOptions?.deadlineAt !== undefined ? { deadlineAt: rpcOptions.deadlineAt } : {}),
       ...(rpcOptions?.signal ? { signal: rpcOptions.signal } : {}),
     });

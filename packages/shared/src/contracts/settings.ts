@@ -2567,6 +2567,10 @@ export type DesktopSettingsConfigPatch = {
     projectWorkflow?: { projectKey: string; assignment: import("../factory-workflow").FactoryProjectWorkflowAssignment };
     workflowLibrary?: import("../factory-workflow").FactoryWorkflowLibrarySnapshot;
     refineryAssignment?: import("../factory-refinery").FactoryRefineryAssignment;
+    availability?: import("../factory-availability").FactoryAvailabilityPlan;
+    /** `null` ends enrollment, so managers can no longer change anything here. */
+    enrollment?: import("../factory-fleet").FactoryFleetEnrollment | null;
+    fleetRecord?: import("../factory-fleet").FactoryFleetRecord;
   };
   ui?: {
     sidebarHidden?: boolean;

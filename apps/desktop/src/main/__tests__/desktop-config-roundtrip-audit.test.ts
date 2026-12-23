@@ -212,6 +212,7 @@ const ISOLATED_FIELD_CASES: IsolatedCase[] = [
   { name: "factory.projectWorkflow", patch: { factory: { projectWorkflow: { projectKey: "directory:/tmp/repo-a", assignment: { workflowId: "pr-late" } } } }, read: (c) => c.factory?.workflowLibrary?.assignments?.["directory:/tmp/repo-a"]?.workflowId, expected: "pr-late" },
   { name: "factory.workflowLibrary", patch: { factory: { workflowLibrary: { workflows: [], snippets: [{ id: "snip-1", name: "Check", scope: "profile", text: "Run checks", revision: 1 }], assignments: {} } } }, read: (c) => c.factory?.workflowLibrary?.snippets?.[0]?.id, expected: "snip-1" },
   { name: "factory.refineryAssignment", patch: { factory: { refineryAssignment: { repositoryKey: "github.com/pwrdrvr/pwragent", mode: "pinned", hostInstanceId: "inst-1", epoch: 2, updatedAt: 1_700_000_000_000 } } }, read: (c) => c.factory?.refineryAssignments?.["github.com/pwrdrvr/pwragent"]?.mode, expected: "pinned" },
+  { name: "factory.enrollment", patch: { factory: { enrollment: { managers: ["pwr_a"], grants: ["track_project"], dailySpendUsd: 5 } } }, read: (c) => c.factory?.enrollment, expected: { managers: ["pwr_a"], grants: ["track_project"], dailySpendUsd: 5 } },
 
   // --- ui ---
   { name: "ui.sidebarHidden=true", patch: { ui: { sidebarHidden: true } }, read: (c) => c.ui?.sidebarHidden, expected: true },

@@ -10311,6 +10311,36 @@
   margin-top: 2px;
 }
 
+.factory-brow__remedy {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.factory-brow__why {
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.factory-brow__why summary {
+  width: fit-content;
+  cursor: pointer;
+}
+
+.factory-brow__why ul {
+  display: grid;
+  gap: 3px;
+  margin: 4px 0 0;
+  padding: 0;
+  list-style: none;
+  overflow-wrap: anywhere;
+}
+
 .factory-place-badge {
   display: inline-flex;
   align-items: center;

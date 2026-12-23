@@ -28,6 +28,7 @@ import { getThreadTodoService } from "../thread-todos/thread-todo-runtime";
 import {
   createFactoryAgentToolsHandler,
   resolveFactoryPrReviewCoverage,
+  type FactoryAgentToolsDeps,
   type FactoryDispatchThreadResult,
   type FactoryOwningThreadReviewResult,
 } from "./factory-agent-tools-service";
@@ -60,6 +61,7 @@ export interface WireOwnerFactoryToolsOptions extends FactoryDecisionSpending {
   readPublicationAuthority?: ConditionalMergeCoordinatorPorts["readPublicationAuthority"];
   factoryLeaseHeld?: () => boolean;
   getDeliveryLoop?: () => FactoryDeliveryLoopRuntime | undefined;
+  readFleet?: FactoryAgentToolsDeps["readFleet"];
   mcpGateway?: Pick<McpConnectionGatewayService, "peekConnectionDiscovery">;
   factoryAutopilotLanding?: FactoryAutopilotLanding;
   evaluateReviewCoverage?: EvaluateFactoryReviewCoverage;
@@ -700,7 +702,15 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
         if (!deliveryLoop) throw new Error("Factory delivery loop is unavailable.");
         return (await deliveryLoop.adoptCoordinatorThread(input)).config;
       },
-      setItemPlacement: async ({ projectKey, issueId, executionTarget, pinnedInstanceId, pinnedHostLabel }) => {
+      setItemPlacement: async ({
+        projectKey,
+        issueId,
+        executionTarget,
+        pinnedInstanceId,
+        pinnedHostLabel,
+        takeoverFromInstanceId,
+        ignoreSoftAvailability,
+      }) => {
         const deliveryLoop = getDeliveryLoop();
         if (!deliveryLoop) throw new Error("Factory delivery loop is unavailable.");
         return await deliveryLoop.command({
@@ -713,6 +723,8 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
               executionTarget,
               ...(pinnedInstanceId ? { pinnedInstanceId } : {}),
               ...(pinnedHostLabel ? { pinnedHostLabel } : {}),
+              ...(takeoverFromInstanceId ? { takeoverFromInstanceId } : {}),
+              ...(ignoreSoftAvailability ? { ignoreSoftAvailability } : {}),
             },
         });
       },
@@ -760,6 +772,7 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
         return [];
       }
     },
+    ...(options.readFleet ? { readFleet: options.readFleet } : {}),
     listAutopilotRuns: (projectKey) => factoryAutopilot ? factoryAutopilot.engine.listRuns(projectKey, 50) : [],
     ...riskPorts,
     assessRisk,

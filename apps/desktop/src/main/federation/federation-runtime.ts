@@ -59,6 +59,16 @@ import type {
   FactorySyncRefineryAssignmentResponse,
 } from "@pwragent/shared/factory-refinery";
 import type {
+  FactoryPeerConfigureRequest,
+  FactoryPeerConfigureResponse,
+  FactoryPeerStatusRequest,
+  FactoryPeerStatusResponse,
+} from "@pwragent/shared/factory-fleet";
+import type {
+  FactoryPeerDispatchRequest,
+  FactoryPeerDispatchResponse,
+} from "@pwragent/shared/factory-dispatch";
+import type {
   FactoryAdvanceLocalStepRequestPayload,
   FactoryAdvanceLocalStepResultPayload,
   FactoryOpenLocalPrRequestPayload,
@@ -920,6 +930,7 @@ export const DEFAULT_CAPABILITIES: FederationCapability[] = [
   "questionnaire_answer_images_v1",
   "factory_federation_v1",
   "factory_federation_v2",
+  "factory_federation_v3",
   "navigation_thread_filter_v2",
   "thread_search_filter_v1",
 ];
@@ -1500,6 +1511,10 @@ type FactoryPeerHandler = {
   readPeerPolicies?: (request: FactoryPeerPoliciesRequest) => Promise<FactoryPeerPoliciesResponse>;
   setPeerAutopilotMode?: (request: FactorySetPeerAutopilotModeRequest) => Promise<FactorySetPeerAutopilotModeResponse>;
   syncRefineryAssignment?: (request: FactorySyncRefineryAssignmentRequest) => Promise<FactorySyncRefineryAssignmentResponse>;
+  /** The caller is the authenticated peer, never a value from the request. */
+  readPeerStatus?: (request: FactoryPeerStatusRequest, callerInstanceId: string) => Promise<FactoryPeerStatusResponse>;
+  dispatchPeerThread?: (request: FactoryPeerDispatchRequest, callerInstanceId: string) => Promise<FactoryPeerDispatchResponse>;
+  configurePeer?: (request: FactoryPeerConfigureRequest, callerInstanceId: string) => Promise<FactoryPeerConfigureResponse>;
   controlThreadContinuation?: (
     request: Omit<FactoryControlThreadContinuationRequest, "instanceId">,
   ) => Promise<FactoryControlThreadContinuationResult>;
@@ -12563,6 +12578,39 @@ function localBackendOperations(
         throw new Error("Factory Refinery assignment sync is unavailable on this instance.");
       }
       return await handler.syncRefineryAssignment(request);
+    },
+    async readFactoryPeerStatus(
+      request: FactoryPeerStatusRequest,
+      _rpcOptions?: FederationRpcRequestOptions,
+      callerInstanceId?: string,
+    ): Promise<FactoryPeerStatusResponse> {
+      const handler = factoryPeer();
+      if (!handler?.readPeerStatus || !callerInstanceId) {
+        throw new Error("Factory peer status is unavailable on this instance.");
+      }
+      return await handler.readPeerStatus(request, callerInstanceId);
+    },
+    async dispatchFactoryPeerThread(
+      request: FactoryPeerDispatchRequest,
+      _rpcOptions?: FederationRpcRequestOptions,
+      callerInstanceId?: string,
+    ): Promise<FactoryPeerDispatchResponse> {
+      const handler = factoryPeer();
+      if (!handler?.dispatchPeerThread || !callerInstanceId) {
+        throw new Error("Factory peer dispatch is unavailable on this instance.");
+      }
+      return await handler.dispatchPeerThread(request, callerInstanceId);
+    },
+    async configureFactoryPeer(
+      request: FactoryPeerConfigureRequest,
+      _rpcOptions?: FederationRpcRequestOptions,
+      callerInstanceId?: string,
+    ): Promise<FactoryPeerConfigureResponse> {
+      const handler = factoryPeer();
+      if (!handler?.configurePeer || !callerInstanceId) {
+        throw new Error("Factory peer management is unavailable on this instance.");
+      }
+      return await handler.configurePeer(request, callerInstanceId);
     },
     async controlFactoryThreadContinuation(
       request: Omit<FactoryControlThreadContinuationRequest, "instanceId">,

@@ -1,5 +1,7 @@
+import type { FactoryGitHubAuthorAssociation } from "@pwragent/shared/factory-delivery-loop";
 import type { ForgeCiClient } from "../pr-status/forge-ci-client";
 import type { ForgeRepository } from "../pr-status/forge-tool-contract";
+import { parseAuthorAssociation } from "./factory-delivery-loop-github";
 
 export interface HydratedGithubIssueRef {
   id: string;
@@ -24,6 +26,9 @@ export interface HydratedGithubIssue {
   stateReason?: "COMPLETED" | "NOT_PLANNED" | "REOPENED";
   labels: string[];
   updatedAt: number;
+  authorLogin?: string;
+  /** `NONE` when GitHub did not say, so an unknown author is never trusted. */
+  authorAssociation: FactoryGitHubAuthorAssociation;
   parent?: HydratedGithubIssueRef;
   subIssues: HydratedGithubIssueRef[];
   blockedBy: HydratedGithubIssueRef[];
@@ -79,6 +84,10 @@ const FETCH_GITHUB_ISSUES_WITH_RELATIONS_QUERY = `query($owner: String!, $name: 
         state
         stateReason
         updatedAt
+        author {
+          login
+        }
+        authorAssociation
         labels(first: 20) {
           nodes {
             name
@@ -111,6 +120,10 @@ const FETCH_GITHUB_ISSUES_WITH_RELATIONS_QUERY = `query($owner: String!, $name: 
         state
         stateReason
         updatedAt
+        author {
+          login
+        }
+        authorAssociation
         labels(first: 20) {
           nodes {
             name
@@ -136,6 +149,10 @@ const FETCH_GITHUB_ISSUES_FALLBACK_QUERY = `query($owner: String!, $name: String
         state
         stateReason
         updatedAt
+        author {
+          login
+        }
+        authorAssociation
         labels(first: 20) {
           nodes {
             name
@@ -155,6 +172,10 @@ const FETCH_GITHUB_ISSUES_FALLBACK_QUERY = `query($owner: String!, $name: String
         state
         stateReason
         updatedAt
+        author {
+          login
+        }
+        authorAssociation
         labels(first: 20) {
           nodes {
             name
@@ -195,6 +216,16 @@ function parseStateReason(raw: unknown): HydratedGithubIssue["stateReason"] {
     return upper;
   }
   return undefined;
+}
+
+export function parseGithubIssueAuthor(
+  node: Record<string, unknown>,
+): Pick<HydratedGithubIssue, "authorLogin" | "authorAssociation"> {
+  const authorLogin = nonEmptyString(asRecord(node.author)?.login);
+  return {
+    ...(authorLogin ? { authorLogin } : {}),
+    authorAssociation: parseAuthorAssociation(node.authorAssociation),
+  };
 }
 
 export function githubIssueDagNodeId(repoNameWithOwner: string, issueNumber: number): string {
@@ -443,6 +474,7 @@ export function parseGithubIssuesGraphqlResponse(
       ...(stateReason ? { stateReason } : {}),
       labels,
       updatedAt,
+      ...parseGithubIssueAuthor(node),
       ...(parent ? { parent } : {}),
       subIssues,
       blockedBy,
