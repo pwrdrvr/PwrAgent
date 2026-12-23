@@ -1211,8 +1211,17 @@ function buildCommands() {
     "admin.intake": host(ownerTarget, row({ peerId: peer })),
     "admin.peerPolicy": host(ownerTarget, access),
     "admin.membership": host(ownerTarget, row({ peerId: peer, member: bool })),
-    "outpost.modelSync": host(ownerTarget, model),
-    "outpost.update": host(ownerTarget, row({ version: id })),
+    "outpost.modelSync": host(ownerTarget, row({
+      backend: id, model: id, effort: opt(id), providers: opt(array(row({
+        id, name: label, port: integer(1, 65535), placeholder: label, models: opt(array(id, 512)),
+        discoverModels: opt(bool), contextWindowCap: opt(u53), harnesses: opt(array(one("codex", "opencode"), 2)), local: opt(bool),
+      }), 256)),
+    }), row({ revision, sync: opt(union(lit("synced"), row({ conflicts: array(id, 256), reason: body }),
+      row({ status: lit("failed"), reason: body }))) })),
+    "outpost.update": host(ownerTarget, row({ version: id, details: opt(lit(true)) }), row({
+      revision, installation: opt(row({ status: one("updated", "up_to_date", "unsupported", "failed"),
+        currentVersion: opt(id), targetVersion: opt(id), restarting: opt(bool), message: body })),
+    })),
     "outpost.shutdown": host(ownerTarget, row({ drainMs: u32 })),
   };
 }
@@ -1554,6 +1563,8 @@ function buildRegistry() {
         return { profileVersion: 2, requiredGrantScopes: mask
           | (v.typedInput.delivery.action.kind === "send_messaging_file" ? Pwf3GrantScope.SCOPE_BLOB_WRITE : 0n) };
       }
+      if ((tag === "outpost.modelSync" && "providers" in v.typedInput)
+        || (tag === "outpost.update" && "details" in v.typedInput)) return { additionalProfiles: [[2, 5]] as const };
       const gate = turnGate(v.target);
       if (tag === "turn.start") {
         const files = "durableFiles" in v.target;

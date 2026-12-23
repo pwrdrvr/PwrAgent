@@ -45,8 +45,10 @@ export interface DesktopAdminHostPorts {
 }
 
 export interface DesktopOutpostHostPorts {
-  modelSync?(input: CommandInput<"outpost.modelSync">, viewer: string): Promise<boolean>;
-  update?(input: CommandInput<"outpost.update">, viewer: string): Promise<boolean>;
+  modelSync?(input: CommandInput<"outpost.modelSync">, viewer: string):
+    Promise<boolean | NonNullable<CommandResult<"outpost.modelSync">["sync"]>>;
+  update?(input: CommandInput<"outpost.update">, viewer: string):
+    Promise<boolean | NonNullable<CommandResult<"outpost.update">["installation"]>>;
   shutdown?(input: CommandInput<"outpost.shutdown">, viewer: string): Promise<boolean>;
 }
 

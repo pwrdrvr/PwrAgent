@@ -34,6 +34,7 @@ import {
   createNativeServiceRpc, listNativeThreadServices, NativeEventSubscriptionManager,
   removeNativeThreadService, requestNativeAgentNotifications, requestNativeMessagingDestination,
   requestNativeMessagingOriginals, requestNativeOperatorQuestionOperation, requestNativeOutpostHostPolicy,
+  requestNativeOutpostModels, requestNativeOutpostUpdate,
   requestNativeResearchOperation, requestNativeResolveTranscriptFiles, requestNativeResourceCheckout,
   requestNativeThreadTodoOperation,
 } from "./pwf3-desktop-remote-services";
@@ -2336,6 +2337,8 @@ export class DesktopFederationRuntime {
   private readonly serviceForwarder = new FederationServiceForwarder();
   private readonly outpostSync = new OutpostModelSync(async (peer, rows) => {
     if (!this.canProvisionOutpost(peer)) return "failed";
+    const native = this.application?.client(peer);
+    if (native) return await requestNativeOutpostModels(native, rows);
     return await this.rpcFor({ scope: "remote", instanceId: peer }).request({
       method: OUTPOST_SYNC_METHOD, params: rows, timeoutMs: 10_000,
     });
@@ -3585,11 +3588,14 @@ export class DesktopFederationRuntime {
     }
     const targetVersion = rawTargetVersion.trim();
     try {
-      const reply = await this.rpcFor({ scope: "remote", instanceId: request.peerId }).request({
-        method: OUTPOST_SELF_UPDATE_METHOD,
-        params: { targetVersion },
-        timeoutMs: 130_000,
-      });
+      const native = this.application?.client(request.peerId);
+      const reply = native
+        ? await requestNativeOutpostUpdate(native, targetVersion)
+        : await this.rpcFor({ scope: "remote", instanceId: request.peerId }).request({
+          method: OUTPOST_SELF_UPDATE_METHOD,
+          params: { targetVersion },
+          timeoutMs: 130_000,
+        });
       return normalizeTriggerOutpostUpdateReply(reply, {
         currentVersion: peer.host?.appVersion,
         targetVersion,
@@ -6619,11 +6625,11 @@ export class DesktopFederationRuntime {
     const pinnedGatewayOnOutpost = () => !this.stopping && this.localHostInfo?.outpost?.kind === "outpost"
       && this.gatewayInstanceId && this.gatewayInstanceId === desktopFederationState.read("gatewayInstanceId")
       && desktopFederationState.read("gatewayPublicKey") ? this.gatewayInstanceId : undefined;
-    registerOutpostModelSync(router, {
+    const syncProviders = registerOutpostModelSync(router, {
       pinnedGatewayOnOutpost,
       replace: (gateway, declarations) => getDesktopSettingsService().syncOutpostProviders(gateway, declarations),
     });
-    registerOutpostSelfUpdate(router, {
+    const installUpdate = registerOutpostSelfUpdate(router, {
       pinnedGatewayOnOutpost,
       currentVersion: () => app.getVersion(),
       // A restart, not a stop: the headless host exits with its restart code
@@ -7091,6 +7097,17 @@ export class DesktopFederationRuntime {
               },
               navigation: { markLocalThreadSeen, setLocalDirectoryPin, setLocalThreadSnooze, setLocalThreadSettled },
               admin: { readApplications: () => getDesktopSettingsService().readApplications(), getLoadStatus: collectFederationLoadStatus },
+              outpostHost: {
+                modelSync: async ({ backend, model, effort, providers }, viewer) => {
+                  if (backend !== "outpost" || model !== "providers" || effort || !providers
+                    || router.getConnection(viewer)?.wireVersion !== 3) return false;
+                  return syncProviders(viewer, viewer, providers);
+                },
+                update: async ({ version }, viewer) => {
+                  if (router.getConnection(viewer)?.wireVersion !== 3) return false;
+                  return installUpdate(viewer, viewer, { targetVersion: version });
+                },
+              },
               adminHost: {
                 hostPolicy: async () => {
                   const { policy } = this.localOutpostHostPolicy();

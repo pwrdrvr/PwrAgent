@@ -48,6 +48,28 @@ export async function requestNativeResolveTranscriptFiles(
   return { files: result.files };
 }
 
+export async function requestNativeOutpostModels(client: NativeClient, providers: import("./outpost-model-sync").ProxyDeclaration[]) {
+  const receipt = await client.command({
+    ...admission(client.peer), tag: "outpost.modelSync", target: { owner: client.peer },
+    typedInput: { backend: "outpost", model: "providers", providers: omitUndefinedFields(providers) },
+  });
+  if (receipt.tag !== "outpost.modelSync" || receipt.outcome !== "completed" || !receipt.result?.sync) {
+    throw new CommandError(E.ERR_PROFILE_UNSUPPORTED);
+  }
+  return receipt.result.sync;
+}
+
+export async function requestNativeOutpostUpdate(client: NativeClient, version: string) {
+  const receipt = await client.command({
+    ...admission(client.peer), tag: "outpost.update", target: { owner: client.peer },
+    typedInput: { version, details: true },
+  });
+  if (receipt.tag !== "outpost.update" || receipt.outcome !== "completed" || !receipt.result?.installation) {
+    throw new CommandError(E.ERR_PROFILE_UNSUPPORTED);
+  }
+  return receipt.result.installation;
+}
+
 export async function requestNativeOutpostHostPolicy(
   client: NativeClient,
 ): Promise<ReadOutpostHostPolicyResponse> {

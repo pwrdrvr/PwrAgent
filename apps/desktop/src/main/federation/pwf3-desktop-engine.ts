@@ -455,6 +455,9 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           && !context.callerNamespace && caps.includes("turn_control");
       },
       authorize(context, request, caps) {
+        if ((request.tag === "outpost.update" || request.tag === "outpost.modelSync")
+          && (context.callerNamespace || (context.route && (context.route.length !== 1
+            || context.route[0] !== context.authenticatedOrigin)))) return false;
         if (request.tag.startsWith("admin.") || request.tag.startsWith("outpost.")) {
           if (host.allowPeerAdmin?.(context.authenticatedOrigin, owner) !== true || !(context.grants & Pwf3GrantScope.SCOPE_PEER_ADMIN)) {
             return false;
@@ -1188,8 +1191,7 @@ function desktopClient(app: Application, peer: string, digests: SubmissionDigest
     async command(input: Dispatch, signal?: AbortSignal) {
       const long = ["handoff.import", "handoff.send", "thread.create", "thread.fork", "thread.hibernate",
         "launchpad.materialize"].includes(input.tag);
-      const budget = long ? 600000 : input.tag === "git.clone" ? 300000
-        : input.tag === "turn.start" ? START_TURN_TIMEOUT_MS : 60000;
+      const budget = long ? 600000 : input.tag === "git.clone" ? 300000 : input.tag === "outpost.update" ? 130000 : input.tag === "turn.start" ? START_TURN_TIMEOUT_MS : 60000;
       const started = performance.now();
       const deadline = AbortSignal.timeout(budget);
       const active = signal ? AbortSignal.any([signal, deadline]) : deadline;

@@ -302,8 +302,8 @@ export interface DesktopPlatformServices extends DesktopServices {
     membership: Change<Input<"admin.membership">>;
   };
   outpost?: {
-    modelSync?: Change<Input<"outpost.modelSync">>;
-    update?: Change<Input<"outpost.update">>;
+    modelSync?(input: Input<"outpost.modelSync">, caller: Write): Promise<boolean | NonNullable<Result<"outpost.modelSync">["sync"]>>;
+    update?(input: Input<"outpost.update">, caller: Write): Promise<boolean | NonNullable<Result<"outpost.update">["installation"]>>;
     shutdown?: Change<Input<"outpost.shutdown">>;
   };
 }
@@ -1060,8 +1060,17 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     adminIntake: (_, i, c, w) => confirm(host.intake(i.peerId, { ...c, ...w })),
     adminPeerPolicy: (_, i, c, w) => confirm(host.peerPolicy(i, { ...c, ...w })),
     adminMembership: (_, i, c, w) => confirm(host.membership(i, { ...c, ...w })),
-    outpostModelSync: (_, i, c, w) => confirm(d.outpost!.modelSync!(i, { ...c, ...w })),
-    outpostUpdate: (_, i, c, w) => confirm(d.outpost!.update!(i, { ...c, ...w })),
+    async outpostModelSync(_, i, c, w) {
+      const sync = await d.outpost!.modelSync!(i, { ...c, ...w });
+      if (typeof sync === "boolean") return sync ? completed : failed;
+      return { ...completed, result: { revision: revision([w.workId, sync]), sync } };
+    },
+    async outpostUpdate(_, i, c, w) {
+      const installation = await d.outpost!.update!(i, { ...c, ...w });
+      if (typeof installation === "boolean") return installation ? completed : failed;
+      if (!i.details) return installation.status === "updated" || installation.status === "up_to_date" ? completed : failed;
+      return { ...completed, result: { revision: revision([w.workId, installation]), installation: omitUndefinedFields(installation) } };
+    },
     outpostShutdown: (_, i, c, w) => confirm(d.outpost!.shutdown!(i, { ...c, ...w })),
   };
   // An unbound operation must fail the dispatcher's pre-admission check.

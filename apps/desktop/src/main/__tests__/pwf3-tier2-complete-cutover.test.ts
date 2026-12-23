@@ -6,7 +6,7 @@ import { commands, queries, type ResourceRef } from "@pwragent/shared/contracts/
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { createDesktopPlatformHandlers } from "../federation/pwf3-desktop-platform-handlers";
 import type { FederationMessagingDestinationOperation as DestinationOperation } from "../federation/federation-messaging-tools";
-import { requestNativeMessagingDestination, requestNativeOutpostHostPolicy } from "../federation/pwf3-desktop-remote-services";
+import { requestNativeMessagingDestination, requestNativeOutpostHostPolicy, requestNativeOutpostModels, requestNativeOutpostUpdate } from "../federation/pwf3-desktop-remote-services";
 import { buildDesktopPlatformServices } from "../federation/pwf3-desktop-owner-bindings";
 import { prepareDesktopTurnInput } from "../federation/federation-turn-input-attachments";
 import { network } from "./helpers/pwf3-desktop-network";
@@ -260,5 +260,29 @@ it.each([false, true])("asks the retained owner for discovery, authorization and
   owner.caps.splice(owner.caps.indexOf("messaging_destinations"), 1);
   await expect(discover()).rejects.toThrow();
   expect(resolve).toHaveBeenCalledTimes(3);
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("preserves direct-only Outpost operations and structured replies (routed=%s)", async routed => {
+  const { owner, client, legacy } = await network(routed, false, undefined, undefined, undefined, true);
+  const providers = [{ id: "local", name: "Local", port: 4321, placeholder: "local", models: ["m"], discoverModels: false }];
+  const conflicts = { conflicts: ["local"], reason: "manual provider" };
+  const result = { status: "up_to_date", currentVersion: "1.6.33", message: "Already installed" } as const;
+  const modelSync = vi.fn(async () => conflicts);
+  const update = vi.fn(async () => result);
+  Object.assign(owner.desktop, { outpostHost: { modelSync, update } });
+  if (routed) {
+    await expect(requestNativeOutpostModels(client, providers)).rejects.toThrow();
+    await expect(requestNativeOutpostUpdate(client, "1.6.33")).rejects.toThrow();
+    expect(modelSync).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+  } else {
+    expect(await requestNativeOutpostModels(client, providers)).toEqual(conflicts);
+    expect(await requestNativeOutpostModels(client, [])).toEqual(conflicts);
+    expect(modelSync).toHaveBeenCalledWith(expect.objectContaining({ providers }), "viewer");
+    expect(modelSync).toHaveBeenLastCalledWith(expect.objectContaining({ providers: [] }), "viewer");
+    expect(await requestNativeOutpostUpdate(client, "1.6.33")).toEqual(result);
+    expect(update).toHaveBeenCalledWith({ version: "1.6.33", details: true }, "viewer");
+  }
   expect(legacy).not.toHaveBeenCalled();
 });
