@@ -23,7 +23,7 @@ it("partitions every registry tag exactly once across built-ins, platform servic
   });
   const builtin = [
     "directory.roots", "thread.admission", "thread.backends", "model.recents", "turn.active", "mcp.threadConnections",
-    "mcp.describe", "mcp.servers", "git.pullRequests", "git.status", "git.workingState", "tcp.services",
+    "mcp.describe", "mcp.servers", "git.pullRequests", "git.status", "git.workingState", "tcp.services", "tcp.servers",
     "messaging.platforms", "admin.applications", "admin.load", "factory.projects",
   ];
   const bound = [
@@ -31,7 +31,7 @@ it("partitions every registry tag exactly once across built-ins, platform servic
     "thread.settle", "thread.snooze", "directory.pin", "turn.start", "turn.queue", "turn.steer", "turn.interrupt",
     "mcp.configure", "thread.tokenMiser", "thread.jobMonitor", "thread.model", "model.record", "environment.run",
     "environment.set", "git.clone", "git.cancelClone", "pty.resize", "pty.close", "tcp.lease", "tcp.renew", "tcp.release",
-    "tcp.remove", "tcp.declareLink", "thread.undoRewind",
+    "tcp.remove", "tcp.declareLink", "tcp.stopServer", "thread.undoRewind",
   ];
   const outpost = ["outpost.modelSync", "outpost.update", "outpost.shutdown"];
   const method = (tag: string) => tag.replace(/\.([a-z])/, (_, initial: string) => initial.toUpperCase());

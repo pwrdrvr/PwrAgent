@@ -228,7 +228,7 @@ export class ProductionPolicy {
         | (options?.compressionEnabled !== false ? Pwf3CoreFeature.CORE_ZSTD : 0n),
       profiles: new Map(Object.values(Pwf3ProfileId).map(profile => [
         profile, profile === Pwf3ProfileId.CONNECT ? 7 : profile === Pwf3ProfileId.THREADS_CORE ? 5
-          : profile === Pwf3ProfileId.MESSAGING ? 2 : profile === Pwf3ProfileId.NAVIGATION ? 2 : profile === Pwf3ProfileId.REALTIME_TCP ? 2 : 1,
+          : profile === Pwf3ProfileId.MESSAGING ? 2 : profile === Pwf3ProfileId.NAVIGATION ? 2 : profile === Pwf3ProfileId.REALTIME_TCP ? 3 : 1,
       ])),
       supportsNative: method => method === "relay.pty" || method === "relay.tcp",
       role: Pwf3PeerRole.dual, receiveScopes: ceiling, scopes: ceiling,

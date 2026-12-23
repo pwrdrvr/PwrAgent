@@ -715,6 +715,7 @@ const threadService = row({
   address: one("127.0.0.1", "::1"), port: positive, name: id, description: label,
   protocol: one("http", "https", "tcp"), createdAt: u53, expiresAt: u53,
 });
+const serverIdentity = { serverId: text(512, 1), port: integer(1024, 65535) };
 const linkEndpoint = row({
   protocol: one("http", "https"), host: one("localhost", "127.0.0.1", "::1"), port: integer(1024, 65535),
 });
@@ -1034,6 +1035,7 @@ function buildQueries() {
       })),
     })),
     "pty.snapshot": query(10, 64n)(row({ sessionId: id, lease: id, lastOutputSeq: u64 }), snapshot),
+    "tcp.servers": query(11, 128n)(threadKey, row({ servers: array(row({ ...serverIdentity, command: text(1024) }), 64) })),
     "tcp.services": query(11, 128n)(row({ ...page, thread: opt(threadKey), declarations: opt(lit(true)) }),
       row({ items: array(row({ serviceId: id, name: id, port: positive }), 200), nextCursor: opt(cursor),
         declarations: opt(array(threadService, 200)) })),
@@ -1663,6 +1665,7 @@ function buildCommands() {
     })),
     "outpost.shutdown": host(ownerTarget, row({ drainMs: u32 })),
     "tcp.declareLink": forward(threadKey, linkEndpoint, threadService),
+    "tcp.stopServer": forward(threadKey, row(serverIdentity)),
   });
   return { ...placementCommands(), ...turnCommands(), ...workspaceCommands(), ...administration() };
 }
@@ -1732,6 +1735,7 @@ export const linkStreams = array(refine(row({
 }), "a stream change", item => item.data !== undefined || !!item.end || !!item.reset || item.hold !== undefined), 64);
 export type LinkStreams = Infer<typeof linkStreams>;
 const link = row({ link: u32 });
+const empty = row({});
 const linkCalls = {
   open: [row({
     tag: lit("open"), thread: threadKey, protocol: one("http", "https"),
@@ -2069,6 +2073,12 @@ function buildRegistry() {
         "window" in selector || "options" in selector || "source" in selector ? { profileVersion: 5 } : {});
       continue;
     }
+    if (tag === "tcp.servers") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, {
+        variant: tag, profileVersion: 3, additionalProfiles: [[2, 5]],
+      });
+      continue;
+    }
     if (tag === "tools.history" || tag === "tcp.services" || tag === "usage.pricing") {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) => {
         if (tag === "tcp.services") return "declarations" in selector ? { profileVersion: 2, additionalProfiles: [[2, 5]] }
@@ -2104,9 +2114,10 @@ function buildRegistry() {
     const { profileId, mask } = commands[tag];
     const { dispatch, lookup, receipt } = commandSchemas(tag);
     const additionalProfiles: Gate["additionalProfiles"] =
-      tag === "tcp.declareLink" ? [[2, 5]] : tag === "factory.pr" ? [[5, 1]] : tag === "review.messaging" ? [[7, 1]] : [];
+      tag === "tcp.declareLink" || tag === "tcp.stopServer" ? [[2, 5]] : tag === "factory.pr" ? [[5, 1]] : tag === "review.messaging" ? [[7, 1]] : [];
     const shared = {
       variant: tag, additionalProfiles,
+      ...(tag === "tcp.stopServer" && { profileVersion: 3 }),
       coreFeatureBits: tag === "pty.reattach" ? relayFeature : 0n,
     };
     function turnGate(target: object) {

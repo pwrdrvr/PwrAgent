@@ -11,7 +11,7 @@ import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized
 import type { ManageAgentNotificationsRequest, ManageAgentNotificationsResponse } from "@pwragent/shared/contracts/scheduled-thread-actions";
 import type { ResolveTranscriptFilesRequest, ResolveTranscriptFilesResponse } from "@pwragent/shared/contracts/settings";
 import type { PwrAgentMessagingRequest, PwrAgentMessagingResponse } from "@pwragent/shared/contracts/messaging-tools";
-import type { ServiceLinkDeclaration, ThreadService } from "@pwragent/shared/contracts/federation-services";
+import type { ServiceLinkDeclaration, ServiceThread, ThreadService } from "@pwragent/shared/contracts/federation-services";
 import { destinationCall, unpackDestination } from "./pwf3-destinations";
 import type { FederationMessagingDestinationOperation, FederationMessagingDestinationResult } from "./federation-messaging-tools";
 import { omitUndefinedFields } from "./pwf3-desktop-domain-adapter";
@@ -531,11 +531,36 @@ export async function requestNativeMessagingOriginals(
   };
 }
 
+export async function listNativeThreadServers(client: NativeClient, thread: ServiceThread, signal: AbortSignal) {
+  const { servers } = await client.read({ tag: "tcp.servers", selector: thread }, signal);
+  return servers;
+}
+
+export async function stopNativeThreadServer(client: NativeClient, thread: ServiceThread, serverId: string, port: number, timeoutMs: number) {
+  const receipt = await client.command({
+    ...admission(client.peer), tag: "tcp.stopServer", target: thread, typedInput: { serverId, port },
+  }, AbortSignal.timeout(timeoutMs));
+  if (receipt.tag !== "tcp.stopServer" || receipt.outcome !== "completed") {
+    throw new Error("The owner could not confirm stopping this server. Refresh the thread’s servers.");
+  }
+}
+
 export async function declareNativeThreadService(client: NativeClient, input: ServiceLinkDeclaration, timeoutMs: number) {
   const { backend, threadId, host, protocol, port } = input;
-  const receipt = await client.command({
-    ...admission(client.peer), tag: "tcp.declareLink", target: { backend, threadId }, typedInput: { host, protocol, port },
-  }, AbortSignal.timeout(timeoutMs));
+  let receipt: Receipt;
+  try {
+    receipt = await client.command({
+      ...admission(client.peer), tag: "tcp.declareLink", target: { backend, threadId }, typedInput: { host, protocol, port },
+    }, AbortSignal.timeout(timeoutMs));
+  } catch (error) {
+    // TCP v2 knows the thread but its portable listing omits the address
+    // family. Only localhost can use either family. A denial stays final.
+    if (host !== "localhost" || (error as { code?: unknown })?.code !== E.ERR_PROFILE_UNSUPPORTED) throw error;
+    const services = await listNativeThreadServices(client, { backend, threadId });
+    const declared = services.find(service => service.port === port);
+    if (!declared) throw error;
+    return declared;
+  }
   if (receipt.tag !== "tcp.declareLink" || receipt.outcome !== "completed" || !receipt.result
     || receipt.result.ownerInstanceId !== client.peer || receipt.result.threadId !== threadId
     || receipt.result.backend !== backend || receipt.result.port !== port
@@ -546,12 +571,15 @@ export async function declareNativeThreadService(client: NativeClient, input: Se
 export async function listNativeThreadServices(
   client: NativeClient,
   thread: { backend: AppServerBackendKind; threadId: string },
+  signal?: AbortSignal,
 ): Promise<ThreadService[]> {
+  const deadline = AbortSignal.timeout(30000);
+  const active = signal ? AbortSignal.any([deadline, signal]) : deadline;
   const services: ThreadService[] = [];
   let cursor: Uint8Array | undefined;
   try {
     do {
-      const response = await client.read({ tag: "tcp.services", selector: { thread, declarations: true, ...(cursor && { cursor }) } });
+      const response = await client.read({ tag: "tcp.services", selector: { thread, declarations: true, ...(cursor && { cursor }) } }, active);
       if (!response.declarations || response.declarations.some(s => s.backend !== thread.backend
         || s.threadId !== thread.threadId || s.ownerInstanceId !== client.peer)) throw new CommandError(E.ERR_SCOPE_DENIED);
       services.push(...response.declarations);
@@ -563,7 +591,7 @@ export async function listNativeThreadServices(
     if (services.length || (error as { code?: unknown })?.code !== E.ERR_PROFILE_UNSUPPORTED) throw error;
   }
   // Older service profiles expose only the portable list projection.
-  const result = await client.read({ tag: "tcp.services", selector: { thread } });
+  const result = await client.read({ tag: "tcp.services", selector: { thread } }, active);
   const now = Date.now();
   return result.items.map(item => ({
     serviceId: item.serviceId,
@@ -620,12 +648,17 @@ export async function releaseNativeThreadService(
 export async function removeNativeThreadService(
   client: NativeClient,
   serviceId: string,
-  port = 1,
+  port: number,
 ) {
   const lease = await leaseNativeThreadService(client, serviceId, port);
-  await confirmCommand(client, {
-    ...admission(client.peer), tag: "tcp.remove", target: { serviceId }, typedInput: lease,
-  });
+  try {
+    await confirmCommand(client, {
+      ...admission(client.peer), tag: "tcp.remove", target: { serviceId }, typedInput: lease,
+    });
+  } catch (error) {
+    await releaseNativeThreadService(client, lease).catch(() => undefined);
+    throw error;
+  }
 }
 
 export function createNativeServiceRpc(client: NativeClient, service: ThreadService) {

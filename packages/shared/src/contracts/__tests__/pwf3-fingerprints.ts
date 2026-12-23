@@ -16,14 +16,18 @@ export function fingerprints(operations: readonly Operation[], portable = false)
       String(requiredGrantScopes), String(coreFeatureBits), allowedCallerRoles, allowedResponderRoles,
       errorCodes, requestSchema.describe(), responseSchema.describe(), streamItemSchema?.describe(),
     ], suffixes && ((name, value) => {
-      // Link declarations append one negotiated case and its corresponding
-      // receipt. Compare every pre-existing case in its published position.
+      // Only the two exact appended command cases and their receipts are
+      // absent from 1.6.32. The full extension fingerprint pins both.
       if (key === "events.subscribe/command" && value?.kind === "tagged" && value.name === "tag"
-        && value.cases.at(-1)?.[0] === "tcp.declareLink") return { ...value, cases: value.cases.slice(0, -1) };
+        && value.cases.at(-2)?.[0] === "tcp.declareLink" && value.cases.at(-1)?.[0] === "tcp.stopServer") {
+        return { ...value, cases: value.cases.slice(0, -2) };
+      }
       if (key === "events.subscribe/command" && value?.kind === "union"
+        && value.variants.at(-2)?.name === "owner receipt lifecycle"
+        && value.variants.at(-2)?.type?.fields?.[10]?.type?.values?.[0] === "tcp.declareLink"
         && value.variants.at(-1)?.name === "owner receipt lifecycle"
-        && value.variants.at(-1)?.type?.fields?.[10]?.type?.values?.[0] === "tcp.declareLink") {
-        return { ...value, variants: value.variants.slice(0, -1) };
+        && value.variants.at(-1)?.type?.fields?.[10]?.type?.values?.[0] === "tcp.stopServer") {
+        return { ...value, variants: value.variants.slice(0, -2) };
       }
       // Checkout v2 adds a disjoint second result for the authority's
       // queued, rejected and granted outcomes. Pin the entire original arm.

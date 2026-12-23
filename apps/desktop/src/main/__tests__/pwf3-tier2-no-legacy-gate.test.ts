@@ -40,9 +40,27 @@ it("forbids embedded methods in the generated registry", () => {
   expect(pwf3Operations.length).toBeGreaterThan(0);
   for (const operation of pwf3Operations) {
     for (const key of [operation.method, operation.variant]) {
-      if (typeof key === "string") expect(key).not.toMatch(/^(?:backend\.|federation\.|blob_chunk|lite\.)/);
+      if (typeof key === "string") expect(key).not.toMatch(/^(?:backend\.|federation\.|services\.v[12]\.|blob_chunk|lite\.)/);
     }
   }
+});
+
+it("keeps server control native and CONNECT v8 confined to verified phone ingress", () => {
+  const source = readFileSync(join(root, "apps/desktop/src/main/federation/federation-runtime.ts"), "utf8");
+  const service = source.slice(source.indexOf("private serviceTransport("), source.indexOf("  receiverPermissions(", source.indexOf("private serviceTransport(")));
+  expect(service).toContain("if (native) return { native, rpc: undefined }");
+  expect(service).toContain("?.wireVersion === 3");
+  expect(service.match(/this\.rpcFor\(/g)).toHaveLength(1);
+  expect(service.match(/this\.serviceTransport\(instanceId\)/g)).toHaveLength(2);
+  expect(service).toContain("listNativeThreadServers(native,");
+  expect(service).toContain("stopNativeThreadServer(native,");
+  expect(service).toContain("declareNativeThreadService(native,");
+  expect(service).not.toMatch(/sendEnvelope|federation\.envelope|services\.v1\.(?:list_servers|stop_server|declare_link)/);
+  const links = pwf3Operations.filter(op => op.method === "connect.link");
+  expect(links.map(op => op.variant)).toEqual(["open", "pull", "push", "close"]);
+  for (const op of links) expect(op).toMatchObject({
+    lane: 2, profileId: 13, profileVersion: 8, requiredGrantScopes: 7n, requiresConnectIngress: true,
+  });
 });
 
 it("does not send replacement pages to a peer already served by the native publisher", () => {
@@ -71,7 +89,7 @@ it.each([false, true])("checks decoded desktop directory, history and raw resour
     } else if (lane === 2 && frameType === 1) {
       const method = String(body(payload).get(1));
       requests.push(method);
-      if (/^(?:backend\.|federation\.|blob_chunk|lite\.)/.test(method)) invalid.push(method);
+      if (/^(?:backend\.|federation\.|services\.v[12]\.|blob_chunk|lite\.)/.test(method)) invalid.push(method);
     } else if (lane === 5) {
       if (frameType === 1) invalid.push("unbound bulk begin");
       if (frameType !== 2) return;

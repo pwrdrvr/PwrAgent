@@ -19,7 +19,13 @@ it("preserves v1.6.32 with the three published v1.6.33 Connect changes after rem
   // CONNECT v8 adds one family. No published operation may join it.
   const added = pwf3Operations.filter(({ method }) => method === "connect.link");
   expect(added.map(({ variant }) => variant)).toEqual(["open", "pull", "push", "close"]);
-  const earlier = pwf3Operations.filter(op => !added.includes(op));
+  const serverOps = pwf3Operations.filter(op => op.variant === "tcp.servers" || op.variant === "tcp.stopServer");
+  expect(serverOps.map(op => [op.method, op.variant, op.profileId, op.profileVersion, op.requiredGrantScopes])).toEqual([
+    ["domain.read", "tcp.servers", 11, 3, 128n],
+    ["command.dispatch", "tcp.stopServer", 11, 3, 128n],
+    ["command.receipt", "tcp.stopServer", 11, 3, 128n],
+  ]);
+  const earlier = pwf3Operations.filter(op => !added.includes(op) && !serverOps.includes(op));
   expect(earlier).toHaveLength(Object.keys(published).length);
   expect(fingerprints(earlier, true)).toEqual(published);
   expect(fingerprints(pwf3Operations)).toEqual({ ...published, ...extensions });

@@ -1773,7 +1773,7 @@ it.each([false, true])("declares a thread link through the owner before leasing 
   }
   const service = await declareNativeThreadService(client, input, 5000);
   expect(await listNativeThreadServices(client, thread)).toEqual([service]);
-  expect(declare).toHaveBeenCalledWith(input);
+  expect(declare).toHaveBeenCalledWith(input, expect.any(Function));
   expect(service).toEqual((await owner.services.list(thread))[0]);
   const lease = await leaseNativeThreadService(client, service.serviceId, port);
   expect(lease.port).toBe(port);

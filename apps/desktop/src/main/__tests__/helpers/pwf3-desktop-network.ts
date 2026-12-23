@@ -28,7 +28,8 @@ type Host = Parameters<typeof bindDesktopEngine>[2];
 const thread = { backend: "codex", threadId: "t" } as const;
 export async function network(routed: boolean, queued = false, factoryGrant?: boolean,
   observe?: (receiver: string, sender: string, frame: Pwf3Frame) => void, ownerThreadsVersion?: number, peerAdmin = false, gitWrite = false,
-  published?: { side: "viewer" | "owner"; connect: 1 | 3 }) {
+  published?: { side: "viewer" | "owner"; connect: 1 | 3 },
+  servers?: Pick<import("../../federation/thread-servers").ThreadServers, "list" | "stop">, ownerTcpVersion?: number) {
   const root = mkdtempSync(join(tmpdir(), "pwf3-engine-"));
   const db = StateDb.open(join(root, "db"));
   attachSqliteWriteMetrics({ db: db.raw, dbPath: db.raw.name });
@@ -71,7 +72,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     const threadExists = vi.fn(async () => true);
     const services = new DesktopThreadServices({
       instanceId: local, allowForwarding: () => permissions.portForwarding, threadExists,
-      threadNamesPort: async () => true,
+      threadNamesPort: async () => true, servers: local === "owner" ? servers : undefined,
     });
     close.push(() => services.dispose());
     const routes = new Map<string, string>();
@@ -226,7 +227,13 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
         },
       }, {
         ...here.carrier,
-        ...(ownerThreadsVersion && here === owner && { profiles: new Map(here.carrier.profiles).set(2, ownerThreadsVersion) }),
+        ...(here === owner && (ownerThreadsVersion || ownerTcpVersion) && {
+          profiles: new Map([
+            ...here.carrier.profiles,
+            ...(ownerThreadsVersion ? [[2, ownerThreadsVersion] as const] : []),
+            ...(ownerTcpVersion ? [[11, ownerTcpVersion] as const] : []),
+          ]),
+        }),
         ...(published && here.identity.id === published.side && {
           profiles: new Map(Array.from({ length: 13 }, (_, i) => [i + 1, i === 1 ? 2 : i === 12 ? published.connect : 1] as const)),
           features: 0x1e8n,

@@ -7,6 +7,7 @@ import fc from "fast-check";
 import { WebSocket, WebSocketServer } from "ws";
 import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import type { ThreadService } from "@pwragent/shared/contracts/federation-services";
+import { body as wireBody } from "@pwragent/federation/pwf3-navigation/wire";
 import { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
 import { LinkPage, loopbackLink, type NativePage } from "../../../../../apps/ios/links";
 import { ReadError, tuple } from "../../../../../packages/federation/relay/viewer";
@@ -21,6 +22,8 @@ import { FederationRpcEndpoint } from "../federation/federation-rpc";
 import { FederationServices, registerFederationServices, SERVICE_METHOD_CAPABILITIES } from "../federation/federation-services";
 import { Pwf3IdentityKeyStore } from "../federation/pwf3-identity-key-store";
 import { generateFederationIdentityKeyPair } from "@pwragent/federation/federation-identity";
+import { network } from "./helpers/pwf3-desktop-network";
+import { ThreadServers } from "../federation/thread-servers";
 import { connectPhone } from "./helpers/connect-phone";
 
 vi.mock("electron", () => ({}));
@@ -443,4 +446,280 @@ describe("a page behind an iPhone's localhost link", () => {
       expect(opened.failed).not.toHaveBeenCalled();
     }), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
   }, Number(process.env.MBT_RUNS ?? 0) ? 120_000 : undefined);
+});
+
+async function nativeOwner(routed: boolean, version?: number, tcpVersion?: number) {
+  const fixture = await setup();
+  const { runtime } = fixture;
+  const state = { started: "first", running: true };
+  const signal = vi.fn(() => { state.running = false; });
+  const listeners = vi.fn(async () => state.running ? [{ pid: 42, port: 4000, command: "node" }] : []);
+  const servers = new ThreadServers({
+    self: 1, alive: () => state.running, signal,
+    probe: { listeners, processes: async () => new Map([[42, {
+      pid: 42, pgid: 42, ppid: 1, started: state.started, marks: ["codex:t"],
+    }]]) },
+  });
+  const trace: string[] = [];
+  const net = await network(routed, false, undefined, (to, from, frame) => {
+    if (frame.lane === 4 && frame.frameType === 4) trace.push(from + "/" + to + "/raw");
+    if (frame.lane !== 2 || frame.frameType !== 1) return;
+    const fields = wireBody(frame.payload);
+    const method = String(fields.get(1));
+    const params = fields.get(3);
+    trace.push(from + "/" + to + "/" + method + "/" + (params instanceof Map ? params.get(1) : ""));
+  }, version, false, false, undefined, servers, tcpVersion);
+  const capabilities = ["service_forward_v1", "service_forward_v2"] as const;
+  for (const node of [net.owner, net.viewer, net.gateway]) {
+    if (!node) continue;
+    node.caps.push(...capabilities);
+    node.permissions.portForwarding = true;
+  }
+  const local = { list: vi.fn(async () => []), stop: vi.fn(async () => {}) };
+  const rpcFor = vi.fn(() => { throw new Error("Unexpected legacy RPC"); });
+  const peer = { id: "owner", status: "connected", capabilities };
+  Object.assign(runtime, {
+    application: net.viewer.engine, localInstanceId: "viewer", threadServers: local, rpcFor,
+    visiblePeers: () => [peer], viewerCapabilitiesFor: () => capabilities,
+  });
+  const target = { backend: "codex", threadId: "t", instanceId: "owner", viewId: "v" } as const;
+  const watch = () => runtime.threadServiceAction(5, { ...target, action: "watch", discover: true });
+  const stop = (serverId: string) => runtime.threadServiceAction(5, { ...target, action: "stop_server", serverId, port: 4000 });
+  const open = async (port: number) => (await fixture.call(tuple("open", tuple("t", "codex"), "http", "localhost", port, "owner"))).get(1) as number;
+  return { ...fixture, ...net, local, rpcFor, listeners, signal, watch, stop, open, target, trace, process: state };
+}
+
+it.each([false, true])("discovers and stops only the owner's verified server over native RPC (routed %s)", async routed => {
+  const h = await nativeOwner(routed);
+  const results = await Promise.all(Array.from({ length: 12 }, h.watch));
+  expect(h.local.list).not.toHaveBeenCalled();
+  expect(h.listeners).toHaveBeenCalledTimes(1);
+  for (const result of results) expect(result.servers).toEqual([{ serverId: "42:first", port: 4000, command: "node" }]);
+  h.process.started = "replacement";
+  await expect(h.stop("42:first")).rejects.toThrow();
+  expect(h.signal).not.toHaveBeenCalled();
+  expect((await h.stop("42:replacement")).servers).toEqual([]);
+  expect(h.signal).toHaveBeenCalledExactlyOnceWith(42);
+  const ingress = routed ? "gateway" : "viewer";
+  expect(h.trace.filter(row => row === ingress + "/owner/domain.read/tcp.servers")).toHaveLength(2);
+  expect(h.trace.filter(row => row === ingress + "/owner/command.dispatch/tcp.stopServer")).toHaveLength(2);
+  expect(h.trace.join(" ")).not.toMatch(/federation\.envelope|services\.v[12]\./);
+  expect(h.local.stop).not.toHaveBeenCalled();
+  expect(h.rpcFor).not.toHaveBeenCalled();
+  expect(h.legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("never sends a remote stop to this machine on a native session (routed %s)", async routed => {
+  const h = await nativeOwner(routed);
+  await h.watch();
+  h.owner.permissions.portForwarding = false;
+  await expect(h.stop("42:first")).rejects.toThrow();
+  expect(h.local.stop).not.toHaveBeenCalled();
+  expect(h.signal).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("uses the gateway's native owner lease for a CONNECT v8 page (routed %s)", async routed => {
+  const h = await nativeOwner(routed);
+  const web = createHttpServer((_request, response) => response.end("native owner"));
+  const port = await listen(web);
+  const opened = await page(h, port);
+  const [service] = await h.owner.services.list({ backend: "codex", threadId: "t" });
+  const holders = () => h.owner.services.leaseHolders(service!.serviceId);
+  expect(holders()).toEqual(["viewer"]);
+  expect(String((await fetchBody(opened.port)).body)).toBe("native owner");
+  if (routed) h.phone.close();
+  else opened.tunnel.close();
+  await vi.waitFor(() => expect(holders()).toEqual([]));
+  const ingress = routed ? "gateway" : "viewer";
+  for (const command of ["declareLink", "lease", "release"]) {
+    expect(h.trace).toContain(ingress + "/owner/command.dispatch/tcp." + command);
+  }
+  expect(h.trace).toContain(ingress + "/owner/raw");
+  expect(h.trace).toContain("owner/" + ingress + "/raw");
+  expect(h.trace.join(" ")).not.toMatch(/federation\.envelope|services\.v[12]\./);
+  expect(h.rpcFor).not.toHaveBeenCalled();
+  expect(h.legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("keeps TCP v2 service discovery without assuming server controls (routed %s)", async routed => {
+  const h = await nativeOwner(routed, undefined, 2);
+  const { serviceId } = await h.owner.services.advertise(h.target, { name: "web", port: 4500, protocol: "http" });
+  await expect(h.watch()).resolves.toMatchObject({ services: [{ serviceId }] });
+  await expect(h.stop("42:first")).rejects.toThrow();
+  expect(h.listeners).not.toHaveBeenCalled();
+  expect(h.signal).not.toHaveBeenCalled();
+  expect(h.local.stop).not.toHaveBeenCalled();
+  expect(h.rpcFor).not.toHaveBeenCalled();
+  expect(h.legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("opens only an advertised localhost port on a pre-declaration TCP v2 owner (routed %s)", async routed => {
+  const h = await nativeOwner(routed, 2, 2);
+  const web = createHttpServer((_request, response) => response.end("advertised"));
+  const port = await listen(web);
+  const declare = vi.spyOn(h.owner.services, "declareLink");
+  await expect(h.open(port)).rejects.toThrow();
+  const { serviceId } = await h.owner.services.advertise(h.target, { name: "web", port, protocol: "http" });
+  await expect(h.call(tuple("open", tuple("t", "codex"), "http", "127.0.0.1", port, "owner"))).rejects.toThrow();
+  const opened = await page(h, port);
+  expect(String((await fetchBody(opened.port)).body)).toBe("advertised");
+  expect(h.owner.services.leaseHolders(serviceId)).toEqual(["viewer"]);
+  opened.tunnel.close();
+  await vi.waitFor(() => expect(h.owner.services.leaseHolders(serviceId)).toEqual([]));
+  expect(declare).not.toHaveBeenCalled();
+  expect(h.rpcFor).not.toHaveBeenCalled();
+  expect(h.legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("refuses to downgrade server control or link admission on an older native owner (routed %s)", async routed => {
+  const h = await nativeOwner(routed, 2);
+  await expect(h.watch()).resolves.toMatchObject({ services: [] });
+  expect(h.listeners).not.toHaveBeenCalled();
+  await expect(h.stop("42:first")).rejects.toThrow();
+  await expect(h.open(4000)).rejects.toThrow();
+  expect(h.local.stop).not.toHaveBeenCalled();
+  expect(h.signal).not.toHaveBeenCalled();
+  expect(h.rpcFor).not.toHaveBeenCalled();
+  expect(h.legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("rechecks native server access after waiting for a fresh process scan (routed %s)", async routed => {
+  const h = await nativeOwner(routed);
+  await h.watch();
+  const started = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  h.listeners.mockImplementationOnce(async () => {
+    started.resolve();
+    await finish.promise;
+    return [{ pid: 42, port: 4000, command: "node" }];
+  });
+  const stopping = h.stop("42:first");
+  await started.promise;
+  h.owner.caps.splice(h.owner.caps.indexOf("service_forward_v2"), 1);
+  finish.resolve();
+  await expect(stopping).rejects.toThrow();
+  expect(h.signal).not.toHaveBeenCalled();
+  expect(h.legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("cancels a pending native discovery when its viewer leaves (routed %s)", async routed => {
+  const h = await nativeOwner(routed);
+  const started = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  h.listeners.mockImplementationOnce(async () => {
+    started.resolve();
+    await finish.promise;
+    return [];
+  });
+  const reading = h.watch();
+  await started.promise;
+  await h.runtime.threadServiceAction(5, { ...h.target, action: "leave" });
+  try {
+    await expect(reading).resolves.toMatchObject({ cancelled: true });
+  } finally {
+    finish.resolve();
+  }
+  expect(h.rpcFor).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("refuses a missing native service session before constructing a legacy endpoint (routed %s)", async routed => {
+  const h = await nativeOwner(routed);
+  const hop = routed ? "gateway" : "owner";
+  Object.assign(h.runtime, {
+    application: { client: () => undefined },
+    router: { getConnection: (id: string) => id === hop ? { wireVersion: 3 } : undefined },
+    nextHopPeerId: () => hop,
+  });
+  try {
+    await expect(h.watch()).rejects.toThrow();
+    await expect(h.open(4000)).rejects.toThrow();
+    expect(h.rpcFor).not.toHaveBeenCalled();
+  } finally {
+    Object.assign(h.runtime, { application: h.viewer.engine, router: undefined });
+  }
+});
+
+it.each([false, true])("drops a CONNECT page on native ingress loss without resuming its lease (routed %s)", async routed => {
+  const h = await nativeOwner(routed);
+  const web = createHttpServer((_request, response) => response.end("closed"));
+  const link = await h.open(await listen(web));
+  h.first.revoke();
+  h.first.client.close();
+  await expect(h.call(tuple("push", link, [tuple(1, Uint8Array.of(1))]))).rejects.toThrow();
+  expect(h.legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("recovers a native server stop receipt without signaling a replacement process (routed %s)", async routed => {
+  const h = await nativeOwner(routed);
+  await h.watch();
+  const key = { owner: "owner", tag: "tcp.stopServer", requestId: randomUUID(), target: { backend: "codex", threadId: "t" } } as const;
+  const command = { ...key, createdAtMs: BigInt(Date.now()), payloadHash: new Uint8Array(32),
+    typedInput: { serverId: "42:first", port: 4000 } };
+  const receipt = await h.client.command(command);
+  expect(receipt.outcome).toBe("completed");
+  h.process.started = "replacement";
+  h.process.running = true;
+  h.first.disconnect();
+  await h.reconnect();
+  const next = h.viewer.engine.client("owner")!;
+  expect(await next.receipt(key)).toEqual(receipt);
+  expect(await next.command(command)).toEqual(receipt);
+  expect(h.signal).toHaveBeenCalledTimes(1);
+  expect(h.process.running).toBe(true);
+  expect(h.legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("caps native discovery at 64 rows and coalesces simultaneous watches (routed %s)", async routed => {
+  const h = await nativeOwner(routed);
+  h.listeners.mockResolvedValue(Array.from({ length: 80 }, (_, i) => ({ pid: 42, port: 4000 + i, command: "node" })));
+  const pages = await Promise.all(Array.from({ length: 30 }, h.watch));
+  for (const item of pages) {
+    expect(item.servers?.map(server => server.port)).toEqual(Array.from({ length: 64 }, (_, i) => i + 4000));
+  }
+  expect(h.listeners).toHaveBeenCalledOnce();
+  const ingress = routed ? "gateway" : "viewer";
+  for (const tag of ["tcp.servers", "tcp.services"]) {
+    expect(h.trace.filter(row => row === ingress + "/owner/domain.read/" + tag)).toHaveLength(1);
+  }
+});
+
+it.each([false, true])("rejects a CONNECT push after native service support is withdrawn (routed %s)", async routed => {
+  const h = await nativeOwner(routed);
+  const web = createHttpServer((_request, response) => response.end("closed"));
+  const link = await h.open(await listen(web));
+  h.viewer.caps.splice(h.viewer.caps.indexOf("service_forward_v2"), 1);
+  await expect(h.call(tuple("push", link, [tuple(1, Uint8Array.of(1))]))).rejects.toThrow();
+  expect(h.legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("removes only the selected thread's advertised port through its native lease (routed %s)", async routed => {
+  const h = await nativeOwner(routed);
+  const own = await h.owner.services.advertise(h.target, { name: "test", port: 4200, protocol: "http" });
+  const other = await h.owner.services.advertise({ backend: "codex", threadId: "elsewhere" }, { name: "other", port: 4200, protocol: "http" });
+  const remove = (serviceId: string) => h.runtime.threadServiceAction(5, { ...h.target, action: "remove", serviceId });
+  await h.watch();
+  await expect(remove(other.serviceId)).rejects.toThrow();
+  await expect(remove(own.serviceId)).resolves.toMatchObject({ services: [] });
+  expect(await h.owner.services.list({ backend: "codex", threadId: "elsewhere" })).toEqual([other]);
+  expect(h.owner.services.leaseHolders(own.serviceId)).toEqual([]);
+  expect(h.rpcFor).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("does not declare a phone link after peer access changes during owner proof (routed %s)", async routed => {
+  const h = await nativeOwner(routed);
+  const web = createHttpServer((_request, response) => response.end("unused"));
+  const started = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  h.owner.threadExists.mockImplementationOnce(async () => {
+    started.resolve();
+    await finish.promise;
+    return true;
+  });
+  const pending = h.open(await listen(web));
+  await started.promise;
+  h.owner.caps.splice(h.owner.caps.indexOf("service_forward_v2"), 1);
+  finish.resolve();
+  await expect(pending).rejects.toThrow();
+  expect(await h.owner.services.list(h.target)).toEqual([]);
+  expect(h.legacy).not.toHaveBeenCalled();
 });

@@ -32,6 +32,7 @@ import { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridg
 import { bindDesktopEngine, desktopGatewayGrants, DesktopRemoteBackend, DesktopThreadServices } from "./pwf3-desktop-engine";
 import {
   createNativeServiceRpc, declareNativeThreadService, listNativeThreadServices, NativeEventSubscriptionManager,
+  listNativeThreadServers, stopNativeThreadServer,
   removeNativeThreadService, requestNativeAgentNotifications, requestNativeMessagingDestination,
   requestNativeMessagingOriginals, requestNativeOperatorQuestionOperation, requestNativeOutpostHostPolicy,
   requestNativeOutpostModels, requestNativeOutpostUpdate,
@@ -1551,7 +1552,10 @@ type FactoryPeerHandler = {
 type ServiceView = {
   viewId: string; instanceId: string; thread: ServiceThread;
   /** The remote owner's last answer, or the one it still owes. It is undefined when the owner cannot tell. */
-  servers?: { at: number; found: Promise<ThreadServer[] | undefined> };
+  servers?: {
+    at: number; source: AbortSignal | FederationRpcEndpoint | undefined; abort: AbortController;
+    found: Promise<ThreadServer[] | undefined>;
+  };
 };
 
 /** Prefixes a paired phone's lease on a port of this machine. No Federation peer has this name. */
@@ -2385,6 +2389,7 @@ export class DesktopFederationRuntime {
   });
   private readonly serviceViews = new Map<number, ServiceView>();
   private readonly pendingServiceLists = new Map<string, {
+    source?: AbortSignal;
     key: string;
     instanceId: string;
     thread: ServiceThread;
@@ -3083,6 +3088,7 @@ export class DesktopFederationRuntime {
     this.threadHandoffService = undefined;
     this.handoffFileReceipts.clear();
     this.messagingFileReceipts.clear();
+    for (const view of this.serviceViews.values()) view.servers?.abort.abort();
     this.serviceViews.clear();
     for (const entry of [...this.activeServiceLists]) {
       for (const waiter of [...entry.waiters]) {
@@ -4983,6 +4989,7 @@ export class DesktopFederationRuntime {
    * withdraws the port.
    */
   private leaveServiceView(windowId: number): void {
+    this.serviceViews.get(windowId)?.servers?.abort.abort();
     this.serviceViews.delete(windowId);
     for (const entry of [...this.activeServiceLists]) {
       for (const waiter of [...entry.waiters]) {
@@ -5001,7 +5008,8 @@ export class DesktopFederationRuntime {
   }
 
   private listRemoteThreadServices(
-    rpc: FederationRpcEndpoint,
+    rpc: FederationRpcEndpoint | undefined,
+    native: ReturnType<ReturnType<typeof bindDesktopEngine>["client"]>,
     instanceId: string,
     thread: ServiceThread,
     windowId: number,
@@ -5009,9 +5017,15 @@ export class DesktopFederationRuntime {
   ): Promise<ThreadService[]> {
     const key = JSON.stringify([instanceId, thread.backend, thread.threadId]);
     let entry = this.pendingServiceLists.get(key);
+    const source = native?.sessionSignal;
+    if (entry && entry.source !== source) {
+      entry.abort.abort(new Error("The service route changed."));
+      entry = undefined;
+    }
     if (!entry) {
       const abort = new AbortController();
       const created = {
+        source,
         key,
         instanceId,
         thread,
@@ -5019,12 +5033,20 @@ export class DesktopFederationRuntime {
         promise: undefined as unknown as Promise<ThreadService[]>,
         waiters: new Set<{ windowId: number; viewId: string; cancel: () => void }>(),
       };
-      const promise = rpc.request<ThreadService[]>({
-        method: FEDERATION_SERVICE_METHODS.list,
-        params: thread,
-        timeoutMs: null,
-        signal: abort.signal,
-        singleFlightKey: `services.v1.list:${thread.backend}:${thread.threadId}`,
+      const request = native
+        ? listNativeThreadServices(native, thread, abort.signal)
+        : rpc!.request<ThreadService[]>({
+          method: FEDERATION_SERVICE_METHODS.list,
+          params: thread,
+          timeoutMs: null,
+          signal: abort.signal,
+          singleFlightKey: `services.v1.list:${thread.backend}:${thread.threadId}`,
+        });
+      const promise = request.then(services => {
+        if (source && !this.application?.serviceRouteActive(instanceId, source)) {
+          throw new Error("The native service route changed.");
+        }
+        return services;
       }).finally(() => {
         this.activeServiceLists.delete(created);
         if (this.pendingServiceLists.get(key) === created) {
@@ -5068,6 +5090,18 @@ export class DesktopFederationRuntime {
     });
   }
 
+  /** A missing domain client on a native route is a disconnect, not a legacy peer. */
+  private serviceTransport(instanceId: string) {
+    const native = this.application?.client(instanceId);
+    if (native) return { native, rpc: undefined };
+    const direct = this.router?.getConnection(instanceId);
+    const hop = !direct && this.router ? this.nextHopPeerId(instanceId) : undefined;
+    if ((direct ?? (hop ? this.router?.getConnection(hop) : undefined))?.wireVersion === 3) {
+      throw new Error("The native service route is no longer available.");
+    }
+    return { native: undefined, rpc: this.rpcFor({ scope: "remote", instanceId }) };
+  }
+
   async threadServiceAction(windowId: number, input: ServiceUiRequest): Promise<ServiceUiResponse> {
     const thread = serviceThread(input);
     const instanceId = input.instanceId ?? this.ensureLocalInstanceId();
@@ -5105,12 +5139,14 @@ export class DesktopFederationRuntime {
       }
     }
     if (remote && input.action === "connect") this.assertPeerForwards(remotePeer);
-    const native = remote ? this.application?.client(instanceId) : undefined;
-    const rpc = remote && !native ? this.rpcFor({ scope: "remote", instanceId }) : undefined;
+    const { native, rpc } = remote ? this.serviceTransport(instanceId) : { native: undefined, rpc: undefined };
     if (input.action === "remove") {
       if (typeof input.serviceId !== "string") throw new Error("Select a service to remove.");
       if (native) {
-        await removeNativeThreadService(native, input.serviceId);
+        const service = (await listNativeThreadServices(native, thread)).find(entry => entry.serviceId === input.serviceId);
+        assertViewing();
+        if (!service) throw new Error("Service is no longer advertised.");
+        await removeNativeThreadService(native, service.serviceId, service.port);
         assertViewing();
         this.pendingServiceLists.delete(JSON.stringify([instanceId, thread.backend, thread.threadId]));
       } else if (rpc) {
@@ -5126,23 +5162,26 @@ export class DesktopFederationRuntime {
     if (input.action === "stop_server") {
       const { serverId, port } = input;
       if (typeof serverId !== "string" || !Number.isInteger(port)) throw new Error("Select a server to stop.");
-      if (rpc) {
+      if (native) {
+        await stopNativeThreadServer(native, thread, serverId, port!, SERVICE_LINK_TIMEOUT_MS);
+      } else if (rpc) {
         await rpc.request({ method: FEDERATION_SERVICE_METHODS.stopServer, params: { ...thread, serverId, port }, timeoutMs: SERVICE_LINK_TIMEOUT_MS });
       } else {
         await this.threadServers.stop(thread, serverId, port!);
       }
-      if (view) view.servers = undefined;
+      if (view) {
+        view.servers?.abort.abort();
+        view.servers = undefined;
+      }
       assertViewing();
     }
     const finding = view && (input.discover || input.action === "stop_server")
-      ? this.findThreadServers(view, rpc) : undefined;
+      ? this.findThreadServers(view, rpc, native) : undefined;
     let services: ThreadService[];
     try {
-      services = native
-        ? await listNativeThreadServices(native, thread)
-        : rpc
-          ? await this.listRemoteThreadServices(rpc, instanceId, thread, windowId, input.viewId)
-          : await this.threadServices().list(thread);
+      services = native || rpc
+        ? await this.listRemoteThreadServices(rpc, native, instanceId, thread, windowId, input.viewId)
+        : await this.threadServices().list(thread);
     } catch (error) {
       if (input.action === "watch" && !isViewing()) {
         return { services: [], forwards: [], cancelled: true };
@@ -5175,6 +5214,8 @@ export class DesktopFederationRuntime {
     const forwards = this.serviceForwarder.list(windowId, instanceId, thread).filter((forward) => forward.localPort > 0);
     // A poll that looks for no servers must answer as soon as its list does.
     const servers = finding && await finding;
+    if (input.action === "watch" && !isViewing()) return { services: [], forwards: [], cancelled: true };
+    assertViewing();
     const found = servers && { servers };
     // Most threads have no ports; their viewers poll without reading
     // permissions or peers.
@@ -5213,20 +5254,30 @@ export class DesktopFederationRuntime {
   private async findThreadServers(
     view: ServiceView,
     rpc: FederationRpcEndpoint | undefined,
+    native: ReturnType<ReturnType<typeof bindDesktopEngine>["client"]>,
   ): Promise<ThreadServer[] | undefined> {
+    const source = native?.sessionSignal ?? rpc;
     let asked = view.servers;
     // The owner scans no more often than this, so asking sooner learns nothing.
-    if (rpc && (!asked || Date.now() - asked.at >= THREAD_SERVER_SCAN_MS)) {
-      // The view keeps the request itself. One that a stop replaced has nowhere to write.
-      const next = asked = view.servers = { at: Infinity, found: this.listRemoteThreadServers(view.thread, rpc) };
-      void next.found.then(() => { next.at = Date.now(); });
+    if ((native || rpc) && (!asked || asked.source !== source || Date.now() - asked.at >= THREAD_SERVER_SCAN_MS)) {
+      asked?.abort.abort();
+      const abort = new AbortController();
+      const found = native
+        ? listNativeThreadServers(native, view.thread, AbortSignal.any([abort.signal, AbortSignal.timeout(SERVICE_LINK_TIMEOUT_MS)]))
+          .catch(() => undefined) // Older owners can still list declared ports.
+        : this.listRemoteThreadServers(view.thread, rpc!);
+      const next = asked = view.servers = { at: Infinity, source, abort, found };
+      void found.then(() => { next.at = Date.now(); });
     }
     let timer: NodeJS.Timeout | undefined;
     try {
-      return await Promise.race([
-        rpc ? asked!.found : this.threadServers.list(view.thread),
+      const servers = await Promise.race([
+        native || rpc ? asked!.found : this.threadServers.list(view.thread),
         new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), FIND_SERVERS_WAIT_MS); }),
       ]);
+      if (asked !== view.servers || (native?.sessionSignal
+        && !this.application?.serviceRouteActive(view.instanceId, native.sessionSignal))) return undefined;
+      return servers;
     } finally {
       clearTimeout(timer);
     }
@@ -5300,8 +5351,7 @@ export class DesktopFederationRuntime {
       throw new Error("Service forwarding requires a connected owner and gateway with service_forward_v1 support.");
     }
     this.assertPeerForwards(peer);
-    const native = this.application?.client(instanceId);
-    const rpc = native ? undefined : this.rpcFor({ scope: "remote", instanceId });
+    const { native, rpc } = this.serviceTransport(instanceId);
     let service: ThreadService | undefined;
     if (native) {
       service = await declareNativeThreadService(native, { ...thread, ...link }, SERVICE_LINK_TIMEOUT_MS);
@@ -5328,7 +5378,7 @@ export class DesktopFederationRuntime {
       throw new Error("Invalid service declaration from owner.");
     }
     const forward = await this.connectService(windowId, service, native ? createNativeServiceRpc(native, service) : rpc!, peer, true);
-    return { service, forward };
+    return { service, forward, session: native?.sessionSignal };
   }
 
   /** Phones have no window. Each page gets its own number, below any window's. */
@@ -5345,13 +5395,24 @@ export class DesktopFederationRuntime {
     const link: ServiceLink = { protocol, host, port };
     if (owner !== undefined && owner !== this.ensureLocalInstanceId()) {
       const windowId = --this.phoneLinks;
-      const close = () => this.serviceForwarder.leave(windowId);
+      let ingress: AbortSignal | undefined;
+      const close = () => {
+        ingress?.removeEventListener("abort", close);
+        this.serviceForwarder.leave(windowId);
+      };
       try {
-        const { forward } = await this.forwardLink(windowId, thread, owner, link);
         signal.throwIfAborted();
+        const { forward, session } = await this.forwardLink(windowId, thread, owner, link);
+        signal.throwIfAborted();
+        ingress = session;
+        ingress?.throwIfAborted();
+        ingress?.addEventListener("abort", close, { once: true });
         return {
           close,
           check: () => {
+            if (ingress && !this.application?.serviceRouteActive(owner, ingress)) {
+              throw new Error("The native service route changed.");
+            }
             if (!this.serviceForwarder.list(windowId, owner, thread).length) throw new Error("The computer that runs this thread stopped forwarding the port.");
           },
           connect: async () => {

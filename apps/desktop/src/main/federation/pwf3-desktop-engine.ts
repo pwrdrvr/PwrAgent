@@ -586,7 +586,9 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
             || !context.threadAuthority?.allows(() => [app.origins.get(backend, threadId)])) return false;
         }
         if (request.tag.startsWith("tcp.") && !host.permissions().portForwarding) return false;
-        if (request.tag === "tcp.declareLink"
+        if (request.tag === "tcp.servers"
+          && (context.callerNamespace || !visible(context.authenticatedOrigin, request.selector))) return false;
+        if ((request.tag === "tcp.declareLink" || request.tag === "tcp.stopServer")
           && (context.callerNamespace || !visible(context.authenticatedOrigin, request.target))) return false;
         if (request.tag.startsWith("handoff.")) {
           if ((request.tag === "handoff.import" && !context.threadAuthority)
@@ -1210,6 +1212,12 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     retireReads(peer: string) {
       for (const [id, entry] of pending) if (entry.peer === peer) pending.delete(id);
     },
+    serviceRouteActive(peer: string, signal: AbortSignal) {
+      const session = ingress(peer);
+      return !signal.aborted && session?.signal === signal
+        && !!(session.peerReceiveScopes & Pwf3GrantScope.SCOPE_TCP_FORWARD)
+        && capabilities(peer).includes("service_forward_v2");
+    },
     client(peer: string) {
       // Test transport identity before authorization. A denied native call
       // must never become an envelope request on the same route.
@@ -1217,7 +1225,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       const session = ingress(peer);
       const threadsVersion = Math.min(session?.profiles?.get(2) ?? 0,
         session?.peer === peer ? Infinity : host.routedThreadsVersion?.(peer) ?? 0);
-      return desktopClient(app, peer, owner, digests, threadsVersion, session && (session.profiles?.get(2) ?? 0) >= 3
+      return desktopClient(app, peer, owner, digests, threadsVersion, session?.signal, session && (session.profiles?.get(2) ?? 0) >= 3
         ? (phase = "staging") => {
           const current = ingress(peer);
           if (!current || current.signal.aborted || (phase === "staging" && current !== session)) throw new CommandError(E.ERR_PEER_DISCONNECTED);
@@ -1266,14 +1274,14 @@ type ChangeInterest = {
     : K extends "checkout" ? { resourceId: string } : object)
 }[keyof SubscriptionChange];
 
-function desktopClient(app: Application, peer: string, localInstanceId: string, digests: SubmissionDigests, threadsVersion: number, fileSession: ((phase?: "staging" | "delivery") => Session) | undefined, shareRead: ShareRead) {
+function desktopClient(app: Application, peer: string, localInstanceId: string, digests: SubmissionDigests, threadsVersion: number, sessionSignal: AbortSignal | undefined, fileSession: ((phase?: "staging" | "delivery") => Session) | undefined, shareRead: ShareRead) {
   const domain = app.domain(peer);
   const history = app.history(peer);
   const navigation = app.navigation(peer) ?? app.reader(peer);
   if (!domain || !history || !navigation) throw new CommandError(E.ERR_SCOPE_DENIED);
   const transfers = desktopTransfers(app.resources, peer);
   return {
-    peer, localInstanceId, domain, history, desktopHistory: threadsVersion >= 4, threadsVersion, navigation, transfers, shareRead, digests, fileSession, resources: app.resources, subscriptions: app.subscriptions,
+    peer, localInstanceId, sessionSignal, domain, history, desktopHistory: threadsVersion >= 4, threadsVersion, navigation, transfers, shareRead, digests, fileSession, resources: app.resources, subscriptions: app.subscriptions,
     async read<Q extends DomainRead>(query: Q, signal?: AbortSignal) {
       const budget = query.tag === "usage.analysis" ? 120000 : query.tag === "git.forge" ? 60000 : 30000;
       return unwrap(await domain.read(query, budget, signal ?? AbortSignal.timeout(budget)));

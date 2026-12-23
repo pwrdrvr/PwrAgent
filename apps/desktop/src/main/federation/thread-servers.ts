@@ -270,10 +270,11 @@ export class ThreadServers {
   }
 
   /** Ends one server. A fresh scan proves the process is still the one that was listed. */
-  async stop(thread: ServiceThread, serverId: string, port: number): Promise<void> {
+  async stop(thread: ServiceThread, serverId: string, port: number, recheck?: () => void): Promise<void> {
     const find = async () => this.owned(await this.verify(), thread).find((entry) => entry.serverId === serverId && entry.port === port);
     const server = await find();
     if (!server) throw new Error(`This thread no longer runs a server on port ${port}.`);
+    recheck?.();
     try {
       if (this.options.signal) this.options.signal(server.pid);
       else if (this.probe?.end) await this.probe.end(server.pid, server.started);

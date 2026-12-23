@@ -21,6 +21,8 @@ export interface OwnerContext extends CommandCaller {
   readonly route?: readonly string[];
   readonly operation?: OwnerOperationContext;
   readonly threadAuthority?: ThreadAuthority;
+  /** Recheck the admitted request just before a deferred owner effect. */
+  recheck?: () => void;
   currentAccess?(): {
     caps: readonly FederationCapability[];
     grants: bigint;
@@ -90,6 +92,7 @@ export const queryHandlers: QueryHandlers = {
   "pty.state": (s, r, c) => s.ptyState(r.selector, c),
   "pty.list": (s, r, c) => s.ptyList(r.selector, c),
   "pty.snapshot": (s, r, c) => s.ptySnapshot(r.selector, c),
+  "tcp.servers": (s, r, c) => s.tcpServers(r.selector, c),
   "tcp.services": (s, r, c) => s.tcpServices(r.selector, c),
   "messaging.pdf": (s, r, c) => s.messagingPdf(r.selector, c),
   "messaging.platforms": (s, r, c) => s.messagingPlatforms(r.selector, c),
@@ -237,6 +240,7 @@ export const commandHandlers: CommandHandlers = {
   "pty.detach": (s, r, c, w) => s.ptyDetach(r.target, r.typedInput, c, w),
   "pty.reattach": (s, r, c, w) => s.ptyReattach(r.target, r.typedInput, c, w),
   "pty.close": (s, r, c, w) => s.ptyClose(r.target, r.typedInput, c, w),
+  "tcp.stopServer": (s, r, c, w) => s.tcpStopServer(r.target, r.typedInput, c, w),
   "tcp.declareLink": (s, r, c, w) => s.tcpDeclareLink(r.target, r.typedInput, c, w),
   "tcp.lease": (s, r, c, w) => s.tcpLease(r.target, r.typedInput, c, w),
   "tcp.renew": (s, r, c, w) => s.tcpRenew(r.target, r.typedInput, c, w),

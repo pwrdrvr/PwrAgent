@@ -74,6 +74,7 @@ const queryBindings = {
   "pty.state": ["ptyState", "remote_pty"],
   "pty.list": ["ptyList", "remote_pty"],
   "pty.snapshot": ["ptySnapshot", "remote_pty"],
+  "tcp.servers": ["tcpServers", "service_forward_v2"],
   "tcp.services": ["tcpServices", "service_forward_v2"],
   "messaging.pdf": ["messagingPdf", "messaging_route"],
   "messaging.platforms": ["messagingPlatforms", "messaging_route"],
@@ -221,6 +222,7 @@ const commandBindings = {
   "pty.detach": ["ptyDetach", "remote_pty"],
   "pty.reattach": ["ptyReattach", "remote_pty"],
   "pty.close": ["ptyClose", "remote_pty"],
+  "tcp.stopServer": ["tcpStopServer", "service_forward_v2"],
   "tcp.declareLink": ["tcpDeclareLink", "service_forward_v2"],
   "tcp.lease": ["tcpLease", "service_forward_v2"],
   "tcp.renew": ["tcpRenew", "service_forward_v2"],
@@ -331,7 +333,7 @@ export type DesktopDomainOptions = Policy & {
   }>;
   projects?: Pick<RemoteProjectService, "handle">;
   tcp?: {
-    services: Pick<FederationServices, "list" | "lease" | "release" | "renew" | "remove" | "ownsLease"> & Partial<Pick<FederationServices, "declareLink">>;
+    services: Pick<FederationServices, "list" | "lease" | "release" | "renew" | "remove" | "ownsLease"> & Partial<Pick<FederationServices, "declareLink" | "listServers" | "stopServer">>;
     threads(viewer: string): Iterable<ThreadKey>;
     // Point lookup against the same live visibility index as threads().
     hasThread(viewer: string, thread: ThreadKey): boolean;
@@ -886,6 +888,18 @@ function bindTcp(tcp: NonNullable<DesktopDomainOptions["tcp"]>, reads: Partial<O
     if (services.ownsLease(viewer, input.lease, serviceId, input.port)) return lease;
     leases.delete(input.lease);
   }
+  // Discovery includes undeclared listeners. The owner verifies process
+  // ownership independently of the advertised service index.
+  reads.tcpServers = async (target, { signal }) => {
+    signal.throwIfAborted();
+    const servers = await services.listServers?.(local(target)) ?? unsupported();
+    return { servers: servers.slice(0, 64).map(({ serverId, port, command }) => ({ serverId, port, command })) };
+  };
+  writes.tcpStopServer = async (target, { serverId, port }, caller) => {
+    if (!services.stopServer) return unsupported();
+    await services.stopServer(local(target), serverId, port, caller.recheck);
+    return completed;
+  };
   reads.tcpServices = async (selector, context) => {
     const items = [];
     if (selector.declarations) {
@@ -909,17 +923,23 @@ function bindTcp(tcp: NonNullable<DesktopDomainOptions["tcp"]>, reads: Partial<O
     }
     return page(items, selector);
   };
-  writes.tcpDeclareLink = async (target, endpoint) => {
-    const result = await services.declareLink?.({ ...local(target), ...endpoint }) ?? unsupported();
+  writes.tcpDeclareLink = async (target, endpoint, caller) => {
+    const result = await services.declareLink?.({ ...local(target), ...endpoint }, caller.recheck) ?? unsupported();
     return { ...completed, result };
   };
-  writes.tcpLease = async ({ serviceId }, { port, requestedExpiry }, { authenticatedOrigin: viewer }) => {
+  writes.tcpLease = async ({ serviceId }, { port, requestedExpiry }, { authenticatedOrigin: viewer, recheck }) => {
     for await (const { service, thread } of visible(viewer)) {
       if (service.serviceId !== serviceId || service.port !== port) continue;
       const now = BigInt(Date.now());
       for (const [id, lease] of leases) if (lease.expiresAtMs <= now) leases.delete(id);
       if (requestedExpiry <= now || !tcp.hasThread(viewer, thread)) return failed;
+      recheck?.();
       const { leaseId } = await services.lease(viewer, thread, serviceId);
+      try { recheck?.(); }
+      catch (error) {
+        services.release(viewer, leaseId);
+        throw error;
+      }
       const expiresAtMs = now + BigInt(SERVICE_LEASE_MS);
       if (!tcp.hasThread(viewer, thread) || expiresAtMs <= BigInt(Date.now())) {
         services.release(viewer, leaseId);
@@ -944,13 +964,14 @@ function bindTcp(tcp: NonNullable<DesktopDomainOptions["tcp"]>, reads: Partial<O
     leases.delete(input.lease);
     return completed;
   };
-  writes.tcpRemove = async ({ serviceId }, input, { authenticatedOrigin: viewer }) => {
+  writes.tcpRemove = async ({ serviceId }, input, { authenticatedOrigin: viewer, recheck }) => {
     const lease = ownedLease(viewer, serviceId, input);
     if (!lease) return failed;
     const current = await services.list(lease.thread);
     if (!current.some(service => service.serviceId === serviceId && service.port === input.port)) return failed;
     // A release, renewal or visibility change can race the authoritative lookup.
     if (ownedLease(viewer, serviceId, input) !== lease) return failed;
+    recheck?.();
     services.remove(lease.thread, serviceId);
     // FederationServices removes this service for all viewers in the same turn.
     for (const [id, entry] of leases) if (entry.serviceId === serviceId) leases.delete(id);
@@ -1115,14 +1136,14 @@ export type DesktopServices = Required<Pick<DesktopDomainOptions,
 export type PlatformReads = Omit<OwnerQueries,
   "directoryRoots" | "threadBackends" | "threadAdmission" | "turnActive" | "mcpThreadConnections" | "mcpDescribe"
   | "mcpServers" | "adminApplications" | "adminLoad" | "modelRecents" | "messagingPlatforms" | "factoryProjects"
-  | "gitStatus" | "gitWorkingState" | "gitPullRequests" | "tcpServices">;
+  | "gitStatus" | "gitWorkingState" | "gitPullRequests" | "tcpServices" | "tcpServers">;
 type OptionalWrites = "filePush" | "messagingExportOriginal" | "ptyRename"
   | "outpostModelSync" | "outpostUpdate" | "outpostShutdown";
 export type PlatformWrites = Partial<Pick<OwnerCommands, OptionalWrites>> & Omit<OwnerCommands, OptionalWrites
   | "threadCreate" | "threadFork" | "threadRename" | "threadLock" | "threadTokenMiser" | "threadJobMonitor"
   | "threadModel" | "mcpConfigure" | "environmentRun" | "environmentSet" | "turnInterrupt" | "turnStart"
   | "turnQueue" | "turnSteer" | "modelRecord" | "threadSeen" | "directoryPin" | "threadSnooze" | "threadSettle"
-  | "gitClone" | "gitCancelClone" | "tcpDeclareLink" | "tcpLease" | "tcpRenew" | "tcpRelease" | "tcpRemove" | "ptyResize" | "ptyClose"
+  | "gitClone" | "gitCancelClone" | "tcpDeclareLink" | "tcpStopServer" | "tcpLease" | "tcpRenew" | "tcpRelease" | "tcpRemove" | "ptyResize" | "ptyClose"
   | "threadUndoRewind">;
 
 export function createDesktopDomainDispatcher(options: DesktopDomainOptions & DesktopServices & {
@@ -1290,7 +1311,10 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
         // Only widen at the correlated table lookup, as in DomainDispatcher.
         const handle = commandHandlers[command.tag] as (services: OwnerCommands, input: Dispatch,
           caller: OwnerContext, work: CommandWork) => Promise<CommandProgress>;
-        const caller = { ...admitted, requestId: command.requestId };
+        const caller = { ...admitted, requestId: command.requestId, recheck() {
+          context.signal?.throwIfAborted();
+          check(options, context, command, true);
+        } };
         return handle(actions, command, caller, work);
       });
     }
