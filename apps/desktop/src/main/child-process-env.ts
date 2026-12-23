@@ -46,6 +46,13 @@ export function threadProcessEnv(thread: { backend: string; threadId: string }):
   return { PWRAGENT_BACKEND: thread.backend, PWRAGENT_THREAD_ID: thread.threadId };
 }
 
+/**
+ * Set on an agent CLI that already carries its thread's names, as Claude's
+ * does. Windows has no process group to tell the CLI's commands from its MCP
+ * servers, so there a server counts only if the CLI marked it as a command.
+ */
+export const AGENT_CLI_ENV = "PWRAGENT_AGENT_CLI";
+
 function isParentDevRunnerEnvKey(upperKey: string): boolean {
   return (
     upperKey === "NODE_ENV" ||

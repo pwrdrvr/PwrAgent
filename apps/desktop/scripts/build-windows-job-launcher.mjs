@@ -20,7 +20,7 @@ export function buildWindowsJobLauncher(directory = path.join(desktop, "out/main
     writeFileSync(runner, WINDOWS_JOB_RUNNER_SOURCE);
     execFileSync(compiler, [
       "/nologo", "/warnaserror", "/optimize+", "/platform:anycpu", "/target:exe", `/out:${executable}`,
-      runner, path.join(desktop, "native/windows-job-launcher.cs"),
+      runner, path.join(desktop, "native/windows-job-launcher.cs"), path.join(desktop, "native/windows-thread-servers.cs"),
     ], { stdio: "inherit", windowsHide: true, timeout: 30_000 });
     renameSync(executable, output);
     return output;

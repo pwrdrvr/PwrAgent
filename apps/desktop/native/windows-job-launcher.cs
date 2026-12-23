@@ -73,6 +73,19 @@ public static partial class PwrAgentWindowsJobRunner
                 return 127;
             }
         }
+        if (arguments.Length > 0 && arguments[0] == "--thread-servers"
+            && Environment.GetEnvironmentVariable("PWRAGENT_JOB_WRAPPER_EXECUTABLE") == null)
+        {
+            try
+            {
+                return ListThreadServers(arguments);
+            }
+            catch (Exception exception)
+            {
+                Console.Error.WriteLine("PwrAgent could not list servers: " + exception.Message);
+                return 127;
+            }
+        }
         string status = null;
         long startedAt = 0;
         bool invokingJob = false;

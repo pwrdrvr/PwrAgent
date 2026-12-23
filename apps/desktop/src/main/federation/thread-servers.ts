@@ -3,8 +3,10 @@ import { readdir, readFile, readlink } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { ServiceThread, ThreadServer } from "@pwragent/shared/contracts/federation-services";
+import { AGENT_CLI_ENV, buildPwrAgentChildProcessEnv } from "../child-process-env";
 import { getMainLogger } from "../log";
 import { isProcessIdAlive } from "../process-tree";
+import { windowsJobLauncherPath } from "../windows-job-launcher-path";
 import { SERVICE_MIN_PORT } from "./federation-service-links";
 
 const log = getMainLogger("pwragent:thread-servers");
@@ -159,10 +161,54 @@ function linuxProbe(): ServerProbe {
   };
 }
 
-/** Undefined where a process's environment cannot be read: Windows. */
+const WINDOWS_VARIABLES = ["PWRAGENT_BACKEND", "PWRAGENT_THREAD_ID", "CODEX_THREAD_ID", AGENT_CLI_ENV, "CLAUDE_CODE_CHILD_SESSION"];
+
+/**
+ * The helper's `L` lines (listener: pid, port) and `P` lines (process: pid,
+ * start time, command, then the variables above that it has).
+ */
+export function parseWindowsServers(output: string): { listeners: Listener[]; processes: Map<number, ProcessRow> } {
+  const ports: { pid: number; port: number }[] = [];
+  const commands = new Map<number, string>();
+  const processes = new Map<number, ProcessRow>();
+  for (const line of output.split("\n")) {
+    const [kind, id, value, command = "", ...variables] = line.split("\t");
+    const pid = Number(id);
+    if (kind === "L") ports.push({ pid, port: Number(value) });
+    if (kind !== "P" || !value) continue;
+    commands.set(pid, command);
+    // Claude Code sets this on its commands, and never on its MCP servers.
+    const agents = variables.some((entry) => entry.startsWith(`${AGENT_CLI_ENV}=`))
+      && !variables.includes("CLAUDE_CODE_CHILD_SESSION=1");
+    // Windows has no process groups. The environment alone names the owner.
+    processes.set(pid, { pid, ppid: 0, pgid: pid, started: value, marks: agents ? [] : marksIn(variables.join("\0")) });
+  }
+  const listeners = new Map(ports.map(({ pid, port }) => [`${pid}:${port}`, { pid, port, command: commands.get(pid) ?? "" }]));
+  return { listeners: [...listeners.values()], processes };
+}
+
+/**
+ * PwrAgent's own helper, because no Windows command shows another process's
+ * environment. Parent processes prove nothing here: Git Bash replaces itself
+ * on the way to `npm run dev`, and the chain to its shell is lost.
+ */
+function windowsProbe(): ServerProbe | undefined {
+  const helper = windowsJobLauncherPath();
+  if (!helper) return undefined;
+  const scan = async () => {
+    const { stdout } = await run(helper, ["--thread-servers", ...WINDOWS_VARIABLES], {
+      timeout: PROBE_TIMEOUT_MS, maxBuffer: PROBE_MAX_BYTES, windowsHide: true, env: buildPwrAgentChildProcessEnv(process.env),
+    });
+    return parseWindowsServers(stdout);
+  };
+  return { listeners: async () => (await scan()).listeners, processes: async () => (await scan()).processes };
+}
+
+/** Undefined where a process's environment cannot be read. */
 function platformProbe(): ServerProbe | undefined {
   if (process.platform === "darwin") return macProbe;
   if (process.platform === "linux") return linuxProbe();
+  if (process.platform === "win32") return windowsProbe();
   return undefined;
 }
 

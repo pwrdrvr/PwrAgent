@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
 import {
-  marksIn, owningMarks, parseLsof, parseProcNetTcp, parsePs, ThreadServers,
+  marksIn, owningMarks, parseLsof, parseProcNetTcp, parsePs, parseWindowsServers, ThreadServers,
   type Listener, type ProcessRow, type ServerProbe,
 } from "../federation/thread-servers";
 import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
@@ -43,6 +43,28 @@ describe("reading processes", () => {
     expect(parseProcNetTcp(["header", line("0100007F:0BB8", "0A", "1"), line("00000000:0BB9", "0A", "2"),
       line("00000000000000000000000001000000:0BBA", "0A", "3"), line("0501A8C0:0BBB", "0A", "4"), line("0100007F:0BBC", "01", "5")].join("\n")))
       .toEqual(new Map([["1", 3000], ["2", 3001], ["3", 3002]]));
+  });
+});
+
+describe("reading the Windows helper", () => {
+  const variables = (names: string[]) => names.map((name) => `\t${name}`).join("");
+  const claude = ["PWRAGENT_BACKEND=claude", "PWRAGENT_THREAD_ID=t1"];
+
+  it("joins listeners to their processes, once per port, and keeps one it could not open", () => {
+    expect(parseWindowsServers(`L\t10\t3000\nL\t10\t3000\nL\t4\t445\nP\t10\t134115\tnode${variables(["CODEX_THREAD_ID=t1"])}\n`)).toEqual({
+      listeners: [{ pid: 10, port: 3000, command: "node" }, { pid: 4, port: 445, command: "" }],
+      processes: new Map([[10, row(10, 0, 10, ["codex:t1"], "134115")]]),
+    });
+  });
+
+  it.each([
+    ["a terminal in a Claude thread", claude, ["claude:t1"]],
+    ["a command Claude ran", [...claude, "PWRAGENT_AGENT_CLI=claude", "CLAUDE_CODE_CHILD_SESSION=1"], ["claude:t1"]],
+    ["Claude itself, or its MCP server", [...claude, "PWRAGENT_AGENT_CLI=claude"], []],
+    ["a process that names no thread", [], []],
+  ])("names the thread of %s", (_name, names, marks) => {
+    const { processes } = parseWindowsServers(`P\t10\t1\tnode${variables(names)}\n`);
+    expect(owningMarks(10, processes, APP)).toEqual(marks);
   });
 });
 
