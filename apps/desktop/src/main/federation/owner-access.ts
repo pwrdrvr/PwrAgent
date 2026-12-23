@@ -172,6 +172,13 @@ export type GatewayOwner = Port<
 };
 export const getGatewayOwner = (): GatewayOwner => getDesktopFederationRuntime();
 
+export type DirectConnectionsOwner = Port<"recheckDormer"> & {
+  readonly dormerLinks: Pick<DesktopFederationRuntime["dormerLinks"], "find">;
+  readonly pwrdrvrConnect: Pick<DesktopFederationRuntime["pwrdrvrConnect"],
+    "cancelSignIn" | "signIn" | "signInUrl" | "signOut" | "status">;
+};
+export const getDirectConnectionsOwner = (): DirectConnectionsOwner => getDesktopFederationRuntime();
+
 export type PairingOwner = Port<
   "gatewaySecurityProbes" | "generateInvite" | "health" | "importInvite"
   | "loopbackListenPort" | "probeGatewayRoutesViaConnectedPeer" | "revokeEnrollment"

@@ -67,6 +67,7 @@ export const DARWIN_SHELL_MODULES = new Set([
   "ipc/app-server",
   "ipc/applications",
   "ipc/audio-transcription",
+  "ipc/federation-direct-connections",
   "ipc/image-normalization",
   "ipc/profiles",
   "ipc/receiving-folder",

@@ -816,6 +816,13 @@ export function isDesktopFederationProtocolMode(value: unknown): value is Deskto
   return DESKTOP_FEDERATION_PROTOCOL_MODES.some(mode => mode === value);
 }
 
+export const DESKTOP_PWRDRVR_CONNECT_ROUTES = ["fallback", "first"] as const;
+export type DesktopPwrDrvrConnectRoute = (typeof DESKTOP_PWRDRVR_CONNECT_ROUTES)[number];
+
+export function isDesktopPwrDrvrConnectRoute(value: unknown): value is DesktopPwrDrvrConnectRoute {
+  return DESKTOP_PWRDRVR_CONNECT_ROUTES.some(route => route === value);
+}
+
 export const DESKTOP_FEDERATION_MODES = [
   "disabled",
   "gateway",
@@ -1783,6 +1790,10 @@ export type ManagedGitActionResponse = {
 export type DesktopFederationSettingsSnapshot = {
   mode: DesktopSettingsValue<DesktopFederationMode>;
   protocolMode: DesktopSettingsValue<DesktopFederationProtocolMode>;
+  /** `[federation] direct_connections`: native QUIC through Dormer, and PwrDrvr Connect. */
+  directConnections: DesktopSettingsValue<boolean>;
+  /** `[federation] pwrdrvr_connect_route`: when a client tries PwrDrvr Connect. */
+  pwrdrvrConnectRoute: DesktopSettingsValue<DesktopPwrDrvrConnectRoute>;
   /**
    * This instance's own containment, `[federation] member_role`. Contained
    * refuses the federation requests this instance would originate and gives
@@ -2583,6 +2594,8 @@ export type DesktopSettingsConfigPatch = {
   federation?: {
     mode?: DesktopFederationMode;
     protocolMode?: DesktopFederationProtocolMode;
+    directConnections?: boolean;
+    pwrdrvrConnectRoute?: DesktopPwrDrvrConnectRoute;
     /** `full` is the default, so it deletes `member_role`. */
     memberRole?: FederationPeerRole;
     instanceLabel?: string;

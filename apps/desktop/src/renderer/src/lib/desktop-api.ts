@@ -1406,6 +1406,9 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   configureFederationCloudflare?: (
     request: import("@pwragent/shared/contracts/federation-cloudflare").CloudflareSetupRequest,
   ) => Promise<import("@pwragent/shared/contracts/federation-cloudflare").CloudflareSetupStatus>;
+  configureFederationDirectConnections?: (
+    request: import("@pwragent/shared/contracts/federation-direct-connections").FederationDirectConnectionsRequest,
+  ) => Promise<import("@pwragent/shared/contracts/federation-direct-connections").FederationDirectConnectionsStatus>;
   configureFederationTailscale?: (
     request: ConfigureFederationTailscaleRequest,
   ) => Promise<ConfigureFederationTailscaleResponse>;

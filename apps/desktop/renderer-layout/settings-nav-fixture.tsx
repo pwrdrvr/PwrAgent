@@ -13,6 +13,10 @@ import type { DesktopSettingsState } from "../src/renderer/src/features/settings
 import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
 import { DEFAULT_APPEARANCE } from "../src/renderer/src/lib/appearance";
 import type { AppearanceController } from "../src/renderer/src/lib/useAppearance";
+import type {
+  FederationDirectConnectionsStatus,
+  PwrDrvrConnectStatus,
+} from "@pwragent/shared/contracts/federation-direct-connections";
 import { createSettingsSnapshot } from "../src/renderer/src/test/settings-snapshot";
 import {
   checkFocusRingContainment,
@@ -46,6 +50,14 @@ const baseSnapshot = pane ? createSettingsSnapshot() : undefined;
 // `?gateway=off`: the PwrAgent MCP gateway is switched off in config.
 if (baseSnapshot && params.get("gateway") === "off") {
   baseSnapshot.general.mcpGatewayEnabled = { value: false, source: "config" } as typeof baseSnapshot.general.mcpGatewayEnabled;
+}
+// `?direct=<state>`: the Direct connections card under Experimental.
+const directScenario = params.get("direct");
+if (baseSnapshot && directScenario) {
+  const { federation } = baseSnapshot;
+  federation.mode = { value: "client", source: "config" };
+  if (directScenario !== "v3off") federation.protocolMode = { value: "auto", source: "config" };
+  if (!["old", "v3off", "off"].includes(directScenario)) federation.directConnections = { value: true, source: "config" };
 }
 // `?proxy=manual`: Network & Proxy with URLs, a stored password and bypass
 // entries. `?proxy=system`: the shell's proxy variables, credentials hidden.
@@ -314,6 +326,30 @@ async function connectScenario(request: CloudflareSetupRequest): Promise<Cloudfl
   return current;
 }
 
+function directConnections(state: string): FederationDirectConnectionsStatus {
+  const signedOut: PwrDrvrConnectStatus = {
+    origin: "https://connect.example.test", account: "signed_out", presence: "stopped", computers: [],
+  };
+  const computers = [
+    { name: "MacBook Air", self: true, online: true, paired: false },
+    { name: "Mac Studio", self: false, online: true, paired: true },
+    { name: "build-box-with-a-long-unbroken-host-name.lab.example.test", self: false, online: false, paired: false },
+  ];
+  const signedIn: PwrDrvrConnectStatus = { ...signedOut, account: "signed_in", workspace: "Home", computers };
+  const connect: Record<string, PwrDrvrConnectStatus> = {
+    wait: { ...signedOut, account: "signing_in" },
+    failed: { ...signedOut, notice: "sign_in_expired" },
+    in: { ...signedIn, presence: "online" },
+    offline: { ...signedIn, presence: "waiting" },
+    revoked: { ...signedOut, notice: "device_revoked" },
+  };
+  return {
+    dormer: state === "old" ? { state: "outdated", canOpen: true } : { state: "ready", version: "0.2.0" },
+    connect: connect[state] ?? signedOut, ownedElsewhere: false,
+    ...(state === "wait" ? { signInUrl: "https://connect.example.test/authorize" } : {}),
+  };
+}
+
 type PairingListener = Parameters<NonNullable<DesktopApi["onFederationPairingEvent"]>>[0];
 const pairingListeners = new Set<PairingListener>();
 const desktopApi: DesktopApi = {
@@ -322,6 +358,7 @@ const desktopApi: DesktopApi = {
     return () => pairingListeners.delete(listener);
   },
   platform: "darwin",
+  configureFederationDirectConnections: directScenario ? async () => directConnections(directScenario) : undefined,
   configureFederationCloudflare: async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
     if (cloudflareScenario) return cloudflareRepair(request);
     const base = { connected: false, connectorRunning: false, connectorInstalled: true, clients: [] };

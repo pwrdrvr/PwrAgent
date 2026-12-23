@@ -34059,6 +34059,33 @@ ol.connect-grants { padding-left: 36px; margin: 0; }
   border-color: var(--danger-text);
 }
 
+/* The PwrDrvr Connect directory: a state mark, a name, then its state. */
+.connect-computers {
+  display: grid;
+  gap: 8px;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.connect-computers li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  min-width: 0;
+  font-size: 12.5px;
+}
+.connect-computers__name {
+  color: var(--text-primary);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.connect-computers__state {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
 /* A route row's control column. */
 .tailscale-route {
   display: grid;

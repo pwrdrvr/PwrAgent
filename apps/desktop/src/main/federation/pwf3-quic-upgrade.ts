@@ -16,6 +16,8 @@ export interface UpgradeRequest {
   pin: Pin;
   options: Options;
   quic: QuicOptions;
+  /** Set for a session that has its own way to signal, such as a relayed one. */
+  dial?: (signal: AbortSignal) => Promise<Upgraded>;
   /** Reconnect now. The next dial takes the prepared session. */
   adopt: () => void;
 }
@@ -65,7 +67,7 @@ export class Pwf3QuicUpgrader {
     const { session, pin, options, quic, adopt } = request;
     if (session.signal.aborted) return;
     try {
-      const upgraded = await this.dial(session, pin, options, quic, owner.signal);
+      const upgraded = await (request.dial?.(owner.signal) ?? this.dial(session, pin, options, quic, owner.signal));
       // A stop can land in the same turn as the last handshake step.
       if (owner.signal.aborted) return upgraded.session.close();
       const { stops } = this;

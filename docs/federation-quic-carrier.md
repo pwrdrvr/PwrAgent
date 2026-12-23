@@ -97,13 +97,52 @@ service's STUN and TURN servers. Without a direct path it stays on the relay.
   service, the QUIC session closes. It also closes within a minute if the
   service stops answering, because a revocation could not arrive then.
 
-**Not connected yet:** the desktop has no sign-in, device enrollment or session
-list for this service, which is deployed for testing only. Only the library
-exists.
+The peer's first request can arrive together with its handshake. The calling
+side gets no frames until it calls `release()`, once its handlers are installed.
+
+### In the desktop
+
+`direct_connections` turns on both parts of this feature. It is off by default,
+and the default service, `https://connect.pwrapps.dev`, is for testing only.
+
+| Key under `[federation]` | Meaning |
+| --- | --- |
+| `direct_connections` | Use `pwr-link` from an installed Dormer, and PwrDrvr Connect after a sign-in |
+| `pwrdrvr_connect_route` | `"fallback"` (default) tries PwrDrvr Connect after the configured endpoints. `"first"` tries it before them |
+| `pwrdrvr_connect_origin` | Another service address, such as a local test service. Only in the file |
+
+- It is one more route between computers that are already paired. It cannot
+  pair, and it needs a finished v3 migration because the relay cannot carry the
+  legacy protocol.
+- The client looks for the directory entry whose Federation identity is its
+  pinned gateway key. The gateway answers only identities of active members and
+  declines everyone else.
+- An offer that the gateway does not answer within 30 seconds counts as failed,
+  so the other routes get their turn.
+- The list of computers in Settings is read while someone looks at it. The
+  service's request limit is shared by all computers behind one address.
+- The device key and the refresh token are in `state/pwrdrvr-connect.enc`,
+  encrypted by the system's secure storage. Access tokens stay in memory.
+  An account that this computer cannot decrypt counts as signed out. Its file
+  stays until the next sign-in replaces it.
+- Links that start over a direct WebSocket use Cloudflare's STUN server, but
+  only while this computer is signed in.
+
+The switch, the account and the route order are in **Settings → Experimental →
+Direct connections**. The section shows only where Dormer is installed, or while
+this computer is still signed in. It never changes the account when another
+PwrAgent process runs Federation for the profile.
 
 ## Try it on macOS
 
 Use two test profiles or machines, never a production profile.
+
+PwrAgent finds `pwr-link` in an installed Dormer that has the `dormer pwr-link`
+command. It looks in `/Applications` and `~/Applications` on macOS, at
+`/usr/bin/dormer` on Linux, and at `%LOCALAPPDATA%\Dormer\current\dormer.exe` on
+Windows, and uses the first one that has the command. Turn on **Direct
+connections** in Settings → Experimental to use it. To use your own build
+instead:
 
 1. Build `pwr-link` from the Dormer repository with
    `cargo build --release --locked -p pwr-link`.
@@ -121,8 +160,9 @@ To go back, remove the key on either side and restart Federation. Nothing else
 is stored. The log line `federation stays on WebSocket` gives the reason when
 an attempt fails. Logs and telemetry never include addresses.
 
-The desktop passes no STUN or TURN servers yet. A direct link therefore needs a
-LAN, a Tailscale network or another route on which one side is reachable.
+Without a PwrDrvr Connect sign-in the desktop passes no STUN or TURN servers. A
+direct link then needs a LAN, a Tailscale network or another route on which one
+side is reachable.
 
 ## Measurements
 
@@ -153,8 +193,9 @@ simulated network, not measured.
 | --- | --- |
 | Some new UDP sockets on the test Mac get no traffic between its own LAN addresses, so 2 to 6 of 24 same-machine attempts found no path. Plain Python sockets do the same | The session stays on WebSocket and a later attempt uses new sockets. The cause is not proven |
 | Not run between two machines, through a NAT, over TURN, or on Linux or Windows | No claim about those |
-| `pwr-link` is not packaged | Operators must build it |
-| No STUN or TURN configuration in the desktop, and no Connect sign-in | Direct links only where one side is reachable |
+| `pwr-link` is not packaged with PwrAgent | It needs an installed Dormer, or a build |
+| The PwrDrvr Connect sign-in has run only against a fake service in tests | No claim about the live service |
+| Dormer on Windows is found by its documented install path, but no Windows install was tried | Use `quic_link_path` if it is not found |
 
 ### Shipping `pwr-link`
 

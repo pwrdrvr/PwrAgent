@@ -35,6 +35,10 @@ import { gatewayPin, pairingAuthorities, ProductionPolicy, trustedPeerPin } from
 import { resolveActiveProfilePath } from "../profile";
 import { prepareCarrier, type CarrierConfig } from "./pwf3-carrier-host";
 import { observeQuicUpgrade, Pwf3QuicUpgrader } from "./pwf3-quic-upgrade";
+import { openRelay, type RelayLink } from "@pwragent/federation/pwf3-transport/shared-relay";
+import { identityKeyOf } from "@pwragent/federation/pwr-connect/key";
+import { DormerLinkFinder } from "./dormer-link";
+import { PWRDRVR_CONNECT_ENDPOINT, PWRDRVR_CONNECT_ORIGIN, PwrDrvrConnect } from "./pwrdrvr-connect";
 import { readRetainedTranscriptAudio } from "../app-server/transcript-audio";
 import { parseTranscriptImageUrl } from "@pwragent/shared/transcript-image-sources";
 import { deliverFileChangeDeltaParts } from "@pwragent/shared/file-change-delta-parts";
@@ -255,6 +259,8 @@ import { CloudflareTokenExpiryWatch } from "./cloudflare-token-expiry";
 import {
   CloudflareAccessVerificationTargetCache,
   loadCloudflareSetup,
+  loadPwrDrvrConnectAccount,
+  savePwrDrvrConnectAccount,
 } from "./cloudflare-setup-storage";
 import { getCloudflareAccessSignIn } from "./cloudflare-access-sign-in";
 import { CloudflareAccessRefusedError, CloudflareSignInRequiredError } from "./cloudflare-access-oauth";
@@ -1920,7 +1926,106 @@ export class DesktopFederationRuntime {
   private reviewedStarts = new AbortController();
   private migratingPwf3Client = false;
   private replacingWithQuic = false;
+  /** The route that prepared a QUIC session, so that the next walk starts there. */
+  private quicRoute?: string;
   pwf3Session?: Pwf3Session;
+  readonly dormerLinks = new DormerLinkFinder();
+  /** This run wanted a Dormer and had none it could use. */
+  private dormerWanted = false;
+  readonly pwrdrvrConnect = new PwrDrvrConnect({
+    load: loadPwrDrvrConnectAccount,
+    save: savePwrDrvrConnectAccount,
+    openExternal: async url => { await getOptionalOwnerHostServices()?.links.openExternal(url); },
+    origin: () => getDesktopSettingsService().readFederationConfig().pwrdrvrConnectOrigin?.trim() || PWRDRVR_CONNECT_ORIGIN,
+    log: (message, fields) => log.info(message, fields),
+  });
+
+  /** The process that opens native QUIC links, from the operator's path or an installed Dormer. */
+  private async quicCommand(): Promise<[string, ...string[]] | undefined> {
+    this.dormerWanted = false;
+    const { quicLinkPath, directConnections } = getDesktopSettingsService().readFederationConfig();
+    if (quicLinkPath) {
+      if (path.isAbsolute(quicLinkPath)) return [quicLinkPath];
+      log.warn("quic_link_path must be an absolute path. QUIC stays off.");
+      return;
+    }
+    if (!directConnections) return;
+    const dormer = await this.dormerLinks.find();
+    if (dormer?.state === "ready") return dormer.command;
+    this.dormerWanted = true;
+    log.info("Direct connections stay off. No Dormer that shares pwr-link was found.", { state: dormer?.state ?? "missing" });
+  }
+
+  /** Looks again after the operator updated Dormer, and starts using it. */
+  async recheckDormer() {
+    const dormer = await this.dormerLinks.find(true);
+    if (dormer?.state === "ready" && this.dormerWanted) {
+      // A second click while this restart runs must not ask for another.
+      this.dormerWanted = false;
+      await this.restart();
+    }
+    return dormer;
+  }
+
+  /** The identities of active Federation members, and of the gateway. Signing in to Connect is never enough. */
+  private pinnedIdentities(members: boolean, gateway: boolean): ReadonlySet<string> {
+    const pems = members
+      ? this.store().listPeerRecords().filter(peer => peer.revokedAt === undefined && peer.status !== "revoked"
+        && peer.status !== "rejected" && peer.status !== "disabled").map(peer => peer.pinnedPublicKeyPem) : [];
+    if (gateway) pems.push(desktopFederationState.read("gatewayPublicKey"));
+    const identities = new Set<string>();
+    for (const pem of pems) {
+      try {
+        if (pem) identities.add(identityKeyOf(pem));
+      } catch {
+        // A pin that cannot be read matches nobody.
+      }
+    }
+    return identities;
+  }
+
+  /** Adds PwrDrvr Connect as another route. A failure leaves every other route as it was. */
+  private async attachPwrDrvrConnect(mode: DesktopFederationMode, label: string, answers: boolean) {
+    const carrier = this.productionCarrier;
+    if (!getDesktopSettingsService().readFederationConfig().directConnections) return;
+    if (!carrier || carrier !== this.activeCarrier()) return;
+    const upstream = mode === "client" || mode === "dual";
+    try {
+      const { privateKeyPem } = await getDesktopSettingsService().getOrCreateFederationIdentityKeyPair();
+      if (this.stopping || carrier !== this.productionCarrier) return;
+      await this.pwrdrvrConnect.attach({
+        name: label || defaultInstanceLabel(),
+        roles: answers ? ["host", "viewer"] : ["viewer"],
+        identityPrivateKeyPem: privateKeyPem,
+        trusted: identity => this.pinnedIdentities(answers, false).has(identity),
+        paired: () => this.pinnedIdentities(answers, upstream),
+        answer: async (join, signal) => openRelay(join, { ...carrier, identity: await carrier.keys.loadOrCreate() }, signal),
+        online: () => { if (!this.client) this.expediteReconnect(); },
+      });
+    } catch {
+      // Key-store and account errors can include sensitive material.
+      log.warn("PwrDrvr Connect could not start. Other routes are not affected.");
+    }
+  }
+
+  /**
+   * The routes of one walk. PwrDrvr Connect needs a finished PWF3 migration: its
+   * relay cannot carry the legacy protocol, and it must not be used to pair.
+   */
+  private gatewayAttempts() {
+    const attempts = orderFederationEndpointAttempts(this.configuredEndpoints);
+    if (this.pwrdrvrConnect.available && this.gatewayAutomatic
+      && this.productionCarrier?.adaptClient && this.productionCarrier === this.activeCarrier()
+      && !desktopFederationState.read("pendingInviteToken") && desktopFederationState.read("gatewayPwf3Migration")) {
+      const { directConnections, pwrdrvrConnectRoute } = getDesktopSettingsService().readFederationConfig();
+      if (directConnections && pwrdrvrConnectRoute === "first") attempts.unshift(PWRDRVR_CONNECT_ENDPOINT);
+      else if (directConnections) attempts.push(PWRDRVR_CONNECT_ENDPOINT);
+    }
+    const prepared = this.quicRoute;
+    this.quicRoute = undefined;
+    return prepared && attempts.includes(prepared)
+      ? [prepared, ...attempts.filter(route => route !== prepared)] : attempts;
+  }
 
   private async connectPwf3(
     options: Parameters<typeof connectFederationClient>[0],
@@ -1946,6 +2051,7 @@ export class DesktopFederationRuntime {
     this.carrierAbort?.abort();
     const controller = new AbortController();
     this.carrierAbort = controller;
+    const route = this.gatewayUrl;
     const identity = await carrier.keys.loadOrCreate();
     if (!current() || controller.signal.aborted) return;
     const features = carrier === this.productionCarrier
@@ -1972,7 +2078,17 @@ export class DesktopFederationRuntime {
       prepared?.session.close();
       return;
     }
-    const result = prepared ?? await dialPwf3(dialOptions, controller.signal);
+    const upgradeOptions = () => ({ ...dialOptions, scopes: dialOptions.scopes & requestScopes });
+    let relay: RelayLink | undefined;
+    if (!prepared && route === PWRDRVR_CONNECT_ENDPOINT) {
+      relay = await this.pwrdrvrConnect.dial(identityKeyOf(pem),
+        (join, signal) => openRelay(join, { ...upgradeOptions(), pin }, signal), controller.signal);
+      // Close only this session. The link also carries the QUIC session that replaces it.
+      const { session } = relay;
+      controller.signal.addEventListener("abort", () => session.close(), { once: true });
+    }
+    const result = prepared ?? (relay ? { session: relay.session, closed: sessionClosed(relay.session) }
+      : await dialPwf3(dialOptions, controller.signal));
     if (!result) return;
     const { session, closed } = result;
     if (!current() || controller.signal.aborted) {
@@ -1993,6 +2109,7 @@ export class DesktopFederationRuntime {
         },
       });
       carrier.ready?.(session);
+      relay?.release();
       if (prepared) {
         // The gateway pins the same way for either carrier. A changed pin or a
         // stop must also reach a session that no socket of ours owns.
@@ -2009,9 +2126,11 @@ export class DesktopFederationRuntime {
       } else if (carrier.quic) {
         this.quicUpgrade.start({
           session, pin, quic: carrier.quic,
-          options: { ...dialOptions, scopes: dialOptions.scopes & requestScopes },
+          options: upgradeOptions(),
+          ...(relay ? { dial: relay.upgrade.bind(relay) } : {}),
           adopt: () => {
             if (this.stopping || this.walkEpoch !== epoch) return;
+            this.quicRoute = route;
             // The gateway may have closed the old session already.
             if (this.pwf3Session === session) this.replacingWithQuic = true;
             if (this.client === client) client.close();
@@ -2828,6 +2947,8 @@ export class DesktopFederationRuntime {
     for (const peer of this.shutdown.snapshot()) this.shutdown.disconnected(peer.instanceId);
     this.carrierAbort?.abort();
     this.quicUpgrade.stop();
+    this.quicRoute = undefined;
+    this.pwrdrvrConnect.detach();
     this.replacingWithQuic = false;
     this.pwf3Session = undefined;
     this.liveSessions.clear();
@@ -6782,12 +6903,16 @@ export class DesktopFederationRuntime {
         );
         const carrier = this.productionCarrier;
         if (carrier) {
-          const { quicLinkPath } = getDesktopSettingsService().readFederationConfig();
-          if (quicLinkPath) {
-            if (path.isAbsolute(quicLinkPath)) {
-              carrier.quic = { command: [quicLinkPath], busy: session => this.application?.busy(session) ?? false };
-              carrier.observeQuic = observeQuicUpgrade;
-            } else log.warn("quic_link_path must be an absolute path. QUIC stays off.");
+          const command = await this.quicCommand();
+          if (startupAborted()) return;
+          if (command) {
+            const connect = this.pwrdrvrConnect;
+            carrier.quic = {
+              command, busy: session => this.application?.busy(session) ?? false,
+              // Read for each attempt. Nothing asks a STUN server before a sign-in.
+              get iceServers() { return connect.iceServers; },
+            };
+            carrier.observeQuic = observeQuicUpgrade;
           }
           const consume = (id: string) => {
             const pairing = this.pairingSessions;
@@ -6969,6 +7094,7 @@ export class DesktopFederationRuntime {
         this.disableCarrierForStartup();
       }
     }
+    let answersConnect = false;
     if (mode === "gateway" || mode === "dual") {
       const gatewayIdentity = await getDesktopSettingsService()
         .getOrCreateFederationIdentityKeyPair();
@@ -7060,6 +7186,7 @@ export class DesktopFederationRuntime {
           return;
         }
         this.listenUrl = started.url;
+        answersConnect = pwf3 !== undefined;
         if (pwf3 && this.productionCarrier) {
           const advertised = buildFederationAdvertisedEndpoints({
             listenHost: config.listenHost, listenPort: started.port,
@@ -7095,6 +7222,10 @@ export class DesktopFederationRuntime {
         });
       }
     }
+
+    if (startupAborted()) return;
+    await this.attachPwrDrvrConnect(mode, this.instanceLabel || config.instanceLabel, answersConnect);
+    if (startupAborted()) return;
 
     let gatewayConnection: Promise<void> | undefined;
     if (mode === "client" || mode === "dual") {
@@ -7149,7 +7280,7 @@ export class DesktopFederationRuntime {
   private async walkGatewayEndpoints(): Promise<void> {
     const endpoints = this.configuredEndpoints;
     if (endpoints.length === 0) return;
-    const attempts = orderFederationEndpointAttempts(endpoints);
+    const attempts = this.gatewayAttempts();
     // A restart during the walk flips `stopping` back to false, so `stopping`
     // alone would let a superseded walk keep dialing a stale endpoint list and
     // race the new one into `this.client`. `connectionGeneration` can't serve
@@ -7174,8 +7305,10 @@ export class DesktopFederationRuntime {
         } catch {
           // Diagnostic formatting must not interrupt fallback for a bad URL.
         }
+        // PwrDrvr Connect has no address to show, and its errors name it.
         failures.push(
-          `${endpointLabel}: ${redactFederationDiagnostic(rawMessage)}`,
+          (endpoint === PWRDRVR_CONNECT_ENDPOINT ? "" : `${endpointLabel}: `)
+          + redactFederationDiagnostic(rawMessage),
         );
         this.endpointStatuses.set(endpoint, {
           ...this.endpointStatuses.get(endpoint),
@@ -12914,6 +13047,13 @@ function localBackendOperations(
       return await handler.controlThreadContinuation(request);
     },
   };
+}
+
+function sessionClosed(session: Pwf3Session) {
+  return new Promise<void>(resolve => {
+    if (session.signal.aborted) resolve();
+    else session.signal.addEventListener("abort", () => resolve(), { once: true });
+  });
 }
 
 let runtime: DesktopFederationRuntime | undefined;

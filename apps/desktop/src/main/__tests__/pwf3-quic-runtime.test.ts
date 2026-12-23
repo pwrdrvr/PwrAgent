@@ -2,15 +2,18 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
+import { DeviceKey } from "@pwragent/federation/pwr-connect/key";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { generateFederationIdentityKeyPair } from "../federation/federation-identity";
 import { generateFederationNoiseStaticKeyPair } from "../federation/federation-noise";
 import { DesktopFederationRuntime } from "../federation/federation-runtime";
 import { resolveFederationRuntimeConfig, type FederationRuntimeConfig } from "../federation/federation-runtime-config";
 import { Pwf3QuicUpgrader } from "../federation/pwf3-quic-upgrade";
+import { PWRDRVR_CONNECT_ENDPOINT, PwrDrvrConnect } from "../federation/pwrdrvr-connect";
 import { createFileKeyEncryption } from "../headless/file-key-encryption";
 import { DbBackedSafeStorageSecretStore } from "../state/secret-store-sqlite";
 import { FederationStore } from "../storage/federation-store";
+import { fakePwrDrvrConnect } from "./fake-pwrdrvr-connect";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
 
 // Two real runtimes, a real gateway socket and a real link process per side.
@@ -57,6 +60,7 @@ vi.mock("../terminal/integrated-terminal-service", () => ({
 type Runtime = {
   startAfterLeaseAcquired(mode: string, config: FederationRuntimeConfig): Promise<void>;
   listenUrl: string;
+  gatewayUrl?: string;
   lastConnectionError?: string;
   pwf3Session?: Session;
   rpcFor(target: object): { request(input: object): Promise<unknown> };
@@ -106,7 +110,20 @@ function linkCommand(name: string) {
   return { command, started, alive };
 }
 
-async function pair(quic: { gateway?: string; client?: string }) {
+type Service = Awaited<ReturnType<typeof fakePwrDrvrConnect>>;
+
+/** A computer that already signed in to PwrDrvr Connect. */
+function signedIn(service: Service) {
+  const key = DeviceKey.generate();
+  return new PwrDrvrConnect({
+    load: async () => ({ origin: service.origin, privateKeyPem: key.toPem(), login: {
+      origin: service.origin, deviceId: key.id, workspace: service.workspace, refreshToken: "refresh-" + key.id,
+    } }),
+    save: async () => {}, openExternal: async () => {}, origin: () => service.origin,
+  });
+}
+
+async function pair(quic: { gateway?: string; client?: string }, service?: Service) {
   const db = openInMemoryStateDb();
   const viewer = openInMemoryStateDb();
   const gatewayKeys = generateFederationIdentityKeyPair();
@@ -124,14 +141,16 @@ async function pair(quic: { gateway?: string; client?: string }) {
   viewer.setMeta("federation_gateway_public_key_pem", gatewayKeys.publicKeyPem);
   viewer.setMeta("federation_gateway_noise_public_key", noise.publicKeyBase64);
   const runtime = (id: string, storage: FederationStore) => Object.assign(new DesktopFederationRuntime(), {
-    localInstanceId: id, store: () => storage, quicUpgrade: new Pwf3QuicUpgrader({ firstMs: 50, retryMs: 200 }),
+    localInstanceId: id, store: () => storage, ...(service ? { pwrdrvrConnect: signedIn(service) } : {}),
+    quicUpgrade: new Pwf3QuicUpgrader({ firstMs: 50, retryMs: 200 }),
   }) as unknown as Runtime;
   const gateway = runtime("gateway_one", store);
   const client = runtime("client_one", new FederationStore(viewer));
-  const configure = (host: boolean) => {
+  const configure = (host: boolean, change: { gatewayEndpoints?: string[]; directConnections?: boolean; pwrdrvrConnectRoute?: "first" } = {}) => {
     const config = { allowPortForwarding: true, allowFilePush: true, allowRemoteShells: true, protocolMode: "auto" as const,
       listenHost: "127.0.0.1", listenPort: 0, mode: host ? "gateway" as const : "client" as const,
-      gatewayEndpoints: host ? [] : [gateway.listenUrl], quicLinkPath: host ? quic.gateway : quic.client };
+      gatewayEndpoints: host ? [] : [gateway.listenUrl], quicLinkPath: host ? quic.gateway : quic.client,
+      directConnections: service !== undefined, ...change };
     mocks.db.mockReturnValue(host ? db : viewer);
     mocks.settings.mockReturnValue({
       readFederationConfig: () => config,
@@ -153,7 +172,12 @@ async function pair(quic: { gateway?: string; client?: string }) {
     expect(gateway.liveSessions.active.get("client_one")?.carrier).toBe(carrier);
     expect(client.router.getConnection("gateway_one")).toBeTruthy();
   }, waiting);
-  return { gateway, client, store, role, onCarrier };
+  /** Starts the client again with other settings. */
+  const restart = async (change: Parameters<typeof configure>[1]) => {
+    await client.stop();
+    await client.startAfterLeaseAcquired("client", configure(false, change));
+  };
+  return { gateway, client, store, role, onCarrier, restart };
 }
 
 const turn = (client: Runtime) => client.remoteBackend(target)
@@ -318,4 +342,107 @@ describe.skipIf(process.platform === "win32")("QUIC between two desktop runtimes
     await expect(role()).resolves.toEqual({ role: "full" });
     await vi.waitFor(() => expect(a.alive()).toEqual([]), waiting);
   }, testMs);
+});
+
+describe.skipIf(process.platform === "win32")("PwrDrvr Connect between two paired desktop runtimes", () => {
+  // Nothing listens there, as when the gateway is behind another network's NAT.
+  const unreachable = ["ws://127.0.0.1:9"];
+  const service = async () => {
+    const started = await fakePwrDrvrConnect();
+    cleanup.push(() => started.stop());
+    return started;
+  };
+  const connected = (client: Runtime) => vi.waitFor(() => {
+    expect(client.pwf3Session?.signal.aborted, client.lastConnectionError).toBe(false);
+    expect(client.router.getConnection("gateway_one")).toBeTruthy();
+  }, waiting);
+
+  it("reaches a gateway that no configured address reaches, moves to QUIC, and obeys a revocation", async () => {
+    const shared = await service();
+    const [a, b] = [linkCommand("gateway-link"), linkCommand("client-link")];
+    const { client, role, onCarrier, restart } = await pair({ gateway: a.command, client: b.command }, shared);
+    await restart({ gatewayEndpoints: unreachable });
+    await connected(client);
+    expect(client.gatewayUrl).toBe(PWRDRVR_CONNECT_ENDPOINT);
+    await expect(role()).resolves.toEqual({ role: "full" });
+    await onCarrier("quic");
+    expect(client.gatewayUrl).toBe(PWRDRVR_CONNECT_ENDPOINT);
+    await expect(role()).resolves.toEqual({ role: "full" });
+    // The relay socket stays, so removing a device still ends a direct connection.
+    expect(shared.rooms.filter(room => room.state === "accepted" && room.sockets.size === 2)).toHaveLength(1);
+    const direct = client.pwf3Session!;
+    shared.end("revoked");
+    await vi.waitFor(() => expect(direct.signal.aborted).toBe(true), waiting);
+    await vi.waitFor(() => expect([...a.alive(), ...b.alive()].length).toBeLessThanOrEqual(2), waiting);
+    await connected(client);
+    await client.stop();
+    await vi.waitFor(() => expect(shared.rooms.every(room => room.state === "ended")).toBe(true), waiting);
+    await vi.waitFor(() => expect([...a.alive(), ...b.alive()]).toEqual([]), waiting);
+  }, testMs);
+
+  it("works through the relay alone when neither side has a link program", async () => {
+    const shared = await service();
+    const { client, role, restart } = await pair({}, shared);
+    await restart({ gatewayEndpoints: unreachable });
+    await connected(client);
+    await expect(role()).resolves.toEqual({ role: "full" });
+    await turn(client);
+    expect(mocks.submit).toHaveBeenCalledTimes(1);
+    expect(client.pwf3Session!.carrier).toBe("websocket");
+  }, testMs);
+
+  it("prefers a working address unless the operator puts PwrDrvr Connect first", async () => {
+    const shared = await service();
+    const { gateway, client, restart } = await pair({}, shared);
+    await vi.waitFor(() => expect(shared.online).toBe(2), waiting);
+    await restart({});
+    await connected(client);
+    expect(client.gatewayUrl).toBe(gateway.listenUrl);
+    expect(shared.rooms).toEqual([]);
+    await restart({ pwrdrvrConnectRoute: "first" });
+    await connected(client);
+    expect(client.gatewayUrl).toBe(PWRDRVR_CONNECT_ENDPOINT);
+  }, testMs);
+
+  it("declines a signed-in computer that Federation revoked", async () => {
+    const shared = await service();
+    const { gateway, client, restart } = await pair({}, shared);
+    await gateway.revokePeer("client_one");
+    await restart({ gatewayEndpoints: unreachable, pwrdrvrConnectRoute: "first" });
+    await vi.waitFor(() => expect(shared.rooms.length).toBeGreaterThan(0), waiting);
+    await vi.waitFor(() => expect(shared.rooms[0].endedReason).toBe("declined"), waiting);
+    expect(shared.rooms[0].sockets.size).toBe(0);
+    expect(client.pwf3Session).toBeUndefined();
+    expect(gateway.liveSessions.active.size).toBe(0);
+  }, testMs);
+
+  it("never contacts the service while direct connections are off", async () => {
+    const shared = await service();
+    const { client, restart } = await pair({}, shared);
+    await vi.waitFor(() => expect(shared.online).toBe(2), waiting);
+    await restart({ directConnections: false, pwrdrvrConnectRoute: "first" });
+    await connected(client);
+    await vi.waitFor(() => expect(shared.online).toBe(1), waiting);
+    const { length } = shared.requests;
+    await pause(500);
+    expect(shared.requests).toHaveLength(length);
+  }, testMs);
+});
+
+it("uses a Dormer that appeared after the start only when asked, and restarts only for that", async () => {
+  mocks.settings.mockReturnValue({ readFederationConfig: () => ({ directConnections: true }) });
+  let dormer: unknown = { state: "outdated", path: "/opt/example/dormer" };
+  const restart = vi.fn(async () => {});
+  const runtime = Object.assign(new DesktopFederationRuntime(), { dormerLinks: { find: async () => dormer }, restart });
+  const quicCommand = () => (runtime as unknown as { quicCommand(): Promise<string[] | undefined> }).quicCommand();
+  await runtime.recheckDormer();
+  await expect(quicCommand()).resolves.toBeUndefined();
+  await runtime.recheckDormer();
+  expect(restart).not.toHaveBeenCalled();
+  dormer = { state: "ready", command: ["/opt/example/dormer", "pwr-link"], version: "0.2.0" };
+  await runtime.recheckDormer();
+  expect(restart).toHaveBeenCalledTimes(1);
+  await expect(quicCommand()).resolves.toEqual(["/opt/example/dormer", "pwr-link"]);
+  await runtime.recheckDormer();
+  expect(restart).toHaveBeenCalledTimes(1);
 });

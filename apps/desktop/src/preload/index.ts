@@ -1413,6 +1413,7 @@ import {
   FEDERATION_PAIRING_DEEP_LINK_CHANNEL,
   FEDERATION_CHECK_ROUTES_CHANNEL,
   FEDERATION_CLOUDFLARE_SETUP_CHANNEL,
+  FEDERATION_DIRECT_CONNECTIONS_CHANNEL,
   CODEX_ENVIRONMENT_SETUP_PROGRESS_CHANNEL,
   COMPOSER_DRAFT_CLEAR_CHANNEL,
   COMPOSER_DRAFT_LIST_CANDIDATES_CHANNEL,
@@ -2474,6 +2475,10 @@ const desktopApi = Object.freeze({
     request: import("@pwragent/shared/contracts/federation-cloudflare").CloudflareSetupRequest,
   ): Promise<import("@pwragent/shared/contracts/federation-cloudflare").CloudflareSetupStatus> =>
     await ipcRenderer.invoke(FEDERATION_CLOUDFLARE_SETUP_CHANNEL, request),
+  configureFederationDirectConnections: async (
+    request: import("@pwragent/shared/contracts/federation-direct-connections").FederationDirectConnectionsRequest,
+  ): Promise<import("@pwragent/shared/contracts/federation-direct-connections").FederationDirectConnectionsStatus> =>
+    await ipcRenderer.invoke(FEDERATION_DIRECT_CONNECTIONS_CHANNEL, request),
   configureFederationTailscale: async (
     request: ConfigureFederationTailscaleRequest,
   ): Promise<ConfigureFederationTailscaleResponse> =>

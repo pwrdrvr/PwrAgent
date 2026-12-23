@@ -6,6 +6,7 @@ import { hostname } from "node:os";
 import type { InvokeRemoteProject } from "@pwragent/shared/contracts/remote-projects";
 import { parseRemoteProjectRequest } from "../../federation/remote-project-input";
 import { disposeCloudflareSetupIpc, registerCloudflareSetupIpc } from "./federation-cloudflare";
+import { disposeDirectConnectionsIpc, registerDirectConnectionsIpc } from "./federation-direct-connections";
 import {
   disposeComposerFilePushIpc,
   registerComposerFilePushIpc,
@@ -148,6 +149,7 @@ let activityToggle: Promise<unknown> = Promise.resolve();
 
 export function registerFederationIpcHandlers(): void {
   registerCloudflareSetupIpc();
+  registerDirectConnectionsIpc();
   registerFederationServicesIpc();
   registerComposerFilePushIpc();
   registerThreadHandoffIpc();
@@ -723,6 +725,7 @@ export function disposeFederationIpcHandlers(): void {
   ipcMain.removeHandler(FEDERATION_WATCH_DIRECTORY_SET_CHANNEL);
   ipcMain.removeHandler(FEDERATION_PIN_IMPACT_CHANNEL);
   disposeCloudflareSetupIpc();
+  disposeDirectConnectionsIpc();
   disposeFederationServicesIpc();
   disposeComposerFilePushIpc();
   disposeThreadHandoffIpc();
