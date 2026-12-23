@@ -187,7 +187,9 @@ export class ClaudeTranscriptHistory {
   private settle<T extends AppServerThreadEntry>(row: T): T {
     const turnId = row.turn?.id;
     const turn = turnId ? this.turnEnds.get(turnId) : undefined;
-    return turn ? { ...row, turn } : row;
+    if (!turn) return row;
+    const error = row.turn?.error;
+    return { ...row, turn: error ? { ...turn, error } : turn };
   }
 
   private readRow(row: AppServerThreadEntry): AppServerThreadEntry {

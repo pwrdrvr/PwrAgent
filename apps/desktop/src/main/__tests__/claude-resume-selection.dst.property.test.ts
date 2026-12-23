@@ -22,6 +22,7 @@ async function replay(steps: Step[], scheduler?: fc.Scheduler) {
   const restored = new Set<string>();
   let failSave = false;
   const store = {
+    saveAllUnsaved: async () => [],
     async read(id: string) {
       counts.metadata++;
       await seam("metadata " + id);

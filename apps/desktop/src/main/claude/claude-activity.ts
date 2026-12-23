@@ -82,7 +82,7 @@ function normalizeSavedActivity(entry: AppServerThreadActivityEntry): AppServerT
 }
 
 function isClaudeNotice(entry: AppServerThreadActivityEntry): boolean {
-  return entry.id.startsWith("notice:");
+  return entry.id.startsWith("notice:") || entry.turn?.error !== undefined;
 }
 
 function canGroup(previous: AppServerThreadEntry | undefined, entry: AppServerThreadEntry): boolean {
@@ -126,7 +126,7 @@ export function groupClaudeActivities(entries: AppServerThreadEntry[]): AppServe
   for (const rawEntry of entries) {
     const entry = rawEntry.type === "activity" ? normalizeSavedActivity(rawEntry) : rawEntry;
     const previous = grouped.at(-1);
-    // A notice, such as a compaction, is its own row, never a folded tool.
+    // A notice, such as a compaction or a failed turn, is its own row, never a folded tool.
     if (entry.type !== "activity" || previous?.type !== "activity" || !canGroup(previous, entry)) {
       grouped.push(entry);
       callCount = entry.type === "activity" ? 1 : 0;

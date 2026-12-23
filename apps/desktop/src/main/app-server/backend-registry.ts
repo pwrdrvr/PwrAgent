@@ -1319,6 +1319,17 @@ export class DesktopBackendRegistry {
   // A failure can beat the admission response, before the owner has flushed its overlay.
   private readonly recentTurnErrors = new Map<string, ThreadTurnError>();
 
+  /** Failures the overlay could not record, as on a full disk. Reads still report them. */
+  private readonly unsavedTurnFailures = new Map<string, ThreadTurnFailure[]>();
+
+  private withUnsavedTurnFailures(
+    backend: AppServerBackendKind, threadId: string, recorded: ThreadTurnFailure[] | undefined,
+  ): ThreadTurnFailure[] | undefined {
+    const unsaved = this.unsavedTurnFailures.get(buildThreadIdentityKey(backend, threadId))
+      ?.filter((failure) => !recorded?.some((entry) => entry.turnId === failure.turnId));
+    return unsaved?.length ? [...recorded ?? [], ...unsaved] : recorded;
+  }
+
   private rememberTurnError(backend: AppServerBackendKind, threadId: string, notification: AppServerNotification): void {
     const error = terminalTurnError(notification, Date.now())!;
     this.recentTurnErrors.set(buildActiveTurnKey(backend, threadId, error.turnId), error);
@@ -10590,7 +10601,8 @@ export class DesktopBackendRegistry {
           : undefined,
         this.readAutomaticTokenMiserState(backend, request.threadId),
       ]);
-      const failures = (await this.overlayStore.getThreadOverlayState(target))?.turnFailureLog;
+      const failures = this.withUnsavedTurnFailures(backend, request.threadId,
+        (await this.overlayStore.getThreadOverlayState(target))?.turnFailureLog);
       const last = latestRecordedFailure(failures);
       return { ...target, fetchedAt: Date.now(),
         replay: request.includeTurns === false || request.display ? replay : withTurnFailures(replay, failures, request.before),
@@ -10822,7 +10834,8 @@ export class DesktopBackendRegistry {
       : undefined;
 
     const page = contextWindow ? { ...finalReplay, contextWindow } : finalReplay;
-    const last = !request.before ? latestRecordedFailure(overlay?.turnFailureLog) : undefined;
+    const failures = this.withUnsavedTurnFailures(backend, request.threadId, overlay?.turnFailureLog);
+    const last = !request.before ? latestRecordedFailure(failures) : undefined;
     return {
       backend,
       fetchedAt: Date.now(),
@@ -10839,7 +10852,7 @@ export class DesktopBackendRegistry {
         ? { threadStatus: replayWithReviewMetadata.threadStatus }
         : {}),
       ...(last ? { lastError: recordedTurnError(last) } : {}),
-      replay: withTurnFailures(page, overlay?.turnFailureLog, request.before,
+      replay: withTurnFailures(page, failures, request.before,
         request.includeTurns === false || request.display !== undefined),
     };
   }
@@ -20314,6 +20327,11 @@ export class DesktopBackendRegistry {
         failure: params.failure,
       });
     } catch (error) {
+      const threadKey = buildThreadIdentityKey(params.backend ?? "codex", params.threadId);
+      const unsaved = this.unsavedTurnFailures.get(threadKey) ?? [];
+      this.unsavedTurnFailures.delete(threadKey);
+      this.unsavedTurnFailures.set(threadKey, [...unsaved, params.failure].slice(-16));
+      if (this.unsavedTurnFailures.size > 256) this.unsavedTurnFailures.delete(this.unsavedTurnFailures.keys().next().value!);
       backendRegistryLog.error("failed to append turn failure", {
         backend: params.backend ?? "codex",
         threadId: params.threadId,
