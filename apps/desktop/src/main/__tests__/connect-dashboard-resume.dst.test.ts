@@ -502,7 +502,8 @@ it.each([false, true])("purges history on a later owner's refusal despite a stal
 
 it("keeps grace on unrelated refreshes and purges a revoked pairing even if later restored", async () => {
   let paired = true;
-  const m = model(() => new Map(), { retained: (device, grants) => paired && device === "device-a" && grants === 3n });
+  const m = model(() => new Map(), { retained: (device, grants, owners) =>
+    paired && device === "device-a" && grants === 3n ? owners : undefined });
   const first = m.connect();
   const initial = await first.read();
   first.close();
@@ -655,19 +656,131 @@ it("revokes a live stream before the next event can publish", async () => {
   expect(await m.connect().open(initial)).toEqual([SUB_RESET]);
 });
 
-it.each([["another computer changes", E.ERR_CURSOR_EXPIRED], ["this phone loses access", E.ERR_SCOPE_DENIED]] as const)(
-  "reports why a first page is withheld when %s during the read", async (change, expected) => {
+it.each(["another computer changes", "this phone loses access"] as const)(
+  "withholds a first page only from a phone without access when %s during the read", async change => {
     let reader = async () => remotePage(1);
     const late = Promise.withResolvers<void>();
     const m = model(() => new Map([["alpha", reader]]));
     const load = m.index.getMockImplementation()!;
     m.index.mockImplementationOnce(async signal => { await late.promise; return load(signal); });
     const client = m.connect();
-    const result = expect(client.read()).rejects.toMatchObject({ code: expected });
-    if (change === "another computer changes") reader = async () => remotePage(1);
+    const other = change === "another computer changes";
+    const result = other ? expect(client.read().then(({ page }) => page.metadata)).resolves
+      .toEqual(tuple([tuple("gateway", "included")], 90))
+      : expect(client.read()).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+    if (other) reader = async () => remotePage(1);
     else (client.phone as { receiveScopes: bigint }).receiveScopes = 1n;
     m.reads.refreshDashboard();
     late.resolve();
     await result;
     m.reads.dispose();
   });
+
+/** Two computers that can come and go, and a phone that removes rows itself. */
+function pair() {
+  const readers: NonNullable<ReturnType<DashboardGateway["owners"]>> = new Map();
+  const arrive = (id: string) => {
+    const page = remotePage(1);
+    page.value.items[0]!.set(8, 200);
+    readers.set(id, async () => page);
+  };
+  const m = model(() => new Map(readers), {
+    retained: (_device, _grants, owners) => new Map([...owners].filter(([id, read]) => readers.get(id) === read)),
+  });
+  const phone = () => {
+    const client = m.connect();
+    (client.phone.profiles as Map<number, number>).set(13, 6);
+    return client;
+  };
+  const change = (id: string, there: boolean) => {
+    if (there) arrive(id);
+    else readers.delete(id);
+    m.reads.refreshDashboard();
+  };
+  arrive("alpha");
+  return { ...m, phone, change };
+}
+const changes = (frames: Pwf3Frame[]) => frames.filter(frame => frame.frameType === EVENT_BATCH)
+  .flatMap(frame => decodeValue(eventBatch(dashboardChange), eventFields(frame)).events);
+
+it.each([["zulu", true], ["alpha", false]] as const)(
+  "withdraws an event still being written only if it introduces the computer that left (%s)", async (left, withdrawn) => {
+    const t = pair();
+    const client = t.phone();
+    await client.open(await client.read());
+    const written = Promise.withResolvers<void>();
+    client.phone.sendStream = async frame => { client.replies.push(frame); await written.promise; };
+    t.change("zulu", true);
+    await vi.advanceTimersByTimeAsync(150);
+    expect(changes(client.replies).map(event => event.upserts.map(item => item.owner))).toEqual([["zulu"]]);
+    t.change(left, false);
+    await vi.advanceTimersByTimeAsync(0);
+    const reset = client.replies.find(frame => frame.frameType === SUB_RESET);
+    expect(reset && eventFields(reset).get(3)).toBe(withdrawn ? E.ERR_SCOPE_DENIED : undefined);
+    written.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    const last = changes(client.replies).at(-1)!;
+    if (!withdrawn) expect(last.metadata.coverage.map(entry => entry.owner)).toEqual(["gateway", "zulu"]);
+    t.reads.dispose();
+  });
+
+it("never replays a computer that left while the phone was away", async () => {
+  const t = pair();
+  const first = t.phone();
+  const initial = await first.read();
+  await first.open(initial);
+  t.change("zulu", true);
+  await vi.advanceTimersByTimeAsync(150);
+  expect(changes(first.replies)).toHaveLength(1);
+  first.close();
+  t.change("zulu", false);
+  const behind = t.phone();
+  expect(await behind.open(initial)).toEqual([SUB_RESET]);
+  behind.close();
+  const current = t.phone();
+  expect(await current.open({ epoch: initial.epoch, seq: 1n })).toEqual([SUB_ACK, EVENT_BATCH]);
+  const [event] = changes(current.replies);
+  expect(event!.upserts.map(item => item.owner)).not.toContain("zulu");
+  expect(event!.metadata.coverage.map(entry => entry.owner)).toEqual(["alpha", "gateway"]);
+  expect(event!.order.some(row => row.owner === "zulu")).toBe(false);
+  t.reads.dispose();
+});
+
+it("removes only the owner that refuses a later page", async () => {
+  const readers: NonNullable<ReturnType<DashboardGateway["owners"]>> = new Map();
+  let allowed = true;
+  readers.set("alpha", async () => allowed ? remotePage(1) : failure(E.ERR_SCOPE_DENIED));
+  const m = model(() => new Map(readers));
+  const client = m.connect();
+  (client.phone.profiles as Map<number, number>).set(13, 6);
+  const initial = await client.read();
+  await client.open(initial);
+  allowed = false;
+  await expect(client.read(initial.page.next_cursor)).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+  await vi.advanceTimersByTimeAsync(0);
+  const [event] = changes(client.replies);
+  expect(event!.metadata.coverage.map(entry => entry.owner)).toEqual(["gateway"]);
+  expect(client.replies.some(frame => frame.frameType === SUB_RESET)).toBe(false);
+  expect((await client.read(event!.nextCursor)).page.items.length).toBeGreaterThan(0);
+  m.reads.dispose();
+});
+
+it("answers expired, not refused, when a page read outlives a refresh that failed", async () => {
+  const t = pair();
+  const client = t.phone();
+  const initial = await client.read();
+  await client.open(initial);
+  // The gateway's own list never answers this refresh.
+  t.index.mockImplementationOnce(signal => new Promise((_resolve, reject) => {
+    signal!.addEventListener("abort", () => reject(new Error("Too slow")), { once: true });
+  }));
+  t.change("zulu", true);
+  t.reads.invalidate();
+  await vi.advanceTimersByTimeAsync(4500);
+  const page = expect(client.read(initial.page.next_cursor)).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+  await vi.advanceTimersByTimeAsync(200);
+  await page;
+  const reset = client.replies.find(frame => frame.frameType === SUB_RESET);
+  expect(eventFields(reset!).get(3)).toBe(E.ERR_CURSOR_EXPIRED);
+  t.reads.dispose();
+});

@@ -49,15 +49,18 @@ it.each(["timer", "grant", "replacement"])("rejects a stale continuation before 
   expect(local).toHaveBeenCalledOnce();
 });
 
-it("discards the entire in-flight result after a late link replacement", async () => {
+it("discards only the replaced link's in-flight rows", async () => {
   const { peers, read, capture } = fixture();
   const delayed = Promise.withResolvers<Result>();
   peers.set("owner", () => delayed.promise);
   const pending = read();
   peers.set("owner", async () => page([4]));
   delayed.resolve(page([10]));
-  expect(await pending).toEqual(failure(E.ERR_SCOPE_DENIED));
-  expect(capture).not.toHaveBeenCalled();
+  const result = await pending;
+  if (!result.ok || result.value.kind !== "Page") throw new Error("Expected page");
+  expect(result.value.items.map(row => row instanceof Map && row.get(1))).toEqual(["gateway", "gateway"]);
+  expect(result.value.metadata).toEqual(tuple([tuple("gateway", "included")], 90));
+  expect(capture).toHaveBeenCalledOnce();
 });
 
 it("stops at a short page boundary until that owner's next unseen rank is known", async () => {
@@ -158,8 +161,8 @@ it("describes thread access only to phones that negotiated it, and only for owne
   }
 });
 
-it.each([undefined, 3])("discards a page when an owner's access changes to %s while it is read", async next => {
-  const { phone, peers, access, read, capture } = fixture();
+it.each([undefined, 3])("describes an owner's access as it is after the read when it changes to %s", async next => {
+  const { phone, peers, access, read } = fixture();
   phone.profiles.set(13, 5);
   access.set("owner", 7);
   const delayed = Promise.withResolvers<Result>();
@@ -168,8 +171,9 @@ it.each([undefined, 3])("discards a page when an owner's access changes to %s wh
   if (next) access.set("owner", next);
   else access.delete("owner");
   delayed.resolve(page([4]));
-  expect(await pending).toEqual(failure(E.ERR_SCOPE_DENIED));
-  expect(capture).not.toHaveBeenCalled();
+  expect(await pending).toMatchObject({ ok: true, value: {
+    metadata: tuple([tuple("gateway", "included"), tuple("owner", "included", next)], 90, "gateway"),
+  } });
 });
 
 it("fits all 32 coverage entries at the 128-byte federation identity limit", async () => {

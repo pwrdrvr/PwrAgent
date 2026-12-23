@@ -17,6 +17,8 @@ The portable comparison removes just the listed optional suffixes without renumb
 
 The [v1.6.33 Connect signatures](../../shared/src/contracts/__tests__/pwf3-connect-v1.6.33.json) come from the same procedure on v1.6.33. They extend the thread list and collection subscription with Connect scopes and add a dashboard subscription. The test overlays those three signatures on v1.6.32 and checks all 434 resulting entries. Session tests use the published offers in both directions with current implementations. They exercise negotiation and admission, without launching historical binaries.
 
+CONNECT v6 changes no descriptor, so the fingerprints stay the same. Only the phone and its verified ingress offer it. Either older side selects v5 or lower and keeps the published whole-list reset when a computer leaves. [The computers oracle](../../../apps/desktop/src/main/__tests__/connect-computers.oracle.test.ts) runs the current phone client at v6 and at v5 against the gateway.
+
 ## Executable examples
 
 The [application JSON](../../shared/src/contracts/pwf3-golden-vectors.json) holds 39 valid and 13 invalid or denied examples. Vitest checks the production TypeScript encoder, the shared schema codec, the desktop history projection and two Python producers. The application Python script constructs integer maps and expected errors from fixed inputs, including dispatch hash inputs, independently of JSON field order and the live registry. Swift decodes the same bytes, maps the expected names to explicit positions and checks the negative rules against their positive controls. Run Swift separately on a Swift host. The iOS application uses a TypeScript client behind a Swift shell. The standalone reader does not exercise that app.

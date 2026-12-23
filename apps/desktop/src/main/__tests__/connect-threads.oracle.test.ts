@@ -1,18 +1,17 @@
-import { generateKeyPairSync, sign } from "node:crypto";
+import { generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import fc from "fast-check";
 import { expect, it, onTestFinished, vi } from "vitest";
 import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
-import { phoneOptions } from "@pwragent/federation/pwf3-transport/connect-host";
 import { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
 import { Session } from "@pwragent/federation/pwf3-transport/session";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import type { DurableTurnReceipt } from "@pwragent/shared/contracts/durable-turn-requests";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import {
-  createThreadDispatch, openViewer, readHistory, ReadError, todoResolveDispatch, transcriptItems, turnDispatch, tuple,
+  createThreadDispatch, readHistory, ReadError, todoResolveDispatch, transcriptItems, turnDispatch, tuple,
 } from "../../../../../packages/federation/relay/viewer";
 import { gatewaySession, type GatewayWindow } from "../../../../../apps/ios/gateway";
 import type { Computer as Pairing } from "../../../../../apps/ios/dashboard";
@@ -20,6 +19,7 @@ import type { ConnectThreadOwner } from "../federation/connect-threads";
 import { ConnectReads } from "../federation/connect-reads";
 import { bindApplication } from "../federation/pwf3-application";
 import { ProductionPolicy } from "../federation/pwf3-production-policy";
+import { connectPhone as phone, phoneIdentity as device } from "./helpers/connect-phone";
 
 vi.mock("../app-server/backend-registry", () => ({ getDesktopBackendRegistry: () => ({}) }));
 vi.mock("../storage/desktop-overlay-store", () => ({ getDesktopOverlayStore: () => ({}) }));
@@ -125,50 +125,6 @@ async function link(gateway: Computer, owner: Computer, version: number) {
   }, pin(owner));
   await ready.promise;
   return { client, server, close() { client.close(); server.close(); } };
-}
-
-function device() {
-  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
-  const key = publicKey.export({ format: "der", type: "spki" }).subarray(-32);
-  return { key, privateKey, id: "device-" + key.toString("base64url") };
-}
-
-/** The shipped phone client over the shipped verified ingress. */
-async function phone(gateway: Computer, reads: ConnectReads, scopes: bigint, user = device(), verified = true) {
-  const abort = new AbortController();
-  const pin = { id: user.id, key: user.key, scopes };
-  const changed = vi.fn(), closed = vi.fn();
-  const bound = Promise.withResolvers<void>();
-  const socket = Object.assign(new EventTarget(), {
-    protocol: "pwragent-fed.v3", bufferedAmount: 0,
-    close() { session.close(); },
-    send(bytes: Uint8Array) { queueMicrotask(() => session.receive(Buffer.from(bytes))); },
-  });
-  const session: Session = new Session({
-    pause() {}, resume() {},
-    close() { socket.dispatchEvent(new Event("close")); },
-    write(bytes: Buffer, done: () => void) {
-      queueMicrotask(() => {
-        socket.dispatchEvent(new MessageEvent("message", { data: Uint8Array.from(bytes).buffer }));
-        done();
-      });
-    },
-  }, phoneOptions({
-    identity: gateway.identity, origin: "null", signal: abort.signal, dashboard: true,
-    handle: reads.handle, closed: reads.closed,
-    connected(session) { gateway.connectBridge.phone(session); bound.resolve(); },
-    local: { pins: () => [pin], pairing: () => false, observe() {}, subscribe: () => () => {} },
-  }, () => [pin], verified));
-  const viewer = await openViewer({
-    id: gateway.id, label: "Gateway", key: Buffer.from(gateway.identity.key).toString("base64url"),
-    hostname: "gateway.example.com", protocol: 3, provisioned: true,
-  }, {
-    socket, key: user.key, dashboard: true,
-    sign: async data => sign(null, Buffer.from(data), user.privateKey),
-  }, abort.signal, changed, closed);
-  // The phone is ready before the gateway has read its role frame.
-  await bound.promise;
-  return { viewer, session, changed, closed, user, pin, close: () => abort.abort() };
 }
 
 const gatewayId = "00000000-0000-4000-8000-000000000000";
