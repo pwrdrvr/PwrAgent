@@ -161,6 +161,25 @@ describe("one Factory project on an M4, an M2, an M5 and an Outpost", { timeout:
     expect(fleet.at(M5).limit()).toBeGreaterThan(0);
   });
 
+  it("puts a changed cost ceiling in force when the models stay the same", async () => {
+    await start();
+    const m2 = fleet.at(M2);
+    const enrollment = m2.config().enrollment!;
+    const turnMaxUsd = enrollment.costs!.turnMaxUsd / 2;
+    expect((await m2.setup()).automation.turnMaxUsd).toBe(enrollment.costs!.turnMaxUsd);
+    await m2.fleet.setEnrollment({ ...enrollment, costs: { ...enrollment.costs!, turnMaxUsd } }, [REPO]);
+    await fleet.settle();
+    expect((await m2.setup()).automation.turnMaxUsd).toBe(turnMaxUsd);
+
+    // Switched off here since, so a new enrollment changes nothing.
+    await m2.lowerAutopilot();
+    await m2.fleet.setEnrollment(enrollment, [REPO]);
+    await fleet.settle();
+    const off = await m2.setup();
+    expect(off.effectiveMode).not.toBe("semi_auto");
+    expect(off.assignment.automation!.turnMaxUsd).toBe(turnMaxUsd);
+  });
+
   it("counts every machine's spending against one project budget", async () => {
     await start();
     expect(limits()).toEqual([10, 10, 10]);
@@ -407,6 +426,26 @@ describe("one Factory project on an M4, an M2, an M5 and an Outpost", { timeout:
     const result = await fleet.tick(M4, task("one"));
     expect(result).toMatchObject({ placed: false });
     expect(started().filter((label) => label !== "Mini")).toEqual([]);
+  });
+
+  it("notices a missing checkout after the clock was set back", async () => {
+    await start();
+    const m2 = fleet.at(M2);
+    const error = async () => (await m2.fleet.status({ repositoryKeys: [REPO] }, M4)).projects[0]?.error;
+    expect(await error()).toBeUndefined();
+    m2.checkouts.clear();
+    fleet.network.clock -= 60 * 60_000;
+    expect(await error()).toContain("The managed checkout is missing");
+  });
+
+  it("does not call a machine silent when its answer cannot be read", async () => {
+    await start();
+    const client = fleet.at(M4).clients.get(M2)!;
+    client.readFactoryPeerStatus = async () => ({ instanceId: M2, projects: [{ repositoryKey: 7 }] }) as never;
+    const view = await fleet.at(M4).commands.read([REPO]);
+    expect(view.hosts.find((host) => host.instanceId === M2)).toMatchObject({
+      reach: "stale", reachDetail: expect.stringContaining("could not be read"),
+    });
   });
 
   it("says why each machine cannot take part", async () => {

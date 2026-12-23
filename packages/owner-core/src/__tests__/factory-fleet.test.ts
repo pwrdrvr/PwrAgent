@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { FactoryFleetEnrollment, FactoryFleetRecord } from "@pwragent/shared/factory-fleet";
-import { factoryFleetSpendLimit, splitFactoryFleetGrants } from "../factory-fleet";
+import { factoryFleetSpendLimit, isSharedFactoryProject, splitFactoryFleetGrants } from "../factory-fleet";
 
 const REPO = "github.com/acme/widget";
 const OWNER = "directory:/work/widget";
@@ -18,6 +18,19 @@ function record(change: Partial<FactoryFleetRecord> = {}, members = ["m2"]): Fac
 }
 const limit = (entry: FactoryFleetRecord, projectKey = OWNER, repositoryKey?: string, owner = enrollment) =>
   factoryFleetSpendLimit({ fleet: { [REPO]: entry }, enrollment: owner }, { projectKey, repositoryKey }, "m2");
+
+describe("isSharedFactoryProject", () => {
+  it.each(["github.com/acme/widget", "gitlab.com/acme/tools/widget", "git.acme.test/widget"])(
+    "recognises another checkout of %s", async (repositoryKey) => {
+      const fleet = { [repositoryKey]: record({ workflow: { ...record().workflow, repositoryKey } }) };
+      const shared = (projectKey: string, key?: string) => isSharedFactoryProject(fleet, projectKey, async () => key);
+      expect(await shared(OWNER)).toBe(true);
+      expect(await shared("directory:/other/widget", repositoryKey)).toBe(true);
+      expect(await shared("directory:/other/gadget", "github.com/acme/gadget")).toBe(false);
+      expect(await shared("directory:/no/remote")).toBe(false);
+    },
+  );
+});
 
 describe("factoryFleetSpendLimit", () => {
   it("is the smallest of the project ceiling, the share and the owner's own limit", () => {

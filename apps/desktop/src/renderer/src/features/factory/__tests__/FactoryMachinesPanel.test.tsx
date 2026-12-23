@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { defaultFactoryAvailabilityPlan } from "@pwragent/shared/factory-availability";
 import {
   factoryFleetWorkflowKey,
+  MAX_FACTORY_FLEET_REPOSITORIES,
   type FactoryFleetCommand,
   type FactoryFleetCommandResult,
   type FactoryFleetHostView,
@@ -67,13 +68,16 @@ function Harness(props: {
   send: (command: FactoryFleetCommand) => Promise<FactoryFleetCommandResult>;
   onClose?: () => void;
   onChangeCoordinator?: (projectKey: string) => void;
+  projects?: Parameters<typeof FactoryMachinesPanel>[0]["projects"];
+  initialRepositoryKey?: string;
 }) {
   const guard = useUnsavedSettingsGuard();
   return guard.provide(
     <>
       <FactoryMachinesPanel
         send={props.send}
-        projects={[{ repositoryKey: KEY, projectKey: "directory:/m4", label: "PwrAgnt" }]}
+        projects={props.projects ?? [{ repositoryKey: KEY, projectKey: "directory:/m4", label: "PwrAgnt" }]}
+        initialRepositoryKey={props.initialRepositoryKey}
         confirmLeave={guard.confirmLeave}
         onClose={props.onClose ?? vi.fn()}
         onChangeCoordinator={props.onChangeCoordinator}
@@ -111,6 +115,24 @@ describe("FactoryMachinesPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "Change coordinator" }));
     expect(onChangeCoordinator).toHaveBeenCalledWith("directory:/m4");
     expect(tabEscapes(screen.getByRole("dialog"))).toEqual({ forward: [], backward: [] });
+  });
+
+  it("reads the selected project when there are more than one read can cover", async () => {
+    const fleet = fakeFleet();
+    const others = Array.from({ length: MAX_FACTORY_FLEET_REPOSITORIES + 4 }, (_, index) => ({
+      repositoryKey: `github.com/acme/repo-${index}`, projectKey: `directory:/repo-${index}`, label: `Repo ${index}`,
+    }));
+    render(
+      <Harness
+        send={fleet.send}
+        projects={[...others, { repositoryKey: KEY, projectKey: "directory:/m4", label: "PwrAgnt" }]}
+        initialRepositoryKey={KEY}
+      />,
+    );
+    await screen.findByRole("list", { name: "Machines" });
+    const read = fleet.send.mock.calls[0]![0] as Extract<FactoryFleetCommand, { action: "read" }>;
+    expect(read.repositoryKeys).toHaveLength(MAX_FACTORY_FLEET_REPOSITORIES);
+    expect(read.repositoryKeys).toContain(KEY);
   });
 
   it("saves the shared workflow against the version on screen", async () => {

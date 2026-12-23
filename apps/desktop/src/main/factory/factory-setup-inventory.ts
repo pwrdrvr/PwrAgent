@@ -41,6 +41,9 @@ export function checkedPeerInventory(response: FactoryPeerLocalItemsResponse | u
 
 const NAMED_BRANCH_LIMIT = 5;
 
+/** Every checkout can have these, so a thread on one does not own it. */
+const BASE_BRANCHES: ReadonlySet<string> = new Set(["main", "master", "develop", "trunk"]);
+
 /**
  * An absent member of a shared project keeps the branches and pull requests its
  * threads had when last seen. Local work on them waits; other work goes on.
@@ -61,13 +64,15 @@ export function holdAbsentMemberBranches(rows: readonly FactoryRepoThread[], mem
     const names = byHost.get(row.hostLabel) ?? new Set<string>();
     byHost.set(row.hostLabel, names);
     for (const branch of row.branches) {
+      if (BASE_BRANCHES.has(branch)) continue;
       branches.add(branch);
       names.add(branch);
     }
     for (const { number, headBranch } of row.pullRequests) {
       pullRequests.add(number);
-      if (headBranch) branches.add(headBranch);
-      names.add(headBranch ?? `#${number}`);
+      const branch = headBranch && !BASE_BRANCHES.has(headBranch) ? headBranch : undefined;
+      if (branch) branches.add(branch);
+      names.add(branch ?? `#${number}`);
     }
   }
   const held = (row: FactoryRepoThread) => row.branches.some((branch) => branches.has(branch))

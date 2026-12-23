@@ -167,7 +167,10 @@ export function createFactoryWorkHolders(ports: FactoryWorkHoldersPorts) {
 
     /** Everything known about the projects, for machines that may have missed some of it. */
     async offer(instanceIds: readonly string[], repositoryKeys: readonly string[]): Promise<void> {
-      await adoptPlacedWork(repositoryKeys);
+      // The holders already known are still worth sending when the local work cannot be listed.
+      await adoptPlacedWork(repositoryKeys).catch((error: unknown) => {
+        ports.onError("Factory placed work could not be listed", error);
+      });
       // Each machine has its own queue, so a slow one does not hold back the others.
       await Promise.all(instanceIds.map(async (instanceId) => await mapLimited(repositoryKeys, async (repositoryKey) => {
         if (!ports.audience(repositoryKey).includes(instanceId)) return;

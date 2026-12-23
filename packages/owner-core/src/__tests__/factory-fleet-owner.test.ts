@@ -43,6 +43,7 @@ interface Node {
   online: boolean;
   /** This machine's own path. Every machine uses another one. */
   checkout?: string;
+  lookupFails?: boolean;
   reach?: Exclude<FactoryFleetPeerRead["reach"], "ready">;
   settings: Set<FactorySetupGrant>;
   spent: number;
@@ -115,9 +116,12 @@ function makeNetwork() {
           ? { ...node.state, enrollment: patch.enrollment ?? undefined }
           : { ...node.state, fleet: { ...node.state.fleet, [patch.fleetRecord.workflow.repositoryKey]: patch.fleetRecord } };
       },
-      findCheckout: async (_key, ownerKey) => node.checkout && (!ownerKey || ownerKey === node.checkout)
-        ? { projectKey: node.checkout, label: "widget" }
-        : undefined,
+      async findCheckout(_key, ownerKey) {
+        if (node.lookupFails && ownerKey) throw new Error("git failed");
+        return node.checkout && (!ownerKey || ownerKey === node.checkout)
+          ? { projectKey: node.checkout, label: "widget" }
+          : undefined;
+      },
       usedUsd: () => node.spent,
       readMissingSettings: async () => (["track_project", "pr_late", "semi_auto", "open_ready_pr", "repair_push"] as const)
         .filter((grant) => !node.settings.has(grant)).map((grant) => ({ grant, reason: "Not in force." })),
@@ -228,6 +232,29 @@ describe("one shared project across machines", () => {
     expect(net.at(OUTPOST).received).toEqual([]);
     const view = await net.at(M2).owner.snapshot([REPO]);
     expect(view.projects[0]).toMatchObject({ coordinator: { instanceId: M4 }, budget: { sharedUsd: 30, staleHosts: [] } });
+  });
+
+  it.each([
+    ["is gone and spent nothing today", {}, "/moved/widget"],
+    ["spent money today", { spent: 2 }, "/Users/m5/src/widget"],
+    ["cannot be looked up", { lookupFails: true }, "/Users/m5/src/widget"],
+  ])("handles a moved checkout when the managed one %s", async (_case, change, expected) => {
+    const net = makeNetwork();
+    await net.setUp(M4);
+    const m5 = net.at(M5);
+    m5.checkout = "directory:/moved/widget";
+    Object.assign(m5, change);
+    // Its settings were made for the old checkout.
+    m5.settings.clear();
+    net.tick();
+    await net.setUp(M4, { members: [M4, M2] });
+    net.tick();
+    await net.setUp(M4);
+    expect(m5.state.fleet?.[REPO]?.ownerProjectKey).toBe(`directory:${expected}`);
+    if (expected === "/moved/widget") {
+      expect(m5.settings).toEqual(new Set(["track_project", "pr_late", "semi_auto"]));
+      expect(net.limit(M5)).toBe(10);
+    }
   });
 
   it("puts only what the owner allowed in force and says what is missing", async () => {

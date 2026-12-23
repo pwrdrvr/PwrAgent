@@ -403,6 +403,8 @@ tracked = true
       spec, id, db, dir, projectKey, costsKey, state, online: true, identity, router, clients, config: factory, configPath,
       fleet, commands, launch, authority, remote, issues, localThreadRefs, checkouts, seen, syncAssignment,
       setup: async () => await setup({ projectKey }),
+      /** The operator switches automatic work off on this machine. */
+      lowerAutopilot: async () => await write({ projectPolicy: { projectKey, patch: { autopilotMode: "observe" } } }),
       library: () => factory().workflowLibrary ?? { workflows: [], snippets: [], assignments: {} },
       used: () => spendStore.used(projectKey, Math.floor(now() / DAY)) / 1_000_000,
       limit: () => factoryFleetSpendLimit(factory(), { projectKey }, id),

@@ -160,16 +160,21 @@ export function createFactoryDispatchOwner(ports: FactoryDispatchOwnerPorts) {
       state: "reserved",
       updatedAt: stamp(request.repositoryKey, workItemKey),
     };
-    let { existingThread } = request;
+    let existingThread: FactoryHeldThread | undefined = request.existingThread;
     if (existingThread && !await ports.threadIsLive(existingThread)) {
       if (request.requireExistingThread) {
         return { status: "refused", reason: "start_failed", detail: "The adopted thread is archived or missing." };
       }
       existingThread = undefined;
     }
-    if (!existingThread && request.workMode === "worktree") {
+    if (request.workMode === "worktree") {
       const held = await heldThread(request.repositoryKey, request.workItemKey);
-      if (held) {
+      if (existingThread) {
+        // The request names only the thread, and a later coordinator still needs its checkout.
+        if (held?.worktreePath && held.backend === existingThread.backend && held.threadId === existingThread.threadId) {
+          existingThread = { ...existingThread, worktreePath: held.worktreePath };
+        }
+      } else if (held) {
         // A coordinator settles its own earlier keys first, so only another one can repeat a step unknowingly.
         if (held.action === request.action && held.coordinatorId !== coordinatorId) {
           // Recorded under this key too, so a coordinator that misses the answer can still ask for it.
@@ -185,7 +190,11 @@ export function createFactoryDispatchOwner(ports: FactoryDispatchOwnerPorts) {
           return raced ? replay(raced) : { status: "in_progress" };
         }
         // The next step for the item belongs in the thread and checkout it already has.
-        existingThread = { backend: held.backend, threadId: held.threadId };
+        existingThread = {
+          backend: held.backend,
+          threadId: held.threadId,
+          ...(held.worktreePath ? { worktreePath: held.worktreePath } : {}),
+        };
       }
     }
     if (!ports.store.insert(reserved)) {

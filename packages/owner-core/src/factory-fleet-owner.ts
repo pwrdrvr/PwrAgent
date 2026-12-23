@@ -87,6 +87,8 @@ export interface FactoryFleetOwnerPorts {
     projectKey: string;
     apply: FactorySetupGrant[];
     withdraw: FactorySetupGrant[];
+    /** Automatic work was applied before this enrollment, so its costs may have to be saved again. */
+    renewCosts: boolean;
     enrollment: FactoryFleetEnrollment;
   }): Promise<void>;
   readAuthority(repositoryKey: string): Promise<{
@@ -250,7 +252,7 @@ export function createFactoryFleetOwner(ports: FactoryFleetOwnerPorts) {
   }
 
   /** Puts allowed authorities in force once. A later local change is the operator's and stays. */
-  async function applySettings(repositoryKey: string, withdrawUnwanted: boolean): Promise<void> {
+  async function applySettings(repositoryKey: string, withdrawUnwanted: boolean, enrolled = false): Promise<void> {
     await serialize(`settings:${repositoryKey}`, async () => {
       const record = recordFor(repositoryKey);
       const { enrollment } = ports.readState();
@@ -262,9 +264,10 @@ export function createFactoryFleetOwner(ports: FactoryFleetOwnerPorts) {
       const withdraw = withdrawUnwanted
         ? WITHDRAWABLE_FACTORY_GRANTS.filter((grant) => enrollment.grants.includes(grant) && !wanted.includes(grant))
         : [];
-      if (!apply.length && !withdraw.length) return;
+      const renewCosts = enrolled && allowed.includes("semi_auto") && settled.includes("semi_auto");
+      if (!apply.length && !withdraw.length && !renewCosts) return;
       try {
-        await ports.applySettings({ projectKey: ownerProjectKey, apply, withdraw, enrollment });
+        await ports.applySettings({ projectKey: ownerProjectKey, apply, withdraw, renewCosts, enrollment });
         settingsErrors.delete(repositoryKey);
       } catch (error) {
         settingsErrors.set(repositoryKey, text(error));
@@ -299,12 +302,18 @@ export function createFactoryFleetOwner(ports: FactoryFleetOwnerPorts) {
       if (!current && Object.keys(fleet ?? {}).length >= MAX_FACTORY_FLEET_REPOSITORIES) {
         return refuse("no_checkout", `This machine already keeps ${MAX_FACTORY_FLEET_REPOSITORIES} managed projects.`);
       }
-      // Moving to another checkout would forget what the first one spent today.
-      const ownerProjectKey = current?.ownerProjectKey
-        ?? (member ? (await ports.findCheckout(repositoryKey))?.projectKey : undefined);
+      const kept = current?.ownerProjectKey;
+      // Moving to another checkout would forget what the first one spent today, so only a lost, unused one is replaced.
+      const lost = member && kept !== undefined && ports.usedUsd(kept) === 0
+        && await ports.findCheckout(repositoryKey, kept).then((checkout) => !checkout, () => false);
+      const found = member && (!kept || lost) ? (await ports.findCheckout(repositoryKey))?.projectKey : undefined;
+      const ownerProjectKey = found ?? kept;
       if (order === 0 && !ownerProjectKey) return "same";
       const share = member ? current?.share : retireFactoryBudgetShare(current?.share);
-      const settled = current?.settled?.filter((grant) => member && workflow.grants.includes(grant));
+      // Settings belong to a checkout, so another one starts without any.
+      const settled = ownerProjectKey === kept
+        ? current?.settled?.filter((grant) => member && workflow.grants.includes(grant))
+        : undefined;
       await ports.write({
         fleetRecord: {
           workflow,
@@ -670,7 +679,7 @@ export function createFactoryFleetOwner(ports: FactoryFleetOwnerPorts) {
     await serialize("enrollment", async () => await ports.write({ enrollment }));
     const known = Object.keys(ports.readState().fleet ?? {});
     // The workflow may have arrived before this machine allowed any of it.
-    if (enrollment) await mapLimited(known, async (repositoryKey) => await applySettings(repositoryKey, true));
+    if (enrollment) await mapLimited(known, async (repositoryKey) => await applySettings(repositoryKey, true, true));
     for (const repositoryKey of known) runBudgets(repositoryKey);
     await mapLimited(
       ports.peers().filter((peer) => isManager(peer.instanceId)),

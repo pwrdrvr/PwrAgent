@@ -44,6 +44,7 @@ PR Late does not go through placement. Each owner runs it on its own branches, a
   - A coordinator does not know about a placement made while it was disconnected until it hears from a machine that does.
   - If the app stops between starting a local thread and saving the item, that thread is not linked to the item.
   - Receipts and work holders are kept for 90 days.
+- **Moved checkouts.** A machine keeps the managed checkout it first chose. If that folder is gone and spent nothing that UTC day, the next change to the project's workflow, or removing the machine and adding it back, picks another checkout there.
 - **Absent machines.** A branch that an absent member created after it was last seen is unknown to the others. Publication then relies on a leased push and on reusing an existing pull request.
 - **Older versions.** Peers without v3 cannot settle a lost answer. A machine that never enrolled relies on the `turn_control` grant alone and does not itself refuse a Factory dispatch.
 - **Conditions.** A metered connection is detected only for an iPhone hotspot. Set it by hand for other hotspots. Headless hosts report no battery.

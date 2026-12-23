@@ -60,6 +60,18 @@ export function isFactoryFleetProject(
   return factoryFleetMembers(fleet, project).length > 0;
 }
 
+/** Also true for another checkout of a shared repository, whichever forge hosts it. */
+export async function isSharedFactoryProject(
+  fleet: Readonly<Record<string, FactoryFleetRecord>> | undefined,
+  projectKey: string,
+  resolveRepositoryKey: (projectKey: string) => Promise<string | undefined>,
+): Promise<boolean> {
+  if (!fleet || Object.keys(fleet).length === 0) return false;
+  if (isFactoryFleetProject(fleet, { projectKey })) return true;
+  const repositoryKey = await resolveRepositoryKey(projectKey);
+  return repositoryKey !== undefined && isFactoryFleetProject(fleet, { projectKey, repositoryKey });
+}
+
 /**
  * External work in a shared project always needs a Contained Outpost. Neither
  * the profile nor `.pwragent/FACTORY.md` can turn this off.

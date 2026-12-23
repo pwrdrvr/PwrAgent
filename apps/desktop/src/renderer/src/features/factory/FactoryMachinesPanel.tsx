@@ -1,9 +1,10 @@
 import { useMemo, useState } from "react";
-import type {
-  FactoryFleetCommand,
-  FactoryFleetCommandResult,
-  FactoryFleetHostView,
-  FactoryFleetProjectView,
+import {
+  MAX_FACTORY_FLEET_REPOSITORIES,
+  type FactoryFleetCommand,
+  type FactoryFleetCommandResult,
+  type FactoryFleetHostView,
+  type FactoryFleetProjectView,
 } from "@pwragent/shared/factory-fleet";
 import { Select } from "../../components/Select";
 import type { ConfirmSettingsLeave } from "../settings/UnsavedSettingsChanges";
@@ -104,15 +105,21 @@ export function FactoryMachinesPanel(props: {
   onChangeCoordinator?: (projectKey: string) => void;
 }) {
   const { send, projects, confirmLeave, onChangeCoordinator } = props;
-  const repositoryKeys = useMemo(() => projects.map((project) => project.repositoryKey), [projects]);
-  const fleet = useFactoryFleet(send, repositoryKeys);
   const [tab, setTab] = useState<MachinesTab>("machines");
   const [editing, setEditing] = useState<string>();
   const [selectedKey, setSelectedKey] = useState(props.initialRepositoryKey);
-  const { view } = fleet;
   const repositoryKey = projects.some((project) => project.repositoryKey === selectedKey)
     ? selectedKey
     : projects[0]?.repositoryKey;
+  // One read covers a limited number of projects, and the selected one always has to be among them.
+  const repositoryKeys = useMemo(() => {
+    const keys = projects.map((project) => project.repositoryKey);
+    return !repositoryKey || keys.indexOf(repositoryKey) < MAX_FACTORY_FLEET_REPOSITORIES
+      ? keys
+      : [repositoryKey, ...keys.filter((key) => key !== repositoryKey)];
+  }, [projects, repositoryKey]);
+  const fleet = useFactoryFleet(send, repositoryKeys);
+  const { view } = fleet;
   const projectKey = projects.find((entry) => entry.repositoryKey === repositoryKey)?.projectKey;
   const project = view?.projects.find((entry) => entry.repositoryKey === repositoryKey);
   const editedHost = view?.hosts.find((host) => host.instanceId === editing);
@@ -144,7 +151,9 @@ export function FactoryMachinesPanel(props: {
           <FactoryWorkflowForm key={project.repositoryKey} project={project} hosts={view.hosts} run={fleet.run} />
         ) : (
           <p className="factory-machines__line">
-            Track a project with a GitHub or GitLab remote to run it on several machines.
+            {repositoryKey && fleet.loading
+              ? "Reading the machines…"
+              : "Track a project with a GitHub or GitLab remote to run it on several machines."}
           </p>
         )}
       </>

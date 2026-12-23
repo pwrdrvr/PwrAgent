@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   FACTORY_AVAILABILITY_MODES,
   type FactoryAvailabilityMode,
@@ -52,7 +52,8 @@ export function FactoryAvailabilityEditor(props: {
   onBack: () => void;
 }) {
   const { plan, instanceId } = props;
-  const draft = useSettingsDraft(factoryAvailabilityDraft(plan));
+  const [openedAt] = useState(() => Date.now());
+  const draft = useSettingsDraft(factoryAvailabilityDraft(plan, openedAt));
   const { values, set } = draft;
   const headingRef = useRef<HTMLHeadingElement>(null);
   useEffect(() => headingRef.current?.focus(), []);

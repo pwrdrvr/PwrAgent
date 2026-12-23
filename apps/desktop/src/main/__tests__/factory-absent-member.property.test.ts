@@ -11,7 +11,8 @@ const ids = {
   guest: "pwr_00000000-0000-4000-8000-000000000009",
 };
 type Host = keyof typeof ids;
-const branches = ["topic/a", "topic/b", "topic/c", "main"];
+const BASE = "main";
+const branches = ["topic/a", "topic/b", "topic/c", BASE];
 const row = fc.record({
   // Local threads, two enrolled machines, and one instance outside the project.
   host: fc.constantFrom<Host | undefined>(undefined, "m2", "m5", "guest"),
@@ -41,7 +42,7 @@ function thread(input: typeof row extends fc.Arbitrary<infer T> ? T : never, ind
 
 const heads = (item: FactoryRepoThread) => [
   ...item.branches, ...item.pullRequests.flatMap((pr) => pr.headBranch ?? []),
-];
+].filter((branch) => branch !== BASE);
 
 describe("work next to an absent machine", () => {
   it("leaves alone exactly the branches and pull requests an absent member had", () => {
@@ -62,6 +63,16 @@ describe("work next to an absent machine", () => {
       }
       expect(held.rows.map((item) => item.threadRef)).toEqual(rows.map((item) => item.threadRef));
     }), { numRuns: 100 });
+  });
+
+  it("does not hold the base branch, which no thread owns", () => {
+    const base = { online: false, adoptable: true };
+    const { rows, notices } = holdAbsentMemberBranches([
+      { ...base, host: undefined, branches: ["main"], pullRequest: undefined },
+      { ...base, host: "m5" as const, branches: ["main"], pullRequest: { number: 3, headBranch: "main" } },
+    ].map(thread), [ids.m5]);
+    expect(rows[0]!.adoptionAllowed).toBe(true);
+    expect(notices).toEqual(["M5 is offline. Its branches stay with it: #3."]);
   });
 
   it("names the absent machine and the branches it holds", () => {

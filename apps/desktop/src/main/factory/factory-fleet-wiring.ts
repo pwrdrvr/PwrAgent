@@ -72,7 +72,9 @@ export function createDesktopFactoryFleet(deps: DesktopFactoryFleetDeps): Factor
     const key = JSON.stringify([repositoryKey, ownerProjectKey]);
     const at = deps.now();
     for (const [stale, entry] of checkouts) {
-      if (at - entry.at >= CHECKOUT_MEMO_MS) checkouts.delete(stale);
+      const age = at - entry.at;
+      // The clock can be set back, and an old answer must not last until it catches up.
+      if (age < 0 || age >= CHECKOUT_MEMO_MS) checkouts.delete(stale);
     }
     const known = checkouts.get(key);
     if (known) return known.found;
@@ -101,10 +103,16 @@ export function createDesktopFactoryFleet(deps: DesktopFactoryFleetDeps): Factor
       }
       const backend = federation.remoteBackend({ scope: "remote", instanceId });
       if (!backend.readFactoryPeerStatus) throw new FactoryPeerUnsupportedError();
-      return {
-        reach: "ready",
-        status: parseFactoryPeerStatusResponse(await backend.readFactoryPeerStatus(request), instanceId),
-      };
+      const answer = await backend.readFactoryPeerStatus(request);
+      try {
+        return { reach: "ready", status: parseFactoryPeerStatusResponse(answer, instanceId) };
+      } catch {
+        // Read as a whole or not at all: a skipped project would look like one without a share.
+        return {
+          reach: "stale",
+          detail: "This machine's answer could not be read. Run the same PwrAgent version on both machines.",
+        };
+      }
     } catch (error) {
       return classifyFactoryPeerFailure(error);
     }

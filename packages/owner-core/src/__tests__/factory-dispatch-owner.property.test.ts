@@ -63,7 +63,7 @@ function makeOwner() {
         threads.set(threadId, { live: true });
         if (faults[0] === "crash_after_create") { faults.shift(); owner = build(); }
         await alive();
-        return { backend: "codex", threadId };
+        return { backend: "codex", threadId, worktreePath: `/worktrees/${threadId}` };
       },
       async startTurn(request, thread) {
         if (faults[0] === "crash_before_turn") { faults.shift(); owner = build(); }
@@ -172,6 +172,18 @@ describe("Factory dispatch owner", () => {
     // The next step belongs in the same thread.
     expect(await owner.call("m5", start("k10", "dispatch_repair"))).toMatchObject({ status: "started", threadId: "thread-1" });
     expect(owner.turns).toHaveLength(2);
+  });
+
+  it.each([
+    ["finds the thread itself", {}],
+    ["is told only the thread", { existingThread: { backend: "codex", threadId: "thread-1" } }],
+  ])("keeps the worktree through every handover when it %s", async (_case, extra) => {
+    const owner = makeOwner();
+    await owner.call("m4", start("k1"));
+    const kept = { status: "started", threadId: "thread-1", worktreePath: "/worktrees/thread-1" };
+    expect(await owner.call("m5", start("k2", "dispatch_repair", extra))).toMatchObject(kept);
+    expect(await owner.call("m5", { operation: "settle", dispatchKey: "k2" })).toMatchObject(kept);
+    expect(await owner.call("m2", start("k3", "dispatch_review", extra))).toMatchObject(kept);
   });
 
   it("answers a question asked during a start without letting the work run unseen", async () => {

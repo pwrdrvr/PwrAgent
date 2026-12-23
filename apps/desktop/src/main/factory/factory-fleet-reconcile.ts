@@ -83,15 +83,21 @@ export function createFactoryFleetSettings(
     }
     if (preview.plan.holds.length) throw new Error(preview.plan.holds[0]);
     if (assignment.attestedPlanDigest === costs.planDigest
-      && assignment.automation?.spendUsd === enrollment.dailySpendUsd) return;
+      && assignment.automation?.spendUsd === enrollment.dailySpendUsd
+      && assignment.automation.turnMaxUsd === costs.turnMaxUsd
+      && assignment.automation.jevMaxUsd === costs.jevMaxUsd) return;
     await ports.setup({ ...request, action: "save" });
   }
 
   return {
     readMissingSettings,
-    async applySettings({ projectKey, apply, withdraw: unwanted, enrollment }) {
+    async applySettings({ projectKey, apply, withdraw: unwanted, renewCosts, enrollment }) {
       await withdraw(projectKey, unwanted);
       await applyGrants(projectKey, apply.filter((grant) => grant !== "semi_auto"));
+      // The operator may have switched automatic work off since, and new costs do not switch it on again.
+      if (renewCosts && (await ports.setup({ projectKey })).localPolicy?.autopilotMode === "semi_auto") {
+        await confirmCosts(projectKey, enrollment);
+      }
       // Automatic work needs a budget first. The next share switches it on.
       if (!apply.includes("semi_auto") || !ports.limitUsd(projectKey)) return;
       await confirmCosts(projectKey, enrollment);

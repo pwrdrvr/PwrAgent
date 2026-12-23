@@ -8064,7 +8064,7 @@ class DesktopAppServerService {
     });
   }
 
-  private async resolveCanonicalRepositoryKeyForProject(projectKey: string): Promise<string | undefined> {
+  async resolveCanonicalRepositoryKeyForProject(projectKey: string): Promise<string | undefined> {
     const remote = parseRemoteFactoryProjectKey(projectKey);
     if (remote) return remote.repositoryKey;
     const direct = normalizeCanonicalRepositoryKey(projectKey);

@@ -65,7 +65,23 @@ describe("machines view model", () => {
     fc.assert(fc.property(planArb, (generated) => {
       const plan = parseFactoryAvailabilityPlan(generated)!;
       const { revision: _revision, updatedAt: _updatedAt, ...expected } = plan;
-      expect(factoryAvailabilityEdit(factoryAvailabilityDraft(plan), NOW)).toEqual({ ok: true, plan: expected });
+      expect(factoryAvailabilityEdit(factoryAvailabilityDraft(plan, NOW), NOW)).toEqual({ ok: true, plan: expected });
+    }));
+  });
+
+  it("saves any plan later on, without what has ended by then", () => {
+    fc.assert(fc.property(planArb, time, (generated, later) => {
+      const plan = parseFactoryAvailabilityPlan(generated)!;
+      const { revision: _revision, updatedAt: _updatedAt, modeUntil, ...kept } = plan;
+      const ended = modeUntil !== undefined && modeUntil <= later;
+      expect(factoryAvailabilityEdit(factoryAvailabilityDraft(plan, later), later)).toEqual({
+        ok: true,
+        plan: {
+          ...kept,
+          ...(ended ? { mode: "available" } : modeUntil === undefined ? {} : { modeUntil }),
+          periods: plan.periods.filter(({ endsAt }) => endsAt === undefined || endsAt > later),
+        },
+      });
     }));
   });
 
@@ -76,7 +92,7 @@ describe("machines view model", () => {
       fc.option(time, { nil: undefined }),
       (generated, startsAt, endsAt) => {
         const draft = {
-          ...factoryAvailabilityDraft(generated),
+          ...factoryAvailabilityDraft(generated, NOW),
           periods: JSON.stringify([{ id: "new", kind: "offline", startsAt, endsAt }]),
         };
         const valid = startsAt !== undefined && (endsAt === undefined || endsAt > startsAt);

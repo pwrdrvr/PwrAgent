@@ -150,16 +150,18 @@ export type FactoryAvailabilityDraft = {
   periods: string;
 };
 
-export function factoryAvailabilityDraft(plan: FactoryAvailabilityPlan): FactoryAvailabilityDraft {
+/** The plan as it applies now: what has ended is not offered for editing or saved again. */
+export function factoryAvailabilityDraft(plan: FactoryAvailabilityPlan, now: number): FactoryAvailabilityDraft {
+  const ended = plan.modeUntil !== undefined && plan.modeUntil <= now;
   return {
-    mode: plan.mode,
-    modeUntil: plan.modeUntil === undefined ? "" : String(plan.modeUntil),
+    mode: ended ? "available" : plan.mode,
+    modeUntil: ended || plan.modeUntil === undefined ? "" : String(plan.modeUntil),
     note: plan.note ?? "",
     drainLead: String(plan.drainLeadMinutes),
     onBattery: plan.onBattery,
     onMetered: plan.onMetered,
     metered: plan.meteredOverride === undefined ? "detect" : plan.meteredOverride ? "yes" : "no",
-    periods: JSON.stringify(plan.periods),
+    periods: JSON.stringify(plan.periods.filter(({ endsAt }) => endsAt === undefined || endsAt > now)),
   };
 }
 

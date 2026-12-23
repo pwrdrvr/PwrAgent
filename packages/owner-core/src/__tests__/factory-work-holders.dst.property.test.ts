@@ -141,6 +141,33 @@ describe("telling another machine which one holds each item", () => {
     expect(theirs.list(REPO, 500).map((holder) => holder.workItemKey).sort()).toEqual(["a", "b", LAST]);
   });
 
+  it("still sends the known holders when the local work cannot be listed", async () => {
+    const theirs = memoryStore();
+    const errors: unknown[] = [];
+    let online = false;
+    const holders = createFactoryWorkHolders({
+      store: memoryStore(),
+      localId: () => "m4",
+      isShared: () => true,
+      audience: () => ["m2"],
+      async send(_instanceId, _repositoryKey, entries) {
+        if (!online) throw new Error("Federation request timed out");
+        theirs.merge(entries, 0);
+        return true;
+      },
+      placedWork: async () => { throw new Error("git failed"); },
+      now: () => 1,
+      onError: (_message, error) => { errors.push(error); },
+    });
+    holders.claim({ repositoryKey: REPO, workItemKey: "a", holderInstanceId: "m5", refineryEpoch: 1 });
+    for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
+    online = true;
+    errors.length = 0;
+    await holders.offer(["m2"], [REPO]);
+    expect(theirs.list(REPO, 500)).toMatchObject([{ workItemKey: "a", holderInstanceId: "m5" }]);
+    expect(errors).toEqual([new Error("git failed")]);
+  });
+
   it("delivers every entry once the link works, in any order of answers and losses", async () => {
     await fc.assert(fc.asyncProperty(
       fc.array(step, { minLength: 1, maxLength: 10, size: "max" }), fc.array(fate, { maxLength: 10, size: "max" }), fc.scheduler(),
