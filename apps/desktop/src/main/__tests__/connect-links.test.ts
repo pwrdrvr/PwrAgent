@@ -332,9 +332,9 @@ describe("a page behind an iPhone's localhost link", () => {
       const { push, pull } = await raw((socket) => { server = socket.pause(); });
       const data = new Uint8Array(32768);
       let hold: Change | undefined;
-      // Kernel buffers take some first. 8 MB would mean no pause ever comes.
+      // Kernel buffers take some first: 1 MB on macOS, 3 MB on Linux. 8 MB would mean no pause ever comes.
       const waiting = (async () => { while (!hold) hold = (await pull()).find((item) => item.hold); })();
-      for (let sent = 0; !hold && sent < 60; sent++) await push({ stream: 1, data });
+      for (let sent = 0; !hold && sent < 256; sent++) await push({ stream: 1, data });
       await waiting;
       expect(hold).toMatchObject({ stream: 1, hold: true });
       server!.resume();

@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { readdir, readFile, readlink } from "node:fs/promises";
+import path from "node:path";
 import { promisify } from "node:util";
 import type { ServiceThread, ThreadServer } from "@pwragent/shared/contracts/federation-services";
 import { getMainLogger } from "../log";
@@ -127,6 +128,9 @@ export function parseProcNetTcp(output: string): Map<string, number> {
 /** Linux starts no process: /proc has it all. Only marked processes have their sockets read. */
 function linuxProbe(): ServerProbe {
   const text = (file: string) => readFile(file, "utf8").catch(() => "");
+  // Node calls its main thread "MainThread", and `comm` holds that name.
+  const commandName = async (pid: number) => path.basename(
+    (await readlink(`/proc/${pid}/exe`).catch(() => "")).replace(/ \(deleted\)$/u, "")) || (await text(`/proc/${pid}/comm`)).trim();
   async function processes(): Promise<Map<number, ProcessRow>> {
     const pids = (await readdir("/proc")).filter((name) => /^\d+$/u.test(name)).map(Number);
     const rows = await Promise.all(pids.map(async (pid): Promise<ProcessRow | undefined> => {
@@ -147,7 +151,7 @@ function linuxProbe(): ServerProbe {
         const descriptors = await readdir(`/proc/${pid}/fd`).catch(() => []);
         const targets = await Promise.all(descriptors.map((fd) => readlink(`/proc/${pid}/fd/${fd}`).catch(() => "")));
         const open = new Set(targets.flatMap((target) => ports.get(/^socket:\[(\d+)\]$/u.exec(target)?.[1] ?? "") ?? []));
-        const command = open.size ? (await text(`/proc/${pid}/comm`)).trim() : "";
+        const command = open.size ? await commandName(pid) : "";
         return [...open].map((port) => ({ pid, port, command }));
       }));
       return found.flat();
