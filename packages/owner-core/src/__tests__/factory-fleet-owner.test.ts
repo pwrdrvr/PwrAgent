@@ -53,6 +53,8 @@ interface Node {
   received: { from: string; request: FactoryPeerConfigureRequest }[];
   /** Items this machine placed before the project was shared. */
   placed: FactoryPlacedWork[];
+  /** How often it looked for them, which lists every local checkout. */
+  placedReads: number;
   owner: FactoryFleetOwner;
 }
 
@@ -60,6 +62,10 @@ interface Node {
 function makeNetwork() {
   const nodes = new Map<string, Node>();
   const loseReplies = { count: 0 };
+  /** Lets a message storm fail its test, because it would never let a timer run. */
+  let messages = 0;
+  /** Status answers that were given but have not arrived. */
+  let holding: Promise<void> | undefined;
   let now = Date.UTC(2026, 0, 5, 12);
   const linked = (a: Node, b: Node) => a.online && b.online;
 
@@ -80,12 +86,15 @@ function makeNetwork() {
       writes: 0,
       received: [],
       placed: [],
+      placedReads: 0,
       owner: undefined as never,
     };
     const limit = () => factoryFleetSpendLimit(node.state, { projectKey: node.checkout ?? "" }, id) ?? 0;
     const call = async <T>(target: string, run: (peer: Node) => Promise<T>): Promise<T> => {
       const peer = nodes.get(target)!;
+      messages += 1;
       await Promise.resolve();
+      if (messages > 20_000) throw new Error("Too many messages");
       if (!linked(node, peer)) throw new Error("Federation request timed out");
       const answer = await run(peer);
       if (loseReplies.count > 0) {
@@ -131,7 +140,10 @@ function makeNetwork() {
         if (peer.reach) return { reach: peer.reach, detail: `${target} is ${peer.reach}` };
         if (!linked(node, peer)) return { reach: "disconnected", detail: "This machine is not connected." };
         try {
-          return { reach: "ready", status: await call(target, (to) => to.owner.status(request, id)) };
+          const arrives = holding;
+          const status = await call(target, (to) => to.owner.status(request, id));
+          await arrives;
+          return { reach: "ready", status };
         } catch {
           return { reach: "stale", detail: "It did not answer." };
         }
@@ -141,7 +153,10 @@ function makeNetwork() {
         return to.owner.configure(structuredClone(request), id);
       }),
       workHolders: memoryHolders(),
-      placedWork: async () => node.placed,
+      placedWork: async (repositoryKeys) => {
+        node.placedReads += 1;
+        return node.placed.filter((work) => repositoryKeys.includes(work.repositoryKey));
+      },
       now: () => now,
       onError: () => undefined,
     });
@@ -156,6 +171,16 @@ function makeNetwork() {
     at,
     quiet,
     loseReplies,
+    messages: () => messages,
+    /** Holds back the answers to status requests made during `run`. */
+    async holdStatus(run: () => void): Promise<() => void> {
+      let release = () => {};
+      holding = new Promise<void>((resolve) => { release = resolve; });
+      run();
+      await quiet();
+      holding = undefined;
+      return release;
+    },
     tick: () => { now += 1_000; },
     limit: (id: string) => factoryFleetSpendLimit(at(id).state, { projectKey: at(id).checkout ?? "" }, id) ?? 0,
     async setUp(from: string, change: Partial<Parameters<FactoryFleetOwner["setWorkflow"]>[0]> = {}) {
@@ -320,6 +345,59 @@ describe("one shared project across machines", () => {
     expect([net.limit(M4), net.limit(M2)]).toEqual([20, 20]);
   });
 
+  it("changes no machine when one that leaves the project cannot confirm", async () => {
+    const net = makeNetwork();
+    await net.setUp(M4);
+    net.at(M5).online = false;
+    net.tick();
+    const before = net.at(M2).state.fleet;
+    const result = await net.setUp(M4, { members: [M4] });
+    expect(result).toMatchObject({ ok: false, hosts: [{ instanceId: M5, ok: false }] });
+    expect(net.at(M2).state.fleet).toEqual(before);
+    expect(net.limit(M2)).toBe(10);
+  });
+
+  it("does not repeat its rounds while another machine also believes that it coordinates", async () => {
+    const net = makeNetwork();
+    await net.setUp(M4);
+    // M2 heard of a handover that M4 has not heard of, and no member can hold a budget.
+    for (const id of [M4, M2, M5]) net.at(id).state = { ...net.at(id).state, enrollment: { ...net.at(id).state.enrollment!, dailySpendUsd: 0 } };
+    net.at(M2).pin = { host: M2, epoch: 2 };
+    for (const id of [M4, M2, M5]) await net.at(id).owner.runBudgets(REPO);
+    await net.quiet();
+    const before = net.messages();
+    await net.at(M4).owner.runBudgets(REPO);
+    await net.quiet();
+    expect(net.messages() - before).toBeLessThanOrEqual(12);
+  });
+
+  it("keeps the newest answer when an older one arrives after it", async () => {
+    const net = makeNetwork();
+    await net.setUp(M4);
+    let early: Promise<unknown> = Promise.resolve();
+    const release = await net.holdStatus(() => { early = net.at(M4).owner.snapshot([REPO]); });
+    net.tick();
+    net.at(M5).spent = 7;
+    await net.at(M4).owner.runBudgets(REPO);
+    release();
+    await early;
+    net.at(M5).online = false;
+    const view = await net.at(M4).owner.snapshot([REPO]);
+    const m5 = view.hosts.find((host) => host.instanceId === M5)!.status!.projects[0]!;
+    expect(m5.spend.usedUsd).toBe(7);
+  });
+
+  it("still says which settings a machine lacks after a budget round read it", async () => {
+    const net = makeNetwork();
+    await net.setUp(M4, { grants: ["track_project", "repair_push"] });
+    await net.at(M4).owner.snapshot([REPO]);
+    await net.at(M4).owner.runBudgets(REPO);
+    net.at(M5).online = false;
+    const view = await net.at(M4).owner.snapshot([REPO]);
+    const m5 = view.hosts.find((host) => host.instanceId === M5)!.status!.projects[0]!;
+    expect(m5.settings?.remaining.map((entry) => entry.grant)).toEqual(["repair_push"]);
+  });
+
   it("changes availability only for a manager who saw the current plan", async () => {
     const net = makeNetwork();
     const plan = { ...defaultFactoryAvailabilityPlan(), mode: "draining" as const };
@@ -412,12 +490,32 @@ describe("which machine holds an item", () => {
 
   it("tells a machine that joins later, including work from before the project was shared", async () => {
     const net = makeNetwork();
-    net.at(M4).placed = [{ workItemKey: ITEM, holderInstanceId: M4 }];
+    net.at(M4).placed = [{ repositoryKey: REPO, workItemKey: ITEM, holderInstanceId: M4 }];
     await net.setUp(M4, { members: [M4, M2] });
     expect(net.at(M2).owner.workHolders.placedByOther(REPO, ITEM)).toEqual({ instanceId: M4 });
     net.tick();
     await net.setUp(M4, { members: [M4, M2, M5] });
     expect(net.at(M5).owner.workHolders.placedByOther(REPO, ITEM)).toEqual({ instanceId: M4 });
+  });
+
+  it.each([1, 10, 20])("looks for its own placed work once when a machine connects, with %i shared projects", async (count) => {
+    const net = makeNetwork();
+    await net.setUp(M4);
+    const keys = Array.from({ length: count }, (_, index) => index ? `${REPO}-${index}` : REPO);
+    const { fleet } = net.at(M4).state;
+    const record = fleet![REPO]!;
+    net.at(M4).state = {
+      ...net.at(M4).state,
+      fleet: Object.fromEntries(keys.map((repositoryKey) =>
+        [repositoryKey, { ...record, workflow: { ...record.workflow, repositoryKey } }])),
+    };
+    net.at(M4).placed = keys.map((repositoryKey) => ({ repositoryKey, workItemKey: ITEM, holderInstanceId: M4 }));
+    net.at(M4).placedReads = 0;
+    await net.at(M4).owner.syncPeer(M2);
+    expect(net.at(M4).placedReads).toBe(1);
+    for (const key of keys) {
+      expect(net.at(M2).owner.workHolders.placedByOther(key, ITEM)).toEqual({ instanceId: M4 });
+    }
   });
 
   it("accepts entries only from members and managers of a shared project", async () => {

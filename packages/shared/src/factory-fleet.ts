@@ -113,7 +113,12 @@ export type FactoryPeerConfigureRequest =
     expectedRevision: number;
     plan: Omit<FactoryAvailabilityPlan, "revision" | "updatedAt">;
   }
-  | { operation: "workflow"; workflow: FactoryFleetWorkflow }
+  | {
+    operation: "workflow";
+    workflow: FactoryFleetWorkflow;
+    /** Asks a coordinator to divide the budget again although it has this workflow already. */
+    announce?: boolean;
+  }
   /** Which machine holds each item, so a later coordinator does not start it again. */
   | { operation: "holders"; repositoryKey: string; holders: FactoryWorkHolder[] }
   | {

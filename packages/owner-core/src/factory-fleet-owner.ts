@@ -41,6 +41,7 @@ import {
   type FactoryPlacedWork,
   type FactoryWorkHolderStore,
 } from "./factory-work-holders";
+import { mapLimited } from "./map-limited";
 
 /** Authorities that can be taken back without stopping work that is already running. */
 export const WITHDRAWABLE_FACTORY_GRANTS = [
@@ -101,12 +102,11 @@ export interface FactoryFleetOwnerPorts {
   configurePeer(instanceId: string, request: FactoryPeerConfigureRequest): Promise<FactoryPeerConfigureResponse>;
   workHolders: FactoryWorkHolderStore;
   /** Items this instance's own Factory has already placed. */
-  placedWork(repositoryKey: string): Promise<FactoryPlacedWork[]>;
+  placedWork(repositoryKeys: readonly string[]): Promise<FactoryPlacedWork[]>;
   now(): number;
   onError(message: string, error: unknown): void;
 }
 
-const STATUS_CONCURRENCY = 4;
 const WITHOUT_ANSWER = "This machine did not answer.";
 
 function text(error: unknown): string {
@@ -121,14 +121,6 @@ function utcDay(now: number): string {
   return new Date(now).toISOString().slice(0, 10);
 }
 
-async function mapLimited<T, R>(items: readonly T[], run: (item: T) => Promise<R>): Promise<R[]> {
-  const results: R[] = [];
-  for (let offset = 0; offset < items.length; offset += STATUS_CONCURRENCY) {
-    results.push(...await Promise.all(items.slice(offset, offset + STATUS_CONCURRENCY).map(run)));
-  }
-  return results;
-}
-
 /**
  * One instance's part in a shared Factory project: it answers for its own
  * checkouts, carries requests to the other machines, and divides the project's
@@ -138,7 +130,14 @@ async function mapLimited<T, R>(items: readonly T[], run: (item: T) => Promise<R
  */
 export function createFactoryFleetOwner(ports: FactoryFleetOwnerPorts) {
   const chains = new Map<string, Promise<unknown>>();
-  const seen = new Map<string, { at: number; status: FactoryPeerStatusResponse }>();
+  /** The last answer of each machine. `order` is that of the request, so a late answer replaces nothing newer. */
+  const seen = new Map<string, {
+    order: number;
+    at: number;
+    status: FactoryPeerStatusResponse;
+    projects: Map<string, { order: number; project?: FactoryFleetProjectStatus }>;
+  }>();
+  let lastRead = 0;
   const reads = new Map<string, Promise<FactoryFleetPeerRead>>();
   const settingsErrors = new Map<string, string>();
   /** `instanceId repositoryKey` pairs whose owner answered that it has neither checkout nor record. */
@@ -386,12 +385,46 @@ export function createFactoryFleetOwner(ports: FactoryFleetOwnerPorts) {
     if (request.operation === "share") return await configureShare(request, callerId);
     if (request.operation === "holders") return configureHolders(request.repositoryKey, request.holders, callerId);
     const { repositoryKey } = request.workflow;
-    const before = recordFor(repositoryKey)?.workflow;
+    const before = recordFor(repositoryKey);
     const answer = await configureWorkflow(request.workflow, callerId);
-    if (answer.ok) runBudgets(repositoryKey);
-    const after = recordFor(repositoryKey)?.workflow;
-    if (after && (!before || factoryFleetWorkflowKey(before) !== factoryFleetWorkflowKey(after))) offerWork(repositoryKey);
+    const after = recordFor(repositoryKey);
+    const changed = !!after
+      && (!before || factoryFleetWorkflowKey(before.workflow) !== factoryFleetWorkflowKey(after.workflow));
+    // A round repeats the workflow to machines without a share. If that started a round here too,
+    // two instances that both believe they coordinate would answer each other without end.
+    if (answer.ok && (changed || request.announce || before?.ownerProjectKey !== after?.ownerProjectKey)) {
+      runBudgets(repositoryKey);
+    }
+    if (changed) offerWork(repositoryKey);
     return answer;
+  }
+
+  function remember(
+    instanceId: string, request: FactoryPeerStatusRequest, status: FactoryPeerStatusResponse, order: number,
+  ): void {
+    const last = seen.get(instanceId);
+    const projects = new Map(last?.projects);
+    for (const repositoryKey of request.repositoryKeys) {
+      const known = projects.get(repositoryKey);
+      if (known && known.order > order) continue;
+      let project = status.projects.find((entry) => entry.repositoryKey === repositoryKey);
+      if (project) absent.delete(`${instanceId} ${repositoryKey}`);
+      else absent.add(`${instanceId} ${repositoryKey}`);
+      // A budget round does not ask for the settings, so the ones read for the same workflow stay known.
+      if (project?.desired && !request.includeSettings && known?.project?.settings && known.project.desired
+        && factoryFleetWorkflowKey(known.project.desired) === factoryFleetWorkflowKey(project.desired)) {
+        project = { ...project, settings: known.project.settings };
+      }
+      projects.delete(repositoryKey);
+      projects.set(repositoryKey, { order, ...(project ? { project } : {}) });
+    }
+    const kept = [...projects].slice(-MAX_FACTORY_FLEET_REPOSITORIES);
+    const newest = last && last.order > order ? last : { order, at: ports.now(), status };
+    seen.set(instanceId, {
+      ...newest,
+      status: { ...newest.status, projects: kept.map(([, entry]) => entry.project).filter((project) => project !== undefined) },
+      projects: new Map(kept),
+    });
   }
 
   async function readPeer(instanceId: string, request: FactoryPeerStatusRequest): Promise<FactoryFleetPeerRead> {
@@ -399,21 +432,10 @@ export function createFactoryFleetOwner(ports: FactoryFleetOwnerPorts) {
     const key = JSON.stringify([instanceId, request]);
     const active = reads.get(key);
     if (active) return await active;
+    lastRead += 1;
+    const order = lastRead;
     const read = ports.readPeer(instanceId, request).then((answer) => {
-      if (answer.reach !== "ready") return answer;
-      const known = new Map(seen.get(instanceId)?.status.projects.map((project) => [project.repositoryKey, project]));
-      for (const repositoryKey of request.repositoryKeys) {
-        known.delete(repositoryKey);
-        absent.add(`${instanceId} ${repositoryKey}`);
-      }
-      for (const project of answer.status.projects) {
-        known.set(project.repositoryKey, project);
-        absent.delete(`${instanceId} ${project.repositoryKey}`);
-      }
-      seen.set(instanceId, {
-        at: ports.now(),
-        status: { ...answer.status, projects: [...known.values()].slice(-MAX_FACTORY_FLEET_REPOSITORIES) },
-      });
+      if (answer.reach === "ready") remember(instanceId, request, answer.status, order);
       return answer;
     });
     reads.set(key, read);
@@ -453,7 +475,7 @@ export function createFactoryFleetOwner(ports: FactoryFleetOwnerPorts) {
       const answer = await ports.configurePeer(instanceId, { operation: "holders", repositoryKey, holders });
       return answer.ok || answer.reason !== "stale";
     },
-    placedWork: (repositoryKey) => ports.placedWork(repositoryKey),
+    placedWork: (repositoryKeys) => ports.placedWork(repositoryKeys),
     now: () => ports.now(),
     onError: (message, error) => ports.onError(message, error),
   });
@@ -560,10 +582,8 @@ export function createFactoryFleetOwner(ports: FactoryFleetOwnerPorts) {
   /** A changed workflow can bring in machines that have not heard which items are already placed. */
   function offerWork(repositoryKey: string): void {
     const members = recordFor(repositoryKey)?.workflow.members ?? [];
-    for (const { instanceId } of involvedPeers(repositoryKey, members)) {
-      void workHolders.offer(instanceId, repositoryKey)
-        .catch((error: unknown) => ports.onError("Factory work holders were not offered", error));
-    }
+    void workHolders.offer(involvedPeers(repositoryKey, members).map((peer) => peer.instanceId), [repositoryKey])
+      .catch((error: unknown) => ports.onError("Factory work holders were not offered", error));
   }
 
   /** The local operator's change. Machines that leave hear it first, because their share must come back. */
@@ -608,6 +628,20 @@ export function createFactoryFleetOwner(ports: FactoryFleetOwnerPorts) {
     };
     const leaving = (newest?.members ?? []).filter((id) => id !== me.instanceId
       && !workflow.members.includes(id) && !input.forget?.includes(id));
+    // One machine that cannot confirm stops the change, so the others must not have made it already.
+    const silent = leaving.filter((id) => reached.get(id)?.reach !== "ready");
+    if (silent.length) {
+      return {
+        ok: false, detail: "A machine that leaves the project has to confirm first.",
+        hosts: silent.map((instanceId) => {
+          const read = reached.get(instanceId);
+          return {
+            instanceId, label: labelFor(instanceId), ok: false,
+            detail: read && read.reach !== "ready" ? read.detail : WITHOUT_ANSWER,
+          };
+        }),
+      };
+    }
     const left = await Promise.all(leaving.map(tell));
     if (left.some((host) => !host.ok)) {
       return { ok: false, detail: "A machine that leaves the project has to confirm first.", hosts: left };
@@ -667,11 +701,14 @@ export function createFactoryFleetOwner(ports: FactoryFleetOwnerPorts) {
       if (order > 0) await configureWorkflow(theirs!, instanceId);
       const current = recordFor(repositoryKey)?.workflow;
       if (current && (order < 0 || announce) && involvedPeers(repositoryKey, current.members).some((entry) => entry.instanceId === instanceId)) {
-        await ports.configurePeer(instanceId, { operation: "workflow", workflow: current }).catch(() => undefined);
+        await ports.configurePeer(instanceId, {
+          operation: "workflow", workflow: current, ...(announce ? { announce } : {}),
+        }).catch(() => undefined);
       }
       runBudgets(repositoryKey);
-      await workHolders.offer(instanceId, repositoryKey);
     });
+    // Once for all projects, because finding this machine's own work lists every local checkout.
+    await workHolders.offer([instanceId], repositoryKeys);
   }
 
   async function snapshot(repositoryKeys: readonly string[]): Promise<FactoryFleetSnapshot> {

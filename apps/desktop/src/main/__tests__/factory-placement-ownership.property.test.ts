@@ -223,6 +223,68 @@ describe("Factory placement machine states", () => {
     expect(asked).toBe(1);
   });
 
+  it("asks a machine that does not report its availability once for a burst of items", async () => {
+    let asked = 0;
+    const fleet = makeFleet([connected], {
+      readPeerAvailability: async () => {
+        asked += 1;
+        throw federationError("timeout");
+      },
+    });
+    for (let index = 0; index < 5; index += 1) {
+      const host = (await fleet.service.listPlacementHosts(PROJECT)).find((entry) => entry.instanceId === M2);
+      expect(host?.availability?.state).toBe("draining");
+    }
+    expect(asked).toBe(1);
+  });
+
+  it("asks a machine that does not confirm dispatches once for a burst of items", async () => {
+    let asked = 0;
+    const fleet = makeFleet([connected], {
+      dispatchIntents: {
+        read: (projectKey, issueId) => ({
+          projectKey, issueId, dispatchKey: `key-${issueId}`, hostInstanceId: M2, action: "dispatch_implement",
+          workMode: "worktree", settleable: true,
+        }) as never,
+        save: () => undefined,
+        clear: () => undefined,
+      },
+      settleRemoteDispatch: async () => {
+        asked += 1;
+        throw federationError("timeout");
+      },
+    });
+    for (let index = 0; index < 5; index += 1) {
+      expect(await fleet.service.dispatchThread(dispatchInput(makeIssue({ id: `item-${index}` }))))
+        .toMatchObject({ placed: false, blockReason: "dispatch_unconfirmed" });
+    }
+    expect(asked).toBe(1);
+  });
+
+  it("asks again after the clock was set back", async () => {
+    let at = 1_790_000_000_000;
+    const asked = { project: 0, load: 0, availability: 0 };
+    const fleet = makeFleet([connected], {
+      now: () => at,
+      discoverPeerProject: async () => {
+        asked.project += 1;
+        return { ownerProjectKey: "directory:/repos/m2" };
+      },
+      probePeerLoadStatus: async () => {
+        asked.load += 1;
+        return undefined;
+      },
+      readPeerAvailability: async () => {
+        asked.availability += 1;
+        return undefined;
+      },
+    });
+    await fleet.service.listPlacementHosts(PROJECT);
+    at -= 6 * 60 * 60_000;
+    await fleet.service.listPlacementHosts(PROJECT);
+    expect(asked).toEqual({ project: 2, load: 2, availability: 2 });
+  });
+
   it("prefers the machine with more measured memory", async () => {
     const memory: Record<string, number> = { [M2]: 40, [M5]: 90 };
     const fleet = makeFleet([

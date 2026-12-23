@@ -1,4 +1,5 @@
 import type { FederationConnectionState, FederationPeerRole } from "./contracts/federation";
+import { parseThreadUrl } from "./contracts/thread-link";
 import type { ResolvedFactoryAvailability } from "./factory-availability";
 
 export const FACTORY_EXECUTION_TARGETS = [
@@ -154,6 +155,18 @@ export interface FactoryExecutionLease {
   leaseExpiresAt: number;
   /** Optional physical-machine CPU checkout requestId associated with this lease. */
   cpuCheckoutRequestId?: string;
+}
+
+/**
+ * The machine that has a thread, or undefined for this one. A lease follows the latest step,
+ * which can be a review on another machine, so it counts only when it is for the same thread.
+ */
+export function factoryThreadHost(
+  threadRef: string,
+  lease: Pick<FactoryExecutionLease, "hostInstanceId" | "threadRef"> | undefined,
+): string | undefined {
+  return parseThreadUrl(threadRef)?.instanceId
+    ?? (lease?.threadRef === threadRef ? lease.hostInstanceId : undefined);
 }
 
 export type FactoryLeaseReclaimDisposition =

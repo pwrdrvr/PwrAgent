@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { factoryOpenPrAuthority, resolveEffectiveProjectWorkflow } from "@pwragent/shared/factory-workflow";
 import { createFactoryRemoteDispatch } from "./factory/factory-peer-dispatch";
 import { createFactoryDispatchHost } from "./factory/factory-dispatch-host";
-import { createFactoryHeldWork } from "./factory/factory-held-work";
+import { createFactoryHeldWork, factoryProjectKeysHere } from "./factory/factory-held-work";
 import { createDesktopFactoryFleet } from "./factory/factory-fleet-wiring";
 import { createFactoryFleetCommands } from "./factory/factory-fleet-command";
 import type { FactoryDispatchOwner } from "@pwragent/owner-core/factory-dispatch-owner";
@@ -1821,7 +1821,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     settings: getDesktopSettingsService(),
     spend: { used: (projectKey, day) => createFactoryLaunchSpendStorage().used(projectKey, day) },
     workHolders: createFactoryWorkHolderStorage(),
-    placedWork: async (repositoryKey) => await heldWork.placedWork(repositoryKey),
+    placedWork: async (repositoryKeys) => await heldWork.placedWork(repositoryKeys),
     localLabel: () => getDesktopConfigStore().read("federation").instanceLabel?.trim()
       || resolveDeliveryLoopHostLabel() || "This machine",
     leaseHeld: factoryLeaseHeld,
@@ -3157,15 +3157,14 @@ function requireFactoryFleet(): FactoryFleetOwner {
 }
 
 function factoryHeldWork(
-  service: Pick<ReturnType<typeof getDesktopAppServerService>, "listFactoryProjects">,
+  service: Pick<ReturnType<typeof getDesktopAppServerService>, "listLocalFactoryProjects">,
   localInstanceId: () => string | undefined,
 ) {
   return createFactoryHeldWork({
     localInstanceId,
-    projectKeys: async (repositoryKey) => (await service.listFactoryProjects(true))
-      .filter((project) => project.repositoryKey === repositoryKey)
-      .map((project) => project.key),
+    projectKeys: async (repositoryKeys) => await factoryProjectKeysHere(service, repositoryKeys),
     listIssues: (projectKey) => createFactoryDeliveryLoopStorage().listIssues(projectKey),
+    readIssue: (projectKey, issueId) => createFactoryDeliveryLoopStorage().readIssue(projectKey, issueId),
   });
 }
 

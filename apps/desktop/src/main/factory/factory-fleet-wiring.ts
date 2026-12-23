@@ -150,7 +150,7 @@ export function createDesktopFactoryFleet(deps: DesktopFactoryFleetDeps): Factor
       return parseFactoryPeerConfigureResponse(await backend.configureFactoryPeer(request));
     },
     workHolders: deps.workHolders,
-    placedWork: async (repositoryKey) => await deps.placedWork(repositoryKey),
+    placedWork: async (repositoryKeys) => await deps.placedWork(repositoryKeys),
     now: () => deps.now(),
     onError: (message, error) => deps.onError(message, error),
   });

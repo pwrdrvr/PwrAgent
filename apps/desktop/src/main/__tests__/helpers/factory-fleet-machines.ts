@@ -271,8 +271,9 @@ tracked = true
 
     const heldWork = createFactoryHeldWork({
       localInstanceId: () => id,
-      projectKeys: async (repositoryKey) => repositoryKey === REPO ? [projectKey] : [],
+      projectKeys: async (repositoryKeys) => repositoryKeys.includes(REPO) ? [{ repositoryKey: REPO, projectKey }] : [],
       listIssues: () => [...issues.values()],
+      readIssue: (_projectKey, issueId) => [...issues.values()].find((issue) => issue.id === issueId),
     });
     const spendStore = new SqliteFactoryLaunchSpendStore(db);
     const service = {
@@ -297,7 +298,7 @@ tracked = true
       settings: { writeConfigPatchTargeted: async ({ factory: patch }: { factory: Record<string, unknown> }) => { await write(patch); } } as never,
       spend: { used: (key, day) => spendStore.used(key, day) },
       workHolders: new SqliteFactoryWorkHolderStore(db),
-      placedWork: async (repositoryKey) => await heldWork.placedWork(repositoryKey),
+      placedWork: async (repositoryKeys) => await heldWork.placedWork(repositoryKeys),
       localLabel: () => spec.label,
       leaseHeld: () => state.leaseHeld,
       isOnBattery: () => state.onBattery,

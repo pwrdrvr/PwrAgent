@@ -1572,6 +1572,16 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
           ...(result.blockDetail ? { blockDetail: result.blockDetail } : {}),
           ...(result.explanations ? { explanations: result.explanations } : {}),
           ...(result.heldBy ? { heldBy: result.heldBy } : {}),
+          // An earlier dispatch was confirmed. Saving it is all that this check does for the item.
+          ...(result.dispatchKey ? { dispatchKey: result.dispatchKey } : {}),
+          ...(result.recoveredOwningThread
+            ? {
+              owningThreadId: result.recoveredOwningThread.threadId,
+              ...(result.recoveredOwningThread.worktreePath
+                ? { owningWorktreePath: result.recoveredOwningThread.worktreePath }
+                : {}),
+            }
+            : {}),
         };
       }
       if (!result.threadId) {
@@ -1589,14 +1599,6 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
         ...(result.refineryEpoch !== undefined ? { refineryEpoch: result.refineryEpoch } : {}),
         ...(result.dispatchKey ? { dispatchKey: result.dispatchKey } : {}),
         ...(result.explanations ? { explanations: result.explanations } : {}),
-        ...(!isWorktreeAction && result.recoveredOwningThread
-          ? {
-            owningThreadId: result.recoveredOwningThread.threadId,
-            ...(result.recoveredOwningThread.worktreePath
-              ? { owningWorktreePath: result.recoveredOwningThread.worktreePath }
-              : {}),
-          }
-          : {}),
         ...(isWorktreeAction ? { owningThreadId: result.threadId } : {}),
         ...(isWorktreeAction && (result.worktreePath ?? existingWorktreePath)
           ? { owningWorktreePath: result.worktreePath ?? existingWorktreePath }

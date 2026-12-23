@@ -2,6 +2,7 @@ import {
   MAX_FACTORY_WORK_HOLDERS,
   type FactoryWorkHolder,
 } from "@pwragent/shared/factory-dispatch";
+import { mapLimited } from "./map-limited";
 
 export interface FactoryWorkHolderStore {
   read(repositoryKey: string, workItemKey: string): FactoryWorkHolder | undefined;
@@ -12,6 +13,7 @@ export interface FactoryWorkHolderStore {
 }
 
 export interface FactoryPlacedWork {
+  repositoryKey: string;
   workItemKey: string;
   holderInstanceId: string;
   holderLabel?: string;
@@ -27,8 +29,8 @@ export interface FactoryWorkHoldersPorts {
   audience(repositoryKey: string): string[];
   /** False when the machine cannot store them yet. */
   send(instanceId: string, repositoryKey: string, holders: FactoryWorkHolder[]): Promise<boolean>;
-  /** Items this instance placed before the project was shared. */
-  placedWork(repositoryKey: string): Promise<FactoryPlacedWork[]>;
+  /** Items this instance placed before the projects were shared. */
+  placedWork(repositoryKeys: readonly string[]): Promise<FactoryPlacedWork[]>;
   now(): number;
   onError(message: string, error: unknown): void;
 }
@@ -45,18 +47,43 @@ const CLOCK_TOLERANCE_MS = 24 * 60 * 60_000;
 export function createFactoryWorkHolders(ports: FactoryWorkHoldersPorts) {
   /** `instanceId repositoryKey` pairs that may have missed an entry. */
   const behind = new Set<string>();
+  /** Entries by item that wait for the one request in flight to the same pair. */
+  const sending = new Map<string, { waiting: Map<string, FactoryWorkHolder>; done: Promise<void> }>();
 
-  async function send(instanceId: string, repositoryKey: string, holders: FactoryWorkHolder[]): Promise<void> {
+  /** Sends one request at a time, so an answer can only settle the entries of its own request. */
+  function send(instanceId: string, repositoryKey: string, holders: readonly FactoryWorkHolder[]): Promise<void> {
     const key = `${instanceId} ${repositoryKey}`;
-    const entries = behind.has(key) ? ports.store.list(repositoryKey, MAX_FACTORY_WORK_HOLDERS) : holders;
-    if (!entries.length) return;
-    try {
-      if (await ports.send(instanceId, repositoryKey, entries)) behind.delete(key);
-      else behind.add(key);
-    } catch (error) {
-      behind.add(key);
-      ports.onError("Factory work holders were not delivered", error);
+    const active = sending.get(key);
+    if (active) {
+      for (const holder of holders) active.waiting.set(holder.workItemKey, holder);
+      return active.done;
     }
+    const lane = { waiting: new Map(holders.map((holder) => [holder.workItemKey, holder])), done: Promise.resolve() };
+    sending.set(key, lane);
+    lane.done = (async () => {
+      try {
+        let tried = false;
+        // After a failure only a new entry or offer is worth another request.
+        while (lane.waiting.size || (behind.has(key) && !tried)) {
+          const all = behind.delete(key);
+          const entries = all ? ports.store.list(repositoryKey, MAX_FACTORY_WORK_HOLDERS) : [...lane.waiting.values()];
+          lane.waiting.clear();
+          tried = false;
+          if (!entries.length) continue;
+          const accepted = await ports.send(instanceId, repositoryKey, entries).catch((error: unknown) => {
+            ports.onError("Factory work holders were not delivered", error);
+            return false;
+          });
+          if (accepted) continue;
+          // An offer that arrived meanwhile asks for one more request.
+          tried = !behind.has(key);
+          behind.add(key);
+        }
+      } finally {
+        sending.delete(key);
+      }
+    })();
+    return lane.done;
   }
 
   function publish(holder: FactoryWorkHolder): void {
@@ -74,15 +101,16 @@ export function createFactoryWorkHolders(ports: FactoryWorkHoldersPorts) {
     };
   }
 
-  /** Records work placed before the project was shared. A known item writes nothing. */
-  async function adoptPlacedWork(repositoryKey: string): Promise<void> {
+  /** Records work placed before the projects were shared. A known item writes nothing. */
+  async function adoptPlacedWork(repositoryKeys: readonly string[]): Promise<void> {
     const me = ports.localId();
-    if (!me || !ports.isShared(repositoryKey)) return;
-    const placed = await ports.placedWork(repositoryKey);
+    const shared = repositoryKeys.filter((repositoryKey) => ports.isShared(repositoryKey));
+    if (!me || !shared.length) return;
+    const placed = await ports.placedWork(shared);
     ports.store.merge(placed
-      .filter((work) => !ports.store.read(repositoryKey, work.workItemKey))
+      .filter((work) => !ports.store.read(work.repositoryKey, work.workItemKey))
       .map((work): FactoryWorkHolder => ({
-        repositoryKey,
+        repositoryKey: work.repositoryKey,
         workItemKey: work.workItemKey,
         holderInstanceId: work.holderInstanceId,
         ...(work.holderLabel ? { holderLabel: work.holderLabel } : {}),
@@ -111,6 +139,18 @@ export function createFactoryWorkHolders(ports: FactoryWorkHoldersPorts) {
       publish({ ...input, coordinatorId: me, ...stamp(known, input.refineryEpoch) });
     },
 
+    /**
+     * The machine runs the item for this coordinator now, whoever placed it there first.
+     * An earlier coordinator that learns its own dispatch never started can then no longer withdraw the record.
+     */
+    confirm(repositoryKey: string, workItemKey: string, holderInstanceId: string, refineryEpoch: number): void {
+      const me = ports.localId();
+      const known = ports.store.read(repositoryKey, workItemKey);
+      if (!me || !ports.isShared(repositoryKey)) return;
+      if (known?.holderInstanceId !== holderInstanceId || known.coordinatorId === me) return;
+      publish({ ...known, coordinatorId: me, ...stamp(known, refineryEpoch) });
+    },
+
     /** Withdraws this instance's own claim after proof that the machine never started the item. */
     release(repositoryKey: string, workItemKey: string, holderInstanceId: string): void {
       const me = ports.localId();
@@ -125,12 +165,15 @@ export function createFactoryWorkHolders(ports: FactoryWorkHoldersPorts) {
       ports.store.merge(holders.filter((holder) => holder.updatedAt <= latest), ports.now());
     },
 
-    /** Everything known about one project, for a machine that may have missed some of it. */
-    async offer(instanceId: string, repositoryKey: string): Promise<void> {
-      await adoptPlacedWork(repositoryKey);
-      if (!ports.audience(repositoryKey).includes(instanceId)) return;
-      behind.add(`${instanceId} ${repositoryKey}`);
-      await send(instanceId, repositoryKey, []);
+    /** Everything known about the projects, for machines that may have missed some of it. */
+    async offer(instanceIds: readonly string[], repositoryKeys: readonly string[]): Promise<void> {
+      await adoptPlacedWork(repositoryKeys);
+      // Each machine has its own queue, so a slow one does not hold back the others.
+      await Promise.all(instanceIds.map(async (instanceId) => await mapLimited(repositoryKeys, async (repositoryKey) => {
+        if (!ports.audience(repositoryKey).includes(instanceId)) return;
+        behind.add(`${instanceId} ${repositoryKey}`);
+        await send(instanceId, repositoryKey, []);
+      })));
     },
   };
 }

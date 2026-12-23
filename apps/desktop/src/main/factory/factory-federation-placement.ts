@@ -44,6 +44,7 @@ import {
   type FactoryPeerDispatchResponse,
 } from "@pwragent/shared/factory-dispatch";
 import { FACTORY_FEDERATION_V3_CAPABILITY } from "@pwragent/shared/factory-fleet";
+import { factoryThreadHost } from "@pwragent/shared/factory-placement";
 import type { ObservedDeliveryLoopTaskStatus } from "./factory-delivery-loop-github";
 import { hasFederationErrorCode } from "../federation/federation-rpc";
 import { isMissingOrArchivedThreadError } from "./factory-delivery-loop-wiring";
@@ -199,7 +200,7 @@ export interface FactoryFederationPlacementDeps {
   }>;
   dispatchIntents?: FactoryDispatchIntentStore;
   /** Which machine holds each item of a project that several machines share. */
-  workHolders?: Pick<FactoryWorkHolders, "placedByOther" | "claim" | "release">;
+  workHolders?: Pick<FactoryWorkHolders, "placedByOther" | "claim" | "confirm" | "release">;
   /** The live thread on this machine that already has the item. No coordinator means this instance placed it. */
   findHeldThread?: (
     repositoryKey: string, workItemKey: string,
@@ -361,13 +362,18 @@ export function createFactoryFederationPlacementService(
   deps: FactoryFederationPlacementDeps,
 ): FactoryFederationPlacementService {
   const now = deps.now ?? Date.now;
-  const peerProjectCache = new Map<string, { expiresAt: number; lookup: PeerProjectLookup }>();
+  const peerProjectCache = new Map<string, { fetchedAt: number; ttlMs: number; lookup: PeerProjectLookup }>();
   const inFlightPeerProjects = new Map<string, Promise<PeerProjectLookup>>();
   const peerLoadCache = new Map<string, { fetchedAt: number; load?: FactoryPeerLoad }>();
   const inFlightPeerLoads = new Map<string, Promise<FactoryPeerLoad | undefined>>();
   /** Kept after a peer disconnects, so a planned departure still explains its absence. */
-  const lastPeerAvailability = new Map<string, { fetchedAt: number; snapshot?: FactoryPeerWillingness }>();
+  const lastPeerAvailability = new Map<
+    string,
+    { fetchedAt: number; snapshot?: FactoryPeerWillingness; silent?: boolean }
+  >();
   const inFlightPeerAvailability = new Map<string, Promise<ResolvedFactoryAvailability | undefined>>();
+  /** When each host last failed to say what became of a dispatch. */
+  const unconfirmedHosts = new Map<string, number>();
   /**
    * Tracks leases dispatched earlier in the same tick (before `saveIssuesBatch` commits)
    * so sequential multi-dispatch ticks spread across hosts instead of piling onto one host.
@@ -377,6 +383,12 @@ export function createFactoryFederationPlacementService(
     { projectKey: string; issueId: string; hostInstanceId: string; machineId?: string; dispatchedAt: number }
   >();
   let cpuReqSeq = 0;
+
+  /** A negative age means the clock was set back, and says nothing about how old the entry is. */
+  function isFresh(since: number, ttlMs: number): boolean {
+    const age = now() - since;
+    return age >= 0 && age < ttlMs;
+  }
 
   function activeLeaseCounts(
     projectKey: string,
@@ -399,6 +411,7 @@ export function createFactoryFederationPlacementService(
       }
     }
     for (const [key, pending] of pendingDispatchedLeases) {
+      pending.dispatchedAt = Math.min(pending.dispatchedAt, currentNow);
       if (currentNow - pending.dispatchedAt >= PENDING_LEASE_TTL_MS) {
         pendingDispatchedLeases.delete(key);
         continue;
@@ -422,7 +435,7 @@ export function createFactoryFederationPlacementService(
   ): Promise<PeerProjectLookup> {
     const cacheKey = `${instanceId}\0${repositoryKey}`;
     const cached = peerProjectCache.get(cacheKey);
-    if (cached && now() < cached.expiresAt) {
+    if (cached && isFresh(cached.fetchedAt, cached.ttlMs)) {
       return cached.lookup;
     }
     const existingInFlight = inFlightPeerProjects.get(cacheKey);
@@ -446,7 +459,7 @@ export function createFactoryFederationPlacementService(
       setBoundedCacheEntry(
         peerProjectCache,
         cacheKey,
-        { expiresAt: now() + ttlMs, lookup },
+        { fetchedAt: now(), ttlMs, lookup },
         MAX_PEER_PROJECT_CACHE_ENTRIES,
       );
       return lookup;
@@ -461,7 +474,7 @@ export function createFactoryFederationPlacementService(
   ): Promise<FactoryPeerLoad | undefined> {
     if (!probe) return undefined;
     const cached = peerLoadCache.get(instanceId);
-    if (cached && now() - cached.fetchedAt < PEER_LOAD_CACHE_TTL_MS) {
+    if (cached && isFresh(cached.fetchedAt, PEER_LOAD_CACHE_TTL_MS)) {
       return cached.load;
     }
     const existingInFlight = inFlightPeerLoads.get(instanceId);
@@ -503,8 +516,12 @@ export function createFactoryFederationPlacementService(
     const known = lastPeerAvailability.get(instanceId);
     const resolveKnown = (): ResolvedFactoryAvailability | undefined =>
       known?.snapshot ? resolveFactoryAvailability(known.snapshot, now()) : undefined;
+    const resolveSilent = (): ResolvedFactoryAvailability =>
+      resolveKnown() ?? unknownFactoryAvailability("It did not report whether it is accepting work.");
     if (!connected) return resolveKnown();
-    if (known && now() - known.fetchedAt < PEER_LOAD_CACHE_TTL_MS) return resolveKnown();
+    if (known && isFresh(known.fetchedAt, known.silent ? PEER_FAILURE_CACHE_TTL_MS : PEER_LOAD_CACHE_TTL_MS)) {
+      return known.silent ? resolveSilent() : resolveKnown();
+    }
     const existingInFlight = inFlightPeerAvailability.get(instanceId);
     if (existingInFlight) return await existingInFlight;
     const readPromise = (async () => {
@@ -518,8 +535,13 @@ export function createFactoryFederationPlacementService(
         );
         return snapshot ? resolveFactoryAvailability(snapshot, now()) : undefined;
       } catch {
-        return resolveKnown()
-          ?? unknownFactoryAvailability("It did not report whether it is accepting work.");
+        setBoundedCacheEntry(
+          lastPeerAvailability,
+          instanceId,
+          { fetchedAt: now(), silent: true, ...(known?.snapshot ? { snapshot: known.snapshot } : {}) },
+          MAX_PEER_LOAD_CACHE_ENTRIES,
+        );
+        return resolveSilent();
       } finally {
         inFlightPeerAvailability.delete(instanceId);
       }
@@ -813,9 +835,23 @@ export function createFactoryFederationPlacementService(
   ): Promise<SettledDispatch> {
     const intent = deps.dispatchIntents?.read(projectKey, issue.id);
     if (!intent || intent.dispatchKey === issue.lastDispatchKey) return { kind: "clear" };
+    const workItemKey = factoryDispatchItemKey(issue);
+    const movedTo = intent.workMode === "worktree"
+      ? deps.workHolders?.placedByOther(repositoryKey, workItemKey)
+      : undefined;
+    if (movedTo && movedTo.instanceId !== intent.hostInstanceId) {
+      // The item was taken from that machine while its answer was outstanding.
+      deps.dispatchIntents?.clear(projectKey, issue.id, intent.dispatchKey);
+      return { kind: "clear" };
+    }
     const host = intent.hostLabel ?? intent.hostInstanceId;
     let detail = `The last dispatch to ${host} was not confirmed. Waiting for that machine to answer.`;
-    if (intent.settleable && deps.settleRemoteDispatch) {
+    const silentSince = unconfirmedHosts.get(intent.hostInstanceId);
+    if (!intent.settleable || !deps.settleRemoteDispatch) {
+      detail = `The last dispatch to ${host} was not confirmed, and its PwrAgent version cannot confirm it. `
+        + "Check that machine for a thread, then take the item over from it.";
+      // A host that just failed to answer is not asked for every other item, which would hold up the whole tick.
+    } else if (silentSince === undefined || !isFresh(silentSince, PEER_FAILURE_CACHE_TTL_MS)) {
       try {
         const answer = await deps.settleRemoteDispatch(intent.hostInstanceId, intent.dispatchKey);
         if (answer.status === "started") {
@@ -832,7 +868,7 @@ export function createFactoryFederationPlacementService(
         }
         if (answer.status === "not_started" || (answer.status === "refused" && answer.reason === "key_retired")) {
           if (intent.workMode === "worktree" && !issue.owningThreadId) {
-            deps.workHolders?.release(repositoryKey, factoryDispatchItemKey(issue), intent.hostInstanceId);
+            deps.workHolders?.release(repositoryKey, workItemKey, intent.hostInstanceId);
           }
           deps.dispatchIntents?.clear(projectKey, issue.id, intent.dispatchKey);
           return { kind: "clear" };
@@ -840,10 +876,10 @@ export function createFactoryFederationPlacementService(
         if (answer.status === "in_progress") detail = `${host} is still starting this item.`;
       } catch {
         // No answer means no proof, so the item keeps waiting.
+        setBoundedCacheEntry(
+          unconfirmedHosts, intent.hostInstanceId, now(), MAX_PEER_LOAD_CACHE_ENTRIES,
+        );
       }
-    } else {
-      detail = `The last dispatch to ${host} was not confirmed, and its PwrAgent version cannot confirm it. `
-        + "Check that machine for a thread, then take the item over from it.";
     }
     if (issue.placementOverride?.takeoverFromInstanceId === intent.hostInstanceId) {
       deps.dispatchIntents?.clear(projectKey, issue.id, intent.dispatchKey);
@@ -870,7 +906,6 @@ export function createFactoryFederationPlacementService(
     const config = deps.readDeliveryLoopConfig(input.projectKey);
     const repositoryKey = (await deps.resolveRepositoryKey(input.projectKey)) ?? input.projectKey;
 
-    let recoveredOwningThread: { threadId: string; worktreePath?: string } | undefined;
     if (refinery.authorized) {
       const settled = await settlePreviousDispatch(input.projectKey, repositoryKey, input.issue);
       if (settled.kind === "blocked") {
@@ -883,6 +918,11 @@ export function createFactoryFederationPlacementService(
       }
       if (settled.kind === "started") {
         const { intent, threadId, worktreePath } = settled;
+        if (intent.workMode === "worktree") {
+          deps.workHolders?.confirm(
+            repositoryKey, factoryDispatchItemKey(input.issue), intent.hostInstanceId, refineryEpoch,
+          );
+        }
         if (intent.action === input.action.action) {
           const peer = deps.listPlacementPeers().find((entry) => entry.instanceId === intent.hostInstanceId);
           return {
@@ -898,17 +938,18 @@ export function createFactoryFederationPlacementService(
             dispatchKey: intent.dispatchKey,
           };
         }
-        // The item moved on while the reply was lost. Its builder thread still owns the checkout.
-        if (intent.workMode === "worktree" && !input.issue.owningThreadId) {
-          recoveredOwningThread = { threadId, ...(worktreePath ? { worktreePath } : {}) };
-          if (input.workMode === "worktree") {
-            input = {
-              ...input,
-              existingThreadId: threadId,
-              ...(worktreePath ? { existingWorktreePath: worktreePath } : {}),
-            };
-          }
-        }
+        // The item moved on while the reply was lost. What it left behind is saved before the next step
+        // starts, because that step replaces the intent and can itself fail.
+        return {
+          placed: false,
+          blockReason: "dispatch_unconfirmed" as const,
+          blockDetail: `${intent.hostLabel ?? intent.hostInstanceId} confirmed the previous step. `
+            + "This step starts on the next check.",
+          dispatchKey: intent.dispatchKey,
+          ...(intent.workMode === "worktree"
+            ? { recoveredOwningThread: { threadId, ...(worktreePath ? { worktreePath } : {}) } }
+            : {}),
+        };
       }
     }
 
@@ -917,8 +958,11 @@ export function createFactoryFederationPlacementService(
     const recorded = refinery.authorized && ownsWorkspace
       ? deps.workHolders?.placedByOther(repositoryKey, workItemKey)
       : undefined;
+    const knownHost = input.existingThreadId
+      ? factoryThreadHost(input.existingThreadId, input.issue.executionLease) ?? local.instanceId
+      : undefined;
     const heldHere = refinery.authorized && ownsWorkspace
-      && (recorded ? recorded.instanceId === local.instanceId : !input.existingThreadId)
+      && (recorded?.instanceId ?? knownHost ?? local.instanceId) === local.instanceId
       ? await deps.findHeldThread?.(repositoryKey, workItemKey)
       : undefined;
     // The other coordinator's announcement can have been lost. The thread it started here still counts.
@@ -926,20 +970,17 @@ export function createFactoryFederationPlacementService(
       ?? (heldHere?.coordinatorId && heldHere.coordinatorId !== local.instanceId
         ? { instanceId: local.instanceId, label: local.instanceLabel }
         : undefined);
-    const knownHost = input.existingThreadId
-      ? parseThreadUrl(input.existingThreadId)?.instanceId
-        ?? input.issue.executionLease?.hostInstanceId
-        ?? local.instanceId
-      : undefined;
     // Another coordinator placed the item since this one last did, so its record of the thread is out of date.
-    const continues = placedByOther && placedByOther.instanceId !== knownHost ? placedByOther : undefined;
+    const replacedHere = heldHere && input.existingThreadId
+      && (parseThreadUrl(input.existingThreadId)?.threadId ?? input.existingThreadId) !== heldHere.threadId;
+    const continues = placedByOther && (placedByOther.instanceId !== knownHost || replacedHere)
+      ? placedByOther
+      : undefined;
     if (continues) input = { ...input, existingThreadId: undefined, existingWorktreePath: undefined };
 
     const existingParsed = input.existingThreadId ? parseThreadUrl(input.existingThreadId) : undefined;
     const existingOwningInstanceId = continues?.instanceId
-      ?? existingParsed?.instanceId
-      ?? input.issue.executionLease?.hostInstanceId
-      ?? (input.existingThreadId ? local.instanceId : undefined);
+      ?? knownHost;
 
     const candidates = await discoverCandidates({
       projectKey: input.projectKey,
@@ -986,6 +1027,7 @@ export function createFactoryFederationPlacementService(
       const threadId = buildThreadUrl({ backend: heldHere.backend, threadId: heldHere.threadId });
       if (heldHere.action === input.action.action) {
         // The other coordinator already started this step here. Its thread is the answer.
+        deps.workHolders?.confirm(repositoryKey, workItemKey, chosen.instanceId, refineryEpoch);
         return {
           placed: true,
           threadId,
@@ -1064,6 +1106,9 @@ export function createFactoryFederationPlacementService(
         refineryEpoch,
       });
     };
+    const confirmItem = (): void => {
+      if (ownsWorkspace) deps.workHolders?.confirm(repositoryKey, workItemKey, chosen.instanceId, refineryEpoch);
+    };
     try {
       input.reserveDispatch?.();
       if (chosen.isLocal) {
@@ -1080,6 +1125,7 @@ export function createFactoryFederationPlacementService(
             ? { existingWorktreePath: input.existingWorktreePath }
             : {}),
         });
+        confirmItem();
         recordPendingDispatch();
         return {
           placed: true,
@@ -1093,7 +1139,6 @@ export function createFactoryFederationPlacementService(
           ...(cpuReservation.requestId ? { cpuCheckoutRequestId: cpuReservation.requestId } : {}),
           refineryEpoch,
           explanations: selection.explanations,
-          ...(recoveredOwningThread ? { recoveredOwningThread } : {}),
           ...(result.reusedOwningThread !== undefined ? { reusedOwningThread: result.reusedOwningThread } : {}),
         };
       }
@@ -1145,6 +1190,7 @@ export function createFactoryFederationPlacementService(
           threadId: parsedReturned?.threadId ?? remoteResult.threadId,
           instanceId: chosen.instanceId,
         });
+      confirmItem();
       recordPendingDispatch();
       return {
         placed: true,
@@ -1159,7 +1205,6 @@ export function createFactoryFederationPlacementService(
         refineryEpoch,
         explanations: selection.explanations,
         dispatchKey,
-        ...(recoveredOwningThread ? { recoveredOwningThread } : {}),
         ...(remoteResult.reusedOwningThread !== undefined
           ? { reusedOwningThread: remoteResult.reusedOwningThread }
           : {}),
@@ -1187,7 +1232,10 @@ export function createFactoryFederationPlacementService(
         };
       }
       if (intentSaved) {
-        if (!input.existingThreadId) deps.workHolders?.release(repositoryKey, workItemKey, chosen.instanceId);
+        // A read-only step never placed the item, and an item with a thread stays where that thread is.
+        if (ownsWorkspace && !input.existingThreadId && !input.issue.owningThreadId) {
+          deps.workHolders?.release(repositoryKey, workItemKey, chosen.instanceId);
+        }
         deps.dispatchIntents?.clear(input.projectKey, input.issue.id, dispatchKey);
       }
       if (error instanceof FactoryDispatchRefusedError && error.reason !== "start_failed") {

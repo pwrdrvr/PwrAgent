@@ -86,7 +86,9 @@ export function createFactoryDispatchOwner(ports: FactoryDispatchOwnerPorts) {
   }
 
   function retire(receipt: FactoryDispatchReceipt): FactoryPeerDispatchResponse {
-    const retired: FactoryDispatchReceipt = { ...receipt, state: "retired", updatedAt: ports.now() };
+    const retired: FactoryDispatchReceipt = {
+      ...receipt, state: "retired", updatedAt: Math.max(ports.now(), receipt.updatedAt),
+    };
     if (receipt.state === "reserved" && ports.store.advance("reserved", retired)) {
       return { status: "not_started" };
     }
@@ -111,6 +113,12 @@ export function createFactoryDispatchOwner(ports: FactoryDispatchOwnerPorts) {
     if (inserted) return { status: "not_started" };
     const raced = ports.store.read(coordinatorId, dispatchKey);
     return raced ? answer(raced) : { status: "not_started" };
+  }
+
+  /** Later than the item's current receipt, also after the clock was set back. */
+  function stamp(repositoryKey: string, workItemKey: string): number {
+    const latest = workItemKey ? ports.store.findWorkItem(repositoryKey, workItemKey) : undefined;
+    return Math.max(ports.now(), (latest?.updatedAt ?? 0) + 1);
   }
 
   /** The live thread that has the item on this machine, whichever coordinator placed it. */
@@ -140,6 +148,18 @@ export function createFactoryDispatchOwner(ports: FactoryDispatchOwnerPorts) {
     if (known) return replay(known);
     const refusal = await ports.authorize(coordinatorId, request);
     if (refusal) return { status: "refused", ...refusal };
+    // Only an isolated checkout is owned by one item. Read-only runs may repeat.
+    const workItemKey = request.workMode === "worktree" ? request.workItemKey : "";
+    const reserved: FactoryDispatchReceipt = {
+      coordinatorId,
+      dispatchKey: request.dispatchKey,
+      repositoryKey: request.repositoryKey,
+      workItemKey,
+      action: request.action,
+      refineryEpoch: request.refineryEpoch,
+      state: "reserved",
+      updatedAt: stamp(request.repositoryKey, workItemKey),
+    };
     let { existingThread } = request;
     if (existingThread && !await ports.threadIsLive(existingThread)) {
       if (request.requireExistingThread) {
@@ -152,29 +172,22 @@ export function createFactoryDispatchOwner(ports: FactoryDispatchOwnerPorts) {
       if (held) {
         // A coordinator settles its own earlier keys first, so only another one can repeat a step unknowingly.
         if (held.action === request.action && held.coordinatorId !== coordinatorId) {
-          return {
-            status: "started",
+          // Recorded under this key too, so a coordinator that misses the answer can still ask for it.
+          const adopted: FactoryDispatchReceipt = {
+            ...reserved,
+            state: "thread",
             backend: held.backend,
             threadId: held.threadId,
             ...(held.worktreePath ? { worktreePath: held.worktreePath } : {}),
-            alreadyStarted: true,
           };
+          if (ports.store.insert(adopted)) return answer(adopted);
+          const raced = ports.store.read(coordinatorId, request.dispatchKey);
+          return raced ? replay(raced) : { status: "in_progress" };
         }
         // The next step for the item belongs in the thread and checkout it already has.
         existingThread = { backend: held.backend, threadId: held.threadId };
       }
     }
-    const reserved: FactoryDispatchReceipt = {
-      coordinatorId,
-      dispatchKey: request.dispatchKey,
-      repositoryKey: request.repositoryKey,
-      // Only an isolated checkout is owned by one item. Read-only runs may repeat.
-      workItemKey: request.workMode === "worktree" ? request.workItemKey : "",
-      action: request.action,
-      refineryEpoch: request.refineryEpoch,
-      state: "reserved",
-      updatedAt: ports.now(),
-    };
     if (!ports.store.insert(reserved)) {
       const raced = ports.store.read(coordinatorId, request.dispatchKey);
       return raced ? replay(raced) : { status: "in_progress" };
@@ -192,7 +205,7 @@ export function createFactoryDispatchOwner(ports: FactoryDispatchOwnerPorts) {
       backend: thread.backend,
       threadId: thread.threadId,
       ...(thread.worktreePath ? { worktreePath: thread.worktreePath } : {}),
-      updatedAt: ports.now(),
+      updatedAt: Math.max(ports.now(), reserved.updatedAt),
     };
     if (!ports.store.advance("reserved", recorded)) {
       return { status: "refused", reason: "key_retired", detail: "This dispatch was withdrawn before it started." };
@@ -202,7 +215,7 @@ export function createFactoryDispatchOwner(ports: FactoryDispatchOwnerPorts) {
     } catch (error) {
       // An existing thread did not change. A new one holds a checkout, so report it instead of losing it.
       if (existingThread) {
-        ports.store.advance("thread", { ...recorded, state: "retired", updatedAt: ports.now() });
+        ports.store.advance("thread", { ...recorded, state: "retired" });
         return { status: "refused", reason: "start_failed", detail: errorText(error) };
       }
     }

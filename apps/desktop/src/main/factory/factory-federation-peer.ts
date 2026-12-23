@@ -949,7 +949,11 @@ export function validateFactoryPeerConfigureRequest(raw: unknown): FactoryPeerCo
       return { operation: "availability", expectedRevision: readCount(record.expectedRevision, "expectedRevision"), plan };
     }
     case "workflow":
-      return { operation: "workflow", workflow: validateFactoryFleetWorkflow(record.workflow) };
+      return {
+        operation: "workflow",
+        workflow: validateFactoryFleetWorkflow(record.workflow),
+        ...(record.announce === true ? { announce: true } : {}),
+      };
     case "share":
       return {
         operation: "share",
