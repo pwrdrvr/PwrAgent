@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { stat } from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 
 const probeMs = 5000;
@@ -14,10 +14,16 @@ export type DormerLink =
   | { state: "outdated"; path: string };
 
 /** Fixed install locations only. A `dormer` elsewhere on PATH could be anything. */
-export function dormerPaths(platform: NodeJS.Platform = process.platform, home = homedir()): string[] {
+export function dormerPaths(
+  platform: NodeJS.Platform = process.platform, home = homedir(), localAppData = process.env.LOCALAPPDATA,
+): string[] {
   if (platform === "darwin") {
     const binary = "Applications/Dormer.app/Contents/MacOS/dormer";
     return [path.posix.join("/", binary), path.posix.join(home, binary)];
+  }
+  if (platform === "win32") {
+    // Velopack's per-user layout. `current` is always the active version.
+    return [path.win32.join(localAppData || path.win32.join(home, "AppData", "Local"), "Dormer", "current", "dormer.exe")];
   }
   return platform === "linux" ? ["/usr/bin/dormer"] : [];
 }
@@ -35,12 +41,17 @@ export function linkVersion(line: string): string | undefined {
   }
 }
 
+/** What the link process gets too: Windows cannot open sockets without `SystemRoot`. */
+export function probeEnvironment(platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {
+  return { TMPDIR: tmpdir(), ...(platform === "win32" && { SystemRoot: process.env.SystemRoot }) };
+}
+
 /** Starts one session and ends it at once. An older Dormer prints a usage error instead. */
 function greet(file: string): Promise<string | undefined> {
   return new Promise(resolve => {
     let text = "";
     const child = spawn(file, ["pwr-link"], {
-      stdio: ["pipe", "pipe", "ignore"], windowsHide: true, env: { TMPDIR: process.env.TMPDIR },
+      stdio: ["pipe", "pipe", "ignore"], windowsHide: true, cwd: tmpdir(), env: probeEnvironment(),
     });
     const finish = (line?: string) => {
       clearTimeout(timer);

@@ -2,7 +2,7 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { DormerLinkFinder, dormerPaths, linkVersion } from "../federation/dormer-link";
+import { DormerLinkFinder, dormerPaths, linkVersion, probeEnvironment } from "../federation/dormer-link";
 
 let folder = "";
 beforeEach(() => { folder = mkdtempSync(join(tmpdir(), "dormer-link-")); });
@@ -15,7 +15,20 @@ it("looks only where Dormer installs", () => {
     "/Applications/Dormer.app/Contents/MacOS/dormer", "/Users/someone/Applications/Dormer.app/Contents/MacOS/dormer",
   ]);
   expect(dormerPaths("linux", "/home/someone")).toEqual(["/usr/bin/dormer"]);
-  expect(dormerPaths("win32", "C:\\Users\\someone")).toEqual([]);
+  const windows = "C:\\Users\\someone\\AppData\\Local\\Dormer\\current\\dormer.exe";
+  expect(dormerPaths("win32", "C:\\Users\\someone", "")).toEqual([windows]);
+  expect(dormerPaths("win32", "C:\\Users\\someone", "D:\\Local")).toEqual(["D:\\Local\\Dormer\\current\\dormer.exe"]);
+  expect(dormerPaths("freebsd", "/home/someone")).toEqual([]);
+});
+
+it("keeps the one variable that Windows sockets need", () => {
+  vi.stubEnv("SystemRoot", "C:\\Windows");
+  try {
+    expect(probeEnvironment("win32")).toEqual({ TMPDIR: tmpdir(), SystemRoot: "C:\\Windows" });
+    expect(probeEnvironment("darwin")).toEqual({ TMPDIR: tmpdir() });
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });
 
 it("accepts only a greeting that offers what QUIC links need", () => {

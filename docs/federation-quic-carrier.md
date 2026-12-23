@@ -132,9 +132,10 @@ PwrAgent process runs Federation for the profile.
 Use two test profiles or machines, never a production profile.
 
 PwrAgent finds `pwr-link` in an installed Dormer that has the `dormer pwr-link`
-command. It looks in `/Applications` and `~/Applications` on macOS and at
-`/usr/bin/dormer` on Linux. Turn on **Direct connections** in Settings →
-Experimental to use it. To use your own build instead:
+command. It looks in `/Applications` and `~/Applications` on macOS, at
+`/usr/bin/dormer` on Linux, and at `%LOCALAPPDATA%\Dormer\current\dormer.exe` on
+Windows. Turn on **Direct connections** in Settings → Experimental to use it. To
+use your own build instead:
 
 1. Build `pwr-link` from the Dormer repository with
    `cargo build --release --locked -p pwr-link`.
@@ -187,7 +188,7 @@ simulated network, not measured.
 | Not run between two machines, through a NAT, over TURN, or on Linux or Windows | No claim about those |
 | `pwr-link` is not packaged with PwrAgent | It needs an installed Dormer, or a build |
 | The PwrDrvr Connect sign-in has run only against a fake service in tests | No claim about the live service |
-| No known install path for Dormer on Windows | Windows needs `quic_link_path` |
+| Dormer on Windows is found by its documented install path, but no Windows install was tried | Use `quic_link_path` if it is not found |
 
 ### Shipping `pwr-link`
 
