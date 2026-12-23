@@ -159,7 +159,9 @@ still listens on that port for that thread. Otherwise nothing is signalled. When
 the owner cannot check that a live process stopped listening, it says so. On
 Windows the helper checks the start time and ends the process through one open
 handle, because Windows soon gives a free process ID to another process. Windows
-has no `SIGTERM`, so there the server ends at once, without its own cleanup.
+has no `SIGTERM`, so there the server ends at once, without its own cleanup. The
+helper therefore also ends the processes it started: under `uvicorn --reload`, a
+child would otherwise keep serving the port.
 
 ## Wire protocol v1
 

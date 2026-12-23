@@ -18,12 +18,13 @@ describe("on this machine", () => {
   const thread = (backend: "codex" | "claude", name: string) => ({ backend, threadId: `servers-${name}-${process.pid}` });
 
   /** A real server. `inBackground` leaves it running after the shell that started it. */
-  async function serve(env: Record<string, string>, inBackground = false): Promise<{ pid: number; port: number }> {
+  async function serve(env: Record<string, string>, inBackground = false): Promise<{ pid: number; port: number; child: number }> {
     const directory = await mkdtemp(path.join(tmpdir(), "thread-servers-"));
     cleanups.push(() => rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
     await writeFile(path.join(directory, "server.cjs"), `
       const server = require("net").createServer().listen(0, "127.0.0.1", () => {
-        require("fs").writeFileSync("ready.tmp", JSON.stringify({ pid: process.pid, port: server.address().port }));
+        const child = require("child_process").spawn(process.execPath, ["-e", "setTimeout(() => {}, 20000)"], { stdio: "ignore", windowsHide: true });
+        require("fs").writeFileSync("ready.tmp", JSON.stringify({ pid: process.pid, port: server.address().port, child: child.pid }));
         require("fs").renameSync("ready.tmp", "ready");
       });
       setTimeout(() => process.exit(), 20000);`);
@@ -36,8 +37,8 @@ describe("on this machine", () => {
     });
     if (inBackground) await new Promise((resolve) => { child.once("close", resolve); });
     const ready = await vi.waitFor(async () =>
-      JSON.parse(await readFile(path.join(directory, "ready"), "utf8")) as { pid: number; port: number }, { timeout: 4000 });
-    cleanups.push(() => { try { process.kill(ready.pid, "SIGKILL"); } catch { /* It has exited. */ } });
+      JSON.parse(await readFile(path.join(directory, "ready"), "utf8")) as { pid: number; port: number; child: number }, { timeout: 4000 });
+    for (const pid of [ready.pid, ready.child]) cleanups.push(() => { try { process.kill(pid, "SIGKILL"); } catch { /* It has exited. */ } });
     return ready;
   }
 
@@ -60,15 +61,16 @@ describe("on this machine", () => {
     expect((await new ThreadServers().list(owner)).map((server) => server.port)).toEqual([port]);
   });
 
-  it.runIf(windows)("ends a process only by the time it started", async () => {
+  it.runIf(windows)("ends a process by the time it started, with what it started", async () => {
     const owner = thread("codex", "end");
-    const { pid } = await serve(threadProcessEnv(owner));
+    const { pid, child } = await serve(threadProcessEnv(owner));
     const end = (started: string) => spawnSync(windowsJobLauncherPath()!, ["--end-process", String(pid), started], { encoding: "utf8", windowsHide: true });
-    expect([end("1").status, isProcessIdAlive(pid)]).toEqual([0, true]);
+    expect([end("1").status, isProcessIdAlive(pid), isProcessIdAlive(child)]).toEqual([0, true, true]);
     const [server] = await new ThreadServers().list(owner);
     const started = server!.serverId.split(":")[1]!;
     expect(end(started).status).toBe(0);
-    await vi.waitFor(() => { expect(isProcessIdAlive(pid)).toBe(false); }, { timeout: 4000 });
+    // Windows leaves a child running when its parent ends, and that child can hold the port.
+    await vi.waitFor(() => { expect([isProcessIdAlive(pid), isProcessIdAlive(child)]).toEqual([false, false]); }, { timeout: 4000 });
     // Ending one that has exited is not an error.
     expect(end(started)).toMatchObject({ status: 0, stderr: "" });
   });
