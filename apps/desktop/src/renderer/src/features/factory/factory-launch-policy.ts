@@ -87,8 +87,18 @@ export function launchRequest(
     assignment: {
       workflowId: preset.id, openPrAuthority, automation,
       override: { basedOnRevision: preset.revision, steps },
+      // The owner drops this when the decision model or account changes.
+      ...(saved.assignment.workflowId === preset.id && saved.assignment.decisionCalls
+        ? { decisionCalls: saved.assignment.decisionCalls } : {}),
     },
   };
+}
+
+/** Leaving the approval out turns calls off. Everything else stays as the owner saved it. */
+export function decisionCallsOffRequest(saved: FactoryProjectSetupSnapshot): FactoryProjectSetupRequest {
+  const assignment = { ...saved.assignment };
+  delete assignment.decisionCalls;
+  return { projectKey: saved.projectKey, expectedRevision: saved.revision, action: "save", tracked: saved.tracked, assignment };
 }
 
 export function launchThreads(saved: FactoryProjectSetupSnapshot, items: readonly FactoryLocalItem[], excluded: string[]) {

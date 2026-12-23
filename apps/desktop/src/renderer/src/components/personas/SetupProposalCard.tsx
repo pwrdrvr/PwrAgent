@@ -4,6 +4,7 @@ import type { FactorySetupGrant, SetupProposal, SetupProposalDecision } from "@p
 import { SELF_APPROVAL_WARNING, useSetupProposals } from "../../lib/useSetupProposals";
 import { PendingSpinner } from "../PendingSpinner";
 import { PersonaWarning } from "./PersonaLabels";
+import { SetupSpendingSection, useSetupSpending } from "./SetupSpendingSection";
 import "./personas.css";
 
 export type PanelProps = {
@@ -49,9 +50,14 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
   }
   const grants = plan.requiredGrants.filter((grant) => !blocked.has(grant) && !excluded.includes(grant));
   const fullyBlocked = status === "blocked" && !plan.requiredGrants.some((grant) => !blocked.has(grant));
-  const canApprove = pending && !expired && !busy && (grants.length > 0 || !plan.requiredGrants.length);
+  const spending = useSetupSpending(plan, grants);
+  const canApprove = pending && !expired && !busy && !spending.error
+    && (grants.length > 0 || spending.selected.length > 0 || !plan.requiredGrants.length);
   function approve() {
-    if (canApprove && Date.now() < expiresAt) decide?.({ id, version, action: "approve", grants });
+    if (canApprove && Date.now() < expiresAt) decide?.({
+      id, version, action: "approve", grants: [...grants, ...spending.selected],
+      ...(spending.approval ? { spending: spending.approval } : {}),
+    });
   }
   function deny() {
     if ((pending || status === "stale" || status === "failed") && !busy) decide?.({ id, version, action: "deny", ...(pending && reason.trim() ? { reason: reason.trim() } : {}) });
@@ -110,13 +116,14 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
       <footer className="persona-actions">
         {status === "failed" && <PersonaWarning>Couldn’t apply: {failureMessage}</PersonaWarning>}
         {proposal.selfApprovalRefused && pending && <PersonaWarning>{SELF_APPROVAL_WARNING}</PersonaWarning>}
+        {pending && spending.error && <div role="status">{spending.error}</div>}
         {decide && <div className="persona-row">
           {(status === "stale" || status === "expired" || fullyBlocked) &&
             <button className="button button--primary" disabled={busy}
               onClick={() => decide({ id, version, action: "refresh" })}>Refresh proposal</button>}
           {status === "stale" && <button className="button button--secondary" disabled={busy} onClick={deny}>Deny</button>}
           {pending && <>
-            {!fullyBlocked && <button className="button button--primary" disabled={!canApprove} onClick={approve}>Approve</button>}
+            {(!fullyBlocked || spending.selected.length > 0) && <button className="button button--primary" disabled={!canApprove} onClick={approve}>Approve</button>}
             {status === "blocked" && !fullyBlocked &&
               <button className="button button--secondary" disabled={busy}
                 onClick={() => decide({ id, version, action: "refresh" })}>Refresh proposal</button>}
@@ -195,6 +202,7 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
             {grant === "open_ready_pr" && "Single ready PR · "}<code>{setting} → {valueText(after)}</code>
           </div>)}
         </div>}
+        <SetupSpendingSection plan={plan} state={spending} editable={Boolean(decide) && pending && !expired} busy={busy} approved={proposal.approvedSpending} />
         <strong>Not included</strong>
         <div>Unlinked branches aren’t picked up. Only branches a thread worked on.</div>
         {Array.from(omissions, (message) => <div key={message}>{message}</div>)}

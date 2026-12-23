@@ -336,3 +336,101 @@ it("keeps the accepted worker identity distinct from grants when approval expire
   expect(screen.queryByText(/not created/)).toBeNull();
   expect(screen.queryByText("Approve")).toBeNull();
 });
+
+const spendingProposal: SetupProposal = {
+  ...proposal,
+  plan: {
+    ...proposal.plan, prerequisites: [], requiredGrants: ["track_project"],
+    changes: [{ grant: "track_project", setting: "tracking", before: false, after: true }],
+    optIns: [
+      { grant: "daily_spend", setting: "dailySpendUsd", before: 0, after: 5 },
+      { grant: "decision_calls", setting: "decisionCallsApproved", before: false, after: true },
+    ],
+    spending: {
+      period: "utc_day", scope: "project", currentDailyUsd: 0, offeredDailyUsd: 5, holds: [],
+      limits: [{ source: "machine", usd: 3 }],
+      decision: { provider: "jev", model: "jev-latest", account: "a1b2c3d4", bound: "operator", enabled: false, requiresRoute: false },
+      codingTurns: { confirmed: false },
+      requestCeilings: { threadsPerProjectDay: 24, turnsPerThreadDay: 8, decisionsPerThreadDay: 8 },
+    },
+  },
+};
+
+it("never approves the offered limit unless the operator selects it", () => {
+  const decide = vi.fn();
+  render(<SetupProposalCard proposal={spendingProposal} busy={false} decide={decide} />);
+  const section = screen.getByRole("region", { name: "Spending" });
+  expect(section).toHaveTextContent("No spending allowed");
+  expect(section).toHaveTextContent("resets at 00:00 UTC");
+  expect(screen.getByLabelText("Set a daily limit for this project")).not.toBeChecked();
+  expect(screen.getByLabelText("Allow decision calls")).not.toBeChecked();
+  fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+  expect(decide).toHaveBeenCalledWith({ action: "approve", id: "setup", version: 3, grants: ["track_project"] });
+});
+
+it("sends only stated amounts above zero and shows the narrower limit", () => {
+  const decide = vi.fn();
+  render(<SetupProposalCard proposal={spendingProposal} busy={false} decide={decide} />);
+  const approve = screen.getByRole("button", { name: "Approve" });
+  const enter = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
+  fireEvent.click(screen.getByLabelText("Set a daily limit for this project"));
+  expect(screen.getByLabelText("Daily limit (USD)")).toHaveValue("5");
+  expect(screen.getByRole("region", { name: "Spending" })).toHaveTextContent("This machine allows $3.00 · $3.00 per day applies");
+  for (const value of ["0", "", "-5", "five", "1e3", "Infinity"]) {
+    enter("Daily limit (USD)", value);
+    expect(approve, value).toBeDisabled();
+  }
+  enter("Daily limit (USD)", "5");
+  fireEvent.click(screen.getByLabelText("Allow decision calls"));
+  // No per-call amount is suggested, because no one but the operator can state it.
+  expect(screen.getByLabelText("Most one call can cost (USD)")).toHaveValue("");
+  expect(approve).toBeDisabled();
+  enter("Most one call can cost (USD)", "4");
+  expect(screen.getByText("The per-call maximum is above the daily limit.")).toBeInTheDocument();
+  enter("Most one call can cost (USD)", "0.50");
+  fireEvent.click(approve);
+  expect(decide).toHaveBeenCalledExactlyOnceWith({
+    action: "approve", id: "setup", version: 3, grants: ["track_project", "daily_spend", "decision_calls"],
+    spending: { dailyUsd: 5, decisionMaxUsd: 0.5 },
+  });
+});
+
+it.each([[4.1, "$4.10"], [1.15, "$1.15"], [0.125, "$0.125"]])("shows a limit of %s as %s", (limit, shown) => {
+  const spending = { ...spendingProposal.plan.spending!, limits: [{ source: "machine" as const, usd: limit }] };
+  render(<SetupProposalCard proposal={{ ...spendingProposal, plan: { ...spendingProposal.plan, spending } }}
+    busy={false} decide={vi.fn()} />);
+  fireEvent.click(screen.getByLabelText("Set a daily limit for this project"));
+  expect(screen.getByRole("region", { name: "Spending" }))
+    .toHaveTextContent(`This machine allows ${shown} · ${shown} per day applies`);
+});
+
+it("shows a running approval that the offered route would end", () => {
+  const { decision } = spendingProposal.plan.spending!;
+  const spending = { ...spendingProposal.plan.spending!, decision: { ...decision!, requiresRoute: true,
+    replaces: { model: "gpt-6-luna", maxUsd: 0.08 } } };
+  render(<SetupProposalCard proposal={{ ...spendingProposal, plan: { ...spendingProposal.plan, spending } }}
+    busy={false} decide={vi.fn()} />);
+  expect(screen.getByRole("region", { name: "Spending" }))
+    .toHaveTextContent("Allowed now · gpt-6-luna · Up to $0.08 each. Changing the decision model ends this approval.");
+});
+
+it("doesn't say approved calls are allowed while they're held", () => {
+  const { decision } = spendingProposal.plan.spending!;
+  const spending = { ...spendingProposal.plan.spending!, decision: { ...decision!, enabled: true, maxUsd: 0.5 },
+    holds: [{ grant: "decision_calls" as const, reason: "The daily limit is $0." }] };
+  const plan = { ...spendingProposal.plan, optIns: [], spending };
+  const view = render(<SetupProposalCard proposal={{ ...spendingProposal, plan }} busy={false} decide={vi.fn()} />);
+  expect(screen.getByText("Decision calls are approved but held")).toBeVisible();
+  expect(screen.getByText("Held · The daily limit is $0.")).toBeVisible();
+  view.rerender(<SetupProposalCard proposal={{ ...spendingProposal, plan: { ...plan, spending: { ...spending, holds: [] } } }}
+    busy={false} decide={vi.fn()} />);
+  expect(screen.getByText("Decision calls are allowed")).toBeVisible();
+});
+
+it("states why spending can't be approved and offers no control for it", () => {
+  const plan = { ...spendingProposal.plan, optIns: [], spending: { ...spendingProposal.plan.spending!,
+    holds: [{ grant: "decision_calls" as const, reason: "Automation is paused. Resume separately in Factory." }] } };
+  render(<SetupProposalCard proposal={{ ...spendingProposal, plan }} busy={false} decide={vi.fn()} />);
+  expect(screen.getByText("Unavailable · Automation is paused. Resume separately in Factory.")).toBeInTheDocument();
+  expect(screen.queryByLabelText("Allow decision calls")).not.toBeInTheDocument();
+});

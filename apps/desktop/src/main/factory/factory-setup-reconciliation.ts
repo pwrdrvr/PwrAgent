@@ -1,15 +1,18 @@
 import { isAbsolute } from "node:path";
 import { parseFactoryPolicy, type ParsedFactoryPolicy } from "@pwragent/owner-core/factory-policy";
-import { selectFactoryDecisionRoute } from "@pwragent/shared/factory-landing-risk";
+import { OPENAI_FACTORY_DECISION_MAX_USD, selectFactoryDecisionRoute } from "@pwragent/shared/factory-landing-risk";
 import {
-  BUILTIN_PR_LATE_WORKFLOW_ID, FACTORY_PR_LATE_SKILLS, factoryOpenPrAuthority,
+  BUILTIN_PR_LATE_WORKFLOW_ID, FACTORY_LAUNCH_REQUEST_CEILINGS, FACTORY_PR_LATE_SKILLS, factoryOpenPrAuthority,
   type FactoryProjectSetupSnapshot,
 } from "@pwragent/shared/factory-workflow";
 import {
-  factorySetupGrants, type FactorySetupBlocker, type FactorySetupGrant, type FactorySetupOutcome, type FactorySetupPlan,
+  factorySetupGrants, offeredSetupGrants, setupSpendingError,
+  type FactorySetupBlocker, type FactorySetupGrant, type FactorySetupOutcome, type FactorySetupPlan, type FactorySetupSpending,
+  type FactorySpendingApproval, type FactorySpendingGrant,
 } from "@pwragent/shared/setup-proposal";
+import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
 import type { getDesktopAppServerService } from "../app-server/desktop-app-server-service";
-import { factorySettingsRevision, setupDigest } from "../settings/factory-project-automation";
+import { factoryDecisionCallDigest, factorySettingsRevision, setupDigest } from "../settings/factory-project-automation";
 import { readFactoryProjectHead } from "./factory-branch-evidence";
 import { hasExplicitFactoryPolicy } from "./factory-local-authority";
 import { projectSetupSnapshot, type FactorySetupEnvironment, type FactorySetupOrigin } from "./factory-project-setup";
@@ -56,7 +59,77 @@ function settings(snapshot: Snapshot) {
     jevMaxUsd: assignment.automation?.jevMaxUsd ?? null,
     autopilotMode: localPolicy?.autopilotMode ?? null,
     automationMode: automation.mode,
+    dailySpendUsd: assignment.automation?.spendUsd ?? 0,
+    decisionCallsApproved: !!snapshot.decisionCalls,
+    decisionCallMaxUsd: snapshot.decisionCalls?.maxUsd ?? null,
   };
+}
+
+/** A starting amount for an operator with no limit. The operator reviews and submits it. */
+const OFFERED_DAILY_USD = 5;
+
+function describeSpending(
+  snapshot: Snapshot, { policy }: Project, env: FactorySetupEnvironment, policyReadable: boolean,
+) {
+  const { assignment, automation, localPolicy, decisionCalls } = snapshot;
+  const currentDailyUsd = assignment.automation?.spendUsd ?? 0;
+  const jev = env.jevModel?.startsWith("jev-") && env.decisionRevision?.(env.jevModel) ? env.jevModel : undefined;
+  const saved = automation.models.decision;
+  // Use the route this proposal offers, or a saved OpenAI choice. Never add a provider as a fallback.
+  const model = jev ?? (saved === OPENAI_DECISIONS_MODEL ? saved : undefined);
+  const revision = model && env.decisionRevision?.(model);
+  const openai = model === OPENAI_DECISIONS_MODEL;
+  const holds: FactorySetupSpending["holds"] = [];
+  const hold = (grant: FactorySpendingGrant, reason: string) => {
+    if (!holds.some((entry) => entry.grant === grant)) holds.push({ grant, reason });
+  };
+  // The resolved policy already merges both limits. Read the repository's own value without this machine's.
+  const { rawMarkdown } = policy.source;
+  const repositoryUsd = rawMarkdown === undefined ? Infinity
+    : parseFactoryPolicy(rawMarkdown, policy.source, { dailySpendUsd: Infinity }).policy.autopilot.dailySpendUsd;
+  const limits: FactorySetupSpending["limits"] = [
+    ...Number.isFinite(repositoryUsd) ? [{ source: "repository" as const, usd: repositoryUsd }] : [],
+    ...localPolicy?.dailySpendUsd !== undefined ? [{ source: "machine" as const, usd: localPolicy.dailySpendUsd }] : [],
+  ];
+  if (!limits.length) limits.push({ source: "default", usd: policy.autopilot.dailySpendUsd });
+  for (const grant of ["daily_spend", "decision_calls"] as const) {
+    if (!env.ownership.complete || !snapshot.owner.instanceId) hold(grant, "Verify the local owner lease and complete thread inventory.");
+    if (!policyReadable) hold(grant, "Refresh the default branch policy.");
+    if (limits.some(({ usd }) => !(usd > 0))) hold(grant, "A repository or machine policy sets the daily limit to $0.");
+  }
+  if (!model || !revision) hold("decision_calls", "Select a named decision account and model in Settings on this machine.");
+  if (localPolicy?.autopilotMode === "off" || (policy.source.found && policy.autopilot.mode === "off")) {
+    hold("decision_calls", "Factory Autopilot is off for this project.");
+  }
+  if (automation.paused) hold("decision_calls", "Automation is paused. Resume separately in Factory.");
+  const requiresRoute = !!model && saved !== model;
+  const enabled = !!decisionCalls && !requiresRoute;
+  // These refuse approved calls. Before approval, the operator can fix them in the same proposal.
+  if (enabled && !snapshot.tracked) hold("decision_calls", "This project isn’t tracked.");
+  if (enabled && !(automation.spendUsd > 0)) hold("decision_calls", "The daily limit is $0.");
+  const spending: FactorySetupSpending = {
+    period: "utc_day", scope: "project", currentDailyUsd, limits, holds,
+    offeredDailyUsd: currentDailyUsd > 0 ? currentDailyUsd : OFFERED_DAILY_USD,
+    ...model && revision ? { decision: {
+      provider: openai ? "openai" as const : "jev" as const, model, account: revision.slice(0, 8),
+      bound: openai ? "computed" as const : "operator" as const, enabled, requiresRoute,
+      ...openai ? { maxUsd: OPENAI_FACTORY_DECISION_MAX_USD } : enabled ? { maxUsd: decisionCalls.maxUsd } : {},
+      ...decisionCalls && saved && requiresRoute ? { replaces: { model: saved, maxUsd: decisionCalls.maxUsd } } : {},
+    } } : {},
+    codingTurns: {
+      confirmed: automation.turnMaxUsd !== undefined,
+      ...automation.turnMaxUsd !== undefined ? { maxUsd: automation.turnMaxUsd } : {},
+    },
+    requestCeilings: FACTORY_LAUNCH_REQUEST_CEILINGS,
+  };
+  const offered = (grant: FactorySpendingGrant) => !holds.some((entry) => entry.grant === grant);
+  const optIns: NonNullable<FactorySetupPlan["optIns"]> = [
+    ...offered("daily_spend")
+      ? [{ grant: "daily_spend" as const, setting: "dailySpendUsd", before: currentDailyUsd, after: spending.offeredDailyUsd }] : [],
+    ...offered("decision_calls") && !enabled
+      ? [{ grant: "decision_calls" as const, setting: "decisionCallsApproved", before: false, after: true }] : [],
+  ];
+  return { spending, optIns, model, revision };
 }
 
 function describe(snapshot: Snapshot, project: Project, env: FactorySetupEnvironment, skills: string[], head: string) {
@@ -95,7 +168,7 @@ function describe(snapshot: Snapshot, project: Project, env: FactorySetupEnviron
     hold("semi_auto", "Confirm the new Jev and coding model costs in Factory after changing the route.");
   }
   if (!env.ownership.complete || !owner.instanceId) {
-    for (const grant of factorySetupGrants) hold(grant, "Verify the local owner lease and complete thread inventory.");
+    for (const grant of factorySetupGrants) if (grant !== "daily_spend" && grant !== "decision_calls") hold(grant, "Verify the local owner lease and complete thread inventory.");
   }
   if (assignment.override) hold("pr_late", "Review the existing custom steps in Factory before switching to PR Late Standard.");
   if (env.localOnly || project.origin?.host !== "github.com" || !env.repositoryKey) {
@@ -111,7 +184,9 @@ function describe(snapshot: Snapshot, project: Project, env: FactorySetupEnviron
   if (workflow?.steps.length && factoryOpenPrAuthority(workflow.steps.find((step) => step.kind === "open_pr")) !== "auto_ready") {
     hold("open_ready_pr", "The default branch requires operator approval for publication.");
   }
-  if (!source.commitOid || /^0+$/.test(source.commitOid) || (source.found && source.rawMarkdown === undefined)) {
+  const policyReadable = !!source.commitOid && !/^0+$/.test(source.commitOid) && (!source.found || source.rawMarkdown !== undefined);
+  const { spending, optIns, ...calls } = describeSpending(snapshot, project, env, policyReadable);
+  if (!policyReadable) {
     for (const grant of ["semi_auto", "repair_push", "open_ready_pr"] as const) hold(grant, "Refresh the default branch policy.");
   } else {
     const proposed = parseFactoryPolicy(source.rawMarkdown, source, { ...localPolicy, autopilotMode: "semi_auto" });
@@ -132,6 +207,7 @@ function describe(snapshot: Snapshot, project: Project, env: FactorySetupEnviron
   const requiredGrants = factorySetupGrants.filter((grant) => changes.some((change) => change.grant === grant));
   const plan = {
     projectKey, instanceId: owner.instanceId, instanceLabel: owner.label, head, changes, requiredGrants, prerequisites,
+    ...(optIns.length ? { optIns } : {}), spending,
     info: [
       { setting: "Branch intake", value: "PR Late checks idle local threads for a linked, clean branch ahead of its base. Unlinked branches are excluded." },
       { setting: "Signed commits", value: "Already enforced by the pr-late launch" },
@@ -141,20 +217,20 @@ function describe(snapshot: Snapshot, project: Project, env: FactorySetupEnviron
       { setting: "Attached PR recovery", value: "PR Late handles CI flakes, regressions and conflicts with repair permission. Requires Auto-fix on the winning thread and applicable project rules." },
       { setting: "Separate workflow", value: "Does not enroll ci-red-triage-and-fix." },
       { setting: "Jev", value: "Project recovery and risk classifications only. Machine defaults and coding models stay unchanged." },
-      { setting: "Spending", value: "No new spending authority. Changing the decision model requires fresh cost confirmation." },
-      { setting: "Spend cap", value: automation.spendUsd === undefined ? "Not set" : "$" + automation.spendUsd },
+      { setting: "Coding model costs", value: "Confirm separately in Factory project setup. A changed decision model needs a fresh confirmation." },
       ...changes.some(change => change.grant === "observe_merge") ? [] : [{ setting: "Merge", value: "Unchanged: observe" }],
     ],
     ...(env.repositoryKey ? { repositoryKey: env.repositoryKey } : {}),
     revision: setupDigest([
       snapshot.revision, head, project.origin, project.policy, project.warnings, env.githubEnabled, decisionRevision,
-      snapshot.plan.digest, skills, changes, prerequisites,
+      snapshot.plan.digest, skills, changes, prerequisites, calls.model, calls.revision, spending, optIns,
     ]),
   };
   const observed = {
     ...current, head, policyHead: source.commitOid, effectiveMode: snapshot.effectiveMode,
     effectiveWorkflow: snapshot.workflow.workflowId, effectiveOpenPrAuthority: snapshot.openPrAuthority,
-    effectiveSpendUsd: automation.spendUsd, effectiveTurnMaxUsd: automation.turnMaxUsd ?? null,
+    effectiveSpendUsd: automation.spendUsd, spendPeriod: "UTC day", spendScope: "project", spentTodayUsd: env.spentTodayUsd ?? null,
+    unlimitedSpending: false, effectiveTurnMaxUsd: automation.turnMaxUsd ?? null,
     effectiveJevMaxUsd: automation.jevMaxUsd ?? null, effectiveDecisionProvider: "hold" in route ? null : route.provider,
     paused: automation.paused, excludedThreads: automation.excludedThreadRefs.length,
     projectRecoveryEnabled: env.recoveryEnabled === true, githubEnabled: env.githubEnabled === true,
@@ -162,7 +238,7 @@ function describe(snapshot: Snapshot, project: Project, env: FactorySetupEnviron
     steps: snapshot.workflow.steps.map((step) => step.kind), skills,
   };
   return {
-    plan, current, snapshot, decisionRevision, jev, revision: factorySettingsRevision(env.config, projectKey),
+    plan, current, snapshot, decisionRevision, jev, calls, revision: factorySettingsRevision(env.config, projectKey),
     repositoryRevision: repositoryRevision(project),
     // An older project may have opted into tracking through standing merge
     // alone. Revoking it must not also remove the project from Factory.
@@ -174,7 +250,7 @@ function describe(snapshot: Snapshot, project: Project, env: FactorySetupEnviron
 
 type Observation = ReturnType<typeof describe>;
 
-function selectedGrants(state: Observation, approved: readonly Grant[]) {
+function selectedGrants(state: Observation, approved: readonly Grant[], spending?: FactorySpendingApproval) {
   const { plan, current } = state;
   const selected = new Set(plan.requiredGrants.filter((grant) =>
     approved.includes(grant) && !plan.prerequisites.some((entry) => entry.grant === grant)));
@@ -197,6 +273,17 @@ function selectedGrants(state: Observation, approved: readonly Grant[]) {
     selected.delete("open_ready_pr");
     selected.delete("repair_push");
     selected.delete("semi_auto");
+  }
+  // Recheck after the rules above removed grants, so calls never outlive the
+  // route, tracking or limit they were approved with.
+  const optIns = offeredSetupGrants(plan).filter((grant) => approved.includes(grant));
+  for (const grant of optIns) {
+    const next = [...selected, grant];
+    const amounts = {
+      ...next.includes("daily_spend") ? { dailyUsd: spending?.dailyUsd } : {},
+      ...next.includes("decision_calls") ? { decisionMaxUsd: spending?.decisionMaxUsd } : {},
+    };
+    if (!setupSpendingError(plan, next, amounts)) selected.add(grant);
   }
   return [...selected];
 }
@@ -222,24 +309,49 @@ export function createFactorySetupReconciler(ports: FactoryReconciliationPorts) 
   }
 
   async function apply(
-    plan: FactorySetupPlan, approved: readonly Grant[], authorize?: () => Promise<void>,
+    plan: FactorySetupPlan, approved: readonly Grant[], authorize?: () => Promise<void>, spending?: FactorySpendingApproval,
   ): Promise<FactorySetupOutcome> {
     const { projectKey } = plan;
     const before = await inspect(projectKey).catch(() => undefined);
-    if (!before || setupDigest(before.plan) !== setupDigest(plan) || approved.some((grant) => !plan.requiredGrants.includes(grant))) {
+    if (!before || setupDigest(before.plan) !== setupDigest(plan)
+      || approved.some((grant) => !plan.requiredGrants.includes(grant) && !offeredSetupGrants(plan).includes(grant))) {
       return failure("stale", "Refresh the project, HEAD and settings before approving.", before);
     }
-    const grants = selectedGrants(before, approved);
+    const grants = selectedGrants(before, approved, spending);
+    // The operator's amounts, not the offered ones, are what the readback must show.
+    const expected = new Map(before.plan.changes.filter((change) => grants.includes(change.grant))
+      .map((change) => [change.setting, change]));
     let after = before;
     if (grants.length) {
       const { assignment, automation } = before.snapshot;
       const route = grants.includes("route_jev");
-      const write = {
+      const daily = grants.includes("daily_spend") ? spending?.dailyUsd : undefined;
+      const { model, revision } = before.calls;
+      const maxUsd = grants.includes("decision_calls")
+        ? before.plan.spending?.decision?.bound === "computed" ? before.plan.spending.decision.maxUsd : spending?.decisionMaxUsd
+        : undefined;
+      const decisionCalls = maxUsd !== undefined && model && revision
+        ? { maxUsd, planDigest: factoryDecisionCallDigest(model, revision, maxUsd) } : undefined;
+      if (daily !== undefined) expected.set("dailySpendUsd", { grant: "daily_spend", setting: "dailySpendUsd", before: null, after: daily });
+      if (decisionCalls) {
+        for (const [setting, after] of [["decisionCallsApproved", true], ["decisionCallMaxUsd", maxUsd]] as const) {
+          expected.set(setting, { grant: "decision_calls", setting, before: null, after });
+        }
+      }
+      const write: FactoryReconciliationWrite = {
         projectKey, grants, revision: before.revision,
         preserveTracking: grants.includes("observe_merge") && before.preserveTracking,
-        decisionRevision: route || grants.includes("semi_auto") ? before.decisionRevision : undefined,
-        assignment: route ? { ...assignment, automation: { ...automation, models: { ...automation.models, decision: before.jev } } }
-          : assignment,
+        decisionRevision: decisionCalls ? revision
+          : route || grants.includes("semi_auto") ? before.decisionRevision : undefined,
+        assignment: {
+          ...assignment,
+          ...route || daily !== undefined ? { automation: {
+            ...automation,
+            ...daily !== undefined ? { spendUsd: daily } : {},
+            ...route ? { models: { ...automation.models, decision: before.jev } } : {},
+          } } : {},
+          ...decisionCalls ? { decisionCalls } : {},
+        },
       };
       await authorize?.();
       const project = await ports.readRegisteredPolicy(projectKey).catch(() => undefined);
@@ -253,6 +365,7 @@ export function createFactorySetupReconciler(ports: FactoryReconciliationPorts) 
       if (!fresh) return failure("failed", "Unable to verify saved settings. Refresh before retrying.");
       if (fresh.plan.head !== plan.head || fresh.plan.instanceId !== plan.instanceId || fresh.plan.repositoryKey !== plan.repositoryKey
         || fresh.repositoryRevision !== before.repositoryRevision || fresh.decisionRevision !== before.decisionRevision
+        || fresh.calls.revision !== before.calls.revision
         || !fresh.snapshot.ownership.complete || (!saved && fresh.plan.revision !== plan.revision)) {
         return failure("stale", "Project or settings changed during approval. Verify the readback.", fresh);
       }
@@ -263,10 +376,16 @@ export function createFactorySetupReconciler(ports: FactoryReconciliationPorts) 
     // A new plan can omit a setting when its prerequisite disappeared. Verify
     // the original approved values directly against the owner's fresh read.
     for (const { setting, value } of after.readback) {
-      const change = before.plan.changes.find((entry) => entry.setting === setting);
-      if (change && grants.includes(change.grant) && value !== change.after
+      const change = expected.get(setting);
+      if (change && value !== change.after
         && !remaining.some((entry) => entry.grant === change.grant)) {
         remaining.push({ grant: change.grant, reason: "The owner could not confirm " + setting + "." });
+      }
+    }
+    // An offered setting the operator left out is not unfinished work.
+    for (const grant of offeredSetupGrants(before.plan)) {
+      if (approved.includes(grant) && !grants.includes(grant)) {
+        remaining.push({ grant, reason: setupSpendingError(before.plan, grants.concat(grant), spending) ?? "Not approved." });
       }
     }
     for (const grant of after.plan.requiredGrants) {
