@@ -1,0 +1,83 @@
+# Native federation Tier 2 verification
+
+This is a contributor reproduction record for the M5 Max checkout on 2026-12-23. It does not authorize a wire freeze, a change to protocol selection or retirement of the standalone listener.
+
+## Source and coverage
+
+- Baseline `0cfec987d181b4d1c252405f4d24ab64e115a86e`. Comparison base `c12f12087eeb35d6f7d3d52d2cded3459ec59d2f`.
+- The 35 signed commits through `20ee7810ba5d73ad340916b6f52a44afdb1dc1f2` remain intact. Recovery `6e519214fd06a541ed574a15a6a1ef0ee4ba1f63` has that parent and tree `5fbb52ed59cbc6a3d513a0bf66f84069e80d3d90`, identical to the saved snapshot `922bd211cc9ff1bb4005bd3fbf25717e32a7c36e`. The unsigned snapshot is outside the implementation ancestry.
+- Resource fix `d96655f8f1ea09a1550ba3491689f3224b5af165`. Tested code `210a72480e5e7bbf194ec8d81639b3bd14f4e57d`, 38 verified signed commits above the comparison base. Check with `git log --format='%G? %H' c12f12087e..210a72480e`.
+- Compare keys in `buildQueries` and `buildCommands` in the shared PWF3 registry with the baseline desktop engine's enabled set (count `todo.review` only as a query), then with `queryBindings` and `commandBindings` in the desktop domain adapter. Queries went from 44/79 to 80/80 including `queue.lookup`. Commands went from 50/159 to 160/160 including `tcp.declareLink`. No original keys disappeared. The 187 backend names include 183 in RFC §8.9 and four later names. Four retired methods are expressly classified.
+- `pwf3-tier2-dispatch.test.ts` exercises encoded requests, results, duplicate IDs, disconnected and revoked sessions, replacement ingress and stored receipts with recording ports. Its profile offers simulate both directions. It establishes protocol coverage. It cannot certify every production owner effect or optional field combination.
+
+## Regression evidence
+
+Overlay just the recovered tests on an independent archive of the signed parent, with its own frozen install. The focused counterexamples produced 17 failures across six files. These covered direct peer roles and a late reply after reconnect, Outpost drain and admin policy, owner search ranking, merge freshness and holds, dependency evidence, attachment bounds, FIFO receipts and scheduled review capture.
+
+The direct and routed forge result cases failed against the parent. They now compare all eight operations with the results of the owner ForgeReadService and ForgeCiClient using fixture HTTP responses and an isolated artifact directory. They check raw ZIP bytes, revocation, disabled providers, cancellation, stale ingress and older-profile refusal. The four-node oracle caught explicit undefined directory fields in search candidates. Both direct and routed reductions failed before projection cleanup.
+
+The fixed G2 path failed at resource prepare on the base and before the route fix. A second test showed a late prepare succeeding after route withdrawal while the socket stayed open. The direct session fixture now advertises the connected peer through the router and can withdraw that advertisement. All 19 resource RPC cases pass. The two gateway-loss cases restore the short path before their load phases. The fixed-path cases separately assert 56 ordered events, exact raw 2 MiB upload bytes at every hop, Git completion before the final chunk, transcript and PTY progress during the upload, and cleanup.
+
+The CI step **Enforce native PWF3 cutover and wire compatibility** runs unconditionally within its job. The deletion test scans production PWF3 sources and generated operations, checks the runtime directory publication path and decodes direct and routed frames. No final-delete environment variable is required. Under virtual time, 1 ms transcript updates flush every 50 ms for 1 s and 10 ms directory changes publish every 100 ms for 500 ms. The role exchange budget covers six SQLite commits and 49,472 observed WAL bytes per declaration plus assignment with receipts. At 24 exchanges/day this would be about 1.19 MB/day. It is not a periodic task.
+
+## Reproduction
+
+Use the repository CPU reservation process, a separate frozen pnpm install in each tree and the two pinned release tags. These commands used four CPUs on macOS. The release script archives only selected source paths and checks bundle inputs for isolation. It exchanges 79 query, 159 command and 159 receipt request/response samples per direction per version and compares command hashes. This exercises the actual v1.6.32 and v1.6.33 codecs with generated minimal values. It does not run historical binaries, full historical hosts or live providers.
+
+```sh
+export PWRAGENT_CPU_BUDGET=4 GOMAXPROCS=4
+pnpm install --frozen-lockfile
+pnpm exec vitest run --config vitest.workspace.mts --maxWorkers=4 pwf3 owner-sidebar owner-queue owner-selected-detail owner-thread-rename owner-engine-selection federation-history-flight federation-router.test.ts federated-launchpad-model-defaults desktop-config-roundtrip-audit outpost-model-sync outpost-self-update messaging-access-control checkout-peer-catalog.property thread-turn-queue-guard factory-federation-peer federation-shutdown federation-service federation-runtime.test.ts thread-links.test.tsx forge-agent-tools forge-tool-bridge
+pnpm exec vitest run --config vitest.workspace.mts --maxWorkers=4 pwf3-tier2-no-legacy-gate pwf3-tier2-complete-cutover pwf3-tier2-dispatch pwf3-tier2-checkouts pwf3-tier2-queue pwf3-tier2-factory pwf3-tier2-schedules pwf3-tier2-controls pwf3-tier2-forge pwf3-resource-rpc.test.ts pwf3-desktop-engine.test.ts federation-shutdown.test.ts pwf3-graph-acceptance-gate pwf3-desktop-event-publisher.test.ts pwf3-compatibility pwf3-registry.test.ts
+node scripts/verify-pwf3-releases.mjs
+MBT_RUNS=500 pnpm exec vitest run --config vitest.workspace.mts --maxWorkers=4 pwf3-desktop-event-publisher.dst.property pwf3-quic-upgrade.dst.property pwf3-directory.dst.property
+swift packages/federation/test-vectors/verify-pwf3-application.swift
+GOMAXPROCS=4 pnpm typecheck
+OXLINT_THREADS=4 pnpm lint:oxlint
+OXLINT_THREADS=2 GOMAXPROCS=2 pnpm lint:oxlint:typed
+pnpm lint:boundaries
+pnpm lint:property-budget
+pnpm check:main-bytecode
+python3 packages/federation/test-vectors/verify_pwf3_application.py
+```
+
+The broad run passed 2,196 cases in 127 files. The 61 measurement-only service tunnel cases were skipped. The CI selection passed 392 tests in 16 files. The three DST files passed 15 tests with MBT_RUNS=500. These selections overlap. Swift and Python each verified 39 positive and 13 negative application vectors. Typecheck, both oxlint passes, boundaries (9,215 modules, 39,741 dependencies), property budget (4,560 files, 1,033 baselined violations) and bytecode passed. The bytecode maxima for Vitest, production Node and production Electron were 25,572, 24,810 and 24,583 bytes against a 25,600-byte limit. The checker reported 558 unmapped functions.
+
+The four-node oracle uses isolated owner processes. It covers migration, concurrent traffic, process replacement, rollback and reconnect. The grant and role tests use pinned test peers. Scheduled actions use an isolated store. Forge merge, provider responses and Outpost termination use controlled seams. No live deployment, installed-app restart, real shutdown, external telemetry, provider access or Cloudflare run was needed.
+
+## Matched graph runs
+
+From the repository root archive the comparison base into a fresh ignored directory and install with `pnpm install --offline --frozen-lockfile` there. For the new fixed-path cases only, apply the graph test delta to the archive. Keep the base implementation and its own status-response assertion. Run each filter eight times, alternating which tree starts each pair. Use the same machine and four-CPU limit. The optional metrics print one JSON object per phase.
+
+```sh
+git diff 6e519214fd d96655f8f1 -- apps/desktop/src/main/__tests__/pwf3-graph-acceptance-gate.test.ts > .local/path-cases.diff
+# In the archived base, apply the test-only patch with patch -p1 using its absolute path.
+PWF3_GRAPH_METRICS=1 pnpm exec vitest run --config vitest.workspace.mts --maxWorkers=4 --silent=false apps/desktop/src/main/__tests__/pwf3-graph-acceptance-gate.test.ts -t 'keeps a single owner through gateway loss'
+PWF3_GRAPH_METRICS=1 pnpm exec vitest run --config vitest.workspace.mts --maxWorkers=4 --silent=false apps/desktop/src/main/__tests__/pwf3-graph-acceptance-gate.test.ts -t 'keeps foreground traffic moving.*false'
+PWF3_GRAPH_METRICS=1 pnpm exec vitest run --config vitest.workspace.mts --maxWorkers=4 --silent=false apps/desktop/src/main/__tests__/pwf3-graph-acceptance-gate.test.ts -t 'keeps foreground traffic moving.*true'
+```
+
+Each arrow goes from comparison base to tested code. Bytes, elapsed time and wire MiB/s are medians. The last column is the median of paired differences in milliseconds. The other three columns show maxima for active subscriptions, retained queue bytes and sampled heap plus external growth. Rates use each run's compressed wire bytes divided by its elapsed time. Background owner traffic is included. These measurements are local graph tests on a shared host. The direct preference is C–G1–A. The longer preference is C–G1–G2–A. Both gateway-loss cases reconnect on C–G1–A.
+
+| Scenario | Wire B | ms | MiB/s | Active | Queue B | Heap + external MiB | Paired Δ |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| G1 first cold | 6,399.0 → 6,467.0 | 19.5 → 20 | 0.32 → 0.31 | 6 → 6 | 351 → 351 | 8.81 → 8.08 | +0.5 |
+| G1 first reconnect | 12,378.0 → 11,906.0 | 14 → 10 | 0.85 → 1.14 | 6 → 6 | 183 → 183 | 2.14 → 5.97 | -4 |
+| G1 first long turn | 16,760.5 → 16,570.5 | 25 → 26.5 | 0.64 → 0.6 | 6 → 6 | 66024 → 66024 | 31.02 → 30.32 | +1.5 |
+| G1 first PTY/file | 1,062,913.0 → 1,063,472.5 | 19 → 22 | 53.37 → 46.12 | 6 → 6 | 557048 → 557048 | 42.98 → 42.94 | +3 |
+| G2 first cold | 7,677.0 → 7,677.0 | 9.5 → 9.5 | 0.78 → 0.76 | 8 → 8 | 553 → 351 | 7.78 → 7.79 | +0 |
+| G2 first reconnect | 11,641.0 → 11,641.0 | 7 → 7 | 1.59 → 1.59 | 6 → 6 | 590 → 590 | 5.03 → 5.16 | +0 |
+| G2 first long turn | 16,352.0 → 16,521.0 | 22.5 → 21.5 | 0.7 → 0.73 | 6 → 6 | 66431 → 66431 | 29.97 → 29.94 | -0.5 |
+| G2 first PTY/file | 1,063,290.5 → 1,063,146.0 | 15 → 15 | 67.6 → 67.57 | 6 → 6 | 557455 → 557455 | 42.4 → 42.55 | +0.5 |
+| Fixed G1-A long turn | 17,029.0 → 16,473.0 | 34 → 29 | 0.48 → 0.54 | 6 → 6 | 66024 → 66024 | 8.3 → 31.6 | -5 |
+| Fixed G1-A PTY/file | 1,063,420.5 → 1,064,157.5 | 22 → 26.5 | 46.09 → 38.31 | 6 → 6 | 557048 → 557048 | 43.62 → 44.11 | +3.5 |
+| Fixed G1-G2-A long turn | n/a → 24767.5 | n/a → 38.5 | n/a → 0.61 | n/a → 8 | n/a → 66024 | n/a → 46.91 | n/a |
+| Fixed G1-G2-A PTY/file | n/a → 1595433.5 | n/a → 33.5 | n/a → 45.43 | n/a → 8 | n/a → 622801 | n/a → 60.71 | n/a |
+
+The base failed at resource prepare on the fixed G2 path. Both fixed G2 rows therefore show candidate-only values from eight complete runs. The initial 28 → 35 ms long turn and 23 → 26 ms PTY/file observations prompted this repeat. With the original gateway-loss sequence, the final eight pairs showed a +1.5 ms median paired long-turn delta and +3 ms PTY/file delta. With a steady short path in fresh processes, the long turn improved by 5 ms while PTY/file was slower by 3.5 ms. Neither subscription counts nor retained queue maxima increased on that path.
+
+A separate diagnostic copied the harness and intersected Node PerformanceObserver GC intervals with each measured phase in six alternating pairs. On the steady short path, median PTY/file wall time went from 27 to 29.5 ms and median intersecting GC time from 0 to 2.92 ms. For the long turn the respective medians were 39.5 → 31 ms and 4.80 → 1.89 ms. In the first gateway-loss scenario PTY/file wall time went from 19 to 24.5 ms and GC from 0 to 2.04 ms. In six more diagnostic pairs with NODE_OPTIONS=--max-semi-space-size=64 on both sides, the first PTY/file medians were 19.5 → 21.5 ms and 0 → 1.01 ms of GC. The standard runs above used the normal runtime settings. Collection timing contributes to the variance. It does not explain every delta. A residual shared-host PTY/file latency risk remains. The wire, memory, ordering and foreground progress gates passed without adjusting any limit.
+
+## Integration boundary
+
+The measurement base predates the release bump, #5769 and #5771. At verification, origin/main pointed to `c141db13c2d6c781f933e4887dbe830f5d9bae1c`. Its CONNECT v8 link registration and new service calls are outside this checkout. Reconciliation must preserve the four link variants alongside the Tier 2 additions, check service dispatch for native-only routes and re-run the registry, graph and compatibility gates. The counts here describe the tested code only.
