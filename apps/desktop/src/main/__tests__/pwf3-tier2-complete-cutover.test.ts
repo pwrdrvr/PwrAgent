@@ -314,3 +314,33 @@ it.each([false, true])("preserves placement guards, owner results and omitted re
   expect(reorderThreadPins).toHaveBeenCalledWith({ move });
   expect(legacy).not.toHaveBeenCalled();
 });
+
+it.each([false, true])("retains owner usage windows, analysis and output ranges (routed=%s)", async routed => {
+  const { owner, backend, legacy } = await network(routed);
+  const thread = { backend: "codex" as const, threadId: "t" };
+  const accountTokenUsage = [{ provider: "openai", observedAt: 40, status: "unavailable" as const }];
+  const report = {
+    rows: [], truncated: false, readAt: 40, rateLimits: [{ name: "window", usedPercent: 13.75, remaining: 3.5 }],
+    limitObservation: { observedAt: 30, limits: [{ name: "week", usedPercent: 6.25, unlimited: false }] },
+  };
+  const analysis = { model: "test", analysis: "fixture", entries: 3, characters: 33, hasEarlierHistory: true,
+    truncated: true, scope: "turn", pagesRead: 2, modelBackend: "acp:grok" };
+  const readUsageActivity = vi.fn(async () => ({ ...report, accountTokenUsage }));
+  const analyzeUsageActivity = vi.fn(async () => analysis);
+  const inspectTokenMiserOutput = vi.fn(async ({ source }: { source: string }) => source === "summary"
+    ? { available: true, offset: 4, totalCharacters: 100009, nextOffset: 90004, text: "λ".repeat(90000) }
+    : { available: false });
+  Object.assign(owner.desktop.backend, { readUsageActivity, analyzeUsageActivity });
+  Object.assign(owner.desktop.registry, { inspectTokenMiserOutput });
+  expect(await backend.readUsageActivity({ from: 1, to: 41 })).toEqual(report);
+  expect(await backend.readUsageActivity({ from: 2, to: 30, includeAccountTokenUsage: true })).toEqual({ ...report, accountTokenUsage });
+  expect(readUsageActivity).toHaveBeenLastCalledWith({ from: 2, to: 30, includeAccountTokenUsage: true });
+  const request = { ...thread, model: "test", turnId: "turn", entryLimit: 12, characterLimit: 35, modelBackend: "acp:grok" as const };
+  expect(await backend.analyzeUsageActivity(request)).toEqual(analysis);
+  expect(analyzeUsageActivity).toHaveBeenCalledWith(request);
+  expect(await backend.inspectTokenMiserOutput({ ...thread, objectId: "o", source: "summary", offset: 4 })).toEqual({
+    available: true, text: "λ".repeat(16384), offset: 4, nextOffset: 16388, totalCharacters: 100009,
+  });
+  expect(await backend.inspectTokenMiserOutput({ ...thread, objectId: "o", source: "original" })).toEqual({ available: false });
+  expect(legacy).not.toHaveBeenCalled();
+});

@@ -54,5 +54,8 @@
   "command.receipt/thread.settle": "J9s4sXM5eaNxZzyTXUFG4/6osWpxib+lNMkeMgPQYk8=",
   "command.receipt/thread.snooze": "4ujLtRerozEm7et/XVL24AcpnRWS5etwRFq3zx30oQk=",
   "command.receipt/thread.undoArchive": "n47b7IcPB/3ZphLqE8GYOShA6GXg3GvflCFEz47NNlc=",
-  "command.receipt/thread.undoPlacement": "7xOYICGgwVQJHrXIN1k3AczrRwIgvfu3sAIaf5zB0rs="
+  "command.receipt/thread.undoPlacement": "7xOYICGgwVQJHrXIN1k3AczrRwIgvfu3sAIaf5zB0rs=",
+  "domain.read/output.inspect": "84yUpBBjtDyGrYUKWOd9b5VGS5MQmo9KbnhbH0aKDgE=",
+  "domain.read/usage.activity": "vjCvT+E84mugv3pYUBOmn4Vfx/p3xYgkboeaMk0VnXE=",
+  "domain.read/usage.analysis": "iU6Y5Casf/IT+cCAmX5At4VRSWgWpUE5T1gd8nLY0F0="
 }

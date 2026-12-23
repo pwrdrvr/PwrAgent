@@ -1289,23 +1289,8 @@ export function buildDesktopPlatformServices(params: {
         if (!Object.values(totals).every(Number.isSafeInteger)) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
         return totals;
       },
-      async analysis(thread) {
-        if (backend.analyzeUsageActivity) {
-          const result = await backend.analyzeUsageActivity({ backend: thread.backend, threadId: thread.threadId } as unknown as Parameters<NonNullable<FederationBackendOperations["analyzeUsageActivity"]>>[0]);
-          const raw = result as unknown as { inputTokens?: number; outputTokens?: number; totalCostMicros?: number };
-          if (typeof raw.inputTokens === "number" && typeof raw.outputTokens === "number") {
-            return { inputTokens: raw.inputTokens, outputTokens: raw.outputTokens, totalCostMicros: raw.totalCostMicros ?? 0 };
-          }
-        }
-        const { lines } = await desktop.overlay.readThreadPricing(thread);
-        const totals = { inputTokens: 0, outputTokens: 0, totalCostMicros: 0 };
-        for (const line of lines) {
-          totals.inputTokens += line.inputTokens;
-          totals.outputTokens += line.outputTokens;
-          totals.totalCostMicros += line.totalCostMicros;
-        }
-        return totals;
-      },
+      readWindow: request => requireFn(backend.readUsageActivity)(request),
+      analyze: request => requireFn(backend.analyzeUsageActivity)(request),
     },
     mcp: {
       listConnections: async () => (await requireFn(backend.listMcpConnections)()).connections,

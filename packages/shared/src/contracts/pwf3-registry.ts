@@ -12,7 +12,7 @@ import {
 import { FACTORY_BUILDER_ISOLATION } from "./durable-turn-requests";
 import { QUEUED_DISPLAY_TEXT_MAX_RAW } from "../queued-display-text";
 import { acpRuntime, runtime, selection, selectionRequest } from "./pwf3-selected-detail";
-import { family, familyOptions, pricing } from "./pwf3-pricing";
+import { activityReport, activityWindow, analysisOptions, analysisReport, family, familyOptions, pricing } from "./pwf3-pricing";
 import { placement } from "./pwf3-placement";
 import { deliveryAction, destinationQuery, destinationReply } from "./pwf3-messaging";
 import { accounting, coverage } from "./pwf3-accounting";
@@ -726,14 +726,18 @@ function buildQueries() {
     "thread.skills": metadata(threadPage, list(named)),
     "thread.backends": metadata(listing, list(named)),
     "model.recents": metadata(listing, list(model)),
-    "usage.activity": sensitive(threadPage, list(totals)),
+    "usage.activity": sensitive(row({ thread: threadKey, ...page, window: opt(activityWindow) }),
+      row({ items: array(totals, 200), nextCursor: opt(cursor), report: opt(activityReport) })),
     "usage.pricing": sensitive(row({
       threadId: id, backend: id, ledger: opt(lit(true)), lineage: opt(familyOptions),
     }), row({
       inputTokens: u64, outputTokens: u64, costMicros: u64, pricing: opt(pricing), family: opt(family),
     })),
-    "usage.analysis": sensitive(threadKey, totals),
-    "output.inspect": sensitive(row({ thread: threadKey, outputId: id, offset: u32 }), row({ text: body, end: bool })),
+    "usage.analysis": sensitive(row({ threadId: id, backend: id, options: opt(analysisOptions) }),
+      row({ inputTokens: u64, outputTokens: u64, costMicros: u64, report: opt(analysisReport) })),
+    "output.inspect": sensitive(row({ thread: threadKey, outputId: id, offset: u32, source: opt(one("original", "summary")) }),
+      row({ text: body, end: bool, range: opt(union(row({ available: lit(false) }),
+        row({ available: lit(true), offset: u53, nextOffset: opt(u53), totalCharacters: u53 }))) })),
     "tools.history": sensitive(row({ thread: threadKey, ...page, detail: opt(one("accounting", "analyze")) }), row({
       items: array(row({ tool: id, calls: u32, tokens: u64 }), 200), nextCursor: opt(cursor),
       accounting: opt(accounting), coverage: opt(coverage),
@@ -1530,6 +1534,11 @@ function buildRegistry() {
     if (tag === "admin.hostPolicy") {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
         selector.facts ? { additionalProfiles: [[2, 5]] } : {});
+      continue;
+    }
+    if (tag === "usage.activity" || tag === "usage.analysis" || tag === "output.inspect") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        "window" in selector || "options" in selector || "source" in selector ? { profileVersion: 5 } : {});
       continue;
     }
     if (tag === "tools.history" || tag === "tcp.services" || tag === "usage.pricing") {

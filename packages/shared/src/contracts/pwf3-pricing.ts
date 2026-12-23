@@ -2,7 +2,8 @@ import type { TaskLineageNode } from "../assigned-agents";
 import type { ReadThreadFamilyPricingResponse } from "../thread-family-pricing";
 import type { AppServerReadThreadResponse } from "./normalized-app-server";
 import { backend } from "./pwf3-navigation-fields";
-import { array, bool, enumeration as one, literal, optional as opt, recursive, struct as row, text, u53, type Schema } from "./pwf3-schema";
+import type { ReadUsageActivityResponse, AnalyzeUsageActivityResponse } from "./usage-activity";
+import { SchemaError, array, bool, enumeration as one, literal, optional as opt, recursive, struct as row, text, u53, type Schema } from "./pwf3-schema";
 import { usd } from "./pwf3-selected-detail";
 
 const id = text(1024, 1);
@@ -90,4 +91,50 @@ export const family: Schema<ReadThreadFamilyPricingResponse> = row({
     unpricedUsageLineCount: u53, hasAssumedPricing: opt(literal(true)), omittedSubAgentCount: opt(u53),
     ownerInstanceId: opt(id), instanceLabel: opt(label), unavailable: opt(literal(true)) }), 2048),
   referrals: opt(array(row({ ...thread, ownerInstanceId: id, title: opt(label), instanceLabel: opt(label) }), 2048)),
+});
+
+// Limit observations retain fractional units. Use canonical decimal strings
+// for values that cannot be represented by the integer-only CBOR profile.
+const quantity: Schema<number> = {
+  describe: () => ({ kind: "refine", name: "finite decimal quantity", type: text(32).describe() }),
+  parse(input, mode, path) {
+    const value = mode === "encode" ? input : typeof input === "string" ? Number(input) : undefined;
+    if (typeof value !== "number" || !Number.isFinite(value) || (mode === "decode" && String(value) !== input)) {
+      throw new SchemaError("range", path, "finite decimal quantity");
+    }
+    return { value, wire: String(value) };
+  },
+};
+const modelBackend = one("codex", "acp:grok");
+const limitFields = {
+  name: label, limitId: opt(id), windowKey: opt(one("primary", "secondary", "individual", "credits")),
+  usedPercent: opt(quantity), used: opt(quantity), limit: opt(quantity), resetAt: opt(u53), windowMinutes: opt(quantity),
+  hasCredits: opt(bool), unlimited: opt(bool), expires: opt(bool),
+};
+const observation = row({
+  observedAt: u53, provider: opt(id), accountKey: opt(label), planType: opt(label), limits: array(row(limitFields), 512),
+});
+export const activityWindow = row({ from: u53, to: u53, includeAccountTokenUsage: opt(bool) });
+export const activityReport: Schema<ReadUsageActivityResponse> = row({
+  rows: array(row({ line, title: label, updatedAt: u53, accountKey: opt(label),
+    rollup: opt(row({ kind: id, count: u53, groupKey: opt(label) })) }), 8192),
+  truncated: bool, readAt: u53,
+  rateLimits: array(row({ ...limitFields, limitName: opt(label), remaining: opt(quantity), windowSeconds: opt(quantity) }), 512),
+  limitObservation: opt(observation), limitHistory: opt(array(observation, 8192)),
+  limitObservations: opt(array(observation, 512)), providerLimitHistory: opt(array(observation, 8192)),
+  analysisModelBackends: opt(array(modelBackend, 2)),
+  accountTokenUsage: opt(array(row({
+    provider: id, accountKey: opt(label), planType: opt(label), observedAt: u53,
+    status: one("available", "unsupported", "auth_required", "unavailable"),
+    dailyUsageBuckets: opt(array(row({ startDate: text(10, 10), tokens: u53 }), 4000)),
+    summary: opt(row({ lifetimeTokens: opt(u53), peakDailyTokens: opt(u53), longestRunningTurnSec: opt(quantity),
+      currentStreakDays: opt(u53), longestStreakDays: opt(u53) })),
+  }), 512)),
+});
+export const analysisOptions = row({
+  turnId: opt(id), model: id, modelBackend: opt(modelBackend), entryLimit: u53, characterLimit: u53,
+});
+export const analysisReport: Schema<AnalyzeUsageActivityResponse> = row({
+  analysis: text(262144), model: id, entries: u53, characters: u53, hasEarlierHistory: bool, truncated: bool,
+  scope: opt(one("turn", "recent")), pagesRead: opt(u53), modelBackend: opt(modelBackend),
 });

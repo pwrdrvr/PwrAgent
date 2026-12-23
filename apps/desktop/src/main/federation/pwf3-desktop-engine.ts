@@ -1054,8 +1054,9 @@ function desktopClient(app: Application, peer: string, digests: SubmissionDigest
   const transfers = desktopTransfers(app.resources, peer);
   return {
     peer, domain, history, desktopHistory, navigation, transfers, shareRead, digests, fileSession, resources: app.resources, subscriptions: app.subscriptions,
-    async read<Q extends DomainRead>(query: Q, signal = AbortSignal.timeout(30000)) {
-      return unwrap(await domain.read(query, 30000, signal));
+    async read<Q extends DomainRead>(query: Q, signal?: AbortSignal) {
+      const budget = query.tag === "usage.analysis" ? 120000 : 30000;
+      return unwrap(await domain.read(query, budget, signal ?? AbortSignal.timeout(budget)));
     },
     async dispatch(command: DesktopCommand, signal?: AbortSignal) {
       return this.command({ ...command, owner: peer, payloadHash: new Uint8Array(32) }, signal);
@@ -2671,7 +2672,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.releaseNavigationAttentionView(request);
     await confirmed(client, { ...admission(client), tag: "attention.release", target: { owner: client.peer },
-      typedInput: { lease: String((request as { viewId?: string }).viewId ?? "default") } });
+      typedInput: { lease: request.viewId } });
   }
 
   override async markNavigationDirectorySeen(request: Input<"markNavigationDirectorySeen">) {
@@ -2717,8 +2718,11 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async readUsageActivity(request: Input<"readUsageActivity">) {
     const client = this.native();
     if (!client) return super.readUsageActivity(request);
-    const res = await client.read({ tag: "usage.activity", selector: { thread: { backend: "codex", threadId: "usage" } } });
-    return { lines: res.items.map(i => ({ inputTokens: Number(i.inputTokens), outputTokens: Number(i.outputTokens), totalCostMicros: Number(i.costMicros) })) } as unknown as Awaited<ReturnType<Backend["readUsageActivity"]>>;
+    const { from, to, includeAccountTokenUsage } = request;
+    const { report } = await client.read({ tag: "usage.activity", selector: {
+      thread: { backend: "codex", threadId: client.peer }, window: omitUndefinedFields({ from, to, includeAccountTokenUsage }),
+    } });
+    return report ?? unsupported();
   }
 
   override async readThreadFamilyPricing(request: Input<"readThreadFamilyPricing">) {
@@ -2734,18 +2738,22 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async analyzeUsageActivity(request: Input<"analyzeUsageActivity">) {
     const client = this.native();
     if (!client) return super.analyzeUsageActivity(request);
-    const res = await client.read({ tag: "usage.analysis", selector: { backend: "codex", threadId: "usage" } });
-    return { inputTokens: Number(res.inputTokens), outputTokens: Number(res.outputTokens), totalCostMicros: Number(res.costMicros) } as unknown as Awaited<ReturnType<Backend["analyzeUsageActivity"]>>;
+    const { model, modelBackend, turnId, entryLimit, characterLimit } = request;
+    const { report } = await client.read({ tag: "usage.analysis", selector: {
+      ...identity(request), options: omitUndefinedFields({ model, modelBackend, turnId, entryLimit, characterLimit }),
+    } });
+    return report ?? unsupported();
   }
 
   override async inspectTokenMiserOutput(request: Input<"inspectTokenMiserOutput">) {
     const client = this.native();
     if (!client) return super.inspectTokenMiserOutput(request);
-    const res = await client.read({
+    const { text, range } = await client.read({
       tag: "output.inspect",
-      selector: { thread: { backend: request.backend ?? "codex", threadId: request.threadId }, outputId: request.objectId, offset: request.offset ?? 0 },
+      selector: { thread: identity(request), outputId: request.objectId, source: request.source, offset: request.offset ?? 0 },
     });
-    return { available: true, text: res.text, ...(res.end ? {} : { nextOffset: (request.offset ?? 0) + res.text.length }) } as unknown as Awaited<ReturnType<Backend["inspectTokenMiserOutput"]>>;
+    if (!range) unsupported();
+    return range.available ? { ...range, text } : range;
   }
 
   override async analyzeThreadToolHistory(request: Input<"analyzeThreadToolHistory">) {

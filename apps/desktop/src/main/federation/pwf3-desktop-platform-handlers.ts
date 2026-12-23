@@ -101,7 +101,8 @@ export interface DesktopPlatformServices extends DesktopServices {
   usage: {
     activity(thread: Thread, caller: Read): List<Usage>;
     pricing(thread: Thread, caller: Read): Promise<Usage>;
-    analysis(thread: Thread, caller: Read): Promise<Usage>;
+    readWindow?(request: NonNullable<Selector<"usage.activity">["window"]>): Promise<NonNullable<QueryResult<"usage.activity">["report"]>>;
+    analyze?(request: Thread & NonNullable<Selector<"usage.analysis">["options"]>): Promise<NonNullable<QueryResult<"usage.analysis">["report"]>>;
   };
   mcp: {
     listConnections(): Promise<McpConnectionStatus[]>;
@@ -535,7 +536,14 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
       if (result.backend !== s.thread.backend) reject();
       return page(result.data.flatMap(group => group.skills.map(({ name, path }) => ({ id: path ?? name, name }))), s);
     },
-    usageActivity: async (s, c) => page((await usage.activity(local(s.thread), c)).map(totals), s),
+    async usageActivity(s, c) {
+      if (!s.window) return page((await usage.activity(local(s.thread), c)).map(totals), s);
+      if (s.cursor || s.limit || s.window.to < s.window.from) reject(E.ERR_INVALID_REQUEST);
+      const result = await usage.readWindow?.(s.window) ?? reject(E.ERR_PROFILE_UNSUPPORTED);
+      const report = omitUndefinedFields(result);
+      if (!s.window.includeAccountTokenUsage) delete report.accountTokenUsage;
+      return { items: [], report };
+    },
     async usagePricing(t, c) {
       const thread = local(t);
       if (!t.ledger && !t.lineage) return totals(await usage.pricing(thread, c));
@@ -553,12 +561,24 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
       const family = t.lineage ? await d.familyPricing?.({ ...thread, ...t.lineage }) ?? reject(E.ERR_PROFILE_UNSUPPORTED) : undefined;
       return omitUndefinedFields({ ...total, ...(t.ledger && { pricing }), family });
     },
-    usageAnalysis: async (t, c) => totals(await usage.analysis(local(t), c)),
-    async outputInspect({ thread, outputId, offset }) {
-      const result = await registry.inspectTokenMiserOutput({ ...local(thread), objectId: outputId, offset, source: "original" });
-      if (!result.available) reject(E.ERR_RESOURCE_NOT_FOUND);
+    async usageAnalysis(t, c) {
+      const thread = local(t);
+      const summary = totals(await usage.pricing(thread, c));
+      if (!t.options) return summary;
+      c.signal.throwIfAborted();
+      const report = await usage.analyze?.({ ...thread, ...t.options }) ?? reject(E.ERR_PROFILE_UNSUPPORTED);
+      return { ...summary, report: omitUndefinedFields(report) };
+    },
+    async outputInspect({ thread, outputId, offset, source }) {
+      const result = await registry.inspectTokenMiserOutput({ ...local(thread), objectId: outputId, offset, source: source ?? "original" });
+      if (!result.available) {
+        if (!source) reject(E.ERR_RESOURCE_NOT_FOUND);
+        return { text: "", end: true, range: { available: false as const } };
+      }
       const text = boundedBody(result.text);
-      return { text, end: result.nextOffset === undefined && text.length === result.text.length };
+      const nextOffset = text.length === result.text.length ? result.nextOffset : result.offset + text.length;
+      const range = omitUndefinedFields({ available: true as const, offset: result.offset, nextOffset, totalCharacters: result.totalCharacters });
+      return { text, end: nextOffset === undefined, ...(source && { range }) };
     },
     toolsHistory: historyReader(d),
     async rewindPreview({ thread, turnId }, c) {
