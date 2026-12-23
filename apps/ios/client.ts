@@ -1,4 +1,4 @@
-import { WireErrorCode } from "../../packages/shared/src/contracts/pwf3";
+import { WireErrorCode, wireRetryable } from "../../packages/shared/src/contracts/pwf3";
 import {
   ReadError, createThreadDispatch, inventory, openViewer, projectTargets, readHistory, selectedReview, selectedRow,
   threadTodos, transcriptItems, turnDispatch, tuple, type LiveChange, type PhoneIdentity, type ViewerSocket,
@@ -3088,7 +3088,12 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       // A failed read never blocks a reply. The status says what failed.
       if (!signal.aborted && version === revision) {
         detailStatus.textContent = "Couldn’t load these messages · Try again";
-        if (remote) ownerAway(error instanceof ReadError && error.code === WireErrorCode.ERR_PEER_OFFLINE);
+        if (remote && error instanceof ReadError) {
+          const offline = error.code === WireErrorCode.ERR_PEER_OFFLINE;
+          // Reread only the newest page, and only after a passing failure. A
+          // failed earlier page keeps what the reader already loaded.
+          if (offline || !cursor && wireRetryable[error.code as WireErrorCode]) ownerAway(offline);
+        }
       }
     } finally {
       loading = false;
@@ -3119,8 +3124,12 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     if (denied || signal.aborted) return;
     denied = true;
     const purgedThread = threadOnly && selected ? route(host, selected) : undefined;
-    dashboard.purge(host, purgedThread);
-    activeDashboard?.purge(host, purgedThread);
+    // Another owner's summary does not need access to its messages. Its
+    // gateway withdraws the row itself when this phone may not list it.
+    if (!threadOnly || !remote) {
+      dashboard.purge(host, purgedThread);
+      activeDashboard?.purge(host, purgedThread);
+    }
     clearUpdate();
     clearTimeout(retry);
     clearTimeout(awayRetry);

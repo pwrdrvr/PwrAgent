@@ -143,13 +143,13 @@ export class ConnectBridge {
     return grant === 7 || grant === 3 ? grant : 0;
   }
 
-  // Resolve one owner's threads for a phone. Unknown and disconnected owners
-  // look alike, so an answer never confirms a computer the phone cannot see.
+  // Resolve one owner's threads for a phone. An owner this phone's dashboard
+  // cannot list looks disconnected, so an answer never confirms it exists.
   ownerThreads(phone: Session, owner: string): OwnerThreads | "denied" | "offline" {
     const consent = this.consent(phone);
     if ((consent & 3) !== 3) return "denied";
     const links = [...this.peers].filter(link => link.session.peer === owner);
-    if (!links.length) return "offline";
+    if (!links.length || !this.summaryLinks()?.has(owner)) return "offline";
     const link = links[0]!;
     const grant = links.length === 1 ? this.threadGrant(link) & consent : 0;
     if ((grant & 3) !== 3) return "denied";

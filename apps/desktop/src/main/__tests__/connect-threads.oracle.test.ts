@@ -247,7 +247,8 @@ async function run(steps: readonly Step[]) {
     const owner = model.owners[index]!;
     // This phone's own limits come first. They reveal nothing about an owner.
     if (!model.consent || (Number(model.scopes) & need) !== need) return E.ERR_SCOPE_DENIED;
-    if (!owner.version) return E.ERR_PEER_OFFLINE;
+    // A computer this gateway may not list looks like one that is not there.
+    if (!owner.version || (owner.gateway & 3) !== 3) return E.ERR_PEER_OFFLINE;
     const grant = owner.gateway & owner.owner;
     return owner.version >= 5 && (grant & need) === need ? 0 : E.ERR_SCOPE_DENIED;
   };
@@ -372,7 +373,8 @@ it.each(["owner", "gateway", "consent"] as const)("ends an open thread's feed wh
   else consent.open = false;
   refresh();
   await vi.waitFor(() => expect(active.changed).toHaveBeenCalledWith(true));
-  expect(await code(readHistory(active.viewer, { ...thread, remote: owner!.id }))).toBe(E.ERR_SCOPE_DENIED);
+  expect(await code(readHistory(active.viewer, { ...thread, remote: owner!.id })))
+    .toBe(side === "gateway" ? E.ERR_PEER_OFFLINE : E.ERR_SCOPE_DENIED);
   expect(active.closed).not.toHaveBeenCalled();
 });
 
@@ -392,6 +394,23 @@ it("submits at most once when the owner drops during a reply, and recovers only 
   expect(owner!.submitted).toEqual(["reply 1"]);
   expect((await lookup(active.viewer, owner!.id, 1)).get(4)).toBe("dispatched");
   expect(owner!.submitted).toEqual(["reply 1"]);
+});
+
+it.each(["history", "dispatch", "receipt"] as const)("keeps the phone's session when another computer never answers a %s", async call => {
+  const { owners: [owner, other], active } = await connected();
+  const stalled = new Promise<never>(() => {});
+  owner!.owner.read = () => stalled;
+  owner!.owner.replies!.submit = () => stalled;
+  owner!.owner.replies!.get = () => stalled;
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  onTestFinished(() => { vi.useRealTimers(); });
+  const result = code(call === "history" ? readHistory(active.viewer, { ...thread, remote: owner!.id })
+    : call === "dispatch" ? send(active.viewer, owner!.id, 1) : lookup(active.viewer, owner!.id, 1));
+  for (let i = 0; i < 40; i++) await vi.advanceTimersByTimeAsync(1000);
+  expect(await result).toBe(E.ERR_DEADLINE_EXCEEDED);
+  vi.useRealTimers();
+  expect(active.closed).not.toHaveBeenCalled();
+  expect(await code(readHistory(active.viewer, { ...thread, remote: other!.id }))).toBe(0);
 });
 
 it("keeps receipts apart when two gateways attest the same phone", async () => {

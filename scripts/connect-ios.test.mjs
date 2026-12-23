@@ -1187,11 +1187,54 @@ it("treats another owner's refusal as this thread only, and a refused reply as r
   expect(detail.textContent).toBe("");
   back();
   await tick();
-  expect(thread("Task A")).toBeUndefined();
+  // The gateway owns the list. Its summary can outlive access to messages.
+  expect(thread("Task A")).toBeDefined();
   expect(thread("Task B")).toBeDefined();
   expect(thread("Task L")).toBeDefined();
   expect(main.textContent).not.toContain("removed access");
   expect(routed.filter(([method]) => method === "command.dispatch")).toHaveLength(1);
+});
+
+it.each([
+  [WireErrorCode.ERR_DEADLINE_EXCEEDED, true], [WireErrorCode.ERR_PEER_DISCONNECTED, true],
+  [WireErrorCode.ERR_ITEM_TOO_LARGE, false], [WireErrorCode.ERR_RESOURCE_NOT_FOUND, false],
+])("rereads another computer's thread only after a passing failure (%s)", async (error, retries) => {
+  let failing = true;
+  const { thread, routed, tick, detail } = await remotePhone({
+    answer() { if (failing) throw new ReadError(error); },
+  });
+  thread("Task A").click();
+  await tick();
+  const before = routed.length;
+  await tick(60000);
+  expect(routed.length > before).toBe(retries);
+  failing = false;
+  if (!retries) document.getElementById("refresh").click();
+  await tick(32000);
+  expect(detail.textContent).toContain("From remote-a");
+});
+
+it("keeps loaded pages when an earlier page of another computer's thread fails", async () => {
+  const { thread, routed, tick, detail, detailStatus } = await remotePhone({ answer(_method, owner, params) {
+    const before = params.get(3);
+    if (before === "older") throw new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED);
+    const id = before ? "older" : "first";
+    return tuple([tuple(id, [tuple(id, "assistant", "Page " + id, "message", 0)])], id, undefined, tuple(1, 0));
+  } });
+  thread("Task A").click();
+  await tick();
+  const earlier = () => [...detail.querySelectorAll("button")].find(node => node.textContent === "Earlier messages").click();
+  earlier();
+  await tick();
+  expect(detail.textContent).toContain("Page older");
+  earlier();
+  await tick();
+  expect(detailStatus.textContent).toContain("Try again");
+  const reads = routed.length;
+  await tick(60000);
+  expect(routed).toHaveLength(reads);
+  expect(detail.textContent).toContain("Page older");
+  expect(detail.textContent).toContain("Page first");
 });
 
 it("lists other computers' reviews with their last saved status", async () => {

@@ -833,7 +833,8 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         const id = ++stream;
         const dispatch = method === "command.dispatch";
         const deadline = dispatch && "sign" in pair ? 30000 : 10000;
-        const phoneRpc = "sign" in pair && (method === "collection.read" || method === "thread.history" || dispatch);
+        // Another owner can stall on any call. That never ends this session.
+        const phoneRpc = "sign" in pair && (method === "collection.read" || method === "thread.history" || dispatch || !!owner);
         // Session can abort a read or command silently at its deadline. Allow an error
         // to cross the wire, then cancel just this RPC and probe liveness
         // separately. Concurrent timeouts share one outstanding PING.
