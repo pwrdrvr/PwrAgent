@@ -1432,7 +1432,7 @@ MIT
 - es-errors@1.3.0 | https://github.com/ljharb/es-errors
 - es-object-atoms@1.1.2 | https://github.com/ljharb/es-object-atoms
 - es-set-tostringtag@2.1.0 | https://github.com/es-shims/es-set-tostringtag
-- es-toolkit@1.52.0 | https://github.com/toss/es-toolkit
+- es-toolkit@1.54.0 | https://github.com/toss/es-toolkit
 - escape-html@1.0.3 | component/escape-html
 - escape-string-regexp@5.0.0 | sindresorhus/escape-string-regexp
 - estree-util-is-identifier-name@3.0.0 | syntax-tree/estree-util-is-identifier-name
@@ -8509,13 +8509,13 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-es-toolkit@1.52.0 (MIT)
+es-toolkit@1.54.0 (MIT)
 -----------------------
 
 Applies to:
-- es-toolkit@1.52.0 (MIT)
+- es-toolkit@1.54.0 (MIT)
 
-Representative file: es-toolkit@1.52.0/LICENSE
+Representative file: es-toolkit@1.54.0/LICENSE
 
 MIT License
 
