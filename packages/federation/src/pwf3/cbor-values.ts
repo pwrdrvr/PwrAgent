@@ -23,43 +23,59 @@ export function encodeBytes(value: DetCbor, initialDepth = 0, budget = maxBytes)
     if (size > budget) throw new CborSizeError("CBOR byte limit exceeded");
   }
 
-  const bytes: number[] = [];
+  // Payloads reach 256 KiB, so copy whole ranges. A number[] costs several
+  // operations and eight bytes for each byte written.
+  let bytes = new Uint8Array(256);
+  let size = 0;
+  function reserve(count: number) {
+    if (size + count > bytes.length) {
+      const grown = new Uint8Array(Math.max(size + count, bytes.length * 2));
+      grown.set(bytes.subarray(0, size));
+      bytes = grown;
+    }
+  }
+  function push(byte: number) {
+    reserve(1);
+    bytes[size++] = byte;
+  }
   function head(major: number, n: bigint) {
     check(n >= 0n && n <= 0xffffffffffffffffn);
     if (n < 24n) {
-      bytes.push(major * 32 + Number(n));
+      push(major * 32 + Number(n));
       return;
     }
     const power = n <= 255n ? 0 : n <= 65535n ? 1 : n <= 0xffffffffn ? 2 : 3;
-    bytes.push(major * 32 + 24 + power);
+    push(major * 32 + 24 + power);
     for (let i = (1 << power) - 1; i >= 0; i--) {
-      bytes.push(Number((n >> BigInt(i * 8)) & 255n));
+      push(Number((n >> BigInt(i * 8)) & 255n));
     }
   }
 
   function write(item: DetCbor, depth: number) {
     check(depth <= maxDepth);
-    checkSize(bytes.length + 1);
+    checkSize(size + 1);
     if (item === null || typeof item === "boolean") {
-      bytes.push(item === null ? 246 : item ? 245 : 244);
+      push(item === null ? 246 : item ? 245 : 244);
     } else if (typeof item === "number" || typeof item === "bigint") {
       check(typeof item === "bigint" || Number.isSafeInteger(item));
       const n = BigInt(item);
       if (n < 0n) head(1, -1n - n);
       else head(0, n);
     } else if (typeof item === "string" || item instanceof Uint8Array) {
-      checkSize(bytes.length + item.length);
+      checkSize(size + item.length);
       const data = typeof item === "string" ? encoder.encode(item) : item;
       if (typeof item === "string") check(utf8.decode(data) === item);
       head(typeof item === "string" ? 3 : 2, BigInt(data.length));
-      checkSize(bytes.length + data.length);
-      for (const byte of data) bytes.push(byte);
+      checkSize(size + data.length);
+      reserve(data.length);
+      bytes.set(data, size);
+      size += data.length;
     } else if (Array.isArray(item)) {
       head(4, BigInt(item.length));
       for (const child of item) write(child, depth + 1);
     } else {
       check(item instanceof Map);
-      checkSize(bytes.length + 2 * item.size);
+      checkSize(size + 2 * item.size);
       head(5, BigInt(item.size));
       for (const key of [...item.keys()].sort((a, b) => a - b)) {
         check(Number.isSafeInteger(key) && key > 0);
@@ -67,10 +83,10 @@ export function encodeBytes(value: DetCbor, initialDepth = 0, budget = maxBytes)
         write(item.get(key), depth + 1);
       }
     }
-    checkSize(bytes.length);
+    checkSize(size);
   }
   write(value, initialDepth);
-  return new Uint8Array(bytes);
+  return bytes.slice(0, size);
 }
 
 export function decodeCbor(bytes: Uint8Array): Pwf3IpcResult<DetCbor> {

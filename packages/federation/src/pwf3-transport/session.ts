@@ -501,8 +501,9 @@ export class Session {
   }
 
   // Local request IDs increase for the entire session, even after cancellation.
+  // `written` reports whether the carrier accepted the frame, never delivery.
   request(streamId: number, method: string, remaining: number, params: DetCbor, signal: AbortSignal,
-    route?: NativeRoute) {
+    route?: NativeRoute, written?: (sent: boolean) => void) {
     signal.throwIfAborted();
     if (this.closed || !this.remoteRole || !uint(remaining) || uint(streamId) <= this.lastRequestId || streamId > 0x7fffffff) throw protocol;
     if (this.pendingRpc.size >= 4096) throw flow;
@@ -547,7 +548,7 @@ export class Session {
     this.pendingRpc.set(streamId, {
       remove, required, native, startedAt: this.options.now(), method: boundMethodLabel(method),
     });
-    this.send({ lane: 2, frameType: 1, streamId, flags: 0, payload });
+    this.enqueue({ lane: 2, frameType: 1, streamId, flags: 0, payload }, undefined, written);
   }
 
   // The receiving viewer depends on the remote grant whichever side

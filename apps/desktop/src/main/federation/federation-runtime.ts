@@ -7347,34 +7347,47 @@ export class DesktopFederationRuntime {
         && desktopFederationState.read("gatewayInstanceId") === gatewayInstanceId
         && desktopFederationState.read("gatewayPublicKey") === gatewayPublicKeyPem
         && !desktopFederationState.read("pendingInviteToken");
+      // A timeout, a refusal or a locked key store proves nothing about the
+      // gateway's identity. Keep the authenticated legacy link and offer the
+      // migration again on the next connection.
+      let offer: { identity: string; proof: unknown } | undefined;
+      const gateway = gatewayPin(gatewayInstanceId, gatewayPublicKeyPem);
       try {
         const identity = await production.keys.loadOrCreate();
         if (!current()) return;
-        const gateway = gatewayPin(gatewayInstanceId, gatewayPublicKeyPem);
-        const result = await this.rpcFor({ scope: "remote", instanceId: gatewayInstanceId }).request<unknown>({
+        const proof = await this.rpcFor({ scope: "remote", instanceId: gatewayInstanceId }).request<unknown>({
           method: migrationMethod, params: migrationProof(identity, gatewayInstanceId, client.sessionId, gateway.scopes),
           timeoutMs: 10000,
         });
-        if (!current()) return;
-        verifyMigration(result, gateway, gatewayPublicKeyPem, identity.id, client.sessionId);
-        const migration: GatewayMigration = {
-          sessionId: client.sessionId, proof: result, capabilities: client.capabilities,
-          checkoutV2: client.resourceCheckoutProtocol === 2,
-          securePairing,
-        };
-        this.pendingGatewayMigration = JSON.stringify(migration);
-        this.pwf3Observability.recordMigrationNegotiated({
-          peerId: gatewayInstanceId,
-          sessionId: client.sessionId,
+        offer = { identity: identity.id, proof };
+      } catch (error) {
+        log.warn("PWF3 migration was not completed. Keeping pinned legacy federation until the next connection.", {
+          reason: redactFederationDiagnostic(error instanceof Error ? error.message : String(error)),
         });
-        replacingLegacyWithPwf3 = true;
-      } catch {
-        if (!current()) return;
-        this.migrationFailed = true;
       }
-      // The normal reconnect supervisor owns the replacement and its generation.
-      client.close();
-      return;
+      if (!current()) return;
+      if (offer) {
+        try {
+          verifyMigration(offer.proof, gateway, gatewayPublicKeyPem, offer.identity, client.sessionId);
+          const migration: GatewayMigration = {
+            sessionId: client.sessionId, proof: offer.proof, capabilities: client.capabilities,
+            checkoutV2: client.resourceCheckoutProtocol === 2,
+            securePairing,
+          };
+          this.pendingGatewayMigration = JSON.stringify(migration);
+          this.pwf3Observability.recordMigrationNegotiated({
+            peerId: gatewayInstanceId,
+            sessionId: client.sessionId,
+          });
+          replacingLegacyWithPwf3 = true;
+        } catch {
+          // Only a wrong signature or key is terminal for this startup.
+          this.migrationFailed = true;
+        }
+        // The normal reconnect supervisor owns the replacement and its generation.
+        client.close();
+        return;
+      }
     }
     log.info("federation client connected", { gatewayUrl });
     this.declareMemberRole(gatewayInstanceId, client.capabilities);
