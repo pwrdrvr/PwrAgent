@@ -754,6 +754,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   const factoryProfileOwner = new FactoryProfileOwner(leaseManager, () => bootMode === "active-profile" && isRunning());
   if (bootMode === "active-profile") {
     await federationRuntime.prepareFactoryLocalIdentity();
+    if (!isRunning()) throw new Error("Owner startup was cancelled by shutdown.");
     factoryProfileOwner.recover();
     ownerSubscriptions.add(() => { leaseManager.release("factory"); });
   }
