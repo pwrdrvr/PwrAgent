@@ -1,4 +1,7 @@
-import { automationSettings, heldWake, resolveWake, watchCommand, watchResult } from "./pwf3-forge";
+import {
+  automationSettings, branchDrift, commitPlan, draftedMessage, heldWake, pushResult, resolveWake, retainedBranch,
+  switchedBranch, updatedBranch, watchCommand, watchResult,
+} from "./pwf3-forge";
 import { approvalEvidence } from "./pwf3-history-entry";
 import { CELESTIAL_ICON_IDS } from "./celestial";
 import { fleetConfiguration, fleetConfigured, fleetDispatch, fleetDispatched, fleetRequest, fleetStatus } from "./pwf3-factory-fleet";
@@ -839,8 +842,9 @@ function buildQueries() {
     )),
     "git.heldWakes": git(row({ projectKey: id, ...page, detailed: opt(lit(true)) }),
       row({ items: array(state, 200), nextCursor: opt(cursor), wakeups: opt(array(heldWake, 200)) })),
-    "git.drift": git(directory, row({ expected: id, actual: id })),
-    "git.plan": git(directory, list(file)),
+    "git.drift": git(union(directory, row({ gitThread: threadKey, expectedBranch: opt(id) })),
+      union(row({ expected: id, actual: id }), row({ gitResult: branchDrift }))),
+    "git.plan": git(union(directory, gitThread), union(list(file), row({ gitResult: commitPlan }))),
     "git.pullRequests": git(threadPage, list(pr)),
     "git.status": git(directory, atomic(gitSummary)),
     "git.workingState": git(threadPage, list(gitSummary)),
@@ -1312,11 +1316,16 @@ function buildCommands() {
     "git.squashMerge": writeGit(union(pull, row({ gitThread: threadKey, repository: id, pr: integer(1, 0xffffffff), url: label })),
       row({ expectedHead: id, expectedBase: id, strategy: lit("squash"), rememberMethod: opt(bool) }),
       union(row({ sha: id }), row({ gitMerge: mergeOutcome }))),
-    "git.expectedBranch": writeGit(directory, branch),
-    "git.retainDrift": writeGit(directory, branch),
-    "git.switch": writeGit(directory, branch),
-    "git.draft": writeGit(directory, branch, row({ message: body })),
-    "git.commitPush": writeGit(directory, row({ expectedHead: id, message: body, branch: id })),
+    "git.expectedBranch": writeGit(union(directory, gitThread), union(branch,
+      row({ gitAction: row({ branch: id }) })), union(changed, row({ gitResult: updatedBranch }))),
+    "git.retainDrift": writeGit(union(directory, gitThread), union(branch,
+      row({ gitAction: row({ expectedBranch: id, observedBranch: id }) })), union(changed, row({ gitResult: retainedBranch }))),
+    "git.switch": writeGit(union(directory, gitThread), union(branch,
+      row({ gitAction: row({ branch: id }) })), union(changed, row({ gitResult: switchedBranch }))),
+    "git.draft": writeGit(union(directory, gitThread), union(branch,
+      row({ gitAction: lit(true) })), union(row({ message: body }), row({ gitResult: draftedMessage }))),
+    "git.commitPush": writeGit(union(directory, gitThread), union(row({ expectedHead: id, message: body, branch: id }),
+      row({ gitAction: row({ remote: id, message: body }) })), union(changed, row({ gitResult: pushResult }))),
     "git.handoff": writeGit(threadKey, move),
     "git.newWorktree": writeGit(threadKey, move),
     "git.recreate": writeGit(threadKey, move),
@@ -1734,7 +1743,7 @@ function buildRegistry() {
         selector.detailed ? { additionalProfiles: [[2, 5]] } : {});
       continue;
     }
-    if (tag === "git.preflight") {
+    if (tag === "git.preflight" || tag === "git.drift" || tag === "git.plan") {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
         "gitThread" in selector ? { additionalProfiles: [[2, 5]] } : {});
       continue;
@@ -1806,7 +1815,7 @@ function buildRegistry() {
       } : undefined;
     }
     register("command.dispatch", profileId, mask, dispatch, receipt, shared, v => {
-      if ("gitThread" in v.target || (tag.startsWith("git.") && ("fingerprint" in v.typedInput
+      if ("gitThread" in v.target || "gitAction" in v.typedInput || (tag.startsWith("git.") && ("fingerprint" in v.typedInput
         || "watchCommand" in v.typedInput || "automation" in v.typedInput || "resolutions" in v.typedInput
         || "rememberMethod" in v.typedInput || "provider" in v.typedInput))) {
         return { additionalProfiles: [[2, 5]] as const };

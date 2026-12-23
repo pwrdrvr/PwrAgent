@@ -281,24 +281,8 @@ function bindGitPorts(desktop: DesktopEngineServices): DesktopPlatformServices["
       return { gitPolicy, ...(request.url && { snapshot: await snapshot(thread, request.url) }) };
     },
     heldWakes: request => requireFn(backend.listProjectHeldWakeups)(request),
-    async drift(dirId, { signal }) {
-      const target = await resolveDirectoryThread(registry, dirId, signal);
-      const result = await requireFn(backend.checkThreadBranchDrift)({ backend: target.backend, threadId: target.threadId });
-      const raw = result as unknown as Record<string, unknown>;
-      return {
-        expected: typeof raw.expectedBranch === "string" ? raw.expectedBranch : "",
-        actual: typeof raw.actualBranch === "string" ? raw.actualBranch
-          : typeof raw.currentBranch === "string" ? raw.currentBranch : "",
-      };
-    },
-    async plan(dirId, { signal }) {
-      const target = await resolveDirectoryThread(registry, dirId, signal);
-      const result = await requireFn(backend.readThreadCommitPushPlan)({
-        backend: target.backend, threadId: target.threadId, worktreePath: target.worktreePath,
-      });
-      const files = (result as unknown as { files?: Array<{ path: string; size?: number }> }).files ?? [];
-      return files.map(f => ({ path: f.path, size: f.size ?? 0 }));
-    },
+    drift: request => requireFn(backend.checkThreadBranchDrift)(request),
+    plan: request => requireFn(backend.readThreadCommitPushPlan)(request),
     async commits(dirId, { signal }) {
       const target = await resolveDirectoryThread(registry, dirId, signal);
       const result = await requireFn(backend.listWorktreeUnpublishedCommits)({
@@ -354,39 +338,11 @@ function bindGitPorts(desktop: DesktopEngineServices): DesktopPlatformServices["
       }, { deadlineAt: caller.deadlineAt, expectedHeadSha: current.head });
       return { gitMerge: omitUndefinedFields(gitMerge) };
     },
-    async expectBranch({ dirId, branch }) {
-      const target = await resolveDirectoryThread(registry, dirId, new AbortController().signal);
-      await requireFn(backend.updateThreadExpectedBranch)({ backend: target.backend, threadId: target.threadId, expectedBranch: branch } as unknown as Parameters<NonNullable<FederationBackendOperations["updateThreadExpectedBranch"]>>[0]);
-      return true;
-    },
-    async retainDrift({ dirId, branch }) {
-      const target = await resolveDirectoryThread(registry, dirId, new AbortController().signal);
-      await requireFn(backend.retainThreadBranchDrift)({ backend: target.backend, threadId: target.threadId, branch } as unknown as Parameters<NonNullable<FederationBackendOperations["retainThreadBranchDrift"]>>[0]);
-      return true;
-    },
-    async switchBranch({ dirId, branch, expectedHead }) {
-      const target = await resolveDirectoryThread(registry, dirId, new AbortController().signal);
-      await requireFn(backend.switchThreadBranch)({
-        backend: target.backend, threadId: target.threadId, worktreePath: target.worktreePath, branch, expectedHead,
-      });
-      return true;
-    },
-    async draft({ dirId, branch, expectedHead }) {
-      const target = await resolveDirectoryThread(registry, dirId, new AbortController().signal);
-      const result = await requireFn(backend.draftThreadCommitMessage)({
-        backend: target.backend, threadId: target.threadId, worktreePath: target.worktreePath, branch, expectedHead,
-      });
-      const raw = result as unknown as { message?: string; subject?: string };
-      return raw.message ?? raw.subject ?? "";
-    },
-    async commitPush({ dirId, expectedHead, message, branch }) {
-      const target = await resolveDirectoryThread(registry, dirId, new AbortController().signal);
-      await requireFn(backend.commitAndPushThread)({
-        backend: target.backend, threadId: target.threadId, worktreePath: target.worktreePath,
-        expectedHead, message, branch,
-      });
-      return true;
-    },
+    expectBranch: request => requireFn(backend.updateThreadExpectedBranch)(request),
+    retainDrift: request => requireFn(backend.retainThreadBranchDrift)(request),
+    switchBranch: request => requireFn(backend.switchThreadBranch)(request),
+    draft: request => requireFn(backend.draftThreadCommitMessage)(request),
+    commitPush: request => requireFn(backend.commitAndPushThread)(request),
     async handoff({ backend: b, threadId, dirId, destination }) {
       await requireFn(backend.handoffThreadWorkspace)({
         backend: b, threadId, sourcePath: dirId, targetBranch: destination, mode: "existing",

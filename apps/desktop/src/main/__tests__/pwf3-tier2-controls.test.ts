@@ -176,3 +176,36 @@ it.each([false, true])("round trips project rules and all held wake decisions (r
   }
   expect(legacy).not.toHaveBeenCalled();
 });
+
+it.each([false, true])("uses the owner thread checkout and preserves push refusals (routed %s)", async routed => {
+  const { backend, owner, viewer, gateway, legacy } = await network(routed);
+  for (const node of [owner, viewer, gateway]) node?.caps.push("thread_git_actions_v1");
+  const thread = { backend: "claude", threadId: "t" } as const;
+  const drift = { ...thread, expectedBranch: "feature", observedBranch: "main" };
+  const branch = { ...thread, branch: "feature" };
+  const plan = { ok: true, branch: "feature", defaultRemote: "fork", changedFiles: 1, conflictedFiles: 0,
+    remotes: [{ name: "fork", unpushedCommits: 5 }] };
+  const refusal = { ok: false, reason: "failed", message: "push rejected", commit: "abc" };
+  const push = vi.fn(async () => refusal);
+  const retain = vi.fn(async () => ({ ...drift, retainedAt: 10 }));
+  const change = vi.fn(async () => ({ ok: false, reason: "dirty", message: "dirty" }));
+  Object.assign(owner.desktop.backend, {
+    checkThreadBranchDrift: async () => ({ ...drift, drifted: true, checkedAt: 1 }),
+    updateThreadExpectedBranch: async () => ({ ...branch, updatedAt: 8 }),
+    retainThreadBranchDrift: retain, switchThreadBranch: change,
+    readThreadCommitPushPlan: async () => plan, draftThreadCommitMessage: async () => ({ ok: true, message: "commit" }),
+    commitAndPushThread: push,
+  });
+  expect(await backend.checkThreadBranchDrift({ ...thread, expectedBranch: drift.expectedBranch })).toEqual({ ...drift, drifted: true, checkedAt: 1 });
+  expect(await backend.updateThreadExpectedBranch(branch)).toEqual({ ...branch, updatedAt: 8 });
+  expect(await backend.retainThreadBranchDrift(drift)).toEqual({ ...drift, retainedAt: 10 });
+  expect(retain).toHaveBeenCalledWith(drift);
+  expect(await backend.switchThreadBranch(branch)).toMatchObject({ ok: false, reason: "dirty" });
+  expect(change).toHaveBeenCalledWith(branch);
+  expect(await backend.readThreadCommitPushPlan(thread)).toEqual(plan);
+  expect(await backend.draftThreadCommitMessage(thread)).toEqual({ ok: true, message: "commit" });
+  const request = { ...thread, message: "commit", remote: "fork" };
+  expect(await backend.commitAndPushThread(request)).toEqual(refusal);
+  expect(push).toHaveBeenCalledWith(request);
+  expect(legacy).not.toHaveBeenCalled();
+});

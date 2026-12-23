@@ -13,7 +13,7 @@
   "directory": "rIvkn1GyzV7jr8Nbar1sKUoxEXlgVv0ArBpQIGren0I=",
   "domain.read/navigation.workspace": "gZzRYs7frIjMHktlX+ZwkoRQVuZlOuC8iLtdcbz3weI=",
   "domain.read/search.metadata": "CrfJJxfmYjV4WMXno7P72Ksl0L741sI/80i7aHBKOy8=",
-  "events.subscribe/command": "mi6kNPdjnl5Jw7iOhbuuMQH/geor2+TrFoRvkeMOdWE=",
+  "events.subscribe/command": "xe7OgibHM+41jgrUAC+stP7nUMaqi5R04zMLeclNU3Y=",
   "events.subscribe/dashboard": "6P7O4y9Mf3/FVyAQQzEmM94m8kfqhQncxpYb/CesiBo=",
   "thread.subscribe/thread": "AK2NgEiz3RVYuXqk7tHbm/51f2C4lNK9CBsGLSNZCKY=",
   "resource.prepare": "U0WTfu37KE7kqCOo8aBOpn/evZ7e78xASHg+6fC4ESY=",
@@ -156,5 +156,17 @@
   "command.receipt/git.squashMerge": "K1djq2qJLi5OeN7FEVwwDXxwiVh5KIlRgI4bC3Vcj3U=",
   "command.receipt/git.watch": "BO14lWCFzDfy2JYkl5i8PcbeyoqbBnOGTdY21qJMy1U=",
   "domain.read/git.heldWakes": "zp03YEPau5Txhij81WKY5pr+g7hf/uVUirTOmveU2/c=",
-  "domain.read/git.preflight": "MnrO+FeoSYn93Msr/CyxqtDyxhN7x3aRhp1jdRO21ic="
+  "domain.read/git.preflight": "MnrO+FeoSYn93Msr/CyxqtDyxhN7x3aRhp1jdRO21ic=",
+  "command.dispatch/git.commitPush": "vMChB6xxm9qxD+eSXvNY7QrxrpxuAWiz+MH+nT07yaE=",
+  "command.dispatch/git.draft": "XqLA0tqIb4p1a8L8kDaG2H2SQTbf50qFVwpsrwap+Ks=",
+  "command.dispatch/git.expectedBranch": "aRBorXnn7xW3KIVLY0jzU8zIoqm2V86CKzzR451+nA0=",
+  "command.dispatch/git.retainDrift": "ucHl63w4w7/W5KSSPfgPEb4xLZ2V1paEYcXZSnqRRGU=",
+  "command.dispatch/git.switch": "4201yYFQ8vWqUjAfsxKDakyiHtWap+M0UU3fiswwl74=",
+  "command.receipt/git.commitPush": "x5O9gmTzRMC60nZBCZNOOevGZ7ml130VAOCfi0uwQV8=",
+  "command.receipt/git.draft": "SMX5oCr3yDOozFLKwcaS/ldp+Mb1iOY87ZHlsNJbEco=",
+  "command.receipt/git.expectedBranch": "696U9XVquLliP9vdW9P4tVjg3YgAr5y4IH0NOVoRvT4=",
+  "command.receipt/git.retainDrift": "1UHDAP5ocKHmxJscf+hLZvql34yaJXjSHkBNhYM+yLU=",
+  "command.receipt/git.switch": "06pDD+lmecKJ7jo3l6YlnilMe2KKpLom6XYrYSiFH+w=",
+  "domain.read/git.drift": "2M0kY7cJrk7f9cPR4eoI5KW/JijfsEwwEL+4mcab4YY=",
+  "domain.read/git.plan": "gKKfDtnD96eM/EX+UeVFJkRe/oPnJiA3RWrGzOtVsk4="
 }

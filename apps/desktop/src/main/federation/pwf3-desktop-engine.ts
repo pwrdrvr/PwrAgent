@@ -520,8 +520,9 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
             || !("threadId" in target.gitThread) || typeof target.gitThread.threadId !== "string" || typeof target.gitThread.backend !== "string") return false;
           const { backend, threadId } = target.gitThread;
           if (context.callerNamespace || !isAppServerBackendKind(backend) || !caps.includes("turn_control")) return false;
-          if (request.tag === "git.preflight") {
-            if (!caps.includes("thread_pull_request_merge_v1") || !visible(viewer, { backend, threadId })) return false;
+          if ("selector" in request) {
+            const capability = request.tag === "git.preflight" ? "thread_pull_request_merge_v1" : "thread_git_actions_v1";
+            if (!caps.includes(capability) || !visible(viewer, { backend, threadId })) return false;
           } else if (!authority?.allows(() => [app.origins.get(backend, threadId)])) {
             throw new CommandError(E.ERR_LINK_ORIGIN_FENCED);
           }
@@ -3773,56 +3774,72 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async checkThreadBranchDrift(request: Input<"checkThreadBranchDrift">) {
     const client = this.native();
     if (!client) return super.checkThreadBranchDrift(request);
-    const res = await client.read({ tag: "git.drift", selector: { dirId: request.threadId } });
-    return { expectedBranch: res.expected, actualBranch: res.actual } as unknown as Awaited<ReturnType<Backend["checkThreadBranchDrift"]>>;
+    const response = await client.read({ tag: "git.drift", selector: { gitThread: identity(request), ...(request.expectedBranch && { expectedBranch: request.expectedBranch }) } });
+    if (!("gitResult" in response)) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return response.gitResult;
   }
 
   override async updateThreadExpectedBranch(request: Input<"updateThreadExpectedBranch">) {
     const client = this.native();
     if (!client) return super.updateThreadExpectedBranch(request);
-    const req = request as unknown as { threadId: string; expectedBranch?: string };
-    await confirmed(client, { ...admission(client), tag: "git.expectedBranch", target: { dirId: req.threadId }, typedInput: { branch: req.expectedBranch ?? "", expectedHead: "head" } });
-    return {} as Awaited<ReturnType<Backend["updateThreadExpectedBranch"]>>;
+    const receipt = await confirmed(client, { ...admission(client), tag: "git.expectedBranch",
+      target: { gitThread: identity(request) }, typedInput: { gitAction: { branch: request.branch } } });
+    if (receipt.tag !== "git.expectedBranch" || !receipt.result || !("gitResult" in receipt.result)) {
+      throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    }
+    return receipt.result.gitResult;
   }
 
   override async retainThreadBranchDrift(request: Input<"retainThreadBranchDrift">) {
     const client = this.native();
     if (!client) return super.retainThreadBranchDrift(request);
-    const req = request as unknown as { threadId: string; branch?: string };
-    await confirmed(client, { ...admission(client), tag: "git.retainDrift", target: { dirId: req.threadId }, typedInput: { branch: req.branch ?? "", expectedHead: "head" } });
-    return {} as Awaited<ReturnType<Backend["retainThreadBranchDrift"]>>;
+    const receipt = await confirmed(client, { ...admission(client), tag: "git.retainDrift",
+      target: { gitThread: identity(request) }, typedInput: { gitAction: { expectedBranch: request.expectedBranch, observedBranch: request.observedBranch } } });
+    if (receipt.tag !== "git.retainDrift" || !receipt.result || !("gitResult" in receipt.result)) {
+      throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    }
+    return receipt.result.gitResult;
   }
 
   override async switchThreadBranch(request: Input<"switchThreadBranch">) {
     const client = this.native();
     if (!client) return super.switchThreadBranch(request);
-    const req = request as unknown as { worktreePath?: string; threadId?: string; branch?: string; expectedHead?: string };
-    await confirmed(client, { ...admission(client), tag: "git.switch", target: { dirId: req.worktreePath ?? req.threadId ?? "" }, typedInput: { branch: req.branch ?? "", expectedHead: req.expectedHead ?? "head" } });
-    return {} as Awaited<ReturnType<Backend["switchThreadBranch"]>>;
+    const receipt = await confirmed(client, { ...admission(client), tag: "git.switch",
+      target: { gitThread: identity(request) }, typedInput: { gitAction: { branch: request.branch } } });
+    if (receipt.tag !== "git.switch" || !receipt.result || !("gitResult" in receipt.result)) {
+      throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    }
+    return receipt.result.gitResult;
   }
 
   override async readThreadCommitPushPlan(request: Input<"readThreadCommitPushPlan">) {
     const client = this.native();
     if (!client) return super.readThreadCommitPushPlan(request);
-    const req = request as unknown as { worktreePath?: string; threadId?: string };
-    const res = await client.read({ tag: "git.plan", selector: { dirId: req.worktreePath ?? req.threadId ?? "" } });
-    return { files: res.items.map(i => ({ path: i.path, size: Number(i.length) })) } as unknown as Awaited<ReturnType<Backend["readThreadCommitPushPlan"]>>;
+    const response = await client.read({ tag: "git.plan", selector: { gitThread: identity(request) } });
+    if (!("gitResult" in response)) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return response.gitResult;
   }
 
   override async draftThreadCommitMessage(request: Input<"draftThreadCommitMessage">) {
     const client = this.native();
     if (!client) return super.draftThreadCommitMessage(request);
-    const req = request as unknown as { worktreePath?: string; threadId?: string; branch?: string; expectedHead?: string };
-    const r = await client.command({ ...admission(client), tag: "git.draft", target: { dirId: req.worktreePath ?? req.threadId ?? "" }, typedInput: { branch: req.branch ?? "HEAD", expectedHead: req.expectedHead ?? "head" } });
-    return { message: r.tag === "git.draft" ? r.result?.message ?? "" : "" } as unknown as Awaited<ReturnType<Backend["draftThreadCommitMessage"]>>;
+    const receipt = await confirmed(client, { ...admission(client), tag: "git.draft",
+      target: { gitThread: identity(request) }, typedInput: { gitAction: true } });
+    if (receipt.tag !== "git.draft" || !receipt.result || !("gitResult" in receipt.result)) {
+      throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    }
+    return receipt.result.gitResult;
   }
 
   override async commitAndPushThread(request: Input<"commitAndPushThread">) {
     const client = this.native();
     if (!client) return super.commitAndPushThread(request);
-    const req = request as unknown as { worktreePath?: string; threadId?: string; branch?: string; expectedHead?: string; message?: string };
-    await confirmed(client, { ...admission(client), tag: "git.commitPush", target: { dirId: req.worktreePath ?? req.threadId ?? "" }, typedInput: { branch: req.branch ?? "HEAD", expectedHead: req.expectedHead ?? "head", message: req.message ?? "" } });
-    return {} as Awaited<ReturnType<Backend["commitAndPushThread"]>>;
+    const receipt = await confirmed(client, { ...admission(client), tag: "git.commitPush",
+      target: { gitThread: identity(request) }, typedInput: { gitAction: { remote: request.remote, message: request.message } } });
+    if (receipt.tag !== "git.commitPush" || !receipt.result || !("gitResult" in receipt.result)) {
+      throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    }
+    return receipt.result.gitResult;
   }
 
   override async refreshDirectoryGitStatuses(request: Input<"refreshDirectoryGitStatuses">) {

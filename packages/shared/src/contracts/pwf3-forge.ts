@@ -80,3 +80,21 @@ export const watchResult = union(
     })),
   }),
 );
+
+const refusal = {
+  ok: lit(false), message: body, reason: one("busy", "locked", "no_checkout", "dirty", "unknown_branch", "branch_in_use",
+    "detached", "no_remote", "unknown_remote", "conflicted", "message_required", "nothing_to_push", "invalid", "failed",
+    "unsupported", "forbidden"),
+};
+export const branchDrift = row({ ...thread, expectedBranch: opt(id), observedBranch: opt(id), drifted: bool, checkedAt: u53 });
+export const updatedBranch = row({ ...thread, branch: id, updatedAt: u53 });
+export const retainedBranch = row({ ...thread, expectedBranch: id, observedBranch: id, retainedAt: u53 });
+export const switchedBranch = union(row(refusal), row({ ok: lit(true), branch: id, switched: bool }));
+export const commitPlan = union(row(refusal), row({
+  ok: lit(true), branch: opt(id), defaultBranch: opt(id), upstream: opt(row({ remote: id, branch: id })),
+  remotes: array(row({ name: id, url: opt(label), unpushedCommits: u32 }), 256), defaultRemote: opt(id),
+  changedFiles: u32, conflictedFiles: u32,
+}));
+export const draftedMessage = union(row(refusal), row({ ok: lit(true), message: body }));
+export const pushResult = union(row({ ...refusal, commit: opt(id) }),
+  row({ ok: lit(true), branch: id, remote: id, commit: opt(id) }));

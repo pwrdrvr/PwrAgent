@@ -22,7 +22,7 @@ export function fingerprints(operations: readonly Operation[], portable = false)
         && value.variants[1].fields?.[0]?.name === "authorityOutcome"
         && (key.includes("/checkout.") || key === "events.subscribe/command")) return value.variants[0];
       if ((key.includes("/git.") || key === "events.subscribe/command") && value?.kind === "union"
-        && value.variants.length === 2 && ["gitThread", "gitPolicy", "gitMerge", "fingerprint", "watchCommand", "automation", "resolutions"].includes(
+        && value.variants.length === 2 && ["gitThread", "gitPolicy", "gitMerge", "gitAction", "gitResult", "fingerprint", "watchCommand", "automation", "resolutions"].includes(
           value.variants[1].fields?.[0]?.name,
         )) return value.variants[0];
       if (key === "command.dispatch/turn.control" && value?.kind === "union" && value.variants.length === 2
@@ -56,6 +56,18 @@ const optionalSuffixes = new Map([
   ["command.receipt/git.resolveWake", ["results/2"]],
   ["command.dispatch/git.detach", ["provider/3", "detached/2"]],
   ["command.receipt/git.detach", ["detached/2"]],
+  ["domain.read/git.drift", []],
+  ["domain.read/git.plan", []],
+  ["command.dispatch/git.expectedBranch", []],
+  ["command.receipt/git.expectedBranch", []],
+  ["command.dispatch/git.retainDrift", []],
+  ["command.receipt/git.retainDrift", []],
+  ["command.dispatch/git.switch", []],
+  ["command.receipt/git.switch", []],
+  ["command.dispatch/git.draft", []],
+  ["command.receipt/git.draft", []],
+  ["command.dispatch/git.commitPush", []],
+  ["command.receipt/git.commitPush", []],
   ["domain.read/git.preflight", []],
   ["command.dispatch/git.autoDispatch", ["autoFix/2"]],
   ["command.receipt/git.autoDispatch", ["autoFix/2"]],

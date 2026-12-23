@@ -175,8 +175,8 @@ export interface DesktopPlatformServices extends DesktopServices {
     pulls(projectKey: string, caller: Read): List<Pr>;
     preflight(pull: Selector<"git.preflight">, caller: Read): Promise<QueryResult<"git.preflight">>;
     heldWakes: BackendOperation<"listProjectHeldWakeups">;
-    drift(dirId: string, caller: Read): Promise<QueryResult<"git.drift">>;
-    plan(dirId: string, caller: Read): List<FileEntry>;
+    drift: BackendOperation<"checkThreadBranchDrift">;
+    plan: BackendOperation<"readThreadCommitPushPlan">;
     commits(dirId: string, caller: Read): List<QueryResult<"git.commits">["items"][number]>;
     diff(dirId: string, base: string, head: string, caller: Read): List<{ path: string; patch: string }>;
     lock(dirId: string, caller: Read): Promise<{ holder?: Thread; version: string }>;
@@ -189,11 +189,11 @@ export interface DesktopPlatformServices extends DesktopServices {
     resolveWake: BackendOperation<"resolveProjectHeldWakeups">;
     squashMerge(request: Infer<(typeof commands)["git.squashMerge"]["target"]> & Input<"git.squashMerge">,
       caller: Write): Promise<Result<"git.squashMerge"> | undefined>;
-    expectBranch: BranchChange<"git.expectedBranch">;
-    retainDrift: BranchChange<"git.retainDrift">;
-    switchBranch: BranchChange<"git.switch">;
-    draft(request: { dirId: string } & Input<"git.draft">, caller: Write): Promise<string | undefined>;
-    commitPush: BranchChange<"git.commitPush">;
+    expectBranch: BackendOperation<"updateThreadExpectedBranch">;
+    retainDrift: BackendOperation<"retainThreadBranchDrift">;
+    switchBranch: BackendOperation<"switchThreadBranch">;
+    draft: BackendOperation<"draftThreadCommitMessage">;
+    commitPush: BackendOperation<"commitAndPushThread">;
     handoff: ThreadChange<"git.handoff">;
     newWorktree: ThreadChange<"git.newWorktree">;
     recreate: ThreadChange<"git.recreate">;
@@ -639,11 +639,15 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
         nextCursor, ...(s.detailed && { wakeups: items }),
       });
     },
-    gitDrift: (s, c) => git.drift(s.dirId, c),
-    async gitPlan(s, c) {
-      const items = (await git.plan(s.dirId, c)).map(file);
-      if (items.length > 200) reject(E.ERR_ITEM_TOO_LARGE);
-      return { items };
+    async gitDrift(s) {
+      if (!("gitThread" in s)) reject(E.ERR_PROFILE_UNSUPPORTED);
+      return { gitResult: omitUndefinedFields(await git.drift({
+        ...local(s.gitThread), ...(s.expectedBranch && { expectedBranch: s.expectedBranch }),
+      })) };
+    },
+    async gitPlan(s) {
+      if (!("gitThread" in s)) reject(E.ERR_PROFILE_UNSUPPORTED);
+      return { gitResult: omitUndefinedFields(await git.plan(local(s.gitThread))) };
     },
     gitCommits: async (s, c) => page([...await git.commits(s.dirId, c)], s),
     gitDiff: async (s, c) => page([...await git.diff(s.dirId, s.base, s.head, c)], s),
@@ -1161,14 +1165,31 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       const result = await git.squashMerge({ ...t, ...i }, { ...c, ...w });
       return result ? { ...completed, result } : failed;
     },
-    gitExpectedBranch: (t, i, c, w) => confirm(git.expectBranch({ ...t, ...i }, { ...c, ...w })),
-    gitRetainDrift: (t, i, c, w) => confirm(git.retainDrift({ ...t, ...i }, { ...c, ...w })),
-    gitSwitch: (t, i, c, w) => confirm(git.switchBranch({ ...t, ...i }, { ...c, ...w })),
-    async gitDraft(t, i, c, w) {
-      const message = await git.draft({ ...t, ...i }, { ...c, ...w });
-      return message === undefined ? failed : { ...completed, result: { message } };
+    async gitExpectedBranch(t, i) {
+      if (!("gitThread" in t) || !("gitAction" in i)) return failed;
+      const gitResult = omitUndefinedFields(await git.expectBranch({ ...local(t.gitThread), ...i.gitAction }));
+      return { ...completed, result: { gitResult } };
     },
-    gitCommitPush: (t, i, c, w) => confirm(git.commitPush({ ...t, ...i }, { ...c, ...w })),
+    async gitRetainDrift(t, i) {
+      if (!("gitThread" in t) || !("gitAction" in i)) return failed;
+      const gitResult = omitUndefinedFields(await git.retainDrift({ ...local(t.gitThread), ...i.gitAction }));
+      return { ...completed, result: { gitResult } };
+    },
+    async gitSwitch(t, i) {
+      if (!("gitThread" in t) || !("gitAction" in i)) return failed;
+      const gitResult = omitUndefinedFields(await git.switchBranch({ ...local(t.gitThread), ...i.gitAction }));
+      return { ...completed, result: { gitResult } };
+    },
+    async gitDraft(t, i) {
+      if (!("gitThread" in t) || !("gitAction" in i)) return failed;
+      const gitResult = omitUndefinedFields(await git.draft(local(t.gitThread)));
+      return { ...completed, result: { gitResult } };
+    },
+    async gitCommitPush(t, i) {
+      if (!("gitThread" in t) || !("gitAction" in i)) return failed;
+      const gitResult = omitUndefinedFields(await git.commitPush({ ...local(t.gitThread), ...i.gitAction }));
+      return { ...completed, result: { gitResult } };
+    },
     gitHandoff: (t, i, c, w) => confirm(git.handoff({ ...local(t), ...i }, { ...c, ...w })),
     gitNewWorktree: (t, i, c, w) => confirm(git.newWorktree({ ...local(t), ...i }, { ...c, ...w })),
     gitRecreate: (t, i, c, w) => confirm(git.recreate({ ...local(t), ...i }, { ...c, ...w })),
