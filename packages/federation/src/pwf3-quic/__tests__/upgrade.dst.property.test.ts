@@ -27,7 +27,7 @@ function identity(id: string) {
 }
 const host = identity("host");
 const viewer = identity("viewer");
-const envelope = new Map<number, DetCbor>([[1, 0], [2, new Uint8Array(1)], [3, true]]);
+const requestBody = new Map<number, DetCbor>([[1, 0], [2, new Uint8Array(1)], [3, true]]);
 
 // The first six run the network and the clock. The rest are application work.
 type Step = "socket" | "lane" | "time" | "lose-link" | "call-host" | "call-viewer" | "reply";
@@ -106,7 +106,7 @@ async function replay(steps: Step[], choices: Iterator<number>) {
     if (session.closeCode !== undefined) return;
     const id = session.allocateRpcId();
     calls.set(caller + id, { ran: 0, answered: false });
-    session.request(id, "federation.envelope", 600000, envelope, session.signal);
+    session.request(id, "navigation.read", 600000, requestBody, session.signal);
   };
   while (socket()) await settle();
   expect(gateway).toHaveLength(1);

@@ -13,7 +13,7 @@ const request = { protocol: 2, consumer: "main-sidebar", query: { kind: "lens", 
 
 it("coalesces sidebar reads only on the same authenticated connection", async () => {
   const graph = await network(false);
-  const { router, capabilities } = legacyClient(graph, false);
+  const { router, capabilities } = legacyClient(graph);
   capabilities.splice(0, 1, "thread_navigation");
   const runtime = new DesktopFederationRuntime();
   vi.spyOn(registry, "getDesktopBackendRegistry").mockReturnValue(graph.owner.desktop.registry as registry.DesktopBackendRegistry);
@@ -59,22 +59,21 @@ it.each([false, true])("uses the same owner and one read per sidebar page across
   vi.spyOn(source, "loadLocalNavigationQueryIndex").mockImplementation(loadIndex);
   const local = localEngine("owner", host, { scopeKey: "renderer-local", loadIndex });
   const runtime = new DesktopFederationRuntime();
-  function envelope(embedded: boolean) {
-    const client = legacyClient(graph, embedded);
+  function envelope() {
+    const client = legacyClient(graph);
     client.capabilities.splice(0, 1, "thread_navigation");
     registerNavigationBackendHandlers({
-      router: client.router, backend: runtime.localBackend(), sidebarAuthority: owner.engine.sidebarAuthority,
+      router: client.router, backend: runtime.localBackend(),
     });
     return client;
   }
-  const standalone = envelope(false);
-  const embedded = envelope(true);
+  const standalone = envelope();
   const expected = await local.sidebar(request);
   expect(expected.entries).toHaveLength(1);
   expect(expected.nextCursor).toBeTruthy();
   expect(loadIndex).toHaveBeenCalledOnce();
   const path = routed ? ["viewer", "gateway"] : ["viewer"];
-  for (const client of [standalone.engine, embedded.engine, backend]) {
+  for (const client of [standalone.engine, backend]) {
     loadIndex.mockClear();
     authorize.mockClear();
     const page = await client.getNavigationQueryPage(request);
@@ -93,7 +92,6 @@ it.each([false, true])("uses the same owner and one read per sidebar page across
   await expect(standalone.engine.getNavigationQueryPage(request)).rejects.toThrow();
   if (routed) owner.sourceCapabilities.set("viewer", ["turn_control"]);
   else owner.caps.splice(owner.caps.indexOf("thread_navigation"), 1);
-  await expect(embedded.engine.getNavigationQueryPage(request)).rejects.toThrow();
   await expect(backend.getNavigationQueryPage(request)).rejects.toMatchObject({ code: WireErrorCode.ERR_SCOPE_DENIED });
   expect(loadIndex).not.toHaveBeenCalled();
   expect(legacy).not.toHaveBeenCalled();

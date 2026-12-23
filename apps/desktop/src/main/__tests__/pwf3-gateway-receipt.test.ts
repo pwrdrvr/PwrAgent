@@ -200,10 +200,10 @@ it("never replaces expired evidence after losing the gateway", async () => {
   }
 });
 
-it.each([false, true])("recovers delegated inline files through a new compatibility relay (embedded %s)", async embedded => {
+it("recovers delegated inline files through a new standalone relay", async () => {
   const graph = await network(true);
   const { owner, first, last, submitTurn } = graph;
-  const original = legacyClient(graph, embedded, undefined, true);
+  const original = legacyClient(graph, undefined, true);
   original.capabilities.push("durable_turn_requests_v1", "turn_input_blobs");
   const callerScope = "mobile:device";
   const submission = { ...turn(true), callerScope };
@@ -221,7 +221,7 @@ it.each([false, true])("recovers delegated inline files through a new compatibil
   await expect(pending).rejects.toThrow("relay lost");
   const next = await graph.alternate("backup");
   next.select();
-  const retry = legacyClient({ ...graph, gateway: next.relay, first: next.first, last: next.last }, embedded, undefined, true);
+  const retry = legacyClient({ ...graph, gateway: next.relay, first: next.first, last: next.last }, undefined, true);
   retry.capabilities.push("durable_turn_requests_v1", "turn_input_blobs");
   const key = { ...thread, id: requestId, callerScope };
   const replay = await measureSqliteWrites(async () => {

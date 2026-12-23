@@ -549,11 +549,14 @@ export class ResourceRpc {
 
   private stage(entry: Receipt, session: Session, grant: AbortSignal, authorize: () => void) {
     const abort = () => {
-      // Only interrupted file pushes can retain an unclaimed prefix. The
-      // original idle timer still bounds the reservation during reconnect.
-      if (session.closeCode === E.ERR_PEER_DISCONNECTED && entry.ref.purpose === "filePush" && !entry.claim
-        && (entry.status.state === "committed"
-          || (entry.status.state === "transferring" && entry.status.verifiedOffset >= 1048576n))) {
+      // Interrupted file pushes retain a verified prefix or committed stage;
+      // turnInput and messagingAttachment retain an unclaimed committed stage
+      // so a lost commit reply can be recovered after reconnect.
+      const recoverableCommit = entry.status.state === "committed"
+        && (entry.ref.purpose === "filePush" || entry.ref.purpose === "turnInput" || entry.ref.purpose === "messagingAttachment");
+      const recoverablePrefix = entry.ref.purpose === "filePush"
+        && entry.status.state === "transferring" && entry.status.verifiedOffset >= 1048576n;
+      if (session.closeCode === E.ERR_PEER_DISCONNECTED && !entry.claim && (recoverableCommit || recoverablePrefix)) {
         if (entry.status.state === "committed") entry.idle.refresh();
         entry.stage = undefined;
         entry.stream?.abort();
@@ -587,11 +590,12 @@ export class ResourceRpc {
       fail(E.ERR_RESOURCE_NOT_FOUND);
     }
     if (call.method === "resource.status") {
-      // After losing the commit reply, rebind only a verified, unclaimed
-      // stage for this exact authenticated caller. Never replay file.push.
-      if (ref.purpose === "filePush" && !entry.stage && !entry.claim && entry.bytes && status.state === "committed") {
+      // After losing a commit reply, rebind only a verified, unclaimed
+      // committed stage for this exact authenticated caller.
+      const rebindable = ref.purpose === "filePush" || ref.purpose === "turnInput" || ref.purpose === "messagingAttachment";
+      if (rebindable && !entry.stage && !entry.claim && entry.bytes && status.state === "committed") {
         check();
-        if (!this.host.resources?.filePushEnabled?.(caller)) fail();
+        if (ref.purpose === "filePush" && !this.host.resources?.filePushEnabled?.(caller)) fail();
         this.stage(entry, session, this.stageGrant(session, call.operation.requiredGrantScopes), authorize);
         clearTimeout(entry.idle);
       }
@@ -600,8 +604,9 @@ export class ResourceRpc {
     if (call.method === "resource.abort") {
       if (entry.publishing) await entry.publishing.catch(() => {});
       // A sender cleaning up after a lost commit reply must still be able to recover it.
+      const rebindable = ref.purpose === "filePush" || ref.purpose === "turnInput" || ref.purpose === "messagingAttachment";
       const surrender = "release" in open && open.release === true && !entry.claim
-        && (entry.stage?.session === session || (!entry.stage && ref.purpose === "filePush")) && entry.request.direction === "upload";
+        && (entry.stage?.session === session || (!entry.stage && rebindable)) && entry.request.direction === "upload";
       if (status.state !== "committed" || surrender) this.discard(entry, "aborted");
       return status;
     }

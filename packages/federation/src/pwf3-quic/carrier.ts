@@ -229,10 +229,10 @@ export async function bindLanes(link: LaneLink, options: Options, bind: BindOpti
     }
   }
 
-  const write = (data: Buffer, frame: Pwf3Frame, method?: string) => {
+  const write = (data: Buffer, frame: Pwf3Frame) => {
     const stream = streams[frame.lane - 1]!;
     stream.cork();
-    stream.write(sender.prefix(frame, method));
+    stream.write(sender.prefix(frame));
     stream.write(data);
     stream.uncork();
   };

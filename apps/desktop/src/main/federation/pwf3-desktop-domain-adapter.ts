@@ -1,3 +1,4 @@
+import { isStaleSteerError } from "../scheduled-actions/steer-turn-admission";
 import { OwnerOperationError, type OwnerOperationContext, type OwnerThreadService, type TurnContext, type OwnerTurns } from "@pwragent/owner-core/owner-capabilities";
 import { REMOTE_PROJECT_CLONE_CANCELLED_MESSAGE } from "@pwragent/shared/contracts/remote-projects";
 import { createHash } from "node:crypto";
@@ -684,8 +685,26 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
           turnId, disposition, holdReason, fallbackReason, queueEntryId, queueEntryCreatedAt, action,
         }) };
       }
-      const result = await registry.steerTurn(request, messageOrigin, turnInputSource);
-      return { state: "dispatched", result: { turnId: result.turnId } };
+      try {
+        const result = await registry.steerTurn(request, messageOrigin, turnInputSource);
+        return { state: "dispatched", result: { turnId: result.turnId } };
+      } catch (error) {
+        if (message.fallback === "none" || !isStaleSteerError(error)) throw error;
+        const origin: "manual" | "automation" = turnInputSource === "federation" ? "manual" : "automation";
+        if (message.fallback === "start") {
+          const { result: started } = await track(work, target, false, () => registry.submitTurnIfIdle({
+            ...target, messageOrigin, input: request.input, origin,
+          }));
+          if (started.status === "busy") return failed;
+          return { state: "dispatched", result: { turnId: started.turnId, disposition: "started" } };
+        }
+        const { result: queued } = await track(work, target, false, () => registry.submitTurn({
+          ...target, messageOrigin, input: request.input, origin, queueEntryId: work.workId,
+        }, turnInputSource));
+        return queued.status === "queued"
+          ? { state: "accepted", result: { turnId: "", disposition: "queued", queueEntryId: queued.entry.id } }
+          : { state: "dispatched", result: { turnId: queued.turnId, disposition: "started" } };
+      }
     },
   };
 }
@@ -807,6 +826,15 @@ function bindTcp(tcp: NonNullable<DesktopDomainOptions["tcp"]>, reads: Partial<O
   }
   reads.tcpServices = async (selector, context) => {
     const items = [];
+    if (selector.thread) {
+      const thread = local(selector.thread);
+      if (tcp.hasThread(context.authenticatedOrigin, thread)) {
+        for (const { serviceId, name, port } of await services.list(thread)) {
+          items.push({ serviceId, name, port });
+        }
+      }
+      return page(items, selector);
+    }
     for await (const { service: { serviceId, name, port } } of visible(context.authenticatedOrigin, context.signal)) {
       items.push({ serviceId, name, port });
     }
@@ -977,14 +1005,14 @@ export type PlatformReads = Omit<OwnerQueries,
   "directoryRoots" | "threadBackends" | "threadAdmission" | "turnActive" | "mcpThreadConnections" | "mcpDescribe"
   | "mcpServers" | "adminApplications" | "adminLoad" | "modelRecents" | "messagingPlatforms" | "factoryProjects"
   | "gitStatus" | "gitWorkingState" | "gitPullRequests" | "tcpServices">;
-type OptionalWrites = "filePush" | "messagingExportOriginal" | "ptyRename";
+type OptionalWrites = "filePush" | "messagingExportOriginal" | "ptyRename"
+  | "outpostModelSync" | "outpostUpdate" | "outpostShutdown";
 export type PlatformWrites = Partial<Pick<OwnerCommands, OptionalWrites>> & Omit<OwnerCommands, OptionalWrites
   | "threadCreate" | "threadFork" | "threadRename" | "threadLock" | "threadTokenMiser" | "threadJobMonitor"
   | "threadModel" | "mcpConfigure" | "environmentRun" | "environmentSet" | "turnInterrupt" | "turnStart"
   | "turnQueue" | "turnSteer" | "modelRecord" | "threadSeen" | "directoryPin" | "threadSnooze" | "threadSettle"
   | "gitClone" | "gitCancelClone" | "tcpLease" | "tcpRenew" | "tcpRelease" | "tcpRemove" | "ptyResize" | "ptyClose"
-  | "threadUndoRewind"
-  | "outpostModelSync" | "outpostUpdate" | "outpostShutdown">;
+  | "threadUndoRewind">;
 
 export function createDesktopDomainDispatcher(options: DesktopDomainOptions & DesktopServices & {
   reads: PlatformReads;
@@ -1100,7 +1128,7 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
         if (followUp) {
           if (fallback !== "queue" || messageOrigin || context.callerNamespace || !options.admitSteer
             || !options.capabilities(context.authenticatedOrigin).includes("scheduled_actions")) deny();
-        } else if (fallback !== "none") unsupported();
+        }
       }
       if ((request.tag === "turn.start" || request.tag === "turn.queue" || request.tag === "turn.steer")
         && request.typedInput.resources?.length && !options.input && !options.writes?.[commandBindings[request.tag][0]]) unsupported();

@@ -75,7 +75,7 @@ it.each([["the fixture", command, false], ...(real ? [["real QUIC", () => [real]
     client.send({ lane: 5, frameType: 1, streamId: 5, flags: 0, payload: Buffer.alloc(200000) });
     for (let count = 0; count < 20; count++) {
       const id = client.allocateRpcId();
-      client.request(id, "federation.envelope", 60000, new Map<number, number | Uint8Array | boolean>(
+      client.request(id, "navigation.read", 60000, new Map<number, number | Uint8Array | boolean>(
         [[1, 0], [2, new Uint8Array(100)], [3, true]]), client.signal);
     }
     await vi.waitFor(() => expect(seen).toHaveLength(20));

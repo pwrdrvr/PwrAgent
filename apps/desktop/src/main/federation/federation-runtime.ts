@@ -30,6 +30,13 @@ import { Pwf3LiveSessions } from "./pwf3-live-sessions";
 import { Pwf3ObservabilityHub, pwf3WireErrorName } from "./pwf3-observability";
 import { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
 import { bindDesktopEngine, desktopGatewayGrants, DesktopRemoteBackend, DesktopThreadServices } from "./pwf3-desktop-engine";
+import {
+  createNativeServiceRpc, listNativeThreadServices, NativeEventSubscriptionManager,
+  removeNativeThreadService, requestNativeAgentNotifications, requestNativeMessagingDestination,
+  requestNativeMessagingOriginals, requestNativeOperatorQuestionOperation, requestNativeOutpostHostPolicy,
+  requestNativeResearchOperation, requestNativeResolveTranscriptFiles, requestNativeResourceCheckout,
+  requestNativeThreadTodoOperation,
+} from "./pwf3-desktop-remote-services";
 import { migrationMethod, migrationProof, restoreGatewayMigration, verifyMigration, type GatewayMigration } from "./pwf3-migration";
 import { gatewayPin, pairingAuthorities, ProductionPolicy, trustedPeerPin } from "./pwf3-production-policy";
 import { resolveActiveProfilePath } from "../profile";
@@ -1559,7 +1566,14 @@ export class DesktopFederationRuntime {
 
   private readonly messagingAttachmentExports = new FederationMessagingAttachmentExports({
     directory: path.join(resolveActiveProfileDir(), "state", "messaging-attachment-exports"),
-    native: peer => this.application?.client(peer),
+    native: peer => {
+      const client = this.application?.client(peer);
+      if (!client) return undefined;
+      return {
+        sendAttachment: client.sendAttachment.bind(client),
+        requestOriginals: (req, receiptId) => requestNativeMessagingOriginals(client, req, receiptId),
+      };
+    },
     receiveAllowed: () => this.receiverPermissions().filePush,
     sendAllowed: () => this.receiverPermissions().filePull === true,
     rpc: (instanceId) => this.rpcFor({ scope: "remote", instanceId }),
@@ -1663,9 +1677,12 @@ export class DesktopFederationRuntime {
 
   async requestResourceCheckout<T>(instanceId: FederationInstanceId, request: unknown): Promise<T> {
     if (!this.resourceCheckoutPeerConnected(instanceId)) throw new FederationRoleDeniedError("Checkout authority unavailable.");
-    const result = await this.rpcFor({ scope: "remote", instanceId }).request<T>({
-      method: CHECKOUT_FEDERATION_METHOD, params: request, timeoutMs: 1_500,
-    });
+    const native = this.application?.client(instanceId);
+    const result = native
+      ? await requestNativeResourceCheckout<T>(native, request)
+      : await this.rpcFor({ scope: "remote", instanceId }).request<T>({
+        method: CHECKOUT_FEDERATION_METHOD, params: request, timeoutMs: 1_500,
+      });
     if (!this.resourceCheckoutPeerConnected(instanceId)) throw new FederationRoleDeniedError("Checkout authority unavailable.");
     return result;
   }
@@ -1719,6 +1736,8 @@ export class DesktopFederationRuntime {
     if (!this.remotePeerAdvertisesCapability(instanceId, "messaging_destinations")) {
       throw new Error("The messaging owner is unavailable or does not support retained destinations. Upgrade that owner.");
     }
+    const native = this.application?.client(instanceId);
+    if (native) return await requestNativeMessagingDestination(native, operation);
     return await this.rpcFor({ scope: "remote", instanceId }).request({
       method: FEDERATION_MESSAGING_DESTINATION_METHOD, params: operation, timeoutMs: 30_000,
     });
@@ -1836,6 +1855,8 @@ export class DesktopFederationRuntime {
     if (!this.connectedOwnerGrants(instanceId)?.includes(OUTPOST_HOST_POLICY_CAPABILITY) || localMemberRole() === "contained") {
       return { policy: null };
     }
+    const native = this.application?.client(instanceId);
+    if (native) return await requestNativeOutpostHostPolicy(native);
     const response = await this.rpcFor({ scope: "remote", instanceId }).request<{ policy?: unknown } | null>({
       method: OUTPOST_HOST_POLICY_METHOD,
       params: {},
@@ -2392,6 +2413,21 @@ export class DesktopFederationRuntime {
     sequence: number;
     accounting: FederationAccountingStream;
   }>();
+  private readonly nativeEventSubscriptions = new NativeEventSubscriptionManager({
+    onStreamReady: peerId => {
+      if (!this.receivedEventStreams.has(peerId)) {
+        this.receivedEventStreams.set(peerId, {
+          epoch: randomUUID(), sequence: 0, accounting: new FederationAccountingStream(),
+        });
+      }
+    },
+    onStreamCleared: peerId => {
+      this.receivedEventStreams.delete(peerId);
+    },
+    onEvent: event => {
+      this.notifyRemoteBackendEventListeners(event);
+    },
+  });
   private readonly relayedEventSubscriptions = new Map<
     string,
     RelayedEventSubscription
@@ -3075,6 +3111,7 @@ export class DesktopFederationRuntime {
     }
     for (const watch of this.todoFeedWatches.values()) delete watch.route;
     this.desiredEventStreams.clear();
+    this.nativeEventSubscriptions.clearAll();
     this.receivedEventStreams.clear();
     this.relayedEventSubscriptions.clear();
     this.reconnectAttempt = 0;
@@ -3897,6 +3934,7 @@ export class DesktopFederationRuntime {
    * The reply is the role that peer assigns.
    */
   private declareMemberRole(peerId: string, capabilities: readonly string[]): void {
+    if (this.router?.getConnection(peerId)?.wireVersion === 3) return;
     // A peer from before declarations can still say how it treats us.
     const declares = capabilities.includes("member_role_declaration_v1");
     if (!declares && !capabilities.includes("peer_roles_v1")) return;
@@ -4396,6 +4434,10 @@ export class DesktopFederationRuntime {
         ? "This Federation owner does not support plan cards. Update that PwrAgent instance."
         : "This Federation owner does not support To-dos. Update that PwrAgent instance.");
     }
+    const native = this.application?.client(target.instanceId);
+    if (native) {
+      return await requestNativeThreadTodoOperation(native, operation, (request ?? {}) as Record<string, unknown>) as ThreadTodoOperationResponse<K>;
+    }
     return await this.rpcFor(target).request({ method: FEDERATION_THREAD_TODO_METHODS[operation], params: request,
       // The owner's run, or its GitHub review, can outlast an RPC timeout;
       // its card says how it ended either way.
@@ -4423,6 +4465,8 @@ export class DesktopFederationRuntime {
     if (operation === "listPending" && !this.remotePeerAdvertisesCapability(target.instanceId, "pending_request_control")) {
       return emptyRead([]);
     }
+    const native = this.application?.client(target.instanceId);
+    if (native) return await requestNativeOperatorQuestionOperation(native, operation, request) as OperatorQuestionOperationResponse<K>;
     const rpc = this.rpcFor(target);
     const input = { method: FEDERATION_OPERATOR_QUESTION_METHODS[operation], params: request };
     const observer = appRecorder;
@@ -4464,6 +4508,8 @@ export class DesktopFederationRuntime {
           : `${unavailable.label} does not allow this machine to change its notices.` } };
     }
     const { federationTarget: _target, ...owned } = request as ManageAgentNotificationsRequest & { federationTarget?: unknown };
+    const native = this.application?.client(target.instanceId);
+    if (native) return await requestNativeAgentNotifications(native, owned);
     return await this.rpcFor(target).request({
       method: request.action === "snapshot"
         ? FEDERATION_AGENT_NOTIFICATION_METHODS.snapshot
@@ -4481,6 +4527,10 @@ export class DesktopFederationRuntime {
     if (unavailable) {
       if (unavailable.reason === "disconnected") throw new Error(`${unavailable.label} is disconnected.`);
       throw new Error("This Federation owner does not support Research runs. Update that PwrAgent instance.");
+    }
+    const native = this.application?.client(target.instanceId);
+    if (native) {
+      return await requestNativeResearchOperation(native, operation, (request ?? {}) as Record<string, unknown>) as ResearchOperationResponse<K>;
     }
     return await this.rpcFor(target).request({
       method: FEDERATION_RESEARCH_METHODS[operation],
@@ -5009,10 +5059,15 @@ export class DesktopFederationRuntime {
       }
     }
     if (remote && input.action === "connect") this.assertPeerForwards(remotePeer);
-    const rpc = remote ? this.rpcFor({ scope: "remote", instanceId }) : undefined;
+    const native = remote ? this.application?.client(instanceId) : undefined;
+    const rpc = remote && !native ? this.rpcFor({ scope: "remote", instanceId }) : undefined;
     if (input.action === "remove") {
       if (typeof input.serviceId !== "string") throw new Error("Select a service to remove.");
-      if (rpc) {
+      if (native) {
+        await removeNativeThreadService(native, input.serviceId);
+        assertViewing();
+        this.pendingServiceLists.delete(JSON.stringify([instanceId, thread.backend, thread.threadId]));
+      } else if (rpc) {
         await rpc.request({ method: FEDERATION_SERVICE_METHODS.remove, params: { ...thread, serviceId: input.serviceId } });
         assertViewing();
         const key = JSON.stringify([instanceId, thread.backend, thread.threadId]);
@@ -5037,9 +5092,11 @@ export class DesktopFederationRuntime {
       ? this.findThreadServers(view, rpc) : undefined;
     let services: ThreadService[];
     try {
-      services = rpc
-        ? await this.listRemoteThreadServices(rpc, instanceId, thread, windowId, input.viewId)
-        : await this.threadServices().list(thread);
+      services = native
+        ? await listNativeThreadServices(native, thread)
+        : rpc
+          ? await this.listRemoteThreadServices(rpc, instanceId, thread, windowId, input.viewId)
+          : await this.threadServices().list(thread);
     } catch (error) {
       if (input.action === "watch" && !isViewing()) {
         return { services: [], forwards: [], cancelled: true };
@@ -5057,11 +5114,11 @@ export class DesktopFederationRuntime {
       if (!serviceIds.has(forward.service.serviceId)) this.serviceForwarder.disconnect(windowId, forward.forwardId);
     }
     if (input.action === "connect") {
-      if (!rpc) throw new Error("This service already runs on this machine. Connect from a remote thread viewer.");
+      if (!native && !rpc) throw new Error("This service already runs on this machine. Connect from a remote thread viewer.");
       const service = services.find((entry) => entry.serviceId === input.serviceId);
       if (!service) throw new Error("Service is no longer advertised.");
       const live = new Set(this.serviceForwarder.list(windowId, instanceId, thread).map((forward) => forward.forwardId));
-      const forward = await this.connectService(windowId, service, rpc, remotePeer);
+      const forward = await this.connectService(windowId, service, native ? createNativeServiceRpc(native, service) : rpc!, remotePeer);
       try { assertViewing(); }
       catch (error) {
         // A forward that was already up belongs to an earlier click.
@@ -5150,7 +5207,7 @@ export class DesktopFederationRuntime {
   private connectService(
     windowId: number,
     service: ThreadService,
-    rpc: FederationRpcEndpoint,
+    rpc: Parameters<FederationServiceForwarder["connect"]>[2],
     peer: FederationPeerSummary | undefined,
     fromLink = false,
   ): Promise<ServiceForward> {
@@ -5309,6 +5366,8 @@ export class DesktopFederationRuntime {
       return blocked(peer.receiverPermissions?.filePull === false ? "disabled" : "unavailable");
     }
     try {
+      const native = this.application?.client(target.instanceId);
+      if (native) return await requestNativeResolveTranscriptFiles(native, request);
       const { files } = await this.rpcFor(target).request<ResolveTranscriptFilesResponse>({
         method: FILE_RESOLVE_TRANSCRIPT_METHOD,
         params: { references: request.references, thread: request.thread },
@@ -6478,7 +6537,6 @@ export class DesktopFederationRuntime {
         this.authenticatesRelayedOrigin(claimedSourceInstanceId, sourcePeerId),
       resolveRelayNextHop: (targetInstanceId) =>
         this.nextHopPeerId(targetInstanceId),
-      authorizeRequest: (request, source, capability) => this.application?.authorizeEnvelope(request, source, capability),
       methodCapabilities: {
         [FEDERATION_PEER_ROLE_METHOD]: "peer_roles_v1",
         ...OUTPOST_HOST_POLICY_METHOD_CAPABILITIES,
@@ -6649,9 +6707,6 @@ export class DesktopFederationRuntime {
     registerFederationBackendHandlers({
       router,
       ownerHost: () => ownerCapabilities(getDesktopBackendRegistry()),
-      detailAuthority: (request, peer) => this.application?.detailAuthority(request, peer),
-      sidebarAuthority: (request, peer) => this.application?.sidebarAuthority(request, peer),
-      envelopeAuthority: (request, peer) => this.application?.envelopeAuthority(request, peer),
       backend: ownerBackend,
       remoteProjects: async (source, action, input) => {
         const service = this.remoteProjectService;
@@ -7001,6 +7056,12 @@ export class DesktopFederationRuntime {
                 }
                 return this.resourceCheckoutHandler(source, { operation: "catalog", offset });
               },
+              checkoutAction: (source, request) => {
+                if (!this.resourceCheckoutHandler || !this.resourceCheckoutPeerConnected(source)) {
+                  throw new FederationRoleDeniedError("Checkout access requires a connected member.");
+                }
+                return this.resourceCheckoutHandler(source, request);
+              },
               turnViewers: this.turnViewers,
               preview: filePullReader, push,
               overlay: {
@@ -7010,6 +7071,80 @@ export class DesktopFederationRuntime {
               },
               navigation: { markLocalThreadSeen, setLocalDirectoryPin, setLocalThreadSnooze, setLocalThreadSettled },
               admin: { readApplications: () => getDesktopSettingsService().readApplications(), getLoadStatus: collectFederationLoadStatus },
+              adminHost: {
+                hostPolicy: async () => {
+                  const { policy } = this.localOutpostHostPolicy();
+                  return { enabled: policy !== null, version: JSON.stringify(policy ?? null) };
+                },
+                peers: async () => this.visiblePeers().map(p => ({
+                  peerId: p.id,
+                  role: (p.role === "gateway" ? 2 : 1) as 1 | 2 | 3 | 4,
+                  revision: new Uint8Array(16),
+                })),
+                probe: async targetId => {
+                  const started = performance.now();
+                  const reachable = targetId === localInstanceId || this.connectedOwnerGrants(targetId) !== undefined;
+                  return { reachable, latencyMs: Math.max(0, Math.round(performance.now() - started)) };
+                },
+              },
+              messagingOriginals: {
+                list: async (viewer, selector) => {
+                  const resp = await this.messagingAttachmentExports.handle(viewer, {
+                    kind: "request",
+                    request: {
+                      operation: "list_messaging_attachments",
+                      context: {
+                        backend: selector.context.thread.backend as AppServerBackendKind,
+                        threadId: selector.context.thread.threadId,
+                        turnId: selector.context.turnId,
+                        causalMessagingSource: selector.context.causalMessagingSource,
+                        causalMessagingAmbiguous: selector.context.causalMessagingAmbiguous,
+                        messagingTurn: selector.context.messagingTurn,
+                      },
+                      args: selector.cursor ? { cursor: selector.cursor } : {},
+                    },
+                  }, this.peerRole(viewer) === "contained") as PwrAgentMessagingResponse;
+                  if (!resp.ok || !("attachments" in resp.data)) throw new Error("Failed to list messaging originals");
+                  const items = resp.data.attachments.filter((a): a is import("@pwragent/shared/contracts/messaging-tools").PwrAgentMessagingAttachmentSummary =>
+                    "mimeType" in a && "sha256" in a && "receivedAt" in a && "expiresAt" in a);
+                  return {
+                    items: items.map(a => ({
+                      ...a, receivedAt: BigInt(a.receivedAt), expiresAt: BigInt(a.expiresAt),
+                    })),
+                    ...("nextCursor" in resp.data && resp.data.nextCursor ? { nextCursor: resp.data.nextCursor } : {}),
+                  };
+                },
+                exportOriginal: async (viewer, ctx, input) => {
+                  const resp = await this.messagingAttachmentExports.handle(viewer, {
+                    kind: "request",
+                    receiptId: input.receiptId,
+                    request: {
+                      operation: "export_messaging_attachment",
+                      context: {
+                        backend: ctx.thread.backend as AppServerBackendKind,
+                        threadId: ctx.thread.threadId,
+                        turnId: ctx.turnId,
+                        causalMessagingSource: ctx.causalMessagingSource,
+                        causalMessagingAmbiguous: ctx.causalMessagingAmbiguous,
+                        messagingTurn: ctx.messagingTurn,
+                      },
+                      args: { attachmentId: input.attachmentId },
+                    },
+                  }, this.peerRole(viewer) === "contained") as PwrAgentMessagingResponse;
+                  const a = resp.ok && "attachments" in resp.data ? resp.data.attachments[0] : undefined;
+                  if (!a || !("mimeType" in a) || !("sha256" in a) || !("receivedAt" in a) || !("expiresAt" in a)) {
+                    throw new Error("Failed to export messaging original");
+                  }
+                  return { ...a, receivedAt: BigInt(a.receivedAt), expiresAt: BigInt(a.expiresAt) };
+                },
+              },
+              messagingDestinations: {
+                destinations: async viewer => {
+                  const res = await handleFederationMessagingDestination({ kind: "list_destinations" } as unknown as FederationMessagingDestinationOperation, viewer, this.peerRole(viewer) === "contained");
+                  const list = (res as { data?: { destinations?: Array<{ platform: string; channelId: string; bindingId?: string }> } }).data?.destinations ?? [];
+                  return list;
+                },
+              },
               recents: { listModelSettingsRecents, recordModelSettingsRecent },
               messagingPlatforms: async () => await messagingPlatformStatusReader?.() ?? [],
               handoff: () => this.threadHandoffService,
@@ -9347,6 +9482,7 @@ export class DesktopFederationRuntime {
       const principal = connection.peerId;
       if (this.isPeerLocallyRevoked(principal)) continue;
       const port = connection.wireVersion === 3 ? this.application?.directoryPort(principal) : undefined;
+      if (connection.wireVersion === 3 && !port) continue;
       const encoded = port && this.peerSupportsHostBuild(principal)
         ? encodedWithBuild
         : encodedWithoutBuild;
@@ -10166,7 +10302,7 @@ export class DesktopFederationRuntime {
     const localInstanceId = this.ensureLocalInstanceId();
     const assignments = this.celestialIconAssignments();
     for (const connection of router.listConnections()) {
-      if (connection.peerId === excludePeerId) continue;
+      if (connection.wireVersion === 3 || connection.peerId === excludePeerId) continue;
       connection.sendEnvelope({
         id: `federation-celestial:${randomUUID()}`,
         kind: "notification",
@@ -10473,7 +10609,7 @@ export class DesktopFederationRuntime {
     excludePeerId?: string,
   ): void {
     for (const connection of this.router?.listConnections() ?? []) {
-      if (connection.peerId === excludePeerId) continue;
+      if (connection.wireVersion === 3 || connection.peerId === excludePeerId) continue;
       this.sendShortNames(connection.peerId, entries);
     }
   }
@@ -10482,7 +10618,7 @@ export class DesktopFederationRuntime {
     peerId: FederationInstanceId,
     entries: FederationInstanceShortName[],
   ): void {
-    if (!this.canOriginateNotification(FEDERATION_SHORT_NAMES_METHOD)) return;
+    if (this.router?.getConnection(peerId)?.wireVersion === 3 || !this.canOriginateNotification(FEDERATION_SHORT_NAMES_METHOD)) return;
     this.router?.getConnection(peerId)?.sendEnvelope({
       id: `federation-short-names:${randomUUID()}`,
       kind: "notification",
@@ -10760,6 +10896,12 @@ export class DesktopFederationRuntime {
       this.desiredEventStreams.delete(sourceInstanceId);
       this.receivedEventStreams.delete(sourceInstanceId);
     }
+    const native = this.application?.client(sourceInstanceId);
+    if (native) {
+      if (subscription.eventClasses.has("navigation")) this.sentNavigationSubscriptions.add(sourceInstanceId);
+      this.nativeEventSubscriptions.sync(sourceInstanceId, native, subscription);
+      return;
+    }
     try {
       this.sendEnvelopeToTarget(sourceInstanceId, {
         id: `federation-subscription:${randomUUID()}`,
@@ -10813,6 +10955,7 @@ export class DesktopFederationRuntime {
     }
     const replay = this.subscriptionsForReplay(changed);
     for (const peerId of changed) {
+      this.application?.recoverPeerTerminals?.(peerId);
       const subscription = replay.get(peerId);
       if (subscription) this.sendDesiredEventSubscription(peerId, subscription);
     }

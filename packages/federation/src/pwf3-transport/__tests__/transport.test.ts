@@ -370,8 +370,8 @@ it("lets a crossed envelope ACK unblock a thread read with the same RPC ID", asy
   });
   await p.drain();
   // Each endpoint allocates its own first ID before either message arrives.
-  p.server.request(1, "federation.envelope", 1000, null, p.server.signal);
-  p.client.request(1, "backend.readThread", 1000, null, p.client.signal);
+  p.server.request(1, "navigation.read", 1000, null, p.server.signal);
+  p.client.request(1, "navigation.read", 1000, null, p.client.signal);
   await p.drain();
   expect(received).toEqual([5, 2]);
 });
@@ -531,7 +531,7 @@ it.each(["cancellation", "renewal"])("flushes a crossed reply when %s removes a 
   }
   const caller = new AbortController();
   await Promise.resolve();
-  p.client.request(1, "backend.readThread", 1000, Buffer.alloc(512), caller.signal);
+  p.client.request(1, "thread.interrupt", 1000, Buffer.alloc(512), caller.signal);
   p.client.send({ ...frame, frameType: 2, payload: fields(true) });
   const before = p.queue.length;
   if (mode === "renewal") {

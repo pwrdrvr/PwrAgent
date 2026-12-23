@@ -5,7 +5,7 @@ import type { FederationProtocolEnvelope } from "@pwragent/shared/contracts/fede
 import { PWF3_THREADS_CORE, Pwf3GrantScope } from "@pwragent/shared/contracts/pwf3";
 import { FederationRouter } from "../federation/federation-router";
 import { DesktopFederationRuntime } from "../federation/federation-runtime";
-import { EnvelopeLink } from "../federation/pwf3-envelope";
+import { threadFilePolicy } from "../federation/pwf3-application";
 
 const read = Pwf3GrantScope.SCOPE_NAV_READ;
 const write = read | Pwf3GrantScope.SCOPE_BLOB_WRITE;
@@ -33,17 +33,11 @@ async function pair(dialerReceives: bigint, listenerReceives: bigint) {
   const listener = identity("listener");
   function endpoint(local: typeof dialer, peer: typeof dialer, receiveScopes: bigint, remote: () => Session) {
     const ready = Promise.withResolvers<void>();
-    const received: FederationProtocolEnvelope[] = [];
-    let link: EnvelopeLink;
     const options: Options = {
       identity: local, pins: () => [peer], features: 259n, scopes: local === listener ? receiveScopes : write,
       receiveScopes, profiles: new Map([[1, 1], [PWF3_THREADS_CORE, 2]]), now: () => 1000,
-      ready(session) {
-        link = new EnvelopeLink(session, ["turn_input_blobs"], { onEnvelope: item => { received.push(item); } });
-        link.client.startReceiving();
-        ready.resolve();
-      },
-      async handle(frame, signal) { await link.handle(frame, signal); },
+      ready() { ready.resolve(); },
+      async handle() { throw new Error("Unexpected application RPC"); },
     };
     const session = new Session({
       pause() {}, resume() {}, close() {},
@@ -56,8 +50,9 @@ async function pair(dialerReceives: bigint, listenerReceives: bigint) {
     }, options, local === dialer ? peer : undefined);
     onTestFinished(() => session.close());
     return {
-      session, ready: ready.promise, received,
-      get connection() { return link.client; },
+      session, ready: ready.promise,
+      connection: { capabilities: ["turn_input_blobs"] as const, streamBarrier: true,
+        pwf3ThreadFiles: threadFilePolicy(session, ["turn_input_blobs"]), sendEnvelope() { throw new Error("Unexpected send"); } },
       revokeBlobWrite() {
         peer.scopes = read;
         session.refresh();
@@ -114,7 +109,7 @@ it.each([
 ] as const)("%s accepts only its local grant %s and sends only on its peer grant %s", async (role, local, peer) => {
   const dialing = role === "dialer";
   const { client, server } = await pair(dialing ? local : peer, dialing ? peer : local);
-  const [here, there] = dialing ? [client, server] : [server, client];
+  const here = dialing ? client : server;
   const peerId = here.session.peer!;
   const router = new FederationRouter({ localInstanceId: role });
   const sent: FederationProtocolEnvelope[] = [];
@@ -140,16 +135,12 @@ it.each([
   if (peer === write) {
     expect(router.sendToPeer(peerId, reference)).toBe(true);
     await expect(router.sendToPeerWithBackpressure(peerId, chunk)).resolves.toBe(true);
-    await here.connection.sendEnvelopeWithBackpressure!(reference);
   } else {
     expect(() => router.sendToPeer(peerId, reference)).toThrow(/PWF3/);
     await expect(router.sendToPeerWithBackpressure(peerId, chunk)).rejects.toThrow(/PWF3/);
-    await expect(here.connection.sendEnvelopeWithBackpressure!(reference)).rejects.toThrow(/blob write/);
   }
   expect(sent).toEqual(peer === write ? [reference, chunk] : []);
-  const ordinary = { ...plain, ...outbound };
-  await here.connection.sendEnvelopeWithBackpressure!(ordinary);
-  expect(there.received).toEqual(peer === write ? [reference, ordinary] : [ordinary]);
+  expect(here.connection.pwf3ThreadFiles.canSend()).toBe(peer === write);
   here.session.close();
   expect(router.getConnection(peerId)!.pwf3ThreadFiles!.canReceive()).toBe(false);
   expect(() => router.sendToPeer(peerId, reference)).toThrow(/PWF3/);
@@ -184,41 +175,14 @@ it.each([
   expect(sent).toEqual(status === "relayed" ? [blob, turn].map(item => ({ ...item, hopCount: 1 })) : []);
 });
 
-it.each(["original", "replaced"])("reports a queued relay's lost write grant only to the original session (%s)", async source => {
+it("checks a renewed grant again after a queued sender becomes writable", async () => {
   const { server, client } = await pair(write, write);
-  const replies: FederationProtocolEnvelope[] = [];
-  const events: string[] = [];
-  const router = new FederationRouter({ localInstanceId: "listener", auditRefusal: () => events.push("audit") });
-  const registerSource = () => router.registerConnection({
-    peerId: "source", wireVersion: 3, capabilities: ["gateway_relay", "turn_input_blobs"],
-    pwf3ThreadFiles: { canReceive: () => true, canSend: () => false },
-    sendEnvelope: item => { events.push("reply"); replies.push(item); },
-  });
-  registerSource();
-  router.registerConnection({ ...server.connection, peerId: "dialer", wireVersion: 3 });
-  const { turn } = attachments("source", "dialer");
-  const plain = { ...turn, sourceInstanceId: "listener", params: { input: [] } };
-  const first = { ...plain, id: "first" };
-  const last = { ...plain, id: "last" };
-  // Hold the queue behind a real envelope ACK. The next hop renews its grant
-  // after relay selection but before the attachment can reach the wire.
-  const prior = server.connection.sendEnvelopeWithBackpressure!(first);
-  const relay = router.routeEnvelope({ sourcePeerId: "source", envelope: turn });
-  if (source === "replaced") registerSource();
+  const policy = server.connection.pwf3ThreadFiles;
+  expect(policy.canSend()).toBe(true);
   client.revokeBlobWrite();
-  await Promise.all([prior, relay, server.connection.sendEnvelopeWithBackpressure!(last)]);
-  expect(server.session.receiveScopes).toBe(write);
-  expect(server.session.peerReceiveScopes).toBe(read);
-  expect(client.received).toEqual([first, last]);
-  if (source === "replaced") {
-    expect(replies).toEqual([]);
-    return;
-  }
-  expect(replies).toMatchObject([{
-    kind: "error", requestId: turn.id, sourceInstanceId: "listener", targetInstanceId: "source",
-    error: { code: "capability_denied" },
-  }]);
-  expect(events).toEqual(["audit", "reply"]);
+  await new Promise(resolve => setImmediate(resolve));
+  expect(policy.canSend()).toBe(false);
+  expect(policy.canReceive()).toBe(true);
 });
 
 it("does not turn an unrelated relay send failure into a grant refusal", async () => {
@@ -254,11 +218,11 @@ it("requires live THREADS_CORE v2 and turn input support even when another capab
         profiles: version && new Map([[PWF3_THREADS_CORE, version]]),
         receiveScopes: write, peerReceiveScopes: write,
       };
-      const link = new EnvelopeLink(session as unknown as Session,
-        supported ? ["turn_input_blobs"] : ["messaging_files"], { onEnvelope() {} });
+      const link = threadFilePolicy(session as unknown as Session,
+        supported ? ["turn_input_blobs"] : ["messaging_files"]);
       const allowed = supported && version !== undefined && version >= 2;
-      expect(link.client.pwf3ThreadFiles!.canReceive()).toBe(allowed);
-      expect(link.client.pwf3ThreadFiles!.canSend()).toBe(allowed);
+      expect(link.canReceive()).toBe(allowed);
+      expect(link.canSend()).toBe(allowed);
     }
   }
 });

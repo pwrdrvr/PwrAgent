@@ -12,7 +12,9 @@ import {
 import { FACTORY_BUILDER_ISOLATION } from "./durable-turn-requests";
 import { QUEUED_DISPLAY_TEXT_MAX_RAW } from "../queued-display-text";
 import { acpRuntime, runtime, selection, selectionRequest } from "./pwf3-selected-detail";
-import { backend as nativeBackend, directory as linkedDirectory, desktopEntry, lensMetadata, lensSelector, queueMetadata, queueOptions, selectedSummary } from "./pwf3-navigation-fields";
+import { NAVIGATION_ATTENTION_SCOPES, NAVIGATION_GIT_FILTER_KINDS } from "./navigation";
+import { THREAD_SEARCH_SCOPE_NAMES, THREAD_SEARCH_MATCH_REASON_KINDS } from "./thread-search";
+import { inbox, gitWorkingState, backend as nativeBackend, directory as linkedDirectory, desktopEntry, lensMetadata, lensSelector, queueMetadata, queueOptions, selectedSummary } from "./pwf3-navigation-fields";
 
 export const CORE_NATIVE = 0x100n;
 export const PeerRole = { client: 1, owner: 2, gateway: 3, dual: 4 } as const;
@@ -480,7 +482,10 @@ const segment = {
   itemId: id, role: one("user", "assistant", "tool", "system", "developer"),
   content: union(body, resourceRef), origin: id, offset: u32,
 };
-const turn = row({ turnId: id, items: array(row(segment), 512), gapAfterOffset: opt(u32) });
+const turnFields = { turnId: id, items: array(row(segment), 512), gapAfterOffset: opt(u32) };
+const turn = row(turnFields);
+const threadEvent = row({ ...turnFields, status: opt(one("inProgress", "completed", "failed", "interrupted")) });
+export type ThreadEvent = Infer<typeof threadEvent>;
 const desktopTurn = row({
   turnId: id, items: array(row({ ...segment, entry: opt(bytes(32768, 1)) }), 512), gapAfterOffset: opt(u32),
 });
@@ -596,6 +601,46 @@ const attribution = row({
 const reactions = row({ include: opt(array(text(128), 32)), exclude: opt(array(text(128), 32)) });
 const triIds = row({ include: opt(array(id, 32)), exclude: opt(array(id, 32)) });
 const threadFilter = row({ state: opt(id), reactions: opt(reactions), states: opt(triIds), git: opt(triIds) });
+// Navigation v3 carries ranked owner results. Portable thread and project
+// searches keep their original literal matching, schema and operation IDs.
+const attention = one(...NAVIGATION_ATTENTION_SCOPES);
+const gitFilter = one(...NAVIGATION_GIT_FILTER_KINDS);
+const searchFilters = row({
+  backend: opt(id), includeArchived: opt(bool), dateRange: opt(row({ from: opt(u53), to: opt(u53) })),
+  projectKeys: opt(array(id, 100)), directoryIds: opt(array(id, 100)), directoryPaths: opt(array(text(4096), 100)),
+  models: opt(array(id, 100)), threadFilter: opt(row({
+    state: opt(attention), reactions: opt(reactions),
+    states: opt(row({ include: opt(array(attention, 32)), exclude: opt(array(attention, 32)) })),
+    git: opt(row({ include: opt(array(gitFilter, 32)), exclude: opt(array(gitFilter, 32)) })),
+  })),
+});
+const searchModes = { contentMode: one("metadata", "available", "required"), semanticMode: one("disabled", "available", "required") };
+const searchScope = one(...THREAD_SEARCH_SCOPE_NAMES);
+const rank = refine(text(32, 1), "finite decimal", value => Number.isFinite(Number(value)) && String(Number(value)) === value);
+export const ownerSearchRequest = row({
+  query: text(4096), limit: integer(1, 100), filters: searchFilters,
+  contentMode: opt(searchModes.contentMode), semanticMode: opt(searchModes.semanticMode),
+});
+export const ownerSearchHit = row({
+  backend: nativeBackend, threadId: id, identityKey: text(4096), title: body, titleSource: opt(one("explicit", "derived", "fallback")),
+  summary: opt(body), projectKey: opt(id), createdAt: opt(u53), updatedAt: opt(u53), archivedAt: opt(u53),
+  linkedDirectories: array(linkedDirectory, 64), source: nativeBackend, gitBranch: opt(id), gitWorkingState: opt(gitWorkingState),
+  threadStatus: opt(one("active", "idle", "notLoaded", "systemError", "unknown")), inbox: opt(inbox),
+  reactions: opt(array(text(128), 32)), model: opt(id), score: rank, confidence: one("high", "medium", "low"),
+  matchReasons: array(row({ kind: one(...THREAD_SEARCH_MATCH_REASON_KINDS), field: opt(id), value: opt(body), weight: opt(rank) }), 100),
+  snippets: array(row({ scope: searchScope, field: opt(id), text: body, truncated: opt(bool), turnId: opt(id) }), 100),
+});
+export const ownerSearchSummary = row({
+  count: u32, truncated: opt(bool), fetchedAt: u53, query: text(4096), filters: searchFilters, ...searchModes,
+  searchedScopes: array(searchScope, 4), unavailableScopes: array(row({
+    scope: searchScope, backend: opt(nativeBackend), reason: one("disabled", "unsupported", "not_configured", "not_indexed", "error"),
+    message: body,
+  }), 100),
+});
+export type OwnerSearchRequest = Infer<typeof ownerSearchRequest>;
+export type OwnerSearchHit = Infer<typeof ownerSearchHit>;
+export type OwnerSearchSummary = Infer<typeof ownerSearchSummary>;
+
 const messagingFilter = {
   filter: opt(label), agentOnly: opt(bool), allowedBackends: opt(array(id, 64)), excludeFullAccess: opt(bool), directoryKey: opt(id),
 };
@@ -703,7 +748,7 @@ function buildQueries() {
     "pty.state": query(10, 64n)(terminalScope, atomic(terminalState)),
     "pty.list": query(10, 64n)(row({ ...page, thread: opt(threadKey) }), list(pty)),
     "pty.snapshot": query(10, 64n)(row({ sessionId: id, lease: id, lastOutputSeq: u64 }), snapshot),
-    "tcp.services": query(11, 128n)(listing, list(row({ serviceId: id, name: id, port: positive }))),
+    "tcp.services": query(11, 128n)(row({ ...page, thread: opt(threadKey) }), list(row({ serviceId: id, name: id, port: positive }))),
     "messaging.pdf": messaging(destination, flag),
     "messaging.platforms": messaging(listing, list(state)),
     "messaging.destinations": messaging(listing, list(destination)),
@@ -856,6 +901,7 @@ function buildCommands() {
     factoryBuilderIsolation: opt(lit(FACTORY_BUILDER_ISOLATION)),
     durableFiles: opt(row({
       textIndex: opt(integer(0, 8)), kinds: array(one("file", "sizedFile", "image", "namedImage"), 8, 1),
+      displayNames: opt(array(text(1024, 1), 8, 1)),
     })),
   });
   const pushedFile = row({ path: text(4096, 1), sizeBytes: u32, sha256: text(64, 64) });
@@ -1419,6 +1465,9 @@ function buildRegistry() {
   register("thread.describe", 2, 1n, describe, detail, {}, request => ({ responseSchema: descriptionFor(request) }));
   register("thread.history", 2, 3n, history, portableHistory, {}, request =>
     request.desktop ? { profileVersion: 4, responseSchema: historyWindow } : {});
+  register("search.threads", 1, 3n, ownerSearchRequest, ownerSearchSummary, {
+    profileVersion: 3, streaming: "server_stream", coreFeatureBits: Feature.CORE_RPC_CANCEL, streamItemSchema: ownerSearchHit,
+  });
   register("search.content", 1, 3n,
     row({ scope: tagged("kind", 1, [["thread", threadScope], ["project", row({ kind: lit("project"), projectKey: id, backend: opt(id) })]] as const), query: id, limit }), row({ count: u32 }), {
       streaming: "server_stream", coreFeatureBits: Feature.CORE_RPC_CANCEL,
@@ -1468,7 +1517,10 @@ function buildRegistry() {
         if (files !== ("durableFiles" in v.typedInput)) {
           throw new SchemaError("constraint", ["typedInput"], "matching durable file markers");
         }
-        if (files && gate) return gate;
+        if (files && gate) {
+          const layout = "durableFiles" in v.typedInput && v.typedInput.durableFiles;
+          return layout && typeof layout === "object" && "displayNames" in layout ? { ...gate, profileVersion: 5 } : gate;
+        }
       }
       if (!attached(v.typedInput)) return gate ?? {};
       return {
@@ -1534,7 +1586,7 @@ function buildRegistry() {
       streamItemSchema: dashboardBatch(refine(dashboardChange, "matching dashboard", event =>
         validDashboard(event.metadata, event.upserts, event.order))),
     });
-  subscribe("thread", 2, 3n, threadKey, turn);
+  subscribe("thread", 2, 3n, threadKey, threadEvent);
   subscribe("git", 5, 17n, directory, gitSummary, (scope, event) => event.dirId === scope.dirId);
   subscribe("terminal", 10, 64n, terminalScope, terminalState, (scope, event) => event.sessionId === scope.sessionId);
   subscribe("research", 9, 3n, run, researchItem, (scope, event) => event.runId === scope.runId);

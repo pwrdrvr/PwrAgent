@@ -1,3 +1,4 @@
+import { FEDERATION_BACKEND_METHODS } from "@pwragent/federation/federation-backend-methods";
 import { rendererFields, type RendererBatch } from "@pwragent/shared/renderer-metrics";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -59,7 +60,7 @@ function peerLabel(id: string): string {
 }
 
 const requestMethods = new Set(["operatorRequests.list", "operatorRequests.listPending", "operatorRequests.markSeen",
-  "operatorRequests.reply", "resourceCheckouts.authority.v2", "backend.getNavigationQueryPage", "backend.readThread"]);
+  "operatorRequests.reply", "resourceCheckouts.authority.v2", FEDERATION_BACKEND_METHODS.getNavigationQueryPage, FEDERATION_BACKEND_METHODS.readThread]);
 
 const navigationKinds = new Set(["directory-index", "directory", "lens", "children", "group-members", "exact",
   "search", "messaging-threads", "messaging-projects", "model-inventory", "star-map", "star-map-geometry"]);
@@ -531,7 +532,7 @@ export class Pwf3OtlpExporter {
         kvString("peer", peer), kvString("origin", origin), kvString("owner", owner),
         kvString("method", method), kvString("mode", mode), kvString("route", result.status),
       ], () => [kvString("route", "other")], "other");
-      if (accepted && method === "backend.getNavigationQueryPage") {
+      if (accepted && method === FEDERATION_BACKEND_METHODS.getNavigationQueryPage) {
         // The counter owns its attribute array. Keep query attribution on spans only.
         context.attributes = [...context.attributes, ...navigationSpanAttributes(request, result)];
       }

@@ -591,6 +591,11 @@ jobs:
           chmod +x "$runtime/agy-plain"
           rm -f "$runtime/antigravity-plain.tar.gz"
 
+      - name: Enforce native PWF3 cutover and wire compatibility
+        run: >-
+          pnpm exec vitest run --config vitest.workspace.mts
+          pwf3-tier2-no-legacy-gate pwf3-tier2-complete-cutover pwf3-compatibility
+
       - name: Run lint, bytecode, boundary, typecheck, and model request budgets in parallel
         id: lint-parallel
         timeout-minutes: 12

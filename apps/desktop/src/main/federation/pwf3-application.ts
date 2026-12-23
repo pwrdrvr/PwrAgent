@@ -6,9 +6,6 @@ import type { ConnectActionsPort } from "./connect-actions";
 import { ConnectDelegation } from "./connect-delegation";
 import type { ConnectThreadOwner } from "./connect-threads";
 import { ownerNavigation } from "../app-server/owner-capabilities";
-import { FEDERATION_BACKEND_METHODS } from "@pwragent/federation/federation-backend-methods";
-import type { EnvelopeAuthority } from "./legacy-thread-engine";
-import { hasOriginField } from "./pwf3-thread-authority";
 import { remainingBudget, StreamRelay, validPath } from "./pwf3-stream-relay";
 import { denied } from "@pwragent/federation/pwf3-navigation/policy";
 import type { RelayDescribe } from "./pwf3-describe-rpc";
@@ -24,7 +21,6 @@ import {
   HOST_BUILD_IDENTITY_CAPABILITY,
   type FederationCapability,
   type FederationPeerSummary,
-  type FederationRequestEnvelope,
 } from "@pwragent/shared/contracts/federation";
 import { getDesktopNavigationQueryPool } from "../app-server/navigation-query-pool";
 import { CollectionRevisions, LiveCollections } from "../app-server/pwf3-live-collections";
@@ -39,7 +35,6 @@ import type { FederationPtyService, FederationPtyOpenRequest, FederationPtyOpenR
 import type { CarrierConfig } from "./pwf3-carrier-host";
 import { carrierLabel, observePwf3Session, selectPwf3Method } from "./pwf3-telemetry";
 import { ResourceRpc, resourceMethods, type ResourceHost } from "./pwf3-resource-rpc";
-import { EnvelopeLink } from "./pwf3-envelope";
 import { Pwf3NavigationBridge } from "./pwf3-navigation-bridge";
 import { ThreadOrigins } from "./pwf3-thread-origins";
 import { nativeApplication, supportsApplicationMethod, type NativeHost } from "./pwf3-native-application";
@@ -133,6 +128,15 @@ function rawSink(write: RawWriter | undefined) {
 
 // Each routed viewer can pin a list projection while its immutable index is live.
 // Detail snapshots additionally share the process-wide retained byte budget.
+export function threadFilePolicy(session: Session, capabilities: readonly FederationCapability[]) {
+  const allows = (grants: bigint) => !session.signal.aborted && capabilities.includes("turn_input_blobs")
+    && (session.profiles?.get(Pwf3ProfileId.THREADS_CORE) ?? 0) >= 2 && !!(grants & Pwf3GrantScope.SCOPE_BLOB_WRITE);
+  return {
+    canSend: () => allows(session.peerReceiveScopes),
+    canReceive: () => allows(session.receiveScopes),
+  };
+}
+
 const maxRelayViewers = 16;
 
 export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig, host: Host) {
@@ -152,13 +156,9 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     requestedSizes.set(key, { cols: size.cols, rows: size.rows });
   };
   const origins = new ThreadOrigins(host.originRoot);
-  // The legacy router also serves standalone / connections. Only requests
-  // delivered by this carrier inherit its authenticated session.
-  const ingress = new WeakMap<FederationRequestEnvelope, Session>();
   const byPeer = new Map<string, Session>();
   type Output = { dispose(): void; id?: string; queued: { seq: number; bytes: Uint8Array }[]; size: number };
   const sessions = new Map<Session, {
-    link: EnvelopeLink;
     navigation: Pwf3NavigationBridge;
     directory: PeerDirectoryPublisher;
     tunnels: Map<number, Tunnel>;
@@ -311,10 +311,10 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   });
   const removeRpc = policy.setPwf3RpcDelegate(async (frame, signal, session) => {
     const started = performance.now();
-    const { link, navigation } = get(session);
+    const { navigation } = get(session);
     if (await delegation?.handle(frame, signal, session) || await native.handle(frame, signal, session)) return;
     if (await resources.handle(session, frame, signal) || await realtime.handle(session, frame, signal)) return;
-    if (!await navigation.handle(frame, signal, relay(session, started), relayDescribe(session, started)) && (byPeer.get(session.peer!) !== session || !await link.handle(frame, signal))) {
+    if (!await navigation.handle(frame, signal, relay(session, started), relayDescribe(session, started))) {
       throw new Error("Unregistered federation RPC");
     }
   });
@@ -540,16 +540,6 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     // it out of the router, including all implicit relay and mutation rights.
     if ((callbacks && !capabilities) || session.signal.aborted) throw new Error("No authenticated application grant");
     observePwf3Session(session, host.sessionOpened?.(session, callbacks ? "outgoing" : "incoming"));
-    const receiver = callbacks ?? host.callbacks(peer);
-    const link = new EnvelopeLink(session, capabilities ?? [], {
-      ...receiver,
-      onEnvelope(envelope) {
-        if (session.signal.aborted || byPeer.get(peer) !== session) return;
-        if (envelope.kind === "request") ingress.set(envelope, session);
-        receiver.onEnvelope?.(envelope);
-      },
-    },
-      capabilities && host.resourceCheckoutProtocol(peer, !!callbacks), host.routing?.local);
     const inventory = () => capabilities ? host.directory(peer).map(portableEntry) : [];
     if (byPeer.has(peer)) directoryEpoch = randomBytes(8).readBigUInt64BE();
     const directory = new PeerDirectoryPublisher(directoryEpoch);
@@ -580,7 +570,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         canReceive: () => current() && negotiatedDirectory(session) && host.full(peer) && !!(session.peerReceiveScopes & Pwf3GrantScope.SCOPE_NAV_READ),
         install: (rows, removes) => host.installDirectory!(peer, rows, removes),
       }, connectGrant);
-    sessions.set(session, { revisions: new CollectionRevisions(), viewers: new Map(), link, navigation, directory,
+    sessions.set(session, { revisions: new CollectionRevisions(), viewers: new Map(), navigation, directory,
       tunnels: new Map(), terminals: new Map(),
       outputs: new Map(), viewerStreams: new Map(), ownerStreams: new Map(),
       opening: new Map(), attaching: new Map(), exits: new Set(), draining: new Map(),
@@ -599,7 +589,23 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         }, { once: true });
       }
     }
-    const client = { ...link.client, wireVersion: 3 as const };
+    // Expose connection lifetime to the shared route inventory. Only typed
+    // application clients may send on this session.
+    const refused = () => Object.assign(new Error("Native operation required"), { code: WireErrorCode.ERR_UPGRADE_REQUIRED });
+    const client: import("./federation-transport").FederationClientWebSocketClient = {
+      wireVersion: 3, capabilities: capabilities ?? [],
+      resourceCheckoutProtocol: capabilities && host.resourceCheckoutProtocol(peer, !!callbacks),
+      navigationQueryProtocol: 2, streamBarrier: true, peerDirectoryPaging: true,
+      sessionId: "federation-session:" + Buffer.from(session.sessionBindingId!).toString("hex"),
+      pwf3ThreadFiles: threadFilePolicy(session, capabilities ?? []),
+      close: () => session.close(),
+      startReceiving() {},
+      sendEnvelope(_request, hooks) {
+        if (hooks?.onSendError) hooks.onSendError(refused());
+        else throw refused();
+      },
+      async sendEnvelopeWithBackpressure() { throw refused(); },
+    };
     const connection = callbacks || !capabilities ? undefined : { ...client, peerId: peer };
     session.signal.addEventListener("abort", () => {
       const state = sessions.get(session);
@@ -614,7 +620,6 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     }, { once: true });
     if (connection) {
       host.connected(connection);
-      link.client.startReceiving();
     }
     host.connectBridge?.peer(session, connectGrant, (phone, limit, cursor, signal, knownRev) =>
       navigation.readConnect(phone, limit, cursor, signal, knownRev), native.threads(session));
@@ -693,13 +698,6 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     if (disposed) return session.close();
     if (!sessions.has(session)) attach(session);
   };
-  function envelopeSession(request: FederationRequestEnvelope, source: string) {
-    const session = ingress.get(request);
-    if (!session) return;
-    const bridge = sessions.get(session)?.navigation;
-    if (!bridge || session.signal.aborted || session.peer !== source) throw new Error("Invalid request session");
-    return { bridge, session };
-  }
   function currentNavigation(session: Session, principal: string) {
     const hop = session.peer!;
     const state = sessions.get(session);
@@ -718,59 +716,8 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         && !!host.routing?.source(principal, hop)?.includes("thread_detail")));
   }
 
-  const envelopeAuthority: EnvelopeAuthority = (request, source) => {
-    const access = envelopeSession(request, source);
-    if (!access) return;
-    if (!request.params || typeof request.params !== "object" || hasOriginField(request.params)) {
-      throw new Error("Origin is owner assigned");
-    }
-    const { threads, canControl } = access.bridge.threadAccess(request.sourceInstanceId);
-    return {
-      threads, grants: { renameThread: canControl },
-      turnGrants() {
-        const { session, bridge } = access;
-        const state = sessions.get(session);
-        if (!state || byPeer.get(source) !== session || session.signal.aborted) return;
-        const direct = host.capabilities(source, state.upstream);
-        const principal = request.sourceInstanceId;
-        const caps = principal === source ? direct : host.routing?.source(principal, source);
-        if (!direct || !caps) return;
-        return {
-          control: !!(session.receiveScopes & 4n) && bridge.threadAccess(principal).canControl,
-          durable: direct.includes("durable_turn_requests_v1") && caps.includes("durable_turn_requests_v1"),
-          attachments: !!(session.receiveScopes & 512n) && direct.includes("turn_input_blobs") && caps.includes("turn_input_blobs"),
-        };
-      },
-      origin: ({ backend, threadId }) => origins.get(backend, threadId),
-      signal: access.session.signal,
-    };
-  };
   return {
-    origins, envelopeAuthority,
-    detailAuthority(request: FederationRequestEnvelope, source: string) {
-      const access = envelopeSession(request, source);
-      if (!access) return;
-      const { session } = access;
-      return {
-        signal: session.signal,
-        current: () => ({
-          detail: currentDetail(session, request.sourceInstanceId),
-          git: currentNavigation(session, request.sourceInstanceId) && !!(session.receiveScopes & 16n) && !!session.profiles?.get(5),
-        }),
-      };
-    },
-    sidebarAuthority(request: FederationRequestEnvelope, source: string) {
-      const access = envelopeSession(request, source);
-      return access && (() => currentNavigation(access.session, request.sourceInstanceId));
-    },
-    authorizeEnvelope(request: FederationRequestEnvelope, source: string, capability?: FederationCapability) {
-      // The rename handler obtains the exact ingress via envelopeAuthority
-      // and checks the target in the owner service. Other methods still use
-      // the generic envelope guard.
-      const access = envelopeSession(request, source);
-      if (!access || request.method === FEDERATION_BACKEND_METHODS.renameThread) return;
-      return origins.authorize(access.bridge, request, capability, host.inheritedOrigin?.(request.sourceInstanceId, source));
-    },
+    origins,
     history: native.history,
     domain: native.domain,
     subscriptions: native.subscriptions,
@@ -792,7 +739,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     /** Open streams and unanswered requests belong to one session, so a carrier switch waits for them. */
     busy(session: Session) {
       const state = sessions.get(session);
-      return !!state && (state.link.busy || [state.tunnels, state.receivers, state.terminals, state.outputs, state.viewerStreams, state.ownerStreams]
+      return !!state && ([state.tunnels, state.receivers, state.terminals, state.outputs, state.viewerStreams, state.ownerStreams]
         .some(streams => streams.size > 0));
     },
     reader(peer: string) {

@@ -128,19 +128,24 @@ it("keeps terminal output ahead of its exit across lanes under loss and reorderi
           client.send({ lane: 5, frameType: 1, streamId: 5, flags: 0, payload: Buffer.alloc(60000) });
         } else {
           const id = client.allocateRpcId();
-          const method = step === "exit" ? "federation.envelope" : "backend.readThread";
+          const method = "navigation.read";
           client.request(id, method, 60000, chunk, client.signal);
           requests.push("2:" + id + ":1");
-          if (step === "exit") order.push([String(output), "2:" + id + ":1"]);
+          if (step === "exit") {
+            // Native PTY_RESET uses the realtime lane with its output.
+            client.send({ lane: 4, frameType: 6, streamId: id, flags: 0, payload: Buffer.alloc(9) });
+            order.push([String(output), "4:" + id + ":6"]);
+          }
         }
       }
       await network.drain();
       expect(client.closeCode).toBeUndefined();
       expect(server.closeCode).toBeUndefined();
       expect(seen.filter(key => key.startsWith("2:"))).toEqual(requests);
-      expect(seen.filter(key => key.startsWith("4:"))).toHaveLength(output);
+      expect(seen.filter(key => key.startsWith("4:") && key.endsWith(":1"))).toHaveLength(output);
       for (const [before, exit] of order) {
-        const ahead = seen.slice(0, seen.indexOf(exit!)).filter(key => key.startsWith("4:")).length;
+        expect(seen).toContain(exit);
+        const ahead = seen.slice(0, seen.indexOf(exit!)).filter(key => key.startsWith("4:") && key.endsWith(":1")).length;
         expect(ahead).toBeGreaterThanOrEqual(Number(before));
       }
       client.close();
@@ -159,7 +164,7 @@ it("answers an RPC while bulk data is lost", async () => {
   network.stall(5);
   client.send({ lane: 5, frameType: 1, streamId: 5, flags: 0, payload: Buffer.alloc(200000) });
   const id = client.allocateRpcId();
-  client.request(id, "federation.envelope", 60000, chunk, client.signal);
+  client.request(id, "navigation.read", 60000, chunk, client.signal);
   await network.drain();
   expect(replies).toEqual([id]);
   client.close();

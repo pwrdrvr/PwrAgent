@@ -18,10 +18,15 @@ import {
 } from "../app-server/pwf3-search-projection";
 import { remainingBudget, validPath } from "./pwf3-stream-relay";
 
+import type { OwnerSearchRequest, OwnerSearchHit, OwnerSearchSummary } from "@pwragent/shared/contracts/pwf3-registry";
+
+export type ConsumeThread = (hit: OwnerSearchHit) => Promise<void> | void;
+type RankedResult = Pwf3IpcResult<OwnerSearchSummary>;
 type HistoryResult = Pwf3IpcResult<HistoryWindow>;
 export interface HistorySearchOwner {
   history: Pick<HistoryProjection, "read">;
   search: ReturnType<typeof searchProjection>;
+  threads?(request: OwnerSearchRequest, signal: AbortSignal, consume: ConsumeThread): Promise<RankedResult>;
 }
 
 // The application authenticates the original viewer via its live reverse
@@ -37,7 +42,7 @@ export interface HistorySearchRelay {
 }
 
 export function supportsHistorySearch(method: string) {
-  return method === "thread.history" || method === "search.content";
+  return method === "thread.history" || method === "search.content" || method === "search.threads";
 }
 
 function errorCode(error: unknown) {
@@ -105,6 +110,24 @@ export class HistorySearchRpc {
     const filled = await fillHistoryTurn(page.value, turn, gapCursor =>
       this.read({ thread, limit: 1, gapCursor }, remainingBudget(started, budget), signal, route));
     return filled.ok ? { ok: true, value: assistantReply(historySegments(filled.value), request) } : filled;
+  }
+
+  callThreads(request: OwnerSearchRequest, budget: number, signal: AbortSignal, consume: ConsumeThread,
+    route?: CollectionRoute): Promise<RankedResult> {
+    const call = encodeNativeRequest(this.session, "search.threads", request);
+    if (!call.ok) return Promise.resolve(call);
+    let count = 0;
+    return this.call(call.value, budget, signal, route, wire => {
+      const result = decodeNativeResponse(call.value, wire);
+      if (!result.ok) return result;
+      const summary = result.value as OwnerSearchSummary;
+      return summary.count === count ? { ok: true, value: summary } : failure(E.ERR_INVALID_REQUEST);
+    }, async (seq, wire) => {
+      const result = decodeNativeResponse(call.value, wire, true);
+      if (!result.ok || seq !== count || count >= request.limit) reject(E.ERR_INVALID_REQUEST);
+      await consume(result.value as OwnerSearchHit);
+      count++;
+    });
   }
 
   callStream(request: SearchRequest, budget: number, signal: AbortSignal, consume: ConsumeHit,
@@ -252,16 +275,16 @@ export class HistorySearchRpc {
     const remaining = remainingBudget(started, budget);
     if (!remaining) return failure(E.ERR_DEADLINE_EXCEEDED);
     if (!owner && !next) return failure(E.ERR_PROFILE_UNSUPPORTED);
-    let result: HistoryResult | SearchResult;
+    let result: HistoryResult | SearchResult | RankedResult;
     if (call.method === "thread.history") {
       const request = call.request as HistoryRequest;
       result = next ? await next.read(request, remaining, active, onward) : await owner!.history.read(request, active);
     } else {
-      const request = call.request as SearchRequest;
+      const request = call.request as SearchRequest | OwnerSearchRequest;
       let count = 0;
-      const consume = async (hit: SearchHit) => {
+      const consume = async (hit: SearchHit | OwnerSearchHit) => {
         check();
-        if (count >= request.limit || !matchesScope(request, hit)) reject(E.ERR_INVALID_REQUEST);
+        if (count >= request.limit || ("scope" in request && (!("thread" in hit) || !matchesScope(request, hit)))) reject(E.ERR_INVALID_REQUEST);
         const encoded = encodeNativeResponse(call, hit, true);
         if (!encoded.ok) reject(encoded.error.code);
         // Discard a credit-blocked hit before a WINDOW_UPDATE can release it.
@@ -273,8 +296,13 @@ export class HistorySearchRpc {
           invalidated?.removeEventListener("abort", retire);
         }
       };
-      result = next ? await next.callStream(request, remaining, active, consume, onward)
-        : await owner!.search(request, active, consume);
+      if ("scope" in request) {
+        result = next ? await next.callStream(request, remaining, active, consume, onward)
+          : await owner!.search(request, active, consume);
+      } else {
+        result = next ? await next.callThreads(request, remaining, active, consume, onward)
+          : await owner!.threads?.(request, active, consume) ?? failure(E.ERR_PROFILE_UNSUPPORTED);
+      }
       if (result.ok && result.value.count !== count) return failure(E.ERR_INVALID_REQUEST);
     }
     check();

@@ -1,6 +1,7 @@
 {
+  "domain.read/tcp.services": "fiTAJSL8D+c6RF1oKbEN1mUmRCp0e0IBv9f1XPwiEp8=",
   "collection.read/13": "gP9NZIKfBKvCjg7GXtZc7UqIgS/60jnWMllImdrMoYg=",
-  "command.dispatch/turn.start": "+CJl/ebNKu//oBGFYKPj8NfaAGnFIOxtLjcUAhYzQ08=",
+  "command.dispatch/turn.start": "wQNfDjqaup/6TuiUhVoUh/RS+XvQU84sBH5hJeuGYVE=",
   "command.receipt/turn.start": "vEix3zHtLzy1bTqaiytMGsfkkInzo0Sq5ZNAfkQJBBA=",
   "connect.link/close": "aEC4p2gwNZMFmsgt6bXi8y+yz5teZmRpDVrzksd1sqw=",
   "connect.link/open": "stxIvPY5nTUBa2VdnLYTBxUCAG/06IfyxVlOer7QOts=",
@@ -11,5 +12,6 @@
   "domain.read/search.metadata": "CrfJJxfmYjV4WMXno7P72Ksl0L741sI/80i7aHBKOy8=",
   "events.subscribe/command": "d+VxY9/wV4Ht1KmEyHuaLGbgxT7R/zqmN/olffSDyKU=",
   "events.subscribe/dashboard": "6P7O4y9Mf3/FVyAQQzEmM94m8kfqhQncxpYb/CesiBo=",
+  "thread.subscribe/thread": "AK2NgEiz3RVYuXqk7tHbm/51f2C4lNK9CBsGLSNZCKY=",
   "thread.history": "cMvKC3OtCiiF2doUJvFn2+dcot80fJv1Hcru9qVHPKA="
 }

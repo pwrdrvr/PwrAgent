@@ -87,11 +87,15 @@ export function gatewayPin(id: string, pem: string, scopes: bigint = gatewayOffe
 }
 
 export function trustedPeerPin(id: string, pem: string, role: FederationPeerRole | undefined,
-  capabilities: readonly FederationCapability[], permissions: FederationReceiverPermissions, threadManage = false): Pin {
+  capabilities: readonly FederationCapability[], permissions: FederationReceiverPermissions, threadManage = false,
+  peerAdmin = false): Pin {
   const pin = gatewayPin(id, pem);
   // A legacy trust record has no explicit native administration grant.
   const scopes = role === "full"
-    ? capabilityMask(id, "", capabilities, { ...permissions, peerAdmin: undefined }) | (threadManage ? Pwf3GrantScope.SCOPE_THREAD_MANAGE : 0n)
+    ? capabilityMask(id, "", capabilities, {
+      ...permissions,
+      peerAdmin: peerAdmin ? () => true : undefined,
+    }) | (threadManage ? Pwf3GrantScope.SCOPE_THREAD_MANAGE : 0n)
     : Pwf3GrantScope.SCOPE_NAV_READ;
   return { ...pin, scopes };
 }
@@ -223,8 +227,8 @@ export class ProductionPolicy {
       features: 168n | Pwf3CoreFeature.CORE_NATIVE
         | (options?.compressionEnabled !== false ? Pwf3CoreFeature.CORE_ZSTD : 0n),
       profiles: new Map(Object.values(Pwf3ProfileId).map(profile => [
-        profile, profile === Pwf3ProfileId.CONNECT ? 7 : profile === Pwf3ProfileId.THREADS_CORE ? 4
-          : profile === Pwf3ProfileId.NAVIGATION ? 2 : 1,
+        profile, profile === Pwf3ProfileId.CONNECT ? 7 : profile === Pwf3ProfileId.THREADS_CORE ? 5
+          : profile === Pwf3ProfileId.NAVIGATION ? 3 : 1,
       ])),
       supportsNative: method => method === "relay.pty" || method === "relay.tcp",
       role: Pwf3PeerRole.dual, receiveScopes: ceiling, scopes: ceiling,

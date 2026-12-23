@@ -23,6 +23,7 @@ const mocks = vi.hoisted(() => ({
   settings: vi.fn(),
   db: vi.fn(),
   submit: vi.fn(),
+  read: vi.fn(),
   profile: "",
 }));
 vi.mock("../profile", async importOriginal => ({
@@ -41,7 +42,7 @@ vi.mock("../app-server/backend-registry", () => ({
     getLocalFilePrivateStorageRoots: () => [],
     listThreads: async () => [{ id: "thread_one", linkedDirectories: [], projectKey: "/tmp" }],
     isThreadActiveForService: async () => true,
-    readThread: async () => ({ replay: { entries: [], messages: [], pagination: { supportsPagination: true } } }),
+    readThread: mocks.read,
   }),
 }));
 vi.mock("../terminal/integrated-terminal-service", () => ({
@@ -165,7 +166,9 @@ async function pair(quic: { gateway?: string; client?: string }, service?: Servi
   await gateway.startAfterLeaseAcquired("gateway", configure(true));
   await client.startAfterLeaseAcquired("client", configure(false));
   await vi.waitFor(() => expect(client.pwf3Session?.peer, client.lastConnectionError).toBe("gateway_one"), waiting);
-  const role = () => client.rpcFor(target).request({ method: "federation.peerRole.v1", params: {}, timeoutMs: 5000 });
+  mocks.read.mockResolvedValue({ backend: "codex", threadId: thread.threadId, fetchedAt: 1,
+    replay: { entries: [], messages: [], pagination: { supportsPagination: true } } });
+  const read = () => client.remoteBackend(target).readThread(thread);
   const onCarrier = (carrier: string) => vi.waitFor(() => {
     expect(client.pwf3Session?.carrier).toBe(carrier);
     expect(client.pwf3Session?.signal.aborted).toBe(false);
@@ -177,7 +180,7 @@ async function pair(quic: { gateway?: string; client?: string }, service?: Servi
     await client.stop();
     await client.startAfterLeaseAcquired("client", configure(false, change));
   };
-  return { gateway, client, store, role, onCarrier, restart };
+  return { gateway, client, store, read, onCarrier, restart };
 }
 
 const turn = (client: Runtime) => client.remoteBackend(target)
@@ -188,12 +191,12 @@ const pause = (ms: number) => new Promise(done => setTimeout(done, ms));
 describe.skipIf(process.platform === "win32")("QUIC between two desktop runtimes", () => {
   it("moves an idle connection, serves calls on it and leaves no process after stop", async () => {
     const [a, b] = [linkCommand("gateway-link"), linkCommand("client-link")];
-    const { gateway, client, role, onCarrier } = await pair({ gateway: a.command, client: b.command });
+    const { gateway, client, read, onCarrier } = await pair({ gateway: a.command, client: b.command });
     const first = client.pwf3Session!;
     expect(first.carrier).toBe("websocket");
     await onCarrier("quic");
     expect(first.signal.aborted).toBe(true);
-    await expect(role()).resolves.toEqual({ role: "full" });
+    await expect(read()).resolves.toMatchObject({ threadId: thread.threadId });
     await turn(client);
     expect(mocks.submit).toHaveBeenCalledTimes(1);
     expect([a.alive().length, b.alive().length]).toEqual([1, 1]);
@@ -207,7 +210,7 @@ describe.skipIf(process.platform === "win32")("QUIC between two desktop runtimes
     await vi.waitFor(() => expect([...a.alive(), ...b.alive()]).toEqual([]), waiting);
   }, testMs);
 
-  it("waits for a mutation whose envelope is acknowledged but whose reply is still due", async () => {
+  it("waits for an admitted native mutation awaiting its receipt", async () => {
     const [a, b] = [linkCommand("gateway-link"), linkCommand("client-link")];
     let finish!: () => void;
     const gate = new Promise<void>(done => { finish = done; });
@@ -228,15 +231,19 @@ describe.skipIf(process.platform === "win32")("QUIC between two desktop runtimes
     expect(mocks.submit).toHaveBeenCalledTimes(1);
   }, testMs);
 
-  it("waits for a reply to a request inside an acknowledged envelope", async () => {
+  it("waits for a reply to a native history request", async () => {
     const [a, b] = [linkCommand("gateway-link"), linkCommand("client-link")];
     let finish!: () => void;
     const gate = new Promise<void>(done => { finish = done; });
-    const { gateway, client, role, onCarrier } = await pair({ gateway: a.command, client: b.command });
+    const { client, read, onCarrier } = await pair({ gateway: a.command, client: b.command });
     const first = client.pwf3Session!;
-    const handler = vi.fn(async () => { await gate; return { role: "full" }; });
-    gateway.router.registerHandler("federation.peerRole.v1", handler);
-    const pending = role()
+    const handler = vi.fn(async () => {
+      await gate;
+      return { backend: "codex", threadId: thread.threadId, fetchedAt: 1,
+        replay: { entries: [], messages: [], pagination: { supportsPagination: true } } };
+    });
+    mocks.read.mockImplementation(handler);
+    const pending = read()
       .then(() => "answered", (error: Error) => error.message);
     await vi.waitFor(() => expect(handler).toHaveBeenCalledTimes(1), { timeout: 3000 });
     await vi.waitFor(() => expect([a.started().length, b.started().length]).toEqual([1, 1]), waiting);
@@ -296,7 +303,7 @@ describe.skipIf(process.platform === "win32")("QUIC between two desktop runtimes
 
   it("returns to WebSocket when QUIC dies, never repeats a mutation, then moves again", async () => {
     const [a, b] = [linkCommand("gateway-link"), linkCommand("client-link")];
-    const { client, role, onCarrier } = await pair({ gateway: a.command, client: b.command });
+    const { client, read, onCarrier } = await pair({ gateway: a.command, client: b.command });
     await onCarrier("quic");
     const lost = client.pwf3Session!;
     let finish!: () => void;
@@ -315,31 +322,31 @@ describe.skipIf(process.platform === "win32")("QUIC between two desktop runtimes
     finish();
     // The owner ran it once. The caller learns the result or that it is unknown.
     expect(["turn-1", "unconfirmed"]).toContain(await outcome);
-    await expect(role()).resolves.toEqual({ role: "full" });
+    await expect(read()).resolves.toMatchObject({ threadId: thread.threadId });
     await onCarrier("quic");
-    await expect(role()).resolves.toEqual({ role: "full" });
+    await expect(read()).resolves.toMatchObject({ threadId: thread.threadId });
     expect(mocks.submit).toHaveBeenCalledTimes(1);
   }, testMs);
 
   it.each(["gateway", "client"] as const)("stays on WebSocket when only the %s opted in", async side => {
     const link = linkCommand("link");
-    const { client, role } = await pair({ [side]: link.command });
+    const { client, read } = await pair({ [side]: link.command });
     const first = client.pwf3Session!;
     await pause(500);
     expect(client.pwf3Session).toBe(first);
     expect(first.carrier).toBe("websocket");
     expect(link.started()).toEqual([]);
-    await expect(role()).resolves.toEqual({ role: "full" });
+    await expect(read()).resolves.toMatchObject({ threadId: thread.threadId });
   }, testMs);
 
   it("keeps working on WebSocket when the link cannot start", async () => {
     const a = linkCommand("gateway-link");
-    const { client, role } = await pair({ gateway: a.command, client: join(mocks.profile, "missing") });
+    const { client, read } = await pair({ gateway: a.command, client: join(mocks.profile, "missing") });
     const first = client.pwf3Session!;
     // Several retries at the shortened test delay.
     await pause(1200);
     expect(client.pwf3Session).toBe(first);
-    await expect(role()).resolves.toEqual({ role: "full" });
+    await expect(read()).resolves.toMatchObject({ threadId: thread.threadId });
     await vi.waitFor(() => expect(a.alive()).toEqual([]), waiting);
   }, testMs);
 });
@@ -360,14 +367,14 @@ describe.skipIf(process.platform === "win32")("PwrDrvr Connect between two paire
   it("reaches a gateway that no configured address reaches, moves to QUIC, and obeys a revocation", async () => {
     const shared = await service();
     const [a, b] = [linkCommand("gateway-link"), linkCommand("client-link")];
-    const { client, role, onCarrier, restart } = await pair({ gateway: a.command, client: b.command }, shared);
+    const { client, read, onCarrier, restart } = await pair({ gateway: a.command, client: b.command }, shared);
     await restart({ gatewayEndpoints: unreachable });
     await connected(client);
     expect(client.gatewayUrl).toBe(PWRDRVR_CONNECT_ENDPOINT);
-    await expect(role()).resolves.toEqual({ role: "full" });
+    await expect(read()).resolves.toMatchObject({ threadId: thread.threadId });
     await onCarrier("quic");
     expect(client.gatewayUrl).toBe(PWRDRVR_CONNECT_ENDPOINT);
-    await expect(role()).resolves.toEqual({ role: "full" });
+    await expect(read()).resolves.toMatchObject({ threadId: thread.threadId });
     // The relay socket stays, so removing a device still ends a direct connection.
     expect(shared.rooms.filter(room => room.state === "accepted" && room.sockets.size === 2)).toHaveLength(1);
     const direct = client.pwf3Session!;
@@ -382,10 +389,10 @@ describe.skipIf(process.platform === "win32")("PwrDrvr Connect between two paire
 
   it("works through the relay alone when neither side has a link program", async () => {
     const shared = await service();
-    const { client, role, restart } = await pair({}, shared);
+    const { client, read, restart } = await pair({}, shared);
     await restart({ gatewayEndpoints: unreachable });
     await connected(client);
-    await expect(role()).resolves.toEqual({ role: "full" });
+    await expect(read()).resolves.toMatchObject({ threadId: thread.threadId });
     await turn(client);
     expect(mocks.submit).toHaveBeenCalledTimes(1);
     expect(client.pwf3Session!.carrier).toBe("websocket");

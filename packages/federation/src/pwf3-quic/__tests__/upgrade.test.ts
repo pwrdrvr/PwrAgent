@@ -24,7 +24,7 @@ function identity(id: string) {
 
 const cleanup: (() => void)[] = [];
 afterEach(() => { for (const stop of cleanup.splice(0)) stop(); });
-const envelope = new Map<number, DetCbor>([[1, 0], [2, new Uint8Array(1)], [3, true]]);
+const requestBody = new Map<number, DetCbor>([[1, 0], [2, new Uint8Array(1)], [3, true]]);
 
 /** A gateway application: one session per peer, and a count of each call it ran. */
 async function pair(gatewayQuic: QuicOptions | undefined, viewerQuic: QuicOptions | undefined, change: Partial<GatewayOptions> = {}) {
@@ -79,7 +79,7 @@ async function pair(gatewayQuic: QuicOptions | undefined, viewerQuic: QuicOption
   cleanup.push(() => first.session.close());
   const call = (session: Session) => {
     const id = session.allocateRpcId();
-    session.request(id, "federation.envelope", 60000, envelope, session.signal);
+    session.request(id, "navigation.read", 60000, requestBody, session.signal);
     return id;
   };
   return {

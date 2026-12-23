@@ -21,7 +21,10 @@ function reject(code: E = E.ERR_INVALID_REQUEST): never {
 }
 
 function unwrap<T>(result: Pwf3IpcResult<T>) {
-  if (!result.ok) throw Object.assign(new Error("PWF3 navigation read failed"), result.error);
+  if (!result.ok) {
+    const detail = result.error.message ? `${result.error.code}: ${result.error.message}` : String(result.error.code);
+    throw Object.assign(new Error(`PWF3 navigation read failed (${detail})`), result.error);
+  }
   return result.value;
 }
 

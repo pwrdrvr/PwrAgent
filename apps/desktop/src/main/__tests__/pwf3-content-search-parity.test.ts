@@ -56,10 +56,10 @@ async function owner(routed: boolean, threads: readonly OwnedThread[], onRead?: 
     },
     cancelThreadContentSearch: async ({ searchId }: { searchId: string }, options: never) => search.cancel(searchId, options),
   });
-  const embedded = legacyClient(graph, true);
-  embedded.capabilities.push("thread_detail");
-  const native = new DesktopRemoteBackend(() => graph.viewer.engine.client("owner"), () => [], embedded.rpc);
-  return { native, legacy: embedded.engine, service, reads, runs, graph };
+  const standalone = legacyClient(graph);
+  standalone.capabilities.push("thread_detail");
+  const native = new DesktopRemoteBackend(() => graph.viewer.engine.client("owner"), () => [], standalone.rpc);
+  return { native, legacy: standalone.engine, service, reads, runs, graph };
 }
 
 const threads: OwnedThread[] = [
@@ -107,7 +107,8 @@ it.each([false, true])("searches a whole owner with one owner request (gateway %
   graph.methods.length = 0;
   await native.searchThreadContent({ searchId: "quiet", request: { query: "needle" } });
   expect(graph.methods.filter(method => method === "search.content" || method === "collection.read")).toEqual([]);
-  expect(graph.methods.filter(method => method === "federation.envelope")).toHaveLength(1);
+  expect(graph.methods.filter(method => method === "federation.envelope")).toHaveLength(0);
+  expect(graph.methods.filter(method => method === "search.threads")).toHaveLength(routed ? 2 : 1);
   expect(reads.mock.calls.length).toBeLessThanOrEqual(50);
 });
 
@@ -122,7 +123,7 @@ it.each([false, true])("withholds results when the viewer loses detail access du
       graph.owner.caps.splice(index, 1);
     };
   await expect(native.searchThreadContent({ searchId: "revoked", request: { query: "needle found" } }))
-    .rejects.toThrow("Content search permission withdrawn");
+    .rejects.toMatchObject({ code: 0x0202 });
 });
 
 it.each([false, true])("stops owner reads when the viewer's session closes during a search (gateway %s)", async routed => {

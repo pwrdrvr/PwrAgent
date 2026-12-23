@@ -15,7 +15,7 @@ export const directory = row({
   scratchWorkspaceRoot: opt(path), gitBranch: opt(id), kind: one("local", "worktree"),
   repositoryKey: opt(id), repositoryKeys: opt(array(id, 32)),
 });
-const inbox = row({
+export const inbox = row({
   inInbox: bool, reason: opt(one("new-thread", "updated-since-seen")),
   lastSeenAt: opt(u53), lastSeenUpdatedAt: opt(u53),
 });
@@ -26,7 +26,7 @@ const lock = row({
   })),
 });
 
-const gitWorkingState = row({
+export const gitWorkingState = row({
   dirtyFiles: u32, dirtyAdditions: u32, dirtyDeletions: u32, untrackedFiles: u32, unpushedCommits: u32,
   baseBranch: opt(id), baseRepository: opt(id), baseCommit: opt(id), baseTipCommit: opt(id),
   baseBehindCommitCount: opt(u32), baseAheadCommitCount: opt(u32), baseDiffFiles: opt(u32),

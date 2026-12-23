@@ -376,10 +376,24 @@ topologyTest("relays binary traffic on every PWF3 route and retains terminals ac
       if (before) expect.soft(await call(owner, "resetTerminal", { id: ids[viewer], sessionId })).toBe(false);
       await terminal("close", { sessionId });
     }
-    const service = await call<{ serviceId: string; port: number }>(owner, "echo", ref);
+    const service = await call<{
+      serviceId: string; port: number; name: string; protocol: string; address: string;
+      ownerInstanceId: string; backend: string; threadId: string;
+    }>(owner, "echo", ref);
     const tcpBefore = before && await counters();
     const view = { ...ref, instanceId: id, viewId: "fixture-view" };
-    await expect(call(viewer, "service", { ...view, action: "watch" })).resolves.toMatchObject({ services: [service] });
+    await expect(call(viewer, "service", { ...view, action: "watch" })).resolves.toMatchObject({
+      services: [expect.objectContaining({
+        serviceId: service.serviceId,
+        name: service.name,
+        port: service.port,
+        protocol: service.protocol,
+        address: service.address,
+        ownerInstanceId: service.ownerInstanceId,
+        backend: service.backend,
+        threadId: service.threadId,
+      })],
+    });
     try {
       const forwarded = await call<{ forwards: Array<{ localPort: number }> }>(viewer, "service", {
         ...view, action: "connect", serviceId: service.serviceId,

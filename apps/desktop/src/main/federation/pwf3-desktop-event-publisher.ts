@@ -201,8 +201,8 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
   }
 
   type Change = AgentEvent | HistoryWindow["turns"][number] | "operator" | "notifications" | "thread";
-  function thread(viewer: string, scope: ThreadKey, signal: AbortSignal, initialTurn?: string) {
-    const log = new ReplayLog<HistoryWindow["turns"][number], null>(null, () => null, 128);
+  function thread(viewer: string, scope: ThreadKey, signal: AbortSignal, initialTurn?: string, lifecycle = true) {
+    const log = new ReplayLog<import("@pwragent/shared/contracts/pwf3-registry").ThreadEvent, null>(null, () => null, 128);
     const window = new TranscriptWindow();
     let active = initialTurn;
     let streamed: Hash | undefined;
@@ -235,7 +235,7 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
           active = turn.id;
           window.clear(true);
           streamed = createHash("sha256");
-          log.append({ turnId: active, items: [] });
+          log.append({ turnId: active, items: [], ...(lifecycle && { status: "inProgress" as const }) });
           return;
         }
         case "item/agentMessage/delta": {
@@ -277,22 +277,31 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
           return log.rotate();
         }
         case "turn/completed": {
-          if (!notification.params.turnId) return reset();
-          if (active && notification.params.turnId !== active) return;
-          // A recovered answer has no canonical item ID here. If the text
-          // differs, recover it from history instead of inventing an ID.
           const { turn } = notification.params;
-          if (!turn || typeof turn !== "object" || !("output" in turn) || !Array.isArray(turn.output)) return reset();
-          let final: Hash | undefined;
-          for (const part of turn.output) {
-            if (typeof part?.text !== "string") return reset();
-            if (part.text) (final ??= createHash("sha256")).update(part.text);
-          }
-          if (final && (!streamed || !streamed.digest().equals(final.digest()))) return reset();
+          if (!turn || typeof turn !== "object") return reset();
+          const turnId = notification.params.turnId ?? ("id" in turn && typeof turn.id === "string" ? turn.id : undefined);
+          if (!turnId) return reset();
+          // A queued admission can complete before a provider start arrives.
+          // Never let another completion replace a concrete active turn.
+          const pending = active === "pending:" + scope.threadId;
+          if (active && turnId !== active && !pending) return;
+          const status = "status" in turn ? turn.status : undefined;
+          if ("output" in turn && Array.isArray(turn.output)) {
+            // A recovered answer has no canonical item ID. Recover any
+            // differing final text from history instead of inventing an ID.
+            let final: Hash | undefined;
+            for (const part of turn.output) {
+              if (typeof part?.text !== "string") return reset();
+              if (part.text) (final ??= createHash("sha256")).update(part.text);
+            }
+            if (!pending && final && (!streamed || !streamed.digest().equals(final.digest()))) return reset();
+          } else if (status !== "interrupted" && status !== "failed" && status !== "completed") return reset();
           window.clear();
           active = undefined;
           streamed = undefined;
-          log.append({ turnId: notification.params.turnId, items: [] });
+          log.append({ turnId, items: [], ...(lifecycle && {
+            status: status === "failed" || status === "interrupted" ? status : "completed" as const,
+          }) });
           return;
         }
         case "turn/failed":
