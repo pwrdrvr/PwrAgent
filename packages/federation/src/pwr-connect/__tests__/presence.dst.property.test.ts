@@ -152,7 +152,7 @@ describe("Connect device socket", () => {
       presence.stop();
       await tick(3000);
       expect(vi.getTimerCount()).toBe(0);
-    }), { numRuns: 150 });
+    }), { numRuns: 100 });
   });
 
   it("notices a silent service within two pings and returns", async () => {

@@ -1995,12 +1995,12 @@ export class DesktopFederationRuntime {
    */
   private gatewayAttempts() {
     const attempts = orderFederationEndpointAttempts(this.configuredEndpoints);
-    const { directConnections, pwrdrvrConnectRoute } = getDesktopSettingsService().readFederationConfig();
-    if (directConnections && this.pwrdrvrConnect.available && this.gatewayAutomatic
+    if (this.pwrdrvrConnect.available && this.gatewayAutomatic
       && this.productionCarrier?.adaptClient && this.productionCarrier === this.activeCarrier()
       && !desktopFederationState.read("pendingInviteToken") && desktopFederationState.read("gatewayPwf3Migration")) {
-      if (pwrdrvrConnectRoute === "first") attempts.unshift(PWRDRVR_CONNECT_ENDPOINT);
-      else attempts.push(PWRDRVR_CONNECT_ENDPOINT);
+      const { directConnections, pwrdrvrConnectRoute } = getDesktopSettingsService().readFederationConfig();
+      if (directConnections && pwrdrvrConnectRoute === "first") attempts.unshift(PWRDRVR_CONNECT_ENDPOINT);
+      else if (directConnections) attempts.push(PWRDRVR_CONNECT_ENDPOINT);
     }
     const prepared = this.quicRoute;
     this.quicRoute = undefined;
@@ -2059,11 +2059,11 @@ export class DesktopFederationRuntime {
       prepared?.session.close();
       return;
     }
-    const upgradeOptions = { ...dialOptions, scopes: dialOptions.scopes & requestScopes };
+    const upgradeOptions = () => ({ ...dialOptions, scopes: dialOptions.scopes & requestScopes });
     let relay: RelayLink | undefined;
     if (!prepared && route === PWRDRVR_CONNECT_ENDPOINT) {
       relay = await this.pwrdrvrConnect.dial(identityKeyOf(pem),
-        (join, signal) => openRelay(join, { ...upgradeOptions, pin }, signal), controller.signal);
+        (join, signal) => openRelay(join, { ...upgradeOptions(), pin }, signal), controller.signal);
       // Close only this session. The link also carries the QUIC session that replaces it.
       const { session } = relay;
       controller.signal.addEventListener("abort", () => session.close(), { once: true });
@@ -2107,7 +2107,7 @@ export class DesktopFederationRuntime {
       } else if (carrier.quic) {
         this.quicUpgrade.start({
           session, pin, quic: carrier.quic,
-          options: upgradeOptions,
+          options: upgradeOptions(),
           ...(relay ? { dial: relay.upgrade.bind(relay) } : {}),
           adopt: () => {
             if (this.stopping || this.walkEpoch !== epoch) return;

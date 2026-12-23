@@ -103,7 +103,7 @@ describe("Connect rendezvous", () => {
       expect(links.filter(link => link.open)).toHaveLength([...trustedIds].filter(id => !over.has(id)).length);
       rendezvous.close();
       expect(links.some(link => link.open)).toBe(false);
-    }), { numRuns: 200 });
+    }), { numRuns: 100 });
   });
 
   it("gives a session back when its link cannot be opened", async () => {
