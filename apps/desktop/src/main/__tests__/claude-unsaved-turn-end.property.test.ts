@@ -41,6 +41,8 @@ type TurnScript = {
   /** The step before which the disk fills up. */
   fullBefore: "tool" | "end" | "never";
   end: "completed" | "failed" | "cancelled";
+  /** Runs `make` in the background instead, until this settles. */
+  background?: Promise<unknown>;
 };
 
 const TERMINAL = ["turn/completed", "turn/failed", "turn/cancelled"];
@@ -66,6 +68,8 @@ async function owner() {
       emit: async (event: AgentEvent) => {
         events.push(event);
         if (TERMINAL.includes(event.notification.method)) ended.resolve(event);
+        // The registry's own writes fail too, and it rejects after it delivers.
+        if (disk.full) throw Object.assign(new Error("database or disk is full"), { code: "SQLITE_FULL" });
       },
       query: ({ prompt, options }: { prompt: AsyncIterable<SDKUserMessage>; options: { abortController: AbortController } }) => {
         async function* stream(): AsyncGenerator<SDKMessage> {
@@ -73,6 +77,20 @@ async function owner() {
           for await (const _prompt of prompt) {
             const id = `tool-${++toolCount}`;
             if (script.fullBefore === "tool") disk.full = true;
+            if (script.background) {
+              yield { type: "assistant", parent_tool_use_id: null, message: {
+                id: `call-${id}`, content: [{ type: "tool_use", id, name: "Bash", input: { command: "make", run_in_background: true } }],
+              } } as SDKMessage;
+              yield { type: "system", subtype: "task_started", task_id: id, tool_use_id: id,
+                description: "make", task_type: "local_bash", is_backgrounded: true } as SDKMessage;
+              yield { type: "user", parent_tool_use_id: null, tool_use_result: { stdout: "", stderr: "", interrupted: false, backgroundTaskId: id },
+                message: { content: [{ type: "tool_result", tool_use_id: id, content: "Running in background" }] } } as SDKMessage;
+              yield { type: "result", subtype: "success", is_error: false, result: "Started" } as SDKMessage;
+              await script.background;
+              yield { type: "system", subtype: "task_notification", task_id: id, tool_use_id: id,
+                status: "completed", output_file: "", summary: "Built" } as SDKMessage;
+              continue;
+            }
             if (script.tool !== "none") {
               yield { type: "assistant", parent_tool_use_id: null, message: {
                 id: `call-${id}`, content: [{ type: "tool_use", id, name: "Bash", input: { command: "make" } }],
@@ -174,10 +192,15 @@ describe("a Claude turn whose end cannot be saved", () => {
         await backend.close();
         const wasFull = disk.full;
         disk.full = false;
-        const after = await f.open().readThread(threadId);
+        const reopened = f.open();
+        const after = await reopened.readThread(threadId);
         expectSettled(after, "after a restart");
         // Once there is room again, nothing the operator saw is lost.
         if (!wasFull) expect(after.entries).toEqual(before.entries);
+        const event = await f.run(reopened, threadId, { tool: "none", fullBefore: "never", end: "completed" });
+        const { turnId } = event.notification.params as { turnId: string };
+        const last = await f.open().readThread(threadId);
+        expect(last.entries.map(({ id }) => id)).toEqual([...after.entries.map(({ id }) => id), `user:${turnId}`]);
       },
     ), {
       numRuns: Number(process.env.MBT_RUNS ?? 12),
@@ -189,4 +212,40 @@ describe("a Claude turn whose end cannot be saved", () => {
       ],
     });
   }, 30_000);
+
+  it("reports a background command that finishes after its turn, though its row cannot be saved", async () => {
+    const f = await owner();
+    const backend = f.open();
+    const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
+    const done = Promise.withResolvers<void>();
+    await f.run(backend, threadId, { tool: "none", fullBefore: "never", end: "completed", background: done.promise });
+    const running = await backend.readThread(threadId);
+    expect(running.entries).toContainEqual(expect.objectContaining({ id: "tool-1", status: "in_progress" }));
+
+    disk.full = true;
+    f.events.length = 0;
+    done.resolve();
+
+    await vi.waitFor(() => expect(f.events.map(({ notification }) => notification.method)).toContain("item/completed"));
+    expect((await backend.readThread(threadId)).entries).toContainEqual(expect.objectContaining({ id: "tool-1", status: "completed" }));
+  });
+
+  it("does not show a background command as running once its process is gone, even during a later turn", async () => {
+    const f = await owner();
+    const { threadId } = await f.open().startThread({ cwd: f.root, executionMode: "default" });
+    const never = Promise.withResolvers<void>();
+    await f.run(f.open(), threadId, { tool: "none", fullBefore: "never", end: "completed", background: never.promise });
+
+    // PwrAgent was killed, so nothing closed the row.
+    const reopened = f.open();
+    const mid = Promise.withResolvers<void>();
+    await f.run(reopened, threadId, { tool: "none", fullBefore: "never", end: "completed", background: mid.promise });
+    const replay = await reopened.readThread(threadId);
+    never.resolve();
+    mid.resolve();
+
+    const status = (id: string) => replay.entries.find((entry) => entry.id === id);
+    expect(status("tool-1")).toMatchObject({ status: "cancelled" });
+    expect(status("tool-2")).toMatchObject({ status: "in_progress" });
+  });
 });

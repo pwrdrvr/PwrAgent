@@ -264,6 +264,10 @@ A full disk can stop PwrAgent from saving how a turn ended.
   turn or row that saved history still shows as `in_progress`.
 - When a turn's end cannot be saved, pass it to `ClaudeSessionStore.holdUnsaved`.
   Reads include it, and the thread's next write saves it first.
+- Save a row whose turn has ended with `appendAfterTurn`, which holds it when
+  the write fails. No turn is left to report the failure.
+- Write a thread's history only through `ClaudeSessionStore`. Its writes take
+  turns, because a full disk can cut one off mid-line.
 - Always emit the terminal event. `TurnEventObservers` runs every observer at a
   turn's end, even after one throws, because nothing sends that event again.
 

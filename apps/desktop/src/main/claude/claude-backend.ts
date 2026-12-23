@@ -313,15 +313,14 @@ function claudeSaveFailure(error: unknown): string {
 /**
  * Only a live turn can be running. Saved history can say otherwise when the
  * turn's end never reached it: the disk was full, or PwrAgent quit mid-turn.
+ * Rows of a background task that still runs come from its session, not here.
  */
 function settleClaudeEntry(
-  entry: AppServerThreadEntry, liveTurnId: string | undefined, sessionLive: boolean,
+  entry: AppServerThreadEntry, liveTurnId: string | undefined,
   ends: ReadonlyMap<string, AppServerThreadTurnMetadata>,
 ): AppServerThreadEntry {
   if (entry.turn && entry.turn.id === liveTurnId) return entry;
   const open = entry.turn?.status === "in_progress";
-  // A background task can outlive its turn, but not its session.
-  if (!open && sessionLive) return entry;
   const turn = open ? ends.get(entry.turn!.id) ?? { ...entry.turn!, status: "interrupted" as const } : entry.turn;
   const settled = open ? { ...entry, turn } : entry;
   if ((settled.type !== "activity" && settled.type !== "review" && settled.type !== "reasoning") || settled.status !== "in_progress") return settled;
@@ -1818,16 +1817,18 @@ export class ClaudeBackend {
         contextWindow: live?.contextWindow ?? session.contextWindow,
       }, options);
     }
+    // A task row can finish, and leave its session, while history is read.
+    const taskRows = [...this.sessions.get(threadId)?.toolRows.values() ?? []];
     const history = await this.store.transcript(threadId);
     if (options?.before === undefined && options?.importReviews) history.importReviews(options.importReviews);
 
     const live = this.sessions.get(threadId);
     const liveEntries = new Map(live?.turn?.entries);
     // A task row that outlived its turn changes after that turn was saved.
-    for (const { entry } of live?.toolRows.values() ?? []) liveEntries.set(entry.id, entry);
+    for (const { entry } of [...taskRows, ...live?.toolRows.values() ?? []]) liveEntries.set(entry.id, entry);
     const status = live?.turn ? "active" : "idle";
     const settle = (rows: AppServerThreadEntry[]) => rows.map((entry) => liveEntries.has(entry.id)
-      ? entry : settleClaudeEntry(entry, live?.turn?.turnId, Boolean(live), this.recentTurnEnds));
+      ? entry : settleClaudeEntry(entry, live?.turn?.turnId, this.recentTurnEnds));
     const contextWindow = live?.contextWindow ?? session.contextWindow;
     const page = history.page(options ?? {}, liveEntries);
     if (!page || page.unresolvedCursor) {
@@ -1860,7 +1861,7 @@ export class ClaudeBackend {
     const liveEntry = this.sessions.get(threadId)?.turn?.entries.get(entryId);
     const saved = liveEntry ? undefined : (await this.store.transcript(threadId)).entryById(entryId);
     const live = this.sessions.get(threadId);
-    const candidate = liveEntry ?? (saved && settleClaudeEntry(saved, live?.turn?.turnId, Boolean(live), this.recentTurnEnds));
+    const candidate = liveEntry ?? (saved && settleClaudeEntry(saved, live?.turn?.turnId, this.recentTurnEnds));
     if (candidate?.type !== "reasoning") return undefined;
     if (turnId && candidate.turn?.id !== turnId) return undefined;
     return candidate;
@@ -2760,6 +2761,17 @@ export class ClaudeBackend {
     this.store.holdUnsaved(threadId, entries, end);
   }
 
+  /** Save a row whose turn has ended. No turn is left to fail, or to save it again. */
+  private async appendAfterTurn(threadId: string, entry: AppServerThreadEntry): Promise<void> {
+    try { await this.store.append(threadId, [entry]); }
+    catch (error) {
+      claudeBackendLog.warn("Could not save a Claude row after its turn", {
+        threadId, itemId: entry.id, error: error instanceof Error ? error.message : String(error),
+      });
+      this.store.holdUnsaved(threadId, [entry]);
+    }
+  }
+
   /** Save entries of the open turn, and remember what was saved. */
   private async appendTurnEntries(threadId: string, turn: RunningTurn, entries: AppServerThreadEntry[]): Promise<void> {
     let batch = entries;
@@ -3514,13 +3526,10 @@ export class ClaudeBackend {
       row.entry.details = row.entry.details.map((detail) => ({ ...detail, status: row.entry.status }));
       const warn = (error: unknown) => claudeBackendLog.warn("Could not close a Claude task row", { threadId, itemId: id, error });
       try {
+        // The open turn's own end saves its rows if this cannot.
         if (row.turnId === live.turn?.turnId) await this.appendTurnEntries(threadId, live.turn, [row.entry]);
-        else await this.store.append(threadId, [row.entry]);
-      } catch (error) {
-        warn(error);
-        // The open turn's own end saves its rows.
-        if (row.turnId !== live.turn?.turnId) this.store.holdUnsaved(threadId, [row.entry]);
-      }
+        else await this.appendAfterTurn(threadId, row.entry);
+      } catch (error) { warn(error); }
       try { await this.emit({ method: "item/completed", params: { threadId, turnId: row.turnId, item: claudeActivityItem(row.entry) } }); }
       catch (error) { warn(error); }
     }
@@ -3866,7 +3875,7 @@ export class ClaudeBackend {
       await this.appendTurnEntries(threadId, live.turn, [entry]);
     } else {
       live.toolRows.delete(entry.id);
-      await this.store.append(threadId, [entry]);
+      await this.appendAfterTurn(threadId, entry);
     }
     await this.emit({ method: "item/completed", params: { threadId, turnId: row.turnId, item: claudeActivityItem(entry, output) } });
   }
@@ -4650,7 +4659,7 @@ export class ClaudeBackend {
         await this.appendTurnEntries(threadId, turn, [entry]);
         turn.hasCompletedToolActivity = true;
       } else {
-        await this.store.append(threadId, [entry]);
+        await this.appendAfterTurn(threadId, entry);
         live.toolRows.delete(entry.id);
       }
       if (launchedTask) continue;
@@ -4742,7 +4751,7 @@ export class ClaudeBackend {
         await this.appendTurnEntries(threadId, turn, [entry]);
         turn.entries.set(entry.id, entry);
       } else {
-        await this.store.append(threadId, [entry]);
+        await this.appendAfterTurn(threadId, entry);
       }
     };
     const record = async (summary: string, label: string, tone?: "warning", noticeId?: string) => {

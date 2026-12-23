@@ -124,3 +124,30 @@ it("reports a failed turn to viewers and later reads when none of its bookkeepin
     await registry.close();
   }
 });
+
+it("releases the ended turn by its id when an earlier observer could not tell a review's parent", async () => {
+  const registry = registryWithInMemoryStore(databases);
+  try {
+    const { managedReviewService } = registryModules(registry);
+    const service = managedReviewService as unknown as {
+      findActiveReviewSubAgentForTerminal: () => unknown; releaseNativeReviewParent: () => Promise<void>;
+    };
+    vi.spyOn(service, "findActiveReviewSubAgentForTerminal").mockReturnValue({
+      record: { mode: "native", backend: "codex", reviewThreadId: "review", parentThreadId: "parent", turnId: "turn" },
+    });
+    vi.spyOn(service, "releaseNativeReviewParent").mockRejectedValue(new Error("database or disk is full"));
+    const { threadTurnQueue, emit } = registry as unknown as {
+      threadTurnQueue: { releaseThread: (params: unknown) => Promise<void> }; emit: (event: AgentEvent) => Promise<void>;
+    };
+    const release = vi.spyOn(threadTurnQueue, "releaseThread").mockResolvedValue();
+
+    await emit.call(registry, { backend: "codex", notification: { method: "turn/failed", params: {
+      threadId: "review", turnId: "turn", turn: { id: "turn", status: "failed", error: { message: "Failed" } },
+    } } } as AgentEvent).catch(() => undefined);
+
+    expect(release).toHaveBeenCalledWith(expect.objectContaining({ threadId: "review", turnId: "turn", status: "turn/failed" }));
+  } finally {
+    vi.restoreAllMocks();
+    await registry.close();
+  }
+});

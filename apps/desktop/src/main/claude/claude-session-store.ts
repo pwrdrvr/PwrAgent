@@ -2,7 +2,7 @@ import type { ClaudeChecklistDeltaRecord } from "./claude-checklist";
 import type { ClaudeUsageTotals } from "./claude-usage";
 import { randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { appendFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, open, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { lock } from "proper-lockfile";
@@ -132,11 +132,14 @@ export type ClaudeRateLimitsRecord = {
   plan?: string;
 };
 
+/** The latest unsaved revision of each row, and how each of their turns ended. */
 type UnsavedHistory = {
-  batches: { entries: AppServerThreadEntry[]; turnEnd?: ClaudeTurnEndRecord }[];
-  /** The cached history that already shows these batches. */
+  entries: Map<string, AppServerThreadEntry>;
+  turnEnds: Map<string, ClaudeTurnEndRecord>;
+  /** The cached history that shows these, except the ones held since. */
   shownIn?: ClaudeTranscriptHistory;
-  saving?: Promise<void>;
+  /** Can name some that were saved or replaced meanwhile. */
+  since: (AppServerThreadEntry | ClaudeTurnEndRecord)[];
 };
 
 /**
@@ -150,12 +153,14 @@ export class ClaudeSessionStore {
   /** Ended ephemeral threads. A late write for one must not create a file. */
   private readonly forgotten = new Set<string>();
   /**
-   * What a failed write left out of a thread's history, oldest first. Reads
-   * include it, and the thread's next write saves it.
+   * What a failed write left out of a thread's history. Reads include it, and
+   * the thread's next write saves it.
    */
   private readonly unsaved = new Map<string, UnsavedHistory>();
-  /** Histories whose last write failed, which can have cut its line short. */
-  private readonly torn = new Set<string>();
+  /** Each thread's last history write. Settles, never rejects. */
+  private readonly writing = new Map<string, Promise<void>>();
+  /** Histories known to end with a whole line. */
+  private readonly whole = new Set<string>();
   private readonly mutationContext = new AsyncLocalStorage<{ id: string; active: boolean }>();
 
   private readonly metadata: ClaudeSessionMetadataStorage<ClaudeSession>;
@@ -379,7 +384,7 @@ export class ClaudeSessionStore {
       const metadata = this.file(id, "json");
       await rm(this.file(id, "jsonl"), { force: true });
       this.unsaved.delete(id);
-      this.torn.delete(id);
+      this.whole.delete(id);
       await rm(this.rewindBackupDirectory(id), { recursive: true, force: true });
       await rm(path.join(this.imageRoot, id), { recursive: true, force: true });
       await rm(metadata, { force: true });
@@ -402,7 +407,6 @@ export class ClaudeSessionStore {
       return;
     }
     await this.withWrite(id, async () => {
-      await this.saveUnsaved(id);
       await this.appendLines(id, [...await this.persistImages(id, entries), ...record]);
     });
   }
@@ -416,52 +420,75 @@ export class ClaudeSessionStore {
     turnEnd?: Omit<ClaudeTurnEndRecord, "type" | "createdAt">,
   ): void {
     if (this.forgotten.has(id) || this.memory.has(id)) return;
-    const held = this.unsaved.get(id) ?? { batches: [] };
-    held.batches.push({
-      // The caller goes on changing its rows.
-      entries: structuredClone(entries),
-      ...(turnEnd ? { turnEnd: { type: "pwragent_turn_end", ...turnEnd, createdAt: Date.now() } } : {}),
-    });
-    held.shownIn = undefined;
+    const held: UnsavedHistory = this.unsaved.get(id) ?? { entries: new Map(), turnEnds: new Map(), since: [] };
+    // The caller goes on changing its rows.
+    for (const entry of structuredClone(entries)) {
+      held.entries.set(entry.id, entry);
+      held.since.push(entry);
+    }
+    if (turnEnd) {
+      const end: ClaudeTurnEndRecord = { type: "pwragent_turn_end", ...turnEnd, createdAt: Date.now() };
+      held.turnEnds.set(end.turnId, end);
+      held.since.push(end);
+    }
     this.unsaved.set(id, held);
   }
 
   /** Last attempt before the process ends. Returns the threads still unsaved. */
   async saveAllUnsaved(): Promise<string[]> {
     const ids = [...this.unsaved.keys()];
-    await Promise.allSettled(ids.map((id) => this.withWrite(id, () => this.saveUnsaved(id))));
+    await Promise.allSettled(ids.map((id) => this.withWrite(id, () => this.appendLines(id, []))));
     return ids.filter((id) => this.unsaved.has(id));
-  }
-
-  /** Concurrent writers wait for one save, so a later revision cannot land before an older one. */
-  private async saveUnsaved(id: string): Promise<void> {
-    const held = this.unsaved.get(id);
-    if (!held) return;
-    held.saving ??= (async () => {
-      while (held.batches.length > 0) {
-        const { entries, turnEnd } = held.batches[0]!;
-        await this.appendLines(id, [...await this.persistImages(id, entries), ...(turnEnd ? [turnEnd] : [])]);
-        held.batches.shift();
-      }
-      if (this.unsaved.get(id) === held) this.unsaved.delete(id);
-    })().finally(() => { held.saving = undefined; });
-    await held.saving;
   }
 
   private async persistImages(id: string, entries: AppServerThreadEntry[]): Promise<AppServerThreadEntry[]> {
     return await persistTranscriptEntryImages(entries, path.join(this.imageRoot, id));
   }
 
+  /**
+   * Append lines after anything still unsaved. Writes take turns: a full disk
+   * can cut one off mid-line, and the next must not join it.
+   */
   private async appendLines(id: string, lines: ClaudeHistoryLine[]): Promise<void> {
-    // Start on a new line after a failed write, or a cut-off line takes this one with it.
-    const text = `${this.torn.has(id) ? "\n" : ""}${lines.map((line) => JSON.stringify(line)).join("\n")}\n`;
-    try {
-      await appendFile(this.file(id, "jsonl"), text, { mode: 0o600 });
-      this.torn.delete(id);
-    } catch (error) {
-      this.torn.add(id);
-      throw error;
+    const previous = this.writing.get(id);
+    const write = (async () => {
+      await previous;
+      await this.saveUnsaved(id);
+      if (lines.length > 0) await this.writeLines(id, lines);
+    })();
+    const settled = write.then(() => {}, () => {});
+    this.writing.set(id, settled);
+    try { await write; }
+    finally { if (this.writing.get(id) === settled) this.writing.delete(id); }
+  }
+
+  /** One row at a time, so finding the disk still full does not write them all again. */
+  private async saveUnsaved(id: string): Promise<void> {
+    const held = this.unsaved.get(id);
+    if (!held) return;
+    for (const entry of [...held.entries.values()]) {
+      const saved = await this.persistImages(id, [entry]).catch((error: NodeJS.ErrnoException) => {
+        // An image that is gone must not keep the thread from saving again.
+        if (error.code === "ENOENT") return [entry];
+        throw error;
+      });
+      await this.writeLines(id, saved);
+      // A newer revision may have been held during the write.
+      if (held.entries.get(entry.id) === entry) held.entries.delete(entry.id);
     }
+    for (const end of [...held.turnEnds.values()]) {
+      await this.writeLines(id, [end]);
+      if (held.turnEnds.get(end.turnId) === end) held.turnEnds.delete(end.turnId);
+    }
+    if (!held.entries.size && !held.turnEnds.size && this.unsaved.get(id) === held) this.unsaved.delete(id);
+  }
+
+  private async writeLines(id: string, lines: ClaudeHistoryLine[]): Promise<void> {
+    const file = this.file(id, "jsonl");
+    const torn = !this.whole.has(id) && await endsMidLine(file);
+    this.whole.delete(id);
+    await appendFile(file, `${torn ? "\n" : ""}${lines.map((line) => JSON.stringify(line)).join("\n")}\n`, { mode: 0o600 });
+    this.whole.add(id);
   }
 
   async appendChecklistDelta(id: string, delta: ClaudeChecklistDeltaRecord): Promise<void> {
@@ -471,10 +498,7 @@ export class ClaudeSessionStore {
       held.history.apply([structuredClone(delta)]);
       return;
     }
-    await this.withWrite(id, async () => {
-      await this.saveUnsaved(id);
-      await this.appendLines(id, [delta]);
-    });
+    await this.withWrite(id, () => this.appendLines(id, [delta]));
   }
 
   /** Drop `beforeEntryId` and every entry recorded after it; returns the truncation's id. */
@@ -482,10 +506,7 @@ export class ClaudeSessionStore {
     const record: ClaudeTruncationRecord = {
       type: "pwragent_truncation", id: `truncation:${randomUUID()}`, beforeEntryId, createdAt: Date.now(),
     };
-    await this.withWrite(id, async () => {
-      await this.saveUnsaved(id);
-      await this.appendLines(id, [record]);
-    });
+    await this.withWrite(id, () => this.appendLines(id, [record]));
     return record.id;
   }
 
@@ -497,7 +518,7 @@ export class ClaudeSessionStore {
   async canUndoTruncation(id: string, truncationId: string): Promise<boolean> {
     let found = false;
     const undone = new Set<string>();
-    const unsaved = this.unsaved.get(id)?.batches.flatMap((batch) => batch.entries) ?? [];
+    const unsaved = this.unsaved.get(id)?.entries.values() ?? [];
     for (const line of [...await this.lines(id), ...unsaved]) {
       if (line.type === "pwragent_truncation_undo") {
         undone.add(line.truncationId);
@@ -518,10 +539,7 @@ export class ClaudeSessionStore {
     const record: ClaudeTruncationUndoRecord = {
       type: "pwragent_truncation_undo", truncationId, createdAt: Date.now(),
     };
-    await this.withWrite(id, async () => {
-      await this.saveUnsaved(id);
-      await this.appendLines(id, [record]);
-    });
+    await this.withWrite(id, () => this.appendLines(id, [record]));
   }
 
   /**
@@ -553,17 +571,42 @@ export class ClaudeSessionStore {
   async transcript(id: string): Promise<ClaudeTranscriptHistory> {
     const held = this.memory.get(id);
     if (held) return held.history;
-    const history = await this.history.read(this.file(id, "jsonl"));
-    const unsaved = this.unsaved.get(id);
-    if (unsaved && unsaved.shownIn !== history) {
+    for (;;) {
+      const history = await this.history.read(this.file(id, "jsonl"));
+      const unsaved = this.unsaved.get(id);
+      if (!unsaved) return history;
+      // This write may have put these rows, and newer ones, in the file already.
+      const writing = this.writing.get(id);
+      if (writing) {
+        await writing;
+        continue;
+      }
       // Saving these later reads the same rows again, which changes nothing.
-      history.apply(unsaved.batches.flatMap(({ entries, turnEnd }) => [...entries, ...(turnEnd ? [turnEnd] : [])]));
+      history.apply(unsaved.shownIn !== history ? [...unsaved.entries.values(), ...unsaved.turnEnds.values()]
+        : unsaved.since.filter((line) => (line.type === "pwragent_turn_end"
+          ? unsaved.turnEnds.get(line.turnId) : unsaved.entries.get(line.id)) === line));
       unsaved.shownIn = history;
+      unsaved.since = [];
+      return history;
     }
-    return history;
   }
 
   async entries(id: string): Promise<AppServerThreadEntry[]> {
     return (await this.transcript(id)).entries();
+  }
+}
+
+/** Whether a write was cut off, by a full disk or a crash, before its last line ended. */
+async function endsMidLine(file: string): Promise<boolean> {
+  const handle = await open(file, "r").catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  });
+  if (!handle) return false;
+  try {
+    const { size } = await handle.stat();
+    return size > 0 && (await handle.read(Buffer.alloc(1), 0, 1, size - 1)).buffer[0] !== 0x0a;
+  } finally {
+    await handle.close();
   }
 }
