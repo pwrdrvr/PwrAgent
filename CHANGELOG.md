@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.6.36 - 2026-12-23
+- iPhone - Open and reply to threads across connected computers, start new threads and to-dos, and check PR status through your paired gateway. The thread list stays in place when one computer changes.
+- Factory - Run one Factory project across several machines. See which hosts are available and how Factory selects where to run work.
+- Remote Threads - Open localhost links from another computer’s thread through a port forward. Remote terminal sessions survive viewer route changes and preserve terminal resize order.
+- Federation and Connect - Improve v3 connection recovery and add opt-in QUIC for idle sessions. Renew the gateway credential that keeps iPhones connected and warn before a computer’s Cloudflare token expires.
+- Desktop - Show previews for remote transcript images, keep sub-threads nested in All Machines, and make Script workbench directories and newly created tokens easier to find.
+- Setup - Ask for missing information before requesting approval, and let operators approve daily spending limits and decision calls during setup.
+
 ## v1.6.35 - 2026-12-22
 - Desktop Startup - Fix a launch error in v1.6.34 caused by missing Cloudflare certificate dependencies in the packaged app.
 - Artifact Review - Open Antigravity thread artifacts with `/artifact` and leave inline comments before approving.
