@@ -122,7 +122,10 @@ and the default service, `https://connect.pwrapps.dev`, is for testing only.
 - Links that start over a direct WebSocket use Cloudflare's STUN server, but
   only while this computer is signed in.
 
-**Not finished:** there is no sign-in screen yet, so an operator cannot sign in.
+The switch, the account and the route order are in **Settings → Experimental →
+Direct connections**. The section shows only where Dormer is installed, or while
+this computer is still signed in. It never changes the account when another
+PwrAgent process runs Federation for the profile.
 
 ## Try it on macOS
 
@@ -130,8 +133,8 @@ Use two test profiles or machines, never a production profile.
 
 PwrAgent finds `pwr-link` in an installed Dormer that has the `dormer pwr-link`
 command. It looks in `/Applications` and `~/Applications` on macOS and at
-`/usr/bin/dormer` on Linux. Set `direct_connections = true` to use it. To use
-your own build instead:
+`/usr/bin/dormer` on Linux. Turn on **Direct connections** in Settings →
+Experimental to use it. To use your own build instead:
 
 1. Build `pwr-link` from the Dormer repository with
    `cargo build --release --locked -p pwr-link`.
@@ -183,7 +186,7 @@ simulated network, not measured.
 | Some new UDP sockets on the test Mac get no traffic between its own LAN addresses, so 2 to 6 of 24 same-machine attempts found no path. Plain Python sockets do the same | The session stays on WebSocket and a later attempt uses new sockets. The cause is not proven |
 | Not run between two machines, through a NAT, over TURN, or on Linux or Windows | No claim about those |
 | `pwr-link` is not packaged with PwrAgent | It needs an installed Dormer, or a build |
-| No sign-in screen for PwrDrvr Connect | Direct links only where one side is reachable |
+| The PwrDrvr Connect sign-in has run only against a fake service in tests | No claim about the live service |
 | No known install path for Dormer on Windows | Windows needs `quic_link_path` |
 
 ### Shipping `pwr-link`

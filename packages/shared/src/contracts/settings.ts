@@ -1792,6 +1792,10 @@ export type ManagedGitActionResponse = {
 export type DesktopFederationSettingsSnapshot = {
   mode: DesktopSettingsValue<DesktopFederationMode>;
   protocolMode: DesktopSettingsValue<DesktopFederationProtocolMode>;
+  /** `[federation] direct_connections`: native QUIC through Dormer, and PwrDrvr Connect. */
+  directConnections: DesktopSettingsValue<boolean>;
+  /** `[federation] pwrdrvr_connect_route`: when a client tries PwrDrvr Connect. */
+  pwrdrvrConnectRoute: DesktopSettingsValue<DesktopPwrDrvrConnectRoute>;
   /**
    * This instance's own containment, `[federation] member_role`. Contained
    * refuses the federation requests this instance would originate and gives

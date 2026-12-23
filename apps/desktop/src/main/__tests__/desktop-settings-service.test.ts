@@ -296,6 +296,25 @@ describe("DesktopSettingsService", () => {
     expect(saved).toContain('# Keep this pairing\nmode = "dual"');
   });
 
+  it("projects direct connections and the PwrDrvr Connect route, both off by default", async () => {
+    const configPath = path.join(createTempRoot(), "config.toml");
+    fs.writeFileSync(configPath, '[federation]\nmode = "client"\n');
+    const service = new DesktopSettingsService({ configPath, env: {}, secretStore: new MemoryDesktopSecretStore() });
+    const read = async () => {
+      const { directConnections, pwrdrvrConnectRoute } = (await service.readSettingsProjection()).federation;
+      return { directConnections, pwrdrvrConnectRoute };
+    };
+    expect(await read()).toEqual({
+      directConnections: { value: false, source: "default" },
+      pwrdrvrConnectRoute: { value: "fallback", source: "default" },
+    });
+    await service.writeConfigPatchTargeted({ federation: { directConnections: true, pwrdrvrConnectRoute: "first" } });
+    expect(await read()).toEqual({
+      directConnections: { value: true, source: "config" },
+      pwrdrvrConnectRoute: { value: "first", source: "config" },
+    });
+  });
+
   it("projects this instance's member role, with full as an absent key", async () => {
     const configPath = path.join(createTempRoot(), "config.toml");
     const service = new DesktopSettingsService({

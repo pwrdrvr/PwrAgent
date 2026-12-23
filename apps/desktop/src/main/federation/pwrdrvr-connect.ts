@@ -6,6 +6,7 @@ import { DeviceKey, vouch } from "@pwragent/federation/pwr-connect/key";
 import { ConnectPresence, type PresenceState } from "@pwragent/federation/pwr-connect/presence";
 import { capability, ConnectRendezvous } from "@pwragent/federation/pwr-connect/rendezvous";
 import type { RelayLink } from "@pwragent/federation/pwf3-transport/shared-relay";
+import type { PwrDrvrConnectNotice, PwrDrvrConnectStatus } from "@pwragent/shared/contracts/federation-direct-connections";
 import type { PwrDrvrConnectAccount } from "./cloudflare-setup-storage";
 
 /**
@@ -23,18 +24,6 @@ export const PWRDRVR_CONNECT_ENDPOINT = "pwrdrvr-connect://gateway";
 const stunServers = [{ urls: ["stun:stun.cloudflare.com:3478"] }];
 // A start or a wake opens the socket and dials at the same moment.
 const onlineMs = 10_000;
-
-export type PwrDrvrConnectNotice = "sign_in_failed" | "sign_in_expired" | "sign_in_denied" | "signed_out" | "device_revoked";
-
-export interface PwrDrvrConnectStatus {
-  origin: string;
-  account: "signed_out" | "signing_in" | "signed_in";
-  /** The service's label for the account. It has no email address to show. */
-  workspace?: string;
-  presence: PresenceState;
-  notice?: PwrDrvrConnectNotice;
-  computers: { name: string; self: boolean; online: boolean; paired: boolean }[];
-}
 
 /** The part of the Federation runtime that is running now. */
 export interface PwrDrvrConnectHost {

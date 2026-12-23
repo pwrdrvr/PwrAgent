@@ -1909,7 +1909,9 @@ export class DesktopFederationRuntime {
   /** The route that prepared a QUIC session, so that the next walk starts there. */
   private quicRoute?: string;
   pwf3Session?: Pwf3Session;
-  private readonly dormerLinks = new DormerLinkFinder();
+  readonly dormerLinks = new DormerLinkFinder();
+  /** This run wanted a Dormer and had none it could use. */
+  private dormerWanted = false;
   readonly pwrdrvrConnect = new PwrDrvrConnect({
     load: loadPwrDrvrConnectAccount,
     save: savePwrDrvrConnectAccount,
@@ -1920,6 +1922,7 @@ export class DesktopFederationRuntime {
 
   /** The process that opens native QUIC links, from the operator's path or an installed Dormer. */
   private async quicCommand(): Promise<[string, ...string[]] | undefined> {
+    this.dormerWanted = false;
     const { quicLinkPath, directConnections } = getDesktopSettingsService().readFederationConfig();
     if (quicLinkPath) {
       if (path.isAbsolute(quicLinkPath)) return [quicLinkPath];
@@ -1929,7 +1932,15 @@ export class DesktopFederationRuntime {
     if (!directConnections) return;
     const dormer = await this.dormerLinks.find();
     if (dormer?.state === "ready") return dormer.command;
+    this.dormerWanted = true;
     log.info("Direct connections stay off. No Dormer that shares pwr-link was found.", { state: dormer?.state ?? "missing" });
+  }
+
+  /** Looks again after the operator updated Dormer, and starts using it. */
+  async recheckDormer() {
+    const dormer = await this.dormerLinks.find();
+    if (dormer?.state === "ready" && this.dormerWanted) await this.restart();
+    return dormer;
   }
 
   /** Whether an active Federation member uses this identity. Signing in to Connect is never enough. */

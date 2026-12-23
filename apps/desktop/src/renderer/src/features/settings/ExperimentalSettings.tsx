@@ -17,6 +17,7 @@ import {
   settingsChipClassName,
 } from "./SettingsLayout";
 import { sourceBadge } from "./settings-fields";
+import { DirectConnectionsSettings } from "./DirectConnectionsSettings";
 import { FederationProtocolSettings } from "./FederationProtocolSettings";
 import { ResearchHarnessSettings } from "./ResearchHarnessSettings";
 import {
@@ -206,6 +207,13 @@ export function ExperimentalSettings(props: {
       </SettingsSection>
 
       <FederationProtocolSettings
+        saving={props.saving}
+        snapshot={props.snapshot}
+        onWriteConfig={props.onWriteConfig}
+      />
+
+      <DirectConnectionsSettings
+        desktopApi={props.desktopApi}
         saving={props.saving}
         snapshot={props.snapshot}
         onWriteConfig={props.onWriteConfig}

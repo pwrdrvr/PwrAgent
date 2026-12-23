@@ -428,3 +428,21 @@ describe.skipIf(process.platform === "win32")("PwrDrvr Connect between two paire
     expect(shared.requests).toHaveLength(length);
   }, testMs);
 });
+
+it("uses a Dormer that appeared after the start only when asked, and restarts only for that", async () => {
+  mocks.settings.mockReturnValue({ readFederationConfig: () => ({ directConnections: true }) });
+  let dormer: unknown = { state: "outdated", path: "/opt/example/dormer" };
+  const restart = vi.fn(async () => {});
+  const runtime = Object.assign(new DesktopFederationRuntime(), { dormerLinks: { find: async () => dormer }, restart });
+  const quicCommand = () => (runtime as unknown as { quicCommand(): Promise<string[] | undefined> }).quicCommand();
+  await runtime.recheckDormer();
+  await expect(quicCommand()).resolves.toBeUndefined();
+  await runtime.recheckDormer();
+  expect(restart).not.toHaveBeenCalled();
+  dormer = { state: "ready", command: ["/opt/example/dormer", "pwr-link"], version: "0.2.0" };
+  await runtime.recheckDormer();
+  expect(restart).toHaveBeenCalledTimes(1);
+  await expect(quicCommand()).resolves.toEqual(["/opt/example/dormer", "pwr-link"]);
+  await runtime.recheckDormer();
+  expect(restart).toHaveBeenCalledTimes(1);
+});
