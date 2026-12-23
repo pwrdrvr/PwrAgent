@@ -95,6 +95,14 @@ type ServiceTokenResult = {
   expires_at?: string;
 };
 
+/** Renew this long before the validator token lapses. Its lifetime is 90 days. */
+const VALIDATOR_RENEWAL_MS = 14 * 86_400_000;
+
+function validatorRenewalDue(state: CloudflareSetupState): boolean {
+  return cloudflareSetupGate(state) !== "mtls" && !state.verifier.revoked
+    && Date.parse(state.verifier.expiresAt) < Date.now() + VALIDATOR_RENEWAL_MS;
+}
+
 export function cloudflareSetupGate(state: Pick<CloudflareSetupState, "gate">): CloudflareGate {
   return state.gate === "service-token" || state.gate === "oauth" ? state.gate : "mtls";
 }
@@ -512,7 +520,8 @@ export class CloudflareSetupService {
   private accessVerification(state: CloudflareSetupState): NonNullable<CloudflareSetupStatus["accessVerification"]> {
     const missing = missingAccessVerification(state);
     const read = missing.includes("team-domain") && this.teamDomainRead?.api === this.api ? this.teamDomainRead?.failure : undefined;
-    return read ? { missing, teamDomainRead: read } : { missing };
+    return { missing, ...(read && { teamDomainRead: read }),
+      ...(validatorRenewalDue(state) && { renewBy: state.verifier.expiresAt }) };
   }
 
   private async confirmTeamDomain(accountId: string, saved?: string, reviewed?: string) {
@@ -780,7 +789,7 @@ export class CloudflareSetupService {
       api.list<{ id: string }>(`${base}/access/apps/${state.applicationId}/policies`),
       api.request<{ config: { ingress: Array<{ hostname?: string; path?: string; service: string }> } }>(`${base}/cfd_tunnel/${state.tunnelId}/configurations`),
       // The certificate list under mTLS, the service-token list otherwise.
-      api.list<{ id: string; associated_hostnames?: string[]; expires_on?: string }>(
+      api.list<{ id: string; associated_hostnames?: string[]; expires_on?: string; expires_at?: string }>(
         `${base}/access/${gate === "mtls" ? "certificates" : "service_tokens"}`),
       requireDns
         ? api.list<{ id: string; type: string; content: string; proxied: boolean }>(`/zones/${state.zoneId}/dns_records?name=${state.hostname}`)
@@ -796,6 +805,12 @@ export class CloudflareSetupService {
     }
     if (!state.teamDomain && teamDomain) {
       state.teamDomain = teamDomain;
+      metadataUpdated = true;
+    }
+    // The token can be refreshed in Cloudflare too, so its live date wins.
+    const validatorExpiry = gate === "mtls" ? undefined : credentials.find(token => token.id === state.verifier.id)?.expires_at;
+    if (validatorExpiry && Number.isFinite(Date.parse(validatorExpiry)) && validatorExpiry !== state.verifier.expiresAt) {
+      state.verifier = { ...state.verifier, expiresAt: validatorExpiry };
       metadataUpdated = true;
     }
     if (metadataUpdated) {
@@ -829,6 +844,9 @@ export class CloudflareSetupService {
       // naming a deleted token would otherwise read as a passing allowlist.
       const live = new Set(credentials.map((token) => token.id));
       checks.push({ label: "Issued service tokens", passed: admitted.length > 0 && admitted.every((id) => live.has(id)), detail: "Every token the policy admits still exists in this account." });
+      // An expired token stays listed, so existing is not enough.
+      checks.push({ id: "validator-expiry", label: "Validator token expiry", passed: !(Date.parse(state.verifier.expiresAt) <= Date.now()),
+        detail: "The token this gateway checks itself with has not expired." });
     }
     if (dns) {
       checks.push({ label: "Proxied DNS", passed: dns.length === 1 && dns[0].id === state.dnsId && dns[0].type === "CNAME" && dns[0].proxied && dns[0].content === `${state.tunnelId}.cfargotunnel.com`, detail: "The hostname routes through Cloudflare to this tunnel." });
@@ -838,13 +856,42 @@ export class CloudflareSetupService {
     return checks;
   }
 
+  /**
+   * Extend the validator token before or after it lapses, when due. Cloudflare
+   * keeps its id and secret, so the policy, clients and paired phones need no
+   * change. Call it only once the audit has found the policy exact.
+   */
+  private async renewValidator(checks: CloudflareSecurityCheck[]): Promise<void> {
+    const state = await this.state();
+    if (!validatorRenewalDue(state)) return;
+    const renewed = await this.apiClient().request<ServiceTokenResult>(
+      `/accounts/${state.accountId}/access/service_tokens/${state.verifier.id}/refresh`, "POST");
+    if (!renewed?.expires_at || !(Date.parse(renewed.expires_at) > Date.now())) {
+      throw new Error("Cloudflare did not extend the validator token.");
+    }
+    state.verifier = { ...state.verifier, expiresAt: renewed.expires_at };
+    await this.deps.save(state);
+    const expiry = checks.find(check => check.id === "validator-expiry");
+    if (expiry) expiry.passed = true;
+  }
+
   async validate(): Promise<void> {
     if (pendingDnsCheck(await this.state())) throw new Error("Wait for DNS propagation before checking the gateway.");
     // A failed attempt should show its evidence and wait for Check again.
     this.pendingAdmission = undefined;
     this.liveRecheckRequired = true;
     const checks = await this.audit();
-    if (checks.some((check) => !check.passed)) return;
+    if (checks.some((check) => !check.passed && check.id !== "validator-expiry")) return;
+    try {
+      await this.renewValidator(checks);
+    } catch (error) {
+      // A token that still works can be renewed on the next check.
+      const expiry = checks.find(check => check.id === "validator-expiry");
+      if (expiry && !expiry.passed) {
+        expiry.detail = `The token this gateway checks itself with has expired and was not renewed. ${error instanceof Error ? error.message : ""}`.trim();
+        return;
+      }
+    }
     const state = await this.state();
     if (cloudflareSetupGate(state) === "mtls" && state.ca
       && Date.parse(state.verifier.expiresAt) < Date.now() + 7 * 86_400_000) {

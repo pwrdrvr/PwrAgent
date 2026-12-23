@@ -301,6 +301,15 @@ export function registerCloudflareSetupIpc(): void {
               },
               verification: async () => (await setup.status()).accessVerification,
               audit: async () => { logFailedChecks("audit", await setup.audit()); },
+              // The full check renews the token, then proves the live boundary
+              // that an earlier refused token left unconfirmed.
+              validate: async () => {
+                await setup.validate();
+                const status = await setup.status();
+                logFailedChecks("validation", status.checks);
+                if (status.checks?.some(check => !check.passed && check.id !== "validator-expiry")) return "checks";
+                return status.accessVerification?.renewBy ? "renewal" : undefined;
+              },
               linked: () => getManagedConnect().status.linked,
               connect: (action) => {
                 // The audit may have restored the phone metadata while still
@@ -406,6 +415,7 @@ export function registerCloudflareSetupIpc(): void {
         case "audit": {
           const before = (await setup.status()).accessVerification?.missing ?? [];
           logFailedChecks("audit", await setup.audit());
+          getManagedConnect().recheck();
           const message = phoneVerificationMessage(before, (await setup.status()).accessVerification);
           if (message) return describe(message);
           break;
@@ -413,6 +423,8 @@ export function registerCloudflareSetupIpc(): void {
         case "validate":
           await setup.validate();
           logFailedChecks("validation", (await setup.status()).checks);
+          // This may have renewed the token that closed the iPhone route.
+          getManagedConnect().recheck();
           break;
         case "start": await setup.start(); break;
         case "stop": await setup.stop(); break;

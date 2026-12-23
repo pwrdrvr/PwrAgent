@@ -68,6 +68,10 @@ export function connectReadinessDetail(readiness: ConnectGatewayReadiness): stri
         : "This gateway’s validator service token is missing from saved settings")
         + ", so PwrAgent cannot confirm that Cloudflare protects the iPhone route. Its secret cannot be recovered."
         + " Replacing it means removing and recreating the endpoint under Cloudflare Access; computers that use this gateway then need to pair again.";
+    case "validator-expired":
+      return "The Cloudflare service token this gateway checks itself with has expired, so PwrAgent cannot confirm that Cloudflare protects the iPhone route. "
+        + "Choose Renew and reconnect to sign in through your browser if needed and extend that token. "
+        + "Paired iPhones and computers stay paired. If someone already refreshed it in Cloudflare, choose Retry Connect.";
     case "verification-metadata":
       return `The saved gateway is missing the ${readiness.missing.map(field => fieldNames[field]).join(" and ")}. `
         + "The tunnel and computer federation keep working. "

@@ -147,6 +147,38 @@ for (const theme of ["dark", "light"] as const) {
   });
 }
 
+for (const theme of ["dark", "light"] as const) {
+  test(`an expired gateway token offers renewal, not re-pairing (${theme})`, async ({ page }, testInfo) => {
+    for (const { query, name } of [
+      { query: "cloudflare=expired", name: "Renew and reconnect" },
+      { query: "cloudflare=expired&repair=read", name: "Cancel" },
+      { query: "cloudflare=expired&repair=renewal", name: "Repair again" },
+      { query: "cloudflare=expired&repair=checks", name: "Repair again" },
+      { query: "cloudflare=expiring", name: "Renew token" },
+    ]) {
+      await openPane(page, `theme=${theme}&${query}`);
+      const connect = page.getByRole("region", { name: "PwrAgent Connect" });
+      if (query.includes("repair=")) await connect.getByRole("button", { name: "Renew and reconnect" }).click();
+      const phone = connect.getByRole("group", { name: "iPhone pairing" });
+      await expect(phone.getByRole("button", { name })).toBeVisible();
+      await expect(phone.getByRole("button", { name: "Repair and pair iPhone" })).toHaveCount(0);
+      for (const width of WIDTHS) {
+        await page.setViewportSize({ width, height: VIEWPORT_HEIGHT });
+        expect(await overflowing(page, ".connect-repair, .connect-route__node, .connect-repair__step, [aria-label=\"iPhone pairing\"] :is(p, button):visible"),
+          `${query} ${width}px`).toEqual([]);
+      }
+      await page.setViewportSize({ width: WIDTHS[0], height: VIEWPORT_HEIGHT });
+      const { violations } = await runAxeAudit(page, ".settings-content");
+      expect(violations.map((violation) => ({
+        id: violation.id, targets: violation.nodes.map((node) => node.target.join(" ")),
+      })), query).toEqual([]);
+      if (process.env.PWRAGENT_SCREENSHOT_CAPTURE === "1") {
+        await phone.screenshot({ path: testInfo.outputPath(`${query.replace(/\W+/g, "-")}-${theme}.png`) });
+      }
+    }
+  });
+}
+
 test("a refreshed gateway pairs, and a build mismatch is a note beside it", async ({ page }, testInfo) => {
   for (const scenario of ["refreshed", "mismatch"] as const) {
     await openPane(page, `theme=dark&cloudflare=${scenario}`);

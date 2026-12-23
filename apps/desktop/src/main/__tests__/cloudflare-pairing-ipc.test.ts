@@ -69,7 +69,7 @@ vi.mock("../federation/cloudflare-access-sign-in", () => ({
   }),
 }));
 vi.mock("../federation/connect-service", () => ({
-  getManagedConnect: () => ({ run: ipc.run, get status() { return ipc.phoneStatus(); } }),
+  getManagedConnect: () => ({ run: ipc.run, recheck: () => {}, get status() { return ipc.phoneStatus(); } }),
 }));
 
 it("dismisses the phone invite during validation without releasing the latch for approvals", async () => {

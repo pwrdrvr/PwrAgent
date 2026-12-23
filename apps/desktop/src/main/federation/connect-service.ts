@@ -15,6 +15,7 @@ import {
 import { navigationQueryEventRequiresRefresh } from "@pwragent/shared/navigation-query-events";
 import { getDesktopBackendRegistry } from "../app-server/backend-registry";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
+import { getMainLogger } from "../log";
 import { getRuntimeLeaseManager } from "../runtime-lease-manager";
 import { getThreadTodoService } from "../thread-todos/thread-todo-runtime";
 import { ThreadTodoError } from "../thread-todos/thread-todo-service";
@@ -33,13 +34,24 @@ import { ConnectReads } from "./connect-reads";
 import { getConnectOwner } from "./owner-access";
 import { Pwf3IdentityKeyStore } from "./pwf3-identity-key-store";
 
+const log = getMainLogger("pwragent:federation-connect");
+
+/** Transient failures shown as "reconnecting" before the operator is told. */
+const QUIET_RETRIES = 5;
+const MAX_RETRY_MS = 60_000;
+/** Between checks for a repair made outside PwrAgent, such as a token refreshed in Cloudflare. */
+const REPAIR_CHECK_MS = 5 * 60_000;
+
 type Status = NonNullable<CloudflareSetupStatus["connect"]>;
 type Action = Extract<CloudflareSetupRequest, { action: `connect-${string}` }> | { action: "restore" };
 
-/** Connect cannot use the gateway until the operator repairs something. */
+/** Connect cannot use the gateway until someone repairs something, here or in Cloudflare. */
 class SetupFailure extends Error {
   constructor(message: string, readonly readiness?: ConnectGatewayReadiness) { super(message); }
 }
+
+/** Only another build or a relaunch can repair this, so checking again is no use. */
+class StorageFailure extends SetupFailure {}
 
 /** Retried while linked; the readiness still tells the operator what is being waited on. */
 class GatewayPending extends Error {
@@ -94,6 +106,12 @@ async function protectedGateway(record: ConnectRegistration | undefined, signal:
     if (checks.length === 4 && checks.every(check => check.passed || check.transient)) {
       throw new GatewayPending({ kind: "edge-unavailable" });
     }
+    // The saved date alone proves nothing: the token may have been refreshed
+    // in Cloudflare. Blame the expiry only once the edge refused the token.
+    if (checks.some(check => (check.id === "https-auth" || check.id === "wss-auth") && !check.passed && !check.transient)
+      && Date.parse(setup.verifier.expiresAt) <= Date.now()) {
+      throw unready({ kind: "validator-expired" });
+    }
     const failed = checks.filter(check => !check.passed && !check.transient).map(check => check.label);
     throw unready({ kind: "access-checks", failed: failed.length ? failed : ["incomplete validation"] });
   }
@@ -124,6 +142,8 @@ class ManagedConnect {
   private work = Promise.resolve();
   private retry?: NodeJS.Timeout;
   private failures = 0;
+  /** The last failure logged, so a long outage writes one line per reason. */
+  private logged?: string;
   private held = false;
   private stopped = false;
   /** When each paired phone, by session peer id, last broke the role exchange. */
@@ -154,9 +174,23 @@ class ManagedConnect {
 
   run(request: Action) {
     if (request.action === "connect-unlink") this.cancel();
-    const job = this.work.then(() => this.perform(request));
+    return this.enqueue(request, false);
+  }
+
+  /** Check a closed phone route now, after something that may have repaired it. */
+  recheck() {
+    if (this.state.linked) void this.enqueue({ action: "connect-retry" }, true);
+  }
+
+  private enqueue(request: Action, automatic: boolean) {
+    const job = this.work.then(() => this.perform(request, automatic));
     this.work = job.catch(() => {});
     return job;
+  }
+
+  private recheckIn(delayMs: number) {
+    clearTimeout(this.retry);
+    if (!this.stopped) this.retry = setTimeout(() => this.recheck(), delayMs);
   }
 
   cancel() { this.controller?.abort(); }
@@ -201,7 +235,7 @@ class ManagedConnect {
     this.state = { linked: false, state: "off" };
   }
 
-  private async perform(request: Action) {
+  private async perform(request: Action, automatic: boolean) {
     if (this.stopped) return;
     const { action } = request;
     if (action === "connect-dismiss") {
@@ -254,6 +288,10 @@ class ManagedConnect {
       return;
     }
     if (action === "connect-status") return;
+    // A check queued behind the one that opened the route has nothing to do.
+    if (automatic && this.state.state === "online" && this.active?.()
+      && (this.direct ? this.direct.active() : this.registration?.viaOnly)) return;
+    if (!automatic) this.failures = 0;
 
     // Retrying the Access listener must not reset an independently pinned
     // owner, its pending approval, or its active encrypted phone sessions.
@@ -269,6 +307,7 @@ class ManagedConnect {
     }
     const { signal } = this.controller!;
     let keepOwner = false;
+    const version = getCloudflareSetupStorageVersion();
     try {
       let record = reuse ? this.registration : await loadConnectRegistration();
       linked = !!record;
@@ -282,6 +321,7 @@ class ManagedConnect {
         await saveConnectRegistration(undefined);
         this.stop();
         this.mismatches.clear();
+        this.logged = undefined;
         this.state = { linked: false, state: "off", detail: record?.gateway || record?.viaOnly
           ? "Phone access removed. Your gateway is unchanged."
           : "Remove the unused DNS record for " + record?.hostname + " and tunnel pwragent-" + record?.host + " in Cloudflare." };
@@ -290,9 +330,11 @@ class ManagedConnect {
       try {
         requireSecureStorage();
       } catch {
-        throw new SetupFailure("Connect requires secure storage. Use a signed PwrAgent build with OS credential storage enabled.");
+        throw new StorageFailure("Connect requires secure storage. Use a signed PwrAgent build with OS credential storage enabled.");
       }
-      this.state = { linked, state: "starting" };
+      // A background check can take a minute. Leave the reason the route is
+      // closed, and Retry Connect, on screen until it has an answer.
+      if (!automatic || this.state.state === "online") this.state = { linked, state: "starting" };
       if (action === "connect-owner" && !record) {
         this.claim();
         record = { host: randomUUID(), hostname: "", viaOnly: true, share: true,
@@ -330,19 +372,41 @@ class ManagedConnect {
       this.attach(target);
       this.state = { linked: true, state: "online" };
       this.failures = 0;
+      if (this.logged) log.info("Connect phone route restored", { after: this.logged });
+      this.logged = undefined;
     } catch (error) {
       const cancelled = signal.aborted;
       if (keepOwner && this.active?.()) this.detach();
       else this.stop();
-      if (cancelled && !linked) {
-        this.state = { linked: false, state: "off" };
+      if (cancelled) {
+        // Unlinking, or a lost lease that already said so. Unlinking clears this timer.
+        if (linked) this.recheckIn(REPAIR_CHECK_MS);
+        else this.state = { linked: false, state: "off" };
         return;
       }
       const readiness = error instanceof SetupFailure || error instanceof GatewayPending ? error.readiness : undefined;
-      if (linked && !cancelled && !(error instanceof SetupFailure) && action !== "connect-unlink" && this.failures < 5) {
-        this.state = { linked, state: "reconnecting", ...(readiness && { readiness, detail: connectReadinessDetail(readiness) }) };
-        this.retry = setTimeout(() => void this.run({ action: "connect-retry" }), 2000 * 2 ** this.failures++);
-        return;
+      const reason = readiness?.kind ?? (error instanceof SetupFailure ? "setup" : "unexpected");
+      const rechecking = linked && action !== "connect-unlink" && !(error instanceof StorageFailure);
+      // A setup saved during the check may already hold the repair.
+      const retrying = rechecking && (!(error instanceof SetupFailure) || version !== getCloudflareSetupStorageVersion());
+      if (linked && this.logged !== reason) {
+        this.logged = reason;
+        // Kinds and check labels only. Error text can name the account's hosts.
+        log.warn("Connect phone route unavailable", { reason, retrying,
+          ...(readiness?.kind === "access-checks" && { failedChecks: readiness.failed }) });
+      }
+      // A paired phone cannot repair this computer, and a repair made in
+      // Cloudflare tells it nothing. While linked, some check is always due,
+      // or the phone is stranded until someone clicks Retry here.
+      if (rechecking && !retrying) this.recheckIn(REPAIR_CHECK_MS);
+      if (retrying) {
+        const quiet = this.failures < QUIET_RETRIES;
+        this.recheckIn(Math.min(MAX_RETRY_MS, 2000 * 2 ** Math.min(this.failures, QUIET_RETRIES)));
+        this.failures++;
+        if (quiet) {
+          this.state = { linked, state: "reconnecting", ...(readiness && { readiness, detail: connectReadinessDetail(readiness) }) };
+          return;
+        }
       }
       this.state = { linked, state: "failed", ...(readiness && { readiness }),
         detail: error instanceof SetupFailure || error instanceof GatewayPending ? error.message
@@ -677,7 +741,7 @@ class ManagedConnect {
       if (this.active?.()) {
         if (this.direct && !this.direct.active()) {
           this.detach();
-          void this.run({ action: "connect-retry" });
+          this.recheck();
         }
         if (this.routedInvite && !this.pairing.current) {
           this.routedInvite = false;
@@ -689,7 +753,8 @@ class ManagedConnect {
       if (!getRuntimeLeaseManager().snapshot("federation").leaseHeld) {
         this.held = false;
         this.state = { linked: true, state: "failed", detail: "This profile lost its Federation lease." };
-      } else void this.run({ action: "connect-retry" });
+        this.recheckIn(REPAIR_CHECK_MS);
+      } else this.recheck();
     }, 2000);
     signal.addEventListener("abort", () => {
       unsubscribe();

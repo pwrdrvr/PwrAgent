@@ -7,6 +7,7 @@ import { registerCloudflareSetupIpc } from "../shell/ipc/federation-cloudflare";
 const ipc = vi.hoisted(() => ({
   handlers: new Map<string, (...args: unknown[]) => Promise<unknown>>(),
   run: vi.fn(),
+  recheck: vi.fn(),
   authorize: vi.fn(),
 }));
 vi.mock("electron", () => ({
@@ -15,12 +16,17 @@ vi.mock("electron", () => ({
     removeHandler: (name: string) => ipc.handlers.delete(name),
   },
 }));
-vi.mock("../federation/federation-runtime", () => ({}));
+vi.mock("../federation/federation-runtime", () => ({
+  getDesktopFederationRuntime: () => ({
+    clientEnrollment: () => undefined,
+    cloudflareGateway: { status: async () => ({ state: "connected" }) },
+  }),
+}));
 vi.mock("../settings/desktop-settings-singleton", () => ({
   getDesktopSettingsService: () => ({ readFederationConfig: () => ({ cloudflareGatewayEnabled: true }) }),
 }));
 vi.mock("../federation/connect-service", () => ({
-  getManagedConnect: () => ({ run: ipc.run, status: { linked: true, state: "failed" } }),
+  getManagedConnect: () => ({ run: ipc.run, recheck: ipc.recheck, status: { linked: true, state: "failed" } }),
 }));
 vi.mock("../federation/cloudflare-account-oauth", () => ({
   setupClientId: "synthetic-client",
@@ -37,6 +43,7 @@ const invoke = (request: Record<string, unknown>) =>
 afterEach(() => {
   vi.restoreAllMocks();
   ipc.run.mockReset();
+  ipc.recheck.mockReset();
   ipc.authorize.mockReset();
 });
 
@@ -123,4 +130,52 @@ it("does not link or restart Connect when repair recovered the metadata but gate
   registerCloudflareSetupIpc();
   await expect(invoke({ action: "connect-repair" })).rejects.toThrow("Gateway checks failed.");
   expect(ipc.run).not.toHaveBeenCalled();
+});
+
+const check = (label: string, passed: boolean, id?: "validator-expiry") => ({ label, passed, detail: "", ...(id && { id }) });
+it.each([
+  // The policy stops the check before any renewal, so the token is not what to repair.
+  ["a failed audit", [check("Allowed people", false), check("Validator token expiry", false, "validator-expiry")], "2020-01-01T00:00:00.000Z", "checks"],
+  ["a failed audit before the token lapses", [check("Tunnel origin", false), check("Validator token expiry", true, "validator-expiry")], "2020-01-01T00:00:00.000Z", "checks"],
+  ["a failed live check after renewal", [check("HTTPS request without sign-in", false)], undefined, "checks"],
+  ["a refused renewal", [check("Allowed people", true), check("Validator token expiry", false, "validator-expiry")], "2020-01-01T00:00:00.000Z", "renewal"],
+] as const)("names %s as why a token repair stopped", async (_name, checks, renewBy, stopped) => {
+  let checked = false;
+  vi.spyOn(CloudflareSetupService.prototype, "status").mockImplementation(async () => checked
+    ? status({ accessVerification: { missing: [], renewBy }, checks: [...checks] })
+    : status({ accessVerification: { missing: [], renewBy: "2020-01-01T00:00:00.000Z" } }));
+  vi.spyOn(CloudflareSetupService.prototype, "audit").mockResolvedValue([]);
+  vi.spyOn(CloudflareSetupService.prototype, "validate").mockImplementation(async () => { checked = true; });
+  registerCloudflareSetupIpc();
+  const result = await invoke({ action: "connect-repair" });
+  expect(result.connectRepair).toMatchObject({ stopped });
+  expect(ipc.run).not.toHaveBeenCalled();
+});
+
+it("runs the full check for a token already refreshed in Cloudflare, so an earlier failed check cannot block Connect", async () => {
+  let audited = false;
+  let checked = false;
+  vi.spyOn(CloudflareSetupService.prototype, "status").mockImplementation(async () =>
+    status({ accessVerification: { missing: [], ...(!audited && { renewBy: "2020-01-01T00:00:00.000Z" }) } }));
+  vi.spyOn(CloudflareSetupService.prototype, "audit").mockImplementation(async () => { audited = true; return []; });
+  vi.spyOn(CloudflareSetupService.prototype, "validate").mockImplementation(async () => { checked = true; });
+  vi.spyOn(CloudflareSetupService.prototype, "requirePhonePairingAllowed").mockImplementation(() => {
+    if (!checked) throw new Error("Gateway checks failed.");
+  });
+  registerCloudflareSetupIpc();
+  await invoke({ action: "connect-repair" });
+  expect(ipc.run).toHaveBeenCalledExactlyOnceWith({ action: "connect-retry" });
+});
+
+// Check now extended the token that had closed the iPhone route, and the route
+// stayed closed until someone also clicked Retry Connect.
+it.each(["audit", "validate"] as const)("checks a closed phone route again after %s, which may have repaired it", async (action) => {
+  let checked = false;
+  vi.spyOn(CloudflareSetupService.prototype, "status").mockResolvedValue(status({}));
+  vi.spyOn(CloudflareSetupService.prototype, "audit").mockImplementation(async () => { checked = true; return []; });
+  vi.spyOn(CloudflareSetupService.prototype, "validate").mockImplementation(async () => { checked = true; });
+  ipc.recheck.mockImplementation(() => { expect(checked).toBe(true); });
+  registerCloudflareSetupIpc();
+  await invoke({ action });
+  expect(ipc.recheck).toHaveBeenCalledOnce();
 });

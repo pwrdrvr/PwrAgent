@@ -25,6 +25,7 @@ type Props = {
     checking: boolean;
     repair: boolean;
     canRepair: boolean;
+    renewBy?: string;
     showToken: () => void;
     onRepaired: () => void;
   }) => ReactNode;
@@ -616,9 +617,10 @@ export function CloudflareSetup(props: Props) {
     enabled: phoneGateway && !failedChecks,
     // The missing Access values can themselves be the failed check. Keep the
     // remedy available without exposing an invitation or enabling approval.
-    canRepair: phoneGateway && phoneRefresh.length > 0,
+    canRepair: phoneGateway && (phoneRefresh.length > 0 || !!status?.accessVerification?.renewBy),
     checking: busy?.action === "validate",
     repair: phoneRefresh.length > 0,
+    renewBy: published ? status?.accessVerification?.renewBy : undefined,
     showToken,
     onRepaired,
   });

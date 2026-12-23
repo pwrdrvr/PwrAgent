@@ -1,3 +1,4 @@
+import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
 import { CloudflareSetupService, type CloudflareSetupState } from "../federation/cloudflare-setup-service";
 import { CloudflareAccessVerificationTargetCache } from "../federation/cloudflare-setup-storage";
@@ -34,6 +35,13 @@ function harness(gate: Gate = "service-token", emails: string[] = ["Operator@Exa
       result = [...resources.values()].filter(entry => entry.status === "active").slice(start, start + 50);
     }
     else if (path === `/zones/${"b".repeat(32)}`) result = resources.get(path) ?? { id: "b".repeat(32), name: "example.com", status: "active", account: { id: "a".repeat(32) } };
+    else if (method === "POST" && /\/service_tokens\/[^/]+\/refresh$/.test(path)) {
+      // Refresh restarts the token's own duration and returns no secret.
+      const token = path.slice(0, -"/refresh".length);
+      const { client_secret: _secret, ...rest } = resources.get(token) ?? {};
+      result = { ...rest, expires_at: new Date(Date.now() + 90 * 86_400_000).toISOString() };
+      resources.set(token, result as Record<string, unknown>);
+    }
     else if (method === "POST") {
       const id = `resource-${resources.size}`;
       result = { id, ...body, ...(path.endsWith("/certificates") ? { expires_on: "2036-01-01" } : {}), ...(path.endsWith("/cfd_tunnel") ? { token: "connector-secret" } : {}),
@@ -793,6 +801,56 @@ describe("Cloudflare service-token admission", () => {
     const tokens = checks.find((check) => check.label === "Issued service tokens");
     expect(tokens?.passed).toBe(false);
     expect(checks.find((check) => check.label === "Mandatory service token")?.passed).toBe(true);
+  });
+
+  it("renews the validator exactly when it is due and its policy is proven, changing nothing else", async () => {
+    const day = 86_400_000;
+    const service = `/accounts/${"a".repeat(32)}/access/service_tokens`;
+    const validate = vi.spyOn(boundary, "validateCloudflareBoundary").mockResolvedValue(
+      (["https-auth", "https-anon", "wss-auth", "wss-anon"] as const).map(id => ({ id, label: id, passed: true, detail: "" })));
+    try {
+      await fc.assert(fc.asyncProperty(
+        fc.constantFrom<Gate>("oauth", "service-token"),
+        fc.integer({ min: -400, max: 400 }).filter(days => days !== 14 && days !== 0),
+        // The saved date can lag a refresh someone made in Cloudflare.
+        fc.option(fc.integer({ min: -400, max: 400 }).filter(days => days !== 14 && days !== 0), { nil: undefined }),
+        fc.boolean(), fc.boolean(),
+        async (gate, liveDays, savedDays, tampered, refused) => {
+          const h = harness(gate);
+          await h.connect();
+          await h.provision();
+          const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 120_001);
+          try {
+            const before = h.state()!;
+            const now = Date.now();
+            before.verifier.expiresAt = new Date(now + (savedDays ?? liveDays) * day).toISOString();
+            const token = `${service}/${before.verifier.id}`;
+            h.resources.set(token, { ...h.resources.get(token), expires_at: new Date(now + liveDays * day).toISOString() });
+            if (tampered) h.tamper();
+            if (refused) h.fail("POST", /\/refresh$/, 400);
+            h.calls.length = 0;
+            await h.service.validate();
+
+            const due = liveDays < 14 && !tampered;
+            const writes = h.calls.filter(call => call.method !== "GET");
+            expect(writes.map(call => `${call.method} ${call.path}`)).toEqual(due ? [`POST ${token}/refresh`] : []);
+            const after = h.state()!;
+            const expected = due && !refused ? 90 : liveDays;
+            expect(after.verifier.expiresAt).toBe(new Date(now + expected * day).toISOString());
+            // Same credential and application, so no phone or client re-pairs.
+            expect({ ...after, verifier: { ...after.verifier, expiresAt: "" } })
+              .toEqual({ ...before, verifier: { ...before.verifier, expiresAt: "" } });
+            const status = await h.service.status();
+            expect(status.admissionVerified).toBe(!tampered && expected > 0);
+            expect(status.checks?.find(check => check.id === "validator-expiry")?.passed).toBe(expected > 0);
+          } finally {
+            clock.mockRestore();
+          }
+        },
+      ), { numRuns: 60, examples: [["oauth", -1, undefined, false, false], ["oauth", 80, -1, false, false]] });
+    } finally {
+      validate.mockRestore();
+    }
   });
 
   it("never uploads a certificate authority", async () => {
