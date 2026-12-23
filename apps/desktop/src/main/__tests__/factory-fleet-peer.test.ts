@@ -102,7 +102,7 @@ describe("shared Factory peer methods", () => {
     await client.configureFactoryPeer({
       operation: "holders", repositoryKey: REPO, holders: [{ ...holder, repositoryKey: "github.com/a/b" }],
     });
-    expect(backend.configureFactoryPeer.mock.calls[0]?.[0]).toEqual({ operation: "holders", repositoryKey: REPO, holders: [holder] });
+    expect(backend.configureFactoryPeer.mock.calls[0]?.slice(0, 1)).toEqual([{ operation: "holders", repositoryKey: REPO, holders: [holder] }]);
   });
 
   it("rejects malformed requests before the owner acts", async () => {
