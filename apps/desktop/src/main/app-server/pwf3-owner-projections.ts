@@ -56,6 +56,7 @@ export interface AuthorizedInventory {
   gitAllowed?(): boolean;
   queueGeneration?(ref: { backend: NavigationThreadSummary["source"]; threadId: string }): symbol | undefined;
   queueMode?(thread: NavigationThreadSummary): ReturnType<ReturnType<typeof getDesktopBackendRegistry>["getQueuedExecutionModeForThread"]>;
+  readQueuedTurn?: ReturnType<typeof getDesktopBackendRegistry>["readQueuedTurn"];
   queue?(thread: NavigationThreadSummary): Iterable<ThreadQueuedTurnSummary>;
   scheduled?(thread: NavigationThreadSummary, signal: AbortSignal): AsyncIterable<ScheduledThreadAction>;
   peers(): readonly PeerDirectoryEntry[];
@@ -67,6 +68,9 @@ export const readPwf3Selection: NonNullable<AuthorizedInventory["selected"]> = (
 export const readPwf3DetailPage: NonNullable<AuthorizedInventory["detailPage"]> = async (thread, name, cursor, signal) =>
   (await getDesktopNavigationDetailService().readSelectedDetail({ protocol: 2,
     ref: { backend: thread.source, threadId: thread.id }, collection: { name, cursor } }, { signal })).collectionPage;
+
+export const readPwf3QueuedTurn: NonNullable<AuthorizedInventory["readQueuedTurn"]> = (request, portable) =>
+  getDesktopBackendRegistry().readQueuedTurn(request, portable);
 
 export const readPwf3QueueGeneration: NonNullable<AuthorizedInventory["queueGeneration"]> = ref =>
   getDesktopBackendRegistry().queueGeneration?.(ref);
@@ -507,11 +511,11 @@ function defined(values: object): Record<string, unknown> {
 function queueThread(scope: DetCbor) {
   try {
     const value = decodeValue(collections[Id.THREAD_QUEUE].scope, scope);
-    if (value.kind === "summary") return value.thread;
+    return value;
   } catch (error) {
     if (!(error instanceof SchemaError)) throw error;
   }
-  throw Object.assign(new Error("Expected queue summary"), { code: WireErrorCode.ERR_INVALID_REQUEST });
+  throw Object.assign(new Error("Expected queue scope"), { code: WireErrorCode.ERR_INVALID_REQUEST });
 }
 
 function listSelector(scope: DetCbor) {
@@ -666,13 +670,14 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
   // Thread scopes use {1: thread_id, 2: backend}, Git scopes {1: dir_id}.
   if (!(scope instanceof Map)) return unavailable();
   // Retain the pre-freeze flat ThreadKey for existing collection clients.
-  const summary = id === Id.THREAD_QUEUE && typeof scope.get(1) !== "string" ? queueThread(scope) : undefined;
+  const selection = id === Id.THREAD_QUEUE && typeof scope.get(1) !== "string" ? queueThread(scope) : undefined;
+  const summary = selection?.thread;
   const key = summary?.threadId ?? scope.get(1);
   if (id === Id.WORKSPACE_BRANCHES || id === Id.WORKSPACE_COMMITS) {
     if (scope.size !== 1) return unavailable();
     return gitProjection(index, key, id, seq);
   }
-  if (scope.size !== 2) return unavailable();
+  if (!selection && scope.size !== 2) return unavailable();
   const backend = summary?.backend ?? scope.get(2);
   if (typeof backend !== "string" || !isAppServerBackendKind(backend) || typeof key !== "string") return unavailable();
   const observation = observationFor(owner, index);
@@ -682,6 +687,43 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
   // the service authenticates the cursor against its revision before paging.
   const retained = detailCollections[id as keyof typeof detailCollections];
   if (id === Id.THREAD_QUEUE) {
+    if (selection?.kind === "entry") {
+      owner.authorizeDetail?.();
+      owner.authorizeSelection?.();
+      const { queueEntryId, inspect } = selection;
+      let entry: ThreadQueuedTurnSummary | undefined;
+      for (const candidate of owner.queue?.(thread) ?? thread.queuedTurns ?? []) {
+        if (candidate.queueEntryId !== queueEntryId) continue;
+        entry = candidate;
+        break;
+      }
+      if (!entry || !owner.readQueuedTurn) return unavailable();
+      const forEdit = inspect?.forEdit ?? false;
+      const data = await owner.readQueuedTurn({ backend, threadId: key, queueEntryId, forEdit }, forEdit);
+      signal.throwIfAborted();
+      owner.authorizeDetail?.();
+      owner.authorizeSelection?.();
+      if (data.queueEntryId !== queueEntryId) return unavailable();
+      const { queueEntryId: entryId, origin, displayText, createdAtMs, position, paused, revision } = queueRow(entry);
+      const parts = data.input.map(item => {
+        if (item.type === "localFile" || item.type === "localImage") return unavailable();
+        if (item.type !== "file") return item;
+        const { data, ...fields } = item;
+        if (data.length > 43692) throw Object.assign(new Error("Queue file exceeds page"), { code: WireErrorCode.ERR_ITEM_TOO_LARGE });
+        return { ...fields, content: Buffer.from(data, "base64") };
+      });
+      const { contentHash, imageParts, messageOrigin } = data;
+      const provenance = messageOrigin && {
+        kind: messageOrigin.kind, sourceThread: messageOrigin.sourceThread, threadTodo: messageOrigin.threadTodo,
+        dependencyId: messageOrigin.dependencyId, operatorApproved: messageOrigin.operatorApproved,
+      };
+      const input = inspect ? "" : parts.map(item => item.type === "text" ? item.text : "").join("");
+      if (!inspect && parts.some(item => item.type !== "text")) return unavailable();
+      const value = defined({ queueEntryId: entryId, origin, displayText, createdAtMs, position, paused, revision,
+        input, resources: [],
+        inspection: inspect && { contentHash, parts, imageParts, messageOrigin: provenance } });
+      return projectCollection([collections[Id.THREAD_QUEUE].item.parse(value, "encode", []).wire], seq);
+    }
     return queueProjection(owner, thread, key, !!summary, seq, signal, request.cursor ? "cursor" : "initial");
   }
   const external = id === Id.THREAD_TODOS || id === Id.THREAD_DEPENDENCIES || id === Id.SCHEDULED_ACTIONS

@@ -138,6 +138,27 @@ export class Pwf3DesktopNavigation {
     return result;
   }
 
+  async queueEntry(request: import("@pwragent/shared/contracts/agent").ReadQueuedTurnRequest):
+    Promise<import("@pwragent/shared/contracts/agent").ReadQueuedTurnResponse> {
+    const { queueEntryId, backend, threadId } = request;
+    const schema = collections[Id.THREAD_QUEUE];
+    const result = await this.read({
+      collection_id: Id.THREAD_QUEUE, page_limit: 1,
+      scope_params: encodeValue(schema.scope, { kind: "entry", thread: { backend, threadId }, queueEntryId,
+        inspect: { forEdit: request.forEdit === true } }),
+    });
+    if (result.kind !== "Page" || result.items.length !== 1 || result.next_cursor) return reject(E.ERR_PROTOCOL_VIOLATION);
+    const value = decodeValue(schema.item, result.items[0]);
+    if (value.queueEntryId !== queueEntryId || !("inspection" in value) || !value.inspection) return reject(E.ERR_PROTOCOL_VIOLATION);
+    const { parts, ...detail } = value.inspection;
+    const input = parts.map(item => {
+      if (item.type !== "file") return item;
+      const { content, ...fields } = item;
+      return { ...fields, data: Buffer.from(content).toString("base64") };
+    });
+    return { queueEntryId, input, ...detail };
+  }
+
   async queue(request: NavigationQueueProjectionRequest): Promise<NavigationQueueProjection> {
     if (request.protocol !== 2) return reject();
     this.signal.throwIfAborted();

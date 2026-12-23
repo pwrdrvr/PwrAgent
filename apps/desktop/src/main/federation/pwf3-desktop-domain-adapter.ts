@@ -49,6 +49,7 @@ const queryBindings = {
   "usage.analysis": ["usageAnalysis", "thread_detail"],
   "output.inspect": ["outputInspect", "thread_detail"],
   "tools.history": ["toolsHistory", "thread_detail"],
+  "queue.lookup": ["queueLookup", "turn_control"],
   "turn.active": ["turnActive", "turn_control"],
   "rewind.preview": ["rewindPreview", "turn_control"],
   "mcp.connections": ["mcpConnections", "thread_mcp_connections"],

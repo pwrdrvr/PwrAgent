@@ -33,6 +33,8 @@ export function fingerprints(operations: readonly Operation[], portable = false)
 // Filtering fields, never renumbering them, also catches insertions that
 // displaced existing keys. The unfiltered signature pins each new type.
 const optionalSuffixes = new Map([
+  ["events.subscribe/collection", ["inspect/4", "inspection/10"]],
+  ["collection.read/6", ["inspect/4", "inspection/10"]],
   ["collection.read/13", ["desktop/6"]],
   ["directory", ["desktop/6"]],
   ["command.dispatch/turn.start", ["durableFiles/4", "durableFiles/22"]],
@@ -83,6 +85,14 @@ const optionalSuffixes = new Map([
   ["command.receipt/turn.restart", ["recoveryResult/2"]],
   ["command.dispatch/turn.recover", ["recoveryAction/3", "recoveryResult/2"]],
   ["command.receipt/turn.recover", ["recoveryResult/2"]],
+  ["command.dispatch/queue.cancel", ["queueOptions/3", "queueResult/2"]],
+  ["command.receipt/queue.cancel", ["queueResult/2"]],
+  ["command.dispatch/queue.release", ["queueOptions/3", "queueResult/2"]],
+  ["command.receipt/queue.release", ["queueResult/2"]],
+  ["command.dispatch/queue.reorder", ["queueOptions/4", "queueResult/2"]],
+  ["command.receipt/queue.reorder", ["queueResult/2"]],
+  ["command.dispatch/queue.pause", ["queueOptions/4", "queueResult/2"]],
+  ["command.receipt/queue.pause", ["queueResult/2"]],
   ["command.dispatch/thread.compact", ["compactDetails/2", "compactResult/2"]],
   ["command.receipt/thread.compact", ["compactResult/2"]],
   ["command.dispatch/review.pr", ["reviewOptions/3", "reviewResult/2"]],
@@ -109,7 +119,7 @@ const optionalSuffixes = new Map([
   ["command.dispatch/outpost.update", ["details/2", "installation/2"]],
   ["command.receipt/outpost.update", ["installation/2"]],
   ["events.subscribe/command", ["durableFiles/4", "reply/2", "sync/2", "installation/2", "placementResult/2",
-    "reviewResult/2", "recoveryResult/2", "compactResult/2"]],
+    "reviewResult/2", "recoveryResult/2", "compactResult/2", "queueResult/2"]],
   ["events.subscribe/dashboard", ["access/3", "name/4", "version/5"]],
   ["thread.subscribe/thread", ["status/4"]],
   ["resource.prepare", ["preview/5", "offset/6", "maxBytes/7", "media/3"]],

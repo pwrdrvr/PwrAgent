@@ -1332,6 +1332,13 @@ export class ThreadTurnQueue {
     });
   }
 
+  locateQueuedEntry(entryId: string) {
+    const current = this.findQueuedEntry(entryId)?.entry;
+    if (current) return { thread: { backend: current.backend, threadId: current.threadId } };
+    const admitted = this.recentlyAdmittedEntries.get(entryId);
+    return admitted && { admitted: admitted.turnId ? { turnId: admitted.turnId } : {} };
+  }
+
   hasQueuedEntry(params: { backend: AppServerBackendKind; threadId: ThreadIdentifier; queueEntryId: string }): boolean {
     return this.queuedEntries.get(this.keyFor(params))?.has(params.queueEntryId) ?? false;
   }

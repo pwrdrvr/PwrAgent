@@ -35,7 +35,7 @@ it("partitions every registry tag exactly once across built-ins, platform servic
   ];
   const outpost = ["outpost.modelSync", "outpost.update", "outpost.shutdown"];
   const method = (tag: string) => tag.replace(/\.([a-z])/, (_, initial: string) => initial.toUpperCase());
-  expect(Object.keys(reads)).toHaveLength(63);
+  expect(Object.keys(reads)).toHaveLength(64);
   expect(Object.keys(writes)).toHaveLength(128);
   expect([...Object.keys(reads), ...builtin.map(method)].sort()).toEqual(Object.keys(queries).map(method).sort());
   expect([...Object.keys(writes), ...bound.map(method), ...outpost.map(method)].sort()).toEqual(Object.keys(commands).map(method).sort());

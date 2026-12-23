@@ -11,8 +11,8 @@ import { buildDesktopPlatformServices } from "../federation/pwf3-desktop-owner-b
 import { prepareDesktopTurnInput } from "../federation/federation-turn-input-attachments";
 import { network } from "./helpers/pwf3-desktop-network";
 
-it("verifies all 79 query tags and 159 command tags (156 desktop + 3 outpost) are bound", () => {
-  expect(Object.keys(queries)).toHaveLength(79);
+it("checks registry size and production Outpost and to-do bindings", () => {
+  expect(Object.keys(queries)).toHaveLength(80);
   expect(Object.keys(commands)).toHaveLength(159);
   const noop = vi.fn(async () => ({})) as unknown as never;
   const ports = buildDesktopPlatformServices({

@@ -65,6 +65,7 @@ export const queryHandlers: QueryHandlers = {
   "usage.analysis": (s, r, c) => s.usageAnalysis(r.selector, c),
   "output.inspect": (s, r, c) => s.outputInspect(r.selector, c),
   "tools.history": (s, r, c) => s.toolsHistory(r.selector, c),
+  "queue.lookup": (s, r, c) => s.queueLookup(r.selector, c),
   "turn.active": (s, r, c) => s.turnActive(r.selector, c),
   "rewind.preview": (s, r, c) => s.rewindPreview(r.selector, c),
   "mcp.connections": (s, r, c) => s.mcpConnections(r.selector, c),

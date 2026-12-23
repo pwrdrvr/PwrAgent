@@ -3086,46 +3086,75 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     return { action: { id: request.id, status: "started" } } as unknown as Awaited<ReturnType<Backend["sendScheduledThreadActionNow"]>>;
   }
 
-  override async cancelQueuedTurn(request: Input<"cancelQueuedTurn">) {
+  override async readQueuedTurn(request: Input<"readQueuedTurn">) {
+    const client = this.native();
+    if (!client) return super.readQueuedTurn(request);
+    return new Pwf3DesktopNavigation(client.navigation, client.peer).queueEntry(request);
+  }
+
+  override async cancelQueuedTurn(request: Input<"cancelQueuedTurn">): ReturnType<Backend["cancelQueuedTurn"]> {
     const client = this.native();
     if (!client) return super.cancelQueuedTurn(request);
-    const req = request as unknown as { backend?: string; threadId?: string; queueEntryId: string };
-    const target = { backend: req.backend ?? "codex", threadId: req.threadId ?? "queue" };
-    await confirmed(client, { ...admission(client), tag: "queue.cancel", target, typedInput: { queueEntryId: req.queueEntryId, expectedRevision: emptyRev() } });
-    return { cancelled: true } as unknown as Awaited<ReturnType<Backend["cancelQueuedTurn"]>>;
+    const { queueEntryId } = request;
+    const { waiting, admitted } = await client.read({ tag: "queue.lookup", selector: { queueEntryId } });
+    if (admitted) return { queueEntryId, cancelled: false, disposition: "already_admitted", ...admitted };
+    if (!waiting) return { queueEntryId, cancelled: false, disposition: "not_found" };
+    const receipt = await confirmed(client, {
+      ...admission(client), tag: "queue.cancel", target: waiting.thread,
+      typedInput: { queueEntryId, expectedRevision: waiting.revision, queueOptions: omitUndefinedFields({ expectedContentHash: request.expectedContentHash }) },
+    });
+    if (receipt.tag !== "queue.cancel" || receipt.result?.queueResult?.queueEntryId !== queueEntryId) {
+      throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    }
+    return receipt.result.queueResult;
   }
 
-  override async releaseQueuedTurn(request: Input<"releaseQueuedTurn">) {
+  override async releaseQueuedTurn(request: Input<"releaseQueuedTurn">): ReturnType<Backend["releaseQueuedTurn"]> {
     const client = this.native();
     if (!client) return super.releaseQueuedTurn(request);
-    const req = request as unknown as { backend?: string; threadId?: string; queueEntryId: string };
-    const target = { backend: req.backend ?? "codex", threadId: req.threadId ?? "queue" };
-    await confirmed(client, { ...admission(client), tag: "queue.release", target, typedInput: { queueEntryId: req.queueEntryId, expectedRevision: emptyRev() } });
-    return { disposition: "started" } as unknown as Awaited<ReturnType<Backend["releaseQueuedTurn"]>>;
+    const { queueEntryId } = request;
+    const { waiting } = await client.read({ tag: "queue.lookup", selector: { queueEntryId } });
+    if (!waiting) return { queueEntryId, disposition: "not_found" };
+    const receipt = await confirmed(client, {
+      ...admission(client), tag: "queue.release", target: waiting.thread,
+      typedInput: { queueEntryId, expectedRevision: waiting.revision, queueOptions: true },
+    });
+    if (receipt.tag !== "queue.release" || receipt.result?.queueResult?.queueEntryId !== queueEntryId) {
+      throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    }
+    return receipt.result.queueResult;
   }
 
-  override async moveQueuedTurn(request: Input<"moveQueuedTurn">) {
+  override async moveQueuedTurn(request: Input<"moveQueuedTurn">): ReturnType<Backend["moveQueuedTurn"]> {
     const client = this.native();
     if (!client) return super.moveQueuedTurn(request);
-    const req = request as unknown as { backend?: string; threadId?: string; queueEntryId: string; position?: number };
-    await confirmed(client, {
-      ...admission(client), tag: "queue.reorder",
-      target: { backend: req.backend ?? "codex", threadId: req.threadId ?? "queue" },
-      typedInput: { queueEntryId: req.queueEntryId, expectedRevision: emptyRev(), position: req.position ?? 0 },
+    const { queueEntryId } = request;
+    const { waiting } = await client.read({ tag: "queue.lookup", selector: { queueEntryId } });
+    if (!waiting) return { queueEntryId, disposition: "not_found" };
+    const receipt = await confirmed(client, {
+      ...admission(client), tag: "queue.reorder", target: waiting.thread,
+      typedInput: { queueEntryId, expectedRevision: waiting.revision, position: 0, queueOptions: omitUndefinedFields({ beforeQueueEntryId: request.beforeQueueEntryId }) },
     });
-    return { disposition: "moved" } as unknown as Awaited<ReturnType<Backend["moveQueuedTurn"]>>;
+    if (receipt.tag !== "queue.reorder" || receipt.result?.queueResult?.queueEntryId !== queueEntryId) {
+      throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    }
+    return receipt.result.queueResult;
   }
 
-  override async setQueuedTurnPaused(request: Input<"setQueuedTurnPaused">) {
+  override async setQueuedTurnPaused(request: Input<"setQueuedTurnPaused">): ReturnType<Backend["setQueuedTurnPaused"]> {
     const client = this.native();
     if (!client) return super.setQueuedTurnPaused(request);
-    const req = request as unknown as { backend?: string; threadId?: string; queueEntryId: string; paused: boolean };
-    await confirmed(client, {
-      ...admission(client), tag: "queue.pause",
-      target: { backend: req.backend ?? "codex", threadId: req.threadId ?? "queue" },
-      typedInput: { queueEntryId: req.queueEntryId, expectedRevision: emptyRev(), paused: req.paused },
+    const { queueEntryId } = request;
+    const { waiting } = await client.read({ tag: "queue.lookup", selector: { queueEntryId } });
+    if (!waiting) return { queueEntryId, disposition: "not_found" };
+    const receipt = await confirmed(client, {
+      ...admission(client), tag: "queue.pause", target: waiting.thread,
+      typedInput: { queueEntryId, expectedRevision: waiting.revision, paused: request.paused, queueOptions: true },
     });
-    return { disposition: "updated" } as unknown as Awaited<ReturnType<Backend["setQueuedTurnPaused"]>>;
+    if (receipt.tag !== "queue.pause" || receipt.result?.queueResult?.queueEntryId !== queueEntryId) {
+      throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    }
+    return receipt.result.queueResult;
   }
 
   override async controlThreadTurnRecovery(request: Input<"controlThreadTurnRecovery">) {

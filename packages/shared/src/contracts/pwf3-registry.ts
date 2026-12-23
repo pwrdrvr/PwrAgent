@@ -225,7 +225,22 @@ const queueFields = {
   queueEntryId: id, origin: id, displayText: queueDisplay, createdAtMs: u64, position: u32, paused: bool, revision,
 };
 const queueSummary = row({ ...queueFields, options: opt(queueOptions) });
-const queueEntry = row({ ...queueFields, input: body, resources });
+const queuedPart = union(
+  row({ type: lit("text"), text: body }),
+  row({ type: lit("skill"), name: label, path: text(4096) }),
+  row({ type: lit("image"), url: body, name: opt(label) }),
+  row({ type: lit("file"), name: label, mimeType: id, content: bytes(32768), sizeBytes: opt(u53),
+    pdfRenderProfile: opt(one("low", "medium", "high", "actual")) }),
+);
+const queueEntry = row({ ...queueFields, input: body, resources, inspection: opt(row({
+  contentHash: id, parts: array(queuedPart, 128),
+  imageParts: opt(array(row({ type: lit("image"), url: body, alt: opt(label) }), 128)),
+  messageOrigin: opt(row({ kind: one("agent", "automation", "messaging", "pwragent", "sub-agent"),
+    sourceThread: opt(row({ backend: nativeBackend, threadId: id, messageId: opt(id), turnId: opt(id),
+      rootTurnId: opt(id), title: opt(label), instanceId: opt(id), instanceLabel: opt(label) })),
+    threadTodo: opt(row({ id, title: opt(label) })), dependencyId: opt(id), operatorApproved: opt(bool),
+  })),
+})) });
 const todo = row({ id, title: label, status: id, thread: threadKey });
 const edge = row({ id, mode: id, onFailure: id, from: threadKey, to: threadKey });
 // NAVIGATION v2 appends desktop routing hints. The compact keys remain
@@ -368,7 +383,7 @@ function validDashboard(metadata: Infer<typeof dashboardMetadata>,
 
 const queueScope = tagged("kind", 2, [
   ["summary", row({ thread: threadKey, kind: lit("summary") })],
-  ["entry", row({ thread: threadKey, kind: lit("entry"), queueEntryId: id })],
+  ["entry", row({ thread: threadKey, kind: lit("entry"), queueEntryId: id, inspect: opt(row({ forEdit: bool })) })],
 ]);
 
 const connectProjectRow = row({
@@ -750,6 +765,9 @@ function buildQueries() {
       items: array(row({ tool: id, calls: u32, tokens: u64 }), 200), nextCursor: opt(cursor),
       accounting: opt(accounting), coverage: opt(coverage),
     })),
+    "queue.lookup": query(2, 4n)(row({ queueEntryId: id }), row({
+      waiting: opt(row({ thread: threadKey, revision })), admitted: opt(row({ turnId: opt(id) })),
+    })),
     "turn.active": query(2, 4n)(threadKey, row({ turnId: opt(id) })),
     "rewind.preview": sensitive(row({ thread: threadKey, turnId: id }), list(file)),
     "mcp.connections": sensitive(listing, list(state)),
@@ -1067,10 +1085,18 @@ function buildCommands() {
       queueBlocker: opt(one("review_auto_fix", "earlier_turn", "active_turn", "held", "paused",
         "provider_capacity", "dispatch_in_flight", "dispatch_suspended")),
     })),
-    "queue.cancel": operate(threadKey, row(queued)),
-    "queue.release": operate(threadKey, row(queued)),
-    "queue.reorder": operate(threadKey, row({ ...queued, position: u32 })),
-    "queue.pause": operate(threadKey, row({ ...queued, paused: bool })),
+    "queue.cancel": operate(threadKey, row({ ...queued, queueOptions: opt(row({ expectedContentHash: opt(id) })) }),
+      row({ revision, queueResult: opt(row({ queueEntryId: id, cancelled: bool, turnId: opt(id),
+        disposition: opt(one("cancelled", "already_admitted", "not_found", "content_changed")) })) })),
+    "queue.release": operate(threadKey, row({ ...queued, queueOptions: opt(lit(true)) }),
+      row({ revision, queueResult: opt(row({ queueEntryId: id, turnId: opt(id), errorMessage: opt(body),
+        disposition: one("started", "blocked", "busy", "not_found", "not_head", "not_held") })) })),
+    "queue.reorder": operate(threadKey, row({ ...queued, position: u32, queueOptions: opt(row({ beforeQueueEntryId: opt(id) })) }),
+      row({ revision, queueResult: opt(row({ queueEntryId: id, queueEntryIds: opt(array(id, 4096)),
+        disposition: one("moved", "unchanged", "not_found", "anchor_not_found", "held") })) })),
+    "queue.pause": operate(threadKey, row({ ...queued, paused: bool, queueOptions: opt(lit(true)) }),
+      row({ revision, queueResult: opt(row({ queueEntryId: id, paused: opt(bool), pauseRevision: opt(u53),
+        disposition: one("updated", "unchanged", "not_found", "held") })) })),
     "turn.recover": operate(threadKey, row({ ...expected, action: one("resume", "abandon", "retry"),
       recoveryAction: opt(one("arm", "disarm", "cancel", "retry-now")) }), recoveryReceipt),
     "review.start": operate(threadKey, row({ ...expected, instructions: body, reviewOptions: opt(reviewOptions) }), reviewReceipt),
@@ -1514,7 +1540,9 @@ function buildRegistry() {
       } else if (key === Id.PEER_DIRECTORY && (navigationVersion ?? 0) < 2) {
         projection = portablePeer;
       } else if (key === Id.THREAD_QUEUE) {
-        const entry = queueScope.parse(value.scope, "encode", []).value.kind === "entry";
+        const selected = queueScope.parse(value.scope, "encode", []).value;
+        const entry = selected.kind === "entry";
+        if (entry && selected.inspect) profileVersion = 5;
         requiredGrantScopes = entry ? 3n : mask;
         projection = entry ? queueEntry : queueSummary;
       }
@@ -1547,6 +1575,10 @@ function buildRegistry() {
     });
   for (const tag of Object.keys(queries) as QueryTag[]) {
     const q = queries[tag];
+    if (tag === "queue.lookup") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag, profileVersion: 5 });
+      continue;
+    }
     if (tag === "checkout.discovery") {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
         selector.authorityQuery ? { additionalProfiles: [[2, 5]] } : {});
@@ -1617,7 +1649,7 @@ function buildRegistry() {
       if ((tag === "outpost.modelSync" && "providers" in v.typedInput)
         || (tag === "outpost.update" && "details" in v.typedInput)) return { additionalProfiles: [[2, 5]] as const };
       if ("authorityAction" in v.typedInput || "placementInput" in v.typedInput) return { additionalProfiles: [[2, 5]] as const };
-      if ("reviewOptions" in v.typedInput || "reviewSource" in v.typedInput || "recoveryAction" in v.typedInput
+      if ("queueOptions" in v.typedInput || "reviewOptions" in v.typedInput || "reviewSource" in v.typedInput || "recoveryAction" in v.typedInput
         || "recoverNow" in v.typedInput || "compactDetails" in v.typedInput) return { profileVersion: 5 };
       const gate = turnGate(v.target);
       if (tag === "turn.start") {

@@ -14719,6 +14719,10 @@ export class DesktopBackendRegistry {
     }
   }
 
+  locateQueuedEntry(entryId: string) {
+    return this.threadTurnQueue.locateQueuedEntry(entryId);
+  }
+
   hasQueuedTurn(request: ReadQueuedTurnRequest): boolean {
     return this.threadTurnQueue.hasQueuedEntry(request);
   }

@@ -80,7 +80,7 @@ export interface DesktopPlatformServices extends DesktopServices {
   registry: DesktopServices["registry"] & Pick<DesktopBackendRegistry,
     "inspectTokenMiserOutput" | "accessAgentMemorySettings" | "setThreadAgent"
     | "readMcpApp" | "callMcpAppTool" | "previewThreadRewind" | "rewindThread"
-    | "getQueuedTurnsForThread" | "updateQueuedTurnInput" | "cancelQueuedTurnWithDisposition"
+    | "locateQueuedEntry" | "getQueuedTurnsForThread" | "updateQueuedTurnInput" | "cancelQueuedTurnWithDisposition"
     | "releaseQueuedTurnWithDisposition" | "moveQueuedTurn" | "setQueuedTurnPaused" | "stopSubAgent"
     | "setThreadCheckoutHibernation" | "stopCodexEnvironmentAction">;
   workspacePage?(selector: Selector<"navigation.workspace">, caller: Read): Promise<QueryResult<"navigation.workspace">>;
@@ -475,6 +475,12 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
     });
   }
   return {
+    async queueLookup({ queueEntryId }) {
+      const match = registry.locateQueuedEntry(queueEntryId);
+      if (!match?.thread) return match?.admitted ? { admitted: match.admitted } : {};
+      const revision = d.turns.queueRevision(match.thread, queueEntryId);
+      return revision ? { waiting: { thread: match.thread, revision } } : {};
+    },
     async navigationWorkspace(s, c) {
       const page = await d.workspacePage?.(s, c) ?? reject(E.ERR_PROFILE_UNSUPPORTED);
       const error = workspacePageError(s, page);
@@ -786,6 +792,9 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     if (!same(thread, reviewResult)) return failed;
     return options ? { ...completed, result: { revision: revision(reviewResult), reviewResult } } : completed;
   }
+  function queueOutcome<T extends object>(result: T) {
+    return { ...completed, result: { revision: revision(result), queueResult: omitUndefinedFields(result) } };
+  }
   async function editQueue<T>(thread: ThreadKey, edit: () => Promise<T>) {
     let lock = queueLocks.get(registry);
     if (!lock) queueLocks.set(registry, lock = new PerKeyAsyncLock());
@@ -796,7 +805,7 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       throw error;
     }
   }
-  function queued(t: ThreadKey, input: Input<"queue.cancel">) {
+  function queued(t: ThreadKey, input: Pick<Input<"queue.cancel">, "queueEntryId" | "expectedRevision">) {
     const thread = local(t);
     const version = turns.queueRevision(thread, input.queueEntryId);
     if (!version || !Buffer.from(version).equals(input.expectedRevision)) return;
@@ -805,7 +814,9 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
   }
   function destination(t: ThreadKey, input: Input<"queue.reorder">) {
     const rows = queued(t, input);
-    if (!rows || input.position >= rows.length) return;
+    if (!rows) return;
+    if (input.queueOptions) return { queueEntryId: input.queueEntryId, beforeQueueEntryId: input.queueOptions.beforeQueueEntryId };
+    if (input.position >= rows.length) return;
     const before = rows.filter(row => row.queueEntryId !== input.queueEntryId)[input.position];
     return { queueEntryId: input.queueEntryId, beforeQueueEntryId: before?.queueEntryId };
   }
@@ -861,19 +872,24 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       return completed;
     }),
     queueCancel: (t, i) => editQueue(t, async () => {
-      return queued(t, i) && registry.cancelQueuedTurnWithDisposition(i.queueEntryId).cancelled ? completed : failed;
+      if (!queued(t, i)) return failed;
+      const result = registry.cancelQueuedTurnWithDisposition(i.queueEntryId,
+        "Cancelled from a federated desktop composer.", i.queueOptions?.expectedContentHash);
+      if (i.queueOptions) return queueOutcome(result);
+      return result.cancelled ? completed : failed;
     }),
     queueRelease: (t, i) => editQueue(t, async () => {
       if (!queued(t, i)) return failed;
       const result = await registry.releaseQueuedTurnWithDisposition(i.queueEntryId, undefined, entry => {
         if (!same(t, entry) || !queued(t, i)) throw new StaleQueueEdit();
       });
+      if (i.queueOptions) return queueOutcome(result);
       return result.disposition === "started" ? completed : failed;
     }),
     queueReorder: (t, i) => editQueue(t, async () => {
       const move = destination(t, i);
       if (!move) return failed;
-      const { disposition } = await registry.moveQueuedTurn(move, entry => {
+      const result = await registry.moveQueuedTurn(move, entry => {
         // Another row can move while this command waits for a local editor,
         // even if the requested entry's own revision is still current.
         const current = destination(t, i);
@@ -881,13 +897,15 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
           throw new StaleQueueEdit();
         }
       });
-      return disposition === "moved" || disposition === "unchanged" ? completed : failed;
+      if (i.queueOptions) return queueOutcome(result);
+      return result.disposition === "moved" || result.disposition === "unchanged" ? completed : failed;
     }),
     queuePause: (t, i) => editQueue(t, async () => {
       if (!queued(t, i)) return failed;
       const result = await registry.setQueuedTurnPaused({ queueEntryId: i.queueEntryId, paused: i.paused }, undefined, entry => {
         if (!same(t, entry) || !queued(t, i)) throw new StaleQueueEdit();
       });
+      if (i.queueOptions) return queueOutcome(result);
       return result.disposition === "updated" || result.disposition === "unchanged" ? completed : failed;
     }),
     turnRecover: (t, i) => recover(t, i.expectedTurnId,

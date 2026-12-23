@@ -26,7 +26,7 @@ import { getDesktopNavigationQueryPool } from "../app-server/navigation-query-po
 import { CollectionRevisions, LiveCollections } from "../app-server/pwf3-live-collections";
 import { localAttentionOrder } from "../app-server/pwf3-attention-order";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
-import { readPwf3Selection, readPwf3DetailPage, readPwf3Queue, readPwf3QueueGeneration, readPwf3QueueMode, readPwf3Scheduled, type AuthorizedInventory } from "../app-server/pwf3-owner-projections";
+import { readPwf3Selection, readPwf3DetailPage, readPwf3Queue, readPwf3QueuedTurn, readPwf3QueueGeneration, readPwf3QueueMode, readPwf3Scheduled, type AuthorizedInventory } from "../app-server/pwf3-owner-projections";
 import { Pwf3CollectionId, Pwf3CoreFeature, Pwf3GrantScope, Pwf3ProfileId, WireErrorCode, type CollectionRead, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import type { FederationGatewayConnection } from "./federation-transport";
 import type { FederationServices } from "./federation-services";
@@ -476,6 +476,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
           throw Object.assign(new Error("Detail access denied"), { code: WireErrorCode.ERR_SCOPE_DENIED });
         }
       },
+      readQueuedTurn: readPwf3QueuedTurn,
       queue: thread => {
         requireCapability("thread_detail");
         return readPwf3Queue(thread);
