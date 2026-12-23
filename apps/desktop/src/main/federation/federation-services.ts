@@ -51,6 +51,7 @@ export type ServiceStreamReceiver = {
 /** How long a declaration made from a link outlives its last live forward. */
 const LINK_TTL_SECONDS = 3600;
 const LINK_PROBE_MS = 2000;
+const MAX_SERVICES = 64;
 
 type Lease = { leaseId: string; peerId: string; service: ThreadService; expiresAt: number };
 type Stream = {
@@ -133,12 +134,29 @@ export class FederationServices {
   async advertise(threadInput: ServiceThread, argsInput: AdvertiseServiceArgs): Promise<ThreadService> {
     const thread = serviceThread(threadInput);
     const args = parseServiceAdvertisement(argsInput);
+    await this.assertThread(thread);
+    const record = this.declare(thread, args);
+    // The agent's own expiry governs a port it declares.
+    this.linkServices.delete(record.serviceId);
+    return record;
+  }
+
+  private async assertThread(thread: ServiceThread): Promise<void> {
     if (!await this.options.threadExists(thread) || this.disposed) throw new Error("Service thread is unavailable.");
+  }
+
+  private declare(thread: ServiceThread, args: AdvertiseServiceArgs): ThreadService {
     if (this.options.blockedPorts?.().includes(args.port)) throw new Error("Federation control ports cannot be advertised.");
     const address = args.address ?? "127.0.0.1";
     const previous = [...this.services.values()].find((entry) => sameThread(entry, thread)
       && entry.port === args.port && entry.address === address);
-    if (!previous && this.services.size >= 64) throw new Error("Service declaration limit reached.");
+    if (!previous && this.services.size >= MAX_SERVICES) {
+      // An unused link declaration gives way: the next click makes it again.
+      const unused = [...this.linkServices].find((serviceId) => !this.leasesByService.has(serviceId));
+      const service = unused === undefined ? undefined : this.services.get(unused);
+      if (!service) throw new Error("Service declaration limit reached.");
+      this.remove(service, service.serviceId);
+    }
     if (previous && previous.protocol !== args.protocol) this.remove(thread, previous.serviceId);
     const record: ThreadService = {
       ...thread, serviceId: previous?.protocol === args.protocol ? previous.serviceId : randomUUID(),
@@ -148,8 +166,6 @@ export class FederationServices {
       expiresAt: this.now() + (args.ttlSeconds ?? 3600) * 1000,
     };
     this.services.set(record.serviceId, record);
-    // The agent's own expiry governs a port it declares.
-    this.linkServices.delete(record.serviceId);
     return { ...record };
   }
 
@@ -182,11 +198,14 @@ export class FederationServices {
       }
     }
     if (!address) throw new Error(`Nothing is listening on port ${port}. The server may have stopped.`);
+    await this.assertThread(thread);
     this.assertForwardingAllowed();
-    // Listed again: the agent, or another viewer's click, may have declared it meanwhile.
-    const declared = serviceForLink({ host: address, port }, await this.list(thread));
-    if (declared) return declared;
-    const service = await this.advertise(thread, {
+    this.prune();
+    // No await from here on: the agent, or another click, may have declared the
+    // port meanwhile, and a link must not rename or withdraw that declaration.
+    const declared = serviceForLink({ host: address, port }, [...this.services.values()].filter((entry) => sameThread(entry, thread)));
+    if (declared) return { ...declared };
+    const service = this.declare(thread, {
       port, protocol, address, name: `Port ${port}`, description: "Opened from a link in this thread.", ttlSeconds: LINK_TTL_SECONDS,
     });
     this.linkServices.add(service.serviceId);

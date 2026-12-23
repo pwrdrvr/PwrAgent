@@ -4949,13 +4949,14 @@ export class DesktopFederationRuntime {
     service: ThreadService,
     rpc: FederationRpcEndpoint,
     peer: FederationPeerSummary | undefined,
+    fromLink = false,
   ): Promise<ServiceForward> {
     const instanceId = service.ownerInstanceId;
     // Windowed streams need both ends; an older gateway refuses the open and the forward falls back to v1.
     const streams = this.viewerCapabilitiesFor(instanceId, peer)
       .includes(FEDERATION_SERVICE_V2_CAPABILITY) ? 2 : 1;
     return this.serviceForwarder.connect(windowId, service, rpc, {
-      streams,
+      streams, fromLink,
       openTcp: streams === 2 ? async (lease, port, receive, closed, signal) =>
         this.application?.tryTcp(instanceId, lease, port, receive, closed, signal) : undefined,
     });
@@ -5008,7 +5009,7 @@ export class DesktopFederationRuntime {
       || service.threadId !== thread.threadId || service.port !== link.port) {
       throw new Error("Invalid service declaration from owner.");
     }
-    const forward = await this.connectService(windowId, service, rpc, peer);
+    const forward = await this.connectService(windowId, service, rpc, peer, true);
     return { services: [service], forwards: [forward], linkUrl: forwardedLinkUrl(url, forward.localPort) };
   }
 

@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { once } from "node:events";
 import { createServer as createHttpServer } from "node:http";
-import { createServer, type AddressInfo, type Server } from "node:net";
+import { connect, createServer, type AddressInfo, type Server } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { FederationCapability, FederationProtocolEnvelope } from "@pwragent/shared/contracts/federation";
 import {
@@ -86,6 +86,23 @@ describe("link parsing", () => {
     }), { examples: [[43117, 4311], [30001, 3000]] });
     expect(namesLoopbackPort("http://10.0.0.4:3000 and port 3000", 3000)).toBe(false);
   });
+
+  // Whatever the viewer would open as this machine's link, the owner must find in the text that shows it.
+  it("finds every loopback link the viewer accepts, wherever the text puts it", async () => {
+    const before = fc.constantFrom("", " ", "\n", "\t", "\r\n", "(", "[page](", "<", "**", "`", "\"", "Local:", "url=", "\u001b[36m");
+    const after = fc.constantFrom("", "\n", ")", "/", "/a?b=1", "?x", "#y", ".", "**", "`", "\"", ">", "\u001b[39m", ":");
+    const host = fc.constantFrom("localhost", "LOCALHOST", "my_app.localhost", "127.0.0.1", "[::1]", "[0:0:0:0:0:0:0:1]", "user:pw@localhost", "localhost:\u001b[1m");
+    await fc.assert(fc.asyncProperty(before, host, fc.integer({ min: 1024, max: 65535 }), after, async (lead, name, port, tail) => {
+      const text = `${lead}http://${name}${name.includes(":\u001b") ? "" : ":"}${port}${tail}`;
+      const named = (asked: number) => threadNamesLoopbackPort(asked, {
+        readTerminals: async () => [],
+        readPage: async () => ({ entries: [{ type: "activity", details: [{ output: text }] }], pagination: { hasPreviousPage: false } }),
+      });
+      await expect(named(port)).resolves.toBe(true);
+      await expect(named(port === 1024 ? 1025 : port - 1)).resolves.toBe(false);
+    // Encoded as JSON, the line break used to join the scheme: `\\nhttp://`.
+    }), { examples: [["Running at:\n", "localhost", 3000, ""]] });
+  });
 });
 
 describe("thread evidence", () => {
@@ -162,6 +179,36 @@ describe("owner link declarations", () => {
     await expect(services.declareLink(link(port))).rejects.toThrow("Nothing is listening");
   });
 
+  it("leaves a declaration the agent makes during the click alone", async () => {
+    const port = await listen(createServer());
+    let checks = 0;
+    let declared: ThreadService | undefined;
+    const services: FederationServices = owner({
+      threadExists: async () => {
+        // The click has found nothing declared and is about to declare the port.
+        checks += 1;
+        if (checks === 1) declared = await services.advertise(thread, { port, name: "Preview", protocol: "http", ttlSeconds: 60 });
+        return true;
+      },
+    });
+    const linked = await services.declareLink({ ...link(port), protocol: "https" });
+    expect(declared).toBeDefined();
+    expect(linked).toEqual(declared);
+    await expect(services.list(thread)).resolves.toEqual([declared]);
+  });
+
+  it("lets unused links give way at the declaration limit, never one in use", async () => {
+    const services = owner();
+    const ports = await Promise.all(Array.from({ length: 65 }, () => listen(createServer())));
+    const inUse = await services.declareLink(link(ports[0]!));
+    await services.lease("viewer", thread, inUse.serviceId);
+    for (const port of ports.slice(1)) await services.declareLink(link(port));
+    await expect(services.advertise(thread, { port: 4999, name: "Preview", protocol: "http" })).resolves.toMatchObject({ port: 4999 });
+    const listed = await services.list(thread);
+    expect(listed).toHaveLength(64);
+    expect(listed.map((service) => service.serviceId)).toContain(inUse.serviceId);
+  });
+
   it("keeps a link's declaration while a forward renews it, and leaves the agent's expiry alone", async () => {
     let now = 0;
     const port = await listen(createServer());
@@ -213,15 +260,19 @@ describe("viewer port choice", () => {
 it("checks a port without breaking the pipe of a server that writes on connect", async () => {
   const errors: Error[] = [];
   const closed: Array<Promise<unknown>> = [];
-  const port = await listen(createServer((socket) => {
+  const server = createServer((socket) => {
     socket.on("error", (error) => errors.push(error));
     closed.push(once(socket, "close"));
     setTimeout(() => {
       socket.write("banner\n");
       setTimeout(() => socket.end("ready\n"), 20);
     }, 20);
-  }).on("connection", (socket) => { socket.allowHalfOpen = true; }));
+  }).on("connection", (socket) => { socket.allowHalfOpen = true; });
+  const port = await listen(server);
+  const connected = once(server, "connection");
   await expect(loopbackPortAnswers("127.0.0.1", port, 1000)).resolves.toBe(true);
+  // The client side can hear of the connection first.
+  await connected;
   await Promise.all(closed);
   expect(closed).toHaveLength(1);
   expect(errors).toEqual([]);
@@ -262,6 +313,44 @@ describe("opening a link from another machine's thread", () => {
     expect(watched.services).toMatchObject([{ port, name: `Port ${port}` }]);
     expect(watched.forwards).toHaveLength(1);
     expect((await act("open_link", { url: `http://127.0.0.1:${port}/device?a=1` })).linkUrl).toBe(linkUrl);
+  });
+
+  it("opens two links to one port that are clicked together", async () => {
+    const port = await page();
+    const { act } = viewer(owner());
+    const opened = await Promise.all(["a", "b"].map((path) => act("open_link", { url: `http://localhost:${port}/${path}` })));
+    expect(await Promise.all(opened.map(async ({ linkUrl }) => await (await fetch(linkUrl!)).text()))).toEqual(["benign /a", "benign /b"]);
+    expect(new Set(opened.map(({ linkUrl }) => new URL(linkUrl!).port)).size).toBe(1);
+  });
+
+  it("shares one forward between threads that name the same server, until its owner ends it", async () => {
+    const port = await page();
+    const services = owner({ threadExists: async () => true });
+    const { act } = viewer(services);
+    const open = async (threadId = thread.threadId) => (await act("open_link", { url: `http://localhost:${port}/`, threadId })).linkUrl!;
+    const first = await open();
+    expect(await open("other-thread")).toBe(first);
+    // Withdrawn at the owner: the old forward is dead before its next renewal, and must not be handed out.
+    const [service] = await services.list(thread);
+    services.remove(thread, service!.serviceId);
+    const next = await open("other-thread");
+    expect(await (await fetch(next)).text()).toBe("benign /");
+  });
+
+  it("makes room for a new link by ending the longest unused one, and keeps those in use", async () => {
+    const { act } = viewer(owner());
+    const ports = await Promise.all(Array.from({ length: 18 }, () => page()));
+    const open = async (port: number) => (await act("open_link", { url: `http://localhost:${port}/` })).linkUrl!;
+    const urls = [await open(ports[0]!)];
+    // The oldest is in use: its browser connection stays open.
+    const browser = connect(Number(new URL(urls[0]!).port), "127.0.0.1");
+    cleanups.push(() => { browser.destroy(); });
+    await once(browser, "connect");
+    for (const port of ports.slice(1, 16)) urls.push(await open(port));
+    for (const port of ports.slice(16)) expect(await (await fetch(await open(port))).text()).toBe("benign /");
+    expect(await (await fetch(urls[0]!)).text()).toBe("benign /");
+    await expect(fetch(urls[1]!)).rejects.toThrow();
+    expect(await (await fetch(urls[15]!)).text()).toBe("benign /");
   });
 
   it("keeps serving while the window shows another thread, and ends with the window", async () => {

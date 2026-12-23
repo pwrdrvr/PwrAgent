@@ -39,7 +39,11 @@ export type ServiceRpc = {
 type Forward = {
   windowId: number; view: ServiceForward; rpc: ServiceRpc; server: Server;
   abort: AbortController; sockets: Set<Socket>; leaseId?: string;
-  renewal?: ReturnType<typeof setInterval>; renewing: boolean;
+  renewal?: ReturnType<typeof setInterval>; renewing?: Promise<void>;
+  /** Settles when the listener is up or the attempt failed; set as soon as it starts. */
+  ready?: Promise<unknown>;
+  /** Opened by a link click, not Forward Port: gives way at the limit while nothing uses it. */
+  fromLink: boolean; usedAt: number;
   /** 2 while the owner accepts windowed streams; drops to 1 for good on refusal. */
   version: 1 | 2;
   streams: Set<string>;
@@ -52,6 +56,9 @@ function unsupported(error: unknown): boolean {
 }
 
 const LOCAL_PROBE_MS = 250;
+const MAX_FORWARDS = 16;
+
+type ConnectOptions = { streams?: 1 | 2; openTcp?: OpenTcp; fromLink?: boolean };
 
 /**
  * Sign-in callbacks, allowed origins and hot reload name the service's own
@@ -114,25 +121,67 @@ export class FederationServiceForwarder {
   }
 
   /** `streams: 2` asks the owner for windowed streams and falls back to v1 when refused. */
-  async connect(windowId: number, service: ThreadService, rpc: ServiceRpc, options: { streams?: 1 | 2; openTcp?: OpenTcp } = {}): Promise<ServiceForward> {
-    const existing = this.list(windowId, service.ownerInstanceId, service).find((entry) => entry.service.serviceId === service.serviceId);
-    if (existing?.localPort === 0) throw new Error("Service connection is already pending.");
-    if (existing) return existing;
-    if (this.forwards.size >= 16) throw new Error("Local forwarding limit reached.");
+  async connect(windowId: number, service: ThreadService, rpc: ServiceRpc, options: ConnectOptions = {}): Promise<ServiceForward> {
+    const mine = [...this.forwards.values()].filter((entry) => entry.windowId === windowId
+      && entry.view.service.ownerInstanceId === service.ownerInstanceId);
+    const existing = mine.find((entry) => entry.view.service.serviceId === service.serviceId);
+    if (existing) {
+      if (!options.fromLink) existing.fromLink = false;
+      return await this.reuse(existing);
+    }
+    if (options.fromLink) {
+      // Another thread, or an earlier declaration, can name the same server. Its
+      // forward holds the server's own port number here, so share it while the
+      // owner still honors it, and give the number up when it does not.
+      const shared = mine.find(({ view }) => view.service.port === service.port && view.service.address === service.address);
+      if (shared) {
+        await shared.ready?.catch(() => undefined);
+        await this.renew(shared);
+        if (this.forwards.has(shared.view.forwardId)) return await this.reuse(shared);
+        return await this.connect(windowId, service, rpc, options);
+      }
+    }
+    if (this.forwards.size >= MAX_FORWARDS) {
+      const idle = [...this.forwards.values()].filter((entry) => entry.fromLink && entry.view.localPort > 0 && !entry.sockets.size)
+        .sort((left, right) => left.usedAt - right.usedAt)[0];
+      if (!idle) throw new Error("Local forwarding limit reached. Stop a forward under Ports, or close its window.");
+      this.cleanup(idle);
+    }
+    const forward = this.createForward(windowId, service, rpc, options);
+    const started = this.start(forward, options.openTcp);
+    // A second click on the port meanwhile joins this attempt.
+    forward.ready = started;
+    return await started;
+  }
+
+  private async reuse(forward: Forward): Promise<ServiceForward> {
+    await forward.ready;
+    forward.usedAt = Date.now();
+    return { ...forward.view };
+  }
+
+  private createForward(windowId: number, service: ThreadService, rpc: ServiceRpc, options: ConnectOptions): Forward {
     const version = options.streams === 2 && rpc.notify && rpc.sendServiceData ? 2 : 1;
     const frameBytes = this.options.streamFrameBytes ?? SERVICE_STREAM_FRAME_BYTES;
     const server = createServer({ allowHalfOpen: true, highWaterMark: version === 2 ? 2 * frameBytes : 32 * 1024, pauseOnConnect: true });
     const forward: Forward = {
       windowId, view: { forwardId: randomUUID(), service, localPort: 0, sentBytes: 0, receivedBytes: 0 },
-      rpc, server, abort: new AbortController(), sockets: new Set(), renewing: false, version, streams: new Set(),
+      rpc, server, abort: new AbortController(), sockets: new Set(), version, streams: new Set(),
+      fromLink: options.fromLink === true, usedAt: Date.now(),
     };
     this.forwards.set(forward.view.forwardId, forward);
+    return forward;
+  }
+
+  private async start(forward: Forward, openTcp?: OpenTcp): Promise<ServiceForward> {
+    const { windowId, rpc, server, view: { service } } = forward;
     server.maxConnections = SERVICE_MAX_PEER_STREAMS;
     server.on("connection", (socket) => {
       socket.on("error", () => { /* pump owns the surfaced error and cleanup */ });
       if (forward.abort.signal.aborted || forward.sockets.size >= SERVICE_MAX_PEER_STREAMS) { socket.destroy(); return; }
       forward.sockets.add(socket);
-      void this.startStream(forward, socket, options.openTcp);
+      forward.usedAt = Date.now();
+      void this.startStream(forward, socket, openTcp);
     });
     try {
       // Do not abort this request locally: a late lease result must be explicitly
@@ -214,9 +263,12 @@ export class FederationServiceForwarder {
     }
   }
 
-  private async renew(forward: Forward): Promise<void> {
-    if (forward.renewing || forward.abort.signal.aborted) return;
-    forward.renewing = true;
+  private renew(forward: Forward): Promise<void> {
+    return forward.renewing ??= this.requestRenewal(forward).finally(() => { forward.renewing = undefined; });
+  }
+
+  private async requestRenewal(forward: Forward): Promise<void> {
+    if (forward.abort.signal.aborted) return;
     try {
       if (forward.version === 2) {
         try {
@@ -231,7 +283,6 @@ export class FederationServiceForwarder {
       await forward.rpc.request({ method: METHODS.renew, params: { leaseId: forward.leaseId }, timeoutMs: 5000,
         signal: forward.abort.signal, singleFlightKey: `${METHODS.renew}:${forward.leaseId}` });
     } catch { this.cleanup(forward); }
-    finally { forward.renewing = false; }
   }
 
   private async startStream(forward: Forward, socket: Socket, openTcp?: OpenTcp) {

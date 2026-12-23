@@ -67,11 +67,19 @@ need to declare anything. Path, query, and fragment are kept.
    an existing declaration, or asks for an update.
 4. `localhost` tries `127.0.0.1`, then `::1`, where some dev servers listen alone.
 
-A declaration made this way expires an hour after its last live forward. One the
-agent made keeps the agent's expiry. A peer that shares this machine's
+A declaration made this way expires an hour after its last live forward, and at
+the declaration limit an unused one gives way. One the agent made keeps the
+agent's name and expiry, even when the agent makes it during the click. A peer that shares this machine's
 `machineId`, and is not an Outpost, shares its loopback, so the link opens as
 written. When a link cannot be forwarded, the thread says why and offers **Open
 Here Anyway**, for example for a tunnel the operator runs.
+
+Several links to one server share one forward per window, also across threads:
+that forward already holds the server's port number here. A link checks that the
+owner still honors a forward from another thread before it uses it. A window's
+forwards outlive a thread switch, so at the limit of 16 a new link ends the
+forward that a link opened and that has gone unused the longest. It never ends
+one with an open connection, or one from **Forward Port**.
 
 Every forward listens on the service's own port number when nothing on the
 viewer answers there on `127.0.0.1` or `::1`, so sign-in callbacks, allowed

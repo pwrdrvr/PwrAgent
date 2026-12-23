@@ -8,7 +8,11 @@ export const SERVICE_MIN_PORT = 1024;
 /** Older transcript pages the owner reads before it gives up on finding a link. */
 const LINK_EVIDENCE_MAX_PAGES = 10;
 
-const LOOPBACK_URL = /\bhttps?:\/\/(?:(?:[a-z0-9-]+\.)*localhost|127\.0\.0\.1|\[::1\]):(\d{1,5})(?!\d)/giu;
+/** An HTTP(S) URL up to its port. No `\b`: text can run into a URL, as in `url=http://…`. */
+const URL_WITH_PORT = /https?:\/\/(?:[^\s/?#"'`<>\\[\]]*@)?(?:\[[0-9a-f:.]+\]|[^\s/?#"'`<>\\@:[\]]+):(\d{1,5})(?!\d)/giu;
+/** Colors, as dev servers print them inside a URL: `localhost:\u001b[1m5173`. */
+// eslint-disable-next-line no-control-regex
+const SGR = /\u001b\[[0-9;:]*m/gu;
 
 /** The endpoint an HTTP(S) loopback URL names, or undefined for any other URL. */
 export function parseServiceLink(url: unknown): ServiceLink | undefined {
@@ -51,10 +55,17 @@ export function forwardedLinkUrl(url: string, localPort: number): string {
 
 /** Whether `text` spells out an HTTP(S) loopback URL on `port`. */
 export function namesLoopbackPort(text: string, port: number): boolean {
-  for (const match of text.matchAll(LOOPBACK_URL)) {
-    if (Number(match[1]) === port) return true;
+  for (const [url, digits] of text.replace(SGR, "").matchAll(URL_WITH_PORT)) {
+    if (Number(digits) === port && parseServiceLink(url)) return true;
   }
   return false;
+}
+
+/** Whether any string in `value` names the port. Encoded as JSON, a line break would join the URL after it. */
+function valueNamesPort(value: unknown, port: number): boolean {
+  if (typeof value === "string") return namesLoopbackPort(value, port);
+  if (!value || typeof value !== "object") return false;
+  return Object.values(value).some((child) => valueNamesPort(child, port));
 }
 
 type TranscriptPage = {
@@ -75,7 +86,7 @@ export async function threadNamesLoopbackPort(port: number, sources: {
   let before: string | undefined;
   for (let page = 0; page < LINK_EVIDENCE_MAX_PAGES; page += 1) {
     const { entries, pagination } = await sources.readPage(before);
-    if (entries.some((entry) => entry.role !== "user" && namesLoopbackPort(JSON.stringify(entry), port))) return true;
+    if (entries.some((entry) => entry.role !== "user" && valueNamesPort(entry, port))) return true;
     if (!pagination.hasPreviousPage || !pagination.previousCursor || pagination.previousCursor === before) return false;
     before = pagination.previousCursor;
   }
