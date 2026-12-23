@@ -58,6 +58,7 @@ export type ReadFactoryStateToolArgs = {
   repository?: string;
   includeTodos?: boolean;
   includeBacklog?: boolean;
+  includeFleet?: boolean;
   refresh?: boolean;
   limit?: number;
 };

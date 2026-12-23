@@ -31,6 +31,7 @@ import { getThreadTodoService } from "../thread-todos/thread-todo-runtime";
 import {
   createFactoryAgentToolsHandler,
   resolveFactoryPrReviewCoverage,
+  type FactoryAgentToolsDeps,
   type FactoryDispatchThreadResult,
   type FactoryOwningThreadReviewResult,
 } from "./factory-agent-tools-service";
@@ -62,6 +63,7 @@ export interface WireOwnerFactoryToolsOptions {
   readPublicationAuthority?: ConditionalMergeCoordinatorPorts["readPublicationAuthority"];
   factoryLeaseHeld?: () => boolean;
   getDeliveryLoop?: () => FactoryDeliveryLoopRuntime | undefined;
+  readFleet?: FactoryAgentToolsDeps["readFleet"];
   mcpGateway?: Pick<McpConnectionGatewayService, "peekConnectionDiscovery">;
   factoryAutopilotLanding?: FactoryAutopilotLanding;
   readRiskAutomation?: (projectKey: string, threadRef: string) =>
@@ -827,6 +829,7 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
         return [];
       }
     },
+    ...(options.readFleet ? { readFleet: options.readFleet } : {}),
     listAutopilotRuns: (projectKey) => factoryAutopilot ? factoryAutopilot.engine.listRuns(projectKey, 50) : [],
     ...riskPorts,
     assessRisk,

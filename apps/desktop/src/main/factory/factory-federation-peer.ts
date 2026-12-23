@@ -81,7 +81,7 @@ const VALID_OVERRIDES = new Set<FactoryAdvanceLocalStepOverrideKind>([
   "commit_only",
 ]);
 
-function assertObject(raw: unknown, label: string): Record<string, unknown> {
+export function assertObject(raw: unknown, label: string): Record<string, unknown> {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new Error(`${label} must be an object.`);
   }
@@ -100,7 +100,7 @@ function assertRecord(raw: unknown, label: string): Record<string, unknown> {
   return record;
 }
 
-function readBoundedString(
+export function readBoundedString(
   value: unknown,
   field: string,
   maxLength: number,
@@ -852,14 +852,14 @@ function readRepositoryKey(value: unknown): string {
   return repositoryKey;
 }
 
-function readCount(value: unknown, field: string): number {
+export function readCount(value: unknown, field: string): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
     throw new Error(`${field} must be a whole number of zero or more.`);
   }
   return value;
 }
 
-function readBudgetUsd(value: unknown, field: string): number {
+export function readBudgetUsd(value: unknown, field: string): number {
   if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > MAX_FACTORY_FLEET_BUDGET_USD) {
     throw new Error(`${field} must be from 0 to ${MAX_FACTORY_FLEET_BUDGET_USD}.`);
   }
@@ -880,22 +880,30 @@ export function validateFactoryPeerStatusRequest(raw: unknown): FactoryPeerStatu
   };
 }
 
-export function validateFactoryFleetWorkflow(raw: unknown): FactoryFleetWorkflow {
-  const record = assertRecord(raw, "Factory fleet workflow");
-  if (!Array.isArray(record.grants) || record.grants.some((grant) => !factorySetupGrants.includes(grant as never))) {
+export function readSetupGrants(value: unknown): FactorySetupGrant[] {
+  if (!Array.isArray(value) || value.some((grant) => !factorySetupGrants.includes(grant as never))) {
     throw new Error(`grants must be a list of: ${factorySetupGrants.join(", ")}.`);
   }
-  if (!Array.isArray(record.members) || record.members.length > MAX_FACTORY_FLEET_MEMBERS) {
-    throw new Error(`members must be an array of at most ${MAX_FACTORY_FLEET_MEMBERS} instance ids.`);
+  return factorySetupGrants.filter((grant) => (value as FactorySetupGrant[]).includes(grant));
+}
+
+/** One order, so two machines never hold different copies of the same revision. */
+export function readInstanceIds(value: unknown, field: string, max = MAX_FACTORY_FLEET_MEMBERS): string[] {
+  if (!Array.isArray(value) || value.length > max) {
+    throw new Error(`${field} must be an array of at most ${max} instance ids.`);
   }
+  return [...new Set(value.map((id) => readBoundedString(id, field, 200)!))].sort();
+}
+
+export function validateFactoryFleetWorkflow(raw: unknown): FactoryFleetWorkflow {
+  const record = assertRecord(raw, "Factory fleet workflow");
   return {
     repositoryKey: readRepositoryKey(record.repositoryKey),
     revision: readCount(record.revision, "revision"),
     updatedAt: readCount(record.updatedAt, "updatedAt"),
     updatedByInstanceId: readBoundedString(record.updatedByInstanceId, "updatedByInstanceId", 200)!,
-    // One order, so two machines never hold different copies of the same revision.
-    members: [...new Set(record.members.map((id) => readBoundedString(id, "members", 200)!))].sort(),
-    grants: factorySetupGrants.filter((grant) => (record.grants as FactorySetupGrant[]).includes(grant)),
+    members: readInstanceIds(record.members, "members"),
+    grants: readSetupGrants(record.grants),
     dailyBudgetUsd: readBudgetUsd(record.dailyBudgetUsd, "dailyBudgetUsd"),
   };
 }

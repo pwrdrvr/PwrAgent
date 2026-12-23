@@ -22,6 +22,7 @@ import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { FactoryPolicy, FactoryPrMergeableState, FactoryRun } from "@pwragent/shared/factory-autopilot";
+import type { FactoryFleetSnapshot } from "@pwragent/shared/factory-fleet";
 import { sensitiveKind, type FactoryRiskAssessment, type LandingRisk } from "@pwragent/shared/factory-landing-risk";
 import {
   classifyFactoryQueueBucket,
@@ -70,6 +71,7 @@ import type { PwrAgentFactoryHandler } from "../agent-tools/pwragent-factory-age
 import { FACTORY_PR_PRESET } from "../openai-decisions/factory-pr-assessment";
 import { openFindingCount } from "../pr-status/pr-review-offer-coordinator";
 import { factoryChangePaths, type GithubPrLiveSnapshot } from "./factory-autopilot-live-pr";
+import { factoryFleetAgentView } from "./factory-fleet-agent-view";
 import { createFactoryRiskAssessor, type FactoryRiskPorts } from "./factory-risk-assessment";
 import type { ConditionalMergeCoordinator } from "./factory-conditional-merge-coordinator";
 import { selectFactoryReviewTarget, type FactoryReviewTarget } from "./factory-review-target";
@@ -419,6 +421,8 @@ export interface FactoryAgentToolsDeps extends FactoryRiskPorts {
     | Pick<FactoryAutopilotGuardState, "handsOff" | "mergeHeld" | "forgeAutomationPaused">;
   listProjectTodos?: (projectKey: string, repositoryKey?: string) => Promise<ThreadTodo[]>;
   listAutopilotRuns?: (projectKey: string) => FactoryRun[];
+  /** The machines of one repository: who coordinates, who accepts work and what holds the rest. */
+  readFleet?: (repositoryKey: string) => Promise<FactoryFleetSnapshot>;
   readGithubCompare?: (params: {
     repository: string;
     reviewedHeadSha: string;
@@ -1056,7 +1060,8 @@ export function createFactoryAgentToolsHandler(
     }
 
     const limit = Math.min(args.limit ?? MAX_LISTED_PRS, MAX_LISTED_PRS);
-    const [projection, policy, todos] = await Promise.all([
+    const fleetKey = args.includeFleet ? active.repositoryKey : undefined;
+    const [projection, policy, todos, fleet] = await Promise.all([
       deps.readProject({
         projectKey: active.key,
         repository: active.origin.repository,
@@ -1067,6 +1072,13 @@ export function createFactoryAgentToolsHandler(
       (args.includeTodos !== false || args.includeBacklog !== false) && deps.listProjectTodos
         ? deps.listProjectTodos(active.key, active.repositoryKey).catch(() => [])
         : Promise.resolve([]),
+      // The machine view is extra. A failed read must not hide the board.
+      fleetKey && deps.readFleet
+        ? deps.readFleet(fleetKey).then(
+          (snapshot) => factoryFleetAgentView(snapshot, fleetKey, now),
+          () => ({ error: "The machines of this project could not be read." }),
+        )
+        : Promise.resolve(undefined),
     ]);
     const runs = deps.listAutopilotRuns ? deps.listAutopilotRuns(active.key) : [];
     const runByPr = new Map<number, FactoryRun>();
@@ -1281,6 +1293,7 @@ export function createFactoryAgentToolsHandler(
         lanes,
         ...(decisionTodos !== undefined ? { todos: decisionTodos } : {}),
         ...(backlogTodos !== undefined ? { backlog: backlogTodos } : {}),
+        ...(fleet ? { fleet } : {}),
         focus: focus?.view === "factory" ? focus.factory : undefined,
       },
     };

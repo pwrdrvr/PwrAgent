@@ -55,6 +55,7 @@ import {
   FACTORY_ADMISSION_CHANNEL,
   FACTORY_AUTOPILOT_CHANNEL,
   FACTORY_DELIVERY_LOOP_CHANNEL,
+  FACTORY_FLEET_CHANNEL,
   FACTORY_LINEAR_SCOPE_OPTIONS_CHANNEL,
   FACTORY_ATLASSIAN_SCOPE_OPTIONS_CHANNEL,
   FACTORY_LANDING_CHANNEL,
@@ -108,6 +109,7 @@ const channels = [
   FACTORY_ADMISSION_CHANNEL,
   FACTORY_AUTOPILOT_CHANNEL,
   FACTORY_DELIVERY_LOOP_CHANNEL,
+  FACTORY_FLEET_CHANNEL,
   FACTORY_LINEAR_SCOPE_OPTIONS_CHANNEL,
   FACTORY_ATLASSIAN_SCOPE_OPTIONS_CHANNEL,
   FACTORY_LANDING_CHANNEL,
@@ -200,6 +202,7 @@ export function registerFactoryIpcHandlers(
   deliveryLoop?: false | ((request: unknown) => Promise<unknown>),
   readLinearScopeOptions?: false | ((teamKey?: unknown) => Promise<unknown>),
   readAtlassianScopeOptions?: false | ((site?: unknown) => Promise<unknown>),
+  fleet?: false | ((request: unknown) => Promise<unknown>),
 ): void {
   disposeFactoryIpcHandlers();
   ipcMain.handle(FACTORY_OPEN_WINDOW_CHANNEL, (event) => {
@@ -274,6 +277,13 @@ export function registerFactoryIpcHandlers(
     }
     if (!deliveryLoop) throw new Error("Factory delivery loop requires an active owner profile.");
     return deliveryLoop(request);
+  });
+  ipcMain.handle(FACTORY_FLEET_CHANNEL, (event, request: unknown) => {
+    if (!isLocalFactoryOperator(event)) {
+      throw new Error("Factory machines are available to this profile's local operator.");
+    }
+    if (!fleet) throw new Error("Factory machines require an active owner profile.");
+    return fleet(request);
   });
   ipcMain.handle(FACTORY_LINEAR_SCOPE_OPTIONS_CHANNEL, (event, teamKey?: unknown) => {
     if (!isLocalFactoryOperator(event)) {

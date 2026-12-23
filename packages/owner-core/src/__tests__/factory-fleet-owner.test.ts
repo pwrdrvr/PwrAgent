@@ -81,6 +81,8 @@ function makeNetwork() {
         await Promise.resolve();
         node.state = "availability" in patch
           ? { ...node.state, availability: patch.availability }
+          : "enrollment" in patch
+          ? { ...node.state, enrollment: patch.enrollment ?? undefined }
           : { ...node.state, fleet: { ...node.state.fleet, [patch.fleetRecord.workflow.repositoryKey]: patch.fleetRecord } };
       },
       findCheckout: async (_key, ownerKey) => node.checkout && (!ownerKey || ownerKey === node.checkout)
@@ -197,6 +199,29 @@ describe("one shared project across machines", () => {
     expect(result.hosts.find((host) => host.instanceId === M5)).toMatchObject({ ok: false });
     expect(net.at(M5).writes).toBe(0);
     expect(net.at(M5).settings.size).toBe(0);
+    expect(net.limit(M5)).toBe(0);
+  });
+
+  it("joins a project that was offered earlier as soon as its owner enrolls the machine", async () => {
+    const net = makeNetwork();
+    const enrollment = net.at(M5).state.enrollment!;
+    net.at(M5).state = {};
+    await net.setUp(M4);
+    expect(net.limit(M4)).toBe(15);
+    await net.at(M5).owner.setEnrollment(enrollment, [REPO]);
+    await net.quiet();
+    expect(net.at(M5).state.fleet?.[REPO]?.ownerProjectKey).toBe("directory:/Users/m5/src/widget");
+    expect(net.at(M5).settings).toEqual(new Set(["track_project", "pr_late", "semi_auto"]));
+    expect([M4, M2, M5].map((id) => net.limit(id))).toEqual([10, 10, 10]);
+  });
+
+  it("stops the budget when its owner ends enrollment, and nothing else can bring it back", async () => {
+    const net = makeNetwork();
+    await net.setUp(M4);
+    await net.at(M5).owner.setEnrollment(null);
+    await net.quiet();
+    expect(net.limit(M5)).toBe(0);
+    await net.setUp(M4, { dailyBudgetUsd: 60 });
     expect(net.limit(M5)).toBe(0);
   });
 

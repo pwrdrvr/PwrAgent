@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   FACTORY_MERGE_PR_CHANNEL, FACTORY_READY_PR_CHANNEL, FACTORY_PROJECTS_BATCH_CHANNEL,
   FACTORY_AUTOPILOT_CHANNEL, FACTORY_DELIVERY_LOOP_CHANNEL, FACTORY_LANDING_CHANNEL, FACTORY_OPEN_THREAD_CHANNEL, FACTORY_OPEN_WINDOW_CHANNEL, FACTORY_PROJECT_READ_CHANNEL, FACTORY_PROJECTS_CHANNEL, FACTORY_UI_COMMAND_RESULT_CHANNEL,
-  FACTORY_READ_FEDERATION_POLICIES_CHANNEL, FACTORY_SET_PEER_AUTOPILOT_MODE_CHANNEL, FACTORY_SET_REFINERY_HOST_CHANNEL,
+  FACTORY_FLEET_CHANNEL, FACTORY_READ_FEDERATION_POLICIES_CHANNEL, FACTORY_SET_PEER_AUTOPILOT_MODE_CHANNEL, FACTORY_SET_REFINERY_HOST_CHANNEL,
   FACTORY_OPEN_SETTINGS_CHANNEL, FACTORY_READ_SETTINGS_RETURN_CHANNEL,
   FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL, FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL, FACTORY_SETTINGS_RESTORE_READY_CHANNEL,
 } from "../../shared/ipc";
@@ -319,6 +319,23 @@ it("limits Factory Federation v2 policy and Refinery controls to local operator 
     invoke(channel, local, { repositoryKey: "github.com/pwrdrvr/pwragent" });
     expect(handler).toHaveBeenCalledTimes(2);
   }
+});
+
+it("takes commands for the machines of a project only from a local operator window", () => {
+  const fleet = vi.fn(async () => ({ ok: true }));
+  registerFactoryIpcHandlers(
+    { readFactoryProject: read, listFactoryProjects: list },
+    undefined, undefined, undefined, undefined, undefined, undefined, fleet,
+  );
+  const local = windowFrame(WINDOW_KIND_MAIN);
+  const factory = windowFrame(WINDOW_KIND_FACTORY);
+  for (const denied of [windowFrame(WINDOW_KIND_MAIN, true), windowFrame(WINDOW_KIND_FACTORY, true), { ...factory, senderFrame: {} }]) {
+    expect(() => invoke(FACTORY_FLEET_CHANNEL, denied, { action: "end_enrollment" })).toThrow("local operator");
+  }
+  expect(fleet).not.toHaveBeenCalled();
+  invoke(FACTORY_FLEET_CHANNEL, local, { action: "read", repositoryKeys: [] });
+  invoke(FACTORY_FLEET_CHANNEL, factory, { action: "end_enrollment" });
+  expect(fleet.mock.calls).toEqual([[{ action: "read", repositoryKeys: [] }], [{ action: "end_enrollment" }]]);
 });
 
 it("I5: Back to Factory tells an already-open Factory window its place is ready, after raising it", () => {

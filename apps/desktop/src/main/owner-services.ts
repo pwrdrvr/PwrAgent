@@ -12,6 +12,7 @@ import { factoryOpenPrAuthority, resolveEffectiveProjectWorkflow } from "@pwrage
 import { createFactoryRemoteDispatch } from "./factory/factory-peer-dispatch";
 import { createFactoryDispatchHost } from "./factory/factory-dispatch-host";
 import { createDesktopFactoryFleet } from "./factory/factory-fleet-wiring";
+import { createFactoryFleetCommands } from "./factory/factory-fleet-command";
 import type { FactoryFleetOwner } from "@pwragent/owner-core/factory-fleet-owner";
 import { wireFactoryWorktreePool } from "./factory/factory-worktree-pool-owner";
 import { factoryPoolBranchName } from "./factory/factory-worktree-pool-git";
@@ -1812,6 +1813,18 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     now: Date.now,
     onError: (message, error) => mainLog.warn(message, { error: error instanceof Error ? error.message : String(error) }),
   });
+  const factoryFleetCommands = createFactoryFleetCommands({
+    fleet: factoryFleet,
+    readFactory: () => getDesktopConfigStore().read("factory"),
+    readSetup: readLaunchSetup,
+    localRepositoryKeys: async () => (await service.listFactoryProjects())
+      .flatMap((project) => project.repositoryKey ? [project.repositoryKey] : []),
+    localInstanceId: () => federationRuntime.knownLocalInstanceId(),
+    isContainedOutpost: (instanceId) => (instanceId === federationRuntime.knownLocalInstanceId()
+      ? federationRuntime.localPlacementHostInfo().effectiveRole
+      : federationRuntime.listFactoryPlacementPeers().find((peer) => peer.instanceId === instanceId)?.effectiveRole
+    ) === "contained",
+  });
   service.onFactoryRefineryChange = (repositoryKey) => factoryFleet.runBudgets(repositoryKey);
   ownerSubscriptions.add(() => {
     service.onFactoryRefineryChange = undefined;
@@ -1852,6 +1865,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     decisionHandler,
     factoryAutopilot,
     getDeliveryLoop: () => factoryDeliveryLoop,
+    readFleet: async (repositoryKey) => await factoryFleet.snapshot([repositoryKey]),
     mcpGateway,
     factoryAutopilotLanding: factoryAutopilotLandingRef,
     recordTerminalPrLifecycle,
@@ -2835,6 +2849,7 @@ wireOwnerRendererEvents();
     factoryStanding: factoryCommands?.factoryStanding,
     factoryAutopilot,
     factoryDeliveryLoop,
+    factoryFleet: factoryFleetCommands,
     factoryWorkItemDag,
     prewarm: prewarmInitialThreadList,
     onConfigPatchWritten: async (patch: DesktopSettingsConfigPatch) => {

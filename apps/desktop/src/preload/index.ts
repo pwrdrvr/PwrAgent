@@ -173,7 +173,7 @@ import {
 } from "../shared/native-voice";
 import { USAGE_ACTIVITY_ANALYZE_CHANNEL } from "../shared/ipc";
 import {
-  FACTORY_ADMISSION_CHANNEL, FACTORY_AUTOPILOT_CHANNEL, FACTORY_DELIVERY_LOOP_CHANNEL, FACTORY_LINEAR_SCOPE_OPTIONS_CHANNEL, FACTORY_ATLASSIAN_SCOPE_OPTIONS_CHANNEL,
+  FACTORY_ADMISSION_CHANNEL, FACTORY_AUTOPILOT_CHANNEL, FACTORY_DELIVERY_LOOP_CHANNEL, FACTORY_FLEET_CHANNEL, FACTORY_LINEAR_SCOPE_OPTIONS_CHANNEL, FACTORY_ATLASSIAN_SCOPE_OPTIONS_CHANNEL,
   FACTORY_LANDING_CHANNEL, FACTORY_OPEN_THREAD_CHANNEL, FACTORY_READ_STAGE_HISTORY_CHANNEL,
   FACTORY_MERGE_PR_CHANNEL,
   FACTORY_LIST_SNOOZES_CHANNEL,
@@ -3330,6 +3330,10 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(FACTORY_ADMISSION_CHANNEL, request),
   factoryAutopilot: async <C extends FactoryAutopilotCommand>(request: C): Promise<FactoryAutopilotCommandResult<C>> =>
     await ipcRenderer.invoke(FACTORY_AUTOPILOT_CHANNEL, request),
+  factoryFleet: (
+    request: import("@pwragent/shared/factory-fleet").FactoryFleetCommand,
+  ): Promise<import("@pwragent/shared/factory-fleet").FactoryFleetCommandResult> =>
+    ipcRenderer.invoke(FACTORY_FLEET_CHANNEL, request),
   factoryDeliveryLoop: async (request: FactoryDeliveryLoopCommand): Promise<FactoryDeliveryLoopSnapshot> =>
     await ipcRenderer.invoke(FACTORY_DELIVERY_LOOP_CHANNEL, request),
   readFactoryLinearScopeOptions: async (teamKey?: string): Promise<FactoryLinearScopeOptions> =>

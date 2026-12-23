@@ -381,4 +381,55 @@ describe("Director Voice Morning Decision Queue integration", () => {
     expect(queue.needsYou.find((item) => item.number === 603)?.reason).toBe("touches policy");
     expect(queue.backgroundCount).toBe(2);
   });
+
+  it("adds the project's machines only on request, and keeps the board when they cannot be read", async () => {
+    const readFleet = vi.fn(async () => ({
+      readAt: 1_800_000_000_000,
+      hosts: [{
+        instanceId: "pwr_worker", label: "Worker", isLocal: false, isContainedOutpost: false,
+        reach: "disconnected" as const, reachDetail: "The machine is not connected.",
+      }],
+      projects: [],
+    }));
+    const handler = createFactoryAgentToolsHandler({
+      listProjects: async () => [project],
+      readProject: async () => ({
+        projectKey: PROJECT_KEY,
+        authority: { source: "local_owner_github", observedAt: 1_800_000_000_000 },
+        inventory: "observed",
+        repository: { host: "github.com", id: "R_aster", owner: "northwind-labs", name: "aster" },
+        truncated: false,
+        pullRequests: [],
+      }),
+      readPolicy: async () => defaultFactoryPolicy({ ref: "refs/remotes/origin/main", commitOid: BASE_SHA, found: true }),
+      readFleet,
+      readFocus: () => undefined,
+      sendUiCommand: vi.fn(),
+      readGuards: async () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
+      resolveDecisionAuthority: vi.fn(),
+      invokeFactoryAssessment: vi.fn(),
+      dispatchFollowUp: vi.fn(),
+      mergePullRequest: vi.fn(),
+    });
+    const read = async (includeFleet?: boolean) => {
+      const response = await handler({
+        operation: "read_factory_state",
+        context: { now: 1_800_000_000_000 },
+        args: { projectKey: PROJECT_KEY, ...(includeFleet === undefined ? {} : { includeFleet }) },
+      });
+      if (!response.ok) throw new Error("The read failed.");
+      return response.data;
+    };
+
+    expect(await read()).not.toHaveProperty("fleet");
+    expect(readFleet).not.toHaveBeenCalled();
+    expect(await read(true)).toMatchObject({
+      fleet: { machines: [{ instanceId: "pwr_worker", reach: "disconnected", reachDetail: "The machine is not connected." }] },
+    });
+    expect(readFleet).toHaveBeenCalledWith(project.repositoryKey);
+    readFleet.mockRejectedValueOnce(new Error("offline"));
+    const failed = await read(true);
+    expect(failed).toHaveProperty("lanes");
+    expect(failed.fleet).toEqual({ error: "The machines of this project could not be read." });
+  });
 });

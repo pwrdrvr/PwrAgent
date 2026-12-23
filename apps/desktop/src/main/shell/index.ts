@@ -1453,6 +1453,7 @@ function wireOwnerBoundIpcHandlers(ownerServices: OwnerServices): void {
     ownerServices.factoryDeliveryLoop
       ? (site) => ownerServices.factoryDeliveryLoop!.readAtlassianScopeOptions(site)
       : false,
+    (request) => ownerServices.factoryFleet.command(request),
   );
   registerAgentIpcHandlers();
   registerThreadTodoIpcHandlers(ownerServices.queues.events);

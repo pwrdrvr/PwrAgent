@@ -15,6 +15,8 @@ import {
   type FactoryFleetRecord,
   type FactoryFleetSnapshot,
   type FactoryFleetWorkflow,
+  type FactoryFleetWorkflowInput,
+  type FactoryFleetWorkflowResult,
   type FactoryPeerConfigureRequest,
   type FactoryPeerConfigureResponse,
   type FactoryPeerStatusRequest,
@@ -60,7 +62,12 @@ export interface FactoryFleetOwnerPorts {
   /** Undefined until this instance has a Federation identity. */
   local(): (FactoryFleetPeer & { instanceId: string }) | undefined;
   readState(): FactoryFleetState;
-  write(patch: { availability: FactoryAvailabilityPlan } | { fleetRecord: FactoryFleetRecord }): Promise<void>;
+  write(
+    patch:
+      | { availability: FactoryAvailabilityPlan }
+      | { fleetRecord: FactoryFleetRecord }
+      | { enrollment: FactoryFleetEnrollment | null },
+  ): Promise<void>;
   /** The checkout that carries out the workflow. With `ownerProjectKey`, that one or none. */
   findCheckout(
     repositoryKey: string, ownerProjectKey?: string,
@@ -88,24 +95,6 @@ export interface FactoryFleetOwnerPorts {
   configurePeer(instanceId: string, request: FactoryPeerConfigureRequest): Promise<FactoryPeerConfigureResponse>;
   now(): number;
   onError(message: string, error: unknown): void;
-}
-
-export interface FactoryFleetWorkflowInput {
-  repositoryKey: string;
-  members: string[];
-  grants: FactorySetupGrant[];
-  dailyBudgetUsd: number;
-  /** The version the operator was looking at. Absent when there was none. */
-  expectedKey?: string;
-  /** Machines to drop without their answer. They may still spend their share until they reconnect or the day ends. */
-  forget?: string[];
-}
-
-export interface FactoryFleetWorkflowResult {
-  ok: boolean;
-  detail?: string;
-  workflow?: FactoryFleetWorkflow;
-  hosts: { instanceId: string; label: string; ok: boolean; detail?: string }[];
 }
 
 const STATUS_CONCURRENCY = 4;
@@ -475,8 +464,9 @@ export function createFactoryFleetOwner(ports: FactoryFleetOwnerPorts) {
       if (order < 0 || (member && !project?.share?.usd)) {
         const answer = await ports.configurePeer(instanceId, { operation: "workflow", workflow }).catch(() => undefined);
         if (!answer?.ok) {
-          // It never had this project, and still does not: nothing is spent there for it.
-          return answer && !theirs && !member ? undefined : silent(instanceId);
+          // Only a stored workflow can carry a share. A machine that has none and just refused one holds nothing,
+          // so an owner who has not enrolled it yet does not stop the others. "stale" means one arrived meanwhile.
+          return answer && !theirs && answer.reason !== "stale" ? undefined : silent(instanceId);
         }
         project = answer.project;
       }
@@ -578,22 +568,50 @@ export function createFactoryFleetOwner(ports: FactoryFleetOwnerPorts) {
     };
   }
 
-  /** Brings a machine that just connected and this one to the same workflows. */
-  async function syncPeer(instanceId: string): Promise<void> {
+  /**
+   * The local operator's permission for managers. Null takes it back.
+   *
+   * Only code on this machine may call this: `configure` has no way to reach it.
+   * `repositoryKeys` are this machine's projects. Managers may have offered a workflow for them before.
+   */
+  async function setEnrollment(
+    enrollment: FactoryFleetEnrollment | null, repositoryKeys: readonly string[] = [],
+  ): Promise<void> {
+    await serialize("enrollment", async () => await ports.write({ enrollment }));
+    const known = Object.keys(ports.readState().fleet ?? {});
+    // The workflow may have arrived before this machine allowed any of it.
+    if (enrollment) await mapLimited(known, async (repositoryKey) => await applySettings(repositoryKey, true));
+    for (const repositoryKey of known) runBudgets(repositoryKey);
+    await mapLimited(
+      ports.peers().filter((peer) => isManager(peer.instanceId)),
+      async (peer) => await syncPeer(peer.instanceId, repositoryKeys, true),
+    );
+  }
+
+  /**
+   * Brings a machine that just connected and this one to the same workflows.
+   *
+   * `announce` sends an equal workflow again, so a coordinator reads this machine and divides the budget anew.
+   */
+  async function syncPeer(
+    instanceId: string, alsoRepositoryKeys: readonly string[] = [], announce = false,
+  ): Promise<void> {
     const peer = ports.peers().find((entry) => entry.instanceId === instanceId);
     const fleet = ports.readState().fleet ?? {};
-    const repositoryKeys = Object.keys(fleet).slice(0, MAX_FACTORY_FLEET_REPOSITORIES);
+    const repositoryKeys = [...new Set([...Object.keys(fleet), ...alsoRepositoryKeys])]
+      .slice(0, MAX_FACTORY_FLEET_REPOSITORIES);
     if (!peer || peer.isContainedOutpost || !repositoryKeys.length) return;
     const read = await readPeer(instanceId, { repositoryKeys });
     if (read.reach !== "ready") return;
     await mapLimited(repositoryKeys, async (repositoryKey) => {
       const ours = recordFor(repositoryKey)?.workflow;
       const theirs = read.status.projects.find((project) => project.repositoryKey === repositoryKey)?.desired;
-      if (!ours) return;
-      const order = theirs ? compareFactoryFleetWorkflows(theirs, ours) : -1;
+      if (!ours && !theirs) return;
+      const order = !ours ? 1 : theirs ? compareFactoryFleetWorkflows(theirs, ours) : -1;
       if (order > 0) await configureWorkflow(theirs!, instanceId);
-      else if (order < 0 && involvedPeers(repositoryKey, ours.members).includes(peer)) {
-        await ports.configurePeer(instanceId, { operation: "workflow", workflow: ours }).catch(() => undefined);
+      const current = recordFor(repositoryKey)?.workflow;
+      if (current && (order < 0 || announce) && involvedPeers(repositoryKey, current.members).some((entry) => entry.instanceId === instanceId)) {
+        await ports.configurePeer(instanceId, { operation: "workflow", workflow: current }).catch(() => undefined);
       }
       runBudgets(repositoryKey);
     });
@@ -651,6 +669,7 @@ export function createFactoryFleetOwner(ports: FactoryFleetOwnerPorts) {
     status,
     configure,
     setWorkflow,
+    setEnrollment,
     configureHost,
     snapshot,
     syncPeer,

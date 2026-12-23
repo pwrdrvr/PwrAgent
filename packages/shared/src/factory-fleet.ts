@@ -163,3 +163,72 @@ export interface FactoryFleetSnapshot {
   hosts: FactoryFleetHostView[];
   projects: FactoryFleetProjectView[];
 }
+
+export interface FactoryFleetWorkflowInput {
+  repositoryKey: string;
+  members: string[];
+  grants: FactorySetupGrant[];
+  dailyBudgetUsd: number;
+  /** The version the operator was looking at. Absent when there was none. */
+  expectedKey?: string;
+  /** Machines to drop without their answer. They may still spend their share until they reconnect or the day ends. */
+  forget?: string[];
+}
+
+export interface FactoryFleetHostAnswer {
+  instanceId: string;
+  label: string;
+  ok: boolean;
+  detail?: string;
+}
+
+export interface FactoryFleetWorkflowResult {
+  ok: boolean;
+  detail?: string;
+  workflow?: FactoryFleetWorkflow;
+  hosts: FactoryFleetHostAnswer[];
+}
+
+/** What the operator of this machine allows. No Federation request can send it. */
+export interface FactoryFleetEnrollmentInput {
+  managers: string[];
+  grants: FactorySetupGrant[];
+  dailySpendUsd: number;
+  /** Local project whose confirmed costs apply. Without it, the costs confirmed earlier stay. */
+  costsFromProjectKey?: string;
+}
+
+/** A command from this machine's own operator. */
+export type FactoryFleetCommand =
+  | { action: "read"; repositoryKeys: string[] }
+  | { action: "set_workflow"; workflow: FactoryFleetWorkflowInput }
+  | {
+    action: "set_availability";
+    instanceId: string;
+    expectedRevision: number;
+    plan: Omit<FactoryAvailabilityPlan, "revision" | "updatedAt">;
+  }
+  | { action: "enroll"; enrollment: FactoryFleetEnrollmentInput }
+  | { action: "end_enrollment" };
+
+export interface FactoryFleetView extends FactoryFleetSnapshot {
+  /** This machine's own permission for managers. */
+  enrollment?: {
+    managers: string[];
+    grants: FactorySetupGrant[];
+    dailySpendUsd: number;
+    /** Largest cost of one automatic turn. Absent until the operator confirmed the costs. */
+    turnMaxUsd?: number;
+  };
+  /** Local projects whose costs the operator already confirmed. */
+  costSources: { projectKey: string; label: string }[];
+}
+
+export interface FactoryFleetCommandResult {
+  ok: boolean;
+  detail?: string;
+  /** Set by `set_workflow`. */
+  hosts?: FactoryFleetHostAnswer[];
+  /** Set by `read`. */
+  fleet?: FactoryFleetView;
+}
