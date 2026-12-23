@@ -1361,7 +1361,7 @@ describe("GitDirectoryService", () => {
     expect(path.basename(workspace.cwd!)).toBe(path.basename(repoDir));
   });
 
-  it("creates Codex user-home worktrees under the Codex worktree root", async () => {
+  it("creates Codex user-home worktrees under PwrAgent's own root, never the Codex home Codex Desktop cleans up", async () => {
     const repoDir = await createFixtureRepo();
     cleanupPaths.push(repoDir);
     const homeDir = await mkdtemp(path.join(os.tmpdir(), "pwragent-codex-home-"));
@@ -1380,37 +1380,7 @@ describe("GitDirectoryService", () => {
       branchName: "main",
     });
 
-    const expectedRoot = path.join(homeDir, ".codex", "worktrees");
-    expect(
-      toForwardSlashes(workspace.cwd!).startsWith(
-        `${toForwardSlashes(expectedRoot)}/`,
-      ),
-    ).toBe(true);
-    expect(path.basename(workspace.cwd!)).toBe(path.basename(repoDir));
-  });
-
-  it("creates Codex user-home worktrees under the selected Codex profile home", async () => {
-    const repoDir = await createFixtureRepo();
-    cleanupPaths.push(repoDir);
-    const homeDir = await mkdtemp(path.join(os.tmpdir(), "pwragent-codex-home-"));
-    cleanupPaths.push(homeDir);
-    const codexHome = path.join(homeDir, "codex", "profiles", "work");
-    const service = new GitDirectoryService({
-      codexHome,
-      resolveWorktreeStorage: () => "user-home",
-      homeDir,
-    });
-
-    const workspace = await service.prepareLaunchpadWorkspace({
-      backend: "codex",
-      directoryKind: "directory",
-      directoryLabel: "FixtureRepo",
-      directoryPath: repoDir,
-      workMode: "worktree",
-      branchName: "main",
-    });
-
-    const expectedRoot = path.join(codexHome, "worktrees");
+    const expectedRoot = path.join(homeDir, ".pwragent", "worktrees");
     expect(
       toForwardSlashes(workspace.cwd!).startsWith(
         `${toForwardSlashes(expectedRoot)}/`,

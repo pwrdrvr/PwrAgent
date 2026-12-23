@@ -26,20 +26,19 @@ describe("worktree folder configuration", () => {
     expect(parseDesktopSettingsToml(cleared, "test.toml").worktrees?.baseDirectory).toBeUndefined();
   });
 
-  it("writes and reads the Codex opt-in", () => {
-    const saved = applyTomlEdits(
-      "[worktrees]\n",
-      desktopSettingsPatchToEdits({ worktrees: { baseDirectoryIncludesCodex: true } }, parseTomlTables("[worktrees]\n", "test.toml")),
-    );
-    expect(saved).toContain("base_directory_includes_codex = true");
-    expect(parseDesktopSettingsToml(saved, "test.toml").worktrees?.baseDirectoryIncludesCodex).toBe(true);
+  it("ignores the retired Codex switch, keeping it marked for older clients while a folder is set", () => {
+    for (const legacy of ["true", "false"]) {
+      const original = `[worktrees]\nbase_directory = "/Volumes/Dev"\nbase_directory_includes_codex = ${legacy}\n`;
+      expect(parseDesktopSettingsToml(original, "test.toml").worktrees).not.toHaveProperty("baseDirectoryIncludesCodex");
+      const saved = save(save(original, "/Volumes/Other"), "/Volumes/Third");
+      expect(saved).toContain(`base_directory_includes_codex = ${legacy}`);
+      expect(saved.match(/pwragent-legacy-settings key=base_directory_includes_codex shape=boolean/g)).toHaveLength(1);
+      expect(save(saved, null)).not.toContain("base_directory");
+    }
   });
 
-  it("clears the Codex opt-in with the folder, so a later folder asks again", () => {
-    const original = '[worktrees]\nbase_directory = "/Volumes/Dev"\nbase_directory_includes_codex = true\n';
-    const cleared = save(original, null);
-    expect(cleared).not.toContain("base_directory");
-    expect(parseDesktopSettingsToml(cleared, "test.toml").worktrees?.baseDirectoryIncludesCodex).toBeUndefined();
+  it("never writes the retired Codex switch to a config without it", () => {
+    expect(save("[worktrees]\n", "/Volumes/Dev")).not.toContain("includes_codex");
   });
 
   it("ignores a relative or non-string folder", () => {

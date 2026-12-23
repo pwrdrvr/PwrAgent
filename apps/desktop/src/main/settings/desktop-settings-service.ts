@@ -2261,9 +2261,6 @@ export class DesktopSettingsService {
       },
       worktrees: {
         ...this.resolveWorktrees(config.worktrees?.storage, config.worktrees?.baseDirectory),
-        ...(config.worktrees?.baseDirectory && config.worktrees.baseDirectoryIncludesCodex
-          ? { baseDirectoryIncludesCodex: true }
-          : {}),
         archive: normalizeThreadArchivePolicy(config.worktrees?.archive),
         hibernate: normalizeCheckoutHibernationPolicy(config.worktrees?.hibernate),
       },
@@ -2694,11 +2691,8 @@ export class DesktopSettingsService {
 
   /** The operator's worktree folder, replacing the home folder for `user-home`. */
   resolveWorktreeFolder(): DesktopWorktreeFolder | undefined {
-    const worktrees = this.configStore.read("worktrees");
-    const directory = worktrees.baseDirectory?.trim();
-    return directory
-      ? { directory, includeCodex: worktrees.baseDirectoryIncludesCodex === true }
-      : undefined;
+    const directory = this.configStore.read("worktrees").baseDirectory?.trim();
+    return directory ? { directory } : undefined;
   }
 
   resolveUpdateChannel(): DesktopUpdateChannel {

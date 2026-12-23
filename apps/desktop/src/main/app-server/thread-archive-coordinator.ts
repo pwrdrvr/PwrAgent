@@ -6,6 +6,7 @@ import { ThreadTurnStartLifecycle } from "@pwragent/owner-core/thread-turn-start
 import type { CodexEnvironmentOption, ThreadWorktreeRegistration } from "@pwragent/shared/contracts/navigation";
 import { sweepThreadArchiveRetention, archivedThreadFamily, archiveRetentionFamilyEligible } from "./thread-archive-retention";
 import { runGitCommand } from "./git-executable";
+import { protectCodexFolderWorktrees } from "./codex-folder-worktrees";
 import { removeManagedWorktree } from "./managed-worktree";
 import { ArchiveWorktreeReferences, canonicalWorktreePaths } from "./archive-worktree-references";
 import type { MaintenanceDiscoveryProgress } from "./unreferenced-worktrees";
@@ -194,6 +195,8 @@ export interface ThreadArchiveCoordinatorDependencies {
   readonly disableAutomaticCheckoutHibernation?: boolean;
   readonly archiveCleanupCheckpointStore?: ArchiveCleanupCheckpointStorage;
   readonly worktreeContainerService: WorktreeContainerService;
+  /** The Codex home this owner selected, when it is not the default. */
+  readonly codexHome?: string;
 }
 
 /** The handler binding messaging supplies once the registry bridge exists. */
@@ -308,6 +311,7 @@ export class ThreadArchiveCoordinator {
     this.disableAutomaticCheckoutHibernation = dependencies.disableAutomaticCheckoutHibernation;
     this.archiveCleanupCheckpointStore = dependencies.archiveCleanupCheckpointStore;
     this.worktreeContainerService = dependencies.worktreeContainerService;
+    this.codexHome = dependencies.codexHome;
     this.messagingArchiveCleaner = handlers.messagingArchiveCleaner;
   }
 
@@ -380,6 +384,7 @@ export class ThreadArchiveCoordinator {
   }
 
   private readonly worktreeContainerService: WorktreeContainerService;
+  private readonly codexHome?: string;
 
   private messagingArchiveCleaner?: MessagingArchiveCleaner | null;
 
@@ -933,6 +938,10 @@ export class ThreadArchiveCoordinator {
       },
       cleanupRetention: async (onFailure) => await this.sweepArchivedThreadRetention(onFailure),
       listCandidates: async (signal) => await this.listAutoArchiveCandidates(undefined, signal),
+      protectWorktrees: async (listCandidates, signal) => {
+        const locked = await protectCodexFolderWorktrees({ listCandidates, signal, codexHome: this.codexHome });
+        if (locked) backendRegistryLog.info("locked thread worktrees in the Codex worktree folder", { locked });
+      },
       hibernation: {
         disableAutomatic: this.disableAutomaticCheckoutHibernation,
         getPolicy: () => this.readCheckoutHibernationPolicy(),

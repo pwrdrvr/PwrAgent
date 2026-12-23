@@ -3,9 +3,9 @@ import path from "node:path";
 import { WORKTREE_FOLDER_CODEX_SUBFOLDER } from "@pwragent/shared/worktree-paths";
 
 /** Called only for a checkout associated with a known thread. Resolve both
- * sides so an alias inside the root cannot claim an outside checkout. A
- * worktree folder holds Codex threads' worktrees in its `codex` subfolder;
- * those stay Codex's, as they did under `$CODEX_HOME/worktrees`. */
+ * sides so an alias inside the root cannot claim an outside checkout. Builds
+ * through 1.6 could put Codex threads' worktrees in a worktree folder's
+ * `codex` subfolder; those stay Codex's, as under `$CODEX_HOME/worktrees`. */
 export async function isInManagedWorktreeRoot(checkout: string, roots: readonly string[]): Promise<boolean> {
   let target: string;
   try { target = await realpath(checkout); } catch { return false; }

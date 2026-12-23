@@ -82,13 +82,11 @@ export const DESKTOP_WORKTREE_STORAGE_DEFAULT: DesktopWorktreeStorageLocation =
   "user-home";
 
 /**
- * The operator's worktree folder for `user-home` worktrees: PwrAgent's go
- * straight into `<directory>`, and Codex threads' to `<directory>/codex` only
- * when `includeCodex` is on.
+ * The operator's worktree folder for `user-home` worktrees. Every backend's
+ * worktrees go straight into `<directory>`.
  */
 export type DesktopWorktreeFolder = {
   directory: string;
-  includeCodex: boolean;
 };
 
 /**
@@ -2425,8 +2423,6 @@ export type DesktopSettingsSnapshot = {
      * then live directly in `<baseDirectory>`. Absent: home folder.
      */
     baseDirectory?: string;
-    /** Codex threads use the folder too; Codex Desktop then does not list them. */
-    baseDirectoryIncludesCodex?: boolean;
   };
 };
 
@@ -2845,7 +2841,6 @@ export type DesktopSettingsConfigPatch = {
     storage?: DesktopWorktreeStorageLocation;
     /** An absolute folder for `user-home` worktrees; null returns to the home folder. */
     baseDirectory?: string | null;
-    baseDirectoryIncludesCodex?: boolean;
   };
 };
 

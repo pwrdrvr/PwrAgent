@@ -661,7 +661,7 @@ export class StackOperationsService {
           stackWorktree: {
             prepare: async () => {
               if (!reservation) {
-                reservation = await registry.reserveStackWorktree({ cwd: git.cwd, commonDir: clone.commonDir, backend, branch: move.branch, tip, runGit });
+                reservation = await registry.reserveStackWorktree({ cwd: git.cwd, commonDir: clone.commonDir, branch: move.branch, tip, runGit });
                 await checkpoint({ stage: "reserved", worktree: reservation, lead: parent });
               }
               const worktree = reservation;

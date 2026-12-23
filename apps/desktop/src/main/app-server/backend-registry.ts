@@ -9257,8 +9257,8 @@ export class DesktopBackendRegistry {
     this.threadArchiveCoordinator.setFactoryPoolPathLookup(lookup);
   }
 
-  async allocateFactoryPoolPath(repository: string, backend: AppServerBackendKind): Promise<string> {
-    return await this.gitDirectoryService.allocateFactoryPoolPath(repository, backend);
+  async allocateFactoryPoolPath(repository: string): Promise<string> {
+    return await this.gitDirectoryService.allocateFactoryPoolPath(repository);
   }
 
   async discardUnownedFactoryCheckout(
@@ -9451,6 +9451,11 @@ export class DesktopBackendRegistry {
     emit: async (event) => { await this.emit(event); },
     now: () => Date.now(),
   });
+
+  findUnrecordedWorktreeCheckpoint(params: { backend: AppServerBackendKind; repositoryPath: string; worktreePath: string }):
+    ReturnType<WorktreeRecoveryService["findUnrecordedCheckpoint"]> {
+    return this.worktreeRecoveryService.findUnrecordedCheckpoint(params);
+  }
 
   async readSelectedWorkspaceGitStatus(path: string): Promise<NavigationDirectoryGitStatus | undefined> {
     return this.gitDirectoryService.readDirectoryStatus({ path }, { selected: true });
