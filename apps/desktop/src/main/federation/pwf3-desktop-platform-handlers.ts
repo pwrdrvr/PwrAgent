@@ -53,7 +53,6 @@ type Change<T> = (request: T, caller: Write) => Promise<boolean>;
 type PlacementChange<K extends keyof typeof commands, T> =
   (input: T & Input<K>, caller: Write) => Promise<NonNullable<Result<K>["placementResult" & keyof Result<K>]>>;
 type ThreadChange<K extends keyof typeof commands> = Change<Thread & Input<K>>;
-type ProjectChange<K extends keyof typeof commands> = Change<{ projectKey: string } & Input<K>>;
 type TodoChange<K extends keyof typeof commands> = Change<{ scope: Scope } & Input<K>>;
 type RunChange<K extends keyof typeof commands> = Change<{ runId: string } & Input<K>>;
 type Destination = Selector<"messaging.binding">;
@@ -259,18 +258,19 @@ export interface DesktopPlatformServices extends DesktopServices {
   factory: {
     status(request: NonNullable<Selector<"factory.policies">["fleet"]>, caller: Read):
       Promise<NonNullable<QueryResult<"factory.policies">["fleetStatus"]>>;
-    dispatch(request: NonNullable<Input<"factory.step">["dispatch"]>, caller: Write):
+    dispatch(request: NonNullable<Extract<Input<"factory.step">, { runId: string }>["dispatch"]>, caller: Write):
       Promise<NonNullable<Result<"factory.step">["dispatched"]>>;
-    configure(request: NonNullable<Input<"factory.autopilot">["configure"]>, caller: Write):
+    configure(request: NonNullable<Extract<Input<"factory.autopilot">, { enabled: boolean }>["configure"]>, caller: Write):
       Promise<NonNullable<Result<"factory.autopilot">["configured"]>>;
-    items(projectKey: string, caller: Read): List<Input<"factory.step">>;
+    items(projectKey: string, caller: Read): List<Extract<Input<"factory.step">, { runId: string }>>;
     pulls(projectKey: string, caller: Read): List<Pr>;
     policies(projectKey: string, caller: Read): List<Policy>;
-    step: ProjectChange<"factory.step">;
-    openPr: ProjectChange<"factory.pr">;
-    continuation: ThreadChange<"factory.continuation">;
-    autopilot: ProjectChange<"factory.autopilot">;
-    refinery: ProjectChange<"factory.refinery">;
+    peerPolicies: BackendOperation<"readFactoryPeerPolicies">;
+    advance: BackendOperation<"advanceFactoryLocalStep">;
+    open: BackendOperation<"openFactoryLocalPullRequest">;
+    control: BackendOperation<"controlFactoryThreadContinuation">;
+    setMode: BackendOperation<"setFactoryPeerAutopilotMode">;
+    sync: BackendOperation<"syncFactoryRefineryAssignment">;
   };
   research: {
     snapshot(runId: string, caller: Read): Promise<{ state: Status; cursor: ReplayCursor }>;
@@ -703,6 +703,11 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
     factoryItems: async (s, c) => page((await factory.items(s.projectKey, c)).filter(i => i.projectKey === s.projectKey), s),
     factoryPrStates: async (s, c) => page([...await factory.pulls(s.projectKey, c)], s),
     async factoryPolicies(s, c) {
+      if (s.repositories) {
+        if (s.fleet || s.cursor || s.limit || s.projectKey !== "fleet") reject(E.ERR_INVALID_REQUEST);
+        const peerPolicies = await factory.peerPolicies({ repositoryKeys: s.repositories }, { signal: c.signal, deadlineAt: c.deadlineAt });
+        return { items: [], peerPolicies: omitUndefinedFields(peerPolicies) };
+      }
       if (!s.fleet) return page((await factory.policies(s.projectKey, c)).map(policy), s);
       if (s.cursor || s.limit || s.projectKey !== "fleet") reject(E.ERR_INVALID_REQUEST);
       return { items: [], fleetStatus: omitUndefinedFields(await factory.status(s.fleet, c)) };
@@ -1355,30 +1360,54 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     },
     messagingUpload: (t, i, c, w) => confirm(d.messaging.upload({ ...t, ...i }, { ...c, ...w })),
     async factoryStep(t, i, c, w) {
-      if (i.projectKey !== t.projectKey) return failed;
-      if (i.dispatch) {
-        const start = i.dispatch.operation === "start" ? i.dispatch : undefined;
-        if (i.projectKey !== (start?.repositoryKey ?? "fleet") || i.runId !== i.dispatch.dispatchKey
-          || i.step !== (start?.action ?? "settle") || i.generation !== BigInt(start?.refineryEpoch ?? 0)) return failed;
-        const dispatched = omitUndefinedFields(await factory.dispatch(i.dispatch, { ...c, ...w }));
-        return { ...completed, result: { revision: revision(dispatched), dispatched } };
+      if (!("factoryAction" in i)) {
+        if (i.projectKey !== t.projectKey) return failed;
+        if (i.dispatch) {
+          const start = i.dispatch.operation === "start" ? i.dispatch : undefined;
+          if (i.projectKey !== (start?.repositoryKey ?? "fleet") || i.runId !== i.dispatch.dispatchKey
+            || i.step !== (start?.action ?? "settle") || i.generation !== BigInt(start?.refineryEpoch ?? 0)) return failed;
+          const dispatched = omitUndefinedFields(await factory.dispatch(i.dispatch, { ...c, ...w }));
+          return { ...completed, result: { revision: revision(dispatched), dispatched } };
+        }
+        return failed;
       }
-      return confirm(factory.step(i, { ...c, ...w }));
+      const request = i.factoryAction;
+      if (t.projectKey !== request.projectKey) return failed;
+      const factoryReply = omitUndefinedFields(await factory.advance(request, { deadlineAt: c.deadlineAt }));
+      return { ...completed, result: { revision: revision(factoryReply), factoryReply } };
     },
-    async factoryPr(t, i, c, w) {
-      if (i.factory.projectKey !== t.projectKey) return failed;
-      return confirm(factory.openPr({ projectKey: t.projectKey, ...i }, { ...c, ...w }));
+    async factoryPr(t, i, c) {
+      if (!("factoryAction" in i)) return failed;
+      const request = i.factoryAction;
+      if (t.projectKey !== request.projectKey) return failed;
+      const factoryReply = omitUndefinedFields(await factory.open(request, { deadlineAt: c.deadlineAt }));
+      return { ...completed, result: { revision: revision(factoryReply), factoryReply } };
     },
-    factoryContinuation: (t, i, c, w) => confirm(factory.continuation({ ...local(t), ...i }, { ...c, ...w })),
+    async factoryContinuation(t, i, c) {
+      if (!("factoryAction" in i)) return failed;
+      const request = i.factoryAction;
+      if (!same(t, request)) return failed;
+      const factoryReply = omitUndefinedFields(await factory.control(request, { deadlineAt: c.deadlineAt }));
+      return { ...completed, result: { revision: revision(factoryReply), factoryReply } };
+    },
     async factoryAutopilot(t, i, c, w) {
-      if (!i.configure) return confirm(factory.autopilot({ projectKey: t.projectKey, ...i }, { ...c, ...w }));
-      if (t.projectKey !== "fleet" || i.enabled || i.revision.some(byte => byte !== 0)) return failed;
-      const configured = omitUndefinedFields(await factory.configure(i.configure, { ...c, ...w }));
-      return { ...completed, result: { revision: revision(configured), configured } };
+      if (!("factoryAction" in i)) {
+        if (!i.configure) return failed;
+        if (t.projectKey !== "fleet" || i.enabled || i.revision.some(byte => byte !== 0)) return failed;
+        const configured = omitUndefinedFields(await factory.configure(i.configure, { ...c, ...w }));
+        return { ...completed, result: { revision: revision(configured), configured } };
+      }
+      const request = i.factoryAction;
+      if (t.projectKey !== request.repositoryKey) return failed;
+      const factoryReply = omitUndefinedFields(await factory.setMode(request, { deadlineAt: c.deadlineAt }));
+      return { ...completed, result: { revision: revision(factoryReply), factoryReply } };
     },
-    async factoryRefinery(t, i, c, w) {
-      if (i.factory.projectKey !== t.projectKey) return failed;
-      return confirm(factory.refinery({ projectKey: t.projectKey, ...i }, { ...c, ...w }));
+    async factoryRefinery(t, i, c) {
+      if (!("factoryAction" in i)) return failed;
+      const request = i.factoryAction;
+      if (t.projectKey !== request.assignment.repositoryKey) return failed;
+      const factoryReply = omitUndefinedFields(await factory.sync(request, { deadlineAt: c.deadlineAt }));
+      return { ...completed, result: { revision: revision(factoryReply), factoryReply } };
     },
     async researchWork(t, i, c, w) {
       return t.runId === i.runId ? confirm(research.work(i, { ...c, ...w })) : failed;

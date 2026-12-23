@@ -318,7 +318,7 @@ export type DesktopDomainOptions = Policy & {
   };
   recents?: Pick<typeof import("../storage/desktop-recents-service"), "listModelSettingsRecents" | "recordModelSettingsRecent">;
   messagingPlatforms?: () => Promise<MessagingPlatformStatus[]>;
-  factoryProjects?: (viewer: string) => Promise<FactoryPeerProjectsResponse>;
+  factoryProjects?: (viewer: string, request?: import("@pwragent/shared/factory-projection").FactoryPeerProjectsRequest) => Promise<FactoryPeerProjectsResponse>;
   // An immutable, viewer-filtered navigation observation and its owner cursor.
   inventory?(viewer: string, signal: AbortSignal): Promise<{
     index: NavigationQueryIndex;
@@ -1122,6 +1122,10 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
   if (options.factoryProjects) {
     const projects = options.factoryProjects;
     reads.factoryProjects = async (selector, context) => {
+      if (selector.projectSelection) {
+        if (selector.cursor || selector.limit) deny(E.ERR_INVALID_REQUEST);
+        return { items: [], catalog: omitUndefinedFields(await projects(context.authenticatedOrigin, selector.projectSelection)) };
+      }
       const result = await projects(context.authenticatedOrigin);
       if (result.truncated) deny(E.ERR_ITEM_TOO_LARGE);
       return page(result.projects.map(({ ownerProjectKey, label }) => ({ id: ownerProjectKey, name: label })), selector);

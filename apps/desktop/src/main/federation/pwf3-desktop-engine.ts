@@ -484,11 +484,16 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           if (write?.operation === "create" && write.origin === "messaging" && write.review?.todo
             && !caps.includes("messaging_route")) return false;
         }
+        if ("typedInput" in request && "factoryAction" in request.typedInput) {
+          if (context.callerNamespace || !caps.includes("turn_control")) return false;
+          const action = request.typedInput.factoryAction;
+          if ("threadId" in action && !context.threadAuthority?.allows(() => [app.origins.get(action.backend, action.threadId)])) return false;
+        }
         if (request.tag === "factory.policies" && request.selector.fleet) {
           if (context.callerNamespace || !caps.includes("factory_federation_v3") || !caps.includes("thread_navigation")) return false;
         }
-        if ("typedInput" in request && ((request.tag === "factory.step" && request.typedInput.dispatch)
-          || (request.tag === "factory.autopilot" && request.typedInput.configure))) {
+        if ("typedInput" in request && ((request.tag === "factory.step" && "dispatch" in request.typedInput && request.typedInput.dispatch)
+          || (request.tag === "factory.autopilot" && "configure" in request.typedInput && request.typedInput.configure))) {
           if (context.callerNamespace || !caps.includes("factory_federation_v3") || !caps.includes("turn_control")) return false;
         }
         if (request.tag.startsWith("checkout.")) {
@@ -4156,79 +4161,72 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async listFactoryPeerProjects(request?: Input<"listFactoryPeerProjects">) {
     const client = this.native();
     if (!client) return super.listFactoryPeerProjects(request);
-    const res = await client.read({ tag: "factory.projects", selector: {} });
-    return { projects: res.items.map(i => ({ ownerProjectKey: i.id, label: i.name })), truncated: Boolean(res.nextCursor) } as unknown as Awaited<ReturnType<Backend["listFactoryPeerProjects"]>>;
+    const result = await client.read({ tag: "factory.projects", selector: { projectSelection: request ?? { includeUntracked: true } } });
+    if (!result.catalog) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return result.catalog;
   }
 
   override async readFactoryPeerPolicies(request: Input<"readFactoryPeerPolicies">) {
     const client = this.native();
     if (!client) return super.readFactoryPeerPolicies(request);
-    const projectKey = request.repositoryKeys?.[0] ?? "default";
-    const res = await client.read({ tag: "factory.policies", selector: { projectKey } });
-    return { policies: res.items } as unknown as Awaited<ReturnType<Backend["readFactoryPeerPolicies"]>>;
+    const result = await client.read({ tag: "factory.policies", selector: { projectKey: "fleet", repositories: request.repositoryKeys } });
+    if (!result.peerPolicies) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return result.peerPolicies;
   }
 
   override async advanceFactoryLocalStep(request: Input<"advanceFactoryLocalStep">) {
     const client = this.native();
     if (!client) return super.advanceFactoryLocalStep(request);
-    const req = request as unknown as { projectKey?: string; itemKey?: string; stepId?: string };
-    await confirmed(client, {
-      ...admission(client), tag: "factory.step", target: { kind: "project", projectKey: req.projectKey ?? "default" },
-      typedInput: { projectKey: req.projectKey ?? "default", runId: req.itemKey ?? "", step: req.stepId ?? "", generation: BigInt(Date.now()) },
+    if (request.landing || request.approval) throw new CommandError(E.ERR_SCOPE_DENIED);
+    const receipt = await confirmed(client, {
+      ...admission(client), tag: "factory.step", target: { kind: "project", projectKey: request.projectKey },
+      typedInput: { factoryAction: omitUndefinedFields(request) },
     });
-    return {} as Awaited<ReturnType<Backend["advanceFactoryLocalStep"]>>;
+    if (receipt.tag !== "factory.step" || !receipt.result?.factoryReply) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return receipt.result.factoryReply;
   }
 
   override async openFactoryLocalPullRequest(request: Input<"openFactoryLocalPullRequest">) {
     const client = this.native();
     if (!client) return super.openFactoryLocalPullRequest(request);
-    const req = request as unknown as { projectKey?: string; itemKey?: string; branch?: string; base?: string; title?: string };
-    await confirmed(client, {
-      ...admission(client), tag: "factory.pr", target: { kind: "project", projectKey: req.projectKey ?? "default" },
-      typedInput: {
-        factory: { projectKey: req.projectKey ?? "default", runId: req.itemKey ?? "", step: "pr", generation: BigInt(Date.now()) },
-        branch: req.branch ?? "", base: req.base ?? "main", title: req.title ?? "",
-      },
+    const receipt = await confirmed(client, {
+      ...admission(client), tag: "factory.pr", target: { kind: "project", projectKey: request.projectKey },
+      typedInput: { factoryAction: omitUndefinedFields(request) },
     });
-    return {} as Awaited<ReturnType<Backend["openFactoryLocalPullRequest"]>>;
+    if (receipt.tag !== "factory.pr" || !receipt.result?.factoryReply) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return receipt.result.factoryReply;
   }
 
   override async setFactoryPeerAutopilotMode(request: Input<"setFactoryPeerAutopilotMode">) {
     const client = this.native();
     if (!client) return super.setFactoryPeerAutopilotMode(request);
-    const req = request as unknown as { ownerProjectKey?: string; mode?: string };
-    await confirmed(client, {
-      ...admission(client), tag: "factory.autopilot", target: { kind: "project", projectKey: req.ownerProjectKey ?? "default" },
-      typedInput: { enabled: req.mode !== "off", revision: emptyRev() },
+    const receipt = await confirmed(client, {
+      ...admission(client), tag: "factory.autopilot", target: { kind: "project", projectKey: request.repositoryKey },
+      typedInput: { factoryAction: omitUndefinedFields(request) },
     });
-    return {} as Awaited<ReturnType<Backend["setFactoryPeerAutopilotMode"]>>;
+    if (receipt.tag !== "factory.autopilot" || !receipt.result?.factoryReply) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return receipt.result.factoryReply;
   }
 
   override async syncFactoryRefineryAssignment(request: Input<"syncFactoryRefineryAssignment">) {
     const client = this.native();
     if (!client) return super.syncFactoryRefineryAssignment(request);
-    const req = request as unknown as { ownerProjectKey?: string; itemKey?: string; assignee?: string };
-    await confirmed(client, {
-      ...admission(client), tag: "factory.refinery", target: { kind: "project", projectKey: req.ownerProjectKey ?? "default" },
-      typedInput: {
-        factory: { projectKey: req.ownerProjectKey ?? "default", runId: req.itemKey ?? "", step: "refinery", generation: BigInt(Date.now()) },
-        assignee: req.assignee ?? client.peer,
-      },
+    const receipt = await confirmed(client, {
+      ...admission(client), tag: "factory.refinery", target: { kind: "project", projectKey: request.assignment.repositoryKey },
+      typedInput: { factoryAction: omitUndefinedFields(request) },
     });
-    return {} as Awaited<ReturnType<Backend["syncFactoryRefineryAssignment"]>>;
+    if (receipt.tag !== "factory.refinery" || !receipt.result?.factoryReply) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return receipt.result.factoryReply;
   }
 
   override async controlFactoryThreadContinuation(request: Input<"controlFactoryThreadContinuation">) {
     const client = this.native();
     if (!client) return super.controlFactoryThreadContinuation(request);
-    const req = request as unknown as { backend?: string; threadId: string; action?: string };
-    await confirmed(client, {
-      ...admission(client), tag: "factory.continuation", target: { backend: req.backend ?? "codex", threadId: req.threadId },
-      typedInput: {
-        factory: { projectKey: "default", runId: req.threadId, step: "continue", generation: BigInt(Date.now()) },
-        enabled: req.action !== "pause",
-      },
+    const receipt = await confirmed(client, {
+      ...admission(client), tag: "factory.continuation", target: identity(request),
+      typedInput: { factoryAction: omitUndefinedFields(request) },
     });
-    return {} as Awaited<ReturnType<Backend["controlFactoryThreadContinuation"]>>;
+    if (receipt.tag !== "factory.continuation" || !receipt.result?.factoryReply) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return receipt.result.factoryReply;
   }
 }

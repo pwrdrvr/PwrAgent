@@ -3,6 +3,8 @@ import { isCelestialIconId } from "@pwragent/shared/contracts/celestial";
 import { authenticateMessageOrigin } from "@pwragent/federation/federation-message-origin";
 import { authenticateClaudeReviewSource } from "./review-source";
 import { validateFactoryPeerStatusRequest, validateFactoryPeerDispatchRequest,
+  validateFactoryRemoteAdvanceStepRequest, validateFactoryRemoteOpenPrRequest, validateFactorySetPeerAutopilotModeRequest,
+  validateFactorySyncRefineryAssignmentRequest, validateFactoryRemoteControlContinuationRequest, validateFactoryPeerPoliciesRequest,
   validateFactoryPeerConfigureRequest } from "../factory/factory-federation-peer";
 import { bindCheckoutAuthority } from "./pwf3-checkout-operations";
 import { readSettleDirectoryUnpinnedRequest, readUndoThreadPlacementTokens } from "@pwragent/shared/contracts/thread-settle";
@@ -825,40 +827,18 @@ function bindFactoryPorts(
       return result.policies.filter(p => p.ownerProjectKey === key)
         .map(p => ({ enabled: p.effectiveMode !== "off", version: JSON.stringify(p) }));
     },
-    async step({ projectKey, runId, step }, { authenticatedOrigin }) {
-      await project(projectKey, authenticatedOrigin);
-      const handler = desktop.backend.advanceFactoryLocalStep;
-      if (!handler) unsupported();
-      await handler({ projectKey, itemKey: runId, stepId: step } as unknown as Parameters<typeof handler>[0]);
-      return true;
-    },
-    async openPr({ projectKey, factory, branch, base, title }, { authenticatedOrigin }) {
-      await project(projectKey, authenticatedOrigin);
-      const handler = desktop.backend.openFactoryLocalPullRequest;
-      if (!handler) unsupported();
-      await handler({ projectKey, itemKey: factory.runId, branch, base, title } as unknown as Parameters<typeof handler>[0]);
-      return true;
-    },
-    async continuation({ backend: b, threadId, enabled }) {
-      const handler = desktop.backend.controlFactoryThreadContinuation;
-      if (!handler) unsupported();
-      await handler({ backend: b, threadId, action: enabled ? "resume" : "pause" } as unknown as Parameters<typeof handler>[0]);
-      return true;
-    },
-    async autopilot({ projectKey, enabled }, { authenticatedOrigin }) {
-      const repositoryKey = await project(projectKey, authenticatedOrigin);
-      const handler = desktop.backend.setFactoryPeerAutopilotMode;
-      if (!handler) unsupported();
-      await handler({ ownerProjectKey: projectKey, repositoryKey, mode: enabled ? "autopilot" : "off" } as unknown as Parameters<typeof handler>[0]);
-      return true;
-    },
-    async refinery({ projectKey, factory, assignee }, { authenticatedOrigin }) {
-      const repositoryKey = await project(projectKey, authenticatedOrigin);
-      const handler = desktop.backend.syncFactoryRefineryAssignment;
-      if (!handler) unsupported();
-      await handler({ ownerProjectKey: projectKey, repositoryKey, itemKey: factory.runId, assignee } as unknown as Parameters<typeof handler>[0]);
-      return true;
-    },
+    peerPolicies: (request, options) => requireFn(desktop.backend.readFactoryPeerPolicies)(
+      validateFactoryPeerPoliciesRequest(request), options),
+    advance: (request, options) => requireFn(desktop.backend.advanceFactoryLocalStep)(
+      validateFactoryRemoteAdvanceStepRequest(request), options),
+    open: (request, options) => requireFn(desktop.backend.openFactoryLocalPullRequest)(
+      validateFactoryRemoteOpenPrRequest(request), options),
+    control: (request, options) => requireFn(desktop.backend.controlFactoryThreadContinuation)(
+      validateFactoryRemoteControlContinuationRequest(request), options),
+    setMode: (request, options) => requireFn(desktop.backend.setFactoryPeerAutopilotMode)(
+      validateFactorySetPeerAutopilotModeRequest(request), options),
+    sync: (request, options) => requireFn(desktop.backend.syncFactoryRefineryAssignment)(
+      validateFactorySyncRefineryAssignmentRequest(request), options),
   };
 }
 

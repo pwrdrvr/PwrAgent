@@ -1,3 +1,4 @@
+import * as factoryV2 from "./pwf3-factory-v2";
 import * as launchpadFields from "./pwf3-launchpad";
 import {
   automationSettings, branchDrift, commitPlan, draftedMessage, heldWake, pushResult, resolveWake, retainedBranch,
@@ -901,9 +902,10 @@ function buildQueries() {
     "admin.probe": admin(ownerTarget, row({ reachable: bool, latencyMs: u32 })),
     "factory.items": production(projectPage, list(factory)),
     "factory.prStates": production(projectPage, list(pr)),
-    "factory.projects": production(listing, list(named)),
-    "factory.policies": production(row({ projectKey: id, ...page, fleet: opt(fleetRequest) }),
-      row({ items: array(policy, 200), nextCursor: opt(cursor), fleetStatus: opt(fleetStatus) })),
+    "factory.projects": production(row({ ...page, projectSelection: opt(row({ includeUntracked: opt(bool) })) }),
+      row({ items: array(named, 200), nextCursor: opt(cursor), catalog: opt(factoryV2.projects) })),
+    "factory.policies": production(row({ projectKey: id, ...page, fleet: opt(fleetRequest), repositories: opt(array(id, 1024)) }),
+      row({ items: array(policy, 200), nextCursor: opt(cursor), fleetStatus: opt(fleetStatus), peerPolicies: opt(factoryV2.policies) })),
     "todo.review": query(3, 1n)(workScope, list(review)),
     "todo.environment": query(3, 1n)(threadKey, state),
     "todo.autoFix": query(3, 1n)(threadKey, policy),
@@ -1421,13 +1423,16 @@ function buildCommands() {
     "messaging.exportOriginal": deliver(originalContext, row({ attachmentId: id, receiptId: id }), original),
     "pty.rename": shell(terminal, row({ lease: id, name: label })),
     "messaging.upload": deliver(destination, ref),
-    "factory.step": build(project, row({ projectKey: id, runId: id, step: id, generation: u64, dispatch: opt(fleetDispatch) }),
-      row({ revision, dispatched: opt(fleetDispatched) })),
-    "factory.pr": command(8, 1056n)(project, row({ factory, branch: id, base: id, title: label })),
-    "factory.continuation": build(threadKey, row({ factory, enabled: bool })),
-    "factory.autopilot": build(project, row({ enabled: bool, revision, configure: opt(fleetConfiguration) }),
-      row({ revision, configured: opt(fleetConfigured) })),
-    "factory.refinery": build(project, row({ factory, assignee: peer })),
+    "factory.step": build(project, union(row({ projectKey: id, runId: id, step: id, generation: u64, dispatch: opt(fleetDispatch) }),
+      row({ factoryAction: factoryV2.advance })), row({ revision, dispatched: opt(fleetDispatched), factoryReply: opt(factoryV2.advanced) })),
+    "factory.pr": command(8, 1056n)(project, union(row({ factory, branch: id, base: id, title: label }),
+      row({ factoryAction: factoryV2.open })), row({ revision, factoryReply: opt(factoryV2.opened) })),
+    "factory.continuation": build(threadKey, union(row({ factory, enabled: bool }),
+      row({ factoryAction: factoryV2.control })), row({ revision, factoryReply: opt(factoryV2.controlled) })),
+    "factory.autopilot": build(project, union(row({ enabled: bool, revision, configure: opt(fleetConfiguration) }),
+      row({ factoryAction: factoryV2.setMode })), row({ revision, configured: opt(fleetConfigured), factoryReply: opt(factoryV2.modeResult) })),
+    "factory.refinery": build(project, union(row({ factory, assignee: peer }),
+      row({ factoryAction: factoryV2.sync })), row({ revision, factoryReply: opt(factoryV2.synced) })),
     "research.work": investigate(run, work),
     "research.prepare": investigate(run, row({ instructions: body })),
     "research.withdraw": investigate(run, work),
@@ -1762,9 +1767,14 @@ function buildRegistry() {
     });
   for (const tag of Object.keys(queries) as QueryTag[]) {
     const q = queries[tag];
+    if (tag === "factory.projects") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        selector.projectSelection ? { additionalProfiles: [[2, 5]] } : {});
+      continue;
+    }
     if (tag === "factory.policies") {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
-        selector.fleet ? { additionalProfiles: [[2, 5]], requiredGrantScopes: q.mask | 1n } : {});
+        selector.fleet || selector.repositories ? { additionalProfiles: [[2, 5]], requiredGrantScopes: q.mask | 1n } : {});
       continue;
     }
     if (tag === "navigation.launchpad" || tag === "launchpad.status") {
@@ -1854,6 +1864,9 @@ function buildRegistry() {
       } : undefined;
     }
     register("command.dispatch", profileId, mask, dispatch, receipt, shared, v => {
+      if ("factoryAction" in v.typedInput) return {
+        additionalProfiles: [...additionalProfiles, [2, 5] as const], requiredGrantScopes: mask | 4n,
+      };
       if ("groupAction" in v.typedInput || "collapseDetails" in v.typedInput || "mount" in v.typedInput) return { profileVersion: 5 };
       if ("ensure" in v.typedInput || "attachment" in v.typedInput && tag === "directory.attach" || "detachment" in v.typedInput
         || "creationKey" in v.target || "cancelCreation" in v.typedInput) return { profileVersion: 5 };

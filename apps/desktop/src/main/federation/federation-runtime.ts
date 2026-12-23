@@ -7188,9 +7188,9 @@ export class DesktopFederationRuntime {
               recents: { listModelSettingsRecents, recordModelSettingsRecent },
               messagingPlatforms: async () => await messagingPlatformStatusReader?.() ?? [],
               handoff: () => this.threadHandoffService,
-              factoryProjects: async () => {
+              factoryProjects: async (_viewer, request) => {
                 if (!this.factoryPeerHandler?.listPeerProjects) throw new Error("Factory unavailable");
-                return await this.factoryPeerHandler.listPeerProjects({ includeUntracked: true });
+                return await this.factoryPeerHandler.listPeerProjects(request ?? { includeUntracked: true });
               },
               projects: { handle: async (...args) => {
                 if (!this.remoteProjectService) throw new Error("Remote projects unavailable");

@@ -30,6 +30,8 @@ export function fingerprints(operations: readonly Operation[], portable = false)
       if ((key === "command.dispatch/thread.parent" || key === "command.dispatch/thread.order")
         && value?.kind === "union" && value.variants.length === 2
         && value.variants[1].fields?.[0]?.name === "groupAction") return value.variants[0];
+      if (key.startsWith("command.dispatch/factory.") && value?.kind === "union" && value.variants.length === 2
+        && value.variants[1].fields?.[0]?.name === "factoryAction") return value.variants[0];
       if (key === "command.dispatch/pty.close" && value?.kind === "union" && value.variants.length === 2
         && value.variants[1].fields?.[0]?.name === "backgroundThread") return value.variants[0];
       if (key === "command.dispatch/turn.control" && value?.kind === "union" && value.variants.length === 2
@@ -219,11 +221,18 @@ const optionalSuffixes = new Map([
   ["command.receipt/review.extended", ["reviewResult/2"]],
   ["command.dispatch/review.messaging", ["reviewOptions/3", "reviewSource/4", "reviewResult/2"]],
   ["command.receipt/review.messaging", ["reviewResult/2"]],
-  ["domain.read/factory.policies", ["fleet/4", "fleetStatus/3"]],
-  ["command.dispatch/factory.step", ["dispatch/5", "dispatched/2"]],
-  ["command.receipt/factory.step", ["dispatched/2"]],
-  ["command.dispatch/factory.autopilot", ["configure/3", "configured/2"]],
-  ["command.receipt/factory.autopilot", ["configured/2"]],
+  ["domain.read/factory.projects", ["projectSelection/3", "catalog/3"]],
+  ["domain.read/factory.policies", ["fleet/4", "fleetStatus/3", "repositories/5", "peerPolicies/4"]],
+  ["command.dispatch/factory.step", ["dispatch/5", "dispatched/2", "factoryReply/3"]],
+  ["command.receipt/factory.step", ["dispatched/2", "factoryReply/3"]],
+  ["command.dispatch/factory.autopilot", ["configure/3", "configured/2", "factoryReply/3"]],
+  ["command.receipt/factory.autopilot", ["configured/2", "factoryReply/3"]],
+  ["command.dispatch/factory.pr", ["factoryReply/2"]],
+  ["command.receipt/factory.pr", ["factoryReply/2"]],
+  ["command.dispatch/factory.continuation", ["factoryReply/2"]],
+  ["command.receipt/factory.continuation", ["factoryReply/2"]],
+  ["command.dispatch/factory.refinery", ["factoryReply/2"]],
+  ["command.receipt/factory.refinery", ["factoryReply/2"]],
   ["domain.read/checkout.discovery", ["authorityQuery/3", "authorityReply/3"]],
   ["command.dispatch/checkout.request", ["authorityAction/5"]],
   ["command.receipt/checkout.request", []],
@@ -243,7 +252,7 @@ const optionalSuffixes = new Map([
     "reviewResult/2", "recoveryResult/2", "compactResult/2", "queueResult/2", "dispatched/2", "configured/2",
     "trustResult/2", "assignments/2", "entries/2", "intakeResult/2",
     "controlResult/2", "stoppedAt/2", "dismissedCount/2", "modeResult/2", "queuedMode/2",
-    "parentReply/2", "mounted/2", "ordered/2", "collapseResult/2",
+    "factoryReply/2", "factoryReply/3", "parentReply/2", "mounted/2", "ordered/2", "collapseResult/2",
     "ensured/2", "creationStatus/2", "attachedDirectory/2", "detachedDirectory/2",
     "terminated/2", "watchResult/2", "configured/2", "results/2", "detached/2",
     "autoFix/2", "cancellation/2", "acceptance/2", "environmentResult/2", "runtimeResult/2", "modelResult/2", "answered/2", "approved/2"]],
