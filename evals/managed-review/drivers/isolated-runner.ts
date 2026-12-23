@@ -19,6 +19,7 @@ import {
   extractReviewFromExitedItem,
   isReviewTerminalEventMatch,
 } from "./review-event-normalizer";
+import { createEvalRuntimePolicy } from "../../shared/runtime-policy";
 import { readCellUsageFromRegistry, type CellUsageMetrics } from "../../shared/usage-metrics";
 import { buildPendingRequestResponse } from "@pwragent/shared/pending-request-response";
 import type {
@@ -43,7 +44,6 @@ import {
   isAppStateInitialized,
 } from "@pwragent/desktop-main/storage/desktop-state-lifecycle";
 import { issueProviderDiscoveryPermit } from "@pwragent/desktop-main/settings/provider-discovery-permit";
-import { createOutpostRuntimePolicy, type OwnerRuntimePolicy } from "@pwragent/desktop-main/owner-runtime-policy";
 import { createHeadlessOwnerHostServices } from "@pwragent/desktop-main/headless/owner-host-services";
 import {
   disposeOwnerServices,
@@ -372,7 +372,14 @@ async function main(): Promise<void> {
     consoleEnabled: false,
   });
 
-  const basePolicy = createOutpostRuntimePolicy();
+  const basePolicy = createEvalRuntimePolicy({
+    enabledBackends: [backend],
+    codexOpenAiProviderEnabled: true,
+    approvals: "ask",
+    memberRole: "full",
+    executionModes: ["default"],
+    sandboxByMode: { default: "read-only" },
+  });
   const mergedProtectedRoots = [
     ...new Set([
       ...(basePolicy.codexProtectedRoots ?? []),
@@ -386,15 +393,8 @@ async function main(): Promise<void> {
     ]),
   ];
 
-  const runtimePolicy: OwnerRuntimePolicy = {
+  const runtimePolicy = {
     ...basePolicy,
-    enabledBackends: [backend],
-    codexOpenAiProviderEnabled: true,
-    approvals: "ask",
-    agentNetwork: false,
-    memberRole: "full",
-    executionModes: ["default"],
-    sandboxByMode: { default: "read-only" },
     codexProtectedRoots: mergedProtectedRoots,
     codexReadOnlyRoots: mergedReadOnlyRoots,
   };

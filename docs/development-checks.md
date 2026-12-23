@@ -249,7 +249,8 @@ to check the index on demand. To remove the configured hook, run
 
 `pnpm typecheck` builds the workspace package references and checks desktop
 production code outside the renderer. It uses separate compiler processes
-for desktop main tests, E2E and scripts, and for renderer code and tests.
+for desktop main tests, E2E and scripts, for renderer code and tests, and for
+the `evals` package.
 Use `pnpm --filter @pwragent/desktop typecheck`
 for desktop and its dependencies, or run an individual package's typecheck
 script. Add workspace projects to `tsconfig.typecheck.json` and declare their

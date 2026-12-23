@@ -46,6 +46,7 @@ if (scope === "--package") {
     scope === "--desktop" ? "apps/desktop/tsconfig.production.json" : "tsconfig.typecheck.json",
     ...tests.map((name) => `apps/desktop/tsconfig.${name}.json`),
     "apps/desktop/tsconfig.renderer.json",
+    ...(scope === "--desktop" ? [] : ["evals/tsconfig.json"]),
   ].map((config) => ({ config, checkers: desktopCheckers, env: desktopEnv }));
 }
 

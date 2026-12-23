@@ -21,6 +21,7 @@ import {
   isReviewTerminalEventMatch,
 } from "./review-event-normalizer";
 import { resolveSafeWorkspaceParent } from "../../shared/workspace-staging.mjs";
+import { createEvalRuntimePolicy } from "../../shared/runtime-policy";
 import { readCellUsageFromRegistry, type CellUsageMetrics } from "../../shared/usage-metrics";
 import { buildPendingRequestResponse } from "@pwragent/shared/pending-request-response";
 import type {
@@ -46,7 +47,6 @@ import {
   isAppStateInitialized,
 } from "@pwragent/desktop-main/storage/desktop-state-lifecycle";
 import { issueProviderDiscoveryPermit } from "@pwragent/desktop-main/settings/provider-discovery-permit";
-import { createOutpostRuntimePolicy, type OwnerRuntimePolicy } from "@pwragent/desktop-main/owner-runtime-policy";
 import { createHeadlessOwnerHostServices } from "@pwragent/desktop-main/headless/owner-host-services";
 import {
   disposeOwnerServices,
@@ -361,18 +361,16 @@ async function main() {
   });
 
   const desktopRoot = path.join(repoCwd, "apps/desktop");
-  const runtimePolicy: OwnerRuntimePolicy = {
-    ...createOutpostRuntimePolicy(),
+  const runtimePolicy = createEvalRuntimePolicy({
     enabledBackends: requiredBackends,
     codexOpenAiProviderEnabled: true,
     approvals: "ask",
-    agentNetwork: false,
     memberRole: "full",
     executionModes: allowFullAccess ? ["default", "full-access"] : ["default"],
     sandboxByMode: allowFullAccess
       ? { default: "read-only", "full-access": "danger-full-access" }
       : { default: "read-only" },
-  };
+  });
   const host = createHeadlessOwnerHostServices({
     runtime: {
       version: "1.5.0-eval",
