@@ -21,8 +21,12 @@ import { journeyTurns } from "./factory-journey-turns";
 type Project = ReturnType<typeof journeyRepository>;
 
 export function journeyOwner(
-  project: Project, setup: ReturnType<typeof journeySetup>,
-  options: { exhausted?: string; loseResponse?: string; failCheck?: string } = {},
+  project: Project, setup: Pick<ReturnType<typeof journeySetup>, "read" | "library">,
+  options: {
+    exhausted?: string; loseResponse?: string; failCheck?: string;
+    /** The owner's own launch gate, when the test has one with more limits. */
+    authority?: ReturnType<typeof factoryLaunchAuthority>;
+  } = {},
 ) {
   const { root, projectKey, base, branches } = project;
   const events: string[] = [];
@@ -36,7 +40,7 @@ export function journeyOwner(
 
   function start(db: StateDb) {
     const store = new SqliteFactoryWorkflowRunStore(db);
-    const authority = factoryLaunchAuthority({
+    const authority = options.authority ?? factoryLaunchAuthority({
       readSetup: setup.read, leaseHeld: () => controls.lease, store: new SqliteFactoryLaunchSpendStore(db),
       primaryRepository: async () => repository,
     });

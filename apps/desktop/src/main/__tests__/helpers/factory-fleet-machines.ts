@@ -49,7 +49,7 @@ const V3: FederationCapability[] = [
   "factory_federation_v1" as FederationCapability, "factory_federation_v2" as FederationCapability,
   "factory_federation_v3" as FederationCapability,
 ];
-const MODELS = { decision: "jev-latest", review: "coder", investigation: "coder", repair: "coder" };
+const MODELS = { decision: "jev-latest", review: "gpt-6.1-terra", investigation: "gpt-6.1-terra", repair: "gpt-6.1-terra" };
 const ACCOUNT = `[models.decision]
 jev_api_key_id = "ak_testaccount"
 jev_model = "jev-latest"
@@ -133,7 +133,7 @@ export function createFleetMachines(root: string, specs: readonly MachineSpec[])
     const binding = () => factoryDecisionBinding(false, config.read("models"), config.read("apiKeys").keys);
     const modelPlan = (choices: Partial<typeof MODELS>) => factoryModelPlan(choices, [{
       kind: "codex", available: true, account: { accountId: "fixture", planType: "test" },
-      launchpadOptions: { models: [{ id: "coder" }] },
+      launchpadOptions: { models: [{ id: "gpt-6.1-terra", reasoningEfforts: ["medium"] }] },
     }], binding());
     // The operator confirmed costs once, for another project on this machine.
     const costs = `
@@ -149,9 +149,9 @@ automation_spend_usd = 40
 daily_spend_usd = 40
 turn_max_usd = 0.5
 jev_max_usd = 0.05
-investigation_model = "coder"
-review_model = "coder"
-repair_model = "coder"
+investigation_model = "gpt-6.1-terra"
+review_model = "gpt-6.1-terra"
+repair_model = "gpt-6.1-terra"
 decision_model = "jev-latest"
 attested_plan_digest = ${JSON.stringify(modelPlan(MODELS).digest)}
 tracked = true
@@ -438,13 +438,17 @@ tracked = true
     }
   }
 
-  /** Lets the background work of every machine finish. File writes need real time. */
+  /** Git children and file requests of this worker. On a busy computer one Git read can take longer than any pause. */
+  const running = () => process.getActiveResourcesInfo().filter((kind) => kind === "ProcessWrap" || kind.startsWith("FSReq")).length;
+  const resting = running();
+
+  /** Lets the background work of every machine finish. */
   async function settle() {
     let before = "";
     for (let quiet = 0; quiet < 4;) {
       await new Promise((resolve) => setTimeout(resolve, 10));
       const after = `${network.calls.length}:${[...machines.values()].map((machine) => JSON.stringify(machine.config())).join()}`;
-      quiet = after === before ? quiet + 1 : 0;
+      quiet = after === before && running() <= resting ? quiet + 1 : 0;
       before = after;
     }
   }

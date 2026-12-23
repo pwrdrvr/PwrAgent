@@ -8,6 +8,8 @@ import { defaultFactoryAvailabilityPlan } from "@pwragent/shared/factory-availab
 import { convertGithubIssuesToWorkItems } from "../factory/factory-work-item-dag-hydration";
 import { parseGithubIssuesGraphqlResponse } from "../factory/factory-work-item-dag-github";
 import { createFleetMachines, REPO, tinyCheckout, type FleetMachines } from "./helpers/factory-fleet-machines";
+import { journeyOwner } from "./helpers/factory-journey-owner";
+import { journeyRepository } from "./helpers/factory-journey-project";
 
 const M4 = "pwr_00000000-0000-4000-8000-000000000004";
 const M2 = "pwr_00000000-0000-4000-8000-000000000002";
@@ -340,6 +342,58 @@ describe("one Factory project on an M4, an M2, an M5 and an Outpost", { timeout:
     expect(await fleet.tick(M2, task("on-m4"), "dispatch_ci_fix")).toMatchObject({ placed: true, hostInstanceId: M4 });
     expect(started()).toEqual(["Max5", "Max2", "Mini", "Max2"]);
     expect(total(limits())).toBeLessThanOrEqual(BUDGET);
+  });
+
+  it("runs PR Late on the M2's own branches while the M4 and the M5 are away", async () => {
+    fleet.close();
+    const topics = ["north", "south"];
+    const project = journeyRepository(root, topics);
+    fleet = createFleetMachines(path.join(root, "late"), [
+      { id: M4, label: "Mini", cpus: 10, checkout: checkout(0), availableGib: 8, totalGib: 32, alwaysOn: true },
+      { id: M2, label: "Max2", cpus: 12, checkout: path.join(root, "orchard"), availableGib: 40, totalGib: 64, alwaysOn: true },
+      { id: M5, label: "Max5", cpus: 18, checkout: checkout(2), availableGib: 90, totalGib: 128 },
+    ]);
+    const machine = fleet.at(M2);
+    expect(machine.projectKey).toBe(project.projectKey);
+    for (const threadId of topics) machine.localThreadRefs.push(buildThreadUrl({ backend: "codex", threadId }));
+
+    // The branches wait. Nobody has set anything up for this checkout yet.
+    const owner = journeyOwner(project, { read: machine.setup, library: machine.library }, { authority: machine.launch });
+    owner.controls.busy = false;
+    const runtime = owner.start(machine.db);
+    try {
+      await runtime.wake();
+      expect(owner.events).toEqual([]);
+
+      // The setup happens on the M4. The M2 only enrolled.
+      for (const id of [M4, M2, M5]) await enroll(id);
+      await fleet.pin(M4, M4);
+      expect(await share(M4)).toMatchObject({ ok: true });
+      fleet.disconnect(M5);
+      fleet.disconnect(M4);
+      for (let turn = 0; turn < 6; turn++) await runtime.wake();
+
+      for (const { threadId, worktreePath } of project.branches) {
+        const run = runtime.store.get("codex", threadId)!;
+        expect(run.failed).toBeUndefined();
+        expect(run.done.map((step) => step.stepId)).toEqual(["investigate", "review", "rebase", "verify", "open_pr"]);
+        expect(owner.events.filter((event) => event === `${threadId}:create`)).toHaveLength(1);
+        expect(project.git(project.remote, "rev-parse", `refs/heads/${threadId}`))
+          .toBe(project.git(worktreePath, "rev-parse", "HEAD"));
+      }
+      expect(owner.pulls.size).toBe(topics.length);
+      expect(owner.observed).toHaveLength(topics.length);
+      // Every turn came out of the M2's own share of the project budget.
+      fleet.network.clock = Date.now();
+      expect(machine.used()).toBeGreaterThan(0);
+      expect(machine.used()).toBeLessThanOrEqual(machine.limit()!);
+      expect(total(limits())).toBeLessThanOrEqual(BUDGET);
+      // The M2 did not choose new work, and it decides no merge.
+      expect(fleet.network.threads).toEqual([]);
+      expect(await machine.authority(REPO)).toMatchObject({ authorized: false });
+    } finally {
+      runtime.dispose();
+    }
   });
 
   it("does not let a coordinator that missed the handover start work", async () => {
