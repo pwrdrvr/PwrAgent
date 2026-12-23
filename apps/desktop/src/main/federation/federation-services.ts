@@ -134,18 +134,20 @@ export class FederationServices {
   async advertise(threadInput: ServiceThread, argsInput: AdvertiseServiceArgs): Promise<ThreadService> {
     const thread = serviceThread(threadInput);
     const args = parseServiceAdvertisement(argsInput);
-    await this.assertThread(thread);
+    this.assertThread(await this.options.threadExists(thread));
     const record = this.declare(thread, args);
     // The agent's own expiry governs a port it declares.
     this.linkServices.delete(record.serviceId);
     return record;
   }
 
-  private async assertThread(thread: ServiceThread): Promise<void> {
-    if (!await this.options.threadExists(thread) || this.disposed) throw new Error("Service thread is unavailable.");
+  /** Takes the awaited answer, so nothing can end this owner between the check and `declare`. */
+  private assertThread(exists: boolean): void {
+    if (!exists || this.disposed) throw new Error("Service thread is unavailable.");
   }
 
-  private declare(thread: ServiceThread, args: AdvertiseServiceArgs): ThreadService {
+  /** The only place a declaration starts, from an agent or a link. Synchronous: callers rely on no gap. */
+  protected declare(thread: ServiceThread, args: AdvertiseServiceArgs): ThreadService {
     if (this.options.blockedPorts?.().includes(args.port)) throw new Error("Federation control ports cannot be advertised.");
     const address = args.address ?? "127.0.0.1";
     const previous = [...this.services.values()].find((entry) => sameThread(entry, thread)
@@ -183,7 +185,7 @@ export class FederationServices {
       || (host !== "localhost" && host !== "127.0.0.1" && host !== "::1")) {
       throw new Error("Only HTTP and HTTPS links to a loopback port from 1024 to 65535 can be forwarded.");
     }
-    await this.assertThread(thread);
+    this.assertThread(await this.options.threadExists(thread));
     const existing = serviceForLink({ host, port }, await this.list(thread));
     if (!existing && !await this.options.threadNamesPort?.(thread, port)) {
       throw new Error(`This thread has not mentioned port ${port}. Ask its agent to advertise the port, then use Ports.`);
@@ -199,7 +201,7 @@ export class FederationServices {
       }
     }
     if (!address) throw new Error(`Nothing is listening on port ${port}. The server may have stopped.`);
-    await this.assertThread(thread);
+    this.assertThread(await this.options.threadExists(thread));
     this.assertForwardingAllowed();
     this.prune();
     // No await from here on: the agent, or another click, may have declared the

@@ -5,7 +5,9 @@ import { readThreadForPeer } from "../federation/federation-owner-thread-reads";
 import { decideThreadAuthority } from "@pwragent/owner-core/thread-origin";
 import { ThreadTurnQueue } from "@pwragent/owner-core/thread-turn-queue";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { createServer, type AddressInfo } from "node:net";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import type { FederationRequestEnvelope } from "@pwragent/shared/contracts/federation";
@@ -75,7 +77,7 @@ it.each(["remove", "expire", "dispose"])("does not resurrect a superseded TCP de
   if (action === "expire") expire();
   if (action === "dispose") {
     const pending = services.advertise(thread, { ...declaration, port: 8001 });
-    // Run disposal after the base commit but before desktop publication.
+    // Run disposal as the membership probe settles.
     await Promise.resolve();
     services.dispose();
     await pending;
@@ -105,6 +107,23 @@ it.each([false, true])("negotiates checkout discovery using the configured gatew
   const result = backend.readDesktop({ tag: "checkout.discovery", selector: {} });
   if (granted) await expect(result).resolves.toMatchObject({ items: [{ id: "viewer0" }, { id: "viewer1" }] });
   else await expect(result).rejects.toThrow();
+});
+
+it("leases a port that a link declared, as it does one the agent advertised", async () => {
+  const { owner, backend } = await network(false);
+  owner.caps.push("service_forward_v2");
+  owner.permissions.portForwarding = true;
+  const server = createServer().listen(0, "127.0.0.1");
+  onTestFinished(() => { server.close(); });
+  await once(server, "listening");
+  const { port } = server.address() as AddressInfo;
+  const { serviceId } = await owner.services.declareLink({ ...thread, protocol: "http", host: "localhost", port });
+  const createdAtMs = BigInt(Date.now());
+  const lease = await backend.dispatchDesktop({ tag: "tcp.lease", target: { serviceId }, requestId: "link-lease",
+    createdAtMs, typedInput: { port, requestedExpiry: createdAtMs + 10000n } });
+  expect(lease.outcome).toBe("completed");
+  owner.services.remove(thread, serviceId);
+  expect(owner.services.hasThread(thread)).toBe(false);
 });
 
 it("bounds owner inventory probes for actual TCP lease dispatches", async () => {

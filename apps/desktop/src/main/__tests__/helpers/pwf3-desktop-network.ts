@@ -63,6 +63,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     const threadExists = vi.fn(async () => true);
     const services = new DesktopThreadServices({
       instanceId: local, allowForwarding: () => permissions.portForwarding, threadExists,
+      threadNamesPort: async () => true,
     });
     close.push(() => services.dispose());
     const routes = new Map<string, string>();

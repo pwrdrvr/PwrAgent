@@ -1277,16 +1277,13 @@ function terminalLeases(host: DesktopHost, ingress: (peer: string) => Session | 
 export class DesktopThreadServices extends FederationServices {
   private readonly advertised = new Map<string, { thread: ThreadKey; ids: Set<string> }>();
   private readonly serviceThreads = new Map<string, ThreadKey>();
-  private readonly removed = new Set<string>();
-  private stopped = false;
 
   private threadKey({ backend, threadId }: ThreadKey) {
     return JSON.stringify([backend, threadId]);
   }
 
-  override async advertise(...args: Parameters<FederationServices["advertise"]>) {
-    const record = await super.advertise(...args);
-    if (this.stopped || this.removed.has(record.serviceId)) return record;
+  protected override declare(...args: Parameters<FederationServices["advertise"]>) {
+    const record = super.declare(...args);
     const thread = { backend: record.backend, threadId: record.threadId };
     const key = this.threadKey(thread);
     const entry = this.advertised.get(key) ?? { thread, ids: new Set<string>() };
@@ -1298,12 +1295,7 @@ export class DesktopThreadServices extends FederationServices {
 
   override remove(thread: Parameters<FederationServices["remove"]>[0], serviceId: string) {
     super.remove(thread, serviceId);
-    // A concurrent protocol replacement can remove a service after the
-    // base commit queued our advertise continuation, but before it runs.
-    // Only already queued continuations can still publish this unique id.
     this.serviceThreads.delete(serviceId);
-    this.removed.add(serviceId);
-    queueMicrotask(() => this.removed.delete(serviceId));
     const key = this.threadKey(thread);
     const entry = this.advertised.get(key);
     if (entry?.ids.delete(serviceId) && !entry.ids.size) this.advertised.delete(key);
@@ -1322,7 +1314,6 @@ export class DesktopThreadServices extends FederationServices {
   }
 
   override dispose() {
-    this.stopped = true;
     this.serviceThreads.clear();
     this.advertised.clear();
     super.dispose();
