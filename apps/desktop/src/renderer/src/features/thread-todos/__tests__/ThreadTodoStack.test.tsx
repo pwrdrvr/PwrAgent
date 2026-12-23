@@ -758,6 +758,23 @@ describe("thread to-do checklists", () => {
     expect(view.resolve).toHaveBeenCalledWith(card, "done", undefined, undefined);
   });
 
+  it("says in the panel when Do it here is refused, and clears it on the next send", async () => {
+    const card = todo({ id: "here", threadId: "thread-a", kind: "handoff",
+      action: { type: "start_thread", prompt: "Implement it" } });
+    const onDoHere = vi.fn(async () => false);
+    render(<ThreadTodosPanel view={createView([card])} threadKey={threadTodoThreadKey(card)}
+      onStartReview={vi.fn()} onDoHere={onDoHere} />);
+    const send = async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Handoff options" }));
+      await act(async () => { fireEvent.click(screen.getByRole("menuitem", { name: "Do it here" })); });
+    };
+    await send();
+    expect(screen.getByRole("alert").textContent).toContain("The message was not sent.");
+    onDoHere.mockResolvedValueOnce(true);
+    await send();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("reports a failed resolved-queue read", async () => {
     const view = createView([], { listResolved: vi.fn(async () => { throw new Error("Owner disconnected"); }) });
     render(<ThreadTodosPanel view={view} threadKey="remote:owner:codex:thread-a" onStartReview={vi.fn()} />);

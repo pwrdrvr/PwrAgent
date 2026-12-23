@@ -134,6 +134,27 @@ describe("question dismissal ownership", () => {
     expect(screen.getByText(ends)).toBeInTheDocument();
   });
 
+  it.each([true, false])("answers a question once when the operator leaves mid-send (accepted: %s)", async (accepted) => {
+    const elsewhere = <View selectedThread={{ ...thread, id: "thread-2", federation: undefined }} transcriptEntries={[]} />;
+    const mounted = render(<View />);
+    fireEvent.change(screen.getByRole("textbox", { name: "Your answer" }), { target: { value: "Staging" } });
+    fireEvent.click(screen.getByRole("button", { name: "Answer" }));
+    const submission = composer.current!.replySubmission!;
+    expect(submission.text).toContain("Staging");
+    act(() => composer.current!.onReplySubmissionTaken!(submission.id));
+    await act(async () => mounted.rerender(elsewhere));
+    await act(async () => mounted.rerender(<View />));
+    // The draft is still there. Sending it again waits for the first send.
+    const send = screen.queryByRole("button", { name: "Answer" });
+    if (send) await act(async () => fireEvent.click(send));
+    expect(composer.current!.replySubmission).toBeUndefined();
+    await act(async () => composer.current!.onReplySubmissionSettled!(submission.id, accepted));
+    expect(screen.queryAllByText("Sent")).toHaveLength(accepted ? 1 : 0);
+    if (accepted) return;
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Answer" })));
+    expect(composer.current!.replySubmission).toMatchObject({ text: submission.text });
+  });
+
   it.each([true, false])("keeps a review fix sending after the operator leaves mid-send (accepted: %s)", async (accepted) => {
     // Old cards go to the stale tray instead of the deck.
     const now = Date.now();

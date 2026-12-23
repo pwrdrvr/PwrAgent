@@ -172,6 +172,8 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
   const [groupMenu, setGroupMenu] = useState<{ x: number; y: number }>();
   const [showResolved, setShowResolved] = useState(false);
   const [actionError, setActionError] = useState<string>();
+  const shownThreadKeyRef = useRef(threadKey);
+  useLayoutEffect(() => { shownThreadKeyRef.current = threadKey; }, [threadKey]);
   const [staleBusy, setStaleBusy] = useState(false);
   const [staleError, setStaleError] = useState<string>();
   const localKeepActive = useStaleTodoKeepActiveIds();
@@ -418,6 +420,18 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
   const closeGroupMenu = useCallback(() => setGroupMenu(undefined), []);
 
   // One peer can fail both the open queue and the Done list; say it once.
+  const sendHere = props.onDoHere;
+  const onDoHere: typeof sendHere = sendHere
+    ? async (target, options) => {
+        setActionError(undefined);
+        const sent = await sendHere(target, options);
+        // A review card says so itself.
+        if (sent === false && options?.prompt === undefined && shownThreadKeyRef.current === threadKey) {
+          setActionError("The message was not sent. Try again once the composer is free.");
+        }
+        return sent;
+      }
+    : undefined;
   const alertText = [...new Set([actionError, listingError, view.queueError]
     .flatMap((error) => error?.split("\n") ?? []))].join("\n");
 
@@ -614,7 +628,7 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
                                 onStartReview={props.onStartReview}
                                 reviewSetup={props.reviewSetup}
                                 onShowReview={view.openReview}
-                                onDoHere={props.onDoHere}
+                                onDoHere={onDoHere}
                                 onSetItemChecked={(target, item, checked) => {
                                   setActionError(undefined);
                                   void view.setItemChecked(target, item.id, checked).catch(

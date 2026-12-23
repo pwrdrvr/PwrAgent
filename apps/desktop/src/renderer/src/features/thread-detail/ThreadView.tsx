@@ -5152,14 +5152,13 @@ function useThreadQuestionReplies(
 ) {
   const selectedThread = props.selectedThread;
   const asyncQuestionReplyId = useRef(0);
-  const asyncQuestionReplySettlers = useRef(new Map<number, (accepted: boolean) => void>());
   const asyncQuestionSubmissions = useRef(new Map<number, {
     threadKey: string;
     text: string;
     /** The composer is sending it, so its outcome will arrive. */
     taken?: boolean;
-    /** Runs with the send's own outcome, even after the operator left the thread. */
-    onSettled?: (accepted: boolean) => void;
+    /** Reports the send's own outcome, even after the operator left the thread. */
+    settle: (accepted: boolean) => void;
   }>());
   const [asyncQuestionReply, setAsyncQuestionReply] = useState<{
     id: number;
@@ -5218,17 +5217,15 @@ function useThreadQuestionReplies(
     );
   }, [asyncQuestionThreadKey, panelSentAsyncQuestionAnswers, sentAsyncQuestionAnswers]);
   useEffect(() => {
-    const settlers = asyncQuestionReplySettlers.current;
     const submissions = asyncQuestionSubmissions.current;
     return () => {
       // The composer drops a reply addressed to a thread it no longer shows.
-      for (const settle of settlers.values()) settle(false);
-      settlers.clear();
+      // One it already took is still being sent, and settles by that send.
       setAsyncQuestionReply(undefined);
       for (const [id, submission] of submissions) {
         if (submission.taken) continue;
         submissions.delete(id);
-        submission.onSettled?.(false);
+        submission.settle(false);
       }
     };
   }, [asyncQuestionThreadKey]);
@@ -5237,26 +5234,26 @@ function useThreadQuestionReplies(
     busyBehavior?: "queue",
     reviewFix?: boolean,
     collaborationMode?: AppServerCollaborationModeRequest,
-    onSettled?: (accepted: boolean) => void,
   ): Promise<boolean> => {
-    // One answer at a time: the composer applies only the newest submission.
+    // One answer at a time per thread: the composer applies only the newest
+    // submission, and coming back mid-send must not send the same one again.
     if (
       props.composerDisabled
       || !selectedThread
-      || asyncQuestionReplySettlers.current.size > 0
+      || [...asyncQuestionSubmissions.current.values()]
+        .some((submission) => submission.threadKey === asyncQuestionThreadKey)
     ) {
       return Promise.resolve(false);
     }
     asyncQuestionReplyId.current += 1;
     const id = asyncQuestionReplyId.current;
     const thread = selectedThread;
-    asyncQuestionSubmissions.current.set(id, {
-      threadKey: threadSummaryIdentityKey(thread),
-      text,
-      ...(onSettled ? { onSettled } : {}),
-    });
     return new Promise<boolean>((resolve) => {
-      asyncQuestionReplySettlers.current.set(id, resolve);
+      asyncQuestionSubmissions.current.set(id, {
+        threadKey: threadSummaryIdentityKey(thread),
+        text,
+        settle: resolve,
+      });
       setAsyncQuestionReply({
         id,
         threadId: thread.id,
@@ -5377,9 +5374,7 @@ function useThreadQuestionReplies(
     const text = prompt ?? handoff;
     if (!text || !selectedThread || selectedThread.lock || threadTodoThreadKey(todo) !== threadSummaryIdentityKey(selectedThread)) return false;
     const previousReplyId = asyncQuestionReplyId.current;
-    let settle!: (accepted: boolean) => void;
-    const outcome = new Promise<boolean>((resolve) => { settle = resolve; });
-    void handleAnswerAsyncQuestions(text, "queue", reviewFix, undefined, settle);
+    const outcome = handleAnswerAsyncQuestions(text, "queue", reviewFix);
     // A refused reply, as while another is still sending, takes no id.
     if (asyncQuestionReplyId.current === previousReplyId) return false;
     const endSending = beginSendingTodoHere(todo.id);
@@ -5407,10 +5402,8 @@ function useThreadQuestionReplies(
     setAsyncQuestionReply((current) => (current?.id === id ? undefined : current));
   });
   const handleReplySubmissionSettled = useEventCallback((id: number, accepted: boolean) => {
-    const settle = asyncQuestionReplySettlers.current.get(id);
-    asyncQuestionReplySettlers.current.delete(id);
-    // Record the answer even when the operator has left the thread, whose
-    // card was already told the send did not settle there.
+    // Record the answer even when the operator has left the thread, so its
+    // card shows the answer as sent on return.
     const submission = asyncQuestionSubmissions.current.get(id);
     asyncQuestionSubmissions.current.delete(id);
     if (accepted && submission) {
@@ -5422,8 +5415,7 @@ function useThreadQuestionReplies(
         return next;
       });
     }
-    submission?.onSettled?.(accepted);
-    settle?.(accepted);
+    submission?.settle(accepted);
     // A refused reply was never taken.
     setAsyncQuestionReply((current) => (current?.id === id ? undefined : current));
   });
