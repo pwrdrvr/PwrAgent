@@ -4,7 +4,7 @@ import { factoryFleetWorkflowKey, type FactoryBudgetShare, type FactoryFleetWork
 import {
   createFactoryBudgetCoordinator, factoryBudgetShareApplies, retireFactoryBudgetShare, type FactoryBudgetCoordinatorPorts,
 } from "../factory-budget-coordinator";
-import { compareFactoryFleetWorkflows, newestFactoryFleetWorkflow } from "../factory-fleet";
+import { compareFactoryFleetWorkflows, newestFactoryFleetWorkflow, planFactoryBudgetShares } from "../factory-fleet";
 
 const PROP_RUNS = Number(process.env.MBT_RUNS ?? 100);
 const REPO = "github.com/acme/widget";
@@ -193,8 +193,55 @@ describe("Factory budget shares", () => {
           else coordinators[step.who] = make[step.who]!();
           fleet.check();
         }
+        // Once every machine answers, only money that is already gone may exceed the newest budget.
+        for (const id of IDS) fleet.owners[id].online = true;
+        fleet.setFaults([]);
+        await coordinators[1]!.run(REPO);
+        fleet.check();
+        const owners = IDS.map((id) => fleet.owners[id]);
+        const spent = owners.reduce((sum, owner) => sum + owner.used, 0);
+        const mayStillSpend = owners.reduce((sum, owner) => sum + Math.max(0, (owner.share?.usd ?? 0) - owner.used), 0);
+        const newest = newestFactoryFleetWorkflow(owners.map((owner) => owner.workflow))!.dailyBudgetUsd;
+        expect(mayStillSpend).toBeLessThanOrEqual(Math.max(0, newest - spent) + 0.001);
       },
     ), { numRuns: PROP_RUNS });
+  });
+
+  it("settles on equal parts of what is left after money already spent", () => {
+    const usd = (max: number) => fc.integer({ min: 0, max: max * 100 }).map((value) => value / 100);
+    fc.assert(fc.property(
+      usd(40),
+      fc.array(fc.record({ eligible: fc.boolean(), heldUsd: usd(30), usedUsd: usd(30) }), { minLength: 1, maxLength: 5 }),
+      (budget, machines) => {
+        const hosts = machines.map((machine, index) => ({ ...machine, instanceId: `host-${index}`, confirmed: true }));
+        let rounds = 0;
+        for (let changes = planFactoryBudgetShares(budget, hosts); changes.length; changes = planFactoryBudgetShares(budget, hosts)) {
+          expect(rounds += 1).toBeLessThan(10);
+          for (const change of changes) hosts.find((host) => host.instanceId === change.instanceId)!.heldUsd = change.usd;
+        }
+        const spent = hosts.reduce((sum, host) => sum + host.usedUsd, 0);
+        const left = Math.max(0, budget - spent);
+        const mayStillSpend = hosts.reduce((sum, host) => sum + Math.max(0, host.heldUsd - host.usedUsd), 0);
+        expect(mayStillSpend).toBeLessThanOrEqual(left + 0.001);
+        const sharers = hosts.filter((host) => host.eligible);
+        // Nothing stays unused, apart from the cents that do not divide.
+        if (sharers.length) expect(mayStillSpend).toBeGreaterThanOrEqual(left - sharers.length / 100 - 0.001);
+        // Whoever can still spend has the same share as the others who can.
+        const open = sharers.filter((host) => host.heldUsd > host.usedUsd + 0.001).map((host) => host.heldUsd);
+        if (open.length) expect(Math.max(...open) - Math.min(...open)).toBeLessThan(0.011);
+      },
+    ), { numRuns: PROP_RUNS });
+  });
+
+  it("counts what one machine spent above its part when the budget is lowered", async () => {
+    const fleet = makeFleet(30);
+    const coordinator = fleet.coordinator("m4", 1);
+    await coordinator.run(REPO);
+    fleet.owners.m2.used = 10;
+    fleet.toggleMember("m4", IDS, 12);
+    await coordinator.run(REPO);
+    // 10 of 12 is gone, so the other two divide 2. An equal split of 12 would let them reach 18.
+    expect(Object.fromEntries(IDS.map((id) => [id, fleet.owners[id].share?.usd]))).toEqual({ m4: 1, m2: 10, m5: 1 });
   });
 
   it("divides the ceiling once every machine confirmed", async () => {

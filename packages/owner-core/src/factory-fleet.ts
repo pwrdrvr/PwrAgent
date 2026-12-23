@@ -119,6 +119,9 @@ const cents = (usd: number): number => Math.floor(usd * 100 + 1e-6);
  * A share counts against the ceiling until its machine confirms a smaller one,
  * and money already spent counts for the day. So the machines can never spend
  * more than the ceiling together, even when one is offline or a reply is lost.
+ *
+ * A machine that already spent more than an equal part keeps only what it
+ * spent, and the others divide the rest.
  */
 export function planFactoryBudgetShares(
   budgetUsd: number,
@@ -126,18 +129,25 @@ export function planFactoryBudgetShares(
 ): FactoryBudgetChange[] {
   const budget = cents(budgetUsd);
   const ordered = [...hosts].sort((a, b) => compareText(a.instanceId, b.instanceId));
-  const reserved = new Map(ordered.map((host) => [
-    host.instanceId, Math.max(cents(host.heldUsd), Math.ceil(host.usedUsd * 100 - 1e-6)),
-  ]));
+  const spent = (host: FactoryBudgetHost): number => Math.ceil(host.usedUsd * 100 - 1e-6);
+  const reserved = new Map(ordered.map((host) => [host.instanceId, Math.max(cents(host.heldUsd), spent(host))]));
   // An unreachable machine keeps what it may already hold. The rest is divided.
   const reachable = ordered.filter((host) => host.confirmed);
   const sharers = reachable.filter((host) => host.eligible);
   const fixed = ordered.filter((host) => !sharers.includes(host))
-    .reduce((sum, host) => sum + (host.confirmed ? Math.ceil(host.usedUsd * 100 - 1e-6) : reserved.get(host.instanceId)!), 0);
-  const each = sharers.length ? Math.floor(Math.max(0, budget - fixed) / sharers.length) : 0;
+    .reduce((sum, host) => sum + (host.confirmed ? spent(host) : reserved.get(host.instanceId)!), 0);
+  let each = 0;
+  let left = budget - fixed;
+  const bySpending = sharers.map(spent).sort((a, b) => b - a);
+  for (const [index, used] of bySpending.entries()) {
+    each = Math.floor(Math.max(0, left) / (bySpending.length - index));
+    if (used <= each) break;
+    left -= used;
+    each = 0;
+  }
   const changes: FactoryBudgetChange[] = [];
   for (const host of reachable) {
-    const target = host.eligible ? each : 0;
+    const target = host.eligible ? Math.max(each, spent(host)) : 0;
     if (target < cents(host.heldUsd)) {
       changes.push({ instanceId: host.instanceId, usd: target / 100, direction: "lower" });
     }
