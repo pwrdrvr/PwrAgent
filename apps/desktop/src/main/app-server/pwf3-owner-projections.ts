@@ -270,6 +270,12 @@ function normalizeWirePullRequest(pr: Record<string, unknown>) {
 
 // Explicit allowlist, including for future properties on the local contracts.
 // The registry validates every retained value before the RPC is sent.
+export function projectChildSummary(thread: NavigationThreadSummary) {
+  const fields = navigationFields(thread, summaryFields, true);
+  const summary = selectedSummary.parse({ title: thread.title, ...fields }, "encode", []).value;
+  return { id: thread.id, source: thread.source, ...summary };
+}
+
 function navigationFields(thread: NavigationThreadSummary | NavigationRow, shape: object, git: boolean) {
   const fields = new Map<string, unknown>();
   for (const key of Object.keys(shape)) {

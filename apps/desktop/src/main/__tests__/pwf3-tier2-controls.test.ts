@@ -313,3 +313,42 @@ it.each([false, true])("keeps launchpad drafts local and returns owner placement
   }
   expect(legacy).not.toHaveBeenCalled();
 });
+
+it.each([false, true])("keeps parent guards, owner validation and relative child moves (routed %s)", async routed => {
+  const { backend, owner, viewer, gateway, legacy } = await network(routed);
+  for (const node of [owner, viewer, gateway]) node?.caps.push("thread_grouping", "thread_parent_mutation_v1");
+  const thread = { backend: "codex", threadId: "t" } as const;
+  const parent = { ...thread, parentThreadId: "p", parentThreadBackend: "claude", parentThreadInstanceId: "viewer" } as const;
+  const set = vi.fn(async () => parent);
+  const error = { ok: false, error: { code: "invalid_arguments", message: "Cycle" } };
+  const mutate = vi.fn(async () => error);
+  const group = { backend: thread.backend, parentThreadId: thread.threadId };
+  const order = vi.fn(async () => ({ ...group, threadIds: ["b", "a"] }));
+  const mount = vi.fn(async () => ({ mounted: true }));
+  Object.assign(owner.desktop.backend, {
+    setThreadParent: set, mutateThreadParentV1: mutate, updateSubthreadOrder: order, mountRemoteChild: mount,
+    setSubthreadsCollapsed: async () => ({ ...group, collapsed: false }),
+  });
+  const change = { ...parent, expectedParent: null };
+  expect(await backend.setThreadParent(change)).toEqual(parent);
+  expect(set).toHaveBeenCalledWith(change);
+  const check = { ...thread, dryRun: true, parentBackend: "claude", parentThreadId: "p" } as const;
+  expect(await backend.mutateThreadParentV1(check)).toEqual(error);
+  expect(mutate).toHaveBeenCalledWith(check);
+  for (const edit of [{ threadIds: ["b", "a"] }, { insertAfter: { threadId: "a", sourceThreadId: "b" } },
+    { move: { threadId: "a", anchorThreadId: "b", placement: "after" as const } }]) {
+    const request = { ...group, ...edit };
+    expect(await backend.updateSubthreadOrder(request)).toEqual({ ...group, threadIds: ["b", "a"] });
+    expect(order).toHaveBeenCalledWith(request);
+  }
+  expect(await backend.setSubthreadsCollapsed({ ...group, collapsed: true })).toEqual({ ...group, collapsed: false });
+  const child = {
+    ref: { backend: thread.backend, threadId: "c", target: { scope: "remote" as const, instanceId: "viewer" } },
+    summary: { id: "c", source: thread.backend, title: "Child", titleSource: "explicit" as const, inbox: { inInbox: false },
+      linkedDirectories: [], parentThreadId: thread.threadId, parentThreadBackend: thread.backend, parentThreadInstanceId: "owner" },
+    instanceLabel: "Viewer",
+  };
+  expect(await backend.mountRemoteChild(child)).toEqual({ mounted: true });
+  expect(mount).toHaveBeenCalledWith(child);
+  expect(legacy).not.toHaveBeenCalled();
+});

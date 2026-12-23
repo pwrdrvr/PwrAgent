@@ -1,3 +1,4 @@
+import { parentReply } from "@pwragent/shared/contracts/pwf3-placement";
 import { stageIntakeAttachments } from "./federation-turn-input-attachments";
 import type {
   CompactThreadResponse, ControlThreadTurnRecoveryRequest, ControlThreadTurnRecoveryResponse, StartReviewRequest, StartReviewResponse,
@@ -140,10 +141,11 @@ export interface DesktopPlatformServices extends DesktopServices {
     undo: PlacementChange<"thread.undoPlacement", Thread>;
     reorderThreads: PlacementChange<"thread.reorderPins", { projectKey: string }>;
     reorderDirectories: PlacementChange<"directory.reorderPins", object>;
-    mount: ThreadChange<"thread.mount">;
-    parent: ThreadChange<"thread.parent">;
-    order: ThreadChange<"thread.order">;
-    collapse: ThreadChange<"thread.collapse">;
+    mount: BackendOperation<"mountRemoteChild">;
+    parent: BackendOperation<"setThreadParent">;
+    mutate: BackendOperation<"mutateThreadParentV1">;
+    order: BackendOperation<"updateSubthreadOrder">;
+    collapse: BackendOperation<"setSubthreadsCollapsed">;
   };
   turns: {
     // Use the exact revision advertised by the owner's queue projection.
@@ -882,10 +884,42 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     threadUndoPlacement: (t, i, c, w) => placed(i.placementInput, placement.undo({ ...local(t), ...i }, { ...c, ...w })),
     threadReorderPins: (t, i, c, w) => placed(i.placementInput, placement.reorderThreads({ projectKey: t.projectKey, ...i }, { ...c, ...w })),
     directoryReorderPins: (_, i, c, w) => placed(i.placementInput, placement.reorderDirectories(i, { ...c, ...w })),
-    threadMount: (t, i, c, w) => confirm(placement.mount({ ...local(t), ...i }, { ...c, ...w })),
-    threadParent: (t, i, c, w) => confirm(placement.parent({ ...local(t), ...i }, { ...c, ...w })),
-    threadOrder: (t, i, c, w) => confirm(placement.order({ ...local(t), ...i }, { ...c, ...w })),
-    threadCollapse: (t, i, c, w) => confirm(placement.collapse({ ...local(t), ...i }, { ...c, ...w })),
+    async threadMount(t, i) {
+      if (!i.mount || i.mount.summary.id !== i.child.threadId || i.mount.summary.source !== i.child.backend
+        || i.mount.summary.parentThreadId !== t.threadId || (i.mount.summary.parentThreadBackend ?? i.child.backend) !== t.backend) return failed;
+      const result = await placement.mount({
+        ...i.mount, ref: { ...local(i.child), target: { scope: "remote", instanceId: i.owner } },
+      });
+      return { ...completed, result: { revision: revision(result), mounted: result.mounted } };
+    },
+    async threadParent(t, i) {
+      const target = local(t);
+      if (!("groupAction" in i)) {
+        await placement.parent({ ...target, parentThreadId: i.parent?.threadId ?? null,
+          ...(i.parent && { parentThreadBackend: local(i.parent).backend }) });
+        return completed;
+      }
+      if (i.groupAction.operation === "set") {
+        const { operation: _operation, ...change } = i.groupAction;
+        const assignment = omitUndefinedFields(await placement.parent({ ...target, ...change }));
+        return { ...completed, result: { revision: revision(assignment), parentReply: { assignment } } };
+      }
+      const { operation: _operation, ...request } = i.groupAction;
+      const response = await placement.mutate({ ...target, ...request });
+      const inspection = parentReply.parse({ inspection: omitUndefinedFields(response) }, "encode", []).value;
+      return { ...completed, result: { revision: revision(inspection), parentReply: inspection } };
+    },
+    async threadOrder(t, i) {
+      const { backend, threadId: parentThreadId } = local(t);
+      const action = "groupAction" in i ? i.groupAction : { threadIds: i.threads.map(child => child.threadId) };
+      const ordered = omitUndefinedFields(await placement.order({ backend, parentThreadId, ...action }));
+      return "groupAction" in i ? { ...completed, result: { revision: revision(ordered), ordered } } : completed;
+    },
+    async threadCollapse(t, i) {
+      const { backend, threadId: parentThreadId } = local(t);
+      const collapseResult = await placement.collapse({ backend, parentThreadId, collapsed: i.enabled });
+      return i.collapseDetails ? { ...completed, result: { revision: revision(collapseResult), collapseResult } } : completed;
+    },
     turnRestart: (t, i) => recover(t, i.expectedTurnId, "retry-now", !!i.recoverNow),
     queueEdit: (t, i, c) => editQueue(t, async () => {
       if ("replacement" in i) {

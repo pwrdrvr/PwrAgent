@@ -1,5 +1,6 @@
 import { array, bool, enumeration as one, literal as lit, optional as opt, struct as row, text, u32, u53, union } from "./pwf3-schema";
-import { backend, lock } from "./pwf3-navigation-fields";
+import { nullable } from "./pwf3-checkouts";
+import { backend, lock, summaryFields } from "./pwf3-navigation-fields";
 
 const id = text(512, 1);
 const path = text(4096);
@@ -56,3 +57,39 @@ export const placement = {
   pin: row({ rank: opt(id) }),
   pinned: row({ directoryKey, pinnedRank: opt(id) }),
 };
+
+const child = row({ ...thread, target: union(row({ scope: lit("local") }), row({ scope: lit("remote"), instanceId: id })) });
+const summary = row({ id, source: backend, title, ...summaryFields });
+const parentRef = row({ ...thread, instanceId: opt(id) });
+const remote = row({ ...thread, instanceId: id });
+export const parentMutation = union(
+  row({ operation: lit("set"), parentThreadId: opt(nullable(id)), parentThreadBackend: opt(nullable(backend)),
+    parentThreadInstanceId: opt(nullable(id)), expectedParent: opt(nullable(parentRef)) }),
+  row({ operation: lit("validate"), parentThreadId: opt(id), parentBackend: opt(backend), detachFromParent: opt(bool), dryRun: bool }),
+);
+export const parentReply = union(
+  row({ assignment: row({ ...thread, parentThreadId: opt(id), parentThreadBackend: opt(backend), parentThreadInstanceId: opt(id) }) }),
+  row({ inspection: union(
+    row({ ok: lit(false), error: row({
+      code: one("invalid_arguments", "not_found", "peer_unavailable", "forbidden", "unsupported_operation", "project_paused", "internal_error"),
+      message: label,
+    }) }),
+    row({ ok: lit(true), data: row({ mutation: row({
+      ...thread, instanceId: opt(id), instanceLabel: opt(label), dryRun: bool,
+      changes: array(row({ field: lit("parent"), status: one("applied", "would_apply"), to: opt(nullable(row(thread))) }), 1),
+      cleanupPending: opt(bool), notes: opt(array(label, 256)),
+    }) }) }),
+  ) }),
+);
+export const mount = row({ summary, instanceLabel: label });
+export const childOrder = union(
+  row({ threadIds: array(id, 4096) }),
+  row({ insertAfter: row({ threadId: id, sourceThreadId: id }) }),
+  row({ move: row({ threadId: id, anchorThreadId: id, placement: one("before", "after") }) }),
+  row({ archivePromotion: row({
+    archived: remote, anchor: remote, expectedParent: nullable(parentRef), expectedChildOrder: array(id, 4096),
+    parent: nullable(remote), parentSummary: opt(summary), parentInstanceLabel: opt(label),
+    children: array(row({ ref: child, summary, instanceLabel: label }), 4096), dryRun: opt(bool),
+  }) }),
+);
+export const ordered = row({ backend, parentThreadId: id, threadIds: opt(array(id, 4096)) });

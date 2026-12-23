@@ -13,7 +13,7 @@
   "directory": "rIvkn1GyzV7jr8Nbar1sKUoxEXlgVv0ArBpQIGren0I=",
   "domain.read/navigation.workspace": "gZzRYs7frIjMHktlX+ZwkoRQVuZlOuC8iLtdcbz3weI=",
   "domain.read/search.metadata": "CrfJJxfmYjV4WMXno7P72Ksl0L741sI/80i7aHBKOy8=",
-  "events.subscribe/command": "HwGHPGpNVGktkRCoBQeo8Dl203XWX8OV6WuDHLV8GLU=",
+  "events.subscribe/command": "DaYuoMrDw468SsIwiDh81nJj5xC7+gmG/RZVjXh2ffU=",
   "events.subscribe/dashboard": "6P7O4y9Mf3/FVyAQQzEmM94m8kfqhQncxpYb/CesiBo=",
   "thread.subscribe/thread": "AK2NgEiz3RVYuXqk7tHbm/51f2C4lNK9CBsGLSNZCKY=",
   "resource.prepare": "U0WTfu37KE7kqCOo8aBOpn/evZ7e78xASHg+6fC4ESY=",
@@ -192,5 +192,13 @@
   "command.receipt/launchpad.ensure": "Foj2joWE6YgHDI6c1wVnWUETGS4+H3H5p2uPPtBTk0s=",
   "command.receipt/launchpad.manage": "44HTvFWNOuDFeMGw2TToU93d0GYZ37ApEs8rJaluW0A=",
   "domain.read/launchpad.status": "/hyBpnlaTyIRjH9t6w9oC9vLsCvWMVJBKAttaIYdzd4=",
-  "domain.read/navigation.launchpad": "fGp7kt9UZV4iQoLZnCGMZ7QxkHQSsiSO0Hkr0YQRayg="
+  "domain.read/navigation.launchpad": "fGp7kt9UZV4iQoLZnCGMZ7QxkHQSsiSO0Hkr0YQRayg=",
+  "command.dispatch/thread.collapse": "ckruBAGZx4XKjlEBZf221OapZj9JIg6LNvPOlGR4NR4=",
+  "command.dispatch/thread.mount": "R51CZLX6ZWa9yH4qmaxkNOhJausrBlY27xcSOwzdp5k=",
+  "command.dispatch/thread.order": "A0eYXGQXc4hNFbqRwsCpniaOk2jKNSE+sUrcX4/Xca8=",
+  "command.dispatch/thread.parent": "80PC7JG3m2NWUjxtOH/gZwBAoEnbVEQAwkQXvCzbdxk=",
+  "command.receipt/thread.collapse": "8+3E8PtMR60mOKmfkOa13yLq7dSXEWX+sC3V7ln2vR0=",
+  "command.receipt/thread.mount": "bpLID36hUVVsRXPEYCFPSTKq8mNCv9UDngoJEqjVMNI=",
+  "command.receipt/thread.order": "CBHK70nkY28m+0N0BvjxeNMHhBkLiV+Ci3qfHTCO+Fk=",
+  "command.receipt/thread.parent": "4aCIQPtZG1iIyeTMOLw3/Ydw8sdl1GYl5c8JyZHWHW8="
 }

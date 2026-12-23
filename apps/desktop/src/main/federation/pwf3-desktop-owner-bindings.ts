@@ -460,32 +460,11 @@ function bindPlacementPorts(desktop: DesktopEngineServices): DesktopPlatformServ
       );
       return { entries: Object.entries(pinnedRanks).map(([key, rank]) => ({ key, rank })) };
     },
-    async mount({ backend: b, threadId, owner, child }) {
-      await requireFn(backend.mountRemoteChild)({
-        parentBackend: b, parentThreadId: threadId, childInstanceId: owner,
-        childBackend: child.backend, childThreadId: child.threadId,
-      } as unknown as Parameters<NonNullable<FederationBackendOperations["mountRemoteChild"]>>[0]);
-      return true;
-    },
-    async parent({ backend: b, threadId, parent }) {
-      await requireFn(backend.setThreadParent)({
-        backend: b, threadId,
-        parentThreadId: parent?.threadId ?? null,
-        parentThreadBackend: parent?.backend,
-      } as Parameters<NonNullable<FederationBackendOperations["setThreadParent"]>>[0]);
-      return true;
-    },
-    async order({ backend: b, threadId, threads }) {
-      await requireFn(backend.updateSubthreadOrder)({
-        backend: b, parentThreadId: threadId,
-        orderedChildIds: threads.map(t => t.threadId),
-      } as unknown as Parameters<NonNullable<FederationBackendOperations["updateSubthreadOrder"]>>[0]);
-      return true;
-    },
-    async collapse({ backend: b, threadId, enabled }) {
-      await requireFn(backend.setSubthreadsCollapsed)({ backend: b, parentThreadId: threadId, collapsed: enabled });
-      return true;
-    },
+    mount: request => requireFn(backend.mountRemoteChild)(request),
+    parent: request => requireFn(backend.setThreadParent)(request),
+    mutate: request => requireFn(backend.mutateThreadParentV1)(request),
+    order: request => requireFn(backend.updateSubthreadOrder)(request),
+    collapse: request => requireFn(backend.setSubthreadsCollapsed)(request),
   };
 }
 

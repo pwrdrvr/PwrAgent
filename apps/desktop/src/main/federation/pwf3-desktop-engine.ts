@@ -1,3 +1,4 @@
+import { projectChildSummary } from "../app-server/pwf3-owner-projections";
 import { buildDesktopPlatformServices, readCheckoutViews, type DesktopEngineServices } from "./pwf3-desktop-owner-bindings";
 import { type NavigationRow } from "@pwragent/shared/contracts/navigation";
 import { collections, commands, fullRow, scheduleMetadata, type scheduleSelection } from "@pwragent/shared/contracts/pwf3-registry";
@@ -533,6 +534,8 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         const target = "selector" in request ? request.selector : request.target;
         if ((request.tag === "git.heldWakes" || request.tag === "git.resolveWake" || request.tag === "git.automation")
           && (context.callerNamespace || !caps.includes("project_forge_automation") || !caps.includes("turn_control"))) return false;
+        if (request.tag === "thread.mount" && "typedInput" in request && request.typedInput.mount
+          && (request.typedInput.owner !== viewer || request.typedInput.mount.summary.parentThreadInstanceId !== owner)) return false;
         if (request.tag === "git.remove" && "typedInput" in request && "gitAction" in request.typedInput) {
           const entries = request.typedInput.gitAction;
           if (context.callerNamespace || !authority?.allows(() => entries.map(entry => app.origins.get(entry.backend, entry.threadId)))) {
@@ -3013,63 +3016,64 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async mountRemoteChild(request: Input<"mountRemoteChild">) {
     const client = this.native();
     if (!client) return super.mountRemoteChild(request);
-    const req = request as unknown as { parentBackend?: string; parentThreadId?: string; childInstanceId?: string; childBackend?: string; childThreadId?: string };
-    await confirmed(client, {
+    const { ref, summary, instanceLabel } = request;
+    if (ref.target.scope !== "remote" || !summary.parentThreadId) throw new CommandError(E.ERR_INVALID_REQUEST);
+    const receipt = await confirmed(client, {
       ...admission(client), tag: "thread.mount",
-      target: { backend: req.parentBackend ?? "codex", threadId: req.parentThreadId ?? "" },
-      typedInput: { owner: req.childInstanceId ?? client.peer, child: { backend: req.childBackend ?? "codex", threadId: req.childThreadId ?? "" } },
+      target: { backend: summary.parentThreadBackend ?? ref.backend, threadId: summary.parentThreadId },
+      typedInput: { owner: ref.target.instanceId, child: identity(ref), mount: { summary: projectChildSummary(summary), instanceLabel } },
     });
-    return { mounted: true } as unknown as Awaited<ReturnType<Backend["mountRemoteChild"]>>;
+    if (receipt.tag !== "thread.mount" || !receipt.result?.mounted) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return { mounted: true as const };
   }
 
   override async setThreadParent(request: Input<"setThreadParent">) {
     const client = this.native();
     if (!client) return super.setThreadParent(request);
-    const target = { backend: request.backend ?? "codex", threadId: request.threadId };
-    await confirmed(client, {
-      ...admission(client), tag: "thread.parent", target,
-      typedInput: {
-        ...(request.parentThreadId && { parent: { backend: request.parentThreadBackend ?? target.backend, threadId: request.parentThreadId } }),
-        revision: emptyRev(),
-      },
-    });
-    return { ...target, parentThreadId: request.parentThreadId } as unknown as Awaited<ReturnType<Backend["setThreadParent"]>>;
+    const { threadId, backend = "codex", federationTarget: _target, ...change } = request;
+    const receipt = await confirmed(client, { ...admission(client), tag: "thread.parent", target: { backend, threadId },
+      typedInput: { groupAction: omitUndefinedFields({ operation: "set" as const, ...change }) } });
+    if (receipt.tag !== "thread.parent" || !receipt.result?.parentReply || !("assignment" in receipt.result.parentReply)) {
+      throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    }
+    return receipt.result.parentReply.assignment;
   }
 
   override async mutateThreadParentV1(request: Input<"mutateThreadParentV1">) {
     const client = this.native();
     if (!client) return super.mutateThreadParentV1(request);
-    const req = request as unknown as { backend?: string; threadId: string; parentThreadId?: string | null; parentThreadBackend?: string };
-    const target = { backend: req.backend ?? "codex", threadId: req.threadId };
-    await confirmed(client, {
-      ...admission(client), tag: "thread.parent", target,
-      typedInput: {
-        ...(req.parentThreadId && { parent: { backend: req.parentThreadBackend ?? target.backend, threadId: req.parentThreadId } }),
-        revision: emptyRev(),
-      },
-    });
-    return {} as Awaited<ReturnType<Backend["mutateThreadParentV1"]>>;
+    const { backend, threadId, ...change } = request;
+    const receipt = await confirmed(client, { ...admission(client), tag: "thread.parent", target: { backend, threadId },
+      typedInput: { groupAction: omitUndefinedFields({ operation: "validate" as const, ...change }) } });
+    if (receipt.tag !== "thread.parent" || !receipt.result?.parentReply || !("inspection" in receipt.result.parentReply)) {
+      throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    }
+    return receipt.result.parentReply.inspection;
   }
 
   override async updateSubthreadOrder(request: Input<"updateSubthreadOrder">) {
     const client = this.native();
     if (!client) return super.updateSubthreadOrder(request);
-    const req = request as unknown as { backend?: string; parentThreadId?: string; orderedChildIds?: string[] };
-    const backend = req.backend ?? "codex";
-    await confirmed(client, {
-      ...admission(client), tag: "thread.order",
-      target: { backend, threadId: req.parentThreadId ?? "" },
-      typedInput: { threads: (req.orderedChildIds ?? []).map(threadId => ({ backend, threadId })), revision: emptyRev() },
-    });
-    return {} as Awaited<ReturnType<Backend["updateSubthreadOrder"]>>;
+    const { parentThreadId, backend = "codex", federationTarget: _target, ...edit } = request;
+    const promotion = edit.archivePromotion;
+    const groupAction = !promotion ? edit : { archivePromotion: {
+      ...promotion, parentSummary: promotion.parentSummary && projectChildSummary(promotion.parentSummary),
+      children: promotion.children.map(child => ({ ...child, summary: projectChildSummary(child.summary) })),
+    } };
+    const receipt = await confirmed(client, { ...admission(client), tag: "thread.order",
+      target: { backend, threadId: parentThreadId }, typedInput: { groupAction: omitUndefinedFields(groupAction) } });
+    if (receipt.tag !== "thread.order" || !receipt.result?.ordered) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return receipt.result.ordered;
   }
 
   override async setSubthreadsCollapsed(request: Input<"setSubthreadsCollapsed">) {
     const client = this.native();
     if (!client) return super.setSubthreadsCollapsed(request);
     const target = { backend: request.backend ?? "codex", threadId: request.parentThreadId };
-    await confirmed(client, { ...admission(client), tag: "thread.collapse", target, typedInput: { enabled: request.collapsed } });
-    return { backend: target.backend, parentThreadId: request.parentThreadId, collapsed: request.collapsed } as unknown as Awaited<ReturnType<Backend["setSubthreadsCollapsed"]>>;
+    const receipt = await confirmed(client, { ...admission(client), tag: "thread.collapse", target,
+      typedInput: { enabled: request.collapsed, collapseDetails: true } });
+    if (receipt.tag !== "thread.collapse" || !receipt.result?.collapseResult) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return receipt.result.collapseResult;
   }
 
   override async manageThreadDependencies(request: Input<"manageThreadDependencies">) {

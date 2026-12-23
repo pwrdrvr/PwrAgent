@@ -22,7 +22,7 @@ import { QUEUED_DISPLAY_TEXT_MAX_RAW } from "../queued-display-text";
 import { acpRuntime, runtime, selection, selectionRequest } from "./pwf3-selected-detail";
 import { activityReport, activityWindow, analysisOptions, analysisReport, family, familyOptions, pricing } from "./pwf3-pricing";
 import { checkoutAction, checkoutOutcome, checkoutQuery, checkoutReply } from "./pwf3-checkouts";
-import { placement } from "./pwf3-placement";
+import { placement, parentMutation, parentReply, childOrder, ordered, mount } from "./pwf3-placement";
 import { deliveryAction, destinationQuery, destinationReply } from "./pwf3-messaging";
 import { accounting, coverage } from "./pwf3-accounting";
 import { NAVIGATION_ATTENTION_SCOPES, NAVIGATION_GIT_FILTER_KINDS } from "./navigation";
@@ -1175,10 +1175,13 @@ function buildCommands() {
       row({ revision, placementResult: opt(placement.pinned) })),
     "directory.reorderPins": manage(ownerTarget, row({ dirs: array(id, 200), revision, placementInput: opt(placement.directoryOrder) }),
       row({ revision, placementResult: opt(placement.ranks) })),
-    "thread.mount": manage(threadKey, row({ owner: peer, child: threadKey })),
-    "thread.parent": manage(threadKey, row({ parent: opt(threadKey), revision })),
-    "thread.order": manage(threadKey, order),
-    "thread.collapse": manage(threadKey, flag),
+    "thread.mount": manage(threadKey, row({ owner: peer, child: threadKey, mount: opt(mount) }),
+      row({ revision, mounted: opt(lit(true)) })),
+    "thread.parent": manage(threadKey, union(row({ parent: opt(threadKey), revision }), row({ groupAction: parentMutation })),
+      row({ revision, parentReply: opt(parentReply) })),
+    "thread.order": manage(threadKey, union(order, row({ groupAction: childOrder })), row({ revision, ordered: opt(ordered) })),
+    "thread.collapse": manage(threadKey, row({ enabled: bool, collapseDetails: opt(lit(true)) }),
+      row({ revision, collapseResult: opt(row({ backend: nativeBackend, parentThreadId: id, collapsed: bool })) })),
   });
   const turnCommands = () => ({
     "turn.start": submit(row({ threadId: id, backend: id, factoryAdmission: opt(lit(true)), durableFiles: opt(lit(true)) }), turnInput, row({ turnId: id })),
@@ -1851,6 +1854,7 @@ function buildRegistry() {
       } : undefined;
     }
     register("command.dispatch", profileId, mask, dispatch, receipt, shared, v => {
+      if ("groupAction" in v.typedInput || "collapseDetails" in v.typedInput || "mount" in v.typedInput) return { profileVersion: 5 };
       if ("ensure" in v.typedInput || "attachment" in v.typedInput && tag === "directory.attach" || "detachment" in v.typedInput
         || "creationKey" in v.target || "cancelCreation" in v.typedInput) return { profileVersion: 5 };
       if ("backgroundThread" in v.typedInput) return { additionalProfiles: [[2, 5]] as const, requiredGrantScopes: mask | 4n };
