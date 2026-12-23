@@ -6,6 +6,7 @@ import { WebSocket, WebSocketServer } from "ws";
 import { expect, test } from "./fixtures/electron-test";
 import { launchElectronApp } from "./fixtures/electron-app";
 import { startInProcessFederationGateway } from "./fixtures/federation-gateway";
+import { recordOpenedLinks } from "./fixtures/opened-links";
 
 test("remote thread services explicitly connect real HTTP and WS and release on disconnect", async ({ browserName: _browserName }, testInfo) => {
   const http = createServer((_request, response) => response.end("Invented preview data"));
@@ -105,13 +106,7 @@ test("a localhost link in a remote thread opens through a forward the agent neve
   try {
     app = await launchElectronApp({ fixturePath: path.join(process.cwd(), "e2e/fixtures/smoke/replay.fixture.json"), secretStorage: "memory" });
     const { window, electronApp } = app;
-    // Record what would reach the operating system's browser.
-    await electronApp.evaluate(({ shell }) => {
-      const urls: string[] = [];
-      (globalThis as unknown as { openedUrls: string[] }).openedUrls = urls;
-      shell.openExternal = async (url) => { urls.push(url); };
-    });
-    const openedUrls = async () => await electronApp.evaluate(() => (globalThis as unknown as { openedUrls: string[] }).openedUrls);
+    const openedUrls = await recordOpenedLinks(electronApp, testInfo.outputPath("opened-links"));
     await window.getByRole("button", { name: "Open settings" }).click();
     await window.getByRole("navigation", { name: "Settings sections" }).getByRole("button", { name: "Federation", exact: true }).click();
     await window.getByText("Full invites", { exact: true }).click();
@@ -151,8 +146,12 @@ test("a localhost link in a remote thread opens through a forward the agent neve
     await remote.screenshot({ path: testInfo.outputPath("link-refused.png") });
     expect(await openedUrls()).toHaveLength(1);
   } finally {
-    await app?.close();
-    await gateway.close();
-    if (http.listening) await new Promise<void>((resolve) => http.close(() => resolve()));
+    try {
+      await app?.close();
+    } finally {
+      await gateway.close();
+      http.closeAllConnections();
+      if (http.listening) await new Promise<void>((resolve) => http.close(() => resolve()));
+    }
   }
 });
