@@ -14,6 +14,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { isNativeClaudeSourceKey, nativeClaudeReviewCommand } from "./native-claude-capture.mjs";
+import { beforeDeadline, deadlineExceeded, runThenShutDownOwner } from "./owner-shutdown";
 import { reviewedMergeBase } from "./review-range.mjs";
 import { checkoutReviewSnapshot, initReviewWorkspace, writePinnedReviewPatch } from "./review-workspace.mjs";
 import {
@@ -42,18 +43,9 @@ import {
   resolveActiveProfileName,
 } from "@pwragent/desktop-main/profile";
 import { getDesktopOverlayStore } from "@pwragent/desktop-main/storage/desktop-overlay-store";
-import {
-  disposeAppState,
-  isAppStateInitialized,
-} from "@pwragent/desktop-main/storage/desktop-state-lifecycle";
 import { issueProviderDiscoveryPermit } from "@pwragent/desktop-main/settings/provider-discovery-permit";
 import { createHeadlessOwnerHostServices } from "@pwragent/desktop-main/headless/owner-host-services";
-import {
-  disposeOwnerServices,
-  disposeOwnerServicesSync,
-  prepareOwnerShutdown,
-  startOwnerServices,
-} from "@pwragent/desktop-main/owner-services";
+import { startOwnerServices } from "@pwragent/desktop-main/owner-services";
 
 type CohortCase = {
   id: string;
@@ -97,23 +89,13 @@ type ApprovalTelemetry = {
 };
 
 type Outcome = { status: "completed" | "failed" | "cancelled" | "timeout"; error?: string };
-const deadlineExceeded = Symbol("deadline exceeded");
+// Setup records the workspace here at once, so it can be removed however the cell ends.
+type StagedCell = { workspacePath?: string };
 const approvalMethods = new Set([
   "turn/requestApproval", "review/requestApproval", "item/commandExecution/requestApproval",
   "item/fileChange/requestApproval", "item/permissions/requestApproval", "applyPatchApproval", "execCommandApproval",
 ]);
 const runFile = promisify(execFile);
-
-async function beforeDeadline<T>(operation: Promise<T>, timeout: number): Promise<T | typeof deadlineExceeded> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([operation, new Promise<typeof deadlineExceeded>((resolve) => {
-      timer = setTimeout(() => resolve(deadlineExceeded), Math.max(0, timeout));
-    })]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
 
 function writeCell(file: string, record: unknown): void {
   const temporary = `${file}.${process.pid}.tmp`;
@@ -393,8 +375,24 @@ async function main() {
 
   const registry = services.registry;
   let unsubscribe: (() => void) | undefined;
+  const abandonedSetups: Promise<void>[] = [];
 
-  try {
+  function removeWorkspace(staged: StagedCell): void {
+    if (keepWorkspaces || !staged.workspacePath) return;
+    try {
+      fs.rmSync(staged.workspacePath, { recursive: true, force: true });
+    } catch (error) {
+      stopReason ??= "Could not remove a review workspace.";
+      console.error("[eval] Could not remove a review workspace.", ...(blind ? [] : [error]));
+    }
+  }
+
+  await runThenShutDownOwner({
+    reason: "eval-complete",
+    stopListening: () => unsubscribe?.(),
+    reportHiddenFailure: (error) =>
+      console.error("[eval] Owner shutdown also failed.", ...(blind ? [] : [error])),
+  }, async () => {
     let backendsList: Awaited<ReturnType<typeof registry.listBackends>>["backends"] = [];
     const getModels = (entry: (typeof backendsList)[number] | undefined) =>
       entry?.launchpadOptions?.models?.length
@@ -585,7 +583,7 @@ async function main() {
       return registry.interruptTurn({ backend: started.backend, threadId: started.threadId, turnId: started.turnId });
     }
 
-    async function runOne(c: CohortCase, arm: ArmId) {
+    async function runOne(c: CohortCase, arm: ArmId, staged: StagedCell) {
       const outPath = path.join(resultsDir, `${c.id}--${arm}.json`);
       const prNum = c.baseline.prNumber ?? c.pr;
       const backend: AppServerBackendKind = armBackend[arm];
@@ -616,7 +614,6 @@ async function main() {
       const setupAbort = new AbortController();
       const { signal } = setupAbort;
       let mergeBaseCommit: string | undefined;
-      let workspacePath: string | undefined;
       let key: string | undefined;
       let waiter: Waiter | undefined;
       let started: StartReviewResponse | undefined;
@@ -624,7 +621,7 @@ async function main() {
       let outcome: Outcome;
       const timedOut = (stage: string): Outcome => ({ status: "timeout", error: `Timed out during ${stage} after ${timeoutMs}ms` });
       try {
-        const setup = await beforeDeadline((async () => {
+        const settingUp = (async () => {
           await ensureCommitPresent(repoCwd, remote, prNum, c.baseline.baseCommit, sourceGitEnv, signal);
           await ensureCommitPresent(repoCwd, remote, prNum, c.baseline.headCommit, sourceGitEnv, signal);
           const mergeBase = reviewedMergeBase(repoCwd, c.baseline.baseCommit, c.baseline.headCommit);
@@ -632,6 +629,7 @@ async function main() {
             source: repoCwd, parent: workspacesDir, name: `${c.id}--${arm}`,
             base: c.baseline.baseCommit, head: c.baseline.headCommit, mergeBase, signal,
           });
+          staged.workspacePath = cwd;
           const antigravityAccess = arm === "neon" && !allowFullAccess ? {
             mode: "plan" as const,
             fullAccess: false,
@@ -669,16 +667,19 @@ async function main() {
           });
 
           return { parent, prUrl, mergeBase, cwd, antigravityAccess };
-        })(), remaining());
+        })();
+        const setup = await beforeDeadline(settingUp, remaining());
         if (setup === deadlineExceeded) {
           setupAbort.abort();
+          // The step in progress can still finish and write to the workspace, so remove it again then.
+          const removeAgain = () => removeWorkspace(staged);
+          abandonedSetups.push(settingUp.then(removeAgain, removeAgain));
           outcome = timedOut("cell setup");
         } else if (stopReason) {
           outcome = { status: "cancelled", error: stopReason };
         } else {
           const { parent, prUrl, mergeBase, cwd, antigravityAccess } = setup;
           mergeBaseCommit = mergeBase;
-          workspacePath = cwd;
           key = `${backend}:${parent.threadId}`;
           let resolve!: Waiter["resolve"];
           const terminal = new Promise<Outcome>((done) => { resolve = done; });
@@ -788,7 +789,8 @@ async function main() {
       const record = {
         identity,
         caseId: c.id, prNumber: prNum, arm, backend, model: waiter?.reviewerModel ?? model,
-        baseCommit: c.baseline.baseCommit, headCommit: c.baseline.headCommit, mergeBaseCommit, workspacePath,
+        baseCommit: c.baseline.baseCommit, headCommit: c.baseline.headCommit, mergeBaseCommit,
+        workspacePath: staged.workspacePath,
         baseBranch: c.baseline.baseBranch,
         reasoningEffort: reasoningEffort ?? null,
         ...(revLabel ? { revLabel } : {}),
@@ -813,9 +815,6 @@ async function main() {
         completedAt: new Date().toISOString(),
       };
       writeCell(outPath, record);
-      if (workspacePath && !keepWorkspaces) {
-        fs.rmSync(workspacePath, { recursive: true, force: true });
-      }
       totals[record.status] += 1;
       if (!blind) {
         const tokPart = usage && usage.source !== "none"
@@ -836,11 +835,14 @@ async function main() {
           const c = selectedCases[idx]!;
           for (const arm of requestedArms) {
             if (stopReason) break;
+            const staged: StagedCell = {};
             try {
-              await runOne(c, arm);
+              await runOne(c, arm, staged);
             } catch (error) {
               stopReason = "Could not persist a matrix cell.";
               if (!blind) console.error(stopReason, error);
+            } finally {
+              removeWorkspace(staged);
             }
           }
         }
@@ -849,20 +851,7 @@ async function main() {
     await Promise.all(workers);
     console.log(`[eval] Cell totals: ${JSON.stringify(totals)}`);
     if (stopReason) throw new Error(stopReason);
-  } finally {
-    unsubscribe?.();
-    prepareOwnerShutdown();
-    try {
-      if (await beforeDeadline(disposeOwnerServices("eval-complete"), 10_000) === deadlineExceeded) {
-        throw new Error("Headless owner shutdown did not complete.");
-      }
-    } finally {
-      if (isAppStateInitialized()) {
-        disposeOwnerServicesSync();
-        disposeAppState();
-      }
-    }
-  }
+  }).finally(() => beforeDeadline(Promise.all(abandonedSetups), 1_000));
 }
 
 main().catch((err) => {

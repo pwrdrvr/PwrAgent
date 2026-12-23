@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, test } from "vitest";
-import { bundleDriverWithStubs } from "./support/stubbed-driver-bundle.mjs";
+import { bundleDriverWithStubs, shutdownStub } from "./support/stubbed-driver-bundle.mjs";
 
 const driver = fileURLToPath(new URL("../drivers/matrix-driver.ts", import.meta.url));
 
@@ -39,7 +39,7 @@ const registryStub = `
     await terminal(threadId, turnId);
   }
   const registry = {
-    listBackends: async () => ({ backends: (scenario === "matrix" ? ["codex", "acp:antigravity"] : [backend]).map((kind) => ({
+    listBackends: async () => process.env.MATRIX_TEST_FAIL_BOOT ? Promise.reject(Error("private run detail")) : ({ backends: (scenario === "matrix" ? ["codex", "acp:antigravity"] : [backend]).map((kind) => ({
       kind, available: true, launchpadOptions: { models: [{ id: kind === "acp:antigravity" ? "gemini-4-neon" : "gpt-6.2-sol" }] },
     })) }),
     onEvent: (callback) => { listener = callback; return () => {}; },
@@ -55,8 +55,20 @@ const registryStub = `
         systemConfig: process.env.GIT_CONFIG_NOSYSTEM, globalConfig: process.env.GIT_CONFIG_GLOBAL,
       });
       if (scenario === "setup" && parents === 1) throw Error("setup rejected");
-      reviewers.set(String(parents), options.backend);
-      return { threadId: String(parents) };
+      const parent = String(parents);
+      reviewers.set(parent, options.backend);
+      if (scenario === "setup-hang" && parent === "1") return new Promise(() => {});
+      if (scenario === "setup-late" && parent === "1") {
+        // Outlive the cell's deadline, then write to the workspace as a slow backend would.
+        await new Promise((resolve) => setTimeout(resolve, 900));
+        fs.mkdirSync(options.cwd, { recursive: true });
+        fs.writeFileSync(path.join(options.cwd, "late.txt"), "late");
+        audit({ lateSetup: parent });
+      }
+      if (scenario === "cancelled" && path.basename(options.cwd).startsWith("private-case-2")) {
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+      }
+      return { threadId: parent };
     },
     startReview: async ({ backend, threadId, cwd, target }, _trusted, _attribution, access) => {
       const turnId = "turn-" + threadId;
@@ -96,7 +108,9 @@ const registryStub = `
   export const ensureNamedProfileExists = () => ({ profileDir: process.env.PWRAGENT_HOME });
   export const resolveActiveProfileDir = () => process.env.PWRAGENT_HOME;
   export const resolveActiveProfileName = () => "eval";
-  export const getDesktopOverlayStore = () => ({ setThreadPullRequests: async () => {} });
+  export const getDesktopOverlayStore = () => ({
+    setThreadPullRequests: async ({ threadId }) => audit({ attached: threadId }),
+  });
   export const isAppStateInitialized = () => false;
   export const disposeAppState = () => {};
   export const issueProviderDiscoveryPermit = () => {};
@@ -106,9 +120,8 @@ const registryStub = `
   export const startOwnerServices = async ({ runtimePolicy, appRoot }) => {
     audit({ policy: runtimePolicy, appRoot }); return { prewarm() {}, registry };
   };
-  export const prepareOwnerShutdown = () => {};
-  export const disposeOwnerServices = async () => { audit({ shutdown: true }); };
-  export const disposeOwnerServicesSync = () => {};
+  const onShutdown = () => audit({ shutdown: true });
+  ${shutdownStub}
 `;
 
 describe("matrix ownership, permissions, setup isolation and resume identity", () => {
@@ -148,7 +161,7 @@ describe("matrix ownership, permissions, setup isolation and resume identity", (
   });
   afterAll(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
-  const run = (scenario, { blind = false, split, extra = [], out = scenario, arm = "codex", env = {} } = {}) => {
+  const run = (scenario, { blind = false, split, extra = [], out = scenario, arm = "codex", env = {}, root = "workspaces" } = {}) => {
     fs.writeFileSync(cohort, JSON.stringify({ blind, split, cases }));
     const audit = path.join(tmp, "audit.jsonl");
     fs.writeFileSync(audit, "");
@@ -156,13 +169,14 @@ describe("matrix ownership, permissions, setup isolation and resume identity", (
     const child = spawnSync(process.execPath, [
       bundle, "--repo", candidate, "--cohort", cohort, "--out", resultDir, "--arms", arm,
       ...extra, "--concurrency", "1", "--timeout-ms", "750",
-      "--workspace-root", path.join(tmp, "workspaces"),
+      "--workspace-root", path.join(tmp, root),
     ], {
       env: { ...process.env, MATRIX_TEST_SCENARIO: scenario, MATRIX_TEST_AUDIT: audit, ...env },
       encoding: "utf8", timeout: 5000,
     });
     return {
       ...child,
+      workspaces: fs.existsSync(path.join(tmp, root)) ? fs.readdirSync(path.join(tmp, root)) : [],
       logs: fs.readFileSync(audit, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse),
       cell: (n, selectedArm = arm) => JSON.parse(fs.readFileSync(path.join(resultDir, "results", `private-case-${n}--${selectedArm}.json`))),
     };
@@ -309,5 +323,70 @@ describe("matrix ownership, permissions, setup isolation and resume identity", (
     assert.equal(unknown.cell(1).status, "timeout");
     assert.equal(unknown.logs.some((row) => row.start === "turn-2"), false);
     assert.equal(unknown.logs.at(-1).shutdown, true);
+  });
+
+  describe("a cell's workspace is removed however the cell ends, unless workspaces are kept", () => {
+    const endings = [
+      { ending: "completed", scenario: "clean", first: "completed" },
+      { ending: "setup rejected", scenario: "setup", first: "failed" },
+      { ending: "setup never settles", scenario: "setup-hang", first: "timeout" },
+      { ending: "setup finishes after its deadline", scenario: "setup-late", first: "timeout" },
+      { ending: "review timed out", scenario: "turn-timeout", first: "timeout" },
+      { ending: "review start timed out", scenario: "start-timeout", first: "timeout", status: 1 },
+    ];
+    const cases = endings.flatMap((entry) => [{ ...entry, keep: false }, { ...entry, keep: true }]);
+    test.each(cases)("$ending (keep: $keep)", ({ scenario, first, status = 0, keep }) => {
+      const name = `cleanup-${scenario}-${keep}`;
+      const result = run(scenario, { out: name, root: `${name}-ws`, extra: keep ? ["--keep-workspaces"] : [] });
+      assert.equal(result.status, status, result.stderr);
+      assert.equal(result.cell(1).status, first);
+      const staged = result.logs.filter((row) => row.parent).map((row) => path.basename(row.cwd)).sort();
+      assert.ok(staged.length > 0);
+      assert.deepEqual(result.workspaces.sort(), keep ? staged : []);
+      if (scenario === "setup-late") {
+        // The late write really happened, and the abandoned cell went no further.
+        assert.ok(result.logs.some((row) => row.lateSetup === "1"));
+        assert.equal(result.logs.some((row) => row.attached === "1" || row.start === "turn-1"), false);
+      }
+    });
+
+    test("cancelled once set up, after another cell's result could not be saved", () => {
+      // A folder in the result's place makes the first cell's write fail and stops the run.
+      fs.mkdirSync(path.join(tmp, "cleanup-cancelled/results/private-case-1--codex.json/blocked"), { recursive: true });
+      const result = run("cancelled", {
+        out: "cleanup-cancelled", root: "cleanup-cancelled-ws", extra: ["--concurrency", "2", "--timeout-ms", "3500"],
+      });
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, /Could not persist a matrix cell/);
+      assert.equal(result.cell(2).status, "cancelled");
+      assert.equal(result.logs.filter((row) => row.parent).length, 2);
+      assert.deepEqual(result.workspaces, []);
+    });
+  });
+
+  test("a failed shutdown fails the run but never hides the error that ended it", () => {
+    const shutdownFailure = /Headless owner shutdown did not complete/;
+    const runFailure = /FATAL:.*Review acceptance timed out/;
+    for (const shutdown of ["slow", "throws"]) {
+      const env = { EVAL_TEST_SHUTDOWN: shutdown };
+      const expected = shutdown === "slow" ? shutdownFailure : /private shutdown detail/;
+      const clean = run("clean", { env, out: `shutdown-clean-${shutdown}` });
+      assert.equal(clean.status, 1, clean.stderr);
+      assert.equal(clean.cell(1).status, "completed");
+      assert.match(clean.stderr, expected);
+
+      const failed = run("start-timeout", { env, out: `shutdown-failed-${shutdown}` });
+      assert.equal(failed.status, 1, failed.stderr);
+      assert.match(failed.stderr, runFailure);
+      assert.match(failed.stderr, expected);
+
+      const blind = run("claude", {
+        env: { ...env, MATRIX_TEST_FAIL_BOOT: "1" }, arm: "claude-native", blind: true, split: "collection",
+        out: `shutdown-blind-${shutdown}`,
+      });
+      assert.equal(blind.status, 1, blind.stderr);
+      assert.match(blind.stderr, /Blind matrix failed/);
+      assert.doesNotMatch(blind.stdout + blind.stderr, /private/);
+    }
   });
 });
