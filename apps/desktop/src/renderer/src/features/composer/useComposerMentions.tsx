@@ -75,7 +75,7 @@ import {
 import { describeLeadingCommand } from "./composer-command-chip";
 import type { ComposerCommandChip } from "./ComposerInputTypes";
 import { HighlightedAutocompleteLabel } from "./HighlightedAutocompleteLabel";
-import { SkillPickerHeader } from "./SkillPickerHeader";
+import { SKILLS_UNAVAILABLE, SkillPickerHeader } from "./SkillPickerHeader";
 import { isSkillOriginShortcut, SkillOriginChip, useSkillOriginCard } from "./SkillOriginChip";
 
 /**
@@ -119,6 +119,8 @@ export type ComposerMentionSources = {
   /** Called when `$` or `/` opens a popover. */
   ensureSkillsLoaded?: (options?: { force?: boolean; includeCommands?: boolean }) => void;
   skillCatalogTargetKey?: string;
+  /** Why the last skill listing failed; undefined once one succeeds. */
+  skillError?: string;
   skillLoading?: boolean;
   /**
    * Peer thread search behind `#`. Omitted leaves `#` local-only; the
@@ -1111,7 +1113,7 @@ export function useComposerMentions(params: {
       ) : null}
       {kind === "skills" && optionCount === 0 ? (
         <p className="composer__skill-picker-empty" role="status">
-          {sources?.skillLoading ? "Loading skills…" : "No matching skills."}
+          {sources?.skillLoading ? "Loading skills…" : sources?.skillError ? SKILLS_UNAVAILABLE : "No matching skills."}
         </p>
       ) : null}
       <div

@@ -313,6 +313,28 @@ describe("Claude slash commands", () => {
     expect((await f.backend.listCatalog({ cwd: f.root })).commands.map((entry) => entry.name)).toEqual(["live-only"]);
   });
 
+  it("answers with a live turn's skills when the probe it overlapped fails", async () => {
+    const probeAnswer = Promise.withResolvers<{ commands: SlashCommand[]; skills: [] }>();
+    const f = await fixture({
+      readCatalog: vi.fn(() => probeAnswer.promise),
+      supportedCommands: async () => [command("release")],
+      getContextUsage: async () => skillListing(f.root, "release"),
+      async *messages() {
+        yield { type: "system", subtype: "init", session_id: "6e0c4b7a-2d5f-4a19-9c3e-8b1d7f2a5e46" } as unknown as SDKMessage;
+        yield { type: "result", subtype: "success", is_error: false, result: "" } as unknown as SDKMessage;
+      },
+    });
+    const probe = f.backend.listCatalog({ cwd: f.root });
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    await f.backend.startTurn({ threadId, input: [{ type: "text", text: "hello" }] });
+    await vi.waitFor(() => expect(turnsEnded(f.events)).toBe(1));
+    probeAnswer.reject(new Error("timed out"));
+
+    const catalog = await probe;
+    expect(catalog.skills.map((entry) => entry.name)).toEqual(["release"]);
+    expect(catalog.error).toBeUndefined();
+  });
+
   it("backs off after a failed probe instead of spawning per keystroke", async () => {
     const readCommands = vi.fn(async (): Promise<SlashCommand[]> => { throw new Error("timed out"); });
     const f = await fixture({ readCommands });

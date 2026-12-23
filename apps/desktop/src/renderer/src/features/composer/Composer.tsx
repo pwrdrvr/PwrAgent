@@ -429,7 +429,7 @@ import { useComposerEmojiAutocomplete } from "./useComposerEmojiAutocomplete";
 import { useComposerAutocomplete, useComposerHashReferences } from "./useComposerAutocomplete";
 import { useHashReferenceDismissal } from "./useHashReferenceDismissal";
 import { HashReferencePickerHeader } from "./HashReferencePickerHeader";
-import { SkillPickerHeader } from "./SkillPickerHeader";
+import { SKILLS_UNAVAILABLE, SkillPickerHeader } from "./SkillPickerHeader";
 import { ComposerErrorRail, type ComposerErrorEntry } from "./ComposerErrorRail";
 import {
   clearScopedErrorSlot,
@@ -15623,7 +15623,7 @@ function useComposerController(props: ComposerProps) {
                 ? `No usable skills match. ${hiddenMatchingSkills.length} are hidden by ${profileName}.`
                 : props.launchpad?.backend === "acp:grok"
                   ? "No matching skills. Grok lists repository skills in trusted workspaces. It can ask for trust when you start the thread."
-                  : "No matching skills."}
+                  : props.skillError && props.onEnsureSkillsLoaded ? SKILLS_UNAVAILABLE : "No matching skills."}
             </p>
           ) : null}
           <div
