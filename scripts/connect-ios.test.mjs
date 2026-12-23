@@ -1220,7 +1220,7 @@ it("names only the computers this phone may see, and points to the gateway for t
   const names = [...sheet.querySelectorAll("strong")].map(node => node.textContent);
   expect(names).toHaveLength(3);
   expect(new Set(names).size).toBe(3);
-  expect(sheet.textContent).toContain("Missing a computer? On Studio, open Settings, then PwrAgent Connect");
+  expect(sheet.textContent).toContain("Missing a computer? On Studio, open Settings → Federation → PwrAgent Connect");
 });
 
 it("rechecks a window whose grace ended while waiting for the resume ACK", async () => {

@@ -588,7 +588,7 @@ function renderComputersSheet(owners: Owner[]) {
   // says where to look and implies nothing about whether any exist.
   const gateway = owners.find(owner => owner.window);
   if (gateway) rows.append(element("p", "Missing a computer? On " + displayName(gateway.host)
-    + ", open Settings, then PwrAgent Connect, to see what each computer needs.", "computers-hint"));
+    + ", open Settings → Federation → PwrAgent Connect to see what each computer needs.", "computers-hint"));
   computersList.replaceChildren(rows);
 }
 
@@ -1582,7 +1582,7 @@ function explainClosed(item: Work, machine: string) {
   const gateway = displayName(item.host);
   detailStatus.textContent = "Summary only · " + machine;
   detailContent.append(element("h1", "Can’t open this thread here yet"),
-    element("p", "On " + gateway + ", open Settings, then PwrAgent Connect. Allow this iPhone to open threads on other computers."),
+    element("p", "On " + gateway + ", open Settings → Federation → PwrAgent Connect. Allow this iPhone to open threads on other computers."),
     element("p", "If it is already on, update PwrAgent on " + machine + "."));
 }
 
@@ -2440,7 +2440,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     if (hadDashboard) openDashboard();
     connect(host, selected, pairing, returnTo);
   };
-  const online = () => { detailStatus.textContent = "Encrypted · " + named(); };
+  // The gateway reads what it carries for another owner, so name it too.
+  const online = () => {
+    detailStatus.textContent = "Encrypted · " + named() + (remote ? " through " + displayName(host) : "");
+  };
   const distance = () => detailContent.scrollHeight - detailContent.scrollTop - detailContent.clientHeight;
   const nearBottom = () => distance() < 70;
   // The pill is only a scroll affordance. It never gates or starts a read.
