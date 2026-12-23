@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import type { SetupProposal } from "@pwragent/shared/setup-proposal";
-import { setupReceiptKey, setupSettled } from "../setup-receipts";
+import { setupReceiptKey, setupSettled, threadSetupRows } from "../setup-receipts";
 
 const proposal: SetupProposal = {
   id: "setup", version: 1, origin: { backend: "codex", threadId: "origin" }, agent: null, createdAt: 0, expiresAt: 900_000,
@@ -25,5 +25,30 @@ it("never collapses or hides a request that still needs the operator", () => {
     expect(setupSettled(first)).toBe(finished);
     const shown = (p: SetupProposal) => [p.version, p.status, p.closedAt, p.deliveryFailed, p.bootstrapUncertain].join();
     expect(setupReceiptKey(first) === setupReceiptKey(next)).toBe(shown(first) === shown(next));
+  }), { numRuns: 100 });
+});
+
+it("hides only dismissed results and refusals that a newer request replaced", () => {
+  const item = fc.record({
+    thread: fc.nat(1), project: fc.nat(1), closed: fc.boolean(), applied: fc.boolean(), dismissed: fc.boolean(),
+    warning: fc.constantFrom(undefined, "deliveryFailed" as const, "deliveryUncertain" as const, "bootstrapUncertain" as const),
+    status: fc.constantFrom<SetupProposal["status"]>("pending", "blocked", "applying", "applied", "partial", "denied", "stale", "expired", "failed"),
+  });
+  fc.assert(fc.property(fc.array(item, { maxLength: 8 }), (items) => {
+    const rows = items.map(({ thread, project, closed, applied, warning, status }, i): SetupProposal => ({
+      ...proposal, id: String(i), status, createdAt: i, origin: { backend: "codex", threadId: String(thread) },
+      plan: { ...proposal.plan, projectKey: String(project) },
+      ...(closed ? { closedAt: 200 } : {}), ...(warning ? { [warning]: true } : {}),
+      ...(applied ? { applied: { version: 1, grants: ["pr_late"], readback: [] } } : {}),
+    }));
+    const dismissed = new Set(rows.filter((_, i) => items[i].dismissed).map(setupReceiptKey));
+    const expected = items.flatMap((entry, i) => {
+      if (entry.thread !== 0) return [];
+      const newer = items.some((other, j) => j > i && other.thread === 0 && other.project === entry.project);
+      const changedNothing = ["denied", "expired"].includes(entry.status) && !entry.applied && !entry.warning;
+      const finished = ["denied", "expired", "applied"].includes(entry.status) || entry.status === "partial" && entry.closed;
+      return newer && changedNothing || finished && entry.dismissed ? [] : [String(i)];
+    }).reverse();
+    expect(threadSetupRows(rows, { backend: "codex", threadId: "0" }, dismissed).map((p) => p.id)).toEqual(expected);
   }), { numRuns: 100 });
 });

@@ -107,6 +107,15 @@ async function replay(s: fc.Scheduler, commands: Command[]) {
   unsubscribe();
 }
 
+// Shrunk from the property: a later notice replaced the read that followed the
+// click, and the card offered its actions again on the version already decided.
+it("keeps a card busy when a newer read replaces the one after its click", async () => {
+  await replay(fc.schedulerFor([1, 2, 3, 5, 4, 7, 9, 11, 12, 8, 6, 10, 13, 16, 14, 17, 18, 15]), [
+    { kind: "decide", card: 0 }, { kind: "transition", card: 0 }, { kind: "decide", card: 0 },
+    { kind: "decide", card: 0 }, { kind: "transition", card: 0 }, { kind: "decide", card: 1 },
+  ]);
+});
+
 it("keeps a card busy until its own result is shown and settles on the owner's state", async () => {
   await fc.assert(fc.asyncProperty(fc.scheduler(), fc.array(command, { minLength: 1, maxLength: 20, size: "max" }), replay),
     { numRuns: Number(process.env.MBT_RUNS ?? 20) });

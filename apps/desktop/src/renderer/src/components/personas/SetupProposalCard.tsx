@@ -1,4 +1,4 @@
-import { type FocusEvent, useLayoutEffect, useRef, useState } from "react";
+import { type FocusEvent, memo, useLayoutEffect, useRef, useState } from "react";
 import type { TaskThread } from "@pwragent/shared/assigned-agents";
 import {
   type FactorySetupGrant, missingSetupInputs, setupNeedsInput, setupNextStep, type SetupProposal, type SetupProposalDecision,
@@ -8,7 +8,7 @@ import { SELF_APPROVAL_WARNING, useSetupProposals } from "../../lib/useSetupProp
 import { PendingSpinner } from "../PendingSpinner";
 import { PersonaWarning } from "./PersonaLabels";
 import { type OpenSetupSettings, SetupInputs, useSetupRemedies } from "./SetupRemedies";
-import { setupReceiptKey, setupSettled, useDismissedSetupReceipts } from "./setup-receipts";
+import { setupReceiptKey, setupSettled, threadSetupRows, useDismissedSetupReceipts } from "./setup-receipts";
 import { SetupSpendingSection, useSetupSpending } from "./SetupSpendingSection";
 import "./personas.css";
 
@@ -349,10 +349,7 @@ function SetupList({ origin, onOpenThread, onOpenSettings, onFocusComposer }: {
     }
   }
   if (!state || !store) return onOpenThread ? <p>Approvals unavailable</p> : null;
-  const rows = origin ? state.proposals?.filter((item) =>
-    item.origin.backend === origin.backend && item.origin.threadId === origin.threadId
-    && !(setupSettled(item) && dismissed.has(setupReceiptKey(item))))
-    .sort((a, b) => b.createdAt - a.createdAt) : state.proposals;
+  const rows = origin && state.proposals ? threadSetupRows(state.proposals, origin, dismissed) : state.proposals;
   function receipt(proposal: SetupProposal): Receipt | undefined {
     const { status } = proposal;
     if (!origin || status === "pending" || status === "blocked" || status === "applying") return;
@@ -388,9 +385,14 @@ function SetupList({ origin, onOpenThread, onOpenSettings, onFocusComposer }: {
   );
 }
 
-export function ThreadSetup(props: { origin: TaskThread } & ThreadProps) {
+type ThreadSetupProps = { origin: TaskThread } & ThreadProps;
+
+// The thread view renders for every streamed update. These cards only change
+// with their proposals, which arrive through the store.
+export const ThreadSetup = memo(function ThreadSetup(props: ThreadSetupProps) {
   return <SetupList {...props} />;
-}
+}, (prev, next) => prev.origin.backend === next.origin.backend && prev.origin.threadId === next.origin.threadId
+  && prev.onOpenSettings === next.onOpenSettings && prev.onFocusComposer === next.onFocusComposer);
 
 export function ApprovalsPanel(props: PanelProps) {
   return <SetupList {...props} />;

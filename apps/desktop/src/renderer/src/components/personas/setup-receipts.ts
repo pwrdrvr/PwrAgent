@@ -1,4 +1,5 @@
 import type { SetupProposal } from "@pwragent/shared/setup-proposal";
+import type { TaskThread } from "@pwragent/shared/assigned-agents";
 import { useCallback, useEffect, useState } from "react";
 
 const STORAGE_KEY = "pwragent.setup.dismissedReceipts";
@@ -18,6 +19,26 @@ export function setupSettled({ status, closedAt }: Pick<SetupProposal, "status" 
 export function setupReceiptKey(p: SetupProposal) {
   return JSON.stringify([p.id, p.version, p.status, p.closedAt ?? null,
     Boolean(p.deliveryFailed), Boolean(p.deliveryUncertain), Boolean(p.bootstrapUncertain)]);
+}
+
+/**
+ * What a thread keeps beside its composer, newest first. Asking again for the
+ * same project replaces an earlier refusal or expiry that changed nothing.
+ * Approvals still lists those.
+ */
+export function threadSetupRows(proposals: SetupProposal[], origin: TaskThread, dismissed: ReadonlySet<string>) {
+  const requested = new Set<string>();
+  return proposals.filter((p) => p.origin.backend === origin.backend && p.origin.threadId === origin.threadId)
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .filter((p) => {
+      const { projectKey } = p.plan;
+      const replaced = requested.has(projectKey);
+      requested.add(projectKey);
+      if (!setupSettled(p)) return true;
+      if (replaced && (p.status === "denied" || p.status === "expired") && !p.applied
+        && !p.deliveryFailed && !p.deliveryUncertain && !p.bootstrapUncertain) return false;
+      return !dismissed.has(setupReceiptKey(p));
+    });
 }
 
 function read(): string[] {

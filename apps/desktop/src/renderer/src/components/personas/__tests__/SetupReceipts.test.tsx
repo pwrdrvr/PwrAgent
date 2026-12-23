@@ -123,3 +123,35 @@ it("shows unresolved warnings in the summary, and brings back a receipt that gai
   await source.set([{ ...denied, bootstrapUncertain: true, deliveryFailed: true }]);
   expect(screen.getByText("Couldn’t post this result to the origin thread.")).toBeVisible();
 });
+
+it("leaves its cards alone while the thread around them streams", async () => {
+  let reads = 0;
+  const rows = [0, 1, 2, 3].map((i) => Object.defineProperty({ ...denied, id: `setup-${i}` }, "status", {
+    enumerable: true, get() { reads++; return "denied" as const; },
+  }));
+  owner(rows);
+  const callbacks = { onOpenSettings: vi.fn(), onFocusComposer: vi.fn() };
+  // The thread view builds the origin again each time it renders.
+  const view = render(<ThreadSetup origin={{ ...origin }} {...callbacks} />);
+  expect(await screen.findAllByRole("article")).toHaveLength(4);
+  reads = 0;
+  for (let update = 0; update < 20; update++) view.rerender(<ThreadSetup origin={{ ...origin }} {...callbacks} />);
+  expect(reads).toBe(0);
+  view.rerender(<ThreadSetup origin={{ ...origin, threadId: "other" }} {...callbacks} />);
+  expect(screen.queryByRole("article")).toBeNull();
+});
+
+it("keeps one receipt when a thread asks again after each refusal", async () => {
+  const refused = [1, 2, 3, 4].map((i): SetupProposal => ({ ...denied, id: `setup-${i}`, createdAt: i, applied: undefined }));
+  const { set } = owner(refused);
+  render(<><ThreadSetup origin={origin} /><ApprovalsPanel onOpenThread={vi.fn()} /></>);
+  const thread = await screen.findByRole("region", { name: "Thread setup" });
+  expect(thread.querySelectorAll("article")).toHaveLength(1);
+  expect(screen.getByRole("region", { name: "Approvals" }).querySelectorAll("article")).toHaveLength(4);
+  // Putting the latest one away must not bring the earlier ones back.
+  fireEvent.click(dismiss());
+  expect(screen.queryByRole("region", { name: "Thread setup" })).toBeNull();
+  // An earlier result that saved something, or still carries a warning, stays.
+  await set([{ ...refused[0], applied: denied.applied }, { ...refused[1], deliveryFailed: true }, ...refused.slice(2)]);
+  expect(screen.getByRole("region", { name: "Thread setup" }).querySelectorAll("article")).toHaveLength(2);
+});
