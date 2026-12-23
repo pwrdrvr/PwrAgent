@@ -661,6 +661,24 @@ const agentDesignation = row({
 const designationResult = row({
   agent: opt(agentDesignation), agentChange: opt(row({ enabled: bool, error: opt(body), requestedAt: opt(u53) })),
 });
+const recentScope = one("review", "composer", "todo-dispatch");
+const recentSetting = row({ backend: nativeBackend, model: opt(id), reasoningEffort: opt(id), serviceTier: opt(id), fastMode: opt(bool) });
+const skillListing = row({
+  backend: nativeBackend, fetchedAt: u53,
+  codexSkillProfiles: opt(array(row({ id, name: label, hiddenSkills: array(id, 4096) }), 256)),
+  data: array(row({
+    cwd: opt(text(4096)), errors: opt(array(body, 256)),
+    commands: opt(array(row({ name: id, description: opt(body), aliases: opt(array(id, 256)), argumentHint: opt(body),
+      backend: opt(nativeBackend), scope: opt(one("backend", "session")), source: opt(lit("provider")) }), 4096)),
+    skills: array(row({
+      name: id, description: opt(body), shortDescription: opt(body), path: opt(text(4096)), enabled: opt(bool),
+      scope: opt(id), mentionOnly: opt(bool), pluginId: opt(id), origin: opt(row({
+        kind: one("project", "repository", "personal", "codex-home", "pwragent", "plugin", "built-in", "admin", "other"),
+        label, directoryIndex: opt(u32), worktree: opt(bool), pluginId: opt(id),
+      })),
+    }), 4096),
+  }), 256),
+});
 const model = row({ backend: id, model: id, effort: opt(id) });
 const gitThread = row({ gitThread: threadKey });
 const prMethod = one("squash", "merge", "rebase");
@@ -868,9 +886,13 @@ function buildQueries() {
     })),
     "directory.launchpad": nav(directory, row({ command: label, path: id })),
     "thread.admission": metadata(threadKey, state),
-    "thread.skills": metadata(threadPage, list(named)),
+    "thread.skills": metadata(row({ thread: threadKey, ...page, skillRequest: opt(row({
+      cwd: opt(text(4096)), cwds: opt(array(text(4096), 256)), threadId: opt(id),
+      refresh: opt(bool), catalog: opt(one("skills", "commands")),
+    })) }), row({ items: array(named, 200), nextCursor: opt(cursor), skillListing: opt(skillListing) })),
     "thread.backends": metadata(listing, list(named)),
-    "model.recents": metadata(listing, list(model)),
+    "model.recents": metadata(row({ ...page, recentScope: opt(recentScope) }),
+      row({ items: array(model, 200), nextCursor: opt(cursor), settings: opt(array(recentSetting, 200)) })),
     "usage.activity": sensitive(row({ thread: threadKey, ...page, window: opt(activityWindow) }),
       row({ items: array(totals, 200), nextCursor: opt(cursor), report: opt(activityReport) })),
     "usage.pricing": sensitive(row({
@@ -906,7 +928,8 @@ function buildQueries() {
     "agent.memory": sensitive(row({ threadId: id, backend: id, memoryRead: opt(union(
       row({ action: one("list", "read_index") }), row({ action: lit("read_note"), noteId }),
     )) }), row({ text: body, revision, memoryResult: opt(union(memoryVersion, row({ noteIds: array(noteId, 128) }))) })),
-    "files.recent": sensitive(threadPage, list(file)),
+    "files.recent": sensitive(row({ thread: threadKey, ...page, references: opt(lit(true)) }),
+      row({ items: array(file, 200), nextCursor: opt(cursor), recentFiles: opt(array(row({ path: text(4096), label }), 200)) })),
     "files.browse": sensitive(row({ thread: threadKey, path: id, ...page }), list(file)),
     "git.forge": git(projectPage, list(pr)),
     "git.preflight": git(union(pull, row({ gitThread: threadKey, url: opt(label) })), union(
@@ -1337,7 +1360,7 @@ function buildCommands() {
     "thread.jobMonitor": manage(threadKey, flag),
     "thread.model": manage(threadKey, row({ backend: id, model: id, effort: opt(id), modelOptions: opt(row(modelOptions)) }),
       row({ revision, modelResult: opt(row({ backend: nativeBackend, threadId: id, ...modelOptions })) })),
-    "model.record": manage(ownerTarget, model),
+    "model.record": manage(ownerTarget, union(model, row({ recentScope, recent: recentSetting }))),
     "mcp.call": operate(threadKey, row({ ...expected, appId: id, tool: id, arguments: array(setting, 64),
       toolCall: opt(mcp.toolCall) }), row({ revision, toolReply: opt(mcp.toolReply) })),
     "approval.decide": operate(threadKey, row({ ...approval, answer: opt(approvalEvidence),
@@ -1895,6 +1918,11 @@ function buildRegistry() {
             ? { additionalProfiles: [[2, 5]] } : {});
       continue;
     }
+    if (tag === "thread.skills" || tag === "model.recents" || tag === "files.recent") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        "skillRequest" in selector || "recentScope" in selector || "references" in selector ? { profileVersion: 5 } : {});
+      continue;
+    }
     if (tag.startsWith("mcp.")) {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
         "mcpDetails" in selector || "invocation" in selector ? { profileVersion: 5 } : {});
@@ -1976,7 +2004,7 @@ function buildRegistry() {
         return { additionalProfiles: [...additionalProfiles, [2, 5] as const] };
       }
       if ("toolCall" in v.typedInput) return { profileVersion: 5, requiredGrantScopes: mask | 3n };
-      if ("mcpOptions" in v.typedInput || "agentEdit" in v.typedInput || "memoryEdit" in v.typedInput
+      if ("recentScope" in v.typedInput || "mcpOptions" in v.typedInput || "agentEdit" in v.typedInput || "memoryEdit" in v.typedInput
         || "rewindRequest" in v.typedInput || "undoDetails" in v.typedInput) return { profileVersion: 5 };
       if ("factoryAction" in v.typedInput) return {
         additionalProfiles: [...additionalProfiles, [2, 5] as const], requiredGrantScopes: mask | 4n,

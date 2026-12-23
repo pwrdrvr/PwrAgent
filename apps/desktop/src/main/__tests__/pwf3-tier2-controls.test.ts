@@ -574,3 +574,31 @@ it.each([false, true])("round trips the full Git refresh intent and thread-scope
   }
   expect(legacy).not.toHaveBeenCalled();
 });
+
+it.each([false, true])("preserves skill groups and model scopes without calling the embedded client (routed %s)", async routed => {
+  const { owner, viewer, gateway, backend, legacy } = await network(routed);
+  for (const node of [owner, viewer, gateway]) node?.caps.push("remote_window");
+  const request = { backend: "codex" as const, cwd: "/repo", cwds: ["/repo", "/other"], refresh: false, catalog: "skills" as const };
+  const listing = { backend: request.backend, fetchedAt: 3, data: [
+    { cwd: "/repo", skills: [{ name: "index", path: "/repo/index", enabled: false }] },
+    { cwd: "/other", skills: [], errors: ["unavailable"] },
+  ], codexSkillProfiles: [{ name: "Code", id: "a", hiddenSkills: ["one"] }] };
+  const listSkills = vi.fn(async () => ({ ...listing, bundledSkillRoots: ["/private"] }));
+  const files = [{ path: "/owner/file", label: "file" }];
+  Object.assign(owner.desktop.backend, { listSkills, listRecentFileReferences: async () => ({ files }) });
+  const recent = { backend: "codex" as const, serviceTier: "fast", fastMode: false, reasoningEffort: "high" };
+  const record = vi.fn();
+  const list = vi.fn(() => [recent]);
+  Object.assign(owner.desktop.recents!, { recordModelSettingsRecent: record, listModelSettingsRecents: list });
+  expect(await backend.listSkills(request)).toEqual(listing);
+  expect(listSkills).toHaveBeenCalledExactlyOnceWith(request);
+  for (const scope of ["composer", "review", "todo-dispatch"] as const) {
+    await backend.recordModelSettingsRecent({ scope, recent });
+    expect(record).toHaveBeenLastCalledWith(scope, recent);
+    expect(await backend.listModelSettingsRecents({ scope })).toEqual({ recents: [recent] });
+    expect(list).toHaveBeenLastCalledWith(scope);
+  }
+  expect(await backend.listRecentFileReferences()).toEqual({ files });
+  await expect(backend.listThreads()).rejects.toThrow();
+  expect(legacy).not.toHaveBeenCalled();
+});

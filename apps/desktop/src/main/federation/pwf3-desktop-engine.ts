@@ -478,6 +478,8 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
             return false;
           }
         }
+        if (request.tag === "files.recent" && request.selector.references && !caps.includes("remote_window")) return false;
+        if (request.tag === "thread.skills" && request.selector.skillRequest && !caps.includes("thread_detail")) return false;
         if ((request.tag === "thread.skills" || request.tag.startsWith("files.")) && !host.permissions().filePull) return false;
         if ((request.tag === "git.commits" || request.tag === "git.diff") && request.selector.unpublished
           && (context.callerNamespace || !visible(context.authenticatedOrigin, request.selector.unpublished.thread))) return false;
@@ -1591,13 +1593,6 @@ type Args = ConstructorParameters<typeof FederationRemoteBackendClient>;
 type Input<K extends keyof Backend> = Backend[K] extends (request: infer R, ...args: never[]) => unknown ? R : never;
 const identity = ({ backend, threadId }: ThreadKey) => ({ backend, threadId });
 
-// Choose the operation before dispatch. An explicit false, null, or
-// recovery payload is part of the request, even when it looks like a default.
-function representable(request: object, ...fields: string[]) {
-  return Object.entries(request).every(([name, value]) => value === undefined
-    || name === "backend" || name === "threadId" || fields.includes(name));
-}
-
 function composerSettings(request: Input<"startTurn">) {
   const { backend: _backend, threadId: _thread, queueEntryId: _queue, input: _input,
     acpRuntime, collaborationMode, messageOrigin: _origin, boundedStart: _bounded,
@@ -2164,14 +2159,9 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
 
   override async recordModelSettingsRecent(request: Input<"recordModelSettingsRecent">) {
     const client = this.native();
-    const { backend, model, reasoningEffort: effort } = request.recent;
-    if (!client || request.scope !== "composer" || !model || !representable(request.recent, "model", "reasoningEffort")) {
-      return super.recordModelSettingsRecent(request);
-    }
-    const result = await client.command({
-      ...admission(client), tag: "model.record", target: { owner: client.peer }, typedInput: { backend, model, ...(effort !== undefined && { effort }) },
-    });
-    if (result.outcome !== "completed") throw new Error("Model selection was not recorded.");
+    if (!client) return super.recordModelSettingsRecent(request);
+    await confirmed(client, { ...admission(client), tag: "model.record", target: { owner: client.peer },
+      typedInput: { recentScope: request.scope, recent: omitUndefinedFields(request.recent) } });
   }
 
   override async setThreadJobMonitorCreation(request: Input<"setThreadJobMonitorCreation">) {
@@ -2569,15 +2559,8 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async listModelSettingsRecents(request: Input<"listModelSettingsRecents">) {
     const client = this.native();
     if (!client) return super.listModelSettingsRecents(request);
-    const res = await client.read({ tag: "model.recents", selector: {} });
-    return {
-      scope: request.scope,
-      recents: res.items.map(i => omitUndefinedFields({
-        backend: isAppServerBackendKind(i.backend) ? i.backend : "codex",
-        model: i.model,
-        reasoningEffort: i.effort,
-      })),
-    } as ReturnType<Backend["listModelSettingsRecents"]> extends Promise<infer R> ? R : never;
+    const result = await client.read({ tag: "model.recents", selector: { recentScope: request.scope } });
+    return { recents: result.settings ?? unsupported() };
   }
 
   override async getNavigationQueryPage(...args: Parameters<Backend["getNavigationQueryPage"]>) {
@@ -2684,20 +2667,9 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async listThreads(...args: Parameters<Backend["listThreads"]>) {
     const client = this.native();
     if (!client) return super.listThreads(...args);
-    const [request, options] = args;
-    const deadline = options?.deadlineAt ?? Date.now() + 10000;
-    const signal = options?.signal ?? AbortSignal.timeout(Math.max(1, deadline - Date.now()));
-    const schema = collections[Id.THREAD_LIST];
-    const page = unwrap(await client.navigation.read({
-      collection_id: Id.THREAD_LIST,
-      scope_params: encodeValue(schema.scope, { kind: "lens", projection: "full", selector: { lensId: "inventory" } }),
-      page_limit: 200,
-    }, Math.max(1, deadline - Date.now()), signal));
-    const threads = page.kind === "Page"
-      ? page.items.map(raw => decodeFullRowEntry(decodeValue(fullRow, raw)).row)
-        .filter(t => !request?.backend || t.source === request.backend)
-      : [];
-    return { threads } as unknown as Awaited<ReturnType<Backend["listThreads"]>>;
+    // RFC 8.9 retires unbounded inventory. A single lens page cannot
+    // represent a complete thread list.
+    return unsupported();
   }
 
   override async resolveThread(...args: Parameters<Backend["resolveThread"]>) {
@@ -2708,7 +2680,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const signal = options?.signal ?? AbortSignal.timeout(Math.max(1, deadline - Date.now()));
     const detail = await new Pwf3DesktopNavigation(client.navigation, client.peer, { ...options, deadlineAt: deadline, signal })
       .selected({ protocol: 2, ref: { backend: request.backend ?? "codex", threadId: request.threadId }, includeWorkspaceConfiguration: true });
-    return (detail.thread ?? null) as unknown as Awaited<ReturnType<Backend["resolveThread"]>>;
+    return detail.thread ? { thread: detail.thread } : {};
   }
 
   override async readTranscriptImage(request: Input<"readTranscriptImage">) {
@@ -2821,9 +2793,11 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async listSkills(request?: Input<"listSkills">) {
     const client = this.native();
     if (!client) return super.listSkills(request);
-    const backend = request?.backend ?? "codex";
-    const res = await client.read({ tag: "thread.skills", selector: { thread: { backend, threadId: request?.cwd ?? "default" } } });
-    return { backend, data: [{ cwd: request?.cwd ?? "", skills: res.items.map(i => ({ name: i.name, path: i.id })) }] } as unknown as Awaited<ReturnType<Backend["listSkills"]>>;
+    const { backend = "codex", threadId, cwd, cwds, catalog, refresh } = request ?? {};
+    const result = await client.read({ tag: "thread.skills", selector: {
+      thread: { backend, threadId: threadId ?? "catalog" }, skillRequest: omitUndefinedFields({ threadId, cwd, cwds, refresh, catalog }),
+    } });
+    return result.skillListing ?? unsupported();
   }
 
   override async listBackends(request?: Input<"listBackends">) {
@@ -3707,8 +3681,17 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async listRecentFileReferences() {
     const client = this.native();
     if (!client) return super.listRecentFileReferences();
-    const res = await client.read({ tag: "files.recent", selector: { thread: { backend: "codex", threadId: "recent" } } });
-    return { files: res.items.map(i => ({ path: i.path })) } as unknown as Awaited<ReturnType<Backend["listRecentFileReferences"]>>;
+    const files: { label: string; path: string }[] = [];
+    let cursor: Uint8Array | undefined;
+    do {
+      const result = await client.read({ tag: "files.recent", selector: {
+        thread: { backend: "codex", threadId: "recent" }, references: true, ...(cursor && { cursor }),
+      } });
+      if (!result.recentFiles || (!result.recentFiles.length && result.nextCursor)) unsupported();
+      files.push(...result.recentFiles);
+      cursor = result.nextCursor;
+    } while (cursor);
+    return { files };
   }
 
   override async recordRecentFileReferences(request: Input<"recordRecentFileReferences">) {

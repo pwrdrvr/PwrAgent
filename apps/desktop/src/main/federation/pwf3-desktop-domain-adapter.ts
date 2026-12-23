@@ -1151,10 +1151,18 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
     };
   }
   if (recents) {
-    reads.modelRecents = async selector => page(recents.listModelSettingsRecents("composer").flatMap(
-      ({ backend, model, reasoningEffort }) => model ? [{ backend, model, ...(reasoningEffort && { effort: reasoningEffort }) }] : [],
-    ), selector);
-    writes.modelRecord = async (_, { backend, model, effort }) => {
+    reads.modelRecents = async selector => {
+      const items = recents.listModelSettingsRecents(selector.recentScope ?? "composer");
+      if (selector.recentScope) return { items: [], settings: omitUndefinedFields(items) };
+      return page(items.flatMap(({ backend, model, reasoningEffort }) =>
+        model ? [{ backend, model, ...(reasoningEffort && { effort: reasoningEffort }) }] : []), selector);
+    };
+    writes.modelRecord = async (_, input) => {
+      if ("recentScope" in input) {
+        recents.recordModelSettingsRecent(input.recentScope, input.recent);
+        return completed;
+      }
+      const { backend, model, effort } = input;
       if (!isAppServerBackendKind(backend)) return failed;
       recents.recordModelSettingsRecent("composer", { backend, model, reasoningEffort: effort });
       return completed;

@@ -95,7 +95,9 @@ export interface DesktopPlatformServices extends DesktopServices {
   filePush?(caller: Write, ref: Input<"file.push">["ref"]): Promise<Result<"file.push">>;
   files: {
     resolve?(selector: Selector<"files.resolve">, caller: Read): Promise<QueryResult<"files.resolve">>;
-    listSkills(thread: Thread, caller: Read): Promise<AppServerListSkillsResponse>;
+    listSkills(request: import("@pwragent/shared/contracts/normalized-app-server").AppServerListSkillsRequest,
+      caller: Read): Promise<AppServerListSkillsResponse>;
+    references(): Promise<{ files: { path: string; label: string }[] }>;
     recent(thread: Thread, caller: Read): List<FileEntry>;
     browse(thread: Thread, path: string, caller: Read): List<FileEntry>;
     record: ThreadChange<"files.record">;
@@ -566,6 +568,13 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
     },
     directoryLaunchpad: (s, c) => d.workspace.launchpad(s.dirId, c),
     async threadSkills(s, c) {
+      if (s.skillRequest) {
+        const { backend, threadId } = local(s.thread);
+        if (threadId !== (s.skillRequest.threadId ?? "catalog")) reject();
+        const { bundledSkillRoots: _roots, ...skillListing } = await files.listSkills({ backend, ...s.skillRequest }, c);
+        if (skillListing.backend !== backend) reject();
+        return { items: [], skillListing: omitUndefinedFields(skillListing) };
+      }
       const result = await files.listSkills(local(s.thread), c);
       if (result.backend !== s.thread.backend) reject();
       return page(result.data.flatMap(group => group.skills.map(({ name, path }) => ({ id: path ?? name, name }))), s);
@@ -670,7 +679,11 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
       const index = await memory(d, local(t));
       return { text: index.content, revision: revision(index.revision) };
     },
-    filesRecent: async (s, c) => page((await files.recent(local(s.thread), c)).map(file), s),
+    async filesRecent(s, c) {
+      if (!s.references) return page((await files.recent(local(s.thread), c)).map(file), s);
+      const { items, nextCursor } = page((await files.references()).files, s);
+      return { items: [], recentFiles: items, ...(nextCursor && { nextCursor }) };
+    },
     filesBrowse: async (s, c) => page((await files.browse(local(s.thread), s.path, c)).map(file), s),
     gitForge: async (s, c) => page([...await git.pulls(s.projectKey, c)], s),
     gitPreflight: (s, c) => git.preflight(s, c),

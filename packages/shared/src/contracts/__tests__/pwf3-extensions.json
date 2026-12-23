@@ -236,5 +236,9 @@
   "domain.read/git.diff": "5xc2Sy0ljwDr/xJVtM7Y2LbdXbFTHQszhGasa8P3oDI=",
   "domain.read/git.pullRequests": "BYWFrPaOoNgnVqOtcyhD/nNtyT9NK65a+ROwPzO+kAw=",
   "domain.read/git.status": "Mr1c4/PIoF8pDlyH3TPHetxEdeaHEqQQpmeNr1E0a7A=",
-  "domain.read/git.workingState": "u6ltzK2IOLGt4JhnnwWmAjL9T7ohiS2L2F+P+jCljAU="
+  "domain.read/git.workingState": "u6ltzK2IOLGt4JhnnwWmAjL9T7ohiS2L2F+P+jCljAU=",
+  "command.dispatch/model.record": "rQdlP1bcF45pdlpELOwVHlir1Zxdq5YuA7eJPLsesm0=",
+  "domain.read/files.recent": "BeQVCQex3LSUdmk0ZvSBPPR1Os/JGAFrVULD7PGfIZM=",
+  "domain.read/model.recents": "58e4U58OxqeQ0cVknDnu+OTIUEMLAqnA7Qg1lg9/LC4=",
+  "domain.read/thread.skills": "yzISo3DaUJhrljIEMbX9aTjOU3bankCHsvjVokTfjQo="
 }

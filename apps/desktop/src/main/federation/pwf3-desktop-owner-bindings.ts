@@ -204,7 +204,8 @@ export function bindDesktopFiles(desktop: DesktopEngineServices): DesktopPlatfor
         })),
       };
     },
-    listSkills: thread => requireFn(backend.listSkills)(thread),
+    listSkills: request => requireFn(backend.listSkills)(request),
+    references: () => requireFn(backend.listRecentFileReferences)(),
     async recent(thread, { signal }) {
       const inspect = await scope(thread);
       const items = [];

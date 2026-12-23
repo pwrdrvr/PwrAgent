@@ -34,6 +34,8 @@ export function fingerprints(operations: readonly Operation[], portable = false)
         && value.variants[1].fields?.[0]?.name === "factoryAction") return value.variants[0];
       if (key === "command.dispatch/pty.close" && value?.kind === "union" && value.variants.length === 2
         && value.variants[1].fields?.[0]?.name === "backgroundThread") return value.variants[0];
+      if (key === "command.dispatch/model.record" && value?.kind === "union" && value.variants.length === 2
+        && value.variants[1].fields?.[0]?.name === "recentScope") return value.variants[0];
       if (key === "command.dispatch/dependency.write" && value?.kind === "union" && value.variants.length === 2
         && value.variants[1].fields?.[0]?.name === "dependencyMutation") return value.variants[0];
       if (key === "command.dispatch/turn.control" && value?.kind === "union" && value.variants.length === 2
@@ -222,6 +224,10 @@ const optionalSuffixes = new Map([
   ["command.receipt/queue.reorder", ["queueResult/2"]],
   ["command.dispatch/queue.pause", ["queueOptions/4", "queueResult/2"]],
   ["command.receipt/queue.pause", ["queueResult/2"]],
+  ["command.dispatch/model.record", []],
+  ["domain.read/model.recents", ["recentScope/3", "settings/3"]],
+  ["domain.read/thread.skills", ["skillRequest/4", "skillListing/3"]],
+  ["domain.read/files.recent", ["references/4", "recentFiles/3"]],
   ["domain.read/mcp.connections", ["mcpDetails/3", "connectionPage/3"]],
   ["domain.read/mcp.threadConnections", ["mcpDetails/4", "mcpSelection/3"]],
   ["domain.read/mcp.describe", ["mcpDetails/4", "mcpReport/3"]],
