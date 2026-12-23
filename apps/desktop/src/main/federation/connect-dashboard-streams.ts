@@ -20,6 +20,11 @@ type View = {
   changed: Set<string>;
   // The head no longer matches the binding, and no read is needed to fix it.
   stale?: boolean;
+  // When to ask again for computers that did not answer, and how long to wait.
+  retry?: NodeJS.Timeout;
+  delay?: number;
+  // The view ended without anything to withdraw from the phone.
+  expired?: boolean;
   updating?: boolean;
   expires?: number;
   expiry?: NodeJS.Timeout;
@@ -67,7 +72,9 @@ export class DashboardStreams {
   private drop(view: View, denied = false) {
     if (this.views.get(view.device) !== view) return;
     this.views.delete(view.device);
+    view.expired = !denied;
     clearTimeout(view.expiry);
+    clearTimeout(view.retry);
     view.history.dispose();
     this.aggregate.close(view.history);
     view.subscription?.remove(denied ? E.ERR_SCOPE_DENIED : E.ERR_CURSOR_EXPIRED);
@@ -172,6 +179,9 @@ export class DashboardStreams {
     if (request.cursor) {
       if (!prior || prior.phone !== phone || !this.settle(prior)) return failure(E.ERR_CURSOR_EXPIRED);
       const result = await this.aggregate.read(phone, request, signal, capture, prior.history);
+      // A view that merely expired during this read withdraws nothing, so the
+      // phone keeps its rows and reads again.
+      if (prior.expired) return failure(this.aggregate.binding(phone) ? E.ERR_CURSOR_EXPIRED : E.ERR_SCOPE_DENIED);
       if (!result.ok && result.error.code === E.ERR_SCOPE_DENIED) this.drop(prior, true);
       // An owner refused this page, so its rows on the head go too.
       else if (prior.history.refused.size && this.views.get(device) === prior) this.evict(prior, [...prior.history.refused]);
@@ -258,6 +268,7 @@ export class DashboardStreams {
     } finally {
       if (view.opening === signal) view.opening = undefined;
       this.schedule(view);
+      this.remind(view);
     }
   }
 
@@ -281,6 +292,23 @@ export class DashboardStreams {
       this.scheduled = undefined;
       void this.drain();
     }, 100).unref();
+  }
+
+  // A computer that did not answer is not listed, so no event of its own
+  // would bring it back. Ask it again, ever less often, while a phone watches.
+  private remind(view: View) {
+    if (view.retry && view.subscription) return;
+    clearTimeout(view.retry);
+    view.retry = undefined;
+    if (!view.history.head?.silent.size) view.delay = undefined;
+    else if (view.subscription && this.views.get(view.device) === view) {
+      view.delay = Math.min(60000, 2 * (view.delay ?? 2500));
+      view.retry = setTimeout(() => {
+        view.retry = undefined;
+        for (const id of view.history.head!.silent) if (view.binding.owners.has(id)) view.changed.add(id);
+        this.schedule(view);
+      }, view.delay).unref();
+    }
   }
 
   private async drain() {
@@ -328,6 +356,7 @@ export class DashboardStreams {
       return E.ERR_CURSOR_EXPIRED;
     } finally {
       view.updating = false;
+      this.remind(view);
     }
   }
 }

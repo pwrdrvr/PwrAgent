@@ -764,3 +764,23 @@ it("removes only the owner that refuses a later page", async () => {
   expect((await client.read(event!.nextCursor)).page.items.length).toBeGreaterThan(0);
   m.reads.dispose();
 });
+
+it("answers expired, not refused, when a page read outlives a refresh that failed", async () => {
+  const t = pair();
+  const client = t.phone();
+  const initial = await client.read();
+  await client.open(initial);
+  // The gateway's own list never answers this refresh.
+  t.index.mockImplementationOnce(signal => new Promise((_resolve, reject) => {
+    signal!.addEventListener("abort", () => reject(new Error("Too slow")), { once: true });
+  }));
+  t.change("zulu", true);
+  t.reads.invalidate();
+  await vi.advanceTimersByTimeAsync(4500);
+  const page = expect(client.read(initial.page.next_cursor)).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+  await vi.advanceTimersByTimeAsync(200);
+  await page;
+  const reset = client.replies.find(frame => frame.frameType === SUB_RESET);
+  expect(eventFields(reset!).get(3)).toBe(E.ERR_CURSOR_EXPIRED);
+  t.reads.dispose();
+});

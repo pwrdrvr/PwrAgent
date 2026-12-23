@@ -845,8 +845,9 @@ The gateway owns one THREAD_LIST projection across the caller’s authorized fed
 * *Several changes* that arrive within the coalescing interval, or while an event is being written, share one event or one round of reads. If a departure leaves the head short while more rows exist, fill it with one ordinary authorized refresh.
 * *An owner this phone cannot see* arrives, leaves or changes. Send nothing.
 * *During a head read,* drop the results of any owner whose link changed and answer with the rest. A continuation answers `ERR_CURSOR_EXPIRED`.
+* *An owner that does not answer in time* before it is listed stays out of coverage, and the gateway's own entry shows `catching-up`. While a phone is subscribed, ask that owner alone again after 5 seconds, then double the wait up to 60 seconds.
 
-A change of the phone's own authority, or of the gateway's identity, still ends the entire dashboard. On an `ERR_SCOPE_DENIED` stream reset or continuation refusal, discard the projection and replay cursor immediately. If the authenticated phone still has read grants, it may request a fresh head once under current authority. A refusal of that read is terminal. Answer a withheld head read with `ERR_CURSOR_EXPIRED` while the phone still has authority and `ERR_SCOPE_DENIED` only when it does not. Never carry a departed owner's rows or observations across its departure.
+A change of the phone's own authority, or of the gateway's identity, still ends the entire dashboard. On an `ERR_SCOPE_DENIED` stream reset or continuation refusal, discard the projection and replay cursor immediately. If the authenticated phone still has read grants, it may request a fresh head once under current authority. A refusal of that read is terminal. Answer a withheld head read with `ERR_CURSOR_EXPIRED` while the phone still has authority and `ERR_SCOPE_DENIED` only when it does not. Answer a continuation the same way if its view expires during the read, for example because a refresh timed out. Never carry a departed owner's rows or observations across its departure.
 
 ### 8.3 Single-Boundary `O(k)` Byte Budget Invariant (Fixing P0-3 & P0-10 Bailouts)
 
