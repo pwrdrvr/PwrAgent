@@ -20,7 +20,8 @@ Call `get_federation_telemetry` first to diagnose traffic right away:
 - `peers`: per-peer active protocol (`pwf3`, `legacy`, `relayed`, or
   `disconnected`), `protocolVersion`, `appVersion`, `build` (sanitized remote
   startup build identity when advertised), `zstdEnabled`, `pwf3Features`,
-  `pwf3Profiles`, `uptimeMs`, `transfer` (wire bytes & frame totals), and
+  `pwf3Profiles`, `pwf3Carrier` (`websocket` or `quic`), `pwf3Path` (QUIC path
+  kind, RTT and path changes, without addresses), `uptimeMs`, `transfer` (wire bytes & frame totals), and
   `compression` (`wireBytesSent/Received`, `uncompressedBytesSent/Received`,
   `savedBytesSent/Received`).
 - `recentTraffic60s.topTalkers`: rolling 60-second breakdown grouped by

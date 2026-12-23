@@ -1,4 +1,6 @@
-import { clipboard, ClipboardItem, ipcMain, webContents } from "electron";
+import { clipboard, ClipboardItem, ipcMain, nativeImage, webContents } from "electron";
+import { transcriptImagePreviewOriginalUrl } from "@pwragent/shared/transcript-image-sources";
+import { CLIPBOARD_NATIVE_COPY_CHANNEL } from "../../../shared/clipboard-copy";
 import {
   PASTE_WITHOUT_FORMATTING_CHANNEL,
   PASTE_WITHOUT_FORMATTING_FALLBACK_CHANNEL,
@@ -38,7 +40,19 @@ function shouldKeepE2eClipboardWriteInMemory(
   return !isCi;
 }
 
+/**
+ * Counts the app's copies. An original can take seconds to arrive from a peer,
+ * and must not replace something copied in the meantime.
+ */
+let latestCopy = 0;
+
+/** Call for a copy that this module does not make itself. */
+export function supersedePendingCopy(): void {
+  latestCopy += 1;
+}
+
 async function writeText(text: string): Promise<void> {
+  latestCopy += 1;
   if (shouldKeepE2eClipboardWriteInMemory({ text })) {
     return;
   }
@@ -48,6 +62,7 @@ async function writeText(text: string): Promise<void> {
 async function writeRichText(
   payload: E2eClipboardSnapshot & { html: string },
 ): Promise<void> {
+  latestCopy += 1;
   if (shouldKeepE2eClipboardWriteInMemory(payload)) {
     return;
   }
@@ -58,9 +73,48 @@ async function writeRichText(
   ]);
 }
 
+let resolveFederatedImage: TranscriptImageProtocolInstallOptions["resolveFederatedImage"];
+
+async function readTranscriptNativeImage(url: string): Promise<Electron.NativeImage | undefined> {
+  try {
+    const { dataBase64 } = await readTranscriptImageForRenderer(url, { resolveFederatedImage });
+    return nativeImage.createFromBuffer(Buffer.from(dataBase64, "base64"));
+  } catch (error) {
+    clipboardLog.warn("transcript image could not be read for copying", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return undefined;
+  }
+}
+
+/**
+ * Copies the original of an image shown as a preview, or the preview when the
+ * peer cannot send the original. Returns false when the pixels on screen are
+ * already the original: `url` is not a preview, or its format is never scaled.
+ */
+export async function copyTranscriptImagePreviewOriginal(url: string): Promise<boolean> {
+  const originalUrl = transcriptImagePreviewOriginalUrl(url);
+  if (!originalUrl) return false;
+  latestCopy += 1;
+  const copy = latestCopy;
+  for (const source of [originalUrl, url]) {
+    const image = await readTranscriptNativeImage(source);
+    if (copy !== latestCopy) return true;
+    if (!image) continue;
+    if (image.isEmpty()) return false;
+    await clipboard.write([
+      new ClipboardItem({ "image/png": new Blob([new Uint8Array(image.toPNG())], { type: "image/png" }) }),
+    ]);
+    return true;
+  }
+  // Not the pixels on screen: the transcript may have scrolled since the click.
+  return true;
+}
+
 export function registerClipboardIpcHandlers(
   options: Pick<TranscriptImageProtocolInstallOptions, "resolveFederatedImage"> = {},
 ): void {
+  resolveFederatedImage = options.resolveFederatedImage;
   ipcMain.removeAllListeners(PASTE_WITHOUT_FORMATTING_CHANNEL);
   ipcMain.on(PASTE_WITHOUT_FORMATTING_CHANNEL, (event) => {
     if (event.sender === webContents.getFocusedWebContents()) {
@@ -73,6 +127,8 @@ export function registerClipboardIpcHandlers(
       event.sender.pasteAndMatchStyle();
     }
   });
+  ipcMain.removeAllListeners(CLIPBOARD_NATIVE_COPY_CHANNEL);
+  ipcMain.on(CLIPBOARD_NATIVE_COPY_CHANNEL, supersedePendingCopy);
   ipcMain.removeHandler(CLIPBOARD_WRITE_TEXT_CHANNEL);
   ipcMain.removeHandler(CLIPBOARD_WRITE_RICH_TEXT_CHANNEL);
   ipcMain.removeHandler(TRANSCRIPT_IMAGE_READ_CHANNEL);
@@ -109,6 +165,7 @@ export function registerClipboardIpcHandlers(
 export function disposeClipboardIpcHandlers(): void {
   ipcMain.removeAllListeners(PASTE_WITHOUT_FORMATTING_CHANNEL);
   ipcMain.removeAllListeners(PASTE_WITHOUT_FORMATTING_FALLBACK_CHANNEL);
+  ipcMain.removeAllListeners(CLIPBOARD_NATIVE_COPY_CHANNEL);
   ipcMain.removeHandler(CLIPBOARD_WRITE_TEXT_CHANNEL);
   ipcMain.removeHandler(CLIPBOARD_WRITE_RICH_TEXT_CHANNEL);
   ipcMain.removeHandler(TRANSCRIPT_IMAGE_READ_CHANNEL);

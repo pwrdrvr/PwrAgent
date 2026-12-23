@@ -9,6 +9,7 @@ import { type AddRemoteThreadPinResponse } from "@pwragent/shared/contracts/navi
 import { FederationShutdownNotices } from "./features/notifications/FederationShutdownNotices";
 import { AgentThreadRenameNotice } from "./features/notifications/AgentThreadRenameNotice";
 import { CloudflareSignInNotice, CLOUDFLARE_SIGN_IN_NOTICE_ID } from "./features/notifications/CloudflareSignInNotice";
+import { CloudflareTokenExpiryNotice, CLOUDFLARE_TOKEN_EXPIRY_NOTICE_ID } from "./features/notifications/CloudflareTokenExpiryNotice";
 import { CodexAuthProfileLoginDialog } from "./features/settings/CodexAuthProfileSelect";
 import { notifyDelegationsFocus } from "./components/personas/ThreadDelegations";
 import { FactoryReturnBar } from "./features/settings/FactoryReturnBar";
@@ -699,6 +700,7 @@ function buildAllMachinesSidebarExtras(
     allMachinesAttentionReactionFacets: allMachinesNav.attentionReactionFacets,
     allMachinesLensReactionFacets: allMachinesNav.lensReactionFacets,
     allMachinesFilterMatches: allMachinesNav.filterMatches,
+    allMachinesThreadParents: allMachinesNav.threadParents,
     allMachinesPartialCounts: allMachinesNav.hasPartialCounts,
     allMachinesFilterCardNote: allMachinesNav.filterCardNote,
     machineFilter: allMachinesNav.machineFilter,
@@ -1268,6 +1270,7 @@ function DesktopAppShell(props: {
     handleEditEnvironments,
     syncFederationShutdownNotice,
     syncCloudflareSignInNotice,
+    syncCloudflareTokenExpiryNotice, openFederationSettings,
     syncMessagingErrorNotice,
     agentUpdateNotices,
     syncCodexVersionNotice,
@@ -1466,6 +1469,13 @@ function DesktopAppShell(props: {
       if (notice) showAppNotice(notice);
       else dispatchAppNotice({ type: "dismiss", id: CLOUDFLARE_SIGN_IN_NOTICE_ID });
     }, [showAppNotice]);
+
+    const syncCloudflareTokenExpiryNotice = useCallback((notice: AppNoticeToastNotice | undefined): void => {
+      if (notice) showAppNotice(notice);
+      else dispatchAppNotice({ type: "dismiss", id: CLOUDFLARE_TOKEN_EXPIRY_NOTICE_ID });
+    }, [showAppNotice]);
+
+    const openFederationSettings = useCallback(() => openSettingsSection("federation"), [openSettingsSection]);
 
     const syncMessagingErrorNotice = useCallback((
       platform: MessagingChannelKind,
@@ -2217,6 +2227,7 @@ function DesktopAppShell(props: {
       handleEditEnvironments,
       syncFederationShutdownNotice,
       syncCloudflareSignInNotice,
+      syncCloudflareTokenExpiryNotice, openFederationSettings,
       syncMessagingErrorNotice,
       agentUpdateNotices: {
         desktopApi,
@@ -5622,6 +5633,11 @@ function DesktopAppShell(props: {
           />
           {!windowFederationTarget ? (
             <>
+              <CloudflareTokenExpiryNotice
+                health={liveFederationHealth}
+                onNoticeChanged={syncCloudflareTokenExpiryNotice}
+                onOpenSettings={openFederationSettings}
+              />
               <MessagingErrorNotices
                 desktopApi={desktopApi}
                 onNoticeChanged={syncMessagingErrorNotice}

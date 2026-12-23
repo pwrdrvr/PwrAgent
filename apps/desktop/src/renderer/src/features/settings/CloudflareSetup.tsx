@@ -25,6 +25,7 @@ type Props = {
     checking: boolean;
     repair: boolean;
     canRepair: boolean;
+    renewBy?: string;
     showToken: () => void;
     onRepaired: () => void;
   }) => ReactNode;
@@ -65,7 +66,7 @@ const ACTION_STAGE: Partial<Record<CloudflareSetupRequest["action"], Stage>> = {
   "install-link": "connector", status: "connector",
   provision: "endpoint", remove: "endpoint", "set-emails": "gateway",
   audit: "verify", validate: "verify", start: "verify", stop: "verify",
-  "export-client": "share", "revoke-client": "share",
+  "export-client": "share", "revoke-client": "share", "renew-client": "share",
   "import-client": "import",
   "sign-in": "sign-in", "sign-out": "sign-in",
 };
@@ -74,7 +75,7 @@ const ACTION_STAGE: Partial<Record<CloudflareSetupRequest["action"], Stage>> = {
 const ACTION_FAILED: Partial<Record<CloudflareSetupRequest["action"], string>> = {
   connect: "Connect failed", "save-draft": "Save failed", provision: "Create failed", remove: "Removal failed",
   "set-emails": "Allowlist update failed", audit: "Audit failed", validate: "Validation failed",
-  start: "Connector failed", stop: "Connector failed", "export-client": "Issue failed", "revoke-client": "Revoke failed",
+  start: "Connector failed", stop: "Connector failed", "export-client": "Issue failed", "revoke-client": "Revoke failed", "renew-client": "Renewal failed",
   "import-client": "Import failed", "sign-in": "Sign-in failed", "sign-out": "Sign-out failed",
 };
 
@@ -106,6 +107,14 @@ function errorText(err: unknown, fallback: string): string {
   return err.message.replace(/^Error invoking remote method '[^']*': (?:Error: )?/, "") || fallback;
 }
 
+/** When a client's credential lapses, with the days left once that is near. */
+function clientExpiry(expiresAt: string): string {
+  const date = new Date(expiresAt).toLocaleDateString();
+  const days = Math.ceil((Date.parse(expiresAt) - Date.now()) / 86_400_000);
+  if (days <= 0) return `Expired ${date}. This computer cannot connect.`;
+  return days <= 14 ? `Expires ${date}, in ${days === 1 ? "1 day" : `${days} days`}` : `Expires ${date}`;
+}
+
 /** Emails as typed: any mix of commas, semicolons, spaces, and newlines. */
 function parseEmails(text: string): string[] {
   return text.split(/[\s,;]+/).map((entry) => entry.trim()).filter(Boolean);
@@ -117,7 +126,7 @@ function parseEmails(text: string): string[] {
  * on the action alone put the pending state on every one of them.
  */
 function busyKey(request: CloudflareSetupRequest, stage: Stage | undefined): string {
-  return [stage, request.action, request.action === "revoke-client" ? request.id : ""].join(":");
+  return [stage, request.action, request.action === "revoke-client" || request.action === "renew-client" ? request.id : ""].join(":");
 }
 
 function draftKey(accountId: string, zoneId: string, hostname: string, gate: CloudflareFederationGate, emails: string): string {
@@ -477,7 +486,14 @@ export function CloudflareSetup(props: Props) {
       : key === current ? { state: "current", label: "Next" }
         : { state: "waiting", label: "Waiting" };
 
-  const failedChecks = Boolean(status?.checks?.some((check) => !check.passed));
+  // A computer's lapsed token shuts out that computer alone, so it is listed
+  // with the checks but leaves the gateway and new clients usable.
+  const failedChecks = Boolean(status?.checks?.some((check) => !check.passed && check.id !== "client-expiry"));
+  const renewalsDue = Boolean(published && status?.clients.some((client) => client.renewalDue));
+  const clientList = useRef<HTMLDetailsElement>(null);
+  useEffect(() => {
+    if (renewalsDue && clientList.current) clientList.current.open = true;
+  }, [renewalsDue]);
   const failedAction = error?.action ? ACTION_FAILED[error.action] : undefined;
   const [chip, chipKind]: [string, SettingsChipTone] =
     published && !gatewayEnabled ? ["Disabled", "muted"]
@@ -616,9 +632,10 @@ export function CloudflareSetup(props: Props) {
     enabled: phoneGateway && !failedChecks,
     // The missing Access values can themselves be the failed check. Keep the
     // remedy available without exposing an invitation or enabling approval.
-    canRepair: phoneGateway && phoneRefresh.length > 0,
+    canRepair: phoneGateway && (phoneRefresh.length > 0 || !!status?.accessVerification?.renewBy),
     checking: busy?.action === "validate",
     repair: phoneRefresh.length > 0,
+    renewBy: published ? status?.accessVerification?.renewBy : undefined,
     showToken,
     onRepaired,
   });
@@ -710,11 +727,12 @@ export function CloudflareSetup(props: Props) {
               : `${status.checks.filter(check => check.passed).length} of ${status.checks.length} checks passed`}
           </small> : null}
           {/* What failed, where the chip says "Check failed", not only under Advanced. */}
-          {failedChecks ? <div className="cloudflare-setup__checks" aria-label="Failed gateway checks">
+          {status?.checks?.some(check => !check.passed) ? <div className="cloudflare-setup__checks" aria-label="Failed gateway checks">
             {status?.checks?.filter(check => !check.passed).map(check => <div key={check.label} className="is-fail">
               <span>{check.transient ? "WAIT" : "FAIL"}</span><div><strong>{check.label}</strong><p>{check.detail}</p></div>
             </div>)}
           </div> : null}
+          {status?.gatewayTokenRenewBy ? <p role="note">This gateway’s own Cloudflare token {Date.parse(status.gatewayTokenRenewBy) <= Date.now() ? "expired" : "expires"} {new Date(status.gatewayTokenRenewBy).toLocaleDateString()}. Check now renews it.</p> : null}
           {/* Both checks share a row, so a run's ring lands beside them, not on a new line under the card's text. */}
           <div className="settings-button-row">
             {connected && action("Check now", { action: "validate" }, "Checking Access and admission…", false, !!dnsCheckAfter || !gatewayEnabled || !status?.gatewayListening, "gateway")}
@@ -931,7 +949,7 @@ export function CloudflareSetup(props: Props) {
           </AutomationStage>
         </div>
         </details>
-        {!oauth && <details className="cloudflare-setup__advanced" hidden={!published}>
+        {!oauth && <details ref={clientList} className="cloudflare-setup__advanced" hidden={!published}>
           <summary>Add a computer or manage clients</summary>
           <div className="automation-funnel cloudflare-setup__funnel">
 
@@ -953,7 +971,8 @@ export function CloudflareSetup(props: Props) {
               </div>
               {needs(shareMissing)}
               {status?.clients.map((client) => <div className="cloudflare-setup__client" key={client.id}>
-                <div><strong>{client.label}</strong><small>{client.revoked ? "Revoked" : `Expires ${new Date(client.expiresAt).toLocaleDateString()}`}</small></div>
+                <div><strong>{client.label}</strong><small>{client.revoked ? "Revoked" : clientExpiry(client.expiresAt)}</small></div>
+                {client.renewalDue && action("Renew token", { action: "renew-client", id: client.id }, "Renewing service token…", true, !connected)}
                 {!client.revoked && action(mtls ? "Revoke certificate" : "Revoke service token", { action: "revoke-client", id: client.id },
                   mtls ? "Revoking certificate admission…" : "Revoking service token…", false, !connected)}
               </div>)}

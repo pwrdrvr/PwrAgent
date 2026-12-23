@@ -563,6 +563,7 @@ describe("desktop config round-trip audit", () => {
       "[federation]",
       'remote_project_roots = ["/srv/repos"]',
       'native_thread_manage_peers = ["peer-1"]',
+      'quic_link_path = "/opt/pwr-link"',
       'remote_project_manager_ids = ["mgr-1"]',
       "[models.codex.app_server_recycle]",
       "enabled = true",
@@ -573,6 +574,7 @@ describe("desktop config round-trip audit", () => {
     expect(parsed.general?.diagnosticCaptureRetentionHours).toBe(48);
     expect(parsed.federation?.remoteProjectRoots).toEqual(["/srv/repos"]);
     expect(parsed.federation?.nativeThreadManagePeers).toEqual(["peer-1"]);
+    expect(parsed.federation?.quicLinkPath).toBe("/opt/pwr-link");
     expect(parsed.federation?.remoteProjectManagerIds).toEqual(["mgr-1"]);
     expect(parsed.models?.codex?.appServerRecycle).toMatchObject({ enabled: true, idleMinutes: 15 });
   });

@@ -6,7 +6,7 @@ import { fields, type Session } from "@pwragent/federation/pwf3-transport/sessio
 import { streamRpcItems } from "@pwragent/federation/pwf3-streams/bulk-blob";
 import { federationEnvelopeCodec as codec, type FederationClientWebSocketClient } from "./federation-transport";
 import { carriesThreadFiles, ThreadFileGrantLost } from "./federation-router";
-import { recordEnvelopeMethod, selectPwf3Method } from "./pwf3-telemetry";
+import { carrierLabel, recordEnvelopeMethod, selectPwf3Method } from "./pwf3-telemetry";
 import type { CarrierConfig } from "./pwf3-carrier-host";
 
 type Callbacks = Parameters<NonNullable<CarrierConfig["adaptClient"]>>[1];
@@ -37,6 +37,39 @@ interface Pending {
   result?: Parts;
 }
 
+/**
+ * Requests that crossed one link in either direction and have no reply yet.
+ * A caller can give up without telling the link, so each entry also expires
+ * after the caller's own time limit. Clocks of the two machines may differ:
+ * only the length of the limit is used.
+ */
+export class OpenRequests {
+  private readonly expiry = new Map<string, number>();
+
+  constructor(private readonly now = () => performance.now()) {}
+
+  track(envelope: Envelope) {
+    if (envelope.kind === "request") {
+      const { id, deadlineAt, createdAt } = envelope;
+      const limitMs = deadlineAt === undefined ? 60000 : Math.max(0, deadlineAt - createdAt);
+      this.expiry.delete(id);
+      this.expiry.set(id, this.now() + (Number.isFinite(limitMs) ? limitMs : 60000));
+      if (this.expiry.size > 4096) this.expiry.delete(this.expiry.keys().next().value!);
+    } else if ((envelope.kind === "response" || envelope.kind === "error") && envelope.requestId) {
+      this.expiry.delete(envelope.requestId);
+    }
+  }
+
+  get active() {
+    const now = this.now();
+    for (const [id, expires] of this.expiry) {
+      if (expires > now) return true;
+      this.expiry.delete(id);
+    }
+    return false;
+  }
+}
+
 // A transport ACK confirms receipt only. Application responses still travel
 // through the authenticated router and retain their original request IDs.
 export class EnvelopeLink {
@@ -48,6 +81,7 @@ export class EnvelopeLink {
   private buffered = 0;
   private outgoing = Promise.resolve();
   private count = 0;
+  private readonly open = new OpenRequests();
   readonly client: FederationClientWebSocketClient;
 
   constructor(private readonly session: Session, capabilities: FederationCapability[], private readonly callbacks: Callbacks,
@@ -77,7 +111,7 @@ export class EnvelopeLink {
       if (this.count >= 1024 || signal.aborted) return Promise.reject(new Error("Federation link unavailable"));
       this.count++;
       hooks?.onQueued?.();
-      const work = this.outgoing.then(async () => {
+      const written = this.outgoing.then(async () => {
         signal.throwIfAborted();
         const next = hooks?.beforeWrite ? hooks.beforeWrite(envelope) : envelope;
         if (!next) return;
@@ -85,10 +119,18 @@ export class EnvelopeLink {
         if (carriesThreadFiles(next) && !pwf3ThreadFiles.canSend()) {
           throw new ThreadFileGrantLost("Thread attachments require PWF3 THREADS_CORE v2 with blob write.");
         }
-        await this.transmit(next);
+        return { acknowledged: await this.transmit(next) };
+      });
+      // The next envelope waits only for this one to reach the carrier. Its
+      // acknowledgement takes a round trip, so waiting for that would limit
+      // the link to one envelope per round trip.
+      const work = written.then(async sent => {
+        if (!sent) return;
+        await sent.acknowledged();
         hooks?.onDispatched?.();
       }).finally(() => { this.count--; });
-      this.outgoing = work.catch((error) => {
+      this.outgoing = written.then(() => {}, () => {});
+      void work.catch((error) => {
         if (!(error instanceof ThreadFileGrantLost)) session.close();
       });
       return work;
@@ -107,6 +149,11 @@ export class EnvelopeLink {
     };
   }
 
+  /** Work the frame layer cannot see: it acknowledges a request before the reply exists. */
+  get busy() {
+    return this.count > 0 || this.queued.length > 0 || this.open.active;
+  }
+
   deliver(envelope: Envelope, size: number) {
     if (this.session.signal.aborted) return;
     if (!this.receiving) {
@@ -114,6 +161,7 @@ export class EnvelopeLink {
       this.queued.push({ envelope, size });
       return;
     }
+    this.open.track(envelope);
     this.callbacks.onEnvelopeTransfer?.({ direction: "received", envelope, byteCount: size, dataByteCount: size });
     recordEnvelopeMethod(this.session, envelope, "received", this.localInstanceId);
     this.callbacks.onEnvelope?.(envelope);
@@ -123,10 +171,12 @@ export class EnvelopeLink {
     if (envelope.kind === "blob_chunk") throw new ThreadFileGrantLost("Use a native resource for attachments.");
     const bytes = codec.encodeEnvelope(envelope);
     if (bytes.length > limit) throw new Error("Federation envelope too large");
+    this.open.track(envelope);
     const respond = (envelope.kind === "response" || envelope.kind === "error") && envelope.requestId
       ? this.reads.get(envelope.requestId) : undefined;
     const route = envelope.hopCount || (envelope.targetInstanceId && envelope.targetInstanceId !== this.session.peer)
       ? "routed" : "direct";
+    const acknowledgements: Promise<void>[] = [];
     if (respond) await respond(bytes);
     else {
       const read = envelope.kind === "request" && envelope.method === "backend.readThread";
@@ -134,19 +184,30 @@ export class EnvelopeLink {
         const last = offset + chunk >= bytes.length;
         const id = this.session.allocateRpcId();
         const streaming = read && last;
+        let release!: () => void;
+        const written = new Promise<void>(resolve => { release = resolve; });
         const ack = new Promise<void>((resolve, reject) => {
           this.pending.set(id, { resolve, reject, result: streaming ? new Parts() : undefined });
           const method = streaming ? "backend.readThread" : "federation.envelope";
-          selectPwf3Method(method, route, "pwf3_ws");
+          selectPwf3Method(method, route, carrierLabel(this.session));
           this.session.request(id, method, 60000,
-            tuple(offset / chunk, bytes.subarray(offset, offset + chunk), last), this.session.signal);
+            tuple(offset / chunk, bytes.subarray(offset, offset + chunk), last), this.session.signal,
+            undefined, release);
         });
         // A read may itself issue requests in the opposite direction.
         if (streaming) void ack.catch(() => this.session.close());
-        else await ack;
+        else acknowledgements.push(ack);
+        void ack.catch(() => {});
+        // Push the next frame after this one leaves the mux. Two queued frames
+        // could swap if only the smaller one fits the remaining credit. A
+        // refused or expired request settles its ACK without ever being sent.
+        await Promise.race([written, ack]);
       }
     }
-    this.sent(envelope, bytes.length);
+    return async () => {
+      await Promise.all(acknowledgements);
+      this.sent(envelope, bytes.length);
+    };
   }
 
   sent(envelope: Envelope, size: number) {

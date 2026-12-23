@@ -10,20 +10,50 @@ const item: ScriptSummary = {
   name: "Echo", slug: "echo", version: 2, revision: "a".repeat(64), scope: "agent", sourceHash: "b".repeat(64),
   description: "Echo a value", inputSchema: {}, capabilities: { tools: ["get_forge_status"] }, timeoutMs: 3000,
 };
+const newer: ScriptSummary = { ...item, version: 3, revision: "c".repeat(64) };
+// The owner list that the desktop loads. Its rows are projected again on every render.
+const inventory = {
+  getNavigationQueryPage: async () => ({
+    protocol: 2, queryKey: "agents", generation: "1", ownerEpoch: "1", countsRevision: "1",
+    counts: { total: 1, active: 0, unread: 0, review: 0 }, coverage: { state: "complete" }, rangeStart: 0, complete: true,
+    entries: [{ orderKey: "0", placement: { kind: "root" }, row: {
+      id: actor.threadId, source: actor.backend, title: "Helper", titleSource: "explicit", ref: actor, rowRevision: "1",
+      agent: { name: "Helper", instructionLineCount: 0, instructionsTooLong: false, updatedAt: 1 }, linkedDirectories: [],
+      inbox: { inInbox: false }, ordinaryChildCount: 0, nativeSubAgentGroupPresent: false, queueCount: 0, queueState: "ready",
+    } }],
+  }),
+  releaseNavigationQuery: async () => undefined,
+} as unknown as DesktopApi;
 const pin = { actor, scriptId: item.slug, digest: item.revision, scope: item.scope, version: item.version, sourceHash: item.sourceHash };
 const source = "export default function(ctx) { return ctx.input }";
 const button = (name: string | RegExp) => screen.getByRole("button", { name });
 const tab = (name: string) => fireEvent.click(screen.getByRole("tab", { name }));
 const enter = (name: string, value: string) => fireEvent.change(screen.getByLabelText(name), { target: { value } });
 
+// The list, source and access reads land independently, and the SDK read starts
+// only after access. The source alone does not mean the workbench is ready.
+const opened = () => waitFor(() => {
+  screen.getByDisplayValue(source);
+  screen.getByText("1 shown · Page 1");
+  screen.getByText("Base declarations");
+});
+// For views that hide the editor, where the SDK read has nothing to show.
+const readsSettled = (api: ReturnType<typeof mount>["api"], sdkReads: number) => waitFor(() => {
+  expect(api.mock.calls.filter(([r]) => r.op === "sdk")).toHaveLength(sdkReads);
+  expect(api.mock.settledResults.every(result => result.type === "fulfilled")).toBe(true);
+});
+
 function mount(options: {
   stale?: boolean; denied?: boolean; quarantine?: boolean; historical?: boolean;
   noSdk?: boolean; digestOnly?: boolean; revoke?: string; connector?: boolean;
+  inventory?: boolean; listFails?: "unavailable" | "denied"; retired?: boolean;
 } = {}) {
   const close = vi.fn();
   const operations = ["script_get", "script_list", "script_run", "script_runs", "script_test", "script_upsert", "script_restore", "script_history"];
   if (!options.noSdk) operations.push("script_sdk");
   let revoked = false;
+  let head = options.historical ? 3 : 2;
+  let rotated = false;
   const selected = options.connector ? { ...item, capabilities: { tools: ["call_mcp_tool"], connectorGrants: [
     { connectionId: "cal", toolName: "events", schemaRevision: "script-v1:" + "f".repeat(64) },
   ] } } : item;
@@ -42,19 +72,27 @@ function mount(options: {
         steps: [{ kind: "agentTask", outcome: "failed", replayed: true, labelDigest: "d".repeat(64) }],
       }] };
       case "get": return options.denied || revoked ? { op: "error", code: "denied", message: "Owner denied" }
-        : { op: "get", item: selected, source, head: options.historical ? 3 : 2, quarantined: !!options.quarantine };
+        : r.target.version === undefined && !r.target.revision && head === 0 ? { op: "error", code: "unavailable", message: "No current version" }
+        : { op: "get", item: (r.target.version ?? head) === newer.version && !options.historical ? newer : selected, source, head,
+          quarantined: !!options.quarantine };
       case "sdk": return options.noSdk ? { op: "error", code: "denied", message: "No SDK" } : { op: "sdk", access: { mode: "default", tools: ["get_forge_status"], operations,
         canShare: true, connectors: [{ name: "Calendar", connectionId: "cal" }] }, definitions: "type Tool = string" };
       case "connector": return { op: "connector", grants: [{
         connectionId: r.connectionId, toolName: "events", schemaRevision: "script-v1:" + "f".repeat(64),
       }] };
-      case "publish": return options.stale ? { op: "error", code: "stale", message: "Another publication" } : { op: "publish", item };
+      case "publish":
+        if (!options.stale) return { op: "publish", item };
+        head = options.retired ? 0 : newer.version;
+        return { op: "error", code: "stale", message: "Another publication" };
       case "test":
       case "run": return { op: r.op, record: {
         status: r.op === "test" ? "failed" : "succeeded", slug: item.slug, runId: "run", version: item.version,
         toolCallCount: 0, decisionCallCount: 0, agentPromptCount: 0, durationMs: 2, logs: [],
       } };
-      case "services": return { op: "services", workspace: "workspaceA", result: r.request.op === "rotate"
+      case "services":
+        if (r.request.op === "list" && rotated && options.listFails) return { op: "error", code: options.listFails, message: "List failed" };
+        rotated ||= r.request.op === "rotate";
+        return { op: "services", workspace: "workspaceA", result: r.request.op === "rotate"
         ? { op: "rotate", token: "show-only-once", api: endpoint }
         : r.request.op === "inspect" ? { op: "inspect", object: { ...object, state: { n: 42 } } }
         : { op: "list", apis: [endpoint], objects: [object] } };
@@ -63,13 +101,13 @@ function mount(options: {
   });
   const object = { key: "sample", version: 1, bytes: 8, updatedAt: 1 };
   const endpoint = { id: "sample", action: "echo", createdAt: 1, url: "http://localhost", revision: item.revision, enabled: true };
-  render(<ScriptWorkbench desktopApi={{} as DesktopApi} api={api} pin={options.digestOnly ? { ...pin, version: undefined } : pin} close={close} />);
-  return { close, api };
+  render(<ScriptWorkbench desktopApi={options.inventory ? inventory : {} as DesktopApi} api={api} pin={options.digestOnly ? { ...pin, version: undefined } : pin} close={close} />);
+  return { close, api, retire: () => { head = 0; } };
 }
 
 it("shows a caught and replayed step in the successful parent receipt", async () => {
   mount();
-  await screen.findByRole("button", { name: "Edit" });
+  await opened();
   tab("Runs");
   const steps = await screen.findByRole("group", { name: "Script steps" });
   fireEvent.click(within(steps).getByText(/agentTask · Failed · Replayed/));
@@ -80,6 +118,7 @@ it("shows a caught and replayed step in the successful parent receipt", async ()
 it("carries all pin fields and never loads a source after an owner refusal", async () => {
   const { api } = mount({ denied: true });
   await screen.findByText("Owner denied");
+  await readsSettled(api, 1);
   expect(api.mock.calls.filter(([r]) => r.op === "get")).toEqual([[{
     actor, op: "get", target: { slug: "echo", revision: item.revision, scope: item.scope, version: 2, sourceHash: item.sourceHash },
   }]]);
@@ -88,7 +127,8 @@ it("carries all pin fields and never loads a source after an owner refusal", asy
 
 it("protects a stale draft and refuses an unchecked overwrite even after fixture failure", async () => {
   const { api, close } = mount({ stale: true });
-  fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+  await opened();
+  fireEvent.click(button("Edit"));
   enter("JavaScript source", "edited");
   tab("Test");
   enter("Input JSON", "[]");
@@ -100,7 +140,9 @@ it("protects a stale draft and refuses an unchecked overwrite even after fixture
   fireEvent.click(button("Review publish"));
   expect(screen.getByText(/Last fixture/).textContent).toContain("failed");
   fireEvent.click(button("Publish"));
-  await screen.findByText("Another publication");
+  // The refusal starts a read of the current version to compare with the draft.
+  await screen.findByText("Compare current v3 with this draft");
+  expect(screen.getByText("Another publication")).toBeTruthy();
   expect(api).toHaveBeenCalledWith(expect.objectContaining({ op: "publish", expectedVersion: 2, draft: expect.objectContaining({ source: "edited" }) }));
   expect(button("Review publish").hasAttribute("disabled")).toBe(true);
   tab("Source");
@@ -113,8 +155,8 @@ it("protects a stale draft and refuses an unchecked overwrite even after fixture
 
 it("reviews live effects before one explicit run and keeps the historical target", async () => {
   const { api } = mount({ historical: true });
-  const sourceTab = await screen.findByRole("tab", { name: "Source" });
-  fireEvent.keyDown(sourceTab, { key: "ArrowRight" });
+  await opened();
+  fireEvent.keyDown(screen.getByRole("tab", { name: "Source" }), { key: "ArrowRight" });
   expect(document.activeElement?.textContent).toBe("Permissions");
   tab("Test");
   fireEvent.click(button("Review live run"));
@@ -130,7 +172,8 @@ it("reviews live effects before one explicit run and keeps the historical target
 
 it("blocks live runs of quarantined revisions while keeping fixture tests available", async () => {
   mount({ quarantine: true });
-  await screen.findByText(/Quarantined/);
+  await opened();
+  expect(screen.getByText(/Quarantined/)).toBeTruthy();
   tab("Test");
   expect(button("Review live run").hasAttribute("disabled")).toBe(true);
   expect(button("Test fixture").hasAttribute("disabled")).toBe(false);
@@ -138,7 +181,7 @@ it("blocks live runs of quarantined revisions while keeping fixture tests availa
 
 it("filters without catalog fanout and clears drafts only after confirmation", async () => {
   const { api, close } = mount();
-  await screen.findByDisplayValue(source);
+  await opened();
   enter("Find scripts on this page", "absent");
   expect(screen.queryByRole("button", { name: /Echo ·/ })).toBeNull();
   expect(api.mock.calls.filter(([r]) => r.op === "list")).toHaveLength(1);
@@ -152,7 +195,7 @@ it("filters without catalog fanout and clears drafts only after confirmation", a
 
 it("inspects the exact object without offering destruction to an Agent lacking script_delete", async () => {
   const { api } = mount();
-  await screen.findByDisplayValue(source);
+  await opened();
   tab("Services");
   fireEvent.click(await screen.findByRole("button", { name: "Inspect" }));
   await screen.findByText(/"n": 42/);
@@ -164,7 +207,7 @@ it("inspects the exact object without offering destruction to an Agent lacking s
 
 it("reveals the rotated bearer only until the operator leaves Services", async () => {
   const { api } = mount();
-  await screen.findByDisplayValue(source);
+  await opened();
   tab("Services");
   fireEvent.click(await screen.findByRole("button", { name: "Rotate token" }));
   fireEvent.click(button("Confirm rotate"));
@@ -179,7 +222,8 @@ it("reveals the rotated bearer only until the operator leaves Services", async (
 
 it("discovers only the selected connector and stages both grants and the exact schema in the draft", async () => {
   const { api } = mount();
-  fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+  await opened();
+  fireEvent.click(button("Edit"));
   tab("Permissions");
   expect(api.mock.calls.some(([r]) => r.op === "connector")).toBe(false);
   fireEvent.click(button("Find tools on Calendar"));
@@ -194,7 +238,7 @@ it("discovers only the selected connector and stages both grants and the exact s
 
 it("sends an exact revision without inventing a workflow version", async () => {
   const { api } = mount({ digestOnly: true });
-  await screen.findByDisplayValue(source);
+  await opened();
   expect(api.mock.calls.find(([r]) => r.op === "get")?.[0]).toEqual({
     op: "get", actor, target: { slug: "echo", scope: "agent", revision: item.revision, sourceHash: item.sourceHash },
   });
@@ -202,17 +246,26 @@ it("sends an exact revision without inventing a workflow version", async () => {
 });
 
 it.each(["Runs", "Services", "Versions"])("clears source when %s discovers a revoked owner", async name => {
-  mount({ revoke: name === "Runs" ? "runs" : name === "Versions" ? "history" : "services" });
-  await screen.findByDisplayValue(source);
+  const { api } = mount({ revoke: name === "Runs" ? "runs" : name === "Versions" ? "history" : "services" });
+  await opened();
   tab(name);
   await screen.findByText(/Source hidden/);
+  await readsSettled(api, 2);
   expect(screen.queryByRole("tab", { name: "Source" })).toBeNull();
   expect(screen.queryByDisplayValue(source)).toBeNull();
 });
 
 it("uses operation grants for runs and deletion when SDK discovery is denied", async () => {
   mount({ noSdk: true });
-  await screen.findByDisplayValue(source);
+  await waitFor(() => {
+    screen.getByDisplayValue(source);
+    screen.getByText("1 shown · Page 1");
+    expect(button("New script").hasAttribute("disabled")).toBe(false);
+  });
+  tab("Permissions");
+  // Unknown access is not an empty selection.
+  expect(screen.queryByText("No selected connectors available.")).toBeNull();
+  screen.getByText("Connectors appear once script SDK access is confirmed.");
   tab("Test");
   expect(button("Review live run").hasAttribute("disabled")).toBe(false);
   tab("Services");
@@ -221,7 +274,7 @@ it("uses operation grants for runs and deletion when SDK discovery is denied", a
 
 it("allows a new destination after a slug collision without discarding source", async () => {
   const { api } = mount({ stale: true });
-  await screen.findByDisplayValue(source);
+  await opened();
   fireEvent.click(button("New script"));
   enter("Slug", "echo");
   enter("JavaScript source", "unpublished source");
@@ -240,7 +293,7 @@ it("allows a new destination after a slug collision without discarding source", 
 
 it("discloses runtime inference and unavailable connectors before a live run", async () => {
   mount({ connector: true });
-  await screen.findByDisplayValue(source);
+  await opened();
   tab("Test");
   fireEvent.click(button("Review live run"));
   const sheet = within(screen.getByRole("dialog", { name: "Run echo" }));
@@ -250,7 +303,7 @@ it("discloses runtime inference and unavailable connectors before a live run", a
 
 it("warns about token revocation even when restoring an older script without services", async () => {
   mount({ historical: true });
-  await screen.findByDisplayValue(source);
+  await opened();
   tab("Versions");
   await screen.findByRole("button", { name: "Open v2" });
   fireEvent.click(button("Restore v2"));
@@ -260,7 +313,7 @@ it("warns about token revocation even when restoring an older script without ser
 
 it("can retry the same connector and refresh the tool schema", async () => {
   const { api } = mount();
-  await screen.findByDisplayValue(source);
+  await opened();
   tab("Permissions");
   fireEvent.click(button("Find tools on Calendar"));
   await screen.findByText("events");
@@ -270,7 +323,7 @@ it("can retry the same connector and refresh the tool schema", async () => {
 
 it("opens retired metadata before selecting a readable revision", async () => {
   const { api } = mount();
-  await screen.findByDisplayValue(source);
+  await opened();
   fireEvent.click(button("Agent"));
   enter("Retired script slug", "echo");
   fireEvent.click(button("Open history"));
@@ -278,3 +331,66 @@ it("opens retired metadata before selecting a readable revision", async () => {
   await screen.findByDisplayValue(source);
   expect(api.mock.calls.some(([r]) => r.op === "get" && r.target.version === 1)).toBe(false);
 });
+
+it("never repeats a read when the dialog renders again", async () => {
+  const { api } = mount({ inventory: true });
+  await opened();
+  await screen.findByText("Helper · codex · owner");
+  fireEvent.click(button("Edit"));
+  enter("JavaScript source", "edited");
+  tab("Permissions");
+  fireEvent.click(button("Find tools on Calendar"));
+  await screen.findByText("events");
+  fireEvent.click(button("get_forge_status"));
+  await readsSettled(api, 2);
+  const reads = api.mock.calls.length;
+  for (let round = 0; round < 3; round++) {
+    fireEvent.click(button("Back to workflow"));
+    fireEvent.click(button("Keep editing"));
+  }
+  // The catalog read contacts the external MCP server.
+  expect(api.mock.calls.slice(reads).map(([r]) => r.op)).toEqual([]);
+});
+
+it("inspects an object without listing the services again", async () => {
+  const { api } = mount({ inventory: true });
+  await opened();
+  await screen.findByText("Helper · codex · owner");
+  tab("Services");
+  fireEvent.click(await screen.findByRole("button", { name: "Inspect" }));
+  await screen.findByText(/"n": 42/);
+  await waitFor(() => expect(button("Inspect").hasAttribute("disabled")).toBe(false));
+  expect(api.mock.calls.filter(([r]) => r.op === "services" && r.request.op === "list")).toHaveLength(1);
+});
+
+it.each([
+  ["the version that won", false, false, /· v3 ·(?!.*Retired)/],
+  ["its own version when the script was retired", true, false, /· v2 ·.*Retired/],
+  ["the compared version when the script is retired later", false, true, /· v3 ·.*Retired/],
+])("discards a stale draft and opens %s", async (_name, retired, retiredLater, heading) => {
+  const { retire } = mount({ stale: true, retired });
+  await opened();
+  fireEvent.click(button("Edit"));
+  enter("JavaScript source", "edited");
+  fireEvent.click(button("Review publish"));
+  fireEvent.click(button("Publish"));
+  await screen.findByText(retired ? /Could not read a current version/ : "Compare current v3 with this draft");
+  if (retiredLater) retire();
+  fireEvent.click(button("Discard"));
+  fireEvent.click(within(screen.getByRole("dialog", { name: "Discard echo" })).getByRole("button", { name: "Discard" }));
+  await waitFor(() => expect(document.querySelector(".sw-heading")?.textContent).toMatch(heading));
+  await opened();
+  expect(screen.queryByText("Unpublished draft")).toBeNull();
+});
+
+it.each([["unavailable", true], ["denied", false]] as const)(
+  "after a rotation, a services list that is %s keeps the only copy of the token: %s", async (listFails, kept) => {
+    const { api } = mount({ listFails });
+    await opened();
+    tab("Services");
+    fireEvent.click(await screen.findByRole("button", { name: "Rotate token" }));
+    fireEvent.click(button("Confirm rotate"));
+    await screen.findByText("List failed");
+    await waitFor(() => expect(api.mock.settledResults.every(result => result.type === "fulfilled")).toBe(true));
+    expect(!!screen.queryByText("show-only-once")).toBe(kept);
+  });

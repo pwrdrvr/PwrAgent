@@ -409,6 +409,8 @@ export type DesktopSettingsConfig = {
   federation?: {
     mode?: DesktopFederationMode;
     protocolMode?: DesktopFederationProtocolMode;
+    /** Absolute path to a `pwr-link` executable. Setting it opts in to native QUIC. */
+    quicLinkPath?: string;
     /**
      * This instance's own containment (member-containment.ts). Contained
      * refuses its own outbound federation requests and limits its models'
@@ -3351,6 +3353,7 @@ function normalizeDesktopConfig(
     federation: {
       mode: readFederationMode(federation?.mode),
       protocolMode: isDesktopFederationProtocolMode(federation?.protocol_mode) ? federation.protocol_mode : undefined,
+      quicLinkPath: readString(federation?.quic_link_path),
       memberRole: readFederationMemberRole(federation?.member_role),
       instanceLabel: readString(federation?.instance_label),
       instanceNotes: readString(federation?.instance_notes),

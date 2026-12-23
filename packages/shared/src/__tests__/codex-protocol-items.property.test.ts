@@ -151,7 +151,8 @@ describe("codex-protocol-items properties", () => {
 
           const detail = buildCodexImageGenerationDetail(item);
           expect(detail.id).toBe("img-1");
-          expect(detail.imageGeneration?.revisedPrompt).toBe(revisedPrompt?.trim());
+          // A blank prompt is dropped, not kept as an empty string.
+          expect(detail.imageGeneration?.revisedPrompt).toBe(revisedPrompt?.trim() || undefined);
           expect(detail.imageGeneration?.savedPath).toBe(savedPath);
           expect(detail.imageGeneration?.transparentBackground).toBe(transparentBackground);
 

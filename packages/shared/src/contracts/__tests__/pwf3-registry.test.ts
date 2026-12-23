@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { TextDecoder } from "node:util";
 import fc from "fast-check";
 import { expect, it } from "vitest";
-import { WireErrorCode as E, type DetCbor } from "../pwf3";
+import { PWF3_CORE_FEATURE_MASK, WireErrorCode as E, type DetCbor } from "../pwf3";
 import {
   array, bytes, decodeCanonical, decodeValue, encodeCanonical, encodeValue, integer, optional,
   recursive, SchemaError, serializeSchema, struct, text, u32, u64, type CanonicalCodec,
@@ -96,7 +96,7 @@ const sha256 = (data: Uint8Array) => Uint8Array.from(createHash("sha256").update
 const examples = vectors(codec, sha256);
 const fromHex = (s: string) => Uint8Array.from(Buffer.from(s, "hex"));
 const support = {
-  coreFeatureBits: 511n, profiles: new Map(Object.values(ProfileId).map(k => [k, k === ProfileId.NAVIGATION ? 4 : 2])),
+  coreFeatureBits: PWF3_CORE_FEATURE_MASK, profiles: new Map(Object.values(ProfileId).map(k => [k, k === ProfileId.NAVIGATION ? 4 : 2])),
 };
 const client = PeerRole.client;
 

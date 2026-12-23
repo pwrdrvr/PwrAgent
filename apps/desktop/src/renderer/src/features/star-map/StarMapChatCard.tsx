@@ -891,6 +891,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
         void ensureSkillsLoaded(options);
       },
       skillCatalogTargetKey: threadSkills.skillCatalogTargetKey,
+      skillError: threadSkills.error,
       skillLoading: threadSkills.loading,
       viewerSearch: navigationSources.viewerSearch,
       searchRemoteThreads: desktopApi?.jumpSearchRemoteThreads,
@@ -912,6 +913,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
       supportsReview,
       threadSkills.providerCommands,
       threadSkills.skillCatalogTargetKey,
+      threadSkills.error,
       threadSkills.loading,
       threadSkills.skills,
       thread,

@@ -2,6 +2,7 @@ import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AppServerThreadMessageOrigin } from "@pwragent/shared/contracts/normalized-app-server";
+import { transcriptImagePreviewUrl } from "@pwragent/shared/transcript-image-sources";
 import { TranscriptImage } from "../TranscriptImage";
 import { TranscriptImageGrid } from "../TranscriptImageTile";
 import { TranscriptMessage } from "../TranscriptMessage";
@@ -605,7 +606,8 @@ describe("MBT and scaling regressions for transcript images", () => {
     fireEvent.load(img);
 
     expect(readTranscriptImage).toHaveBeenCalledTimes(1);
-    expect(readTranscriptImage).toHaveBeenCalledWith(federatedSrc);
+    // The preview, not the original: a probe must not fetch what the frame avoided.
+    expect(readTranscriptImage).toHaveBeenCalledWith(transcriptImagePreviewUrl(federatedSrc));
     expect(view.getByRole("button")).not.toHaveAttribute("data-has-alpha");
 
     resolveProbe({ dataBase64: "AAAA", mimeType: "image/png" });
@@ -678,7 +680,7 @@ describe("MBT and scaling regressions for transcript images", () => {
 
     // Once the local and federated async probes verify opaque pixels, the checkerboard turns off.
     pendingProbes.get(localSrc)?.({ dataBase64: "AAAA", mimeType: "image/png" });
-    pendingProbes.get(federatedSrc)?.({ dataBase64: "AAAA", mimeType: "image/png" });
+    pendingProbes.get(transcriptImagePreviewUrl(federatedSrc))?.({ dataBase64: "AAAA", mimeType: "image/png" });
     await act(async () => {
       await Promise.resolve();
       await Promise.resolve();

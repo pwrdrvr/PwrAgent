@@ -11,6 +11,7 @@ const CORE_FEATURE_NAMES: ReadonlyArray<readonly [bigint, string]> = [
   [Pwf3CoreFeature.CORE_BULK_RESUME, "bulk_resume"],
   [Pwf3CoreFeature.CORE_STREAM_RELAY, "stream_relay"],
   [Pwf3CoreFeature.CORE_NATIVE, "native"],
+  [Pwf3CoreFeature.CORE_CARRIER_UPGRADE, "carrier_upgrade"],
 ];
 
 const PROFILE_NAMES = new Map<number, string>(
@@ -54,10 +55,12 @@ export type Pwf3ActiveSessionInfo = {
   features: string[];
   profiles: Record<string, number>;
   zstdEnabled: boolean;
+  carrier: Session["carrier"];
 };
 
 type TrackedSession = Pwf3ActiveSessionInfo & {
   signal: AbortSignal;
+  readonly path: Session["carrierPath"];
   replaced: boolean;
   detachedByStop: boolean;
 };
@@ -81,6 +84,7 @@ export class Pwf3LiveSessions {
     const current: TrackedSession = {
       signal, peerId, direction, connectedAt, sessionId: formatSessionId(session),
       features, profiles: formatPwf3Profiles(session.profiles), zstdEnabled: features.includes("zstd"),
+      carrier: session.carrier ?? "websocket", get path() { return session.carrierPath; },
       replaced: false, detachedByStop: false,
     };
     this.links.set(peerId, current);

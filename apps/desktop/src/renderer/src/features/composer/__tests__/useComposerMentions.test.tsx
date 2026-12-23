@@ -50,4 +50,21 @@ describe("compact composer skill refresh", () => {
     view.rerender(result.current.popover);
     expect(screen.queryByRole("button", { name: "Refresh skills" })).not.toBeInTheDocument();
   });
+
+  it("says the skills could not be loaded instead of that none match", () => {
+    const { result, rerender } = renderHook(
+      ({ skillError, skillLoading }: { skillError?: string; skillLoading?: boolean }) =>
+        useComposerMentions({ sources: { ensureSkillsLoaded: vi.fn(), skillError, skillLoading } }),
+      { initialProps: { skillError: "Claude did not answer." } as { skillError?: string; skillLoading?: boolean } },
+    );
+    act(() => result.current.handleChange("$paper"));
+    const view = render(result.current.popover);
+    expect(screen.getByRole("status")).toHaveTextContent("Couldn't load skills. Choose Refresh to try again.");
+    rerender({ skillError: "Claude did not answer.", skillLoading: true });
+    view.rerender(result.current.popover);
+    expect(screen.getByRole("status")).toHaveTextContent("Loading skills…");
+    rerender({});
+    view.rerender(result.current.popover);
+    expect(screen.getByRole("status")).toHaveTextContent("No matching skills.");
+  });
 });

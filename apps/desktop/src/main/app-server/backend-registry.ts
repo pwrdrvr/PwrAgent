@@ -7981,10 +7981,12 @@ export class DesktopBackendRegistry {
     }
 
     if (backend === "claude") {
-      const { commands, skills } = await this.claudeBackend.listCatalog({
+      const { commands, skills, error } = await this.claudeBackend.listCatalog({
         threadId: params.threadId,
         cwd: params.cwd ?? params.cwds?.[0],
+        refresh: params.refresh,
       });
+      if (error) return { data: [{ commands, skills, errors: [error] }] };
       return { data: commands.length > 0 || skills.length > 0 ? [{ commands, skills }] : [] };
     }
     const client = this.getClient(backend);

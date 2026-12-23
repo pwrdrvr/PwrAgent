@@ -224,6 +224,7 @@ import {
   WINDOW_OPEN_THREAD_IN_MAIN_CHANNEL,
 } from "../shared/ipc";
 import { createUsageActivityFocusSubscription } from "./usage-activity-focus";
+import { signalNativeCopies } from "./native-copy-signal";
 import { createPlainTextPasteSubscription } from "./plain-text-paste";
 import { PASTE_WITHOUT_FORMATTING_CHANNEL } from "../shared/plain-text-paste";
 import type {
@@ -1722,6 +1723,8 @@ function recordPreloadLog(
 function isEnvEnabled(value: string | undefined): boolean {
   return ["1", "true", "yes", "on"].includes(value?.trim().toLowerCase() ?? "");
 }
+
+signalNativeCopies(window, ipcRenderer);
 
 const startupProfileEnabled =
   isEnvEnabled(process.env.PWRAGENT_STARTUP_PROFILE) ||

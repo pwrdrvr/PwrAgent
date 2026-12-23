@@ -276,6 +276,11 @@ export type ClaudeBackendOptions = {
 
 const claudeBackendLog = getMainLogger("pwragent:claude-backend");
 
+/** How long an unasked retry waits after Claude could not list a folder's commands. */
+const COMMAND_PROBE_COOLDOWN_MS = 60_000;
+/** Shown to viewers on other machines too, so the cause stays in this machine's log. */
+const CLAUDE_CATALOG_UNAVAILABLE = "Claude Code didn't list its commands and skills for this folder. The PwrAgent log on the project's machine has the cause.";
+
 const MAX_TURN_STDERR_LENGTH = 4_096;
 
 /** Error subtypes are authoritative even when the producer leaves is_error false. */
@@ -1055,7 +1060,7 @@ export class ClaudeBackend {
   private readonly catalogVersions = new Map<string, number>();
   private readonly commandProbes = new Map<string, Promise<ClaudeCommandCatalog>>();
   private readonly mcpServerProbes = new Map<string, Promise<McpServerStatus[]>>();
-  private readonly commandProbeRetryAt = new Map<string, number>();
+  private readonly commandProbeFailedAt = new Map<string, number>();
   private terminalCommands = new Set(CLAUDE_TERMINAL_COMMANDS_SEED);
 
   constructor(private readonly options: ClaudeBackendOptions) {
@@ -4223,9 +4228,12 @@ export class ClaudeBackend {
    * Slash commands and skills for a thread or a launchpad folder. A folder
    * Claude has not reported for yet is asked once, through a session that
    * receives no prompt. A failed probe waits a minute before the next try, so
-   * a `/` typed while the CLI is broken cannot spawn a process per keystroke.
+   * a `/` typed while the CLI is broken cannot spawn a process per keystroke;
+   * `refresh` is the operator asking, and skips that wait. An answer with no
+   * list because Claude could not be read carries `error`, so a viewer never
+   * takes it for a folder without skills.
    */
-  async listCatalog(params: { threadId?: string; cwd?: string }): Promise<ClaudeCommandCatalog> {
+  async listCatalog(params: { threadId?: string; cwd?: string; refresh?: boolean }): Promise<ClaudeCommandCatalog & { error?: string }> {
     const cwd = (params.threadId ? await this.store.read(params.threadId).then((session) => session.cwd, () => undefined) : undefined)
       ?? params.cwd;
     const empty: ClaudeCommandCatalog = { commands: [], skills: [] };
@@ -4234,7 +4242,12 @@ export class ClaudeBackend {
     if (known) return known;
     const inFlight = this.commandProbes.get(cwd);
     if (inFlight) return await inFlight;
-    if (Date.now() < (this.commandProbeRetryAt.get(cwd) ?? 0)) return empty;
+    const failed = { ...empty, error: CLAUDE_CATALOG_UNAVAILABLE };
+    const failedAt = this.commandProbeFailedAt.get(cwd);
+    // A clock that moved back leaves a negative age, which ends the wait.
+    const failureAge = failedAt === undefined ? undefined : Date.now() - failedAt;
+    if (!params.refresh && failureAge !== undefined && failureAge >= 0 && failureAge < COMMAND_PROBE_COOLDOWN_MS) return failed;
+    const startedAt = Date.now();
     const probe = (async () => {
       try {
         const { executable } = await this.requireInstallation();
@@ -4250,11 +4263,25 @@ export class ClaudeBackend {
         if (fresher) return fresher;
         if (!this.skillEvidenceByCwd.has(cwd)) this.skillEvidenceByCwd.set(cwd, skills);
         const catalog = await this.updateCatalog(cwd, commands, { probe: true });
-        if (!catalog) this.commandProbeRetryAt.set(cwd, Date.now() + 60_000);
-        return this.catalogByCwd.get(cwd) ?? catalog ?? empty;
-      } catch {
-        this.commandProbeRetryAt.set(cwd, Date.now() + 60_000);
-        return empty;
+        const listed = this.catalogByCwd.get(cwd) ?? catalog;
+        if (!listed) {
+          // Keep a blank probe's listing from sorting the next probe's rows.
+          if (this.skillEvidenceByCwd.get(cwd) === skills) this.skillEvidenceByCwd.delete(cwd);
+          throw new Error("Claude Code listed no commands or skills.");
+        }
+        this.commandProbeFailedAt.delete(cwd);
+        return listed;
+      } catch (error) {
+        // A live turn's report stands even though the probe beside it failed.
+        const reported = this.catalogByCwd.get(cwd);
+        if (reported) return reported;
+        this.commandProbeFailedAt.set(cwd, Date.now());
+        if (!this.closing) {
+          claudeBackendLog.error("Could not list Claude commands and skills", {
+            cwd, elapsedMs: Date.now() - startedAt, error: error instanceof Error ? error.message : String(error),
+          });
+        }
+        return failed;
       } finally {
         this.commandProbes.delete(cwd);
       }

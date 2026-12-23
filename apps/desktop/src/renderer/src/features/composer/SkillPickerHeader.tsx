@@ -1,3 +1,6 @@
+/** An empty picker whose listing failed; never "No matching skills." */
+export const SKILLS_UNAVAILABLE = "Couldn't load skills. Choose Refresh to try again.";
+
 export function SkillPickerHeader(props: {
   loading?: boolean;
   onDismiss: () => void;

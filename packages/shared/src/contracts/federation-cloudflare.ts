@@ -141,6 +141,8 @@ export type CloudflareSetupRequest =
   | { action: "join-computer"; attempt: string; code: string }
   | { action: "import-client"; password: string }
   | { action: "revoke-client"; id: string }
+  /** Restart one client's 90 days. Its service token keeps its id and secret. */
+  | { action: "renew-client"; id: string }
   | { action: "sign-in" }
   | { action: "cancel-sign-in" }
   /** Send the browser back to a waiting sign-in's authorization page. */
@@ -162,7 +164,7 @@ export type CloudflareClientConnection = {
 };
 
 export type CloudflareSecurityCheck = {
-  id?: "dns" | "https-auth" | "https-anon" | "wss-auth" | "wss-anon" | "signin";
+  id?: "dns" | "https-auth" | "https-anon" | "wss-auth" | "wss-anon" | "signin" | "validator-expiry" | "client-expiry";
   transient?: boolean;
   label: string;
   passed: boolean;
@@ -185,9 +187,10 @@ export type ConnectRepairStep = "sign-in" | "read" | "check";
 /**
  * Why the one-click iPhone repair stopped before checking Connect: no browser
  * sign-in in this build and no account authorization, the team-domain read
- * failed, or Cloudflare returned the values without saying why.
+ * failed, Cloudflare returned the values without saying why, another gateway
+ * check failed, or Cloudflare did not extend the gateway's validator token.
  */
-export type ConnectRepairStop = "account-token" | AccessTeamDomainReadFailure | "missing";
+export type ConnectRepairStop = "account-token" | AccessTeamDomainReadFailure | "missing" | "checks" | "renewal";
 
 /**
  * Why PwrAgent Connect could not use this computer's gateway for phones. It
@@ -199,6 +202,7 @@ export type ConnectGatewayReadiness =
   | { kind: "not-sign-in"; gate: CloudflareFederationGate }
   | { kind: "unpublished" }
   | { kind: "validator"; revoked: boolean }
+  | { kind: "validator-expired" }
   | { kind: "verification-metadata"; missing: ConnectVerificationField[] }
   | { kind: "access-changed" }
   | { kind: "legacy-link" }
@@ -227,9 +231,11 @@ export type CloudflareSetupStatus = {
   };
   /**
    * For a sign-in gateway: the saved Access values phones need that this
-   * setup lacks. Computer federation does not use them.
+   * setup lacks. Computer federation does not use them. `renewBy` is the
+   * saved expiry of the validator token once it is due for renewal; it can be
+   * stale when someone renewed the token in Cloudflare.
    */
-  accessVerification?: { missing: ConnectVerificationField[]; teamDomainRead?: AccessTeamDomainReadFailure };
+  accessVerification?: { missing: ConnectVerificationField[]; teamDomainRead?: AccessTeamDomainReadFailure; renewBy?: string };
   /** The one-click iPhone repair: the step it is on while running, or why its last run stopped. */
   connectRepair?: { step?: ConnectRepairStep; reached?: ConnectRepairStep[]; stopped?: ConnectRepairStop };
   connected: boolean;
@@ -288,7 +294,10 @@ export type CloudflareSetupStatus = {
    */
   connectorUpdate?: string;
   phase?: string;
-  clients: Array<{ id: string; label: string; expiresAt: string; revoked: boolean }>;
+  /** `renewalDue`: its service token has lapsed or soon will, and can be renewed. */
+  clients: Array<{ id: string; label: string; expiresAt: string; revoked: boolean; renewalDue?: boolean }>;
+  /** `service-token` gate only: when the gateway's own token lapses, once it is due. */
+  gatewayTokenRenewBy?: string;
   /**
    * This instance as a client of a Cloudflare endpoint: whether federation is
    * connected through it, in the terms Federation health uses.

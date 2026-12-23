@@ -41,8 +41,14 @@ import { decodeFederationInvite, encodeFederationInvite } from "../../federation
 
 const setup = new CloudflareSetupService({
   load: loadCloudflareSetup,
-  save: saveCloudflareSetup,
-  clear: clearCloudflareSetup,
+  save: async (state) => {
+    await saveCloudflareSetup(state);
+    void getGatewayOwner().refreshCloudflareTokenExpiry();
+  },
+  clear: async () => {
+    await clearCloudflareSetup();
+    void getGatewayOwner().refreshCloudflareTokenExpiry();
+  },
   verifyListener: (port) => getGatewayOwner().cloudflareSecurityProbes(port),
   listeningPort: () => getGatewayOwner().loopbackListenPort(),
   connectorInstalled: () => cloudflareConnector.installed(),
@@ -301,6 +307,15 @@ export function registerCloudflareSetupIpc(): void {
               },
               verification: async () => (await setup.status()).accessVerification,
               audit: async () => { logFailedChecks("audit", await setup.audit()); },
+              // The full check renews the token, then proves the live boundary
+              // that an earlier refused token left unconfirmed.
+              validate: async () => {
+                await setup.validate();
+                const status = await setup.status();
+                logFailedChecks("validation", status.checks);
+                if (status.checks?.some(check => !check.passed && check.id !== "validator-expiry")) return "checks";
+                return status.accessVerification?.renewBy ? "renewal" : undefined;
+              },
               linked: () => getManagedConnect().status.linked,
               connect: (action) => {
                 // The audit may have restored the phone metadata while still
@@ -406,6 +421,7 @@ export function registerCloudflareSetupIpc(): void {
         case "audit": {
           const before = (await setup.status()).accessVerification?.missing ?? [];
           logFailedChecks("audit", await setup.audit());
+          getManagedConnect().recheck();
           const message = phoneVerificationMessage(before, (await setup.status()).accessVerification);
           if (message) return describe(message);
           break;
@@ -413,6 +429,8 @@ export function registerCloudflareSetupIpc(): void {
         case "validate":
           await setup.validate();
           logFailedChecks("validation", (await setup.status()).checks);
+          // This may have renewed the token that closed the iPhone route.
+          getManagedConnect().recheck();
           break;
         case "start": await setup.start(); break;
         case "stop": await setup.stop(); break;
@@ -425,6 +443,10 @@ export function registerCloudflareSetupIpc(): void {
           return describe(await setup.revoke(request.id)
             ? "Client revoked. Cloudflare no longer admits its credential, and the federation peer its setup file enrolled was revoked, which ends its session."
             : "Client revoked. Cloudflare no longer admits its credential. PwrAgent has no record of the peer its setup file enrolled, so a session already open continues until you revoke that peer under Federation Instances.");
+        case "renew-client": {
+          const { label, expiresAt } = await setup.renewClient(request.id);
+          return describe(`${label} can connect until ${new Date(expiresAt).toLocaleDateString()}. Nothing changes on that computer.`);
+        }
         case "sign-in": {
           const runtime = getGatewayOwner();
           // Through the restart: it clears the requirement, so no window

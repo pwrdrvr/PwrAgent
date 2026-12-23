@@ -3,6 +3,7 @@ import { useAccessReset } from "./CyberAccess";
 import { isDaybreak, isRetiredDaybreakAlias, modelCyberPrograms, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import { useTokenMiserComposerConsent } from "./useTokenMiserComposerConsent";
 import { codexAudioAttachmentLabel } from "@pwragent/shared/codex-audio";
+import { transcriptImagePreviewUrl } from "@pwragent/shared/transcript-image-sources";
 import type { CodexSkillProfile } from "@pwragent/shared/contracts/codex-skill-profiles";
 import {
   formatProviderConcurrencyWaitLabel,
@@ -429,7 +430,7 @@ import { useComposerEmojiAutocomplete } from "./useComposerEmojiAutocomplete";
 import { useComposerAutocomplete, useComposerHashReferences } from "./useComposerAutocomplete";
 import { useHashReferenceDismissal } from "./useHashReferenceDismissal";
 import { HashReferencePickerHeader } from "./HashReferencePickerHeader";
-import { SkillPickerHeader } from "./SkillPickerHeader";
+import { SKILLS_UNAVAILABLE, SkillPickerHeader } from "./SkillPickerHeader";
 import { ComposerErrorRail, type ComposerErrorEntry } from "./ComposerErrorRail";
 import {
   clearScopedErrorSlot,
@@ -2078,7 +2079,7 @@ function QueuedImageAttachments(props: {
           type="button"
           onClick={() => open(index)}
         >
-          <img src={attachment.url} alt="" />
+          <img src={transcriptImagePreviewUrl(attachment.url)} alt="" />
         </button>
       ))}
       {overflowCount > 0 ? (
@@ -14962,7 +14963,7 @@ function useComposerController(props: ComposerProps) {
                   >
                     <img
                       className="composer__attachment-preview"
-                      src={attachment.url}
+                      src={transcriptImagePreviewUrl(attachment.url)}
                       alt={formatPastedImageAlt(attachment, index)}
                     />
                   </button>
@@ -15623,7 +15624,7 @@ function useComposerController(props: ComposerProps) {
                 ? `No usable skills match. ${hiddenMatchingSkills.length} are hidden by ${profileName}.`
                 : props.launchpad?.backend === "acp:grok"
                   ? "No matching skills. Grok lists repository skills in trusted workspaces. It can ask for trust when you start the thread."
-                  : "No matching skills."}
+                  : props.skillError && props.onEnsureSkillsLoaded ? SKILLS_UNAVAILABLE : "No matching skills."}
             </p>
           ) : null}
           <div

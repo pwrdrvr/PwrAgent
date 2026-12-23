@@ -2,6 +2,7 @@ import { filePreviewKind, isFilePreviewPath } from "@pwragent/shared/file-previe
 import { splitFileLineSuffix } from "@pwragent/shared/transcript-file-reference";
 import { findSharedSkillNames, isSharedSkillName } from "@pwragent/shared/skill-origin";
 import { isThreadUrl } from "@pwragent/shared/contracts/thread-link";
+import { transcriptImagePreviewUrl } from "@pwragent/shared/transcript-image-sources";
 import {
   extractInlineMarkdownDestination,
   formatThreadFilePath,
@@ -1068,7 +1069,7 @@ const markdownComponents: Components = {
           {imagePart.unavailableReason ? altText || imagePart.alt : (
             <TranscriptImage
               className="thread-markdown__linked-image"
-              src={imagePart.url}
+              src={transcriptImagePreviewUrl(imagePart.url)}
               alt={altText || imagePart.alt || "Linked image"}
               width={imagePart.width}
               height={imagePart.height}

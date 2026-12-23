@@ -1,9 +1,13 @@
+import { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { DESKTOP_CHAT_REPLY_COMPOSER_DEFAULT } from "@pwragent/shared/contracts/settings";
 import type { CloudflareSetupRequest, CloudflareSetupStatus, ConnectRepairStop } from "@pwragent/shared/contracts/federation-cloudflare";
 import type { BackendSummary, ProviderCatalogRefreshState } from "@pwragent/shared/contracts/backend";
 import type { McpConnectionAccess, McpConnectionStatus } from "@pwragent/shared/contracts/mcp-connections";
 import { SettingsScreen, type SettingsSection } from "../src/renderer/src/features/settings/SettingsScreen";
+import { AppNoticeStack } from "../src/renderer/src/features/notifications/AppNoticeStack";
+import type { AppNoticeToastNotice } from "../src/renderer/src/features/notifications/AppNoticeToast";
+import { CloudflareTokenExpiryNotice } from "../src/renderer/src/features/notifications/CloudflareTokenExpiryNotice";
 import { SettingsSheet } from "../src/renderer/src/features/settings/SettingsSheet";
 import type { DesktopSettingsState } from "../src/renderer/src/features/settings/useDesktopSettings";
 import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
@@ -148,12 +152,16 @@ const platforms = ["telegram", "discord", "mattermost", "slack", "feishu", "line
 // account API token loaded. `older` was saved before PwrAgent recorded the
 // Access audience and team domain; `refreshed` is the same gateway after an
 // audit saved them; `mismatch` is linked and has seen a phone break the
-// session role exchange. Invented hostnames only; no credential is present.
+// session role exchange; `expired` and `expiring` have a lapsed or lapsing
+// validator token. Invented hostnames only; no credential is present.
 const cloudflareScenario = params.get("cloudflare");
 const olderDetail = "The saved gateway is missing the Access application audience and Access team domain. "
   + "The tunnel and computer federation keep working. "
   + "Choose Repair and pair iPhone to sign in through your browser if needed and read these values. Nothing in Cloudflare changes and nothing is re-paired.";
-// `&repair=<step|stop>` with `older`: Repair and pair iPhone either stays on
+const expiredDetail = "The Cloudflare service token this gateway checks itself with has expired, so PwrAgent cannot confirm that Cloudflare protects the iPhone route. "
+  + "Choose Renew and reconnect to sign in through your browser if needed and extend that token. "
+  + "Paired iPhones and computers stay paired. If someone already refreshed it in Cloudflare, choose Retry Connect.";
+// `&repair=<step|stop>` with `older` or `expired`: Repair and pair iPhone either stays on
 // that step (sign-in, read, check) or stops for that reason.
 const repairScenario = params.get("repair");
 const repairSteps = ["sign-in", "read", "check"] as const;
@@ -182,16 +190,22 @@ const mismatchDetail = "A paired iPhone signed in through Cloudflare but closed 
   + " That usually means its PwrAgent build does not match this one. Install matching PwrAgent builds on this computer and the iPhone; the gateway and pairing need no changes.";
 function cloudflareStatus(): CloudflareSetupStatus {
   const older = cloudflareScenario === "older" && !repaired;
+  const expired = cloudflareScenario === "expired" && !repaired;
+  const renewBy = expired ? "2026-01-01T12:00:00.000Z"
+    : cloudflareScenario === "expiring" ? new Date(Date.now() + 5 * 86_400_000).toISOString() : undefined;
   return {
     browserAuthorization: repairScenario !== "account-token",
     connected: repaired, connectorInstalled: true, connectorRunning: true, connectorVersion: "2026.11.0", clients: [],
     hostname: "federation.example.com", listenPort: 47830, tunnelId: "tunnel", phase: "Published", gate: "oauth",
     emails: ["operator@example.com"], gatewayEnabled: true, gatewayListening: true,
     gatewayConnection: { state: "connected", connector: "pwragent" },
-    accessVerification: { missing: older ? ["audience", "team-domain"] : [] },
+    accessVerification: { missing: older ? ["audience", "team-domain"] : [], renewBy },
+    ...(expired ? { checks: [{ label: "HTTPS request with service token", passed: false, detail: "" }] } : {}),
     connect: older
       ? { linked: false, state: "failed", detail: olderDetail,
           readiness: { kind: "verification-metadata", missing: ["audience", "team-domain"] } }
+      : expired ? { linked: true, state: "failed", detail: expiredDetail, readiness: { kind: "validator-expired" },
+          hostname: "federation.example.com", devices: [{ key: "A".repeat(43), send: true }] }
       : { linked: true, state: "online", invite: repairInvite, hostname: "federation.example.com", devices: repaired ? [] : [{ key: "A".repeat(43), send: true }],
           ...(cloudflareScenario === "mismatch" ? { compatibility: { observedAt: 1000, detail: mismatchDetail } } : {}) },
   };
@@ -203,8 +217,30 @@ function cloudflareStatus(): CloudflareSetupStatus {
  * and `candidate` add a pairing QR and a code to approve; `failing` has failed
  * checks and an unreachable connector; `dns` waits on a DNS countdown;
  * `partial` stopped before publishing; `client` needs a fresh Access sign-in;
- * `import` is a first import whose browser sign-in is waiting.
+ * `import` is a first import whose browser sign-in is waiting; `tokens` issued
+ * service tokens that have lapsed, soon will, or were revoked. `&notice` adds
+ * the window notice for the same tokens.
  */
+const tokenDate = (days: number) => new Date(Date.now() + days * 86_400_000 - 3_600_000).toISOString();
+const tokenClients: CloudflareSetupStatus["clients"] = [
+  { id: "t1", label: "Travel laptop", expiresAt: tokenDate(-3), revoked: false, renewalDue: true },
+  { id: "t2", label: "Build server in the workshop", expiresAt: tokenDate(9), revoked: false, renewalDue: true },
+  { id: "t3", label: "Studio desktop", expiresAt: tokenDate(71), revoked: false },
+  { id: "t4", label: "Old laptop", expiresAt: tokenDate(-40), revoked: true },
+];
+const noop = () => undefined;
+function TokenNotice() {
+  const [notice, setNotice] = useState<AppNoticeToastNotice>();
+  return <>
+    <CloudflareTokenExpiryNotice onNoticeChanged={setNotice} onOpenSettings={noop} health={tokenHealth} />
+    <AppNoticeStack durableNotices={notice ? [notice] : []} onDismissDurable={noop} />
+  </>;
+}
+const tokenHealth = { enabled: true, role: "gateway" as const, status: "connected" as const, peers: [],
+  cloudflareTokensExpiring: [
+    ...tokenClients.filter(client => client.renewalDue).map(({ label, expiresAt }) => ({ label, expiresAt, expired: Date.parse(expiresAt) <= Date.now() })),
+    { expiresAt: tokenDate(12), expired: false },
+  ] };
 let inviteDismissed = false;
 async function connectScenario(request: CloudflareSetupRequest): Promise<CloudflareSetupStatus | undefined> {
   const state = params.get("connect");
@@ -256,12 +292,20 @@ async function connectScenario(request: CloudflareSetupRequest): Promise<Cloudfl
         detail: "The gateway refused the connection: sign in again." },
     },
     import: { connected: false, connectorRunning: false, connectorInstalled: true, clients: [], signInPending: true },
+    tokens: { ...gateway, connected: true, gate: "service-token", emails: undefined, clients: tokenClients, gatewayTokenRenewBy: tokenDate(12),
+      checks: [...gateway.checks!, { id: "client-expiry", label: "Client token expiry", passed: false,
+        detail: "Expired: Travel laptop. Renew each token to let that computer connect, or revoke it." }] },
   };
   const current = status[state];
   if (!current) return undefined;
   if (request.action === "connect-dismiss") {
     inviteDismissed = true;
     return { ...current, connect: phones };
+  }
+  if (request.action === "renew-client") {
+    const renewed = tokenClients.map(client => client.id === request.id ? { ...client, expiresAt: tokenDate(90), renewalDue: undefined } : client);
+    return { ...current, clients: renewed, checks: gateway.checks,
+      message: `Travel laptop can connect until ${new Date(tokenDate(90)).toLocaleDateString()}. Nothing changes on that computer.` };
   }
   if (request.action === "validate" && state === "invite") await new Promise<void>(resolve => { window.finishCheck = resolve; });
   // A browser sign-in that has not come back yet, so its help stays up.
@@ -780,7 +824,7 @@ function renderSection(section: SettingsSection | null) {
         <div className="app-shell__settings-layer" tabIndex={-1}>{screen}</div>
       )}
     </div>
-  ) : screen);
+  ) : params.has("notice") ? <>{screen}<TokenNotice /></> : screen);
 }
 window.settingsNavFixture = {
   selectSection(section) {

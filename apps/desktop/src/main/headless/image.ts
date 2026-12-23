@@ -25,6 +25,10 @@ function fromCanvas(canvasModule: CanvasModule, canvas: Canvas): HostImage {
     },
     toPNG: () => canvas.toBuffer("image/png"),
     toJPEG: (quality) => canvas.toBuffer("image/jpeg", quality),
+    toBitmap: () => {
+      const { data } = canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height);
+      return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+    },
     toDataURL: () => canvas.toDataURL("image/png"),
   };
 }

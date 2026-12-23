@@ -33,6 +33,7 @@ import { migrationMethod, migrationProof, restoreGatewayMigration, verifyMigrati
 import { gatewayPin, pairingAuthorities, ProductionPolicy, trustedPeerPin } from "./pwf3-production-policy";
 import { resolveActiveProfilePath } from "../profile";
 import { prepareCarrier, type CarrierConfig } from "./pwf3-carrier-host";
+import { observeQuicUpgrade, Pwf3QuicUpgrader } from "./pwf3-quic-upgrade";
 import { readRetainedTranscriptAudio } from "../app-server/transcript-audio";
 import { parseTranscriptImageUrl } from "@pwragent/shared/transcript-image-sources";
 import { deliverFileChangeDeltaParts } from "@pwragent/shared/file-change-delta-parts";
@@ -240,6 +241,7 @@ import type { CloudflareClientConnection } from "@pwragent/shared/contracts/fede
 import type { NavigationAttentionViewReleaseRequest } from "@pwragent/shared/contracts/navigation";
 import { cloudflareConnector } from "./cloudflare-connector";
 import { CloudflareGateway } from "./cloudflare-gateway";
+import { CloudflareTokenExpiryWatch } from "./cloudflare-token-expiry";
 import {
   CloudflareAccessVerificationTargetCache,
   loadCloudflareSetup,
@@ -1886,8 +1888,10 @@ export class DesktopFederationRuntime {
   }
 
   private carrierAbort?: AbortController;
+  private readonly quicUpgrade = new Pwf3QuicUpgrader();
   private reviewedStarts = new AbortController();
   private migratingPwf3Client = false;
+  private replacingWithQuic = false;
   pwf3Session?: Pwf3Session;
 
   private async connectPwf3(
@@ -1923,7 +1927,7 @@ export class DesktopFederationRuntime {
         ? carrier.features | Pwf3CoreFeature.CORE_ZSTD
         : carrier.features & ~Pwf3CoreFeature.CORE_ZSTD)
       : carrier.features;
-    const result = await dialPwf3({
+    const dialOptions = {
       ...carrier, features, endpoint: options.url, pin, identity, ready: undefined, requestScopes,
       headers: options.headers,
       clientCertificate: options.clientCertificate,
@@ -1934,7 +1938,13 @@ export class DesktopFederationRuntime {
         || !/^(http|ws):/i.test(options.url),
       pins: () => desktopFederationState.read("gatewayInstanceId") === id
         && desktopFederationState.read("gatewayPublicKey") === pem ? [pin] : [],
-    }, controller.signal);
+    };
+    const prepared = await this.quicUpgrade.take(id);
+    if (!current() || controller.signal.aborted) {
+      prepared?.session.close();
+      return;
+    }
+    const result = prepared ?? await dialPwf3(dialOptions, controller.signal);
     if (!result) return;
     const { session, closed } = result;
     if (!current() || controller.signal.aborted) {
@@ -1955,6 +1965,32 @@ export class DesktopFederationRuntime {
         },
       });
       carrier.ready?.(session);
+      if (prepared) {
+        // The gateway pins the same way for either carrier. A changed pin or a
+        // stop must also reach a session that no socket of ours owns.
+        const unsubscribe = carrier.subscribePins(() => session.refresh());
+        const stop = () => session.close();
+        controller.signal.addEventListener("abort", stop, { once: true });
+        session.signal.addEventListener("abort", () => {
+          unsubscribe();
+          controller.signal.removeEventListener("abort", stop);
+        }, { once: true });
+        // A pin change while the session waited here had no listener.
+        session.refresh();
+        prepared.release();
+      } else if (carrier.quic) {
+        this.quicUpgrade.start({
+          session, pin, quic: carrier.quic,
+          options: { ...dialOptions, scopes: dialOptions.scopes & requestScopes },
+          adopt: () => {
+            if (this.stopping || this.walkEpoch !== epoch) return;
+            // The gateway may have closed the old session already.
+            if (this.pwf3Session === session) this.replacingWithQuic = true;
+            if (this.client === client) client.close();
+            else this.expediteReconnect();
+          },
+        });
+      }
       return { client, session, closed };
     } catch (error) {
       session.close();
@@ -1968,6 +2004,11 @@ export class DesktopFederationRuntime {
     enabled: () => getDesktopSettingsService().readFederationConfig().cloudflareGatewayEnabled !== false,
     probes: (port) => this.loopbackListenPort() === port ? this.server?.securityProbes : undefined,
     connector: cloudflareConnector,
+  });
+  private readonly cloudflareTokenExpiry = new CloudflareTokenExpiryWatch({
+    load: loadCloudflareSetup,
+    enabled: () => getDesktopSettingsService().readFederationConfig().cloudflareGatewayEnabled !== false,
+    changed: () => this.publishHealthChanged(),
   });
 
   private client?: FederationClientWebSocketClient;
@@ -2739,12 +2780,15 @@ export class DesktopFederationRuntime {
     this.blobLifetime.abort(new Error("Federation stopped."));
     this.parked = false;
     this.shortNames.dispose();
+    this.cloudflareTokenExpiry.stop();
     await this.cloudflareGateway.stop();
     this.outpostSync.reset();
     await this.outpostModelProxyManager.stop();
     this.connectionAttempt = undefined;
     for (const peer of this.shutdown.snapshot()) this.shutdown.disconnected(peer.instanceId);
     this.carrierAbort?.abort();
+    this.quicUpgrade.stop();
+    this.replacingWithQuic = false;
     this.pwf3Session = undefined;
     this.liveSessions.clear();
     this.pwf3Observability.stop();
@@ -2909,7 +2953,13 @@ export class DesktopFederationRuntime {
     };
   }
 
+  /** Read the saved token dates again, after a setup change. */
+  refreshCloudflareTokenExpiry(): Promise<void> {
+    return this.cloudflareTokenExpiry.refresh();
+  }
+
   async applyCloudflareGatewaySetting(): Promise<void> {
+    void this.cloudflareTokenExpiry.refresh();
     if (getDesktopSettingsService().readFederationConfig().cloudflareGatewayEnabled === false) {
       this.server?.closeCloudflareConnections();
       await this.cloudflareGateway.stop();
@@ -3087,6 +3137,7 @@ export class DesktopFederationRuntime {
     });
     health.shutdownNotices = this.shutdown.snapshot();
     health.memberContainment = localMemberContainment();
+    if (this.cloudflareTokenExpiry.expiring.length) health.cloudflareTokensExpiring = this.cloudflareTokenExpiry.expiring;
     if (config.cloudflareAccessOAuthEnabled && this.cloudflareSignInRequiredEndpoint) {
       health.cloudflareSignInRequired = {
         endpoint: this.cloudflareSignInRequiredEndpoint,
@@ -6468,6 +6519,13 @@ export class DesktopFederationRuntime {
         );
         const carrier = this.productionCarrier;
         if (carrier) {
+          const { quicLinkPath } = getDesktopSettingsService().readFederationConfig();
+          if (quicLinkPath) {
+            if (path.isAbsolute(quicLinkPath)) {
+              carrier.quic = { command: [quicLinkPath], busy: session => this.application?.busy(session) ?? false };
+              carrier.observeQuic = observeQuicUpgrade;
+            } else log.warn("quic_link_path must be an absolute path. QUIC stays off.");
+          }
           const consume = (id: string) => {
             const pairing = this.pairingSessions;
             const open = pairing?.getSnapshot().session;
@@ -6723,6 +6781,7 @@ export class DesktopFederationRuntime {
           pairingHosts.push(...pairingAuthorities(started.url, [...config.advertisedEndpoints, ...advertised]));
         }
         log.info("federation gateway listening", { url: started.url });
+        this.cloudflareTokenExpiry.start();
         try {
           const cloudflare = await loadCloudflareSetup();
           if (getDesktopSettingsService().readFederationConfig().cloudflareGatewayEnabled !== false
@@ -7152,7 +7211,8 @@ export class DesktopFederationRuntime {
           ...this.endpointStatuses.get(gatewayUrl),
           state: "idle",
         });
-        this.scheduleReconnect(replacingLegacyWithPwf3);
+        this.scheduleReconnect(replacingLegacyWithPwf3 || this.replacingWithQuic);
+        this.replacingWithQuic = false;
       },
       onEnvelope: (envelope) => {
         if (
@@ -7362,34 +7422,47 @@ export class DesktopFederationRuntime {
         && desktopFederationState.read("gatewayInstanceId") === gatewayInstanceId
         && desktopFederationState.read("gatewayPublicKey") === gatewayPublicKeyPem
         && !desktopFederationState.read("pendingInviteToken");
+      // A timeout, a refusal or a locked key store proves nothing about the
+      // gateway's identity. Keep the authenticated legacy link and offer the
+      // migration again on the next connection.
+      let offer: { identity: string; proof: unknown } | undefined;
+      const gateway = gatewayPin(gatewayInstanceId, gatewayPublicKeyPem);
       try {
         const identity = await production.keys.loadOrCreate();
         if (!current()) return;
-        const gateway = gatewayPin(gatewayInstanceId, gatewayPublicKeyPem);
-        const result = await this.rpcFor({ scope: "remote", instanceId: gatewayInstanceId }).request<unknown>({
+        const proof = await this.rpcFor({ scope: "remote", instanceId: gatewayInstanceId }).request<unknown>({
           method: migrationMethod, params: migrationProof(identity, gatewayInstanceId, client.sessionId, gateway.scopes),
           timeoutMs: 10000,
         });
-        if (!current()) return;
-        verifyMigration(result, gateway, gatewayPublicKeyPem, identity.id, client.sessionId);
-        const migration: GatewayMigration = {
-          sessionId: client.sessionId, proof: result, capabilities: client.capabilities,
-          checkoutV2: client.resourceCheckoutProtocol === 2,
-          securePairing,
-        };
-        this.pendingGatewayMigration = JSON.stringify(migration);
-        this.pwf3Observability.recordMigrationNegotiated({
-          peerId: gatewayInstanceId,
-          sessionId: client.sessionId,
+        offer = { identity: identity.id, proof };
+      } catch (error) {
+        log.warn("PWF3 migration was not completed. Keeping pinned legacy federation until the next connection.", {
+          reason: redactFederationDiagnostic(error instanceof Error ? error.message : String(error)),
         });
-        replacingLegacyWithPwf3 = true;
-      } catch {
-        if (!current()) return;
-        this.migrationFailed = true;
       }
-      // The normal reconnect supervisor owns the replacement and its generation.
-      client.close();
-      return;
+      if (!current()) return;
+      if (offer) {
+        try {
+          verifyMigration(offer.proof, gateway, gatewayPublicKeyPem, offer.identity, client.sessionId);
+          const migration: GatewayMigration = {
+            sessionId: client.sessionId, proof: offer.proof, capabilities: client.capabilities,
+            checkoutV2: client.resourceCheckoutProtocol === 2,
+            securePairing,
+          };
+          this.pendingGatewayMigration = JSON.stringify(migration);
+          this.pwf3Observability.recordMigrationNegotiated({
+            peerId: gatewayInstanceId,
+            sessionId: client.sessionId,
+          });
+          replacingLegacyWithPwf3 = true;
+        } catch {
+          // Only a wrong signature or key is terminal for this startup.
+          this.migrationFailed = true;
+        }
+        // The normal reconnect supervisor owns the replacement and its generation.
+        client.close();
+        return;
+      }
     }
     log.info("federation client connected", { gatewayUrl });
     this.declareMemberRole(gatewayInstanceId, client.capabilities);
@@ -7673,6 +7746,13 @@ export class DesktopFederationRuntime {
       });
     }, delayMs);
     return delayMs;
+  }
+
+  private expediteReconnect() {
+    if (!this.reconnectTimer) return;
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = undefined;
+    this.scheduleReconnect(true);
   }
 
   private installEgressPolicy(connection: FederationGatewayConnection | FederationClientWebSocketClient): void {
@@ -11632,7 +11712,7 @@ function localBackendOperations(
       });
     },
     async readTranscriptImage(request) {
-      return await readTranscriptImageProtocolRequest(request.url);
+      return await readTranscriptImageProtocolRequest(request.url, { preview: request.preview === true });
     },
     readTranscriptAudio: readRetainedTranscriptAudio,
     async renderTranscriptPdfCover(request) {

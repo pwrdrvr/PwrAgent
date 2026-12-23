@@ -1,5 +1,6 @@
 import {
-  Pwf3CollectionId as Id, Pwf3CoreFeature as Feature, Pwf3GrantScope, WireErrorCode as E, wireRetryable,
+  Pwf3CollectionId as Id, Pwf3CoreFeature as Feature, Pwf3GrantScope, PWF3_CORE_FEATURE_MASK,
+  WireErrorCode as E, wireRetryable,
   type DetCbor,
 } from "./pwf3";
 import {
@@ -78,7 +79,7 @@ export function checkNegotiation(offer: OperationSupport, selection: OperationSu
     return E.ERR_UNSUPPORTED_VERSION;
   }
   if ((selection.coreFeatureBits & ~offer.coreFeatureBits) || (granted & ~requested)
-    || (requested & ~8191n) || (selection.coreFeatureBits & ~511n)) return E.ERR_PROTOCOL_VIOLATION;
+    || (requested & ~8191n) || (selection.coreFeatureBits & ~PWF3_CORE_FEATURE_MASK)) return E.ERR_PROTOCOL_VIOLATION;
   for (const [key, version] of selection.profiles) {
     if (!(version > 0 && version <= (offer.profiles.get(key) ?? 0))) return E.ERR_PROTOCOL_VIOLATION;
   }
