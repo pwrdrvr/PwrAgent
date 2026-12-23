@@ -17,14 +17,22 @@ covers v3 itself, which does not depend on QUIC.
    cannot read them.
 3. When the QUIC link is up, the dialer waits until the session is idle. It
    then proves its identity on the new link.
-4. The other side checks the pins again and answers. Its application attaches
-   the new session and closes the old one, as for any reconnect.
+4. The other side waits until its end is idle too, checks the pins again and
+   answers. From then on it queues new work on the old session, in both
+   directions, and starts none of it.
+5. Its application attaches the new session and closes the old one, as for any
+   reconnect. The dialer takes the new session after the old one has closed, so
+   a reply that was still on its way is not lost.
 
 A request is never sent again by the switch. The session is not idle while a
 terminal, tunnel or transfer is open, or while a request has no reply yet.
 After 5 minutes without an idle moment the attempt ends and is tried later.
 
-Any failure before step 4 leaves the first session as it was. If QUIC is lost
+A request issued between steps 4 and 5 fails like one issued during a
+reconnect, but it never ran. If the switch fails instead, the queued work runs
+on the first session.
+
+Any failure before step 5 leaves the first session as it was. If QUIC is lost
 later, the client reconnects over its normal route. Replay and receipts then
 decide the outcome of anything that was in flight, as they do today. A failed
 attempt, or a link that lasted under 10 minutes, delays the next attempt from

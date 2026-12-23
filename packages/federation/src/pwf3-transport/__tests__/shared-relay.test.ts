@@ -73,7 +73,8 @@ async function service(rate = 4_000_000) {
   return { join, end, seen, dropped, sides, get ended() { return ended; } };
 }
 
-async function pair(room: Awaited<ReturnType<typeof service>>, native?: QuicOptions, trusted?: Pin) {
+async function pair(room: Awaited<ReturnType<typeof service>>, native?: QuicOptions, trusted?: Pin,
+  viewerReady?: (session: Session) => void) {
   const host = identity("host");
   const viewer = identity("viewer");
   let pins: Pin[] = [trusted ?? viewer];
@@ -103,7 +104,7 @@ async function pair(room: Awaited<ReturnType<typeof service>>, native?: QuicOpti
   }, stop.signal);
   hosting.catch(() => {});
   const dialing = () => openRelay(room.join("viewer"), {
-    ...base, identity: viewer, pins: () => [host], pin: host, subscribePins: () => () => {},
+    ...base, identity: viewer, pins: () => [host], pin: host, subscribePins: () => () => {}, ready: viewerReady,
     handle: async frame => { if (frame.lane === 2) replies.push(frame.streamId); },
   }, stop.signal);
   const call = (session: Session, bytes = Buffer.alloc(1)) => {
@@ -158,12 +159,15 @@ it("moves to QUIC, stops using the relay, and still ends when the service revoke
 });
 
 it("applies a pin change that arrives before the host has registered the QUIC session", async () => {
-  const test = await pair(await service(), quic);
+  const seen: Session[] = [];
+  const test = await pair(await service(), quic, undefined, session => {
+    seen.push(session);
+    if (session.carrier === "quic") test.setPins([]);
+  });
   const { upgrade, ended } = await test.dialing();
-  const { session, release } = await upgrade(new AbortController().signal);
-  release();
-  test.setPins([]);
-  await vi.waitFor(() => expect(session.signal.aborted).toBe(true));
+  await upgrade(new AbortController().signal).catch(() => {});
+  await vi.waitFor(() => expect(seen.map(session => session.signal.aborted)).toEqual([true, true]));
+  expect(test.active.every(active => active.signal.aborted)).toBe(true);
   // Nothing is left on either side, so the socket goes too.
   await expect(ended).resolves.toMatch(/closed|lost/);
 });
@@ -175,6 +179,15 @@ it("stays on the relay when QUIC is not available", async () => {
   const id = test.call(session);
   await vi.waitFor(() => expect(test.replies).toEqual([id]));
 });
+
+it("ends both sides at once when a session closes and no switch is under way", async () => {
+  const test = await pair(await service(), { ...quic, command: [process.execPath, fixture, "no-path"] });
+  const { session, upgrade, ended } = await test.dialing();
+  await expect(upgrade(new AbortController().signal)).rejects.toThrow();
+  session.close();
+  await expect(ended).resolves.toBe("closed");
+  await expect((await test.hosting).ended).resolves.toBe("closed");
+}, 4000);
 
 it("sends more than the burst without reaching the service's limit", async () => {
   const room = await service(400_000);

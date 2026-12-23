@@ -108,6 +108,7 @@ export function openRelay(join: RelayJoin, options: RelayOptions, signal: AbortS
     let settle!: (reason: RelayEnd) => void;
     const ended = new Promise<RelayEnd>(done => { settle = done; });
     const moved = new Set<Session>();
+    let upgrades = 0;
     const stopping = new AbortController();
     const timers = new Set<ReturnType<typeof setTimeout>>();
     const keepalive = setInterval(() => {
@@ -163,7 +164,11 @@ export function openRelay(join: RelayJoin, options: RelayOptions, signal: AbortS
       session: active, ended, close: stop,
       upgrade(attempt) {
         if (!pin || !quic) return Promise.reject(new Error("Native QUIC is not enabled for this link"));
-        return dialUpgrade(active, pin, follow, quic, AbortSignal.any([attempt, stopping.signal]));
+        upgrades++;
+        return dialUpgrade(active, pin, follow, quic, AbortSignal.any([attempt, stopping.signal])).finally(() => {
+          upgrades--;
+          if (!upgrades && !moved.size && active.signal.aborted) stop();
+        });
       },
     });
 
@@ -185,7 +190,9 @@ export function openRelay(join: RelayJoin, options: RelayOptions, signal: AbortS
           const notice = Buffer.alloc(closeBytes);
           notice.writeUInt16BE(code);
           socket.send(notice, { binary: true });
-          if (!quic) stop();
+          // Only a switch that is under way can still bring a new session. The
+          // side that answers cannot tell, so it waits for the dialer to leave.
+          if (!quic || (pin && !upgrades && !moved.size)) stop();
           else if (!moved.size) later(() => { if (!moved.size) stop(); }, switchMs);
         },
       }, {
@@ -219,7 +226,10 @@ export function openRelay(join: RelayJoin, options: RelayOptions, signal: AbortS
       } else if (message.type === "peer") {
         // Frames to an absent peer are dropped, so neither side may start early.
         if (message.present === true && !session) begin();
-        else if (message.present === false && session && !session.signal.aborted) session.close(E.ERR_PEER_DISCONNECTED);
+        else if (message.present === false && session) {
+          session.close(E.ERR_PEER_DISCONNECTED);
+          if (!moved.size) stop();
+        }
       }
     });
     socket.on("close", code => finish(code === 4401 ? "revoked" : code === 4408 ? "expired" : code === 4429 ? "limit" : "lost"));

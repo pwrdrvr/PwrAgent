@@ -235,6 +235,25 @@ export class Session {
       && !this.pending && !this.writing && this.mux.idle;
   }
 
+  private frozen = false;
+  private readonly held: (() => void)[] = [];
+
+  /**
+   * Another carrier may replace this idle session at any moment. Start nothing
+   * that could not finish: queue new work from both sides until `thaw`. If the
+   * session closes instead, that work never ran. Control frames still flow.
+   */
+  freeze() {
+    this.frozen = true;
+  }
+
+  thaw() {
+    if (!this.frozen) return;
+    this.frozen = false;
+    for (const accept of this.held.splice(0)) accept();
+    this.scheduleFlush();
+  }
+
   allocateRpcId() {
     const next = Math.max(this.lastRequestId, this.allocatedId) + 1;
     if (this.closed || next > 0x7fffffff) throw protocol;
@@ -511,6 +530,7 @@ export class Session {
     }
     this.partial = undefined;
     this.deliveries.clear();
+    this.held.length = 0;
     this.port.close(code);
   }
 
@@ -818,7 +838,7 @@ export class Session {
   private flush(now = this.options.now()) {
     if (this.closed || this.writing || !this.protected) return;
     const { frames } = this.port;
-    const item = this.mux.take(frames && (lane => frames.writable(lane)));
+    const item = this.mux.take(this.frozen ? () => false : frames && (lane => frames.writable(lane)));
     if (!item) return;
     const { frame } = item;
     let encodedFrame = frame;
@@ -1083,8 +1103,15 @@ export class Session {
   }
 
   private deliver(frame: Pwf3Frame, size: number) {
+    // The peer's credit also bounds what a frozen session can hold.
+    this.inbound.change(frame.lane, frame.streamId, size);
+    if (this.frozen) this.held.push(() => this.accept(frame, size));
+    else this.accept(frame, size);
+  }
+
+  private accept(frame: Pwf3Frame, size: number) {
+    if (this.closed) return;
     const { lane, streamId } = frame;
-    this.inbound.change(lane, streamId, size);
     const retained = Math.max(size, frame.payload.length);
     const relay = lane === 4 && streamId >= 0x40000000;
     if (relay) this.pendingRelay += retained;

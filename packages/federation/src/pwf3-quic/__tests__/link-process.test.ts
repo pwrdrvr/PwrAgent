@@ -124,3 +124,10 @@ it("stops the process when the owner aborts, even one that ignores close", async
   setTimeout(() => stop.abort(), 200);
   await expect(attempt).rejects.toMatchObject({ reason: "aborted" });
 });
+
+it("ends a process that reports its link closed but stays alive", async () => {
+  const [dial, listen] = await open(["linger"]);
+  if (dial!.status === "rejected") throw dial!.reason;
+  expect(await dial!.value.closed).toBe("path-lost");
+  if (listen!.status === "fulfilled") await listen!.value.closed;
+}, 4000);

@@ -281,7 +281,8 @@ export async function openLink(options: LinkOptions, signal: AbortSignal): Promi
       case "closed":
         reason ??= typeof message.reason === "string" && reasons.includes(message.reason)
           ? message.reason as CloseReason : "internal";
-        refuse(new LinkError(reason));
+        // The process should exit now. This also ends one that does not.
+        fail(reason);
         break;
       default:
         // Later contract versions may add lines. A non-fatal error is one.

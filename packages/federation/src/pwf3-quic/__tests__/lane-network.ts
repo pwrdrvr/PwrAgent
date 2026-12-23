@@ -59,7 +59,7 @@ export class LaneNetwork {
   }
 
   /** Deliver one chunk from an arbitrary lane. False when nothing can move. */
-  private step() {
+  step() {
     const open = this.queues.filter((queue, index) => queue.length && !this.stalled.has((index >> 1) + 1));
     if (!open.length) return false;
     const { to, bytes } = open[this.pick(open.length)]!.shift()!;

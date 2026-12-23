@@ -86,7 +86,8 @@ async function pair(gatewayQuic: QuicOptions | undefined, viewerQuic: QuicOption
     first: first.session, calls, replies, active, outcomes, call, routes,
     setPins(next: Pin[]) { pins = next; for (const refresh of refreshers) refresh(); },
     holdReplies(value: boolean) { hold = value; },
-    upgrade: (quic = viewerQuic!) => dialUpgrade(first.session, host, options, quic, stop.signal),
+    upgrade: (quic = viewerQuic!, ready?: (session: Session) => void) =>
+      dialUpgrade(first.session, host, { ...options, ready }, quic, stop.signal),
   };
 }
 
@@ -108,11 +109,13 @@ it("moves an authenticated session to QUIC and replaces the first one", async ()
 
 it("honors a revocation between the gateway's answer and its first use of the session", async () => {
   const test = await pair(link(), link());
-  const { session, release } = await test.upgrade();
   // The dialer is ready here. The gateway still waits for the dialer's role.
-  test.setPins([]);
-  release();
-  await vi.waitFor(() => expect(session.signal.aborted).toBe(true));
+  let next: Session | undefined;
+  await test.upgrade(link(), session => {
+    next = session;
+    test.setPins([]);
+  }).catch(() => {});
+  await vi.waitFor(() => expect([test.first.signal.aborted, next!.signal.aborted]).toEqual([true, true]));
   expect(test.active.every(active => active.signal.aborted)).toBe(true);
 });
 

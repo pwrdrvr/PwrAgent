@@ -22,6 +22,8 @@ export interface QuicOptions {
 
 const defaultIdleMs = 5 * 60 * 1000;
 const admitMs = 5000;
+// How long the gateway may take to close the first session after the switch.
+const retireMs = 5000;
 const pollMs = 50;
 const upgradeBit = Pwf3CoreFeature.CORE_CARRIER_UPGRADE;
 
@@ -84,13 +86,19 @@ class SessionSignals implements SignalChannel {
   }
 }
 
-/** True once the session is idle or gone. A closed session has no work to protect. */
-function settled(session: Session, quic: QuicOptions, signal: AbortSignal, waitMs: number) {
+/**
+ * True once the session is idle or gone. A closed session has no work to protect.
+ * `idle` runs in the same turn as the check, before any other work can start.
+ */
+function settled(session: Session, quic: QuicOptions, signal: AbortSignal, waitMs: number, idle?: () => void) {
   return new Promise<boolean>(resolve => {
     const deadline = performance.now() + waitMs;
     const check = () => {
       if (signal.aborted) return finish(false);
-      if (session.signal.aborted || (session.idle && !quic.busy?.(session))) return finish(true);
+      if (session.signal.aborted || (session.idle && !quic.busy?.(session))) {
+        idle?.();
+        return finish(true);
+      }
       if (performance.now() >= deadline) finish(false);
     };
     const timer = setInterval(check, pollMs);
@@ -150,6 +158,9 @@ export async function dialUpgrade(session: Session, pin: Pin, options: Options, 
     });
     lost.catch(() => {});
     await Promise.race([role, lost]);
+    // The gateway closes the first session. Everything it still sent there,
+    // such as the reply to a call made during the switch, arrives before that.
+    await Promise.race([ended(session, retireMs), lost]);
     return { session: next, link, release };
   } catch (error) {
     link?.close();
@@ -157,6 +168,17 @@ export async function dialUpgrade(session: Session, pin: Pin, options: Options, 
     if (!session.signal.aborted) session.sendCarrierSignal(channel.attempt, new Uint8Array());
     throw error;
   }
+}
+
+function ended(session: Session, waitMs: number) {
+  return new Promise<void>(resolve => {
+    if (session.signal.aborted) return resolve();
+    const timer = setTimeout(resolve, waitMs);
+    session.signal.addEventListener("abort", () => {
+      clearTimeout(timer);
+      resolve();
+    }, { once: true });
+  });
 }
 
 function linkSignal(link: Link) {
@@ -189,14 +211,22 @@ export function acceptUpgrades(session: Session, options: Options, quic: QuicOpt
         ready(upgraded) {
           channel.moveTo(upgraded);
           options.ready?.(upgraded);
+          // An application that keeps both sessions can go on using this one.
+          session.thaw();
         },
       }, {
         signal: active, waitMs: (quic.idleMs ?? defaultIdleMs) + 10000,
-        admit: () => settled(session, quic, active, admitMs),
+        // The dialer can still issue calls on the first session. Do not run one
+        // now: closing that session would lose its reply.
+        admit: () => settled(session, quic, active, admitMs, () => session.freeze()),
       });
+      // The link can fail before the dialer's first frame completes the switch.
+      if (next.signal.aborted) session.thaw();
+      else next.signal.addEventListener("abort", () => session.thaw(), { once: true });
       observe?.(next, link);
     } catch (error) {
       link?.close();
+      session.thaw();
       if (!session.signal.aborted) session.sendCarrierSignal(channel.attempt, new Uint8Array());
       observe?.(error instanceof Error ? error : new Error("PWF3 QUIC upgrade failed"), link);
     }
