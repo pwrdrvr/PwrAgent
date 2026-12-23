@@ -16,8 +16,6 @@ import { phoneOptions } from "@pwragent/federation/pwf3-transport/connect-host";
 import { Session } from "@pwragent/federation/pwf3-transport/session";
 import { ConnectReads, opaqueConnectProjectKey, type ConnectBackendChoice, type ConnectTodoPort } from "../federation/connect-reads";
 import { ThreadTodoError, ThreadTodoService } from "../thread-todos/thread-todo-service";
-import { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
-import { Pwf3ProfileId } from "@pwragent/shared/contracts/pwf3";
 
 function makeIdentity(id: string) {
   const pair = generateKeyPairSync("ed25519");
@@ -737,53 +735,5 @@ describe("Connect v5 thread creation and to-do cards", () => {
     svc.dismissOpenForThread({ backend: "codex", threadId: "t1" });
     expect(primary).toHaveBeenCalledTimes(2);
     expect(secondary).toHaveBeenCalledTimes(1);
-  });
-
-  it("ConnectBridge grants scope 15 on CONNECT v4 peers/phones and caps CONNECT v3 peers at scope 7", async () => {
-    const { unpackPacket } = await import("@pwragent/federation/pwf3-transport/connect-channel");
-    const bridge = new ConnectBridge();
-    const sent = new Map<string, ReturnType<typeof unpackPacket>[]>();
-    const handlers = new Map<string, (frame: { payload: Uint8Array }) => void>();
-    const fakeSession = (label: string, connectVersion: number, scopes: bigint) => {
-      const packets: ReturnType<typeof unpackPacket>[] = [];
-      sent.set(label, packets);
-      const ac = new AbortController();
-      return {
-        peer: label,
-        signal: ac.signal,
-        receiveScopes: scopes,
-        peerReceiveScopes: scopes,
-        profiles: new Map([[Pwf3ProfileId.CONNECT, connectVersion], [Pwf3ProfileId.NAVIGATION, 5]]),
-        bindConnect: vi.fn((onFrame: (frame: { payload: Uint8Array }) => void) => { handlers.set(label, onFrame); }),
-        send: vi.fn((frame: { payload: Uint8Array }) => { packets.push(unpackPacket(frame.payload)); }),
-        sendStream: vi.fn(async (frame: { payload: Uint8Array }) => { packets.push(unpackPacket(frame.payload)); }),
-        close: vi.fn(),
-      } as unknown as Session;
-    };
-    const hostId = randomUUID();
-    const key = "A".repeat(43);
-    bridge.activate({
-      owner: {} as never,
-      forward: () => true,
-      offer: () => ({ id: hostId, key, label: "Studio", grant: 15 }),
-    }, new AbortController().signal);
-    const v4Peer = fakeSession("peer-v4", 4, 15n);
-    const v3Peer = fakeSession("peer-v3", 3, 15n);
-    bridge.peer(v4Peer, () => 15);
-    bridge.peer(v3Peer, () => 15);
-    const v4Offer = sent.get("peer-v4")!.at(-1);
-    const v3Offer = sent.get("peer-v3")!.at(-1);
-    expect(v4Offer).toMatchObject({ kind: 1, offers: [expect.objectContaining({ id: hostId, grant: 15 })] });
-    expect(v3Offer).toMatchObject({ kind: 1, offers: [expect.objectContaining({ id: hostId, grant: 7 })] });
-
-    // Also verify gateway forwarding from a CONNECT v4 peer offer to a CONNECT v4 phone preserves grant 15.
-    const { pack } = await import("@pwragent/federation/pwf3-transport/connect-channel");
-    const remoteHostId = randomUUID();
-    const remoteKey = "B".repeat(43);
-    const v4Phone = fakeSession("phone-v4", 4, 15n);
-    bridge.phone(v4Phone);
-    handlers.get("peer-v4")!({ payload: pack({ kind: 1, offers: [{ id: remoteHostId, key: remoteKey, label: "Remote", grant: 15 }] }) });
-    const phoneOffer = sent.get("phone-v4")!.at(-1);
-    expect(phoneOffer).toMatchObject({ kind: 1, offers: [expect.objectContaining({ id: remoteHostId, grant: 15 })] });
   });
 });

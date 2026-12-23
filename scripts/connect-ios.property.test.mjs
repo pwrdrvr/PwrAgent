@@ -140,9 +140,7 @@ async function mountPhone({ multiple = false, width = 6, page, waapi: enableWaap
     identity.socket.addEventListener("close", () => { if (!signal.aborted) offline(); });
     return {
       navigation: 4,
-      offers: [],
       followThread() {},
-      openOwner: () => Object.assign(new dom.window.EventTarget(), { close() {} }),
       close: () => identity.socket.close(),
       scopes: 7,
       read: async (method, args) => {

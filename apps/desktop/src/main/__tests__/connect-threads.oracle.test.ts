@@ -158,7 +158,7 @@ async function phone(gateway: Computer, reads: ConnectReads, scopes: bigint, use
     id: gateway.id, label: "Gateway", key: Buffer.from(gateway.identity.key).toString("base64url"),
     hostname: "gateway.example.com", protocol: 3, provisioned: true,
   }, {
-    socket, key: user.key, dashboard: true, onOffers() {},
+    socket, key: user.key, dashboard: true,
     sign: async data => sign(null, Buffer.from(data), user.privateKey),
   }, abort.signal, changed, closed);
   // The phone is ready before the gateway has read its role frame.
@@ -172,12 +172,6 @@ const ownerIds = ["00000000-0000-4000-8000-000000000001", "00000000-0000-4000-80
 async function topology(id = gatewayId, ids: readonly string[] = ownerIds) {
   const gateway = await computer(id);
   const owners = await Promise.all(ids.map(computer));
-  const circuits = { on: false };
-  const abort = new AbortController();
-  onTestFinished(() => abort.abort());
-  gateway.connectBridge.activate({
-    offer: () => undefined, forward: () => circuits.on,
-  } as unknown as Parameters<ConnectBridge["activate"]>[0], abort.signal);
   const { connectBridge: bridge } = gateway;
   const reads = new ConnectReads({
     ...gateway.owner, canonicalReview: async () => undefined,
@@ -187,8 +181,8 @@ async function topology(id = gatewayId, ids: readonly string[] = ownerIds) {
     },
   });
   onTestFinished(() => reads.dispose());
-  return { gateway, owners, circuits, reads,
-    // The runtime calls these when any policy, option or link changes.
+  return { gateway, owners, reads,
+    // The runtime calls these when any policy or link changes.
     refresh() {
       for (const { app, connectBridge } of [gateway, ...owners]) {
         app.refreshNative();
@@ -222,15 +216,13 @@ const step = fc.oneof(
   { weight: 4, arbitrary: fc.record({ kind: fc.constant("send" as const), who, again: fc.boolean() }) },
   { weight: 2, arbitrary: fc.record({ kind: fc.constant("grant" as const), who, side: fc.constantFrom("gateway" as const, "owner" as const), level }) },
   { weight: 2, arbitrary: fc.record({ kind: fc.constant("link" as const), who, version: fc.constantFrom(0, 4, 5) }) },
-  { weight: 1, arbitrary: fc.record({ kind: fc.constant("circuits" as const), on: fc.boolean() }) },
   { weight: 1, arbitrary: fc.record({ kind: fc.constant("phone" as const), scopes: fc.constantFrom(3n, 7n, 15n) }) },
 );
 type Step = typeof step extends fc.Arbitrary<infer T> ? T : never;
 
 // The oracle states the rule directly: a call reaches an owner only while the
 // phone's pairing, the gateway's policy, the owner's own policy and both
-// builds allow it. Pairing is the phone's only approval: the private circuit
-// option never matters. It shares no code with the bridge or the owner.
+// builds allow it. Pairing is the phone's only approval. The oracle shares no code with the bridge or the owner.
 async function run(steps: readonly Step[]) {
   const t = await topology();
   const links = await Promise.all(t.owners.map(async owner => {
@@ -254,10 +246,7 @@ async function run(steps: readonly Step[]) {
     return owner.version >= 5 && (grant & need) === need ? 0 : E.ERR_SCOPE_DENIED;
   };
   for (const action of steps) {
-    if (action.kind === "circuits") {
-      t.circuits.on = action.on;
-      t.refresh();
-    } else if (action.kind === "phone") {
+    if (action.kind === "phone") {
       model.scopes = action.scopes;
       active.close();
       t.reads.closed(active.session);
@@ -323,7 +312,7 @@ it("reaches a thread only where every authority allows it, and sends each reply 
         { kind: "link", who, version: 4 }, { kind: "read", who },
       ])],
       [[{ kind: "phone", scopes: 3n }, { kind: "read", who: 0 }, { kind: "send", who: 0, again: false },
-        { kind: "circuits", on: true }, { kind: "read", who: 1 }, { kind: "circuits", on: false }, { kind: "phone", scopes: 15n }, { kind: "read", who: 1 }]],
+        { kind: "read", who: 1 }, { kind: "phone", scopes: 15n }, { kind: "read", who: 1 }]],
     ],
   });
 }, 20000);
@@ -411,6 +400,19 @@ it.each(["history", "dispatch", "receipt"] as const)("keeps the phone's session 
   vi.useRealTimers();
   expect(active.closed).not.toHaveBeenCalled();
   expect(await code(readHistory(active.viewer, { ...thread, remote: other!.id }))).toBe(0);
+});
+
+it("ignores the circuit offers that builds 1.6.32 to 1.6.35 still send", async () => {
+  const { owners: [owner], links, active } = await connected();
+  const offer = tuple(ownerIds[0], "K".repeat(43), "Laptop", 7);
+  const frame = { lane: 4, frameType: 7, streamId: 1, flags: 0, payload: encodeCbor(tuple(1, [offer])) } as const;
+  links[0]!.server.send(frame);
+  links[0]!.client.send(frame);
+  active.session.send(frame);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  expect(await code(readHistory(active.viewer, { ...thread, remote: owner!.id }))).toBe(0);
+  expect(active.closed).not.toHaveBeenCalled();
+  expect(links[0]!.server.signal.aborted || links[0]!.client.signal.aborted).toBe(false);
 });
 
 it("keeps receipts apart when two gateways attest the same phone", async () => {

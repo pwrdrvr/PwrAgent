@@ -40,7 +40,7 @@ const computerId = n => "00000000-0000-4000-8000-" + String(n).padStart(12, "0")
 const ownerId = computerId(1), officeId = computerId(2);
 const phoneKey = "A".repeat(43);
 
-async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = [], label = "Owner", navigation = 3, offers = [], page, header, history, write, reply, pending, updated, width = 3, multiple = false, reviews = [], local = new Map(), failVault = false, followDashboard, configureViewer, beforeImport, durableVault = false, vaultReply } = {}) {
+async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = [], label = "Owner", navigation = 3, page, header, history, write, reply, pending, updated, width = 3, multiple = false, reviews = [], local = new Map(), failVault = false, followDashboard, configureViewer, beforeImport, durableVault = false, vaultReply } = {}) {
   // Keep digest completion on the same microtask clock as the bridge mock.
   vi.spyOn(crypto.subtle, "digest").mockImplementation(async (_, bytes) =>
     Uint8Array.from(createHash("sha256").update(bytes).digest()).buffer);
@@ -114,8 +114,8 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
       followText(_page, apply) {
         live = change => change.kind === "item" && change.role === "assistant" && apply(change.id, change.text, change.fresh);
       },
-      navigation, offers, checkLiveness: probe, dashboard: !!followDashboard, followDashboard, closeDashboard() {},
-      openOwner: () => Object.assign(new window.EventTarget(), { close() {} }), close: () => identity.socket.close(), scopes: _host.id === officeId ? 3 : 7, read: async (method, args) => {
+      navigation, checkLiveness: probe, dashboard: !!followDashboard, followDashboard, closeDashboard() {},
+      close: () => identity.socket.close(), scopes: _host.id === officeId ? 3 : 7, read: async (method, args) => {
       const exact = method === "collection.read" && args.get(2).get(1) === "exact";
       const target = method === "command.dispatch" ? args.get(6) : method === "thread.history" ? args.get(1) : args;
       calls.push([_host.id, method, target.get(1), target.get(2)]);
@@ -337,7 +337,7 @@ it.each([
   ["missing record", () => "[null]"],
   ["duplicate", ([host]) => JSON.stringify([host, host])],
   ["invalid identity", ([host]) => JSON.stringify([host, { ...host, id: officeId, device: "bad" }])],
-  ["dangling route", ([host]) => JSON.stringify([{ ...host, via: officeId }])],
+  ["no address", ([host]) => JSON.stringify([{ ...host, hostname: "", team: "" }])],
 ])("blocks pairing and writes until a complete reread after malformed storage (%s)", async (_, bad) => {
   const readHosts = vi.fn(() => "[]").mockImplementationOnce(bad);
   const { main, tick } = await phone({ readHosts });
@@ -379,48 +379,23 @@ it.each([false, true])("checks a queued pairing link after recovery and keeps th
   expect(main.querySelector(".thread")).not.toBeNull();
 });
 
-it.each([1, 2, 4])("uses one gateway socket for %i independently paired owners with colliding IDs", async count => {
-  const extra = Array.from({ length: count }, (_, i) => ({
-    id: computerId(3 + i), label: "Target " + i, key: String(i).repeat(43), via: ownerId, hostname: "", team: "",
-  }));
-  const { main, calls, opened } = await phone({ extra, offers: extra, width: 1 });
-  expect(main.querySelectorAll(".thread")).toHaveLength(count + 1);
-  expect(calls.map(([id]) => id).sort()).toEqual([ownerId, ...extra.map(host => host.id)]);
-  expect(opened).toEqual([ownerId]);
-});
-
-it("reopens the selected thread through its paired backup after losing the direct path", async () => {
-  const target = { id: computerId(3), key: "B".repeat(43), via: ownerId, label: "Target" };
-  const { main, calls, opened, disconnect, tick } = await phone({ extra: [target], offers: [target], width: 1 });
-  const row = Array.from(main.querySelectorAll(".thread")).find(node => JSON.parse(node.dataset.key)[0] === target.id);
-  row.click();
+it("opens lists saved by builds that paired computers through a gateway", async () => {
+  const via = { id: computerId(3), key: "B".repeat(43), label: "Laptop", hostname: "", team: "", via: ownerId };
+  const backup = { id: officeId, key: "B".repeat(43), label: "Office", via: ownerId };
+  const key = JSON.stringify([via.id, "codex", "0"]);
+  const local = new Map([[via.id, JSON.stringify({ drafts: { [key]: "Unsent" } })]]);
+  const { main, opened, tick } = await phone({ extra: [via, backup], local, width: 1 });
+  await tick(60000);
+  // The computer that has its own address keeps it. The other one is now
+  // listed by its gateway, so it is no longer a computer of its own.
+  expect([...new Set(opened)].sort()).toEqual([ownerId, officeId]);
+  expect(main.querySelectorAll(".thread")).toHaveLength(2);
+  document.getElementById("settings").click();
   await tick();
-  expect(opened.at(-1)).toBe(target.id);
-  disconnect(target.id);
-  await tick(2200);
-  expect(opened.at(-1)).toBe(ownerId);
-  expect(calls.filter(([, method]) => method === "thread.history").map(([id]) => id)).toEqual([target.id, target.id]);
-});
-
-it("returns to the direct dashboard path when its backup disappears", async () => {
-  const target = { id: computerId(3), key: "B".repeat(43), via: ownerId, label: "Target" };
-  const offers = [target];
-  const { calls, opened, disconnect, tick } = await phone({ extra: [target], offers, width: 1 });
-  disconnect(target.id);
-  await tick();
-  expect(opened.filter(id => id === target.id)).toHaveLength(1);
-  expect(calls.filter(([id]) => id === target.id)).toHaveLength(2);
-  offers.length = 0;
-  disconnect(target.id);
-  await tick(2100);
-  expect(opened.filter(id => id === target.id)).toHaveLength(2);
-  expect(calls.filter(([id]) => id === target.id)).toHaveLength(3);
-});
-
-it("never connects to a routed owner when the gateway withdraws its offer", async () => {
-  const { calls, opened } = await phone({ extra: [{ id: computerId(3), via: ownerId, hostname: "", team: "" }] });
-  expect(calls.map(([id]) => id)).toEqual([ownerId]);
-  expect(opened).toEqual([ownerId]);
+  expect(document.getElementById("detail-main").textContent).not.toMatch(/Laptop|Through|direct pairing/);
+  // Nothing is erased. Pairing that computer directly finds its draft.
+  expect(startupActions().filter(name => /forget|write/.test(name))).toEqual([]);
+  expect(local.get(via.id)).toContain("Unsent");
 });
 
 it.each(["threads", "transcript"])("mounts each distinct row once while paging %s", async view => {
@@ -2073,13 +2048,10 @@ it.each(["head", "thread"])("opens the current review after only its %s changes"
   expect(calls.at(-1)).toEqual([ownerId, "thread.history", change === "thread" ? "1" : "0", "codex"]);
 });
 
-it.each(["attached", "moved", "gateway"])("returns from a linked thread only to the original current review (%s)", async outcome => {
+it.each(["attached", "moved"])("returns from a linked thread only to the original current review (%s)", async outcome => {
   const pr = tuple("github.com", "org", "repo", 7, "Repair", "passing", "open");
   let updated = false, exact = 0;
-  const routed = outcome === "gateway" ? [{ id: computerId(3), key: "B".repeat(43), via: ownerId, hostname: "", team: "" }] : [];
-  const targetOwnerId = routed[0]?.id ?? ownerId;
-  const { main, detail, tick, invalidate } = await phone({ navigation: 4, extra: routed, offers: routed, page: async (page, _, id, review) => {
-    if (id !== targetOwnerId) return page;
+  const { main, detail, tick, invalidate } = await phone({ navigation: 4, page: async (page, _, id, review) => {
     const target = updated && outcome === "moved" ? 1 : 0;
     page.get(6)[target].set(21, [new Map(pr).set(12, updated ? "new-sha" : "old-sha")]);
     if (review) {
@@ -2101,7 +2073,7 @@ it.each(["attached", "moved", "gateway"])("returns from a linked thread only to 
   expect(back.textContent).toContain("Review #7");
   // Live update arrives on the still-mounted dashboard while inside the thread.
   updated = true;
-  invalidate(targetOwnerId);
+  invalidate();
   await tick(650);
   back.click();
   await tick();

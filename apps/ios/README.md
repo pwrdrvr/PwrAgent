@@ -1,6 +1,8 @@
 # PwrAgent Connect for iPhone
 
-Connect links an installed iPhone app to one or more PwrAgent computers.
+Connect links an installed iPhone app to a PwrAgent computer and, through it,
+to the other computers in its Federation. A phone can also pair with several
+computers that are not connected to each other.
 Each computer uses its owner's existing Federation gateway and Cloudflare
 Access application. Access authenticates the phone before the WebSocket
 upgrade enters the tunnel. PWF3 then authenticates the approved device and
@@ -61,7 +63,8 @@ and [Xcode configuration files](https://developer.apple.com/documentation/xcode/
    Sending can start agent work with the existing thread's permissions and
    incur provider charges. Browse local threads, open one, load earlier messages
    and send plain text. The dashboard reconnects saved computers when reopened.
-   Pair each additional computer independently.
+   Threads on computers connected to this one open through it, with the same
+   access. They need no pairing of their own.
 5. **Revoke** on the computer removes one phone's grant and closes its session.
    Already accepted work can continue. **Forget** on the phone clears its key,
    local Access grant and pending receipt. **Unlink this computer** removes all
@@ -112,7 +115,7 @@ looked up and never sent twice.
 The phone is never told that a computer it cannot see exists. If one is
 missing, the gateway’s PwrAgent Connect settings name it and say what to do.
 
-Phones with multiple saved pairings, private circuits or older gateways
+Phones with multiple saved pairings or older gateways
 continue to read each paired owner's inventory directly. Neither path
 uses the desktop's cached copies of federated rows.
 

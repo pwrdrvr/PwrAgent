@@ -79,10 +79,9 @@ export function phoneOptions(options: ConnectHostOptions, pins: Options["pins"],
   if (options.local) profiles.set(3, 1);
   const verifiedConnectIngress = verifiedAccess && !!options.local;
   const dashboard = verifiedConnectIngress && !!options.dashboard;
-  if (options.connected) profiles.set(13, dashboard ? 5 : 1);
+  if (dashboard) profiles.set(13, 5);
   return {
-    // Only the verified dashboard ingress can name another owner. A private
-    // circuit terminates here and must never transit this computer.
+    // Only the verified dashboard ingress can name another owner.
     identity: options.identity, role: dashboard ? Pwf3PeerRole.dual : Pwf3PeerRole.owner, features: 0x120n, profiles, scopes: options.local ? 15n : 3n,
     supportsNative: method => method === "collection.read" || method === "thread.history"
       || method === "events.subscribe" || method === "thread.subscribe"
@@ -168,8 +167,7 @@ export function createConnectRoute(options: ConnectHostOptions, access?: Access)
       if (stopped || signal.aborted || (!pins().length && !options.local?.pairing()) || sessions.size >= 16 || socket.destroyed) return socket.destroy();
       socket.setTimeout(0);
       sockets.handleUpgrade(request, socket, head, ws => {
-        // Set this only after Access verification. Private circuits also
-        // use phoneOptions and must never inherit the gateway ingress.
+        // Set this only after Access verification.
         const session = bindSocket(ws, phoneOptions(options, pins, !!access));
         sessions.add(session);
         ws.once("close", () => {

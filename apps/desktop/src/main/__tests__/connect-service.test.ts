@@ -109,67 +109,6 @@ it("does not probe the phone route while the newly published DNS record propagat
   expect(state.saved).toBeUndefined();
 });
 
-it("offers an owner without a listener and preserves its identity when attaching verified Access", async () => {
-  await prepare();
-  const service = getManagedConnect();
-  await service.run({ action: "connect-owner" });
-  const original = state.saved;
-  expect(service.status).toMatchObject({ viaOnly: true, share: true, state: "online", devices: [] });
-  expect(state.boundary).not.toHaveBeenCalled();
-  await expect(service.run({ action: "connect-pair" })).rejects.toThrow();
-  await service.run({ action: "connect-route-pair" });
-  expect(service.status.invite).toMatchObject({ routed: true, url: "" });
-  await service.run({ action: "connect-share", enabled: false });
-  expect(service.status.invite).toBeUndefined();
-  await expect(service.run({ action: "connect-route-pair" })).rejects.toThrow();
-  await service.run({ action: "connect-gateway" });
-  expect(state.boundary).toHaveBeenCalledOnce();
-  expect(service.status).toMatchObject({ state: "online", hostname, share: false, viaOnly: false });
-  expect(state.saved?.host).toBe(original?.host);
-  expect(state.saved?.privateKeyPem).toBe(original?.privateKeyPem);
-});
-
-it("keeps one routed owner alive through direct gateway loss, restore and retry", async () => {
-  await prepare();
-  const service = getManagedConnect();
-  await service.run({ action: "connect-owner" });
-  await service.run({ action: "connect-gateway" });
-  const original = state.saved?.host;
-  await disposeManagedConnect();
-  state.offline = true;
-  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout"] });
-  const activate = vi.spyOn(connectBridge, "activate");
-  const restored = getManagedConnect();
-  await restored.run({ action: "restore" });
-  expect(activate).toHaveBeenCalledOnce();
-  const [owner, signal] = activate.mock.calls[0];
-  expect(owner.offer()?.id).toBe(original);
-  await expect(restored.run({ action: "connect-pair" })).rejects.toThrow();
-  await restored.run({ action: "connect-route-pair" });
-  const invite = owner.offer()?.nonce;
-  expect(invite).toBeTruthy();
-  await restored.run({ action: "connect-retry" });
-  state.offline = false;
-  await restored.run({ action: "connect-retry" });
-  expect(restored.status.state).toBe("online");
-  expect(signal.aborted).toBe(false);
-  expect(owner.offer()?.nonce).toBe(invite);
-  expect(activate).toHaveBeenCalledOnce();
-  state.offline = true;
-  expect(owner.offer()?.id).toBe(original);
-  await vi.advanceTimersByTimeAsync(2000);
-  expect(restored.status.readiness?.kind).toBe("gateway-unavailable");
-  expect(signal.aborted).toBe(false);
-  expect(owner.offer()?.nonce).toBe(invite);
-  state.offline = false;
-  await vi.advanceTimersByTimeAsync(2000);
-  expect(restored.status.state).toBe("online");
-  expect(activate).toHaveBeenCalledOnce();
-  await restored.run({ action: "connect-unlink" });
-  expect(signal.aborted).toBe(true);
-  expect(owner.offer()).toBeUndefined();
-});
-
 it("binds only to the existing verified gateway and unlinks without stopping it", async () => {
   await prepare();
   const service = getManagedConnect();
@@ -505,22 +444,15 @@ it.each([false, true])("restores only explicitly approved phone keys and persist
 
 it("explains missing computers only while a phone is paired", async () => {
   await prepare();
-  const activate = vi.spyOn(connectBridge, "activate");
   await getManagedConnect().run({ action: "connect-gateway" });
-  const key = "A".repeat(43), peer = "device-" + key;
+  const key = "A".repeat(43);
   await disposeManagedConnect();
   state.saved = { ...state.saved!, devices: [{ key, send: true }] };
   state.omissions = [{ label: "Laptop", reason: "protocol" }];
   onTestFinished(() => { state.omissions = []; });
   const service = getManagedConnect();
   await service.run({ action: "restore" });
-  const local = activate.mock.calls.at(-1)![0];
   expect(service.status.omitted).toEqual(state.omissions);
-  for (const enabled of [true, false]) {
-    await service.run({ action: "connect-forward", key, enabled });
-    expect(local.forward(peer)).toBe(enabled);
-    expect(state.saved?.devices).toEqual([{ key, send: true, forward: enabled }]);
-  }
   // Without a phone there is nothing to explain.
   await service.run({ action: "connect-revoke", key });
   expect(service.status.omitted).toBeUndefined();

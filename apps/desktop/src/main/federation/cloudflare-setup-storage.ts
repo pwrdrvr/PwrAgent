@@ -23,9 +23,7 @@ export interface ConnectRegistration {
   hostname: string;
   // Absent on early direct-tunnel registrations. Never reconnect those.
   gateway?: { applicationId: string; audience: string; team: string };
-  viaOnly?: boolean;
-  share?: boolean;
-  devices: { key: string; send: boolean; forward?: boolean }[];
+  devices: { key: string; send: boolean }[];
   privateKeyPem: string;
 }
 
@@ -33,7 +31,14 @@ export async function loadConnectRegistration(): Promise<ConnectRegistration | u
   const data = await readOptional(CONNECT_FILE);
   if (!data) return undefined;
   requireSecureStorage();
-  return JSON.parse(secretEncryption.decryptString(data)) as ConnectRegistration;
+  const saved = JSON.parse(secretEncryption.decryptString(data)) as ConnectRegistration & { viaOnly?: boolean };
+  // Builds 1.6.32 to 1.6.35 could register a computer that phones reached
+  // only through another gateway. A phone now reaches it through Federation,
+  // so it has no phone route of its own. Drop that mode's other options too.
+  if (saved.viaOnly) return undefined;
+  const { host, hostname, gateway, privateKeyPem } = saved;
+  return { host, hostname, ...(gateway && { gateway }), privateKeyPem,
+    devices: saved.devices.map(({ key, send }) => ({ key, send })) };
 }
 
 export async function saveConnectRegistration(value?: ConnectRegistration) {

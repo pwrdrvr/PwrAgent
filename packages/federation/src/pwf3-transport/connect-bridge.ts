@@ -1,16 +1,9 @@
 import {
-  Pwf3CoreFeature, Pwf3FrameType, Pwf3PeerRole, Pwf3ProfileId, type Pwf3IpcResult, type CollectionResponse,
+  Pwf3CoreFeature, Pwf3PeerRole, Pwf3ProfileId, type Pwf3IpcResult, type CollectionResponse,
 } from "@pwragent/shared/contracts/pwf3";
-import type { Pwf3Frame } from "../pwf3/codec";
 import type { CollectionRoute } from "../pwf3-navigation/rpc";
-import { assemble, pack, unpackPacket, writeRecord, type Offer, type Packet } from "./connect-channel";
-import { Session, type Options } from "./session";
+import type { Session } from "./session";
 
-type Local = {
-  offer(): Offer | undefined;
-  owner: Options;
-  forward(peer: string): boolean;
-};
 type SummaryReader = ((phone: Session, limit: number, cursor: Uint8Array | undefined,
   signal: AbortSignal, knownRev?: Uint8Array) => Promise<Pwf3IpcResult<CollectionResponse>>)
   & { readonly supportsKnownRev?: boolean };
@@ -26,36 +19,7 @@ type Link = {
   threads?: ThreadCall;
   session: Session;
   grant(): number;
-  offered?: Offer;
-  last?: string;
-  next: number;
-  received: number;
-  incoming: Map<number, { session: Session; receive: ReturnType<typeof assemble> }>;
-  outgoing: Map<number, Circuit>;
 };
-type Circuit = { phone: Link; owner: Link; upstream: number; downstream: number; grant: number };
-
-function frame(packet: Packet): Pwf3Frame {
-  return { lane: 4, frameType: Pwf3FrameType.RealtimeIo.CONNECT, flags: 0, streamId: 1, payload: pack(packet) };
-}
-
-function send(link: Link, packet: Packet) {
-  if (!link.session.signal.aborted) link.session.send(frame(packet));
-}
-
-// Session.deliver returns inbound credit only after the next link writes.
-// A failed destination retires this circuit, never the unrelated source link.
-function forward(link: Link, packet: Packet, circuit: Circuit) {
-  return link.session.sendStream(frame(packet)).catch(() => end(circuit));
-}
-
-function end(circuit: Circuit) {
-  const { phone, owner, upstream, downstream } = circuit;
-  if (!phone.outgoing.delete(upstream)) return;
-  owner.outgoing.delete(downstream);
-  send(phone, { kind: 6, channel: upstream });
-  send(owner, { kind: 4, channel: downstream });
-}
 
 function supported({ session: { profiles, features, role, peerRole } }: Link, version: number) {
   return (profiles?.get(Pwf3ProfileId.CONNECT) ?? 0) >= version && !!profiles?.get(Pwf3ProfileId.NAVIGATION)
@@ -64,8 +28,8 @@ function supported({ session: { profiles, features, role, peerRole } }: Link, ve
     && (peerRole === Pwf3PeerRole.owner || peerRole === Pwf3PeerRole.dual);
 }
 
-// One instance per desktop runtime. Only a phone ingress can request
-// forwarding. A peer can terminate a circuit locally but never transit it.
+// One instance per desktop runtime. It knows which computers a phone paired
+// here reaches: every one directly connected to this gateway.
 export class ConnectBridge {
   private readonly summaryListeners = new Set<() => void>();
 
@@ -74,28 +38,19 @@ export class ConnectBridge {
     return () => { this.summaryListeners.delete(listener); };
   }
 
-  private checkSummaries() {
+  /** A link, its grant or this gateway's policy changed. */
+  refresh() {
     for (const listener of this.summaryListeners) listener();
   }
 
-  private peers = new Set<Link>();
-  private phones = new Set<Link>();
-  private local?: Local;
-
-  activate(local: Local, signal: AbortSignal) {
-    signal.throwIfAborted();
-    if (this.local) throw new Error("Connect already active");
-    this.local = local;
-    signal.addEventListener("abort", () => {
-      this.local = undefined;
-      this.refresh();
-    }, { once: true });
-    this.refresh();
-  }
+  private readonly peers = new Set<Link>();
+  private readonly phones = new Set<Session>();
 
   phone = (session: Session) => {
-    const mask = (session.profiles?.get(Pwf3ProfileId.CONNECT) ?? 0) >= 4 ? 15n : 7n;
-    this.bind(session, this.phones, () => this.local?.forward(session.peer!) ? Number(session.receiveScopes & mask) : 0);
+    if (!session.profiles?.has(Pwf3ProfileId.CONNECT) || session.signal.aborted) return;
+    this.phones.add(session);
+    session.onConnectNarrowed(() => this.refresh());
+    session.signal.addEventListener("abort", () => { this.phones.delete(session); }, { once: true });
   };
 
   peer(session: Session, policy: () => number, summaries?: SummaryReader, threads?: ThreadCall) {
@@ -105,14 +60,20 @@ export class ConnectBridge {
     const reader = summaries && Object.assign((...args: Parameters<SummaryReader>) => summaries(...args), {
       supportsKnownRev: connectVersion >= 3,
     });
-    const mask = connectVersion >= 4 ? 15n : 7n;
-    this.bind(session, this.peers, () => policy() & Number(session.receiveScopes & session.peerReceiveScopes & mask), reader, threads);
+    if (!connectVersion || session.signal.aborted) return;
+    const link: Link = { session, summaries: reader, threads,
+      grant: () => session.signal.aborted ? 0 : policy() & Number(session.receiveScopes & session.peerReceiveScopes & 7n) };
+    this.peers.add(link);
+    session.signal.addEventListener("abort", () => {
+      this.peers.delete(link);
+      this.refresh();
+    }, { once: true });
+    session.onConnectNarrowed(() => this.refresh());
+    this.refresh();
   }
 
-  // Federation summaries use the authenticated peer link. Private offers
-  // and the forwarding flag are exclusively for opaque Lane 4 circuits.
   summaryOwners(phone: Session) {
-    if (!phone.authenticatedConnectIngress || ![...this.phones].some(link => link.session === phone)) return;
+    if (!phone.authenticatedConnectIngress || !this.phones.has(phone)) return;
     return this.summaryLinks();
   }
 
@@ -129,14 +90,13 @@ export class ConnectBridge {
   // the operator's one approval, so its pairing grant applies to them too.
   private phoneGrant(phone: Session) {
     if (!phone.authenticatedConnectIngress || (phone.profiles?.get(Pwf3ProfileId.CONNECT) ?? 0) < 5
-      || phone.signal.aborted || ![...this.phones].some(link => link.session === phone)
-      || !this.local) return 0;
+      || phone.signal.aborted || !this.phones.has(phone)) return 0;
     return Number(phone.receiveScopes & 7n);
   }
 
   private threadGrant(link: Link) {
     if (!link.threads || !link.summaries || !supported(link, 5)) return 0;
-    const grant = link.grant() & 7;
+    const grant = link.grant();
     return grant === 7 || grant === 3 ? grant : 0;
   }
 
@@ -181,160 +141,5 @@ export class ConnectBridge {
       owners.set(id, link.summaries);
     }
     return owners;
-  }
-
-  private bind(session: Session, links: Set<Link>, policy: () => number, summaries?: SummaryReader, threads?: ThreadCall) {
-    if (!session.profiles?.has(Pwf3ProfileId.CONNECT) || session.signal.aborted) return;
-    const link: Link = {
-      session, summaries, threads, next: 0, received: 0, incoming: new Map(), outgoing: new Map(),
-      grant: () => session.signal.aborted ? 0 : policy(),
-    };
-    links.add(link);
-    session.signal.addEventListener("abort", () => {
-      links.delete(link);
-      if (summaries) this.checkSummaries();
-      for (const circuit of link.outgoing.values()) end(circuit);
-      for (const entry of link.incoming.values()) entry.session.close();
-      this.publish();
-    }, { once: true });
-    session.bindConnect(frame => {
-      try {
-        const packet = unpackPacket(frame.payload);
-        return links === this.phones ? this.fromPhone(link, packet) : this.fromPeer(link, packet);
-      } catch { session.close(); }
-    }, () => this.refresh());
-    if (links === this.phones) this.publish([link]);
-    else this.advertise(link, this.local?.offer());
-    if (summaries) this.checkSummaries();
-  }
-
-  private available(phone: Link, owner: Link) {
-    const mask = phone.grant() & owner.grant() & (owner.offered?.grant ?? 0);
-    return mask === 15 || mask === 7 || mask === 3 ? mask : 0;
-  }
-
-  private publish(phones: Iterable<Link> = this.phones) {
-    for (const phone of phones) {
-      const offers: Offer[] = [];
-      if (phone.grant()) for (const link of this.peers) {
-        if (!link.offered) continue;
-        const grant = this.available(phone, link);
-        if (grant) offers.push({ ...link.offered, grant });
-        if (offers.length === 32) break;
-      }
-      for (const circuit of phone.outgoing.values()) {
-        if ((this.available(phone, circuit.owner) & circuit.grant) !== circuit.grant) end(circuit);
-      }
-      const signature = JSON.stringify(offers);
-      if (phone.last !== signature) {
-        phone.last = signature;
-        send(phone, { kind: 1, offers });
-      }
-    }
-  }
-
-  private advertise(peer: Link, offer: Offer | undefined) {
-    const grant = offer ? peer.grant() & offer.grant : 0;
-    const offers: Offer[] = offer && (grant === 15 || grant === 7 || grant === 3) ? [{ ...offer, grant }] : [];
-    for (const { session } of peer.incoming.values()) {
-      if (!offers.length || (Number(session.receiveScopes) & ~grant)) session.close();
-      else session.refresh();
-    }
-    const signature = JSON.stringify(offers);
-    if (signature !== peer.last) {
-      if (offers.length || peer.last) send(peer, { kind: 1, offers });
-      peer.last = signature;
-    }
-  }
-
-  refresh() {
-    this.checkSummaries();
-    const offer = this.local?.offer();
-    for (const peer of this.peers) this.advertise(peer, offer);
-    this.publish();
-  }
-
-  private fromPhone(phone: Link, packet: Packet) {
-    if (packet.kind === 1 || packet.kind > 4) throw new Error("Unexpected phone packet");
-    const { channel } = packet;
-    if (packet.kind === 2) {
-      if (channel <= phone.received) throw new Error("Reused phone channel");
-      phone.received = channel;
-      const matches = [...this.peers].filter(peer => peer.offered?.id === packet.id && peer.offered.key === packet.key);
-      const owner = matches[0];
-      const grant = owner && (packet.grant & this.available(phone, owner));
-      if ((grant !== 3 && grant !== 7 && grant !== 15) || matches.length !== 1 || phone.outgoing.size >= 32 || owner.outgoing.size >= 64) {
-        return send(phone, { kind: 6, channel });
-      }
-      const downstream = ++owner.next;
-      const circuit = { owner, phone, upstream: channel, downstream, grant };
-      owner.outgoing.set(downstream, circuit);
-      phone.outgoing.set(channel, circuit);
-      return forward(owner, { ...packet, channel: downstream, grant }, circuit);
-    }
-    const circuit = phone.outgoing.get(channel);
-    if (!circuit) return;
-    if (packet.kind !== 3 || (this.available(phone, circuit.owner) & circuit.grant) !== circuit.grant) return end(circuit);
-    return forward(circuit.owner, { ...packet, channel: circuit.downstream }, circuit);
-  }
-
-  private fromPeer(peer: Link, packet: Packet) {
-    if (packet.kind === 1) {
-      if (packet.offers.length > 1) throw new Error("Transit is not supported");
-      const next = packet.offers[0];
-      if (peer.offered?.id !== next?.id || peer.offered?.key !== next?.key) {
-        for (const circuit of peer.outgoing.values()) end(circuit);
-      }
-      peer.offered = next;
-      return this.publish();
-    }
-    const { channel } = packet;
-    if (packet.kind === 5 || packet.kind === 6) {
-      const circuit = peer.outgoing.get(channel);
-      if (!circuit) return;
-      if (packet.kind === 6 || (this.available(circuit.phone, peer) & circuit.grant) !== circuit.grant) return end(circuit);
-      return forward(circuit.phone, { ...packet, channel: circuit.upstream }, circuit);
-    }
-    if (packet.kind === 2) return this.accept(peer, packet);
-    const entry = peer.incoming.get(channel);
-    if (!entry) return;
-    if (packet.kind === 4 || (peer.grant() & 3) !== 3 || !this.local?.offer()) return entry.session.close();
-    try { entry.receive(packet.bytes, packet.more); } catch { entry.session.close(); }
-  }
-
-  private accept(peer: Link, packet: Extract<Packet, { kind: 2 }>) {
-    const { channel } = packet;
-    if (channel <= peer.received) throw new Error("Reused peer channel");
-    peer.received = channel;
-    const local = this.local;
-    const offer = local?.offer();
-    const grant = packet.grant & peer.grant();
-    if (!local || !offer || offer.id !== packet.id || offer.key !== packet.key || (grant & 3) !== 3
-      || peer.incoming.size >= 64) return send(peer, { kind: 6, channel });
-    const session = new Session({
-      write(bytes, done) {
-        // Only one fragment per nested writer may wait in the outer mux.
-        const fragments: Packet[] = [];
-        writeRecord(value => fragments.push(value), 5, channel, bytes);
-        const write = async () => {
-          for (const packet of fragments) {
-            if (session.signal.aborted) return;
-            await peer.session.sendStream(frame(packet));
-          }
-          done();
-        };
-        void write().catch(() => session.close());
-      },
-      pause() { session.close(); }, resume() {},
-      close() {
-        peer.incoming.delete(channel);
-        send(peer, { kind: 6, channel });
-      },
-    }, {
-      ...local.owner,
-      // Keep the signed negotiation ceiling constant. Narrow at pin admission.
-      pins: () => local.owner.pins().map(pin => ({ ...pin, scopes: pin.scopes & BigInt(grant & peer.grant()) })),
-    });
-    peer.incoming.set(channel, { session, receive: assemble(bytes => session.receive(Buffer.from(bytes))) });
   }
 }

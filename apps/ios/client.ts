@@ -15,7 +15,6 @@ import { gatewaySession, type GatewayWindow, type RemoteOwner } from "./gateway"
 import { age, groups, route, work, type Computer, type Review, type Thread, type Work } from "./dashboard";
 import { decodeLaunchTargets, decodeTodos, renderTodoCard, type ConnectLaunchTargets, type ConnectTodo } from "./todos";
 
-import type { Offer } from "../../packages/federation/src/pwf3-transport/connect-channel";
 
 type Pending = { id: string; created: number; text: string; thread: Thread; device: string; host: string };
 type Viewer = Awaited<ReturnType<typeof openViewer>>;
@@ -490,14 +489,12 @@ type Owner = {
   expiry?: ReturnType<typeof setTimeout>;
   issue?: "activity" | "expired" | "more" | "refresh";
   reconnect?: () => void;
-  available?: () => void;
   deny?: () => void;
 };
 
 let tab: Exclude<Tab, "Settings"> = "Threads";
 let scope = "All";
 let filter = "";
-const activeRoutes = new WeakMap<Computer, Computer>();
 const dock = byId("dock");
 const filters = byId("filters");
 const latest = byId("latest");
@@ -548,14 +545,10 @@ function coverageSummary(owners: Owner[]) {
   return lead + " · " + summary + " ›";
 }
 
-function computerStatusDetail(owner: Owner, owners: Owner[]) {
+function computerStatusDetail(owner: Owner) {
   if (owner.state === "Live") return "Live";
   if (owner.state === "Access removed") return "Removed access";
   if (owner.state === "Sign in") return "Needs sign-in";
-  if (owner.state === "Offline" && owner.host.via) {
-    const gateway = owners.find(candidate => candidate.host.id === owner.host.via);
-    return "Can’t reach" + (gateway ? " through " + displayName(gateway.host) : "");
-  }
   const seenAt = owner.lastSeen ?? owner.updated;
   return owner.state + (owner.state === "Offline" ? " · retrying" : "")
     + (seenAt ? " · last seen " + age(seenAt) : "");
@@ -564,7 +557,7 @@ function computerStatusDetail(owner: Owner, owners: Owner[]) {
 function renderComputersSheet(owners: Owner[]) {
   const entries = owners.flatMap(owner => [{
     name: displayName(owner.host),
-    detail: computerStatusDetail(owner, owners),
+    detail: computerStatusDetail(owner),
     live: owner.state === "Live",
   }, ...[...owner.window?.owners ?? []].map(([id, { state, access }]) => ({
     name: remoteName(owner.host, id, owner.window!.owners),
@@ -1503,10 +1496,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     if (returnTo) {
       const target = returnTo;
       const owner = byHost.get(target.host);
-      // A routed owner can finish dialing before its gateway advertises
-      // the route. Its availability callback will resume the handshake.
-      const waitingForGateway = owner?.state === "Offline" && owner.host.via && !owner.host.hostname;
-      if (!owner || owner.issue || (!waitingForGateway && !["Connecting", "Catching up", "Live"].includes(owner.state))) {
+      if (!owner || owner.issue || !["Connecting", "Catching up", "Live"].includes(owner.state)) {
         returnTo = undefined;
       } else if (owner.state === "Live" && !owner.busy && owner.viewer) {
         returnTo = undefined;
@@ -1520,17 +1510,8 @@ function openDashboard(returnTo?: ReviewReturn) {
   }
 
   render();
-  // Bound concurrent handshakes. A slow gateway cannot serialize every owner.
-  const queue = [...owners].sort((a, b) => Number(!!a.host.via) - Number(!!b.host.via));
-  const gateways = new Map(owners.map(owner => [owner.host.id, owner]));
-  const changed = (host: Computer) => {
-    if (signal.aborted) return;
-    for (const item of owners) if (item.host.via === host.id) item.available?.();
-    if (settingsOpen) render();
-  };
-  for (const owner of queue) {
-    watch(owner, signal, render, gateways.get(owner.host.via ?? ""), () => changed(owner.host), supervisor);
-  }
+  // Bound concurrent handshakes. A slow computer cannot serialize the rest.
+  for (const owner of owners) watch(owner, signal, render, supervisor);
 }
 
 // Measure at commit time so scrolling during a slow refresh wins. Use the
@@ -1731,13 +1712,9 @@ function armExpiry(owner: Owner, deadline: number | undefined, render: () => voi
   }, Math.max(0, deadline - Date.now()));
 }
 
-function watch(owner: Owner, signal: AbortSignal, render: () => void, gateway: Owner | undefined,
-  changedRoutes: () => void, supervisor: DashboardSupervisor) {
+function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor: DashboardSupervisor) {
   const { host } = owner;
   const schedule = new RetrySchedule();
-  let preferBackup = false;
-  const offered = () => !!gateway?.viewer?.offers?.some(o => o.id === host.id && o.key === host.key);
-  activeRoutes.delete(host);
   let retry: ReturnType<typeof setTimeout> | undefined;
   let update: ReturnType<typeof setTimeout> | undefined;
   let loadRetry: ReturnType<typeof setTimeout> | undefined;
@@ -1750,10 +1727,7 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, gateway: O
   signal.addEventListener("abort", () => { clearTimeout(retry); clearTimeout(update); clearLoadRetry(); });
   async function dial() {
     if (signal.aborted) return;
-    const via = !!host.via && (!host.hostname || preferBackup && offered());
-    const direct = via ? undefined : new PhoneSocket(host, signal);
-    let socket: ViewerSocket | undefined = direct;
-    owner.available = undefined;
+    const socket = new PhoneSocket(host, signal);
     let stopped = false, dirty = false;
     let appending = false, refreshRequested = false;
     let loadFailures = 0;
@@ -1783,8 +1757,7 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, gateway: O
       } else purgeProjection();
       owner.state = state;
       supervisor.recheck.settle(owner);
-      socket?.close();
-      changedRoutes();
+      socket.close();
       render();
       if (state === "Offline" || state === "Storage unavailable") {
         const reconnect = () => {
@@ -1796,16 +1769,11 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, gateway: O
           supervisor.enqueue(dial);
         };
         owner.reconnect = reconnect;
-        preferBackup = !via && state === "Offline";
-        if (host.via && (!host.hostname || preferBackup)) {
-          owner.available = () => { if (offered()) reconnect(); };
-        }
-        const alternate = via ? !!host.hostname : preferBackup && offered();
-        const delay = schedule.failed(alternate);
+        const delay = schedule.failed();
         const wake = supervisor.consumeWake(owner) && state === "Offline";
         // The sign-in sheet hides WebKit without suspending the dashboard.
         // Keep the retry timer. The supervisor admits dials only when visible.
-        if (supervisor.hiddenAt === undefined && (host.hostname || offered())) {
+        if (supervisor.hiddenAt === undefined) {
           retry = setTimeout(reconnect, wake ? 0 : delay);
         }
       }
@@ -1932,18 +1900,10 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, gateway: O
     } catch { return offline("Storage unavailable"); }
     try {
       if (signal.aborted) return;
-      if (direct) {
-        if (!await direct.open(false)) return offline("Sign in");
-      } else {
-        const source = gateway?.viewer;
-        if (!source?.offers?.some(o => o.id === host.id && o.key === host.key)) return offline();
-        socket = await source.openOwner(host);
-        if (signal.aborted || source !== gateway?.viewer) { socket.close(); return offline(); }
-      }
-      check(socket);
-      const viewer = await openViewer(via ? { ...host, hostname: gateway!.host.hostname } : host, {
-        dashboard: !!direct && computers.length === 1,
-        socket, key: from64(key), onOffers: direct ? changedRoutes : undefined, sign: async data => from64(await vault("sign", host.id, to64(data))),
+      if (!await socket.open(false)) return offline("Sign in");
+      const viewer = await openViewer(host, {
+        dashboard: computers.length === 1,
+        socket, key: from64(key), sign: async data => from64(await vault("sign", host.id, to64(data))),
       }, signal, changed, reason => offline(accessDenied(reason) ? "Access removed" : "Offline"), scopes => {
         if ((scopes & 3) !== 3) offline("Access removed");
         else if (!stopped && !signal.aborted) render();
@@ -1957,9 +1917,6 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, gateway: O
       if ((viewer.scopes & 7) === 7) owner.pending = pending;
       owner.viewer = viewer;
       owner.viewerGen = (owner.viewerGen ?? 0) + 1;
-      if (via) activeRoutes.set(host, gateway!.host);
-      else activeRoutes.delete(host);
-      changedRoutes();
       owner.load = load;
       if ((viewer.navigation ?? 0) >= 5 && viewer.todos >= 1) {
         let readingTodos = false;
@@ -2044,85 +2001,8 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, gateway: O
   supervisor.enqueue(dial);
 }
 
-function addOwner(gateway: Computer, offer: Offer, existing?: Computer) {
-  const label = safeName(offer.label) ?? "Computer";
-  const close = () => { if (activeDashboard) popView(); else home(); };
-  const signal = pushView("Add computer", close);
-  const heading = element("h1", "Add " + label + "?");
-  heading.tabIndex = -1;
-  const ask = async () => {
-    const { id, key, nonce, expires } = offer;
-    const device = token(await vault("public", id));
-    if (signal.aborted) return;
-    if (existing) {
-      check(existing.key === key && existing.device === device);
-      await remember(computers.map(item => item === existing ? { ...item, via: gateway.id } : item));
-      if (!signal.aborted) home();
-      return;
-    }
-    if (!nonce || !expires || expires <= Date.now() || expires > Date.now() + 300000) {
-      detailStatus.textContent = "Pairing expired. Start pairing again on " + label + ".";
-      return;
-    }
-    const digest = await crypto.subtle.digest("SHA-256",
-      new TextEncoder().encode("PwrAgent pairing v3/" + nonce + "/" + device + "/" + key));
-    const code = Array.from(new Uint8Array(digest).slice(0, 4), b => b.toString(16).padStart(2, "0")).join("").toUpperCase();
-    if (signal.aborted) return;
-    const host: Computer = { id, key, device, label, hostname: "", team: "", via: gateway.id, protocol: 3, provisioned: true };
-    connect(host, undefined, { expires, nonce, code });
-  };
-  const actions = element("div", "", "row");
-  actions.append(button(existing ? "Use as backup" : "Ask " + label, () => void ask().catch(storageFailure), "primary"),
-    button("Cancel", close));
-  detailContent.append(heading, element("p", label + " decides what this phone can see and do. " + displayName(gateway)
-    + " forwards encrypted messages."), element("small", "Through " + displayName(gateway) + " · Key " + offer.key.slice(0, 8)),
-    actions);
-  heading.focus();
-}
-
-function availableOwners(owners: Owner[]) {
-  const area = byId("available-owners");
-  if (!area) return;
-  const sources = owners.filter(owner => owner.viewer && owner.host.hostname && !activeRoutes.has(owner.host));
-  const signature = JSON.stringify(sources.map(({ host, viewer }) => [host.id, displayName(host), viewer?.forwarding, viewer?.offers]));
-  if (area.dataset.signature === signature) return;
-  area.dataset.signature = signature;
-  area.replaceChildren();
-  for (const { host, viewer } of sources) {
-    const gateway = displayName(host);
-    if (!viewer?.offers?.length) {
-      area.append(element("p", viewer?.forwarding
-        ? "To find computers through " + gateway + ", allow direct pairing for this phone in PwrAgent Connect on " + gateway + "."
-        : "Update PwrAgent on " + gateway + " to reach other computers through it."));
-      continue;
-    }
-    const section = element("section", "");
-    for (const offer of viewer.offers) {
-      if (offer.id === host.id) continue;
-      const existing = computers.find(item => item.id === offer.id);
-      const name = safeName(offer.label) ?? "Computer";
-      if (existing && existing.key !== offer.key) {
-        section.append(element("p", "Identity changed for " + displayName(existing) + ". This path is blocked."));
-        continue;
-      }
-      if (existing?.via) continue;
-      const row = element("div", "", "row");
-      row.append(element("span", name));
-      if (!existing && computers.length >= 32) row.append(element("small", "Computer limit reached"));
-      else if (existing || offer.nonce) {
-        const add = button(existing ? "Also reach through " + gateway : "Add", () => addOwner(host, offer, existing));
-        add.setAttribute("aria-label", "Add " + name + " through " + gateway);
-        row.append(add);
-      } else row.append(element("small", "Choose Pair through a gateway on " + name));
-      section.append(row);
-    }
-    if (section.childElementCount) area.append(element("h2", "Available through " + gateway), section);
-  }
-}
-
 function settings(owners: Owner[], signal: AbortSignal, browse: (id: string) => void) {
   if (detailContent.querySelector("#pairing")) {
-    availableOwners(owners);
     for (const owner of owners) {
       const label = byId("computer-" + owner.host.id);
       if (label) {
@@ -2144,15 +2024,10 @@ function settings(owners: Owner[], signal: AbortSignal, browse: (id: string) => 
     });
     const info = element("small", connectionInfo(owner));
     info.id = "computer-" + host.id;
-    const details = (host.hostname || "Through " + displayName(owners.find(o => o.host.id === host.via)?.host ?? host)) + " · Key " + host.key.slice(0, 6) + " · Phone " + host.device.slice(0, 8);
+    const details = host.hostname + " · Key " + host.key.slice(0, 6) + " · Phone " + host.device.slice(0, 8);
     choose.append(element("span", displayName(host)), info, element("small", details));
     const forget = async () => {
-      if (computers.some(item => item.via === host.id && !item.hostname)) {
-        detailStatus.textContent = "Forget computers using this gateway first.";
-        return;
-      }
-      await remember(computers.filter(item => item.id !== host.id)
-        .map(item => item.via === host.id ? { ...item, via: undefined } : item));
+      await remember(computers.filter(item => item.id !== host.id));
       dashboard.forget(host);
       await vault("forget", host.id);
       for (const key of watched) if (JSON.parse(key)[0] === host.id) watched.delete(key);
@@ -2171,17 +2046,12 @@ function settings(owners: Owner[], signal: AbortSignal, browse: (id: string) => 
     row.append(choose, remove);
     detailContent.append(row);
   }
-  const area = element("section", "");
-  area.id = "available-owners";
-  detailContent.append(area);
-  availableOwners(owners);
   invitation(detailContent);
 }
 
 function connectionInfo(owner: Owner) {
   const hint = owner.viewer?.navigation === 2 ? " · Update PwrAgent on this computer for current names" : "";
-  const via = activeRoutes.get(owner.host);
-  return owner.state + hint + (via ? " · Through " + displayName(via) : "") + (owner.viewer ? ((owner.viewer.scopes & 7) === 7 ? " · Read and reply" : " · Read only") : "")
+  return owner.state + hint + (owner.viewer ? ((owner.viewer.scopes & 7) === 7 ? " · Read and reply" : " · Read only") : "")
     + (owner.issue ? " · list needs refresh" : "");
 }
 
@@ -2214,7 +2084,6 @@ function savedComputers(value: string): Computer[] {
   const hosts = JSON.parse(value);
   check(Array.isArray(hosts) && hosts.length <= 32);
   const ids = new Set<string>();
-  const direct = new Set<string>();
   for (const host of hosts) {
     check(host && typeof host.id === "string" && hostId.test(host.id) && !ids.has(host.id)
       && typeof host.key === "string" && connectKey.test(host.key)
@@ -2222,15 +2091,13 @@ function savedComputers(value: string): Computer[] {
       && host.protocol === 3 && host.provisioned === true && typeof host.label === "string"
       && typeof host.hostname === "string" && typeof host.team === "string");
     ids.add(host.id);
-    if (host.hostname) {
-      check(accessHost(host.hostname) && accessTeam.test(host.team));
-      direct.add(host.id);
-    } else check(host.team === "" && host.via);
+    if (host.hostname) check(accessHost(host.hostname) && accessTeam.test(host.team));
+    else check(host.team === "" && host.via);
   }
-  for (const host of hosts) {
-    if (host.via !== undefined) check(host.via !== host.id && direct.has(host.via));
-  }
-  return hosts;
+  // Builds 1.6.32 to 1.6.35 could save a computer reached only through
+  // another one. That gateway now lists its threads. Leave the stored drafts
+  // and keys alone, so pairing that computer directly finds them again.
+  return hosts.filter(host => host.hostname).map(({ via: _via, ...host }) => host);
 }
 
 // Do not enter the dashboard or pairing flow until the entire list is
@@ -2340,7 +2207,7 @@ function reviewLink(link: string, initial = false) {
         new TextEncoder().encode("PwrAgent pairing v3/" + nonce + "/" + device));
       const code = Array.from(new Uint8Array(digest).slice(0, 4), b => b.toString(16).padStart(2, "0")).join("").toUpperCase();
       if (signal.aborted) return;
-      const host = { id, key, hostname, team, device, label, protocol: 3, provisioned: true, via: previous?.via };
+      const host = { id, key, hostname, team, device, label, protocol: 3, provisioned: true };
       connect(host, undefined, { expires, nonce, code });
     };
     detailContent.append(element("h1", hostname), element("p", "Pairing with " + label),
@@ -2390,11 +2257,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   // The informational line a blocker's reason covers, restored when it clears.
   let covered: { tone: string; nodes: Node[] } | undefined;
   let pairing = invite;
-  // Another owner's thread needs this computer's own verified ingress. A
-  // private circuit ends at the paired computer and cannot go further.
   const remote = selected?.remote;
-  const backup = remote ? undefined : computers.find(item => item.id === host.via && item.hostname);
-  let ingressVia = remote ? undefined : activeRoutes.get(host) ?? (!host.hostname ? backup : undefined);
   const machine = remote ? selected.machine ?? "Computer" : undefined;
   const named = () => machine ?? displayName(host);
   // The list learns owner access first. Every call is still authorized by
@@ -2431,7 +2294,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       if (!signal.aborted) { updateWatch(); watchButton.disabled = false; }
     };
   }
-  if (invite) detailContent.append(element("h1", host.via && !host.hostname ? "Compare on " + displayName(host) : "Compare on your computer"), element("code", invite.code),
+  if (invite) detailContent.append(element("h1", "Compare on your computer"), element("code", invite.code),
     element("p", "Approve this iPhone only if the codes match."));
   signal.addEventListener("abort", () => { clearTimeout(retry); clearTimeout(update); clearTimeout(awayRetry); });
   const hadDashboard = !!activeDashboard;
@@ -3191,9 +3054,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     clearLine();
     updateSend();
     if (!pairing) clearPage();
-    // Only transport loss can switch paths. A refusal ends the read, and
-    // reconnecting recovers an outstanding receipt without submitting again.
-    if (selected && !pairing && host.hostname && backup) ingressVia = ingressVia ? undefined : backup;
+    // Reconnecting recovers an outstanding receipt without submitting again.
     detailStatus.textContent = pairing ? "Waiting for approval…" : "Offline · Reconnecting…";
     retry = setTimeout(() => {
       retry = undefined;
@@ -3204,7 +3065,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     if (signal.aborted) return;
     dashboard.purge(host);
     detailStatus.textContent = "Cloudflare sign-in required";
-    detailContent.replaceChildren(element("p", (ingressVia ?? host).hostname), button("Sign in", () => {
+    detailContent.replaceChildren(element("p", host.hostname), button("Sign in", () => {
       detailContent.replaceChildren();
       if (pairing) detailContent.append(element("h1", "Compare on your computer"), element("code", pairing.code));
       void dial(true);
@@ -3216,13 +3077,11 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       detailStatus.textContent = "Pairing expired. Scan a new code.";
       return;
     }
-    const gateway = ingressVia;
-    const ingress = gateway ?? host;
-    if (!ingress.team) {
+    if (!host.team) {
       detailStatus.textContent = "This link needs Cloudflare Access. Forget this computer and pair again.";
       return;
     }
-    const socket = new PhoneSocket(ingress, signal);
+    const socket = new PhoneSocket(host, signal);
     try {
       const key = await vault("public", host.id);
       check(token(key) === host.device);
@@ -3242,26 +3101,15 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         detailStatus.textContent = "Pairing expired. Scan a new code.";
         return;
       }
-      let channel: ViewerSocket = socket;
-      if (gateway) {
-        const outerKey = await vault("public", gateway.id);
-        check(token(outerKey) === gateway.device);
-        const outer = await openViewer(gateway, {
-          socket, key: from64(outerKey), onOffers: () => {},
-          sign: async data => from64(await vault("sign", gateway.id, to64(data))),
-        }, signal, () => {}, () => {});
-        channel = await outer.openOwner(host);
-        channel.addEventListener("close", () => outer.close(), { once: true });
-      }
       const identity: PhoneIdentity = {
-        socket: channel,
+        socket,
         key: from64(key),
-        ...(remote && { dashboard: true, onOffers: () => {} }),
+        ...(remote && { dashboard: true }),
         sign: async data => from64(await vault("sign", host.id, to64(data))),
         pairingNonce: attempts++ % 4 === 0 ? pairing?.nonce : undefined,
       };
       if (signal.aborted) return;
-      viewer = await openViewer(gateway ? { ...host, hostname: gateway.hostname } : host, identity, signal, changed, reason => {
+      viewer = await openViewer(host, identity, signal, changed, reason => {
         if (accessDenied(reason)) denyRead();
         else offline();
       }, scopes => {
@@ -3277,26 +3125,6 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       }
       let pairedNow = false;
       if (pairing) {
-        if (gateway) {
-          const authorized = viewer;
-          const expires = pairing.expires;
-          const confirm = async () => {
-            if (signal.aborted || authorized !== viewer || expires <= Date.now()) return;
-            await remember([...computers.filter(item => item.id !== host.id), host]);
-            if (signal.aborted) return;
-            tab = "Threads";
-            scope = "All";
-            filter = "";
-            home();
-          };
-          detailStatus.textContent = "Check the code on " + displayName(host);
-          const actions = element("div", "", "row");
-          actions.append(button("Codes match · Add computer", () => void confirm().catch(storageFailure), "primary"), button("Cancel", onBack));
-          detailContent.replaceChildren(element("h1", "Compare on " + displayName(host)), element("code", pairing.code),
-            element("p", "Only add this computer if you saw the same code on its screen."),
-            actions);
-          return;
-        }
         await remember([...computers.filter(item => item.id !== host.id), host]);
         if (signal.aborted) return;
         pairing = undefined;

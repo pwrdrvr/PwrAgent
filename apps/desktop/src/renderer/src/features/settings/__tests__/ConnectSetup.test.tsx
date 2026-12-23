@@ -31,15 +31,6 @@ it("uses an existing protected gateway and unlinks only phone access", async () 
     .toEqual(["connect-gateway", "connect-pair", "connect-unlink"]);
 });
 
-it("offers only routed pairing while the owner's direct gateway is unavailable", async () => {
-  const configure = vi.fn(async (): Promise<CloudflareSetupStatus> => ({
-    ...off, connect: { linked: true, state: "reconnecting", share: true, hostname: "studio.example.com" },
-  }));
-  render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
-  expect(await screen.findByRole("button", { name: "Pair through a gateway" })).toBeEnabled();
-  expect(screen.queryByRole("button", { name: "Pair iPhone" })).not.toBeInTheDocument();
-});
-
 it("keeps pairing unavailable when Access could not be verified", async () => {
   const configure = vi.fn(async ({ action }: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
     if (action === "connect-gateway") return { ...off, connect: { linked: false, state: "failed", detail: "Access unavailable" } };
@@ -319,25 +310,6 @@ it("points to the repair while gateway checks keep pairing closed", async () => 
   await waitFor(() => expect(configure).toHaveBeenCalled());
   expect(await screen.findByRole("status")).toHaveTextContent("Repair and pair iPhone appears here once the gateway checks pass.");
   expect(screen.queryByRole("button")).toBeNull();
-});
-
-it("keeps forwarding controls in place without allowing new grants during a gateway check", async () => {
-  const status: CloudflareSetupStatus = { ...off, connect: {
-    linked: true, state: "online", share: true,
-    devices: [{ key: "first", send: true }, { key: "second", send: false, forward: true }],
-    invite: { nonce: "test-nonce", expires: Date.now() + 300_000, url: "pwragent-mobile://pair?example" },
-  } };
-  const api = { configureFederationCloudflare: async () => status } as DesktopApi;
-  const view = render(<ConnectSetup api={api} />);
-  const allow = await screen.findByRole("button", { name: "Allow direct pairing" });
-  expect(allow).toBeEnabled();
-  view.rerender(<ConnectSetup api={api} checking enabled={false} />);
-  expect(allow).toBeInTheDocument();
-  expect(allow).toBeDisabled();
-  expect(screen.getByRole("button", { name: "Stop direct pairing" })).toBeEnabled();
-  expect(screen.queryByRole("button", { name: "Pair through a gateway" })).toBeNull();
-  view.rerender(<ConnectSetup api={api} />);
-  expect(allow).toBeEnabled();
 });
 
 it.each([false, true])("pauses an open phone invitation on failed checks and keeps management available (candidate %s)", async candidate => {

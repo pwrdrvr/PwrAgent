@@ -41,9 +41,8 @@ export async function openViewer(host, identity, signal, changed, offline) {
   identity.socket.addEventListener("close", () => { if (!signal.aborted) offline(); });
   const noop = () => {};
   return {
-    navigation: 3, todos: 0, offers: [], scopes: globalThis.__scopes ?? 7, dashboard: false,
+    navigation: 3, todos: 0, scopes: globalThis.__scopes ?? 7, dashboard: false,
     checkLiveness: noop, close: () => identity.socket.close(), followThread: noop, followText: noop,
-    openOwner: () => Object.assign(new EventTarget(), { close: noop }),
     async read(method, params) {
       if (method === "command.dispatch") return tuple(params.get(3), host.id, params.get(5), "dispatched");
       if (method === "thread.history") {

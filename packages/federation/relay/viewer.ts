@@ -5,7 +5,6 @@ import {
 import { replayCursor, replayDecision, reset, sessionRole, type ReplayCursor, validatePwf3Request, validatePwf3Response, validatePwf3StreamItem } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { check, decodeCbor, encodeBytes } from "../src/pwf3/cbor-values";
-import { assemble, packetValue, unpackPacket, writeRecord, type Offer, type Packet } from "../src/pwf3-transport/connect-channel";
 import { connectKey, hostId } from "../src/connect";
 
 export interface Machine {
@@ -219,7 +218,6 @@ export interface PhoneIdentity {
   key: Uint8Array;
   sign(data: Uint8Array): Promise<Uint8Array>;
   pairingNonce?: string;
-  onOffers?: () => void;
   dashboard?: boolean;
 }
 
@@ -238,7 +236,7 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
   const nonce = crypto.getRandomValues(new Uint8Array(32));
   const offered = "sign" in identity ? 5 : 2;
   const offeredTodos = "sign" in identity ? 1 : 0;
-  const gateway = "sign" in identity && identity.onOffers ? identity.dashboard && !identity.pairingNonce ? 5 : 1 : 0;
+  const gateway = "sign" in identity && identity.dashboard && !identity.pairingNonce ? 5 : 0;
   const profiles = (navigation: number, todosVer: number, routes: number) => {
     const entries: [number, number][] = [[1, navigation], [2, 1]];
     if (todosVer) entries.push([3, todosVer]);
@@ -392,9 +390,6 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
   let feedCredit = 0, stream = 0, waiting = 0, outbound = 0;
   let sending = Promise.resolve(), receiving = Promise.resolve();
   let partial = new Uint8Array();
-  let offers: Offer[] = [], nextChannel = 0;
-  const directory = Promise.withResolvers<void>();
-  const channels = new Map<number, { close(): void; receive: ReturnType<typeof assemble> }>();
   const pending = new Map<number, (reply?: Fields, error?: Error) => void>();
   // Timed-out requests, and whether each one named another owner.
   const expired = new Map<number, boolean>();
@@ -413,8 +408,6 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     clearTimeout(dashboard?.timeout);
     dashboard = undefined;
     ws.close();
-    directory.resolve();
-    for (const channel of channels.values()) channel.close();
     for (const finish of pending.values()) finish();
     if (!established) ready.reject(new Error("Could not authenticate computer"));
     else if (!signal.aborted) disconnected(refusal);
@@ -503,7 +496,6 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
       keys.scopes = Number(receiveScopes);
       established = true;
       clearTimeout(timer);
-      if (!keys.routes) directory.resolve();
       ready.resolve();
       return;
     }
@@ -521,15 +513,8 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     partial = new Uint8Array();
     if (lane === 4) {
       check(type === Pwf3FrameType.RealtimeIo.CONNECT && id === 1 && keys.routes && "sign" in pair);
-      const packet = unpackPacket(frame.subarray(16));
-      if (packet.kind === 1) {
-        offers = packet.offers;
-        directory.resolve();
-        pair.onOffers?.();
-      } else if (packet.kind === 5) channels.get(packet.channel)?.receive(packet.bytes, packet.more);
-      else if (packet.kind === 6) channels.get(packet.channel)?.close();
-      else throw new Error("Unexpected gateway frame");
-      if (!stopped) send(1, 6, 0, tuple(lane, id, length));
+      // Builds 1.6.32 to 1.6.35 still offer the retired private circuits.
+      send(1, 6, 0, tuple(lane, id, length));
       return;
     }
     const body = unpack(frame.subarray(16));
@@ -677,8 +662,6 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     get todos() { return keys?.todos ?? 0; },
     // Whether this gateway can carry reads and replies for another owner.
     get routing() { return !!keys && keys.routes >= 5; },
-    get offers() { return offers; },
-    get forwarding() { return !!keys?.routes; },
     get dashboard() { return !!keys && keys.routes >= 3 && keys.navigation >= 3 && (keys.scopes & 3) === 3; },
     closeDashboard() {
       if (!dashboard) return;
@@ -696,36 +679,6 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
       dashboard = { epoch: BigInt(cursor.get(1) as bigint), applied: BigInt(cursor.get(2) as bigint),
         listener, timeout: setTimeout(close, 15000) };
       send(3, 2, 0, feed);
-    },
-    async openOwner(target: Machine): Promise<ViewerSocket> {
-      check(keys?.routes && !stopped);
-      const timer = setTimeout(close, 10000);
-      await directory.promise;
-      clearTimeout(timer);
-      const match = offers.find(item => item.id === target.id && item.key === target.key);
-      check(!stopped && match && channels.size < 32);
-      const channel = ++nextChannel;
-      const transmit = (value: Packet) => send(4, Pwf3FrameType.RealtimeIo.CONNECT, 1, packetValue(value));
-      const retire = () => {
-        if (channels.delete(channel)) socket.dispatchEvent(new Event("close"));
-      };
-      const socket = Object.assign(new EventTarget(), {
-        protocol: "pwragent-fed.v3",
-        get bufferedAmount() { return ws.bufferedAmount; },
-        send(bytes: Uint8Array) {
-          check(channels.has(channel));
-          writeRecord(transmit, 3, channel, bytes);
-        },
-        close() {
-          if (!channels.has(channel)) return;
-          retire();
-          if (!stopped) transmit({ kind: 4, channel });
-        },
-      });
-      transmit({ kind: 2, channel, id: match.id, key: match.key, grant: match.grant });
-      channels.set(channel, { close: retire, receive: assemble(bytes =>
-        socket.dispatchEvent(new MessageEvent("message", { data: bytes.buffer }))) });
-      return socket;
     },
     get scopes() { return keys?.scopes ?? 0; },
     // Bind only after the matching page is installed. Until then a change

@@ -58,8 +58,6 @@ button.primary { background: var(--accent); color: #120800; padding: 9px 16px; b
 .row { justify-content: space-between; }
 .row > button:first-child { text-align: left; min-width: 0; }
 .row > .forget { flex: none; white-space: nowrap; }
-#available-owners .row > button { min-width: 44px; }
-#available-owners small { text-align: right; max-width: 62%; }
 #filters { flex-wrap: wrap; padding-block: 12px; }
 #filters > * {
   max-width: 100%; min-width: 44px; border: 1px solid #363330; border-radius: 24px;
