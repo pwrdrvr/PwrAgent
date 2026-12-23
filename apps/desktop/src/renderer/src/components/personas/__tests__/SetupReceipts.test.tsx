@@ -21,8 +21,9 @@ const blocked: SetupProposal = {
 const denied: SetupProposal = { ...blocked, status: "denied", closedAt: 200, reason: "Closed by operator." };
 
 /** An owner that answers one decision at a time and announces its changes. */
-function owner(initial: SetupProposal[]) {
+function owner(initial: SetupProposal[], readable = true) {
   let proposals = initial;
+  let failing = !readable;
   const listeners = new Set<() => void>();
   const decide = vi.fn(async (input: SetupProposalDecision) => {
     proposals = proposals.map((item) => item.id === input.id && input.action === "deny"
@@ -30,14 +31,18 @@ function owner(initial: SetupProposal[]) {
     return proposals[0];
   });
   vi.stubGlobal("pwragent", {
-    listSetupProposals: async () => proposals,
+    listSetupProposals: async () => {
+      if (failing) throw new Error("Owner unavailable.");
+      return proposals;
+    },
     decideSetupProposal: decide,
     onSetupProposalsChanged: (listener: () => void) => { listeners.add(listener); return () => listeners.delete(listener); },
   });
   return {
     decide,
-    async set(next: SetupProposal[]) {
+    async set(next: SetupProposal[], fails = false) {
       proposals = next;
+      failing = fails;
       await act(async () => listeners.forEach((listener) => listener()));
     },
   };
@@ -154,4 +159,44 @@ it("keeps one receipt when a thread asks again after each refusal", async () => 
   // An earlier result that saved something, or still carries a warning, stays.
   await set([{ ...refused[0], applied: denied.applied }, { ...refused[1], deliveryFailed: true }, ...refused.slice(2)]);
   expect(screen.getByRole("region", { name: "Thread setup" }).querySelectorAll("article")).toHaveLength(2);
+});
+
+it("keeps a refused attempt that may have saved something after the thread asks again", async () => {
+  const attempted: SetupProposal = {
+    ...denied, id: "attempted", createdAt: 1, closedAt: undefined, applied: undefined, dismissedFrom: "failed",
+    approvedGrants: ["pr_late"], outcome: { status: "failed", readback: [{ setting: "pr_late", value: true }], remaining: [] },
+  };
+  owner([attempted, { ...denied, id: "next", createdAt: 2 }]);
+  render(<ThreadSetup origin={origin} />);
+  expect(await screen.findAllByRole("article")).toHaveLength(2);
+});
+
+it("lets the operator pick a closed request up again, but not one they denied", async () => {
+  const { decide, set } = owner([denied]);
+  render(<ThreadSetup origin={origin} />);
+  await screen.findByRole("article");
+  expect(screen.queryByRole("button", { name: "Check again" })).toBeNull();
+  fireEvent.click(toggle());
+  expect(decide).not.toHaveBeenCalled();
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Check again" })));
+  expect(decide).toHaveBeenCalledExactlyOnceWith({ id: "setup", version: 7, action: "refresh" });
+  await set([{ ...denied, version: 8, closedAt: undefined, reason: "Denied by operator." }]);
+  fireEvent.click(toggle());
+  expect(screen.queryByRole("button", { name: "Check again" })).toBeNull();
+});
+
+it("reports a failed read only where a request may be hidden by it", async () => {
+  const { set } = owner([denied]);
+  render(<><ThreadSetup origin={origin} /><ThreadSetup origin={{ ...origin, threadId: "other" }} /></>);
+  await screen.findByRole("article");
+  await set([denied], true);
+  expect(screen.getAllByRole("button", { name: "Reload" })).toHaveLength(1);
+  await set([denied]);
+  expect(screen.queryByRole("button", { name: "Reload" })).toBeNull();
+});
+
+it("reports a first read that failed, because the thread may have a request", async () => {
+  owner([], false);
+  render(<ThreadSetup origin={origin} />);
+  expect(await screen.findByRole("button", { name: "Reload" })).toBeVisible();
 });

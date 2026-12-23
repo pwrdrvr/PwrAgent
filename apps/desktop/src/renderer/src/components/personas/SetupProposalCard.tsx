@@ -214,6 +214,8 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, onOp
             <button className={"button " + (resolving && (remedies.length || approvals.length) ? "button--secondary" : "button--primary")}
               disabled={busy} onClick={() => void refresh()}>
               {status === "partial" && !resolving ? "Propose remaining changes" : "Check again"}</button>}
+          {status === "denied" && proposal.closedAt !== undefined &&
+            <button className="button button--secondary" disabled={busy} onClick={() => void refresh()}>Check again</button>}
           {(needsInput || status === "partial" && proposal.closedAt === undefined) &&
             <button className="button button--secondary" disabled={busy} onClick={deny}>Close</button>}
           {status === "failed" && <>
@@ -366,7 +368,8 @@ function SetupList({ origin, onOpenThread, onOpenSettings, onFocusComposer }: {
       ...(settled ? { onDismiss: () => dismiss(key) } : {}),
     };
   }
-  if (!onOpenThread && !rows?.length && !state.error) return null;
+  // A failed read matters here only if this thread may have a request.
+  if (!onOpenThread && !rows?.length && (rows || !state.error)) return null;
   return (
     <section ref={list} className={onOpenThread ? "persona-panel" : "persona-inline"}
       aria-label={onOpenThread ? "Approvals" : "Thread setup"}>

@@ -23,8 +23,9 @@ export function setupReceiptKey(p: SetupProposal) {
 
 /**
  * What a thread keeps beside its composer, newest first. Asking again for the
- * same project replaces an earlier refusal or expiry that changed nothing.
- * Approvals still lists those.
+ * same project replaces an earlier refusal or expiry that changed nothing. An
+ * approved attempt may have saved something, whatever it ended as. Approvals
+ * still lists those.
  */
 export function threadSetupRows(proposals: SetupProposal[], origin: TaskThread, dismissed: ReadonlySet<string>) {
   const requested = new Set<string>();
@@ -36,6 +37,7 @@ export function threadSetupRows(proposals: SetupProposal[], origin: TaskThread, 
       requested.add(projectKey);
       if (!setupSettled(p)) return true;
       if (replaced && (p.status === "denied" || p.status === "expired") && !p.applied
+        && !p.approvedGrants.length && !p.outcome
         && !p.deliveryFailed && !p.deliveryUncertain && !p.bootstrapUncertain) return false;
       return !dismissed.has(setupReceiptKey(p));
     });

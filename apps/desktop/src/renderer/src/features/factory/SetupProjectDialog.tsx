@@ -47,7 +47,7 @@ export default function SetupProjectDialog({ api, projectKey, label, path, onSav
     }}>
       <div ref={dialogRef} className="setup-project-dialog" role="dialog" aria-modal="true" aria-labelledby={titleId}>
         <header>
-          <h2 id={titleId}>Models and costs</h2>
+          <h2 id={titleId}>Project setup</h2>
           <button type="button" className="button button--ghost persona-icon-button" aria-label="Close project setup"
             onClick={close}><CloseIcon size={15} /></button>
         </header>

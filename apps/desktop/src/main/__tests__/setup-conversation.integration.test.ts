@@ -243,3 +243,45 @@ it("marks a thread for approval only while its request holds a change the operat
     removeTempStateDbDir(tempDir);
   }
 });
+
+it.each([
+  ["pending", []], ["blocked", ["semi_auto"]], ["blocked", ["semi_auto", "open_ready_pr"]],
+] as const)("reads an unattended %s request again when it expires, with %j held", async (status, held) => {
+  const { dbPath, tempDir } = createTempStateDb("setup-expiry-timer-");
+  const db = StateDb.open(dbPath);
+  const registry = createDesktopBackendRegistry({
+    codexClient: new MockBackendClient({ threads: [] }), overlayStore: new SqliteOverlayStore(db), threadTitleGenerationService: null,
+  });
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  try {
+    const expiresAt = Date.now() + 60_000;
+    // The owner settles an overdue request, and tells its thread, only when it is read.
+    let settled = false;
+    const row: SetupProposal = {
+      id: "setup", version: 1, origin: { backend: "codex", threadId: "origin" }, agent: null, createdAt: 1, expiresAt, status,
+      approvedGrants: [],
+      plan: {
+        projectKey: "directory:/fixture", instanceId: "fixture", revision: "1", head: "a", changes: [],
+        requiredGrants: ["semi_auto", "open_ready_pr"], prerequisites: held.map((grant) => ({ grant, reason: "Missing" })),
+      },
+    };
+    registry.setupProposalOperator = {
+      subscribe: () => () => {},
+      list: async () => {
+        settled ||= Date.now() >= expiresAt;
+        return [settled ? { ...row, status: "expired" } : row];
+      },
+      decide: async () => { throw new Error("Nothing decides in this test."); },
+    } satisfies SetupProposalOperator;
+    await vi.advanceTimersByTimeAsync(59_000);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(settled).toBe(true);
+  } finally {
+    vi.useRealTimers();
+    registry.setupProposalOperator = undefined;
+    await registry.close();
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
