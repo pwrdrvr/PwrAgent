@@ -718,14 +718,8 @@ function bindTurnPorts(desktop: DesktopEngineServices): DesktopPlatformServices[
     },
     decide: request => requireFn(backend.submitServerRequest)(request),
     guardian: request => requireFn(backend.approveGuardianDeniedAction)(request),
-    async continueEnvironment({ backend: b, threadId }) {
-      await requireFn(backend.continueThreadEnvironmentStartup)({ backend: b, threadId } as unknown as Parameters<NonNullable<FederationBackendOperations["continueThreadEnvironmentStartup"]>>[0]);
-      return true;
-    },
-    async acknowledgeEnvironment({ backend: b, threadId }) {
-      await requireFn(backend.acknowledgeThreadEnvironmentFailure)({ backend: b, threadId } as unknown as Parameters<NonNullable<FederationBackendOperations["acknowledgeThreadEnvironmentFailure"]>>[0]);
-      return true;
-    },
+    continueEnvironment: request => requireFn(backend.continueThreadEnvironmentStartup)(request),
+    acknowledgeEnvironment: request => requireFn(backend.acknowledgeThreadEnvironmentFailure)(request),
     async dependency({ backend: b, threadId, action, edge }, caller) {
       const manage = requireFn(backend.manageThreadDependencies);
       if (action === "remove") {

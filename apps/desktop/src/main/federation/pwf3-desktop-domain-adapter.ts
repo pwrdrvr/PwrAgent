@@ -592,13 +592,18 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
       await registry.setThreadMcpConnections({ ...local(thread), connectionIds: connections });
       return completed;
     },
-    async environmentRun(thread, { actionId }) {
-      await registry.runCodexEnvironmentAction({ ...local(thread), actionId });
-      return completed;
+    async environmentRun(thread, { actionId, environmentRequest }) {
+      const environmentResult = omitUndefinedFields(await registry.runCodexEnvironmentAction({
+        ...local(thread), actionId, ...environmentRequest,
+      }));
+      return environmentRequest ? { ...completed, result: { revision: revision(environmentResult), environmentResult } } : completed;
     },
-    async environmentSet(thread, { environmentId }) {
-      await registry.setCodexThreadEnvironment({ ...local(thread), environmentId });
-      return completed;
+    async environmentSet(thread, { environmentId, environmentRequest }) {
+      const environmentResult = omitUndefinedFields(await registry.setCodexThreadEnvironment({
+        ...local(thread), ...(!environmentRequest?.clear && { environmentId }),
+        ...(environmentRequest?.actionId && { actionId: environmentRequest.actionId }),
+      }));
+      return environmentRequest ? { ...completed, result: { revision: revision(environmentResult), environmentResult } } : completed;
     },
     async turnInterrupt(thread, { expectedTurnId }) {
       const target = local(thread);
@@ -952,6 +957,11 @@ function check(options: DesktopDomainOptions, context: OwnerContext, request: Re
   }
   if ("typedInput" in request) {
     const input = request.typedInput;
+    if (request.tag === "environment.continue" && request.typedInput.environmentRequest?.fallbackTurn) {
+      const fallback = request.typedInput.environmentRequest.fallbackTurn;
+      if (context.callerNamespace || (context.grants & 7n) !== 7n || !caps.includes("turn_control")
+        || fallback.executionMode === "full-access" || fallback.sandbox !== undefined || fallback.approvalPolicy !== undefined) deny();
+    }
     if (request.tag === "turn.start") {
       const m = request.typedInput;
       const bounds = m.boundedStart;

@@ -168,8 +168,8 @@ export interface DesktopPlatformServices extends DesktopServices {
     agent(agentId: string, caller: Write): NavigationLaunchpadAgent | undefined;
     decide: BackendOperation<"submitServerRequest">;
     guardian: BackendOperation<"approveGuardianDeniedAction">;
-    continueEnvironment: ThreadChange<"environment.continue">;
-    acknowledgeEnvironment: ThreadChange<"environment.acknowledge">;
+    continueEnvironment: BackendOperation<"continueThreadEnvironmentStartup">;
+    acknowledgeEnvironment: BackendOperation<"acknowledgeThreadEnvironmentFailure">;
     dependency: ThreadChange<"dependency.write">;
   };
   git: {
@@ -1058,10 +1058,31 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       const { approved } = await turns.guardian({ ...thread, event: i.event });
       return { ...completed, result: { revision: revision(approved), approved } };
     },
-    environmentContinue: (t, i, c, w) => confirm(turns.continueEnvironment({ ...local(t), ...i }, { ...c, ...w })),
-    environmentAcknowledge: (t, i, c, w) => confirm(turns.acknowledgeEnvironment({ ...local(t), ...i }, { ...c, ...w })),
+    async environmentContinue(t, { environmentRequest }) {
+      const fallback = environmentRequest?.fallbackTurn;
+      const { clearInstructions, ...settings } = fallback ?? {};
+      const { scheduledAction, ...result } = await turns.continueEnvironment({
+        ...local(t), ...(fallback && { fallbackTurn: {
+          ...settings, input: fallback.input, ...(clearInstructions && fallback.collaborationMode && { collaborationMode: {
+            mode: fallback.collaborationMode.mode, settings: { ...fallback.collaborationMode.settings, developerInstructions: null },
+          } }),
+        } }),
+      });
+      const environmentResult = omitUndefinedFields({ ...result, ...(scheduledAction && { scheduledActionId: scheduledAction.id }) });
+      return environmentRequest ? { ...completed, result: { revision: revision(environmentResult), environmentResult } } : completed;
+    },
+    async environmentAcknowledge(t, { environmentRequest }) {
+      const environmentResult = await turns.acknowledgeEnvironment({ ...local(t), ...environmentRequest });
+      return environmentRequest ? { ...completed, result: { revision: revision(environmentResult), environmentResult } } : completed;
+    },
     async environmentStop(t, i) {
       const thread = local(t);
+      if (i.environmentRequest) {
+        const environmentResult = omitUndefinedFields(await registry.stopCodexEnvironmentAction({
+          ...thread, runId: i.actionId, mode: i.environmentRequest.mode,
+        }));
+        return { ...completed, result: { revision: revision(environmentResult), environmentResult } };
+      }
       const overlay = await d.overlay.getThreadOverlayState(thread);
       const runs = readCodexEnvironmentActionRuns(overlay?.codexEnvironmentRuntime)
         .filter(run => run.actionId === i.actionId && run.status === "started");

@@ -3518,36 +3518,63 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async continueThreadEnvironmentStartup(request: Input<"continueThreadEnvironmentStartup">) {
     const client = this.native();
     if (!client) return super.continueThreadEnvironmentStartup(request);
-    await confirmed(client, { ...admission(client), tag: "environment.continue", target: identity(request), typedInput: { actionId: "startup" } });
-    return {} as Awaited<ReturnType<Backend["continueThreadEnvironmentStartup"]>>;
+    const { collaborationMode, ...settings } = request.fallbackTurn ?? {};
+    const { developerInstructions, ...options } = collaborationMode?.settings ?? {};
+    const fallbackTurn = request.fallbackTurn && {
+      ...settings, ...(collaborationMode && { collaborationMode: {
+        mode: collaborationMode.mode, ...(collaborationMode.settings && { settings: {
+          ...options, ...(developerInstructions != null && { developerInstructions }),
+        } }),
+      } }),
+      ...(developerInstructions === null && { clearInstructions: true as const }),
+      input: request.fallbackTurn.input.map(item => {
+        if (item.type !== "text") throw new CommandError(E.ERR_SCOPE_DENIED);
+        return { type: item.type, text: item.text };
+      }),
+    };
+    const receipt = await confirmed(client, { ...admission(client), tag: "environment.continue", target: identity(request),
+      typedInput: { actionId: "startup", environmentRequest: fallbackTurn ? { fallbackTurn } : {} } });
+    if (receipt.tag !== "environment.continue" || !receipt.result?.environmentResult) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    const { scheduledActionId, ...result } = receipt.result.environmentResult;
+    return scheduledActionId ? { ...result, scheduledAction: (await readAction(client, scheduledActionId)).action } : result;
   }
 
   override async acknowledgeThreadEnvironmentFailure(request: Input<"acknowledgeThreadEnvironmentFailure">) {
     const client = this.native();
     if (!client) return super.acknowledgeThreadEnvironmentFailure(request);
-    await confirmed(client, { ...admission(client), tag: "environment.acknowledge", target: { backend: request.backend ?? "codex", threadId: request.threadId }, typedInput: { actionId: "failure" } });
-    return {} as Awaited<ReturnType<Backend["acknowledgeThreadEnvironmentFailure"]>>;
+    const receipt = await confirmed(client, { ...admission(client), tag: "environment.acknowledge", target: { backend: request.backend ?? "codex", threadId: request.threadId },
+      typedInput: { actionId: "failure", environmentRequest: request.acknowledgedAt === undefined ? {} : { acknowledgedAt: request.acknowledgedAt } } });
+    if (receipt.tag !== "environment.acknowledge" || !receipt.result?.environmentResult) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return receipt.result.environmentResult;
   }
 
   override async runCodexEnvironmentAction(request: Input<"runCodexEnvironmentAction">) {
     const client = this.native();
     if (!client) return super.runCodexEnvironmentAction(request);
-    await confirmed(client, { ...admission(client), tag: "environment.run", target: identity(request), typedInput: { actionId: request.actionId } });
-    return {} as Awaited<ReturnType<Backend["runCodexEnvironmentAction"]>>;
+    const receipt = await confirmed(client, { ...admission(client), tag: "environment.run", target: identity(request),
+      typedInput: { actionId: request.actionId, environmentRequest: request.cwd ? { cwd: request.cwd } : {} } });
+    if (receipt.tag !== "environment.run" || !receipt.result?.environmentResult) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return receipt.result.environmentResult;
   }
 
   override async stopCodexEnvironmentAction(request: Input<"stopCodexEnvironmentAction">) {
     const client = this.native();
     if (!client) return super.stopCodexEnvironmentAction(request);
-    await confirmed(client, { ...admission(client), tag: "environment.stop", target: identity(request), typedInput: { actionId: request.runId } });
-    return {} as Awaited<ReturnType<Backend["stopCodexEnvironmentAction"]>>;
+    const receipt = await confirmed(client, { ...admission(client), tag: "environment.stop", target: identity(request),
+      typedInput: { actionId: request.runId, environmentRequest: { mode: request.mode } } });
+    if (receipt.tag !== "environment.stop" || !receipt.result?.environmentResult) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return receipt.result.environmentResult;
   }
 
   override async setCodexThreadEnvironment(request: Input<"setCodexThreadEnvironment">) {
     const client = this.native();
     if (!client) return super.setCodexThreadEnvironment(request);
-    await confirmed(client, { ...admission(client), tag: "environment.set", target: identity(request), typedInput: { environmentId: request.environmentId ?? "" } });
-    return {} as Awaited<ReturnType<Backend["setCodexThreadEnvironment"]>>;
+    const receipt = await confirmed(client, { ...admission(client), tag: "environment.set", target: identity(request),
+      typedInput: { environmentId: request.environmentId ?? "clear", environmentRequest: {
+        clear: request.environmentId === undefined, ...(request.actionId && { actionId: request.actionId }),
+      } } });
+    if (receipt.tag !== "environment.set" || !receipt.result?.environmentResult) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return receipt.result.environmentResult;
   }
 
   override async ensureDirectoryLaunchpad(request: Input<"ensureDirectoryLaunchpad">) {

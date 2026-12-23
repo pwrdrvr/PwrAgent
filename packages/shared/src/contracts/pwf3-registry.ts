@@ -1069,6 +1069,15 @@ function buildCommands() {
   });
   const request = row({ requestId: id });
   const action = row({ actionId: id });
+  const environmentRunResult = row({ revision, environmentResult: opt(row({
+    backend: nativeBackend, threadId: id, codexEnvironmentRuntime: runtime,
+  })) });
+  const fallbackTurn = row({
+    ...execution, queueEntryId: opt(id), model: opt(id), clientUserMessageId: opt(id), reviewFix: opt(bool),
+    reasoningSummary: opt(one("auto", "concise", "detailed", "none")),
+    collaborationMode: opt(collaborationMode), clearInstructions: opt(lit(true)), acpRuntime: opt(acpRuntime),
+    input: array(row({ type: lit("text"), text: body }), 128, 1),
+  });
   const setting = row({ name: id, value: union(id, bool, u32) });
   const order = row({ threads: array(threadKey, 200), revision });
   const binding = { lease: id, streamId: bindingId };
@@ -1220,11 +1229,21 @@ function buildCommands() {
       row({ revision, answered: opt(row({ ...controlled, turnId: opt(id) })) })),
     "approval.guardian": operate(threadKey, row({ ...approval, event: opt(approvalEvidence) }),
       row({ revision, approved: opt(bool) })),
-    "environment.continue": operate(threadKey, action),
-    "environment.acknowledge": operate(threadKey, action),
-    "environment.run": operate(threadKey, action),
-    "environment.stop": operate(threadKey, action),
-    "environment.set": manage(threadKey, row({ environmentId: id })),
+    "environment.continue": operate(threadKey, row({ actionId: id, environmentRequest: opt(row({ fallbackTurn: opt(fallbackTurn) })) }),
+      row({ revision, environmentResult: opt(row({
+        backend: nativeBackend, threadId: id, turnId: opt(id),
+        scheduledActionId: opt(id),
+        turnStartFailure: opt(row({ message: body, phase: one("turn", "review") })),
+      })) })),
+    "environment.acknowledge": operate(threadKey, row({ actionId: id, environmentRequest: opt(row({ acknowledgedAt: opt(u53) })) }),
+      row({ revision, environmentResult: opt(row({ backend: nativeBackend, threadId: id, acknowledged: bool })) })),
+    "environment.run": operate(threadKey, row({ actionId: id, environmentRequest: opt(row({ cwd: opt(text(4096, 1)) })) }), environmentRunResult),
+    "environment.stop": operate(threadKey, row({ actionId: id, environmentRequest: opt(row({ mode: one("stop", "terminate") })) }), environmentRunResult),
+    "environment.set": manage(threadKey, row({
+      environmentId: id, environmentRequest: opt(row({ clear: bool, actionId: opt(id) })),
+    }), row({ revision, environmentResult: opt(row({
+      backend: nativeBackend, threadId: id, codexEnvironmentRuntime: opt(runtime),
+    })) })),
     "launchpad.ensure": manage(directory, empty),
     "directory.attach": manage(threadKey, directory),
     "directory.detach": manage(threadKey, directory),
@@ -1781,6 +1800,11 @@ function buildRegistry() {
       if (tag === "turn.control" && "operation" in v.typedInput) {
         return { profileVersion: 5, requiredGrantScopes: attached(v.typedInput) ? mask | 512n : mask };
       }
+      if ("environmentRequest" in v.typedInput && v.typedInput.environmentRequest && "fallbackTurn" in v.typedInput.environmentRequest
+        && v.typedInput.environmentRequest.fallbackTurn) {
+        return { profileVersion: 5, requiredGrantScopes: 7n };
+      }
+      if ("environmentRequest" in v.typedInput) return { profileVersion: 5 };
       if ((tag === "runtime.option" && "source" in v.typedInput)
         || (tag === "approval.decide" && "answer" in v.typedInput)
         || (tag === "approval.guardian" && "event" in v.typedInput)
