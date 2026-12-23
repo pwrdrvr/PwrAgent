@@ -270,7 +270,7 @@ importers:
         version: 8.4.4(@types/node@24.19.5)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.16)(yaml@2.9.1)
       vitest:
         specifier: ^5.0.1
-        version: 5.1.2(@opentelemetry/api@1.9.1)(@types/node@24.19.5)(jsdom@31.3.0(patch_hash=765e4435671a0f72f7a5fef0226ebe6279d673ed027e89baf32254c5e9fba616)(@napi-rs/canvas@1.2.1)(@noble/hashes@1.8.0))(vite@8.4.4(@types/node@24.19.5)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.16)(yaml@2.9.1))
+        version: 5.1.2(@opentelemetry/api@1.10.0)(@types/node@24.19.5)(jsdom@31.3.0(patch_hash=765e4435671a0f72f7a5fef0226ebe6279d673ed027e89baf32254c5e9fba616)(@napi-rs/canvas@1.2.1)(@noble/hashes@1.8.0))(vite@8.4.4(@types/node@24.19.5)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.16)(yaml@2.9.1))
       yaml:
         specifier: 2.9.1
         version: 2.9.1
@@ -310,6 +310,30 @@ importers:
       '@octokit/graphql':
         specifier: ^9.0.3
         version: 9.0.6
+      '@opentelemetry/api':
+        specifier: 1.10.0
+        version: 1.10.0
+      '@opentelemetry/core':
+        specifier: 3.2.0
+        version: 3.2.0(@opentelemetry/api@1.10.0)
+      '@opentelemetry/otlp-exporter-base':
+        specifier: 0.303.0
+        version: 0.303.0(@opentelemetry/api@1.10.0)
+      '@opentelemetry/otlp-transformer':
+        specifier: 0.303.0
+        version: 0.303.0(@opentelemetry/api@1.10.0)
+      '@opentelemetry/resources':
+        specifier: 3.2.0
+        version: 3.2.0(@opentelemetry/api@1.10.0)
+      '@opentelemetry/sdk-logs':
+        specifier: 3.2.0
+        version: 3.2.0(@opentelemetry/api@1.10.0)
+      '@opentelemetry/sdk-metrics':
+        specifier: 3.2.0
+        version: 3.2.0(@opentelemetry/api@1.10.0)
+      '@opentelemetry/sdk-trace':
+        specifier: 3.2.0
+        version: 3.2.0(@opentelemetry/api@1.10.0)
       '@peculiar/asn1-schema':
         specifier: 3.1.1
         version: 3.1.1(asn1js@4.1.0)
@@ -562,7 +586,7 @@ importers:
         version: 1.63.0
       '@testing-library/jest-dom':
         specifier: ^7.0.0
-        version: 7.0.1(@testing-library/dom@10.4.1)(vitest@5.1.2(@opentelemetry/api@1.9.1)(@types/node@24.19.5)(jsdom@31.3.0(patch_hash=765e4435671a0f72f7a5fef0226ebe6279d673ed027e89baf32254c5e9fba616)(@napi-rs/canvas@1.2.1)(@noble/hashes@1.8.0))(vite@8.4.4(@types/node@24.19.5)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.16)(yaml@2.9.1)))
+        version: 7.0.1(@testing-library/dom@10.4.1)(vitest@5.1.2(@opentelemetry/api@1.10.0)(@types/node@24.19.5)(jsdom@31.3.0(patch_hash=765e4435671a0f72f7a5fef0226ebe6279d673ed027e89baf32254c5e9fba616)(@napi-rs/canvas@1.2.1)(@noble/hashes@1.8.0))(vite@8.4.4(@types/node@24.19.5)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.16)(yaml@2.9.1)))
       '@testing-library/react':
         specifier: ^16.3.2
         version: 16.3.3(@testing-library/dom@10.4.1)(@types/react-dom@19.3.0(@types/react@19.3.4))(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
@@ -683,7 +707,7 @@ importers:
     devDependencies:
       vitest:
         specifier: ^5.0.1
-        version: 5.1.2(@opentelemetry/api@1.9.1)(@types/node@24.19.5)(jsdom@31.3.0(patch_hash=765e4435671a0f72f7a5fef0226ebe6279d673ed027e89baf32254c5e9fba616)(@napi-rs/canvas@1.2.1)(@noble/hashes@1.8.0))(vite@8.4.4(@types/node@24.19.5)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.16)(yaml@2.9.1))
+        version: 5.1.2(@opentelemetry/api@1.10.0)(@types/node@24.19.5)(jsdom@31.3.0(patch_hash=765e4435671a0f72f7a5fef0226ebe6279d673ed027e89baf32254c5e9fba616)(@napi-rs/canvas@1.2.1)(@noble/hashes@1.8.0))(vite@8.4.4(@types/node@24.19.5)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.16)(yaml@2.9.1))
 
   packages/messaging/providers/feishu:
     dependencies:
@@ -696,7 +720,7 @@ importers:
     devDependencies:
       vitest:
         specifier: ^5.0.1
-        version: 5.1.2(@opentelemetry/api@1.9.1)(@types/node@24.19.5)(jsdom@31.3.0(patch_hash=765e4435671a0f72f7a5fef0226ebe6279d673ed027e89baf32254c5e9fba616)(@napi-rs/canvas@1.2.1)(@noble/hashes@1.8.0))(vite@8.4.4(@types/node@24.19.5)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.16)(yaml@2.9.1))
+        version: 5.1.2(@opentelemetry/api@1.10.0)(@types/node@24.19.5)(jsdom@31.3.0(patch_hash=765e4435671a0f72f7a5fef0226ebe6279d673ed027e89baf32254c5e9fba616)(@napi-rs/canvas@1.2.1)(@noble/hashes@1.8.0))(vite@8.4.4(@types/node@24.19.5)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.16)(yaml@2.9.1))
 
   packages/messaging/providers/line:
     dependencies:
@@ -709,7 +733,7 @@ importers:
     devDependencies:
       vitest:
         specifier: ^5.0.1
-        version: 5.1.2(@opentelemetry/api@1.9.1)(@types/node@24.19.5)(jsdom@31.3.0(patch_hash=765e4435671a0f72f7a5fef0226ebe6279d673ed027e89baf32254c5e9fba616)(@napi-rs/canvas@1.2.1)(@noble/hashes@1.8.0))(vite@8.4.4(@types/node@24.19.5)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.16)(yaml@2.9.1))
+        version: 5.1.2(@opentelemetry/api@1.10.0)(@types/node@24.19.5)(jsdom@31.3.0(patch_hash=765e4435671a0f72f7a5fef0226ebe6279d673ed027e89baf32254c5e9fba616)(@napi-rs/canvas@1.2.1)(@noble/hashes@1.8.0))(vite@8.4.4(@types/node@24.19.5)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.16)(yaml@2.9.1))
 
   packages/messaging/providers/mattermost:
     dependencies:
@@ -722,7 +746,7 @@ importers:
     devDependencies:
       vitest:
         specifier: ^5.0.1
-        version: 5.1.2(@opentelemetry/api@1.9.1)(@types/node@24.19.5)(jsdom@31.3.0(patch_hash=765e4435671a0f72f7a5fef0226ebe6279d673ed027e89baf32254c5e9fba616)(@napi-rs/canvas@1.2.1)(@noble/hashes@1.8.0))(vite@8.4.4(@types/node@24.19.5)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.16)(yaml@2.9.1))
+        version: 5.1.2(@opentelemetry/api@1.10.0)(@types/node@24.19.5)(jsdom@31.3.0(patch_hash=765e4435671a0f72f7a5fef0226ebe6279d673ed027e89baf32254c5e9fba616)(@napi-rs/canvas@1.2.1)(@noble/hashes@1.8.0))(vite@8.4.4(@types/node@24.19.5)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.16)(yaml@2.9.1))
 
   packages/messaging/providers/slack:
     dependencies:
@@ -744,7 +768,7 @@ importers:
     devDependencies:
       vitest:
         specifier: ^5.0.1
-        version: 5.1.2(@opentelemetry/api@1.9.1)(@types/node@24.19.5)(jsdom@31.3.0(patch_hash=765e4435671a0f72f7a5fef0226ebe6279d673ed027e89baf32254c5e9fba616)(@napi-rs/canvas@1.2.1)(@noble/hashes@1.8.0))(vite@8.4.4(@types/node@24.19.5)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.16)(yaml@2.9.1))
+        version: 5.1.2(@opentelemetry/api@1.10.0)(@types/node@24.19.5)(jsdom@31.3.0(patch_hash=765e4435671a0f72f7a5fef0226ebe6279d673ed027e89baf32254c5e9fba616)(@napi-rs/canvas@1.2.1)(@noble/hashes@1.8.0))(vite@8.4.4(@types/node@24.19.5)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.16)(yaml@2.9.1))
 
   packages/messaging/providers/telegram:
     dependencies:
@@ -760,7 +784,7 @@ importers:
     devDependencies:
       vitest:
         specifier: ^5.0.1
-        version: 5.1.2(@opentelemetry/api@1.9.1)(@types/node@24.19.5)(jsdom@31.3.0(patch_hash=765e4435671a0f72f7a5fef0226ebe6279d673ed027e89baf32254c5e9fba616)(@napi-rs/canvas@1.2.1)(@noble/hashes@1.8.0))(vite@8.4.4(@types/node@24.19.5)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.16)(yaml@2.9.1))
+        version: 5.1.2(@opentelemetry/api@1.10.0)(@types/node@24.19.5)(jsdom@31.3.0(patch_hash=765e4435671a0f72f7a5fef0226ebe6279d673ed027e89baf32254c5e9fba616)(@napi-rs/canvas@1.2.1)(@noble/hashes@1.8.0))(vite@8.4.4(@types/node@24.19.5)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.16)(yaml@2.9.1))
 
   packages/owner-core:
     dependencies:
@@ -1594,9 +1618,55 @@ packages:
   '@octokit/types@18.0.0':
     resolution: {integrity: sha512-l6bAF43PNxkJp6g+W4PjoUSSkxHomXw2nOum5CTftJz1NlV3vu93NImgOYtLf6CbBUb5j+fiuzW0PPQ5JTSvZA==}
 
-  '@opentelemetry/api@1.9.1':
-    resolution: {integrity: sha512-gLyJlPHPZYdAk1JENA9LeHejZe1Ti77/pTeFm/nMXmQH/HFZlcS/O2XJB+L8fkbrNSqhdtlvjBVjxwUYanNH5Q==}
+  '@opentelemetry/api@1.10.0':
+    resolution: {integrity: sha512-lMkyes8iHrG+mk6WH7X70MdCLI2RS0FwNBY1PyQ8UemaijE2m5mv5A0Niy3HtbYTFrgkUEQjFMXmSAk2hQDuPQ==}
     engines: {node: '>=8.0.0'}
+
+  '@opentelemetry/core@3.2.0':
+    resolution: {integrity: sha512-Hh6syhhRVNkgHAnFbW8Hcw/To9OfPkPhJpM6YHLloVZA9qNpnhTozadMFZf0yk6rEea05vymb4zWHnZfYEi+Qg==}
+    engines: {node: '>=22.15.0'}
+    peerDependencies:
+      '@opentelemetry/api': '>=1.10.0 <1.11.0'
+
+  '@opentelemetry/otlp-exporter-base@0.303.0':
+    resolution: {integrity: sha512-K/gTSRau7NC3H7FTg0aY1mRNTMdwwhZtvoUCkDS2jv7EltRkDIrQHEfx3LRwZIOgvUQxXZEHGvbkWJKp7oLaoQ==}
+    engines: {node: '>=22.15.0'}
+    peerDependencies:
+      '@opentelemetry/api': ^1.10.0
+
+  '@opentelemetry/otlp-transformer@0.303.0':
+    resolution: {integrity: sha512-K+U69Hqx0dzgWo7Y1UhE3Y2W3JFAhO2kw++0eHcMMQNBBtooVf5RrvbwWfIrQV5iPitEQEBkp87eTMFz8bBwlA==}
+    engines: {node: '>=22.15.0'}
+    peerDependencies:
+      '@opentelemetry/api': '>=1.10.0 <1.11.0'
+
+  '@opentelemetry/resources@3.2.0':
+    resolution: {integrity: sha512-eMWIdtAd3Yu41Tk+a4dUJT8lq9jkfNZcvDPyml2cuwKDUUNUdlHeuGwX/TnEH7dxpfagHgideFrLK2D0ly+rEg==}
+    engines: {node: '>=22.15.0'}
+    peerDependencies:
+      '@opentelemetry/api': '>=1.10.0 <1.11.0'
+
+  '@opentelemetry/sdk-logs@3.2.0':
+    resolution: {integrity: sha512-bo2Z99Bpefm8m5h78kitE0LwM1wSvasZYBwteeVgLOyjIbmvrraKxOmDzd8eLa9lgEwH3n374MK/gBFeKUowdQ==}
+    engines: {node: '>=22.15.0'}
+    peerDependencies:
+      '@opentelemetry/api': '>=1.10.0 <1.11.0'
+
+  '@opentelemetry/sdk-metrics@3.2.0':
+    resolution: {integrity: sha512-dHwuqtMX6F+4FyaZ0PFuaD6NLWQICMb5bCxc4lq5y3Ho++NkK0+Do1NjPMh/ZzsBSJf5x9Y1rOmU2JiM2Gj3dQ==}
+    engines: {node: '>=22.15.0'}
+    peerDependencies:
+      '@opentelemetry/api': '>=1.10.0 <1.11.0'
+
+  '@opentelemetry/sdk-trace@3.2.0':
+    resolution: {integrity: sha512-l8haEKX6004e121EPakzaiifhpvhU0skl4/HMh+8BNfN1AWuswSZXMgFLXdjEvAbDnqrwMAKbDD1oRPlEp86NA==}
+    engines: {node: '>=22.15.0'}
+    peerDependencies:
+      '@opentelemetry/api': '>=1.10.0 <1.11.0'
+
+  '@opentelemetry/semantic-conventions@1.45.0':
+    resolution: {integrity: sha512-aOP45mbcOKbQVvFWfQmgoOPT8R2iwbbbgl83k4CujGV9BrJhFr3qG55MFpwFs4YLabpuW3HhzUY9eQxPlDqaZw==}
+    engines: {node: '>=14'}
 
   '@oxc-parser/binding-android-arm-eabi@0.163.0':
     resolution: {integrity: sha512-EdwShyRtcG63aI4BiCzFoqEE0HVCL11ppei8pXPyY16ZprCxVpSpG8sNQgImfv+HNrgw4MafQFnP/Y7JYfNnQw==}
@@ -7083,8 +7153,55 @@ snapshots:
     dependencies:
       '@octokit/openapi-types': 29.0.1
 
-  '@opentelemetry/api@1.9.1':
-    optional: true
+  '@opentelemetry/api@1.10.0': {}
+
+  '@opentelemetry/core@3.2.0(@opentelemetry/api@1.10.0)':
+    dependencies:
+      '@opentelemetry/api': 1.10.0
+      '@opentelemetry/semantic-conventions': 1.45.0
+
+  '@opentelemetry/otlp-exporter-base@0.303.0(@opentelemetry/api@1.10.0)':
+    dependencies:
+      '@opentelemetry/api': 1.10.0
+      '@opentelemetry/core': 3.2.0(@opentelemetry/api@1.10.0)
+      '@opentelemetry/otlp-transformer': 0.303.0(@opentelemetry/api@1.10.0)
+
+  '@opentelemetry/otlp-transformer@0.303.0(@opentelemetry/api@1.10.0)':
+    dependencies:
+      '@opentelemetry/api': 1.10.0
+      '@opentelemetry/core': 3.2.0(@opentelemetry/api@1.10.0)
+      '@opentelemetry/resources': 3.2.0(@opentelemetry/api@1.10.0)
+      '@opentelemetry/sdk-logs': 3.2.0(@opentelemetry/api@1.10.0)
+      '@opentelemetry/sdk-metrics': 3.2.0(@opentelemetry/api@1.10.0)
+      '@opentelemetry/sdk-trace': 3.2.0(@opentelemetry/api@1.10.0)
+
+  '@opentelemetry/resources@3.2.0(@opentelemetry/api@1.10.0)':
+    dependencies:
+      '@opentelemetry/api': 1.10.0
+      '@opentelemetry/core': 3.2.0(@opentelemetry/api@1.10.0)
+      '@opentelemetry/semantic-conventions': 1.45.0
+
+  '@opentelemetry/sdk-logs@3.2.0(@opentelemetry/api@1.10.0)':
+    dependencies:
+      '@opentelemetry/api': 1.10.0
+      '@opentelemetry/core': 3.2.0(@opentelemetry/api@1.10.0)
+      '@opentelemetry/resources': 3.2.0(@opentelemetry/api@1.10.0)
+      '@opentelemetry/semantic-conventions': 1.45.0
+
+  '@opentelemetry/sdk-metrics@3.2.0(@opentelemetry/api@1.10.0)':
+    dependencies:
+      '@opentelemetry/api': 1.10.0
+      '@opentelemetry/core': 3.2.0(@opentelemetry/api@1.10.0)
+      '@opentelemetry/resources': 3.2.0(@opentelemetry/api@1.10.0)
+
+  '@opentelemetry/sdk-trace@3.2.0(@opentelemetry/api@1.10.0)':
+    dependencies:
+      '@opentelemetry/api': 1.10.0
+      '@opentelemetry/core': 3.2.0(@opentelemetry/api@1.10.0)
+      '@opentelemetry/resources': 3.2.0(@opentelemetry/api@1.10.0)
+      '@opentelemetry/semantic-conventions': 1.45.0
+
+  '@opentelemetry/semantic-conventions@1.45.0': {}
 
   '@oxc-parser/binding-android-arm-eabi@0.163.0':
     optional: true
@@ -7626,7 +7743,7 @@ snapshots:
       picocolors: 1.1.1
       pretty-format: 27.5.1
 
-  '@testing-library/jest-dom@7.0.1(@testing-library/dom@10.4.1)(vitest@5.1.2(@opentelemetry/api@1.9.1)(@types/node@24.19.5)(jsdom@31.3.0(patch_hash=765e4435671a0f72f7a5fef0226ebe6279d673ed027e89baf32254c5e9fba616)(@napi-rs/canvas@1.2.1)(@noble/hashes@1.8.0))(vite@8.4.4(@types/node@24.19.5)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.16)(yaml@2.9.1)))':
+  '@testing-library/jest-dom@7.0.1(@testing-library/dom@10.4.1)(vitest@5.1.2(@opentelemetry/api@1.10.0)(@types/node@24.19.5)(jsdom@31.3.0(patch_hash=765e4435671a0f72f7a5fef0226ebe6279d673ed027e89baf32254c5e9fba616)(@napi-rs/canvas@1.2.1)(@noble/hashes@1.8.0))(vite@8.4.4(@types/node@24.19.5)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.16)(yaml@2.9.1)))':
     dependencies:
       '@adobe/css-tools': 4.5.0
       '@testing-library/dom': 10.4.1
@@ -7636,7 +7753,7 @@ snapshots:
       picocolors: 1.1.1
       redent: 3.0.0
     optionalDependencies:
-      vitest: 5.1.2(@opentelemetry/api@1.9.1)(@types/node@24.19.5)(jsdom@31.3.0(patch_hash=765e4435671a0f72f7a5fef0226ebe6279d673ed027e89baf32254c5e9fba616)(@napi-rs/canvas@1.2.1)(@noble/hashes@1.8.0))(vite@8.4.4(@types/node@24.19.5)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.16)(yaml@2.9.1))
+      vitest: 5.1.2(@opentelemetry/api@1.10.0)(@types/node@24.19.5)(jsdom@31.3.0(patch_hash=765e4435671a0f72f7a5fef0226ebe6279d673ed027e89baf32254c5e9fba616)(@napi-rs/canvas@1.2.1)(@noble/hashes@1.8.0))(vite@8.4.4(@types/node@24.19.5)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.16)(yaml@2.9.1))
 
   '@testing-library/react@16.3.3(@testing-library/dom@10.4.1)(@types/react-dom@19.3.0(@types/react@19.3.4))(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
     dependencies:
@@ -12159,7 +12276,7 @@ snapshots:
       tsx: 4.23.16
       yaml: 2.9.1
 
-  vitest@5.1.2(@opentelemetry/api@1.9.1)(@types/node@24.19.5)(jsdom@31.3.0(patch_hash=765e4435671a0f72f7a5fef0226ebe6279d673ed027e89baf32254c5e9fba616)(@napi-rs/canvas@1.2.1)(@noble/hashes@1.8.0))(vite@8.4.4(@types/node@24.19.5)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.16)(yaml@2.9.1)):
+  vitest@5.1.2(@opentelemetry/api@1.10.0)(@types/node@24.19.5)(jsdom@31.3.0(patch_hash=765e4435671a0f72f7a5fef0226ebe6279d673ed027e89baf32254c5e9fba616)(@napi-rs/canvas@1.2.1)(@noble/hashes@1.8.0))(vite@8.4.4(@types/node@24.19.5)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.16)(yaml@2.9.1)):
     dependencies:
       '@types/chai': 5.2.3
       '@vitest/mocker': 5.1.2(vite@8.4.4(@types/node@24.19.5)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.16)(yaml@2.9.1))
@@ -12176,7 +12293,7 @@ snapshots:
       vite: 8.4.4(@types/node@24.19.5)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.16)(yaml@2.9.1)
       why-is-node-running: 3.2.1
     optionalDependencies:
-      '@opentelemetry/api': 1.9.1
+      '@opentelemetry/api': 1.10.0
       '@types/node': 24.19.5
       jsdom: 31.3.0(patch_hash=765e4435671a0f72f7a5fef0226ebe6279d673ed027e89baf32254c5e9fba616)(@napi-rs/canvas@1.2.1)(@noble/hashes@1.8.0)
     transitivePeerDependencies:

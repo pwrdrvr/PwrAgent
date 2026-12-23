@@ -27,6 +27,7 @@ import {
   type OtlpLogsPayload,
   type OtlpMetricsPayload,
 } from "../federation/pwf3-otlp-exporter";
+import { drainSchedulerUntil } from "./helpers/dst-kit";
 
 function extractSumTotal(payload: OtlpMetricsPayload, metricName: string): number {
   const metric = payload.resourceMetrics[0].scopeMetrics[0].metrics.find(
@@ -70,7 +71,11 @@ describe("DST: Pwf3OtlpExporter async races, clock jumps, and collector faults",
             frameType: "RPC_REQ",
             wireBytes: sizes[0],
           });
-          const firstFlush = exporter.flush();
+          let firstDone = false;
+          const firstFlush = exporter.flush().then((ok) => {
+            firstDone = true;
+            return ok;
+          });
           for (const bytes of sizes.slice(1)) {
             scheduler.schedule(Promise.resolve()).then(() => {
               wallMs += 5;
@@ -86,14 +91,18 @@ describe("DST: Pwf3OtlpExporter async races, clock jumps, and collector faults",
             });
           }
 
-          await scheduler.waitAll();
+          await drainSchedulerUntil(scheduler, () => firstDone && scheduler.count() === 0);
           await firstFlush;
 
           // Final drain flush after all concurrent writes settled must observe the full total.
           wallMs += 2_000;
           monoMs += 2_000;
-          const drainPromise = exporter.flush();
-          await scheduler.waitAll();
+          let drainDone = false;
+          const drainPromise = exporter.flush().then((ok) => {
+            drainDone = true;
+            return ok;
+          });
+          await drainSchedulerUntil(scheduler, () => drainDone && scheduler.count() === 0);
           await drainPromise;
 
           const expectedTotal = sizes.reduce((a, b) => a + b, 0);
@@ -155,12 +164,14 @@ describe("DST: Pwf3OtlpExporter async races, clock jumps, and collector faults",
 
   it("does not launch /v1/logs after stop() is called while /v1/metrics is in flight", async () => {
     const urls: string[] = [];
+    const metricsStarted = Promise.withResolvers<void>();
     const metricsGate = Promise.withResolvers<void>();
     const exporter = new Pwf3OtlpExporter({
       endpoint: "http://127.0.0.1:4318",
       fetchImpl: async (url) => {
         urls.push(url);
         if (url.endsWith("/v1/metrics")) {
+          metricsStarted.resolve();
           await metricsGate.promise;
         }
         return { ok: true, status: 200 };
@@ -182,6 +193,7 @@ describe("DST: Pwf3OtlpExporter async races, clock jumps, and collector faults",
     });
 
     const flushPromise = exporter.flush();
+    await metricsStarted.promise;
     exporter.stop();
     metricsGate.resolve();
     await flushPromise;
@@ -189,7 +201,7 @@ describe("DST: Pwf3OtlpExporter async races, clock jumps, and collector faults",
     expect(urls).toEqual(["http://127.0.0.1:4318/v1/metrics"]);
   });
 
-  it("never poisons cumulative OTLP counters with NaN or Infinity inputs", () => {
+  it("never poisons cumulative OTLP counters with NaN or Infinity inputs", async () => {
     const exporter = new Pwf3OtlpExporter({
       endpoint: "http://127.0.0.1:4318",
       now: () => 1_700_000_000_000,
@@ -213,7 +225,7 @@ describe("DST: Pwf3OtlpExporter async races, clock jumps, and collector faults",
       uncompressedBytes: 256,
     });
 
-    const payload = exporter.buildMetricsPayload(1_700_000_001_000);
+    const payload = await exporter.collectMetricsPayload();
     expect(extractSumTotal(payload, "pwragent.federation.wire.bytes")).toBe(128);
     expect(extractSumTotal(payload, "pwragent.federation.uncompressed.bytes")).toBe(256);
     expect(JSON.stringify(payload)).not.toContain("NaN");
@@ -222,7 +234,7 @@ describe("DST: Pwf3OtlpExporter async races, clock jumps, and collector faults",
 });
 
 describe("Scaling Audit: bounded OTLP cardinality and linear telemetry snapshots", () => {
-  it("caps ALL OTLP metric maps at <= 513 series across n=250, 2n=500, 4n=1000 hostile dimensions", () => {
+  it("caps ALL OTLP metric maps at <= 513 series across n=250, 2n=500, 4n=1000 hostile dimensions", async () => {
     const countsByScale: number[] = [];
     for (const n of [250, 500, 1_000]) {
       const exporter = new Pwf3OtlpExporter({
@@ -256,7 +268,7 @@ describe("Scaling Audit: bounded OTLP cardinality and linear telemetry snapshots
           surface: `surface-${i}`,
         });
       }
-      const metrics = exporter.buildMetricsPayload().resourceMetrics[0].scopeMetrics[0].metrics;
+      const metrics = (await exporter.collectMetricsPayload()).resourceMetrics[0].scopeMetrics[0].metrics;
       let maxPoints = 0;
       for (const metric of metrics) {
         const points =

@@ -235,9 +235,9 @@ describe("PWF3 OTLP/HTTP JSON payload and collector-down resilience", () => {
     expect(exporter.status().exportedBatches).toBe(1);
   });
 
-  it("property: bounds series cardinality and log queue under high-cardinality hostile inputs", () => {
-    fc.assert(
-      fc.property(
+  it("property: bounds series cardinality and log queue under high-cardinality hostile inputs", async () => {
+    await fc.assert(
+      fc.asyncProperty(
         fc.array(
           fc.record({
             peerId: fc.string({ minLength: 1, maxLength: 200 }),
@@ -246,7 +246,7 @@ describe("PWF3 OTLP/HTTP JSON payload and collector-down resilience", () => {
           }),
           { minLength: 600, maxLength: 620, size: "max" },
         ),
-        (events) => {
+        async (events) => {
           const exporter = new Pwf3OtlpExporter({
             endpoint: "http://127.0.0.1:4318",
             now: () => 1_700_000_000_000,
@@ -268,7 +268,7 @@ describe("PWF3 OTLP/HTTP JSON payload and collector-down resilience", () => {
               attributes: { "peer.id": event.peerId },
             });
           }
-          const payload = exporter.buildMetricsPayload();
+          const payload = await exporter.collectMetricsPayload();
           const metrics = payload.resourceMetrics[0].scopeMetrics[0].metrics;
           for (const metric of metrics) {
             const points =

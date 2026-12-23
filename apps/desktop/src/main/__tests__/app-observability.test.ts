@@ -80,7 +80,7 @@ it("links nested work across awaits while keeping refresh results and reasons pr
   expect(JSON.stringify(bodies)).not.toContain("private");
 });
 
-it("sums live window gauges and retains cumulative counts after a window closes", () => {
+it("sums live window gauges and retains cumulative counts after a window closes", async () => {
   const exporter = new Pwf3OtlpExporter({ endpoint: "http://127.0.0.1:4318" });
   exporter.start();
   try {
@@ -89,13 +89,13 @@ it("sums live window gauges and retains cumulative counts after a window closes"
     exporter.renderer(101, batch);
     exporter.renderer(202, batch);
     exporter.renderer(101);
-    const metrics = exporter.buildMetricsPayload().resourceMetrics[0].scopeMetrics[0].metrics;
+    const metrics = (await exporter.collectMetricsPayload()).resourceMetrics[0].scopeMetrics[0].metrics;
     expect(metrics.find(metric => metric.name === "pwragent.renderer.items"))
-      .toMatchObject({ unit: "{item}", gauge: { dataPoints: [{ asInt: "5" }] } });
+      .toMatchObject({ unit: "{item}", gauge: { dataPoints: [{ asInt: 5 }] } });
     expect(metrics.find(metric => metric.name === "pwragent.renderer.transcripts"))
-      .toMatchObject({ unit: "{transcript}", gauge: { dataPoints: [{ asInt: "2" }] } });
+      .toMatchObject({ unit: "{transcript}", gauge: { dataPoints: [{ asInt: 2 }] } });
     expect(metrics.find(metric => metric.name === "pwragent.renderer.commits"))
-      .toMatchObject({ sum: { dataPoints: [{ asInt: "6" }] } });
+      .toMatchObject({ sum: { dataPoints: [{ asInt: 6 }] } });
   } finally {
     exporter.stop();
   }

@@ -594,6 +594,8 @@ export type GetFederationTelemetryResult = {
     lastErrorStatus?: number;
     /** Failed attempts since the last delivered export; 0 when healthy. */
     consecutiveFailures?: number;
+    /** Items rejected by the collector in HTTP 200 OTLP partialSuccess replies. */
+    partialRejections?: number;
   };
   peers: FederationTelemetryPeerSummary[];
   peersTruncated: boolean;
