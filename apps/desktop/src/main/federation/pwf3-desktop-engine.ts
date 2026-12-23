@@ -88,6 +88,7 @@ function unwrap<T>(result: Pwf3IpcResult<T>) {
 }
 
 const originFencedTags = new Set<string>([
+  "review.start", "review.pr", "review.extended", "review.messaging",
   "thread.fork", "handoff.send", "agent.stop", "thread.rename", "thread.hibernate", "thread.lock",
   "thread.tokenMiser", "thread.model", "agent.writeMemory", "mcp.configure", "thread.archive",
   "thread.restore", "thread.undoArchive", "thread.undoPlacement", "thread.mount", "thread.parent",
@@ -3120,31 +3121,67 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async controlThreadTurnRecovery(request: Input<"controlThreadTurnRecovery">) {
     const client = this.native();
     if (!client) return super.controlThreadTurnRecovery(request);
-    const req = request as unknown as { backend?: string; threadId: string; turnId?: string; action?: string };
-    await confirmed(client, {
-      ...admission(client), tag: "turn.recover",
-      target: { backend: req.backend ?? "codex", threadId: req.threadId },
-      typedInput: { expectedTurnId: req.turnId ?? "active", action: req.action === "abandon" ? "abandon" : req.action === "retry" ? "retry" : "resume" },
+    const target = identity(request);
+    const expectedTurnId = (await client.read({ tag: "turn.active", selector: target })).turnId ?? "idle";
+    const result = await confirmed(client, request.action === "retry-now" ? {
+      ...admission(client), tag: "turn.restart", target, typedInput: { expectedTurnId, recoverNow: true },
+    } : {
+      ...admission(client), tag: "turn.recover", target,
+      typedInput: { expectedTurnId, action: request.action === "arm" ? "resume" : "abandon", recoveryAction: request.action },
     });
-    return {} as Awaited<ReturnType<Backend["controlThreadTurnRecovery"]>>;
+    if ((result.tag !== "turn.restart" && result.tag !== "turn.recover") || !result.result?.recoveryResult) unsupported();
+    const recovery = result.result.recoveryResult;
+    return { ...recovery, status: recovery.status ?? null };
   }
 
   override async startReview(request: Input<"startReview">) {
     const client = this.native();
     if (!client) return super.startReview(request);
-    const target = { backend: request.backend ?? "codex", threadId: request.threadId };
-    await confirmed(client, {
-      ...admission(client), tag: "review.start", target,
-      typedInput: { expectedTurnId: "active", instructions: JSON.stringify(request.target ?? {}) },
+    const thread = identity(request);
+    const expectedTurnId = (await client.read({ tag: "turn.active", selector: thread })).turnId ?? "idle";
+    const { target, messagingSource, afterReview, runMode, delivery, cwd, reviewBackend, model, serviceTier, reasoningEffort, fastMode } = request;
+    // Review snapshots are always captured by the owner.
+    const reviewOptions = omitUndefinedFields({
+      target: target.type === "pullRequest" ? { type: target.type, url: target.url }
+        : target.type === "pullRequests" ? { type: target.type, pullRequests: target.pullRequests.map(({ url }) => ({ url })) }
+          : target.type === "commit" ? { ...target, title: target.title ?? undefined } : target,
+      afterReview, runMode, delivery, cwd, reviewBackend, model, serviceTier, reasoningEffort, fastMode,
     });
-    return {} as Awaited<ReturnType<Backend["startReview"]>>;
+    const base = { ...admission(client), target: thread };
+    const instructions = target.type === "custom" ? target.instructions : "";
+    const common = { expectedTurnId, reviewOptions };
+    let command: Dispatch;
+    if (messagingSource) {
+      command = { ...base, tag: "review.messaging", typedInput: {
+        ...common, destination: { platform: messagingSource.ownerId, channelId: messagingSource.requestId },
+        reviewSource: omitUndefinedFields(messagingSource),
+      } };
+    } else if (runMode === "claude-code-review" || target.type === "pullRequests" || target.type === "branch" || target.type === "path") {
+      command = { ...base, tag: "review.extended", typedInput: { ...common, instructions, scope: target.type } };
+    } else if (target.type === "pullRequest") {
+      const url = new URL(target.url);
+      const [number, marker, ...repository] = url.pathname.split("/").filter(Boolean).reverse();
+      if (!["pull", "merge_requests"].includes(marker) || !repository.length) throw new CommandError(E.ERR_INVALID_REQUEST);
+      const pull = { repository: repository.reverse().join("/"), pr: Number(number) };
+      command = { ...base, tag: "review.pr", typedInput: { ...common, pull } };
+    } else {
+      command = { ...base, tag: "review.start", typedInput: { ...common, instructions } };
+    }
+    const receipt = await confirmed(client, command);
+    if (!receipt.result || !("reviewResult" in receipt.result) || !receipt.result.reviewResult) unsupported();
+    return receipt.result.reviewResult;
   }
 
   override async compactThread(request: Input<"compactThread">) {
     const client = this.native();
     if (!client) return super.compactThread(request);
-    await confirmed(client, { ...admission(client), tag: "thread.compact", target: identity(request), typedInput: { expectedTurnId: "active" } });
-    return {} as Awaited<ReturnType<Backend["compactThread"]>>;
+    const target = identity(request);
+    const expectedTurnId = (await client.read({ tag: "turn.active", selector: target })).turnId ?? "idle";
+    const receipt = await confirmed(client, {
+      ...admission(client), tag: "thread.compact", target, typedInput: { expectedTurnId, compactDetails: true },
+    });
+    if (receipt.tag !== "thread.compact" || !receipt.result?.compactResult) unsupported();
+    return receipt.result.compactResult;
   }
 
   override async previewThreadRewind(request: Input<"previewThreadRewind">) {

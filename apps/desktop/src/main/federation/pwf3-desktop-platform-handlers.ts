@@ -1,3 +1,7 @@
+import type {
+  CompactThreadResponse, ControlThreadTurnRecoveryRequest, ControlThreadTurnRecoveryResponse, StartReviewRequest, StartReviewResponse,
+} from "@pwragent/shared/contracts/agent";
+import { authenticateClaudeReviewSource } from "./review-source";
 import { stripVTControlCharacters } from "node:util";
 import { randomBytes } from "node:crypto";
 import { basename, join, relative, sep } from "node:path";
@@ -146,15 +150,11 @@ export interface DesktopPlatformServices extends DesktopServices {
     queueRevision(thread: Thread, entry: string): Uint8Array | undefined;
     latestTurnId(thread: Thread): string | undefined;
     messageId(thread: Thread, turnId: string): Promise<string | undefined>;
-    restart: ThreadChange<"turn.restart">;
-    recover: ThreadChange<"turn.recover">;
-    review: ThreadChange<"review.start">;
-    reviewPr: ThreadChange<"review.pr">;
-    extendedReview: ThreadChange<"review.extended">;
-    messagingReview: ThreadChange<"review.messaging">;
+    recover(request: ControlThreadTurnRecoveryRequest): Promise<ControlThreadTurnRecoveryResponse>;
+    review(request: StartReviewRequest): Promise<StartReviewResponse>;
     control: ThreadChange<"turn.control">;
     dismissFailed: ThreadChange<"agent.dismissFailed">;
-    compact: ThreadChange<"thread.compact">;
+    compact(request: Thread): Promise<CompactThreadResponse>;
     schedule(request: Thread & Input<"schedule.upsert">, caller: Write): Promise<string | undefined>;
     cancel: ThreadChange<"schedule.cancel">;
     run: ThreadChange<"schedule.run">;
@@ -741,6 +741,41 @@ class StaleQueueEdit extends Error {}
 
 function writesFor(d: DesktopPlatformServices): PlatformWrites {
   const { registry, workspace, placement, turns, git, pty, todos, factory, research, checkout, host } = d;
+  function current(thread: Thread, expectedTurnId: string) {
+    return (turns.latestTurnId(thread) ?? "idle") === expectedTurnId;
+  }
+  async function recover(t: ThreadKey, expected: string, action: ControlThreadTurnRecoveryRequest["action"], details: boolean) {
+    const thread = local(t);
+    if (!current(thread, expected)) return failed;
+    const { status, ...rest } = await turns.recover({ ...thread, action });
+    if (!details) return completed;
+    const recoveryResult = omitUndefinedFields({ ...rest, ...(status && { status }) });
+    return { ...completed, result: { revision: revision(recoveryResult), recoveryResult } };
+  }
+  async function review(t: ThreadKey, i: Input<"review.start" | "review.pr" | "review.extended" | "review.messaging">, caller: OwnerContext) {
+    const thread = local(t);
+    if (!current(thread, i.expectedTurnId)) return failed;
+    const options = i.reviewOptions;
+    const target = options?.target ?? ("pull" in i
+      ? { type: "pullRequest" as const, url: `https://github.com/${i.pull.repository}/pull/${i.pull.pr}` }
+      : "instructions" in i ? { type: "custom" as const, instructions: i.instructions } : undefined);
+    if (!target) return failed;
+    const extended = options?.runMode === "claude-code-review" || target.type === "pullRequests"
+      || target.type === "branch" || target.type === "path";
+    let messagingSource;
+    if ("destination" in i) {
+      messagingSource = authenticateClaudeReviewSource(thread.backend, options?.runMode, i.reviewSource, caller.authenticatedOrigin);
+      if (i.destination.channelId !== messagingSource.requestId || i.destination.platform !== messagingSource.ownerId) return failed;
+    } else if (options) {
+      if (extended !== ("scope" in i) || (!extended && (target.type === "pullRequest") !== ("pull" in i))) return failed;
+    }
+    const reviewResult = await turns.review({
+      ...thread, ...options, ...(messagingSource && { messagingSource }),
+      target: target.type === "commit" ? { ...target, title: target.title ?? null } : target,
+    });
+    if (!same(thread, reviewResult)) return failed;
+    return options ? { ...completed, result: { revision: revision(reviewResult), reviewResult } } : completed;
+  }
   async function editQueue<T>(thread: ThreadKey, edit: () => Promise<T>) {
     let lock = queueLocks.get(registry);
     if (!lock) queueLocks.set(registry, lock = new PerKeyAsyncLock());
@@ -795,7 +830,7 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     threadParent: (t, i, c, w) => confirm(placement.parent({ ...local(t), ...i }, { ...c, ...w })),
     threadOrder: (t, i, c, w) => confirm(placement.order({ ...local(t), ...i }, { ...c, ...w })),
     threadCollapse: (t, i, c, w) => confirm(placement.collapse({ ...local(t), ...i }, { ...c, ...w })),
-    turnRestart: (t, i, c, w) => confirm(turns.restart({ ...local(t), ...i }, { ...c, ...w })),
+    turnRestart: (t, i) => recover(t, i.expectedTurnId, "retry-now", !!i.recoverNow),
     queueEdit: (t, i, c) => editQueue(t, async () => {
       if ("replacement" in i) {
         const messageOrigin = authenticateMessageOrigin({ messageOrigin: i.replacement, sourceInstanceId: c.authenticatedOrigin });
@@ -845,11 +880,12 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       });
       return result.disposition === "updated" || result.disposition === "unchanged" ? completed : failed;
     }),
-    turnRecover: (t, i, c, w) => confirm(turns.recover({ ...local(t), ...i }, { ...c, ...w })),
-    reviewStart: (t, i, c, w) => confirm(turns.review({ ...local(t), ...i }, { ...c, ...w })),
-    reviewPr: (t, i, c, w) => confirm(turns.reviewPr({ ...local(t), ...i }, { ...c, ...w })),
-    reviewExtended: (t, i, c, w) => confirm(turns.extendedReview({ ...local(t), ...i }, { ...c, ...w })),
-    reviewMessaging: (t, i, c, w) => confirm(turns.messagingReview({ ...local(t), ...i }, { ...c, ...w })),
+    turnRecover: (t, i) => recover(t, i.expectedTurnId,
+      i.recoveryAction ?? (i.action === "resume" ? "arm" : i.action === "retry" ? "retry-now" : "cancel"), !!i.recoveryAction),
+    reviewStart: review,
+    reviewPr: review,
+    reviewExtended: review,
+    reviewMessaging: review,
     turnControl: (t, i, c, w) => confirm(turns.control({ ...local(t), ...i }, { ...c, ...w })),
     async agentStop(t, i) {
       const thread = local(t);
@@ -858,7 +894,12 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       return completed;
     },
     agentDismissFailed: (t, i, c, w) => confirm(turns.dismissFailed({ ...local(t), ...i }, { ...c, ...w })),
-    threadCompact: (t, i, c, w) => confirm(turns.compact({ ...local(t), ...i }, { ...c, ...w })),
+    async threadCompact(t, i) {
+      const thread = local(t);
+      if (!current(thread, i.expectedTurnId)) return failed;
+      const compactResult = omitUndefinedFields(await turns.compact(thread));
+      return i.compactDetails ? { ...completed, result: { revision: revision(compactResult), compactResult } } : completed;
+    },
     async threadRewind(t, { toTurnId, expectedTurnId }) {
       const thread = local(t);
       const messageId = await turns.messageId(thread, toTurnId);

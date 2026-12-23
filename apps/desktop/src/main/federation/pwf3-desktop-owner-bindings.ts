@@ -612,35 +612,15 @@ function bindTurnPorts(desktop: DesktopEngineServices): DesktopPlatformServices[
       const msg = replay?.entries.find(e => e.type === "message" && e.role === "user") ?? replay?.entries[0];
       return msg?.id ?? turnId;
     },
-    async restart({ backend: b, threadId, expectedTurnId }) {
-      await requireFn(backend.controlThreadTurnRecovery)({ backend: b, threadId, turnId: expectedTurnId, action: "retry" } as unknown as Parameters<NonNullable<FederationBackendOperations["controlThreadTurnRecovery"]>>[0]);
-      return true;
-    },
-    async recover({ backend: b, threadId, expectedTurnId, action }) {
-      await requireFn(backend.controlThreadTurnRecovery)({ backend: b, threadId, turnId: expectedTurnId, action } as unknown as Parameters<NonNullable<FederationBackendOperations["controlThreadTurnRecovery"]>>[0]);
-      return true;
-    },
-    async review({ backend: b, threadId, instructions }) {
-      await requireFn(backend.startReview)({ backend: b, threadId, target: { type: "custom", instructions } } as Parameters<NonNullable<FederationBackendOperations["startReview"]>>[0]);
-      return true;
-    },
-    async reviewPr({ backend: b, threadId, pull }) {
-      await requireFn(backend.startReview)({
-        backend: b, threadId, target: { type: "pullRequest", url: `https://github.com/${pull.repository}/pull/${pull.pr}` },
-      } as Parameters<NonNullable<FederationBackendOperations["startReview"]>>[0]);
-      return true;
-    },
-    async extendedReview({ backend: b, threadId, instructions, scope }) {
-      await requireFn(backend.startReview)({
-        backend: b, threadId, extended: true, scope, target: { type: "custom", instructions },
-      } as unknown as Parameters<NonNullable<FederationBackendOperations["startReview"]>>[0]);
-      return true;
-    },
-    async messagingReview({ backend: b, threadId, destination }) {
-      await requireFn(backend.startReview)({
-        backend: b, threadId, destination, target: { type: "uncommittedChanges" },
-      } as unknown as Parameters<NonNullable<FederationBackendOperations["startReview"]>>[0]);
-      return true;
+    recover: request => requireFn(backend.controlThreadTurnRecovery)(request),
+    async review(request) {
+      if (request.runMode || request.afterReview === "auto-fix" || request.target.type === "pullRequests") {
+        const { backends } = await registry.listBackends({ includeUnavailable: true });
+        const caps = backends.find(item => item.kind === request.backend)?.capabilities;
+        if ((request.runMode && !caps?.reviewRunMode) || (request.afterReview === "auto-fix" && !caps?.reviewAutoFix)
+          || (request.target.type === "pullRequests" && !caps?.reviewPullRequestSet)) unsupported();
+      }
+      return requireFn(backend.startReview)(request);
     },
     async control({ backend: b, threadId, expectedTurnId, action }) {
       await requireFn(backend.controlActiveTurn)({ backend: b, threadId, turnId: expectedTurnId, action } as unknown as Parameters<NonNullable<FederationBackendOperations["controlActiveTurn"]>>[0]);
@@ -650,10 +630,7 @@ function bindTurnPorts(desktop: DesktopEngineServices): DesktopPlatformServices[
       await requireFn(backend.dismissFailedSubAgents)({ backend: b, threadId, attempts: [] });
       return true;
     },
-    async compact({ backend: b, threadId }) {
-      await requireFn(backend.compactThread)({ backend: b, threadId });
-      return true;
-    },
+    compact: request => requireFn(backend.compactThread)(request),
     async schedule({ backend: b, threadId, existing, scheduledAt, target }) {
       const scheduledFor = Number(scheduledAt);
       const base = target.kind === "thread"

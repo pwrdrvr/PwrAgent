@@ -67,6 +67,7 @@ import {
   type SetThreadSnoozeRequest,
   type SetThreadSnoozeResponse,
 } from "@pwragent/shared/contracts/thread-snooze";
+import { authenticateClaudeReviewSource } from "./review-source";
 import { authenticateMessageOrigin, type ResolvedSourceInstance } from "@pwragent/federation/federation-message-origin";
 import { resolveTurnInputSource, type TurnInputSource } from "@pwragent/owner-core/turn-input-source";
 import {
@@ -947,21 +948,6 @@ function authenticateScheduledTurnOrigin<
       }),
     },
   };
-}
-
-function authenticateClaudeReviewSource(
-  backend: StartReviewRequest["backend"],
-  runMode: StartReviewRequest["runMode"],
-  source: StartReviewRequest["messagingSource"],
-  sourceInstanceId: string,
-): NonNullable<StartReviewRequest["messagingSource"]> {
-  if (backend !== "claude" || runMode !== "claude-code-review"
-    || typeof source?.ownerId !== "string" || !source.ownerId
-    || typeof source.requestId !== "string" || !source.requestId
-    || (source.instanceId !== undefined && source.instanceId !== sourceInstanceId)) {
-    throw new Error("The messaging contact's permissions could not be preserved for this review.");
-  }
-  return { ...source, instanceId: sourceInstanceId };
 }
 
 /** What a viewer hears when the owning instance cannot unlock and remove a worktree. */

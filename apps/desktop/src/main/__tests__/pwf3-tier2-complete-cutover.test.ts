@@ -344,3 +344,37 @@ it.each([false, true])("retains owner usage windows, analysis and output ranges 
   expect(await backend.inspectTokenMiserOutput({ ...thread, objectId: "o", source: "original" })).toEqual({ available: false });
   expect(legacy).not.toHaveBeenCalled();
 });
+
+it.each([false, true])("keeps review targets typed and returns the owner's recovery and compact results (routed=%s)", async routed => {
+  const { owner, backend, legacy } = await network(routed);
+  const thread = { backend: "codex" as const, threadId: "t" };
+  const started = { ...thread, reviewThreadId: "review", turnId: "owner-turn" };
+  const startReview = vi.fn(async () => started);
+  const compactThread = vi.fn(async () => ({ ...thread, turnId: "compact", itemId: "item" }));
+  const controlThreadTurnRecovery = vi.fn(async () => ({ status: null, dispatched: false }));
+  Object.assign(owner.desktop.backend, { startReview, compactThread, controlThreadTurnRecovery });
+  Object.assign(owner.desktop.registry, {
+    listBackends: async () => ({ backends: [{ kind: "codex", capabilities: { reviewRunMode: true, reviewPullRequestSet: true } }] }),
+  });
+  const url = "https://github.com/example/repo/pull/7";
+  for (const target of [
+    { type: "commit", sha: "abc", title: null } as const, { type: "uncommittedChanges" } as const,
+    { type: "baseBranch", branch: "main" } as const, { type: "pullRequest", url } as const,
+    { type: "pullRequests" as const, pullRequests: [{ url }, { url: url + "1" }] },
+    { type: "custom", instructions: "Look for regressions" } as const,
+    { type: "branch", branch: "topic" } as const, { type: "path", path: "packages" } as const,
+  ]) {
+    const request = { ...thread, target, runMode: "pwragent-sub-agent" as const, fastMode: false, delivery: "inline" as const };
+    expect(await backend.startReview(request)).toEqual(started);
+    expect(startReview).toHaveBeenLastCalledWith(request);
+  }
+  const messagingSource = { ownerId: "inbox", requestId: "contact", instanceId: "viewer" };
+  await expect(backend.startReview({ ...thread, target: { type: "uncommittedChanges" }, messagingSource })).rejects.toThrow();
+  expect(startReview).toHaveBeenCalledTimes(8);
+  for (const action of ["arm", "cancel", "disarm", "retry-now"] as const) {
+    expect(await backend.controlThreadTurnRecovery({ ...thread, action })).toEqual({ status: null, dispatched: false });
+    expect(controlThreadTurnRecovery).toHaveBeenLastCalledWith({ ...thread, action });
+  }
+  expect(await backend.compactThread(thread)).toEqual({ ...thread, turnId: "compact", itemId: "item" });
+  expect(legacy).not.toHaveBeenCalled();
+});

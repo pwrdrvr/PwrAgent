@@ -600,6 +600,13 @@ const reviewTarget = tagged("type", 1, [
   ["commit", row({ type: lit("commit"), sha: id, title: opt(label) })],
   ["custom", row({ type: lit("custom"), instructions: body })],
 ]);
+const reviewOptions = row({
+  target: reviewTarget, delivery: opt(one("inline", "detached")), cwd: opt(text(4096, 1)),
+  runMode: opt(one("codex-sub-agent", "pwragent-sub-agent", "claude-code-review")),
+  afterReview: opt(one("auto-fix", "wait")), reviewBackend: opt(nativeBackend), model: opt(id),
+  serviceTier: opt(id), reasoningEffort: opt(id), fastMode: opt(bool),
+});
+const reviewSource = row({ ownerId: id, requestId: id, connectionId: opt(id), surfaceSelector: opt(label), instanceId: opt(peer) });
 const attribution = row({
   kind: one("agent", "sub-agent", "automation"),
   sourceThread: opt(row({ backend: nativeBackend, threadId: id, messageId: opt(id), turnId: opt(id), rootTurnId: opt(id), title: opt(label) })),
@@ -909,6 +916,14 @@ function buildCommands() {
   const host = command(1, 4096n);
 
   const expected = { expectedTurnId: id };
+  const reviewReceipt = row({ revision, reviewResult: opt(row({ backend: nativeBackend, threadId: id, reviewThreadId: id, turnId: id })) });
+  const recoveryReceipt = row({ revision, recoveryResult: opt(row({
+    dispatched: opt(bool), turnId: opt(id), status: opt(row({
+      threadId: id, phase: one("idle", "offered", "armed", "dispatching", "exhausted"),
+      mode: opt(one("rate-limit", "transient-error")), attempt: opt(u32), maxAttempts: opt(u32), scheduledAt: opt(u53),
+      resetAt: opt(u53), reason: opt(body), armedAt: opt(u53),
+    })),
+  })) });
   const message = { input: body, resources: opt(resources) };
   const turnOptions = {
     ...execution, model: opt(id), clientUserMessageId: opt(id), reasoningSummary: opt(one("auto", "concise", "detailed", "none")),
@@ -1042,7 +1057,7 @@ function buildCommands() {
       })),
     })),
     "turn.queue": submit(threadKey, row({ ...message, ...turnOptions }), row({ queueEntryId: id })),
-    "turn.restart": operate(threadKey, row(expected)),
+    "turn.restart": operate(threadKey, row({ ...expected, recoverNow: opt(lit(true)) }), recoveryReceipt),
     "queue.edit": operate(threadKey, union(
       row({ ...queued, ...message }), row({ queueEntryId: id, replacement: attribution, ...message }),
     ), row({
@@ -1054,16 +1069,19 @@ function buildCommands() {
     "queue.release": operate(threadKey, row(queued)),
     "queue.reorder": operate(threadKey, row({ ...queued, position: u32 })),
     "queue.pause": operate(threadKey, row({ ...queued, paused: bool })),
-    "turn.recover": operate(threadKey, row({ ...expected, action: one("resume", "abandon", "retry") })),
-    "review.start": operate(threadKey, row({ ...expected, instructions: body })),
-    "review.pr": operate(threadKey, row({ ...expected, pull })),
-    "review.extended": operate(threadKey, row({ ...expected, instructions: body, scope: id })),
-    "review.messaging": command(2, 2052n)(threadKey, row({ ...expected, destination })),
+    "turn.recover": operate(threadKey, row({ ...expected, action: one("resume", "abandon", "retry"),
+      recoveryAction: opt(one("arm", "disarm", "cancel", "retry-now")) }), recoveryReceipt),
+    "review.start": operate(threadKey, row({ ...expected, instructions: body, reviewOptions: opt(reviewOptions) }), reviewReceipt),
+    "review.pr": operate(threadKey, row({ ...expected, pull, reviewOptions: opt(reviewOptions) }), reviewReceipt),
+    "review.extended": operate(threadKey, row({ ...expected, instructions: body, scope: id, reviewOptions: opt(reviewOptions) }), reviewReceipt),
+    "review.messaging": command(2, 2052n)(threadKey, row({ ...expected, destination,
+      reviewOptions: opt(reviewOptions), reviewSource: opt(reviewSource) }), reviewReceipt),
     "turn.control": operate(threadKey, row({ ...expected, action: one("pause", "resume", "stop") })),
     "turn.interrupt": operate(threadKey, row(expected)),
     "agent.stop": operate(threadKey, row({ ...expected, agentId: id })),
     "agent.dismissFailed": operate(threadKey, row(expected)),
-    "thread.compact": operate(threadKey, row(expected)),
+    "thread.compact": operate(threadKey, row({ ...expected, compactDetails: opt(lit(true)) }),
+      row({ revision, compactResult: opt(row({ backend: nativeBackend, threadId: id, turnId: id, itemId: opt(id) })) })),
     "thread.rewind": operate(threadKey, row({ ...expected, toTurnId: id })),
     "thread.undoRewind": operate(threadKey, request),
     "schedule.upsert": schedule(threadKey, row({
@@ -1591,6 +1609,8 @@ function buildRegistry() {
       if ((tag === "outpost.modelSync" && "providers" in v.typedInput)
         || (tag === "outpost.update" && "details" in v.typedInput)) return { additionalProfiles: [[2, 5]] as const };
       if ("placementInput" in v.typedInput) return { additionalProfiles: [[2, 5]] as const };
+      if ("reviewOptions" in v.typedInput || "reviewSource" in v.typedInput || "recoveryAction" in v.typedInput
+        || "recoverNow" in v.typedInput || "compactDetails" in v.typedInput) return { profileVersion: 5 };
       const gate = turnGate(v.target);
       if (tag === "turn.start") {
         const files = "durableFiles" in v.target;
