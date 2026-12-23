@@ -5376,7 +5376,6 @@ function useThreadQuestionReplies(
     const handoff = todo.action?.type === "start_thread" || todo.action?.type === "send_message" ? todo.action.prompt : undefined;
     const text = prompt ?? handoff;
     if (!text || !selectedThread || selectedThread.lock || threadTodoThreadKey(todo) !== threadSummaryIdentityKey(selectedThread)) return false;
-    if (prompt !== undefined) return handleAnswerAsyncQuestions(text, "queue", reviewFix);
     const previousReplyId = asyncQuestionReplyId.current;
     let settle!: (accepted: boolean) => void;
     const outcome = new Promise<boolean>((resolve) => { settle = resolve; });
@@ -5387,7 +5386,9 @@ function useThreadQuestionReplies(
     hooks?.onBegin?.();
     try {
       const accepted = await outcome;
-      if (accepted) await props.threadTodos?.resolve(todo, "done", "sent_here", resolveOptions);
+      if (accepted && prompt === undefined) {
+        await props.threadTodos?.resolve(todo, "done", "sent_here", resolveOptions);
+      }
       return accepted;
     } catch (error) {
       props.onShowNotice?.({ id: `todo-dispatch:${todo.id}`, tone: "error", title: "To-do dispatch failed",
@@ -5401,6 +5402,9 @@ function useThreadQuestionReplies(
   const handleReplySubmissionTaken = useEventCallback((id: number) => {
     const submission = asyncQuestionSubmissions.current.get(id);
     if (submission) submission.taken = true;
+    // A send can wait minutes on an agent launch. A Composer mounted during it,
+    // as after the launchpad, must not send the same reply again.
+    setAsyncQuestionReply((current) => (current?.id === id ? undefined : current));
   });
   const handleReplySubmissionSettled = useEventCallback((id: number, accepted: boolean) => {
     const settle = asyncQuestionReplySettlers.current.get(id);
@@ -5420,7 +5424,7 @@ function useThreadQuestionReplies(
     }
     submission?.onSettled?.(accepted);
     settle?.(accepted);
-    // A Composer mounted later, as after the launchpad, must not send it again.
+    // A refused reply was never taken.
     setAsyncQuestionReply((current) => (current?.id === id ? undefined : current));
   });
   // A question dismissed from the To-dos panel folds here too. Copied in

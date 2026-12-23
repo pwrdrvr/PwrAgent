@@ -289,8 +289,11 @@ function TrackedReviewCard(props: ThreadTodoCardProps) {
   const [expanded, setExpanded] = useState(false);
   // One hand-off per click: a second click before the send settles would
   // queue the same reply again.
-  const [sending, setSending] = useState(false);
+  const [sendingFromCard, setSending] = useState(false);
   const sendingRef = useRef(false);
+  // Still true after the operator leaves the thread and comes back mid-send.
+  const sendingHere = useTodoSendingHere(todo.id);
+  const sending = sendingFromCard || sendingHere;
   const [sendError, setSendError] = useState<string>();
   const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set());
   const titleId = `thread-todo-title-${todo.id}`;

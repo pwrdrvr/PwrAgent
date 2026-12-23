@@ -10,6 +10,7 @@ import {
   type OperatorQuestionThreadRequest,
   type OperatorRequestsChangedEvent,
 } from "@pwragent/shared/contracts/operator-requests";
+import { threadReviewTodo, type ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import { useIntegratedTerminals } from "../../../lib/useIntegratedTerminals";
 import { resetThreadTodoLaunchesForTests } from "../../thread-todos/thread-todo-launches";
 import { ThreadView, type ThreadViewProps } from "../ThreadView";
@@ -19,6 +20,7 @@ vi.mock("../../composer/Composer", () => ({ Composer: (props: ComposerProps) => 
 afterEach(() => {
   cleanup();
   resetThreadTodoLaunchesForTests();
+  vi.unstubAllGlobals();
 });
 
 const target = { scope: "remote" as const, instanceId: "owner" };
@@ -130,6 +132,50 @@ describe("question dismissal ownership", () => {
     if (taken) await act(async () => composer.current!.onReplySubmissionSettled!(submission.id, accepted));
     expect(resolve.mock.calls).toEqual(accepted ? [[todo, "done", "sent_here", {}]] : []);
     expect(screen.getByText(ends)).toBeInTheDocument();
+  });
+
+  it.each([true, false])("keeps a review fix sending after the operator leaves mid-send (accepted: %s)", async (accepted) => {
+    // Old cards go to the stale tray instead of the deck.
+    const now = Date.now();
+    const review: ThreadReview = {
+      id: "review", backend: "codex", threadId: thread.id, sourceKey: "artifact", federationTarget: target,
+      title: "Review", status: "open", createdAt: now, updatedAt: now,
+      items: [{ id: "finding", title: "Repair cancellation", status: "open", createdAt: now, updatedAt: now }],
+    };
+    vi.stubGlobal("pwragent", {
+      listThreadReviews: async () => ({ reviews: [review] }),
+      onThreadTodosChanged: () => () => {},
+    });
+    const todo = { ...threadReviewTodo(review), federationTarget: target };
+    const other: ThreadTodo = { id: "other", backend: "codex", threadId: "thread-2", title: "Other card",
+      kind: "reminder", status: "open", createdAt: now, updatedAt: now };
+    const resolve = vi.fn(async () => undefined);
+    const view: ThreadTodosView = {
+      open: [todo, other], openByThreadKey: new Map([todo, other].map((entry) => [threadTodoThreadKey(entry), [entry]])),
+      revision: 0, runningIds: new Set(),
+      instances: [], threadTitle: () => "Example", resolve, run: vi.fn(), setItemChecked: vi.fn(), openThread: vi.fn(), openStartedThread: vi.fn(),
+      waits: [], waitsByThreadKey: new Map(), seenKeys: new Set(), markSeen: vi.fn(), respond: vi.fn(), dismissQuestion: vi.fn(),
+      dismissedQuestionKeys: new Set(), openWait: vi.fn(), threadTitleForKey: () => "Example", threadProjectForKey: () => undefined,
+    };
+    const elsewhere = <View threadTodos={view} selectedThread={{ ...thread, id: "thread-2", federation: undefined }} />;
+    const mounted = render(<View threadTodos={view} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Auto-fix" }));
+    const submission = composer.current!.replySubmission!;
+    act(() => composer.current!.onReplySubmissionTaken!(submission.id));
+    await act(async () => mounted.rerender(elsewhere));
+    expect(screen.getByText("Other card")).toBeInTheDocument();
+    expect(screen.queryByText(/composer is busy/)).toBeNull();
+    // Coming back mid-send offers no second send of the same findings.
+    await act(async () => mounted.rerender(<View threadTodos={view} />));
+    expect(await screen.findByRole("button", { name: "Sending…" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Auto-fix" })).toBeNull();
+    await act(async () => mounted.rerender(elsewhere));
+    await act(async () => composer.current!.onReplySubmissionSettled!(submission.id, accepted));
+    // The other thread's cards say nothing about it.
+    expect(screen.queryByText(/composer is busy/)).toBeNull();
+    await act(async () => mounted.rerender(<View threadTodos={view} />));
+    expect(await screen.findByRole("button", { name: "Auto-fix" })).toBeEnabled();
+    expect(resolve).not.toHaveBeenCalled();
   });
 
   it("resolves the original remote review task when acceptance arrives after switching owners", async () => {

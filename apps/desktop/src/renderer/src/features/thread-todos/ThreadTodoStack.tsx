@@ -170,6 +170,8 @@ export function ThreadTodoStack(props: ThreadTodoStackProps) {
   const [, setCollapseVersion] = useState(0);
   const [notice, setNotice] = useState<ResolvedNotice>();
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const shownThreadKeyRef = useRef(threadKey);
+  useLayoutEffect(() => { shownThreadKeyRef.current = threadKey; }, [threadKey]);
 
   useEffect(() => () => clearTimeout(noticeTimerRef.current), []);
   useEffect(() => {
@@ -295,6 +297,8 @@ export function ThreadTodoStack(props: ThreadTodoStackProps) {
   if (!todo && !notice && launches.length === 0 && staleEntries.length === 0) return null;
 
   const showNotice = (next: ResolvedNotice): void => {
+    // A slow action can end over another thread, whose cards it is not about.
+    if (shownThreadKeyRef.current !== threadKey) return;
     clearTimeout(noticeTimerRef.current);
     setNotice(next);
     noticeTimerRef.current = setTimeout(
