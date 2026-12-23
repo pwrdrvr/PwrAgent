@@ -73,8 +73,14 @@ describe("question dismissal ownership", () => {
       federationTarget: remote ? target : undefined,
     }));
     expect(resolve).not.toHaveBeenCalled();
+    // The send can wait on an agent launch. Until it settles the card says so
+    // and offers no second way to send the same work.
+    expect(screen.getByText("Sending…")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Start thread" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Handoff options" })).toBeNull();
     await act(async () => composer.current!.onReplySubmissionSettled!(submission.id, false));
     expect(resolve).not.toHaveBeenCalled();
+    expect(screen.queryByText("Sending…")).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "Handoff options" }));
     fireEvent.click(screen.getByRole("menuitem", { name: "Do it here" }));
@@ -82,6 +88,29 @@ describe("question dismissal ownership", () => {
     expect(retry.id).not.toBe(submission.id);
     await act(async () => composer.current!.onReplySubmissionSettled!(retry.id, true));
     expect(resolve).toHaveBeenCalledExactlyOnceWith(todo, "done", "sent_here", {});
+  });
+
+  it.each([false, true])("settles Do it here by the send's outcome after the operator leaves (accepted: %s)", async (accepted) => {
+    const todo: ThreadTodo = { id: "todo-handoff", backend: "codex", threadId: thread.id, federationTarget: target,
+      title: "Implement follow-up", kind: "handoff", status: "open", createdAt: 1, updatedAt: 1,
+      action: { type: "start_thread", prompt: "Implement the follow-up task" } };
+    const resolve = vi.fn(async () => undefined);
+    const view: ThreadTodosView = {
+      open: [todo], openByThreadKey: new Map([[threadTodoThreadKey(todo), [todo]]]), revision: 0, runningIds: new Set(),
+      instances: [], threadTitle: () => "Example", resolve, run: vi.fn(), setItemChecked: vi.fn(), openThread: vi.fn(), openStartedThread: vi.fn(),
+      waits: [], waitsByThreadKey: new Map(), seenKeys: new Set(), markSeen: vi.fn(), respond: vi.fn(), dismissQuestion: vi.fn(),
+      dismissedQuestionKeys: new Set(), openWait: vi.fn(), threadTitleForKey: () => "Example", threadProjectForKey: () => undefined,
+    };
+    const mounted = render(<View threadTodos={view} />);
+    fireEvent.click(screen.getByRole("button", { name: "Handoff options" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Do it here" }));
+    const submission = composer.current!.replySubmission!;
+    await act(async () => mounted.rerender(
+      <View threadTodos={view} selectedThread={{ ...thread, id: "thread-2", federation: undefined }} />,
+    ));
+    expect(resolve).not.toHaveBeenCalled();
+    await act(async () => composer.current!.onReplySubmissionSettled!(submission.id, accepted));
+    expect(resolve.mock.calls).toEqual(accepted ? [[todo, "done", "sent_here", {}]] : []);
   });
 
   it("resolves the original remote review task when acceptance arrives after switching owners", async () => {

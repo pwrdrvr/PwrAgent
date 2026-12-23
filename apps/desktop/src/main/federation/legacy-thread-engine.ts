@@ -16,6 +16,7 @@ import { NavigationQueryError } from "../app-server/navigation-query-store";
 import { NAVIGATION_QUERY_MAX_RESULT_BYTES } from "@pwragent/shared/contracts/navigation";
 import type { FederationWireTurnInputItem } from "./federation-turn-ingress";
 import type { FederationProtocolEngine, HistoryEngine, TurnEngine } from "./federation-coordinator";
+import { START_TURN_TIMEOUT_MS } from "./start-turn-timeout";
 
 export function singleFlightRpcKey(method: string, params: unknown): string {
   return JSON.stringify([method, params], (key, value: unknown) => {
@@ -48,7 +49,7 @@ export class LegacyV2Engine implements FederationProtocolEngine {
   readonly turns: TurnEngine = {
     start: async request => {
       const input = this.prepare ? await this.prepare(request.input) : request.input;
-      return this.rpc.request({ method: FEDERATION_BACKEND_METHODS.startTurn, params: { ...request, input } });
+      return this.rpc.request({ method: FEDERATION_BACKEND_METHODS.startTurn, params: { ...request, input }, timeoutMs: START_TURN_TIMEOUT_MS });
     },
     // V1 inline inputs are part of the caller's hash. Never stage or qualify them.
     submit: params => this.rpc.request({ method: FEDERATION_BACKEND_METHODS.submitTurnRequest, params }),

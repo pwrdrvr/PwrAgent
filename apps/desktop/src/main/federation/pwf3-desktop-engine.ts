@@ -55,6 +55,7 @@ import {
 } from "./pwf3-desktop-resource-adapter";
 import { gatewayOffer, nativeScopes } from "./pwf3-production-policy";
 import type { ReviewedTodoWorkflow } from "./pwf3-todo-start";
+import { START_TURN_TIMEOUT_MS } from "./start-turn-timeout";
 
 type Binding = Parameters<typeof bindApplication>;
 type Host = Binding[2];
@@ -1095,7 +1096,8 @@ function desktopClient(app: Application, peer: string, digests: SubmissionDigest
     async command(input: Dispatch, signal?: AbortSignal) {
       const long = ["handoff.import", "handoff.send", "thread.create", "thread.fork", "thread.hibernate",
         "launchpad.materialize"].includes(input.tag);
-      const budget = long ? 600000 : input.tag === "git.clone" ? 300000 : 60000;
+      const budget = long ? 600000 : input.tag === "git.clone" ? 300000
+        : input.tag === "turn.start" ? START_TURN_TIMEOUT_MS : 60000;
       const started = performance.now();
       const deadline = AbortSignal.timeout(budget);
       const active = signal ? AbortSignal.any([signal, deadline]) : deadline;
@@ -2432,7 +2434,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
 
   private async submitInput(client: Client, request: Input<"startTurn"> | Input<"steerTurn">,
     requestId: string | undefined, expectedTurnId?: string) {
-    const signal = AbortSignal.timeout(60000);
+    const signal = AbortSignal.timeout(expectedTurnId === undefined ? START_TURN_TIMEOUT_MS : 60000);
     const sender = this.localId?.();
     const staged = await prepareDesktopTurnInput(request.input.map(item =>
       sender && item.type === "text" ? { ...item, text: qualifyThreadUrlsInText(item.text, sender) } : item), this.roots(), signal);

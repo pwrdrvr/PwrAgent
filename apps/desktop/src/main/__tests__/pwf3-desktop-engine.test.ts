@@ -19,6 +19,7 @@ import { canonicalDurableSteerRequest, canonicalDurableTurnRequest } from "@pwra
 import { THREAD_FILE_MIME } from "../app-server/thread-file-delivery";
 import { DesktopRemoteBackend, DesktopThreadServices } from "../federation/pwf3-desktop-engine";
 import { FederationRemoteBackendClient } from "../federation/federation-backend-bridge";
+import { START_TURN_TIMEOUT_MS } from "../federation/start-turn-timeout";
 import { RemoteProjectService } from "../federation/remote-project-service";
 import { pushFederationFile } from "../federation/federation-file-push";
 import { pullDesktopMarkdown } from "../federation/federation-file-pull";
@@ -1165,6 +1166,14 @@ it("uses the long dispatch budget for checkout restoration", async () => {
   await client.dispatch({ tag: "thread.hibernate", target: thread, typedInput: { restore: true },
     requestId: "restore", createdAtMs: BigInt(Date.now()) }, AbortSignal.timeout(600000));
   expect(dispatch.mock.calls[0][1]).toBe(600000);
+});
+
+it("gives a turn start the owner's full launch budget", async () => {
+  const { client } = await network(false);
+  const dispatch = vi.spyOn(client.domain, "dispatch");
+  await client.dispatch({ tag: "turn.start", target: thread, typedInput: { input: "Go", queuePolicy: "queue" },
+    requestId: "launch", createdAtMs: BigInt(Date.now()) }).catch(() => undefined);
+  expect(dispatch.mock.calls[0][1]).toBe(START_TURN_TIMEOUT_MS);
 });
 
 it("returns only schedule metadata for a deferred launchpad", async () => {

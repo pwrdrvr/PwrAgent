@@ -181,6 +181,8 @@ export type ThreadTodoCardProps = ThreadTodoCardHandlers & {
   cardRef?: Ref<HTMLElement>;
   todo: ThreadTodo;
   running: boolean;
+  /** Do it here is sending the prompt; its thread has not accepted it yet. */
+  sendingHere?: boolean;
   /** The owning thread has an active turn; another repair must wait. */
   threadRunning?: boolean;
   mergeMethods?: ThreadTodoMergeMethodPreferences;
@@ -724,6 +726,7 @@ function ThreadTodoCardPager(props: { pager: NonNullable<ThreadTodoCardProps["pa
 
 function ActionThreadTodoCard(props: ThreadTodoCardProps) {
   const { todo } = props;
+  const running = props.running || props.sendingHere === true;
   const ciApprovals = todo.action ? [] : threadTodoCiApprovals(todo);
   const ciTitle = threadTodoCiApprovalTitle(ciApprovals);
   const dispatch = useTodoDispatchContext();
@@ -824,7 +827,7 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
   const prompt = action?.type === "start_thread" || action?.type === "send_message" ? action.prompt : undefined;
   const hasFacts = action?.type === "merge_pull_request" || action?.type === "add_forge_hands_off_rule";
   const runningLabel = ciTitle ? "Approving…"
-    : sendingMessage ? "Sending…"
+    : sendingMessage || props.sendingHere ? "Sending…"
     : action?.type === "merge_pull_request"
       ? mergeQueue
         ? mergeQueue.kind === "merge_train" ? "Adding to merge train…" : "Adding to queue…"
@@ -956,7 +959,7 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
         </>
       );
     }
-    if (props.running) {
+    if (running) {
       return (
         <span className="thread-todo-card__button thread-todo-card__button--busy" role="status">
           <PendingSpinner pairing="paired" size="sm" />
@@ -1326,7 +1329,7 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
         copying={copying}
         onCollapse={props.onCollapse}
         dismissLabel={`Dismiss to-do: ${ciTitle ?? todo.title}`}
-        dismissDisabled={props.running}
+        dismissDisabled={running}
         onDismiss={() => props.onResolve(todo, "dismissed")}
       />
       <ThreadTodoCardMeta
@@ -1338,7 +1341,7 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
           <TodoProjectPicker
             todo={todo}
             menu={threadTodoProjectIsChoosable(todo) ? props.projectMenu : undefined}
-            disabled={props.running}
+            disabled={running}
           />
         )}
       />
@@ -1398,14 +1401,14 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
           {resting.toggleAfter === "steps" ? restingToggle : null}
           {sendingMessage ? (
             <TodoMessageDestination todo={todo} target={messageTarget} localMachine={props.localMachine}
-              disabled={props.running} onSelect={(next) => chooseMessage({ messageTarget: next })} />
+              disabled={running} onSelect={(next) => chooseMessage({ messageTarget: next })} />
           ) : startsThread ? (
             <TodoDispatchFacts
               todo={todo}
               target={target}
               {...(action?.type === "start_thread" && action.executionMode
                 ? { access: formatExecutionModeLabel(action.executionMode) } : {})}
-              disabled={props.running || startRequiresUpdate}
+              disabled={running || startRequiresUpdate}
             />
           ) : action?.type === "merge_pull_request" ? (
             <dl className="thread-todo-card__facts">

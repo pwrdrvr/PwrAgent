@@ -470,7 +470,8 @@ const CLAUDE_AUTH_CHANGING_ENV_NAMES = new Set<string>([
  * of its own; this bounds the wait when it does not.
  */
 const CLAUDE_TASK_FOLLOW_UP_GRACE_MS = 5_000;
-const CLAUDE_MCP_STARTUP_TIMEOUT_MS = 30_000;
+/** Bounds each MCP step of a launch. Raise `START_TURN_TIMEOUT_MS` with it. */
+export const CLAUDE_MCP_STARTUP_TIMEOUT_MS = 30_000;
 
 function checkClaudeMcpServerResults(
   servers: NonNullable<Options["mcpServers"]>,

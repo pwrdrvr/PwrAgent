@@ -76,6 +76,8 @@ export type ThreadTodoStackProps = {
    * Resolves false when the composer would not take it.
    */
   onDoHere?: (todo: ThreadTodo, options?: ThreadTodoDoHereOptions) => Promise<boolean>;
+  /** Cards whose Do it here has not settled yet. */
+  sendingHereIds?: ReadonlySet<string>;
   /** Moves the stack below the find bar while it is open. */
   findOpen?: boolean;
   /** A thread row's to-do chip asked to show this thread's cards. */
@@ -498,6 +500,7 @@ export function ThreadTodoStack(props: ThreadTodoStackProps) {
               reviewSetup={props.reviewSetup}
               onShowReview={view.openReview}
               onDoHere={doHere}
+              sendingHere={props.sendingHereIds?.has(todo.id)}
               onSetItemChecked={(target, item, checked) => {
                 void view.setItemChecked(target, item.id, checked).catch((error: unknown) => {
                   showNotice({ todo: target, text: String(error), undoable: false });
