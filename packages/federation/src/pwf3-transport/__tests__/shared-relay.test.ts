@@ -32,6 +32,7 @@ async function service(rate = 4_000_000) {
   const seen: Buffer[] = [];
   const dropped: Buffer[] = [];
   let ended: string | undefined;
+  let silent = false;
   const capacity = Math.max(rate * 2, 131072);
   let bucket = { tokens: capacity, at: performance.now() };
   const tell = (socket: WebSocket | undefined, message: object) => socket?.send(JSON.stringify(message));
@@ -49,7 +50,7 @@ async function service(rate = 4_000_000) {
     tell(socket, { type: "peer", present: !!other() });
     tell(other(), { type: "peer", present: true });
     socket.on("message", (data: Buffer, binary) => {
-      if (ended) return;
+      if (ended || silent) return;
       if (!binary) return void (data.toString() === "ping" && socket.send("pong"));
       const now = performance.now();
       const tokens = Math.min(capacity, bucket.tokens + (now - bucket.at) / 1000 * rate);
@@ -70,11 +71,13 @@ async function service(rate = 4_000_000) {
     url: "ws://127.0.0.1:" + (server.address() as AddressInfo).port, ticket: side, iceServers: [],
     relay: { maxFrameBytes: 131072, bytesPerSecond: rate },
   });
-  return { join, end, seen, dropped, sides, get ended() { return ended; } };
+  return { join, end, seen, dropped, sides, get ended() { return ended; },
+    /** Keep TCP open but stop answering, as when the network is gone. */
+    vanish() { silent = true; } };
 }
 
 async function pair(room: Awaited<ReturnType<typeof service>>, native?: QuicOptions, trusted?: Pin,
-  viewerReady?: (session: Session) => void) {
+  viewerReady?: (session: Session) => void, hosted: { work?: Promise<void>; keepsFirst?: boolean } = {}) {
   const host = identity("host");
   const viewer = identity("viewer");
   let pins: Pin[] = [trusted ?? viewer];
@@ -94,11 +97,12 @@ async function pair(room: Awaited<ReturnType<typeof service>>, native?: QuicOpti
     ready(session) {
       const old = active.at(-1);
       active.push(session);
-      old?.close();
+      if (!hosted.keepsFirst) old?.close();
     },
     handle: async (frame, _signal, session) => {
       if (frame.lane !== 2 || frame.frameType !== 1) return;
       calls.push(frame.streamId);
+      await hosted.work;
       session.send({ lane: 2, frameType: 2, streamId: frame.streamId, flags: 0, payload: fields(1) });
     },
   }, stop.signal);
@@ -156,6 +160,56 @@ it("moves to QUIC, stops using the relay, and still ends when the service revoke
   expect(session.signal.aborted).toBe(true);
   await vi.waitFor(() => expect(test.active[1]!.signal.aborted).toBe(true));
   await link.closed;
+});
+
+it("ends a QUIC session within a minute when the service goes silent, and not before", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  cleanup.push(() => vi.useRealTimers());
+  // Whole ticks, with real time between them for the answers to arrive.
+  const pass = async (seconds: number) => {
+    for (let at = 0; at < seconds; at += 10) {
+      vi.advanceTimersByTime(10000);
+      await new Promise(resolve => { setTimeout(resolve, 40); });
+    }
+  };
+  const room = await service();
+  const test = await pair(room, quic);
+  const link = await test.dialing();
+  const host = await test.hosting;
+  const { session, release } = await link.upgrade(new AbortController().signal);
+  release();
+  await vi.waitFor(() => expect(link.session.signal.aborted).toBe(true));
+  await pass(120);
+  expect(session.signal.aborted).toBe(false);
+  // From here a revocation could not reach either device.
+  room.vanish();
+  await pass(60);
+  expect([session.signal.aborted, test.active[1]!.signal.aborted]).toEqual([true, true]);
+  await expect(Promise.all([link.ended, host.ended])).resolves.toEqual(["lost", "lost"]);
+});
+
+it("still hears a revocation when the first session closed while it was not reading", async () => {
+  const paused = vi.spyOn(WebSocket.prototype, "pause");
+  cleanup.push(() => paused.mockRestore());
+  let finish!: () => void;
+  const work = new Promise<void>(resolve => { finish = resolve; });
+  cleanup.push(() => finish());
+  const room = await service(40_000_000);
+  const test = await pair(room, quic, undefined, session => {
+    if (session.carrier !== "quic") return;
+    for (let sent = 0; sent < 24; sent++) test.call(first, Buffer.alloc(120000));
+  }, { work, keepsFirst: true });
+  const { session: first, upgrade } = await test.dialing();
+  const host = await test.hosting;
+  // Settles only after the host closes the first session.
+  upgrade(new AbortController().signal).then(({ release }) => release(), () => {});
+  await vi.waitFor(() => expect(paused).toHaveBeenCalled());
+  await vi.waitFor(() => expect(test.active).toHaveLength(2));
+  test.active[0]!.close();
+  // Tell only the host. A revoked peer need not hang up by itself.
+  room.sides.get("host")!.close(4401);
+  await expect(Promise.race([host.ended, new Promise(resolve => { setTimeout(resolve, 1000, "not heard"); })])).resolves.toBe("revoked");
+  expect(test.active[1]!.signal.aborted).toBe(true);
 });
 
 it("applies a pin change that arrives before the host has registered the QUIC session", async () => {

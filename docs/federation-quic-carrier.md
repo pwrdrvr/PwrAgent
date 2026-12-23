@@ -94,10 +94,12 @@ service's STUN and TURN servers. Without a direct path it stays on the relay.
 - The service ends a session that exceeds its rate, so each side limits itself
   to 45% of it. At the default of 4 MB/s, one direction gets about 1.8 MB/s.
 - The relay socket stays open after the move. If a device is revoked at the
-  service, the QUIC session closes.
+  service, the QUIC session closes. It also closes within a minute if the
+  service stops answering, because a revocation could not arrive then.
 
 **Not connected yet:** the desktop has no sign-in, device enrollment or session
-list for this service, and the service is not deployed. Only the library exists.
+list for this service, which is deployed for testing only. Only the library
+exists.
 
 ## Try it on macOS
 

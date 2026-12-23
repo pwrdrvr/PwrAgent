@@ -53,7 +53,7 @@ export interface RelayOptions extends Options {
 
 export interface RelayLink {
   session: Session;
-  /** Settles when the service ends the session or its socket is lost. */
+  /** Settles when the service ends the session, goes silent, or its socket is lost. */
   ended: Promise<RelayEnd>;
   /**
    * Move to native QUIC. Only the side that asked for the session may call it.
@@ -111,8 +111,16 @@ export function openRelay(join: RelayJoin, options: RelayOptions, signal: AbortS
     let upgrades = 0;
     const stopping = new AbortController();
     const timers = new Set<ReturnType<typeof setTimeout>>();
+    // After a move to QUIC this socket only carries a revocation. If the service
+    // went silent, one could not arrive, so the connection must not outlive it.
+    let heard = true;
     const keepalive = setInterval(() => {
-      if (socket.readyState === WebSocket.OPEN) socket.send("ping");
+      if (socket.readyState !== WebSocket.OPEN) return;
+      // An answer cannot be read while the session holds the socket back.
+      const paused = socket.isPaused;
+      if (!heard && !paused) return finish("lost");
+      heard = paused;
+      socket.send("ping");
     }, keepaliveMs);
     keepalive.unref();
 
@@ -187,6 +195,8 @@ export function openRelay(join: RelayJoin, options: RelayOptions, signal: AbortS
         resume: () => socket.resume(),
         close(code) {
           if (reason) return;
+          // A closed session never resumes, but the service can still revoke.
+          socket.resume();
           const notice = Buffer.alloc(closeBytes);
           notice.writeUInt16BE(code);
           socket.send(notice, { binary: true });
@@ -207,6 +217,7 @@ export function openRelay(join: RelayJoin, options: RelayOptions, signal: AbortS
     };
 
     socket.on("message", (data, binary) => {
+      heard = true;
       if (reason || !Buffer.isBuffer(data)) return;
       if (binary) {
         if (data.length === closeBytes) session?.close();
