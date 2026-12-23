@@ -426,7 +426,8 @@ export function renderTodoCard(todo: ConnectTodo, handlers: TodoCardHandlers): H
         }
       }
     } catch (error) {
-      if (error instanceof ReadError && !error.retryable) pendingRequestId = undefined;
+      // Even a refusal can follow an action that ran. A retry asks again
+      // with the same ID, and the computer runs it at most once.
       setFeedback(refusalText(error, handlers.hostLabel)
         ?? (error instanceof Error ? error.message : "Action failed."), true);
       setBusy(false);

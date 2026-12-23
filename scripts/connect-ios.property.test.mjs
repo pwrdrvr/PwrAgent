@@ -1181,3 +1181,91 @@ it("property: any set of pairings shows each thread once, by the best route", as
     }
   }), { numRuns: 100 });
 });
+
+// A gateway and three computers behind it. A read takes time, can fail, and shows
+// the cards that computer had when it answered.
+const todoStep = fc.oneof(
+  fc.record({ kind: fc.constant("row"), id: fc.nat(3) }),
+  fc.record({ kind: fc.constant("act"), id: fc.nat(3) }),
+  fc.record({ kind: fc.constant("look") }),
+  fc.record({ kind: fc.constant("route"), id: fc.nat(3), wanted: fc.boolean() }),
+  fc.record({ kind: fc.constant("health"), id: fc.nat(3), healthy: fc.boolean() }),
+  fc.record({ kind: fc.constant("wait"), ms: fc.constantFrom(1, 50, 400, 3000, 6000, 40000) }),
+);
+async function replayTodos(steps, delay) {
+  const { TodoReads } = await import("../apps/ios/todo-reads");
+  vi.useFakeTimers();
+  const lifetime = new AbortController();
+  try {
+    const ids = ["a", "b", "c", "d"];
+    const truth = new Map(ids.map(id => [id, 0]));
+    // What the phone was told about, by a changed row, an action or a look.
+    const wanted = new Set(ids), broken = new Set();
+    const reads = [];
+    const asked = new Set();
+    let reading = 0, painted = 0;
+    // The gateway itself is "a". Its own rows name no other computer.
+    const row = id => id === "a" ? {} : { remote: id };
+    let items = new Map(ids.map(id => [id, row(id)]));
+    const todos = new TodoReads({
+      wanted: id => wanted.has(id),
+      async read(id) {
+        expect(++reading).toBe(1);
+        const last = reads.findLast(read => read.id === id);
+        // Only an action on this computer can ask again without a pause.
+        if (last && !asked.delete(id)) expect(Date.now() - last.at).toBeGreaterThanOrEqual(5000);
+        reads.push({ id, at: Date.now() });
+        await new Promise(resolve => setTimeout(resolve, delay / 2));
+        const seen = truth.get(id);
+        await new Promise(resolve => setTimeout(resolve, delay / 2));
+        reading--;
+        if (broken.has(id)) throw new Error("Away");
+        return [{ seen }];
+      },
+      changed: () => { painted++; follow(); },
+    }, lifetime.signal);
+    const follow = () => todos.follow({ items, local: "a", owners: new Map(ids.slice(1).map(id => [id, {}])) });
+    follow();
+    for (const step of steps) {
+      const id = ids[step.id];
+      if (step.kind === "row") {
+        truth.set(id, truth.get(id) + 1);
+        items = new Map(items).set(id, row(id));
+        follow();
+      } else if (step.kind === "act") {
+        truth.set(id, truth.get(id) + 1);
+        asked.add(id);
+        todos.refresh(id);
+      } else if (step.kind === "look") {
+        truth.forEach((value, key) => truth.set(key, value + 1));
+        todos.refresh();
+      } else if (step.kind === "route") {
+        if (step.wanted) wanted.add(id);
+        else wanted.delete(id);
+        follow();
+      } else if (step.kind === "health") {
+        if (step.healthy) broken.delete(id);
+        else broken.add(id);
+      } else await vi.advanceTimersByTimeAsync(step.ms);
+      // A computer that another pairing serves never shows here as well.
+      expect([...todos.cards.keys()].filter(key => !wanted.has(key))).toEqual([]);
+    }
+    broken.clear();
+    await vi.advanceTimersByTimeAsync(120000);
+    expect(Object.fromEntries([...todos.cards].map(([key, [card]]) => [key, card.seen])))
+      .toEqual(Object.fromEntries([...truth].filter(([key]) => wanted.has(key))));
+    // Quiet computers are left alone.
+    const count = reads.length;
+    await vi.advanceTimersByTimeAsync(600000);
+    expect(reads).toHaveLength(count);
+    expect(painted).toBeLessThanOrEqual(reads.length + steps.length);
+  } finally {
+    lifetime.abort();
+    vi.useRealTimers();
+  }
+}
+
+it("DST: to-dos from other computers settle on what each one has, in any order of changes and failures", async () => {
+  await fc.assert(fc.asyncProperty(fc.array(todoStep, { maxLength: 24, size: "max" }), fc.constantFrom(2, 300, 7000), replayTodos),
+    { numRuns: Number(process.env.MBT_RUNS ?? 40) });
+});

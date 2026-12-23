@@ -116,9 +116,9 @@ threads on it and checks its reviews live. The work happens on the computer
 that has the thread, with its own projects, providers and forge account. A
 computer on an older version keeps threads and replies. Its reviews show the last
 saved status, and the computers sheet asks for an update. The phone sends each
-action once. If it cannot confirm one, trying again repeats the same request.
-To-dos from other computers refresh when one of their threads changes, after
-an action and when Attention opens.
+action once. After any failure, trying again repeats the same request.
+To-dos of each computer refresh when one of its own threads changes, after an
+action and when Attention opens, with at least five seconds between reads.
 
 When a computer connects or disconnects, only its rows come and go. The rest
 of the list stays on screen. This needs CONNECT v6 on both the phone and the

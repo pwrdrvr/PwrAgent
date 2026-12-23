@@ -1314,7 +1314,7 @@ An exact summary without `verify` is not routed. The dashboard already carries e
 * *Manage right.* A new thread and a to-do action need mask 15 from the phone. The phone's pairing supplies manage (8). The desktop link supplies operate (7), and never needs a manage grant of its own: two computers in one Federation already start threads and act on to-dos with turn_control. No switch, consent or second pairing is involved. Without mask 7 on the link the owner stays read only, for these operations as for replies.
 * *Owner admission.* As in v5, and through the same owner services as a phone paired with that computer. The owner answers from its own state: its own projects, providers, to-dos, forge account and shared request budget. Check admission again after each awaited step, before the owner starts any work with an effect and before delivery.
 * *Review check.* The owner checks one review that is attached to one of its own threads. A refusal covers that check only. It never ends the phone's session or withdraws a row.
-* *At most once.* The owner keeps the receipt of a new thread or to-do action in memory under the principal and request ID. The gateway sends each command once. The phone never sends one again by itself. When an outcome is unknown, the operator can repeat the request with the same ID, and an owner that ran it returns the first result. Receipts do not outlive the owner's process, so the phone says that the outcome was not confirmed.
+* *At most once.* The owner keeps the receipt of a new thread or to-do action in memory under the principal and request ID. Bound receipts per principal, so a busy phone never evicts another one's. The gateway sends each command once. The phone never sends one again by itself. The operator can repeat a failed request, and the phone keeps its ID after every failure: access can change after the owner acted, so even a refusal does not show that nothing ran. An owner that ran it returns the first result. Receipts do not outlive the owner's process, so the phone says that the outcome was not confirmed.
 * *Refusal text.* An owner may explain a refused command in the error message, as it does for its own paired phone. The gateway forwards that text to the phone unchanged and never logs it.
 
 **Phones with several pairings.** Each pairing keeps its own session, keys, dashboard and receipts. The phone merges the dashboards. No gateway learns about another pairing.
@@ -1323,7 +1323,7 @@ An exact summary without `verify` is not routed. The dashboard already carries e
 * A pairing with the owner itself always wins while the phone still holds its rows, including during a reconnect. Otherwise prefer a live pairing, then the one with more `access`, then the higher `version`, then pairing order.
 * The route of the row that is shown decides where every read and command goes. A command never moves to another route after it was sent.
 * An older gateway sends no identity. Hide another gateway's row only when backend, thread ID and creation time all match.
-* Ask each other owner for its to-dos through one pairing only, one read at a time.
+* Ask each other owner for its to-dos through one pairing only. Read one owner at a time, and only an owner whose own rows changed.
 
 The gateway's own settings may name connected owners that are missing from the dashboard and say why: the legacy protocol, an indirect route, an older build or a missing grant. Never send that list, its size or its existence to a phone.
 

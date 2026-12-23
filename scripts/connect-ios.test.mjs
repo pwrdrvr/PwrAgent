@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import fc from "fast-check";
 import { JSDOM } from "jsdom";
 import { afterEach, expect, it, vi } from "vitest";
-import { WireErrorCode } from "../packages/shared/src/contracts/pwf3";
+import { WireErrorCode, wireRetryable } from "../packages/shared/src/contracts/pwf3";
 import { openViewer, ReadError, tuple } from "../packages/federation/relay/viewer";
 
 vi.mock("../packages/federation/relay/viewer", async importOriginal => ({
@@ -27,14 +27,15 @@ it("loads the PwrDrvr device defaults before optional local overrides in Debug a
 // Run the bundled page's entry point. Only the native bridge and the
 // authenticated transport are fakes. Each cursor overlaps the next by one.
 let dom;
-afterEach(() => {
+function resetPage() {
   dom?.window.close();
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.resetModules();
   vi.clearAllMocks();
   vi.restoreAllMocks();
-});
+}
+afterEach(resetPage);
 
 const computerId = n => "00000000-0000-4000-8000-" + String(n).padStart(12, "0");
 const ownerId = computerId(1), officeId = computerId(2);
@@ -1009,7 +1010,7 @@ it("isolates remote summaries and resumes only the applied dashboard membership"
 
 // Two more computers behind the paired one. calls records each read with the
 // owner it was addressed to, and answer decides what that owner returns.
-async function remotePhone({ access = [7, 7], versions = [5, 5], names = ["Laptop", "Office"], answer, reviews = [], scopes = 7, ...options } = {}) {
+async function remotePhone({ access = [7, 7], versions = [5, 5], names = ["Laptop", "Office"], answer, reviews = [], scopes = 7, todos = 0, ...options } = {}) {
   const remotes = ["remote-a", "remote-b"];
   const coverage = grants => tuple([tuple("local", "included"),
     ...remotes.map((id, i) => tuple(id, "included", grants[i], names[i], grants[i] && versions[i]))], 90, "local", "Studio");
@@ -1026,11 +1027,12 @@ async function remotePhone({ access = [7, 7], versions = [5, 5], names = ["Lapto
     viewer.routing = true;
     viewer.actions = versions.some(version => version >= 7);
     viewer.scopes = scopes;
+    if (todos) viewer.todos = todos;
     const read = viewer.read, close = viewer.close;
     changed = openViewer.mock.calls.at(-1)[3];
     viewer.close = () => { closes.push(1); close(); };
     viewer.read = async (method, params, owner) => {
-      if (method === "collection.read" && !owner) return read(method, params);
+      if (method === "collection.read" && !owner && params.get(1) !== 11) return read(method, params);
       routed.push([method, owner, params]);
       const reply = await answer?.(method, owner, params);
       if (reply) return reply;
@@ -1291,9 +1293,9 @@ it("lists and runs to-dos on the computer that has them, once", async () => {
   expect(routed.map(([method, owner]) => [method, owner])).toEqual([["thread.history", "remote-a"], ["collection.read", "remote-a"]]);
 });
 
-it("reads another computer's to-dos when something changed there, one at a time and with a pause", async () => {
+it("reads a computer's to-dos when something changed there, one at a time and with a pause", async () => {
   let reading = 0, most = 0;
-  const { routed, tick, follow } = await remotePhone({ scopes: 15, versions: [7, 7], answer: actionsAnswer({
+  const { routed, tick, follow } = await remotePhone({ scopes: 15, versions: [7, 7], navigation: 5, todos: 1, answer: actionsAnswer({
     async fail() {
       most = Math.max(most, ++reading);
       await new Promise(resolve => setTimeout(resolve, 100));
@@ -1302,10 +1304,11 @@ it("reads another computer's to-dos when something changed there, one at a time 
   }) });
   await tick(1000);
   const reads = () => routed.map(([, owner]) => owner);
-  expect(reads()).toEqual(["remote-a", "remote-b"]);
+  expect(reads()).toEqual([undefined, "remote-a", "remote-b"]);
   await tick(60000);
-  expect(routed).toHaveLength(2);
-  // Twenty updates in a second to one computer's thread cost one more read.
+  expect(routed).toHaveLength(3);
+  // Twenty updates in a second to one computer's thread cost at most two
+  // more reads of it, and none of the paired computer or the other one.
   const listener = follow.mock.calls.at(-1)[1];
   for (let seq = 1; seq <= 20; seq++) {
     const row = tuple("remote-a", tuple("same", undefined, undefined, "Turn " + seq, undefined, 1, undefined, 10)
@@ -1317,8 +1320,8 @@ it("reads another computer's to-dos when something changed there, one at a time 
     await tick(50);
   }
   await tick(30000);
-  expect(reads().slice(2).filter(owner => owner === "remote-b")).toEqual([]);
-  expect(reads().slice(2).length).toBeLessThanOrEqual(2);
+  expect(new Set(reads().slice(3))).toEqual(new Set(["remote-a"]));
+  expect(reads().slice(3).length).toBeLessThanOrEqual(2);
   expect(most).toBe(1);
 });
 
@@ -1352,6 +1355,49 @@ it("starts a thread on another computer and opens it there", async () => {
   const [first, second] = routed.filter(([method]) => method === "command.dispatch").map(([, , params]) => params.get(3));
   expect(second).toBe(first);
 });
+
+// What can happen to one tap on its way to another computer and back. The
+// owner answers a request that it already ran with the first result.
+const outcomes = {
+  ok: [true], lost: [true, WireErrorCode.ERR_PEER_DISCONNECTED], late: [true, WireErrorCode.ERR_DEADLINE_EXCEEDED],
+  "access changed after it ran": [true, WireErrorCode.ERR_SCOPE_DENIED], offline: [false, WireErrorCode.ERR_PEER_OFFLINE],
+  denied: [false, WireErrorCode.ERR_SCOPE_DENIED], refused: [false, WireErrorCode.ERR_INVALID_REQUEST],
+};
+async function retryUntilDone(steps, start) {
+  const ran = new Map();
+  let next = 0;
+  const answer = actionsAnswer({ fail(method, _owner, params) {
+    if (method !== "command.dispatch" || params.get(1) === "turn.start") return;
+    const [runs, code] = outcomes[steps[next++] ?? "ok"];
+    if (runs) ran.set(params.get(3), (ran.get(params.get(3)) ?? 0) + 1);
+    if (code) return new ReadError(code, undefined, wireRetryable[code]);
+  } });
+  const result = await remotePhone({ scopes: 15, versions: [7, 7], navigation: 5, answer });
+  const tap = await start(result);
+  for (let i = 0; i <= steps.length && next <= steps.length; i++) {
+    tap();
+    await result.tick(100);
+  }
+  expect(next).toBe(steps.length + 1);
+  expect([...ran.keys()]).toHaveLength(1);
+}
+const newThread = async ({ tick }) => {
+  document.getElementById("new-thread").click();
+  await tick();
+  const sheet = document.getElementById("new-thread-sheet");
+  const computer = sheet.querySelector('select[aria-label="Computer"]');
+  computer.value = "remote-a";
+  computer.onchange();
+  await tick();
+  return () => sheet.querySelector("button.primary").click();
+};
+const runTodo = async ({ tick, main }) => {
+  tab("Attention");
+  await tick();
+  return () => [...main.querySelectorAll(".todo-card")].find(node => node.textContent.includes("remote-a")).querySelector("button.primary").click();
+};
+it.each(Object.keys(outcomes).slice(1).flatMap(outcome => [["new thread", outcome, newThread], ["to-do", outcome, runTodo]]))(
+  "repeats the same %s request after the outcome “%s”", (_name, outcome, start) => retryUntilDone([outcome], start));
 
 it.each([7, 15])("never offers a new thread on another computer without the right to manage it (%s)", async scopes => {
   const { tick, main, routed } = await remotePhone({ scopes, versions: [7, 7], access: scopes === 7 ? [7, 7] : [3, undefined],
@@ -1416,7 +1462,7 @@ it("asks an older computer for nothing that it cannot serve", async () => {
 
 // Studio and Laptop are both paired with this phone, and each lists the other
 // and Office. Each pairing has its own private ID for its computer.
-async function twoPairings({ versions = [7, 7], legacy = false, answer = actionsAnswer(), ...options } = {}) {
+async function twoPairings({ versions = [7, 7], legacy = false, todos = 0, answer = actionsAnswer(), ...options } = {}) {
   const studio = "studio", laptop = "laptop", office = "office";
   const self = { [ownerId]: studio, [officeId]: laptop };
   const row = (owner, title, time) => tuple(owner, tuple("same", undefined, undefined, title, undefined, 1, undefined, time)
@@ -1437,12 +1483,13 @@ async function twoPairings({ versions = [7, 7], legacy = false, answer = actions
     viewer.routing = true;
     viewer.actions = true;
     viewer.scopes = 15;
+    if (todos) Object.assign(viewer, { todos, navigation: 5 });
     if (legacy && id === officeId) viewer.dashboard = viewer.routing = viewer.actions = false;
     const read = viewer.read;
     viewer.read = async (method, params, owner) => {
-      if (method === "collection.read" && !owner) return read(method, params);
+      if (method === "collection.read" && !owner && params.get(1) === 1) return read(method, params);
       routed.push([self[id], method, owner, params]);
-      return await answer(method, owner, params)
+      return await answer(method, owner ?? self[id], params)
         ?? tuple([tuple("m", [tuple("m", "assistant", "From " + owner, "message", 0)])], undefined, undefined, tuple(1, 0));
     };
   } });
@@ -1502,6 +1549,61 @@ it("goes through the other gateway when one pairing is away", async () => {
   await tick();
   expect(routed[0].slice(0, 3)).toEqual(["studio", "thread.history", "laptop"]);
 });
+
+// Either connection can drop, stay away or come back at any time. Whatever
+// happened, a thread or card is never on screen twice, and everything returns.
+const link = fc.oneof(
+  fc.record({ drop: fc.constantFrom(ownerId, officeId) }),
+  fc.record({ block: fc.constantFrom(ownerId, officeId), blocked: fc.boolean() }),
+  fc.record({ view: fc.constantFrom("Threads", "Attention", "Reviews") }),
+  fc.record({ filter: fc.nat(3) }),
+  fc.record({ wait: fc.constantFrom(10, 900, 4000, 31000, 95000) }),
+);
+async function replayPairings(steps) {
+  const { titles, tick, main, disconnect } = await twoPairings({ todos: 1 });
+  const bridge = window.webkit.messageHandlers.phone.postMessage;
+  const original = bridge.getMockImplementation();
+  const blocked = new Set();
+  bridge.mockImplementation(async request => {
+    if (request.action === "open" && blocked.has(request.slot)) throw new Error("Unreachable");
+    return original(request);
+  });
+  const once = () => {
+    expect(titles()).toEqual([...new Set(titles())]);
+    expect(cards()).toEqual([...new Set(cards())]);
+  };
+  const pick = index => {
+    const picker = document.querySelector('select[aria-label="Filter by computer"]');
+    picker.value = picker.options[index % picker.options.length].value;
+    picker.onchange();
+  };
+  for (const step of steps) {
+    if (step.drop) disconnect(step.drop);
+    else if (step.block) blocked[step.blocked ? "add" : "delete"](step.block);
+    else if (step.view) tab(step.view);
+    else if (step.filter !== undefined) pick(step.filter);
+    else await tick(step.wait);
+    await tick();
+    once();
+  }
+  blocked.clear();
+  await tick(70000);
+  tab("Threads");
+  pick(0);
+  await tick();
+  expect(titles()).toEqual(["Office task", "Laptop task", "Studio task"]);
+  tab("Attention");
+  pick(0);
+  await tick(12000);
+  expect(cards().sort()).toEqual(["Card on laptop", "Card on office", "Card on studio"]);
+  expect(main.textContent).not.toContain("removed access");
+}
+it("DST: two pairings never show a thread or to-do twice while their connections come and go", async () => {
+  await fc.assert(fc.asyncProperty(fc.array(link, { minLength: 1, maxLength: 10, size: "max" }), async steps => {
+    try { await replayPairings(steps); }
+    finally { resetPage(); }
+  }), { numRuns: Number(process.env.MBT_RUNS ?? 3) });
+}, Number(process.env.MBT_RUNS ?? 0) > 3 ? 120000 : 20000);
 
 it("does not repeat a paired computer whose build cannot say which one it is", async () => {
   const { titles } = await twoPairings({ legacy: true });

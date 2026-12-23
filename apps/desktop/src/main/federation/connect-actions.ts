@@ -113,6 +113,9 @@ export function isConnectAction(tag: unknown): tag is ConnectActionTag {
   return (actionTags as readonly unknown[]).includes(tag);
 }
 
+const maxReceipts = 128;
+const maxReceiptCallers = 64;
+
 type CachedCommand = {
   hash: Buffer;
   snapshot: Map<number, DetCbor>;
@@ -330,7 +333,9 @@ type Collection = Parameters<Read>[0];
 export class ConnectActions {
   private readonly verifying = new Map<string, { pr: PrSummary; result: Promise<Observation | undefined> }>();
   private readonly collections = createCollectionService();
-  private readonly receipts = new Map<string, CachedCommand>();
+  // Bounded per caller. A busy phone never evicts another one's receipts,
+  // which would let that phone's retry run a second time.
+  private readonly receipts = new Map<string, Map<string, CachedCommand>>();
   private readonly inFlight = new Map<string, { hash: Buffer; promise: Promise<Map<number, DetCbor>> }>();
 
   /** An action reports the thread it changed, or nothing for the whole list. */
@@ -488,12 +493,14 @@ export class ConnectActions {
     }, page, true);
   }
 
-  private remember(key: string, entry: CachedCommand) {
-    if (this.receipts.size >= 128 && !this.receipts.has(key)) {
-      const oldest = this.receipts.keys().next().value;
-      if (oldest !== undefined) this.receipts.delete(oldest);
-    }
-    this.receipts.set(key, entry);
+  private remember(caller: string, key: string, entry: CachedCommand) {
+    const receipts = this.receipts.get(caller) ?? new Map<string, CachedCommand>();
+    // Keep the callers in order of use, and drop the least recent one.
+    this.receipts.delete(caller);
+    this.receipts.set(caller, receipts);
+    receipts.set(key, entry);
+    if (receipts.size > maxReceipts) receipts.delete(receipts.keys().next().value!);
+    if (this.receipts.size > maxReceiptCallers) this.receipts.delete(this.receipts.keys().next().value!);
   }
 
   /** Run one action at most once per request ID, or look up its receipt. */
@@ -507,7 +514,7 @@ export class ConnectActions {
     const target = record(args.get(dispatch ? 6 : 4));
     // The receipt namespace covers every authority that attested the phone.
     const cacheKey = `${caller.receipts}:${tag}:${requestId}`;
-    const existing = this.receipts.get(cacheKey);
+    const existing = this.receipts.get(caller.receipts)?.get(cacheKey);
     if (!dispatch) {
       if (!existing) throw refusal(E.ERR_RESOURCE_NOT_FOUND);
       return existing.snapshot;
@@ -665,7 +672,7 @@ export class ConnectActions {
     this.inFlight.set(cacheKey, { hash: digest, promise: job });
     try {
       const snapshot = await job;
-      this.remember(cacheKey, { hash: digest, snapshot });
+      this.remember(caller.receipts, cacheKey, { hash: digest, snapshot });
       return snapshot;
     } finally {
       this.inFlight.delete(cacheKey);

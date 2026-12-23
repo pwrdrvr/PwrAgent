@@ -14,7 +14,7 @@ import { DashboardState, type Tab } from "./dashboard-state";
 import { gatewaySession, type GatewayWindow, type RemoteOwner } from "./gateway";
 import { age, groups, route, work, type Computer, type Review, type Thread, type Work } from "./dashboard";
 import { belongs, combine, pairedWith, serves, through } from "./combined";
-import { RemoteTodos } from "./remote-todos";
+import { TodoReads } from "./todo-reads";
 import { decodeLaunchTargets, decodeTodos, refusalText, renderTodoCard, type ConnectLaunchTargets, type ConnectTodo } from "./todos";
 
 
@@ -490,7 +490,7 @@ type Owner = {
   items: Map<string, Work>;
   todos?: ConnectTodo[];
   loadTodos?: () => Promise<void>;
-  remoteTodos?: RemoteTodos;
+  todoReads?: TodoReads;
   /** Launch targets by owner, with this computer's own under "". */
   targets?: Map<string, ConnectLaunchTargets>;
   next?: Cursor;
@@ -896,7 +896,9 @@ function openDashboard(returnTo?: ReviewReturn) {
         }
         connect(owner.host, thread, undefined, undefined, initialPrompt || undefined);
       } catch (error) {
-        if (error instanceof ReadError && !error.retryable) createRequestId = undefined;
+        // Keep the request ID after any failure. Access can change after the
+        // computer started the thread, so even a refusal proves nothing. It
+        // answers a repeated request once and runs one that never ran.
         if (signal.aborted || !newThreadSheet.open) return;
         errorNode.hidden = false;
         errorNode.textContent = refusalText(error, name)
@@ -1001,7 +1003,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     }
     restoring = true;
     // A new to-do changes no row, so look for one when the operator does.
-    if (tab === "Attention") for (const owner of owners) owner.remoteTodos?.refresh();
+    if (tab === "Attention") for (const owner of owners) owner.todoReads?.refresh();
     render();
   }
   function restored() {
@@ -1262,7 +1264,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     routes = through(owners);
     // A computer that this phone paired with later filters by its own pairing.
     if (filter) filter = pairedWith(owners, filter)?.host.id ?? filter;
-    for (const owner of owners) if (owner.window) owner.remoteTodos?.follow(owner.window);
+    for (const owner of owners) if (owner.window) owner.todoReads?.follow(owner.window);
     if (reviewView) {
       const { owner, viewer, item, key } = reviewView;
       const live = owner.items.get(route(item.host, item));
@@ -1388,7 +1390,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     if (tab === "Attention") {
       choices(["All", "Watched", ...groups.slice(0, 3), "Pinned"]);
       const term = controls.viewFilter("Attention").query.toLowerCase();
-      const openTodos = owners.flatMap(owner => [...owner.todos ?? [], ...[...owner.remoteTodos?.cards.values() ?? []].flat()]);
+      const openTodos = owners.flatMap(owner => [...owner.todos ?? [], ...[...owner.todoReads?.cards.values() ?? []].flat()]);
       const shownTodos = openTodos.filter(todo => belongs(owners, todo, filter) && (!term || [todo.title, todo.detail ?? "", todo.threadTitle ?? "", todo.project ?? "", todo.action?.label ?? ""]
           .some(text => text.toLowerCase().includes(term))));
       if (shownTodos.length && scope === "All") {
@@ -1414,7 +1416,7 @@ function openDashboard(returnTo?: ReviewReturn) {
               showThreadLink: true,
               onOpenThread: (targetHost, thread) => connect(targetHost, remote ? { ...thread, machine: name } : thread),
               onRefresh: () => {
-                if (remote) owner?.remoteTodos?.refresh(remote);
+                if (remote) owner?.todoReads?.refresh(remote);
                 else void owner?.loadTodos?.();
                 void owner?.load?.();
               },
@@ -1842,8 +1844,8 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
       clearLoadRetry();
       owner.viewer = owner.next = owner.pending = undefined;
       owner.viewerGen = (owner.viewerGen ?? 0) + 1;
-      owner.remoteTodos?.stop();
-      owner.todos = owner.loadTodos = owner.remoteTodos = owner.targets = undefined;
+      owner.todoReads?.stop();
+      owner.todos = owner.loadTodos = owner.todoReads = owner.targets = undefined;
       owner.busy = false;
       owner.issue = owner.load = owner.reading = owner.deny = undefined;
       if (state === "Offline") {
@@ -2038,13 +2040,19 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
           }
         };
       }
-      if (viewer.actions) {
-        owner.remoteTodos = new RemoteTodos({
+      const own = (viewer.navigation ?? 0) >= 5 && viewer.todos >= 1;
+      if (viewer.dashboard && (own || viewer.actions)) {
+        owner.todoReads = new TodoReads({
           wanted: id => {
+            if (id === owner.window?.local) return !stopped && own;
+            if (!viewer.actions) return false;
             const best = routes().get(id);
             return !stopped && best?.view === owner && best.owner.state === "included" && serves(best.owner);
           },
-          read: async id => decodeTodos(host, await threadTodos(viewer, undefined, id), id),
+          async read(id) {
+            const remote = id === owner.window?.local ? undefined : id;
+            return decodeTodos(host, await threadTodos(viewer, undefined, remote), remote);
+          },
           changed: render,
         }, signal);
       }
@@ -2083,11 +2091,12 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
             clearTimeout(owner.expiry);
             dashboard.commit(host, owner);
             schedule.applied();
-            void owner.loadTodos?.();
             if (!refreshing) supervisor.recheck.settle(owner);
             render();
           },
         });
+        // The dashboard says which computer changed. Read only that one.
+        owner.loadTodos = async () => { if (owner.window) owner.todoReads?.refresh(owner.window.local); };
         owner.load = session.load;
         owner.reading = session.reading;
         await session.start();

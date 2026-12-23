@@ -6,12 +6,13 @@ const spacing = 5000;
 const failureSpacing = 30000;
 
 /**
- * To-do cards from the computers behind one gateway. A card does not change
- * its thread's row, so read a computer when it appears, when one of its rows
- * changes, after an action and when the operator looks. One read runs at a
- * time, and each computer waits between reads however busy its threads are.
+ * To-do cards from a gateway and the computers behind it. A card does not
+ * change its thread's row, so read a computer when it appears, when one of its
+ * own rows changes, after an action and when the operator looks. One read runs
+ * at a time. Each computer waits between reads however busy its threads are,
+ * and a busy one never causes reads of the others.
  */
-export class RemoteTodos {
+export class TodoReads {
   readonly cards = new Map<string, ConnectTodo[]>();
   private readonly queue = new Set<string>();
   private readonly last = new Map<string, number>();
@@ -38,7 +39,7 @@ export class RemoteTodos {
     const items: ReadonlyMap<string, Work> | undefined = this.window?.items;
     if (items && items !== window.items) {
       // Unchanged rows keep their object across updates.
-      for (const [key, item] of window.items) if (item.remote && items.get(key) !== item) touched.add(item.remote);
+      for (const [key, item] of window.items) if (items.get(key) !== item) touched.add(item.remote ?? window.local);
     }
     this.window = window;
     for (const id of [...this.cards.keys(), ...this.queue]) {
@@ -46,7 +47,7 @@ export class RemoteTodos {
       this.cards.delete(id);
       this.queue.delete(id);
     }
-    for (const id of window.owners.keys()) {
+    for (const id of this.known()) {
       if (this.port.wanted(id) && (!this.cards.has(id) || touched.has(id))) this.queue.add(id);
     }
     void this.drain();
@@ -55,8 +56,12 @@ export class RemoteTodos {
   /** Reread one computer now, or let every computer refresh at its own pace. */
   refresh(id?: string) {
     if (id) this.last.delete(id);
-    for (const next of id ? [id] : this.window?.owners.keys() ?? []) if (this.port.wanted(next)) this.queue.add(next);
+    for (const next of id ? [id] : this.known()) if (this.port.wanted(next)) this.queue.add(next);
     void this.drain();
+  }
+
+  private known() {
+    return this.window ? [this.window.local, ...this.window.owners.keys()] : [];
   }
 
   private async drain() {
