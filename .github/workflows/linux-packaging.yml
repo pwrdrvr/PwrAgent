@@ -61,7 +61,8 @@ jobs:
           cache-electron: "true"
 
       - name: Install RPM and Arch packaging tools
-        run: sudo apt-get update && sudo apt-get install -y rpm libarchive-tools
+        timeout-minutes: 5
+        run: bash .github/scripts/install-apt-packages.sh rpm libarchive-tools
 
       - name: Package Linux without publishing
         env:
