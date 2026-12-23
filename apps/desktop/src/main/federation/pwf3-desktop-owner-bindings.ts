@@ -942,8 +942,10 @@ function bindHostPorts(desktop: DesktopEngineServices, owner: string): DesktopPl
   return {
     async capture() {
       const status = await requireFn(backend.readPwrSnapConnectionStatus)();
-      const raw = status as unknown as { status?: string; connected?: boolean };
-      return { id: "pwrsnap", status: raw.status ?? (raw.connected ? "connected" : "disconnected"), version: JSON.stringify(status) };
+      return {
+        id: status.connectionId, status: status.availability, version: JSON.stringify(status),
+        capture: omitUndefinedFields(status),
+      };
     },
     shutdown: () => adminHost?.shutdownState ? adminHost.shutdownState() : unsupported(),
     update: () => adminHost?.updateState ? adminHost.updateState() : unsupported(),

@@ -306,7 +306,7 @@ export interface DesktopPlatformServices extends DesktopServices {
     delegate(allocation: Allocation, peer: string, caller: Write): Promise<Allocation | undefined>;
   };
   host: {
-    capture(caller: Read): Promise<Status>;
+    capture(caller: Read): Promise<Status & Pick<QueryResult<"admin.capture">, "capture">>;
     shutdown(caller: Read): Promise<Lifecycle>;
     update(caller: Read): Promise<Lifecycle>;
     policy(caller: Read): Promise<Policy & { facts?: QueryResult<"admin.hostPolicy">["facts"] }>;
@@ -744,7 +744,10 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
     },
     messagingBinding: async (s, c) => status(await messaging.binding(s, c)),
     adminWorkspace: async (s, c) => ({ enabled: await d.workspace.available(s.dirId, c) }),
-    adminCapture: async (_, c) => status(await host.capture(c)),
+    adminCapture: async (selector, c) => {
+      const result = await host.capture(c);
+      return { ...status(result), ...(selector.observation && result.capture && { capture: result.capture }) };
+    },
     adminShutdown: (_, c) => host.shutdown(c),
     adminUpdate: (_, c) => host.update(c),
     async adminHostPolicy(selector, c) {

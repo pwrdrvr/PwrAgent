@@ -1141,13 +1141,18 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
   }
   if (admin) {
     reads.adminApplications = async selector => {
+      if (selector.observation) return { items: [], applications: omitUndefinedFields(await admin.readApplications()) };
       const { terminals, editors } = await admin.readApplications();
       return page([...editors, ...terminals].map(({ id, name }) => ({ id, name })), selector);
     };
-    reads.adminLoad = async () => {
-      const { cpuCount, loadAvg1 } = await admin.getLoadStatus();
-      if (!cpuCount) unsupported();
-      return { capacity: cpuCount, busy: Math.min(cpuCount, Math.max(0, Math.round(loadAvg1))) };
+    reads.adminLoad = async selector => {
+      const load = await admin.getLoadStatus();
+      const capacity = load.cpuCount ?? 0;
+      if (!capacity && !selector.observation) unsupported();
+      return {
+        capacity, busy: Math.min(capacity, Math.max(0, Math.round(load.loadAvg1))),
+        ...(selector.observation && { load: omitUndefinedFields(load) }),
+      };
     };
   }
   if (recents) {
@@ -1171,9 +1176,11 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
   if (options.navigation) bindNavigation(options.navigation, writes);
   if (options.messagingPlatforms) {
     const platforms = options.messagingPlatforms;
-    reads.messagingPlatforms = async selector => page((await platforms()).map(({ platform, health, changedAt }) => ({
-      id: platform, status: health, revision: revision([platform, health, changedAt]),
-    })), selector);
+    reads.messagingPlatforms = async selector => selector.observation
+      ? { items: [], platforms: omitUndefinedFields(await platforms()) }
+      : page((await platforms()).map(({ platform, health, changedAt }) => ({
+        id: platform, status: health, revision: revision([platform, health, changedAt]),
+      })), selector);
   }
   if (options.factoryProjects) {
     const projects = options.factoryProjects;

@@ -1,3 +1,4 @@
+import * as observations from "./pwf3-host-observations";
 import * as mcp from "./pwf3-mcp";
 import { dependency, dependencyMetadata, dependencyMutation, dependencyReply, dependencySelection } from "./pwf3-dependencies";
 import * as factoryV2 from "./pwf3-factory-v2";
@@ -634,7 +635,6 @@ export const historyWindow = row({
 
 // §8.9. Each key is a native discriminator. The migration inventory lives
 // exclusively in tests. Keep selector and result together for each query.
-const empty = row({});
 const page = { cursor: opt(cursor), limit: opt(limit) };
 const threadPage = row({ thread: threadKey, ...page });
 const projectPage = row({ projectKey: id, ...page });
@@ -966,14 +966,18 @@ function buildQueries() {
     "pty.snapshot": query(10, 64n)(row({ sessionId: id, lease: id, lastOutputSeq: u64 }), snapshot),
     "tcp.services": query(11, 128n)(row({ ...page, thread: opt(threadKey) }), list(row({ serviceId: id, name: id, port: positive }))),
     "messaging.pdf": messaging(destination, flag),
-    "messaging.platforms": messaging(listing, list(state)),
+    "messaging.platforms": messaging(row({ ...page, observation: opt(lit(true)) }),
+      row({ items: array(state, 200), nextCursor: opt(cursor), platforms: opt(observations.platforms) })),
     "messaging.destinations": messaging(row({ ...page, lookup: opt(row({ context: originalContext, query: destinationQuery })) }),
       row({ items: array(destination, 200), nextCursor: opt(cursor), reply: opt(destinationReply) })),
     "messaging.binding": messaging(destination, state),
     "admin.workspace": admin(directory, flag),
-    "admin.applications": admin(listing, list(named)),
-    "admin.capture": admin(empty, state),
-    "admin.load": admin(empty, row({ busy: u16, capacity: u16 })),
+    "admin.applications": admin(row({ ...page, observation: opt(lit(true)) }),
+      row({ items: array(named, 200), nextCursor: opt(cursor), applications: opt(observations.applications) })),
+    "admin.capture": admin(row({ observation: opt(lit(true)) }),
+      row({ id, status: id, revision, capture: opt(observations.capture) })),
+    "admin.load": admin(row({ observation: opt(lit(true)) }),
+      row({ busy: u16, capacity: u16, load: opt(observations.load) })),
     "admin.shutdown": admin(ownerTarget, atomic(lifecycle)),
     "admin.update": admin(ownerTarget, atomic(lifecycle)),
     "admin.hostPolicy": admin(row({ facts: opt(lit(true)) }), row({
@@ -1916,6 +1920,11 @@ function buildRegistry() {
         "unpublished" in selector ? { requiredGrantScopes: q.mask | 2n, additionalProfiles: [[2, 5]] }
           : "refreshIntent" in selector || "refreshTrigger" in selector || "directoryRefresh" in selector
             ? { additionalProfiles: [[2, 5]] } : {});
+      continue;
+    }
+    if (tag === "messaging.platforms" || tag === "admin.applications" || tag === "admin.capture" || tag === "admin.load") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        selector.observation ? { additionalProfiles: [[2, 5]] } : {});
       continue;
     }
     if (tag === "thread.skills" || tag === "model.recents" || tag === "files.recent") {

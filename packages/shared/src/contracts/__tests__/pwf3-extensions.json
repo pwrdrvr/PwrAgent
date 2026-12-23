@@ -240,5 +240,9 @@
   "command.dispatch/model.record": "rQdlP1bcF45pdlpELOwVHlir1Zxdq5YuA7eJPLsesm0=",
   "domain.read/files.recent": "BeQVCQex3LSUdmk0ZvSBPPR1Os/JGAFrVULD7PGfIZM=",
   "domain.read/model.recents": "58e4U58OxqeQ0cVknDnu+OTIUEMLAqnA7Qg1lg9/LC4=",
-  "domain.read/thread.skills": "yzISo3DaUJhrljIEMbX9aTjOU3bankCHsvjVokTfjQo="
+  "domain.read/thread.skills": "yzISo3DaUJhrljIEMbX9aTjOU3bankCHsvjVokTfjQo=",
+  "domain.read/admin.applications": "6M0jO7FEPSUwc89r6Ne8jn67hTc8UxalHrxmxB1Y8QQ=",
+  "domain.read/admin.capture": "/ONufp2Pe0aNapxtJYZV9AOpmc/0F6/TVZhg0gHsHa0=",
+  "domain.read/admin.load": "FMhJiRN0dZJnMQSA6vwRLLuFb0qvmmXnwW5QpiR8ETc=",
+  "domain.read/messaging.platforms": "qO8b/RvNo++zuiocV/g/EPvOAcWqMy5xZ21ondR8mUU="
 }

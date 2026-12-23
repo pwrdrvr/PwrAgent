@@ -602,3 +602,27 @@ it.each([false, true])("preserves skill groups and model scopes without calling 
   await expect(backend.listThreads()).rejects.toThrow();
   expect(legacy).not.toHaveBeenCalled();
 });
+
+it.each([false, true])("returns only owner-observed application, capture, load and messaging data (routed %s)", async routed => {
+  const { owner, backend, legacy } = await network(routed, false, undefined, undefined, undefined, true);
+  const load = { cpuCount: 8, loadAvg1: 0.25, loadAvg5: 3.8, loadAvg15: 1.9, availableMemoryBytes: 1000, sampledAt: 123 };
+  const capture = { connectionId: "pwrsnap", displayName: "PwrSnap", availability: "installed", configured: false };
+  const setting = { value: "", source: "default" };
+  const runtime = { path: setting, discovery: { candidates: [] } };
+  const snapshot = {
+    editors: [], terminals: [{ id: "term", kind: "terminal", name: "Term", source: "path", canOpenWorkspace: true }],
+    preferredEditorId: setting, preferredTerminalId: setting, git: runtime,
+    gh: { ...runtime, enabled: { ...setting, value: false } },
+  };
+  const platforms = [{ platform: "slack", health: "degraded", changedAt: 24, degradationReasons: [
+    { key: "warning", kind: "rate-limited", startedAt: 20, expiresAt: 85, retryAfterMs: 45 },
+  ] }];
+  Object.assign(owner.desktop.admin!, { readApplications: async () => snapshot, getLoadStatus: async () => load });
+  Object.assign(owner.desktop, { messagingPlatforms: async () => platforms });
+  Object.assign(owner.desktop.backend, { readPwrSnapConnectionStatus: async () => capture });
+  expect(await backend.getLoadStatus()).toEqual(load);
+  expect(await backend.readApplications()).toEqual(snapshot);
+  expect(await backend.readPwrSnapConnectionStatus()).toEqual(capture);
+  expect(await backend.readMessagingPlatformStatuses()).toEqual(platforms);
+  expect(legacy).not.toHaveBeenCalled();
+});

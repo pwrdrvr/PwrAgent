@@ -4045,8 +4045,8 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async readApplications() {
     const client = this.native();
     if (!client) return super.readApplications();
-    const res = await client.read({ tag: "admin.applications", selector: {} });
-    return { editors: res.items.map(i => ({ id: i.id, name: i.name })), terminals: [] } as unknown as Awaited<ReturnType<Backend["readApplications"]>>;
+    const res = await client.read({ tag: "admin.applications", selector: { observation: true } });
+    return res.applications ?? unsupported();
   }
 
   override async openApplication(request: Input<"openApplication">) {
@@ -4061,22 +4061,22 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async readMessagingPlatformStatuses() {
     const client = this.native();
     if (!client) return super.readMessagingPlatformStatuses();
-    const res = await client.read({ tag: "messaging.platforms", selector: {} });
-    return res.items.map(i => ({ platform: i.id, health: i.status, changedAt: 0 })) as unknown as Awaited<ReturnType<Backend["readMessagingPlatformStatuses"]>>;
+    const res = await client.read({ tag: "messaging.platforms", selector: { observation: true } });
+    return res.platforms ?? unsupported();
   }
 
   override async readPwrSnapConnectionStatus() {
     const client = this.native();
     if (!client) return super.readPwrSnapConnectionStatus();
-    const res = await client.read({ tag: "admin.capture", selector: {} });
-    return { connected: res.status === "connected", status: res.status } as unknown as Awaited<ReturnType<Backend["readPwrSnapConnectionStatus"]>>;
+    const res = await client.read({ tag: "admin.capture", selector: { observation: true } });
+    return res.capture ?? unsupported();
   }
 
   override async getLoadStatus() {
     const client = this.native();
     if (!client) return super.getLoadStatus();
-    const res = await client.read({ tag: "admin.load", selector: {} });
-    return { cpuCount: res.capacity, loadAvg1: res.busy } as unknown as Awaited<ReturnType<Backend["getLoadStatus"]>>;
+    const res = await client.read({ tag: "admin.load", selector: { observation: true } });
+    return res.load ?? unsupported();
   }
 
   override async trustCodexProject(request: Input<"trustCodexProject">) {
