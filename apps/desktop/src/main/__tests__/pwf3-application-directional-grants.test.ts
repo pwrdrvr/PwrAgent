@@ -140,3 +140,44 @@ it("keeps a revoked shell silent on both raw and envelope transports until an au
   await new Promise(resolve => setImmediate(resolve));
   expect(next.sendStream).toHaveBeenCalledOnce();
 });
+
+it.each([false, true])("ends a shell whose stream closed while it started (resumed history: %s)", async resumed => {
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const service = new FederationPtyService({
+    resolveThreadCwd: async () => "/",
+    sendNotification: () => true,
+    spawnPty: async () => {
+      started.resolve();
+      await release.promise;
+      let exit!: (event: { exitCode: number }) => void;
+      return {
+        cwd: "/", shell: { file: "sh", args: [] },
+        pty: {
+          write() {}, resize() {}, pause() {}, resume() {}, kill() { exit({ exitCode: 0 }); },
+          onData: () => ({ dispose() {} }),
+          onExit(listener) { exit = listener; return { dispose() {} }; },
+        },
+      };
+    },
+  });
+  onTestFinished(() => service.disposeAll());
+  const close = vi.spyOn(service, "close");
+  if (resumed) {
+    const list = service as unknown as { archived: Map<string, unknown> };
+    list.archived.set("saved", { version: 1, peerId: "peer", savedAt: 0,
+      summary: { sessionId: "saved", threadKey: "codex:t", createdAt: 1, status: "restored" },
+      snapshot: { cols: 80, rows: 24, seq: 1, timestamp: 0, truncated: false, data: "history" } });
+  }
+  const { app, incoming } = fixture(64n, 0n, service);
+  const pending = app.openRaw("peer", { ...request, pwf3StreamId: 1, ...(resumed && { resumeSessionId: "saved" }) });
+  await started.promise;
+  incoming.abort();
+  release.resolve();
+  await expect(pending).rejects.toThrow();
+  // The viewer never learned a new shell's id. A resumed one keeps its history.
+  expect(close).toHaveBeenCalledExactlyOnceWith("peer", {
+    sessionId: resumed ? "saved" : expect.any(String), retainHistory: resumed,
+  });
+  expect(await service.list("peer", { backend: "codex", threadId: "t" })).toHaveLength(Number(resumed));
+});

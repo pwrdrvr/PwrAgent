@@ -727,7 +727,6 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   // Different desktop windows obtain different backend objects. Coalesce
   // only outstanding reads on this engine and authenticated route.
   const digests = new SubmissionDigests(join(host.originRoot, "outbound"));
-  const recoveringTerminals = new WeakMap<Session, Set<string>>();
   const terminalCatalogs = new WeakMap<Session, Map<string, string>>();
   const pending = new Map<string, { peer: string; link: Session; read: ReturnType<Backend["readThread"]> }>();
   return {
@@ -748,18 +747,8 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     async recoverTerminal(peer: string, sessionId: string) {
       // A reconnect snapshot arrives by notification. Bind a fresh Lane 4
       // stream before the next keystroke, without forwarding renderer credits.
-      const session = ingress(peer);
-      if (!session || !this.client(peer)) return;
-      const active = recoveringTerminals.get(session) ?? new Set<string>();
-      recoveringTerminals.set(session, active);
-      const key = JSON.stringify([peer, sessionId]);
-      if (active.has(key)) return;
-      active.add(key);
-      try {
-        await this.remotePty(peer, unsupported).snapshot!({ sessionId });
-      } finally {
-        active.delete(key);
-      }
+      if (!ingress(peer) || !this.client(peer)) return;
+      await this.remotePty(peer, unsupported).recover!({ sessionId });
     },
     remotePty(peer: string, legacy: () => FederationRemotePtyOperations) {
       if (!this.client(peer)) return legacy();
@@ -821,15 +810,18 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
             });
           },
           async snapshot({ sessionId, pwf3StreamId }) {
-            const terminal = await binding(sessionId, true);
             const capture = async () => {
-              if (!pwf3StreamId && terminal) {
+              if (!pwf3StreamId) {
+                const terminal = await binding(sessionId, true);
+                if (!terminal) throw new CommandError(E.ERR_PEER_DISCONNECTED);
                 return client.read({ tag: "pty.snapshot", selector: { sessionId, lease: terminal.lease, lastOutputSeq: 0n } });
               }
-              if (!pwf3StreamId) throw new CommandError(E.ERR_PEER_DISCONNECTED);
+              // The owner proves ownership from the viewer and session id.
+              // Looking up a lease would list every terminal once per
+              // reattach, and it can be replaced before the owner checks it.
               const receipt = await client.command({
                 ...admission(client), tag: "pty.reattach", target: { sessionId },
-                typedInput: { streamId: pwf3StreamId, lastOutputSeq: 0n, ...(terminal && { lease: terminal.lease }) },
+                typedInput: { streamId: pwf3StreamId, lastOutputSeq: 0n },
               });
               if (receipt.tag !== "pty.reattach" || receipt.outcome !== "completed" || !receipt.result) {
                 throw new Error("Terminal reattachment was not confirmed.");
@@ -871,6 +863,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       const controls: FederationRemotePtyOperations = {
         open: request => current().open(request),
         snapshot: request => current().snapshot!(request),
+        recover: async request => { await current().recover?.(request); },
         list: request => current().list!(request),
         rename: request => current().rename!(request),
         input: request => current().input(request),

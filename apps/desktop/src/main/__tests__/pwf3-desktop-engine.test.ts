@@ -235,7 +235,7 @@ async function terminalFixture(routed = false) {
   }]);
   const list = () => client.read({ tag: "pty.list", selector: {} });
   const { sessionId, lease } = (await list()).items[0];
-  return { owner, client, control, list, first, scope: { sessionId, lease } };
+  return { owner, viewer, client, control, list, first, scope: { sessionId, lease } };
 }
 
 it.each([false, true])("credits ordered live PTY output only on its original binding (gateway %s)", async routed => {
@@ -1230,6 +1230,21 @@ it("reattaches raw PTY output on a reconnect snapshot before any user input", as
   await new Promise<void>(resolve => setImmediate(resolve));
   expect(owner.ack).toHaveBeenCalledExactlyOnceWith("viewer", { sessionId, bytes: 3 });
   expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("binds a new stream when the owner dropped one the viewer still holds (gateway %s)", async routed => {
+  const { owner, viewer, scope: { sessionId } } = await terminalFixture(routed);
+  const list = vi.mocked(owner.pty.describe).mockClear();
+  // A late route notice clears the owner's writer without resetting the
+  // stream. Its snapshot notice is all the viewer learns.
+  await viewer.engine.recoverTerminal("owner", sessionId);
+  expect(owner.writers).toHaveLength(2);
+  owner.writers[1](sessionId, 2, Buffer.from("new"));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  // Output returns credit only on a bound stream. Without it the shell pauses.
+  expect(owner.ack).toHaveBeenCalledExactlyOnceWith("viewer", { sessionId, bytes: 3 });
+  // A reattach must not list the viewer's other terminals.
+  expect(list).not.toHaveBeenCalled();
 });
 
 it("publishes Factory changes from owner workflow writes and config revisions", async () => {
