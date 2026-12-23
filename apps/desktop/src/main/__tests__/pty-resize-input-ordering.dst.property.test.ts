@@ -15,7 +15,7 @@ import {
 import { bindApplication } from "../federation/pwf3-application";
 import type { CarrierConfig } from "../federation/pwf3-carrier-host";
 import { ProductionPolicy } from "../federation/pwf3-production-policy";
-import { PTY_RESIZE_INTERVAL_MS } from "../terminal/pty-resize";
+import { PTY_RESIZE_INTERVAL_MS, PTY_RESIZE_SETTLE_MS } from "../terminal/pty-resize";
 import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 
 // The rule every case checks: once a resize has been acknowledged, input sent
@@ -124,6 +124,18 @@ it("restores a size the shell wrote back before the input that follows it", asyn
   pty().writeBack();
   service.input("viewer", { sessionId, dataBase64: "YQ==" });
   expect(pty().writes).toEqual([{ cols: 71, rows: 19 }]);
+});
+
+it("keeps a size chosen in the shell once the last resize has settled", async () => {
+  const { service, sessionId, pty } = await ownerFixture();
+  const input = () => service.input("viewer", { sessionId, dataBase64: "YQ==" });
+  service.resize("viewer", { sessionId, cols: 71, rows: 19 });
+  vi.advanceTimersByTime(PTY_RESIZE_SETTLE_MS);
+  input();
+  // `stty cols 132`
+  pty().size = { cols: 132, rows: 19 };
+  input();
+  expect(pty().writes).toEqual([{ cols: 71, rows: 19 }, { cols: 132, rows: 19 }]);
 });
 
 it("applies a paced resize before the input that follows it", async () => {

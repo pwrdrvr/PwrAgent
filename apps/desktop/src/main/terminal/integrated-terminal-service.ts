@@ -562,32 +562,15 @@ export class IntegratedTerminalService {
     if (updateBlockingWorkIsHeld()) throw new Error("PwrAgent is restarting. Retry after it relaunches.");
     const session = this.sessionsById.get(request.sessionId);
     if (!session) return;
-    // A paced resize is left to its timer, at most one interval away. xterm's
-    // automatic replies arrive here too, so flushing would let a repaint that
-    // queries the terminal defeat the pacing during a window drag.
-    this.reassertSize(session);
-    session.pty.write(request.data);
-  }
-
-  /**
-   * GNU readline reads the window size and writes it straight back before
-   * each line it reads (`set_winsize` in rltty.c), so bash can undo a resize
-   * that lands between those two calls. Setting an unchanged size is a no-op
-   * for the kernel, with no SIGWINCH; after such a write-back it restores
-   * the size. ConPTY keeps the console size itself.
-   */
-  private reassertSize(session: TerminalSession): void {
-    if (this.platform === "win32") return;
-    const size = session.resizes.appliedSize;
-    if (!size) return;
-    try {
-      session.pty.resize(size.cols, size.rows);
-    } catch (error) {
-      this.logger.warn("resize-failed", {
-        error: error instanceof Error ? error.message : String(error),
-        sessionId: session.sessionId,
-      });
+    // Set a recent resize again in case the shell wrote an older size back.
+    // ConPTY keeps the console size itself. A paced resize is left to its
+    // timer, at most one interval away: xterm's automatic replies arrive here
+    // too, so flushing would let a repaint that queries the terminal defeat
+    // the pacing during a window drag.
+    if (this.platform !== "win32") {
+      session.resizes.reassert((cols, rows) => session.pty.resize(cols, rows));
     }
+    session.pty.write(request.data);
   }
 
   resize(request: IntegratedTerminalResizeRequest): void {

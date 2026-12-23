@@ -32,6 +32,14 @@ const MIN_DIMENSION = 2;
  */
 export const PTY_RESIZE_INTERVAL_MS = 50;
 
+/**
+ * How long after a resize a shell may still undo it. GNU readline reads the
+ * window size and writes it straight back before each line it reads
+ * (`set_winsize` in rltty.c), so a resize that lands between those two calls
+ * is lost. They are microseconds apart; a second allows for a busy machine.
+ */
+export const PTY_RESIZE_SETTLE_MS = 1_000;
+
 export function clampTerminalColumns(value: number): number {
   return clampInteger(value, DEFAULT_COLUMNS, MIN_DIMENSION, MAX_COLUMNS);
 }
@@ -65,9 +73,9 @@ export type PtyResizeCoalescerOptions = {
   intervalMs?: number;
   now?: () => number;
   /**
-   * Reports a throw from a deferred apply. A deferred resize has no caller
-   * left to throw to, and an uncaught throw from a timer takes down the main
-   * process.
+   * Reports a throw from a deferred apply, or from `reassert`. Neither has a
+   * caller that asked for the size left to throw to, and an uncaught throw
+   * from a timer takes down the main process.
    */
   onDeferredError?: (error: unknown) => void;
 };
@@ -122,6 +130,8 @@ export class PtyResizeCoalescer {
   private appliedAt = Number.NEGATIVE_INFINITY;
   private pending?: PtySize;
   private timer?: ReturnType<typeof setTimeout>;
+  /** Whether the shell may still have undone the last applied size. */
+  private unsettled = false;
 
   private disposed = false;
 
@@ -139,11 +149,6 @@ export class PtyResizeCoalescer {
       cols: clampTerminalColumns(options.spawnedCols),
       rows: clampTerminalRows(options.spawnedRows),
     };
-  }
-
-  /** The size last applied, or `undefined` once `forget` withdrew it. */
-  get appliedSize(): PtySize | undefined {
-    return this.applied && { ...this.applied };
   }
 
   /**
@@ -196,9 +201,33 @@ export class PtyResizeCoalescer {
     this.applyPending();
   }
 
+  /**
+   * Sets the applied size again, for an owner to call before it writes input,
+   * in case the shell undid the last resize (see `PTY_RESIZE_SETTLE_MS`).
+   * Setting an unchanged size is a no-op for the kernel, with no SIGWINCH.
+   *
+   * It stops with the first call past the settle time. From then on a
+   * different size is one the shell was told to use, such as `stty cols 132`,
+   * and must survive the next keystroke. It also stops when `set` throws: the
+   * PTY is gone, and every later keystroke would report the same failure.
+   */
+  reassert(set: (cols: number, rows: number) => void): void {
+    if (!this.unsettled || !this.applied) return;
+    // Negative after the wall clock steps back, which must not extend this.
+    const elapsed = this.now() - this.appliedAt;
+    if (elapsed < 0 || elapsed >= PTY_RESIZE_SETTLE_MS) this.unsettled = false;
+    try {
+      set(this.applied.cols, this.applied.rows);
+    } catch (error) {
+      this.unsettled = false;
+      this.onDeferredError?.(error);
+    }
+  }
+
   /** Stops a queued resize from reaching a PTY that is being torn down. */
   dispose(): void {
     this.disposed = true;
+    this.unsettled = false;
     if (this.timer !== undefined) {
       clearTimeout(this.timer);
       this.timer = undefined;
@@ -262,5 +291,6 @@ export class PtyResizeCoalescer {
     // recording it would suppress the retry that corrects it.
     this.applied = next;
     this.appliedAt = this.now();
+    this.unsettled = true;
   }
 }
