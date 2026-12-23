@@ -38,12 +38,24 @@ it("requests the original, not the preview, and puts its bytes on the clipboard"
   expect(Buffer.from(await item.data["image/png"].arrayBuffer())).toEqual(PNG);
 });
 
-it("leaves the copy to the caller when the original is unavailable or was never replaced", async () => {
+it("leaves the copy to the caller when the pixels on screen are already the original", async () => {
   expect(await copyTranscriptImagePreviewOriginal(ORIGINAL)).toBe(false);
   expect(resolveFederatedImage).not.toHaveBeenCalled();
   mocks.isEmpty.mockReturnValue(true);
   expect(await copyTranscriptImagePreviewOriginal(`${ORIGINAL}?preview=1`)).toBe(false);
+  expect(mocks.write).not.toHaveBeenCalled();
+});
+
+it("copies the cached preview when the peer cannot send the original", async () => {
+  resolveFederatedImage.mockImplementation(async ({ preview }) => {
+    if (!preview) throw new Error("peer offline");
+    return { dataBase64: PNG.toString("base64"), mimeType: "image/png" };
+  });
+  expect(await copyTranscriptImagePreviewOriginal(`${ORIGINAL}?preview=1`)).toBe(true);
+  expect(mocks.write).toHaveBeenCalledOnce();
+  // With neither, nothing is copied: the transcript may have scrolled since the click.
+  mocks.write.mockReset();
   resolveFederatedImage.mockRejectedValue(new Error("peer offline"));
-  expect(await copyTranscriptImagePreviewOriginal(`${ORIGINAL}?preview=1`)).toBe(false);
+  expect(await copyTranscriptImagePreviewOriginal(`${ORIGINAL}?preview=1`)).toBe(true);
   expect(mocks.write).not.toHaveBeenCalled();
 });

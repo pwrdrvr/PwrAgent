@@ -1032,7 +1032,8 @@ export function observeFederatedCompletedItemRendererImageParts(
   }
 }
 
-const DEFAULT_FEDERATED_IMAGE_CACHE_MAX_ENTRIES = 64;
+/** Bytes are the real bound; the entry count only caps bookkeeping. */
+const DEFAULT_FEDERATED_IMAGE_CACHE_MAX_ENTRIES = 1024;
 const DEFAULT_FEDERATED_IMAGE_CACHE_MAX_BYTES = 32 * 1024 * 1024;
 
 /**
@@ -1042,7 +1043,8 @@ const DEFAULT_FEDERATED_IMAGE_CACHE_MAX_BYTES = 32 * 1024 * 1024;
  *
  * A preview and its original are separate entries. An owner may answer a
  * preview request with the original (a small image, or an owner that predates
- * previews); that answer is kept as the original, so it is never sent twice.
+ * previews); that answer is kept as the original, so it is never sent twice,
+ * even to a request for the original that overlaps it.
  */
 export function createCachedFederatedImageResolver(
   resolveFederatedImage: NonNullable<TranscriptImageProtocolInstallOptions["resolveFederatedImage"]>,
@@ -1050,15 +1052,34 @@ export function createCachedFederatedImageResolver(
 ): NonNullable<TranscriptImageProtocolInstallOptions["resolveFederatedImage"]> {
   const maxEntries = Math.max(1, options.maxEntries ?? DEFAULT_FEDERATED_IMAGE_CACHE_MAX_ENTRIES);
   const maxBytes = Math.max(1, options.maxBytes ?? DEFAULT_FEDERATED_IMAGE_CACHE_MAX_BYTES);
+  type Transfer = { response: FederatedTranscriptImageResponse; isOriginal: boolean };
   const cache = new Map<string, { response: FederatedTranscriptImageResponse; bytes: number }>();
-  const inFlight = new Map<string, Promise<FederatedTranscriptImageResponse>>();
+  const inFlight = new Map<string, Promise<Transfer>>();
   let totalBytes = 0;
+
+  const store = (key: string, response: FederatedTranscriptImageResponse, bytes: number): void => {
+    const previous = cache.get(key);
+    if (previous) {
+      totalBytes -= previous.bytes;
+      cache.delete(key);
+    }
+    while (cache.size >= maxEntries || totalBytes + bytes > maxBytes) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = cache.get(oldestKey);
+      cache.delete(oldestKey);
+      if (oldest) totalBytes -= oldest.bytes;
+    }
+    cache.set(key, { response, bytes });
+    totalBytes += bytes;
+  };
 
   return async (request) => {
     const originalKey = `${request.instanceId}\u0000${request.url}`;
-    const requestKey = request.preview ? `${originalKey}\u0000preview` : originalKey;
+    const previewKey = `${originalKey}\u0000preview`;
     // The original also satisfies a preview request; never the reverse.
-    for (const key of new Set([requestKey, originalKey])) {
+    const usableKeys = request.preview ? [previewKey, originalKey] : [originalKey];
+    for (const key of usableKeys) {
       const hit = cache.get(key);
       if (hit) {
         cache.delete(key);
@@ -1066,40 +1087,35 @@ export function createCachedFederatedImageResolver(
         return hit.response;
       }
     }
-    const existing = inFlight.get(requestKey);
-    if (existing) {
-      return await existing;
+    for (const key of usableKeys) {
+      const existing = inFlight.get(key);
+      if (existing) return (await existing).response;
     }
-    const pending = (async () => {
+
+    const transfer = async (): Promise<Transfer> => {
       const response = await resolveFederatedImage(request);
       const decoded = decodeFederatedTranscriptImageResponse(response);
-      if (decoded && decoded.bytes.byteLength <= maxBytes) {
-        const key = response.preview === true ? requestKey : originalKey;
-        const canonical: FederatedTranscriptImageResponse = {
-          dataBase64: decoded.bytes.toString("base64"),
-          mimeType: decoded.mimeType,
-        };
-        const previous = cache.get(key);
-        if (previous) {
-          totalBytes -= previous.bytes;
-          cache.delete(key);
-        }
-        while (cache.size >= maxEntries || totalBytes + decoded.bytes.byteLength > maxBytes) {
-          const oldestKey = cache.keys().next().value;
-          if (oldestKey === undefined) break;
-          const oldest = cache.get(oldestKey);
-          cache.delete(oldestKey);
-          if (oldest) totalBytes -= oldest.bytes;
-        }
-        cache.set(key, { response: canonical, bytes: decoded.bytes.byteLength });
-        totalBytes += decoded.bytes.byteLength;
-        return canonical;
+      if (!decoded) return { response, isOriginal: false };
+      const isOriginal = !(request.preview && response.preview === true);
+      const canonical: FederatedTranscriptImageResponse = {
+        dataBase64: decoded.bytes.toString("base64"),
+        mimeType: decoded.mimeType,
+      };
+      if (decoded.bytes.byteLength <= maxBytes) {
+        store(isOriginal ? originalKey : previewKey, canonical, decoded.bytes.byteLength);
       }
-      return response;
-    })();
+      return { response: canonical, isOriginal };
+    };
+    // A preview already on its way may turn out to be the original. It is
+    // small when it is not, so waiting costs less than sending both.
+    const pendingPreview = request.preview ? undefined : inFlight.get(previewKey);
+    const pending = pendingPreview
+      ? pendingPreview.then((preview) => preview.isOriginal ? preview : transfer(), transfer)
+      : transfer();
+    const requestKey = request.preview ? previewKey : originalKey;
     inFlight.set(requestKey, pending);
     try {
-      return await pending;
+      return (await pending).response;
     } finally {
       if (inFlight.get(requestKey) === pending) {
         inFlight.delete(requestKey);

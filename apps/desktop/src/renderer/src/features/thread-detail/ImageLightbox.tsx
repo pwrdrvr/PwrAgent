@@ -256,32 +256,29 @@ export function ImageLightbox({
 
 /**
  * A peer's image opens as the preview its transcript frame already loaded,
- * drawn at the original's size, until the original arrives. Without a known
- * size the original loads directly: a preview would open small, then jump.
+ * drawn at the original's size, until the original arrives. It stays when the
+ * peer cannot send the original. Without a known size the original loads
+ * directly: a preview would open small, then jump.
  */
 function usePreviewUntilLoaded(src: string): {
   displaySrc: string;
   /** The original's size while the preview stands in for it. */
   naturalSize?: { width: number; height: number };
 } {
-  const [settledSrc, setSettledSrc] = useState<string>();
+  const [loadedSrc, setLoadedSrc] = useState<string>();
   const [size, setSize] = useState(() => ({ src, metadata: getCachedTranscriptImageMetadata(src) }));
   if (size.src !== src) setSize({ src, metadata: getCachedTranscriptImageMetadata(src) });
   const previewSrc = transcriptImagePreviewUrl(src);
   const metadata = size.src === src ? size.metadata : undefined;
-  const showsPreview = previewSrc !== src && metadata !== undefined && settledSrc !== src;
+  const showsPreview = previewSrc !== src && metadata !== undefined && loadedSrc !== src;
 
   useEffect(() => {
     if (!showsPreview) return;
     const original = new Image();
-    // A failure settles too, so the visible image reports it.
-    const settle = () => setSettledSrc(src);
-    original.onload = settle;
-    original.onerror = settle;
+    original.onload = () => setLoadedSrc(src);
     original.src = src;
     return () => {
       original.onload = null;
-      original.onerror = null;
     };
   }, [showsPreview, src]);
 

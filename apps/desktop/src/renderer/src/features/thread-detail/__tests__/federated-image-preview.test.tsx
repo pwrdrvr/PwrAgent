@@ -37,8 +37,10 @@ it("loads a peer's inline image as a preview and keeps the frame when it arrives
   expect(onOpenImage).toHaveBeenCalledWith(image);
 });
 
-it("opens the lightbox on the preview at full size, then swaps in the original", () => {
-  const pending: Array<{ src: string; onload: (() => void) | null }> = [];
+/** Loads the frame, then opens the lightbox with the original still on its way. */
+function openWhileOriginalLoads() {
+  type PendingImage = { src: string; onload: (() => void) | null; onerror: (() => void) | null };
+  const pending: PendingImage[] = [];
   vi.stubGlobal("Image", class {
     src = "";
     onload: (() => void) | null = null;
@@ -53,13 +55,23 @@ it("opens the lightbox on the preview at full size, then swaps in the original",
   );
   finishLoading(screen.getByAltText("Shot"), 840, 560);
   inline.unmount();
-
   render(<ImageLightbox src={ORIGINAL} alt="Shot" onClose={() => undefined} />);
   expect(screen.getByAltText("Shot")).toHaveAttribute("src", PREVIEW);
   const original = pending.find((image) => image.src === ORIGINAL);
   expect(original).toBeDefined();
-  act(() => original!.onload?.());
+  return original!;
+}
+
+it("opens the lightbox on the preview at full size, then swaps in the original", () => {
+  const original = openWhileOriginalLoads();
+  act(() => original.onload?.());
   expect(screen.getByAltText("Shot")).toHaveAttribute("src", ORIGINAL);
+});
+
+it("keeps the preview on screen when the peer cannot send the original", () => {
+  const original = openWhileOriginalLoads();
+  act(() => original.onerror?.());
+  expect(screen.getByAltText("Shot")).toHaveAttribute("src", PREVIEW);
 });
 
 it("opens the original directly when the preview's full size is unknown", () => {

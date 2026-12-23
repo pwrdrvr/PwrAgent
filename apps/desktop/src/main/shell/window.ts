@@ -322,6 +322,10 @@ function buildNativeContextMenuTemplate(
         }
         void copyTranscriptImagePreviewOriginal(params.srcURL).then((copied) => {
           if (!copied && !window.isDestroyed()) copyShownPixels();
+        }).catch((error: unknown) => {
+          mainLog.warn("copy image failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
         });
       },
     });

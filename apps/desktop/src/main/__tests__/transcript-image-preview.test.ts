@@ -11,7 +11,7 @@ import {
 } from "@pwragent/shared/transcript-image-sources";
 import { transcriptImagePreviewSize } from "../../shared/transcript-image-preview";
 import { createHeadlessImage } from "../headless/image";
-import { encodeTranscriptImagePreview } from "../transcript-image-preview";
+import { createTranscriptImagePreviewEncoder } from "../transcript-image-preview";
 import {
   createCachedFederatedImageResolver,
   decodeFederatedTranscriptImageProtocolRequest,
@@ -30,6 +30,7 @@ vi.mock("../owner-host", async (importOriginal) => ({
 }));
 
 const createImage = createHeadlessImage;
+const encodePreview = createTranscriptImagePreviewEncoder({ createImage });
 
 /** Pixel noise, so the file is as incompressible as a photo or busy capture. */
 function noisyCanvas(width: number, height: number, alpha: number) {
@@ -56,7 +57,7 @@ describe("transcript image previews", () => {
   const jpeg = noisyCanvas(1600, 1000, 255).toBuffer("image/jpeg", 90);
 
   it("sends an opaque capture as a much smaller JPEG at the preview size", async () => {
-    const preview = await encodeTranscriptImagePreview({ bytes: opaquePng, mimeType: "image/png" }, { createImage });
+    const preview = await encodePreview({ bytes: opaquePng, mimeType: "image/png" });
     expect(preview?.mimeType).toBe("image/jpeg");
     expect(preview!.bytes.byteLength).toBeLessThan(opaquePng.byteLength / 8);
     expect((await createImage(preview!.bytes)).getSize()).toEqual({ width: 896, height: 560 });
@@ -64,14 +65,14 @@ describe("transcript image previews", () => {
 
   it("keeps transparency", async () => {
     const bytes = noisyCanvas(1600, 1000, 128).toBuffer("image/png");
-    const preview = await encodeTranscriptImagePreview({ bytes, mimeType: "image/png" }, { createImage });
+    const preview = await encodePreview({ bytes, mimeType: "image/png" });
     expect(preview?.mimeType).toBe("image/png");
     const alpha = (await createImage(preview!.bytes)).toBitmap().filter((_, index) => index % 4 === 3);
     expect(alpha.some((value) => value !== 255)).toBe(true);
   });
 
   it("previews an upright JPEG but not one its EXIF data rotates", async () => {
-    expect(await encodeTranscriptImagePreview({ bytes: jpeg, mimeType: "image/jpeg" }, { createImage }))
+    expect(await encodePreview({ bytes: jpeg, mimeType: "image/jpeg" }))
       .toMatchObject({ mimeType: "image/jpeg" });
     const exif = Buffer.concat([
       Buffer.from("Exif\0\0MM\0*\0\0\0\u0008\0\u0001", "latin1"),
@@ -79,7 +80,7 @@ describe("transcript image previews", () => {
     ]);
     const header = Buffer.from([0xff, 0xe1, 0, exif.byteLength + 2]);
     const upsideDown = Buffer.concat([jpeg.subarray(0, 2), header, exif, jpeg.subarray(2)]);
-    expect(await encodeTranscriptImagePreview({ bytes: upsideDown, mimeType: "image/jpeg" }, { createImage }))
+    expect(await encodePreview({ bytes: upsideDown, mimeType: "image/jpeg" }))
       .toBeUndefined();
   });
 
@@ -91,7 +92,7 @@ describe("transcript image previews", () => {
     ["a small file", noisyCanvas(100, 100, 255).toBuffer("image/png"), "image/png"],
     ["a long strip", noisyCanvas(300, 2000, 255).toBuffer("image/png"), "image/png"],
   ])("sends the original for %s", async (_label, bytes, mimeType) => {
-    expect(await encodeTranscriptImagePreview({ bytes, mimeType }, { createImage })).toBeUndefined();
+    expect(await encodePreview({ bytes, mimeType })).toBeUndefined();
   });
 
   it("never enlarges an image, and always covers a 2x inline frame", () => {
