@@ -1,0 +1,82 @@
+import { backend } from "./pwf3-navigation-fields";
+import { array, bool, enumeration as one, integer, literal as lit, optional as opt, struct as row, tagged, text, u32, u53, union } from "./pwf3-schema";
+
+const id = text(1024, 1);
+const label = text(4096);
+const body = text(64 * 1024);
+const thread = { backend, threadId: id };
+const rule = { repository: id, label: opt(label) };
+export const automationSettings = row({
+  paused: bool, pausedAt: opt(u53), autoFixMergeConflicts: bool, autoFixCiFailures: bool, prWatches: bool,
+  mergeBuildWatches: opt(one("default", "on", "off")), prOffers: bool, neverMerge: opt(lit(true)),
+  mergeBranches: opt(array(label, 256)), handsOff: opt(array(row(rule), 512)), refuseThreadMessages: bool,
+  wakeupPolicy: one("hold", "discard"),
+});
+export const heldWake = row({
+  entryId: id, ...thread, threadTitle: opt(label), source: one("monitor", "dependency", "other"), summary: body, createdAt: u53,
+});
+export const resolveWake = row({ entryId: id, ...thread, action: one("send", "discard") });
+
+export const watchCommand = tagged("action", 1, [
+  ["history", row({ action: lit("history"), limit: opt(integer(1, 20)) })],
+  ["cancel", row({ action: lit("cancel"), watchId: id })],
+  ["watch", row({ action: lit("watch"), prUrl: label })],
+]);
+const event = one("success", "failure", "merged", "closed");
+const ref = { prKey: id, prUrl: label, prNumber: u32 };
+const pull = { ...ref, prTitle: opt(label) };
+const summary = {
+  watchId: id, ...thread, ...pull, headSha: id, notifyOn: array(event, 4), createdAt: u53, failureHandledByAutoFix: bool,
+  kind: opt(one("checks", "terminal")), baseline: opt(row({
+    outcome: one("success", "failure"), observedAt: u53, failedCheckUrl: opt(label), rerunRequestedAt: opt(u53), runAttempt: opt(u53),
+  })),
+  runAttempt: opt(u53), runId: opt(u53), createdBy: opt(one("agent", "operator")), followedFrom: opt(id),
+  causalMessagingSource: opt(row({ ownerId: id, requestId: id, connectionId: opt(id), surfaceSelector: opt(label), instanceId: opt(id) })),
+  causalMessagingAmbiguous: opt(bool),
+};
+const watch = row(summary);
+const automationStatus = row({
+  backgroundPollingEnabled: bool, autoFixAllowed: bool, autoFixEnabled: bool, autoFixActive: bool,
+  autoFixPending: opt(row({
+    fingerprint: id, ...pull, failedCheckUrl: opt(label), headSha: id, eventKinds: array(one("ci-failure", "merge-conflict"), 2),
+    createdAt: u53, scheduledAt: u53,
+  })),
+  watches: opt(array(watch, 256)), reviewReadiness: opt(array(row({
+    prUrl: label, prNumber: u32, readiness: label, headSha: opt(id), reviewed: bool, reviewId: opt(id), openFindings: opt(u32),
+  }), 256)),
+  forgeAutomation: opt(row({
+    project: label, handsOff: array(row(rule), 512), pullRequests: array(row({
+      url: label, labels: opt(array(label, 256)), handsOff: opt(row({ ...rule, matchedLabel: opt(label) })), autoFixOff: opt(lit(true)),
+    }), 256),
+  })),
+  guidance: body,
+});
+const terminal = row({
+  outcome: one("merged", "closed"), ...pull, baseBranch: opt(label), headSha: opt(id),
+  mergeMethod: opt(one("merge", "squash", "rebase", "unknown")), mergeMethodEvidence: opt(body),
+  mergeCommitSha: opt(id), mergedBy: opt(label), mergedAt: opt(label), closedBy: opt(label), closedAt: opt(label),
+  detailsUnavailableReason: opt(body),
+});
+export const watchResult = union(
+  row({ ok: lit(false), error: row({
+    code: one("not_found", "federation_unsupported", "invalid_arguments", "forbidden", "project_paused"), message: body,
+  }) }),
+  row({
+    ok: lit(true), active: opt(array(watch, 256)), cancelled: opt(bool),
+    autoFix: opt(array(row({
+      ...thread, prKey: id, state: one("active", "paused", "handled_by_other_thread"),
+      handledBy: opt(row({ ...thread, title: opt(label) })), prEnded: opt(one("merged", "closed")),
+    }), 256)),
+    history: opt(array(row({
+      ...summary, status: one("dispatched", "superseded", "cancelled", "failed"), updatedAt: u53,
+      endedReason: opt(one("woke", "another_thread_woke", "moved", "head_changed", "cancelled_by_operator", "cancelled_by_agent",
+        "detached", "archived", "covered_by_auto_fix", "pr_merged", "pr_closed", "pr_dequeued", "failed")),
+      wokeOn: opt(event), movedTo: opt(id),
+    }), 20)),
+    watch: opt(row({
+      watch: opt(watch), terminalWatch: opt(watch), autoAttached: opt(row({ ...ref, provider: id, org: id, repo: id })),
+      currentOutcome: opt(event), terminal: opt(terminal), coveredByAutoFix: array(event, 4), prAutomation: automationStatus,
+      armed: bool, reason: one("armed", "already_armed", "outcome_already_final", "pr_terminal"), message: body,
+    })),
+  }),
+);

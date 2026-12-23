@@ -96,7 +96,7 @@ const originFencedTags = new Set<string>([
   "thread.order", "thread.collapse", "thread.dismissFailed", "thread.compact", "thread.schedule",
   "thread.cancelSchedule", "thread.runScheduled", "thread.execution", "thread.queueExecution",
   "thread.cancelExecution", "thread.option", "thread.agent", "thread.decision", "thread.guardian",
-  "thread.continueEnvironment", "thread.acknowledgeEnvironment", "thread.dependency",
+  "git.detach", "thread.continueEnvironment", "thread.acknowledgeEnvironment", "thread.dependency",
 ]);
 
 export function desktopGatewayGrants(migrated: bigint, manage: bigint) {
@@ -513,6 +513,20 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         const viewer = context.authenticatedOrigin;
         const authority = context.threadAuthority;
         const target = "selector" in request ? request.selector : request.target;
+        if ((request.tag === "git.heldWakes" || request.tag === "git.resolveWake" || request.tag === "git.automation")
+          && (context.callerNamespace || !caps.includes("project_forge_automation") || !caps.includes("turn_control"))) return false;
+        if ("gitThread" in target) {
+          if (!target.gitThread || typeof target.gitThread !== "object" || !("backend" in target.gitThread)
+            || !("threadId" in target.gitThread) || typeof target.gitThread.threadId !== "string" || typeof target.gitThread.backend !== "string") return false;
+          const { backend, threadId } = target.gitThread;
+          if (context.callerNamespace || !isAppServerBackendKind(backend) || !caps.includes("turn_control")) return false;
+          if (request.tag === "git.preflight") {
+            if (!caps.includes("thread_pull_request_merge_v1") || !visible(viewer, { backend, threadId })) return false;
+          } else if (!authority?.allows(() => [app.origins.get(backend, threadId)])) {
+            throw new CommandError(E.ERR_LINK_ORIGIN_FENCED);
+          }
+          if ("prKey" in target && !caps.includes("thread_pull_request_auto_fix_v1")) return false;
+        }
         if ("backend" in target && (typeof target.backend !== "string" || !isAppServerBackendKind(target.backend))) return false;
         if ("thread" in target && (!target.thread || typeof target.thread !== "object" || !("backend" in target.thread)
           || typeof target.thread.backend !== "string" || !isAppServerBackendKind(target.thread.backend))) return false;
@@ -3638,87 +3652,122 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async readThreadPullRequestMergeV1(request: Input<"readThreadPullRequestMergeV1">) {
     const client = this.native();
     if (!client) return super.readThreadPullRequestMergeV1(request);
-    const req = request as unknown as { repository?: string; prNumber?: number; number?: number };
-    return await client.read({ tag: "git.preflight", selector: { repository: req.repository ?? "org/repo", pr: req.prNumber ?? req.number ?? 1 } }) as unknown as Awaited<ReturnType<Backend["readThreadPullRequestMergeV1"]>>;
+    const result = await client.read({ tag: "git.preflight", selector: { gitThread: identity(request) } });
+    if (!("gitPolicy" in result)) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return result.gitPolicy;
   }
 
   override async mergeThreadPullRequestV1(request: Input<"mergeThreadPullRequestV1">) {
     const client = this.native();
     if (!client) return super.mergeThreadPullRequestV1(request);
-    const req = request as unknown as { repository?: string; prNumber?: number; number?: number; expectedHeadSha?: string; expectedBaseSha?: string };
-    const r = await client.command({
-      ...admission(client), tag: "git.squashMerge",
-      target: { repository: req.repository ?? "org/repo", pr: req.prNumber ?? req.number ?? 1 },
-      typedInput: { expectedHead: req.expectedHeadSha ?? "head", expectedBase: req.expectedBaseSha ?? "base", strategy: "squash" },
+    if (request.method !== "squash") return { ok: false as const, message: "PWF3 requires explicit squash merge." };
+    const gitThread = identity(request);
+    const preflight = await client.read({ tag: "git.preflight", selector: { gitThread, url: request.url } });
+    if (!("snapshot" in preflight) || !preflight.snapshot?.ready) {
+      return { ok: false as const, message: "Pull request is not ready to merge." };
+    }
+    const { repository, pr, head, base } = preflight.snapshot;
+    const receipt = await confirmed(client, {
+      ...admission(client), tag: "git.squashMerge", target: { gitThread, url: request.url, repository, pr },
+      typedInput: { expectedHead: head, expectedBase: base, strategy: request.method,
+        ...(request.rememberMethod !== undefined && { rememberMethod: request.rememberMethod }) },
     });
-    return { ok: r.outcome === "completed", ...(r.tag === "git.squashMerge" && r.result ? { sha: r.result.sha } : {}) } as unknown as Awaited<ReturnType<Backend["mergeThreadPullRequestV1"]>>;
+    if (receipt.tag !== "git.squashMerge" || !receipt.result || !("gitMerge" in receipt.result)) {
+      throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    }
+    return receipt.result.gitMerge;
   }
 
   override async detachThreadPullRequest(request: Input<"detachThreadPullRequest">) {
     const client = this.native();
     if (!client) return super.detachThreadPullRequest(request);
-    const req = request as unknown as { backend?: string; threadId: string; org?: string; repo?: string; number?: number };
-    await confirmed(client, { ...admission(client), tag: "git.detach", target: { backend: req.backend ?? "codex", threadId: req.threadId }, typedInput: { repository: `${req.org ?? ""}/${req.repo ?? ""}`, pr: req.number ?? 1 } });
-    return {} as Awaited<ReturnType<Backend["detachThreadPullRequest"]>>;
+    const { org, repo, provider, number } = request.pr;
+    const receipt = await confirmed(client, { ...admission(client), tag: "git.detach",
+      target: { backend: request.backend ?? "codex", threadId: request.threadId },
+      typedInput: { repository: `${org}/${repo}`, pr: number, provider } });
+    if (receipt.tag !== "git.detach" || !receipt.result?.detached) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return receipt.result.detached;
   }
 
   override async setThreadPrAutoDispatch(request: Input<"setThreadPrAutoDispatch">) {
     const client = this.native();
     if (!client) return super.setThreadPrAutoDispatch(request);
-    const req = request as unknown as { repository?: string; prNumber?: number; enabled?: boolean };
-    await confirmed(client, { ...admission(client), tag: "git.autoDispatch", target: { repository: req.repository ?? "org/repo", pr: req.prNumber ?? 1 }, typedInput: { enabled: Boolean(req.enabled) } });
-    return {} as Awaited<ReturnType<Backend["setThreadPrAutoDispatch"]>>;
+    const receipt = await confirmed(client, {
+      ...admission(client), tag: "git.autoDispatch", target: { gitThread: identity(request), ...(request.prKey && { prKey: request.prKey }) },
+      typedInput: { enabled: request.enabled },
+    });
+    if (receipt.tag !== "git.autoDispatch" || !receipt.result?.autoFix) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return receipt.result.autoFix;
   }
 
   override async cancelThreadPrAutoDispatch(request: Input<"cancelThreadPrAutoDispatch">) {
     const client = this.native();
     if (!client) return super.cancelThreadPrAutoDispatch(request);
-    const req = request as unknown as { repository?: string; prNumber?: number; requestId?: string };
-    await confirmed(client, { ...admission(client), tag: "git.cancelDispatch", target: { repository: req.repository ?? "org/repo", pr: req.prNumber ?? 1 }, typedInput: { requestId: req.requestId ?? randomUUID() } });
-    return {} as Awaited<ReturnType<Backend["cancelThreadPrAutoDispatch"]>>;
+    const receipt = await confirmed(client, {
+      ...admission(client), tag: "git.cancelDispatch", target: { gitThread: identity(request) },
+      typedInput: { fingerprint: request.fingerprint, pending: true },
+    });
+    if (receipt.tag !== "git.cancelDispatch" || !receipt.result?.cancellation) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return receipt.result.cancellation;
   }
 
   override async sendThreadPrAutoDispatchNow(request: Input<"sendThreadPrAutoDispatchNow">) {
     const client = this.native();
     if (!client) return super.sendThreadPrAutoDispatchNow(request);
-    const req = request as unknown as { repository?: string; prNumber?: number; expectedHead?: string };
-    await confirmed(client, { ...admission(client), tag: "git.dispatch", target: { repository: req.repository ?? "org/repo", pr: req.prNumber ?? 1 }, typedInput: { expectedHead: req.expectedHead ?? "head" } });
-    return {} as Awaited<ReturnType<Backend["sendThreadPrAutoDispatchNow"]>>;
+    const receipt = await confirmed(client, {
+      ...admission(client), tag: "git.dispatch", target: { gitThread: identity(request) },
+      typedInput: { fingerprint: request.fingerprint, pending: true },
+    });
+    if (receipt.tag !== "git.dispatch" || !receipt.result?.acceptance) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return receipt.result.acceptance;
   }
 
   override async manageThreadPrWatchesV1(request: Input<"manageThreadPrWatchesV1">) {
     const client = this.native();
     if (!client) return super.manageThreadPrWatchesV1(request);
-    const req = request as unknown as { action?: string; repository?: string; prNumber?: number };
-    await confirmed(client, { ...admission(client), tag: "git.watch", target: { repository: req.repository ?? "org/repo", pr: req.prNumber ?? 1 }, typedInput: { enabled: req.action !== "stop" } });
-    return {} as Awaited<ReturnType<Backend["manageThreadPrWatchesV1"]>>;
+    const { backend, threadId, ...watchCommand } = request;
+    const receipt = await confirmed(client, { ...admission(client), tag: "git.watch",
+      target: { gitThread: { backend, threadId } }, typedInput: { watchCommand } });
+    if (receipt.tag !== "git.watch" || !receipt.result?.watchResult) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return receipt.result.watchResult;
   }
 
   override async setProjectForgeAutomation(request: Input<"setProjectForgeAutomation">) {
     const client = this.native();
     if (!client) return super.setProjectForgeAutomation(request);
-    const req = request as unknown as { projectKey?: string; enabled?: boolean };
-    await confirmed(client, { ...admission(client), tag: "git.automation", target: { kind: "project", projectKey: req.projectKey ?? "default" }, typedInput: { enabled: Boolean(req.enabled), revision: emptyRev() } });
-    return {} as Awaited<ReturnType<Backend["setProjectForgeAutomation"]>>;
+    const receipt = await confirmed(client, { ...admission(client), tag: "git.automation",
+      target: { kind: "project", projectKey: request.directoryKey }, typedInput: { automation: request.automation } });
+    if (receipt.tag !== "git.automation" || !receipt.result?.configured) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return receipt.result.configured;
   }
 
   override async listProjectHeldWakeups(request: Input<"listProjectHeldWakeups">) {
     const client = this.native();
     if (!client) return super.listProjectHeldWakeups(request);
-    const req = request as unknown as { projectKey?: string };
-    const res = await client.read({ tag: "git.heldWakes", selector: { projectKey: req.projectKey ?? "default" } });
-    return { wakeups: res.items.map(i => ({ id: i.id, status: i.status })) } as unknown as Awaited<ReturnType<Backend["listProjectHeldWakeups"]>>;
+    const wakeups: import("@pwragent/shared/project-forge-automation").ProjectHeldWakeup[] = [];
+    const seen = new Set<string>();
+    let cursor: Uint8Array | undefined;
+    do {
+      const result = await client.read({ tag: "git.heldWakes",
+        selector: { projectKey: request.directoryKey, detailed: true, ...(cursor && { cursor }) } });
+      if (!result.wakeups || (result.nextCursor && !result.wakeups.length)) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+      for (const wake of result.wakeups) {
+        if (seen.has(wake.entryId)) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+        seen.add(wake.entryId);
+        wakeups.push(wake);
+      }
+      cursor = result.nextCursor;
+    } while (cursor);
+    return { directoryKey: request.directoryKey, wakeups };
   }
 
   override async resolveProjectHeldWakeups(request: Input<"resolveProjectHeldWakeups">) {
     const client = this.native();
     if (!client) return super.resolveProjectHeldWakeups(request);
-    const req = request as unknown as { projectKey?: string; wakeupIds?: string[]; action?: string };
-    await confirmed(client, {
-      ...admission(client), tag: "git.resolveWake", target: { kind: "project", projectKey: req.projectKey ?? "default" },
-      typedInput: { wakeId: req.wakeupIds?.[0] ?? "wake", decision: req.action === "dismiss" ? "dismiss" : "resume" },
-    });
-    return {} as Awaited<ReturnType<Backend["resolveProjectHeldWakeups"]>>;
+    const receipt = await confirmed(client, { ...admission(client), tag: "git.resolveWake",
+      target: { kind: "project", projectKey: request.directoryKey }, typedInput: { resolutions: request.resolutions } });
+    if (receipt.tag !== "git.resolveWake" || !receipt.result?.results) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return { results: receipt.result.results };
   }
 
   override async checkThreadBranchDrift(request: Input<"checkThreadBranchDrift">) {

@@ -1,3 +1,4 @@
+import { automationSettings, heldWake, resolveWake, watchCommand, watchResult } from "./pwf3-forge";
 import { approvalEvidence } from "./pwf3-history-entry";
 import { CELESTIAL_ICON_IDS } from "./celestial";
 import { fleetConfiguration, fleetConfigured, fleetDispatch, fleetDispatched, fleetRequest, fleetStatus } from "./pwf3-factory-fleet";
@@ -22,7 +23,7 @@ import { deliveryAction, destinationQuery, destinationReply } from "./pwf3-messa
 import { accounting, coverage } from "./pwf3-accounting";
 import { NAVIGATION_ATTENTION_SCOPES, NAVIGATION_GIT_FILTER_KINDS } from "./navigation";
 import { THREAD_SEARCH_SCOPE_NAMES, THREAD_SEARCH_MATCH_REASON_KINDS } from "./thread-search";
-import { inbox, gitWorkingState, backend as nativeBackend, directory as linkedDirectory, desktopEntry, lensMetadata, lensSelector, queueMetadata, queueOptions, selectedSummary } from "./pwf3-navigation-fields";
+import { inbox, pullRequest, gitWorkingState, backend as nativeBackend, directory as linkedDirectory, desktopEntry, lensMetadata, lensSelector, queueMetadata, queueOptions, selectedSummary } from "./pwf3-navigation-fields";
 
 export const CORE_NATIVE = 0x100n;
 export const PeerRole = { client: 1, owner: 2, gateway: 3, dual: 4 } as const;
@@ -606,6 +607,12 @@ const state = row({ id, status: id, revision });
 const totals = row({ inputTokens: u64, outputTokens: u64, costMicros: u64 });
 const file = row({ path: id, name: id, length: u64 });
 const model = row({ backend: id, model: id, effort: opt(id) });
+const gitThread = row({ gitThread: threadKey });
+const prMethod = one("squash", "merge", "rebase");
+const mergeSummary = row({
+  fallback: prMethod, remembered: opt(prMethod), neverMergeProject: opt(label), mergeBranches: opt(array(label, 256)),
+});
+const mergeOutcome = union(row({ ok: lit(true), summary: body, queued: opt(bool) }), row({ ok: lit(false), message: body }));
 const pull = row({ repository: id, pr: integer(1, 0xffffffff) });
 const run = row({ runId: id });
 const service = row({ serviceId: id });
@@ -826,8 +833,12 @@ function buildQueries() {
     "files.recent": sensitive(threadPage, list(file)),
     "files.browse": sensitive(row({ thread: threadKey, path: id, ...page }), list(file)),
     "git.forge": git(projectPage, list(pr)),
-    "git.preflight": git(pull, row({ head: id, base: id, mergeable: bool, checksPassed: bool })),
-    "git.heldWakes": git(projectPage, list(state)),
+    "git.preflight": git(union(pull, row({ gitThread: threadKey, url: opt(label) })), union(
+      row({ head: id, base: id, mergeable: bool, checksPassed: bool }),
+      row({ gitPolicy: mergeSummary, snapshot: opt(row({ repository: id, pr: u32, head: id, base: id, ready: bool })) }),
+    )),
+    "git.heldWakes": git(row({ projectKey: id, ...page, detailed: opt(lit(true)) }),
+      row({ items: array(state, 200), nextCursor: opt(cursor), wakeups: opt(array(heldWake, 200)) })),
     "git.drift": git(directory, row({ expected: id, actual: id })),
     "git.plan": git(directory, list(file)),
     "git.pullRequests": git(threadPage, list(pr)),
@@ -1282,14 +1293,25 @@ function buildCommands() {
       repository: text(2048, 1), branch: opt(id), root: opt(text(4096, 1)), folderName: opt(text(255, 1)),
     }), union(row({ directoryKey: text(4106, 1), directoryPath: text(4096, 1), directoryLabel: label }), row({ cancelled: lit(true) }))),
     "git.cancelClone": writeGit(union(project, ownerTarget), request, row({ requested: bool })),
-    "git.detach": writeGit(threadKey, pull),
-    "git.autoDispatch": writeGit(pull, flag),
-    "git.cancelDispatch": writeGit(pull, request),
-    "git.dispatch": writeGit(pull, row({ expectedHead: id })),
-    "git.watch": writeGit(pull, flag),
-    "git.automation": writeGit(project, policy),
-    "git.resolveWake": writeGit(project, row({ wakeId: id, decision: one("resume", "dismiss") })),
-    "git.squashMerge": writeGit(pull, row({ expectedHead: id, expectedBase: id, strategy: lit("squash") }), row({ sha: id })),
+    "git.detach": writeGit(threadKey, row({ repository: id, pr: integer(1, 0xffffffff), provider: opt(id) }),
+      row({ revision, detached: opt(row({ backend: nativeBackend, threadId: id, detachedPrKeys: array(id, 128), prs: array(pullRequest, 128) })) })),
+    "git.autoDispatch": writeGit(union(pull, row({ gitThread: threadKey, prKey: opt(id) })), flag,
+      row({ revision, autoFix: opt(row({ backend: nativeBackend, threadId: id, enabled: bool, prKey: opt(id) })) })),
+    "git.cancelDispatch": writeGit(union(pull, gitThread), union(request, row({ fingerprint: id, pending: lit(true) })),
+      row({ revision, cancellation: opt(row({ backend: nativeBackend, threadId: id, fingerprint: id, cancelled: bool })) })),
+    "git.dispatch": writeGit(union(pull, gitThread), union(row({ expectedHead: id }), row({ fingerprint: id, pending: lit(true) })),
+      row({ revision, acceptance: opt(row({ backend: nativeBackend, threadId: id, fingerprint: id, accepted: bool })) })),
+    "git.watch": writeGit(union(pull, gitThread), union(flag, row({ watchCommand })),
+      row({ revision, watchResult: opt(watchResult) })),
+    "git.automation": writeGit(project, union(policy, row({ automation: automationSettings })),
+      row({ revision, configured: opt(row({ directoryKey: id, automation: automationSettings })) })),
+    "git.resolveWake": writeGit(project, union(row({ wakeId: id, decision: one("resume", "dismiss") }),
+      row({ resolutions: array(resolveWake, 512, 1) })), row({ revision, results: opt(array(row({
+        entryId: id, status: one("sent", "discarded", "suppressed", "not_found", "failed"), error: opt(body),
+      }), 512)) })),
+    "git.squashMerge": writeGit(union(pull, row({ gitThread: threadKey, repository: id, pr: integer(1, 0xffffffff), url: label })),
+      row({ expectedHead: id, expectedBase: id, strategy: lit("squash"), rememberMethod: opt(bool) }),
+      union(row({ sha: id }), row({ gitMerge: mergeOutcome }))),
     "git.expectedBranch": writeGit(directory, branch),
     "git.retainDrift": writeGit(directory, branch),
     "git.switch": writeGit(directory, branch),
@@ -1707,6 +1729,16 @@ function buildRegistry() {
         selector.fleet ? { additionalProfiles: [[2, 5]], requiredGrantScopes: q.mask | 1n } : {});
       continue;
     }
+    if (tag === "git.heldWakes") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        selector.detailed ? { additionalProfiles: [[2, 5]] } : {});
+      continue;
+    }
+    if (tag === "git.preflight") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        "gitThread" in selector ? { additionalProfiles: [[2, 5]] } : {});
+      continue;
+    }
     if (tag === "queue.lookup") {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag, profileVersion: 5 });
       continue;
@@ -1774,6 +1806,11 @@ function buildRegistry() {
       } : undefined;
     }
     register("command.dispatch", profileId, mask, dispatch, receipt, shared, v => {
+      if ("gitThread" in v.target || (tag.startsWith("git.") && ("fingerprint" in v.typedInput
+        || "watchCommand" in v.typedInput || "automation" in v.typedInput || "resolutions" in v.typedInput
+        || "rememberMethod" in v.typedInput || "provider" in v.typedInput))) {
+        return { additionalProfiles: [[2, 5]] as const };
+      }
       if (tag === "messaging.deliver" && "delivery" in v.typedInput && typeof v.typedInput.delivery === "object") {
         return { profileVersion: 2, requiredGrantScopes: mask
           | (v.typedInput.delivery.action.kind === "send_messaging_file" ? Pwf3GrantScope.SCOPE_BLOB_WRITE : 0n) };
@@ -1829,7 +1866,8 @@ function buildRegistry() {
         additionalProfiles: [...(gate?.additionalProfiles ?? additionalProfiles), [2, 2]],
       };
     });
-    register("command.receipt", profileId, mask, lookup, receipt, shared, v => turnGate(v.target) ?? {});
+    register("command.receipt", profileId, mask, lookup, receipt, shared, v =>
+      "gitThread" in v.target ? { additionalProfiles: [[2, 5]] as const } : turnGate(v.target) ?? {});
   }
 
   const bulk = { profileVersion: 2 };

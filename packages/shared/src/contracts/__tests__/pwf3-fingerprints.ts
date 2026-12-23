@@ -21,6 +21,10 @@ export function fingerprints(operations: readonly Operation[], portable = false)
       if (value?.kind === "union" && value.variants.length === 2
         && value.variants[1].fields?.[0]?.name === "authorityOutcome"
         && (key.includes("/checkout.") || key === "events.subscribe/command")) return value.variants[0];
+      if ((key.includes("/git.") || key === "events.subscribe/command") && value?.kind === "union"
+        && value.variants.length === 2 && ["gitThread", "gitPolicy", "gitMerge", "fingerprint", "watchCommand", "automation", "resolutions"].includes(
+          value.variants[1].fields?.[0]?.name,
+        )) return value.variants[0];
       if (key === "command.dispatch/turn.control" && value?.kind === "union" && value.variants.length === 2
         && value.variants[1].fields?.[0]?.name === "operation") return value.variants[0];
       if (name !== "fields") return value;
@@ -43,6 +47,24 @@ const optionalSuffixes = new Map([
   ["directory", ["desktop/6"]],
   ["command.dispatch/turn.start", ["durableFiles/4", "durableFiles/22"]],
   ["command.receipt/turn.start", ["durableFiles/4"]],
+  ["domain.read/git.heldWakes", ["detailed/4", "wakeups/3"]],
+  ["command.dispatch/git.watch", ["watchResult/2"]],
+  ["command.receipt/git.watch", ["watchResult/2"]],
+  ["command.dispatch/git.automation", ["configured/2"]],
+  ["command.receipt/git.automation", ["configured/2"]],
+  ["command.dispatch/git.resolveWake", ["results/2"]],
+  ["command.receipt/git.resolveWake", ["results/2"]],
+  ["command.dispatch/git.detach", ["provider/3", "detached/2"]],
+  ["command.receipt/git.detach", ["detached/2"]],
+  ["domain.read/git.preflight", []],
+  ["command.dispatch/git.autoDispatch", ["autoFix/2"]],
+  ["command.receipt/git.autoDispatch", ["autoFix/2"]],
+  ["command.dispatch/git.cancelDispatch", ["cancellation/2"]],
+  ["command.receipt/git.cancelDispatch", ["cancellation/2"]],
+  ["command.dispatch/git.dispatch", ["acceptance/2"]],
+  ["command.receipt/git.dispatch", ["acceptance/2"]],
+  ["command.dispatch/git.squashMerge", ["rememberMethod/4"]],
+  ["command.receipt/git.squashMerge", []],
   ["domain.read/usage.activity", ["window/4", "report/3"]],
   ["domain.read/usage.analysis", ["options/3", "report/4"]],
   ["domain.read/output.inspect", ["source/4", "range/3"]],
@@ -170,7 +192,8 @@ const optionalSuffixes = new Map([
     "reviewResult/2", "recoveryResult/2", "compactResult/2", "queueResult/2", "dispatched/2", "configured/2",
     "trustResult/2", "assignments/2", "entries/2", "intakeResult/2",
     "controlResult/2", "stoppedAt/2", "dismissedCount/2", "modeResult/2", "queuedMode/2",
-    "environmentResult/2", "runtimeResult/2", "modelResult/2", "answered/2", "approved/2"]],
+    "watchResult/2", "configured/2", "results/2", "detached/2",
+    "autoFix/2", "cancellation/2", "acceptance/2", "environmentResult/2", "runtimeResult/2", "modelResult/2", "answered/2", "approved/2"]],
   ["events.subscribe/dashboard", ["access/3", "name/4", "version/5"]],
   ["thread.subscribe/thread", ["status/4"]],
   ["resource.prepare", ["preview/5", "offset/6", "maxBytes/7", "media/3"]],

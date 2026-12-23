@@ -1,3 +1,4 @@
+import { parsePullRequestReferenceUrl } from "../pr-status/forge-reference";
 import { isCelestialIconId } from "@pwragent/shared/contracts/celestial";
 import { authenticateMessageOrigin } from "@pwragent/federation/federation-message-origin";
 import { authenticateClaudeReviewSource } from "./review-source";
@@ -244,6 +245,23 @@ export function bindDesktopFiles(desktop: DesktopEngineServices): DesktopPlatfor
 
 function bindGitPorts(desktop: DesktopEngineServices): DesktopPlatformServices["git"] {
   const { registry, backend } = desktop;
+  async function snapshot(thread: ReturnType<typeof local>, url: string) {
+    const ref = parsePullRequestReferenceUrl(url);
+    if (!ref) throw new CommandError(E.ERR_CONFLICT);
+    const refreshed = await requireFn(backend.refreshThreadPullRequests)({
+      ...thread, provider: ref.provider, trigger: "user",
+    });
+    const pr = refreshed.prs.find(p => p.provider === ref.provider && p.org === ref.org
+      && p.repo === ref.repo && p.number === ref.number);
+    if (!pr?.headSha || !pr.baseSha || refreshed.backend !== thread.backend || refreshed.threadId !== thread.threadId
+      || refreshed.providerAvailable === false) throw new CommandError(E.ERR_CONFLICT);
+    return {
+      repository: ref.org + "/" + ref.repo, pr: ref.number, head: pr.headSha, base: pr.baseSha,
+      ready: pr.lifecycleState === "open" && pr.reviewState !== "draft" && pr.mergeState === "mergeable"
+        && pr.checkState === "passing" && !pr.checksStillRunning && pr.viewerCanMerge === true
+        && (!pr.allowedMergeMethods || pr.allowedMergeMethods.includes("squash")),
+    };
+  }
   return {
     async pulls(projectKey, { signal }) {
       const index = await loadLocalNavigationQueryIndex({ callerReason: "pwf3-navigation", registry, signal, reuseSettledLive: true });
@@ -256,23 +274,13 @@ function bindGitPorts(desktop: DesktopEngineServices): DesktopPlatformServices["
           return [{ org, repo, number, title: title ?? "" }];
         }));
     },
-    async preflight({ repository, pr }) {
-      const result = await requireFn(backend.readThreadPullRequestMergeV1)({ repository, prNumber: pr, number: pr });
-      const raw = result as unknown as Record<string, unknown>;
-      const head = typeof raw.headSha === "string" && raw.headSha ? raw.headSha
-        : typeof raw.headRefName === "string" && raw.headRefName ? raw.headRefName : "unknown";
-      const base = typeof raw.baseSha === "string" && raw.baseSha ? raw.baseSha
-        : typeof raw.baseRefName === "string" && raw.baseRefName ? raw.baseRefName : "main";
-      const mergeable = raw.mergeable === true || raw.mergeState === "mergeable";
-      const checksPassed = raw.checksPassed === true || raw.checkState === "passing";
-      return { head, base, mergeable, checksPassed };
+    async preflight(request) {
+      if (!("gitThread" in request)) unsupported();
+      const thread = local(request.gitThread);
+      const gitPolicy = omitUndefinedFields(await requireFn(backend.readThreadPullRequestMergeV1)(thread));
+      return { gitPolicy, ...(request.url && { snapshot: await snapshot(thread, request.url) }) };
     },
-    async heldWakes(projectKey) {
-      const result = await requireFn(backend.listProjectHeldWakeups)({ directoryKey: projectKey });
-      return (result.wakeups ?? []).map(item => ({
-        id: item.entryId, status: item.source, version: item.createdAt,
-      }));
-    },
+    heldWakes: request => requireFn(backend.listProjectHeldWakeups)(request),
     async drift(dirId, { signal }) {
       const target = await resolveDirectoryThread(registry, dirId, signal);
       const result = await requireFn(backend.checkThreadBranchDrift)({ backend: target.backend, threadId: target.threadId });
@@ -325,48 +333,26 @@ function bindGitPorts(desktop: DesktopEngineServices): DesktopPlatformServices["
         : undefined;
       return { holder, version: JSON.stringify([Boolean(raw.locked), raw.reason ?? "", holder]) };
     },
-    async detach({ backend: b, threadId, repository, pr }) {
-      const [org = "", repo = ""] = repository.split("/");
-      await requireFn(backend.detachThreadPullRequest)({ backend: b, threadId, pr: { provider: "github", org, repo, number: pr } });
-      return true;
-    },
-    async autoDispatch({ repository, pr, enabled }) {
-      await requireFn(backend.setThreadPrAutoDispatch)({ repository, prNumber: pr, enabled } as unknown as Parameters<NonNullable<FederationBackendOperations["setThreadPrAutoDispatch"]>>[0]);
-      return true;
-    },
-    async cancelDispatch({ repository, pr, requestId }) {
-      await requireFn(backend.cancelThreadPrAutoDispatch)({ repository, prNumber: pr, requestId } as unknown as Parameters<NonNullable<FederationBackendOperations["cancelThreadPrAutoDispatch"]>>[0]);
-      return true;
-    },
-    async dispatch({ repository, pr, expectedHead }) {
-      await requireFn(backend.sendThreadPrAutoDispatchNow)({ repository, prNumber: pr, expectedHead } as unknown as Parameters<NonNullable<FederationBackendOperations["sendThreadPrAutoDispatchNow"]>>[0]);
-      return true;
-    },
-    async watch({ repository, pr, enabled }) {
-      await requireFn(backend.manageThreadPrWatchesV1)({
-        action: enabled ? "start" : "stop", repository, prNumber: pr,
-      } as unknown as Parameters<NonNullable<FederationBackendOperations["manageThreadPrWatchesV1"]>>[0]);
-      return true;
-    },
-    async automation({ projectKey, enabled }) {
-      await requireFn(backend.setProjectForgeAutomation)({ projectKey, enabled } as unknown as Parameters<NonNullable<FederationBackendOperations["setProjectForgeAutomation"]>>[0]);
-      return true;
-    },
-    async resolveWake({ projectKey, wakeId, decision }) {
-      await requireFn(backend.resolveProjectHeldWakeups)({
-        projectKey, wakeupIds: [wakeId], action: decision === "resume" ? "resume" : "dismiss",
-      } as unknown as Parameters<NonNullable<FederationBackendOperations["resolveProjectHeldWakeups"]>>[0]);
-      return true;
-    },
-    async squashMerge({ repository, pr, expectedHead, expectedBase, strategy }) {
-      if (strategy !== "squash") return undefined;
-      const result = await requireFn(backend.mergeThreadPullRequestV1)({
-        repository, prNumber: pr, number: pr, expectedHeadSha: expectedHead, expectedBaseSha: expectedBase,
-        mergeMethod: "squash", strategy: "squash",
-      });
-      const raw = result as unknown as { ok?: boolean; sha?: string; mergeCommitSha?: string };
-      if (raw.ok === false) return undefined;
-      return raw.sha ?? raw.mergeCommitSha ?? expectedHead;
+    detach: request => requireFn(backend.detachThreadPullRequest)(request),
+    autoDispatch: request => requireFn(backend.setThreadPrAutoDispatch)(request),
+    cancelDispatch: request => requireFn(backend.cancelThreadPrAutoDispatch)(request),
+    dispatch: request => requireFn(backend.sendThreadPrAutoDispatchNow)(request),
+    watch: request => requireFn(backend.manageThreadPrWatchesV1)(request),
+    automation: request => requireFn(backend.setProjectForgeAutomation)(request),
+    resolveWake: request => requireFn(backend.resolveProjectHeldWakeups)(request),
+    async squashMerge(request, caller) {
+      if (!("gitThread" in request) || request.strategy !== "squash") return undefined;
+      const thread = local(request.gitThread);
+      const current = await snapshot(thread, request.url);
+      if (!current.ready || current.repository !== request.repository || current.pr !== request.pr
+        || current.head !== request.expectedHead || current.base !== request.expectedBase) {
+        return { gitMerge: { ok: false, message: "Pull request changed or is no longer ready to merge." } };
+      }
+      const gitMerge = await requireFn(backend.mergeThreadPullRequestV1)({
+        ...thread, url: request.url, method: request.strategy,
+        ...(request.rememberMethod !== undefined && { rememberMethod: request.rememberMethod }),
+      }, { deadlineAt: caller.deadlineAt, expectedHeadSha: current.head });
+      return { gitMerge: omitUndefinedFields(gitMerge) };
     },
     async expectBranch({ dirId, branch }) {
       const target = await resolveDirectoryThread(registry, dirId, new AbortController().signal);

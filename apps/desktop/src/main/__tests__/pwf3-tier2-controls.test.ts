@@ -99,3 +99,80 @@ it.each([false, true])("targets the selected environment run and returns owner s
   })).rejects.toThrow();
   expect(legacy).not.toHaveBeenCalled();
 });
+
+it.each([false, true])("preserves owner PR identity, automation and stale merge refusal (routed %s)", async routed => {
+  const { backend, owner, viewer, gateway, legacy } = await network(routed);
+  for (const node of [owner, viewer, gateway]) node?.caps.push(
+    "thread_git_actions_v1", "thread_pull_request_merge_v1", "thread_pull_request_auto_fix_v1",
+  );
+  const thread = { backend: "codex", threadId: "t" } as const;
+  const toggle = { ...thread, enabled: true, prKey: "github.com/p/r/8" };
+  const dispatch = { ...thread, fingerprint: "pending" };
+  const set = vi.fn(async () => toggle);
+  const policy = { fallback: "merge", remembered: "squash", neverMergeProject: "app", mergeBranches: ["main"] };
+  const pr = { provider: "github.com", org: "p", repo: "r", number: 8, headSha: "a", baseSha: "b",
+    viewerCanMerge: true, checkState: "passing", mergeState: "mergeable", lifecycleState: "open" };
+  const refresh = vi.fn(async () => ({ ...thread, provider: "github.com", prs: [pr] }));
+  const merge = vi.fn(async () => ({ ok: true, summary: "Queued #8", queued: true }));
+  Object.assign(owner.desktop.backend, {
+    setThreadPrAutoDispatch: set, cancelThreadPrAutoDispatch: async () => ({ ...dispatch, cancelled: false }),
+    sendThreadPrAutoDispatchNow: async () => ({ ...dispatch, accepted: true }),
+    readThreadPullRequestMergeV1: async () => policy, refreshThreadPullRequests: refresh, mergeThreadPullRequestV1: merge,
+  });
+  expect(await backend.setThreadPrAutoDispatch(toggle)).toEqual(toggle);
+  expect(set).toHaveBeenCalledWith(toggle);
+  expect(await backend.cancelThreadPrAutoDispatch(dispatch)).toEqual({ ...dispatch, cancelled: false });
+  expect(await backend.sendThreadPrAutoDispatchNow(dispatch)).toEqual({ ...dispatch, accepted: true });
+  expect(await backend.readThreadPullRequestMergeV1(thread)).toEqual(policy);
+  const request = { ...thread, url: "https://github.com/p/r/pull/8", method: "squash", rememberMethod: true } as const;
+  refresh.mockResolvedValueOnce({ ...thread, provider: "github.com", prs: [pr] })
+    .mockResolvedValueOnce({ ...thread, provider: "github.com", prs: [{ ...pr, baseSha: "new" }] });
+  expect(await backend.mergeThreadPullRequestV1(request)).toMatchObject({ ok: false });
+  expect(merge).not.toHaveBeenCalled();
+  expect(await backend.mergeThreadPullRequestV1(request)).toEqual({ ok: true, summary: "Queued #8", queued: true });
+  expect(merge).toHaveBeenCalledWith(request, expect.objectContaining({ expectedHeadSha: "a" }));
+  const detached = { ...thread, detachedPrKeys: [toggle.prKey], prs: [] };
+  const detach = vi.fn(async () => detached);
+  Object.assign(owner.desktop.backend, { detachThreadPullRequest: detach });
+  const removal = { ...thread, pr: { provider: "gitlab.com", org: "p/sub", repo: "r", number: 8 } };
+  expect(await backend.detachThreadPullRequest(removal)).toEqual(detached);
+  expect(detach).toHaveBeenCalledWith(removal);
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("round trips project rules and all held wake decisions (routed %s)", async routed => {
+  const { backend, owner, viewer, gateway, legacy } = await network(routed);
+  for (const node of [owner, viewer, gateway]) node?.caps.push("project_forge_automation", "thread_git_actions_v1", "thread_pr_watch_control_v1");
+  const thread = { backend: "codex", threadId: "t" } as const;
+  const directoryKey = "project";
+  const settings = { directoryKey, automation: {
+    paused: true, pausedAt: 123, autoFixMergeConflicts: true, autoFixCiFailures: false, prWatches: true, prOffers: false,
+    refuseThreadMessages: true, wakeupPolicy: "hold", mergeBranches: ["main"], handsOff: [{ repository: "a/b", label: "blocked" }],
+  } } as const;
+  const wakeups = Array.from({ length: 201 }, (_, i) => ({
+    ...thread, entryId: String(i), source: "monitor", summary: "Report " + i, createdAt: 100 + i,
+  }));
+  const resolutions = [{ ...thread, entryId: "0", action: "send" as const }, { ...thread, entryId: "1", action: "discard" as const }];
+  const results = [{ entryId: "0", status: "suppressed" }, { entryId: "1", status: "discarded" }];
+  const resolve = vi.fn(async () => ({ results }));
+  const configure = vi.fn(async () => settings);
+  const history = { ok: true, history: [], active: [] };
+  const watch = vi.fn(async () => history);
+  Object.assign(owner.desktop.backend, {
+    setProjectForgeAutomation: configure, listProjectHeldWakeups: async () => ({ directoryKey, wakeups }),
+    resolveProjectHeldWakeups: resolve, manageThreadPrWatchesV1: watch,
+  });
+  const request = { ...settings, automation: { ...settings.automation, mergeBranches: ["main"], handsOff: [...settings.automation.handsOff] } };
+  expect(await backend.setProjectForgeAutomation(request)).toEqual(settings);
+  expect(configure).toHaveBeenCalledWith(settings);
+  expect(await backend.listProjectHeldWakeups({ directoryKey })).toEqual({ directoryKey, wakeups });
+  expect(await backend.resolveProjectHeldWakeups({ directoryKey, resolutions })).toEqual({ results });
+  expect(resolve).toHaveBeenCalledWith({ directoryKey, resolutions });
+  for (const action of [
+    { action: "history", limit: 3 }, { action: "cancel", watchId: "w" }, { action: "watch", prUrl: "https://github.com/p/r/pull/8" },
+  ] as const) {
+    expect(await backend.manageThreadPrWatchesV1({ ...thread, ...action })).toEqual(history);
+    expect(watch).toHaveBeenCalledWith({ ...thread, ...action });
+  }
+  expect(legacy).not.toHaveBeenCalled();
+});

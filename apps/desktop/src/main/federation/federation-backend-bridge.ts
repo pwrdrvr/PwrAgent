@@ -1338,7 +1338,7 @@ export type FederationBackendOperations = NavigationBackendOperations & DirectBa
   ): Promise<ReadThreadPullRequestMergeResponse>;
   mergeThreadPullRequestV1?(
     request: unknown,
-    rpcOptions?: FederationRpcRequestOptions,
+    rpcOptions?: FederationRpcRequestOptions & { expectedHeadSha?: string },
   ): Promise<FederationMergeThreadPullRequestResultV1>;
   /**
    * Optional on owner adapters so a viewer of an older owner receives

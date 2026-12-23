@@ -41,7 +41,6 @@ type Write = OwnerContext & CommandWork;
 type Selector<K extends keyof typeof queries> = Infer<(typeof queries)[K]["selector"]>;
 type Input<K extends keyof typeof commands> = Infer<(typeof commands)[K]["input"]>;
 type Result<K extends keyof typeof commands> = Infer<(typeof commands)[K]["result"]>;
-type Pull = Selector<"git.preflight">;
 type Scope = Selector<"todo.review">;
 type FileEntry = { path: string; size: number | bigint };
 type Status = { id: string; status: string; version: string | number };
@@ -174,21 +173,22 @@ export interface DesktopPlatformServices extends DesktopServices {
   };
   git: {
     pulls(projectKey: string, caller: Read): List<Pr>;
-    preflight(pull: Pull, caller: Read): Promise<QueryResult<"git.preflight">>;
-    heldWakes(projectKey: string, caller: Read): List<Status>;
+    preflight(pull: Selector<"git.preflight">, caller: Read): Promise<QueryResult<"git.preflight">>;
+    heldWakes: BackendOperation<"listProjectHeldWakeups">;
     drift(dirId: string, caller: Read): Promise<QueryResult<"git.drift">>;
     plan(dirId: string, caller: Read): List<FileEntry>;
     commits(dirId: string, caller: Read): List<QueryResult<"git.commits">["items"][number]>;
     diff(dirId: string, base: string, head: string, caller: Read): List<{ path: string; patch: string }>;
     lock(dirId: string, caller: Read): Promise<{ holder?: Thread; version: string }>;
-    detach: ThreadChange<"git.detach">;
-    autoDispatch: Change<Pull & Input<"git.autoDispatch">>;
-    cancelDispatch: Change<Pull & Input<"git.cancelDispatch">>;
-    dispatch: Change<Pull & Input<"git.dispatch">>;
-    watch: Change<Pull & Input<"git.watch">>;
-    automation: ProjectChange<"git.automation">;
-    resolveWake: ProjectChange<"git.resolveWake">;
-    squashMerge(request: Pull & Input<"git.squashMerge">, caller: Write): Promise<string | undefined>;
+    detach: BackendOperation<"detachThreadPullRequest">;
+    autoDispatch: BackendOperation<"setThreadPrAutoDispatch">;
+    cancelDispatch: BackendOperation<"cancelThreadPrAutoDispatch">;
+    dispatch: BackendOperation<"sendThreadPrAutoDispatchNow">;
+    watch: BackendOperation<"manageThreadPrWatchesV1">;
+    automation: BackendOperation<"setProjectForgeAutomation">;
+    resolveWake: BackendOperation<"resolveProjectHeldWakeups">;
+    squashMerge(request: Infer<(typeof commands)["git.squashMerge"]["target"]> & Input<"git.squashMerge">,
+      caller: Write): Promise<Result<"git.squashMerge"> | undefined>;
     expectBranch: BranchChange<"git.expectedBranch">;
     retainDrift: BranchChange<"git.retainDrift">;
     switchBranch: BranchChange<"git.switch">;
@@ -631,7 +631,14 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
     filesBrowse: async (s, c) => page((await files.browse(local(s.thread), s.path, c)).map(file), s),
     gitForge: async (s, c) => page([...await git.pulls(s.projectKey, c)], s),
     gitPreflight: (s, c) => git.preflight(s, c),
-    gitHeldWakes: async (s, c) => page((await git.heldWakes(s.projectKey, c)).map(status), s),
+    async gitHeldWakes(s) {
+      const result = await git.heldWakes({ directoryKey: s.projectKey });
+      const { items, nextCursor } = page(result.wakeups, s);
+      return omitUndefinedFields({
+        items: items.map(w => status({ id: w.entryId, status: w.source, version: w.createdAt })),
+        nextCursor, ...(s.detailed && { wakeups: items }),
+      });
+    },
     gitDrift: (s, c) => git.drift(s.dirId, c),
     async gitPlan(s, c) {
       const items = (await git.plan(s.dirId, c)).map(file);
@@ -1110,16 +1117,49 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     },
     launchpadManage: (t, i, c, w) => confirm(workspace.manage({ ...t, ...i }, { ...c, ...w })),
     filesRecord: (t, i, c, w) => confirm(d.files.record({ ...local(t), ...i }, { ...c, ...w })),
-    gitDetach: (t, i, c, w) => confirm(git.detach({ ...local(t), ...i }, { ...c, ...w })),
-    gitAutoDispatch: (t, i, c, w) => confirm(git.autoDispatch({ ...t, ...i }, { ...c, ...w })),
-    gitCancelDispatch: (t, i, c, w) => confirm(git.cancelDispatch({ ...t, ...i }, { ...c, ...w })),
-    gitDispatch: (t, i, c, w) => confirm(git.dispatch({ ...t, ...i }, { ...c, ...w })),
-    gitWatch: (t, i, c, w) => confirm(git.watch({ ...t, ...i }, { ...c, ...w })),
-    gitAutomation: (t, i, c, w) => confirm(git.automation({ projectKey: t.projectKey, ...i }, { ...c, ...w })),
-    gitResolveWake: (t, i, c, w) => confirm(git.resolveWake({ projectKey: t.projectKey, ...i }, { ...c, ...w })),
+    async gitDetach(t, i) {
+      const slash = i.repository.lastIndexOf("/");
+      if (slash < 1 || slash === i.repository.length - 1) return failed;
+      const detached = omitUndefinedFields(await git.detach({ ...local(t), pr: {
+        provider: i.provider ?? "github.com", org: i.repository.slice(0, slash), repo: i.repository.slice(slash + 1), number: i.pr,
+      } }));
+      return i.provider ? { ...completed, result: { revision: revision(detached), detached } } : completed;
+    },
+    async gitAutoDispatch(t, i) {
+      if (!("gitThread" in t)) return failed;
+      const autoFix = omitUndefinedFields(await git.autoDispatch({
+        ...local(t.gitThread), enabled: i.enabled, ...(t.prKey && { prKey: t.prKey }),
+      }));
+      return { ...completed, result: { revision: revision(autoFix), autoFix } };
+    },
+    async gitCancelDispatch(t, i) {
+      if (!("gitThread" in t) || !("fingerprint" in i)) return failed;
+      const cancellation = await git.cancelDispatch({ ...local(t.gitThread), fingerprint: i.fingerprint });
+      return { ...completed, result: { revision: revision(cancellation), cancellation } };
+    },
+    async gitDispatch(t, i) {
+      if (!("gitThread" in t) || !("fingerprint" in i)) return failed;
+      const acceptance = await git.dispatch({ ...local(t.gitThread), fingerprint: i.fingerprint });
+      return { ...completed, result: { revision: revision(acceptance), acceptance } };
+    },
+    async gitWatch(t, i) {
+      if (!("gitThread" in t) || !("watchCommand" in i)) return failed;
+      const watchResult = omitUndefinedFields(await git.watch({ ...local(t.gitThread), ...i.watchCommand }));
+      return { ...completed, result: { revision: revision(watchResult), watchResult } };
+    },
+    async gitAutomation(t, i) {
+      if (!("automation" in i)) return failed;
+      const configured = omitUndefinedFields(await git.automation({ directoryKey: t.projectKey, automation: i.automation }));
+      return { ...completed, result: { revision: revision(configured), configured } };
+    },
+    async gitResolveWake(t, i) {
+      if (!("resolutions" in i)) return failed;
+      const { results } = omitUndefinedFields(await git.resolveWake({ directoryKey: t.projectKey, resolutions: i.resolutions }));
+      return { ...completed, result: { revision: revision(results), results } };
+    },
     async gitSquashMerge(t, i, c, w) {
-      const sha = await git.squashMerge({ ...t, ...i }, { ...c, ...w });
-      return sha ? { ...completed, result: { sha } } : failed;
+      const result = await git.squashMerge({ ...t, ...i }, { ...c, ...w });
+      return result ? { ...completed, result } : failed;
     },
     gitExpectedBranch: (t, i, c, w) => confirm(git.expectBranch({ ...t, ...i }, { ...c, ...w })),
     gitRetainDrift: (t, i, c, w) => confirm(git.retainDrift({ ...t, ...i }, { ...c, ...w })),
