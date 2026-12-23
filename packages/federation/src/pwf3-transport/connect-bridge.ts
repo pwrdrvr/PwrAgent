@@ -2,6 +2,7 @@ import {
   Pwf3CoreFeature, Pwf3FrameType, Pwf3PeerRole, Pwf3ProfileId, type Pwf3IpcResult, type CollectionResponse,
 } from "@pwragent/shared/contracts/pwf3";
 import type { Pwf3Frame } from "../pwf3/codec";
+import type { CollectionRoute } from "../pwf3-navigation/rpc";
 import { assemble, pack, unpackPacket, writeRecord, type Offer, type Packet } from "./connect-channel";
 import { Session, type Options } from "./session";
 
@@ -14,8 +15,15 @@ type SummaryReader = ((phone: Session, limit: number, cursor: Uint8Array | undef
   signal: AbortSignal, knownRev?: Uint8Array) => Promise<Pwf3IpcResult<CollectionResponse>>)
   & { readonly supportsKnownRev?: boolean };
 
+// One typed attempt on this link's own RPC clients. Never retried here.
+export type ThreadCall = (method: "thread.history" | "command.dispatch" | "command.receipt", request: unknown,
+  budget: number, signal: AbortSignal, route: CollectionRoute) => Promise<Pwf3IpcResult<unknown>>;
+
+export type OwnerThreads = { session: Session; grant: number; call: ThreadCall };
+
 type Link = {
   summaries?: SummaryReader;
+  threads?: ThreadCall;
   session: Session;
   grant(): number;
   offered?: Offer;
@@ -47,6 +55,13 @@ function end(circuit: Circuit) {
   owner.outgoing.delete(downstream);
   send(phone, { kind: 6, channel: upstream });
   send(owner, { kind: 4, channel: downstream });
+}
+
+function supported({ session: { profiles, features, role, peerRole } }: Link, version: number) {
+  return (profiles?.get(Pwf3ProfileId.CONNECT) ?? 0) >= version && !!profiles?.get(Pwf3ProfileId.NAVIGATION)
+    && !!(features & Pwf3CoreFeature.CORE_NATIVE)
+    && (role === Pwf3PeerRole.gateway || role === Pwf3PeerRole.dual)
+    && (peerRole === Pwf3PeerRole.owner || peerRole === Pwf3PeerRole.dual);
 }
 
 // One instance per desktop runtime. Only a phone ingress can request
@@ -83,7 +98,7 @@ export class ConnectBridge {
     this.bind(session, this.phones, () => this.local?.forward(session.peer!) ? Number(session.receiveScopes & mask) : 0);
   };
 
-  peer(session: Session, policy: () => number, summaries?: SummaryReader) {
+  peer(session: Session, policy: () => number, summaries?: SummaryReader, threads?: ThreadCall) {
     // Bind once per link. The same callback can serve peers with different
     // profiles, and discovery must preserve reader identity across refreshes.
     const connectVersion = session.profiles?.get(Pwf3ProfileId.CONNECT) ?? 0;
@@ -91,7 +106,7 @@ export class ConnectBridge {
       supportsKnownRev: connectVersion >= 3,
     });
     const mask = connectVersion >= 4 ? 15n : 7n;
-    this.bind(session, this.peers, () => policy() & Number(session.receiveScopes & session.peerReceiveScopes & mask), reader);
+    this.bind(session, this.peers, () => policy() & Number(session.receiveScopes & session.peerReceiveScopes & mask), reader, threads);
   }
 
   // Federation summaries use the authenticated peer link. Private offers
@@ -110,25 +125,67 @@ export class ConnectBridge {
     return true;
   }
 
+  // The phone's own consent for other computers, off unless the operator
+  // allowed it here. It bounds every private circuit and every routed call.
+  private consent(phone: Session) {
+    if (!phone.authenticatedConnectIngress || (phone.profiles?.get(Pwf3ProfileId.CONNECT) ?? 0) < 5) return 0;
+    for (const link of this.phones) if (link.session === phone) return link.grant() & 7;
+    return 0;
+  }
+
+  private threadGrant(link: Link) {
+    if (!link.threads || !link.summaries || !supported(link, 5)) return 0;
+    const grant = link.grant() & 7;
+    return grant === 7 || grant === 3 ? grant : 0;
+  }
+
+  // Resolve one owner's threads for a phone. Unknown and disconnected owners
+  // look alike, so an answer never confirms a computer the phone cannot see.
+  ownerThreads(phone: Session, owner: string): OwnerThreads | "denied" | "offline" {
+    const consent = this.consent(phone);
+    if ((consent & 3) !== 3) return "denied";
+    const links = [...this.peers].filter(link => link.session.peer === owner);
+    if (!links.length) return "offline";
+    const link = links[0]!;
+    const grant = links.length === 1 ? this.threadGrant(link) & consent : 0;
+    if ((grant & 3) !== 3) return "denied";
+    return { session: link.session, grant, call: link.threads! };
+  }
+
+  threadAccess(phone: Session) {
+    const access = new Map<string, number>();
+    const consent = this.consent(phone);
+    if ((consent & 3) === 3) for (const link of this.peers) {
+      const grant = this.threadGrant(link) & consent;
+      if (link.session.peer && (grant & 3) === 3) access.set(link.session.peer, grant);
+    }
+    return access;
+  }
+
+  // For this computer's own settings. Never send the result to a phone.
+  contribution(owner: string): "none" | "update" | "access" | "list" | "open" {
+    const link = [...this.peers].find(entry => entry.session.peer === owner);
+    if (!link) return "none";
+    if (!link.summaries || !supported(link, 2)) return "update";
+    if ((link.grant() & 3) !== 3) return "access";
+    return this.threadGrant(link) ? "open" : "list";
+  }
+
   private summaryLinks() {
     const owners = new Map<string, SummaryReader>();
     for (const link of this.peers) {
-      const { peer: id, profiles, features, role, peerRole } = link.session;
-      if (!id || !link.summaries || (profiles?.get(Pwf3ProfileId.CONNECT) ?? 0) < 2
-        || !profiles?.get(Pwf3ProfileId.NAVIGATION) || !(features & Pwf3CoreFeature.CORE_NATIVE)
-        || (role !== Pwf3PeerRole.gateway && role !== Pwf3PeerRole.dual)
-        || (peerRole !== Pwf3PeerRole.owner && peerRole !== Pwf3PeerRole.dual)
-        || (link.grant() & 3) !== 3) continue;
+      const { peer: id } = link.session;
+      if (!id || !link.summaries || !supported(link, 2) || (link.grant() & 3) !== 3) continue;
       if (owners.has(id) || owners.size >= 31) return;
       owners.set(id, link.summaries);
     }
     return owners;
   }
 
-  private bind(session: Session, links: Set<Link>, policy: () => number, summaries?: SummaryReader) {
+  private bind(session: Session, links: Set<Link>, policy: () => number, summaries?: SummaryReader, threads?: ThreadCall) {
     if (!session.profiles?.has(Pwf3ProfileId.CONNECT) || session.signal.aborted) return;
     const link: Link = {
-      session, summaries, next: 0, received: 0, incoming: new Map(), outgoing: new Map(),
+      session, summaries, threads, next: 0, received: 0, incoming: new Map(), outgoing: new Map(),
       grant: () => session.signal.aborted ? 0 : policy(),
     };
     links.add(link);

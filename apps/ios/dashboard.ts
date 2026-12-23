@@ -2,7 +2,8 @@ import { fields, type Machine } from "../../packages/federation/relay/viewer";
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
 
 export type Computer = Machine & { device: string; team: string; via?: string };
-export type Thread = { id: string; backend: string; title: string };
+// remote is the owner behind this computer's gateway, and machine its label.
+export type Thread = { id: string; backend: string; title: string; remote?: string; machine?: string };
 export type Review = {
   provider: string; org: string; repo: string; number: number; title: string;
   checks: string; lifecycle: string; review: string; base: string; head: string;
@@ -12,15 +13,15 @@ export type Review = {
 
 export const groups = ["Needs you", "Running", "To review", "Other"] as const;
 export type Work = Thread & {
-  remote?: string;
   host: Computer; state: string; group: typeof groups[number]; unread: boolean;
   project: string; summary: string; updated: number; created: number;
   pinned: boolean; reviews: Review[]; omitted: number;
 };
 
 // Never use an id from a row as a routing authority. The pinned computer
-// that supplied this authenticated local inventory owns the route.
-export function route(host: Computer, thread: Thread & { remote?: string }) {
+// that supplied this authenticated inventory owns the route. It authorizes
+// this phone for the remote owner on every call.
+export function route(host: Computer, thread: Thread) {
   const key = [host.id, thread.backend, thread.id];
   if (thread.remote) key.push(thread.remote);
   return JSON.stringify(key);

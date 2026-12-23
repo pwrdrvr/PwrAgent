@@ -32,6 +32,7 @@ vi.mock("../federation/owner-access", () => ({ getConnectOwner: () => ({
   connectBridge: world.bridge,
   connectGateway: () => (world.condition === "listener" ? undefined : world.gateway),
   localFederationDisplayName: () => "Studio",
+  phoneOmissions: () => [],
   onPeerLabelsChanged: () => () => {},
   onRemoteBackendEvent: () => () => {},
 }) }));

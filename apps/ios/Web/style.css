@@ -348,6 +348,7 @@ article.streaming > .message-body::after {
   padding: 10px 2px; border-bottom: 1px solid var(--line);
 }
 .computer-row:last-child { border-bottom: 0; }
+.computers-hint { margin: 10px 2px 0; font-size: .82rem; color: var(--secondary); }
 .computer-row strong { font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
 .computer-row small { margin: 0; text-align: right; flex: none; max-width: 60%; }
 #drawer {

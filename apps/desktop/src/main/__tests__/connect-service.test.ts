@@ -27,6 +27,7 @@ const setup = {
 };
 const state = vi.hoisted(() => ({
   name: "Studio",
+  omissions: [] as { label: string; reason: string }[],
   labels: vi.fn<(listener: () => void) => () => void>(() => () => {}),
   saved: undefined as ConnectRegistration | undefined,
   release: vi.fn(), secure: vi.fn(), load: vi.fn(), boundary: vi.fn(), probe: vi.fn(),
@@ -39,6 +40,7 @@ vi.mock("../federation/federation-runtime", () => ({ getDesktopFederationRuntime
   connectBridge,
   connectGateway: () => (state.offline ? undefined : gateway),
   localFederationDisplayName: () => state.name,
+  phoneOmissions: () => state.omissions,
   onPeerLabelsChanged: state.labels,
   onRemoteBackendEvent: () => () => {},
 }) }));

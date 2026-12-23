@@ -8,7 +8,11 @@ import { route, work, type Computer, type Work } from "./dashboard";
 type Viewer = Awaited<ReturnType<typeof openViewer>>;
 type Fields = ReturnType<typeof fields>;
 type Ranked = { owner: string; time: bigint; item: Work };
+// Another computer the gateway may show this phone. Without access its
+// threads are summaries only. The name is a label, never an authority.
+export type RemoteOwner = { state: string; access?: number; name?: string };
 export type GatewayWindow = {
+  owners: Map<string, RemoteOwner>;
   local: string;
   name?: string;
   partial: boolean;
@@ -55,8 +59,14 @@ function coverage(value: DetCbor | undefined) {
   check(typeof local === "string" && local.length);
   const states = list(metadata.get(1)).map(fields);
   check(states.some(entry => entry.get(1) === local));
+  const owners = new Map<string, RemoteOwner>();
+  for (const entry of states) {
+    if (entry.get(1) !== local) owners.set(entry.get(1) as string, {
+      state: entry.get(2) as string, access: entry.get(3) as number | undefined, name: entry.get(4) as string | undefined,
+    });
+  }
   return {
-    local, name: metadata.get(4) as string | undefined,
+    local, owners, name: metadata.get(4) as string | undefined,
     included: states.filter(entry => entry.get(2) === "included").length,
     partial: states.some(entry => entry.get(2) !== "included"),
   };

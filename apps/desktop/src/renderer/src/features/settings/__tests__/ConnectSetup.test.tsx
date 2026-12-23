@@ -391,3 +391,26 @@ it("pairs an unlinked iPhone on a ready gateway with one click and no account to
   expect(configure.mock.calls.map(([r]) => r.action).filter(name => name !== "connect-status"))
     .toEqual(["connect-gateway", "connect-pair"]);
 });
+
+it("names each computer missing from iPhones once, with its own remedy", async () => {
+  const reasons = ["protocol", "relayed", "update", "access", "read-only"] as const;
+  await fc.assert(fc.asyncProperty(fc.uniqueArray(fc.record({
+    label: fc.constantFrom("Laptop", "Studio", "Office", "Build box", "Outpost"), reason: fc.constantFrom(...reasons),
+  }), { selector: item => item.label, maxLength: 5 }), async omitted => {
+    const configure = vi.fn(async (): Promise<CloudflareSetupStatus> => ({ ...linked,
+      connect: { linked: true, state: "online", hostname: "gateway.example.com", devices: [phone], omitted } }));
+    const { unmount } = render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
+    await screen.findByText(/Allow other computers lets an iPhone/);
+    const group = screen.queryByRole("group", { name: "Computers missing from iPhones" });
+    if (omitted.length) {
+      const lines = [...group!.querySelectorAll("li")];
+      expect(lines).toHaveLength(new Set(omitted.map(item => item.reason)).size);
+      for (const { label } of omitted) {
+        expect(lines.filter(line => line.textContent!.split(" · ")[0]!.split(", ").includes(label))).toHaveLength(1);
+      }
+      // A computer that is listed is never called missing.
+      expect(!group!.textContent!.includes("Missing from")).toBe(omitted.every(item => item.reason === "read-only"));
+    } else expect(group).toBeNull();
+    unmount();
+  }), { numRuns: 10 });
+});

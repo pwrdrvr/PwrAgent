@@ -209,6 +209,14 @@ export type ConnectGatewayReadiness =
   | { kind: "access-checks"; failed: string[] }
   | { kind: "sign-in-discovery" };
 
+/**
+ * Why a connected computer is missing from a phone's combined list: it speaks
+ * the legacy protocol, is reached through another gateway, runs an older
+ * build, or does not share threads here. `read-only` ones are listed but an
+ * older build cannot open their threads.
+ */
+export type ConnectOmission = "protocol" | "relayed" | "update" | "access" | "read-only";
+
 export type CloudflareSetupStatus = {
   connect?: {
     linked: boolean;
@@ -225,6 +233,12 @@ export type CloudflareSetupStatus = {
     viaOnly?: boolean;
     share?: boolean;
     devices?: { key: string; send: boolean; forward?: boolean }[];
+    /**
+     * Connected computers whose threads a phone paired here cannot list, or
+     * can list but not open. For this computer's settings only: a phone never
+     * learns the names or number of computers it cannot see.
+     */
+    omitted?: { label: string; reason: ConnectOmission }[];
     invite?: { routed?: boolean; url: string; nonce: string; expires: number; candidate?: { key: string; code: string } };
   };
   /**

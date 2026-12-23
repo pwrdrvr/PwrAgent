@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode, type Ref } from "react";
 import { QRCodeSVG } from "qrcode.react";
-import type { CloudflareSetupRequest, CloudflareSetupStatus } from "@pwragent/shared/contracts/federation-cloudflare";
+import type { CloudflareSetupRequest, CloudflareSetupStatus, ConnectOmission } from "@pwragent/shared/contracts/federation-cloudflare";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { PendingSpinner } from "../../components/PendingSpinner";
 import { SettingsCopyButton } from "./SettingsCopyValue";
@@ -69,6 +69,29 @@ const badges: Partial<Record<Tone, ReactNode>> = {
   warn: <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6v7M12 17.5v.5" /></svg>,
   fail: <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17" /></svg>,
 };
+
+// Only this pane names these computers. An iPhone is never told that a
+// computer it cannot see exists.
+const omissions: [ConnectOmission, string][] = [
+  ["protocol", "Uses the legacy Federation protocol. Turn on “Use Federation protocol v3” in Settings → Federation on both computers."],
+  ["update", "Update PwrAgent on it."],
+  ["relayed", "Connected through another gateway. Connect it directly to this computer, or pair the iPhone with that gateway."],
+  ["access", "Peer access does not cover threads. Set Peer access to Full in Settings → Federation on both computers."],
+  ["read-only", "Listed, but its threads do not open. Update PwrAgent on it."],
+];
+
+function Omitted({ computers }: { computers: NonNullable<NonNullable<CloudflareSetupStatus["connect"]>["omitted"]> }) {
+  const listed = computers.every(({ reason }) => reason === "read-only");
+  return <div className="connect-grants" role="group" aria-label="Computers missing from iPhones">
+    <strong>{listed ? "Some threads do not open on your iPhone" : "Missing from your iPhone"}</strong>
+    <ul>
+      {omissions.map(([reason, remedy]) => {
+        const names = computers.filter(item => item.reason === reason).map(({ label }) => label);
+        return names.length ? <li key={reason}><strong>{names.join(", ")}</strong> · {remedy}</li> : null;
+      })}
+    </ul>
+  </div>;
+}
 
 function RouteNode({ glyph, label, node: [tone, note] }: { glyph: ReactNode; label: string; node: Node }) {
   return <div className={`connect-route__node connect-route__node--${tone}`}>
@@ -337,7 +360,9 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
               { action: "connect-forward", key, enabled: !forward })}
             {button("Revoke " + key.slice(0, 8), { action: "connect-revoke", key })}
           </div>)}
+          {!status.viaOnly && <p>Allow other computers lets an iPhone open threads on your other connected computers. It can reply there only if it can send here.</p>}
         </div> : null}
+        {status.omitted?.length ? <Omitted computers={status.omitted} /> : null}
         {!enabled && status.invite && !status.invite.routed && !checkingQr && <p role="status">Pairing is paused until gateway checks pass.</p>}
         {invite?.routed && !candidate && <p role="status">On your iPhone, open Settings and add this computer through your gateway. Compare the code here within five minutes.</p>}
         {(checkingQr || (invite && !invite.routed && !candidate)) && <>

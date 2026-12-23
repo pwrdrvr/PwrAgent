@@ -1,0 +1,188 @@
+import { encodeWireError, type Pwf3Frame } from "@pwragent/federation/pwf3/codec";
+import { body, record } from "@pwragent/federation/pwf3-navigation/wire";
+import { fields, type Session } from "@pwragent/federation/pwf3-transport/session";
+import { eventFields, subscriptionReset } from "@pwragent/federation/pwf3-transport/subscriptions";
+import { Pwf3FrameType, Pwf3PeerRole, Pwf3ProfileId, WireErrorCode as E, wireRetryable, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { route as routeSchema } from "@pwragent/shared/contracts/pwf3-registry";
+import { decodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
+import { ConnectFeed } from "./connect-feed";
+import { readConnectHistory, refusal, refusalCode, replyConnect, type ConnectCaller, type ConnectThreadOwner } from "./connect-threads";
+import { deviceCallerNamespace } from "./pwf3-thread-authority";
+
+type Route = Infer<typeof routeSchema>;
+
+const device = /^device-[A-Za-z0-9_-]{43}$/;
+const maxFeeds = 16;
+const maxActive = 8;
+
+/** Whether a route names a phone as its origin. Such a route belongs here alone. */
+function originates(value: DetCbor | undefined) {
+  if (!(value instanceof Map)) return false;
+  const path = value.get(2);
+  return Array.isArray(path) && typeof path[0] === "string" && path[0].startsWith("device-");
+}
+
+/**
+ * The owner side of §11.3.2 thread access. The principal is the authenticated
+ * gateway and the phone it attests, together. It reaches exactly what a phone
+ * paired with this computer reaches: messages, their change feed and text
+ * replies. Every other operation a phone origin names is refused.
+ */
+export class ConnectDelegation {
+  private readonly feeds = new Map<Session, Map<string, ConnectFeed>>();
+  private readonly changed = new Set<string>();
+  private all = false;
+  private pending?: NodeJS.Timeout;
+  private active = 0;
+
+  constructor(private readonly port: {
+    threads: ConnectThreadOwner;
+    /** This owner's live policy for the gateway link, before its wire grants. */
+    grant(session: Session): number;
+  }) {}
+
+  private admit(session: Session, route: Route) {
+    const [phone, gateway] = route.path;
+    const caller = device.test(phone!) ? deviceCallerNamespace(phone!) : undefined;
+    if (!caller || route.path.length !== 2 || gateway !== session.peer || route.destination !== session.localId
+      || route.delegatedCaller !== caller) return;
+    return { caller, grants: () => {
+      if (session.signal.aborted || !session.sessionBindingId
+        || (session.peerRole !== Pwf3PeerRole.gateway && session.peerRole !== Pwf3PeerRole.dual)
+        || (session.profiles?.get(Pwf3ProfileId.CONNECT) ?? 0) < 5) return 0n;
+      return BigInt(this.port.grant(session)) & session.receiveScopes & session.peerReceiveScopes
+        & route.effectiveScopeMask & 7n;
+    } };
+  }
+
+  private feed(session: Session, caller: string, thread: readonly [string, string]) {
+    let feeds = this.feeds.get(session);
+    if (!feeds) {
+      const created = feeds = new Map<string, ConnectFeed>();
+      this.feeds.set(session, created);
+      session.signal.addEventListener("abort", () => {
+        for (const feed of created.values()) feed.close();
+        this.feeds.delete(session);
+      }, { once: true });
+    }
+    const key = JSON.stringify([caller, ...thread]);
+    const feed = feeds.get(key) ?? new ConnectFeed(session, { caller, authorize: (link, path, { topic, scope }) => {
+      // Rebuild the route from the authenticated path. The server compares
+      // its attested caller and applies its scope mask to these grants.
+      const admitted = link === session && topic === "thread" && this.admit(session, {
+        destination: session.localId, path: [...path], effectiveScopeMask: 7n, delegatedCaller: caller,
+      });
+      if (!admitted) return;
+      const { backend, threadId } = scope as { backend: string; threadId: string };
+      return { caller, grants: backend === thread[0] && threadId === thread[1] ? admitted.grants() : 0n };
+    } });
+    feeds.delete(key);
+    feeds.set(key, feed);
+    if (feeds.size > maxFeeds) {
+      const [oldest, evicted] = feeds.entries().next().value!;
+      feeds.delete(oldest);
+      evicted.close();
+    }
+    return feed;
+  }
+
+  /** Returns false only for frames that name no phone origin. */
+  async handle(frame: Pwf3Frame, signal: AbortSignal, session: Session) {
+    if (frame.lane === 3) return this.open(frame, signal, session);
+    if (frame.lane !== 2 || frame.frameType !== 1) return false;
+    const envelope = body(frame.payload);
+    if (!originates(envelope.get(5))) return false;
+    const reply = (frameType: 2 | 3, payload: Uint8Array) => {
+      if (!signal.aborted) session.send({ lane: 2, streamId: frame.streamId, flags: 0, frameType, payload: Buffer.from(payload) });
+    };
+    if (this.active >= maxActive) {
+      reply(3, encodeWireError({ code: E.ERR_OVERLOADED_BUSY, retryable: true }));
+      return true;
+    }
+    this.active++;
+    try {
+      const method = envelope.get(1);
+      const principal = this.admit(session, decodeValue(routeSchema, envelope.get(5)!));
+      if (!principal || (method !== "thread.history" && method !== "command.dispatch" && method !== "command.receipt")) {
+        throw refusal(E.ERR_SCOPE_DENIED);
+      }
+      const caller: ConnectCaller = {
+        owner: session.localId,
+        // Another gateway cannot read or occupy this one's receipts, even
+        // when it attests the same phone.
+        receipts: principal.caller + "@" + session.peer,
+        // ProductionPolicy pushes link narrowing to every live session. The
+        // grant itself is read again here, on each step that uses it.
+        allows: mask => (principal.grants() & mask) === mask,
+      };
+      const args = record(envelope.get(3));
+      if (method === "thread.history") {
+        if (!caller.allows(3n)) throw refusal(E.ERR_SCOPE_DENIED);
+        const target = record(args.get(1));
+        const feed = this.feed(session, principal.caller, [String(target.get(2)), String(target.get(1))]);
+        await readConnectHistory(this.port.threads, args, feed, caller, signal, page => reply(2, fields(page)));
+      } else reply(2, fields(await replyConnect(this.port.threads, method, args, caller, signal)));
+    } catch (error) {
+      const code = refusalCode(error);
+      reply(3, encodeWireError({ code, retryable: wireRetryable[code] }));
+    } finally {
+      this.active--;
+    }
+    return true;
+  }
+
+  private async open(frame: Pwf3Frame, signal: AbortSignal, session: Session) {
+    if (frame.frameType !== Pwf3FrameType.EventStream.SUB_OPEN) return false;
+    const params = eventFields(frame);
+    if (!originates(params.get(5))) return false;
+    const refuse = (code: E) => {
+      if (!signal.aborted) session.send(subscriptionReset(Number(params.get(1)), code));
+      return true;
+    };
+    const principal = this.admit(session, decodeValue(routeSchema, params.get(5)!));
+    if (!principal || params.get(2) !== "thread" || (principal.grants() & 3n) !== 3n) return refuse(E.ERR_SCOPE_DENIED);
+    const thread = record(params.get(3));
+    const key = JSON.stringify([principal.caller, String(thread.get(2)), String(thread.get(1))]);
+    // Only an authorized history read installs a feed. A missing one asks
+    // the phone to read again, which repeats the target check.
+    const feed = this.feeds.get(session)?.get(key);
+    if (!feed) return refuse(E.ERR_CURSOR_EXPIRED);
+    await feed.server.handle(frame, signal, session);
+    return true;
+  }
+
+  /** Coalesce owner changes. Phones reread one page per reset. */
+  invalidate(backend?: string, threadId?: string) {
+    if (!this.feeds.size) return;
+    if (backend && threadId && this.changed.size < 64) this.changed.add(JSON.stringify([backend, threadId]));
+    else this.all = true;
+    this.pending ??= setTimeout(() => {
+      this.pending = undefined;
+      const { all } = this;
+      const changed = new Set(this.changed);
+      this.changed.clear();
+      this.all = false;
+      for (const feeds of this.feeds.values()) for (const feed of feeds.values()) {
+        if (feed.thread && (all || changed.has(feed.thread))) feed.log.rotate();
+      }
+    }, 300).unref();
+  }
+
+  /** Owner policy or a link grant changed. Drop feeds that lost authority. */
+  refresh() {
+    for (const [session, feeds] of this.feeds) {
+      for (const feed of feeds.values()) feed.server.refresh();
+      const grants = BigInt(this.port.grant(session)) & session.receiveScopes & session.peerReceiveScopes;
+      if ((grants & 3n) === 3n) continue;
+      // Restored access starts a new lifetime, without old page anchors.
+      for (const feed of feeds.values()) feed.close(E.ERR_SCOPE_DENIED);
+      feeds.clear();
+    }
+  }
+
+  dispose() {
+    clearTimeout(this.pending);
+    for (const feeds of this.feeds.values()) for (const feed of feeds.values()) feed.close();
+    this.feeds.clear();
+  }
+}

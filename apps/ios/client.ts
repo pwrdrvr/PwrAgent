@@ -11,7 +11,7 @@ import { connectKey, hostId } from "../../packages/federation/src/connect";
 import { bindBack, bindSheetDismiss, listControls, openModalDialog, reducedMotion } from "./list-controls";
 import { DashboardSupervisor, RetrySchedule } from "./connection-supervisor";
 import { DashboardState, type Tab } from "./dashboard-state";
-import { gatewaySession, type GatewayWindow } from "./gateway";
+import { gatewaySession, type GatewayWindow, type RemoteOwner } from "./gateway";
 import { age, groups, route, work, type Computer, type Review, type Thread, type Work } from "./dashboard";
 import { decodeLaunchTargets, decodeTodos, renderTodoCard, type ConnectLaunchTargets, type ConnectTodo } from "./todos";
 
@@ -144,8 +144,12 @@ type ActiveDashboard = {
   openSettings(): void;
   dismissControls(): void;
   currentTab(): Exclude<Tab, "Settings">;
+  /** Current access to an owner behind host, or undefined before its list loads. */
+  remote(host: Computer, id: string): RemoteOwner | undefined;
 };
 let activeDashboard: ActiveDashboard | undefined;
+// The open thread follows access changes that the list learns first.
+let remoteAccessChanged: ((host: Computer) => void) | undefined;
 const drafts = new Map<string, string>();
 const watched = new Set<string>();
 const watchButton = byId("watch") as HTMLButtonElement;
@@ -168,6 +172,17 @@ function pairingName(host: Computer) {
 
 function displayName(host: Computer) {
   return displayNames.get(host) ?? pairingName(host);
+}
+
+// A gateway names the other computers it may show. Two can share a name, and
+// a computer can have none, so fall back to a stable part of its identity.
+function remoteName(host: Computer, id: string, owners?: Map<string, RemoteOwner>) {
+  const name = safeName(owners?.get(id)?.name);
+  const short = id.slice(-6);
+  if (!name) return "Computer · " + short;
+  const taken = name === displayName(host)
+    || [...owners!].some(([other, owner]) => other !== id && safeName(owner.name) === name);
+  return taken ? name + " · " + short : name;
 }
 
 // At most 32 paired computers. Resolve collisions once per name change,
@@ -547,11 +562,18 @@ function computerStatusDetail(owner: Owner, owners: Owner[]) {
 }
 
 function renderComputersSheet(owners: Owner[]) {
-  const entries = owners.map(owner => ({
+  const entries = owners.flatMap(owner => [{
     name: displayName(owner.host),
     detail: computerStatusDetail(owner, owners),
     live: owner.state === "Live",
-  }));
+  }, ...[...owner.window?.owners ?? []].map(([id, { state, access }]) => ({
+    name: remoteName(owner.host, id, owner.window!.owners),
+    detail: owner.state !== "Live" ? "Through " + displayName(owner.host)
+      : state === "not-responding" ? "Not responding" : state === "needs-update" ? "Update PwrAgent"
+        : state !== "included" ? "Catching up"
+          : access === 7 ? "Live" : access ? "Live · Read only" : "Live · Summary only",
+    live: owner.state === "Live" && state === "included",
+  }))]);
   const signature = JSON.stringify(entries);
   if (signature === computersSheetSignature && computersList.childElementCount > 0) return;
   computersSheetSignature = signature;
@@ -562,6 +584,11 @@ function renderComputersSheet(owners: Owner[]) {
     row.append(element("strong", entry.name), stateNode);
     rows.append(row);
   }
+  // The gateway never tells a phone about computers it may not see, so this
+  // says where to look and implies nothing about whether any exist.
+  const gateway = owners.find(owner => owner.window);
+  if (gateway) rows.append(element("p", "Missing a computer? On " + displayName(gateway.host)
+    + ", open Settings, then PwrAgent Connect, to see what each computer needs.", "computers-hint"));
   computersList.replaceChildren(rows);
 }
 
@@ -1100,6 +1127,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     openSettings,
     dismissControls: () => controls.dismiss(),
     currentTab: () => tab,
+    remote: (host, id) => byHost.get(host)?.window?.owners.get(id),
   };
 
   let recovery: HTMLElement | undefined;
@@ -1256,17 +1284,19 @@ function openDashboard(returnTo?: ReviewReturn) {
       const owner = byHost.get(item.host);
       const offline = owner ? owner.state !== "Live" : false;
       const key = route(item.host, item);
-      const label = item.remote ?? (duplicates.has(item.id) || filter
+      const machine = item.remote ? remoteName(item.host, item.remote, owner?.window?.owners) : undefined;
+      const opens = !item.remote || !!owner?.window?.owners.get(item.remote)?.access;
+      const label = machine ?? (duplicates.has(item.id) || filter
         ? displayName(item.host) : "");
       let version = threadVersions.get(item);
       if (!version) {
         version = JSON.stringify([item.title, item.state, item.project, item.updated, item.summary, item.unread]);
         threadVersions.set(item, version);
       }
-      const signature = version + JSON.stringify([label, label || displayName(item.host), watched.has(key)]);
+      const signature = version + JSON.stringify([label, label || displayName(item.host), watched.has(key), opens]);
       let node = mounted.get(key);
       if (!node || versions.get(node) !== signature) {
-        node = workButton(item, label, offline);
+        node = workButton(item, label, offline, machine, opens);
         node.dataset.key = key;
         versions.set(node, signature);
         mounted.set(key, node);
@@ -1345,13 +1375,20 @@ function openDashboard(returnTo?: ReviewReturn) {
       todoSectionKey = "";
       choices(["All", "Needs action"]);
       const seen = new Set<string>();
+      // Prefer the paired computer's row for a shared review. It can check
+      // the forge, and another owner's saved status cannot.
+      const paired = new Set(visible.flatMap(item => item.remote ? [] : item.reviews.map(pr => item.host.id + reviewKey(pr))));
       for (const item of visible) {
-        if (item.remote) continue;
         const owner = byHost.get(item.host)!;
         const offline = owner.state !== "Live";
+        const machine = item.remote ? remoteName(item.host, item.remote, owner.window?.owners) : undefined;
+        const opens = !item.remote || !!owner.window?.owners.get(item.remote)?.access;
         for (const link of item.reviews) {
-          const observation = owner.observations.get(reviewKey(link));
+          // Only the paired computer can check its forge for this phone.
+          // Another owner's row shows the status that computer last saved.
+          const observation = item.remote ? undefined : owner.observations.get(reviewKey(link));
           const pr = observation?.review ?? link;
+          if (item.remote && paired.has(item.host.id + reviewKey(link))) continue;
           if (!matches.review(pr, item.title)) continue;
           const needsAction = pr.checks === "failing" || pr.merge === "conflicting"
             || pr.queueState === "removed" || pr.queueState === "unmergeable";
@@ -1363,17 +1400,20 @@ function openDashboard(returnTo?: ReviewReturn) {
             version = {
               displayed: pr,
               key: JSON.stringify([item.host.id, pr.provider, pr.org, pr.repo, pr.number]),
-              signature: JSON.stringify([item.backend, item.id, item.title, pr, observation?.observed]),
+              signature: JSON.stringify([item.remote, item.backend, item.id, item.title, pr, observation?.observed]),
             };
             reviewVersions.set(link, version);
           }
           const { key } = version;
-          const signature = version.signature + JSON.stringify([displayName(item.host)]);
+          const signature = version.signature + JSON.stringify([displayName(item.host), machine, opens]);
           if (seen.has(key)) continue;
           seen.add(key);
           let row = reviewRows.get(key);
           if (!row || versions.get(row) !== signature) {
-            row = button("", () => void checkReview(owner, item, pr), offline ? "review offline" : "review");
+            row = button("", () => {
+              if (machine) savedReview(item, pr, machine, opens);
+              else void checkReview(owner, item, pr);
+            }, offline ? "review offline" : "review");
             const failed = pr.checks === "failing";
             const mark = element("b", failed ? "×" : "⑂", failed ? "failed" : "");
             mark.setAttribute("aria-hidden", "true");
@@ -1407,7 +1447,7 @@ function openDashboard(returnTo?: ReviewReturn) {
           nodes.push(row);
         }
         if (item.omitted > 0 && !matches.searching) {
-          nodes.push(element("small", item.title + " · " + item.omitted + " more on " + displayName(item.host)));
+          nodes.push(element("small", item.title + " · " + item.omitted + " more on " + (machine ?? displayName(item.host))));
         }
       }
       for (const key of reviewRows.keys()) if (!seen.has(key)) reviewRows.delete(key);
@@ -1531,11 +1571,35 @@ function preservePosition(list: HTMLElement) {
   };
 }
 
-function workButton(item: Work, label: string, offline: boolean) {
-  // A summary does not authorize a thread, review or command at the gateway.
+function threadOf({ id, title, backend, remote }: Work, machine?: string): Thread {
+  return remote ? { id, title, backend, remote, machine } : { id, title, backend };
+}
+
+// A summary does not authorize a thread, review or command at the gateway.
+// Say what would, using only the computer this row already names.
+function explainClosed(item: Work, machine: string) {
+  pushView(item.title, () => popView(), "‹ " + tab);
+  const gateway = displayName(item.host);
+  detailStatus.textContent = "Summary only · " + machine;
+  detailContent.append(element("h1", "Can’t open this thread here yet"),
+    element("p", "On " + gateway + ", open Settings, then PwrAgent Connect. Turn on Allow other computers for this iPhone."),
+    element("p", "If it is already on, update PwrAgent on " + machine + "."));
+}
+
+// The owner behind the gateway verifies nothing for this view. Show the
+// status in its last summary, with the way into its thread.
+function savedReview(item: Work, pr: Review, machine: string, opens: boolean) {
+  pushView("Review", () => popView(), "‹ Reviews");
+  const thread = reviewDetail(item, pr, "unknown", undefined, undefined, machine);
+  if (!opens) thread.onclick = () => explainClosed(item, machine);
+}
+
+function workButton(item: Work, label: string, offline: boolean, machine?: string, opens = true) {
   const cls = offline ? "thread offline" : "thread";
-  const node = item.remote ? element("div", "", cls)
-    : button("", () => connect(item.host, { id: item.id, title: item.title, backend: item.backend }), cls);
+  const node = button("", () => {
+    if (opens) connect(item.host, threadOf(item, machine));
+    else explainClosed(item, machine!);
+  }, cls);
   const icon = item.state === "Turn failed" ? "×" : item.group === "Running" ? "Ⅲ"
     : item.group === "Needs you" ? "◆" : item.group === "To review" ? "✓" : "–";
   const tone = item.state === "Turn failed" ? "failed" : item.group === "Running" ? "running"
@@ -1564,6 +1628,7 @@ function workButton(item: Work, label: string, offline: boolean) {
   if (label) {
     detail.append(hostNode);
     if (item.project) detail.append(" · ", item.project);
+    if (!opens) detail.append(" · Summary only");
   } else if (item.project) {
     detail.append(item.project, " · ", hostNode);
   } else {
@@ -1615,7 +1680,7 @@ function reviewFacts(pr: Review) {
 }
 
 function reviewDetail(item: Work, pr: Review, state: Verification, observed: number | undefined,
-  retry?: () => void) {
+  retry?: () => void, machine = displayName(item.host)) {
   // Keep the authenticated dashboard session alive and mounted underneath.
   detailContent.replaceChildren();
   detailContent.scrollTop = 0;
@@ -1628,14 +1693,14 @@ function reviewDetail(item: Work, pr: Review, state: Verification, observed: num
     checked: pr.lifecycle + " on " + forge,
     unknown: "",
   };
-  detailStatus.textContent = [displayName(item.host), messages[state]].filter(Boolean).join(" · ");
+  detailStatus.textContent = [machine, messages[state]].filter(Boolean).join(" · ");
   const kind = pr.kind === "gitlab" ? "GitLab MR" : pr.kind === "github" ? "GitHub PR" : "Review";
   const summary = reviewFacts(pr);
   detailContent.append(element("h2", kind), element("h1", pr.title || item.title),
     element("p", repository(pr)), element("p", checkedAt(observed)));
   if (retry) detailContent.append(button(state === "failed" ? "Try again" : "Check now", retry));
   const thread = button(item.title + " ›", () => connect(item.host,
-    { id: item.id, title: item.title, backend: item.backend }, undefined, {
+    threadOf(item, machine), undefined, item.remote ? undefined : {
       host: item.host, threadKey: route(item.host, item), reviewKey: reviewKey(pr),
       label: "Review " + (pr.kind === "gitlab" ? "!" : "#") + pr.number, scroll: detailContent.scrollTop,
     }), "notice");
@@ -1947,6 +2012,7 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, gateway: O
               for (const item of view.items.values()) reconcileReviews(owner, item);
             }
             owner.window = view;
+            remoteAccessChanged?.(host);
             owner.items = view.items;
             owner.depth = view.depth;
             owner.coverage = view.partial ? "degraded" : undefined;
@@ -2325,8 +2391,18 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   // The informational line a blocker's reason covers, restored when it clears.
   let covered: { tone: string; nodes: Node[] } | undefined;
   let pairing = invite;
-  const backup = computers.find(item => item.id === host.via && item.hostname);
-  let ingressVia = activeRoutes.get(host) ?? (!host.hostname ? backup : undefined);
+  // Another owner's thread needs this computer's own verified ingress. A
+  // private circuit ends at the paired computer and cannot go further.
+  const remote = selected?.remote;
+  const backup = remote ? undefined : computers.find(item => item.id === host.via && item.hostname);
+  let ingressVia = remote ? undefined : activeRoutes.get(host) ?? (!host.hostname ? backup : undefined);
+  const machine = remote ? selected.machine ?? "Computer" : undefined;
+  const named = () => machine ?? displayName(host);
+  // The list learns owner access first. Every call is still authorized by
+  // the gateway and the owner, so a stale value never permits anything.
+  let access = remote ? activeDashboard?.remote(host, remote)?.access : undefined;
+  let refused = false, away = false, awayAttempts = 0;
+  let awayRetry: ReturnType<typeof setTimeout> | undefined;
   type MessageEntry = { streaming?: boolean; role: string; origin: unknown; text: string; answer: boolean; node: HTMLElement };
   const displayed = new Map<string, MessageEntry>();
   let more: HTMLButtonElement | undefined;
@@ -2358,13 +2434,13 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   }
   if (invite) detailContent.append(element("h1", host.via && !host.hostname ? "Compare on " + displayName(host) : "Compare on your computer"), element("code", invite.code),
     element("p", "Approve this iPhone only if the codes match."));
-  signal.addEventListener("abort", () => { clearTimeout(retry); clearTimeout(update); });
+  signal.addEventListener("abort", () => { clearTimeout(retry); clearTimeout(update); clearTimeout(awayRetry); });
   const hadDashboard = !!activeDashboard;
   rejoin = () => {
     if (hadDashboard) openDashboard();
     connect(host, selected, pairing, returnTo);
   };
-  const online = () => { detailStatus.textContent = "Encrypted · " + displayName(host); };
+  const online = () => { detailStatus.textContent = "Encrypted · " + named(); };
   const distance = () => detailContent.scrollHeight - detailContent.scrollTop - detailContent.clientHeight;
   const nearBottom = () => distance() < 70;
   // The pill is only a scroll affordance. It never gates or starts a read.
@@ -2405,10 +2481,11 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     window.visualViewport?.removeEventListener("resize", onResize);
   }, { once: true });
 
-  const replyable = () => !!viewer && (viewer.scopes & 7) === 7;
+  const replyable = () => !!viewer && (viewer.scopes & 7) === 7
+    && (!remote || !refused && (access ?? 7) === 7);
   const blocker = () => sendBlocker({
     open: !signal.aborted && !denied && !!selected && !pairing && connected,
-    online: !!viewer, replyable: viewer ? replyable() : replyScope,
+    online: !!viewer && !away, replyable: viewer ? replyable() : replyScope,
     submitting, pending: !!pending, text: editor.value,
   });
   // Receipt flows own the line while they run. A blocker line is derived
@@ -2447,7 +2524,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     const open = !denied && !!selected && !pairing && connected;
     footer.hidden = !open;
     footer.classList.toggle("read-only", !replyScope);
-    readOnlyLabel.textContent = "Read only · " + displayName(host);
+    readOnlyLabel.textContent = "Read only · " + named();
     const reason = blocker();
     send.setAttribute("aria-disabled", String(reason !== undefined));
     if (submitting) send.setAttribute("aria-busy", "true");
@@ -2470,7 +2547,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   let detailTodosQueued = false;
 
   async function refreshDetailTodos(session: Viewer) {
-    if (signal.aborted || !selected || session !== viewer || (session.navigation ?? 0) < 5
+    if (signal.aborted || !selected || remote || session !== viewer || (session.navigation ?? 0) < 5
       || session.todos < 1) return;
     if (loadingDetailTodos) {
       detailTodosQueued = true;
@@ -2516,7 +2593,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   function showPending(outcome?: "failed" | "cancelled") {
     if (!pending) return;
     resolving = false;
-    const actions = denied ? [] : [button("Check delivery", () => void checkDelivery())];
+    const actions = denied || !replyable() ? [] : [button("Check delivery", () => void checkDelivery())];
     line(outcome ? "fail" : "warn", "alert", outcome ? "Turn " + outcome + " · Resolve before resending" : "Reply not confirmed",
       ...actions, button("Resolve", () => resolvePending(outcome)));
     updateSend();
@@ -2587,7 +2664,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
 
   async function checkDelivery(submit = false) {
     const item = pending;
-    if (!item || submitting || resolving || !viewer || (viewer.scopes & 7) !== 7 || signal.aborted) return;
+    if (!item || submitting || resolving || !viewer || !replyable() || signal.aborted) return;
     submitting = true;
     line(undefined, "clock", submit ? "Sending…" : "Checking delivery…");
     updateSend();
@@ -2610,10 +2687,11 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       }
       const target = tuple(item.thread.id, item.thread.backend);
       const session = viewer;
-      const params = submit ? await turnDispatch(host.id, target, item.id, item.created, item.text)
-        : tuple("turn.start", host.id, item.id, target);
+      const owner = item.thread.remote ?? host.id;
+      const params = submit ? await turnDispatch(owner, target, item.id, item.created, item.text)
+        : tuple("turn.start", owner, item.id, target);
       if (signal.aborted || session !== viewer || (session.scopes & 7) !== 7) return;
-      const result = await session.read(submit ? "command.dispatch" : "command.receipt", params);
+      const result = await session.read(submit ? "command.dispatch" : "command.receipt", params, item.thread.remote);
       if (signal.aborted || viewer !== session || (session.scopes & 7) !== 7) return;
       check(result.get(1) === item.id);
       const state = result.get(4), outcome = result.get(10);
@@ -2630,9 +2708,12 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       } else if (state === "dispatched" || state === "completed") {
         await finish(item, sent);
       } else if (state === "accepted" && result.has(8)) {
-        line(undefined, "clock", "Queued on " + displayName(host), button("Check delivery", () => void checkDelivery()));
+        line(undefined, "clock", "Queued on " + named(), button("Check delivery", () => void checkDelivery()));
       } else showPending();
-    } catch {
+    } catch (error) {
+      // The other owner no longer accepts replies. Keep the receipt: a
+      // refusal can also arrive after that owner accepted the turn.
+      if (remote && accessDenied(error)) refused = true;
       if (!signal.aborted && viewer && (viewer.scopes & 7) === 7) showPending();
     } finally {
       submitting = false;
@@ -2679,6 +2760,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     // Subscription events include ordinary message activity. Recheck only
     // the attachment, even when the transcript is scrolled away from live.
     const checkAttachment = async () => {
+      if (remote) return;
       if (checking) { again = true; return; }
       checking = true;
       try {
@@ -2723,6 +2805,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     const read = async () => {
       if (!current()) return;
       body.replaceChildren();
+      if (remote) {
+        state.textContent = "Open it on " + link.provider + " for its current status.";
+        return;
+      }
       state.textContent = (session.navigation ?? 0) >= 4 ? "Checking with the owner…" : "Reading saved review…";
       // A switch between chips can reuse the thread summary. Only the
       // still-open sheet may start a forge read, using the attached identity.
@@ -2864,6 +2950,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       return;
     }
     if (!cursor) clearUpdate();
+    clearTimeout(awayRetry);
     loading = true;
     dirty = false;
     const version = ++revision;
@@ -2873,14 +2960,15 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     // either read still revokes this snapshot, even after a transient error.
     function handleRefusal(error: unknown): never {
       if (version === revision && session === viewer && accessDenied(error)) {
-        denyRead(error instanceof ReadError && error.code === WireErrorCode.ERR_SCOPE_DENIED);
+        denyRead(!!remote || error instanceof ReadError && error.code === WireErrorCode.ERR_SCOPE_DENIED);
       }
       throw error;
     }
     try {
       // The exact summary already includes the title needed by the transcript.
+      // Another owner's title came with its list row.
       const sheet = reviewSheet;
-      const title = cursor ? undefined : selectedRow(session, thread, sheet ? "summary" : "compact").then(row => {
+      const title = cursor || remote ? undefined : selectedRow(session, thread, sheet ? "summary" : "compact").then(row => {
         sheet?.reconcile(row);
         return row;
       }).catch(error => {
@@ -2895,6 +2983,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       // follow the reply before a slower title read finishes.
       const page = await readHistory(session, thread, cursor).catch(handleRefusal);
       if (signal.aborted || revision !== version) return;
+      away = false;
+      awayAttempts = 0;
       const rows = transcriptItems(page.get(1));
       const lastAnswer = cursor ? -1 : rows.findLastIndex(row =>
         row.get(2) === "assistant" && row.get(4) !== "automation");
@@ -2986,14 +3076,17 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         void checkDelivery(true);
       }
       if (!cursor) void refreshDetailTodos(session);
-      if (!replyable()) detailStatus.textContent = "Read only · " + displayName(host);
+      if (!replyable()) detailStatus.textContent = "Read only · " + named();
       else online();
       const header = await title;
       if (signal.aborted || revision !== version) return;
       if (header) detailTitle.textContent = thread.title = String(header.get(4) || "Untitled thread");
-    } catch {
+    } catch (error) {
       // A failed read never blocks a reply. The status says what failed.
-      if (!signal.aborted && version === revision) detailStatus.textContent = "Couldn’t load these messages · Try again";
+      if (!signal.aborted && version === revision) {
+        detailStatus.textContent = "Couldn’t load these messages · Try again";
+        if (remote) ownerAway(error instanceof ReadError && error.code === WireErrorCode.ERR_PEER_OFFLINE);
+      }
     } finally {
       loading = false;
       if (dirty) changed();
@@ -3005,7 +3098,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     // immediately, even when transcript refresh is deferred or coalesced.
     opening = undefined;
     // A grant downgrade shows the read-only bar at once, before any reread.
-    if (viewer && !replyable()) clearLine();
+    if (viewer && !replyable() && !(remote && pending)) clearLine();
     updateSend();
     if (loading) { dirty = true; return; }
     // Coalesce from the first event. A busy owner may never be quiet for 400 ms.
@@ -3027,13 +3120,14 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     activeDashboard?.purge(host, purgedThread);
     clearUpdate();
     clearTimeout(retry);
+    clearTimeout(awayRetry);
     revision++;
     dirty = false;
     refresh.hidden = latest.hidden = watchButton.hidden = true;
     clearLine();
     updateSend();
     clearPage();
-    detailTitle.textContent = displayName(host);
+    detailTitle.textContent = threadOnly ? named() : displayName(host);
     detailStatus.textContent = threadOnly ? "No access to this thread" : displayName(host) + " removed access";
     // A thread refusal must not strand this device's local receipt and
     // block replies on every other thread. No network actions remain.
@@ -3041,10 +3135,44 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     viewer?.close();
     viewer = undefined;
   }
+  // This phone still reaches the gateway. Only the thread's owner is away, so
+  // keep the session and read again. One read is in flight at a time.
+  function ownerAway(offline: boolean) {
+    if (offline) {
+      away = true;
+      revision++;
+      latest.hidden = true;
+      clearPage();
+      detailStatus.textContent = "Offline · " + named() + " · Reconnecting…";
+      updateSend();
+    }
+    clearTimeout(awayRetry);
+    awayRetry = setTimeout(() => void load(), Math.min(30000, 2000 * 2 ** Math.min(4, awayAttempts++)));
+  }
+  if (remote) {
+    const follow = (changedHost: Computer) => {
+      const owner = changedHost === host ? activeDashboard?.remote(host, remote) : undefined;
+      const next = owner ? owner.access ?? 0 : access;
+      if (!owner || signal.aborted || next === access && !refused) return;
+      const before = replyable();
+      access = next;
+      refused = false;
+      if (replyable() === before) return;
+      if (pending && same(pending.thread) && !submitting) showPending();
+      if (!viewer || denied || away) return updateSend();
+      if (replyable()) online();
+      else detailStatus.textContent = "Read only · " + named();
+      updateSend();
+    };
+    remoteAccessChanged = follow;
+    signal.addEventListener("abort", () => { if (remoteAccessChanged === follow) remoteAccessChanged = undefined; }, { once: true });
+  }
   function offline() {
     // A failed Keychain read can close the socket and also reject dial().
     if (signal.aborted || denied || retry !== undefined) return;
     clearUpdate();
+    clearTimeout(awayRetry);
+    away = false;
     revision++;
     viewer = undefined;
     refresh.hidden = latest.hidden = true;
@@ -3117,6 +3245,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       const identity: PhoneIdentity = {
         socket: channel,
         key: from64(key),
+        ...(remote && { dashboard: true, onOffers: () => {} }),
         sign: async data => from64(await vault("sign", host.id, to64(data))),
         pairingNonce: attempts++ % 4 === 0 ? pairing?.nonce : undefined,
       };
@@ -3130,6 +3259,11 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       });
       if (signal.aborted || denied) return;
       if ((viewer.scopes & 3) !== 3) return denyRead();
+      if (remote && !viewer.routing) {
+        denyRead(true);
+        detailStatus.textContent = "Update PwrAgent on " + displayName(host) + " to open this thread";
+        return;
+      }
       let pairedNow = false;
       if (pairing) {
         if (gateway) {

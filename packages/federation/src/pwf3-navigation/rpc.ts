@@ -30,12 +30,15 @@ export interface CollectionRoute {
   target: string;
   path: string[];
   effectiveScopeMask?: bigint;
+  // Only a gateway that authenticated path[0] itself may attest this.
+  delegatedCaller?: string;
 }
 
 export function outgoingRoute(session: Session, route?: CollectionRoute) {
   if (route) return {
     destination: route.target, path: route.path,
     effectiveScopeMask: (route.effectiveScopeMask ?? session.peerReceiveScopes) & session.peerReceiveScopes,
+    ...(route.delegatedCaller !== undefined && { delegatedCaller: route.delegatedCaller }),
   };
 }
 

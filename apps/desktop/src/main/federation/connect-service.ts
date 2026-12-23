@@ -159,8 +159,10 @@ class ManagedConnect {
     const state: Status = observedAt === undefined ? this.state
       : { ...this.state, compatibility: { observedAt, detail: connectCompatibilityDetail } };
     if (!record) return state;
+    // Only a phone on this gateway's own route sees a combined list.
+    const omitted = record.devices.length && this.direct?.active() ? getConnectOwner().phoneOmissions() : [];
     const status = { ...state, hostname: record.hostname, devices: record.devices,
-      viaOnly: record.viaOnly, share: record.share && !!this.active?.() };
+      viaOnly: record.viaOnly, share: record.share && !!this.active?.(), ...(omitted.length && { omitted }) };
     const pending = this.pairing.current;
     if (pending && this.routedInvite && this.active?.()) {
       return { ...status, invite: { ...pending, routed: true, url: "" } };
@@ -429,6 +431,12 @@ class ManagedConnect {
       gateway: {
         local: () => runtime.localFederationInstanceId(),
         owners: phone => runtime.connectBridge.summaryOwners(phone),
+        access: phone => runtime.connectBridge.threadAccess(phone),
+        threads: (phone, owner) => runtime.connectBridge.ownerThreads(phone, owner),
+        labels: () => new Map(runtime.connectedPeerTargets().flatMap(({ target, label }) => {
+          const name = displayName(label);
+          return name ? [[target.instanceId, name] as const] : [];
+        })),
         retained: (device, grants, owners) => active()
           && this.pins.some(pin => !pin.revoked && pin.id === device && (pin.scopes & grants) === grants)
           && runtime.connectBridge.retainsSummaryOwners(owners),
@@ -731,6 +739,7 @@ class ManagedConnect {
       // Isolated unit tests without an initialized profile database.
     }
     const stopLabels = runtime.onPeerLabelsChanged(() => {
+      reads.invalidateLabels();
       const next = ownerName();
       if (next === name) return;
       name = next;
@@ -770,9 +779,13 @@ class ManagedConnect {
   }
 }
 
+function displayName(value: string) {
+  const name = value.trim();
+  return name && name.length <= 64 && !/[\p{Cc}\p{Cf}\uD800-\uDFFF]/u.test(name) ? name : undefined;
+}
+
 function ownerName() {
-  const name = getConnectOwner().localFederationDisplayName().trim();
-  return name && name.length <= 64 && !/[\p{Cc}\p{Cf}\uD800-\uDFFF]/u.test(name) ? name : "Computer";
+  return displayName(getConnectOwner().localFederationDisplayName()) ?? "Computer";
 }
 
 let current: ManagedConnect | undefined;

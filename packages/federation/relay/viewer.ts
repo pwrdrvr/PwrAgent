@@ -238,7 +238,7 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
   const nonce = crypto.getRandomValues(new Uint8Array(32));
   const offered = "sign" in identity ? 5 : 2;
   const offeredTodos = "sign" in identity ? 1 : 0;
-  const gateway = "sign" in identity && identity.onOffers ? identity.dashboard && !identity.pairingNonce ? 4 : 1 : 0;
+  const gateway = "sign" in identity && identity.onOffers ? identity.dashboard && !identity.pairingNonce ? 5 : 1 : 0;
   const profiles = (navigation: number, todosVer: number, routes: number) => {
     const entries: [number, number][] = [[1, navigation], [2, 1]];
     if (todosVer) entries.push([3, todosVer]);
@@ -348,15 +348,15 @@ export class ReadError extends Error {
 }
 
 export async function readHistory(viewer: Awaited<ReturnType<typeof openViewer>>,
-  thread: { id: string; backend: string }, before?: string | Uint8Array) {
+  thread: { id: string; backend: string; remote?: string }, before?: string | Uint8Array) {
   const target = tuple(thread.id, thread.backend);
   try {
-    return await viewer.read("thread.history", tuple(target, 10, before));
+    return await viewer.read("thread.history", tuple(target, 10, before), thread.remote);
   } catch (error) {
     // A page can exceed the frame limit even when its newest message fits.
     // Only an explicit size refusal permits one smaller read at this anchor.
     if (!(error instanceof ReadError) || error.code !== WireErrorCode.ERR_ITEM_TOO_LARGE) throw error;
-    return viewer.read("thread.history", tuple(target, 1, before));
+    return viewer.read("thread.history", tuple(target, 1, before), thread.remote);
   }
 }
 
@@ -375,6 +375,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     && /^[a-z0-9.-]+$/.test(host.hostname));
   const handshake = await initiate(host, pair);
   signal.throwIfAborted();
+  const caller = "sign" in pair ? "device-" + base64url(pair.key) : undefined;
   const ws: ViewerSocket = "sign" in pair ? pair.socket : browserSocket(host.hostname);
   let subscription = 0;
   let feed: Fields | undefined;
@@ -395,7 +396,8 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
   const directory = Promise.withResolvers<void>();
   const channels = new Map<number, { close(): void; receive: ReturnType<typeof assemble> }>();
   const pending = new Map<number, (reply?: Fields, error?: Error) => void>();
-  const expired = new Set<number>();
+  // Timed-out requests, and whether each one named another owner.
+  const expired = new Map<number, boolean>();
   let probe: { timestamp: number; deadline: number; timeout: ReturnType<typeof setTimeout> } | undefined;
   const ready = Promise.withResolvers<void>();
   const timer = setTimeout(close, 15000);
@@ -561,6 +563,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         const method = feed.get(2) === "thread" ? "thread.subscribe" : "events.subscribe";
         if (type === 5) {
           const { reasonCode } = decodeValue(reset, body);
+          const routed = feed.has(5);
           currentPage = appendText = feed = undefined;
           if (dashboard) {
             const previous = dashboard;
@@ -568,7 +571,9 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
             dashboard = undefined;
             previous.listener.reset(new ReadError(reasonCode));
           } else {
-            if (reasonCode !== WireErrorCode.ERR_CURSOR_EXPIRED
+            // Another owner's refusal ends its feed, never this gateway
+            // session. The reread reports the exact reason for that thread.
+            if (!routed && reasonCode !== WireErrorCode.ERR_CURSOR_EXPIRED
               && !(method === "thread.subscribe" && reasonCode === WireErrorCode.ERR_RESOURCE_NOT_FOUND)) {
               return stop(new ReadError(reasonCode));
             }
@@ -627,8 +632,9 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
       if (!finish) {
         // Return credit for one reply that crossed CANCEL. Never install
         // a subscription from it or silently discard a late access denial.
+        const routed = expired.get(id);
         check(expired.delete(id));
-        if (type === 3) {
+        if (type === 3 && !routed) {
           const code = body.get(1);
           if (code === WireErrorCode.ERR_SCOPE_DENIED || code === WireErrorCode.ERR_AUTH_FAILED
             || code === WireErrorCode.ERR_PEER_REVOKED) return stop(new ReadError(code));
@@ -669,6 +675,8 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     checkLiveness: () => checkLiveness(),
     get navigation() { return keys?.navigation; },
     get todos() { return keys?.todos ?? 0; },
+    // Whether this gateway can carry reads and replies for another owner.
+    get routing() { return !!keys && keys.routes >= 5; },
     get offers() { return offers; },
     get forwarding() { return !!keys?.routes; },
     get dashboard() { return !!keys && keys.routes >= 3 && keys.navigation >= 3 && (keys.scopes & 3) === 3; },
@@ -802,9 +810,13 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         return true;
       };
     },
-    read(method: string, params: Fields) {
+    // An owner names another computer behind this gateway. The route carries
+    // a destination and a ceiling. Both authorize this phone on every call.
+    read(method: string, params: Fields, owner?: string) {
       return new Promise<Fields>((resolve, reject) => {
         check(!stopped && pending.size < 8);
+        check(!owner || caller && keys && keys.routes >= 5 && method !== "collection.read");
+        const via = (scopes: number) => owner ? tuple(owner, [caller!], scopes) : undefined;
         validatePwf3Request(method, params);
         const history = method === "thread.history";
         const selection = history ? !params.has(3) && !params.has(4)
@@ -827,8 +839,8 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         // separately. Concurrent timeouts share one outstanding PING.
         const timeout = phoneRpc ? setTimeout(() => {
           pending.get(id)?.(undefined, new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED, undefined, true));
-          if (expired.size >= 32) expired.delete(expired.values().next().value!);
-          expired.add(id);
+          if (expired.size >= 32) expired.delete(expired.keys().next().value!);
+          expired.set(id, !!owner);
           try {
             send(2, Pwf3FrameType.InteractiveRpc.RPC_CANCEL, id, tuple(WireErrorCode.ERR_CANCELLED));
             checkLiveness(20000);
@@ -848,14 +860,15 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
               // change between read and subscription forces an explicit reset.
               if (feed) send(3, 4, 0, tuple(subscription));
               feed = tuple(++subscription, history ? "thread" : "collection",
-                history ? params.get(1) : params, reply.get(history ? 4 : 3));
+                history ? params.get(1) : params, reply.get(history ? 4 : 3), via(3));
               acknowledged = false;
               send(3, 2, 0, feed);
             }
             resolve(reply);
           } catch (cause) { reject(cause); close(); }
         });
-        try { send(2, 1, id, tuple(method, deadline, params, method === "command.dispatch" ? params.get(3) : undefined)); } catch { close(); }
+        try { send(2, 1, id, tuple(method, deadline, params, method === "command.dispatch" ? params.get(3) : undefined,
+          via(history ? 3 : 7))); } catch { close(); }
       });
     },
   };

@@ -1,6 +1,7 @@
 import { NativeSubscriptionServer } from "@pwragent/federation/pwf3-transport/native-subscriptions-server";
 import { ReplayLog } from "@pwragent/federation/pwf3-transport/replay-log";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
+import type { SubscriptionPolicy } from "@pwragent/federation/pwf3-transport/native-subscriptions-server";
 import { Pwf3CollectionId } from "@pwragent/shared/contracts/pwf3";
 
 // The navigation index reports changed keys, not replayable provider edits.
@@ -10,7 +11,7 @@ export class ConnectFeed {
   readonly server: NativeSubscriptionServer;
   readonly log = new ReplayLog<unknown, unknown>(null, () => null, 1);
   thread?: string;
-  private remove?: () => void;
+  private remove?: ReturnType<NativeSubscriptionServer["register"]>;
   private earlier?: { key: string; anchor: string; cursor: string };
 
   // Only a returned turn ID can select the previous page. The provider's
@@ -30,12 +31,23 @@ export class ConnectFeed {
     return this.earlier?.key === key && this.earlier.anchor === anchor ? this.earlier.cursor : undefined;
   }
 
-  constructor(private readonly session: Session) {
+  // A direct phone owns its session. A routed phone shares a gateway link,
+  // so its feed is bound to the caller that link attested instead.
+  constructor(private readonly session: Session, private readonly routed?: {
+    caller: string;
+    authorize: SubscriptionPolicy["authorize"];
+  }) {
     this.server = new NativeSubscriptionServer({
       localId: session.localId,
-      authorize: (link, path) => link === session && link.peer && path.length === 1 && path[0] === link.peer
-        ? { caller: link.peer, grants: link.receiveScopes } : undefined,
+      authorize: routed?.authorize ?? ((link, path) => link === session && link.peer && path.length === 1 && path[0] === link.peer
+        ? { caller: link.peer, grants: link.receiveScopes } : undefined),
     });
+  }
+
+  close(reason?: Parameters<NonNullable<typeof this.remove>>[0]) {
+    this.remove?.(reason);
+    this.remove = undefined;
+    this.earlier = undefined;
   }
 
   select(thread?: { threadId: string; backend: string }) {
@@ -45,7 +57,7 @@ export class ConnectFeed {
       this.thread = key;
       this.earlier = undefined;
       this.log.rotate();
-      this.remove = this.server.register(this.session.peer!, {
+      this.remove = this.server.register(this.routed?.caller ?? this.session.peer!, {
         owner: this.session.localId, topic: thread ? "thread" : "collection",
         scope: thread ?? {
           collectionId: Pwf3CollectionId.THREAD_LIST, pageLimit: 50,
