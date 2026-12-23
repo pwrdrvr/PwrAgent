@@ -89,6 +89,8 @@ export interface OwnerHostServices {
   };
   /** Read-only adapter for local desktop integrated terminals; headless hosts omit it. */
   localTerminalOutputSource?: (ownerInstanceId: () => string) => TerminalOutputSource | undefined;
+  /** Whether the machine runs on battery. Headless hosts have no portable source and omit it. */
+  isOnBattery?: () => boolean;
   application: {
     getVersion(): string;
     isPackaged: boolean;

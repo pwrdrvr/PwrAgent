@@ -721,6 +721,9 @@ export interface FactoryDeliveryLoopOwnerWiringDeps {
     cpuCheckoutRequestId?: string;
     refineryEpoch?: number;
     reusedOwningThread?: boolean;
+    dispatchKey?: string;
+    /** A builder thread learned while settling an earlier dispatch. */
+    recoveredOwningThread?: { threadId: string; worktreePath?: string };
   }>;
   interruptThread?: (input: {
     projectKey: string;
@@ -1568,6 +1571,15 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
         ...(result.isContainedOutpost !== undefined ? { isContainedOutpost: result.isContainedOutpost } : {}),
         ...(result.cpuCheckoutRequestId ? { cpuCheckoutRequestId: result.cpuCheckoutRequestId } : {}),
         ...(result.refineryEpoch !== undefined ? { refineryEpoch: result.refineryEpoch } : {}),
+        ...(result.dispatchKey ? { dispatchKey: result.dispatchKey } : {}),
+        ...(!isWorktreeAction && result.recoveredOwningThread
+          ? {
+            owningThreadId: result.recoveredOwningThread.threadId,
+            ...(result.recoveredOwningThread.worktreePath
+              ? { owningWorktreePath: result.recoveredOwningThread.worktreePath }
+              : {}),
+          }
+          : {}),
         ...(isWorktreeAction ? { owningThreadId: result.threadId } : {}),
         ...(isWorktreeAction && (result.worktreePath ?? existingWorktreePath)
           ? { owningWorktreePath: result.worktreePath ?? existingWorktreePath }

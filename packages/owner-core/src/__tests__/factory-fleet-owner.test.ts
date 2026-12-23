@@ -1,0 +1,337 @@
+import fc from "fast-check";
+import { describe, expect, it } from "vitest";
+import { defaultFactoryAvailabilityPlan } from "@pwragent/shared/factory-availability";
+import type { FactoryFleetEnrollment, FactoryPeerConfigureRequest } from "@pwragent/shared/factory-fleet";
+import type { FactorySetupGrant } from "@pwragent/shared/setup-proposal";
+import { factoryFleetSpendLimit } from "../factory-fleet";
+import {
+  createFactoryFleetOwner,
+  type FactoryFleetOwner,
+  type FactoryFleetPeerRead,
+  type FactoryFleetState,
+} from "../factory-fleet-owner";
+
+const REPO = "github.com/acme/widget";
+const M4 = "m4";
+const M2 = "m2";
+const M5 = "m5";
+const OUTPOST = "outpost";
+const ALL = [M4, M2, M5, OUTPOST];
+const COSTS = { planDigest: "plan-1", models: {}, turnMaxUsd: 1 } as unknown as FactoryFleetEnrollment["costs"];
+
+interface Node {
+  id: string;
+  state: FactoryFleetState;
+  online: boolean;
+  /** This machine's own path. Every machine uses another one. */
+  checkout?: string;
+  reach?: Exclude<FactoryFleetPeerRead["reach"], "ready">;
+  settings: Set<FactorySetupGrant>;
+  spent: number;
+  /** What this machine believes about coordination. */
+  pin: { host: string; epoch: number };
+  writes: number;
+  /** Requests that arrived from other machines. */
+  received: { from: string; request: FactoryPeerConfigureRequest }[];
+  owner: FactoryFleetOwner;
+}
+
+/** Real owners on an in-memory network. Only storage, settings and the wire are replaced. */
+function makeNetwork() {
+  const nodes = new Map<string, Node>();
+  const loseReplies = { count: 0 };
+  let now = Date.UTC(2026, 0, 5, 12);
+  const linked = (a: Node, b: Node) => a.online && b.online;
+
+  for (const id of ALL) {
+    const node: Node = {
+      id,
+      online: true,
+      state: {
+        enrollment: {
+          managers: [M4, M2, M5].filter((other) => other !== id),
+          grants: ["track_project", "pr_late", "semi_auto", "open_ready_pr"], dailySpendUsd: 50, costs: COSTS,
+        },
+      },
+      checkout: `directory:/Users/${id}/src/widget`,
+      settings: new Set(),
+      spent: 0,
+      pin: { host: M4, epoch: 1 },
+      writes: 0,
+      received: [],
+      owner: undefined as never,
+    };
+    const limit = () => factoryFleetSpendLimit(node.state, { projectKey: node.checkout ?? "" }, id) ?? 0;
+    const call = async <T>(target: string, run: (peer: Node) => Promise<T>): Promise<T> => {
+      const peer = nodes.get(target)!;
+      await Promise.resolve();
+      if (!linked(node, peer)) throw new Error("Federation request timed out");
+      const answer = await run(peer);
+      if (loseReplies.count > 0) {
+        loseReplies.count -= 1;
+        throw new Error("Federation request timed out");
+      }
+      return structuredClone(answer);
+    };
+    node.owner = createFactoryFleetOwner({
+      local: () => ({ instanceId: id, label: id.toUpperCase(), isContainedOutpost: id === OUTPOST }),
+      readState: () => node.state,
+      async write(patch) {
+        node.writes += 1;
+        await Promise.resolve();
+        node.state = "availability" in patch
+          ? { ...node.state, availability: patch.availability }
+          : { ...node.state, fleet: { ...node.state.fleet, [patch.fleetRecord.workflow.repositoryKey]: patch.fleetRecord } };
+      },
+      findCheckout: async (_key, ownerKey) => node.checkout && (!ownerKey || ownerKey === node.checkout)
+        ? { projectKey: node.checkout, label: "widget" }
+        : undefined,
+      usedUsd: () => node.spent,
+      readMissingSettings: async () => (["track_project", "pr_late", "semi_auto", "open_ready_pr", "repair_push"] as const)
+        .filter((grant) => !node.settings.has(grant)).map((grant) => ({ grant, reason: "Not in force." })),
+      async applySettings({ apply, withdraw }) {
+        for (const grant of withdraw) node.settings.delete(grant);
+        for (const grant of apply) if (grant !== "semi_auto" || limit() > 0) node.settings.add(grant);
+      },
+      readAuthority: async () => ({
+        authorized: node.pin.host === id, epoch: node.pin.epoch, activeHostInstanceId: node.pin.host, detail: "pinned",
+      }),
+      coordinatorRefusal: async (_key, caller, epoch) => node.pin.epoch > epoch
+        ? "handed over"
+        : node.pin.epoch === epoch && node.pin.host !== caller ? "another coordinator" : undefined,
+      conditions: () => ({ sampledAt: now }),
+      peers: () => ALL.filter((other) => other !== id)
+        .map((other) => ({ instanceId: other, label: other.toUpperCase(), isContainedOutpost: other === OUTPOST })),
+      repositoryHosts: () => new Map(ALL.map((other) => [other, nodes.get(other)!.checkout ? "yes" : "unknown"])),
+      async readPeer(target, request) {
+        const peer = nodes.get(target)!;
+        if (peer.reach) return { reach: peer.reach, detail: `${target} is ${peer.reach}` };
+        if (!linked(node, peer)) return { reach: "disconnected", detail: "This machine is not connected." };
+        try {
+          return { reach: "ready", status: await call(target, (to) => to.owner.status(request, id)) };
+        } catch {
+          return { reach: "stale", detail: "It did not answer." };
+        }
+      },
+      configurePeer: async (target, request) => await call(target, (to) => {
+        to.received.push({ from: id, request });
+        return to.owner.configure(structuredClone(request), id);
+      }),
+      now: () => now,
+      onError: () => undefined,
+    });
+    nodes.set(id, node);
+  }
+
+  const at = (id: string) => nodes.get(id)!;
+  const quiet = async () => {
+    for (let turn = 0; turn < 400; turn += 1) await Promise.resolve();
+  };
+  return {
+    at,
+    quiet,
+    loseReplies,
+    tick: () => { now += 1_000; },
+    limit: (id: string) => factoryFleetSpendLimit(at(id).state, { projectKey: at(id).checkout ?? "" }, id) ?? 0,
+    async setUp(from: string, change: Partial<Parameters<FactoryFleetOwner["setWorkflow"]>[0]> = {}) {
+      const workflow = at(from).state.fleet?.[REPO]?.workflow;
+      const result = await at(from).owner.setWorkflow({
+        repositoryKey: REPO, members: [M4, M2, M5], grants: ["track_project", "pr_late", "semi_auto"], dailyBudgetUsd: 30,
+        ...(workflow ? { expectedKey: `${workflow.revision}:${workflow.updatedAt}:${workflow.updatedByInstanceId}` } : {}),
+        ...change,
+      });
+      await quiet();
+      return result;
+    },
+    async connect(id: string) {
+      at(id).online = true;
+      for (const other of ALL) {
+        if (other === id || !at(other).online) continue;
+        // The refinery assignment is synced on reconnect too.
+        const newest = at(id).pin.epoch > at(other).pin.epoch ? at(id).pin : at(other).pin;
+        at(id).pin = newest;
+        at(other).pin = newest;
+      }
+      for (const other of ALL) {
+        if (other === id || !at(other).online) continue;
+        await at(other).owner.syncPeer(id);
+        await at(id).owner.syncPeer(other);
+      }
+      await quiet();
+      await at(at(id).pin.host).owner.runBudgets(REPO);
+      await quiet();
+    },
+  };
+}
+
+describe("one shared project across machines", () => {
+  it("sets up every machine once, each in its own checkout, and divides the budget", async () => {
+    const net = makeNetwork();
+    const result = await net.setUp(M4);
+    expect(result).toMatchObject({ ok: true });
+    for (const id of [M4, M2, M5]) {
+      expect(net.at(id).state.fleet?.[REPO]?.ownerProjectKey).toBe(`directory:/Users/${id}/src/widget`);
+      expect(net.at(id).settings).toEqual(new Set(["track_project", "pr_late", "semi_auto"]));
+      expect(net.limit(id)).toBe(10);
+    }
+    expect(net.at(OUTPOST).state.fleet).toBeUndefined();
+    expect(net.at(OUTPOST).received).toEqual([]);
+    const view = await net.at(M2).owner.snapshot([REPO]);
+    expect(view.projects[0]).toMatchObject({ coordinator: { instanceId: M4 }, budget: { sharedUsd: 30, staleHosts: [] } });
+  });
+
+  it("puts only what the owner allowed in force and says what is missing", async () => {
+    const net = makeNetwork();
+    await net.setUp(M4, { grants: ["track_project", "repair_push"] });
+    expect(net.at(M2).settings).toEqual(new Set(["track_project"]));
+    const status = await net.at(M2).owner.status({ repositoryKeys: [REPO], includeSettings: true }, M4);
+    expect(status.projects[0]?.settings?.remaining).toEqual([
+      { grant: "repair_push", reason: "This machine's operator has not allowed managers to set this." },
+    ]);
+  });
+
+  it("changes nothing on a machine whose owner has not enrolled it", async () => {
+    const net = makeNetwork();
+    net.at(M5).state = {};
+    const result = await net.setUp(M4);
+    expect(result.hosts.find((host) => host.instanceId === M5)).toMatchObject({ ok: false });
+    expect(net.at(M5).writes).toBe(0);
+    expect(net.at(M5).settings.size).toBe(0);
+    expect(net.limit(M5)).toBe(0);
+  });
+
+  it("takes a request to enroll or raise a limit from nobody", async () => {
+    const net = makeNetwork();
+    const before = structuredClone(net.at(M2).state.enrollment);
+    await net.setUp(M4, { dailyBudgetUsd: 1_000 });
+    expect(net.at(M2).state.enrollment).toEqual(before);
+    expect(net.limit(M2)).toBeLessThanOrEqual(50);
+  });
+
+  it("lets another machine manage the project while its coordinator is offline", async () => {
+    const net = makeNetwork();
+    await net.setUp(M4);
+    net.at(M4).online = false;
+    net.tick();
+    const changed = await net.setUp(M5, { grants: ["track_project", "pr_late", "semi_auto", "open_ready_pr"] });
+    expect(changed.hosts.find((host) => host.instanceId === M4)).toMatchObject({ ok: false });
+    expect(net.at(M2).settings.has("open_ready_pr")).toBe(true);
+    // Shares stay as they were: nobody else divides the budget meanwhile.
+    expect([net.limit(M2), net.limit(M5)]).toEqual([10, 10]);
+    await net.connect(M4);
+    expect(net.at(M4).settings.has("open_ready_pr")).toBe(true);
+  });
+
+  it("refuses the old coordinator's shares after a handover", async () => {
+    const net = makeNetwork();
+    await net.setUp(M4);
+    net.at(M4).online = false;
+    net.at(M2).pin = net.at(M5).pin = { host: M2, epoch: 2 };
+    net.at(M4).online = true;
+    const share = net.at(M5).state.fleet![REPO]!.share!;
+    const { workflow } = net.at(M5).state.fleet![REPO]!;
+    await expect(net.at(M5).owner.configure({
+      operation: "share", share: { ...share, usd: 30, sequence: 99 }, replacesSequence: share.sequence,
+      workflowKey: `${workflow.revision}:${workflow.updatedAt}:${workflow.updatedByInstanceId}`,
+    }, M4)).resolves.toMatchObject({ ok: false, reason: "not_coordinator" });
+    expect(net.limit(M5)).toBe(10);
+  });
+
+  it("names each reason a machine cannot answer", async () => {
+    const net = makeNetwork();
+    await net.setUp(M4);
+    for (const reach of ["disconnected", "stale", "denied", "unsupported"] as const) {
+      net.at(M5).reach = reach;
+      const view = await net.at(M4).owner.snapshot([REPO]);
+      const host = view.hosts.find((entry) => entry.instanceId === M5)!;
+      expect(host).toMatchObject({ reach, reachDetail: `m5 is ${reach}` });
+      // The last answer stays visible, with its age.
+      expect(host.statusAt).toBeTypeOf("number");
+      expect(view.projects[0]!.budget.staleHosts).toEqual([M5]);
+    }
+  });
+
+  it("starts a member once its checkout appears", async () => {
+    const net = makeNetwork();
+    const { checkout } = net.at(M2);
+    net.at(M2).checkout = undefined;
+    await net.setUp(M4);
+    expect(net.limit(M4)).toBe(15);
+    net.at(M2).checkout = checkout;
+    await net.at(M4).owner.runBudgets(REPO);
+    await net.quiet();
+    expect(net.limit(M2)).toBe(10);
+  });
+
+  it("does not wait for an offline machine that answered that it has no checkout", async () => {
+    const net = makeNetwork();
+    net.at(M5).checkout = undefined;
+    await net.setUp(M4, { members: [M4, M2] });
+    net.at(M5).online = false;
+    await net.setUp(M4, { members: [M4, M2], dailyBudgetUsd: 40 });
+    expect([net.limit(M4), net.limit(M2)]).toEqual([20, 20]);
+  });
+
+  it("changes availability only for a manager who saw the current plan", async () => {
+    const net = makeNetwork();
+    const plan = { ...defaultFactoryAvailabilityPlan(), mode: "draining" as const };
+    const request = { operation: "availability" as const, expectedRevision: plan.revision, plan };
+    await expect(net.at(M2).owner.configure(request, "stranger")).resolves.toMatchObject({ reason: "not_enrolled" });
+    await expect(net.at(M2).owner.configure(request, M4)).resolves.toMatchObject({ ok: true });
+    await expect(net.at(M2).owner.configure(request, M5)).resolves.toMatchObject({ reason: "stale" });
+    await expect(net.at(M4).owner.peerAvailability(M2)).resolves.toMatchObject({ plan: { mode: "draining" } });
+  });
+});
+
+type Step =
+  | { kind: "toggle"; id: string }
+  | { kind: "manage"; id: string; members: string[] }
+  | { kind: "handover"; to: string }
+  | { kind: "spend"; id: string }
+  | { kind: "round"; id: string }
+  | { kind: "lose"; count: number };
+
+const machine = fc.constantFrom(M4, M2, M5);
+const step: fc.Arbitrary<Step> = fc.oneof(
+  fc.record({ kind: fc.constant("toggle" as const), id: machine }),
+  fc.record({ kind: fc.constant("manage" as const), id: machine, members: fc.subarray([M4, M2, M5]) }),
+  fc.record({ kind: fc.constant("handover" as const), to: machine }),
+  fc.record({ kind: fc.constant("spend" as const), id: machine }),
+  fc.record({ kind: fc.constant("round" as const), id: machine }),
+  fc.record({ kind: fc.constant("lose" as const), count: fc.integer({ min: 1, max: 3 }) }),
+);
+
+describe("the project's daily ceiling", () => {
+  it("holds across outages, lost replies, handovers and edits, and every machine converges", async () => {
+    await fc.assert(fc.asyncProperty(fc.array(step, { maxLength: 14 }), async (steps) => {
+      const net = makeNetwork();
+      let epoch = 1;
+      await net.setUp(M4);
+      for (const next of steps) {
+        net.tick();
+        if (next.kind === "toggle") {
+          if (net.at(next.id).online) net.at(next.id).online = false;
+          else await net.connect(next.id);
+        } else if (next.kind === "manage") await net.setUp(next.id, { members: next.members });
+        else if (next.kind === "handover") {
+          // An offline coordinator does not hear that it was replaced.
+          epoch += 1;
+          if (net.at(next.to).online) {
+            for (const id of ALL) if (net.at(id).online) net.at(id).pin = { host: next.to, epoch };
+          }
+        } else if (next.kind === "spend") net.at(next.id).spent = Math.max(net.at(next.id).spent, net.limit(next.id));
+        else if (next.kind === "round") await net.at(next.id).owner.runBudgets(REPO);
+        else net.loseReplies.count = next.count;
+        await net.quiet();
+        const committed = [M4, M2, M5].reduce((sum, id) => sum + Math.max(net.at(id).spent, net.limit(id)), 0);
+        expect(committed).toBeLessThanOrEqual(30);
+      }
+      net.loseReplies.count = 0;
+      for (const id of [M4, M2, M5]) net.at(id).online = true;
+      for (const id of [M4, M2, M5]) await net.connect(id);
+      const versions = [M4, M2, M5].map((id) => net.at(id).state.fleet?.[REPO]?.workflow);
+      expect(versions[1]).toEqual(versions[0]);
+      expect(versions[2]).toEqual(versions[0]);
+    }), { numRuns: Number(process.env.MBT_RUNS ?? 60) });
+  }, 30_000);
+});

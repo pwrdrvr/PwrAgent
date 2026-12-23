@@ -20,6 +20,8 @@ export function factoryLaunchSpend(
   store: ReturnType<typeof createFactoryLaunchSpendStorage>,
   read: (project: string, thread: string) => Promise<{ spendUsd: number; planDigest: string } | undefined>,
   clock = Date.now,
+  /** The fleet limit in force right now. It can drop while the setup is being read. */
+  currentLimitUsd?: (project: string) => number | undefined,
 ) {
   const day = () => Math.floor(clock() / 86_400_000);
   return {
@@ -33,7 +35,7 @@ export function factoryLaunchSpend(
         || !(current.spendUsd > 0)) throw new Error("Factory spending is paused or the provider plan changed");
       const key = createHash("sha256").update(claimId).digest("hex");
       store.reserve({ project: projectKey, day: day(), claim: key, plan: planDigest, thread: threadRef, kind, reserved,
-        limit: amount(current.spendUsd, Math.floor) });
+        limit: amount(Math.min(current.spendUsd, currentLimitUsd?.(projectKey) ?? Infinity), Math.floor) });
       // Keep the full reservation on interrupted or unpriced operations.
       // Only a confirmed final charge can release the unused balance.
       return async (actualUsd: number) => {

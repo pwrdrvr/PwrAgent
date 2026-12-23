@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { FactoryLeaseRealityCheck } from "@pwragent/owner-core/factory-leases";
 import {
   selectFactoryPlacementHost,
@@ -33,6 +34,13 @@ import type {
   FactoryPlacementHostSummary,
 } from "@pwragent/shared/factory-delivery-loop";
 import { normalizeCanonicalRepositoryKey } from "@pwragent/shared/factory-federation";
+import type { FactoryDispatchIntentStore } from "@pwragent/owner-core/factory-dispatch-owner";
+import type {
+  FactoryDispatchIntent,
+  FactoryDispatchRefusal,
+  FactoryPeerDispatchResponse,
+} from "@pwragent/shared/factory-dispatch";
+import { FACTORY_FEDERATION_V3_CAPABILITY } from "@pwragent/shared/factory-fleet";
 import type { ObservedDeliveryLoopTaskStatus } from "./factory-delivery-loop-github";
 import { hasFederationErrorCode } from "../federation/federation-rpc";
 import { isMissingOrArchivedThreadError } from "./factory-delivery-loop-wiring";
@@ -85,6 +93,38 @@ export class FactoryPeerUnsupportedError extends Error {
   }
 }
 
+/** The owner answered and will not run this dispatch. */
+export class FactoryDispatchRefusedError extends Error {
+  constructor(readonly reason: FactoryDispatchRefusal, detail: string) {
+    super(detail);
+    this.name = "FactoryDispatchRefusedError";
+  }
+}
+
+/** Answers given before any handler runs, so the peer cannot have started anything. */
+const NOT_HANDLED_CODES = [
+  "method_not_found", "capability_denied", "forbidden", "instance_shutting_down", "deadline_expired",
+  "missing_target", "target_unavailable", "protocol_mismatch",
+  "relay_not_authorized", "relay_hop_limit", "relay_origin_mismatch",
+] as const;
+
+/** Anything else, including a timeout or a dropped connection, leaves the outcome unknown. */
+export function factoryDispatchNeverRan(error: unknown): boolean {
+  return error instanceof FactoryDispatchRefusedError
+    || NOT_HANDLED_CODES.some((code) => hasFederationErrorCode(error, code));
+}
+
+const REFUSAL_BLOCK_REASON: Record<
+  Exclude<FactoryDispatchRefusal, "start_failed">,
+  FactoryPlacementBlockReason
+> = {
+  not_coordinator: "refinery_not_authorized",
+  not_accepting_work: "hosts_not_accepting_work",
+  no_checkout: "no_eligible_host_with_capacity",
+  isolation_unavailable: "no_contained_outpost_available",
+  key_retired: "dispatch_unconfirmed",
+};
+
 export interface FactoryFederationPlacementDeps {
   localIdentity: () => FactoryPlacementLocalIdentity;
   resolveRepositoryKey: (projectKey: string) => Promise<string | undefined>;
@@ -132,12 +172,24 @@ export interface FactoryFederationPlacementDeps {
     action: FactoryDeliveryLoopPlannedAction;
     existingThreadId?: string;
     existingWorktreePath?: string;
+    dispatchKey: string;
+    /** True when the owner can answer about a key. */
+    keyed: boolean;
+    repositoryKey: string;
+    refineryEpoch: number;
+    requiresContainment: boolean;
+    ignoreSoftAvailability: boolean;
+    /** Call once, immediately before the first request that can start work. */
+    beforeEffect: () => void;
   }) => Promise<{
     threadId: string;
     worktreePath?: string;
     hostLabel?: string;
     reusedOwningThread?: boolean;
   }>;
+  dispatchIntents?: FactoryDispatchIntentStore;
+  settleRemoteDispatch?: (instanceId: string, dispatchKey: string) => Promise<FactoryPeerDispatchResponse>;
+  createDispatchKey?: () => string;
   readLocalTaskStatus: (
     taskId: string,
     options?: { previousAssistantMessageId?: string },
@@ -196,6 +248,9 @@ export interface FactoryFederationPlacementService {
     cpuCheckoutRequestId?: string;
     refineryEpoch?: number;
     reusedOwningThread?: boolean;
+    /** Present for a remote dispatch. Saved with the item, it acknowledges the thread. */
+    dispatchKey?: string;
+    recoveredOwningThread?: { threadId: string; worktreePath?: string };
   }>;
   readTaskStatus: (
     taskId: string,
@@ -726,6 +781,54 @@ export function createFactoryFederationPlacementService(
     }).catch(() => undefined);
   }
 
+  type SettledDispatch =
+    | { kind: "clear" }
+    | { kind: "blocked"; detail: string }
+    | { kind: "started"; intent: FactoryDispatchIntent; threadId: string; worktreePath?: string };
+
+  /** Learns what became of the item's previous remote dispatch before anything else may start. */
+  async function settlePreviousDispatch(
+    projectKey: string,
+    issue: FactoryDeliveryLoopIssueInput,
+  ): Promise<SettledDispatch> {
+    const intent = deps.dispatchIntents?.read(projectKey, issue.id);
+    if (!intent || intent.dispatchKey === issue.lastDispatchKey) return { kind: "clear" };
+    const host = intent.hostLabel ?? intent.hostInstanceId;
+    let detail = `The last dispatch to ${host} was not confirmed. Waiting for that machine to answer.`;
+    if (intent.settleable && deps.settleRemoteDispatch) {
+      try {
+        const answer = await deps.settleRemoteDispatch(intent.hostInstanceId, intent.dispatchKey);
+        if (answer.status === "started") {
+          return {
+            kind: "started",
+            intent,
+            threadId: buildThreadUrl({
+              backend: answer.backend,
+              threadId: answer.threadId,
+              instanceId: intent.hostInstanceId,
+            }),
+            ...(answer.worktreePath ? { worktreePath: answer.worktreePath } : {}),
+          };
+        }
+        if (answer.status === "not_started" || (answer.status === "refused" && answer.reason === "key_retired")) {
+          deps.dispatchIntents?.clear(projectKey, issue.id, intent.dispatchKey);
+          return { kind: "clear" };
+        }
+        if (answer.status === "in_progress") detail = `${host} is still starting this item.`;
+      } catch {
+        // No answer means no proof, so the item keeps waiting.
+      }
+    } else {
+      detail = `The last dispatch to ${host} was not confirmed, and its PwrAgent version cannot confirm it. `
+        + "Check that machine for a thread, then take the item over from it.";
+    }
+    if (issue.placementOverride?.takeoverFromInstanceId === intent.hostInstanceId) {
+      deps.dispatchIntents?.clear(projectKey, issue.id, intent.dispatchKey);
+      return { kind: "clear" };
+    }
+    return { kind: "blocked", detail };
+  }
+
   async function dispatchThread(input: {
     projectKey: string;
     projectDir: string;
@@ -743,6 +846,43 @@ export function createFactoryFederationPlacementService(
     const local = deps.localIdentity();
     const config = deps.readDeliveryLoopConfig(input.projectKey);
     const repositoryKey = (await deps.resolveRepositoryKey(input.projectKey)) ?? input.projectKey;
+
+    let recoveredOwningThread: { threadId: string; worktreePath?: string } | undefined;
+    if (refinery.authorized) {
+      const settled = await settlePreviousDispatch(input.projectKey, input.issue);
+      if (settled.kind === "blocked") {
+        return { placed: false, blockReason: "dispatch_unconfirmed" as const, blockDetail: settled.detail };
+      }
+      if (settled.kind === "started") {
+        const { intent, threadId, worktreePath } = settled;
+        if (intent.action === input.action.action) {
+          const peer = deps.listPlacementPeers().find((entry) => entry.instanceId === intent.hostInstanceId);
+          return {
+            placed: true,
+            threadId,
+            ...(worktreePath ? { worktreePath } : {}),
+            hostLabel: intent.hostLabel ?? peer?.label ?? intent.hostInstanceId,
+            hostInstanceId: intent.hostInstanceId,
+            ...(intent.machineId ? { machineId: intent.machineId } : {}),
+            ...(intent.ownerProjectKey ? { ownerProjectKey: intent.ownerProjectKey } : {}),
+            isContainedOutpost: peer?.isContainedOutpost ?? false,
+            refineryEpoch,
+            dispatchKey: intent.dispatchKey,
+          };
+        }
+        // The item moved on while the reply was lost. Its builder thread still owns the checkout.
+        if (intent.workMode === "worktree" && !input.issue.owningThreadId) {
+          recoveredOwningThread = { threadId, ...(worktreePath ? { worktreePath } : {}) };
+          if (input.workMode === "worktree") {
+            input = {
+              ...input,
+              existingThreadId: threadId,
+              ...(worktreePath ? { existingWorktreePath: worktreePath } : {}),
+            };
+          }
+        }
+      }
+    }
 
     const existingParsed = input.existingThreadId ? parseThreadUrl(input.existingThreadId) : undefined;
     const existingOwningInstanceId = existingParsed?.instanceId
@@ -820,6 +960,12 @@ export function createFactoryFederationPlacementService(
       );
     };
 
+    const dispatchKey = deps.createDispatchKey?.() ?? randomUUID();
+    const keyed = !chosen.isLocal && Boolean(deps.settleRemoteDispatch)
+      && deps.listPlacementPeers().some((peer) => (
+        peer.instanceId === chosen.instanceId && peer.capabilities.includes(FACTORY_FEDERATION_V3_CAPABILITY)
+      ));
+    let intentSaved = false;
     try {
       input.reserveDispatch?.();
       if (chosen.isLocal) {
@@ -848,6 +994,7 @@ export function createFactoryFederationPlacementService(
           ...(cpuReservation.requestId ? { cpuCheckoutRequestId: cpuReservation.requestId } : {}),
           refineryEpoch,
           explanations: selection.explanations,
+          ...(recoveredOwningThread ? { recoveredOwningThread } : {}),
           ...(result.reusedOwningThread !== undefined ? { reusedOwningThread: result.reusedOwningThread } : {}),
         };
       }
@@ -865,6 +1012,30 @@ export function createFactoryFederationPlacementService(
         ...(canReuseOnChosen && input.existingWorktreePath
           ? { existingWorktreePath: input.existingWorktreePath }
           : {}),
+        dispatchKey,
+        keyed,
+        repositoryKey,
+        refineryEpoch,
+        requiresContainment: selection.requirement.requiredContainedOutpost,
+        ignoreSoftAvailability: input.issue.placementOverride?.ignoreSoftAvailability === true,
+        beforeEffect: () => {
+          if (!deps.dispatchIntents || intentSaved) return;
+          deps.dispatchIntents.save({
+            projectKey: input.projectKey,
+            issueId: input.issue.id,
+            dispatchKey,
+            action: input.action.action,
+            workMode: input.workMode,
+            hostInstanceId: chosen.instanceId,
+            hostLabel: chosen.instanceLabel,
+            ...(chosen.machineId ? { machineId: chosen.machineId } : {}),
+            ownerProjectKey: chosen.ownerProjectKey,
+            refineryEpoch,
+            settleable: keyed,
+            createdAt: now(),
+          });
+          intentSaved = true;
+        },
       });
       const parsedReturned = parseThreadUrl(remoteResult.threadId);
       const canonicalThreadRef = parsedReturned?.instanceId === chosen.instanceId
@@ -887,6 +1058,8 @@ export function createFactoryFederationPlacementService(
         ...(cpuReservation.requestId ? { cpuCheckoutRequestId: cpuReservation.requestId } : {}),
         refineryEpoch,
         explanations: selection.explanations,
+        dispatchKey,
+        ...(recoveredOwningThread ? { recoveredOwningThread } : {}),
         ...(remoteResult.reusedOwningThread !== undefined
           ? { reusedOwningThread: remoteResult.reusedOwningThread }
           : {}),
@@ -901,6 +1074,25 @@ export function createFactoryFederationPlacementService(
             requestId: cpuReservation.requestId,
           }).catch(() => undefined);
         }
+      }
+      if (intentSaved && !factoryDispatchNeverRan(error)) {
+        return {
+          placed: false,
+          blockReason: "dispatch_unconfirmed" as const,
+          blockDetail: `${chosen.instanceLabel} did not confirm the dispatch: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+          explanations: selection.explanations,
+        };
+      }
+      if (intentSaved) deps.dispatchIntents?.clear(input.projectKey, input.issue.id, dispatchKey);
+      if (error instanceof FactoryDispatchRefusedError && error.reason !== "start_failed") {
+        return {
+          placed: false,
+          blockReason: REFUSAL_BLOCK_REASON[error.reason],
+          blockDetail: `${chosen.instanceLabel} declined the work: ${error.message}`,
+          explanations: selection.explanations,
+        };
       }
       throw error;
     }

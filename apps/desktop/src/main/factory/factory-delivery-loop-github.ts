@@ -823,6 +823,7 @@ function preservedPlacementAndLeaseFields(
     // so idle JSON diffing makes zero spurious SQLite commits.
     ...(prev.executionLease ? { executionLease: prev.executionLease } : {}),
     ...(prev.leaseGeneration !== undefined ? { leaseGeneration: prev.leaseGeneration } : {}),
+    ...(prev.lastDispatchKey !== undefined ? { lastDispatchKey: prev.lastDispatchKey } : {}),
     ...(!taskRunning && prev.placementBlockedReason ? { placementBlockedReason: prev.placementBlockedReason } : {}),
     ...(!taskRunning && prev.placementBlockedDetail ? { placementBlockedDetail: prev.placementBlockedDetail } : {}),
   };

@@ -290,6 +290,8 @@ export interface FactoryDeliveryLoopDispatchResult {
   cpuCheckoutRequestId?: string;
   /** Singleton Refinery fencing epoch under which dispatch was admitted. */
   refineryEpoch?: number;
+  /** Key of the remote dispatch that produced this result. */
+  dispatchKey?: string;
   /** Owning thread reference for worktree-backed builder/fixer tasks. */
   owningThreadId?: string;
   /** Isolated worktree path bound to `owningThreadId`. */
@@ -1298,6 +1300,9 @@ function parseIssueInputList(raw: unknown): FactoryDeliveryLoopIssueInput[] {
       ...(input.leaseGeneration !== undefined
         ? { leaseGeneration: parseNonNegInt(input.leaseGeneration, `${prefix}.leaseGeneration`) }
         : {}),
+      ...(input.lastDispatchKey !== undefined
+        ? { lastDispatchKey: requireText(input.lastDispatchKey, `${prefix}.lastDispatchKey`, 128) }
+        : {}),
       ...(input.placementBlockedReason !== undefined
         ? {
           placementBlockedReason: isFactoryPlacementBlockReason(input.placementBlockedReason)
@@ -2010,6 +2015,7 @@ function applyPlannedActionToIssue(
     issue.executionLease?.generation ?? 0,
     acquiredLease?.generation ?? 0,
   ) || undefined;
+  const nextLastDispatchKey = dispatchMeta?.dispatchKey ?? issue.lastDispatchKey;
 
   const nextPlacementBlockedReason: FactoryPlacementBlockReason | undefined = extras?.placementBlocked
     ? extras.placementBlocked.reason
@@ -2038,12 +2044,13 @@ function applyPlannedActionToIssue(
     ? undefined
     : isWorktreeDispatch
       ? (dispatchMeta?.owningThreadId ?? nextLiveTask?.taskId ?? issue.owningThreadId)
-      : issue.owningThreadId;
+      // A read-only step can be the one that learns about a builder whose start reply was lost.
+      : issue.owningThreadId ?? dispatchMeta?.owningThreadId;
   const nextOwningWorktreePath = cleanedUpWorktree
     ? undefined
     : isWorktreeDispatch
       ? (dispatchMeta?.owningWorktreePath ?? issue.owningWorktreePath)
-      : issue.owningWorktreePath;
+      : issue.owningThreadId ? issue.owningWorktreePath : (dispatchMeta?.owningWorktreePath ?? issue.owningWorktreePath);
   const nextWorktreeCleanedUpAt = cleanedUpWorktree
     ? now
     : isWorktreeDispatch
@@ -2122,6 +2129,7 @@ function applyPlannedActionToIssue(
     || (nextExecutionLease !== issue.executionLease
       && JSON.stringify(nextExecutionLease) !== JSON.stringify(issue.executionLease))
     || nextLeaseGeneration !== issue.leaseGeneration
+    || nextLastDispatchKey !== issue.lastDispatchKey
     || nextPlacementBlockedReason !== issue.placementBlockedReason
     || nextPlacementBlockedDetail !== issue.placementBlockedDetail
     || (nextLastCompletedTask !== issue.lastCompletedTask
@@ -2186,6 +2194,7 @@ function applyPlannedActionToIssue(
     ...(issue.placementOverride !== undefined ? { placementOverride: issue.placementOverride } : {}),
     ...(nextExecutionLease ? { executionLease: nextExecutionLease } : {}),
     ...(nextLeaseGeneration !== undefined ? { leaseGeneration: nextLeaseGeneration } : {}),
+    ...(nextLastDispatchKey !== undefined ? { lastDispatchKey: nextLastDispatchKey } : {}),
     ...(nextPlacementBlockedReason !== undefined ? { placementBlockedReason: nextPlacementBlockedReason } : {}),
     ...(nextPlacementBlockedDetail !== undefined ? { placementBlockedDetail: nextPlacementBlockedDetail } : {}),
   };

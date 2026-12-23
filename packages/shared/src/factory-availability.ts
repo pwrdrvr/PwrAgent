@@ -46,6 +46,8 @@ export interface FactoryAvailabilityPlan {
   drainLeadMinutes: number;
   onBattery: FactoryConditionPolicy;
   onMetered: FactoryConditionPolicy;
+  /** The owner's own answer when the machine cannot tell whether its connection is metered. */
+  meteredOverride?: boolean;
 }
 
 /** What the instance can observe about itself. `undefined` means not known. */
@@ -129,6 +131,7 @@ export function parseFactoryAvailabilityPlan(value: unknown): FactoryAvailabilit
     || raw.drainLeadMinutes > MAX_FACTORY_DRAIN_LEAD_MINUTES
   ) return undefined;
   if (raw.modeUntil !== undefined && !isTimestamp(raw.modeUntil)) return undefined;
+  if (raw.meteredOverride !== undefined && typeof raw.meteredOverride !== "boolean") return undefined;
   if (!Array.isArray(raw.periods) || raw.periods.length > MAX_FACTORY_OFFLINE_PERIODS) return undefined;
 
   const periods: FactoryOfflinePeriod[] = [];
@@ -164,6 +167,7 @@ export function parseFactoryAvailabilityPlan(value: unknown): FactoryAvailabilit
     drainLeadMinutes: raw.drainLeadMinutes,
     onBattery: raw.onBattery,
     onMetered: raw.onMetered,
+    ...(raw.meteredOverride !== undefined ? { meteredOverride: raw.meteredOverride } : {}),
   };
 }
 
@@ -263,7 +267,7 @@ export function resolveFactoryAvailability(
     ? snapshot.conditions
     : undefined;
   const observed = [
-    conditions?.onMetered === true
+    (plan.meteredOverride ?? conditions?.onMetered) === true
       ? { policy: plan.onMetered, reason: "on_metered_network" as const, label: "on a metered connection" }
       : undefined,
     conditions?.onBattery === true

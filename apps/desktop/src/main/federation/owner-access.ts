@@ -29,7 +29,8 @@ export type ThreadBackend = Pick<FederationRemoteBackendClient,
   | "setProjectForgeAutomation" | "setSubthreadsCollapsed" | "setThreadAgent"
   | "setThreadCheckoutHibernation" | "setThreadJobMonitorCreation" | "setThreadLock" | "setThreadParent"
   | "setThreadPin" | "setThreadReaction" | "setThreadSettledV1" | "setThreadSnoozeV1"
-  | "setThreadTokenMiser" | "settleDirectoryUnpinnedV1" | "syncFactoryRefineryAssignment"
+  | "setThreadTokenMiser" | "settleDirectoryUnpinnedV1" | "syncFactoryRefineryAssignment" | "readFactoryPeerStatus"
+  | "dispatchFactoryPeerThread" | "configureFactoryPeer"
   | "undoThreadPlacementV1" | "updateSubthreadOrder"
 >;
 export type BackendPort<K extends keyof FederationBackendOperations> = Pick<FederationBackendOperations, K>;
@@ -73,6 +74,14 @@ export type FactoryOwnerPort = Port<
 };
 export const getFactoryOwner = (): FactoryOwnerPort => getDesktopFederationRuntime();
 export const existingFactoryOwner = (): FactoryOwnerPort | undefined => getExistingDesktopFederationRuntime();
+
+/** What the fleet reads from Federation: who is there, and each owner's own answers. */
+export type FactoryFleetFederation = Port<
+  "knownLocalInstanceId" | "listFactoryPlacementPeers" | "localPlacementHostInfo"
+> & Remote<"readFactoryPeerStatus" | "configureFactoryPeer">;
+/** What a coordinator may ask one owner while handing it an item. */
+export type FactoryDispatchRemote = Pick<FederationRemoteBackendClient,
+  "readThread" | "startThread" | "startTurn" | "readFactoryPeerLocalItems" | "dispatchFactoryPeerThread">;
 
 export type MessagingOwner = Port<
   "consumeMessagingFile" | "knownLocalInstanceId" | "localFederationInstanceId"

@@ -9,6 +9,7 @@ type Ports = {
   leaseHeld(): boolean;
   primaryRepository(projectKey: string): Promise<string | undefined>;
   store: Parameters<typeof factoryLaunchSpend>[0];
+  currentLimitUsd?(projectKey: string): number | undefined;
 };
 
 /** Obtain a new owner decision at each boundary. A pre-PR selection does
@@ -27,7 +28,7 @@ export function factoryLaunchAuthority(ports: Ports) {
       || !Number.isFinite(automation.spendUsd) || automation.spendUsd < 0) return;
     return { ...automation, planDigest: plan.digest };
   }
-  const ledger = factoryLaunchSpend(ports.store, readAutomation);
+  const ledger = factoryLaunchSpend(ports.store, readAutomation, Date.now, (projectKey) => ports.currentLimitUsd?.(projectKey));
   return {
     readAutomation,
     reserveSpend: (input: Parameters<typeof ledger.reserveSpend>[0]) => ledger.reserveSpend(input),

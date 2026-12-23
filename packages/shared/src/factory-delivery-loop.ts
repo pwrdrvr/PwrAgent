@@ -669,6 +669,8 @@ export interface FactoryDeliveryLoopIssueInput {
   executionLease?: FactoryExecutionLease;
   /** Highest monotonically issued lease generation for this work item (preserved across reclaims). */
   leaseGeneration?: number;
+  /** Key of the newest remote dispatch whose thread this item has recorded. */
+  lastDispatchKey?: string;
   /** Fail-closed placement block reason when dispatch is waiting on isolation/capacity/Refinery. */
   placementBlockedReason?: FactoryPlacementBlockReason;
   /** Human-readable explanation when placement blocked dispatch. */

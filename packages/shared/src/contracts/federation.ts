@@ -262,6 +262,12 @@ export const FEDERATION_CAPABILITIES = [
    */
   "factory_federation_v2",
   /**
+   * The owner answers `backend.readFactoryPeerStatus`, starts keyed work at
+   * most once through `backend.dispatchFactoryPeerThread`, and accepts
+   * `backend.configureFactoryPeer` within its own operator's enrollment.
+   */
+  "factory_federation_v3",
+  /**
    * The owner accepts v2 tri-state `NavigationThreadFilter` (`states` and
    * `git`) on `directory-index` and `directory` queries and reports
    * `threadGitStates` counts on the directory index.

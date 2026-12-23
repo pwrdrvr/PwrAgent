@@ -235,6 +235,7 @@ import {
   readFactoryProjectSettings,
   readFactoryRefineryAssignments,
 } from "./factory-project-policy";
+import { factoryFleetEdits, readFactoryFleetConfig } from "./factory-fleet-config";
 import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
 import { factoryDecisionBinding, factorySettingsRevision } from "./factory-project-automation";
 import { factoryProjectWorkflowEdits, factoryWorkflowLibraryEdits, readFactoryWorkflowLibrary } from "./factory-workflow-config";
@@ -389,6 +390,10 @@ export type DesktopSettingsConfig = {
     tracking?: Record<string, boolean>;
     workflowLibrary?: import("@pwragent/shared/factory-workflow").FactoryWorkflowLibrarySnapshot;
     refineryAssignments?: Record<string, import("@pwragent/shared/factory-refinery").FactoryRefineryAssignment>;
+    /** `[factory.availability]`, `[factory.enrollment]` and `[[factory.fleet]]`. */
+    availability?: import("@pwragent/shared/factory-availability").FactoryAvailabilityPlan;
+    enrollment?: import("@pwragent/shared/factory-fleet").FactoryFleetEnrollment;
+    fleet?: Record<string, import("@pwragent/shared/factory-fleet").FactoryFleetRecord>;
   };
   ui?: {
     sidebarHidden?: boolean;
@@ -2895,6 +2900,7 @@ function factorySettingsEdits(
   if (factory.refineryAssignment) {
     edits.push(factoryRefineryAssignmentEdit(currentTables.factory?.refinery, factory.refineryAssignment));
   }
+  edits.push(...factoryFleetEdits(factory, currentTables));
 
   return edits;
 }
@@ -3327,6 +3333,7 @@ function normalizeDesktopConfig(
         ...readFactoryProjectSettings(factory?.projects),
         ...(hasWorkflowLibrary ? { workflowLibrary } : {}),
         ...(refineryAssignments ? { refineryAssignments } : {}),
+        ...readFactoryFleetConfig(tables),
         requireExactHeadReview: readBoolean(factory?.require_exact_head_review),
       };
     })(),
