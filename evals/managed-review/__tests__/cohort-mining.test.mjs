@@ -5,10 +5,12 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
-import test from "node:test";
-import { capturedRange, containsMachinePath, sanitizeText } from "../cohort-data.mjs";
+import { onTestFinished, test } from "vitest";
+import { capturedRange, containsMachinePath, sanitizeText } from "../drivers/cohort-data.mjs";
 
-const script = fileURLToPath(new URL("../extract-cohorts.mjs", import.meta.url));
+const script = fileURLToPath(new URL("../drivers/extract-cohorts.mjs", import.meta.url));
+// Six extractor runs start several Git processes for each of 33 pull requests.
+const MINING_TIMEOUT_MS = 90_000;
 
 test("a PR association does not prove that a native review used its pinned tree", () => {
   const context = {
@@ -29,9 +31,9 @@ test("redaction consumes quoted Unix paths with spaces up to their matching deli
   }
 });
 
-test("cohort mining excludes existing splits and accepts only provenance-backed captured ranges", (t) => {
+test("cohort mining excludes existing splits and accepts only provenance-backed captured ranges", () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "review-cohort-"));
-  t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+  onTestFinished(() => fs.rmSync(temp, { recursive: true, force: true }));
   const git = (...args) => execFileSync("git", [
     "-C", temp, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
     "-c", "commit.gpgsign=false", ...args,
@@ -174,4 +176,4 @@ test("cohort mining excludes existing splits and accepts only provenance-backed 
   const movingTarget = extract("--claude-captures", collection, "--inventory");
   assert.equal(movingTarget.status, 0, movingTarget.stderr);
   assert.equal(JSON.parse(movingTarget.stdout).shortages["claude-findings"], 1);
-});
+}, MINING_TIMEOUT_MS);

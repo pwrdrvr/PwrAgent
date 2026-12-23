@@ -1,15 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
-import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import test from "node:test";
+import { afterAll, beforeAll, describe, test } from "vitest";
+import { bundleDriverWithStubs } from "./support/stubbed-driver-bundle.mjs";
 
-const require = createRequire(new URL("../../../../../apps/desktop/package.json", import.meta.url));
-const { build } = require("esbuild");
-const driver = fileURLToPath(new URL("../review-matrix-driver.ts", import.meta.url));
+const driver = fileURLToPath(new URL("../drivers/matrix-driver.ts", import.meta.url));
 
 // Use the registry's public event, start, interrupt, and pending-request shapes.
 // No provider commands or PwrAgent profiles are used.
@@ -35,7 +33,8 @@ const registryStub = `
   async function finish(threadId, turnId) {
     await send("item/completed", { threadId, turnId, item: {
       id: "toolu_Review" + threadId,
-      type: "exitedReviewMode", data: { reviewOutput: { findings: [] } },
+      type: "exitedReviewMode",
+      data: { reviewOutput: { findings: [], overall_correctness: "patch is correct", overall_explanation: "No defects." } },
     } });
     await terminal(threadId, turnId);
   }
@@ -104,48 +103,52 @@ const registryStub = `
   export const createHeadlessOwnerHostServices = (options) => ({
     runtimePolicy: options.runtimePolicy ?? {}, appRoot: options.runtime.appRoot,
   });
-  export const createOutpostRuntimePolicy = () => ({});
   export const startOwnerServices = async ({ runtimePolicy, appRoot }) => {
     audit({ policy: runtimePolicy, appRoot }); return { prewarm() {}, registry };
   };
   export const prepareOwnerShutdown = () => {};
   export const disposeOwnerServices = async () => { audit({ shutdown: true }); };
   export const disposeOwnerServicesSync = () => {};
-  export const buildPendingRequestResponse = (_notification, decision) => ({ decision });
 `;
 
-test("matrix ownership, permissions, setup isolation and resume identity", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "review-matrix-"));
-  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
-  const bundle = path.join(tmp, "matrix.cjs");
-  await build({
-    entryPoints: [driver], outfile: bundle, bundle: true, platform: "node", format: "cjs",
-    plugins: [{ name: "registry-stub", setup(builder) {
-      builder.onResolve({ filter: /^@pwragent\// }, () => ({ path: "registry", namespace: "mock" }));
-      builder.onLoad({ filter: /.*/, namespace: "mock" }, () => ({ contents: registryStub, loader: "js" }));
-    } }],
-  });
+describe("matrix ownership, permissions, setup isolation and resume identity", () => {
+  let tmp;
+  let bundle;
+  let mergeBaseCommit;
+  let baseCommit;
+  let headCommit;
+  let candidate;
+  let cohort;
+  let cases;
   const git = (...args) => execFileSync("git", [
     "-C", tmp, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
     "-c", "commit.gpgsign=false", ...args,
   ], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-  git("init", "-q");
-  fs.writeFileSync(path.join(tmp, "fixture.txt"), "common\n");
-  git("add", "fixture.txt");
-  git("commit", "-qm", "common");
-  const mergeBaseCommit = git("rev-parse", "HEAD");
-  fs.writeFileSync(path.join(tmp, "fixture.txt"), "base-only\n");
-  git("commit", "-qam", "base");
-  const baseCommit = git("rev-parse", "HEAD");
-  git("switch", "--detach", mergeBaseCommit);
-  fs.writeFileSync(path.join(tmp, "fixture.txt"), "reviewed-head\n");
-  git("commit", "-qam", "head");
-  const headCommit = git("rev-parse", "HEAD");
-  const candidate = path.join(tmp, "candidate");
-  git("worktree", "add", "--detach", candidate, baseCommit);
-  const cohort = path.join(tmp, "cohort.json");
-  const cases = [1, 2].map((pr) => ({ id: `private-case-${pr}`, pr, baseline: { baseCommit, headCommit } }));
-  const run = (scenario, { blind = false, split, extra = [], out = scenario, arm = "codex" } = {}) => {
+
+  beforeAll(async () => {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), "review-matrix-"));
+    bundle = path.join(tmp, "matrix.cjs");
+    await bundleDriverWithStubs({ entryPoint: driver, outfile: bundle, stub: registryStub });
+    git("init", "-q");
+    fs.writeFileSync(path.join(tmp, "fixture.txt"), "common\n");
+    git("add", "fixture.txt");
+    git("commit", "-qm", "common");
+    mergeBaseCommit = git("rev-parse", "HEAD");
+    fs.writeFileSync(path.join(tmp, "fixture.txt"), "base-only\n");
+    git("commit", "-qam", "base");
+    baseCommit = git("rev-parse", "HEAD");
+    git("switch", "--detach", mergeBaseCommit);
+    fs.writeFileSync(path.join(tmp, "fixture.txt"), "reviewed-head\n");
+    git("commit", "-qam", "head");
+    headCommit = git("rev-parse", "HEAD");
+    candidate = path.join(tmp, "candidate");
+    git("worktree", "add", "--detach", candidate, baseCommit);
+    cohort = path.join(tmp, "cohort.json");
+    cases = [1, 2].map((pr) => ({ id: `private-case-${pr}`, pr, baseline: { baseCommit, headCommit } }));
+  });
+  afterAll(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const run = (scenario, { blind = false, split, extra = [], out = scenario, arm = "codex", env = {} } = {}) => {
     fs.writeFileSync(cohort, JSON.stringify({ blind, split, cases }));
     const audit = path.join(tmp, "audit.jsonl");
     fs.writeFileSync(audit, "");
@@ -153,8 +156,9 @@ test("matrix ownership, permissions, setup isolation and resume identity", async
     const child = spawnSync(process.execPath, [
       bundle, "--repo", candidate, "--cohort", cohort, "--out", resultDir, "--arms", arm,
       ...extra, "--concurrency", "1", "--timeout-ms", "750",
+      "--workspace-root", path.join(tmp, "workspaces"),
     ], {
-      env: { ...process.env, MATRIX_TEST_SCENARIO: scenario, MATRIX_TEST_AUDIT: audit },
+      env: { ...process.env, MATRIX_TEST_SCENARIO: scenario, MATRIX_TEST_AUDIT: audit, ...env },
       encoding: "utf8", timeout: 5000,
     });
     return {
@@ -164,8 +168,13 @@ test("matrix ownership, permissions, setup isolation and resume identity", async
     };
   };
 
-  await t.test("Default Access reviews use independent Git snapshots when the candidate is a linked worktree", () => {
-    const result = run("neon", { arm: "neon", out: "linked-worktree" });
+  test("Default Access reviews use independent Git snapshots when the candidate is a linked worktree", () => {
+    const result = run("neon", {
+      arm: "neon",
+      out: "linked-worktree",
+      // The driver deletes each workspace after its cell unless told to keep it.
+      extra: ["--keep-workspaces"],
+    });
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.logs[0].appRoot, path.join(candidate, "apps/desktop"));
     assert.ok(fs.statSync(path.join(candidate, ".git")).isFile());
@@ -198,7 +207,7 @@ test("matrix ownership, permissions, setup isolation and resume identity", async
     assert.equal(fs.readFileSync(path.join(candidate, "fixture.txt"), "utf8"), "base-only\n");
   });
 
-  await t.test("native Claude receives an exact commit range and capture identifies its automatic artifact", () => {
+  test("native Claude receives an exact commit range and capture identifies its automatic artifact", () => {
     const result = run("claude", { arm: "claude-native", blind: true, split: "collection" });
     assert.equal(result.status, 0, result.stderr);
     const command = `/code-review high ${mergeBaseCommit}..${headCommit}`;
@@ -212,7 +221,7 @@ test("matrix ownership, permissions, setup isolation and resume identity", async
     assert.doesNotMatch(result.stdout + result.stderr, /private-case/);
   });
 
-  await t.test("shared-host blind candidates fail closed and development keeps its access policy", () => {
+  test("shared-host blind candidates fail closed and development keeps its access policy", () => {
     const blind = run("clean", { blind: true });
     assert.equal(blind.status, 1, blind.stderr);
     assert.match(blind.stderr, /separate reviewer environment/i);
@@ -231,7 +240,17 @@ test("matrix ownership, permissions, setup isolation and resume identity", async
     assert.equal(full.status, 0, full.stderr);
     assert.equal(full.logs.find((row) => row.parent)?.mode, "full-access");
   });
-  await t.test("different cases overlap while the same PR head releases each arm before the next", () => {
+
+  test("agent network stays off when the operator's shell turns it on", () => {
+    for (const extra of [[], ["--allow-full-access"]]) {
+      const result = run("network", { extra, env: { PWRAGENT_OUTPOST_AGENT_NETWORK: "on" }, out: `network-${extra.length}` });
+      assert.equal(result.status, 0, result.stderr);
+      const { policy } = result.logs.find((row) => row.policy);
+      assert.deepEqual(policy.agentNetworkByMode, { default: false, auto: false });
+    }
+  });
+
+  test("different cases overlap while the same PR head releases each arm before the next", () => {
     const result = run("matrix", { arm: "codex,neon", extra: ["--concurrency", "2", "--timeout-ms", "3500"] });
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.logs.filter((row) => row.start).length, 4);
@@ -242,13 +261,15 @@ test("matrix ownership, permissions, setup isolation and resume identity", async
       assert.equal(result.cell(index, "neon").status, "completed");
     }
   });
-  await t.test("an explicit unavailable Neon model fails before starting any review", () => {
+
+  test("an explicit unavailable Neon model fails before starting any review", () => {
     const result = run("neon", { arm: "neon", extra: ["--neon-model", "gemini-4-neon-missing"] });
     assert.equal(result.status, 1, result.stderr);
     assert.match(result.stderr, /Requested Neon model .* is unavailable/);
     assert.equal(result.logs.some((row) => row.start), false);
   });
-  await t.test("a real pending child approval is declined once", () => {
+
+  test("a real pending child approval is declined once", () => {
     const result = run("approvals");
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.cell(1).status, "completed");
@@ -256,7 +277,8 @@ test("matrix ownership, permissions, setup isolation and resume identity", async
     const responses = result.logs.filter((row) => row.submitted === "request-1");
     assert.deepEqual(responses.map(({ threadId, decision }) => [threadId, decision]), [["child-1", "decline"]]);
   });
-  await t.test("setup failures stay in their cell, and stale cells are run again", () => {
+
+  test("setup failures stay in their cell, and stale cells are run again", () => {
     const failed = run("setup");
     assert.equal(failed.status, 0, failed.stderr);
     assert.equal(failed.cell(1).status, "failed");
@@ -273,7 +295,8 @@ test("matrix ownership, permissions, setup isolation and resume identity", async
     assert.equal(rebuilt.status, 0, rebuilt.stderr);
     assert.equal(rebuilt.logs.filter((row) => row.start).length, 2);
   });
-  await t.test("timeout interrupts and waits for termination before reusing the slot", () => {
+
+  test("timeout interrupts and waits for termination before reusing the slot", () => {
     const result = run("turn-timeout");
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.cell(1).status, "timeout");

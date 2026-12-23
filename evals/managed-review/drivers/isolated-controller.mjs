@@ -10,13 +10,13 @@
  * head metadata, and prints aggregate-only summaries for blind cohorts.
  *
  * Usage:
- *   node .agents/skills/managed-review-eval/scripts/isolated-review-controller.mjs \
+ *   node evals/managed-review/drivers/isolated-controller.mjs \
  *     --repo "$PWD" \
- *     --cohort .agents/skills/managed-review-eval/cohorts/test-1.json \
- *     --out .local/managed-review-eval/runs/test-1-candidate \
+ *     --cohort evals/managed-review/cohorts/test-1.json \
+ *     --out evals/runs/test-1-candidate \
  *     --arms codex,neon --concurrency 2
  *
- *   node .agents/skills/managed-review-eval/scripts/isolated-review-controller.mjs \
+ *   node evals/managed-review/drivers/isolated-controller.mjs \
  *     --verify-isolation --arms codex,neon
  */
 import { execFile, execFileSync, spawnSync } from "node:child_process";
@@ -120,14 +120,29 @@ function resolveIsolatedBundleDir(distDir) {
   return distDir;
 }
 
-function copyRunnerBundle(distDir, targetBundleDir) {
+function requireIsolatedBundleDir(distDir) {
   const sourceDir = resolveIsolatedBundleDir(distDir);
   const runnerFile = path.join(sourceDir, "isolated-review-runner.js");
   if (!fs.existsSync(runnerFile)) {
     throw new Error(
-      `Isolated runner bundle missing at ${runnerFile}. Build it first with build-eval-driver.mjs.`,
+      `Isolated runner bundle missing at ${runnerFile}. Build it first with: `
+      + `node evals/managed-review/drivers/build-driver.mjs --out "${distDir}"`,
     );
   }
+  return sourceDir;
+}
+
+/**
+ * Under codex-sandbox on macOS, /private/tmp cannot be denied while a cell
+ * workspace lives in it. Serialize cells to concurrency 1 so no sibling cell
+ * workspace, auth file, or result coexists in /private/tmp.
+ */
+export function caseConcurrencyForIsolation(isolationByArm, requestedConcurrency) {
+  return Object.values(isolationByArm).includes("codex-sandbox") ? 1 : requestedConcurrency;
+}
+
+function copyRunnerBundle(distDir, targetBundleDir) {
+  const sourceDir = requireIsolatedBundleDir(distDir);
   fs.mkdirSync(targetBundleDir, { recursive: true, mode: 0o700 });
   for (const entry of fs.readdirSync(sourceDir)) {
     if (!entry.endsWith(".js") || entry === "review-matrix-driver.js") continue;
@@ -139,14 +154,11 @@ function copyRunnerBundle(distDir, targetBundleDir) {
 }
 
 function computeBundleSha256(distDir) {
-  const sourceDir = resolveIsolatedBundleDir(distDir);
+  const sourceDir = requireIsolatedBundleDir(distDir);
   const hash = createHash("sha256");
   const files = fs.readdirSync(sourceDir)
     .filter((entry) => entry.endsWith(".js") && entry !== "review-matrix-driver.js")
     .sort();
-  if (!files.includes("isolated-review-runner.js")) {
-    throw new Error(`Missing isolated-review-runner.js in ${sourceDir}.`);
-  }
   for (const file of files) {
     hash.update(file);
     hash.update("\0");
@@ -636,11 +648,7 @@ export async function runIsolatedMatrix(argv = process.argv.slice(2)) {
     runnerRoot: runnerParent,
   });
 
-  // Under codex-sandbox on macOS, /private/tmp cannot be denied while a cell
-  // workspace lives in it. Serialize cells to concurrency 1 so no sibling cell
-  // workspace, auth file, or result coexists in /private/tmp.
-  const usesCodexSandbox = Object.values(isolationByArm).includes("codex-sandbox");
-  const caseConcurrency = usesCodexSandbox ? 1 : requestedConcurrency;
+  const caseConcurrency = caseConcurrencyForIsolation(isolationByArm, requestedConcurrency);
 
   const bundleSha256 = computeBundleSha256(distDir);
   const resultsDir = path.join(outDir, "results");

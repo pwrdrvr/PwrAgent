@@ -546,7 +546,7 @@ export function resolveIsolationBackend({ requested = "auto", arm, platform = pr
     }
     // On macOS, Seatbelt cannot nest sandbox_apply, so Neon runs inside an
     // outer Seatbelt profile while Codex enforces Seatbelt via its own
-    // permission profile (codexProtectedRoots + agentNetwork=false).
+    // permission profile (codexProtectedRoots, with agent network off in every mode).
     return isCodexArm(arm) ? "codex-sandbox" : "seatbelt";
   }
   if (platform === "linux") {
@@ -627,7 +627,7 @@ export function spawnIsolatedProcess({
   }
   if (isolation === "codex-sandbox") {
     // Codex enforces its own Seatbelt/bwrap sandbox on model commands using
-    // codexProtectedRoots + agentNetwork=false passed in the runner job.
+    // codexProtectedRoots passed in the runner job; its policy keeps agent network off.
     return {
       child: spawn(command, args, { cwd, env, stdio, detached }),
       detached,

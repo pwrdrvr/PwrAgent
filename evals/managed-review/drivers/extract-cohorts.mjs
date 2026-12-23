@@ -4,13 +4,13 @@
  * evaluation cohorts from a local PwrAgent profile SQLite database.
  *
  * Usage:
- *   node .agents/skills/managed-review-eval/scripts/extract-cohorts.mjs \
+ *   node evals/managed-review/drivers/extract-cohorts.mjs \
  *     --repo /path/to/PwrAgnt \
- *     --out .agents/skills/managed-review-eval/cohorts \
+ *     --out evals/managed-review/cohorts \
  *     --seed-dev1 /path/to/existing/cohort-10.json
  *
- *   node .agents/skills/managed-review-eval/scripts/extract-cohorts.mjs \
- *     --verify --repo /path/to/PwrAgnt --out .agents/skills/managed-review-eval/cohorts
+ *   node evals/managed-review/drivers/extract-cohorts.mjs \
+ *     --verify --repo /path/to/PwrAgnt --out evals/managed-review/cohorts
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";

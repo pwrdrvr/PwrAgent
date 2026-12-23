@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
-import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import test from "node:test";
+import { onTestFinished, test } from "vitest";
 import {
   assertProbePassed,
   buildBwrapArgs,
@@ -18,16 +17,30 @@ import {
   resolveIsolationBackend,
   stageIsolatedAntigravityHome,
   stageIsolatedCodexHome,
-} from "../isolated-sandbox.mjs";
-import { verifyIsolationWithSyntheticCanaries } from "../isolated-review-controller.mjs";
-import { reviewedMergeBase } from "../review-range.mjs";
-import { checkoutReviewSnapshot } from "../review-workspace.mjs";
+} from "../drivers/isolated-sandbox.mjs";
+import {
+  caseConcurrencyForIsolation,
+  verifyIsolationWithSyntheticCanaries,
+} from "../drivers/isolated-controller.mjs";
+import { reviewedMergeBase } from "../drivers/review-range.mjs";
+import { checkoutReviewSnapshot } from "../drivers/review-workspace.mjs";
+import { bundleDriverWithStubs } from "./support/stubbed-driver-bundle.mjs";
 
-const require = createRequire(new URL("../../../../../apps/desktop/package.json", import.meta.url));
-const { build } = require("esbuild");
-const scriptsDir = fileURLToPath(new URL("../", import.meta.url));
-const runnerEntrySource = path.join(scriptsDir, "isolated-review-runner.ts");
-const controllerScript = path.join(scriptsDir, "isolated-review-controller.mjs");
+const driversDir = fileURLToPath(new URL("../drivers/", import.meta.url));
+const runnerEntrySource = path.join(driversDir, "isolated-runner.ts");
+const controllerScript = path.join(driversDir, "isolated-controller.mjs");
+
+// The OS sandbox is part of what these tests prove, so a host without one skips them.
+// macOS isolates codex with `codex sandbox`, and Vitest's PATH hides an installed codex,
+// so the suite covers neon there; `pnpm eval:review:verify-isolation` covers codex.
+const isolatedArms = [];
+if (process.platform === "darwin" && fs.existsSync("/usr/bin/sandbox-exec")) {
+  isolatedArms.push("neon");
+  if (hasCommand("codex")) isolatedArms.push("codex");
+} else if (process.platform === "linux" && hasCommand("bwrap")) {
+  isolatedArms.push("neon", "codex");
+}
+const OS_ISOLATION_TIMEOUT_MS = 120_000;
 
 function makeGit(cwd) {
   return (...args) => execFileSync("git", [
@@ -88,82 +101,69 @@ function createSyntheticRepoWithCanaries(root, { withPreMergeBaseSideMerge = fal
   return { repo, git, preMergeBase, mergeBase, baseCommit, headCommit, futureMain, otherBranch };
 }
 
-test("minimal Git snapshot strips forbidden object history, reflogs, and blocks all remotes", async (t) => {
-  for (const withPreMergeBaseSideMerge of [false, true]) {
-    await t.test(`side-merge=${withPreMergeBaseSideMerge}`, async () => {
-      const tmp = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), "iso-git-")));
-      t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
-      const fixture = createSyntheticRepoWithCanaries(tmp, { withPreMergeBaseSideMerge });
-      const wsParent = path.join(tmp, "staged");
-      fs.mkdirSync(wsParent, { recursive: true });
-      const ws = await checkoutReviewSnapshot({
-        source: fixture.repo,
-        parent: wsParent,
-        name: "cell",
-        base: fixture.baseCommit,
-        head: fixture.headCommit,
-        mergeBase: fixture.mergeBase,
-        blockRemotes: true,
-      });
+test.each([false, true])("minimal Git snapshot strips forbidden object history, reflogs, and blocks all remotes (side merge: %s)", async (withPreMergeBaseSideMerge) => {
+  const tmp = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), "iso-git-")));
+  onTestFinished(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const fixture = createSyntheticRepoWithCanaries(tmp, { withPreMergeBaseSideMerge });
+  const wsParent = path.join(tmp, "staged");
+  fs.mkdirSync(wsParent, { recursive: true });
+  const ws = await checkoutReviewSnapshot({
+    source: fixture.repo,
+    parent: wsParent,
+    name: "cell",
+    base: fixture.baseCommit,
+    head: fixture.headCommit,
+    mergeBase: fixture.mergeBase,
+    blockRemotes: true,
+  });
 
-      const wsGit = makeGit(ws);
-      assert.equal(wsGit("rev-parse", "HEAD"), fixture.headCommit);
-      assert.equal(reviewedMergeBase(ws, fixture.baseCommit, fixture.headCommit), fixture.mergeBase);
-      assert.equal(
-        wsGit("diff", fixture.mergeBase, fixture.headCommit),
-        fixture.git("diff", fixture.mergeBase, fixture.headCommit),
-      );
-      ensureGitCleanPathCheck(ws, [tmp, fixture.repo]);
+  const wsGit = makeGit(ws);
+  assert.equal(wsGit("rev-parse", "HEAD"), fixture.headCommit);
+  assert.equal(reviewedMergeBase(ws, fixture.baseCommit, fixture.headCommit), fixture.mergeBase);
+  assert.equal(
+    wsGit("diff", fixture.mergeBase, fixture.headCommit),
+    fixture.git("diff", fixture.mergeBase, fixture.headCommit),
+  );
+  ensureGitCleanPathCheck(ws, [tmp, fixture.repo]);
 
-      // Future main and unrelated branch commits must never exist in the object store.
-      for (const forbidden of [fixture.futureMain, fixture.otherBranch]) {
-        const res = spawnSync("git", ["-C", ws, "cat-file", "-e", `${forbidden}^{commit}`], { encoding: "utf8" });
-        assert.notEqual(res.status, 0, `forbidden commit ${forbidden} should be absent`);
-      }
-      if (!withPreMergeBaseSideMerge) {
-        const pre = spawnSync("git", ["-C", ws, "cat-file", "-e", `${fixture.preMergeBase}^{commit}`], { encoding: "utf8" });
-        assert.notEqual(pre.status, 0, "pre-merge-base commit should be absent");
-      }
-
-      // No tags, no branches, only refs/eval/{base,head,merge-base}.
-      assert.equal(wsGit("tag", "-l"), "");
-      const refs = wsGit("for-each-ref", "--format=%(refname)").split("\n").sort();
-      assert.deepEqual(refs, ["refs/eval/base", "refs/eval/head", "refs/eval/merge-base"]);
-      assert.equal(wsGit("remote", "get-url", "origin"), "https://github.com/pwrdrvr/PwrAgent.git");
-
-      // Remote fetches and ls-remote must fail closed for both https and file transports.
-      const lsOrigin = spawnSync("git", ["-C", ws, "ls-remote", "origin"], { encoding: "utf8" });
-      assert.notEqual(lsOrigin.status, 0);
-      assert.match(lsOrigin.stderr, /not allowed/i);
-      const lsLocal = spawnSync("git", ["-C", ws, "ls-remote", fixture.repo], { encoding: "utf8" });
-      assert.notEqual(lsLocal.status, 0);
-      assert.match(lsLocal.stderr, /not allowed/i);
-    });
+  // Future main and unrelated branch commits must never exist in the object store.
+  for (const forbidden of [fixture.futureMain, fixture.otherBranch]) {
+    const res = spawnSync("git", ["-C", ws, "cat-file", "-e", `${forbidden}^{commit}`], { encoding: "utf8" });
+    assert.notEqual(res.status, 0, `forbidden commit ${forbidden} should be absent`);
   }
+  if (!withPreMergeBaseSideMerge) {
+    const pre = spawnSync("git", ["-C", ws, "cat-file", "-e", `${fixture.preMergeBase}^{commit}`], { encoding: "utf8" });
+    assert.notEqual(pre.status, 0, "pre-merge-base commit should be absent");
+  }
+
+  // No tags, no branches, only refs/eval/{base,head,merge-base}.
+  assert.equal(wsGit("tag", "-l"), "");
+  const refs = wsGit("for-each-ref", "--format=%(refname)").split("\n").sort();
+  assert.deepEqual(refs, ["refs/eval/base", "refs/eval/head", "refs/eval/merge-base"]);
+  assert.equal(wsGit("remote", "get-url", "origin"), "https://github.com/pwrdrvr/PwrAgent.git");
+
+  // Remote fetches and ls-remote must fail closed for both https and file transports.
+  const lsOrigin = spawnSync("git", ["-C", ws, "ls-remote", "origin"], { encoding: "utf8" });
+  assert.notEqual(lsOrigin.status, 0);
+  assert.match(lsOrigin.stderr, /not allowed/i);
+  const lsLocal = spawnSync("git", ["-C", ws, "ls-remote", fixture.repo], { encoding: "utf8" });
+  assert.notEqual(lsLocal.status, 0);
+  assert.match(lsLocal.stderr, /not allowed/i);
 });
 
-test("synthetic canary isolation proof succeeds across both managed arms and fails when a canary leaks", async () => {
-  const armsToVerify = [];
-  if (process.platform === "darwin" && fs.existsSync("/usr/bin/sandbox-exec")) {
-    armsToVerify.push("neon");
-    if (hasCommand("codex")) armsToVerify.push("codex");
-  } else if (process.platform === "linux" && hasCommand("bwrap")) {
-    armsToVerify.push("neon", "codex");
-  }
-  assert.ok(armsToVerify.length > 0, "Host must support at least one OS isolation backend for canary verification.");
-
-  const report = await verifyIsolationWithSyntheticCanaries({ arms: armsToVerify });
+test.skipIf(isolatedArms.length === 0)("synthetic canary isolation proof succeeds for each managed arm", async () => {
+  const report = await verifyIsolationWithSyntheticCanaries({ arms: isolatedArms });
   assert.equal(report.ok, true);
-  for (const arm of armsToVerify) {
+  for (const arm of isolatedArms) {
     assert.equal(report.arms[arm].ok, true);
     assert.equal(report.arms[arm].checkedCanaries, 7);
     assert.equal(report.arms[arm].checkedDeniedWrites, 4);
     assert.equal(report.arms[arm].checkedImmutableCellWrites, 3);
     assert.equal(report.arms[arm].checkedCommits, 3);
   }
+}, OS_ISOLATION_TIMEOUT_MS);
 
-  // Non-vacuity check: assertProbePassed must reject readable canaries,
-  // writable denied dirs or immutable cell paths, or reachable commits.
+test("the canary proof fails on readable canaries, writable protected paths and reachable commits", () => {
   const passingProbe = {
     canaryReads: { cohortFile: { blocked: true } },
     deniedDirWrites: { outDir: { blocked: true } },
@@ -196,9 +196,28 @@ test("synthetic canary isolation proof succeeds across both managed arms and fai
   }), /forbidden git commit reachable: futureMain/);
 });
 
-test("resolveDeniedRoots fails closed when runnerRoot overlaps home or platform temp roots", (t) => {
+test("cells run one at a time whenever any arm relies on Codex's own sandbox", () => {
+  const backends = ["codex-sandbox", "seatbelt", "bwrap", "docker"];
+  for (const codex of backends) {
+    for (const neon of backends) {
+      for (const requested of [1, 2, 8]) {
+        const shared = codex === "codex-sandbox" || neon === "codex-sandbox";
+        assert.equal(caseConcurrencyForIsolation({ codex, neon }, requested), shared ? 1 : requested);
+      }
+    }
+  }
+});
+
+test.skipIf(process.platform !== "darwin")("macOS isolates both Codex arms with Codex's own sandbox", () => {
+  for (const arm of ["codex", "codex-native"]) {
+    assert.equal(resolveIsolationBackend({ requested: "auto", arm }), "codex-sandbox");
+  }
+  assert.equal(resolveIsolationBackend({ requested: "auto", arm: "neon" }), "seatbelt");
+});
+
+test("resolveDeniedRoots fails closed when runnerRoot overlaps home or platform temp roots", () => {
   const tmp = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), "iso-roots-")));
-  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  onTestFinished(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const baseOpts = {
     repoCwd: path.join(tmp, "repo"),
     cohortPath: path.join(tmp, "cohorts", "c.json"),
@@ -226,13 +245,13 @@ test("resolveDeniedRoots fails closed when runnerRoot overlaps home or platform 
   );
 });
 
-test("build-eval-driver emits a portable isolated runner without host-absolute node_modules paths", (t) => {
+test("build-driver emits a portable isolated runner without host-absolute node_modules paths", () => {
   const tmp = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), "iso-bundle-")));
-  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
-  const repoRoot = path.resolve(scriptsDir, "../../../..");
+  onTestFinished(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const repoRoot = path.resolve(driversDir, "../../..");
   const res = spawnSync(
     process.execPath,
-    [path.join(scriptsDir, "build-eval-driver.mjs"), "--repo", repoRoot, "--out", tmp],
+    [path.join(driversDir, "build-driver.mjs"), "--repo", repoRoot, "--out", tmp],
     { encoding: "utf8", timeout: 30_000 },
   );
   assert.equal(res.status, 0, res.stderr);
@@ -242,9 +261,70 @@ test("build-eval-driver emits a portable isolated runner without host-absolute n
   assert.doesNotMatch(runnerBundle, new RegExp(repoRoot.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
 });
 
-test("provider auth staging strips sessions, history, skills, and MCP configs; Docker args isolate mounts", (t) => {
+test("the isolated runner keeps agent network off when its environment turns it on", async () => {
+  const tmp = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), "iso-network-")));
+  onTestFinished(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const fixture = createSyntheticRepoWithCanaries(tmp);
+  const policyFile = path.join(tmp, "policy.json");
+  const runner = path.join(tmp, "isolated-review-runner.cjs");
+  await bundleDriverWithStubs({
+    entryPoint: runnerEntrySource,
+    outfile: runner,
+    // Stop once the owner would start: the policy it gets is all this test needs.
+    stub: `
+      import fs from "node:fs";
+      export const initializeMainLogger = () => {};
+      export const ensureNamedProfileExists = () => ({ profileDir: process.env.PWRAGENT_HOME });
+      export const resolveActiveProfileDir = () => process.env.PWRAGENT_HOME;
+      export const resolveActiveProfileName = () => "eval";
+      export const createHeadlessOwnerHostServices = ({ runtimePolicy }) => ({ runtimePolicy });
+      export const startOwnerServices = ({ runtimePolicy }) => {
+        fs.writeFileSync(${JSON.stringify(policyFile)}, JSON.stringify(runtimePolicy));
+        process.exit(0);
+      };
+      export const getDesktopOverlayStore = () => {};
+      export const isAppStateInitialized = () => false;
+      export const disposeAppState = () => {};
+      export const issueProviderDiscoveryPermit = () => {};
+      export const prepareOwnerShutdown = () => {};
+      export const disposeOwnerServices = () => {};
+      export const disposeOwnerServicesSync = () => {};
+    `,
+  });
+  const jobFile = path.join(tmp, "job.json");
+  fs.writeFileSync(jobFile, JSON.stringify({
+    schemaVersion: 1,
+    cellToken: "cell-network",
+    arm: "codex",
+    timeoutMs: 1000,
+    workspacePath: fixture.repo,
+    outputPath: path.join(tmp, "out.json"),
+    pwragentHome: path.join(tmp, "home"),
+    runtimeRoot: path.join(tmp, "runtime"),
+    snapshot: {
+      prNumber: 9001,
+      prUrl: "https://github.com/pwrdrvr/PwrAgent/pull/9001",
+      baseBranch: "main",
+      headBranch: "head",
+      baseCommit: fixture.baseCommit,
+      headCommit: fixture.headCommit,
+      mergeBaseCommit: fixture.mergeBase,
+    },
+  }));
+
+  const run = spawnSync(process.execPath, [runner, "--job", jobFile], {
+    env: { ...process.env, PWRAGENT_OUTPOST_AGENT_NETWORK: "on" },
+    encoding: "utf8",
+    timeout: 10_000,
+  });
+  assert.equal(run.status, 0, run.stderr);
+  const policy = JSON.parse(fs.readFileSync(policyFile, "utf8"));
+  assert.deepEqual(policy.agentNetworkByMode, { default: false, auto: false });
+});
+
+test("provider auth staging strips sessions, history, skills, and MCP configs; Docker args isolate mounts", () => {
   const tmp = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), "iso-stage-")));
-  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  onTestFinished(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
   const fakeSourceCodex = path.join(tmp, "src-codex");
   const targetCodex = path.join(tmp, "dst-codex");
@@ -348,10 +428,11 @@ test("provider auth staging strips sessions, history, skills, and MCP configs; D
   assert.ok(codexIdx > 0 && bwrapArgs[codexIdx - 1] === "--ro-bind");
 });
 
-test("isolated controller runs both managed arms on a blind cohort with canary checks, Default Access, and full blind scoring", async (t) => {
+test.skipIf(isolatedArms.length === 0)("isolated controller runs each managed arm on a blind cohort with canary checks, Default Access, and full blind scoring", async () => {
+  const arms = isolatedArms.join(",");
   const controllerTmp = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), "iso-e2e-ctrl-")));
   const runnerParent = canonicalPath(fs.mkdtempSync(path.join(defaultRunnerParent(), "iso-e2e-run-")));
-  t.after(() => {
+  onTestFinished(() => {
     fs.rmSync(controllerTmp, { recursive: true, force: true });
     fs.rmSync(runnerParent, { recursive: true, force: true });
   });
@@ -474,7 +555,7 @@ test("isolated controller runs both managed arms on a blind cohort with canary c
       if (process.env.GIT_CONFIG_GLOBAL !== os.devNull) throw new Error("GIT_CONFIG_GLOBAL not set");
       if (process.env.GIT_ALLOW_PROTOCOL !== "") throw new Error("GIT_ALLOW_PROTOCOL not empty");
       if (process.env.PWRAGENT_DISABLE_MESSAGING !== "1") throw new Error("messaging not disabled");
-      for (const forbidden of ["GH_TOKEN", "GITHUB_TOKEN", "PWRAGENT_HOLDOUT_CANARY", "SSH_AUTH_SOCK"]) {
+      for (const forbidden of ["GH_TOKEN", "GITHUB_TOKEN", "PWRAGENT_HOLDOUT_CANARY", "SSH_AUTH_SOCK", "PWRAGENT_OUTPOST_AGENT_NETWORK"]) {
         if (process.env[forbidden]) throw new Error("Leaked env var: " + forbidden);
       }
       const gh = spawnSync("gh", ["--version"], { encoding: "utf8" });
@@ -495,8 +576,8 @@ test("isolated controller runs both managed arms on a blind cohort with canary c
       if (capturedPolicy.sandboxByMode.default !== "read-only") {
         throw new Error("Expected read-only sandbox");
       }
-      if (capturedPolicy.agentNetwork !== false) {
-        throw new Error("Expected agentNetwork=false");
+      if (JSON.stringify(capturedPolicy.agentNetworkByMode) !== JSON.stringify({ default: false, auto: false })) {
+        throw new Error("Expected agent network off in every sandbox mode");
       }
       if (JSON.stringify(capturedPolicy.enabledBackends) !== JSON.stringify([backend])) {
         throw new Error("Expected single enabled backend");
@@ -648,10 +729,6 @@ test("isolated controller runs both managed arms on a blind cohort with canary c
     export const isAppStateInitialized = () => false;
     export const disposeAppState = () => {};
     export const issueProviderDiscoveryPermit = () => {};
-    export const createOutpostRuntimePolicy = () => ({
-      codexProtectedRoots: [path.join(process.env.PWRAGENT_HOME, "profiles")],
-      codexReadOnlyRoots: [],
-    });
     export const createHeadlessOwnerHostServices = (opts) => ({
       runtimePolicy: opts.runtimePolicy,
       appRoot: opts.runtime.appRoot,
@@ -664,22 +741,12 @@ test("isolated controller runs both managed arms on a blind cohort with canary c
     export const prepareOwnerShutdown = () => {};
     export const disposeOwnerServices = async () => {};
     export const disposeOwnerServicesSync = () => {};
-    export const buildPendingRequestResponse = (_notification, decision) => ({ decision });
   `;
 
-  await build({
-    entryPoints: [runnerEntrySource],
+  await bundleDriverWithStubs({
+    entryPoint: runnerEntrySource,
     outfile: path.join(distDir, "isolated-review-runner.js"),
-    bundle: true,
-    platform: "node",
-    format: "cjs",
-    plugins: [{
-      name: "isolated-registry-stub",
-      setup(builder) {
-        builder.onResolve({ filter: /^@pwragent\// }, () => ({ path: "registry", namespace: "mock" }));
-        builder.onLoad({ filter: /.*/, namespace: "mock" }, () => ({ contents: registryStub, loader: "js" }));
-      },
-    }],
+    stub: registryStub,
   });
 
   // 1. Fail-closed CLI validations on controller and runner.
@@ -687,6 +754,8 @@ test("isolated controller runs both managed arms on a blind cohort with canary c
     process.execPath,
     [
       controllerScript,
+      // The controller reads the first copy of a flag, so overrides go before the defaults.
+      ...extraArgs,
       "--repo", fixture.repo,
       "--cohort", canaryFiles.cohort,
       "--out", outDir,
@@ -695,13 +764,13 @@ test("isolated controller runs both managed arms on a blind cohort with canary c
       "--deny-path", extraCanaryDir,
       "--concurrency", "1",
       "--timeout-ms", "15000",
-      ...extraArgs,
     ],
     {
       env: {
         ...process.env,
         GH_TOKEN: "LEAKED_GH_TOKEN_CANARY",
         PWRAGENT_HOLDOUT_CANARY: "LEAKED_ENV_CANARY",
+        PWRAGENT_OUTPOST_AGENT_NETWORK: "on",
         ...extraEnv,
       },
       encoding: "utf8",
@@ -709,9 +778,13 @@ test("isolated controller runs both managed arms on a blind cohort with canary c
     },
   );
 
-  assert.notEqual(runController(["--arms", "codex", "--allow-full-access"]).status, 0);
+  assert.notEqual(runController(["--arms", isolatedArms[0], "--allow-full-access"]).status, 0);
   assert.notEqual(runController(["--arms", "claude-native"]).status, 0);
-  assert.notEqual(runController(["--arms", "codex", "--cases", "pr9001-codex"]).status, 0);
+  const missingDist = path.join(controllerTmp, "missing-dist");
+  const unbuilt = runController(["--arms", isolatedArms[0], "--dist", missingDist]);
+  assert.notEqual(unbuilt.status, 0);
+  assert.ok(unbuilt.stderr.includes(`build-driver.mjs --out "${missingDist}"`), unbuilt.stderr);
+  assert.notEqual(runController(["--arms", isolatedArms[0], "--cases", "pr9001-codex"]).status, 0);
   // Controller rejects --runner-root inside outDir, host $HOME, or macOS $TMPDIR.
   for (const badRoot of [
     outDir,
@@ -726,7 +799,7 @@ test("isolated controller runs both managed arms on a blind cohort with canary c
         "--out", outDir,
         "--dist", distDir,
         "--runner-root", badRoot,
-        "--arms", "codex",
+        "--arms", isolatedArms[0],
       ], { encoding: "utf8" }).status,
       0,
       `Expected controller to reject --runner-root ${badRoot}`,
@@ -762,11 +835,11 @@ test("isolated controller runs both managed arms on a blind cohort with canary c
   assert.notEqual(badJobRun.status, 0);
   assert.match(badJobRun.stderr, /Unexpected field "baseline"/);
 
-  // 2. Run BOTH supported managed arms (codex, neon) through the isolated controller.
+  // 2. Run every managed arm this host can isolate through the isolated controller.
   // Pass --concurrency 2 to also verify codex-sandbox clamps concurrency to 1 on macOS.
-  const run = runController(["--arms", "codex,neon", "--concurrency", "2"]);
+  const run = runController(["--arms", arms, "--concurrency", "2"]);
   assert.equal(run.status, 0, `stderr:\n${run.stderr}\nstdout:\n${run.stdout}`);
-  if (resolveIsolationBackend({ requested: "auto", arm: "codex" }) === "codex-sandbox") {
+  if (isolatedArms.includes("codex") && resolveIsolationBackend({ requested: "auto", arm: "codex" }) === "codex-sandbox") {
     assert.match(run.stdout, /concurrency=1/);
   }
 
@@ -781,21 +854,21 @@ test("isolated controller runs both managed arms on a blind cohort with canary c
   ]) {
     assert.equal(combinedOutput.includes(forbidden), false, `blind output leaked: ${forbidden}`);
   }
-  const cellDebug = ["codex", "neon"].map((arm) => {
+  const cellDebug = isolatedArms.map((arm) => {
     const file = path.join(outDir, "results", `pr9001-codex--${arm}.json`);
     return fs.existsSync(file) ? `${arm}: ${fs.readFileSync(file, "utf8")}` : `${arm}: missing`;
   }).join("\n");
-  assert.match(run.stdout, /Isolated cell totals:.*"completed":2/, cellDebug);
+  assert.match(run.stdout, new RegExp(`Isolated cell totals:.*"completed":${isolatedArms.length}\\b`), cellDebug);
 
   // Ephemeral runner staging directories must be cleaned up.
   assert.deepEqual(fs.readdirSync(runnerParent), []);
 
   // Raw holdout logs stay on the controller side under out/raw-logs/.
   const rawLogs = fs.readdirSync(preExistingRawLogs).filter((name) => name.startsWith("cell-"));
-  assert.equal(rawLogs.length, 2);
+  assert.equal(rawLogs.length, isolatedArms.length);
 
-  // Both arm result files preserve Default Access, pinned SHAs, structured findings, and ledger stats.
-  for (const arm of ["codex", "neon"]) {
+  // Every arm result file preserves Default Access, pinned SHAs, structured findings, and ledger stats.
+  for (const arm of isolatedArms) {
     const cell = JSON.parse(fs.readFileSync(path.join(outDir, "results", `pr9001-codex--${arm}.json`), "utf8"));
     assert.equal(cell.status, "completed");
     assert.equal(cell.structured, true);
@@ -810,29 +883,29 @@ test("isolated controller runs both managed arms on a blind cohort with canary c
   }
 
   // 3. Resume identity skips already-completed matching cells, and effort change re-runs only the affected arm.
-  const resumed = runController(["--arms", "codex,neon"]);
+  const resumed = runController(["--arms", arms]);
   assert.equal(resumed.status, 0, resumed.stderr);
-  assert.match(resumed.stdout, /"skipped":2.*"completed":0|"completed":0.*"skipped":2/);
+  assert.match(resumed.stdout, new RegExp(`"completed":0\\b.*"skipped":${isolatedArms.length}\\b`));
 
-  const changedEffort = runController(["--arms", "codex,neon", "--codex-effort", "high"]);
+  const changedEffort = runController(["--arms", arms, "--neon-effort", "medium"]);
   assert.equal(changedEffort.status, 0, changedEffort.stderr);
-  assert.match(changedEffort.stdout, /"completed":1.*"skipped":1|"skipped":1.*"completed":1/);
+  assert.match(changedEffort.stdout, new RegExp(`"completed":1\\b.*"skipped":${isolatedArms.length - 1}\\b`));
 
   // 4. End-to-end blind scoring round-trip using prepare-scoring-batches, decision-file-batches, and aggregate-eval-scores.
   const scoringDir = path.join(outDir, "scoring");
   const prepare = spawnSync(process.execPath, [
-    path.join(scriptsDir, "prepare-scoring-batches.mjs"),
+    path.join(driversDir, "prepare-scoring-batches.mjs"),
     "--repo", fixture.repo,
     "--cohort", canaryFiles.cohort,
     "--results", path.join(outDir, "results"),
     "--out", scoringDir,
-    "--arms", "codex,neon",
+    "--arms", arms,
     "--judge-provider", "openai",
   ], { encoding: "utf8" });
   assert.equal(prepare.status, 0, prepare.stderr);
 
   const plan = spawnSync(process.execPath, [
-    path.join(scriptsDir, "decision-file-batches.mjs"),
+    path.join(driversDir, "decision-file-batches.mjs"),
     "--scoring", scoringDir,
   ], { encoding: "utf8" });
   assert.equal(plan.status, 0, plan.stderr);
@@ -858,14 +931,14 @@ test("isolated controller runs both managed arms on a blind cohort with canary c
   }
 
   const record = spawnSync(process.execPath, [
-    path.join(scriptsDir, "decision-file-batches.mjs"),
+    path.join(driversDir, "decision-file-batches.mjs"),
     "--scoring", scoringDir,
     "--record",
   ], { encoding: "utf8" });
   assert.equal(record.status, 0, record.stderr);
 
   const aggregate = spawnSync(process.execPath, [
-    path.join(scriptsDir, "aggregate-eval-scores.mjs"),
+    path.join(driversDir, "aggregate-eval-scores.mjs"),
     "--cohort", canaryFiles.cohort,
     "--results", path.join(outDir, "results"),
     "--scoring", scoringDir,
@@ -879,7 +952,9 @@ test("isolated controller runs both managed arms on a blind cohort with canary c
   const summary = JSON.parse(fs.readFileSync(path.join(outDir, "eval-matrix-summary.json"), "utf8"));
   assert.equal(summary.blind, true);
   assert.equal(Object.hasOwn(summary, "cases"), false);
-  assert.equal(summary.aggregates.all.codex.addressedRecall.exactPct, 100);
-  assert.equal(summary.aggregates.all.neon.addressedRecall.exactPct, 100);
-  assert.equal(summary.aggregates.all.unionRecall.unionPct, 100);
-});
+  for (const arm of isolatedArms) {
+    assert.equal(summary.aggregates.all[arm].addressedRecall.exactPct, 100);
+  }
+  // Union recall compares arms, so it needs two of them.
+  if (isolatedArms.length > 1) assert.equal(summary.aggregates.all.unionRecall.unionPct, 100);
+}, OS_ISOLATION_TIMEOUT_MS);
