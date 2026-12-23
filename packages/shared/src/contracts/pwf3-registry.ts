@@ -611,6 +611,8 @@ const named = row({ id, name: label });
 const state = row({ id, status: id, revision });
 const totals = row({ inputTokens: u64, outputTokens: u64, costMicros: u64 });
 const file = row({ path: id, name: id, length: u64 });
+const memoryVersion = row({ version: id, exists: bool });
+const noteId = text(64, 1);
 const promptTarget = row({ messageId: id, turnId: opt(id) });
 const rewindMode = one("conversation", "conversation-and-files");
 const rewindPreview = row({
@@ -861,7 +863,9 @@ function buildQueries() {
     "mcp.describe": sensitive(threadPage, list(named)),
     "mcp.app": sensitive(row({ appId: id }), named),
     "mcp.servers": sensitive(threadPage, list(named)),
-    "agent.memory": sensitive(threadKey, row({ text: body, revision })),
+    "agent.memory": sensitive(row({ threadId: id, backend: id, memoryRead: opt(union(
+      row({ action: one("list", "read_index") }), row({ action: lit("read_note"), noteId }),
+    )) }), row({ text: body, revision, memoryResult: opt(union(memoryVersion, row({ noteIds: array(noteId, 128) }))) })),
     "files.recent": sensitive(threadPage, list(file)),
     "files.browse": sensitive(row({ thread: threadKey, path: id, ...page }), list(file)),
     "git.forge": git(projectPage, list(pr)),
@@ -1279,7 +1283,10 @@ function buildCommands() {
     "thread.agent": manage(threadKey, row({ agentId: id, agentEdit: opt(union(
       lit("clear"), row({ name: id, instructions: opt(body) }),
     )) }), row({ revision, designationResult: opt(designationResult) })),
-    "agent.writeMemory": manage(threadKey, row({ text: body, revision })),
+    "agent.writeMemory": manage(threadKey, row({ text: body, revision, memoryEdit: opt(union(
+      row({ action: lit("write_index"), version: id }),
+      row({ action: one("write_note", "delete_note"), noteId, version: id }),
+    )) }), row({ revision, memoryVersion: opt(memoryVersion) })),
     "thread.tokenMiser": manage(threadKey, row({ enabled: union(bool, lit("inherit")) })),
     "thread.jobMonitor": manage(threadKey, flag),
     "thread.model": manage(threadKey, row({ backend: id, model: id, effort: opt(id), modelOptions: opt(row(modelOptions)) }),

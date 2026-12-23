@@ -647,6 +647,12 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
       return { id: app.binding, name: app.tool };
     },
     async agentMemory(t) {
+      if (t.memoryRead) {
+        const result = await registry.accessAgentMemorySettings({ ...local(t), operation: t.memoryRead });
+        if ("noteIds" in result) return { text: "", revision: revision(result.noteIds), memoryResult: result };
+        return { text: result.content, revision: revision(result.revision),
+          memoryResult: { version: result.revision, exists: result.exists } };
+      }
       const index = await memory(d, local(t));
       return { text: index.content, revision: revision(index.revision) };
     },
@@ -1097,6 +1103,20 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     },
     async agentWriteMemory(t, i) {
       const thread = local(t);
+      if (i.memoryEdit) {
+        const edit = i.memoryEdit;
+        if (!revision(edit.version).equals(i.revision) || (edit.action === "delete_note" && i.text)) return failed;
+        // The owner compares the exact revision the editor read under its
+        // per-thread file lock. A fresh read here would lose concurrent edits.
+        const result = await registry.accessAgentMemorySettings({ ...thread, operation: edit.action === "write_index"
+          ? { action: edit.action, content: i.text, revision: edit.version }
+          : edit.action === "write_note"
+            ? { action: edit.action, noteId: edit.noteId, content: i.text, revision: edit.version }
+            : { action: edit.action, noteId: edit.noteId, revision: edit.version } });
+        if (!("content" in result) || result.content !== i.text) return failed;
+        return { ...completed, result: { revision: revision(result.revision),
+          memoryVersion: { version: result.revision, exists: result.exists } } };
+      }
       const current = await memory(d, thread);
       if (!revision(current.revision).equals(i.revision)) return failed;
       await registry.accessAgentMemorySettings({

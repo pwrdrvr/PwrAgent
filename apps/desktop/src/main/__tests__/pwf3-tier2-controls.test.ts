@@ -1,3 +1,6 @@
+import { join } from "node:path";
+import type { AgentMemoryArgs, AgentMemoryRequest } from "@pwragent/shared/contracts/agent-memory";
+import { AgentMemoryStore } from "../app-server/agent-memory-store";
 import { expect, it, vi } from "vitest";
 import { network } from "./helpers/pwf3-desktop-network";
 
@@ -391,5 +394,35 @@ it.each([false, true])("round trips an older prompt, file rewind and caller-scop
   const undo = { ...thread, rewindId: rewound.rewindId! };
   expect(await backend.undoThreadRewind(undo)).toEqual({ ...undo, updatedAt: 12 });
   expect(undoThreadRewind).toHaveBeenCalledExactlyOnceWith({ ...thread, rewindId });
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("uses the editor revision for every Agent memory write (routed %s)", async routed => {
+  const { owner, backend, legacy, root } = await network(routed);
+  const store = new AgentMemoryStore(join(root, "memory"));
+  const thread = { backend: "codex", threadId: "t" } as const;
+  Object.assign(owner.desktop.registry, {
+    accessAgentMemorySettings: (request: AgentMemoryRequest) => store.access(request, request.operation, async () => {}),
+  });
+  const access = (operation: AgentMemoryArgs) => backend.accessAgentMemory({ ...thread, operation });
+  const read = async (operation: AgentMemoryArgs) => {
+    const value = await access(operation);
+    if (!("revision" in value)) throw new Error("Expected a document");
+    return value;
+  };
+  const initial = await read({ action: "read_index" });
+  expect(initial).toMatchObject({ exists: false, content: "" });
+  const current = await read({ action: "write_index", revision: initial.revision, content: "one" });
+  await expect(access({ action: "write_index", revision: initial.revision, content: "stale" })).rejects.toThrow();
+  await expect(access({ action: "write_index", content: "unread" })).rejects.toThrow();
+  expect(await access({ action: "read_index" })).toEqual(current);
+  const noteId = "parity";
+  const blank = await read({ action: "read_note", noteId });
+  const saved = await read({ action: "write_note", noteId, revision: blank.revision, content: "two" });
+  expect(await access({ action: "list" })).toEqual({ noteIds: [noteId] });
+  expect(await access({ action: "read_note", noteId })).toEqual(saved);
+  await expect(access({ action: "delete_note", noteId, revision: blank.revision })).rejects.toThrow();
+  expect(await access({ action: "delete_note", noteId, revision: saved.revision })).toEqual(blank);
+  expect(await access({ action: "list" })).toEqual({ noteIds: [] });
   expect(legacy).not.toHaveBeenCalled();
 });

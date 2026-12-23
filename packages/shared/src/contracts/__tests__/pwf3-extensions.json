@@ -13,7 +13,7 @@
   "directory": "rIvkn1GyzV7jr8Nbar1sKUoxEXlgVv0ArBpQIGren0I=",
   "domain.read/navigation.workspace": "gZzRYs7frIjMHktlX+ZwkoRQVuZlOuC8iLtdcbz3weI=",
   "domain.read/search.metadata": "CrfJJxfmYjV4WMXno7P72Ksl0L741sI/80i7aHBKOy8=",
-  "events.subscribe/command": "eA3gyYbVZnSjjWT2P3957uYt5Pzd1mj8LbnLSd8TIqI=",
+  "events.subscribe/command": "SCaGn40/MKNUK8hZBkCuAzE+RBIsIbIsEpk0kv0lFMc=",
   "events.subscribe/dashboard": "6P7O4y9Mf3/FVyAQQzEmM94m8kfqhQncxpYb/CesiBo=",
   "thread.subscribe/thread": "AK2NgEiz3RVYuXqk7tHbm/51f2C4lNK9CBsGLSNZCKY=",
   "resource.prepare": "U0WTfu37KE7kqCOo8aBOpn/evZ7e78xASHg+6fC4ESY=",
@@ -215,5 +215,8 @@
   "command.receipt/thread.agent": "CQ0ITKnb45BobC4CCh4FfD7mOed4pfMY4RCAl5INThg=",
   "command.receipt/thread.rewind": "M0rF+WiNOvjdsBbylGPebekBqEipfsDB8O9BUri6cBE=",
   "command.receipt/thread.undoRewind": "4EX1Xr1Wx/g4bOUJGTjztaRacJsbOcyGyUvnYBCNNc4=",
-  "domain.read/rewind.preview": "yI57LVZzQyyMhNiPG75dQHnYvhXJ/MZ06Wh3N7HR8Rc="
+  "domain.read/rewind.preview": "yI57LVZzQyyMhNiPG75dQHnYvhXJ/MZ06Wh3N7HR8Rc=",
+  "command.dispatch/agent.writeMemory": "n9BNj1TD7Vm544Fuvy3MU5IGX2NT17gp65z56Z9ERkc=",
+  "command.receipt/agent.writeMemory": "je5EWtrGSJfu82neR2mObWRVlhWjea23Ge3V1NBxR1w=",
+  "domain.read/agent.memory": "mHZprIOPq8NMTYpdqs5VB7uA5r2JoQEILkDfqlHSBYE="
 }

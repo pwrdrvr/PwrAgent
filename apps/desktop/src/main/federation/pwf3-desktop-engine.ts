@@ -3510,13 +3510,22 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.accessAgentMemory(request);
     const target = identity(request);
-    if (request.operation.action === "write_index") {
-      const current = await client.read({ tag: "agent.memory", selector: target });
-      await confirmed(client, { ...admission(client), tag: "agent.writeMemory", target, typedInput: { text: request.operation.content, revision: current.revision } });
-      return { content: request.operation.content, revision: Buffer.from(current.revision).toString("hex"), exists: true } as unknown as Awaited<ReturnType<Backend["accessAgentMemory"]>>;
+    const op = request.operation;
+    if (op.action === "write_index" || op.action === "write_note" || op.action === "delete_note") {
+      if (!op.revision) throw new Error("Read the file before saving Agent memory.");
+      const text = op.action === "delete_note" ? "" : op.content;
+      const receipt = await confirmed(client, { ...admission(client), tag: "agent.writeMemory", target,
+        typedInput: { text, revision: revision(op.revision), memoryEdit: op.action === "write_index"
+          ? { action: op.action, version: op.revision }
+          : { action: op.action, version: op.revision, noteId: op.noteId } } });
+      if (receipt.tag !== "agent.writeMemory" || !receipt.result?.memoryVersion) unsupported();
+      const { version, exists } = receipt.result.memoryVersion;
+      return { content: text, revision: version, exists };
     }
-    const res = await client.read({ tag: "agent.memory", selector: target });
-    return { content: res.text, revision: Buffer.from(res.revision).toString("hex"), exists: true } as unknown as Awaited<ReturnType<Backend["accessAgentMemory"]>>;
+    const result = await client.read({ tag: "agent.memory", selector: { ...target, memoryRead: op } });
+    if (!result.memoryResult) unsupported();
+    if ("noteIds" in result.memoryResult) return result.memoryResult;
+    return { content: result.text, revision: result.memoryResult.version, exists: result.memoryResult.exists };
   }
 
   override async setThreadAgent(request: Input<"setThreadAgent">) {
