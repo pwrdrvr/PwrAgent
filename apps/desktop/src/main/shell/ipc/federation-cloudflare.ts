@@ -415,6 +415,7 @@ export function registerCloudflareSetupIpc(): void {
         case "audit": {
           const before = (await setup.status()).accessVerification?.missing ?? [];
           logFailedChecks("audit", await setup.audit());
+          getManagedConnect().recheck();
           const message = phoneVerificationMessage(before, (await setup.status()).accessVerification);
           if (message) return describe(message);
           break;
@@ -422,6 +423,8 @@ export function registerCloudflareSetupIpc(): void {
         case "validate":
           await setup.validate();
           logFailedChecks("validation", (await setup.status()).checks);
+          // This may have renewed the token that closed the iPhone route.
+          getManagedConnect().recheck();
           break;
         case "start": await setup.start(); break;
         case "stop": await setup.stop(); break;

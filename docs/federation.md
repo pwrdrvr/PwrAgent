@@ -193,8 +193,10 @@ reports it once it has lapsed. Extending keeps the token's ID and secret, so not
 Computers that sign in do not use this token, but PwrAgent Connect does: the
 iPhone route opens only after a live check with it. If the token has lapsed
 when Connect starts, Settings offers **Renew and reconnect**. The token can
-also be refreshed in Cloudflare Zero Trust under **Service credentials**;
-then choose **Retry Connect**.
+also be refreshed in Cloudflare Zero Trust under **Service credentials**, even
+after it has lapsed. While a phone is paired and its route is closed, Connect
+checks for such a repair every 5 minutes and after **Check now**; choose
+**Retry Connect** to check at once.
 
 A client signs in in the system browser (authorization code with PKCE S256 and
 an RFC 8707 resource indicator) and stores the grant encrypted under the

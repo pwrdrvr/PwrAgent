@@ -7,6 +7,7 @@ import { registerCloudflareSetupIpc } from "../shell/ipc/federation-cloudflare";
 const ipc = vi.hoisted(() => ({
   handlers: new Map<string, (...args: unknown[]) => Promise<unknown>>(),
   run: vi.fn(),
+  recheck: vi.fn(),
   authorize: vi.fn(),
 }));
 vi.mock("electron", () => ({
@@ -15,12 +16,17 @@ vi.mock("electron", () => ({
     removeHandler: (name: string) => ipc.handlers.delete(name),
   },
 }));
-vi.mock("../federation/federation-runtime", () => ({}));
+vi.mock("../federation/federation-runtime", () => ({
+  getDesktopFederationRuntime: () => ({
+    clientEnrollment: () => undefined,
+    cloudflareGateway: { status: async () => ({ state: "connected" }) },
+  }),
+}));
 vi.mock("../settings/desktop-settings-singleton", () => ({
   getDesktopSettingsService: () => ({ readFederationConfig: () => ({ cloudflareGatewayEnabled: true }) }),
 }));
 vi.mock("../federation/connect-service", () => ({
-  getManagedConnect: () => ({ run: ipc.run, status: { linked: true, state: "failed" } }),
+  getManagedConnect: () => ({ run: ipc.run, recheck: ipc.recheck, status: { linked: true, state: "failed" } }),
 }));
 vi.mock("../federation/cloudflare-account-oauth", () => ({
   setupClientId: "synthetic-client",
@@ -37,6 +43,7 @@ const invoke = (request: Record<string, unknown>) =>
 afterEach(() => {
   vi.restoreAllMocks();
   ipc.run.mockReset();
+  ipc.recheck.mockReset();
   ipc.authorize.mockReset();
 });
 
@@ -158,4 +165,17 @@ it("runs the full check for a token already refreshed in Cloudflare, so an earli
   registerCloudflareSetupIpc();
   await invoke({ action: "connect-repair" });
   expect(ipc.run).toHaveBeenCalledExactlyOnceWith({ action: "connect-retry" });
+});
+
+// Check now extended the token that had closed the iPhone route, and the route
+// stayed closed until someone also clicked Retry Connect.
+it.each(["audit", "validate"] as const)("checks a closed phone route again after %s, which may have repaired it", async (action) => {
+  let checked = false;
+  vi.spyOn(CloudflareSetupService.prototype, "status").mockResolvedValue(status({}));
+  vi.spyOn(CloudflareSetupService.prototype, "audit").mockImplementation(async () => { checked = true; return []; });
+  vi.spyOn(CloudflareSetupService.prototype, "validate").mockImplementation(async () => { checked = true; });
+  ipc.recheck.mockImplementation(() => { expect(checked).toBe(true); });
+  registerCloudflareSetupIpc();
+  await invoke({ action });
+  expect(ipc.recheck).toHaveBeenCalledOnce();
 });

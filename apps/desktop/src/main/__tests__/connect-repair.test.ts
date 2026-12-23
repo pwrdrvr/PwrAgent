@@ -14,10 +14,10 @@ type World = {
   reauthorize: boolean; audit: (typeof audits)[number]; linked: boolean; abort: (typeof abortAt)[number];
   /** The held authorization has expired: Cloudflare refuses the first read with it. */
   expired: boolean;
-  /** The validator token is due: Cloudflare extends it, does not, someone already refreshed it there, or another check fails. */
-  renewal: "none" | "extends" | "fails" | "already" | "blocked";
+  /** The validator token is due: Cloudflare extends it, does not, does not though the token still works, someone already refreshed it there, or another check fails. */
+  renewal: "none" | "extends" | "fails" | "early" | "already" | "blocked";
 };
-const renewals: World["renewal"][] = ["none", "extends", "fails", "already", "blocked"];
+const renewals: World["renewal"][] = ["none", "extends", "fails", "early", "already", "blocked"];
 
 function* worlds(): Generator<World> {
   for (const published of [true, false])
@@ -41,7 +41,7 @@ async function simulate(world: World) {
   let read: AccessTeamDomainReadFailure | undefined;
   let connected = world.connected;
   let rejected = world.connected && world.expired;
-  let renewBy = world.renewal === "none" ? undefined : "2026-12-22T11:17:49.000Z";
+  let renewBy = world.renewal === "none" ? undefined : world.renewal === "early" ? "2999-01-01T00:00:00.000Z" : "2020-01-01T00:00:00.000Z";
   let outcome: Awaited<ReturnType<typeof repairConnect>> | "aborted";
   try {
     outcome = await repairConnect({
@@ -74,7 +74,7 @@ async function simulate(world: World) {
       },
       validate: async () => {
         calls.push("validate");
-        return world.renewal === "fails" ? "renewal" : world.renewal === "blocked" ? "checks" : undefined;
+        return world.renewal === "fails" || world.renewal === "early" ? "renewal" : world.renewal === "blocked" ? "checks" : undefined;
       },
       linked: () => world.linked,
       connect: async (action) => { calls.push(action); },
@@ -104,7 +104,9 @@ it("reaches Connect only with every Access value saved, signs in only when it mu
     const aborted = (signsIn && world.abort === "sign-in") || (reads && authorized && world.abort === "read");
 
     const validates = read && !aborted && world.published && world.renewal !== "none";
-    const saved = read && !(validates && (world.renewal === "fails" || world.renewal === "blocked"));
+    // A token that still works never holds back values the repair restored.
+    const saved = read && !(validates && (world.renewal === "fails" || world.renewal === "blocked"
+      || (world.renewal === "early" && !world.missing.length)));
     // Oracle: the full check runs once, only for a token that was due and only after the audit.
     expect(calls.filter(call => call === "validate").length, label).toBe(validates ? 1 : 0);
     // Oracle: the browser opens only when values are missing and no usable authorization is held.

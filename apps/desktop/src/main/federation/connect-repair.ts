@@ -70,7 +70,10 @@ export async function repairConnect(
     // check: the refused token may have left an earlier check failed.
     if (before?.renewBy || after?.renewBy) {
       const failed = await port.validate();
-      if (failed) return failed;
+      // A token that still works opens the route. Failing to extend it early
+      // must not hold back the values this repair was run to restore.
+      const works = Date.parse(after?.renewBy ?? "") > Date.now();
+      if (failed && !(failed === "renewal" && works && before?.missing.length)) return failed;
     }
   }
   signal.throwIfAborted();
