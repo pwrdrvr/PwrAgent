@@ -1,0 +1,48 @@
+import { useEffect, useMemo, useState } from "react";
+import type { CloudflareExpiringToken, FederationHealthStatus } from "@pwragent/shared/contracts/federation";
+import type { AppNoticeToastNotice } from "./AppNoticeToast";
+
+export const CLOUDFLARE_TOKEN_EXPIRY_NOTICE_ID = "cloudflare-token-expiry";
+const LISTED = 3;
+
+export function CloudflareTokenExpiryNotice(props: {
+  health?: FederationHealthStatus;
+  onNoticeChanged: (notice: AppNoticeToastNotice | undefined) => void;
+  onOpenSettings: () => void;
+}) {
+  const { onNoticeChanged, onOpenSettings } = props;
+  // Fresh health objects must not bring back a dismissed notice. Another token
+  // coming due, or this one lapsing, is news and does.
+  const incident = JSON.stringify(props.health?.enabled ? props.health.cloudflareTokensExpiring ?? [] : []);
+  const [dismissed, setDismissed] = useState<string>();
+
+  const notice = useMemo<AppNoticeToastNotice | undefined>(() => {
+    const tokens = JSON.parse(incident) as CloudflareExpiringToken[];
+    if (!tokens.length || dismissed === incident) return undefined;
+    const expired = tokens.some(token => token.expired);
+    return {
+      id: CLOUDFLARE_TOKEN_EXPIRY_NOTICE_ID,
+      title: expired ? "Cloudflare token expired" : "Cloudflare token expires soon",
+      message: expired
+        ? "Cloudflare refuses new connections that use an expired token. Renew it in Settings."
+        : "Renew it in Settings before then to keep connections working.",
+      facts: [
+        ...tokens.slice(0, LISTED).map(token => ({
+          label: token.label ?? "This gateway",
+          value: `${token.expired ? "Expired" : "Expires"} ${new Date(token.expiresAt).toLocaleDateString()}`,
+        })),
+        ...(tokens.length > LISTED ? [{ label: "Also", value: `${tokens.length - LISTED} more` }] : []),
+      ],
+      autoDismiss: false,
+      tone: "warning",
+      actions: [{ label: "Open Settings", tone: "primary", onClick: () => { setDismissed(incident); onOpenSettings(); } }],
+      onDismiss: () => setDismissed(incident),
+    };
+  }, [dismissed, incident, onOpenSettings]);
+
+  useEffect(() => {
+    onNoticeChanged(notice);
+  }, [notice, onNoticeChanged]);
+
+  return null;
+}

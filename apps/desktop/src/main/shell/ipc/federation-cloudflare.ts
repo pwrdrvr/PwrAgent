@@ -41,8 +41,14 @@ import { decodeFederationInvite, encodeFederationInvite } from "../../federation
 
 const setup = new CloudflareSetupService({
   load: loadCloudflareSetup,
-  save: saveCloudflareSetup,
-  clear: clearCloudflareSetup,
+  save: async (state) => {
+    await saveCloudflareSetup(state);
+    void getGatewayOwner().refreshCloudflareTokenExpiry();
+  },
+  clear: async () => {
+    await clearCloudflareSetup();
+    void getGatewayOwner().refreshCloudflareTokenExpiry();
+  },
   verifyListener: (port) => getGatewayOwner().cloudflareSecurityProbes(port),
   listeningPort: () => getGatewayOwner().loopbackListenPort(),
   connectorInstalled: () => cloudflareConnector.installed(),
@@ -437,6 +443,10 @@ export function registerCloudflareSetupIpc(): void {
           return describe(await setup.revoke(request.id)
             ? "Client revoked. Cloudflare no longer admits its credential, and the federation peer its setup file enrolled was revoked, which ends its session."
             : "Client revoked. Cloudflare no longer admits its credential. PwrAgent has no record of the peer its setup file enrolled, so a session already open continues until you revoke that peer under Federation Instances.");
+        case "renew-client": {
+          const { label, expiresAt } = await setup.renewClient(request.id);
+          return describe(`${label} can connect until ${new Date(expiresAt).toLocaleDateString()}. Nothing changes on that computer.`);
+        }
         case "sign-in": {
           const runtime = getGatewayOwner();
           // Through the restart: it clears the requirement, so no window

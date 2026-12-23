@@ -95,12 +95,33 @@ type ServiceTokenResult = {
   expires_at?: string;
 };
 
-/** Renew this long before the validator token lapses. Its lifetime is 90 days. */
-const VALIDATOR_RENEWAL_MS = 14 * 86_400_000;
+/** Renew, and warn, this long before a service token lapses. Its lifetime is 90 days. */
+const TOKEN_RENEWAL_MS = 14 * 86_400_000;
+
+/** Whether a service token should be renewed now. A certificate cannot be, and a revoked token never is. */
+export function cloudflareTokenDue(gate: CloudflareGate, token: Pick<Client, "expiresAt" | "revoked">): boolean {
+  return gate !== "mtls" && !token.revoked && Date.parse(token.expiresAt) < Date.now() + TOKEN_RENEWAL_MS;
+}
 
 function validatorRenewalDue(state: CloudflareSetupState): boolean {
-  return cloudflareSetupGate(state) !== "mtls" && !state.verifier.revoked
-    && Date.parse(state.verifier.expiresAt) < Date.now() + VALIDATOR_RENEWAL_MS;
+  return cloudflareTokenDue(cloudflareSetupGate(state), state.verifier);
+}
+
+/**
+ * A failed check that says the gateway is not safe or not working. A client's
+ * lapsed token shuts out that computer alone, so one retired laptop must not
+ * stop the gateway from being checked or shared.
+ */
+function blocksGateway(check: CloudflareSecurityCheck): boolean {
+  return !check.passed && check.id !== "client-expiry";
+}
+
+function clientExpiryCheck(state: CloudflareSetupState): CloudflareSecurityCheck {
+  const lapsed = state.clients.filter(client => !client.revoked && Date.parse(client.expiresAt) <= Date.now());
+  return { id: "client-expiry", label: "Client token expiry", passed: lapsed.length === 0,
+    detail: lapsed.length
+      ? `Expired: ${lapsed.map(client => client.label).join(", ")}. Renew each token to let that computer connect, or revoke it.`
+      : "No issued client token has expired." };
 }
 
 export function cloudflareSetupGate(state: Pick<CloudflareSetupState, "gate">): CloudflareGate {
@@ -248,13 +269,13 @@ export class CloudflareSetupService {
   // Neither proves that a previously observed failure has been repaired.
   private invalidateChecks() {
     this.verifiedChecks = undefined;
-    if (this.checks?.some(check => !check.passed)) return;
+    if (this.checks?.some(blocksGateway)) return;
     this.checks = undefined;
     this.checkedAt = undefined;
   }
 
   private currentChecks() {
-    if (!this.liveRecheckRequired || this.checks?.some(check => !check.passed)) return this.checks;
+    if (!this.liveRecheckRequired || this.checks?.some(blocksGateway)) return this.checks;
     return [...(this.checks ?? []), {
       label: "Live endpoint validation", passed: false,
       detail: "Check the gateway again to confirm HTTPS and WebSocket access before pairing.",
@@ -291,7 +312,12 @@ export class CloudflareSetupService {
         && pending.dnsId === state?.dnsId && pending.deadline === state.dnsCheckAfter ? pending.deadline : undefined,
       connectorRunning: this.deps.connectorRunning(),
       connectorInstalled: await this.deps.connectorInstalled(),
-      clients: state?.clients.map(({ id, label, expiresAt, revoked }) => ({ id, label, expiresAt, revoked })) ?? [],
+      clients: state?.clients.map((client) => ({
+        id: client.id, label: client.label, expiresAt: client.expiresAt, revoked: client.revoked,
+        ...(cloudflareTokenDue(cloudflareSetupGate(state), client) && { renewalDue: true }),
+      })) ?? [],
+      gatewayTokenRenewBy: state && cloudflareSetupGate(state) === "service-token" && validatorRenewalDue(state)
+        ? state.verifier.expiresAt : undefined,
       emails: state?.emails,
       resources: state ? cloudflareSetupResources(state) : undefined,
       checks: this.currentChecks(),
@@ -486,7 +512,7 @@ export class CloudflareSetupService {
 
   requirePhonePairingAllowed() {
     this.requireGatewayEnabled();
-    if (this.currentChecks()?.some(check => !check.passed)) throw new Error("Gateway checks failed. Check the gateway before pairing.");
+    if (this.currentChecks()?.some(blocksGateway)) throw new Error("Gateway checks failed. Check the gateway before pairing.");
   }
 
   private async teamDomain(accountId: string) {
@@ -724,7 +750,7 @@ export class CloudflareSetupService {
     // The audit can backfill the audience and issuer. Publish from that same
     // record so saving the DNS id cannot overwrite the verified metadata.
     const checks = await this.auditState(state, false);
-    if (checks.some((check) => !check.passed)) throw new Error("Cloudflare policy audit failed. DNS was not published; inspect the checks below.");
+    if (checks.some(blocksGateway)) throw new Error("Cloudflare policy audit failed. DNS was not published; inspect the checks below.");
     if (!state.dnsId) {
       if (gate === "oauth") this.requireGatewayEnabled();
       progress?.("Publishing DNS");
@@ -807,10 +833,11 @@ export class CloudflareSetupService {
       state.teamDomain = teamDomain;
       metadataUpdated = true;
     }
-    // The token can be refreshed in Cloudflare too, so its live date wins.
-    const validatorExpiry = gate === "mtls" ? undefined : credentials.find(token => token.id === state.verifier.id)?.expires_at;
-    if (validatorExpiry && Number.isFinite(Date.parse(validatorExpiry)) && validatorExpiry !== state.verifier.expiresAt) {
-      state.verifier = { ...state.verifier, expiresAt: validatorExpiry };
+    // A token can be refreshed in Cloudflare too, so its live date wins.
+    for (const token of gate === "mtls" ? [] : [state.verifier, ...state.clients]) {
+      const live = token.revoked ? undefined : credentials.find(entry => entry.id === token.id)?.expires_at;
+      if (!live || !Number.isFinite(Date.parse(live)) || live === token.expiresAt) continue;
+      token.expiresAt = live;
       metadataUpdated = true;
     }
     if (metadataUpdated) {
@@ -847,6 +874,7 @@ export class CloudflareSetupService {
       // An expired token stays listed, so existing is not enough.
       checks.push({ id: "validator-expiry", label: "Validator token expiry", passed: !(Date.parse(state.verifier.expiresAt) <= Date.now()),
         detail: "The token this gateway checks itself with has not expired." });
+      if (state.clients.some((client) => !client.revoked)) checks.push(clientExpiryCheck(state));
     }
     if (dns) {
       checks.push({ label: "Proxied DNS", passed: dns.length === 1 && dns[0].id === state.dnsId && dns[0].type === "CNAME" && dns[0].proxied && dns[0].content === `${state.tunnelId}.cfargotunnel.com`, detail: "The hostname routes through Cloudflare to this tunnel." });
@@ -864,15 +892,20 @@ export class CloudflareSetupService {
   private async renewValidator(checks: CloudflareSecurityCheck[]): Promise<void> {
     const state = await this.state();
     if (!validatorRenewalDue(state)) return;
-    const renewed = await this.apiClient().request<ServiceTokenResult>(
-      `/accounts/${state.accountId}/access/service_tokens/${state.verifier.id}/refresh`, "POST");
-    if (!renewed?.expires_at || !(Date.parse(renewed.expires_at) > Date.now())) {
-      throw new Error("Cloudflare did not extend the validator token.");
-    }
-    state.verifier = { ...state.verifier, expiresAt: renewed.expires_at };
+    state.verifier = { ...state.verifier, expiresAt: await this.refreshToken(state, state.verifier.id) };
     await this.deps.save(state);
     const expiry = checks.find(check => check.id === "validator-expiry");
     if (expiry) expiry.passed = true;
+  }
+
+  /** Restart a service token's 90 days, returning when it now lapses. */
+  private async refreshToken(state: CloudflareSetupState, id: string): Promise<string> {
+    const renewed = await this.apiClient().request<ServiceTokenResult>(
+      `/accounts/${state.accountId}/access/service_tokens/${id}/refresh`, "POST");
+    if (!renewed?.expires_at || !(Date.parse(renewed.expires_at) > Date.now())) {
+      throw new Error("Cloudflare did not extend the token.");
+    }
+    return renewed.expires_at;
   }
 
   async validate(): Promise<void> {
@@ -881,7 +914,7 @@ export class CloudflareSetupService {
     this.pendingAdmission = undefined;
     this.liveRecheckRequired = true;
     const checks = await this.audit();
-    if (checks.some((check) => !check.passed && check.id !== "validator-expiry")) return;
+    if (checks.some((check) => blocksGateway(check) && check.id !== "validator-expiry")) return;
     try {
       await this.renewValidator(checks);
     } catch (error) {
@@ -930,7 +963,7 @@ export class CloudflareSetupService {
         checks.push({ id: "signin", label: "Sign-in discovery", passed: false, detail: error instanceof Error ? error.message : "Sign-in metadata could not be read." });
       }
     }
-    if (verified && checks.every(check => check.passed)) {
+    if (verified && !checks.some(blocksGateway)) {
       this.verifiedChecks = checks;
       this.liveRecheckRequired = false;
     }
@@ -1038,7 +1071,7 @@ export class CloudflareSetupService {
     }
     this.deps.verifyListener(state.listenPort);
     if (cloudflareSetupGate(state) === "oauth") return state;
-    if ((await this.audit()).some((check) => !check.passed)) throw new Error("Resolve the policy audit before sharing a client setup.");
+    if ((await this.audit()).some(blocksGateway)) throw new Error("Resolve the policy audit before sharing a client setup.");
     return state;
   }
 
@@ -1100,6 +1133,26 @@ export class CloudflareSetupService {
     if (!client.enrollmentId || !this.deps.revokeEnrollment) return false;
     await this.deps.revokeEnrollment(client.enrollmentId);
     return true;
+  }
+
+  /**
+   * Restart one client's 90 days, only when the operator asks: extending every
+   * client would keep a lost computer admitted. Its id and secret stay, so the
+   * computer needs no new setup file. Resolves the client as saved.
+   */
+  async renewClient(id: string): Promise<Client> {
+    const state = await this.state();
+    const client = state.clients.find((entry) => entry.id === id);
+    if (!client) throw new Error("Client credential was not found.");
+    if (client.revoked) throw new Error("This client was revoked. Issue a new client setup instead.");
+    if (cloudflareSetupGate(state) !== "service-token") {
+      throw new Error("A client certificate cannot be renewed. Issue a new client setup instead.");
+    }
+    client.expiresAt = await this.refreshToken(state, client.id);
+    await this.deps.save(state);
+    const expiry = this.checks?.find((check) => check.id === "client-expiry");
+    if (expiry) Object.assign(expiry, clientExpiryCheck(state));
+    return client;
   }
 
   /** Remember which federation invite went out with an issued credential. */

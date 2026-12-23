@@ -853,6 +853,85 @@ describe("Cloudflare service-token admission", () => {
     }
   });
 
+  // Pre-fix, the first example passed the audit: a lapsed token still exists.
+  it("reports every lapsed client and renews only the one the operator names, never a revoked one", async () => {
+    const day = 86_400_000;
+    const days = fc.integer({ min: -400, max: 400 }).filter(value => value !== 0 && value !== 14);
+    const validate = vi.spyOn(boundary, "validateCloudflareBoundary").mockResolvedValue(
+      (["https-auth", "https-anon", "wss-auth", "wss-anon"] as const).map(id => ({ id, label: id, passed: true, detail: "" })));
+    try {
+      await fc.assert(fc.asyncProperty(
+        // `live` is Cloudflare's date, which the saved one can lag.
+        fc.array(fc.record({ live: days, saved: days, revoked: fc.boolean() }), { minLength: 1, maxLength: 4 }),
+        fc.nat(), fc.boolean(),
+        async (clients, pick, refused) => {
+          const h = harness("service-token");
+          await h.connect();
+          await h.provision();
+          const service = `/accounts/${"a".repeat(32)}/access/service_tokens`;
+          const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 120_001);
+          try {
+            const now = Date.now();
+            const at = (offset: number) => new Date(now + offset * day).toISOString();
+            const ids: string[] = [];
+            for (const [index] of clients.entries()) ids.push((await h.service.issue(`Computer ${index}`)).id);
+            for (const [index, { revoked }] of clients.entries()) if (revoked) await h.service.revoke(ids[index]);
+            for (const [index, { live, saved, revoked }] of clients.entries()) {
+              h.state()!.clients[index].expiresAt = at(saved);
+              if (!revoked) h.resources.set(`${service}/${ids[index]}`, { ...h.resources.get(`${service}/${ids[index]}`), expires_at: at(live) });
+            }
+            const lapsed = () => clients.flatMap(({ revoked }, index) =>
+              !revoked && Date.parse(h.state()!.clients[index].expiresAt) <= now ? [`Computer ${index}`] : []);
+            const expiry = async () => (await h.service.status()).checks?.find(check => check.id === "client-expiry");
+
+            h.calls.length = 0;
+            await h.service.validate();
+            // A check reads and reports. It never extends a computer's access.
+            expect(h.calls.filter(call => call.method !== "GET" && !call.path.includes(h.state()!.verifier.id))).toEqual([]);
+            const admitted = clients.some(client => !client.revoked);
+            const reported = await expiry();
+            expect(reported?.passed).toBe(admitted ? !clients.some(client => !client.revoked && client.live < 0) : undefined);
+            for (const name of lapsed()) expect(reported?.detail).toContain(name);
+            // One retired laptop neither fails the gateway nor stops the next client.
+            expect((await h.service.status()).admissionVerified).toBe(true);
+            expect((await h.service.status()).clients.map(client => client.renewalDue ?? false))
+              .toEqual(clients.map(client => !client.revoked && client.live < 14));
+
+            const target = pick % clients.length;
+            const before = h.state()!;
+            if (refused) h.fail("POST", /\/refresh$/, 400);
+            h.calls.length = 0;
+            const renewed = await h.service.renewClient(ids[target]).then(() => true, () => false);
+            const allowed = !clients[target].revoked;
+            expect(renewed).toBe(allowed && !refused);
+            expect(h.calls.map(call => `${call.method} ${call.path}`)).toEqual(allowed ? [`POST ${service}/${ids[target]}/refresh`] : []);
+            // Same id, secret and policy, so that computer needs no new setup file.
+            expect(h.state()).toEqual({ ...before, clients: before.clients.map((client, index) =>
+              index === target && renewed ? { ...client, expiresAt: at(90) } : client) });
+            expect((await expiry())?.passed).toBe(admitted ? lapsed().length === 0 : undefined);
+          } finally {
+            clock.mockRestore();
+          }
+        },
+      ), { numRuns: Number(process.env.MBT_RUNS ?? 20), examples: [
+        [[{ live: -1, saved: 90, revoked: false }], 0, false],
+        [[{ live: -1, saved: -1, revoked: true }], 0, false],
+      ] });
+    } finally {
+      validate.mockRestore();
+    }
+  });
+
+  it("issues a new client while another client's token has lapsed", async () => {
+    const h = harness("service-token");
+    await h.connect();
+    await h.provision();
+    const { id } = await h.service.issue("Retired laptop");
+    const path = `/accounts/${"a".repeat(32)}/access/service_tokens/${id}`;
+    h.resources.set(path, { ...h.resources.get(path), expires_at: "2020-01-01T00:00:00Z" });
+    await expect(h.service.issue("New laptop")).resolves.toMatchObject({ label: "New laptop" });
+  });
+
   it("never uploads a certificate authority", async () => {
     const h = harness("service-token");
     await h.connect();
