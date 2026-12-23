@@ -699,6 +699,7 @@ function buildAllMachinesSidebarExtras(
     allMachinesAttentionReactionFacets: allMachinesNav.attentionReactionFacets,
     allMachinesLensReactionFacets: allMachinesNav.lensReactionFacets,
     allMachinesFilterMatches: allMachinesNav.filterMatches,
+    allMachinesThreadParents: allMachinesNav.threadParents,
     allMachinesPartialCounts: allMachinesNav.hasPartialCounts,
     allMachinesFilterCardNote: allMachinesNav.filterCardNote,
     machineFilter: allMachinesNav.machineFilter,

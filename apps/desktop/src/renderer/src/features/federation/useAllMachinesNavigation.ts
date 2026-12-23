@@ -182,8 +182,13 @@ export function useAllMachinesNavigation(params: {
     const unsub = desktopApi.onAgentEvent((event) => {
       engineRef.current?.onAgentEvent(event);
     });
+    // Binding chips change without an agent event, on this machine only.
+    const unsubBindings = desktopApi.onMessagingBindingsChanged?.(() => {
+      engineRef.current?.onAgentEvent();
+    });
     return () => {
       unsub?.();
+      unsubBindings?.();
     };
   }, [enabled, desktopApi]);
 

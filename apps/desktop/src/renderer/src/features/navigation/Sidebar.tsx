@@ -10,7 +10,6 @@ import {
 } from "../../lib/subthread-launchpads";
 import {
   readNavigationPresentationOrder,
-  type NavigationPresentationEntry,
   type NavigationPresentationOrder,
 } from "./navigation-presentation-order";
 import type { CompactStackMembership } from "@pwragent/shared/stacks/stack-status";
@@ -305,6 +304,7 @@ import {
 } from "./ThreadRowStatus";
 import { SelectedThreadDock } from "./SelectedThreadDock";
 import { isSettledThread } from "./paged-directory-presentation";
+import { buildAllMachinesPresentationOrder } from "./all-machines-presentation-order";
 import { completedStartInAttention } from "./pending-thread-starts";
 import {
   ATTENTION_SCOPE_LABELS,
@@ -637,6 +637,8 @@ type SidebarProps = {
   allMachinesAttentionReactionFacets?: readonly NavigationReactionFacet[];
   allMachinesLensReactionFacets?: readonly NavigationReactionFacet[];
   allMachinesFilterMatches?: { keys: ReadonlySet<string>; total: number; countByKey: ReadonlyMap<string, number> };
+  /** Each loaded thread's loaded parent across machines, loop-free. */
+  allMachinesThreadParents?: ReadonlyMap<string, string>;
   allMachinesPartialCounts?: boolean;
   allMachinesFilterCardNote?: string;
   machineFilter?: NavigationMachineFilter;
@@ -1376,6 +1378,8 @@ type SidebarPageStateCache = {
   allMachines: boolean;
   allMachinesThreads: NavigationThreadSummary[] | undefined;
   allMachinesDirectories: SidebarProps["directories"] | undefined;
+  allMachinesThreadParents: SidebarProps["allMachinesThreadParents"];
+  allMachinesDirectoryFilter: SidebarProps["directoryFilter"];
   browseMode: SidebarProps["browseMode"];
   pinnedGroupShown: boolean;
   rowsByKey: Map<string, NavigationThreadSummary>;
@@ -1388,51 +1392,12 @@ type SidebarPageStateCache = {
   result: SidebarPageStateResult;
 };
 
-/**
- * Synthesize `NavigationPresentationOrder` entries for the All Machines window,
- * which aggregates consolidated directories outside single-owner `pagedNavigation`
- * resources. Without this, `DirectoriesList` receives an empty presentation map
- * and renders zero rows under every expanded project.
- */
-function buildAllMachinesDirectoryOrder(
-  directories: readonly NavigationDirectorySummary[],
-  rowsByKey: ReadonlyMap<string, NavigationThreadSummary>,
-  now: number,
-): NavigationPresentationOrder {
-  const order = new Map<string, NavigationPresentationEntry[]>();
-  for (const directory of directories) {
-    const threadKeys = (directory as { threadKeys?: readonly string[] }).threadKeys;
-    if (!threadKeys || threadKeys.length === 0) continue;
-    const pinnedEntries: NavigationPresentationEntry[] = [];
-    const rootEntries: NavigationPresentationEntry[] = [];
-    const snoozedEntries: NavigationPresentationEntry[] = [];
-    const settledEntries: NavigationPresentationEntry[] = [];
-    for (const key of threadKeys) {
-      const row = rowsByKey.get(key);
-      if (!row) continue;
-      const entry: NavigationPresentationEntry = { key, placement: { kind: "root" } };
-      if (isSettledThread(row)) {
-        settledEntries.push(entry);
-      } else if (isThreadSnoozed(row, now)) {
-        snoozedEntries.push(entry);
-      } else if (isPinnedThread(row)) {
-        pinnedEntries.push(entry);
-      } else {
-        rootEntries.push(entry);
-      }
-    }
-    if (pinnedEntries.length > 0) order.set(`directory-pins:${directory.key}`, pinnedEntries);
-    if (rootEntries.length > 0) order.set(`directory:${directory.key}`, rootEntries);
-    if (snoozedEntries.length > 0) order.set(`directory-snoozed:${directory.key}`, snoozedEntries);
-    if (settledEntries.length > 0) order.set(`directory-settled:${directory.key}`, settledEntries);
-  }
-  return order;
-}
-
 function computeSidebarPageState(params: {
   prev: SidebarPageStateCache | undefined;
   resources: SidebarProps["pagedNavigation"] extends { resources: infer R } | undefined ? R | undefined : undefined;
   isAllMachines: boolean;
+  threadParents: SidebarProps["allMachinesThreadParents"];
+  directoryFilter: SidebarProps["directoryFilter"];
   directories: SidebarProps["directories"];
   threads: NavigationThreadSummary[];
   browseMode: SidebarProps["browseMode"];
@@ -1449,6 +1414,8 @@ function computeSidebarPageState(params: {
     prev,
     resources,
     isAllMachines,
+    threadParents,
+    directoryFilter,
     directories,
     threads,
     browseMode,
@@ -1464,7 +1431,8 @@ function computeSidebarPageState(params: {
   let pagesSame = Boolean(
     prev
     && prev.allMachines === isAllMachines
-    && (!isAllMachines || (prev.allMachinesThreads === threads && prev.allMachinesDirectories === directories))
+    && (!isAllMachines || (prev.allMachinesThreads === threads && prev.allMachinesDirectories === directories
+      && prev.allMachinesThreadParents === threadParents && prev.allMachinesDirectoryFilter === directoryFilter))
     && prev.browseMode === browseMode
     && prev.pinnedGroupShown === pinnedGroupShown
     && prev.rowsByKey === rowsByKey
@@ -1543,7 +1511,14 @@ function computeSidebarPageState(params: {
         || passesNavigationReactionFilter(rowsByKey.get(key)?.reactions, reactionFilter)))
     : scopedKeys;
   const order = isAllMachines && !resources
-    ? buildAllMachinesDirectoryOrder(directories, rowsByKey, snoozeClockNow ?? Date.now())
+    ? buildAllMachinesPresentationOrder({
+        directories,
+        lensKeys: visibleKeys,
+        rowsByKey,
+        threadParents: threadParents ?? NO_THREAD_PARENTS,
+        flatDirectories: normalizeNavigationThreadFilter(directoryFilter) !== undefined,
+        now: snoozeClockNow ?? Date.now(),
+      })
     : readNavigationPresentationOrder(resources ?? new Map());
   const kept = visibleKeys === scopedKeys ? undefined : new Set(visibleKeys);
   const result: SidebarPageStateResult = {
@@ -1560,6 +1535,8 @@ function computeSidebarPageState(params: {
     allMachines: isAllMachines,
     allMachinesThreads: isAllMachines ? threads : undefined,
     allMachinesDirectories: isAllMachines ? directories : undefined,
+    allMachinesThreadParents: threadParents,
+    allMachinesDirectoryFilter: directoryFilter,
     browseMode,
     pinnedGroupShown,
     rowsByKey,
@@ -2179,6 +2156,8 @@ function SidebarContent(props: SidebarProps) {
       prev: resourcePagesRef.current,
       resources: props.pagedNavigation?.resources,
       isAllMachines: props.allMachines === true,
+      threadParents: props.allMachinesThreadParents,
+      directoryFilter: props.directoryFilter,
       directories: props.directories,
       threads: props.threads,
       browseMode: props.browseMode,
@@ -2195,6 +2174,8 @@ function SidebarContent(props: SidebarProps) {
     return next.result;
   }, [
     props.allMachines,
+    props.allMachinesThreadParents,
+    props.directoryFilter,
     props.directories,
     props.threads,
     props.pagedNavigation?.resources,
@@ -5453,8 +5434,9 @@ function SidebarContent(props: SidebarProps) {
                 // All Machines spans multiple owners, so cross-owner pin ranks stay read-only.
                 onReorderThreadPins={directoryFilter || props.allMachines ? undefined
                   : hoverReleasedListHandlers.reorderThreadPins}
+                // A merged tray holds several owners' children and no owner's saved order.
                 onUpdateSubthreadOrder={
-                  hoverReleasedListHandlers.updateSubthreadOrder
+                  props.allMachines ? undefined : hoverReleasedListHandlers.updateSubthreadOrder
                 }
                 onNestThread={hoverReleasedListHandlers.nestThread}
                 onSetSubthreadsCollapsed={
@@ -5521,7 +5503,7 @@ function SidebarContent(props: SidebarProps) {
                   onSelectStartingThread={props.onSelectPendingLaunchpad}
                   onOpenSubthreadDraftContextMenu={openSubthreadDraftMenu}
                   pagedNavigation={revealedPagedNavigation}
-                  resourceIds={listResourceIds}
+                  resourceIds={props.allMachines ? undefined : listResourceIds}
                   presentationOrder={hoverStableSnapshot.value.order}
                   loadedThreads={presentedThreads}
                   approvalRequestThreadKeys={props.approvalRequestThreadKeys}
@@ -5551,7 +5533,7 @@ function SidebarContent(props: SidebarProps) {
                   }
                   onDetachPullRequests={detachPullRequests}
                   onUpdateSubthreadOrder={
-                    hoverReleasedListHandlers.updateSubthreadOrder
+                    props.allMachines ? undefined : hoverReleasedListHandlers.updateSubthreadOrder
                   }
                   onNestThread={hoverReleasedListHandlers.nestThread}
                   onSetSubthreadsCollapsed={
@@ -7137,6 +7119,7 @@ function useLingeringRemoteActiveSignal(count: number): boolean {
 }
 
 const NO_REACTION_FACETS: readonly NavigationReactionFacet[] = [];
+const NO_THREAD_PARENTS: ReadonlyMap<string, string> = new Map();
 
 /**
  * An older owner files a sub-thread under its parent even when the viewer's
