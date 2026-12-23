@@ -76,7 +76,7 @@ Here Anyway**, for example for a tunnel the operator runs.
 
 Several links to one server share one forward per window, also across threads:
 that forward already holds the server's port number here. A link checks that the
-owner still honors a forward from another thread before it uses it. A window's
+owner still honors a forward before it uses it, and otherwise connects again. A window's
 forwards outlive a thread switch, so at the limit of 16 a new link ends the
 forward that a link opened and that has gone unused the longest. It never ends
 one with an open connection, or one from **Forward Port**.

@@ -156,6 +156,8 @@ describe("owner link declarations", () => {
       [owner(), link(80), "1024 to 65535"],
       [owner(), { ...link(port), host: "10.0.0.1" as never }, "loopback"],
       [owner({ threadExists: async () => false }), link(port), "unavailable"],
+      // An archived thread is the reason, whatever its transcript or the port would say.
+      [owner({ threadExists: async () => false, threadNamesPort: async () => false }), link(deadPort), "unavailable"],
     ];
     for (const [services, request, message] of cases) {
       await expect(services.declareLink(request)).rejects.toThrow(message);
@@ -181,15 +183,17 @@ describe("owner link declarations", () => {
 
   it("leaves a declaration the agent makes during the click alone", async () => {
     const port = await listen(createServer());
-    let checks = 0;
+    let searched = false;
     let declared: ThreadService | undefined;
     const services: FederationServices = owner({
       threadExists: async () => {
         // The click has found nothing declared and is about to declare the port.
-        checks += 1;
-        if (checks === 1) declared = await services.advertise(thread, { port, name: "Preview", protocol: "http", ttlSeconds: 60 });
+        const due = searched;
+        searched = false;
+        if (due) declared = await services.advertise(thread, { port, name: "Preview", protocol: "http", ttlSeconds: 60 });
         return true;
       },
+      threadNamesPort: async () => { searched = true; return true; },
     });
     const linked = await services.declareLink({ ...link(port), protocol: "https" });
     expect(declared).toBeDefined();
@@ -293,7 +297,7 @@ describe("opening a link from another machine's thread", () => {
     internals.viewerCapabilitiesFor = () => [FEDERATION_SERVICE_CAPABILITY];
     internals.rpcFor = () => rpc;
     cleanups.push(() => runtime.leaveThreadServices(1));
-    const act = (action: "open_link" | "watch" | "leave", extra: { url?: string; threadId?: string; instanceId?: string } = {}) =>
+    const act = (action: "open_link" | "watch" | "leave" | "connect", extra: { url?: string; serviceId?: string; threadId?: string; instanceId?: string } = {}) =>
       runtime.threadServiceAction(1, { action, viewId: `view-${extra.threadId ?? thread.threadId}`, ...thread, instanceId: "owner", ...extra });
     return { runtime, act };
   }
@@ -351,6 +355,68 @@ describe("opening a link from another machine's thread", () => {
     expect(await (await fetch(urls[0]!)).text()).toBe("benign /");
     await expect(fetch(urls[1]!)).rejects.toThrow();
     expect(await (await fetch(urls[15]!)).text()).toBe("benign /");
+  });
+
+  it("replaces a forward whose lease the owner ended, though its declaration remains", async () => {
+    const port = await page();
+    let allowed = true;
+    const services = owner({ allowForwarding: () => allowed });
+    const { act } = viewer(services);
+    const open = async () => (await act("open_link", { url: `http://localhost:${port}/` })).linkUrl!;
+    await open();
+    // Off and on again: every lease ends, no declaration does.
+    allowed = false;
+    await services.list(thread);
+    allowed = true;
+    expect(await (await fetch(await open())).text()).toBe("benign /");
+  });
+
+  it("counts a forward as used until its last connection ends", async () => {
+    const { act } = viewer(owner());
+    const ports = await Promise.all(Array.from({ length: 17 }, () => page()));
+    const open = async (port: number) => (await act("open_link", { url: `http://localhost:${port}/` })).linkUrl!;
+    const now = vi.spyOn(Date, "now");
+    cleanups.push(() => now.mockRestore());
+    const start = Date.now();
+    let tick = 0;
+    now.mockImplementation(() => start + tick);
+    const first = await open(ports[0]!);
+    const session = connect(Number(new URL(first).port), "127.0.0.1");
+    await once(session, "connect");
+    for (const port of ports.slice(1, 16)) {
+      tick += 1;
+      await open(port);
+    }
+    tick += 1;
+    session.destroy();
+    await once(session, "close");
+    await new Promise<void>((resolve) => setTimeout(resolve, 100));
+    await open(ports[16]!);
+    expect(await (await fetch(first)).text()).toBe("benign /");
+  });
+
+  it("gives a link a live forward when a thread switch ends the Forward Port it joined", async () => {
+    const port = await page();
+    const services = owner();
+    const { act } = viewer(services);
+    const { serviceId } = await services.advertise(thread, { port, name: "Preview", protocol: "http" });
+    await act("watch");
+    const lease = services.lease.bind(services);
+    const held = Promise.withResolvers<void>();
+    const asked = vi.spyOn(services, "lease").mockImplementationOnce(async (...args) => {
+      await held.promise;
+      return await lease(...args);
+    });
+    const forwarded = act("connect", { serviceId });
+    const refused = expect(forwarded).rejects.toThrow("changed thread");
+    await vi.waitFor(() => expect(asked).toHaveBeenCalled());
+    const link = act("open_link", { url: `http://localhost:${port}/` });
+    // The link's own request has answered and it waits for the same forward.
+    await new Promise<void>((resolve) => setTimeout(resolve, 100));
+    await act("leave");
+    held.resolve();
+    await refused;
+    expect(await (await fetch((await link).linkUrl!)).text()).toBe("benign /");
   });
 
   it("keeps serving while the window shows another thread, and ends with the window", async () => {

@@ -124,22 +124,21 @@ export class FederationServiceForwarder {
   async connect(windowId: number, service: ThreadService, rpc: ServiceRpc, options: ConnectOptions = {}): Promise<ServiceForward> {
     const mine = [...this.forwards.values()].filter((entry) => entry.windowId === windowId
       && entry.view.service.ownerInstanceId === service.ownerInstanceId);
-    const existing = mine.find((entry) => entry.view.service.serviceId === service.serviceId);
-    if (existing) {
-      if (!options.fromLink) existing.fromLink = false;
+    // Another thread, or an earlier declaration, can name the same server. Its
+    // forward holds the server's own port number here, so a link shares it.
+    const existing = mine.find(({ view }) => view.service.serviceId === service.serviceId)
+      ?? (options.fromLink ? mine.find(({ view }) => view.service.port === service.port && view.service.address === service.address) : undefined);
+    if (existing && !options.fromLink) {
+      existing.fromLink = false;
       return await this.reuse(existing);
     }
-    if (options.fromLink) {
-      // Another thread, or an earlier declaration, can name the same server. Its
-      // forward holds the server's own port number here, so share it while the
-      // owner still honors it, and give the number up when it does not.
-      const shared = mine.find(({ view }) => view.service.port === service.port && view.service.address === service.address);
-      if (shared) {
-        await shared.ready?.catch(() => undefined);
-        await this.renew(shared);
-        if (this.forwards.has(shared.view.forwardId)) return await this.reuse(shared);
-        return await this.connect(windowId, service, rpc, options);
-      }
+    if (existing) {
+      // The browser opens next, so ask whether the owner still honors the lease,
+      // and whether the click that started the forward kept it.
+      await existing.ready?.catch(() => undefined);
+      await this.renew(existing);
+      if (this.forwards.has(existing.view.forwardId)) return await this.reuse(existing);
+      return await this.connect(windowId, service, rpc, options);
     }
     if (this.forwards.size >= MAX_FORWARDS) {
       const idle = [...this.forwards.values()].filter((entry) => entry.fromLink && entry.view.localPort > 0 && !entry.sockets.size)
@@ -181,6 +180,7 @@ export class FederationServiceForwarder {
       if (forward.abort.signal.aborted || forward.sockets.size >= SERVICE_MAX_PEER_STREAMS) { socket.destroy(); return; }
       forward.sockets.add(socket);
       forward.usedAt = Date.now();
+      socket.once("close", () => { forward.usedAt = Date.now(); });
       void this.startStream(forward, socket, openTcp);
     });
     try {

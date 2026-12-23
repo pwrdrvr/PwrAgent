@@ -183,6 +183,7 @@ export class FederationServices {
       || (host !== "localhost" && host !== "127.0.0.1" && host !== "::1")) {
       throw new Error("Only HTTP and HTTPS links to a loopback port from 1024 to 65535 can be forwarded.");
     }
+    await this.assertThread(thread);
     const existing = serviceForLink({ host, port }, await this.list(thread));
     if (!existing && !await this.options.threadNamesPort?.(thread, port)) {
       throw new Error(`This thread has not mentioned port ${port}. Ask its agent to advertise the port, then use Ports.`);
