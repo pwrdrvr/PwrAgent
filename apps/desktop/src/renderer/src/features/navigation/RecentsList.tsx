@@ -227,7 +227,9 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
     onNestThread: props.onNestThread,
   });
   const presentation = props.presentationOrder ?? readNavigationPresentationOrder(props.pagedNavigation?.resources ?? new Map());
-  const entries = props.pagedNavigation ? (props.resourceIds ?? ["lens"]).flatMap((id) => presentation.get(id) ?? []) : undefined;
+  // All Machines has no owner pages, only the merged order the sidebar built.
+  const merged = !props.pagedNavigation && presentation.has("lens");
+  const entries = props.pagedNavigation || merged ? (props.resourceIds ?? ["lens"]).flatMap((id) => presentation.get(id) ?? []) : undefined;
   const pinnedEntries = props.pagedNavigation && props.pinnedResourceId
     ? presentation.get(props.pinnedResourceId) ?? [] : [];
   const visibleKeys = new Set(props.threads.map(threadSummaryIdentityKey));
@@ -289,6 +291,11 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
     childrenByParentKey.set(parentKey, children);
   }
   const canSetSubthreadsCollapsed = Boolean(props.onSetSubthreadsCollapsed);
+  // A merged list has no child pages to fetch, so a chevron there folds only
+  // the rows it holds, never an owner's count of rows it cannot draw.
+  const mergedChildCount = (thread: NavigationThreadSummary): number | undefined =>
+    merged ? childrenByParentKey.get(threadSummaryIdentityKey(thread))?.length ?? 0 : undefined;
+  const childCountOf = (thread: NavigationThreadSummary): number => mergedChildCount(thread) ?? ordinaryChildCountOf(thread);
   const subthreadDraftParentKeys = new Set((props.startingThreads ?? [])
     .filter(isSubthreadLaunchpadDraft).map((draft) => draft.parentThreadKey));
   // One tray per top-level row, holding its whole descendant subtree in
@@ -301,7 +308,7 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
     readOwnerChildOrder(props.pagedNavigation?.resources ?? new Map(), presentation),
     { draftParentKeys: subthreadDraftParentKeys, isCollapsed: (thread) =>
       isSubthreadSectionCollapsed(thread)
-      && ordinaryChildCountOf(thread) > 0
+      && childCountOf(thread) > 0
       && canFoldSubthreads(thread, canSetSubthreadsCollapsed) });
   const renderedThreadKeys = new Set(topLevelKeys);
   for (const key of topLevelKeys) {
@@ -315,6 +322,7 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
   // without the thread (it is further down the tray), the thread needs a row.
   const trayStillRevealing = (parent: NavigationThreadSummary): boolean => {
     if (isSubthreadSectionCollapsed(parent)) return true;
+    if (merged) return false;
     const resources = subthreadPageResources(parent, props.pagedNavigation?.resources);
     return resources.length === 0 || resources.some((resource) => resource.loading || !resource.state.page);
   };
@@ -393,7 +401,7 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
     // it lands, so the row is already where it will be.
     const startsSubthread = trayEntries.length > children.length;
     const content = subthreadTrayContent({
-      ordinaryChildCount: getSubthreadDisclosureCount(parent, children.length),
+      ordinaryChildCount: getSubthreadDisclosureCount(parent, children.length, mergedChildCount(parent)),
       hasNativeSubAgents: hasParentNativeSubAgents,
       collapsed: subthreadsCollapsed,
       startsSubthread,
@@ -429,7 +437,7 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
           const childKey = threadSummaryIdentityKey(child);
           // A sub-thread with its own sub-threads folds them, as a top-level
           // row does. Native workers keep their own disclosure.
-          const childSubthreadCount = ordinaryChildCountOf(child);
+          const childSubthreadCount = childCountOf(child);
           // Any row in the tray drags to nest it under another row, a sole
           // child or a grandchild too; only direct children also reorder.
           const draggable =
@@ -601,7 +609,7 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
       isSubthreadLaunchpadDraft(entry)
       && (entry.parentThreadKey === key
         || children.some((child) => threadSummaryIdentityKey(child) === entry.parentThreadKey)));
-    const subthreadCount = getSubthreadDisclosureCount(thread, children.length) + (holdsDraft ? 1 : 0);
+    const subthreadCount = getSubthreadDisclosureCount(thread, children.length, mergedChildCount(thread)) + (holdsDraft ? 1 : 0);
     const subthreadsCollapsed = isSubthreadSectionCollapsed(thread) && !holdsDraft;
     const tray = renderSubthreads(thread);
     // `.thread-group` carries no role, so the tray would sit straight inside

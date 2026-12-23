@@ -4,6 +4,7 @@ import type { NavigationPresentationOrder } from "./navigation-presentation-orde
 import { navigationThreadSelectionKey } from "../../lib/navigation-query-state";
 import type { NavigationPresentedThread } from "../../lib/navigation-loaded-rows";
 import type { useBoundedNavigationWindow } from "../../lib/useBoundedNavigationWindow";
+import { buildPresentedDirectoryChildren } from "./all-machines-presentation-order";
 import { buildFilteredDirectoryPresentation, buildPagedDirectoryPresentation, type PagedDirectoryPresentation } from "./paged-directory-presentation";
 import { usePagedDirectoryChildren } from "./usePagedDirectoryChildren";
 import { settledSectionOf, useSettledAutoFold } from "./useSettledAutoFold";
@@ -595,6 +596,12 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
   const pagedChildren = usePagedDirectoryChildren({
     resources: props.pagedNavigation?.resources ?? new Map(), presentationOrder: props.presentationOrder, threadsByKey,
   });
+  // All Machines has no owner pages: its merged order already holds the trays.
+  const presentedChildren = useMemo(
+    () => props.pagedNavigation || !props.presentationOrder ? undefined
+      : buildPresentedDirectoryChildren(props.presentationOrder, threadsByKey),
+    [props.pagedNavigation, props.presentationOrder, threadsByKey],
+  );
   const readDirectoryTrays = useDirectoryTrays();
   const pointerDownSubthread = useSubthreadReorderDrag({
     threadByKey: threadsByKey,
@@ -1605,7 +1612,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
     const expandedThreadModel = !expanded ? EMPTY_EXPANDED_DIRECTORY_THREAD_MODEL
       : threadFilter ? buildFilteredDirectoryPresentation({ directory, presentationOrder: props.presentationOrder,
         resources: props.pagedNavigation?.resources ?? new Map(), threadsByKey, matches: threadFilter.matches })
-      : buildPagedDirectoryPresentation({ directory, selectionAncestry: props.pagedNavigation?.selectionAncestry, presentationOrder: props.presentationOrder, resources: props.pagedNavigation?.resources ?? new Map(), threadsByKey, children: pagedChildren, now: props.snoozeClockNow });
+      : buildPagedDirectoryPresentation({ directory, selectionAncestry: props.pagedNavigation?.selectionAncestry, presentationOrder: props.presentationOrder, resources: props.pagedNavigation?.resources ?? new Map(), threadsByKey, children: presentedChildren ?? pagedChildren, now: props.snoozeClockNow });
     const { childThreadsByParentKey, ownerChildOrder, ordinaryChildCounts } = expandedThreadModel;
     // One tray per top-level row, holding its whole descendant subtree in
     // depth-first order. The owner keys each child under its *true* parent, so

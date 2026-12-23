@@ -5,6 +5,7 @@ import {
   type FederationTarget,
 } from "@pwragent/shared/contracts/federation";
 import {
+  buildThreadIdentityKey,
   NAVIGATION_QUERY_PROTOCOL_VERSION,
   type NavigationAttentionScope,
   type NavigationCounts,
@@ -42,11 +43,20 @@ import {
   reconcileAttentionOrder,
   type AttentionOrderState,
 } from "../navigation/attention-order";
+import { trayChildCount } from "../navigation/paged-directory-presentation";
 import type { AllMachinesPeerDescriptor } from "./AllMachinesControls";
+import { resolveAllMachinesThreadParents } from "./all-machines-thread-parents";
 
 export const PEER_STALE_TIMEOUT_MS = 12_000;
 export const REFRESH_DEBOUNCE_MS = 250;
 export const ALL_MACHINES_DIRECTORY_PAGE_SIZE = 50;
+/** A page that also lists sub-threads: the protocol's largest. */
+export const ALL_MACHINES_TRAY_PAGE_SIZE = 100;
+export const ALL_MACHINES_MAX_TRAY_PAGES = 4;
+/** Sub-thread levels discovered in one load; later loads start from what this one found. */
+export const ALL_MACHINES_MAX_TRAY_ROUNDS = 8;
+/** Owners refuse a directory query with more disclosures. */
+export const ALL_MACHINES_MAX_DISCLOSED_PARENTS = 100;
 export const ALL_MACHINES_LENS_PAGE_SIZE = 50;
 export const ALL_MACHINES_UNFILTERED_DIR_CAP = 25;
 export const ALL_MACHINES_MAX_CONCURRENT_DIR_QUERIES = 6;
@@ -133,6 +143,8 @@ export type AllMachinesEngineSnapshot = {
   directories: ConsolidatedDirectorySummary[];
   consolidatedGroups: ConsolidatedProjectGroup[];
   threads: NavigationThreadSummary[];
+  /** Each loaded thread's loaded parent across machines, loop-free. */
+  threadParents: ReadonlyMap<string, string>;
   ownerCounts: NavigationCounts | undefined;
   attentionReactionFacets: NavigationReactionFacet[];
   lensReactionFacets: NavigationReactionFacet[];
@@ -336,6 +348,27 @@ function canV1DirectoryMatchFilter(
   return true;
 }
 
+/** Whether a project still lacks a disclosed parent's children, or a page's worth of roots. */
+function directoryPageIsShort(
+  entries: NavigationQueryPage["entries"],
+  disclosed: ReadonlySet<string>,
+): boolean {
+  let roots = 0;
+  const loadedChildren = new Map<string, number>();
+  for (const { placement } of entries) {
+    if (placement.kind === "root") {
+      roots += 1;
+      continue;
+    }
+    const parentKey = buildThreadIdentityKey(placement.parent.backend, placement.parent.threadId);
+    loadedChildren.set(parentKey, (loadedChildren.get(parentKey) ?? 0) + 1);
+  }
+  return roots < ALL_MACHINES_DIRECTORY_PAGE_SIZE || entries.some(({ row }) => {
+    const key = buildThreadIdentityKey(row.source, row.id);
+    return disclosed.has(key) && (loadedChildren.get(key) ?? 0) < trayChildCount(row);
+  });
+}
+
 async function runWithConcurrency<T>(
   items: readonly T[],
   limit: number,
@@ -405,6 +438,8 @@ export class AllMachinesNavigationEngine {
   private readonly ownersById = new Map<string, OwnerNavigationState>();
   private readonly lastKnownTotalById = new Map<string, number>();
   private readonly lastSeenAtById = new Map<string, number>();
+  /** Parents whose sub-threads each owner's project page lists, so a refresh needs one read. */
+  private readonly disclosedParents = new Map<string, readonly string[]>();
 
   private cachedSnapshot: AllMachinesEngineSnapshot | undefined;
 
@@ -793,6 +828,59 @@ export class AllMachinesNavigationEngine {
     );
   }
 
+  /**
+   * An owner's unfiltered project rows with every sub-thread.
+   *
+   * An owner lists only root rows until a parent is disclosed, so a project's
+   * first load reads once per level of sub-threads. The parents found are
+   * remembered: later loads disclose them up front and read once. Folded
+   * parents are disclosed too, so folding only hides rows. Were their children
+   * left out, another machine's thread below them would surface as a root.
+   *
+   * Returns undefined when a newer load superseded this one.
+   */
+  private async loadDirectoryRows(
+    owner: QueriedOwnerDescriptor,
+    directoryKey: string,
+    baseReq: (query: NavigationQueryRequest["query"], pageSize: number) => NavigationQueryRequest,
+    isCurrent: () => boolean,
+  ): Promise<NavigationThreadSummary[] | undefined> {
+    const memoryKey = JSON.stringify([owner.instanceId, directoryKey]);
+    let disclosed = this.disclosedParents.get(memoryKey) ?? [];
+    for (let round = 1; ; round += 1) {
+      const request = baseReq(
+        {
+          kind: "directory",
+          directoryKey,
+          settled: "exclude",
+          ...(disclosed.length > 0 ? { disclosedParentThreadKeys: [...disclosed] } : {}),
+        },
+        disclosed.length > 0 ? ALL_MACHINES_TRAY_PAGE_SIZE : ALL_MACHINES_DIRECTORY_PAGE_SIZE,
+      );
+      const entries: NavigationQueryPage["entries"] = [];
+      let cursor: string | undefined;
+      for (let pageCount = 1; ; pageCount += 1) {
+        const page = await this.runQueryWithTimeout(cursor ? { ...request, cursor } : request);
+        if (!isCurrent()) return undefined;
+        entries.push(...page.entries);
+        cursor = page.nextCursor;
+        // Sub-threads share the page with roots, so an older one can fall past
+        // its end. Without disclosures one page is all this window lists.
+        if (!cursor || disclosed.length === 0 || pageCount >= ALL_MACHINES_MAX_TRAY_PAGES
+          || !directoryPageIsShort(entries, new Set(disclosed))) break;
+      }
+      const parents = entries.filter(({ row }) => trayChildCount(row) > 0)
+        .map(({ row }) => buildThreadIdentityKey(row.source, row.id))
+        .slice(0, ALL_MACHINES_MAX_DISCLOSED_PARENTS);
+      this.disclosedParents.set(memoryKey, parents);
+      const known = new Set(disclosed);
+      if (round >= ALL_MACHINES_MAX_TRAY_ROUNDS || parents.every((key) => known.has(key))) {
+        return entries.map((entry) => stampThreadForAllMachines(entry.row, owner));
+      }
+      disclosed = parents;
+    }
+  }
+
   private async loadMissingExpandedDirectories(
     owner: QueriedOwnerDescriptor,
     existing: OwnerNavigationState,
@@ -808,20 +896,19 @@ export class AllMachinesNavigationEngine {
 
     await runWithConcurrency(missingDirs, ALL_MACHINES_MAX_CONCURRENT_DIR_QUERIES, async (dir) => {
       try {
-        const page = await this.runQueryWithTimeout({
+        const rows = await this.loadDirectoryRows(owner, dir.key, (query, pageSize) => ({
           protocol: NAVIGATION_QUERY_PROTOCOL_VERSION,
           inventory: "owner",
           consumer: "main-sidebar",
           ...(owner.federationTarget ? { federationTarget: owner.federationTarget } : {}),
           attentionView: { id: this.attentionViewId, promoteOnTurnEnd },
-          pageSize: ALL_MACHINES_DIRECTORY_PAGE_SIZE,
-          query: { kind: "directory", directoryKey: dir.key, settled: "exclude" },
-        });
-        if (!this.isRunCurrent(owner.instanceId, qEpoch, oGen)) return;
+          pageSize,
+          query,
+        }), () => this.isRunCurrent(owner.instanceId, qEpoch, oGen));
+        if (!rows) return;
         const currentState = this.ownersById.get(owner.instanceId);
         if (!currentState || currentState.queryEpoch !== qEpoch) return;
-        const stamped = page.entries.map((entry) => stampThreadForAllMachines(entry.row, owner));
-        currentState.threadsByDirectoryKey.set(dir.key, stamped);
+        currentState.threadsByDirectoryKey.set(dir.key, rows);
         updated = true;
       } catch {
         // Ignore individual expanded-directory fetch failures; stale state is
@@ -888,6 +975,13 @@ export class AllMachinesNavigationEngine {
           : this.resolveExpandedDirectoriesForOwner(owner, directories);
 
         await runWithConcurrency(dirsToFetch, ALL_MACHINES_MAX_CONCURRENT_DIR_QUERIES, async (dir) => {
+          if (!normalizedFilter) {
+            const rows = await this.loadDirectoryRows(owner, dir.key, baseReq,
+              () => this.isRunCurrent(owner.instanceId, qEpoch, oGen));
+            if (rows) threadsByDirectoryKey.set(dir.key, rows);
+            return;
+          }
+          // A filtered project lists each match as its own row, with no tray.
           const page = await this.runQueryWithTimeout(
             baseReq(
               {
@@ -903,7 +997,7 @@ export class AllMachinesNavigationEngine {
           const stamped = page.entries
             .map((entry) => stampThreadForAllMachines(entry.row, owner))
             .filter((row) =>
-              !normalizedFilter || !wired.viewerFilters
+              !wired.viewerFilters
                 ? true
                 : passesNavigationThreadFilter(row, normalizedFilter),
             );
@@ -1256,6 +1350,7 @@ export class AllMachinesNavigationEngine {
       directories,
       consolidatedGroups,
       threads,
+      threadParents: resolveAllMachinesThreadParents(threads, this.localInfo?.instanceId),
       ownerCounts: activeOwnerStates.length > 0 ? mergedCounts : undefined,
       attentionReactionFacets,
       lensReactionFacets,

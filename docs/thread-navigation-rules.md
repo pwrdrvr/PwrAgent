@@ -69,6 +69,11 @@ Read this before changing thread lenses, Attention membership/order, unread stat
 - Projects are consolidated across machines via `federation-project-consolidation.ts` reusing `federation-project-match.ts` rules (origin `repositoryKey`, shared fetch remotes `repositoryKeys`, fallback `directoryIdentityNames` only when repository metadata is absent without transitive bridging across distinct repositories, plus unified Workspaces and No linked directory groups).
 - Every thread row carries its owning machine chip (`InstanceChip`), and selecting a thread routes detail reads and replies directly to its owning instance without switching windows; remote threads offer `Open in <Machine> window ↗`. Unsent drafts remain window-local and are never federated. Offline peers are omitted from the list with a footer summary; stale peers retain last-known rows and display a status banner in the thread view.
 
+- Sub-threads nest under their parent whichever machine owns each, in every lens (`all-machines-thread-parents.ts`). A thread whose parent is not in the same list is its own row; it is never left out. A filtered Directories stays flat.
+  - A chevron counts only the sub-threads the list draws. An owner's `ordinaryChildCount` also covers settled, other-project, and unloaded children, so it never draws a chevron here.
+  - Links that cross machines can form a loop no owner can see. The loop's oldest thread becomes its root, so every member still shows. Owners' stored links are not changed.
+  - A project's page discloses every parent, folded ones included, so folding only hides rows. A sub-thread's saved order is its owner's; a merged tray sorts newest first and does not reorder.
+
 ### Attention order
 
 - Order Attention by turn, not by activity.

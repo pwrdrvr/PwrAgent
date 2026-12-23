@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
@@ -176,4 +176,91 @@ describe("All Machines Sidebar Directories rendering", () => {
     expect(screen.getByText("Running turn on M4 Mini")).toBeTruthy();
     expect(screen.getByText("Unread review on local Mac")).toBeTruthy();
   });
+
+  const peer = (id: string, instanceId: string) => ({
+    ref: buildFederatedThreadRef({ backend: "codex", instanceId, threadId: id }),
+    instanceLabel: instanceId,
+    peerStatus: "connected" as const,
+  });
+
+  function renderMerged(
+    browseMode: "directories" | "attention" | "inbox",
+    threads: NavigationThreadSummary[],
+    threadParents: ReadonlyMap<string, string>,
+  ) {
+    const key = "consolidated:repo:example";
+    const counts = { total: threads.length, active: 0, unread: 0, review: 0 };
+    const directory: ConsolidatedDirectorySummary = {
+      key, kind: "directory", label: "PwrAgnt", path: "/repo/PwrAgnt", counts,
+      threadKeys: threads.map(threadSummaryIdentityKey), needsAttentionCount: 0,
+      consolidatedGroup: {
+        groupKey: key, kind: "directory", label: "PwrAgnt", repositoryKeys: [], instanceIds: [],
+        hasLocalCheckout: true, members: [], counts, latestActivityAt: 0,
+      },
+    };
+    render(
+      <Sidebar
+        allMachines
+        allMachinesThreadParents={threadParents}
+        backends={[]}
+        browseMode={browseMode}
+        directories={[directory]}
+        directoryIndexReady
+        directoryDisclosure={{
+          previousSelectedItemKeyRef: { current: undefined },
+          handledRevealRequestRef: { current: 0 },
+          expandedByKey: { [key]: true },
+          unpinnedExpandedByKey: {},
+          settledExpandedByKey: {},
+          snoozedExpandedByKey: {},
+          setExpandedByKey: vi.fn(),
+          setUnpinnedExpandedByKey: vi.fn(),
+          setSettledExpandedByKey: vi.fn(),
+          setSnoozedExpandedByKey: vi.fn(),
+        }}
+        inboxThreads={threads}
+        recentThreads={threads}
+        threads={threads}
+        loading={false}
+        selectedItemKey={undefined}
+        onBrowseModeChange={vi.fn()}
+        onCreateThread={vi.fn(async () => undefined)}
+        onOpenLaunchpad={vi.fn(async () => undefined)}
+        onSelectThread={vi.fn()}
+        onSetSubthreadsCollapsed={vi.fn(async () => undefined)}
+      />,
+    );
+  }
+
+  it.each(["directories", "attention", "inbox"] as const)(
+    "draws a chevron in %s only over sub-threads it lists",
+    (browseMode) => {
+      // Both owners count a child; only one child is in this list.
+      const childless = { ...makeThread("childless", "Counts a settled child"), ordinaryChildCount: 1 };
+      const parent = { ...makeThread("parent", "Local parent"), ordinaryChildCount: 0 };
+      const child = makeThread("child", "Child on M2", {
+        parentThreadId: "parent", parentThreadBackend: "codex", parentThreadInstanceId: "local",
+        federation: peer("child", "peer-m2"),
+      });
+      renderMerged(browseMode, [childless, parent, child],
+        new Map([[threadSummaryIdentityKey(child), threadSummaryIdentityKey(parent)]]));
+
+      expect(screen.queryByRole("button", { name: /sub-threads for Counts a settled child/ })).toBeNull();
+      expect(screen.getByRole("button", { name: "Collapse sub-threads for Local parent" })).toBeTruthy();
+      const tray = screen.getByRole("list", { name: "Sub-threads of Local parent" });
+      expect(within(tray).getByText("Child on M2")).toBeTruthy();
+      expect(screen.getAllByText("Child on M2")).toHaveLength(1);
+    },
+  );
+
+  it.each(["directories", "attention", "inbox"] as const)(
+    "lists a sub-thread in %s as its own row when its parent is not loaded",
+    (browseMode) => {
+      const orphan = makeThread("orphan", "Child of an offline parent", {
+        parentThreadId: "elsewhere", parentThreadBackend: "codex", parentThreadInstanceId: "peer-off",
+      });
+      renderMerged(browseMode, [orphan], new Map());
+      expect(screen.getByText("Child of an offline parent")).toBeTruthy();
+    },
+  );
 });
