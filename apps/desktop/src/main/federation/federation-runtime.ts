@@ -3,6 +3,7 @@ import { OwnerDirectory, type DirectoryRow, type DirectorySink } from "@pwragent
 import { directorySummary } from "./pwf3-directory";
 import { LegacyDirectoryReceivers, type LegacyPeer, directoryDelta, directoryPage as FEDERATION_PEER_DIRECTORY_PAGE_METHOD } from "./legacy-directory";
 import type { PeerDirectoryEntry } from "@pwragent/shared/contracts/pwf3-domain";
+import type { LinkOpen } from "@pwragent/shared/contracts/pwf3-registry";
 import { TranscriptDelivery } from "./transcript-delivery";
 import { FederationCoordinator, type OwnerEngineProvider } from "./federation-coordinator";
 import { LegacyV2Engine } from "./legacy-thread-engine";
@@ -197,10 +198,12 @@ import {
 } from "@pwragent/shared/contracts/federation-services";
 import { FederationServices, registerFederationServices, SERVICE_METHOD_CAPABILITIES, serviceThread } from "./federation-services";
 import {
-  forwardedLinkUrl, parseServiceLink, SERVICE_MIN_PORT, serviceForLink, threadNamesLoopbackPort,
+  forwardedLinkUrl, parseServiceLink, SERVICE_MIN_PORT, serviceForLink, threadNamesLoopbackPort, type ServiceLink,
 } from "./federation-service-links";
 import { FederationServiceForwarder } from "./federation-service-forwarder";
 import { ThreadServers, THREAD_SERVER_SCAN_MS } from "./thread-servers";
+import type { PhoneLinkTarget } from "./connect-links";
+import { SERVICE_LEASE_MS } from "./federation-service-socket";
 import { serviceDataEnvelope } from "./federation-service-stream";
 import { pullDesktopMarkdown, FederationFilePullReader, FILE_PULL_MARKDOWN_METHOD, FILE_RESOLVE_TRANSCRIPT_METHOD, readFederatedAcpSkills, resolveFilePullThread } from "./federation-file-pull";
 import type {
@@ -273,6 +276,8 @@ import {
 } from "../app-server/subthread-order-actions";
 import type { ReadQueuedTurnRequest, ReadQueuedTurnResponse } from "@pwragent/shared/contracts/agent";
 import { randomBytes, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { Socket } from "node:net";
 import { hostname } from "node:os";
 import path from "node:path";
 import type {
@@ -1533,6 +1538,9 @@ type ServiceView = {
   /** The remote owner's last answer; `found` is undefined when it cannot tell. */
   servers?: { at: number; found?: ThreadServer[] };
 };
+
+/** Prefixes a paired phone's lease on a port of this machine. No Federation peer has this name. */
+const PHONE_PEER = "phone:";
 
 /** Covers the owner's transcript search and its probe of the port. */
 const SERVICE_LINK_TIMEOUT_MS = 20_000;
@@ -4959,6 +4967,7 @@ export class DesktopFederationRuntime {
     const inbound = serviceHolders.map(({ serviceId, holders }) => ({
       serviceId,
       peerLabels: holders.map((peerId) => {
+        if (peerId.startsWith(PHONE_PEER)) return "iPhone";
         const peer = peersById?.get(peerId);
         return peer?.shortLabel ?? peer?.label ?? "Federation peer";
       }),
@@ -5036,6 +5045,13 @@ export class DesktopFederationRuntime {
       // Another profile on this machine shares its loopback.
       return { services: [], forwards: [], linkUrl: url };
     }
+    const { service, forward } = await this.forwardLink(windowId, thread, instanceId, link);
+    return { services: [service], forwards: [forward], linkUrl: forwardedLinkUrl(url, forward.localPort) };
+  }
+
+  /** Ask the owner to declare the port a link names, and forward it to `windowId`. */
+  private async forwardLink(windowId: number, thread: ServiceThread, instanceId: string, link: ServiceLink) {
+    const peer = this.visiblePeers().find((candidate) => candidate.id === instanceId);
     if (link.port < SERVICE_MIN_PORT) throw new Error(`Port ${link.port} cannot be forwarded. Ports start at ${SERVICE_MIN_PORT}.`);
     if (peer?.status !== "connected") throw new Error("The machine that runs this thread is not connected.");
     if (!this.viewerCapabilitiesFor(instanceId, peer).includes(FEDERATION_SERVICE_CAPABILITY)) {
@@ -5064,8 +5080,74 @@ export class DesktopFederationRuntime {
       || service.threadId !== thread.threadId || service.port !== link.port) {
       throw new Error("Invalid service declaration from owner.");
     }
-    const forward = await this.connectService(windowId, service, rpc, peer, true);
-    return { services: [service], forwards: [forward], linkUrl: forwardedLinkUrl(url, forward.localPort) };
+    return { service, forward: await this.connectService(windowId, service, rpc, peer, true) };
+  }
+
+  /** Phones have no window. Each page gets its own number, below any window's. */
+  private phoneLinks = 0;
+
+  /**
+   * The port behind a localhost link that a phone paired here tapped. This
+   * machine leases its own port as it does to a peer, and forwards another
+   * owner's as its own viewer would, so each owner's rules decide.
+   */
+  async openPhoneLink(device: string, request: LinkOpen, signal: AbortSignal): Promise<PhoneLinkTarget> {
+    const thread = serviceThread(request.thread);
+    const { protocol, host, port, owner } = request;
+    const link: ServiceLink = { protocol, host, port };
+    if (owner !== undefined && owner !== this.ensureLocalInstanceId()) {
+      const windowId = --this.phoneLinks;
+      const close = () => this.serviceForwarder.leave(windowId);
+      try {
+        const { forward } = await this.forwardLink(windowId, thread, owner, link);
+        signal.throwIfAborted();
+        return {
+          close,
+          check: () => {
+            if (!this.serviceForwarder.list(windowId, owner, thread).length) throw new Error("The computer that runs this thread stopped forwarding the port.");
+          },
+          connect: async () => {
+            const socket = new Socket({ allowHalfOpen: true });
+            socket.on("error", () => {});
+            socket.connect(forward.localPort, "127.0.0.1");
+            await once(socket, "connect");
+            return { socket, touch() {}, close: () => { socket.destroy(); } };
+          },
+        };
+      } catch (error) {
+        close();
+        throw error;
+      }
+    }
+    const services = this.threadServices();
+    const peerId = PHONE_PEER + device;
+    const service = await services.declareLink({ ...thread, ...link });
+    const { leaseId } = await services.lease(peerId, thread, service.serviceId);
+    const renewal = setInterval(() => {
+      try { services.renew(peerId, leaseId); }
+      catch { clearInterval(renewal); }
+    }, SERVICE_LEASE_MS / 3);
+    renewal.unref();
+    const close = () => {
+      clearInterval(renewal);
+      services.release(peerId, leaseId);
+    };
+    if (signal.aborted) {
+      close();
+      signal.throwIfAborted();
+    }
+    return {
+      close,
+      check: () => {
+        if (!services.ownsLease(peerId, leaseId, service.serviceId, service.port)) {
+          throw new Error("The computer that runs this thread stopped forwarding the port.");
+        }
+      },
+      connect: async () => {
+        const { socket, check, close } = await services.openRaw(peerId, leaseId, service.port);
+        return { socket, touch: check, close };
+      },
+    };
   }
 
   receiverPermissions(config = getDesktopSettingsService().readFederationConfig()) {

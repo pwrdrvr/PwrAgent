@@ -21,6 +21,8 @@ CONNECT v6 changes no descriptor, so the fingerprints stay the same. Only the ph
 
 CONNECT v7 adds the optional `version` suffix to the dashboard subscription. The routed operations keep their descriptors. A phone, gateway or owner on v6 or lower never sends or receives it, and [the threads oracle](../../../apps/desktop/src/main/__tests__/connect-threads.oracle.test.ts) checks that no action reaches such an owner.
 
+CONNECT v8 adds the `connect.link` family: `open`, `pull`, `push` and `close`. Its four signatures are pinned with the extensions, and the test keeps them apart from the published entries. Only a phone and its verified ingress offer v8, so no desktop link carries it. [The link tests](../../../apps/desktop/src/main/__tests__/connect-links.test.ts) run the current phone client over a real session, and against a v7 gateway.
+
 ## Executable examples
 
 The [application JSON](../../shared/src/contracts/pwf3-golden-vectors.json) holds 39 valid and 13 invalid or denied examples. Vitest checks the production TypeScript encoder, the shared schema codec, the desktop history projection and two Python producers. The application Python script constructs integer maps and expected errors from fixed inputs, including dispatch hash inputs, independently of JSON field order and the live registry. Swift decodes the same bytes, maps the expected names to explicit positions and checks the negative rules against their positive controls. Run Swift separately on a Swift host. The iOS application uses a TypeScript client behind a Swift shell. The standalone reader does not exercise that app.

@@ -50,7 +50,7 @@ export async function connectPhone(gateway: Gateway, reads: ConnectReads, scopes
     id: gateway.id, label: "Gateway", key: Buffer.from(gateway.identity.key).toString("base64url"),
     hostname: "gateway.example.com", protocol: 3, provisioned: true,
   }, {
-    socket, key: user.key, dashboard: true,
+    socket, key: user.key,
     sign: async data => sign(null, Buffer.from(data), user.privateKey),
   }, abort.signal, changed, closed);
   // The phone is ready before the gateway has read its role frame.

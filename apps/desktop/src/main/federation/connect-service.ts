@@ -358,6 +358,14 @@ class ManagedConnect {
           ? runtime.connectBridge.remainingSummaryOwners(owners) : undefined,
         setEventSubscriptions: (id, subscriptions) => runtime.setEventSubscriptions(id, subscriptions),
       },
+      links: {
+        allows: (session, owner) => {
+          if (owner === undefined) return (session.scopes & 7n) === 7n;
+          const threads = runtime.connectBridge.ownerThreads(session, owner);
+          return typeof threads !== "string" && (threads.grant & 7) === 7;
+        },
+        open: (device, link, abort) => runtime.openPhoneLink(device, link, abort),
+      },
       ...connectOwnerPort(registry, runtime),
     });
     const identity = Pwf3IdentityKeyStore.fromPem(record.host, record.privateKeyPem);

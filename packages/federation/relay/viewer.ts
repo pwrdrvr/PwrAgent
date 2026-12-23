@@ -6,7 +6,7 @@ import { replayCursor, replayDecision, reset, sessionRole, type ReplayCursor, va
 import { decodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { check, decodeCbor, encodeBytes } from "../src/pwf3/cbor-values";
 import { connectKey, hostId } from "../src/connect";
-import { connectActionsVersion, connectCallVersion } from "../src/pwf3-transport/connect-route";
+import { connectActionsVersion, connectCallVersion, connectLinkVersion } from "../src/pwf3-transport/connect-route";
 
 export interface Machine {
   id: string;
@@ -220,7 +220,6 @@ export interface PhoneIdentity {
   key: Uint8Array;
   sign(data: Uint8Array): Promise<Uint8Array>;
   pairingNonce?: string;
-  dashboard?: boolean;
 }
 
 export type DashboardListener = {
@@ -238,7 +237,8 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
   const nonce = crypto.getRandomValues(new Uint8Array(32));
   const offered = "sign" in identity ? 5 : 2;
   const offeredTodos = "sign" in identity ? 1 : 0;
-  const gateway = "sign" in identity && identity.dashboard && !identity.pairingNonce ? 7 : 0;
+  // A thread of the paired computer needs CONNECT too, to open its localhost links.
+  const gateway = "sign" in identity && !identity.pairingNonce ? connectLinkVersion : 0;
   const profiles = (navigation: number, todosVer: number, routes: number) => {
     const entries: [number, number][] = [[1, navigation], [2, 1]];
     if (todosVer) entries.push([3, todosVer]);
@@ -389,7 +389,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
   let established = false;
   let stopped = false;
   let keys: Awaited<ReturnType<typeof handshake.accept>> | undefined;
-  let feedCredit = 0, stream = 0, waiting = 0, outbound = 0;
+  let feedCredit = 0, stream = 0, waiting = 0, outbound = 0, linking = 0;
   let sending = Promise.resolve(), receiving = Promise.resolve();
   let partial = new Uint8Array();
   const pending = new Map<number, (reply?: Fields, error?: Error) => void>();
@@ -666,6 +666,8 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     get routing() { return !!keys && keys.routes >= 5; },
     // Whether it can also carry to-dos, new threads and review checks.
     get actions() { return !!keys && keys.routes >= connectActionsVersion; },
+    // Whether it can carry the pages behind localhost links.
+    get links() { return !!keys && keys.routes >= connectLinkVersion; },
     get dashboard() { return !!keys && keys.routes >= 3 && keys.navigation >= 3 && (keys.scopes & 3) === 3; },
     closeDashboard() {
       if (!dashboard) return;
@@ -771,7 +773,10 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     // a destination and a ceiling. Both authorize this phone on every call.
     read(method: string, params: Fields, owner?: string) {
       return new Promise<Fields>((resolve, reject) => {
-        check(!stopped && pending.size < 8);
+        // A page's own calls are few and one always waits. They take no slot
+        // from reads, and a full set of reads never breaks the page.
+        const link = method === "connect.link";
+        check(!stopped && (link ? linking < 4 : pending.size - linking < 8));
         check(!owner || caller && keys && keys.routes >= (connectCallVersion(method, params) ?? Infinity));
         const via = (scopes: number) => owner ? tuple(owner, [caller!], scopes) : undefined;
         validatePwf3Request(method, params);
@@ -790,9 +795,10 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         const id = ++stream;
         const dispatch = method === "command.dispatch";
         const command = dispatch || method === "command.receipt";
-        const deadline = dispatch && "sign" in pair ? 30000 : 10000;
+        // Opening a link searches the thread for its port on the owner.
+        const deadline = (dispatch && "sign" in pair) || (link && params.get(1) === "open") ? 30000 : 10000;
         // Another owner can stall on any call. That never ends this session.
-        const phoneRpc = "sign" in pair && (method === "collection.read" || method === "thread.history" || dispatch || !!owner);
+        const phoneRpc = "sign" in pair && (method === "collection.read" || method === "thread.history" || dispatch || link || !!owner);
         // Session can abort a read or command silently at its deadline. Allow an error
         // to cross the wire, then cancel just this RPC and probe liveness
         // separately. Concurrent timeouts share one outstanding PING.
@@ -805,8 +811,10 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
             checkLiveness(20000);
           } catch { close(); }
         }, deadline + 5000) : setTimeout(close, deadline);
+        if (link) linking++;
         pending.set(id, (reply, error) => {
           clearTimeout(timeout);
+          if (link) linking--;
           pending.delete(id);
           if (!reply) return reject(error ?? new Error("Disconnected"));
           try {

@@ -5,6 +5,7 @@ import {
 } from "../../packages/federation/relay/viewer";
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
 import type { OpenReview, ReviewLink } from "./forge-links";
+import { LinkPage, loopbackLink, type LoopbackLink } from "./links";
 import { messageArticle } from "./transcript";
 import { composerCap, grow, pillLabel, receiptLine, SEND_ARC, SEND_ARROW, sendBlocker, type Icon, type Tone } from "./composer";
 import { connectKey, hostId } from "../../packages/federation/src/connect";
@@ -27,6 +28,12 @@ declare global {
     webkit: { messageHandlers: { phone: { postMessage(body: Record<string, string>): Promise<string> } } };
     pairPhone(url: string): Promise<void>;
     storageAvailable(): void;
+    /** Swift's side of an open localhost page. */
+    localhostPage: {
+      receive(id: string, stream: number, data: string, end: boolean): Promise<void>;
+      reset(id: string, stream: number): void;
+      closed(id: string): void;
+    };
   }
 }
 
@@ -36,6 +43,31 @@ function vault(action: string, slot: string, data = "") {
 
 const from64 = (data: string) => Uint8Array.from(atob(data), character => character.charCodeAt(0));
 const to64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes));
+// The one page open behind a localhost link. Swift numbers its connections
+// and shows it over this client, which carries their bytes.
+let localhost: { id: string; page: LinkPage } | undefined;
+window.localhostPage = {
+  receive: async (id, stream, data, end) => {
+    if (localhost?.id === id) await localhost.page.receive(stream, data ? from64(data) : undefined, end);
+  },
+  reset(id, stream) { if (localhost?.id === id) localhost.page.reset(stream); },
+  closed(id) {
+    if (localhost?.id !== id) return;
+    localhost.page.close();
+    localhost = undefined;
+  },
+};
+function localhostPage(page: string, id: string, extra: Record<string, string> = {}) {
+  return window.webkit.messageHandlers.phone.postMessage({ page, id, ...extra });
+}
+function closeLocalhost() {
+  if (!localhost) return;
+  const { id, page } = localhost;
+  localhost = undefined;
+  page.close();
+  void localhostPage("close", id).catch(() => {});
+}
+
 // Only Swift can open the protected WebSocket. PWF3 records cross this
 // bridge in order, with one outstanding receive and a bounded send queue.
 class PhoneSocket extends EventTarget implements ViewerSocket {
@@ -1999,7 +2031,6 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
       if (signal.aborted) return;
       if (!await socket.open(false)) return offline("Sign in");
       const viewer = await openViewer(host, {
-        dashboard: true,
         socket, key: from64(key), sign: async data => from64(await vault("sign", host.id, to64(data))),
       }, signal, changed, reason => offline(accessDenied(reason) ? "Access removed" : "Offline"), scopes => {
         if ((scopes & 3) !== 3) offline("Access removed");
@@ -2734,6 +2765,95 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   }
   signal.addEventListener("abort", dismissReview, { once: true });
 
+  // Why this iPhone cannot open a localhost link right now, starting with
+  // what no change of settings would fix.
+  function linkBlocked(link: LoopbackLink) {
+    if (link.port < 1024) return "Port " + link.port + " cannot open here. Ports start at 1024.";
+    if (!viewer) return displayName(host) + " is not connected. Try again when it reconnects.";
+    if ((viewer.scopes & 7) !== 7) return "This iPhone is paired as read only. Pair it with " + displayName(host) + " again and allow sending to open pages.";
+    if (!viewer.links) return "Update PwrAgent on " + displayName(host) + " to open localhost links on this iPhone.";
+    if (remote && (refused || ((access ?? 0) & 7) !== 7)) return named() + " does not let this iPhone send, so its pages cannot open here.";
+  }
+
+  let linkSheet: HTMLDialogElement | undefined;
+  const dismissLink = () => linkSheet?.close();
+  signal.addEventListener("abort", () => {
+    detailContent.removeEventListener("click", openLocalhost);
+    dismissLink();
+    closeLocalhost();
+  }, { once: true });
+  const openLocalhost = (event: Event) => {
+    const trigger = (event.target as Element).closest<HTMLElement>("button[data-localhost]");
+    const link = trigger && loopbackLink(trigger.dataset.localhost!);
+    if (!link || linkSheet || localhost || !selected || signal.aborted) return;
+    const thread = selected;
+    const sheet = linkSheet = element("dialog", "", "forge-sheet");
+    const current = () => linkSheet === sheet && !signal.aborted;
+    sheet.tabIndex = -1;
+    sheet.setAttribute("aria-labelledby", "localhost-title");
+    const grabber = element("div", "", "sheet-grabber");
+    grabber.setAttribute("aria-hidden", "true");
+    const heading = element("h2", new URL(link.url).host);
+    heading.id = "localhost-title";
+    const header = element("div", "", "row");
+    header.append(heading, button("Done", dismissLink, "sheet-done"));
+    const state = element("p", "");
+    state.setAttribute("role", "status");
+    const again = button("Try again", () => void open());
+    sheet.append(grabber, header, state, again);
+    bindSheetDismiss(sheet, { signal });
+    sheet.onclose = () => {
+      if (linkSheet === sheet) linkSheet = undefined;
+      sheet.remove();
+      if (!signal.aborted && trigger!.isConnected) trigger!.focus({ preventScroll: true });
+    };
+    const open = async () => {
+      const blocked = linkBlocked(link);
+      const session = viewer;
+      again.hidden = true;
+      if (blocked || !session) {
+        state.textContent = blocked!;
+        // Only a lost connection can mend while this sheet is open.
+        again.hidden = !!session;
+        return;
+      }
+      state.textContent = "Opening from " + named() + "…";
+      const call = (params: ReturnType<typeof tuple>) => session.read("connect.link", params);
+      try {
+        const opened = await call(tuple("open", tuple(thread.id, thread.backend), link.protocol, link.host, link.port, remote));
+        const number = opened.get(1) as number;
+        if (!current()) return void call(tuple("close", number)).catch(() => {});
+        const id = crypto.randomUUID();
+        const native = (action: string) => (stream: number) => localhostPage(action, id, { stream: String(stream) });
+        const page = new LinkPage(call, number, {
+          write: (stream, data) => localhostPage("write", id, { stream: String(stream), data: to64(data) }),
+          end: native("end"), reset: native("reset"),
+        }, error => {
+          // Keep the page's sheet up and say why it stopped. Done closes it.
+          const message = error instanceof ReadError && error.detail
+            || "The connection to " + named() + " ended. Tap the link again to reopen the page.";
+          void localhostPage("fail", id, { message }).catch(() => {});
+        });
+        localhost = { id, page };
+        try {
+          await localhostPage("open", id, { url: link.url, computer: named() });
+        } catch {
+          closeLocalhost();
+          throw new ReadError(WireErrorCode.ERR_INVALID_REQUEST, "This iPhone could not open the page.");
+        }
+        dismissLink();
+      } catch (error) {
+        if (!current()) return;
+        state.textContent = error instanceof ReadError && error.detail || "Couldn’t open this page.";
+        again.hidden = false;
+      }
+    };
+    document.body.append(sheet);
+    openModalDialog(sheet);
+    void open();
+  };
+  detailContent.addEventListener("click", openLocalhost);
+
   const openReview: OpenReview = (link, url, trigger) => {
     const session = viewer;
     if (reviewSheet || !session || !selected || signal.aborted || !detailContent.contains(trigger)) return;
@@ -3258,7 +3378,6 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       const identity: PhoneIdentity = {
         socket,
         key: from64(key),
-        ...(remote && { dashboard: true }),
         sign: async data => from64(await vault("sign", host.id, to64(data))),
         pairingNonce: attempts++ % 4 === 0 ? pairing?.nonce : undefined,
       };

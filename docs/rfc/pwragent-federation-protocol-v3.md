@@ -630,7 +630,7 @@ T3Code's `orchestrationV2.ts`, `rpc.ts` and `orchestrationV2ShellWire.ts` demons
 | 10 REALTIME_PTY | 7 for relay or rebind | 64 | Q, D, `relay.pty` | R→O via optional G | §8.8 terminal control and Lane 4 |
 | 11 REALTIME_TCP | 7 for relay | 128 | Q, D, `relay.tcp` | R→O via optional G | §8.8 service lease and Lane 4 |
 | 12 RESOURCE_CHECKOUTS | — | 1024 | Q, D | R→O | authority v2 state / allocation and generation |
-| 13 CONNECT | — | 3, 7 or 15 within current grants | v2 Lanes 2–3, v3 conditional owner head reads, v5 routed thread access, v6 removal of one owner’s dashboard rows (phone ingress only), v7 routed actions | client↔gateway↔owner | trusted dashboard and thread access (§11.3.2) |
+| 13 CONNECT | — | 3, 7 or 15 within current grants | v2 Lanes 2–3, v3 conditional owner head reads, v5 routed thread access, v6 removal of one owner’s dashboard rows (phone ingress only), v7 routed actions, v8 localhost pages (phone ingress only) | client↔gateway↔owner | trusted dashboard and thread access (§11.3.2) |
 | 1 NAVIGATION + admin policy | — | 4096 | Q, D | R→O/G | host, peer and Outpost administration, including shutdown and update snapshots |
 
 Every collection additionally requires profile 1. Bit 2 gates RangeUnchanged and Delta for all collections. Without it return Page or Unchanged. Require bit 5 for cancellable operations and propagate RPC_CANCEL with the original route. Composite operations require the union of prerequisites, e.g. Git write for a Factory PR, profile 2 v2 and blob-write for attached files, transcript access for transcript media. Preserve stricter operation-specific policy. The table assigns **new** native semantics to existing numbers. No grant is inferred from a legacy capability.
@@ -1332,6 +1332,21 @@ Use at most four concurrent upstream reads, 32 owners per view and eight retaine
 **Direct-leg resume.** The initial head read establishes a fresh random epoch for this device and page limit. Continuations report the same stream position and never advance the live head. A new head read replaces that view. Track invalidations between the read and SUB_OPEN and while detached. A reconnect may present the applied cursor before any new read. The one-shot owner leg provides no standing authorization, so revalidate remote contributors with a fresh authorized head read before reattachment. Suppress unchanged results on the phone link. Never reissue delegated reads during grace without an attached phone. If a contributor disappears, discard all replay history before publishing further rows, then publish its removal (CONNECT ≥6) or reset (§8.2.1). While the phone is detached, only record the departure. A cursor older than it expires. If the phone's own binding changes, reset. A refused or expired view cannot be revived by a late completion.
 
 The comparison with T3 Code's `shell.ts`, `steadyShells.ts`, `ShellStream.ts` and mobile wakeups informs applied-sequence recovery, bounded replay and retained visible rows. Here the bounded merge lives at the gateway. Its epoch belongs to this view and never replaces an owner's own cursor.
+
+**Localhost pages (CONNECT ≥8, verified phone ingress).** A loopback link in a thread names a port on the thread's owner. A phone has no Lane 4, so the TCP streams behind the page travel in unary Lane 2 calls to its gateway. The method is `connect.link` (mask 7, no route):
+
+| Tag | Params | Result |
+| --- | --- | --- |
+| `open` | thread, `http` or `https`, loopback host, port 1024–65535, optional owner (absent: the gateway) | `{link: u32}` |
+| `pull` | link | up to 64 stream changes and 128 KiB; waits up to 8 seconds for the first |
+| `push` | link, up to 64 stream changes | empty |
+| `close` | link | empty |
+
+A stream change is `{stream: u32, data?: bstr 1–32768, end?, reset?, hold?}`. The phone numbers streams upward from 1, and the first change to a new number opens a TCP connection. `end` is a FIN in one direction, `reset` drops the stream, and `hold` asks the receiver to stop or resume sending on that stream alone. A phone keeps one `pull` waiting and one `push` in flight per link.
+
+* *Authority.* `open` grants nothing by itself. The gateway declares and leases the port with the `services.v1` checks that a desktop viewer gets: the thread names the port, and its owner has Allow port forwarding on. For another owner the gateway is the viewer, so that owner sees the gateway's lease. The phone also needs its pairing's send grant, and access 7 to a remote owner. All of this is checked again on every call. Losing any of it ends the link with a reason.
+* *Lifetime.* A link belongs to one session and is never resumed. It ends on `close`, when the session ends, or after 45 seconds without a call. A phone may hold two.
+* *Versions.* No owner leg changes. Desktop links stay on v7, and a gateway on v8 opens pages from any owner that can forward a port to it.
 
 ### 11.4 Graph acceptance gate
 

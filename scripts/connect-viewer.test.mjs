@@ -56,6 +56,9 @@ async function handshake(grantReduced, navigation = 4) {
   expect(init.features).toBe(0x120n);
   expect(init.profiles.get(1)).toBe(5);
   expect(init.profiles.get(3)).toBe(1);
+  // Every view of a paired computer offers CONNECT. A thread view that did not
+  // told the reader to update a current computer to open its localhost links.
+  expect(init.profiles.get(13)).toBe(8);
   expect(init.pq).toBeUndefined();
   const server = respond(host, init, { ...init, profiles: new Map([[1, navigation], [2, 1]]) });
   deliver(encodeServerAccept(server.reply));
@@ -124,9 +127,9 @@ it.each([1, 5, 20])("resumes the encrypted phone dashboard with %i contributors 
       pause() {}, resume() {}, close() {},
     }, phoneOptions(options, pins, true));
     session.signal.addEventListener("abort", () => reads.closed(session));
-    const viewer = await openViewer(machine, { socket, key: device.key, sign: async data => device.sign(data),
-      dashboard: true }, life.signal, () => {}, () => {});
+    const viewer = await openViewer(machine, { socket, key: device.key, sign: async data => device.sign(data) }, life.signal, () => {}, () => {});
     expect(viewer.dashboard).toBe(true);
+    expect(viewer.links).toBe(true);
     expect(viewer.scopes).toBe(3);
     return viewer;
   }
