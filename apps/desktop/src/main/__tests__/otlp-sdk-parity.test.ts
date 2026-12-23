@@ -1,3 +1,4 @@
+import { diag } from "@opentelemetry/api";
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -228,6 +229,7 @@ describe("OpenTelemetry JS SDK OTLP parity", () => {
 
   it("accounts for HTTP 200 OTLP partialSuccess without retrying accepted batches or leaking collector text", async () => {
     let calls = 0;
+    const diagWarn = vi.spyOn(diag, "warn");
     const exporter = new Pwf3OtlpExporter({
       endpoint,
       fetchImpl: async (url) => {
@@ -275,7 +277,9 @@ describe("OpenTelemetry JS SDK OTLP parity", () => {
         partialRejections: 6,
       });
       expect(JSON.stringify(status)).not.toContain("collector-private");
+      expect(diagWarn).not.toHaveBeenCalled();
     } finally {
+      diagWarn.mockRestore();
       exporter.dispose();
     }
   });

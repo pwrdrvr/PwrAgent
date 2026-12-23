@@ -166,9 +166,10 @@ export class OtlpSdkLogPipeline {
     const safeMs = Number.isFinite(params.timestampMs) && params.timestampMs > 0
       ? Math.trunc(params.timestampMs)
       : 0;
+    const hrTime = nanosToHrTime(BigInt(safeMs) * 1_000_000n);
     this.logger.emit({
-      timestamp: safeMs,
-      observedTimestamp: safeMs,
+      timestamp: hrTime,
+      observedTimestamp: hrTime,
       severityNumber: params.severity === "WARN" ? SeverityNumber.WARN : SeverityNumber.INFO,
       severityText: params.severity,
       body: sanitizeOtlpAttrValue(params.body, 128),
@@ -289,7 +290,8 @@ export class OtlpSdkTracePipeline {
     const safeElapsedMs = Number.isFinite(measurement.elapsedMs) && measurement.elapsedMs > 0
       ? measurement.elapsedMs
       : 0;
-    const durationNs = BigInt(Math.round(safeElapsedMs * 1_000_000));
+    const elapsedNs = Math.round(safeElapsedMs * 1_000_000);
+    const durationNs = Number.isFinite(elapsedNs) ? BigInt(elapsedNs) : endNs;
     const startNs = endNs > durationNs ? endNs - durationNs : 0n;
 
     const attributes: Attributes = {

@@ -126,10 +126,13 @@ describe("MBT Regressions: hostile numeric inputs and backward NTP jumps", () =>
     });
     try {
       exporter.start();
-      // Hostile non-finite and negative operation durations must never throw BigInt(NaN) RangeError.
+      // Hostile non-finite, huge finite, and negative operation durations must never throw BigInt RangeError.
       expect(() => exporter.recordOperation("sqlite.commit", Number.NaN, "error")).not.toThrow();
       expect(() => exporter.recordOperation("sqlite.commit", Number.POSITIVE_INFINITY, "error")).not.toThrow();
+      expect(() => exporter.recordOperation("sqlite.commit", Number.MAX_VALUE, "error")).not.toThrow();
       expect(() => exporter.recordOperation("sqlite.commit", -42, "error")).not.toThrow();
+      // Direct recordOperation calls must sanitize trigger on both metrics and spans.
+      exporter.recordOperation("sqlite.commit", 15, "ok", "  bad\r\ntrigger\u0007  ");
 
       // Hostile renderer batches must not poison live window sums or cumulative counters.
       exporter.renderer(1, {
@@ -166,11 +169,47 @@ describe("MBT Regressions: hostile numeric inputs and backward NTP jumps", () =>
       expect(commits && "sum" in commits ? Number(commits.sum.dataPoints[0].asInt) : -1).toBe(3);
       expect(commitDur && "sum" in commitDur ? commitDur.sum.dataPoints[0].asDouble : -1).toBe(1.5);
 
+      const opDuration = metrics.find((m) => m.name === "pwragent.operation.duration");
+      const triggers = opDuration && "histogram" in opDuration
+        ? opDuration.histogram.dataPoints.flatMap((dp) =>
+          dp.attributes.filter((a) => a.key === "trigger" && "stringValue" in a.value)
+            .map((a) => ("stringValue" in a.value ? a.value.stringValue : "")),
+        )
+        : [];
+      expect(triggers).toContain("badtrigger");
+      expect(JSON.stringify(payload)).not.toMatch(/\\r|\\n|\\u0007/);
+
       expect(await exporter.flush({ force: true })).toBe(true);
-      expect(traces).toHaveLength(3);
+      expect(traces).toHaveLength(5);
       for (const span of traces) {
         expect(BigInt(span.endTimeUnixNano) >= BigInt(span.startTimeUnixNano)).toBe(true);
       }
+    } finally {
+      exporter.dispose();
+    }
+  });
+
+  it("preserves low and zero epoch timestamps on emitted log records as HrTime tuples", async () => {
+    const sentLogs: OtlpLogsPayload[] = [];
+    let currentMs = 0;
+    const exporter = new Pwf3OtlpExporter({
+      endpoint,
+      now: () => currentMs,
+      fetchImpl: async (url, init) => {
+        if (url.endsWith("/v1/logs")) {
+          sentLogs.push(JSON.parse(init?.body ?? "{}") as OtlpLogsPayload);
+        }
+        return { ok: true, status: 200 };
+      },
+    });
+    try {
+      exporter.recordLogEvent({ severity: "INFO", body: "epoch.zero", attributes: {} });
+      currentMs = 1_000;
+      exporter.recordLogEvent({ severity: "INFO", body: "epoch.low", attributes: {} });
+      expect(await exporter.flush({ force: true })).toBe(true);
+      const records = sentLogs[0].resourceLogs[0].scopeLogs[0].logRecords;
+      expect(records.map((r) => r.timeUnixNano)).toEqual(["0", "1000000000"]);
+      expect(records.map((r) => r.observedTimeUnixNano)).toEqual(["0", "1000000000"]);
     } finally {
       exporter.dispose();
     }

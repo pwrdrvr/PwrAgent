@@ -1,6 +1,6 @@
 import { createPublicKey, generateKeyPairSync, sign } from "node:crypto";
 import fc from "fast-check";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   PWF3_HEADER_BYTES,
   Pwf3CoreFeature,
@@ -121,6 +121,7 @@ describe("DST: Pwf3OtlpExporter async races, clock jumps, and collector faults",
     let monoMs = 5_000;
     let collectorUp = false;
     let lastMetrics: OtlpMetricsPayload | undefined;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => wallMs);
 
     const exporter = new Pwf3OtlpExporter({
       endpoint: "http://127.0.0.1:4318",
@@ -136,29 +137,34 @@ describe("DST: Pwf3OtlpExporter async races, clock jumps, and collector faults",
       },
     });
 
-    exporter.recordFrame({
-      peerId: "peer-1",
-      protocol: "pwf3",
-      direction: "sent",
-      lane: "rpc",
-      frameType: "RPC_REQ",
-      wireBytes: 200,
-    });
-    expect(await exporter.flush()).toBe(false);
+    try {
+      exporter.recordFrame({
+        peerId: "peer-1",
+        protocol: "pwf3",
+        direction: "sent",
+        lane: "rpc",
+        frameType: "RPC_REQ",
+        wireBytes: 200,
+      });
+      expect(await exporter.flush()).toBe(false);
 
-    // Wall clock jumps backward by 1 hour (NTP step), while monotonic clock advances 1.5s.
-    wallMs -= 3_600_000;
-    monoMs += 1_500;
-    collectorUp = true;
+      // Wall clock jumps backward by 1 hour (NTP step), while monotonic clock advances 1.5s.
+      wallMs -= 3_600_000;
+      monoMs += 1_500;
+      collectorUp = true;
 
-    expect(await exporter.flush()).toBe(true);
-    expect(lastMetrics).toBeDefined();
-    for (const metric of lastMetrics!.resourceMetrics[0].scopeMetrics[0].metrics) {
-      if ("sum" in metric) {
-        for (const dp of metric.sum.dataPoints) {
-          expect(BigInt(dp.timeUnixNano) >= BigInt(dp.startTimeUnixNano)).toBe(true);
+      expect(await exporter.flush()).toBe(true);
+      expect(lastMetrics).toBeDefined();
+      for (const metric of lastMetrics!.resourceMetrics[0].scopeMetrics[0].metrics) {
+        if ("sum" in metric) {
+          for (const dp of metric.sum.dataPoints) {
+            expect(BigInt(dp.timeUnixNano) >= BigInt(dp.startTimeUnixNano)).toBe(true);
+          }
         }
       }
+    } finally {
+      exporter.dispose();
+      nowSpy.mockRestore();
     }
   });
 

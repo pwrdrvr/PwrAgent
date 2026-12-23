@@ -218,12 +218,11 @@ class FetchOtlpTransport<TResponse> implements IExporterTransport {
           error: new OTLPExporterError(`OTLP export HTTP ${response.status}`, response.status),
         };
       }
-      let responseBytes: Uint8Array | undefined;
       if (typeof response.text === "function") {
         try {
           const text = await response.text();
           if (text.length > 0 && text.length <= MAX_RESPONSE_BODY_CHARS) {
-            responseBytes = textEncoder.encode(text);
+            const responseBytes = textEncoder.encode(text);
             const parsed = this.options.deserializeResponse(responseBytes);
             const rejected = extractPartialRejectedCount(this.options.signal, parsed);
             if (rejected > 0) {
@@ -234,7 +233,9 @@ class FetchOtlpTransport<TResponse> implements IExporterTransport {
           // Malformed 2xx response bodies must not turn an accepted export into a retry loop.
         }
       }
-      return responseBytes ? { status: "success", data: responseBytes } : { status: "success" };
+      // Omit `data` so OTLPExportDelegate does not re-parse the response or
+      // forward raw collector partialSuccess.errorMessage strings to diag.warn.
+      return { status: "success" };
     } catch (error) {
       return {
         status: "failure",

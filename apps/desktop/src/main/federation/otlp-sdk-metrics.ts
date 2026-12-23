@@ -498,10 +498,11 @@ export class OtlpSdkMetricsPipeline {
     trigger?: string,
   ): void {
     const safeElapsed = safeNonNegFloat(elapsedMs);
-    const attrs: Record<string, string> = trigger
-      ? { operation: name, result, trigger }
+    const safeTrigger = trigger ? sanitizeOtlpAttrValue(trigger) : undefined;
+    const attrs: Record<string, string> = safeTrigger
+      ? { operation: name, result, trigger: safeTrigger }
       : { operation: name, result };
-    const key = trigger ? `${name}\0${result}\0${trigger}` : `${name}\0${result}`;
+    const key = safeTrigger ? `${name}\0${result}\0${safeTrigger}` : `${name}\0${result}`;
     this.operationDuration.record(safeElapsed, this.operationDurationBounder.bound(key, attrs));
   }
 
