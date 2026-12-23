@@ -77,7 +77,7 @@ async function service(rate = 4_000_000) {
 }
 
 async function pair(room: Awaited<ReturnType<typeof service>>, native?: QuicOptions, trusted?: Pin,
-  viewerReady?: (session: Session) => void, hosted: { work?: Promise<void>; keepsFirst?: boolean } = {}) {
+  viewerReady?: (session: Session) => void, hosted: { work?: Promise<void>; keepFirst?: () => void } = {}) {
   const host = identity("host");
   const viewer = identity("viewer");
   let pins: Pin[] = [trusted ?? viewer];
@@ -97,7 +97,8 @@ async function pair(room: Awaited<ReturnType<typeof service>>, native?: QuicOpti
     ready(session) {
       const old = active.at(-1);
       active.push(session);
-      if (!hosted.keepsFirst) old?.close();
+      if (!hosted.keepFirst) old?.close();
+      else if (old) hosted.keepFirst();
     },
     handle: async (frame, _signal, session) => {
       if (frame.lane !== 2 || frame.frameType !== 1) return;
@@ -162,53 +163,77 @@ it("moves to QUIC, stops using the relay, and still ends when the service revoke
   await link.closed;
 });
 
-it("ends a QUIC session within a minute when the service goes silent, and not before", async () => {
-  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
-  cleanup.push(() => vi.useRealTimers());
-  // Whole ticks, with real time between them for the answers to arrive.
-  const pass = async (seconds: number) => {
-    for (let at = 0; at < seconds; at += 10) {
-      vi.advanceTimersByTime(10000);
-      await new Promise(resolve => { setTimeout(resolve, 40); });
-    }
-  };
+it("ends a QUIC session at the second check after the service goes silent, and not before", async () => {
+  // Run the relay's own check by hand. Every other timer stays real.
+  const checks: (() => void)[] = [];
+  const real = globalThis.setInterval;
+  const intervals = vi.spyOn(globalThis, "setInterval").mockImplementation(((run: () => void, ms: number) => {
+    if (ms === 30000) checks.push(run);
+    return real(run, ms);
+  }) as typeof setInterval);
+  const emitted = vi.spyOn(WebSocket.prototype, "emit");
+  cleanup.push(() => { intervals.mockRestore(); emitted.mockRestore(); });
+  const answers = () => emitted.mock.calls.flatMap(([event, data], index) =>
+    event === "message" && String(data) === "pong" ? [emitted.mock.contexts[index] as WebSocket] : []);
+  const check = () => { for (const run of checks) run(); };
+  const answered = async (count: number) => vi.waitFor(() => expect(answers()).toHaveLength(count), 4000);
+
   const room = await service();
   const test = await pair(room, quic);
   const link = await test.dialing();
   const host = await test.hosting;
   const { session, release } = await link.upgrade(new AbortController().signal);
   release();
-  await vi.waitFor(() => expect(link.session.signal.aborted).toBe(true));
-  await pass(120);
-  expect(session.signal.aborted).toBe(false);
+  const alive = () => [session, test.active[1]!].map(({ signal }) => !signal.aborted);
+  expect(checks).toHaveLength(2);
+  for (let round = 1; round <= 3; round++) {
+    check();
+    await answered(round * 2);
+  }
+  // A socket that is held back cannot read the answer. That is not silence.
+  const sockets = new Set(answers());
+  check();
+  for (const socket of sockets) socket.pause();
+  check();
+  expect(alive()).toEqual([true, true]);
+  for (const socket of sockets) socket.resume();
+  await answered(10);
   // From here a revocation could not reach either device.
   room.vanish();
-  await pass(60);
-  expect([session.signal.aborted, test.active[1]!.signal.aborted]).toEqual([true, true]);
+  check();
+  expect(alive()).toEqual([true, true]);
+  check();
+  expect(alive()).toEqual([false, false]);
   await expect(Promise.all([link.ended, host.ended])).resolves.toEqual(["lost", "lost"]);
 });
 
 it("still hears a revocation when the first session closed while it was not reading", async () => {
-  const paused = vi.spyOn(WebSocket.prototype, "pause");
-  cleanup.push(() => paused.mockRestore());
-  let finish!: () => void;
-  const work = new Promise<void>(resolve => { finish = resolve; });
-  cleanup.push(() => finish());
+  const signal = () => {
+    let fire!: () => void;
+    const fired = new Promise<void>(resolve => { fire = resolve; });
+    return { fire, fired };
+  };
+  const [work, paused, moved] = [signal(), signal(), signal()];
+  const { pause } = WebSocket.prototype;
+  const spy = vi.spyOn(WebSocket.prototype, "pause").mockImplementation(function (this: WebSocket) {
+    pause.call(this);
+    paused.fire();
+  });
+  cleanup.push(() => { spy.mockRestore(); work.fire(); });
   const room = await service(40_000_000);
   const test = await pair(room, quic, undefined, session => {
     if (session.carrier !== "quic") return;
     for (let sent = 0; sent < 24; sent++) test.call(first, Buffer.alloc(120000));
-  }, { work, keepsFirst: true });
+  }, { work: work.fired, keepFirst: moved.fire });
   const { session: first, upgrade } = await test.dialing();
   const host = await test.hosting;
   // Settles only after the host closes the first session.
   upgrade(new AbortController().signal).then(({ release }) => release(), () => {});
-  await vi.waitFor(() => expect(paused).toHaveBeenCalled());
-  await vi.waitFor(() => expect(test.active).toHaveLength(2));
+  await Promise.all([paused.fired, moved.fired]);
   test.active[0]!.close();
   // Tell only the host. A revoked peer need not hang up by itself.
   room.sides.get("host")!.close(4401);
-  await expect(Promise.race([host.ended, new Promise(resolve => { setTimeout(resolve, 1000, "not heard"); })])).resolves.toBe("revoked");
+  await expect(host.ended).resolves.toBe("revoked");
   expect(test.active[1]!.signal.aborted).toBe(true);
 });
 

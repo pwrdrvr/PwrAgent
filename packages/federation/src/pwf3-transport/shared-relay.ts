@@ -87,6 +87,22 @@ export class RelayPace {
   }
 }
 
+/** Notices a service that stopped answering. Checked before each ping. */
+export class RelaySilence {
+  private heard = true;
+
+  hear() {
+    this.heard = true;
+  }
+
+  /** `paused`: the session holds the socket back, so an answer cannot be read. */
+  check(paused: boolean) {
+    const silent = !this.heard && !paused;
+    this.heard = paused;
+    return silent;
+  }
+}
+
 /** Resolves once both devices are present and the peer is authenticated. */
 export function openRelay(join: RelayJoin, options: RelayOptions, signal: AbortSignal, waitMs = 30000): Promise<RelayLink> {
   const { pin, observeQuic, subscribePins, ...sessionOptions } = options;
@@ -113,13 +129,10 @@ export function openRelay(join: RelayJoin, options: RelayOptions, signal: AbortS
     const timers = new Set<ReturnType<typeof setTimeout>>();
     // After a move to QUIC this socket only carries a revocation. If the service
     // went silent, one could not arrive, so the connection must not outlive it.
-    let heard = true;
+    const silence = new RelaySilence();
     const keepalive = setInterval(() => {
       if (socket.readyState !== WebSocket.OPEN) return;
-      // An answer cannot be read while the session holds the socket back.
-      const paused = socket.isPaused;
-      if (!heard && !paused) return finish("lost");
-      heard = paused;
+      if (silence.check(socket.isPaused)) return finish("lost");
       socket.send("ping");
     }, keepaliveMs);
     keepalive.unref();
@@ -217,7 +230,7 @@ export function openRelay(join: RelayJoin, options: RelayOptions, signal: AbortS
     };
 
     socket.on("message", (data, binary) => {
-      heard = true;
+      silence.hear();
       if (reason || !Buffer.isBuffer(data)) return;
       if (binary) {
         if (data.length === closeBytes) session?.close();
