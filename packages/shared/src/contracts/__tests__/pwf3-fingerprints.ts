@@ -25,6 +25,8 @@ export function fingerprints(operations: readonly Operation[], portable = false)
         && value.variants.length === 2 && ["gitThread", "gitPolicy", "gitMerge", "gitAction", "gitResult", "fingerprint", "watchCommand", "automation", "resolutions"].includes(
           value.variants[1].fields?.[0]?.name,
         )) return value.variants[0];
+      if ((key.includes("/launchpad.") || key === "events.subscribe/command") && value?.kind === "union" && value.variants.length === 2
+        && ["creationKey", "creationStatus", "cancelCreation"].includes(value.variants[1].fields?.[0]?.name)) return value.variants[0];
       if (key === "command.dispatch/pty.close" && value?.kind === "union" && value.variants.length === 2
         && value.variants[1].fields?.[0]?.name === "backgroundThread") return value.variants[0];
       if (key === "command.dispatch/turn.control" && value?.kind === "union" && value.variants.length === 2
@@ -58,6 +60,16 @@ const optionalSuffixes = new Map([
   ["command.receipt/git.resolveWake", ["results/2"]],
   ["command.dispatch/git.detach", ["provider/3", "detached/2"]],
   ["command.receipt/git.detach", ["detached/2"]],
+  ["domain.read/navigation.launchpad", ["configuration/3", "configuration/7"]],
+  ["domain.read/launchpad.status", ["creationStatus/2"]],
+  ["command.dispatch/launchpad.ensure", ["ensure/1", "ensured/2"]],
+  ["command.receipt/launchpad.ensure", ["ensured/2"]],
+  ["command.dispatch/launchpad.manage", ["creationStatus/2"]],
+  ["command.receipt/launchpad.manage", ["creationStatus/2"]],
+  ["command.dispatch/directory.attach", ["attachment/2", "attachedDirectory/2"]],
+  ["command.receipt/directory.attach", ["attachedDirectory/2"]],
+  ["command.dispatch/directory.detach", ["detachment/2", "detachedDirectory/2"]],
+  ["command.receipt/directory.detach", ["detachedDirectory/2"]],
   ["domain.read/pty.list", ["background/4", "inventory/3"]],
   ["command.dispatch/pty.close", ["terminated/2"]],
   ["command.receipt/pty.close", ["terminated/2"]],
@@ -220,6 +232,7 @@ const optionalSuffixes = new Map([
     "reviewResult/2", "recoveryResult/2", "compactResult/2", "queueResult/2", "dispatched/2", "configured/2",
     "trustResult/2", "assignments/2", "entries/2", "intakeResult/2",
     "controlResult/2", "stoppedAt/2", "dismissedCount/2", "modeResult/2", "queuedMode/2",
+    "ensured/2", "creationStatus/2", "attachedDirectory/2", "detachedDirectory/2",
     "terminated/2", "watchResult/2", "configured/2", "results/2", "detached/2",
     "autoFix/2", "cancellation/2", "acceptance/2", "environmentResult/2", "runtimeResult/2", "modelResult/2", "answered/2", "approved/2"]],
   ["events.subscribe/dashboard", ["access/3", "name/4", "version/5"]],

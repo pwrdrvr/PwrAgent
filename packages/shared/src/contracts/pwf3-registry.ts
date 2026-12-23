@@ -1,3 +1,4 @@
+import * as launchpadFields from "./pwf3-launchpad";
 import {
   automationSettings, branchDrift, commitPlan, draftedMessage, heldWake, pushResult, resolveWake, retainedBranch,
   handedOff, handoff, lockState, moved, recreated, removal, removed, switchedBranch, updatedBranch, watchCommand, watchResult,
@@ -680,6 +681,19 @@ const createdThread = {
     message: body, phase: one("setup", "action"), worktreeCleanupAvailable: bool,
   })),
 };
+const materialized = row({
+  ...createdThread, workMode: one("local", "worktree"), linkedDirectory: opt(linkedDirectory), turnId: opt(id),
+  scheduledAction: opt(row({
+    id, kind: one("turn", "review", "notification"), origin: one("desktop", "messaging", "agent"),
+    status: one("held", "scheduled", "dispatching", "queued", "started", "cancelled", "failed"),
+    scheduledFor: u53, createdAt: u53, updatedAt: u53,
+  })),
+  codexSkillProfile: opt(row({ profileId: id, profileName: label, hiddenSkills: array(label, 4096) })),
+  codexSkillProfilePersistenceFailure: opt(launchFailure), turnStartFailure: opt(row({ message: body, phase: one("turn", "review") })),
+});
+const creationStatus = row({
+  operation: opt(row({ ...launchpadFields.creation, result: opt(materialized) })), cancellationAccepted: opt(bool),
+});
 const launchSettings = row({
   backend: id, model: opt(id), ...launch, codexModelProviderId: opt(id), codexEnvironmentId: opt(id),
   codexEnvironmentActionId: opt(id), codexEnvironmentExecutionTarget: opt(id), tokenMiserEnabled: opt(bool),
@@ -909,9 +923,9 @@ function buildQueries() {
       threads: array(fullRow, 100), directories: array(workspaceDirectory, 100),
       modelGroups: opt(array(modelGroup, 100)), rangeUnchanged: opt(row(interval)), rangeStart: opt(u32),
     })),
-    "navigation.launchpad": nav(row({ directoryKey: opt(id), knownRevision: opt(id) }), row({
+    "navigation.launchpad": nav(row({ directoryKey: opt(id), knownRevision: opt(id), configuration: opt(lit(true)) }), row({
       revision: id, unchanged: opt(bool), directoryKey: opt(id), defaults: opt(launchSettings),
-      launchpad: opt(launchSettings), directoryGitStatus: opt(gitSummary),
+      launchpad: opt(launchSettings), directoryGitStatus: opt(gitSummary), configuration: opt(launchpadFields.config),
     })),
     "search.metadata": metadata(row({
       query: label, limit, backend: opt(id), includeArchived: opt(bool), projectKeys: opt(array(id, 100)),
@@ -922,11 +936,11 @@ function buildQueries() {
         column: opt(u32), previewable: bool }), 100) })),
     "messaging.originals": messaging(row({ context: originalContext, cursor: opt(id) }),
       row({ items: array(original, 100), nextCursor: opt(id) })),
-    "launchpad.status": metadata(row({ operationId: id }), row({
+    "launchpad.status": metadata(row({ operationId: id, creationStatus: opt(lit(true)) }), union(row({
       operationId: id, directoryKey: id, backend: opt(id), threadId: opt(id), submittedAt: u64, startedAt: u64,
       updatedAt: u64, finishedAt: opt(u64), cancellable: bool, error: opt(body),
       phase: one("preparing", "setup", "creating", "dispatching", "cancelling", "cancelled", "completed", "failed"),
-    })),
+    }), row({ creationStatus }))),
     "operator.requests": sensitive(row({ thread: threadKey, filter: one("all", "pending", "dismissed"), ...page }), list(notification)),
     "notifications.snapshot": sensitive(threadPage, list(notification)),
     "research.snapshot": research(run, atomic(state)),
@@ -1268,9 +1282,13 @@ function buildCommands() {
     }), row({ revision, environmentResult: opt(row({
       backend: nativeBackend, threadId: id, codexEnvironmentRuntime: opt(runtime),
     })) })),
-    "launchpad.ensure": manage(directory, empty),
-    "directory.attach": manage(threadKey, directory),
-    "directory.detach": manage(threadKey, directory),
+    "launchpad.ensure": manage(directory, row({ ensure: opt(launchpadFields.ensure) }),
+      row({ revision, ensured: opt(launchpadFields.ensured) })),
+    "directory.attach": manage(threadKey, row({ dirId: text(4106, 1), attachment: opt(row({ preferredBackend: opt(nativeBackend) })) }),
+      row({ revision, attachedDirectory: opt(launchpadFields.attached) })),
+    "directory.detach": manage(threadKey, row({ dirId: text(4106, 1), detachment: opt(row({
+      id, path: label, label, kind: one("local", "worktree"), worktreePath: opt(label),
+    })) }), row({ revision, detachedDirectory: opt(launchpadFields.detached) })),
     "launchpad.materialize": manage(directory, row({
       operationId: opt(id), submittedAt: opt(u53), input: opt(body), resources: opt(resources),
       launchpad: opt(row({
@@ -1288,17 +1306,10 @@ function buildCommands() {
       scheduledFor: opt(u53), releaseLaunchpadOnSubmit: opt(bool), codexEnvironmentSetupProgressKey: opt(id),
       codexEnvironmentSelector: opt(id), worktreeBase: opt(one("current_branch", "default_branch")),
       requiredWorkMode: opt(one("local", "worktree")), collaborationMode: opt(collaborationMode), reviewTarget: opt(reviewTarget),
-    }), row({
-      ...createdThread, workMode: one("local", "worktree"), linkedDirectory: opt(linkedDirectory), turnId: opt(id),
-      scheduledAction: opt(row({
-        id, kind: one("turn", "review", "notification"), origin: one("desktop", "messaging", "agent"),
-        status: one("held", "scheduled", "dispatching", "queued", "started", "cancelled", "failed"),
-        scheduledFor: u53, createdAt: u53, updatedAt: u53,
-      })),
-      codexSkillProfile: opt(row({ profileId: id, profileName: label, hiddenSkills: array(label, 4096) })),
-      codexSkillProfilePersistenceFailure: opt(launchFailure), turnStartFailure: opt(row({ message: body, phase: one("turn", "review") })),
-    })),
-    "launchpad.manage": manage(directory, row({ action: one("create", "cancel"), revision, operationId: opt(id) })),
+    }), materialized),
+    "launchpad.manage": manage(union(directory, row({ creationKey: row({ operationId: id }) })),
+      union(row({ action: one("create", "cancel"), revision, operationId: opt(id) }), row({ cancelCreation: lit(true) })),
+      row({ revision, creationStatus: opt(creationStatus) })),
     "files.record": manage(threadKey, row({ files: array(file, 100) })),
   });
   const workspaceCommands = () => ({
@@ -1753,6 +1764,11 @@ function buildRegistry() {
         selector.fleet ? { additionalProfiles: [[2, 5]], requiredGrantScopes: q.mask | 1n } : {});
       continue;
     }
+    if (tag === "navigation.launchpad" || tag === "launchpad.status") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        "configuration" in selector || "creationStatus" in selector ? { additionalProfiles: [[2, 5]] } : {});
+      continue;
+    }
     if (tag === "pty.list") {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
         selector.background ? { additionalProfiles: [[2, 5]], requiredGrantScopes: q.mask | 1n } : {});
@@ -1835,6 +1851,8 @@ function buildRegistry() {
       } : undefined;
     }
     register("command.dispatch", profileId, mask, dispatch, receipt, shared, v => {
+      if ("ensure" in v.typedInput || "attachment" in v.typedInput && tag === "directory.attach" || "detachment" in v.typedInput
+        || "creationKey" in v.target || "cancelCreation" in v.typedInput) return { profileVersion: 5 };
       if ("backgroundThread" in v.typedInput) return { additionalProfiles: [[2, 5]] as const, requiredGrantScopes: mask | 4n };
       if ("gitThread" in v.target || "gitAction" in v.typedInput || (tag.startsWith("git.") && ("fingerprint" in v.typedInput
         || "watchCommand" in v.typedInput || "automation" in v.typedInput || "resolutions" in v.typedInput
@@ -1897,7 +1915,7 @@ function buildRegistry() {
       };
     });
     register("command.receipt", profileId, mask, lookup, receipt, shared, v =>
-      "gitThread" in v.target ? { additionalProfiles: [[2, 5]] as const } : turnGate(v.target) ?? {});
+      "creationKey" in v.target ? { profileVersion: 5 } : "gitThread" in v.target ? { additionalProfiles: [[2, 5]] as const } : turnGate(v.target) ?? {});
   }
 
   const bulk = { profileVersion: 2 };

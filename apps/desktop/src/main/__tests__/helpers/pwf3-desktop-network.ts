@@ -99,6 +99,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     const desktop = {
       turnViewers, preview,
       backend: {
+        getNavigationLaunchpadConfig: vi.fn(async () => ({ protocol: 2 as const, revision: "empty" })),
         readFactoryPeerLocalItems: async () => ({ items: [{ projectKey: "pr", key: "thread:codex:t", lastActivityAt: 5,
           plan: [{ step: { id: "review" }, status: "current" }] }] }),
         readFactoryPeerPolicies: async () => ({ policies: [{ ownerProjectKey: "pr", effectiveMode: "observe" }] }),

@@ -270,3 +270,46 @@ it.each([false, true])("separates backend background tasks from interactive PTY 
   expect(stop).toHaveBeenCalledTimes(1);
   expect(legacy).not.toHaveBeenCalled();
 });
+
+it.each([false, true])("keeps launchpad drafts local and returns owner placement refusals (routed %s)", async routed => {
+  const { backend, owner, viewer, gateway, legacy } = await network(routed);
+  for (const node of [owner, viewer, gateway]) node?.caps.push("launchpad_metadata");
+  const thread = { backend: "codex", threadId: "t" } as const;
+  const directory = { id: "d", kind: "worktree", path: "/repo", label: "Repo", worktreePath: "/work" } as const;
+  const refusal = { ...thread, ok: false, reason: "last-directory", message: "Keep one directory." };
+  const attach = vi.fn(async () => ({ ...thread, ok: true, directory }));
+  const detach = vi.fn(async () => refusal);
+  const config = { directoryKey: "d", directoryKind: "directory", directoryLabel: "Repo", directoryPath: "/repo" } as const;
+  const defaults = { backend: "codex", executionMode: "auto", codexSkillProfileId: null,
+    providerSettings: { codex: { reasoningEffortsByModel: { test: "high" } } } };
+  const shared = { ...defaults, ...config, workMode: "local", createdAt: 1, updatedAt: 2 };
+  const launchpad = { ...shared, prompt: "private", editorDocument: { text: "private" }, agent: { name: "private" } };
+  const ensure = vi.fn(async () => ({ defaults, launchpad, gitStatus: null, preferredBackendFallback: "codex" }));
+  const operation = { operationId: "op", directoryKey: "d", submittedAt: 2, startedAt: 3, updatedAt: 4,
+    phase: "setup", cancellable: true, stages: [{ id: "setup", startedAt: 3 }] };
+  const manage = vi.fn(async ({ action }: { action: string }) => ({ operation, cancellationAccepted: action === "cancel" }));
+  Object.assign(owner.desktop.backend, {
+    ensureDirectoryLaunchpad: ensure, attachDirectoryToThread: attach, detachDirectoryFromThread: detach,
+    manageLaunchpadCreation: manage,
+    getNavigationLaunchpadConfig: async () => ({ protocol: 2, revision: "one", directoryKey: "d", defaults, launchpad: shared }),
+  });
+  const request = { ...config, preferredBackend: "claude" } as const;
+  expect(await backend.ensureDirectoryLaunchpad(request)).toEqual({
+    defaults, launchpad: { ...shared, prompt: "" }, gitStatus: null, preferredBackendFallback: "codex",
+  });
+  expect(ensure).toHaveBeenCalledWith(request);
+  expect(await backend.getNavigationLaunchpadConfig({ protocol: 2, directoryKey: "d" })).toEqual({
+    protocol: 2, revision: "one", directoryKey: "d", defaults, launchpad: shared,
+  });
+  const attachment = { ...thread, path: "/repo", preferredBackend: "claude" } as const;
+  expect(await backend.attachDirectoryToThread(attachment)).toEqual({ ...thread, ok: true, directory });
+  expect(attach).toHaveBeenCalledWith(attachment);
+  expect(await backend.detachDirectoryFromThread({ ...thread, directory })).toEqual(refusal);
+  expect(detach).toHaveBeenCalledWith({ ...thread, directory });
+  for (const action of ["read", "cancel"] as const) {
+    const input = { action, operationId: "op" };
+    expect(await backend.manageLaunchpadCreation(input)).toEqual({ operation, cancellationAccepted: action === "cancel" });
+    expect(manage).toHaveBeenCalledWith(input, "viewer");
+  }
+  expect(legacy).not.toHaveBeenCalled();
+});

@@ -53,7 +53,6 @@ type PlacementChange<K extends keyof typeof commands, T> =
   (input: T & Input<K>, caller: Write) => Promise<NonNullable<Result<K>["placementResult" & keyof Result<K>]>>;
 type ThreadChange<K extends keyof typeof commands> = Change<Thread & Input<K>>;
 type ProjectChange<K extends keyof typeof commands> = Change<{ projectKey: string } & Input<K>>;
-type BranchChange<K extends keyof typeof commands> = Change<{ dirId: string } & Input<K>>;
 type TodoChange<K extends keyof typeof commands> = Change<{ scope: Scope } & Input<K>>;
 type RunChange<K extends keyof typeof commands> = Change<{ runId: string } & Input<K>>;
 type Destination = Selector<"messaging.binding">;
@@ -117,19 +116,18 @@ export interface DesktopPlatformServices extends DesktopServices {
     reload(caller: Write): Promise<boolean>;
   };
   workspace: {
-    status?(operationId: string, caller: Read): Promise<QueryResult<"launchpad.status">>;
     launchpad(dirId: string, caller: Read): Promise<{ command: string; path: string }>;
     remove: PlacementChange<"directory.remove", { dirId: string }>;
     archive: PlacementChange<"directory.archive", { dirId: string }>;
     seen: PlacementChange<"directory.seen", { dirId: string }>;
     settle: PlacementChange<"directory.settle", { dirId: string }>;
-    ensure(dirId: string, caller: Write): Promise<boolean>;
-    attach: ThreadChange<"directory.attach">;
-    detach: ThreadChange<"directory.detach">;
+    ensure(request: Parameters<BackendOperation<"ensureDirectoryLaunchpad">>[0]): Promise<NonNullable<Result<"launchpad.ensure">["ensured"]>>;
+    attach: BackendOperation<"attachDirectoryToThread">;
+    detach: BackendOperation<"detachDirectoryFromThread">;
     materialize(request: Omit<Input<"launchpad.materialize">, "resources" | "messageOrigin"> & {
       dirId: string; messageOrigin?: AppServerThreadMessageOrigin; resolveInput?: () => Promise<AppServerTurnInputItem[]>;
     }, caller: Write): Promise<Result<"launchpad.materialize"> | false>;
-    manage: BranchChange<"launchpad.manage">;
+    manage: BackendOperation<"manageLaunchpadCreation">;
     available(dirId: string, caller: Read): Promise<boolean>;
   };
   placement: {
@@ -328,6 +326,16 @@ function same(a: ThreadKey, b: ThreadKey) {
   return a.backend === b.backend && a.threadId === b.threadId;
 }
 
+function projectCreation(response: Awaited<ReturnType<BackendOperation<"manageLaunchpadCreation">>>, operationId: string) {
+  const { operation, cancellationAccepted } = omitUndefinedFields(response);
+  if (operation && operation.operationId !== operationId) reject();
+  if (!operation?.result?.scheduledAction) return omitUndefinedFields({ operation, cancellationAccepted });
+  const { id, kind, origin, status, scheduledFor, createdAt, updatedAt } = operation.result.scheduledAction;
+  return omitUndefinedFields({ cancellationAccepted, operation: { ...operation, result: { ...operation.result,
+    scheduledAction: { id, kind, origin, status, scheduledFor, createdAt, updatedAt },
+  } } });
+}
+
 function status({ id, status, version }: Status) {
   return { id, status, revision: revision([id, status, version]) };
 }
@@ -496,9 +504,13 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
       return page;
     },
     async launchpadStatus(s, c) {
-      const result = await d.workspace.status?.(s.operationId, c) ?? reject(E.ERR_PROFILE_UNSUPPORTED);
-      if (result.operationId !== s.operationId) reject();
-      return result;
+      const response = await d.workspace.manage({ action: "read", operationId: s.operationId }, c.authenticatedOrigin);
+      const creationStatus = projectCreation(response, s.operationId);
+      if (s.creationStatus) return { creationStatus };
+      const operation = response.operation ?? reject(E.ERR_CONFLICT);
+      const { operationId, directoryKey, backend, threadId, submittedAt, startedAt, updatedAt, finishedAt, cancellable, error, phase } = operation;
+      return omitUndefinedFields({ operationId, directoryKey, backend, threadId, submittedAt: BigInt(submittedAt), startedAt: BigInt(startedAt),
+        updatedAt: BigInt(updatedAt), finishedAt: finishedAt === undefined ? undefined : BigInt(finishedAt), cancellable, error, phase });
     },
     async navigationLaunchpad(s, c) {
       const result = await d.launchpadConfig?.(s, c) ?? reject(E.ERR_PROFILE_UNSUPPORTED);
@@ -1102,9 +1114,20 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       await registry.stopCodexEnvironmentAction({ ...thread, runId: runs[0]!.runId, mode: "stop" });
       return completed;
     },
-    launchpadEnsure: (t, _, c, w) => confirm(workspace.ensure(t.dirId, { ...c, ...w })),
-    directoryAttach: (t, i, c, w) => confirm(workspace.attach({ ...local(t), ...i }, { ...c, ...w })),
-    directoryDetach: (t, i, c, w) => confirm(workspace.detach({ ...local(t), ...i }, { ...c, ...w })),
+    async launchpadEnsure(t, i) {
+      if (!i.ensure) return failed;
+      const ensured = await workspace.ensure({ directoryKey: t.dirId, ...i.ensure });
+      return { ...completed, result: { revision: revision(ensured), ensured } };
+    },
+    async directoryAttach(t, i) {
+      const attachedDirectory = omitUndefinedFields(await workspace.attach({ ...local(t), path: i.dirId, ...i.attachment }));
+      return i.attachment ? { ...completed, result: { revision: revision(attachedDirectory), attachedDirectory } } : completed;
+    },
+    async directoryDetach(t, i) {
+      if (!i.detachment || i.detachment.id !== i.dirId) return failed;
+      const detachedDirectory = omitUndefinedFields(await workspace.detach({ ...local(t), directory: i.detachment }));
+      return { ...completed, result: { revision: revision(detachedDirectory), detachedDirectory } };
+    },
     async launchpadMaterialize({ dirId }, { resources, messageOrigin, ...settings }, c, w) {
       const caller = { ...c, ...w };
       const resolve = d.launchpadInput?.bind(d);
@@ -1118,7 +1141,13 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       if (!created) return failed;
       return { ...completed, result: created };
     },
-    launchpadManage: (t, i, c, w) => confirm(workspace.manage({ ...t, ...i }, { ...c, ...w })),
+    async launchpadManage(t, i, c) {
+      if (!("creationKey" in t) || !("cancelCreation" in i)) return failed;
+      const { operationId } = t.creationKey;
+      const response = await workspace.manage({ action: "cancel", operationId }, c.authenticatedOrigin);
+      const creationStatus = projectCreation(response, operationId);
+      return { ...completed, result: { revision: revision(creationStatus), creationStatus } };
+    },
     filesRecord: (t, i, c, w) => confirm(d.files.record({ ...local(t), ...i }, { ...c, ...w })),
     async gitDetach(t, i) {
       const slash = i.repository.lastIndexOf("/");
@@ -1190,12 +1219,12 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       return { ...completed, result: { gitResult } };
     },
     async gitHandoff(t, i) {
-      if (!("gitAction" in i) || i.gitAction.direction === "worktree-to-worktree") return failed;
+      if (!("gitAction" in i) || i.gitAction.direction === "worktree-to-worktree" || i.gitAction.baseRef) return failed;
       const gitResult = omitUndefinedFields(await git.handoff({ ...local(t), ...i.gitAction }));
       return { ...completed, result: { gitResult } };
     },
     async gitNewWorktree(t, i) {
-      if (!("gitAction" in i) || i.gitAction.direction !== "worktree-to-worktree") return failed;
+      if (!("gitAction" in i) || (i.gitAction.direction !== "worktree-to-worktree" && !i.gitAction.baseRef)) return failed;
       const gitResult = omitUndefinedFields(await git.handoff({ ...local(t), ...i.gitAction }));
       return { ...completed, result: { gitResult } };
     },

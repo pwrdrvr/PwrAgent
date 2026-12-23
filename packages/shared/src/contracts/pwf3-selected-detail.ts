@@ -15,7 +15,7 @@ const yes = literal(true);
 
 // String-indexed settings and questionnaire answers use sorted pairs. Only
 // the declared value type is accepted, including during reverse projection.
-function keyed<T>(value: Schema<T>): Schema<Record<string, T>> {
+export function keyed<T>(value: Schema<T>): Schema<Record<string, T>> {
   const entries = refine(array(pair(id, value), 1024), "ordered unique keys",
     rows => rows.every(([key], i) => i === 0 || rows[i - 1][0] < key));
   return {

@@ -11,7 +11,7 @@ import { isAbsolute, join, relative, sep } from "node:path";
 import { lstat, opendir, realpath } from "node:fs/promises";
 import { resolveReadableLocalFilePath } from "@pwragent/agent-tools/local-file-access";
 import { CommandError } from "@pwragent/owner-core/pwf3-command-receipts";
-import { isAppServerBackendKind, type NavigationLaunchpadAgent } from "@pwragent/shared/contracts/navigation";
+import { isAppServerBackendKind, projectFederatedLaunchpad, redactLaunchpadAgentDraft, type NavigationLaunchpadAgent } from "@pwragent/shared/contracts/navigation";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { type Dispatch, type ReplayCursor, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
 import type { Infer } from "@pwragent/shared/contracts/pwf3-schema";
@@ -340,27 +340,17 @@ function bindGitPorts(desktop: DesktopEngineServices): DesktopPlatformServices["
   };
 }
 
+function launchpadSettings<T extends import("@pwragent/shared/contracts/navigation").NavigationLaunchpadDefaults>(input: T) {
+  const { providerSettings, ...settings } = input;
+  const providers = providerSettings && Object.fromEntries(Object.entries(providerSettings).flatMap(([key, value]) =>
+    value ? [[key, value] as const] : []));
+  return { ...settings, ...(providers && { providerSettings: providers }) };
+}
+
 function bindWorkspacePorts(desktop: DesktopEngineServices): DesktopPlatformServices["workspace"] {
   const { backend } = desktop;
   return {
-    async status(operationId) {
-      const result = await requireFn(backend.manageLaunchpadCreation)({ action: "status", operationId } as unknown as Parameters<NonNullable<FederationBackendOperations["manageLaunchpadCreation"]>>[0]);
-      const raw = result as unknown as Record<string, unknown>;
-      const status = (raw.status ?? raw) as Record<string, unknown>;
-      return omitUndefinedFields({
-        operationId: typeof status.operationId === "string" ? status.operationId : operationId,
-        directoryKey: typeof status.directoryKey === "string" ? status.directoryKey : "",
-        backend: typeof status.backend === "string" ? status.backend : undefined,
-        threadId: typeof status.threadId === "string" ? status.threadId : undefined,
-        submittedAt: BigInt(typeof status.submittedAt === "number" ? status.submittedAt : 0),
-        startedAt: BigInt(typeof status.startedAt === "number" ? status.startedAt : 0),
-        updatedAt: BigInt(typeof status.updatedAt === "number" ? status.updatedAt : Date.now()),
-        finishedAt: typeof status.finishedAt === "number" ? BigInt(status.finishedAt) : undefined,
-        cancellable: Boolean(status.cancellable),
-        error: typeof status.error === "string" ? status.error : undefined,
-        phase: (typeof status.phase === "string" ? status.phase : "completed") as QueryResult<"launchpad.status">["phase"],
-      });
-    },
+    manage: (request, source) => requireFn(backend.manageLaunchpadCreation)(request, source),
     async launchpad(dirId) {
       const config = await requireFn(backend.getNavigationLaunchpadConfig)({ protocol: 2, directoryKey: dirId });
       const path = config.launchpad?.directoryPath ?? dirId;
@@ -381,20 +371,15 @@ function bindWorkspacePorts(desktop: DesktopEngineServices): DesktopPlatformServ
       if (!request) throw new CommandError(E.ERR_INVALID_REQUEST);
       return requireFn(backend.settleDirectoryUnpinnedV1)(request);
     },
-    async ensure(dirId) {
-      await requireFn(backend.ensureDirectoryLaunchpad)({ directoryKey: dirId } as unknown as Parameters<NonNullable<FederationBackendOperations["ensureDirectoryLaunchpad"]>>[0]);
-      return true;
-    },
-    async attach({ backend: b, threadId, dirId }) {
-      await requireFn(backend.attachDirectoryToThread)({ backend: b, threadId, path: dirId });
-      return true;
-    },
-    async detach({ backend: b, threadId, dirId }) {
-      await requireFn(backend.detachDirectoryFromThread)({
-        backend: b, threadId, directory: { id: dirId, kind: "local", label: dirId, path: dirId },
+    async ensure(request) {
+      const { launchpad, ...result } = await requireFn(backend.ensureDirectoryLaunchpad)(request);
+      const { prompt: _prompt, federationTarget: _target, ...configuration } = projectFederatedLaunchpad(launchpad);
+      return omitUndefinedFields({
+        ...result, launchpad: launchpadSettings(configuration), defaults: launchpadSettings(result.defaults),
       });
-      return true;
     },
+    attach: request => requireFn(backend.attachDirectoryToThread)(request),
+    detach: request => requireFn(backend.detachDirectoryFromThread)(request),
       async materialize({ dirId, launchpad, input, messageOrigin, resolveInput, clearDeveloperInstructions, collaborationMode, ...settings }, caller) {
         if (!caller.threadAuthority) throw new CommandError(E.ERR_SCOPE_DENIED);
         const { clearSkillProfile, ...draft } = launchpad ?? {};
@@ -423,12 +408,6 @@ function bindWorkspacePorts(desktop: DesktopEngineServices): DesktopPlatformServ
         const { id, kind, origin, status, scheduledFor, createdAt, updatedAt } = scheduledAction;
         return omitUndefinedFields({ ...created, scheduledAction: { id, kind, origin, status, scheduledFor, createdAt, updatedAt } });
       },
-    async manage({ dirId, action, operationId }, caller) {
-      await requireFn(backend.manageLaunchpadCreation)({
-        action, directoryKey: dirId, ...(operationId && { operationId }),
-      } as unknown as Parameters<NonNullable<FederationBackendOperations["manageLaunchpadCreation"]>>[0], caller.authenticatedOrigin);
-      return true;
-    },
     available: dir => requireFn(backend.applicationWorkspaceExists)(dir),
   };
 }
@@ -1126,6 +1105,14 @@ export function buildDesktopPlatformServices(params: {
           ...(selector.directoryKey && { directoryKey: selector.directoryKey }),
           ...(selector.knownRevision && { knownRevision: selector.knownRevision }),
         });
+        if (selector.configuration) {
+          const { revision, unchanged, directoryKey, defaults, directoryGitStatus } = result;
+          const launchpad = result.launchpad && redactLaunchpadAgentDraft(result.launchpad);
+          if (launchpad) delete launchpad.federationTarget;
+          return omitUndefinedFields({ revision, unchanged, directoryKey, configuration: {
+            defaults: defaults && launchpadSettings(defaults), launchpad: launchpad && launchpadSettings(launchpad), directoryGitStatus,
+          } });
+        }
         const projectLaunch = (item: Record<string, unknown> | undefined) => item && typeof item.backend === "string"
           ? omitUndefinedFields({
             backend: item.backend,

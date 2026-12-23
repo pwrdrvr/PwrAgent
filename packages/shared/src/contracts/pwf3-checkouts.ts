@@ -31,7 +31,7 @@ const recovery = row({
 });
 
 // Required nullable values use an explicit false sentinel, distinct from an absent field.
-function nullable<T>(schema: Schema<T>): Schema<T | null> {
+export function nullable<T>(schema: Schema<T>): Schema<T | null> {
   const wire = union(lit(false), schema);
   return {
     describe: wire.describe,

@@ -97,7 +97,7 @@ const originFencedTags = new Set<string>([
   "thread.cancelSchedule", "thread.runScheduled", "thread.execution", "thread.queueExecution",
   "thread.cancelExecution", "thread.option", "thread.agent", "thread.decision", "thread.guardian",
   "git.handoff", "git.newWorktree", "git.remove", "git.recreate", "git.moveMain",
-  "git.detach", "thread.continueEnvironment", "thread.acknowledgeEnvironment", "thread.dependency",
+  "directory.attach", "directory.detach", "git.detach", "thread.continueEnvironment", "thread.acknowledgeEnvironment", "thread.dependency",
 ]);
 
 export function desktopGatewayGrants(migrated: bigint, manage: bigint) {
@@ -558,6 +558,13 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         if (request.tag === "queue.edit" && "typedInput" in request && "replacement" in request.typedInput
           && (!ports.replaceQueuedMessage || context.callerNamespace || request.typedInput.replacement.kind !== "agent"
             || !request.typedInput.replacement.sourceThread)) return false;
+        if (request.tag === "launchpad.ensure" && "typedInput" in request) {
+          const ensure = request.typedInput.ensure;
+          if (!ensure || context.callerNamespace || !caps.includes("turn_control")
+            || (ensure.parentThreadInstanceId && ensure.parentThreadInstanceId !== viewer)
+            || [ensure.directoryPath, ensure.gitStatusSourcePath].some(path => path && !checkHostFilePathSafety(path).ok)) return false;
+        }
+        if (request.tag === "directory.attach" && "typedInput" in request && !checkHostFilePathSafety(request.typedInput.dirId).ok) return false;
         if (request.tag === "launchpad.materialize" && "typedInput" in request) {
           const { launchpad, parentThreadInstanceId, scheduledFor } = request.typedInput;
           if (context.callerNamespace || !caps.includes("turn_control")
@@ -2629,15 +2636,11 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const [request] = args;
     const res = await client.read({
       tag: "navigation.launchpad",
-      selector: omitUndefinedFields({ directoryKey: request?.directoryKey, knownRevision: request?.knownRevision }),
+      selector: omitUndefinedFields({ directoryKey: request?.directoryKey, knownRevision: request?.knownRevision, configuration: true as const }),
     });
-    return {
-      revision: res.revision,
-      unchanged: res.unchanged,
-      launchpadDefaults: res.defaults,
-      launchpad: res.launchpad,
-      directoryGitStatus: res.directoryGitStatus,
-    } as unknown as Awaited<ReturnType<Backend["getNavigationLaunchpadConfig"]>>;
+    if (!res.configuration) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return omitUndefinedFields({ protocol: 2 as const, revision: res.revision, directoryKey: res.directoryKey,
+      unchanged: res.unchanged, ...res.configuration });
   }
 
   override async searchFederatedThreads(...args: Parameters<Backend["searchFederatedThreads"]>) {
@@ -3620,36 +3623,51 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async ensureDirectoryLaunchpad(request: Input<"ensureDirectoryLaunchpad">) {
     const client = this.native();
     if (!client) return super.ensureDirectoryLaunchpad(request);
-    await confirmed(client, { ...admission(client), tag: "launchpad.ensure", target: { dirId: request.directoryKey }, typedInput: {} });
-    return {} as Awaited<ReturnType<Backend["ensureDirectoryLaunchpad"]>>;
+    const { directoryKey, federationTarget: _target, ...ensure } = request;
+    const receipt = await confirmed(client, { ...admission(client), tag: "launchpad.ensure",
+      target: { dirId: directoryKey }, typedInput: { ensure: omitUndefinedFields(ensure) } });
+    if (receipt.tag !== "launchpad.ensure" || !receipt.result?.ensured) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return { ...receipt.result.ensured, launchpad: { ...receipt.result.ensured.launchpad, prompt: "" } };
   }
 
   override async attachDirectoryToThread(request: Input<"attachDirectoryToThread">) {
     const client = this.native();
     if (!client) return super.attachDirectoryToThread(request);
-    await confirmed(client, { ...admission(client), tag: "directory.attach", target: { backend: request.backend ?? "codex", threadId: request.threadId }, typedInput: { dirId: request.path } });
-    return { ok: true } as unknown as Awaited<ReturnType<Backend["attachDirectoryToThread"]>>;
+    const receipt = await confirmed(client, { ...admission(client), tag: "directory.attach",
+      target: { backend: request.backend ?? "codex", threadId: request.threadId },
+      typedInput: { dirId: request.path, attachment: request.preferredBackend ? { preferredBackend: request.preferredBackend } : {} } });
+    if (receipt.tag !== "directory.attach" || !receipt.result?.attachedDirectory) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return receipt.result.attachedDirectory;
   }
 
   override async detachDirectoryFromThread(request: Input<"detachDirectoryFromThread">) {
     const client = this.native();
     if (!client) return super.detachDirectoryFromThread(request);
-    await confirmed(client, { ...admission(client), tag: "directory.detach", target: { backend: request.backend ?? "codex", threadId: request.threadId }, typedInput: { dirId: request.directory.path ?? request.directory.id } });
-    return { ok: true } as unknown as Awaited<ReturnType<Backend["detachDirectoryFromThread"]>>;
+    const { id, label, kind, path, worktreePath } = request.directory;
+    const receipt = await confirmed(client, { ...admission(client), tag: "directory.detach",
+      target: { backend: request.backend ?? "codex", threadId: request.threadId },
+      typedInput: { dirId: id, detachment: omitUndefinedFields({ id, label, kind, path, worktreePath }) } });
+    if (receipt.tag !== "directory.detach" || !receipt.result?.detachedDirectory) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return receipt.result.detachedDirectory;
   }
 
   override async manageLaunchpadCreation(request: Input<"manageLaunchpadCreation">) {
     const client = this.native();
     if (!client) return super.manageLaunchpadCreation(request);
-    const req = request as unknown as { action?: string; directoryKey?: string; operationId?: string };
-    if (req.action === "status" && req.operationId) {
-      return await client.read({ tag: "launchpad.status", selector: { operationId: req.operationId } }) as unknown as Awaited<ReturnType<Backend["manageLaunchpadCreation"]>>;
-    }
-    await confirmed(client, {
-      ...admission(client), tag: "launchpad.manage", target: { dirId: req.directoryKey ?? "launchpad" },
-      typedInput: { action: req.action === "cancel" ? "cancel" : "create", revision: emptyRev(), ...(req.operationId && { operationId: req.operationId }) },
-    });
-    return {} as Awaited<ReturnType<Backend["manageLaunchpadCreation"]>>;
+    const { operationId } = request;
+    const status = request.action === "read"
+      ? await client.read({ tag: "launchpad.status", selector: { operationId, creationStatus: true } })
+      : await confirmed(client, { ...admission(client), tag: "launchpad.manage",
+          target: { creationKey: { operationId } }, typedInput: { cancelCreation: true } });
+    const response = "creationStatus" in status ? status.creationStatus
+      : "tag" in status && status.tag === "launchpad.manage" ? status.result?.creationStatus : undefined;
+    if (!response) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    const { operation, cancellationAccepted } = response;
+    const result = operation?.result;
+    const scheduledAction = result?.scheduledAction;
+    return omitUndefinedFields({ cancellationAccepted, operation: operation && { ...operation, result: result && {
+      ...result, scheduledAction: scheduledAction && { ...scheduledAction, backend: result.backend, threadId: result.threadId, displayText: "" },
+    } } });
   }
 
   override async listRecentFileReferences() {
@@ -3908,7 +3926,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     if (!client) return super.handoffThreadWorkspace(request);
     const { backend, threadId, federationTarget: _target, ...gitAction } = request;
     const target = { backend, threadId };
-    const tag = gitAction.direction === "worktree-to-worktree" ? "git.newWorktree" : "git.handoff";
+    const tag = gitAction.direction === "worktree-to-worktree" || gitAction.baseRef ? "git.newWorktree" : "git.handoff";
     const receipt = await confirmed(client, { ...admission(client), tag, target, typedInput: { gitAction } });
     if (receipt.tag !== tag || !receipt.result || !("gitResult" in receipt.result)) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
     return receipt.result.gitResult;
