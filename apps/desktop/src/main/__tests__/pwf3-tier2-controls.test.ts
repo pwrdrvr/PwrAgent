@@ -352,3 +352,44 @@ it.each([false, true])("keeps parent guards, owner validation and relative child
   expect(mount).toHaveBeenCalledWith(child);
   expect(legacy).not.toHaveBeenCalled();
 });
+
+it.each([false, true])("keeps Agent edits, removals and the actual MCP target (routed %s)", async routed => {
+  const { backend, owner, legacy } = await network(routed, false, undefined, undefined, undefined, true);
+  const thread = { backend: "codex", threadId: "t" } as const;
+  const agent = { name: "Reviewer", instructions: "Check the owners." };
+  const applied = { ...agent, updatedAt: 7, instructionLineCount: 1, instructionsTooLong: false };
+  const change = { enabled: false, requestedAt: 9 };
+  const setThreadAgent = vi.fn().mockResolvedValueOnce({ agent: applied })
+    .mockResolvedValueOnce({ agent: applied, queuedAgentChange: { agent: null, requestedAt: 9 } });
+  const reloadCodexMcpConfig = vi.fn(async () => ({ ...thread, queued: true }));
+  Object.assign(owner.desktop.registry, { setThreadAgent });
+  Object.assign(owner.desktop.backend, { reloadCodexMcpConfig });
+  expect(await backend.setThreadAgent({ ...thread, agent })).toEqual({ ...thread, agent: applied });
+  expect(await backend.setThreadAgent({ ...thread, agent: null })).toEqual({ ...thread, agent: applied, agentChange: change });
+  expect(setThreadAgent.mock.calls).toEqual([[{ ...thread, agent }], [{ ...thread, agent: null }]]);
+  expect(await backend.reloadCodexMcpConfig(thread)).toEqual({ ...thread, queued: true });
+  expect(reloadCodexMcpConfig).toHaveBeenCalledExactlyOnceWith(thread);
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("round trips an older prompt, file rewind and caller-scoped undo (routed %s)", async routed => {
+  const { backend, owner, legacy } = await network(routed);
+  const thread = { backend: "claude", threadId: "t" } as const;
+  const target = { messageId: "prompt", turnId: "older" };
+  const files = { paths: ["a.ts"], insertions: 2, deletions: 1 };
+  const preview = { ...thread, target, files };
+  const request = { ...thread, target, mode: "conversation-and-files" as const, removedTurnCount: 2 };
+  const rewindId = "31c6f41c-4d99-4627-bb48-829a039622db";
+  const result = { ...thread, target, mode: request.mode, updatedAt: 11, restoredFileCount: 1 };
+  const rewindThread = vi.fn(async () => ({ ...result, rewindId }));
+  const undoThreadRewind = vi.fn(async () => ({ ...thread, rewindId, updatedAt: 12 }));
+  Object.assign(owner.desktop.registry, { rewindThread, undoThreadRewind, previewThreadRewind: async () => preview });
+  expect(await backend.previewThreadRewind({ ...thread, target })).toEqual(preview);
+  const rewound = await backend.rewindThread(request);
+  expect(rewound).toEqual({ ...result, rewindId: expect.any(String) });
+  expect(rewindThread).toHaveBeenCalledExactlyOnceWith(request);
+  const undo = { ...thread, rewindId: rewound.rewindId! };
+  expect(await backend.undoThreadRewind(undo)).toEqual({ ...undo, updatedAt: 12 });
+  expect(undoThreadRewind).toHaveBeenCalledExactlyOnceWith({ ...thread, rewindId });
+  expect(legacy).not.toHaveBeenCalled();
+});

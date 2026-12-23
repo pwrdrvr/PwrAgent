@@ -611,6 +611,19 @@ const named = row({ id, name: label });
 const state = row({ id, status: id, revision });
 const totals = row({ inputTokens: u64, outputTokens: u64, costMicros: u64 });
 const file = row({ path: id, name: id, length: u64 });
+const promptTarget = row({ messageId: id, turnId: opt(id) });
+const rewindMode = one("conversation", "conversation-and-files");
+const rewindPreview = row({
+  unavailableReason: opt(body), filesUnavailableReason: opt(body),
+  files: opt(row({ paths: array(text(4096, 1), 200), insertions: u53, deletions: u53 })),
+});
+const agentDesignation = row({
+  name: id, instructions: opt(body), instructionsDelivery: opt(lit("workspace-file")),
+  instructionLineCount: u32, instructionsTooLong: bool, updatedAt: u53,
+});
+const designationResult = row({
+  agent: opt(agentDesignation), agentChange: opt(row({ enabled: bool, error: opt(body), requestedAt: opt(u53) })),
+});
 const model = row({ backend: id, model: id, effort: opt(id) });
 const gitThread = row({ gitThread: threadKey });
 const prMethod = one("squash", "merge", "rebase");
@@ -841,7 +854,8 @@ function buildQueries() {
       waiting: opt(row({ thread: threadKey, revision })), admitted: opt(row({ turnId: opt(id) })),
     })),
     "turn.active": query(2, 4n)(threadKey, row({ turnId: opt(id) })),
-    "rewind.preview": sensitive(row({ thread: threadKey, turnId: id }), list(file)),
+    "rewind.preview": sensitive(row({ thread: threadKey, turnId: id, promptTarget: opt(promptTarget) }),
+      row({ items: array(file, 200), nextCursor: opt(cursor), rewindPreview: opt(rewindPreview) })),
     "mcp.connections": sensitive(listing, list(state)),
     "mcp.threadConnections": sensitive(threadPage, list(state)),
     "mcp.describe": sensitive(threadPage, list(named)),
@@ -1243,8 +1257,11 @@ function buildCommands() {
       row({ revision, dismissedCount: opt(u32) })),
     "thread.compact": operate(threadKey, row({ ...expected, compactDetails: opt(lit(true)) }),
       row({ revision, compactResult: opt(row({ backend: nativeBackend, threadId: id, turnId: id, itemId: opt(id) })) })),
-    "thread.rewind": operate(threadKey, row({ ...expected, toTurnId: id })),
-    "thread.undoRewind": operate(threadKey, request),
+    "thread.rewind": operate(threadKey, row({ ...expected, toTurnId: id,
+      rewindRequest: opt(row({ target: promptTarget, mode: rewindMode, removedTurnCount: opt(u32) })),
+    }), row({ revision, rewindResult: opt(row({ updatedAt: u53, restoredFileCount: opt(u32), logged: bool })) })),
+    "thread.undoRewind": operate(threadKey, row({ requestId: id, undoDetails: opt(lit(true)) }),
+      row({ revision, undoneAt: opt(u53) })),
     "schedule.upsert": schedule(threadKey, row({
       existing: opt(row(scheduled)), scheduledAt: u64, repeatMs: opt(bigint(1n)), target: scheduleTarget, scheduleWrite: opt(scheduleWrite),
     }), action),
@@ -1259,7 +1276,9 @@ function buildCommands() {
     "execution.cancel": manage(threadKey, row({ requestId: id, modeDetails: opt(lit(true)) }), modeResult),
     "runtime.option": manage(threadKey, row({ name: id, value: union(id, bool, u32), source: opt(one("configOption", "mode", "model")) }),
       row({ revision, runtimeResult: opt(row({ backend: nativeBackend, threadId: id, runtimeState: opt(acpRuntime) })) })),
-    "thread.agent": manage(threadKey, row({ agentId: id })),
+    "thread.agent": manage(threadKey, row({ agentId: id, agentEdit: opt(union(
+      lit("clear"), row({ name: id, instructions: opt(body) }),
+    )) }), row({ revision, designationResult: opt(designationResult) })),
     "agent.writeMemory": manage(threadKey, row({ text: body, revision })),
     "thread.tokenMiser": manage(threadKey, row({ enabled: union(bool, lit("inherit")) })),
     "thread.jobMonitor": manage(threadKey, flag),
@@ -1447,7 +1466,7 @@ function buildCommands() {
     "checkout.delegate": checkout(allocation, row({ delegate: peer, authorityAction: opt(checkoutAction) }), union(allocation, checkoutOutcome)),
   });
   const administration = () => ({
-    "admin.reloadMcp": host(ownerTarget, empty),
+    "admin.reloadMcp": host(ownerTarget, row({ reloadThread: opt(threadKey) })),
     "admin.launch": host(ownerTarget, row({ applicationId: id, launch: opt(row({
       kind: one("editor", "terminal"), targetPath: label, targetLine: opt(u32), targetColumn: opt(u32),
     })) })),

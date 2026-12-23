@@ -1073,7 +1073,7 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
   }
   const registry = options.registry;
   if (registry) {
-    writes.threadUndoRewind = async (target, { requestId }, caller) => {
+    writes.threadUndoRewind = async (target, { requestId, undoDetails }, caller) => {
       if (target.backend !== "claude") return failed;
       let receipt;
       try {
@@ -1085,10 +1085,13 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
         throw error;
       }
       if (receipt.tag !== "thread.rewind" || receipt.outcome !== "completed" || !receipt.result) return failed;
+      if (receipt.result.rewindResult?.logged === false) return failed;
       const hex = Buffer.from(receipt.result.revision).toString("hex");
       const rewindId = [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
-      await registry.undoThreadRewind({ ...local(target), rewindId });
-      return completed;
+      const result = await registry.undoThreadRewind({ ...local(target), rewindId });
+      if (!undoDetails) return completed;
+      if (result.rewindId !== rewindId || result.backend !== target.backend || result.threadId !== target.threadId) return failed;
+      return { ...completed, result: { revision: revision(result.updatedAt), undoneAt: result.updatedAt } };
     };
   }
   if (admin) {

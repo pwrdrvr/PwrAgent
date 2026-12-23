@@ -1,3 +1,4 @@
+import { summarizeThreadAgentChange } from "@pwragent/shared/navigation-state";
 import { parentReply } from "@pwragent/shared/contracts/pwf3-placement";
 import { stageIntakeAttachments } from "./federation-turn-input-attachments";
 import type {
@@ -113,7 +114,7 @@ export interface DesktopPlatformServices extends DesktopServices {
     listConnections(): Promise<McpConnectionStatus[]>;
     // App bindings are minted for a specific viewer and invocation.
     resolve(viewer: string, appId: string): ReadMcpAppRequest | undefined;
-    reload(caller: Write): Promise<boolean>;
+    reload(caller: Write, thread?: Thread): Promise<boolean>;
   };
   workspace: {
     launchpad(dirId: string, caller: Read): Promise<{ command: string; path: string }>;
@@ -610,8 +611,17 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
       return { text, end: nextOffset === undefined, ...(source && { range }) };
     },
     toolsHistory: historyReader(d),
-    async rewindPreview({ thread, turnId }, c) {
+    async rewindPreview({ thread, turnId, promptTarget }, c) {
       const t = local(thread);
+      if (promptTarget) {
+        if ((promptTarget.turnId ?? promptTarget.messageId) !== turnId) reject(E.ERR_INVALID_REQUEST);
+        const result = await registry.previewThreadRewind({ ...t, target: promptTarget });
+        if (!same(t, result) || result.target.messageId !== promptTarget.messageId
+          || result.target.turnId !== promptTarget.turnId) reject(E.ERR_PROFILE_UNSUPPORTED);
+        const { unavailableReason, filesUnavailableReason, files: previewFiles } = result;
+        if (previewFiles && previewFiles.paths.length > 200) reject(E.ERR_ITEM_TOO_LARGE);
+        return { items: [], rewindPreview: omitUndefinedFields({ unavailableReason, filesUnavailableReason, files: previewFiles }) };
+      }
       const messageId = await d.turns.messageId(t, turnId) ?? reject(E.ERR_RESOURCE_NOT_FOUND);
       const result = await registry.previewThreadRewind({ ...t, target: { turnId, messageId } });
       if (!same(t, result) || result.unavailableReason || result.filesUnavailableReason || !result.files) {
@@ -1026,17 +1036,22 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       const compactResult = omitUndefinedFields(await turns.compact(thread));
       return i.compactDetails ? { ...completed, result: { revision: revision(compactResult), compactResult } } : completed;
     },
-    async threadRewind(t, { toTurnId, expectedTurnId }) {
+    async threadRewind(t, { toTurnId, expectedTurnId, rewindRequest }) {
       const thread = local(t);
-      const messageId = await turns.messageId(thread, toTurnId);
-      if (!messageId || turns.latestTurnId(thread) !== expectedTurnId) return failed;
-      const { rewindId } = await registry.rewindThread({ ...thread, target: { messageId, turnId: toTurnId }, mode: "conversation" });
-      // The UUID identifies this revision of the owner's rewind log. Store
-      // its 16 bytes in the existing durable result, never the prompt text.
-      if (!rewindId) return completed;
-      const bytes = Buffer.from(rewindId.replaceAll("-", ""), "hex");
+      if (rewindRequest && (rewindRequest.target.turnId ?? rewindRequest.target.messageId) !== toTurnId) return failed;
+      const messageId = rewindRequest?.target.messageId ?? await turns.messageId(thread, toTurnId);
+      if (!messageId || !current(thread, expectedTurnId)) return failed;
+      const result = await registry.rewindThread({
+        ...thread, ...(rewindRequest ?? { target: { messageId, turnId: toTurnId }, mode: "conversation" }),
+      });
+      const { rewindId, updatedAt, restoredFileCount } = result;
+      // Keep prompt text out of durable receipts. The caller's request ID
+      // resolves the owner's UUID after a reconnect through command.receipt.
+      if (!rewindId && !rewindRequest) return completed;
+      const bytes = rewindId ? Buffer.from(rewindId.replaceAll("-", ""), "hex") : revision(updatedAt);
       if (bytes.length !== 16) reject(E.ERR_INTERNAL);
-      return { ...completed, result: { revision: bytes } };
+      const rewindResult = rewindRequest && omitUndefinedFields({ updatedAt, restoredFileCount, logged: Boolean(rewindId) });
+      return { ...completed, result: { revision: bytes, ...(rewindResult && { rewindResult }) } };
     },
     async scheduleUpsert(t, i, c, w) {
       const actionId = await turns.schedule({ ...local(t), ...i }, { ...c, ...w });
@@ -1066,6 +1081,15 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       return { ...completed, result: { revision: revision(runtimeResult), runtimeResult } };
     },
     async threadAgent(t, i, c, w) {
+      if (i.agentEdit) {
+        const agent = i.agentEdit === "clear" ? null : i.agentEdit;
+        if ((agent?.name ?? "clear") !== i.agentId) return failed;
+        const overlay = await registry.setThreadAgent({ ...local(t), agent });
+        const designationResult = omitUndefinedFields({
+          agent: overlay.agent, agentChange: summarizeThreadAgentChange(overlay.queuedAgentChange),
+        });
+        return { ...completed, result: { revision: revision(designationResult), designationResult } };
+      }
       const agent = turns.agent(i.agentId, { ...c, ...w });
       if (!agent) return failed;
       await registry.setThreadAgent({ ...local(t), agent });
@@ -1442,7 +1466,7 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       const result = await checkout.delegate(t, i.delegate, { ...c, ...w });
       return result ? { ...completed, result } : failed;
     },
-    adminReloadMcp: (_, __, c, w) => confirm(d.mcp.reload({ ...c, ...w })),
+    adminReloadMcp: (_, i, c, w) => confirm(d.mcp.reload({ ...c, ...w }, i.reloadThread && local(i.reloadThread))),
     adminLaunch: (_, i, c, w) => confirm(host.launch(i, { ...c, ...w })),
     async adminTrust(t, i, c, w) {
       const trustResult = omitUndefinedFields(await host.trust(t.projectKey, i, { ...c, ...w }));

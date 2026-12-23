@@ -1155,9 +1155,10 @@ export function buildDesktopPlatformServices(params: {
     mcp: {
       listConnections: async () => (await requireFn(backend.listMcpConnections)()).connections,
       resolve: (viewer, appId) => desktop.mcpResolve?.(viewer, appId),
-      async reload() {
-        await requireFn(backend.reloadCodexMcpConfig)({ backend: "codex", threadId: "owner" });
-        return true;
+      async reload(_caller, thread = { backend: "codex", threadId: "owner" }) {
+        if (thread.backend !== "codex") return false;
+        const result = await requireFn(backend.reloadCodexMcpConfig)(thread);
+        return result.queued && result.backend === thread.backend && result.threadId === thread.threadId;
       },
     },
     workspace: bindWorkspacePorts(desktop),

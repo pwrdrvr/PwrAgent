@@ -3317,27 +3317,38 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async previewThreadRewind(request: Input<"previewThreadRewind">) {
     const client = this.native();
     if (!client) return super.previewThreadRewind(request);
-    const turnId = request.target.turnId ?? "active";
-    const res = await client.read({ tag: "rewind.preview", selector: { thread: identity(request), turnId } });
-    return { ...identity(request), files: { paths: res.items.map(i => i.path) } } as unknown as Awaited<ReturnType<Backend["previewThreadRewind"]>>;
+    const { backend, threadId, target } = request;
+    const result = await client.read({ tag: "rewind.preview", selector: {
+      thread: { backend, threadId }, turnId: target.turnId ?? target.messageId, promptTarget: omitUndefinedFields(target),
+    } });
+    if (!result.rewindPreview) unsupported();
+    return { backend, threadId, target, ...result.rewindPreview };
   }
 
   override async rewindThread(request: Input<"rewindThread">) {
     const client = this.native();
     if (!client) return super.rewindThread(request);
-    const turnId = request.target.turnId ?? "active";
-    const r = await client.command({
-      ...admission(client), tag: "thread.rewind", target: identity(request),
-      typedInput: { expectedTurnId: turnId, toTurnId: turnId },
+    const { backend, threadId, target, mode, removedTurnCount } = request;
+    const thread = { backend, threadId };
+    const expectedTurnId = (await client.read({ tag: "turn.active", selector: thread })).turnId ?? "idle";
+    const receipt = await confirmed(client, {
+      ...admission(client), tag: "thread.rewind", target: thread,
+      typedInput: { expectedTurnId, toTurnId: target.turnId ?? target.messageId,
+        rewindRequest: omitUndefinedFields({ target, mode, removedTurnCount }) },
     });
-    return { rewindId: r.requestId } as unknown as Awaited<ReturnType<Backend["rewindThread"]>>;
+    if (receipt.tag !== "thread.rewind" || !receipt.result?.rewindResult) unsupported();
+    const { logged, ...result } = receipt.result.rewindResult;
+    return { ...thread, target, mode, ...result, ...(logged && { rewindId: receipt.requestId }) };
   }
 
   override async undoThreadRewind(request: Input<"undoThreadRewind">) {
     const client = this.native();
     if (!client) return super.undoThreadRewind(request);
-    await confirmed(client, { ...admission(client), tag: "thread.undoRewind", target: identity(request), typedInput: { requestId: request.rewindId } });
-    return {} as Awaited<ReturnType<Backend["undoThreadRewind"]>>;
+    const { backend, threadId, rewindId } = request;
+    const receipt = await confirmed(client, { ...admission(client), tag: "thread.undoRewind",
+      target: { backend, threadId }, typedInput: { requestId: rewindId, undoDetails: true } });
+    if (receipt.tag !== "thread.undoRewind" || receipt.result?.undoneAt === undefined) unsupported();
+    return { backend, threadId, rewindId, updatedAt: receipt.result.undoneAt };
   }
 
   override async listMcpConnections() {
@@ -3398,8 +3409,10 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async reloadCodexMcpConfig(request: Input<"reloadCodexMcpConfig">) {
     const client = this.native();
     if (!client) return super.reloadCodexMcpConfig(request);
-    await confirmed(client, { ...admission(client), tag: "admin.reloadMcp", target: { owner: client.peer }, typedInput: {} });
-    return {} as Awaited<ReturnType<Backend["reloadCodexMcpConfig"]>>;
+    const { backend, threadId } = request;
+    await confirmed(client, { ...admission(client), tag: "admin.reloadMcp", target: { owner: client.peer },
+      typedInput: { reloadThread: { backend, threadId } } });
+    return { backend, threadId, queued: true as const };
   }
 
   override async controlActiveTurn(request: Input<"controlActiveTurn">) {
@@ -3509,8 +3522,11 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async setThreadAgent(request: Input<"setThreadAgent">) {
     const client = this.native();
     if (!client) return super.setThreadAgent(request);
-    await confirmed(client, { ...admission(client), tag: "thread.agent", target: { backend: request.backend ?? "codex", threadId: request.threadId }, typedInput: { agentId: request.agent?.name ?? "" } });
-    return {} as Awaited<ReturnType<Backend["setThreadAgent"]>>;
+    const { backend = "codex", threadId, agent } = request;
+    const receipt = await confirmed(client, { ...admission(client), tag: "thread.agent", target: { backend, threadId },
+      typedInput: { agentId: agent?.name ?? "clear", agentEdit: agent ? omitUndefinedFields(agent) : "clear" } });
+    if (receipt.tag !== "thread.agent" || !receipt.result?.designationResult) unsupported();
+    return { backend, threadId, ...receipt.result.designationResult };
   }
 
   override async setThreadModelSettings(request: Input<"setThreadModelSettings">) {
