@@ -1274,6 +1274,9 @@ export function registerFederationPtyHandlers(params: {
 export type FederationRemotePtyOperations = {
   list?(request: { backend: AppServerBackendKind; threadId: string }): Promise<IntegratedTerminalSessionSummary[]>;
   snapshot?(request: FederationPtyCloseRequest): Promise<FederationPtyOpenResponse>;
+  /** Bind a new output stream after the owner reports that it dropped the
+   *  last one. Absent where output is not carried on its own stream. */
+  recover?(request: { sessionId: string }): Promise<void>;
   rename?(request: { sessionId: string; name: string }): Promise<void>;
   open(request: FederationPtyOpenRequest): Promise<FederationPtyOpenResponse>;
   input(request: FederationPtyInputRequest): Promise<void>;

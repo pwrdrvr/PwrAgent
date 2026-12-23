@@ -33,7 +33,7 @@ import { readPwf3Selection, readPwf3DetailPage, readPwf3Queue, readPwf3QueueGene
 import { Pwf3CollectionId, Pwf3CoreFeature, Pwf3GrantScope, Pwf3ProfileId, WireErrorCode, type CollectionRead, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import type { FederationGatewayConnection } from "./federation-transport";
 import type { FederationServices } from "./federation-services";
-import type { FederationPtyService, FederationPtyOpenRequest, FederationPtyCloseRequest, FederationRemotePtyOperations } from "./federation-pty-service";
+import type { FederationPtyService, FederationPtyOpenRequest, FederationPtyOpenResponse, FederationPtyCloseRequest, FederationRemotePtyOperations } from "./federation-pty-service";
 import type { CarrierConfig } from "./pwf3-carrier-host";
 import { carrierLabel, observePwf3Session, selectPwf3Method } from "./pwf3-telemetry";
 import { ResourceRpc, resourceMethods, type ResourceHost } from "./pwf3-resource-rpc";
@@ -129,6 +129,8 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     terminals: Map<number, { id: string; detach?: (exited?: boolean) => void }>;
     outputs: Map<number, Output>;
     viewerStreams: Map<string, number>;
+    opening: Set<Promise<unknown>>;
+    attaching: Map<string, Promise<FederationPtyOpenResponse>>;
     ownerStreams: Map<string, number>;
     upstream: boolean;
   }>();
@@ -525,6 +527,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     sessions.set(session, { revisions: new CollectionRevisions(), viewers: new Map(), link, navigation, directory,
       tunnels: new Map(), terminals: new Map(),
       outputs: new Map(), viewerStreams: new Map(), ownerStreams: new Map(),
+      opening: new Set(), attaching: new Map(),
       receivers: new Map(), upstream: !!callbacks });
     native.attach(session, !!callbacks);
     if (capabilities) {
@@ -857,7 +860,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         selectPwf3Method("lane4", "direct", "legacy", "unavailable");
         return legacy();
       }
-      const { outputs, viewerStreams } = get(session);
+      const { outputs, viewerStreams, opening, attaching } = get(session);
       const lookup = (id: string) => {
         if (session.signal.aborted) return;
         return viewerStreams.get(terminalKey(peer, id));
@@ -927,11 +930,40 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
           throw error;
         }
       };
+      const open = (request: FederationPtyOpenRequest) => {
+        const pending = attachPty(request).finally(() => opening.delete(pending));
+        opening.add(pending);
+        return pending;
+      };
+      // Two reattaches would stop each other's stream. Join the one in flight.
+      const reattach = (sessionId: string) => {
+        const key = terminalKey(peer, sessionId);
+        const active = attaching.get(key);
+        if (active) return active;
+        const pending = attachPty({ sessionId }).finally(() => attaching.delete(key));
+        attaching.set(key, pending);
+        return pending;
+      };
+      const attached = (sessionId: string) => attaching.get(terminalKey(peer, sessionId))?.catch(() => undefined);
+      // The owner sends its notice after it dropped the stream, so a stream
+      // this viewer still holds proves nothing, and a reattach in flight may
+      // precede the drop. Start one after it, which a burst of notices joins.
+      const recover = async (sessionId: string) => {
+        // An open learns its id last. Let it finish, or the owner would
+        // replace the stream that its reply is about to use.
+        if (!requestedSizes.has(terminalKey(peer, sessionId))) await Promise.allSettled(opening);
+        await attached(sessionId);
+        await reattach(sessionId);
+      };
       return {
         list: request => legacy().list!(request),
         snapshot: request => lookup(request.sessionId) || !(session.features & Pwf3CoreFeature.CORE_STREAM_RELAY)
-          ? legacy().snapshot!(request) : attachPty(request),
-        open: attachPty,
+          ? legacy().snapshot!(request) : reattach(request.sessionId),
+        async recover(request) {
+          if (session.features & Pwf3CoreFeature.CORE_STREAM_RELAY) await recover(request.sessionId);
+          else await legacy().snapshot!(request);
+        },
+        open,
         rename: request => legacy().rename!(request),
         // The remote consumer has already returned the exact frame credit
         // on Lane 1. A later renderer ack has no stream identity.
@@ -939,9 +971,11 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
           if (!host.consumedPty) await legacy().ack(request);
         },
         async input(request) {
+          // Input sent on a stream that is being replaced can be discarded.
+          await attached(request.sessionId);
           let streamId = lookup(request.sessionId);
           if (!streamId && host.consumedPty) {
-            await attachPty({ sessionId: request.sessionId });
+            await reattach(request.sessionId);
             streamId = lookup(request.sessionId);
           }
           if (!(session.peerReceiveScopes & 64n)) throw new Error("Terminal grant unavailable");
@@ -952,10 +986,11 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         },
         async resize(request) {
           requestSize(terminalKey(peer, request.sessionId), request);
+          await attached(request.sessionId);
           const streamId = lookup(request.sessionId);
           if (!streamId && host.consumedPty) {
             // Reattaching sends the size recorded above.
-            await attachPty({ sessionId: request.sessionId });
+            await reattach(request.sessionId);
             if (lookup(request.sessionId)) return;
           }
           if (!(session.peerReceiveScopes & 64n)) throw new Error("Terminal grant unavailable");
