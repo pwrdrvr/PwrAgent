@@ -1,3 +1,4 @@
+import * as mcp from "./pwf3-mcp";
 import { dependency, dependencyMetadata, dependencyMutation, dependencyReply, dependencySelection } from "./pwf3-dependencies";
 import * as factoryV2 from "./pwf3-factory-v2";
 import * as launchpadFields from "./pwf3-launchpad";
@@ -860,11 +861,16 @@ function buildQueries() {
     "turn.active": query(2, 4n)(threadKey, row({ turnId: opt(id) })),
     "rewind.preview": sensitive(row({ thread: threadKey, turnId: id, promptTarget: opt(promptTarget) }),
       row({ items: array(file, 200), nextCursor: opt(cursor), rewindPreview: opt(rewindPreview) })),
-    "mcp.connections": sensitive(listing, list(state)),
-    "mcp.threadConnections": sensitive(threadPage, list(state)),
-    "mcp.describe": sensitive(threadPage, list(named)),
-    "mcp.app": sensitive(row({ appId: id }), named),
-    "mcp.servers": sensitive(threadPage, list(named)),
+    "mcp.connections": sensitive(row({ ...page, mcpDetails: opt(lit(true)) }),
+      row({ items: array(state, 200), nextCursor: opt(cursor), connectionPage: opt(array(mcp.connections, 200)) })),
+    "mcp.threadConnections": sensitive(row({ thread: threadKey, ...page, mcpDetails: opt(lit(true)) }),
+      row({ items: array(state, 200), nextCursor: opt(cursor), mcpSelection: opt(mcp.selection) })),
+    "mcp.describe": sensitive(row({ thread: threadKey, ...page, mcpDetails: opt(lit(true)) }),
+      row({ items: array(named, 200), nextCursor: opt(cursor), mcpReport: opt(mcp.report) })),
+    "mcp.app": sensitive(row({ appId: id, invocation: opt(mcp.invocation) }),
+      row({ id, name: label, mcpDocument: opt(mcp.document) })),
+    "mcp.servers": sensitive(row({ thread: threadKey, ...page, mcpDetails: opt(row({ detail: opt(mcp.detail) })) }),
+      row({ items: array(named, 200), nextCursor: opt(cursor), mcpInventory: opt(mcp.servers) })),
     "agent.memory": sensitive(row({ threadId: id, backend: id, memoryRead: opt(union(
       row({ action: one("list", "read_index") }), row({ action: lit("read_note"), noteId }),
     )) }), row({ text: body, revision, memoryResult: opt(union(memoryVersion, row({ noteIds: array(noteId, 128) }))) })),
@@ -1273,7 +1279,8 @@ function buildCommands() {
     }), action),
     "schedule.cancel": schedule(threadKey, row(scheduled)),
     "schedule.run": schedule(threadKey, row(scheduled)),
-    "mcp.configure": manage(threadKey, row({ connections: array(id, 100) })),
+    "mcp.configure": manage(threadKey, row({ connections: array(id, 100), mcpOptions: opt(mcp.options) }),
+      row({ revision, mcpSelection: opt(mcp.selection) })),
     "execution.set": manage(threadKey, row({ mode: id, acpMode: opt(row({
       source: one("configOption", "mode", "model"), optionId: id, value: id,
     })), modeDetails: opt(lit(true)) }), modeResult),
@@ -1294,7 +1301,8 @@ function buildCommands() {
     "thread.model": manage(threadKey, row({ backend: id, model: id, effort: opt(id), modelOptions: opt(row(modelOptions)) }),
       row({ revision, modelResult: opt(row({ backend: nativeBackend, threadId: id, ...modelOptions })) })),
     "model.record": manage(ownerTarget, model),
-    "mcp.call": operate(threadKey, row({ ...expected, appId: id, tool: id, arguments: array(setting, 64) })),
+    "mcp.call": operate(threadKey, row({ ...expected, appId: id, tool: id, arguments: array(setting, 64),
+      toolCall: opt(mcp.toolCall) }), row({ revision, toolReply: opt(mcp.toolReply) })),
     "approval.decide": operate(threadKey, row({ ...approval, answer: opt(approvalEvidence),
       screenshots: opt(array(row({ questionId: id, ref: resourceRef }), 8, 1)) }),
       row({ revision, answered: opt(row({ ...controlled, turnId: opt(id) })) })),
@@ -1832,6 +1840,11 @@ function buildRegistry() {
         "gitThread" in selector ? { additionalProfiles: [[2, 5]] } : {});
       continue;
     }
+    if (tag.startsWith("mcp.")) {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        "mcpDetails" in selector || "invocation" in selector ? { profileVersion: 5 } : {});
+      continue;
+    }
     if (tag === "agent.memory" || tag === "rewind.preview") {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
         "memoryRead" in selector || "promptTarget" in selector ? { profileVersion: 5 } : {});
@@ -1907,7 +1920,8 @@ function buildRegistry() {
       if ("dependencyMutation" in v.typedInput || "reloadThread" in v.typedInput) {
         return { additionalProfiles: [...additionalProfiles, [2, 5] as const] };
       }
-      if ("agentEdit" in v.typedInput || "memoryEdit" in v.typedInput
+      if ("toolCall" in v.typedInput) return { profileVersion: 5, requiredGrantScopes: mask | 3n };
+      if ("mcpOptions" in v.typedInput || "agentEdit" in v.typedInput || "memoryEdit" in v.typedInput
         || "rewindRequest" in v.typedInput || "undoDetails" in v.typedInput) return { profileVersion: 5 };
       if ("factoryAction" in v.typedInput) return {
         additionalProfiles: [...additionalProfiles, [2, 5] as const], requiredGrantScopes: mask | 4n,

@@ -477,3 +477,39 @@ it.each([false, true])("refuses extended edits before an older owner can apply a
   expect(effect).not.toHaveBeenCalled();
   expect(legacy).not.toHaveBeenCalled();
 });
+
+it.each([false, true])("keeps owner MCP state, redaction and invocation data (routed %s)", async routed => {
+  const { owner, viewer, gateway, backend, legacy } = await network(routed);
+  for (const node of [owner, viewer, gateway]) node?.caps.push("thread_mcp_connections");
+  const thread = { backend: "codex", threadId: "t" } as const;
+  const selection = { connectionIds: ["one"], providerServersEnabled: false };
+  const status = { id: "one", displayName: "Review", serverUrl: "", authMode: "none", kind: "stdio",
+    enabled: true, configured: true, state: "ready", createdAt: 1, updatedAt: 2 };
+  const report = { ...thread, providerServersEnabled: false, appliesAt: "next_turn", agentInventoryAvailable: true,
+    connections: [{ connectionId: "one", displayName: "Review", state: "ready", enabled: true, configured: true, toolCount: 12 }] };
+  const servers = { ...thread, detail: "full", servers: [{ name: "server", authStatus: "unsupported", environmentId: null,
+    tools: ["inspect"], resources: [{ name: "info", uri: "ui://info" }] }] };
+  const invocation = { ...thread, itemId: "item:1", turnId: "past" };
+  const tool = { binding: "owner-issued", tool: "inspect", arguments: { values: [null, 1.5, false, { nested: "x" }] } };
+  const app = { ...tool, server: "server", html: "<b>owned</b>", resourceUri: "ui://info", result: [2, true] };
+  const callMcpAppTool = vi.fn(async () => app.result);
+  const setThreadMcpConnections = vi.fn(async () => selection);
+  Object.assign(owner.desktop.registry, {
+    setThreadMcpConnections, readThreadMcpConnections: async () => selection, describeThreadMcpConnections: async () => report,
+    listThreadMcpServers: async () => servers, readMcpApp: async () => app, callMcpAppTool,
+  });
+  Object.assign(owner.desktop.backend, { listMcpConnections: async () => ({
+    connections: [{ ...status, stdio: { command: "owner-local" } }],
+  }) });
+  expect(await backend.listMcpConnections()).toEqual({ connections: [status] });
+  expect(await backend.readThreadMcpConnections(thread)).toEqual(selection);
+  const change = { ...thread, ...selection, reconnectConnectionId: "one" };
+  expect(await backend.setThreadMcpConnections(change)).toEqual(selection);
+  expect(setThreadMcpConnections).toHaveBeenCalledExactlyOnceWith(change);
+  expect(await backend.describeThreadMcpConnections(thread)).toEqual(report);
+  expect(await backend.listThreadMcpServers({ ...thread, detail: "full" })).toEqual(servers);
+  expect(await backend.readMcpApp(invocation)).toEqual(app);
+  expect(await backend.callMcpAppTool({ ...invocation, ...tool })).toEqual(app.result);
+  expect(callMcpAppTool).toHaveBeenCalledExactlyOnceWith({ ...invocation, ...tool });
+  expect(legacy).not.toHaveBeenCalled();
+});

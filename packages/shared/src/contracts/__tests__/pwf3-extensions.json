@@ -13,7 +13,7 @@
   "directory": "rIvkn1GyzV7jr8Nbar1sKUoxEXlgVv0ArBpQIGren0I=",
   "domain.read/navigation.workspace": "gZzRYs7frIjMHktlX+ZwkoRQVuZlOuC8iLtdcbz3weI=",
   "domain.read/search.metadata": "CrfJJxfmYjV4WMXno7P72Ksl0L741sI/80i7aHBKOy8=",
-  "events.subscribe/command": "G0Dgcxda0x0BPdDWF43dtZowlkPWn0PEwt8H9xQ61x0=",
+  "events.subscribe/command": "TQY6NZ2+bYenlXzSYLeOfeeaQMjQbS4M80w0yJtIv7A=",
   "events.subscribe/dashboard": "6P7O4y9Mf3/FVyAQQzEmM94m8kfqhQncxpYb/CesiBo=",
   "thread.subscribe/thread": "AK2NgEiz3RVYuXqk7tHbm/51f2C4lNK9CBsGLSNZCKY=",
   "resource.prepare": "U0WTfu37KE7kqCOo8aBOpn/evZ7e78xASHg+6fC4ESY=",
@@ -221,5 +221,14 @@
   "domain.read/agent.memory": "mHZprIOPq8NMTYpdqs5VB7uA5r2JoQEILkDfqlHSBYE=",
   "collection.read/12": "a3CrNrZtjF/EOoAXJ6+Y7BujdUcGi+f5Sx3NGJ/WIyw=",
   "command.dispatch/dependency.write": "n8cTZ2O+0jrVryO1DJeMvO/RHpYj/dcAKCUFo8Rz4u8=",
-  "command.receipt/dependency.write": "e8MgNiHEXjq9xirQ0wcb/Gvzdo0XuJqrK3YJoECrFrI="
+  "command.receipt/dependency.write": "e8MgNiHEXjq9xirQ0wcb/Gvzdo0XuJqrK3YJoECrFrI=",
+  "command.dispatch/mcp.call": "00rsJrEBaMNZQXY/XyfiNw+aQP1tH/+Ufj8iCqtnYsI=",
+  "command.dispatch/mcp.configure": "M86KHq9aIvWgkVQEs4T3pygMGO+QPs7xd/UA8l1iUrE=",
+  "command.receipt/mcp.call": "CMkbRC91LLSSXlnNungyewqKzSB66e/8ut/+kbIT4LU=",
+  "command.receipt/mcp.configure": "MwrJZBVssjxk0M9vLztoArEm3N4Q7x8lu2GA0aAA/bg=",
+  "domain.read/mcp.app": "fU5DIc+ZAtYZZVn+11dmKG0aOIDx4DAJXHzBariWI94=",
+  "domain.read/mcp.connections": "8PTCvtd6p9W+PTCQW3atyHTX73/lr2+dv3PmByHt2Mo=",
+  "domain.read/mcp.describe": "wYWhl5MAK/LVWZAjvMZP51oUII+VYcddMcSgTyW/Id0=",
+  "domain.read/mcp.servers": "sLZTD5fONAb+G3w/q+5Jaiv3kVt1PiNPxaPDVPDEp3Q=",
+  "domain.read/mcp.threadConnections": "nfPw5a0HNWC2oaxCUXG2xU+6ph2wadT1/14Xc5Bu6zY="
 }

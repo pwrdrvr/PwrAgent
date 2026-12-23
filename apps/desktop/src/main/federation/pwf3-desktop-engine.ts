@@ -479,6 +479,8 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           }
         }
         if ((request.tag === "thread.skills" || request.tag.startsWith("files.")) && !host.permissions().filePull) return false;
+        if ((request.tag === "mcp.call" || request.tag === "mcp.app") && (!caps.includes("thread_detail") || context.callerNamespace)) return false;
+        if (request.tag === "mcp.configure" && context.callerNamespace) return false;
         if (request.tag.startsWith("schedule.") && context.callerNamespace) return false;
         if (request.tag === "schedule.upsert" && "typedInput" in request) {
           const write = request.typedInput.scheduleWrite;
@@ -605,7 +607,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         if ("target" in request && request.tag !== "turn.start" && (request.tag.startsWith("turn.") || request.tag.startsWith("queue.")
           || (request.tag === "thread.fork" && !("typedInput" in request)) || request.tag === "handoff.send" || request.tag === "agent.stop"
           || request.tag === "thread.hibernate" || request.tag === "thread.lock" || request.tag === "thread.tokenMiser" || request.tag === "thread.model"
-          || originFencedTags.has(request.tag) || request.tag === "agent.writeMemory" || request.tag === "mcp.configure" || request.tag.startsWith("environment."))) {
+          || originFencedTags.has(request.tag) || request.tag === "agent.writeMemory" || request.tag === "mcp.call" || request.tag === "mcp.configure" || request.tag.startsWith("environment."))) {
           if (!("threadId" in target) || typeof target.threadId !== "string"
             || !("backend" in target) || typeof target.backend !== "string") return false;
           const { backend, threadId } = target;
@@ -3357,56 +3359,70 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async listMcpConnections() {
     const client = this.native();
     if (!client) return super.listMcpConnections();
-    const res = await client.read({ tag: "mcp.connections", selector: {} });
-    return { connections: res.items.map(i => ({ id: i.id, state: i.status })) } as unknown as Awaited<ReturnType<Backend["listMcpConnections"]>>;
+    const connections: Awaited<ReturnType<Backend["listMcpConnections"]>>["connections"] = [];
+    let cursor: Uint8Array | undefined;
+    do {
+      const result = await client.read({ tag: "mcp.connections", selector: {
+        mcpDetails: true, limit: 20, ...(cursor && { cursor }),
+      } });
+      if (!result.connectionPage || (!result.connectionPage.length && result.nextCursor)) unsupported();
+      connections.push(...result.connectionPage);
+      cursor = result.nextCursor;
+    } while (cursor);
+    return { connections };
   }
 
   override async readThreadMcpConnections(request: Input<"readThreadMcpConnections">) {
     const client = this.native();
     if (!client) return super.readThreadMcpConnections(request);
-    const res = await client.read({ tag: "mcp.threadConnections", selector: { thread: identity(request) } });
-    return { connectionIds: res.items.map(i => i.id) } as unknown as Awaited<ReturnType<Backend["readThreadMcpConnections"]>>;
+    const result = await client.read({ tag: "mcp.threadConnections", selector: { thread: identity(request), mcpDetails: true } });
+    return result.mcpSelection ?? unsupported();
   }
 
   override async setThreadMcpConnections(request: Input<"setThreadMcpConnections">) {
     const client = this.native();
     if (!client) return super.setThreadMcpConnections(request);
-    await confirmed(client, { ...admission(client), tag: "mcp.configure", target: identity(request), typedInput: { connections: request.connectionIds } });
-    return { connectionIds: request.connectionIds } as unknown as Awaited<ReturnType<Backend["setThreadMcpConnections"]>>;
+    const { connectionIds, providerServersEnabled, reconnectConnectionId } = request;
+    const receipt = await confirmed(client, { ...admission(client), tag: "mcp.configure", target: identity(request),
+      typedInput: { connections: connectionIds, mcpOptions: omitUndefinedFields({ providerServersEnabled, reconnectConnectionId }) } });
+    if (receipt.tag !== "mcp.configure" || !receipt.result?.mcpSelection) unsupported();
+    return receipt.result.mcpSelection;
   }
 
   override async describeThreadMcpConnections(request: Input<"describeThreadMcpConnections">) {
     const client = this.native();
     if (!client) return super.describeThreadMcpConnections(request);
-    const res = await client.read({ tag: "mcp.describe", selector: { thread: identity(request) } });
-    return { connections: res.items.map(i => ({ connectionId: i.id, displayName: i.name })) } as unknown as Awaited<ReturnType<Backend["describeThreadMcpConnections"]>>;
+    const result = await client.read({ tag: "mcp.describe", selector: { thread: identity(request), mcpDetails: true } });
+    if (!result.mcpReport) unsupported();
+    return { backend: request.backend, threadId: request.threadId, ...result.mcpReport };
   }
 
   override async readMcpApp(request: Input<"readMcpApp">) {
     const client = this.native();
     if (!client) return super.readMcpApp(request);
-    const res = await client.read({ tag: "mcp.app", selector: { appId: `${request.threadId}:${request.turnId}:${request.itemId}` } });
-    return { binding: res.id, tool: res.name } as unknown as Awaited<ReturnType<Backend["readMcpApp"]>>;
+    const { backend, threadId, itemId, turnId } = request;
+    const result = await client.read({ tag: "mcp.app", selector: { appId: itemId, invocation: { backend, threadId, itemId, turnId } } });
+    return result.mcpDocument ?? unsupported();
   }
 
   override async callMcpAppTool(request: Input<"callMcpAppTool">) {
     const client = this.native();
     if (!client) return super.callMcpAppTool(request);
-    await confirmed(client, {
-      ...admission(client), tag: "mcp.call", target: identity(request),
-      typedInput: {
-        expectedTurnId: request.turnId ?? "active", appId: request.binding, tool: request.tool,
-        arguments: Object.entries(request.arguments ?? {}).map(([name, value]) => ({ name, value: String(value) })),
-      },
-    });
-    return {};
+    const receipt = await confirmed(client, { ...admission(client), tag: "mcp.call", target: identity(request),
+      typedInput: { expectedTurnId: request.turnId, appId: request.binding, tool: request.tool, arguments: [],
+        toolCall: { itemId: request.itemId, arguments: request.arguments } } });
+    if (receipt.tag !== "mcp.call" || !receipt.result?.toolReply) unsupported();
+    return receipt.result.toolReply.result;
   }
 
   override async listThreadMcpServers(request: Input<"listThreadMcpServers">) {
     const client = this.native();
     if (!client) return super.listThreadMcpServers(request);
-    const res = await client.read({ tag: "mcp.servers", selector: { thread: identity(request) } });
-    return { servers: res.items.map(i => ({ name: i.name })) } as unknown as Awaited<ReturnType<Backend["listThreadMcpServers"]>>;
+    const result = await client.read({ tag: "mcp.servers", selector: {
+      thread: identity(request), mcpDetails: omitUndefinedFields({ detail: request.detail }),
+    } });
+    if (!result.mcpInventory) unsupported();
+    return { backend: request.backend, threadId: request.threadId, ...result.mcpInventory };
   }
 
   override async reloadCodexMcpConfig(request: Input<"reloadCodexMcpConfig">) {

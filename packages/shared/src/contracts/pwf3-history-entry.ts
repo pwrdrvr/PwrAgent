@@ -10,7 +10,7 @@ import {
 // order and append-only. This projection is independent of the portable
 // history/event segment and never appears in a baseline subscription.
 const body = text(16 * 1024 * 1024);
-const nil: Schema<null> = {
+export const nil: Schema<null> = {
   describe: () => ({ kind: "ref", name: "null" }),
   parse(input, _, path) {
     if (input !== null) throw new SchemaError("type", path, "null");
@@ -32,8 +32,8 @@ export const decimal: Schema<number> = {
 
 // Provider approval evidence is a data record. Its keys are data, never
 // operation fields. Preserve nulls, arrays and nested records distinctly.
-export const approvalEvidence: Schema<Record<string, unknown>> = {
-  describe: () => ({ kind: "ref", name: "approval evidence" }),
+export const providerValue: Schema<unknown> = {
+  describe: () => ({ kind: "ref", name: "provider value" }),
   parse(input, mode, path) {
     function visit(v: unknown, depth: number): { value: unknown; wire: DetCbor } {
       if (depth > 32) throw new SchemaError("depth", path, "approval evidence");
@@ -63,7 +63,13 @@ export const approvalEvidence: Schema<Record<string, unknown>> = {
       }
       return { value: Object.fromEntries(entries), wire: new Map([[2, pairs]]) };
     }
-    const parsed = visit(input, 0);
+    return visit(input, 0);
+  },
+};
+export const approvalEvidence: Schema<Record<string, unknown>> = {
+  describe: () => ({ kind: "ref", name: "approval evidence" }),
+  parse(input, mode, path) {
+    const parsed = providerValue.parse(input, mode, path);
     if (!parsed.value || typeof parsed.value !== "object" || Array.isArray(parsed.value)) {
       throw new SchemaError("type", path, "approval record");
     }

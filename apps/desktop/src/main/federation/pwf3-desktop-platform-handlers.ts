@@ -638,10 +638,20 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
       return { items };
     },
     async mcpConnections(s) {
+      if (s.mcpDetails) {
+        const connections = omitUndefinedFields(mcpConnectionsForPeer(await d.mcp.listConnections()));
+        const { items, nextCursor } = page(connections, s);
+        return { items: [], connectionPage: items, ...(nextCursor && { nextCursor }) };
+      }
       return page(mcpConnectionsForPeer(await d.mcp.listConnections()).map(({ id, state }) =>
         status({ id, status: state, version: state })), s);
     },
-    async mcpApp({ appId }, c) {
+    async mcpApp({ appId, invocation }, c) {
+      if (invocation) {
+        if (appId !== invocation.itemId) reject();
+        const app = await registry.readMcpApp(invocation);
+        return { id: app.binding, name: app.tool, mcpDocument: omitUndefinedFields(app) };
+      }
       const binding = d.mcp.resolve(c.authenticatedOrigin, appId) ?? reject();
       if (binding.federationTarget) reject();
       const app = await registry.readMcpApp(binding);
@@ -1127,6 +1137,14 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       return completed;
     },
     async mcpCall(t, i, c) {
+      if (i.toolCall) {
+        if (t.backend !== "codex" || i.arguments.length) return failed;
+        // The owner re-resolves this invocation and verifies the document
+        // binding against the current registration before invoking the tool.
+        const result = await registry.callMcpAppTool({ backend: "codex", threadId: t.threadId,
+          itemId: i.toolCall.itemId, turnId: i.expectedTurnId, binding: i.appId, tool: i.tool, arguments: i.toolCall.arguments });
+        return { ...completed, result: { revision: revision([i.appId, i.toolCall.itemId]), toolReply: { result } } };
+      }
       const app = d.mcp.resolve(c.authenticatedOrigin, i.appId);
       if (!app || !same(t, app) || app.turnId !== i.expectedTurnId || app.federationTarget) return failed;
       const args = Object.fromEntries(i.arguments.map(({ name, value }) => [name, value]));

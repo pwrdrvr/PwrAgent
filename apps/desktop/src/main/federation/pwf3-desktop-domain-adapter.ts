@@ -283,7 +283,7 @@ const commandBindings = {
 
 type Registry = Pick<DesktopBackendRegistry,
   "getActiveTurnForThread" | "isThreadLocked" | "listBackends" | "listThreadMcpServers" | "describeThreadMcpConnections"
-  | "setThreadMcpConnections" | "setThreadLock" | "renameThread" | "startThread" | "forkThread"
+  | "readThreadMcpConnections" | "setThreadMcpConnections" | "setThreadLock" | "renameThread" | "startThread" | "forkThread"
   | "setThreadJobMonitorCreation" | "setThreadTokenMiser" | "setThreadModelSettings" | "interruptTurn"
   | "runCodexEnvironmentAction" | "setCodexThreadEnvironment" | "undoThreadRewind"
   | "onEvent" | "unsnoozeThreadAndAncestorsOnOperatorReply" | "submitTurn" | "submitTurnIfIdle" | "steerTurn">;
@@ -392,16 +392,32 @@ function registryReads(registry: Registry): Partial<OwnerQueries> {
       return active ? { turnId: active.turnId } : {};
     },
     async mcpThreadConnections(selector) {
+      if (selector.mcpDetails) {
+        const mcpSelection = await registry.readThreadMcpConnections(local(selector.thread));
+        return { items: [], mcpSelection };
+      }
       const { connections } = await registry.describeThreadMcpConnections(local(selector.thread));
       return page(connections.map(({ connectionId, state, configured }) => ({
         id: connectionId, status: state, revision: revision([connectionId, state, configured]),
       })), selector);
     },
     async mcpDescribe(selector) {
+      if (selector.mcpDetails) {
+        const { backend, threadId, ...report } = await registry.describeThreadMcpConnections(local(selector.thread));
+        if (backend !== selector.thread.backend || threadId !== selector.thread.threadId) deny();
+        return { items: [], mcpReport: omitUndefinedFields(report) };
+      }
       const { connections } = await registry.describeThreadMcpConnections(local(selector.thread));
       return page(connections.map(({ connectionId, displayName }) => ({ id: connectionId, name: displayName })), selector);
     },
     async mcpServers(selector) {
+      if (selector.mcpDetails) {
+        const { backend, threadId, ...inventory } = await registry.listThreadMcpServers({
+          ...local(selector.thread), ...selector.mcpDetails,
+        });
+        if (backend !== selector.thread.backend || threadId !== selector.thread.threadId) deny();
+        return { items: [], mcpInventory: omitUndefinedFields(inventory) };
+      }
       const { servers } = await registry.listThreadMcpServers(local(selector.thread));
       return page(servers.map(({ name }) => ({ id: name, name })), selector);
     },
@@ -589,9 +605,9 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
       await registry.setThreadModelSettings({ ...local(thread), model: model.model, reasoningEffort: model.effort });
       return completed;
     },
-    async mcpConfigure(thread, { connections }) {
-      await registry.setThreadMcpConnections({ ...local(thread), connectionIds: connections });
-      return completed;
+    async mcpConfigure(thread, { connections, mcpOptions }) {
+      const mcpSelection = await registry.setThreadMcpConnections({ ...local(thread), connectionIds: connections, ...mcpOptions });
+      return mcpOptions ? { ...completed, result: { revision: revision(mcpSelection), mcpSelection } } : completed;
     },
     async environmentRun(thread, { actionId, environmentRequest }) {
       const environmentResult = omitUndefinedFields(await registry.runCodexEnvironmentAction({
