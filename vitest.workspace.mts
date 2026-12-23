@@ -192,6 +192,10 @@ export default defineConfig({
     ...(DEFAULT_MAX_WORKERS !== undefined ? { maxWorkers: DEFAULT_MAX_WORKERS } : {}),
     projects: [
       {
+        resolve: {
+          // Mirrors the path in evals/tsconfig.json.
+          alias: { "@pwragent/desktop-main": fileURLToPath(new URL("./apps/desktop/src/main", import.meta.url)) },
+        },
         test: {
           name: "evals",
           env: SANDBOX_ENV,
