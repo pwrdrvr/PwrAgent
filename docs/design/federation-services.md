@@ -142,7 +142,7 @@ All viewers and threads share one scan, at most every ten seconds.
 | --- | --- |
 | macOS | One `lsof`, about 50 ms. One `ps`, about 75 ms and 1 MB for 911 processes, only when an unfamiliar process listens |
 | Linux and Outposts | Reads `/proc`. Starts no process |
-| Windows | One helper start, about 58 ms for 42 listeners. It returns the listeners and their processes together |
+| Windows | One helper start, about 42 ms for 42 listeners in 10 processes it can read, and 54 ms for 82 in 50. It returns the listeners and their processes together |
 
 At most six scans per minute, and none with no viewer. Opening or stopping
 needs a fresh scan, and requests that arrive together share one. A failed scan
