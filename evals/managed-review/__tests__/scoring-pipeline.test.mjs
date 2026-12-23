@@ -4,15 +4,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import test from "node:test";
+import { onTestFinished, test } from "vitest";
 
-const scripts = fileURLToPath(new URL("../", import.meta.url));
+const scripts = fileURLToPath(new URL("../drivers/", import.meta.url));
 const write = (file, data) => fs.writeFileSync(file, JSON.stringify(data));
 const read = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
 
-function fixture(t, candidateCount = 1) {
+function fixture(candidateCount = 1) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "review-eval-"));
-  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  onTestFinished(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const repo = path.join(tmp, "arbitrary-checkout");
   const results = path.join(tmp, "results");
   const scoring = path.join(tmp, "scoring");
@@ -69,8 +69,8 @@ function fixture(t, candidateCount = 1) {
   };
 }
 
-test("precision evidence is from Git's reviewed range and includes the finding in a long hunk", (t) => {
-  const f = fixture(t);
+test("precision evidence is from Git's reviewed range and includes the finding in a long hunk", () => {
+  const f = fixture();
   const result = f.prepare();
   assert.equal(result.status, 0, result.stderr);
   const manifest = read(path.join(f.scoring, "chunks-manifest.json"));
@@ -81,8 +81,8 @@ test("precision evidence is from Git's reviewed range and includes the finding i
   assert.doesNotMatch(item.diff, /base_only_text/);
 });
 
-test("all scoring inputs use the recorded reviewer workspace for absolute finding paths", (t) => {
-  const f = fixture(t);
+test("all scoring inputs use the recorded reviewer workspace for absolute finding paths", () => {
+  const f = fixture();
   const workspacePath = path.join(f.tmp, "matrix-run", "workspaces", "fixture--codex");
   const record = read(f.cell);
   // Archived results can be scored after the reviewer workspace is removed.
@@ -99,8 +99,8 @@ test("all scoring inputs use the recorded reviewer workspace for absolute findin
   assert.match(read(manifest.holistic[0].file)[1].findings, /example\.txt:120/);
 });
 
-test("holistic inputs do not identify the baseline or include candidate-only fields", (t) => {
-  const f = fixture(t);
+test("holistic inputs do not identify the baseline or include candidate-only fields", () => {
+  const f = fixture();
   const result = f.prepare();
   assert.equal(result.status, 0, result.stderr);
   const manifest = read(path.join(f.scoring, "chunks-manifest.json"));
@@ -111,16 +111,16 @@ test("holistic inputs do not identify the baseline or include candidate-only fie
   }
 });
 
-test("a failed empty cell cannot be scored as a clean review", (t) => {
-  const f = fixture(t);
+test("a failed empty cell cannot be scored as a clean review", () => {
+  const f = fixture();
   write(f.cell, { ...f.record, status: "failed", structured: false, findings: [] });
   const result = f.prepare();
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /incomplete/i);
 });
 
-test("serialized chunks fit the byte limit with multibyte and escaped findings", (t) => {
-  const f = fixture(t, 18);
+test("serialized chunks fit the byte limit with multibyte and escaped findings", () => {
+  const f = fixture(18);
   const result = f.prepare();
   assert.equal(result.status, 0, result.stderr);
   const manifest = read(path.join(f.scoring, "chunks-manifest.json"));
@@ -135,8 +135,8 @@ test("serialized chunks fit the byte limit with multibyte and escaped findings",
   }
 });
 
-test("a single oversized input requires an explicit evidence decision", (t) => {
-  const f = fixture(t);
+test("a single oversized input requires an explicit evidence decision", () => {
+  const f = fixture();
   const data = read(f.cohort);
   data.cases[0].baseline.prTitle = "🙂".repeat(11_000);
   write(f.cohort, data);
@@ -146,8 +146,8 @@ test("a single oversized input requires an explicit evidence decision", (t) => {
   assert.equal(fs.existsSync(path.join(f.scoring, "chunks-manifest.json")), false);
 });
 
-test("uncaptured baseline ranges cannot be used for blind validation", (t) => {
-  const f = fixture(t);
+test("uncaptured baseline ranges cannot be used for blind validation", () => {
+  const f = fixture();
   const data = read(f.cohort);
   delete data.cases[0].baseline.rangeEvidence;
   write(f.cohort, data);
@@ -160,8 +160,8 @@ test("uncaptured baseline ranges cannot be used for blind validation", (t) => {
   assert.match(result.stderr, /without a verified original range/);
 });
 
-test("blind scoring requires a complete and matching candidate snapshot", (t) => {
-  const f = fixture(t);
+test("blind scoring requires a complete and matching candidate snapshot", () => {
+  const f = fixture();
   write(f.cohort, { ...read(f.cohort), blind: true });
   for (const pins of [{}, { headCommit: f.head }, { mergeBaseCommit: f.base, headCommit: f.head }]) {
     write(f.cell, { ...f.record, ...pins });
@@ -175,8 +175,8 @@ test("blind scoring requires a complete and matching candidate snapshot", (t) =>
   assert.equal(result.status, 0, result.stderr);
 });
 
-test("cannot aggregate failed answers, missing chunks, or judgments for different inputs", (t) => {
-  const f = fixture(t);
+test("cannot aggregate failed answers, missing chunks, or judgments for different inputs", () => {
+  const f = fixture();
   const prepared = f.prepare();
   assert.equal(prepared.status, 0, prepared.stderr);
   const manifest = read(path.join(f.scoring, "chunks-manifest.json"));
@@ -218,8 +218,8 @@ test("cannot aggregate failed answers, missing chunks, or judgments for differen
   }
 });
 
-test("file-backed Decision batches round trip without inline evidence and are keyed by content", (t) => {
-  const f = fixture(t);
+test("file-backed Decision batches round trip without inline evidence and are keyed by content", () => {
+  const f = fixture();
   const prepared = f.prepare("--judge-provider", "jev");
   assert.equal(prepared.status, 0, prepared.stderr);
   const plan = (...args) => spawnSync(process.execPath, [

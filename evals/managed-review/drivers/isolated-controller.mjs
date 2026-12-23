@@ -10,13 +10,13 @@
  * head metadata, and prints aggregate-only summaries for blind cohorts.
  *
  * Usage:
- *   node .agents/skills/managed-review-eval/scripts/isolated-review-controller.mjs \
+ *   node evals/managed-review/drivers/isolated-controller.mjs \
  *     --repo "$PWD" \
- *     --cohort .agents/skills/managed-review-eval/cohorts/test-1.json \
+ *     --cohort evals/managed-review/cohorts/test-1.json \
  *     --out .local/managed-review-eval/runs/test-1-candidate \
  *     --arms codex,neon --concurrency 2
  *
- *   node .agents/skills/managed-review-eval/scripts/isolated-review-controller.mjs \
+ *   node evals/managed-review/drivers/isolated-controller.mjs \
  *     --verify-isolation --arms codex,neon
  */
 import { execFile, execFileSync, spawnSync } from "node:child_process";
@@ -125,7 +125,7 @@ function copyRunnerBundle(distDir, targetBundleDir) {
   const runnerFile = path.join(sourceDir, "isolated-review-runner.js");
   if (!fs.existsSync(runnerFile)) {
     throw new Error(
-      `Isolated runner bundle missing at ${runnerFile}. Build it first with build-eval-driver.mjs.`,
+      `Isolated runner bundle missing at ${runnerFile}. Build it first with build-driver.mjs.`,
     );
   }
   fs.mkdirSync(targetBundleDir, { recursive: true, mode: 0o700 });

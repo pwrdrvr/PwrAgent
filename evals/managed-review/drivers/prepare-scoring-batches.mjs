@@ -4,9 +4,9 @@
  * blinded holistic) and <=37 KiB chunks ready for PwrAgent's `decisions_invoke`.
  *
  * Usage:
- *   node .agents/skills/managed-review-eval/scripts/prepare-scoring-batches.mjs \
+ *   node evals/managed-review/drivers/prepare-scoring-batches.mjs \
  *     --repo /path/to/PwrAgnt \
- *     --cohort .agents/skills/managed-review-eval/cohorts/dev-1.json \
+ *     --cohort evals/managed-review/cohorts/dev-1.json \
  *     --results .local/managed-review-eval/runs/dev-1/results \
  *     --out .local/managed-review-eval/runs/dev-1/scoring
  */
