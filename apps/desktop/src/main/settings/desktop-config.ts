@@ -147,6 +147,7 @@ import type {
   DesktopOpenAIDecisionsSettings,
   DesktopFederationMode,
   DesktopFederationProtocolMode,
+  DesktopPwrDrvrConnectRoute,
   DesktopGithubEnterpriseHostsSetting,
   GithubEnterpriseAccountPin,
   DesktopHotCpuProfileStartDelayMs,
@@ -209,6 +210,7 @@ import {
   isDesktopCodexProfileModel,
   isDesktopFederationMode,
   isDesktopFederationProtocolMode,
+  isDesktopPwrDrvrConnectRoute,
   isDesktopHotCpuProfileStartDelayMs,
   isDesktopHotCpuProfileTriggerMode,
   isDesktopIntegratedTerminalWindowsShell,
@@ -411,6 +413,12 @@ export type DesktopSettingsConfig = {
     protocolMode?: DesktopFederationProtocolMode;
     /** Absolute path to a `pwr-link` executable. Setting it opts in to native QUIC. */
     quicLinkPath?: string;
+    /** Moves peers to native QUIC with an installed Dormer, and allows PwrDrvr Connect. */
+    directConnections?: boolean;
+    /** Whether PwrDrvr Connect is tried after or before the configured endpoints. */
+    pwrdrvrConnectRoute?: DesktopPwrDrvrConnectRoute;
+    /** Another Connect service, for development. */
+    pwrdrvrConnectOrigin?: string;
     /**
      * This instance's own containment (member-containment.ts). Contained
      * refuses its own outbound federation requests and limits its models'
@@ -2108,6 +2116,12 @@ export function desktopSettingsPatchToEdits(
       );
     }
   }
+  if (patch.federation?.directConnections !== undefined) {
+    set(["federation", "direct_connections"], patch.federation.directConnections);
+  }
+  if (patch.federation?.pwrdrvrConnectRoute !== undefined) {
+    set(["federation", "pwrdrvr_connect_route"], patch.federation.pwrdrvrConnectRoute);
+  }
   if (patch.federation?.cloudflareGatewayEnabled !== undefined) {
     set(["federation", "cloudflare_gateway_enabled"], patch.federation.cloudflareGatewayEnabled);
   }
@@ -3354,6 +3368,10 @@ function normalizeDesktopConfig(
       mode: readFederationMode(federation?.mode),
       protocolMode: isDesktopFederationProtocolMode(federation?.protocol_mode) ? federation.protocol_mode : undefined,
       quicLinkPath: readString(federation?.quic_link_path),
+      directConnections: readBoolean(federation?.direct_connections),
+      pwrdrvrConnectRoute: isDesktopPwrDrvrConnectRoute(federation?.pwrdrvr_connect_route)
+        ? federation.pwrdrvr_connect_route : undefined,
+      pwrdrvrConnectOrigin: readString(federation?.pwrdrvr_connect_origin),
       memberRole: readFederationMemberRole(federation?.member_role),
       instanceLabel: readString(federation?.instance_label),
       instanceNotes: readString(federation?.instance_notes),

@@ -249,6 +249,8 @@ const ISOLATED_FIELD_CASES: IsolatedCase[] = [
   { name: "federation.gatewayUrl", patch: { federation: { gatewayUrl: "wss://gw.example.com" } }, read: (c) => c.federation?.gatewayUrl, expected: "wss://gw.example.com" },
   { name: "federation.gatewayEndpoints", patch: { federation: { gatewayEndpoints: ["wss://gw1.example.com"] } }, read: (c) => c.federation?.gatewayEndpoints, expected: ["wss://gw1.example.com"] },
   { name: "federation.advertisedEndpoints", patch: { federation: { advertisedEndpoints: ["wss://adv1.example.com"] } }, read: (c) => c.federation?.advertisedEndpoints, expected: ["wss://adv1.example.com"] },
+  { name: "federation.directConnections=true", patch: { federation: { directConnections: true } }, read: (c) => c.federation?.directConnections, expected: true },
+  { name: "federation.pwrdrvrConnectRoute=first", patch: { federation: { pwrdrvrConnectRoute: "first" } }, read: (c) => c.federation?.pwrdrvrConnectRoute, expected: "first" },
   { name: "federation.cloudflareEndpoint", patch: { federation: { cloudflareEndpoint: "https://cf.example.com" } }, read: (c) => c.federation?.cloudflareEndpoint, expected: "https://cf.example.com" },
   { name: "federation.cloudflareMtlsEnabled=true", patch: { federation: { cloudflareMtlsEnabled: true } }, read: (c) => c.federation?.cloudflareMtlsEnabled, expected: true },
   { name: "federation.cloudflareAccessServiceAuthEnabled=true", patch: { federation: { cloudflareAccessServiceAuthEnabled: true } }, read: (c) => c.federation?.cloudflareAccessServiceAuthEnabled, expected: true },
@@ -564,6 +566,7 @@ describe("desktop config round-trip audit", () => {
       'remote_project_roots = ["/srv/repos"]',
       'native_thread_manage_peers = ["peer-1"]',
       'quic_link_path = "/opt/pwr-link"',
+      'pwrdrvr_connect_origin = "http://127.0.0.1:8790"',
       'remote_project_manager_ids = ["mgr-1"]',
       "[models.codex.app_server_recycle]",
       "enabled = true",
@@ -575,6 +578,7 @@ describe("desktop config round-trip audit", () => {
     expect(parsed.federation?.remoteProjectRoots).toEqual(["/srv/repos"]);
     expect(parsed.federation?.nativeThreadManagePeers).toEqual(["peer-1"]);
     expect(parsed.federation?.quicLinkPath).toBe("/opt/pwr-link");
+    expect(parsed.federation?.pwrdrvrConnectOrigin).toBe("http://127.0.0.1:8790");
     expect(parsed.federation?.remoteProjectManagerIds).toEqual(["mgr-1"]);
     expect(parsed.models?.codex?.appServerRecycle).toMatchObject({ enabled: true, idleMinutes: 15 });
   });

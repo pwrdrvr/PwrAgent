@@ -5,6 +5,7 @@ import type { DetCbor } from "@pwragent/shared/contracts/pwf3";
 import { afterEach, expect, it, vi } from "vitest";
 import WebSocket, { WebSocketServer } from "ws";
 import type { Pin } from "../../pwf3-crypto/index";
+import type { Pwf3Frame } from "../../pwf3/codec";
 import type { QuicOptions } from "../../pwf3-quic/upgrade";
 import { fields, type Session } from "../session";
 import { openRelay, type RelayError, type RelayJoin } from "../shared-relay";
@@ -77,7 +78,8 @@ async function service(rate = 4_000_000) {
 }
 
 async function pair(room: Awaited<ReturnType<typeof service>>, native?: QuicOptions, trusted?: Pin,
-  viewerReady?: (session: Session) => void, hosted: { work?: Promise<void>; keepFirst?: () => void } = {}) {
+  viewerReady?: (session: Session) => void,
+  hosted: { work?: Promise<void>; keepFirst?: () => void; ready?: (session: Session) => void; heard?: (frame: Pwf3Frame) => void } = {}) {
   const host = identity("host");
   const viewer = identity("viewer");
   let pins: Pin[] = [trusted ?? viewer];
@@ -99,6 +101,7 @@ async function pair(room: Awaited<ReturnType<typeof service>>, native?: QuicOpti
       active.push(session);
       if (!hosted.keepFirst) old?.close();
       else if (old) hosted.keepFirst();
+      hosted.ready?.(session);
     },
     handle: async (frame, _signal, session) => {
       if (frame.lane !== 2 || frame.frameType !== 1) return;
@@ -108,16 +111,24 @@ async function pair(room: Awaited<ReturnType<typeof service>>, native?: QuicOpti
     },
   }, stop.signal);
   hosting.catch(() => {});
-  const dialing = () => openRelay(room.join("viewer"), {
+  const opening = () => openRelay(room.join("viewer"), {
     ...base, identity: viewer, pins: () => [host], pin: host, subscribePins: () => () => {}, ready: viewerReady,
-    handle: async frame => { if (frame.lane === 2) replies.push(frame.streamId); },
+    handle: async frame => {
+      hosted.heard?.(frame);
+      if (frame.lane === 2) replies.push(frame.streamId);
+    },
   }, stop.signal);
+  const dialing = async () => {
+    const link = await opening();
+    link.release();
+    return link;
+  };
   const call = (session: Session, bytes = Buffer.alloc(1)) => {
     const id = session.allocateRpcId();
     session.request(id, "federation.envelope", 60000, new Map<number, DetCbor>([[1, 0], [2, bytes], [3, true]]), session.signal);
     return id;
   };
-  return { hosting, dialing, call, active, calls, replies,
+  return { hosting, opening, dialing, call, active, calls, replies,
     setPins(next: Pin[]) { pins = next; for (const refresh of refreshers) refresh(); } };
 }
 
@@ -134,6 +145,21 @@ it("waits for the peer, then runs an encrypted session the service cannot read",
   close();
   await expect(ended).resolves.toBe("closed");
   await vi.waitFor(() => expect(test.active[0]!.signal.aborted).toBe(true));
+});
+
+it("delivers nothing before the calling side has installed its handlers, and loses nothing", async () => {
+  const room = await service();
+  const heard: Pwf3Frame[] = [];
+  // The peer calls at once, so its request comes together with the handshake.
+  const test: Awaited<ReturnType<typeof pair>> = await pair(room, undefined, undefined, undefined, {
+    ready: session => { test.call(session); }, heard: frame => { heard.push(frame); },
+  });
+  const link = await test.opening();
+  await new Promise(resolve => { setTimeout(resolve, 100); });
+  expect(heard).toEqual([]);
+  expect(link.session.signal.aborted).toBe(false);
+  link.release();
+  await vi.waitFor(() => expect(heard).toEqual([expect.objectContaining({ lane: 2, frameType: 1 })]));
 });
 
 it("refuses a device that the service admitted but this machine does not trust", async () => {

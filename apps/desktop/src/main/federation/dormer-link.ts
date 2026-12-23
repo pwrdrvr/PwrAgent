@@ -1,0 +1,88 @@
+import { spawn } from "node:child_process";
+import { stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import path from "node:path";
+
+const probeMs = 5000;
+const lineLimit = 64 * 1024;
+const needed = ["streams", "exporter"];
+
+/** Dormer's own connection engine, shared from an installed Dormer. */
+export type DormerLink =
+  | { state: "ready"; command: [string, string]; version: string }
+  /** Installed, but too old to share it. */
+  | { state: "outdated"; path: string };
+
+/** Fixed install locations only. A `dormer` elsewhere on PATH could be anything. */
+export function dormerPaths(platform: NodeJS.Platform = process.platform, home = homedir()): string[] {
+  if (platform === "darwin") {
+    const binary = "Applications/Dormer.app/Contents/MacOS/dormer";
+    return [path.posix.join("/", binary), path.posix.join(home, binary)];
+  }
+  return platform === "linux" ? ["/usr/bin/dormer"] : [];
+}
+
+/** The version in the greeting of `dormer pwr-link`, or undefined without a usable one. */
+export function linkVersion(line: string): string | undefined {
+  try {
+    const hello = JSON.parse(line) as { type?: unknown; v?: unknown; version?: unknown; features?: unknown } | null;
+    if (hello?.type !== "hello" || hello.v !== 1 || !Array.isArray(hello.features)) return undefined;
+    const { features } = hello;
+    if (!needed.every(name => features.includes(name))) return undefined;
+    return typeof hello.version === "string" && /^[\w.+-]{1,40}$/.test(hello.version) ? hello.version : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Starts one session and ends it at once. An older Dormer prints a usage error instead. */
+function greet(file: string): Promise<string | undefined> {
+  return new Promise(resolve => {
+    let text = "";
+    const child = spawn(file, ["pwr-link"], {
+      stdio: ["pipe", "pipe", "ignore"], windowsHide: true, env: { TMPDIR: process.env.TMPDIR },
+    });
+    const finish = (line?: string) => {
+      clearTimeout(timer);
+      child.kill();
+      resolve(line === undefined ? undefined : linkVersion(line));
+    };
+    const timer = setTimeout(finish, probeMs);
+    child.on("error", () => finish());
+    child.on("close", () => finish(text.split("\n")[0]));
+    child.stdin.on("error", () => {});
+    child.stdin.end();
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      text += chunk;
+      if (text.length > lineLimit) finish();
+      else if (text.includes("\n")) finish(text.split("\n")[0]);
+    });
+  });
+}
+
+/** Finds Dormer again on each call, and starts it again only after it changed. */
+export class DormerLinkFinder {
+  private known?: { key: string; link: Promise<DormerLink> };
+
+  constructor(private readonly paths = dormerPaths(), private readonly probe = greet) {}
+
+  async find(): Promise<DormerLink | undefined> {
+    for (const file of this.paths) {
+      const found = await stat(file).catch(() => undefined);
+      if (!found?.isFile()) continue;
+      const key = [file, found.ino, found.size, found.mtimeMs].join(":");
+      if (this.known?.key !== key) {
+        this.known = {
+          key,
+          link: this.probe(file).then(version => version === undefined
+            ? { state: "outdated", path: file }
+            : { state: "ready", command: [file, "pwr-link"], version }),
+        };
+      }
+      return this.known.link;
+    }
+    this.known = undefined;
+    return undefined;
+  }
+}

@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import type { CloudflareSetupDraft } from "@pwragent/shared/contracts/federation-cloudflare";
 import { resolveDesktopConfigPath } from "../settings/desktop-config";
 import { isSecretStorageDisabledByEnv } from "../settings/desktop-secret-store";
+import type { ConnectLogin } from "@pwragent/federation/pwr-connect/client";
 import type { CloudflareAccessSession } from "./cloudflare-access-oauth";
 import type { CloudflareSetupState } from "./cloudflare-setup-service";
 
@@ -45,6 +46,28 @@ export async function saveConnectRegistration(value?: ConnectRegistration) {
   if (!value) return fs.rm(stateFile(CONNECT_FILE), { force: true });
   requireSecureStorage();
   await writeAtomic(CONNECT_FILE, secretEncryption.encryptString(JSON.stringify(value)));
+}
+
+const PWRDRVR_CONNECT_FILE = "pwrdrvr-connect.enc";
+
+/** This install's PwrDrvr Connect device key, and its login while signed in. */
+export interface PwrDrvrConnectAccount {
+  origin: string;
+  privateKeyPem: string;
+  login?: ConnectLogin;
+}
+
+export async function loadPwrDrvrConnectAccount(): Promise<PwrDrvrConnectAccount | undefined> {
+  const data = await readOptional(PWRDRVR_CONNECT_FILE);
+  if (!data) return undefined;
+  requireSecureStorage();
+  return JSON.parse(secretEncryption.decryptString(data)) as PwrDrvrConnectAccount;
+}
+
+export async function savePwrDrvrConnectAccount(account?: PwrDrvrConnectAccount): Promise<void> {
+  if (!account) return fs.rm(stateFile(PWRDRVR_CONNECT_FILE), { force: true });
+  requireSecureStorage();
+  await writeAtomic(PWRDRVR_CONNECT_FILE, secretEncryption.encryptString(JSON.stringify(account)));
 }
 
 let cloudflareSetupStorageVersion = 0;

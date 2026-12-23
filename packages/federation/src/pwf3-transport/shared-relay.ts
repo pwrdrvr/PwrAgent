@@ -61,6 +61,11 @@ export interface RelayLink {
    * connection, although no data crosses the relay any more.
    */
   upgrade(signal: AbortSignal): Promise<Upgraded>;
+  /**
+   * Start delivering frames. The side that asked calls it once its handlers are
+   * installed: the peer's first request can arrive together with its handshake.
+   */
+  release(): void;
   close(): void;
 }
 
@@ -184,6 +189,7 @@ export function openRelay(join: RelayJoin, options: RelayOptions, signal: AbortS
     };
     const link = (active: Session): RelayLink => ({
       session: active, ended, close: stop,
+      release: () => active.thaw(),
       upgrade(attempt) {
         if (!pin || !quic) return Promise.reject(new Error("Native QUIC is not enabled for this link"));
         upgrades++;
@@ -227,6 +233,7 @@ export function openRelay(join: RelayJoin, options: RelayOptions, signal: AbortS
         ...sessionOptions, features: offersUpgrade(options.features, quic),
         ready(active) {
           clearTimeout(timer);
+          if (pin) active.freeze();
           options.ready?.(active);
           if (!pin && quic) acceptUpgrades(active, follow, quic, stopping.signal, observeQuic);
           resolve(link(active));
