@@ -182,6 +182,10 @@ describe("Claude executable discovery", () => {
     expect(input.ANTHROPIC_API_KEY).toBe("key");
   });
 
+  it("does not start the CLI as another Claude session's command", () => {
+    expect(claudeEnvironment({ CLAUDE_CODE_CHILD_SESSION: "1" })).not.toHaveProperty("CLAUDE_CODE_CHILD_SESSION");
+  });
+
   it("starts every Bash call in the thread's directory unless the operator said otherwise", () => {
     // A `cd` that carries between calls leaves the model guessing where the
     // shell is, so it prefixes every command with an absolute `cd`. Rule: the
