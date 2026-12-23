@@ -285,6 +285,8 @@ function bindGitPorts(desktop: DesktopEngineServices): DesktopPlatformServices["
     heldWakes: request => requireFn(backend.listProjectHeldWakeups)(request),
     drift: request => requireFn(backend.checkThreadBranchDrift)(request),
     plan: request => requireFn(backend.readThreadCommitPushPlan)(request),
+    unpublished: request => requireFn(backend.listWorktreeUnpublishedCommits)(request),
+    patch: request => requireFn(backend.getWorktreeUnpublishedCommitDiff)(request),
     async commits(dirId, { signal }) {
       const target = await resolveDirectoryThread(registry, dirId, signal);
       const result = await requireFn(backend.listWorktreeUnpublishedCommits)({

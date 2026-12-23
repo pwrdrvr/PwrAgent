@@ -22,7 +22,7 @@ export function fingerprints(operations: readonly Operation[], portable = false)
         && value.variants[1].fields?.[0]?.name === "authorityOutcome"
         && (key.includes("/checkout.") || key === "events.subscribe/command")) return value.variants[0];
       if ((key.includes("/git.") || key === "events.subscribe/command") && value?.kind === "union"
-        && value.variants.length === 2 && ["gitThread", "gitPolicy", "gitMerge", "gitAction", "gitResult", "fingerprint", "watchCommand", "automation", "resolutions"].includes(
+        && value.variants.length === 2 && ["scheduledCount", "gitThread", "gitPolicy", "gitMerge", "gitAction", "gitResult", "fingerprint", "watchCommand", "automation", "resolutions"].includes(
           value.variants[1].fields?.[0]?.name,
         )) return value.variants[0];
       if ((key.includes("/launchpad.") || key === "events.subscribe/command") && value?.kind === "union" && value.variants.length === 2
@@ -62,6 +62,11 @@ const optionalSuffixes = new Map([
   ["directory", ["desktop/6"]],
   ["command.dispatch/turn.start", ["durableFiles/4", "durableFiles/22"]],
   ["command.receipt/turn.start", ["durableFiles/4"]],
+  ["domain.read/git.status", ["directoryRefresh/2"]],
+  ["domain.read/git.pullRequests", ["refreshIntent/4", "pullRefresh/3"]],
+  ["domain.read/git.workingState", ["refreshTrigger/4", "scheduled/3"]],
+  ["domain.read/git.commits", ["unpublished/4", "worktreeCommits/3"]],
+  ["domain.read/git.diff", ["unpublished/6", "worktreeDiff/3"]],
   ["domain.read/git.heldWakes", ["detailed/4", "wakeups/3"]],
   ["command.dispatch/git.watch", ["watchResult/2"]],
   ["command.receipt/git.watch", ["watchResult/2"]],

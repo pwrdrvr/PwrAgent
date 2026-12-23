@@ -179,6 +179,8 @@ export interface DesktopPlatformServices extends DesktopServices {
     heldWakes: BackendOperation<"listProjectHeldWakeups">;
     drift: BackendOperation<"checkThreadBranchDrift">;
     plan: BackendOperation<"readThreadCommitPushPlan">;
+    unpublished: BackendOperation<"listWorktreeUnpublishedCommits">;
+    patch: BackendOperation<"getWorktreeUnpublishedCommitDiff">;
     commits(dirId: string, caller: Read): List<QueryResult<"git.commits">["items"][number]>;
     diff(dirId: string, base: string, head: string, caller: Read): List<{ path: string; patch: string }>;
     lock: BackendOperation<"readThreadWorktreeLock">;
@@ -690,8 +692,18 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
       if (!("gitThread" in s)) reject(E.ERR_PROFILE_UNSUPPORTED);
       return { gitResult: omitUndefinedFields(await git.plan(local(s.gitThread))) };
     },
-    gitCommits: async (s, c) => page([...await git.commits(s.dirId, c)], s),
-    gitDiff: async (s, c) => page([...await git.diff(s.dirId, s.base, s.head, c)], s),
+    async gitCommits(s, c) {
+      if (!s.unpublished) return page([...await git.commits(s.dirId, c)], s);
+      const { thread, ...bounds } = s.unpublished;
+      const worktreeCommits = await git.unpublished({ ...local(thread), worktreePath: s.dirId, ...bounds });
+      return { items: [], worktreeCommits: omitUndefinedFields(worktreeCommits) };
+    },
+    async gitDiff(s, c) {
+      if (!s.unpublished) return page([...await git.diff(s.dirId, s.base, s.head, c)], s);
+      const { thread, ...bounds } = s.unpublished;
+      const worktreeDiff = await git.patch({ ...local(thread), worktreePath: s.dirId, commitSha: s.head, path: s.base, ...bounds });
+      return { items: [], worktreeDiff: omitUndefinedFields(worktreeDiff) };
+    },
     async gitLock(s) {
       if (!("gitThread" in s)) reject(E.ERR_PROFILE_UNSUPPORTED);
       return { gitResult: omitUndefinedFields(await git.lock({ ...local(s.gitThread), worktreePath: s.worktreePath })) };

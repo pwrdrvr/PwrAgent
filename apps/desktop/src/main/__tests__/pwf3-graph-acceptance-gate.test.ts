@@ -48,6 +48,11 @@ const caps: FederationCapability[] = ["thread_navigation", "thread_detail", "tur
 const KiB = 1024;
 const MiB = 1024 * KiB;
 
+function statusHead(result: { typedState: { headShaShort?: string } } | { scheduledCount: number }) {
+  if (!("typedState" in result)) throw new Error("Expected Git snapshot, received refresh admission");
+  return result.typedState.headShaShort;
+}
+
 function ok<T>(response: Pwf3IpcResult<T>): T {
   if (!response.ok) throw new Error("PWF3 error " + response.error.code);
   return response.value;
@@ -740,7 +745,7 @@ it.each(["open", "write"])("retires only the routed TCP stream during a pending 
   expect(owner["tcpRelays"].size).toBe(0);
   net.prefer(false);
   const status = ok(await net.phone.app.domain("A")!.read({ tag: "git.status", selector: { dirId: "dir" } }, budget, signal));
-  expect(status.typedState.headShaShort).toBe("head");
+  expect(statusHead(status)).toBe("head");
   await vi.waitFor(() => expect(net.bindings()).toEqual(Array(5).fill([0, 0])), { interval: 2 });
 });
 
@@ -951,7 +956,7 @@ it("discards credit-blocked forwarded TCP data without closing the gateway link"
   expect(received).not.toHaveBeenCalled();
   expect(session.signal.aborted).toBe(false);
   const status = ok(await net.phone.app.domain("A")!.read({ tag: "git.status", selector: { dirId: "dir" } }, budget, signal));
-  expect(status.typedState.headShaShort).toBe("head");
+  expect(statusHead(status)).toBe("head");
 });
 
 async function pendingTurn(net: Graph, client: Client, indirect: boolean, id: string, ref?: ResourceRef) {
@@ -1011,7 +1016,7 @@ async function busyOwner({ g1, b, trace }: Graph) {
       b.emit(rounds + 1, Buffer.from(value));
       const status = ok(await domain.read({ tag: "git.status", selector: { dirId: "dir" } }, budget, signal));
       const diff = ok(await domain.read({ tag: "git.diff", selector: { dirId: "dir", base: "base", head: value } }, budget, signal));
-      if (status.typedState.headShaShort !== value || diff.items[0]?.patch !== "+" + value) throw new Error("B Git mismatch");
+      if (statusHead(status) !== value || diff.items[0]?.patch !== "+" + value) throw new Error("B Git mismatch");
       rounds++;
       await delay(5);
     }
@@ -1032,16 +1037,16 @@ async function busyOwner({ g1, b, trace }: Graph) {
 
 async function features({ a, phone }: Graph, { domain, send }: Client) {
   const status = () => domain.read({ tag: "git.status", selector: { dirId: "dir" } }, budget, signal);
-  const head = ok(await status()).typedState.headShaShort!;
+  const head = statusHead(ok(await status()))!;
   const diff = ok(await domain.read({ tag: "git.diff", selector: { dirId: "dir", base: "base", head } }, budget, signal));
   expect(diff.items).toEqual([{ path: "file", patch: "+head" }]);
   const squash = (expectedHead: string) => send({
     tag: "git.squashMerge", target: { repository: "repo", pr: 1 }, typedInput: { expectedBase: "base", expectedHead, strategy: "squash" },
   });
   expect(await squash("stale")).toMatchObject({ outcome: "failed" });
-  expect(ok(await status()).typedState.headShaShort).toBe(head);
+  expect(statusHead(ok(await status()))).toBe(head);
   expect(await squash(head)).toMatchObject({ outcome: "completed", result: { sha: "merged" } });
-  expect(ok(await status()).typedState.headShaShort).toBe("merged");
+  expect(statusHead(ok(await status()))).toBe("merged");
   await send({ tag: "approval.decide", target: thread, typedInput: { expectedTurnId: "first", requestId: "review", decision: "approve" } });
   const queued = await send({ tag: "turn.queue", target: thread, typedInput: { input: "queued" } });
   expect(queued.result).toEqual({ queueEntryId: expect.any(String) });
@@ -1234,7 +1239,7 @@ it.each([false, true])("keeps a single owner through gateway loss (indirect firs
 
 async function fenceRoute(net: Graph) {
   const status = ok(await net.phone.app.domain("A")!.read({ tag: "git.status", selector: { dirId: "dir" } }, budget, signal));
-  expect(status.typedState.headShaShort).toBe("head");
+  expect(statusHead(status)).toBe("head");
   expect(net.trace.sessions.every(s => !s.signal.aborted)).toBe(true);
 }
 

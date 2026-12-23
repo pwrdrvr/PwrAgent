@@ -446,7 +446,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     handlers.reads.ptyState = async ({ sessionId, lease }, context) =>
       terminals.ports.state(context.authenticatedOrigin, sessionId, lease);
     return createDesktopDomainDispatcher({
-      ...ports, ...handlers, owner, capabilities,
+      ...ports, ...handlers, owner, capabilities, gitRefresh: desktop.backend,
       threadService: ownerCapabilities(desktop.registry).threads,
       turnService: ownerCapabilities(desktop.registry).turns,
       accepted: (...args) => desktop.turnViewers.accepted(...args),
@@ -479,6 +479,8 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           }
         }
         if ((request.tag === "thread.skills" || request.tag.startsWith("files.")) && !host.permissions().filePull) return false;
+        if ((request.tag === "git.commits" || request.tag === "git.diff") && request.selector.unpublished
+          && (context.callerNamespace || !visible(context.authenticatedOrigin, request.selector.unpublished.thread))) return false;
         if ((request.tag === "mcp.call" || request.tag === "mcp.app") && (!caps.includes("thread_detail") || context.callerNamespace)) return false;
         if (request.tag === "mcp.configure" && context.callerNamespace) return false;
         if (request.tag.startsWith("schedule.") && context.callerNamespace) return false;
@@ -3920,37 +3922,52 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async refreshDirectoryGitStatuses(request: Input<"refreshDirectoryGitStatuses">) {
     const client = this.native();
     if (!client) return super.refreshDirectoryGitStatuses(request);
-    const dirId = (request as unknown as { directoryKeys?: string[] }).directoryKeys?.[0] ?? "";
-    const res = await client.read({ tag: "git.status", selector: { dirId } });
-    return { statuses: [res.typedState] } as unknown as Awaited<ReturnType<Backend["refreshDirectoryGitStatuses"]>>;
+    const [dirId, ...additional] = request.directoryKeys;
+    if (!request.directoryKeys.length) return { scheduledCount: 0 };
+    const result = await client.read({ tag: "git.status",
+      selector: { dirId, directoryRefresh: omitUndefinedFields({ additional, force: request.force }) } });
+    if (!("scheduledCount" in result)) unsupported();
+    return result;
   }
 
   override async refreshThreadPullRequests(request: Input<"refreshThreadPullRequests">) {
     const client = this.native();
     if (!client) return super.refreshThreadPullRequests(request);
-    const res = await client.read({ tag: "git.pullRequests", selector: { thread: { backend: request.backend ?? "codex", threadId: request.threadId } } });
-    return { prs: res.items } as unknown as Awaited<ReturnType<Backend["refreshThreadPullRequests"]>>;
+    const { backend = "codex", threadId, trigger, provider } = request;
+    const result = await client.read({ tag: "git.pullRequests", selector: {
+      thread: { backend, threadId }, refreshIntent: omitUndefinedFields({ provider, trigger }),
+    } });
+    return result.pullRefresh ?? unsupported();
   }
 
   override async refreshThreadGitWorkingState(request: Input<"refreshThreadGitWorkingState">) {
     const client = this.native();
     if (!client) return super.refreshThreadGitWorkingState(request);
-    const res = await client.read({ tag: "git.workingState", selector: { thread: identity(request) } });
-    return { summaries: res.items } as unknown as Awaited<ReturnType<Backend["refreshThreadGitWorkingState"]>>;
+    const result = await client.read({ tag: "git.workingState", selector: { thread: identity(request), refreshTrigger: request.trigger } });
+    if (result.scheduled === undefined) unsupported();
+    return { scheduled: result.scheduled };
   }
 
   override async listWorktreeUnpublishedCommits(request: Input<"listWorktreeUnpublishedCommits">) {
     const client = this.native();
     if (!client) return super.listWorktreeUnpublishedCommits(request);
-    const res = await client.read({ tag: "git.commits", selector: { dirId: request.worktreePath } });
-    return { commits: res.items.map(c => ({ sha: c.sha, subject: c.summary, authorName: c.author, committedAt: Number(c.time) })) } as unknown as Awaited<ReturnType<Backend["listWorktreeUnpublishedCommits"]>>;
+    const { backend, threadId, worktreePath, maxCommits, maxFilesPerCommit } = request;
+    if (!backend || !threadId) unsupported();
+    const result = await client.read({ tag: "git.commits", selector: {
+      dirId: worktreePath, unpublished: omitUndefinedFields({ thread: { backend, threadId }, maxCommits, maxFilesPerCommit }),
+    } });
+    return result.worktreeCommits ?? unsupported();
   }
 
   override async getWorktreeUnpublishedCommitDiff(request: Input<"getWorktreeUnpublishedCommitDiff">) {
     const client = this.native();
     if (!client) return super.getWorktreeUnpublishedCommitDiff(request);
-    const res = await client.read({ tag: "git.diff", selector: { dirId: request.worktreePath, base: request.path, head: request.commitSha } });
-    return { diff: res.items.map(i => i.patch).join("\n"), files: res.items } as unknown as Awaited<ReturnType<Backend["getWorktreeUnpublishedCommitDiff"]>>;
+    const { backend, threadId, worktreePath, path, commitSha, maxBytes } = request;
+    if (!backend || !threadId) unsupported();
+    const result = await client.read({ tag: "git.diff", selector: {
+      dirId: worktreePath, base: path, head: commitSha, unpublished: omitUndefinedFields({ thread: { backend, threadId }, maxBytes }),
+    } });
+    return result.worktreeDiff ?? unsupported();
   }
 
   override async handoffThreadWorkspace(request: Input<"handoffThreadWorkspace">) {

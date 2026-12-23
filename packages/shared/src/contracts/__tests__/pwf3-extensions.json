@@ -231,5 +231,10 @@
   "domain.read/mcp.describe": "wYWhl5MAK/LVWZAjvMZP51oUII+VYcddMcSgTyW/Id0=",
   "domain.read/mcp.servers": "sLZTD5fONAb+G3w/q+5Jaiv3kVt1PiNPxaPDVPDEp3Q=",
   "domain.read/mcp.threadConnections": "nfPw5a0HNWC2oaxCUXG2xU+6ph2wadT1/14Xc5Bu6zY=",
-  "collection.read/1": "6iA4W9XXPErXh5FxgDfPdXgoElGFQ88b65Ji/7pWduM="
+  "collection.read/1": "6iA4W9XXPErXh5FxgDfPdXgoElGFQ88b65Ji/7pWduM=",
+  "domain.read/git.commits": "idJwqkJJ2AbFDDoeZp4R/O7GBwQHosrjZCG44dTYRec=",
+  "domain.read/git.diff": "5xc2Sy0ljwDr/xJVtM7Y2LbdXbFTHQszhGasa8P3oDI=",
+  "domain.read/git.pullRequests": "BYWFrPaOoNgnVqOtcyhD/nNtyT9NK65a+ROwPzO+kAw=",
+  "domain.read/git.status": "Mr1c4/PIoF8pDlyH3TPHetxEdeaHEqQQpmeNr1E0a7A=",
+  "domain.read/git.workingState": "u6ltzK2IOLGt4JhnnwWmAjL9T7ohiS2L2F+P+jCljAU="
 }

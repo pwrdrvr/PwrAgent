@@ -6,7 +6,7 @@ import {
   automationSettings, branchDrift, commitPlan, draftedMessage, heldWake, pushResult, resolveWake, retainedBranch,
   handedOff, handoff, lockState, moved, recreated, removal, removed, switchedBranch, updatedBranch, watchCommand, watchResult,
 } from "./pwf3-forge";
-import { approvalEvidence, decimal } from "./pwf3-history-entry";
+import { activityDetail, approvalEvidence, decimal } from "./pwf3-history-entry";
 import { CELESTIAL_ICON_IDS } from "./celestial";
 import { fleetConfiguration, fleetConfigured, fleetDispatch, fleetDispatched, fleetRequest, fleetStatus } from "./pwf3-factory-fleet";
 import {
@@ -228,6 +228,20 @@ const gitSummary = row({
   gitFlags: u16, ahead: u16, behind: u16, branchCount: u16, commitCount: u16, gitRev: revision,
 });
 const pr = row({ org: id, repo: id, number: integer(1, 0xffffffff), title: label });
+const refreshIntent = row({ provider: opt(id), trigger: opt(one("user", "scheduled", "post-turn")) });
+const pullRefresh = row({
+  backend: nativeBackend, threadId: id, provider: id, prs: array(pullRequest, 200),
+  providerAvailable: opt(bool), providerAvailability: opt(array(row({ provider: id, cli: one("gh", "glab"), available: bool, error: opt(body) }), 64)),
+  lastStatusCheckAt: opt(u53), lastStatusCheckAgeMs: opt(u53), refreshStarted: opt(bool), ghAvailable: bool, shortCircuited: opt(bool),
+  skippedReason: opt(one("remote_refresh_unsupported", "remote_peer_unavailable", "thread_not_found", "no_refresh_context")),
+});
+const worktreeCommits = row({
+  totalCommits: u32, truncated: bool, maxCommits: u32, maxFilesPerCommit: u32,
+  commits: array(row({
+    sha: id, shortSha: id, subject: body, committedAt: opt(u53), totalFiles: u32, filesTruncated: bool, additions: u32, removals: u32,
+    files: array(row({ path: text(4096), repoPath: text(4096), binary: opt(bool), additions: opt(u32), removals: opt(u32) }), 1024),
+  }), 512),
+});
 const commit = row({ sha: id, summary: label, author: id, time: u64 });
 // Keep the owner's raw Markdown bound in UTF-16 units, including multibyte link targets.
 const collaborationMode = row({
@@ -904,11 +918,16 @@ function buildQueries() {
     "git.drift": git(union(directory, row({ gitThread: threadKey, expectedBranch: opt(id) })),
       union(row({ expected: id, actual: id }), row({ gitResult: branchDrift }))),
     "git.plan": git(union(directory, gitThread), union(list(file), row({ gitResult: commitPlan }))),
-    "git.pullRequests": git(threadPage, list(pr)),
-    "git.status": git(directory, atomic(gitSummary)),
-    "git.workingState": git(threadPage, list(gitSummary)),
-    "git.commits": git(row({ dirId: id, ...page }), list(commit)),
-    "git.diff": git(row({ dirId: id, base: id, head: id, ...page }), list(row({ path: id, patch: body }))),
+    "git.pullRequests": git(row({ thread: threadKey, ...page, refreshIntent: opt(refreshIntent) }),
+      row({ items: array(pr, 200), nextCursor: opt(cursor), pullRefresh: opt(pullRefresh) })),
+    "git.status": git(row({ dirId: text(4106, 1), directoryRefresh: opt(row({ additional: array(pickerKey, 511), force: opt(bool) })) }),
+      union(atomic(gitSummary), row({ scheduledCount: u32 }))),
+    "git.workingState": git(row({ thread: threadKey, ...page, refreshTrigger: opt(one("scheduled", "user")) }),
+      row({ items: array(gitSummary, 200), nextCursor: opt(cursor), scheduled: opt(bool) })),
+    "git.commits": git(row({ dirId: id, ...page, unpublished: opt(row({ thread: threadKey, maxCommits: opt(u32), maxFilesPerCommit: opt(u32) })) }),
+      row({ items: array(commit, 200), nextCursor: opt(cursor), worktreeCommits: opt(worktreeCommits) })),
+    "git.diff": git(row({ dirId: id, base: id, head: id, ...page, unpublished: opt(row({ thread: threadKey, maxBytes: opt(u32) })) }),
+      row({ items: array(row({ path: id, patch: body }), 200), nextCursor: opt(cursor), worktreeDiff: opt(row({ detail: opt(activityDetail) })) })),
     "git.lock": git(union(directory, row({ gitThread: threadKey, worktreePath: id })),
       union(row({ holder: opt(threadKey), revision }), row({ gitResult: lockState }))),
     "pty.state": query(10, 64n)(terminalScope, atomic(terminalState)),
@@ -1867,6 +1886,13 @@ function buildRegistry() {
     if (tag === "git.preflight" || tag === "git.drift" || tag === "git.plan" || tag === "git.lock") {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
         "gitThread" in selector ? { additionalProfiles: [[2, 5]] } : {});
+      continue;
+    }
+    if (tag === "git.status" || tag === "git.pullRequests" || tag === "git.workingState" || tag === "git.commits" || tag === "git.diff") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        "unpublished" in selector ? { requiredGrantScopes: q.mask | 2n, additionalProfiles: [[2, 5]] }
+          : "refreshIntent" in selector || "refreshTrigger" in selector || "directoryRefresh" in selector
+            ? { additionalProfiles: [[2, 5]] } : {});
       continue;
     }
     if (tag.startsWith("mcp.")) {

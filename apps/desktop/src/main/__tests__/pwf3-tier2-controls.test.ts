@@ -540,3 +540,37 @@ it.each([false, true])("keeps project cursors and exact archived parent links (r
   expect(getProjectPage).toHaveBeenCalledTimes(1);
   expect(legacy).not.toHaveBeenCalled();
 });
+
+it.each([false, true])("round trips the full Git refresh intent and thread-scoped worktree bounds (routed %s)", async routed => {
+  const { owner, backend, legacy } = await network(routed);
+  const thread = { backend: "codex", threadId: "t" } as const;
+  const worktree = { ...thread, worktreePath: "/work" };
+  const list = { ...worktree, maxCommits: 3, maxFilesPerCommit: 4 };
+  const diff = { ...worktree, path: "a.ts", commitSha: "a".repeat(40), maxBytes: 512 };
+  const dirs = { directoryKeys: ["one", "two"], force: true };
+  const refresh = { ...thread, trigger: "scheduled" as const };
+  const provider = { ...refresh, provider: "gitlab" };
+  const pulls = { ...thread, provider: "gitlab", providerAvailable: true, ghAvailable: false, refreshStarted: true, prs: [] };
+  const detail = { id: "file", kind: "write", label: "a.ts", markdown: "+one" };
+  const inventory = { commits: [{ sha: diff.commitSha, shortSha: "aaaaaaa", subject: "one",
+    totalFiles: 1, filesTruncated: false, additions: 1, removals: 0, files: [{ path: "a.ts", repoPath: "a.ts" }] }],
+    maxCommits: 3, maxFilesPerCommit: 4, totalCommits: 7, truncated: true };
+  const operations = {
+    refreshDirectoryGitStatuses: vi.fn(async () => ({ scheduledCount: 2 })),
+    refreshThreadGitWorkingState: vi.fn(async () => ({ scheduled: false })),
+    refreshThreadPullRequests: vi.fn(async () => pulls),
+    listWorktreeUnpublishedCommits: vi.fn(async () => inventory),
+    getWorktreeUnpublishedCommitDiff: vi.fn(async () => ({ detail })),
+  };
+  Object.assign(owner.desktop.backend, operations);
+  expect(await backend.refreshDirectoryGitStatuses(dirs)).toEqual({ scheduledCount: 2 });
+  expect(await backend.refreshThreadGitWorkingState(refresh)).toEqual({ scheduled: false });
+  expect(await backend.refreshThreadPullRequests(provider)).toEqual(pulls);
+  expect(await backend.listWorktreeUnpublishedCommits(list)).toEqual(inventory);
+  expect(await backend.getWorktreeUnpublishedCommitDiff(diff)).toEqual({ detail });
+  await expect(backend.listWorktreeUnpublishedCommits({ worktreePath: "/other" })).rejects.toThrow();
+  for (const [i, op] of Object.values(operations).entries()) {
+    expect(op).toHaveBeenCalledExactlyOnceWith([dirs, refresh, provider, list, diff][i]);
+  }
+  expect(legacy).not.toHaveBeenCalled();
+});

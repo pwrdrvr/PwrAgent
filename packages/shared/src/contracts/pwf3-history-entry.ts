@@ -241,7 +241,7 @@ const activityDetailOutputFiles0 = row({
 const activityDetailOutputFiles1 = row({
   kind: lit("projectDocument"), documentId: body, name: body,
 });
-const activityDetail = row({
+export const activityDetail = row({
   startedAtMs: opt(decimal), completedAtMs: opt(decimal), hookRunId: opt(body), id: body,
   kind: one("read", "write", "command"), label: body, images: opt(array(imagePart, 65536)), markdown: opt(body),
   path: opt(body), url: opt(body), status: opt(one("cancelled", "in_progress", "completed", "failed")),

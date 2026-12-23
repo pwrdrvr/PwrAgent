@@ -320,6 +320,8 @@ export type DesktopDomainOptions = Policy & {
   messagingPlatforms?: () => Promise<MessagingPlatformStatus[]>;
   factoryProjects?: (viewer: string, request?: import("@pwragent/shared/factory-projection").FactoryPeerProjectsRequest) => Promise<FactoryPeerProjectsResponse>;
   // An immutable, viewer-filtered navigation observation and its owner cursor.
+  gitRefresh?: Partial<Pick<import("./federation-backend-bridge").FederationBackendOperations,
+    "refreshDirectoryGitStatuses" | "refreshThreadGitWorkingState" | "refreshThreadPullRequests">>;
   inventory?(viewer: string, signal: AbortSignal): Promise<{
     index: NavigationQueryIndex;
     snapshot: { epoch: bigint; seq: bigint };
@@ -757,13 +759,25 @@ function bindGit(options: DesktopDomainOptions, reads: Partial<OwnerQueries>) {
     if (!row) deny();
     return { index, row };
   }
-  reads.gitStatus = async ({ dirId }, context) => {
+  reads.gitStatus = async ({ dirId, directoryRefresh }, context) => {
+    if (directoryRefresh) {
+      const { additional, force } = directoryRefresh;
+      if (!options.gitRefresh?.refreshDirectoryGitStatuses) deny(E.ERR_PROFILE_UNSUPPORTED);
+      return options.gitRefresh.refreshDirectoryGitStatuses(omitUndefinedFields({ directoryKeys: [dirId, ...additional], force }));
+    }
     const { index, snapshot } = await observe(context);
     const directory = index.directories.find(item => item.key === dirId);
     if (!directory) deny();
     return { typedState: summary(directory), snapshot };
   };
   reads.gitWorkingState = async (selector, context) => {
+    if (selector.refreshTrigger) {
+      if (!options.gitRefresh?.refreshThreadGitWorkingState) deny(E.ERR_PROFILE_UNSUPPORTED);
+      const { scheduled } = await options.gitRefresh.refreshThreadGitWorkingState({
+        ...local(selector.thread), trigger: selector.refreshTrigger,
+      });
+      return { items: [], scheduled };
+    }
     const { row, index } = await lookup(selector.thread, context);
     const directories = new Map(index.directories.map(item => [item.path, item]));
     const activePath = navigationWorkingStatePath(row);
@@ -788,6 +802,12 @@ function bindGit(options: DesktopDomainOptions, reads: Partial<OwnerQueries>) {
     }), selector);
   };
   reads.gitPullRequests = async (selector, context) => {
+    if (selector.refreshIntent) {
+      if (!options.gitRefresh?.refreshThreadPullRequests) deny(E.ERR_PROFILE_UNSUPPORTED);
+      const result = await options.gitRefresh.refreshThreadPullRequests({ ...local(selector.thread), ...selector.refreshIntent });
+      if (result.backend !== selector.thread.backend || result.threadId !== selector.thread.threadId) deny();
+      return { items: [], pullRefresh: omitUndefinedFields(result) };
+    }
     const { row } = await lookup(selector.thread, context);
     return page((row.prs ?? []).map(({ org, repo, number, title }) => ({ org, repo, number, title: title ?? "" })), selector);
   };
