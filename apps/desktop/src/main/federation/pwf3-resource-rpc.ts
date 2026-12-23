@@ -32,7 +32,7 @@ type Download = {
   purpose: "filePull" | "preview" | "transcriptMedia";
   target: Target;
   selector: { path: string } | { turnId: string; itemId: string }
-    | { url: string; kind: "image" | "audio" | "pdf" | "pdfCover" };
+    | { url: string; kind: "image" | "audio" | "pdf" | "pdfCover"; preview?: true; offset?: number; maxBytes?: number };
 };
 type Prepare = Download | (Pick<ResourceRef, "name" | "digest" | "mediaType" | "length"> & {
   direction: "upload";
@@ -42,8 +42,10 @@ type Prepare = Download | (Pick<ResourceRef, "name" | "digest" | "mediaType" | "
 });
 type Open = { ref: ResourceRef; direction: Prepare["direction"]; streamId: number; verifiedOffset: bigint; prefixDigest?: Uint8Array };
 type Status = { state: "prepared" | "transferring" | "aborted" | "committed" | "expired"; verifiedOffset: bigint };
-type Prepared = { ref: ResourceRef; status: Status };
-type Source = { name: string; mediaType: string; bytes: Buffer };
+type Media = { kind: "image"; preview?: true } | { kind: "pdfCover"; width: number; height: number; pageCount: number }
+  | { kind: "pdf"; offset: number; totalBytes: number; fileVersion?: string };
+type Prepared = { ref: ResourceRef; status: Status; media?: Media };
+type Source = { name: string; mediaType: string; bytes: Buffer; media?: Media };
 type Receipt = Prepared & {
   caller: string;
   request: Prepare;
@@ -538,7 +540,7 @@ export class ResourceRpc {
       if (grant) this.stage(entry, session, grant, check);
       this.reserved -= size - bytes.length;
       this.receipts.set(ref.transferId, entry);
-      return { ref, status };
+      return { ref, status, ...(source?.media && { media: source.media }) };
     } catch (error) {
       this.release(caller, size);
       throw error;

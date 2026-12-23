@@ -184,18 +184,22 @@ it.each(["unset", "legacy", "force_legacy", "auto", "experimental_v3", "unencryp
           for (let i = 0; i < 4; i++) {
             store.upsertPeer({ peer: {
               id: "peer_" + i, label: "Peer", role: "client", status: "disconnected",
-              capabilities: [], protocolVersion: 1, pinnedPublicKeyPem: offline.publicKeyPem,
+              capabilities: i === 2 ? ["peer_roles_v1"] : [], protocolVersion: 1, pinnedPublicKeyPem: offline.publicKeyPem,
             }, assignedRole: "full", updatedAt: 1 });
           }
           const approved = ["peer_1"];
           const readEntry = vi.fn(() => "peer_1");
           Object.defineProperty(approved, 0, { get: readEntry });
-          Object.assign(settings, { nativeThreadManagePeers: approved });
+          expect(runtime.productionCarrier!.pins().some(pin => pin.scopes & 4096n)).toBe(false);
+          Object.assign(settings, { nativeThreadManagePeers: approved, nativePeerAdmins: ["peer_1", "peer_2"] });
           readConfig.mockClear();
           const pins = runtime.productionCarrier!.pins();
           expect(pins.filter(pin => pin.scopes & 8n).map(pin => pin.id)).toEqual(["peer_1"]);
           expect(readConfig).toHaveBeenCalledTimes(1);
           expect(readEntry).toHaveBeenCalledOnce();
+          expect(pins.filter(pin => pin.scopes & 4096n).map(pin => pin.id)).toEqual(["peer_2"]);
+          Object.assign(settings, { nativePeerAdmins: [] });
+          expect(runtime.productionCarrier!.pins().some(pin => pin.scopes & 4096n)).toBe(false);
           Object.assign(settings, { nativeThreadManagePeers: ["peer_3"] });
           expect(runtime.productionCarrier!.pins().filter(pin => pin.scopes & 8n).map(pin => pin.id)).toEqual(["peer_3"]);
         }

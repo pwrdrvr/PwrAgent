@@ -1909,6 +1909,17 @@ export class DesktopFederationRuntime {
   private migrationFailed = false;
   private carrierStartupFailed = false;
 
+  private nativeAdminList?: readonly string[];
+  private nativeAdminSet = new Set<string>();
+
+  private nativeAdmins(config = getDesktopSettingsService().readFederationConfig()) {
+    if (this.nativeAdminList !== config.nativePeerAdmins) {
+      this.nativeAdminList = config.nativePeerAdmins;
+      this.nativeAdminSet = new Set(this.nativeAdminList);
+    }
+    return this.nativeAdminSet;
+  }
+
   private nativeManageList?: readonly string[];
   private nativeManageSet = new Set<string>();
 
@@ -2068,7 +2079,8 @@ export class DesktopFederationRuntime {
       ? trustedPeerPin(id, pem, "full", this.gatewayCapabilities, this.receiverPermissions()).scopes : 0n;
     const manage = full && this.nativeManagePeers().has(id) ? Pwf3GrantScope.SCOPE_THREAD_MANAGE : 0n;
     const { pinScopes, requestScopes } = desktopGatewayGrants(migrated, manage);
-    const pin = gatewayPin(id, pem, pinScopes);
+    const admin = full && this.nativeAdmins().has(id) ? Pwf3GrantScope.SCOPE_PEER_ADMIN : 0n;
+    const pin = gatewayPin(id, pem, pinScopes | admin);
     this.carrierAbort?.abort();
     const controller = new AbortController();
     this.carrierAbort = controller;
@@ -2083,7 +2095,11 @@ export class DesktopFederationRuntime {
         : carrier.features & ~Pwf3CoreFeature.CORE_ZSTD)
       : carrier.features;
     const dialOptions = {
-      ...carrier, features, endpoint: options.url, pin, identity, ready: undefined, requestScopes,
+      ...carrier, features, endpoint: options.url, pin, identity, ready: undefined,
+      // Requesting a scope cannot grant it. The owner must have independently
+      // named this pinned full peer and rechecks the list during dispatch.
+      requestScopes: full && this.gatewayCapabilities?.includes("peer_roles_v1")
+        ? requestScopes | Pwf3GrantScope.SCOPE_PEER_ADMIN : requestScopes,
       headers: options.headers,
       clientCertificate: options.clientCertificate,
       clientPrivateKey: options.clientPrivateKey,
@@ -6940,6 +6956,7 @@ export class DesktopFederationRuntime {
             const config = getDesktopSettingsService().readFederationConfig();
             const permissions = this.receiverPermissions(config);
             const manage = this.nativeManagePeers(config);
+            const admins = this.nativeAdmins(config);
             for (const peer of this.store().listPeerRecords({ includeRevoked: true })) {
               if (!peer.pinnedPublicKeyPem && peer.revokedAt === undefined && peer.status !== "revoked") continue;
               pins.set(peer.id, undefined);
@@ -6947,7 +6964,8 @@ export class DesktopFederationRuntime {
                 || peer.status === "rejected" || peer.status === "disabled" || peer.id === localInstanceId) continue;
               try {
                 pins.set(peer.id, trustedPeerPin(peer.id, peer.pinnedPublicKeyPem, peer.permissionRole,
-                  peer.capabilities, permissions, manage.has(peer.id) && this.effectivePeerRole(peer.id, peer) === "full"));
+                  peer.capabilities, permissions, manage.has(peer.id) && this.effectivePeerRole(peer.id, peer) === "full",
+                  admins.has(peer.id) && this.effectivePeerRole(peer.id, peer) === "full"));
               } catch {
                 // An unusable legacy key must never fall through to another pin.
               }
@@ -7042,6 +7060,8 @@ export class DesktopFederationRuntime {
               },
             },
             allowThreadManage: peer => this.nativeManagePeers().has(peer),
+            allowPeerAdmin: (peer, target) => target !== peer && this.nativeAdmins().has(peer)
+              && this.peerRole(peer) === "full",
             desktop: {
               durableTurns: this.durableTurnRequestService(),
               registry: getDesktopBackendRegistry(),
@@ -7074,7 +7094,10 @@ export class DesktopFederationRuntime {
               adminHost: {
                 hostPolicy: async () => {
                   const { policy } = this.localOutpostHostPolicy();
-                  return { enabled: policy !== null, version: JSON.stringify(policy ?? null) };
+                  return {
+                    enabled: policy !== null, version: JSON.stringify(policy),
+                    ...(policy && { facts: { ...policy, executionModes: [...policy.executionModes] } }),
+                  };
                 },
                 peers: async () => this.visiblePeers().map(p => ({
                   peerId: p.id,

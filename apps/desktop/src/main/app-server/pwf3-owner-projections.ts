@@ -50,6 +50,7 @@ export interface AuthorizedInventory {
   detailPage?(this: void, thread: NavigationThreadSummary, name: DetailCollection, cursor: string | undefined,
     signal: AbortSignal): Promise<NavigationSelectedDetailResponse["collectionPage"]>;
   authorizeNavigation?(): void;
+  authorizeDescription?(): void;
   authorizeDetail?(): void;
   authorizeSelection?(): void;
   gitAllowed?(): boolean;
@@ -318,7 +319,8 @@ async function describeSelection(owner: AuthorizedInventory, request: DescribeRe
     response = await service.selectedDetail({
       ...context, signal,
       current: () => {
-        owner.authorizeNavigation?.();
+        if (owner.authorizeDescription) owner.authorizeDescription();
+        else owner.authorizeNavigation?.();
         owner.authorizeDetail?.();
         owner.authorizeSelection?.();
         return { detail: context.current().navigation, git: owner.gitAllowed?.() ?? true };

@@ -109,9 +109,14 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
       },
       overlay: {
         readThreadToolAccounting: async () => ({ summaries: [], alerts: [], invocations: [] }),
-        readThreadPricing: async () => ({ lines: [
+        readThreadPricing: async () => ({ summaries: [], lines: [
           { inputTokens: 3, outputTokens: 4, totalCostMicros: 5 }, { inputTokens: 7, outputTokens: 8, totalCostMicros: 9 },
-        ] }),
+        ].map((line, i) => ({
+          ...thread, ...line, totalTokens: line.inputTokens + line.outputTokens, cachedInputTokens: 0, cachedInputCostMicros: 0,
+          uncachedInputTokens: line.inputTokens, uncachedInputCostMicros: 0, outputCostMicros: line.totalCostMicros,
+          usageLineId: "line-" + i, createdAt: 1234, currency: "USD", provider: "test", reasoningOutputTokens: 0,
+          priceStatus: "priced", scope: "turn", source: "live", status: "finalized",
+        })) }),
       },
       admin: {
         readApplications: async () => ({ editors: [{ id: "vscode", name: "VS Code" }], terminals: [] }),

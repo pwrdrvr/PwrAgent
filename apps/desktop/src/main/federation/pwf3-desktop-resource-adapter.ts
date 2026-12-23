@@ -30,6 +30,8 @@ type Access = {
   canRead(viewer: string, thread: ThreadKey, purpose: Download["purpose"]): boolean;
   // Resolve only retained URLs belonging to this thread, through the owning
   // media service. Never interpret a caller's URL as a filesystem path.
+  ownerMedia?(caller: string, selector: Extract<Download["selector"], { url: string }>):
+    ReturnType<NonNullable<Resources["download"]>>;
   inlineMedia?: ReturnType<typeof desktopHistoryMedia>["inline"];
   retainedMedia?(caller: string, thread: ThreadKey, selector: Extract<Download["selector"], { url: string }>):
     ReturnType<NonNullable<Resources["download"]>>;
@@ -123,6 +125,10 @@ export function createDesktopResourceAdapter(options: Access): Resources {
     inbox: options.inbox ?? threadInboxRoot(),
     filePushEnabled: options.filePushEnabled,
     async download({ purpose, target, selector }, caller) {
+      if (target.kind === "owner" && purpose === "transcriptMedia" && "url" in selector) {
+        if (!options.ownerMedia) fail(E.ERR_PROFILE_UNSUPPORTED);
+        return options.ownerMedia(caller, selector);
+      }
       if (target.kind !== "thread" || !isAppServerBackendKind(target.thread.backend)) fail();
       const key = { backend: target.thread.backend, threadId: target.thread.threadId };
       const check = () => {
@@ -242,7 +248,7 @@ export function desktopTransfers(client: Client, owner: string) {
   async function download(request: Omit<Download, "direction">, signal?: AbortSignal, expected?: ResourceRef) {
     signal?.throwIfAborted();
     if (expected && expected.lifetime <= BigInt(Date.now())) fail(E.ERR_RESOURCE_NOT_FOUND);
-    const { ref } = await client.prepare(owner, { ...request, direction: "download" }, signal);
+    const { ref, media } = await client.prepare(owner, { ...request, direction: "download" }, signal);
     try {
       if (ref.owner !== owner || ref.purpose !== request.purpose || ref.length > BigInt(maxBytes)) fail(E.ERR_CONFLICT);
       // A stable history selector may now resolve to different bytes.
@@ -254,7 +260,7 @@ export function desktopTransfers(client: Client, owner: string) {
       }
       const bytes = await client.download(ref, undefined, signal);
       await verifiedCommit(client, ref, bytes, signal);
-      return { ref, bytes };
+      return { ref, bytes, ...(media && { media }) };
     } catch (error) {
       await client.abort(ref).catch(() => {});
       throw error;
@@ -267,6 +273,9 @@ export function desktopTransfers(client: Client, owner: string) {
     download,
     launchpadInput(projectKey: string, name: string, mediaType: string, bytes: Uint8Array, signal?: AbortSignal, report?: import("./pwf3-resource-rpc").UploadProgress) {
       return upload({ purpose: "turnInput", target: { kind: "project", projectKey }, name, mediaType }, bytes, signal, report);
+    },
+    retained(selector: Extract<Download["selector"], { url: string }>, signal?: AbortSignal) {
+      return download({ purpose: "transcriptMedia", target: { kind: "owner", owner }, selector }, signal);
     },
     transcriptUrl(thread: ThreadKey, selector: Extract<Download["selector"], { url: string }>, signal?: AbortSignal) {
       return download({ purpose: "transcriptMedia", target: { kind: "thread", thread }, selector }, signal);

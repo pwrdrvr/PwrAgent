@@ -50,10 +50,9 @@ export async function requestNativeResolveTranscriptFiles(
 export async function requestNativeOutpostHostPolicy(
   client: NativeClient,
 ): Promise<ReadOutpostHostPolicyResponse> {
-  const result = await client.read({ tag: "admin.hostPolicy", selector: {} });
-  return {
-    policy: result.enabled ? { memberRole: "full" } as unknown as ReadOutpostHostPolicyResponse["policy"] : null,
-  };
+  const result = await client.read({ tag: "admin.hostPolicy", selector: { facts: true } });
+  if (result.enabled !== !!result.facts) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+  return { policy: result.facts ?? null };
 }
 
 export async function requestNativeThreadTodoOperation(

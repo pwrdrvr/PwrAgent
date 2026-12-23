@@ -10,7 +10,7 @@ import { network } from "./helpers/pwf3-desktop-network";
 const root = resolve(import.meta.dirname, "../../../../..");
 const forbidden = [
   /federation\.envelope|EnvelopeLink|pwf3-envelope/,
-  /federationEnvelopeCodec|federation-frame-codec/,
+  /federationEnvelopeCodec|federation-frame-codec|FEDERATION_BACKEND_METHODS|federation-backend-methods/,
   /["'`]backend\.[A-Za-z]+|FederationProtocolEnvelope/,
   /blob_chunk|FederationBlobChunkEnvelope/,
   /FEDERATION_CAPABILITIES|\blegacy\s*\??\s*:\s*(?:boolean|!!|true|false)/,

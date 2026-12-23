@@ -687,13 +687,14 @@ it.each([
   ["readThread", { ...thread, display: { resource: "pricing" } }],
   ["readThread", { ...thread, includeEvaluation: true, includeAccounting: true }],
 ] as const)("serves rich %s %j natively over PWF3 without legacy fallback", async (method, request) => {
-  const { backend, methods } = await network(true);
+  const { backend, methods, owner } = await network(true);
   const operation = vi.spyOn(FederationRemoteBackendClient.prototype, method);
   onTestFinished(() => operation.mockRestore());
   const result = await backend[method](request as never);
   expect(result).toMatchObject({
     ...thread,
-    toolAccounting: expect.objectContaining({ inputTokens: 10, outputTokens: 12, totalCostMicros: 14 }),
+    pricing: await owner.desktop.overlay.readThreadPricing(thread),
+    ...("includeAccounting" in request && { toolAccounting: await owner.desktop.overlay.readThreadToolAccounting(thread) }),
   });
   expect(operation).not.toHaveBeenCalled();
   expect(methods).not.toContain("command.dispatch");

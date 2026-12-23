@@ -67,6 +67,7 @@ export interface DesktopPlatformServices extends DesktopServices {
     factory(projectKey: string, caller: Read): Promise<QueryResult<"factory.state">["typedState"]>;
     checkout(resourceId: string, caller: Read): Promise<QueryResult<"checkout.state">["typedState"]>;
   };
+  analyzeTools?: (thread: ReturnType<typeof local>) => Promise<import("@pwragent/shared/contracts/tool-output-incidents").AnalyzeThreadToolHistoryResponse>;
   overlay: Pick<DesktopOwnerStorage, "getThreadOverlayState" | "readThreadToolAccounting">;
   registry: DesktopServices["registry"] & Pick<DesktopBackendRegistry,
     "inspectTokenMiserOutput" | "accessAgentMemorySettings" | "setThreadAgent"
@@ -90,6 +91,9 @@ export interface DesktopPlatformServices extends DesktopServices {
     record: ThreadChange<"files.record">;
     size(thread: Thread, path: string, caller: Read): Promise<number>;
   };
+  ledger?: (thread: Thread) => Promise<NonNullable<QueryResult<"usage.pricing">["pricing"]>>;
+  familyPricing?: (request: import("@pwragent/shared/thread-family-pricing").ReadThreadFamilyPricingRequest) =>
+    Promise<import("@pwragent/shared/thread-family-pricing").ReadThreadFamilyPricingResponse>;
   usage: {
     activity(thread: Thread, caller: Read): List<Usage>;
     pricing(thread: Thread, caller: Read): Promise<Usage>;
@@ -283,7 +287,7 @@ export interface DesktopPlatformServices extends DesktopServices {
     capture(caller: Read): Promise<Status>;
     shutdown(caller: Read): Promise<Lifecycle>;
     update(caller: Read): Promise<Lifecycle>;
-    policy(caller: Read): Promise<Policy>;
+    policy(caller: Read): Promise<Policy & { facts?: QueryResult<"admin.hostPolicy">["facts"] }>;
     peers(caller: Read): List<QueryResult<"admin.peers">["items"][number]>;
     probe(caller: Read): Promise<QueryResult<"admin.probe">>;
     launch(applicationId: string, caller: Write): Promise<boolean>;
@@ -408,7 +412,17 @@ export function operatorText({ method, params }: ListOperatorRequestsResponse["s
 function historyReader(d: DesktopPlatformServices): PlatformReads["toolsHistory"] {
   type Items = QueryResult<"tools.history">["items"];
   const snapshots = new Map<string, { scope: string; items: Items }>();
-  return async ({ thread, cursor, limit = 200 }, caller) => {
+  return async ({ thread, cursor, limit = 200, detail }, caller) => {
+    if (detail) {
+      if (cursor) reject(E.ERR_INVALID_REQUEST);
+      const target = local(thread);
+      const report = detail === "accounting"
+        ? { accounting: await d.overlay.readThreadToolAccounting(target) }
+        : await d.analyzeTools?.(target) ?? reject(E.ERR_PROFILE_UNSUPPORTED);
+      if (report.accounting.invocations.some(row => row.backend !== target.backend || row.threadId !== target.threadId)
+        || report.accounting.alerts.some(row => row.backend !== target.backend || row.threadId !== target.threadId)) reject(E.ERR_SCOPE_DENIED);
+      return omitUndefinedFields({ items: [], ...report });
+    }
     const scope = JSON.stringify([caller.authenticatedOrigin, caller.callerNamespace, thread.backend, thread.threadId]);
     let items: Items;
     let token: Buffer;
@@ -517,7 +531,23 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
       return page(result.data.flatMap(group => group.skills.map(({ name, path }) => ({ id: path ?? name, name }))), s);
     },
     usageActivity: async (s, c) => page((await usage.activity(local(s.thread), c)).map(totals), s),
-    usagePricing: async (t, c) => totals(await usage.pricing(local(t), c)),
+    async usagePricing(t, c) {
+      const thread = local(t);
+      if (!t.ledger && !t.lineage) return totals(await usage.pricing(thread, c));
+      const pricing = await d.ledger?.(thread) ?? reject(E.ERR_PROFILE_UNSUPPORTED);
+      const matches = (line: { backend: string; threadId: string }) => line.backend === thread.backend && line.threadId === thread.threadId;
+      if (!pricing.lines.every(matches) || !pricing.summaries.every(matches) || !pricing.compactions?.every(matches) && pricing.compactions) {
+        reject(E.ERR_SCOPE_DENIED);
+      }
+      const total = { inputTokens: 0n, outputTokens: 0n, costMicros: 0n };
+      for (const line of pricing.lines) {
+        total.inputTokens += BigInt(line.inputTokens);
+        total.outputTokens += BigInt(line.outputTokens);
+        total.costMicros += BigInt(line.totalCostMicros);
+      }
+      const family = t.lineage ? await d.familyPricing?.({ ...thread, ...t.lineage }) ?? reject(E.ERR_PROFILE_UNSUPPORTED) : undefined;
+      return omitUndefinedFields({ ...total, ...(t.ledger && { pricing }), family });
+    },
     usageAnalysis: async (t, c) => totals(await usage.analysis(local(t), c)),
     async outputInspect({ thread, outputId, offset }) {
       const result = await registry.inspectTokenMiserOutput({ ...local(thread), objectId: outputId, offset, source: "original" });
@@ -592,7 +622,10 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
     adminCapture: async (_, c) => status(await host.capture(c)),
     adminShutdown: (_, c) => host.shutdown(c),
     adminUpdate: (_, c) => host.update(c),
-    adminHostPolicy: async (_, c) => policy(await host.policy(c)),
+    async adminHostPolicy(selector, c) {
+      const current = await host.policy(c);
+      return { ...policy(current), ...(selector.facts && current.facts && { facts: current.facts }) };
+    },
     adminPeers: async (s, c) => page([...await host.peers(c)], s),
     adminProbe: (_, c) => host.probe(c),
     factoryItems: async (s, c) => page((await factory.items(s.projectKey, c)).filter(i => i.projectKey === s.projectKey), s),

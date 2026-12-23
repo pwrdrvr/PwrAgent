@@ -1,4 +1,4 @@
-import { FEDERATION_BACKEND_METHODS } from "@pwragent/federation/federation-backend-methods";
+import { standaloneRequestMetrics } from "./federation-standalone-request-metrics";
 import { rendererFields, type RendererBatch } from "@pwragent/shared/renderer-metrics";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -8,7 +8,6 @@ import {
   type FederationBuildInfo,
   type FederationRequestEnvelope,
 } from "@pwragent/shared/contracts/federation";
-import type { FederationNavigationPageRequest, FederationNavigationPageResult } from "@pwragent/shared/contracts/navigation";
 import type { FederationOtlpErrorKind } from "@pwragent/shared/contracts/federation-tools";
 import {
   clampOtlpExportIntervalMs,
@@ -22,7 +21,6 @@ import {
 } from "@pwragent/shared/otlp-export";
 import type { FederationRouteResult } from "./federation-router";
 import { getMainLogger } from "../log";
-import { safeNavigationDiagnosticTrigger } from "../../shared/navigation-diagnostic-cause";
 
 export const PWF3_OTLP_ENDPOINT_ENV = OTLP_EXPORT_ENDPOINT_ENV;
 export const PWF3_OTLP_INTERVAL_MS_ENV = OTLP_EXPORT_INTERVAL_MS_ENV;
@@ -59,46 +57,6 @@ function peerLabel(id: string): string {
   return label;
 }
 
-const requestMethods = new Set(["operatorRequests.list", "operatorRequests.listPending", "operatorRequests.markSeen",
-  "operatorRequests.reply", "resourceCheckouts.authority.v2", FEDERATION_BACKEND_METHODS.getNavigationQueryPage, FEDERATION_BACKEND_METHODS.readThread]);
-
-const navigationKinds = new Set(["directory-index", "directory", "lens", "children", "group-members", "exact",
-  "search", "messaging-threads", "messaging-projects", "model-inventory", "star-map", "star-map-geometry"]);
-const navigationReasons = new Set(["demand", "refresh", "continuation", "rebaseline", "pins"]);
-
-function navigationSpanAttributes(request: FederationRequestEnvelope, result: FederationRouteResult) {
-  const input = request.params as FederationNavigationPageRequest | undefined;
-  const kind = input?.query?.kind;
-  const reason = input?.readReason;
-  const trigger = safeNavigationDiagnosticTrigger(input?.diagnostic?.trigger)
-    ?? (reason && navigationReasons.has(reason) ? reason : "other");
-  const attrs = [kvString("navigation.query", kind && navigationKinds.has(kind) ? kind : "other"),
-    kvString("navigation.trigger", trigger)];
-  const page = result.status === "handled" ? result.response?.result as FederationNavigationPageResult | undefined : undefined;
-  if (page) {
-    attrs.push(kvString("navigation.reply", page.unchanged || page.rangeUnchanged ? "unchanged"
-      : page.ownerPagePatch?.base !== undefined ? "delta" : "full"),
-    kvString("navigation.metadata", page.ownerPagePatch?.metadataUnchanged ? "reused" : page.metadataDependencies ? "inline" : "none"),
-    // At most NAVIGATION_RANGE_REVALIDATION_MAX_PAGES pages ride on one reply.
-    kvString("navigation.range", String(page.ownerRangePages?.length ?? 0)));
-  }
-  return attrs;
-}
-
-function requestMode(method: string, request: FederationRequestEnvelope, result: FederationRouteResult): string {
-  const input = request.params as Record<string, unknown> | undefined;
-  const reply = result.status === "handled" ? result.response?.result as Record<string, unknown> | undefined : undefined;
-  if (method === "operatorRequests.list" || method === "operatorRequests.listPending") {
-    if (reply?.batch === "split") return "split";
-    if (Array.isArray(input?.batchThreads) || Array.isArray(input?.additionalThreads)) return "batch";
-    return input?.threadId ? "thread" : "full";
-  }
-  if (method === "resourceCheckouts.authority.v2" && input?.operation === "catalog") {
-    if (reply?.unchanged === true) return "unchanged";
-    return input.ifRevision ? "conditional" : "catalog";
-  }
-  return "other";
-}
 const MAX_ATTRIBUTE_LENGTH = 128;
 
 const RPC_DURATION_BOUNDS_MS = [
@@ -525,16 +483,15 @@ export class Pwf3OtlpExporter {
       const accepted = result.status !== "rejected";
       const origin = accepted && request.sourceInstanceId ? peerLabel(request.sourceInstanceId) : "unknown";
       const owner = result.status === "relayed" ? peerLabel(result.targetInstanceId) : accepted ? "local" : "unknown";
-      const method = requestMethods.has(request.method) ? request.method : "other";
-      const mode = requestMode(method, request, result);
+      const { method, mode, attributes } = standaloneRequestMetrics(request, result);
       const key = [peer, origin, owner, method, mode, result.status].join("\0");
       context.attributes = this.addCounter(this.requests, key, 1, () => [
         kvString("peer", peer), kvString("origin", origin), kvString("owner", owner),
         kvString("method", method), kvString("mode", mode), kvString("route", result.status),
       ], () => [kvString("route", "other")], "other");
-      if (accepted && method === FEDERATION_BACKEND_METHODS.getNavigationQueryPage) {
+      if (attributes.length) {
         // The counter owns its attribute array. Keep query attribution on spans only.
-        context.attributes = [...context.attributes, ...navigationSpanAttributes(request, result)];
+        context.attributes = [...context.attributes, ...attributes.map(([name, value]) => kvString(name, value))];
       }
       if (accepted) outcome = "ok";
       return result;

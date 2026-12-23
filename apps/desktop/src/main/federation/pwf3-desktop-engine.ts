@@ -532,7 +532,49 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   }
   let domain: ReturnType<typeof dispatcher> | undefined;
   const get = () => domain ??= dispatcher();
-  const resources = createDesktopResourceAdapter({ ...access, filePushEnabled, inlineMedia: media.inline });
+  const resources = createDesktopResourceAdapter({
+    ...access, filePushEnabled, inlineMedia: media.inline.bind(media),
+    // Owner-scoped selectors only reach the retained-media readers. They
+    // must never enter the generic filesystem or thread preview path.
+    async ownerMedia(viewer, selector) {
+      const check = () => {
+        const caps = capabilities(viewer);
+        if (!host.permissions().filePull || !caps.includes("file_pull") || !caps.includes("thread_detail")) {
+          throw new CommandError(E.ERR_SCOPE_DENIED);
+        }
+      };
+      check();
+      const { backend } = desktop;
+      const { kind, url: path } = selector;
+      if (kind === "pdf") {
+        const result = await backend.readTranscriptPdf?.({ path, offset: selector.offset, maxBytes: selector.maxBytes }) ?? unsupported();
+        check();
+        const { dataBase64, offset, totalBytes, fileVersion } = result;
+        const bytes = Buffer.from(dataBase64, "base64");
+        if (bytes.length !== result.bytesRead || offset + bytes.length > totalBytes) throw new CommandError(E.ERR_CONFLICT);
+        return { name: "document.pdf", bytes, mediaType: "application/pdf",
+          media: { kind, offset, totalBytes, ...(fileVersion && { fileVersion }) } };
+      }
+      if (kind === "image") {
+        const image = await backend.readTranscriptImage?.({ url: path, preview: selector.preview }) ?? unsupported();
+        check();
+        if (!MCP_RESOURCE_IMAGE_MIME_TYPES.has(image.mimeType)) unsupported();
+        return { name: "image", bytes: Buffer.from(image.dataBase64, "base64"), mediaType: image.mimeType,
+          media: { kind, ...(image.preview && { preview: true }) } };
+      }
+      if (kind === "audio") {
+        const url = await backend.readTranscriptAudio?.({ path }) ?? unsupported();
+        check();
+        const match = /^data:(audio\/[a-z0-9.+-]+);base64,([a-z0-9+/=]+)$/i.exec(url);
+        if (!match) unsupported();
+        return { name: "audio", mediaType: match[1], bytes: Buffer.from(match[2], "base64") };
+      }
+      const { dataUrl, width, height, pageCount } = await backend.renderTranscriptPdfCover?.({ path }) ?? unsupported();
+      check();
+      const cover = parseSupportedImageDataUrl(dataUrl) ?? unsupported();
+      return { name: "cover", mediaType: cover.mimeType, bytes: cover.buffer, media: { kind, width, height, pageCount } };
+    },
+  });
   const unsubscribeInbox = desktop.durableTurns?.onReceiptChanged((scope, id) => {
     const watch = commands.get(JSON.stringify([owner, scope, id]));
     if (!watch) return;
@@ -1753,28 +1795,8 @@ async function submitDurable(client: Client, submission: Durable) {
 }
 
 async function readAccounting(client: Client, thread: ThreadKey, signal: AbortSignal) {
-  const pricing = await client.read({ tag: "usage.pricing", selector: thread }, signal);
-  const summaries = [];
-  let cursor: Uint8Array | undefined;
-  const seen = new Set<string>();
-  do {
-    const page = await client.read({ tag: "tools.history", selector: { thread, limit: 200, ...(cursor && { cursor }) } }, signal);
-    for (const item of page.items) summaries.push({
-      category: "unknown" as const, toolName: item.tool, invocationCount: item.calls, estimatedOutputTokens: Number(item.tokens),
-      outputChars: 0, outputLines: 0, warningLines: 0, errorLines: 0, infoLines: 0, debugLines: 0,
-      noisyInvocationCount: 0, lastObservedAt: 0,
-    });
-    cursor = page.nextCursor;
-    if (cursor) {
-      const key = Buffer.from(cursor).toString("hex");
-      if (seen.size >= 64 || seen.has(key)) throw new CommandError(E.ERR_CURSOR_EXPIRED);
-      seen.add(key);
-    }
-  } while (cursor);
-  return {
-    inputTokens: Number(pricing.inputTokens), outputTokens: Number(pricing.outputTokens), totalCostMicros: Number(pricing.costMicros),
-    summaries, alerts: [], invocations: [],
-  };
+  const { accounting } = await client.read({ tag: "tools.history", selector: { thread, detail: "accounting" } }, signal);
+  return accounting ?? unsupported();
 }
 
 const historyPrefix = "pwf3:turn:";
@@ -2187,10 +2209,13 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     turns.reverse();
     const entries = turns.flatMap(turn => turn.entries);
     const messages = turns.flatMap(turn => turn.messages);
-    const toolAccounting = request.includeAccounting || request.display?.resource === "pricing"
+    const toolAccounting = request.includeAccounting || request.display?.resource === "tools"
       ? await readAccounting(client, thread, signal) : undefined;
+    const pricing = request.includeAccounting || request.display?.resource === "pricing"
+      ? (await client.read({ tag: "usage.pricing", selector: { ...thread, ledger: true } }, signal)).pricing ?? unsupported()
+      : undefined;
     return this.transformReadThreadResponse({
-      ...thread, fetchedAt: Date.now(), ...(toolAccounting && { toolAccounting }),
+      ...thread, fetchedAt: Date.now(), ...(toolAccounting && { toolAccounting }), ...(pricing && { pricing }),
       replay: {
         entries, messages,
         lastUserMessage: messages.findLast(m => m.role === "user")?.text,
@@ -2543,37 +2568,39 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async readTranscriptImage(request: Input<"readTranscriptImage">) {
     const client = this.native();
     if (!client) return super.readTranscriptImage(request);
-    const req = request as unknown as { url: string; backend?: string; threadId?: string };
-    const thread: ThreadKey = { backend: req.backend ?? "codex", threadId: req.threadId ?? "image" };
-    const { ref, bytes } = await client.transfers.transcriptUrl(thread, { url: req.url, kind: "image" });
-    return { dataBase64: Buffer.from(bytes).toString("base64"), mimeType: ref.mediaType };
+    const { ref, bytes, media } = await client.transfers.retained(omitUndefinedFields({ kind: "image" as const, url: request.url, preview: request.preview }));
+    if (media?.kind !== "image" || !MCP_RESOURCE_IMAGE_MIME_TYPES.has(ref.mediaType)) unsupported();
+    return { dataBase64: Buffer.from(bytes).toString("base64"), mimeType: ref.mediaType, ...(media.preview && { preview: true as const }) };
   }
 
   override async readTranscriptAudio(request: Input<"readTranscriptAudio">) {
     const client = this.native();
     if (!client) return super.readTranscriptAudio(request);
-    const thread: ThreadKey = { backend: "codex", threadId: "audio" };
-    const { ref, bytes } = await client.transfers.transcriptUrl(thread, { url: request.path, kind: "audio" });
-    return `data:${ref.mediaType};base64,${Buffer.from(bytes).toString("base64")}`;
+    const { ref, bytes } = await client.transfers.retained({ url: request.path, kind: "audio" });
+    if (!/^audio\/[a-z0-9.+-]+$/i.test(ref.mediaType)) unsupported();
+    return "data:" + ref.mediaType + ";base64," + Buffer.from(bytes).toString("base64");
   }
 
   override async renderTranscriptPdfCover(request: Input<"renderTranscriptPdfCover">) {
     const client = this.native();
     if (!client) return super.renderTranscriptPdfCover(request);
-    const thread: ThreadKey = { backend: "codex", threadId: "pdf" };
-    const { ref, bytes } = await client.transfers.transcriptUrl(thread, { url: request.path, kind: "pdfCover" });
-    return { dataUrl: `data:${ref.mediaType};base64,${Buffer.from(bytes).toString("base64")}` } as unknown as Awaited<ReturnType<Backend["renderTranscriptPdfCover"]>>;
+    const { ref, bytes, media } = await client.transfers.retained({ url: request.path, kind: "pdfCover" });
+    if (media?.kind !== "pdfCover" || !MCP_RESOURCE_IMAGE_MIME_TYPES.has(ref.mediaType)) unsupported();
+    const { width, height, pageCount } = media;
+    return { width, height, pageCount, dataUrl: "data:" + ref.mediaType + ";base64," + Buffer.from(bytes).toString("base64") };
   }
 
-  override async readTranscriptPdf(request: Input<"readTranscriptPdf">) {
+  override async readTranscriptPdf(request: Input<"readTranscriptPdf">, options?: Parameters<Backend["readTranscriptPdf"]>[1]) {
     const client = this.native();
-    if (!client) return super.readTranscriptPdf(request);
-    const thread: ThreadKey = { backend: "codex", threadId: "pdf" };
-    const { bytes } = await client.transfers.transcriptUrl(thread, { url: request.path, kind: "pdf" });
-    return {
-      dataBase64: Buffer.from(bytes).toString("base64"),
-      bytesRead: bytes.length, totalBytes: bytes.length, offset: 0,
-    } as unknown as Awaited<ReturnType<Backend["readTranscriptPdf"]>>;
+    if (!client) return super.readTranscriptPdf(request, options);
+    const { offset = 0, maxBytes } = request;
+    const { ref, bytes, media } = await client.transfers.retained(omitUndefinedFields({
+      url: request.path, kind: "pdf" as const, offset, maxBytes,
+    }), options?.signal);
+    if (media?.kind !== "pdf" || ref.mediaType !== "application/pdf" || media.offset !== offset || !bytes.length
+      || offset + bytes.length > media.totalBytes || (maxBytes && bytes.length > maxBytes)) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return { dataBase64: Buffer.from(bytes).toString("base64"), offset, bytesRead: bytes.length,
+      totalBytes: media.totalBytes, ...(media.fileVersion && { fileVersion: media.fileVersion }) };
   }
 
   override async cancelThreadContentSearch(request: Input<"cancelThreadContentSearch">) {
@@ -2666,10 +2693,11 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async readThreadFamilyPricing(request: Input<"readThreadFamilyPricing">) {
     const client = this.native();
     if (!client) return super.readThreadFamilyPricing(request);
-    const res = await client.read({ tag: "usage.pricing", selector: { backend: request.backend ?? "codex", threadId: request.threadId } });
-    return {
-      lines: [{ inputTokens: Number(res.inputTokens), outputTokens: Number(res.outputTokens), totalCostMicros: Number(res.costMicros) }],
-    } as unknown as Awaited<ReturnType<Backend["readThreadFamilyPricing"]>>;
+    const { includeLineage, lineageOnly, lineageFocus, lineageLimit } = request;
+    const { family } = await client.read({ tag: "usage.pricing", selector: {
+      ...identity(request), lineage: omitUndefinedFields({ includeLineage, lineageOnly, lineageFocus, lineageLimit }),
+    } });
+    return family ?? unsupported();
   }
 
   override async analyzeUsageActivity(request: Input<"analyzeUsageActivity">) {
@@ -2692,8 +2720,11 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async analyzeThreadToolHistory(request: Input<"analyzeThreadToolHistory">) {
     const client = this.native();
     if (!client) return super.analyzeThreadToolHistory(request);
-    const res = await client.read({ tag: "tools.history", selector: { thread: { backend: request.backend ?? "codex", threadId: request.threadId } } });
-    return { summaries: res.items.map(i => ({ toolName: i.tool, invocationCount: i.calls, estimatedOutputTokens: Number(i.tokens) })) } as unknown as Awaited<ReturnType<Backend["analyzeThreadToolHistory"]>>;
+    const { accounting, coverage } = await client.read({
+      tag: "tools.history", selector: { thread: identity(request), detail: "analyze" },
+    });
+    if (!accounting || !coverage) unsupported();
+    return { accounting, coverage };
   }
 
   override async supportsMessagingPdfTools(request: Input<"supportsMessagingPdfTools">) {

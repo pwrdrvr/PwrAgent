@@ -564,6 +564,7 @@ describe("desktop config round-trip audit", () => {
       "[federation]",
       'remote_project_roots = ["/srv/repos"]',
       'native_thread_manage_peers = ["peer-1"]',
+      'native_peer_admins = ["peer-2"]',
       'quic_link_path = "/opt/pwr-link"',
       'pwrdrvr_connect_origin = "http://127.0.0.1:8790"',
       'remote_project_manager_ids = ["mgr-1"]',
@@ -576,6 +577,7 @@ describe("desktop config round-trip audit", () => {
     expect(parsed.general?.diagnosticCaptureRetentionHours).toBe(48);
     expect(parsed.federation?.remoteProjectRoots).toEqual(["/srv/repos"]);
     expect(parsed.federation?.nativeThreadManagePeers).toEqual(["peer-1"]);
+    expect(parsed.federation?.nativePeerAdmins).toEqual(["peer-2"]);
     expect(parsed.federation?.quicLinkPath).toBe("/opt/pwr-link");
     expect(parsed.federation?.pwrdrvrConnectOrigin).toBe("http://127.0.0.1:8790");
     expect(parsed.federation?.remoteProjectManagerIds).toEqual(["mgr-1"]);

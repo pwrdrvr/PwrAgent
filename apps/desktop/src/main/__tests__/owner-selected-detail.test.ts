@@ -144,7 +144,7 @@ it("does not expose Git configuration on a native detail-only route", async () =
   const graph = await network(true);
   const { owner } = graph;
   vi.spyOn(registry, "getDesktopBackendRegistry").mockReturnValue(owner.desktop.registry as registry.DesktopBackendRegistry);
-  owner.sourceCapabilities.set("viewer", ["thread_navigation", "thread_detail"]);
+  owner.sourceCapabilities.set("viewer", ["thread_detail"]);
   const engine = graph.backend;
   vi.spyOn(navigation, "loadLocalNavigationQueryIndex").mockResolvedValue({
     threads: [{ id: "same", source: "codex", title: "Title", titleSource: "explicit", linkedDirectories: [], inbox: { inInbox: false } }],

@@ -37,7 +37,7 @@ type CommandResult<K extends keyof typeof commands> = Infer<(typeof commands)[K]
 export interface DesktopAdminHostPorts {
   shutdownState?(): Promise<QueryResult<"admin.shutdown">>;
   updateState?(): Promise<QueryResult<"admin.update">>;
-  hostPolicy?(): Promise<{ enabled: boolean; version: string | number }>;
+  hostPolicy?(): Promise<{ enabled: boolean; version: string | number; facts?: QueryResult<"admin.hostPolicy">["facts"] }>;
   peers?(): Promise<readonly QueryResult<"admin.peers">["items"][number][]>;
   probe?(owner: string): Promise<QueryResult<"admin.probe">>;
   peerPolicy?(input: CommandInput<"admin.peerPolicy">, viewer: string): Promise<boolean>;
@@ -1262,6 +1262,9 @@ export function buildDesktopPlatformServices(params: {
       hasThread: (_, thread) => isThreadServices(services) && services.hasThread(thread),
     },
     pty,
+    ledger: target => desktop.overlay.readThreadPricing(target),
+    familyPricing: request => requireFn(backend.readThreadFamilyPricing)(request),
+    analyzeTools: target => requireFn(backend.analyzeThreadToolHistory)(target),
     files: bindDesktopFiles(desktop),
     usage: {
       async activity(thread) {

@@ -1,0 +1,126 @@
+import { expect, it, onTestFinished } from "vitest";
+import { decodeCbor, encodeCbor } from "@pwragent/federation/pwf3/cbor";
+import { decodeNativeRequest, decodeNativeResponse, encodeNativeRequest, encodeNativeResponse } from "@pwragent/federation/pwf3-transport/native-rpc";
+import type { Session } from "@pwragent/federation/pwf3-transport/session";
+import { commandHash } from "@pwragent/owner-core/pwf3-command-receipts";
+import { PWF3_CORE_FEATURE_MASK, WireErrorCode as E, type DetCbor, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
+import { commands, queries, PeerRole, ProfileId, type Dispatch, type DomainRead } from "@pwragent/shared/contracts/pwf3-registry";
+import type { Descriptor } from "@pwragent/shared/contracts/pwf3-schema";
+import { SqliteCommandReceiptStore } from "@pwragent/sqlite-storage/pwf3-command-receipt-store";
+import { DomainDispatcher, type OwnerCommands, type OwnerQueries } from "../app-server/pwf3-domain-dispatch";
+import { openInMemoryStateDb } from "./sqlite-test-utils";
+
+// An independent minimum record for each registered shape. This matrix tests
+// the actual dispatcher, codec, authorization and receipt store. The terminal
+// owner ports record calls so no external service or workstation is mutated.
+function sample(d: Descriptor, field = ""): unknown {
+  switch (d.kind) {
+    case "integer": return Math.max(d.min, 0);
+    case "bigint": return BigInt(d.min) > 0n ? BigInt(d.min) : 0n;
+    case "boolean": return false;
+    case "bytes": return Buffer.alloc(d.min);
+    case "enum": return d.values[0];
+    case "text": return field === "backend" ? "codex" : field === "owner" ? "owner" : "a".repeat(Math.max(1, d.min));
+    case "array": return Array.from({ length: d.min }, () => sample(d.item));
+    case "map": return new Map();
+    case "record": return Object.fromEntries(d.fields.filter(f => !f.optional).map(f => [f.name, sample(f.type, f.name)]));
+    case "tagged": return sample(d.cases[0][1]);
+    case "union": return sample(d.variants[0]);
+    case "pair": return [sample(d.first), sample(d.second)];
+    case "refine":
+    case "recursive": return sample(d.type, field);
+    case "ref": throw new Error(d.name);
+  }
+}
+
+function value<T>(response: Pwf3IpcResult<T>) {
+  if (!response.ok) throw new Error("native error " + response.error.code);
+  return response.value;
+}
+
+function roundTrip(input: DetCbor) {
+  return value(decodeCbor(encodeCbor(input)));
+}
+
+const caller = { authenticatedOrigin: "viewer", grants: 8191n, role: PeerRole.client };
+function endpoint(receiveScopes = caller.grants) {
+  return {
+    profiles: new Map(Object.values(ProfileId).map(profile => [profile, 5])),
+    features: PWF3_CORE_FEATURE_MASK, role: PeerRole.dual, peerRole: PeerRole.dual,
+    peerReceiveScopes: caller.grants, receiveScopes,
+  } as unknown as Session;
+}
+
+async function exchange(method: string, request: unknown, serve: (request: unknown) => Promise<unknown>) {
+  const outbound = value(encodeNativeRequest(endpoint(), method, request));
+  const params = roundTrip(outbound.params);
+  const required = outbound.operation.requiredGrantScopes;
+  expect(required).not.toBe(0n);
+  for (let bit = 1n; bit <= required; bit <<= 1n) {
+    if (!(bit & required)) continue;
+    expect(decodeNativeRequest(endpoint(caller.grants & ~bit), "incoming", method, params))
+      .toMatchObject({ ok: false, error: { code: E.ERR_SCOPE_DENIED } });
+  }
+  const inbound = value(decodeNativeRequest(endpoint(), "incoming", method, params));
+  const response = await serve(inbound.request);
+  const wire = value(encodeNativeResponse(inbound, response));
+  return value(decodeNativeResponse(outbound, roundTrip(wire)));
+}
+
+function port(tag: string) {
+  return tag.replace(/\.([a-z])/g, (_, c: string) => c.toUpperCase());
+}
+
+it("round-trips every native query through its named read port", async () => {
+  const db = openInMemoryStateDb();
+  onTestFinished(() => db.close());
+  const calls: unknown[] = [];
+  const ports = Object.fromEntries(Object.entries(queries).map(([tag, q]) => [
+    port(tag), async (selector: unknown) => {
+      calls.push([tag, selector]);
+      return sample(q.result.describe());
+    },
+  ])) as unknown as OwnerQueries;
+  const owner = new DomainDispatcher("owner", new SqliteCommandReceiptStore(db), ports, {} as OwnerCommands);
+  const signal = new AbortController().signal;
+  for (const [tag, q] of Object.entries(queries)) {
+    const selector = sample(q.selector.describe());
+    try {
+      const response = await exchange("domain.read", { tag, selector }, r => owner.read(r as DomainRead, caller, signal));
+      expect(response).toEqual(sample(q.result.describe()));
+      expect(calls.splice(0)).toEqual([[tag, selector]]);
+    } catch (cause) {
+      throw new Error(tag, { cause });
+    }
+  }
+});
+
+it("dispatches every command once, then retries and recovers the exact receipt from storage", async () => {
+  const db = openInMemoryStateDb();
+  onTestFinished(() => db.close());
+  const calls: unknown[] = [];
+  const ports = Object.fromEntries(Object.keys(commands).map(tag => [
+    port(tag), async (target: unknown, input: unknown) => {
+      calls.push([tag, target, input]);
+      return { state: "completed", outcome: "completed" };
+    },
+  ])) as unknown as OwnerCommands;
+  const open = () => new DomainDispatcher("owner", new SqliteCommandReceiptStore(db), {} as OwnerQueries, ports);
+  for (const [tag, c] of Object.entries(commands)) {
+    try {
+      const target = sample(c.target.describe());
+      const typedInput = sample(c.input.describe());
+      const key = { tag, owner: "owner", requestId: tag, target };
+      const command = { ...key, typedInput, createdAtMs: BigInt(Date.now()), payloadHash: new Uint8Array(32) } as Dispatch;
+      command.payloadHash = await commandHash(command, encodeCbor);
+      const dispatch = () => exchange("command.dispatch", command, r => open().dispatch(r as Dispatch, caller));
+      const receipt = await dispatch();
+      expect(receipt).toMatchObject({ ...key, state: "completed", outcome: "completed" });
+      expect(await dispatch()).toEqual(receipt);
+      expect(await exchange("command.receipt", key, async r => open().receipt(r as Dispatch, caller))).toEqual(receipt);
+      expect(structuredClone(calls.splice(0))).toEqual(structuredClone([[tag, target, typedInput]]));
+    } catch (cause) {
+      throw new Error(tag, { cause });
+    }
+  }
+});

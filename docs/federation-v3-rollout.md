@@ -55,8 +55,9 @@ client and offers a button to return to legacy when v3 is blocked.
   link. A rising count is a reason to go back.
 - `connectedAt` should stay put. If it keeps moving, the link is being closed
   and reopened.
-- `innerMethods` lists operations that still travel as legacy messages inside
-  the encrypted v3 session.
+- A v3 session carries native operations only. Unsupported operations return
+  an error. A standalone legacy connection still uses its own protocol at
+  `/`. The native listener remains at `/v3/fed/ws`.
 
 For charts, turn on OTLP export. The app log records
 `PWF3 migration was not completed` when a client stays on legacy.

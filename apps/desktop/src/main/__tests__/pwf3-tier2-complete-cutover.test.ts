@@ -5,6 +5,7 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { commands, queries, type ResourceRef } from "@pwragent/shared/contracts/pwf3-registry";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { createDesktopPlatformHandlers } from "../federation/pwf3-desktop-platform-handlers";
+import { requestNativeOutpostHostPolicy } from "../federation/pwf3-desktop-remote-services";
 import { buildDesktopPlatformServices } from "../federation/pwf3-desktop-owner-bindings";
 import { prepareDesktopTurnInput } from "../federation/federation-turn-input-attachments";
 import { network } from "./helpers/pwf3-desktop-network";
@@ -86,12 +87,42 @@ it.each([false, true])("reconstructs rich transcripts (activity, plan, review, r
     { type: "plan", id: "p-1", turn: { id: "turn-1" }, markdown: "1. Migrate tags\n2. Delete legacy", steps: [] },
     { type: "message", id: "m-asst", role: "assistant", text: "Done", turn: { id: "turn-1" } },
   );
+  const accounting = { summaries: [{
+    toolName: "test", category: "build-test" as const, invocationCount: 3, estimatedOutputTokens: 184,
+    outputChars: 49, outputLines: 6, warningLines: 2, errorLines: 1, infoLines: 3, debugLines: 0,
+    noisyInvocationCount: 1, lastObservedAt: 800,
+  }], invocations: [], alerts: [] };
+  owner.desktop.overlay.readThreadToolAccounting = async () => accounting;
   const result = await backend.readThread({ ...thread, includeAccounting: true });
   expect(legacy).not.toHaveBeenCalled();
   expect(result.replay.entries.map(e => e.type)).toEqual(["message", "reasoning", "activity", "plan", "message"]);
   expect(result.replay.messages.map(m => m.text)).toEqual(["Audit this", "Done"]);
-  const accounted = result as unknown as { toolAccounting?: { inputTokens: number; outputTokens: number; totalCostMicros: number } };
-  expect(accounted.toolAccounting).toMatchObject({ inputTokens: 10, outputTokens: 12, totalCostMicros: 14 });
+  expect(result.toolAccounting).toEqual(accounting);
+});
+
+it.each([false, true])("keeps retained media bytes, preview flags, versions and owner scope (gateway %s)", async routed => {
+  const { owner, backend, legacy } = await network(routed);
+  const dataBase64 = Buffer.from([1, 230, 255, 103]).toString("base64");
+  const image = { mimeType: "image/png", dataBase64, preview: true as const };
+  const cover = { dataUrl: "data:image/png;base64," + dataBase64, pageCount: 4, width: 8, height: 6 };
+  const audio = "data:audio/mpeg;base64," + dataBase64;
+  const pdf = { dataBase64, offset: 3, bytesRead: 4, totalBytes: 20, fileVersion: "revision" };
+  const read = vi.fn(async () => pdf);
+  Object.assign(owner.desktop.backend, {
+    readTranscriptImage: async () => image, renderTranscriptPdfCover: async () => cover,
+    readTranscriptAudio: async () => audio, readTranscriptPdf: read,
+  });
+  const path = "/retained/a.pdf";
+  const request = { path, offset: 3, maxBytes: 4 };
+  expect(await backend.readTranscriptPdf(request)).toEqual(pdf);
+  expect(read).toHaveBeenCalledWith(request);
+  expect(await backend.renderTranscriptPdfCover({ path })).toEqual(cover);
+  expect(await backend.readTranscriptImage({ url: "pwragent-image://file/one", preview: true })).toEqual(image);
+  expect(await backend.readTranscriptAudio({ path: "/retained/audio.mp3" })).toEqual(audio);
+  owner.permissions.filePull = false;
+  await expect(backend.readTranscriptPdf(request)).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(read).toHaveBeenCalledOnce();
+  expect(legacy).not.toHaveBeenCalled();
 });
 
 it.each([false, true])("enforces explicit admin grants for admin.* and outpost.* operations (gateway %s)", async routed => {
@@ -101,6 +132,14 @@ it.each([false, true])("enforces explicit admin grants for admin.* and outpost.*
   expect(deniedNet.legacy).not.toHaveBeenCalled();
 
   const adminNet = await network(routed, false, undefined, undefined, undefined, true);
+  const facts = {
+    effectiveRole: "contained", federationRole: "full", executionModes: ["auto"],
+    agentNetworkByMode: { default: false, auto: true }, approvals: "ask", codexOpenAiProviderEnabled: false,
+  } as const;
+  const load = vi.fn(async () => ({ enabled: true, version: 1, facts: { ...facts, executionModes: [...facts.executionModes] } }));
+  adminNet.owner.desktop.adminHost = { hostPolicy: load };
+  expect(await requestNativeOutpostHostPolicy(adminNet.client)).toEqual({ policy: facts });
+  expect(load).toHaveBeenCalledOnce();
   await expect(adminNet.backend.readDesktop({ tag: "admin.load", selector: {} }))
     .resolves.toEqual({ busy: 2, capacity: 8 });
   const now = BigInt(Date.now());

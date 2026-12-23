@@ -197,14 +197,15 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       viewers.delete(source);
       return failure(WireErrorCode.ERR_PEER_REVOKED);
     }
-    const requiresDetail = operation === "thread.describe" || operation === Pwf3CollectionId.THREAD_QUEUE;
+    const description = operation === "thread.describe";
+    const requiresDetail = description || operation === Pwf3CollectionId.THREAD_QUEUE;
     const authorize = () => host.full(from) && host.full(source)
-      && (operation !== Pwf3CollectionId.THREAD_LIST && !requiresDetail
+      && (description || operation !== Pwf3CollectionId.THREAD_LIST && !requiresDetail
         || host.capabilities(from, upstream)?.includes("thread_navigation"))
       && (!requiresDetail || host.capabilities(from, upstream)?.includes("thread_detail"))
       && routing.source(source, from);
     const authorized = authorize();
-    if (!authorized || !authorized.includes("thread_navigation") || requiresDetail && !authorized.includes("thread_detail")) {
+    if (!authorized || (!description && !authorized.includes("thread_navigation")) || requiresDetail && !authorized.includes("thread_detail")) {
       viewers.delete(source);
       return reject();
     }
@@ -230,7 +231,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
           // no end-to-end NAVIGATION version, so keep the portable keys.
           owner: collections(source, capabilities, () => host.publishedDirectory && negotiatedDirectory(session)
             ? host.publishedDirectory(source).map(portableEntry) : host.directory(source).map(portableEntry), revisions, undefined,
-            () => !!(mask & session.receiveScopes & 16n) && !!session.profiles?.get(5), session),
+            () => currentNavigation(session, source) && !!(mask & session.receiveScopes & 16n) && !!session.profiles?.get(5), session),
         };
       viewers.delete(source);
       viewers.set(source, viewer);
@@ -428,6 +429,10 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       }
     };
     const hop = session.peer!;
+    // A detail-only viewer may check membership for a single selection.
+    // Keep ordinary collections behind their independent navigation grant.
+    const detailOnly = !!capabilities?.includes("thread_detail") && !capabilities.includes("thread_navigation");
+    const membership = () => requireCapability(detailOnly ? "thread_detail" : "thread_navigation");
     const providers: AuthorizedInventory = {
       sidebar: {
         service: host.navigationService ?? ownerNavigation,
@@ -435,8 +440,8 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
           principal: peer, owner: host.routing?.local ?? session.localId,
           route: peer === hop ? [peer] : [peer, hop],
           current: () => {
-            requireCapability("thread_navigation");
-            return { navigation: currentNavigation(session, peer), git: gitAllowed() };
+            membership();
+            return { navigation: detailOnly ? currentDetail(session, peer) : currentNavigation(session, peer), git: gitAllowed() };
           },
         },
       },
@@ -444,9 +449,9 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       scopeKey: `federation:${peer}`, selected: readPwf3Selection,
       index: async (signal, backend) => {
         signal.throwIfAborted();
-        requireCapability("thread_navigation");
+        membership();
         const index = await loadLocalNavigationQueryIndex({ backend, callerReason: "pwf3-navigation", reuseSettledLive: true, signal });
-        requireCapability("thread_navigation");
+        membership();
         return index;
       },
       origin: (backend, id) => origins.get(backend, id),
@@ -464,6 +469,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         return readPwf3DetailPage(thread, name, cursor, signal);
       },
       authorizeNavigation: () => requireCapability("thread_navigation"),
+      authorizeDescription: membership,
       authorizeDetail: () => requireCapability("thread_detail"),
       authorizeSelection: () => {
         if (!currentDetail(session, peer)) {
@@ -544,7 +550,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     if (byPeer.has(peer)) directoryEpoch = randomBytes(8).readBigUInt64BE();
     const directory = new PeerDirectoryPublisher(directoryEpoch);
     const owner = collections(peer, capabilities, inventory, undefined, !!callbacks,
-      () => !!(session.receiveScopes & 16n) && !!session.profiles?.get(5), session);
+      () => currentNavigation(session, peer) && !!(session.receiveScopes & 16n) && !!session.profiles?.get(5), session);
     const upstream = !!callbacks;
     const fullThreadAccess = (sourceInstanceId?: string) => {
       if (session.signal.aborted || !host.full(peer) || host.routing?.revoked(peer)) return false;

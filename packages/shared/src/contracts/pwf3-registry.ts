@@ -12,6 +12,8 @@ import {
 import { FACTORY_BUILDER_ISOLATION } from "./durable-turn-requests";
 import { QUEUED_DISPLAY_TEXT_MAX_RAW } from "../queued-display-text";
 import { acpRuntime, runtime, selection, selectionRequest } from "./pwf3-selected-detail";
+import { family, familyOptions, pricing } from "./pwf3-pricing";
+import { accounting, coverage } from "./pwf3-accounting";
 import { NAVIGATION_ATTENTION_SCOPES, NAVIGATION_GIT_FILTER_KINDS } from "./navigation";
 import { THREAD_SEARCH_SCOPE_NAMES, THREAD_SEARCH_MATCH_REASON_KINDS } from "./thread-search";
 import { inbox, gitWorkingState, backend as nativeBackend, directory as linkedDirectory, desktopEntry, lensMetadata, lensSelector, queueMetadata, queueOptions, selectedSummary } from "./pwf3-navigation-fields";
@@ -148,7 +150,10 @@ const prepare = tagged("direction", 1, [
     // URL/kind and turn/item are both pairs of strings. Their wire keys
     // must be disjoint or a retained URL silently decodes as a turn ID.
     selector: union(row({ path: id }), row({ turnId: id, itemId: id }),
-      row({ url: text(8192, 1), kind: one("image", "audio", "pdf", "pdfCover") }, { url: 3, kind: 4 })),
+      row({
+        url: text(8192, 1), kind: one("image", "audio", "pdf", "pdfCover"), preview: opt(lit(true)),
+        offset: opt(u53), maxBytes: opt(integer(1, Number.MAX_SAFE_INTEGER)),
+      }, { url: 3, kind: 4, preview: 5, offset: 6, maxBytes: 7 })),
   })],
 ]);
 
@@ -601,7 +606,7 @@ const attribution = row({
 const reactions = row({ include: opt(array(text(128), 32)), exclude: opt(array(text(128), 32)) });
 const triIds = row({ include: opt(array(id, 32)), exclude: opt(array(id, 32)) });
 const threadFilter = row({ state: opt(id), reactions: opt(reactions), states: opt(triIds), git: opt(triIds) });
-// Navigation v3 carries ranked owner results. Portable thread and project
+// Threads Core v5 carries ranked owner results. Portable thread and project
 // searches keep their original literal matching, schema and operation IDs.
 const attention = one(...NAVIGATION_ATTENTION_SCOPES);
 const gitFilter = one(...NAVIGATION_GIT_FILTER_KINDS);
@@ -720,10 +725,17 @@ function buildQueries() {
     "thread.backends": metadata(listing, list(named)),
     "model.recents": metadata(listing, list(model)),
     "usage.activity": sensitive(threadPage, list(totals)),
-    "usage.pricing": sensitive(threadKey, totals),
+    "usage.pricing": sensitive(row({
+      threadId: id, backend: id, ledger: opt(lit(true)), lineage: opt(familyOptions),
+    }), row({
+      inputTokens: u64, outputTokens: u64, costMicros: u64, pricing: opt(pricing), family: opt(family),
+    })),
     "usage.analysis": sensitive(threadKey, totals),
     "output.inspect": sensitive(row({ thread: threadKey, outputId: id, offset: u32 }), row({ text: body, end: bool })),
-    "tools.history": sensitive(threadPage, list(row({ tool: id, calls: u32, tokens: u64 }))),
+    "tools.history": sensitive(row({ thread: threadKey, ...page, detail: opt(one("accounting", "analyze")) }), row({
+      items: array(row({ tool: id, calls: u32, tokens: u64 }), 200), nextCursor: opt(cursor),
+      accounting: opt(accounting), coverage: opt(coverage),
+    })),
     "turn.active": query(2, 4n)(threadKey, row({ turnId: opt(id) })),
     "rewind.preview": sensitive(row({ thread: threadKey, turnId: id }), list(file)),
     "mcp.connections": sensitive(listing, list(state)),
@@ -759,7 +771,14 @@ function buildQueries() {
     "admin.load": admin(empty, row({ busy: u16, capacity: u16 })),
     "admin.shutdown": admin(ownerTarget, atomic(lifecycle)),
     "admin.update": admin(ownerTarget, atomic(lifecycle)),
-    "admin.hostPolicy": admin(empty, policy),
+    "admin.hostPolicy": admin(row({ facts: opt(lit(true)) }), row({
+      enabled: bool, revision, facts: opt(row({
+        federationRole: one("full", "contained"), effectiveRole: one("full", "contained"),
+        executionModes: array(one("default", "auto", "full-access"), 3),
+        agentNetworkByMode: row({ default: bool, auto: bool }), approvals: one("ask", "never"),
+        codexOpenAiProviderEnabled: bool,
+      })),
+    })),
     "admin.peers": admin(listing, list(access)),
     "admin.probe": admin(ownerTarget, row({ reachable: bool, latencyMs: u32 })),
     "factory.items": production(projectPage, list(factory)),
@@ -1466,7 +1485,7 @@ function buildRegistry() {
   register("thread.history", 2, 3n, history, portableHistory, {}, request =>
     request.desktop ? { profileVersion: 4, responseSchema: historyWindow } : {});
   register("search.threads", 1, 3n, ownerSearchRequest, ownerSearchSummary, {
-    profileVersion: 3, streaming: "server_stream", coreFeatureBits: Feature.CORE_RPC_CANCEL, streamItemSchema: ownerSearchHit,
+    profileVersion: 2, additionalProfiles: [[2, 5]], streaming: "server_stream", coreFeatureBits: Feature.CORE_RPC_CANCEL, streamItemSchema: ownerSearchHit,
   });
   register("search.content", 1, 3n,
     row({ scope: tagged("kind", 1, [["thread", threadScope], ["project", row({ kind: lit("project"), projectKey: id, backend: opt(id) })]] as const), query: id, limit }), row({ count: u32 }), {
@@ -1475,6 +1494,18 @@ function buildRegistry() {
     });
   for (const tag of Object.keys(queries) as QueryTag[]) {
     const q = queries[tag];
+    if (tag === "admin.hostPolicy") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        selector.facts ? { additionalProfiles: [[2, 5]] } : {});
+      continue;
+    }
+    if (tag === "tools.history" || tag === "tcp.services" || tag === "usage.pricing") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) => {
+        if (tag === "tcp.services") return "thread" in selector ? { profileVersion: 2 } : {};
+        return "detail" in selector || "ledger" in selector || "lineage" in selector ? { profileVersion: 5 } : {};
+      });
+      continue;
+    }
     if (tag === "navigation.workspace") {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) => ({
         responseSchema: refine(queries[tag].result, "matching workspace page", page => !workspacePageError(selector, page)),
@@ -1543,8 +1574,25 @@ function buildRegistry() {
     };
   }
 
-  register("resource.prepare", 2, 512n, prepare, row({ ref: resourceRef, status }), bulk,
-    v => resourceGate(v.purpose));
+  register("resource.prepare", 2, 512n, prepare, row({
+    ref: resourceRef, status,
+    media: opt(tagged("kind", 1, [
+      ["pdf", row({ kind: lit("pdf"), offset: u53, totalBytes: u53, fileVersion: opt(id) })],
+      ["pdfCover", row({ kind: lit("pdfCover"), width: u32, height: u32, pageCount: u32 })],
+      ["image", row({ kind: lit("image"), preview: opt(lit(true)) })],
+    ] as const)),
+  }), bulk, v => {
+    const gate = resourceGate(v.purpose);
+    if (v.direction === "download" && "url" in v.selector) {
+      const { preview, offset, maxBytes, kind } = v.selector;
+      if (v.purpose !== "transcriptMedia" || (preview && kind !== "image")
+        || (kind !== "pdf" && (offset !== undefined || maxBytes !== undefined))) {
+        throw new SchemaError("constraint", ["selector"], "retained media selector");
+      }
+      if (v.target.kind === "owner" || preview || offset !== undefined || maxBytes !== undefined) return { ...gate, profileVersion: 5 };
+    }
+    return gate;
+  });
   const open = refine(row({
     ref: resourceRef, direction: one("upload", "download"), streamId: bindingId,
     verifiedOffset: u64, prefixDigest: opt(digest),
