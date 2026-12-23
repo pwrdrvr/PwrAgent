@@ -4946,7 +4946,8 @@ export class DesktopFederationRuntime {
       }
     }
     const forwards = this.serviceForwarder.list(windowId, instanceId, thread).filter((forward) => forward.localPort > 0);
-    const servers = await finding;
+    // A poll that looks for no servers must answer as soon as its list does.
+    const servers = finding && await finding;
     const found = servers && { servers };
     // Most threads have no ports; their viewers poll without reading
     // permissions or peers.
