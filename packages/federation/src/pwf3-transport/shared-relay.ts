@@ -215,12 +215,14 @@ export function openRelay(join: RelayJoin, options: RelayOptions, signal: AbortS
       }
       const text = data.toString();
       if (text === "pong") return;
-      let message: { type?: unknown; present?: unknown; reason?: unknown };
+      let message: { type?: unknown; present?: unknown; reason?: unknown } | null;
       try {
         message = JSON.parse(text) as typeof message;
       } catch {
         return finish("lost");
       }
+      // `null` and plain values are valid JSON too.
+      if (!message || typeof message !== "object") return finish("lost");
       if (message.type === "ended") {
         finish(typeof message.reason === "string" && ends.includes(message.reason) ? message.reason as RelayEnd : "closed");
       } else if (message.type === "peer") {

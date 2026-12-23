@@ -180,6 +180,21 @@ it("stays on the relay when QUIC is not available", async () => {
   await vi.waitFor(() => expect(test.replies).toEqual([id]));
 });
 
+// The service is not trusted. An error thrown in the socket's listener would
+// end the whole process.
+it.each([
+  ["null", "lost"], ["not json", "lost"], ["1", "lost"], ['"ended"', "lost"], ["[]", undefined],
+  ['{"type":null}', undefined], ['{"type":"peer"}', undefined], ['{"type":"ended","reason":{}}', "closed"],
+])("survives the service sending %s", async (text, reason) => {
+  const room = await service();
+  const test = await pair(room);
+  const { session, ended } = await test.dialing();
+  room.sides.get("viewer")!.send(text);
+  if (reason) return expect(await ended).toBe(reason);
+  const id = test.call(session);
+  await vi.waitFor(() => expect(test.replies).toEqual([id]));
+});
+
 it("ends both sides at once when a session closes and no switch is under way", async () => {
   const test = await pair(await service(), { ...quic, command: [process.execPath, fixture, "no-path"] });
   const { session, upgrade, ended } = await test.dialing();
