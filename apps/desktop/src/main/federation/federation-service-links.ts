@@ -33,7 +33,7 @@ export function parseServiceLink(url: unknown): ServiceLink | undefined {
  * The declaration a link already has. The tunnel carries bytes, so the declared
  * protocol does not matter: the link says how the browser speaks to the port.
  */
-export function serviceForLink(link: ServiceLink, services: readonly ThreadService[]): ThreadService | undefined {
+export function serviceForLink(link: Omit<ServiceLink, "protocol">, services: readonly ThreadService[]): ThreadService | undefined {
   return services.find((service) => service.port === link.port
     && (link.host === "localhost" || service.address === link.host));
 }

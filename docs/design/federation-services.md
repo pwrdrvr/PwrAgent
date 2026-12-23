@@ -56,16 +56,16 @@ in the transcript, terminal, or an HTML preview forwards the port and opens the
 link through the forward (`open_link`, `thread-links.tsx`). The agent does not
 need to declare anything. Path, query, and fragment are kept.
 
-1. The viewer uses the thread's existing declaration for the port, if any. This
-   works with an owner that predates links.
-2. Otherwise it sends `services.v1.declare_link` with the scheme, host, and port.
-   The owner declares the port only if Allow port forwarding is on, its own
-   transcript or terminals for that thread spell out a loopback URL with that
-   port, and something answers there. User messages do not count, because a peer
-   can send one. The mention is checked before the probe, so a refusal does not
-   reveal what listens on the machine. The transcript search reads at most ten
-   pages, and only on a click.
-3. `localhost` tries `127.0.0.1`, then `::1`, where some dev servers listen alone.
+1. The viewer sends `services.v1.declare_link` with the scheme, host, and port.
+   The owner requires Allow port forwarding, and either an existing declaration
+   for the port or a loopback URL with that port in its own transcript or
+   terminals for the thread. User messages do not count, because a peer can send
+   one. The transcript search reads at most ten pages, and only on a click.
+2. The owner then checks that something answers on the port. The order matters:
+   a refusal in step 1 does not reveal what listens on the machine.
+3. An owner that predates links answers `method_not_found`. The viewer then uses
+   an existing declaration, or asks for an update.
+4. `localhost` tries `127.0.0.1`, then `::1`, where some dev servers listen alone.
 
 A declaration made this way expires an hour after its last live forward. One the
 agent made keeps the agent's expiry. A peer that shares this machine's

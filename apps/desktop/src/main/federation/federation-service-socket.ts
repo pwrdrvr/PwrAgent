@@ -12,14 +12,25 @@ export const SERVICE_MAX_PEER_STREAMS = 8;
 export function loopbackPortAnswers(address: "127.0.0.1" | "::1", port: number, milliseconds: number): Promise<boolean> {
   return new Promise((resolve) => {
     const socket = connect({ host: address, port, family: address === "::1" ? 6 : 4 });
-    const finish = (answered: boolean): void => {
-      clearTimeout(timer);
+    const timer = setTimeout(() => {
       socket.destroy();
-      resolve(answered);
-    };
-    const timer = setTimeout(() => finish(false), milliseconds);
-    socket.once("connect", () => finish(true));
-    socket.on("error", () => finish(false));
+      resolve(false);
+    }, milliseconds);
+    socket.once("connect", () => {
+      clearTimeout(timer);
+      resolve(true);
+      // Hang up as a client that is done. Closing at once breaks the pipe of a
+      // server that writes on connect, which ends one with no error handler.
+      socket.resume();
+      socket.end();
+      const drain = setTimeout(() => socket.destroy(), 1000);
+      drain.unref();
+      socket.once("close", () => clearTimeout(drain));
+    });
+    socket.on("error", () => {
+      clearTimeout(timer);
+      resolve(false);
+    });
   });
 }
 

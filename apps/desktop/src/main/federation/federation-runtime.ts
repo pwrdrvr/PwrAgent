@@ -4987,17 +4987,19 @@ export class DesktopFederationRuntime {
     }
     this.assertPeerForwards(peer);
     const rpc = this.rpcFor({ scope: "remote", instanceId });
-    const services = await rpc.request<ThreadService[]>({
-      method: FEDERATION_SERVICE_METHODS.list, params: thread, timeoutMs: SERVICE_LINK_TIMEOUT_MS,
-    });
-    let service = Array.isArray(services) ? serviceForLink(link, services) : undefined;
-    if (!service) {
-      try {
-        service = await rpc.request<ThreadService>({
-          method: FEDERATION_SERVICE_METHODS.declareLink, params: { ...thread, ...link }, timeoutMs: SERVICE_LINK_TIMEOUT_MS,
-        });
-      } catch (error) {
-        if ((error as { code?: unknown } | undefined)?.code !== "method_not_found") throw error;
+    let service: ThreadService | undefined;
+    try {
+      service = await rpc.request<ThreadService>({
+        method: FEDERATION_SERVICE_METHODS.declareLink, params: { ...thread, ...link }, timeoutMs: SERVICE_LINK_TIMEOUT_MS,
+      });
+    } catch (error) {
+      if ((error as { code?: unknown } | undefined)?.code !== "method_not_found") throw error;
+      // An owner that predates links can still forward a port its agent advertised.
+      const services = await rpc.request<ThreadService[]>({
+        method: FEDERATION_SERVICE_METHODS.list, params: thread, timeoutMs: SERVICE_LINK_TIMEOUT_MS,
+      });
+      service = Array.isArray(services) ? serviceForLink(link, services) : undefined;
+      if (!service) {
         throw new Error(`The machine that runs this thread needs a newer PwrAgent to open links. Update it, or ask the agent to advertise port ${link.port}.`, { cause: error });
       }
     }

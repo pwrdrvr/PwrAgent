@@ -167,14 +167,15 @@ export class FederationServices {
       || (host !== "localhost" && host !== "127.0.0.1" && host !== "::1")) {
       throw new Error("Only HTTP and HTTPS links to a loopback port from 1024 to 65535 can be forwarded.");
     }
-    const declared = async () => serviceForLink({ protocol, host, port }, await this.list(thread));
-    const existing = await declared();
-    if (existing) return existing;
-    if (!await this.options.threadNamesPort?.(thread, port)) {
+    const existing = serviceForLink({ host, port }, await this.list(thread));
+    if (!existing && !await this.options.threadNamesPort?.(thread, port)) {
       throw new Error(`This thread has not mentioned port ${port}. Ask its agent to advertise the port, then use Ports.`);
     }
-    let address: "127.0.0.1" | "::1" | undefined;
-    for (const candidate of host === "localhost" ? ["127.0.0.1", "::1"] as const : [host]) {
+    // A declared port may have stopped, or moved to the other family, since.
+    const candidates = new Set<ThreadService["address"]>(existing ? [existing.address] : []);
+    for (const candidate of host === "localhost" ? ["127.0.0.1", "::1"] as const : [host]) candidates.add(candidate);
+    let address: ThreadService["address"] | undefined;
+    for (const candidate of candidates) {
       if (await loopbackPortAnswers(candidate, port, LINK_PROBE_MS)) {
         address = candidate;
         break;
@@ -182,9 +183,9 @@ export class FederationServices {
     }
     if (!address) throw new Error(`Nothing is listening on port ${port}. The server may have stopped.`);
     this.assertForwardingAllowed();
-    // The agent, or another viewer's click, may have declared it meanwhile.
-    const raced = await declared();
-    if (raced) return raced;
+    // Listed again: the agent, or another viewer's click, may have declared it meanwhile.
+    const declared = serviceForLink({ host: address, port }, await this.list(thread));
+    if (declared) return declared;
     const service = await this.advertise(thread, {
       port, protocol, address, name: `Port ${port}`, description: "Opened from a link in this thread.", ttlSeconds: LINK_TTL_SECONDS,
     });

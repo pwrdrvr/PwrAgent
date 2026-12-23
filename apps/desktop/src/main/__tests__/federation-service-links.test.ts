@@ -15,6 +15,7 @@ import {
   forwardedLinkUrl, namesLoopbackPort, parseServiceLink, serviceForLink, threadNamesLoopbackPort,
 } from "../federation/federation-service-links";
 import { FederationServiceForwarder } from "../federation/federation-service-forwarder";
+import { loopbackPortAnswers } from "../federation/federation-service-socket";
 import { FederationServices, registerFederationServices, SERVICE_METHOD_CAPABILITIES } from "../federation/federation-services";
 
 const thread: ServiceThread = { backend: "codex", threadId: "fixture-thread" };
@@ -152,8 +153,13 @@ describe("owner link declarations", () => {
 
   it("reuses the agent's declaration instead of renaming it", async () => {
     const services = owner({ threadNamesPort: async () => { throw new Error("not needed"); } });
-    const declared = await services.advertise(thread, { port: 3000, name: "Preview", protocol: "http" });
-    await expect(services.declareLink(link(3000))).resolves.toEqual(declared);
+    const server = createServer();
+    const port = await listen(server);
+    const declared = await services.advertise(thread, { port, name: "Preview", protocol: "http" });
+    await expect(services.declareLink(link(port))).resolves.toEqual(declared);
+    // A stopped server says so, instead of forwarding to a dead page.
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await expect(services.declareLink(link(port))).rejects.toThrow("Nothing is listening");
   });
 
   it("keeps a link's declaration while a forward renews it, and leaves the agent's expiry alone", async () => {
@@ -202,6 +208,23 @@ describe("viewer port choice", () => {
     expect(localPort).not.toBe(port);
     expect(localPort).toBeGreaterThan(0);
   });
+});
+
+it("checks a port without breaking the pipe of a server that writes on connect", async () => {
+  const errors: Error[] = [];
+  const closed: Array<Promise<unknown>> = [];
+  const port = await listen(createServer((socket) => {
+    socket.on("error", (error) => errors.push(error));
+    closed.push(once(socket, "close"));
+    setTimeout(() => {
+      socket.write("banner\n");
+      setTimeout(() => socket.end("ready\n"), 20);
+    }, 20);
+  }).on("connection", (socket) => { socket.allowHalfOpen = true; }));
+  await expect(loopbackPortAnswers("127.0.0.1", port, 1000)).resolves.toBe(true);
+  await Promise.all(closed);
+  expect(closed).toHaveLength(1);
+  expect(errors).toEqual([]);
 });
 
 describe("opening a link from another machine's thread", () => {
@@ -285,6 +308,6 @@ describe("opening a link from another machine's thread", () => {
 
 it("matches a localhost link to either family and a literal address only to itself", () => {
   const v6 = { port: 3000, address: "::1" } as ThreadService;
-  expect(serviceForLink({ protocol: "http", host: "localhost", port: 3000 }, [v6])).toBe(v6);
-  expect(serviceForLink({ protocol: "http", host: "127.0.0.1", port: 3000 }, [v6])).toBeUndefined();
+  expect(serviceForLink({ host: "localhost", port: 3000 }, [v6])).toBe(v6);
+  expect(serviceForLink({ host: "127.0.0.1", port: 3000 }, [v6])).toBeUndefined();
 });
