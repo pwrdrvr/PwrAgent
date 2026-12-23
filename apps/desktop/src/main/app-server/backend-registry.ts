@@ -9246,8 +9246,8 @@ export class DesktopBackendRegistry {
     this.threadArchiveCoordinator.setFactoryPoolPathLookup(lookup);
   }
 
-  async allocateFactoryPoolPath(repository: string, backend: AppServerBackendKind): Promise<string> {
-    return await this.gitDirectoryService.allocateFactoryPoolPath(repository, backend);
+  async allocateFactoryPoolPath(repository: string): Promise<string> {
+    return await this.gitDirectoryService.allocateFactoryPoolPath(repository);
   }
 
   async discardUnownedFactoryCheckout(

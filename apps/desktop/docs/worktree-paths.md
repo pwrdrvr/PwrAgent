@@ -12,15 +12,21 @@ says when to read this document. Relative links were updated for this location.
 
 ## Worktree Roots and the Worktree Folder
 
-`worktreesRootFor` picks `<root>` from Settings → Worktrees:
+`worktreesRootFor` picks `<root>` from Settings → Worktrees, the same for every
+backend:
 
-| Storage (`[worktrees] storage`) | Backend | Root |
-| --- | --- | --- |
-| `in-repo` | any | `<repo>/.worktrees` |
-| `user-home` (default) | Codex | `$CODEX_HOME/worktrees` (default `~/.codex/worktrees`) |
-| `user-home` + folder + `base_directory_includes_codex` | Codex | `<folder>/codex` |
-| `user-home` + folder | others | `<folder>` |
-| `user-home`, no folder | others | `~/.pwragent/worktrees` |
+| Storage (`[worktrees] storage`) | Root |
+| --- | --- |
+| `in-repo` | `<repo>/.worktrees` |
+| `user-home` (default) | `~/.pwragent/worktrees` |
+| `user-home` + folder | `<folder>` |
+
+**Never create a worktree under `$CODEX_HOME/worktrees`.** Codex Desktop (the
+ChatGPT app) owns that folder. It keeps a limited number of worktrees there (15
+by default) across all repositories and force-removes the rest, at launch and
+while it runs. It cannot see PwrAgent's queued work or waits, so it deleted
+the checkouts of open PwrAgent threads. PwrAgent put Codex threads there
+through 1.6.36.
 
 `<folder>` is `[worktrees] base_directory`. Operators set it with **Worktree folder → Choose…** in
 Settings → Worktrees, for example to keep worktrees on an external drive instead of a small startup
@@ -41,9 +47,9 @@ ignores the key and uses the home folder.
   first worktree, and maintenance counts the folder as a managed root only once it is marked. The
   `codex` subfolder is never a managed root (`isInManagedWorktreeRoot`), as `$CODEX_HOME/worktrees`
   never was.
-- `computeWorktreePath` never creates the folder itself, only the `codex` subfolder and hash folders in
-  it. With an external drive unmounted, `mkdir -p /Volumes/<drive>/…` would silently put worktrees on
-  the startup disk, so allocation throws "Worktree folder … is not available" instead.
+- `computeWorktreePath` never creates the folder itself, only hash folders in it. With an external
+  drive unmounted, `mkdir -p /Volumes/<drive>/…` would silently put worktrees on the startup disk, so
+  allocation throws "Worktree folder … is not available" instead.
 - The settings snapshot never stats the folder: on a stale network mount a stat can block the main
   process for the network timeout. Settings → Worktrees asks `settings:worktree-folder-check`
   (`checkWorktreeFolder` in `src/main/settings/worktree-folder-check.ts`) when it shows the folder and
@@ -60,10 +66,14 @@ ignores the key and uses the home folder.
   repository is known. The owner restores any saved checkout first. If the
   recorded branch and saved commit are both unavailable, it recreates the
   original worktree path detached at the main checkout's current commit.
-- Codex threads keep `$CODEX_HOME/worktrees` unless **Use for Codex threads too**
-  (`base_directory_includes_codex = true`) is on. Codex Desktop lists an owner-marked worktree
-  (`codex-thread.json` in its Git directory) only under `$CODEX_HOME/worktrees` (#164), so it does not
-  show worktrees in the folder. The Codex CLI and App Server treat the folder as an ordinary `cwd`.
+- Existing Codex worktrees stay in `$CODEX_HOME/worktrees`, or in `<folder>/codex` where an operator had
+  turned on the retired `base_directory_includes_codex`. Both are still recognized as Codex's, and
+  `WorktreeContainerService` prunes empty hash folders under `$CODEX_HOME/worktrees` and every managed
+  root. A restored or recreated checkout returns to its recorded path, so Codex Desktop can remove one
+  under `$CODEX_HOME/worktrees` again.
+- PwrAgent still writes `codex-thread.json` in a Codex worktree's Git directory. Codex Desktop lists
+  such a worktree only under `$CODEX_HOME/worktrees` (#164), so it does not show new ones. The Codex CLI
+  and App Server treat the folder as an ordinary `cwd`.
 - Changing the folder does not move existing worktrees. Archive and hibernation manage the home root,
   the folder, and the folder's `.pwragent/worktrees` that earlier builds used (`managedMaintenanceRoots`
   in `backend-registry-wiring.ts`), so older worktrees age out.

@@ -28,7 +28,7 @@ interface FactoryWorktreePoolOptions {
   /** The remote Factory delivers through, or null for Local delivery. Rejects when it cannot be read. */
   readDeliveryRemote: (projectKey: string) => Promise<string | null>;
   readCapacity: (projectKey: string, policyCapacity: number) => number;
-  allocatePath: (repository: string, backend: AppServerBackendKind) => Promise<string>;
+  allocatePath: (repository: string) => Promise<string>;
   prepareReusedCheckout: (slot: FactoryWorktreePoolSlot, prepare: (assertExclusive: () => void) => Promise<void>) => Promise<void>;
   archiveOwner: (slot: FactoryWorktreePoolSlot) => Promise<{ ownerMissing: boolean }>;
   releaseCheckout: ReleaseCheckout;
@@ -77,7 +77,7 @@ export function createFactoryWorktreePool(options: FactoryWorktreePoolOptions) {
       || (!available.some((slot) => slot.state === "idle") && available.length >= initialCapacity)) return;
     const repository = await readFactoryPoolRepository(policy.cwd);
     if (await factoryPoolBranchExists(repository, input.branch)) return;
-    const allocated = await options.allocatePath(repository, input.backend);
+    const allocated = await options.allocatePath(repository);
     let slot: FactoryWorktreePoolSlot | undefined;
     try {
       const rootIdentity = await factoryPoolRootIdentity(allocated);

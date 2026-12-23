@@ -418,7 +418,6 @@ const ISOLATED_FIELD_CASES: IsolatedCase[] = [
   { name: "worktrees.hibernate.restoreOn=open", patch: { worktrees: { hibernate: { restoreOn: "open" } } }, read: (c) => c.worktrees?.hibernate?.restoreOn, expected: "open" },
   { name: "worktrees.storage=in-repo", patch: { worktrees: { storage: "in-repo" } }, read: (c) => c.worktrees?.storage, expected: "in-repo" },
   { name: "worktrees.baseDirectory", patch: { worktrees: { baseDirectory: "/Volumes/Dev/Worktrees" } }, read: (c) => c.worktrees?.baseDirectory, expected: "/Volumes/Dev/Worktrees" },
-  { name: "worktrees.baseDirectoryIncludesCodex=true", patch: { worktrees: { baseDirectoryIncludesCodex: true } }, read: (c) => c.worktrees?.baseDirectoryIncludesCodex, expected: true },
 ];
 
 const COVERED_PATCH_SECTIONS = {

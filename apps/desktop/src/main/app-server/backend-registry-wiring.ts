@@ -1408,7 +1408,6 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
   const gitDirectoryService =
     options?.gitDirectoryService ??
     new GitDirectoryService({
-      codexHome,
       gitEnv: codexEnv,
       resolveWorktreeStorage: () =>
         getDesktopSettingsService().resolveWorktreeStorage(),
@@ -1432,7 +1431,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
   const worktreeRecoveryService =
     options?.worktreeRecoveryService ??
     new WorktreeRecoveryService({ gitEnv: codexEnv });
-  const worktreeContainerService = new WorktreeContainerService({ codexHome });
+  const worktreeContainerService = new WorktreeContainerService({ codexHome, managedRoots: managedMaintenanceRoots });
   const managedReviewCandidateLedger = new ManagedReviewCandidateLedger();
   const managedReviewLedgerRouter = buildManagedReviewLedgerToolRouter(
     managedReviewCandidateLedger,

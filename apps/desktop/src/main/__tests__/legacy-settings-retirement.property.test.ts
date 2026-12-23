@@ -69,6 +69,7 @@ describe("legacy settings retirement", () => {
       [legacy.join("."), keptThroughSeries])).toEqual([
       ["experimental.token_miser_bounded_helper", "1.6"],
       ["experimental.codex_tool_discovery", "1.6"],
+      ["worktrees.base_directory_includes_codex", "1.7"],
       ["experimental.resource_checkouts_enabled", "1.7"],
       ["models.codex.profile", "1.7"],
       ["acp_agents.grok.managed_builds", "1.6"],

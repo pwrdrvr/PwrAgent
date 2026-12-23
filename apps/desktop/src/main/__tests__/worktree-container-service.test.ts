@@ -71,6 +71,26 @@ describe("empty archived worktree containers", () => {
     expect(await f.service.prune(f.worktree)).toMatchObject({ removed: false, skippedReason: expect.any(String) });
   });
 
+  it("prunes under every managed root, past an unavailable one, and nowhere else", async () => {
+    const f = await fixture();
+    const owned = path.join(f.root, "home", ".pwragent", "worktrees");
+    const folder = path.join(f.root, "Dev");
+    const service = new WorktreeContainerService({
+      codexHome: f.codexHome,
+      managedRoots: async () => [path.join(f.root, "unplugged"), owned, folder],
+    });
+    for (const root of [owned, folder, path.join(f.codexHome, "worktrees")]) {
+      const container = path.join(root, "hash");
+      await mkdir(container, { recursive: true });
+      expect(await service.prune(path.join(container, "repo"))).toMatchObject({ removed: true, containerPath: container });
+      expect((await lstat(root)).isDirectory()).toBe(true);
+    }
+    const outside = path.join(f.root, "elsewhere", "hash");
+    await mkdir(outside, { recursive: true });
+    expect(await service.prune(path.join(outside, "repo"))).toBeUndefined();
+    expect((await lstat(outside)).isDirectory()).toBe(true);
+  });
+
   it("preserves files, hidden entries, and other checkouts in the container", async () => {
     const f = await fixture();
     await writeFile(path.join(f.container, ".keep"), "preserve");

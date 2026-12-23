@@ -682,8 +682,6 @@ export type DesktopSettingsConfig = {
     storage?: DesktopWorktreeStorageLocation;
     /** `base_directory`: replaces the home folder for `user-home` worktrees. */
     baseDirectory?: string;
-    /** `base_directory_includes_codex`: Codex threads use the folder too. */
-    baseDirectoryIncludesCodex?: boolean;
   };
 };
 
@@ -915,6 +913,9 @@ export type LegacySettingRetirement = Readonly<{
   migrate?: (tables: TomlTables) => TomlEdit[];
 }>;
 
+/** Codex threads once needed this to leave `$CODEX_HOME/worktrees`. The folder now applies to every backend. */
+const LEGACY_WORKTREE_FOLDER_CODEX = ["worktrees", "base_directory_includes_codex"] as const;
+const LEGACY_WORKTREE_FOLDER_CODEX_LAST_VERSION = "1.6.36";
 const LEGACY_CODEX_TOOL_DISCOVERY = ["experimental", "codex_tool_discovery"] as const;
 const LEGACY_CODEX_TOOL_DISCOVERY_LAST_VERSION = "1.5.2";
 const LEGACY_EXPERIMENTAL_RESOURCE_CHECKOUTS = ["experimental", "resource_checkouts_enabled"] as const;
@@ -939,6 +940,7 @@ export const LEGACY_SETTINGS_RETIREMENTS: readonly LegacySettingRetirement[] = [
   // The retired selector never authorized either broader inference policy. Both default off.
   { legacy: LEGACY_CAPTURE_HELPER, keptThroughSeries: "1.6" },
   { legacy: LEGACY_CODEX_TOOL_DISCOVERY, keptThroughSeries: "1.6" },
+  { legacy: LEGACY_WORKTREE_FOLDER_CODEX, keptThroughSeries: "1.7" },
   {
     legacy: LEGACY_EXPERIMENTAL_RESOURCE_CHECKOUTS,
     keptThroughSeries: "1.7",
@@ -2913,24 +2915,26 @@ function worktreeFolderEdits(
   currentTables: TomlTables,
 ): TomlEdit[] {
   const edits: TomlEdit[] = [];
-  if (worktrees.baseDirectory !== undefined) {
-    const baseDirectory = worktrees.baseDirectory?.trim();
-    if (baseDirectory) {
-      edits.push({ op: "set", path: ["worktrees", "base_directory"], value: baseDirectory });
-    } else {
-      // Use home folder clears the Codex opt-in too, so a later folder
-      // never moves Codex worktrees without being asked again.
-      for (const key of ["base_directory", "base_directory_includes_codex"]) {
-        if (currentTables["worktrees"]?.[key] !== undefined) edits.push({ op: "delete", path: ["worktrees", key] });
-      }
+  if (worktrees.baseDirectory === undefined) return edits;
+  const legacyMarker = `${LEGACY_SETTINGS_MARKER} key=${LEGACY_WORKTREE_FOLDER_CODEX[1]} `;
+  const baseDirectory = worktrees.baseDirectory?.trim();
+  if (baseDirectory) {
+    edits.push({ op: "set", path: ["worktrees", "base_directory"], value: baseDirectory });
+    if (typeof currentTables["worktrees"]?.[LEGACY_WORKTREE_FOLDER_CODEX[1]] === "boolean") {
+      edits.push({
+        op: "ensureCommentBefore",
+        path: LEGACY_WORKTREE_FOLDER_CODEX,
+        marker: legacyMarker,
+        comment: `# ${legacyMarker}shape=boolean used_through=${LEGACY_WORKTREE_FOLDER_CODEX_LAST_VERSION} kept_for_older_clients`,
+      });
     }
-  }
-  if (worktrees.baseDirectoryIncludesCodex !== undefined && worktrees.baseDirectory !== null) {
-    edits.push({
-      op: "set",
-      path: ["worktrees", "base_directory_includes_codex"],
-      value: worktrees.baseDirectoryIncludesCodex,
-    });
+  } else {
+    // An older client reads the Codex key only beside a folder.
+    const current = currentTables["worktrees"];
+    if (current?.base_directory !== undefined) edits.push({ op: "delete", path: ["worktrees", "base_directory"] });
+    if (current?.[LEGACY_WORKTREE_FOLDER_CODEX[1]] !== undefined) {
+      edits.push({ op: "delete", path: LEGACY_WORKTREE_FOLDER_CODEX, marker: legacyMarker });
+    }
   }
   return edits;
 }
@@ -3740,7 +3744,6 @@ function normalizeDesktopConfig(
       } : undefined,
       storage: readWorktreeStorage(worktrees?.storage),
       baseDirectory: readWorktreeBaseDirectory(worktrees?.base_directory),
-      baseDirectoryIncludesCodex: readBoolean(worktrees?.base_directory_includes_codex),
     },
   });
 }
