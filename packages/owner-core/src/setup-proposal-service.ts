@@ -27,8 +27,8 @@ export interface SetupRecord {
 export interface SetupStore {
   get(id: string): SetupRecord | undefined;
   historical?(id: string, version: number): SetupProposal | undefined;
-  /** Every archived version of one request, oldest first. */
-  history?(id: string): SetupProposal[];
+  /** The archived versions of one request in [from, before), oldest first. */
+  history?(id: string, from: number, before: number): SetupProposal[];
   list(): SetupRecord[];
   latest(origin: SetupThread, project: string, turnId?: string): SetupRecord | undefined;
   /** Compare-and-set. Only one applying receipt per project, including across hosts. */
@@ -188,17 +188,17 @@ export function createSetupProposalService(ports: SetupPorts): {
     return now < p.createdAt || now >= p.expiresAt;
   }
 
-  // Archived versions never change, so each current version needs its archive once, not once per list.
+  // Archived versions never change, so a list reads only those archived since the version it last saw.
   const recovered = new Map<string, { version: number; applied?: SetupAppliedChanges }>();
 
   /**
    * Versions saved before 1.6.36 did not carry earlier applied changes forward, so only their archive
    * has them. Without it, refusing what is left reads as if nothing was ever saved. Reads only.
    */
-  function appliedBefore({ id, version }: SetupProposal): SetupAppliedChanges | undefined {
-    let applied: SetupAppliedChanges | undefined;
-    for (const past of store.history?.(id) ?? []) {
-      if (past.version < version) applied = appliedChanges({ ...past, applied: past.applied ?? applied });
+  function appliedBefore({ id, version }: SetupProposal, seen?: { version: number; applied?: SetupAppliedChanges }) {
+    let applied = seen?.applied;
+    for (const past of store.history?.(id, seen?.version ?? 1, version) ?? []) {
+      applied = appliedChanges({ ...past, applied: past.applied ?? applied });
     }
     return applied;
   }
@@ -208,7 +208,7 @@ export function createSetupProposalService(ports: SetupPorts): {
     if (p.applied || p.version === 1) return record;
     let found = recovered.get(p.id);
     if (found?.version !== p.version) {
-      found = { version: p.version, applied: appliedBefore(p) };
+      found = { version: p.version, applied: appliedBefore(p, found && found.version < p.version ? found : undefined) };
       recovered.set(p.id, found);
     }
     return found.applied ? { ...record, proposal: { ...p, applied: structuredClone(found.applied) } } : record;

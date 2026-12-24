@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { createSetupProposalService } from "@pwragent/owner-core/setup-proposal-service";
-import type { FactorySetupGrant } from "@pwragent/shared/setup-proposal";
+import type { FactorySetupGrant, SetupProposal } from "@pwragent/shared/setup-proposal";
 import { SetupProposalStore } from "@pwragent/sqlite-storage/setup-proposal-store";
 import { approve, caller, fixture, project } from "./helpers/setup-proposal-fixture";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
@@ -75,4 +75,30 @@ it("reads the same applied changes from a legacy request as from a current one",
   await fc.assert(fc.asyncProperty(
     fc.array(fc.record({ approve: mask, confirm: fc.integer({ min: 0, max: 31 }) }), { maxLength: 4 }), refuseRemainder,
   ), { numRuns: 5 });
+});
+
+// A request nobody approved carries nothing forward, so each refresh looks in the archive again.
+it("reads each archived version once, however often a request is refreshed", async () => {
+  const db = openInMemoryStateDb();
+  let now = Date.now();
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  try {
+    const store = new SetupProposalStore(db);
+    const f = fixture(store);
+    const archive = vi.spyOn(store, "history");
+    let p = await f.requester.request(caller, project);
+    for (let refresh = 0; refresh < 20; refresh++) {
+      now += 1_000_000_000;
+      [p] = await f.operator.list();
+      f.plan.revision += "+";
+      p = await f.operator.decide({ action: "refresh", id: p.id, version: p.version });
+    }
+    await f.operator.list();
+    expect(p.version).toBe(21);
+    expect(archive.mock.results.flatMap(({ value }) => value as SetupProposal[]).map(({ version }) => version))
+      .toEqual(Array.from({ length: 20 }, (_, i) => i + 1));
+  } finally {
+    clock.mockRestore();
+    db.close();
+  }
 });

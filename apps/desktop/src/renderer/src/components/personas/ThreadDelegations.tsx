@@ -503,11 +503,16 @@ export function ThreadDelegations({
   const announcement = useTaskStatusAnnouncement(all);
   const effectiveFocusNonce = (focusNonce ?? 0) + eventFocusNonce;
 
-  // One request moves focus once. Later changes to the list must not repeat it.
-  const focusRequest = useRef({ nonce: 0, waiting: false });
+  // One request moves focus once, in the thread it was made for. Later changes
+  // to the list must not repeat it, and another thread must not inherit it.
+  const focusRequest = useRef({ originKey, nonce: 0, waiting: false });
 
   useEffect(() => {
     const request = focusRequest.current;
+    if (request.originKey !== originKey) {
+      if (pendingDelegationsFocusKey === request.originKey) pendingDelegationsFocusKey = undefined;
+      Object.assign(request, { originKey, waiting: false });
+    }
     if (effectiveFocusNonce > request.nonce) request.waiting = true;
     request.nonce = effectiveFocusNonce;
     if (!request.waiting || !directory) return;

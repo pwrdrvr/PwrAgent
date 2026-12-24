@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useId, useMemo, useState } from "react";
 import type { TaskThread } from "@pwragent/shared/assigned-agents";
 import type { PersonaTaskSummary } from "@pwragent/shared/persona-directory";
 import { ChevronRightIcon } from "../../icons";
@@ -40,36 +40,42 @@ export function ThreadReceiptHistory({ origin, tasks, onOpenWorker }: {
   const { state } = useSetupProposals();
   const setup = useDismissedSetupReceipts();
   const delegations = useDismissedDelegations();
-  const proposals = state?.proposals ?? [];
-  const requests = threadSetupHistory(proposals, origin);
-  // Shown or dismissible, as opposed to replaced by a later request.
-  const current = new Set(threadSetupRows(proposals, origin, new Set()).map((proposal) => proposal.id));
-  const rows: HistoryRow[] = [
-    ...requests.filter(setupSettled).map((proposal): HistoryRow => {
-      const key = setupReceiptKey(proposal);
-      const shown = !setup.dismissed.has(key);
-      return {
-        id: "setup:" + proposal.id, title: "Setup · " + setupProjectName(proposal),
-        status: setupStatusLabel(proposal.closedAt === undefined ? proposal.status : "closed", proposal.applied),
-        detail: setupKeptSummary(proposal), at: proposal.createdAt,
-        ...(current.has(proposal.id) ? {
-          toggle: { shown, change: () => shown ? setup.dismiss(key) : setup.restore(key) },
-        } : {}),
-      };
-    }),
-    ...threadDelegations(tasks ?? [], origin).filter(delegationSettled).map((task): HistoryRow => {
-      const key = delegationReceiptKey(task);
-      const shown = !delegationDismissed(task, delegations.dismissed);
-      const created = isSetupAgentRecord(task);
-      return {
-        id: "task:" + task.id, title: firstLine(task.title), status: created ? "Created" : taskStatusLabel(task.status),
-        at: task.finishedAt ?? task.startedAt, worker: task.child, workerName: task.roleName ?? "role",
-        ...(created && requests.length ? {} : {
-          toggle: { shown, change: () => shown ? delegations.dismiss(key) : delegations.restore(key) },
-        }),
-      };
-    }),
-  ].sort((a, b) => b.at - a.at);
+  const proposals = state?.proposals;
+  const { backend, threadId } = origin;
+  // Details renders with every change to its thread. These change only with their records.
+  const rows = useMemo(() => {
+    const origin = { backend, threadId };
+    const requests = threadSetupHistory(proposals ?? [], origin);
+    // Shown or dismissible, as opposed to replaced by a later request.
+    const current = new Set(threadSetupRows(proposals ?? [], origin, new Set()).map((proposal) => proposal.id));
+    const rows: HistoryRow[] = [
+      ...requests.filter(setupSettled).map((proposal): HistoryRow => {
+        const key = setupReceiptKey(proposal);
+        const shown = !setup.dismissed.has(key);
+        return {
+          id: "setup:" + proposal.id, title: "Setup · " + setupProjectName(proposal),
+          status: setupStatusLabel(proposal.closedAt === undefined ? proposal.status : "closed", proposal.applied),
+          detail: setupKeptSummary(proposal), at: proposal.createdAt,
+          ...(current.has(proposal.id) ? {
+            toggle: { shown, change: () => shown ? setup.dismiss(key) : setup.restore(key) },
+          } : {}),
+        };
+      }),
+      ...threadDelegations(tasks ?? [], origin).filter(delegationSettled).map((task): HistoryRow => {
+        const key = delegationReceiptKey(task);
+        const shown = !delegationDismissed(task, delegations.dismissed);
+        const created = isSetupAgentRecord(task);
+        return {
+          id: "task:" + task.id, title: firstLine(task.title), status: created ? "Created" : taskStatusLabel(task.status),
+          at: task.finishedAt ?? task.startedAt, worker: task.child, workerName: task.roleName ?? "role",
+          ...(created && requests.length ? {} : {
+            toggle: { shown, change: () => shown ? delegations.dismiss(key) : delegations.restore(key) },
+          }),
+        };
+      }),
+    ];
+    return rows.sort((a, b) => b.at - a.at);
+  }, [backend, delegations, proposals, setup, tasks, threadId]);
   if (!rows.length) return null;
   return <section className="persona-history" aria-label="Setup and delegation history">
     <button type="button" className="persona-disclosure" aria-expanded={open} aria-controls={listId}

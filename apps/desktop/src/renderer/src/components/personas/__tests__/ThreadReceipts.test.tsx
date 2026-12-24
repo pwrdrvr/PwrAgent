@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { PersonaTaskSummary } from "@pwragent/shared/persona-directory";
 import type { SetupProposal } from "@pwragent/shared/setup-proposal";
 import { ThreadSetup } from "../SetupProposalCard";
+import { delegationReceiptKey } from "../delegation-receipts";
 import { notifyDelegationsFocus, ThreadDelegations } from "../ThreadDelegations";
 import { ThreadReceiptHistory } from "../ThreadReceiptHistory";
 
@@ -125,6 +126,26 @@ it("does not work through its records again while the thread streams", async () 
   expect(settle()).toBe(each);
 });
 
+it("does not list a thread's history again until its records or dismissals change", async () => {
+  profile([]);
+  let reads = 0;
+  const tasks = Array.from({ length: 50 }, (_, i) => Object.defineProperty(task(`task-${i}`), "deliveryState", {
+    enumerable: true, get() { reads++; return "delivered" as const; },
+  }));
+  const view = render(<ThreadReceiptHistory origin={{ ...origin }} tasks={tasks} />);
+  await act(async () => {});
+  reads = 0;
+  view.rerender(<ThreadReceiptHistory origin={{ ...origin }} tasks={tasks} />);
+  // Every window stores its layout and preferences beside the dismissals, and announces each write to the others.
+  act(() => { window.dispatchEvent(new StorageEvent("storage", { key: "another.preference", newValue: "1" })); });
+  expect(reads).toBe(0);
+  const dismissed = JSON.stringify([delegationReceiptKey(tasks[0])]);
+  window.localStorage.setItem("pwragent.delegations.dismissedReceipts", dismissed);
+  act(() => { window.dispatchEvent(new StorageEvent("storage", { key: "pwragent.delegations.dismissedReceipts", newValue: dismissed })); });
+  fireEvent.click(screen.getByRole("button", { name: /Setup and delegations/ }));
+  expect(screen.getByRole("button", { name: "Show in thread: task-0" })).toBeVisible();
+});
+
 it("sweeps away finished work only, and keeps the keyboard in the list", async () => {
   const set = profile([task("one"), task("two"), task("lost", { deliveryState: "uncertain" }),
     task("live", { status: "running", deliveryState: undefined })]);
@@ -177,6 +198,23 @@ it("drops a request to focus delegations that were all dismissed", async () => {
   act(() => notifyDelegationsFocus("codex:origin"));
   screen.getByLabelText("Reply").focus();
   await set([task("one"), task("two", { status: "running" })]);
+  expect(rows()).toHaveLength(1);
+  expect(screen.getByLabelText("Reply")).toHaveFocus();
+});
+
+// Shrunk from the scheduled model: the list for the first thread had not loaded when it was left.
+it("does not take focus in the next thread, or on coming back, for a request made before leaving", async () => {
+  const other = { backend: "codex", threadId: "other" } as const;
+  const page = (at: typeof origin | typeof other) => <><textarea aria-label="Reply" /><ThreadDelegations origin={at} /></>;
+  const set = profile([]);
+  const view = render(page(origin));
+  act(() => notifyDelegationsFocus("codex:origin"));
+  view.rerender(page(other));
+  screen.getByLabelText("Reply").focus();
+  await set([task("one"), task("two", { parent: other })]);
+  expect(rows()).toHaveLength(1);
+  expect(screen.getByLabelText("Reply")).toHaveFocus();
+  view.rerender(page(origin));
   expect(rows()).toHaveLength(1);
   expect(screen.getByLabelText("Reply")).toHaveFocus();
 });
