@@ -564,3 +564,33 @@ it("counts only requests with something to approve in Attention and notices", as
   await waitFor(() => expect(result.current.keys).toEqual({ [buildThreadIdentityKey("codex", "partly")]: true }));
   expect(result.current.notices).toHaveLength(1);
 });
+
+it("shows requested amounts without granting them or opting into a merge", () => {
+  const decide = vi.fn();
+  const plan: SetupProposal["plan"] = {
+    ...spendingProposal.plan, requiredGrants: ["semi_auto"],
+    changes: [{ grant: "semi_auto", setting: "automationMode", before: "observe", after: "live" }],
+    codingPlan: { digest: "verified", requiresConfirmation: true },
+    preferences: { dailyUsd: 5, turnMaxUsd: 0.4, decisionMaxUsd: 0.03, semiAuto: true, autoMergeLow: true },
+    optIns: [...spendingProposal.plan.optIns!,
+      { grant: "coding_turns", setting: "turnMaxUsd", before: null, after: 0.4 },
+      { grant: "auto_merge_low", setting: "mergeAuthority", before: "observe", after: "auto_low" },
+    ],
+  };
+  render(<SetupProposalCard proposal={{ ...spendingProposal, plan }} busy={false} decide={decide} />);
+  const approve = screen.getByRole("button", { name: "Approve" });
+  expect(approve).toBeDisabled();
+  fireEvent.click(screen.getByLabelText("Set a daily limit for this project"));
+  fireEvent.click(screen.getByLabelText("Allow decision calls"));
+  expect(approve).toBeDisabled();
+  fireEvent.click(screen.getByLabelText(/Confirm coding costs/));
+  expect(screen.getByLabelText("Daily limit (USD)")).toHaveValue("5");
+  expect(screen.getByLabelText(/Most one call/)).toHaveValue("0.03");
+  expect(screen.getByLabelText(/Most one turn/)).toHaveValue("0.4");
+  fireEvent.click(approve);
+  expect(decide).toHaveBeenCalledWith({
+    id: proposal.id, version: proposal.version, action: "approve",
+    grants: ["semi_auto", "daily_spend", "decision_calls", "coding_turns"],
+    spending: { dailyUsd: 5, decisionMaxUsd: 0.03, turnMaxUsd: 0.4 },
+  });
+});

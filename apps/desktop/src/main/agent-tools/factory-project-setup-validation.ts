@@ -1,3 +1,4 @@
+import { spendMicros } from "@pwragent/shared/setup-proposal";
 import { z } from "zod";
 import {
   normalizeAtlassianJql, normalizeAtlassianSite, normalizeJiraProjectKey,
@@ -55,6 +56,15 @@ const selection = z.strictObject({
     repair: codingOptions.optional(), fallback: codingOptions.optional(),
   }).optional(),
 });
+
+const amount = z.number().nonnegative().refine((value) => spendMicros(value) !== undefined);
+export const setupPreferences = selection.partial().extend({
+  dailyUsd: amount.positive().optional(),
+  decisionMaxUsd: amount.positive().optional(),
+  turnMaxUsd: amount.optional(),
+  semiAuto: z.boolean().optional(),
+  autoMergeLow: z.boolean().optional(),
+}).refine((value) => Object.keys(value).length > 0, "Supply the requested settings.");
 
 const automation = selection.extend({
   mode: z.enum(["observe", "live"]),

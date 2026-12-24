@@ -2,7 +2,7 @@ import { isAbsolute } from "node:path";
 import { parseFactoryPolicy, type ParsedFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { OPENAI_FACTORY_DECISION_MAX_USD, selectFactoryDecisionRoute } from "@pwragent/shared/factory-landing-risk";
 import {
-  BUILTIN_PR_LATE_WORKFLOW_ID, FACTORY_LAUNCH_REQUEST_CEILINGS, FACTORY_PR_LATE_SKILLS, factoryOpenPrAuthority,
+  resolveFactoryProjectAutomation, BUILTIN_PR_LATE_WORKFLOW_ID, FACTORY_LAUNCH_REQUEST_CEILINGS, FACTORY_PR_LATE_SKILLS, factoryOpenPrAuthority,
   type FactoryProjectSetupSnapshot,
 } from "@pwragent/shared/factory-workflow";
 import {
@@ -15,7 +15,7 @@ import type { getDesktopAppServerService } from "../app-server/desktop-app-serve
 import { factoryDecisionCallDigest, factorySettingsRevision, setupDigest } from "../settings/factory-project-automation";
 import { readFactoryProjectHead } from "./factory-branch-evidence";
 import { hasExplicitFactoryPolicy } from "./factory-local-authority";
-import { projectSetupSnapshot, type FactorySetupEnvironment, type FactorySetupOrigin } from "./factory-project-setup";
+import { projectSetupSnapshot, selectFactoryModels, type FactorySetupEnvironment, type FactorySetupOrigin } from "./factory-project-setup";
 
 type Project = ParsedFactoryPolicy & { directory: string; origin?: FactorySetupOrigin };
 type Grant = FactorySetupGrant;
@@ -48,6 +48,10 @@ export interface FactoryReconciliationPorts {
   save(input: FactoryReconciliationWrite): Promise<void>;
 }
 
+function modelSummary(snapshot: Snapshot) {
+  return snapshot.plan.summaries.join(" · ") || "None selected";
+}
+
 function settings(snapshot: Snapshot) {
   const { assignment, automation, localPolicy } = snapshot;
   return {
@@ -58,6 +62,7 @@ function settings(snapshot: Snapshot) {
     mergeAuthority: automation.mergeAuthority,
     standingMergeAuthority: localPolicy?.standingMergeAuthority ?? false,
     decisionModel: automation.models.decision ?? null,
+    modelPlan: modelSummary(snapshot),
     costsConfirmed: !!assignment.attestedPlanDigest,
     turnMaxUsd: assignment.automation?.turnMaxUsd ?? null,
     jevMaxUsd: assignment.automation?.jevMaxUsd ?? null,
@@ -140,10 +145,25 @@ function describeSpending(
   return { spending, optIns, model, revision };
 }
 
-function describe(snapshot: Snapshot, project: Project, env: FactorySetupEnvironment, skills: string[], head: string) {
+function describe(
+  snapshot: Snapshot, project: Project, env: FactorySetupEnvironment, skills: string[], head: string,
+  preferences?: FactorySetupPlan["preferences"],
+) {
   const { owner, projectKey, assignment, automation, localPolicy } = snapshot;
   const { source, workflow } = project.policy;
   const current = settings(snapshot);
+  const saved = resolveFactoryProjectAutomation(assignment);
+  const selection = preferences ? selectFactoryModels(saved, {
+    models: preferences.models ?? {}, modelOptions: preferences.modelOptions,
+  }, env) : saved;
+  const selected = preferences ? projectSetupSnapshot(projectKey, env, project, {
+    assignment: { ...assignment, automation: selection }, tracked: snapshot.tracked,
+  }) : snapshot;
+  const modelChange = selected.plan.digest !== snapshot.plan.digest;
+  const grouped = preferences && (preferences.semiAuto || preferences.turnMaxUsd !== undefined || preferences.autoMergeLow);
+  if (preferences && selection.models.decision && selection.models.decision !== env.jevModel) {
+    throw new Error("Grouped PR Late setup requires the named Jev route. Use set_models for other decisions.");
+  }
   const changes: FactorySetupPlan["changes"] = [];
   const prerequisites: FactorySetupBlocker[] = [];
   function change<K extends keyof typeof current>(grant: Grant, setting: K, after: typeof current[K]) {
@@ -163,8 +183,13 @@ function describe(snapshot: Snapshot, project: Project, env: FactorySetupEnviron
   change("observe_merge", "standingMergeAuthority", false);
   change("open_ready_pr", "openPrAuthority", "auto_ready");
   change("repair_push", "repairAuthority", "auto_push");
-  change("semi_auto", "autopilotMode", "semi_auto");
-  change("semi_auto", "automationMode", "live");
+  if (!preferences || preferences.semiAuto) {
+    change("semi_auto", "autopilotMode", "semi_auto");
+    change("semi_auto", "automationMode", "live");
+  }
+  if (modelChange) {
+    changes.push({ grant: "model_plan", setting: "modelPlan", before: current.modelPlan, after: modelSummary(selected) });
+  }
 
   // Changing any model invalidates the whole cost binding, including the coding
   // turn limit. Only Factory's operator cost confirmation can issue a new one.
@@ -177,7 +202,7 @@ function describe(snapshot: Snapshot, project: Project, env: FactorySetupEnviron
     change("route_jev", "costsConfirmed", false);
     change("route_jev", "turnMaxUsd", null);
     change("route_jev", "jevMaxUsd", null);
-    hold("semi_auto", "Confirm the new Jev and coding model costs in Factory after changing the route.", "authority", "project_setup");
+    if (!grouped) hold("semi_auto", "Confirm the new Jev and coding model costs in Factory after changing the route.", "authority", "project_setup");
   }
   if (!env.ownership.complete || !owner.instanceId) {
     // Spending reports its own holds, so a missing amount never blocks the rest.
@@ -203,6 +228,17 @@ function describe(snapshot: Snapshot, project: Project, env: FactorySetupEnviron
   }
   const policyReadable = !!source.commitOid && !/^0+$/.test(source.commitOid) && (!source.found || source.rawMarkdown !== undefined);
   const { spending, optIns: spendingOptIns, ...calls } = describeSpending(snapshot, project, env, policyReadable);
+  if (preferences?.dailyUsd !== undefined) {
+    spending.offeredDailyUsd = preferences.dailyUsd;
+    const daily = spendingOptIns.find((entry) => entry.grant === "daily_spend");
+    if (daily) daily.after = preferences.dailyUsd;
+  }
+  const canConfirm = grouped && !!spending.decision && spending.decision.provider === "jev"
+    && !spending.holds.length && !env.localOnly && env.modelPlan(selection.models, selection.modelOptions).holds.length === 0;
+  const requiresConfirmation = modelChange || automation.turnMaxUsd === undefined || automation.jevMaxUsd === undefined;
+  if (canConfirm && (requiresConfirmation || preferences.turnMaxUsd !== undefined)) {
+    spendingOptIns.push({ grant: "coding_turns", setting: "turnMaxUsd", before: current.turnMaxUsd, after: preferences.turnMaxUsd ?? null });
+  }
   if (!policyReadable) {
     for (const grant of ["semi_auto", "repair_push", "open_ready_pr"] as const) hold(grant, "Refresh the default branch policy.", "evidence");
   } else {
@@ -215,12 +251,12 @@ function describe(snapshot: Snapshot, project: Project, env: FactorySetupEnviron
     if (!skills.includes(name)) hold("semi_auto", "Enable " + name + " on the implementing harness.", "configuration", "skills");
   }
   if (automation.paused) hold("semi_auto", "Automation is paused. Resume separately in Factory.", "authority", "factory");
-  for (const reason of snapshot.plan.holds) hold("semi_auto", reason, "configuration", "project_setup");
-  if (!automation.spendUsd || automation.turnMaxUsd === undefined || automation.turnMaxUsd > automation.spendUsd) {
+  if (!canConfirm) for (const reason of selected.plan.holds) hold("semi_auto", reason, "configuration", "project_setup");
+  if (!canConfirm && (!automation.spendUsd || automation.turnMaxUsd === undefined || automation.turnMaxUsd > automation.spendUsd)) {
     hold("semi_auto", "Authorize a daily budget and confirm a per-turn maximum within it.", "authority", "project_setup");
   }
   const route = selectFactoryDecisionRoute({ ...automation, jevModel: jev, openaiReady: false });
-  if ("hold" in route) hold("semi_auto", route.hold, "configuration", "project_setup");
+  if (!canConfirm && "hold" in route) hold("semi_auto", route.hold, "configuration", "project_setup");
   // The write keeps a grant only together with the grants it relies on. Hold it
   // for the same inputs, so an approval never offers a change it would leave out.
   function relies(grants: readonly Grant[], on: readonly Grant[]) {
@@ -242,14 +278,16 @@ function describe(snapshot: Snapshot, project: Project, env: FactorySetupEnviron
     spending.holds.push({ grant: "decision_calls", reason: "Project tracking can’t be approved yet." });
   }
   const offeredSpending = spendingOptIns.filter(({ grant }) => !spending.holds.some((entry) => entry.grant === grant));
-  const offerAutoMerge = !autoMerge && !prerequisites.some((entry) => autoMergeRequires.includes(entry.grant));
+  const offerAutoMerge = !autoMerge && (!preferences || (preferences.autoMergeLow && (preferences.semiAuto || isLive(current)))) && !prerequisites.some((entry) => autoMergeRequires.includes(entry.grant));
   const optIns: NonNullable<FactorySetupPlan["optIns"]> = [...offeredSpending, ...offerAutoMerge
     ? [{ grant: "auto_merge_low" as const, setting: "mergeAuthority", before: current.mergeAuthority, after: "auto_low" }] : []];
-  const plan = {
+  const plan: FactorySetupPlan = {
+    ...(preferences ? { preferences } : {}),
+    ...(canConfirm ? { codingPlan: { digest: selected.plan.digest, requiresConfirmation } } : {}),
     projectKey, instanceId: owner.instanceId, instanceLabel: owner.label, head, changes, requiredGrants, prerequisites,
     ...(optIns.length ? { optIns } : {}), spending,
     info: [
-      { setting: "Models and accounts", value: snapshot.plan.summaries.join("; ") || "None selected" },
+      { setting: "Models and accounts", value: modelSummary(selected) },
       { setting: "Branch intake", value: "PR Late checks idle local threads for a linked, clean branch ahead of its base. Unlinked branches are excluded." },
       { setting: "Signed commits", value: "Already enforced by the pr-late launch" },
       { setting: "Included in pr-late", value: "CI repair and conflict recovery" },
@@ -257,8 +295,8 @@ function describe(snapshot: Snapshot, project: Project, env: FactorySetupEnviron
       { setting: "Publication", value: "One ready PR requires the effective auto_ready gate and repository and thread forge permission." },
       { setting: "Attached PR recovery", value: "PR Late handles CI flakes, regressions and conflicts with repair permission. Requires Auto-fix on the winning thread and applicable project rules." },
       { setting: "Separate workflow", value: "Does not enroll ci-red-triage-and-fix." },
-      { setting: "Jev", value: "Project recovery and risk classifications only. Machine defaults and coding models stay unchanged." },
-      { setting: "Coding model costs", value: "Confirm separately in Factory project setup. A changed decision model needs a fresh confirmation." },
+      { setting: "Jev", value: "Project recovery and risk classifications only. Machine defaults stay unchanged." },
+      { setting: "Coding model costs", value: canConfirm ? "Review the proposed amounts and confirm each maximum below." : "Confirm separately in Factory project setup. A changed decision model needs a fresh confirmation." },
       ...changes.some(change => change.grant === "observe_merge") ? []
         : [{ setting: "Merge", value: autoMerge ? "Unchanged: automatic for low-risk PRs" : "Unchanged: observe" }],
       ...autoMerge ? [] : [{ setting: "Low-risk auto-merge", value: offerAutoMerge
@@ -268,11 +306,11 @@ function describe(snapshot: Snapshot, project: Project, env: FactorySetupEnviron
     ...(env.repositoryKey ? { repositoryKey: env.repositoryKey } : {}),
     revision: setupDigest([
       snapshot.revision, head, project.origin, project.policy, project.warnings, env.githubEnabled, decisionRevision,
-      snapshot.plan.digest, skills, changes, prerequisites, calls.model, calls.revision, spending, optIns,
+      snapshot.plan.digest, selected.plan.digest, preferences, skills, changes, prerequisites, calls.model, calls.revision, spending, optIns,
     ]),
   };
   const observed = {
-    ...current, head, policyHead: source.commitOid, effectiveMode: snapshot.effectiveMode,
+    ...current, models: automation.models, modelOptions: automation.modelOptions ?? {}, head, policyHead: source.commitOid, effectiveMode: snapshot.effectiveMode,
     effectiveWorkflow: snapshot.workflow.workflowId, effectiveOpenPrAuthority: snapshot.openPrAuthority,
     effectiveSpendUsd: automation.spendUsd, spendPeriod: "UTC day", spendScope: "project", spentTodayUsd: env.spentTodayUsd ?? null,
     unlimitedSpending: false, effectiveTurnMaxUsd: automation.turnMaxUsd ?? null,
@@ -283,7 +321,7 @@ function describe(snapshot: Snapshot, project: Project, env: FactorySetupEnviron
     steps: snapshot.workflow.steps.map((step) => step.kind), skills,
   };
   return {
-    plan, current, snapshot, decisionRevision, jev, calls, revision: factorySettingsRevision(env.config, projectKey),
+    plan, current, snapshot, selection, selected, decisionRevision, jev, calls, revision: factorySettingsRevision(env.config, projectKey),
     repositoryRevision: repositoryRevision(project),
     // An older project may have opted into tracking through standing merge
     // alone. Revoking it must not also remove the project from Factory.
@@ -318,6 +356,14 @@ function selectedGrants(state: Observation, approved: readonly Grant[], spending
     selected.delete("repair_push");
     selected.delete("semi_auto");
   }
+  if (!ready("route_jev")) selected.delete("model_plan");
+  if (plan.codingPlan) {
+    const offered = offeredSetupGrants(plan);
+    const requested = approved.filter((grant) => offered.includes(grant));
+    if (requested.includes("auto_merge_low") && !autoMergeRequires.every(ready)) return [];
+    const next = [...selected, ...requested];
+    return setupSpendingError(plan, next, spending) ? [] : next;
+  }
   // Recheck after the rules above removed grants, so calls never outlive the
   // route, tracking or limit they were approved with.
   const spendingGrants = offeredSetupGrants(plan).filter((grant) => grant !== "auto_merge_low" && approved.includes(grant));
@@ -340,7 +386,7 @@ function failure(status: "failed" | "stale", reason: string, state?: Observation
 }
 
 export function createFactorySetupReconciler(ports: FactoryReconciliationPorts) {
-  async function inspect(key: string) {
+  async function inspect(key: string, preferences?: FactorySetupPlan["preferences"]) {
     if (!key.startsWith("directory:") || !isAbsolute(key.slice("directory:".length))) {
       throw new Error("Machine-wide setup is unsupported. Select one registered local Git project.");
     }
@@ -352,14 +398,14 @@ export function createFactorySetupReconciler(ports: FactoryReconciliationPorts) 
     // The proposal snapshot and the guarded write revision must observe the
     // same settings, even if an operator edits them while Git resolves HEAD.
     const snapshot = projectSetupSnapshot(key, env, project);
-    return describe(snapshot, project, env, FACTORY_PR_LATE_SKILLS.filter((name) => skills.includes(name)), head);
+    return describe(snapshot, project, env, FACTORY_PR_LATE_SKILLS.filter((name) => skills.includes(name)), head, preferences);
   }
 
   async function apply(
     plan: FactorySetupPlan, approved: readonly Grant[], authorize?: () => Promise<void>, spending?: FactorySpendingApproval,
   ): Promise<FactorySetupOutcome> {
     const { projectKey } = plan;
-    const before = await inspect(projectKey).catch(() => undefined);
+    const before = await inspect(projectKey, plan.preferences).catch(() => undefined);
     if (!before || setupDigest(before.plan) !== setupDigest(plan)
       || approved.some((grant) => !plan.requiredGrants.includes(grant) && !offeredSetupGrants(plan).includes(grant))) {
       return failure("stale", "Refresh the project, HEAD and settings before approving.", before);
@@ -370,7 +416,9 @@ export function createFactorySetupReconciler(ports: FactoryReconciliationPorts) 
       .filter((change) => grants.includes(change.grant)).map((change) => [change.setting, change]));
     let after = before;
     if (grants.length) {
-      const { assignment, automation } = before.snapshot;
+      const { assignment } = before.snapshot;
+      const automation = grants.includes("model_plan") ? before.selection : resolveFactoryProjectAutomation(assignment);
+      const coding = grants.includes("coding_turns");
       const route = grants.includes("route_jev");
       const daily = grants.includes("daily_spend") ? spending?.dailyUsd : undefined;
       const { model, revision } = before.calls;
@@ -385,15 +433,24 @@ export function createFactorySetupReconciler(ports: FactoryReconciliationPorts) 
           expected.set(setting, { grant: "decision_calls", setting, before: null, after });
         }
       }
+      const turn = coding ? spending?.turnMaxUsd : undefined;
+      const jevCost = coding ? maxUsd ?? before.snapshot.decisionCalls?.maxUsd : undefined;
+      if (coding) {
+        for (const [setting, after] of [["turnMaxUsd", turn], ["jevMaxUsd", jevCost], ["costsConfirmed", true]] as const) {
+          expected.set(setting, { grant: "coding_turns", setting, before: null, after });
+        }
+      }
       const write: FactoryReconciliationWrite = {
         projectKey, grants, revision: before.revision,
         preserveTracking: grants.includes("observe_merge") && before.preserveTracking,
         decisionRevision: decisionCalls ? revision
-          : route || grants.includes("semi_auto") ? before.decisionRevision : undefined,
+          : route || coding || grants.includes("model_plan") || grants.includes("semi_auto") ? before.decisionRevision : undefined,
         assignment: {
           ...assignment,
-          ...route || daily !== undefined ? { automation: {
+          ...coding ? { attestedPlanDigest: before.selected.plan.digest } : {},
+          ...route || coding || grants.includes("model_plan") || daily !== undefined ? { automation: {
             ...automation,
+            ...coding ? { turnMaxUsd: turn, jevMaxUsd: jevCost } : {},
             ...daily !== undefined ? { spendUsd: daily } : {},
             ...route ? { models: { ...automation.models, decision: before.jev } } : {},
           } } : {},
@@ -401,6 +458,10 @@ export function createFactorySetupReconciler(ports: FactoryReconciliationPorts) 
         },
       };
       await authorize?.();
+      if (plan.preferences) {
+        const checked = await inspect(projectKey, plan.preferences).catch(() => undefined);
+        if (!checked || setupDigest(checked.plan) !== setupDigest(plan)) return failure("stale", "Refresh the approved model plan.");
+      }
       const project = await ports.readRegisteredPolicy(projectKey).catch(() => undefined);
       if (!project || repositoryRevision(project) !== before.repositoryRevision
         || await ports.head(project.directory).catch(() => undefined) !== plan.head) {
@@ -413,6 +474,7 @@ export function createFactorySetupReconciler(ports: FactoryReconciliationPorts) 
       if (fresh.plan.head !== plan.head || fresh.plan.instanceId !== plan.instanceId || fresh.plan.repositoryKey !== plan.repositoryKey
         || fresh.repositoryRevision !== before.repositoryRevision || fresh.decisionRevision !== before.decisionRevision
         || fresh.calls.revision !== before.calls.revision
+        || ((coding || grants.includes("model_plan")) && fresh.snapshot.plan.digest !== before.selected.plan.digest)
         || !fresh.snapshot.ownership.complete || (!saved && fresh.plan.revision !== plan.revision)) {
         return failure("stale", "Project or settings changed during approval. Verify the readback.", fresh);
       }
@@ -446,7 +508,7 @@ export function createFactorySetupReconciler(ports: FactoryReconciliationPorts) 
     }
     return { status: remaining.length ? "partial" : "applied", readback: after.readback, remaining };
   }
-  return { async plan(key: string): Promise<FactorySetupPlan> { return (await inspect(key)).plan; }, apply };
+  return { async plan(key: string, preferences?: FactorySetupPlan["preferences"]): Promise<FactorySetupPlan> { return (await inspect(key, preferences)).plan; }, apply };
 }
 
 type SetupService = Pick<ReturnType<typeof getDesktopAppServerService>,

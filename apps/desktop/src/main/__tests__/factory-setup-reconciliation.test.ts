@@ -207,3 +207,36 @@ it("records separately approved low-risk auto-merge and reads it back after rest
     await f.close();
   }
 });
+
+it("attests the proposed coding plan with the shared limit and Jev in one review, never inheriting merge", async () => {
+  const f = await setup(`tracked = true
+workflow = "pr-late"
+open_pr_authority = "auto_ready"
+automation_mode = "observe"
+automation_paused = false
+excluded_thread_refs = ["two"]
+repair_authority = "auto_push"
+merge_authority = "observe"
+automation_spend_usd = 0
+decision_model = "jev-latest"
+daily_spend_usd = 7
+`);
+  try {
+    const preferences = { models, dailyUsd: 5, turnMaxUsd: 0.5, decisionMaxUsd: 0.02, semiAuto: true, autoMergeLow: true };
+    const plan = await f.engine.plan(key, preferences);
+    expect(plan.prerequisites).toEqual([]);
+    expect(offeredSetupGrants(plan)).toEqual(expect.arrayContaining(["daily_spend", "decision_calls", "coding_turns", "auto_merge_low"]));
+    const result = await f.engine.apply(plan, [...plan.requiredGrants, "daily_spend", "decision_calls", "coding_turns"],
+      undefined, { dailyUsd: 5, turnMaxUsd: 0.5, decisionMaxUsd: 0.02 });
+    expect(result.remaining).toEqual([]);
+    expect(result.status).toBe("applied");
+    f.restart();
+    expect(f.config().workflowLibrary?.assignments[key]).toMatchObject({
+      workflowId: "pr-late", openPrAuthority: "auto_ready", decisionCalls: { maxUsd: 0.02 },
+      automation: { models, turnMaxUsd: 0.5, jevMaxUsd: 0.02, spendUsd: 5, excludedThreadRefs: ["two"],
+        mode: "live", repairAuthority: "auto_push", mergeAuthority: "observe" },
+    });
+  } finally {
+    await f.close();
+  }
+});

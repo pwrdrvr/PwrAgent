@@ -322,3 +322,20 @@ it("keeps an existing live choice but lowers dormant merge authority before semi
   const dormant = await live.engine.plan(projectKey);
   expect(dormant.changes).toContainEqual({ grant: "observe_merge", setting: "mergeAuthority", before: "auto_low", after: "observe" });
 });
+
+it("rejects a changed coding account while the reviewed proposal awaits authorization", async () => {
+  const { engine, state, env } = fixture();
+  const preferences = { turnMaxUsd: 0.4, dailyUsd: 5, decisionMaxUsd: 0.03, semiAuto: true };
+  const plan = await engine.plan(projectKey, preferences);
+  const barrier = Promise.withResolvers<void>();
+  const suspended = Promise.withResolvers<void>();
+  const write = engine.apply(plan, [...plan.requiredGrants, "daily_spend", "decision_calls", "coding_turns"], async () => {
+    suspended.resolve();
+    await barrier.promise;
+  }, { turnMaxUsd: 0.4, dailyUsd: 5, decisionMaxUsd: 0.03 });
+  await suspended.promise;
+  env.modelPlan = () => ({ digest: "rotated", summaries: [], holds: [] });
+  barrier.resolve();
+  expect((await write).status).toBe("stale");
+  expect(state.commits).toEqual([]);
+});

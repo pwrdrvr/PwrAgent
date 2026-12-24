@@ -16,14 +16,16 @@ function amount(text: string) {
 export function useSetupSpending(plan: FactorySetupPlan, grants: readonly FactorySetupGrant[]) {
   const [selected, setSelected] = useState<FactorySpendingGrant[]>([]);
   const [daily, setDaily] = useState(() => plan.spending ? String(plan.spending.offeredDailyUsd) : "");
-  const [perCall, setPerCall] = useState("");
+  const [perCall, setPerCall] = useState(() => plan.preferences?.decisionMaxUsd?.toString() ?? "");
+  const [perTurn, setPerTurn] = useState(() => plan.preferences?.turnMaxUsd?.toString() ?? "");
   const decision = plan.spending?.decision;
   const spending: FactorySpendingApproval = {
+    ...(selected.includes("coding_turns") ? { turnMaxUsd: amount(perTurn) } : {}),
     ...(selected.includes("daily_spend") ? { dailyUsd: amount(daily) } : {}),
     ...(selected.includes("decision_calls") && decision?.bound === "operator" ? { decisionMaxUsd: amount(perCall) } : {}),
   };
   return {
-    selected, daily, setDaily, perCall, setPerCall,
+    selected, daily, setDaily, perCall, setPerCall, perTurn, setPerTurn,
     toggle: (grant: FactorySpendingGrant) => setSelected((prev) => prev.includes(grant)
       ? prev.filter((item) => item !== grant) : [...prev, grant]),
     approval: selected.length ? spending : undefined,
@@ -95,6 +97,15 @@ export function SetupSpendingSection({ plan, state, editable, busy, approved }: 
         {decision?.enabled && <div>To change the maximum, turn decision calls off in Factory setup, then approve a new proposal.</div>}
       </div>
       <div>
+        {offered.includes("coding_turns") && <>
+          {choice("coding_turns", "Confirm coding costs for the reviewed models and accounts")}
+          {editable && selected("coding_turns") && <label className="persona-spending__amount">
+            Most one turn can cost, including retries and fallback (USD)
+            <input inputMode="decimal" value={state.perTurn} disabled={busy} onChange={(event) => state.setPerTurn(event.target.value)} />
+          </label>}
+          <div>Confirm the Jev maximum above too. Use zero for coding only if there is no marginal cost.</div>
+        </>}
+        {approved?.turnMaxUsd !== undefined && <div>Approved per turn · {usd(approved.turnMaxUsd)}</div>}
         <div>Coding turns · {codingTurns.confirmed
           ? "Costs confirmed. They share this limit, up to " + usd(codingTurns.maxUsd ?? 0) + " counted per turn. A running turn isn’t stopped at that amount."
           : "Costs not confirmed. They stay held."}</div>

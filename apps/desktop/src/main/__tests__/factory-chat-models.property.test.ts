@@ -42,3 +42,16 @@ it("offers independent review only to Codex and managed ACP reviewers", () => {
   }
   expect(factoryModelChoices([{ ...catalog[0]!, kind: "claude", account: undefined }], []).holds.join()).toContain("Claude");
 });
+
+it.each([64, 128, 256])("scans the catalog linearly over a complete role plan with %i choices", (count) => {
+  let visits = 0;
+  const rows = Array.from({ length: count }, (_, i) => ({
+    get id() { visits++; return i === count - 1 ? "coder" : "model-" + i; },
+    reasoningEfforts: ["high"], contextWindow: 200000,
+  }));
+  const plan = factoryModelPlan(models, [{ ...catalog[0]!, launchpadOptions: { models: rows } }], decision, {
+    review: options, repair: options, investigation: options, fallback: options,
+  });
+  expect(plan.holds).toEqual([]);
+  expect(visits).toBeLessThanOrEqual(6 * count);
+});
