@@ -1,6 +1,8 @@
 import { expect, it } from "vitest";
-import { factoryModelChoices, factoryModelPlan } from "../factory/factory-project-setup";
+import { parseFactoryPolicy } from "@pwragent/owner-core/factory-policy";
+import { factoryModelChoices, factoryModelPlan, factorySetupModelCatalog, projectSetupSnapshot } from "../factory/factory-project-setup";
 import { projectAutomationFields, readProjectAutomation, setupDigest } from "../settings/factory-project-automation";
+import { setupOwner } from "./helpers/factory-setup";
 import { resolveFactoryProjectAutomation, type FactoryProjectAutomation } from "@pwragent/shared/factory-workflow";
 
 const models = { decision: "jev-latest", investigation: "coder", review: "coder", repair: "coder", fallback: "coder" };
@@ -45,6 +47,32 @@ it("offers independent review only to Codex and managed ACP reviewers", () => {
   expect(factoryModelChoices([claude], []).coding[0]?.sessionRequirement).toContain("no background work");
   expect(factoryModelChoices(catalog, []).coding[0]).not.toHaveProperty("sessionRequirement");
   expect(factoryModelPlan(models, [claude], decision).summaries.join()).toContain("implementing thread");
+});
+
+it("names the closed Claude session instead of the operator's costs, and restores the same approval with the session", async () => {
+  const key = "directory:/fixture";
+  const claude = { kind: "claude" as const, available: true, launchpadOptions: { models: [{ id: "opus" }] } };
+  const live = { ...claude, account };
+  const chosen = { decision: models.decision, investigation: "opus", repair: "opus", review: "coder" };
+  const attestedPlanDigest = factoryModelPlan(chosen, [...catalog, live], decision).digest;
+  const policy = parseFactoryPolicy(undefined, { ref: "refs/heads/main", commitOid: "a".repeat(40), found: false });
+  const read = async (backend: typeof claude, attested: string | undefined) => {
+    const saved = { workflowId: "pr-late", attestedPlanDigest: attested, automation: {
+      ...resolveFactoryProjectAutomation(), models: chosen, mode: "live" as const, spendUsd: 4, turnMaxUsd: 2,
+    } };
+    const environment = await setupOwner(() => ({ workflows: [], snippets: [], assignments: { [key]: saved } })).environment(key);
+    return projectSetupSnapshot(key, { ...environment, ...factorySetupModelCatalog([...catalog, backend], [decision]) }, policy);
+  };
+  const closed = await read(claude, attestedPlanDigest);
+  expect(factoryModelChoices([...catalog, claude], []).awaitingSession).toEqual(["opus"]);
+  expect(closed.plan.holds).toEqual([expect.stringMatching(/No live Claude session .*opus.*ordinary completed turn/)]);
+  expect(closed.plan.digest).not.toBe(attestedPlanDigest);
+  // Still withheld: a clearer reason grants nothing.
+  expect(closed.automation).not.toHaveProperty("turnMaxUsd");
+  expect((await read(claude, undefined)).plan.holds).toContainEqual(expect.stringMatching(/confirm the current model costs/));
+  const restored = await read(live, attestedPlanDigest);
+  expect(restored.plan).toMatchObject({ digest: attestedPlanDigest, holds: [] });
+  expect(restored.automation.turnMaxUsd).toBe(2);
 });
 
 it.each([64, 128, 256])("scans the catalog linearly over a complete role plan with %i choices", (count) => {

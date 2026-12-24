@@ -15897,9 +15897,9 @@ export class DesktopBackendRegistry {
     }
   }
 
-  factoryClaudeAccount(threadId: string, model: string) {
+  factoryClaudeAccount(threadId: string, model?: string) {
     const backend: typeof this.claudeBackend & {
-      factorySessionAccountId?(threadId: string, model: string): string | undefined;
+      factorySessionAccountId?(threadId: string, model?: string): string | undefined;
     } = this.claudeBackend;
     return backend.factorySessionAccountId?.(threadId, model);
   }

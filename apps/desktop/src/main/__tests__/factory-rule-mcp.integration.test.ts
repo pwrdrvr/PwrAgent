@@ -71,6 +71,45 @@ it("uses a live full-access Factory Agent over MCP without granting profile or c
     now += 3_600_000;
     expect(await test()).toMatchObject({ structuredContent: { effective: { model: "primary" } } });
     expect(await call("delete", { projectKey, id: rule.id })).toMatchObject({ structuredContent: { deleted: true } });
+
+    // A Claude thread: its session closes after an ordinary turn, or Claude's own work keeps it open.
+    const accountId = "c".repeat(64);
+    const claudeThread = "pwragent://thread/implementer?backend=claude";
+    setup.eligibleThreadRefs.push(claudeThread);
+    setup.automation.models = { investigation: "opus", review: "opus", fallback: "backup" };
+    const { backends } = await registry.listBackends();
+    const claude = { kind: "claude", available: true, capabilities: { startTurn: true }, account: { accountId, planType: "max" },
+      launchpadOptions: { models: [{ id: "opus" }] } };
+    vi.mocked(registry.listBackends).mockResolvedValue({ ...providers, backends: [
+      { ...backends[0]!, capabilities: { ...backends[0]!.capabilities, reviewRunner: true } }, claude as never,
+    ] });
+    const session = vi.spyOn(registry, "factoryClaudeAccount").mockReturnValue(accountId);
+    const active = vi.spyOn(registry, "stackThreadActive").mockReturnValue(false);
+    const startTurn = vi.spyOn(registry, "startTurn");
+    const testClaude = (role: string, stepKind: string) => call("test", {
+      projectKey, threadRef: claudeThread, context: { backend: "claude", role, stepKind },
+    });
+    expect(await testClaude("investigation", "prompt")).toMatchObject({ structuredContent: { effective: { backend: "claude", model: "opus" } } });
+    const review = await testClaude("review", "review");
+    expect(review).toMatchObject({ structuredContent: { dispatchHold: {
+      model: "opus", reason: expect.stringMatching(/independent managed review/),
+      alternatives: [{ backend: "codex", model: "backup", approval: "approved_fallback" },
+        { backend: "codex", model: "primary", approval: "operator" }],
+    } } });
+    expect(review).not.toHaveProperty("structuredContent.effective.model");
+    active.mockReturnValue(true);
+    expect(await testClaude("investigation", "prompt")).toMatchObject({ structuredContent: { diagnostics: [expect.stringMatching(/background work/)] } });
+    active.mockReturnValue(false);
+    session.mockReturnValue(undefined);
+    setup.plan.holds.push("No live Claude session verifies the account.");
+    const closed = await testClaude("investigation", "prompt");
+    expect(closed).toMatchObject({ structuredContent: { dispatchHold: {
+      model: "opus", reason: expect.stringMatching(/ordinary completed turn/), alternatives: [], alternativeCount: 0,
+    } } });
+    expect(closed).not.toHaveProperty("structuredContent.effective.model");
+    expect(JSON.stringify([review, closed])).not.toContain(accountId);
+    expect(startTurn).not.toHaveBeenCalled();
+    expect(setup.automation.models).toEqual({ investigation: "opus", review: "opus", fallback: "backup" });
     registryModules(registry).turnState.unregisterTurn("codex:manager:live");
     expect(await test()).toMatchObject({ isError: true });
   } finally {

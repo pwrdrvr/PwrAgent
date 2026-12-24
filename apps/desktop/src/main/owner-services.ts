@@ -1807,7 +1807,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     }));
   }
   let factoryDeliveryLoop: FactoryDeliveryLoopRuntime | undefined;
-  const readLaunchSetup = (projectKey: string) => service.factoryProjectSetup({ projectKey });
+  const readLaunchSetup = (projectKey: string) => service.factoryProjectSetup({ projectKey }, { explainDispatch: false });
   if (registry.turnRouting) {
     registry.turnRouting.factory = { registry, readSetup: readLaunchSetup };
   }
