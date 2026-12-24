@@ -241,6 +241,8 @@ const inUse = (draft: NewThreadDraft) => !!(draft.text.trim() || draft.images.co
 let newThread = emptyThread();
 // What a person was writing when a slow Start failed and its draft came back.
 const shelved: NewThreadDraft[] = [];
+/** Puts away the sheet that was opened last. Its draft is kept. */
+let leaveNewThread = () => {};
 function bringBack(draft: NewThreadDraft) {
   if (newThread === draft) return;
   if (inUse(newThread)) shelved.push(newThread);
@@ -1059,21 +1061,21 @@ function openDashboard(returnTo?: ReviewReturn) {
   function openNewThreadSheet(preferredProject?: string) {
     const eligible = launchTargets();
     if (!eligible.length || signal.aborted) return;
+    // The browser says a sheet closed only later. It can be opened again first.
+    leaveNewThread();
     if (!inUse(newThread)) newThread = shelved.pop() ?? newThread;
     // Closing the sheet keeps what was written and pasted.
     const shownSheet = new window.AbortController();
     const draft = newThread;
-    newThreadSheet.addEventListener("close", () => {
-      // This runs after the sheet has closed. By then it can be open again, or
-      // a new thread's composer can have the images.
-      if (newThreadSheet.open) return;
+    leaveNewThread = () => {
+      leaveNewThread = () => {};
       shownSheet.abort();
+      // By now a new thread's composer can have the images.
       if (draft.images.changed === redraw) draft.images.changed = () => {};
-      if (draft.show === show) {
-        draft.show = undefined;
-        newThreadForm.replaceChildren();
-      }
-    }, { signal: shownSheet.signal });
+      draft.show = undefined;
+      newThreadForm.replaceChildren();
+    };
+    newThreadSheet.addEventListener("close", () => { if (!newThreadSheet.open) leaveNewThread(); }, { signal: shownSheet.signal });
     const kept = inUse(draft);
     if (!kept) draft.request = draft.picks = draft.places = undefined;
     let selected = (kept ? eligible.find(target => target.id === draft.owner) : undefined)
@@ -1250,7 +1252,7 @@ function openDashboard(returnTo?: ReviewReturn) {
       if (first) void askImages().catch(() => {});
       else draw();
     };
-    const show = draft.show = (problem?: string, stale?: boolean) => {
+    draft.show = (problem?: string, stale?: boolean) => {
       errorNode.hidden = !problem;
       errorNode.textContent = problem ?? "";
       draw();
@@ -1458,7 +1460,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     const { problem } = draft;
     draft.problem = undefined;
     void loadTargets(selected);
-    if (problem) show(problem);
+    if (problem) draft.show(problem);
   }
   let focus: string | undefined;
   let restoring = true;
