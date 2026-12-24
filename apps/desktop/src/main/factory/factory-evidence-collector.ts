@@ -123,6 +123,7 @@ interface FactoryEvidencePorts {
   resolveProject: ProjectResolver;
   forgeCache: FactoryForgeCache;
   github: ForgeCiClient["requestGithub"];
+  liveStatus?: (key: string) => CachedStatus | undefined;
   cachedStatuses: (keys: readonly string[]) => ReadonlyMap<string, CachedStatus | undefined>
     | Promise<ReadonlyMap<string, CachedStatus | undefined>>;
   readLocalPrStates?: (
@@ -1012,14 +1013,26 @@ export async function collectFactoryProject(value: unknown, ports: FactoryEviden
   const { repository, rows, observedAt } = inventory;
   if (selection && selection.repositoryId !== repository.id) repositoryError();
   const canonical = statuses ?? await readStatuses(entry);
-  const statusFor = (number: number) => canonical.get(statusKey(repository, number));
+  const statusFor = (number: number) => {
+    const key = statusKey(repository, number);
+    const cached = canonical.get(key);
+    const live = ports.liveStatus?.(key);
+    return live && (!cached || (cached.pr.lifecycleState !== "merged" && live.fetchedAt >= cached.fetchedAt))
+      ? live : cached;
+  };
   const terminalPullRequestNumbers: number[] = [];
+  const mergedPullRequestHeads: Array<{ number: number; headOid: string }> = [];
+  const recordTerminal = (number: number, lifecycle: string | undefined, headOid?: string) => {
+    if (lifecycle !== "merged" && lifecycle !== "closed") return;
+    terminalPullRequestNumbers.push(number);
+    if (lifecycle === "merged" && headOid) mergedPullRequestHeads.push({ number, headOid });
+  };
   const pageNumbers = new Set(rows.slice(0, limit).map(({ pr }) => pr.number));
   const page = [
     ...rows.slice(0, limit),
     ...(inventory.extraRows ?? []).filter(({ pr }) => !pageNumbers.has(pr.number)),
   ];
-  const openEntries = page.map((row) => {
+  const observePage = () => page.map((row) => {
     const number = row.pr.number;
     const scoped = scopedStatus(inventory, row, statusFor(number));
     const status = currentStatus(scoped, inventory.sampledAt);
@@ -1029,9 +1042,10 @@ export async function collectFactoryProject(value: unknown, ports: FactoryEviden
     if (cached && status && status.fetchedAt > cached.sampledAt) {
       invalidateChecks(cached, oid(status.pr.headSha), pr.activity?.checks);
     }
-    if (pr.lifecycle !== "open") terminalPullRequestNumbers.push(number);
+    recordTerminal(number, pr.lifecycle, status ? oid(status.pr.headSha) : row.head);
     return { pr, effectiveHead, enrichment: status ?? scoped, isNewerThanInventory: Boolean(status) };
   }).filter(({ pr }) => pr.lifecycle === "open");
+  let openEntries = observePage();
   const localStates = ports.readLocalPrStates
     ? await ports.readLocalPrStates(
       repository,
@@ -1044,8 +1058,16 @@ export async function collectFactoryProject(value: unknown, ports: FactoryEviden
       { projectKey, path: project.path, waitForReviewCoverage },
     )
     : undefined;
+  // Review enrichment can wait on peers and coverage. Reconcile one bounded
+  // batch from the owner cache after that wait, without another Forge read.
+  const observedHeads = new Map(openEntries.map(({ pr, effectiveHead }) => [pr.number, effectiveHead]));
+  if (localStates && ports.liveStatus) {
+    terminalPullRequestNumbers.length = 0;
+    mergedPullRequestHeads.length = 0;
+    openEntries = observePage();
+  }
   const allOpenPullRequests = openEntries.map(({ pr, effectiveHead, enrichment, isNewerThanInventory }) => {
-    const threadState = localStates?.get(pr.number);
+    const threadState = observedHeads.get(pr.number) === effectiveHead ? localStates?.get(pr.number) : undefined;
     const { prPatch, localPatch } = cachedEnrichmentForPr(pr, effectiveHead, enrichment, isNewerThanInventory);
     const enrichedPr = prPatch ? { ...pr, ...prPatch } : pr;
     if (!threadState && !localPatch) return enrichedPr;
@@ -1084,7 +1106,7 @@ export async function collectFactoryProject(value: unknown, ports: FactoryEviden
     const row = cached.value?.row;
     if (listedNumbers.has(number) || !row) continue;
     const status = registryStatus(inventory, row, cached.sampledAt, statusFor(number));
-    if (status?.pr.lifecycleState === "merged" || status?.pr.lifecycleState === "closed") terminalPullRequestNumbers.push(number);
+    recordTerminal(number, status?.pr.lifecycleState, oid(status?.pr.headSha));
     if (status && status.fetchedAt > cached.sampledAt) {
       invalidateChecks(cached, oid(status.pr.headSha), canonicalizeRow(row, status).activity?.checks);
     }
@@ -1101,6 +1123,7 @@ export async function collectFactoryProject(value: unknown, ports: FactoryEviden
     truncated: inventory.truncated || rows.length > limit,
     candidate,
     ...(terminalPullRequestNumbers.length ? { terminalPullRequestNumbers } : {}),
+    ...(mergedPullRequestHeads.length ? { mergedPullRequestHeads } : {}),
   };
   if (!selection || !detail) return result;
   const listed = inventoryRows(inventory).find(({ pr }) => pr.number === selection.number);

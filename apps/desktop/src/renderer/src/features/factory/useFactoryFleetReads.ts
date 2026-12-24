@@ -130,7 +130,10 @@ function reconcileProjectEntry(
       ? linkedRow.firstParty && linked.lifecycle === linkedRow.lifecycle
       : (inventory.truncated || linked.lifecycle !== "open")
         && !inventory.terminalPullRequestNumbers?.includes(linked.number);
-    if (!retainLink || (linkedRow && moved(linkedRow))) {
+    if (linked.lifecycle === "open" && inventory.mergedPullRequestHeads?.some((pr) =>
+      pr.number === linked.number && pr.headOid === branch?.branch.headOid)) {
+      branch = undefined;
+    } else if (!retainLink || (linkedRow && moved(linkedRow))) {
       branch = withoutPublication(branch);
     } else if (supersedesRevision(linkedRow?.revision, branch.linked?.revision)) {
       branch = {
@@ -367,6 +370,7 @@ export function useFactoryFleetReads(params: {
     const entry = entriesRef.current.get(project.key);
     const repositoryId = params.repositoryId ?? entry?.inventory?.repository.id;
     if (!repositoryId) return false;
+    const inventoryAtStart = entry?.inventory;
     const detailKey = `${project.key}#${prNumber}`;
     const detailSeq = (prDetailSeqByKeyRef.current.get(detailKey) ?? 0) + 1;
     prDetailSeqByKeyRef.current.set(detailKey, detailSeq);
@@ -416,6 +420,11 @@ export function useFactoryFleetReads(params: {
       verifiedInputsRef.current.set(project.key, bucket);
       setEntriesByProject((prevMap) => {
         const prevEntry = prevMap.get(project.key);
+        // Registry-only updates may share the same inventory timestamp.
+        if (isOlderSameRepoObservation(prevEntry, result)
+          || (prevEntry?.inventory !== inventoryAtStart
+            && prevEntry?.inventory?.authority.observedAt === result.authority.observedAt
+            && prevEntry.inventory.terminalPullRequestNumbers?.includes(prNumber))) return prevMap;
         const reconciled = reconcileProjectEntry(prevEntry, result);
         const nextDetails = reconciled.details;
         nextDetails.set(prNumber, {

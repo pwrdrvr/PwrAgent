@@ -682,6 +682,8 @@ export interface FactoryProjectProjection {
   remotePullRequests?: FactoryRemotePullRequest[];
   /** Confirmed terminal PRs are omitted from the open page, even when it is truncated. */
   terminalPullRequestNumbers?: number[];
+  /** Positive merge evidence only. A closed PR or a missing list row is insufficient. */
+  mergedPullRequestHeads?: Array<{ number: number; headOid: string }>;
   truncated: boolean;
   selected?: { kind: "observed"; evidence: FactoryEvidenceSnapshot; change?: FactoryChangeSummary; observedAt?: number }
     | { kind: "absent" | "revision_changed" };

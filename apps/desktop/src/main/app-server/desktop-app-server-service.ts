@@ -155,6 +155,7 @@ import { confirmFactoryLaunchCheckout, discoverFactoryLaunchThreads, type Launch
 import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import {
   advanceFactoryLocalStep,
+  assertFactoryLaunchUnpublished,
   collectFactoryLocalItems,
   collectFactoryProjectSkills,
   FactoryWorkflowAuthorityChanged,
@@ -5176,7 +5177,7 @@ class DesktopAppServerService {
       const prs = Array.isArray(rawPrs) && rawPrs.length > 0
         ? this.canonicalizePrs(rawPrs)
         : undefined;
-      const worktreePath = this.resolveThreadWorkingStatePath(thread);
+      const worktreePath = thread.linkedDirectories[0]?.worktreePath ?? this.resolveThreadWorkingStatePath(thread);
       const factoryTurnCwd = includeFactoryTurnCwd ? resolveThreadWorkspaceCwd(thread, overlay?.extraLinkedDirectories) : undefined;
       const expected = includeFactoryTurnCwd ? resolveExpectedThreadBranch({ thread, overlay }) : undefined;
       const cached = worktreePath
@@ -5188,7 +5189,7 @@ class DesktopAppServerService {
         ...(overlay?.settledAt !== undefined ? { settledAt: overlay.settledAt } : {}),
         ...(overlay?.snoozedUntil !== undefined ? { snoozedUntil: overlay.snoozedUntil } : {}),
         ...(overlay?.lock !== undefined ? { lock: overlay.lock } : {}),
-        ...(prs ? { prs } : {}),
+        prs,
         ...(cached?.gitWorkingState ? { gitWorkingState: cached.gitWorkingState } : {}),
       } as FactoryOwnershipThreadSummary;
     });
@@ -5317,12 +5318,15 @@ class DesktopAppServerService {
     const localBases = new Map<string, string | undefined>();
     const localPaths = new Map<string, string>();
     const deliveryRemotes = new Map<string, string>();
+    const repositoryKeys = new Map(options?.repoKeyByProjectKey);
     const landingWarnings = new Map<string, Promise<string | undefined>>();
     for (const projectKey of projectKeys) {
       const project = await this.resolveFactoryProject(projectKey, undefined, { useCachedOrigin: true }).catch(() => undefined);
       if (!project?.path) continue;
       if (project.origin) {
         deliveryRemotes.set(projectKey, project.origin.remoteName ?? "origin");
+        const { host, owner, repo } = project.origin;
+        if (!repositoryKeys.has(projectKey)) repositoryKeys.set(projectKey, `${host}/${owner}/${repo}`.toLowerCase());
         continue;
       }
       const ref = await readFactoryLocalBaseRef(localDeliveryGit, project.path).catch(() => undefined);
@@ -5370,7 +5374,14 @@ class DesktopAppServerService {
         },
         // The only attached PR admitted above is an incomplete publication
         // receipt. Reconcile its existing claim instead of creating another PR.
-        hasOpenPullRequest: options?.launch ? () => false : undefined,
+        reconcilePublication: options?.launch ? (thread) => {
+          const running = workflowRunStore.get(thread.source, thread.id)?.running;
+          return running?.stepId === "open_pr" && Boolean(running.claim);
+        } : undefined,
+        currentPullRequests: (thread) => {
+          const key = buildThreadIdentityKey(thread.source, thread.id);
+          return this.canonicalizePrs(this.attachedPrsByThreadKey.get(key)?.prs ?? thread.prs ?? []);
+        },
         hasActiveTurn: (identity) => registry?.getActiveTurnForThread(identity) !== undefined,
         isLiveReviewRunning: (identity) => {
           if (!registry) return false;
@@ -5422,7 +5433,7 @@ class DesktopAppServerService {
           const folder = projectKey.startsWith("directory:") ? projectKey.slice("directory:".length) : projectKey;
           return path.basename(folder) || folder;
         },
-        repositoryKey: (projectKey) => options?.repoKeyByProjectKey?.get(projectKey),
+        repositoryKey: (projectKey) => repositoryKeys.get(projectKey),
       },
       projectKeys,
     );
@@ -5454,7 +5465,10 @@ class DesktopAppServerService {
     };
   }
 
-  async readFactoryLocalItems(request: FactoryReadLocalItemsRequest): Promise<FactoryLocalItem[]> {
+  async readFactoryLocalItems(
+    request: FactoryReadLocalItemsRequest,
+    options?: { readOnly?: boolean },
+  ): Promise<FactoryLocalItem[]> {
     const projectKeys = Array.isArray(request?.projectKeys)
       ? request.projectKeys.filter((key): key is string => typeof key === "string" && isFactoryProjectKey(key))
       : [];
@@ -5588,8 +5602,10 @@ class DesktopAppServerService {
       seen.add(item.key);
       merged.push(item);
     }
-    this.scheduleAutoEligibleContinuationDispatches(merged);
-    this.scheduleAutomaticFactorySteps(localItems);
+    if (!options?.readOnly) {
+      this.scheduleAutoEligibleContinuationDispatches(merged);
+      this.scheduleAutomaticFactorySteps(localItems);
+    }
     return merged;
   }
 
@@ -6242,6 +6258,8 @@ class DesktopAppServerService {
     await confirmFactoryLaunchCheckout(item, project.path, `${host}/${org}/${repo}`, remoteName ?? "origin");
     const overlay = await this.getOverlayStore().getThreadOverlayState({ backend, threadId });
     if ((overlay?.snoozedUntil ?? 0) > Date.now()) throw new Error("The Factory thread is snoozed.");
+    const attached = this.attachedPrsByThreadKey.get(buildThreadIdentityKey(backend, threadId))?.prs ?? overlay?.prs ?? [];
+    assertFactoryLaunchUnpublished(item, `${host}/${org}/${repo}`, this.canonicalizePrs(attached), replay);
     if (failedTurn) return failedTurn;
     if (!selected.reconcileOnly && (selected.step.kind === "verify" || selected.step.kind === "open_pr")) {
       const live = registry.reviewsInProgress();
@@ -7109,6 +7127,7 @@ class DesktopAppServerService {
       forgeCache: this.factoryForgeCache,
       resolveProject: async () => project,
       cachedStatuses: (keys) => this.readFactoryCachedPrStatuses(keys),
+      liveStatus: (key) => this.getCachedPrStatus(key),
       readLocalPrStates: (repository, pullRequests, now, resolved) =>
         this.readFactoryLocalAndPeerPrStates({
           repository,
@@ -7155,6 +7174,7 @@ class DesktopAppServerService {
         fallbackToCachedOriginOnThrottle: true,
       }),
       cachedStatuses: (keys) => this.readFactoryCachedPrStatuses(keys),
+      liveStatus: (key) => this.getCachedPrStatus(key),
       readLocalPrStates: (repository, pullRequests, now, project) =>
         this.readFactoryLocalAndPeerPrStates({
           repository,

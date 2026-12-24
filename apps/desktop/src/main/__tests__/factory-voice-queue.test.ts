@@ -382,6 +382,38 @@ describe("Director Voice Morning Decision Queue integration", () => {
     expect(queue.backgroundCount).toBe(2);
   });
 
+  it.each([20, 50])("keeps the tool limit %i within the owner's page budget and includes local decisions", async (limit) => {
+    const readProject = vi.fn(async (request: { limit?: number }) => {
+      if ((request.limit ?? 0) > 25) throw new Error("Bad input");
+      return {
+        projectKey: PROJECT_KEY, authority: { source: "local_owner_github" as const, observedAt: 1 },
+        inventory: "observed" as const, repository: { host: "github.com" as const, id: "R_aster", owner: "northwind-labs", name: "aster" },
+        truncated: true, pullRequests: [],
+      };
+    });
+    let localOnly = false;
+    const handler = createFactoryAgentToolsHandler({
+      listProjects: async () => [localOnly ? { ...project, origin: undefined } : project], readProject,
+      readLocalItems: vi.fn().mockResolvedValue([{
+        projectKey: PROJECT_KEY, key: "thread:codex:new", title: "New work", threadRef: "pwragent://thread/codex/new",
+        disposition: { lane: "needs_you", reasonRank: 2, pillKind: "blocked", reasonLine: "Commit changes" },
+      }]),
+      readPolicy: async () => defaultFactoryPolicy({ ref: "refs/remotes/origin/main", commitOid: BASE_SHA, found: true }),
+      readFocus: () => undefined, sendUiCommand: vi.fn(), readGuards: vi.fn(), resolveDecisionAuthority: vi.fn(),
+      invokeFactoryAssessment: vi.fn(), dispatchFollowUp: vi.fn(), mergePullRequest: vi.fn(),
+    });
+    const response = await handler({ operation: "read_factory_state", args: { projectKey: PROJECT_KEY, limit }, context: { now: 1 } });
+    expect(readProject).toHaveBeenCalledWith(expect.objectContaining({ limit: Math.min(25, limit) }));
+    expect(response).toMatchObject({ ok: true, data: {
+      truncated: true, lanes: { "Needs you": [{ title: "New work" }] },
+      queue: { needsYou: [{ title: "New work", tag: "blocked" }], summary: { blockedCount: 1 } },
+    } });
+    localOnly = true;
+    const local = await handler({ operation: "read_factory_state", args: { projectKey: PROJECT_KEY, limit }, context: { now: 1 } });
+    expect(local).toMatchObject({ ok: true, data: { localItemCount: 1, pullRequestCount: 0, truncated: false } });
+    expect(readProject).toHaveBeenCalledTimes(1);
+  });
+
   it("adds the project's machines only on request, and keeps the board when they cannot be read", async () => {
     const readFleet = vi.fn(async () => ({
       readAt: 1_800_000_000_000,

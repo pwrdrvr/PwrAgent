@@ -216,6 +216,11 @@ describe("Factory board projection & track model-based bug hunt", () => {
       truncated: false,
       authority: { observedAt: 2000, source: "local_owner_github" },
     };
+    project.terminalPullRequestNumbers = [610];
+    const staleRun: FactoryRun = {
+      ...revertedRun, postMerge: undefined, prLifecycle: "open", blockerKind: "seats_needed", blockerReason: "Awaiting approval",
+    };
+    expect(factoryRows(project, undefined, new Map(), [staleRun])).toEqual([]);
     const rows = factoryRows(project, undefined, new Map(), [revertedRun]);
     expect(rows).toHaveLength(1);
     expect(rows[0]?.lane).toBe("Needs you");

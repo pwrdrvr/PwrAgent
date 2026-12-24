@@ -25,7 +25,7 @@ import {
   type ThreadTodoStalenessPrSummary,
   type ThreadTodoStalenessThreadContext,
 } from "@pwragent/shared/thread-todo-staleness";
-import { buildThreadIdentityKey, type PrSummary } from "@pwragent/shared/contracts/navigation";
+import { buildThreadIdentityKey, resolvePullRequestIdentity, type PrSummary } from "@pwragent/shared/contracts/navigation";
 import { federatedThreadIdentityKey } from "@pwragent/shared/contracts/federation";
 import type {
   FactoryAutopilotCommand,
@@ -914,6 +914,22 @@ function FactoryWorkspace(props: {
     return singleProject ? [singleProject] : props.projects;
   }, [activeSelectedKeys, props.projects, singleProject]);
 
+  // Status bursts can contain one notification per PR. Index the tracked
+  // repositories once per scope change instead of scanning projects per PR.
+  const statusProjects = useMemo(() => {
+    const byRepo = new Map<string, FactoryProjectOption[]>();
+    for (const project of props.projects) {
+      const key = projectRepositoryKey(project);
+      if (!key) continue;
+      const visible = byRepo.get(key) ?? [];
+      if (!activeSelectedKeys || activeSelectedKeys.has(project.key)) visible.push(project);
+      byRepo.set(key, visible);
+    }
+    return byRepo;
+  }, [activeSelectedKeys, props.projects]);
+  const statusProjectsRef = useRef(statusProjects);
+  statusProjectsRef.current = statusProjects;
+
   const fleet = useFactoryFleetReads({
     readProject: props.read,
     readProjectsBatch: props.readBatch,
@@ -1057,13 +1073,13 @@ function FactoryWorkspace(props: {
         setLocalRefreshNonce((n) => n + 1);
       }, REVIEW_COVERAGE_REFRESH_DEBOUNCE_MS);
     };
-    const scheduleThreadProjectionRefresh = () => {
-      if (scopedProjectsRef.current.length === 0) return;
+    const scheduleThreadProjectionRefresh = (projects = scopedProjectsRef.current, refreshAutopilot = true) => {
+      if (projects.length === 0) return;
       coverageGenRef.current += 1;
-      for (const project of scopedProjectsRef.current) {
+      for (const project of projects) {
         dirtyCoverageKeysRef.current.add(project.key);
       }
-      pendingAutopilotRefreshRef.current = true;
+      if (refreshAutopilot) pendingAutopilotRefreshRef.current = true;
       if (coverageTimerRef.current !== undefined) clearTimeout(coverageTimerRef.current);
       coverageTimerRef.current = setTimeout(() => {
         coverageTimerRef.current = undefined;
@@ -1082,16 +1098,28 @@ function FactoryWorkspace(props: {
         scheduleThreadProjectionRefresh();
       }
       if (refreshDecision.refreshLocalItems) {
+        if (method === "thread/pullRequests/updated") prePrRequestSeqRef.current += 1;
         scheduleLocalRefresh();
       }
-      if (refreshDecision.stopAfterRefresh || isRemote) return;
       if (method === "pullRequest/status/updated") {
-        const prParams = event.notification.params as { pr?: PrSummary } | undefined;
-        if (prParams?.pr) {
-          prStatusStore.observeLiveStatuses([prParams.pr], Date.now());
-        }
+        const pr = (event.notification.params as { pr?: PrSummary } | undefined)?.pr;
+        if (!pr) return;
+        if (!isRemote) prStatusStore.observeLiveStatuses([pr], Date.now());
+        const identity = resolvePullRequestIdentity(pr);
+        const keys = new Set([identity, identity.sourceRepository].flatMap((ref) => {
+          const key = ref && normalizeCanonicalRepositoryKey(`${ref.provider}/${ref.org}/${ref.repo}`);
+          return key ? [key] : [];
+        }));
+        const affected = [...keys].filter((key) => statusProjectsRef.current.has(key));
+        if (!affected.length) return;
+        // The attachment list need not change on close, reopen or merge.
+        // Discard an earlier local read even during the debounce interval.
+        prePrRequestSeqRef.current += 1;
+        scheduleLocalRefresh();
+        scheduleThreadProjectionRefresh(affected.flatMap((key) => statusProjectsRef.current.get(key) ?? []), false);
         return;
       }
+      if (refreshDecision.stopAfterRefresh || isRemote) return;
       if (method !== "factory/reviewCoverage/updated") return;
       const notification = event.notification as FactoryReviewCoverageUpdatedNotification;
       const targetKey = notification.params.projectKey;

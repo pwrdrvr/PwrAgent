@@ -10,6 +10,7 @@ describe("parseWorktreeHeadStatus", () => {
   it("reads HEAD and a clean worktree from the branch headers", () => {
     expect(parseWorktreeHeadStatus(`# branch.oid ${HEAD}\0# branch.head feat/wave\0`)).toEqual({
       headOid: HEAD,
+      branch: "feat/wave",
       dirty: false,
     });
   });
