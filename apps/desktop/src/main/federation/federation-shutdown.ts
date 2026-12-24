@@ -111,7 +111,21 @@ export class FederationShutdown {
       || (envelope.targetInstanceId && envelope.targetInstanceId !== this.options.instanceId())
       || !Number.isFinite(envelope.createdAt)
       || !isFederationShutdownNotice(envelope.params)) return true;
-    const notice = envelope.params;
+    return this.applyNotice(sourcePeerId, envelope.params, envelope.createdAt);
+  }
+
+  localNotice() {
+    return { interest: "shutdown" as const, sentAt: this.now(), ...(this.local && { notice: { ...this.local } }) };
+  }
+
+  receiveNative(sourcePeerId: string, sentAt: number, notice?: FederationShutdownNotice) {
+    const connection = this.options.connections().find(peer => peer.peerId === sourcePeerId);
+    if (connection?.wireVersion !== 3 || !connection.capabilities.includes("shutdown_notice")) return;
+    if (!notice) return this.disconnected(sourcePeerId);
+    if (isFederationShutdownNotice(notice)) this.applyNotice(sourcePeerId, notice, sentAt);
+  }
+
+  private applyNotice(sourcePeerId: string, notice: FederationShutdownNotice, sentAt: number) {
     const previous = this.received.get(sourcePeerId);
     if (previous?.shutdownId === notice.shutdownId && previous.revision >= notice.revision) return true;
     if (notice.state === "cancelled" && previous?.shutdownId !== notice.shutdownId) return true;
@@ -122,7 +136,7 @@ export class FederationShutdown {
     }
     // Count down from the sender's remaining duration, not its wall clock.
     const deadlineAt = notice.deadlineAt === null ? null
-      : this.now() + Math.max(0, Math.min(300_000, notice.deadlineAt - envelope.createdAt));
+      : this.now() + Math.max(0, Math.min(300_000, notice.deadlineAt - sentAt));
     this.remote.set(sourcePeerId, {
       ...notice, deadlineAt, instanceId: sourcePeerId, label: this.options.label(sourcePeerId),
     });

@@ -148,7 +148,8 @@ it.each(offers.flatMap(published => [false, true].map(routed => ({ routed, publi
   for (const [tag, q] of Object.entries(queries)) {
     const selector = sample(q.selector.describe());
     const response = await domain.read({ tag, selector } as DomainRead, 5000, signal);
-    if (published && (tag === "queue.lookup" || tag === "tcp.servers")) {
+    if (published && (tag === "queue.lookup" || tag === "tcp.servers"
+      || tag === "owner.watch" || tag === "todo.cards" || tag === "operator.queue" || tag === "research.records" || tag === "notifications.inbox")) {
       expect(response, tag).toMatchObject({ ok: false, error: { code: E.ERR_PROFILE_UNSUPPORTED } });
       expect(calls).toEqual([]);
       continue;
@@ -173,7 +174,8 @@ it.each(offers.flatMap(published => [false, true].map(routed => ({ routed, publi
       expect(calls).toEqual([]);
       continue;
     }
-    if (published && (tag === "tcp.declareLink" || tag === "tcp.stopServer")) {
+    if (published && (tag === "tcp.declareLink" || tag === "tcp.stopServer"
+      || tag === "todo.change" || tag === "operator.respond" || tag === "research.apply" || tag === "notifications.change")) {
       expect(receipt, tag).toMatchObject({ ok: false, error: { code: E.ERR_PROFILE_UNSUPPORTED } });
       expect(await domain.receipt(key as Dispatch, 5000, signal)).toMatchObject({
         ok: false, error: { code: E.ERR_PROFILE_UNSUPPORTED },

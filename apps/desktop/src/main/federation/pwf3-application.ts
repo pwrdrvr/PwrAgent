@@ -55,6 +55,7 @@ interface Host extends NativeHost {
   originRoot: string;
   resourceCheckoutProtocol(peer: string, upstream: boolean): 2 | undefined;
   todos: AuthorizedInventory["todos"];
+  todoInventory?: AuthorizedInventory["todoInventory"];
   dependencies: (peer: string, thread: Parameters<AuthorizedInventory["dependencies"]>[0]) => Promise<readonly ThreadDependency[]>;
   connected(connection: FederationGatewayConnection): void;
   disconnected(connection: FederationGatewayConnection): void;
@@ -461,6 +462,11 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       },
       origin: (backend, id) => origins.get(backend, id),
       peers: inventory,
+      todoInventory: host.todoInventory,
+      authorizeTodoInventory() {
+        requireCapability("thread_detail");
+        requireCapability("thread_todos");
+      },
       todos: thread => {
         requireCapability("thread_detail");
         return host.todos(thread);
@@ -531,7 +537,11 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     }, revisions, peer + "/edges");
     class ApplicationCollections extends LiveCollections {
       override async forRead(request: CollectionRead, signal: AbortSignal) {
-        const { collection_id: id, scope_params: thread } = request;
+        const { collection_id: id, scope_params: scope } = request;
+        if (id === Pwf3CollectionId.THREAD_TODOS && scope instanceof Map
+          && (scope.get(1) === "feed" || scope.get(1) === "project")) return super.forRead(request, signal);
+        const thread = id === Pwf3CollectionId.THREAD_TODOS && scope instanceof Map && scope.get(1) === "thread"
+          ? scope.get(2)! : scope;
         if (connectOwnerRead(request)) {
           requireCapability("gateway_relay");
           requireCapability("thread_detail");

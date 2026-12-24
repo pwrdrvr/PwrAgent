@@ -11,7 +11,7 @@ import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { OperatorRequestsChangedEvent } from "@pwragent/shared/contracts/operator-requests";
 import { Pwf3CollectionId as Id, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import {
-  lifecycle, subscriptionChanges, type collections, type collectionResponse, type Lookup, type Receipt,
+  lifecycle, ownerEvent, type OwnerEvent, subscriptionChanges, type collections, type collectionResponse, type Lookup, type Receipt,
   type ReplayCursor, type SubscriptionChange, type ThreadKey,
 } from "@pwragent/shared/contracts/pwf3-registry";
 import { encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
@@ -35,6 +35,7 @@ type Terminal = { sessionId: string; lease: string };
 type Research = QueryResult<"research.readItem">;
 type Inbox = "operator" | "notifications";
 export type ChangeTarget =
+  | { topic: "owner"; scope: { owner: string; interest: OwnerEvent["interest"] } }
   | { topic: "shutdown" | "update"; scope: { owner: string } }
   | { topic: Inbox; scope: { owner: string }; thread?: ThreadKey }
   | { topic: "factory"; scope: { owner: string; projectKey: string } }
@@ -107,6 +108,7 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     return JSON.stringify([topic, id]);
   }
   function dependency(target: Target) {
+    if (target.topic === "owner") return "owner:" + target.scope.interest;
     if (target.topic === "thread") return threadKey("thread", target.scope);
     if (target.topic === "operator" || target.topic === "notifications"
       || target.topic === "shutdown" || target.topic === "update") return target.topic;
@@ -296,7 +298,7 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
               if (typeof part?.text !== "string") return reset();
               if (part.text) (final ??= createHash("sha256")).update(part.text);
             }
-            if (!pending && final && (!streamed || !streamed.digest().equals(final.digest()))) return reset();
+            if (final && (!streamed || !streamed.digest().equals(final.digest()))) return reset();
           } else if (status !== "interrupted" && status !== "failed" && status !== "completed") return reset();
           window.clear();
           active = undefined;
@@ -352,7 +354,7 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
   }
 
   function changes(viewer: string, target: ChangeTarget, signal: AbortSignal, explicit = true) {
-    type Marker = SubscriptionChange[keyof SubscriptionChange] | Infer<typeof lifecycle>;
+    type Marker = OwnerEvent | SubscriptionChange[keyof SubscriptionChange] | Infer<typeof lifecycle>;
     const log = new ReplayLog<Marker, null>(null, () => null, 64);
     const visible = (event: Marker) => !("thread" in event) || !event.thread
       || ((target.topic === "operator" || target.topic === "notifications")
@@ -360,7 +362,7 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     const registered = install<Marker, Marker>(viewer, target, signal, log, event => {
       if (!visible(event)) return;
       // Validate before committing a cursor, including while disconnected.
-      const schema = target.topic === "shutdown" || target.topic === "update" ? lifecycle : subscriptionChanges[target.topic];
+      const schema = target.topic === "owner" ? ownerEvent : target.topic === "shutdown" || target.topic === "update" ? lifecycle : subscriptionChanges[target.topic];
       encodeValue<Marker>(schema, event);
       log.append(event);
     }, visible);
@@ -444,6 +446,7 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     if (backend && threadId) operatorChanged(undefined, reason, { backend, threadId });
   }
   function notificationsChanged(viewer: string | undefined, thread?: ThreadKey) {
+    publish(viewer, "owner:agent_notifications", { interest: "agent_notifications" });
     publish(viewer, "notifications", { owner, kind: "updated", ...(thread && { thread }) });
   }
   function factoryChanged(viewer: string | undefined, projectKey: string, kind: SubscriptionChange["factory"]["kind"]) {
@@ -456,6 +459,10 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
   function agent(event: AgentEvent, viewer?: string) {
     if (event.federationLocalOnly || event.federationTarget) return;
     const { method, params } = event.notification;
+    if (method === "thread/scheduledAction/updated"
+      || method === "navigation/invalidated" && params.sourceMethod === "thread/scheduledAction/updated") {
+      publish(viewer, "owner:scheduled_actions", { interest: "scheduled_actions" });
+    }
     const notify = (topic: string) => publish(viewer, topic, event);
     if (("federationTarget" in params && params.federationTarget)
       || ("backend" in params && params.backend && params.backend !== event.backend)) return;
@@ -565,6 +572,9 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
       feeds.get(key(viewer, { topic: "collection", scope: request }))?.emit(undefined);
     },
     capture,
+    ownerChanged(value: OwnerEvent) {
+      publish(undefined, "owner:" + value.interest, value);
+    },
     lifecycleChanged(topic: "shutdown" | "update", state: Infer<typeof lifecycle>) {
       publish(undefined, topic, state);
     },

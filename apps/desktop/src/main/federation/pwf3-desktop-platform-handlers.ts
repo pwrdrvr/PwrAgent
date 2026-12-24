@@ -67,6 +67,8 @@ type Lifecycle = QueryResult<"admin.update">["typedState"];
 // and CommandReceipts records uncertainty. Never send a wire envelope to a
 // service or attach a requester's signal to admitted work.
 export interface DesktopPlatformServices extends DesktopServices {
+  ownerState?: (topic: "identity" | "shutdown") => QueryResult<"owner.watch">["typedState"];
+  work?: ReturnType<typeof import("./pwf3-owner-work").ownerWork>;
   // State ports return only local, viewer-authorized rows. The connection
   // lifetime outlives individual RPCs, and ends all of its replay producers.
   snapshots?: {
@@ -853,6 +855,17 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
       const authorityReply = await d.checkout.authority.query(c.authenticatedOrigin, s.authorityQuery);
       return { items: [], authorityReply };
     },
+    ownerWatch: (scope, c) => capture({ topic: "owner", scope }, c, async () => {
+      const { interest } = scope;
+      if (interest === "identity" || interest === "shutdown") {
+        return d.ownerState?.(interest) ?? reject(E.ERR_PROFILE_UNSUPPORTED);
+      }
+      return { interest };
+    }),
+    todoCards: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).reads.todoCards(...args),
+    operatorQueue: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).reads.operatorQueue(...args),
+    researchRecords: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).reads.researchRecords(...args),
+    notificationsInbox: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).reads.notificationsInbox(...args),
     checkoutStatus: async (s, c) => status(await d.checkout.status(s, c)),
   };
 }
@@ -1555,6 +1568,10 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     async researchHarnessReconcile(t, i, c, w) {
       return t.runId === i.runId ? confirm(research.reconcile(i, { ...c, ...w })) : failed;
     },
+    todoChange: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).writes.todoChange(...args),
+    operatorRespond: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).writes.operatorRespond(...args),
+    researchApply: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).writes.researchApply(...args),
+    notificationsChange: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).writes.notificationsChange(...args),
     async checkoutRequest(_, i, c, w) {
       if (i.authorityAction) return performCheckout(c, i.authorityAction);
       const result = await checkout.request(i, { ...c, ...w });

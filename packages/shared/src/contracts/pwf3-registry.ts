@@ -1,3 +1,5 @@
+import { nil } from "./pwf3-history-entry";
+import * as ownerWork from "./pwf3-owner-work";
 import { forgeRead, forgeReply } from "./pwf3-forge-reads";
 import * as observations from "./pwf3-host-observations";
 import * as mcp from "./pwf3-mcp";
@@ -117,6 +119,24 @@ export const threadKey = row({ threadId: id, backend: id });
 export type ThreadKey = Infer<typeof threadKey>;
 const project = row({ kind: lit("project"), projectKey: text(4106, 1) });
 const ownerTarget = row({ owner: peer });
+const watchScope = row({
+  owner: peer, interest: one("scheduled_actions", "agent_notifications", "todo_feed", "shutdown", "identity"),
+});
+const assignmentFields = { instanceId: peer, source: one("auto", "override"), updatedAt: u53, removed: opt(bool) };
+export const ownerEvent = tagged("interest", 1, [
+  ["scheduled_actions", row({ interest: lit("scheduled_actions") })],
+  ["agent_notifications", row({ interest: lit("agent_notifications") })],
+  ["todo_feed", row({ interest: lit("todo_feed"), delta: opt(ownerWork.todoDelta) })],
+  ["shutdown", row({ interest: lit("shutdown"), sentAt: u53, notice: opt(row({
+    shutdownId: text(128, 1), revision: u53, state: one("scheduled", "cancelled", "exiting"),
+    reason: lit("quit"), deadlineAt: union(u53, nil),
+  })) })],
+  ["identity", row({ interest: lit("identity"),
+    assignments: array(row({ ...assignmentFields, icon: one(...CELESTIAL_ICON_IDS) }), 512),
+    entries: array(row({ ...assignmentFields, basis: label, shortLabel: label }), 512),
+  })],
+]);
+export type OwnerEvent = Infer<typeof ownerEvent>;
 
 // Owner-authored change markers. Sensitive state stays behind the matching
 // authenticated read. A missing thread denotes a change to the owner inbox.
@@ -1131,6 +1151,11 @@ function buildQueries() {
     "checkout.discovery": query(12, 1024n)(row({ ...page, authorityQuery: opt(checkoutQuery) }),
       row({ items: array(named, 200), nextCursor: opt(cursor), authorityReply: opt(checkoutReply) })),
     "checkout.status": query(12, 1024n)(allocation, state),
+    "owner.watch": metadata(watchScope, atomic(ownerEvent)),
+    "todo.cards": query(3, 3n)(ownerWork.todoCardsRequest, ownerWork.todoCardsReply),
+    "operator.queue": sensitive(ownerWork.operatorQueueRequest, ownerWork.operatorQueueReply),
+    "research.records": research(ownerWork.researchRecordsRequest, ownerWork.researchRecordsReply),
+    "notifications.inbox": sensitive(ownerWork.notificationsInboxRequest, ownerWork.notificationsInboxReply),
   };
 }
 
@@ -1666,6 +1691,11 @@ function buildCommands() {
     "outpost.shutdown": host(ownerTarget, row({ drainMs: u32 })),
     "tcp.declareLink": forward(threadKey, linkEndpoint, threadService),
     "tcp.stopServer": forward(threadKey, row(serverIdentity)),
+    "todo.change": todos(ownerTarget, ownerWork.todoChangeRequest, ownerWork.todoChangeReply),
+    "operator.respond": operate(row({ owner: peer, operatorAction: one("reply", "markSeen", "dismiss") }),
+      ownerWork.operatorRespondRequest, ownerWork.operatorRespondReply),
+    "research.apply": investigate(ownerTarget, ownerWork.researchApplyRequest, ownerWork.researchApplyReply),
+    "notifications.change": operate(ownerTarget, ownerWork.notificationsChangeRequest, ownerWork.notificationsChangeReply),
   });
   return { ...placementCommands(), ...turnCommands(), ...workspaceCommands(), ...administration() };
 }
@@ -1977,6 +2007,14 @@ function buildRegistry() {
     });
   for (const tag of Object.keys(queries) as QueryTag[]) {
     const q = queries[tag];
+    if (tag === "owner.watch") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag, profileVersion: 5 });
+      continue;
+    }
+    if (tag === "todo.cards" || tag === "operator.queue" || tag === "research.records" || tag === "notifications.inbox") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag, additionalProfiles: [[2, 5]] });
+      continue;
+    }
     if (tag === "factory.projects") {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
         selector.projectSelection ? { additionalProfiles: [[2, 5]] } : {});
@@ -2114,13 +2152,17 @@ function buildRegistry() {
     const { profileId, mask } = commands[tag];
     const { dispatch, lookup, receipt } = commandSchemas(tag);
     const additionalProfiles: Gate["additionalProfiles"] =
-      tag === "tcp.declareLink" || tag === "tcp.stopServer" ? [[2, 5]] : tag === "factory.pr" ? [[5, 1]] : tag === "review.messaging" ? [[7, 1]] : [];
+      tag === "tcp.declareLink" || tag === "tcp.stopServer"
+      || tag === "todo.change" || tag === "operator.respond" || tag === "research.apply" || tag === "notifications.change" ? [[2, 5]] : tag === "factory.pr" ? [[5, 1]] : tag === "review.messaging" ? [[7, 1]] : [];
     const shared = {
       variant: tag, additionalProfiles,
       ...(tag === "tcp.stopServer" && { profileVersion: 3 }),
       coreFeatureBits: tag === "pty.reattach" ? relayFeature : 0n,
     };
     function turnGate(target: object) {
+      if (tag === "operator.respond" && "operatorAction" in target && target.operatorAction === "markSeen") {
+        return { requiredGrantScopes: 3n };
+      }
       if (tag === "turn.start" && "durableFiles" in target) {
         if ("factoryAdmission" in target) throw new SchemaError("constraint", ["target"], "non-Factory file target");
         return { profileVersion: 3, requiredGrantScopes: mask | Pwf3GrantScope.SCOPE_BLOB_WRITE };
@@ -2131,6 +2173,10 @@ function buildRegistry() {
       } : undefined;
     }
     register("command.dispatch", profileId, mask, dispatch, receipt, shared, v => {
+      if (tag === "operator.respond" && "operatorAction" in v.target
+        && (!("kind" in v.typedInput) || v.target.operatorAction !== v.typedInput.kind)) {
+        throw new SchemaError("constraint", ["target"], "matching operator action");
+      }
       if ((tag === "admin.membership" && "declaredRole" in v.typedInput)
         || (tag === "admin.peerPolicy" && ("assignedRole" in v.typedInput || "sequence" in v.typedInput))) {
         return { additionalProfiles: [[2, 5]] as const };
@@ -2284,6 +2330,11 @@ function buildRegistry() {
       streamItemSchema: dashboardBatch(refine(dashboardChange, "matching dashboard", event =>
         validDashboard(event.metadata, event.upserts, event.order))),
     });
+  register("events.subscribe", 2, 1n, subscription("owner", watchScope), ack, {
+    variant: "owner", profileVersion: 5, lane: 3, streaming: "server_stream", streamItemSchema: eventBatch(ownerEvent),
+  }, request => ({
+    streamItemSchema: eventBatch(refine(ownerEvent, "matching owner interest", event => event.interest === request.scope.interest)),
+  }));
   subscribe("thread", 2, 3n, threadKey, threadEvent);
   subscribe("git", 5, 17n, directory, gitSummary, (scope, event) => event.dirId === scope.dirId);
   subscribe("terminal", 10, 64n, terminalScope, terminalState, (scope, event) => event.sessionId === scope.sessionId);

@@ -2,6 +2,17 @@
 
 This is a contributor reproduction record for the M5 Max checkout on 2026-12-23. It does not authorize a wire freeze, a change to protocol selection or retirement of the standalone listener.
 
+## Owner parity review on v1.6.37
+
+The starting point for these checks was `336f6d79298aab7264dd8c82300c6506d2483b7e` on `pwf3/native-tier2-connect8-m5`. This pass keeps the published operations and adds five queries and four commands under THREADS_CORE v5. The dispatcher now binds 86 queries and 165 commands. The extra subscription carries owner change notifications. The existing command subscription has an appended set of receipt variants. Compatibility tests pin the original and extended descriptors separately.
+
+- The first direct and gateway examples and pending-turn completion case produced nine failures before the fixes. Two further feed and project examples failed because the collection path treated a selector as a backend and thread pair. The 401-card example now checks complete results across three pages from one owner read.
+- The SQLite example uses the production viewer, native sessions, dispatcher, local operations and isolated to-do and review services. Both routes still failed a valid deferral after the initial transport fix. The review service requires the same-thread card as a separate argument. The example checks an unrelated card first and then inspects the persisted finding and the normalized viewer response.
+- Other native cases use controlled downstream results for research, queue admission, notification buckets, CI deployment and viewer-start operations. They exercise serialization and the actual desktop adapters. They do not submit real jobs, call a live provider, stop an application or modify an operator profile.
+- The owner watch tests use serialized change streams and verify cancellation, grant loss and shutdown countdowns. A separate callback ordering test exercises transcript reinstallation across session replacement. These tests do not measure renderer repaint time or certify a historical binary. The latency caveat below still applies.
+
+Run the checks in the following section with the additional Vitest filters `federation-thread-todos thread-todo-operations-owners thread-review-runtime federation-operator-questions federation-research federated-agent-notifications`. The focused CI step includes `pwf3-tier2-owner-work`.
+
 ## Rebase and audit against v1.6.37
 
 On 2026-12-23 the fetched `origin/main` and release tag `v1.6.37` both resolved to `fa2f808ec77c1dfbe9b84c62efd2613787c636b8`. That base still had the embedded envelope link. The 41 signed commits rebased onto it end at `9fa29afa9e1965abd310f5c953eccea4b1e72f94`. The tested fixes are in `1e8b20da2ca7328702db3466fbe98b17517ddb76` on `pwf3/native-tier2-connect8-m5`.

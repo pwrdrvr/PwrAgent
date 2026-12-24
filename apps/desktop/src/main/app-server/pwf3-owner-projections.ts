@@ -19,7 +19,7 @@ import { type NavigationDirectorySummary, type NavigationRow,
   type NavigationThreadSummary, type ThreadQueuedTurnSummary } from "@pwragent/shared/contracts/navigation";
 import type { ScheduledThreadAction } from "@pwragent/shared/contracts/scheduled-thread-actions";
 import type { ThreadDependency } from "@pwragent/shared/contracts/thread-dependencies";
-import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import { threadTodoActionProject, type ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import {
   MAX_PWF3_PROJECTION_BYTES, projectCollection, projectWorkspaceBranches, projectWorkspaceDirs,
   readRetainedProjection, readRetainedRanks, retainProjection, retainRanks, type Pwf3CollectionProjection,
@@ -46,6 +46,8 @@ export interface AuthorizedInventory {
   index(signal: AbortSignal, backend?: NavigationThreadSummary["source"]): Promise<NavigationQueryIndex>;
   scopeKey?: string;
   selected?: DetailSource["read"];
+  todoInventory?(): Promise<readonly ThreadTodo[]>;
+  authorizeTodoInventory?(): void;
   todos(thread: NavigationThreadSummary): Promise<readonly Pick<ThreadTodo, "id" | "title" | "status">[]>;
   dependencies(thread: NavigationThreadSummary): Promise<readonly Pick<ThreadDependency, "id" | "mode" | "onFailure">[]>;
   detailPage?(this: void, thread: NavigationThreadSummary, name: DetailCollection, cursor: string | undefined,
@@ -656,9 +658,46 @@ async function selectList(owner: AuthorizedInventory, index: NavigationQueryInde
   return retain(projectCollection(rows, seq, anchors, { scope: tuple(Id.THREAD_LIST, scope), metadata }, true));
 }
 
-export async function ownerProjection(owner: AuthorizedInventory, request: CollectionRead, seq: bigint, signal: AbortSignal) {
-  const { collection_id: id, scope_params: scope } = request;
+// Continuations use the same bounded projection pool as thread details.
+// The inventory object belongs to one authenticated projection.
+const todoScopes = new WeakMap<AuthorizedInventory, Map<string, symbol>>();
+
+async function todoInventory(owner: AuthorizedInventory, request: CollectionRead, seq: bigint, signal: AbortSignal) {
+  if (!owner.todoInventory || !owner.authorizeTodoInventory) return unavailable();
+  owner.authorizeTodoInventory();
+  const scope = decodeValue(collections[Id.THREAD_TODOS].scope, request.scope_params);
+  if (scope.kind === "thread" || scope.kind === "feed" && scope.feedId !== "all") return unavailable();
+  const key = scope.kind === "feed" ? "all" : "project:" + scope.projectKey;
+  const slots = todoScopes.get(owner) ?? new Map<string, symbol>();
+  if (request.cursor) {
+    const slot = slots.get(key);
+    const page = slot && readRetainedProjection(slot);
+    if (!page) throw Object.assign(new Error("To-do page expired"), { code: WireErrorCode.ERR_CURSOR_EXPIRED });
+    return { ...page, seq };
+  }
+  const cards = await owner.todoInventory();
   signal.throwIfAborted();
+  owner.authorizeTodoInventory();
+  const rows = new BoundedRows();
+  for (const card of cards) {
+    if (scope.kind === "project" && threadTodoActionProject(card)?.key !== scope.projectKey) continue;
+    rows.add(tuple(card.id, card.title, card.status, tuple(card.threadId, card.backend)));
+  }
+  const projection = projectCollection(rows.values, seq);
+  const slot = slots.get(key) ?? Symbol();
+  if (retainProjection(slot, projection)) {
+    if (slots.size >= 64 && !slots.has(key)) slots.delete(slots.keys().next().value!);
+    slots.set(key, slot);
+    todoScopes.set(owner, slots);
+  }
+  return { ...projection };
+}
+
+export async function ownerProjection(owner: AuthorizedInventory, request: CollectionRead, seq: bigint, signal: AbortSignal) {
+  const { collection_id: id, scope_params: raw } = request;
+  signal.throwIfAborted();
+  const scope = id === Id.THREAD_TODOS && raw instanceof Map && raw.get(1) === "thread" && raw.get(2) instanceof Map
+    ? raw.get(2)! : raw;
   if (id === Id.THREAD_LIST && scope instanceof Map && scope.has(4)
     && (scope.get(1) === "project" || scope.get(1) === "archive")) {
     const query = decodeValue(collections[Id.THREAD_LIST].scope, scope);
@@ -684,6 +723,9 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
   }
   const selector = id === Id.THREAD_LIST && scope !== null ? listSelector(scope) : undefined;
   if (!selector && unsupportedInventoryScope(request)) return unavailable();
+  if (id === Id.THREAD_TODOS && raw === scope && scope instanceof Map && (scope.get(1) === "feed" || scope.get(1) === "project")) {
+    return todoInventory(owner, request, seq, signal);
+  }
   if (id === Id.PEER_DIRECTORY) return projectCollection(owner.peers().map(peerRow), seq);
   if (id === Id.THREAD_DEPENDENCIES && scope instanceof Map && scope.get(1) === "feed") {
     const query = decodeValue(collections[Id.THREAD_DEPENDENCIES].scope, scope);

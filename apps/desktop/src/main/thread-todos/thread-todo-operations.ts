@@ -148,9 +148,14 @@ function reviewAutoFixThread(request: { backend?: unknown; threadId?: unknown })
 
 export const localThreadTodoOperations = {
   listReviews: (request: ListThreadReviewsRequest = {}) => ({ reviews: getThreadReviewService().list(request) }),
-  updateReview: (request: UpdateThreadReviewRequest) => ({ review: getThreadReviewService().update({
-    ...request, note: request.note ?? operatorReviewNote(request),
-  }, "user") }),
+  updateReview: (request: UpdateThreadReviewRequest) => {
+    const todo = request.status === "deferred" && request.todoId ? getThreadTodoService().get(request.todoId) : undefined;
+    // The review service validates the identity again in its write transaction.
+    const identity = todo && { backend: todo.backend, threadId: todo.threadId };
+    return { review: getThreadReviewService().update({
+      ...request, note: request.note ?? operatorReviewNote(request),
+    }, "user", identity, todo) };
+  },
   /** The thread's armed reviews and each landed review's Auto-fix run. */
   readReviewAutoFix: (request: ReadReviewAutoFixRequest) => ({
     status: readReviewAutoFixStatus(reviewAutoFixThread(request)),

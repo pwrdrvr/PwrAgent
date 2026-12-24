@@ -16,18 +16,18 @@ export function fingerprints(operations: readonly Operation[], portable = false)
       String(requiredGrantScopes), String(coreFeatureBits), allowedCallerRoles, allowedResponderRoles,
       errorCodes, requestSchema.describe(), responseSchema.describe(), streamItemSchema?.describe(),
     ], suffixes && ((name, value) => {
-      // Only the two exact appended command cases and their receipts are
-      // absent from 1.6.32. The full extension fingerprint pins both.
+      // Strip only the negotiated tail for the historical comparison.
+      // The unmodified descriptor is independently pinned in extensions.
+      const tail = ["tcp.declareLink", "tcp.stopServer", "todo.change", "operator.respond", "research.apply", "notifications.change"];
       if (key === "events.subscribe/command" && value?.kind === "tagged" && value.name === "tag"
-        && value.cases.at(-2)?.[0] === "tcp.declareLink" && value.cases.at(-1)?.[0] === "tcp.stopServer") {
-        return { ...value, cases: value.cases.slice(0, -2) };
+        && tail.every((tag, i) => value.cases.at(i - tail.length)?.[0] === tag)) {
+        return { ...value, cases: value.cases.slice(0, -tail.length) };
       }
-      if (key === "events.subscribe/command" && value?.kind === "union"
-        && value.variants.at(-2)?.name === "owner receipt lifecycle"
-        && value.variants.at(-2)?.type?.fields?.[10]?.type?.values?.[0] === "tcp.declareLink"
-        && value.variants.at(-1)?.name === "owner receipt lifecycle"
-        && value.variants.at(-1)?.type?.fields?.[10]?.type?.values?.[0] === "tcp.stopServer") {
-        return { ...value, variants: value.variants.slice(0, -2) };
+      if (key === "events.subscribe/command" && value?.kind === "union" && tail.every((tag, i) => {
+        const variant = value.variants.at(i - tail.length);
+        return variant?.name === "owner receipt lifecycle" && variant.type?.fields?.[10]?.type?.values?.[0] === tag;
+      })) {
+        return { ...value, variants: value.variants.slice(0, -tail.length) };
       }
       // Checkout v2 adds a disjoint second result for the authority's
       // queued, rejected and granted outcomes. Pin the entire original arm.

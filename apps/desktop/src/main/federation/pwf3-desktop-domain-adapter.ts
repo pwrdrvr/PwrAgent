@@ -118,6 +118,11 @@ const queryBindings = {
   "research.listMathosSwarms": ["researchListMathosSwarms", "thread_research"],
   "checkout.discovery": ["checkoutDiscovery", "factory_federation_v2"],
   "checkout.status": ["checkoutStatus", "factory_federation_v2"],
+  "owner.watch": ["ownerWatch", "thread_navigation"],
+  "todo.cards": ["todoCards", "thread_todos"],
+  "operator.queue": ["operatorQueue", "operator_requests"],
+  "research.records": ["researchRecords", "thread_research"],
+  "notifications.inbox": ["notificationsInbox", "agent_notifications"],
 } as const satisfies Bindings<QueryTag>;
 
 const commandBindings = {
@@ -223,6 +228,10 @@ const commandBindings = {
   "pty.reattach": ["ptyReattach", "remote_pty"],
   "pty.close": ["ptyClose", "remote_pty"],
   "tcp.stopServer": ["tcpStopServer", "service_forward_v2"],
+  "todo.change": ["todoChange", "thread_todos"],
+  "operator.respond": ["operatorRespond", "operator_requests"],
+  "research.apply": ["researchApply", "thread_research"],
+  "notifications.change": ["notificationsChange", "agent_notifications"],
   "tcp.declareLink": ["tcpDeclareLink", "service_forward_v2"],
   "tcp.lease": ["tcpLease", "service_forward_v2"],
   "tcp.renew": ["tcpRenew", "service_forward_v2"],
@@ -1004,8 +1013,11 @@ function check(options: DesktopDomainOptions, context: OwnerContext, request: Re
   const viewer = context.authenticatedOrigin;
   const read = "selector" in request;
   const target = read ? request.selector : request.target;
-  const mask = read ? queries[request.tag].mask : commands[request.tag].mask;
-  const capability = request.tag === "thread.admission" && request.selector.ownerAdmission ? "messaging_route"
+  const mask = request.tag === "operator.respond" && request.target.operatorAction === "markSeen" ? 3n
+    : read ? queries[request.tag].mask : commands[request.tag].mask;
+  const capability = request.tag === "operator.queue" && request.selector.kind === "listDismissed" ? "operator_questions"
+    : request.tag === "operator.respond" && request.target.operatorAction === "dismiss" ? "operator_questions"
+    : request.tag === "thread.admission" && request.selector.ownerAdmission ? "messaging_route"
     : request.tag === "search.metadata" && request.selector.jump ? "thread_navigation"
       : read ? queryBindings[request.tag][1] : commandBindings[request.tag][1];
   const live = context.currentAccess?.();

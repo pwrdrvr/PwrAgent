@@ -1,11 +1,14 @@
+import * as work from "@pwragent/shared/contracts/pwf3-owner-work";
+import type { ThreadTodoOperation } from "./federation-thread-todos";
+import type { OperatorQuestionOperation } from "./federation-operator-questions";
+import type { ResearchOperation } from "./federation-research";
 import { checkoutCommand, decodeCheckoutRequest } from "./pwf3-checkout-operations";
 import { randomUUID } from "node:crypto";
 import type { FederationInstanceId, FederationThreadSelection, ReadOutpostHostPolicyResponse } from "@pwragent/shared/contracts/federation";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { ThreadEvent } from "@pwragent/shared/contracts/pwf3-registry";
-import { Pwf3CollectionId as Id, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
-import { collections, type Dispatch, type DomainRead, type Lookup, type Receipt, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
-import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import { type Dispatch, type DomainRead, type Lookup, type Receipt, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
 import { CommandError } from "@pwragent/owner-core/pwf3-command-receipts";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ManageAgentNotificationsRequest, ManageAgentNotificationsResponse } from "@pwragent/shared/contracts/scheduled-thread-actions";
@@ -33,10 +36,6 @@ async function confirmCommand(client: NativeClient, command: Dispatch) {
   if (receipt.tag !== command.tag || receipt.outcome !== "completed") {
     throw new Error(`Owner did not confirm ${command.tag} (${receipt.outcome ?? receipt.state}).`);
   }
-}
-
-function emptyRev() {
-  return new Uint8Array(16);
 }
 
 export async function requestNativeResolveTranscriptFiles(
@@ -86,350 +85,170 @@ export async function requestNativeOutpostHostPolicy(
   return { policy: result.facts ?? null };
 }
 
+function unsupportedOperation(_operation: never): never {
+  throw new CommandError(E.ERR_PROFILE_UNSUPPORTED);
+}
+
 export async function requestNativeThreadTodoOperation(
   client: NativeClient,
-  operation: string,
+  operation: ThreadTodoOperation,
   request: Record<string, unknown> = {},
 ): Promise<unknown> {
-  const thread: ThreadKey | undefined = typeof request.backend === "string" && typeof request.threadId === "string"
-    ? { backend: request.backend, threadId: request.threadId } : undefined;
-  const scope = thread
-    ? { kind: "thread" as const, thread }
-    : typeof request.projectKey === "string"
-      ? { kind: "project" as const, projectKey: request.projectKey }
-      : { kind: "feed" as const, feedId: "all" };
-  const itemId = typeof request.id === "string" ? request.id : typeof request.turnId === "string" ? request.turnId : "item";
+  const value = omitUndefinedFields(request);
   switch (operation) {
-    case "listTodos": {
-      const schema = collections[Id.THREAD_TODOS];
-      const page = await client.navigation.read({
-        collection_id: Id.THREAD_TODOS,
-        scope_params: encodeValue(schema.scope, scope),
-        page_limit: 200,
-      }, 30000, AbortSignal.timeout(30000));
-      if (!page.ok) throw Object.assign(new Error("Native todo read failed"), page.error);
-      if (page.value.kind !== "Page") return { todos: [] };
-      const todos = page.value.items.map(raw => {
-        const item = decodeValue(schema.item, raw);
-        return {
-          id: item.id, title: item.title, status: item.status,
-          backend: item.thread.backend as AppServerBackendKind, threadId: item.thread.threadId,
-          createdAt: 0, updatedAt: 0,
-        };
-      });
-      return { todos };
-    }
-    case "listReviews": {
-      const result = await client.read({ tag: "todo.review", selector: scope });
-      return { reviews: result.items.map(r => ({ id: r.reviewId, backend: r.thread.backend, threadId: r.thread.threadId, status: r.status })) };
-    }
+    case "listTodos":
+    case "listReviews":
+    case "snapshotFeed":
+    case "listProjects":
+    case "listDispatchEnvironments":
     case "readReviewAutoFix": {
-      if (!thread) throw new CommandError(E.ERR_INVALID_REQUEST);
-      const result = await client.read({ tag: "todo.autoFix", selector: thread });
-      return { status: { armedTurnIds: result.enabled ? ["armed"] : [], runs: [] } };
+      const selector = work.todoCardsRequest.parse({ kind: operation, value }, "encode", []).value;
+      const result = await client.read({ tag: "todo.cards", selector });
+      if (result.kind !== operation) throw new CommandError(E.ERR_INVALID_REQUEST);
+      let cursor = "cursor" in result && result.cursor;
+      const visited = new Set<string>();
+      while (cursor) {
+        const key = Buffer.from(cursor).toString("hex");
+        if (visited.has(key) || visited.size >= 1024) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+        visited.add(key);
+        const page = await client.read({ tag: "todo.cards", selector: { ...selector, cursor } });
+        if (page.kind === "listReviews" && result.kind === "listReviews") result.value.reviews.push(...page.value.reviews);
+        else if ((page.kind === "listTodos" || page.kind === "snapshotFeed") && page.kind === result.kind
+          && "todos" in result.value) result.value.todos.push(...page.value.todos);
+        else throw new CommandError(E.ERR_INVALID_REQUEST);
+        cursor = page.cursor;
+      }
+      return result.value;
     }
-    case "listDispatchEnvironments": {
-      const target = thread ?? { backend: "codex", threadId: itemId };
-      const result = await client.read({ tag: "todo.environment", selector: target });
-      return { environments: result.status === "available" ? [{ id: result.id }] : [] };
-    }
-    case "updateReview": {
-      const r = await client.command({
-        ...admission(client.peer), tag: "todo.review", target: scope,
-        typedInput: { reviewId: itemId, thread: thread ?? { backend: "codex", threadId: itemId }, status: String(request.status ?? "handled"), revision: emptyRev() },
+    case "updateReview":
+    case "resolveTodo":
+    case "resolveTodosBatch":
+    case "setItemChecked":
+    case "setProject":
+    case "setAccess":
+    case "runAction":
+    case "raisePlan":
+    case "disarmReviewAutoFix":
+    case "reviewCiDeployment":
+    case "viewerStart": {
+      const typedInput = work.todoChangeRequest.parse({ kind: operation, value }, "encode", []).value;
+      const receipt = await client.command({
+        ...admission(client.peer), tag: "todo.change", target: { owner: client.peer }, typedInput,
       });
-      if (r.outcome !== "completed") throw new Error("Review update was not confirmed.");
-      return { review: { id: itemId, status: request.status ?? "handled" } };
+      if (receipt.tag !== "todo.change" || receipt.outcome !== "completed" || receipt.result?.kind !== operation) {
+        throw new Error(`Owner did not complete ${operation} (${receipt.outcome ?? receipt.state}).`);
+      }
+      return receipt.result.value;
     }
-    case "resolveTodo": {
-      const r = await client.command({
-        ...admission(client.peer), tag: "todo.resolve", target: scope,
-        typedInput: { itemId, revision: emptyRev() },
-      });
-      if (r.outcome !== "completed") throw new Error("Todo resolve was not confirmed.");
-      return { todo: { id: itemId, status: request.status ?? "done" } };
-    }
-    case "resolveTodosBatch": {
-      const rawItems = Array.isArray(request.items) ? request.items as Array<{ id: string }> : [];
-      const r = await client.command({
-        ...admission(client.peer), tag: "todo.batch", target: scope,
-        typedInput: { items: rawItems.map(i => ({ itemId: i.id, revision: emptyRev() })) },
-      });
-      if (r.outcome !== "completed") throw new Error("Todo batch resolve was not confirmed.");
-      return { todos: rawItems.map(i => ({ id: i.id, status: "done" })) };
-    }
-    case "setItemChecked": {
-      const stepId = typeof request.itemId === "string" ? `${itemId}:${request.itemId}` : itemId;
-      const r = await client.command({
-        ...admission(client.peer), tag: "todo.check", target: scope,
-        typedInput: { itemId: stepId, revision: emptyRev(), checked: Boolean(request.checked) },
-      });
-      if (r.outcome !== "completed") throw new Error("Todo check was not confirmed.");
-      return { todo: { id: itemId } };
-    }
-    case "setProject": {
-      const r = await client.command({
-        ...admission(client.peer), tag: "todo.project", target: scope,
-        typedInput: { itemId, revision: emptyRev(), projectKey: String(request.projectKey ?? "") },
-      });
-      if (r.outcome !== "completed") throw new Error("Todo project update was not confirmed.");
-      return { todo: { id: itemId } };
-    }
-    case "setAccess": {
-      const r = await client.command({
-        ...admission(client.peer), tag: "todo.access", target: scope,
-        typedInput: { itemId, revision: emptyRev(), peerId: client.peer, enabled: request.executionMode === "auto" },
-      });
-      if (r.outcome !== "completed") throw new Error("Todo access update was not confirmed.");
-      return { todo: { id: itemId } };
-    }
-    case "runAction": {
-      const r = await client.command({
-        ...admission(client.peer), tag: "todo.action", target: scope,
-        typedInput: { itemId, revision: emptyRev(), actionId: "run" },
-      });
-      if (r.outcome !== "completed") throw new Error("Todo action was not confirmed.");
-      return { todo: { id: itemId, status: "done" } };
-    }
-    case "raisePlan": {
-      const lines = [String(request.title ?? "Plan"), ...(Array.isArray(request.items) ? request.items.map(String) : [])];
-      const r = await client.command({
-        ...admission(client.peer), tag: "todo.plan", target: scope,
-        typedInput: { itemId: randomUUID(), revision: emptyRev(), plan: lines.join("\n") },
-      });
-      if (r.outcome !== "completed") throw new Error("Todo plan creation was not confirmed.");
-      return { todo: { id: r.requestId, title: `Plan: ${String(request.title ?? "Plan")}`, status: "open" } };
-    }
-    case "disarmReviewAutoFix": {
-      const r = await client.command({
-        ...admission(client.peer), tag: "todo.disarm", target: scope,
-        typedInput: { itemId, revision: emptyRev() },
-      });
-      if (r.outcome !== "completed") throw new Error("Disarm was not confirmed.");
-      return { disarmed: true, status: { armedTurnIds: [], runs: [] } };
-    }
-    case "reviewCiDeployment": {
-      const env = Array.isArray(request.environments) && request.environments.length ? String(request.environments[0]) : "default";
-      const r = await client.command({
-        ...admission(client.peer), tag: "todo.deploy", target: scope,
-        typedInput: { itemId, revision: emptyRev(), environment: env },
-      });
-      if (r.outcome !== "completed") throw new Error("Deployment review was not confirmed.");
-      return { todo: { id: itemId, status: "done" } };
-    }
-    default:
-      throw new CommandError(E.ERR_PROFILE_UNSUPPORTED);
   }
+  return unsupportedOperation(operation);
 }
 
 export async function requestNativeOperatorQuestionOperation(
   client: NativeClient,
-  operation: string,
+  operation: OperatorQuestionOperation,
   request: Record<string, unknown> = {},
 ): Promise<unknown> {
-  const thread: ThreadKey | undefined = typeof request.backend === "string" && typeof request.threadId === "string"
-    ? { backend: request.backend, threadId: request.threadId } : undefined;
+  const { batchThreads, ...filter } = request;
+  const value = omitUndefinedFields(batchThreads === undefined ? filter : { ...filter, additionalThreads: batchThreads });
   switch (operation) {
-    case "list": {
-      if (thread) {
-        const result = await client.read({ tag: "operator.requests", selector: { thread, filter: "all" } });
-        return {
-          questions: result.items.map(item => ({
-            backend: item.thread.backend, threadId: item.thread.threadId,
-            messageId: item.requestId, createdAt: Number(item.createdAtMs),
-            questions: [{ title: item.text }],
-          })),
-          serverRequests: [], seenKeys: [],
-        };
-      }
-      const state = await client.read({ tag: "operator.state", selector: { owner: client.peer } });
-      return {
-        questions: state.typedState.items.map(item => ({
-          backend: item.thread.backend, threadId: item.thread.threadId,
-          messageId: item.requestId, createdAt: Number(item.createdAtMs),
-          questions: [{ title: item.text }],
-        })),
-        serverRequests: [], seenKeys: [],
-      };
-    }
-    case "listPending": {
-      if (thread) {
-        const result = await client.read({ tag: "operator.requests", selector: { thread, filter: "pending" } });
-        return result.items.map(item => ({
-          backend: item.thread.backend, createdAt: Number(item.createdAtMs),
-          notification: { method: "item/tool/requestUserInput", params: { threadId: item.thread.threadId, requestId: item.requestId, prompt: item.text } },
-        }));
-      }
-      return [];
-    }
+    case "list":
+    case "listPending":
     case "listDismissed": {
-      if (!thread) return [];
-      const result = await client.read({ tag: "operator.requests", selector: { thread, filter: "dismissed" } });
-      return result.items.map(item => item.requestId);
-    }
-    case "reply": {
-      if (!thread) throw new CommandError(E.ERR_INVALID_REQUEST);
-      const input = Array.isArray(request.input)
-        ? (request.input as Array<{ text?: string }>).map(i => i.text ?? "").join("\n")
-        : String(request.text ?? "");
-      const receipt = await client.command({
-        ...admission(client.peer), tag: "operator.reply", target: thread,
-        typedInput: { requestId: randomUUID(), text: input },
+      const selector = work.operatorQueueRequest.parse({ kind: operation, value }, "encode", []).value;
+      const result = await client.read({ tag: "operator.queue", selector }).catch((error: unknown) => {
+        if (batchThreads !== undefined && error instanceof Error && "code" in error && error.code === E.ERR_ITEM_TOO_LARGE) return;
+        throw error;
       });
-      if (receipt.outcome !== "completed") throw new Error("Operator reply was not confirmed.");
-      return { backend: thread.backend, threadId: thread.threadId, queueStatus: "started", queueEntryId: receipt.queueEntryId ?? receipt.requestId };
+      if (!result) return { batch: "split" };
+      if (result.kind !== operation) throw new CommandError(E.ERR_INVALID_REQUEST);
+      if (batchThreads !== undefined) return { batch: "complete", value: result.value };
+      return result.value;
     }
-    case "markSeen": {
-      const keys = Array.isArray(request.keys) ? request.keys.map(String) : [];
-      const target = thread ?? { backend: "codex", threadId: "inbox" };
-      for (const key of keys) {
-        await confirmCommand(client, {
-          ...admission(client.peer), tag: "notifications.seen", target, typedInput: { requestId: key },
-        });
-      }
-      return undefined;
-    }
+    case "reply":
+    case "markSeen":
     case "dismiss": {
-      if (!thread) throw new CommandError(E.ERR_INVALID_REQUEST);
-      await confirmCommand(client, {
-        ...admission(client.peer), tag: "notifications.dismiss", target: thread,
-        typedInput: { requestId: String(request.messageId ?? "") },
+      const typedInput = work.operatorRespondRequest.parse({ kind: operation, value }, "encode", []).value;
+      const receipt = await client.command({
+        ...admission(client.peer), tag: "operator.respond", target: { owner: client.peer, operatorAction: operation }, typedInput,
       });
-      return undefined;
+      if (receipt.tag !== "operator.respond" || receipt.outcome !== "completed" || receipt.result?.kind !== operation) {
+        throw new Error(`Owner did not complete ${operation} (${receipt.outcome ?? receipt.state}).`);
+      }
+      if (operation !== "reply") return;
+      return receipt.result.value;
     }
-    default:
-      throw new CommandError(E.ERR_PROFILE_UNSUPPORTED);
   }
+  return unsupportedOperation(operation);
+}
+
+export async function requestNativeResearchOperation(
+  client: NativeClient,
+  operation: ResearchOperation,
+  request: Record<string, unknown> = {},
+): Promise<unknown> {
+  const value = omitUndefinedFields(request);
+  switch (operation) {
+    case "snapshot":
+    case "changes":
+    case "events":
+    case "search":
+    case "readItem":
+    case "harnessStatus":
+    case "harnessCheck":
+    case "listMathosSwarms": {
+      const selector = work.researchRecordsRequest.parse({ kind: operation, value }, "encode", []).value;
+      const result = await client.read({ tag: "research.records", selector });
+      if (result.kind !== operation) throw new CommandError(E.ERR_INVALID_REQUEST);
+      return result.value;
+    }
+    case "prepare":
+    case "work":
+    case "withdraw":
+    case "update":
+    case "harnessStart":
+    case "harnessReconcile": {
+      const typedInput = work.researchApplyRequest.parse({ kind: operation, value }, "encode", []).value;
+      const receipt = await client.command({
+        ...admission(client.peer), tag: "research.apply", target: { owner: client.peer }, typedInput,
+      });
+      if (receipt.tag !== "research.apply" || receipt.outcome !== "completed" || receipt.result?.kind !== operation) {
+        throw new Error(`Owner did not complete ${operation} (${receipt.outcome ?? receipt.state}).`);
+      }
+      if (operation === "withdraw") return;
+      return receipt.result.value;
+    }
+  }
+  return unsupportedOperation(operation);
 }
 
 export async function requestNativeAgentNotifications(
   client: NativeClient,
   request: ManageAgentNotificationsRequest,
 ): Promise<ManageAgentNotificationsResponse> {
-  const target: ThreadKey = { backend: "codex", threadId: "notifications" };
-  if (request.action === "dismiss") {
-    await confirmCommand(client, {
-      ...admission(client.peer), tag: "notifications.dismiss", target, typedInput: { requestId: String(request.id) },
-    });
-  } else if (request.action === "cancel") {
-    await confirmCommand(client, {
-      ...admission(client.peer), tag: "notifications.manage", target, typedInput: { requestId: String(request.id), enabled: false },
-    });
-  } else if (request.action === "dismiss_all" && Array.isArray(request.ids)) {
-    for (const ref of request.ids) {
-      await confirmCommand(client, {
-        ...admission(client.peer), tag: "notifications.dismiss", target, typedInput: { requestId: String(ref.id) },
-      });
-    }
-  }
-  const state = await client.read({ tag: "notifications.state", selector: { owner: client.peer } });
-  return {
-    ok: true,
-    snapshot: {
-      unread: state.typedState.items.map(item => ({
-        id: item.requestId, backend: item.thread.backend as AppServerBackendKind, threadId: item.thread.threadId,
-        title: item.text.split("\n")[0] ?? "", body: item.text.split("\n").slice(1).join("\n"),
-        deliveredAt: Number(item.createdAtMs), scheduledFor: Number(item.createdAtMs),
-      })) as unknown as NonNullable<Extract<ManageAgentNotificationsResponse, { ok: true }>["snapshot"]>["unread"],
-      scheduled: [],
-      earlier: [],
-    },
-  };
-}
-
-export async function requestNativeResearchOperation(
-  client: NativeClient,
-  operation: string,
-  request: Record<string, unknown> = {},
-): Promise<unknown> {
-  const runId = typeof request.runId === "string" && request.runId
-    ? request.runId
-    : typeof request.backend === "string" && typeof request.threadId === "string"
-      ? `${request.backend}:${request.threadId}` : "run";
+  const operation = request.action;
+  const value = omitUndefinedFields(request);
   switch (operation) {
     case "snapshot": {
-      const snap = await client.read({ tag: "research.snapshot", selector: { runId } });
-      return { runs: [{ id: snap.typedState.id, status: snap.typedState.status, revision: Number(snap.snapshot.seq) }] };
+      const selector = work.notificationsInboxRequest.parse({ kind: operation, value }, "encode", []).value;
+      const result = await client.read({ tag: "notifications.inbox", selector });
+      if (result.kind !== operation) throw new CommandError(E.ERR_INVALID_REQUEST);
+      return result.value;
     }
-    case "changes": {
-      const res = await client.read({ tag: "research.changes", selector: { runId, since: BigInt(Number(request.sinceRevision ?? 0)) } });
-      return { items: res.items.map(i => ({ id: i.itemId, title: i.title, summary: i.text, updatedAt: Number(i.updatedAtMs) })) };
-    }
-    case "events": {
-      const res = await client.read({ tag: "research.events", selector: { runId } });
-      return { events: res.items.map(i => ({ seq: Number(i.id) || 0, kind: i.status })) };
-    }
-    case "search": {
-      const res = await client.read({ tag: "research.search", selector: { runId, query: String(request.query ?? "") } });
-      return { items: res.items.map(i => ({ id: i.itemId, title: i.title, summary: i.text, updatedAt: Number(i.updatedAtMs) })) };
-    }
-    case "readItem": {
-      const item = await client.read({ tag: "research.readItem", selector: { runId, itemId: String(request.itemId ?? "") } });
-      return { item: { id: item.itemId, title: item.title, body: item.text, updatedAt: Number(item.updatedAtMs) } };
-    }
-    case "harnessStatus": {
-      const status = await client.read({ tag: "research.harnessStatus", selector: { runId } });
-      return { available: status.status === "ready", status: status.status };
-    }
-    case "harnessCheck": {
-      const check = await client.read({ tag: "research.harnessCheck", selector: { runId } });
-      return { ok: check.enabled };
-    }
-    case "listMathosSwarms": {
-      const res = await client.read({ tag: "research.listMathosSwarms", selector: {} });
-      return { ok: true, swarms: res.items.map(i => ({ session: i.id, swarm: i.name })), truncated: Boolean(res.nextCursor) };
-    }
-    case "work": {
-      const cmd = request.command as { itemId?: string } | undefined;
-      await confirmCommand(client, {
-        ...admission(client.peer, typeof request.requestId === "string" ? request.requestId : undefined),
-        tag: "research.work", target: { runId },
-        typedInput: { runId, itemId: cmd?.itemId ?? "item", revision: emptyRev() },
+    case "dismiss":
+    case "cancel":
+    case "dismiss_all": {
+      const typedInput = work.notificationsChangeRequest.parse({ kind: operation, value }, "encode", []).value;
+      const receipt = await client.command({
+        ...admission(client.peer), tag: "notifications.change", target: { owner: client.peer }, typedInput,
       });
-      return { item: { id: cmd?.itemId ?? "item" } };
+      if (receipt.tag !== "notifications.change" || receipt.outcome !== "completed" || receipt.result?.kind !== operation) {
+        throw new Error(`Owner did not complete ${operation} (${receipt.outcome ?? receipt.state}).`);
+      }
+      return receipt.result.value;
     }
-    case "prepare": {
-      const r = await client.command({
-        ...admission(client.peer), tag: "research.prepare", target: { runId },
-        typedInput: { instructions: String(request.topic ?? request.instructions ?? "") },
-      });
-      return { intentId: r.requestId };
-    }
-    case "withdraw": {
-      await confirmCommand(client, {
-        ...admission(client.peer), tag: "research.withdraw", target: { runId },
-        typedInput: { runId, itemId: "run", revision: emptyRev() },
-      });
-      return undefined;
-    }
-    case "update": {
-      const cmd = request.command as { itemId?: string; title?: string; body?: string } | undefined;
-      const r = await client.command({
-        ...admission(client.peer, typeof request.requestId === "string" ? request.requestId : undefined),
-        tag: "research.update", target: { runId },
-        typedInput: {
-          runId, itemId: cmd?.itemId ?? "item", title: cmd?.title ?? "", text: cmd?.body ?? "", updatedAtMs: BigInt(Date.now()),
-        },
-      });
-      return { runId, revision: Number(r.updatedAtMs), status: r.outcome ?? "completed" };
-    }
-    case "harnessStart": {
-      const r = await client.command({
-        ...admission(client.peer), tag: "research.harnessStart", target: { runId },
-        typedInput: { backend: String(request.backend ?? "codex"), model: String(request.model ?? "default") },
-      });
-      return { runId, revision: Number(r.updatedAtMs), status: r.outcome ?? "completed" };
-    }
-    case "harnessReconcile": {
-      const r = await client.command({
-        ...admission(client.peer), tag: "research.harnessReconcile", target: { runId },
-        typedInput: { runId, itemId: "reconcile", revision: emptyRev() },
-      });
-      return { runId, revision: Number(r.updatedAtMs), status: r.outcome ?? "completed" };
-    }
-    default:
-      throw new CommandError(E.ERR_PROFILE_UNSUPPORTED);
   }
+  return unsupportedOperation(operation);
 }
 
 export async function requestNativeResourceCheckout<T>(
@@ -687,17 +506,20 @@ export function createNativeServiceRpc(client: NativeClient, service: ThreadServ
   };
 }
 
-type ThreadSubClient = NativeClient & {
+type ThreadSubClient = {
+  sessionSignal?: AbortSignal;
   subscribeThread(
     thread: ThreadKey,
     changed: (turn: ThreadEvent) => void,
     failed: (error: unknown) => void,
+    install?: () => void,
     acknowledged?: () => void,
   ): { suspend(): void; resume(): Promise<void> };
 };
 
 export class NativeEventSubscriptionManager {
   private readonly peers = new Map<FederationInstanceId, Map<string, { suspend(): void }>>();
+  private readonly routes = new Map<FederationInstanceId, AbortSignal | undefined>();
 
   constructor(private readonly hooks: {
     onStreamReady(peerId: FederationInstanceId): void;
@@ -716,6 +538,8 @@ export class NativeEventSubscriptionManager {
       this.clear(peerId);
       return;
     }
+    if (this.peers.has(peerId) && this.routes.get(peerId) !== client.sessionSignal) this.clear(peerId);
+    this.routes.set(peerId, client.sessionSignal);
     const existing = this.peers.get(peerId) ?? new Map<string, { suspend(): void }>();
     const wanted = new Map<string, { backend: AppServerBackendKind; threadId: string }>();
     for (const thread of subscription.threadSelection.threads) {
@@ -761,20 +585,35 @@ export class NativeEventSubscriptionManager {
           }
         },
         () => {
-          if (existing.get(key) === sub) existing.delete(key);
+          if (this.peers.get(peerId) !== existing || existing.get(key) !== sub) return;
+          existing.delete(key);
+          this.hooks.onStreamCleared(peerId);
         },
         () => {
-          if (existing.get(key) === sub) this.hooks.onStreamReady(peerId);
+          if (this.peers.get(peerId) !== existing || existing.get(key) !== sub) return;
+          // A one-turn snapshot cannot replace the renderer's transcript.
+          // Invalidate the cached view before committing its cursor.
+          this.hooks.onStreamCleared(peerId);
+          this.hooks.onEvent({
+            backend: thread.backend, federationTarget: { scope: "remote", instanceId: peerId },
+            notification: { method: "federation/eventStream/changed", params: { instanceId: peerId, epoch: randomUUID() } },
+          });
+        },
+        () => {
+          if (this.peers.get(peerId) === existing && existing.get(key) === sub) this.hooks.onStreamReady(peerId);
         },
       );
       existing.set(key, sub);
       void sub.resume().catch(() => {
-        if (existing.get(key) === sub) existing.delete(key);
+        if (this.peers.get(peerId) !== existing || existing.get(key) !== sub) return;
+        existing.delete(key);
+        this.hooks.onStreamCleared(peerId);
       });
     }
   }
 
   clear(peerId: FederationInstanceId): void {
+    this.routes.delete(peerId);
     const existing = this.peers.get(peerId);
     if (existing) {
       for (const sub of existing.values()) sub.suspend();

@@ -136,6 +136,11 @@ export const queryHandlers: QueryHandlers = {
   "research.listMathosSwarms": (s, r, c) => s.researchListMathosSwarms(r.selector, c),
   "checkout.discovery": (s, r, c) => s.checkoutDiscovery(r.selector, c),
   "checkout.status": (s, r, c) => s.checkoutStatus(r.selector, c),
+  "owner.watch": (s, r, c) => s.ownerWatch(r.selector, c),
+  "todo.cards": (s, r, c) => s.todoCards(r.selector, c),
+  "operator.queue": (s, r, c) => s.operatorQueue(r.selector, c),
+  "research.records": (s, r, c) => s.researchRecords(r.selector, c),
+  "notifications.inbox": (s, r, c) => s.notificationsInbox(r.selector, c),
 };
 
 export const commandHandlers: CommandHandlers = {
@@ -241,6 +246,10 @@ export const commandHandlers: CommandHandlers = {
   "pty.reattach": (s, r, c, w) => s.ptyReattach(r.target, r.typedInput, c, w),
   "pty.close": (s, r, c, w) => s.ptyClose(r.target, r.typedInput, c, w),
   "tcp.stopServer": (s, r, c, w) => s.tcpStopServer(r.target, r.typedInput, c, w),
+  "todo.change": (s, r, c, w) => s.todoChange(r.target, r.typedInput, c, w),
+  "operator.respond": (s, r, c, w) => s.operatorRespond(r.target, r.typedInput, c, w),
+  "research.apply": (s, r, c, w) => s.researchApply(r.target, r.typedInput, c, w),
+  "notifications.change": (s, r, c, w) => s.notificationsChange(r.target, r.typedInput, c, w),
   "tcp.declareLink": (s, r, c, w) => s.tcpDeclareLink(r.target, r.typedInput, c, w),
   "tcp.lease": (s, r, c, w) => s.tcpLease(r.target, r.typedInput, c, w),
   "tcp.renew": (s, r, c, w) => s.tcpRenew(r.target, r.typedInput, c, w),

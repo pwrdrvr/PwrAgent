@@ -17,6 +17,8 @@ export function sample(d: Descriptor, field = ""): unknown {
     case "pair": return [sample(d.first), sample(d.second)];
     case "refine":
     case "recursive": return sample(d.type, field);
-    case "ref": throw new Error(d.name);
+    case "ref":
+      if (d.name === "decimal") return 1;
+      throw new Error(d.name);
   }
 }

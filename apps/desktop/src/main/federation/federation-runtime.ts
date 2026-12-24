@@ -1,3 +1,4 @@
+import type { OwnerEvent } from "@pwragent/shared/contracts/pwf3-registry";
 import { isDeepStrictEqual } from "node:util";
 import { OwnerDirectory, type DirectoryRow, type DirectorySink } from "@pwragent/owner-core/owner-directory";
 import { directorySummary } from "./pwf3-directory";
@@ -2250,7 +2251,10 @@ export class DesktopFederationRuntime {
   }
 
   readonly shutdown = new FederationShutdown({
-    localChanged: () => this.application?.publisher.lifecycleChanged("shutdown", this.localShutdownState()),
+    localChanged: () => {
+      this.application?.publisher.lifecycleChanged("shutdown", this.localShutdownState());
+      this.application?.publisher.ownerChanged(this.shutdown.localNotice());
+    },
     instanceId: () => this.ensureLocalInstanceId(),
     connections: () => this.router?.listConnections() ?? [],
     label: (peerId) => this.visiblePeers().find((peer) => peer.id === peerId)?.label ?? peerId,
@@ -2463,7 +2467,7 @@ export class DesktopFederationRuntime {
       this.receivedEventStreams.delete(peerId);
     },
     onEvent: event => {
-      this.notifyRemoteBackendEventListeners(event);
+      this.publishReceivedBackendEvent(event);
     },
   });
   private readonly relayedEventSubscriptions = new Map<
@@ -3148,6 +3152,7 @@ export class DesktopFederationRuntime {
     for (const watch of this.todoFeedWatches.values()) delete watch.route;
     this.desiredEventStreams.clear();
     this.nativeEventSubscriptions.clearAll();
+    for (const peer of this.nativeWatches.keys()) this.clearNativeWatches(peer);
     this.receivedEventStreams.clear();
     this.relayedEventSubscriptions.clear();
     this.reconnectAttempt = 0;
@@ -4603,6 +4608,7 @@ export class DesktopFederationRuntime {
 
   /** One card change from this owner's live To-do feed. */
   publishThreadTodoDelta(delta: ThreadTodoFeedDelta): void {
+    this.application?.publisher.ownerChanged({ interest: "todo_feed", delta });
     this.forwardLocalBackendEvent({ backend: delta.backend ?? "codex",
       notification: { method: "thread/todos/delta", params: delta } });
   }
@@ -7198,6 +7204,7 @@ export class DesktopFederationRuntime {
                   return this.shutdown.scheduleDrain(drainMs, authorized, () => app.quit());
                 },
               },
+              ownerState: topic => topic === "shutdown" ? this.shutdown.localNotice() : this.nativeIdentity(),
               adminHost: {
                 membership: async (input, viewer) => {
                   if (input.peerId !== viewer || !input.member || !input.declaredRole
@@ -7225,11 +7232,6 @@ export class DesktopFederationRuntime {
                   const role = Pwf3PeerRole[p.role];
                   return { peerId: p.id, role, revision: nativeRevision([p.id, role, p.permissionRole]) };
                 }),
-                probe: async targetId => {
-                  const started = performance.now();
-                  const reachable = targetId === localInstanceId || this.connectedOwnerGrants(targetId) !== undefined;
-                  return { reachable, latencyMs: Math.max(0, Math.round(performance.now() - started)) };
-                },
               },
               messagingOriginals: {
                 list: async (viewer, selector) => {
@@ -7340,6 +7342,7 @@ export class DesktopFederationRuntime {
             },
             supportsHostBuild: peer => this.peerSupportsHostBuild(peer),
             installDirectory: (peer, rows, removes) => this.installNativeDirectory(peer, rows, removes),
+            todoInventory: async () => (await localThreadTodoOperations.listTodos({ status: "all" })).todos,
             todos: async thread => (await localThreadTodoOperations.listTodos({
               backend: thread.source, threadId: thread.id, status: "all",
             })).todos,
@@ -8063,6 +8066,7 @@ export class DesktopFederationRuntime {
       },
     });
     this.shutdown.connected(gatewayInstanceId);
+    this.syncNativeControl(gatewayInstanceId);
     // This instance can also be the OWNER of remote PTY sessions the gateway
     // is viewing; a reconnect inside the grace keeps those alive.
     this.ptyService?.notifyPeerConnected(gatewayInstanceId);
@@ -8533,6 +8537,15 @@ export class DesktopFederationRuntime {
     this.application?.refreshNative();
     this.connectBridge.refresh();
     this.shutdown.connected(connection.peerId);
+    // Incoming registration runs inside carrier.ready, before its native
+    // session has been indexed. Only install for the surviving connection.
+    const registered = this.router?.getConnection(connection.peerId);
+    queueMicrotask(() => {
+      if (registered && this.router?.getConnection(connection.peerId) === registered) {
+        this.syncNativeControl(connection.peerId);
+        if (registered.wireVersion === 3) this.syncDesiredEventSubscriptions(connection.peerId);
+      }
+    });
     // A transport blip that healed inside the reap grace keeps the peer's
     // remote PTY sessions alive.
     this.ptyService?.notifyPeerConnected(connection.peerId);
@@ -8546,7 +8559,7 @@ export class DesktopFederationRuntime {
     this.publishPeerStatus(connection.peerId, "connected");
     if (replacingPeer && connection.capabilities.includes(OUTPOST_HOST_POLICY_CAPABILITY)) this.publishHealthChanged();
     this.replayRelayedEventSubscriptions(connection.peerId);
-    this.syncDesiredEventSubscriptions(connection.peerId);
+    if (connection.wireVersion !== 3) this.syncDesiredEventSubscriptions(connection.peerId);
     this.broadcastPeerDirectory(replacingPeer ? undefined : [connection.peerId]);
     // Mirrors the broadcastPeerDirectory guard: connections registered
     // before app state exists (unit harnesses) skip icon coordination.
@@ -8626,6 +8639,7 @@ export class DesktopFederationRuntime {
     this.services?.disconnect(peerId);
     this.serviceForwarder.disconnectPeer(peerId);
     this.shutdown.disconnected(peerId);
+    this.clearNativeWatches(peerId);
     this.retireDirectoryBinding(peerId);
     this.receivedEventStreams.delete(peerId);
     this.desiredEventStreams.delete(peerId);
@@ -8674,6 +8688,7 @@ export class DesktopFederationRuntime {
     }
     if (this.router?.getConnection(peerId)) return;
     this.receivedEventStreams.delete(peerId);
+    this.clearNativeWatches(peerId);
     this.desiredEventStreams.delete(peerId);
     this.sentNavigationSubscriptions.delete(peerId);
     this.remoteThreadSummaryCache?.invalidate(peerId);
@@ -10433,12 +10448,17 @@ export class DesktopFederationRuntime {
     this.broadcastCelestialIcons();
   }
 
+  private nativeIdentity(): OwnerEvent {
+    return { interest: "identity", assignments: this.celestialIconAssignments(), entries: this.shortNames.entries() };
+  }
+
   private broadcastCelestialIcons(excludePeerId?: FederationInstanceId): void {
     if (!this.canOriginateNotification(FEDERATION_CELESTIAL_ICONS_METHOD)) return;
     const router = this.router;
     if (!router) return;
     const localInstanceId = this.ensureLocalInstanceId();
     const assignments = this.celestialIconAssignments();
+    this.application?.publisher.ownerChanged(this.nativeIdentity());
     for (const connection of router.listConnections()) {
       if (connection.wireVersion === 3 || connection.peerId === excludePeerId) continue;
       connection.sendEnvelope({
@@ -10466,8 +10486,12 @@ export class DesktopFederationRuntime {
     }
     const notification =
       envelope as FederationCelestialIconsNotification & typeof envelope;
-    const wellFormed = Array.isArray(notification.params?.assignments)
-      ? notification.params.assignments.filter(
+    return this.mergeIconAssignments(notification.params?.assignments, sourcePeerId);
+  }
+
+  private mergeIconAssignments(assignments: unknown, sourcePeerId: FederationInstanceId): boolean {
+    const wellFormed = Array.isArray(assignments)
+      ? assignments.filter(
           (entry): entry is CelestialIconAssignment =>
             isCelestialIconAssignment(entry)
             && isFederationInstanceId(entry.instanceId),
@@ -10746,6 +10770,7 @@ export class DesktopFederationRuntime {
     entries: FederationInstanceShortName[],
     excludePeerId?: string,
   ): void {
+    if (this.canOriginateNotification(FEDERATION_SHORT_NAMES_METHOD)) this.application?.publisher.ownerChanged(this.nativeIdentity());
     for (const connection of this.router?.listConnections() ?? []) {
       if (connection.wireVersion === 3 || connection.peerId === excludePeerId) continue;
       this.sendShortNames(connection.peerId, entries);
@@ -11012,6 +11037,96 @@ export class DesktopFederationRuntime {
       && (!this.desiredEventStreams.has(instanceId) || this.receivedEventStreams.has(instanceId));
   }
 
+  private readonly nativeWatches = new Map<string, Map<OwnerEvent["interest"], {
+    signal?: AbortSignal; suspend(): void;
+  }>>();
+
+  private clearNativeWatches(peer: string) {
+    this.nativeEventSubscriptions.clear(peer);
+    const watches = this.nativeWatches.get(peer);
+    this.nativeWatches.delete(peer);
+    if (watches) for (const watch of watches.values()) watch.suspend();
+  }
+
+  private syncNativeControl(peer: string) {
+    this.clearNativeWatches(peer);
+    const connection = this.router?.getConnection(peer);
+    if (connection?.wireVersion !== 3) return;
+    const wanted = new Set(["identity"]);
+    if (connection.capabilities.includes("shutdown_notice")) wanted.add("shutdown");
+    this.syncNativeWatches(peer, wanted, true);
+  }
+
+  private syncNativeWatches(peer: string, wanted: ReadonlySet<string>, control: boolean) {
+    const client = this.application?.client(peer);
+    if (!client || client.threadsVersion < 5) return;
+    const watches = this.nativeWatches.get(peer) ?? new Map<OwnerEvent["interest"], {
+      signal?: AbortSignal; suspend(): void;
+    }>();
+    this.nativeWatches.set(peer, watches);
+    const topics: OwnerEvent["interest"][] = control
+      ? ["identity", "shutdown"] : ["todo_feed", "agent_notifications", "scheduled_actions"];
+    for (const topic of topics) {
+      const existing = watches.get(topic);
+      if (existing && wanted.has(topic) && existing.signal === client.sessionSignal) continue;
+      watches.delete(topic);
+      existing?.suspend();
+      if (!wanted.has(topic)) continue;
+      const current = () => this.nativeWatches.get(peer) === watches && watches.get(topic) === handle
+        && !client.sessionSignal?.aborted;
+      const failed = () => {
+        if (watches.get(topic) !== handle) return;
+        watches.delete(topic);
+        if (topic === "shutdown" && this.nativeWatches.get(peer) === watches) this.shutdown.disconnected(peer);
+      };
+      const stream = client.watchOwner(topic, event => {
+        if (current()) this.receiveNativeOwnerEvent(peer, event);
+      }, failed, () => {
+        if (!current() || topic !== "todo_feed") return;
+        const watch = this.todoFeedWatches.get(peer);
+        if (watch) watch.route = this.nextHopPeerId(peer);
+        this.notifyRemoteBackendEventListeners({
+          backend: "codex", federationTarget: { scope: "remote", instanceId: peer },
+          notification: { method: THREAD_TODO_FEED_ACKNOWLEDGED_METHOD, params: { reason: "subscribed" } },
+        });
+      });
+      const handle = { signal: client.sessionSignal, suspend: () => stream.suspend() };
+      watches.set(topic, handle);
+      void stream.resume().catch(failed);
+    }
+    if (!watches.size) this.nativeWatches.delete(peer);
+  }
+
+  private receiveNativeOwnerEvent(peer: string, event: OwnerEvent) {
+    const target = { scope: "remote", instanceId: peer } as const;
+    switch (event.interest) {
+      case "shutdown":
+        this.shutdown.receiveNative(peer, event.sentAt, event.notice);
+        return;
+      case "identity":
+        if (!isAppStateInitialized() || this.isPeerLocallyRevoked(peer) || this.peerRole(peer) === "contained"
+          || this.router?.getConnection(peer)?.wireVersion !== 3) return;
+        this.shortNames.apply(event.entries, peer);
+        this.mergeIconAssignments(event.assignments, peer);
+        return;
+      case "todo_feed":
+        this.notifyRemoteBackendEventListeners({
+          backend: event.delta?.backend ?? "codex", federationTarget: target,
+          notification: event.delta ? { method: "thread/todos/delta", params: event.delta }
+            : { method: "federation/eventStream/changed", params: { instanceId: peer, epoch: randomUUID() } },
+        });
+        return;
+      case "scheduled_actions":
+        this.publishReceivedBackendEvent({ backend: "codex", federationTarget: target,
+          notification: { method: "navigation/invalidated", params: { sourceMethod: "thread/scheduledAction/updated" } } });
+        return;
+      case "agent_notifications":
+        this.publishReceivedBackendEvent({ backend: "codex", federationTarget: target,
+          notification: { method: "agentNotifications/updated", params: {} } });
+        return;
+    }
+  }
+
   private sendDesiredEventSubscription(
     sourceInstanceId: FederationInstanceId,
     subscription: DesiredEventSubscription,
@@ -11037,7 +11152,11 @@ export class DesktopFederationRuntime {
     const native = this.application?.client(sourceInstanceId);
     if (native) {
       if (subscription.eventClasses.has("navigation")) this.sentNavigationSubscriptions.add(sourceInstanceId);
-      this.nativeEventSubscriptions.sync(sourceInstanceId, native, subscription);
+      this.syncNativeWatches(sourceInstanceId, subscription.eventClasses, false);
+      this.nativeEventSubscriptions.sync(sourceInstanceId, native, {
+        eventClasses: subscription.eventClasses,
+        threadSelection: selectionForEventClass(subscription, "transcript"),
+      });
       return;
     }
     try {
@@ -11527,6 +11646,7 @@ export class DesktopFederationRuntime {
     // A reconnect or directory replacement can rename an already connected peer.
     if (this.connectedDefaultLabels) this.updateConnectedDefaultLabel(instanceId, this.navigationPeer(instanceId));
     if (status !== "connected") {
+      this.clearNativeWatches(instanceId);
       this.services?.disconnect(instanceId);
       this.serviceForwarder.disconnectPeer(instanceId);
       this.rpcByPeer.get(instanceId)?.rejectAll(new FederationPeerUnavailableError(instanceId, unavailableReason));

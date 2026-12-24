@@ -1,3 +1,4 @@
+import type { OwnerEvent } from "@pwragent/shared/contracts/pwf3-registry";
 import { ForgeReadError, validateForgeReadArgs } from "../pr-status/forge-tool-contract";
 import { dependency, dependencyMetadata, dependencyMutation, dependencySelection } from "@pwragent/shared/contracts/pwf3-dependencies";
 import { projectChildSummary } from "../app-server/pwf3-owner-projections";
@@ -510,6 +511,15 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           && !context.callerNamespace && caps.includes("turn_control");
       },
       authorize(context, request, caps) {
+        // Do not reserve a command receipt for an unsupported operation.
+        // Throwing inside the admitted effect would record it as uncertain.
+        if ("typedInput" in request && (request.tag === "tcp.open" || request.tag === "tcp.close"
+          || request.tag === "todo.ack" || request.tag === "todo.deploy" || request.tag === "research.work"
+          || request.tag === "research.prepare" || request.tag === "research.update"
+          || request.tag === "research.harnessStart")) unsupported();
+        if (request.tag === "owner.watch") {
+          return !context.callerNamespace && publisher.visible(context.authenticatedOrigin, { topic: "owner", scope: request.selector });
+        }
         if (request.tag === "admin.peerPolicy" || request.tag === "admin.membership") {
           const viewer = context.authenticatedOrigin;
           const direct = links.get(viewer)?.session;
@@ -600,6 +610,30 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         if ((request.tag === "messaging.originals" || request.tag === "messaging.exportOriginal")
           && (!caps.includes("messaging_original_attachments_v1") || !caps.includes("messaging_route") || !caps.includes("thread_navigation"))) {
           return false;
+        }
+        if (request.tag === "todo.cards" || request.tag === "research.records"
+          || request.tag === "notifications.inbox" || request.tag === "operator.queue") {
+          if (context.callerNamespace || !caps.includes("thread_detail")) return false;
+          if (request.tag === "operator.queue" && request.selector.kind === "listPending"
+            && !caps.includes("pending_request_control")) return false;
+          const value = request.selector.value;
+          if ("additionalThreads" in value && value.additionalThreads?.some(t => !visible(context.authenticatedOrigin, t))) return false;
+          if ("threadId" in value && value.threadId && (!value.backend
+            || !visible(context.authenticatedOrigin, { backend: value.backend, threadId: value.threadId }))) return false;
+        }
+        if (request.tag === "todo.change" || request.tag === "research.apply"
+          || request.tag === "notifications.change" || request.tag === "operator.respond") {
+          if (context.callerNamespace || request.target.owner !== owner) return false;
+          if (request.tag === "operator.respond" && "typedInput" in request
+            && request.target.operatorAction !== request.typedInput.kind) return false;
+          if ("typedInput" in request) {
+            const { kind, value } = request.typedInput;
+            if (!caps.includes(kind === "markSeen" ? "thread_detail" : "turn_control")) return false;
+            if (kind === "reply" && value.input.some(item => item.type !== "text")
+              && (!caps.includes("turn_input_blobs") || !(context.grants & 512n))) return false;
+            if ("threadId" in value && value.threadId && !context.threadAuthority?.allows(() =>
+              [app.origins.get(value.backend, value.threadId)])) return false;
+          }
         }
         if ((request.tag === "operator.requests" || request.tag === "operator.state" || request.tag === "operator.reply")
           && !caps.includes("pending_request_control")) return false;
@@ -956,6 +990,18 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     authorized(viewer, target) {
       const caps = capabilities(viewer);
       switch (target.topic) {
+        case "owner": {
+          if (!caps.includes("thread_navigation") || target.scope.owner !== owner || !host.full(viewer)) return false;
+          const { interest } = target.scope;
+          if (interest === "identity" || interest === "shutdown") {
+            const direct = links.get(viewer)?.session;
+            return !!direct && !direct.signal.aborted && (interest === "identity" || caps.includes("shutdown_notice"));
+          }
+          if (!caps.includes("event_subscriptions")) return false;
+          if (interest === "todo_feed") return caps.includes("thread_detail") && caps.includes("thread_todos")
+            && caps.includes("thread_todo_feed");
+          return caps.includes(interest);
+        }
         case "thread": return sessions.get(viewer) === ingress(viewer) && caps.includes("thread_detail")
           && isAppServerBackendKind(target.scope.backend) && !!target.scope.threadId;
         case "collection": return caps.includes("thread_navigation");
@@ -1307,7 +1353,9 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
   return {
     peer, localInstanceId, sessionSignal, domain, history, desktopHistory: threadsVersion >= 4, threadsVersion, navigation, transfers, shareRead, digests, fileSession, resources: app.resources, subscriptions: app.subscriptions,
     async read<Q extends DomainRead>(query: Q, signal?: AbortSignal) {
-      const budget = query.tag === "usage.analysis" ? 120000 : query.tag === "git.forge" ? 60000 : 30000;
+      const budget = query.tag === "research.records"
+        && (query.selector.kind === "harnessCheck" || query.selector.kind === "listMathosSwarms") ? 600000
+        : query.tag === "usage.analysis" ? 120000 : query.tag === "git.forge" ? 60000 : 30000;
       return unwrap(await domain.read(query, budget, signal ?? AbortSignal.timeout(budget)));
     },
     async dispatch(command: DesktopCommand, signal?: AbortSignal) {
@@ -1319,6 +1367,28 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
     },
     // The owner snapshot supplies the cursor. Never synthesize one from
     // wall time or a separate read of a live event stream.
+    watchOwner(interest: OwnerEvent["interest"], receive: (state: OwnerEvent) => void,
+      failed: (error: unknown) => void, acknowledged?: () => void) {
+      const scope = { owner: peer, interest };
+      function install(event: OwnerEvent) {
+        if (event.interest !== interest) throw new CommandError(E.ERR_INVALID_REQUEST);
+        receive(event);
+      }
+      return app.subscriptions.create<null, OwnerEvent>({
+        owner: peer, topic: "owner", scope, failed, acknowledged,
+        async read(signal) {
+          const current = app.domain(peer) ?? unsupported();
+          const result = unwrap(await current.read({ tag: "owner.watch", selector: scope }, 30000, signal));
+          signal.throwIfAborted();
+          install(result.typedState);
+          return { cursor: result.snapshot, state: null };
+        },
+        apply(_state, batch) {
+          for (const value of batch.events) install(value);
+          return null;
+        },
+      });
+    },
     subscribeLifecycle(topic: "shutdown" | "update", install: (state: HostLifecycle) => void,
       changed: (state: HostLifecycle) => void, failed: (error: unknown) => void) {
       const scope = { owner: peer };
@@ -1402,9 +1472,9 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
       });
     },
     subscribeThread(thread: ThreadKey, changed: (turn: import("@pwragent/shared/contracts/pwf3-registry").ThreadEvent) => void, failed: (error: unknown) => void,
-      install?: (page: HistoryWindow) => void) {
+      install?: (page: HistoryWindow) => void, acknowledged?: () => void) {
       return app.subscriptions.create<null, import("@pwragent/shared/contracts/pwf3-registry").ThreadEvent>({
-        owner: peer, topic: "thread", scope: thread, failed,
+        owner: peer, topic: "thread", scope: thread, failed, acknowledged,
         async read(signal) {
           const current = app.history(peer);
           if (!current) throw new CommandError(E.ERR_PEER_DISCONNECTED);
@@ -1465,7 +1535,10 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
     },
     async command(input: Dispatch, signal?: AbortSignal) {
       const long = ["handoff.import", "handoff.send", "thread.create", "thread.fork", "thread.hibernate",
-        "launchpad.materialize"].includes(input.tag);
+        "launchpad.materialize"].includes(input.tag)
+        || input.tag === "todo.change" && (input.typedInput.kind === "runAction" || input.typedInput.kind === "reviewCiDeployment")
+        || input.tag === "research.apply" && (input.typedInput.kind === "update" || input.typedInput.kind === "harnessStart"
+          || input.typedInput.kind === "harnessReconcile");
       const budget = input.tag === "git.squashMerge" ? MERGE_THREAD_PULL_REQUEST_TIMEOUT_MS
         : long ? 600000 : input.tag === "git.clone" ? 300000 : input.tag === "outpost.update" ? 130000
         : input.tag === "turn.start" || input.tag.startsWith("review.") ? START_TURN_TIMEOUT_MS

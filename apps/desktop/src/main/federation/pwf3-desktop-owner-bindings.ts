@@ -1,3 +1,4 @@
+import { ownerWork } from "./pwf3-owner-work";
 import { forgeReply } from "@pwragent/shared/contracts/pwf3-forge-reads";
 import { ForgeReadError, validateForgeReadArgs } from "../pr-status/forge-tool-contract";
 import { parsePullRequestReferenceUrl } from "../pr-status/forge-reference";
@@ -17,7 +18,7 @@ import { resolveReadableLocalFilePath } from "@pwragent/agent-tools/local-file-a
 import { CommandError } from "@pwragent/owner-core/pwf3-command-receipts";
 import { isAppServerBackendKind, projectFederatedLaunchpad, redactLaunchpadAgentDraft, type NavigationLaunchpadAgent } from "@pwragent/shared/contracts/navigation";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
-import { rankedThreadFilter, type Dispatch, type ReplayCursor, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
+import { rankedThreadFilter, type Dispatch, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
 import type { Infer } from "@pwragent/shared/contracts/pwf3-schema";
 import type { commands, queries } from "@pwragent/shared/contracts/pwf3-registry";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
@@ -51,7 +52,6 @@ export interface DesktopAdminHostPorts {
   updateState?(): Promise<QueryResult<"admin.update">["typedState"]>;
   hostPolicy?(): Promise<{ enabled: boolean; version: string | number; facts?: QueryResult<"admin.hostPolicy">["facts"] }>;
   peers?(): Promise<readonly QueryResult<"admin.peers">["items"][number][]>;
-  probe?(owner: string): Promise<QueryResult<"admin.probe">>;
   peerPolicy?(input: CommandInput<"admin.peerPolicy">, viewer: string): Promise<boolean>;
   membership?(input: CommandInput<"admin.membership">, viewer: string): Promise<boolean | "full" | "contained">;
 }
@@ -89,6 +89,7 @@ export interface DesktopEngineServices extends Pick<DesktopServices,
   overlay: DesktopPlatformServices["overlay"] & Pick<import("../storage/desktop-overlay-store").DesktopOwnerStorage, "readThreadPricing"> & {
     getDirectoryLaunchpad?: (request: { directoryKey: string }) => Promise<{ codexEnvironmentId?: string } | undefined>;
   };
+  ownerState?: DesktopPlatformServices["ownerState"];
   checkoutCatalog(viewer: string, offset: number): unknown;
   scheduledAction?(id: string): Promise<import("@pwragent/shared/contracts/scheduled-thread-actions").ScheduledThreadAction | undefined>;
   checkoutAction?(viewer: string, request: unknown): unknown;
@@ -129,17 +130,9 @@ function requireFn<T>(fn: T | undefined): T {
 }
 
 function decodeRunRef(runId: string, resolve?: DesktopEngineServices["resolveResearchThread"]) {
-  const mapped = resolve?.(runId);
-  if (mapped) return mapped;
-  const separator = runId.indexOf(":");
-  if (separator > 0) {
-    const backend = runId.slice(0, separator);
-    const rest = runId.slice(separator + 1);
-    const second = rest.indexOf(":");
-    const threadId = second > 0 ? rest.slice(0, second) : rest;
-    if (isAppServerBackendKind(backend) && threadId) return { backend, threadId };
-  }
-  return { backend: "codex" as const, threadId: runId };
+  // A run id is opaque. In particular, neither ACP backend ids nor thread
+  // ids can be recovered by splitting it at a colon.
+  return resolve?.(runId) ?? unsupported();
 }
 
 async function resolveDirectoryThread(
@@ -323,21 +316,12 @@ function bindGitPorts(desktop: DesktopEngineServices): DesktopPlatformServices["
       return (result.commits ?? []).map(c => ({
         sha: c.sha,
         summary: c.subject ?? "",
-        author: c.shortSha ?? "",
+        author: "Unavailable",
         time: BigInt(Math.max(0, typeof c.committedAt === "number" ? c.committedAt : Date.parse(String(c.committedAt ?? 0)) || 0)),
       }));
     },
-    async diff(dirId, base, head, { signal }) {
-      const target = await resolveDirectoryThread(registry, dirId, signal);
-      const result = await requireFn(backend.getWorktreeUnpublishedCommitDiff)({
-        backend: target.backend, threadId: target.threadId, worktreePath: target.worktreePath, commitSha: head, path: base,
-      });
-      const raw = result as unknown as { files?: Array<{ path: string; patch?: string; diff?: string }>; diff?: string };
-      if (Array.isArray(raw.files) && raw.files.length > 0) {
-        return raw.files.map(f => ({ path: f.path, patch: boundedBody(f.patch ?? f.diff ?? "") }));
-      }
-      return raw.diff ? [{ path: head, patch: boundedBody(raw.diff) }] : [];
-    },
+    // The host can read a file at one commit, not compare arbitrary refs.
+    diff: unsupported,
     lock: request => requireFn(backend.readThreadWorktreeLock)(request),
     detach: request => requireFn(backend.detachThreadPullRequest)(request),
     autoDispatch: request => requireFn(backend.setThreadPrAutoDispatch)(request),
@@ -713,27 +697,21 @@ function bindTodoPorts(desktop: DesktopEngineServices): DesktopPlatformServices[
       reviews.disarmReviewAutoFix({ ...local(scope.thread), turnId: itemId });
       return true;
     },
-    async deploy({ itemId, environment }) {
-      await reviews.reviewCiDeployment({ id: itemId, environments: [environment] } as unknown as Parameters<typeof reviews.reviewCiDeployment>[0]);
-      return true;
-    },
-    async acknowledge() {
-      return true;
-    },
+    deploy: unsupported,
+    acknowledge: unsupported,
   };
 }
 
 function bindResearchPorts(desktop: DesktopEngineServices): DesktopPlatformServices["research"] {
   const { research, resolveResearchThread } = desktop;
-  const cursor = (): ReplayCursor => ({ epoch: BigInt(Date.now()), seq: 0n });
   return {
     async snapshot(runId) {
       const ref = decodeRunRef(runId, resolveResearchThread);
       const snap = research.snapshot({ ...ref, runId });
-      const run = snap.runs.find(r => r.id === runId) ?? snap.runs[0];
+      const run = snap.runs.find(r => r.id === runId) ?? unsupported();
       return {
-        state: { id: run?.id ?? runId, status: run?.status ?? "idle", version: run?.revision ?? 0 },
-        cursor: { epoch: BigInt(run?.revision ?? 0), seq: BigInt(run?.revision ?? 0) },
+        state: { id: run.id, status: run.status, version: run.revision },
+        cursor: { epoch: BigInt(run.revision), seq: BigInt(run.revision) },
       };
     },
     async changes(runId, since) {
@@ -784,44 +762,23 @@ function bindResearchPorts(desktop: DesktopEngineServices): DesktopPlatformServi
       if (result.truncated) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
       return result.swarms.map(({ session, swarm }) => ({ id: session, name: swarm }));
     },
-    async work({ runId, itemId }, caller) {
-      const ref = decodeRunRef(runId, resolveResearchThread);
-      await research.work({
-        ...ref, runId, requestId: caller.workId,
-        command: { action: "work", itemId, expectedVersion: 0, state: "open", reason: "pwf3" },
-      });
-      return true;
-    },
-    async prepare({ runId, instructions }) {
-      const ref = decodeRunRef(runId, resolveResearchThread);
-      await research.prepare({ ...ref, topic: instructions } as unknown as Parameters<typeof research.prepare>[0]);
-      return true;
-    },
+    // These compact commands do not identify a transition or a complete
+    // preparation. Only research.apply can authorize those host effects.
+    work: unsupported,
+    prepare: unsupported,
     async withdraw({ runId }) {
       const ref = decodeRunRef(runId, resolveResearchThread);
       research.withdraw(ref);
       return true;
     },
-    async update({ runId, itemId, title, text }, caller) {
-      const ref = decodeRunRef(runId, resolveResearchThread);
-      await research.update({
-        ...ref, runId, requestId: caller.workId,
-        command: { action: "update_item", itemId, title, body: text } as unknown as Parameters<typeof research.update>[0]["command"],
-      });
-      return true;
-    },
-    async start({ runId, model }) {
-      const ref = decodeRunRef(runId, resolveResearchThread);
-      await research.harnessStart({ ...ref, model } as unknown as Parameters<typeof research.harnessStart>[0]);
-      return true;
-    },
+    update: unsupported,
+    start: unsupported,
     async reconcile({ runId }) {
       const ref = decodeRunRef(runId, resolveResearchThread);
       await research.harnessReconcile({ ...ref, runId });
       return true;
     },
   };
-  void cursor;
 }
 
 function bindFactoryPorts(
@@ -992,7 +949,8 @@ function bindHostPorts(desktop: DesktopEngineServices, owner: string): DesktopPl
     update: () => adminHost?.updateState ? adminHost.updateState() : unsupported(),
     policy: () => adminHost?.hostPolicy ? adminHost.hostPolicy() : unsupported(),
     peers: () => adminHost?.peers ? adminHost.peers() : unsupported(),
-    probe: () => adminHost?.probe ? adminHost.probe(owner) : unsupported(),
+    // This host has no measurement of the caller’s round-trip time.
+    probe: unsupported,
     async launch({ applicationId, launch }) {
       if (!launch) return false;
       return (await requireFn(backend.openApplication)({ applicationId, ...launch })).opened === true;
@@ -1039,10 +997,10 @@ export function buildDesktopPlatformServices(params: {
     if (!svc) throw new CommandError(E.ERR_PEER_DISCONNECTED);
     return svc;
   };
-  const activeStreams = new Map<string, { lease: string; port: number; expiresAtMs: bigint }>();
-
   return {
     ...desktop,
+    work: ownerWork(desktop),
+    ownerState: topic => desktop.ownerState?.(topic) ?? unsupported(),
     input,
     workspacePage: desktop.workspacePage ?? (backend.getNavigationQueryPage
       ? async (selector, caller) => {
@@ -1255,16 +1213,8 @@ export function buildDesktopPlatformServices(params: {
     placement: bindPlacementPorts(desktop),
     turns: bindTurnPorts(desktop),
     git,
-    streams: {
-      async open(serviceId, req) {
-        const key = `${serviceId}:${req.streamId}`;
-        activeStreams.set(key, { lease: req.lease, port: req.port, expiresAtMs: req.expiresAtMs });
-        return req;
-      },
-      async close(serviceId, req) {
-        return activeStreams.delete(`${serviceId}:${req.streamId}`) || true;
-      },
-    },
+    // Lane 4 owns stream lifetimes. There is no detached stream control plane.
+    streams: { open: unsupported, close: unsupported },
     todos: bindTodoPorts(desktop),
     operator: {
       async requests(thread, filter) {

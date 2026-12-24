@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
-import { commands, queries, type ResourceRef } from "@pwragent/shared/contracts/pwf3-registry";
+import { commands, queries, PeerRole, type ResourceRef } from "@pwragent/shared/contracts/pwf3-registry";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { createDesktopPlatformHandlers } from "../federation/pwf3-desktop-platform-handlers";
 import type { FederationMessagingDestinationOperation as DestinationOperation } from "../federation/federation-messaging-tools";
@@ -13,8 +13,8 @@ import { FederationShutdown } from "../federation/federation-shutdown";
 import { network } from "./helpers/pwf3-desktop-network";
 
 it("checks registry size and production Outpost and to-do bindings", () => {
-  expect(Object.keys(queries)).toHaveLength(81);
-  expect(Object.keys(commands)).toHaveLength(161);
+  expect(Object.keys(queries)).toHaveLength(86);
+  expect(Object.keys(commands)).toHaveLength(165);
   const noop = vi.fn(async () => ({})) as unknown as never;
   const ports = buildDesktopPlatformServices({
     owner: "owner",
@@ -77,6 +77,14 @@ it("checks registry size and production Outpost and to-do bindings", () => {
   expect(typeof handlers.writes.outpostShutdown).toBe("function");
   expect(typeof handlers.writes.todoReview).toBe("function");
   expect(typeof handlers.writes.todoAction).toBe("function");
+  const caller = { authenticatedOrigin: "viewer", role: PeerRole.client, grants: 8191n, signal: AbortSignal.timeout(5000) };
+  const work = { ...caller, key: "k", workId: "id" };
+  const stream = { lease: "lease", port: 9000, streamId: 1, expiresAtMs: 200n };
+  for (const unsupported of [
+    () => ports.streams.open("s", stream, work), () => ports.streams.close("s", stream, work),
+    () => ports.todos.acknowledge("feed", 2n, work), () => ports.git.diff("dir", "base", "head", caller),
+    () => ports.host.probe(caller),
+  ]) expect(unsupported).toThrow(expect.objectContaining({ code: E.ERR_PROFILE_UNSUPPORTED }));
 });
 
 it.each([false, true])("reconstructs rich transcripts (activity, plan, review, reasoning) and accounting natively without legacy fallback (gateway %s)", async routed => {

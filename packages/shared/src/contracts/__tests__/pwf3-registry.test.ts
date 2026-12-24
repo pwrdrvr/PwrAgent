@@ -434,6 +434,9 @@ function sample(d: Descriptor): DetCbor {
     case "pair": return [sample(d.first), sample(d.second)];
     case "union": return sample(d.variants[0]);
     case "tagged": return sample(d.cases[0][1]);
+    case "ref":
+      if (d.name === "decimal") return "1";
+      throw new Error(d.name);
     case "refine":
       return d.name === "backend" ? "codex" : sample(d.type);
     case "record": {
