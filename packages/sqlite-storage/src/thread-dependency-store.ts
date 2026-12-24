@@ -338,7 +338,14 @@ export class ThreadDependencyStore {
       }
       if (candidate.conditions[0]?.resourceCheckout) {
         const existing = this.get(candidate.backend, candidate.threadId, candidate.id);
-        if (existing) return { dependency: existing, superseded: [] };
+        if (existing) {
+          if (existing.status === "waiting" && candidate.continuation && candidate.continuation !== existing.continuation) {
+            const updated: ThreadDependency = { ...existing, continuation: candidate.continuation, updatedAt: candidate.createdAt };
+            if (!this.replace(existing, updated)) throw new Error("Dependency changed while updating its checkout continuation. Try again.");
+            return { dependency: updated, superseded: [] };
+          }
+          return { dependency: existing, superseded: [] };
+        }
       }
       const file = candidate.conditions[0]?.localFile;
       if (file) {

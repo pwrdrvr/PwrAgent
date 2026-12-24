@@ -4,7 +4,7 @@ import fc from "fast-check";
 import { afterEach, expect, it, vi } from "vitest";
 import type { CodexEnvironmentActionRun } from "@pwragent/shared/contracts/normalized-app-server";
 import { copyText } from "../../../lib/copy-text";
-import { agentCommandDirectoryLabel, agentCommandPreview } from "../BackgroundTerminalsView";
+import { agentCommandDirectoryLabel, agentCommandPreview, displayAgentCommand } from "../BackgroundTerminalsView";
 import { ActionRunsPanel } from "../context-panels/ActionRunsPanel";
 
 vi.mock("../../../lib/copy-text", () => ({ copyText: vi.fn(async () => undefined) }));
@@ -116,6 +116,90 @@ it("previews a command by its first non-blank line", () => {
   });
   expect(agentCommandPreview("x".repeat(80)).cut).toBe(false);
   expect(agentCommandPreview("x".repeat(81))).toEqual({ text: "x".repeat(81), lineCount: 1, cut: true });
+});
+
+function wrapTokenMiserSubshell(body: string, token = "pwragent-tm-47571-4955c33b"): string {
+  const base = `/var/folders/jm/test/T/${token}`;
+  return [
+    "__tm_w=0",
+    `if ( : >> '${base}.out' && : >> '${base}.done' ) 2>/dev/null; then`,
+    "  __tm_w=1",
+    "fi",
+    `( if [ "$__tm_w" -eq 1 ]; then exec >| '${base}.out' 2>&1; fi`,
+    body,
+    ")",
+    "__tm_rc=$?",
+    'if [ "$__tm_w" -eq 1 ]; then',
+    `  __tm_sz=$(command wc -c < '${base}.out' 2>/dev/null | command tr -d '[:space:]')`,
+    '  if [ -n "$__tm_sz" ] && [ "$__tm_sz" -gt 5000 ]; then',
+    `    printf '%s\\n' "$__tm_rc" >| '${base}.done'`,
+    "    __tm_i=0",
+    `    while [ ! -s '${base}.ready' ] && [ "$__tm_i" -lt 1440 ]; do`,
+    "      command sleep 0.025 2>/dev/null || command sleep 1",
+    "      __tm_i=$((__tm_i + 1))",
+    "    done",
+    `    if [ -s '${base}.resp' ]; then`,
+    `      command cat '${base}.resp'`,
+    "    else",
+    `      command cat '${base}.out'`,
+    "    fi",
+    "  else",
+    `    command cat '${base}.out'`,
+    "  fi",
+    `  command rm -f '${base}.out' 2>/dev/null || true`,
+    "fi",
+    '(exit "$__tm_rc")',
+  ].join("\n");
+}
+
+it("unwraps automatic Token Miser commands in previews, open rows, and copy", async () => {
+  const original = [
+    "OXLINT_THREADS=4 pnpm lint:oxlint >.local/lint2.log 2>&1; echo lint2=$?",
+    "pnpm check:main-bytecode >.local/byte.log 2>&1; echo byte=$?",
+  ].join("\n");
+  const wrapped = wrapTokenMiserSubshell(original);
+  const shellWrapped = `/bin/zsh -lc '${wrapped.replace(/'/g, `'\\''`)}'`;
+
+  expect(displayAgentCommand(wrapped)).toBe(original);
+  expect(displayAgentCommand(shellWrapped)).toBe(original);
+  expect(agentCommandPreview(wrapped)).toEqual({
+    text: "OXLINT_THREADS=4 pnpm lint:oxlint >.local/lint2.log 2>&1; echo lint2=$? …",
+    lineCount: 2,
+    cut: true,
+  });
+
+  render(<ActionRunsPanel dock="sidebar" onDockChange={vi.fn()} runs={[]}
+    terminals={[{ ...terminal, command: wrapped, osPid: 68623 }]} />);
+  const row = screen.getByRole("group");
+  expect(row.querySelector("summary")).toHaveTextContent(
+    "OXLINT_THREADS=4 pnpm lint:oxlint >.local/lint2.log 2>&1; echo lint2=$? …",
+  );
+  expect(row.querySelector("summary")).toHaveTextContent("worktree · PID 68623 · 2 lines");
+  expect(row.querySelector("summary")).not.toHaveTextContent("__tm_w=0");
+  expect(row.querySelector(".agent-command-run__command-text")?.textContent).toBe(original);
+
+  await act(async () => {
+    fireEvent.click(within(row).getByRole("button", { name: /^Copy OXLINT_THREADS=4/ }));
+  });
+  expect(vi.mocked(copyText).mock.calls).toEqual([[original]]);
+});
+
+it("fails open to the original command when Token Miser unwrapping does not match or yields blank text", () => {
+  const emptyWrapped = wrapTokenMiserSubshell("   ");
+  expect(displayAgentCommand(emptyWrapped)).toBe(emptyWrapped);
+  const partialWrapper = "__tm_w=0\nOXLINT_THREADS=4 pnpm lint:oxlint\n__tm_rc=$?";
+  expect(displayAgentCommand(partialWrapper)).toBe(partialWrapper);
+
+  fc.assert(fc.property(
+    fc.oneof(
+      fc.string({ minLength: 1, maxLength: 120 }),
+      fc.string({ minLength: 0, maxLength: 60 }).map((tail) => `__tm_w=0\n${tail}`),
+      fc.string({ minLength: 0, maxLength: 60 }).map((mid) => `{ ${mid}\n__tm_rc=$?\n(exit "$__tm_rc")`),
+    ),
+    (raw) => {
+      expect(displayAgentCommand(raw)).toBe(raw);
+    },
+  ), { numRuns: 100 });
 });
 
 it("labels a sub-agent with its type and progress instead of command output", () => {

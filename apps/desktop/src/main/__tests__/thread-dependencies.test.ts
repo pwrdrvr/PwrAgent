@@ -1528,6 +1528,12 @@ describe("resource checkout continuations", () => {
         : { state: "failed", reason: "Ended" },
     });
     await register(owner);
+    // Updating a still-waiting checkout continuation refines the plan without duplicating the row.
+    const refined = "Run verify-routing.sh, then open the PR.";
+    await owner.manage({ ...registration, conditions: [checkout], continuation: refined }, undefined, "owner:resource-checkout");
+    expect(store.list("codex", "dependencies")).toHaveLength(1);
+    expect(store.list("codex", "dependencies")[0]?.continuation).toBe(refined);
+    await owner.manage({ ...registration, conditions: [checkout] }, undefined, "owner:resource-checkout");
     await owner.checkResourceCheckouts();
     expect(queue.getQueuedEntries(registration)).toHaveLength(1);
     const { resourceId, requestKey } = checkout.resourceCheckout!;

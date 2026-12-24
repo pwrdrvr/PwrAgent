@@ -249,19 +249,24 @@ Cloud implementation can provide its own storage and route.
 
 ## Agent continuation and handoff
 
-After a request returns `queued`, call `resource_checkout_wait` with the
-same resource and request key and a concise `continuation`. The owner saves
-one Continue After dependency for this thread and receipt. The tool returns
-and the agent can end its turn. The local owner observes the persisted
-receipt after restart and submits a fresh promotion through the ordinary
-owner turn queue. Queue admission still honors thread ownership, project
-policy, thread locks, and the existing receipt for an uncertain dispatch.
-An unreachable authority does not trigger a continuation. Automatic continuation requires a hold
-of at least five seconds. The owner reacts to checkout changes and checks
-pending receipts every 500 ms when a signal is unavailable. The turn
-queue rechecks the authority before delivering a wake. An expired or
-unverified grant yields a failure notice with the work plan removed. The bounded wait and
-status tools remain available for agents that stay in the current turn.
+When a request with a hold of at least five seconds returns `queued` (from
+`resource_checkout_action` with `kind: "request"`, or from
+`resource_checkout_acquire` after its default block), the owner automatically
+saves one Continue After dependency for this thread and receipt (using the
+optional `continuation` argument if provided, otherwise derived from `purpose`).
+The tool returns and the agent can continue other work or end its turn. The
+local owner observes the persisted receipt after restart and submits a fresh
+promotion through the ordinary owner turn queue. Queue admission still honors
+thread ownership, project policy, thread locks, and the existing receipt for an
+uncertain dispatch. An unreachable authority does not trigger a continuation.
+Automatic continuation requires a hold of at least five seconds. The owner
+reacts to checkout changes and checks pending receipts every 500 ms when a
+signal is unavailable. The turn queue rechecks the authority before delivering
+a wake. An expired or unverified grant yields a failure notice with the work
+plan removed. The legacy `resource_checkout_wait` tool stays callable for
+backwards compatibility (`advertise: false`) so existing turns can still
+register or update a continuation or run a bounded wait, while
+`resource_checkout_status` remains available for one-shot receipt verification.
 
 Use `resource_checkout_handoff` to delegate execution of an idle grant to an
 existing thread. Specify the exact allocation, generation, and epoch. For a
