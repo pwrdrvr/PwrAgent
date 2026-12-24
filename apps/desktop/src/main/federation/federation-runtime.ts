@@ -5857,16 +5857,22 @@ export class DesktopFederationRuntime {
     return FederationCoordinator.bind({
       preferred: this.preferredEngine && (() => this.preferredEngine?.(target)),
       client: () => {
+        let clientError: CommandError | undefined;
         if (this.application?.client) {
           try {
             const client = this.application.client(target.instanceId);
             if (client) return client;
           } catch (error) {
             if (!(error instanceof CommandError)) throw error;
+            clientError = error;
           }
         }
         const navigation = this.nativeReader(target);
-        return navigation && { navigation, peer: target.instanceId };
+        return navigation && {
+          navigation,
+          peer: target.instanceId,
+          ...(clientError ? { workspacePage: () => Promise.reject(clientError) } : {}),
+        };
       },
       rpc: () => {
         this.assertRemoteNavigationQueryProtocol(target);

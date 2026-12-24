@@ -232,6 +232,35 @@ describe("MainProcessErrorReporter", () => {
     expect(extracted.stack?.endsWith("…")).toBe(true);
   });
 
+  it("classifies wrapped disk-full cause codes even when outer errors carry non-disk-full codes", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 1, max: 3 }),
+        fc.constantFrom("ENOSPC", "EDQUOT", "SQLITE_FULL"),
+        fc.constantFrom("EIO", "ERR_PERSISTENCE", "EACCES"),
+        (depth, diskCode, outerCode) => {
+          let current: Error & { code?: string } = Object.assign(new Error("write failed"), { code: diskCode });
+          for (let i = 0; i < depth; i++) {
+            current = Object.assign(new Error(`wrapper-${i}`, { cause: current }), { code: outerCode });
+          }
+          const emitted: MainProcessErrorEvent[] = [];
+          const reporter = new MainProcessErrorReporter({
+            emit: (event) => emitted.push(event),
+            now: () => 5_000,
+          });
+          const event = reporter.report("unhandledRejection", current);
+          expect(event).toMatchObject({
+            kind: "disk-full",
+            fingerprint: "disk-full",
+            origin: "unhandledRejection",
+          });
+          expect(emitted).toHaveLength(1);
+        },
+      ),
+      { numRuns: dstRunCount(30) },
+    );
+  });
+
   it("classifies wrapped disk-full messages up to cause depth 3 regardless of .code", () => {
     fc.assert(
       fc.property(

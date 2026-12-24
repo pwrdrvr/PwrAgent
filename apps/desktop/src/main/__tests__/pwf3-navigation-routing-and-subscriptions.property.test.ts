@@ -251,10 +251,22 @@ describe("PWF3 navigation routing and subscription resilience", () => {
     expect(observedPeerBPresent).toEqual([true]);
   });
 
-  it("falls back to nativeReader for navigation-only peers when application.client throws CommandError (counterexample)", () => {
+  it("falls back to nativeReader for navigation-only peers and preserves CommandError on non-lens workspace reads", async () => {
     const runtime = new DesktopFederationRuntime();
     const reader = {
-      read: vi.fn(),
+      read: vi.fn(async () => ({
+        ok: true as const,
+        value: {
+          kind: "Page" as const,
+          collection_rev: new Uint8Array(32),
+          resume_epoch: 1,
+          items: [],
+          metadata: encodeValue(lensMetadata, {
+            counts: { total: 0, active: 0, unread: 0, review: 0 },
+            coverage: { state: "complete" },
+          }),
+        },
+      })),
       describe: vi.fn(),
       queue: vi.fn(),
       selected: vi.fn(),
@@ -273,11 +285,25 @@ describe("PWF3 navigation routing and subscription resilience", () => {
       },
     });
 
-    const read = runtime.remoteNavigationReader(
+    const lensRead = runtime.remoteNavigationReader(
       { scope: "remote", instanceId: "pwr_nav_only" },
       { protocol: 2, consumer: "main-sidebar", query: { kind: "lens", lens: "inbox" } },
     );
-    expect(typeof read).toBe("function");
+    const lensPage = await lensRead({ protocol: 2, consumer: "main-sidebar", query: { kind: "lens", lens: "inbox" } });
+    expect(lensPage.entries).toEqual([]);
+    expect(reader.read).toHaveBeenCalledTimes(1);
+
+    const nonLensQueries = sampleQueries.filter((query) => query.kind !== "lens");
+    await fc.assert(
+      fc.asyncProperty(fc.constantFrom(...nonLensQueries), async (query) => {
+        const request: NavigationQueryRequest = { protocol: 2, consumer: "main-sidebar", query };
+        const read = runtime.remoteNavigationReader({ scope: "remote", instanceId: "pwr_nav_only" }, request);
+        await expect(read(request)).rejects.toMatchObject({
+          code: WireErrorCode.ERR_SCOPE_DENIED,
+        });
+      }),
+      { numRuns: dstRunCount(20) },
+    );
     expect(rpcFor).not.toHaveBeenCalled();
   });
 

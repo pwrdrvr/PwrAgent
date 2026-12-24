@@ -66,16 +66,18 @@ function readErrorCode(value: unknown, depth = 0): string | undefined {
   return undefined;
 }
 
-function hasDiskFullCauseMessage(value: unknown, depth = 0): boolean {
+function hasDiskFullCause(value: unknown, depth = 0): boolean {
   if (depth > 3 || !value || typeof value !== "object") return false;
   try {
-    const record = value as { message?: unknown; cause?: unknown };
+    const record = value as { code?: unknown; message?: unknown; cause?: unknown };
     if (depth > 0) {
+      const code = safeReadString(record.code, 64);
+      if (code && DISK_FULL_CODES.has(code.toUpperCase())) return true;
       const message = safeReadString(record.message, MAX_MESSAGE_CHARS);
       if (message && DISK_FULL_PATTERN.test(message)) return true;
     }
     if (record.cause !== undefined && record.cause !== value) {
-      return hasDiskFullCauseMessage(record.cause, depth + 1);
+      return hasDiskFullCause(record.cause, depth + 1);
     }
   } catch {
     return false;
@@ -90,7 +92,7 @@ export function extractMainProcessError(error: unknown): ExtractedMainProcessErr
       const message = safeReadString(error.message, MAX_MESSAGE_CHARS) ?? name;
       const code = readErrorCode(error);
       const stack = safeReadString(error.stack, MAX_STACK_CHARS);
-      const diskFullCause = hasDiskFullCauseMessage(error);
+      const diskFullCause = hasDiskFullCause(error);
       return {
         name,
         message,
@@ -105,7 +107,7 @@ export function extractMainProcessError(error: unknown): ExtractedMainProcessErr
       const message = safeReadString(record.message, MAX_MESSAGE_CHARS) ?? safeStringify(error);
       const code = readErrorCode(error);
       const stack = safeReadString(record.stack, MAX_STACK_CHARS);
-      const diskFullCause = hasDiskFullCauseMessage(error);
+      const diskFullCause = hasDiskFullCause(error);
       return {
         name,
         message,
