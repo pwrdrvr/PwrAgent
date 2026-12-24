@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { FederationLoadStatus } from "@pwragent/shared/contracts/federation";
+import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import {
   FEDERATION_OPEN_WINDOW_CHANNEL,
   FEDERATION_READ_INSTANCE_LOAD_CHANNEL,
@@ -25,6 +26,8 @@ const runtime = {
   health: vi.fn(),
   localBackend: vi.fn(),
   connectedPeerTargets: vi.fn(),
+  canObserveRemoteLoadStatus: vi.fn(),
+  noteRemoteLoadScopeDenied: vi.fn(),
   remoteBackend: vi.fn(),
   setRendererEventSubscriptions: vi.fn(),
   clearRendererEventSubscriptions: vi.fn(),
@@ -75,6 +78,8 @@ describe("federation read-instance-load ipc", () => {
       .mockReset()
       .mockReturnValue({ getLoadStatus: async () => localLoad });
     runtime.connectedPeerTargets.mockReset().mockReturnValue([]);
+    runtime.canObserveRemoteLoadStatus.mockReset().mockReturnValue(true);
+    runtime.noteRemoteLoadScopeDenied.mockReset();
     runtime.remoteBackend.mockReset();
     runtime.setRendererEventSubscriptions.mockReset().mockImplementation((_id, _consumer, subscriptions) => subscriptions);
     runtime.clearRendererEventSubscriptions.mockReset();
@@ -163,6 +168,26 @@ describe("federation read-instance-load ipc", () => {
     expect(runtime.remoteBackend).not.toHaveBeenCalled();
   });
 
+  it("returns no load without calling remoteBackend when the peer cannot observe load status", async () => {
+    runtime.connectedPeerTargets.mockReturnValue([
+      {
+        target: { scope: "remote", instanceId: "pwr_v5" },
+        label: "Older v5 Peer",
+        capabilities: ["thread_navigation"],
+      },
+    ]);
+    runtime.canObserveRemoteLoadStatus.mockReturnValue(false);
+
+    await expect(
+      invokeReadInstanceLoad({ instanceId: "pwr_v5" }),
+    ).resolves.toEqual({});
+    expect(runtime.canObserveRemoteLoadStatus).toHaveBeenCalledWith({
+      scope: "remote",
+      instanceId: "pwr_v5",
+    });
+    expect(runtime.remoteBackend).not.toHaveBeenCalled();
+  });
+
   it("degrades a failed remote query to no load, never an error", async () => {
     runtime.connectedPeerTargets.mockReturnValue([
       {
@@ -180,6 +205,31 @@ describe("federation read-instance-load ipc", () => {
     await expect(
       invokeReadInstanceLoad({ instanceId: "pwr_slow" }),
     ).resolves.toEqual({});
+    expect(runtime.noteRemoteLoadScopeDenied).not.toHaveBeenCalled();
+  });
+
+  it("records scope and profile denials when a routed peer rejects load observation", async () => {
+    const peerTarget = { scope: "remote" as const, instanceId: "pwr_routed" };
+    runtime.connectedPeerTargets.mockReturnValue([
+      {
+        target: peerTarget,
+        label: "Routed Peer",
+        capabilities: ["thread_navigation"],
+      },
+    ]);
+    for (const code of [WireErrorCode.ERR_SCOPE_DENIED, WireErrorCode.ERR_PROFILE_UNSUPPORTED]) {
+      runtime.remoteBackend.mockReturnValueOnce({
+        getLoadStatus: async () => {
+          throw Object.assign(new Error(`PWF3 request failed (${code})`), { code });
+        },
+      });
+      await expect(
+        invokeReadInstanceLoad({ instanceId: "pwr_routed" }),
+      ).resolves.toEqual({});
+    }
+    expect(runtime.noteRemoteLoadScopeDenied).toHaveBeenCalledTimes(2);
+    expect(runtime.noteRemoteLoadScopeDenied).toHaveBeenNthCalledWith(1, peerTarget);
+    expect(runtime.noteRemoteLoadScopeDenied).toHaveBeenNthCalledWith(2, peerTarget);
   });
 
   it("rejects a malformed instance id before touching the runtime", async () => {

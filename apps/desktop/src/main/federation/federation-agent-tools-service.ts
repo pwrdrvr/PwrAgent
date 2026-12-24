@@ -88,6 +88,7 @@ import { CreatedThreadPublication } from "./turn-input-viewers";
 import { rememberBoundedMap } from "../bounded-map";
 import {
   getThreadToolsOwner,
+  isPwf3ObservationDeniedError,
   type ThreadToolsOwner,
 } from "./owner-access";
 
@@ -438,22 +439,31 @@ async function queryInstanceLoad(
   },
   instance: FederationInstanceDescriptor,
 ): Promise<FederationLoadStatus | undefined> {
+  if (instance.isLocal) {
+    try {
+      return await params.collectLoadStatus();
+    } catch (error) {
+      log.debug("instance load query failed", {
+        instanceId: instance.instanceId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return undefined;
+    }
+  }
+  const target: FederationRemoteTarget = { scope: "remote", instanceId: instance.instanceId };
   if (
-    !instance.isLocal
-    && (
-      instance.status !== "connected"
-      || !instance.capabilities.includes("thread_navigation")
-    )
+    instance.status !== "connected"
+    || !instance.capabilities.includes("thread_navigation")
+    || params.runtime.canObserveRemoteLoadStatus?.(target) === false
   ) {
     return undefined;
   }
   try {
-    return instance.isLocal
-      ? await params.collectLoadStatus()
-      : await params.runtime
-          .remoteBackend({ scope: "remote", instanceId: instance.instanceId })
-          .getLoadStatus();
+    return await params.runtime.remoteBackend(target).getLoadStatus();
   } catch (error) {
+    if (isPwf3ObservationDeniedError(error)) {
+      params.runtime.noteRemoteLoadScopeDenied?.(target);
+    }
     log.debug("instance load query failed", {
       instanceId: instance.instanceId,
       error: error instanceof Error ? error.message : String(error),

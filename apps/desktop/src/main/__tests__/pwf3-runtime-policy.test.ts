@@ -89,7 +89,7 @@ it.each([
         await Promise.resolve();
       } while (queue.length);
       const common = new Map(Array.from({ length: 13 }, (_, i) => [
-        i + 1, i === 1 ? (current ? 5 : 2) : [0, 6].includes(i) && current ? 2
+        i + 1, i === 1 ? (current ? 6 : 2) : [0, 6].includes(i) && current ? 2
           : i === 10 && current ? 3 : i === 12 ? (current ? 9 : scenario.startsWith("v1.6.33") ? 3 : 1) : 1,
       ] as const));
       for (const session of [client, server]) {

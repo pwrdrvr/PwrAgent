@@ -8,6 +8,7 @@ import { FederationCoordinator, type FederationProtocolEngine } from "./federati
 import type { FederationRemoteTarget, FederationTarget } from "@pwragent/shared/contracts/federation";
 
 export { federationEventClassForMethod, setFederationMessagingPlatformStatusReader } from "./federation-runtime";
+export { isPwf3ObservationDeniedError } from "./pwf3-viewer-observation-gate";
 
 // Structural ports preserve optional startup and runtime replacement. No proxy,
 // method copying or per-request allocation. Protocol controls stay in the adapter.
@@ -151,7 +152,7 @@ export type ProjectionOwner = Port<
 export const getProjectionOwner = (): ProjectionOwner => getDesktopFederationRuntime();
 
 export type FilesOwner = Port<
-  "pullMarkdownFile" | "pushFile" | "resolveTranscriptFiles"
+  "canAccessRemoteApplications" | "noteRemoteApplicationsScopeDenied" | "pullMarkdownFile" | "pushFile" | "resolveTranscriptFiles"
 > & Remote<
   "applicationWorkspaceExists" | "openApplication" | "readApplications"
 >;
@@ -203,8 +204,8 @@ export type HandoffOwner = Port<
 export const getHandoffOwner = (): HandoffOwner => getDesktopFederationRuntime();
 
 export type AdministrationOwner = Port<
-  "activity" | "clearRendererEventSubscriptions" | "connectedPeerTargets" | "diagnostics"
-  | "generateInvite" | "health" | "importInvite" | "loopbackListenPort"
+  "activity" | "canObserveRemoteLoadStatus" | "clearRendererEventSubscriptions" | "connectedPeerTargets" | "diagnostics"
+  | "generateInvite" | "health" | "importInvite" | "loopbackListenPort" | "noteRemoteLoadScopeDenied"
   | "readOutpostModelProxies" | "readRemoteOutpostHostPolicy" | "readRemoteThreadPinImpact"
   | "reconcileOutpostModelProxies" | "remoteProject" | "resetActivity" | "resetEnrollment"
   | "revokePeer" | "setCelestialIcon" | "setDetailedTrafficCapture" | "setEnabledForSession"
@@ -215,7 +216,9 @@ export type AdministrationOwner = Port<
 };
 export const getAdministrationOwner = (): AdministrationOwner => getDesktopFederationRuntime();
 
-export type ToolsOwner = Remote<
+export type ToolsOwner = Port<
+  "canObserveRemotePwrSnapStatus" | "noteRemotePwrSnapScopeDenied"
+> & Remote<
   "cancelScheduledThreadAction" | "createScheduledThreadAction"
   | "describeThreadMcpConnections" | "listMcpConnections" | "listScheduledThreadActions"
   | "readPwrSnapConnectionStatus" | "readThreadMcpConnections"
@@ -270,9 +273,9 @@ export type ThreadToolBackend = BackendPort<
 >;
 
 export type ThreadToolsOwner = Port<
-  "assertRemoteNavigationQueryProtocol" | "configureFederationObservability"
+  "assertRemoteNavigationQueryProtocol" | "canObserveRemoteLoadStatus" | "configureFederationObservability"
   | "connectedPeerTargets" | "handoffInstanceThread" | "health"
-  | "localFederationInstanceId" | "mountCreatedThreadOnTurnViewers" | "pushFile"
+  | "localFederationInstanceId" | "mountCreatedThreadOnTurnViewers" | "noteRemoteLoadScopeDenied" | "pushFile"
   | "readFederationTelemetry" | "remoteNavigationLaunchpadConfig"
   | "remoteNavigationQueryPage" | "remoteNavigationSelectedDetail"
   | "requireThreadFileRoute" | "threadServices"
