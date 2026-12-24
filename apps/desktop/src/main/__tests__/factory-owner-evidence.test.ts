@@ -819,6 +819,25 @@ function collector(fixture = forgeFixture()) {
   };
 }
 
+it("retires open inventory and selected evidence when the owner observes a merge during review enrichment", async () => {
+  const ports = collector();
+  const status = statusForSelected({ lifecycleState: "merged", headSha: headOid, checkState: "passing" }, 100_001);
+  let merged = false;
+  const result = await collectFactoryProject(request, {
+    ...ports,
+    liveStatus: (key) => merged ? status().get(key) : undefined,
+    readLocalPrStates: async () => {
+      merged = true;
+      return new Map();
+    },
+  });
+  expect(result.pullRequests.map((pr) => pr.number)).not.toContain(7);
+  expect(result.terminalPullRequestNumbers).toContain(7);
+  expect(result.mergedPullRequestHeads).toEqual([{ number: 7, headOid }]);
+  expect(result.selected?.kind).toBe("revision_changed");
+  expect(ports.github).toHaveBeenCalledTimes(1);
+});
+
 it("reads each listed PR's author, size, review decision and the rollup of its own head", async () => {
   const listed = (number: number, rollup: { oid: string; statusCheckRollup: { state: string } | null }, extra = {}) => ({
     ...pull(number), headRefOid: headOid, baseRefOid: baseOid, baseRef: { target: { oid: baseOid } },

@@ -246,7 +246,7 @@ export interface FactoryLocalItemsPorts {
   repositoryKey?: (projectKey: string) => string | undefined;
   /** Synchronous owner cache read after Git and base inspection have yielded. */
   currentPullRequests?: (thread: NavigationThreadSummary) => readonly PrSummary[];
-  hasOpenPullRequest?: (identity: { backend: AppServerBackendKind; threadId: string }, thread: NavigationThreadSummary) => boolean;
+  reconcilePublication?: (thread: NavigationThreadSummary) => boolean;
   /** Resolves real git HEAD OID for a local checkout (defaults to `git rev-parse HEAD`). */
   readHeadOid?: (cwd: string) => Promise<string | undefined> | string | undefined;
   git?: ThreadGitRunner;
@@ -544,14 +544,13 @@ export function threadHasOpenPr(thread: NavigationThreadSummary): boolean {
 /** Attachment provenance is per checkout. A shared Git object database or a
  * thread with several directories is not proof of publication in this one. */
 function checkoutPullRequests(
-  thread: NavigationThreadSummary,
-  projectRepo: string | undefined,
+  worktree: string,
+  repository: string | undefined,
   prs: readonly PrSummary[],
 ): PrSummary[] {
-  const dir = thread.linkedDirectories[0];
-  if (!dir || !prs.length) return [];
-  const cwd = normalizeWorktreePathForComparison(dir.worktreePath ?? dir.path);
-  const repo = normalizeCanonicalRepositoryKey(dir.repositoryKey ?? projectRepo ?? thread.primaryGitRepository ?? thread.gitOriginUrl);
+  if (!prs.length) return [];
+  const cwd = normalizeWorktreePathForComparison(worktree);
+  const repo = normalizeCanonicalRepositoryKey(repository);
   return prs.filter((pr) => {
     if (pr.linkedDirectoryPaths?.length
       && !pr.linkedDirectoryPaths.some((value) => normalizeWorktreePathForComparison(value) === cwd)) return false;
@@ -563,11 +562,32 @@ function sameBranch(pr: PrSummary, branch?: string): boolean {
   return !branch || branch === "HEAD" || !pr.headRefName || branch === pr.headRefName;
 }
 
+function openOnCheckout(pr: PrSummary, branch: string | undefined, head: string | undefined): boolean {
+  if (!isOpenPr(pr)) return false;
+  if ((!branch || branch === "HEAD") && pr.headSha && head) return pr.headSha.toLowerCase() === head.toLowerCase();
+  return sameBranch(pr, branch);
+}
+
 function mergedCheckout(pr: PrSummary, head: string | undefined): boolean {
-  if (!head || !isGitObjectId(head.toLowerCase())) return false;
+  const oid = head?.toLowerCase();
+  if (!oid || !isGitObjectId(oid)) return false;
   return (pr.lifecycleState ?? pr.state) === "merged"
-    && (pr.headSha?.toLowerCase() === head.toLowerCase()
-      || pr.commitShas?.some((oid) => oid.toLowerCase() === head.toLowerCase()) === true);
+    && (pr.headSha?.toLowerCase() === oid || pr.commitShas?.some((sha) => sha.toLowerCase() === oid) === true);
+}
+
+/** Recheck at launch admission as well as discovery. A PR can open and
+ * squash-merge while the checkout itself stays byte-for-byte identical. */
+export function assertFactoryLaunchUnpublished(
+  item: Pick<FactoryLocalItem, "worktreePath" | "branch" | "headOid">,
+  repository: string,
+  prs: readonly PrSummary[],
+  replay: boolean,
+): void {
+  const attached = checkoutPullRequests(item.worktreePath!, repository, prs);
+  if (attached.some((pr) => mergedCheckout(pr, item.headOid)
+    || (isOpenPr(pr) && (!replay || pr.headRefName !== item.branch || pr.headSha !== item.headOid)))) {
+    throw new Error("Factory publication changed. Refresh the branch and pull request.");
+  }
 }
 
 export function normalizeFactoryLocalProjectKey(
@@ -801,18 +821,21 @@ export async function collectFactoryLocalItems(
     primaryDir: NonNullable<NavigationThreadSummary["linkedDirectories"][number]>;
     isRemote: boolean;
     remoteInstanceId?: string;
+    attached: PrSummary[];
+    repository?: string;
   }> = [];
 
   for (const thread of threads) {
     const projectKey = normalizeFactoryLocalProjectKey(thread);
     const primaryDir = thread.linkedDirectories[0];
     if (!projectKey || !trackedSet.has(projectKey) || !primaryDir) continue;
-    const attached = checkoutPullRequests(thread, ports.repositoryKey?.(projectKey), thread.prs ?? []);
-    const hasOpenPr = ports.hasOpenPullRequest
-      ? ports.hasOpenPullRequest({ backend: thread.source, threadId: thread.id }, thread)
-      : attached.some((pr) => isOpenPr(pr) && sameBranch(pr, primaryDir.gitBranch));
+    const repository = primaryDir.repositoryKey ?? ports.repositoryKey?.(projectKey) ?? thread.primaryGitRepository ?? thread.gitOriginUrl;
+    const attached = checkoutPullRequests(primaryDir.worktreePath ?? primaryDir.path, repository, thread.prs ?? []);
     const federationTarget = thread.federation?.ref.target;
     const isRemote = federationTarget?.scope === "remote";
+    // A local branch in navigation can lag a switch or detach. Only the
+    // owner can resolve it against the live checkout below.
+    const hasOpenPr = isRemote && attached.some(isOpenPr);
     const remoteInstanceId = federationTarget?.scope === "remote" ? federationTarget.instanceId : undefined;
     const peerOnline = !isRemote || !thread.federation?.peerStatus || thread.federation.peerStatus === "connected";
     const agentRunning = peerOnline && (
@@ -822,7 +845,7 @@ export async function collectFactoryLocalItems(
       || thread.hasBackgroundTasks === true
     );
     const identity = { backend: thread.source, threadId: thread.id };
-    const mergedPr = !isRemote && !hasOpenPr && !agentRunning
+    const mergedPr = !isRemote && !agentRunning
       ? selectLatestMergedContinuationPr(attached)
       : undefined;
     const continuationRecord = !isRemote
@@ -831,7 +854,7 @@ export async function collectFactoryLocalItems(
     const continuationPlan = mergedPr
       ? summarizeThreadContinuationPlan(ports.listOpenThreadTodos?.(identity))
       : undefined;
-    const prelimContinuation = mergedPr && projectKey && trackedSet.has(projectKey)
+    const prelimContinuation = mergedPr
       ? evaluateFactoryPostMergeContinuation({
         mergedPr,
         hasOpenPr,
@@ -847,7 +870,7 @@ export async function collectFactoryLocalItems(
       })
       : undefined;
 
-    const checkDeliveryBase = !isRemote && projectKey && library.assignments[projectKey]?.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID
+    const checkDeliveryBase = !isRemote && library.assignments[projectKey]?.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID
       && ports.readDeliveryBaseBranch?.(projectKey) !== thread.gitWorkingState?.baseBranch;
     const eligible = isFactoryLocalThread(
       {
@@ -858,13 +881,13 @@ export async function collectFactoryLocalItems(
         agentRunning,
         hasGitDirectory: Boolean(primaryDir),
         hasOpenPr,
-        hasPendingContinuation: Boolean(prelimContinuation || checkDeliveryBase || (!isRemote && ports.isLocalOnly?.(projectKey ?? ""))),
+        hasPendingContinuation: Boolean(prelimContinuation || checkDeliveryBase || (!isRemote && ports.isLocalOnly?.(projectKey))),
         gitWorkingState: thread.gitWorkingState,
       },
       trackedSet,
     );
     if (!eligible) continue;
-    eligibleThreads.push({ thread, projectKey, primaryDir, isRemote, remoteInstanceId });
+    eligibleThreads.push({ thread, projectKey, primaryDir, isRemote, remoteInstanceId, attached, repository });
   }
 
   // Resolve real git HEAD OIDs for local checkouts in parallel (bounded concurrency),
@@ -904,10 +927,10 @@ export async function collectFactoryLocalItems(
     );
   }
 
-  const items: Array<{ item: FactoryLocalItem; thread: NavigationThreadSummary }> = [];
+  const items: Array<{ item: FactoryLocalItem; thread: NavigationThreadSummary; repository?: string }> = [];
   const localGitSummaries = new Map<string, Partial<FactoryLocalGitSummary>>();
 
-  for (const { thread, projectKey, primaryDir, isRemote, remoteInstanceId } of eligibleThreads) {
+  for (const { thread, projectKey, primaryDir, isRemote, remoteInstanceId, attached, repository } of eligibleThreads) {
     const identity = { backend: thread.source, threadId: thread.id };
     const peerOnline = !isRemote || !thread.federation?.peerStatus || thread.federation.peerStatus === "connected";
     const agentRunning = peerOnline && (
@@ -940,6 +963,8 @@ export async function collectFactoryLocalItems(
         ? gitState.baseTipCommit
         : review.headOid);
 
+    if (!isRemote && attached.some((pr) => openOnCheckout(pr, branch, headOid))
+      && !ports.reconcilePublication?.(thread)) continue;
     const late = effectiveWorkflow.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID && effectiveWorkflow.prMode === "late";
     const { steps, policyKey } = resolveFactoryLaunchPlan(
       projectKey, primaryDir.worktreePath ?? primaryDir.path, branch, baseBranch, library, effectiveWorkflow,
@@ -999,9 +1024,8 @@ export async function collectFactoryLocalItems(
     const continuationRecord = !isRemote
       ? ports.readContinuationRecord?.(thread.source, thread.id)
       : undefined;
-    const attached = checkoutPullRequests(thread, ports.repositoryKey?.(projectKey), thread.prs ?? []);
     const mergedPr = !isRemote && !agentRunning
-      ? selectLatestMergedContinuationPr(attached)
+      ? selectLatestMergedContinuationPr(attached.filter((pr) => sameBranch(pr, branch)))
       : undefined;
     const continuationPlan = mergedPr
       ? summarizeThreadContinuationPlan(ports.listOpenThreadTodos?.(identity))
@@ -1111,16 +1135,17 @@ export async function collectFactoryLocalItems(
       ...(continuation ? { continuation } : {}),
       ...(continuationRecord?.loopEnabled ? { continuationLoopEnabled: true } : {}),
     };
-    items.push({ item, thread });
+    items.push({ item, thread, repository });
   }
 
   // Check the entire batch after the last await. A merge or attachment can
   // arrive while another worktree is being inspected. Never treat a peer's
   // review head as a current checkout observation.
-  return items.flatMap(({ item, thread }) => {
+  return items.flatMap(({ item, thread, repository }) => {
     if (item.peer) return [item];
-    const prs = checkoutPullRequests(thread, item.repositoryKey, ports.currentPullRequests?.(thread) ?? thread.prs ?? []);
-    if (!ports.hasOpenPullRequest && prs.some((pr) => isOpenPr(pr) && sameBranch(pr, item.branch))) return [];
+    const prs = checkoutPullRequests(item.worktreePath!, repository, ports.currentPullRequests?.(thread) ?? thread.prs ?? []);
+    const open = prs.some((pr) => openOnCheckout(pr, item.branch, item.headOid));
+    if (open && !ports.reconcilePublication?.(thread)) return [];
     if (item.continuation) return [item];
     const landed = prs.some((pr) => mergedCheckout(pr, item.headOid) && sameBranch(pr, item.branch));
     if (landed && item.git.dirtyFiles + item.git.untrackedFiles === 0) return [];

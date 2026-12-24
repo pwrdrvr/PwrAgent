@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import type { NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
-import { collectFactoryLocalItems, type FactoryLocalItemsPorts } from "../factory/factory-local-threads";
+import { assertFactoryLaunchUnpublished, collectFactoryLocalItems, type FactoryLocalItemsPorts } from "../factory/factory-local-threads";
 
 const project = "directory:/src/PwrAgnt";
 const cwd = "/worktrees/expiry/PwrAgnt";
@@ -47,7 +47,7 @@ it("retires #5779 after squash as 341ce4106e even on a cold detached checkout wi
 });
 
 it("uses any matching merged attachment, without suppressing another checkout, repo, branch or dirty work", async () => {
-  const other = { ...merged, number: 5780, headSha: next, headRefName: "other", mergedAt: merged.mergedAt! + 1 };
+  const other = { ...merged, number: 5780, url: "https://github.com/pwrdrvr/PwrAgent/pull/5780", headSha: next, headRefName: "other", mergedAt: merged.mergedAt! + 1 };
   const unrelated = [
     { ...merged, repo: "other", url: "https://github.com/pwrdrvr/other/pull/5779" }, { ...merged, linkedDirectoryPaths: ["/src/PwrAgnt"] },
     { ...merged, headSha: head.slice(0, 7) }, { ...merged, headRefName: "other" },
@@ -56,6 +56,24 @@ it("uses any matching merged attachment, without suppressing another checkout, r
   for (const pr of unrelated) expect(await fixture([pr]).read()).toHaveLength(1);
   expect(await fixture([other, merged], branch, 1).read()).toHaveLength(1);
   expect(await fixture([merged, other]).read()).toHaveLength(0);
+});
+
+it.each([
+  ["open", "other", next, "", 1],
+  ["open", "(detached)", next, "", 1],
+  ["merged", "(detached)", head, "", 0],
+  ["merged", "(detached)", head, "? new-work.txt", 1],
+] as const)("observes %s with live %s at %s and changes '%s' despite stale navigation", async (lifecycleState, name, oid, changes, expected) => {
+  const { ports, read } = fixture([{ ...merged, lifecycleState }]);
+  delete ports.readHeadOid;
+  ports.git = async (path, args) => {
+    expect(path).toBe(cwd);
+    expect(args).toContain("status");
+    return `# branch.oid ${oid}\0# branch.head ${name}\0${changes}\0`;
+  };
+  const items = await read();
+  expect(items).toHaveLength(expected);
+  if (expected) expect(items[0]?.headOid).toBe(oid);
 });
 
 it("rechecks attachments when a merge arrives during Git inspection", async () => {
@@ -109,5 +127,16 @@ it("reads HEAD once per unique worktree for a batch of attached threads", async 
     const items = await read();
     expect(readHead).toHaveBeenCalledTimes(count / 2);
     expect(items).toHaveLength(0);
+  }
+});
+
+
+it("refuses automatic launch or publication replay if #5779 merged after discovery", async () => {
+  const { read } = fixture([]);
+  const [item] = await read();
+  const repository = "github.com/pwrdrvr/pwragent";
+  expect(() => assertFactoryLaunchUnpublished(item!, repository, [], false)).not.toThrow();
+  for (const replay of [true, false]) {
+    expect(() => assertFactoryLaunchUnpublished(item!, repository, [merged], replay)).toThrow(/publication changed/);
   }
 });
