@@ -4784,3 +4784,249 @@ it("shows the owner's own refusal and tries again on request", async () => {
   expect(native()[0].page).toBe("open");
   expect(sheet()).toBeNull();
 });
+
+it("never leaks raw pwr_ instance IDs, ID suffixes, or opaque project keys across mixed owners and updates live", async () => {
+  const peerAId = "pwr_10000001-aaaa-4bbb-8ccc-000000000001";
+  const peerBId = "pwr_10000002-aaaa-4bbb-8ccc-000000000002";
+  const devId = "pwr_11111111-2222-4333-8444-555555555555";
+  const localId = "pwr_aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+  const rawLeak = /pwr_[a-f0-9-]{8,}|000001|000002|555555|directory:|proj:|\/Users\//i;
+  let peerAName = peerAId; // Pre-fix/older gateway forwarding raw peerId as label.
+  let peerBName = undefined; // Pre-Tier2 / older gateway omitting owner name.
+  let devName = "Workstation A / dev";
+  let peerBProject = "directory:/Users/dev/work/beacon";
+  const buildMeta = () => tuple([
+    tuple(localId, "included"),
+    tuple(peerAId, "included", 7, peerAName, 7),
+    tuple(peerBId, "included", 7, peerBName, 7),
+    tuple(devId, "included", 7, devName, 7),
+  ], 90, localId, "Studio Mini");
+  const makeRow = (owner, id, title, project, time, state = "review") => {
+    const r = tuple(owner, tuple(id, undefined, undefined, title, undefined, 1, undefined, time)
+      .set(17, "codex").set(18, state).set(19, false));
+    if (project) r.get(2).set(20, project);
+    return r;
+  };
+  let rev = 0;
+  let seq = 0;
+  const rows = () => [
+    makeRow(peerAId, "t-spike", "Investigate telemetry spike", "atlas", 40, "running"),
+    makeRow(localId, "t-rel", "Release checklist", "cobalt", 30, "review"),
+    makeRow(peerBId, "t-pool", "Profile worker pool", peerBProject, 20, "review"),
+    makeRow(devId, "t-dev", "Profile-scoped work", "cobalt", 10, "review"),
+  ];
+  const follow = vi.fn((_cursor, listener) => listener.ready());
+  const routed = [];
+  const page = () => tuple(3, new Uint8Array(32).fill(rev), tuple(9, seq), undefined, undefined, rows()).set(10, buildMeta());
+  const { main, detailStatus, tick } = await phone({
+    label: "Studio Mini", page, followDashboard: follow,
+    configureViewer(viewer) {
+      viewer.routing = true;
+      viewer.actions = true;
+      viewer.scopes = 15;
+      viewer.navigation = 5;
+      const baseRead = viewer.read;
+      viewer.read = async (method, params, owner) => {
+        if (method === "collection.read" && !owner && params.get(1) === 1) return baseRead(method, params);
+        routed.push([method, owner, params]);
+        if (method === "collection.read" && params.get(1) === 2) {
+          return new Map([
+            [6, [tuple("proj:abc123", "directory:/Users/dev/work/private", "project"), tuple("proj:ok", "atlas", "project")]],
+            [10, tuple([tuple("codex", "Codex")], "codex")],
+          ]);
+        }
+        return tuple([tuple("m1", [tuple("m1", "assistant", "Output from " + owner, "message", 0)])], undefined, undefined, tuple(1, 0));
+      };
+    },
+  });
+
+  const text = main.textContent ?? "";
+  expect(text).not.toMatch(rawLeak);
+  expect(text).toContain("cobalt · Studio Mini");
+  expect(text).toContain("atlas · Other computer");
+  expect(text).toContain("Workstation A / dev");
+  for (const row of main.querySelectorAll(".thread")) {
+    expect(row.getAttribute("aria-label") ?? "").not.toMatch(rawLeak);
+  }
+
+  // Computers sheet & Projects drawer also stay free of opaque IDs.
+  document.body.classList.add("compact");
+  document.getElementById("status").click();
+  await tick();
+  expect(document.getElementById("computers-list").textContent).not.toMatch(rawLeak);
+  document.getElementById("close-computers").click();
+
+  document.getElementById("projects").click();
+  await tick();
+  expect(document.getElementById("project-list").textContent).not.toMatch(rawLeak);
+  expect(document.getElementById("project-list").textContent).toContain("atlas");
+  expect(document.getElementById("project-list").textContent).toContain("cobalt");
+  document.getElementById("close-drawer").click();
+
+  // New Thread sheet routes with exact opaque IDs while showing human labels.
+  document.getElementById("new-thread").click();
+  await tick();
+  const sheet = document.getElementById("new-thread-sheet");
+  const computerSelect = sheet.querySelector('select[aria-label="Computer"]');
+  expect([...computerSelect.options].map(o => o.text).join(" ")).not.toMatch(rawLeak);
+  expect([...computerSelect.options].map(o => o.value)).toContain(peerAId);
+  computerSelect.value = peerAId;
+  computerSelect.onchange();
+  await tick();
+  const projectSelect = sheet.querySelector('select[aria-label="Project"]');
+  expect([...projectSelect.options].map(o => o.text).join(" ")).not.toMatch(rawLeak);
+  expect([...projectSelect.options].map(o => o.value)).toContain("proj:abc123");
+  document.getElementById("close-new-thread").click();
+
+  // Opening the remote thread still routes using exact internal peerAId, and updates when real names arrive.
+  const spikeRow = [...main.querySelectorAll(".thread")].find(node => node.textContent.includes("Investigate telemetry spike"));
+  spikeRow.click();
+  await tick();
+  expect(routed.some(([method, owner, params]) => method === "thread.history" && owner === peerAId && params.get(1).get(1) === "t-spike")).toBe(true);
+  expect(detailStatus.textContent).not.toMatch(rawLeak);
+  expect(detailStatus.textContent).toContain("Other computer");
+
+  // Metadata arrives in a live dashboard batch: both open detail status and list update immediately.
+  peerAName = "Workstation A";
+  peerBName = "Workstation B";
+  peerBProject = "beacon";
+  rev++;
+  const nextSeq = seq + 1;
+  const order = rows().map(r => tuple(r.get(1), "codex", r.get(2).get(1)));
+  const change = tuple(new Uint8Array(32).fill(rev), order, rows(), buildMeta());
+  follow.mock.calls[0][1].batch(tuple(1, seq, nextSeq, [change], undefined, 9));
+  seq = nextSeq;
+  await tick();
+  expect(detailStatus.textContent).toContain("Workstation A");
+  expect(main.textContent).toContain("atlas · Workstation A");
+  expect(main.textContent).toContain("beacon · Workstation B");
+
+  // If a subsequent update temporarily omits peerAName (offline/older delta), retain the verified human name.
+  peerAName = undefined;
+  rev++;
+  const retainSeq = seq + 1;
+  const retainChange = tuple(new Uint8Array(32).fill(rev), order, rows(), buildMeta());
+  follow.mock.calls[0][1].batch(tuple(1, seq, retainSeq, [retainChange], undefined, 9));
+  seq = retainSeq;
+  await tick();
+  expect(main.textContent).toContain("atlas · Workstation A");
+  expect(main.textContent).not.toMatch(rawLeak);
+});
+
+it("never opens a neighbor thread during live reorders, touch retargeting, row removal, or out-of-order detail reads", async () => {
+  const peerAId = "pwr_10000001-aaaa-4bbb-8ccc-000000000001";
+  const localId = "pwr_aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+  const meta = tuple([tuple(localId, "included"), tuple(peerAId, "included", 7, "Workstation A", 7)], 90, localId, "Studio Mini");
+  const makeRow = (owner, id, title, project, time, state = "review") =>
+    tuple(owner, tuple(id, undefined, undefined, title, undefined, 1, undefined, time)
+      .set(17, "codex").set(18, state).set(19, false).set(20, project));
+  let currentRows = [
+    makeRow(localId, "same-id", "Release checklist", "cobalt", 30, "review"),
+    makeRow(peerAId, "same-id", "Investigate telemetry spike", "atlas", 20, "running"),
+    makeRow(localId, "below-id", "Pin onboarding proposal", "cobalt", 10, "review"),
+  ];
+  let rev = 0;
+  let seq = 0;
+  const follow = vi.fn((_cursor, listener) => listener.ready());
+  const pendingReads = [];
+  const routed = [];
+  const page = () => tuple(3, new Uint8Array(32).fill(rev), tuple(9, seq), undefined, undefined, currentRows).set(10, meta);
+  const { main, detail, detailTitle, tick } = await phone({
+    label: "Studio Mini", page, followDashboard: follow,
+    configureViewer(viewer) {
+      viewer.routing = true;
+      viewer.actions = true;
+      viewer.scopes = 7;
+      const baseRead = viewer.read;
+      viewer.read = async (method, params, owner) => {
+        if (method === "collection.read" && !owner && params.get(1) === 1 && params.get(2).get(1) === "gateway") {
+          return baseRead(method, params);
+        }
+        if (method === "collection.read" && !owner && params.get(2).get(1) === "exact") {
+          const key = params.get(2).get(3);
+          const match = currentRows.find(r => r.get(1) === localId && r.get(2).get(1) === key.get(1));
+          return new Map([[6, [tuple(key.get(1), undefined, undefined, String(match?.get(2).get(4) ?? "Thread")).set(17, key.get(2))]]]);
+        }
+        routed.push([method, owner, method === "thread.history" ? params.get(1).get(1) : undefined]);
+        if (method === "thread.history") {
+          const deferred = Promise.withResolvers();
+          pendingReads.push({ owner, threadId: params.get(1).get(1), deferred });
+          return deferred.promise;
+        }
+        return baseRead(method, params);
+      };
+    },
+  });
+
+  const findRow = title => [...main.querySelectorAll(".thread")].find(node => node.textContent.includes(title));
+  const spikeBefore = findRow("Investigate telemetry spike");
+  const aboveBefore = findRow("Release checklist");
+  expect(spikeBefore).toBeTruthy();
+
+  // 1. Live reorder arrives while finger is down on the middle row: DOM node stays stable and click opens the pressed row.
+  spikeBefore.dispatchEvent(new window.Event("pointerdown", { bubbles: true }));
+  currentRows = [
+    makeRow(localId, "below-id", "Pin onboarding proposal", "cobalt", 50, "review"),
+    makeRow(localId, "same-id", "Release checklist", "cobalt", 40, "review"),
+    makeRow(peerAId, "same-id", "Investigate telemetry spike", "atlas", 25, "running"),
+  ];
+  rev++;
+  const batch1 = tuple(new Uint8Array(32).fill(rev),
+    currentRows.map(r => tuple(r.get(1), "codex", r.get(2).get(1))), currentRows, meta);
+  follow.mock.calls[0][1].batch(tuple(1, seq, ++seq, [batch1], undefined, 9));
+  expect(spikeBefore.isConnected).toBe(true);
+  // Click lands on the pressed button: must open Investigate telemetry spike on peerAId, never a neighbor.
+  spikeBefore.dispatchEvent(new window.Event("pointerup", { bubbles: true }));
+  spikeBefore.click();
+  await tick();
+  expect(detailTitle.textContent).toBe("Investigate telemetry spike");
+  expect(routed.at(-1)).toEqual(["thread.history", peerAId, "same-id"]);
+  // Go back and verify deferred reorder was applied cleanly and kept the same button node in place.
+  document.getElementById("back").click();
+  await tick();
+  expect(findRow("Investigate telemetry spike")).toBe(spikeBefore);
+
+  // 2. Retargeted click: pointerdown on Investigate, click delivered to neighbor above -> MUST NOT open neighbor!
+  routed.length = 0;
+  spikeBefore.dispatchEvent(new window.Event("pointerdown", { bubbles: true }));
+  spikeBefore.dispatchEvent(new window.Event("pointerup", { bubbles: true }));
+  aboveBefore.click();
+  await tick();
+  expect(document.getElementById("detail").hidden).toBe(true);
+  expect(routed).toEqual([]);
+
+  // 3. Row disappears before click: clicking detached/vanished row never falls back to a neighbor.
+  const belowRow = findRow("Pin onboarding proposal");
+  currentRows = [
+    makeRow(localId, "same-id", "Release checklist", "cobalt", 60, "review"),
+    makeRow(peerAId, "same-id", "Investigate telemetry spike", "atlas", 25, "running"),
+  ];
+  rev++;
+  const batch2 = tuple(new Uint8Array(32).fill(rev),
+    currentRows.map(r => tuple(r.get(1), "codex", r.get(2).get(1))), currentRows, meta);
+  follow.mock.calls[0][1].batch(tuple(1, seq, ++seq, [batch2], undefined, 9));
+  belowRow.click();
+  await tick();
+  expect(document.getElementById("detail").hidden).toBe(true);
+  expect(routed).toEqual([]);
+
+  // 4. Out-of-order async detail reads (select A -> B, A resolves AFTER B): B stays rendered, A never overwrites B.
+  pendingReads.length = 0;
+  findRow("Investigate telemetry spike").click();
+  await tick();
+  const readA = pendingReads[0];
+  expect(readA.owner).toBe(peerAId);
+  document.getElementById("back").click();
+  await tick();
+  findRow("Release checklist").click();
+  await tick();
+  const readB = pendingReads[1];
+  expect(readB.owner).toBeUndefined();
+  readB.deferred.resolve(tuple([tuple("mb", [tuple("mb", "assistant", "Transcript for Release B", "message", 0)])], undefined, undefined, tuple(1, 0)));
+  await tick();
+  readA.deferred.resolve(tuple([tuple("ma", [tuple("ma", "assistant", "STALE Transcript for Telemetry A", "message", 0)])], undefined, undefined, tuple(1, 0)));
+  await tick();
+  expect(detailTitle.textContent).toBe("Release checklist");
+  expect(detail.textContent).toContain("Transcript for Release B");
+  expect(detail.textContent).not.toContain("STALE Transcript for Telemetry A");
+});

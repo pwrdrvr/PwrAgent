@@ -193,3 +193,26 @@ it("fits all 32 coverage entries at the 128-byte federation identity limit", asy
   expect(bytes.length + PWF3_HEADER_BYTES + 2).toBeLessThanOrEqual(256 * 1024);
   expect(decodeCollectionResponse(bytes)).toMatchObject({ ok: true, value: { items: [], metadata } });
 });
+
+it("omits raw pwr_ instance IDs and opaque labels from dashboard owner metadata on the wire", async () => {
+  const peerAId = "pwr_10000001-aaaa-4bbb-8ccc-000000000001";
+  const peerBId = "pwr_10000002-aaaa-4bbb-8ccc-000000000002";
+  const namedId = "pwr_11111111-2222-4333-8444-555555555555";
+  const { phone, peers, access, labels, read } = fixture("pwr_aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee");
+  phone.profiles.set(13, 5);
+  peers.set(peerAId, async () => page([10]));
+  peers.set(peerBId, async () => page([9]));
+  peers.set(namedId, async () => page([8]));
+  access.set(peerAId, 7);
+  access.set(peerBId, 7);
+  access.set(namedId, 7);
+  labels.set(peerAId, peerAId);
+  labels.set(peerBId, `${peerBId} (profile unknown)`);
+  labels.set(namedId, "Workstation A / dev");
+  const head = await read();
+  if (!head.ok || head.value.kind !== "Page" || !(head.value.metadata instanceof Map)) throw new Error("Expected page");
+  const entries = new Map((head.value.metadata.get(1) as Map<number, unknown>[]).map(entry => [entry.get(1), entry]));
+  expect(entries.get(peerAId)?.get(4)).toBeUndefined();
+  expect(entries.get(peerBId)?.get(4)).toBeUndefined();
+  expect(entries.get(namedId)?.get(4)).toBe("Workstation A / dev");
+});

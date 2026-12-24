@@ -7,6 +7,7 @@ import {
   formatDirectoryDisplayLabel,
   SCRATCH_WORKSPACE_LABEL,
 } from "@pwragent/shared/directory-navigation";
+import { isOpaqueIdentityLabel } from "@pwragent/shared/connect-display-labels";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import type { NavigationQueryIndex as Inventory } from "@pwragent/owner-core/navigation-query-projection";
 import { parsePullRequestReferenceUrl } from "../pr-status/forge-reference";
@@ -104,15 +105,30 @@ function projectLookup(index: Inventory): ProjectLookup {
   return lookup;
 }
 
+function safeProjectedProjectLabel(value: string | undefined, projectKey?: string): string | undefined {
+  if (!value) return undefined;
+  const trimmed = value.trim();
+  if (trimmed && /^(?:pwr_[a-z0-9_-]{8,}|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}|(?:directory|workspace|proj|project|pairing|remote|local|thread|session|instance|owner|peer|node|host):|(?:device|pair)-[A-Za-z0-9_-]{8,})/i.test(trimmed)) {
+    return undefined;
+  }
+  if (trimmed && /\bpwr_[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\b/i.test(trimmed)) return undefined;
+  if (projectKey && trimmed && trimmed.toLowerCase() === projectKey.trim().toLowerCase() && isOpaqueIdentityLabel(trimmed, projectKey)) {
+    return undefined;
+  }
+  return value;
+}
+
 function resolveProjectLabel(thread: NavigationThreadSummary, index: Inventory): string | undefined {
-  if (thread.checkoutProject?.label) return thread.checkoutProject.label;
+  const cleanCheckout = safeProjectedProjectLabel(thread.checkoutProject?.label, thread.checkoutProject?.key);
+  if (cleanCheckout) return cleanCheckout;
   const lookup = index.directories?.length ? projectLookup(index) : undefined;
   if (lookup) {
     const threadKey = buildThreadIdentityKey(thread.source, thread.id);
     const ownerLabel = lookup.workspaceByThreadKey.get(threadKey)
       ?? lookup.checkoutByThreadKey.get(threadKey)
       ?? lookup.directoryByThreadKey.get(threadKey);
-    if (ownerLabel) return ownerLabel;
+    const cleanOwner = safeProjectedProjectLabel(ownerLabel);
+    if (cleanOwner) return cleanOwner;
   }
   const primary = thread.linkedDirectories?.[0];
   if (!primary) return undefined;
@@ -120,9 +136,10 @@ function resolveProjectLabel(thread: NavigationThreadSummary, index: Inventory):
   if (lookup && classified.kind !== "workspace") {
     const aliased = lookup.caseProjects.get(classified.key)
       ?? lookup.foldedProjects.get(`directory:${canonicalizeNavigationPath(primary.path)}`);
-    if (aliased) return aliased;
+    const cleanAliased = safeProjectedProjectLabel(aliased, classified.key);
+    if (cleanAliased) return cleanAliased;
   }
-  return classified.label;
+  return safeProjectedProjectLabel(classified.label, classified.key);
 }
 
 export const inventoryScope = tuple("lens", "summary", tuple("inventory"));

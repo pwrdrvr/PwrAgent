@@ -14,7 +14,7 @@ import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { Pwf3PeerRole, Pwf3CollectionId, WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { Pwf3IdentityKeyStore } from "../federation/pwf3-identity-key-store";
 import type { ConnectRegistration } from "../federation/cloudflare-setup-storage";
-import { connectSessionShowsMismatch, disposeManagedConnect, getManagedConnect } from "../federation/connect-service";
+import { connectPeerDisplayLabels, connectSessionShowsMismatch, disposeManagedConnect, getManagedConnect } from "../federation/connect-service";
 import { ConnectReads } from "../federation/connect-reads";
 
 const deviceHeaders = { "x-pwragent-device": "1" };
@@ -27,6 +27,8 @@ const setup = {
 };
 const state = vi.hoisted(() => ({
   name: "Studio",
+  localId: "pwr_aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+  peers: [] as Array<{ target: { scope: "remote"; instanceId: string }; label: string; shortLabel?: string }>,
   omissions: [] as { label: string; reason: string }[],
   labels: vi.fn<(listener: () => void) => () => void>(() => () => {}),
   saved: undefined as ConnectRegistration | undefined,
@@ -40,6 +42,8 @@ vi.mock("../federation/federation-runtime", () => ({ getDesktopFederationRuntime
   connectBridge,
   connectGateway: () => (state.offline ? undefined : gateway),
   localFederationDisplayName: () => state.name,
+  localFederationInstanceId: () => state.localId,
+  connectedPeerTargets: () => state.peers,
   phoneOmissions: () => state.omissions,
   onPeerLabelsChanged: state.labels,
   onRemoteBackendEvent: () => () => {},
@@ -777,4 +781,33 @@ it("shows the mismatch note only for a paired phone's latest evidence while onli
   await fc.assert(fc.asyncProperty(fc.array(phoneStep, { minLength: 1, maxLength: 12 }), replayPhones), {
     numRuns: Number(process.env.MBT_RUNS ?? 5),
   });
+});
+
+it("prefers short peer labels and never exposes raw pwr_ instance IDs in Connect invite or dashboard labels", async () => {
+  await prepare();
+  const peerAId = "pwr_10000001-aaaa-4bbb-8ccc-000000000001";
+  const peerBId = "pwr_10000002-aaaa-4bbb-8ccc-000000000002";
+  const devId = "pwr_11111111-2222-4333-8444-555555555555";
+  state.name = state.localId;
+  state.peers = [
+    { target: { scope: "remote", instanceId: peerAId }, label: peerAId },
+    { target: { scope: "remote", instanceId: peerBId }, label: "Build-Laptop.local", shortLabel: "Workstation B" },
+    { target: { scope: "remote", instanceId: devId }, label: "Workstation A / dev" },
+  ];
+  try {
+    const labels = connectPeerDisplayLabels(state.peers);
+    expect(labels.has(peerAId)).toBe(false);
+    expect(labels.get(peerBId)).toBe("Workstation B");
+    expect(labels.get(devId)).toBe("Workstation A / dev");
+    const service = getManagedConnect();
+    await service.run({ action: "connect-gateway" });
+    await service.run({ action: "connect-pair" });
+    const inviteUrl = new URL(service.status.invite!.url);
+    expect(inviteUrl.searchParams.get("name")).toBe("Computer");
+    expect(inviteUrl.searchParams.get("name")).not.toContain("pwr_");
+    await disposeManagedConnect();
+  } finally {
+    state.name = "Studio";
+    state.peers = [];
+  }
 });
