@@ -5092,6 +5092,25 @@ it("does not block explicit user navigation during post-release hold and ignores
   await tick();
   expect(detailTitle.textContent).toBe("Release checklist");
   expect(routed).toEqual([{ owner: localId, id: "t-1" }]);
+
+  // 3. Holding pointer >600ms and releasing without clicking clears lastPressedKey so a later
+  // keyboard/VoiceOver click on another row works, and non-primary pointerup does not clear a primary hold.
+  document.getElementById("back").click();
+  await tick();
+  routed.length = 0;
+  const rowsAfterBack = [...main.querySelectorAll("button.thread")];
+  rowsAfterBack[0].dispatchEvent(new window.Event("pointerdown", { bubbles: true }));
+  const secondaryUp = new window.Event("pointerup", { bubbles: true });
+  Object.defineProperty(secondaryUp, "isPrimary", { value: false });
+  window.dispatchEvent(secondaryUp);
+  // Still held after non-primary pointerup: advancing past 600ms hold timeout then lifting primary clears lastPressedKey.
+  await tick(650);
+  window.dispatchEvent(new window.Event("pointerup", { bubbles: true }));
+  await tick(100);
+  rowsAfterBack[1].click();
+  await tick();
+  expect(detailTitle.textContent).toBe("Investigate telemetry spike");
+  expect(routed).toEqual([{ owner: peerAId, id: "t-2" }]);
 });
 
 it("disambiguates colliding remote computer names across paired gateways and avoids duplicate picker or sheet labels", async () => {
@@ -5154,6 +5173,30 @@ it("disambiguates colliding remote computer names across paired gateways and avo
   const sheetNames = [...document.querySelectorAll("#computers-list strong")].map(n => n.textContent ?? "");
   expect(sheetNames.join(" ")).not.toMatch(rawLeak);
   expect(new Set(sheetNames.map(t => t.toLowerCase())).size).toBe(sheetNames.length);
+  document.getElementById("close-computers").click();
+  await tick();
+
+  // Filter by remoteOnA (retained name "Build Box", colliding with paired Gateway B), then stop listing it
+  // in Gateway A's live batch: the retained filter entry in the computer picker must remain disambiguated.
+  picker.value = remoteOnA;
+  picker.onchange();
+  await tick();
+  const droppedMetaA = tuple([
+    tuple(localA, "included"),
+    tuple(unnamedOnA, "included", 7, undefined, 7),
+  ], 90, localA, "Studio Mini");
+  const droppedRowsA = [
+    row(localA, "t-a", "A thread", 40),
+    row(unnamedOnA, "t-ua", "UA thread", 25),
+  ];
+  const dropChange = tuple(new Uint8Array(32).fill(2),
+    droppedRowsA.map(r => tuple(r.get(1), "codex", r.get(2).get(1))), droppedRowsA, droppedMetaA);
+  follow.mock.calls[0][1].batch(tuple(1, 0, 1, [dropChange], undefined, 9));
+  await tick();
+  const afterDropTexts = [...picker.options].map(o => o.text);
+  expect(afterDropTexts.join(" ")).not.toMatch(rawLeak);
+  const afterDropFolded = afterDropTexts.map(t => t.toLowerCase());
+  expect(new Set(afterDropFolded).size).toBe(afterDropFolded.length);
 });
 
 it("scaling: single-row live dashboard updates mutate O(1) DOM row nodes independent of list size", async () => {

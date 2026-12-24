@@ -246,14 +246,32 @@ it("DST: interleaved peer reads, renames, opaque labels, and revocations never e
         { minLength: 1, maxLength: 6, size: "max" },
       ),
       async (scheduler, steps) => {
-        const { phone, peers, access, labels, read } = fixture(localId);
-        phone.profiles.set(13, 5);
+        vi.useFakeTimers();
+        const phone = {
+          authenticatedConnectIngress: true, peerRole: 1, profiles: new Map([[1, 3], [13, 5]]),
+          receiveScopes: 7n, refresh() {},
+        };
+        const local = vi.fn(async (_phone: Session, _cursor: Uint8Array | undefined, _signal: AbortSignal) => page([5, 2]));
+        const peers = new Map<string, (session: Session, n: number, cursor: Uint8Array | undefined, signal: AbortSignal) => Promise<Result>>();
+        const access = new Map<string, number>(), labels = new Map<string, string>();
+        let observedLabels = new Map<string, string>();
+        const dashboard = new ConnectDashboard({
+          local: () => localId,
+          owners: () => new Map(peers),
+          access: () => new Map(access),
+          labels: () => {
+            observedLabels = new Map(labels);
+            return observedLabels;
+          },
+        }, local);
+        const signal = new AbortController().signal;
         for (const [idx, id] of peerIds.entries()) {
           access.set(id, 7);
           labels.set(id, id);
           peers.set(id, () => scheduler.schedule(Promise.resolve(page([20 - idx]))));
         }
-        const pending = read();
+        const pending = dashboard.read(phone as unknown as Session,
+          { collection_id: Id.THREAD_LIST, scope_params: tuple("gateway", "summary"), page_limit: 2 }, signal, vi.fn());
         for (const step of steps) {
           const targetId = peerIds[step.peerIndex]!;
           scheduler.scheduleFunction(async () => {
@@ -274,7 +292,7 @@ it("DST: interleaved peer reads, renames, opaque labels, and revocations never e
           if (wireLabel !== undefined) {
             expect(typeof wireLabel).toBe("string");
             expect(isOpaqueIdentityLabel(String(wireLabel), id)).toBe(false);
-            expect(wireLabel).toBe(sanitizeMachineDisplayName(labels.get(id), { instanceId: id }));
+            expect(wireLabel).toBe(sanitizeMachineDisplayName(observedLabels.get(id), { instanceId: id }));
           }
         }
       },

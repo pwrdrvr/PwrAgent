@@ -258,7 +258,7 @@ function remoteName(host: Computer, id: string, owners?: Map<string, RemoteOwner
   return resolved.labels.get(id) ?? cache.resolve(id, owners.get(id)?.name, { known: true });
 }
 
-function resolveRemoteLabels(owners: Owner[], routes: ReturnType<typeof through<Owner>>) {
+function resolveRemoteLabels(owners: Owner[], routes: ReturnType<typeof through<Owner>>, extraRemoteId?: string) {
   const entries = [...routes.entries()]
     .filter(([id]) => !pairedWith(owners, id))
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
@@ -266,6 +266,17 @@ function resolveRemoteLabels(owners: Owner[], routes: ReturnType<typeof through<
       item: id,
       name: remoteCache(view.host).resolve(id, owner.name, { known: true }),
     }));
+  if (extraRemoteId && !routes.has(extraRemoteId) && !pairedWith(owners, extraRemoteId) && !owners.some(o => o.host.id === extraRemoteId)) {
+    let retained: string | undefined;
+    for (const owner of owners) {
+      retained = retainedRemoteNames.get(owner.host)?.get(extraRemoteId);
+      if (retained) break;
+    }
+    entries.push({
+      item: extraRemoteId,
+      name: retained ?? FALLBACK_UNKNOWN_MACHINE_LABEL,
+    });
+  }
   const reserved = ["All computers", ...owners.map(owner => displayName(owner.host))];
   return disambiguateMachineLabels(entries, reserved);
 }
@@ -748,8 +759,10 @@ function openDashboard(returnTo?: ReviewReturn) {
       flushDeferredRender();
     }, 600);
   };
-  const onListPointerUp = () => {
-    if (pressedRowKey === undefined) return;
+  const onListPointerUp = (event: Event) => {
+    const pointer = event as PointerEvent;
+    if (pointer.isPrimary === false) return;
+    if (pressedRowKey === undefined && lastPressedKey === undefined) return;
     clearTimeout(pressHoldTimer);
     pressHoldTimer = undefined;
     pressedRowKey = undefined;
@@ -1442,7 +1455,7 @@ function openDashboard(returnTo?: ReviewReturn) {
       if (!pairedWith(owners, id)) names.set(id, remoteLabels.get(id) ?? nameOf(view.host, id));
     }
     // Keep a chosen computer that its gateway stopped listing.
-    if (filter && !names.has(filter)) names.set(filter, nameOf(owners[0]!.host, filter));
+    if (filter && !names.has(filter)) names.set(filter, remoteLabels.get(filter) ?? nameOf(owners[0]!.host, filter));
     return [...names];
   }
 
@@ -1455,9 +1468,9 @@ function openDashboard(returnTo?: ReviewReturn) {
       return;
     }
     routes = through(owners);
-    remoteLabels = resolveRemoteLabels(owners, routes);
     // A computer that this phone paired with later filters by its own pairing.
     if (filter) filter = pairedWith(owners, filter)?.host.id ?? filter;
+    remoteLabels = resolveRemoteLabels(owners, routes, filter || undefined);
     for (const owner of owners) if (owner.window) owner.todoReads?.follow(owner.window);
     if (reviewView) {
       const { owner, viewer, item, key } = reviewView;
