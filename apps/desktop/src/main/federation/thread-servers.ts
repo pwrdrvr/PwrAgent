@@ -258,7 +258,8 @@ export class ThreadServers {
 
   async list(thread: ServiceThread): Promise<ThreadServer[]> {
     const { scanned } = this;
-    const servers = scanned && this.now() - scanned.at < THREAD_SERVER_SCAN_MS ? scanned.servers
+    const now = this.now();
+    const servers = scanned && scanned.at <= now && now - scanned.at < THREAD_SERVER_SCAN_MS ? scanned.servers
       : await this.scan() ?? this.scanned?.servers ?? [];
     return this.owned(servers, thread).map(({ serverId, port, command }) => ({ serverId, port, command }));
   }
@@ -283,8 +284,8 @@ export class ThreadServers {
       if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
     }
     const alive = this.options.alive ?? isProcessIdAlive;
-    const deadline = Date.now() + (this.options.stopWaitMs ?? STOP_WAIT_MS);
-    while (alive(server.pid) && Date.now() < deadline) await new Promise<void>((resolve) => { setTimeout(resolve, 50); });
+    const deadline = performance.now() + (this.options.stopWaitMs ?? STOP_WAIT_MS);
+    while (alive(server.pid) && performance.now() < deadline) await new Promise<void>((resolve) => { setTimeout(resolve, 50); });
     // A server may stop listening and take longer to exit.
     const still = await find().catch((error: unknown) => {
       if (alive(server.pid)) throw error;

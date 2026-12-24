@@ -318,6 +318,7 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
       instanceLabel: string;
       visiblePeers(): { id: string; label: string }[];
       broadcastPeerDirectory(): void;
+      publishRemotePtyStreamEvent(envelope: { method: string }, peer: string): boolean;
       retryHandoffNow: DesktopFederationRuntime["retryHandoffNow"];
       threadServices: DesktopFederationRuntime["threadServices"];
       remoteBackend: DesktopFederationRuntime["remoteBackend"];
@@ -796,6 +797,7 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
     const thread = { backend: "codex" as const, threadId: "thread_one" };
     const terminal = client.remotePty({ scope: "remote", instanceId: "gateway_one" });
     const events = vi.fn();
+    const legacyPty = vi.spyOn(client, "publishRemotePtyStreamEvent");
     const unsubscribe = client.onRemotePtyEvent(events);
     const { sessionId, snapshot } = await terminal.open({ ...thread, cols: 80, rows: 25 });
     const dataBase64 = Buffer.from("hello 雪").toString("base64");
@@ -847,6 +849,7 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
       for (let block = 0; block < 3; block++) mocks.emit(String(block).repeat(100 * 1024));
       mocks.exit();
       await expect(exited).resolves.toBe(300 * 1024);
+      expect(legacyPty.mock.calls.map(([envelope]) => envelope.method)).not.toContain("pty.output");
     }
     unsubscribe();
     const server = createServer(socket => socket.pipe(socket));

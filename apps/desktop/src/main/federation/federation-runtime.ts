@@ -1551,7 +1551,14 @@ type FactoryPeerHandler = {
 /** The thread whose ports a window shows. */
 type ServiceView = {
   viewId: string; instanceId: string; thread: ServiceThread;
-  /** The remote owner's last answer, or the one it still owes. It is undefined when the owner cannot tell. */
+};
+
+function serviceViewKey({ instanceId, thread }: ServiceView) {
+  return JSON.stringify([instanceId, thread.backend, thread.threadId]);
+}
+
+type ServiceDiscovery = {
+  views: number;
   servers?: {
     at: number; source: AbortSignal | FederationRpcEndpoint | undefined; abort: AbortController;
     found: Promise<ThreadServer[] | undefined>;
@@ -2388,22 +2395,13 @@ export class DesktopFederationRuntime {
     onStatusChanged: () => this.publishHealthChanged(),
   });
   private readonly serviceViews = new Map<number, ServiceView>();
+  private readonly serviceDiscovery = new Map<string, ServiceDiscovery>();
+  private readonly listCancellations = new Map<number, Set<() => void>>();
   private readonly pendingServiceLists = new Map<string, {
     source?: AbortSignal;
-    key: string;
-    instanceId: string;
-    thread: ServiceThread;
     abort: AbortController;
     promise: Promise<ThreadService[]>;
-    waiters: Set<{ windowId: number; viewId: string; cancel: () => void }>;
-  }>();
-  private readonly activeServiceLists = new Set<{
-    key: string;
-    instanceId: string;
-    thread: ServiceThread;
-    abort: AbortController;
-    promise: Promise<ThreadService[]>;
-    waiters: Set<{ windowId: number; viewId: string; cancel: () => void }>;
+    waiters: number;
   }>();
   private releaseWorktreeTerminalOwner?: () => void;
   private filePushReceiver?: FederationFilePushReceiver;
@@ -3088,16 +3086,13 @@ export class DesktopFederationRuntime {
     this.threadHandoffService = undefined;
     this.handoffFileReceipts.clear();
     this.messagingFileReceipts.clear();
-    for (const view of this.serviceViews.values()) view.servers?.abort.abort();
     this.serviceViews.clear();
-    for (const entry of [...this.activeServiceLists]) {
-      for (const waiter of [...entry.waiters]) {
-        entry.waiters.delete(waiter);
-        waiter.cancel();
-      }
-      entry.abort.abort(new Error("Federation runtime stopped."));
+    for (const discovery of this.serviceDiscovery.values()) discovery.servers?.abort.abort();
+    this.serviceDiscovery.clear();
+    for (const waiters of this.listCancellations.values()) {
+      for (const cancel of waiters) cancel();
     }
-    this.activeServiceLists.clear();
+    this.listCancellations.clear();
     this.pendingServiceLists.clear();
     this.serviceForwarder.dispose();
     this.services?.dispose();
@@ -4989,22 +4984,17 @@ export class DesktopFederationRuntime {
    * withdraws the port.
    */
   private leaveServiceView(windowId: number): void {
-    this.serviceViews.get(windowId)?.servers?.abort.abort();
+    const view = this.serviceViews.get(windowId);
+    if (!view) return;
     this.serviceViews.delete(windowId);
-    for (const entry of [...this.activeServiceLists]) {
-      for (const waiter of [...entry.waiters]) {
-        if (waiter.windowId !== windowId) continue;
-        entry.waiters.delete(waiter);
-        waiter.cancel();
-      }
-      if (entry.waiters.size === 0) {
-        this.activeServiceLists.delete(entry);
-        if (this.pendingServiceLists.get(entry.key) === entry) {
-          this.pendingServiceLists.delete(entry.key);
-        }
-        entry.abort.abort(new Error("Service viewer closed or changed thread."));
-      }
+    const key = serviceViewKey(view);
+    const discovery = this.serviceDiscovery.get(key);
+    if (discovery && --discovery.views === 0) {
+      this.serviceDiscovery.delete(key);
+      discovery.servers?.abort.abort();
     }
+    for (const cancel of this.listCancellations.get(windowId) ?? []) cancel();
+    this.listCancellations.delete(windowId);
   }
 
   private listRemoteThreadServices(
@@ -5013,7 +5003,6 @@ export class DesktopFederationRuntime {
     instanceId: string,
     thread: ServiceThread,
     windowId: number,
-    viewId: string,
   ): Promise<ThreadService[]> {
     const key = JSON.stringify([instanceId, thread.backend, thread.threadId]);
     let entry = this.pendingServiceLists.get(key);
@@ -5024,15 +5013,6 @@ export class DesktopFederationRuntime {
     }
     if (!entry) {
       const abort = new AbortController();
-      const created = {
-        source,
-        key,
-        instanceId,
-        thread,
-        abort,
-        promise: undefined as unknown as Promise<ThreadService[]>,
-        waiters: new Set<{ windowId: number; viewId: string; cancel: () => void }>(),
-      };
       const request = native
         ? listNativeThreadServices(native, thread, abort.signal)
         : rpc!.request<ThreadService[]>({
@@ -5048,45 +5028,35 @@ export class DesktopFederationRuntime {
         }
         return services;
       }).finally(() => {
-        this.activeServiceLists.delete(created);
         if (this.pendingServiceLists.get(key) === created) {
           this.pendingServiceLists.delete(key);
         }
       });
       // Prevent unhandled rejections if every waiter leaves before a mock or late RPC settles.
       void promise.catch(() => undefined);
-      created.promise = promise;
+      const created = { source, abort, promise, waiters: 0 };
       entry = created;
-      this.activeServiceLists.add(entry);
       this.pendingServiceLists.set(key, entry);
     }
     const shared = entry;
+    shared.waiters++;
+    const cancellations = this.listCancellations.get(windowId) ?? new Set<() => void>();
+    this.listCancellations.set(windowId, cancellations);
     return new Promise<ThreadService[]>((resolve, reject) => {
-      let settled = false;
-      const waiter = {
-        windowId,
-        viewId,
-        cancel: () => {
-          if (settled) return;
-          settled = true;
-          reject(new Error("Service viewer closed or changed thread."));
-        },
+      const cancel = () => {
+        if (--shared.waiters === 0) {
+          if (this.pendingServiceLists.get(key) === shared) this.pendingServiceLists.delete(key);
+          shared.abort.abort();
+        }
+        reject(new Error("Service viewer closed or changed thread."));
       };
-      shared.waiters.add(waiter);
-      shared.promise.then(
-        (services) => {
-          shared.waiters.delete(waiter);
-          if (settled) return;
-          settled = true;
-          resolve(services);
-        },
-        (error: unknown) => {
-          shared.waiters.delete(waiter);
-          if (settled) return;
-          settled = true;
-          reject(error);
-        },
-      );
+      cancellations.add(cancel);
+      shared.promise.then(resolve, reject).finally(() => {
+        cancellations.delete(cancel);
+        if (!cancellations.size && this.listCancellations.get(windowId) === cancellations) {
+          this.listCancellations.delete(windowId);
+        }
+      });
     });
   }
 
@@ -5112,9 +5082,15 @@ export class DesktopFederationRuntime {
       || previousView.instanceId !== instanceId || previousView.thread.backend !== thread.backend
       || previousView.thread.threadId !== thread.threadId)) {
       this.leaveServiceView(windowId);
-      this.serviceViews.set(windowId, { viewId: input.viewId, instanceId, thread });
+      const started = { viewId: input.viewId, instanceId, thread };
+      this.serviceViews.set(windowId, started);
+      const key = serviceViewKey(started);
+      const discovery = this.serviceDiscovery.get(key) ?? { views: 0 };
+      discovery.views++;
+      this.serviceDiscovery.set(key, discovery);
     }
     const view = this.serviceViews.get(windowId);
+    const discovery = view && this.serviceDiscovery.get(serviceViewKey(view));
     const isViewing = (): boolean => Boolean(
       view && view.viewId === input.viewId && view.instanceId === instanceId
       && view.thread.backend === thread.backend && view.thread.threadId === thread.threadId
@@ -5169,18 +5145,19 @@ export class DesktopFederationRuntime {
       } else {
         await this.threadServers.stop(thread, serverId, port!);
       }
-      if (view) {
-        view.servers?.abort.abort();
-        view.servers = undefined;
+      if (discovery) {
+        discovery.servers?.abort.abort();
+        discovery.servers = undefined;
       }
       assertViewing();
     }
-    const finding = view && (input.discover || input.action === "stop_server")
-      ? this.findThreadServers(view, rpc, native) : undefined;
+    const finding = view && discovery && (input.discover || input.action === "stop_server")
+      ? this.findThreadServers(view, discovery, rpc, native) : undefined;
+    const scan = discovery?.servers;
     let services: ThreadService[];
     try {
       services = native || rpc
-        ? await this.listRemoteThreadServices(rpc, native, instanceId, thread, windowId, input.viewId)
+        ? await this.listRemoteThreadServices(rpc, native, instanceId, thread, windowId)
         : await this.threadServices().list(thread);
     } catch (error) {
       if (input.action === "watch" && !isViewing()) {
@@ -5216,7 +5193,7 @@ export class DesktopFederationRuntime {
     const servers = finding && await finding;
     if (input.action === "watch" && !isViewing()) return { services: [], forwards: [], cancelled: true };
     assertViewing();
-    const found = servers && { servers };
+    const found = servers && scan === discovery?.servers && { servers };
     // Most threads have no ports; their viewers poll without reading
     // permissions or peers.
     if (!services.length && !servers?.length) return { services, forwards, ...found };
@@ -5253,20 +5230,22 @@ export class DesktopFederationRuntime {
   /** The viewed thread's running servers, or undefined when its owner cannot tell, or not yet. */
   private async findThreadServers(
     view: ServiceView,
+    discovery: ServiceDiscovery,
     rpc: FederationRpcEndpoint | undefined,
     native: ReturnType<ReturnType<typeof bindDesktopEngine>["client"]>,
   ): Promise<ThreadServer[] | undefined> {
     const source = native?.sessionSignal ?? rpc;
-    let asked = view.servers;
+    let asked = discovery.servers;
     // The owner scans no more often than this, so asking sooner learns nothing.
-    if ((native || rpc) && (!asked || asked.source !== source || Date.now() - asked.at >= THREAD_SERVER_SCAN_MS)) {
+    if ((native || rpc) && (!asked || asked.source !== source
+      || (Number.isFinite(asked.at) && (Date.now() < asked.at || Date.now() - asked.at >= THREAD_SERVER_SCAN_MS)))) {
       asked?.abort.abort();
       const abort = new AbortController();
       const found = native
         ? listNativeThreadServers(native, view.thread, AbortSignal.any([abort.signal, AbortSignal.timeout(SERVICE_LINK_TIMEOUT_MS)]))
           .catch(() => undefined) // Older owners can still list declared ports.
         : this.listRemoteThreadServers(view.thread, rpc!);
-      const next = asked = view.servers = { at: Infinity, source, abort, found };
+      const next = asked = discovery.servers = { at: Infinity, source, abort, found };
       void found.then(() => { next.at = Date.now(); });
     }
     let timer: NodeJS.Timeout | undefined;
@@ -5275,7 +5254,7 @@ export class DesktopFederationRuntime {
         native || rpc ? asked!.found : this.threadServers.list(view.thread),
         new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), FIND_SERVERS_WAIT_MS); }),
       ]);
-      if (asked !== view.servers || (native?.sessionSignal
+      if (asked !== discovery.servers || (native?.sessionSignal
         && !this.application?.serviceRouteActive(view.instanceId, native.sessionSignal))) return undefined;
       return servers;
     } finally {
@@ -7371,14 +7350,11 @@ export class DesktopFederationRuntime {
             inheritedOrigin: (actor, via) => actor !== via && this.authenticatesRelayedOrigin(actor, via) ? actor : undefined,
             permissions: () => this.receiverPermissions(),
             pty: () => this.ptyService,
-            output: (peer, sessionId, seq, bytes) => {
-              this.publishRemotePtyStreamEvent({
-                kind: "notification", method: FEDERATION_PTY_OUTPUT_METHOD, id: randomUUID(),
-                sourceInstanceId: peer, targetInstanceId: localInstanceId,
-                createdAt: Date.now(), protocolVersion: FEDERATION_PROTOCOL_VERSION,
-                params: { sessionId, seq, dataBase64: Buffer.from(bytes).toString("base64") },
-              }, peer);
-            },
+            output: (peerId, sessionId, seq, bytes) => this.emitRemotePtyEvent({
+              kind: "output", peerId,
+              params: { sessionId, seq, dataBase64: Buffer.from(bytes).toString("base64") },
+            }),
+            exited: (peerId, params) => this.emitRemotePtyEvent({ kind: "exit", peerId, params }),
             reattached: (peer, sessionId, snapshot) => this.emitRemotePtyEvent({
               kind: "output", peerId: peer, reattached: true,
               params: { sessionId, seq: snapshot.seq, dataBase64: "", snapshot },
@@ -8955,6 +8931,7 @@ export class DesktopFederationRuntime {
       && "sessionId" in params && typeof params.sessionId === "string") {
       this.application?.terminalExited(peerId, params.sessionId, "owner",
         "exitCode" in params && typeof params.exitCode === "number" ? params.exitCode : null);
+      if (this.application?.navigation(peerId) || this.application?.reader(peerId)) return true;
     }
     try {
       this.sendEnvelopeToTarget(peerId, {

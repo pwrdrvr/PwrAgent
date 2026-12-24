@@ -77,6 +77,7 @@ type Services = Omit<DesktopEngineServices, "launchpadAuthority">;
 type DesktopHost = Omit<Host, "domain" | "nativeScopes" | "historySearch" | "resources" | "routing" | "permissions"> & {
   routing: NonNullable<Host["routing"]>;
   permissions(): FederationReceiverPermissions & ReturnType<Host["permissions"]>;
+  exited?(peer: string, event: FederationPtyExitParams): void;
   routedThreadsVersion?(peer: string): number | undefined;
   draining?(): boolean;
   allowPeerAdmin?: (viewer: string, target: string) => boolean;
@@ -982,15 +983,36 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   const digests = new SubmissionDigests(join(host.originRoot, "outbound"));
   const terminalCatalogs = new WeakMap<Session, Map<string, string>>();
   const viewerTerminals = new Map<string, Set<string>>();
-  const trackViewerTerminal = (peer: string, sessionId: string) => {
+  const exitWatches = new Map<string, ReturnType<ReturnType<typeof desktopClient>["subscribeTerminal"]>>();
+  const trackViewerTerminal = (client: ReturnType<typeof desktopClient>, sessionId: string, lease: string) => {
+    const { peer } = client;
     let ids = viewerTerminals.get(peer);
     if (!ids) {
       ids = new Set();
       viewerTerminals.set(peer, ids);
     }
     ids.add(sessionId);
+    if (!host.exited) return;
+    const key = JSON.stringify([peer, sessionId]);
+    exitWatches.get(key)?.suspend();
+    // A short-lived shell may already be in the initial snapshot. The
+    // subscription and any replay belong only to this attachment.
+    const deliver = (state: TerminalState | undefined) => {
+      if (state?.state !== "exit" || state.sessionId !== sessionId || exitWatches.get(key) !== watch) return;
+      untrackViewerTerminal(peer, sessionId);
+      const settled = app.terminalExited(peer, sessionId, "viewer");
+      void Promise.resolve(settled).then(() => host.exited?.(peer, { sessionId, exitCode: state.exitCode ?? null }));
+    };
+    const watch = client.subscribeTerminal({ sessionId, lease }, deliver, () => {
+      if (exitWatches.get(key) === watch) exitWatches.delete(key);
+    });
+    exitWatches.set(key, watch);
+    void watch.resume().then(() => deliver(watch.current?.state));
   };
   const untrackViewerTerminal = (peer: string, sessionId: string) => {
+    const key = JSON.stringify([peer, sessionId]);
+    exitWatches.get(key)?.suspend();
+    exitWatches.delete(key);
     const ids = viewerTerminals.get(peer);
     if (!ids) return;
     ids.delete(sessionId);
@@ -1109,7 +1131,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
               || session.sessionId !== sessionId || session.lease !== lease || session.outputSeq > Number.MAX_SAFE_INTEGER) {
               throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
             }
-            if (status === "running") trackViewerTerminal(peer, sessionId);
+            if (status === "running") trackViewerTerminal(client, sessionId, session.lease);
             else untrackViewerTerminal(peer, sessionId);
             return { sessionId, cwd, shell, foregroundCommand, status, snapshot: {
               cols: session.columns, rows: session.rows, seq: Number(session.outputSeq), timestamp, truncated,
@@ -1152,7 +1174,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
             const { cwd, shell, foregroundCommand, status } = session;
             if (cwd === undefined || shell === undefined || timestamp === undefined || truncated === undefined
               || session.sessionId !== sessionId || session.outputSeq > Number.MAX_SAFE_INTEGER) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
-            if (status === "running") trackViewerTerminal(peer, sessionId);
+            if (status === "running") trackViewerTerminal(client, sessionId, session.lease);
             else untrackViewerTerminal(peer, sessionId);
             return { sessionId, cwd, shell, foregroundCommand, status, snapshot: {
               cols: session.columns, rows: session.rows, seq: Number(session.outputSeq), timestamp, truncated,
@@ -1249,6 +1271,8 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       });
     },
     dispose() {
+      for (const watch of exitWatches.values()) watch.suspend();
+      exitWatches.clear();
       viewerTerminals.clear();
       pending.clear();
       leaseTarget.disable();
@@ -1345,6 +1369,9 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
           if (!current) throw new CommandError(E.ERR_PEER_DISCONNECTED);
           const result = unwrap(await current.read({ tag: "pty.state", selector: scope }, 5000, signal));
           return { cursor: result.snapshot, state: result.typedState };
+        },
+        reinstalled(_previous, current) {
+          if (current.state === "exit") changed(current);
         },
         apply(state, batch) {
           for (const event of batch.events) changed(event);
