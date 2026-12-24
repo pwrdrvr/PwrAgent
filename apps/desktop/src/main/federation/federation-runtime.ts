@@ -27,7 +27,7 @@ import type {
   GetFederationTelemetryToolArgs,
 } from "@pwragent/shared/contracts/federation-tools";
 import type { TelemetryExportStatusRequest } from "@pwragent/shared/otlp-export";
-import { Pwf3LiveSessions } from "./pwf3-live-sessions";
+import { Pwf3LiveSessions, sessionPath } from "./pwf3-live-sessions";
 import { Pwf3ObservabilityHub, pwf3WireErrorName } from "./pwf3-observability";
 import { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
 import { bindDesktopEngine, desktopGatewayGrants, DesktopRemoteBackend, DesktopThreadServices } from "./pwf3-desktop-engine";
@@ -1574,6 +1574,12 @@ const FIND_SERVERS_WAIT_MS = 1500;
 
 /** Covers the owner's transcript search and its probe of the port. */
 const SERVICE_LINK_TIMEOUT_MS = 20_000;
+
+/** One read of what deciding a relayed route needs, for callers that decide many. */
+type PeerRouting = {
+  storedById: ReadonlyMap<FederationInstanceId, FederationPeerSummary>;
+  gatewayId: FederationInstanceId | undefined;
+};
 
 export class DesktopFederationRuntime {
   constructor(private readonly preferredEngine?: OwnerEngineProvider) {}
@@ -3340,6 +3346,13 @@ export class DesktopFederationRuntime {
 
   async health(): Promise<FederationHealthStatus> {
     const config = this.readRuntimeConfig();
+    // One read of the peer table answers every relayed row below. Health is
+    // polled, and a client can see its whole federation through one gateway.
+    let routing: PeerRouting | undefined;
+    const relayOf = (peerId: string) => {
+      routing ??= { storedById: this.safeListStoredPeersMap() ?? new Map(), gatewayId: this.configuredGatewayInstanceId() };
+      return this.nextHopPeerId(peerId, routing.storedById, routing.gatewayId);
+    };
     const health = buildFederationHealthStatus({
       config,
       // Transfer counters attach here and only here — visiblePeers()
@@ -3347,7 +3360,12 @@ export class DesktopFederationRuntime {
       // describe OUR socket with each peer, not facts about the peer.
       // Short names resolve here too: every instance reads its own copy
       // of the map, so they are never gossiped with the directory.
-      peers: this.visiblePeers().map(({ assignsLocalRole: _gossiped, ...peer }) => {
+      // A legacy directory row can carry any field, so drop every one that
+      // only this instance may state before adding what it observed itself.
+      peers: this.visiblePeers().map(({
+        assignsLocalRole: _role, viaPeerId: _via, transportProtocol: _protocol, transfer: _transfer,
+        pwf3Features: _features, pwf3Profiles: _profiles, shortLabel: _short, shortLabelSource: _source, ...peer
+      }) => {
         const transfer = this.transferLedger.snapshot(peer.id);
         const short = this.shortNames.shortNameFor(peer.id, peer.label);
         // Only what the peer told this instance directly; a gossiped
@@ -3360,13 +3378,15 @@ export class DesktopFederationRuntime {
           : peer.status === "connected" && direct
             ? ("legacy" as const)
             : undefined;
-        return transfer || short || assignsLocalRole || pwf3 || transportProtocol
+        const viaPeerId = !direct && peer.status === "connected" ? relayOf(peer.id) : undefined;
+        return transfer || short || assignsLocalRole || pwf3 || transportProtocol || viaPeerId
           ? {
               ...peer,
               ...(transfer ? { transfer } : {}),
               ...(short ? { shortLabel: short.shortLabel, shortLabelSource: short.source } : {}),
               ...(assignsLocalRole ? { assignsLocalRole } : {}),
               ...(transportProtocol ? { transportProtocol } : {}),
+              ...(viaPeerId ? { viaPeerId } : {}),
               ...(pwf3 ? { pwf3Features: pwf3.features, pwf3Profiles: pwf3.profiles } : {}),
             }
           : peer;
@@ -3434,9 +3454,12 @@ export class DesktopFederationRuntime {
       if (active.direction === "incoming" && !incomingPeers.has(active.peerId)
         && (!direct || direct.wireVersion === 3)) {
         incomingPeers.add(active.peerId);
+        const path = sessionPath(active);
         health.activeConnections.push({
           peerId: active.peerId,
           direction: "incoming",
+          ...active.ingress,
+          ...(path ? { path } : {}),
           protocol: "pwf3",
           pwf3Features: [...active.features],
         });
@@ -3444,10 +3467,15 @@ export class DesktopFederationRuntime {
     }
     if (this.client && this.gatewayInstanceId && this.gatewayUrl) {
       const outgoingPwf3 = this.pwf3Session && this.liveSessions.active.get(this.gatewayInstanceId);
+      // Read the session itself. Two computers that dial each other share one
+      // registry entry, and it can describe the incoming half.
+      const outgoing = this.client.wireVersion === 3 ? this.pwf3Session : undefined;
+      const path = outgoing && sessionPath({ path: outgoing.carrierPath, relayed: outgoing.relayed });
       health.activeConnections.push({
         peerId: this.gatewayInstanceId,
         direction: "outgoing",
         endpoint: this.gatewayUrl,
+        ...(path ? { path } : {}),
         protocol: this.client.wireVersion === 3 ? "pwf3" : "legacy",
         ...(outgoingPwf3 ? { pwf3Features: [...outgoingPwf3.features] } : {}),
       });
@@ -9265,17 +9293,18 @@ export class DesktopFederationRuntime {
 
   private nextHopPeerId(
     targetInstanceId: FederationInstanceId,
+    storedById?: ReadonlyMap<FederationInstanceId, FederationPeerSummary>,
+    gatewayInstanceId = this.configuredGatewayInstanceId(),
   ): FederationInstanceId | undefined {
-    if (targetInstanceId === this.localInstanceId || this.isPeerLocallyRevoked(targetInstanceId)) {
+    if (targetInstanceId === this.localInstanceId || this.isPeerLocallyRevoked(targetInstanceId, storedById)) {
       return undefined;
     }
-    const gatewayInstanceId = this.configuredGatewayInstanceId();
     const routedVia = this.remotePeerRoutes.get(targetInstanceId);
-    if (routedVia && routedVia !== targetInstanceId && !this.isPeerLocallyRevoked(routedVia)) {
+    if (routedVia && routedVia !== targetInstanceId && !this.isPeerLocallyRevoked(routedVia, storedById)) {
       const connection = this.router?.getConnection(routedVia);
       if (
         connection
-        && this.peerRole(routedVia) !== "contained"
+        && this.peerRole(routedVia, storedById) !== "contained"
         && (routedVia === gatewayInstanceId || connection.capabilities.includes("gateway_relay"))
       ) {
         return routedVia;
@@ -9320,10 +9349,10 @@ export class DesktopFederationRuntime {
     return false;
   }
 
-  private isAdvertisedPeerRouteLive(id: FederationInstanceId): boolean {
+  private isAdvertisedPeerRouteLive(id: FederationInstanceId, routing?: PeerRouting): boolean {
     if (!this.router) return true;
     if (this.syntheticPeerDirectorySources.has(id)) return true;
-    const gatewayId = this.gatewayInstanceId ?? this.configuredGatewayInstanceId();
+    const gatewayId = routing ? routing.gatewayId : this.configuredGatewayInstanceId();
     if (gatewayId && id === gatewayId) return false;
     const route = this.remotePeerRoutes.get(id);
     if (!route) {
@@ -9336,8 +9365,8 @@ export class DesktopFederationRuntime {
     if (route === id) return false;
     if (this.syntheticPeerDirectorySources.has(route)) return true;
     return (
-      !this.isPeerLocallyRevoked(route)
-      && this.peerRole(route) !== "contained"
+      !this.isPeerLocallyRevoked(route, routing?.storedById)
+      && this.peerRole(route, routing?.storedById) !== "contained"
       && Boolean(this.router.getConnection(route))
     );
   }
@@ -9347,13 +9376,14 @@ export class DesktopFederationRuntime {
     stored: FederationPeerSummary | undefined,
     advertised: FederationPeerSummary | undefined,
     direct: FederationRouterConnection | undefined,
+    routing?: PeerRouting,
   ): FederationPeerSummary | undefined {
     const transport = direct?.wireVersion === 3 ? this.liveSessions.active.get(id) : undefined;
     return this.directory.resolve(id, stored, advertised, direct, {
       self: !!advertised && this.remotePeerSources.get(id) === id,
       label: () => this.defaultPeerLabel(id),
       role: () => this.defaultPeerRole(id),
-      live: () => this.isAdvertisedPeerRouteLive(id),
+      live: () => this.isAdvertisedPeerRouteLive(id, routing),
       version: direct ? direct.wireVersion ?? FEDERATION_PROTOCOL_VERSION : undefined,
       connectedAt: transport?.connectedAt,
     });
@@ -9390,6 +9420,7 @@ export class DesktopFederationRuntime {
     for (const id of storedById.keys()) allIds.add(id);
     for (const id of directById.keys()) allIds.add(id);
 
+    const routing: PeerRouting = { storedById, gatewayId: this.configuredGatewayInstanceId() };
     const resolved: FederationPeerSummary[] = [];
     for (const id of allIds) {
       const peer = this.resolveEffectivePeer(
@@ -9397,6 +9428,7 @@ export class DesktopFederationRuntime {
         storedById.get(id),
         this.remotePeerDirectory.get(id),
         directById.get(id),
+        routing,
       );
       if (peer) resolved.push(peer);
     }

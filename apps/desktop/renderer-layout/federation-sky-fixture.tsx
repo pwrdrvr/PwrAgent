@@ -15,7 +15,7 @@ export type SkyBodyMeasure = {
   parts: Array<{ kind: string; rect: SkyRect; clipped: boolean }>;
 };
 
-export type SkyMeasure = { sky: SkyRect; sun: SkyRect; caption: SkyRect; bodies: SkyBodyMeasure[] };
+export type SkyMeasure = { sky: SkyRect; sun: SkyRect; caption: SkyRect; bodies: SkyBodyMeasure[]; card: SkyRect; chips: SkyRect[]; badges: SkyRect[] };
 
 declare global {
   interface Window {
@@ -36,12 +36,15 @@ const root = createRoot(document.getElementById("root")!);
 window.renderSky = (chips) => {
   flushSync(() => root.render(
     <div className="messaging-status-popover" style={{ position: "static", width: 420, padding: 16 }}>
-      <FederationStarMapPreview chips={chips} onOpen={() => {}} onOpenInstance={() => {}} />
+      <FederationStarMapPreview chips={chips} localLabel="Studio-MBP-M5-Max-Workstation / dev" onOpenAllMachines={() => {}} onOpen={() => {}} onOpenInstance={() => {}} />
     </div>));
   return {
     sky: rect(document.querySelector(".federation-sky")!),
     sun: rect(document.querySelector(".federation-sky__sun")!),
     caption: rect(document.querySelector(".federation-sky__caption")!),
+    card: rect(document.querySelector(".federation-sky-card")!),
+    chips: [...document.querySelectorAll(".federation-sky__chip")].map(rect),
+    badges: [...document.querySelectorAll(".federation-sky__chip .federation-route")].map(rect),
     bodies: [...document.querySelectorAll(".federation-sky__body")].map((body) => {
       const name = body.querySelector(".federation-sky__name")!;
       const parts = name.children.length ? [...name.children] : [name];

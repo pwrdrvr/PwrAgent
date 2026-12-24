@@ -1,6 +1,7 @@
+import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import type { FederationActiveConnection } from "@pwragent/shared/contracts/federation";
-import { federationTransportTag } from "./federation-transport";
+import { federationTransportTag, federationTransportTone } from "./federation-transport";
 
 const incoming = (remoteAddress: string): FederationActiveConnection =>
   ({ peerId: "peer", direction: "incoming", remoteAddress, localAddress: "192.168.1.10:47830" });
@@ -9,17 +10,18 @@ const outgoing = (endpoint: string): FederationActiveConnection =>
 
 describe("federationTransportTag", () => {
   it.each([
-    ["192.168.1.20:54321", "LAN"],
-    ["10.0.0.5:1", "LAN"],
-    ["172.20.1.1:1", "LAN"],
-    ["[fd00::2]:54322", "LAN"],
+    ["192.168.1.20:54321", "Direct LAN"],
+    ["10.0.0.5:1", "Direct LAN"],
+    ["172.20.1.1:1", "Direct LAN"],
+    ["[fd00::2]:54322", "Direct LAN"],
     ["100.101.7.22:51210", "Tailscale"],
     ["[fd7a:115c:a1e0::5]:1", "Tailscale"],
     ["127.0.0.1:61876", "Local"],
     ["[::1]:1", "Local"],
     ["[::ffff:127.0.0.1]:1", "Local"],
-    ["203.0.113.7:443", "Direct"],
-    ["100.128.0.1:1", "Direct"],
+    ["203.0.113.7:443", "Direct WAN"],
+    ["100.128.0.1:1", "Direct WAN"],
+    ["[2606:4700::1]:443", "Direct WAN"],
   ])("tags an incoming socket from %s as %s", (address, tag) => {
     expect(federationTransportTag(incoming(address))).toBe(tag);
   });
@@ -35,12 +37,50 @@ describe("federationTransportTag", () => {
 
   it.each([
     ["ws://gateway.example.ts.net:47830", "Tailscale"],
-    ["ws://192.168.1.20:47830", "LAN"],
-    ["ws://studio.local:47830", "LAN"],
-    ["wss://fed.example.net", "Direct"],
+    ["ws://192.168.1.20:47830", "Direct LAN"],
+    ["ws://studio.local:47830", "Direct LAN"],
+    ["wss://fed.example.net", "WAN"],
+    ["ssh://studio.local", "SSH"],
     ["ws://[fd7a:115c:a1e0::1]:47830", "Tailscale"],
-    ["not a url", "Direct"],
+    ["not a url", "Connected"],
+    ["ws://[::ffff:192.168.1.20]:47830", "Direct LAN"],
+    ["ws://[::ffff:252.0.0.0]:47830", "Direct WAN"],
+    ["ws://[fe90::1]:47830", "Direct LAN"],
+    ["ws://studio.local.:47830", "Direct LAN"],
+    ["ws://gateway.example.ts.net.:47830", "Tailscale"],
+    ["ws://app.localhost:47830", "Local"],
+    ["ws://studio:47830", "Connected"],
   ])("tags an outgoing connection to %s as %s", (endpoint, tag) => {
     expect(federationTransportTag(outgoing(endpoint))).toBe(tag);
+  });
+
+  // The first socket is only how the two found each other. Its address says
+  // nothing about the carrier in use, in either direction.
+  it.each([
+    [{ kind: "direct-lan" }, "Direct LAN", "direct"],
+    [{ kind: "direct-wan" }, "Direct WAN", "direct"],
+    [{ kind: "direct-lan", vpn: true }, "Direct VPN", "direct"],
+    [{ kind: "direct-wan", vpn: true }, "Direct VPN", "direct"],
+    [{ kind: "turn-udp" }, "Relay UDP", "relay"],
+    [{ kind: "connect-relay" }, "Relay TCP", "relay"],
+  ] as const)("trusts a reported path %o over every address", (path, tag, tone) => {
+    for (const connection of [
+      incoming("192.168.1.20:1"), { ...incoming("127.0.0.1:1"), via: "cloudflare-tunnel" as const },
+      outgoing("pwrdrvr-connect://gateway"), outgoing("ws://gateway.example.ts.net:47830"),
+    ]) expect(federationTransportTag({ ...connection, path })).toBe(tag);
+    expect(federationTransportTone(tag)).toBe(tone);
+  });
+
+  it("gives an IPv4 address one route, however it is written and whoever dialed", () => {
+    fc.assert(fc.property(fc.ipV4(), (ip) => {
+      const tags = [incoming(`${ip}:1`), incoming(`[::ffff:${ip}]:1`), outgoing(`ws://${ip}:1`), outgoing(`ws://[::ffff:${ip}]:1`)]
+        .map(federationTransportTag);
+      expect(tags).toEqual(tags.map(() => tags[0]));
+    }), { numRuns: 100 });
+  });
+
+  it("claims no route it has no evidence for", () => {
+    expect(federationTransportTag({ peerId: "peer", direction: "incoming" })).toBe("Connected");
+    expect(federationTransportTag(outgoing("pwrdrvr-connect://gateway"))).toBe("Connected");
   });
 });

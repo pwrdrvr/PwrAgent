@@ -755,6 +755,14 @@ topologyTest("keeps authenticated links visible across telemetry loss and reconn
   await wait(async () => expect((await state("B")).pwf3).toBe(ids.A));
   await wait(check);
   expect((await health("B")).peers.find(p => p.id === ids.C)?.transportProtocol).toBeUndefined();
+  // The directory that says who relays arrives after the link itself.
+  await wait(async () => expect((await health("B")).peers.find(p => p.id === ids.C)?.viaPeerId).toBe(ids.A));
+  // A named relay is always a direct connection, and a direct peer names none.
+  for (const name of ["A", "B"] as const) {
+    const { activeConnections, peers } = await health(name);
+    const linked = new Set(activeConnections?.map(c => c.peerId));
+    for (const peer of peers) if (peer.viaPeerId) expect([linked.has(peer.viaPeerId), linked.has(peer.id)]).toEqual([true, false]);
+  }
   await replace("C", ports.C, "force_legacy");
   await wait(async () => {
     const links = (await health("A")).activeConnections;

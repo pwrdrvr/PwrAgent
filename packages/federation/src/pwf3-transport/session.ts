@@ -10,6 +10,7 @@ import * as crypto from "../pwf3-crypto/index";
 import { decodeCbor, encodeCbor } from "../pwf3/cbor";
 import { Pwf3Codec, decodeWireError, encodeWireError, type Pwf3Frame } from "../pwf3/codec";
 import { collectionRule } from "../pwf3-navigation/policy";
+import type { FederationIngress } from "../ingress";
 import { ConsumedCredit, Credit, flow, Mux, protocol, receivePauseBytes, reverseRelay, unwrap } from "./mux";
 
 type Keys = ReturnType<ReturnType<typeof crypto.initiate>["accept"]>["session"];
@@ -17,6 +18,10 @@ export interface Port {
   write(bytes: Buffer, done: () => void): void;
   /** Present when the carrier authenticates the peer and encrypts frames itself. */
   frames?: FramePort;
+  /** Frames cross the Connect service's relay instead of a socket between the two peers. */
+  relayed?: true;
+  /** The socket an incoming session arrived on. */
+  ingress?: FederationIngress;
   pause(): void;
   resume(): void;
   close(code: E): void;
@@ -32,6 +37,8 @@ export interface FramePort {
 
 export interface CarrierPath {
   kind: "direct-lan" | "direct-wan" | "turn-udp";
+  /** The direct path leaves through a VPN tunnel interface. */
+  vpn?: boolean;
   rttMs: number;
   changes: number;
 }
@@ -800,6 +807,14 @@ export class Session {
 
   get carrierPath() {
     return this.port.frames?.path?.();
+  }
+
+  get relayed() {
+    return this.port.relayed ?? false;
+  }
+
+  get ingress() {
+    return this.port.ingress;
   }
 
   /** A carrier lane drained and can accept queued frames again. */

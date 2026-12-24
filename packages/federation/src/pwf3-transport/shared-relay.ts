@@ -206,6 +206,7 @@ export function openRelay(join: RelayJoin, options: RelayOptions, signal: AbortS
     };
     const begin = () => {
       session = new Session({
+        relayed: true,
         write(bytes, done) {
           const send = () => {
             if (reason) return;

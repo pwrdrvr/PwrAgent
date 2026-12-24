@@ -1,6 +1,7 @@
 import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import { WebSocketServer } from "ws";
+import { describeIngress } from "../ingress";
 import { pairingHttp, type PairingPolicy } from "./pairing-http";
 import { acceptUpgrades, offersUpgrade, type QuicOptions } from "../pwf3-quic/upgrade";
 import type { Options, Session } from "./session";
@@ -42,7 +43,7 @@ export function createRoutes(config: GatewayOptions) {
       return;
     }
     sockets.handleUpgrade(request, socket, head, ws => {
-      track(bindSocket(ws, accepting));
+      track(bindSocket(ws, accepting, undefined, describeIngress(request)));
     });
   }
   const unsubscribe = config.subscribePins(() => {

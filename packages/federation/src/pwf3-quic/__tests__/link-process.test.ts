@@ -89,10 +89,11 @@ it.each([["the fixture", command, false], ...(real ? [["real QUIC", () => [real]
     await expect(dial.stats()).rejects.toThrow();
   });
 
-it("reports a path change without closing the session", async () => {
-  const [dial] = await open();
+it.each([[undefined, undefined], ["vpn", true]])("reports a path change without closing the session (%s)", async (fault, vpn) => {
+  const [dial] = await open([fault]);
   if (dial!.status === "rejected") throw dial!.reason;
   await vi.waitFor(() => expect(dial!.value.path.changes).toBe(1));
+  expect(dial!.value.path.vpn).toBe(vpn);
   dial!.value.close();
   await dial!.value.closed;
 });
