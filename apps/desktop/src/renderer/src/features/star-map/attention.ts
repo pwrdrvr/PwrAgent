@@ -60,6 +60,7 @@ export function threadAttentionCategories(
     prs: thread.prs,
     gitWorkingState: thread.gitWorkingState,
     branch: thread.observedGitBranch ?? thread.gitBranch,
+    repositoryKey: thread.primaryGitRepository,
   }) > 0) {
     categories.push("unpushed");
   }

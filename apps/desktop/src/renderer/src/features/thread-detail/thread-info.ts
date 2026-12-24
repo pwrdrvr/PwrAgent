@@ -322,6 +322,7 @@ export function threadInfoRowFacts(
     prs,
     gitWorkingState: git,
     branch: thread.observedGitBranch?.trim() || thread.gitBranch?.trim(),
+    repositoryKey: thread.primaryGitRepository ?? primary?.repositoryKey,
   });
   const ahead = landedPr ? 0 : (git?.baseAheadCommitCount ?? 0);
   const behind = landedPr ? 0 : (git?.baseBehindCommitCount ?? 0);

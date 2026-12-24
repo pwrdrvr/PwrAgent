@@ -199,6 +199,7 @@ import {
 import { listingDiagnostics } from "../diagnostics/listing-diagnostics";
 import { joinConcurrent } from "../../shared/concurrent-work";
 import {
+  mergedPrCommitShas,
   openPrBaseHints,
   publishedPrCommitShas,
   type OpenPrBaseHint,
@@ -21409,7 +21410,7 @@ export class DesktopBackendRegistry {
     return result;
   }
 
-  private async readThreadPublishedPrCommitShas(identity: {
+  private async readThreadMergedPrCommitShas(identity: {
     backend: AppServerBackendKind;
     threadId: string;
   }): Promise<string[]> {
@@ -21427,7 +21428,7 @@ export class DesktopBackendRegistry {
         });
       }
     }
-    return publishedPrCommitShas(canonicalPrs);
+    return mergedPrCommitShas(canonicalPrs);
   }
 
   async readThreadCommitPushPlan(
@@ -21436,7 +21437,7 @@ export class DesktopBackendRegistry {
     const cwd = await this.threadWorkspaceService.resolveThreadPrimaryCheckout(request);
     if (!cwd) return { ok: false, reason: "no_checkout", message: THREAD_GIT_NO_CHECKOUT_MESSAGE };
     try {
-      const acceptedPushedCommitShas = await this.readThreadPublishedPrCommitShas({
+      const acceptedPushedCommitShas = await this.readThreadMergedPrCommitShas({
         backend: request.backend,
         threadId: request.threadId,
       });
@@ -21490,7 +21491,7 @@ export class DesktopBackendRegistry {
    */
   async commitAndPushThread(request: CommitAndPushThreadRequest): Promise<CommitAndPushThreadResponse> {
     const identity = { backend: request.backend, threadId: request.threadId };
-    const acceptedPushedCommitShas = await this.readThreadPublishedPrCommitShas(identity);
+    const acceptedPushedCommitShas = await this.readThreadMergedPrCommitShas(identity);
     const result = await this.threadWorkspaceService.withIdleThreadCheckout(identity, async (cwd) =>
       await commitAndPushCheckout(defaultThreadGitRunner, cwd, {
         message: typeof request.message === "string" ? request.message : "",

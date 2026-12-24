@@ -823,6 +823,7 @@ function bindGit(options: DesktopDomainOptions, reads: Partial<OwnerQueries>) {
         prs: row.prs,
         gitWorkingState: state,
         branch: currentBranch,
+        repositoryKey: link.repositoryKey ?? row.primaryGitRepository,
       }));
       const gitStatus = {
         ...workspace?.gitStatus,

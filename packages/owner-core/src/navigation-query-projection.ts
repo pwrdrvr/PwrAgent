@@ -1464,6 +1464,7 @@ function countsForThreads(
         addNavigationThreadGitCounts(threadGitStates, thread.gitWorkingState, {
           prs: thread.prs,
           branch: thread.observedGitBranch ?? thread.gitBranch,
+          repositoryKey: thread.primaryGitRepository,
         });
       }
     }

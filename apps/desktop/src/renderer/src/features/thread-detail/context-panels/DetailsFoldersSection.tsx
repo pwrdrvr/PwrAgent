@@ -459,8 +459,9 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
       prs: targetPrs,
       gitWorkingState: workingState,
       branch,
+      repositoryKey: gitTarget?.repositoryKey ?? props.thread.primaryGitRepository,
     }),
-    [branch, targetPrs, workingState],
+    [branch, gitTarget?.repositoryKey, props.thread.primaryGitRepository, targetPrs, workingState],
   );
   // The owner's dirtyFiles already counts untracked files.
   const changedFiles = workingState?.dirtyFiles ?? 0;
@@ -738,7 +739,8 @@ function WorkingStateMeta(props: {
   const { state, landed } = props;
   const ahead = landed ? 0 : (state.baseAheadCommitCount ?? 0);
   const dirty = state.dirtyAdditions > 0 || state.dirtyDeletions > 0;
-  if (!dirty && ahead === 0 && state.untrackedFiles === 0) {
+  const changedCount = Math.max(state.dirtyFiles, state.untrackedFiles);
+  if (!dirty && ahead === 0 && changedCount === 0) {
     return <span className="details-row__meta">{landed ? "merged" : "clean"}</span>;
   }
   return (
@@ -749,8 +751,10 @@ function WorkingStateMeta(props: {
           {" "}
           <span className="details-row__del">−{state.dirtyDeletions}</span>
         </span>
+      ) : changedCount > 0 ? (
+        <span>{changedCount} changed</span>
       ) : null}
-      {ahead > 0 ? <span>{dirty ? " · " : ""}{ahead} ahead</span> : null}
+      {ahead > 0 ? <span>{dirty || changedCount > 0 ? " · " : ""}{ahead} ahead</span> : null}
     </span>
   );
 }

@@ -17,6 +17,11 @@ export type ResolveLandedPullRequestInput = {
   gitWorkingState?: LandedPullRequestGitState | null;
   /** Current checkout branch name (from `observedGitBranch` or `gitBranch`). */
   branch?: string | null;
+  /**
+   * Canonical `host/owner/repo` of this checkout when `gitWorkingState.baseRepository`
+   * is absent (for example, a local-only base ref in a multi-folder thread).
+   */
+  repositoryKey?: string | null;
 };
 
 function normalizeCommitSha(value: string | null | undefined): string | undefined {
@@ -135,12 +140,11 @@ export function resolveLandedPullRequest(
 
   const headCommit = normalizeCommitSha(git.headCommit);
   const branch = normalizeBranchName(input.branch);
-  const baseRepository = normalizeRepoKey(git.baseRepository);
+  const effectiveRepository = normalizeRepoKey(git.baseRepository)
+    ?? normalizeRepoKey(input.repositoryKey);
 
-  if (prs.some((pr) => isOpenPullRequestOnCheckout(pr, headCommit, branch, baseRepository))) {
-    return undefined;
-  }
-
+  // Scan merged PR candidates first: active threads with only open PRs take
+  // zero URL parses and zero open-PR checks.
   let best: LandedCandidate | undefined;
   for (const pr of prs) {
     if (!isMergedPullRequest(pr)) continue;
@@ -158,7 +162,7 @@ export function resolveLandedPullRequest(
       && (git.unpushedCommits ?? 0) === 0
       && branch !== undefined
       && normalizeBranchName(pr.headRefName) === branch
-      && prMatchesBaseRepository(pr, baseRepository)
+      && prMatchesBaseRepository(pr, effectiveRepository)
     ) {
       // Fallback for regular/fast-forward merges when `headCommit` or
       // `pr.headSha` is absent from an older cached snapshot.
@@ -176,7 +180,12 @@ export function resolveLandedPullRequest(
       best = { pr, matchRank, mergedAt };
     }
   }
-  return best?.pr;
+  if (!best) return undefined;
+
+  if (prs.some((pr) => isOpenPullRequestOnCheckout(pr, headCommit, branch, effectiveRepository))) {
+    return undefined;
+  }
+  return best.pr;
 }
 
 /**
@@ -187,8 +196,9 @@ export function resolveLandedPullRequest(
 export function effectiveUnpushedCommitCount(
   input: ResolveLandedPullRequestInput,
 ): number {
-  if (resolveLandedPullRequest(input)) return 0;
-  return input.gitWorkingState?.unpushedCommits ?? 0;
+  const raw = input.gitWorkingState?.unpushedCommits ?? 0;
+  if (raw <= 0) return raw;
+  return resolveLandedPullRequest(input) ? 0 : raw;
 }
 
 /**
@@ -198,6 +208,7 @@ export function effectiveUnpushedCommitCount(
 export function effectiveBaseAheadCommitCount(
   input: ResolveLandedPullRequestInput,
 ): number | undefined {
-  if (resolveLandedPullRequest(input)) return 0;
-  return input.gitWorkingState?.baseAheadCommitCount;
+  const raw = input.gitWorkingState?.baseAheadCommitCount;
+  if (raw === undefined || raw <= 0) return raw;
+  return resolveLandedPullRequest(input) ? 0 : raw;
 }

@@ -308,8 +308,9 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
       prs: thread.prs,
       gitWorkingState: gitWorking,
       branch: currentBranch,
+      repositoryKey: thread.primaryGitRepository,
     }),
-    [currentBranch, gitWorking, thread.prs],
+    [currentBranch, gitWorking, thread.primaryGitRepository, thread.prs],
   );
   const branchTooltip = useMemo(
     () => branchChip ? formatBranchTooltip(branchChip, gitWorking, landedPr) : undefined,

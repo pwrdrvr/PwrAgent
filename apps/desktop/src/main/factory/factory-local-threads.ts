@@ -1012,6 +1012,7 @@ export async function collectFactoryLocalItems(
         baseRepository: gitState?.baseRepository,
       },
       branch,
+      repositoryKey: primaryDir.repositoryKey ?? thread.primaryGitRepository,
     })) {
       gitSummary.baseAheadCommitCount = 0;
       gitSummary.baseBehindCommitCount = 0;
