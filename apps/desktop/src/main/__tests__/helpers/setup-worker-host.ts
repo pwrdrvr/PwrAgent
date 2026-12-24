@@ -17,15 +17,35 @@ export const setupProject = "directory:" + nonRepositoryCwd;
  * App Server 0.180.0: a thread that never ran a turn is readable by id and
  * absent from every active listing. `thread/read` carries no archived field.
  */
-export function setupProvider() {
+export function setupProvider(...workers: string[]) {
   return {
-    workers: new Set<string>(), archived: new Set<string>(), names: new Map<string, string>(),
+    workers: new Set(workers), archived: new Set<string>(), names: new Map<string, string>(),
     started: [] as string[], cwd: nonRepositoryCwd,
     readError: undefined as Error | undefined, startError: undefined as Error | undefined,
     renameError: undefined as Error | undefined,
   };
 }
 export type SetupProvider = ReturnType<typeof setupProvider>;
+
+/** The two exact reads Codex answers for a worker, listed or not. */
+export function setupWorkerReads(provider: SetupProvider) {
+  return {
+    async readThreadSummary(id: string): Promise<AppServerThreadSummary> {
+      if (provider.readError) throw provider.readError;
+      if (!provider.workers.has(id)) throw new Error("json-rpc error (-32600): thread not loaded: " + id);
+      return {
+        id, source: "codex", title: provider.names.get(id) ?? "Untitled thread",
+        titleSource: provider.names.has(id) ? "explicit" : "fallback", projectKey: provider.cwd,
+        linkedDirectories: [{ id: "directory:" + provider.cwd, label: "local", kind: "local", path: provider.cwd }],
+      };
+    },
+    async readArchivedThreadMembership(ids: ReadonlySet<string>): Promise<{
+      threadIds: ReadonlySet<string>; coveredThreadIds?: ReadonlySet<string>; isCurrent: () => boolean;
+    } | undefined> {
+      return { threadIds: new Set([...ids].filter(id => provider.archived.has(id))), coveredThreadIds: ids, isCurrent: () => true };
+    },
+  };
+}
 
 export function setupPlan(): FactorySetupPlan {
   return {
@@ -44,22 +64,7 @@ export function setupHost(
   const store = new SetupProposalStore(db);
   const overlay = new SqliteOverlayStore(db);
   const roles = new AssignedAgentStore(db, () => true);
-  const client = Object.assign(new MockBackendClient({ threads: [], archivedThreads: [] }), {
-    async readThreadSummary(id: string): Promise<AppServerThreadSummary> {
-      if (provider.readError) throw provider.readError;
-      if (!provider.workers.has(id)) throw new Error("json-rpc error (-32600): thread not loaded: " + id);
-      return {
-        id, source: "codex", title: provider.names.get(id) ?? "Untitled thread",
-        titleSource: provider.names.has(id) ? "explicit" : "fallback", projectKey: provider.cwd,
-        linkedDirectories: [{ id: "directory:" + provider.cwd, label: "local", kind: "local", path: provider.cwd }],
-      };
-    },
-    async readArchivedThreadMembership(ids: ReadonlySet<string>): Promise<{
-      threadIds: ReadonlySet<string>; coveredThreadIds?: ReadonlySet<string>; isCurrent: () => boolean;
-    } | undefined> {
-      return { threadIds: new Set([...ids].filter(id => provider.archived.has(id))), coveredThreadIds: ids, isCurrent: () => true };
-    },
-  });
+  const client = Object.assign(new MockBackendClient({ threads: [], archivedThreads: [] }), setupWorkerReads(provider));
   const registry = createDesktopBackendRegistry({ codexClient: client, overlayStore: overlay, threadTitleGenerationService: null });
   registry.assignedAgents = new DesktopAssignedAgents(registry, roles);
   const start = vi.spyOn(client, "startThread").mockImplementation(async () => {

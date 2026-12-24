@@ -5430,9 +5430,7 @@ export class DesktopBackendRegistry {
     }
     const overlay = await this.overlayStore.getThreadOverlayState(ref);
     if (overlay?.archiveTombstonedAt !== undefined) return "missing";
-    if (this.getThreadInfo(ref)?.archived) return "archived";
-    const cached = this.getCachedNavigationThread(ref);
-    if (cached) return cached.archivedAt === undefined ? cached : "archived";
+    // Cached rows and archive flags miss what another instance does to the thread.
     if (backend === "claude") {
       const thread = await this.claudeBackend.readThreadSummary(threadId, { requireComplete: true });
       return !thread ? "missing" : thread.archivedAt === undefined ? thread : "archived";

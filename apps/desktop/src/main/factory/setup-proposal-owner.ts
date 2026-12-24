@@ -129,9 +129,7 @@ export function desktopSetupProposals(
     } else if (mode !== "full-access" || (tools && !tools.includes("configure_factory_project_workflow"))) {
       return "changed";
     }
-    if (claim) {
-      if (registry.getThreadInfo(thread)?.archived) return "archived";
-    } else if (!local(thread, project)) return "missing";
+    if (!claim && !local(thread, project)) return "missing";
     if (!isDeepStrictEqual(bootstrap.read(project), claim)) return "unavailable";
     const stamp = createHash("sha256").update(JSON.stringify([agent, mode, tools, isolated])).digest("hex");
     return { backend: thread.backend, threadId: thread.threadId, name: agent.name, stamp };

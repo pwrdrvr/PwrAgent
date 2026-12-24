@@ -433,7 +433,8 @@ export function createSetupProposalService(ports: SetupPorts): {
           if (p.worker) await reviewedWorker();
         });
         if (same(created, p.origin)) throw new Stale();
-        const agent = await ports.inspect(created, project);
+        // The worker is recorded by now, so a failed check names its state instead of an unconfirmed creation.
+        const agent = await ports.candidate(p.origin, project);
         if (!agent || !same(agent, created)) throw new SetupBootstrapUncertain();
         accepted = agentRef(agent);
         current();
@@ -452,7 +453,8 @@ export function createSetupProposalService(ports: SetupPorts): {
       result = error instanceof SetupWorkerUnusable ? blockedBy(error)
         : expired(p) ? { status: "expired" }
         : error instanceof Stale ? { status: "stale", reason: "Scope, settings or Agent changed." }
-          : { status: "failed", reason: "Unable to verify setup. Check current settings before retrying." };
+          // The start may have recorded a replacement, so the reviewed worker issue no longer holds.
+          : { status: "failed", worker: undefined, reason: "Unable to verify setup. Check current settings before retrying." };
     }
     sameLease();
     // The external creation is a fact even if the receipt expired before

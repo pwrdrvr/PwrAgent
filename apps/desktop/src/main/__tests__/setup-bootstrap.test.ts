@@ -8,6 +8,7 @@ import { desktopSetupProposals } from "../factory/setup-proposal-owner";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { StateDb } from "../state/state-db";
 import { MockBackendClient, nonRepositoryCwd } from "./helpers/backend-registry-fixture";
+import { setupProvider, setupWorkerReads } from "./helpers/setup-worker-host";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 
 const project = "directory:" + nonRepositoryCwd;
@@ -22,6 +23,7 @@ function host(path: string) {
   const codexClient = new MockBackendClient({ threads: [] });
   const registry = createDesktopBackendRegistry({ codexClient, overlayStore: overlay, threadTitleGenerationService: null });
   registry.assignedAgents = new DesktopAssignedAgents(registry, roles);
+  Object.assign(codexClient, setupWorkerReads(setupProvider(worker.threadId, "replacement")));
   const start = vi.spyOn(codexClient, "startThread").mockResolvedValue({ threadId: worker.threadId });
   vi.spyOn(registry, "deliverOwnerWakeup").mockResolvedValue(undefined);
   vi.spyOn(registry, "getCachedNavigationThread").mockImplementation(thread => ({
