@@ -531,7 +531,11 @@ export function registerFederationIpcHandlers(): void {
         const peer = runtime.connectedPeerTargets().find(
           (candidate) => candidate.target.instanceId === instanceId,
         );
-        if (!peer || !peer.capabilities.includes("thread_navigation")) {
+        if (
+          !peer
+          || !peer.capabilities.includes("thread_navigation")
+          || runtime.canObserveRemoteLoadStatus?.(peer.target) === false
+        ) {
           // Unreachable reads as "no load reading", never an error — a
           // polling health surface wants a missing indicator, not a
           // dialog, when a peer drops mid-poll.

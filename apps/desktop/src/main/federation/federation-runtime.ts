@@ -1868,6 +1868,34 @@ export class DesktopFederationRuntime {
     return peer?.status === "connected" ? peer.capabilities : undefined;
   }
 
+  canAccessRemoteApplications(target: FederationRemoteTarget): boolean {
+    const native = this.application?.client(target.instanceId);
+    if (native) return native.hasScope(Pwf3GrantScope.SCOPE_PEER_ADMIN);
+    return this.connectedOwnerGrants(target.instanceId)?.includes("remote_window") === true;
+  }
+
+  canObserveRemotePwrSnapStatus(target: FederationRemoteTarget): boolean {
+    const grants = this.connectedOwnerGrants(target.instanceId);
+    if (!grants?.includes("pwrsnap_connection")) return false;
+    const native = this.application?.client(target.instanceId);
+    if (!native) return true;
+    if (native.threadsVersion >= 6) {
+      return native.hasScope(Pwf3GrantScope.SCOPE_NAV_READ | Pwf3GrantScope.SCOPE_TRANSCRIPT_READ);
+    }
+    return native.hasScope(Pwf3GrantScope.SCOPE_PEER_ADMIN);
+  }
+
+  canObserveRemoteLoadStatus(target: FederationRemoteTarget): boolean {
+    const grants = this.connectedOwnerGrants(target.instanceId);
+    if (!grants?.includes("thread_navigation")) return false;
+    const native = this.application?.client(target.instanceId);
+    if (!native) return true;
+    if (native.threadsVersion >= 6) {
+      return native.hasScope(Pwf3GrantScope.SCOPE_NAV_READ);
+    }
+    return native.hasScope(Pwf3GrantScope.SCOPE_PEER_ADMIN);
+  }
+
   localOutpostHostPolicy(): ReadOutpostHostPolicyResponse {
     return { policy: projectOutpostHostPolicy(getOwnerHostServices().runtimePolicy, localMemberRole) };
   }

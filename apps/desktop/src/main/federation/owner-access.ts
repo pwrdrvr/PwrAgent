@@ -151,7 +151,7 @@ export type ProjectionOwner = Port<
 export const getProjectionOwner = (): ProjectionOwner => getDesktopFederationRuntime();
 
 export type FilesOwner = Port<
-  "pullMarkdownFile" | "pushFile" | "resolveTranscriptFiles"
+  "canAccessRemoteApplications" | "pullMarkdownFile" | "pushFile" | "resolveTranscriptFiles"
 > & Remote<
   "applicationWorkspaceExists" | "openApplication" | "readApplications"
 >;
@@ -203,7 +203,7 @@ export type HandoffOwner = Port<
 export const getHandoffOwner = (): HandoffOwner => getDesktopFederationRuntime();
 
 export type AdministrationOwner = Port<
-  "activity" | "clearRendererEventSubscriptions" | "connectedPeerTargets" | "diagnostics"
+  "activity" | "canObserveRemoteLoadStatus" | "clearRendererEventSubscriptions" | "connectedPeerTargets" | "diagnostics"
   | "generateInvite" | "health" | "importInvite" | "loopbackListenPort"
   | "readOutpostModelProxies" | "readRemoteOutpostHostPolicy" | "readRemoteThreadPinImpact"
   | "reconcileOutpostModelProxies" | "remoteProject" | "resetActivity" | "resetEnrollment"
@@ -215,7 +215,9 @@ export type AdministrationOwner = Port<
 };
 export const getAdministrationOwner = (): AdministrationOwner => getDesktopFederationRuntime();
 
-export type ToolsOwner = Remote<
+export type ToolsOwner = Port<
+  "canObserveRemotePwrSnapStatus"
+> & Remote<
   "cancelScheduledThreadAction" | "createScheduledThreadAction"
   | "describeThreadMcpConnections" | "listMcpConnections" | "listScheduledThreadActions"
   | "readPwrSnapConnectionStatus" | "readThreadMcpConnections"

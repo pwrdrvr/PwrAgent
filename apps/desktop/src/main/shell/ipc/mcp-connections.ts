@@ -1,4 +1,5 @@
 import { ipcMain } from "electron";
+import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import {
   isMcpConnectionToolApproval,
   isBoatLinkTarget,
@@ -691,9 +692,29 @@ export function registerMcpConnectionIpcHandlers(
         federationWindowTargetForWebContents(event.sender)
         ?? request.federationTarget;
       if (federationTarget && isRemoteFederationTarget(federationTarget)) {
-        return await getToolsOwner()
-          .remoteBackend(federationTarget)
-          .readPwrSnapConnectionStatus();
+        const unavailable: PwrSnapConnectionStatus = {
+          connectionId: "pwrsnap",
+          displayName: "PwrSnap",
+          availability: "not_installed",
+          configured: false,
+        };
+        const toolsOwner = getToolsOwner();
+        if (toolsOwner.canObserveRemotePwrSnapStatus?.(federationTarget) === false) {
+          return unavailable;
+        }
+        try {
+          return await toolsOwner
+            .remoteBackend(federationTarget)
+            .readPwrSnapConnectionStatus();
+        } catch (error) {
+          const code = typeof error === "object" && error !== null && "code" in error
+            ? (error as { code?: unknown }).code
+            : undefined;
+          if (code === WireErrorCode.ERR_SCOPE_DENIED || code === WireErrorCode.ERR_PROFILE_UNSUPPORTED) {
+            return unavailable;
+          }
+          throw error;
+        }
       }
       return await service.readStatus();
     },

@@ -9,7 +9,9 @@ import {
 } from "@pwragent/shared/artifact-review";
 import { filePreviewKind, isFilePreviewPath, MAX_TEXT_FILE_PREVIEW_BYTES } from "@pwragent/shared/file-preview";
 import { isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
+import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import {
+  type DesktopApplicationsSnapshot,
   type OpenDesktopApplicationRequest,
   type OpenDesktopApplicationResponse,
   type PeerApplicationWorkspaceRequest,
@@ -312,15 +314,51 @@ async function openApplication(
   return await openDesktopApplication(request);
 }
 
+function isPwf3ScopeDeniedError(error: unknown): boolean {
+  return typeof error === "object"
+    && error !== null
+    && "code" in error
+    && (error as { code?: unknown }).code === WireErrorCode.ERR_SCOPE_DENIED;
+}
+
+function emptyRemoteDesktopApplicationsSnapshot(): DesktopApplicationsSnapshot {
+  return {
+    editors: [],
+    terminals: [],
+    preferredEditorId: { value: "", source: "default" },
+    preferredTerminalId: { value: "", source: "default" },
+    gh: {
+      enabled: { value: false, source: "default" },
+      path: { value: "", source: "default" },
+      discovery: { candidates: [] },
+    },
+    git: {
+      path: { value: "", source: "default" },
+      discovery: { candidates: [] },
+    },
+  };
+}
+
 async function readApplications(
   request: ReadDesktopApplicationsRequest,
 ): Promise<ReadDesktopApplicationsResponse> {
   if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
-    return {
-      applications: await getFilesOwner()
-        .remoteBackend(request.federationTarget)
-        .readApplications(),
-    };
+    const filesOwner = getFilesOwner();
+    if (filesOwner.canAccessRemoteApplications?.(request.federationTarget) === false) {
+      return { applications: emptyRemoteDesktopApplicationsSnapshot() };
+    }
+    try {
+      return {
+        applications: await filesOwner
+          .remoteBackend(request.federationTarget)
+          .readApplications(),
+      };
+    } catch (error) {
+      if (isPwf3ScopeDeniedError(error)) {
+        return { applications: emptyRemoteDesktopApplicationsSnapshot() };
+      }
+      throw error;
+    }
   }
   return { applications: await withApplicationIcons(await discoverDesktopApplications()) };
 }
@@ -367,9 +405,22 @@ export function registerApplicationIpcHandlers(): void {
   ipcMain.removeHandler(APPLICATION_WORKSPACE_EXISTS_CHANNEL);
   ipcMain.handle(
     APPLICATION_WORKSPACE_EXISTS_CHANNEL,
-    async (_event, request: PeerApplicationWorkspaceRequest) => await getFilesOwner()
-      .remoteBackend(request.federationTarget)
-      .applicationWorkspaceExists(request.targetPath),
+    async (_event, request: PeerApplicationWorkspaceRequest) => {
+      const filesOwner = getFilesOwner();
+      if (filesOwner.canAccessRemoteApplications?.(request.federationTarget) === false) {
+        return false;
+      }
+      try {
+        return await filesOwner
+          .remoteBackend(request.federationTarget)
+          .applicationWorkspaceExists(request.targetPath);
+      } catch (error) {
+        if (isPwf3ScopeDeniedError(error)) {
+          return false;
+        }
+        throw error;
+      }
+    },
   );
   ipcMain.removeHandler(APPLICATIONS_READ_CHANNEL);
   ipcMain.handle(

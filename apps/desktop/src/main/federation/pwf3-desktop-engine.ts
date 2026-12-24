@@ -94,6 +94,27 @@ function unwrap<T>(result: Pwf3IpcResult<T>) {
   return result.value;
 }
 
+function authorizeAdminRequest(
+  request: DomainRead | Dispatch | Lookup,
+  context: { authenticatedOrigin: string; callerNamespace?: string; grants: bigint },
+  caps: readonly FederationCapability[],
+  owner: string,
+  allowPeerAdmin?: (viewer: string, target: string) => boolean,
+): boolean {
+  if ((request.tag === "admin.capture" || request.tag === "admin.load")
+    && "selector" in request
+    && request.selector.observation === true
+    && request.selector.viewer === true) {
+    if (context.callerNamespace) return false;
+    if (request.tag === "admin.capture") {
+      return (context.grants & 3n) === 3n && caps.includes("pwrsnap_connection");
+    }
+    return (context.grants & 1n) === 1n && caps.includes("thread_navigation");
+  }
+  return allowPeerAdmin?.(context.authenticatedOrigin, owner) === true
+    && (context.grants & Pwf3GrantScope.SCOPE_PEER_ADMIN) === Pwf3GrantScope.SCOPE_PEER_ADMIN;
+}
+
 const originFencedTags = new Set<string>([
   "review.start", "review.pr", "review.extended", "review.messaging",
   "thread.fork", "handoff.send", "agent.stop", "thread.rename", "thread.hibernate", "thread.lock",
@@ -540,7 +561,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           && (context.callerNamespace || (context.route && (context.route.length !== 1
             || context.route[0] !== context.authenticatedOrigin)))) return false;
         if (request.tag.startsWith("admin.") || request.tag.startsWith("outpost.")) {
-          if (host.allowPeerAdmin?.(context.authenticatedOrigin, owner) !== true || !(context.grants & Pwf3GrantScope.SCOPE_PEER_ADMIN)) {
+          if (!authorizeAdminRequest(request, context, caps, owner, host.allowPeerAdmin)) {
             return false;
           }
         }
@@ -1293,7 +1314,11 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       const session = ingress(peer);
       const threadsVersion = Math.min(session?.profiles?.get(2) ?? 0,
         session?.peer === peer ? Infinity : host.routedThreadsVersion?.(peer) ?? 0);
-      return desktopClient(app, peer, owner, digests, threadsVersion, session?.signal, session && (session.profiles?.get(2) ?? 0) >= 3
+      const hasScope = (scope: bigint) => {
+        const current = ingress(peer);
+        return !!current && !current.signal.aborted && (current.peerReceiveScopes & scope) === scope;
+      };
+      return desktopClient(app, peer, owner, digests, threadsVersion, hasScope, session?.signal, session && (session.profiles?.get(2) ?? 0) >= 3
         ? (phase = "staging") => {
           const current = ingress(peer);
           if (!current || current.signal.aborted || (phase === "staging" && current !== session)) throw new CommandError(E.ERR_PEER_DISCONNECTED);
@@ -1344,7 +1369,7 @@ type ChangeInterest = {
     : K extends "checkout" ? { resourceId: string } : object)
 }[keyof SubscriptionChange];
 
-function desktopClient(app: Application, peer: string, localInstanceId: string, digests: SubmissionDigests, threadsVersion: number, sessionSignal: AbortSignal | undefined, fileSession: ((phase?: "staging" | "delivery") => Session) | undefined, shareRead: ShareRead) {
+function desktopClient(app: Application, peer: string, localInstanceId: string, digests: SubmissionDigests, threadsVersion: number, hasScope: (scope: bigint) => boolean, sessionSignal: AbortSignal | undefined, fileSession: ((phase?: "staging" | "delivery") => Session) | undefined, shareRead: ShareRead) {
   const domain = app.domain(peer);
   const history = app.history(peer);
   const navigation = app.navigation(peer) ?? app.reader(peer);
@@ -1357,7 +1382,7 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
     return unwrap(await domain.read(query, budget, signal ?? AbortSignal.timeout(budget)));
   };
   return {
-    peer, localInstanceId, sessionSignal, domain, history, desktopHistory: threadsVersion >= 4, threadsVersion, navigation, transfers, shareRead, digests, fileSession, resources: app.resources, subscriptions: app.subscriptions,
+    peer, localInstanceId, sessionSignal, domain, history, desktopHistory: threadsVersion >= 4, threadsVersion, hasScope, navigation, transfers, shareRead, digests, fileSession, resources: app.resources, subscriptions: app.subscriptions,
     read,
     async dispatch(command: DesktopCommand, signal?: AbortSignal) {
       return this.command({ ...command, owner: peer, payloadHash: new Uint8Array(32) }, signal);
@@ -4373,14 +4398,20 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async readPwrSnapConnectionStatus() {
     const client = this.native();
     if (!client) return super.readPwrSnapConnectionStatus();
-    const res = await client.read({ tag: "admin.capture", selector: { observation: true } });
+    const selector = client.threadsVersion >= 6
+      ? { observation: true as const, viewer: true as const }
+      : { observation: true as const };
+    const res = await client.read({ tag: "admin.capture", selector });
     return res.capture ?? unsupported();
   }
 
   override async getLoadStatus() {
     const client = this.native();
     if (!client) return super.getLoadStatus();
-    const res = await client.read({ tag: "admin.load", selector: { observation: true } });
+    const selector = client.threadsVersion >= 6
+      ? { observation: true as const, viewer: true as const }
+      : { observation: true as const };
+    const res = await client.read({ tag: "admin.load", selector });
     return res.load ?? unsupported();
   }
 

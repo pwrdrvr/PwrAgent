@@ -25,6 +25,7 @@ const runtime = {
   health: vi.fn(),
   localBackend: vi.fn(),
   connectedPeerTargets: vi.fn(),
+  canObserveRemoteLoadStatus: vi.fn(),
   remoteBackend: vi.fn(),
   setRendererEventSubscriptions: vi.fn(),
   clearRendererEventSubscriptions: vi.fn(),
@@ -75,6 +76,7 @@ describe("federation read-instance-load ipc", () => {
       .mockReset()
       .mockReturnValue({ getLoadStatus: async () => localLoad });
     runtime.connectedPeerTargets.mockReset().mockReturnValue([]);
+    runtime.canObserveRemoteLoadStatus.mockReset().mockReturnValue(true);
     runtime.remoteBackend.mockReset();
     runtime.setRendererEventSubscriptions.mockReset().mockImplementation((_id, _consumer, subscriptions) => subscriptions);
     runtime.clearRendererEventSubscriptions.mockReset();
@@ -160,6 +162,26 @@ describe("federation read-instance-load ipc", () => {
     await expect(
       invokeReadInstanceLoad({ instanceId: "pwr_locked" }),
     ).resolves.toEqual({});
+    expect(runtime.remoteBackend).not.toHaveBeenCalled();
+  });
+
+  it("returns no load without calling remoteBackend when the peer cannot observe load status", async () => {
+    runtime.connectedPeerTargets.mockReturnValue([
+      {
+        target: { scope: "remote", instanceId: "pwr_v5" },
+        label: "Older v5 Peer",
+        capabilities: ["thread_navigation"],
+      },
+    ]);
+    runtime.canObserveRemoteLoadStatus.mockReturnValue(false);
+
+    await expect(
+      invokeReadInstanceLoad({ instanceId: "pwr_v5" }),
+    ).resolves.toEqual({});
+    expect(runtime.canObserveRemoteLoadStatus).toHaveBeenCalledWith({
+      scope: "remote",
+      instanceId: "pwr_v5",
+    });
     expect(runtime.remoteBackend).not.toHaveBeenCalled();
   });
 
