@@ -1,4 +1,4 @@
-import { test, expect } from "@playwright/test";
+import { test, expect, type Page } from "@playwright/test";
 import { runAxeAudit } from "./axe-audit";
 import type {} from "./factory-v3-1-fixture";
 
@@ -50,6 +50,37 @@ test("Linear scope pickers stay usable with a whole-team warning at narrow and w
   }
 });
 
+/**
+ * Record every distinct place the open picker and its field take, once a frame,
+ * from the picker's first frame until the returned reader runs. Two samples
+ * around an action miss a box that moves and comes back, and a picker left
+ * behind by a field that moved without it.
+ */
+async function recordPickerFrames(page: Page) {
+  await page.evaluate(() => {
+    const place = (element: Element) => {
+      const { x, y, width, height } = element.getBoundingClientRect();
+      return `${x},${y} ${width}x${height}`;
+    };
+    const frames = { count: 0, places: [] as string[] };
+    const sample = () => {
+      const picker = document.querySelector(".factory-linear-project-picker");
+      const field = document.querySelector("[data-tracker-source='linear'] [aria-label='Linear project']");
+      if (picker && field) {
+        frames.count += 1;
+        const current = `picker ${place(picker)}, field ${place(field)}`;
+        if (frames.places.at(-1) !== current) frames.places.push(current);
+      }
+      requestAnimationFrame(sample);
+    };
+    requestAnimationFrame(sample);
+    (window as Window & { pickerFrames?: typeof frames }).pickerFrames = frames;
+  });
+  return () => page.evaluate(() => (
+    window as Window & { pickerFrames?: { count: number; places: string[] } }
+  ).pickerFrames!);
+}
+
 test("past 30 projects, Choose project opens a fixed-size search popover that passes axe", async ({ page }) => {
   for (const [theme, width] of [["dark", 650], ["light", 1440]] as const) {
     await page.setViewportSize({ width, height: 800 });
@@ -59,6 +90,10 @@ test("past 30 projects, Choose project opens a fixed-size search popover that pa
     const project = card.locator("[data-tracker-source='linear']").getByRole("combobox", { name: "Linear project" });
     await expect(project).toHaveText("Whole team");
     await expect(project).toHaveAttribute("aria-haspopup", "dialog");
+    // The fixture mounts without the app's font preload. Until the bundled faces
+    // land, text wraps in a fallback font and the swap moves the field.
+    await page.evaluate(() => window.factoryInvariants!.waitSettled());
+    const readPickerFrames = await recordPickerFrames(page);
 
     await card.getByRole("button", { name: "Choose project" }).click();
     const dialog = page.getByRole("dialog", { name: "Linear project" });
@@ -78,6 +113,10 @@ test("past 30 projects, Choose project opens a fixed-size search popover that pa
       expect(await dialog.boundingBox()).toEqual(opened);
     }
     await expect(dialog.getByRole("status")).toHaveText("No projects match “zzz”.");
+    await page.evaluate(() => window.factoryInvariants!.waitSettled());
+    const frames = await readPickerFrames();
+    expect(frames.count).toBeGreaterThan(2);
+    expect(frames.places).toHaveLength(1);
     const emptyAxe = await runAxeAudit(page, "[role='dialog']");
     expect(emptyAxe.violations.map((v) => ({ id: v.id, selectors: v.nodes.map((node) => node.target) }))).toEqual([]);
 

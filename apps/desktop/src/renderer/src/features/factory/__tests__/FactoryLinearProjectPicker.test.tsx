@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { FactoryLinearScopeOptions } from "@pwragent/shared/factory-delivery-loop";
-import { FactoryLinearScopeFields, type LinearScopeSelection } from "../FactoryLinearScope";
+import { FactoryLinearScopeFields, useLinearScopeOptions, type LinearScopeSelection } from "../FactoryLinearScope";
 import { LINEAR_PROJECT_SEARCH_THRESHOLD } from "../factory-linear-project-options";
 
 afterEach(cleanup);
@@ -154,6 +154,31 @@ describe("FactoryLinearProjectPicker", () => {
     expect(projectTrigger()).toHaveFocus();
     expect(projectTrigger()).toHaveTextContent("Choose project");
     expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it("offers Whole team without a list only once the new team's projects cannot be read", async () => {
+    // The button once showed during the read too, on a line of its own that
+    // vanished when the list arrived and moved every row below.
+    let failRead: () => void = () => undefined;
+    const read = (teamKey?: string): Promise<FactoryLinearScopeOptions> => teamKey
+      ? new Promise((_resolve, reject) => { failRead = () => reject(new Error("Linear read failed")); })
+      : Promise.resolve({ teams: [{ key: "PWR", name: "PwrDrvr" }] });
+    const onChange = vi.fn();
+    function Loading() {
+      const options = useLinearScopeOptions(true, "PWR", read);
+      return (
+        <FactoryLinearScopeFields selection={{ linearTeamKey: "PWR", linearProjectId: null }} awaitingProject
+          options={options} onChange={onChange} />
+      );
+    }
+    render(<Loading />);
+    expect(await screen.findByRole("combobox", { name: "Linear team" })).toBeVisible();
+    expect(screen.getByRole("textbox", { name: "Linear project" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Whole team" })).toBeNull();
+
+    await act(async () => { failRead(); });
+    fireEvent.click(screen.getByRole("button", { name: "Whole team" }));
+    expect(onChange).toHaveBeenCalledWith({ linearTeamKey: "PWR", linearProjectId: null });
   });
 
   it("closes on a press outside without saving", () => {

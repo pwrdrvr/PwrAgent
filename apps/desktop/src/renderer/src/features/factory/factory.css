@@ -8521,11 +8521,6 @@
   padding-left: 26px;
 }
 
-.factory-tracker__detail .factory-linear-scope {
-  flex-wrap: wrap;
-  min-width: 0;
-}
-
 .factory-tracker__detail .select-trigger {
   min-height: 26px;
   padding: 3px 8px;
@@ -10632,6 +10627,17 @@
   max-width: 100%;
 }
 
+/* The two fields stay on one line in every state, so a list that arrives,
+   fails or holds a long name never moves the rows below. A long label shortens
+   to the picker's minimum instead of wrapping the pair. */
+.factory-linear-scope__fields {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+}
+
 .factory-linear-scope__sep {
   color: var(--text-muted);
   font-family: var(--font-mono);
@@ -10659,13 +10665,25 @@
   font-size: 12px;
 }
 
+/* A text field takes the minimum box of the picker that replaces it once its
+   list loads: 92px for a team or Jira project, 150px for a Linear project or
+   Atlassian site. */
 .factory-linear-scope__input {
-  width: 96px;
-  max-width: 100%;
+  flex: 0 0 auto;
+  width: 92px;
+  text-overflow: ellipsis;
 }
 
-.factory-linear-scope__input[aria-label="Linear project"] {
+.factory-linear-scope__input[aria-label="Linear project"],
+.factory-linear-scope__input[aria-label="Atlassian site"] {
+  width: 150px;
+}
+
+/* Typing a project by choice: no picker is about to take this field's place. */
+.factory-linear-scope__input--manual[aria-label="Linear project"] {
+  flex-shrink: 1;
   width: 200px;
+  min-width: 150px;
 }
 
 .factory-linear-scope__input:focus-visible {
@@ -10673,7 +10691,12 @@
   outline-offset: 2px;
 }
 
-/* Jira intake scope (FactoryAtlassianScope): a site, then that site's project. */
+/* Jira intake scope (FactoryAtlassianScope): a site, then that site's project.
+   It holds only the pair, which stays on one line as `__fields` does. */
+.factory-atlassian-scope {
+  flex-wrap: nowrap;
+}
+
 .factory-atlassian-scope__site {
   min-width: 150px;
   max-width: 240px;
@@ -10682,10 +10705,6 @@
 .factory-atlassian-scope__project {
   min-width: 92px;
   max-width: 200px;
-}
-
-.factory-atlassian-scope__input[aria-label="Atlassian site"] {
-  width: 180px;
 }
 
 .factory-atlassian-counts {
