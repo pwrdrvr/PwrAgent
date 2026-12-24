@@ -2,7 +2,7 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { commands, queries } from "../pwf3-registry";
 import {
-  array, enumeration, literal, optional, projectValue, SchemaError, struct, text, u53, union, type Descriptor, type Schema,
+  array, enumeration, literal, optional, projectValue, refine, SchemaError, struct, text, u53, union, type Descriptor, type Schema,
 } from "../pwf3-schema";
 
 const LOCAL = "addedLocally";
@@ -123,6 +123,33 @@ describe("owner replies", () => {
     for (const bad of [{ state: "a state added next year" }, { position: -1 }, { durationMs: 1.5 }]) {
       expect(() => projectValue(result, reply({ ...queued, ...bad }))).toThrow(SchemaError);
     }
+  });
+
+  // The union's own child was once the only level compared with the drift.
+  it("refuses an invalid registered field at any depth below a union", () => {
+    const id = text(8, 1);
+    const smaller = struct({ id });
+    const larger = struct({ id, count: u53 });
+    expect(() => projectValue(union(struct({ node: smaller }), struct({ node: larger })), { node: { id: "x", count: -1 } }))
+      .toThrow(SchemaError);
+    const ordered = refine(struct({ id, low: u53, high: u53 }), "ordered", ({ low, high }) => low <= high);
+    fc.assert(fc.property(
+      fc.array(fc.constantFrom("node", "rows"), { maxLength: 4 }), fc.boolean(), fc.boolean(), fc.boolean(),
+      (levels, first, constrained, valid) => {
+        const nest = (leaf: Schema) => levels.reduce<Schema>((inner, level) =>
+          level === "rows" ? array(struct({ rows: inner }), 4) : struct({ node: inner }), leaf);
+        const wrap = (leaf: object) => levels.reduce<unknown>((inner, level) =>
+          level === "rows" ? [{ rows: inner }] : { node: inner }, leaf);
+        const [a, b] = [nest(smaller), nest(constrained ? ordered : larger)];
+        const schema = first ? union(a, b) : union(b, a);
+        const kept = constrained ? { id: "x", low: 1, high: valid ? 2 : 0 } : { id: "x", count: valid ? 1 : -1 };
+        const project = () => projectValue(schema, wrap({ ...kept, local: 1 }));
+        if (valid) expect(project().value).toEqual(wrap(kept));
+        else expect(project).toThrow(SchemaError);
+        // A field that no variant registers is still only drift.
+        expect(projectValue(schema, wrap({ id: "x", local: 1 })).value).toEqual(wrap({ id: "x" }));
+      },
+    ), { numRuns: 100 });
   });
 
   it("does work in proportion to the rows, and names each field once", () => {

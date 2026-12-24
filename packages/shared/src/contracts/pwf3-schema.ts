@@ -352,7 +352,7 @@ export function union<T extends readonly Schema[]>(...variants: T): Schema<Infer
       // drift: leaving it out would send a different answer.
       const outer = omitted;
       let closest: { parsed: Parsed<Infer<T[number]>>; dropped: Set<string> } | undefined;
-      const refused: SchemaError[] = [];
+      const refused: { error: SchemaError; dropped: Set<string> }[] = [];
       try {
         for (const schema of variants) {
           const dropped = outer && new Set<string>();
@@ -363,7 +363,7 @@ export function union<T extends readonly Schema[]>(...variants: T): Schema<Infer
             if (!closest || dropped.size < closest.dropped.size) closest = { parsed, dropped };
           } catch (error) {
             if (!(error instanceof SchemaError)) throw error;
-            if (outer) refused.push(error);
+            if (dropped) refused.push({ error, dropped });
             if (!best || error.path.length > best.path.length) best = error;
           }
         }
@@ -372,9 +372,19 @@ export function union<T extends readonly Schema[]>(...variants: T): Schema<Infer
       }
       if (closest) {
         const { dropped } = closest;
-        const lost = refused.find(error => error.path.length > path.length
-          && dropped.has(fieldPath(error.path.slice(0, path.length + 1))));
-        if (lost) throw lost;
+        for (const { error, dropped: local } of refused) {
+          // The refused value sits in a field that was left out, at any depth.
+          for (let end = path.length + 1; end <= error.path.length; end++) {
+            if (dropped.has(fieldPath(error.path.slice(0, end)))) throw error;
+          }
+          if (error.issue !== "constraint") continue;
+          // The variant read every field below this record, then refused them
+          // together. Only what it left out itself is unregistered there.
+          const at = fieldPath(error.path);
+          for (const name of dropped) {
+            if ((!at || name.startsWith(at + ".")) && !local.has(name)) throw error;
+          }
+        }
         for (const name of dropped) outer?.add(name);
         return closest.parsed;
       }
