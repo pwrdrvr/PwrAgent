@@ -10,7 +10,8 @@ import { route as routeSchema } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
 import { actionRefusal, ConnectActions, isConnectAction, type ConnectActionsPort } from "./connect-actions";
 import { ConnectFeed } from "./connect-feed";
-import { readConnectHistory, refusal, refusalCode, replyConnect, type ConnectCaller, type ConnectThreadOwner } from "./connect-threads";
+import { ConnectImages, ImageRefusal } from "./connect-images";
+import { imageDestination, readConnectHistory, refusal, refusalCode, replyConnect, type ConnectCaller, type ConnectThreadOwner } from "./connect-threads";
 import { deviceCallerNamespace } from "./pwf3-thread-authority";
 
 type Route = Infer<typeof routeSchema>;
@@ -32,8 +33,8 @@ function originates(value: DetCbor | undefined) {
 /**
  * The owner side of §11.3.2 access. The principal is the authenticated gateway
  * and the phone it attests, together. It reaches exactly what a phone paired
- * with this computer reaches: messages, their change feed, text replies,
- * to-dos, new threads and live review checks. Every other operation a phone
+ * with this computer reaches: messages, their change feed, replies, to-dos,
+ * new threads and live review checks. Every other operation a phone
  * origin names is refused.
  */
 export class ConnectDelegation {
@@ -43,6 +44,7 @@ export class ConnectDelegation {
   private pending?: NodeJS.Timeout;
   private active = 0;
   private readonly actions: ConnectActions;
+  private readonly images?: ConnectImages;
   private readonly rpc = new CollectionRpc(() => { throw new Error("Owner cannot initiate phone requests"); });
 
   constructor(private readonly port: {
@@ -51,6 +53,7 @@ export class ConnectDelegation {
     grant(session: Session): number;
   }) {
     this.actions = new ConnectActions(port.threads, (...thread) => this.invalidate(...thread));
+    if (port.threads.images) this.images = new ConnectImages(port.threads.images);
   }
 
   private admit(session: Session, route: Route) {
@@ -127,6 +130,11 @@ export class ConnectDelegation {
         allows: mask => (principal.grants() & mask) === mask,
       };
       if (method === "collection.read") return await this.read(frame, envelope, signal, session, caller);
+      if (method === "connect.image") {
+        if (!this.images) throw refusal(E.ERR_SCOPE_DENIED);
+        reply(2, fields(await this.images.call(envelope.get(3)!, caller, imageDestination(this.port.threads, signal))));
+        return true;
+      }
       const args = record(envelope.get(3));
       const tag = args.get(1);
       if (method === "thread.history") {
@@ -143,11 +151,11 @@ export class ConnectDelegation {
         }
       } else {
         const dispatch = method === "command.dispatch";
-        reply(2, fields(await replyConnect(this.port.threads, dispatch ? "command.dispatch" : "command.receipt", args, caller, signal)));
+        reply(2, fields(await replyConnect(this.port.threads, dispatch ? "command.dispatch" : "command.receipt", args, caller, signal, this.images)));
       }
     } catch (error) {
       const code = refusalCode(error);
-      reply(3, encodeWireError({ code, retryable: wireRetryable[code] }));
+      reply(3, encodeWireError({ code, retryable: wireRetryable[code], ...(error instanceof ImageRefusal && { message: error.message }) }));
     } finally {
       this.active--;
     }
@@ -218,6 +226,7 @@ export class ConnectDelegation {
 
   dispose() {
     clearTimeout(this.pending);
+    this.images?.dispose();
     for (const feeds of this.feeds.values()) for (const feed of feeds.values()) feed.close();
     this.feeds.clear();
   }

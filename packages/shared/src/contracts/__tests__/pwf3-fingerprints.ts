@@ -78,7 +78,7 @@ const optionalSuffixes = new Map([
   ["collection.read/6", ["inspect/4", "inspection/10"]],
   ["collection.read/13", ["desktop/6"]],
   ["directory", ["desktop/6"]],
-  ["command.dispatch/turn.start", ["durableFiles/4", "durableFiles/22"]],
+  ["command.dispatch/turn.start", ["durableFiles/4", "durableFiles/22", "connectImages/23"]],
   ["command.receipt/turn.start", ["durableFiles/4"]],
   ["domain.read/git.status", ["directoryRefresh/2"]],
   ["domain.read/git.pullRequests", ["refreshIntent/4", "pullRefresh/3"]],
@@ -321,5 +321,5 @@ const optionalSuffixes = new Map([
   ["events.subscribe/dashboard", ["access/3", "name/4", "version/5"]],
   ["thread.subscribe/thread", ["status/4"]],
   ["resource.prepare", ["preview/5", "offset/6", "maxBytes/7", "media/3"]],
-  ["thread.history", ["desktop/5"]],
+  ["thread.history", ["desktop/5", "images/6"]],
 ]);

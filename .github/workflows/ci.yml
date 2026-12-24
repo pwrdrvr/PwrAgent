@@ -135,7 +135,10 @@ jobs:
             const isIosOnlyPath = (path) =>
               path.startsWith("apps/ios/") || path === "scripts/connect-ios.test.mjs"
               || path === "scripts/connect-ios.property.test.mjs"
-              || path === "scripts/connect-iphone.test.ts";
+              || path === "scripts/connect-ios-images.test.mjs"
+              || path === "scripts/connect-ios-draft-images.dst.property.test.mjs"
+              || path === "scripts/connect-iphone.test.ts"
+              || path === "scripts/connect-iphone-images.test.ts";
             // Keep in sync with the Safari bundle via the esbuild metafile test.
             const iosClientInputs = new Set([
               "packages/federation/relay/viewer.ts",
@@ -524,11 +527,11 @@ jobs:
           pnpm lint:property-budget
           pnpm lint:codex-storage
       - name: Test the iOS client and signing settings
-        run: pnpm exec vitest run --config vitest.workspace.mts scripts/connect-ios.test.mjs scripts/connect-ios.property.test.mjs
-      - name: Bundle the standalone simulator fixture
+        run: pnpm exec vitest run --config vitest.workspace.mts scripts/connect-ios.test.mjs scripts/connect-ios.property.test.mjs scripts/connect-ios-images.test.mjs scripts/connect-ios-draft-images.dst.property.test.mjs
+      - name: Bundle the standalone simulator fixtures
         run: >-
-          pnpm exec esbuild scripts/connect-iphone.test.ts --bundle --platform=node
-          --format=cjs --outfile="$RUNNER_TEMP/connect-iphone.cjs"
+          pnpm exec esbuild scripts/connect-iphone.test.ts scripts/connect-iphone-images.test.ts
+          --bundle --platform=node --format=cjs --outdir="$RUNNER_TEMP/connect-iphone"
       - name: Select an Xcode with actool 26
         id: xcode
         uses: ./.github/actions/select-xcode-for-actool

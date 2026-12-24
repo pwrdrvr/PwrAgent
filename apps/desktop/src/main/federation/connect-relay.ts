@@ -91,7 +91,7 @@ export class ConnectRelay {
         const { code, message } = reply.error;
         // An authorized owner explains why it refused an action.
         const refusal = failure(code);
-        return message === undefined || method !== "command.dispatch" ? refusal : { ok: false, error: { ...refusal.error, message } };
+        return message === undefined || (method !== "command.dispatch" && method !== "connect.image") ? refusal : { ok: false, error: { ...refusal.error, message } };
       }
       // The link checked this against the same contract. Check it again as
       // this phone negotiated it before passing it on unchanged.

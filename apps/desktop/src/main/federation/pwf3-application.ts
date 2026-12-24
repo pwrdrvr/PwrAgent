@@ -736,7 +736,8 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   const supportsNative = carrier.supportsNative;
   const routedNavigation = carrier.routedNavigation;
   carrier.supportsNative = method => method === "thread.describe" || method === "collection.read"
-    || supportsApplicationMethod(method) || resourceMethods.includes(method) || !!supportsNative?.(method);
+    || supportsApplicationMethod(method) || resourceMethods.includes(method) || !!supportsNative?.(method)
+    || (method === "connect.image" && !!host.connectThreads?.threads.images);
   carrier.routedNavigation = true;
   carrier.adaptClient = (session, callbacks) => {
     if (disposed) throw new Error("Application disposed");

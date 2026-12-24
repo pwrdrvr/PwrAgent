@@ -656,7 +656,9 @@ export function descriptionFor(request: Infer<typeof describe>) {
 
 export const history = refine(row({
   thread: threadKey, limit, beforeTurnId: opt(id), gapCursor: opt(cursor), desktop: opt(lit(true)),
-}), "one history continuation", v => v.beforeTurnId === undefined || v.gapCursor === undefined);
+  // CONNECT v9. Count the images of each message for a phone that asks.
+  images: opt(lit(true)),
+}), "one history continuation", v => (v.beforeTurnId === undefined || v.gapCursor === undefined) && !(v.desktop && v.images));
 const segment = {
   itemId: id, role: one("user", "assistant", "tool", "system", "developer"),
   content: union(body, resourceRef), origin: id, offset: u32,
@@ -670,6 +672,10 @@ const desktopTurn = row({
 });
 const portableHistory = row({
   turns: array(turn, 200), earlierTurnId: opt(id), gapCursor: opt(cursor), snapshot: replayCursor,
+});
+const imageHistory = row({
+  turns: array(row({ ...turnFields, items: array(row({ ...segment, images: opt(integer(1, 255)) }), 512) }), 200),
+  earlierTurnId: opt(id), gapCursor: opt(cursor), snapshot: replayCursor,
 });
 export const historyWindow = row({
   turns: array(desktopTurn, 200), earlierTurnId: opt(id), gapCursor: opt(cursor), snapshot: replayCursor,
@@ -1207,6 +1213,13 @@ const bindingId = integer(1, 0x7fffffff);
 // receipt, replay or retry after a stream replacement.
 export const ptyStreamAck = row({ sessionId: id, lease: id, streamId: bindingId, bytes: integer(1, 0xffffffff) });
 
+// What one phone message may carry (CONNECT v9). A piece fits one phone frame.
+export const maxConnectImages = 8;
+export const maxConnectImageBytes = 5 * 1024 * 1024;
+export const connectImagePiece = 60 * 1024;
+const imageType = one("image/png", "image/jpeg");
+export type ConnectImageType = Infer<typeof imageType>;
+
 function buildCommands() {
   const place = command(1, 8n);
   const manage = command(2, 8n);
@@ -1261,6 +1274,8 @@ function buildCommands() {
       textIndex: opt(integer(0, 8)), kinds: array(one("file", "sizedFile", "image", "namedImage"), 8, 1),
       displayNames: opt(array(text(1024, 1), 8, 1)),
     })),
+    // CONNECT v9. Images a phone already sent ahead of this turn, in order.
+    connectImages: opt(array(row({ digest, mediaType: imageType }), maxConnectImages, 1)),
   });
   const pushedFile = row({ path: text(4096, 1), sizeBytes: u32, sha256: text(64, 64) });
   const receiveHandoff = command(2, Pwf3GrantScope.SCOPE_THREAD_MANAGE | Pwf3GrantScope.SCOPE_THREAD_OPERATE
@@ -1778,6 +1793,22 @@ const linkCalls = {
   close: [row({ tag: lit("close"), link: u32 }), empty],
 } as const;
 export type LinkOpen = Infer<(typeof linkCalls)["open"][0]>;
+
+// CONNECT v9: a phone sends the images of one message ahead of it, in calls
+// that fit its frames. They are named by content, so a repeated piece changes
+// nothing, and a turn that names them is bound to exactly these bytes.
+const imageCalls = {
+  // Asks before anything is sent. A refusal is a sentence for the person.
+  check: [refine(row({
+    tag: lit("check"), thread: opt(threadKey), launch: opt(row({ backend: id, model: opt(id) })),
+  }), "one destination", v => !v.thread !== !v.launch), row({ refusal: opt(text(240, 1)) })],
+  put: [refine(row({
+    tag: lit("put"), digest, mediaType: imageType, length: integer(1, maxConnectImageBytes),
+    offset: integer(0, maxConnectImageBytes), data: bytes(connectImagePiece, 1),
+  }), "one aligned piece", v => v.offset % connectImagePiece === 0
+    && v.data.length === Math.min(connectImagePiece, v.length - v.offset)), row({ complete: bool })],
+} as const;
+export type ImageCall = Infer<(typeof imageCalls)["check"][0]> | Infer<(typeof imageCalls)["put"][0]>;
 export const reset = row({ subId: u32, current: replayCursor, reasonCode: u16 });
 export const close = row({ subId: u32, reasonCode: opt(u16) });
 export function eventBatch<T>(event: Schema<T>) {
@@ -1996,7 +2027,8 @@ function buildRegistry() {
 
   register("thread.describe", 2, 1n, describe, detail, {}, request => ({ responseSchema: descriptionFor(request) }));
   register("thread.history", 2, 3n, history, portableHistory, {}, request =>
-    request.desktop ? { profileVersion: 4, responseSchema: historyWindow } : {});
+    request.images ? { additionalProfiles: [[ProfileId.CONNECT, 9]], responseSchema: imageHistory }
+      : request.desktop ? { profileVersion: 4, responseSchema: historyWindow } : {});
   register("search.threads", 1, 3n, ownerSearchRequest, ownerSearchSummary, {
     profileVersion: 2, additionalProfiles: [[2, 5]], streaming: "server_stream", coreFeatureBits: Feature.CORE_RPC_CANCEL, streamItemSchema: ownerSearchHit,
   });
@@ -2238,6 +2270,12 @@ function buildRegistry() {
       if ("queueOptions" in v.typedInput || "reviewOptions" in v.typedInput || "reviewSource" in v.typedInput || "recoveryAction" in v.typedInput
         || "recoverNow" in v.typedInput || "compactDetails" in v.typedInput) return { profileVersion: 5 };
       const gate = turnGate(v.target);
+      if ("connectImages" in v.typedInput) {
+        // Only a phone uploads this way. Another caller would name images
+        // that its owner never received.
+        if (gate || attached(v.typedInput)) throw new SchemaError("constraint", ["typedInput"], "one kind of attachment");
+        return { additionalProfiles: [[ProfileId.CONNECT, 9]] as const, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client] };
+      }
       if (tag === "turn.start") {
         const files = "durableFiles" in v.target;
         if (files !== ("durableFiles" in v.typedInput)) {
@@ -2321,6 +2359,11 @@ function buildRegistry() {
   for (const [tag, [request, response]] of Object.entries(linkCalls)) {
     register<unknown>("connect.link", ProfileId.CONNECT, 7n, request, response, {
       variant: tag, profileVersion: 8, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
+    });
+  }
+  for (const [tag, [request, response]] of Object.entries(imageCalls)) {
+    register<unknown>("connect.image", ProfileId.CONNECT, 7n, request, response, {
+      variant: tag, profileVersion: 9, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
     });
   }
   register("events.subscribe", ProfileId.CONNECT, 3n,
