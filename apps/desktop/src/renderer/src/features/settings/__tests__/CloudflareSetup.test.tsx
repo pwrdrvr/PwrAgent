@@ -31,6 +31,32 @@ async function statusApplied(call: { mock: { calls: unknown[][]; results: { valu
 }
 
 describe("Cloudflare setup flow", () => {
+  it.each(["oauth", "service-token"] as const)("reconciles a past %s gateway date through the account check", async gate => {
+    const date = "2020-01-01T12:00:00Z";
+    let authorized = false;
+    let due = true;
+    const call = vi.fn(async ({ action }: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
+      if (action === "authorize-account") authorized = true;
+      if (action === "validate") due = false;
+      const renewBy = due ? date : undefined;
+      return { ...connected, gate, connected: authorized, browserAuthorization: true,
+        hostname: "gateway.example.com", phase: "Published", gatewayListening: true,
+        gatewayConnection: { state: "connected", connector: "external" },
+        ...(gate === "oauth" ? { accessVerification: { missing: [], renewBy } } : { gatewayTokenRenewBy: renewBy }) };
+    });
+    render(<CloudflareSetup api={{ configureFederationCloudflare: call } as DesktopApi}
+      listenPort="47830" onWriteConfig={async () => true} onSettingsChanged={async () => {}} />);
+    await screen.findByText("Gateway connected");
+    const note = screen.getByText(/saved expiry/i);
+    expect(note).not.toHaveTextContent(/expired/i);
+    expect(call.mock.calls.map(([request]) => request.action)).toEqual(["status"]);
+    const gateway = within(note.closest<HTMLElement>(".connect-gateway")!);
+    fireEvent.click(gateway.getByRole("button", { name: "Sign in with Cloudflare" }));
+    fireEvent.click(await gateway.findByRole("button", { name: "Check and renew" }));
+    await waitFor(() => expect(gateway.queryByText(/saved expiry/i)).not.toBeInTheDocument());
+    expect(call.mock.calls.map(([request]) => request.action)).toEqual(["status", "authorize-account", "validate"]);
+  });
+
   it("shows a working external tunnel and toggles gateway access without offering to stop its service", async () => {
     let enabled = true;
     const call = vi.fn(async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {

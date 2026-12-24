@@ -32,6 +32,20 @@ it("names the computers whose tokens are due and opens Settings", () => {
   expect(screen.queryByRole("status")).not.toBeInTheDocument();
 });
 
+it("treats a past gateway date as a request to check, even alongside a client warning", () => {
+  const gateway = { expiresAt: "2026-12-22T12:00:00Z", expired: true };
+  const view = render(<Harness health={health([gateway])} />);
+  const toast = screen.getByRole("status");
+  expect(toast).toHaveTextContent("Check Cloudflare token");
+  expect(toast).toHaveTextContent("Saved expiry");
+  expect(toast).not.toHaveTextContent(/expired|refuses/i);
+  view.rerender(<Harness health={health([gateway, { ...laptop, expired: true }])} />);
+  expect(screen.getByRole("status")).toHaveTextContent("Travel laptopExpired");
+  expect(screen.getByRole("status")).toHaveTextContent("This gatewaySaved expiry");
+  view.rerender(<Harness health={health()} />);
+  expect(screen.queryByRole("status")).not.toBeInTheDocument();
+});
+
 it("stays dismissed across health updates, returns when the token lapses, and clears once renewed", () => {
   const view = render(<Harness health={health([laptop])} />);
   fireEvent.click(screen.getByRole("button", { name: "Open Settings" }));
