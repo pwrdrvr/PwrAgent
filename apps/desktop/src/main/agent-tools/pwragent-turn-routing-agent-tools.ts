@@ -75,7 +75,7 @@ export function buildTurnRoutingTools(tools: RoutingTools): AgentToolDefinition[
             const authorized = async () => Boolean(await tools.factoryAccess?.(context));
             if (!await authorized()) return agentToolFailure({ code: "forbidden", message: "Routing access denied." });
             const result = await factoryRuleOperation(tools.service, name, args, authorized);
-            if (!await authorized()) return agentToolFailure({ code: "forbidden", message: "Routing access denied." });
+            if (readOnlyHint && !await authorized()) return agentToolFailure({ code: "forbidden", message: "Routing access denied." });
             return agentToolSuccess(JSON.parse(JSON.stringify(result)));
           }
           const mode = await tools.access(context);

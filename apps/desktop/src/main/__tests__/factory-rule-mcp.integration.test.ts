@@ -5,6 +5,7 @@ import { createDesktopBackendRegistry, registryModules } from "../app-server/bac
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { TurnRoutingStore } from "../storage/turn-routing-storage";
 import { TurnRoutingService } from "../turn-routing";
+import { usageAccountKey } from "../usage-account-identity";
 import { automaticFixture } from "./helpers/factory-automatic-fixture";
 import { MockBackendClient } from "./helpers/backend-registry-fixture";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
@@ -39,13 +40,26 @@ it("uses a live full-access Factory Agent over MCP without granting profile or c
       launchpadOptions: { models: [{ id: "primary" }, { id: "backup" }] },
     } as never] });
     routing.factory = { registry, readSetup: async key => ({ ...setup, projectKey: key }), now: () => now };
+    vi.spyOn(registry, "factoryUsageWindows").mockImplementation(() => [{
+      backend: "codex", account: usageAccountKey({ accountId: "a" })!, plan: "plan", observedAt: now,
+      limit: { name: "rolling", resetAt: now + 10_000, usedPercent: 1 },
+    }]);
     const registration = await registry["agentToolMcpServer"]!.registerClient(actor);
     await client.connect(new StreamableHTTPClientTransport(new URL(registration.server.url), {
       requestInit: { headers: Object.fromEntries(registration.server.headers.map(({ name, value }) => [name, value])) },
     }));
     expect(await call("test", { context })).toMatchObject({ isError: true, structuredContent: { code: "forbidden" } });
+    const listed = (await call("list", { projectKey })).structuredContent as { usage: { window: string; resetAt: number }[] };
+    const { window, resetAt } = listed.usage[0]!;
+    const forged = { ...rule, enabled: false, factory: { durationMs: 100_000,
+      usage: { window, resetAt: now - 1, condition: "after_reset" } } };
+    expect(await call("upsert", { projectKey, rule: forged })).toMatchObject({ isError: true });
+    const conditional = { ...forged, enabled: true, factory: { ...forged.factory, usage: { ...forged.factory.usage, resetAt } } };
+    expect(await call("upsert", { projectKey, rule: conditional })).toMatchObject({ structuredContent: { rule: { id: rule.id } } });
     const test = () => call("test", { context, threadRef, projectKey });
     expect(await test()).toMatchObject({ structuredContent: { effective: { model: "primary" } } });
+    now = resetAt;
+    expect(await test()).toMatchObject({ structuredContent: { effective: { model: "backup" } } });
     expect(await call("upsert", { rule, projectKey })).toMatchObject({ structuredContent: { rule: { id: rule.id } } });
     expect(await test()).toMatchObject({ structuredContent: { effective: { model: "backup" }, until: now + 3_600_000 } });
     expect(await call("delete", { projectKey: "directory:/other", id: rule.id })).toMatchObject({ isError: true });

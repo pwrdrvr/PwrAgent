@@ -190,14 +190,18 @@ export class PlanLimitStore {
     const dated = reading.dated ?? held.every(({ limit }) => named.has(planLimitKey(limit)));
     const account = "account" in reading ? reading.account : entry.account;
     const prior = account && account === entry.account ? entry.confirmed : undefined;
-    const incoming = new Map(reading.limits.map(row => [planLimitKey(row), row]));
+    const incoming = new Map<string, BackendRateLimitSummary | undefined>();
+    for (const row of reading.limits) {
+      const key = planLimitKey(row);
+      incoming.set(key, incoming.has(key) ? undefined : row);
+    }
     const confirmed = new Map<string, number>();
     for (const { limit } of held) {
       const key = planLimitKey(limit);
       const row = incoming.get(key);
       if (account && row && row.usedPercent === limit.usedPercent && row.resetAt === limit.resetAt && !row.expires) {
         confirmed.set(key, now);
-      } else if (!row && prior?.has(key)) {
+      } else if (!incoming.has(key) && prior?.has(key)) {
         confirmed.set(key, prior.get(key)!);
       }
     }

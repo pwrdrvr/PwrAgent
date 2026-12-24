@@ -1,8 +1,8 @@
-import { checkRouteScope, checkRoutingVersion } from "@pwragent/owner-core/turn-routing-engine";
+import { checkRouteScope, checkRoutingVersion, factoryWindowProblem, FACTORY_USAGE_TTL_MS } from "@pwragent/owner-core/turn-routing-engine";
 import {
   parseFactorySelection, parseTurnRouteContext, parseTurnRoutingRule, routeId, routeObject, type FactoryRoutingResult,
 } from "@pwragent/shared/turn-routing";
-import { factoryWindowProblem, FACTORY_USAGE_TTL_MS } from "@pwragent/owner-core/turn-routing-engine";
+import { BUILTIN_PR_LATE_WORKFLOW_ID } from "@pwragent/shared/factory-workflow";
 import { factoryDispatchThread } from "./factory/factory-dispatch-backend";
 import { factoryUsage, type CodingOwner } from "./factory/factory-selection-policy";
 import { selectFactoryCoding } from "./factory-selection";
@@ -87,6 +87,13 @@ export async function factoryRuleOperation(
   const { projectKey } = parseTurnRouteContext({ backend: "codex", projectKey: args.projectKey });
   if (!factory || !projectKey) throw Error();
   const { readSetup, registry, now = Date.now } = factory;
+  if (name === "routing_rule_delete") {
+    const id = routeId(args.id);
+    if (!await authorized()) throw new Error("Routing access denied.");
+    const current = storage.get(id);
+    if (current && (!current.factory || current.match.projectKey !== projectKey)) throw Error();
+    return { deleted: storage.delete(id, checkRoutingVersion(current?.version, args.expectedVersion) ?? current?.version ?? 0) };
+  }
   const setup = await readSetup(projectKey);
   if (setup.projectKey !== projectKey || !setup.tracked || !setup.ownership.complete || !setup.owner.instanceId) {
     throw new Error("Factory routing requires a tracked project with verified ownership.");
@@ -105,12 +112,9 @@ export async function factoryRuleOperation(
   const previous = id ? storage.get(id) : undefined;
   if (previous && (!previous.factory || previous.match.projectKey !== projectKey)) throw Error();
   if (name === "routing_rule_get") return { rule: previous ?? null };
-  if (name === "routing_rule_delete" && id) {
-    if (!await authorized()) throw new Error("Routing access denied.");
-    return { deleted: storage.delete(id, checkRoutingVersion(previous?.version, args.expectedVersion) ?? previous?.version ?? 0) };
-  }
   const usage = rule?.factory?.usage;
-  if (usage && rule.enabled && JSON.stringify(usage) !== JSON.stringify(previous?.factory?.usage)) {
+  const prior = previous?.factory?.usage;
+  if (usage && (usage.window !== prior?.window || usage.resetAt !== prior.resetAt)) {
     const current = (await windows()).get(usage.window);
     if (!current || factoryWindowProblem(current, now()) || current.resetAt !== usage.resetAt) {
       throw new Error("Factory usage unavailable, stale or changed. List current windows before setting a condition.");
@@ -134,10 +138,12 @@ export async function factoryRuleOperation(
     || setup.localPolicy?.autopilotMode !== "semi_auto" || !["semi_auto", "enforce"].includes(setup.effectiveMode)) {
     return held(setup.plan.holds[0] ?? "Confirm Factory project policy and model plan.");
   }
-  if (stepKind !== "recovery" && (setup.workflow.prMode !== "late"
+  if (stepKind !== "recovery" && (setup.workflow.workflowId !== BUILTIN_PR_LATE_WORKFLOW_ID || setup.workflow.prMode !== "late"
     || !setup.workflow.steps.some(step => step.kind === stepKind))) return held("Step unavailable in this workflow.");
-  return selectFactoryCoding({
+  const decision = await selectFactoryCoding({
     projectKey, backend, role, stepKind, threadRef, threadId: thread.threadId,
     automation: setup.automation, planDigest: setup.plan.digest,
   }, registry, () => rule ? [...list().filter(item => item.id !== id), { ...rule, version: 0 }] : list(), now);
+  if (decision.effective) delete decision.effective.factoryAccountId;
+  return decision;
 }

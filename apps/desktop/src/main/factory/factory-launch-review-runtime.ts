@@ -64,11 +64,11 @@ export function createOwnerFactoryLaunchReview(
   }
   return createFactoryLaunchReview({
     evidenceDir, ...spend, inspect: inspectLaunchReview, verifySignedRange: verifyLaunchSignatures,
-    select(input, role) {
+    select(input, role, authorize) {
       return selectFactoryCoding({
         ...input, projectKey: input.ownerProjectKey, role, threadRef: input.item.threadRef,
         stepKind: input.step.kind === "review" ? "review" : "prompt",
-      }, registry, () => registry.turnRouting?.storage?.list() ?? []);
+      }, registry, () => registry.turnRouting?.storage?.list() ?? [], Date.now, authorize);
     },
     async listSkills(input) {
       const cwd = input.worktreePath;
@@ -84,7 +84,7 @@ export function createOwnerFactoryLaunchReview(
       const resolved = resolveStepPromptText(input.step, input.ownerProjectKey, snippets);
       return resolved.text;
     },
-    async startTurn(input, { id, prompt, model, reasoningEffort, repair }) {
+    async startTurn(input, { id, prompt, model, reasoningEffort, repair, factoryAccountId }) {
       const started = await registry.submitFactoryLaunchTurn({
         ...identity(input), queueEntryId: id, input: [{ type: "text", text: prompt }], model,
         reviewFix: Boolean(repair),
@@ -96,7 +96,7 @@ export function createOwnerFactoryLaunchReview(
           } } : {}),
         },
       }, {
-        model, reasoningEffort, worktreePath: input.worktreePath,
+        model, reasoningEffort, factoryAccountId, worktreePath: input.worktreePath,
         authorize: (reservation) => guard(input, reservation),
       });
       if (started.status !== "started") throw new Error("Factory turn was not admitted at the checkpoint.");

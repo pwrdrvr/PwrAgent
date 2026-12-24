@@ -2979,7 +2979,9 @@ export class DesktopBackendRegistry {
         const grants = await factoryWorkerGrants(this, caller, caller.turnId);
         if (!grants.includes("configure_factory_project_workflow")) return false;
         const origin = await this.readTurnCausalMessagingOrigin(caller);
-        if (origin?.causalMessagingAmbiguous || (origin?.causalMessagingSource && !await this.canManagePwrAgent(caller))) return false;
+        const messaging = origin?.causalMessagingSource || origin?.kind === "messaging"
+          || this.currentTurnInputSource({ ...caller, turnId: caller.turnId }) === "messaging";
+        if (origin?.causalMessagingAmbiguous || (messaging && !await this.canManagePwrAgent(caller))) return false;
         return this.isLiveDynamicToolCall(caller.backend, caller);
       },
       readTurnCausalMessagingOrigin: (context: Parameters<typeof this.readTurnCausalMessagingOrigin>[0]) => this.readTurnCausalMessagingOrigin(context),
@@ -15874,6 +15876,13 @@ export class DesktopBackendRegistry {
     }
   }
 
+  factoryClaudeAccount(threadId: string, model: string) {
+    const backend: typeof this.claudeBackend & {
+      factorySessionAccountId?(threadId: string, model: string): string | undefined;
+    } = this.claudeBackend;
+    return backend.factorySessionAccountId?.(threadId, model);
+  }
+
   factoryReviewerSupported(backend: AppServerBackendKind) {
     return backend === "codex" || (isAcpBackendId(backend) && this.acpBackend.supportsManagedReview(backend));
   }
@@ -16087,7 +16096,7 @@ export class DesktopBackendRegistry {
       const overlay = await this.overlayStore.getThreadOverlayState(params);
       const baseSettings = await this.resolveModelSettings("claude", {
         model: params.model ?? overlay?.model,
-        reasoningEffort: params.reasoningEffort ?? overlay?.reasoningEffort,
+        reasoningEffort: factoryPin ? params.reasoningEffort : params.reasoningEffort ?? overlay?.reasoningEffort,
       });
       const modelSettings = factoryPin ? baseSettings
         : await this.routingTools?.service.route(params, baseSettings, this.routingProjectKey(params)) ?? baseSettings;
@@ -16185,7 +16194,16 @@ export class DesktopBackendRegistry {
           try {
             if (factoryPin) await assertFactoryTurnPin(factoryPin, prepared,
               await this.resolveThreadWorkspaceCwd(params.backend, params.threadId));
-            const started = await this.submitReportOrTurn(params, () => this.claudeBackend.startTurn({ ...prepared, onSessionClosed: handleSessionClosed }));
+            const started = await this.submitReportOrTurn(params, () => {
+              if (factoryPin && (!factoryPin.factoryAccountId
+                || factoryPin.factoryAccountId !== this.factoryClaudeAccount(params.threadId, factoryPin.model))) {
+                throw new Error("Factory Claude session or account changed before dispatch.");
+              }
+              return this.claudeBackend.startTurn({
+                ...prepared, onSessionClosed: handleSessionClosed,
+                ...(factoryPin ? { factoryAccountId: factoryPin.factoryAccountId } : {}),
+              });
+            });
             startedTurnId = started.turnId;
             if (endedTurnIds) {
               if (!endedTurnIds.has(started.turnId)) {
@@ -16274,8 +16292,8 @@ export class DesktopBackendRegistry {
         model: requestedModel,
         reasoningEffort: migrationApplied
           ? overlay?.reasoningEffort
-          : params.reasoningEffort ?? overlay?.reasoningEffort,
-        reasoningEffortsByModel: overlay?.reasoningEffortsByModel,
+          : factoryPin ? params.reasoningEffort : params.reasoningEffort ?? overlay?.reasoningEffort,
+        reasoningEffortsByModel: factoryPin ? undefined : overlay?.reasoningEffortsByModel,
       });
       const modelSettings = factoryPin ? baseSettings
         : await this.routingTools?.service.route(params, baseSettings, this.routingProjectKey(params)) ?? baseSettings;

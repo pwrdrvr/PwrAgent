@@ -8,6 +8,9 @@ import * as runtime from "../thread-reviews/thread-review-runtime";
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
+import { parseTurnRoutingRule } from "@pwragent/shared/turn-routing";
+import { TurnRoutingStore } from "../storage/turn-routing-storage";
+import { TurnRoutingService } from "../turn-routing";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
 import type { FactoryLaunchInput, FactoryLaunchReservation } from "../factory-automatic-scheduler";
 import type { FactoryLaunchSpend } from "../factory/factory-launch-review-ports";
@@ -131,7 +134,8 @@ async function ownerFixture(investigate = false) {
   const reviews = new ThreadReviewService(new SqliteThreadReviewStorage(db));
   setDesktopOverlayStoreForTests(overlayStore);
   vi.spyOn(runtime, "getThreadReviewService").mockReturnValue(reviews);
-  const models = [{ id: model, label: "Terra", current: true, supportsReasoning: true, reasoningEfforts: ["medium", "high"] }];
+  const models = [{ id: model, label: "Terra", current: true, supportsReasoning: true, reasoningEfforts: ["medium", "high"] },
+    { id: "alternative", label: "Alternative", current: false, supportsReasoning: true, reasoningEfforts: ["medium", "high"] }];
   const codexClient = new MockBackendClient({
     initializeResult: { methods: ["thread/start", "turn/start", "review/start", "thread/resume"] },
     models,
@@ -153,6 +157,7 @@ async function ownerFixture(investigate = false) {
   });
   vi.spyOn(registry, "listSkills").mockResolvedValue({ data: [{ cwd, skills: FACTORY_PR_LATE_SKILLS.map((name) => ({ name })) }] });
   const spend = { reserveSpend: vi.fn<FactoryLaunchSpend["reserveSpend"]>(async () => async () => {}), maxTurnUsd: () => 0 };
+  const routing = new TurnRoutingService(new TurnRoutingStore(db), undefined, async () => ({ models }), () => false);
   const owner = () => createOwnerFactoryLaunchReview(registry, tempDir, spend);
   const reservations: FactoryLaunchReservation[] = [];
   const input: FactoryLaunchInput = {
@@ -203,7 +208,7 @@ async function ownerFixture(investigate = false) {
     removeTempStateDbDir(tempDir);
     vi.unstubAllEnvs();
   }
-  return { close, completeChild, registry, owner, input, codexClient, reviews, overlayStore, cwd, git, tempDir, spend, reservations };
+  return { close, completeChild, registry, owner, routing, input, codexClient, reviews, overlayStore, cwd, git, tempDir, spend, reservations };
 }
 
 it("honors a saved review opt-out before admitting any repair", async () => {
@@ -279,6 +284,35 @@ it("delivers the saved prompt to the author at Terra medium without changing mod
     expect(reservations[0]!.ownsReservation()).toBe(false);
     expect(route).not.toHaveBeenCalled();
     expect(preference).not.toHaveBeenCalled();
+  } finally { await close(); }
+});
+
+it.each(["admit", "cancel", "exclude"])("pins the selected PR Late model before submission (%s)", async action => {
+  const { owner, input, routing, registry, close, codexClient, spend } = await ownerFixture(true);
+  try {
+    vi.spyOn(registry, "turnRouting", "get").mockReturnValue(routing);
+    input.step = { kind: "prompt", id: "investigate", label: "Audit", gate: "auto", text: "Inspect" };
+    input.automation.models.fallback = "alternative";
+    Object.assign(input.automation, { modelOptions: { fallback: { reasoningEffort: "high" } } });
+    routing.storage.upsert(parseTurnRoutingRule({
+      id: "temporary", match: { projectKey: input.projectKey, stepKind: "prompt" }, set: {},
+      group: [{ backend: "codex", model: "unapproved" }, { backend: "codex", model: "alternative", reasoningEffort: "high" }],
+      factory: { startsAt: Date.now() - 1_000, expiresAt: Date.now() + 60_000 },
+    }));
+    if (action === "exclude") input.automation.excludedThreadRefs.push(input.item.threadRef);
+    if (action === "cancel") input.authorize = async () => { routing.storage.delete("temporary"); };
+    const result = await owner().advance(input);
+    if (action !== "admit") {
+      expect(result.status).toBe(action === "exclude" ? "blocked" : "deferred");
+      expect(spend.reserveSpend).not.toHaveBeenCalled();
+      expect(codexClient.startTurnCallCount).toBe(0);
+    } else {
+      expect(result.status).toBe("running");
+      expect(codexClient.lastStartTurnParams).toMatchObject({ model: "alternative", reasoningEffort: "high" });
+      routing.storage.delete("temporary");
+      expect(await owner().advance({ ...input, resume: true })).toMatchObject({ status: "running" });
+      expect(codexClient.startTurnCallCount).toBe(1);
+    }
   } finally { await close(); }
 });
 

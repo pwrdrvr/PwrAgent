@@ -1,5 +1,5 @@
 import {
-  factoryPreferenceProblem, explainTurnRoute, matchingTurnRules, resolveTurnRoute, turnRouteDestination,
+  FACTORY_USAGE_TTL_MS, factoryPreferenceProblem, explainTurnRoute, matchingTurnRules, resolveTurnRoute, turnRouteDestination,
 } from "@pwragent/owner-core/turn-routing-engine";
 import { codexProviderIdOfModel } from "@pwragent/shared/codex-model-providers";
 import { findOfferedModelOption } from "@pwragent/shared/model-menu";
@@ -196,7 +196,10 @@ export type CodingDecision = {
   effective?: CodingTarget;
   source: "rule" | "default" | "held";
   ruleId?: string;
+  chosenIndex?: number;
+  reason?: string;
   until?: number;
+  defaultResumesBy?: number;
   nextEvaluationAt?: number;
   skipped: { id: string; index?: number; reason: string }[];
   diagnostics: string[];
@@ -205,16 +208,18 @@ export type CodingDecision = {
 /** Pre-admission only. Never replace a pinned target on a running turn. */
 export async function selectFactoryCoding(
   request: CodingRequest, owner: CodingOwner, readRules: () => readonly StoredTurnRoutingRule[], clock = Date.now,
+  authorize?: () => Promise<void>,
 ): Promise<CodingDecision> {
   const result: CodingDecision = { source: "held", skipped: [], diagnostics: [] };
   const hold = codingHold(request);
   if (hold) return { ...result, diagnostics: [hold] };
   const { backends } = await owner.listBackends({ includeUnavailable: true });
-  const resolve = codingTargets(request, owner, backends);
+  if (authorize) await authorize();
+  const now = clock();
+  const resolve = codingTargets(request, owner, backends, now);
   const rules = readRules().filter(rule => rule.factory && rule.match.projectKey === request.projectKey)
     .sort((a, b) => b.priority - a.priority || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const windows = rules.some(rule => rule.factory?.usage) ? factoryUsage(owner, backends) : new Map();
-  const now = clock();
   function boundary(at: number) {
     if (at > now && (!result.nextEvaluationAt || at < result.nextEvaluationAt)) result.nextEvaluationAt = at;
   }
@@ -223,10 +228,18 @@ export async function selectFactoryCoding(
     const { startsAt, expiresAt, usage } = factory!;
     const reason = factoryPreferenceProblem(rule, request, now, windows);
     const until = usage?.condition === "until_reset" ? Math.min(expiresAt, usage.resetAt) : expiresAt;
-    if (rule.enabled) {
+    if (rule.enabled && reason !== "Scope mismatch." && until > now && startsAt < until) {
+      result.defaultResumesBy = Math.max(result.defaultResumesBy ?? 0, until);
       boundary(startsAt);
       boundary(until);
-      if (usage) boundary(usage.resetAt);
+      if (usage) {
+        boundary(usage.resetAt);
+        const row = windows.get(usage.window);
+        if (row) {
+          boundary(row.resetAt);
+          boundary(row.observedAt + FACTORY_USAGE_TTL_MS);
+        }
+      }
     }
     if (reason || result.effective) {
       result.skipped.push({ id, reason: reason ?? "Lower priority." });
@@ -238,6 +251,9 @@ export async function selectFactoryCoding(
       else {
         result.effective = target;
         result.ruleId = id;
+        result.chosenIndex = index;
+        result.reason = usage ? "First approved candidate matching scope, time and usage."
+          : "First approved candidate matching scope and time.";
         result.until = until;
         result.source = "rule";
         break;
@@ -250,6 +266,7 @@ export async function selectFactoryCoding(
     else {
       result.effective = target;
       result.source = "default";
+      result.reason = "No active preference supplied an eligible target. Using the approved role default.";
     }
   }
   return result;
