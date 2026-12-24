@@ -24,6 +24,10 @@ export const MESSAGING_BINDING_REVOKE_FORBIDDEN_MESSAGE =
 export const MESSAGING_BINDING_REVOKE_OFFLINE_MESSAGE =
   "The owning instance is offline. Unbind the conversation once it reconnects.";
 
+/** What a viewer hears when the owner took the request but not its result. */
+export const MESSAGING_BINDING_REVOKE_UNCONFIRMED_MESSAGE =
+  "The owning instance did not confirm the unbind. Check whether the conversation is still bound, then try again.";
+
 /**
  * How each field of a desktop Unbind reaches the instance that revokes it.
  * `forward` fields travel to a peer owner as its request, and the owner

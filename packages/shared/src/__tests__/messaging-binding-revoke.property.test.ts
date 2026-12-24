@@ -13,6 +13,8 @@ import {
   readFederationRevokeThreadMessagingBindingRequest,
   UNBIND_MESSAGING_THREAD_FIELD_POLICY,
 } from "../contracts/messaging-binding-revoke";
+import { commands } from "../contracts/pwf3-registry";
+import { encodeValue } from "../contracts/pwf3-schema";
 
 /**
  * Who offers Unbind. A binding chip on a peer's row is the peer's binding,
@@ -175,5 +177,25 @@ describe("Unbind across federation", () => {
     };
     void _extraGenerator;
     expect(Object.keys(UNBIND_MESSAGING_THREAD_FIELD_POLICY).sort()).toEqual(Object.keys(REQUEST_FIELDS).sort());
+  });
+
+  it("carries every forwarded field, at its full length, in the native command too", () => {
+    const { target, input } = commands["messaging.unbind"];
+    const names = (schema: { describe(): { kind: string } }) => {
+      const described = schema.describe() as { kind: string; fields?: Array<{ name: string }> };
+      expect(described.kind).toBe("record");
+      return described.fields!.map((field) => field.name);
+    };
+    const forwarded = Object.entries(UNBIND_MESSAGING_THREAD_FIELD_POLICY)
+      .filter(([, policy]) => policy === "forward").map(([field]) => field);
+    expect([...names(target), ...names(input)].sort()).toEqual(forwarded.sort());
+    // The longest binding the RPC accepts, and one byte past it.
+    for (const length of [1024, 1025]) {
+      const typedInput = { bindingId: "b".repeat(length), connectionId: "c".repeat(length) };
+      const accepted = readFederationRevokeThreadMessagingBindingRequest({ ...typedInput, backend: "codex", threadId: "t" });
+      if (accepted) expect(() => encodeValue(input, typedInput)).not.toThrow();
+      else expect(() => encodeValue(input, typedInput)).toThrow();
+      expect(accepted !== undefined).toBe(length === 1024);
+    }
   });
 });

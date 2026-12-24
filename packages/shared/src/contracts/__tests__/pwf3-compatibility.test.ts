@@ -28,12 +28,18 @@ it("preserves v1.6.32 with the three published v1.6.33 Connect changes after rem
     ["command.dispatch", "tcp.stopServer", 11, 3, 128n],
     ["command.receipt", "tcp.stopServer", 11, 3, 128n],
   ]);
+  const unbindOps = pwf3Operations.filter(op => op.variant === "messaging.unbind");
+  expect(unbindOps.map(op => [op.method, op.profileId, op.profileVersion, op.additionalProfiles, op.requiredGrantScopes])).toEqual([
+    ["command.dispatch", 7, 3, [[2, 5]], 2052n],
+    ["command.receipt", 7, 3, [[2, 5]], 2052n],
+  ]);
   const work = pwf3Operations.filter(op => [
     "owner", "owner.watch", "todo.cards", "operator.queue", "research.records", "notifications.inbox",
     "todo.change", "operator.respond", "research.apply", "notifications.change",
   ].includes(String(op.variant)));
   expect(work).toHaveLength(14);
-  const earlier = pwf3Operations.filter(op => !added.includes(op) && !serverOps.includes(op) && !work.includes(op));
+  const earlier = pwf3Operations.filter(op => !added.includes(op) && !serverOps.includes(op) && !unbindOps.includes(op)
+    && !work.includes(op));
   expect(earlier).toHaveLength(Object.keys(published).length);
   expect(fingerprints(earlier, true)).toEqual(published);
   expect(fingerprints(pwf3Operations)).toEqual({ ...published, ...extensions });

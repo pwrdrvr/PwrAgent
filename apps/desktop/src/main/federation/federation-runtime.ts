@@ -12911,11 +12911,18 @@ function localBackendOperations(
     // required turn_control. The revoker checks the binding is one this
     // owner's row for the thread shows and runs this owner's own pipeline.
     async revokeThreadMessagingBindingV1(request, options) {
-      if (!messagingBindingRevoker) throw new Error("Messaging is not available on this instance yet.");
-      const result = await messagingBindingRevoker(request);
+      const requester = { bindingId: request.bindingId, requesterInstanceId: options?.requesterInstanceId };
+      let result: FederationRevokeThreadMessagingBindingResultV1;
+      try {
+        if (!messagingBindingRevoker) throw new Error("Messaging is not available on this instance yet.");
+        result = await messagingBindingRevoker(request);
+      } catch (error) {
+        // A native receipt records only that the outcome is uncertain.
+        log.warn("peer messaging unbind failed", { ...requester, error });
+        throw error;
+      }
       log.info("peer messaging unbind", {
-        bindingId: request.bindingId,
-        requesterInstanceId: options?.requesterInstanceId,
+        ...requester,
         outcome: result.outcome,
         notifiedPlatform: result.notifiedPlatform,
       });

@@ -97,7 +97,7 @@ const examples = vectors(codec, sha256);
 const fromHex = (s: string) => Uint8Array.from(Buffer.from(s, "hex"));
 const support = {
   coreFeatureBits: PWF3_CORE_FEATURE_MASK, profiles: new Map(Object.values(ProfileId).map(k =>
-    [k, k === ProfileId.NAVIGATION ? 4 : k === ProfileId.CONNECT ? 9 : k === ProfileId.THREADS_CORE ? 5 : k === ProfileId.REALTIME_TCP ? 3 : 2])),
+    [k, k === ProfileId.NAVIGATION ? 4 : k === ProfileId.CONNECT ? 9 : k === ProfileId.THREADS_CORE ? 5 : k === ProfileId.REALTIME_TCP || k === ProfileId.MESSAGING ? 3 : 2])),
 };
 const client = PeerRole.client;
 
@@ -213,10 +213,7 @@ it("enforces numeric, text, size, recursion and projection boundaries", () => {
 type Disposition = ["domain.read", keyof typeof queries]
   | ["command.dispatch" | "command.receipt", keyof typeof commands]
   | ["collection.read", keyof typeof collections]
-  | ["thread.describe" | "thread.history" | "resource.prepare" | "search.content" | "retired"]
-  // RFC §8.9 names its profile and family, but the frozen ABI has no opcode
-  // for it yet. Allocating one is a published protocol change.
-  | ["unallocated", 7, "D"];
+  | ["thread.describe" | "thread.history" | "resource.prepare" | "search.content" | "retired"];
 const inventory: Record<string, Disposition> = {
   getNavigationQueryPage: ["collection.read", 1],
   getProjectPage: ["collection.read", 1],
@@ -383,7 +380,7 @@ const inventory: Record<string, Disposition> = {
   terminateBackgroundTerminal: ["command.dispatch", "pty.close"],
   supportsMessagingPdfTools: ["domain.read", "messaging.pdf"],
   readMessagingPlatformStatuses: ["domain.read", "messaging.platforms"],
-  revokeThreadMessagingBindingV1: ["unallocated", 7, "D"],
+  revokeThreadMessagingBindingV1: ["command.dispatch", "messaging.unbind"],
   applicationWorkspaceExists: ["domain.read", "admin.workspace"],
   readApplications: ["domain.read", "admin.applications"],
   readPwrSnapConnectionStatus: ["domain.read", "admin.capture"],
@@ -415,10 +412,8 @@ it("accounts for each backend name once, including four retired handlers", () =>
   expect(new Set(names).size).toBe(names.length);
   expect(Object.keys(inventory).sort()).toEqual(names.sort());
   expect(Object.values(inventory).filter(([m]) => m === "retired")).toHaveLength(4);
-  expect(Object.keys(inventory).filter(name => inventory[name][0] === "unallocated"))
-    .toEqual(["revokeThreadMessagingBindingV1"]);
   for (const [name, [method, tag]] of Object.entries(inventory)) {
-    if (method !== "retired" && method !== "unallocated") {
+    if (method !== "retired") {
       expect(tag === undefined ? getPwf3Operation(method) : getPwf3Operation(method, tag), name).toBeDefined();
     }
     expect(getPwf3Operation("backend." + name)).toBeUndefined();

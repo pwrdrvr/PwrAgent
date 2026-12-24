@@ -4510,7 +4510,8 @@ describe("DesktopMessagingRuntime", () => {
         revokeFirst: true, chipShown: false },
     ];
 
-    async function runUnbind(scenario: Scenario, path: "local" | "federated") {
+    type UnbindPath = "local" | "legacy" | "native" | "native through a gateway";
+    async function runUnbind(scenario: Scenario, path: UnbindPath) {
       const { runtime, adapter } = await createRuntimeHarness();
       await runtime.start();
       await adapter.listener?.(buildCallbackEvent("bind:codex:thread-1", { backend: "codex", threadId: "thread-1" }));
@@ -4539,6 +4540,24 @@ describe("DesktopMessagingRuntime", () => {
       if (path === "local") {
         const { revokeOwnedThreadMessagingBinding } = await import("../messaging/thread-binding-revoke");
         revoked = (await revokeOwnedThreadMessagingBinding(runtime, request, "ui")).revoked;
+      } else if (path !== "legacy") {
+        // Real PWF3 sessions, authorization, receipts and dispatcher.
+        const { network } = await import("./helpers/pwf3-desktop-network");
+        const { revokePeerThreadMessagingBinding } = await import("../messaging/thread-binding-revoke");
+        const { unbindRemoteThreadMessagingBinding } = await import("../messaging/thread-binding-revoke-federation");
+        const { owner, viewer, gateway, backend, legacy, methods } = await network(path === "native through a gateway");
+        for (const node of [owner, viewer, gateway]) node?.caps.push("messaging_binding_revoke_v1");
+        Object.assign(owner.desktop.backend, {
+          revokeThreadMessagingBindingV1: (forwarded: Parameters<typeof revokePeerThreadMessagingBinding>[1]) =>
+            revokePeerThreadMessagingBinding(runtime, forwarded),
+        });
+        const target = { scope: "remote", instanceId: "owner" } as const;
+        revoked = (await unbindRemoteThreadMessagingBinding({ ...request, federationTarget: target }, target, {
+          connectedPeerTargets: () => [{ target, capabilities: viewer.caps }],
+          remoteBackend: () => backend,
+        })).revoked;
+        expect(methods).toContain("command.dispatch");
+        expect(legacy).not.toHaveBeenCalled();
       } else {
         const { FederationRouter } = await import("../federation/federation-router");
         const { FederationRpcEndpoint } = await import("../federation/federation-rpc");
@@ -4582,9 +4601,11 @@ describe("DesktopMessagingRuntime", () => {
     it.each(scenarios)("revokes the same bindings either way for $name", async (scenario) => {
       const { compareParityRecords } = await import("./helpers/differential-parity");
       const local = await runUnbind(scenario, "local");
-      const federated = await runUnbind(scenario, "federated");
-      expect(compareParityRecords({ scenario: scenario.name, leftLabel: "local", rightLabel: "federated", left: local, right: federated }))
-        .toEqual([]);
+      for (const path of ["legacy", "native", "native through a gateway"] as const) {
+        const peer = await runUnbind(scenario, path);
+        expect(compareParityRecords({ scenario: scenario.name, leftLabel: "local", rightLabel: path, left: local, right: peer }))
+          .toEqual([]);
+      }
       expect(local.values.revoked).toBe(scenario.chipShown);
       expect(local.values.detachedConfirmations).toBe(scenario.chipShown ? 1 : 0);
       expect(local.values.bindingsChangedBroadcast).toBe(scenario.chipShown);

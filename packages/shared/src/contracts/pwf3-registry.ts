@@ -1229,6 +1229,7 @@ function buildCommands() {
   const writeGit = command(5, 32n);
   const schedule = command(6, 8n);
   const deliver = command(7, 2048n);
+  const unbind = command(7, Pwf3GrantScope.SCOPE_THREAD_OPERATE | Pwf3GrantScope.SCOPE_MESSAGING_MANAGE);
   const build = command(8, 1024n);
   const investigate = command(9, 1028n);
   const shell = command(10, 64n);
@@ -1711,6 +1712,10 @@ function buildCommands() {
       ownerWork.operatorRespondRequest, ownerWork.operatorRespondReply),
     "research.apply": investigate(ownerTarget, ownerWork.researchApplyRequest, ownerWork.researchApplyReply),
     "notifications.change": operate(ownerTarget, ownerWork.notificationsChangeRequest, ownerWork.notificationsChangeReply),
+    // A binding ID joins its conversation key and its thread, so it can
+    // outgrow the 512 bytes either part may have.
+    "messaging.unbind": unbind(threadKey, row({ bindingId: text(1024, 1), connectionId: opt(text(1024, 1)) }),
+      row({ outcome: one("revoked", "not_found"), notifiedPlatform: bool })),
   });
   return { ...placementCommands(), ...turnCommands(), ...workspaceCommands(), ...administration() };
 }
@@ -2184,11 +2189,11 @@ function buildRegistry() {
     const { profileId, mask } = commands[tag];
     const { dispatch, lookup, receipt } = commandSchemas(tag);
     const additionalProfiles: Gate["additionalProfiles"] =
-      tag === "tcp.declareLink" || tag === "tcp.stopServer"
+      tag === "tcp.declareLink" || tag === "tcp.stopServer" || tag === "messaging.unbind"
       || tag === "todo.change" || tag === "operator.respond" || tag === "research.apply" || tag === "notifications.change" ? [[2, 5]] : tag === "factory.pr" ? [[5, 1]] : tag === "review.messaging" ? [[7, 1]] : [];
     const shared = {
       variant: tag, additionalProfiles,
-      ...(tag === "tcp.stopServer" && { profileVersion: 3 }),
+      ...((tag === "tcp.stopServer" || tag === "messaging.unbind") && { profileVersion: 3 }),
       coreFeatureBits: tag === "pty.reattach" ? relayFeature : 0n,
     };
     function turnGate(target: object) {
