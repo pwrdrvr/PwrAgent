@@ -1059,16 +1059,24 @@ function bindPty(pty: NonNullable<DesktopDomainOptions["pty"]>, writes: Partial<
   };
 }
 
+function isViewerAdminObservation(request: Request): request is Extract<DomainRead, { tag: "admin.capture" | "admin.load" }> {
+  return (request.tag === "admin.capture" || request.tag === "admin.load")
+    && request.selector.observation === true
+    && request.selector.viewer === true;
+}
+
 function check(options: DesktopDomainOptions, context: OwnerContext, request: Request, executing = false) {
   const viewer = context.authenticatedOrigin;
   const read = "selector" in request;
   const target = read ? request.selector : request.target;
   const mask = request.tag === "operator.respond" && request.target.operatorAction === "markSeen" ? 3n
+    : isViewerAdminObservation(request) ? (request.tag === "admin.capture" ? 3n : 1n)
     : read ? queries[request.tag].mask : commands[request.tag].mask;
   const capability = request.tag === "operator.queue" && request.selector.kind === "listDismissed" ? "operator_questions"
     : request.tag === "operator.respond" && request.target.operatorAction === "dismiss" ? "operator_questions"
     : request.tag === "thread.admission" && request.selector.ownerAdmission ? "messaging_route"
     : request.tag === "search.metadata" && request.selector.jump ? "thread_navigation"
+    : isViewerAdminObservation(request) ? (request.tag === "admin.capture" ? "pwrsnap_connection" : "thread_navigation")
       : read ? queryBindings[request.tag][1] : commandBindings[request.tag][1];
   const live = context.currentAccess?.();
   if (context.currentAccess && !live) deny();

@@ -8,7 +8,11 @@ import * as boundary from "../federation/cloudflare-security-validation";
 
 type Gate = "service-token" | "oauth" | "mtls";
 
-function harness(gate: Gate = "service-token", emails: string[] = ["Operator@Example.com"]) {
+function harness(
+  gate: Gate = "service-token",
+  emails: string[] = ["Operator@Example.com"],
+  Service = CloudflareSetupService,
+) {
   let stored: CloudflareSetupState | undefined;
   const calls: Array<{ method: string; path: string; body: Record<string, unknown> }> = [];
   const resources = new Map<string, Record<string, unknown>>();
@@ -72,7 +76,7 @@ function harness(gate: Gate = "service-token", emails: string[] = ["Operator@Exa
   const stopConnector = vi.fn(async () => undefined);
   const verifyListener = vi.fn(() => new CloudflareOriginProbes());
   const revokeEnrollment = vi.fn(async (_enrollmentId: string) => undefined);
-  const service = new CloudflareSetupService({
+  const service = new Service({
     load: async () => stored ? structuredClone(stored) : undefined,
     save: async (state) => { stored = structuredClone(state); },
     clear: async () => { stored = undefined; },
@@ -97,6 +101,31 @@ function harness(gate: Gate = "service-token", emails: string[] = ["Operator@Exa
     provision: () => service.provision("federation.example.com", 47830, gate, gate === "oauth" ? emails : undefined),
   };
 }
+
+it("loads certificate support only when mTLS first needs a credential", async () => {
+  vi.resetModules();
+  const loaded = vi.fn();
+  vi.doMock("../federation/cloudflare-certificates", async (importOriginal) => {
+    loaded();
+    return importOriginal<typeof import("../federation/cloudflare-certificates")>();
+  });
+  try {
+    const { expiringCloudflareTokens } = await import("../federation/cloudflare-token-expiry");
+    const { CloudflareSetupService: Service } = await import("../federation/cloudflare-setup-service");
+    for (const gate of ["oauth", "service-token", "mtls"] as const) {
+      const h = harness(gate, undefined, Service);
+      await h.service.status();
+      await h.connect();
+      expect(loaded).not.toHaveBeenCalled();
+      await h.provision();
+      expiringCloudflareTokens(h.state());
+      expect(loaded).toHaveBeenCalledTimes(gate === "mtls" ? 1 : 0);
+    }
+  } finally {
+    vi.doUnmock("../federation/cloudflare-certificates");
+    vi.resetModules();
+  }
+});
 
 describe("gateway authorization", () => {
   it("starts the two-minute wait only on publication, including across resume and manual validation", async () => {

@@ -1074,9 +1074,9 @@ function buildQueries() {
     "admin.workspace": admin(directory, flag),
     "admin.applications": admin(row({ ...page, observation: opt(lit(true)) }),
       row({ items: array(named, 200), nextCursor: opt(cursor), applications: opt(observations.applications) })),
-    "admin.capture": admin(row({ observation: opt(lit(true)) }),
+    "admin.capture": admin(row({ observation: opt(lit(true)), viewer: opt(lit(true)) }),
       row({ id, status: id, revision, capture: opt(observations.capture) })),
-    "admin.load": admin(row({ observation: opt(lit(true)) }),
+    "admin.load": admin(row({ observation: opt(lit(true)), viewer: opt(lit(true)) }),
       row({ busy: u16, capacity: u16, load: opt(observations.load) })),
     "admin.shutdown": admin(ownerTarget, atomic(lifecycle)),
     "admin.update": admin(ownerTarget, atomic(lifecycle)),
@@ -2105,8 +2105,16 @@ function buildRegistry() {
       continue;
     }
     if (tag === "messaging.platforms" || tag === "admin.applications" || tag === "admin.capture" || tag === "admin.load") {
-      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
-        selector.observation ? { additionalProfiles: [[2, 5]] } : {});
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) => {
+        if ("viewer" in selector && selector.viewer) {
+          if (!selector.observation) throw new SchemaError("constraint", ["selector"], "viewer observation");
+          return {
+            additionalProfiles: [[2, 6]] as const,
+            requiredGrantScopes: tag === "admin.capture" ? 3n : 1n,
+          };
+        }
+        return selector.observation ? { additionalProfiles: [[2, 5]] as const } : {};
+      });
       continue;
     }
     if (tag === "thread.skills" || tag === "model.recents" || tag === "files.recent") {

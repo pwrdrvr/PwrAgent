@@ -110,7 +110,7 @@ import {
   showFederationActivityWindow,
   setFederationActivityTopmost,
 } from "../federation-activity-window";
-import { getAdministrationOwner } from "../../federation/owner-access";
+import { getAdministrationOwner, isPwf3ObservationDeniedError } from "../../federation/owner-access";
 import {
   buildFederationAdvertisedEndpoints,
   collectFederationInterfaceAddresses,
@@ -531,15 +531,26 @@ export function registerFederationIpcHandlers(): void {
         const peer = runtime.connectedPeerTargets().find(
           (candidate) => candidate.target.instanceId === instanceId,
         );
-        if (!peer || !peer.capabilities.includes("thread_navigation")) {
+        if (
+          !peer
+          || !peer.capabilities.includes("thread_navigation")
+          || runtime.canObserveRemoteLoadStatus?.(peer.target) === false
+        ) {
           // Unreachable reads as "no load reading", never an error — a
           // polling health surface wants a missing indicator, not a
           // dialog, when a peer drops mid-poll.
           return {};
         }
-        return {
-          load: await runtime.remoteBackend(peer.target).getLoadStatus(),
-        };
+        try {
+          return {
+            load: await runtime.remoteBackend(peer.target).getLoadStatus(),
+          };
+        } catch (error) {
+          if (isPwf3ObservationDeniedError(error)) {
+            runtime.noteRemoteLoadScopeDenied?.(peer.target);
+          }
+          return {};
+        }
       } catch {
         return {};
       }

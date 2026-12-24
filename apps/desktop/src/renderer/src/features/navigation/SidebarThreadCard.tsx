@@ -740,18 +740,17 @@ function SidebarThreadCardContent(props: {
     setVerified(undefined);
     if (!peerId || !folderPath || !api?.applicationWorkspaceExists || !api.readApplications) return;
     let current = true;
-    void Promise.all([
-      readPeerApplications(api.readApplications, peerId),
-      checkPeerApplicationWorkspace(api.applicationWorkspaceExists, peerId, folderPath),
-    ]).then(([applications, exists]) => {
-      if (!current || exists !== true) return;
+    void readPeerApplications(api.readApplications, peerId).then((applications) => {
+      if (!current) return;
       const terminal = applications.terminals.find((app) => app.canOpenWorkspace && app.id === applications.preferredTerminalId.value)
         ?? applications.terminals.find((app) => app.canOpenWorkspace);
-      if (terminal) {
+      if (!terminal) return;
+      return checkPeerApplicationWorkspace(api.applicationWorkspaceExists!, peerId, folderPath).then((exists) => {
+        if (!current || exists !== true) return;
         setVerified({ peerId, folderPath, terminal });
         onPeerApplicationsReady();
-      }
-    }, () => { /* An offline or older owner cannot confirm a usable launch target. */ });
+      });
+    }).catch(() => { /* An offline or older owner cannot confirm a usable launch target. */ });
     return () => { current = false; };
   }, [api, peerId, folderPath, onPeerApplicationsReady]);
   const cost = useThreadCardCost(thread);

@@ -58,7 +58,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     const identity = { id: local, scopes: peerAdmin ? 8191n : 4095n, key, sign: (data: Uint8Array) => sign(null, data, privateKey) };
     const caps: FederationCapability[] = [
       "durable_turn_requests_v1", "gateway_relay", "thread_navigation", "thread_detail", "turn_control", "remote_project_management_v1",
-      "federated_search", "turn_input_blobs", "messaging_route", "messaging_files", "file_pull", "file_push",
+      "federated_search", "turn_input_blobs", "messaging_route", "messaging_files", "file_pull", "file_push", "pwrsnap_connection",
       ...(peerAdmin ? [
         "peer_roles_v1" as const,
         "outpost_host_policy_v1" as const,
