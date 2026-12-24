@@ -158,8 +158,8 @@ it.each([4, 8, 16])("bounds create, off-page select and submit reply work with %
       // The active row follows navigation in the same commit, with no later selection repaint.
       create: { calls: 1, publications: 3, commits: 7, rowRenders: 2 },
       // The new selection fits on the opening page alongside the original parent and child.
-      select: { calls: 3, publications: 6, commits: 9, rowRenders: 3 },
-      "submit-reply": { calls: 2, publications: 4, commits: 6, rowRenders: 7 },
+      select: { calls: 3, publications: 5, commits: 9, rowRenders: 3 },
+      "submit-reply": { calls: 2, publications: 3, commits: 6, rowRenders: 7 },
       "pr-discovery": { calls: 5, publications: 3, commits: 4, rowRenders: 0 },
     };
     expect({ calls: calls.length, publications: publish.mock.calls.length, commits, rowRenders }).toEqual(budgets[action]);

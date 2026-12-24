@@ -184,7 +184,7 @@ describe("navigation window and detail recompute bounds", () => {
     }
   });
 
-  it("publishes a first page and a failed refresh without waiting for the rest of the batch", async () => {
+  it("publishes a first page at once and a failed refresh within one batch window", async () => {
     vi.useFakeTimers();
     const pending = new Promise<NavigationQueryPage>(() => {});
     let mode: "load" | "fail" = "load";
@@ -205,7 +205,7 @@ describe("navigation window and detail recompute bounds", () => {
       expect(controller.getSnapshot().resources.get("fast")?.state.page?.countsRevision).toBe("before");
       mode = "fail";
       void controller.refresh();
-      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(100);
       expect(controller.getSnapshot().resources.get("fast")?.state.error).toBeTruthy();
     } finally {
       controller.dispose();

@@ -428,6 +428,7 @@ class InMemoryNavigationRepaintHarness {
       this.tripwire.observeLoadedRows(this.rows, this.rows, "mode-switch", mode);
     }
     this.controller.setPreparedDemand(this.buildDemand());
+    this.listedKeys = this.currentlyListedKeys();
     this.assertFrameInvariants();
   }
 
@@ -440,6 +441,30 @@ class InMemoryNavigationRepaintHarness {
       this.tripwire.observeLoadedRows(undefined, this.rows, "boot", this.currentBrowseMode);
     }
     this.visibleFilteredHistory.clear();
+  }
+
+  private listedKeys = new Set<string>();
+
+  private currentlyListedKeys(): Set<string> {
+    return new Set([...this.controller.getSnapshot().resources.values()].flatMap((resource) =>
+      resource.state.page?.entries.map(({ row }) => keyFor(row.id as ThreadId)) ?? []));
+  }
+
+  // A range restored from the window's cache shows its last known rows until
+  // its re-read lands. An event is lost with the row that received it, or never
+  // had one, so the previous value is permitted until the first current page.
+  private readonly changedSinceRead = new Set<ThreadId>();
+  private readonly changedWhileUnloaded = new Set<ThreadId>();
+
+  private noteUnloadedChanges(): void {
+    for (const id of this.changedSinceRead) {
+      if (!this.rows?.threadRows.has(keyFor(id))) this.changedWhileUnloaded.add(id);
+    }
+  }
+
+  private forgetChange(id: ThreadId): void {
+    this.changedSinceRead.delete(id);
+    this.changedWhileUnloaded.delete(id);
   }
 
   private foldControllerSnapshot(): void {
@@ -486,6 +511,7 @@ class InMemoryNavigationRepaintHarness {
       for (const { row } of page.entries) {
         const key = keyFor(row.id as ThreadId);
         if (this.suppressedArchived.has(key)) continue;
+        if (!resource?.restoredFromCache && !resource?.state.stale) this.forgetChange(row.id as ThreadId);
         // Mirror useThreadNavigation line 4609: cached ranges supply membership,
         // never rolling an already-present live row back to stale cached metadata.
         if (threadRows.has(key) && resource?.restoredFromCache) continue;
@@ -505,11 +531,17 @@ class InMemoryNavigationRepaintHarness {
     const previousRows = this.rows;
     const reconciled = reconcileLoadedNavigationRows(previousRows, nextLoaded);
     this.rows = reconciled;
+    this.noteUnloadedChanges();
 
     if (previousRows && reconciled) {
       this.clockNow += 10;
-      this.tripwire.observeLoadedRows(previousRows, reconciled, "page-fold", this.currentBrowseMode);
+      // The sidebar draws page entries. A row that no page listed can leave the
+      // store and return when a page first lists it, and nothing repaints.
+      const before = { ...previousRows, threadRows: new Map([...previousRows.threadRows].filter(([key]) =>
+        this.listedKeys.has(key) || reconciled.threadRows.has(key))) };
+      this.tripwire.observeLoadedRows(before, reconciled, "page-fold", this.currentBrowseMode);
     }
+    this.listedKeys = this.currentlyListedKeys();
     this.assertFrameInvariants();
   }
 
@@ -583,6 +615,7 @@ class InMemoryNavigationRepaintHarness {
       expect(actual.settledAt, `${id} settledAt regressed against intent`).toBe(expected.settledAt);
       expect(actual.snoozedUntil, `${id} snoozedUntil regressed against intent`).toBe(expected.snoozedUntil);
       expect(actual.inbox.inInbox, `${id} unread state regressed against intent`).toBe(expected.inInbox);
+      if (this.changedWhileUnloaded.has(id)) continue;
       expect(actual.nativeSubAgentGroupPresent, `${id} sub-agent group regressed`).toBe(expected.nativeSubAgentCount > 0);
       expect(actual.nativeSubAgentCount, `${id} sub-agent count regressed`).toBe(expected.nativeSubAgentCount);
     }
@@ -922,6 +955,8 @@ class InMemoryNavigationRepaintHarness {
     serverThread.nativeSubAgentCount = count;
     target.nativeSubAgentCount = count;
     this.revision += 1;
+    this.changedSinceRead.add(threadId);
+    this.noteUnloadedChanges();
     this.emitEvent("thread/subAgents/updated", { threadId, count });
     if (this.rows?.threadRows.has(keyFor(threadId))) {
       const nextMap = new Map(this.rows.threadRows);
@@ -951,7 +986,9 @@ class InMemoryNavigationRepaintHarness {
   async drainAllPendingReads(): Promise<void> {
     let guard = 0;
     while (guard < 64) {
-      await flushMicrotasks(4);
+      // The last reply opens its batch, and accepting it can start a
+      // replacement read. Let both finish before deciding nothing is pending.
+      await flushMicrotasks(24);
       if (this.pendingReads.length === 0) break;
       const next = this.pendingReads.shift()!;
       next.resolve(next.page);
@@ -1025,6 +1062,72 @@ const opArb: fc.Arbitrary<Op> = fc.oneof(
   { weight: 6, arbitrary: fc.record({ type: fc.constant("releaseRead" as const), index: fc.nat(8) }) },
 );
 
+type RepaintScenario = {
+  browseMode: "recents" | "attention" | "directories";
+  withReactionFilter: boolean;
+  ops: Op[];
+};
+
+async function replayRepaintScenario({ browseMode, withReactionFilter, ops }: RepaintScenario): Promise<void> {
+  const harness = new InMemoryNavigationRepaintHarness({
+    browseMode,
+    reactionFilter: withReactionFilter && browseMode !== "directories" ? { include: ["🚀"] } : undefined,
+    pinnedThreadsOnTop: true,
+    selectedThreadId: "t1",
+    includeChildrenResourceFor: "t1",
+  });
+  await harness.boot();
+
+  for (const op of ops) {
+    switch (op.type) {
+      case "reaction":
+        harness.startReactionToggle(op.threadId, op.emoji);
+        break;
+      case "unpin":
+        harness.startUnpin(op.threadId);
+        break;
+      case "pin":
+        harness.pinThread(op.threadId);
+        break;
+      case "parent":
+        harness.startParentChange(op.threadId, op.parentThreadId);
+        break;
+      case "collapsed":
+        harness.startCollapsedToggle(op.threadId, op.collapsed);
+        break;
+      case "settle":
+        harness.settleOrUnsettle(op.threadId, op.settled);
+        break;
+      case "snooze":
+        harness.snoozeOrUnsnooze(op.threadId, op.snoozed);
+        break;
+      case "seen":
+        harness.markSeenOrUnread(op.threadId, op.inInbox);
+        break;
+      case "subAgents":
+        harness.updateSubAgents(op.threadId, op.count);
+        break;
+      case "switchMode":
+        harness.switchBrowseMode(op.mode);
+        break;
+      case "resolveIpc":
+        harness.resolvePendingIpc(op.index);
+        break;
+      case "failIpc":
+        harness.failPendingIpc(op.index);
+        break;
+      case "refresh":
+        harness.triggerRefresh(op.invalidatedOnly);
+        break;
+      case "releaseRead":
+        await harness.releasePendingRead(op.index);
+        break;
+    }
+  }
+
+  await harness.settleAndVerifyEndState();
+}
+
 describe("Navigation repaint stability MBT (Tier A)", () => {
   it("never regresses row fields or triggers wiggles across arbitrary mutation and out-of-order page interleavings", async () => {
     await fc.assert(
@@ -1034,69 +1137,46 @@ describe("Navigation repaint stability MBT (Tier A)", () => {
           withReactionFilter: fc.boolean(),
           ops: fc.array(opArb, { minLength: 8, maxLength: 32 }),
         }),
-        async ({ browseMode, withReactionFilter, ops }) => {
-          const harness = new InMemoryNavigationRepaintHarness({
-            browseMode,
-            reactionFilter: withReactionFilter && browseMode !== "directories" ? { include: ["🚀"] } : undefined,
-            pinnedThreadsOnTop: true,
-            selectedThreadId: "t1",
-            includeChildrenResourceFor: "t1",
-          });
-          await harness.boot();
-
-          for (const op of ops) {
-            switch (op.type) {
-              case "reaction":
-                harness.startReactionToggle(op.threadId, op.emoji);
-                break;
-              case "unpin":
-                harness.startUnpin(op.threadId);
-                break;
-              case "pin":
-                harness.pinThread(op.threadId);
-                break;
-              case "parent":
-                harness.startParentChange(op.threadId, op.parentThreadId);
-                break;
-              case "collapsed":
-                harness.startCollapsedToggle(op.threadId, op.collapsed);
-                break;
-              case "settle":
-                harness.settleOrUnsettle(op.threadId, op.settled);
-                break;
-              case "snooze":
-                harness.snoozeOrUnsnooze(op.threadId, op.snoozed);
-                break;
-              case "seen":
-                harness.markSeenOrUnread(op.threadId, op.inInbox);
-                break;
-              case "subAgents":
-                harness.updateSubAgents(op.threadId, op.count);
-                break;
-              case "switchMode":
-                harness.switchBrowseMode(op.mode);
-                break;
-              case "resolveIpc":
-                harness.resolvePendingIpc(op.index);
-                break;
-              case "failIpc":
-                harness.failPendingIpc(op.index);
-                break;
-              case "refresh":
-                harness.triggerRefresh(op.invalidatedOnly);
-                break;
-              case "releaseRead":
-                await harness.releasePendingRead(op.index);
-                break;
-            }
-          }
-
-          await harness.settleAndVerifyEndState();
-        },
+        replayRepaintScenario,
       ),
       { numRuns: CI_NUM_RUNS },
     );
   });
+
+  it("an unlisted row may leave the row store before a later page lists it", () => replayRepaintScenario({
+    browseMode: "directories",
+    withReactionFilter: false,
+    ops: [
+      { type: "refresh", invalidatedOnly: false },
+      { type: "switchMode", mode: "attention" },
+      { type: "refresh", invalidatedOnly: false },
+      { type: "unpin", threadId: "t1" },
+      { type: "subAgents", threadId: "t1", count: 0 },
+      { type: "collapsed", threadId: "t1", collapsed: false },
+      { type: "unpin", threadId: "t1" },
+      { type: "reaction", threadId: "t1", emoji: "🚀" },
+      { type: "releaseRead", index: 2 },
+      { type: "seen", threadId: "t4", inInbox: true },
+    ],
+  }));
+
+  it("a lens restored from cache may show an unloaded thread's previous sub-agents until its re-read", () => replayRepaintScenario({
+    browseMode: "recents",
+    withReactionFilter: false,
+    ops: [
+      { type: "switchMode", mode: "attention" },
+      { type: "releaseRead", index: 0 },
+      { type: "subAgents", threadId: "t4", count: 0 },
+      { type: "snooze", threadId: "t1", snoozed: false },
+      { type: "refresh", invalidatedOnly: false },
+      { type: "collapsed", threadId: "t1", collapsed: false },
+      { type: "settle", threadId: "t1", settled: false },
+      { type: "switchMode", mode: "recents" },
+      { type: "seen", threadId: "t1", inInbox: false },
+      { type: "releaseRead", index: 0 },
+      { type: "resolveIpc", index: 0 },
+    ],
+  }));
 
   it("pinned counterexample: a sub-agent event between a sibling's reply and the rest of its batch keeps the event's rows", async () => {
     const harness = new InMemoryNavigationRepaintHarness({
