@@ -798,12 +798,16 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       if (!routing || !session) return;
       const { navigation } = get(session);
       const route = { target: peer, path: [routing.local] };
-      const allowed = () => host.full(hop) && host.full(peer) && !routing.revoked(hop) && !routing.revoked(peer)
-        && routing.next(peer) === hop && byPeer.get(hop) === session;
+      const trusted = () => host.full(hop) && host.full(peer) && !routing.revoked(hop) && !routing.revoked(peer);
+      const allowed = () => trusted() && routing.next(peer) === hop && byPeer.get(hop) === session;
+      // Losing the link, including to its own replacement carrier, is
+      // retryable. Only lost authority or a withdrawn route is a refusal.
+      const lost = () => failure(trusted() && session.signal.aborted
+        ? session.closeCode ?? WireErrorCode.ERR_PEER_DISCONNECTED : WireErrorCode.ERR_SCOPE_DENIED);
       async function guarded<T>(read: () => Promise<Pwf3IpcResult<T>>) {
-        if (!allowed()) return failure(WireErrorCode.ERR_SCOPE_DENIED);
+        if (!allowed()) return lost();
         const result = await read();
-        return allowed() ? result : failure(WireErrorCode.ERR_SCOPE_DENIED);
+        return allowed() ? result : lost();
       }
       return {
         describe: (request: Parameters<typeof navigation.describe>[0], budget: number, signal: AbortSignal) =>

@@ -1396,7 +1396,8 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
       request: Parameters<Backend["getNavigationQueryPage"]>[0],
       options?: Parameters<Backend["getNavigationQueryPage"]>[1],
     ) {
-      const result = await read({
+      const signal = fleetSignal(options, 30000);
+      const load = (completeBaselineRevision?: string) => read({
         tag: "navigation.workspace",
         selector: queries["navigation.workspace"].selector.parse(omitUndefinedFields({
           pageIdentity: true,
@@ -1409,9 +1410,16 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
           readReason: request.readReason,
           pageSize: request.pageSize,
           cursor: request.cursor,
-          completeBaselineRevision: request.completeBaselineRevision,
+          completeBaselineRevision,
         }), "encode", []).value,
-      }, fleetSignal(options, 30000));
+      }, signal);
+      const { completeBaselineRevision: baseline } = request;
+      const result = await load(baseline).catch((error: unknown) => {
+        // Owners through 1.6.39 refuse their own "unchanged" answer. Ask once
+        // for the full page. A viewer without access is refused again.
+        if (baseline && error instanceof Error && "code" in error && error.code === E.ERR_SCOPE_DENIED) return load();
+        throw error;
+      });
       return {
         protocol: 2 as const,
         ...(result.identity ?? unsupported()),

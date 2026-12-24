@@ -1060,7 +1060,9 @@ export function buildDesktopPlatformServices(params: {
               version: 1 as const, directories: result.directoryGitProof.directories.map(([key, hash]): [string, string] => [key, hash]),
             } : undefined,
           } : undefined,
-          revision: result.generation,
+          // Relays and viewers through 1.6.39 require an unchanged page's
+          // revision to echo the baseline. It has no cursor to continue.
+          revision: result.unchanged ? result.countsRevision : result.generation,
           ownerEpoch: result.ownerEpoch,
           nextCursor: result.nextCursor,
           unchanged: result.unchanged,

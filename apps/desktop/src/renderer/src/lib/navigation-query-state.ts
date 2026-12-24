@@ -177,7 +177,7 @@ export function isNavigationPeerUnavailable(message: string | undefined, code?: 
 
 /** Busy replies report admission or a deadline, with no observation of the thread. */
 export function navigationReadWasBusy(message: string, code?: Code): boolean {
-  if (code !== undefined) return code === Code.ERR_OVERLOADED_BUSY;
+  if (code !== undefined) return code === Code.ERR_OVERLOADED_BUSY || code === Code.ERR_DEADLINE_EXCEEDED;
   return legacyBusy(message);
 }
 

@@ -690,7 +690,8 @@ it.each([false, true])("keeps admission evidence, bounded search variants and ow
     pendingRequest: { method: "approval", params: { threadId: "t", requestId: "r", prompt: "Continue?", turnId: null } } };
   const search = vi.fn(async (_request: unknown) => ({ threads: [], totalCount: 9, truncated: true }));
   const jump = vi.fn(async (_request: unknown) => ({ results: [summary], incomplete: true, notes: ["warming"] }));
-  const range = { revision: "rev", ownerEpoch: "epoch", start: 10, count: 3 };
+  // A viewer retains rows by content revision, never by the owner's snapshot ID.
+  const range = { revision: "counts", ownerEpoch: "epoch", start: 10, count: 3 };
   const page = { protocol: 2, queryKey: "owner-key", generation: "rev", countsRevision: "counts", ownerEpoch: "epoch",
     observation: 6, coverage: { state: "complete" }, counts: { total: 21, active: 1, unread: 1, review: 0 },
     rangeUnchanged: { start: 10, count: 3 }, rangeStart: 10, entries: [], directories: [], nextCursor: "next", complete: false };
