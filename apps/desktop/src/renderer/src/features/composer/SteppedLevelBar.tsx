@@ -37,6 +37,8 @@ export function SteppedLevelBar(props: {
   dataAttribute: string;
   /** Fills the chosen segments with the accent's warning weight. */
   hot?: boolean;
+  /** Include labels in the slider hit area. Access keeps its help buttons outside. */
+  ticksOnTrack?: boolean;
   /** Whether stop `index` gets a tick label. Every stop by default. */
   labelled?: (index: number, shown: number) => boolean;
   onCommit: (index: number) => void;
@@ -79,6 +81,43 @@ export function SteppedLevelBar(props: {
   };
   const columns = { gridTemplateColumns: `repeat(${count}, minmax(0, 1fr))` };
 
+  const ticks = (
+    <div className="stepped-bar__ticks" style={columns}>
+      {stops.map((stop, index) => {
+        const text = props.labelled && !props.labelled(index, shown) ? "" : stop.tick;
+        if (stop.disabled && stop.reason) {
+          return (
+            <button
+              aria-description={stop.reason}
+              aria-disabled="true"
+              aria-label={`${stop.tick}, unavailable`}
+              className="stepped-bar__tick stepped-bar__tick--disabled tooltip-target"
+              data-tooltip={stop.reason}
+              key={stop.key}
+              type="button"
+            >
+              {text}
+            </button>
+          );
+        }
+        return (
+          <span
+            aria-hidden="true"
+            data-stepped-stop={props.ticksOnTrack ? index : undefined}
+            className={[
+              "stepped-bar__tick",
+              index === shown ? "is-on" : "",
+              stop.disabled ? "stepped-bar__tick--disabled" : "",
+            ].filter(Boolean).join(" ")}
+            key={stop.key}
+          >
+            {text}
+          </span>
+        );
+      })}
+    </div>
+  );
+
   return (
     <div className={["stepped-bar", props.className].filter(Boolean).join(" ")}>
       <div
@@ -91,6 +130,7 @@ export function SteppedLevelBar(props: {
         aria-valuetext={props.valueText}
         className={[
           "stepped-bar__track",
+          props.ticksOnTrack ? "stepped-bar__track--with-ticks" : "",
           value < 0 && preview === undefined && props.shown === undefined ? "is-unset" : "",
           props.hot ? "is-hot" : "",
         ].filter(Boolean).join(" ")}
@@ -159,40 +199,9 @@ export function SteppedLevelBar(props: {
             {...{ [`data-${props.dataAttribute}`]: stop.key }}
           />
         ))}
+        {props.ticksOnTrack ? ticks : null}
       </div>
-      <div className="stepped-bar__ticks" style={columns}>
-        {stops.map((stop, index) => {
-          const text = props.labelled && !props.labelled(index, shown) ? "" : stop.tick;
-          if (stop.disabled && stop.reason) {
-            return (
-              <button
-                aria-description={stop.reason}
-                aria-disabled="true"
-                aria-label={`${stop.tick}, unavailable`}
-                className="stepped-bar__tick stepped-bar__tick--disabled tooltip-target"
-                data-tooltip={stop.reason}
-                key={stop.key}
-                type="button"
-              >
-                {text}
-              </button>
-            );
-          }
-          return (
-            <span
-              aria-hidden="true"
-              className={[
-                "stepped-bar__tick",
-                index === shown ? "is-on" : "",
-                stop.disabled ? "stepped-bar__tick--disabled" : "",
-              ].filter(Boolean).join(" ")}
-              key={stop.key}
-            >
-              {text}
-            </span>
-          );
-        })}
-      </div>
+      {props.ticksOnTrack ? null : ticks}
     </div>
   );
 }

@@ -214,6 +214,33 @@ describe("to-do dispatch model picker", () => {
     expect(screen.queryByText("Picked for this card")).toBeNull();
   });
 
+  it("dispatches the effort named by the label clicked under Current on the Recent tab", async () => {
+    const astra = { ...codex, model: "gpt-6.3-astra", reasoningEffort: "low" };
+    const catalog = backends.map((backend) => backend.kind !== "codex" ? backend : {
+      ...backend,
+      launchpadOptions: { models: [{
+        id: astra.model, label: "GPT-6.3-Astra", current: true, supportsReasoning: true,
+        reasoningEfforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"], defaultReasoningEffort: "low",
+      }] },
+    });
+    const { onRun } = setup(base, [astra], catalog);
+    const panel = await openPicker();
+    fireEvent.click(within(panel).getByRole("option", { name: /GPT-6.3-Astra, low effort/ }));
+    const current = within(panel).getByRole("region", { name: "Current" });
+    const slider = within(current).getByRole("slider", { name: "Effort" });
+    expect(slider.getAttribute("aria-valuetext")).toBe("low");
+    const tick = within(current).getByText("high", { selector: ".stepped-bar__tick" });
+    fireEvent.pointerDown(tick, { button: 0, pointerId: 1 });
+    fireEvent.pointerUp(tick, { button: 0, pointerId: 1 });
+    expect(slider.getAttribute("aria-valuetext")).toBe("high");
+    expect(screen.getByTestId("todo-dispatch-model").getAttribute("data-effort")).toBe("high");
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    fireEvent.click(screen.getByRole("button", { name: "Start thread" }));
+    expect(onRun).toHaveBeenCalledWith(base, expect.objectContaining({
+      modelSettings: { ...astra, reasoningEffort: "high" },
+    }));
+  });
+
   it("uses per-thread memory ahead of a suggestion and offers Use suggestion", async () => {
     setup({ ...base, action: { type: "start_thread", prompt: "Go", reasoningEffort: "xhigh" },
       dispatchDefaults: { thread, lastDispatch: codex } });

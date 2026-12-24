@@ -1394,6 +1394,7 @@ function EffortSection({ effort, children }: {
             disabled={effort.disabled}
             labelled={(stop, chosen) => effortStopLabelled(stop, count, chosen)}
             stops={levels.map((stop) => ({ key: stop, tick: stop }))}
+            ticksOnTrack
             value={index}
             valueText={index >= 0 ? levels[index]!
               : isDefault ? effort.defaultOption?.label ?? ""

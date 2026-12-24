@@ -24,6 +24,25 @@ const A11Y_EXTRA_RULES = [
 ];
 
 test.describe("Geometric & interaction UI invariants workbench", () => {
+  test("each Astra effort label selects the same level as its segment", async ({ page }) => {
+    await page.goto("/ui-invariants-workbench.html");
+    await page.waitForFunction(() => document.body.dataset.workbenchReady === "true");
+    await page.evaluate(() => window.uiInvariantsWorkbench!.mount({
+      theme: "dark", composerMode: "launchpad", daybreakCatalog: true, sidebarHidden: true,
+    }));
+    const pill = page.getByTestId("composer-model-settings");
+    await pill.click();
+    const bar = page.getByTestId("composer-model-settings-panel").locator(".model-settings__effort-bar");
+    await page.evaluate(() => document.fonts.ready.then(() => undefined));
+    const labels = await bar.locator(".stepped-bar__tick").allTextContents();
+    expect(labels).toEqual(["low", "medium", "high", "xhigh", "max", "ultra"]);
+    for (const label of labels) {
+      await bar.getByText(label, { exact: true }).click();
+      await expect(pill).toHaveAttribute("data-effort", label);
+      await expect(bar.getByRole("slider")).toHaveAttribute("aria-valuetext", label);
+    }
+  });
+
   test("Daybreak keeps eligible older models reachable and makes a change to Standard reversible", async ({ page }) => {
     await page.goto("/ui-invariants-workbench.html");
     await page.waitForFunction(() => document.body.dataset.workbenchReady === "true");
