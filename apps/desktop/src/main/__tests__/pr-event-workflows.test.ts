@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { ScriptRegistry } from "@pwragent/owner-core/script-registry";
@@ -55,7 +56,8 @@ function fixture(decisions?: (db: StateDb) => OpenAIDecisionsService) {
       }
     }
   }
-  const store = new ObservedStore(db, path.join(tempDir, "graphs"), builtinWorkflows);
+  const graphDir = path.join(tempDir, "graphs");
+  const store = new ObservedStore(db, graphDir, builtinWorkflows);
   const registry = new ScriptRegistry(new ScriptStore(db), new ScriptFileStore(tempDir), builtinScripts, compileScript);
   const settings = {
     decisions: true, merged: false, text: "Sensitive fixture: add a regression test", safety: "safe",
@@ -146,7 +148,7 @@ function fixture(decisions?: (db: StateDb) => OpenAIDecisionsService) {
     await Promise.resolve();
     return result;
   }
-  return { host, prompts: new PromptTemplateService(tempDir), run, terminal, completion, heads, db, calls, promptProjects, history, notice, settings, decision, route, generate, store, service, scripts, triggers };
+  return { host, prompts: new PromptTemplateService(tempDir), run, terminal, completion, heads, db, graphDir, calls, promptProjects, history, notice, settings, decision, route, generate, store, service, scripts, triggers };
 }
 
 it("shares the baseline and decision across distinct and repeated heads while rechecking each PR", async () => {
@@ -186,6 +188,16 @@ it.each([5, 10])("shares one cold classification and one base listing for ten co
     readAccountSettings: () => ({}), profileId: () => "test-profile", recordUsageLines: async () => undefined,
     fetch, endpoint: "https://openai.test/v1/decisions",
   }));
+  // The batch exercises the real checkpoint files but has no crash/reopen
+  // step. Skip the synchronous disk flush for this fixture's files.
+  const writeFile = fs.writeFileSync;
+  const checkpointWrite = vi.spyOn(fs, "writeFileSync").mockImplementation((file, data, options) => {
+    if (typeof file === "string" && path.dirname(file) === f.graphDir && typeof options === "object" && options?.flush) {
+      return writeFile(file, data, { ...options, flush: false });
+    }
+    return writeFile(file, data, options);
+  });
+  onTestFinished(() => { checkpointWrite.mockRestore(); });
   const event = "ci-failure";
   const project = "/selected";
   const slug = "pr-ci-failure";
