@@ -1,17 +1,24 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
-import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
+import { FEDERATION_CAPABILITIES, buildFederatedThreadRef, type FederationThreadSelection } from "@pwragent/shared/contracts/federation";
 import {
   buildThreadIdentityKey,
   type FederationNavigationPageRequest,
+  type FederationNavigationPageResult,
   type NavigationQueryPage,
   type NavigationSnapshot,
   type NavigationThreadSummary,
 } from "@pwragent/shared/contracts/navigation";
+import { FEDERATION_BACKEND_METHOD_CAPABILITIES, FederationRemoteBackendClient } from "../federation/federation-backend-bridge";
 import { readFederationPinnedSnapshot } from "../federation/federation-collection-client";
+import { registerNavigationBackendHandlers } from "../federation/federation-navigation-handlers";
+import { FederationRouter } from "../federation/federation-router";
+import { FederationRpcEndpoint } from "../federation/federation-rpc";
+import { eventMatchesThreadSelection } from "../federation/federation-runtime";
 import { RemoteThreadSummaryCache } from "../federation/remote-thread-summary-cache";
 import { NavigationQueryStore } from "../app-server/navigation-query-store";
+import { dstRunCount } from "./helpers/dst-kit";
 
 // The rule: a row notice that names one thread re-reads only the root batches
 // holding that thread, and the mounted rows still converge on the owner's.
@@ -54,13 +61,25 @@ class Clock {
   }
 }
 
-function createLink() {
+type LinkOptions = {
+  /** Mount only roots, so a snapshot holds no unmounted descendant. */
+  flat?: boolean;
+  /** Read through the owner's RPC handler, with page deltas and range batches. */
+  deltas?: boolean;
+  /** Time between the owner reading its rows and sending the reply. */
+  serviceMs?: number;
+  /** Time between an owner edit and its notice. */
+  noticeLagMs?: number;
+};
+
+function createLink({ flat = false, deltas = false, serviceMs = 0, noticeLagMs = 0 }: LinkOptions = {}) {
   const clock = new Clock();
   const row = (id: string, parentThreadId?: string): Row => ({
     id, title: id, source: "codex", titleSource: "explicit", linkedDirectories: [], inbox: { inInbox: false },
     ...(parentThreadId ? { parentThreadId, parentThreadBackend: "codex" } : {}),
   } as unknown as Row);
-  const rows = [...ROOTS.map((id) => row(id, id === "r102" ? "r001" : undefined)), row("child-a", "r000"), row("child-b", "r100")];
+  const rows = [...ROOTS.map((id) => row(id, id === "r102" ? "r001" : undefined)),
+    ...(flat ? [] : [row("child-a", "r000"), row("child-b", "r100")])];
   const edit = (id: string, patch: Record<string, unknown>) => {
     const index = rows.findIndex((candidate) => candidate.id === id);
     rows[index] = { ...rows[index]!, ...patch };
@@ -75,8 +94,22 @@ function createLink() {
   /** First pages read, by batch, and every page. */
   const heads = [0, 0];
   let pages = 0;
-  const delay = () => new Promise<void>((resolve) => { clock.setTimeout(resolve, LINK_MS); });
-  const getNavigationQueryPage = async (request: FederationNavigationPageRequest): Promise<NavigationQueryPage> => {
+  const delay = (ms = LINK_MS) => new Promise<void>((resolve) => { clock.setTimeout(resolve, ms); });
+  const router = new FederationRouter({ localInstanceId: "owner", methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES });
+  registerNavigationBackendHandlers({ router, backend: {
+    getNavigationQueryPage: (request) => store.readPage({ request, scopeKey: "viewer", loadIndex: async () => index() }),
+  } });
+  const rpc = new FederationRpcEndpoint({ localInstanceId: "viewer", remoteInstanceId: "owner", sendEnvelope: (envelope) => {
+    void router.routeEnvelope({ envelope: JSON.parse(JSON.stringify(envelope)), sourcePeerId: "viewer" });
+  } });
+  const connect = () => router.registerConnection({ peerId: "viewer", capabilities: [...FEDERATION_CAPABILITIES],
+    sendEnvelope: (envelope) => rpc.receiveEnvelope(JSON.parse(JSON.stringify(envelope))) });
+  connect();
+  const remote = new FederationRemoteBackendClient(rpc);
+  const ownerPage = async (request: FederationNavigationPageRequest): Promise<FederationNavigationPageResult> => deltas
+    ? await remote.getNavigationQueryPage(request)
+    : JSON.parse(JSON.stringify(await store.readPage({ request, scopeKey: "viewer", loadIndex: async () => index() })));
+  const getNavigationQueryPage = async (request: FederationNavigationPageRequest): Promise<FederationNavigationPageResult> => {
     const { roots } = request.query as { roots: { threadId: string }[] };
     pages++;
     if (!request.cursor) heads[roots[0]!.threadId === "r000" ? 0 : 1]!++;
@@ -84,35 +117,61 @@ function createLink() {
     const failed = failures > 0;
     if (failed) failures--;
     // The owner answers from its rows on arrival; the reply travels back in order.
-    const reply = failed ? undefined
-      : JSON.parse(JSON.stringify(await store.readPage({ request, scopeKey: "viewer", loadIndex: async () => index() }))) as NavigationQueryPage;
+    const reply = failed ? undefined : await ownerPage(request);
+    if (serviceMs) await delay(serviceMs);
     await delay();
     if (!reply) throw new Error("owner read failed");
     return reply;
   };
+  let selection: FederationThreadSelection = { kind: "all" };
   const cache = new RemoteThreadSummaryCache({
     now: () => clock.now, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout,
-    peers: () => [{ target: { scope: "remote", instanceId: "owner" }, label: "Owner", capabilities: ["thread_navigation", "event_subscriptions"] }],
+    peers: () => [{ target: { scope: "remote", instanceId: "owner" }, label: "Owner", capabilities: ["thread_navigation", "event_subscriptions", "navigation_group_invalidations"] }],
     peerStatus: () => ({ status: "connected" }), hasNavigationSubscription: () => subscribed,
     fetchSnapshot: async () => { throw new Error("Full snapshot forbidden"); }, fetchArchivedThreads: async () => [],
-    fetchPinnedSnapshot: (_target, keys, options, state) => readFederationPinnedSnapshot({ getNavigationQueryPage }, keys, options, state),
+    fetchPinnedSnapshot: (_target, keys, options, state) => readFederationPinnedSnapshot({ getNavigationQueryPage }, keys, options, state, deltas, deltas),
+    // The subscription reaches the owner in order with reads and notices.
+    onPeerInterestChanged: ([interest]) => {
+      if (interest) clock.setTimeout(() => { selection = interest.threadSelection; }, LINK_MS);
+    },
   });
-  const pins = ROOTS.map((threadId) => ({ ref: buildFederatedThreadRef({ backend: "codex", instanceId: "owner", threadId }), addedAt: 1, instanceLabel: "Owner" }));
+  let mounted = [...ROOTS];
+  let watched: string[] = [];
+  const ref = (threadId: string) => buildFederatedThreadRef({ backend: "codex", instanceId: "owner", threadId });
+  const view = () => cache.readPinnedThreads(mounted.map((threadId) => ({ ref: ref(threadId), addedAt: 1, instanceLabel: "Owner" })));
   const notify = (sourceMethod: string, params: Record<string, unknown> = {}) => {
     const event = { backend: "codex", notification: { method: "navigation/invalidated", params: { sourceMethod, ...params } } } as unknown as AgentEvent;
-    clock.setTimeout(() => cache.invalidate("owner", event), LINK_MS);
+    const send = () => {
+      if (eventMatchesThreadSelection(event, "navigation", selection)) clock.setTimeout(() => cache.invalidate("owner", event), LINK_MS);
+    };
+    if (noticeLagMs) clock.setTimeout(send, noticeLagMs);
+    else send();
   };
   return {
     clock, cache, heads, edit, rows, row, notify,
     pages: () => pages,
     /** A viewer read of its pins, which retries after a failure. */
-    view: () => cache.readPinnedThreads(pins),
+    view,
+    has: (id: string) => rows.some((candidate) => candidate.id === id),
+    mountRoots: (roots: string[]) => {
+      mounted = [...roots].sort();
+      view();
+    },
+    mountedRoots: () => mounted,
+    watch: (threadIds: string[]) => {
+      watched = threadIds;
+      if (threadIds.length) cache.resolveWatchedThreads(threadIds.map(ref));
+      else cache.forgetWatchedThreads("owner");
+    },
     failNextRead: (armed = true) => { failures = armed ? 1 : 0; },
     setSubscribed: (value: boolean) => { subscribed = value; },
-    restartOwner: () => { store = new NavigationQueryStore(); },
+    restartOwner: () => {
+      store = new NavigationQueryStore();
+      connect();
+    },
     reconnect: () => cache.invalidate("owner"),
     async mount() {
-      cache.readPinnedThreads(pins);
+      view();
       await clock.advance(5_000);
       heads.fill(0);
       pages = 0;
@@ -120,12 +179,13 @@ function createLink() {
     async expectOwnerRows() {
       const oracle = new NavigationQueryStore();
       const expected = new Map<string, NavigationThreadSummary>();
-      for (let offset = 0; offset < ROOTS.length; offset += 100) {
+      const roots = [...new Set([...mounted, ...watched])].sort();
+      for (let offset = 0; offset < roots.length; offset += 100) {
         let cursor: string | undefined;
         do {
           const page: NavigationQueryPage = await oracle.readPage({ scopeKey: "oracle", loadIndex: async () => index(), request: {
             protocol: 2, consumer: "main-sidebar", inventory: "owner", pageSize: 100, ...(cursor ? { cursor } : {}),
-            query: { kind: "group-members", roots: ROOTS.slice(offset, offset + 100).map((threadId) => ({ backend: "codex" as const, threadId })) },
+            query: { kind: "group-members", roots: roots.slice(offset, offset + 100).map((threadId) => ({ backend: "codex" as const, threadId })) },
           } });
           for (const { row: owned } of page.entries) expected.set(buildThreadIdentityKey(owned.source, owned.id), owned);
           cursor = page.nextCursor;
@@ -159,6 +219,41 @@ const rowOperation = fc.oneof(
   { weight: 1, arbitrary: fc.record({ kind: fc.constant("pullRequest" as const) }) },
 );
 const structuralOperation = fc.record({ kind: fc.constantFrom("child" as const, "move" as const, "fail" as const, "restart" as const, "view" as const) });
+// Unpin from either batch, or a root nested under another; put them all back; watch a thread.
+const mountOperation = fc.oneof(
+  fc.record({ kind: fc.constant("unpin" as const), threadId: fc.constantFrom("r050", "r101", "r102") }),
+  fc.record({ kind: fc.constantFrom("repin" as const, "watch" as const, "unwatch" as const) }),
+);
+const linkOptions = fc.record({ flat: fc.boolean(), deltas: fc.boolean(), serviceMs: fc.constantFrom(0, 45), noticeLagMs: fc.constantFrom(0, 30) });
+type Operation = (typeof rowOperation | typeof structuralOperation | typeof mountOperation) extends fc.Arbitrary<infer T> ? T : never;
+
+function apply(link: Link, operation: Operation): void {
+  switch (operation.kind) {
+    // The flat fixture has no such child to rename.
+    case "rename": return link.has(operation.threadId) ? rename(link, operation.threadId) : undefined;
+    case "worktree": return editWorktree(link, operation.named);
+    case "pullRequest": return editPullRequest(link);
+    case "child": {
+      const id = `new-${++revision}`;
+      link.rows.push(link.row(id, revision % 2 ? "r000" : "r100"));
+      return link.notify("thread/started", { threadId: id });
+    }
+    case "move": {
+      const threadId = link.has("child-a") ? "child-a" : "r102";
+      link.edit(threadId, { parentThreadId: ++revision % 2 ? "r100" : "r000" });
+      return link.notify("thread/parent/set", { threadId });
+    }
+    case "fail": return link.failNextRead();
+    case "restart":
+      link.restartOwner();
+      return link.reconnect();
+    case "view": return void link.view();
+    case "unpin": return link.mountRoots(link.mountedRoots().filter((id) => id !== operation.threadId));
+    case "repin": return link.mountRoots([...ROOTS]);
+    case "watch": return link.watch(["r102"]);
+    case "unwatch": return link.watch([]);
+  }
+}
 
 it("re-reads a batch at most once per notice that can change it, and keeps the owner's rows", async () => {
   await fc.assert(fc.asyncProperty(fc.array(fc.tuple(rowOperation, gap), { minLength: 1, maxLength: 8 }), async (script) => {
@@ -180,44 +275,37 @@ it("re-reads a batch at most once per notice that can change it, and keeps the o
     } finally {
       link.cache.dispose();
     }
-  }), { numRuns: 5 });
+  }), { numRuns: dstRunCount(5) });
 });
 
-it("keeps the owner's rows through membership changes, failed reads and owner restarts", async () => {
-  await fc.assert(fc.asyncProperty(fc.array(fc.tuple(fc.oneof(rowOperation, structuralOperation), gap), { minLength: 2, maxLength: 10 }), async (script) => {
-    const link = createLink();
-    try {
-      await link.mount();
-      for (const [operation, wait] of script) {
-        if (operation.kind === "rename") rename(link, operation.threadId);
-        else if (operation.kind === "worktree") editWorktree(link, operation.named);
-        else if (operation.kind === "pullRequest") editPullRequest(link);
-        else if (operation.kind === "child") {
-          const id = `new-${++revision}`;
-          link.rows.push(link.row(id, revision % 2 ? "r000" : "r100"));
-          link.notify("thread/started", { threadId: id });
-        } else if (operation.kind === "move") {
-          link.edit("child-a", { parentThreadId: ++revision % 2 ? "r100" : "r000" });
-          link.notify("thread/parent/set", { threadId: "child-a" });
-        } else if (operation.kind === "fail") link.failNextRead();
-        else if (operation.kind === "restart") {
-          link.restartOwner();
-          link.reconnect();
-        } else link.view();
-        await link.clock.advance(wait);
-      }
-      await link.clock.advance(5_000);
-      // Only the viewer's next read of its pins retries a failed one. Disarm a
-      // failure no read has met yet, or it would consume that retry.
-      link.failNextRead(false);
-      link.view();
-      await link.clock.advance(5_000);
-      await link.expectOwnerRows();
-    } finally {
-      link.cache.dispose();
+async function replay(options: LinkOptions, script: ReadonlyArray<readonly [Operation, number]>): Promise<void> {
+  const link = createLink(options);
+  try {
+    await link.mount();
+    for (const [operation, wait] of script) {
+      apply(link, operation);
+      await link.clock.advance(wait);
     }
-  }), { numRuns: 5 });
+    await link.clock.advance(5_000);
+    // Only the viewer's next read of its pins retries a failed one. Disarm a
+    // failure no read has met yet, or it would consume that retry.
+    link.failNextRead(false);
+    link.view();
+    await link.clock.advance(5_000);
+    await link.expectOwnerRows();
+  } finally {
+    link.cache.dispose();
+  }
+}
+
+it("keeps the owner's rows through mounts, membership changes, failed reads and owner restarts", async () => {
+  await fc.assert(fc.asyncProperty(linkOptions,
+    fc.array(fc.tuple(fc.oneof(rowOperation, structuralOperation, mountOperation), gap), { minLength: 2, maxLength: 12, size: "max" }),
+    replay), { numRuns: dstRunCount(5) });
 });
+
+// Unpinning a root pruned its row even though its pinned parent still lists it.
+it("keeps an unpinned child under its pinned parent", () => replay({ flat: true }, [[{ kind: "unpin", threadId: "r102" }, 0]]));
 
 /** Runs one settled scenario and returns the first pages it read, by batch. */
 async function measure(run: (link: Link) => void | Promise<void>): Promise<number[]> {

@@ -1012,7 +1012,8 @@ export class RemoteThreadSummaryCache {
       // When demand strictly shrinks (only removals, no additions or remounts)
       // and the cached snapshot held only directly mounted roots (no unmounted
       // descendants), prune the removed roots in place without firing a
-      // redundant federation RPC or wiping sibling proofs.
+      // redundant federation RPC or wiping sibling proofs. A removed root with
+      // a parent can still belong to another root's group, so ask the owner.
       const previousKeys = previousMountedKeysByOwner.get(owner);
       const currentRefs = this.mountedRefs(owner);
       const currentKeys = new Set(currentRefs.map((ref) => buildThreadIdentityKey(ref.backend, ref.threadId)));
@@ -1025,8 +1026,10 @@ export class RemoteThreadSummaryCache {
         && cached.fetchedAt !== Number.NEGATIVE_INFINITY
         && !this.inFlight.has(owner)
         && !cached.retainedMissingMounts?.length
-        && cached.threads.every((thread) =>
-          isThreadOwnedByPeer(thread, owner) && previousKeys!.has(buildThreadIdentityKey(thread.source, thread.id))),
+        && cached.threads.every((thread) => {
+          const key = buildThreadIdentityKey(thread.source, thread.id);
+          return isThreadOwnedByPeer(thread, owner) && previousKeys!.has(key) && (currentKeys.has(key) || !thread.parentThreadId);
+        }),
       );
       if (strictlyShrank && flatCachedSnapshot && cached) {
         const currentPinKeys = new Set(
