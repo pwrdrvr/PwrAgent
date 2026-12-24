@@ -116,6 +116,8 @@ type HeldLimit = { limit: BackendRateLimitSummary; toleranceMs: number; precise:
 type LowerRun = { usedPercent: number; readings: number };
 
 type Entry = {
+  /** Only rows actually observed on this owner. A sparse update cannot date its siblings. */
+  confirmed?: Map<string, number>;
   held: HeldLimit[];
   account?: string;
   plan?: string;
@@ -159,6 +161,16 @@ export class PlanLimitStore {
     };
   }
 
+  confirmedWindows(provider: string) {
+    const entry = this.entries.get(provider);
+    if (!entry?.account || !entry.confirmed) return [];
+    const { account, plan, confirmed } = entry;
+    return this.live(entry).flatMap(limit => {
+      const observedAt = confirmed.get(planLimitKey(limit));
+      return observedAt === undefined ? [] : [{ account, plan, limit, observedAt }];
+    });
+  }
+
   /** A token for a read about to start; pass it back as the reading's `since`. */
   mark(provider: string): number {
     return this.revisions.get(provider) ?? 0;
@@ -176,6 +188,20 @@ export class PlanLimitStore {
     const named = new Set(reading.limits.flatMap((limit) =>
       limit.resetAt === undefined || limit.resetAt > now ? [planLimitKey(limit)] : []));
     const dated = reading.dated ?? held.every(({ limit }) => named.has(planLimitKey(limit)));
+    const account = "account" in reading ? reading.account : entry.account;
+    const prior = account && account === entry.account ? entry.confirmed : undefined;
+    const incoming = new Map(reading.limits.map(row => [planLimitKey(row), row]));
+    const confirmed = new Map<string, number>();
+    for (const { limit } of held) {
+      const key = planLimitKey(limit);
+      const row = incoming.get(key);
+      if (account && row && row.usedPercent === limit.usedPercent && row.resetAt === limit.resetAt && !row.expires) {
+        confirmed.set(key, now);
+      } else if (!row && prior?.has(key)) {
+        confirmed.set(key, prior.get(key)!);
+      }
+    }
+    entry.confirmed = confirmed;
     entry.held = held;
     if (held.length === 0) entry.observedAt = undefined;
     else if (dated || entry.observedAt === undefined) entry.observedAt = now;
@@ -202,6 +228,7 @@ export class PlanLimitStore {
     const entry = existing ?? this.entry(provider);
     const accountChanged = entry.account !== undefined && entry.account !== account;
     const planChanged = entry.plan !== undefined && entry.plan !== plan;
+    entry.confirmed = undefined;
     entry.account = account;
     entry.plan = plan;
     if (accountChanged || planChanged) this.clear(provider);
@@ -217,6 +244,7 @@ export class PlanLimitStore {
     const known = this.entries.has(provider);
     const entry = this.entry(provider);
     const before = this.live(entry);
+    entry.confirmed = undefined;
     entry.held = [];
     entry.observedAt = undefined;
     this.invalidateReads(provider);
