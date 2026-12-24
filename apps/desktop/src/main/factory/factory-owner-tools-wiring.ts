@@ -754,6 +754,7 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
       for (const project of projects) rememberProjectDir(project.key, project.path);
       return projects;
     },
+    readLocalItems: (projectKey) => service.readFactoryLocalItems({ projectKeys: [projectKey] }, { readOnly: true }),
     readProject: (request) => service.readFactoryProject(request),
     readFocus: () => host.factory?.readFocus() ?? host.starMap.readFocus(),
     sendUiCommand: (command) => host.factory ? host.factory.sendCommand(command) : Promise.resolve(undefined),
