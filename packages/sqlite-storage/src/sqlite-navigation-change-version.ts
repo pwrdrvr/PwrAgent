@@ -7,9 +7,15 @@ export const PROJECT_CHECKOUT_GROUPS_META_KEY = "project-checkout-groups";
 export const PROJECT_PATH_REDIRECTS_META_KEY = "project-path-redirects";
 const OWNER_NAVIGATION_TABLES = [
   "directory_launchpads", "directory_overlay",
-  "directory_git_status", "thread_git_working_state",
   // Rows carry their messaging bindings; a bind or unbind changes the row.
   "bindings",
+];
+// Every Git probe rewrites its cache row to record when it ran, usually with
+// the same state. Probe times only schedule the next probe and never enter the
+// index, so count the columns that do. An unkeyed change rejoins every thread.
+const OWNER_GIT_CACHE_TABLES = [
+  { table: "directory_git_status", key: "directory_key", content: ["directory_path", "payload"] },
+  { table: "thread_git_working_state", key: "worktree_path", content: ["payload"] },
 ];
 const VIEWER_NAVIGATION_TABLES = [
   "remote_directory_overlay", "remote_thread_pins",
@@ -28,6 +34,22 @@ function ensureNavigationVersion(db: Database.Database): { owner: number; viewer
         db.exec(`CREATE TEMP TRIGGER pwragent_navigation_${table}_${operation.toLowerCase()}
           AFTER ${operation} ON main.${table} BEGIN SELECT pwragent_navigation_changed(); END`);
       }
+    }
+    for (const { table, key, content } of OWNER_GIT_CACHE_TABLES) {
+      const columns = [key, ...content];
+      const row = (name: string) => `(${columns.map((column) => `${name}.${column}`).join(", ")})`;
+      // BEFORE, because INSERT OR REPLACE removes the old row without firing
+      // DELETE triggers. An AFTER trigger could not see what it replaced.
+      db.exec(`
+        CREATE TEMP TRIGGER pwragent_navigation_${table}_insert BEFORE INSERT ON main.${table}
+          WHEN NOT EXISTS (SELECT 1 FROM main.${table} AS prior WHERE prior.${key} = NEW.${key} AND ${row("prior")} IS ${row("NEW")})
+          BEGIN SELECT pwragent_navigation_changed(); END;
+        CREATE TEMP TRIGGER pwragent_navigation_${table}_update AFTER UPDATE ON main.${table}
+          WHEN ${row("NEW")} IS NOT ${row("OLD")}
+          BEGIN SELECT pwragent_navigation_changed(); END;
+        CREATE TEMP TRIGGER pwragent_navigation_${table}_delete AFTER DELETE ON main.${table}
+          BEGIN SELECT pwragent_navigation_changed(); END;
+      `);
     }
     for (const table of VIEWER_NAVIGATION_TABLES) {
       for (const operation of ["INSERT", "UPDATE", "DELETE"]) {

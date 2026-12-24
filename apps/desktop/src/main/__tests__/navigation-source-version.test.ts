@@ -1,4 +1,5 @@
 import Database from "better-sqlite3";
+import fc from "fast-check";
 import { afterEach, expect, it, vi } from "vitest";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { StateDb } from "../state/state-db";
@@ -88,6 +89,61 @@ it("does not certify a first stamp read inside a transaction", () => {
     expect(committed).not.toBe(first);
     db.raw.prepare("INSERT INTO threads(thread_id, payload) VALUES (?, ?)").run("codex:fixture", "{}");
     expect(store.readNavigationSourceVersion()).not.toBe(committed);
+  } finally { db.close(); }
+});
+
+it("advances the owner stamp for Git cache writes exactly when their index content changes", async () => {
+  // The index reads each entry's Git state and a directory's path. Probe times
+  // only schedule the next poll. The oracle is the content readers would get.
+  const states = [undefined, "main", "feature"] as const;
+  const write = fc.record({
+    table: fc.constantFrom("directory" as const, "worktree" as const),
+    key: fc.constantFrom("/repo/a", "/repo/b"),
+    branch: fc.constantFrom(...states),
+    path: fc.constantFrom(undefined, "/repo"),
+    activityAt: fc.constantFrom(undefined, 5, 6),
+  });
+  const db = openInMemoryStateDb();
+  const store = new SqliteOverlayStore(db);
+  const content = async () => JSON.stringify([
+    Object.values(await store.readDirectoryGitStatusCache())
+      .map((entry) => [entry.directoryKey, entry.directoryPath, entry.gitStatus]).sort(),
+    Object.values(await store.readThreadGitWorkingStateCache())
+      .map((entry) => [entry.worktreePath, entry.gitWorkingState]).sort(),
+  ]);
+  let fetchedAt = 0;
+  try {
+    await fc.assert(fc.asyncProperty(fc.array(write, { maxLength: 12 }), async (writes) => {
+      db.raw.exec("DELETE FROM directory_git_status; DELETE FROM thread_git_working_state");
+      const known = new Set<string>();
+      for (const { table, key, branch, path, activityAt } of writes) {
+        const before = { stamp: store.readOwnerNavigationSourceVersion(), content: await content() };
+        fetchedAt++;
+        if (table === "directory") {
+          await store.writeDirectoryGitStatusCacheEntry({ directoryKey: key, fetchedAt,
+            ...(path ? { directoryPath: path } : {}), ...(activityAt ? { directoryUpdatedAt: activityAt } : {}),
+            ...(branch ? { gitStatus: { currentBranch: branch } } : {}) });
+        } else {
+          await store.writeThreadGitWorkingStateCacheEntry({ worktreePath: key, fetchedAt,
+            ...(branch ? { gitWorkingState: { dirtyFiles: 0, dirtyAdditions: 0, dirtyDeletions: 0,
+              untrackedFiles: 0, unpushedCommits: 0, baseBranch: branch } } : {}) });
+        }
+        const created = !known.has(`${table}:${key}`);
+        known.add(`${table}:${key}`);
+        const changed = created || await content() !== before.content;
+        expect(store.readOwnerNavigationSourceVersion() !== before.stamp).toBe(changed);
+      }
+    }), { numRuns: 5, examples: [[[
+      { table: "worktree", key: "/repo/a", branch: "main", path: undefined, activityAt: undefined },
+      { table: "worktree", key: "/repo/a", branch: "main", path: undefined, activityAt: undefined },
+      { table: "directory", key: "/repo/a", branch: "main", path: "/repo", activityAt: 5 },
+      { table: "directory", key: "/repo/a", branch: "main", path: "/repo", activityAt: 6 },
+    ]]] });
+    // A probe still records when it ran.
+    db.raw.exec("DELETE FROM thread_git_working_state");
+    await store.writeThreadGitWorkingStateCacheEntry({ worktreePath: "/repo/a", fetchedAt: 10 });
+    await store.writeThreadGitWorkingStateCacheEntry({ worktreePath: "/repo/a", fetchedAt: 20 });
+    expect((await store.readThreadGitWorkingStateCache())["/repo/a"]?.fetchedAt).toBe(20);
   } finally { db.close(); }
 });
 
