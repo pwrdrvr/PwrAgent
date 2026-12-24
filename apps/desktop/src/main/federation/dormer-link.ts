@@ -109,8 +109,12 @@ export class DormerLinkFinder {
       const found = await stat(file).catch(() => undefined);
       const latest = this.statSeq.get(file) ?? 0;
       if (token < latest) {
-        const current = this.known.get(file);
+        let current = this.known.get(file);
         if (!current) continue;
+        if (again && current.outdated) {
+          current = this.ask(file, current.key);
+          this.known.set(file, current);
+        }
         const link = await current.link;
         if (link.state === "ready") return link;
         outdated ??= link;

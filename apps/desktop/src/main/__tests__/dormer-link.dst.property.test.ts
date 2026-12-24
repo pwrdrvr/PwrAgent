@@ -80,12 +80,18 @@ async function runFinderScenario(ops: readonly FinderOp[], scheduler: fc.Schedul
   const disk = new Map<string, DiskEntry>(PATHS.map(p => [p, { kind: "missing" }]));
   let versionSeq = 0;
   let probeCount = 0;
-  let distinctObservedVersions = 0;
-  const seenKeys = new Set<string>();
+  // Tracks which current disk versionId each path has already been stat'd and
+  // probed at. Because `versionSeq` is strictly monotonic across every
+  // non-missing `setDisk`, an entry present here after all concurrent
+  // operations settle must still be cached in `DormerLinkFinder` (not
+  // clobbered or deleted by a stale `stat`).
+  const observedStatVersion = new Map<string, number>();
+  const probedVersion = new Map<string, number>();
 
   const scheduledStat = scheduler.scheduleFunction(async (file: string): Promise<FakeStat | undefined> => {
     const entry = disk.get(file);
     if (!entry || entry.kind === "missing") return undefined;
+    observedStatVersion.set(file, Math.max(observedStatVersion.get(file) ?? 0, entry.versionId));
     return makeStat(entry.versionId);
   });
   mocks.stat.mockImplementation(async (file: string): Promise<FakeStat> => {
@@ -101,7 +107,13 @@ async function runFinderScenario(ops: readonly FinderOp[], scheduler: fc.Schedul
   const scheduledProbe = scheduler.scheduleFunction(async (file: string): Promise<LinkGreeting | undefined> => {
     probeCount += 1;
     const entry = disk.get(file);
-    return entry?.kind === "present" ? entry.greeting : undefined;
+    if (entry?.kind === "present") {
+      if (observedStatVersion.get(file) === entry.versionId) {
+        probedVersion.set(file, entry.versionId);
+      }
+      return entry.greeting;
+    }
+    return undefined;
   });
 
   const finder = new DormerLinkFinder([...PATHS], scheduledProbe);
@@ -110,6 +122,7 @@ async function runFinderScenario(ops: readonly FinderOp[], scheduler: fc.Schedul
   for (const op of ops) {
     if (op.kind === "setDisk") {
       const file = PATHS[op.pathIndex];
+      probedVersion.delete(file);
       if (op.state === "missing") {
         disk.set(file, { kind: "missing" });
       } else {
@@ -119,11 +132,6 @@ async function runFinderScenario(ops: readonly FinderOp[], scheduler: fc.Schedul
             : op.state === "ready-old" ? { version: "0.2.0", vpnPreference: false }
               : { version: "0.3.0", vpnPreference: true };
         disk.set(file, { kind: "present", versionId: versionSeq, greeting });
-        const key = `${file}:${versionSeq}`;
-        if (!seenKeys.has(key)) {
-          seenKeys.add(key);
-          distinctObservedVersions += 1;
-        }
       }
     } else {
       inflight.push(finder.find(op.again));
@@ -138,8 +146,23 @@ async function runFinderScenario(ops: readonly FinderOp[], scheduler: fc.Schedul
   await drainSchedulerUntil(scheduler, () => settled);
   await allDone;
 
+  // Determine whether every path inspected by a trailing `find(false)` was
+  // already probed at its final on-disk versionId after its last `setDisk`.
+  let allFinalPathsAlreadyProbed = true;
+  for (const file of PATHS) {
+    const entry = disk.get(file);
+    if (!entry || entry.kind === "missing") continue;
+    if (probedVersion.get(file) !== entry.versionId) {
+      allFinalPathsAlreadyProbed = false;
+      break;
+    }
+    if (entry.greeting) break;
+  }
+
   // After all concurrent operations settle, a fresh find() must match the
-  // current on-disk state without having been clobbered by a stale stat.
+  // current on-disk state and hit the cache (zero new probes) whenever the
+  // settled version was already probed (falsifies stale-stat cache clobbers).
+  const probesBeforeFinal = probeCount;
   let finalResult: unknown;
   let finalDone = false;
   const finalPromise = finder.find(false).then(result => {
@@ -150,7 +173,9 @@ async function runFinderScenario(ops: readonly FinderOp[], scheduler: fc.Schedul
   await finalPromise;
 
   expect(finalResult).toEqual(expectedFromDisk(PATHS, disk));
-  return { probeCount, distinctObservedVersions };
+  if (allFinalPathsAlreadyProbed) {
+    expect(probeCount).toBe(probesBeforeFinal);
+  }
 }
 
 describe("DormerLinkFinder & recheckDormer DST/MBT audit", () => {
@@ -195,6 +220,46 @@ describe("DormerLinkFinder & recheckDormer DST/MBT audit", () => {
       vpnPreference: true,
     });
     expect(probe).toHaveBeenCalledTimes(1);
+  });
+
+  it("still re-probes a cached outdated binary on find(true) when a concurrent find(false) finishes stat first (counterexample)", async () => {
+    const file = PATHS[0];
+    const retryStat = Promise.withResolvers<FakeStat>();
+    const pollStat = Promise.withResolvers<FakeStat>();
+    let statCalls = 0;
+    mocks.stat.mockImplementation(() => {
+      statCalls += 1;
+      if (statCalls === 1) return Promise.resolve(makeStat(1));
+      if (statCalls === 2) return retryStat.promise;
+      if (statCalls === 3) return pollStat.promise;
+      return Promise.resolve(makeStat(1));
+    });
+    const probe = vi.fn<(_file: string) => Promise<LinkGreeting | undefined>>()
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce({ version: "0.3.0", vpnPreference: true });
+
+    const finder = new DormerLinkFinder([file], probe);
+    // Prime the cache with an outdated probe result on version 1.
+    await expect(finder.find(false)).resolves.toEqual({ state: "outdated", path: file });
+    expect(probe).toHaveBeenCalledTimes(1);
+
+    // Operator clicks "Check again" (find(true), token 2) while a background status
+    // poll (find(false), token 3) completes stat(file) first on the unchanged file.
+    const retry = finder.find(true);
+    const poll = finder.find(false);
+    pollStat.resolve(makeStat(1));
+    await expect(poll).resolves.toEqual({ state: "outdated", path: file });
+    expect(probe).toHaveBeenCalledTimes(1);
+
+    // When find(true) resumes, it must still re-probe the cached outdated entry.
+    retryStat.resolve(makeStat(1));
+    await expect(retry).resolves.toEqual({
+      state: "ready",
+      command: [file, "pwr-link"],
+      version: "0.3.0",
+      vpnPreference: true,
+    });
+    expect(probe).toHaveBeenCalledTimes(2);
   });
 
   it("scales O(1) in probes across N status polls on an unchanged Dormer install", async () => {

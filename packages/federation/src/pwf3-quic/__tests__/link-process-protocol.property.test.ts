@@ -1,5 +1,5 @@
 import fc from "fast-check";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   buildStartMessage,
   createLineReader,
@@ -106,19 +106,32 @@ describe("link-process protocol & framing properties", () => {
   });
 
   it("scales linearly without quadratic Buffer.concat across tiny 1-byte chunks", () => {
-    // Regression guard: concatenating on every 1-byte chunk copies O(n^2) bytes;
-    // buffering chunks until `\n` copies at most O(n).
+    // Regression guard: concatenating on every 1-byte chunk calls Buffer.concat
+    // O(n) times and copies O(n^2) bytes; buffering chunks until `\n` calls
+    // Buffer.concat once per completed line and copies O(n) bytes.
     for (const size of [2048, 4096, 8192]) {
       const payload = Buffer.from("a".repeat(size) + "\n");
       const received: string[] = [];
       let overflowed = false;
-      const reader = createLineReader(size, text => received.push(text), () => { overflowed = true; });
-      for (let i = 0; i < payload.length; i += 1) {
-        reader.push(payload.subarray(i, i + 1));
+      let bytesConcatenated = 0;
+      const realConcat = Buffer.concat.bind(Buffer);
+      const concatSpy = vi.spyOn(Buffer, "concat").mockImplementation((list, totalLength) => {
+        for (const buf of list) bytesConcatenated += buf.length;
+        return realConcat(list, totalLength);
+      });
+      try {
+        const reader = createLineReader(size, text => received.push(text), () => { overflowed = true; });
+        for (let i = 0; i < payload.length; i += 1) {
+          reader.push(payload.subarray(i, i + 1));
+        }
+        expect(overflowed).toBe(false);
+        expect(received).toHaveLength(1);
+        expect(received[0]!.length).toBe(size);
+        expect(concatSpy).toHaveBeenCalledTimes(1);
+        expect(bytesConcatenated).toBe(size);
+      } finally {
+        concatSpy.mockRestore();
       }
-      expect(overflowed).toBe(false);
-      expect(received).toHaveLength(1);
-      expect(received[0]!.length).toBe(size);
     }
   });
 });
