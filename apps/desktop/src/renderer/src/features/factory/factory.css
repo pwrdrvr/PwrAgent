@@ -10668,6 +10668,19 @@
   width: 200px;
 }
 
+/* While its list loads, a field takes the minimum box of the picker that
+   replaces it (`__team`, `__project`, and Jira's `__site`). At the wider
+   manual-entry size the pair wraps in the loop settings aside, and the rows
+   below jump up when the list arrives. */
+.factory-linear-scope__input--loading {
+  width: 92px;
+  text-overflow: ellipsis;
+}
+
+.factory-linear-scope__input--loading[aria-label="Linear project"] {
+  width: 150px;
+}
+
 .factory-linear-scope__input:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
@@ -10686,6 +10699,10 @@
 
 .factory-atlassian-scope__input[aria-label="Atlassian site"] {
   width: 180px;
+}
+
+.factory-linear-scope__input--loading[aria-label="Atlassian site"] {
+  width: 150px;
 }
 
 .factory-atlassian-counts {

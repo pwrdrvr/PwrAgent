@@ -49,6 +49,11 @@ const LINEAR_PROJECT_NAMES = [
   "Kestrel", "Lumen", "Mesa", "Nimbus", "Onyx", "Pylon", "Quill", "Rgit", "Sable", "Tern", "Umber",
   "Vesper", "Willow", "Xenon", "Yarrow", "Zephyr", "Alder", "Basalt", "Cobalt", "Delta", "Ember",
 ];
+// "held" keeps the Linear and Jira scope lists loading until the spec calls `releaseScopeOptions`.
+let releaseScopeOptions: () => void = () => undefined;
+const scopeOptionsReady = params.get("scopeOptions") === "held"
+  ? new Promise<void>((resolve) => { releaseScopeOptions = resolve; })
+  : Promise.resolve();
 const selectedLinearProject = new Map<string, string | null>();
 // A machine with Atlassian Rovo MCP configured; without it the fixture shows no Jira at all.
 const atlassianFixture = params.get("atlassian") === "1";
@@ -682,7 +687,7 @@ const api: Partial<DesktopApi> = {
     }
     return existing;
   }) as DesktopApi["factoryAutopilot"],
-  readFactoryLinearScopeOptions: linearScopeFixture ? async (teamKey) => teamKey
+  readFactoryLinearScopeOptions: linearScopeFixture ? async (teamKey) => scopeOptionsReady.then(() => teamKey
     ? {
       projects: manyLinearProjects
         ? [
@@ -695,9 +700,9 @@ const api: Partial<DesktopApi> = {
         ]
         : [{ id: "aster-project", name: "Aster Web" }, { id: "archive-project", name: "Archive Tools" }],
     }
-    : { teams: [{ key: "AST", name: "Aster Engineering" }] }
+    : { teams: [{ key: "AST", name: "Aster Engineering" }] })
     : undefined,
-  readFactoryAtlassianScopeOptions: atlassianFixture ? async (site) => site
+  readFactoryAtlassianScopeOptions: atlassianFixture ? async (site) => scopeOptionsReady.then(() => site
     ? {
       projects: site === "acme-ops.atlassian.net"
         ? [{ key: "OPS", name: "Operations" }]
@@ -708,7 +713,7 @@ const api: Partial<DesktopApi> = {
         { id: "c-acme", site: "acme.atlassian.net", name: "Acme" },
         { id: "c-ops", site: "acme-ops.atlassian.net", name: "Acme Operations" },
       ],
-    }
+    })
     : undefined,
   factoryDeliveryLoop: async (req) => {
     if (atlassianFixture) {
@@ -906,6 +911,8 @@ export type FactoryFaultInjectionKind =
 
 export interface FactoryInvariantsHandle {
   waitSettled: () => Promise<void>;
+  /** Let the scope lists held by `scopeOptions=held` arrive. */
+  releaseScopeOptions: () => void;
   setTheme: (nextTheme: "dark" | "light") => Promise<void>;
   reset: (nextTheme?: "dark" | "light") => Promise<void>;
   injectFault: (fault: FactoryFaultInjectionKind) => Promise<void>;
@@ -1032,6 +1039,7 @@ function renderFactory() {
 
 host.factoryInvariants = {
   waitSettled,
+  releaseScopeOptions: () => releaseScopeOptions(),
   async setTheme(nextTheme) {
     document.documentElement.setAttribute("data-theme", nextTheme);
     await waitSettled();
