@@ -40,17 +40,29 @@ const setupStep = z.strictObject({
   })
   .refine((step) => step.text === undefined || step.snippetId === undefined, "Choose inline text or a snippet");
 
-const automation = z.strictObject({
+const accountRef = z.string().regex(/^[a-f0-9]{64}$/);
+const codingOptions = z.strictObject({
+  reasoningEffort: stepId.optional(), contextWindow: z.int().positive().optional(), accountRef: accountRef.optional(),
+});
+const selection = z.strictObject({
+  models: z.strictObject({
+    decision: stepId.optional(), investigation: stepId.optional(), review: stepId.optional(),
+    repair: stepId.optional(), fallback: stepId.optional(),
+  }),
+  modelOptions: z.strictObject({
+    decision: z.strictObject({ accountRef }).optional(),
+    investigation: codingOptions.optional(), review: codingOptions.optional(),
+    repair: codingOptions.optional(), fallback: codingOptions.optional(),
+  }).optional(),
+});
+
+const automation = selection.extend({
   mode: z.enum(["observe", "live"]),
   paused: z.boolean(),
   excludedThreadRefs: z.array(z.string().trim().min(1).max(1024)).max(4096),
   repairAuthority: z.enum(["ask", "auto_push"]),
   mergeAuthority: z.enum(["observe", "auto_low"]),
   spendUsd: z.number().nonnegative(),
-  models: z.strictObject({
-    decision: stepId.optional(), investigation: stepId.optional(), review: stepId.optional(),
-    repair: stepId.optional(), fallback: stepId.optional(),
-  }),
 });
 
 const assignWorkflow = setupRead.extend({
@@ -141,6 +153,10 @@ const adoptCurrentThread = setupRead.extend({
 });
 export const configureFactoryProjectWorkflowSchema = z.discriminatedUnion("action", [
   assignWorkflow,
+  setupRead.extend({
+    action: z.literal("set_models"), ...selection.shape,
+    expectedRevision: stepId, preview: z.boolean().optional(), expectedPlanDigest: stepId.optional(),
+  }).refine((input) => Object.keys(input.models).length > 0, "Select at least one model."),
   enrollDryRun,
   setLinearScope,
   setAtlassianScope,

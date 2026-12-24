@@ -60,7 +60,12 @@ export const modelFields = {
 } as const satisfies Record<FactoryProjectModelRole, string>;
 export const modelRoles = Object.keys(modelFields) as FactoryProjectModelRole[];
 
+export const modelOptionFields = modelRoles.flatMap((role) => [
+  role + "_account_ref", ...role === "decision" ? [] : [role + "_reasoning_effort", role + "_context_window"],
+]);
+
 export const automationFields = [
+  ...modelOptionFields,
   "automation_mode", "automation_paused", "excluded_thread_refs", "repair_authority",
   "merge_authority", "automation_spend_usd", "jev_max_usd", "turn_max_usd", "attested_plan_digest",
   "decision_call_plan_digest", "decision_call_max_usd",
@@ -91,10 +96,30 @@ export function readProjectAutomation(row: Record<string, unknown>): Pick<
     if (typeof value !== "string" || !value.trim() || value.length > 128) return invalid;
     models[role] = value;
   }
+  const modelOptions: NonNullable<FactoryProjectAutomation["modelOptions"]> = {};
+  for (const role of modelRoles) {
+    const accountRef = row[role + "_account_ref"];
+    if (accountRef !== undefined && (!models[role] || !isDigest(accountRef))) return invalid;
+    if (role === "decision") {
+      if (accountRef) modelOptions.decision = { accountRef };
+      continue;
+    }
+    const reasoningEffort = row[role + "_reasoning_effort"];
+    const contextWindow = row[role + "_context_window"];
+    if (accountRef === undefined && reasoningEffort === undefined && contextWindow === undefined) continue;
+    if (!models[role] || (reasoningEffort !== undefined && (typeof reasoningEffort !== "string" || !reasoningEffort.trim()))
+      || (contextWindow !== undefined && (typeof contextWindow !== "number" || !Number.isSafeInteger(contextWindow) || contextWindow <= 0))) return invalid;
+    modelOptions[role] = {
+      ...(accountRef ? { accountRef } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+      ...(contextWindow ? { contextWindow } : {}),
+    };
+  }
   const attested = isDigest(digest);
   return {
     automation: {
       mode, paused, excludedThreadRefs, repairAuthority, mergeAuthority, spendUsd, models,
+      ...Object.keys(modelOptions).length ? { modelOptions } : {},
       ...(attested && jevMaxUsd !== undefined ? { jevMaxUsd } : {}),
       ...(attested && turnMaxUsd !== undefined ? { turnMaxUsd } : {}),
     },
@@ -124,6 +149,10 @@ export function projectAutomationFields({ automation, attestedPlanDigest, decisi
   for (const role of modelRoles) {
     const value = automation.models[role];
     if (value) row[modelFields[role]] = value;
+    const options = automation.modelOptions?.[role];
+    if (options?.accountRef) row[role + "_account_ref"] = options.accountRef;
+    if (options && "reasoningEffort" in options && options.reasoningEffort) row[role + "_reasoning_effort"] = options.reasoningEffort;
+    if (options && "contextWindow" in options && options.contextWindow) row[role + "_context_window"] = options.contextWindow;
   }
   return row;
 }
@@ -141,5 +170,6 @@ export function raisesProjectAutomation(before: FactoryProjectWorkflowAssignment
     || (next.attestedPlanDigest !== undefined && before?.attestedPlanDigest !== next.attestedPlanDigest)
     || (next.decisionCalls !== undefined && (before?.decisionCalls?.planDigest !== next.decisionCalls.planDigest
       || before.decisionCalls.maxUsd !== next.decisionCalls.maxUsd || a.models.decision !== b.models.decision))
+    || (next.attestedPlanDigest !== undefined && setupDigest(a.modelOptions ?? {}) !== setupDigest(b.modelOptions ?? {}))
     || (next.attestedPlanDigest !== undefined && modelRoles.some((role) => a.models[role] !== b.models[role]));
 }

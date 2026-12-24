@@ -133,6 +133,8 @@ export type ReviewFactoryPrToolArgs = {
 };
 
 export type ConfigureFactoryProjectWorkflowArgs =
+  | ({ projectKey: string; action: "set_models"; expectedRevision: string; preview?: boolean; expectedPlanDigest?: string }
+    & import("../factory-workflow").FactoryModelSelection)
   | { projectKey: string; action: "assign_workflow"; workflowId: string; steps?: FactoryWorkflowStep[];
       openPrAuthority?: import("../factory-workflow").FactoryOpenPrAuthority;
       expectedRevision?: string; preview?: boolean; automation?: Omit<import("../factory-workflow").FactoryProjectAutomation, "jevMaxUsd" | "turnMaxUsd"> }
