@@ -1945,8 +1945,43 @@ describe("Claude SDK backend", () => {
     const restarted = f.openBackend();
     await restarted.discover({ models: false });
     expect(await restarted.usageAccountKey()).toBe(account);
+    expect(restarted.summary().account).toBeUndefined();
     expect(restarted.limitObservation()).toMatchObject({ accountKey: account, planType: "max",
       observedAt: (await f.store.readRateLimits()).observedAt });
+  });
+
+  it("binds Factory only to a live, unambiguous Claude session and never to restored usage", async () => {
+    const exit = Promise.withResolvers<void>();
+    const accountInfo = vi.fn().mockResolvedValueOnce({ apiProvider: "firstParty", email: "one@example.org", subscriptionType: "max" })
+      .mockResolvedValueOnce({ apiProvider: "firstParty", email: "two@example.org", subscriptionType: "max" });
+    const f = await fixture(async function* () {
+      yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
+      await exit.promise;
+      yield { type: "result", subtype: "success", is_error: false } as SDKMessage;
+    }, { accountInfo });
+    const backend = f.openBackend({
+      ...f.backendOptions,
+      inspectInstallation: async () => ({ executable: "/fixture/claude", authStatus: "signed-in", authMethod: "claude-account" }),
+    });
+    const start = async () => {
+      const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
+      await backend.startTurn({ threadId, input: [{ type: "text", text: "Hi" }] });
+      await backend.usageAccountKey(threadId);
+    };
+    try {
+      expect(backend.summary().account).toBeUndefined();
+      await start();
+      const identity = backend.summary().account;
+      expect(identity).toEqual({ accountId: expect.stringMatching(/^[a-f0-9]{64}$/), planType: "max" });
+      expect(identity?.accountId?.slice(0, 16)).toBe(await backend.usageAccountKey());
+      await start();
+      expect(backend.summary().account).toBeUndefined();
+      expect(accountInfo).toHaveBeenCalledTimes(2);
+    } finally {
+      exit.resolve();
+      await backend.close();
+    }
+    expect(backend.summary().account).toBeUndefined();
   });
 
   it("names a turn's account only after its session confirms the signed-in account", async () => {

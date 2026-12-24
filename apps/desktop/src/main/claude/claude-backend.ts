@@ -657,10 +657,14 @@ function settledSignal(): { promise: Promise<void>; resolve: () => void } {
   return { promise, resolve };
 }
 
-function claudeAccountKey(info: AccountInfo): string {
+function claudeAccountId(info: AccountInfo): string {
   return createHash("sha256")
     .update(JSON.stringify([info.apiProvider ?? "", info.organization ?? "", info.email ?? ""]))
-    .digest("hex").slice(0, 16);
+    .digest("hex");
+}
+
+function claudeAccountKey(info: AccountInfo): string {
+  return claudeAccountId(info).slice(0, 16);
 }
 
 /** One desktop turn: what the operator sees start and end. */
@@ -810,6 +814,8 @@ type LiveSession = {
   contextRefresh?: { promise: Promise<void>; again: boolean };
   titleEnv?: NodeJS.ProcessEnv;
   usesProviderAuth?: boolean;
+  accountEpoch: number;
+  providerAccount?: { accountId: string; planType: string };
   /** Shell commands and sub-agents this process runs. */
   tasks: ClaudeTaskTracker;
   /** The rows last published through `thread/backgroundTasks/updated`: commands only. */
@@ -1078,6 +1084,7 @@ export class ClaudeBackend {
    * re-project the verified catalog locally instead of bumping the epoch.
    */
   private launchEpoch = 0;
+  private latestProviderSession?: string;
   private readonly discoveryOperations = new Set<Promise<unknown>>();
   private readonly discoveryController = new AbortController();
   private nextModelRefreshAt = 0;
@@ -1216,13 +1223,29 @@ export class ClaudeBackend {
     return undefined;
   }
 
+  /** Only current SDK sessions can confirm identity. Closing the newest one cannot resurrect an older login. */
+  private currentProviderAccount() {
+    const latest = this.latestProviderSession && this.sessions.get(this.latestProviderSession);
+    if (!latest || !latest.providerAccount || this.closing || this.authObservation.expired
+      || this.installation.authMethod !== "claude-account" || this.installation.authStatus !== "signed-in"
+      || latest.accountEpoch !== this.launchEpoch || latest.closed || latest.closing || latest.released) return undefined;
+    const { accountId, planType } = latest.providerAccount;
+    for (const live of this.sessions.values()) {
+      if (!live.usesProviderAuth || live.accountEpoch !== this.launchEpoch || live.closed || live.closing || live.released) continue;
+      if (live.providerAccount?.accountId !== accountId || live.providerAccount.planType !== planType) return undefined;
+    }
+    return { accountId, planType };
+  }
+
   summary(startupPending = false): BackendSummary {
     const available = this.available();
+    const account = available && this.currentProviderAccount();
     const hasInstallationResult = Boolean(this.installation.executable || this.installation.message);
     const discoveryPending = !hasInstallationResult && !this.installationCheckFinished
       && (startupPending || this.discovery !== undefined);
     return {
       kind: "claude", source: "builtin", label: "Claude", available,
+      ...(account ? { account } : {}),
       ...(discoveryPending ? { discoveryPending: true } : {}),
       ...(hasInstallationResult ? {
         claude: this.authObservation.expired && this.installation.executable
@@ -2160,7 +2183,7 @@ export class ClaudeBackend {
         sessionWakes: new ClaudeSessionWakeTracker(), publishedWakeKey: "[]",
         messageSeq: 0, lastResultSeq: 0, lastActivitySeq: 0, lastNotificationSeq: 0, heldSelfStarts: 0,
         wake: claudeWakeSignal(), stderr: "",
-        accountChecked: settledSignal(),
+        accountChecked: settledSignal(), accountEpoch: this.launchEpoch,
       };
       this.starting.delete(threadId);
       this.sessions.set(threadId, current);
@@ -2204,6 +2227,7 @@ export class ClaudeBackend {
       current.usesProviderAuth = !config.routedApiKeyId && !overlayChangesAuth && sameConfigDir
         && env.ANTHROPIC_PROFILE === providerEnv.ANTHROPIC_PROFILE
         && env.HOME === providerEnv.HOME && env.USERPROFILE === providerEnv.USERPROFILE;
+      if (current.usesProviderAuth && current.accountEpoch === this.launchEpoch) this.latestProviderSession = threadId;
       const initializeMcp = supportsClaudeMcpInitialize(version);
       // The native handoff is verified for direct Mach-O launches through
       // our SDK hook. Script launchers and injected drivers retain HTTP.
@@ -3636,6 +3660,7 @@ export class ClaudeBackend {
     if (!expired && (failure || !turn.lastResult?.usage?.output_tokens)) return false;
     const changed = expired !== this.authObservation.expired;
     this.authObservation = { sequence: turn.authSequence, expired };
+    if (expired) this.latestProviderSession = undefined;
     if (changed) await this.reportAuthStatus();
     return expired;
   }
@@ -4132,6 +4157,10 @@ export class ClaudeBackend {
     if (!info) return;
     const account = claudeAccountKey(info);
     const plan = info.subscriptionType?.trim() || undefined;
+    if (live.usesProviderAuth && info.apiProvider === "firstParty" && info.email?.trim() && plan
+      && live.accountEpoch === this.launchEpoch && this.sessions.get(live.session.thread.id) === live) {
+      live.providerAccount = { accountId: claudeAccountId(info), planType: plan };
+    }
     await this.loadRateLimits();
     // Another account's limits are cleared. A new plan changes each window's
     // allowance, so usage can fall within a window; limits only move forward,
