@@ -32,6 +32,7 @@ import { Pwf3ObservabilityHub, pwf3WireErrorName } from "./pwf3-observability";
 import { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
 import { CommandError } from "@pwragent/owner-core/pwf3-command-receipts";
 import { bindDesktopEngine, desktopGatewayGrants, DesktopRemoteBackend, DesktopThreadServices, type DesktopNativeClient } from "./pwf3-desktop-engine";
+import { Pwf3ViewerObservationGate } from "./pwf3-viewer-observation-gate";
 import {
   createNativeServiceRpc, declareNativeThreadService, listNativeThreadServices, NativeEventSubscriptionManager,
   listNativeThreadServers, stopNativeThreadServer,
@@ -1868,32 +1869,53 @@ export class DesktopFederationRuntime {
     return peer?.status === "connected" ? peer.capabilities : undefined;
   }
 
+  private readonly viewerObservationGate = new Pwf3ViewerObservationGate();
+
+  private isNativePeerRoute(instanceId: FederationInstanceId): boolean {
+    const direct = this.router?.getConnection(instanceId);
+    const hop = direct ? undefined : this.nextHopPeerId(instanceId);
+    return (direct ?? (hop ? this.router?.getConnection(hop) : undefined))?.wireVersion === 3;
+  }
+
+  private remoteObservationRoute(instanceId: FederationInstanceId) {
+    return {
+      capabilities: this.connectedOwnerGrants(instanceId),
+      isNativeRoute: this.isNativePeerRoute(instanceId),
+      native: this.application?.client(instanceId),
+    };
+  }
+
   canAccessRemoteApplications(target: FederationRemoteTarget): boolean {
+    return this.viewerObservationGate.canAccessRemoteApplications(
+      target.instanceId,
+      this.remoteObservationRoute(target.instanceId),
+    );
+  }
+
+  noteRemoteApplicationsScopeDenied(target: FederationRemoteTarget): void {
     const native = this.application?.client(target.instanceId);
-    if (native) return native.hasScope(Pwf3GrantScope.SCOPE_PEER_ADMIN);
-    return this.connectedOwnerGrants(target.instanceId)?.includes("remote_window") === true;
+    if (!native) return;
+    this.viewerObservationGate.noteScopeDenied("applications", target.instanceId, native.sessionSignal);
   }
 
   canObserveRemotePwrSnapStatus(target: FederationRemoteTarget): boolean {
-    const grants = this.connectedOwnerGrants(target.instanceId);
-    if (!grants?.includes("pwrsnap_connection")) return false;
+    return this.viewerObservationGate.canObserveRemotePwrSnapStatus(
+      target.instanceId,
+      this.remoteObservationRoute(target.instanceId),
+    );
+  }
+
+  noteRemotePwrSnapScopeDenied(target: FederationRemoteTarget): void {
     const native = this.application?.client(target.instanceId);
-    if (!native) return true;
-    if (native.threadsVersion >= 6) {
-      return native.hasScope(Pwf3GrantScope.SCOPE_NAV_READ | Pwf3GrantScope.SCOPE_TRANSCRIPT_READ);
-    }
-    return native.hasScope(Pwf3GrantScope.SCOPE_PEER_ADMIN);
+    if (!native) return;
+    this.viewerObservationGate.noteScopeDenied("pwrsnap", target.instanceId, native.sessionSignal);
   }
 
   canObserveRemoteLoadStatus(target: FederationRemoteTarget): boolean {
-    const grants = this.connectedOwnerGrants(target.instanceId);
-    if (!grants?.includes("thread_navigation")) return false;
-    const native = this.application?.client(target.instanceId);
-    if (!native) return true;
-    if (native.threadsVersion >= 6) {
-      return native.hasScope(Pwf3GrantScope.SCOPE_NAV_READ);
-    }
-    return native.hasScope(Pwf3GrantScope.SCOPE_PEER_ADMIN);
+    return this.viewerObservationGate.canObserveRemoteLoadStatus(
+      target.instanceId,
+      this.remoteObservationRoute(target.instanceId),
+    );
   }
 
   localOutpostHostPolicy(): ReadOutpostHostPolicyResponse {

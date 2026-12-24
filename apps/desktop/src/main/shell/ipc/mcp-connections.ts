@@ -711,6 +711,7 @@ export function registerMcpConnectionIpcHandlers(
             ? (error as { code?: unknown }).code
             : undefined;
           if (code === WireErrorCode.ERR_SCOPE_DENIED || code === WireErrorCode.ERR_PROFILE_UNSUPPORTED) {
+            toolsOwner.noteRemotePwrSnapScopeDenied?.(federationTarget);
             return unavailable;
           }
           throw error;

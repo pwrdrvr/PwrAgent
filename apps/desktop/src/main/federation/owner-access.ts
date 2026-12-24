@@ -151,7 +151,7 @@ export type ProjectionOwner = Port<
 export const getProjectionOwner = (): ProjectionOwner => getDesktopFederationRuntime();
 
 export type FilesOwner = Port<
-  "canAccessRemoteApplications" | "pullMarkdownFile" | "pushFile" | "resolveTranscriptFiles"
+  "canAccessRemoteApplications" | "noteRemoteApplicationsScopeDenied" | "pullMarkdownFile" | "pushFile" | "resolveTranscriptFiles"
 > & Remote<
   "applicationWorkspaceExists" | "openApplication" | "readApplications"
 >;
@@ -216,7 +216,7 @@ export type AdministrationOwner = Port<
 export const getAdministrationOwner = (): AdministrationOwner => getDesktopFederationRuntime();
 
 export type ToolsOwner = Port<
-  "canObserveRemotePwrSnapStatus"
+  "canObserveRemotePwrSnapStatus" | "noteRemotePwrSnapScopeDenied"
 > & Remote<
   "cancelScheduledThreadAction" | "createScheduledThreadAction"
   | "describeThreadMcpConnections" | "listMcpConnections" | "listScheduledThreadActions"

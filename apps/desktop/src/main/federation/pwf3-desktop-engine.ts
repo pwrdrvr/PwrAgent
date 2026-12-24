@@ -94,7 +94,7 @@ function unwrap<T>(result: Pwf3IpcResult<T>) {
   return result.value;
 }
 
-function authorizeAdminRequest(
+export function authorizeAdminRequest(
   request: DomainRead | Dispatch | Lookup,
   context: { authenticatedOrigin: string; callerNamespace?: string; grants: bigint },
   caps: readonly FederationCapability[],

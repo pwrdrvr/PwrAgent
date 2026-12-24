@@ -34,6 +34,7 @@ const mocks = vi.hoisted(() => {
     describeThreadMcpConnections: vi.fn(async () => ({ connections: [{ connectionId: "rovo" }] })),
     readRemoteStatus: vi.fn(async () => remoteStatus),
     canObserveRemotePwrSnapStatus: vi.fn(() => true),
+    noteRemotePwrSnapScopeDenied: vi.fn(),
     remoteBackend: vi.fn(() => ({
       readPwrSnapConnectionStatus: mocks.readRemoteStatus,
       listMcpConnections: mocks.listMcpConnections,
@@ -60,6 +61,7 @@ vi.mock("electron", () => ({
 vi.mock("../federation/federation-runtime", () => ({
   getDesktopFederationRuntime: () => ({
     canObserveRemotePwrSnapStatus: mocks.canObserveRemotePwrSnapStatus,
+    noteRemotePwrSnapScopeDenied: mocks.noteRemotePwrSnapScopeDenied,
     remoteBackend: mocks.remoteBackend,
   }),
 }));
@@ -151,6 +153,7 @@ describe("MCP connection IPC", () => {
     mocks.readRemoteStatus.mockClear();
     mocks.canObserveRemotePwrSnapStatus.mockReset();
     mocks.canObserveRemotePwrSnapStatus.mockReturnValue(true);
+    mocks.noteRemotePwrSnapScopeDenied.mockClear();
     mocks.remoteBackend.mockClear();
     for (const stub of [service, pwrGit]) {
       stub.readStatus.mockClear();
@@ -208,6 +211,7 @@ describe("MCP connection IPC", () => {
       availability: "not_installed",
       configured: false,
     });
+    expect(mocks.noteRemotePwrSnapScopeDenied).not.toHaveBeenCalled();
     expect(mocks.remoteBackend).not.toHaveBeenCalled();
     expect(mocks.readRemoteStatus).not.toHaveBeenCalled();
     expect(service.readStatus).not.toHaveBeenCalled();
@@ -225,6 +229,7 @@ describe("MCP connection IPC", () => {
       availability: "not_installed",
       configured: false,
     });
+    expect(mocks.noteRemotePwrSnapScopeDenied).toHaveBeenCalledWith(federationTarget);
 
     mocks.readRemoteStatus.mockRejectedValueOnce(new Error("Peer disconnected"));
     await expect(

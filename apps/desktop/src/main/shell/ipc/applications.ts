@@ -355,6 +355,7 @@ async function readApplications(
       };
     } catch (error) {
       if (isPwf3ScopeDeniedError(error)) {
+        filesOwner.noteRemoteApplicationsScopeDenied?.(request.federationTarget);
         return { applications: emptyRemoteDesktopApplicationsSnapshot() };
       }
       throw error;
@@ -416,6 +417,7 @@ export function registerApplicationIpcHandlers(): void {
           .applicationWorkspaceExists(request.targetPath);
       } catch (error) {
         if (isPwf3ScopeDeniedError(error)) {
+          filesOwner.noteRemoteApplicationsScopeDenied?.(request.federationTarget);
           return false;
         }
         throw error;
