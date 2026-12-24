@@ -151,8 +151,10 @@ async function launch(net, { frame, version } = {}) {
   vi.stubGlobal("document", window.document);
   window.HTMLDialogElement.prototype.showModal ??= function() { this.open = true; };
   window.HTMLDialogElement.prototype.close ??= function() {
+    if (!this.open) return;
     this.open = false;
-    this.dispatchEvent(new window.Event("close"));
+    // As in a browser, after whatever closed it has run on.
+    setImmediate(() => this.dispatchEvent(new window.Event("close")));
   };
   const urls = new Set();
   vi.spyOn(URL, "createObjectURL").mockImplementation(() => {
@@ -1215,6 +1217,21 @@ it("waits for the list before it opens a slow thread over what a person is readi
   expect(desk.turns).toEqual([]);
   page.$("#back").click();
   await soon(() => expect(desk.turns).toEqual([{ thread: "new-1", text: "Fix the build", images: [] }]));
+});
+
+it("shows images pasted into the first reply of a thread that began with images", async () => {
+  const net = await network();
+  const page = await launch(net);
+  const message = await page.newThread();
+  page.paste(message, { files: [png(1)] });
+  await page.ready(form, 1);
+  start(page).click();
+  await vi.waitFor(() => expect(net.studio.turns).toHaveLength(1), 5000);
+  await said(page, "Sent");
+  page.paste(page.$("#composer textarea"), { files: [png(2)] });
+  // Before any time passes. A new message in the thread would draw them as well.
+  for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve));
+  expect(page.shots(composer)).toHaveLength(1);
 });
 
 it("finds a thread whose answer was lost, and sends its message once", async () => {

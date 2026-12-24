@@ -289,7 +289,8 @@ enum TestPicture {
         const head = q("#new-thread-sheet[open] .row")?.getBoundingClientRect();
         for (let x = 24; head && x < innerWidth - 24; x += 12) {
           const over = document.elementFromPoint(x, head.bottom - 4);
-          if (!over?.closest(".row")) throw Error("Over the sheet’s title: " + over?.outerHTML.slice(0, 80));
+          if (!over?.closest(".row")) throw Error("Over the sheet’s title: " + over?.outerHTML.slice(0, 80)
+            + JSON.stringify([head.top, head.bottom, innerHeight, scrollY, visualViewport.offsetTop, visualViewport.height]));
         }
         const field = document.activeElement, view = window.visualViewport;
         if (field.tagName !== "TEXTAREA") return;

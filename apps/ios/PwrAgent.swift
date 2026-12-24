@@ -203,6 +203,14 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
     reader.isOpaque = false
     reader.scrollView.backgroundColor = .black
     reader.scrollView.contentInsetAdjustmentBehavior = .never
+    // SwiftUI makes room for the keyboard. WebKit would as well, and when an
+    // animation drops a frame it keeps part of that: the page is too short,
+    // and scrolled until a sheet's title is off the screen.
+    for name in [UIResponder.keyboardWillShowNotification, UIResponder.keyboardDidShowNotification,
+      UIResponder.keyboardWillHideNotification, UIResponder.keyboardDidHideNotification,
+      UIResponder.keyboardWillChangeFrameNotification, UIResponder.keyboardDidChangeFrameNotification] {
+      NotificationCenter.default.removeObserver(reader, name: name, object: nil)
+    }
     view = reader
     reader.loadFileURL(page, allowingReadAccessTo: page.deletingLastPathComponent())
     return reader

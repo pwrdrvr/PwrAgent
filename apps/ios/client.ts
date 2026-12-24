@@ -196,7 +196,8 @@ type ActiveDashboard = {
   reconnect(host: Computer): void;
   /** The live session with a paired computer. */
   viewer(host: Computer): Viewer | undefined;
-  newThread(): void;
+  /** Open the sheet, unless no computer can take a new thread just now. */
+  newThread(): boolean;
   reopenReview(target: ReviewReturn): void;
   openSettings(): void;
   dismissControls(): void;
@@ -1060,14 +1061,19 @@ function openDashboard(returnTo?: ReviewReturn) {
     if (!eligible.length || signal.aborted) return;
     if (!inUse(newThread)) newThread = shelved.pop() ?? newThread;
     // Closing the sheet keeps what was written and pasted.
-    const shownSheet = new AbortController();
+    const shownSheet = new window.AbortController();
     const draft = newThread;
     newThreadSheet.addEventListener("close", () => {
+      // This runs after the sheet has closed. By then it can be open again, or
+      // a new thread's composer can have the images.
+      if (newThreadSheet.open) return;
       shownSheet.abort();
-      draft.images.changed = () => {};
-      draft.show = undefined;
-      newThreadForm.replaceChildren();
-    }, { once: true });
+      if (draft.images.changed === redraw) draft.images.changed = () => {};
+      if (draft.show === show) {
+        draft.show = undefined;
+        newThreadForm.replaceChildren();
+      }
+    }, { signal: shownSheet.signal });
     const kept = inUse(draft);
     if (!kept) draft.request = draft.picks = draft.places = undefined;
     let selected = (kept ? eligible.find(target => target.id === draft.owner) : undefined)
@@ -1238,13 +1244,13 @@ function openDashboard(returnTo?: ReviewReturn) {
     };
     window.visualViewport?.addEventListener("resize", reveal, { signal: shownSheet.signal });
     let shown = draft.images.count;
-    draft.images.changed = () => {
+    const redraw = draft.images.changed = () => {
       const first = !shown && draft.images.count;
       shown = draft.images.count;
       if (first) void askImages().catch(() => {});
       else draw();
     };
-    draft.show = (problem, stale) => {
+    const show = draft.show = (problem?: string, stale?: boolean) => {
       errorNode.hidden = !problem;
       errorNode.textContent = problem ?? "";
       draw();
@@ -1436,10 +1442,14 @@ function openDashboard(returnTo?: ReviewReturn) {
         } else if (problem) {
           draft.problem = problem;
           // Nobody is waiting at the sheet after minutes. Bring back what they wrote, and why.
-          if (followed) void listShown(draft).then(list => {
-            bringBack(draft);
-            list.newThread();
-          });
+          if (followed) void (async () => {
+            while (draft.problem) {
+              const list = await listShown(draft);
+              bringBack(draft);
+              if (list.newThread()) return;
+              await pause(3000);
+            }
+          })();
         }
       }
     };
@@ -1448,7 +1458,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     const { problem } = draft;
     draft.problem = undefined;
     void loadTargets(selected);
-    if (problem) draft.show(problem);
+    if (problem) show(problem);
   }
   let focus: string | undefined;
   let restoring = true;
@@ -1711,7 +1721,10 @@ function openDashboard(returnTo?: ReviewReturn) {
       else owner.reconnect?.();
     },
     viewer: host => byHost.get(host)?.viewer,
-    newThread: () => openNewThreadSheet(),
+    newThread: () => {
+      openNewThreadSheet();
+      return newThreadSheet.open;
+    },
     reopenReview(target) {
       if (tab !== "Reviews") return;
       const owner = byHost.get(target.host);
