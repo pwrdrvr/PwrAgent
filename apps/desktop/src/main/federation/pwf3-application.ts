@@ -34,6 +34,7 @@ import { readPwf3Selection, readPwf3DetailPage, readPwf3Queue, readPwf3QueueGene
 import { Pwf3CollectionId, Pwf3CoreFeature, Pwf3GrantScope, Pwf3ProfileId, WireErrorCode, type CollectionRead, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import type { FederationGatewayConnection } from "./federation-transport";
 import type { FederationServices } from "./federation-services";
+import { FEDERATION_PTY_REAP_GRACE_MS, type RawOutput } from "./federation-pty-service";
 import type { FederationPtyService, FederationPtyOpenRequest, FederationPtyOpenResponse, FederationPtyCloseRequest, FederationRemotePtyOperations } from "./federation-pty-service";
 import type { CarrierConfig } from "./pwf3-carrier-host";
 import { carrierLabel, observePwf3Session, selectPwf3Method } from "./pwf3-telemetry";
@@ -95,10 +96,39 @@ function portableEntry(source: FederationPeerSummary | DirectoryRow) {
 
 // Clearing rawOutput makes the PTY service fall back to envelope delivery.
 // Leave an inert sink until snapshot replaces it, releasing the old transport.
-type RawWriter = NonNullable<Parameters<FederationPtyService["open"]>[2]>;
+type RawWriter = (...args: Parameters<RawOutput>) => void;
+/** Counts the frames the viewer has yet to consume, so an exit can follow
+ *  them. A viewer that consumes nothing for the grace period has stalled. It
+ *  must not keep a finished shell, or a stream that blocks a carrier upgrade. */
 function rawSink(write: RawWriter | undefined) {
-  const send: RawWriter = (...args) => write?.(...args);
-  return { send, mute: () => { write = undefined; } };
+  let outstanding = 0;
+  let settle: (() => void) | undefined;
+  let stalled: ReturnType<typeof setTimeout> | undefined;
+  const progress = () => {
+    clearTimeout(stalled);
+    if (!settle) return;
+    if (!write || !outstanding) return settle();
+    stalled = setTimeout(settle, FEDERATION_PTY_REAP_GRACE_MS);
+    stalled.unref?.();
+  };
+  const send: RawOutput = (...args) => {
+    if (!write) return;
+    outstanding++;
+    write(...args);
+  };
+  send.drained = () => {
+    if (!write || !outstanding) return;
+    return new Promise<void>(resolve => {
+      settle = resolve;
+      progress();
+    });
+  };
+  send.closed = () => !write;
+  return {
+    send,
+    consumed: () => { outstanding--; progress(); },
+    mute: () => { write = undefined; progress(); },
+  };
 }
 
 // Each routed viewer can pin a list projection while its immutable index is live.
@@ -790,17 +820,30 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       const session = byPeer.get(peer);
       return session && get(session).navigation;
     },
-    terminalExited(peer: string, id: string, side: "owner" | "viewer") {
+    /** Resolves once the pane has all output before the exit. Undefined when
+     *  it already has. */
+    terminalExited(peer: string, id: string, side: "owner" | "viewer"): Promise<unknown> | undefined {
       const key = terminalKey(peer, id);
+      const known = requestedSizes.has(key);
       if (side === "viewer") requestedSizes.delete(key);
       const session = realtime.resolve(peer);
       if (!session) return;
       const state = get(session);
-      if (side === "viewer") for (const exited of state.exits) exited.add(key);
+      // The exit can overtake the reply to an attach. That reply releases the
+      // snapshot and the frames that arrived ahead of it. A new shell learns
+      // its id last, so an unknown id could belong to any open.
+      const pending: Promise<unknown>[] = [];
+      for (const exited of state.exits) exited.add(key);
+      if (side === "viewer") {
+        const attaching = state.attaching.get(key);
+        if (attaching) pending.push(attaching);
+        for (const [opening, resumed] of state.opening) if (!known || resumed === id) pending.push(opening);
+      }
+      const settled = pending.length ? Promise.allSettled(pending) : undefined;
       if (side === "owner") stopDraining(session, id);
       const index = side === "owner" ? state.ownerStreams : state.viewerStreams;
       const stream = index.get(key);
-      if (stream === undefined) return;
+      if (stream === undefined) return settled;
       index.delete(key);
       if (side === "owner") {
         state.terminals.get(stream)?.detach?.(true);
@@ -810,6 +853,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         state.outputs.delete(stream);
       }
       realtime.stop(session, stream);
+      return settled;
     },
     async openRaw(peer: string, request: FederationPtyOpenRequest | FederationPtyCloseRequest, via = peer) {
       const session = byPeer.get(via);
@@ -817,23 +861,26 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       const streamId = request.pwf3StreamId!;
       if (!session || !service || !host.full(peer) || !(session.receiveScopes & 64n) || !host.permissions().remoteShells
         || !Number.isInteger(streamId) || streamId <= 0 || streamId > 0x7fffffff) throw new Error("Terminal denied");
-      const { terminals, draining, ownerStreams, upstream } = get(session);
+      const { terminals, draining, exits, ownerStreams, upstream } = get(session);
       if (!realtime.owns(session, streamId, peer) || streamId % 2 !== Number(!upstream) || terminals.has(streamId)) throw new Error("Invalid terminal stream");
       const grant = session.streamSignal(64n, streamId);
       grant.throwIfAborted();
       terminals.set(streamId, { id: "" });
+      const exited = new Set<string>();
+      exits.add(exited);
       let writing = Promise.resolve();
       try {
-        const { send, mute } = rawSink((_id, seq, bytes) => {
+        const { send, consumed, mute } = rawSink((_id, seq, bytes) => {
           writing = writing.then(async () => {
             if (grant.aborted || !terminals.has(streamId) || !realtime.owns(session, streamId, peer)
-              || !(session.receiveScopes & 64n) || !host.full(peer) || !host.permissions().remoteShells) return;
+              || !(session.receiveScopes & 64n) || !host.full(peer) || !host.permissions().remoteShells) return consumed();
             // Only owner output has a replay sequence. Viewer input stays raw.
             const payload = Buffer.allocUnsafe(8 + bytes.length);
             payload.writeBigUInt64BE(BigInt(seq));
             payload.set(bytes, 8);
             const size = bytes.length;
             await session.sendStream({ lane: 4, frameType: 1, flags: 0, streamId, payload }, () => {
+              consumed();
               if (!grant.aborted && terminals.get(streamId)?.id === _id && realtime.owns(session, streamId, peer)) {
                 host.consumedPty?.(peer, session, streamId, _id, size);
               }
@@ -862,10 +909,11 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
           }
         }
         grant.throwIfAborted();
-        if (!terminals.has(streamId) || ended(request, result)) {
+        if (!terminals.has(streamId) || ended(request, result) || exited.has(key)) {
           terminals.delete(streamId);
+          mute();
           realtime.stop(session, streamId);
-          return result;
+          return exited.has(key) ? { ...result, status: "exited" as const } : result;
         }
         const previous = ownerStreams.get(terminalKey(peer, result.sessionId));
         if (previous !== undefined) {
@@ -883,6 +931,8 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       } catch (error) {
         terminals.delete(streamId);
         throw error;
+      } finally {
+        exits.delete(exited);
       }
     },
     remotePty(peer: string, legacy: () => FederationRemotePtyOperations): FederationRemotePtyOperations {
@@ -931,6 +981,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
           }
           // The exit can also overtake this response on another lane.
           if (ended(request, result) || exited.has(terminalKey(peer, result.sessionId))) {
+            for (const { seq, bytes } of output.queued.splice(0)) host.output(peer, result.sessionId, seq, bytes);
             output.dispose();
             outputs.delete(streamId);
             realtime.stop(session, streamId);

@@ -248,7 +248,14 @@ type FederationPtyServiceOptions = {
   readLinuxProcessStat?: (pid: number) => string;
 };
 
-type RawOutput = (sessionId: string, seq: number, data: Uint8Array) => void;
+export type RawOutput = {
+  (sessionId: string, seq: number, data: Uint8Array): void;
+  /** Settles once the viewer has consumed all output so far, or will not.
+   *  Undefined when nothing is outstanding. */
+  drained?(): Promise<void> | undefined;
+  /** The stream ended, so its viewer may be gone. */
+  closed?(): boolean;
+};
 
 type FederationPtySession = {
   rawOutput?: RawOutput;
@@ -256,8 +263,9 @@ type FederationPtySession = {
   heldOutput?: FederationPtyOutputParams[];
   /** Settles once that snapshot and the held output are sent. */
   recovered?: Promise<void>;
-  /** The process ended. Only its exit notification still waits. */
-  ended?: boolean;
+  /** The process ended, and its exit waits for the output before it. Sends
+   *  that exit now. With "hold", one that cannot be sent keeps waiting. */
+  ended?: (hold?: boolean) => void;
   decoder?: TextDecoder;
   sessionId: string;
   peerId: FederationInstanceId;
@@ -431,14 +439,16 @@ export class FederationPtyService {
       this.clearAckWatchdog(session);
       if (session.paused) { session.paused = false; session.pty.resume(); }
     }
-    if (session.reapReason === "disconnect" && session.reapTimer) {
-      clearTimeout(session.reapTimer);
+    const returned = session.reapReason === "disconnect" && session.reapTimer;
+    if (returned) {
+      clearTimeout(returned);
       session.reapTimer = undefined;
       session.reapReason = undefined;
     }
     const snapshot = await session.replay.snapshot();
+    if (returned) this.settleExit(session);
     return { sessionId: session.sessionId, cwd: session.cwd, shell: session.shell,
-      foregroundCommand: session.foregroundCommand, status: this.liveStatus(session), snapshot };
+      foregroundCommand: session.foregroundCommand, status: this.liveStatus(session, rawOutput), snapshot };
   }
 
   rename(peerId: FederationInstanceId, request: { sessionId: string; name: string }): void {
@@ -655,15 +665,16 @@ export class FederationPtyService {
       cwd: session.cwd,
       shell: session.shell,
       foregroundCommand: session.foregroundCommand,
-      status: this.liveStatus(session),
+      status: this.liveStatus(session, rawOutput),
       snapshot,
     };
   }
 
-  /** The shell can exit while its screen is read. Its exit was already sent,
-   *  so a caller told "running" would hold a stream that nothing ends. */
-  private liveStatus(session: FederationPtySession): "running" | "exited" {
-    return this.sessionsById.get(session.sessionId) === session && !session.ended ? "running" : "exited";
+  /** The shell can exit while its screen is read. A caller then told "running"
+   *  would hold a stream that nothing ends. */
+  private liveStatus(session: FederationPtySession, rawOutput?: RawOutput): "running" | "exited" {
+    return this.sessionsById.get(session.sessionId) === session
+      && (!session.ended || (rawOutput && session.rawOutput === rawOutput)) ? "running" : "exited";
   }
 
   input(peerId: FederationInstanceId, request: FederationPtyInputRequest): void {
@@ -672,6 +683,9 @@ export class FederationPtyService {
 
   inputBytes(peerId: FederationInstanceId, sessionId: string, bytes: Uint8Array): void {
     const session = this.requireSession(peerId, sessionId);
+    // Nobody is left to read it, and an error here would close the peer's
+    // whole connection.
+    if (session.ended) return;
     // The shell must be at every size this owner has accepted before it
     // reads the next input. A paced resize is applied now, and a recent one
     // is set again in case the shell wrote an older size back. ConPTY keeps
@@ -687,6 +701,7 @@ export class FederationPtyService {
 
   resize(peerId: FederationInstanceId, request: FederationPtyResizeRequest): void {
     const session = this.requireSession(peerId, request.sessionId);
+    if (session.ended) return;
     session.resizes.request(request.cols, request.rows);
   }
 
@@ -790,6 +805,7 @@ export class FederationPtyService {
         }).catch(() => {
           if (session.heldOutput === held) this.releaseHeldOutput(session);
         });
+        this.settleExit(session);
       }
     }
   }
@@ -979,7 +995,7 @@ export class FederationPtyService {
     if (this.sessionsById.get(session.sessionId) !== session) return;
     // A reaped session is already gone from the viewer's side; probing the
     // shell and framing a notification for it is wasted work either way.
-    if (session.reapReason) return;
+    if (session.reapReason || session.ended) return;
     const foregroundCommand = this.detectForegroundCommand(session);
     session.foregroundCheckedAt = this.now();
     if (foregroundCommand === session.foregroundCommand) return;
@@ -1060,21 +1076,54 @@ export class FederationPtyService {
     session: FederationPtySession,
     exitCode: number | undefined,
     signal: number | undefined,
-    waited = false,
   ): void {
-    if (this.sessionsById.get(session.sessionId) !== session || (session.ended && !waited)) return;
-    if (session.heldOutput && session.recovered) {
-      // The viewer has not seen what this shell printed offline. Its exit
-      // follows the recovery snapshot, or a newer one after another drop.
-      session.ended = true;
-      void session.recovered.then(() => this.handleExit(session, exitCode, signal, true));
+    if (this.sessionsById.get(session.sessionId) !== session || session.ended) return;
+    session.ended = (hold) => this.finishExit(session, exitCode, signal, hold);
+    // A paced resize must not reach a PTY that is gone.
+    session.resizes.dispose();
+    this.settleExit(session);
+  }
+
+  /** The exit travels apart from the output, so it follows everything the
+   *  viewer has yet to see: what the shell printed offline, with its recovery
+   *  snapshot, or a newer one after another drop, then the live stream. */
+  private settleExit(session: FederationPtySession): void {
+    if (!session.ended) return;
+    // The link is down, so the exit would be lost. It waits for the viewer to
+    // return, or for the reap.
+    if (session.reapTimer && session.reapReason === "disconnect") return;
+    const output = session.rawOutput;
+    const recovering = session.heldOutput && session.recovered;
+    const waiting = recovering || output?.drained?.();
+    if (waiting) {
+      void waiting.then(() => {
+        // A viewer that stalled has nothing more to wait for.
+        if (!recovering && session.rawOutput === output && !output?.closed?.()) session.rawOutput = undefined;
+        this.settleExit(session);
+      });
       return;
     }
-    this.options.sendNotification(session.peerId, FEDERATION_PTY_EXIT_METHOD, {
+    // A stream closes ahead of the notice that its viewer's link is down.
+    if (output?.closed?.() && !session.reapReason) {
+      session.rawOutput = undefined;
+      return this.scheduleReap(session, "disconnect");
+    }
+    session.ended(true);
+  }
+
+  private finishExit(
+    session: FederationPtySession,
+    exitCode: number | undefined,
+    signal: number | undefined,
+    hold = false,
+  ): void {
+    if (this.sessionsById.get(session.sessionId) !== session) return;
+    const sent = this.options.sendNotification(session.peerId, FEDERATION_PTY_EXIT_METHOD, {
       sessionId: session.sessionId,
       exitCode: exitCode ?? null,
       signal: signal ?? null,
     } satisfies FederationPtyExitParams);
+    if (!sent && hold && !session.reapReason) return this.scheduleReap(session, "disconnect");
     if (session.reapReason === "close") {
       this.archived.delete(session.sessionId);
       void this.options.historyStore?.remove(session.sessionId).catch(() => undefined);
@@ -1091,6 +1140,8 @@ export class FederationPtyService {
     // see its pane end rather than a stale prompt. Returns false harmlessly
     // when the peer is truly gone.
     this.releaseHeldOutput(session);
+    // There is no process left to kill, and its exit never fires again.
+    if (session.ended) return session.ended();
     this.options.sendNotification(session.peerId, FEDERATION_PTY_EXIT_METHOD, {
       sessionId: session.sessionId,
       exitCode: null,
@@ -1114,6 +1165,7 @@ export class FederationPtyService {
 
   private async closeSessionForWorktreeRemoval(session: FederationPtySession): Promise<void> {
     session.reapReason = "close";
+    if (session.ended) return session.ended();
     this.options.sendNotification(session.peerId, FEDERATION_PTY_EXIT_METHOD, {
       sessionId: session.sessionId, exitCode: null, signal: null,
     } satisfies FederationPtyExitParams);

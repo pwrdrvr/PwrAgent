@@ -743,7 +743,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     },
     terminalExited(peer: string, sessionId: string, side: "owner" | "viewer", exitCode: number | null = null) {
       if (side === "owner") terminals.exit(peer, { sessionId, exitCode });
-      app.terminalExited(peer, sessionId, side);
+      return app.terminalExited(peer, sessionId, side);
     },
     async recoverTerminal(peer: string, sessionId: string) {
       // A reconnect snapshot arrives by notification. Bind a fresh Lane 4

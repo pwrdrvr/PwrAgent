@@ -39,6 +39,7 @@ const mocks = vi.hoisted(() => ({
     status: "started", entry: { ...entry, id: "file-entry" }, turnId: "file-turn",
   })),
   emit: (_text: string) => {},
+  exit: () => {},
   transcript: "text".repeat(200000),
 }));
 vi.mock("@pwragent/federation/pwf3-transport/client-dialer", async importOriginal => {
@@ -91,6 +92,7 @@ vi.mock("../terminal/integrated-terminal-service", () => ({
     let echo: (text: string) => void = () => {};
     const exits = new Set<(event: { exitCode: number }) => void>();
     mocks.emit = text => echo(text);
+    mocks.exit = () => { for (const listener of exits) listener({ exitCode: 0 }); };
     return { startupNotice: "Ready", cwd: "/tmp", shell: { file: "/bin/sh", args: [] }, pty: {
       pid: 0, pause() {}, resume() {}, resize() {}, kill() { for (const listener of exits) listener({ exitCode: 0 }); },
       write(text: string) { mocks.shellInput(text); echo(text); },
@@ -843,6 +845,21 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
     await client.rpcFor({ scope: "remote", instanceId: "gateway_one" })
       .request({ method: "federation.peerRole.v1", params: {}, timeoutMs: 1500 });
     expect(client.pwf3Session).toBe(beforeLate);
+    if (first === "gateway first") {
+      // A shell that prints far more than one stream window and exits at once.
+      const last = await terminal.open({ ...thread, cols: 80, rows: 25 });
+      let printed = 0;
+      const exited = new Promise<number>(resolve => {
+        client.onRemotePtyEvent(event => {
+          if (event.params.sessionId !== last.sessionId) return;
+          if (event.kind === "output") printed += Buffer.from(event.params.dataBase64, "base64").length;
+          else if (event.kind === "exit") resolve(printed);
+        });
+      });
+      for (let block = 0; block < 3; block++) mocks.emit(String(block).repeat(100 * 1024));
+      mocks.exit();
+      await expect(exited).resolves.toBe(300 * 1024);
+    }
     unsubscribe();
     const server = createServer(socket => socket.pipe(socket));
     await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));

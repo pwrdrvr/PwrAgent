@@ -1068,7 +1068,40 @@ export async function spawnTerminalPty(params: {
       COLORTERM: "truecolor",
     }, params.thread && threadProcessEnv(params.thread)),
   });
+  keepOutputOfPausedExit(pty);
   return { pty, shell, ...directory };
+}
+
+const PAUSED_EXIT_CHECK_MS = 50;
+
+/**
+ * node-pty drops what a terminal has yet to read 200 ms after its process
+ * exits, and reports the exit only then. A terminal that is paused until its
+ * reader catches up would lose the process's last output, so reading resumes
+ * once the process is gone. No more than a few buffers are left by then.
+ */
+function keepOutputOfPausedExit(pty: Pick<IPty, "pid" | "pause" | "resume">): void {
+  const { pause, resume } = pty;
+  let check: ReturnType<typeof setInterval> | undefined;
+  const exited = () => {
+    try {
+      process.kill(pty.pid, 0);
+      return false;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "ESRCH";
+    }
+  };
+  pty.pause = () => {
+    if (exited()) return;
+    pause.call(pty);
+    check ??= setInterval(() => { if (exited()) pty.resume(); }, PAUSED_EXIT_CHECK_MS);
+    check.unref?.();
+  };
+  pty.resume = () => {
+    clearInterval(check);
+    check = undefined;
+    resume.call(pty);
+  };
 }
 
 // The bundled binary's location is fixed for the life of the app.
