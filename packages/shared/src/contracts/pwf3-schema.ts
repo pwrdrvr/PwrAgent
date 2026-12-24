@@ -71,7 +71,11 @@ export function decodeValue<T>(schema: Schema<T>, value: unknown): T {
 
 // Fields the current projection left out, or undefined while encoding strictly.
 // Parsing is synchronous, so one slot covers a whole nested value.
-let omitted: string[] | undefined;
+let omitted: Set<string> | undefined;
+
+function fieldPath(path: Path) {
+  return path.filter(part => typeof part === "string").join(".");
+}
 
 /**
  * Encode a value this process already owns, such as a finished command's
@@ -89,10 +93,10 @@ export function projectValue<T>(schema: Schema<T>, value: unknown): Parsed<T> & 
     if (!(error instanceof SchemaError)) throw error;
   }
   const outer = omitted;
-  const dropped: string[] = [];
+  const dropped = new Set<string>();
   omitted = dropped;
   try {
-    return { ...schema.parse(value, "encode", []), dropped: [...new Set(dropped)] };
+    return { ...schema.parse(value, "encode", []), dropped: [...dropped] };
   } finally {
     omitted = outer;
   }
@@ -307,7 +311,7 @@ export function struct<S extends Shape>(
         for (const key of Object.keys(local)) {
           if (Object.hasOwn(shape, key)) continue;
           if (!omitted) fail("unknown", [...path, key], "registered field");
-          if (local[key] !== undefined) omitted.push([...path, key].filter(part => typeof part === "string").join("."));
+          if (local[key] !== undefined) omitted.add(fieldPath([...path, key]));
         }
       } else return fail("type", path, "record");
       const value: Record<string, unknown> = {};
@@ -343,19 +347,23 @@ export function union<T extends readonly Schema[]>(...variants: T): Schema<Infer
     parse(input, mode, path) {
       let best: SchemaError | undefined;
       // Several variants can accept a value once fields may be left out. Take
-      // the one that keeps the most. An exact match leaves out nothing.
+      // the one that keeps the most. An exact match leaves out nothing. A field
+      // that another variant registers, but whose value it refused, is not
+      // drift: leaving it out would send a different answer.
       const outer = omitted;
-      let closest: { parsed: Parsed<Infer<T[number]>>; dropped: string[] } | undefined;
+      let closest: { parsed: Parsed<Infer<T[number]>>; dropped: Set<string> } | undefined;
+      const refused: SchemaError[] = [];
       try {
         for (const schema of variants) {
-          const dropped: string[] | undefined = outer && [];
+          const dropped = outer && new Set<string>();
           omitted = dropped;
           try {
             const parsed = schema.parse(input, mode, path) as Parsed<Infer<T[number]>>;
-            if (!dropped?.length) return parsed;
-            if (!closest || dropped.length < closest.dropped.length) closest = { parsed, dropped };
+            if (!dropped?.size) return parsed;
+            if (!closest || dropped.size < closest.dropped.size) closest = { parsed, dropped };
           } catch (error) {
             if (!(error instanceof SchemaError)) throw error;
+            if (outer) refused.push(error);
             if (!best || error.path.length > best.path.length) best = error;
           }
         }
@@ -363,7 +371,11 @@ export function union<T extends readonly Schema[]>(...variants: T): Schema<Infer
         omitted = outer;
       }
       if (closest) {
-        outer?.push(...closest.dropped);
+        const { dropped } = closest;
+        const lost = refused.find(error => error.path.length > path.length
+          && dropped.has(fieldPath(error.path.slice(0, path.length + 1))));
+        if (lost) throw lost;
+        for (const name of dropped) outer?.add(name);
         return closest.parsed;
       }
       throw best ?? new SchemaError("tag", path, "union variant");

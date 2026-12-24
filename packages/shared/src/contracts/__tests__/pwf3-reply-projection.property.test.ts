@@ -2,7 +2,7 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { commands, queries } from "../pwf3-registry";
 import {
-  enumeration, literal, optional, projectValue, SchemaError, struct, text, u53, union, type Descriptor, type Schema,
+  array, enumeration, literal, optional, projectValue, SchemaError, struct, text, u53, union, type Descriptor, type Schema,
 } from "../pwf3-schema";
 
 const LOCAL = "addedLocally";
@@ -74,6 +74,8 @@ describe("owner replies", () => {
         if (strict(schema, value)) continue;
         const projected = projectValue(schema, value);
         expect(projected.wire, name).toEqual(clean.wire);
+        // A receipt stores the projected value and encodes it again.
+        expect(strict(schema, projected.value)?.wire, name).toEqual(clean.wire);
         expect(projected.dropped.every(path => path.endsWith(LOCAL)), name).toBe(true);
         expect(projected.dropped.length, name).toBeGreaterThan(0);
         drifted++;
@@ -107,6 +109,36 @@ describe("owner replies", () => {
   it("takes the union variant that keeps the most", () => {
     expect(projectValue(variants, { kind: "a", id: "1", note: "n", local: 1 }))
       .toMatchObject({ value: { kind: "a", id: "1", note: "n" }, dropped: ["local"] });
+  });
+
+  // Found by corrupting every registered leaf of every reply: a checkout status
+  // with one bad value matched the variant that holds only a receipt.
+  it("never leaves out a registered field because its value is invalid", () => {
+    const receipt = { outcome: "accepted" };
+    const reply = (status: object) => ({ items: [], authorityReply: { operation: "status", status } });
+    const queued = { receipt, state: "queued", position: 1, durationMs: 5 };
+    const { result } = queries["checkout.discovery"];
+    expect(projectValue(result, reply({ ...queued, local: 1 })))
+      .toMatchObject({ value: reply(queued), dropped: ["authorityReply.status.local"] });
+    for (const bad of [{ state: "a state added next year" }, { position: -1 }, { durationMs: 1.5 }]) {
+      expect(() => projectValue(result, reply({ ...queued, ...bad }))).toThrow(SchemaError);
+    }
+  });
+
+  it("does work in proportion to the rows, and names each field once", () => {
+    let visits = 0;
+    const id = text(8, 1);
+    const counted: typeof id = { ...id, parse(...args) { visits++; return id.parse(...args); } };
+    const rows = array(union(struct({ a: counted }), struct({ a: counted, b: optional(u53) })), 4000);
+    const cost = (length: number) => {
+      visits = 0;
+      const extra = Object.fromEntries(Array.from({ length: 4 }, (_, i) => ["local" + i, i]));
+      const { dropped } = projectValue(union(rows, struct({ rows })), Array.from({ length }, () => ({ a: "x", ...extra })));
+      expect(dropped).toEqual(["local0", "local1", "local2", "local3"]);
+      return visits;
+    };
+    const base = cost(1000);
+    expect([cost(2000), cost(4000)]).toEqual([base * 2, base * 4]);
   });
 
   it("still refuses a value the wire cannot represent, and leaves later encoding strict", () => {

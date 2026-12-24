@@ -106,21 +106,29 @@ export class CommandReceipts {
     private readonly encode: Encode, private readonly now: () => number = Date.now,
     private readonly onReplyDrift?: (tag: Receipt["tag"], drift: ReplyDrift) => void) {}
 
-  // The effect already ran, so its result can no longer fail the command. A
-  // refusal here would tell the caller that finished work never happened, and
-  // a retry would repeat it. Leave out what the wire cannot carry, and keep
-  // the state and outcome even when no result survives.
+  // The effect already ran, so nothing about its result can fail the command.
+  // A refusal here would tell the caller that finished work never happened, and
+  // a retry would repeat it. Leave out what the wire cannot carry, and keep the
+  // state and outcome even when no result survives.
   private settle(tag: Receipt["tag"], progress: CommandProgress): CommandProgress {
     if (progress.result === undefined) return progress;
     try {
       const { value, dropped } = projectValue(commands[tag].result as Schema<Receipt["result"]>, progress.result);
-      if (dropped.length) this.onReplyDrift?.(tag, { dropped });
+      if (dropped.length) this.report(tag, { dropped });
       return { ...progress, result: value };
     } catch (error) {
-      if (!(error instanceof SchemaError)) throw error;
-      this.onReplyDrift?.(tag, { dropped: [], lost: error.path.filter(part => typeof part === "string").join(".") || "result" });
+      const path = error instanceof SchemaError ? error.path.filter(part => typeof part === "string").join(".") : "";
+      this.report(tag, { dropped: [], lost: path || "result" });
       const { result: _result, ...rest } = progress;
       return rest as CommandProgress;
+    }
+  }
+
+  private report(tag: Receipt["tag"], drift: ReplyDrift) {
+    try {
+      this.onReplyDrift?.(tag, drift);
+    } catch {
+      // Diagnostics only. The receipt still has to be saved.
     }
   }
 

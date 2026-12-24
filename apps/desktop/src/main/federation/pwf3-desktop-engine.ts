@@ -1532,7 +1532,7 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
         ...admission(this), tag: "handoff.prepare", target: { owner: peer }, typedInput: omitUndefinedFields(request),
       });
       if (receipt.tag !== "handoff.prepare" || receipt.outcome !== "completed" || !receipt.result) {
-        throw new Error("Handoff preparation was not confirmed.");
+        throw unconfirmedCreation("Handoff preparation was not confirmed.", receipt);
       }
       return receipt.result;
     },
@@ -1541,7 +1541,7 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
         ...admission(this, request.handoffId), tag: "handoff.import", target: { owner: peer }, typedInput: omitUndefinedFields(request),
       }, AbortSignal.timeout(600000));
       if (receipt.tag !== "handoff.import" || receipt.outcome !== "completed" || !receipt.result) {
-        throw new Error("Handoff import was not confirmed.");
+        throw unconfirmedCreation("Handoff import was not confirmed.", receipt);
       }
       return receipt.result;
     },
@@ -1554,7 +1554,7 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
         typedInput: omitUndefinedFields({ ...settings, ...(continuation && { continuation: { ...options, executionMode } }) }),
       }, AbortSignal.timeout(600000));
       if (receipt.tag !== "handoff.send" || receipt.outcome !== "completed" || !receipt.result) {
-        throw new Error("Handoff was not confirmed.");
+        throw unconfirmedCreation("Handoff was not confirmed.", receipt);
       }
       return receipt.result;
     },
@@ -1600,39 +1600,35 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
       if (active.aborted) throw new CommandError(abortCode());
       const result = await route.dispatch({ ...request, payloadHash }, budget, active);
       if (result.ok) return result.value;
-      if (result.error.retryable && !active.aborted) {
-        const { owner, tag, target, requestId, callerScope } = request;
-        const identity = { owner, tag, target, requestId, ...(callerScope && { callerScope }) } as Lookup;
-        // Recover by identity only. A dispatching receipt is not a final answer.
-        for (let delay = 100; !active.aborted; delay = Math.min(delay * 2, 2000)) {
-          const remaining = Math.floor(budget - (performance.now() - started));
-          if (remaining <= 0) break;
-          const found = await app.domain(peer)?.receipt(identity, Math.min(5000, remaining), active);
-          if (!found?.ok || !Buffer.from(payloadHash).equals(found.value.payloadHash)) break;
-          if (!long || found.value.state === "completed" || found.value.result) return found.value;
-          try {
-            await waitForReceipt(delay, undefined, { signal: active });
-          } catch (error) {
-            if (!active.aborted) throw error;
-            break;
-          }
-        }
-      }
-      // These codes can also come from a reply that could not be encoded or
-      // decoded after the owner ran the command. A refusal before that leaves
-      // no receipt, so a matching receipt means the work was admitted.
+      // Any code can hide finished work: an older owner refuses its own reply
+      // after the effect. Recover by identity only. A refusal before admission
+      // leaves no receipt, so a matching one means that the owner took the work.
       let admitted = false;
-      const remaining = Math.floor(budget - (performance.now() - started));
-      if (replyCodes.has(result.error.code) && !active.aborted && remaining > 0) {
-        const { owner, tag, target, requestId, callerScope } = request;
-        const identity = { owner, tag, target, requestId, ...(callerScope && { callerScope }) } as Lookup;
+      const { owner, tag, target, requestId, callerScope } = request;
+      const identity = { owner, tag, target, requestId, ...(callerScope && { callerScope }) } as Lookup;
+      for (let delay = 100; !active.aborted; delay = Math.min(delay * 2, 2000)) {
+        const remaining = Math.floor(budget - (performance.now() - started));
+        if (remaining <= 0) break;
         const found = await app.domain(peer)?.receipt(identity, Math.min(5000, remaining), active);
-        if (found?.ok && Buffer.from(payloadHash).equals(found.value.payloadHash)) {
-          if (found.value.state === "completed") return found.value;
-          admitted = true;
-        } else if (found && !found.ok) {
-          // The receipt can be as unreadable as the reply it records.
-          admitted = replyCodes.has(found.error.code) || found.error.retryable;
+        if (!found?.ok) {
+          // A reply that could not be read can have a receipt that cannot be
+          // read either. Only a missing receipt proves that nothing ran.
+          admitted ||= replyCodes.has(result.error.code) && found?.error.code !== E.ERR_RESOURCE_NOT_FOUND;
+          break;
+        }
+        if (!Buffer.from(payloadHash).equals(found.value.payloadHash)) break;
+        const { state } = found.value;
+        if (state === "completed" || found.value.result
+          || (!long && (result.error.retryable || state !== "dispatching"))) return found.value;
+        admitted = true;
+        // A dispatching receipt is not a final answer. Follow it only when the
+        // reply was lost. Otherwise the owner has already stopped answering.
+        if (!result.error.retryable) break;
+        try {
+          await waitForReceipt(delay, undefined, { signal: active });
+        } catch (error) {
+          if (!active.aborted) throw error;
+          break;
         }
       }
       // Wire retryability applies to recovery reads. A lost dispatch

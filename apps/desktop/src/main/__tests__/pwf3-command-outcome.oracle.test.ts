@@ -1,5 +1,5 @@
 import { expect, it, onTestFinished, vi } from "vitest";
-import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import { WireErrorCode as E, wireRetryable } from "@pwragent/shared/contracts/pwf3";
 import { mainBoundaryTripwire } from "@pwragent/shared/boundary-tripwire";
 import { isOutcomeUnknown } from "../federation/pwf3-command-outcome";
 import { DomainCommandRpc } from "../federation/pwf3-domain-command-rpc";
@@ -100,4 +100,26 @@ it.each([
   expect(outcome).toBe(expected);
   expect(effect).toHaveBeenCalledTimes(when === "before" ? 0 : 1);
   expect(lookups.mock.calls.length).toBeLessThanOrEqual(1);
+});
+
+// Which code hides the outcome must not matter: an older owner, a relay or a
+// closing link can answer any of them after the work is done.
+const alwaysUnknown = new Set<E>([E.ERR_PEER_DISCONNECTED, E.ERR_PEER_OFFLINE, E.ERR_DEADLINE_EXCEEDED,
+  E.ERR_INTERNAL, E.ERR_STORAGE_IO, E.ERR_BACKEND_UNAVAILABLE]);
+it.each(Object.entries(E))("%s never hides a thread that was created, or invents one", async (_name, code) => {
+  const { dispatch } = DomainCommandRpc.prototype;
+  for (const ran of [true, false]) {
+    const { start, effect } = await launch("launchpad.materialize", {});
+    const replaced = vi.spyOn(DomainCommandRpc.prototype, "dispatch").mockImplementation(async function (this: DomainCommandRpc, ...args) {
+      if (ran) await dispatch.apply(this, args);
+      return { ok: false, error: { code, retryable: wireRetryable[code] } };
+    });
+    const lookups = vi.spyOn(DomainCommandRpc.prototype, "receipt");
+    const outcome = await start().then(({ threadId }) => threadId, error => isOutcomeUnknown(error) ? "unknown" : "failed");
+    const reads = lookups.mock.calls.length;
+    replaced.mockRestore();
+    lookups.mockRestore();
+    expect({ ran, outcome, effects: effect.mock.calls.length, reads })
+      .toEqual({ ran, outcome: ran ? "new" : alwaysUnknown.has(code) ? "unknown" : "failed", effects: Number(ran), reads: 1 });
+  }
 });
