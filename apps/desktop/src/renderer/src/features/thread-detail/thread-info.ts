@@ -10,6 +10,7 @@ import type { OpenItemSummary } from "../thread-todos/open-item-summary";
 import type { ThreadQueuedMessageState } from "../../lib/useThreadQueuedMessageIndicators";
 import type { ThreadDependencyIndicator } from "../thread-dependencies/useThreadDependencyIndicators";
 import { isThreadWoken } from "@pwragent/shared/contracts/thread-snooze";
+import { resolveLandedPullRequest } from "@pwragent/shared/landed-pull-request";
 import {
   type MessagingThreadBindingSummary,
   type NavigationThreadSummary,
@@ -315,22 +316,31 @@ export function threadInfoRowFacts(
   const primary = folders[0];
   const branchName = getThreadNamedBranch(thread);
   const git = thread.gitWorkingState;
-  const ahead = git?.baseAheadCommitCount ?? 0;
-  const behind = git?.baseBehindCommitCount ?? 0;
+  const prs = thread.prs ?? [];
+  const lead = resolveThreadLeadPr(thread);
+  const landedPr = resolveLandedPullRequest({
+    prs,
+    gitWorkingState: git,
+    branch: thread.observedGitBranch?.trim() || thread.gitBranch?.trim(),
+  });
+  const ahead = landedPr ? 0 : (git?.baseAheadCommitCount ?? 0);
+  const behind = landedPr ? 0 : (git?.baseBehindCommitCount ?? 0);
   // A resolved base with no drift still gets the row ("Even with main"):
-  // an empty card reads the same as counts that never arrived.
-  const baseResolved = Boolean(git?.baseBranch)
+  // an empty card reads the same as counts that never arrived. Once the
+  // checkout's HEAD landed in a merged PR, suppress base drift altogether:
+  // the merged PR row directly below already tells the whole story, and raw
+  // squash/rebase ahead counts would read as new unmerged work.
+  const baseResolved = !landedPr
+    && Boolean(git?.baseBranch)
     && git?.baseAheadCommitCount !== undefined
     && git?.baseBehindCommitCount !== undefined;
   // Files, not lines: a branch of only binary changes still has a diff.
-  const baseDiff = git && ahead > 0 && (git.baseDiffFiles ?? 0) > 0
+  const baseDiff = !landedPr && git && ahead > 0 && (git.baseDiffFiles ?? 0) > 0
     ? { additions: git.baseDiffAdditions ?? 0, deletions: git.baseDiffDeletions ?? 0 }
     : undefined;
-  const upstreamBehind = git?.upstreamBranch ? git.upstreamBehindCommitCount ?? 0 : 0;
-  const unpushed = git?.unpushedCommits ?? 0;
+  const upstreamBehind = !landedPr && git?.upstreamBranch ? git.upstreamBehindCommitCount ?? 0 : 0;
+  const unpushed = landedPr ? 0 : (git?.unpushedCommits ?? 0);
   const detached = (thread.observedGitBranch?.trim() || thread.gitBranch?.trim()) === "HEAD";
-  const prs = thread.prs ?? [];
-  const lead = resolveThreadLeadPr(thread);
   const model = thread.model
     ? [thread.model, thread.reasoningEffort, thread.fastMode ? "Fast" : undefined].filter(Boolean).join(" · ")
     : undefined;

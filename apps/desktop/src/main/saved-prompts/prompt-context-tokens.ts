@@ -3,6 +3,7 @@ import type { FactoryDeliveryLoopIssueInput } from "@pwragent/shared/factory-del
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import type { PrSummary, ThreadOverlayState } from "@pwragent/shared/contracts/navigation";
+import { resolveLandedPullRequest } from "@pwragent/shared/landed-pull-request";
 import type { PromptValues } from "@pwragent/shared/prompt-template";
 
 export type PromptContext = {
@@ -37,7 +38,14 @@ export function threadPromptContext(
 ): PromptContext {
   const directory = thread?.linkedDirectories[0] ?? overlay?.extraLinkedDirectories[0];
   const git = thread?.gitWorkingState;
-  const diff = git && (git.baseDiffFiles !== undefined
+  const branch = overlay?.observedGitBranch ?? thread?.observedGitBranch ?? directory?.gitBranch
+    ?? overlay?.gitBranch ?? thread?.gitBranch;
+  const landed = Boolean(git && resolveLandedPullRequest({
+    prs: overlay?.prs ?? (pr ? [pr] : undefined),
+    gitWorkingState: git,
+    branch,
+  }));
+  const diff = git && (!landed && git.baseDiffFiles !== undefined
     ? [git.baseDiffFiles, git.baseDiffAdditions, git.baseDiffDeletions]
     : [git.dirtyFiles, git.dirtyAdditions, git.dirtyDeletions]);
   return {
@@ -45,8 +53,7 @@ export function threadPromptContext(
     thread: { id: threadId, title: overlay?.title ?? thread?.title },
     repo: directory && { name: path.basename(directory.path), path: directory.worktreePath ?? directory.path },
     git: {
-      branch: overlay?.observedGitBranch ?? thread?.observedGitBranch ?? directory?.gitBranch
-        ?? overlay?.gitBranch ?? thread?.gitBranch,
+      branch,
       base: git?.baseBranch ?? pr?.baseRefName,
       diff_stat: diff && diff.every((value) => value !== undefined)
         ? diff[0] + " files, +" + diff[1] + " -" + diff[2] : undefined,

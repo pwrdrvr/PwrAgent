@@ -1309,6 +1309,51 @@ describe("sidebar thread card", () => {
     expect(shown).not.toHaveTextContent("Uncommitted changes");
   });
 
+  it("omits ahead/behind drift and committed diff when HEAD landed in a merged PR", () => {
+    const mergedSha = "66edff9d60c12e26d95e67ac71b9136fa5ce6865";
+    renderSidebar({
+      threads: [thread("a", {
+        gitBranch: "feat/connect-direct-priority-vpn-ux",
+        prs: [{
+          provider: "github.com",
+          org: "pwrdrvr",
+          repo: "dormer",
+          number: 114,
+          headRefName: "feat/connect-direct-priority-vpn-ux",
+          baseRefName: "main",
+          headSha: mergedSha,
+          commitShas: [mergedSha],
+          state: "passing",
+          checkState: "passing",
+          lifecycleState: "merged",
+          url: "https://github.com/pwrdrvr/dormer/pull/114",
+        }],
+        gitWorkingState: {
+          dirtyFiles: 0,
+          dirtyAdditions: 0,
+          dirtyDeletions: 0,
+          untrackedFiles: 0,
+          unpushedCommits: 0,
+          headCommit: mergedSha,
+          baseBranch: "main",
+          baseRepository: "github.com/pwrdrvr/dormer",
+          baseAheadCommitCount: 4,
+          baseBehindCommitCount: 6,
+          isBehindBase: true,
+          baseDiffFiles: 49,
+          baseDiffAdditions: 4_604,
+          baseDiffDeletions: 530,
+        },
+      })],
+    });
+    const shown = hoverOpen("a");
+    const facts = [...shown.querySelectorAll(".thread-info-card__fact")].map((fact) => fact.textContent);
+    expect(facts.some((text) => text?.includes("ahead of main"))).toBe(false);
+    expect(facts.some((text) => text?.includes("+4,604"))).toBe(false);
+    expect(shown).toHaveTextContent("#114");
+    expect(shown).toHaveTextContent("merged");
+  });
+
   it("keeps uncommitted changes on their own row beside the branch's committed lines", () => {
     renderSidebar({
       threads: [thread("a", {

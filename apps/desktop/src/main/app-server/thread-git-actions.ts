@@ -22,7 +22,7 @@ import {
 export type ThreadGitRunner = (
   cwd: string,
   args: string[],
-  options?: { timeoutMs?: number },
+  options?: { timeoutMs?: number; input?: string },
 ) => Promise<string>;
 
 const READ_TIMEOUT_MS = 15_000;
@@ -34,16 +34,36 @@ const DRAFT_UNTRACKED_LIMIT = 40;
 export const defaultThreadGitRunner: ThreadGitRunner = async (cwd, args, options) =>
   (await runGitCommand(cwd, args, {
     timeout: options?.timeoutMs ?? READ_TIMEOUT_MS,
+    ...(options?.input !== undefined ? { input: options.input } : {}),
     maxBuffer: 1024 * 1024 * 16,
   })).stdout;
 
-async function readOptional(git: ThreadGitRunner, cwd: string, args: string[]): Promise<string | undefined> {
+async function readOptional(
+  git: ThreadGitRunner,
+  cwd: string,
+  args: string[],
+  options?: { timeoutMs?: number; input?: string },
+): Promise<string | undefined> {
   try {
-    const value = (await git(cwd, args)).trim();
+    const value = (await git(cwd, args, options)).trim();
     return value || undefined;
   } catch {
     return undefined;
   }
+}
+
+const GIT_COMMIT_SHA_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+
+function buildPublishedCommitExclusionInput(
+  commitShas: readonly string[] | undefined,
+): string | undefined {
+  if (!commitShas?.length) return undefined;
+  const unique = [...new Set(
+    commitShas
+      .map((sha) => sha.trim().toLowerCase())
+      .filter((sha) => GIT_COMMIT_SHA_RE.test(sha)),
+  )].sort();
+  return unique.length > 0 ? `${unique.map((sha) => `^${sha}`).join("\n")}\n` : undefined;
 }
 
 function gitFailureText(error: unknown): string {
@@ -149,16 +169,26 @@ export async function switchCheckoutBranch(
   return { ok: true, branch: target, switched: true };
 }
 
-async function readRemotes(git: ThreadGitRunner, cwd: string): Promise<ThreadGitRemote[]> {
+async function readRemotes(
+  git: ThreadGitRunner,
+  cwd: string,
+  acceptedPushedCommitShas?: readonly string[],
+): Promise<ThreadGitRemote[]> {
   const names = ((await readOptional(git, cwd, ["remote"])) ?? "")
     .split("\n").map((name) => name.trim()).filter(Boolean);
   const hasHead = await readOptional(git, cwd, ["rev-parse", "--verify", "--quiet", "HEAD"]) !== undefined;
+  const exclusionInput = buildPublishedCommitExclusionInput(acceptedPushedCommitShas);
   const remotes: ThreadGitRemote[] = [];
   for (const name of names) {
     const url = await readOptional(git, cwd, ["remote", "get-url", "--push", name]);
-    const count = hasHead
-      ? await readOptional(git, cwd, ["rev-list", "--count", "HEAD", "--not", `--remotes=${name}`])
-      : undefined;
+    let count: string | undefined;
+    if (hasHead) {
+      const baseArgs = ["rev-list", "--ignore-missing", "--count", "HEAD", "--not", `--remotes=${name}`];
+      count = exclusionInput
+        ? (await readOptional(git, cwd, [...baseArgs, "--stdin"], { input: exclusionInput }))
+          ?? (await readOptional(git, cwd, baseArgs))
+        : await readOptional(git, cwd, baseArgs);
+    }
     const unpushedCommits = Number.parseInt(count ?? "0", 10);
     remotes.push({ name, ...(url ? { url } : {}), unpushedCommits: Number.isFinite(unpushedCommits) ? unpushedCommits : 0 });
   }
@@ -181,12 +211,17 @@ async function readDefaultBranch(
   return undefined;
 }
 
+export type CommitPushPlanOptions = {
+  acceptedPushedCommitShas?: readonly string[];
+};
+
 export async function readCommitPushPlan(
   git: ThreadGitRunner,
   cwd: string,
+  options: CommitPushPlanOptions = {},
 ): Promise<ThreadCommitPushPlan> {
   const branch = await readCurrentBranch(git, cwd);
-  const remotes = await readRemotes(git, cwd);
+  const remotes = await readRemotes(git, cwd, options.acceptedPushedCommitShas);
   const upstreamName = branch
     ? await readOptional(git, cwd, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"])
     : undefined;
@@ -210,10 +245,11 @@ export async function commitAndPushCheckout(
   git: ThreadGitRunner,
   cwd: string,
   request: { message: string; remote: string },
+  options: CommitPushPlanOptions = {},
 ): Promise<{ ok: true; branch: string; remote: string; commit?: string } | (ThreadGitActionRefusal & { commit?: string })> {
   let plan: ThreadCommitPushPlan;
   try {
-    plan = await readCommitPushPlan(git, cwd);
+    plan = await readCommitPushPlan(git, cwd, options);
   } catch (error) {
     return failed("Could not read this checkout.", error);
   }

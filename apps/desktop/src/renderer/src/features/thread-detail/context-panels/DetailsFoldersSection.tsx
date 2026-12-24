@@ -1,5 +1,6 @@
 import { memo, useId, useMemo, useState, type ReactNode } from "react";
 import { findPrimaryThreadLinkedDirectory } from "@pwragent/shared/navigation-state";
+import { resolveLandedPullRequest } from "@pwragent/shared/landed-pull-request";
 import {
   isNavigationThreadRunning,
   pullRequestMatchesRepositoryKey,
@@ -453,9 +454,17 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
     () => buildLocalBranchPickerOptions(branch, branchGitStatus ? { gitStatus: branchGitStatus } : undefined),
     [branch, branchGitStatus],
   );
+  const landedPr = useMemo(
+    () => resolveLandedPullRequest({
+      prs: targetPrs,
+      gitWorkingState: workingState,
+      branch,
+    }),
+    [branch, targetPrs, workingState],
+  );
   // The owner's dirtyFiles already counts untracked files.
   const changedFiles = workingState?.dirtyFiles ?? 0;
-  const unpushedCommits = workingState?.unpushedCommits ?? 0;
+  const unpushedCommits = landedPr ? 0 : (workingState?.unpushedCommits ?? 0);
   const showCommitPush = onPrimary && Boolean(commitPushApi) && (changedFiles > 0 || unpushedCommits > 0);
   const branchEyebrow = turnRunning
     ? "Switching waits for the current turn to finish"
@@ -593,7 +602,7 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
                     ) : null}
                   </span>
                 </span>
-                {workingState ? <WorkingStateMeta state={workingState} /> : null}
+                {workingState ? <WorkingStateMeta state={workingState} landed={Boolean(landedPr)} /> : null}
               </button>
             </li>
           ) : null}
@@ -722,12 +731,15 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
   );
 });
 
-function WorkingStateMeta(props: { state: NonNullable<NavigationThreadSummary["gitWorkingState"]> }) {
-  const { state } = props;
-  const ahead = state.baseAheadCommitCount ?? 0;
+function WorkingStateMeta(props: {
+  state: NonNullable<NavigationThreadSummary["gitWorkingState"]>;
+  landed?: boolean;
+}) {
+  const { state, landed } = props;
+  const ahead = landed ? 0 : (state.baseAheadCommitCount ?? 0);
   const dirty = state.dirtyAdditions > 0 || state.dirtyDeletions > 0;
   if (!dirty && ahead === 0 && state.untrackedFiles === 0) {
-    return <span className="details-row__meta">clean</span>;
+    return <span className="details-row__meta">{landed ? "merged" : "clean"}</span>;
   }
   return (
     <span className="details-row__meta">

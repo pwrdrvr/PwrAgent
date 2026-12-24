@@ -1,5 +1,10 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type SyntheticEvent } from "react";
-import { navigationThreadInAttentionScope, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import {
+  navigationThreadInAttentionScope,
+  type NavigationThreadSummary,
+  type PrSummary,
+} from "@pwragent/shared/contracts/navigation";
+import { resolveLandedPullRequest } from "@pwragent/shared/landed-pull-request";
 import {
   formatSnoozeWakeTime,
   isThreadSnoozed,
@@ -296,9 +301,19 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
   ) + (openTodoCards ? "\nClick to show" : "");
   const branchChip = thread.gitBranch ?? thread.observedGitBranch;
   const gitWorking = thread.gitWorkingState;
+  const currentBranch =
+    thread.observedGitBranch?.trim() || thread.gitBranch?.trim();
+  const landedPr = useMemo(
+    () => resolveLandedPullRequest({
+      prs: thread.prs,
+      gitWorkingState: gitWorking,
+      branch: currentBranch,
+    }),
+    [currentBranch, gitWorking, thread.prs],
+  );
   const branchTooltip = useMemo(
-    () => branchChip ? formatBranchTooltip(branchChip, gitWorking) : undefined,
-    [branchChip, gitWorking],
+    () => branchChip ? formatBranchTooltip(branchChip, gitWorking, landedPr) : undefined,
+    [branchChip, gitWorking, landedPr],
   );
   const hasDirtyState = Boolean(
     gitWorking &&
@@ -331,13 +346,11 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
         .filter(Boolean)
         .join("\n")
     : "";
-  const unpushedCount = gitWorking?.unpushedCommits ?? 0;
+  const unpushedCount = landedPr ? 0 : (gitWorking?.unpushedCommits ?? 0);
   const unpushedTooltip = `${unpushedCount} commit${
     unpushedCount === 1 ? "" : "s"
   } not pushed to a remote`;
-  const currentBranch =
-    thread.observedGitBranch?.trim() || thread.gitBranch?.trim();
-  const detachedAheadCount = gitWorking?.baseAheadCommitCount ?? 0;
+  const detachedAheadCount = landedPr ? 0 : (gitWorking?.baseAheadCommitCount ?? 0);
   const hasDetachedUnpublishedWork =
     currentBranch === "HEAD" &&
     unpushedCount > 0 &&
@@ -895,7 +908,11 @@ function formatBaseDiff(
 function formatBranchTooltip(
   branch: string,
   gitWorking: NavigationThreadSummary["gitWorkingState"],
+  landedPr?: PrSummary,
 ): string {
+  if (landedPr) {
+    return `${branch}\nMerged in #${landedPr.number}`;
+  }
   if (!gitWorking?.baseBranch) {
     return branch;
   }

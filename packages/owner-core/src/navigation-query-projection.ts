@@ -1461,7 +1461,10 @@ function countsForThreads(
     if (threadStates && !options.inSettled?.(thread)) {
       addNavigationThreadStateCounts(threadStates, thread, { now, needsInput, hasApproval, hasInputRequest, hasOpenQuestion });
       if (threadGitStates) {
-        addNavigationThreadGitCounts(threadGitStates, thread.gitWorkingState);
+        addNavigationThreadGitCounts(threadGitStates, thread.gitWorkingState, {
+          prs: thread.prs,
+          branch: thread.observedGitBranch ?? thread.gitBranch,
+        });
       }
     }
   }

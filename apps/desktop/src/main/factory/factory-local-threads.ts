@@ -5,6 +5,7 @@ import path from "node:path";
 import { isNavigationThreadRunning, pullRequestMatchesRepositoryKey, type NavigationThreadSummary, type PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { AppServerBackendKind, AppServerSkillSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import { isGitObjectId } from "@pwragent/shared/git-object-id";
+import { resolveLandedPullRequest } from "@pwragent/shared/landed-pull-request";
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
@@ -1001,6 +1002,21 @@ export async function collectFactoryLocalItems(
       const localSummary = localGitSummaries.get(checkoutKey) ?? await readLocalDeliveryGitSummary(ports.git ?? localDeliveryGit, cwd, localBase, headOid);
       localGitSummaries.set(checkoutKey, localSummary);
       Object.assign(gitSummary, localSummary);
+    }
+    if (resolveLandedPullRequest({
+      prs: attached,
+      gitWorkingState: {
+        headCommit: headOid,
+        baseAheadCommitCount: gitSummary.baseAheadCommitCount,
+        unpushedCommits: gitSummary.unpushedCommits,
+        baseRepository: gitState?.baseRepository,
+      },
+      branch,
+    })) {
+      gitSummary.baseAheadCommitCount = 0;
+      gitSummary.baseBehindCommitCount = 0;
+      gitSummary.isBehindBase = false;
+      gitSummary.unpushedCommits = 0;
     }
     if (effectiveWorkflow.prMode === "local" && !agentRunning && !gitSummary.rebaseInProgress
       && gitSummary.dirtyFiles + gitSummary.untrackedFiles + (gitSummary.baseAheadCommitCount ?? 0) === 0) continue;
