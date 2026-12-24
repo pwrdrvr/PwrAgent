@@ -123,31 +123,37 @@ const ROW_ONLY_FIELDS: ReadonlySet<string> = new Set<keyof NavigationThreadSumma
   "prAutoDispatchEnabled", "prAutoDispatchPending", "prAutoDispatchActive",
 ]);
 
-/** Key order and an explicit `undefined` are storage details, not changes. */
+/** Key order and an explicit `undefined` are storage details, not changes.
+ * Every rejoined row passes through here, so equal rows must not allocate. */
 function changedFields<T extends object>(before: T, after: T): string[] {
-  if (before === after) return [];
-  return [...new Set([...Object.keys(before), ...Object.keys(after)])].filter((field) => {
-    const previous = before[field as keyof T];
-    const next = after[field as keyof T];
-    return previous !== next && !isDeepStrictEqual(previous, next) && JSON.stringify(previous) !== JSON.stringify(next);
-  });
+  const changed: string[] = [];
+  if (before === after) return changed;
+  for (const field in after) {
+    const previous = before[field];
+    const next = after[field];
+    if (Object.is(previous, next)) continue;
+    if (previous && next && typeof previous === "object" && typeof next === "object"
+      && (JSON.stringify(previous) === JSON.stringify(next) || isDeepStrictEqual(previous, next))) continue;
+    changed.push(field);
+  }
+  for (const field in before) if (before[field] !== undefined && !(field in after)) changed.push(field);
+  return changed;
 }
 
 /** Name the changed rows only while every thread keeps its group. */
 function reconcileRows(before: readonly NavigationThreadSummary[], after: readonly NavigationThreadSummary[]):
   { rows: NavigationThreadSummary[]; broadField?: NavigationReconciliationBroadField } {
   const rows: NavigationThreadSummary[] = [];
-  const previous = new Map(before.map((row) => [key(row), row]));
-  if (before.length !== after.length || previous.size !== before.length) return { rows, broadField: "membership" };
-  const seen = new Set<string>();
-  let reordered = false;
+  if (before.length !== after.length) return { rows, broadField: "membership" };
+  const reordered = before.some((row, position) => row.id !== after[position]!.id || row.source !== after[position]!.source);
+  const previous = reordered ? new Map(before.map((row) => [key(row), row])) : undefined;
   let broadField: NavigationReconciliationBroadField | undefined;
   for (const [position, row] of after.entries()) {
-    const id = key(row);
-    const prior = previous.get(id);
-    if (!prior || seen.has(id)) return { rows, broadField: "membership" };
-    seen.add(id);
-    reordered ||= before[position] !== prior;
+    const id = previous && key(row);
+    const prior = id === undefined ? before[position]! : previous!.get(id);
+    if (!prior) return { rows, broadField: "membership" };
+    // Each prior row answers once, so a repeated identity is a membership change.
+    if (id !== undefined) previous!.delete(id);
     const fields = changedFields(prior, row);
     if (!fields.length) continue;
     rows.push(row);
@@ -289,6 +295,9 @@ export class LiveNavigationIndex {
   private version: string;
   private summaryCheckpoint?: number;
   private staleServedToFederation = false;
+  /** A reader took the last snapshot while a newer one was on its way. It has
+   * already spent the notices for the edits that snapshot lacks. */
+  private staleServed = false;
   private unannouncedGap = false;
   private disposed = false;
   private needsRetry = false;
@@ -562,6 +571,7 @@ export class LiveNavigationIndex {
       }
     }
     if (this.snapshot && (this.gaps.size || this.reconciling)) {
+      this.staleServed = true;
       if (options?.federated) this.staleServedToFederation = true;
       this.schedule();
       return this.snapshot;
@@ -1024,9 +1034,11 @@ export class LiveNavigationIndex {
     if (index && !this.gaps.size && !this.visibilityChanged) visibility?.(index, this.lifecycleEdit);
     const staleServedToFederation = this.staleServedToFederation;
     this.staleServedToFederation = false;
+    const staleServed = this.staleServed;
+    this.staleServed = false;
     // A delayed point observation can settle without changing any rows.
     // A discovery gap still needs to announce that verification finished.
-    if (prior && (this.reconciling || replays.size) && (gaps.length || index !== prior)) {
+    if (prior && (this.reconciling || replays.size || staleServed) && (gaps.length || index !== prior)) {
       const rows = !gaps.length && !this.directoryReconciliation && index
         ? this.reconciledReplayRows(prior, index, replays) : undefined;
       if (rows) for (const row of rows) this.source.notify({ backend: row.source, threadId: row.id });

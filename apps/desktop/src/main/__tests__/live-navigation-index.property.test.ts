@@ -1158,6 +1158,31 @@ it("keeps every mounted page stable and avoids reads after an unchanged inventor
   expect(counts).toEqual(sizes.map(() => 0));
 });
 
+it("tells a reader that took the old snapshot about the announced edit it missed", async () => {
+  const started = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const f = fixture(undefined, false, undefined, () => {
+    started.resolve();
+    return finish.promise;
+  });
+  try {
+    const before = await f.live.read();
+    f.notified.mockClear();
+    f.providers.get("a")!.threadStatus = "active";
+    f.emit({ method: "thread/status/changed", params: { threadId: "a", status: { type: "active" } } });
+    const published = f.live.read();
+    await started.promise;
+    // Another writer opens a gap, so this reader does not wait for the edit.
+    f.external();
+    expect(await f.live.read()).toBe(before);
+    finish.resolve();
+    await published;
+    expect((await settledOwner(f.live)).threads.find(({ id }) => id === "a")?.threadStatus).toBe("active");
+    expect(f.notified).toHaveBeenCalledExactlyOnceWith(undefined, expect.objectContaining({
+      rowDelta: { reconciledRows: { backend: "all", rows: [{ backend: "codex", threadId: "a" }] } } }));
+  } finally { finish.resolve(); f.close(); }
+});
+
 it("withdraws a provider listing overtaken by a newer discovery boundary", async () => {
   const f = fixture();
   const gate = Promise.withResolvers<void>();
