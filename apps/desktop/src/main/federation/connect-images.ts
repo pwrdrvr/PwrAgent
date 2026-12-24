@@ -113,9 +113,10 @@ export class ConnectImages {
       if (!upload?.complete || upload.type !== type) {
         throw new ImageRefusal(E.ERR_RESOURCE_NOT_FOUND, "The images did not all arrive. Send again.");
       }
-      upload.usedAt = this.now();
       return upload;
     });
+    // A refused turn used none of them, whichever one was missing.
+    for (const upload of uploads) upload.usedAt = this.now();
     const items = [];
     for (const { data, type } of uploads) {
       const unreadable = () => new ImageRefusal(E.ERR_INVALID_REQUEST, "An image could not be read on that computer. Remove it and send again.");

@@ -44,7 +44,8 @@ function owner(extend: Partial<ConnectImagesPort> = {}) {
   });
   const upload = async (from: string, data: Buffer) => {
     let reply;
-    for (const offset of offsets(data)) reply = (await images.call(put(data, offset), caller(from), nowhere)).get(1);
+    const name = digest(data);
+    for (const offset of offsets(data)) reply = (await images.call(put(data, offset, { digest: name }), caller(from), nowhere)).get(1);
     return reply;
   };
   return { images, stored, upload };
@@ -98,7 +99,13 @@ it("gives a turn its images only when that phone delivered every piece", async (
     } finally { images.dispose(); }
     // Nothing is left running for a computer that holds no images.
     expect(vi.getTimerCount()).toBe(0);
-  }), { numRuns: 60 });
+  }), { numRuns: 60, examples: [
+    // A turn refused for one image once kept the others longer.
+    [[{ kind: "put", phone: "b", picture: 0, piece: 0 }, { kind: "wait", minutes: 2 }, { kind: "turn", phone: "b", pictures: [0, 1] },
+      { kind: "wait", minutes: 9 }, { kind: "turn", phone: "b", pictures: [0] }]],
+    [[{ kind: "put", phone: "a", picture: 2, piece: 0 }, { kind: "put", phone: "a", picture: 2, piece: 1 }, { kind: "wait", minutes: 6 },
+      { kind: "turn", phone: "a", pictures: [2, 0] }, { kind: "wait", minutes: 5 }, { kind: "put", phone: "a", picture: 2, piece: 0 }]],
+  ] });
 });
 
 it("drops an image whose bytes do not match its name", async () => {
