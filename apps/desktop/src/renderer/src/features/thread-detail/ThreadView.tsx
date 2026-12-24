@@ -1,3 +1,4 @@
+import type { TaskThread } from "@pwragent/shared/assigned-agents";
 import { ThreadSetup } from "../../components/personas/SetupProposalCard";
 import type { OpenSetupSettings } from "../../components/personas/SetupRemedies";
 import { ThreadDelegations, useDelegationResultJump } from "../../components/personas/ThreadDelegations";
@@ -1971,6 +1972,9 @@ export function ThreadView(props: ThreadViewProps) {
     visibleEntries: visibleTranscriptEntries,
     visiblePagination: visibleTranscriptPagination,
   } = transcriptWindow;
+  const openWorkerThread = useEventCallback((worker: TaskThread & { turnId?: string }) => {
+    void props.desktopApi?.openThreadInMainWindow?.(worker);
+  });
   const delegationJump = useDelegationResultJump(
     props.transcriptEntries,
     expandTranscriptEntryLimit,
@@ -4083,14 +4087,16 @@ export function ThreadView(props: ThreadViewProps) {
                   key={`${selectedThread.source}:${selectedThread.id}`}
                   origin={{ backend: selectedThread.source, threadId: selectedThread.id }}
                   onOpenSettings={props.onOpenSetupSettings}
+                  onOpenAgent={openWorkerThread}
                   onFocusComposer={props.onFocusComposer}
                 />
               ) : null}
               {selectedThread && threadOwnerTarget?.scope !== "remote" ? (
                 <ThreadDelegations
                   origin={{ backend: selectedThread.source, threadId: selectedThread.id }}
-                  onOpenWorker={(worker) => void props.desktopApi?.openThreadInMainWindow?.(worker)}
+                  onOpenWorker={openWorkerThread}
                   onJumpToResult={delegationJump.jumpToResult}
+                  onFocusComposer={props.onFocusComposer}
                 />
               ) : null}
               {selectedThread && props.turnRecovery ? (

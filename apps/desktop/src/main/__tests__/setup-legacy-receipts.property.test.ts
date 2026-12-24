@@ -1,0 +1,62 @@
+import fc from "fast-check";
+import { expect, it } from "vitest";
+import type { FactorySetupGrant } from "@pwragent/shared/setup-proposal";
+import { SetupProposalStore } from "@pwragent/sqlite-storage/setup-proposal-store";
+import { dstRunCount } from "./helpers/dst-kit";
+import { approve, caller, fixture, project } from "./helpers/setup-proposal-fixture";
+import { openInMemoryStateDb } from "./sqlite-test-utils";
+
+const grants: FactorySetupGrant[] = ["pr_late", "route_jev", "open_ready_pr", "repair_push", "semi_auto"];
+
+/** Each round approves some grants, of which the owner confirms some. The last request is then refused. */
+async function refuseRemainder(rounds: { approve: number; confirm: number }[]) {
+  const db = openInMemoryStateDb();
+  try {
+    const f = fixture(new SetupProposalStore(db));
+    f.plan.requiredGrants = grants;
+    f.plan.changes = grants.map((grant) => ({ grant, setting: grant, before: null, after: true }));
+    let round = { approve: 0, confirm: 0 };
+    f.ports.apply = async (_, approved, authorize) => {
+      await authorize();
+      const saved = approved.filter((grant) => round.confirm & 1 << grants.indexOf(grant));
+      return {
+        status: "partial", readback: saved.map((setting) => ({ setting, value: true })),
+        remaining: grants.filter((grant) => !saved.includes(grant)).map((grant) => ({ grant, reason: "Not saved." })),
+      };
+    };
+    let p = await f.requester.request(caller, project);
+    // Model: whatever the operator approved and the owner confirmed stays applied.
+    const kept = new Set<FactorySetupGrant>();
+    for (round of rounds) {
+      const approved = grants.filter((_, i) => round.approve & 1 << i);
+      p = await f.operator.decide(approve(p, approved));
+      for (const grant of approved) if (round.confirm & 1 << grants.indexOf(grant)) kept.add(grant);
+      f.plan.revision += "+";
+      p = await f.operator.decide({ action: "refresh", id: p.id, version: p.version });
+    }
+    await f.operator.decide({ action: "deny", id: p.id, version: p.version });
+    const [current] = await f.operator.list();
+    expect(new Set(current.applied?.grants)).toEqual(kept);
+
+    // Before 1.6.36 no version carried its applied changes. Nothing else about the record differs.
+    db.raw.prepare("UPDATE setup_proposals SET payload = json_remove(payload, '$.proposal.applied')").run();
+    db.raw.prepare("UPDATE setup_result_history SET payload = json_remove(payload, '$.applied')").run();
+    const stored = db.raw.prepare("SELECT payload FROM setup_proposals").pluck().all();
+    expect(await f.operator.list()).toEqual([current]);
+    // Reading a legacy receipt corrects what is shown, never the record.
+    expect(db.raw.prepare("SELECT payload FROM setup_proposals").pluck().all()).toEqual(stored);
+  } finally {
+    db.close();
+  }
+}
+
+// v3 saved four changes, v7 asked for the fifth and was refused. The card said "No changes made."
+it("keeps an earlier approval visible after a legacy request's remainder is refused", () =>
+  refuseRemainder([{ approve: 0b01111, confirm: 0b01111 }, { approve: 0b10000, confirm: 0 }]));
+
+it("reads the same applied changes from a legacy request as from a current one", async () => {
+  const mask = fc.integer({ min: 1, max: 31 });
+  await fc.assert(fc.asyncProperty(
+    fc.array(fc.record({ approve: mask, confirm: fc.integer({ min: 0, max: 31 }) }), { maxLength: 4 }), refuseRemainder,
+  ), { numRuns: dstRunCount(25) });
+});

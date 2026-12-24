@@ -588,12 +588,168 @@
   margin-top: 6px;
 }
 
+/* Rows on the thread's own surface. Not a card, and never a card in a card. */
 .persona-delegations {
-  margin: 6px 12px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+  min-height: 0;
+  max-height: 30vh;
+  flex: none;
+  container-type: inline-size;
+  margin: 6px;
+  color: var(--text-primary);
 }
 
-.persona-delegation-result {
+.persona-delegations__head {
+  display: flex;
+  min-height: 28px;
+  align-items: center;
   justify-content: space-between;
+  gap: 8px;
+  padding-inline: 10px 6px;
+}
+
+.persona-delegations__head .settings-nav__group-label {
+  margin: 0;
+}
+
+.persona-delegations .button {
+  min-height: 28px;
+  flex: none;
+}
+
+/* Quiet until wanted: the row's title and state read first. */
+.persona-delegations .button--ghost:not(:hover),
+.persona-card[data-collapsed="true"] .button--ghost:not(:hover) {
+  border-color: transparent;
+}
+
+.persona-delegations .persona-task-list {
+  gap: 0;
+  overflow: auto;
+}
+
+.persona-delegations .persona-task-row {
+  padding: 4px 6px 4px 10px;
+  border: 0;
+  border-top: 1px solid var(--border-subtle);
+  border-radius: 0;
+  background: transparent;
+  gap: 4px;
+  font-size: 13px;
+}
+
+.persona-delegations .persona-task-toggle,
+.persona-task-line {
+  display: flex;
+  min-width: 0;
+  min-height: 28px;
+  flex: 1;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+}
+
+.persona-delegations .persona-task-title {
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.persona-delegations .chip {
+  flex: none;
+}
+
+/* A finished state is a fact, not a signal. The chip is for work under way or gone wrong. */
+.persona-delegations [data-status="completed"] > .persona-task-row__head .chip {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.persona-delegations .persona-task-toggle .persona-task-meta {
+  display: block;
+  min-width: 0;
+  flex: 1 1 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.persona-delegations .persona-task-meta > span + span::before {
+  content: " · ";
+}
+
+/* Too narrow for the title and its actions: the title keeps the first line, beside Dismiss. */
+@container (width < 560px) {
+  .persona-delegations .persona-task-row__head {
+    flex-wrap: wrap;
+  }
+
+  .persona-delegations .persona-task-toggle,
+  .persona-task-line {
+    flex-basis: calc(100% - 48px);
+  }
+
+  .persona-delegations .persona-task-row__head > .button:not(.persona-icon-button) {
+    order: 1;
+    margin-inline-start: 10px;
+  }
+
+  .persona-delegations .persona-task-toggle .persona-task-meta {
+    display: none;
+  }
+}
+
+.persona-task-summary {
+  overflow: hidden;
+  padding-inline-start: 20px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.persona-task-chevron {
+  flex: none;
+  color: var(--text-muted);
+  transition: transform 120ms ease;
+}
+
+[aria-expanded="true"] > .persona-task-chevron,
+[aria-expanded="true"] > .persona-disclosure__head > .persona-task-chevron {
+  transform: rotate(90deg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .persona-task-chevron {
+    transition: none;
+  }
+}
+
+.persona-history__list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  max-height: 280px;
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+  list-style: none;
+}
+
+.persona-history__list > li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  padding: 8px 0;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.persona-history__title {
+  font-size: 13px;
+  font-weight: var(--font-weight-medium);
+  overflow-wrap: anywhere;
 }
 
 @media (width < 640px) {
@@ -627,20 +783,63 @@
   }
 }
 
-/* A settled result in the thread. One header row and one line until it is opened. */
+/* A settled result in the thread. One line until it is opened: the header's parts
+   and the summary share the row, and the summary drops under them when narrow. */
 .persona-card.transcript-request[data-collapsed="true"] {
-  grid-template-rows: auto;
-  gap: 4px;
-  padding: 6px 10px;
+  display: flex;
+  min-height: 40px;
+  flex-flow: row wrap;
+  align-items: center;
+  gap: 2px 8px;
+  padding: 4px 6px 4px 10px;
+  font-size: 13px;
 }
 
 .persona-card.transcript-request[data-collapsed="true"] > header {
-  align-items: center;
-  font-size: 13px;
+  display: contents;
+}
+
+.persona-card.transcript-request[data-collapsed="true"] > header strong {
+  overflow: hidden;
+  flex: 0 1 auto;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.persona-card.transcript-request[data-collapsed="true"] > header [role="status"] {
+  margin-inline-start: 0;
 }
 
 .persona-card.transcript-request[data-collapsed="true"] .button {
   min-height: 28px;
+  flex: none;
+}
+
+.persona-card.transcript-request[data-collapsed="true"] > header [data-setup-toggle] {
+  order: 1;
+  margin-inline-start: auto;
+}
+
+.persona-card.transcript-request[data-collapsed="true"] > header .persona-icon-button {
+  order: 1;
+}
+
+.persona-card.transcript-request[data-collapsed="true"] > .persona-receipt {
+  min-width: 0;
+  flex: 1 1 0;
+}
+
+/* Warnings and narrow threads need the whole width. */
+.persona-card.transcript-request[data-collapsed="true"] > .persona-receipt:has(.persona-warning-row, [role="alert"]) {
+  order: 2;
+  flex-basis: 100%;
+}
+
+@container (width < 640px) {
+  .persona-card.transcript-request[data-collapsed="true"] > .persona-receipt {
+    order: 2;
+    flex-basis: 100%;
+  }
 }
 
 .persona-receipt .persona-warning-row {

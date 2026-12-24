@@ -1,0 +1,124 @@
+import "@testing-library/jest-dom/vitest";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { PersonaTaskSummary } from "@pwragent/shared/persona-directory";
+import type { SetupProposal } from "@pwragent/shared/setup-proposal";
+import { ThreadSetup } from "../SetupProposalCard";
+import { notifyDelegationsFocus, ThreadDelegations } from "../ThreadDelegations";
+import { ThreadReceiptHistory } from "../ThreadReceiptHistory";
+
+const origin = { backend: "codex", threadId: "origin" } as const;
+const agent = { backend: "codex", threadId: "01a00000-0000-7000-8000-000000000001" } as const;
+/** As 1.6.35 and earlier recorded it: a creation without a turn, listed as a finished task. */
+const setupAgent: PersonaTaskSummary = {
+  id: JSON.stringify(["codex", agent.threadId, null]), roleSlug: "setup-agent", roleName: "Setup Agent", agentMode: "isolated",
+  title: "Setup Agent", status: "completed", startedAt: 1, finishedAt: 1, parent: origin, child: agent,
+};
+const task = (id: string, extra: Partial<PersonaTaskSummary> = {}): PersonaTaskSummary => ({
+  id, title: id, roleName: "Reviewer", status: "completed", startedAt: 2, finishedAt: 2, parent: origin, deliveryState: "delivered",
+  child: { backend: "codex", threadId: "worker-" + id, turnId: "turn" }, ...extra,
+});
+const denied = {
+  id: "setup", version: 7, status: "denied", reason: "Denied by operator.", origin, createdAt: 100, expiresAt: 200, agent: null, approvedGrants: [],
+  applied: { version: 3, grants: ["pr_late", "route_jev"], readback: [] },
+  plan: { projectKey: "directory:/fixture/widgets", instanceId: "fixture", revision: "1", head: "abc", requiredGrants: ["semi_auto"],
+    changes: [], prerequisites: [] },
+} satisfies SetupProposal;
+
+function profile(tasks: PersonaTaskSummary[], proposals: SetupProposal[] = []) {
+  let changed = () => {};
+  let current = tasks;
+  vi.stubGlobal("pwragent", {
+    listSetupProposals: async () => proposals,
+    decideSetupProposal: vi.fn(),
+    readPersonaDirectory: async () => ({ tasks: current, roles: [], projects: [], workers: [{ ...agent, name: agent.threadId }] }),
+    onPersonaDirectoryChanged: (listener: () => void) => { changed = listener; return () => {}; },
+  });
+  return async (next: PersonaTaskSummary[]) => {
+    current = next;
+    await act(async () => changed());
+  };
+}
+
+const delegations = () => screen.queryByRole("region", { name: "Delegations" });
+const rows = () => Array.from(delegations()?.querySelectorAll("[data-delegation-row]") ?? []);
+
+beforeEach(() => window.localStorage.clear());
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+it("dismisses a legacy Setup Agent record for good, without showing its thread id", async () => {
+  profile([setupAgent]);
+  const onOpenWorker = vi.fn();
+  const onFocusComposer = vi.fn();
+  const view = render(<ThreadDelegations origin={origin} onOpenWorker={onOpenWorker} onFocusComposer={onFocusComposer} />);
+  expect(await screen.findByText("Created")).toBeVisible();
+  expect(delegations()).not.toHaveTextContent(agent.threadId);
+  fireEvent.click(screen.getByRole("button", { name: "Open Setup Agent worker" }));
+  expect(onOpenWorker).toHaveBeenCalledWith(agent);
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss Setup Agent" }));
+  expect(delegations()).toBeNull();
+  expect(onFocusComposer).toHaveBeenCalledTimes(1);
+  view.unmount();
+  render(<ThreadDelegations origin={origin} />);
+  await act(async () => {});
+  expect(delegations()).toBeNull();
+});
+
+it("leaves the Setup Agent to the setup receipt, and both to history", async () => {
+  profile([setupAgent], [denied]);
+  const onOpenWorker = vi.fn();
+  render(<>
+    <ThreadSetup origin={origin} /><ThreadDelegations origin={origin} />
+    <ThreadReceiptHistory origin={origin} tasks={[setupAgent]} onOpenWorker={onOpenWorker} />
+  </>);
+  await screen.findByRole("article");
+  expect(delegations()).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss setup proposal" }));
+  // Dismissing the receipt must not uncover the record it stood for.
+  expect(screen.queryByRole("article")).toBeNull();
+  expect(delegations()).toBeNull();
+  const history = screen.getByRole("region", { name: "Setup and delegation history" });
+  fireEvent.click(within(history).getByRole("button", { name: /Setup and delegations/ }));
+  expect(within(history).getAllByRole("listitem").map((item) => item.textContent)).toEqual([
+    expect.stringContaining("The 2 changes you approved earlier were kept."), expect.stringContaining("Created"),
+  ]);
+  fireEvent.click(within(history).getByRole("button", { name: "Open worker: Setup Agent" }));
+  expect(onOpenWorker).toHaveBeenCalledWith(agent);
+  fireEvent.click(within(history).getByRole("button", { name: "Show in thread: Setup · widgets" }));
+  expect(screen.getByRole("article")).toHaveTextContent("Rest denied");
+});
+
+it("sweeps away finished work only, and keeps the keyboard in the list", async () => {
+  const set = profile([task("one"), task("two"), task("lost", { deliveryState: "uncertain" }),
+    task("live", { status: "running", deliveryState: undefined })]);
+  render(<ThreadDelegations origin={origin} />);
+  await screen.findByRole("region", { name: "Delegations" });
+  expect(rows()).toHaveLength(4);
+  expect(screen.queryByRole("button", { name: "Dismiss live" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss finished" }));
+  expect(rows().map((row) => row.querySelector(".persona-task-title")?.textContent)).toEqual(["live", "lost"]);
+  expect(rows()[0]).toContainElement(document.activeElement as HTMLElement);
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss lost" }));
+  expect(rows()).toHaveLength(1);
+  // A result that later turns out not to have arrived is news.
+  await set([task("one", { deliveryState: "failed" }), task("two"), task("live")]);
+  expect(rows().map((row) => row.querySelector(".persona-task-title")?.textContent)).toEqual(["one", "live"]);
+});
+
+it("does not carry a request to focus dismissed work over to the next delegation", async () => {
+  const set = profile([task("one")]);
+  const view = render(<ThreadDelegations origin={origin} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Dismiss one" }));
+  act(() => notifyDelegationsFocus("codex:origin"));
+  view.unmount();
+  const reply = render(<><textarea aria-label="Reply" /><ThreadDelegations origin={origin} /></>);
+  await act(async () => {});
+  screen.getByLabelText("Reply").focus();
+  reply.rerender(<><textarea aria-label="Reply" /><ThreadDelegations origin={origin} /></>);
+  await set([task("one"), task("two", { status: "running" })]);
+  expect(rows()).toHaveLength(1);
+  expect(screen.getByLabelText("Reply")).toHaveFocus();
+});

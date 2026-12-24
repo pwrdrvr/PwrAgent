@@ -27,6 +27,8 @@ export interface SetupRecord {
 export interface SetupStore {
   get(id: string): SetupRecord | undefined;
   historical?(id: string, version: number): SetupProposal | undefined;
+  /** Every archived version of one request, oldest first. */
+  history?(id: string): SetupProposal[];
   list(): SetupRecord[];
   latest(origin: SetupThread, project: string, turnId?: string): SetupRecord | undefined;
   /** Compare-and-set. Only one applying receipt per project, including across hosts. */
@@ -186,11 +188,25 @@ export function createSetupProposalService(ports: SetupPorts): {
     return now < p.createdAt || now >= p.expiresAt;
   }
 
+  /**
+   * Versions saved before 1.6.36 did not carry earlier applied changes forward, so only their archive
+   * has them. Without it, refusing what is left reads as if nothing was ever saved. Reads only.
+   */
+  function withApplied(record: SetupRecord): SetupRecord {
+    const { proposal: p } = record;
+    if (p.applied || p.version === 1) return record;
+    let applied: SetupAppliedChanges | undefined;
+    for (const past of store.history?.(p.id) ?? []) {
+      if (past.version < p.version) applied = appliedChanges({ ...past, applied: past.applied ?? applied });
+    }
+    return applied ? { ...record, proposal: { ...p, applied } } : record;
+  }
+
   function read(id: string) {
     const record = store.get(id);
     if (!record) throw new Error("Unknown setup proposal.");
     requireOwner(record);
-    return record;
+    return withApplied(record);
   }
 
   async function finish(record: SetupRecord, changes: Partial<SetupProposal>, changed = notify) {
@@ -503,7 +519,7 @@ export function createSetupProposalService(ports: SetupPorts): {
         let dirty = false;
         try {
           const rows = store.list().filter(row => row.machineId === owner.machineId
-            && row.proposal.plan.instanceId === owner.instanceId);
+            && row.proposal.plan.instanceId === owner.instanceId).map(withApplied);
           const results = await Promise.allSettled(rows.map(row => observed(row, () => { dirty = true; })));
           if (!isDeepStrictEqual(owner, ports.owner())) return [];
           return results.map(result => {

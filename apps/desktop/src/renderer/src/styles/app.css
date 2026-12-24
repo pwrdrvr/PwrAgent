@@ -35836,6 +35836,7 @@ ol.connect-grants { padding-left: 36px; margin: 0; }
   /* Positioning context for the absolutely-placed in-thread find bar (⌘F)
      and the lock card. */
   position: relative;
+  anchor-scope: --thread-transcript;
   display: flex;
   flex: 1;
   flex-direction: column;
@@ -36346,6 +36347,9 @@ ol.connect-grants { padding-left: 36px; margin: 0; }
   z-index: 29;
   top: calc(10px + var(--continue-after-status-height, 0px));
   right: 18px;
+  /* The stack ends with the transcript. A long card used to run on over the
+     setup receipt under it and take its Dismiss button. */
+  bottom: anchor(--thread-transcript bottom);
   display: flex;
   width: min(340px, calc(100% - 36px));
   flex-direction: column;
@@ -36355,6 +36359,7 @@ ol.connect-grants { padding-left: 36px; margin: 0; }
 }
 
 .thread-todo-stack > * {
+  flex: none;
   pointer-events: auto;
 }
 
@@ -36364,6 +36369,27 @@ ol.connect-grants { padding-left: 36px; margin: 0; }
 
 /* The shadow is on the deck, not the card, so the slivers of the cards
    behind sit inside it rather than under the card's own shadow. */
+.thread-todo-stack > .thread-todo-stack__deck {
+  /* Its body gives way first, down to a title and an action. */
+  min-height: 128px;
+  flex: 0 1 auto;
+}
+
+.thread-todo-stack__deck,
+.thread-todo-stack__card {
+  display: flex;
+  min-height: 0;
+  flex-direction: column;
+}
+
+.thread-todo-stack__card {
+  flex: 0 1 auto;
+}
+
+.thread-todo-stack .thread-todo-card > :not(.thread-todo-card__body) {
+  flex-shrink: 0;
+}
+
 .thread-todo-stack__deck {
   position: relative;
   width: 100%;
@@ -36413,6 +36439,7 @@ ol.connect-grants { padding-left: 36px; margin: 0; }
 .thread-todo-card {
   display: flex;
   min-width: 0;
+  min-height: 0;
   flex-direction: column;
   gap: 2px;
   padding: 7px 6px 10px 12px;
@@ -36523,8 +36550,17 @@ ol.connect-grants { padding-left: 36px; margin: 0; }
 /* Indented past the kind glyph, so the text lines up under the title. */
 .thread-todo-card__body {
   min-width: 0;
+  flex: 0 1 auto;
   padding: 0 8px 0 22px;
   user-select: text;
+}
+
+/* The 4px is the opened card's: room for a focus ring inside the scroller. */
+.thread-todo-stack .thread-todo-card__body {
+  min-height: 0;
+  margin-block: -4px;
+  padding-block: 4px;
+  overflow-y: auto;
 }
 
 /* An opened card scrolls its body rather than growing over the transcript
@@ -38683,6 +38719,7 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
 }
 
 .transcript-panel {
+  anchor-name: --thread-transcript;
   display: flex;
   flex: 1;
   flex-direction: column;

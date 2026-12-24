@@ -69,8 +69,23 @@ it("collapses to a receipt as soon as a blocked request is closed, and keeps the
   expect(toggle()).toHaveFocus();
   const article = screen.getByRole("article");
   expect(article.querySelector(".persona-body, footer")).toBeNull();
-  expect(article).toHaveTextContent("Changes applied in v3 stay in effect.");
+  expect(article).toHaveTextContent("The 4 changes you approved earlier were kept.");
   expect(article).not.toHaveTextContent("Select an explicit review model.");
+});
+
+it("tells a refusal of what was left from an earlier approval", async () => {
+  const refused: SetupProposal = { ...denied, closedAt: undefined, reason: "Denied by operator." };
+  const { set } = owner([refused]);
+  render(<ThreadSetup origin={origin} />);
+  const card = await screen.findByRole("article");
+  expect(screen.getByRole("status")).toHaveTextContent("Rest denied");
+  expect(card).toHaveTextContent("The 4 changes you approved earlier were kept.");
+  expect(card).not.toHaveTextContent("No changes made");
+  await set([{ ...refused, applied: undefined }]);
+  expect(screen.getByRole("status")).toHaveTextContent("Denied");
+  expect(screen.getByRole("article")).toHaveTextContent("No changes made.");
+  await set([{ ...refused, reason: "Not this week" }]);
+  expect(screen.getByRole("article")).toHaveTextContent("Not this week · The 4 changes");
 });
 
 it("mounts an already denied request collapsed, and opening or closing it decides nothing", async () => {
