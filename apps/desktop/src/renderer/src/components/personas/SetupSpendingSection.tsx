@@ -106,7 +106,9 @@ export function SetupSpendingSection({ plan, state, editable, busy, approved }: 
           <div>Confirm the Jev maximum above too. Use zero for coding only if there is no marginal cost.</div>
         </>}
         {approved?.turnMaxUsd !== undefined && <div>Approved per turn · {usd(approved.turnMaxUsd)}</div>}
-        <div>Coding turns · {codingTurns.confirmed
+        <div>Coding turns · {editable && selected("coding_turns")
+          ? "Approval confirms these costs. A running turn isn’t stopped at that amount."
+          : codingTurns.confirmed
           ? "Costs confirmed. They share this limit, up to " + usd(codingTurns.maxUsd ?? 0) + " counted per turn. A running turn isn’t stopped at that amount."
           : "Costs not confirmed. They stay held."}</div>
         <div>Up to {ceilings.threadsPerProjectDay} threads per day, each with {ceilings.turnsPerThreadDay} turns

@@ -489,3 +489,42 @@ it("rechecks the implementation authorization after preparation and does not dis
     expect(codexClient.startTurnCallCount).toBe(0);
   } finally { await close(); }
 });
+
+it("dispatches explicit Factory review and repair efforts through the registry", async () => {
+  const { owner, input, close, codexClient, completeChild } = await ownerFixture();
+  try {
+    input.automation.modelOptions = { review: { reasoningEffort: "high" }, repair: { reasoningEffort: "high" } };
+    expect(await owner().advance(input)).toMatchObject({ status: "running", turnId: "review-turn" });
+    expect(codexClient.lastStartTurnParams).toMatchObject({ reasoningEffort: "high", threadId: "independent" });
+    await completeChild(true);
+    input.resume = true;
+    expect(await owner().advance(input)).toMatchObject({ status: "running", turnId: "fix" });
+    expect(codexClient.lastStartTurnParams).toMatchObject({ reasoningEffort: "high", threadId: thread.threadId });
+  } finally { await close(); }
+});
+
+it.each([true, false])("forwards only the verified Factory account into Claude admission (match = %s)", async (match) => {
+  const { registry, cwd, close } = await ownerFixture(true);
+  try {
+    const backend = registry["claudeBackend"];
+    const factoryAccountId = "a".repeat(64);
+    const threadId = "claude-fixture";
+    vi.spyOn(registry, "resolveThreadWorkspaceCwd").mockResolvedValue(cwd);
+    vi.spyOn(backend, "summary").mockReturnValue({
+      ...backend.summary(), launchpadOptions: { models: [{ id: "opus", supportsReasoning: true, reasoningEfforts: ["high"] }] },
+    });
+    const identity = vi.spyOn(backend, "factorySessionAccountId").mockReturnValue(match ? factoryAccountId : undefined);
+    const send = vi.spyOn(backend, "startTurn").mockResolvedValue({ backend: "claude", threadId, turnId: "audit" });
+    const submitted = registry.submitFactoryLaunchTurn({
+      backend: "claude", threadId, model: "opus", input: [{ type: "text", text: "Inspect" }],
+    }, { model: "opus", reasoningEffort: "high", worktreePath: cwd, authorize: async () => {}, factoryAccountId });
+    if (match) {
+      await submitted;
+      expect(send).toHaveBeenCalledWith(expect.objectContaining({ threadId, factoryAccountId, model: "opus", reasoningEffort: "high" }));
+    } else {
+      await expect(submitted).rejects.toThrow(/session or account/);
+      expect(send).not.toHaveBeenCalled();
+    }
+    expect(identity).toHaveBeenCalledWith(threadId, "opus");
+  } finally { await close(); }
+});

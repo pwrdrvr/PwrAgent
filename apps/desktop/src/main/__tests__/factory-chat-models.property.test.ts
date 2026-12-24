@@ -9,7 +9,7 @@ const accountRef = setupDigest(["codex", undefined, "fixture", "pro"]);
 const decision = { model: models.decision, accountRevision: "f".repeat(64) };
 const catalog = [{
   kind: "codex" as const, available: true, account,
-  launchpadOptions: { models: [{ id: "coder", reasoningEfforts: ["low", "high"], contextWindow: 200000 }] },
+  launchpadOptions: { models: [{ id: "coder", supportsReasoning: true, reasoningEfforts: ["low", "high"], contextWindow: 200000 }] },
 }];
 const options = { accountRef, reasoningEffort: "high", contextWindow: 200000 };
 
@@ -35,7 +35,7 @@ it("offers independent review only to Codex and managed ACP reviewers", () => {
   for (const kind of ["claude", "codex", "acp:test"] as const) {
     for (const reviewRunner of [true, false]) {
       const backends = [{ ...catalog[0]!, kind, capabilities: { reviewRunner } }];
-      const permitted = kind === "codex" || (kind === "acp:test" && reviewRunner);
+      const permitted = (kind === "codex" || kind === "acp:test") && reviewRunner;
       expect(factoryModelChoices(backends, []).coding[0]?.roles.includes("review")).toBe(permitted);
       expect(factoryModelPlan(models, backends, decision).holds.length === 0).toBe(permitted);
     }
@@ -47,7 +47,7 @@ it.each([64, 128, 256])("scans the catalog linearly over a complete role plan wi
   let visits = 0;
   const rows = Array.from({ length: count }, (_, i) => ({
     get id() { visits++; return i === count - 1 ? "coder" : "model-" + i; },
-    reasoningEfforts: ["high"], contextWindow: 200000,
+    supportsReasoning: true, reasoningEfforts: ["high"], contextWindow: 200000,
   }));
   const plan = factoryModelPlan(models, [{ ...catalog[0]!, launchpadOptions: { models: rows } }], decision, {
     review: options, repair: options, investigation: options, fallback: options,
@@ -55,3 +55,11 @@ it.each([64, 128, 256])("scans the catalog linearly over a complete role plan wi
   expect(plan.holds).toEqual([]);
   expect(visits).toBeLessThanOrEqual(6 * count);
 });
+
+it.each(["gpt-5-mini", "nano", "claude-haiku-4", "gemini-flash", "jev-latest", "luna"])(
+  "does not advertise or attest launch-excluded model %s", (id) => {
+    const backends = [{ ...catalog[0]!, launchpadOptions: { models: [{ id }, { id: "coder" }] } }];
+    expect(factoryModelChoices(backends, []).coding.map((choice) => choice.model)).toEqual(["coder"]);
+    expect(factoryModelPlan({ ...models, investigation: id }, backends, decision).holds.join()).toContain("investigation");
+  },
+);

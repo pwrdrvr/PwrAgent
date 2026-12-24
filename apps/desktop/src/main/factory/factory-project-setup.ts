@@ -1,4 +1,7 @@
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
+import { codexProviderIdOfModel } from "@pwragent/shared/codex-model-providers";
+import { reasoningEffortsForModel } from "@pwragent/shared/model-defaults";
+import { capableCodingModel, factoryCodingAccountRef } from "./factory-selection-policy";
 import { factoryFleetSpendLimit } from "@pwragent/owner-core/factory-fleet";
 import type { ParsedFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
@@ -51,7 +54,7 @@ export interface FactorySetupOwnerPorts {
 }
 
 type Catalog = readonly (Pick<BackendSummary, "kind" | "account" | "launchpadOptions" | "available" | "discoveryPending">
-  & { capabilities?: Pick<BackendSummary["capabilities"], "reviewRunner"> })[];
+  & { codexOpenAiProviderEnabled?: boolean; capabilities?: Pick<BackendSummary["capabilities"], "reviewRunner"> })[];
 type Decision = { model: string; accountRevision: string };
 
 /** Only return unambiguous owner-advertised routes. No provider call, raw account ID or credentials. */
@@ -61,16 +64,18 @@ export function factoryModelChoices(backends: Catalog, decisions: readonly (Deci
   for (const backend of backends) {
     for (const { id } of backend.launchpadOptions?.models ?? []) counts.set(id, (counts.get(id) ?? 0) + 1);
   }
-  for (const { kind, available, discoveryPending, launchpadOptions, account, capabilities } of backends) {
-    if (!available || discoveryPending || !account?.accountId?.trim() || !account.planType?.trim()) continue;
-    const accountRef = setupDigest([kind, account.type, account.accountId, account.planType]);
+  for (const backend of backends) {
+    const { kind, available, discoveryPending, launchpadOptions, account, capabilities } = backend;
+    const accountRef = factoryCodingAccountRef(backend);
+    if (!available || discoveryPending || backend.codexOpenAiProviderEnabled === false || !accountRef || !account?.planType) continue;
     for (const model of launchpadOptions?.models ?? []) {
-      if (model.providerId || counts.get(model.id) !== 1 || !model.id.trim() || model.id.length > 128) continue;
+      const { id } = model;
+      if (model.providerId || counts.get(id) !== 1 || !capableCodingModel(id) || id.length > 128 || codexProviderIdOfModel(id)) continue;
       coding.push({
-        model: model.id, backend: kind, plan: account.planType, accountRef,
+        model: id, backend: kind, plan: account.planType, accountRef,
         roles: ["investigation", "repair", "fallback",
-          ...kind === "codex" || (kind.startsWith("acp:") && capabilities?.reviewRunner) ? ["review"] : []],
-        reasoningEfforts: model.supportsReasoning === false ? [] : model.reasoningEfforts ?? launchpadOptions?.reasoningEfforts ?? [],
+          ...(kind === "codex" && capabilities?.reviewRunner !== false) || (kind.startsWith("acp:") && capabilities?.reviewRunner) ? ["review"] : []],
+        reasoningEfforts: model.supportsReasoning ? reasoningEffortsForModel(launchpadOptions, model) : [],
         ...(model.contextWindow ? { contextWindow: model.contextWindow } : {}),
       });
     }

@@ -78,7 +78,7 @@ decision_model = "jev-latest"
   const catalog = [{
     kind: "codex" as const, available: true, account: { accountId: "private-coding-owner", planType: "pro" },
     launchpadOptions: { models: ["code", "inspect", "backup"].map(id => ({
-      id, reasoningEfforts: ["high", "low"], contextWindow: 200000,
+      id, supportsReasoning: true, reasoningEfforts: ["high", "low"], contextWindow: 200000,
     })) },
   }];
   const environment = async (): Promise<FactorySetupEnvironment> => ({
