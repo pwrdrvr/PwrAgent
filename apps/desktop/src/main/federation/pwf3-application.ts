@@ -123,6 +123,7 @@ function rawSink(write: RawWriter | undefined) {
       progress();
     });
   };
+  send.closed = () => !write;
   return {
     send,
     consumed: () => { outstanding--; progress(); },

@@ -253,6 +253,8 @@ export type RawOutput = {
   /** Settles once the viewer has consumed all output so far, or will not.
    *  Undefined when nothing is outstanding. */
   drained?(): Promise<void> | undefined;
+  /** The stream ended, so its viewer may be gone. */
+  closed?(): boolean;
 };
 
 type FederationPtySession = {
@@ -262,8 +264,8 @@ type FederationPtySession = {
   /** Settles once that snapshot and the held output are sent. */
   recovered?: Promise<void>;
   /** The process ended, and its exit waits for the output before it. Sends
-   *  that exit now. */
-  ended?: () => void;
+   *  that exit now. With "hold", one that cannot be sent keeps waiting. */
+  ended?: (hold?: boolean) => void;
   decoder?: TextDecoder;
   sessionId: string;
   peerId: FederationInstanceId;
@@ -668,8 +670,8 @@ export class FederationPtyService {
     };
   }
 
-  /** The shell can exit while its screen is read. Its exit was already sent,
-   *  so a caller told "running" would hold a stream that nothing ends. */
+  /** The shell can exit while its screen is read. A caller then told "running"
+   *  would hold a stream that nothing ends. */
   private liveStatus(session: FederationPtySession, rawOutput?: RawOutput): "running" | "exited" {
     return this.sessionsById.get(session.sessionId) === session
       && (!session.ended || (rawOutput && session.rawOutput === rawOutput)) ? "running" : "exited";
@@ -1076,7 +1078,7 @@ export class FederationPtyService {
     signal: number | undefined,
   ): void {
     if (this.sessionsById.get(session.sessionId) !== session || session.ended) return;
-    session.ended = () => this.finishExit(session, exitCode, signal);
+    session.ended = (hold) => this.finishExit(session, exitCode, signal, hold);
     // A paced resize must not reach a PTY that is gone.
     session.resizes.dispose();
     this.settleExit(session);
@@ -1093,25 +1095,35 @@ export class FederationPtyService {
     const output = session.rawOutput;
     const recovering = session.heldOutput && session.recovered;
     const waiting = recovering || output?.drained?.();
-    if (!waiting) return session.ended();
-    void waiting.then(() => {
-      // A stream that settled without draining has nothing more to wait for.
-      if (!recovering && session.rawOutput === output) session.rawOutput = undefined;
-      this.settleExit(session);
-    });
+    if (waiting) {
+      void waiting.then(() => {
+        // A viewer that stalled has nothing more to wait for.
+        if (!recovering && session.rawOutput === output && !output?.closed?.()) session.rawOutput = undefined;
+        this.settleExit(session);
+      });
+      return;
+    }
+    // A stream closes ahead of the notice that its viewer's link is down.
+    if (output?.closed?.() && !session.reapReason) {
+      session.rawOutput = undefined;
+      return this.scheduleReap(session, "disconnect");
+    }
+    session.ended(true);
   }
 
   private finishExit(
     session: FederationPtySession,
     exitCode: number | undefined,
     signal: number | undefined,
+    hold = false,
   ): void {
     if (this.sessionsById.get(session.sessionId) !== session) return;
-    this.options.sendNotification(session.peerId, FEDERATION_PTY_EXIT_METHOD, {
+    const sent = this.options.sendNotification(session.peerId, FEDERATION_PTY_EXIT_METHOD, {
       sessionId: session.sessionId,
       exitCode: exitCode ?? null,
       signal: signal ?? null,
     } satisfies FederationPtyExitParams);
+    if (!sent && hold && !session.reapReason) return this.scheduleReap(session, "disconnect");
     if (session.reapReason === "close") {
       this.archived.delete(session.sessionId);
       void this.options.historyStore?.remove(session.sessionId).catch(() => undefined);

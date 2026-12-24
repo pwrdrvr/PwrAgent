@@ -74,7 +74,7 @@ function endpoint(host: object) {
   return { app, carrier, streams };
 }
 
-async function network(later: Later, failReattach = 0, graceMs = 0) {
+async function network(later: Later, failReattach = 0, graceMs = 0, gateway = false) {
   // The pane's view of the stream, as the terminal IPC bridge keeps it.
   const pane = { seq: 0, skipped: [] as string[], exits: [] as { shown: number; printed: number }[], lostExits: 0 };
   const show = (params: Pick<FederationPtyOutputParams, "seq" | "snapshot">) => {
@@ -88,6 +88,7 @@ async function network(later: Later, failReattach = 0, graceMs = 0) {
   // A shell that ended prints nothing more, and never reports a second exit.
   const shell = { inputs: [] as string[], emit: (_data: string) => {}, exit: () => {}, seq: 0, dead: false };
   const alive = () => { if (shell.dead) throw new Error("The shell already ended"); };
+  let unnoticed = false;
   let link: { up: AbortController; viewer: Session; owner: Session } | undefined;
   // One lane delivers in order. Nothing orders one lane against another.
   const lane = (label: string, deliver: (item: never) => unknown, lose?: (item: never) => void) => {
@@ -125,7 +126,8 @@ async function network(later: Later, failReattach = 0, graceMs = 0) {
     sendNotification: (_peer, method, params) => {
       // The runtime retires the owner's side before it sends the exit.
       if (method === FEDERATION_PTY_EXIT_METHOD) owner.app.terminalExited("viewer", (params as { sessionId: string }).sessionId, "owner");
-      if (!link || link.up.signal.aborted) return false;
+      // A gateway accepts what it can no longer deliver, until it notices.
+      if (!link || link.up.signal.aborted) return gateway && unnoticed;
       notify({ method, params });
       return true;
     },
@@ -176,6 +178,8 @@ async function network(later: Later, failReattach = 0, graceMs = 0) {
   const closed: string[] = [];
   let rpc = 0;
   const connect = () => {
+    // The owner hears of a lost link before it hears of a new one.
+    if (unnoticed) noticeCut();
     const up = new AbortController();
     // A frame is written once the receiver has room for it, and its credit
     // comes back once the receiver's handler has finished with it.
@@ -221,9 +225,17 @@ async function network(later: Later, failReattach = 0, graceMs = 0) {
     service.notifyPeerConnected("viewer");
   };
   const connected = () => !link!.up.signal.aborted;
-  const drop = () => {
+  const cut = () => {
     link!.up.abort();
+    unnoticed = true;
+  };
+  const noticeCut = () => {
+    unnoticed = false;
     service.notifyPeerDisconnected("viewer");
+  };
+  const drop = () => {
+    cut();
+    noticeCut();
   };
   connect();
   const dispose = async () => {
@@ -232,13 +244,13 @@ async function network(later: Later, failReattach = 0, graceMs = 0) {
     await service.disposeAll();
   };
   const busy = () => ({ viewer: viewer.app.busy(link!.viewer), owner: owner.app.busy(link!.owner) });
-  return { closed, owner: service, reattaches, pane, shell, pty, connect, connected, drop, busy, dispose };
+  return { closed, owner: service, reattaches, pane, shell, pty, connect, connected, cut, noticeCut, drop, busy, dispose };
 }
 
-async function replay(steps: readonly Step[], later: Later, drain: (done: () => boolean) => Promise<void>, failReattach = 0) {
+async function replay(steps: readonly Step[], later: Later, drain: (done: () => boolean) => Promise<void>, failReattach = 0, gateway = false) {
   // A close waits out the grace period, so it does not mix with an outage.
   const outages = steps.includes("outage") && !steps.includes("close");
-  const { closed, owner, reattaches, pane, shell, pty, connect, connected, drop, busy, dispose } = await network(later, failReattach, outages ? 100_000 : 0);
+  const { closed, owner, reattaches, pane, shell, pty, connect, connected, cut, noticeCut, drop, busy, dispose } = await network(later, failReattach, outages ? 100_000 : 0, gateway);
   try {
     const settle = async <T>(work: Promise<T>) => {
       let done = false;
@@ -264,10 +276,19 @@ async function replay(steps: readonly Step[], later: Later, drain: (done: () => 
         // Input on the old link can be lost with it, but is never repeated.
         earlier = [...earlier, ...accepted];
         accepted = [];
+        if (step === "outage" && outages) {
+          // Streams through a gateway close before its notice of the loss.
+          cut();
+          shell.emit(tag);
+          await later("notice");
+          if (!connected()) noticeCut();
+          await later("offline");
+          if (!connected()) connect();
+          return;
+        }
         drop();
         shell.emit(tag);
-        if (step === "outage" && outages) await later("offline");
-        if (!connected()) connect();
+        connect();
       }
       else if (step === "reroute") {
         if (connected()) owner.notifyPeerRerouted("viewer");
@@ -441,16 +462,18 @@ it("shows output that arrived ahead of the attach reply its shell's exit overtoo
   check(await replay(["input", "output", "exit"], later, turns));
 });
 
-it.each<[string, Step[], number]>([
-  ["ends the pane of a shell that exited during an outage", ["outage", "exit"], 20],
-  ["ends the pane of a shell whose link dropped before its exit was sent", ["burst", "exit", "outage"], 20],
-])("%s", async (_name, steps, first) => {
+it.each<[string, Step[], boolean]>([
+  ["ends the pane of a shell that exited during an outage", ["outage", "exit"], false],
+  ["ends the pane of a shell whose link dropped before its exit was sent", ["burst", "exit", "outage"], false],
+  ["ends the pane of a shell whose gateway lost the viewer before its exit was sent", ["burst", "exit", "outage"], true],
+])("%s", async (_name, steps, gateway) => {
   let starts = 0;
+  // The steps come once the terminal has recovered from the first drop.
   const later = async (label: string) => {
-    const hops = label === "start" ? first + starts++ : label === "offline" ? 10 : 1;
+    const hops = label === "start" ? 20 + starts++ : label === "offline" ? 10 : 1;
     for (let hop = 0; hop < hops; hop++) await turn();
   };
-  const result = await replay(steps, later, turns);
+  const result = await replay(steps, later, turns, 0, gateway);
   expect(result.reported).toBe(true);
   check(result);
 });

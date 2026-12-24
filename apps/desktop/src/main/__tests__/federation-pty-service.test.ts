@@ -690,6 +690,24 @@ describe("FederationPtyService reaping", () => {
     expect(service.sessionCountForPeer("peer-a")).toBe(0);
   });
 
+  it.each([
+    ["its stream closed", true, true],
+    ["its exit could not be sent", false, false],
+  ])("holds an exit when %s, before any notice of the lost link", async (_name, closed, reachable) => {
+    let deliverable = reachable;
+    const { pty, sent, service } = createHarness({ deliverable: () => deliverable });
+    const output: RawOutput = () => {};
+    output.closed = () => closed;
+    const { sessionId } = await service.open("peer-a", OPEN_REQUEST, output);
+    pty.emitExit(3);
+    expect(sent).toEqual([]);
+    expect(service.sessionCountForPeer("peer-a")).toBe(1);
+    deliverable = true;
+    await expect(service.snapshot("peer-a", { sessionId })).resolves.toMatchObject({ status: "exited" });
+    expect(sent.map(({ params }) => params)).toEqual([{ sessionId, exitCode: 3, signal: null }]);
+    expect(service.sessionCountForPeer("peer-a")).toBe(0);
+  });
+
   it("does not wait for a viewer, or kill a finished shell, at shutdown", async () => {
     const { pty, sent, service } = createHarness();
     const output: RawOutput = () => {};
