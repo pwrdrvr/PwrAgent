@@ -2,9 +2,35 @@
 
 This is a contributor reproduction record for the M5 Max checkout on 2026-12-23. It does not authorize a wire freeze, a change to protocol selection or retirement of the standalone listener.
 
-## CONNECT v8 integration on the pinned base
+## Rebase and audit against v1.6.37
 
-- Branch `pwf3/native-tier2-connect8-m5` starts at `c141db13c2d6c781f933e4887dbe830f5d9bae1c` (#5771). The 39 signed cherry-picks end at `aa07b8a5883603f1a2d183dde5994d844ee525e2`. The service checkpoint is `d7fe2b9bd0c5118261ca46d2fc06c418f1c5b7ea`. The 40 signed changes through the service checkpoint plus one report commit give 41 signed commits above the pinned base. The original branch `pwf3/native-tier2-m5` remains at `39a1fd2ed2f8e33afdb86d67331c2ee72e6d2fcf`. Its recovery and historical measurements appear below.
+On 2026-12-23 the fetched `origin/main` and release tag `v1.6.37` both resolved to `fa2f808ec77c1dfbe9b84c62efd2613787c636b8`. That base still had the embedded envelope link. The 41 signed commits rebased onto it end at `9fa29afa9e1965abd310f5c953eccea4b1e72f94`. The tested fixes are in `1e8b20da2ca7328702db3466fbe98b17517ddb76` on `pwf3/native-tier2-connect8-m5`.
+
+- After the rebase, the direct terminal test timed out and the four-node oracle lost progress before exit. The owner published the exit but the desktop never subscribed. The viewer now observes the initial state and live changes for the current lease. Both cases passed with 300 KiB and 900,000 bytes respectively before exit. A separate assertion caught native output passing through the local legacy notification handler. Native output now goes directly to the desktop event listener.
+- The service-watch model schedules owner listing, scan and stop replies while viewers join or leave. A stop in one window left another window showing a stale process. The first failure shrank to two viewers with seed `725438504`, path `0:0:0`. The named case checks both windows. The initial and final scaling probes used one owner, one thread, 8/16/32 simultaneous windows and 1/2/4 polls per window. Native scan requests went from 8/16/32 to 1/1/1 for every poll count. These count requests to the owner, which can itself coalesce OS scans.
+- Rolling time back 60 seconds kept both caches stale and prolonged the stop wait for a process that ignored the signal. Named tests use an injected clock and fake timers. Both caches refresh across rollback and elapsed time now bounds the wait.
+
+The selected suite passed 2,002 tests in 114 files. The service-watch property also passed 500 schedules. Reproduce in an isolated frozen install under a four-CPU checkout.
+
+```sh
+export PWRAGENT_CPU_BUDGET=4 GOMAXPROCS=4
+pnpm exec vitest run --config vitest.workspace.mts --maxWorkers=4 pwf3 federation-services-ipc.property federation-services.test.ts federation-services-v2 federation-pty-service thread-servers.test.ts connect-links.test.ts connect-link-page.property shared-relay.test.ts desktop-config-roundtrip-audit pty-reattach pty-stream-recovery pty-open-route-replacement pty-resize-input-ordering dormer-link.test.ts federation-runtime.test.ts federation-shutdown.test.ts
+MBT_RUNS=500 pnpm exec vitest run --config vitest.workspace.mts --maxWorkers=4 pwf3-service-watch.dst.property.test.ts
+OXLINT_THREADS=4 pnpm lint:oxlint
+OXLINT_THREADS=2 GOMAXPROCS=2 pnpm lint:oxlint:typed
+GOMAXPROCS=4 pnpm typecheck
+pnpm lint:property-budget
+pnpm lint:boundaries
+pnpm check:main-bytecode
+```
+
+Typecheck, both oxlint passes, boundaries (9,268 modules and 39,999 dependencies), property budget and main bytecode passed. Syntax lint emitted warnings. The bytecode checker reported 558 unmapped functions and maxima of 25,476 / 24,810 / 24,499 bytes for Vitest / Node / Electron against 25,600.
+
+The timing tables below belong to the earlier base. The observed PTY/file latency increase remains an open measurement limitation. This audit used isolated owner and process fixtures. It did not repeat the matched timings or exercise a live desktop.
+
+## Historical CONNECT v8 integration on the pinned base
+
+- The pre-rebase tip `d38ca3fcc6ec31d8a801434690be1f0733c531eb` is retained on `pwf3/native-tier2-pre-rebase-16-37`. That branch starts at `c141db13c2d6c781f933e4887dbe830f5d9bae1c` (#5771). The 39 signed cherry-picks end at `aa07b8a5883603f1a2d183dde5994d844ee525e2`. The service checkpoint is `d7fe2b9bd0c5118261ca46d2fc06c418f1c5b7ea`. The 40 signed changes through the service checkpoint plus one report commit give 41 signed commits above the pinned base. The original branch `pwf3/native-tier2-m5` remains at `39a1fd2ed2f8e33afdb86d67331c2ee72e6d2fcf`. Its recovery and historical measurements appear below.
 - On the pinned base the desktop enabled 44/79 queries and 50/159 commands, counting `todo.review` as query-only. Production bindings now match all 81/81 queries and 161/161 commands. No original key disappeared. The additional keys are `tcp.servers` and `tcp.stopServer`. The 187 backend dispositions are unchanged. Discovery and stop require TCP profile 3, THREADS_CORE 5, scope 128, service forwarding, visibility and the owner's forwarding policy. The receiver rechecks authorization after process proof. Discovery returns at most 64 rows. CONNECT profile 8 retains phone-only open, pull, push and close. Desktop peers use CONNECT 7. Protocol selection remains opt-in, with standalone legacy at `/` and native at `/v3/fed/ws`.
 - Run the two commands below in place of the broad and CI Vitest commands in **Reproduction**. Run all other commands there unchanged. Verify signatures with `git log --format='%G? %H' c141db13c2..HEAD` and the base relationship with `git merge-base --is-ancestor c141db13c2 HEAD`.
 
