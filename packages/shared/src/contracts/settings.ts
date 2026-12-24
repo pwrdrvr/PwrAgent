@@ -823,6 +823,13 @@ export function isDesktopPwrDrvrConnectRoute(value: unknown): value is DesktopPw
   return DESKTOP_PWRDRVR_CONNECT_ROUTES.some(route => route === value);
 }
 
+export const DESKTOP_FEDERATION_VPN_PREFERENCES = ["avoid", "prefer"] as const;
+export type DesktopFederationVpnPreference = (typeof DESKTOP_FEDERATION_VPN_PREFERENCES)[number];
+
+export function isDesktopFederationVpnPreference(value: unknown): value is DesktopFederationVpnPreference {
+  return DESKTOP_FEDERATION_VPN_PREFERENCES.some(preference => preference === value);
+}
+
 export const DESKTOP_FEDERATION_MODES = [
   "disabled",
   "gateway",
@@ -1794,6 +1801,8 @@ export type DesktopFederationSettingsSnapshot = {
   directConnections: DesktopSettingsValue<boolean>;
   /** `[federation] pwrdrvr_connect_route`: when a client tries PwrDrvr Connect. */
   pwrdrvrConnectRoute: DesktopSettingsValue<DesktopPwrDrvrConnectRoute>;
+  /** `[federation] vpn_preference`: whether native QUIC links rank split-tunnel VPN paths below (`avoid`) or above (`prefer`) direct WAN. */
+  vpnPreference: DesktopSettingsValue<DesktopFederationVpnPreference>;
   /**
    * This instance's own containment, `[federation] member_role`. Contained
    * refuses the federation requests this instance would originate and gives
@@ -2596,6 +2605,7 @@ export type DesktopSettingsConfigPatch = {
     protocolMode?: DesktopFederationProtocolMode;
     directConnections?: boolean;
     pwrdrvrConnectRoute?: DesktopPwrDrvrConnectRoute;
+    vpnPreference?: DesktopFederationVpnPreference;
     /** `full` is the default, so it deletes `member_role`. */
     memberRole?: FederationPeerRole;
     instanceLabel?: string;

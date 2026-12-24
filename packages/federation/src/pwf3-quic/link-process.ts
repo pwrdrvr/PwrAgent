@@ -21,6 +21,7 @@ const streamPriorities = [40, 30, 20, 25, 0];
 
 export type LinkRole = "dial" | "listen";
 export type PathPolicy = "any" | "direct" | "relay";
+export type VpnPreference = "avoid" | "prefer";
 export type CloseReason = "local" | "peer" | "expired" | "no-path" | "peer-identity" | "path-lost" | "protocol" | "internal";
 const reasons: readonly string[] = ["local", "peer", "expired", "no-path", "peer-identity", "path-lost", "protocol", "internal"];
 
@@ -66,6 +67,7 @@ export interface LinkOptions {
   channel: SignalChannel;
   iceServers?: readonly IceServer[];
   pathPolicy?: PathPolicy;
+  vpnPreference?: VpnPreference;
   timeoutMs?: number;
   expiresAtMs?: number;
   /** Same-machine tests only. */
@@ -171,6 +173,7 @@ export async function openLink(options: LinkOptions, signal: AbortSignal): Promi
   let path: LinkPath | undefined;
   let reason: CloseReason | undefined;
   let hello = false;
+  let supportsVpnPreference = false;
   let started = false;
   let kill: ReturnType<typeof setTimeout> | undefined;
   let received = 0;
@@ -233,6 +236,7 @@ export async function openLink(options: LinkOptions, signal: AbortSignal): Promi
       certPkcs8: privateKey.export({ type: "pkcs8", format: "der" }).toString("base64url"),
       peerPin: Buffer.from(peerPin).toString("base64url"),
       iceServers: options.iceServers ?? [], pathPolicy: options.pathPolicy ?? "any",
+      ...(supportsVpnPreference && { vpnPreference: options.vpnPreference ?? "avoid" }),
       ...(options.expiresAtMs !== undefined && { expiresAtMs: options.expiresAtMs }),
       ...(options.loopback && { loopback: true }),
     });
@@ -243,6 +247,7 @@ export async function openLink(options: LinkOptions, signal: AbortSignal): Promi
       const features = message.features;
       if (message.type !== "hello" || message.v !== 1 || !Array.isArray(features)
         || !features.includes("streams") || !features.includes("exporter")) return fail("protocol");
+      supportsVpnPreference = features.includes("vpn-preference");
       hello = true;
       clearTimeout(helloTimer);
       // Hold the peer's messages until the process can take them.

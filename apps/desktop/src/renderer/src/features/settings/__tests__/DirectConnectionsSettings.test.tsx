@@ -9,6 +9,7 @@ import type {
 import type {
   DesktopFederationMode,
   DesktopFederationProtocolMode,
+  DesktopFederationVpnPreference,
   DesktopSettingsConfigPatch,
 } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../../lib/desktop-api";
@@ -31,7 +32,7 @@ const signedIn: PwrDrvrConnectStatus = {
     { name: "Build box", self: false, online: true, paired: false },
   ],
 };
-const ready = { state: "ready", version: "0.2.0" } as const;
+const ready = { state: "ready", version: "0.2.0", canOpen: true, supportsVpnPreference: true } as const;
 
 function status(overrides: Partial<FederationDirectConnectionsStatus> = {}): FederationDirectConnectionsStatus {
   return { dormer: ready, connect: signedOut, ownedElsewhere: false, ...overrides };
@@ -39,7 +40,13 @@ function status(overrides: Partial<FederationDirectConnectionsStatus> = {}): Fed
 
 async function renderSettings(
   answer: FederationDirectConnectionsStatus | ((request: FederationDirectConnectionsRequest) => FederationDirectConnectionsStatus),
-  options: { on?: boolean; protocol?: DesktopFederationProtocolMode; mode?: DesktopFederationMode } = {},
+  options: {
+    on?: boolean;
+    protocol?: DesktopFederationProtocolMode;
+    mode?: DesktopFederationMode;
+    vpnPreference?: DesktopFederationVpnPreference;
+    vpnSource?: "default" | "config";
+  } = {},
 ) {
   const base = createSettingsSnapshot();
   const snapshot = createSettingsSnapshot({
@@ -48,6 +55,10 @@ async function renderSettings(
       mode: { value: options.mode ?? "client", source: "config" },
       protocolMode: { value: options.protocol ?? "auto", source: "config" },
       directConnections: { value: options.on ?? true, source: "config" },
+      vpnPreference: {
+        value: options.vpnPreference ?? "avoid",
+        source: options.vpnSource ?? "default",
+      },
     },
   });
   const configure = vi.fn(async (request: FederationDirectConnectionsRequest) =>
@@ -181,7 +192,50 @@ describe("DirectConnectionsSettings", () => {
     await waitFor(() => expect(client.onWriteConfig).toHaveBeenCalledWith({ federation: { pwrdrvrConnectRoute: "first" } }));
     client.unmount();
     await renderSettings(status({ connect: signedIn }), { mode: "gateway" });
-    expect(screen.queryByRole("radio")).toBeNull();
+    expect(screen.queryByRole("radiogroup", { name: "Use PwrDrvr Connect" })).toBeNull();
+  });
+
+  it("lets the operator switch between Prefer direct and Prefer VPN on both client and gateway", async () => {
+    const client = await renderSettings(status(), { mode: "client" });
+    expect(screen.getByRole("radio", { name: "Prefer direct" })).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(screen.getByRole("radio", { name: "Prefer VPN" }));
+    await waitFor(() => expect(client.onWriteConfig).toHaveBeenCalledWith({ federation: { vpnPreference: "prefer" } }));
+    client.unmount();
+
+    const gateway = await renderSettings(status(), { mode: "gateway", vpnPreference: "prefer", vpnSource: "config" });
+    expect(screen.getByRole("radio", { name: "Prefer VPN" })).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(screen.getByRole("radio", { name: "Prefer direct" }));
+    await waitFor(() => expect(gateway.onWriteConfig).toHaveBeenCalledWith({ federation: { vpnPreference: "avoid" } }));
+  });
+
+  it("tells the operator to update Dormer instead of ignoring VPN preference when Dormer lacks the feature", async () => {
+    const older = { state: "ready", version: "0.2.0", canOpen: true, supportsVpnPreference: false } as const;
+    const updated = { state: "ready", version: "0.3.0", canOpen: true, supportsVpnPreference: true } as const;
+    const { configure, onWriteConfig } = await renderSettings(
+      ({ action }) => status({ dormer: action === "check-dormer" ? updated : older }),
+      { vpnPreference: "prefer", vpnSource: "config" },
+    );
+    expect(screen.getByRole("radio", { name: "Prefer direct" })).toBeDisabled();
+    expect(screen.getByRole("radio", { name: "Prefer VPN" })).toBeDisabled();
+    expect(screen.getByText(/doesn't support VPN preference yet, so Prefer VPN isn't applied\. Update Dormer/i)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Open Dormer" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("radio", { name: "Prefer direct" }));
+    expect(onWriteConfig).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+    await waitFor(() => expect(screen.getByRole("radio", { name: "Prefer direct" })).toBeEnabled());
+    expect(configure).toHaveBeenLastCalledWith({ action: "check-dormer" });
+    fireEvent.click(screen.getByRole("radio", { name: "Prefer direct" }));
+    await waitFor(() => expect(onWriteConfig).toHaveBeenCalledWith({ federation: { vpnPreference: "avoid" } }));
+  });
+
+  it("hides the VPN preference control when direct connections are off or Dormer is outdated", async () => {
+    const off = await renderSettings(status(), { on: false });
+    expect(screen.queryByRole("radiogroup", { name: "When Tailscale or a VPN is on" })).toBeNull();
+    off.unmount();
+
+    await renderSettings(status({ dormer: { state: "outdated", canOpen: false } }), { on: true });
+    expect(screen.queryByRole("radiogroup", { name: "When Tailscale or a VPN is on" })).toBeNull();
   });
 
   it.each([

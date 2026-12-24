@@ -5,7 +5,7 @@ export type DormerLinkStatus =
   | { state: "missing" }
   /** Installed, but this version cannot share its engine. */
   | { state: "outdated"; canOpen: boolean }
-  | { state: "ready"; version: string };
+  | { state: "ready"; version: string; canOpen: boolean; supportsVpnPreference: boolean };
 
 export type PwrDrvrConnectNotice =
   "sign_in_failed" | "sign_in_expired" | "sign_in_denied" | "signed_out" | "device_revoked";

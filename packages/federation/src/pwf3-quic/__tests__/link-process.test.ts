@@ -1,10 +1,13 @@
 import { createPublicKey, generateKeyPairSync, sign } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, expect, it, vi } from "vitest";
 import type { Pwf3Frame } from "../../pwf3/codec";
 import { fields, type Options, type Session } from "../../pwf3-transport/session";
 import { bindLanes } from "../carrier";
-import { openLink, type LinkOptions, type SignalChannel } from "../link-process";
+import { openLink, type LinkOptions, type SignalChannel, type VpnPreference } from "../link-process";
 
 const fixture = fileURLToPath(new URL("fixture-link.mjs", import.meta.url));
 // Point this at a built pwr-link to run the same tests over real QUIC.
@@ -132,3 +135,44 @@ it("ends a process that reports its link closed but stays alive", async () => {
   expect(await dial!.value.closed).toBe("path-lost");
   if (listen!.status === "fulfilled") await listen!.value.closed;
 }, 4000);
+
+it.each<[string, VpnPreference | undefined, boolean, VpnPreference | undefined]>([
+  ["defaults to avoid when hello advertises vpn-preference", undefined, true, "avoid"],
+  ["sends avoid when hello advertises vpn-preference", "avoid", true, "avoid"],
+  ["sends prefer when hello advertises vpn-preference", "prefer", true, "prefer"],
+  ["never sends vpnPreference to an older Dormer (default)", undefined, false, undefined],
+  ["never sends vpnPreference to an older Dormer (avoid)", "avoid", false, undefined],
+  ["never sends vpnPreference to an older Dormer (prefer)", "prefer", false, undefined],
+])("%s", async (_name, vpnPreference, advertisesFeature, expected) => {
+  const dir = mkdtempSync(join(tmpdir(), "link-vpn-pref-"));
+  try {
+    const ends = channels();
+    const files = ["dial", "listen"].map(role => join(dir, `${role}.json`));
+    const results = await Promise.all((["dial", "listen"] as const).map((role, side) => openLink({
+      command: [
+        process.execPath,
+        fixture,
+        ...(advertisesFeature ? [] : ["no-vpn-preference"]),
+        `--record-start=${files[side]!}`,
+      ],
+      role,
+      channel: ends[side]!,
+      vpnPreference,
+      timeoutMs: 10000,
+    }, owner.signal)));
+    for (const link of results) {
+      link.close();
+      await link.closed;
+    }
+    for (const file of files) {
+      const start = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+      if (expected === undefined) {
+        expect(Object.hasOwn(start, "vpnPreference")).toBe(false);
+      } else {
+        expect(start.vpnPreference).toBe(expected);
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

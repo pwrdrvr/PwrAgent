@@ -7,9 +7,14 @@ const probeMs = 5000;
 const lineLimit = 64 * 1024;
 const needed = ["streams", "exporter"];
 
+export interface LinkGreeting {
+  version: string;
+  vpnPreference: boolean;
+}
+
 /** Dormer's own connection engine, shared from an installed Dormer. */
 export type DormerLink =
-  | { state: "ready"; command: [string, string]; version: string }
+  | { state: "ready"; command: [string, string]; version: string; vpnPreference: boolean }
   /** Installed, but too old to share it. */
   | { state: "outdated"; path: string };
 
@@ -28,17 +33,23 @@ export function dormerPaths(
   return platform === "linux" ? ["/usr/bin/dormer"] : [];
 }
 
-/** The version in the greeting of `dormer pwr-link`, or undefined without a usable one. */
-export function linkVersion(line: string): string | undefined {
+/** The greeting of `dormer pwr-link`, or undefined without a usable one. */
+export function linkGreeting(line: string): LinkGreeting | undefined {
   try {
     const hello = JSON.parse(line) as { type?: unknown; v?: unknown; version?: unknown; features?: unknown } | null;
     if (hello?.type !== "hello" || hello.v !== 1 || !Array.isArray(hello.features)) return undefined;
     const { features } = hello;
     if (!needed.every(name => features.includes(name))) return undefined;
-    return typeof hello.version === "string" && /^[\w.+-]{1,40}$/.test(hello.version) ? hello.version : undefined;
+    if (typeof hello.version !== "string" || !/^[\w.+-]{1,40}$/.test(hello.version)) return undefined;
+    return { version: hello.version, vpnPreference: features.includes("vpn-preference") };
   } catch {
     return undefined;
   }
+}
+
+/** The version in the greeting of `dormer pwr-link`, or undefined without a usable one. */
+export function linkVersion(line: string): string | undefined {
+  return linkGreeting(line)?.version;
 }
 
 /** What the link process gets too: Windows cannot open sockets without `SystemRoot`. */
@@ -47,7 +58,7 @@ export function probeEnvironment(platform: NodeJS.Platform = process.platform): 
 }
 
 /** Starts one session and ends it at once. An older Dormer prints a usage error instead. */
-function greet(file: string): Promise<string | undefined> {
+function greet(file: string): Promise<LinkGreeting | undefined> {
   return new Promise(resolve => {
     let text = "";
     const child = spawn(file, ["pwr-link"], {
@@ -56,7 +67,7 @@ function greet(file: string): Promise<string | undefined> {
     const finish = (line?: string) => {
       clearTimeout(timer);
       child.kill();
-      resolve(line === undefined ? undefined : linkVersion(line));
+      resolve(line === undefined ? undefined : linkGreeting(line));
     };
     const timer = setTimeout(finish, probeMs);
     child.on("error", () => finish());
@@ -113,11 +124,16 @@ export class DormerLinkFinder {
     const known: Known = {
       key,
       // `spawn` throws for a file the system cannot run, such as a damaged one.
-      link: this.probe(file).catch(() => undefined).then(version => {
-        known.outdated = version === undefined;
-        return version === undefined
+      link: this.probe(file).catch(() => undefined).then(greeting => {
+        known.outdated = greeting === undefined;
+        return greeting === undefined
           ? { state: "outdated", path: file }
-          : { state: "ready", command: [file, "pwr-link"], version };
+          : {
+            state: "ready",
+            command: [file, "pwr-link"],
+            version: greeting.version,
+            vpnPreference: greeting.vpnPreference,
+          };
       }),
     };
     return known;

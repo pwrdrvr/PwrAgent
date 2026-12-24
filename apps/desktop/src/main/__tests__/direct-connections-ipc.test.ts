@@ -88,11 +88,12 @@ it("refuses a remote Federation window and an unknown action", async () => {
 });
 
 it("reports Dormer without its path and restarts nothing on a status read", async () => {
-  mocks.dormer = { state: "ready", command: ["/opt/example/dormer", "pwr-link"], version: "0.2.0" };
+  mocks.dormer = { state: "ready", command: ["/opt/example/dormer", "pwr-link"], version: "0.2.0", vpnPreference: false };
   const status = await invoke("status");
-  expect(status.dormer).toEqual({ state: "ready", version: "0.2.0" });
+  expect(status.dormer).toEqual({ state: "ready", version: "0.2.0", canOpen: false, supportsVpnPreference: false });
   expect(recheckDormer).not.toHaveBeenCalled();
-  expect((await invoke("check-dormer")).dormer).toEqual({ state: "ready", version: "0.2.0" });
+  mocks.dormer = { state: "ready", command: ["/opt/example/dormer", "pwr-link"], version: "0.3.0", vpnPreference: true };
+  expect((await invoke("check-dormer")).dormer).toEqual({ state: "ready", version: "0.3.0", canOpen: false, supportsVpnPreference: true });
   expect(recheckDormer).toHaveBeenCalledTimes(1);
 });
 

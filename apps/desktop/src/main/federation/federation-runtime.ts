@@ -7095,6 +7095,7 @@ export class DesktopFederationRuntime {
               command, busy: session => this.application?.busy(session) ?? false,
               // Read for each attempt. Nothing asks a STUN server before a sign-in.
               get iceServers() { return connect.iceServers; },
+              get vpnPreference() { return getDesktopSettingsService().readFederationConfig().vpnPreference ?? "avoid"; },
             };
             carrier.observeQuic = observeQuicUpgrade;
           }

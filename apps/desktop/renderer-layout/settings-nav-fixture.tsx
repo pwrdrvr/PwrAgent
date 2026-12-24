@@ -344,7 +344,9 @@ function directConnections(state: string): FederationDirectConnectionsStatus {
     revoked: { ...signedOut, notice: "device_revoked" },
   };
   return {
-    dormer: state === "old" ? { state: "outdated", canOpen: true } : { state: "ready", version: "0.2.0" },
+    dormer: state === "old"
+      ? { state: "outdated", canOpen: true }
+      : { state: "ready", version: state === "no-vpn" ? "0.2.0" : "0.3.0", canOpen: true, supportsVpnPreference: state !== "no-vpn" },
     connect: connect[state] ?? signedOut, ownedElsewhere: false,
     ...(state === "wait" ? { signInUrl: "https://connect.example.test/authorize" } : {}),
   };

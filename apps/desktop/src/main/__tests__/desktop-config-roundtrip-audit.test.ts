@@ -251,6 +251,8 @@ const ISOLATED_FIELD_CASES: IsolatedCase[] = [
   { name: "federation.advertisedEndpoints", patch: { federation: { advertisedEndpoints: ["wss://adv1.example.com"] } }, read: (c) => c.federation?.advertisedEndpoints, expected: ["wss://adv1.example.com"] },
   { name: "federation.directConnections=true", patch: { federation: { directConnections: true } }, read: (c) => c.federation?.directConnections, expected: true },
   { name: "federation.pwrdrvrConnectRoute=first", patch: { federation: { pwrdrvrConnectRoute: "first" } }, read: (c) => c.federation?.pwrdrvrConnectRoute, expected: "first" },
+  { name: "federation.vpnPreference=prefer", patch: { federation: { vpnPreference: "prefer" } }, read: (c) => c.federation?.vpnPreference, expected: "prefer" },
+  { name: "federation.vpnPreference=avoid", patch: { federation: { vpnPreference: "avoid" } }, read: (c) => c.federation?.vpnPreference, expected: "avoid" },
   { name: "federation.cloudflareEndpoint", patch: { federation: { cloudflareEndpoint: "https://cf.example.com" } }, read: (c) => c.federation?.cloudflareEndpoint, expected: "https://cf.example.com" },
   { name: "federation.cloudflareMtlsEnabled=true", patch: { federation: { cloudflareMtlsEnabled: true } }, read: (c) => c.federation?.cloudflareMtlsEnabled, expected: true },
   { name: "federation.cloudflareAccessServiceAuthEnabled=true", patch: { federation: { cloudflareAccessServiceAuthEnabled: true } }, read: (c) => c.federation?.cloudflareAccessServiceAuthEnabled, expected: true },
