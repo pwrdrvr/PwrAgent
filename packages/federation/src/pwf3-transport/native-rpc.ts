@@ -7,7 +7,7 @@ import {
 } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
 import { failure } from "../pwf3/cbor";
-import { connectActionsVersion, connectLeg, connectLinkScopes, connectNavigationVersion } from "./connect-route";
+import { connectLeg, connectLinkScopes, connectNavigationVersion } from "./connect-route";
 import type { Session } from "./session";
 
 type Direction = "incoming" | "outgoing";
@@ -97,10 +97,11 @@ export function authorizeNative(session: Session, direction: Direction, method: 
 function decodeConnect(session: Session, direction: Direction, method: string, params: DetCbor,
   wireRoute: DetCbor): Pwf3IpcResult<NativeCall> | undefined {
   // Decode a route once, and only for a method a phone could route.
-  if (method !== "collection.read" && method !== "command.dispatch" && method !== "command.receipt") return;
+  if (method !== "collection.read" && method !== "command.dispatch" && method !== "command.receipt"
+    && method !== "connect.image") return;
   const leg = connectLeg(session, direction === "incoming", method, params, decodeValue(routeSchema, wireRoute));
   if (!leg) return;
-  const { kind: connect, grants } = leg;
+  const { kind: connect, grants, version } = leg;
   const navigationVersion = connectNavigationVersion;
   const resolved = family(method)?.resolve(params, navigationVersion);
   if (!resolved) return failure(E.ERR_INVALID_REQUEST);
@@ -110,7 +111,7 @@ function decodeConnect(session: Session, direction: Direction, method: string, p
   if (code) return failure(code);
   if ((grants & scopes) !== scopes) return failure(E.ERR_SCOPE_DENIED);
   const operation = connect === "phone" ? resolved : {
-    ...resolved, profileId: Pwf3ProfileId.CONNECT, profileVersion: connectActionsVersion, additionalProfiles: [],
+    ...resolved, profileId: Pwf3ProfileId.CONNECT, profileVersion: version, additionalProfiles: [],
     requiredGrantScopes: connectLinkScopes(scopes),
   };
   const request = validatePwf3Request(method, params);

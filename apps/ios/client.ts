@@ -9,14 +9,16 @@ import {
   sanitizeUserVisibleErrorText,
 } from "../../packages/shared/src/connect-display-labels";
 import {
-  ReadError, createThreadDispatch, inventory, openViewer, projectTargets, readHistory, selectedReview, selectedRow,
-  threadTodos, transcriptItems, turnDispatch, tuple, type LiveChange, type PhoneIdentity, type ViewerSocket,
+  ReadError, createThreadDispatch, imageRefusal, inventory, openViewer, projectTargets, readHistory, selectedReview, selectedRow,
+  sendImage, threadTodos, transcriptItems, turnDispatch, tuple, type LiveChange, type PhoneIdentity, type ViewerSocket,
 } from "../../packages/federation/relay/viewer";
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
+import { connectImageVersion } from "../../packages/federation/src/pwf3-transport/connect-route";
 import type { OpenReview, ReviewLink } from "./forge-links";
 import { LinkPage, loopbackLink, type LoopbackLink } from "./links";
 import { messageArticle } from "./transcript";
 import { composerCap, grow, pillLabel, receiptLine, SEND_ARC, SEND_ARROW, sendBlocker, type Icon, type Tone } from "./composer";
+import { counted, DraftImages, drawImages, imageBytes, imageCount, insertText, pasted, type ImageStore, type StoredImage, type Strip } from "./images";
 import { connectKey, hostId } from "../../packages/federation/src/connect";
 import { bindBack, bindSheetDismiss, listControls, openModalDialog, reducedMotion } from "./list-controls";
 import { DashboardSupervisor, RetrySchedule } from "./connection-supervisor";
@@ -28,7 +30,7 @@ import { TodoReads } from "./todo-reads";
 import { decodeLaunchTargets, decodeTodos, refusalText, renderTodoCard, type ConnectLaunchTargets, type ConnectTodo } from "./todos";
 
 
-type Pending = { id: string; created: number; text: string; thread: Thread; device: string; host: string };
+type Pending = { id: string; created: number; text: string; images?: StoredImage[]; thread: Thread; device: string; host: string };
 type Viewer = Awaited<ReturnType<typeof openViewer>>;
 type Cursor = string | Uint8Array;
 
@@ -46,12 +48,17 @@ declare global {
   }
 }
 
-function vault(action: string, slot: string, data = "") {
-  return window.webkit.messageHandlers.phone.postMessage({ action, slot, data });
+function vault(action: string, slot: string, data = "", extra: Record<string, string> = {}) {
+  return window.webkit.messageHandlers.phone.postMessage({ action, slot, data, ...extra });
 }
 
 const from64 = (data: string) => Uint8Array.from(atob(data), character => character.charCodeAt(0));
-const to64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes));
+const to64 = (bytes: Uint8Array) => {
+  // A photograph has more bytes than one call can take as arguments.
+  let text = "";
+  for (let at = 0; at < bytes.length; at += 32768) text += String.fromCharCode(...bytes.subarray(at, at + 32768));
+  return btoa(text);
+};
 // The one page open behind a localhost link. Swift numbers its connections
 // and shows it over this client, which carries their bytes.
 let localhost: { id: string; page: LinkPage } | undefined;
@@ -147,6 +154,7 @@ const back = byId("back");
 const refresh = byId("refresh");
 const footer = document.querySelector("footer")!;
 const editor = document.querySelector("textarea")!;
+const replyImages: Strip = { list: byId("shots") as HTMLUListElement, note: byId("shots-note"), field: editor };
 const send = byId("send") as HTMLButtonElement;
 const readOnlyLabel = document.querySelector("#read-only span")!;
 // The keyboard leaves less room: five lines instead of six. Refit a grown
@@ -197,6 +205,14 @@ let activeDashboard: ActiveDashboard | undefined;
 // The open thread follows access changes that the list learns first.
 let remoteAccessChanged: ((host: Computer) => void) | undefined;
 const drafts = new Map<string, string>();
+// Images belong to a draft as its text does, under the same key. Their bytes
+// are files on this iPhone until the message is answered for.
+const draftImages = new Map<string, DraftImages>();
+// Files that a computer's unconfirmed reply still needs, once it is known.
+const heldImages = new Map<string, string[]>();
+type NewThreadDraft = { text: string; images: DraftImages; owner?: string; project?: string; backend?: string; request?: string };
+const emptyThread = (): NewThreadDraft => ({ text: "", images: new DraftImages() });
+let newThread = emptyThread();
 const watched = new Set<string>();
 const watchButton = byId("watch") as HTMLButtonElement;
 const dirtyLocal = new Map<Computer, ReturnType<typeof setTimeout>>();
@@ -307,23 +323,76 @@ async function loadLocal(host: Computer, signal: AbortSignal) {
     const entries: [string, string][] = local.drafts.filter(([key]: [string, string]) => JSON.parse(key)[0] === host.id);
     for (const key of keys) watched.add(key);
     for (const [key, text] of entries) drafts.set(key, text);
+    const images: [string, StoredImage[]][] = local.images ?? [];
+    for (const [key, stored] of images) {
+      if (JSON.parse(key)[0] === host.id) draftImages.set(key, new DraftImages(imageStore(host), stored));
+    }
   }
   localReady.add(host);
 }
 
+function imageStore(host: Computer): ImageStore {
+  return {
+    write: (image, bytes) => vault("writeImage", host.id, to64(bytes), { image }),
+    async read(image) {
+      const data = await vault("readImage", host.id, "", { image });
+      return data ? imageBytes(data) : undefined;
+    },
+    save: () => void saveLocal(host).then(() => sweepImages(host)).catch(storageFailure),
+  };
+}
+
+function imagesOf(host: Computer, key: string) {
+  let images = draftImages.get(key);
+  if (!images) draftImages.set(key, images = new DraftImages(imageStore(host)));
+  return images;
+}
+
+// Delete files that no draft and no unconfirmed reply names. The bridge runs
+// calls in order, so a file written after this one is never in question.
+async function sweepImages(host: Computer) {
+  const held = heldImages.get(host.id);
+  if (!held || !localReady.has(host)) return;
+  const kept = new Set(held);
+  for (const [key, images] of draftImages) if (JSON.parse(key)[0] === host.id) for (const id of images.ids) kept.add(id);
+  await vault("sweepImages", host.id, JSON.stringify([...kept]));
+}
+
+/** Take a Paste that holds images. Text pastes stay WebKit's own. */
+async function pasteImages(event: ClipboardEvent, field: HTMLTextAreaElement, images: DraftImages, ready: () => boolean) {
+  if (!event.clipboardData) return;
+  const { files, text, unknown } = pasted(event.clipboardData);
+  if (!files.length && !unknown) return;
+  event.preventDefault();
+  if (!ready()) return;
+  if (text) insertText(field, text);
+  if (files.length) return images.add(files);
+  // The clipboard has something no web page can read. Ask the iPhone.
+  const found = await window.webkit.messageHandlers.phone.postMessage({ action: "pasteImages" })
+    .then(data => JSON.parse(data || "[]") as string[], () => []);
+  if (!ready()) return;
+  if (found.length) images.add(found.map(data => new Blob([imageBytes(data)], { type: "image/jpeg" })));
+  else images.say("Nothing on the clipboard can be pasted here");
+}
+
 async function readPending(host: Computer) {
   const item = JSON.parse(await vault("read", host.id) || "null") as Pending | null;
-  return item?.host === host.id && item.device === host.device ? item : undefined;
+  const pending = item?.host === host.id && item.device === host.device ? item : undefined;
+  heldImages.set(host.id, pending?.images?.map(({ id }) => id) ?? []);
+  void sweepImages(host).catch(() => {});
+  return pending;
 }
 
 function saveLocal(host: Computer) {
   clearTimeout(dirtyLocal.get(host));
   dirtyLocal.delete(host);
   const belongs = (key: string) => JSON.parse(key)[0] === host.id;
+  const images = [...draftImages].flatMap(([key, { stored }]) => stored.length && belongs(key) ? [[key, stored]] : []);
   const local = {
     device: host.device,
     watched: [...watched].filter(belongs),
     drafts: [...drafts].filter(([key]) => belongs(key)),
+    ...(images.length && { images }),
   };
   const ownerName = ownerNames.get(host);
   let data = JSON.stringify({ ...local, ownerName });
@@ -336,6 +405,15 @@ function saveLocal(host: Computer) {
 function setDraft(key: string, value: string) {
   if (value) drafts.set(key, value);
   else drafts.delete(key);
+}
+
+/** Which computer needs a newer build before images can reach a thread there. */
+function imagesNeedUpdate(host: Computer, viewer: Viewer | undefined, remote: string | undefined,
+  owner: RemoteOwner | undefined, name: string) {
+  const update = (computer: string) => "Update PwrAgent on " + computer + " to send images.";
+  if (viewer && !viewer.images) return update(displayName(host));
+  // An owner that is not listed yet answers for itself.
+  if (remote && owner && (owner.version ?? 0) < connectImageVersion) return update(name);
 }
 
 function changeDraft(host: Computer, key: string, value: string) {
@@ -388,6 +466,9 @@ function clearDetailControls() {
   detailTodos.hidden = true;
   detailTodos.replaceChildren();
   editor.value = "";
+  editor.readOnly = false;
+  editor.onpaste = null;
+  drawImages(replyImages, undefined, false);
   editor.style.height = editor.style.overflowY = "";
   footer.classList.remove("read-only");
   detailStatus.textContent = "";
@@ -894,6 +975,7 @@ function openDashboard(returnTo?: ReviewReturn) {
   const closeNewThreadBtn = byId("close-new-thread");
   closeNewThreadBtn.addEventListener("click", closeNewThread, { signal: sheetListeners.signal });
   newThreadSheet.addEventListener("close", () => {
+    newThread.images.changed = () => {};
     newThreadForm.replaceChildren();
   }, { signal: sheetListeners.signal });
   signal.addEventListener("abort", () => {
@@ -921,7 +1003,12 @@ function openDashboard(returnTo?: ReviewReturn) {
   function openNewThreadSheet(preferredProject?: string) {
     const eligible = launchTargets();
     if (!eligible.length || signal.aborted) return;
-    let selected = (filter ? eligible.find(target => target.id === filter) : undefined) ?? eligible[0]!;
+    // Closing the sheet keeps what was written and pasted.
+    const draft = newThread;
+    const kept = !!(draft.text.trim() || draft.images.count);
+    if (!kept) draft.request = undefined;
+    let selected = (kept ? eligible.find(target => target.id === draft.owner) : undefined)
+      ?? (filter ? eligible.find(target => target.id === filter) : undefined) ?? eligible[0]!;
     newThreadForm.replaceChildren();
 
     const errorNode = element("p", "", "new-thread-error");
@@ -941,6 +1028,29 @@ function openDashboard(returnTo?: ReviewReturn) {
     promptInput.rows = 3;
     promptInput.placeholder = "First message (optional)";
     promptInput.setAttribute("aria-label", "First message");
+    promptInput.id = "first-message";
+    promptInput.value = draft.text;
+    const list = document.createElement("ul");
+    list.className = "shots";
+    list.setAttribute("aria-label", "Images in this message");
+    const note = document.createElement("p");
+    note.setAttribute("role", "status");
+    const strip: Strip = { list, note, field: promptInput };
+    const box = element("div", "", "compose-box");
+    box.append(list, note, promptInput);
+    const clear = button("Clear draft", () => {
+      promptInput.value = "";
+      typed();
+      draft.images.clear();
+      promptInput.focus();
+    });
+    clear.type = "button";
+    const head = element("div", "", "message-head");
+    const caption = element("label", "Message");
+    caption.htmlFor = promptInput.id;
+    head.append(caption, clear);
+    const message = document.createElement("div");
+    message.append(head, box);
     const submitBtn = element("button", "Start thread", "primary");
     submitBtn.type = "button";
 
@@ -955,7 +1065,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     newThreadForm.append(
       wrapField("Project", projectSelect),
       wrapField("Provider", backendSelect),
-      wrapField("Message", promptInput),
+      message,
       errorNode,
       submitBtn,
     );
@@ -963,14 +1073,46 @@ function openDashboard(returnTo?: ReviewReturn) {
     let targetLoadGen = 0;
     let creating = false;
     let cachedTargets: ConnectLaunchTargets | undefined;
-    let createRequestId: string | undefined;
     let userPickedProject = false;
     let userPickedBackend = false;
+    let refusedImages: string | undefined, asked = 0;
 
-    const resetRequestId = () => { createRequestId = undefined; };
-    projectSelect.onchange = () => { userPickedProject = true; resetRequestId(); };
-    backendSelect.onchange = () => { userPickedBackend = true; resetRequestId(); };
-    promptInput.oninput = resetRequestId;
+    const resetRequestId = () => { draft.request = undefined; };
+    const typed = () => { draft.text = promptInput.value; resetRequestId(); draw(); };
+    projectSelect.onchange = () => { userPickedProject = true; draft.project = projectSelect.value; resetRequestId(); };
+    backendSelect.onchange = () => { userPickedBackend = true; draft.backend = backendSelect.value; resetRequestId(); void askImages(); };
+    promptInput.oninput = typed;
+
+    const outdated = () => imagesNeedUpdate(selected.owner.host, selected.owner.viewer, selected.remote,
+      selected.owner.window?.owners.get(selected.remote ?? ""), selected.name);
+    const blockedImages = () => !draft.images.count ? undefined
+      : outdated() ?? (refusedImages && refusedImages + " Remove them or pick another provider.");
+    const draw = () => {
+      drawImages(strip, draft.images, creating, blockedImages());
+      clear.hidden = creating || !(draft.images.count || promptInput.value);
+      promptInput.readOnly = creating;
+      submitBtn.disabled = creating || !cachedTargets || !backendSelect.value || draft.images.waiting || !!blockedImages();
+    };
+    // Ask while pasting, not after writing. No image leaves this iPhone.
+    const askImages = async () => {
+      const ask = ++asked, viewer = selected.owner.viewer, backend = backendSelect.value;
+      refusedImages = undefined;
+      draw();
+      if (!viewer || !cachedTargets || !backend || !draft.images.count || outdated()) return;
+      const model = cachedTargets.backends.find(b => b.id === backend)?.defaultModel;
+      const refusal = await imageRefusal(viewer, { backend, model }, selected.remote);
+      if (ask !== asked || signal.aborted) return;
+      refusedImages = refusal;
+      draw();
+    };
+    let shown = draft.images.count;
+    draft.images.changed = () => {
+      const first = !shown && draft.images.count;
+      shown = draft.images.count;
+      if (first) void askImages().catch(() => {});
+      else draw();
+    };
+    promptInput.onpaste = event => void pasteImages(event, promptInput, draft.images, () => !creating && newThreadSheet.open);
 
     const populateOptions = (targets: ConnectLaunchTargets) => {
       const prevProject = projectSelect.value;
@@ -986,6 +1128,8 @@ function openDashboard(returnTo?: ReviewReturn) {
       } else if (preferredProject) {
         const match = targets.projects.find(p => p.label === preferredProject);
         if (match) projectSelect.value = match.key;
+      } else if (kept && draft.owner === selected.id && targets.projects.some(p => p.key === draft.project)) {
+        projectSelect.value = draft.project!;
       }
       backendSelect.replaceChildren();
       for (const b of targets.backends) {
@@ -993,10 +1137,12 @@ function openDashboard(returnTo?: ReviewReturn) {
       }
       if (userPickedBackend && prevBackend && targets.backends.some(b => b.id === prevBackend)) {
         backendSelect.value = prevBackend;
+      } else if (kept && draft.owner === selected.id && targets.backends.some(b => b.id === draft.backend)) {
+        backendSelect.value = draft.backend!;
       } else if (targets.defaultBackend && targets.backends.some(b => b.id === targets.defaultBackend)) {
         backendSelect.value = targets.defaultBackend;
       }
-      submitBtn.disabled = creating || !backendSelect.options.length || !backendSelect.value;
+      void askImages().catch(() => {});
       if (!backendSelect.options.length) {
         errorNode.hidden = false;
         errorNode.textContent = "No agent providers are ready on " + selected.name + ".";
@@ -1015,7 +1161,7 @@ function openDashboard(returnTo?: ReviewReturn) {
         populateOptions(cached);
       } else {
         cachedTargets = undefined;
-        submitBtn.disabled = true;
+        draw();
         projectSelect.replaceChildren(new window.Option("Loading projects…", ""));
         backendSelect.replaceChildren(new window.Option("Loading providers…", ""));
       }
@@ -1031,7 +1177,7 @@ function openDashboard(returnTo?: ReviewReturn) {
         errorNode.textContent = refusalText(error, target.name) ?? "Couldn’t load projects from " + target.name + ".";
       } finally {
         if (gen === targetLoadGen) {
-          submitBtn.disabled = creating || !cachedTargets || !backendSelect.options.length || !backendSelect.value;
+          draw();
         }
       }
     };
@@ -1040,6 +1186,7 @@ function openDashboard(returnTo?: ReviewReturn) {
       const match = eligible.find(target => target.id === ownerSelect.value);
       if (!match) return;
       selected = match;
+      draft.owner = match.id;
       userPickedProject = false;
       userPickedBackend = false;
       resetRequestId();
@@ -1049,7 +1196,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     submitBtn.onclick = async () => {
       const { owner, remote, name } = selected;
       const viewer = owner.viewer;
-      if (creating || !cachedTargets || !viewer || (viewer.scopes & 15) !== 15) return;
+      if (creating || !cachedTargets || !viewer || (viewer.scopes & 15) !== 15 || draft.images.waiting || blockedImages()) return;
       const backend = backendSelect.value;
       const projectKey = projectSelect.value || "scratch";
       if (!backend) return;
@@ -1060,12 +1207,19 @@ function openDashboard(returnTo?: ReviewReturn) {
         return;
       }
       creating = true;
-      submitBtn.disabled = true;
+      draw();
       submitBtn.textContent = "Starting…";
       errorNode.hidden = true;
-      const reqId = createRequestId ??= crypto.randomUUID();
+      // The draft owns this, so it survives the sheet that sent it.
+      const reqId = draft.request ??= crypto.randomUUID();
+      Object.assign(draft, { owner: selected.id, project: projectSelect.value, backend });
       try {
         const defaultModel = cachedTargets?.backends.find(b => b.id === backend)?.defaultModel;
+        // A thread that cannot take its first message should never start.
+        if (draft.images.count) {
+          refusedImages = await imageRefusal(viewer, { backend, model: defaultModel }, remote);
+          if (signal.aborted || refusedImages) return;
+        }
         const titleHint = initialPrompt ? initialPrompt.split(/\r?\n/, 1)[0]!.slice(0, 80) : undefined;
         const req = await createThreadDispatch(
           remote ?? owner.host.id, reqId, Date.now(), backend, projectKey, defaultModel, titleHint,
@@ -1077,8 +1231,8 @@ function openDashboard(returnTo?: ReviewReturn) {
         const createdThreadId = String(result.get(1) ?? "");
         const createdBackend = String(result.get(2) ?? backend);
         if (!createdThreadId) throw new Error("Computer returned no thread ID.");
-        createRequestId = undefined;
         newThreadSheet.close();
+        if (newThread === draft) newThread = emptyThread();
         void owner.load?.();
         const thread: Thread = { id: createdThreadId, backend: createdBackend, title: titleHint || "New thread",
           ...(remote && { remote, machine: name }) };
@@ -1086,7 +1240,14 @@ function openDashboard(returnTo?: ReviewReturn) {
           setDraft(route(owner.host, thread), initialPrompt);
           void saveLocal(owner.host).catch(storageFailure);
         }
-        connect(owner.host, thread, undefined, undefined, initialPrompt || undefined);
+        // The new thread's composer owns the message from here. It sends it
+        // once, and keeps it if sending fails.
+        const images = draft.images.count;
+        if (images) {
+          draftImages.set(route(owner.host, thread), draft.images);
+          void draft.images.keep(imageStore(owner.host)).catch(storageFailure);
+        }
+        connect(owner.host, thread, undefined, undefined, initialPrompt || images ? initialPrompt : undefined);
       } catch (error) {
         // Keep the request ID after any failure. Access can change after the
         // computer started the thread, so even a refusal proves nothing. It
@@ -1097,8 +1258,8 @@ function openDashboard(returnTo?: ReviewReturn) {
           ?? (error instanceof Error ? error.message : "Couldn’t start thread.");
       } finally {
         creating = false;
-        submitBtn.disabled = !cachedTargets || !backendSelect.options.length || !backendSelect.value;
         submitBtn.textContent = "Start thread";
+        if (newThreadSheet.open && newThread === draft) draw();
       }
     };
 
@@ -2371,6 +2532,7 @@ function settings(owners: Owner[], signal: AbortSignal, browse: (id: string) => 
       await vault("forget", host.id);
       for (const key of watched) if (JSON.parse(key)[0] === host.id) watched.delete(key);
       for (const key of drafts.keys()) if (JSON.parse(key)[0] === host.id) drafts.delete(key);
+      for (const key of draftImages.keys()) if (JSON.parse(key)[0] === host.id) draftImages.delete(key);
       filter = "";
       if (!signal.aborted) home();
     };
@@ -2610,10 +2772,26 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   const remoteActions = () => !!remote && !refused && !!viewer?.actions && serves(activeDashboard?.remote(host, remote));
   let refused = false, away = false, awayAttempts = 0;
   let awayRetry: ReturnType<typeof setTimeout> | undefined;
-  type MessageEntry = { streaming?: boolean; role: string; origin: unknown; text: string; answer: boolean; node: HTMLElement };
+  type MessageEntry = { streaming?: boolean; role: string; origin: unknown; text: string; images?: number; answer: boolean; node: HTMLElement };
   const displayed = new Map<string, MessageEntry>();
   let more: HTMLButtonElement | undefined;
   const draftKey = (thread: Thread) => route(host, thread);
+  const shots = selected && imagesOf(host, draftKey(selected));
+  let refusedImages: string | undefined, asked = 0;
+  const behind = () => remote ? activeDashboard?.remote(host, remote) : undefined;
+  const blockedImages = () => !shots?.count ? undefined : imagesNeedUpdate(host, viewer, remote, behind(), named())
+    ?? (refusedImages && refusedImages + " Remove them to send.");
+  // Ask when an image arrives, not after a message is written around it.
+  async function askImages() {
+    const ask = ++asked, session = viewer;
+    refusedImages = undefined;
+    updateSend();
+    if (!session || !selected || !shots?.count || !replyable() || blockedImages()) return;
+    const refusal = await imageRefusal(session, { thread: selected }, remote);
+    if (ask !== asked || signal.aborted || session !== viewer) return;
+    refusedImages = refusal;
+    updateSend();
+  }
   const same = (thread: Thread) => selected && draftKey(thread) === draftKey(selected);
   if (selected) {
     const key = draftKey(selected);
@@ -2697,6 +2875,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     open: !signal.aborted && !denied && !!selected && !pairing && connected,
     online: !!viewer && !away, replyable: viewer ? replyable() : replyScope,
     submitting, pending: !!pending, text: editor.value,
+    images: shots?.count ?? 0, reading: !!shots?.waiting, imagesRefused: !!blockedImages(),
   });
   // Receipt flows own the line while they run. A blocker line is derived
   // from current facts and replaced or cleared on every update.
@@ -2735,6 +2914,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     footer.hidden = !open;
     footer.classList.toggle("read-only", !replyScope);
     readOnlyLabel.textContent = "Read only · " + named();
+    drawImages(replyImages, shots, submitting, blockedImages());
+    editor.readOnly = submitting && !!shots?.count;
     const reason = blocker();
     send.setAttribute("aria-disabled", String(reason !== undefined));
     if (submitting) send.setAttribute("aria-busy", "true");
@@ -2751,7 +2932,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   }
   receipt.onanimationend = () => receipt.classList.remove("pulse");
 
-  let pendingInitialPrompt = initialPrompt?.trim() || undefined;
+  let pendingInitialPrompt = initialPrompt?.trim();
   let detailTodosKey = "";
   let loadingDetailTodos = false;
   let detailTodosQueued = false;
@@ -2820,13 +3001,14 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     original.value = item.text;
     original.setAttribute("aria-label", "Original reply");
     const key = draftKey(item.thread);
-    const hasDraft = () => drafts.get(key) || (same(item.thread) && editor.value);
+    const hasDraft = () => drafts.get(key) || draftImages.get(key)?.count || (same(item.thread) && editor.value);
     const resolve = async (restore: boolean) => {
       if (signal.aborted || submitting || pending !== item) return;
       if (restore) {
         // A newer draft belongs to the operator. Keep both texts available.
         if (hasDraft()) return resolvePending(outcome);
         setDraft(key, item.text);
+        if (item.images) imagesOf(host, key).restore(item.images);
         if (same(item.thread)) {
           editor.value = item.text;
           fit();
@@ -2848,10 +3030,12 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     };
     const warning = outcome ? "Turn " + outcome + "." : "This reply may have arrived.";
     line("warn", "alert", warning + " Check the thread before resending.", button("Back", () => showPending(outcome)));
-    receipt.append(original);
+    if (item.text) receipt.append(original);
+    if (item.images) receipt.append(imageCount(item.images.length));
     if (!hasDraft()) {
       receipt.append(button("Restore draft", () => void resolve(true)));
-    } else receipt.append(element("span", "Copy the original above to keep your newer draft."));
+    } else receipt.append(element("span", item.images ? "Send or clear your newer draft to restore this one."
+      : "Copy the original above to keep your newer draft."));
     receipt.append(button("Clear local receipt", () => void resolve(false)));
   }
 
@@ -2861,8 +3045,26 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     if (signal.aborted) return;
     pending = undefined;
     resolving = false;
+    if (item.images) {
+      heldImages.set(host.id, []);
+      void sweepImages(host).catch(() => {});
+    }
     show();
     updateSend();
+  }
+  // Put an unsent message back in its composer. A newer draft is never lost.
+  async function returned(item: Pending, show: () => void) {
+    const key = draftKey(item.thread);
+    if (drafts.get(key) || draftImages.get(key)?.count) return false;
+    setDraft(key, item.text);
+    if (item.images) imagesOf(host, key).restore(item.images);
+    if (same(item.thread) && !editor.value) {
+      editor.value = item.text;
+      fit();
+    }
+    await saveLocal(host);
+    await finish(item, show);
+    return true;
   }
   function sent() {
     line(undefined, "check", "Sent");
@@ -2884,8 +3086,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       check(item.device === host.device && item.host === host.id);
       if (submit) {
         await vault("write", host.id, JSON.stringify(item));
+        if (item.images) heldImages.set(host.id, item.images.map(({ id }) => id));
         if (signal.aborted) return;
         const key = draftKey(item.thread);
+        if (item.images) draftImages.get(key)?.clear();
         if (drafts.get(key) === item.text) setDraft(key, "");
         if (same(item.thread) && editor.value === item.text) {
           editor.value = "";
@@ -2900,7 +3104,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       const target = tuple(item.thread.id, item.thread.backend);
       const session = viewer;
       const owner = item.thread.remote ?? host.id;
-      const params = submit ? await turnDispatch(owner, target, item.id, item.created, item.text)
+      const params = submit ? await turnDispatch(owner, target, item.id, item.created, item.text,
+        item.images?.map(({ digest, type }) => ({ digest: imageBytes(digest), type })))
         : tuple("turn.start", owner, item.id, target);
       if (signal.aborted || session !== viewer || (session.scopes & 7) !== 7) return;
       const result = await session.read(submit ? "command.dispatch" : "command.receipt", params, item.thread.remote);
@@ -2908,15 +3113,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       check(result.get(1) === item.id);
       const state = result.get(4), outcome = result.get(10);
       if (state === "completed" && (outcome === "failed" || outcome === "cancelled")) {
-        if (drafts.get(draftKey(item.thread))) return showPending(outcome);
-        setDraft(draftKey(item.thread), item.text);
-        if (same(item.thread) && !editor.value) {
-          editor.value = item.text;
-          fit();
-        }
-        await saveLocal(host);
-        await finish(item, () => line("fail", "alert", "Turn " + outcome + ". Draft restored. Check the thread before resending.",
-          button("Dismiss", clearLine)));
+        if (!await returned(item, () => line("fail", "alert", "Turn " + outcome + ". Draft restored. Check the thread before resending.",
+          button("Dismiss", clearLine)))) return showPending(outcome);
       } else if (state === "dispatched" || state === "completed") {
         await finish(item, sent);
       } else if (state === "accepted" && result.has(8)) {
@@ -2926,11 +3124,60 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       // The other owner no longer accepts replies. Keep the receipt: a
       // refusal can also arrive after that owner accepted the turn.
       if (remote && accessDenied(error)) refused = true;
+      // A reason for the images means the computer never took the turn.
+      if (submit && item.images && error instanceof ReadError && error.detail && !signal.aborted
+        && await returned(item, () => line("fail", "alert", error.detail! + " Nothing was sent."))) return;
       if (!signal.aborted && viewer && (viewer.scopes & 7) === 7) showPending();
     } finally {
       submitting = false;
       updateSend();
     }
+  }
+
+  /** Send what the composer holds: first its images, then the one turn. */
+  async function submitReply(text: string) {
+    const session = viewer;
+    if (!session || !selected) return;
+    const thread = selected;
+    let images: StoredImage[] | undefined;
+    if (shots?.count) {
+      const stop = new AbortController();
+      const abort = () => stop.abort();
+      signal.addEventListener("abort", abort, { once: true });
+      submitting = true;
+      const going = shots.list.map(() => 0);
+      line(undefined, "clock", "Sending " + counted(shots.count) + "…", button("Stop", abort));
+      updateSend();
+      try {
+        // The model can change on the computer after the image was pasted.
+        refusedImages = await imageRefusal(session, { thread }, remote);
+        stop.signal.throwIfAborted();
+        if (refusedImages) return clearLine();
+        for (const [i, { stored, bytes }] of shots.list.entries()) {
+          await sendImage(session, { digest: imageBytes(stored!.digest), type: stored!.type, bytes: bytes! }, remote, stop.signal, sent => {
+            going[i] = sent / stored!.size;
+            shots.progress(going);
+          });
+        }
+        stop.signal.throwIfAborted();
+        check(session === viewer && replyable());
+        images = shots.stored;
+      } catch (error) {
+        if (signal.aborted) return;
+        if (stop.signal.aborted) line(undefined, "alert", "Stopped. Nothing was sent.");
+        else line("fail", "alert", (error instanceof ReadError && error.detail || "The images didn’t reach " + named() + ".")
+          + " Nothing was sent, and your draft is still here.");
+        return;
+      } finally {
+        signal.removeEventListener("abort", abort);
+        submitting = false;
+        shots.progress();
+        updateSend();
+      }
+    }
+    pending = { id: crypto.randomUUID(), created: Date.now(), text, ...(images && { images }),
+      thread, device: host.device, host: host.id };
+    void checkDelivery(true);
   }
 
   function clearUpdate() {
@@ -3195,7 +3442,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
 
   // Render a live entry exactly as a snapshot would render the same row.
   function render(key: string, entry: MessageEntry) {
-    const node = messageArticle(entry.role, entry.origin, entry.text, entry.answer, openReview);
+    const node = messageArticle(entry.role, entry.origin, entry.text, entry.answer, openReview, entry.images);
     node.dataset.key = key;
     entry.node.replaceWith(node);
     entry.node = node;
@@ -3270,11 +3517,24 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     updateSend();
     const reason = blocker();
     if (reason === "empty") return editor.focus();
+    // The model may have changed since. Ask again rather than insist.
+    if (reason === "images") void askImages().catch(() => {});
     if (reason !== undefined || !viewer || !selected || route(host, selected) !== expectedKey) return pulse();
-    pending = { id: crypto.randomUUID(), created: Date.now(), text: editor.value,
-      thread: selected, device: host.device, host: host.id };
-    void checkDelivery(true);
+    void submitReply(editor.value);
   };
+  if (shots) {
+    let shown = shots.count;
+    shots.changed = () => {
+      if (signal.aborted) return;
+      const first = !shown && shots.count;
+      shown = shots.count;
+      const pinned = nearBottom();
+      if (first) void askImages().catch(() => {});
+      else updateSend();
+      if (pinned) detailContent.scrollTop = detailContent.scrollHeight;
+    };
+    editor.onpaste = event => void pasteImages(event, editor, shots, () => !signal.aborted && !submitting);
+  }
 
   async function load(cursor?: Cursor) {
     if (signal.aborted || !viewer || !selected || route(host, selected) !== expectedKey) return;
@@ -3315,7 +3575,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       title?.catch(() => {});
       // Render and bind the page as soon as it arrives. Its feed batches can
       // follow the reply before a slower title read finishes.
-      const page = await readHistory(session, thread, cursor).catch(handleRefusal);
+      const counts = session.images && (!remote || (behind()?.version ?? 0) >= connectImageVersion);
+      const page = await readHistory(session, thread, cursor, counts).catch(handleRefusal);
       if (signal.aborted || revision !== version) return;
       away = false;
       awayAttempts = 0;
@@ -3330,14 +3591,15 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         // with an earlier snapshot or walk the previously loaded history.
         if ((cursor && previous) || incoming.has(key)) continue;
         const role = String(row.get(2)), origin = row.get(4), text = String(row.get(3));
+        const images = row.get(6) as number | undefined;
         const answer = index === lastAnswer;
         if (previous && !previous.streaming && previous.role === role && previous.origin === origin
-          && previous.text === text && previous.answer === answer) {
+          && previous.text === text && previous.images === images && previous.answer === answer) {
           incoming.set(key, previous);
         } else {
-          const node = messageArticle(role, origin, text, answer, openReview);
+          const node = messageArticle(role, origin, text, answer, openReview, images);
           node.dataset.key = key;
-          incoming.set(key, { role, origin, text, answer, node });
+          incoming.set(key, { role, origin, text, images, answer, node });
         }
       }
       // Measure immediately before committing the response. The operator
@@ -3403,11 +3665,11 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       }
       updateSend();
       if (replyable() && pending && same(pending.thread)) void checkDelivery();
-      else if (replyable() && !pending && !dirty && pendingInitialPrompt) {
+      else if (replyable() && !pending && !dirty && !submitting && pendingInitialPrompt !== undefined) {
         const text = pendingInitialPrompt;
         pendingInitialPrompt = undefined;
-        pending = { id: crypto.randomUUID(), created: Date.now(), text, thread, device: host.device, host: host.id };
-        void checkDelivery(true);
+        // A draft whose images cannot go stays in the composer, with the reason.
+        if (text || shots?.count) if (!shots?.count || !blocker()) void submitReply(text);
       }
       if (!cursor) void refreshDetailTodos(session);
       if (!replyable()) detailStatus.textContent = "Read only · " + named();
@@ -3646,6 +3908,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       updateSend();
       fit();
       void load();
+      if (shots?.count) {
+        void shots.load();
+        void askImages().catch(() => {});
+      }
     } catch {
       socket.close();
       if (!signal.aborted) {

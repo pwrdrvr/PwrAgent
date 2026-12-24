@@ -7,7 +7,10 @@ import type { DurableTurnPayload, DurableTurnReceipt, GetDurableTurnRequest, Sub
 import type { AppServerReadThreadRequest, AppServerThreadReplay } from "@pwragent/shared/contracts/normalized-app-server";
 import { WireErrorCode as E, wireRetryable, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import { canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
+import { historyImagesField, turnImagesField } from "@pwragent/federation/pwf3-transport/connect-route";
+import type { ConnectImageType } from "@pwragent/shared/contracts/pwf3-registry";
 import type { ConnectFeed } from "./connect-feed";
+import { ImageRefusal, type ConnectImageDestination, type ConnectImages, type ConnectImagesPort, type TurnImage } from "./connect-images";
 import { boundedText } from "./connect-inventory";
 
 export interface ConnectThreadOwner {
@@ -18,6 +21,8 @@ export interface ConnectThreadOwner {
     submit(scope: string, submission: SubmitDurableTurnRequest, digest: string): Promise<DurableTurnReceipt>;
     get(scope: string, lookup: GetDurableTurnRequest): Promise<DurableTurnReceipt | null>;
   };
+  /** Absent where this owner cannot take images from a phone. */
+  images?: ConnectImagesPort;
 }
 
 /** The authenticated phone behind one call, however it reached this owner. */
@@ -50,6 +55,23 @@ async function inventory(owner: ConnectThreadOwner, signal: AbortSignal) {
   return index;
 }
 
+/** The thread a phone's images are for, with the model its next turn uses. */
+export function imageDestination(owner: ConnectThreadOwner, signal: AbortSignal) {
+  return async ({ backend, threadId }: { backend: string; threadId: string }): Promise<ConnectImageDestination> => {
+    const thread = findLocalNavigationThread(await inventory(owner, signal), backend, threadId);
+    if (!thread) throw refusal(E.ERR_SCOPE_DENIED);
+    return { backend: thread.source, threadId: thread.id, model: thread.model };
+  };
+}
+
+function turnImages(input: Fields): TurnImage[] {
+  const rows = input.get(turnImagesField);
+  return !Array.isArray(rows) ? [] : rows.map(row => {
+    const image = record(row);
+    return { digest: image.get(1) as Uint8Array, type: image.get(2) as ConnectImageType };
+  });
+}
+
 /** Read one bounded page of messages. Never marks seen or resumes a provider. */
 export async function readConnectHistory(owner: ConnectThreadOwner, args: Fields, feed: ConnectFeed,
   caller: ConnectCaller, signal: AbortSignal, send: (page: Map<number, DetCbor>) => void) {
@@ -70,6 +92,7 @@ export async function readConnectHistory(owner: ConnectThreadOwner, args: Fields
   signal.throwIfAborted();
   const latest = await inventory(owner, signal);
   if (!caller.allows(3n) || !findLocalNavigationThread(latest, source, id) || signal.aborted) throw refusal(E.ERR_SCOPE_DENIED);
+  const counted = args.has(historyImagesField);
   const turns = replay.messages.map(message => {
     if (Buffer.byteLength(message.text) > 262144) throw new CborSizeError();
     const items = [];
@@ -77,7 +100,10 @@ export async function readConnectHistory(owner: ConnectThreadOwner, args: Fields
     // where the previous one ended, and drops the rest of a message otherwise.
     for (let at = 0, offset = 0; at < message.text.length || !at;) {
       const text = boundedText(message.text.slice(at), 10000);
-      items.push(tuple(message.id, message.role, text, connectOrigin(message.origin?.kind) ?? "local", offset));
+      const item = tuple(message.id, message.role, text, connectOrigin(message.origin?.kind) ?? "local", offset);
+      const images = counted && !at ? message.parts?.filter(part => part.type === "image").length : 0;
+      if (images) item.set(6, Math.min(255, images));
+      items.push(item);
       if (!text) break;
       at += text.length;
       offset += Buffer.byteLength(text);
@@ -89,9 +115,9 @@ export async function readConnectHistory(owner: ConnectThreadOwner, args: Fields
     anchor => send(tuple(turns, anchor, undefined, tuple(epoch, seq))));
 }
 
-/** Submit or look up one text turn. The receipt is this owner's durable row. */
+/** Submit or look up one turn: its text, and images this phone already sent. */
 export async function replyConnect(owner: ConnectThreadOwner, method: "command.dispatch" | "command.receipt",
-  args: Fields, caller: ConnectCaller, signal: AbortSignal) {
+  args: Fields, caller: ConnectCaller, signal: AbortSignal, uploads?: ConnectImages) {
   const dispatch = method === "command.dispatch";
   const target = record(args.get(dispatch ? 6 : 4));
   const id = string(target.get(1)), source = string(target.get(2));
@@ -111,23 +137,37 @@ export async function replyConnect(owner: ConnectThreadOwner, method: "command.d
     const input = record(args.get(7));
     if (input.has(2) || input.get(3) !== "queue") throw refusal(E.ERR_SCOPE_DENIED);
     const createdAt = args.get(4);
-    const text = string(input.get(1));
+    const images = turnImages(input);
+    // An image can be the whole message.
+    const text = images.length ? String(input.get(1) ?? "") : string(input.get(1));
     const digest = createHash("sha256").update(encodeCbor(tuple("turn.start", caller.owner,
       undefined, undefined, undefined, target, input))).digest();
     const hash = args.get(5);
     if (!(hash instanceof Uint8Array) || !digest.equals(hash) || typeof createdAt !== "number"
-      || !Number.isSafeInteger(createdAt) || !text.trim() || Buffer.byteLength(text) > 16384) {
+      || !Number.isSafeInteger(createdAt) || (!text.trim() && !images.length) || Buffer.byteLength(text) > 16384) {
       throw refusal(E.ERR_INVALID_REQUEST);
     }
-    // Construct a local text-only turn. No caller-selected modes, tools,
-    // attachments, owner override or arbitrary backend request fields.
-    const request: DurableTurnPayload = {
-      backend: thread.source, threadId: thread.id, input: [{ type: "text", text }],
-    };
-    const clientRequest = { version: 1 as const, id: requestId, createdAt };
-    const canonical = canonicalDurableTurnRequest(commands.ownerId(), { clientRequest, request });
-    const payloadHash = createHash("sha256").update(canonical).digest("hex");
-    receipt = await commands.submit(caller.receipts, { request, clientRequest: { ...clientRequest, payloadHash } }, digest.toString("hex"));
+    const known = images.length ? await repeated(commands, caller, uploads, images, digest,
+      { id: requestId, backend: thread.source, threadId: thread.id }) : undefined;
+    if (known) receipt = known;
+    else {
+      // Construct a local turn. No caller-selected modes, tools, paths, owner
+      // override or arbitrary backend request fields. The files are ours.
+      const attached = !images.length ? [] : uploads ? await uploads.stage(caller.receipts, images,
+        { backend: thread.source, threadId: thread.id, model: thread.model })
+        : (() => { throw new ImageRefusal(E.ERR_PROFILE_UNSUPPORTED, "That computer cannot take images."); })();
+      signal.throwIfAborted();
+      if (!caller.allows(7n)) throw refusal(E.ERR_SCOPE_DENIED);
+      const request: DurableTurnPayload = {
+        backend: thread.source, threadId: thread.id,
+        input: [...(text.trim() ? [{ type: "text" as const, text }] : []), ...attached],
+      };
+      const clientRequest = { version: 1 as const, id: requestId, createdAt };
+      const canonical = canonicalDurableTurnRequest(commands.ownerId(), { clientRequest, request });
+      const payloadHash = createHash("sha256").update(canonical).digest("hex");
+      receipt = await commands.submit(caller.receipts, { request, clientRequest: { ...clientRequest, payloadHash } }, digest.toString("hex"));
+      uploads?.release(caller.receipts, images);
+    }
   } else {
     receipt = await commands.get(caller.receipts, { id: requestId, backend: thread.source, threadId: thread.id });
   }
@@ -147,4 +187,16 @@ export async function replyConnect(owner: ConnectThreadOwner, method: "command.d
   const epoch = createHash("sha256").update(encodeCbor(snapshot)).digest().readBigUInt64BE();
   snapshot.set(13, tuple(epoch, 0n));
   return snapshot;
+}
+
+// A turn with images can be asked for again after its images were used and
+// forgotten. The receipt answers for it, whatever is still in memory.
+async function repeated(commands: NonNullable<ConnectThreadOwner["replies"]>, caller: ConnectCaller, uploads: ConnectImages | undefined,
+  images: readonly TurnImage[], digest: Buffer, lookup: GetDurableTurnRequest) {
+  const receipt = await commands.get(caller.receipts, lookup);
+  if (!receipt) return;
+  if (receipt.nativePayloadHash !== digest.toString("hex")) throw refusal(E.ERR_CONFLICT);
+  // Accepted but never started. The inbox starts it if it can be rebuilt.
+  if (receipt.state === "accepted" && !receipt.result && uploads?.has(caller.receipts, images)) return;
+  return receipt;
 }

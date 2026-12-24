@@ -1,17 +1,21 @@
 import { createHash } from "node:crypto";
 import { selectableNewThreadBackends } from "@pwragent/shared/backend-selection";
+import { findModelOption } from "@pwragent/shared/model-context-variant";
 import {
   threadTodoCiDeploymentReviewRequest,
   type ThreadTodoMergeMethod,
 } from "@pwragent/shared/contracts/thread-todos";
+import { acpImageInputUnviewable } from "../acp/acp-image-input";
 import type { getDesktopBackendRegistry } from "../app-server/backend-registry";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
+import { stageTurnInputAttachment } from "../app-server/turn-input-attachment-files";
 import type { ForgeObservation } from "../pr-status/forge-read-service";
 import { getThreadTodoService } from "../thread-todos/thread-todo-runtime";
 import { ThreadTodoError } from "../thread-todos/thread-todo-service";
 import type { ConnectActionsPort } from "./connect-actions";
 import { boundedText } from "./connect-inventory";
 import type { ConnectThreadOwner } from "./connect-threads";
+import { normalizeFederationImage } from "./federation-image-normalization";
 import type { ConnectOwner } from "./owner-access";
 
 type Runtime = Pick<ConnectOwner, "getDurableTurnRequest" | "localFederationInstanceId" | "submitDurableTurnRequest">;
@@ -50,6 +54,28 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
       ownerId: () => runtime.localFederationInstanceId(),
       get: (scope, lookup) => runtime.getDurableTurnRequest(scope, lookup),
       submit: (scope, request, digest) => runtime.submitDurableTurnRequest(scope, request, undefined, digest),
+    },
+    images: {
+      // The composer's rule: a model or agent has to say it cannot see images.
+      refusal: async ({ backend, threadId, model }) => {
+        const { backends } = await registry.listBackends();
+        const summary = backends.find(({ kind }) => kind === backend);
+        const models = summary?.launchpadOptions?.models ?? [];
+        const option = findModelOption(models, model ?? summary?.modelDefaults?.model)
+          ?? (model ? undefined : models.find(({ current }) => current) ?? models[0]);
+        if (option?.supportsImage !== false && summary?.acp?.runtime?.agentCapabilities?.prompt?.image !== false
+          && !(summary && acpImageInputUnviewable(await registry.readImageInput({ backend: summary.kind, threadId, model })))) return;
+        return boundedText(option?.label ?? model ?? summary?.label ?? "This model", 100) + " can’t read images.";
+      },
+      stage: async (bytes, type) => {
+        const data = await normalizeFederationImage(bytes, { sending: false });
+        const mimeType = data === bytes ? type : "image/png";
+        const staged = await stageTurnInputAttachment({
+          type: "localImage", data, mimeType, name: mimeType === "image/png" ? "image.png" : "image.jpg",
+        });
+        if (staged.type !== "localImage") throw new Error("Expected an image");
+        return staged;
+      },
     },
     backends: async () => {
       const { backends } = await registry.listBackends();

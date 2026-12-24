@@ -16,9 +16,12 @@ it("preserves v1.6.32 with the three published v1.6.33 Connect changes after rem
     "domain.read/queue.lookup": "Ttt3MAPN4bVx7eGu9IugxaBrMxr0D1jY9xiOOl9cfDM=",
     "search.threads": "PgS8VmcYme+204KZcjSRxvmd2VNIYaXy/bHJua9f3Kg=",
   };
-  // CONNECT v8 adds one family. No published operation may join it.
-  const added = pwf3Operations.filter(({ method }) => method === "connect.link");
-  expect(added.map(({ variant }) => variant)).toEqual(["open", "pull", "push", "close"]);
+  // CONNECT v8 and v9 each add a family. No published operation may join it.
+  const added = pwf3Operations.filter(({ method }) => method === "connect.link" || method === "connect.image");
+  expect(added.map(({ method, variant }) => method + "/" + variant)).toEqual([
+    "connect.link/open", "connect.link/pull", "connect.link/push", "connect.link/close",
+    "connect.image/check", "connect.image/put",
+  ]);
   const serverOps = pwf3Operations.filter(op => op.variant === "tcp.servers" || op.variant === "tcp.stopServer");
   expect(serverOps.map(op => [op.method, op.variant, op.profileId, op.profileVersion, op.requiredGrantScopes])).toEqual([
     ["domain.read", "tcp.servers", 11, 3, 128n],

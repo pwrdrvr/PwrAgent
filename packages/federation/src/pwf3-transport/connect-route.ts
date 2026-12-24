@@ -9,6 +9,11 @@ export const connectActionsVersion = 7;
 // v8 adds connect.link between the phone and its own gateway. No owner leg
 // changes, so desktop links stay on v7.
 export const connectLinkVersion = 8;
+// v9 carries the images of a message, to any owner, and counts them in a
+// thread's history. An owner on an older build says so before anything is sent.
+export const connectImageVersion = 9;
+/** Where a turn's input names its images, and a history read asks for them. */
+export const turnImagesField = 23, historyImagesField = 6;
 // The phone projections these reads use. A desktop link negotiates an older
 // NAVIGATION profile for its own reads, so CONNECT v7 implies this contract.
 export const connectNavigationVersion = 5;
@@ -22,11 +27,14 @@ const actions = new Set<DetCbor | undefined>([
 
 /** The CONNECT version that lets a phone send this call to another owner. */
 export function connectCallVersion(method: unknown, params: DetCbor | undefined) {
-  if (method === "thread.history") return 5;
+  if (method === "thread.history") return params instanceof Map && params.has(historyImagesField) ? connectImageVersion : 5;
+  if (method === "connect.image") return connectImageVersion;
   if (!(params instanceof Map)) return;
   const tag = params.get(1);
   if (method === "command.dispatch" || method === "command.receipt") {
-    return tag === "turn.start" ? 5 : actions.has(tag) ? connectActionsVersion : undefined;
+    const input = params.get(7);
+    if (tag === "turn.start") return input instanceof Map && input.has(turnImagesField) ? connectImageVersion : 5;
+    return actions.has(tag) ? connectActionsVersion : undefined;
   }
   const scope = params.get(2);
   if (method !== "collection.read" || !(scope instanceof Map)) return;
@@ -61,24 +69,25 @@ export function connectLinkScopes(required: bigint) {
 }
 
 /**
- * Resolve one leg of a phone's routed v7 call. Returns nothing for any other
+ * Resolve one leg of a phone's routed call from v7 on. Returns nothing for any other
  * route, which then follows the ordinary §11.3 rules.
  */
 export function connectLeg(session: Session, incoming: boolean, method: string, params: DetCbor, route: NativeRoute) {
   const { profiles, role, peerRole, peer, localId } = session;
   const [device, sender] = route.path;
-  if (connectCallVersion(method, params) !== connectActionsVersion
-    || (profiles?.get(Profile.CONNECT) ?? 0) < connectActionsVersion || !device || !connectDevice.test(device)) return;
+  const version = connectCallVersion(method, params) ?? 0;
+  if (version < connectActionsVersion || (profiles?.get(Profile.CONNECT) ?? 0) < version
+    || !device || !connectDevice.test(device)) return;
   if (route.path.length === 1) {
     // The phone names itself on its own verified socket, and nobody else.
     if (!incoming || !session.authenticatedConnectIngress || device !== peer || peerRole !== Pwf3PeerRole.client
       || route.delegatedCaller !== undefined || (profiles!.get(Profile.NAVIGATION) ?? 0) < connectNavigationVersion) return;
-    return { kind: "phone" as const, grants: session.receiveScopes & route.effectiveScopeMask };
+    return { kind: "phone" as const, version, grants: session.receiveScopes & route.effectiveScopeMask };
   }
   const [from, to] = incoming ? [peer, localId] : [localId, peer];
   const [caller, responder] = incoming ? [peerRole, role] : [role, peerRole];
   if (route.path.length !== 2 || sender !== from || route.destination !== to || !gateway(caller) || !owner(responder)
     || route.delegatedCaller !== "phone:" + device) return;
-  return { kind: "owner" as const,
+  return { kind: "owner" as const, version,
     grants: connectGrants(session.receiveScopes & session.peerReceiveScopes) & route.effectiveScopeMask };
 }

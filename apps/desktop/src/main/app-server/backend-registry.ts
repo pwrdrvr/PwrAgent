@@ -8810,6 +8810,20 @@ export class DesktopBackendRegistry {
     return await this.acpBackend.resolveImageInput(backend, threadId, model, options);
   }
 
+  /**
+   * Whether the model a thread, or a new one, would run on can view an image.
+   * Undefined where the backend's model catalog alone decides.
+   */
+  async readImageInput(target: {
+    backend: AppServerBackendKind;
+    threadId?: string;
+    model?: string;
+  }): Promise<AcpImageInput | undefined> {
+    return isAcpBackendId(target.backend)
+      ? await this.acpBackend.resolveImageInput(target.backend, target.threadId ?? "", target.model)
+      : undefined;
+  }
+
   private async startAcpTurnLocked(
     params: Parameters<RegistryHostPorts["startAcpTurn"]>[0],
     report?: Parameters<DesktopBackendRegistry["startTurnNow"]>[0],

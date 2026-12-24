@@ -97,7 +97,7 @@ const examples = vectors(codec, sha256);
 const fromHex = (s: string) => Uint8Array.from(Buffer.from(s, "hex"));
 const support = {
   coreFeatureBits: PWF3_CORE_FEATURE_MASK, profiles: new Map(Object.values(ProfileId).map(k =>
-    [k, k === ProfileId.NAVIGATION ? 4 : k === ProfileId.CONNECT ? 8 : k === ProfileId.THREADS_CORE ? 5 : k === ProfileId.REALTIME_TCP ? 3 : 2])),
+    [k, k === ProfileId.NAVIGATION ? 4 : k === ProfileId.CONNECT ? 9 : k === ProfileId.THREADS_CORE ? 5 : k === ProfileId.REALTIME_TCP ? 3 : 2])),
 };
 const client = PeerRole.client;
 
@@ -438,6 +438,10 @@ function sample(d: Descriptor): DetCbor {
       if (d.name === "decimal") return "1";
       throw new Error(d.name);
     case "refine":
+      // Both destinations are optional fields, and exactly one is present.
+      if (d.name === "one destination" && d.type.kind === "record") {
+        return new Map([[1, sample(d.type.fields[0].type)], [2, sample(d.type.fields[1].type)]]);
+      }
       return d.name === "backend" ? "codex" : sample(d.type);
     case "record": {
       const entries = new Map<number, DetCbor>();
@@ -463,7 +467,7 @@ it("admits every registered variant, then denies missing profiles, grants and cl
     const responder = resolved.allowedResponderRoles[0];
     const grant = resolved.requiredGrantScopes;
     const authorize = (profiles: ReadonlyMap<number, number>, mask: bigint, to: PeerRole) =>
-      authorizePwf3Operation(client, { ...support, profiles, authenticatedConnectIngress: op.variant === "dashboard" || op.method === "connect.link" },
+      authorizePwf3Operation(client, { ...support, profiles, authenticatedConnectIngress: op.variant === "dashboard" || op.method.startsWith("connect.") },
         mask, op.method, wire, to);
     expect(authorize(support.profiles, grant, responder), key).toBeUndefined();
     expect(authorize(support.profiles, 0n, responder), key).toBe(E.ERR_SCOPE_DENIED);

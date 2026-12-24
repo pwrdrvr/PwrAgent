@@ -1,0 +1,634 @@
+import { createHash, sign } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { JSDOM } from "jsdom";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
+import { phoneOptions } from "../packages/federation/src/pwf3-transport/connect-host";
+import { tuple } from "../packages/federation/src/pwf3-navigation/wire";
+import { Session } from "../packages/federation/src/pwf3-transport/session";
+import { ConnectImages } from "../apps/desktop/src/main/federation/connect-images";
+import { phoneIdentity } from "../apps/desktop/src/main/__tests__/helpers/connect-phone";
+import { gatewayId, link, topology } from "../apps/desktop/src/main/__tests__/helpers/connect-topology";
+
+vi.mock("../apps/desktop/src/main/app-server/backend-registry", () => ({ getDesktopBackendRegistry: () => ({}) }));
+const uploads = vi.spyOn(ConnectImages.prototype, "call");
+vi.mock("../apps/desktop/src/main/storage/desktop-overlay-store", () => ({ getDesktopOverlayStore: () => ({}) }));
+
+// The bundled page, its wire client, a gateway and an owner behind it. Only
+// Swift, the image codec and the model provider are stand-ins.
+const boxId = "00000000-0000-4000-8000-000000000001";
+vi.setConfig({ testTimeout: 20000 });
+let dom;
+// A page's timers end with it. Its globals stay until the next page replaces
+// them, because an answer can still be on its way.
+function quit() {
+  vi.useRealTimers();
+  dom?.window.close();
+  dom = undefined;
+  vi.resetModules();
+}
+beforeEach(() => { uploads.mockClear(); });
+afterEach(quit);
+
+/** A picture with a real header. The seed identifies it wherever it arrives. */
+function picture(type, width, height, seed, size = 2000) {
+  const data = Buffer.alloc(size, seed);
+  if (type === "image/png") {
+    data.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
+    data.writeUInt32BE(width, 16);
+    data.writeUInt32BE(height, 20);
+  } else {
+    data.set([0xff, 0xd8, 0xff, 0xc0, 0, 17, 8]);
+    data.writeUInt16BE(height, 7);
+    data.writeUInt16BE(width, 9);
+  }
+  return data;
+}
+const size = data => data[0] === 0x89 ? [data.readUInt32BE(16), data.readUInt32BE(20)] : [data.readUInt16BE(9), data.readUInt16BE(7)];
+const seed = data => data.at(-1);
+const file = (name, type, data) => new File([data], name, { type });
+const png = (seed, width = 300, height = 200, bytes) => file("image.png", "image/png", picture("image/png", width, height, seed, bytes));
+const jpeg = (seed, width = 300, height = 200, bytes) => file("image.jpeg", "image/jpeg", picture("image/jpeg", width, height, seed, bytes));
+
+/** One computer: its threads, and what its provider was given. */
+function desk(id) {
+  const desk = { id, threads: ["same"], turns: [], created: [], stored: [], blind: new Set(), messages: new Map(), receipts: new Map(), changed() {} };
+  desk.port = {
+    index: async () => ({ directories: [{ key: "/work", label: "App", path: "/work", kind: "directory" }],
+      threads: desk.threads.map(thread => ({ id: thread, source: "codex", title: thread + " on " + id, model: "sees", updatedAt: 1,
+        linkedDirectories: [], inbox: { inInbox: false } })) }),
+    backends: () => [{ id: "codex", label: "Codex", defaultModel: "sees" }, { id: "claude", label: "Claude", defaultModel: "blind" }],
+    async createThread(request) {
+      const threadId = "new-" + (desk.created.push(request));
+      desk.threads.push(threadId);
+      return { backend: request.backend, threadId, executionMode: "default" };
+    },
+    read: async ({ threadId }) => ({ replay: { messages: desk.messages.get(threadId) ?? [], pagination: { hasPreviousPage: false } } }),
+    images: {
+      refusal: async ({ backend, model }) => desk.blind.has(model) || desk.blind.has(backend) ? "This model can’t read images." : undefined,
+      async stage(bytes) {
+        desk.stored.push(Buffer.from(bytes));
+        return { type: "localImage", path: "/staged/" + createHash("sha256").update(bytes).digest("hex") };
+      },
+    },
+    replies: {
+      ownerId: () => id,
+      async submit(scope, { request, clientRequest }, digest) {
+        const key = scope + "/" + clientRequest.id;
+        const saved = desk.receipts.get(key);
+        if (saved) return saved;
+        const seeds = request.input.filter(item => item.type === "localImage")
+          .map(item => seed(desk.stored.find(bytes => item.path.endsWith(createHash("sha256").update(bytes).digest("hex")))));
+        const text = request.input.filter(item => item.type === "text").map(item => item.text).join("");
+        desk.turns.push({ thread: request.threadId, text, images: seeds });
+        desk.messages.set(request.threadId, [...desk.messages.get(request.threadId) ?? [],
+          { id: clientRequest.id, role: "user", text, parts: seeds.map(() => ({ type: "image", url: "file:///staged" })) }]);
+        const receipt = { version: 1, id: clientRequest.id, ownerInstanceId: id, backend: request.backend, threadId: request.threadId,
+          payloadHash: clientRequest.payloadHash, nativePayloadHash: digest, state: "dispatched",
+          acceptedAt: 1, updatedAt: 2, expiresAt: 3, result: { turnId: "turn" } };
+        desk.receipts.set(key, receipt);
+        desk.changed();
+        return receipt;
+      },
+      get: async (scope, lookup) => desk.receipts.get(scope + "/" + lookup.id) ?? null,
+    },
+  };
+  return desk;
+}
+
+async function network({ box = 9 } = {}) {
+  const desks = { [gatewayId]: desk(gatewayId), [boxId]: desk(boxId) };
+  const t = await topology(gatewayId, [boxId], id => desks[id].port);
+  desks[gatewayId].changed = () => t.reads.invalidate();
+  desks[boxId].changed = () => t.owners[0].state.changed();
+  t.gateway.grants.set(boxId, 7);
+  t.owners[0].grants.set(gatewayId, 7);
+  // The list of the other computer comes from its navigation service, which
+  // this topology leaves out. Its threads and turns are the real path.
+  const { connectBridge } = t.gateway;
+  const peer = connectBridge.peer.bind(connectBridge);
+  connectBridge.peer = (session, policy, summaries, threads) => peer(session, policy, summaries && (async () => ({ ok: true, value: {
+    kind: "Page", collection_rev: createHash("sha256").update(desks[boxId].threads.join()).digest(), range_rev: Buffer.alloc(32),
+    resume_seq: 0n, baseline_token: Buffer.alloc(16), metadata: tuple("complete"),
+    items: desks[boxId].threads.map((thread, i) => tuple(thread, undefined, undefined, thread + " on " + boxId, undefined, 1, undefined, 1000 - i)
+      .set(17, "codex").set(18, "recent").set(19, false)),
+  } })), threads);
+  if (box) await link(t.gateway, t.owners[0], box);
+  return { ...t, studio: desks[gatewayId], box: desks[boxId], user: phoneIdentity(), scopes: 15n, keychain: new Map(), files: new Map(), clipboard: [] };
+}
+
+/** The page, on one launch of the app. Swift's storage outlives it. */
+async function launch(net, { frame, version } = {}) {
+  quit();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+  const source = path => readFileSync(new URL("../apps/ios/" + path, import.meta.url), "utf8");
+  dom = new JSDOM(source("Web/index.html"), { pretendToBeVisual: true });
+  const { window } = dom;
+  vi.stubGlobal("window", window);
+  vi.stubGlobal("document", window.document);
+  window.HTMLDialogElement.prototype.showModal ??= function() { this.open = true; };
+  window.HTMLDialogElement.prototype.close ??= function() {
+    this.open = false;
+    this.dispatchEvent(new window.Event("close"));
+  };
+  const urls = new Set();
+  vi.spyOn(URL, "createObjectURL").mockImplementation(() => {
+    const url = "blob:" + (urls.size + 1) + "-" + Math.random();
+    urls.add(url);
+    return url;
+  });
+  vi.spyOn(URL, "revokeObjectURL").mockImplementation(url => { urls.delete(url); });
+  vi.stubGlobal("createImageBitmap", vi.fn(async blob => {
+    const data = Buffer.from(await blob.arrayBuffer());
+    if (seed(data) === 255) throw new Error("Damaged");
+    const [width, height] = size(data);
+    return { width, height, data, close: vi.fn() };
+  }));
+  window.HTMLCanvasElement.prototype.getContext = function() { return { drawImage: image => { this.source = image; }, fillRect() {} }; };
+  window.HTMLCanvasElement.prototype.toBlob = function(done, type) {
+    const { data, width, height } = this.source;
+    const scale = this.width * this.height / (width * height);
+    done(new Blob([picture(type, this.width, this.height, seed(data), Math.max(64, Math.round(data.length * scale)))], { type }));
+  };
+  const life = new AbortController();
+  const sockets = new Map();
+  const host = { id: gatewayId, hostname: "studio.example.com", label: "Studio", team: "team.cloudflareaccess.com",
+    key: Buffer.from(net.gateway.identity.key).toString("base64url"), device: net.user.key.toString("base64url"), protocol: 3, provisioned: true };
+  const { keychain, files, user } = net;
+  const posted = [];
+  async function native(message) {
+    const { action, slot, id, data } = message;
+    if (id && action === "open") {
+      const inbox = [], waiting = [];
+      const pin = { id: user.id, key: user.key, scopes: net.scopes };
+      const options = phoneOptions({
+        identity: net.gateway.identity, origin: "null", signal: life.signal, dashboard: true,
+        handle: net.reads.handle, closed: net.reads.closed, connected: net.gateway.connectBridge.phone,
+        local: { pins: () => [pin], pairing: () => false, observe() {}, subscribe: () => () => {} },
+      }, () => [{ ...pin, scopes: net.scopes }], true);
+      if (version) options.profiles = new Map(options.profiles).set(13, version);
+      const socket = { inbox, waiting, closed: false, close() {
+        if (socket.closed) return;
+        socket.closed = true;
+        net.reads.closed(socket.session);
+        for (const wait of waiting.splice(0)) wait.reject(new Error("Disconnected"));
+      } };
+      socket.session = new Session({ pause() {}, resume() {}, close: () => socket.close(),
+        write(bytes, done) {
+          const data = Buffer.from(bytes).toString("base64");
+          const wait = waiting.shift();
+          if (wait) wait.resolve(data);
+          else inbox.push(data);
+          queueMicrotask(done);
+        } }, options);
+      sockets.set(id, socket);
+      return "ready";
+    }
+    if (id) {
+      const socket = sockets.get(id);
+      if (!socket || socket.closed) throw new Error("Disconnected");
+      if (action === "close") socket.session.close();
+      if (action === "send") {
+        await frame?.(socket);
+        if (socket.closed) throw new Error("Disconnected");
+        socket.session.receive(Buffer.from(data, "base64"));
+      }
+      if (action === "next") {
+        if (socket.inbox.length) return socket.inbox.shift();
+        const wait = Promise.withResolvers();
+        socket.waiting.push(wait);
+        return wait.promise;
+      }
+      return "";
+    }
+    posted.push(message);
+    if (action === "read") return slot === "hosts" ? JSON.stringify([host]) : keychain.get(slot) ?? "";
+    if (action === "readLocal") return keychain.get("local." + slot) ?? "";
+    if (action === "write") keychain.set(slot, data);
+    if (action === "writeLocal") keychain.set("local." + slot, data);
+    if (action === "public") return user.key.toString("base64");
+    if (action === "sign") return sign(null, Buffer.from(data, "base64"), user.privateKey).toString("base64");
+    if (action === "writeImage") files.set(message.image, data);
+    if (action === "pasteImages") return JSON.stringify(net.clipboard);
+    if (action === "readImage") return files.get(message.image) ?? "";
+    if (action === "sweepImages") {
+      const keep = new Set(JSON.parse(data));
+      for (const name of files.keys()) if (!keep.has(name)) files.delete(name);
+    }
+    return "";
+  }
+  window.webkit = { messageHandlers: { phone: { postMessage: native } } };
+  onTestFinished(() => life.abort());
+  await import("../apps/ios/client");
+  const $ = selector => window.document.querySelector(selector);
+  const $$ = selector => [...window.document.querySelectorAll(selector)];
+  const page = {
+    $, $$, posted, urls, window,
+    drop: () => { for (const socket of sockets.values()) socket.session.close(); },
+    /** What WebKit dispatches: one file per clipboard item, then its text. */
+    paste(target, { files = [], text = "", uri = "" }) {
+      const types = [...(files.length ? ["Files"] : []), ...(text ? ["text/plain"] : []), ...(uri ? ["text/uri-list"] : [])];
+      const event = Object.assign(new window.Event("paste", { bubbles: true, cancelable: true }), { clipboardData: {
+        files, types, items: files.map(file => ({ kind: "file", type: file.type, getAsFile: () => file })),
+        getData: type => type === "text/plain" ? text : type === "text/uri-list" ? uri : "" } });
+      target.dispatchEvent(event);
+      return event;
+    },
+    type(target, text) {
+      target.value = text;
+      target.dispatchEvent(new window.Event("input", { bubbles: true }));
+    },
+    shots: box => $$(box + " .shot"),
+    ready: (box, count) => vi.waitFor(() => {
+      expect($$(box + " .shot").length).toBe(count);
+      expect($$(box + " .shot.waiting").length).toBe(0);
+    }, 3000),
+    async thread(text) {
+      const row = await vi.waitFor(() => {
+        const row = $$("#main button.thread").find(row => row.textContent.includes(text));
+        expect(row).toBeTruthy();
+        return row;
+      }, 5000);
+      row.click();
+      await vi.waitFor(() => expect($("footer").hidden).toBe(false), 5000);
+      return $("#composer textarea");
+    },
+    async newThread(computer) {
+      await vi.waitFor(() => {
+        expect($("#new-thread").hidden).toBe(false);
+        if (computer) expect($("#main").textContent).toContain(computer);
+      }, 5000);
+      $("#new-thread").click();
+      const selects = () => $$("#new-thread-form select");
+      if (computer) {
+        await vi.waitFor(() => expect(selects().length).toBe(3));
+        selects()[0].value = computer;
+        selects()[0].dispatchEvent(new window.Event("change"));
+      }
+      await vi.waitFor(() => expect([...selects().at(-1).options].map(option => option.value)).toEqual(["codex", "claude"]), 3000);
+      return $("#new-thread-form textarea");
+    },
+  };
+  return page;
+}
+
+const form = "#new-thread-form", composer = "#composer";
+const start = page => page.$(form + " .primary");
+
+it("starts a new thread with the pasted images and the text, once and in order", async () => {
+  const net = await network();
+  const page = await launch(net);
+  const message = await page.newThread();
+  page.paste(message, { files: [png(1), jpeg(2)] });
+  await page.ready(form, 2);
+  page.paste(message, { files: [png(3)] });
+  await page.ready(form, 3);
+  page.type(message, "Match these screens.");
+  expect(net.studio.turns).toEqual([]);
+  start(page).click();
+  start(page).click();
+  await vi.waitFor(() => expect(net.studio.turns).toHaveLength(1), 5000);
+  await vi.waitFor(() => expect(page.$("#receipt").textContent).toBe("Sent"), 3000);
+  expect(net.studio.turns).toEqual([{ thread: "new-1", text: "Match these screens.", images: [1, 2, 3] }]);
+  expect(net.studio.created).toHaveLength(1);
+  await vi.waitFor(() => expect(page.$("#detail-main article.user")?.textContent).toContain("3 images"), 3000);
+});
+
+it("adds every image of one paste, and of the next paste, to an existing thread’s reply", async () => {
+  const net = await network();
+  const page = await launch(net);
+  const editor = await page.thread("same on " + gatewayId);
+  page.paste(editor, { files: [png(1), png(2)] });
+  await page.ready(composer, 2);
+  page.paste(editor, { files: [jpeg(3)] });
+  await page.ready(composer, 3);
+  page.type(editor, "What changed?");
+  page.$("#send").click();
+  page.$("#send").click();
+  await vi.waitFor(() => expect(net.studio.turns).toHaveLength(1), 5000);
+  await vi.waitFor(() => expect(page.$("#receipt").textContent).toBe("Sent"), 3000);
+  expect(net.studio.turns).toEqual([{ thread: "same", text: "What changed?", images: [1, 2, 3] }]);
+  expect(page.shots(composer)).toEqual([]);
+  expect(editor.value).toBe("");
+});
+
+it("delivers the images to a computer behind the gateway, in a new thread and in a reply", async () => {
+  const net = await network();
+  let page = await launch(net);
+  let message = await page.newThread(boxId);
+  page.paste(message, { files: [png(1), jpeg(2)] });
+  await page.ready(form, 2);
+  start(page).click();
+  await vi.waitFor(() => expect(net.box.turns).toHaveLength(1), 5000);
+  page = await launch(net);
+  message = await page.thread("same on " + boxId);
+  page.paste(message, { files: [png(4), png(5)] });
+  await page.ready(composer, 2);
+  page.$("#send").click();
+  await vi.waitFor(() => expect(net.box.turns).toHaveLength(2), 5000);
+  expect(net.box.turns).toEqual([{ thread: "new-1", text: "", images: [1, 2] }, { thread: "same", text: "", images: [4, 5] }]);
+  expect(net.studio.turns).toEqual([]);
+});
+
+const puts = () => uploads.mock.calls.filter(([params]) => params.get(1) === "put").length;
+const note = (page, box) => page.$(box + " .shots-note").textContent;
+const names = (page, box) => page.$$(box + " .shot img").map(image => image.alt);
+const said = (page, text) => vi.waitFor(() => expect(page.$("#receipt").textContent).toContain(text), 8000);
+
+it("sends nothing until Send, and says what it left out", async () => {
+  const net = await network();
+  const page = await launch(net);
+  const editor = await page.thread("same on " + gatewayId);
+  page.paste(editor, { files: [png(255), file("notes.pdf", "application/pdf", Buffer.from("%PDF")), png(1)] });
+  await page.ready(composer, 1);
+  expect(note(page, composer)).toBe("1 image · An image couldn’t be read and was left out");
+  page.paste(editor, { files: [file("notes.pdf", "application/pdf", Buffer.from("%PDF"))] });
+  expect(note(page, composer)).toBe("1 image · That file isn’t an image");
+  page.paste(editor, { files: [2, 3, 4, 5, 6, 7, 8, 9].map(seed => png(seed)) });
+  await page.ready(composer, 8);
+  expect(note(page, composer)).toBe("8 images · 8 images max · 1 image left out");
+  expect(names(page, composer)[7]).toBe("Image 8 of 8");
+  expect(puts()).toBe(0);
+  expect(net.studio.turns).toEqual([]);
+  page.$("#send").click();
+  await said(page, "Sent");
+  expect(net.studio.turns).toEqual([{ thread: "same", text: "", images: [1, 2, 3, 4, 5, 6, 7, 8] }]);
+});
+
+it("leaves text pastes to WebKit and never types an image’s address or name", async () => {
+  const net = await network();
+  const page = await launch(net);
+  const editor = await page.thread("same on " + gatewayId);
+  page.type(editor, "Look: ");
+  editor.setSelectionRange(6, 6);
+  expect(page.paste(editor, { text: "plain" }).defaultPrevented).toBe(false);
+  expect(page.shots(composer)).toEqual([]);
+  expect(page.paste(editor, { files: [png(1)], text: "https://example.com/a.png", uri: "https://example.com/a.png" }).defaultPrevented).toBe(true);
+  page.paste(editor, { files: [png(2)], text: "image.png" });
+  expect(editor.value).toBe("Look: ");
+  page.paste(editor, { files: [jpeg(3)], text: "the header" });
+  expect(editor.value).toBe("Look: the header");
+  await page.ready(composer, 3);
+});
+
+it("removes one image, keeps the others in order, and moves focus to the next", async () => {
+  const net = await network();
+  const page = await launch(net);
+  const editor = await page.thread("same on " + gatewayId);
+  page.paste(editor, { files: [png(1), png(2), png(3)] });
+  await page.ready(composer, 3);
+  const remove = () => page.$$(composer + " .shot button");
+  expect(remove().map(button => button.getAttribute("aria-label"))).toEqual(["Remove image 1 of 3", "Remove image 2 of 3", "Remove image 3 of 3"]);
+  remove()[1].click();
+  expect(page.window.document.activeElement).toBe(remove()[1]);
+  expect(names(page, composer)).toEqual(["Image 1 of 2", "Image 2 of 2"]);
+  await vi.waitFor(() => expect(net.files.size).toBe(2));
+  page.$("#send").click();
+  await said(page, "Sent");
+  expect(net.studio.turns).toEqual([{ thread: "same", text: "", images: [1, 3] }]);
+  await vi.waitFor(() => expect(net.files.size).toBe(0));
+  expect(page.urls.size).toBe(0);
+});
+
+it("keeps a closed new-thread draft, and clears it only when asked", async () => {
+  const net = await network();
+  const page = await launch(net);
+  let message = await page.newThread();
+  page.paste(message, { files: [png(1), png(2)] });
+  await page.ready(form, 2);
+  page.type(message, "Compare");
+  page.$("#close-new-thread").click();
+  message = await page.newThread();
+  await page.ready(form, 2);
+  expect(message.value).toBe("Compare");
+  const clear = page.$$(form + " button").find(button => button.textContent === "Clear draft");
+  clear.click();
+  expect(message.value).toBe("");
+  expect(page.shots(form)).toEqual([]);
+  expect(clear.hidden).toBe(true);
+  expect(page.urls.size).toBe(0);
+  expect(puts()).toBe(0);
+});
+
+it("refuses a provider that cannot see images before any thread exists", async () => {
+  const net = await network();
+  net.studio.blind.add("claude");
+  const page = await launch(net);
+  const message = await page.newThread();
+  page.paste(message, { files: [png(1)] });
+  await page.ready(form, 1);
+  const provider = page.$$(form + " select").at(-1);
+  const pick = id => { provider.value = id; provider.dispatchEvent(new page.window.Event("change")); };
+  pick("claude");
+  await vi.waitFor(() => expect(note(page, form)).toBe("This model can’t read images. Remove them or pick another provider."));
+  expect(start(page).disabled).toBe(true);
+  start(page).click();
+  pick("codex");
+  await vi.waitFor(() => expect(start(page).disabled).toBe(false));
+  expect(note(page, form)).toBe("1 image");
+  expect(net.studio.created).toEqual([]);
+  // It can also change between the paste and Start.
+  net.studio.blind.add("codex");
+  start(page).click();
+  await vi.waitFor(() => expect(note(page, form)).toContain("can’t read images"));
+  expect(net.studio.created).toEqual([]);
+  expect(page.shots(form)).toHaveLength(1);
+  expect(puts()).toBe(0);
+});
+
+it("keeps the whole draft when the model stops reading images", async () => {
+  const net = await network();
+  const page = await launch(net);
+  const editor = await page.thread("same on " + gatewayId);
+  page.paste(editor, { files: [png(1)] });
+  await page.ready(composer, 1);
+  page.type(editor, "Why?");
+  net.studio.blind.add("sees");
+  page.$("#send").click();
+  await vi.waitFor(() => expect(note(page, composer)).toBe("This model can’t read images. Remove them to send."));
+  expect(puts()).toBe(0);
+  expect(editor.value).toBe("Why?");
+  expect(page.shots(composer)).toHaveLength(1);
+  net.studio.blind.clear();
+  page.$("#send").click();
+  await vi.waitFor(() => expect(note(page, composer)).toBe("1 image"));
+  page.$("#send").click();
+  await said(page, "Sent");
+  expect(net.studio.turns).toEqual([{ thread: "same", text: "Why?", images: [1] }]);
+});
+
+it.each([gatewayId, boxId])("recovers an upload the connection cut, and sends one turn to %s", async owner => {
+  const net = await network();
+  let cut = false;
+  const page = await launch(net, { frame: () => { if (cut && puts() >= 3) { cut = false; page.drop(); } } });
+  const editor = await page.thread("same on " + owner);
+  page.paste(editor, { files: [png(1, 300, 200, 200_000), png(2, 300, 200, 200_000)] });
+  await page.ready(composer, 2);
+  page.type(editor, "Both");
+  cut = true;
+  page.$("#send").click();
+  await said(page, "Nothing was sent, and your draft is still here.");
+  expect(editor.value).toBe("Both");
+  expect(page.shots(composer)).toHaveLength(2);
+  expect([...net.studio.turns, ...net.box.turns]).toEqual([]);
+  await vi.waitFor(() => expect(page.$("#send").getAttribute("aria-disabled")).toBe("false"), 5000);
+  page.$("#send").click();
+  await said(page, "Sent");
+  expect((owner === boxId ? net.box : net.studio).turns).toEqual([{ thread: "same", text: "Both", images: [1, 2] }]);
+});
+
+it("does not repeat a turn whose answer was lost, and then deletes its files", async () => {
+  const net = await network();
+  const page = await launch(net);
+  const { submit } = net.studio.port.replies;
+  net.studio.port.replies.submit = async (...args) => {
+    const receipt = await submit(...args);
+    page.drop();
+    return receipt;
+  };
+  const editor = await page.thread("same on " + gatewayId);
+  page.paste(editor, { files: [png(1), jpeg(2)] });
+  await page.ready(composer, 2);
+  page.$("#send").click();
+  await vi.waitFor(() => expect(net.studio.turns).toHaveLength(1), 5000);
+  // Unconfirmed: the pictures are still on this iPhone.
+  expect(net.files.size).toBe(2);
+  await said(page, "Sent");
+  expect(net.studio.turns).toEqual([{ thread: "same", text: "", images: [1, 2] }]);
+  expect(page.shots(composer)).toEqual([]);
+  await vi.waitFor(() => expect(net.files.size).toBe(0));
+});
+
+it("restores the draft when the computer refuses the turn itself", async () => {
+  const net = await network();
+  const { stage } = net.studio.port.images;
+  net.studio.port.images.stage = async () => { throw new Error("/private/path is full"); };
+  const page = await launch(net);
+  const editor = await page.thread("same on " + gatewayId);
+  page.paste(editor, { files: [png(1), png(2)] });
+  await page.ready(composer, 2);
+  page.type(editor, "Again");
+  page.$("#send").click();
+  await said(page, "An image could not be read on that computer. Remove it and send again. Nothing was sent.");
+  expect(page.$("#receipt").textContent).not.toContain("private");
+  await page.ready(composer, 2);
+  expect(editor.value).toBe("Again");
+  expect(net.studio.turns).toEqual([]);
+  net.studio.port.images.stage = stage;
+  page.$("#send").click();
+  await said(page, "Sent");
+  expect(net.studio.turns).toEqual([{ thread: "same", text: "Again", images: [1, 2] }]);
+});
+
+it("keeps a draft’s images across a restart of the app, for its own thread only", async () => {
+  const net = await network();
+  net.studio.threads.push("other");
+  let page = await launch(net);
+  let editor = await page.thread("same on " + gatewayId);
+  page.paste(editor, { files: [png(1), jpeg(2)] });
+  await page.ready(composer, 2);
+  page.type(editor, "Later");
+  page.$("#back").click();
+  editor = await page.thread("other on " + gatewayId);
+  expect(page.shots(composer)).toEqual([]);
+  expect(editor.value).toBe("");
+  page.paste(editor, { files: [png(3)] });
+  await page.ready(composer, 1);
+  await vi.waitFor(() => expect(net.files.size).toBe(3));
+  page = await launch(net);
+  editor = await page.thread("same on " + gatewayId);
+  await page.ready(composer, 2);
+  expect(editor.value).toBe("Later");
+  page.$("#send").click();
+  await said(page, "Sent");
+  expect(net.studio.turns).toEqual([{ thread: "same", text: "Later", images: [1, 2] }]);
+  await vi.waitFor(() => expect(net.files.size).toBe(1));
+});
+
+it.each([
+  ["an older computer behind the gateway", { box: 7 }, {}, boxId],
+  ["an older gateway", {}, { version: 8 }, gatewayId],
+])("asks to update %s and still sends text", async (_, links, options, owner) => {
+  const net = await network(links);
+  const page = await launch(net, options);
+  const editor = await page.thread("same on " + owner);
+  page.paste(editor, { files: [png(1)] });
+  await page.ready(composer, 1);
+  await vi.waitFor(() => expect(note(page, composer)).toMatch(/^Update PwrAgent on .+ to send images\.$/));
+  page.type(editor, "Words");
+  page.$("#send").click();
+  expect(uploads).not.toHaveBeenCalled();
+  page.$(composer + " .shot button").click();
+  await vi.waitFor(() => expect(page.$("#send").getAttribute("aria-disabled")).toBe("false"));
+  page.$("#send").click();
+  await said(page, "Sent");
+  expect((owner === boxId ? net.box : net.studio).turns).toEqual([{ thread: "same", text: "Words", images: [] }]);
+});
+
+it("stops an upload without sending", async () => {
+  const net = await network();
+  let held;
+  const page = await launch(net, { frame: () => puts() ? held?.promise : undefined });
+  const editor = await page.thread("same on " + gatewayId);
+  page.paste(editor, { files: [png(1, 300, 200, 400_000)] });
+  await page.ready(composer, 1);
+  held = Promise.withResolvers();
+  page.$("#send").click();
+  await vi.waitFor(() => expect(page.$(composer + " .shot progress")).toBeTruthy());
+  expect(page.$(composer + " .shot button")).toBeNull();
+  expect(page.$("#receipt").textContent).toContain("Sending 1 image…");
+  page.$$("#receipt button").find(button => button.textContent === "Stop").click();
+  held.resolve();
+  await said(page, "Stopped. Nothing was sent.");
+  expect(page.shots(composer)).toHaveLength(1);
+  expect(net.studio.turns).toEqual([]);
+});
+
+it("asks the iPhone for a format no web page can read", async () => {
+  const net = await network();
+  const page = await launch(net);
+  const editor = await page.thread("same on " + gatewayId);
+  net.clipboard = [picture("image/jpeg", 300, 200, 7), picture("image/jpeg", 300, 200, 8)].map(data => data.toString("base64"));
+  page.paste(editor, {});
+  await page.ready(composer, 2);
+  net.clipboard = [];
+  page.paste(editor, {});
+  await vi.waitFor(() => expect(note(page, composer)).toBe("2 images · Nothing on the clipboard can be pasted here"));
+  page.$("#send").click();
+  await said(page, "Sent");
+  expect(net.studio.turns).toEqual([{ thread: "same", text: "", images: [7, 8] }]);
+  expect(page.posted.filter(({ action }) => action === "pasteImages")).toHaveLength(2);
+});
+
+it("uploads nothing for a phone that may only read", async () => {
+  const net = await network();
+  net.scopes = 3n;
+  const page = await launch(net);
+  const editor = await page.thread("same on " + gatewayId);
+  expect(page.$("footer").classList.contains("read-only")).toBe(true);
+  page.paste(editor, { files: [png(1)] });
+  await page.ready(composer, 1);
+  page.$("#send").click();
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(uploads).not.toHaveBeenCalled();
+  expect(net.studio.turns).toEqual([]);
+});
+
+it("keeps the first message in a thread that was created before the connection fell", async () => {
+  const net = await network();
+  let cut = true;
+  const page = await launch(net, { frame: () => { if (cut && puts()) { cut = false; page.drop(); } } });
+  const message = await page.newThread();
+  page.paste(message, { files: [png(1, 300, 200, 200_000), png(2)] });
+  await page.ready(form, 2);
+  page.type(message, "First words");
+  start(page).click();
+  await said(page, "Nothing was sent, and your draft is still here.");
+  expect(net.studio.created).toHaveLength(1);
+  expect(page.$(composer + " textarea").value).toBe("First words");
+  await page.ready(composer, 2);
+  await vi.waitFor(() => expect(page.$("#send").getAttribute("aria-disabled")).toBe("false"), 5000);
+  page.$("#send").click();
+  await said(page, "Sent");
+  expect(net.studio.turns).toEqual([{ thread: "new-1", text: "First words", images: [1, 2] }]);
+  expect(net.studio.created).toHaveLength(1);
+});

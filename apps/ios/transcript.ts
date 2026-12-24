@@ -3,6 +3,7 @@ import { stripCodexGitActionDirectives } from "../../packages/shared/src/codex-g
 import { parseLinearPaste, type LinearPasteLayout } from "../../packages/shared/src/linear-paste";
 import { connectAuthor, connectOrigin } from "../../packages/federation/src/connect";
 
+import { imageCount } from "./images";
 import { forgeLink, type OpenReview } from "./forge-links";
 import { loopbackLink } from "./links";
 
@@ -826,7 +827,7 @@ function renderCollapsed(article: HTMLElement, author: HTMLElement, summaryText:
   article.append(details);
 }
 
-export function messageArticle(role: string, origin: unknown, text: string, latest: boolean, openReview: OpenReview) {
+export function messageArticle(role: string, origin: unknown, text: string, latest: boolean, openReview: OpenReview, images = 0) {
   const article = document.createElement("article");
   const author = document.createElement("small");
   author.textContent = (latest ? "Latest answer · " : "") + connectAuthor(role, origin);
@@ -849,7 +850,9 @@ export function messageArticle(role: string, origin: unknown, text: string, late
       return article;
     }
     article.classList.add("user");
-    article.append(author, renderStructuredUserMessage(cleaned, attachments, openReview));
+    const body = renderStructuredUserMessage(cleaned, attachments, openReview);
+    if (images) body.append(imageCount(images));
+    article.append(author, body);
     return article;
   }
   const browserTitle = parseBrowserComplete(text);
