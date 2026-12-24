@@ -102,7 +102,7 @@ function runtime(id: string) {
   return result;
 }
 
-it.each([false, true])("shares one owner flush across local and renderer subscriptions (embedded %s)", async embedded => {
+it.each([false, true])("shares one owner flush across local and renderer subscriptions (native %s)", async native => {
   const graph = await network(false);
   const { owner, first } = graph;
   const registry = owner.desktop.registry;
@@ -113,16 +113,16 @@ it.each([false, true])("shares one owner flush across local and renderer subscri
   const caps = ["event_subscriptions", "thread_navigation", "thread_detail", "navigation_snapshot_deltas"] as const;
   const send = (envelope: FederationProtocolEnvelope) => sender.applyEventSubscription(envelope, "viewer");
   const receive = (envelope: FederationProtocolEnvelope) => receiver.publishRemoteBackendEvent(envelope, "owner");
-  const incoming = owner.connections.get("viewer")!;
-  if (embedded) {
-    first.transport.startReceiving();
-    owner.receiveEnvelope.mockImplementation(send);
-    graph.legacy.mockImplementation(receive as never);
+  if (native) {
+    Object.assign(receiver, { application: graph.viewer.engine });
+    receiver.router.registerConnection({ peerId: "owner", wireVersion: 3, capabilities: caps,
+      sendEnvelope: first.transport.sendEnvelope });
+  } else {
+    sender.router.registerConnection({ peerId: "viewer", wireVersion: 1, capabilities: caps,
+      sendEnvelope: envelope => receive(structuredClone(envelope)) });
+    receiver.router.registerConnection({ peerId: "owner", wireVersion: 1, capabilities: caps,
+      sendEnvelope: envelope => send(structuredClone(envelope)) });
   }
-  sender.router.registerConnection({ peerId: "viewer", wireVersion: embedded ? 3 : 1, capabilities: caps,
-    sendEnvelope: embedded ? incoming.sendEnvelope : envelope => receive(structuredClone(envelope)) });
-  receiver.router.registerConnection({ peerId: "owner", wireVersion: embedded ? 3 : 1, capabilities: caps,
-    sendEnvelope: embedded ? first.transport.sendEnvelope : envelope => send(structuredClone(envelope)) });
   receiver.setAgentEventPublisher(remote);
   try {
     receiver.setRendererEventSubscriptions(1, "thread-view", [{
@@ -138,7 +138,9 @@ it.each([false, true])("shares one owner flush across local and renderer subscri
     await drain();
     expect(local).toHaveBeenCalledExactlyOnceWith(text("aλ"), true);
     expect(remote).toHaveBeenCalledExactlyOnceWith({ ...text("aλ"), federationTarget: { scope: "remote", instanceId: "owner" } }, true);
+    expect(graph.legacy).not.toHaveBeenCalled();
   } finally {
+    receiver.setRendererEventSubscriptions(1, "thread-view", []);
     sender.unsubscribeLocalBackendEvents();
     stop();
   }

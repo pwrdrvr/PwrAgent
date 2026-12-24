@@ -2467,7 +2467,8 @@ export class DesktopFederationRuntime {
       this.receivedEventStreams.delete(peerId);
     },
     onEvent: event => {
-      this.publishReceivedBackendEvent(event);
+      // Native transcript deltas have already passed the owner's flush window.
+      this.publishReceivedBackendEvent(event, isStreamingDeltaMethod(event.notification.method));
     },
   });
   private readonly relayedEventSubscriptions = new Map<
