@@ -2,7 +2,7 @@ import { dependency, dependencyMetadata, type dependencySelection } from "@pwrag
 import {
   desktopEntry, entryFields, lensMetadata, queueMetadata, queueOptions, selectedSummary, summaryFields,
 } from "@pwragent/shared/contracts/pwf3-navigation-fields";
-import { configurationFields, selection } from "@pwragent/shared/contracts/pwf3-selected-detail";
+import { configurationFields, runtime as wireCodexEnvironmentRuntime, selection } from "@pwragent/shared/contracts/pwf3-selected-detail";
 import { archivedThread, archiveMetadata, pickerProject, pickerMetadata, collections, detail, scheduleMetadata, type scheduleSelection, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue, SchemaError, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
 import type { DescribeRequest, DescribeResult } from "../../shared/pwf3-navigation";
@@ -286,6 +286,27 @@ export function projectChildSummary(thread: NavigationThreadSummary) {
   return { id: thread.id, source: thread.source, ...summary };
 }
 
+const WIRE_CODEX_ENVIRONMENT_RUNTIME_KEYS = new Set(
+  (() => {
+    const descriptor = wireCodexEnvironmentRuntime.describe();
+    return descriptor.kind === "record" ? descriptor.fields.map((field) => field.name) : [];
+  })(),
+);
+
+// Closed PWF3 wire schemas reject legacy persisted overlay fields (such as
+// `setupEnabled`) and owner-local fields (`shellEnvironment`, `actionOutput`).
+// Project strictly to the fields registered by the wire schema.
+export function projectCodexEnvironmentRuntimeForWire<T extends object>(
+  value: T,
+): Infer<typeof wireCodexEnvironmentRuntime> {
+  const projected: Record<string, unknown> = {};
+  for (const [key, field] of Object.entries(value)) {
+    if (field === undefined || !WIRE_CODEX_ENVIRONMENT_RUNTIME_KEYS.has(key)) continue;
+    projected[key] = field;
+  }
+  return projected as Infer<typeof wireCodexEnvironmentRuntime>;
+}
+
 function navigationFields(thread: NavigationThreadSummary | NavigationRow, shape: object, git: boolean) {
   const fields = new Map<string, unknown>();
   for (const key of Object.keys(shape)) {
@@ -298,8 +319,7 @@ function navigationFields(thread: NavigationThreadSummary | NavigationRow, shape
       const { name, instructionLineCount, instructionsTooLong, updatedAt } = thread.agent;
       fields.set(key, { name, instructionLineCount, instructionsTooLong, updatedAt });
     } else if (key === "codexEnvironmentRuntime" && "codexEnvironmentRuntime" in thread && thread.codexEnvironmentRuntime) {
-      const { shellEnvironment: _env, actionOutput: _output, ...runtime } = thread.codexEnvironmentRuntime;
-      fields.set(key, runtime);
+      fields.set(key, projectCodexEnvironmentRuntimeForWire(thread.codexEnvironmentRuntime));
     } else if (key === "prs" && Array.isArray(value)) {
       fields.set(key, value.map(item => item && typeof item === "object" ? normalizeWirePullRequest(item as Record<string, unknown>) : item));
     } else fields.set(key, value);

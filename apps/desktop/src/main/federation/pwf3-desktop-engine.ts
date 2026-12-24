@@ -1377,7 +1377,7 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
           anchor: request.anchor?.kind === "thread" ? identity(request.anchor.ref)
             : request.anchor && { key: request.anchor.key },
           retainedRange: request.retainedRange,
-          query: request.query,
+          query: wireWorkspaceQuery(request.query),
           consumer: request.consumer,
           backend: request.backend,
           readReason: request.readReason,
@@ -1865,6 +1865,20 @@ type Backend = FederationRemoteBackendClient;
 type Args = ConstructorParameters<typeof FederationRemoteBackendClient>;
 type Input<K extends keyof Backend> = Backend[K] extends (request: infer R, ...args: never[]) => unknown ? R : never;
 const identity = ({ backend, threadId }: ThreadKey) => ({ backend, threadId });
+
+function wireWorkspaceQuery(query: Parameters<Backend["getNavigationQueryPage"]>[0]["query"]) {
+  if (query.kind === "exact") {
+    const { resolveFromOwners: _resolveFromOwners, identities, ...rest } = query;
+    return omitUndefinedFields({ ...rest, identities: identities.map(identity) });
+  }
+  if (query.kind === "children") {
+    return omitUndefinedFields({ ...query, parent: identity(query.parent) });
+  }
+  if (query.kind === "group-members") {
+    return omitUndefinedFields({ ...query, roots: query.roots.map(identity) });
+  }
+  return query;
+}
 
 function composerSettings(request: Input<"startTurn">) {
   const { backend: _backend, threadId: _thread, queueEntryId: _queue, input: _input,

@@ -498,6 +498,39 @@ export class RemoteThreadSummaryCache {
     this.refreshMountedPins(instanceId);
   }
 
+  invalidateOwners(instanceIds: Iterable<string>): void {
+    if (this.disposed) return;
+    const ids = new Set<string>();
+    for (const id of instanceIds) {
+      if (id) ids.add(id);
+    }
+    if (ids.size === 0) return;
+    for (const id of ids) {
+      this.uncertainPinnedMembership.add(id);
+      this.fenceOwner(id);
+      this.expirePeerSnapshot(id);
+      this.provenArchived.delete(id);
+      this.provenSettled.delete(id);
+      this.cancelMountedRefreshWindow(id);
+    }
+    for (const key of this.archivedCache.keys()) {
+      const separator = key.indexOf(":");
+      if (separator > 0 && ids.has(key.slice(0, separator))) {
+        this.archivedCache.delete(key);
+      }
+    }
+    const navigationPeers = this.navigationPeers();
+    this.notifyPeerInterestChanged(
+      new Map(navigationPeers.map((peer) => [peer.target.instanceId, peer])),
+    );
+    for (const peer of navigationPeers) {
+      if (!ids.has(peer.target.instanceId)) continue;
+      if (this.hasMountedDemand(peer.target.instanceId)) {
+        this.refreshPeerSummariesInBackground(peer.target);
+      }
+    }
+  }
+
   private expireOwner(instanceId: string): void {
     this.fenceOwner(instanceId);
     this.expirePeerSnapshot(instanceId);

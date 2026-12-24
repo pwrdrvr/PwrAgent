@@ -23,13 +23,32 @@ export interface ExtractedMainProcessError {
   message: string;
   code?: string;
   stack?: string;
+  diskFullCause?: boolean;
 }
 
 function safeReadString(value: unknown, maxChars: number): string | undefined {
-  if (typeof value !== "string") return undefined;
-  const trimmed = value.trim();
-  if (!trimmed) return undefined;
-  return trimmed.length <= maxChars ? trimmed : `${trimmed.slice(0, maxChars - 1)}…`;
+  if (typeof value !== "string" || value.length === 0) return undefined;
+  // Bound scanning/slicing so multi-MB error payloads stay O(maxChars) in CPU and memory.
+  if (value.length <= maxChars * 2) {
+    const trimmed = value.trim();
+    if (!trimmed) return undefined;
+    return trimmed.length <= maxChars ? trimmed : `${trimmed.slice(0, maxChars - 1)}…`;
+  }
+  const scanLimit = Math.min(value.length, maxChars * 4);
+  let start = 0;
+  while (start < scanLimit && value.charCodeAt(start) <= 32) {
+    start += 1;
+  }
+  if (start >= scanLimit) return undefined;
+  const end = Math.min(value.length, start + maxChars + 1);
+  const window = value.slice(start, end);
+  if (end === value.length) {
+    const trimmed = window.trimEnd();
+    if (!trimmed) return undefined;
+    return trimmed.length <= maxChars ? trimmed : `${trimmed.slice(0, maxChars - 1)}…`;
+  }
+  const prefix = window.slice(0, maxChars - 1).trimEnd();
+  return prefix ? `${prefix}…` : undefined;
 }
 
 function readErrorCode(value: unknown, depth = 0): string | undefined {
@@ -47,6 +66,23 @@ function readErrorCode(value: unknown, depth = 0): string | undefined {
   return undefined;
 }
 
+function hasDiskFullCauseMessage(value: unknown, depth = 0): boolean {
+  if (depth > 3 || !value || typeof value !== "object") return false;
+  try {
+    const record = value as { message?: unknown; cause?: unknown };
+    if (depth > 0) {
+      const message = safeReadString(record.message, MAX_MESSAGE_CHARS);
+      if (message && DISK_FULL_PATTERN.test(message)) return true;
+    }
+    if (record.cause !== undefined && record.cause !== value) {
+      return hasDiskFullCauseMessage(record.cause, depth + 1);
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 export function extractMainProcessError(error: unknown): ExtractedMainProcessError {
   try {
     if (error instanceof Error) {
@@ -54,11 +90,13 @@ export function extractMainProcessError(error: unknown): ExtractedMainProcessErr
       const message = safeReadString(error.message, MAX_MESSAGE_CHARS) ?? name;
       const code = readErrorCode(error);
       const stack = safeReadString(error.stack, MAX_STACK_CHARS);
+      const diskFullCause = hasDiskFullCauseMessage(error);
       return {
         name,
         message,
         ...(code ? { code } : {}),
         ...(stack ? { stack } : {}),
+        ...(diskFullCause ? { diskFullCause: true } : {}),
       };
     }
     if (error && typeof error === "object") {
@@ -67,11 +105,13 @@ export function extractMainProcessError(error: unknown): ExtractedMainProcessErr
       const message = safeReadString(record.message, MAX_MESSAGE_CHARS) ?? safeStringify(error);
       const code = readErrorCode(error);
       const stack = safeReadString(record.stack, MAX_STACK_CHARS);
+      const diskFullCause = hasDiskFullCauseMessage(error);
       return {
         name,
         message,
         ...(code ? { code } : {}),
         ...(stack ? { stack } : {}),
+        ...(diskFullCause ? { diskFullCause: true } : {}),
       };
     }
     return {
@@ -104,7 +144,7 @@ export function classifyMainProcessError(
   if (details.code && DISK_FULL_CODES.has(details.code.toUpperCase())) {
     return "disk-full";
   }
-  if (DISK_FULL_PATTERN.test(details.message)) {
+  if (details.diskFullCause || DISK_FULL_PATTERN.test(details.message)) {
     return "disk-full";
   }
   return "unexpected";
@@ -194,6 +234,22 @@ export class MainProcessErrorReporter {
       }
       const fingerprint = fingerprintMainProcessError(kind, details);
       const now = this.now();
+      // Drop expired timestamps and any future-dated entries left behind by a
+      // wall-clock rollback before evaluating cooldown/window gates so backward
+      // clock jumps never leave stale future timestamps or mute error toasts.
+      while (
+        this.emittedTimestamps.length > 0
+        && this.emittedTimestamps[this.emittedTimestamps.length - 1]! > now
+      ) {
+        this.emittedTimestamps.pop();
+      }
+      while (
+        this.emittedTimestamps.length > 0
+        && now - this.emittedTimestamps[0]! >= this.windowMs
+      ) {
+        this.emittedTimestamps.shift();
+      }
+
       const existing = this.fingerprints.get(fingerprint);
       const count = (existing?.count ?? 0) + 1;
       // Refresh LRU position.
@@ -210,12 +266,6 @@ export class MainProcessErrorReporter {
         return undefined;
       }
 
-      while (
-        this.emittedTimestamps.length > 0
-        && now - this.emittedTimestamps[0]! >= this.windowMs
-      ) {
-        this.emittedTimestamps.shift();
-      }
       if (this.emittedTimestamps.length >= this.maxEventsPerWindow) {
         this.fingerprints.set(fingerprint, {
           count,

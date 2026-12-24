@@ -5857,7 +5857,14 @@ export class DesktopFederationRuntime {
     return FederationCoordinator.bind({
       preferred: this.preferredEngine && (() => this.preferredEngine?.(target)),
       client: () => {
-        if (this.application?.client) return this.application.client(target.instanceId);
+        if (this.application?.client) {
+          try {
+            const client = this.application.client(target.instanceId);
+            if (client) return client;
+          } catch (error) {
+            if (!(error instanceof CommandError)) throw error;
+          }
+        }
         const navigation = this.nativeReader(target);
         return navigation && { navigation, peer: target.instanceId };
       },
@@ -8711,6 +8718,34 @@ export class DesktopFederationRuntime {
     this.pendingTerminalRecovery.delete(key);
   }
 
+  private batchedRelayedCacheInvalidations?: Set<FederationInstanceId>;
+
+  private withBatchedRelayedCacheInvalidation(run: () => void): void {
+    if (this.batchedRelayedCacheInvalidations) {
+      run();
+      return;
+    }
+    const pending = new Set<FederationInstanceId>();
+    this.batchedRelayedCacheInvalidations = pending;
+    try {
+      run();
+    } finally {
+      this.batchedRelayedCacheInvalidations = undefined;
+      if (pending.size > 0 && this.remoteThreadSummaryCache) {
+        if (
+          pending.size > 1
+          && typeof this.remoteThreadSummaryCache.invalidateOwners === "function"
+        ) {
+          this.remoteThreadSummaryCache.invalidateOwners(pending);
+        } else {
+          for (const peerId of pending) {
+            this.remoteThreadSummaryCache.invalidate(peerId);
+          }
+        }
+      }
+    }
+  }
+
   private disconnectRelayedPeer(peerId: FederationInstanceId, reason?: string): void {
     for (const [key, pending] of this.pendingTerminalRecovery) {
       if (pending.peer === peerId) this.dropTerminalRecovery(key);
@@ -8720,7 +8755,11 @@ export class DesktopFederationRuntime {
     this.clearNativeWatches(peerId);
     this.desiredEventStreams.delete(peerId);
     this.sentNavigationSubscriptions.delete(peerId);
-    this.remoteThreadSummaryCache?.invalidate(peerId);
+    if (this.batchedRelayedCacheInvalidations) {
+      this.batchedRelayedCacheInvalidations.add(peerId);
+    } else {
+      this.remoteThreadSummaryCache?.invalidate(peerId);
+    }
     this.services?.disconnect(peerId);
     this.serviceForwarder.disconnectPeer(peerId);
     const error = reason
@@ -8766,6 +8805,7 @@ export class DesktopFederationRuntime {
       }
     }
     const rerouted: string[] = [];
+    const disconnectedPeers: FederationInstanceId[] = [];
     const transitions: Array<{
       peerId: FederationInstanceId;
       status: "revoked" | "disconnected";
@@ -8839,9 +8879,24 @@ export class DesktopFederationRuntime {
       if (peer.status === "connected") {
         this.ptyService?.notifyPeerDisconnected(peerId);
       }
-      this.disconnectRelayedPeer(peerId, reason);
+      disconnectedPeers.push(peerId);
       transitions.push({ peerId, status: nextStatus });
     }
+    // Refresh grants and disconnect/retire relayed peers only after every
+    // affected peer in remotePeerDirectory has been transitioned so synchronous
+    // listeners never observe a partial snapshot or trigger O(N^2) rescans.
+    if (directoryChanged) {
+      this.application?.refreshNative();
+      this.connectBridge.refresh();
+    }
+    this.withBatchedRelayedCacheInvalidation(() => {
+      for (const peerId of disconnectedPeers) {
+        this.disconnectRelayedPeer(peerId, reason);
+      }
+      if (directoryChanged) {
+        for (const id of rerouted) this.retireRelayedRoute(id);
+      }
+    });
     for (const [peerId, rpc] of this.rpcByPeer) {
       if (this.router?.getConnection(peerId)) continue;
       const route = this.remotePeerRoutes.get(peerId);
@@ -8854,13 +8909,7 @@ export class DesktopFederationRuntime {
       getDesktopNavigationQueryPool().cancelOwner({ scope: "remote", instanceId: peerId }, error);
       void this.filePushReceiver?.disconnect(peerId).catch((err) => log.warn("Unable to suspend incoming blobs", { error: err }));
     }
-    // Publish only after every affected peer in remotePeerDirectory has been
-    // transitioned so synchronous listeners (such as the application menu)
-    // never observe a partial snapshot where later peers still read connected.
     if (directoryChanged) {
-      this.application?.refreshNative();
-      this.connectBridge.refresh();
-      for (const id of rerouted) this.retireRelayedRoute(id);
       this.restoreSubscriptions(rerouted);
     }
     const published = new Set<FederationInstanceId>();
@@ -10069,13 +10118,33 @@ export class DesktopFederationRuntime {
 
     // Disconnect or retire relayed peers only after the complete directory
     // snapshot is installed so invalidation listeners never observe a
-    // half-rebuilt map.
-    for (const peerId of retiredRelayedRoutes) {
-      this.retireRelayedRoute(peerId);
+    // half-rebuilt map and batch invalidations avoid O(N^2) subscription rescans.
+    const withdrawnRelayedPeers: FederationInstanceId[] = [];
+    for (const peerId of previousPeers.keys()) {
+      changedProxyPeerIds.add(peerId);
+      directoryChanged = true;
+      if (this.router?.getConnection(peerId)) continue;
+      const previousPeer = previousPeers.get(peerId);
+      if (previousPeer?.status === "connected") {
+        this.recordRecentPeerDisconnect(peerId, {
+          direct: false,
+          lastConnectedAt: previousPeer.lastConnectedAt,
+        });
+        this.ptyService?.notifyPeerDisconnected(peerId);
+      }
+      withdrawnRelayedPeers.push(peerId);
     }
-    for (const { peerId, reason } of disconnectedRelayedPeers) {
-      this.disconnectRelayedPeer(peerId, reason);
-    }
+    this.withBatchedRelayedCacheInvalidation(() => {
+      for (const peerId of retiredRelayedRoutes) {
+        this.retireRelayedRoute(peerId);
+      }
+      for (const { peerId, reason } of disconnectedRelayedPeers) {
+        this.disconnectRelayedPeer(peerId, reason);
+      }
+      for (const peerId of withdrawnRelayedPeers) {
+        this.disconnectRelayedPeer(peerId, options.disconnectReason);
+      }
+    });
 
     // Publish only after the complete snapshot is installed. Status listeners
     // synchronously read visiblePeers() (the application menu is one of them),
@@ -10096,19 +10165,7 @@ export class DesktopFederationRuntime {
         labelsChanged = true;
       }
     }
-    for (const peerId of previousPeers.keys()) {
-      changedProxyPeerIds.add(peerId);
-      directoryChanged = true;
-      if (this.router?.getConnection(peerId)) continue;
-      const previousPeer = previousPeers.get(peerId);
-      if (previousPeer?.status === "connected") {
-        this.recordRecentPeerDisconnect(peerId, {
-          direct: false,
-          lastConnectedAt: previousPeer.lastConnectedAt,
-        });
-        this.ptyService?.notifyPeerDisconnected(peerId);
-      }
-      this.disconnectRelayedPeer(peerId, options.disconnectReason);
+    for (const peerId of withdrawnRelayedPeers) {
       this.publishPeerStatus(
         peerId,
         this.isPeerLocallyRevoked(peerId, storedById) ? "revoked" : "disconnected",
@@ -11102,18 +11159,25 @@ export class DesktopFederationRuntime {
     this.syncNativeWatches(peer, wanted, true);
   }
 
-  private syncNativeWatches(peer: string, wanted: ReadonlySet<string>, control: boolean) {
-    let client: DesktopNativeClient | undefined;
-    try {
-      client = this.application?.client(peer);
-    } catch (error) {
-      if (error instanceof CommandError) {
-        this.clearNativeWatches(peer);
-        return;
+  private syncNativeWatches(
+    peer: string,
+    wanted: ReadonlySet<string>,
+    control: boolean,
+    existingClient?: DesktopNativeClient,
+  ) {
+    let client = existingClient;
+    if (!client) {
+      try {
+        client = this.application?.client(peer);
+      } catch (error) {
+        if (error instanceof CommandError) {
+          this.clearNativeWatches(peer);
+          return;
+        }
+        throw error;
       }
-      throw error;
     }
-    if (!client || client.threadsVersion < 5) return;
+    if (!client || client.threadsVersion < 5 || client.sessionSignal?.aborted) return;
     const watches = this.nativeWatches.get(peer) ?? new Map<OwnerEvent["interest"], {
       signal?: AbortSignal; suspend(): void;
     }>();
@@ -11214,8 +11278,12 @@ export class DesktopFederationRuntime {
       throw error;
     }
     if (native) {
+      if (native.sessionSignal?.aborted) {
+        this.clearNativeWatches(sourceInstanceId);
+        return;
+      }
       if (subscription.eventClasses.has("navigation")) this.sentNavigationSubscriptions.add(sourceInstanceId);
-      this.syncNativeWatches(sourceInstanceId, subscription.eventClasses, false);
+      this.syncNativeWatches(sourceInstanceId, subscription.eventClasses, false, native);
       this.nativeEventSubscriptions.sync(sourceInstanceId, native, {
         eventClasses: subscription.eventClasses,
         threadSelection: selectionForEventClass(subscription, "transcript"),
