@@ -436,7 +436,7 @@ it("refuses a provider that cannot see images before any thread exists", async (
   expect(note(page, form)).toBe("1 image");
   expect(net.studio.created).toEqual([]);
   // It can also change between the paste and Start.
-  net.studio.blind.add("codex");
+  net.studio.blind.add("sees");
   start(page).click();
   await vi.waitFor(() => expect(note(page, form)).toContain("can’t read images"));
   expect(net.studio.created).toEqual([]);
