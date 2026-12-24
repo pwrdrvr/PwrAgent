@@ -299,7 +299,7 @@ import {
   type DesktopConfigWriteGuard,
   type DesktopSettingsConfig,
 } from "./desktop-config";
-import { factoryDecisionBinding } from "./factory-project-automation";
+import { factoryDecisionBinding, type FactorySetupFleetScope } from "./factory-project-automation";
 import { DesktopConfigStore } from "./config-store/desktop-config-store";
 import type { ConfigUpdateResult } from "./config-store/desktop-config-store";
 import {
@@ -3265,9 +3265,10 @@ export class DesktopSettingsService {
     operatorTracking?: boolean,
     expectedDecisionRevision?: string,
     operatorGrants?: readonly import("@pwragent/shared/setup-proposal").FactorySetupGrant[],
+    fleetScope?: FactorySetupFleetScope,
   ) {
     const saved = await this.writeConfigPatchUnheld({ factory: { projectWorkflow } }, undefined, {
-      expectedFactoryRevision, operatorTracking, expectedDecisionRevision, operatorGrants,
+      expectedFactoryRevision, operatorTracking, expectedDecisionRevision, operatorGrants, fleetScope,
     });
     return saved.values.factory.workflowLibrary ?? { workflows: [], snippets: [], assignments: {} };
   }

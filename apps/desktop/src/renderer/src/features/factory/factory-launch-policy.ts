@@ -48,9 +48,11 @@ export function launchDraft(saved: FactoryProjectSetupSnapshot): LaunchDraft {
 export function changeLaunchModel(draft: LaunchDraft, role: FactoryProjectModelRole, value: string): LaunchDraft {
   const models = { ...draft.automation.models, [role]: value };
   if (!value) delete models[role];
+  const modelOptions = { ...draft.automation.modelOptions };
+  if (draft.automation.models[role] !== value) delete modelOptions[role];
   return {
     ...draft, turn: "", jev: "", attest: false,
-    automation: { ...draft.automation, models, turnMaxUsd: undefined, jevMaxUsd: undefined },
+    automation: { ...draft.automation, models, modelOptions, turnMaxUsd: undefined, jevMaxUsd: undefined },
   };
 }
 

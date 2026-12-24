@@ -141,9 +141,9 @@ async function harness(toml = jevModels() + accounts + project()) {
   const spent = () => factorySpentTodayUsd(new SqliteFactoryLaunchSpendStore(db), key, Date.now());
   const engine = createFactorySetupReconciler({
     readRegisteredPolicy, environment, head: async () => head, skills: async () => [],
-    async save({ assignment, revision, grants, decisionRevision, preserveTracking }) {
+    async save({ assignment, revision, grants, decisionRevision, preserveTracking, fleetScope }) {
       await store.write({ factory: { projectWorkflow: { projectKey: key, assignment } } }, ["factory"], {
-        expectedFactoryRevision: revision, operatorGrants: grants, expectedDecisionRevision: decisionRevision,
+        expectedFactoryRevision: revision, fleetScope, operatorGrants: grants, expectedDecisionRevision: decisionRevision,
         operatorTracking: preserveTracking,
       });
     },

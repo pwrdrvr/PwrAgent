@@ -1,4 +1,7 @@
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
+import { codexProviderIdOfModel } from "@pwragent/shared/codex-model-providers";
+import { reasoningEffortsForModel } from "@pwragent/shared/model-defaults";
+import { capableCodingModel, factoryCodingAccountRef } from "./factory-selection-policy";
 import { factoryFleetSpendLimit } from "@pwragent/owner-core/factory-fleet";
 import type { ParsedFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
@@ -6,7 +9,7 @@ import {
   allFactoryWorkflows, BUILTIN_PR_EARLY_WORKFLOW_ID, FACTORY_LAUNCH_REQUEST_CEILINGS,
   factoryOpenPrAuthority, normalizeWorkflowSteps,
   resolveEffectiveProjectWorkflow, resolveFactoryProjectAutomation, resolvePromptSnippet,
-  type FactoryProjectAutomation, type FactoryProjectSetupRequest, type FactoryProjectSetupSnapshot,
+  type FactoryModelSelection, type FactoryProjectAutomation, type FactoryProjectSetupRequest, type FactoryProjectSetupSnapshot,
   type FactoryProjectWorkflowAssignment, type FactoryWorkflowLibrarySnapshot,
 } from "@pwragent/shared/factory-workflow";
 import { OPENAI_FACTORY_DECISION_MAX_USD } from "@pwragent/shared/factory-landing-risk";
@@ -18,7 +21,7 @@ import { isFactoryProjectTracked } from "./factory-local-authority";
 
 type Setup = FactoryProjectSetupSnapshot;
 type Assignment = FactoryProjectWorkflowAssignment;
-type Plan = Setup["plan"];
+type Plan = Setup["plan"] & { invalidChoices?: string[] };
 
 export interface FactorySetupOrigin {
   host: string;
@@ -38,7 +41,8 @@ export interface FactorySetupEnvironment {
   localThreadRefs: string[];
   config: FactorySetupConfig;
   localOnly: boolean;
-  modelPlan(models: FactoryProjectAutomation["models"]): Plan;
+  modelChoices?(): ReturnType<typeof factoryModelChoices>;
+  modelPlan(models: FactoryModelSelection["models"], options?: FactoryModelSelection["modelOptions"]): Plan;
 }
 
 export interface FactorySetupOwnerPorts {
@@ -49,44 +53,127 @@ export interface FactorySetupOwnerPorts {
   ): Promise<FactoryWorkflowLibrarySnapshot>;
 }
 
-/** No probe, credentials, provider fallback, or machine-specific account data on the wire. */
+type Catalog = readonly (Pick<BackendSummary, "kind" | "account" | "launchpadOptions" | "available" | "discoveryPending">
+  & { codexOpenAiProviderEnabled?: boolean; capabilities?: Pick<BackendSummary["capabilities"], "reviewRunner"> })[];
+type Decision = { model: string; accountRevision: string };
+
+const claudeSessionRequirement = "Claude requires an existing idle first-party session on the implementing thread with a verified account, plan, matching context and no background work.";
+
+/** Only return unambiguous owner-advertised routes. No provider call, raw account ID or credentials. */
+export function factoryModelChoices(backends: Catalog, decisions: readonly (Decision | undefined)[]) {
+  const coding = [];
+  const counts = new Map<string, number>();
+  for (const backend of backends) {
+    for (const { id } of backend.launchpadOptions?.models ?? []) counts.set(id, (counts.get(id) ?? 0) + 1);
+  }
+  for (const backend of backends) {
+    const { kind, available, discoveryPending, launchpadOptions, account, capabilities } = backend;
+    const accountRef = factoryCodingAccountRef(backend);
+    if (!available || discoveryPending || backend.codexOpenAiProviderEnabled === false || !accountRef || !account?.planType) continue;
+    for (const model of launchpadOptions?.models ?? []) {
+      const { id } = model;
+      if (model.providerId || counts.get(id) !== 1 || !capableCodingModel(id) || id.length > 128 || codexProviderIdOfModel(id)) continue;
+      coding.push({
+        model: id, backend: kind, plan: account.planType, accountRef,
+        ...(kind === "claude" ? { sessionRequirement: claudeSessionRequirement } : {}),
+        roles: ["investigation", "repair", "fallback",
+          ...(kind === "codex" && capabilities?.reviewRunner !== false) || (kind.startsWith("acp:") && capabilities?.reviewRunner) ? ["review"] : []],
+        reasoningEfforts: model.supportsReasoning ? reasoningEffortsForModel(launchpadOptions, model) : [],
+        ...(model.contextWindow ? { contextWindow: model.contextWindow } : {}),
+      });
+    }
+  }
+  return {
+    coding,
+    holds: backends.some((backend) => backend.kind === "claude" && (!backend.account?.accountId || !backend.account.planType))
+      ? [claudeSessionRequirement] : [],
+    decision: decisions.flatMap((item) => item?.accountRevision ? [{
+      model: item.model, provider: item.model === OPENAI_DECISIONS_MODEL ? "OpenAI" : "Jev", accountRef: item.accountRevision,
+    }] : []),
+  };
+}
+
 export function factoryModelPlan(
-  models: FactoryProjectAutomation["models"],
-  backends: readonly Pick<BackendSummary, "kind" | "account" | "launchpadOptions" | "available" | "discoveryPending">[],
-  decision?: { model: string; accountRevision: string },
+  models: FactoryModelSelection["models"], backends: Catalog, decision?: Decision,
+  modelOptions?: FactoryModelSelection["modelOptions"],
+): Plan {
+  return factorySetupModelCatalog(backends, [decision]).modelPlan(models, modelOptions);
+}
+
+/** Each owner read gets a new index. Never reuse account evidence across inspections. */
+export function factorySetupModelCatalog(backends: Catalog, decisions: readonly (Decision | undefined)[]) {
+  const choices = factoryModelChoices(backends, decisions);
+  const coding = new Map(choices.coding.map((choice) => [choice.model, choice]));
+  return {
+    modelChoices: () => choices,
+    modelPlan: (models: FactoryModelSelection["models"], options?: FactoryModelSelection["modelOptions"]) =>
+      evaluateModelPlan(models, choices.decision, coding, options),
+  };
+}
+
+type Choices = ReturnType<typeof factoryModelChoices>;
+
+function evaluateModelPlan(
+  models: FactoryModelSelection["models"], decisions: Choices["decision"],
+  coding: ReadonlyMap<string, Choices["coding"][number]>, modelOptions?: FactoryModelSelection["modelOptions"],
 ): Plan {
   const summaries: string[] = [];
   const holds: string[] = [];
+  const invalidChoices: string[] = [];
+  function invalid(reason: string) {
+    holds.push(reason);
+    invalidChoices.push(reason);
+  }
   const bindings = modelRoles.map((role) => {
     const id = models[role];
+    const ref = modelOptions?.[role]?.accountRef;
     if (!id) {
-      if (role !== "fallback") holds.push(`Select an explicit ${role} model.`);
+      if (role !== "fallback" || modelOptions?.[role]) holds.push(`Select an explicit ${role} model.`);
       return [role];
     }
     if (role === "decision") {
-      const provider = id === OPENAI_DECISIONS_MODEL ? "OpenAI" : "Jev";
-      summaries.push(`Decision · ${provider} / ${id}`);
-      if (!decision?.accountRevision || decision.model !== id) {
-        holds.push("Select the configured decision model and a named provider account.");
+      const route = decisions.find((item) => item.model === id);
+      if (!route || (ref && route.accountRef !== ref)) {
+        invalid("Select the configured decision model and a named provider account.");
         return [role, id];
       }
-      return [role, provider, id, decision.accountRevision];
+      summaries.push(`Decision · ${route.provider} / ${id} (${route.accountRef.slice(0, 8)})`);
+      return [role, route.provider, id, route.accountRef, ...ref ? [ref] : []];
     }
-    const candidates = backends.flatMap((backend) =>
-      (backend.launchpadOptions?.models ?? []).filter((model) => model.id === id).map((model) => ({ backend, model })));
-    const resolved = candidates.length === 1 ? candidates[0] : undefined;
-    const backend = resolved?.backend;
-    const account = backend?.account;
-    if (!backend?.available || backend.discoveryPending || resolved?.model.providerId
-      || !account?.accountId?.trim() || !account.planType?.trim()) {
-      holds.push(`Cannot verify a unique provider, account and plan for ${role} (${id}).`);
+    const route = coding.get(id);
+    if (!route || (ref && ref !== route.accountRef)) {
+      invalid(`Cannot verify a unique provider, account and plan for ${role} (${id}).`);
       return [role, id];
     }
-    const identity = setupDigest([backend.kind, account.type, account.accountId, account.planType]);
-    summaries.push(`${role} · ${backend.kind} / ${id} · ${account.planType} (${identity.slice(0, 8)})`);
-    return [role, id, identity];
+    if (!route.roles.includes(role)) invalid(`Independent review is unavailable for ${route.backend} (${id}).`);
+    const { reasoningEffort, contextWindow } = modelOptions?.[role] ?? {};
+    if (reasoningEffort && !route.reasoningEfforts.includes(reasoningEffort)) invalid(`Unsupported ${role} effort for ${id}.`);
+    if (contextWindow && contextWindow !== route.contextWindow) invalid(`Unsupported ${role} context window for ${id}.`);
+    if (route.sessionRequirement && !summaries.includes(route.sessionRequirement)) summaries.push(route.sessionRequirement);
+    const details = [reasoningEffort, contextWindow && `${contextWindow} tokens`].filter(Boolean).join(" · ");
+    summaries.push(`${role} · ${route.backend} / ${id} · ${route.plan} (${route.accountRef.slice(0, 8)})${details ? " · " + details : ""}`);
+    return [role, id, route.accountRef, ...ref ? [ref] : [], ...reasoningEffort || contextWindow ? [reasoningEffort, contextWindow] : []];
   });
-  return { digest: setupDigest(bindings), summaries, holds };
+  return { digest: setupDigest(bindings), summaries, holds, ...invalidChoices.length ? { invalidChoices } : {} };
+}
+
+/** A role patch never resets another model or silently moves its account binding. */
+export function selectFactoryModels(current: FactoryProjectAutomation, patch: FactoryModelSelection, env: FactorySetupEnvironment) {
+  const models = { ...current.models };
+  const modelOptions = { ...current.modelOptions };
+  for (const role of modelRoles) {
+    const id = patch.models[role];
+    if (!id && !patch.modelOptions?.[role]) continue;
+    if (!id) throw new Error(`Supply the ${role} model with its options.`);
+    if (id !== models[role]) delete modelOptions[role];
+    models[role] = id;
+    const options = patch.modelOptions?.[role];
+    if (options) Object.assign(modelOptions, { [role]: { ...modelOptions[role], ...options } });
+  }
+  const plan = env.modelPlan(models, modelOptions);
+  const issue = plan.invalidChoices?.[0];
+  if (issue) throw new Error(issue);
+  return { ...current, models, ...Object.keys(modelOptions).length ? { modelOptions } : { modelOptions: undefined } };
 }
 
 export function setupRevision(key: string, env: FactorySetupEnvironment, { policy }: ParsedFactoryPolicy) {
@@ -99,7 +186,8 @@ function currentDecisionCalls(assignment: Assignment | undefined, env: Pick<Fact
   const approval = assignment?.decisionCalls;
   const model = assignment?.automation?.models.decision;
   const revision = model && env.decisionRevision?.(model);
-  if (!approval || !model || !revision || !isSpendAmount(approval.maxUsd)
+  const accountRef = assignment?.automation?.modelOptions?.decision?.accountRef;
+  if (!approval || !model || !revision || (accountRef && accountRef !== revision) || !isSpendAmount(approval.maxUsd)
     || (model === OPENAI_DECISIONS_MODEL && approval.maxUsd !== OPENAI_FACTORY_DECISION_MAX_USD)
     || factoryDecisionCallDigest(model, revision, approval.maxUsd) !== approval.planDigest) return undefined;
   return approval;
@@ -153,7 +241,8 @@ export function projectSetupSnapshot(
   const current = library.assignments[projectKey];
   const tracked = proposed?.tracked ?? isFactoryProjectTracked(projectKey, config);
   const selected = proposed?.assignment ?? current ?? { workflowId: BUILTIN_PR_EARLY_WORKFLOW_ID };
-  const plan = env.modelPlan(resolveFactoryProjectAutomation(selected).models);
+  const selection = resolveFactoryProjectAutomation(selected);
+  const plan = env.modelPlan(selection.models, selection.modelOptions);
   // An Agent editing only the workflow cannot erase approvals during a temporary discovery outage.
   // Runtime eligibility is still checked against the current model plan below.
   const assignment = proposed?.preserveAutomation

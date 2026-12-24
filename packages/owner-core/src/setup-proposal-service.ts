@@ -63,7 +63,7 @@ export interface SetupPorts {
     proposal: SetupProposal, authorize: () => void, revalidate: () => Promise<void>,
   ): Promise<SetupThread>;
   inspect(thread: SetupThread, project: string): Promise<Candidate | null>;
-  plan(project: string): Promise<FactorySetupPlan>;
+  plan(project: string, preferences?: FactorySetupPlan["preferences"]): Promise<FactorySetupPlan>;
   apply(
     plan: FactorySetupPlan, grants: readonly FactorySetupGrant[], authorize: () => Promise<void>, spending?: FactorySpendingApproval,
   ): Promise<FactorySetupOutcome>;
@@ -274,12 +274,12 @@ export function createSetupProposalService(ports: SetupPorts): {
     return p;
   }
 
-  async function prepare(caller: SetupCaller, project: string, previous?: SetupRecord): Promise<SetupRecord> {
+  async function prepare(caller: SetupCaller, project: string, previous?: SetupRecord, preferences = previous?.proposal.plan.preferences): Promise<SetupRecord> {
     const origin = identity(caller);
     const owner = requireOwner(previous);
     if (!project.startsWith("directory:") || !isAbsolute(project.slice(10)) || project.length > 512
       || !ports.origin(origin, project, caller.turnId)) throw new Error("Select an exact linked local project.");
-    const plan = jsonPlan(await ports.plan(project));
+    const plan = jsonPlan(await ports.plan(project, preferences));
     checkPlan(plan, project);
     let candidate: Candidate | null = null;
     let unusable: SetupWorkerUnusable | undefined;
@@ -312,7 +312,7 @@ export function createSetupProposalService(ports: SetupPorts): {
     };
   }
 
-  async function request(caller: SetupCaller, project: string) {
+  async function request(caller: SetupCaller, project: string, preferences?: FactorySetupPlan["preferences"]) {
     const origin = identity(caller);
     requireOwner();
     if (!ports.origin(origin, project, caller.turnId)) throw new Error("Unknown setup origin.");
@@ -320,12 +320,15 @@ export function createSetupProposalService(ports: SetupPorts): {
       const last = store.latest(origin, project, caller.turnId);
       if (last && (open(last.proposal) || last.proposal.status === "applying" || last.turnId === caller.turnId)) {
         requireOwner(last);
+        if (!isDeepStrictEqual(last.proposal.plan.preferences, preferences)) {
+          throw new Error("A different proposal already exists. Review it before requesting changed settings.");
+        }
         return observed(last);
       }
     };
     const prior = existing();
     if (prior) return prior;
-    const record = await prepare(caller, project);
+    const record = await prepare(caller, project, undefined, preferences);
     const raced = existing();
     if (raced) return raced;
     try {
@@ -390,8 +393,9 @@ export function createSetupProposalService(ports: SetupPorts): {
     const grants = [...approvableSetupGrants(p.plan), ...offeredSetupGrants(p.plan)].filter(grant =>
       input.grants.includes(grant) && !p.plan.prerequisites.some(blocker => blocker.grant === grant));
     if (!grants.length && (p.plan.requiredGrants.length || setupNeedsInput(p.plan))) throw new Error("Select at least one unblocked grant.");
-    const { dailyUsd, decisionMaxUsd } = input.spending ?? {};
-    const spending = dailyUsd === undefined && decisionMaxUsd === undefined ? undefined : {
+    const { dailyUsd, decisionMaxUsd, turnMaxUsd } = input.spending ?? {};
+    const spending = dailyUsd === undefined && decisionMaxUsd === undefined && turnMaxUsd === undefined ? undefined : {
+      ...(turnMaxUsd === undefined ? {} : { turnMaxUsd }),
       ...(dailyUsd === undefined ? {} : { dailyUsd }), ...(decisionMaxUsd === undefined ? {} : { decisionMaxUsd }),
     };
     // Refuse before claiming the proposal, so a mistyped amount leaves it open.
@@ -451,13 +455,13 @@ export function createSetupProposalService(ports: SetupPorts): {
     let result: Partial<SetupProposal>;
     try {
       current();
-      if (!isDeepStrictEqual(jsonPlan(await ports.plan(project)), p.plan)) throw new Stale();
+      if (!isDeepStrictEqual(jsonPlan(await ports.plan(project, p.plan.preferences)), p.plan)) throw new Stale();
       if (grants.length && !p.agent) {
         await reviewedWorker();
         current();
         const created = await ports.create(p.origin, project, record.turnId, p, current, async () => {
           current();
-          if (!isDeepStrictEqual(jsonPlan(await ports.plan(project)), p.plan)) throw new Stale();
+          if (!isDeepStrictEqual(jsonPlan(await ports.plan(project, p.plan.preferences)), p.plan)) throw new Stale();
           if (p.worker) await reviewedWorker();
         });
         if (same(created, p.origin)) throw new Stale();
@@ -501,8 +505,8 @@ export function createSetupProposalService(ports: SetupPorts): {
           || !caller.turnId || !ports.origin(p.origin, p.plan.projectKey, caller.turnId)) return;
         publish(record, { ...p, selfApprovalRefused: true });
       },
-      async discover(caller, project) {
-        const { agent, plan, worker } = (await prepare(caller, project)).proposal;
+      async discover(caller, project, preferences) {
+        const { agent, plan, worker } = (await prepare(caller, project, undefined, preferences)).proposal;
         return { agent, plan, ...(worker ? { worker } : {}) };
       },
       request,

@@ -29,6 +29,7 @@ import { createDesktopFactoryFleet } from "../../factory/factory-fleet-wiring";
 import { createFactoryHeldWork } from "../../factory/factory-held-work";
 import { factoryLaunchAuthority } from "../../factory/factory-launch-authority";
 import { createFactoryRemoteDispatch } from "../../factory/factory-peer-dispatch";
+import type { FactoryModelOptions } from "@pwragent/shared/factory-workflow";
 import { factoryModelPlan, operatorProjectSetup, type FactorySetupOwnerPorts } from "../../factory/factory-project-setup";
 import {
   FederationRemoteBackendClient,
@@ -37,7 +38,7 @@ import {
 } from "../../federation/federation-backend-bridge";
 import { FederationRpcEndpoint } from "../../federation/federation-rpc";
 import { DesktopConfigStore } from "../../settings/config-store/desktop-config-store";
-import { factoryDecisionBinding } from "../../settings/factory-project-automation";
+import { factoryDecisionBinding, type FactorySetupFleetScope } from "../../settings/factory-project-automation";
 import { StateDb } from "../../state/state-db";
 import { DurableConfigSnapshotStore } from "../../storage/durable-config-snapshot-store";
 
@@ -131,10 +132,10 @@ export function createFleetMachines(root: string, specs: readonly MachineSpec[])
     writeFileSync(configPath, ACCOUNT);
     let config = open();
     const binding = () => factoryDecisionBinding(false, config.read("models"), config.read("apiKeys").keys);
-    const modelPlan = (choices: Partial<typeof MODELS>) => factoryModelPlan(choices, [{
+    const modelPlan = (choices: Partial<typeof MODELS>, options?: FactoryModelOptions) => factoryModelPlan(choices, [{
       kind: "codex", available: true, account: { accountId: "fixture", planType: "test" },
-      launchpadOptions: { models: [{ id: "gpt-6.1-terra", reasoningEfforts: ["medium"] }] },
-    }], binding());
+      launchpadOptions: { models: [{ id: "gpt-6.1-terra", supportsReasoning: true, reasoningEfforts: ["medium"] }] },
+    }], binding(), options);
     // The operator confirmed costs once, for another project on this machine.
     const costs = `
 [[factory.projects]]
@@ -153,7 +154,8 @@ investigation_model = "gpt-6.1-terra"
 review_model = "gpt-6.1-terra"
 repair_model = "gpt-6.1-terra"
 decision_model = "jev-latest"
-attested_plan_digest = ${JSON.stringify(modelPlan(MODELS).digest)}
+review_reasoning_effort = "medium"
+attested_plan_digest = ${JSON.stringify(modelPlan(MODELS, { review: { reasoningEffort: "medium" } }).digest)}
 tracked = true
 `;
     config.dispose();
@@ -188,10 +190,10 @@ tracked = true
     });
     const saveAssignment = async (
       key: string, assignment: unknown, expectedFactoryRevision: string, operatorTracking?: boolean,
-      expectedDecisionRevision?: string, operatorGrants?: unknown,
+      expectedDecisionRevision?: string, operatorGrants?: unknown, fleetScope?: FactorySetupFleetScope,
     ) => {
       const saved = await config.write({ factory: { projectWorkflow: { projectKey: key, assignment } } } as never, ["factory"], {
-        expectedFactoryRevision, operatorTracking, expectedDecisionRevision, operatorGrants,
+        expectedFactoryRevision, operatorTracking, expectedDecisionRevision, operatorGrants, fleetScope,
       } as never);
       return saved.values.factory.workflowLibrary!;
     };

@@ -86,7 +86,7 @@ import type { FactoryRun } from "@pwragent/shared/factory-autopilot";
 import { checkedPeerInventory, holdAbsentMemberBranches, IncompleteFactoryPeerInventory } from "../factory/factory-setup-inventory";
 import { factorySpentTodayUsd } from "../factory/factory-launch-spend";
 import { factoryFleetMembers } from "@pwragent/owner-core/factory-fleet";
-import { factoryModelPlan, operatorProjectSetup, type FactorySetupEnvironment, type FactorySetupOrigin } from "../factory/factory-project-setup";
+import { factorySetupModelCatalog, operatorProjectSetup, type FactorySetupEnvironment, type FactorySetupOrigin } from "../factory/factory-project-setup";
 import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
 import { defaultInstanceLabel } from "../federation/federation-instance-label";
 import { readFactoryDeliveryRemote, readFactoryGitCheckout } from "../factory/factory-branch-evidence";
@@ -5100,8 +5100,8 @@ class DesktopAppServerService {
         .map((row) => row.threadRef),
       config: store.read("factory"), localOnly: !origin, repositoryKey,
       jevModel: bindings?.jev?.model,
-      decisionRevision: (model) => decision(model)?.accountRevision,
-      modelPlan: (choices) => factoryModelPlan(choices, summaries?.backends ?? [], decision(choices.decision)),
+      decisionRevision: (model) => model && decision(model)?.model === model ? decision(model)?.accountRevision : undefined,
+      ...factorySetupModelCatalog(summaries?.backends ?? [], [bindings?.jev, bindings?.openai]),
     };
   }
 
@@ -5122,10 +5122,11 @@ class DesktopAppServerService {
     projectKey: string, assignment: FactoryProjectSetupSnapshot["assignment"], revision: string, operatorTracking?: boolean,
     decisionRevision?: string,
     operatorGrants?: readonly import("@pwragent/shared/setup-proposal").FactorySetupGrant[],
+    fleetScope?: import("../settings/factory-project-automation").FactorySetupFleetScope,
   ) {
     if (!getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld) throw new Error("Factory owner changed.");
     return getDesktopSettingsService().saveFactoryProjectSetup(
-      { projectKey, assignment }, revision, operatorTracking, decisionRevision, operatorGrants,
+      { projectKey, assignment }, revision, operatorTracking, decisionRevision, operatorGrants, fleetScope,
     );
   }
 

@@ -60,12 +60,12 @@ import {
 import type { FactoryAutopilotGuardState } from "@pwragent/owner-core/factory-autopilot-engine";
 import {
   allFactoryWorkflows, FACTORY_OPEN_PR_AUTHORITY_OPERATOR_MESSAGE, normalizeWorkflowSteps, raisesFactoryOpenPrAuthority,
-  resolvePromptSnippet,
+  resolveFactoryProjectAutomation, resolvePromptSnippet,
   type FactoryProjectSkill, type FactoryProjectWorkflowAssignment, type FactoryWorkflowLibrarySnapshot,
 } from "@pwragent/shared/factory-workflow";
 import { defaultFactoryDeliveryLoopConfig, type FactoryDeliveryLoopConfig } from "@pwragent/shared/factory-delivery-loop";
 import { resolveEnabledTrackers } from "@pwragent/owner-core/factory-tracker";
-import { projectSetupSnapshot, setupRevision, type FactorySetupEnvironment, type FactorySetupOrigin } from "./factory-project-setup";
+import { projectSetupSnapshot, selectFactoryModels, setupRevision, type FactorySetupEnvironment, type FactorySetupOrigin } from "./factory-project-setup";
 import { factorySettingsRevision, raisesProjectAutomation } from "../settings/factory-project-automation";
 import { isFactoryProjectTracked } from "./factory-local-authority";
 import type { ParsedFactoryPolicy } from "@pwragent/owner-core/factory-policy";
@@ -118,7 +118,7 @@ export interface FactoryProjectSetupPorts {
   environment?(projectKey: string, origin?: FactorySetupOrigin): Promise<FactorySetupEnvironment>;
   authorizedAgent?(caller: PwrAgentFactoryRequest["context"]["caller"]): Promise<boolean>;
   readLibrary(): FactoryWorkflowLibrarySnapshot;
-  saveAssignment(projectKey: string, assignment: FactoryProjectWorkflowAssignment, revision: string): Promise<FactoryWorkflowLibrarySnapshot>;
+  saveAssignment(projectKey: string, assignment: FactoryProjectWorkflowAssignment, revision: string, operatorTracking?: undefined, decisionRevision?: string): Promise<FactoryWorkflowLibrarySnapshot>;
   listSkills(projectKey: string, directory?: string): Promise<FactoryProjectSkill[]>;
   inspectWorktreePool?(projectKey: string): Promise<FactoryWorktreePoolSnapshot>;
   worktreePool?(command: Extract<FactoryDeliveryLoopCommand, {
@@ -149,7 +149,7 @@ export async function handleFactoryProjectSetup(
   const { projectKey } = request.args;
   const project = await ports.readRegisteredPolicy(projectKey);
   const { policy, warnings } = project;
-  const route = "Open Factory → Project setup on the owning machine or ask an authorized full-access Agent. A coding thread cannot change setup. Only the local operator can grant authority.";
+  const route = "Open Factory → Project setup on the owning machine or ask an authorized full-access Agent. Ordinary threads can use setup_discover and setup_request to propose changes. Only the local operator can grant authority.";
   const environment = await ports.environment?.(projectKey, project.origin);
   const authorized = await ports.authorizedAgent?.(request.context.caller) ?? false;
   if (request.operation === "read_factory_project_setup") {
@@ -236,6 +236,7 @@ export async function handleFactoryProjectSetup(
     }, project);
     return { ok: true, data: {
       ...snapshot,
+      modelChoices: env.modelChoices?.(),
       status: snapshot.ownership.complete && !worktreePoolWarning ? "complete" : "partial",
       setupRoute: { authorizedAgent: authorized, canConfigure: authorized && snapshot.ownership.complete && snapshot.tracked, guidance: route },
       policy: {
@@ -372,6 +373,36 @@ export async function handleFactoryProjectSetup(
     return { ok: true, data: { projectKey, issueId: args.issueId, placement: result } };
   }
 
+  if (args.action === "set_models") {
+    const current = projectSetupSnapshot(projectKey, environment, project);
+    if (args.expectedRevision !== current.revision) {
+      return { ok: false, error: { code: "policy_blocked", message: "Read current Factory setup before changing models." } };
+    }
+    let automation;
+    try {
+      automation = selectFactoryModels(resolveFactoryProjectAutomation(current.assignment), args, environment);
+    } catch (error) {
+      return { ok: false, error: { code: "invalid_arguments", message: String(error) } };
+    }
+    const proposed = projectSetupSnapshot(projectKey, environment, project, {
+      assignment: { ...current.assignment, automation }, tracked: true,
+    });
+    if (args.preview) return { ok: true, data: { ...proposed } };
+    if (args.expectedPlanDigest !== proposed.plan.digest || raisesProjectAutomation(current.assignment, proposed.assignment)) {
+      return { ok: false, error: { code: "policy_blocked", message: "Preview the current model plan and supply expectedPlanDigest." } };
+    }
+    const decision = automation.models.decision;
+    await ports.saveAssignment(projectKey, proposed.assignment, factorySettingsRevision(environment.config, projectKey), undefined,
+      decision ? environment.decisionRevision?.(decision) : undefined);
+    const fresh = await ports.readRegisteredPolicy(projectKey);
+    const owner = await ports.environment?.(projectKey, fresh.origin);
+    if (!owner?.ownership.complete) {
+      return { ok: false, error: { code: "provider_unavailable", message: "Saved. Refresh setup to verify the owner and model choices." } };
+    }
+    const actual = projectSetupSnapshot(projectKey, owner, fresh);
+    return { ok: true, data: { ...actual, verified: actual.plan.digest === proposed.plan.digest
+      && actual.owner.instanceId === current.owner.instanceId && actual.tracked } };
+  }
   const library = ports.readLibrary();
   const preset = allFactoryWorkflows(library.workflows).find((workflow) => workflow.id === args.workflowId);
   if (!preset) return { ok: false, error: { code: "not_found", message: "Unknown profile workflow preset." } };
@@ -383,7 +414,18 @@ export async function handleFactoryProjectSetup(
     || (!args.preview && args.expectedRevision === undefined && args.automation)) {
     return { ok: false, error: { code: "policy_blocked", message: "Read Factory setup and supply the current expectedRevision." } };
   }
-  const automation = args.automation ? { ...previous?.automation, ...args.automation } : previous?.automation;
+  let automation = previous?.automation;
+  if (args.automation) {
+    try {
+      // assign_workflow replaces the entire role map. Only set_models patches individual slots.
+      const selection = selectFactoryModels({
+        ...resolveFactoryProjectAutomation(previous), models: {}, modelOptions: undefined,
+      }, args.automation, environment);
+      automation = { ...selection, ...args.automation, models: selection.models, modelOptions: selection.modelOptions };
+    } catch (error) {
+      return { ok: false, error: { code: "invalid_arguments", message: String(error) } };
+    }
+  }
   const assignment: FactoryProjectWorkflowAssignment = {
     workflowId: preset.id,
     openPrAuthority: args.openPrAuthority ?? previous?.openPrAuthority,

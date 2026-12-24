@@ -564,3 +564,79 @@ it("counts only requests with something to approve in Attention and notices", as
   await waitFor(() => expect(result.current.keys).toEqual({ [buildThreadIdentityKey("codex", "partly")]: true }));
   expect(result.current.notices).toHaveLength(1);
 });
+
+it("shows requested amounts without granting them or opting into a merge", () => {
+  const decide = vi.fn();
+  const plan: SetupProposal["plan"] = {
+    ...spendingProposal.plan, requiredGrants: ["semi_auto"],
+    changes: [{ grant: "semi_auto", setting: "automationMode", before: "observe", after: "live" }],
+    codingPlan: { digest: "verified", requiresConfirmation: true },
+    preferences: { dailyUsd: 5, turnMaxUsd: 0.4, decisionMaxUsd: 0.03, semiAuto: true, autoMergeLow: true },
+    optIns: [...spendingProposal.plan.optIns!,
+      { grant: "coding_turns", setting: "turnMaxUsd", before: null, after: 0.4 },
+      { grant: "auto_merge_low", setting: "mergeAuthority", before: "observe", after: "auto_low" },
+    ],
+  };
+  render(<SetupProposalCard proposal={{ ...spendingProposal, plan }} busy={false} decide={decide} />);
+  const approve = screen.getByRole("button", { name: "Approve" });
+  expect(approve).toBeDisabled();
+  fireEvent.click(screen.getByLabelText("Set a daily limit for this project"));
+  fireEvent.click(screen.getByLabelText("Allow decision calls"));
+  expect(approve).toBeDisabled();
+  fireEvent.click(screen.getByLabelText(/Confirm coding costs/));
+  expect(screen.getByLabelText("Daily limit (USD)")).toHaveValue("5");
+  expect(screen.getByLabelText(/Most one call/)).toHaveValue("0.03");
+  expect(screen.getByLabelText(/Most one turn/)).toHaveValue("0.4");
+  fireEvent.click(approve);
+  expect(decide).toHaveBeenCalledWith({
+    id: proposal.id, version: proposal.version, action: "approve",
+    grants: ["semi_auto", "daily_spend", "decision_calls", "coding_turns"],
+    spending: { dailyUsd: 5, decisionMaxUsd: 0.03, turnMaxUsd: 0.4 },
+  });
+});
+
+it("validates an optional merge against the coding costs before submitting", () => {
+  const plan: SetupProposal["plan"] = {
+    ...spendingProposal.plan, requiredGrants: ["model_plan"],
+    changes: [{ grant: "model_plan", setting: "modelPlan", before: "Original", after: "Updated" }],
+    codingPlan: { digest: "updated", requiresConfirmation: true },
+    optIns: [...spendingProposal.plan.optIns!,
+      { grant: "coding_turns", setting: "turnMaxUsd", before: null, after: 0.4 },
+      { grant: "auto_merge_low", setting: "mergeAuthority", before: "observe", after: "auto_low" },
+    ],
+  };
+  render(<SetupProposalCard proposal={{ ...spendingProposal, plan }} busy={false} decide={vi.fn()} />);
+  const approve = screen.getByRole("button", { name: "Approve" });
+  expect(approve).toBeEnabled();
+  fireEvent.click(screen.getByLabelText(/Merge low-risk PRs automatically/));
+  expect(approve).toBeDisabled();
+  expect(screen.getByText("Confirm coding costs before enabling automation.")).toBeVisible();
+});
+
+it.each([true, false])("shows the owner's settled coding costs (confirmed = %s)", (confirmed) => {
+  const spending = { ...spendingProposal.plan.spending!, codingTurns: { confirmed: !confirmed, maxUsd: 1 } };
+  const plan = { ...spendingProposal.plan, spending };
+  render(<SetupProposalCard proposal={{
+    ...spendingProposal, plan, status: "applied", approvedGrants: confirmed ? ["coding_turns"] : ["model_plan"],
+    approvedSpending: confirmed ? { turnMaxUsd: 0.5 } : undefined,
+    outcome: { status: "applied", remaining: [], readback: [
+      { setting: "costsConfirmed", value: confirmed }, { setting: "turnMaxUsd", value: confirmed ? 0.5 : null },
+    ] },
+  }} busy={false} />);
+  const section = screen.getByRole("region", { name: "Spending" });
+  expect(section).toHaveTextContent(confirmed ? "Costs confirmed. They share this limit, up to $0.50" : "Costs not confirmed.");
+  expect(section).not.toHaveTextContent(confirmed ? "Costs not confirmed." : "Costs confirmed.");
+});
+
+it.each([0, null])("uses the effective coding maximum even when the saved amount differs (%s)", (value) => {
+  render(<SetupProposalCard proposal={{
+    ...spendingProposal, status: "partial", approvedGrants: ["coding_turns"],
+    outcome: { status: "partial", remaining: [], readback: [
+      { setting: "costsConfirmed", value: true }, { setting: "turnMaxUsd", value: 1 },
+      { setting: "effectiveTurnMaxUsd", value },
+    ] },
+  }} busy={false} />);
+  expect(screen.getByRole("region", { name: "Spending" })).toHaveTextContent(
+    value === null ? "Costs not confirmed." : "Costs confirmed. They share this limit, up to $0.00",
+  );
+});

@@ -6,11 +6,21 @@ description: Set up Factory workflows for a project: inspect repository policy a
 
 Identify the local project by its registered `directory:…` projectKey. For “this project”, use operator focus or the current thread’s project. Resolve an ambiguous project or machine before making changes. Call `read_factory_project_setup` with the key. Report the policy ref, status and warnings, effective workflow source, and delivery-loop mode. An unresolved default branch needs investigation before proposing a replacement policy.
 
-Read `owner`, `tracked`, `ownership`, `setupRoute` and `eligibleThreadRefs`. A missing, oversized or partial peer inventory leaves the local policy and skills readable. Resolve the warnings and inspect again before changing setup. An ordinary coding thread, including one with Full Access, can inspect. Ask an authorized full-access Agent to configure the tracked project or open Factory → Project setup on its owning machine.
+Read `owner`, `tracked`, `ownership`, `setupRoute` and `eligibleThreadRefs`. A missing, oversized or partial peer inventory leaves the local policy and skills readable. Resolve the warnings and inspect again before changing setup. An ordinary thread can inspect and propose with `setup_discover` and `setup_request`. Only an authorized full-access Agent can configure a tracked project. Restricted roles need each tool explicitly allowed. Never add grants yourself.
 
 ## Discover verification and review requirements
 
 Inspect repository instructions, CI workflow triggers and job names, package scripts, and the project skills returned by inspection. Match test, lint and build commands to those used by CI. Confirm required checks from branch protection or rulesets when available. Record unknown requirements explicitly. Select relevant skills by their discovered names and paths. A Voice Manager can use the returned policy and skills and send repository discovery to the project worktree.
+
+## Models and spend
+
+Read `modelChoices` on the owner. Choose exact coding IDs for investigation, independent review, repair and optional fallback. Check each row’s `roles` and `reasoningEfforts`. Preserve context suffixes such as `[200k]`. Supply `contextWindow` in tokens only when advertised and equal to that model’s window. For decisions use the exact configured named Jev or OpenAI route. Copy the full matching opaque `accountRef` from the same owner, never a display prefix, API key ID or usage observation. A missing live account or plan is a hold. Never probe or substitute a provider.
+
+Check any `sessionRequirement` before promising execution. Claude needs a verified first-party session still idle on the implementing thread, with matching context and no competing work. Ordinary completed turns close the session. An existing scheduled wake can keep it open, but active background tasks block Factory. Never open or refresh a session or schedule a wake to qualify. Report the hold if the thread cannot confirm its session.
+
+Use `configure_factory_project_workflow` with `action: "set_models"`, `projectKey`, current `expectedRevision`, `preview: true`, `models` (role to exact ID) and optional `modelOptions` (role to `reasoningEffort`, `contextWindow`, `accountRef`; decision accepts only `accountRef`). Include the model for each role with options. Omitted roles, workflow overrides, exclusions and permissions stay unchanged. Inspect `plan.summaries`, `plan.holds` and `preview`. Save the same input with `preview: false` and `expectedPlanDigest` copied from `plan.digest`. Re-read on stale or unverified results. Compare `assignment` with effective `automation`, `openPrAuthority`, `effectiveMode` and `decisionCalls`. A model change invalidates prior coding cost guarantees.
+
+For a grouped PR Late proposal use the setup skill. Send the operator’s requested settings under `preferences` in both `setup_discover` and `setup_request`. Keep unknown costs blank. Only the operator can confirm costs, enable Semi-auto or opt into low-risk auto-merge. Never enroll or publish as a side effect.
 
 ## Profile workflows
 

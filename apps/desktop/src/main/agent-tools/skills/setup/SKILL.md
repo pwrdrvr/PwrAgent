@@ -15,6 +15,16 @@ Semi-auto, ready PRs, repair pushes and low-risk auto-merge are separate approva
 
 Explain `plan.spending` when the operator wants paid calls. The daily limit covers one project and one UTC day, shared by every approved model. It is not a guarantee for any single call: the per-call maximum is separate, and Jev reports no cost, so PwrAgent counts each call at the maximum the operator enters. Report any narrower limit and each hold. Spending changes appear in `plan.optIns`. They start unselected and only the operator can select them and enter amounts in the card. Never suggest that $0, a missing estimate or a saved key permits spending. There is no unlimited mode. After approval, report the limit, spent amount and decision-call state from the readback.
 
+For one grouped PR Late review, include the same `preferences` on discovery and request. Copy only requested amounts and choices. For example, for a shared $5 UTC-day limit and Semi-auto with a separate low-risk merge choice:
+
+```json
+{"projectKey":"directory:/path/to/repo","preferences":{"dailyUsd":5,"semiAuto":true,"autoMergeLow":true}}
+```
+
+Include `decisionMaxUsd` for a supplied Jev per-call maximum and `turnMaxUsd` for a supplied coding maximum including retries and fallback. Never guess either amount. Zero coding cost requires explicit confirmation of no marginal cost. These are editable suggestions. Spending and merge start unchecked. Only local operator selections can attest costs. Incomplete prerequisites or a tighter cap can still hold execution.
+
+For model changes use `read_factory_project_setup` and the factory-project-setup skill. Include `models` and `modelOptions` in preferences using exact owner choices. A named Jev decision route requires its full `accountRef`. The plan must show the requested choices before review. A changed account, project or stale revision requires fresh review.
+
 For a setup request, call `setup_request` once with the discovered plan's `projectKey`. For inspection alone, stop after discovery. Show the returned proposal ID, version and expiry. Only the operator can approve or deny in the Setup Proposal card in the originating thread. Attention links to that thread. Never grant permissions, edit settings, activate automation, or substitute a direct Factory operation.
 
 While pending or applying, end the turn and wait for the thread to resume. Use `setup_status` with `proposalId` set to the returned `id`. When a report names a version, pass that exact `version` to retrieve the result even after a refresh or retry. Report `preview.verified`, `preview.remaining` and `preview.alreadyApplied` as returned, never the proposed values. When `nextStep` is `resolve_blockers`, name the missing inputs and where to set them. Do not ask for an approval or a refresh. Respect denial and a closed request. Leave refresh or retry to the operator for stale, expired or failed proposals. Changed scope needs fresh review.
