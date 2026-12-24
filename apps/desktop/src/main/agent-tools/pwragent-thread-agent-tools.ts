@@ -621,7 +621,7 @@ function inputSchemaForOperation(
             type: "string",
             enum: ["disabled", "available", "required"],
             description:
-              "Semantic search mode. Currently disabled unless a future local semantic index is configured.",
+              "Off by default. available and required also rank bounded local candidates with the owner’s agent-enabled local model. Check unavailableScopes for keyword fallback.",
           },
           limit: {
             type: "integer",

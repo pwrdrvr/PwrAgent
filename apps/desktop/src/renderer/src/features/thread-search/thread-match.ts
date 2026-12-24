@@ -2,9 +2,10 @@ import {
   agentMetadataMatchesQuery,
   parseCanonicalPrNumberQuery,
   threadPrNumbers,
+  threadJumpIdentityKey,
 } from "@pwragent/shared/thread-jump-match";
 import { federatedThreadIdentityKey } from "@pwragent/shared/contracts/federation";
-import { buildThreadIdentityKey, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { type ThreadSearchResponse, type ThreadSearchResult } from "@pwragent/shared/contracts/thread-search";
 
 // The quick-jump matcher (`threadMatchesQuery` and friends) lives in
@@ -18,12 +19,6 @@ function searchResultIdentityKey(
   return result.federation?.ref
     ? federatedThreadIdentityKey(result.federation.ref)
     : result.identityKey;
-}
-
-function navigationThreadIdentityKey(thread: NavigationThreadSummary): string {
-  return thread.federation?.ref
-    ? federatedThreadIdentityKey(thread.federation.ref)
-    : buildThreadIdentityKey(thread.source, thread.id);
 }
 
 /**
@@ -42,6 +37,11 @@ export function threadsByPrNumber(
   return threads.filter((thread) => threadPrNumbers(thread).includes(prNumber));
 }
 
+function resultFederation(thread: NavigationThreadSummary): ThreadSearchResult["federation"] {
+  const owner = thread.federation;
+  return owner ? { ref: owner.ref, instanceLabel: owner.instanceLabel, peerStatus: owner.peerStatus } : undefined;
+}
+
 /** Synthesize a search result for a PR-number hit on a navigation thread. */
 export function prMatchToSearchResult(
   thread: NavigationThreadSummary,
@@ -51,7 +51,7 @@ export function prMatchToSearchResult(
   return {
     backend: thread.source,
     threadId: thread.id,
-    identityKey: navigationThreadIdentityKey(thread),
+    identityKey: threadJumpIdentityKey(thread),
     title: thread.title,
     ...(thread.projectKey ? { projectKey: thread.projectKey } : {}),
     ...(thread.createdAt !== undefined ? { createdAt: thread.createdAt } : {}),
@@ -60,15 +60,7 @@ export function prMatchToSearchResult(
     source: thread.source,
     ...(thread.gitBranch ? { gitBranch: thread.gitBranch } : {}),
     ...(thread.model ? { model: thread.model } : {}),
-    ...(thread.federation
-      ? {
-          federation: {
-            ref: thread.federation.ref,
-            instanceLabel: thread.federation.instanceLabel,
-            ...(thread.federation.peerStatus ? { peerStatus: thread.federation.peerStatus } : {}),
-          },
-        }
-      : {}),
+    federation: resultFederation(thread),
     score: 1,
     confidence: "high",
     matchReasons: [{ kind: "pr_number_match", value: `#${prNumber}` }],
@@ -84,56 +76,6 @@ export function prMatchToSearchResult(
   };
 }
 
-/**
- * When `query` is a bare PR number, promote its linked threads (deduped
- * against the backend hits) to the front of a search response — so "#779" /
- * "779" finds and ranks the right thread consistently whether or not it also
- * matched FTS.
- */
-export function mergePrNumberMatches(
-  response: ThreadSearchResponse,
-  query: string,
-  threads: readonly NavigationThreadSummary[] | undefined,
-): ThreadSearchResponse {
-  const prNumber = parsePrNumberQuery(query);
-  if (prNumber === null || !threads) {
-    return response;
-  }
-  const matchingThreads = threadsByPrNumber(threads, prNumber);
-  if (matchingThreads.length === 0) {
-    return response;
-  }
-  const existingByKey = new Map(
-    response.results.map((result) => [searchResultIdentityKey(result), result]),
-  );
-  const matchedKeys = new Set<string>();
-  const prResults = matchingThreads.map((thread) => {
-    const key = navigationThreadIdentityKey(thread);
-    matchedKeys.add(key);
-    const existing = existingByKey.get(key);
-    if (!existing) {
-      return prMatchToSearchResult(thread, prNumber);
-    }
-    return {
-      ...existing,
-      confidence: "high" as const,
-      matchReasons: [
-        { kind: "pr_number_match" as const, value: `#${prNumber}` },
-        ...existing.matchReasons.filter((reason) => reason.kind !== "pr_number_match"),
-      ],
-    };
-  });
-  return {
-    ...response,
-    results: [
-      ...prResults,
-      ...response.results.filter(
-        (result) => !matchedKeys.has(searchResultIdentityKey(result)),
-      ),
-    ],
-  };
-}
-
 type AgentNavigationThread = NavigationThreadSummary & {
   agent: NonNullable<NavigationThreadSummary["agent"]>;
 };
@@ -142,8 +84,9 @@ function agentMatchToSearchResult(thread: AgentNavigationThread): ThreadSearchRe
   return {
     backend: thread.source,
     threadId: thread.id,
-    identityKey: navigationThreadIdentityKey(thread),
+    identityKey: threadJumpIdentityKey(thread),
     title: thread.title,
+    federation: resultFederation(thread),
     ...(thread.titleSource ? { titleSource: thread.titleSource } : {}),
     ...(thread.summary ? { summary: thread.summary } : {}),
     ...(thread.projectKey ? { projectKey: thread.projectKey } : {}),
@@ -153,15 +96,6 @@ function agentMatchToSearchResult(thread: AgentNavigationThread): ThreadSearchRe
     source: thread.source,
     ...(thread.gitBranch ? { gitBranch: thread.gitBranch } : {}),
     ...(thread.model ? { model: thread.model } : {}),
-    ...(thread.federation
-      ? {
-          federation: {
-            ref: thread.federation.ref,
-            instanceLabel: thread.federation.instanceLabel,
-            ...(thread.federation.peerStatus ? { peerStatus: thread.federation.peerStatus } : {}),
-          },
-        }
-      : {}),
     score: 1,
     confidence: "high",
     matchReasons: [
@@ -177,49 +111,37 @@ function agentMatchToSearchResult(thread: AgentNavigationThread): ThreadSearchRe
   };
 }
 
-export function mergeAgentMatches(
-  response: ThreadSearchResponse,
+/** Compute navigation matches once, then promote them over each owner's progress page. */
+export function prepareThreadMatches(
   query: string,
-  threads: readonly NavigationThreadSummary[] | undefined,
-): ThreadSearchResponse {
-  const matchingThreads = (threads ?? []).filter(
-    (thread): thread is AgentNavigationThread =>
-      Boolean(thread.agent) && agentMetadataMatchesQuery(thread, query),
-  );
-  if (matchingThreads.length === 0) {
-    return response;
-  }
-  const existingByKey = new Map(
-    response.results.map((result) => [searchResultIdentityKey(result), result]),
-  );
-  const matchedKeys = new Set<string>();
-  const agentResults = matchingThreads.map((thread) => {
-    const identityKey = navigationThreadIdentityKey(thread);
-    matchedKeys.add(identityKey);
-    const existing = existingByKey.get(identityKey);
-    if (!existing) {
-      return agentMatchToSearchResult(thread);
-    }
+  threads: readonly NavigationThreadSummary[] = [],
+): (response: ThreadSearchResponse) => ThreadSearchResponse {
+  // Desktop search requests active threads only. Navigation can still hold
+  // archived rows when an owner publishes its results.
+  const active = threads.filter((thread) => thread.archivedAt === undefined);
+  const prNumber = parsePrNumberQuery(query);
+  const prs = prNumber === null ? [] : threadsByPrNumber(active, prNumber)
+    .map((thread) => prMatchToSearchResult(thread, prNumber));
+  const agents = active
+    .filter((thread): thread is AgentNavigationThread =>
+      Boolean(thread.agent) && agentMetadataMatchesQuery(thread, query))
+    .map(agentMatchToSearchResult);
+  return (response) => promoteMatches(promoteMatches(response, prs), agents);
+}
+
+function promoteMatches(response: ThreadSearchResponse, matches: ThreadSearchResult[]): ThreadSearchResponse {
+  if (!matches.length) return response;
+  const remaining = new Map(response.results.map((row) => [searchResultIdentityKey(row), row]));
+  const promoted = matches.map((match) => {
+    const existing = remaining.get(match.identityKey);
+    if (!existing) return match;
+    remaining.delete(match.identityKey);
+    const reason = match.matchReasons[0]!;
     return {
       ...existing,
       confidence: "high" as const,
-      matchReasons: [
-        {
-          kind: "agent_match" as const,
-          field: "agent",
-          value: thread.agent.name,
-        },
-        ...existing.matchReasons.filter((reason) => reason.kind !== "agent_match"),
-      ],
+      matchReasons: [reason, ...existing.matchReasons.filter((item) => item.kind !== reason.kind)],
     };
   });
-  return {
-    ...response,
-    results: [
-      ...agentResults,
-      ...response.results.filter(
-        (result) => !matchedKeys.has(searchResultIdentityKey(result)),
-      ),
-    ],
-  };
+  return { ...response, results: [...promoted, ...remaining.values()] };
 }

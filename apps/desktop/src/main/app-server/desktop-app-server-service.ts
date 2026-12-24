@@ -2029,6 +2029,8 @@ class DesktopAppServerService {
         new ProviderTranscriptThreadSearchAdapter(
           registryTranscriptReader(async (request) => await getDesktopBackendRegistry().readThread(request)),
         ),
+        () => getDesktopBackendRegistry().getThreadSearchEmbeddings(),
+        (backend, threadId, includeArchived) => getDesktopBackendRegistry().isThreadSearchVisible(backend, threadId, includeArchived),
       );
     }
     return this.threadSearchService;

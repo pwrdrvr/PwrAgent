@@ -167,6 +167,7 @@ import { useFederationPairingDeepLink } from "./features/settings/guided-setup/u
 import { useSettingsRouteRequests } from "./features/settings/useSettingsRouteRequests";
 import type { JumpPaletteSettingsSource } from "./features/navigation/useJumpPaletteSettings";
 import { encodeEnvironmentsRoute } from "./features/settings/environments-route";
+import { EMBEDDINGS_FOCUS } from "./features/settings/provider-kinds";
 import { encodeForgeRulesRoute } from "./features/settings/forge-rules-route";
 import { checkForManagedCodexUpdates, refreshManagedCodexModelCatalog } from "./features/settings/managed-codex-actions";
 import type { ConfirmSettingsLeave } from "./features/settings/UnsavedSettingsChanges";
@@ -1273,6 +1274,7 @@ function DesktopAppShell(props: {
   const {
     openMessagingActivityWindow,
     openMessagingSettings,
+    openEmbeddingsSettings,
     openPluginSettings,
     handleEditEnvironments,
     syncFederationShutdownNotice,
@@ -1346,6 +1348,9 @@ function DesktopAppShell(props: {
     }, [desktopApi]);
     const openMessagingSettings = useCallback(() => {
       openSettingsSection("messaging");
+    }, [openSettingsSection]);
+    const openEmbeddingsSettings = useCallback(() => {
+      openSettingsSection("models", EMBEDDINGS_FOCUS);
     }, [openSettingsSection]);
     const openPluginSettings = useCallback((connectionId?: string) => {
       openSettingsSection(
@@ -2230,6 +2235,7 @@ function DesktopAppShell(props: {
     return {
       openMessagingActivityWindow,
       openMessagingSettings,
+      openEmbeddingsSettings,
       openPluginSettings,
       handleEditEnvironments,
       syncFederationShutdownNotice,
@@ -5392,6 +5398,7 @@ function DesktopAppShell(props: {
                 desktopApi={desktopApi}
                 onOpenMessagingActivity={openMessagingActivityWindow}
                 onOpenMessagingSettings={openMessagingSettings}
+                onOpenEmbeddingsSettings={openEmbeddingsSettings}
                 layout={{
                   sidebarOpen: !sidebarHidden,
                   railOpen: contextRailPinned,

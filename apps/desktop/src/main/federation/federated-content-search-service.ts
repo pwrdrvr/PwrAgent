@@ -159,9 +159,11 @@ export async function searchFederatedContent(options: {
   };
   const snapshot = (): ThreadSearchResponse => {
     return {
-      backend: request.filters?.backend ?? "all", fetchedAt: Date.now(), query: request.query?.trim() ?? "",
+      backend: request.filters?.backend ?? "all", fetchedAt: Date.now(),
       filters: request.filters ?? {}, contentMode: request.contentMode ?? "available",
       semanticMode: request.semanticMode ?? "disabled", ...localResponse,
+      // Owners receive a query without machine tokens. Keep them in the viewer's search.
+      query: request.query?.trim() ?? "",
       results: [...rankedResults],
       searchedScopes: [...searchedScopes],
       unavailableScopes: [...failures, ...reportedUnavailableScopes],
@@ -228,7 +230,9 @@ export async function searchFederatedContent(options: {
           : response.results;
         addResponse({
           ...response,
-          unavailableScopes: response.unavailableScopes.map((scope) => ({ ...scope, message: `${peer.label}: ${scope.message}` })),
+          unavailableScopes: response.unavailableScopes.map((scope) => ({
+            ...scope, instanceLabel: peer.label, message: `${peer.label}: ${scope.message}`,
+          })),
           results: filteredResults.map((result) => {
             const ref = buildFederatedThreadRef({ backend: result.backend, threadId: result.threadId, instanceId: peer.instanceId });
             return { ...result, identityKey: federatedThreadIdentityKey(ref),
@@ -248,7 +252,8 @@ export async function searchFederatedContent(options: {
           : error instanceof Error ? error.message : String(error);
         instances.set(peer.instanceId, { instanceId: peer.instanceId, instanceLabel: peer.label,
           resultCount: 0, failed: true, error: message });
-        failures.push({ scope: "provider_content", reason: "error", message: `${peer.label}: ${message}` });
+        failures.push({ scope: "provider_content", reason: "error", instanceLabel: peer.label,
+          message: `${peer.label}: ${message}` });
       } finally {
         signal?.removeEventListener("abort", cancel);
       }

@@ -115,7 +115,7 @@ describe("searchFederatedContent DST & filter audit", () => {
       localInstance: { instanceId: "local-m5", label: "M5 Max", shortLabel: "M5 Max" },
       local: async (req) => {
         localRequests.push(req);
-        return makeResponse([makeSearchResult("local-hit", 20)]);
+        return { ...makeResponse([makeSearchResult("local-hit", 20)]), query: req.query ?? "" };
       },
       peers: [
         {
@@ -137,6 +137,8 @@ describe("searchFederatedContent DST & filter audit", () => {
     expect(peerCalls).toEqual([]);
     expect(localRequests).toHaveLength(1);
     expect(localRequests[0]!.query).toBe("fix has:unpushed");
+    // The viewer still needs the full query to scope navigation matches and rerun a semantic search.
+    expect(response.query).toBe("has:unpushed -on:docker fix");
     expect(response.results.map((r) => r.threadId)).toEqual(["local-hit"]);
   });
 

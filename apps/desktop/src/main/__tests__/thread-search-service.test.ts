@@ -3,6 +3,7 @@ import type {
   AppServerReadThreadResponse,
   AppServerThreadSummary,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import { localModel } from "./helpers/semantic-search-model";
 import { StateDb } from "../state/state-db";
 import { ProviderTranscriptThreadSearchAdapter } from "../thread-search/thread-search-provider-adapters";
 import { ThreadSearchService } from "../thread-search/thread-search-service";
@@ -31,6 +32,153 @@ afterEach(() => {
 });
 
 describe("ThreadSearchService", () => {
+  it.each(["available", "required"] as const)("only embeds visible, in-scope threads on each %s request", async (semanticMode) => {
+    const model = localModel();
+    const active = threadSummary({ id: "car", title: "Sedan" });
+    const archived = threadSummary({ id: "old", title: "Old sedan", archivedAt: 123 });
+    let inventory = [active, threadSummary({ id: "outside", projectKey: "Other", title: "Private sedan" })];
+    const service = new ThreadSearchService(new ThreadSearchStore(stateDb),
+      async ({ archived: include }) => include ? [archived] : inventory, undefined, () => model.service);
+    const request = { query: "automobile", contentMode: "metadata" as const, filters: { projectKeys: ["PwrAgent"] } };
+    expect((await service.search(request)).results).toEqual([]);
+    expect(model.embed).not.toHaveBeenCalled();
+
+    const search = async (includeArchived = false) => (await service.search({
+      ...request, semanticMode, filters: { ...request.filters, includeArchived },
+    })).results.map(({ threadId }) => threadId);
+    expect(await search()).toEqual(["car"]);
+    expect(JSON.stringify(model.embed.mock.calls)).not.toMatch(/Old sedan|Private sedan/);
+    expect(await search(true)).toEqual(["car", "old"]);
+    inventory = [{ ...active, projectKey: "Other" }];
+    expect(await search()).toEqual([]);
+    inventory = [active];
+    expect(await search()).toEqual(["car"]);
+    inventory = [];
+    expect(await search()).toEqual([]);
+  });
+
+  it.each(["delete", "archive", "move"])("drops stale hits when a concurrent %s changes the projection", async (operation) => {
+    const model = localModel();
+    const store = new ThreadSearchStore(stateDb);
+    const thread = threadSummary({ id: "car", title: "Sedan", linkedDirectories: [] });
+    const service = new ThreadSearchService(store, async () => [thread], undefined, () => model.service);
+    model.embed.mockImplementationOnce(async () => {
+      if (operation === "delete") store.deleteThread({ backend: thread.source, threadId: thread.id });
+      if (operation === "archive") store.upsertThread({ ...thread, archivedAt: 1200 });
+      if (operation === "move") store.upsertThread({ ...thread, projectKey: "Other" });
+      return { vectors: [[1, 0]] };
+    });
+    const response = await service.search({ query: "automobile @pwr", semanticMode: "available", contentMode: "metadata" });
+    expect(response.results).toEqual([]);
+    // Scope changed while the query was being encoded, before any document left the owner.
+    expect(model.embed.mock.calls.slice(1)).toEqual([]);
+  });
+
+  it("scores a shared excerpt once per search without collapsing distinct thread hits", async () => {
+    const model = localModel();
+    const service = new ThreadSearchService(new ThreadSearchStore(stateDb), async () =>
+      ["first", "second"].map((id) => threadSummary({ id, title: "Sedan", summary: "" })),
+    undefined, () => model.service);
+    const response = await service.search({ query: "automobile", contentMode: "metadata", semanticMode: "available" });
+    expect(response.results.map((row) => row.threadId)).toEqual(["first", "second"]);
+    expect(model.embed.mock.calls.slice(1).flatMap(([inputs]) => inputs)).toEqual(["Sedan"]);
+  });
+
+  it("never dispatches private data to an external embedding provider, even when required", async () => {
+    const model = localModel();
+    const embed = vi.fn(async () => { throw new Error("unexpected external call"); });
+    const service = new ThreadSearchService(new ThreadSearchStore(stateDb), async () => [
+      threadSummary({ id: "exact", title: "Automobile" }),
+    ], undefined, () => ({
+      describe: () => ({ ...model.service.describe()!, locality: "external", provider: "openai" }),
+      embed,
+    }));
+    const result = await service.search({ query: "automobile", semanticMode: "required", contentMode: "metadata" });
+    expect(embed).not.toHaveBeenCalled();
+    expect(result.results.map(({ threadId }) => threadId)).toEqual(["exact"]);
+    expect(result.unavailableScopes).toContainEqual(expect.objectContaining({ scope: "semantic", reason: "not_configured" }));
+  });
+
+  it("bounds model inputs and refuses a model switch mid-search", async () => {
+    const model = localModel();
+    const service = new ThreadSearchService(new ThreadSearchStore(stateDb), async () =>
+      Array.from({ length: 51 }, (_, i) => threadSummary({
+        id: String(i), updatedAt: i, title: `Sedan ${i} ` + "🌳".repeat(500),
+      })), undefined, () => model.service);
+    const request = { query: "automobile", semanticMode: "available" as const, contentMode: "metadata" as const };
+    const response = await service.search(request);
+    const documents = model.embed.mock.calls.slice(1).flatMap(([texts]) => texts);
+    expect(documents).toHaveLength(50);
+    expect(documents.every((input) => input.length <= 320 && !input.endsWith("\uD83C"))).toBe(true);
+    expect(response.results[0]?.threadId).toBe("50");
+    const space = model.service.describe()!;
+    model.embed.mockImplementationOnce(async () => {
+      vi.spyOn(model.service, "describe").mockReturnValue({ ...space, id: "changed" });
+      return { vectors: [[1, 0]] };
+    });
+    const changed = await service.search(request);
+    expect(changed.results).toEqual([]);
+    expect(changed.unavailableScopes).toContainEqual(expect.objectContaining({ scope: "semantic", reason: "error" }));
+  });
+
+  it("cancels embedding work without returning a late result or a fallback", async () => {
+    const model = localModel();
+    const controller = new AbortController();
+    const pending = Promise.withResolvers<{ vectors: number[][] }>();
+    const started = Promise.withResolvers<void>();
+    model.embed.mockImplementationOnce(() => {
+      started.resolve();
+      return pending.promise;
+    });
+    const service = new ThreadSearchService(new ThreadSearchStore(stateDb), async () => [
+      threadSummary({ id: "car", title: "Sedan" }),
+    ], undefined, () => model.service);
+    const search = service.search({ query: "automobile", semanticMode: "available" }, controller.signal);
+    await started.promise;
+    controller.abort(new Error("stopped"));
+    await expect(search).rejects.toThrow("stopped");
+    pending.resolve({ vectors: [[1, 0]] });
+    expect(model.embed).toHaveBeenCalledTimes(1);
+  });
+
+  it("collects semantic message passages without lexical terms", async () => {
+    const model = localModel();
+    model.embed.mockResolvedValueOnce({ vectors: [[1, 0]] });
+    const read = vi.fn(async () => readThreadResponse("Green sedan"));
+    const service = new ThreadSearchService(new ThreadSearchStore(stateDb), async () => [
+      threadSummary({ id: "thread-1", title: "Repairs" }),
+    ], new ProviderTranscriptThreadSearchAdapter(read), () => model.service);
+    await service.search({ query: "车" });
+    expect(read).not.toHaveBeenCalled();
+    const result = await service.search({ query: "车", semanticMode: "available" });
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(result.results).toMatchObject([{
+      threadId: "thread-1", snippets: [{ scope: "semantic", text: "Green sedan" }],
+    }]);
+  });
+
+  it("finds related messages in a single transcript pass, preserving exact matches and lexical fallback", async () => {
+    const model = localModel();
+    const read = vi.fn(async ({ threadId }: { threadId: string }) => ({
+      ...readThreadResponse(threadId === "car" ? "Green sedan" : "Unrelated"), threadId,
+    }));
+    const service = new ThreadSearchService(new ThreadSearchStore(stateDb), async () => [
+      threadSummary({ id: "exact", title: "Automobile" }),
+      threadSummary({ id: "car", title: "Repairs" }),
+    ], new ProviderTranscriptThreadSearchAdapter(read), () => model.service);
+    const request = { query: "automobile", semanticMode: "available" as const };
+    const result = await service.search(request);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(result.searchedScopes).toContain("semantic");
+    expect(result.results.map(({ threadId }) => threadId)).toEqual(["exact", "car"]);
+    expect(result.results[1]?.matchReasons[0]?.kind).toBe("semantic_match");
+    model.embed.mockRejectedValueOnce(new Error("sensitive provider details"));
+    const fallback = await service.search(request);
+    expect(fallback.results).toEqual((await service.search({ query: request.query })).results);
+    expect(fallback.unavailableScopes).toContainEqual(expect.objectContaining({ scope: "semantic", reason: "error" }));
+    expect(JSON.stringify(fallback)).not.toContain("sensitive provider details");
+  });
+
   it("keeps each quoted alternative intact in metadata and transcripts", async () => {
     const service = buildService([
       threadSummary({ id: "title", title: "ad hoc" }),
@@ -239,7 +387,7 @@ describe("ThreadSearchService", () => {
   it("reports semantic search as disabled when requested", async () => {
     const service = buildService([threadSummary({ id: "thread-1" })]);
 
-    const response = await service.search({ semanticMode: "required" });
+    const response = await service.search({ query: "thread", semanticMode: "required" });
 
     expect(response.unavailableScopes).toContainEqual(
       expect.objectContaining({ scope: "semantic", reason: "disabled" }),
