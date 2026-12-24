@@ -8,6 +8,7 @@ import { ScriptToolError } from "@pwragent/shared/script-tools";
 import type { ScriptSdkHandler } from "../agent-tools/pwragent-script-sdk-tool";
 import { EMBEDDINGS_EMBED_TOOL } from "@pwragent/shared/embeddings";
 import type { DesktopAssignedAgents } from "../assigned-agents/desktop-assigned-agents";
+import { factoryWorkerGrants } from "../factory/factory-worker-grants";
 import { readFactoryContinuationWorktreeHead } from "../factory/factory-continuation-worktree-head";
 import type { WorkflowHandler } from "../agent-tools/pwragent-workflow-graph-agent-tools";
 import { isDaybreak, isRetiredDaybreakAlias, modelCyberPrograms, threadCyberProgram } from "@pwragent/shared/codex-daybreak";
@@ -2973,6 +2974,14 @@ export class DesktopBackendRegistry {
       publishLocalEvent: (...args: Parameters<typeof this.publishLocalEvent>) => this.publishLocalEvent(...args),
       publishNativeVoiceMcpToolCall: (call: CodexAgentToolMcpResult) => this.publishNativeVoiceMcpToolCall(call),
       readCausalMessagingContext: (...args: Parameters<typeof this.readCausalMessagingContext>) => this.readCausalMessagingContext(...args),
+      factoryRoutingAccess: async (caller: import("../agent-tools/agent-tool-definition").AgentToolCallContext) => {
+        if (!caller.turnId || caller.source === "script" || !this.isLiveDynamicToolCall(caller.backend, caller)) return false;
+        const grants = await factoryWorkerGrants(this, caller, caller.turnId);
+        if (!grants.includes("configure_factory_project_workflow")) return false;
+        const origin = await this.readTurnCausalMessagingOrigin(caller);
+        if (origin?.causalMessagingAmbiguous || (origin?.causalMessagingSource && !await this.canManagePwrAgent(caller))) return false;
+        return this.isLiveDynamicToolCall(caller.backend, caller);
+      },
       readTurnCausalMessagingOrigin: (context: Parameters<typeof this.readTurnCausalMessagingOrigin>[0]) => this.readTurnCausalMessagingOrigin(context),
       readCodexDefaultModelsOnce: (...args: Parameters<typeof this.readCodexDefaultModelsOnce>) => this.readCodexDefaultModelsOnce(...args),
       readDelegatedTurnAncestry: (...args: Parameters<typeof this.readDelegatedTurnAncestry>) => this.readDelegatedTurnAncestry(...args),
@@ -11078,6 +11087,17 @@ export class DesktopBackendRegistry {
     this.planLimits.clear("codex");
   }
 
+  /** Cached protocol readings only. Never use an account group to infer a particular login. */
+  factoryUsageWindows() {
+    const account = this.codexBackendSummary?.account;
+    const codex = this.planLimits.confirmedWindows("codex")
+      .filter(row => row.account === usageAccountKey(account))
+      .map(row => ({ ...row, backend: "codex" as const, plan: account?.planType }));
+    const claude = this.claudeBackend.confirmedUsageWindows()
+      .map(row => ({ ...row, backend: "claude" as const }));
+    return [...codex, ...claude];
+  }
+
   /** Account limits from providers other than Codex, each with its ledger provider. */
   private providerLimitObservations(): UsageLimitObservation[] {
     return PROVIDER_LIMIT_BACKENDS.flatMap((backend) => this.providerLimitObservation(backend) ?? []);
@@ -15852,6 +15872,10 @@ export class DesktopBackendRegistry {
       });
       return undefined;
     }
+  }
+
+  factoryReviewerSupported(backend: AppServerBackendKind) {
+    return backend === "codex" || (isAcpBackendId(backend) && this.acpBackend.supportsManagedReview(backend));
   }
 
   codexThreadProvider(threadId: string) {

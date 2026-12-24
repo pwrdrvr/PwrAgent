@@ -2,6 +2,11 @@ import { checkRouteScope, checkRoutingVersion } from "@pwragent/owner-core/turn-
 import {
   parseFactorySelection, parseTurnRouteContext, parseTurnRoutingRule, routeId, routeObject, type FactoryRoutingResult,
 } from "@pwragent/shared/turn-routing";
+import { factoryWindowProblem, FACTORY_USAGE_TTL_MS } from "@pwragent/owner-core/turn-routing-engine";
+import { factoryDispatchThread } from "./factory/factory-dispatch-backend";
+import { factoryUsage, type CodingOwner } from "./factory/factory-selection-policy";
+import { selectFactoryCoding } from "./factory-selection";
+import type { FactoryLaunchOwner } from "./factory-automatic-scheduler";
 import type { TurnRoutingService } from "./turn-routing";
 
 // The settings editor manages named selectors only. Leave unrelated profile
@@ -51,4 +56,88 @@ export async function factoryRouting(service: TurnRoutingService, request: unkno
   }
   const recent = input.action === "list" ? store.recentSelections?.() : undefined;
   return { ...(recent?.length ? { recent } : {}), rules: (snapshot ?? store.list()).filter(rule => rule.match.selector && !rule.set.apiKeyId && !rule.set.authProfileId), decision };
+}
+
+export type FactoryRoutingOwner = {
+  registry: CodingOwner & Pick<import("./app-server/backend-registry").DesktopBackendRegistry, "hasActiveTurn">;
+  readSetup: FactoryLaunchOwner["readSetup"];
+  now?: () => number;
+};
+
+function preference(value: unknown, projectKey: string, now: number) {
+  const input = routeObject(value, ["id", "enabled", "priority", "match", "set", "group", "factory"]);
+  const { durationMs, ...factory } = routeObject(input.factory, ["startsAt", "expiresAt", "durationMs", "usage"]);
+  const startsAt = factory.startsAt === undefined ? now : factory.startsAt;
+  if (durationMs !== undefined) {
+    if (typeof durationMs !== "number" || !Number.isSafeInteger(durationMs)
+      || typeof startsAt !== "number" || factory.expiresAt !== undefined) throw Error();
+    factory.expiresAt = startsAt + durationMs;
+  }
+  const rule = parseTurnRoutingRule({ ...input, factory: { ...factory, startsAt } });
+  if (rule.match.projectKey !== projectKey) throw Error();
+  return rule;
+}
+
+/** Scoped chat uses the same storage and compare-and-swap as profile tools.
+ * It cannot inspect credentials, edit a selector or create dispatch authority. */
+export async function factoryRuleOperation(
+  service: TurnRoutingService, name: string, args: Record<string, unknown>, authorized: () => Promise<boolean>,
+) {
+  const { factory, storage } = service;
+  const { projectKey } = parseTurnRouteContext({ backend: "codex", projectKey: args.projectKey });
+  if (!factory || !projectKey) throw Error();
+  const { readSetup, registry, now = Date.now } = factory;
+  const setup = await readSetup(projectKey);
+  if (setup.projectKey !== projectKey || !setup.tracked || !setup.ownership.complete || !setup.owner.instanceId) {
+    throw new Error("Factory routing requires a tracked project with verified ownership.");
+  }
+  const list = () => storage.list().filter(rule => rule.factory && rule.match.projectKey === projectKey);
+  const windows = async () => factoryUsage(registry, (await registry.listBackends({ includeUnavailable: true })).backends);
+  if (name === "routing_rule_list") {
+    const usage = [...(await windows()).values()];
+    const at = now();
+    return { projectKey, rules: list(), now: at, usageTtlMs: FACTORY_USAGE_TTL_MS,
+      usage: usage.map(row => ({ ...row, problem: factoryWindowProblem(row, at) })),
+      usageStatus: usage.length ? "observed" : "unavailable", models: setup.automation.models, holds: setup.plan.holds };
+  }
+  const rule = args.rule === undefined ? undefined : preference(args.rule, projectKey, now());
+  const id = rule?.id ?? (name === "routing_rule_test" ? undefined : routeId(args.id));
+  const previous = id ? storage.get(id) : undefined;
+  if (previous && (!previous.factory || previous.match.projectKey !== projectKey)) throw Error();
+  if (name === "routing_rule_get") return { rule: previous ?? null };
+  if (name === "routing_rule_delete" && id) {
+    if (!await authorized()) throw new Error("Routing access denied.");
+    return { deleted: storage.delete(id, checkRoutingVersion(previous?.version, args.expectedVersion) ?? previous?.version ?? 0) };
+  }
+  const usage = rule?.factory?.usage;
+  if (usage && rule.enabled && JSON.stringify(usage) !== JSON.stringify(previous?.factory?.usage)) {
+    const current = (await windows()).get(usage.window);
+    if (!current || factoryWindowProblem(current, now()) || current.resetAt !== usage.resetAt) {
+      throw new Error("Factory usage unavailable, stale or changed. List current windows before setting a condition.");
+    }
+  }
+  if (name === "routing_rule_upsert" && rule) {
+    if (!await authorized()) throw new Error("Routing access denied.");
+    return { rule: storage.upsert(rule, checkRoutingVersion(previous?.version, args.expectedVersion) ?? previous?.version ?? 0) };
+  }
+  if (name !== "routing_rule_test" || args.selection !== undefined) throw Error();
+  const { backend, role, stepKind } = parseTurnRouteContext(routeObject(args.context, ["backend", "role", "stepKind"]));
+  if ((role !== "review" && role !== "repair" && role !== "investigation")
+    || (stepKind !== "review" && stepKind !== "prompt" && stepKind !== "recovery")) throw Error();
+  const threadRef = args.threadRef;
+  const thread = typeof threadRef === "string" && factoryDispatchThread([threadRef], backend);
+  const held = (reason: string) => ({ source: "held", diagnostics: [reason] });
+  if (!thread || typeof threadRef !== "string" || !setup.eligibleThreadRefs.includes(threadRef)
+    || setup.automation.excludedThreadRefs.includes(threadRef)) return held("Thread excluded or unavailable on this owner.");
+  if (registry.hasActiveTurn(thread.threadId, backend)) return held("Thread already running.");
+  if (setup.plan.holds.length || setup.plan.digest !== setup.assignment.attestedPlanDigest
+    || setup.localPolicy?.autopilotMode !== "semi_auto" || !["semi_auto", "enforce"].includes(setup.effectiveMode)) {
+    return held(setup.plan.holds[0] ?? "Confirm Factory project policy and model plan.");
+  }
+  if (stepKind !== "recovery" && (setup.workflow.prMode !== "late"
+    || !setup.workflow.steps.some(step => step.kind === stepKind))) return held("Step unavailable in this workflow.");
+  return selectFactoryCoding({
+    projectKey, backend, role, stepKind, threadRef, threadId: thread.threadId,
+    automation: setup.automation, planDigest: setup.plan.digest,
+  }, registry, () => rule ? [...list().filter(item => item.id !== id), { ...rule, version: 0 }] : list(), now);
 }

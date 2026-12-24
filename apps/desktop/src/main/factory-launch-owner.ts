@@ -56,7 +56,7 @@ export function createFactoryLaunchOwner(options: {
   const { registry, evidenceDir, readSetup, authority } = options;
   const review = createOwnerFactoryLaunchReview(registry, evidenceDir, {
     reserveSpend: authority.reserveSpend,
-    maxTurnUsd: (input, role, model) => model && input.automation.models[role] === model
+    maxTurnUsd: (input, role, model) => model && (input.automation.models[role] === model || input.automation.models.fallback === model)
       ? input.automation.turnMaxUsd : undefined,
   });
   const verify = createFactoryLaunchVerify({ evidenceDir });

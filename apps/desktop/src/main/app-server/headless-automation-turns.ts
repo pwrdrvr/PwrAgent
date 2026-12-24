@@ -159,7 +159,7 @@ export class HeadlessAutomationTurns {
     // to workers on the same provider.
     const pin = params.factoryPin;
     const defaults = !pin && agentBackend === params.backend ? overlay : undefined;
-    const pinnedEffort = pin && (factoryReasoningEffort(pin.model) ?? pin.reasoningEffort);
+    const pinnedEffort = pin && (pin.reasoningEffort ?? factoryReasoningEffort(pin.model));
     if (pin && (params.model !== pin.model || params.cwd !== pin.worktreePath || params.workflowAdmission)) {
       throw new Error("Recovery worker model or checkout changed.");
     }

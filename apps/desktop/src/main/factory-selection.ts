@@ -1,5 +1,5 @@
 import {
-  explainTurnRoute, matchingTurnRules, resolveTurnRoute, turnRouteDestination,
+  factoryPreferenceProblem, explainTurnRoute, matchingTurnRules, resolveTurnRoute, turnRouteDestination,
 } from "@pwragent/owner-core/turn-routing-engine";
 import { codexProviderIdOfModel } from "@pwragent/shared/codex-model-providers";
 import { findOfferedModelOption } from "@pwragent/shared/model-menu";
@@ -10,6 +10,9 @@ import {
   type FactoryDefaults, type FactoryModel, type FactoryRouteTrace, type FactorySelection,
   type StoredTurnRoutingRule, type TurnRouteContext, type TurnRouteDecision, type TurnRouteTarget,
 } from "@pwragent/shared/turn-routing";
+import {
+  codingHold, codingTargets, factoryUsage, type CodingOwner, type CodingRequest, type CodingTarget,
+} from "./factory/factory-selection-policy";
 import { hasAcpStructuredHelper } from "./app-server/acp-structured-generation";
 import { evaluateDesktopProviderAutomationPolicy } from "./settings/provider-automation-policy-service";
 
@@ -187,4 +190,67 @@ export async function resolveFactorySelection(
     return structuredClone({ ...decision, trace });
   }
   return blocked("No eligible model. " + (trace.skipped.at(-1)?.reason ?? last?.diagnostics[0] ?? "Check the provider catalog."), last);
+}
+
+export type CodingDecision = {
+  effective?: CodingTarget;
+  source: "rule" | "default" | "held";
+  ruleId?: string;
+  until?: number;
+  nextEvaluationAt?: number;
+  skipped: { id: string; index?: number; reason: string }[];
+  diagnostics: string[];
+};
+
+/** Pre-admission only. Never replace a pinned target on a running turn. */
+export async function selectFactoryCoding(
+  request: CodingRequest, owner: CodingOwner, readRules: () => readonly StoredTurnRoutingRule[], clock = Date.now,
+): Promise<CodingDecision> {
+  const result: CodingDecision = { source: "held", skipped: [], diagnostics: [] };
+  const hold = codingHold(request);
+  if (hold) return { ...result, diagnostics: [hold] };
+  const { backends } = await owner.listBackends({ includeUnavailable: true });
+  const resolve = codingTargets(request, owner, backends);
+  const rules = readRules().filter(rule => rule.factory && rule.match.projectKey === request.projectKey)
+    .sort((a, b) => b.priority - a.priority || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const windows = rules.some(rule => rule.factory?.usage) ? factoryUsage(owner, backends) : new Map();
+  const now = clock();
+  function boundary(at: number) {
+    if (at > now && (!result.nextEvaluationAt || at < result.nextEvaluationAt)) result.nextEvaluationAt = at;
+  }
+  for (const rule of rules) {
+    const { id, factory } = rule;
+    const { startsAt, expiresAt, usage } = factory!;
+    const reason = factoryPreferenceProblem(rule, request, now, windows);
+    const until = usage?.condition === "until_reset" ? Math.min(expiresAt, usage.resetAt) : expiresAt;
+    if (rule.enabled) {
+      boundary(startsAt);
+      boundary(until);
+      if (usage) boundary(usage.resetAt);
+    }
+    if (reason || result.effective) {
+      result.skipped.push({ id, reason: reason ?? "Lower priority." });
+      continue;
+    }
+    for (const [index, member] of rule.group!.entries()) {
+      const target = resolve(member);
+      if (typeof target === "string") result.skipped.push({ id, index, reason: target });
+      else {
+        result.effective = target;
+        result.ruleId = id;
+        result.until = until;
+        result.source = "rule";
+        break;
+      }
+    }
+  }
+  if (!result.effective) {
+    const target = resolve();
+    if (typeof target === "string") result.diagnostics.push(target);
+    else {
+      result.effective = target;
+      result.source = "default";
+    }
+  }
+  return result;
 }

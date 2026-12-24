@@ -2,9 +2,9 @@ import { realpath } from "node:fs/promises";
 import { isAbsolute, relative, sep } from "node:path";
 import { resolveStepPromptText } from "@pwragent/shared/factory-workflow";
 import { isGitObjectId } from "@pwragent/shared/git-object-id";
-import { reasoningEffortsForModel } from "@pwragent/shared/model-defaults";
+import { selectFactoryCoding } from "../factory-selection";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
-import { FactoryDispatchRefused, factoryReasoningEffort } from "../app-server/factory-turn-pin";
+import { FactoryDispatchRefused } from "../app-server/factory-turn-pin";
 import type { FactoryLaunchInput, FactoryLaunchReservation } from "../factory-automatic-scheduler";
 import { getExistingDesktopConfigStore } from "../settings/desktop-settings-singleton";
 import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
@@ -55,23 +55,7 @@ export const verifyLaunchSignatures: LaunchReviewPorts["verifySignedRange"] = as
 export function createOwnerFactoryLaunchReview(
   registry: DesktopBackendRegistry, evidenceDir: string, spend: FactoryLaunchSpend,
 ) {
-  async function backendForModel(model: string) {
-    const matches = (await registry.listBackends()).backends.flatMap((entry) =>
-      entry.available ? entry.launchpadOptions?.models?.filter((candidate) => candidate.id === model)
-        .map((candidate) => ({ entry, candidate })) ?? [] : []);
-    if (matches.length !== 1) throw new Error(`Select one unambiguous provider for ${model} in Factory settings.`);
-    const { entry, candidate } = matches[0]!;
-    const effort = factoryReasoningEffort(model);
-    if (effort && (candidate.supportsReasoning === false
-      || !reasoningEffortsForModel(entry.launchpadOptions, candidate).includes(effort))) {
-      throw new Error(`Confirm that ${model} supports ${effort} reasoning on this owner before running.`);
-    }
-    return entry.kind;
-  }
-  async function guard(input: FactoryLaunchInput, model: string, provider = input.backend, reservation?: FactoryLaunchReservation) {
-    if (await backendForModel(model) !== provider) {
-      throw new Error(`The provider for ${model} changed. Confirm the execution plan.`);
-    }
+  async function guard(input: FactoryLaunchInput, reservation?: FactoryLaunchReservation) {
     if (await registry.resolveThreadWorkspaceCwd(input.backend, input.threadId) !== input.worktreePath) {
       throw new Error("The implementing thread no longer owns this worktree.");
     }
@@ -79,7 +63,13 @@ export function createOwnerFactoryLaunchReview(
     else await input.authorize();
   }
   return createFactoryLaunchReview({
-    evidenceDir, ...spend, backendForModel, inspect: inspectLaunchReview, verifySignedRange: verifyLaunchSignatures,
+    evidenceDir, ...spend, inspect: inspectLaunchReview, verifySignedRange: verifyLaunchSignatures,
+    select(input, role) {
+      return selectFactoryCoding({
+        ...input, projectKey: input.ownerProjectKey, role, threadRef: input.item.threadRef,
+        stepKind: input.step.kind === "review" ? "review" : "prompt",
+      }, registry, () => registry.turnRouting?.storage?.list() ?? []);
+    },
     async listSkills(input) {
       const cwd = input.worktreePath;
       const { data } = await registry.listSkills({ ...identity(input), cwd, cwds: [cwd], catalog: "skills", refresh: true });
@@ -107,7 +97,7 @@ export function createOwnerFactoryLaunchReview(
         },
       }, {
         model, reasoningEffort, worktreePath: input.worktreePath,
-        authorize: (reservation) => guard(input, model, input.backend, reservation),
+        authorize: (reservation) => guard(input, reservation),
       });
       if (started.status !== "started") throw new Error("Factory turn was not admitted at the checkpoint.");
       return { turnId: started.turnId };
@@ -120,7 +110,7 @@ export function createOwnerFactoryLaunchReview(
       }
       return registry.startFactoryLaunchReview(request, {
         claimId: input.claimId, headOid: input.headOid, baseOid: input.baseOid, investigationTurnId: investigation.turnId,
-        authorize: (reservation) => guard(input, request.model!, request.reviewBackend, reservation),
+        authorize: (reservation) => guard(input, reservation),
       });
     },
     active(input, attempt) {

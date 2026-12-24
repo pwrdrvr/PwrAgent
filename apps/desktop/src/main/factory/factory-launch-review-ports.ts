@@ -39,6 +39,7 @@ export interface LaunchReviewPorts extends FactoryLaunchSpend {
   inspect(input: FactoryLaunchInput): Promise<string>;
   verifySignedRange(input: FactoryLaunchInput, from: string, to: string, commits: string[]): Promise<void>;
   listSkills(input: FactoryLaunchInput): Promise<AppServerSkillSummary[]>;
+  select?(input: FactoryLaunchInput, role: LaunchRole): Promise<import("../factory-selection").CodingDecision>;
   backendForModel?(model: string): Promise<FactoryLaunchInput["backend"]>;
   savedPrompt(input: FactoryLaunchInput): string;
   startTurn(input: FactoryLaunchInput, request: {

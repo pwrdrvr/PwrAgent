@@ -147,7 +147,8 @@ async function ownerFixture(investigate = false) {
   const providers = await registry.listBackends({ includeUnavailable: true });
   vi.spyOn(registry, "listBackends").mockResolvedValue({
     ...providers, backends: providers.backends.filter((b) => b.kind === "codex").map((b) => ({
-      ...b, available: true, launchpadOptions: { models },
+      ...b, available: true, discoveryPending: false, account: { accountId: "fixture", planType: "test" },
+      capabilities: { ...b.capabilities, startTurn: true, reviewRunner: true }, launchpadOptions: { models },
     })),
   });
   vi.spyOn(registry, "listSkills").mockResolvedValue({ data: [{ cwd, skills: FACTORY_PR_LATE_SKILLS.map((name) => ({ name })) }] });
@@ -168,7 +169,7 @@ async function ownerFixture(investigate = false) {
     },
     resume: false, openPrAuthority: "ask",
     step: { kind: "review", id: "review", gate: "auto", label: "Review" },
-    automation: { mode: "live", paused: false, excludedThreadRefs: [] as string[], spendUsd: 5,
+    automation: { mode: "live", paused: false, excludedThreadRefs: [] as string[], spendUsd: 5, turnMaxUsd: 0,
       models: { review: model, repair: model, investigation: model }, mergeAuthority: "observe", repairAuthority: "ask" },
     item: {
       ...thread, key: "thread:codex:author", threadRef: "codex:author", projectKey: "directory:" + cwd, projectLabel: "Repo",
