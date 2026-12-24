@@ -97,7 +97,21 @@ export interface FactoryPromptSnippet {
 
 export type FactoryProjectModelRole = "decision" | "investigation" | "review" | "repair" | "fallback";
 
-export interface FactoryProjectAutomation {
+export type FactoryCodingRole = Exclude<FactoryProjectModelRole, "decision">;
+
+export type FactoryModelOptions = Partial<Record<FactoryCodingRole, {
+  reasoningEffort?: string;
+  /** Constraint on the advertised model, never a request to enlarge its window. */
+  contextWindow?: number;
+  accountRef?: string;
+}>> & { decision?: { accountRef: string } };
+
+export interface FactoryModelSelection {
+  models: Partial<Record<FactoryProjectModelRole, string>>;
+  modelOptions?: FactoryModelOptions;
+}
+
+export interface FactoryProjectAutomation extends FactoryModelSelection {
   mode: "observe" | "live";
   paused: boolean;
   excludedThreadRefs: string[];
@@ -109,7 +123,6 @@ export interface FactoryProjectAutomation {
   jevMaxUsd?: number;
   /** Operator-attested upper bound per coding turn, including retries. */
   turnMaxUsd?: number;
-  models: Partial<Record<FactoryProjectModelRole, string>>;
 }
 
 export function resolveFactoryProjectAutomation(assignment?: FactoryProjectWorkflowAssignment): FactoryProjectAutomation {

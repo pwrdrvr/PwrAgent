@@ -5,7 +5,7 @@ import {
 } from "@pwragent/shared/setup-proposal";
 
 const providers = { jev: "Jev", openai: "OpenAI" };
-const sources = { repository: "Repository policy", machine: "This machine", default: "PwrAgent’s default" };
+const sources = { repository: "Repository policy", machine: "This machine", fleet: "Fleet share", default: "PwrAgent’s default" };
 
 /** Blank and malformed text stay invalid instead of becoming zero. */
 function amount(text: string) {
@@ -16,14 +16,16 @@ function amount(text: string) {
 export function useSetupSpending(plan: FactorySetupPlan, grants: readonly FactorySetupGrant[]) {
   const [selected, setSelected] = useState<FactorySpendingGrant[]>([]);
   const [daily, setDaily] = useState(() => plan.spending ? String(plan.spending.offeredDailyUsd) : "");
-  const [perCall, setPerCall] = useState("");
+  const [perCall, setPerCall] = useState(() => plan.preferences?.decisionMaxUsd?.toString() ?? "");
+  const [perTurn, setPerTurn] = useState(() => plan.preferences?.turnMaxUsd?.toString() ?? "");
   const decision = plan.spending?.decision;
   const spending: FactorySpendingApproval = {
+    ...(selected.includes("coding_turns") ? { turnMaxUsd: amount(perTurn) } : {}),
     ...(selected.includes("daily_spend") ? { dailyUsd: amount(daily) } : {}),
     ...(selected.includes("decision_calls") && decision?.bound === "operator" ? { decisionMaxUsd: amount(perCall) } : {}),
   };
   return {
-    selected, daily, setDaily, perCall, setPerCall,
+    selected, daily, setDaily, perCall, setPerCall, perTurn, setPerTurn,
     toggle: (grant: FactorySpendingGrant) => setSelected((prev) => prev.includes(grant)
       ? prev.filter((item) => item !== grant) : [...prev, grant]),
     approval: selected.length ? spending : undefined,
@@ -31,16 +33,21 @@ export function useSetupSpending(plan: FactorySetupPlan, grants: readonly Factor
   };
 }
 
-export function SetupSpendingSection({ plan, state, editable, busy, approved }: {
+export function SetupSpendingSection({ plan, state, editable, busy, approved, observed }: {
   plan: FactorySetupPlan;
   state: ReturnType<typeof useSetupSpending>;
   editable: boolean;
   busy: boolean;
   approved?: FactorySpendingApproval;
+  observed?: ReadonlyMap<string, unknown>;
 }) {
   const { spending } = plan;
   if (!spending) return null;
   const { decision, codingTurns, requestCeilings: ceilings } = spending;
+  const confirmed = observed ? observed.get("costsConfirmed") : codingTurns.confirmed;
+  const maximum = observed
+    ? observed.get(observed.has("effectiveTurnMaxUsd") ? "effectiveTurnMaxUsd" : "turnMaxUsd")
+    : codingTurns.maxUsd;
   const offered = offeredSetupGrants(plan);
   const selected = (grant: FactorySpendingGrant) => state.selected.includes(grant);
   const entered = selected("daily_spend") ? amount(state.daily) : spending.currentDailyUsd;
@@ -95,9 +102,22 @@ export function SetupSpendingSection({ plan, state, editable, busy, approved }: 
         {decision?.enabled && <div>To change the maximum, turn decision calls off in Factory setup, then approve a new proposal.</div>}
       </div>
       <div>
-        <div>Coding turns · {codingTurns.confirmed
-          ? "Costs confirmed. They share this limit, up to " + usd(codingTurns.maxUsd ?? 0) + " counted per turn. A running turn isn’t stopped at that amount."
-          : "Costs not confirmed. They stay held."}</div>
+        {offered.includes("coding_turns") && <>
+          {choice("coding_turns", "Confirm coding costs for the reviewed models and accounts")}
+          {editable && selected("coding_turns") && <label className="persona-spending__amount">
+            Most one turn can cost, including retries and fallback (USD)
+            <input inputMode="decimal" value={state.perTurn} disabled={busy} onChange={(event) => state.setPerTurn(event.target.value)} />
+          </label>}
+          <div>Confirm the Jev maximum above too. Use zero for coding only if there is no marginal cost.</div>
+        </>}
+        {approved?.turnMaxUsd !== undefined && <div>Approved per turn · {usd(approved.turnMaxUsd)}</div>}
+        <div>Coding turns · {editable && selected("coding_turns")
+          ? "Approval confirms these costs. A running turn isn’t stopped at that amount."
+          : confirmed === true && typeof maximum === "number"
+          ? "Costs confirmed. They share this limit, up to " + usd(maximum) + " counted per turn. A running turn isn’t stopped at that amount."
+          : confirmed === false || maximum === null
+          ? "Costs not confirmed. They stay held."
+          : "The owner couldn’t verify coding costs."}</div>
         <div>Up to {ceilings.threadsPerProjectDay} threads per day, each with {ceilings.turnsPerThreadDay} turns
           and {ceilings.decisionsPerThreadDay} decision calls.</div>
         <div>Limits set in your provider account aren’t visible here and may stop calls sooner.</div>

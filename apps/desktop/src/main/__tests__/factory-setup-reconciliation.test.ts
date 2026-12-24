@@ -42,11 +42,11 @@ custom = "keep me" # preserve
 const models = { decision: "jev-latest", review: "coder", investigation: "coder", repair: "coder" };
 const source = { ref: "origin/main", commitOid: "b".repeat(40), found: false };
 
-async function setup(extra: string) {
+async function setup(extra: string, beforeSave?: (configPath: string) => Promise<void>, prefix = header) {
   const { tempDir, dbPath } = createTempStateDb("factory-reconcile-");
   const configPath = path.join(tempDir, "config.toml");
   const db = StateDb.open(dbPath);
-  await writeFile(configPath, header + extra);
+  await writeFile(configPath, prefix + extra);
   const open = () => new DesktopConfigStore({ configPath, storage: new DurableConfigSnapshotStore(db) });
   let store = open();
   const binding = () => factoryDecisionBinding(false, store.read("models"), store.read("apiKeys").keys);
@@ -71,9 +71,10 @@ async function setup(extra: string) {
     }),
     head: async () => "a".repeat(40),
     skills: async () => [...FACTORY_PR_LATE_SKILLS],
-    async save({ assignment, revision, grants, decisionRevision, preserveTracking }) {
+    async save({ assignment, revision, grants, decisionRevision, preserveTracking, fleetScope }) {
+      await beforeSave?.(configPath);
       await store.write({ factory: { projectWorkflow: { projectKey: key, assignment } } }, ["factory"], {
-        expectedFactoryRevision: revision, operatorGrants: grants, expectedDecisionRevision: decisionRevision,
+        expectedFactoryRevision: revision, fleetScope, operatorGrants: grants, expectedDecisionRevision: decisionRevision,
         operatorTracking: preserveTracking,
       });
     },
@@ -203,6 +204,122 @@ it("records separately approved low-risk auto-merge and reads it back after rest
     expect(f.config().workflowLibrary?.assignments[key]?.automation).toMatchObject({
       mergeAuthority: "auto_low", spendUsd: 3, excludedThreadRefs: ["two"],
     });
+  } finally {
+    await f.close();
+  }
+});
+
+it.each([true, false])("attests one plan including the proposed Jev route (already saved = %s)", async (hasRoute) => {
+  const f = await setup(`tracked = true
+workflow = "pr-late"
+open_pr_authority = "auto_ready"
+automation_mode = "observe"
+automation_paused = false
+excluded_thread_refs = ["two"]
+repair_authority = "auto_push"
+merge_authority = "observe"
+automation_spend_usd = 0
+${hasRoute ? 'decision_model = "jev-latest"' : ""}
+daily_spend_usd = 7
+`);
+  try {
+    const preferences = { models: { review: "coder", investigation: "coder", repair: "coder" }, dailyUsd: 5, turnMaxUsd: 0.5, decisionMaxUsd: 0.02, semiAuto: true, autoMergeLow: true };
+    const plan = await f.engine.plan(key, preferences);
+    expect(plan.prerequisites).toEqual([]);
+    expect(offeredSetupGrants(plan)).toEqual(expect.arrayContaining(["daily_spend", "decision_calls", "coding_turns", "auto_merge_low"]));
+    const result = await f.engine.apply(plan, [...plan.requiredGrants, "daily_spend", "decision_calls", "coding_turns"],
+      undefined, { dailyUsd: 5, turnMaxUsd: 0.5, decisionMaxUsd: 0.02 });
+    expect(result.remaining).toEqual([]);
+    expect(result.status).toBe("applied");
+    f.restart();
+    expect(f.config().workflowLibrary?.assignments[key]).toMatchObject({
+      workflowId: "pr-late", openPrAuthority: "auto_ready", decisionCalls: { maxUsd: 0.02 },
+      automation: { models, turnMaxUsd: 0.5, jevMaxUsd: 0.02, spendUsd: 5, excludedThreadRefs: ["two"],
+        mode: "live", repairAuthority: "auto_push", mergeAuthority: "observe" },
+    });
+  } finally {
+    await f.close();
+  }
+});
+
+it("reports only requested changes after an observe-only model edit", async () => {
+  const f = await setup(existing.replace("pr-early", "pr-late").replace("ask", "auto_push")
+    + 'tracked = true\nopen_pr_authority = "auto_ready"\n');
+  try {
+    const plan = await f.engine.plan(key, { models: { fallback: "coder" }, semiAuto: false });
+    expect(plan.requiredGrants).toContain("model_plan");
+    const omitted = await f.engine.apply(plan, []);
+    expect(omitted.remaining.map((entry) => entry.grant)).toContain("model_plan");
+    const applied = await f.engine.apply(plan, plan.requiredGrants);
+    expect(applied.remaining).toEqual([]);
+    expect(applied.status).toBe("applied");
+    expect(f.config().workflowLibrary?.assignments[key]?.automation).toMatchObject({
+      mode: "observe", models: { fallback: "coder" },
+    });
+  } finally {
+    await f.close();
+  }
+});
+
+it("refuses to commit a reviewed turn maximum when a fleet share shrinks at the TOML write", async () => {
+  const config = existing + `
+[factory.enrollment]
+daily_spend_usd = 5
+
+[[factory.fleet]]
+repository_key = "github.com/org/repo"
+project_key = "directory:/fixture"
+revision = 1
+updated_at = 1
+updated_by = "here"
+members = ["here"]
+daily_budget_usd = 5
+share_coordinator = "here"
+share_epoch = 1
+share_sequence = 1
+share_ceiling_usd = 5
+share_usd = 2
+`;
+  const changed = header + config.replace("share_usd = 2", "share_usd = 0.25");
+  const f = await setup(config, (path) => writeFile(path, changed));
+  try {
+    const costs = { turnMaxUsd: 1, decisionMaxUsd: 0.03 };
+    const plan = await f.engine.plan(key, { ...costs, semiAuto: true });
+    expect(plan.spending?.limits).toContainEqual({ source: "fleet", usd: 2 });
+    expect(offeredSetupGrants(plan)).toContain("coding_turns");
+    const result = await f.engine.apply(plan, [...plan.requiredGrants, "decision_calls", "coding_turns"], undefined, costs);
+    expect(await readFile(f.configPath, "utf8")).toBe(changed);
+    expect(result.status).toBe("stale");
+  } finally {
+    await f.close();
+  }
+});
+
+it.each(["pr_late", "semi_auto"])("withholds merge without %s but saves independent grouped grants", async (omit) => {
+  const f = await setup(existing);
+  try {
+    const spending = { dailyUsd: 5, turnMaxUsd: 0.5, decisionMaxUsd: 0.02 };
+    const plan = await f.engine.plan(key, { ...spending, models: { fallback: "coder" }, semiAuto: true, autoMergeLow: true });
+    expect(plan.requiredGrants).toContain(omit);
+    expect(offeredSetupGrants(plan)).toContain("auto_merge_low");
+    const grants = [...plan.requiredGrants.filter((grant) => grant !== omit), ...offeredSetupGrants(plan)];
+    const result = await f.engine.apply(plan, grants, undefined, spending);
+    expect(result.remaining.map((entry) => entry.grant)).toContain("auto_merge_low");
+    f.restart();
+    expect(f.config().workflowLibrary?.assignments[key]?.automation).toMatchObject({
+      models: { fallback: "coder" }, mode: "observe", mergeAuthority: "observe", spendUsd: 5, turnMaxUsd: 0.5,
+    });
+  } finally {
+    await f.close();
+  }
+});
+
+it("shows the missing Jev prerequisite before offering a dependent model plan", async () => {
+  const f = await setup(existing.replace('decision_model = "jev-latest"', ""), undefined, header.slice(header.indexOf("[[factory.projects]]")));
+  try {
+    const plan = await f.engine.plan(key, { models: { fallback: "coder" }, semiAuto: false });
+    expect(plan.requiredGrants).toContain("model_plan");
+    expect(plan.prerequisites).toContainEqual(expect.objectContaining({ grant: "model_plan", remedy: "decision_account" }));
   } finally {
     await f.close();
   }

@@ -2,7 +2,7 @@ import type { AppServerBackendKind } from "./contracts/normalized-app-server";
 
 export const factorySetupGrants = [
   "track_project", "pr_late", "route_jev", "observe_merge", "open_ready_pr", "repair_push", "semi_auto",
-  "daily_spend", "decision_calls",
+  "model_plan", "daily_spend", "decision_calls", "coding_turns",
   "auto_merge_low",
 ] as const;
 
@@ -25,7 +25,16 @@ export interface FactorySetupBlocker {
 /** An offered setting. Never selected for the operator, implied by another grant or counted as remaining. */
 export type FactorySetupOptIn = FactorySetupPlan["changes"][number];
 
-export type FactorySpendingGrant = "daily_spend" | "decision_calls";
+export type FactorySpendingGrant = "daily_spend" | "decision_calls" | "coding_turns";
+
+/** Untrusted suggestions. Never apply these amounts directly or infer a cost from a model. */
+export interface FactorySetupPreferences extends Partial<import("./factory-workflow").FactoryModelSelection> {
+  dailyUsd?: number;
+  decisionMaxUsd?: number;
+  turnMaxUsd?: number;
+  semiAuto?: boolean;
+  autoMergeLow?: boolean;
+}
 
 /** What the operator reads before entering an amount. Display and bounds only, never authority. */
 export interface FactorySetupSpending {
@@ -36,7 +45,7 @@ export interface FactorySetupSpending {
   /** A starting value for the operator to review, not a default that applies itself. */
   offeredDailyUsd: number;
   /** Lower of these and the approved amount is enforced. */
-  limits: { source: "repository" | "machine" | "default"; usd: number }[];
+  limits: { source: "repository" | "machine" | "fleet" | "default"; usd: number }[];
   decision?: {
     provider: "jev" | "openai";
     model: string;
@@ -60,9 +69,12 @@ export interface FactorySetupSpending {
 export interface FactorySpendingApproval {
   dailyUsd?: number;
   decisionMaxUsd?: number;
+  turnMaxUsd?: number;
 }
 
 export interface FactorySetupPlan {
+  preferences?: FactorySetupPreferences;
+  codingPlan?: { digest: string; requiresConfirmation: boolean };
   optIns?: FactorySetupOptIn[];
   spending?: FactorySetupSpending;
   info?: { setting: string; value: string }[];
@@ -159,8 +171,8 @@ export type SetupProposalDecision = { id: string; version: number } & (
 export interface SetupProposalRequester {
   /** Audit an already refused request. Cannot resolve, refresh or issue a grant. */
   recordRefusal?(caller: SetupCaller, proposalId: string): void;
-  discover(caller: SetupCaller, projectKey: string): Promise<SetupDiscovery>;
-  request(caller: SetupCaller, projectKey: string): Promise<SetupProposal>;
+  discover(caller: SetupCaller, projectKey: string, preferences?: FactorySetupPreferences): Promise<SetupDiscovery>;
+  request(caller: SetupCaller, projectKey: string, preferences?: FactorySetupPreferences): Promise<SetupProposal>;
   status(caller: SetupCaller, proposalId: string, version?: number): Promise<SetupProposal>;
 }
 
@@ -204,6 +216,25 @@ export function setupSpendingError(
 ): string | undefined {
   const daily = grants.includes("daily_spend");
   const calls = grants.includes("decision_calls");
+  const coding = grants.includes("coding_turns");
+  const automatic = grants.includes("semi_auto") || grants.includes("auto_merge_low");
+  if (amounts.turnMaxUsd !== undefined && !coding) return "Review the coding cost approval again.";
+  if (plan.codingPlan && (coding || automatic)) {
+    const { spending } = plan;
+    if (!spending || (coding && !offeredSetupGrants(plan).includes("coding_turns"))) return "Coding turns are unavailable.";
+    if (plan.requiredGrants.some((grant) => (grant === "route_jev" || grant === "model_plan") && !grants.includes(grant))) {
+      return "Include the reviewed models and decision route.";
+    }
+    if (plan.codingPlan.requiresConfirmation && !coding) return "Confirm coding costs before enabling automation.";
+    const limit = effectiveDailyUsd(spending, daily ? amounts.dailyUsd : undefined);
+    const turn = coding ? amounts.turnMaxUsd : spending.codingTurns.maxUsd;
+    const call = calls ? amounts.decisionMaxUsd : spending.decision?.maxUsd;
+    if (!(limit > 0)) return "Set a daily limit before enabling automation.";
+    if (turn === undefined || turn < 0 || spendMicros(turn) === undefined || turn > limit) {
+      return "Confirm a coding turn maximum within the daily limit.";
+    }
+    if (!isSpendAmount(call) || call > limit) return "Confirm a Jev decision maximum within the daily limit.";
+  }
   // An amount without its grant is a mismatch between what was shown and sent.
   if ((amounts.dailyUsd !== undefined && !daily) || (amounts.decisionMaxUsd !== undefined && !calls)) {
     return "Review the spending approval again.";

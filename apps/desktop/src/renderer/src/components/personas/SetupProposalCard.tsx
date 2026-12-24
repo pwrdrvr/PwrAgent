@@ -77,12 +77,11 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, onOp
   }
   const grants = plan.requiredGrants.filter((grant) => !blocked.has(grant) && !excluded.includes(grant));
   const needsInput = pending && setupNeedsInput(plan);
-  const spending = useSetupSpending(plan, grants);
   // Spending has its own section, because the operator also enters its amounts.
   const optIns = pending ? (plan.optIns ?? []).filter(({ grant }) => optInLabels[grant]) : [];
-  const approvals = [
-    ...grants, ...optIns.map(({ grant }) => grant).filter((grant) => optedIn.includes(grant)), ...spending.selected,
-  ];
+  const requested = [...grants, ...optIns.map(({ grant }) => grant).filter((grant) => optedIn.includes(grant))];
+  const spending = useSetupSpending(plan, requested);
+  const approvals = [...requested, ...spending.selected];
   const canApprove = pending && !expired && !busy && !spending.error
     && (approvals.length > 0 || !plan.requiredGrants.length && !needsInput);
   function approve() {
@@ -316,7 +315,8 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, onOp
             {grant === "open_ready_pr" && "Single ready PR · "}<code>{setting} → {valueText(after)}</code>
           </div>)}
         </div>}
-        <SetupSpendingSection plan={plan} state={spending} editable={Boolean(decide) && pending && !expired} busy={busy} approved={proposal.approvedSpending} />
+        <SetupSpendingSection plan={plan} state={spending} editable={Boolean(decide) && pending && !expired}
+          busy={busy} approved={proposal.approvedSpending} observed={actual ? observed : undefined} />
         <strong>Not included</strong>
         <div>Unlinked branches aren’t picked up. Only branches a thread worked on.</div>
         {Array.from(omissions, (message) => <div key={message}>{message}</div>)}

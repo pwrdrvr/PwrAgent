@@ -241,7 +241,7 @@ import {
 } from "./factory-project-policy";
 import { factoryFleetEdits, readFactoryFleetConfig } from "./factory-fleet-config";
 import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
-import { factoryDecisionBinding, factorySettingsRevision } from "./factory-project-automation";
+import { factoryDecisionBinding, factorySettingsRevision, FactorySetupConflict, type FactorySetupFleetScope } from "./factory-project-automation";
 import { factoryProjectWorkflowEdits, factoryWorkflowLibraryEdits, readFactoryWorkflowLibrary } from "./factory-workflow-config";
 import { resolveActiveProfilePath } from "../profile";
 import {
@@ -826,6 +826,7 @@ export function acpAgentEnabledFor(
 
 export type FactorySetupWriteGuard = {
   expectedFactoryRevision: string;
+  fleetScope?: FactorySetupFleetScope;
   operatorGrants?: readonly import("@pwragent/shared/setup-proposal").FactorySetupGrant[];
   operatorTracking?: boolean;
   expectedDecisionRevision?: string;
@@ -2884,13 +2885,14 @@ function factorySettingsEdits(
     if (setup && setup.expectedFactoryRevision !== factorySettingsRevision({
       ...readFactoryProjectSettings(currentTables.factory?.projects),
       workflowLibrary: readFactoryWorkflowLibrary(currentTables.factory),
-    }, projectKey)) throw new Error("Project settings changed. Refresh Factory setup.");
+      ...(setup.fleetScope ? readFactoryFleetConfig(currentTables) : {}),
+    }, projectKey, setup.fleetScope)) throw new FactorySetupConflict("Project settings changed. Refresh Factory setup.");
     if (setup?.expectedDecisionRevision !== undefined) {
       const config = normalizeDesktopConfig(currentTables);
       const model = assignment.automation?.models.decision;
       const current = factoryDecisionBinding(model === OPENAI_DECISIONS_MODEL, config.models, config.apiKeys?.keys);
       if (current?.accountRevision !== setup.expectedDecisionRevision || current.model !== model) {
-        throw new Error("The decision account changed. Preview Factory setup again.");
+        throw new FactorySetupConflict("The decision account changed. Preview Factory setup again.");
       }
     }
     edits.push(...factoryProjectWorkflowEdits(

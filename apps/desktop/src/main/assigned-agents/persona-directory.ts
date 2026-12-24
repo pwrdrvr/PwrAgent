@@ -97,6 +97,30 @@ export const ROLE_CONFIGURABLE_TOOLS: readonly PersonaToolOption[] = [
     category: "prompts",
   },
   {
+    name: "read_factory_project_setup",
+    label: "Read Factory setup",
+    description: "Inspect project settings, available models and approval holds.",
+    category: "factory",
+  },
+  {
+    name: "setup_discover",
+    label: "Preview a setup proposal",
+    description: "See which project settings the operator could review.",
+    category: "factory",
+  },
+  {
+    name: "setup_request",
+    label: "Propose project setup",
+    description: "Request operator review without approving or applying settings.",
+    category: "factory",
+  },
+  {
+    name: "setup_status",
+    label: "Read proposal results",
+    description: "Read the outcome of this thread’s setup proposal.",
+    category: "factory",
+  },
+  {
     name: "configure_factory_project_workflow",
     label: "Configure Factory workflow",
     description: "Update a project’s Factory workflow settings. Also requires Full access on the worker.",
