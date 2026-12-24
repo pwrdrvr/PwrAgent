@@ -111,9 +111,9 @@ decision_model = "jev-latest"
   });
   const engine = createFactorySetupReconciler({
     readRegisteredPolicy, environment, head: async () => "b".repeat(40), skills: async () => [...FACTORY_PR_LATE_SKILLS],
-    async save({ assignment, revision, grants, decisionRevision, preserveTracking }) {
+    async save({ assignment, revision, grants, decisionRevision, preserveTracking, fleetScope }) {
       await settings.write({ factory: { projectWorkflow: { projectKey, assignment } } }, ["factory"], {
-        expectedFactoryRevision: revision, operatorGrants: grants, expectedDecisionRevision: decisionRevision,
+        expectedFactoryRevision: revision, fleetScope, operatorGrants: grants, expectedDecisionRevision: decisionRevision,
         operatorTracking: preserveTracking,
       });
     },

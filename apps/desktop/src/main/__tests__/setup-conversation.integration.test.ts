@@ -60,9 +60,9 @@ it("takes an ordinary MCP request through a durable one-use approval and reports
     readRegisteredPolicy: async () => registered,
     environment: async () => environment(),
     head: async () => "b".repeat(40), skills: async () => installedSkills,
-    async save({ assignment, revision, grants, decisionRevision, preserveTracking }) {
+    async save({ assignment, revision, grants, decisionRevision, preserveTracking, fleetScope }) {
       await settings.write({ factory: { projectWorkflow: { projectKey, assignment } } }, ["factory"], {
-        expectedFactoryRevision: revision, operatorGrants: grants, expectedDecisionRevision: decisionRevision,
+        expectedFactoryRevision: revision, fleetScope, operatorGrants: grants, expectedDecisionRevision: decisionRevision,
         operatorTracking: preserveTracking,
       });
     },

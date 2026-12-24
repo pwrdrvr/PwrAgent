@@ -5123,10 +5123,11 @@ class DesktopAppServerService {
     projectKey: string, assignment: FactoryProjectSetupSnapshot["assignment"], revision: string, operatorTracking?: boolean,
     decisionRevision?: string,
     operatorGrants?: readonly import("@pwragent/shared/setup-proposal").FactorySetupGrant[],
+    fleetScope?: import("../settings/factory-project-automation").FactorySetupFleetScope,
   ) {
     if (!getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld) throw new Error("Factory owner changed.");
     return getDesktopSettingsService().saveFactoryProjectSetup(
-      { projectKey, assignment }, revision, operatorTracking, decisionRevision, operatorGrants,
+      { projectKey, assignment }, revision, operatorTracking, decisionRevision, operatorGrants, fleetScope,
     );
   }
 

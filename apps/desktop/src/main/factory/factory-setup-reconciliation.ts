@@ -13,7 +13,9 @@ import {
 } from "@pwragent/shared/setup-proposal";
 import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
 import type { getDesktopAppServerService } from "../app-server/desktop-app-server-service";
-import { factoryDecisionCallDigest, factorySettingsRevision, setupDigest } from "../settings/factory-project-automation";
+import {
+  factoryDecisionCallDigest, factorySettingsRevision, setupDigest, FactorySetupConflict, type FactorySetupFleetScope,
+} from "../settings/factory-project-automation";
 import { readFactoryProjectHead } from "./factory-branch-evidence";
 import { hasExplicitFactoryPolicy } from "./factory-local-authority";
 import { projectSetupSnapshot, selectFactoryModels, type FactorySetupEnvironment, type FactorySetupOrigin } from "./factory-project-setup";
@@ -36,6 +38,7 @@ export interface FactoryReconciliationWrite {
   projectKey: string;
   assignment: Snapshot["assignment"];
   revision: string;
+  fleetScope: FactorySetupFleetScope;
   decisionRevision?: string;
   grants: Grant[];
   preserveTracking?: boolean;
@@ -147,7 +150,7 @@ function describeSpending(
     ...offered("decision_calls") && !enabled
       ? [{ grant: "decision_calls" as const, setting: "decisionCallsApproved", before: false, after: true }] : [],
   ];
-  return { spending, optIns, model, revision };
+  return { spending, optIns, model, revision, fleetLimit: fleet };
 }
 
 function describe(
@@ -329,8 +332,10 @@ function describe(
     eligibleThreads: snapshot.eligibleThreadRefs.length, ownerVerified: env.ownership.complete,
     steps: snapshot.workflow.steps.map((step) => step.kind), skills,
   };
+  const fleetScope = { instanceId: owner.instanceId, repositoryKey: env.repositoryKey };
   return {
-    plan, current, snapshot, selection, selected, decisionRevision, jev, calls, revision: factorySettingsRevision(env.config, projectKey),
+    plan, current, snapshot, selection, selected, decisionRevision, jev, calls,
+    fleetScope, revision: factorySettingsRevision(env.config, projectKey, fleetScope),
     repositoryRevision: repositoryRevision(project),
     // An older project may have opted into tracking through standing merge
     // alone. Revoking it must not also remove the project from Factory.
@@ -450,7 +455,7 @@ export function createFactorySetupReconciler(ports: FactoryReconciliationPorts) 
         }
       }
       const write: FactoryReconciliationWrite = {
-        projectKey, grants, revision: before.revision,
+        projectKey, grants, revision: before.revision, fleetScope: before.fleetScope,
         preserveTracking: grants.includes("observe_merge") && before.preserveTracking,
         decisionRevision: decisionCalls ? revision
           : route || coding || grants.includes("model_plan") || grants.includes("semi_auto") ? before.decisionRevision : undefined,
@@ -477,12 +482,17 @@ export function createFactorySetupReconciler(ports: FactoryReconciliationPorts) 
         return failure("stale", "Project HEAD or repository policy changed during approval.");
       }
       await authorize?.();
-      const saved = await ports.save(write).then(() => true, () => false);
+      const saved = await ports.save(write).then(
+        () => true,
+        (error: unknown) => error instanceof FactorySetupConflict ? error : false,
+      );
+      // The config watcher may still expose the old snapshot. Never report it as a fresh readback.
+      if (saved instanceof FactorySetupConflict) return failure("stale", saved.message);
       const fresh = await inspect(projectKey, plan.preferences).catch(() => undefined);
       if (!fresh) return failure("failed", "Unable to verify saved settings. Refresh before retrying.");
       if (fresh.plan.head !== plan.head || fresh.plan.instanceId !== plan.instanceId || fresh.plan.repositoryKey !== plan.repositoryKey
         || fresh.repositoryRevision !== before.repositoryRevision || fresh.decisionRevision !== before.decisionRevision
-        || fresh.calls.revision !== before.calls.revision
+        || fresh.calls.revision !== before.calls.revision || fresh.calls.fleetLimit !== before.calls.fleetLimit
         || ((coding || grants.includes("model_plan")) && fresh.snapshot.plan.digest !== before.selected.plan.digest)
         || !fresh.snapshot.ownership.complete || (!saved && fresh.plan.revision !== plan.revision)) {
         return failure("stale", "Project or settings changed during approval. Verify the readback.", fresh);
@@ -529,8 +539,8 @@ export function createDesktopFactorySetupReconciler(service: SetupService) {
     environment: (key, origin) => service.readFactoryReconciliationEnvironment(key, origin),
     head: readFactoryProjectHead,
     skills: async (projectKey) => (await service.listFactoryProjectSkills({ projectKey })).skills.map((skill) => skill.name),
-    async save({ projectKey, assignment, revision, decisionRevision, grants, preserveTracking }) {
-      await service.saveFactorySetupAssignment(projectKey, assignment, revision, preserveTracking, decisionRevision, grants);
+    async save({ projectKey, assignment, revision, decisionRevision, grants, preserveTracking, fleetScope }) {
+      await service.saveFactorySetupAssignment(projectKey, assignment, revision, preserveTracking, decisionRevision, grants, fleetScope);
     },
   });
 }

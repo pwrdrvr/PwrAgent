@@ -49,7 +49,7 @@ function fixture(step: (boundary?: "head" | "save") => Promise<void> = async () 
     async head() { await step("head"); return state.head; },
     async save(write) {
       await step("save");
-      const current = factorySettingsRevision(env.config, projectKey);
+      const current = factorySettingsRevision(env.config, projectKey, write.fleetScope);
       if (write.revision !== current) throw new Error("stale");
       state.commits.push(current);
       if (write.grants.includes("track_project")) env.config.tracking = { [projectKey]: true };
@@ -340,8 +340,7 @@ it("rejects a changed coding account while the reviewed proposal awaits authoriz
   expect(state.commits).toEqual([]);
 });
 
-it("uses the owner's fleet share for coding and decision approval", async () => {
-  const { engine, env } = fixture();
+function setFleet(env: FactorySetupEnvironment, usd: number) {
   const repositoryKey = env.repositoryKey!;
   env.config.enrollment = { managers: [], grants: [], dailySpendUsd: 5 };
   env.config.fleet = {
@@ -349,13 +348,68 @@ it("uses the owner's fleet share for coding and decision approval", async () => 
       ownerProjectKey: projectKey,
       workflow: { repositoryKey, revision: 1, updatedAt: 1, updatedByInstanceId: "local", members: ["local"],
         grants: [], dailyBudgetUsd: 5 },
-      share: { repositoryKey, usd: 1, ceilingUsd: 5, refineryEpoch: 1, coordinatorId: "local", sequence: 1 },
+      share: { repositoryKey, usd, ceilingUsd: 5, refineryEpoch: 1, coordinatorId: "local", sequence: 1 },
     },
   };
+}
+
+it("uses the owner's fleet share for coding and decision approval", async () => {
+  const { engine, env } = fixture();
+  setFleet(env, 1);
   const plan = await engine.plan(projectKey, { semiAuto: true, turnMaxUsd: 3, dailyUsd: 5, decisionMaxUsd: 0.03 });
   expect(plan.spending?.limits).toContainEqual({ source: "fleet", usd: 1 });
   const grants = [...plan.requiredGrants, ...offeredSetupGrants(plan)];
   for (const [turnMaxUsd, decisionMaxUsd, allowed] of [[1, 1, true], [3, 1, false], [1, 3, false]] as const) {
     expect(!setupSpendingError(plan, grants, { dailyUsd: 5, turnMaxUsd, decisionMaxUsd })).toBe(allowed);
   }
+});
+
+async function raceFleetChange(
+  scheduler: fc.Scheduler | undefined, delay = 0, change: "reduce" | "renew" | "other" = "reduce",
+) {
+  const step = async () => { if (scheduler) await scheduler.schedule(Promise.resolve()); };
+  const { engine, state, env } = fixture(async (boundary) => {
+    await step();
+    if (!scheduler && boundary === "save") updateFleet();
+  });
+  let savedFirst = false;
+  function updateFleet() {
+    savedFirst = state.commits.length > 0;
+    const record = env.config.fleet![env.repositoryKey!]!;
+    if (change === "other") {
+      const repositoryKey = "github.com/org/different";
+      env.config.fleet = { ...env.config.fleet, [repositoryKey]: {
+        ownerProjectKey: "directory:/different", workflow: { ...record.workflow, repositoryKey, dailyBudgetUsd: 0 },
+      } };
+    } else {
+      // Renewals with the same effective share leave the operator's choices valid.
+      record.share = { ...record.share!, sequence: 2, usd: change === "reduce" ? 0.25 : 2 };
+    }
+  }
+  setFleet(env, 2);
+  const costs = { turnMaxUsd: 1, decisionMaxUsd: 0.03 };
+  const work = async () => {
+    const plan = await engine.plan(projectKey, { ...costs, semiAuto: true });
+    const applying = engine.apply(plan, [...plan.requiredGrants, "decision_calls", "coding_turns"], step, costs);
+    if (scheduler) {
+      for (let i = 0; i < delay; i++) await step();
+      updateFleet();
+    }
+    return applying;
+  };
+  let done = false;
+  const result = work().finally(() => { done = true; });
+  if (scheduler) await drainSchedulerUntil(scheduler, () => done);
+  const outcome = await result;
+  const blocked = change === "reduce" && !savedFirst;
+  expect(state.commits).toHaveLength(blocked ? 0 : 1);
+  if (blocked) expect(outcome.status).toBe("stale");
+}
+
+it("fences a fleet cap reduction at the final save", () => raceFleetChange(undefined));
+
+it("only commits before a concurrent fleet cap reduction", async () => {
+  await fc.assert(fc.asyncProperty(
+    fc.scheduler(), fc.integer({ min: 0, max: 32 }), fc.constantFrom("reduce", "renew", "other"), raceFleetChange,
+  ), { numRuns: dstRunCount(5) });
 });

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { factoryFleetSpendLimit } from "@pwragent/owner-core/factory-fleet";
 import type { ApiKeyRecord } from "@pwragent/shared/api-keys";
 import type { DesktopOpenAIDecisionsSettings } from "@pwragent/shared/contracts/settings";
 import { resolveDecisionModelSettings, type DesktopDecisionModelSettings } from "@pwragent/shared/decision-models";
@@ -45,12 +46,19 @@ export function factoryDecisionCallDigest(model: string, accountRevision: string
   return setupDigest(["decision_calls", model === OPENAI_DECISIONS_MODEL ? "OpenAI" : "Jev", model, accountRevision, maxUsd]);
 }
 
-/** Include referenced presets and snippets but allow other projects to save independently. */
-export function factorySettingsRevision(config: FactorySetupConfig, key: string): string {
+/** The guarded file write found newer inputs than the in-memory settings snapshot. */
+export class FactorySetupConflict extends Error {}
+
+export type FactorySetupFleetScope = { instanceId: string; repositoryKey?: string };
+
+/** Bind a proposal to this checkout’s actual cap, independent of unrelated fleet updates. */
+export function factorySettingsRevision(config: FactorySetupConfig, key: string, scope?: FactorySetupFleetScope): string {
+  const limit = scope && factoryFleetSpendLimit(config, { projectKey: key, repositoryKey: scope.repositoryKey }, scope.instanceId);
   const library = config.workflowLibrary;
   return setupDigest([
     key, config.tracking?.[key], config.projectPolicies?.[key], library?.assignments[key],
     library?.workflows ?? [], library?.snippets.filter((s) => s.scope === "profile" || s.scope === key) ?? [],
+    ...(limit !== undefined ? [limit] : []),
   ]);
 }
 

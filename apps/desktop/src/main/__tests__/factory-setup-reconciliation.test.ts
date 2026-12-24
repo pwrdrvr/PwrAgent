@@ -42,7 +42,7 @@ custom = "keep me" # preserve
 const models = { decision: "jev-latest", review: "coder", investigation: "coder", repair: "coder" };
 const source = { ref: "origin/main", commitOid: "b".repeat(40), found: false };
 
-async function setup(extra: string) {
+async function setup(extra: string, beforeSave?: (configPath: string) => Promise<void>) {
   const { tempDir, dbPath } = createTempStateDb("factory-reconcile-");
   const configPath = path.join(tempDir, "config.toml");
   const db = StateDb.open(dbPath);
@@ -71,9 +71,10 @@ async function setup(extra: string) {
     }),
     head: async () => "a".repeat(40),
     skills: async () => [...FACTORY_PR_LATE_SKILLS],
-    async save({ assignment, revision, grants, decisionRevision, preserveTracking }) {
+    async save({ assignment, revision, grants, decisionRevision, preserveTracking, fleetScope }) {
+      await beforeSave?.(configPath);
       await store.write({ factory: { projectWorkflow: { projectKey: key, assignment } } }, ["factory"], {
-        expectedFactoryRevision: revision, operatorGrants: grants, expectedDecisionRevision: decisionRevision,
+        expectedFactoryRevision: revision, fleetScope, operatorGrants: grants, expectedDecisionRevision: decisionRevision,
         operatorTracking: preserveTracking,
       });
     },
@@ -255,6 +256,40 @@ it("reports only requested changes after an observe-only model edit", async () =
     expect(f.config().workflowLibrary?.assignments[key]?.automation).toMatchObject({
       mode: "observe", models: { fallback: "coder" },
     });
+  } finally {
+    await f.close();
+  }
+});
+
+it("refuses to commit a reviewed turn maximum when a fleet share shrinks at the TOML write", async () => {
+  const config = existing + `
+[factory.enrollment]
+daily_spend_usd = 5
+
+[[factory.fleet]]
+repository_key = "github.com/org/repo"
+project_key = "directory:/fixture"
+revision = 1
+updated_at = 1
+updated_by = "here"
+members = ["here"]
+daily_budget_usd = 5
+share_coordinator = "here"
+share_epoch = 1
+share_sequence = 1
+share_ceiling_usd = 5
+share_usd = 2
+`;
+  const changed = header + config.replace("share_usd = 2", "share_usd = 0.25");
+  const f = await setup(config, (path) => writeFile(path, changed));
+  try {
+    const costs = { turnMaxUsd: 1, decisionMaxUsd: 0.03 };
+    const plan = await f.engine.plan(key, { ...costs, semiAuto: true });
+    expect(plan.spending?.limits).toContainEqual({ source: "fleet", usd: 2 });
+    expect(offeredSetupGrants(plan)).toContain("coding_turns");
+    const result = await f.engine.apply(plan, [...plan.requiredGrants, "decision_calls", "coding_turns"], undefined, costs);
+    expect(await readFile(f.configPath, "utf8")).toBe(changed);
+    expect(result.status).toBe("stale");
   } finally {
     await f.close();
   }
