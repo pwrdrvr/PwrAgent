@@ -195,6 +195,17 @@ decision_model = "jev-latest"
         excludedThreadRefs: ["excluded"], models: args.models, modelOptions: args.modelOptions },
     });
     expect(save).toHaveBeenCalledTimes(2);
+    const saved = (await read()).structuredContent as { revision: string };
+    const replacement = await call(configure, {
+      projectKey, action: "assign_workflow", expectedRevision: saved.revision, preview: true, workflowId: "pr-late",
+      automation: {
+        mode: "observe", paused: false, excludedThreadRefs: ["excluded"], repairAuthority: "ask", mergeAuthority: "observe",
+        spendUsd: 0, models: { review: "code" }, modelOptions: { review: options },
+      },
+    });
+    expect(replacement.structuredContent).toMatchObject({ automation: { models: { review: "code" } } });
+    expect(replacement.structuredContent).not.toHaveProperty("automation.models.fallback");
+    expect(replacement.structuredContent).not.toHaveProperty("automation.modelOptions.fallback");
   } finally {
     registry.setupProposalOperator = undefined;
     await client.close();

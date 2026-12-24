@@ -208,7 +208,7 @@ it("records separately approved low-risk auto-merge and reads it back after rest
   }
 });
 
-it("attests the proposed coding plan with the shared limit and Jev in one review, never inheriting merge", async () => {
+it.each([true, false])("attests one plan including the proposed Jev route (already saved = %s)", async (hasRoute) => {
   const f = await setup(`tracked = true
 workflow = "pr-late"
 open_pr_authority = "auto_ready"
@@ -218,11 +218,11 @@ excluded_thread_refs = ["two"]
 repair_authority = "auto_push"
 merge_authority = "observe"
 automation_spend_usd = 0
-decision_model = "jev-latest"
+${hasRoute ? 'decision_model = "jev-latest"' : ""}
 daily_spend_usd = 7
 `);
   try {
-    const preferences = { models, dailyUsd: 5, turnMaxUsd: 0.5, decisionMaxUsd: 0.02, semiAuto: true, autoMergeLow: true };
+    const preferences = { models: { review: "coder", investigation: "coder", repair: "coder" }, dailyUsd: 5, turnMaxUsd: 0.5, decisionMaxUsd: 0.02, semiAuto: true, autoMergeLow: true };
     const plan = await f.engine.plan(key, preferences);
     expect(plan.prerequisites).toEqual([]);
     expect(offeredSetupGrants(plan)).toEqual(expect.arrayContaining(["daily_spend", "decision_calls", "coding_turns", "auto_merge_low"]));
@@ -235,6 +235,25 @@ daily_spend_usd = 7
       workflowId: "pr-late", openPrAuthority: "auto_ready", decisionCalls: { maxUsd: 0.02 },
       automation: { models, turnMaxUsd: 0.5, jevMaxUsd: 0.02, spendUsd: 5, excludedThreadRefs: ["two"],
         mode: "live", repairAuthority: "auto_push", mergeAuthority: "observe" },
+    });
+  } finally {
+    await f.close();
+  }
+});
+
+it("reports only requested changes after an observe-only model edit", async () => {
+  const f = await setup(existing.replace("pr-early", "pr-late").replace("ask", "auto_push")
+    + 'tracked = true\nopen_pr_authority = "auto_ready"\n');
+  try {
+    const plan = await f.engine.plan(key, { models: { fallback: "coder" }, semiAuto: false });
+    expect(plan.requiredGrants).toContain("model_plan");
+    const omitted = await f.engine.apply(plan, []);
+    expect(omitted.remaining.map((entry) => entry.grant)).toContain("model_plan");
+    const applied = await f.engine.apply(plan, plan.requiredGrants);
+    expect(applied.remaining).toEqual([]);
+    expect(applied.status).toBe("applied");
+    expect(f.config().workflowLibrary?.assignments[key]?.automation).toMatchObject({
+      mode: "observe", models: { fallback: "coder" },
     });
   } finally {
     await f.close();

@@ -1,4 +1,5 @@
 import { isAbsolute } from "node:path";
+import { factoryFleetSpendLimit } from "@pwragent/owner-core/factory-fleet";
 import { parseFactoryPolicy, type ParsedFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { OPENAI_FACTORY_DECISION_MAX_USD, selectFactoryDecisionRoute } from "@pwragent/shared/factory-landing-risk";
 import {
@@ -105,10 +106,14 @@ function describeSpending(
     ...localPolicy?.dailySpendUsd !== undefined ? [{ source: "machine" as const, usd: localPolicy.dailySpendUsd }] : [],
   ];
   if (!limits.length) limits.push({ source: "default", usd: policy.autopilot.dailySpendUsd });
+  const fleet = factoryFleetSpendLimit(env.config, {
+    projectKey: snapshot.projectKey, repositoryKey: env.repositoryKey,
+  }, snapshot.owner.instanceId);
+  if (fleet !== undefined) limits.push({ source: "fleet", usd: fleet });
   for (const grant of ["daily_spend", "decision_calls"] as const) {
     if (!env.ownership.complete || !snapshot.owner.instanceId) hold(grant, "Verify the local owner lease and complete thread inventory.");
     if (!policyReadable) hold(grant, "Refresh the default branch policy.");
-    if (limits.some(({ usd }) => !(usd > 0))) hold(grant, "A repository or machine policy sets the daily limit to $0.");
+    if (limits.some(({ usd }) => !(usd > 0))) hold(grant, "A repository, machine or fleet policy sets the daily limit to $0.");
   }
   if (!model || !revision) hold("decision_calls", "Select a named decision account and model in Settings on this machine.");
   if (localPolicy?.autopilotMode === "off" || (policy.source.found && policy.autopilot.mode === "off")) {
@@ -153,8 +158,12 @@ function describe(
   const { source, workflow } = project.policy;
   const current = settings(snapshot);
   const saved = resolveFactoryProjectAutomation(assignment);
+  const jev = env.jevModel;
+  const decisionRevision = jev && env.decisionRevision?.(jev);
+  // Bind the route offered by route_jev before calculating the cost digest.
+  const proposedRoute = !saved.models.decision && jev?.startsWith("jev-") && decisionRevision ? { decision: jev } : {};
   const selection = preferences ? selectFactoryModels(saved, {
-    models: preferences.models ?? {}, modelOptions: preferences.modelOptions,
+    models: { ...proposedRoute, ...preferences.models }, modelOptions: preferences.modelOptions,
   }, env) : saved;
   const selected = preferences ? projectSetupSnapshot(projectKey, env, project, {
     assignment: { ...assignment, automation: selection }, tracked: snapshot.tracked,
@@ -193,8 +202,6 @@ function describe(
 
   // Changing any model invalidates the whole cost binding, including the coding
   // turn limit. Only Factory's operator cost confirmation can issue a new one.
-  const jev = env.jevModel;
-  const decisionRevision = jev && env.decisionRevision?.(jev);
   if (!jev?.startsWith("jev-") || !decisionRevision) {
     hold("route_jev", "Select a named Jev account and model in Settings on this machine.", "configuration", "decision_account");
   } else if (current.decisionModel !== jev) {
@@ -284,7 +291,9 @@ function describe(
   const plan: FactorySetupPlan = {
     ...(preferences ? { preferences } : {}),
     ...(canConfirm ? { codingPlan: { digest: selected.plan.digest, requiresConfirmation } } : {}),
-    projectKey, instanceId: owner.instanceId, instanceLabel: owner.label, head, changes, requiredGrants, prerequisites,
+    projectKey, instanceId: owner.instanceId, instanceLabel: owner.label, head, changes, requiredGrants,
+    prerequisites: preferences && !preferences.semiAuto && !isLive(current)
+      ? prerequisites.filter(({ grant }) => grant !== "semi_auto") : prerequisites,
     ...(optIns.length ? { optIns } : {}), spending,
     info: [
       { setting: "Models and accounts", value: modelSummary(selected) },
@@ -469,7 +478,7 @@ export function createFactorySetupReconciler(ports: FactoryReconciliationPorts) 
       }
       await authorize?.();
       const saved = await ports.save(write).then(() => true, () => false);
-      const fresh = await inspect(projectKey).catch(() => undefined);
+      const fresh = await inspect(projectKey, plan.preferences).catch(() => undefined);
       if (!fresh) return failure("failed", "Unable to verify saved settings. Refresh before retrying.");
       if (fresh.plan.head !== plan.head || fresh.plan.instanceId !== plan.instanceId || fresh.plan.repositoryKey !== plan.repositoryKey
         || fresh.repositoryRevision !== before.repositoryRevision || fresh.decisionRevision !== before.decisionRevision

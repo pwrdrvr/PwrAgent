@@ -4,7 +4,7 @@ import { parseFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import {
   allFactoryWorkflows, BUILTIN_PR_LATE_WORKFLOW_ID, FACTORY_PR_LATE_SKILLS, resolveFactoryProjectAutomation,
 } from "@pwragent/shared/factory-workflow";
-import { offeredSetupGrants, type FactorySetupGrant } from "@pwragent/shared/setup-proposal";
+import { setupSpendingError, offeredSetupGrants, type FactorySetupGrant } from "@pwragent/shared/setup-proposal";
 import type { FactorySetupEnvironment } from "../factory/factory-project-setup";
 import { createFactorySetupReconciler, type FactoryReconciliationPorts } from "../factory/factory-setup-reconciliation";
 import { factorySettingsRevision } from "../settings/factory-project-automation";
@@ -338,4 +338,24 @@ it("rejects a changed coding account while the reviewed proposal awaits authoriz
   barrier.resolve();
   expect((await write).status).toBe("stale");
   expect(state.commits).toEqual([]);
+});
+
+it("uses the owner's fleet share for coding and decision approval", async () => {
+  const { engine, env } = fixture();
+  const repositoryKey = env.repositoryKey!;
+  env.config.enrollment = { managers: [], grants: [], dailySpendUsd: 5 };
+  env.config.fleet = {
+    [repositoryKey]: {
+      ownerProjectKey: projectKey,
+      workflow: { repositoryKey, revision: 1, updatedAt: 1, updatedByInstanceId: "local", members: ["local"],
+        grants: [], dailyBudgetUsd: 5 },
+      share: { repositoryKey, usd: 1, ceilingUsd: 5, refineryEpoch: 1, coordinatorId: "local", sequence: 1 },
+    },
+  };
+  const plan = await engine.plan(projectKey, { semiAuto: true, turnMaxUsd: 3, dailyUsd: 5, decisionMaxUsd: 0.03 });
+  expect(plan.spending?.limits).toContainEqual({ source: "fleet", usd: 1 });
+  const grants = [...plan.requiredGrants, ...offeredSetupGrants(plan)];
+  for (const [turnMaxUsd, decisionMaxUsd, allowed] of [[1, 1, true], [3, 1, false], [1, 3, false]] as const) {
+    expect(!setupSpendingError(plan, grants, { dailyUsd: 5, turnMaxUsd, decisionMaxUsd })).toBe(allowed);
+  }
 });

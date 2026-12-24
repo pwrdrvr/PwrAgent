@@ -45,7 +45,7 @@ export interface FactorySetupSpending {
   /** A starting value for the operator to review, not a default that applies itself. */
   offeredDailyUsd: number;
   /** Lower of these and the approved amount is enforced. */
-  limits: { source: "repository" | "machine" | "default"; usd: number }[];
+  limits: { source: "repository" | "machine" | "fleet" | "default"; usd: number }[];
   decision?: {
     provider: "jev" | "openai";
     model: string;

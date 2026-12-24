@@ -77,12 +77,11 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, onOp
   }
   const grants = plan.requiredGrants.filter((grant) => !blocked.has(grant) && !excluded.includes(grant));
   const needsInput = pending && setupNeedsInput(plan);
-  const spending = useSetupSpending(plan, grants);
   // Spending has its own section, because the operator also enters its amounts.
   const optIns = pending ? (plan.optIns ?? []).filter(({ grant }) => optInLabels[grant]) : [];
-  const approvals = [
-    ...grants, ...optIns.map(({ grant }) => grant).filter((grant) => optedIn.includes(grant)), ...spending.selected,
-  ];
+  const requested = [...grants, ...optIns.map(({ grant }) => grant).filter((grant) => optedIn.includes(grant))];
+  const spending = useSetupSpending(plan, requested);
+  const approvals = [...requested, ...spending.selected];
   const canApprove = pending && !expired && !busy && !spending.error
     && (approvals.length > 0 || !plan.requiredGrants.length && !needsInput);
   function approve() {

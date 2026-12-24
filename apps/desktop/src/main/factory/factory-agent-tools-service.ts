@@ -417,7 +417,10 @@ export async function handleFactoryProjectSetup(
   let automation = previous?.automation;
   if (args.automation) {
     try {
-      const selection = selectFactoryModels(resolveFactoryProjectAutomation(previous), args.automation, environment);
+      // assign_workflow replaces the entire role map. Only set_models patches individual slots.
+      const selection = selectFactoryModels({
+        ...resolveFactoryProjectAutomation(previous), models: {}, modelOptions: undefined,
+      }, args.automation, environment);
       automation = { ...selection, ...args.automation, models: selection.models, modelOptions: selection.modelOptions };
     } catch (error) {
       return { ok: false, error: { code: "invalid_arguments", message: String(error) } };

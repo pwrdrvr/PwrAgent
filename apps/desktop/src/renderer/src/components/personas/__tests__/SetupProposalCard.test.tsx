@@ -594,3 +594,21 @@ it("shows requested amounts without granting them or opting into a merge", () =>
     spending: { dailyUsd: 5, decisionMaxUsd: 0.03, turnMaxUsd: 0.4 },
   });
 });
+
+it("validates an optional merge against the coding costs before submitting", () => {
+  const plan: SetupProposal["plan"] = {
+    ...spendingProposal.plan, requiredGrants: ["model_plan"],
+    changes: [{ grant: "model_plan", setting: "modelPlan", before: "Original", after: "Updated" }],
+    codingPlan: { digest: "updated", requiresConfirmation: true },
+    optIns: [...spendingProposal.plan.optIns!,
+      { grant: "coding_turns", setting: "turnMaxUsd", before: null, after: 0.4 },
+      { grant: "auto_merge_low", setting: "mergeAuthority", before: "observe", after: "auto_low" },
+    ],
+  };
+  render(<SetupProposalCard proposal={{ ...spendingProposal, plan }} busy={false} decide={vi.fn()} />);
+  const approve = screen.getByRole("button", { name: "Approve" });
+  expect(approve).toBeEnabled();
+  fireEvent.click(screen.getByLabelText(/Merge low-risk PRs automatically/));
+  expect(approve).toBeDisabled();
+  expect(screen.getByText("Confirm coding costs before enabling automation.")).toBeVisible();
+});

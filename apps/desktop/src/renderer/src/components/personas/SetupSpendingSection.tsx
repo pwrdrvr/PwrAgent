@@ -5,7 +5,7 @@ import {
 } from "@pwragent/shared/setup-proposal";
 
 const providers = { jev: "Jev", openai: "OpenAI" };
-const sources = { repository: "Repository policy", machine: "This machine", default: "PwrAgent’s default" };
+const sources = { repository: "Repository policy", machine: "This machine", fleet: "Fleet share", default: "PwrAgent’s default" };
 
 /** Blank and malformed text stay invalid instead of becoming zero. */
 function amount(text: string) {
