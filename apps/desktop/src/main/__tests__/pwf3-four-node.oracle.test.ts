@@ -495,10 +495,17 @@ topologyTest("relays binary traffic on every PWF3 route and retains terminals ac
     const previous = await counters();
     await call("C", "retry", ids.A);
     await converges("relay reconnect " + cycle);
-    await wait(() => assertHops(previous, ["2/relay.pty/plain"]));
-    await expect(remote("snapshot", { sessionId })).resolves.toMatchObject({ sessionId, status: "running" });
+    // The hop counters include rejected requests. A manual snapshot or
+    // input can repair a failed rebind, so require its result first.
+    await wait(async () => {
+      await assertHops(previous, ["2/relay.pty/plain"]);
+      expect(await call("B", "terminalEvents")).toContainEqual(expect.objectContaining({
+        reattached: true, peerId: ids.D, params: expect.objectContaining({ sessionId }),
+      }));
+    });
     await remote("input", { sessionId, dataBase64: Buffer.from("echo relay" + cycle + "\r").toString("base64") });
     await wait(() => assertHops(previous, ["2/relay.pty/plain", "4/1/relay"]));
+    await expect(remote("snapshot", { sessionId })).resolves.toMatchObject({ sessionId, status: "running" });
     await expect(directoryRead()).resolves.toMatchObject({ ok: true });
   }
   await remote("close", { sessionId });
