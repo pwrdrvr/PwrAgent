@@ -50,16 +50,21 @@ export function SteppedLevelBar(props: {
   const enabled = stops.map((stop) => !stop.disabled);
   const [preview, setPreviewState] = useState<number>();
   const [hover, setHover] = useState<number>();
-  const dragging = useRef(false);
+  const drag = useRef<{ pointerId: number; stop: number | undefined }>(undefined);
   const trackRef = useRef<HTMLDivElement>(null);
   // Where the bar stands: a stop shown in place of the value (one awaiting
   // confirmation) is where keys step from and what a press measures against,
   // so choosing the committed stop again reaches the host and backs out.
   const base = props.shown ?? value;
   const shown = preview ?? base;
-  const setPreview = (next: number | undefined): void => {
+  const setDrag = (nextDrag: typeof drag.current): void => {
+    drag.current = nextDrag;
+    const next = nextDrag?.stop;
     setPreviewState(next);
     props.onPreviewChange?.(next);
+  };
+  const cancelDrag = (event: ReactPointerEvent<HTMLElement>): void => {
+    if (drag.current?.pointerId === event.pointerId) setDrag(undefined);
   };
 
   // The segment under the pointer when the event names one; while the track
@@ -146,40 +151,38 @@ export function SteppedLevelBar(props: {
           event.stopPropagation();
           commit(next);
         }}
-        onLostPointerCapture={() => {
-          dragging.current = false;
-          setPreview(undefined);
-        }}
+        onLostPointerCapture={cancelDrag}
+        onPointerCancel={cancelDrag}
         onPointerDown={(event) => {
-          if (disabled || event.button !== 0) return;
+          if (disabled || event.button !== 0 || drag.current) return;
           event.preventDefault();
           (event.currentTarget as HTMLElement).focus({ preventScroll: true });
           event.currentTarget.setPointerCapture?.(event.pointerId);
           const stop = stopAt(event);
           // A press on a disabled stop starts the drag where the value is.
-          setPreview(usable(stop) ? stop : base >= 0 ? base : undefined);
-          dragging.current = true;
+          setDrag({ pointerId: event.pointerId, stop: usable(stop) ? stop : base >= 0 ? base : undefined });
         }}
         onPointerLeave={() => setHover(undefined)}
         onPointerMove={(event) => {
           if (disabled) return;
           const stop = stopAt(event);
-          if (dragging.current) {
+          if (drag.current) {
             // Passing over a disabled stop holds the last stop that can be
             // chosen, so the bar never shows a level it would not commit.
-            if (usable(stop)) setPreview(stop);
+            if (drag.current.pointerId === event.pointerId && usable(stop)) setDrag({ pointerId: event.pointerId, stop });
           } else {
             setHover(usable(stop) ? stop : undefined);
           }
         }}
         onPointerUp={(event) => {
-          if (!dragging.current) return;
-          const stop = stopAt(event);
-          const held = preview;
-          dragging.current = false;
-          setPreview(undefined);
+          const held = drag.current;
+          if (!held || held.pointerId !== event.pointerId) return;
+          // Only a press or drag changes the preview. A remote release can
+          // carry a fallback position, and the track can move under capture.
+          // Read the last move even if React has not rendered it yet.
+          setDrag(undefined);
           event.currentTarget.releasePointerCapture?.(event.pointerId);
-          commit(usable(stop) ? stop : held);
+          if (!disabled) commit(held.stop);
         }}
       >
         {stops.map((stop, index) => (

@@ -43,6 +43,32 @@ test.describe("Geometric & interaction UI invariants workbench", () => {
     }
   });
 
+  test("a remote mouse-up without a move commits the previewed effort", async ({ page }) => {
+    await page.goto("/ui-invariants-workbench.html");
+    await page.waitForFunction(() => document.body.dataset.workbenchReady === "true");
+    await page.evaluate(() => window.uiInvariantsWorkbench!.mount({
+      theme: "dark", composerMode: "launchpad", daybreakCatalog: true, sidebarHidden: true,
+    }));
+    const pill = page.getByTestId("composer-model-settings");
+    await pill.click();
+    const bar = page.getByTestId("composer-model-settings-panel").locator(".model-settings__effort-bar");
+    await bar.locator('[data-effort="low"]').click();
+    await expect(pill).toHaveAttribute("data-effort", "low");
+    const high = (await bar.locator('[data-effort="high"]').boundingBox())!;
+    // Deliver a release at the origin without dragging there. Let Chromium
+    // handle pointer capture and retarget the release to the slider.
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send("Input.dispatchMouseEvent", {
+      type: "mousePressed", button: "left", buttons: 1, clickCount: 1,
+      x: high.x + high.width / 2, y: high.y + high.height / 2,
+    });
+    await expect(bar.locator(".stepped-bar__tick.is-on")).toHaveText("high");
+    await cdp.send("Input.dispatchMouseEvent", {
+      type: "mouseReleased", button: "left", buttons: 0, clickCount: 1, x: 0, y: 0,
+    });
+    await expect(pill).toHaveAttribute("data-effort", "high");
+  });
+
   test("Daybreak keeps eligible older models reachable and makes a change to Standard reversible", async ({ page }) => {
     await page.goto("/ui-invariants-workbench.html");
     await page.waitForFunction(() => document.body.dataset.workbenchReady === "true");

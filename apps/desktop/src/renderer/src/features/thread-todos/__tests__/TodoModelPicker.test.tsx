@@ -214,7 +214,11 @@ describe("to-do dispatch model picker", () => {
     expect(screen.queryByText("Picked for this card")).toBeNull();
   });
 
-  it("dispatches the effort named by the label clicked under Current on the Recent tab", async () => {
+  it.each([
+    { press: "high", drag: false, label: true },
+    { press: "high", drag: false, label: false },
+    { press: "medium", drag: true, label: false },
+  ])("dispatches the last effort previewed on Recent after a captured release: %j", async ({ press, drag, label }) => {
     const astra = { ...codex, model: "gpt-6.3-astra", reasoningEffort: "low" };
     const catalog = backends.map((backend) => backend.kind !== "codex" ? backend : {
       ...backend,
@@ -229,9 +233,16 @@ describe("to-do dispatch model picker", () => {
     const current = within(panel).getByRole("region", { name: "Current" });
     const slider = within(current).getByRole("slider", { name: "Effort" });
     expect(slider.getAttribute("aria-valuetext")).toBe("low");
-    const tick = within(current).getByText("high", { selector: ".stepped-bar__tick" });
-    fireEvent.pointerDown(tick, { button: 0, pointerId: 1 });
-    fireEvent.pointerUp(tick, { button: 0, pointerId: 1 });
+    // After capture, move and up target the track. Model a remote release
+    // with a stale coordinate to its left, without a drag back to Low.
+    vi.spyOn(slider, "getBoundingClientRect").mockReturnValue(new DOMRect(100, 0, 300, 35));
+    const start = label
+      ? within(current).getByText(press, { selector: ".stepped-bar__tick" })
+      : slider.querySelector(`[data-effort="${press}"]`)!;
+    fireEvent.pointerDown(start, { button: 0, pointerId: 1, clientX: drag ? 175 : 225 });
+    if (drag) fireEvent.pointerMove(slider, { pointerId: 1, buttons: 1, clientX: 225 });
+    expect(current.querySelector(".model-settings__label-value")?.textContent).toBe("high");
+    fireEvent.pointerUp(slider, { button: 0, pointerId: 1, clientX: label ? 225 : 0 });
     expect(slider.getAttribute("aria-valuetext")).toBe("high");
     expect(screen.getByTestId("todo-dispatch-model").getAttribute("data-effort")).toBe("high");
     fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
