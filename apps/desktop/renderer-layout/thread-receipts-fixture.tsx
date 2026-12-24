@@ -10,6 +10,10 @@ import { ThreadTodoStack } from "../src/renderer/src/features/thread-todos/Threa
 import type { ThreadTodosView } from "../src/renderer/src/features/thread-todos/thread-todos-view";
 import { checkInteractiveHitTests, checkNoHorizontalOverflow } from "./ui-invariants";
 import "../src/renderer/src/styles/app.css";
+// The to-do card brings in factory.css. Without its companion, the shared fixture build
+// splits the two and the Factory pages load them in the wrong order.
+import "../src/renderer/src/features/factory/factory.css";
+import "../src/renderer/src/features/factory/factory-guided-setup.css";
 
 // The thread column under a long to-do card. Only the data is synthetic.
 const params = new URLSearchParams(location.search);
