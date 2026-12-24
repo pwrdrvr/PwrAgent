@@ -76,7 +76,7 @@ const configureInputSchema = {
   required: ["projectKey", "action"],
   properties: {
     projectKey: setupProjectKey,
-    action: { type: "string", enum: ["set_models", "assign_workflow", "enroll_dry_run", "set_linear_scope", "set_atlassian_scope", "set_item_placement", "adopt_current_thread", "set_worktree_pool_size", "purge_worktree_pool"] },
+    action: { type: "string", enum: ["assign_workflow", "set_models", "enroll_dry_run", "set_linear_scope", "set_atlassian_scope", "set_item_placement", "adopt_current_thread", "set_worktree_pool_size", "purge_worktree_pool"] },
     worktreePoolSize: { type: "integer", minimum: 0, maximum: 8 },
     expectedRevision: stepId,
     expectedPlanDigest: stepId,
@@ -84,7 +84,7 @@ const configureInputSchema = {
     preview: { type: "boolean" },
     automation: {
       type: "object", additionalProperties: false,
-      required: ["mode", "paused", "excludedThreadRefs", "repairAuthority", "mergeAuthority", "spendUsd", "models"],
+      required: ["models", "mode", "paused", "excludedThreadRefs", "repairAuthority", "mergeAuthority", "spendUsd"],
       properties: {
         mode: { type: "string", enum: ["observe", "live"] },
         paused: { type: "boolean" },
@@ -192,7 +192,7 @@ export function buildPwrAgentFactoryToolDefinitions(
 function descriptionForOperation(operation: PwrAgentFactoryOperationName): string {
   switch (operation) {
     case "read_factory_project_setup":
-      return "Inspect a project's local Factory setup and workflow policy. Includes the owner, tracking, eligible threads, approval gates, modelChoices with account references, effort and context, effective model plan, skills and tracker readiness. For partial status, check ownership.warnings and deliveryLoop.worktreePoolWarning. Ordinary threads can inspect and direct the operator to Factory setup.";
+      return "Inspect a project's local Factory setup and workflow policy. Includes the owner, tracking, eligible threads, approval gates, effective model plan, skills and tracker readiness. Check modelChoices for account references, effort and context. For partial status, check ownership.warnings and deliveryLoop.worktreePoolWarning. Ordinary threads can inspect and direct the operator to Factory setup.";
     case "configure_factory_project_workflow":
       return "Authorized full-access Agent only. Use set_models for a role patch (models, modelOptions) or assign_workflow. Preview with expectedRevision from setup, then save set_models with expectedPlanDigest from preview.plan.digest. Only the local Factory operator can raise authority or attest costs. Assign a workflow, enroll in dry run, adopt issues from this thread, resize the pool, or purge cached checkouts. Set Linear or Jira intake scope. Existing live enrollment stays live. Use factory-project-setup for repository policy PRs.";
     case "read_factory_state":

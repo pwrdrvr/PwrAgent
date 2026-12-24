@@ -8,6 +8,7 @@ import {
   FACTORY_WORKFLOW_STEP_KINDS, FACTORY_WORKFLOW_GATES, FACTORY_OPEN_PR_AUTHORITIES,
   MAX_FACTORY_WORKFLOW_STEP_LABEL_LENGTH, MAX_FACTORY_WORKFLOW_BADGE_LENGTH, MAX_FACTORY_PROMPT_TEXT_LENGTH,
 } from "@pwragent/shared/factory-workflow";
+import { modelSelectionDescriptions } from "./factory-model-schema";
 
 const setupProjectKey = z.string().startsWith("directory:").min("directory:".length + 1).max(2048);
 export const setupRead = z.strictObject({ projectKey: setupProjectKey });
@@ -41,7 +42,7 @@ const setupStep = z.strictObject({
   })
   .refine((step) => step.text === undefined || step.snippetId === undefined, "Choose inline text or a snippet");
 
-const accountRef = z.string().regex(/^[a-f0-9]{64}$/);
+const accountRef = z.string().regex(/^[a-f0-9]{64}$/).describe(modelSelectionDescriptions.accountRef);
 const codingOptions = z.strictObject({
   reasoningEffort: stepId.optional(), contextWindow: z.int().positive().optional(), accountRef: accountRef.optional(),
 });
@@ -49,7 +50,7 @@ const selection = z.strictObject({
   models: z.strictObject({
     decision: stepId.optional(), investigation: stepId.optional(), review: stepId.optional(),
     repair: stepId.optional(), fallback: stepId.optional(),
-  }),
+  }).describe(modelSelectionDescriptions.models),
   modelOptions: z.strictObject({
     decision: z.strictObject({ accountRef }).optional(),
     investigation: codingOptions.optional(), review: codingOptions.optional(),
