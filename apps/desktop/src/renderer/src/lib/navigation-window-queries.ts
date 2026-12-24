@@ -213,6 +213,7 @@ type Resource = {
   refreshAfterPending: boolean;
   /** When this read, or the replacement for a fenced one, must stop waiting for its batch. */
   holdUntil?: number;
+  /** An explicit action waits for this read or for the replacement of a fenced one. */
   operatorWaiting?: boolean;
   invalidated: boolean;
   /** Row metadata can be stale while complete membership still excludes unrelated events. */
@@ -1909,7 +1910,8 @@ export class NavigationWindowQueries {
     // Only a re-read of rows already on screen can wait for its batch. First
     // pages, paging and reveals answer the operator.
     const pageBefore = resource.value.state.page;
-    const background = Boolean(pageBefore) && !explicitLoadMore && !explicitAnchor && !fromStart;
+    if (explicitLoadMore || explicitAnchor || fromStart) resource.operatorWaiting = true;
+    const background = Boolean(pageBefore) && !resource.operatorWaiting;
     const restoringBeforeRead = explicitAnchor || fromStart ? 0 : navigationLoadedRows(resource.value.state);
     const read = ++this.nextDiagnosticRead;
     const queuedAt = Date.now();

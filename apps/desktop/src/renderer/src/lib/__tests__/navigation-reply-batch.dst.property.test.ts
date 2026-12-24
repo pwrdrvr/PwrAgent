@@ -8,6 +8,8 @@ import { NavigationWindowQueries } from "../navigation-window-queries";
 // never sends. The owner's revision is the oracle for every shown page.
 const WINDOW_MS = 100;
 const COLLECTIONS = 5;
+const PAGE_ROWS = 10;
+const TOTAL_ROWS = 25;
 
 type Reply = { delay: number; fails: boolean };
 type Command =
@@ -37,7 +39,7 @@ const scenario = fc.record({ commands: fc.array(command, { minLength: 1, maxLeng
 const id = (index: number) => `children-${index}`;
 const ref = (threadId: string) => ({ backend: "codex" as const, threadId });
 const request = (index: number): NavigationQueryRequest => ({
-  protocol: 2, consumer: "main-sidebar", pageSize: 10, query: { kind: "children", parent: ref(id(index)) },
+  protocol: 2, consumer: "main-sidebar", pageSize: PAGE_ROWS, query: { kind: "children", parent: ref(id(index)) },
 });
 const demand = (count: number) => new Map(Array.from({ length: count }, (_, index) => [id(index), request(index)] as const));
 
@@ -54,13 +56,21 @@ function createModel(options: { replies?: Reply[] } = {}) {
     const { delay, fails } = replies[index] ?? { delay: 0, fails: false };
     if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
     if (fails) throw new Error("owner unavailable");
+    // A cursor continues only the revision that issued it.
+    const [cursorRevision, start] = sent.cursor ? sent.cursor.split(":").map(Number) as [number, number] : [revision, 0];
+    if (cursorRevision !== revision) throw new Error("[navigation_cursor_expired] Navigation cursor expired");
     arrived.push({ collection: index, revision, at: Date.now(), read: order });
-    const row = { id: `child-${index}`, source: "codex" as const, ref: ref(`child-${index}`), title: String(revision),
-      titleSource: "explicit" as const, rowRevision: String(revision), linkedDirectories: [], inbox: { inInbox: false },
-      ordinaryChildCount: 0, nativeSubAgentGroupPresent: false, queueCount: 0, queueState: "unknown" as const };
-    return { protocol: 2, queryKey: id(index), generation: String(order), ownerEpoch: "owner", countsRevision: String(revision),
-      counts: { total: 1, active: 0, unread: 0, review: 0 }, coverage: { state: "complete" }, complete: true,
-      entries: [{ row, placement: { kind: "root" }, orderKey: "0" }] };
+    const end = Math.min(TOTAL_ROWS, start + (sent.pageSize ?? PAGE_ROWS));
+    const rows = Array.from({ length: end - start }, (_, offset) => {
+      const threadId = start + offset ? `child-${index}-${start + offset}` : `child-${index}`;
+      return { id: threadId, source: "codex" as const, ref: ref(threadId), title: String(revision),
+        titleSource: "explicit" as const, rowRevision: String(revision), linkedDirectories: [], inbox: { inInbox: false },
+        ordinaryChildCount: 0, nativeSubAgentGroupPresent: false, queueCount: 0, queueState: "unknown" as const };
+    });
+    return { protocol: 2, queryKey: id(index), generation: String(revision), ownerEpoch: "owner", countsRevision: String(revision),
+      counts: { total: TOTAL_ROWS, active: 0, unread: 0, review: 0 }, coverage: { state: "complete" },
+      rangeStart: start, complete: end === TOTAL_ROWS, nextCursor: end < TOTAL_ROWS ? `${revision}:${end}` : undefined,
+      entries: rows.map((row, offset) => ({ row, placement: { kind: "root" as const }, orderKey: String(start + offset).padStart(2, "0") })) };
   });
   const queries = new NavigationWindowQueries({ getNavigationQueryPage: read });
   const shown = (index: number) => queries.getSnapshot().resources.get(id(index));
@@ -73,7 +83,9 @@ function createModel(options: { replies?: Reply[] } = {}) {
     queries.invalidate(undefined, undefined, { backend: "codex",
       notification: { method: "thread/name/updated", params: { threadId: `child-${index}`, name: "n" } } } as unknown as AgentEvent);
   };
-  return { queries, read, arrived, revisions, shown, revisionShown, change,
+  const rowsShown = (index: number) => shown(index)?.state.page?.entries.length;
+  const cursorsSent = () => read.mock.calls.flatMap(([sent]) => sent.cursor ?? []);
+  return { queries, read, arrived, revisions, shown, revisionShown, rowsShown, cursorsSent, change,
     setReplies: (next: Reply[]) => { replies = next; } };
 }
 
@@ -174,7 +186,7 @@ it("shows a steadily changing collection within one window while another owner h
   expect(worst).toBeLessThanOrEqual(2);
 }));
 
-it.each(["reveal", "loadMore"] as const)("does not make a %s wait for another owner's reply", (action) => withSlowSibling(async ({ queries, read }) => {
+it.each(["reveal", "loadMore"] as const)("does not make a %s wait for another owner's reply", (action) => withSlowSibling(async ({ queries, rowsShown, cursorsSent }) => {
   void queries.refresh();
   await vi.advanceTimersByTimeAsync(2);
   const startedAt = Date.now();
@@ -183,7 +195,38 @@ it.each(["reveal", "loadMore"] as const)("does not make a %s wait for another ow
   void (action === "reveal" ? queries.rebaseline(id(0), missing) : queries.loadMore(id(0))).then(() => { finishedAt = Date.now(); });
   await vi.advanceTimersByTimeAsync(WINDOW_MS * 3);
   expect(finishedAt! - startedAt).toBeLessThanOrEqual(10);
-  expect(read).toHaveBeenCalled();
+  if (action === "loadMore") {
+    expect(cursorsSent()).toEqual([`0:${PAGE_ROWS}`]);
+    expect(rowsShown(0)).toBeGreaterThan(PAGE_ROWS);
+  }
+}));
+
+it.each(["reveal", "loadMore", "restart"] as const)("does not hold the replacement of a %s that an event overtook", (action) => withSlowSibling(async (model) => {
+  const { queries, read, shown, revisionShown } = model;
+  // Only the hung sibling is refreshing, so the action starts on an idle collection.
+  void queries.refresh(id(COLLECTIONS - 1));
+  await vi.advanceTimersByTimeAsync(2);
+  expect(shown(0)!.loading).toBe(false);
+  const readsBefore = read.mock.calls.length;
+  if (action === "reveal") void queries.rebaseline(id(0), { kind: "thread", ref: ref("off-page") });
+  else void queries[action](id(0));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(read.mock.calls.length).toBe(readsBefore + 1);
+  model.change(0);
+  void queries.refresh(undefined, undefined, true);
+  await vi.advanceTimersByTimeAsync(10);
+  expect({ revision: revisionShown(0), loading: shown(0)!.loading, loadingMore: Boolean(shown(0)!.loadingMore) })
+    .toEqual({ revision: 1, loading: false, loadingMore: false });
+}));
+
+it("holds an ordinary refresh again after an explicit action has settled", () => withSlowSibling(async (model) => {
+  await Promise.all([model.queries.loadMore(id(0)), vi.advanceTimersByTimeAsync(10)]);
+  model.revisions[0] = 1;
+  void model.queries.refresh();
+  await vi.advanceTimersByTimeAsync(20);
+  expect(model.revisionShown(0)).toBe(0);
+  await vi.advanceTimersByTimeAsync(WINDOW_MS);
+  expect(model.revisionShown(0)).toBe(1);
 }));
 
 it.each([5, 48])("publishes a lost peer's %i failed collections together", async (count) => {
@@ -223,13 +266,15 @@ it("discards a held reply that an event has overtaken", () => replay({ commands:
 ] }));
 
 it.each(["first page", "loadMore"] as const)("publishes a %s together with the replies that arrived before it", (later) => withSlowSibling(async (model) => {
-  const { queries, revisionShown, revisions, shown } = model;
+  const { queries, revisionShown, revisions, rowsShown, cursorsSent, shown } = model;
   // Collection 0 has a newer reply waiting. A thread it gained may have come
   // from the collection that answers next, so neither may appear alone.
+  // Collection 1 stays idle, so Load more has no held refresh to release.
   revisions[0] = 7;
-  void queries.refresh();
+  void queries.refresh(id(0));
+  void queries.refresh(id(COLLECTIONS - 1));
   await vi.advanceTimersByTimeAsync(2);
-  expect(revisionShown(0)).toBe(0);
+  expect({ shown: revisionShown(0), idle: !shown(1)!.loading }).toEqual({ shown: 0, idle: true });
   const later1 = later === "first page" ? "added" : id(1);
   let seenAlone = false;
   const before = shown(1)!.state.page;
@@ -242,6 +287,10 @@ it.each(["first page", "loadMore"] as const)("publishes a %s together with the r
   await vi.advanceTimersByTimeAsync(2);
   expect(queries.getSnapshot().resources.get(later1)?.state.page).toBeDefined();
   expect({ seenAlone, shown: revisionShown(0) }).toEqual({ seenAlone: false, shown: 7 });
+  if (later === "loadMore") {
+    expect(cursorsSent()).toEqual([`0:${PAGE_ROWS}`]);
+    expect(rowsShown(1)).toBeGreaterThan(PAGE_ROWS);
+  }
 }));
 
 it("publishes a burst of events by its duration, not by the collections each event overtakes", async () => {
