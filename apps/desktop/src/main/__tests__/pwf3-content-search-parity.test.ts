@@ -1,6 +1,7 @@
 import { expect, it, onTestFinished, vi } from "vitest";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
-import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import type { NavigationThreadSummary, ThreadInboxState } from "@pwragent/shared/contracts/navigation";
+import type { LinkedDirectorySummary, ThreadGitWorkingState } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ThreadSearchRequest, ThreadSearchResponse } from "@pwragent/shared/contracts/thread-search";
 import * as navigation from "../app-server/navigation-query-source";
 import { searchFederatedContent } from "../federation/federated-content-search-service";
@@ -75,13 +76,25 @@ async function owner(routed: boolean, threads: readonly OwnedThread[], onRead?: 
   return { native, legacy: standalone.engine, service, reads, lists, runs, items, graph };
 }
 
+// Required<> makes a new optional field a type error here, until the fixture
+// carries it and the parity cases can see a hop drop it.
+const directory: Required<LinkedDirectorySummary> = {
+  id: "dir", kind: "worktree", label: "alpha", path: "/work/alpha", worktreePath: "/work/trees/alpha", worktreeOwnership: "external",
+  scratchWorkspaceRoot: "/work/scratch", gitBranch: "feat/needle", repositoryKey: "example.com/acme/alpha",
+  repositoryKeys: ["example.com/acme/alpha", "example.com/fork/alpha"],
+};
+const gitWorkingState: Required<ThreadGitWorkingState> = {
+  dirtyFiles: 2, dirtyAdditions: 8, dirtyDeletions: 4, untrackedFiles: 1, unpushedCommits: 3, baseBranch: "origin/main",
+  baseRepository: "example.com/acme/alpha", baseCommit: "a1", baseTipCommit: "b2", baseBehindCommitCount: 5, baseAheadCommitCount: 6,
+  baseDiffFiles: 7, baseDiffAdditions: 9, baseDiffDeletions: 10, isBehindBase: true, upstreamBranch: "upstream/main",
+  upstreamBehindCommitCount: 11, prBaseDrifts: [{ baseSha: "a1", headSha: "c3", behind: 1, ahead: 2 }], headCommit: "c3",
+};
+const inbox: Required<ThreadInboxState> = { inInbox: true, reason: "updated-since-seen", lastSeenAt: 3, lastSeenUpdatedAt: 4 };
+
 const threads: OwnedThread[] = [
-  // Every optional field a result can carry, so a hop that drops one fails.
   { id: "dense", hits: 6, projectKey: "alpha", reactions: ["👍"], row: {
     summary: "Look for the needle", model: "gpt-test", gitBranch: "feat/needle", threadStatus: "idle",
-    inbox: { inInbox: true, reason: "updated-since-seen", lastSeenAt: 3, lastSeenUpdatedAt: 4 },
-    gitWorkingState: { dirtyFiles: 2, dirtyAdditions: 8, dirtyDeletions: 4, untrackedFiles: 1, unpushedCommits: 3, baseBranch: "origin/main" },
-    linkedDirectories: [{ id: "dir", kind: "local", label: "alpha", path: "/work/alpha" }],
+    inbox, gitWorkingState, linkedDirectories: [directory],
   } },
   { id: "quiet", hits: 0, projectKey: "alpha" },
   { id: "beta", hits: 1, projectKey: "beta" },
@@ -142,9 +155,19 @@ it.each([false, true])("streams at most the requested results on each hop (gatew
   expect(items).toHaveLength(routed ? 10 : 5);
 });
 
-// v1.6.37 and earlier owners negotiate THREADS_CORE v4 and have no owner-wide search.
-it.each([false, true])("asks for an update when an owner cannot negotiate owner-wide search (gateway %s)", async routed => {
-  const { native, reads, lists, graph } = await owner(routed, threads, undefined, 4);
+// Releases before v1.6.38 negotiate THREADS_CORE v4 or lower and have no owner-wide search.
+it.each([
+  ["owner", false],
+  ["owner behind a current gateway", true],
+  ["gateway in front of a current owner", true],
+] as const)("asks for an update when an older %s cannot negotiate owner-wide search", async (older, routed) => {
+  const oldGateway = older.startsWith("gateway");
+  const { native, reads, lists, graph } = await owner(routed, threads, undefined, oldGateway ? undefined : 4);
+  if (oldGateway) {
+    for (const session of [graph.first.client, graph.first.server]) {
+      vi.spyOn(session, "profiles", "get").mockReturnValue(new Map([[1, 2], [2, 4]]));
+    }
+  }
   const response = await searchFederatedContent({
     request: { query: "needle" }, includeLocal: false, local: async () => { throw new Error("Unexpected local search"); },
     peers: [{ instanceId: "owner", label: "Owner", backend: native }],

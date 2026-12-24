@@ -77,11 +77,25 @@ function resultMatchesThreadFilter(
 // Owners before v1.6.38 cannot negotiate search.threads. The refusal can
 // also come from an older gateway on the route. Neither may fall back to the
 // per-thread walk, which finds a different set of threads.
-function updateNeeded(error: unknown): string | undefined {
+function peerFailureMessage(error: unknown): string {
   if (hasFederationErrorCode(error, "method_not_found")) return "Update PwrAgent on this instance to search message content.";
   const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
-  return code === WireErrorCode.ERR_PROFILE_UNSUPPORTED || code === WireErrorCode.ERR_UNSUPPORTED_VERSION
-    ? "Update PwrAgent on this instance, and on any gateway used to reach it, to search message content." : undefined;
+  switch (code) {
+    case WireErrorCode.ERR_PROFILE_UNSUPPORTED:
+    case WireErrorCode.ERR_UNSUPPORTED_VERSION:
+      return "Update PwrAgent on this instance, and on any gateway used to reach it, to search message content.";
+    // The viewer's own cancel never gets here, so a cancelled call ran out of time.
+    case WireErrorCode.ERR_DEADLINE_EXCEEDED:
+    case WireErrorCode.ERR_CANCELLED:
+      return "The search did not finish in time.";
+    case WireErrorCode.ERR_SCOPE_DENIED:
+      return "This instance does not allow searching its message content.";
+    case WireErrorCode.ERR_PEER_OFFLINE:
+    case WireErrorCode.ERR_PEER_DISCONNECTED:
+      return "This instance disconnected during the search.";
+    default:
+      return error instanceof Error ? error.message : String(error);
+  }
 }
 
 /** Run the same search on each owner, publishing each answer independently. */
@@ -254,7 +268,7 @@ export async function searchFederatedContent(options: {
         });
       } catch (error) {
         if (signal?.aborted) return;
-        const message = updateNeeded(error) ?? (error instanceof Error ? error.message : String(error));
+        const message = peerFailureMessage(error);
         instances.set(peer.instanceId, { instanceId: peer.instanceId, instanceLabel: peer.label,
           resultCount: 0, failed: true, error: message });
         failures.push({ scope: "provider_content", reason: "error", message: `${peer.label}: ${message}` });

@@ -126,6 +126,18 @@ describe("federated content search", () => {
       expect(result.unavailableScopes).toHaveLength(2);
     });
 
+  it.each([
+    [WireErrorCode.ERR_DEADLINE_EXCEEDED, "did not finish in time"],
+    [WireErrorCode.ERR_CANCELLED, "did not finish in time"],
+    [WireErrorCode.ERR_SCOPE_DENIED, "does not allow searching"],
+    [WireErrorCode.ERR_PEER_OFFLINE, "disconnected"],
+    [WireErrorCode.ERR_PEER_DISCONNECTED, "disconnected"],
+  ])("explains wire error %s without its number", async (code, text) => {
+    const failing = peer("remote", vi.fn(async () => { throw Object.assign(new Error(`PWF3 request failed (${code})`), { code }); }));
+    const result = await searchFederatedContent({ request: { query: "DKIM" }, local: async () => response(), peers: [failing] });
+    expect(result.remoteInstances).toEqual([expect.objectContaining({ failed: true, error: expect.stringContaining(text) })]);
+  });
+
   it("cancels owner work and stops publishing when the viewer cancels", async () => {
     const controller = new AbortController();
     const remote = peer("remote");
