@@ -12,6 +12,7 @@ import { projectWorkspaceGitSummary } from "@pwragent/owner-core/pwf3-domain-pro
 import { CommandError, type CommandProgress, type CommandReceiptStore, type CommandWork } from "@pwragent/owner-core/pwf3-command-receipts";
 import type { FederationCapability, FederationLoadStatus } from "@pwragent/shared/contracts/federation";
 import { navigationWorkingStatePath } from "@pwragent/shared/navigation-query-events";
+import { resolveLandedPullRequest } from "@pwragent/shared/landed-pull-request";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import type { AppServerTurnInputItem } from "@pwragent/shared/contracts/normalized-app-server";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
@@ -816,13 +817,20 @@ function bindGit(options: DesktopDomainOptions, reads: Partial<OwnerQueries>) {
       // branch or divergence from the repository root into a worktree.
       const active = path === activePath;
       const state = active ? row.gitWorkingState : undefined;
+      const currentBranch = (active ? row.observedGitBranch : undefined) ?? link.gitBranch
+        ?? workspace?.gitStatus?.currentBranch ?? (active ? row.gitBranch : undefined);
+      const landed = Boolean(state && resolveLandedPullRequest({
+        prs: row.prs,
+        gitWorkingState: state,
+        branch: currentBranch,
+        repositoryKey: link.repositoryKey ?? row.primaryGitRepository,
+      }));
       const gitStatus = {
         ...workspace?.gitStatus,
         originRepository: workspace?.gitStatus?.originRepository ?? parent.gitStatus?.originRepository,
-        currentBranch: (active ? row.observedGitBranch : undefined) ?? link.gitBranch
-          ?? workspace?.gitStatus?.currentBranch ?? (active ? row.gitBranch : undefined),
-        ahead: state?.baseAheadCommitCount ?? workspace?.gitStatus?.ahead ?? state?.unpushedCommits,
-        behind: state?.baseBehindCommitCount ?? workspace?.gitStatus?.behind,
+        currentBranch,
+        ahead: landed ? 0 : (state?.baseAheadCommitCount ?? workspace?.gitStatus?.ahead ?? state?.unpushedCommits),
+        behind: landed ? 0 : (state?.baseBehindCommitCount ?? workspace?.gitStatus?.behind),
       };
       return summary({ ...parent, path, gitStatus });
     }), selector);

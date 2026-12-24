@@ -5,6 +5,7 @@ import path from "node:path";
 import { isNavigationThreadRunning, pullRequestMatchesRepositoryKey, type NavigationThreadSummary, type PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { AppServerBackendKind, AppServerSkillSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import { isGitObjectId } from "@pwragent/shared/git-object-id";
+import { resolveLandedPullRequest } from "@pwragent/shared/landed-pull-request";
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
@@ -870,6 +871,28 @@ export async function collectFactoryLocalItems(
       })
       : undefined;
 
+    const prelimBranch = thread.observedGitBranch?.trim()
+      || primaryDir?.gitBranch?.trim()
+      || thread.gitBranch?.trim()
+      || undefined;
+    // Only filter remote threads from cached `gitWorkingState` here. Local
+    // checkouts read live HEAD/branch/status below, so a stale cached
+    // `headCommit` must not hide newly committed or dirtied local work.
+    const prelimLanded = isRemote && Boolean(thread.gitWorkingState && resolveLandedPullRequest({
+      prs: attached,
+      gitWorkingState: thread.gitWorkingState,
+      branch: prelimBranch,
+      repositoryKey: primaryDir?.repositoryKey ?? thread.primaryGitRepository,
+    }));
+    const effectiveGitWorkingState = prelimLanded && thread.gitWorkingState
+      ? {
+          ...thread.gitWorkingState,
+          baseAheadCommitCount: 0,
+          baseBehindCommitCount: 0,
+          isBehindBase: false,
+          unpushedCommits: 0,
+        }
+      : thread.gitWorkingState;
     const checkDeliveryBase = !isRemote && library.assignments[projectKey]?.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID
       && ports.readDeliveryBaseBranch?.(projectKey) !== thread.gitWorkingState?.baseBranch;
     const eligible = isFactoryLocalThread(
@@ -882,7 +905,7 @@ export async function collectFactoryLocalItems(
         hasGitDirectory: Boolean(primaryDir),
         hasOpenPr,
         hasPendingContinuation: Boolean(prelimContinuation || checkDeliveryBase || (!isRemote && ports.isLocalOnly?.(projectKey))),
-        gitWorkingState: thread.gitWorkingState,
+        gitWorkingState: effectiveGitWorkingState,
       },
       trackedSet,
     );
@@ -953,15 +976,20 @@ export async function collectFactoryLocalItems(
     const autopilotMode = ports.readProjectAutopilotMode(projectKey);
     const gitState = thread.gitWorkingState;
     const checkout = !isRemote ? checkoutByPath.get(primaryDir.worktreePath ?? primaryDir.path) : undefined;
-    const branch = checkout?.branch || primaryDir.gitBranch?.trim() || undefined;
+    const branch = checkout?.branch
+      || thread.observedGitBranch?.trim()
+      || primaryDir.gitBranch?.trim()
+      || thread.gitBranch?.trim()
+      || undefined;
     const detached = !branch || branch === "HEAD";
     const localBase = effectiveWorkflow.prMode === "local" ? ports.localBaseRef?.(projectKey) : undefined;
     const baseBranch = localBase?.slice("refs/heads/".length) || ports.readDeliveryBaseBranch?.(projectKey) || gitState?.baseBranch?.trim() || "main";
     const headOid = !isRemote
-      ? headOidByPath.get(primaryDir.worktreePath ?? primaryDir.path)
-      : (gitState?.baseTipCommit && gitState.baseAheadCommitCount === 0
-        ? gitState.baseTipCommit
-        : review.headOid);
+      ? (headOidByPath.get(primaryDir.worktreePath ?? primaryDir.path) ?? gitState?.headCommit)
+      : (gitState?.headCommit
+        ?? (gitState?.baseTipCommit && gitState.baseAheadCommitCount === 0
+          ? gitState.baseTipCommit
+          : review.headOid));
 
     if (!isRemote && attached.some((pr) => openOnCheckout(pr, branch, headOid))
       && !ports.reconcilePublication?.(thread)) continue;
@@ -1001,6 +1029,23 @@ export async function collectFactoryLocalItems(
       const localSummary = localGitSummaries.get(checkoutKey) ?? await readLocalDeliveryGitSummary(ports.git ?? localDeliveryGit, cwd, localBase, headOid);
       localGitSummaries.set(checkoutKey, localSummary);
       Object.assign(gitSummary, localSummary);
+    }
+    const landedMergedPr = resolveLandedPullRequest({
+      prs: attached,
+      gitWorkingState: {
+        headCommit: headOid,
+        baseAheadCommitCount: gitSummary.baseAheadCommitCount,
+        unpushedCommits: gitSummary.unpushedCommits,
+        baseRepository: gitState?.baseRepository,
+      },
+      branch,
+      repositoryKey: primaryDir.repositoryKey ?? thread.primaryGitRepository,
+    });
+    if (landedMergedPr) {
+      gitSummary.baseAheadCommitCount = 0;
+      gitSummary.baseBehindCommitCount = 0;
+      gitSummary.isBehindBase = false;
+      gitSummary.unpushedCommits = 0;
     }
     if (effectiveWorkflow.prMode === "local" && !agentRunning && !gitSummary.rebaseInProgress
       && gitSummary.dirtyFiles + gitSummary.untrackedFiles + (gitSummary.baseAheadCommitCount ?? 0) === 0) continue;
@@ -1047,6 +1092,8 @@ export async function collectFactoryLocalItems(
       })
       : undefined;
 
+    if (landedMergedPr && !agentRunning && !run?.running && !continuation
+      && gitSummary.dirtyFiles + gitSummary.untrackedFiles === 0) continue;
     if (late && !isRemote && !agentRunning && !run?.running && !continuation
       && gitSummary.dirtyFiles + gitSummary.untrackedFiles === 0 && gitSummary.baseAheadCommitCount === 0) continue;
     const { plan, badges } = deriveLocalPrePrPlan(

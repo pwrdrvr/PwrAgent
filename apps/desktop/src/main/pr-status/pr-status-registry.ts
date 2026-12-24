@@ -27,7 +27,7 @@ export class PrStatusRegistry extends Map<string, PrStatusRegistryEntry> {
   }
 
   atHead(sha: string): Iterable<PrSummary> {
-    return this.heads.get(sha) ?? [];
+    return this.heads.get(sha.trim().toLowerCase()) ?? [];
   }
 
   override set(key: string, entry: PrStatusRegistryEntry): this {
@@ -60,7 +60,7 @@ export class PrStatusRegistry extends Map<string, PrStatusRegistryEntry> {
         if (!rows?.size) map.delete(key);
       }
     };
-    if (pr.headSha) update(this.heads, pr.headSha);
+    if (pr.headSha) update(this.heads, pr.headSha.trim().toLowerCase());
     if (pr.headRefName !== undefined) update(this.branches, branchKey(pr, pr.headRefName));
   }
 }

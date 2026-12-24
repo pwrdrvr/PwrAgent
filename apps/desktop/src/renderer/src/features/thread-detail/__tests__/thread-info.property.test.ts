@@ -432,3 +432,72 @@ it("does not call a base even when Git never measured the drift", () => {
   expect(baseDriftText({ branch: "HEAD", baseBranch: "main", unpushed: 1 }))
     .toBe("1 unpublished on a detached HEAD");
 });
+
+it("omits base drift when HEAD landed in a merged PR, keeps dirty changes, and restores drift after a new commit", () => {
+  const sha = fc.stringMatching(/^[0-9a-f]{40}$/);
+  fc.assert(fc.property(
+    sha,
+    sha,
+    fc.integer({ min: 1, max: 20 }),
+    fc.integer({ min: 0, max: 20 }),
+    fc.integer({ min: 0, max: 5 }),
+    (mergedSha, nextSha, ahead, behind, dirtyFiles) => {
+      fc.pre(mergedSha !== nextSha);
+      const baseThread = {
+        id: "landed-pr",
+        title: "Landed PR",
+        source: "codex",
+        linkedDirectories: [],
+        inbox: { unread: false },
+        updatedAt: 0,
+        observedGitBranch: "feat/connect-direct-priority-vpn-ux",
+        prs: [{
+          provider: "github.com",
+          org: "pwrdrvr",
+          repo: "dormer",
+          number: 114,
+          headRefName: "feat/connect-direct-priority-vpn-ux",
+          baseRefName: "main",
+          headSha: mergedSha,
+          commitShas: [mergedSha],
+          state: "passing",
+          checkState: "passing",
+          lifecycleState: "merged",
+          url: "https://github.com/pwrdrvr/dormer/pull/114",
+        }],
+        gitWorkingState: {
+          dirtyFiles,
+          dirtyAdditions: dirtyFiles * 3,
+          dirtyDeletions: dirtyFiles,
+          untrackedFiles: 0,
+          unpushedCommits: ahead,
+          headCommit: mergedSha,
+          baseBranch: "main",
+          baseRepository: "github.com/pwrdrvr/dormer",
+          baseAheadCommitCount: ahead,
+          baseBehindCommitCount: behind,
+          baseDiffFiles: 12,
+          baseDiffAdditions: 4_604,
+          baseDiffDeletions: 530,
+        },
+      } as unknown as NavigationThreadSummary;
+
+      const landedRow = threadInfoRowFacts(baseThread, {
+        backendLabel: "Antigravity",
+        machine: { label: "M5 Max", local: true },
+      });
+      expect(landedRow.base).toBeUndefined();
+      expect(Boolean(landedRow.dirty)).toBe(dirtyFiles > 0);
+
+      const movedRow = threadInfoRowFacts({
+        ...baseThread,
+        gitWorkingState: { ...baseThread.gitWorkingState!, headCommit: nextSha },
+      }, {
+        backendLabel: "Antigravity",
+        machine: { label: "M5 Max", local: true },
+      });
+      expect(movedRow.base).toBeDefined();
+      expect(movedRow.base?.ahead).toBe(ahead);
+    },
+  ), { numRuns: 60 });
+});

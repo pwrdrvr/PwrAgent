@@ -7,8 +7,10 @@ import {
   type NavigationThreadFilter,
   type NavigationThreadSummary,
   type NavigationTriList,
+  type PrSummary,
 } from "./contracts/navigation";
 import type { ThreadGitWorkingState } from "./contracts/normalized-app-server";
+import { effectiveUnpushedCommitCount } from "./landed-pull-request";
 import {
   normalizeNavigationReactionFilter,
   passesNavigationReactionFilter,
@@ -67,6 +69,10 @@ export function isNavigationGitFilterKind(value: unknown): value is NavigationGi
 /** The thread fields a state/git match reads. */
 export type NavigationThreadStateFields = Parameters<typeof navigationThreadInAttentionScope>[0] & {
   gitWorkingState?: ThreadGitWorkingState;
+  prs?: readonly PrSummary[];
+  gitBranch?: string;
+  observedGitBranch?: string;
+  primaryGitRepository?: string;
 };
 
 /** The owner-side signals a row may not carry itself (pending server requests). */
@@ -97,15 +103,30 @@ export function navigationThreadMatchesState(
  * `dirtyFiles` already counts untracked files on current owners, and the OR
  * preserves correctness if that invariant ever changes.
  */
+export type NavigationThreadGitContext = {
+  prs?: readonly PrSummary[] | null;
+  branch?: string | null;
+  repositoryKey?: string | null;
+};
+
 export function navigationThreadGitKinds(
   gitWorkingState: ThreadGitWorkingState | null | undefined,
+  context?: NavigationThreadGitContext,
 ): NavigationGitFilterKind[] | undefined {
   if (!gitWorkingState) return undefined;
   const kinds: NavigationGitFilterKind[] = [];
   if ((gitWorkingState.dirtyFiles ?? 0) > 0 || (gitWorkingState.untrackedFiles ?? 0) > 0) {
     kinds.push("uncommitted");
   }
-  if ((gitWorkingState.unpushedCommits ?? 0) > 0) {
+  if (
+    (gitWorkingState.unpushedCommits ?? 0) > 0
+    && effectiveUnpushedCommitCount({
+      gitWorkingState,
+      prs: context?.prs,
+      branch: context?.branch,
+      repositoryKey: context?.repositoryKey,
+    }) > 0
+  ) {
     kinds.push("unpushed");
   }
   return kinds;
@@ -281,7 +302,11 @@ export function passesNavigationThreadFilter(
     }
   }
   if (isTriActive(normalized.git)) {
-    const kinds = navigationThreadGitKinds(thread.gitWorkingState);
+    const kinds = navigationThreadGitKinds(thread.gitWorkingState, {
+      prs: thread.prs,
+      branch: thread.observedGitBranch ?? thread.gitBranch,
+      repositoryKey: thread.primaryGitRepository,
+    });
     if (!passesFacet(kinds, normalized.git)) return false;
   }
   return passesNavigationReactionFilter(thread.reactions, normalized.reactions);
@@ -308,8 +333,9 @@ export function addNavigationThreadStateCounts(
 export function addNavigationThreadGitCounts(
   counts: NavigationGitStateCounts,
   gitWorkingState: ThreadGitWorkingState | null | undefined,
+  context?: NavigationThreadGitContext,
 ): void {
-  const kinds = navigationThreadGitKinds(gitWorkingState);
+  const kinds = navigationThreadGitKinds(gitWorkingState, context);
   if (kinds === undefined) {
     counts.unknown += 1;
     return;

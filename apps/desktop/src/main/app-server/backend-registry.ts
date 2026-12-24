@@ -199,6 +199,7 @@ import {
 import { listingDiagnostics } from "../diagnostics/listing-diagnostics";
 import { joinConcurrent } from "../../shared/concurrent-work";
 import {
+  mergedPrCommitShas,
   openPrBaseHints,
   publishedPrCommitShas,
   type OpenPrBaseHint,
@@ -2331,7 +2332,13 @@ export class DesktopBackendRegistry {
           openPrBaseHints: openPrBaseHints(attached),
         }).catch(() => undefined)
       : undefined;
-    const context = threadPromptContext(threadId, thread && live ? { ...thread, gitWorkingState: live } : thread, overlay, attached[0]);
+    const context = threadPromptContext(
+      threadId,
+      thread && live ? { ...thread, gitWorkingState: live } : thread,
+      overlay,
+      attached[0],
+      attached,
+    );
     const project = thread?.projectKey ?? directory?.path;
     if (preview && thread && project) {
       const key = project.startsWith("directory:") ? project : "directory:" + project;
@@ -21423,13 +21430,41 @@ export class DesktopBackendRegistry {
     return result;
   }
 
+  private async readThreadMergedPrCommitShas(identity: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }): Promise<string[]> {
+    const overlay = await this.overlayStore.getThreadOverlayState(identity);
+    const storedPrs = [...(overlay?.prs ?? []), ...(overlay?.detachedPrs ?? [])];
+    if (storedPrs.length === 0) return [];
+    let canonicalPrs = storedPrs;
+    if (this.forgeToolBridge.pullRequestCanonicalizer) {
+      try {
+        canonicalPrs = await this.forgeToolBridge.pullRequestCanonicalizer(storedPrs);
+      } catch (error) {
+        backendRegistryLog.warn("commit-push PR canonicalization failed", {
+          error: error instanceof Error ? error.message : String(error),
+          threadId: identity.threadId,
+        });
+      }
+    }
+    return mergedPrCommitShas(canonicalPrs);
+  }
+
   async readThreadCommitPushPlan(
     request: ReadThreadCommitPushPlanRequest,
   ): Promise<ReadThreadCommitPushPlanResponse> {
     const cwd = await this.threadWorkspaceService.resolveThreadPrimaryCheckout(request);
     if (!cwd) return { ok: false, reason: "no_checkout", message: THREAD_GIT_NO_CHECKOUT_MESSAGE };
     try {
-      return { ok: true, ...await readCommitPushPlan(defaultThreadGitRunner, cwd) };
+      const acceptedPushedCommitShas = await this.readThreadMergedPrCommitShas({
+        backend: request.backend,
+        threadId: request.threadId,
+      });
+      return {
+        ok: true,
+        ...await readCommitPushPlan(defaultThreadGitRunner, cwd, { acceptedPushedCommitShas }),
+      };
     } catch (error) {
       return { ok: false, reason: "failed", message: `Could not read this checkout. ${error instanceof Error ? error.message : String(error)}` };
     }
@@ -21476,11 +21511,12 @@ export class DesktopBackendRegistry {
    */
   async commitAndPushThread(request: CommitAndPushThreadRequest): Promise<CommitAndPushThreadResponse> {
     const identity = { backend: request.backend, threadId: request.threadId };
+    const acceptedPushedCommitShas = await this.readThreadMergedPrCommitShas(identity);
     const result = await this.threadWorkspaceService.withIdleThreadCheckout(identity, async (cwd) =>
       await commitAndPushCheckout(defaultThreadGitRunner, cwd, {
         message: typeof request.message === "string" ? request.message : "",
         remote: typeof request.remote === "string" ? request.remote : "",
-      }));
+      }, { acceptedPushedCommitShas }));
     backendRegistryLog.info("thread commit and push", {
       ...identity,
       ok: result.ok,

@@ -809,6 +809,8 @@ export type ThreadGitWorkingState = {
   upstreamBehindCommitCount?: number;
   /** Local Git comparison of provider-observed PR commits, independent of this worktree's HEAD. */
   prBaseDrifts?: Array<{ baseSha: string; headSha: string; behind: number; ahead: number }>;
+  /** Current HEAD commit OID when probed; matched against merged PR heads to detect landed branches. */
+  headCommit?: string;
 };
 
 export type CodexInternalSubAgentProvenance = {

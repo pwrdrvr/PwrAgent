@@ -4099,9 +4099,21 @@ class DesktopAppServerService {
     const accepted = new Set<string>();
     const attachedPrs: PrSummary[] = [];
     const normalizedWorktreePath = worktreePath.trim();
+    const cachedHeadCommit = getDesktopBackendRegistry()
+      .getThreadGitWorkingStateCache()
+      .get(normalizedWorktreePath)
+      ?.gitWorkingState
+      ?.headCommit;
+    if (cachedHeadCommit) {
+      for (const sha of publishedPrCommitShas([
+        ...this.prStatusRegistry.atHead(cachedHeadCommit),
+      ])) {
+        accepted.add(sha);
+      }
+    }
     const threadKeys = this.publishedPrThreadKeysByWorktree.get(normalizedWorktreePath);
     if (!threadKeys) {
-      return { acceptedPushedCommitShas: [], openPrBaseHints: [] };
+      return { acceptedPushedCommitShas: [...accepted], openPrBaseHints: [] };
     }
     for (const threadKey of threadKeys) {
       const entry = this.publishedPrCommitsByThread.get(threadKey);

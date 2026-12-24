@@ -604,6 +604,7 @@ describe("probeWorktreeWorkingState", () => {
       dirtyDeletions: 0,
       untrackedFiles: 0,
       unpushedCommits: 0,
+      headCommit: "1111111111111111111111111111111111111111",
     });
   });
 

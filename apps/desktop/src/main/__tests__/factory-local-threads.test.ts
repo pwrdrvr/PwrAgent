@@ -733,3 +733,82 @@ it("replans after a base-only change using the shared owner observation without 
   expect((await read()).disposition.nextStep?.status).toBe("blocked");
   expect(git).not.toHaveBeenCalled();
 });
+
+it("excludes clean idle squash-merged local and remote threads from Factory items across early and late workflows", async () => {
+  const mergedPr = {
+    provider: "github.com",
+    org: "pwrdrvr",
+    repo: "PwrAgnt",
+    number: 114,
+    headRefName: "feat/squashed",
+    baseRefName: "main",
+    headSha: HEAD_A,
+    commitShas: [HEAD_A],
+    state: "passing" as const,
+    checkState: "passing" as const,
+    lifecycleState: "merged" as const,
+    url: "https://github.com/pwrdrvr/PwrAgnt/pull/114",
+  };
+  const localMerged = makeThread({
+    id: "t-local-merged",
+    ahead: 4,
+    prs: [mergedPr],
+    observedGitBranch: "feat/squashed",
+  });
+  localMerged.gitWorkingState = {
+    ...localMerged.gitWorkingState!,
+    headCommit: HEAD_A,
+    baseBehindCommitCount: 6,
+  };
+  const remoteMerged = makeThread({
+    id: "t-remote-merged",
+    ahead: 4,
+    prs: [mergedPr],
+    observedGitBranch: "feat/squashed",
+    federation: {
+      instanceLabel: "M4 Mini",
+      peerStatus: "connected",
+      ref: {
+        backend: "codex",
+        threadId: "t-remote-merged",
+        target: { scope: "remote", instanceId: "peer-1" },
+      },
+    },
+  });
+  remoteMerged.gitWorkingState = {
+    ...remoteMerged.gitWorkingState!,
+    headCommit: HEAD_A,
+    baseBehindCommitCount: 6,
+  };
+
+  for (const workflowId of ["pr-early", "pr-late"] as const) {
+    const items = await collectFactoryLocalItems({
+      listThreads: () => [localMerged, remoteMerged],
+      hasActiveTurn: () => false,
+      isLiveReviewRunning: () => false,
+      iterateThreadReviews: () => [],
+      readWorkflowRun: () => undefined,
+      readWorkflowLibrary: () => ({ workflows: [], snippets: [], assignments: { [PROJECT_KEY]: { workflowId } } }),
+      readProjectAutopilotMode: () => "semi_auto",
+      projectLabel: () => "Fixture",
+      readHeadOid: () => HEAD_A,
+    }, [PROJECT_KEY]);
+    expect(items).toEqual([]);
+  }
+
+  // Local checkouts must still observe a newer live HEAD even when cached
+  // `gitWorkingState.headCommit` still matches the merged PR.
+  const revisedItems = await collectFactoryLocalItems({
+    listThreads: () => [localMerged],
+    hasActiveTurn: () => false,
+    isLiveReviewRunning: () => false,
+    iterateThreadReviews: () => [],
+    readWorkflowRun: () => undefined,
+    readWorkflowLibrary: () => ({ workflows: [], snippets: [], assignments: { [PROJECT_KEY]: { workflowId: "pr-early" } } }),
+    readProjectAutopilotMode: () => "semi_auto",
+    projectLabel: () => "Fixture",
+    readHeadOid: () => HEAD_B,
+  }, [PROJECT_KEY]);
+  expect(revisedItems).toHaveLength(1);
+  expect(revisedItems[0]?.headOid).toBe(HEAD_B);
+});

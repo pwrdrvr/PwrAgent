@@ -3,6 +3,7 @@ import {
   resolvePullRequestIdentity,
   type PrSummary,
 } from "@pwragent/shared/contracts/navigation";
+import { isMergedPullRequest } from "@pwragent/shared/landed-pull-request";
 
 export type OpenPrBaseHint = {
   headRefName: string;
@@ -20,7 +21,16 @@ export function publishedPrCommitShas(prs: PrSummary[]): string[] {
   return [...new Set(prs
     .flatMap((pr) => [pr.headSha ?? "", ...(pr.commitShas ?? [])])
     .map((sha) => sha.trim().toLowerCase())
-    .filter((sha) => /^[0-9a-f]{40}$/.test(sha)))];
+    .filter((sha) => /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(sha)))];
+}
+
+/**
+ * Commit SHAs from merged PRs only. Used by Commit & Push so landed squash or
+ * rebase commits whose remote branch was deleted do not read as unpushed,
+ * while closed-unmerged or open PRs remain pushable.
+ */
+export function mergedPrCommitShas(prs: PrSummary[]): string[] {
+  return publishedPrCommitShas(prs.filter(isMergedPullRequest));
 }
 
 /**

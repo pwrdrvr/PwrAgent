@@ -33,6 +33,7 @@ export const gitWorkingState = row({
   baseDiffAdditions: opt(u32), baseDiffDeletions: opt(u32), isBehindBase: opt(bool),
   upstreamBranch: opt(id), upstreamBehindCommitCount: opt(u32),
   prBaseDrifts: opt(array(row({ baseSha: id, headSha: id, behind: u32, ahead: u32 }), 64)),
+  headCommit: opt(id),
 });
 export const forgeAutomation = row({
   paused: bool, pausedAt: opt(u53), autoFixMergeConflicts: bool, autoFixCiFailures: bool, prWatches: bool,
