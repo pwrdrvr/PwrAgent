@@ -9925,6 +9925,7 @@ export class DesktopFederationRuntime {
 
     const changedProxyPeerIds = new Set<string>();
     const newlyRoutedPeers: FederationInstanceId[] = [];
+    const retiredRelayedRoutes: FederationInstanceId[] = [];
     const disconnectedRelayedPeers: Array<{ peerId: FederationInstanceId; reason?: string }> = [];
     let policyReadInvalidated = false;
     let directoryChanged = previousPeers.size !== nextPeers.size;
@@ -10031,7 +10032,7 @@ export class DesktopFederationRuntime {
           newlyRoutedPeers.push(peerId);
         } else {
           if (!direct && (previousRoutes.get(peerId) !== nextRoute || replaced)) {
-            disconnectedRelayedPeers.push({ peerId, reason: "Federation route changed." });
+            retiredRelayedRoutes.push(peerId);
             this.ptyService?.notifyPeerRerouted(peerId);
             newlyRoutedPeers.push(peerId);
           }
@@ -10066,8 +10067,12 @@ export class DesktopFederationRuntime {
       this.connectBridge.refresh();
     }
 
-    // Disconnect relayed peers only after the complete directory snapshot is
-    // installed so invalidation listeners never observe a half-rebuilt map.
+    // Disconnect or retire relayed peers only after the complete directory
+    // snapshot is installed so invalidation listeners never observe a
+    // half-rebuilt map.
+    for (const peerId of retiredRelayedRoutes) {
+      this.retireRelayedRoute(peerId);
+    }
     for (const { peerId, reason } of disconnectedRelayedPeers) {
       this.disconnectRelayedPeer(peerId, reason);
     }
