@@ -210,7 +210,15 @@ const drafts = new Map<string, string>();
 const draftImages = new Map<string, DraftImages>();
 // Files that a computer's unconfirmed reply still needs, once it is known.
 const heldImages = new Map<string, string[]>();
-type NewThreadDraft = { text: string; images: DraftImages; owner?: string; project?: string; backend?: string; request?: string };
+type NewThreadDraft = {
+  text: string; images: DraftImages; owner?: string; project?: string; backend?: string;
+  /** The last Start, and what it asked for. Asking for the same again must repeat it exactly. */
+  request?: { id: string; asks: string; created: number; model?: string };
+  /** A Start is on its way. It outlives the sheet it began in. */
+  starting?: boolean;
+  /** Redraws the sheet that shows this draft now, with why a Start failed. */
+  show?: (problem?: string) => void;
+};
 const emptyThread = (): NewThreadDraft => ({ text: "", images: new DraftImages() });
 let newThread = emptyThread();
 const watched = new Set<string>();
@@ -366,13 +374,13 @@ async function pasteImages(event: ClipboardEvent, field: HTMLTextAreaElement, im
   event.preventDefault();
   if (!ready()) return;
   if (text) insertText(field, text);
-  if (files.length) return images.add(files);
-  // The clipboard has something no web page can read. Ask the iPhone.
-  const found = await window.webkit.messageHandlers.phone.postMessage({ action: "pasteImages" })
-    .then(data => JSON.parse(data || "[]") as string[], () => []);
-  if (!ready()) return;
-  if (found.length) images.add(found.map(data => new Blob([imageBytes(data)], { type: "image/jpeg" })));
-  else images.say("Nothing on the clipboard can be pasted here");
+  // WebKit leaves out any image that no web page can read, with or without
+  // others beside it. The iPhone has them all, in order. Its answer belongs
+  // to this draft, wherever the person goes meanwhile.
+  const given = String(files.filter(({ type }) => type.startsWith("image/")).length);
+  await images.convert(window.webkit.messageHandlers.phone.postMessage({ action: "pasteImages", given })
+    .then(data => (JSON.parse(data || "[]") as string[]).map(item => new Blob([imageBytes(item)], { type: "image/jpeg" })), () => [])
+    .then(all => all.length ? all : files));
 }
 
 async function readPending(host: Computer) {
@@ -976,6 +984,7 @@ function openDashboard(returnTo?: ReviewReturn) {
   closeNewThreadBtn.addEventListener("click", closeNewThread, { signal: sheetListeners.signal });
   newThreadSheet.addEventListener("close", () => {
     newThread.images.changed = () => {};
+    newThread.show = undefined;
     newThreadForm.replaceChildren();
   }, { signal: sheetListeners.signal });
   signal.addEventListener("abort", () => {
@@ -1073,16 +1082,14 @@ function openDashboard(returnTo?: ReviewReturn) {
     );
 
     let targetLoadGen = 0;
-    let creating = false;
     let cachedTargets: ConnectLaunchTargets | undefined;
     let userPickedProject = false;
     let userPickedBackend = false;
     let refusedImages: string | undefined, asked = 0;
 
-    const resetRequestId = () => { draft.request = undefined; };
-    const typed = () => { draft.text = promptInput.value; resetRequestId(); draw(); };
-    projectSelect.onchange = () => { userPickedProject = true; draft.project = projectSelect.value; resetRequestId(); };
-    backendSelect.onchange = () => { userPickedBackend = true; draft.backend = backendSelect.value; resetRequestId(); void askImages(); };
+    const typed = () => { draft.text = promptInput.value; draw(); };
+    projectSelect.onchange = () => { userPickedProject = true; draft.project = projectSelect.value; };
+    backendSelect.onchange = () => { userPickedBackend = true; draft.backend = backendSelect.value; void askImages(); };
     promptInput.oninput = typed;
 
     const outdated = () => imagesNeedUpdate(selected.owner.host, selected.owner.viewer, selected.remote,
@@ -1097,10 +1104,13 @@ function openDashboard(returnTo?: ReviewReturn) {
       promptInput.scrollIntoView?.({ block: "nearest" });
     };
     const draw = () => {
-      drawImages(strip, draft.images, creating, blockedImages());
-      clear.hidden = creating || !(draft.images.count || promptInput.value);
-      promptInput.readOnly = creating;
-      submitBtn.disabled = creating || !cachedTargets || !backendSelect.value || draft.images.waiting || !!blockedImages();
+      const starting = !!draft.starting;
+      drawImages(strip, draft.images, starting, blockedImages());
+      clear.hidden = starting || !(draft.images.count || promptInput.value);
+      promptInput.readOnly = starting;
+      for (const select of [ownerSelect, projectSelect, backendSelect]) select.disabled = starting;
+      submitBtn.textContent = starting ? "Starting…" : "Start thread";
+      submitBtn.disabled = starting || !cachedTargets || !backendSelect.value || draft.images.waiting || !!blockedImages();
       reveal();
     };
     // Ask while pasting, not after writing. No image leaves this iPhone.
@@ -1123,7 +1133,12 @@ function openDashboard(returnTo?: ReviewReturn) {
       if (first) void askImages().catch(() => {});
       else draw();
     };
-    promptInput.onpaste = event => void pasteImages(event, promptInput, draft.images, () => !creating && newThreadSheet.open);
+    draft.show = problem => {
+      errorNode.hidden = !problem;
+      errorNode.textContent = problem ?? "";
+      draw();
+    };
+    promptInput.onpaste = event => void pasteImages(event, promptInput, draft.images, () => !draft.starting);
 
     const populateOptions = (targets: ConnectLaunchTargets) => {
       const prevProject = projectSelect.value;
@@ -1200,14 +1215,13 @@ function openDashboard(returnTo?: ReviewReturn) {
       draft.owner = match.id;
       userPickedProject = false;
       userPickedBackend = false;
-      resetRequestId();
       void loadTargets(selected);
     };
 
     submitBtn.onclick = async () => {
       const { owner, remote, name } = selected;
       const viewer = owner.viewer;
-      if (creating || !cachedTargets || !viewer || (viewer.scopes & 15) !== 15 || draft.images.waiting || blockedImages()) return;
+      if (draft.starting || !cachedTargets || !viewer || (viewer.scopes & 15) !== 15 || draft.images.waiting || blockedImages()) return;
       const backend = backendSelect.value;
       const projectKey = projectSelect.value || "scratch";
       if (!backend) return;
@@ -1217,23 +1231,29 @@ function openDashboard(returnTo?: ReviewReturn) {
         errorNode.textContent = "Your message exceeds 16 KiB.";
         return;
       }
-      creating = true;
-      draw();
-      submitBtn.textContent = "Starting…";
-      errorNode.hidden = true;
-      // The draft owns this, so it survives the sheet that sent it.
-      const reqId = draft.request ??= crypto.randomUUID();
-      Object.assign(draft, { owner: selected.id, project: projectSelect.value, backend });
+      const titleHint = initialPrompt ? initialPrompt.split(/\r?\n/, 1)[0]!.slice(0, 80) : undefined;
+      // The draft owns these, so they survive the sheet that sent them. A
+      // computer refuses an ID it knows with any other request, such as one
+      // that names a new default model.
+      const asks = JSON.stringify([selected.id, backend, projectKey, titleHint]);
+      if (draft.request?.asks !== asks) {
+        draft.request = { asks, id: crypto.randomUUID(), created: Date.now(),
+          model: cachedTargets.backends.find(b => b.id === backend)?.defaultModel };
+      }
+      const { id: reqId, created, model } = draft.request;
+      Object.assign(draft, { owner: selected.id, project: projectSelect.value, backend, starting: true });
+      draft.show?.();
+      let problem: string | undefined;
       try {
-        const defaultModel = cachedTargets?.backends.find(b => b.id === backend)?.defaultModel;
         // A thread that cannot take its first message should never start.
         if (draft.images.count) {
-          refusedImages = await imageRefusal(viewer, { backend, model: defaultModel }, remote);
+          refusedImages = await imageRefusal(viewer, { backend, model }, remote);
+          // This model never got as far as a thread. Ask with the next default.
+          if (refusedImages) draft.request = undefined;
           if (signal.aborted || refusedImages) return;
         }
-        const titleHint = initialPrompt ? initialPrompt.split(/\r?\n/, 1)[0]!.slice(0, 80) : undefined;
         const req = await createThreadDispatch(
-          remote ?? owner.host.id, reqId, Date.now(), backend, projectKey, defaultModel, titleHint,
+          remote ?? owner.host.id, reqId, created, backend, projectKey, model, titleHint,
         );
         const receiptPage = await viewer.read("command.dispatch", req, remote);
         if (signal.aborted) return;
@@ -1262,15 +1282,14 @@ function openDashboard(returnTo?: ReviewReturn) {
       } catch (error) {
         // Keep the request ID after any failure. Access can change after the
         // computer started the thread, so even a refusal proves nothing. It
-        // answers a repeated request once and runs one that never ran.
-        if (signal.aborted || !newThreadSheet.open) return;
-        errorNode.hidden = false;
-        errorNode.textContent = refusalText(error, name)
-          ?? (error instanceof Error ? error.message : "Couldn’t start thread.");
+        // answers a repeated request once and runs one that never ran. Only a
+        // request it would not run at all may change, as its model may be gone.
+        if (error instanceof ReadError && error.code === WireErrorCode.ERR_INVALID_REQUEST) draft.request = undefined;
+        problem = refusalText(error, name) ?? (error instanceof Error ? error.message : "Couldn’t start thread.");
       } finally {
-        creating = false;
-        submitBtn.textContent = "Start thread";
-        if (newThreadSheet.open && newThread === draft) draw();
+        draft.starting = false;
+        // The sheet can have been closed, or opened again, since Start.
+        draft.show?.(problem);
       }
     };
 
@@ -3012,7 +3031,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     original.value = item.text;
     original.setAttribute("aria-label", "Original reply");
     const key = draftKey(item.thread);
-    const hasDraft = () => drafts.get(key) || draftImages.get(key)?.count || (same(item.thread) && editor.value);
+    const hasDraft = () => drafts.get(key) || draftImages.get(key)?.used || (same(item.thread) && editor.value);
     const resolve = async (restore: boolean) => {
       if (signal.aborted || submitting || pending !== item) return;
       if (restore) {
@@ -3066,7 +3085,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   // Put an unsent message back in its composer. A newer draft is never lost.
   async function returned(item: Pending, show: () => void) {
     const key = draftKey(item.thread);
-    if (drafts.get(key) || draftImages.get(key)?.count) return false;
+    if (drafts.get(key) || draftImages.get(key)?.used) return false;
     setDraft(key, item.text);
     if (item.images) imagesOf(host, key).restore(item.images);
     if (same(item.thread) && !editor.value) {
@@ -3137,7 +3156,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       if (remote && accessDenied(error)) refused = true;
       // A reason for the images means the computer never took the turn.
       if (submit && item.images && error instanceof ReadError && error.detail && !signal.aborted
-        && await returned(item, () => line("fail", "alert", error.detail! + " Nothing was sent."))) return;
+        && await returned(item, () => line("fail", "alert", error.detail! + " Nothing was sent.")).catch(() => { storageFailure(); return false; })) return;
       if (!signal.aborted && viewer && (viewer.scopes & 7) === 7) showPending();
     } finally {
       submitting = false;
@@ -3170,6 +3189,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
             shots.progress(going);
           });
         }
+        // A new thread's images can still be on their way to this iPhone's
+        // storage. A refused message comes back from there.
+        await shots.saved();
         stop.signal.throwIfAborted();
         check(session === viewer && replyable());
         images = shots.stored;
@@ -3528,6 +3550,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     updateSend();
     const reason = blocker();
     if (reason === "empty") return editor.focus();
+    // A file this iPhone would not open while locked may open now.
+    if (reason === "reading") void shots?.load();
     // The model may have changed since. Ask again rather than insist.
     if (reason === "images") void askImages().catch(() => {});
     if (reason !== undefined || !viewer || !selected || route(host, selected) !== expectedKey) return pulse();
@@ -3544,7 +3568,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       else updateSend();
       if (pinned) detailContent.scrollTop = detailContent.scrollHeight;
     };
-    editor.onpaste = event => void pasteImages(event, editor, shots, () => !signal.aborted && !submitting);
+    editor.onpaste = event => void pasteImages(event, editor, shots, () => !signal.aborted && !editor.readOnly);
   }
 
   async function load(cursor?: Cursor) {

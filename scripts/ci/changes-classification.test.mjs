@@ -115,6 +115,7 @@ const paths = [
   { path: "scripts/connect-iphone.test.ts", product: false, ios: true },
   { path: "scripts/connect-iphone-images.test.ts", product: false, ios: true },
   { path: "scripts/connect-ios-images.test.mjs", product: false, ios: true },
+  { path: "scripts/connect-ios-draft-images.dst.property.test.mjs", product: false, ios: true },
   { path: "scripts/connect-ios.test.mjs", product: false, ios: true },
   { path: "scripts/connect-ios.property.test.mjs", product: false, ios: true },
   { path: "apps/ios/README.md", product: false },

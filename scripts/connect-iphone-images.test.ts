@@ -260,7 +260,9 @@ enum TestPicture {
         await until("New", () => !q("#new-thread").hidden);
         q("#new-thread").click();
         const field = await until("providers", () => all(form + " select").at(-1)?.value === "codex" && q(form + " textarea"));
-        await paste(field, "png,jpeg", form, 2);
+        // WebKit gives a page the first and the last. Swift has all three.
+        await paste(field, "png,heic,jpeg", form, 3);
+        q(form + " .shot:last-child button").click();
         await paste(field, "heic", form, 3);
         type(field, "Match these screens.");
         await until("ready", () => !q(form + " .primary").disabled);

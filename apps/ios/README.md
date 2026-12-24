@@ -298,7 +298,8 @@ against the saved identities and its expiration time.
   The owner of the thread checks the grant, the digest, the format, the size and the
   model again when the turn arrives. The [protocol](../../docs/rfc/pwragent-federation-protocol-v3.md)
   has the limits. The page reads the clipboard only from your own Paste. WebKit
-  hands over no HEIC image, so the page asks Swift for a JPEG of it during that Paste.
+  hands over no HEIC image, so during that Paste the page asks Swift whether the
+  clipboard holds more images, and takes JPEGs of them all if it does.
 * Upgrade the owner and phone together. The shared endpoint uses the saved
   device pins and Access identity. An older phone requires an app update.
   There is no protocol downgrade.

@@ -47,6 +47,7 @@ export async function imageDigest(bytes: Uint8Array<ArrayBuffer>) {
 }
 
 class TooLarge extends Error {}
+const UNREAD = "An image couldn’t be opened. Tap Send to try again.";
 
 /**
  * Redraw an image upright, within the budget, as PNG or JPEG. Drawing it
@@ -86,6 +87,9 @@ export class DraftImages {
   private shots: Shot[] = [];
   private working: Promise<unknown> = Promise.resolve();
   private loading?: Promise<void>;
+  private keeping?: Promise<void>;
+  /** Pastes that the iPhone is still converting. */
+  private readonly pasting = new Set<object>();
   /** Why something was left out, until the next change. */
   problem = "";
   /** Redraws whatever shows this draft now. */
@@ -96,7 +100,10 @@ export class DraftImages {
   }
 
   get count() { return this.shots.length; }
-  get waiting() { return this.shots.some(shot => !shot.stored || !shot.bytes); }
+  /** Whether the person has put anything here, even if it has not arrived yet. */
+  get used() { return !!this.count || this.converting; }
+  get converting() { return !!this.pasting.size; }
+  get waiting() { return this.converting || this.shots.some(shot => !shot.stored || !shot.bytes); }
   get list(): readonly Readonly<Shot>[] { return this.shots; }
   /** Every file this draft still needs, including one being read. */
   get ids() { return this.shots.map(({ id }) => id); }
@@ -139,6 +146,22 @@ export class DraftImages {
     this.update(false);
   }
 
+  /**
+   * Add a paste once the iPhone has answered for what no web page can read.
+   * Until then the message is not complete, so nothing can send it.
+   */
+  async convert(result: Promise<readonly Blob[]>) {
+    const paste = {};
+    this.pasting.add(paste);
+    this.problem = "";
+    this.changed();
+    const files = await result;
+    // Clearing the draft gives up on it too.
+    if (!this.pasting.delete(paste)) return;
+    if (files.length) this.add(files);
+    else this.say("Nothing on the clipboard can be pasted here");
+  }
+
   say(problem: string) {
     this.problem = problem;
     this.changed();
@@ -154,6 +177,7 @@ export class DraftImages {
   }
 
   clear() {
+    this.pasting.clear();
     for (const { url } of this.shots.splice(0)) if (url) URL.revokeObjectURL(url);
     this.problem = "";
     this.update();
@@ -166,15 +190,20 @@ export class DraftImages {
     void this.load();
   }
 
-  /** Read back what an earlier run of the app saved. */
+  /** Read back what an earlier run of the app saved. Also retries a read that failed. */
   load() {
     return this.loading ??= (async () => {
+      if (this.problem === UNREAD) this.problem = "";
+      const tried = new Set<Shot>();
       // An unsent message can come back while this waits. Read its images too.
-      const next = () => this.shots.find(({ stored, bytes }) => stored && !bytes);
+      const next = () => this.shots.find(shot => shot.stored && !shot.bytes && !tried.has(shot));
       for (let shot = next(); shot; shot = next()) {
-        const bytes = await this.store?.read(shot.id).catch(() => undefined);
+        tried.add(shot);
+        // A locked iPhone refuses to read a file that is still there.
+        const bytes = await this.store?.read(shot.id).catch(() => null);
         if (!this.shots.includes(shot)) continue;
-        if (bytes?.length === shot.stored!.size) {
+        if (bytes === null) this.say(UNREAD);
+        else if (bytes?.length === shot.stored!.size) {
           Object.assign(shot, { bytes, url: URL.createObjectURL(new Blob([bytes], { type: shot.stored!.type })) });
           this.update(false);
         } else {
@@ -187,11 +216,17 @@ export class DraftImages {
   }
 
   /** Hand a new thread's images to its first reply, and keep them there. */
-  async keep(store: ImageStore) {
+  keep(store: ImageStore) {
     this.store = store;
-    for (const { id, bytes } of this.shots) if (bytes) await store.write(id, bytes);
-    this.update();
+    return this.keeping = (async () => {
+      // Removing one meanwhile must not skip the next.
+      try { for (const shot of [...this.shots]) if (shot.bytes && this.shots.includes(shot)) await store.write(shot.id, shot.bytes); }
+      finally { this.update(); }
+    })();
   }
+
+  /** Once every file is written, or has failed to be. Sending lets go of the bytes, so only a file can come back. */
+  async saved() { await this.keeping?.catch(() => {}); }
 
   /** Show how much of each image has gone, or stop showing it. */
   progress(sent?: readonly number[]) {
@@ -288,7 +323,7 @@ export function drawImages({ list, note, field }: Strip, images: DraftImages | u
   next.forEach((node, i) => { if (list.children[i] !== node) list.insertBefore(node, list.children[i] ?? null); });
   list.hidden = !shots.length;
   const problem = images?.problem ?? "";
-  const text = blocked || [shots.length ? counted(shots.length) : "", problem].filter(Boolean).join(" · ");
+  const text = blocked || [shots.length ? counted(shots.length) : "", images?.converting ? "Pasting…" : problem].filter(Boolean).join(" · ");
   if (note.textContent !== text) note.textContent = text;
   note.className = "shots-note" + (blocked || problem ? " fail" : "");
 }

@@ -10,6 +10,7 @@ import { phoneIdentity } from "../apps/desktop/src/main/__tests__/helpers/connec
 import { gatewayId, link, topology } from "../apps/desktop/src/main/__tests__/helpers/connect-topology";
 
 vi.mock("../apps/desktop/src/main/app-server/backend-registry", () => ({ getDesktopBackendRegistry: () => ({}) }));
+const { call } = ConnectImages.prototype;
 const uploads = vi.spyOn(ConnectImages.prototype, "call");
 vi.mock("../apps/desktop/src/main/storage/desktop-overlay-store", () => ({ getDesktopOverlayStore: () => ({}) }));
 
@@ -51,17 +52,19 @@ const jpeg = (seed, width = 300, height = 200, bytes) => file("image.jpeg", "ima
 
 /** One computer: its threads, and what its provider was given. */
 function desk(id) {
-  const desk = { id, threads: ["same"], turns: [], created: [], stored: [], blind: new Set(), messages: new Map(), receipts: new Map(), changed() {} };
+  const desk = { id, threads: ["same"], turns: [], created: [], stored: [], blind: new Set(), messages: new Map(), receipts: new Map(), changed() {},
+    backends: [{ id: "codex", label: "Codex", defaultModel: "sees" }, { id: "claude", label: "Claude", defaultModel: "blind" }],
+    async create(request) {
+      const threadId = "new-" + (desk.created.push(request));
+      desk.threads.push(threadId);
+      return { backend: request.backend, threadId, executionMode: "default" };
+    } };
   desk.port = {
     index: async () => ({ directories: [{ key: "/work", label: "App", path: "/work", kind: "directory" }],
       threads: desk.threads.map(thread => ({ id: thread, source: "codex", title: thread + " on " + id, model: "sees", updatedAt: 1,
         linkedDirectories: [], inbox: { inInbox: false } })) }),
-    backends: () => [{ id: "codex", label: "Codex", defaultModel: "sees" }, { id: "claude", label: "Claude", defaultModel: "blind" }],
-    async createThread(request) {
-      const threadId = "new-" + (desk.created.push(request));
-      desk.threads.push(threadId);
-      return { backend: request.backend, threadId, executionMode: "default" };
-    },
+    backends: () => desk.backends,
+    createThread: request => desk.create(request),
     read: async ({ threadId }) => ({ replay: { messages: desk.messages.get(threadId) ?? [], pagination: { hasPreviousPage: false } } }),
     images: {
       refusal: async ({ backend, model }) => desk.blind.has(model) || desk.blind.has(backend) ? "This model can’t read images." : undefined,
@@ -208,8 +211,14 @@ async function launch(net, { frame, version } = {}) {
     if (action === "public") return user.key.toString("base64");
     if (action === "sign") return sign(null, Buffer.from(data, "base64"), user.privateKey).toString("base64");
     if (action === "writeImage") files.set(message.image, data);
-    if (action === "pasteImages") return JSON.stringify(net.clipboard);
-    if (action === "readImage") return files.get(message.image) ?? "";
+    if (action === "pasteImages") {
+      await net.converting?.promise;
+      return JSON.stringify(net.clipboard.length > Number(message.given) ? net.clipboard : []);
+    }
+    if (action === "readImage") {
+      if (net.locked) throw new Error("protected-data-unavailable");
+      return files.get(message.image) ?? "";
+    }
     if (action === "sweepImages") {
       const keep = new Set(JSON.parse(data));
       for (const name of files.keys()) if (!keep.has(name)) files.delete(name);
@@ -342,7 +351,7 @@ it("sends nothing until Send, and says what it left out", async () => {
   await page.ready(composer, 1);
   expect(note(page, composer)).toBe("1 image · An image couldn’t be read and was left out");
   page.paste(editor, { files: [file("notes.pdf", "application/pdf", Buffer.from("%PDF"))] });
-  expect(note(page, composer)).toBe("1 image · That file isn’t an image");
+  await vi.waitFor(() => expect(note(page, composer)).toBe("1 image · That file isn’t an image"));
   page.paste(editor, { files: [2, 3, 4, 5, 6, 7, 8, 9].map(seed => png(seed)) });
   await page.ready(composer, 8);
   expect(note(page, composer)).toBe("8 images · 1 not added. 8 is the most.");
@@ -433,6 +442,15 @@ it("refuses a provider that cannot see images before any thread exists", async (
   expect(net.studio.created).toEqual([]);
   expect(page.shots(form)).toHaveLength(1);
   expect(puts()).toBe(0);
+  // The computer moves to a model that can. The next Start asks for that one.
+  net.studio.backends = net.studio.backends.map(backend => ({ ...backend, defaultModel: "newer" }));
+  page.$("#close-new-thread").click();
+  await page.newThread();
+  await vi.waitFor(() => expect(start(page).disabled).toBe(false), 3000);
+  start(page).click();
+  await said(page, "Sent");
+  expect(net.studio.created).toMatchObject([{ model: "newer" }]);
+  expect(net.studio.turns).toMatchObject([{ images: [1] }]);
 });
 
 it("keeps the whole draft when the model stops reading images", async () => {
@@ -599,6 +617,18 @@ it("asks the iPhone for a format no web page can read", async () => {
   expect(page.posted.filter(({ action }) => action === "pasteImages")).toHaveLength(2);
 });
 
+it("takes the whole clipboard from the iPhone when WebKit leaves an image out", async () => {
+  const net = await network();
+  const page = await launch(net);
+  const editor = await page.thread("same on " + gatewayId);
+  net.clipboard = [1, 2, 3].map(seed => picture("image/jpeg", 300, 200, seed).toString("base64"));
+  page.paste(editor, { files: [png(1), jpeg(3)] });
+  await page.ready(composer, 3);
+  page.$("#send").click();
+  await said(page, "Sent");
+  expect(net.studio.turns).toEqual([{ thread: "same", text: "", images: [1, 2, 3] }]);
+});
+
 it("uploads nothing for a phone that may only read", async () => {
   const net = await network();
   net.scopes = 3n;
@@ -631,4 +661,199 @@ it("keeps the first message in a thread that was created before the connection f
   await said(page, "Sent");
   expect(net.studio.turns).toEqual([{ thread: "new-1", text: "First words", images: [1, 2] }]);
   expect(net.studio.created).toHaveLength(1);
+});
+
+it("starts one thread and sends once when the sheet is closed and opened during Start", async () => {
+  const net = await network();
+  const { create } = net.studio;
+  const held = Promise.withResolvers();
+  net.studio.create = async request => { await held.promise; return create(request); };
+  const page = await launch(net);
+  let message = await page.newThread();
+  page.paste(message, { files: [png(1), png(2)] });
+  await page.ready(form, 2);
+  page.type(message, "Once");
+  start(page).click();
+  await vi.waitFor(() => expect(start(page).textContent).toBe("Starting…"));
+  page.$("#close-new-thread").click();
+  message = await page.newThread();
+  // The same Start is still going. Nothing here can change what it sends.
+  expect(start(page).textContent).toBe("Starting…");
+  expect(start(page).disabled).toBe(true);
+  expect(message.readOnly).toBe(true);
+  expect(page.$(form + " .shot button")).toBeNull();
+  start(page).click();
+  page.paste(message, { files: [png(3)] });
+  held.resolve();
+  await said(page, "Sent");
+  await vi.advanceTimersByTimeAsync(3000);
+  expect(net.studio.turns).toEqual([{ thread: "new-1", text: "Once", images: [1, 2] }]);
+  expect(net.studio.created).toHaveLength(1);
+  expect(page.$("#new-thread-sheet").open).toBe(false);
+});
+
+it("says in the open sheet why a Start from the closed one failed", async () => {
+  const net = await network();
+  const { create } = net.studio;
+  const held = Promise.withResolvers();
+  net.studio.create = async () => { await held.promise; throw new Error("No"); };
+  const page = await launch(net);
+  const message = await page.newThread();
+  page.paste(message, { files: [png(1)] });
+  await page.ready(form, 1);
+  start(page).click();
+  await vi.waitFor(() => expect(start(page).textContent).toBe("Starting…"));
+  page.$("#close-new-thread").click();
+  await page.newThread();
+  held.resolve();
+  await vi.waitFor(() => expect(page.$(form + " .new-thread-error").hidden).toBe(false), 3000);
+  expect(start(page).textContent).toBe("Start thread");
+  expect(start(page).disabled).toBe(false);
+  net.studio.create = create;
+  start(page).click();
+  await said(page, "Sent");
+  expect(net.studio.turns).toEqual([{ thread: "new-1", text: "", images: [1] }]);
+});
+
+it.each(["the default model", "nothing"])("finds the thread of an unanswered Start after %s changes", async changed => {
+  const net = await network();
+  const { create } = net.studio;
+  let cut = true;
+  const page = await launch(net);
+  net.studio.create = async request => {
+    const created = await create(request);
+    if (cut) { cut = false; page.drop(); }
+    return created;
+  };
+  const message = await page.newThread();
+  page.paste(message, { files: [png(1)] });
+  await page.ready(form, 1);
+  page.type(message, "Again");
+  start(page).click();
+  await vi.waitFor(() => expect(net.studio.created).toHaveLength(1), 3000);
+  await vi.waitFor(() => expect(start(page).textContent).toBe("Start thread"), 3000);
+  if (changed !== "nothing") net.studio.backends = net.studio.backends.map(backend => ({ ...backend, defaultModel: "newer" }));
+  page.$("#close-new-thread").click();
+  await vi.advanceTimersByTimeAsync(5000);
+  await page.newThread();
+  await page.ready(form, 1);
+  await vi.waitFor(() => expect(start(page).disabled).toBe(false), 3000);
+  start(page).click();
+  await said(page, "Sent");
+  expect(net.studio.created).toHaveLength(1);
+  expect(net.studio.turns).toEqual([{ thread: "new-1", text: "Again", images: [1] }]);
+});
+
+it("sends again at once after Stop, while the stopped pieces are still on their way", async () => {
+  const net = await network();
+  const waiting = [];
+  let slow = false;
+  // Every piece reaches the owner. Its answers wait, as on a slow network.
+  uploads.mockImplementation(async function(params, ...rest) {
+    const reply = await call.apply(this, [params, ...rest]);
+    if (slow && params.get(1) === "put") await new Promise(resolve => waiting.push(resolve));
+    return reply;
+  });
+  onTestFinished(() => { uploads.mockImplementation(call); });
+  const page = await launch(net);
+  const editor = await page.thread("same on " + gatewayId);
+  page.paste(editor, { files: [png(1, 300, 200, 700_000)] });
+  await page.ready(composer, 1);
+  slow = true;
+  page.$("#send").click();
+  await vi.waitFor(() => expect(waiting).toHaveLength(1));
+  waiting.shift()();
+  await vi.waitFor(() => expect(waiting).toHaveLength(3));
+  page.$$("#receipt button").find(button => button.textContent === "Stop").click();
+  waiting.shift()();
+  await said(page, "Stopped. Nothing was sent.");
+  slow = false;
+  page.$("#send").click();
+  await vi.waitFor(() => expect(puts()).toBeGreaterThan(5), 2000);
+  await vi.advanceTimersByTimeAsync(500);
+  for (const resolve of waiting.splice(0)) resolve();
+  await said(page, "Sent");
+  expect(net.studio.turns).toEqual([{ thread: "same", text: "", images: [1] }]);
+});
+
+it("keeps an image the locked iPhone would not open, and tries again on Send", async () => {
+  const net = await network();
+  let page = await launch(net);
+  let editor = await page.thread("same on " + gatewayId);
+  page.paste(editor, { files: [png(1), png(2)] });
+  await page.ready(composer, 2);
+  await vi.waitFor(() => expect(net.files.size).toBe(2));
+  net.locked = true;
+  page = await launch(net);
+  editor = await page.thread("same on " + gatewayId);
+  await vi.waitFor(() => expect(note(page, composer)).toBe("2 images · An image couldn’t be opened. Tap Send to try again."));
+  net.locked = false;
+  page.$("#send").click();
+  await page.ready(composer, 2);
+  expect(note(page, composer)).toBe("2 images");
+  page.$("#send").click();
+  await said(page, "Sent");
+  expect(net.studio.turns).toEqual([{ thread: "same", text: "", images: [1, 2] }]);
+});
+
+it.each(["a reply", "a new thread"])("waits for the iPhone to convert a paste before it sends %s", async where => {
+  const net = await network();
+  const page = await launch(net);
+  const sheet = where === "a new thread", box = sheet ? form : composer;
+  const field = sheet ? await page.newThread() : await page.thread("same on " + gatewayId);
+  page.type(field, "Look");
+  net.clipboard = [picture("image/jpeg", 300, 200, 7).toString("base64")];
+  net.converting = Promise.withResolvers();
+  page.paste(field, {});
+  await vi.waitFor(() => expect(note(page, box)).toBe("Pasting…"));
+  const go = () => (sheet ? start(page) : page.$("#send")).click();
+  go();
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(net.studio.created).toEqual([]);
+  expect(net.studio.turns).toEqual([]);
+  net.converting.resolve();
+  await page.ready(box, 1);
+  go();
+  await said(page, "Sent");
+  expect(net.studio.turns).toMatchObject([{ text: "Look", images: [7] }]);
+});
+
+it("keeps a converted paste in its own draft after the person leaves the thread", async () => {
+  const net = await network();
+  net.studio.threads.push("other");
+  const page = await launch(net);
+  let editor = await page.thread("same on " + gatewayId);
+  net.clipboard = [picture("image/jpeg", 300, 200, 7).toString("base64")];
+  net.converting = Promise.withResolvers();
+  page.paste(editor, {});
+  page.$("#back").click();
+  editor = await page.thread("other on " + gatewayId);
+  net.converting.resolve();
+  await vi.waitFor(() => expect(net.files.size).toBe(1));
+  expect(page.shots(composer)).toEqual([]);
+  page.$("#back").click();
+  await page.thread("same on " + gatewayId);
+  await page.ready(composer, 1);
+});
+
+it("takes the next message’s image while the last one is still going out", async () => {
+  const net = await network();
+  const held = Promise.withResolvers();
+  const { submit } = net.studio.port.replies;
+  net.studio.port.replies.submit = async (...args) => { await held.promise; return submit(...args); };
+  const page = await launch(net);
+  const editor = await page.thread("same on " + gatewayId);
+  page.paste(editor, { files: [png(1)] });
+  await page.ready(composer, 1);
+  page.$("#send").click();
+  await vi.waitFor(() => expect(page.shots(composer)).toEqual([]), 5000);
+  expect(page.$("#receipt").textContent).toContain("Sending…");
+  expect(editor.readOnly).toBe(false);
+  page.paste(editor, { files: [png(2)] });
+  await page.ready(composer, 1);
+  held.resolve();
+  await said(page, "Sent");
+  expect(page.shots(composer)).toHaveLength(1);
+  page.$("#send").click();
+  await vi.waitFor(() => expect(net.studio.turns.map(({ images }) => images)).toEqual([[1], [2]]), 8000);
 });

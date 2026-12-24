@@ -89,7 +89,8 @@ it("gives a turn its images only when that phone delivered every piece", async (
             expect(await turn).toHaveLength(chosen.length);
             expect(stored.slice(before).map(data => chosen.findIndex(image => image.equals(data)))).toEqual(chosen.map((_, i) => i));
             images.release(step.phone, chosen.map(named));
-            for (const i of step.pictures) held.delete(step.phone + i);
+            // They stay for another message that already counts on them.
+            for (const i of step.pictures) held.get(step.phone + i)!.at = minute;
           } else {
             await expect(turn).rejects.toMatchObject({ code: E.ERR_RESOURCE_NOT_FOUND });
             expect(stored).toHaveLength(before);
@@ -106,6 +107,18 @@ it("gives a turn its images only when that phone delivered every piece", async (
     [[{ kind: "put", phone: "a", picture: 2, piece: 0 }, { kind: "put", phone: "a", picture: 2, piece: 1 }, { kind: "wait", minutes: 6 },
       { kind: "turn", phone: "a", pictures: [2, 0] }, { kind: "wait", minutes: 5 }, { kind: "put", phone: "a", picture: 2, piece: 0 }]],
   ] });
+});
+
+it("keeps an image that another message counts on when a turn has used it", async () => {
+  const { images, upload } = owner();
+  const data = png(100, 1);
+  await upload("a", data);
+  await images.stage("a", [named(data)], { backend: "codex" });
+  // The phone sends the same picture to another thread, and is told it is here.
+  expect(await upload("a", data)).toBe(true);
+  images.release("a", [named(data)]);
+  expect(await images.stage("a", [named(data)], { backend: "codex" })).toHaveLength(1);
+  images.dispose();
 });
 
 it("drops an image whose bytes do not match its name", async () => {
@@ -135,6 +148,23 @@ it("makes room by forgetting that phoneâ€™s oldest images, never another phoneâ€
   for (const picture of pictures.slice(1)) await upload("d", picture);
   await expect(images.call(put(big(60), 0), caller("d"), nowhere)).rejects.toMatchObject({ code: E.ERR_OVERLOADED_BUSY });
   expect(images.has("d", pictures.slice(1).map(named))).toBe(true);
+  // An image a turn already used makes room for any phone.
+  images.release("c", [named(pictures[3]!)]);
+  await images.call(put(big(60), 0), caller("d"), nowhere);
+  expect(pictures.map(picture => images.has("c", [named(picture)]))).toEqual([true, true, true, false, true, true, true, true]);
+  images.dispose();
+});
+
+// Every new upload looks at that phone's others. Tiny images never reach the
+// byte limit, so without a count the work and the memory grew without end.
+it("holds a bounded number of images for one phone, however small", async () => {
+  const { images, upload } = owner();
+  const tiny = Array.from({ length: 5 * maxConnectImages }, (_, i) => Buffer.from([i]));
+  for (const data of tiny) {
+    await upload("a", data);
+    vi.advanceTimersByTime(1);
+  }
+  expect(tiny.map(data => images.has("a", [named(data)]))).toEqual(tiny.map((_, i) => i >= maxConnectImages));
   images.dispose();
 });
 

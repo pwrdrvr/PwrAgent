@@ -180,11 +180,13 @@ export async function sendImage(viewer: Awaited<ReturnType<typeof openViewer>>, 
       try { reply = await viewer.read("connect.image", params, owner); }
       catch (error) {
         // A busy computer took nothing. Repeating a piece is always safe.
-        if (attempt === 4 || !(error instanceof ReadError) || error.code !== WireErrorCode.ERR_OVERLOADED_BUSY) {
+        if (signal.aborted || attempt === 4 || !(error instanceof ReadError) || error.code !== WireErrorCode.ERR_OVERLOADED_BUSY) {
           next = bytes.length;
           throw error;
         }
         await new Promise(resolve => setTimeout(resolve, 250 * 2 ** attempt));
+        if (signal.aborted) next = bytes.length;
+        signal.throwIfAborted();
       }
       signal.throwIfAborted();
     }
@@ -444,6 +446,8 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
   let stopped = false;
   let keys: Awaited<ReturnType<typeof handshake.accept>> | undefined;
   let feedCredit = 0, stream = 0, waiting = 0, outbound = 0, linking = 0, imaging = 0;
+  // Image calls waiting for one of their slots.
+  const imageQueue: (() => void)[] = [];
   let sending = Promise.resolve(), receiving = Promise.resolve();
   let partial = new Uint8Array();
   const pending = new Map<number, (reply?: Fields, error?: Error) => void>();
@@ -827,7 +831,12 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     },
     // An owner names another computer behind this gateway. The route carries
     // a destination and a ceiling. Both authorize this phone on every call.
-    read(method: string, params: Fields, owner?: string) {
+    read(method: string, params: Fields, owner?: string): Promise<Fields> {
+      // A stopped upload can still hold every slot on a slow network. The next
+      // one waits for its answers instead of failing.
+      if (method === "connect.image" && imaging >= 4) {
+        return new Promise<void>(free => { imageQueue.push(free); }).then(() => this.read(method, params, owner));
+      }
       return new Promise<Fields>((resolve, reject) => {
         // A page's own calls are few and one always waits. They take no slot
         // from reads, and a full set of reads never breaks the page.
@@ -874,7 +883,10 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         pending.set(id, (reply, error) => {
           clearTimeout(timeout);
           if (link) linking--;
-          if (image) imaging--;
+          if (image) {
+            imaging--;
+            for (const free of imageQueue.splice(0)) free();
+          }
           pending.delete(id);
           if (!reply) return reject(error ?? new Error("Disconnected"));
           try {

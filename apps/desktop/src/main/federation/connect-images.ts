@@ -23,11 +23,13 @@ export class ImageRefusal extends Error {
 }
 
 export type TurnImage = { digest: Uint8Array; type: ConnectImageType };
-type Upload = { caller: string; data: Buffer; type: ConnectImageType; pieces: Set<number>; complete: boolean; usedAt: number };
+type Upload = { caller: string; data: Buffer; type: ConnectImageType; pieces: Set<number>; complete: boolean; usedAt: number; spent: boolean };
 
 const MAX_CALLER_BYTES = maxConnectImages * maxConnectImageBytes;
 /** What every phone together may hold here before their turns arrive. */
 const MAX_BYTES = 3 * MAX_CALLER_BYTES;
+/** Tiny images reach no byte limit. A few messages' worth is plenty. */
+const MAX_CALLER_UPLOADS = 4 * maxConnectImages;
 const IDLE_MS = 10 * 60_000;
 /** A header can promise far more pixels than its bytes. Decode none of those. */
 const MAX_PIXELS = 50_000_000;
@@ -70,12 +72,13 @@ export class ConnectImages {
     }
     if (!upload) {
       this.makeRoom(caller, length);
-      upload = { caller, data: Buffer.alloc(length), type, pieces: new Set(), complete: false, usedAt: 0 };
+      upload = { caller, data: Buffer.alloc(length), type, pieces: new Set(), complete: false, usedAt: 0, spent: false };
       this.uploads.set(name, upload);
       this.bytes += length;
       this.timer ??= setInterval(() => this.reap(), 60_000).unref();
     }
     upload.usedAt = this.now();
+    upload.spent = false;
     if (upload.complete) return true;
     upload.data.set(data, offset);
     upload.pieces.add(offset);
@@ -87,15 +90,21 @@ export class ConnectImages {
     return upload.complete = true;
   }
 
-  // A phone's own abandoned drafts go first, oldest first. It never takes
-  // room from another phone.
+  // What a turn already used goes first, then a phone's own abandoned drafts,
+  // oldest first. No phone loses an image it still has to send to another.
   private makeRoom(caller: string, length: number) {
-    const own = [...this.uploads].filter(([, upload]) => upload.caller === caller).sort(([, a], [, b]) => a.usedAt - b.usedAt);
-    let held = own.reduce((total, [, { data }]) => total + data.length, 0);
+    const own = [...this.uploads].filter(([, upload]) => upload.caller === caller)
+      .sort(([, a], [, b]) => Number(b.spent) - Number(a.spent) || a.usedAt - b.usedAt);
+    let held = own.reduce((total, [, { data }]) => total + data.length, 0), count = own.length;
     for (const [name, { data }] of own) {
-      if (held + length <= MAX_CALLER_BYTES) break;
+      if (held + length <= MAX_CALLER_BYTES && count < MAX_CALLER_UPLOADS) break;
       held -= data.length;
+      count--;
       this.drop(name);
+    }
+    for (const [name, { spent }] of this.uploads) {
+      if (this.bytes + length <= MAX_BYTES) return;
+      if (spent) this.drop(name);
     }
     if (this.bytes + length > MAX_BYTES) throw new ImageRefusal(E.ERR_OVERLOADED_BUSY, "That computer is busy with other images. Try again soon.");
   }
@@ -130,8 +139,15 @@ export class ConnectImages {
     return items;
   }
 
+  /**
+   * A turn has these now. Do not drop them yet: this phone may have been told
+   * that one is already here, for another message whose turn is on its way.
+   */
   release(caller: string, images: readonly TurnImage[]) {
-    for (const { digest } of images) this.drop(key(caller, digest));
+    for (const { digest } of images) {
+      const upload = this.uploads.get(key(caller, digest));
+      if (upload) upload.spent = true;
+    }
   }
 
   private drop(name: string) {

@@ -250,10 +250,15 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
     decisionHandler(action.targetFrame?.isMainFrame == true && action.request.url == page ? .allow : .cancel)
   }
 
-  /// The clipboard's images, for a Paste that WebKit passed on empty. It
-  /// does that when an image has only a format web pages cannot read, such as
+  /// The clipboard's images, when it holds more than the page was `given`.
+  /// WebKit leaves out one with only a format web pages cannot read, such as
   /// HEIC. The page asks only while it handles the person's own Paste.
-  private func pasteImages() throws -> String {
+  private func pasteImages(given: Int) throws -> String {
+    // Types alone answer for an ordinary Paste, without reading it again.
+    let held = (UIPasteboard.general.types(forItemSet: nil) ?? []).filter { types in
+      types.contains { UTType($0)?.conforms(to: .image) == true }
+    }.count
+    guard held > given else { return "[]" }
     // The pasteboard's own list of images leaves out one it holds only as HEIC data.
     let images = UIPasteboard.general.items.compactMap { item in
       item.lazy.filter { UTType($0.key)?.conforms(to: .image) == true }
@@ -363,7 +368,7 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
       return
     }
     if input["action"] == "pasteImages" {
-      do { replyHandler(try pasteImages(), nil) } catch { replyHandler(nil, "storage-error") }
+      do { replyHandler(try pasteImages(given: Int(input["given"] ?? "") ?? 0), nil) } catch { replyHandler(nil, "storage-error") }
       return
     }
     do {
