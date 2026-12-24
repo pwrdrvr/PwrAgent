@@ -33,10 +33,12 @@ export function readCallback(query: URLSearchParams, state: string, issuer: stri
   return { error: new ConnectError(code === undefined && error === "access_denied" ? "denied" : "protocol") };
 }
 
-function answer(response: ServerResponse, status: number, text: string) {
+function answer(response: ServerResponse, status: number, title: string, text: string) {
   // A page, never a redirect: the browser would block one, or open another sign-in.
-  const body = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>PwrAgent</title>"
-    + `<body style="font:16px system-ui;margin:15vh auto;max-width:30em;padding:0 1em"><p>${text}</p></body></html>`;
+  const body = "<!doctype html><html lang=\"en\" style=\"color-scheme:light dark\"><meta charset=\"utf-8\">"
+    + `<meta name="viewport" content="width=device-width"><title>${title}</title>`
+    + "<body style=\"font:16px/1.5 system-ui;margin:15vh auto;max-width:30em;padding:0 1em\">"
+    + `<h1 style="font-size:1.5em">${title}</h1><p>${text}</p></body></html>`;
   response.writeHead(status, {
     "Content-Type": "text/html; charset=utf-8", "Content-Length": Buffer.byteLength(body), "Cache-Control": "no-store",
     "Referrer-Policy": "no-referrer", "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
@@ -73,17 +75,17 @@ export async function browserLogin(client: ConnectClient, opened: (url: string) 
         const found = request.method === "GET" && url?.pathname === callbackPath && !used
           ? readCallback(url.searchParams, state, client.origin)
           : undefined;
-        if (!found) return answer(response, 404, "Nothing here.");
+        if (!found) return answer(response, 404, "PwrAgent", "Nothing here.");
         used = true;
         const failed = (error: unknown) => {
-          answer(response, 200, "Sign-in did not finish. Return to PwrAgent to see why.");
+          answer(response, 200, "PwrAgent is not connected", "You can close this tab. PwrAgent shows what to do next.");
           reject(error instanceof Error ? error : new ConnectError("protocol"));
         };
         if ("error" in found) return failed(found.error);
         client.signIn({
           grant_type: "authorization_code", code: found.code, redirect_uri: redirect, code_verifier: verifier,
         }, signal).then(login => {
-          answer(response, 200, "Signed in to PwrDrvr Connect. You can close this page and return to PwrAgent.");
+          answer(response, 200, "PwrAgent is connected", "You can close this tab.");
           resolve(login);
         }, failed);
       });

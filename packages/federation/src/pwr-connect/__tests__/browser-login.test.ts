@@ -60,7 +60,10 @@ describe("Connect browser sign-in", () => {
     const page = await callback(url, { state: query.state!, iss: origin, code: "good" });
     expect(page.status).toBe(200);
     expect(page.headers.get("location")).toBeNull();
-    expect(await page.text()).toContain("Signed in");
+    const text = await page.text();
+    expect(text).toContain("<title>PwrAgent is connected</title>");
+    expect(text).toContain("You can close this tab.");
+    expect(text).not.toMatch(/PwrApps|workspace|profile|Home/i);
     await expect(done).resolves.toMatchObject({ refreshToken: "refresh" });
     expect(exchange).toHaveBeenCalledOnce();
     const sent = new URLSearchParams(exchange.mock.calls[0]![1]!.body as string);
@@ -92,7 +95,9 @@ describe("Connect browser sign-in", () => {
     const opened = await url;
     const page = await callback(opened, { state: opened.searchParams.get("state")!, iss: origin, code: "good" });
     expect([page.status, page.headers.get("location")]).toEqual([200, null]);
-    expect(await page.text()).not.toContain("device_revoked");
+    const text = await page.text();
+    expect(text).toContain("PwrAgent is not connected");
+    expect(text).not.toContain("device_revoked");
     await expect(done).rejects.toMatchObject({ code: "device_revoked" });
   });
 

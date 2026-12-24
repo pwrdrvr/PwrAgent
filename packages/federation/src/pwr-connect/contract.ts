@@ -143,12 +143,30 @@ export interface Join {
   iceExpiresAt: number | null;
   relay: { maxFrameBytes: number; bytesPerSecond: number } | null;
 }
+/** Added to version 1 later. A service without plans sends none of it. */
+export interface Billing {
+  status?: string;
+  trialEndsAt?: number | null;
+  currentPeriodEnd?: number | null;
+  upgradeUrl?: string | null;
+  turnMinutesUsed?: number;
+  turnMinutesLimit?: number;
+  relayBytesLimit?: number;
+  relayEnabled?: boolean;
+}
 export interface Usage {
   limits: Limits;
   devices: number;
   sessions: number;
   relay: { month: string; bytes: number; reserved: number };
-  turn: { day: string; issued: number; bytesMeasured: false };
+  turn: {
+    day: string;
+    issued: number;
+    bytesMeasured: false;
+    minutesUsed?: number;
+    minutesLimit?: number;
+  };
+  billing?: Billing;
 }
 
 export type EndReason =

@@ -45,11 +45,14 @@ const reasons: readonly string[] = ["closed", "declined", "expired", "revoked", 
 const endedBy = (reason: unknown) =>
   new ConnectError(typeof reason === "string" && reasons.includes(reason) ? reason : "closed");
 
-/** The service itself refused, and asking again would get the same answer. */
+/**
+ * The service itself refused, and asking again would get the same answer. A
+ * 402 is not final: it ends when the account's plan changes, without this device.
+ */
 function final(error: ConnectError) {
   const { status = 0, closeCode } = error.detail;
   return closeCode === 4400
-    || (status >= 400 && status < 500 && ![401, 408, 429].includes(status) && error.code !== "http_error");
+    || (status >= 400 && status < 500 && ![401, 402, 408, 429].includes(status) && error.code !== "http_error");
 }
 
 interface Waiting {
