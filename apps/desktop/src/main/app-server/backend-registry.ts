@@ -35,7 +35,7 @@ import {
 import { snapshotCodexSkillProfile } from "@pwragent/shared/contracts/codex-skill-profiles";
 import type { ClaudeGatewayRequest, ClaudeGatewayResponse } from "@pwragent/shared/contracts/claude-gateway";
 import {
-  isResourceCheckoutCleanupCall, LEGACY_RESOURCE_CHECKOUT_TOOL_NAMES, RESOURCE_CHECKOUT_TOOL_NAMES,
+  ADVERTISED_RESOURCE_CHECKOUT_TOOL_NAMES, isResourceCheckoutCleanupCall, LEGACY_RESOURCE_CHECKOUT_TOOL_NAMES,
   type CheckoutToolHandler, type CheckoutToolMode,
 } from "../agent-tools/pwragent-resource-checkout-agent-tools";
 import type { ThreadModelSettings } from "./thread-model-settings";
@@ -15790,7 +15790,7 @@ export class DesktopBackendRegistry {
       || this.subAgentMonitorService.isTaskMonitorThread({ backend: "codex", threadId })) return;
     const mode = this.resourceCheckoutToolMode({ backend: "codex", threadId });
     if (mode === "hidden") return;
-    const needed = RESOURCE_CHECKOUT_TOOL_NAMES.filter(name => isAgentToolAdvertisedLocally(name)
+    const needed = ADVERTISED_RESOURCE_CHECKOUT_TOOL_NAMES.filter(name => isAgentToolAdvertisedLocally(name)
       && (mode === "enabled" || name === "resource_checkout_status" || name === "resource_checkout_action"));
     if (!needed.length) return;
     if (fullRegistration) {

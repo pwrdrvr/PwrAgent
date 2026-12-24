@@ -1071,7 +1071,10 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
         if (!target) {
           return invalidMcpArguments("Provide a toolName and an arguments object.");
         }
-        if (!await this.resolveMcpTool(clientContext, target.name)) {
+        const legacyCompat = target.name === "resource_checkout_wait"
+          && allowsClientTool(clientContext, target.name)
+          && await this.isToolAdvertised(target.name, clientContext);
+        if (!legacyCompat && !await this.resolveMcpTool(clientContext, target.name)) {
           return target.name === CREATE_JOB_MONITOR && allowsClientTool(clientContext, target.name)
             ? forbiddenMcpResponse("Job Monitor creation is unavailable for this thread.")
             : unsupportedMcpTool();

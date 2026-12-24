@@ -780,6 +780,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
         ...target, ...(instanceId === resourceCheckouts.handoffInstanceId() ? {} : { instanceId }),
       }, prompt, bind),
       {
+        ending: (context, resourceId) => service.beginResourceCheckoutWithdrawal(context, resourceId),
         ended: (context, resourceId) => service.withdrawEndedResourceCheckoutContinuations(context, resourceId),
         registered: (context, resourceId, requestKey) => service.hasResourceCheckoutContinuation(context, resourceId, requestKey),
       },

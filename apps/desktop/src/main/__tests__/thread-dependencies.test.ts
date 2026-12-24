@@ -1528,6 +1528,12 @@ describe("resource checkout continuations", () => {
         : { state: "failed", reason: "Ended" },
     });
     await register(owner);
+    // Updating a still-waiting checkout continuation refines the plan without duplicating the row.
+    const refined = "Run verify-routing.sh, then open the PR.";
+    await owner.manage({ ...registration, conditions: [checkout], continuation: refined }, undefined, "owner:resource-checkout");
+    expect(store.list("codex", "dependencies")).toHaveLength(1);
+    expect(store.list("codex", "dependencies")[0]?.continuation).toBe(refined);
+    await owner.manage({ ...registration, conditions: [checkout] }, undefined, "owner:resource-checkout");
     await owner.checkResourceCheckouts();
     expect(queue.getQueuedEntries(registration)).toHaveLength(1);
     const { resourceId, requestKey } = checkout.resourceCheckout!;
@@ -1619,5 +1625,67 @@ describe("resource checkout continuations", () => {
       note: "100 queued or unreachable observations and an identical registration produce zero writes.",
       writes: idle.writes,
     });
+  });
+
+  it("narrows causal messaging provenance when updating or reusing a waiting or ready checkout continuation", async () => {
+    const owner = coordinator(store, async () => {}, {
+      observeResourceCheckout: async () => undefined,
+    });
+    const contactA = {
+      ownerId: "owner-1",
+      connectionId: "conn-1",
+      requestId: "req-a",
+      surfaceSelector: "telegram:chat:1",
+    };
+    const contactB = {
+      ownerId: "owner-1",
+      connectionId: "conn-1",
+      requestId: "req-b",
+      surfaceSelector: "telegram:chat:2",
+    };
+
+    // Local registration updated by a messaging-originated turn narrows to ambiguous.
+    const localCheckout: ThreadDependencyCondition = {
+      backend: "codex", threadId: "", when: "resource_checkout",
+      resourceCheckout: { resourceId: "fixture-lab", requestKey: "prov-local-to-msg" },
+    };
+    await owner.manage({
+      action: "create", backend: "codex", threadId: "dependencies",
+      conditions: [localCheckout], continuation: "Local plan",
+    }, undefined, "owner:resource-checkout");
+    await owner.manage({
+      action: "create", backend: "codex", threadId: "dependencies",
+      conditions: [localCheckout], continuation: "Messaging plan",
+    }, { causalMessagingSource: contactA }, "owner:resource-checkout");
+    const narrowedLocal = store.list("codex", "dependencies").find(
+      (item) => item.conditions[0]?.resourceCheckout?.requestKey === "prov-local-to-msg",
+    );
+    expect(narrowedLocal?.continuation).toBe("Messaging plan");
+    expect(narrowedLocal?.causalMessagingSource).toBeUndefined();
+    expect(narrowedLocal?.causalMessagingAmbiguous).toBe(true);
+
+    // Distinct messaging contacts also narrow to ambiguous even on a ready checkout wait.
+    const readyCheckout: ThreadDependencyCondition = {
+      backend: "codex", threadId: "", when: "resource_checkout",
+      resourceCheckout: { resourceId: "fixture-lab", requestKey: "prov-contact-mix" },
+    };
+    await owner.manage({
+      action: "create", backend: "codex", threadId: "dependencies",
+      conditions: [readyCheckout], continuation: "Contact A plan",
+    }, { causalMessagingSource: contactA }, "owner:resource-checkout");
+    const saved = store.list("codex", "dependencies").find(
+      (item) => item.conditions[0]?.resourceCheckout?.requestKey === "prov-contact-mix",
+    )!;
+    expect(saved.causalMessagingSource).toEqual(contactA);
+    expect(store.replace(saved, { ...saved, status: "ready" })).toBe(true);
+    await owner.manage({
+      action: "create", backend: "codex", threadId: "dependencies",
+      conditions: [readyCheckout], continuation: "Contact B plan",
+    }, { causalMessagingSource: contactB }, "owner:resource-checkout");
+    const narrowedReady = store.get("codex", "dependencies", saved.id);
+    // Ready waits keep their settled continuation while still narrowing provenance.
+    expect(narrowedReady?.continuation).toBe("Contact A plan");
+    expect(narrowedReady?.causalMessagingSource).toBeUndefined();
+    expect(narrowedReady?.causalMessagingAmbiguous).toBe(true);
   });
 });
