@@ -1807,6 +1807,9 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   }
   let factoryDeliveryLoop: FactoryDeliveryLoopRuntime | undefined;
   const readLaunchSetup = (projectKey: string) => service.factoryProjectSetup({ projectKey });
+  if (registry.turnRouting) {
+    registry.turnRouting.factory = { registry, readSetup: readLaunchSetup };
+  }
   const resolveDeliveryLoopHostLabel = (): string | undefined => {
     const owner = localFactoryOwner(federationRuntime, factoryLeaseHeld);
     return (owner ? federationRuntime.factoryExecutorHost(owner.instanceId)?.hostname?.trim() : undefined)

@@ -4,6 +4,7 @@ import { activeCodexOperation, type CodexThreadActivity } from "./codex-thread-a
 /** Owner-only, ephemeral. Never serialize an authorization callback on a queue item. */
 export interface FactoryTurnPin {
   model: string;
+  factoryAccountId?: string;
   reasoningEffort?: string;
   worktreePath: string;
   authorize(reservation?: FactoryLaunchReservation): Promise<void>;

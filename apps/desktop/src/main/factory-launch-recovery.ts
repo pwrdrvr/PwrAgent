@@ -96,13 +96,14 @@ export type RecoveryDeps = FactoryRecoveryOwnerPorts & {
   now(): number;
   report(event: FactoryRecoveryEvent, receipt: RecoveryRecord): void;
   directory(event: FactoryRecoveryEvent): Promise<string | undefined>;
+  selectRepair?(event: FactoryRecoveryEvent, automation: FactoryRecoveryAutomation): Promise<import("./factory-selection").CodingDecision>;
   validateModel(model: string, backend: AppServerBackendKind): Promise<void>;
   idle(event: FactoryRecoveryEvent): boolean;
   /** Check the owner checkout, source repository, branch, base and remote refs.
    * With a candidate, also check ancestry and every new commit signature. */
   check(event: FactoryRecoveryEvent, cwd: string, candidate?: string): Promise<void>;
   repair(event: FactoryRecoveryEvent, cwd: string, evidence: RecoveryCiEvidence,
-    model: string, authorize: () => Promise<void>, admitRecovery: () => Promise<void>): Promise<string>;
+    model: string, authorize: () => Promise<void>, admitRecovery: () => Promise<void>, reasoningEffort?: string, factoryAccountId?: string): Promise<string>;
   conflict(input: MergeConflictDispatch): Promise<string | null>;
 };
 
@@ -323,15 +324,22 @@ export function createFactoryLaunchRecovery(deps: RecoveryDeps) {
           if (!sent) throw new Hold(reason);
         } else {
           reason = "Repair stopped. Inspect owner edits, signed commits, exact checks and remote lease before pushing.";
-          const model = automation.models.repair;
+          const selected = await deps.selectRepair?.(event, automation);
+          const pinned = selected?.effective;
+          if (selected && !pinned) throw new Hold(selected.diagnostics.join(" "));
+          const model = pinned?.model ?? automation.models.repair;
           if (!model) throw new Hold("Select an attested repair model on the owning thread’s backend.");
           let admitted = false;
           const candidate = await deps.repair(event, cwd, evidence, model, ready, async () => {
             if (admitted) throw new Hold(repeat);
             admitted = true;
             update({ phase: "repair" });
-            await admitTurn(model, event.backend);
-          });
+            await admitTurn(model, event.backend, pinned?.slot === "fallback");
+            if (pinned) {
+              const latest = (await deps.selectRepair!(event, automation)).effective;
+              if (!latest || digest(latest) !== digest(pinned)) throw new Hold("Repair selection changed before admission.");
+            }
+          }, pinned?.reasoningEffort, pinned?.factoryAccountId);
           if (!admitted) throw new Hold(reason);
           await verify(cwd, candidate);
           await deps.push({ worktreePath: cwd, branch, headOid: candidate, remote: "origin", expectedRemoteOid: head,

@@ -4199,6 +4199,10 @@ export class ClaudeBackend {
     return this.planLimits.snapshot("claude")?.account;
   }
 
+  confirmedUsageWindows() {
+    return this.planLimits.confirmedWindows("claude");
+  }
+
   /** The limits summary() shows, as a Usage Activity reading. */
   limitObservation(): UsageLimitObservation | undefined {
     const reading = this.planLimits.snapshot("claude");

@@ -46,6 +46,10 @@ export class TurnRoutingStore implements TurnRoutingStorage {
       const rule = decode(row);
       Object.freeze(rule.match);
       Object.freeze(rule.set);
+      if (rule.factory) {
+        if (rule.factory.usage) Object.freeze(rule.factory.usage);
+        Object.freeze(rule.factory);
+      }
       if (rule.group) {
         rule.group.forEach(member => Object.freeze(member));
         Object.freeze(rule.group);

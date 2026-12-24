@@ -58,7 +58,20 @@ export type TurnRouteTags = {
 export type TurnRouteContext = TurnRouteTarget & TurnRouteTags;
 export type TurnRouteMatch = Partial<Omit<TurnRouteContext, "apiKeyId" | "authProfileId">>;
 export type TurnRouteAction = Partial<TurnRouteTarget>;
+export type FactoryPreference = {
+  startsAt: number;
+  expiresAt: number;
+  usage?: {
+    /** Opaque owner/account/plan/window identity from routing_rule_list. */
+    window: string;
+    resetAt: number;
+    condition: "after_reset" | "until_reset" | "below";
+    belowPercent?: number;
+  };
+};
+
 export type TurnRoutingRule = {
+  factory?: FactoryPreference;
   id: string;
   priority: number;
   enabled: boolean;
@@ -154,13 +167,41 @@ export function parseTurnRouteContext(input: unknown): TurnRouteContext {
   return { ...context, backend: context.backend };
 }
 
+function parseFactoryPreference(input: unknown): FactoryPreference {
+  const { startsAt, expiresAt, usage } = routeObject(input, ["startsAt", "expiresAt", "usage"]);
+  const time = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value)
+    && value >= 0 && value <= 8_640_000_000_000_000;
+  if (!time(startsAt) || !time(expiresAt) || expiresAt <= startsAt || expiresAt - startsAt > 31 * 86_400_000) {
+    throw new Error("Expected a positive Factory interval of at most 31 days.");
+  }
+  if (usage === undefined) return { startsAt, expiresAt };
+  const { window, condition, belowPercent, resetAt } = routeObject(usage, ["window", "condition", "belowPercent", "resetAt"]);
+  if (typeof window !== "string" || !/^[a-f0-9]{64}$/.test(window) || !time(resetAt) || !resetAt
+    || (condition !== "after_reset" && condition !== "until_reset" && condition !== "below")
+    || (condition === "below" && belowPercent === undefined)
+    || (belowPercent !== undefined && (typeof belowPercent !== "number" || !Number.isFinite(belowPercent)
+      || belowPercent <= 0 || belowPercent > 100))) throw new Error("Invalid Factory usage condition.");
+  return { startsAt, expiresAt, usage: { window, resetAt, condition, ...(belowPercent !== undefined ? { belowPercent } : {}) } };
+}
+
 export function parseTurnRoutingRule(input: unknown): TurnRoutingRule {
-  const obj = routeObject(input, ["id", "priority", "enabled", "match", "set", "group"]);
+  const obj = routeObject(input, ["id", "priority", "enabled", "match", "set", "group", "factory"]);
   const priority = obj.priority === undefined ? 0 : obj.priority;
   const enabled = obj.enabled === undefined ? true : obj.enabled;
   const match = parseFields(obj.match, routeMatchFields);
   const set = parseFields(obj.set, routeActionFields);
   const group = obj.group === undefined ? undefined : parseFactoryGroup(obj.group);
+  if (obj.factory !== undefined) {
+    const factory = parseFactoryPreference(obj.factory);
+    if (typeof priority !== "number" || !Number.isSafeInteger(priority) || typeof enabled !== "boolean"
+      || !match.projectKey || Object.keys(match).some(key => !["projectKey", "stepKind", "role"].includes(key))
+      || (match.role && !["investigation", "review", "repair"].includes(match.role))
+      || (match.stepKind && !["prompt", "review", "recovery"].includes(match.stepKind))
+      || !group || Object.keys(set).length || group.some(m => m.fastMode !== undefined || m.serviceTier !== undefined)) {
+      throw new Error("Expected a scoped Factory group without credentials or speed settings.");
+    }
+    return { id: routeId(obj.id), priority, enabled, match, set, group, factory };
+  }
   if (!Number.isSafeInteger(priority) || typeof priority !== "number" || typeof enabled !== "boolean"
     || (group ? !match.selector || !!match.projectKey || !!Object.keys(set).length : !Object.keys(set).length) || (set.apiKeyId && set.authProfileId)) {
     throw new Error("Invalid routing rule.");

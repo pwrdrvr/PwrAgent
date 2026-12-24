@@ -1568,6 +1568,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       : ports.getBackendLaunchpadOptions(backend, "thread-start-defaults"), resolveCodexFastAllowedFn) : undefined);
   const routingTools: RegistryDependencies["routingTools"] = routing && {
     service: routing,
+    factoryAccess: caller => ports.factoryRoutingAccess(caller),
     access: async (caller) => {
       if (!caller.turnId || !ports.isLiveDynamicToolCall(caller.backend, caller)) return undefined;
       const mode = await ports.resolveAgentCallerExecutionMode(caller);

@@ -1,0 +1,139 @@
+import type { BackendSummary } from "@pwragent/shared/contracts/backend";
+import { codexProviderIdOfModel } from "@pwragent/shared/codex-model-providers";
+import type { FactoryProjectAutomation } from "@pwragent/shared/factory-workflow";
+import { usageAccountKey } from "../usage-account-identity";
+import { defaultReasoningEffort, reasoningEffortsForModel } from "@pwragent/shared/model-defaults";
+import type { FactoryModel } from "@pwragent/shared/turn-routing";
+import type { DesktopBackendRegistry } from "../app-server/backend-registry";
+import { factoryReasoningEffort } from "../app-server/factory-turn-pin";
+import { planLimitKey } from "../app-server/plan-limit-store";
+import { setupDigest } from "../settings/factory-project-automation";
+import { evaluateDesktopProviderAutomationPolicy } from "../settings/provider-automation-policy-service";
+import type { LaunchRole } from "./factory-launch-review-ports";
+
+type Slot = LaunchRole | "fallback";
+type Options = { accountRef?: string; reasoningEffort?: string; contextWindow?: number };
+type Plan = Pick<FactoryProjectAutomation, "models" | "spendUsd" | "repairAuthority" | "turnMaxUsd" | "mode" | "paused" | "excludedThreadRefs">
+  & { modelOptions?: Partial<Record<Slot, Options>> };
+export type CodingRequest = {
+  projectKey: string;
+  role: LaunchRole;
+  stepKind: "prompt" | "review" | "recovery";
+  backend: BackendSummary["kind"];
+  threadId: string;
+  threadRef: string;
+  automation: Plan;
+  planDigest: string;
+};
+export type CodingTarget = {
+  backend: BackendSummary["kind"];
+  model: string;
+  reasoningEffort?: string;
+  accountRef: string;
+  factoryAccountId?: string;
+  slot: Slot;
+  planDigest: string;
+};
+export type CodingOwner = Pick<DesktopBackendRegistry,
+  "listBackends" | "factoryClaudeAccount" | "factoryReviewerSupported" | "codexThreadProvider" | "factoryUsageWindows">;
+
+export function factoryCodingAccountRef({ kind, account }: Pick<BackendSummary, "kind" | "account">) {
+  if (!account?.accountId?.trim() || !account.planType?.trim()) return;
+  return setupDigest([kind, account.type, account.accountId, account.planType]);
+}
+
+export function factoryUsage(owner: CodingOwner, backends: readonly BackendSummary[]) {
+  const accounts = new Map(backends.map(entry => [entry.kind, entry]));
+  const rows = owner.factoryUsageWindows().flatMap(({ backend, account, plan, observedAt, limit }) => {
+    const entry = accounts.get(backend);
+    const ref = entry && factoryCodingAccountRef(entry);
+    if (!entry?.available || entry.discoveryPending || !ref || !account || !plan || entry.account?.planType !== plan
+      || (backend === "codex" && usageAccountKey(entry.account) !== account)
+      || (backend === "claude" && entry.account.accountId?.slice(0, 16) !== account)
+      || limit.expires || limit.windowKey === "credits" || limit.resetAt === undefined || limit.usedPercent === undefined) return [];
+    return [{
+      backend, observedAt, name: limit.name, resetAt: limit.resetAt, usedPercent: limit.usedPercent,
+      window: setupDigest([ref, planLimitKey(limit)]),
+    }];
+  });
+  const windows = new Map<string, typeof rows[number]>();
+  const seen = new Set<string>();
+  for (const row of rows) {
+    if (seen.has(row.window)) windows.delete(row.window);
+    else windows.set(row.window, row);
+    seen.add(row.window);
+  }
+  return windows;
+}
+
+export function codingHold(request: CodingRequest) {
+  const { automation, threadRef, role, stepKind } = request;
+  if (automation.excludedThreadRefs.includes(threadRef)) return "Thread excluded.";
+  if (automation.mode !== "live" || automation.paused) return "Factory automation inactive.";
+  if (!request.planDigest || !Number.isFinite(automation.spendUsd) || automation.spendUsd <= 0
+    || automation.turnMaxUsd === undefined || !Number.isFinite(automation.turnMaxUsd)
+    || automation.turnMaxUsd < 0 || automation.turnMaxUsd > automation.spendUsd) return "Confirm model costs and spend ceilings.";
+  if ((stepKind === "prompt" && role !== "investigation") || (stepKind === "review" && role === "investigation")
+    || (stepKind === "recovery" && (role !== "repair" || automation.repairAuthority !== "auto_push"))) return "Role unavailable for this step.";
+  if (!automation.models[role]) return "No approved model for this role.";
+}
+
+// The existing PR Late coding exclusion applies to both approved slots.
+export function capableCodingModel(model: string | undefined): model is string {
+  return Boolean(model?.trim()) && !/(?:^|[-:._])(mini|nano|haiku|flash|jev|luna)(?:$|[-:._])/i.test(model!);
+}
+
+/** Resolve just the two operator-attested slots once, independent of rule count. */
+export function codingTargets(request: CodingRequest, owner: CodingOwner, backends: readonly BackendSummary[], now: number) {
+  const { automation, role, backend, threadId, planDigest } = request;
+  function resolve(slot: Slot): CodingTarget | string {
+    const model = automation.models[slot];
+    if (!capableCodingModel(model)) {
+      return "Choose a capable coding model.";
+    }
+    const matches = backends.flatMap(entry => entry.launchpadOptions?.models?.filter(m => m.id === model)
+      .map(candidate => ({ entry, candidate })) ?? []);
+    if (matches.length !== 1) return "Missing or ambiguous catalog model.";
+    const { entry, candidate } = matches[0]!;
+    if (!entry.available || entry.discoveryPending || candidate.providerId || codexProviderIdOfModel(model)
+      || entry.codexOpenAiProviderEnabled === false) return "Provider unavailable or unsupported endpoint.";
+    if (entry.quotaHeldUntil !== undefined && entry.quotaHeldUntil > now) return "Provider quota on hold.";
+    if (role === "review") {
+      if (!owner.factoryReviewerSupported(entry.kind) || (entry.kind === "codex" && !entry.capabilities.reviewRunner)) {
+        return "Provider cannot run independent managed review.";
+      }
+    } else if (entry.kind !== backend || !entry.capabilities.startTurn
+      || (backend === "codex" && owner.codexThreadProvider(threadId))) return "Implementing session is pinned to its provider.";
+    if (evaluateDesktopProviderAutomationPolicy({ provider: entry.kind, callerOrigin: "factory" }).decision === "require_human_dispatch") {
+      return "Provider requires human dispatch.";
+    }
+    const options = automation.modelOptions?.[slot];
+    const accountRef = factoryCodingAccountRef(entry);
+    if (!accountRef || (options?.accountRef !== undefined && accountRef !== options.accountRef)) return "Account or plan unverified.";
+    if (options?.contextWindow !== undefined && (!Number.isSafeInteger(options.contextWindow)
+      || options.contextWindow <= 0 || candidate.contextWindow !== options.contextWindow)) return "Context window mismatch.";
+    const factoryAccountId = entry.kind === "claude" ? owner.factoryClaudeAccount(threadId, model) : undefined;
+    if (entry.kind === "claude" && (!factoryAccountId || !/^[a-f0-9]{64}$/.test(factoryAccountId)
+      || factoryAccountId !== entry.account?.accountId)) return "No matching live Claude session for this model and context.";
+    const reasoningEffort = options?.reasoningEffort ?? factoryReasoningEffort(model)
+      ?? (candidate.supportsReasoning ? defaultReasoningEffort(entry.launchpadOptions, candidate) : undefined);
+    if (reasoningEffort !== undefined && (!reasoningEffort || !candidate.supportsReasoning
+      || !reasoningEffortsForModel(entry.launchpadOptions, candidate).includes(reasoningEffort))) return "Reasoning effort unavailable: " + reasoningEffort;
+    return { slot, backend: entry.kind, model, reasoningEffort, accountRef, planDigest, factoryAccountId };
+  }
+  const primary = resolve(role);
+  const fallback = automation.models.fallback && resolve("fallback");
+  return (member?: FactoryModel): CodingTarget | string => {
+    if (!member) return primary;
+    let reason = "Model not approved for this role or fallback.";
+    for (const [slot, target] of [[role, primary], ["fallback", fallback]] as const) {
+      if (!target || automation.models[slot] !== member.model) continue;
+      if (typeof target === "string") reason = target;
+      else if (member.backend !== target.backend) reason = "Backend does not match the approved model.";
+      else if (member.reasoningEffort !== undefined && member.reasoningEffort !== target.reasoningEffort) {
+        reason = "Effort not approved for this model.";
+      } else return target;
+    }
+    return reason;
+  };
+}

@@ -306,3 +306,25 @@ it.each(["ok", "retarget", "revoke", "lost", "denied"])(
     expect(row?.phase).toBe(fault === "ok" || fault === "lost" ? "retry" : "held");
   },
 );
+
+it.each([false, true])("revalidates the approved recovery fallback after reservation (changed=%s)", async changed => {
+  const f = fixture();
+  f.set("regression");
+  f.automation.models.fallback = "alternative";
+  let reserved = false;
+  f.deps.reserveSpend = async request => {
+    if (request.kind === "fallback") reserved = true;
+    return async () => {};
+  };
+  f.deps.selectRepair = async () => ({
+    source: "rule", diagnostics: [], skipped: [],
+    effective: {
+      model: "alternative", slot: "fallback", backend: "codex", reasoningEffort: "high",
+      planDigest: "plan", accountRef: changed && reserved ? "other" : "approved",
+    },
+  });
+  const result = await createFactoryLaunchRecovery(f.deps).handle(f.event);
+  expect(reserved).toBe(true);
+  expect(result?.phase).toBe(changed ? "held" : "published");
+  expect(f.effects.some(effect => effect.endsWith("/alternative"))).toBe(!changed);
+});

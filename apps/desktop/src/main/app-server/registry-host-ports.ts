@@ -167,6 +167,7 @@ export interface RegistryHostPorts {
   ): Promise<
     Pick<AppServerThreadMessageOrigin, "causalMessagingSource" | "causalMessagingAmbiguous">
   >;
+  factoryRoutingAccess(caller: import("../agent-tools/agent-tool-definition").AgentToolCallContext): Promise<boolean>;
   readTurnCausalMessagingOrigin(
     context: { backend: AppServerBackendKind; threadId: string; turnId?: string },
   ): Promise<AppServerThreadMessageOrigin | undefined>;
