@@ -74260,7 +74260,7 @@ select.composer__review-input {
 .federation-chip__label { overflow: hidden; text-overflow: ellipsis; }
 /* How an instance is reached. The words carry the meaning; the tone repeats
    it: green goes straight there, neutral passes a tunnel, blue is relayed. */
-.federation-route { display: inline-flex; flex: none; align-items: center; gap: 4px; max-width: 14em; padding: 1px 6px 1px 5px; border-radius: 999px; background: var(--bg-panel-hover); color: var(--text-secondary); font: 550 10px/1.4 var(--font-sans, sans-serif); white-space: nowrap; }
+.federation-route { display: inline-flex; flex: none; align-items: center; gap: 4px; max-width: 14em; padding: 1px 5px; border-radius: 4px; background: var(--bg-panel-hover); color: var(--text-secondary); font: 550 10px/1.4 var(--font-sans, sans-serif); white-space: nowrap; }
 .federation-route__dot { flex: none; width: 5px; height: 5px; border-radius: 999px; background: currentColor; }
 .federation-route__label { overflow: hidden; text-overflow: ellipsis; }
 .federation-route--direct { background: var(--success-soft); color: var(--success-text); }

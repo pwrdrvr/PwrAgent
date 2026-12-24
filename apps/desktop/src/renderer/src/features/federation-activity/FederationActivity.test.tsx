@@ -172,11 +172,13 @@ describe("Federation activity surfaces", () => {
       { peerId: "mini", direction: "outgoing", endpoint: "pwrdrvr-connect://gateway", protocol: "pwf3",
         path: { kind: "direct-wan", rttMs: 24.4 } },
       { peerId: "laptop", direction: "incoming", protocol: "pwf3", path: { kind: "connect-relay" } },
+      { peerId: "dev", direction: "incoming", protocol: "pwf3", path: { kind: "direct-lan", rttMs: 0.04 } },
     ];
     render(<FederationConnections health={health} />);
     expect(screen.getAllByRole("listitem").map((row) => row.textContent)).toEqual([
       "miniDirect WANPWF3Outgoing · PwrDrvr Connect · 24 ms",
       "laptopRelay TCPPWF3Incoming · PwrDrvr Connect",
+      "devDirect LANPWF3Incoming · Native QUIC · <1 ms",
     ]);
     expect(screen.queryByText(/Socket addresses show this hop/)).not.toBeInTheDocument();
   });

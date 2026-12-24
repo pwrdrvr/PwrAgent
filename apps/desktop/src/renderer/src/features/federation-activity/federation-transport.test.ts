@@ -1,3 +1,4 @@
+import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import type { FederationActiveConnection } from "@pwragent/shared/contracts/federation";
 import { federationTransportTag, federationTransportTone } from "./federation-transport";
@@ -42,6 +43,13 @@ describe("federationTransportTag", () => {
     ["ssh://studio.local", "SSH"],
     ["ws://[fd7a:115c:a1e0::1]:47830", "Tailscale"],
     ["not a url", "Connected"],
+    ["ws://[::ffff:192.168.1.20]:47830", "Direct LAN"],
+    ["ws://[::ffff:252.0.0.0]:47830", "Direct WAN"],
+    ["ws://[fe90::1]:47830", "Direct LAN"],
+    ["ws://studio.local.:47830", "Direct LAN"],
+    ["ws://gateway.example.ts.net.:47830", "Tailscale"],
+    ["ws://app.localhost:47830", "Local"],
+    ["ws://studio:47830", "Connected"],
   ])("tags an outgoing connection to %s as %s", (endpoint, tag) => {
     expect(federationTransportTag(outgoing(endpoint))).toBe(tag);
   });
@@ -61,6 +69,14 @@ describe("federationTransportTag", () => {
       outgoing("pwrdrvr-connect://gateway"), outgoing("ws://gateway.example.ts.net:47830"),
     ]) expect(federationTransportTag({ ...connection, path })).toBe(tag);
     expect(federationTransportTone(tag)).toBe(tone);
+  });
+
+  it("gives an IPv4 address one route, however it is written and whoever dialed", () => {
+    fc.assert(fc.property(fc.ipV4(), (ip) => {
+      const tags = [incoming(`${ip}:1`), incoming(`[::ffff:${ip}]:1`), outgoing(`ws://${ip}:1`), outgoing(`ws://[::ffff:${ip}]:1`)]
+        .map(federationTransportTag);
+      expect(tags).toEqual(tags.map(() => tags[0]));
+    }), { numRuns: 100 });
   });
 
   it("claims no route it has no evidence for", () => {

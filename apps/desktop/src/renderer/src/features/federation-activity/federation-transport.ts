@@ -72,15 +72,23 @@ function ipv4(host: string): number[] | undefined {
   return octets.every((octet) => octet >= 0 && octet <= 255) ? octets : undefined;
 }
 
+/** An IPv4 address inside IPv6. `URL` rewrites its dotted form as two hex groups. */
+function unmapped(host: string): string {
+  const [, dotted, high, low] = /^::ffff:(?:(\d[\d.]*\.\d+)|([0-9a-f]{1,4}):([0-9a-f]{1,4}))$/.exec(host) ?? [];
+  if (dotted) return dotted;
+  if (high === undefined || low === undefined) return host;
+  return [high, low].map((group) => parseInt(group, 16)).flatMap((value) => [value >> 8, value & 255]).join(".");
+}
+
 function classifyHost(rawHost: string): FederationTransportTag {
-  const host = rawHost.toLowerCase().replace(/^::ffff:/, "");
-  if (host === "localhost" || host === "::1") return "Local";
+  const host = unmapped(rawHost.toLowerCase().replace(/%.*$/, "").replace(/\.$/, ""));
+  if (host === "localhost" || host.endsWith(".localhost") || host === "::1" || host === "::") return "Local";
   if (host.endsWith(".ts.net")) return "Tailscale";
   if (host.endsWith(".local")) return "Direct LAN";
   const v4 = ipv4(host);
   if (v4) {
     const [a, b] = v4;
-    if (a === 127) return "Local";
+    if (a === 127 || a === 0) return "Local";
     // Tailscale's CGNAT range, 100.64.0.0/10.
     if (a === 100 && b >= 64 && b <= 127) return "Tailscale";
     if (a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)
@@ -89,9 +97,11 @@ function classifyHost(rawHost: string): FederationTransportTag {
   }
   if (host.includes(":")) {
     if (host.startsWith("fd7a:115c:a1e0:")) return "Tailscale";
-    if (/^f[cd][0-9a-f]{2}:/.test(host) || host.startsWith("fe80:")) return "Direct LAN";
+    if (/^f[cd][0-9a-f]{2}:/.test(host) || /^fe[89ab][0-9a-f]:/.test(host)) return "Direct LAN";
     return "Direct WAN";
   }
+  // A bare name resolves on this network or a tailnet, and does not say which.
+  if (!host.includes(".")) return "Connected";
   // A public name can lead to a proxy as easily as to the other computer.
   return "WAN";
 }

@@ -18,7 +18,7 @@ export function FederationConnections({ health, collapsible = false }: {
     {connections.map((connection) => {
       const peer = peers.get(connection.peerId);
       const { path } = connection;
-      const rtt = path?.rttMs ? ` · ${path.rttMs < 10 ? path.rttMs.toFixed(1) : Math.round(path.rttMs)} ms` : "";
+      const rtt = path?.rttMs ? ` · ${path.rttMs < 1 ? "<1" : Math.round(path.rttMs)} ms` : "";
       return <li key={`${connection.direction}:${connection.peerId}`}>
         <div className="federation-connections__head">
           <span>{peer ? formatFederationPeerDisplayLabel(peer) : connection.peerId}</span>
