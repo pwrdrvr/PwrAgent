@@ -155,17 +155,29 @@ export function disambiguateMachineLabels<T>(
  */
 export class RetainedDisplayNameCache {
   private readonly names = new Map<string, string>();
+  private rev = 0;
   constructor(private readonly maxEntries = 64) {}
+
+  get revision(): number {
+    return this.rev;
+  }
 
   record(instanceId: string, rawName: unknown): string | undefined {
     const clean = sanitizeMachineDisplayName(rawName, { instanceId });
     if (!clean) return this.names.get(instanceId);
-    if (this.names.has(instanceId)) this.names.delete(instanceId);
-    else if (this.names.size >= this.maxEntries) {
+    const existing = this.names.get(instanceId);
+    if (existing !== undefined) {
+      this.names.delete(instanceId);
+      this.names.set(instanceId, clean);
+      if (existing !== clean) this.rev++;
+      return clean;
+    }
+    if (this.names.size >= this.maxEntries) {
       const oldest = this.names.keys().next().value;
       if (oldest !== undefined) this.names.delete(oldest);
     }
     this.names.set(instanceId, clean);
+    this.rev++;
     return clean;
   }
 
@@ -186,11 +198,14 @@ export class RetainedDisplayNameCache {
   }
 
   delete(instanceId: string): void {
-    this.names.delete(instanceId);
+    if (this.names.delete(instanceId)) this.rev++;
   }
 
   clear(): void {
-    this.names.clear();
+    if (this.names.size > 0) {
+      this.names.clear();
+      this.rev++;
+    }
   }
 
   get size(): number {

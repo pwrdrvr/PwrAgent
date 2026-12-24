@@ -1094,4 +1094,26 @@ describe("connect-inventory project labels", () => {
       { numRuns: dstRunCount(8) },
     );
   });
+
+  it("never emits raw workstation paths, pwr_ instance IDs, or internal project keys in wire field 20", () => {
+    const opaqueLabels = [
+      "/Users/dev/work/beacon",
+      "/home/dev/repos/atlas",
+      "~/dev/secret-repo",
+      "C:\\Users\\dev\\repo",
+      "\\\\fileserver\\share\\repo",
+      "directory:/Users/dev/work/beacon",
+      "proj:deadbeef1234",
+      "pwr_10000001-aaaa-4bbb-8ccc-000000000001",
+      "10000001-aaaa-4bbb-8ccc-000000000001",
+    ];
+    for (const label of opaqueLabels) {
+      const thread = makeThread({
+        checkoutProject: { key: "proj:opaque-check", label },
+        linkedDirectories: [],
+      });
+      const row = threadRow(thread, EMPTY_INDEX, 1_700_000_000_000, "list");
+      expect(row.has(20), `field 20 should omit opaque label: ${label}`).toBe(false);
+    }
+  });
 });

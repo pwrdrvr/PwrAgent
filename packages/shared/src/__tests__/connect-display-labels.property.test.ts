@@ -126,25 +126,34 @@ describe("connect-display-labels", () => {
         const cache = new RetainedDisplayNameCache(8);
         const model = new Map<string, string>();
         for (const step of steps) {
+          const prevRev = cache.revision;
           if (step.kind === "delta") {
             const clean = sanitizeMachineDisplayName(step.rawName, { instanceId: step.id });
+            const prevValue = model.get(step.id);
             const recorded = cache.record(step.id, step.rawName);
             if (clean) model.set(step.id, clean);
             expect(recorded).toBe(model.get(step.id));
+            if (clean && prevValue !== clean) expect(cache.revision).toBe(prevRev + 1);
+            else expect(cache.revision).toBe(prevRev);
           } else if (step.kind === "revoke") {
+            const had = model.has(step.id);
             cache.delete(step.id);
             model.delete(step.id);
             expect(cache.get(step.id)).toBeUndefined();
+            expect(cache.revision).toBe(had ? prevRev + 1 : prevRev);
           } else if (step.kind === "clear") {
+            const hadAny = model.size > 0;
             cache.clear();
             model.clear();
             expect(cache.size).toBe(0);
+            expect(cache.revision).toBe(hadAny ? prevRev + 1 : prevRev);
           } else {
             const label = cache.resolve(step.id, step.rawName, { known: step.known });
             const liveClean = sanitizeMachineDisplayName(step.rawName, { instanceId: step.id });
             const expected = liveClean ?? model.get(step.id) ?? (step.known ? FALLBACK_REMOTE_MACHINE_LABEL : FALLBACK_UNKNOWN_MACHINE_LABEL);
             expect(label).toBe(expected);
             expect(isOpaqueIdentityLabel(label, step.id)).toBe(false);
+            expect(cache.revision).toBe(prevRev);
           }
         }
       }),

@@ -232,28 +232,42 @@ function displayName(host: Computer) {
 // A gateway names the other computers it may show. Never fall back to raw
 // instance IDs or ID suffixes. Disambiguate colliding human names with clean
 // ordinals once per list update rather than per row.
-const remoteNames = new WeakMap<Map<string, RemoteOwner>, { hostName: string; labels: Map<string, string> }>();
+let namesVersion = 0;
+const remoteNames = new WeakMap<Map<string, RemoteOwner>, { namesVersion: number; cacheRevision: number; labels: Map<string, string> }>();
 function remoteName(host: Computer, id: string, owners?: Map<string, RemoteOwner>) {
   const cache = remoteCache(host);
   if (!owners || !owners.has(id)) {
     return cache.resolve(id, undefined, { known: false });
   }
-  const hostName = displayName(host);
   let resolved = remoteNames.get(owners);
-  if (!resolved || resolved.hostName !== hostName) {
+  if (!resolved || resolved.namesVersion !== namesVersion || resolved.cacheRevision !== cache.revision) {
     const entries = [...owners.entries()]
       .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
       .map(([remoteId, owner]) => ({
         item: remoteId,
         name: cache.resolve(remoteId, owner.name, { known: true }),
       }));
+    const reserved = ["All computers", ...computers.map(displayName)];
     resolved = {
-      hostName,
-      labels: disambiguateMachineLabels(entries, ["All computers", hostName]),
+      namesVersion,
+      cacheRevision: cache.revision,
+      labels: disambiguateMachineLabels(entries, reserved),
     };
     remoteNames.set(owners, resolved);
   }
   return resolved.labels.get(id) ?? cache.resolve(id, owners.get(id)?.name, { known: true });
+}
+
+function resolveRemoteLabels(owners: Owner[], routes: ReturnType<typeof through<Owner>>) {
+  const entries = [...routes.entries()]
+    .filter(([id]) => !pairedWith(owners, id))
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([id, { view, owner }]) => ({
+      item: id,
+      name: remoteCache(view.host).resolve(id, owner.name, { known: true }),
+    }));
+  const reserved = ["All computers", ...owners.map(owner => displayName(owner.host))];
+  return disambiguateMachineLabels(entries, reserved);
 }
 
 // At most 32 paired computers. Resolve collisions once per name change,
@@ -264,6 +278,7 @@ function refreshNames() {
     ["All computers"],
   );
   for (const [host, label] of resolved) displayNames.set(host, label);
+  namesVersion++;
 }
 
 async function loadLocal(host: Computer, signal: AbortSignal) {
@@ -613,6 +628,7 @@ function computerStatusDetail(owner: Owner) {
 
 function renderComputersSheet(owners: Owner[]) {
   const routes = through(owners);
+  const remoteLabels = resolveRemoteLabels(owners, routes);
   const entries = owners.flatMap(owner => [{
     name: displayName(owner.host),
     detail: computerStatusDetail(owner),
@@ -621,7 +637,7 @@ function renderComputersSheet(owners: Owner[]) {
     // Two gateways can list one computer, and a paired one has its own entry.
     .filter(([id]) => !pairedWith(owners, id) && routes.get(id)?.view === owner)
     .map(([id, remote]) => ({
-      name: remoteName(owner.host, id, owner.window!.owners),
+      name: remoteLabels.get(id) ?? remoteName(owner.host, id, owner.window!.owners),
       detail: owner.state !== "Live" ? "Through " + displayName(owner.host)
         : remote.state === "not-responding" ? "Not responding" : remote.state === "needs-update" ? "Update PwrAgent"
           : remote.state !== "included" ? "Catching up"
@@ -685,6 +701,7 @@ function openDashboard(returnTo?: ReviewReturn) {
   let selectionId = 0;
   let reviewView: { owner: Owner; viewer: Viewer; item: Work; key: string; baseline: string } | undefined;
   let routes = through(owners);
+  let remoteLabels = resolveRemoteLabels(owners, routes);
   const reviewRows = new Map<string, HTMLButtonElement>();
   const liveReviews = new Map<string, { owner: Owner; item: Work; pr: Review; machine?: string; opens: boolean; live: boolean }>();
   const reviewVersions = new WeakMap<Review, { key: string; signature: string; displayed: Review }>();
@@ -712,11 +729,14 @@ function openDashboard(returnTo?: ReviewReturn) {
     if (flush) flushDeferredRender();
   };
   const onListPointerDown = (event: Event) => {
-    if (!detailPane.hidden) return;
+    if (!detailPane.hidden && !pendingPop) return;
     const pointer = event as PointerEvent;
     if (pointer.isPrimary === false || (pointer.button !== undefined && pointer.button !== 0)) return;
     const target = (event.target as Element | null)?.closest<HTMLElement>("button.thread[data-key], button.review[data-key]");
-    if (!target?.dataset.key) return;
+    if (!target?.dataset.key) {
+      if (pressedRowKey !== undefined || lastPressedKey !== undefined) clearPressState(true);
+      return;
+    }
     clearTimeout(pressHoldTimer);
     clearTimeout(releaseClearTimer);
     releaseClearTimer = undefined;
@@ -752,6 +772,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     return expected === undefined || expected === key;
   };
   const activateThreadRow = (key: string, node: HTMLButtonElement) => {
+    if ((!detailPane.hidden && !pendingPop) || signal.aborted) return;
     const matched = consumePressedMatch(key);
     if (!matched) {
       flushDeferredRender();
@@ -768,6 +789,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     else explainClosed(item, machine ?? FALLBACK_REMOTE_MACHINE_LABEL);
   };
   const activateReviewRow = (key: string, node: HTMLButtonElement) => {
+    if ((!detailPane.hidden && !pendingPop) || signal.aborted) return;
     const matched = consumePressedMatch(key);
     if (!matched) {
       flushDeferredRender();
@@ -815,7 +837,16 @@ function openDashboard(returnTo?: ReviewReturn) {
   const all = () => combine(owners);
   const nameOf = (host: Computer, id: string) => {
     const paired = pairedWith(owners, id);
-    return paired ? displayName(paired.host) : remoteName(host, id, byHost.get(host)?.window?.owners);
+    if (paired) return displayName(paired.host);
+    const resolved = remoteLabels.get(id);
+    if (resolved) return resolved;
+    const direct = byHost.get(host)?.window?.owners;
+    if (direct?.has(id)) return remoteName(host, id, direct);
+    for (const owner of owners) {
+      const retained = retainedRemoteNames.get(owner.host)?.get(id);
+      if (retained) return retained;
+    }
+    return remoteName(host, id, direct);
   };
   // A filter names a pairing, or another computer by its own identity. While
   // that pairing is away, a gateway can still list and load its threads.
@@ -1089,7 +1120,7 @@ function openDashboard(returnTo?: ReviewReturn) {
         focus = undefined;
         content.scrollTop = 0;
       }
-      render();
+      render(true);
     },
     browse: () => {
       autoFillWaves = 0;
@@ -1152,7 +1183,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     restoring = true;
     // A new to-do changes no row, so look for one when the operator does.
     if (tab === "Attention") for (const owner of owners) owner.todoReads?.refresh();
-    render();
+    render(true);
   }
   function restored() {
     if (!restoring) return;
@@ -1301,7 +1332,7 @@ function openDashboard(returnTo?: ReviewReturn) {
       if (!owner) return;
       if (threadKey) {
         owner.items.delete(threadKey);
-        render();
+        render(true);
         return;
       }
       if (owner.deny) owner.deny();
@@ -1312,7 +1343,7 @@ function openDashboard(returnTo?: ReviewReturn) {
         owner.updated = owner.coverage = undefined;
         owner.depth = 0;
         owner.state = "Access removed";
-        render();
+        render(true);
       }
     },
     reconnect(host) {
@@ -1333,7 +1364,11 @@ function openDashboard(returnTo?: ReviewReturn) {
     dismissControls: () => controls.dismiss(),
     currentTab: () => tab,
     remote: (host, id) => byHost.get(host)?.window?.owners.get(id),
-    machineName: (host, id) => nameOf(host, id),
+    machineName: (host, id) => {
+      const paired = pairedWith(owners, id);
+      if (paired) return displayName(paired.host);
+      return resolveRemoteLabels(owners, through(owners)).get(id) ?? nameOf(host, id);
+    },
     row: (host, threadKey) => byHost.get(host)?.items.get(threadKey),
   };
 
@@ -1403,19 +1438,24 @@ function openDashboard(returnTo?: ReviewReturn) {
   /** Every computer that has rows to filter by, paired ones first. */
   function choicesByComputer() {
     const names = new Map(owners.map(({ host }) => [host.id, displayName(host)]));
-    for (const [id, { view }] of routes) if (!pairedWith(owners, id)) names.set(id, nameOf(view.host, id));
+    for (const [id, { view }] of routes) {
+      if (!pairedWith(owners, id)) names.set(id, remoteLabels.get(id) ?? nameOf(view.host, id));
+    }
     // Keep a chosen computer that its gateway stopped listing.
     if (filter && !names.has(filter)) names.set(filter, nameOf(owners[0]!.host, filter));
     return [...names];
   }
 
-  function render() {
+  function render(force = false) {
     if (signal.aborted) return;
-    if (pressedRowKey !== undefined || releaseClearTimer !== undefined) {
+    if (force) {
+      clearPressState(false);
+    } else if (pressedRowKey !== undefined || releaseClearTimer !== undefined) {
       deferredRender = true;
       return;
     }
     routes = through(owners);
+    remoteLabels = resolveRemoteLabels(owners, routes);
     // A computer that this phone paired with later filters by its own pairing.
     if (filter) filter = pairedWith(owners, filter)?.host.id ?? filter;
     for (const owner of owners) if (owner.window) owner.todoReads?.follow(owner.window);
@@ -1456,8 +1496,9 @@ function openDashboard(returnTo?: ReviewReturn) {
     };
     dock.hidden = false;
     const computerChoices = owners.length > 1 ? choicesByComputer() : [];
+    const filterOwner = filter ? owners.find(owner => owner.host.id === filter) : undefined;
     const filterName = !filter ? "" : computerChoices.find(([id]) => id === filter)?.[1]
-      ?? displayName(owners.find(owner => owner.host.id === filter)?.host ?? owners[0]!.host);
+      ?? (filterOwner ? displayName(filterOwner.host) : nameOf(routes.get(filter)?.view.host ?? owners[0]!.host, filter));
     const matches = controls.update(items, scope, filterName, {
       allLive: problems.length === 0,
       // A live socket can still be waiting for its first page after cache expiry.

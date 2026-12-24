@@ -1,10 +1,13 @@
+import fc from "fast-check";
 import { afterEach, expect, it, vi } from "vitest";
 import { PWF3_HEADER_BYTES, Pwf3CollectionId as Id, WireErrorCode as E, type CollectionResponse, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
+import { isOpaqueIdentityLabel, sanitizeMachineDisplayName } from "@pwragent/shared/connect-display-labels";
 import { decodeCollectionResponse } from "@pwragent/federation/pwf3/budget-encoder";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { failure } from "@pwragent/federation/pwf3/cbor";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { ConnectDashboard } from "../federation/connect-dashboard";
+import { dstRunCount } from "./helpers/dst-kit";
 
 type Result = Pwf3IpcResult<CollectionResponse>;
 
@@ -215,4 +218,67 @@ it("omits raw pwr_ instance IDs and opaque labels from dashboard owner metadata 
   expect(entries.get(peerAId)?.get(4)).toBeUndefined();
   expect(entries.get(peerBId)?.get(4)).toBeUndefined();
   expect(entries.get(namedId)?.get(4)).toBe("Workstation A / dev");
+});
+
+it("DST: interleaved peer reads, renames, opaque labels, and revocations never emit raw IDs on the wire", async () => {
+  const localId = "pwr_aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+  const peerIds = [
+    "pwr_10000001-aaaa-4bbb-8ccc-000000000001",
+    "pwr_10000002-aaaa-4bbb-8ccc-000000000002",
+  ] as const;
+  const labelArb = (id: string) => fc.constantFrom(
+    undefined,
+    id,
+    `${id} / dev`,
+    "Workstation A",
+    "Workstation B / dev",
+    "/Users/dev/machine",
+  );
+  await fc.assert(
+    fc.asyncProperty(
+      fc.scheduler(),
+      fc.array(
+        fc.record({
+          peerIndex: fc.integer({ min: 0, max: 1 }),
+          nextLabel: fc.oneof(labelArb(peerIds[0]), labelArb(peerIds[1])),
+          nextAccess: fc.constantFrom(undefined, 3, 7),
+        }),
+        { minLength: 1, maxLength: 6, size: "max" },
+      ),
+      async (scheduler, steps) => {
+        const { phone, peers, access, labels, read } = fixture(localId);
+        phone.profiles.set(13, 5);
+        for (const [idx, id] of peerIds.entries()) {
+          access.set(id, 7);
+          labels.set(id, id);
+          peers.set(id, () => scheduler.schedule(Promise.resolve(page([20 - idx]))));
+        }
+        const pending = read();
+        for (const step of steps) {
+          const targetId = peerIds[step.peerIndex]!;
+          scheduler.scheduleFunction(async () => {
+            if (step.nextLabel === undefined) labels.delete(targetId);
+            else labels.set(targetId, step.nextLabel);
+            if (step.nextAccess === undefined) access.delete(targetId);
+            else access.set(targetId, step.nextAccess);
+          })();
+        }
+        await scheduler.waitAll();
+        const head = await pending;
+        expect(head.ok).toBe(true);
+        if (!head.ok || head.value.kind !== "Page" || !(head.value.metadata instanceof Map)) return;
+        const coverage = head.value.metadata.get(1) as Map<number, unknown>[];
+        for (const entry of coverage) {
+          const id = String(entry.get(1));
+          const wireLabel = entry.get(4);
+          if (wireLabel !== undefined) {
+            expect(typeof wireLabel).toBe("string");
+            expect(isOpaqueIdentityLabel(String(wireLabel), id)).toBe(false);
+            expect(wireLabel).toBe(sanitizeMachineDisplayName(labels.get(id), { instanceId: id }));
+          }
+        }
+      },
+    ),
+    { numRuns: dstRunCount(25) },
+  );
 });

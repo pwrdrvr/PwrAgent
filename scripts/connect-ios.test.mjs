@@ -5030,3 +5030,182 @@ it("never opens a neighbor thread during live reorders, touch retargeting, row r
   expect(detail.textContent).toContain("Transcript for Release B");
   expect(detail.textContent).not.toContain("STALE Transcript for Telemetry A");
 });
+
+it("does not block explicit user navigation during post-release hold and ignores duplicate clicks once detail is open", async () => {
+  const peerAId = "pwr_10000001-aaaa-4bbb-8ccc-000000000001";
+  const localId = "pwr_aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+  const meta = tuple([tuple(localId, "included"), tuple(peerAId, "included", 7, "Workstation A", 7)], 90, localId, "Studio Mini");
+  const makeRow = (owner, id, title, project, time) =>
+    tuple(owner, tuple(id, undefined, undefined, title, undefined, 1, undefined, time)
+      .set(17, "codex").set(18, "review").set(19, false).set(20, project));
+  const rows = [
+    makeRow(localId, "t-1", "Release checklist", "cobalt", 30),
+    makeRow(peerAId, "t-2", "Investigate telemetry spike", "atlas", 20),
+  ];
+  const routed = [];
+  const follow = vi.fn((_cursor, listener) => listener.ready());
+  const page = () => tuple(3, new Uint8Array(32), tuple(9, 0), undefined, undefined, rows).set(10, meta);
+  const { main, detailTitle, tick } = await phone({
+    label: "Studio Mini", page, followDashboard: follow,
+    configureViewer(viewer) {
+      viewer.routing = true;
+      viewer.actions = true;
+      viewer.scopes = 7;
+      const baseRead = viewer.read;
+      viewer.read = async (method, params, owner) => {
+        if (method === "collection.read" && !owner && params.get(1) === 1 && params.get(2).get(1) === "gateway") {
+          return baseRead(method, params);
+        }
+        if (method === "collection.read" && !owner && params.get(2).get(1) === "exact") {
+          return new Map([[6, [tuple("t-1", undefined, undefined, "Release checklist").set(17, "codex")]]]);
+        }
+        if (method === "thread.history") {
+          routed.push({ owner: owner ?? localId, id: params.get(1).get(1) });
+          return tuple([tuple("m1", [tuple("m1", "assistant", "ok", "message", 0)])], undefined, undefined, tuple(1, 0));
+        }
+        return baseRead(method, params);
+      };
+    },
+  });
+
+  const first = [...main.querySelectorAll("button.thread")][0];
+  const second = [...main.querySelectorAll("button.thread")][1];
+  expect(first).toBeTruthy();
+  expect(second).toBeTruthy();
+  // 1. User starts pressing a row, lifts finger (entering 80ms release hold), and immediately switches to Attention tab.
+  first.dispatchEvent(new window.Event("pointerdown", { bubbles: true }));
+  first.dispatchEvent(new window.Event("pointerup", { bubbles: true }));
+  document.querySelector('[data-tab="Attention"]').click();
+  expect(document.getElementById("title").textContent).toBe("Attention");
+
+  // Switch back to Threads and open the first row.
+  document.querySelector('[data-tab="Threads"]').click();
+  await tick();
+  routed.length = 0;
+  [...main.querySelectorAll("button.thread")][0].click();
+  await tick();
+  expect(detailTitle.textContent).toBe("Release checklist");
+  expect(routed).toEqual([{ owner: localId, id: "t-1" }]);
+
+  // 2. While detail pane is already open, a stray/queued click on a second list row must NOT hijack navigation.
+  second.click();
+  await tick();
+  expect(detailTitle.textContent).toBe("Release checklist");
+  expect(routed).toEqual([{ owner: localId, id: "t-1" }]);
+});
+
+it("disambiguates colliding remote computer names across paired gateways and avoids duplicate picker or sheet labels", async () => {
+  const localA = "pwr_aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+  const localB = "pwr_bbbbbbbb-cccc-4ddd-8eee-ffffffffffff";
+  const remoteOnA = "pwr_10000001-aaaa-4bbb-8ccc-000000000001";
+  const unnamedOnA = "pwr_10000003-aaaa-4bbb-8ccc-000000000003";
+  const unnamedOnB = "pwr_10000002-aaaa-4bbb-8ccc-000000000002";
+  const rawLeak = /pwr_[a-f0-9-]{8,}|000001|000002|000003/i;
+  const row = (owner, id, title, updated) =>
+    tuple(owner, tuple(id, undefined, undefined, title, undefined, 1, undefined, updated)
+      .set(17, "codex").set(18, "review").set(19, false).set(20, "cobalt"));
+
+  // Multi-gateway setup: Gateway A ("Studio Mini") exposes a remote named "Build Box"
+  // (colliding with paired Gateway B!) plus an unnamed remote, and Gateway B ("Build Box")
+  // also exposes an unnamed remote. Every computer-picker and Computers-sheet entry must be
+  // distinct, human-readable, and free of raw IDs.
+  const metaA = tuple([
+    tuple(localA, "included"),
+    tuple(remoteOnA, "included", 7, "Build Box", 7),
+    tuple(unnamedOnA, "included", 7, undefined, 7),
+  ], 90, localA, "Studio Mini");
+  const metaB = tuple([
+    tuple(localB, "included"),
+    tuple(unnamedOnB, "included", 7, undefined, 7),
+  ], 90, localB, "Build Box");
+  const follow = vi.fn((_cursor, listener) => listener.ready());
+  const { main, tick } = await phone({
+    label: "Studio Mini",
+    extra: [{ id: officeId, hostname: "b.example.com", label: "Build Box", key: "B".repeat(43), team: "team.cloudflareaccess.com", device: phoneKey, protocol: 3, provisioned: true }],
+    followDashboard: follow,
+    page: (_result, _cursor, hostId) => hostId === ownerId
+      ? tuple(3, new Uint8Array(32), tuple(9, 0), undefined, undefined, [
+        row(localA, "t-a", "A thread", 40),
+        row(remoteOnA, "t-ra", "RA thread", 30),
+        row(unnamedOnA, "t-ua", "UA thread", 25),
+      ]).set(10, metaA)
+      : tuple(3, new Uint8Array(32), tuple(9, 0), undefined, undefined, [
+        row(localB, "t-b", "B thread", 20),
+        row(unnamedOnB, "t-rb", "RB thread", 10),
+      ]).set(10, metaB),
+    configureViewer(viewer) {
+      viewer.routing = true;
+      viewer.actions = true;
+      viewer.scopes = 7;
+    },
+  });
+  const picker = document.querySelector('select[aria-label="Filter by computer"]');
+  expect(picker).toBeTruthy();
+  const optionTexts = [...picker.options].map(o => o.text);
+  expect(optionTexts.join(" ")).not.toMatch(rawLeak);
+  const folded = optionTexts.map(t => t.toLowerCase());
+  expect(new Set(folded).size).toBe(folded.length);
+  expect(main.textContent).not.toMatch(rawLeak);
+
+  // Computers sheet also shows distinct human names without colliding with paired gateways.
+  document.body.classList.add("compact");
+  document.getElementById("status").click();
+  await tick();
+  const sheetNames = [...document.querySelectorAll("#computers-list strong")].map(n => n.textContent ?? "");
+  expect(sheetNames.join(" ")).not.toMatch(rawLeak);
+  expect(new Set(sheetNames.map(t => t.toLowerCase())).size).toBe(sheetNames.length);
+});
+
+it("scaling: single-row live dashboard updates mutate O(1) DOM row nodes independent of list size", async () => {
+  const localId = "pwr_aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+  const peerAId = "pwr_10000001-aaaa-4bbb-8ccc-000000000001";
+  const meta = tuple([tuple(localId, "included"), tuple(peerAId, "included", 7, "Workstation A", 7)], 90, localId, "Studio Mini");
+  const N = 80;
+  const specs = Array.from({ length: N }, (_, i) => ({
+    owner: i % 2 === 0 ? localId : peerAId,
+    id: `t-${i}`,
+    title: `Task ${i}`,
+    project: i % 2 === 0 ? "cobalt" : "atlas",
+    updated: 1000 - i,
+  }));
+  const buildRows = () => [...specs]
+    .sort((a, b) => b.updated - a.updated)
+    .map(s => tuple(s.owner, tuple(s.id, undefined, undefined, s.title, undefined, 1, undefined, s.updated)
+      .set(17, "codex").set(18, "review").set(19, false).set(20, s.project)));
+  let rev = 0;
+  let seq = 0;
+  const follow = vi.fn((_cursor, listener) => listener.ready());
+  const page = () => tuple(3, new Uint8Array(32).fill(rev), tuple(9, seq), undefined, undefined, buildRows()).set(10, meta);
+  const { main, tick } = await phone({
+    label: "Studio Mini", page, followDashboard: follow,
+    configureViewer(viewer) {
+      viewer.routing = true;
+      viewer.actions = true;
+      viewer.scopes = 7;
+    },
+  });
+  const beforeNodes = new Map([...main.querySelectorAll("button.thread")].map(n => [n.dataset.key, n]));
+  expect(beforeNodes.size).toBe(N);
+  let replaceCount = 0;
+  for (const node of beforeNodes.values()) {
+    const orig = node.replaceChildren.bind(node);
+    node.replaceChildren = (...args) => { replaceCount++; return orig(...args); };
+  }
+  // Apply 8 single-row updates (moving one row to the top with a new title each time).
+  for (let step = 0; step < 8; step++) {
+    specs[step].title = `Task ${step} updated`;
+    specs[step].updated = 2000 + step;
+    rev++;
+    const rows = buildRows();
+    const order = rows.map(r => tuple(r.get(1), "codex", r.get(2).get(1)));
+    const change = tuple(new Uint8Array(32).fill(rev), order, rows, meta);
+    follow.mock.calls[0][1].batch(tuple(1, seq, ++seq, [change], undefined, 9));
+    await tick();
+  }
+  // Only the 8 updated rows should rebuild DOM children; all N=80 <button> identities remain intact!
+  expect(replaceCount).toBe(8);
+  for (const [key, node] of beforeNodes) {
+    expect(node.isConnected).toBe(true);
+    expect(main.querySelector(`button.thread[data-key='${key.replace(/'/g, "\\'")}']`)).toBe(node);
+  }
+});

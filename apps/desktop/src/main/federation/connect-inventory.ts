@@ -108,7 +108,7 @@ function projectLookup(index: Inventory): ProjectLookup {
 function safeProjectedProjectLabel(value: string | undefined, projectKey?: string): string | undefined {
   if (!value) return undefined;
   const trimmed = value.trim();
-  if (trimmed && /^(?:pwr_[a-z0-9_-]{8,}|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}|(?:directory|workspace|proj|project|pairing|remote|local|thread|session|instance|owner|peer|node|host):|(?:device|pair)-[A-Za-z0-9_-]{8,})/i.test(trimmed)) {
+  if (trimmed && /^(?:pwr_[a-z0-9_-]{8,}|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}|[a-f0-9]{32,}$|(?:directory|workspace|proj|project|pairing|remote|local|thread|session|instance|owner|peer|node|host):|(?:device|pair)-[A-Za-z0-9_-]{8,}|(?:\/(?:Users|home|var|tmp|opt|etc|Volumes|private|root|mnt|srv)\/|~\/|[a-zA-Z]:[\\/]|\\\\))/i.test(trimmed)) {
     return undefined;
   }
   if (trimmed && /\bpwr_[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\b/i.test(trimmed)) return undefined;
