@@ -4188,6 +4188,50 @@ describe("Composer", () => {
     expect(button).not.toHaveTextContent("VS Code");
   });
 
+  it.each(["effort", "access"] as const)("keeps a held %s selection with its original thread", (setting) => {
+    const onSetThreadModelSettings = vi.fn(async () => undefined);
+    const onSetExecutionMode = vi.fn(async () => undefined);
+    const composer = (id: string) => (
+      <Composer
+        backends={[{
+          ...backendSummary("codex", { models: [
+            { id: "astra", label: "Astra", supportsReasoning: true, reasoningEfforts: ["low", "high"] },
+          ] }),
+          executionModes: [
+            { mode: "default", label: "Default Access", available: true, isDefault: true },
+            { mode: "auto", label: "Auto", available: true },
+          ],
+        }]}
+        onSetExecutionMode={onSetExecutionMode}
+        onSetThreadModelSettings={onSetThreadModelSettings}
+        skills={[]}
+        thread={{
+          id, title: "Same settings", titleSource: "explicit", source: "codex",
+          executionMode: "default", model: "astra", reasoningEffort: "low",
+          linkedDirectories: [], inbox: { inInbox: false },
+        }}
+      />
+    );
+    const { rerender } = render(composer("thread-1"));
+    const press = () => {
+      const panel = setting === "effort" ? openModelSettings() : openAccessPicker();
+      const stop = setting === "effort" ? '[data-effort="high"]' : '[data-access="auto"]';
+      const track = within(panel).getByRole("slider");
+      fireEvent.pointerDown(panel.querySelector(stop)!, { button: 0, pointerId: 1 });
+      return track;
+    };
+    const commit = setting === "effort" ? onSetThreadModelSettings : onSetExecutionMode;
+    const original = press();
+    rerender(composer("thread-2"));
+    fireEvent.pointerUp(original, { pointerId: 1 });
+    expect(commit).not.toHaveBeenCalled();
+
+    const current = press();
+    rerender(composer("thread-2"));
+    fireEvent.pointerUp(current, { pointerId: 1 });
+    expect(commit).toHaveBeenCalledExactlyOnceWith(setting === "effort" ? { reasoningEffort: "high" } : "auto");
+  });
+
   it.each([true, false])("shows Auto with runtime availability %s as a stop, its reason on hover and focus when unavailable", (available) => {
     const onSetExecutionMode = vi.fn(async () => undefined);
     render(

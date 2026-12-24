@@ -15518,7 +15518,7 @@ function useComposerController(props: ComposerProps) {
             <span>Reviewer</span>
             <div className="composer__review-reviewer-chips">
               {reviewerOverridesSupported && !claudeCodeReviewMode ? (
-                <ModelSettingsPicker {...buildReviewerModelSettingsPicker()} />
+                <ModelSettingsPicker key={composerScopeKey} {...buildReviewerModelSettingsPicker()} />
               ) : null}
               {claudeCodeReviewMode ? (
                 <ClaudeCodeReviewEffort
@@ -17225,6 +17225,8 @@ function useComposerController(props: ComposerProps) {
             </span>
           ) : null}
 
+          {/* The composer survives navigation. Remount both pickers so a held
+              pointer or pending confirmation cannot follow it to another thread. */}
           {providerAccessControl &&
           (props.launchpad
             || (props.thread
@@ -17232,6 +17234,7 @@ function useComposerController(props: ComposerProps) {
                 ? Boolean(props.onSetAcpRuntimeOption)
                 : Boolean(props.onSetExecutionMode)))) ? (
             <AccessPicker
+              key={`access:${composerScopeKey}`}
               backend={backend?.kind}
               control={providerAccessControl}
               disabled={
@@ -17279,6 +17282,7 @@ function useComposerController(props: ComposerProps) {
 
           {modelSettingsPicker ? (
             <ModelSettingsPicker
+              key={`model:${composerScopeKey}`}
               id="composer-model"
               disabled={launchpadSubmitting}
               size="composer"

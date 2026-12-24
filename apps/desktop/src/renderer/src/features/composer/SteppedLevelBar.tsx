@@ -1,4 +1,4 @@
-import { useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { effortStopAtPointer, steppedStopForKey } from "./model-settings-picker-model";
 
 /** One stop on a stepped level bar. */
@@ -22,6 +22,8 @@ export type SteppedLevelStop = {
  */
 export function SteppedLevelBar(props: {
   ariaLabel: string;
+  /** The setting this bar edits, even when two settings offer identical stops. */
+  scope?: string;
   /** The id of text that describes the chosen stop. */
   ariaDescribedBy?: string;
   stops: readonly SteppedLevelStop[];
@@ -37,6 +39,8 @@ export function SteppedLevelBar(props: {
   dataAttribute: string;
   /** Fills the chosen segments with the accent's warning weight. */
   hot?: boolean;
+  /** Include labels in the slider hit area. Access keeps its help buttons outside. */
+  ticksOnTrack?: boolean;
   /** Whether stop `index` gets a tick label. Every stop by default. */
   labelled?: (index: number, shown: number) => boolean;
   onCommit: (index: number) => void;
@@ -48,17 +52,44 @@ export function SteppedLevelBar(props: {
   const enabled = stops.map((stop) => !stop.disabled);
   const [preview, setPreviewState] = useState<number>();
   const [hover, setHover] = useState<number>();
-  const dragging = useRef(false);
+  const drag = useRef<{
+    pointerId: number;
+    stop: number | undefined;
+    stops: readonly SteppedLevelStop[];
+    scope: string | undefined;
+    base: number;
+    value: number;
+  }>(undefined);
   const trackRef = useRef<HTMLDivElement>(null);
   // Where the bar stands: a stop shown in place of the value (one awaiting
   // confirmation) is where keys step from and what a press measures against,
   // so choosing the committed stop again reaches the host and backs out.
   const base = props.shown ?? value;
   const shown = preview ?? base;
-  const setPreview = (next: number | undefined): void => {
+  const setDrag = (nextDrag: typeof drag.current): void => {
+    drag.current = nextDrag;
+    const next = nextDrag?.stop;
     setPreviewState(next);
     props.onPreviewChange?.(next);
   };
+  const cancelDrag = (event: ReactPointerEvent<HTMLElement>): void => {
+    if (drag.current?.pointerId === event.pointerId) setDrag(undefined);
+  };
+
+  // A catalog or owner update can land between press and release. Never
+  // reinterpret an index on a new scale or overwrite a newer selection.
+  // Hosts rebuild equivalent stops even when just rendering the preview.
+  useLayoutEffect(() => {
+    const held = drag.current;
+    if (!held) return;
+    const changed = disabled
+      || held.scope !== props.scope
+      || held.base !== base
+      || held.value !== value
+      || held.stops.length !== count
+      || held.stops.some((stop, i) => stop.key !== stops[i]!.key || Boolean(stop.disabled) !== Boolean(stops[i]!.disabled));
+    if (changed) setDrag(undefined);
+  });
 
   // The segment under the pointer when the event names one; while the track
   // holds pointer capture every event targets the track, so the position
@@ -79,6 +110,43 @@ export function SteppedLevelBar(props: {
   };
   const columns = { gridTemplateColumns: `repeat(${count}, minmax(0, 1fr))` };
 
+  const ticks = (
+    <div className="stepped-bar__ticks" style={columns}>
+      {stops.map((stop, index) => {
+        const text = props.labelled && !props.labelled(index, shown) ? "" : stop.tick;
+        if (stop.disabled && stop.reason) {
+          return (
+            <button
+              aria-description={stop.reason}
+              aria-disabled="true"
+              aria-label={`${stop.tick}, unavailable`}
+              className="stepped-bar__tick stepped-bar__tick--disabled tooltip-target"
+              data-tooltip={stop.reason}
+              key={stop.key}
+              type="button"
+            >
+              {text}
+            </button>
+          );
+        }
+        return (
+          <span
+            aria-hidden="true"
+            data-stepped-stop={props.ticksOnTrack ? index : undefined}
+            className={[
+              "stepped-bar__tick",
+              index === shown ? "is-on" : "",
+              stop.disabled ? "stepped-bar__tick--disabled" : "",
+            ].filter(Boolean).join(" ")}
+            key={stop.key}
+          >
+            {text}
+          </span>
+        );
+      })}
+    </div>
+  );
+
   return (
     <div className={["stepped-bar", props.className].filter(Boolean).join(" ")}>
       <div
@@ -91,6 +159,7 @@ export function SteppedLevelBar(props: {
         aria-valuetext={props.valueText}
         className={[
           "stepped-bar__track",
+          props.ticksOnTrack ? "stepped-bar__track--with-ticks" : "",
           value < 0 && preview === undefined && props.shown === undefined ? "is-unset" : "",
           props.hot ? "is-hot" : "",
         ].filter(Boolean).join(" ")}
@@ -104,42 +173,48 @@ export function SteppedLevelBar(props: {
           if (next === undefined) return;
           event.preventDefault();
           event.stopPropagation();
+          // A key takes over even if the owner has not echoed its selection
+          // by the time the older pointer is released.
+          if (drag.current) setDrag(undefined);
           commit(next);
         }}
-        onLostPointerCapture={() => {
-          dragging.current = false;
-          setPreview(undefined);
-        }}
+        onLostPointerCapture={cancelDrag}
+        onPointerCancel={cancelDrag}
         onPointerDown={(event) => {
-          if (disabled || event.button !== 0) return;
+          if (disabled || event.button !== 0 || drag.current) return;
           event.preventDefault();
           (event.currentTarget as HTMLElement).focus({ preventScroll: true });
           event.currentTarget.setPointerCapture?.(event.pointerId);
           const stop = stopAt(event);
           // A press on a disabled stop starts the drag where the value is.
-          setPreview(usable(stop) ? stop : base >= 0 ? base : undefined);
-          dragging.current = true;
+          setDrag({
+            pointerId: event.pointerId,
+            stop: usable(stop) ? stop : base >= 0 ? base : undefined,
+            stops, scope: props.scope, base, value,
+          });
         }}
         onPointerLeave={() => setHover(undefined)}
         onPointerMove={(event) => {
-          if (disabled) return;
+          const held = drag.current;
+          if (disabled || (held && held.pointerId !== event.pointerId)) return;
           const stop = stopAt(event);
-          if (dragging.current) {
+          if (held) {
             // Passing over a disabled stop holds the last stop that can be
             // chosen, so the bar never shows a level it would not commit.
-            if (usable(stop)) setPreview(stop);
+            if (usable(stop) && stop !== held.stop) setDrag({ ...held, stop });
           } else {
             setHover(usable(stop) ? stop : undefined);
           }
         }}
         onPointerUp={(event) => {
-          if (!dragging.current) return;
-          const stop = stopAt(event);
-          const held = preview;
-          dragging.current = false;
-          setPreview(undefined);
+          const held = drag.current;
+          if (!held || held.pointerId !== event.pointerId) return;
+          // Only a press or drag changes the preview. A remote release can
+          // carry a fallback position, and the track can move under capture.
+          // Read the last move even if React has not rendered it yet.
+          setDrag(undefined);
           event.currentTarget.releasePointerCapture?.(event.pointerId);
-          commit(usable(stop) ? stop : held);
+          if (!disabled) commit(held.stop);
         }}
       >
         {stops.map((stop, index) => (
@@ -159,40 +234,9 @@ export function SteppedLevelBar(props: {
             {...{ [`data-${props.dataAttribute}`]: stop.key }}
           />
         ))}
+        {props.ticksOnTrack ? ticks : null}
       </div>
-      <div className="stepped-bar__ticks" style={columns}>
-        {stops.map((stop, index) => {
-          const text = props.labelled && !props.labelled(index, shown) ? "" : stop.tick;
-          if (stop.disabled && stop.reason) {
-            return (
-              <button
-                aria-description={stop.reason}
-                aria-disabled="true"
-                aria-label={`${stop.tick}, unavailable`}
-                className="stepped-bar__tick stepped-bar__tick--disabled tooltip-target"
-                data-tooltip={stop.reason}
-                key={stop.key}
-                type="button"
-              >
-                {text}
-              </button>
-            );
-          }
-          return (
-            <span
-              aria-hidden="true"
-              className={[
-                "stepped-bar__tick",
-                index === shown ? "is-on" : "",
-                stop.disabled ? "stepped-bar__tick--disabled" : "",
-              ].filter(Boolean).join(" ")}
-              key={stop.key}
-            >
-              {text}
-            </span>
-          );
-        })}
-      </div>
+      {props.ticksOnTrack ? null : ticks}
     </div>
   );
 }

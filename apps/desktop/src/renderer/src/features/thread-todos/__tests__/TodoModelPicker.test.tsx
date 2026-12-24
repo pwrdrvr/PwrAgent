@@ -214,6 +214,44 @@ describe("to-do dispatch model picker", () => {
     expect(screen.queryByText("Picked for this card")).toBeNull();
   });
 
+  it.each([
+    { press: "high", drag: false, label: true },
+    { press: "high", drag: false, label: false },
+    { press: "medium", drag: true, label: false },
+  ])("dispatches the last effort previewed on Recent after a captured release: %j", async ({ press, drag, label }) => {
+    const astra = { ...codex, model: "gpt-6.3-astra", reasoningEffort: "low" };
+    const catalog = backends.map((backend) => backend.kind !== "codex" ? backend : {
+      ...backend,
+      launchpadOptions: { models: [{
+        id: astra.model, label: "GPT-6.3-Astra", current: true, supportsReasoning: true,
+        reasoningEfforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"], defaultReasoningEffort: "low",
+      }] },
+    });
+    const { onRun } = setup(base, [astra], catalog);
+    const panel = await openPicker();
+    fireEvent.click(within(panel).getByRole("option", { name: /GPT-6.3-Astra, low effort/ }));
+    const current = within(panel).getByRole("region", { name: "Current" });
+    const slider = within(current).getByRole("slider", { name: "Effort" });
+    expect(slider.getAttribute("aria-valuetext")).toBe("low");
+    // After capture, move and up target the track. Model a remote release
+    // with a stale coordinate to its left, without a drag back to Low.
+    vi.spyOn(slider, "getBoundingClientRect").mockReturnValue(new DOMRect(100, 0, 300, 35));
+    const start = label
+      ? within(current).getByText(press, { selector: ".stepped-bar__tick" })
+      : slider.querySelector(`[data-effort="${press}"]`)!;
+    fireEvent.pointerDown(start, { button: 0, pointerId: 1, clientX: drag ? 175 : 225 });
+    if (drag) fireEvent.pointerMove(slider, { pointerId: 1, buttons: 1, clientX: 225 });
+    expect(current.querySelector(".model-settings__label-value")?.textContent).toBe("high");
+    fireEvent.pointerUp(slider, { button: 0, pointerId: 1, clientX: label ? 225 : 0 });
+    expect(slider.getAttribute("aria-valuetext")).toBe("high");
+    expect(screen.getByTestId("todo-dispatch-model").getAttribute("data-effort")).toBe("high");
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    fireEvent.click(screen.getByRole("button", { name: "Start thread" }));
+    expect(onRun).toHaveBeenCalledWith(base, expect.objectContaining({
+      modelSettings: { ...astra, reasoningEffort: "high" },
+    }));
+  });
+
   it("uses per-thread memory ahead of a suggestion and offers Use suggestion", async () => {
     setup({ ...base, action: { type: "start_thread", prompt: "Go", reasoningEffort: "xhigh" },
       dispatchDefaults: { thread, lastDispatch: codex } });
