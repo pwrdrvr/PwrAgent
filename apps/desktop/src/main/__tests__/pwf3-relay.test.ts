@@ -41,9 +41,9 @@ function fixture(routed = true) {
     direct: () => session, full: () => true, upstream: () => true, clear,
   });
   const id = 0x40000002;
-  const open = (target: string) => relay.handle(session, {
-    lane: 2, flags: 0, streamId: 1, frameType: 1, payload: encodeCbor(tuple("relay.pty", 5000, tuple(id), undefined, tuple(target, ["B", "A", "C"], 64))),
-  }, signal.signal);
+  const open = (target: string, rpc = signal.signal, stream = id) => relay.handle(session, {
+    lane: 2, flags: 0, streamId: 1, frameType: 1, payload: encodeCbor(tuple("relay.pty", 5000, tuple(stream), undefined, tuple(target, ["B", "A", "C"], 64))),
+  }, rpc);
   const data = (frameType: number) => relay.forward(session, {
     lane: 4, flags: 0, streamId: id, frameType, payload: Buffer.alloc(0),
   });
@@ -68,16 +68,37 @@ it.each(["directory first", "request first"])("binds once after both sides have 
   disconnect();
 });
 
-it.each(["revoke", "disconnect", "reset"])("does not admit a waiting PTY after %s", async reason => {
-  const { open, send, data, announce, revoke, disconnect } = fixture(false);
-  const pending = open("D");
+it.each(["revoke", "disconnect", "reset", "cancel", "reset during refresh"])("does not admit a waiting PTY after %s", async reason => {
+  const { open, send, data, announce, revoke, disconnect, cleanup, id } = fixture(false);
+  const rpc = new AbortController();
+  const pending = open("D", rpc.signal);
   if (reason === "revoke") revoke();
   if (reason === "disconnect") disconnect();
   if (reason === "reset") await data(6);
+  if (reason === "cancel") rpc.abort();
   announce();
+  if (reason === "reset during refresh") await data(6);
   await pending;
+  expect(cleanup.retireRelayStream).toHaveBeenCalledExactlyOnceWith(id);
   expect(send.mock.calls.some(([frame]) => frame.frameType === 2)).toBe(false);
   expect(await data(1)).toBeUndefined();
+  disconnect();
+});
+
+it("counts waiting PTYs against the session's relay limit and releases them on cancellation", async () => {
+  const { open, send, announce, disconnect, id } = fixture(false);
+  const rpc = new AbortController();
+  const pending = Array.from({ length: 64 }, (_, i) => open("D", rpc.signal, id + 2 * i));
+  await open("D", rpc.signal, id + 128);
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(decodeWireError(send.mock.calls[0][0].payload)).toMatchObject({
+    ok: true, value: { code: WireErrorCode.ERR_OVERLOADED_BUSY },
+  });
+  rpc.abort();
+  await Promise.all(pending);
+  announce();
+  await open("D", undefined, id + 130);
+  expect(send.mock.calls.at(-1)?.[0].frameType).toBe(2);
   disconnect();
 });
 
