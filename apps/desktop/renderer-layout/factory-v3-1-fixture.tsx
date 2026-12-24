@@ -49,11 +49,19 @@ const LINEAR_PROJECT_NAMES = [
   "Kestrel", "Lumen", "Mesa", "Nimbus", "Onyx", "Pylon", "Quill", "Rgit", "Sable", "Tern", "Umber",
   "Vesper", "Willow", "Xenon", "Yarrow", "Zephyr", "Alder", "Basalt", "Cobalt", "Delta", "Ember",
 ];
-// "held" keeps the Linear and Jira scope lists loading until the spec calls `releaseScopeOptions`.
-let releaseScopeOptions: () => void = () => undefined;
-const scopeOptionsReady = params.get("scopeOptions") === "held"
-  ? new Promise<void>((resolve) => { releaseScopeOptions = resolve; })
-  : Promise.resolve();
+// "held" keeps the Linear and Jira scope lists loading until the spec settles them.
+let settleScopeOptions: (outcome: "loaded" | "failed") => void = () => undefined;
+const scopeOptionsSettled = params.get("scopeOptions") === "held"
+  ? new Promise<"loaded" | "failed">((resolve) => { settleScopeOptions = resolve; })
+  : Promise.resolve("loaded" as const);
+async function readScopeOptions<T>(options: T): Promise<T> {
+  if (await scopeOptionsSettled === "failed") throw new Error("Scope lists unavailable");
+  return options;
+}
+// The saved scope has names wider than the pickers' minimum size.
+const longScopeNames = params.get("longScopeNames") === "1";
+const LONG_LINEAR_PROJECT = { id: "long-project", name: "Aster Platform Reliability", identifier: "AST-LONG" };
+const LONG_ATLASSIAN_SITE = { id: "c-long", site: "acme-global-operations.atlassian.net", name: "Acme Global Operations" };
 const selectedLinearProject = new Map<string, string | null>();
 // A machine with Atlassian Rovo MCP configured; without it the fixture shows no Jira at all.
 const atlassianFixture = params.get("atlassian") === "1";
@@ -687,10 +695,11 @@ const api: Partial<DesktopApi> = {
     }
     return existing;
   }) as DesktopApi["factoryAutopilot"],
-  readFactoryLinearScopeOptions: linearScopeFixture ? async (teamKey) => scopeOptionsReady.then(() => teamKey
+  readFactoryLinearScopeOptions: linearScopeFixture ? (teamKey) => readScopeOptions(teamKey
     ? {
       projects: manyLinearProjects
         ? [
+          ...(longScopeNames ? [LONG_LINEAR_PROJECT] : []),
           { id: "aster-project", name: "Aster Web", identifier: "AST-WEB" },
           ...LINEAR_PROJECT_NAMES.map((name, index) => ({
             id: index === 0 ? "archive-project" : `project-${index}`,
@@ -702,7 +711,7 @@ const api: Partial<DesktopApi> = {
     }
     : { teams: [{ key: "AST", name: "Aster Engineering" }] })
     : undefined,
-  readFactoryAtlassianScopeOptions: atlassianFixture ? async (site) => scopeOptionsReady.then(() => site
+  readFactoryAtlassianScopeOptions: atlassianFixture ? (site) => readScopeOptions(site
     ? {
       projects: site === "acme-ops.atlassian.net"
         ? [{ key: "OPS", name: "Operations" }]
@@ -712,12 +721,16 @@ const api: Partial<DesktopApi> = {
       sites: [
         { id: "c-acme", site: "acme.atlassian.net", name: "Acme" },
         { id: "c-ops", site: "acme-ops.atlassian.net", name: "Acme Operations" },
+        ...(longScopeNames ? [LONG_ATLASSIAN_SITE] : []),
       ],
     })
     : undefined,
   factoryDeliveryLoop: async (req) => {
     if (atlassianFixture) {
-      const scope = selectedAtlassianScope.get(req.projectKey) ?? { site: "acme.atlassian.net", project: "ACME" };
+      const scope = selectedAtlassianScope.get(req.projectKey) ?? {
+        site: longScopeNames ? LONG_ATLASSIAN_SITE.site : "acme.atlassian.net",
+        project: "ACME",
+      };
       if (req.action === "set_atlassian_scope") {
         if (req.atlassianSite !== undefined) scope.site = req.atlassianSite;
         if (req.atlassianProjectKey !== undefined) scope.project = req.atlassianProjectKey;
@@ -757,7 +770,7 @@ const api: Partial<DesktopApi> = {
         liveExecutionAvailable: true,
         config: {
           ...defaultFactoryDeliveryLoopConfig(req.projectKey, { linearTeamKey: "AST" }),
-          linearProjectId: selectedLinearProject.get(req.projectKey),
+          linearProjectId: selectedLinearProject.get(req.projectKey) ?? (longScopeNames ? LONG_LINEAR_PROJECT.id : undefined),
           enrolled: true,
           mode: "live",
           enabledTrackers: ["local", "linear"],
@@ -911,8 +924,8 @@ export type FactoryFaultInjectionKind =
 
 export interface FactoryInvariantsHandle {
   waitSettled: () => Promise<void>;
-  /** Let the scope lists held by `scopeOptions=held` arrive. */
-  releaseScopeOptions: () => void;
+  /** End the reads held by `scopeOptions=held`. */
+  settleScopeOptions: (outcome: "loaded" | "failed") => void;
   setTheme: (nextTheme: "dark" | "light") => Promise<void>;
   reset: (nextTheme?: "dark" | "light") => Promise<void>;
   injectFault: (fault: FactoryFaultInjectionKind) => Promise<void>;
@@ -1039,7 +1052,7 @@ function renderFactory() {
 
 host.factoryInvariants = {
   waitSettled,
-  releaseScopeOptions: () => releaseScopeOptions(),
+  settleScopeOptions: (outcome) => settleScopeOptions(outcome),
   async setTheme(nextTheme) {
     document.documentElement.setAttribute("data-theme", nextTheme);
     await waitSettled();

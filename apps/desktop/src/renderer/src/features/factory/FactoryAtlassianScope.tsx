@@ -49,14 +49,8 @@ export function atlassianScopeChanges(
   };
 }
 
-/** The lists, plus which of them is still being read rather than empty or failed. */
-type AtlassianScopePickerOptions = FactoryAtlassianScopeOptions & {
-  loadingSites?: boolean;
-  loadingProjects?: boolean;
-};
-
 type ScopeReader = (site?: string) => Promise<FactoryAtlassianScopeOptions>;
-const EMPTY_OPTIONS: AtlassianScopePickerOptions = {};
+const EMPTY_OPTIONS: FactoryAtlassianScopeOptions = {};
 
 /**
  * Site and project lists for the pickers. A failed read leaves the lists
@@ -67,17 +61,17 @@ export function useAtlassianScopeOptions(
   enabled: boolean,
   site: string | null,
   readOptions?: ScopeReader,
-): AtlassianScopePickerOptions {
+): FactoryAtlassianScopeOptions {
   const read = readOptions ?? getDesktopApi()?.readFactoryAtlassianScopeOptions;
-  const [siteList, setSiteList] = useState<Pick<FactoryAtlassianScopeOptions, "sites">>();
+  const [sites, setSites] = useState<FactoryAtlassianScopeOptions["sites"]>();
   const [siteOptions, setSiteOptions] = useState<{ site: string; options: FactoryAtlassianScopeOptions }>();
 
   useEffect(() => {
     if (!enabled || !read) return;
     let current = true;
     void read().then(
-      (result) => { if (current) setSiteList({ sites: result.sites }); },
-      () => { if (current) setSiteList({}); },
+      (result) => { if (current) setSites(result.sites); },
+      () => { if (current) setSites(undefined); },
     );
     return () => { current = false; };
   }, [enabled, read]);
@@ -95,11 +89,9 @@ export function useAtlassianScopeOptions(
   if (!enabled) return EMPTY_OPTIONS;
   const selected = siteOptions?.site === site ? siteOptions.options : undefined;
   return {
-    ...(siteList?.sites ? { sites: siteList.sites } : {}),
+    ...(sites ? { sites } : {}),
     ...(selected?.projects ? { projects: selected.projects } : {}),
     ...(selected?.confluenceSpaces ? { confluenceSpaces: selected.confluenceSpaces } : {}),
-    ...(read && !siteList ? { loadingSites: true } : {}),
-    ...(read && site && !selected ? { loadingProjects: true } : {}),
   };
 }
 
@@ -110,7 +102,7 @@ function sameSite(value: string, option: { id: string; site: string }): boolean 
 
 export function FactoryAtlassianScopeFields(props: {
   selection: AtlassianScopeSelection;
-  options: AtlassianScopePickerOptions;
+  options: FactoryAtlassianScopeOptions;
   onChange: (scope: AtlassianScopeSelection) => void;
   disabled?: boolean;
   projectTriggerRef?: Ref<HTMLButtonElement>;
@@ -154,7 +146,7 @@ export function FactoryAtlassianScopeFields(props: {
           onChange={changeSite} valueTooltip />
       ) : (
         <ScopeInput label="Atlassian site" placeholder="example.atlassian.net" value={atlassianSite}
-          maxLength={255} loading={options.loadingSites} disabled={disabled} onCommit={changeSite} />
+          maxLength={255} disabled={disabled} onCommit={changeSite} />
       )}
       {atlassianSite ? (
         <>
@@ -165,7 +157,7 @@ export function FactoryAtlassianScopeFields(props: {
               options={projectOptions} disabled={disabled} onChange={changeProject} valueTooltip />
           ) : (
             <ScopeInput label="Jira project" placeholder="Project key" value={atlassianProjectKey}
-              maxLength={64} loading={options.loadingProjects} disabled={disabled} onCommit={changeProject} />
+              maxLength={64} disabled={disabled} onCommit={changeProject} />
           )}
         </>
       ) : null}
@@ -173,21 +165,16 @@ export function FactoryAtlassianScopeFields(props: {
   );
 }
 
-function ScopeInput({ label, placeholder, value, maxLength, loading, disabled, onCommit }: {
+function ScopeInput({ label, placeholder, value, maxLength, disabled, onCommit }: {
   label: string;
   placeholder: string;
   value: string | null;
   maxLength: number;
-  loading?: boolean;
   disabled?: boolean;
   onCommit: (value: string) => void;
 }) {
   return (
-    <input key={value} type="text"
-      className={[
-        "factory-linear-scope__input factory-atlassian-scope__input factory-mono",
-        loading ? "factory-linear-scope__input--loading" : undefined,
-      ].filter(Boolean).join(" ")}
+    <input key={value} type="text" className="factory-linear-scope__input factory-mono"
       aria-label={label} placeholder={placeholder} defaultValue={value ?? ""} disabled={disabled}
       maxLength={maxLength}
       onBlur={(event) => onCommit(event.currentTarget.value)}
