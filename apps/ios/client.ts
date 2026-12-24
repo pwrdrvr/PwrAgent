@@ -2795,6 +2795,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     ? sanitizeMachineDisplayName(selected.machine, { instanceId: remote }) ?? FALLBACK_REMOTE_MACHINE_LABEL
     : undefined;
   const named = () => remote ? activeDashboard?.machineName(host, remote) ?? fallbackMachine! : displayName(host);
+  // A computer's own words for a refusal, without instance IDs.
+  const reasonIn = (error: unknown) => error instanceof ReadError && error.detail
+    ? sanitizeUserVisibleErrorText(error.detail, id => activeDashboard?.machineName(host, id)) : undefined;
   // The list learns owner access first. Every call is still authorized by
   // the gateway and the owner, so a stale value never permits anything.
   let access = remote ? activeDashboard?.remote(host, remote)?.access : undefined;
@@ -3155,8 +3158,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       // refusal can also arrive after that owner accepted the turn.
       if (remote && accessDenied(error)) refused = true;
       // A reason for the images means the computer never took the turn.
-      if (submit && item.images && error instanceof ReadError && error.detail && !signal.aborted
-        && await returned(item, () => line("fail", "alert", error.detail! + " Nothing was sent.")).catch(() => { storageFailure(); return false; })) return;
+      const reason = reasonIn(error);
+      if (submit && item.images && reason && !signal.aborted
+        && await returned(item, () => line("fail", "alert", reason + " Nothing was sent.")).catch(() => { storageFailure(); return false; })) return;
       if (!signal.aborted && viewer && (viewer.scopes & 7) === 7) showPending();
     } finally {
       submitting = false;
@@ -3203,7 +3207,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       } catch (error) {
         if (signal.aborted) return;
         if (stop.signal.aborted) line(undefined, "alert", "Stopped. Nothing was sent.");
-        else line("fail", "alert", (error instanceof ReadError && error.detail || why)
+        else line("fail", "alert", (reasonIn(error) || why)
           + " Nothing was sent, and your draft is still here.");
         return;
       } finally {

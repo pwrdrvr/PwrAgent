@@ -3,9 +3,10 @@ import { readFileSync } from "node:fs";
 import { JSDOM } from "jsdom";
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { phoneOptions } from "../packages/federation/src/pwf3-transport/connect-host";
+import { WireErrorCode } from "../packages/shared/src/contracts/pwf3";
 import { tuple } from "../packages/federation/src/pwf3-navigation/wire";
 import { Session } from "../packages/federation/src/pwf3-transport/session";
-import { ConnectImages } from "../apps/desktop/src/main/federation/connect-images";
+import { ConnectImages, ImageRefusal } from "../apps/desktop/src/main/federation/connect-images";
 import { phoneIdentity } from "../apps/desktop/src/main/__tests__/helpers/connect-phone";
 import { gatewayId, link, topology } from "../apps/desktop/src/main/__tests__/helpers/connect-topology";
 
@@ -525,6 +526,23 @@ it("does not repeat a turn whose answer was lost, and then deletes its files", a
   expect(net.studio.turns).toEqual([{ thread: "same", text: "", images: [1, 2] }]);
   expect(page.shots(composer)).toEqual([]);
   await vi.waitFor(() => expect(net.files.size).toBe(0));
+});
+
+it.each(["put", "stage"])("never shows an instance ID from a refusal by %s", async step => {
+  const net = await network();
+  const page = await launch(net);
+  const editor = await page.thread("same on " + gatewayId);
+  page.paste(editor, { files: [png(1)] });
+  await page.ready(composer, 1);
+  const refuse = vi.spyOn(ConnectImages.prototype, step).mockImplementation(() => {
+    throw new ImageRefusal(WireErrorCode.ERR_INVALID_REQUEST, "pwr_00000000-0000-4000-8000-0000000000ff is full.");
+  });
+  onTestFinished(() => { refuse.mockRestore(); });
+  page.$("#send").click();
+  await said(page, "Unknown computer is full. Nothing was sent");
+  expect(page.$("#receipt").textContent).not.toContain("pwr_");
+  expect(net.studio.turns).toEqual([]);
+  await page.ready(composer, 1);
 });
 
 it("restores the draft when the computer refuses the turn itself", async () => {
