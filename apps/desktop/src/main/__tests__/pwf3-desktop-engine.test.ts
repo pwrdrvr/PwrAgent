@@ -1,3 +1,4 @@
+import { declareNativeThreadService, leaseNativeThreadService, listNativeThreadServices } from "../federation/pwf3-desktop-remote-services";
 import { entrySegments, installImages } from "../federation/pwf3-history-entry";
 import type { AppServerReadThreadResponse } from "@pwragent/shared/contracts/normalized-app-server";
 import { localEngine, ownerCapabilities } from "../app-server/owner-capabilities";
@@ -10,9 +11,6 @@ import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
-import type { FederationRequestEnvelope } from "@pwragent/shared/contracts/federation";
-import { FederationRouter } from "@pwragent/federation/federation-router";
-import { THREAD_HANDOFF_METHODS } from "@pwragent/federation/thread-instance-handoff-service";
 import { FederationRpcEndpoint } from "@pwragent/federation/federation-rpc";
 import * as navigation from "../app-server/navigation-query-source";
 import { Pwf3GrantScope, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
@@ -28,6 +26,7 @@ import { pullDesktopMarkdown } from "../federation/federation-file-pull";
 import { snapshotPwf3Telemetry } from "../federation/pwf3-telemetry";
 import { ThreadOrigins } from "../federation/pwf3-thread-origins";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
+import { revision } from "../federation/pwf3-desktop-domain-adapter";
 import { network, legacyClient } from "./helpers/pwf3-desktop-network";
 import * as factoryStorage from "../storage/factory-admission-storage";
 import * as events from "../federation/pwf3-desktop-event-publisher";
@@ -404,8 +403,7 @@ it.each([false, true])("preserves typed desktop projections and lease identity (
   owner.permissions.filePull = false;
   await expect(backend.readDesktop({ tag: "files.recent", selector: { thread } })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
   expect(legacy).not.toHaveBeenCalled();
-  const { emissions, innerMethods } = snapshotPwf3Telemetry();
-  expect(innerMethods).toEqual({});
+  const { emissions } = snapshotPwf3Telemetry();
   for (const method of ["federation.envelope", "backend.readThread", "blob_chunk"]) expect(emissions[method]).toBeUndefined();
 });
 
@@ -536,7 +534,6 @@ it.each([false, true])("keeps reads, receipts and binary transfers native (gatew
     "thread.history", "search.content", "resource.prepare", "resource.open", "resource.commit"]));
   expect(legacy).not.toHaveBeenCalled();
   const telemetry = snapshotPwf3Telemetry();
-  expect(telemetry.innerMethods).toEqual({});
   expect(telemetry.sentBytes.lane5).toBeGreaterThan(bytes.length);
   expect(telemetry.receivedBytes.lane5).toBeGreaterThan(bytes.length);
   expect(telemetry.emissions["federation.envelope"]).toBeUndefined();
@@ -687,18 +684,21 @@ it("does not join a retiring read after the same gateway route is restored", asy
   expect(legacy).not.toHaveBeenCalled();
 });
 
-// A shape outside the native schema must reach the full owner operation
-// unchanged. Never turn an error from native dispatch into a second write.
+// Pricing and accounting reads execute natively over PWF3 without legacy fallback.
 it.each([
-  ["readThread", { ...thread, display: { kind: "pricing" } }],
+  ["readThread", { ...thread, display: { resource: "pricing" } }],
   ["readThread", { ...thread, includeEvaluation: true, includeAccounting: true }],
-] as const)("preserves owner semantics for %s %j", async (method, request) => {
-  const { backend, methods } = await network(true);
-  const marker = new Error("owner response");
-  const operation = vi.spyOn(FederationRemoteBackendClient.prototype, method).mockRejectedValue(marker);
+] as const)("serves rich %s %j natively over PWF3 without legacy fallback", async (method, request) => {
+  const { backend, methods, owner } = await network(true);
+  const operation = vi.spyOn(FederationRemoteBackendClient.prototype, method);
   onTestFinished(() => operation.mockRestore());
-  await expect(backend[method](request as never)).rejects.toBe(marker);
-  expect(operation).toHaveBeenCalledWith(request);
+  const result = await backend[method](request as never);
+  expect(result).toMatchObject({
+    ...thread,
+    pricing: await owner.desktop.overlay.readThreadPricing(thread),
+    ...("includeAccounting" in request && { toolAccounting: await owner.desktop.overlay.readThreadToolAccounting(thread) }),
+  });
+  expect(operation).not.toHaveBeenCalled();
   expect(methods).not.toContain("command.dispatch");
 });
 
@@ -778,89 +778,13 @@ it.each([false, true])("fences full-peer creations after the originating grant n
   expect(legacy).not.toHaveBeenCalled();
 });
 
-async function deliveredRequest({ owner, last }: Awaited<ReturnType<typeof network>>, method: string, params: object) {
-  const delivered = Promise.withResolvers<FederationRequestEnvelope>();
-  owner.receiveEnvelope.mockImplementationOnce(envelope => {
-    if (envelope.kind === "request") delivered.resolve(envelope);
-    else delivered.reject(new Error("Expected request"));
-  });
-  last.transport.sendEnvelope({
-    kind: "request", method, protocolVersion: 1, id: method, sourceInstanceId: "viewer",
-    targetInstanceId: "owner", createdAt: Date.now(), params,
-  });
-  return delivered.promise;
-}
-
-it("rejects a held envelope after replacing its receiving session with another full session", async () => {
-  const graph = await network(false);
-  const { owner, last, reconnect } = graph;
-  const held = await deliveredRequest(graph, "backend.startThread", { backend: "codex" });
-  last.client.close();
-  last.server.close();
-  const fresh = await deliveredRequest({ ...graph, last: await reconnect() }, held.method, held.params as object);
-  expect(owner.engine.authorizeEnvelope(fresh, "viewer", "turn_control")).toBeTypeOf("function");
-  expect(() => owner.engine.authorizeEnvelope(held, "viewer", "turn_control")).toThrow("Invalid request session");
-});
-
-it("checks compatibility handoff sources before dispatch and retains a restricted import across reload", async () => {
-  const graph = await network(false);
-  const { owner, last, root } = graph;
-  last.pin.scopes = last.server.receiveScopes & ~Pwf3GrantScope.SCOPE_THREAD_OPERATE;
-  last.server.refresh();
-  const router = new FederationRouter({
-    localInstanceId: "owner", authorizeRequest: owner.engine.authorizeEnvelope,
-    methodCapabilities: { [THREAD_HANDOFF_METHODS.send]: "thread_handoff", [THREAD_HANDOFF_METHODS.import]: "thread_handoff" },
-  });
-  router.registerConnection({ peerId: "viewer", capabilities: ["thread_handoff"], sendEnvelope() {} });
-  const send = vi.fn();
-  const receive = vi.fn(() => ({ backend: "claude", threadId: "imported" }));
-  router.registerHandler(THREAD_HANDOFF_METHODS.send, send);
-  router.registerHandler(THREAD_HANDOFF_METHODS.import, receive);
-  const route = async (method: string, params: object) => router.routeEnvelope({
-    envelope: await deliveredRequest(graph, method, params), sourcePeerId: "viewer",
-  });
-  await expect(route(THREAD_HANDOFF_METHODS.send, { sourceBackend: "claude", sourceThreadId: "t" }))
-    .resolves.toMatchObject({ status: "rejected", message: "Thread origin mismatch" });
-  expect(send).not.toHaveBeenCalled();
-  await expect(route(THREAD_HANDOFF_METHODS.send, { sourceBackend: "codex", sourceThreadId: "t" }))
-    .resolves.toMatchObject({ status: "handled" });
-  expect(send).toHaveBeenCalledOnce();
-  await expect(route(THREAD_HANDOFF_METHODS.import, { handoffId: "incoming" })).resolves.toMatchObject({ status: "handled" });
-  expect(receive).toHaveBeenCalledOnce();
-  const recovered = new ThreadOrigins(join(root, "owner"));
-  expect(recovered.get("claude", "imported")).toBe("viewer");
-  expect(recovered.get("codex", "imported")).toBeUndefined();
-});
-
-it.each([false, true])("matches native and compatibility creation with verified inheritance %s", async inherited => {
-  const { owner, last, backend, legacy, root } = await network(true);
+it.each([false, true])("persists native creation with verified inheritance %s", async inherited => {
+  const { owner, backend, legacy, root } = await network(true);
   if (inherited) owner.inheritedOrigin.mockImplementation((actor, via) => via === "gateway" ? actor : undefined);
-  const request = {
-    kind: "request" as const, method: "backend.startThread", protocolVersion: 1, id: "start",
-    sourceInstanceId: "viewer", targetInstanceId: "owner", createdAt: Date.now(), params: { backend: "codex" },
-  };
-  // Standalone legacy has no PWF3 session, even with a matching peer ID.
-  expect(owner.engine.authorizeEnvelope(request, "gateway", "turn_control")).toBeUndefined();
-  const delivered = Promise.withResolvers<void>();
-  owner.receiveEnvelope.mockImplementationOnce(envelope => {
-    try {
-      if (envelope.kind !== "request") throw new Error("Expected request");
-      const complete = owner.engine.authorizeEnvelope(envelope, "gateway", "turn_control");
-      if (typeof complete !== "function") throw new Error("Expected a creation completion");
-      complete({ backend: "codex", threadId: "compatibility" });
-      delivered.resolve();
-    } catch (error) {
-      delivered.reject(error);
-    }
-  });
-  last.transport.sendEnvelope(request);
-  await delivered.promise;
-  expect(legacy).not.toHaveBeenCalled();
   await backend.startThread({ backend: "codex" });
   const recovered = new ThreadOrigins(join(root, "owner"));
-  for (const id of ["compatibility", "created"]) {
-    expect(recovered.get("codex", id)).toBe(inherited ? "viewer" : undefined);
-  }
+  expect(recovered.get("codex", "created")).toBe(inherited ? "viewer" : undefined);
+  expect(legacy).not.toHaveBeenCalled();
 });
 
 it.each([false, true])("keeps conditional rename and inherited Token Miser native (gateway %s)", async routed => {
@@ -1356,16 +1280,16 @@ it.each([false, true])("attributes the started turn when start beats a queued AC
   expect(owner.turnViewers.viewers({ ...thread, turnId: "early" })).toEqual(["viewer"]);
 });
 
-it.each(["résumé.pdf", "a".repeat(161)])("preserves nonportable file name %s inline on v3", async name => {
+it.each(["résumé.pdf", "a".repeat(161)])("preserves display name %s independently of native staging paths", async name => {
   const graph = await network(false);
-  const { rpc, capabilities } = legacyClient(graph, true);
+  const { rpc, capabilities } = legacyClient(graph);
   capabilities.push("durable_turn_requests_v1", "turn_input_blobs");
   const backend = new DesktopRemoteBackend(() => graph.viewer.engine.client("owner"), () => [], rpc);
   const submission = durableFile(bytes, name);
   const receipt = await backend.submitTurnRequest(submission);
   expect(receipt.payloadHash).toBe(submission.clientRequest.payloadHash);
   expect(await backend.getTurnRequest({ ...thread, id: receipt.id })).toEqual(receipt);
-  expect(graph.methods).not.toContain("resource.prepare");
+  expect(graph.methods).toContain("resource.prepare");
   expect(graph.submitTurn).toHaveBeenCalledOnce();
   expect(graph.submitTurn.mock.calls[0]![0].input).toEqual(submission.request.input);
 });
@@ -1428,9 +1352,9 @@ it.each([false, true])("shares one durable attachment upload, claim and receipt 
   expect(legacy).not.toHaveBeenCalled();
 });
 
-it.each([false, true])("preserves V1 inline identity across compatibility and native retries (embedded %s)", async embedded => {
+it("preserves V1 inline identity across standalone and native retries", async () => {
   const graph = await network(false);
-  const { engine, capabilities } = legacyClient(graph, embedded);
+  const { engine, capabilities } = legacyClient(graph);
   capabilities.push("durable_turn_requests_v1", "turn_input_blobs");
   const submission = durableFile();
   const receipt = await engine.submitTurnRequest(submission);
@@ -1545,17 +1469,12 @@ it("recovers an admitted durable file after the viewer link drops without resubm
   expect(legacy).not.toHaveBeenCalled();
 });
 
-it("negotiates the old inline file representation with a THREADS_CORE v2 owner before upload", async () => {
-  const graph = await network(false, false, undefined, undefined, 2);
-  const { rpc, capabilities } = legacyClient(graph, true);
-  capabilities.push("durable_turn_requests_v1");
-  const backend = new DesktopRemoteBackend(() => graph.viewer.engine.client("owner"), () => [], rpc);
-  const submission = durableFile();
-  const result = await backend.submitTurnRequest(submission);
-  expect(await backend.getTurnRequest({ ...thread, id: result.id })).toEqual(result);
-  expect(graph.methods).not.toContain("resource.prepare");
-  expect(graph.submitTurn).toHaveBeenCalledOnce();
-  expect(graph.submitTurn.mock.calls[0]![0].input).toEqual(submission.request.input);
+it("refuses an older direct link before staging a durable attachment", async () => {
+  const { backend, methods, legacy, submitTurn } = await network(false, false, undefined, undefined, 2);
+  await expect(backend.submitTurnRequest(durableFile())).rejects.toMatchObject({ code: E.ERR_PROFILE_UNSUPPORTED });
+  expect(methods).not.toContain("resource.prepare");
+  expect(submitTurn).not.toHaveBeenCalled();
+  expect(legacy).not.toHaveBeenCalled();
 });
 
 it("refuses an older downstream link before staging on a v3 gateway", async () => {
@@ -1645,7 +1564,7 @@ it.each([false, true])("reads rich and turnless history once, retaining parent i
   expect(legacy).not.toHaveBeenCalled();
 });
 
-it.each(["claude", "acp:test"] as const)("keeps %s inline images through a single compatibility read", async backend => {
+it.each(["claude", "acp:test"] as const)("hydrates %s inline images from native raw resources after one owner read", async backend => {
   const graph = await network(false);
   const { owner, methods } = graph;
   const request = { ...thread, backend };
@@ -1658,30 +1577,31 @@ it.each(["claude", "acp:test"] as const)("keeps %s inline images through a singl
     ...request, fetchedAt: 0, replay: { entries, messages: [message], pagination: { supportsPagination: false, hasPreviousPage: false } },
   });
   Object.assign(owner.desktop.backend, { readThread: (input: typeof request) => readThreadForPeer(owner.desktop.registry, input) });
-  const { rpc, capabilities } = legacyClient(graph, true);
+  const { rpc, capabilities } = legacyClient(graph);
   capabilities.push("thread_detail");
   const viewer = new DesktopRemoteBackend(() => graph.client, () => [], rpc);
   const page = await viewer.readThread(request);
   expect(page.replay.entries).toMatchObject([{ ...message, parts: [{ type: "image", width: 1, height: 1 }] }, entries[1]]);
   const part = page.replay.messages[0]?.parts?.[0];
   if (part?.type !== "image") throw new Error("Missing image");
-  const { readTranscriptImageProtocolRequest } = await import("../transcript-images");
-  expect(await readTranscriptImageProtocolRequest(part.url)).toMatchObject({ dataBase64 });
+  expect(part.url).toBe(image.url);
   expect(read).toHaveBeenCalledOnce();
-  expect(methods).not.toContain("thread.history");
+  expect(methods.filter(method => method === "thread.history")).toHaveLength(1);
+  expect(methods).toContain("resource.prepare");
+  expect(methods).not.toContain("federation.envelope");
 });
 
-it("chooses compatibility before asking a portable-only owner for rich history", async () => {
+it("refuses rich history on a portable-only owner before dispatch", async () => {
   const { backend, methods } = await network(false, false, undefined, undefined, 3);
   const compat = vi.spyOn(FederationRemoteBackendClient.prototype, "readThread").mockResolvedValue({} as never);
   onTestFinished(() => compat.mockRestore());
-  await backend.readThread(thread);
-  await backend.protocolEngine().history(thread);
+  await expect(backend.readThread(thread)).rejects.toMatchObject({ code: E.ERR_PROFILE_UNSUPPORTED });
+  await expect(backend.protocolEngine().history(thread)).rejects.toMatchObject({ code: E.ERR_PROFILE_UNSUPPORTED });
   expect(methods).not.toContain("thread.history");
-  expect(compat).toHaveBeenCalledTimes(2);
+  expect(compat).not.toHaveBeenCalled();
 });
 
-it.each([false, true])("matches owner, compatibility and native history through viewer conversion (embedded %s)", async embedded => {
+it("matches owner, standalone and native history through viewer conversion", async () => {
   const graph = await network(false);
   const { owner } = graph;
   const { registry } = owner.desktop;
@@ -1706,7 +1626,7 @@ it.each([false, true])("matches owner, compatibility and native history through 
     return result;
   };
   const hydrate = vi.fn(hydrateOrigins);
-  const { engine, capabilities, rpc } = legacyClient(graph, embedded, hydrate);
+  const { engine, capabilities, rpc } = legacyClient(graph, hydrate);
   const backend = new DesktopRemoteBackend(() => graph.client, () => [], rpc, hydrate);
   capabilities.push("thread_detail");
   const request = { ...thread, limit: 20 };
@@ -1832,4 +1752,125 @@ it("rejects noncanonical slot names even when they coerce to an existing index",
   expect(() => installImages({ id: "m", type: "message", text: "", role: "assistant",
     parts: [{ type: "image", url: "00" }] }, new Map([[0, "data:image/png;base64,eA=="]])))
     .toThrow(expect.objectContaining({ code: E.ERR_PROTOCOL_VIOLATION }));
+});
+
+it.each([false, true])("declares a thread link through the owner before leasing it (routed %s)", async routed => {
+  const { owner, client, legacy, viewer, gateway } = await network(routed);
+  for (const node of [owner, viewer, gateway]) node?.caps.push("service_forward_v2");
+  const server = createServer().listen(0, "127.0.0.1");
+  onTestFinished(() => { server.close(); });
+  await once(server, "listening");
+  const { port } = server.address() as AddressInfo;
+  const declare = vi.spyOn(owner.services, "declareLink");
+  const input = { ...thread, port, protocol: "http", host: "localhost" } as const;
+  await expect(declareNativeThreadService(client, input, 5000)).rejects.toThrow();
+  expect(declare).not.toHaveBeenCalled();
+  owner.permissions.portForwarding = true;
+  if (gateway) {
+    await expect(declareNativeThreadService(client, input, 5000)).rejects.toThrow();
+    expect(declare).not.toHaveBeenCalled();
+    gateway.permissions.portForwarding = true;
+  }
+  const service = await declareNativeThreadService(client, input, 5000);
+  expect(await listNativeThreadServices(client, thread)).toEqual([service]);
+  expect(declare).toHaveBeenCalledWith(input, expect.any(Function));
+  expect(service).toEqual((await owner.services.list(thread))[0]);
+  const lease = await leaseNativeThreadService(client, service.serviceId, port);
+  expect(lease.port).toBe(port);
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("captures shutdown and update before following native lifecycle changes (routed %s)", async routed => {
+  const { client, owner, legacy } = await network(routed, false, undefined, undefined, undefined, true);
+  const publisher = owner.engine.publisher;
+  const initial = { state: "running", progress: 0 } as const;
+  owner.desktop.adminHost = { shutdownState: async () => initial, updateState: async () => initial };
+  const install = vi.fn();
+  const failed = vi.fn();
+  const changed = vi.fn();
+  const subscriptions = (["shutdown", "update"] as const).map(topic =>
+    client.subscribeLifecycle(topic, install, changed, failed));
+  await Promise.all(subscriptions.map(sub => sub.resume()));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(install).toHaveBeenCalledTimes(2);
+  expect(install).toHaveBeenCalledWith(initial);
+  publisher.lifecycleChanged("shutdown", { state: "draining", progress: 0 });
+  publisher.lifecycleChanged("update", { state: "completed", progress: 100 });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(changed).toHaveBeenCalledWith({ state: "draining", progress: 0 });
+  expect(changed).toHaveBeenCalledWith({ state: "completed", progress: 100 });
+  expect(failed).not.toHaveBeenCalled();
+  expect(legacy).not.toHaveBeenCalled();
+  for (const sub of subscriptions) sub.suspend();
+});
+
+it.each([false, true])("accepts only a direct pinned peer's own role declaration and assignment (routed %s)", async routed => {
+  const { viewer, owner, legacy, client, last } = await network(routed, false, undefined, undefined, undefined, true);
+  const membership = vi.fn(async () => "contained" as const);
+  const peerPolicy = vi.fn(async () => true);
+  owner.desktop.adminHost = { membership, peerPolicy };
+  const direct = viewer.engine.peerRoles("owner");
+  if (routed) {
+    expect(direct).toBeUndefined();
+  } else {
+    expect(direct).toBeDefined();
+    const measured = await measureSqliteWrites(async () => {
+      expect(await direct!.declare("full")).toBe("contained");
+      await direct!.assign("contained");
+    });
+    expectSqliteWriteBudget({
+      scenario: "native-peer-role-exchange",
+      note: "One direct native membership declaration and one assignment with owner receipts",
+      writes: measured.writes,
+    });
+    expect(membership).toHaveBeenCalledWith({ peerId: "viewer", member: true, declaredRole: "full" }, "viewer");
+    expect(peerPolicy).toHaveBeenCalledWith(expect.objectContaining({ peerId: "viewer", assignedRole: "contained" }), "viewer");
+  }
+  await expect(client.command({
+    owner: "owner", tag: "admin.membership", target: { owner: "owner" }, requestId: "invalid-declaration",
+    createdAtMs: BigInt(Date.now()), payloadHash: new Uint8Array(32),
+    typedInput: { peerId: routed ? "viewer" : "another", member: true, declaredRole: "full" },
+  })).rejects.toThrow();
+  if (direct) {
+    // A different request ID cannot reuse the same sequence to undo a
+    // newer assignment, or transfer an assignment from another session.
+    for (const [sequence, binding] of [[1, last.client.sessionBindingId!], [2, Buffer.alloc(32)]] as const) {
+      const accepted = await client.dispatch({
+        tag: "admin.peerPolicy", target: { owner: "owner" }, requestId: "stale-" + sequence, createdAtMs: BigInt(Date.now()),
+        typedInput: { peerId: "viewer", role: last.client.role, sequence, assignedRole: "full",
+          revision: revision([binding, sequence, "full"]) },
+      }).then(receipt => receipt.outcome === "completed", () => false);
+      expect(accepted).toBe(false);
+    }
+    viewer.routes.set("owner", "gateway");
+    expect(viewer.engine.peerRoles("owner")).toBeUndefined();
+    await expect(direct.assign("full")).rejects.toThrow();
+    viewer.routes.set("owner", "owner");
+    last.disconnect();
+    await expect(direct.assign("full")).rejects.toThrow();
+    expect(peerPolicy).toHaveBeenCalledTimes(1);
+  }
+  expect(membership).toHaveBeenCalledTimes(routed ? 0 : 1);
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it("ignores a delayed role declaration reply after a direct peer reconnects", async () => {
+  const { viewer, owner, first, reconnect, legacy } = await network(false, false, undefined, undefined, undefined, true);
+  const membership = vi.fn().mockResolvedValueOnce("full").mockResolvedValueOnce("contained");
+  owner.desktop.adminHost = { membership };
+  const installed: string[] = [];
+  const declare = async () => {
+    const role = await viewer.engine.peerRoles("owner")!.declare("full");
+    if (role) installed.push(role);
+  };
+  const held = first.holdReply();
+  const pending = declare().catch(() => undefined);
+  const deliver = await held;
+  await reconnect();
+  await declare();
+  deliver();
+  await pending;
+  expect(installed).toEqual(["contained"]);
+  expect(membership).toHaveBeenCalledTimes(2);
+  expect(legacy).not.toHaveBeenCalled();
 });

@@ -180,7 +180,7 @@ export class FederationServices {
    * can forward it. The viewer names only the endpoint: this owner checks that
    * its thread named the port, before a probe could reveal what listens here.
    */
-  async declareLink(input: ServiceLinkDeclaration): Promise<ThreadService> {
+  async declareLink(input: ServiceLinkDeclaration, recheck?: () => void): Promise<ThreadService> {
     this.assertForwardingAllowed();
     const thread = serviceThread(input);
     const { port, protocol, host } = input;
@@ -199,6 +199,7 @@ export class FederationServices {
     for (const candidate of host === "localhost" ? ["127.0.0.1", "::1"] as const : [host]) candidates.add(candidate);
     let address: ThreadService["address"] | undefined;
     for (const candidate of candidates) {
+      recheck?.();
       if (await loopbackPortAnswers(candidate, port, LINK_PROBE_MS)) {
         address = candidate;
         break;
@@ -207,6 +208,7 @@ export class FederationServices {
     if (!address) throw new Error(`Nothing is listening on port ${port}. The server may have stopped.`);
     this.assertThread(await this.options.threadExists(thread));
     this.assertForwardingAllowed();
+    recheck?.();
     this.prune();
     // No await from here on: the agent, or another click, may have declared the
     // port meanwhile, and a link must not rename or withdraw that declaration.
@@ -229,13 +231,18 @@ export class FederationServices {
   }
 
   /** For a peer: end one of the thread's servers. */
-  async stopServer(threadInput: ServiceThread, serverId: string, port: number): Promise<void> {
+  async stopServer(threadInput: ServiceThread, serverId: string, port: number, recheck?: () => void): Promise<void> {
     this.assertForwardingAllowed();
     const thread = serviceThread(threadInput);
     this.assertThread(await this.options.threadExists(thread));
     this.assertForwardingAllowed();
     if (!this.options.servers) throw new Error("This machine cannot stop servers.");
-    await this.options.servers.stop(thread, id(serverId), port);
+    if (!recheck) return this.options.servers.stop(thread, id(serverId), port);
+    recheck();
+    await this.options.servers.stop(thread, id(serverId), port, () => {
+      this.assertForwardingAllowed();
+      recheck();
+    });
   }
 
   async list(threadInput: ServiceThread): Promise<ThreadService[]> {

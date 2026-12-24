@@ -266,18 +266,18 @@ export function registerOutpostSelfUpdate(
     requestRestart: () => void;
     restartDelayMs?: number;
   },
-): void {
+) {
   let updating = false;
   let restarting = false;
 
-  router.registerHandler(OUTPOST_SELF_UPDATE_METHOD, async (envelope, source): Promise<TriggerOutpostUpdateResponse> => {
+  async function update(origin: string, source: string | undefined, input: unknown): Promise<TriggerOutpostUpdateResponse> {
     const gateway = options.pinnedGatewayOnOutpost();
-    if (!gateway || source !== gateway || envelope.sourceInstanceId !== gateway) {
+    if (!gateway || source !== gateway || origin !== gateway) {
       throw new Error("Only this Outpost's enrolled gateway can update this Outpost.");
     }
 
-    const params = envelope.params && typeof envelope.params === "object"
-      ? envelope.params as { targetVersion?: unknown }
+    const params = input && typeof input === "object"
+      ? input as { targetVersion?: unknown }
       : {};
     const rawTarget = params.targetVersion === undefined ? "latest" : params.targetVersion;
     if (!isValidOutpostUpdateTargetVersion(rawTarget)) {
@@ -362,5 +362,8 @@ export function registerOutpostSelfUpdate(
     } finally {
       updating = false;
     }
-  });
+  }
+  router.registerHandler(OUTPOST_SELF_UPDATE_METHOD, (envelope, source) =>
+    update(envelope.sourceInstanceId, source, envelope.params));
+  return update;
 }

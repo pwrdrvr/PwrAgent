@@ -96,7 +96,8 @@ const sha256 = (data: Uint8Array) => Uint8Array.from(createHash("sha256").update
 const examples = vectors(codec, sha256);
 const fromHex = (s: string) => Uint8Array.from(Buffer.from(s, "hex"));
 const support = {
-  coreFeatureBits: PWF3_CORE_FEATURE_MASK, profiles: new Map(Object.values(ProfileId).map(k => [k, k === ProfileId.NAVIGATION ? 4 : k === ProfileId.CONNECT ? 8 : 2])),
+  coreFeatureBits: PWF3_CORE_FEATURE_MASK, profiles: new Map(Object.values(ProfileId).map(k =>
+    [k, k === ProfileId.NAVIGATION ? 4 : k === ProfileId.CONNECT ? 8 : k === ProfileId.THREADS_CORE ? 5 : k === ProfileId.REALTIME_TCP ? 3 : 2])),
 };
 const client = PeerRole.client;
 
@@ -433,6 +434,9 @@ function sample(d: Descriptor): DetCbor {
     case "pair": return [sample(d.first), sample(d.second)];
     case "union": return sample(d.variants[0]);
     case "tagged": return sample(d.cases[0][1]);
+    case "ref":
+      if (d.name === "decimal") return "1";
+      throw new Error(d.name);
     case "refine":
       return d.name === "backend" ? "codex" : sample(d.type);
     case "record": {
@@ -467,6 +471,11 @@ it("admits every registered variant, then denies missing profiles, grants and cl
     const missing = new Map(support.profiles);
     missing.delete(resolved.profileId);
     expect(authorize(missing, grant, responder), key).toBe(E.ERR_PROFILE_UNSUPPORTED);
+    for (const [id, version] of resolved.additionalProfiles) {
+      const narrow = new Map(support.profiles);
+      narrow.set(id, version - 1);
+      expect(authorize(narrow, grant, responder), key).toBe(E.ERR_PROFILE_UNSUPPORTED);
+    }
     const roundTrip = encodeValue(op.requestSchema, validatePwf3Request(op.method, wire));
     expect(hex(encodeCbor(roundTrip)), key).toBe(hex(encodeCbor(wire)));
     if (op.variant !== undefined) {

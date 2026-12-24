@@ -297,6 +297,10 @@ const dstActionArb: fc.Arbitrary<DstAction> = fc.oneof(
   { weight: 1, arbitrary: fc.constant({ kind: "reconnect" as const }) },
 );
 
+// Let the full promise chain settle without advancing the simulated clock
+// or dispatching a frame the schedule has not selected.
+const drainContinuations = () => new Promise<void>(resolve => setImmediate(resolve));
+
 async function replaySingleFlightScenario(actions: readonly DstAction[]): Promise<void> {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
   vi.setSystemTime(100_000);
@@ -347,7 +351,7 @@ async function replaySingleFlightScenario(actions: readonly DstAction[]): Promis
           state.settled = true;
           state.error = error instanceof Error ? error : new Error(String(error));
         });
-        for (let tick = 0; tick < 4; tick += 1) await Promise.resolve();
+        await drainContinuations();
       } else if (action.kind === "leave") {
         const existing = activeWatches.get(action.windowId);
         if (existing) {
@@ -366,12 +370,12 @@ async function replaySingleFlightScenario(actions: readonly DstAction[]): Promis
         await harness.transport.flushOneOutbound();
       } else if (action.kind === "deliverReply") {
         harness.transport.deliverOneReply();
-        for (let tick = 0; tick < 6; tick += 1) await Promise.resolve();
+        await drainContinuations();
       } else if (action.kind === "disconnect") {
         if (harness.transport.isConnected) {
           connectionEpoch += 1;
           harness.disconnectPeer();
-          for (let tick = 0; tick < 4; tick += 1) await Promise.resolve();
+          await drainContinuations();
         }
       } else if (action.kind === "reconnect") {
         if (!harness.transport.isConnected) {
@@ -405,7 +409,7 @@ async function replaySingleFlightScenario(actions: readonly DstAction[]): Promis
         guard += 1;
         await harness.transport.flushOneOutbound();
         harness.transport.deliverOneReply();
-        for (let tick = 0; tick < 6; tick += 1) await Promise.resolve();
+        await drainContinuations();
       }
       for (const watch of activeWatches.values()) {
         if (!watch.cancelled && watch.epoch === connectionEpoch) {
@@ -545,6 +549,13 @@ describe("Federation single-flight & slow-transport DST", () => {
     } finally {
       await harness.close();
     }
+  });
+
+  it("settles a watch during drain after an early delivery finds no reply", async () => {
+    await replaySingleFlightScenario([
+      { kind: "watch", windowId: 1, threadId: "t1" },
+      { kind: "deliverReply" },
+    ]);
   });
 
   it("reuses an already-dispatched wire request when another window asks for the same thread after the first viewer left (DST counterexample)", async () => {

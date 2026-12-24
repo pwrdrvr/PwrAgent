@@ -1,9 +1,10 @@
+import { dependency, dependencyMetadata, type dependencySelection } from "@pwragent/shared/contracts/pwf3-dependencies";
 import {
   desktopEntry, entryFields, lensMetadata, queueMetadata, queueOptions, selectedSummary, summaryFields,
 } from "@pwragent/shared/contracts/pwf3-navigation-fields";
 import { configurationFields, selection } from "@pwragent/shared/contracts/pwf3-selected-detail";
-import { collections, detail, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
-import { decodeValue, encodeValue, SchemaError } from "@pwragent/shared/contracts/pwf3-schema";
+import { archivedThread, archiveMetadata, pickerProject, pickerMetadata, collections, detail, scheduleMetadata, type scheduleSelection, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
+import { decodeValue, encodeValue, SchemaError, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
 import type { DescribeRequest, DescribeResult } from "../../shared/pwf3-navigation";
 import { navigationAttentionIdentity } from "@pwragent/owner-core/navigation-attention-order";
 import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
@@ -18,7 +19,7 @@ import { type NavigationDirectorySummary, type NavigationRow,
   type NavigationThreadSummary, type ThreadQueuedTurnSummary } from "@pwragent/shared/contracts/navigation";
 import type { ScheduledThreadAction } from "@pwragent/shared/contracts/scheduled-thread-actions";
 import type { ThreadDependency } from "@pwragent/shared/contracts/thread-dependencies";
-import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import { threadTodoActionProject, type ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import {
   MAX_PWF3_PROJECTION_BYTES, projectCollection, projectWorkspaceBranches, projectWorkspaceDirs,
   readRetainedProjection, readRetainedRanks, retainProjection, retainRanks, type Pwf3CollectionProjection,
@@ -45,17 +46,30 @@ export interface AuthorizedInventory {
   index(signal: AbortSignal, backend?: NavigationThreadSummary["source"]): Promise<NavigationQueryIndex>;
   scopeKey?: string;
   selected?: DetailSource["read"];
+  todoInventory?(): Promise<readonly ThreadTodo[]>;
+  authorizeTodoInventory?(): void;
   todos(thread: NavigationThreadSummary): Promise<readonly Pick<ThreadTodo, "id" | "title" | "status">[]>;
   dependencies(thread: NavigationThreadSummary): Promise<readonly Pick<ThreadDependency, "id" | "mode" | "onFailure">[]>;
   detailPage?(this: void, thread: NavigationThreadSummary, name: DetailCollection, cursor: string | undefined,
     signal: AbortSignal): Promise<NavigationSelectedDetailResponse["collectionPage"]>;
   authorizeNavigation?(): void;
+  authorizeDescription?(): void;
   authorizeDetail?(): void;
   authorizeSelection?(): void;
   gitAllowed?(): boolean;
   queueGeneration?(ref: { backend: NavigationThreadSummary["source"]; threadId: string }): symbol | undefined;
   queueMode?(thread: NavigationThreadSummary): ReturnType<ReturnType<typeof getDesktopBackendRegistry>["getQueuedExecutionModeForThread"]>;
+  readQueuedTurn?: ReturnType<typeof getDesktopBackendRegistry>["readQueuedTurn"];
   queue?(thread: NavigationThreadSummary): Iterable<ThreadQueuedTurnSummary>;
+  picker?(request: { projectKey?: string; afterKey?: string }, signal: AbortSignal):
+    Promise<Pick<import("@pwragent/shared/contracts/navigation").NavigationSnapshot,
+      "backend" | "fetchedAt" | "directories" | "launchpadDefaults"> & { nextAfterKey?: string }>;
+  archived?(request: { backend: Infer<typeof archivedThread>["source"]; threadIds: string[]; includeParent?: true }, signal: AbortSignal):
+    Promise<Infer<typeof archiveMetadata> & { threads: Infer<typeof archivedThread>[] }>;
+  waitRegistrations?(request: Infer<typeof dependencySelection>, signal: AbortSignal):
+    Promise<import("@pwragent/shared/contracts/thread-dependencies").ManageThreadDependenciesResponse>;
+  schedules?(request: Infer<typeof scheduleSelection>, signal: AbortSignal):
+    Promise<import("@pwragent/shared/contracts/scheduled-thread-actions").ListScheduledThreadActionsResponse>;
   scheduled?(thread: NavigationThreadSummary, signal: AbortSignal): AsyncIterable<ScheduledThreadAction>;
   peers(): readonly PeerDirectoryEntry[];
 }
@@ -66,6 +80,9 @@ export const readPwf3Selection: NonNullable<AuthorizedInventory["selected"]> = (
 export const readPwf3DetailPage: NonNullable<AuthorizedInventory["detailPage"]> = async (thread, name, cursor, signal) =>
   (await getDesktopNavigationDetailService().readSelectedDetail({ protocol: 2,
     ref: { backend: thread.source, threadId: thread.id }, collection: { name, cursor } }, { signal })).collectionPage;
+
+export const readPwf3QueuedTurn: NonNullable<AuthorizedInventory["readQueuedTurn"]> = (request, portable) =>
+  getDesktopBackendRegistry().readQueuedTurn(request, portable);
 
 export const readPwf3QueueGeneration: NonNullable<AuthorizedInventory["queueGeneration"]> = ref =>
   getDesktopBackendRegistry().queueGeneration?.(ref);
@@ -247,8 +264,28 @@ function rootId(index: NavigationQueryIndex, lookups: IndexLookups, position: nu
   return root;
 }
 
+const WIRE_PR_STATES = new Set(["failing", "passing", "pending", "unknown", "merged", "draft", "closed"]);
+
+function normalizeWirePullRequest(pr: Record<string, unknown>) {
+  const rawState = typeof pr.state === "string" ? pr.state : "unknown";
+  const lowered = rawState.toLowerCase();
+  const state = WIRE_PR_STATES.has(rawState)
+    ? rawState
+    : WIRE_PR_STATES.has(lowered) ? lowered : "unknown";
+  const url = typeof pr.url === "string" && pr.url.length > 0
+    ? pr.url
+    : `https://${String(pr.provider ?? "github.com")}/${String(pr.org ?? "")}/${String(pr.repo ?? "")}/pull/${String(pr.number ?? 0)}`;
+  return { ...pr, state, url };
+}
+
 // Explicit allowlist, including for future properties on the local contracts.
 // The registry validates every retained value before the RPC is sent.
+export function projectChildSummary(thread: NavigationThreadSummary) {
+  const fields = navigationFields(thread, summaryFields, true);
+  const summary = selectedSummary.parse({ title: thread.title, ...fields }, "encode", []).value;
+  return { id: thread.id, source: thread.source, ...summary };
+}
+
 function navigationFields(thread: NavigationThreadSummary | NavigationRow, shape: object, git: boolean) {
   const fields = new Map<string, unknown>();
   for (const key of Object.keys(shape)) {
@@ -263,6 +300,8 @@ function navigationFields(thread: NavigationThreadSummary | NavigationRow, shape
     } else if (key === "codexEnvironmentRuntime" && "codexEnvironmentRuntime" in thread && thread.codexEnvironmentRuntime) {
       const { shellEnvironment: _env, actionOutput: _output, ...runtime } = thread.codexEnvironmentRuntime;
       fields.set(key, runtime);
+    } else if (key === "prs" && Array.isArray(value)) {
+      fields.set(key, value.map(item => item && typeof item === "object" ? normalizeWirePullRequest(item as Record<string, unknown>) : item));
     } else fields.set(key, value);
   }
   if (!git) {
@@ -302,7 +341,8 @@ async function describeSelection(owner: AuthorizedInventory, request: DescribeRe
     response = await service.selectedDetail({
       ...context, signal,
       current: () => {
-        owner.authorizeNavigation?.();
+        if (owner.authorizeDescription) owner.authorizeDescription();
+        else owner.authorizeNavigation?.();
         owner.authorizeDetail?.();
         owner.authorizeSelection?.();
         return { detail: context.current().navigation, git: owner.gitAllowed?.() ?? true };
@@ -406,6 +446,16 @@ export async function describeThread(owner: AuthorizedInventory, request: Descri
   return result;
 }
 
+export function scheduledRow(action: ScheduledThreadAction) {
+  const { id, kind, status, scheduledFor, displayText, review } = action;
+  const target = review?.target;
+  const projected = target?.type === "commit" && target.title === null
+    ? { ...action, review: { ...review, target: { ...target, title: undefined } } } : action;
+  return collections[Id.SCHEDULED_ACTIONS].item.parse(defined({
+    id, kind, status, scheduledTime: BigInt(scheduledFor), displayText: displayText.slice(0, 512), action: projected,
+  }), "encode", []).wire;
+}
+
 export function queueRow(entry: ThreadQueuedTurnSummary) {
   const { queueEntryId, origin, displayText, createdAt, position, paused, model, manualReleaseRequired, holdReason,
     pauseRevision, concurrencyWait, title } = entry;
@@ -489,11 +539,11 @@ function defined(values: object): Record<string, unknown> {
 function queueThread(scope: DetCbor) {
   try {
     const value = decodeValue(collections[Id.THREAD_QUEUE].scope, scope);
-    if (value.kind === "summary") return value.thread;
+    return value;
   } catch (error) {
     if (!(error instanceof SchemaError)) throw error;
   }
-  throw Object.assign(new Error("Expected queue summary"), { code: WireErrorCode.ERR_INVALID_REQUEST });
+  throw Object.assign(new Error("Expected queue scope"), { code: WireErrorCode.ERR_INVALID_REQUEST });
 }
 
 function listSelector(scope: DetCbor) {
@@ -608,12 +658,104 @@ async function selectList(owner: AuthorizedInventory, index: NavigationQueryInde
   return retain(projectCollection(rows, seq, anchors, { scope: tuple(Id.THREAD_LIST, scope), metadata }, true));
 }
 
-export async function ownerProjection(owner: AuthorizedInventory, request: CollectionRead, seq: bigint, signal: AbortSignal) {
-  const { collection_id: id, scope_params: scope } = request;
+// Continuations use the same bounded projection pool as thread details.
+// The inventory object belongs to one authenticated projection.
+const todoScopes = new WeakMap<AuthorizedInventory, Map<string, symbol>>();
+
+async function todoInventory(owner: AuthorizedInventory, request: CollectionRead, seq: bigint, signal: AbortSignal) {
+  if (!owner.todoInventory || !owner.authorizeTodoInventory) return unavailable();
+  owner.authorizeTodoInventory();
+  const scope = decodeValue(collections[Id.THREAD_TODOS].scope, request.scope_params);
+  if (scope.kind === "thread" || scope.kind === "feed" && scope.feedId !== "all") return unavailable();
+  const key = scope.kind === "feed" ? "all" : "project:" + scope.projectKey;
+  const slots = todoScopes.get(owner) ?? new Map<string, symbol>();
+  if (request.cursor) {
+    const slot = slots.get(key);
+    const page = slot && readRetainedProjection(slot);
+    if (!page) throw Object.assign(new Error("To-do page expired"), { code: WireErrorCode.ERR_CURSOR_EXPIRED });
+    return { ...page, seq };
+  }
+  const cards = await owner.todoInventory();
   signal.throwIfAborted();
+  owner.authorizeTodoInventory();
+  const rows = new BoundedRows();
+  for (const card of cards) {
+    if (scope.kind === "project" && threadTodoActionProject(card)?.key !== scope.projectKey) continue;
+    rows.add(tuple(card.id, card.title, card.status, tuple(card.threadId, card.backend)));
+  }
+  const projection = projectCollection(rows.values, seq);
+  const slot = slots.get(key) ?? Symbol();
+  if (retainProjection(slot, projection)) {
+    if (slots.size >= 64 && !slots.has(key)) slots.delete(slots.keys().next().value!);
+    slots.set(key, slot);
+    todoScopes.set(owner, slots);
+  }
+  return { ...projection };
+}
+
+export async function ownerProjection(owner: AuthorizedInventory, request: CollectionRead, seq: bigint, signal: AbortSignal) {
+  const { collection_id: id, scope_params: raw } = request;
+  signal.throwIfAborted();
+  const scope = id === Id.THREAD_TODOS && raw instanceof Map && raw.get(1) === "thread" && raw.get(2) instanceof Map
+    ? raw.get(2)! : raw;
+  if (id === Id.THREAD_LIST && scope instanceof Map && scope.has(4)
+    && (scope.get(1) === "project" || scope.get(1) === "archive")) {
+    const query = decodeValue(collections[Id.THREAD_LIST].scope, scope);
+    owner.authorizeNavigation?.();
+    if (query.kind === "project" && query.projectPicker && owner.picker) {
+      const { directories, ...metadata } = await owner.picker(query.projectPicker, signal);
+      signal.throwIfAborted();
+      owner.authorizeNavigation?.();
+      const rows = directories.map(({ threadKeys: _keys, ...item }) => pickerProject.parse(defined(item), "encode", []).wire);
+      return projectCollection(rows, seq, undefined, { scope, metadata: pickerMetadata.parse(defined(metadata), "encode", []).wire });
+    }
+    if (query.kind === "archive" && query.archiveLookup && owner.archived) {
+      const backend = query.selector[0]?.backend;
+      if (!isAppServerBackendKind(backend) || query.selector.some(key => key.backend !== backend)) return unavailable();
+      const threadIds = query.selector.map(key => key.threadId);
+      const { threads, parentLinks } = await owner.archived({ backend, threadIds, ...query.archiveLookup }, signal);
+      signal.throwIfAborted();
+      owner.authorizeNavigation?.();
+      const rows = threads.map(item => archivedThread.parse(defined(item), "encode", []).wire);
+      return projectCollection(rows, seq, undefined, { scope, metadata: archiveMetadata.parse(defined({ parentLinks }), "encode", []).wire });
+    }
+    return unavailable();
+  }
   const selector = id === Id.THREAD_LIST && scope !== null ? listSelector(scope) : undefined;
   if (!selector && unsupportedInventoryScope(request)) return unavailable();
+  if (id === Id.THREAD_TODOS && raw === scope && scope instanceof Map && (scope.get(1) === "feed" || scope.get(1) === "project")) {
+    return todoInventory(owner, request, seq, signal);
+  }
   if (id === Id.PEER_DIRECTORY) return projectCollection(owner.peers().map(peerRow), seq);
+  if (id === Id.THREAD_DEPENDENCIES && scope instanceof Map && scope.get(1) === "feed") {
+    const query = decodeValue(collections[Id.THREAD_DEPENDENCIES].scope, scope);
+    if (!owner.waitRegistrations || query.kind !== "feed" || query.feedId !== "registrations" || !query.dependencySelection) {
+      return unavailable();
+    }
+    owner.authorizeDetail?.();
+    const { dependencies, ...metadata } = await owner.waitRegistrations(query.dependencySelection, signal);
+    signal.throwIfAborted();
+    owner.authorizeDetail?.();
+    function* rows() {
+      for (const item of dependencies) yield dependency.parse(defined(item), "encode", []).wire;
+    }
+    return projectCollection(rows(), seq, undefined, { scope, metadata: dependencyMetadata.parse(defined(metadata), "encode", []).wire });
+  }
+  if (id === Id.SCHEDULED_ACTIONS && scope instanceof Map && scope.get(1) === "project") {
+    const schema = collections[Id.SCHEDULED_ACTIONS];
+    const query = decodeValue(schema.scope, scope);
+    if (!owner.schedules || query.kind !== "project" || query.projectKey !== "scheduler" || !query.scheduleSelection) {
+      return unavailable();
+    }
+    owner.authorizeDetail?.();
+    const { actions, ...metadata } = await owner.schedules(query.scheduleSelection, signal);
+    signal.throwIfAborted();
+    owner.authorizeDetail?.();
+    function* rows() {
+      for (const action of actions) yield scheduledRow(action);
+    }
+    return projectCollection(rows(), seq, undefined, { scope, metadata: scheduleMetadata.parse(defined(metadata), "encode", []).wire });
+  }
   const service = owner.sidebar?.service ?? ownerNavigation;
   const context = owner.sidebar ? { ...owner.sidebar.context, signal } : {
     ...localSidebarContext("local", signal),
@@ -648,13 +790,14 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
   // Thread scopes use {1: thread_id, 2: backend}, Git scopes {1: dir_id}.
   if (!(scope instanceof Map)) return unavailable();
   // Retain the pre-freeze flat ThreadKey for existing collection clients.
-  const summary = id === Id.THREAD_QUEUE && typeof scope.get(1) !== "string" ? queueThread(scope) : undefined;
+  const selection = id === Id.THREAD_QUEUE && typeof scope.get(1) !== "string" ? queueThread(scope) : undefined;
+  const summary = selection?.thread;
   const key = summary?.threadId ?? scope.get(1);
   if (id === Id.WORKSPACE_BRANCHES || id === Id.WORKSPACE_COMMITS) {
     if (scope.size !== 1) return unavailable();
     return gitProjection(index, key, id, seq);
   }
-  if (scope.size !== 2) return unavailable();
+  if (!selection && scope.size !== 2) return unavailable();
   const backend = summary?.backend ?? scope.get(2);
   if (typeof backend !== "string" || !isAppServerBackendKind(backend) || typeof key !== "string") return unavailable();
   const observation = observationFor(owner, index);
@@ -664,6 +807,46 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
   // the service authenticates the cursor against its revision before paging.
   const retained = detailCollections[id as keyof typeof detailCollections];
   if (id === Id.THREAD_QUEUE) {
+    if (selection?.kind === "entry") {
+      owner.authorizeDetail?.();
+      owner.authorizeSelection?.();
+      const { queueEntryId, inspect } = selection;
+      let entry: ThreadQueuedTurnSummary | undefined;
+      for (const candidate of owner.queue?.(thread) ?? thread.queuedTurns ?? []) {
+        if (candidate.queueEntryId !== queueEntryId) continue;
+        entry = candidate;
+        break;
+      }
+      if (!entry || !owner.readQueuedTurn) return unavailable();
+      const forEdit = inspect?.forEdit ?? false;
+      const data = await owner.readQueuedTurn({ backend, threadId: key, queueEntryId, forEdit }, forEdit);
+      signal.throwIfAborted();
+      owner.authorizeDetail?.();
+      owner.authorizeSelection?.();
+      if (data.queueEntryId !== queueEntryId) return unavailable();
+      const { queueEntryId: entryId, origin, displayText, createdAtMs, position, paused, revision } = queueRow(entry);
+      const parts = data.input.map(item => {
+        if (item.type === "localFile" || item.type === "localImage") return unavailable();
+        if (item.type !== "file") return item;
+        const { data, ...fields } = item;
+        if (data.length > 43692) throw Object.assign(new Error("Queue file exceeds page"), { code: WireErrorCode.ERR_ITEM_TOO_LARGE });
+        const content = Buffer.from(data, "base64");
+        if (content.length > 32768) throw Object.assign(new Error("Queue file exceeds page"), { code: WireErrorCode.ERR_ITEM_TOO_LARGE });
+        if (content.toString("base64") !== data) return unavailable();
+        return { ...fields, content };
+      });
+      const { contentHash, imageParts, messageOrigin } = data;
+      const provenance = messageOrigin && {
+        kind: messageOrigin.kind, sourceThread: messageOrigin.sourceThread, threadTodo: messageOrigin.threadTodo,
+        dependencyId: messageOrigin.dependencyId, operatorApproved: messageOrigin.operatorApproved,
+      };
+      const input = inspect ? "" : parts.map(item => item.type === "text" ? item.text : "").join("");
+      if (!inspect && parts.some(item => item.type !== "text")) return unavailable();
+      const value = defined({ queueEntryId: entryId, origin, displayText, createdAtMs, position, paused, revision,
+        input, resources: [],
+        inspection: inspect && { contentHash, parts, imageParts, messageOrigin: provenance } });
+      return projectCollection([collections[Id.THREAD_QUEUE].item.parse(value, "encode", []).wire], seq);
+    }
     return queueProjection(owner, thread, key, !!summary, seq, signal, request.cursor ? "cursor" : "initial");
   }
   const external = id === Id.THREAD_TODOS || id === Id.THREAD_DEPENDENCIES || id === Id.SCHEDULED_ACTIONS
@@ -785,4 +968,64 @@ async function projectScoped(owner: AuthorizedInventory, thread: NavigationThrea
     default:
       return unavailable();
   }
+}
+
+export function projectWorkspaceFullRow(
+  row: NavigationRow | NavigationThreadSummary,
+  options: {
+    git?: boolean;
+    orderKey?: string;
+    siblingOrder?: number;
+    attentionRank?: number;
+    parent?: { backend: NavigationThreadSummary["source"]; threadId: string };
+    directoryAncestors?: import("@pwragent/shared/contracts/navigation").NavigationIdentity[];
+  } = {},
+) {
+  const git = options.git ?? true;
+  const backend = row.source;
+  const threadId = row.id;
+  const providerKind = backend === "codex" ? 1 : backend === "claude" ? 2 : 3;
+  const statusFlags = (row.queueHeld ? 2 : 0) | Number(isNavigationThreadRunning(row));
+  const linkedRepoCount = "linkedDirectories" in row ? row.linkedDirectories.length : 0;
+  const prBadgeCount = "prCount" in row ? row.prCount : "prs" in row ? row.prs?.length : undefined;
+  const queueDepth = "queuedTurns" in row && Array.isArray(row.queuedTurns)
+    ? row.queuedTurns.length
+    : "queuedTurnCount" in row && typeof row.queuedTurnCount === "number"
+      ? row.queuedTurnCount : 0;
+  const rowRev = revision(encodeCbor([backend, threadId, row.title, row.updatedAt ?? 0])).subarray(0, 16);
+  const fields = navigationFields(row, entryFields, git);
+  if (!("rowRevision" in fields)) fields.rowRevision = Buffer.from(rowRev).toString("base64url");
+  if (!("ordinaryChildCount" in fields)) fields.ordinaryChildCount = 0;
+  if (!("nativeSubAgentGroupPresent" in fields)) fields.nativeSubAgentGroupPresent = false;
+  if (!("queueCount" in fields)) fields.queueCount = queueDepth;
+  if (!("queueState" in fields)) fields.queueState = "unknown";
+  if (!("linkedDirectories" in fields)) fields.linkedDirectories = [];
+  const navigation = defined({
+    fields,
+    orderKey: options.orderKey ?? "",
+    siblingOrder: options.siblingOrder,
+    attentionRank: options.attentionRank,
+    parent: options.parent,
+    directoryAncestors: options.directoryAncestors,
+  });
+  const base = {
+    threadId,
+    ...(row.parentThreadId ? { parentId: row.parentThreadId } : {}),
+    rootId: row.parentThreadId ?? threadId,
+    title: row.title,
+    statusFlags,
+    providerKind: providerKind as 1 | 2 | 3,
+    attentionRank: BigInt(options.attentionRank ?? 0),
+    updatedAtMs: BigInt(Math.max(0, row.updatedAt ?? 0)),
+    ...(git && "primaryGitRepository" in row && row.primaryGitRepository ? { primaryRepoKey: row.primaryGitRepository } : {}),
+    linkedRepoCount,
+    unreadCount: Number(row.inbox?.inInbox ?? false),
+    pendingCount: 0,
+    ...(prBadgeCount !== undefined ? { prBadgeCount } : {}),
+    queueDepth,
+    rowRev,
+    backend,
+    navigation: decodeValue(desktopEntry, desktopEntry.parse(navigation, "encode", []).wire),
+  };
+  return base;
 }

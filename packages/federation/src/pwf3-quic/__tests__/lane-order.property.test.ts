@@ -12,7 +12,7 @@ interface Sent {
 
 const kinds = [
   { lane: 1, frameType: 11 }, { lane: 1, frameType: 10 }, { lane: 1, frameType: 6 }, { lane: 1, frameType: 3 },
-  { lane: 1, frameType: 8 }, { lane: 2, frameType: 1, method: "federation.envelope" },
+  { lane: 1, frameType: 8 }, { lane: 2, frameType: 1, method: "thread.history" },
   { lane: 2, frameType: 1, method: "thread.describe" }, { lane: 2, frameType: 2 }, { lane: 3, frameType: 1 },
   { lane: 4, frameType: 1 }, { lane: 5, frameType: 2 },
 ] as const;
@@ -24,13 +24,13 @@ function mustFollow(later: Sent, earlier: Sent) {
   if (later.lane === 1) return later.frameType === 10;
   if (earlier.lane === 1) return !liveness;
   if (earlier.lane === 2) return true;
-  return later.method === "federation.envelope" && earlier.lane !== 5;
+  return false;
 }
 
 function encode(frames: readonly (typeof kinds)[number][]) {
   const sender = new LaneSender();
   return frames.map((frame, index): Sent => ({
-    index, ...frame, required: decodePrefix(frame.lane, sender.prefix(frame, "method" in frame ? frame.method : undefined)),
+    index, ...frame, required: decodePrefix(frame.lane, sender.prefix(frame)),
   }));
 }
 

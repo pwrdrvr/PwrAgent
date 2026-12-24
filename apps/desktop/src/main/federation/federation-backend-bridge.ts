@@ -67,6 +67,7 @@ import {
   type SetThreadSnoozeRequest,
   type SetThreadSnoozeResponse,
 } from "@pwragent/shared/contracts/thread-snooze";
+import { authenticateClaudeReviewSource } from "./review-source";
 import { authenticateMessageOrigin, type ResolvedSourceInstance } from "@pwragent/federation/federation-message-origin";
 import { resolveTurnInputSource, type TurnInputSource } from "@pwragent/owner-core/turn-input-source";
 import {
@@ -163,7 +164,7 @@ import type {
 } from "@pwragent/shared/contracts/thread-git-actions";
 
 /** A peer's PR card merge: `gh pr merge` (60s) plus merge-queue reads. */
-const MERGE_THREAD_PULL_REQUEST_TIMEOUT_MS = 180_000;
+export const MERGE_THREAD_PULL_REQUEST_TIMEOUT_MS = 180_000;
 // Each covers the owner's own worst case, so a viewer never reports a switch
 // or a push as failed while the owner is still running it. The owner gives
 // each Git read 15s and each write 120s (thread-git-actions.ts).
@@ -949,21 +950,6 @@ function authenticateScheduledTurnOrigin<
   };
 }
 
-function authenticateClaudeReviewSource(
-  backend: StartReviewRequest["backend"],
-  runMode: StartReviewRequest["runMode"],
-  source: StartReviewRequest["messagingSource"],
-  sourceInstanceId: string,
-): NonNullable<StartReviewRequest["messagingSource"]> {
-  if (backend !== "claude" || runMode !== "claude-code-review"
-    || typeof source?.ownerId !== "string" || !source.ownerId
-    || typeof source.requestId !== "string" || !source.requestId
-    || (source.instanceId !== undefined && source.instanceId !== sourceInstanceId)) {
-    throw new Error("The messaging contact's permissions could not be preserved for this review.");
-  }
-  return { ...source, instanceId: sourceInstanceId };
-}
-
 /** What a viewer hears when the owning instance cannot unlock and remove a worktree. */
 export const REMOVE_LOCKED_WORKTREES_UNSUPPORTED_MESSAGE =
   "Update PwrAgent on the owning instance to unlock and remove this worktree.";
@@ -1352,7 +1338,7 @@ export type FederationBackendOperations = NavigationBackendOperations & DirectBa
   ): Promise<ReadThreadPullRequestMergeResponse>;
   mergeThreadPullRequestV1?(
     request: unknown,
-    rpcOptions?: FederationRpcRequestOptions,
+    rpcOptions?: FederationRpcRequestOptions & { expectedHeadSha?: string },
   ): Promise<FederationMergeThreadPullRequestResultV1>;
   /**
    * Optional on owner adapters so a viewer of an older owner receives

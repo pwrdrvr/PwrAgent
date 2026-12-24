@@ -216,6 +216,32 @@ describe("ThreadServers", () => {
     await expect(servers.list(thread)).resolves.toEqual([]);
   });
 
+  it("refreshes owner discovery after a backward clock jump", async () => {
+    const { servers, state } = running();
+    expect(await servers.list(thread)).toHaveLength(1);
+    state.listeners = [];
+    state.clock.now -= 60_000;
+    expect(await servers.list(thread)).toEqual([]);
+  });
+
+  it("bounds the wait for a stubborn process even when wall time rolls back", async () => {
+    const { servers, state, signal } = running();
+    vi.useFakeTimers();
+    try {
+      state.onSignal = () => undefined;
+      let result = "pending";
+      const stop = servers.stop(thread, "200:start-200", 3000).catch((error: Error) => { result = error.message; });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(signal).toHaveBeenCalledOnce();
+      vi.setSystemTime(Date.now() - 60_000);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(result).toContain("did not stop");
+      await stop;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("says so when a server ignores the signal", async () => {
     const { servers, state } = running();
     state.onSignal = () => undefined;

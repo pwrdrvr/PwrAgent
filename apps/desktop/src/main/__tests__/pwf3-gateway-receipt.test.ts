@@ -1,3 +1,4 @@
+import { START_TURN_TIMEOUT_MS } from "../federation/start-turn-timeout";
 import { ThreadNamingLifecycle } from "@pwragent/owner-core/thread-naming-lifecycle";
 import type { RenameThreadRequest } from "@pwragent/shared/contracts/normalized-app-server";
 import { createHash } from "node:crypto";
@@ -200,10 +201,10 @@ it("never replaces expired evidence after losing the gateway", async () => {
   }
 });
 
-it.each([false, true])("recovers delegated inline files through a new compatibility relay (embedded %s)", async embedded => {
+it("recovers delegated inline files through a new standalone relay", async () => {
   const graph = await network(true);
   const { owner, first, last, submitTurn } = graph;
-  const original = legacyClient(graph, embedded, undefined, true);
+  const original = legacyClient(graph, undefined, true);
   original.capabilities.push("durable_turn_requests_v1", "turn_input_blobs");
   const callerScope = "mobile:device";
   const submission = { ...turn(true), callerScope };
@@ -221,7 +222,7 @@ it.each([false, true])("recovers delegated inline files through a new compatibil
   await expect(pending).rejects.toThrow("relay lost");
   const next = await graph.alternate("backup");
   next.select();
-  const retry = legacyClient({ ...graph, gateway: next.relay, first: next.first, last: next.last }, embedded, undefined, true);
+  const retry = legacyClient({ ...graph, gateway: next.relay, first: next.first, last: next.last }, undefined, true);
   retry.capabilities.push("durable_turn_requests_v1", "turn_input_blobs");
   const key = { ...thread, id: requestId, callerScope };
   const replay = await measureSqliteWrites(async () => {
@@ -354,13 +355,14 @@ it("keeps a committed file outcome uncertain when its staging deadline wins the 
   const controller = new AbortController();
   let staged = false;
   const spy = vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => {
-    if (ms !== 60000 || staged) return timeout(ms);
+    if (ms !== START_TURN_TIMEOUT_MS || staged) return timeout(ms);
     staged = true;
     return controller.signal;
   });
   try {
     const pending = backend.submitTurnRequest(turn(true));
     const deliver = await held;
+    expect(staged).toBe(true);
     expect(submitTurn).toHaveBeenCalledOnce();
     controller.abort(new DOMException("Staging deadline", "TimeoutError"));
     deliver();

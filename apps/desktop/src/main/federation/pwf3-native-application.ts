@@ -14,7 +14,8 @@ import { searchProjection, type ConsumeHit, type SearchIndex, type SearchRequest
 import { ConnectCalls } from "./connect-calls";
 import { deviceCallerNamespace, threadAuthority } from "./pwf3-thread-authority";
 import { DomainCommandRpc, type DomainServer } from "./pwf3-domain-command-rpc";
-import { HistorySearchRpc, supportsHistorySearch, type HistorySearchOwner } from "./pwf3-history-search-rpc";
+import type { OwnerSearchRequest } from "@pwragent/shared/contracts/pwf3-registry";
+import { type ConsumeThread, HistorySearchRpc, supportsHistorySearch, type HistorySearchOwner } from "./pwf3-history-search-rpc";
 import { StreamRelay, validPath, type Routing } from "./pwf3-stream-relay";
 
 export interface NativeHost {
@@ -24,7 +25,7 @@ export interface NativeHost {
   capabilities(peer: string, upstream: boolean): FederationCapability[] | undefined;
   // Capture the cursor, immutable turn view and anchor index together. The
   // index must constrain project searches at the producer for this viewer.
-  historySearch?(viewer: string): { capture: CaptureHistory; index: SearchIndex } | undefined;
+  historySearch?(viewer: string): { capture: CaptureHistory; index: SearchIndex; threads?: HistorySearchOwner["threads"] } | undefined;
   domain?: DomainServer["owner"];
   allowThreadManage?(peer: string): boolean;
   nativeScopes?(viewer: string, target: string, capabilities: FederationCapability[]): bigint;
@@ -170,7 +171,7 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
       if (!projections) return;
       value = {
         path,
-        projection: { history: new HistoryProjection(projections.capture), search: searchProjection(projections.index) },
+        projection: { history: new HistoryProjection(projections.capture), search: searchProjection(projections.index), threads: projections.threads },
       };
     }
     owners.delete(viewer);
@@ -214,6 +215,9 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
           authenticate(link, route, call) {
             const path = route?.path ?? [link.peer!];
             const target = route?.target ?? local;
+            // Role notices refer to this session's enrolled peer only.
+            if (call.method !== "domain.read" && (call.request.tag === "admin.membership" || call.request.tag === "admin.peerPolicy")
+              && (target !== local || path.length !== 1 || path[0] !== link.peer)) return;
             const reviewed = call.method !== "domain.read" && call.request.tag === "todo.action";
             const current = access(link, path, target, reviewed);
             if (!current || (authorized && !authorized())) return;
@@ -278,7 +282,7 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
       const resolve = (path: string[], target: string) => {
         const current = access(session, path, target);
         const allowed = (value: typeof current) => !!value && (value.grants & 3n) === 3n
-          && (method !== "search.content" || value.caps.includes("federated_search"));
+          && (method === "thread.history" || value.caps.includes("federated_search"));
         if (!current || !allowed(current)) return failure(E.ERR_SCOPE_DENIED);
         const { onward } = current;
         authorized = () => {
@@ -308,6 +312,17 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
             check();
             return page;
           },
+        },
+        async threads(input, abort, consume) {
+          if (!direct) return failure(error);
+          if (!direct.threads) return failure(E.ERR_PROFILE_UNSUPPORTED);
+          const response = await direct.threads(input, abort, hit => {
+            check();
+            abort.throwIfAborted();
+            return consume(hit);
+          });
+          check();
+          return response;
         },
         async search(input, abort, consume) {
           if (!direct) return failure(error);
@@ -366,6 +381,11 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
           guard(signal, active => history.read(request, budget, active, route)),
         readTurnAssistantReply: (request: Parameters<typeof history.readTurnAssistantReply>[0], budget: number, signal: AbortSignal) =>
           guard(signal, active => history.readTurnAssistantReply(request, budget, active, route)),
+        callThreads: (request: OwnerSearchRequest, budget: number, signal: AbortSignal, consume: ConsumeThread) =>
+          guard(signal, active => history.callThreads(request, budget, active, hit => {
+            if (!allowed()) throw Object.assign(new Error("Route retired"), { code: E.ERR_SCOPE_DENIED });
+            return consume(hit);
+          }, route)),
         callStream: (request: SearchRequest, budget: number, signal: AbortSignal, consume: ConsumeHit) =>
           guard(signal, active => history.callStream(request, budget, active, hit => {
             if (!allowed()) throw Object.assign(new Error("Route retired"), { code: E.ERR_SCOPE_DENIED });

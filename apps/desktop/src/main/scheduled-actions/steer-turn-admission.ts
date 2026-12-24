@@ -84,7 +84,7 @@ function fallbackActionId(request: SteerTurnRequest): string {
   return `scheduled-action:steer:${key}`;
 }
 
-function isStaleSteerError(error: unknown): boolean {
+export function isStaleSteerError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   return message.includes("no active turn to steer")
     || (

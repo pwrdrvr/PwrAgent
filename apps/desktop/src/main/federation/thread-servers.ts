@@ -258,7 +258,8 @@ export class ThreadServers {
 
   async list(thread: ServiceThread): Promise<ThreadServer[]> {
     const { scanned } = this;
-    const servers = scanned && this.now() - scanned.at < THREAD_SERVER_SCAN_MS ? scanned.servers
+    const now = this.now();
+    const servers = scanned && scanned.at <= now && now - scanned.at < THREAD_SERVER_SCAN_MS ? scanned.servers
       : await this.scan() ?? this.scanned?.servers ?? [];
     return this.owned(servers, thread).map(({ serverId, port, command }) => ({ serverId, port, command }));
   }
@@ -270,10 +271,11 @@ export class ThreadServers {
   }
 
   /** Ends one server. A fresh scan proves the process is still the one that was listed. */
-  async stop(thread: ServiceThread, serverId: string, port: number): Promise<void> {
+  async stop(thread: ServiceThread, serverId: string, port: number, recheck?: () => void): Promise<void> {
     const find = async () => this.owned(await this.verify(), thread).find((entry) => entry.serverId === serverId && entry.port === port);
     const server = await find();
     if (!server) throw new Error(`This thread no longer runs a server on port ${port}.`);
+    recheck?.();
     try {
       if (this.options.signal) this.options.signal(server.pid);
       else if (this.probe?.end) await this.probe.end(server.pid, server.started);
@@ -282,8 +284,8 @@ export class ThreadServers {
       if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
     }
     const alive = this.options.alive ?? isProcessIdAlive;
-    const deadline = Date.now() + (this.options.stopWaitMs ?? STOP_WAIT_MS);
-    while (alive(server.pid) && Date.now() < deadline) await new Promise<void>((resolve) => { setTimeout(resolve, 50); });
+    const deadline = performance.now() + (this.options.stopWaitMs ?? STOP_WAIT_MS);
+    while (alive(server.pid) && performance.now() < deadline) await new Promise<void>((resolve) => { setTimeout(resolve, 50); });
     // A server may stop listening and take longer to exit.
     const still = await find().catch((error: unknown) => {
       if (alive(server.pid)) throw error;

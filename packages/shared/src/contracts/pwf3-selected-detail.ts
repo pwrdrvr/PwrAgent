@@ -15,7 +15,7 @@ const yes = literal(true);
 
 // String-indexed settings and questionnaire answers use sorted pairs. Only
 // the declared value type is accepted, including during reverse projection.
-function keyed<T>(value: Schema<T>): Schema<Record<string, T>> {
+export function keyed<T>(value: Schema<T>): Schema<Record<string, T>> {
   const entries = refine(array(pair(id, value), 1024), "ordered unique keys",
     rows => rows.every(([key], i) => i === 0 || rows[i - 1][0] < key));
   return {
@@ -91,7 +91,7 @@ const snapshot = row({
   pullRequest: reviewPr, baseCommit: id, headCommit: id, mergeBaseCommit: id, capturedAt: u53,
   changedPaths: opt(array(label, 4096)),
 });
-const usd: Schema<number> = {
+export const usd: Schema<number> = {
   describe: () => ({ kind: "refine", name: "nonnegative USD", type: text(32).describe() }),
   parse(input, mode, path) {
     const amount = mode === "encode" ? input : typeof input === "string" ? Number(input) : undefined;

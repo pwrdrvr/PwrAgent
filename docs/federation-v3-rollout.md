@@ -55,8 +55,15 @@ client and offers a button to return to legacy when v3 is blocked.
   link. A rising count is a reason to go back.
 - `connectedAt` should stay put. If it keeps moving, the link is being closed
   and reopened.
-- `innerMethods` lists operations that still travel as legacy messages inside
-  the encrypted v3 session.
+- A v3 session carries native operations only. Unsupported operations return
+  an error. A standalone legacy connection still uses its own protocol at
+  `/`. The native listener remains at `/v3/fed/ws`.
+
+Peer administration requires an explicit local `native_peer_admins` entry
+under `[federation]` and a full peer. A v5 member can declare containment and
+receive its assigned role over a direct link with that grant. Relays cannot
+make these declarations for other members. A declaration can narrow local
+permissions. Only the local operator can widen them.
 
 For charts, turn on OTLP export. The app log records
 `PWF3 migration was not completed` when a client stays on legacy.
@@ -66,6 +73,6 @@ For charts, turn on OTLP export. The app log records
 | Gap | Effect | Blocks |
 | --- | --- | --- |
 | No soak on real machines at the current release | Tests use synthetic peers and loopback links | Changing the default |
-| 143 of 237 registered operations have no native v3 form | They work, as legacy messages inside the encrypted v3 session | Removing legacy code, not opt-in use |
+| Native dispatch coverage exceeds verified owner behavior | A registered operation can still lack a host service or reject a request variant. Verify each required workflow on the intended owner before migration. | Wider rollout |
 | Tests run current code in different modes, not old release binaries | Compatibility with older releases is not proven end to end | Changing the default |
 | The mobile dashboard shows summaries and has no delegated remote control (PWR-905) | A phone cannot act as a full remote client | Mobile remote control only |

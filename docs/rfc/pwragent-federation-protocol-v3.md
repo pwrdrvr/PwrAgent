@@ -975,6 +975,8 @@ Lane 5 BLOB_CHUNK contains only `u64_be(offset) || raw bytes`. Enforce ordered o
 
 Use profile 10 controls for PTY list, open, snapshot, resize, detach, reattach and close. Bind owner, caller, terminal session, lease and stream before I/O. Open returns a session and initial size. Resize takes positive columns and rows. Reattach uses a snapshot and last output sequence, with an explicit reset if continuity is lost. Profile 11 controls list services and lease, renew, release, open, close or remove an authorized forward. Validate owner-issued lease, service ID, port and expiry. Commands own lifecycle and receipts. Reads return typed listings or snapshots.
 
+A viewer can ask the owner to declare a thread's loopback link with `tcp.declareLink` (profile 11 and THREADS_CORE ≥5). The owner checks the thread, port evidence and forwarding permission. With REALTIME_TCP ≥3 and THREADS_CORE ≥5, `tcp.servers` returns up to 64 listening servers for one visible thread. Each row contains an opaque process identity, port and command name. The receipted `tcp.stopServer` command targets that thread and carries the identity and port. The owner verifies the process start identity, ownership and current authority before signaling. Both controls require mask 128. Never infer authority to stop a process from a lease, a port number or discovery alone.
+
 One bound Lane 4 stream carries raw PTY input and output (eight-byte output sequence prefix) or TCP bytes. PTY_RESIZE and TCP_OPEN apply only to the matching binding. Never mirror bytes over RPC, base64 polling or another window protocol. Detach drops the binding and output interest without closing the shell. Forward exit and interruption explicitly. An owner sends the exit after the viewer has returned credit for all output, or has returned none for 10 seconds. If the link drops first, the exit waits for the viewer to reconnect within the disconnect grace. §11.3 governs relay and credit.
 
 ### 8.9 Complete backend disposition
@@ -1344,9 +1346,9 @@ The comparison with T3 Code's `shell.ts`, `steadyShells.ts`, `ShellStream.ts` an
 
 A stream change is `{stream: u32, data?: bstr 1–32768, end?, reset?, hold?}`. The phone numbers streams upward from 1, and the first change to a new number opens a TCP connection. `end` is a FIN in one direction, `reset` drops the stream, and `hold` asks the receiver to stop or resume sending on that stream alone. A phone keeps one `pull` waiting and one `push` in flight per link.
 
-* *Authority.* `open` grants nothing by itself. The gateway declares and leases the port with the `services.v1` checks that a desktop viewer gets: the thread names the port, and its owner has Allow port forwarding on. For another owner the gateway is the viewer, so that owner sees the gateway's lease. The phone also needs its pairing's send grant, and access 7 to a remote owner. All of this is checked again on every call. Losing any of it ends the link with a reason.
+* *Authority.* `open` grants nothing by itself. The gateway declares and leases the port with the same checks that a desktop viewer gets on its selected transport: the thread names the port, and its owner has Allow port forwarding on. For another owner the gateway is the viewer, so that owner sees the gateway's lease. The phone also needs its pairing's send grant, and access 7 to a remote owner. All of this is checked again on every call. Losing any of it ends the link with a reason.
 * *Lifetime.* A link belongs to one session and is never resumed. It ends on `close`, when the session ends, or after 45 seconds without a call. A phone may hold two.
-* *Versions.* No owner leg changes. Desktop links stay on v7, and a gateway on v8 opens pages from any owner that can forward a port to it.
+* *Versions.* Desktop links stay on CONNECT v7. A gateway on v8 opens pages from any owner that can forward a port to it. The gateway terminates phone calls locally. On a native owner leg it uses profile 11 controls and Lane 4 data, including through a relay. Only the standalone legacy transport uses service RPC envelopes.
 
 ### 11.4 Graph acceptance gate
 

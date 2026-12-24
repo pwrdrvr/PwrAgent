@@ -3011,7 +3011,7 @@ function mimeTypeForImagePath(filePath: string): string | undefined {
   return IMAGE_MIME_TYPES.get(path.extname(filePath).toLowerCase());
 }
 
-function parseSupportedImageDataUrl(
+export function parseSupportedImageDataUrl(
   url: string,
 ): MaterializedTranscriptImage | undefined {
   const match = /^data:(image\/[a-z0-9.+-]+);base64,([a-z0-9+/=\s]+)$/iu.exec(

@@ -1,3 +1,4 @@
+import { isStaleSteerError } from "../scheduled-actions/steer-turn-admission";
 import { OwnerOperationError, type OwnerOperationContext, type OwnerThreadService, type TurnContext, type OwnerTurns } from "@pwragent/owner-core/owner-capabilities";
 import { REMOTE_PROJECT_CLONE_CANCELLED_MESSAGE } from "@pwragent/shared/contracts/remote-projects";
 import { createHash } from "node:crypto";
@@ -48,6 +49,7 @@ const queryBindings = {
   "usage.analysis": ["usageAnalysis", "thread_detail"],
   "output.inspect": ["outputInspect", "thread_detail"],
   "tools.history": ["toolsHistory", "thread_detail"],
+  "queue.lookup": ["queueLookup", "turn_control"],
   "turn.active": ["turnActive", "turn_control"],
   "rewind.preview": ["rewindPreview", "turn_control"],
   "mcp.connections": ["mcpConnections", "thread_mcp_connections"],
@@ -72,6 +74,7 @@ const queryBindings = {
   "pty.state": ["ptyState", "remote_pty"],
   "pty.list": ["ptyList", "remote_pty"],
   "pty.snapshot": ["ptySnapshot", "remote_pty"],
+  "tcp.servers": ["tcpServers", "service_forward_v2"],
   "tcp.services": ["tcpServices", "service_forward_v2"],
   "messaging.pdf": ["messagingPdf", "messaging_route"],
   "messaging.platforms": ["messagingPlatforms", "messaging_route"],
@@ -115,6 +118,11 @@ const queryBindings = {
   "research.listMathosSwarms": ["researchListMathosSwarms", "thread_research"],
   "checkout.discovery": ["checkoutDiscovery", "factory_federation_v2"],
   "checkout.status": ["checkoutStatus", "factory_federation_v2"],
+  "owner.watch": ["ownerWatch", "thread_navigation"],
+  "todo.cards": ["todoCards", "thread_todos"],
+  "operator.queue": ["operatorQueue", "operator_requests"],
+  "research.records": ["researchRecords", "thread_research"],
+  "notifications.inbox": ["notificationsInbox", "agent_notifications"],
 } as const satisfies Bindings<QueryTag>;
 
 const commandBindings = {
@@ -219,6 +227,12 @@ const commandBindings = {
   "pty.detach": ["ptyDetach", "remote_pty"],
   "pty.reattach": ["ptyReattach", "remote_pty"],
   "pty.close": ["ptyClose", "remote_pty"],
+  "tcp.stopServer": ["tcpStopServer", "service_forward_v2"],
+  "todo.change": ["todoChange", "thread_todos"],
+  "operator.respond": ["operatorRespond", "operator_requests"],
+  "research.apply": ["researchApply", "thread_research"],
+  "notifications.change": ["notificationsChange", "agent_notifications"],
+  "tcp.declareLink": ["tcpDeclareLink", "service_forward_v2"],
   "tcp.lease": ["tcpLease", "service_forward_v2"],
   "tcp.renew": ["tcpRenew", "service_forward_v2"],
   "tcp.release": ["tcpRelease", "service_forward_v2"],
@@ -281,7 +295,7 @@ const commandBindings = {
 
 type Registry = Pick<DesktopBackendRegistry,
   "getActiveTurnForThread" | "isThreadLocked" | "listBackends" | "listThreadMcpServers" | "describeThreadMcpConnections"
-  | "setThreadMcpConnections" | "setThreadLock" | "renameThread" | "startThread" | "forkThread"
+  | "readThreadMcpConnections" | "setThreadMcpConnections" | "setThreadLock" | "renameThread" | "startThread" | "forkThread"
   | "setThreadJobMonitorCreation" | "setThreadTokenMiser" | "setThreadModelSettings" | "interruptTurn"
   | "runCodexEnvironmentAction" | "setCodexThreadEnvironment" | "undoThreadRewind"
   | "onEvent" | "unsnoozeThreadAndAncestorsOnOperatorReply" | "submitTurn" | "submitTurnIfIdle" | "steerTurn">;
@@ -303,6 +317,8 @@ export type DesktopDomainOptions = Policy & {
   // Supply SqliteCommandReceiptStore from the profile's storage adapter.
   store: CommandReceiptStore;
   registry?: Registry;
+  admissionState?: OwnerQueries["threadAdmission"];
+  listProviders?: import("./federation-backend-bridge").FederationBackendOperations["listBackends"];
   admitSteer?: import("./federation-backend-bridge").FederationBackendOperations["steerTurn"];
   navigation?: {
     markLocalThreadSeen: typeof import("../app-server/mark-local-thread-seen").markLocalThreadSeen;
@@ -316,20 +332,23 @@ export type DesktopDomainOptions = Policy & {
   };
   recents?: Pick<typeof import("../storage/desktop-recents-service"), "listModelSettingsRecents" | "recordModelSettingsRecent">;
   messagingPlatforms?: () => Promise<MessagingPlatformStatus[]>;
-  factoryProjects?: (viewer: string) => Promise<FactoryPeerProjectsResponse>;
+  factoryProjects?: (viewer: string, request?: import("@pwragent/shared/factory-projection").FactoryPeerProjectsRequest) => Promise<FactoryPeerProjectsResponse>;
   // An immutable, viewer-filtered navigation observation and its owner cursor.
+  gitRefresh?: Partial<Pick<import("./federation-backend-bridge").FederationBackendOperations,
+    "refreshDirectoryGitStatuses" | "refreshThreadGitWorkingState" | "refreshThreadPullRequests">>;
   inventory?(viewer: string, signal: AbortSignal): Promise<{
     index: NavigationQueryIndex;
     snapshot: { epoch: bigint; seq: bigint };
   }>;
   projects?: Pick<RemoteProjectService, "handle">;
   tcp?: {
-    services: Pick<FederationServices, "list" | "lease" | "release" | "renew" | "remove" | "ownsLease">;
+    services: Pick<FederationServices, "list" | "lease" | "release" | "renew" | "remove" | "ownsLease"> & Partial<Pick<FederationServices, "declareLink" | "listServers" | "stopServer">>;
     threads(viewer: string): Iterable<ThreadKey>;
     // Point lookup against the same live visibility index as threads().
     hasThread(viewer: string, thread: ThreadKey): boolean;
   };
   pty?: {
+    terminateBackground?: import("./federation-backend-bridge").FederationBackendOperations["terminateBackgroundTerminal"];
     service: Pick<FederationPtyService, "resize" | "close">;
     owns(viewer: string, session: string, lease: string, stream?: number): boolean;
   };
@@ -372,13 +391,25 @@ export function page<T>(items: T[], { cursor, limit = 200 }: { cursor?: Uint8Arr
 const completed = { state: "completed", outcome: "completed" } as const;
 const failed = { state: "completed", outcome: "failed" } as const;
 
-function registryReads(registry: Registry): Partial<OwnerQueries> {
+function registryReads(registry: Registry, { admissionState: admission, listProviders }: DesktopDomainOptions): Partial<OwnerQueries> {
   return {
     async threadBackends(selector) {
+      if (selector.providerQuery) {
+        if (selector.cursor || selector.limit) deny(E.ERR_INVALID_REQUEST);
+        const result = await listProviders?.(selector.providerQuery) ?? unsupported();
+        const backends = result.backends.map(provider => {
+          const runtime = provider.acp?.runtime;
+          if (!runtime?.agentCapabilities || !provider.acp) return provider;
+          const { raw: _, ...agentCapabilities } = runtime.agentCapabilities;
+          return { ...provider, acp: { ...provider.acp, runtime: { ...runtime, agentCapabilities } } };
+        });
+        return { items: [], providers: omitUndefinedFields({ ...result, backends }) };
+      }
       const { backends } = await registry.listBackends();
       return page(backends.map(({ kind, label }) => ({ id: kind, name: label })), selector);
     },
-    async threadAdmission(thread) {
+    async threadAdmission(thread, context) {
+      if (thread.ownerAdmission) return admission ? admission(thread, context) : unsupported();
       const target = local(thread);
       const status = await registry.isThreadLocked(target) ? "locked"
         : registry.getActiveTurnForThread(target) ? "busy" : "idle";
@@ -389,16 +420,32 @@ function registryReads(registry: Registry): Partial<OwnerQueries> {
       return active ? { turnId: active.turnId } : {};
     },
     async mcpThreadConnections(selector) {
+      if (selector.mcpDetails) {
+        const mcpSelection = await registry.readThreadMcpConnections(local(selector.thread));
+        return { items: [], mcpSelection };
+      }
       const { connections } = await registry.describeThreadMcpConnections(local(selector.thread));
       return page(connections.map(({ connectionId, state, configured }) => ({
         id: connectionId, status: state, revision: revision([connectionId, state, configured]),
       })), selector);
     },
     async mcpDescribe(selector) {
+      if (selector.mcpDetails) {
+        const { backend, threadId, ...report } = await registry.describeThreadMcpConnections(local(selector.thread));
+        if (backend !== selector.thread.backend || threadId !== selector.thread.threadId) deny();
+        return { items: [], mcpReport: omitUndefinedFields(report) };
+      }
       const { connections } = await registry.describeThreadMcpConnections(local(selector.thread));
       return page(connections.map(({ connectionId, displayName }) => ({ id: connectionId, name: displayName })), selector);
     },
     async mcpServers(selector) {
+      if (selector.mcpDetails) {
+        const { backend, threadId, ...inventory } = await registry.listThreadMcpServers({
+          ...local(selector.thread), ...selector.mcpDetails,
+        });
+        if (backend !== selector.thread.backend || threadId !== selector.thread.threadId) deny();
+        return { items: [], mcpInventory: omitUndefinedFields(inventory) };
+      }
       const { servers } = await registry.listThreadMcpServers(local(selector.thread));
       return page(servers.map(({ name }) => ({ id: name, name })), selector);
     },
@@ -563,11 +610,11 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
       if (title !== undefined) await registry.renameThread({ ...result, name: title });
       return { ...completed, result: omitUndefinedFields(fork) };
     },
-    async threadLock(thread, { enabled }, context) {
-      await registry.setThreadLock({ ...local(thread), locked: enabled }, {
+    async threadLock(thread, { enabled, placementInput }, context) {
+      const result = await registry.setThreadLock({ ...local(thread), locked: enabled, ...placementInput }, {
         source: "peer", sourceInstanceId: context.authenticatedOrigin,
       });
-      return completed;
+      return placementInput ? placementResponse(result) : completed;
     },
     async threadTokenMiser(thread, { enabled }) {
       await registry.setThreadTokenMiser({ ...local(thread), enabled: enabled === "inherit" ? null : enabled });
@@ -579,20 +626,29 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
     },
     async threadModel(thread, model) {
       if (model.backend !== thread.backend) return failed;
+      if (model.modelOptions) {
+        const modelResult = omitUndefinedFields(await registry.setThreadModelSettings({ ...local(thread), ...model.modelOptions }));
+        return { ...completed, result: { revision: revision(modelResult), modelResult } };
+      }
       await registry.setThreadModelSettings({ ...local(thread), model: model.model, reasoningEffort: model.effort });
       return completed;
     },
-    async mcpConfigure(thread, { connections }) {
-      await registry.setThreadMcpConnections({ ...local(thread), connectionIds: connections });
-      return completed;
+    async mcpConfigure(thread, { connections, mcpOptions }) {
+      const mcpSelection = await registry.setThreadMcpConnections({ ...local(thread), connectionIds: connections, ...mcpOptions });
+      return mcpOptions ? { ...completed, result: { revision: revision(mcpSelection), mcpSelection } } : completed;
     },
-    async environmentRun(thread, { actionId }) {
-      await registry.runCodexEnvironmentAction({ ...local(thread), actionId });
-      return completed;
+    async environmentRun(thread, { actionId, environmentRequest }) {
+      const environmentResult = omitUndefinedFields(await registry.runCodexEnvironmentAction({
+        ...local(thread), actionId, ...environmentRequest,
+      }));
+      return environmentRequest ? { ...completed, result: { revision: revision(environmentResult), environmentResult } } : completed;
     },
-    async environmentSet(thread, { environmentId }) {
-      await registry.setCodexThreadEnvironment({ ...local(thread), environmentId });
-      return completed;
+    async environmentSet(thread, { environmentId, environmentRequest }) {
+      const environmentResult = omitUndefinedFields(await registry.setCodexThreadEnvironment({
+        ...local(thread), ...(!environmentRequest?.clear && { environmentId }),
+        ...(environmentRequest?.actionId && { actionId: environmentRequest.actionId }),
+      }));
+      return environmentRequest ? { ...completed, result: { revision: revision(environmentResult), environmentResult } } : completed;
     },
     async turnInterrupt(thread, { expectedTurnId }) {
       const target = local(thread);
@@ -684,8 +740,26 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
           turnId, disposition, holdReason, fallbackReason, queueEntryId, queueEntryCreatedAt, action,
         }) };
       }
-      const result = await registry.steerTurn(request, messageOrigin, turnInputSource);
-      return { state: "dispatched", result: { turnId: result.turnId } };
+      try {
+        const result = await registry.steerTurn(request, messageOrigin, turnInputSource);
+        return { state: "dispatched", result: { turnId: result.turnId } };
+      } catch (error) {
+        if (message.fallback === "none" || !isStaleSteerError(error)) throw error;
+        const origin: "manual" | "automation" = turnInputSource === "federation" ? "manual" : "automation";
+        if (message.fallback === "start") {
+          const { result: started } = await track(work, target, false, () => registry.submitTurnIfIdle({
+            ...target, messageOrigin, input: request.input, origin,
+          }));
+          if (started.status === "busy") return failed;
+          return { state: "dispatched", result: { turnId: started.turnId, disposition: "started" } };
+        }
+        const { result: queued } = await track(work, target, false, () => registry.submitTurn({
+          ...target, messageOrigin, input: request.input, origin, queueEntryId: work.workId,
+        }, turnInputSource));
+        return queued.status === "queued"
+          ? { state: "accepted", result: { turnId: "", disposition: "queued", queueEntryId: queued.entry.id } }
+          : { state: "dispatched", result: { turnId: queued.turnId, disposition: "started" } };
+      }
     },
   };
 }
@@ -711,13 +785,25 @@ function bindGit(options: DesktopDomainOptions, reads: Partial<OwnerQueries>) {
     if (!row) deny();
     return { index, row };
   }
-  reads.gitStatus = async ({ dirId }, context) => {
+  reads.gitStatus = async ({ dirId, directoryRefresh }, context) => {
+    if (directoryRefresh) {
+      const { additional, force } = directoryRefresh;
+      if (!options.gitRefresh?.refreshDirectoryGitStatuses) deny(E.ERR_PROFILE_UNSUPPORTED);
+      return options.gitRefresh.refreshDirectoryGitStatuses(omitUndefinedFields({ directoryKeys: [dirId, ...additional], force }));
+    }
     const { index, snapshot } = await observe(context);
     const directory = index.directories.find(item => item.key === dirId);
     if (!directory) deny();
     return { typedState: summary(directory), snapshot };
   };
   reads.gitWorkingState = async (selector, context) => {
+    if (selector.refreshTrigger) {
+      if (!options.gitRefresh?.refreshThreadGitWorkingState) deny(E.ERR_PROFILE_UNSUPPORTED);
+      const { scheduled } = await options.gitRefresh.refreshThreadGitWorkingState({
+        ...local(selector.thread), trigger: selector.refreshTrigger,
+      });
+      return { items: [], scheduled };
+    }
     const { row, index } = await lookup(selector.thread, context);
     const directories = new Map(index.directories.map(item => [item.path, item]));
     const activePath = navigationWorkingStatePath(row);
@@ -742,6 +828,12 @@ function bindGit(options: DesktopDomainOptions, reads: Partial<OwnerQueries>) {
     }), selector);
   };
   reads.gitPullRequests = async (selector, context) => {
+    if (selector.refreshIntent) {
+      if (!options.gitRefresh?.refreshThreadPullRequests) deny(E.ERR_PROFILE_UNSUPPORTED);
+      const result = await options.gitRefresh.refreshThreadPullRequests({ ...local(selector.thread), ...selector.refreshIntent });
+      if (result.backend !== selector.thread.backend || result.threadId !== selector.thread.threadId) deny();
+      return { items: [], pullRefresh: omitUndefinedFields(result) };
+    }
     const { row } = await lookup(selector.thread, context);
     return page((row.prs ?? []).map(({ org, repo, number, title }) => ({ org, repo, number, title: title ?? "" })), selector);
   };
@@ -805,20 +897,58 @@ function bindTcp(tcp: NonNullable<DesktopDomainOptions["tcp"]>, reads: Partial<O
     if (services.ownsLease(viewer, input.lease, serviceId, input.port)) return lease;
     leases.delete(input.lease);
   }
+  // Discovery includes undeclared listeners. The owner verifies process
+  // ownership independently of the advertised service index.
+  reads.tcpServers = async (target, { signal }) => {
+    signal.throwIfAborted();
+    const servers = await services.listServers?.(local(target)) ?? unsupported();
+    return { servers: servers.slice(0, 64).map(({ serverId, port, command }) => ({ serverId, port, command })) };
+  };
+  writes.tcpStopServer = async (target, { serverId, port }, caller) => {
+    if (!services.stopServer) return unsupported();
+    await services.stopServer(local(target), serverId, port, caller.recheck);
+    return completed;
+  };
   reads.tcpServices = async (selector, context) => {
     const items = [];
+    if (selector.declarations) {
+      if (!selector.thread) deny(E.ERR_INVALID_REQUEST);
+      const thread = local(selector.thread);
+      const servicesForThread = tcp.hasThread(context.authenticatedOrigin, thread) ? await services.list(thread) : [];
+      const { items: declarations, nextCursor } = page(servicesForThread, selector);
+      return { items: [], declarations, ...(nextCursor && { nextCursor }) };
+    }
+    if (selector.thread) {
+      const thread = local(selector.thread);
+      if (tcp.hasThread(context.authenticatedOrigin, thread)) {
+        for (const { serviceId, name, port } of await services.list(thread)) {
+          items.push({ serviceId, name, port });
+        }
+      }
+      return page(items, selector);
+    }
     for await (const { service: { serviceId, name, port } } of visible(context.authenticatedOrigin, context.signal)) {
       items.push({ serviceId, name, port });
     }
     return page(items, selector);
   };
-  writes.tcpLease = async ({ serviceId }, { port, requestedExpiry }, { authenticatedOrigin: viewer }) => {
+  writes.tcpDeclareLink = async (target, endpoint, caller) => {
+    const result = await services.declareLink?.({ ...local(target), ...endpoint }, caller.recheck) ?? unsupported();
+    return { ...completed, result };
+  };
+  writes.tcpLease = async ({ serviceId }, { port, requestedExpiry }, { authenticatedOrigin: viewer, recheck }) => {
     for await (const { service, thread } of visible(viewer)) {
       if (service.serviceId !== serviceId || service.port !== port) continue;
       const now = BigInt(Date.now());
       for (const [id, lease] of leases) if (lease.expiresAtMs <= now) leases.delete(id);
       if (requestedExpiry <= now || !tcp.hasThread(viewer, thread)) return failed;
+      recheck?.();
       const { leaseId } = await services.lease(viewer, thread, serviceId);
+      try { recheck?.(); }
+      catch (error) {
+        services.release(viewer, leaseId);
+        throw error;
+      }
       const expiresAtMs = now + BigInt(SERVICE_LEASE_MS);
       if (!tcp.hasThread(viewer, thread) || expiresAtMs <= BigInt(Date.now())) {
         services.release(viewer, leaseId);
@@ -843,13 +973,14 @@ function bindTcp(tcp: NonNullable<DesktopDomainOptions["tcp"]>, reads: Partial<O
     leases.delete(input.lease);
     return completed;
   };
-  writes.tcpRemove = async ({ serviceId }, input, { authenticatedOrigin: viewer }) => {
+  writes.tcpRemove = async ({ serviceId }, input, { authenticatedOrigin: viewer, recheck }) => {
     const lease = ownedLease(viewer, serviceId, input);
     if (!lease) return failed;
     const current = await services.list(lease.thread);
     if (!current.some(service => service.serviceId === serviceId && service.port === input.port)) return failed;
     // A release, renewal or visibility change can race the authoritative lookup.
     if (ownedLease(viewer, serviceId, input) !== lease) return failed;
+    recheck?.();
     services.remove(lease.thread, serviceId);
     // FederationServices removes this service for all viewers in the same turn.
     for (const [id, entry] of leases) if (entry.serviceId === serviceId) leases.delete(id);
@@ -864,7 +995,13 @@ function bindPty(pty: NonNullable<DesktopDomainOptions["pty"]>, writes: Partial<
     pty.service.resize(viewer, { sessionId, cols: columns, rows });
     return completed;
   };
-  writes.ptyClose = async ({ sessionId }, { lease, retainHistory, streamId }, { authenticatedOrigin: viewer }) => {
+  writes.ptyClose = async ({ sessionId }, input, { authenticatedOrigin: viewer }) => {
+    if ("backgroundThread" in input) {
+      if (!pty.terminateBackground) unsupported();
+      const result = await pty.terminateBackground({ ...local(input.backgroundThread), processId: sessionId });
+      return { ...completed, result: { revision: revision(result), terminated: result.terminated } };
+    }
+    const { lease, retainHistory, streamId } = input;
     if (!pty.owns(viewer, sessionId, lease, streamId)) return failed;
     pty.service.close(viewer, { sessionId, ...(retainHistory !== undefined && { retainHistory }),
       ...(streamId !== undefined && { pwf3StreamId: streamId }) });
@@ -876,8 +1013,13 @@ function check(options: DesktopDomainOptions, context: OwnerContext, request: Re
   const viewer = context.authenticatedOrigin;
   const read = "selector" in request;
   const target = read ? request.selector : request.target;
-  const mask = read ? queries[request.tag].mask : commands[request.tag].mask;
-  const capability = read ? queryBindings[request.tag][1] : commandBindings[request.tag][1];
+  const mask = request.tag === "operator.respond" && request.target.operatorAction === "markSeen" ? 3n
+    : read ? queries[request.tag].mask : commands[request.tag].mask;
+  const capability = request.tag === "operator.queue" && request.selector.kind === "listDismissed" ? "operator_questions"
+    : request.tag === "operator.respond" && request.target.operatorAction === "dismiss" ? "operator_questions"
+    : request.tag === "thread.admission" && request.selector.ownerAdmission ? "messaging_route"
+    : request.tag === "search.metadata" && request.selector.jump ? "thread_navigation"
+      : read ? queryBindings[request.tag][1] : commandBindings[request.tag][1];
   const live = context.currentAccess?.();
   if (context.currentAccess && !live) deny();
   if (live) context = { ...context, grants: context.grants & live.grants, threadAuthority: live.threadAuthority };
@@ -886,6 +1028,20 @@ function check(options: DesktopDomainOptions, context: OwnerContext, request: Re
     || !viewer || viewer === options.owner || (mask & ~context.grants)
     || ("owner" in target && target.owner !== options.owner)
     || !caps.includes(capability) || !options.authorize(context, request, caps)) deny();
+  if (request.tag === "thread.admission" && request.selector.ownerAdmission && !(context.grants & 2048n)) deny();
+  if (request.tag === "thread.backends" && request.selector.providerQuery
+    && (context.callerNamespace || !caps.includes("thread_detail") || !(context.grants & 2n))) deny();
+  if ((request.tag === "factory.items" || request.tag === "factory.prStates") && request.selector.peerQuery
+    && (context.callerNamespace || !caps.includes("thread_navigation") || !(context.grants & 1n))) deny();
+  if (request.tag === "dependency.write") {
+    if (!caps.includes("turn_control")) deny();
+    if ("typedInput" in request && "dependencyMutation" in request.typedInput) {
+      const { action, provenance } = request.typedInput.dependencyMutation;
+      if (action === "hold" && !caps.includes("thread_dependency_holds_v1")) deny();
+      if ((action === "record_notice" || action === "check_notices") && !caps.includes("thread_dependency_notices_v1")) deny();
+      if (provenance && (action !== "create" || !caps.includes("thread_dependency_provenance_v1"))) deny();
+    }
+  }
   if (request.tag === "turn.start" && options.turnService) {
     if (!options.origin || request.target.durableFiles || ("typedInput" in request && request.typedInput.durableFiles)) deny();
     try {
@@ -919,6 +1075,11 @@ function check(options: DesktopDomainOptions, context: OwnerContext, request: Re
   }
   if ("typedInput" in request) {
     const input = request.typedInput;
+    if (request.tag === "environment.continue" && request.typedInput.environmentRequest?.fallbackTurn) {
+      const fallback = request.typedInput.environmentRequest.fallbackTurn;
+      if (context.callerNamespace || (context.grants & 7n) !== 7n || !caps.includes("turn_control")
+        || fallback.executionMode === "full-access" || fallback.sandbox !== undefined || fallback.approvalPolicy !== undefined) deny();
+    }
     if (request.tag === "turn.start") {
       const m = request.typedInput;
       const bounds = m.boundedStart;
@@ -945,24 +1106,35 @@ function unsupported(): never {
   return deny(E.ERR_PROFILE_UNSUPPORTED);
 }
 
+function placementResponse<T extends object>(value: T) {
+  const placementResult = omitUndefinedFields(value);
+  return { ...completed, result: { revision: revision(placementResult), placementResult } };
+}
+
 function bindNavigation(nav: NonNullable<DesktopDomainOptions["navigation"]>, writes: Partial<OwnerCommands>) {
-  writes.threadSeen = async (thread, { seq }) => {
-    if (seq > BigInt(Number.MAX_SAFE_INTEGER)) return failed;
-    await nav.markLocalThreadSeen({ ...local(thread), seenUpdatedAt: Number(seq) });
-    return completed;
+  writes.threadSeen = async (thread, { seq, placementInput }) => {
+    if (seq > BigInt(Number.MAX_SAFE_INTEGER) || (placementInput?.keepWatermark && seq)) return failed;
+    const result = await nav.markLocalThreadSeen({
+      ...local(thread), ...(!placementInput?.keepWatermark && { seenUpdatedAt: Number(seq) }),
+      ...(placementInput?.seenAt !== undefined && { seenAt: placementInput.seenAt }),
+    });
+    return placementInput ? placementResponse(result) : completed;
   };
-  writes.directoryPin = async ({ dirId }, { enabled }) => {
-    await nav.setLocalDirectoryPin({ directoryKey: dirId, pinned: enabled });
-    return completed;
+  writes.directoryPin = async ({ dirId }, { enabled, placementInput }) => {
+    if (placementInput?.rank && !enabled) return failed;
+    const result = await nav.setLocalDirectoryPin({
+      directoryKey: dirId, ...(placementInput?.rank ? { pinnedRank: placementInput.rank } : { pinned: enabled }),
+    });
+    return placementInput ? placementResponse(result) : completed;
   };
-  writes.threadSnooze = async (thread, { until }) => {
+  writes.threadSnooze = async (thread, { until, placementInput }) => {
     if (until > BigInt(Number.MAX_SAFE_INTEGER)) return failed;
     const result = await nav.setLocalThreadSnooze({ ...local(thread), snoozedUntil: until ? Number(until) : null });
-    return result.refusal ? failed : completed;
+    return placementInput ? placementResponse(result) : result.refusal ? failed : completed;
   };
-  writes.threadSettle = async (thread, { enabled }) => {
-    const result = await nav.setLocalThreadSettled({ ...local(thread), settled: enabled });
-    return result.refusal ? failed : completed;
+  writes.threadSettle = async (thread, { enabled, placementInput }) => {
+    const { viewerMount: _local, ...result } = await nav.setLocalThreadSettled({ ...local(thread), settled: enabled, ...placementInput });
+    return placementInput ? placementResponse(result) : result.refusal ? failed : completed;
   };
 }
 
@@ -976,15 +1148,15 @@ export type DesktopServices = Required<Pick<DesktopDomainOptions,
 export type PlatformReads = Omit<OwnerQueries,
   "directoryRoots" | "threadBackends" | "threadAdmission" | "turnActive" | "mcpThreadConnections" | "mcpDescribe"
   | "mcpServers" | "adminApplications" | "adminLoad" | "modelRecents" | "messagingPlatforms" | "factoryProjects"
-  | "gitStatus" | "gitWorkingState" | "gitPullRequests" | "tcpServices">;
-type OptionalWrites = "filePush" | "messagingExportOriginal" | "ptyRename";
+  | "gitStatus" | "gitWorkingState" | "gitPullRequests" | "tcpServices" | "tcpServers">;
+type OptionalWrites = "filePush" | "messagingExportOriginal" | "ptyRename"
+  | "outpostModelSync" | "outpostUpdate" | "outpostShutdown";
 export type PlatformWrites = Partial<Pick<OwnerCommands, OptionalWrites>> & Omit<OwnerCommands, OptionalWrites
   | "threadCreate" | "threadFork" | "threadRename" | "threadLock" | "threadTokenMiser" | "threadJobMonitor"
   | "threadModel" | "mcpConfigure" | "environmentRun" | "environmentSet" | "turnInterrupt" | "turnStart"
   | "turnQueue" | "turnSteer" | "modelRecord" | "threadSeen" | "directoryPin" | "threadSnooze" | "threadSettle"
-  | "gitClone" | "gitCancelClone" | "tcpLease" | "tcpRenew" | "tcpRelease" | "tcpRemove" | "ptyResize" | "ptyClose"
-  | "threadUndoRewind"
-  | "outpostModelSync" | "outpostUpdate" | "outpostShutdown">;
+  | "gitClone" | "gitCancelClone" | "tcpDeclareLink" | "tcpStopServer" | "tcpLease" | "tcpRenew" | "tcpRelease" | "tcpRemove" | "ptyResize" | "ptyClose"
+  | "threadUndoRewind">;
 
 export function createDesktopDomainDispatcher(options: DesktopDomainOptions & DesktopServices & {
   reads: PlatformReads;
@@ -994,7 +1166,7 @@ export function createDesktopDomainDispatcher(options: DesktopDomainOptions & De
 }
 
 export function createDesktopDomainAdapter(options: DesktopDomainOptions): DomainDispatcher {
-  const reads: Partial<OwnerQueries> = options.registry ? registryReads(options.registry) : {};
+  const reads: Partial<OwnerQueries> = options.registry ? registryReads(options.registry, options) : {};
   const writes: Partial<OwnerCommands> = options.registry ? registryWrites(options.registry, options,
     (work, progress) => dispatcher.receipts.update(work, progress)) : {};
   const { admin, recents, threadService } = options;
@@ -1012,7 +1184,7 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
   }
   const registry = options.registry;
   if (registry) {
-    writes.threadUndoRewind = async (target, { requestId }, caller) => {
+    writes.threadUndoRewind = async (target, { requestId, undoDetails }, caller) => {
       if (target.backend !== "claude") return failed;
       let receipt;
       try {
@@ -1024,28 +1196,44 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
         throw error;
       }
       if (receipt.tag !== "thread.rewind" || receipt.outcome !== "completed" || !receipt.result) return failed;
+      if (receipt.result.rewindResult?.logged === false) return failed;
       const hex = Buffer.from(receipt.result.revision).toString("hex");
       const rewindId = [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
-      await registry.undoThreadRewind({ ...local(target), rewindId });
-      return completed;
+      const result = await registry.undoThreadRewind({ ...local(target), rewindId });
+      if (!undoDetails) return completed;
+      if (result.rewindId !== rewindId || result.backend !== target.backend || result.threadId !== target.threadId) return failed;
+      return { ...completed, result: { revision: revision(result.updatedAt), undoneAt: result.updatedAt } };
     };
   }
   if (admin) {
     reads.adminApplications = async selector => {
+      if (selector.observation) return { items: [], applications: omitUndefinedFields(await admin.readApplications()) };
       const { terminals, editors } = await admin.readApplications();
       return page([...editors, ...terminals].map(({ id, name }) => ({ id, name })), selector);
     };
-    reads.adminLoad = async () => {
-      const { cpuCount, loadAvg1 } = await admin.getLoadStatus();
-      if (!cpuCount) unsupported();
-      return { capacity: cpuCount, busy: Math.min(cpuCount, Math.max(0, Math.round(loadAvg1))) };
+    reads.adminLoad = async selector => {
+      const load = await admin.getLoadStatus();
+      const capacity = load.cpuCount ?? 0;
+      if (!capacity && !selector.observation) unsupported();
+      return {
+        capacity, busy: Math.min(capacity, Math.max(0, Math.round(load.loadAvg1))),
+        ...(selector.observation && { load: omitUndefinedFields(load) }),
+      };
     };
   }
   if (recents) {
-    reads.modelRecents = async selector => page(recents.listModelSettingsRecents("composer").flatMap(
-      ({ backend, model, reasoningEffort }) => model ? [{ backend, model, ...(reasoningEffort && { effort: reasoningEffort }) }] : [],
-    ), selector);
-    writes.modelRecord = async (_, { backend, model, effort }) => {
+    reads.modelRecents = async selector => {
+      const items = recents.listModelSettingsRecents(selector.recentScope ?? "composer");
+      if (selector.recentScope) return { items: [], settings: omitUndefinedFields(items) };
+      return page(items.flatMap(({ backend, model, reasoningEffort }) =>
+        model ? [{ backend, model, ...(reasoningEffort && { effort: reasoningEffort }) }] : []), selector);
+    };
+    writes.modelRecord = async (_, input) => {
+      if ("recentScope" in input) {
+        recents.recordModelSettingsRecent(input.recentScope, input.recent);
+        return completed;
+      }
+      const { backend, model, effort } = input;
       if (!isAppServerBackendKind(backend)) return failed;
       recents.recordModelSettingsRecent("composer", { backend, model, reasoningEffort: effort });
       return completed;
@@ -1054,13 +1242,19 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
   if (options.navigation) bindNavigation(options.navigation, writes);
   if (options.messagingPlatforms) {
     const platforms = options.messagingPlatforms;
-    reads.messagingPlatforms = async selector => page((await platforms()).map(({ platform, health, changedAt }) => ({
-      id: platform, status: health, revision: revision([platform, health, changedAt]),
-    })), selector);
+    reads.messagingPlatforms = async selector => selector.observation
+      ? { items: [], platforms: omitUndefinedFields(await platforms()) }
+      : page((await platforms()).map(({ platform, health, changedAt }) => ({
+        id: platform, status: health, revision: revision([platform, health, changedAt]),
+      })), selector);
   }
   if (options.factoryProjects) {
     const projects = options.factoryProjects;
     reads.factoryProjects = async (selector, context) => {
+      if (selector.projectSelection) {
+        if (selector.cursor || selector.limit) deny(E.ERR_INVALID_REQUEST);
+        return { items: [], catalog: omitUndefinedFields(await projects(context.authenticatedOrigin, selector.projectSelection)) };
+      }
       const result = await projects(context.authenticatedOrigin);
       if (result.truncated) deny(E.ERR_ITEM_TOO_LARGE);
       return page(result.projects.map(({ ownerProjectKey, label }) => ({ id: ownerProjectKey, name: label })), selector);
@@ -1100,7 +1294,7 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
         if (followUp) {
           if (fallback !== "queue" || messageOrigin || context.callerNamespace || !options.admitSteer
             || !options.capabilities(context.authenticatedOrigin).includes("scheduled_actions")) deny();
-        } else if (fallback !== "none") unsupported();
+        }
       }
       if ((request.tag === "turn.start" || request.tag === "turn.queue" || request.tag === "turn.steer")
         && request.typedInput.resources?.length && !options.input && !options.writes?.[commandBindings[request.tag][0]]) unsupported();
@@ -1129,7 +1323,10 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
         // Only widen at the correlated table lookup, as in DomainDispatcher.
         const handle = commandHandlers[command.tag] as (services: OwnerCommands, input: Dispatch,
           caller: OwnerContext, work: CommandWork) => Promise<CommandProgress>;
-        const caller = { ...admitted, requestId: command.requestId };
+        const caller = { ...admitted, requestId: command.requestId, recheck() {
+          context.signal?.throwIfAborted();
+          check(options, context, command, true);
+        } };
         return handle(actions, command, caller, work);
       });
     }

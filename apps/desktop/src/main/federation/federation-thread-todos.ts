@@ -175,6 +175,11 @@ export class FederatedThreadTodoService {
     target ??= explicitlyLocal ? undefined : windowTarget;
     if (target) {
       if (operation === "listTodos") delete request.includeConnectedPeers;
+      if (operation === "updateReview" && typeof request.todoId === "string") {
+        const card = parseRemoteThreadTodoId(request.todoId);
+        if (card && card.instanceId !== target.instanceId) throw new Error("Review and follow-up must share an owner.");
+        if (card) request.todoId = card.id;
+      }
       // An owner that predates `declined` accepts only `dismissed` for a
       // finding, and every owner still takes that name, so it crosses as that.
       if (operation === "updateReview" && request.itemId !== undefined && request.status === "declined") {

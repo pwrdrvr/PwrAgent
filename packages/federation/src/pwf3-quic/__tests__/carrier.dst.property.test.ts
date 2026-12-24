@@ -103,7 +103,7 @@ it("binds every negotiated field and direction to the proof", () => {
 
 type Step = "terminal" | "exit" | "bulk" | "rpc";
 
-it("keeps terminal output ahead of its exit across lanes under loss and reordering", async () => {
+it("keeps each terminal ordered through reset while RPC and bulk lanes reorder", async () => {
   await fc.assert(fc.asyncProperty(
     fc.array(fc.constantFrom<Step>("terminal", "exit", "bulk", "rpc"), { minLength: 1, maxLength: 20 }),
     fc.infiniteStream(fc.nat()), async (steps, choices) => {
@@ -117,31 +117,32 @@ it("keeps terminal output ahead of its exit across lanes under loss and reorderi
           }
         } },
       });
-      let output = 0;
-      const order: string[][] = [];
+      let terminal = 1;
+      const realtime = new Map<number, string[]>();
       const requests: string[] = [];
       for (const step of steps) {
-        if (step === "terminal") {
-          client.send({ lane: 4, frameType: 1, streamId: 1, flags: 0, payload: Buffer.alloc(9) });
-          output++;
+        if (step === "terminal" || step === "exit") {
+          const frameType = step === "terminal" ? 1 : 6;
+          const events = realtime.get(terminal) ?? [];
+          events.push("4:" + terminal + ":" + frameType);
+          realtime.set(terminal, events);
+          client.send({ lane: 4, frameType, streamId: terminal, flags: 0, payload: Buffer.alloc(9) });
+          if (step === "exit") terminal += 2;
         } else if (step === "bulk") {
           client.send({ lane: 5, frameType: 1, streamId: 5, flags: 0, payload: Buffer.alloc(60000) });
         } else {
           const id = client.allocateRpcId();
-          const method = step === "exit" ? "federation.envelope" : "backend.readThread";
+          const method = "navigation.read";
           client.request(id, method, 60000, chunk, client.signal);
           requests.push("2:" + id + ":1");
-          if (step === "exit") order.push([String(output), "2:" + id + ":1"]);
         }
       }
       await network.drain();
       expect(client.closeCode).toBeUndefined();
       expect(server.closeCode).toBeUndefined();
       expect(seen.filter(key => key.startsWith("2:"))).toEqual(requests);
-      expect(seen.filter(key => key.startsWith("4:"))).toHaveLength(output);
-      for (const [before, exit] of order) {
-        const ahead = seen.slice(0, seen.indexOf(exit!)).filter(key => key.startsWith("4:")).length;
-        expect(ahead).toBeGreaterThanOrEqual(Number(before));
+      for (const [id, order] of realtime) {
+        expect(seen.filter(key => key.startsWith("4:" + id + ":"))).toEqual(order);
       }
       client.close();
       server.close();
@@ -159,7 +160,7 @@ it("answers an RPC while bulk data is lost", async () => {
   network.stall(5);
   client.send({ lane: 5, frameType: 1, streamId: 5, flags: 0, payload: Buffer.alloc(200000) });
   const id = client.allocateRpcId();
-  client.request(id, "federation.envelope", 60000, chunk, client.signal);
+  client.request(id, "navigation.read", 60000, chunk, client.signal);
   await network.drain();
   expect(replies).toEqual([id]);
   client.close();

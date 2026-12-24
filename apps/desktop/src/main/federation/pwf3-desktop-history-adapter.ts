@@ -13,7 +13,7 @@ import type { NativeHost } from "./pwf3-native-application";
 
 interface Options {
   history?: OwnerHistory;
-  media?: ReturnType<typeof desktopHistoryMedia>;
+  media?: Pick<ReturnType<typeof desktopHistoryMedia>, "capture" | "canRead">;
   registry: Pick<DesktopBackendRegistry, "readThread"> & Partial<Pick<DesktopBackendRegistry, "getActiveTurnForThread">>;
   // The owner journal must advance on every transcript change, including
   // resets. Capture both sides of asynchronous provider pagination.

@@ -142,17 +142,51 @@ jobs:
               "packages/federation/src/connect.ts",
               "packages/federation/src/pwf3-transport/connect-route.ts",
               "packages/federation/src/pwf3/cbor-values.ts",
+              "packages/shared/src/api-keys.ts",
               "packages/shared/src/codex-async-questions.ts",
               "packages/shared/src/codex-git-action-directives.ts",
+              "packages/shared/src/codex-model-order.ts",
+              "packages/shared/src/codex-model-providers.ts",
+              "packages/shared/src/codex-provider-gateway.ts",
+              "packages/shared/src/contracts/celestial.ts",
               "packages/shared/src/contracts/durable-turn-requests.ts",
               "packages/shared/src/contracts/forge-references.ts",
+              "packages/shared/src/contracts/messaging-tools.ts",
+              "packages/shared/src/contracts/navigation.ts",
+              "packages/shared/src/contracts/pwf3-accounting.ts",
+              "packages/shared/src/contracts/pwf3-backend-catalog.ts",
+              "packages/shared/src/contracts/pwf3-checkouts.ts",
+              "packages/shared/src/contracts/pwf3-dependencies.ts",
+              "packages/shared/src/contracts/pwf3-factory-fleet.ts",
+              "packages/shared/src/contracts/pwf3-factory-reads.ts",
+              "packages/shared/src/contracts/pwf3-factory-v2.ts",
+              "packages/shared/src/contracts/pwf3-forge-reads.ts",
+              "packages/shared/src/contracts/pwf3-forge.ts",
+              "packages/shared/src/contracts/pwf3-history-entry.ts",
+              "packages/shared/src/contracts/pwf3-host-observations.ts",
+              "packages/shared/src/contracts/pwf3-launchpad.ts",
+              "packages/shared/src/contracts/pwf3-mcp.ts",
+              "packages/shared/src/contracts/pwf3-messaging.ts",
               "packages/shared/src/contracts/pwf3-navigation-fields.ts",
+              "packages/shared/src/contracts/pwf3-owner-work.ts",
+              "packages/shared/src/contracts/pwf3-placement.ts",
+              "packages/shared/src/contracts/pwf3-pricing.ts",
               "packages/shared/src/contracts/pwf3-registry.ts",
               "packages/shared/src/contracts/pwf3-schema.ts",
               "packages/shared/src/contracts/pwf3-selected-detail.ts",
               "packages/shared/src/contracts/pwf3.ts",
+              "packages/shared/src/contracts/thread-search.ts",
+              "packages/shared/src/forge-hosts.ts",
+              "packages/shared/src/forge-product.ts",
+              "packages/shared/src/github-mcp.ts",
               "packages/shared/src/linear-paste.ts",
+              "packages/shared/src/model-context-variant.ts",
+              "packages/shared/src/model-menu.ts",
+              "packages/shared/src/opencode-providers.ts",
+              "packages/shared/src/openrouter-assumed-pricing.ts",
+              "packages/shared/src/provider-picker.ts",
               "packages/shared/src/queued-display-text.ts",
+              "packages/shared/src/token-usage-pricing.ts",
             ]);
             const isIosInput = (path) => !isNonProductPath(path) && (
               isIosOnlyPath(path) || iosClientInputs.has(path) || path.startsWith("apps/desktop/build/icon.icon/")
@@ -590,6 +624,13 @@ jobs:
           tar -xOzf "$runtime/antigravity-plain.tar.gz" antigravity > "$runtime/agy-plain"
           chmod +x "$runtime/agy-plain"
           rm -f "$runtime/antigravity-plain.tar.gz"
+
+      - name: Enforce native PWF3 cutover and wire compatibility
+        run: >-
+          pnpm exec vitest run --config vitest.workspace.mts
+          pwf3-tier2-no-legacy-gate pwf3-tier2-complete-cutover pwf3-tier2-owner-work pwf3-tier2-dispatch pwf3-tier2-checkouts pwf3-tier2-queue pwf3-tier2-factory pwf3-tier2-schedules
+          pwf3-tier2-controls pwf3-tier2-forge connect-links.test.ts pwf3-resource-rpc.test.ts pwf3-desktop-engine.test.ts federation-shutdown.test.ts pwf3-graph-acceptance-gate
+          pwf3-desktop-event-publisher.test.ts pwf3-compatibility pwf3-registry.test.ts
 
       - name: Run lint, bytecode, boundary, typecheck, and model request budgets in parallel
         id: lint-parallel

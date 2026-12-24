@@ -11,6 +11,21 @@ import { decodeValue, SchemaError } from "@pwragent/shared/contracts/pwf3-schema
 import { collectionRule, denied } from "./policy";
 import { body, readRequest, record, requestMap, responseMap, tuple, uint } from "./wire";
 
+function inspection(request: CollectionRead) {
+  const scope = request.scope_params;
+  if (!(scope instanceof Map)) return;
+  if (request.collection_id === Id.THREAD_QUEUE && scope.get(2) === "entry") return { version: scope.has(4) ? 5 : 1 };
+  if (request.collection_id === Id.THREAD_DEPENDENCIES && scope.get(1) === "feed" && scope.has(3)) return { version: 5 };
+  if (request.collection_id === Id.SCHEDULED_ACTIONS && scope.get(1) === "project" && scope.has(3)) return { version: 5 };
+}
+
+function inspectionError(session: Session, request: CollectionRead, mask: bigint) {
+  const required = inspection(request);
+  if (!required) return;
+  if ((mask & 3n) !== 3n) return E.ERR_SCOPE_DENIED;
+  if ((session.profiles?.get(Pwf3ProfileId.THREADS_CORE) ?? 0) < required.version) return E.ERR_PROFILE_UNSUPPORTED;
+}
+
 function negotiated(session: Session, request: CollectionRead): CollectionRead {
   if (!request.known_baseline || (session.features & Pwf3CoreFeature.CORE_COLLECTION_DELTA)) return request;
   return { ...request, known_baseline: undefined };
@@ -62,6 +77,9 @@ function nativeScope({ collection_id: id, scope_params: scope }: CollectionRead)
     if (id === Id.PROJECT_DIRS) return tuple("roots");
     if (id === Id.PEER_DIRECTORY) return tuple("visible");
   } else if (scope instanceof Map && typeof scope.get(1) === "string" && typeof scope.get(2) === "string") {
+    if (id === Id.THREAD_TODOS && (scope.get(1) === "feed" || scope.get(1) === "project")) return scope;
+    if (id === Id.THREAD_DEPENDENCIES && scope.get(1) === "feed" && scope.has(3)) return scope;
+    if (id === Id.SCHEDULED_ACTIONS && scope.get(1) === "project") return scope;
     if (id === Id.THREAD_QUEUE) return tuple(scope, "summary");
     if (id === Id.THREAD_TODOS || id === Id.THREAD_DEPENDENCIES || id === Id.SCHEDULED_ACTIONS) return tuple("thread", scope);
   }
@@ -76,7 +94,9 @@ function inventoryRequest(request: CollectionRead) {
       && scope.get(3) instanceof Map && record(scope.get(3)).size === 1 && record(scope.get(3)).get(1) === "inventory")) {
     return { ...request, scope_params: null };
   }
-  if ((id === Id.THREAD_TODOS || id === Id.THREAD_DEPENDENCIES || id === Id.SCHEDULED_ACTIONS) && scope.get(1) === "thread") {
+  // Keep the explicit to-do discriminator through relay forwarding. A
+  // thread id may itself be "feed" or "project".
+  if ((id === Id.THREAD_DEPENDENCIES || id === Id.SCHEDULED_ACTIONS) && scope.get(1) === "thread") {
     return { ...request, scope_params: scope.get(2)! };
   }
   return request;
@@ -94,8 +114,14 @@ export function registeredProjection(request: CollectionRead) {
   const { collection_id: id, scope_params: scope } = request;
   if (!(scope instanceof Map)) return false;
   return (id === Id.PEER_DIRECTORY && scope.get(1) === "visible")
+    || (id === Id.THREAD_LIST && scope.has(4) && (scope.get(1) === "project" || scope.get(1) === "archive"))
     || (id === Id.THREAD_LIST && (scope.get(1) === "lens" || scope.get(1) === "exact" || scope.get(1) === "gateway" || connectOwnerRead(request)))
-    || (id === Id.THREAD_QUEUE && scope.get(1) instanceof Map);
+    || (id === Id.PROJECT_DIRS && scope.get(1) === "roots")
+    || (id === Id.THREAD_QUEUE && scope.get(1) instanceof Map)
+    || (id === Id.THREAD_TODOS && (scope.get(1) === "feed" || scope.get(1) === "project"))
+    || (id === Id.THREAD_DEPENDENCIES && scope.get(1) === "feed" && scope.has(3))
+    || (id === Id.SCHEDULED_ACTIONS && scope.get(1) === "project" && scope.has(3))
+    || ((id === Id.THREAD_TODOS || id === Id.THREAD_DEPENDENCIES || id === Id.SCHEDULED_ACTIONS) && scope.get(1) === "thread");
 }
 
 // One client per session. The composition root shares the ID allocator with other RPC clients.
@@ -123,6 +149,8 @@ export class CollectionRpc {
     if (this.closed !== undefined) return Promise.resolve(failure(this.closed));
     if (signal.aborted) return Promise.resolve(failure(E.ERR_CANCELLED));
     if (budget <= 0) return Promise.resolve(failure(E.ERR_DEADLINE_EXCEEDED));
+    const error = inspectionError(session, request, session.peerReceiveScopes);
+    if (error) return Promise.resolve(failure(error));
     const id = this.nextId();
     return new Promise(resolve => {
       const cancel = () => finish(failure(E.ERR_CANCELLED));
@@ -177,7 +205,8 @@ export class CollectionRpc {
     try {
       request = negotiated(session, readRequest(envelope.get(3)));
       if (native) request = inventoryRequest(request);
-      const code = denied(session, request.collection_id, session.receiveScopes);
+      const code = denied(session, request.collection_id, session.receiveScopes)
+        ?? inspectionError(session, request, session.receiveScopes);
       const capture = (bytes: Uint8Array) => { page = bytes; };
       const params = record(envelope.get(3));
       const scopedList = request.collection_id === Id.THREAD_LIST && request.scope_params !== null;
@@ -194,14 +223,15 @@ export class CollectionRpc {
       else {
         if (scopedList) decodeValue(collections[Id.THREAD_LIST].scope, request.scope_params);
         if (native) nativeReads.add(request);
-        const route = incomingRoute(session, envelope.get(5), collectionRule(request.collection_id)![0]);
+        const route = incomingRoute(session, envelope.get(5), inspection(request) ? 3n : collectionRule(request.collection_id)![0]);
         result = !route ? await read(request, signal, capture)
           : relay ? await relay(route, uint(envelope.get(2)), request, signal, capture)
           : failure(E.ERR_SCOPE_DENIED);
       }
       if (result.ok && "total_hint" in result.value && result.value.total_hint !== undefined
         && !validTotalHint(result.value.total_hint)) result = failure(E.ERR_INTERNAL);
-      const revoked = denied(session, request.collection_id, session.receiveScopes);
+      const revoked = denied(session, request.collection_id, session.receiveScopes)
+        ?? inspectionError(session, request, session.receiveScopes);
       if (revoked) result = failure(revoked);
       else if (result.ok && delegated && !this.allowsGateway(session, target)) result = failure(E.ERR_SCOPE_DENIED);
     } catch (error) {

@@ -1,3 +1,10 @@
+import { summarizeThreadAgentChange } from "@pwragent/shared/navigation-state";
+import { parentReply } from "@pwragent/shared/contracts/pwf3-placement";
+import { stageIntakeAttachments } from "./federation-turn-input-attachments";
+import type {
+  CompactThreadResponse, ControlThreadTurnRecoveryRequest, ControlThreadTurnRecoveryResponse, StartReviewRequest, StartReviewResponse,
+} from "@pwragent/shared/contracts/agent";
+import { authenticateClaudeReviewSource } from "./review-source";
 import { stripVTControlCharacters } from "node:util";
 import { randomBytes } from "node:crypto";
 import { basename, join, relative, sep } from "node:path";
@@ -21,42 +28,47 @@ import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import type { OwnerContext, QueryResult } from "../app-server/pwf3-domain-dispatch";
 import type { DesktopOwnerStorage } from "../storage/desktop-overlay-store";
 import { PerKeyAsyncLock } from "../util/per-key-async-lock";
+import { destinationOperation, packDestination } from "./pwf3-destinations";
+import type { FederationMessagingDestinationOperation, FederationMessagingDestinationResult } from "./federation-messaging-tools";
 import { local, page, revision, omitUndefinedFields, type DesktopServices, type PlatformReads, type PlatformWrites } from "./pwf3-desktop-domain-adapter";
 import { runReviewedTodoStart, type ReviewedTodoWorkflow } from "./pwf3-todo-start";
 import type { ChangeTarget, createDesktopEventPublisher } from "./pwf3-desktop-event-publisher";
 import type { FederationPtyService } from "./federation-pty-service";
 
 type Thread = ReturnType<typeof local>;
+type BackendOperation<K extends keyof import("./federation-backend-bridge").FederationBackendOperations> =
+  NonNullable<import("./federation-backend-bridge").FederationBackendOperations[K]>;
 type Read = OwnerContext & { signal: AbortSignal };
 type Write = OwnerContext & CommandWork;
 type Selector<K extends keyof typeof queries> = Infer<(typeof queries)[K]["selector"]>;
 type Input<K extends keyof typeof commands> = Infer<(typeof commands)[K]["input"]>;
 type Result<K extends keyof typeof commands> = Infer<(typeof commands)[K]["result"]>;
-type Pull = Selector<"git.preflight">;
 type Scope = Selector<"todo.review">;
 type FileEntry = { path: string; size: number | bigint };
 type Status = { id: string; status: string; version: string | number };
 type Policy = { enabled: boolean; version: string | number };
-type Allocation = Result<"checkout.request">;
+type Allocation = Selector<"checkout.status">;
 type Session = Result<"pty.open">;
 type Usage = Pick<ThreadUsageLineRecord, "inputTokens" | "outputTokens" | "totalCostMicros">;
 type Change<T> = (request: T, caller: Write) => Promise<boolean>;
+type PlacementChange<K extends keyof typeof commands, T> =
+  (input: T & Input<K>, caller: Write) => Promise<NonNullable<Result<K>["placementResult" & keyof Result<K>]>>;
 type ThreadChange<K extends keyof typeof commands> = Change<Thread & Input<K>>;
-type ProjectChange<K extends keyof typeof commands> = Change<{ projectKey: string } & Input<K>>;
-type BranchChange<K extends keyof typeof commands> = Change<{ dirId: string } & Input<K>>;
 type TodoChange<K extends keyof typeof commands> = Change<{ scope: Scope } & Input<K>>;
 type RunChange<K extends keyof typeof commands> = Change<{ runId: string } & Input<K>>;
 type Destination = Selector<"messaging.binding">;
 type List<T> = Promise<readonly T[]>;
 type Pr = QueryResult<"git.forge">["items"][number];
 type Item = QueryResult<"research.readItem">;
-type Lifecycle = QueryResult<"admin.update">;
+type Lifecycle = QueryResult<"admin.update">["typedState"];
 
 // Owner ports, grouped by the service holding the authority. A mutation
 // returns false only for a confirmed refusal. A lost acknowledgement throws
 // and CommandReceipts records uncertainty. Never send a wire envelope to a
 // service or attach a requester's signal to admitted work.
 export interface DesktopPlatformServices extends DesktopServices {
+  ownerState?: (topic: "identity" | "shutdown") => QueryResult<"owner.watch">["typedState"];
+  work?: ReturnType<typeof import("./pwf3-owner-work").ownerWork>;
   // State ports return only local, viewer-authorized rows. The connection
   // lifetime outlives individual RPCs, and ends all of its replay producers.
   snapshots?: {
@@ -67,11 +79,12 @@ export interface DesktopPlatformServices extends DesktopServices {
     factory(projectKey: string, caller: Read): Promise<QueryResult<"factory.state">["typedState"]>;
     checkout(resourceId: string, caller: Read): Promise<QueryResult<"checkout.state">["typedState"]>;
   };
+  analyzeTools?: (thread: ReturnType<typeof local>) => Promise<import("@pwragent/shared/contracts/tool-output-incidents").AnalyzeThreadToolHistoryResponse>;
   overlay: Pick<DesktopOwnerStorage, "getThreadOverlayState" | "readThreadToolAccounting">;
   registry: DesktopServices["registry"] & Pick<DesktopBackendRegistry,
     "inspectTokenMiserOutput" | "accessAgentMemorySettings" | "setThreadAgent"
     | "readMcpApp" | "callMcpAppTool" | "previewThreadRewind" | "rewindThread"
-    | "getQueuedTurnsForThread" | "updateQueuedTurnInput" | "cancelQueuedTurnWithDisposition"
+    | "locateQueuedEntry" | "getQueuedTurnsForThread" | "updateQueuedTurnInput" | "cancelQueuedTurnWithDisposition"
     | "releaseQueuedTurnWithDisposition" | "moveQueuedTurn" | "setQueuedTurnPaused" | "stopSubAgent"
     | "setThreadCheckoutHibernation" | "stopCodexEnvironmentAction">;
   workspacePage?(selector: Selector<"navigation.workspace">, caller: Read): Promise<QueryResult<"navigation.workspace">>;
@@ -84,109 +97,117 @@ export interface DesktopPlatformServices extends DesktopServices {
   filePush?(caller: Write, ref: Input<"file.push">["ref"]): Promise<Result<"file.push">>;
   files: {
     resolve?(selector: Selector<"files.resolve">, caller: Read): Promise<QueryResult<"files.resolve">>;
-    listSkills(thread: Thread, caller: Read): Promise<AppServerListSkillsResponse>;
+    listSkills(request: import("@pwragent/shared/contracts/normalized-app-server").AppServerListSkillsRequest,
+      caller: Read): Promise<AppServerListSkillsResponse>;
+    references(): Promise<{ files: { path: string; label: string }[] }>;
     recent(thread: Thread, caller: Read): List<FileEntry>;
     browse(thread: Thread, path: string, caller: Read): List<FileEntry>;
     record: ThreadChange<"files.record">;
     size(thread: Thread, path: string, caller: Read): Promise<number>;
   };
+  ledger?: (thread: Thread) => Promise<NonNullable<QueryResult<"usage.pricing">["pricing"]>>;
+  familyPricing?: (request: import("@pwragent/shared/thread-family-pricing").ReadThreadFamilyPricingRequest) =>
+    Promise<import("@pwragent/shared/thread-family-pricing").ReadThreadFamilyPricingResponse>;
   usage: {
     activity(thread: Thread, caller: Read): List<Usage>;
     pricing(thread: Thread, caller: Read): Promise<Usage>;
-    analysis(thread: Thread, caller: Read): Promise<Usage>;
+    readWindow?(request: NonNullable<Selector<"usage.activity">["window"]>): Promise<NonNullable<QueryResult<"usage.activity">["report"]>>;
+    analyze?(request: Thread & NonNullable<Selector<"usage.analysis">["options"]>): Promise<NonNullable<QueryResult<"usage.analysis">["report"]>>;
   };
   mcp: {
     listConnections(): Promise<McpConnectionStatus[]>;
     // App bindings are minted for a specific viewer and invocation.
     resolve(viewer: string, appId: string): ReadMcpAppRequest | undefined;
-    reload(caller: Write): Promise<boolean>;
+    reload(caller: Write, thread?: Thread): Promise<boolean>;
   };
   workspace: {
-    status?(operationId: string, caller: Read): Promise<QueryResult<"launchpad.status">>;
     launchpad(dirId: string, caller: Read): Promise<{ command: string; path: string }>;
-    remove: BranchChange<"directory.remove">;
-    archive: BranchChange<"directory.archive">;
-    seen: BranchChange<"directory.seen">;
-    settle: BranchChange<"directory.settle">;
-    ensure(dirId: string, caller: Write): Promise<boolean>;
-    attach: ThreadChange<"directory.attach">;
-    detach: ThreadChange<"directory.detach">;
+    remove: PlacementChange<"directory.remove", { dirId: string }>;
+    archive: PlacementChange<"directory.archive", { dirId: string }>;
+    seen: PlacementChange<"directory.seen", { dirId: string }>;
+    settle: PlacementChange<"directory.settle", { dirId: string }>;
+    ensure(request: Parameters<BackendOperation<"ensureDirectoryLaunchpad">>[0]): Promise<NonNullable<Result<"launchpad.ensure">["ensured"]>>;
+    attach: BackendOperation<"attachDirectoryToThread">;
+    detach: BackendOperation<"detachDirectoryFromThread">;
     materialize(request: Omit<Input<"launchpad.materialize">, "resources" | "messageOrigin"> & {
       dirId: string; messageOrigin?: AppServerThreadMessageOrigin; resolveInput?: () => Promise<AppServerTurnInputItem[]>;
     }, caller: Write): Promise<Result<"launchpad.materialize"> | false>;
-    manage: BranchChange<"launchpad.manage">;
+    manage: BackendOperation<"manageLaunchpadCreation">;
     available(dirId: string, caller: Read): Promise<boolean>;
   };
   placement: {
     releaseAttention(lease: string, caller: Write): Promise<boolean>;
-    archive: ThreadChange<"thread.archive">;
-    restore: ThreadChange<"thread.restore">;
-    undoArchive: ThreadChange<"thread.undoArchive">;
+    archive: PlacementChange<"thread.archive", Thread>;
+    restore: PlacementChange<"thread.restore", Thread>;
+    undoArchive: PlacementChange<"thread.undoArchive", Thread>;
     react: ThreadChange<"thread.reaction">;
     pin: Change<Thread & { pinned: boolean; rank?: string }>;
-    undo: ThreadChange<"thread.undoPlacement">;
-    reorderThreads: ProjectChange<"thread.reorderPins">;
-    reorderDirectories: Change<Input<"directory.reorderPins">>;
-    mount: ThreadChange<"thread.mount">;
-    parent: ThreadChange<"thread.parent">;
-    order: ThreadChange<"thread.order">;
-    collapse: ThreadChange<"thread.collapse">;
+    undo: PlacementChange<"thread.undoPlacement", Thread>;
+    reorderThreads: PlacementChange<"thread.reorderPins", { projectKey: string }>;
+    reorderDirectories: PlacementChange<"directory.reorderPins", object>;
+    mount: BackendOperation<"mountRemoteChild">;
+    parent: BackendOperation<"setThreadParent">;
+    mutate: BackendOperation<"mutateThreadParentV1">;
+    order: BackendOperation<"updateSubthreadOrder">;
+    collapse: BackendOperation<"setSubthreadsCollapsed">;
   };
   turns: {
     // Use the exact revision advertised by the owner's queue projection.
     queueRevision(thread: Thread, entry: string): Uint8Array | undefined;
     latestTurnId(thread: Thread): string | undefined;
     messageId(thread: Thread, turnId: string): Promise<string | undefined>;
-    restart: ThreadChange<"turn.restart">;
-    recover: ThreadChange<"turn.recover">;
-    review: ThreadChange<"review.start">;
-    reviewPr: ThreadChange<"review.pr">;
-    extendedReview: ThreadChange<"review.extended">;
-    messagingReview: ThreadChange<"review.messaging">;
-    control: ThreadChange<"turn.control">;
-    dismissFailed: ThreadChange<"agent.dismissFailed">;
-    compact: ThreadChange<"thread.compact">;
+    recover(request: ControlThreadTurnRecoveryRequest): Promise<ControlThreadTurnRecoveryResponse>;
+    review(request: StartReviewRequest): Promise<StartReviewResponse>;
+    control: BackendOperation<"controlActiveTurn">;
+    dismissFailed: BackendOperation<"dismissFailedSubAgents">;
+    compact(request: Thread): Promise<CompactThreadResponse>;
     schedule(request: Thread & Input<"schedule.upsert">, caller: Write): Promise<string | undefined>;
     cancel: ThreadChange<"schedule.cancel">;
     run: ThreadChange<"schedule.run">;
-    execution: ThreadChange<"execution.set">;
-    queueExecution: ThreadChange<"execution.queue">;
-    cancelExecution: ThreadChange<"execution.cancel">;
-    option: ThreadChange<"runtime.option">;
+    execution: BackendOperation<"setThreadExecutionMode">;
+    queueExecution: BackendOperation<"queueThreadExecutionMode">;
+    cancelExecution: BackendOperation<"cancelThreadExecutionModeQueue">;
+    option: BackendOperation<"setAcpSessionRuntimeOption">;
     agent(agentId: string, caller: Write): NavigationLaunchpadAgent | undefined;
-    decide: ThreadChange<"approval.decide">;
-    guardian: ThreadChange<"approval.guardian">;
-    continueEnvironment: ThreadChange<"environment.continue">;
-    acknowledgeEnvironment: ThreadChange<"environment.acknowledge">;
-    dependency: ThreadChange<"dependency.write">;
+    decide: BackendOperation<"submitServerRequest">;
+    guardian: BackendOperation<"approveGuardianDeniedAction">;
+    continueEnvironment: BackendOperation<"continueThreadEnvironmentStartup">;
+    acknowledgeEnvironment: BackendOperation<"acknowledgeThreadEnvironmentFailure">;
+    dependency: Change<Thread & Extract<Input<"dependency.write">, { action: string }>>;
+    manageDependency(request: Thread & Extract<Input<"dependency.write">, { dependencyMutation: unknown }>["dependencyMutation"],
+      caller: Write): Promise<NonNullable<Result<"dependency.write">["dependencyReply"]>>;
   };
   git: {
+    readForge?(input: NonNullable<Selector<"git.forge">["forgeRead"]>, caller: Read):
+      Promise<NonNullable<QueryResult<"git.forge">["forgeReply"]>>;
     pulls(projectKey: string, caller: Read): List<Pr>;
-    preflight(pull: Pull, caller: Read): Promise<QueryResult<"git.preflight">>;
-    heldWakes(projectKey: string, caller: Read): List<Status>;
-    drift(dirId: string, caller: Read): Promise<QueryResult<"git.drift">>;
-    plan(dirId: string, caller: Read): List<FileEntry>;
+    preflight(pull: Selector<"git.preflight">, caller: Read): Promise<QueryResult<"git.preflight">>;
+    heldWakes: BackendOperation<"listProjectHeldWakeups">;
+    drift: BackendOperation<"checkThreadBranchDrift">;
+    plan: BackendOperation<"readThreadCommitPushPlan">;
+    unpublished: BackendOperation<"listWorktreeUnpublishedCommits">;
+    patch: BackendOperation<"getWorktreeUnpublishedCommitDiff">;
     commits(dirId: string, caller: Read): List<QueryResult<"git.commits">["items"][number]>;
     diff(dirId: string, base: string, head: string, caller: Read): List<{ path: string; patch: string }>;
-    lock(dirId: string, caller: Read): Promise<{ holder?: Thread; version: string }>;
-    detach: ThreadChange<"git.detach">;
-    autoDispatch: Change<Pull & Input<"git.autoDispatch">>;
-    cancelDispatch: Change<Pull & Input<"git.cancelDispatch">>;
-    dispatch: Change<Pull & Input<"git.dispatch">>;
-    watch: Change<Pull & Input<"git.watch">>;
-    automation: ProjectChange<"git.automation">;
-    resolveWake: ProjectChange<"git.resolveWake">;
-    squashMerge(request: Pull & Input<"git.squashMerge">, caller: Write): Promise<string | undefined>;
-    expectBranch: BranchChange<"git.expectedBranch">;
-    retainDrift: BranchChange<"git.retainDrift">;
-    switchBranch: BranchChange<"git.switch">;
-    draft(request: { dirId: string } & Input<"git.draft">, caller: Write): Promise<string | undefined>;
-    commitPush: BranchChange<"git.commitPush">;
-    handoff: ThreadChange<"git.handoff">;
-    newWorktree: ThreadChange<"git.newWorktree">;
-    recreate: ThreadChange<"git.recreate">;
-    moveMain: ThreadChange<"git.moveMain">;
-    remove: ThreadChange<"git.remove">;
+    lock: BackendOperation<"readThreadWorktreeLock">;
+    detach: BackendOperation<"detachThreadPullRequest">;
+    autoDispatch: BackendOperation<"setThreadPrAutoDispatch">;
+    cancelDispatch: BackendOperation<"cancelThreadPrAutoDispatch">;
+    dispatch: BackendOperation<"sendThreadPrAutoDispatchNow">;
+    watch: BackendOperation<"manageThreadPrWatchesV1">;
+    automation: BackendOperation<"setProjectForgeAutomation">;
+    resolveWake: BackendOperation<"resolveProjectHeldWakeups">;
+    squashMerge(request: Infer<(typeof commands)["git.squashMerge"]["target"]> & Input<"git.squashMerge">,
+      caller: Write): Promise<Result<"git.squashMerge"> | undefined>;
+    expectBranch: BackendOperation<"updateThreadExpectedBranch">;
+    retainDrift: BackendOperation<"retainThreadBranchDrift">;
+    switchBranch: BackendOperation<"switchThreadBranch">;
+    draft: BackendOperation<"draftThreadCommitMessage">;
+    commitPush: BackendOperation<"commitAndPushThread">;
+    handoff: BackendOperation<"handoffThreadWorkspace">;
+    recreate: BackendOperation<"recreateThreadWorktree">;
+    moveMain: BackendOperation<"moveThreadToMainCheckout">;
+    remove: BackendOperation<"removeLockedThreadWorktrees">;
   };
   pty: DesktopServices["pty"] & {
     service: DesktopServices["pty"]["service"] & Pick<FederationPtyService, "snapshot"> & Partial<Pick<FederationPtyService, "ack">>;
@@ -235,6 +256,7 @@ export interface DesktopPlatformServices extends DesktopServices {
     import(input: Input<"handoff.import">, caller: Write): Promise<Result<"handoff.import">>;
   };
   messaging: {
+    resolve?(operation: FederationMessagingDestinationOperation, caller: Read | Write): Promise<FederationMessagingDestinationResult>;
     originals?(selector: Selector<"messaging.originals">, caller: Read): Promise<QueryResult<"messaging.originals">>;
     exportOriginal?(context: Selector<"messaging.originals">["context"], input: Input<"messaging.exportOriginal">,
       caller: Write): Promise<Result<"messaging.exportOriginal">>;
@@ -245,14 +267,23 @@ export interface DesktopPlatformServices extends DesktopServices {
     upload: Change<Destination & Input<"messaging.upload">>;
   };
   factory: {
-    items(projectKey: string, caller: Read): List<Input<"factory.step">>;
+    status(request: NonNullable<Selector<"factory.policies">["fleet"]>, caller: Read):
+      Promise<NonNullable<QueryResult<"factory.policies">["fleetStatus"]>>;
+    dispatch(request: NonNullable<Extract<Input<"factory.step">, { runId: string }>["dispatch"]>, caller: Write):
+      Promise<NonNullable<Result<"factory.step">["dispatched"]>>;
+    configure(request: NonNullable<Extract<Input<"factory.autopilot">, { enabled: boolean }>["configure"]>, caller: Write):
+      Promise<NonNullable<Result<"factory.autopilot">["configured"]>>;
+    items(projectKey: string, caller: Read): List<Extract<Input<"factory.step">, { runId: string }>>;
     pulls(projectKey: string, caller: Read): List<Pr>;
     policies(projectKey: string, caller: Read): List<Policy>;
-    step: ProjectChange<"factory.step">;
-    openPr: ProjectChange<"factory.pr">;
-    continuation: ThreadChange<"factory.continuation">;
-    autopilot: ProjectChange<"factory.autopilot">;
-    refinery: ProjectChange<"factory.refinery">;
+    peerItems?: BackendOperation<"readFactoryPeerLocalItems">;
+    peerPulls?: BackendOperation<"readFactoryPeerPrStates">;
+    peerPolicies: BackendOperation<"readFactoryPeerPolicies">;
+    advance: BackendOperation<"advanceFactoryLocalStep">;
+    open: BackendOperation<"openFactoryLocalPullRequest">;
+    control: BackendOperation<"controlFactoryThreadContinuation">;
+    setMode: BackendOperation<"setFactoryPeerAutopilotMode">;
+    sync: BackendOperation<"syncFactoryRefineryAssignment">;
   };
   research: {
     snapshot(runId: string, caller: Read): Promise<{ state: Status; cursor: ReplayCursor }>;
@@ -271,6 +302,7 @@ export interface DesktopPlatformServices extends DesktopServices {
     reconcile: RunChange<"research.harnessReconcile">;
   };
   checkout: {
+    authority?: ReturnType<typeof import("./pwf3-checkout-operations").bindCheckoutAuthority>;
     discover(caller: Read): List<{ resourceId: string; displayName: string }>;
     status(allocation: Allocation, caller: Read): Promise<Status>;
     request(input: Input<"checkout.request">, caller: Write): Promise<Allocation | undefined>;
@@ -280,19 +312,24 @@ export interface DesktopPlatformServices extends DesktopServices {
     delegate(allocation: Allocation, peer: string, caller: Write): Promise<Allocation | undefined>;
   };
   host: {
-    capture(caller: Read): Promise<Status>;
+    capture(caller: Read): Promise<Status & Pick<QueryResult<"admin.capture">, "capture">>;
     shutdown(caller: Read): Promise<Lifecycle>;
     update(caller: Read): Promise<Lifecycle>;
-    policy(caller: Read): Promise<Policy>;
+    policy(caller: Read): Promise<Policy & { facts?: QueryResult<"admin.hostPolicy">["facts"] }>;
     peers(caller: Read): List<QueryResult<"admin.peers">["items"][number]>;
     probe(caller: Read): Promise<QueryResult<"admin.probe">>;
-    launch(applicationId: string, caller: Write): Promise<boolean>;
-    trust(projectKey: string, enabled: boolean, caller: Write): Promise<boolean>;
-    icon(icon: string, caller: Write): Promise<boolean>;
-    name(name: string, caller: Write): Promise<boolean>;
-    intake(peerId: string, caller: Write): Promise<boolean>;
+    launch(input: Input<"admin.launch">, caller: Write): Promise<boolean>;
+    trust(projectKey: string, input: Input<"admin.trust">, caller: Write): Promise<NonNullable<Result<"admin.trust">["trustResult"]>>;
+    icon(input: Input<"admin.icon">, caller: Write): Promise<NonNullable<Result<"admin.icon">["assignments"]>>;
+    name(input: Input<"admin.name">, caller: Write): Promise<NonNullable<Result<"admin.name">["entries"]>>;
+    intake(input: import("@pwragent/shared/contracts/star-map").StarMapIntakeRequest, caller: Write): Promise<NonNullable<Result<"admin.intake">["intakeResult"]>>;
     peerPolicy: Change<Input<"admin.peerPolicy">>;
-    membership: Change<Input<"admin.membership">>;
+    membership(input: Input<"admin.membership">, caller: Write): Promise<boolean | "full" | "contained">;
+  };
+  outpost?: {
+    modelSync?(input: Input<"outpost.modelSync">, caller: Write): Promise<boolean | NonNullable<Result<"outpost.modelSync">["sync"]>>;
+    update?(input: Input<"outpost.update">, caller: Write): Promise<boolean | NonNullable<Result<"outpost.update">["installation"]>>;
+    shutdown?: Change<Input<"outpost.shutdown">>;
   };
 }
 
@@ -302,6 +339,16 @@ function reject(code: E = E.ERR_SCOPE_DENIED): never {
 
 function same(a: ThreadKey, b: ThreadKey) {
   return a.backend === b.backend && a.threadId === b.threadId;
+}
+
+function projectCreation(response: Awaited<ReturnType<BackendOperation<"manageLaunchpadCreation">>>, operationId: string) {
+  const { operation, cancellationAccepted } = omitUndefinedFields(response);
+  if (operation && operation.operationId !== operationId) reject();
+  if (!operation?.result?.scheduledAction) return omitUndefinedFields({ operation, cancellationAccepted });
+  const { id, kind, origin, status, scheduledFor, createdAt, updatedAt } = operation.result.scheduledAction;
+  return omitUndefinedFields({ cancellationAccepted, operation: { ...operation, result: { ...operation.result,
+    scheduledAction: { id, kind, origin, status, scheduledFor, createdAt, updatedAt },
+  } } });
 }
 
 function status({ id, status, version }: Status) {
@@ -403,7 +450,17 @@ export function operatorText({ method, params }: ListOperatorRequestsResponse["s
 function historyReader(d: DesktopPlatformServices): PlatformReads["toolsHistory"] {
   type Items = QueryResult<"tools.history">["items"];
   const snapshots = new Map<string, { scope: string; items: Items }>();
-  return async ({ thread, cursor, limit = 200 }, caller) => {
+  return async ({ thread, cursor, limit = 200, detail }, caller) => {
+    if (detail) {
+      if (cursor) reject(E.ERR_INVALID_REQUEST);
+      const target = local(thread);
+      const report = detail === "accounting"
+        ? { accounting: await d.overlay.readThreadToolAccounting(target) }
+        : await d.analyzeTools?.(target) ?? reject(E.ERR_PROFILE_UNSUPPORTED);
+      if (report.accounting.invocations.some(row => row.backend !== target.backend || row.threadId !== target.threadId)
+        || report.accounting.alerts.some(row => row.backend !== target.backend || row.threadId !== target.threadId)) reject(E.ERR_SCOPE_DENIED);
+      return omitUndefinedFields({ items: [], ...report });
+    }
     const scope = JSON.stringify([caller.authenticatedOrigin, caller.callerNamespace, thread.backend, thread.threadId]);
     let items: Items;
     let token: Buffer;
@@ -449,6 +506,12 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
     });
   }
   return {
+    async queueLookup({ queueEntryId }) {
+      const match = registry.locateQueuedEntry(queueEntryId);
+      if (!match?.thread) return match?.admitted ? { admitted: match.admitted } : {};
+      const revision = d.turns.queueRevision(match.thread, queueEntryId);
+      return revision ? { waiting: { thread: match.thread, revision } } : {};
+    },
     async navigationWorkspace(s, c) {
       const page = await d.workspacePage?.(s, c) ?? reject(E.ERR_PROFILE_UNSUPPORTED);
       const error = workspacePageError(s, page);
@@ -456,9 +519,13 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
       return page;
     },
     async launchpadStatus(s, c) {
-      const result = await d.workspace.status?.(s.operationId, c) ?? reject(E.ERR_PROFILE_UNSUPPORTED);
-      if (result.operationId !== s.operationId) reject();
-      return result;
+      const response = await d.workspace.manage({ action: "read", operationId: s.operationId }, c.authenticatedOrigin);
+      const creationStatus = projectCreation(response, s.operationId);
+      if (s.creationStatus) return { creationStatus };
+      const operation = response.operation ?? reject(E.ERR_CONFLICT);
+      const { operationId, directoryKey, backend, threadId, submittedAt, startedAt, updatedAt, finishedAt, cancellable, error, phase } = operation;
+      return omitUndefinedFields({ operationId, directoryKey, backend, threadId, submittedAt: BigInt(submittedAt), startedAt: BigInt(startedAt),
+        updatedAt: BigInt(updatedAt), finishedAt: finishedAt === undefined ? undefined : BigInt(finishedAt), cancellable, error, phase });
     },
     async navigationLaunchpad(s, c) {
       const result = await d.launchpadConfig?.(s, c) ?? reject(E.ERR_PROFILE_UNSUPPORTED);
@@ -468,6 +535,8 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
     },
     async searchMetadata(s, c) {
       const result = await d.searchMetadata?.(s, c) ?? reject(E.ERR_PROFILE_UNSUPPORTED);
+      if (s.rankedMetadata && (!result.matches || result.threads.length || result.matches.length > s.limit
+        || result.matches.length > result.totalCount || result.matches.some(item => s.backend && s.backend !== "all" && item.source !== s.backend))) reject();
       if (result.threads.length > s.limit || result.threads.length > result.totalCount
         || result.threads.some(item => s.backend && s.backend !== "all" && item.backend !== s.backend)) reject();
       return result;
@@ -507,22 +576,73 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
     },
     directoryLaunchpad: (s, c) => d.workspace.launchpad(s.dirId, c),
     async threadSkills(s, c) {
+      if (s.skillRequest) {
+        const { backend, threadId } = local(s.thread);
+        if (threadId !== (s.skillRequest.threadId ?? "catalog")) reject();
+        const { bundledSkillRoots: _roots, ...skillListing } = await files.listSkills({ backend, ...s.skillRequest }, c);
+        if (skillListing.backend !== backend) reject();
+        return { items: [], skillListing: omitUndefinedFields(skillListing) };
+      }
       const result = await files.listSkills(local(s.thread), c);
       if (result.backend !== s.thread.backend) reject();
       return page(result.data.flatMap(group => group.skills.map(({ name, path }) => ({ id: path ?? name, name }))), s);
     },
-    usageActivity: async (s, c) => page((await usage.activity(local(s.thread), c)).map(totals), s),
-    usagePricing: async (t, c) => totals(await usage.pricing(local(t), c)),
-    usageAnalysis: async (t, c) => totals(await usage.analysis(local(t), c)),
-    async outputInspect({ thread, outputId, offset }) {
-      const result = await registry.inspectTokenMiserOutput({ ...local(thread), objectId: outputId, offset, source: "original" });
-      if (!result.available) reject(E.ERR_RESOURCE_NOT_FOUND);
+    async usageActivity(s, c) {
+      if (!s.window) return page((await usage.activity(local(s.thread), c)).map(totals), s);
+      if (s.cursor || s.limit || s.window.to < s.window.from) reject(E.ERR_INVALID_REQUEST);
+      const result = await usage.readWindow?.(s.window) ?? reject(E.ERR_PROFILE_UNSUPPORTED);
+      const report = omitUndefinedFields(result);
+      if (!s.window.includeAccountTokenUsage) delete report.accountTokenUsage;
+      return { items: [], report };
+    },
+    async usagePricing(t, c) {
+      const thread = local(t);
+      if (!t.ledger && !t.lineage) return totals(await usage.pricing(thread, c));
+      const pricing = await d.ledger?.(thread) ?? reject(E.ERR_PROFILE_UNSUPPORTED);
+      const matches = (line: { backend: string; threadId: string }) => line.backend === thread.backend && line.threadId === thread.threadId;
+      if (!pricing.lines.every(matches) || !pricing.summaries.every(matches) || !pricing.compactions?.every(matches) && pricing.compactions) {
+        reject(E.ERR_SCOPE_DENIED);
+      }
+      const total = { inputTokens: 0n, outputTokens: 0n, costMicros: 0n };
+      for (const line of pricing.lines) {
+        total.inputTokens += BigInt(line.inputTokens);
+        total.outputTokens += BigInt(line.outputTokens);
+        total.costMicros += BigInt(line.totalCostMicros);
+      }
+      const family = t.lineage ? await d.familyPricing?.({ ...thread, ...t.lineage }) ?? reject(E.ERR_PROFILE_UNSUPPORTED) : undefined;
+      return omitUndefinedFields({ ...total, ...(t.ledger && { pricing }), family });
+    },
+    async usageAnalysis(t, c) {
+      const thread = local(t);
+      const summary = totals(await usage.pricing(thread, c));
+      if (!t.options) return summary;
+      c.signal.throwIfAborted();
+      const report = await usage.analyze?.({ ...thread, ...t.options }) ?? reject(E.ERR_PROFILE_UNSUPPORTED);
+      return { ...summary, report: omitUndefinedFields(report) };
+    },
+    async outputInspect({ thread, outputId, offset, source }) {
+      const result = await registry.inspectTokenMiserOutput({ ...local(thread), objectId: outputId, offset, source: source ?? "original" });
+      if (!result.available) {
+        if (!source) reject(E.ERR_RESOURCE_NOT_FOUND);
+        return { text: "", end: true, range: { available: false as const } };
+      }
       const text = boundedBody(result.text);
-      return { text, end: result.nextOffset === undefined && text.length === result.text.length };
+      const nextOffset = text.length === result.text.length ? result.nextOffset : result.offset + text.length;
+      const range = omitUndefinedFields({ available: true as const, offset: result.offset, nextOffset, totalCharacters: result.totalCharacters });
+      return { text, end: nextOffset === undefined, ...(source && { range }) };
     },
     toolsHistory: historyReader(d),
-    async rewindPreview({ thread, turnId }, c) {
+    async rewindPreview({ thread, turnId, promptTarget }, c) {
       const t = local(thread);
+      if (promptTarget) {
+        if ((promptTarget.turnId ?? promptTarget.messageId) !== turnId) reject(E.ERR_INVALID_REQUEST);
+        const result = await registry.previewThreadRewind({ ...t, target: promptTarget });
+        if (!same(t, result) || result.target.messageId !== promptTarget.messageId
+          || result.target.turnId !== promptTarget.turnId) reject(E.ERR_PROFILE_UNSUPPORTED);
+        const { unavailableReason, filesUnavailableReason, files: previewFiles } = result;
+        if (previewFiles && previewFiles.paths.length > 200) reject(E.ERR_ITEM_TOO_LARGE);
+        return { items: [], rewindPreview: omitUndefinedFields({ unavailableReason, filesUnavailableReason, files: previewFiles }) };
+      }
       const messageId = await d.turns.messageId(t, turnId) ?? reject(E.ERR_RESOURCE_NOT_FOUND);
       const result = await registry.previewThreadRewind({ ...t, target: { turnId, messageId } });
       if (!same(t, result) || result.unavailableReason || result.filesUnavailableReason || !result.files) {
@@ -537,10 +657,20 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
       return { items };
     },
     async mcpConnections(s) {
+      if (s.mcpDetails) {
+        const connections = omitUndefinedFields(mcpConnectionsForPeer(await d.mcp.listConnections()));
+        const { items, nextCursor } = page(connections, s);
+        return { items: [], connectionPage: items, ...(nextCursor && { nextCursor }) };
+      }
       return page(mcpConnectionsForPeer(await d.mcp.listConnections()).map(({ id, state }) =>
         status({ id, status: state, version: state })), s);
     },
-    async mcpApp({ appId }, c) {
+    async mcpApp({ appId, invocation }, c) {
+      if (invocation) {
+        if (appId !== invocation.itemId) reject();
+        const app = await registry.readMcpApp(invocation);
+        return { id: app.binding, name: app.tool, mcpDocument: omitUndefinedFields(app) };
+      }
       const binding = d.mcp.resolve(c.authenticatedOrigin, appId) ?? reject();
       if (binding.federationTarget) reject();
       const app = await registry.readMcpApp(binding);
@@ -548,25 +678,58 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
       return { id: app.binding, name: app.tool };
     },
     async agentMemory(t) {
+      if (t.memoryRead) {
+        const result = await registry.accessAgentMemorySettings({ ...local(t), operation: t.memoryRead });
+        if ("noteIds" in result) return { text: "", revision: revision(result.noteIds), memoryResult: result };
+        return { text: result.content, revision: revision(result.revision),
+          memoryResult: { version: result.revision, exists: result.exists } };
+      }
       const index = await memory(d, local(t));
       return { text: index.content, revision: revision(index.revision) };
     },
-    filesRecent: async (s, c) => page((await files.recent(local(s.thread), c)).map(file), s),
-    filesBrowse: async (s, c) => page((await files.browse(local(s.thread), s.path, c)).map(file), s),
-    gitForge: async (s, c) => page([...await git.pulls(s.projectKey, c)], s),
-    gitPreflight: (s, c) => git.preflight(s, c),
-    gitHeldWakes: async (s, c) => page((await git.heldWakes(s.projectKey, c)).map(status), s),
-    gitDrift: (s, c) => git.drift(s.dirId, c),
-    async gitPlan(s, c) {
-      const items = (await git.plan(s.dirId, c)).map(file);
-      if (items.length > 200) reject(E.ERR_ITEM_TOO_LARGE);
-      return { items };
+    async filesRecent(s, c) {
+      if (!s.references) return page((await files.recent(local(s.thread), c)).map(file), s);
+      const { items, nextCursor } = page((await files.references()).files, s);
+      return { items: [], recentFiles: items, ...(nextCursor && { nextCursor }) };
     },
-    gitCommits: async (s, c) => page([...await git.commits(s.dirId, c)], s),
-    gitDiff: async (s, c) => page([...await git.diff(s.dirId, s.base, s.head, c)], s),
-    async gitLock(s, c) {
-      const { holder, version } = await git.lock(s.dirId, c);
-      return { holder, revision: revision(version) };
+    filesBrowse: async (s, c) => page((await files.browse(local(s.thread), s.path, c)).map(file), s),
+    gitForge: async (s, c) => s.forgeRead
+      ? { items: [], forgeReply: await git.readForge?.(s.forgeRead, c) ?? reject(E.ERR_PROFILE_UNSUPPORTED) }
+      : page([...await git.pulls(s.projectKey, c)], s),
+    gitPreflight: (s, c) => git.preflight(s, c),
+    async gitHeldWakes(s) {
+      const result = await git.heldWakes({ directoryKey: s.projectKey });
+      const { items, nextCursor } = page(result.wakeups, s);
+      return omitUndefinedFields({
+        items: items.map(w => status({ id: w.entryId, status: w.source, version: w.createdAt })),
+        nextCursor, ...(s.detailed && { wakeups: items }),
+      });
+    },
+    async gitDrift(s) {
+      if (!("gitThread" in s)) reject(E.ERR_PROFILE_UNSUPPORTED);
+      return { gitResult: omitUndefinedFields(await git.drift({
+        ...local(s.gitThread), ...(s.expectedBranch && { expectedBranch: s.expectedBranch }),
+      })) };
+    },
+    async gitPlan(s) {
+      if (!("gitThread" in s)) reject(E.ERR_PROFILE_UNSUPPORTED);
+      return { gitResult: omitUndefinedFields(await git.plan(local(s.gitThread))) };
+    },
+    async gitCommits(s, c) {
+      if (!s.unpublished) return page([...await git.commits(s.dirId, c)], s);
+      const { thread, ...bounds } = s.unpublished;
+      const worktreeCommits = await git.unpublished({ ...local(thread), worktreePath: s.dirId, ...bounds });
+      return { items: [], worktreeCommits: omitUndefinedFields(worktreeCommits) };
+    },
+    async gitDiff(s, c) {
+      if (!s.unpublished) return page([...await git.diff(s.dirId, s.base, s.head, c)], s);
+      const { thread, ...bounds } = s.unpublished;
+      const worktreeDiff = await git.patch({ ...local(thread), worktreePath: s.dirId, commitSha: s.head, path: s.base, ...bounds });
+      return { items: [], worktreeDiff: omitUndefinedFields(worktreeDiff) };
+    },
+    async gitLock(s) {
+      if (!("gitThread" in s)) reject(E.ERR_PROFILE_UNSUPPORTED);
+      return { gitResult: omitUndefinedFields(await git.lock({ ...local(s.gitThread), worktreePath: s.worktreePath })) };
     },
     async ptyState({ sessionId, lease }, { authenticatedOrigin: viewer }) {
       if (!d.pty.owns(viewer, sessionId, lease)) reject();
@@ -581,18 +744,58 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
     },
     ptySnapshot: (s, c) => terminalSnapshot(d, c.authenticatedOrigin, s.sessionId, s.lease, s.lastOutputSeq),
     messagingPdf: async (s, c) => ({ enabled: await messaging.supportsPdf(s, c) }),
-    messagingDestinations: async (s, c) => page([...await messaging.destinations(c)], s),
+    async messagingDestinations(s, c) {
+      if (!s.lookup) return page([...await messaging.destinations(c)], s);
+      if (!messaging.resolve || s.cursor || s.limit) reject(E.ERR_INVALID_REQUEST);
+      const { context: { thread, ...facts }, query } = s.lookup;
+      const result = await messaging.resolve(destinationOperation({ ...facts, ...local(thread) }, query), c);
+      if (query.kind === "discover" && "allowed" in result && result.allowed) reject();
+      return { items: [], reply: packDestination(result) };
+    },
     messagingBinding: async (s, c) => status(await messaging.binding(s, c)),
     adminWorkspace: async (s, c) => ({ enabled: await d.workspace.available(s.dirId, c) }),
-    adminCapture: async (_, c) => status(await host.capture(c)),
-    adminShutdown: (_, c) => host.shutdown(c),
-    adminUpdate: (_, c) => host.update(c),
-    adminHostPolicy: async (_, c) => policy(await host.policy(c)),
+    adminCapture: async (selector, c) => {
+      const result = await host.capture(c);
+      return { ...status(result), ...(selector.observation && result.capture && { capture: result.capture }) };
+    },
+    adminShutdown: (scope, c) => capture({ topic: "shutdown", scope }, c, () => host.shutdown(c)),
+    adminUpdate: (scope, c) => capture({ topic: "update", scope }, c, () => host.update(c)),
+    async adminHostPolicy(selector, c) {
+      const current = await host.policy(c);
+      return { ...policy(current), ...(selector.facts && current.facts && { facts: current.facts }) };
+    },
     adminPeers: async (s, c) => page([...await host.peers(c)], s),
     adminProbe: (_, c) => host.probe(c),
-    factoryItems: async (s, c) => page((await factory.items(s.projectKey, c)).filter(i => i.projectKey === s.projectKey), s),
-    factoryPrStates: async (s, c) => page([...await factory.pulls(s.projectKey, c)], s),
-    factoryPolicies: async (s, c) => page((await factory.policies(s.projectKey, c)).map(policy), s),
+    async factoryItems(s, c) {
+      if (!s.peerQuery) return page((await factory.items(s.projectKey, c)).filter(i => i.projectKey === s.projectKey), s);
+      if (s.projectKey !== "fleet" || s.cursor || s.limit) reject(E.ERR_INVALID_REQUEST);
+      const result = await factory.peerItems?.(s.peerQuery, { signal: c.signal, deadlineAt: c.deadlineAt })
+        ?? reject(E.ERR_PROFILE_UNSUPPORTED);
+      const requested = new Set(s.peerQuery.repositoryKeys);
+      if (result.items.some(item => item.peer || !item.repositoryKey || !requested.has(item.repositoryKey))
+        || (result.deliveryOwnership && (!s.peerQuery.deliveryOwnership
+          || Object.keys(result.deliveryOwnership).some(key => !requested.has(key))))) reject();
+      return { items: [], peerResult: omitUndefinedFields(result) };
+    },
+    async factoryPrStates(s, c) {
+      if (!s.peerQuery) return page([...await factory.pulls(s.projectKey, c)], s);
+      if (s.projectKey !== "fleet" || s.cursor || s.limit) reject(E.ERR_INVALID_REQUEST);
+      const result = await factory.peerPulls?.(s.peerQuery, { signal: c.signal, deadlineAt: c.deadlineAt })
+        ?? reject(E.ERR_PROFILE_UNSUPPORTED);
+      const requested = new Set(s.peerQuery.pullRequests.map(pr => String(pr.number)));
+      if (Object.keys(result.states).some(key => !requested.has(key))) reject();
+      return { items: [], peerResult: omitUndefinedFields(result) };
+    },
+    async factoryPolicies(s, c) {
+      if (s.repositories) {
+        if (s.fleet || s.cursor || s.limit || s.projectKey !== "fleet") reject(E.ERR_INVALID_REQUEST);
+        const peerPolicies = await factory.peerPolicies({ repositoryKeys: s.repositories }, { signal: c.signal, deadlineAt: c.deadlineAt });
+        return { items: [], peerPolicies: omitUndefinedFields(peerPolicies) };
+      }
+      if (!s.fleet) return page((await factory.policies(s.projectKey, c)).map(policy), s);
+      if (s.cursor || s.limit || s.projectKey !== "fleet") reject(E.ERR_INVALID_REQUEST);
+      return { items: [], fleetStatus: omitUndefinedFields(await factory.status(s.fleet, c)) };
+    },
     async todoReview(scope, c) {
       const items = (await todos.reviews(scope, c)).filter(r => !r.federationTarget
         && (scope.kind !== "thread" || same(scope.thread, r))).map(r => ({
@@ -646,13 +849,36 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
     researchHarnessStatus: async (s, c) => status(await research.harnessStatus(s.runId, c)),
     researchHarnessCheck: async (s, c) => policy(await research.harnessCheck(s.runId, c)),
     researchListMathosSwarms: async (s, c) => page([...await research.swarms(c)], s),
-    checkoutDiscovery: async (s, c) => page((await d.checkout.discover(c)).map(r => ({ id: r.resourceId, name: r.displayName })), s),
+    async checkoutDiscovery(s, c) {
+      if (!s.authorityQuery) return page((await d.checkout.discover(c)).map(r => ({ id: r.resourceId, name: r.displayName })), s);
+      if (c.callerNamespace || s.cursor || s.limit || !d.checkout.authority) reject();
+      const authorityReply = await d.checkout.authority.query(c.authenticatedOrigin, s.authorityQuery);
+      return { items: [], authorityReply };
+    },
+    ownerWatch: (scope, c) => capture({ topic: "owner", scope }, c, async () => {
+      const { interest } = scope;
+      if (interest === "identity" || interest === "shutdown") {
+        return d.ownerState?.(interest) ?? reject(E.ERR_PROFILE_UNSUPPORTED);
+      }
+      return { interest };
+    }),
+    todoCards: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).reads.todoCards(...args),
+    operatorQueue: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).reads.operatorQueue(...args),
+    researchRecords: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).reads.researchRecords(...args),
+    notificationsInbox: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).reads.notificationsInbox(...args),
     checkoutStatus: async (s, c) => status(await d.checkout.status(s, c)),
   };
 }
 
 const completed = { state: "completed", outcome: "completed" } as const;
 const failed = { state: "completed", outcome: "failed" } as const;
+async function placed<T extends object>(requested: unknown, effect: Promise<T>) {
+  const value = await effect;
+  if (!requested) return completed;
+  const placementResult = omitUndefinedFields(value);
+  return { ...completed, result: { revision: revision(placementResult), placementResult } };
+}
+
 async function confirm(result: Promise<boolean>) {
   return await result ? completed : failed;
 }
@@ -664,6 +890,48 @@ class StaleQueueEdit extends Error {}
 
 function writesFor(d: DesktopPlatformServices): PlatformWrites {
   const { registry, workspace, placement, turns, git, pty, todos, factory, research, checkout, host } = d;
+  async function performCheckout(caller: OwnerContext, input: NonNullable<Input<"checkout.request">["authorityAction"]>) {
+    if (!checkout.authority || caller.callerNamespace) reject();
+    return { ...completed, result: await checkout.authority.act(caller.authenticatedOrigin, input) };
+  }
+  function current(thread: Thread, expectedTurnId: string) {
+    return (turns.latestTurnId(thread) ?? "idle") === expectedTurnId;
+  }
+  async function recover(t: ThreadKey, expected: string, action: ControlThreadTurnRecoveryRequest["action"], details: boolean) {
+    const thread = local(t);
+    if (!current(thread, expected)) return failed;
+    const { status, ...rest } = await turns.recover({ ...thread, action });
+    if (!details) return completed;
+    const recoveryResult = omitUndefinedFields({ ...rest, ...(status && { status }) });
+    return { ...completed, result: { revision: revision(recoveryResult), recoveryResult } };
+  }
+  async function review(t: ThreadKey, i: Input<"review.start" | "review.pr" | "review.extended" | "review.messaging">, caller: OwnerContext) {
+    const thread = local(t);
+    if (!current(thread, i.expectedTurnId)) return failed;
+    const options = i.reviewOptions;
+    const target = options?.target ?? ("pull" in i
+      ? { type: "pullRequest" as const, url: `https://github.com/${i.pull.repository}/pull/${i.pull.pr}` }
+      : "instructions" in i ? { type: "custom" as const, instructions: i.instructions } : undefined);
+    if (!target) return failed;
+    const extended = options?.runMode === "claude-code-review" || target.type === "pullRequests"
+      || target.type === "branch" || target.type === "path";
+    let messagingSource;
+    if ("destination" in i) {
+      messagingSource = authenticateClaudeReviewSource(thread.backend, options?.runMode, i.reviewSource, caller.authenticatedOrigin);
+      if (i.destination.channelId !== messagingSource.requestId || i.destination.platform !== messagingSource.ownerId) return failed;
+    } else if (options) {
+      if (extended !== ("scope" in i) || (!extended && (target.type === "pullRequest") !== ("pull" in i))) return failed;
+    }
+    const reviewResult = await turns.review({
+      ...thread, ...options, ...(messagingSource && { messagingSource }),
+      target: target.type === "commit" ? { ...target, title: target.title ?? null } : target,
+    });
+    if (!same(thread, reviewResult)) return failed;
+    return options ? { ...completed, result: { revision: revision(reviewResult), reviewResult } } : completed;
+  }
+  function queueOutcome<T extends object>(result: T) {
+    return { ...completed, result: { revision: revision(result), queueResult: omitUndefinedFields(result) } };
+  }
   async function editQueue<T>(thread: ThreadKey, edit: () => Promise<T>) {
     let lock = queueLocks.get(registry);
     if (!lock) queueLocks.set(registry, lock = new PerKeyAsyncLock());
@@ -674,7 +942,7 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       throw error;
     }
   }
-  function queued(t: ThreadKey, input: Input<"queue.cancel">) {
+  function queued(t: ThreadKey, input: Pick<Input<"queue.cancel">, "queueEntryId" | "expectedRevision">) {
     const thread = local(t);
     const version = turns.queueRevision(thread, input.queueEntryId);
     if (!version || !Buffer.from(version).equals(input.expectedRevision)) return;
@@ -683,7 +951,14 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
   }
   function destination(t: ThreadKey, input: Input<"queue.reorder">) {
     const rows = queued(t, input);
-    if (!rows || input.position >= rows.length) return;
+    if (!rows) return;
+    if (input.queueOptions) {
+      // A successful move returns the complete order. Refuse before the
+      // mutation and recheck inside the registry guard after lock waits.
+      if (rows.length > 4096) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
+      return { queueEntryId: input.queueEntryId, beforeQueueEntryId: input.queueOptions.beforeQueueEntryId };
+    }
+    if (input.position >= rows.length) return;
     const before = rows.filter(row => row.queueEntryId !== input.queueEntryId)[input.position];
     return { queueEntryId: input.queueEntryId, beforeQueueEntryId: before?.queueEntryId };
   }
@@ -694,13 +969,13 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       const result = await d.projects.handle(viewer, "register", { action: "register", location: await location(d, viewer, path) });
       return result.action === "register" ? { ...completed, result: { dirId: result.project.directoryKey } } : failed;
     },
-    directoryRemove: (t, i, c, w) => confirm(workspace.remove({ ...t, ...i }, { ...c, ...w })),
-    directoryArchive: (t, i, c, w) => confirm(workspace.archive({ ...t, ...i }, { ...c, ...w })),
-    directorySeen: (t, i, c, w) => confirm(workspace.seen({ ...t, ...i }, { ...c, ...w })),
+    directoryRemove: (t, i, c, w) => placed(i.placementInput, workspace.remove({ ...t, ...i }, { ...c, ...w })),
+    directoryArchive: (t, i, c, w) => placed(i.placementInput, workspace.archive({ ...t, ...i }, { ...c, ...w })),
+    directorySeen: (t, i, c, w) => placed(i.placementInput, workspace.seen({ ...t, ...i }, { ...c, ...w })),
     attentionRelease: (_, i, c, w) => confirm(placement.releaseAttention(i.lease, { ...c, ...w })),
-    threadArchive: (t, i, c, w) => confirm(placement.archive({ ...local(t), ...i }, { ...c, ...w })),
-    threadRestore: (t, i, c, w) => confirm(placement.restore({ ...local(t), ...i }, { ...c, ...w })),
-    threadUndoArchive: (t, i, c, w) => confirm(placement.undoArchive({ ...local(t), ...i }, { ...c, ...w })),
+    threadArchive: (t, i, c, w) => placed(i.placementInput, placement.archive({ ...local(t), ...i }, { ...c, ...w })),
+    threadRestore: (t, i, c, w) => placed(i.placementInput, placement.restore({ ...local(t), ...i }, { ...c, ...w })),
+    threadUndoArchive: (t, i, c, w) => placed(i.placementInput, placement.undoArchive({ ...local(t), ...i }, { ...c, ...w })),
     threadReaction: (t, i, c, w) => confirm(placement.react({ ...local(t), ...i }, { ...c, ...w })),
     async threadHibernate(t, { enabled, restore }) {
       const response = await registry.setThreadCheckoutHibernation({
@@ -710,15 +985,47 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       return { ...completed, result: { hibernated, keepAwake, ...(restoreError && { restoreError }) } };
     },
     threadPin: (t, i, c, w) => confirm(placement.pin({ ...local(t), pinned: i.enabled, ...(i.rank && { rank: i.rank }) }, { ...c, ...w })),
-    directorySettle: (t, i, c, w) => confirm(workspace.settle({ ...t, ...i }, { ...c, ...w })),
-    threadUndoPlacement: (t, i, c, w) => confirm(placement.undo({ ...local(t), ...i }, { ...c, ...w })),
-    threadReorderPins: (t, i, c, w) => confirm(placement.reorderThreads({ projectKey: t.projectKey, ...i }, { ...c, ...w })),
-    directoryReorderPins: (_, i, c, w) => confirm(placement.reorderDirectories(i, { ...c, ...w })),
-    threadMount: (t, i, c, w) => confirm(placement.mount({ ...local(t), ...i }, { ...c, ...w })),
-    threadParent: (t, i, c, w) => confirm(placement.parent({ ...local(t), ...i }, { ...c, ...w })),
-    threadOrder: (t, i, c, w) => confirm(placement.order({ ...local(t), ...i }, { ...c, ...w })),
-    threadCollapse: (t, i, c, w) => confirm(placement.collapse({ ...local(t), ...i }, { ...c, ...w })),
-    turnRestart: (t, i, c, w) => confirm(turns.restart({ ...local(t), ...i }, { ...c, ...w })),
+    directorySettle: (t, i, c, w) => placed(i.placementInput, workspace.settle({ ...t, ...i }, { ...c, ...w })),
+    threadUndoPlacement: (t, i, c, w) => placed(i.placementInput, placement.undo({ ...local(t), ...i }, { ...c, ...w })),
+    threadReorderPins: (t, i, c, w) => placed(i.placementInput, placement.reorderThreads({ projectKey: t.projectKey, ...i }, { ...c, ...w })),
+    directoryReorderPins: (_, i, c, w) => placed(i.placementInput, placement.reorderDirectories(i, { ...c, ...w })),
+    async threadMount(t, i) {
+      if (!i.mount || i.mount.summary.id !== i.child.threadId || i.mount.summary.source !== i.child.backend
+        || i.mount.summary.parentThreadId !== t.threadId || (i.mount.summary.parentThreadBackend ?? i.child.backend) !== t.backend) return failed;
+      const result = await placement.mount({
+        ...i.mount, ref: { ...local(i.child), target: { scope: "remote", instanceId: i.owner } },
+      });
+      return { ...completed, result: { revision: revision(result), mounted: result.mounted } };
+    },
+    async threadParent(t, i) {
+      const target = local(t);
+      if (!("groupAction" in i)) {
+        await placement.parent({ ...target, parentThreadId: i.parent?.threadId ?? null,
+          ...(i.parent && { parentThreadBackend: local(i.parent).backend }) });
+        return completed;
+      }
+      if (i.groupAction.operation === "set") {
+        const { operation: _operation, ...change } = i.groupAction;
+        const assignment = omitUndefinedFields(await placement.parent({ ...target, ...change }));
+        return { ...completed, result: { revision: revision(assignment), parentReply: { assignment } } };
+      }
+      const { operation: _operation, ...request } = i.groupAction;
+      const response = await placement.mutate({ ...target, ...request });
+      const inspection = parentReply.parse({ inspection: omitUndefinedFields(response) }, "encode", []).value;
+      return { ...completed, result: { revision: revision(inspection), parentReply: inspection } };
+    },
+    async threadOrder(t, i) {
+      const { backend, threadId: parentThreadId } = local(t);
+      const action = "groupAction" in i ? i.groupAction : { threadIds: i.threads.map(child => child.threadId) };
+      const ordered = omitUndefinedFields(await placement.order({ backend, parentThreadId, ...action }));
+      return "groupAction" in i ? { ...completed, result: { revision: revision(ordered), ordered } } : completed;
+    },
+    async threadCollapse(t, i) {
+      const { backend, threadId: parentThreadId } = local(t);
+      const collapseResult = await placement.collapse({ backend, parentThreadId, collapsed: i.enabled });
+      return i.collapseDetails ? { ...completed, result: { revision: revision(collapseResult), collapseResult } } : completed;
+    },
+    turnRestart: (t, i) => recover(t, i.expectedTurnId, "retry-now", !!i.recoverNow),
     queueEdit: (t, i, c) => editQueue(t, async () => {
       if ("replacement" in i) {
         const messageOrigin = authenticateMessageOrigin({ messageOrigin: i.replacement, sourceInstanceId: c.authenticatedOrigin });
@@ -739,19 +1046,24 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       return completed;
     }),
     queueCancel: (t, i) => editQueue(t, async () => {
-      return queued(t, i) && registry.cancelQueuedTurnWithDisposition(i.queueEntryId).cancelled ? completed : failed;
+      if (!queued(t, i)) return failed;
+      const result = registry.cancelQueuedTurnWithDisposition(i.queueEntryId,
+        "Cancelled from a federated desktop composer.", i.queueOptions?.expectedContentHash);
+      if (i.queueOptions) return queueOutcome(result);
+      return result.cancelled ? completed : failed;
     }),
     queueRelease: (t, i) => editQueue(t, async () => {
       if (!queued(t, i)) return failed;
       const result = await registry.releaseQueuedTurnWithDisposition(i.queueEntryId, undefined, entry => {
         if (!same(t, entry) || !queued(t, i)) throw new StaleQueueEdit();
       });
+      if (i.queueOptions) return queueOutcome(result);
       return result.disposition === "started" ? completed : failed;
     }),
     queueReorder: (t, i) => editQueue(t, async () => {
       const move = destination(t, i);
       if (!move) return failed;
-      const { disposition } = await registry.moveQueuedTurn(move, entry => {
+      const result = await registry.moveQueuedTurn(move, entry => {
         // Another row can move while this command waits for a local editor,
         // even if the requested entry's own revision is still current.
         const current = destination(t, i);
@@ -759,40 +1071,77 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
           throw new StaleQueueEdit();
         }
       });
-      return disposition === "moved" || disposition === "unchanged" ? completed : failed;
+      if (i.queueOptions) return queueOutcome(result);
+      return result.disposition === "moved" || result.disposition === "unchanged" ? completed : failed;
     }),
     queuePause: (t, i) => editQueue(t, async () => {
       if (!queued(t, i)) return failed;
       const result = await registry.setQueuedTurnPaused({ queueEntryId: i.queueEntryId, paused: i.paused }, undefined, entry => {
         if (!same(t, entry) || !queued(t, i)) throw new StaleQueueEdit();
       });
+      if (i.queueOptions) return queueOutcome(result);
       return result.disposition === "updated" || result.disposition === "unchanged" ? completed : failed;
     }),
-    turnRecover: (t, i, c, w) => confirm(turns.recover({ ...local(t), ...i }, { ...c, ...w })),
-    reviewStart: (t, i, c, w) => confirm(turns.review({ ...local(t), ...i }, { ...c, ...w })),
-    reviewPr: (t, i, c, w) => confirm(turns.reviewPr({ ...local(t), ...i }, { ...c, ...w })),
-    reviewExtended: (t, i, c, w) => confirm(turns.extendedReview({ ...local(t), ...i }, { ...c, ...w })),
-    reviewMessaging: (t, i, c, w) => confirm(turns.messagingReview({ ...local(t), ...i }, { ...c, ...w })),
-    turnControl: (t, i, c, w) => confirm(turns.control({ ...local(t), ...i }, { ...c, ...w })),
+    turnRecover: (t, i) => recover(t, i.expectedTurnId,
+      i.recoveryAction ?? (i.action === "resume" ? "arm" : i.action === "retry" ? "retry-now" : "cancel"), !!i.recoveryAction),
+    reviewStart: review,
+    reviewPr: review,
+    reviewExtended: review,
+    reviewMessaging: review,
+    async turnControl(t, i, c, w) {
+      const thread = local(t);
+      if (!("operation" in i)) {
+        if (i.action !== "stop" || !current(thread, i.expectedTurnId)) return failed;
+        const result = await turns.control({ ...thread, operation: "stop", expectedTurnId: i.expectedTurnId, requestId: w.workId });
+        return result.ok ? completed : failed;
+      }
+      const { resources, texts, messageOrigin, ...control } = i;
+      if (i.operation === "stop" && (resources || texts || messageOrigin)) return failed;
+      const input = resources?.length ? await d.input(c, t, texts?.join("\n") ?? "", resources)
+        : texts?.map(text => ({ type: "text" as const, text }));
+      const controlResult = omitUndefinedFields(await turns.control({
+        ...thread, ...control, ...(input && { input }),
+        ...(messageOrigin && { messageOrigin: authenticateMessageOrigin({ messageOrigin, sourceInstanceId: c.authenticatedOrigin }) }),
+      }));
+      if (controlResult.requestId !== i.requestId || !same(t, controlResult)) return failed;
+      return { ...completed, result: { revision: revision(controlResult), controlResult } };
+    },
     async agentStop(t, i) {
       const thread = local(t);
-      if (registry.getActiveTurnForThread(thread)?.turnId !== i.expectedTurnId) return failed;
-      await registry.stopSubAgent({ ...thread, monitorId: i.agentId });
-      return completed;
+      if (!current(thread, i.expectedTurnId)) return failed;
+      const result = await registry.stopSubAgent({ ...thread, monitorId: i.agentId });
+      if (!i.stopDetails) return completed;
+      if (result.monitorId !== i.agentId || !same(t, result)) return failed;
+      return { ...completed, result: { revision: revision(result), stoppedAt: result.stoppedAt } };
     },
-    agentDismissFailed: (t, i, c, w) => confirm(turns.dismissFailed({ ...local(t), ...i }, { ...c, ...w })),
-    threadCompact: (t, i, c, w) => confirm(turns.compact({ ...local(t), ...i }, { ...c, ...w })),
-    async threadRewind(t, { toTurnId, expectedTurnId }) {
+    async agentDismissFailed(t, i) {
       const thread = local(t);
-      const messageId = await turns.messageId(thread, toTurnId);
-      if (!messageId || turns.latestTurnId(thread) !== expectedTurnId) return failed;
-      const { rewindId } = await registry.rewindThread({ ...thread, target: { messageId, turnId: toTurnId }, mode: "conversation" });
-      // The UUID identifies this revision of the owner's rewind log. Store
-      // its 16 bytes in the existing durable result, never the prompt text.
-      if (!rewindId) return completed;
-      const bytes = Buffer.from(rewindId.replaceAll("-", ""), "hex");
+      if (!current(thread, i.expectedTurnId) || !i.attempts) return failed;
+      const { dismissedCount } = await turns.dismissFailed({ ...thread, attempts: i.attempts });
+      return { ...completed, result: { revision: revision(dismissedCount), dismissedCount } };
+    },
+    async threadCompact(t, i) {
+      const thread = local(t);
+      if (!current(thread, i.expectedTurnId)) return failed;
+      const compactResult = omitUndefinedFields(await turns.compact(thread));
+      return i.compactDetails ? { ...completed, result: { revision: revision(compactResult), compactResult } } : completed;
+    },
+    async threadRewind(t, { toTurnId, expectedTurnId, rewindRequest }) {
+      const thread = local(t);
+      if (rewindRequest && (rewindRequest.target.turnId ?? rewindRequest.target.messageId) !== toTurnId) return failed;
+      const messageId = rewindRequest?.target.messageId ?? await turns.messageId(thread, toTurnId);
+      if (!messageId || !current(thread, expectedTurnId)) return failed;
+      const result = await registry.rewindThread({
+        ...thread, ...(rewindRequest ?? { target: { messageId, turnId: toTurnId }, mode: "conversation" }),
+      });
+      const { rewindId, updatedAt, restoredFileCount } = result;
+      // Keep prompt text out of durable receipts. The caller's request ID
+      // resolves the owner's UUID after a reconnect through command.receipt.
+      if (!rewindId && !rewindRequest) return completed;
+      const bytes = rewindId ? Buffer.from(rewindId.replaceAll("-", ""), "hex") : revision(updatedAt);
       if (bytes.length !== 16) reject(E.ERR_INTERNAL);
-      return { ...completed, result: { revision: bytes } };
+      const rewindResult = rewindRequest && omitUndefinedFields({ updatedAt, restoredFileCount, logged: Boolean(rewindId) });
+      return { ...completed, result: { revision: bytes, ...(rewindResult && { rewindResult }) } };
     },
     async scheduleUpsert(t, i, c, w) {
       const actionId = await turns.schedule({ ...local(t), ...i }, { ...c, ...w });
@@ -800,11 +1149,37 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     },
     scheduleCancel: (t, i, c, w) => confirm(turns.cancel({ ...local(t), ...i }, { ...c, ...w })),
     scheduleRun: (t, i, c, w) => confirm(turns.run({ ...local(t), ...i }, { ...c, ...w })),
-    executionSet: (t, i, c, w) => confirm(turns.execution({ ...local(t), ...i }, { ...c, ...w })),
-    executionQueue: (t, i, c, w) => confirm(turns.queueExecution({ ...local(t), ...i }, { ...c, ...w })),
-    executionCancel: (t, i, c, w) => confirm(turns.cancelExecution({ ...local(t), ...i }, { ...c, ...w })),
-    runtimeOption: (t, i, c, w) => confirm(turns.option({ ...local(t), ...i }, { ...c, ...w })),
+    async executionSet(t, { mode, acpMode, modeDetails }) {
+      if (mode !== "default" && mode !== "auto") reject(E.ERR_SCOPE_DENIED);
+      const modeResult = await turns.execution({ ...local(t), executionMode: mode, ...(acpMode && { acpMode }) });
+      return modeDetails ? { ...completed, result: { revision: revision(modeResult), modeResult } } : completed;
+    },
+    async executionQueue(t, { mode, expectedTurnId, modeDetails }) {
+      if (mode !== "default" && mode !== "auto") reject(E.ERR_SCOPE_DENIED);
+      const thread = local(t);
+      if (!current(thread, expectedTurnId)) return failed;
+      const queuedMode = await turns.queueExecution({ ...thread, executionMode: mode });
+      return modeDetails ? { ...completed, result: { revision: revision(queuedMode), queuedMode } } : completed;
+    },
+    async executionCancel(t, i) {
+      const modeResult = await turns.cancelExecution(local(t));
+      return i.modeDetails ? { ...completed, result: { revision: revision(modeResult), modeResult } } : completed;
+    },
+    async runtimeOption(t, { name, source, value }) {
+      if (!source || typeof value !== "string") return failed;
+      const runtimeResult = omitUndefinedFields(await turns.option({ ...local(t), source, optionId: name, value }));
+      return { ...completed, result: { revision: revision(runtimeResult), runtimeResult } };
+    },
     async threadAgent(t, i, c, w) {
+      if (i.agentEdit) {
+        const agent = i.agentEdit === "clear" ? null : i.agentEdit;
+        if ((agent?.name ?? "clear") !== i.agentId) return failed;
+        const overlay = await registry.setThreadAgent({ ...local(t), agent });
+        const designationResult = omitUndefinedFields({
+          agent: overlay.agent, agentChange: summarizeThreadAgentChange(overlay.queuedAgentChange),
+        });
+        return { ...completed, result: { revision: revision(designationResult), designationResult } };
+      }
       const agent = turns.agent(i.agentId, { ...c, ...w });
       if (!agent) return failed;
       await registry.setThreadAgent({ ...local(t), agent });
@@ -812,6 +1187,20 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     },
     async agentWriteMemory(t, i) {
       const thread = local(t);
+      if (i.memoryEdit) {
+        const edit = i.memoryEdit;
+        if (!revision(edit.version).equals(i.revision) || (edit.action === "delete_note" && i.text)) return failed;
+        // The owner compares the exact revision the editor read under its
+        // per-thread file lock. A fresh read here would lose concurrent edits.
+        const result = await registry.accessAgentMemorySettings({ ...thread, operation: edit.action === "write_index"
+          ? { action: edit.action, content: i.text, revision: edit.version }
+          : edit.action === "write_note"
+            ? { action: edit.action, noteId: edit.noteId, content: i.text, revision: edit.version }
+            : { action: edit.action, noteId: edit.noteId, revision: edit.version } });
+        if (!("content" in result) || result.content !== i.text) return failed;
+        return { ...completed, result: { revision: revision(result.revision),
+          memoryVersion: { version: result.revision, exists: result.exists } } };
+      }
       const current = await memory(d, thread);
       if (!revision(current.revision).equals(i.revision)) return failed;
       await registry.accessAgentMemorySettings({
@@ -820,6 +1209,14 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       return completed;
     },
     async mcpCall(t, i, c) {
+      if (i.toolCall) {
+        if (t.backend !== "codex" || i.arguments.length) return failed;
+        // The owner re-resolves this invocation and verifies the document
+        // binding against the current registration before invoking the tool.
+        const result = await registry.callMcpAppTool({ backend: "codex", threadId: t.threadId,
+          itemId: i.toolCall.itemId, turnId: i.expectedTurnId, binding: i.appId, tool: i.tool, arguments: i.toolCall.arguments });
+        return { ...completed, result: { revision: revision([i.appId, i.toolCall.itemId]), toolReply: { result } } };
+      }
       const app = d.mcp.resolve(c.authenticatedOrigin, i.appId);
       if (!app || !same(t, app) || app.turnId !== i.expectedTurnId || app.federationTarget) return failed;
       const args = Object.fromEntries(i.arguments.map(({ name, value }) => [name, value]));
@@ -828,12 +1225,61 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       await registry.callMcpAppTool(request);
       return completed;
     },
-    approvalDecide: (t, i, c, w) => confirm(turns.decide({ ...local(t), ...i }, { ...c, ...w })),
-    approvalGuardian: (t, i, c, w) => confirm(turns.guardian({ ...local(t), ...i }, { ...c, ...w })),
-    environmentContinue: (t, i, c, w) => confirm(turns.continueEnvironment({ ...local(t), ...i }, { ...c, ...w })),
-    environmentAcknowledge: (t, i, c, w) => confirm(turns.acknowledgeEnvironment({ ...local(t), ...i }, { ...c, ...w })),
+    async approvalDecide(t, i, c) {
+      const thread = local(t);
+      if (!current(thread, i.expectedTurnId)) return failed;
+      const response = i.answer ?? { decision: i.decision };
+      let answerImages;
+      if (i.screenshots) {
+        const [, ...items] = await d.input(c, t, "", i.screenshots.map(s => s.ref));
+        const staged = await stageIntakeAttachments(items);
+        if (staged.length !== i.screenshots.length) return failed;
+        answerImages = i.screenshots.map(({ questionId }, n) => {
+          const file = staged[n];
+          if (file.type !== "localImage") return reject(E.ERR_INVALID_REQUEST);
+          return { questionId, image: { type: "localImage" as const, path: file.path, name: file.name } };
+        });
+        if (!current(thread, i.expectedTurnId)) return failed;
+      }
+      const answered = omitUndefinedFields(await turns.decide({
+        ...thread, requestId: i.requestId, response, ...(answerImages && { answerImages }),
+        ...(i.expectedTurnId !== "idle" && { turnId: i.expectedTurnId }),
+      }));
+      if (answered.requestId !== i.requestId || !same(t, answered)) return failed;
+      return i.answer ? { ...completed, result: { revision: revision(answered), answered } } : completed;
+    },
+    async approvalGuardian(t, i) {
+      const thread = local(t);
+      if (!i.event || i.decision !== "approve" || i.event.status !== "denied" || i.event.id !== i.requestId
+        || i.event.turn_id !== i.expectedTurnId || !current(thread, i.expectedTurnId)) return failed;
+      const { approved } = await turns.guardian({ ...thread, event: i.event });
+      return { ...completed, result: { revision: revision(approved), approved } };
+    },
+    async environmentContinue(t, { environmentRequest }) {
+      const fallback = environmentRequest?.fallbackTurn;
+      const { clearInstructions, ...settings } = fallback ?? {};
+      const { scheduledAction, ...result } = await turns.continueEnvironment({
+        ...local(t), ...(fallback && { fallbackTurn: {
+          ...settings, input: fallback.input, ...(clearInstructions && fallback.collaborationMode && { collaborationMode: {
+            mode: fallback.collaborationMode.mode, settings: { ...fallback.collaborationMode.settings, developerInstructions: null },
+          } }),
+        } }),
+      });
+      const environmentResult = omitUndefinedFields({ ...result, ...(scheduledAction && { scheduledActionId: scheduledAction.id }) });
+      return environmentRequest ? { ...completed, result: { revision: revision(environmentResult), environmentResult } } : completed;
+    },
+    async environmentAcknowledge(t, { environmentRequest }) {
+      const environmentResult = await turns.acknowledgeEnvironment({ ...local(t), ...environmentRequest });
+      return environmentRequest ? { ...completed, result: { revision: revision(environmentResult), environmentResult } } : completed;
+    },
     async environmentStop(t, i) {
       const thread = local(t);
+      if (i.environmentRequest) {
+        const environmentResult = omitUndefinedFields(await registry.stopCodexEnvironmentAction({
+          ...thread, runId: i.actionId, mode: i.environmentRequest.mode,
+        }));
+        return { ...completed, result: { revision: revision(environmentResult), environmentResult } };
+      }
       const overlay = await d.overlay.getThreadOverlayState(thread);
       const runs = readCodexEnvironmentActionRuns(overlay?.codexEnvironmentRuntime)
         .filter(run => run.actionId === i.actionId && run.status === "started");
@@ -843,9 +1289,20 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       await registry.stopCodexEnvironmentAction({ ...thread, runId: runs[0]!.runId, mode: "stop" });
       return completed;
     },
-    launchpadEnsure: (t, _, c, w) => confirm(workspace.ensure(t.dirId, { ...c, ...w })),
-    directoryAttach: (t, i, c, w) => confirm(workspace.attach({ ...local(t), ...i }, { ...c, ...w })),
-    directoryDetach: (t, i, c, w) => confirm(workspace.detach({ ...local(t), ...i }, { ...c, ...w })),
+    async launchpadEnsure(t, i) {
+      if (!i.ensure) return failed;
+      const ensured = await workspace.ensure({ directoryKey: t.dirId, ...i.ensure });
+      return { ...completed, result: { revision: revision(ensured), ensured } };
+    },
+    async directoryAttach(t, i) {
+      const attachedDirectory = omitUndefinedFields(await workspace.attach({ ...local(t), path: i.dirId, ...i.attachment }));
+      return i.attachment ? { ...completed, result: { revision: revision(attachedDirectory), attachedDirectory } } : completed;
+    },
+    async directoryDetach(t, i) {
+      if (!i.detachment || i.detachment.id !== i.dirId) return failed;
+      const detachedDirectory = omitUndefinedFields(await workspace.detach({ ...local(t), directory: i.detachment }));
+      return { ...completed, result: { revision: revision(detachedDirectory), detachedDirectory } };
+    },
     async launchpadMaterialize({ dirId }, { resources, messageOrigin, ...settings }, c, w) {
       const caller = { ...c, ...w };
       const resolve = d.launchpadInput?.bind(d);
@@ -859,32 +1316,108 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       if (!created) return failed;
       return { ...completed, result: created };
     },
-    launchpadManage: (t, i, c, w) => confirm(workspace.manage({ ...t, ...i }, { ...c, ...w })),
+    async launchpadManage(t, i, c) {
+      if (!("creationKey" in t) || !("cancelCreation" in i)) return failed;
+      const { operationId } = t.creationKey;
+      const response = await workspace.manage({ action: "cancel", operationId }, c.authenticatedOrigin);
+      const creationStatus = projectCreation(response, operationId);
+      return { ...completed, result: { revision: revision(creationStatus), creationStatus } };
+    },
     filesRecord: (t, i, c, w) => confirm(d.files.record({ ...local(t), ...i }, { ...c, ...w })),
-    gitDetach: (t, i, c, w) => confirm(git.detach({ ...local(t), ...i }, { ...c, ...w })),
-    gitAutoDispatch: (t, i, c, w) => confirm(git.autoDispatch({ ...t, ...i }, { ...c, ...w })),
-    gitCancelDispatch: (t, i, c, w) => confirm(git.cancelDispatch({ ...t, ...i }, { ...c, ...w })),
-    gitDispatch: (t, i, c, w) => confirm(git.dispatch({ ...t, ...i }, { ...c, ...w })),
-    gitWatch: (t, i, c, w) => confirm(git.watch({ ...t, ...i }, { ...c, ...w })),
-    gitAutomation: (t, i, c, w) => confirm(git.automation({ projectKey: t.projectKey, ...i }, { ...c, ...w })),
-    gitResolveWake: (t, i, c, w) => confirm(git.resolveWake({ projectKey: t.projectKey, ...i }, { ...c, ...w })),
+    async gitDetach(t, i) {
+      const slash = i.repository.lastIndexOf("/");
+      if (slash < 1 || slash === i.repository.length - 1) return failed;
+      const detached = omitUndefinedFields(await git.detach({ ...local(t), pr: {
+        provider: i.provider ?? "github.com", org: i.repository.slice(0, slash), repo: i.repository.slice(slash + 1), number: i.pr,
+      } }));
+      return i.provider ? { ...completed, result: { revision: revision(detached), detached } } : completed;
+    },
+    async gitAutoDispatch(t, i) {
+      if (!("gitThread" in t)) return failed;
+      const autoFix = omitUndefinedFields(await git.autoDispatch({
+        ...local(t.gitThread), enabled: i.enabled, ...(t.prKey && { prKey: t.prKey }),
+      }));
+      return { ...completed, result: { revision: revision(autoFix), autoFix } };
+    },
+    async gitCancelDispatch(t, i) {
+      if (!("gitThread" in t) || !("fingerprint" in i)) return failed;
+      const cancellation = await git.cancelDispatch({ ...local(t.gitThread), fingerprint: i.fingerprint });
+      return { ...completed, result: { revision: revision(cancellation), cancellation } };
+    },
+    async gitDispatch(t, i) {
+      if (!("gitThread" in t) || !("fingerprint" in i)) return failed;
+      const acceptance = await git.dispatch({ ...local(t.gitThread), fingerprint: i.fingerprint });
+      return { ...completed, result: { revision: revision(acceptance), acceptance } };
+    },
+    async gitWatch(t, i) {
+      if (!("gitThread" in t) || !("watchCommand" in i)) return failed;
+      const watchResult = omitUndefinedFields(await git.watch({ ...local(t.gitThread), ...i.watchCommand }));
+      return { ...completed, result: { revision: revision(watchResult), watchResult } };
+    },
+    async gitAutomation(t, i) {
+      if (!("automation" in i)) return failed;
+      const configured = omitUndefinedFields(await git.automation({ directoryKey: t.projectKey, automation: i.automation }));
+      return { ...completed, result: { revision: revision(configured), configured } };
+    },
+    async gitResolveWake(t, i) {
+      if (!("resolutions" in i)) return failed;
+      const { results } = omitUndefinedFields(await git.resolveWake({ directoryKey: t.projectKey, resolutions: i.resolutions }));
+      return { ...completed, result: { revision: revision(results), results } };
+    },
     async gitSquashMerge(t, i, c, w) {
-      const sha = await git.squashMerge({ ...t, ...i }, { ...c, ...w });
-      return sha ? { ...completed, result: { sha } } : failed;
+      const result = await git.squashMerge({ ...t, ...i }, { ...c, ...w });
+      return result ? { ...completed, result } : failed;
     },
-    gitExpectedBranch: (t, i, c, w) => confirm(git.expectBranch({ ...t, ...i }, { ...c, ...w })),
-    gitRetainDrift: (t, i, c, w) => confirm(git.retainDrift({ ...t, ...i }, { ...c, ...w })),
-    gitSwitch: (t, i, c, w) => confirm(git.switchBranch({ ...t, ...i }, { ...c, ...w })),
-    async gitDraft(t, i, c, w) {
-      const message = await git.draft({ ...t, ...i }, { ...c, ...w });
-      return message === undefined ? failed : { ...completed, result: { message } };
+    async gitExpectedBranch(t, i) {
+      if (!("gitThread" in t) || !("gitAction" in i)) return failed;
+      const gitResult = omitUndefinedFields(await git.expectBranch({ ...local(t.gitThread), ...i.gitAction }));
+      return { ...completed, result: { gitResult } };
     },
-    gitCommitPush: (t, i, c, w) => confirm(git.commitPush({ ...t, ...i }, { ...c, ...w })),
-    gitHandoff: (t, i, c, w) => confirm(git.handoff({ ...local(t), ...i }, { ...c, ...w })),
-    gitNewWorktree: (t, i, c, w) => confirm(git.newWorktree({ ...local(t), ...i }, { ...c, ...w })),
-    gitRecreate: (t, i, c, w) => confirm(git.recreate({ ...local(t), ...i }, { ...c, ...w })),
-    gitMoveMain: (t, i, c, w) => confirm(git.moveMain({ ...local(t), ...i }, { ...c, ...w })),
-    gitRemove: (t, i, c, w) => confirm(git.remove({ ...local(t), ...i }, { ...c, ...w })),
+    async gitRetainDrift(t, i) {
+      if (!("gitThread" in t) || !("gitAction" in i)) return failed;
+      const gitResult = omitUndefinedFields(await git.retainDrift({ ...local(t.gitThread), ...i.gitAction }));
+      return { ...completed, result: { gitResult } };
+    },
+    async gitSwitch(t, i) {
+      if (!("gitThread" in t) || !("gitAction" in i)) return failed;
+      const gitResult = omitUndefinedFields(await git.switchBranch({ ...local(t.gitThread), ...i.gitAction }));
+      return { ...completed, result: { gitResult } };
+    },
+    async gitDraft(t, i) {
+      if (!("gitThread" in t) || !("gitAction" in i)) return failed;
+      const gitResult = omitUndefinedFields(await git.draft(local(t.gitThread)));
+      return { ...completed, result: { gitResult } };
+    },
+    async gitCommitPush(t, i) {
+      if (!("gitThread" in t) || !("gitAction" in i)) return failed;
+      const gitResult = omitUndefinedFields(await git.commitPush({ ...local(t.gitThread), ...i.gitAction }));
+      return { ...completed, result: { gitResult } };
+    },
+    async gitHandoff(t, i) {
+      if (!("gitAction" in i) || i.gitAction.direction === "worktree-to-worktree" || i.gitAction.baseRef) return failed;
+      const gitResult = omitUndefinedFields(await git.handoff({ ...local(t), ...i.gitAction }));
+      return { ...completed, result: { gitResult } };
+    },
+    async gitNewWorktree(t, i) {
+      if (!("gitAction" in i) || (i.gitAction.direction !== "worktree-to-worktree" && !i.gitAction.baseRef)) return failed;
+      const gitResult = omitUndefinedFields(await git.handoff({ ...local(t), ...i.gitAction }));
+      return { ...completed, result: { gitResult } };
+    },
+    async gitRecreate(t, i) {
+      if (!("gitAction" in i)) return failed;
+      const gitResult = omitUndefinedFields(await git.recreate({ ...local(t), ...i.gitAction }));
+      return { ...completed, result: { gitResult } };
+    },
+    async gitMoveMain(t, i) {
+      if (!("gitAction" in i)) return failed;
+      const gitResult = omitUndefinedFields(await git.moveMain({ ...local(t), ...i.gitAction }));
+      return { ...completed, result: { gitResult } };
+    },
+    async gitRemove(t, i) {
+      if (!("gitAction" in i) || i.gitAction[0]?.backend !== t.backend || i.gitAction[0].threadId !== t.threadId) return failed;
+      const gitResult = omitUndefinedFields(await git.remove({ worktrees: i.gitAction }));
+      return { ...completed, result: { gitResult } };
+    },
     async ptyRename(t, i, c, w) {
       if (!pty.rename || !pty.owns(c.authenticatedOrigin, t.sessionId, i.lease)) return failed;
       return confirm(pty.rename({ ...t, ...i }, { ...c, ...w }));
@@ -908,7 +1441,16 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       return { ...completed, result };
     },
     tcpClose: (t, i, c, w) => confirm(d.streams.close(t.serviceId, i, { ...c, ...w })),
-    dependencyWrite: (t, i, c, w) => confirm(turns.dependency({ ...local(t), ...i }, { ...c, ...w })),
+    async dependencyWrite(t, i, c, w) {
+      if ("dependencyMutation" in i) {
+        const dependencyReply = omitUndefinedFields(await turns.manageDependency(
+          { ...local(t), ...i.dependencyMutation }, { ...c, ...w },
+        ));
+        return { ...completed, result: { revision: revision(dependencyReply), dependencyReply } };
+      }
+      if (!same(t, i.edge.from)) return failed;
+      return confirm(turns.dependency({ ...local(t), ...i }, { ...c, ...w }));
+    },
     todoWrite: (scope, i, c, w) => confirm(todos.write({ scope, ...i }, { ...c, ...w })),
     async todoReview(scope, i, c, w) {
       if (scope.kind === "thread" && !same(scope.thread, i.thread)) return failed;
@@ -938,7 +1480,16 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       d.recordCreation(c.threadAuthority, { backend: result.backend, threadId: result.threadId });
       return { ...completed, result };
     },
-    messagingDeliver: (t, i, c, w) => confirm(d.messaging.deliver({ ...t, ...i }, { ...c, ...w })),
+    async messagingDeliver(t, i, c, w) {
+      if (!i.delivery) return confirm(d.messaging.deliver({ ...t, ...i }, { ...c, ...w }));
+      const { context: { thread, ...facts }, action } = i.delivery;
+      if (!d.messaging.resolve || i.resources || i.input !== action.kind || t.platform !== "retained"
+        || t.channelId !== thread.threadId || t.bindingId !== thread.backend) return failed;
+      const operation = destinationOperation({ ...facts, ...local(thread) }, action);
+      const reply = packDestination(await d.messaging.resolve(operation, { ...c, ...w }));
+      if (reply.kind === "permission") return failed;
+      return { ...completed, result: { revision: revision([w.workId, action.kind]), reply } };
+    },
     async messagingExportOriginal(t, i, c, w) {
       local(t.thread);
       if (!d.messaging.exportOriginal) return failed;
@@ -954,18 +1505,54 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     },
     messagingUpload: (t, i, c, w) => confirm(d.messaging.upload({ ...t, ...i }, { ...c, ...w })),
     async factoryStep(t, i, c, w) {
-      if (i.projectKey !== t.projectKey) return failed;
-      return confirm(factory.step(i, { ...c, ...w }));
+      if (!("factoryAction" in i)) {
+        if (i.projectKey !== t.projectKey) return failed;
+        if (i.dispatch) {
+          const start = i.dispatch.operation === "start" ? i.dispatch : undefined;
+          if (i.projectKey !== (start?.repositoryKey ?? "fleet") || i.runId !== i.dispatch.dispatchKey
+            || i.step !== (start?.action ?? "settle") || i.generation !== BigInt(start?.refineryEpoch ?? 0)) return failed;
+          const dispatched = omitUndefinedFields(await factory.dispatch(i.dispatch, { ...c, ...w }));
+          return { ...completed, result: { revision: revision(dispatched), dispatched } };
+        }
+        return failed;
+      }
+      const request = i.factoryAction;
+      if (t.projectKey !== request.projectKey) return failed;
+      const factoryReply = omitUndefinedFields(await factory.advance(request, { deadlineAt: c.deadlineAt }));
+      return { ...completed, result: { revision: revision(factoryReply), factoryReply } };
     },
-    async factoryPr(t, i, c, w) {
-      if (i.factory.projectKey !== t.projectKey) return failed;
-      return confirm(factory.openPr({ projectKey: t.projectKey, ...i }, { ...c, ...w }));
+    async factoryPr(t, i, c) {
+      if (!("factoryAction" in i)) return failed;
+      const request = i.factoryAction;
+      if (t.projectKey !== request.projectKey) return failed;
+      const factoryReply = omitUndefinedFields(await factory.open(request, { deadlineAt: c.deadlineAt }));
+      return { ...completed, result: { revision: revision(factoryReply), factoryReply } };
     },
-    factoryContinuation: (t, i, c, w) => confirm(factory.continuation({ ...local(t), ...i }, { ...c, ...w })),
-    factoryAutopilot: (t, i, c, w) => confirm(factory.autopilot({ projectKey: t.projectKey, ...i }, { ...c, ...w })),
-    async factoryRefinery(t, i, c, w) {
-      if (i.factory.projectKey !== t.projectKey) return failed;
-      return confirm(factory.refinery({ projectKey: t.projectKey, ...i }, { ...c, ...w }));
+    async factoryContinuation(t, i, c) {
+      if (!("factoryAction" in i)) return failed;
+      const request = i.factoryAction;
+      if (!same(t, request)) return failed;
+      const factoryReply = omitUndefinedFields(await factory.control(request, { deadlineAt: c.deadlineAt }));
+      return { ...completed, result: { revision: revision(factoryReply), factoryReply } };
+    },
+    async factoryAutopilot(t, i, c, w) {
+      if (!("factoryAction" in i)) {
+        if (!i.configure) return failed;
+        if (t.projectKey !== "fleet" || i.enabled || i.revision.some(byte => byte !== 0)) return failed;
+        const configured = omitUndefinedFields(await factory.configure(i.configure, { ...c, ...w }));
+        return { ...completed, result: { revision: revision(configured), configured } };
+      }
+      const request = i.factoryAction;
+      if (t.projectKey !== request.repositoryKey) return failed;
+      const factoryReply = omitUndefinedFields(await factory.setMode(request, { deadlineAt: c.deadlineAt }));
+      return { ...completed, result: { revision: revision(factoryReply), factoryReply } };
+    },
+    async factoryRefinery(t, i, c) {
+      if (!("factoryAction" in i)) return failed;
+      const request = i.factoryAction;
+      if (t.projectKey !== request.assignment.repositoryKey) return failed;
+      const factoryReply = omitUndefinedFields(await factory.sync(request, { deadlineAt: c.deadlineAt }));
+      return { ...completed, result: { revision: revision(factoryReply), factoryReply } };
     },
     async researchWork(t, i, c, w) {
       return t.runId === i.runId ? confirm(research.work(i, { ...c, ...w })) : failed;
@@ -981,33 +1568,85 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     async researchHarnessReconcile(t, i, c, w) {
       return t.runId === i.runId ? confirm(research.reconcile(i, { ...c, ...w })) : failed;
     },
+    todoChange: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).writes.todoChange(...args),
+    operatorRespond: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).writes.operatorRespond(...args),
+    researchApply: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).writes.researchApply(...args),
+    notificationsChange: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).writes.notificationsChange(...args),
     async checkoutRequest(_, i, c, w) {
+      if (i.authorityAction) return performCheckout(c, i.authorityAction);
       const result = await checkout.request(i, { ...c, ...w });
       return result ? { ...completed, result } : failed;
     },
     async checkoutExtend(t, i, c, w) {
+      if (i.authorityAction) return performCheckout(c, i.authorityAction);
       const result = await checkout.extend(t, i.expiry, { ...c, ...w });
       return result ? { ...completed, result } : failed;
     },
-    checkoutRelease: (t, _, c, w) => confirm(checkout.release(t, { ...c, ...w })),
-    checkoutCancel: (_, i, c, w) => confirm(checkout.cancel(i.requestId, { ...c, ...w })),
+    checkoutRelease: (t, i, c, w) => i.authorityAction ? performCheckout(c, i.authorityAction)
+      : confirm(checkout.release(t, { ...c, ...w })),
+    checkoutCancel: (_, i, c, w) => i.authorityAction ? performCheckout(c, i.authorityAction)
+      : confirm(checkout.cancel(i.requestId, { ...c, ...w })),
     async checkoutDelegate(t, i, c, w) {
+      if (i.authorityAction) return performCheckout(c, i.authorityAction);
       const result = await checkout.delegate(t, i.delegate, { ...c, ...w });
       return result ? { ...completed, result } : failed;
     },
-    adminReloadMcp: (_, __, c, w) => confirm(d.mcp.reload({ ...c, ...w })),
-    adminLaunch: (_, i, c, w) => confirm(host.launch(i.applicationId, { ...c, ...w })),
-    adminTrust: (t, i, c, w) => confirm(host.trust(t.projectKey, i.enabled, { ...c, ...w })),
-    adminIcon: (_, i, c, w) => confirm(host.icon(i.icon, { ...c, ...w })),
-    adminName: (_, i, c, w) => confirm(host.name(i.shortName, { ...c, ...w })),
-    adminIntake: (_, i, c, w) => confirm(host.intake(i.peerId, { ...c, ...w })),
+    adminReloadMcp: (_, i, c, w) => confirm(d.mcp.reload({ ...c, ...w }, i.reloadThread && local(i.reloadThread))),
+    adminLaunch: (_, i, c, w) => confirm(host.launch(i, { ...c, ...w })),
+    async adminTrust(t, i, c, w) {
+      const trustResult = omitUndefinedFields(await host.trust(t.projectKey, i, { ...c, ...w }));
+      if (!i.trust) return trustResult.trusted ? completed : failed;
+      return { ...completed, result: { revision: revision(trustResult), trustResult } };
+    },
+    async adminIcon(_, i, c, w) {
+      const assignments = omitUndefinedFields(await host.icon(i, { ...c, ...w }));
+      return i.assignment ? { ...completed, result: { revision: revision(assignments), assignments } } : completed;
+    },
+    async adminName(_, i, c, w) {
+      const entries = omitUndefinedFields(await host.name(i, { ...c, ...w }));
+      return i.assignment ? { ...completed, result: { revision: revision(entries), entries } } : completed;
+    },
+    async adminIntake(t, i, c, w) {
+      if (i.peerId !== t.owner || !i.intake) return failed;
+      const caller = { ...c, ...w };
+      const { intake, resources } = i;
+      let attachments;
+      if (resources?.length) {
+        if (!d.launchpadInput || resources.some(ref => ref.purpose !== "turnInput")) return failed;
+        const [prompt, ...items] = await d.launchpadInput(caller, "intake:" + intake.requestId, "", resources);
+        if (prompt.type !== "text" || prompt.text !== "" || items.length !== resources.length) return failed;
+        attachments = await stageIntakeAttachments(items);
+        caller.signal?.throwIfAborted();
+      }
+      const intakeResult = omitUndefinedFields(await host.intake({ ...intake, ...(attachments && { attachments }) }, caller));
+      return { ...completed, result: { revision: revision(intakeResult), intakeResult } };
+    },
     adminPeerPolicy: (_, i, c, w) => confirm(host.peerPolicy(i, { ...c, ...w })),
-    adminMembership: (_, i, c, w) => confirm(host.membership(i, { ...c, ...w })),
+    async adminMembership(_, input, c, w) {
+      const assignedRole = await host.membership(input, { ...c, ...w });
+      if (typeof assignedRole === "boolean") return assignedRole ? completed : failed;
+      return { ...completed, result: { revision: revision([input.peerId, assignedRole]), assignedRole } };
+    },
+    async outpostModelSync(_, i, c, w) {
+      const sync = await d.outpost!.modelSync!(i, { ...c, ...w });
+      if (typeof sync === "boolean") return sync ? completed : failed;
+      return { ...completed, result: { revision: revision([w.workId, sync]), sync } };
+    },
+    async outpostUpdate(_, i, c, w) {
+      const installation = await d.outpost!.update!(i, { ...c, ...w });
+      if (typeof installation === "boolean") return installation ? completed : failed;
+      if (!i.details) return installation.status === "updated" || installation.status === "up_to_date" ? completed : failed;
+      return { ...completed, result: { revision: revision([w.workId, installation]), installation: omitUndefinedFields(installation) } };
+    },
+    outpostShutdown: (_, i, c, w) => confirm(d.outpost!.shutdown!(i, { ...c, ...w })),
   };
   // An unbound operation must fail the dispatcher's pre-admission check.
   if (!d.filePush) delete writes.filePush;
   if (!d.messaging?.exportOriginal) delete writes.messagingExportOriginal;
   if (!pty?.rename) delete writes.ptyRename;
+  if (!d.outpost?.modelSync) delete writes.outpostModelSync;
+  if (!d.outpost?.update) delete writes.outpostUpdate;
+  if (!d.outpost?.shutdown) delete writes.outpostShutdown;
   return writes;
 }
 

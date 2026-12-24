@@ -11,7 +11,7 @@ import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { OperatorRequestsChangedEvent } from "@pwragent/shared/contracts/operator-requests";
 import { Pwf3CollectionId as Id, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import {
-  subscriptionChanges, type collections, type collectionResponse, type Lookup, type Receipt,
+  lifecycle, ownerEvent, type OwnerEvent, subscriptionChanges, type collections, type collectionResponse, type Lookup, type Receipt,
   type ReplayCursor, type SubscriptionChange, type ThreadKey,
 } from "@pwragent/shared/contracts/pwf3-registry";
 import { encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
@@ -35,6 +35,8 @@ type Terminal = { sessionId: string; lease: string };
 type Research = QueryResult<"research.readItem">;
 type Inbox = "operator" | "notifications";
 export type ChangeTarget =
+  | { topic: "owner"; scope: { owner: string; interest: OwnerEvent["interest"] } }
+  | { topic: "shutdown" | "update"; scope: { owner: string } }
   | { topic: Inbox; scope: { owner: string }; thread?: ThreadKey }
   | { topic: "factory"; scope: { owner: string; projectKey: string } }
   | { topic: "checkout"; scope: { owner: string; resourceId: string } };
@@ -106,8 +108,10 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     return JSON.stringify([topic, id]);
   }
   function dependency(target: Target) {
+    if (target.topic === "owner") return "owner:" + target.scope.interest;
     if (target.topic === "thread") return threadKey("thread", target.scope);
-    if (target.topic === "operator" || target.topic === "notifications") return target.topic;
+    if (target.topic === "operator" || target.topic === "notifications"
+      || target.topic === "shutdown" || target.topic === "update") return target.topic;
     if (target.topic === "factory") return changeKey(target.topic, target.scope.projectKey);
     if (target.topic === "checkout") return changeKey(target.topic, target.scope.resourceId);
     if (target.topic !== "collection") return;
@@ -201,8 +205,8 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
   }
 
   type Change = AgentEvent | HistoryWindow["turns"][number] | "operator" | "notifications" | "thread";
-  function thread(viewer: string, scope: ThreadKey, signal: AbortSignal, initialTurn?: string) {
-    const log = new ReplayLog<HistoryWindow["turns"][number], null>(null, () => null, 128);
+  function thread(viewer: string, scope: ThreadKey, signal: AbortSignal, initialTurn?: string, lifecycle = true) {
+    const log = new ReplayLog<import("@pwragent/shared/contracts/pwf3-registry").ThreadEvent, null>(null, () => null, 128);
     const window = new TranscriptWindow();
     let active = initialTurn;
     let streamed: Hash | undefined;
@@ -235,7 +239,7 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
           active = turn.id;
           window.clear(true);
           streamed = createHash("sha256");
-          log.append({ turnId: active, items: [] });
+          log.append({ turnId: active, items: [], ...(lifecycle && { status: "inProgress" as const }) });
           return;
         }
         case "item/agentMessage/delta": {
@@ -277,22 +281,31 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
           return log.rotate();
         }
         case "turn/completed": {
-          if (!notification.params.turnId) return reset();
-          if (active && notification.params.turnId !== active) return;
-          // A recovered answer has no canonical item ID here. If the text
-          // differs, recover it from history instead of inventing an ID.
           const { turn } = notification.params;
-          if (!turn || typeof turn !== "object" || !("output" in turn) || !Array.isArray(turn.output)) return reset();
-          let final: Hash | undefined;
-          for (const part of turn.output) {
-            if (typeof part?.text !== "string") return reset();
-            if (part.text) (final ??= createHash("sha256")).update(part.text);
-          }
-          if (final && (!streamed || !streamed.digest().equals(final.digest()))) return reset();
+          if (!turn || typeof turn !== "object") return reset();
+          const turnId = notification.params.turnId ?? ("id" in turn && typeof turn.id === "string" ? turn.id : undefined);
+          if (!turnId) return reset();
+          // A queued admission can complete before a provider start arrives.
+          // Never let another completion replace a concrete active turn.
+          const pending = active === "pending:" + scope.threadId;
+          if (active && turnId !== active && !pending) return;
+          const status = "status" in turn ? turn.status : undefined;
+          if ("output" in turn && Array.isArray(turn.output)) {
+            // A recovered answer has no canonical item ID. Recover any
+            // differing final text from history instead of inventing an ID.
+            let final: Hash | undefined;
+            for (const part of turn.output) {
+              if (typeof part?.text !== "string") return reset();
+              if (part.text) (final ??= createHash("sha256")).update(part.text);
+            }
+            if (final && (!streamed || !streamed.digest().equals(final.digest()))) return reset();
+          } else if (status !== "interrupted" && status !== "failed" && status !== "completed") return reset();
           window.clear();
           active = undefined;
           streamed = undefined;
-          log.append({ turnId: notification.params.turnId, items: [] });
+          log.append({ turnId, items: [], ...(lifecycle && {
+            status: status === "failed" || status === "interrupted" ? status : "completed" as const,
+          }) });
           return;
         }
         case "turn/failed":
@@ -341,7 +354,7 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
   }
 
   function changes(viewer: string, target: ChangeTarget, signal: AbortSignal, explicit = true) {
-    type Marker = SubscriptionChange[keyof SubscriptionChange];
+    type Marker = OwnerEvent | SubscriptionChange[keyof SubscriptionChange] | Infer<typeof lifecycle>;
     const log = new ReplayLog<Marker, null>(null, () => null, 64);
     const visible = (event: Marker) => !("thread" in event) || !event.thread
       || ((target.topic === "operator" || target.topic === "notifications")
@@ -349,7 +362,8 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     const registered = install<Marker, Marker>(viewer, target, signal, log, event => {
       if (!visible(event)) return;
       // Validate before committing a cursor, including while disconnected.
-      encodeValue<Marker>(subscriptionChanges[target.topic], event);
+      const schema = target.topic === "owner" ? ownerEvent : target.topic === "shutdown" || target.topic === "update" ? lifecycle : subscriptionChanges[target.topic];
+      encodeValue<Marker>(schema, event);
       log.append(event);
     }, visible);
     // An explicitly registered source stays pinned until its owner closes it.
@@ -432,6 +446,7 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     if (backend && threadId) operatorChanged(undefined, reason, { backend, threadId });
   }
   function notificationsChanged(viewer: string | undefined, thread?: ThreadKey) {
+    publish(viewer, "owner:agent_notifications", { interest: "agent_notifications" });
     publish(viewer, "notifications", { owner, kind: "updated", ...(thread && { thread }) });
   }
   function factoryChanged(viewer: string | undefined, projectKey: string, kind: SubscriptionChange["factory"]["kind"]) {
@@ -444,6 +459,10 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
   function agent(event: AgentEvent, viewer?: string) {
     if (event.federationLocalOnly || event.federationTarget) return;
     const { method, params } = event.notification;
+    if (method === "thread/scheduledAction/updated"
+      || method === "navigation/invalidated" && params.sourceMethod === "thread/scheduledAction/updated") {
+      publish(viewer, "owner:scheduled_actions", { interest: "scheduled_actions" });
+    }
     const notify = (topic: string) => publish(viewer, topic, event);
     if (("federationTarget" in params && params.federationTarget)
       || ("backend" in params && params.backend && params.backend !== event.backend)) return;
@@ -553,6 +572,12 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
       feeds.get(key(viewer, { topic: "collection", scope: request }))?.emit(undefined);
     },
     capture,
+    ownerChanged(value: OwnerEvent) {
+      publish(undefined, "owner:" + value.interest, value);
+    },
+    lifecycleChanged(topic: "shutdown" | "update", state: Infer<typeof lifecycle>) {
+      publish(undefined, topic, state);
+    },
     visible(viewer: string, target: ChangeTarget) {
       return target.scope.owner === owner && authorized(viewer, target);
     },

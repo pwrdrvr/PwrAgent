@@ -67,6 +67,7 @@ export class FederationMessagingAttachmentExports {
     native?: (peer: string) => {
       sendAttachment(destination: { platform: string; channelId: string; bindingId: string },
         data: Uint8Array, mediaType: string, signal: AbortSignal): Promise<void>;
+      requestOriginals?(request: OriginalRequest, receiptId?: string): Promise<PwrAgentMessagingResponse>;
     } | undefined;
     now?: () => number;
   }) {
@@ -76,8 +77,11 @@ export class FederationMessagingAttachmentExports {
 
   async request(peer: string, request: OriginalRequest): Promise<PwrAgentMessagingResponse> {
     if (request.operation === "list_messaging_attachments") {
-      const response = await this.options.rpc(peer).request<PwrAgentMessagingResponse>({ method: MESSAGING_ORIGINALS_METHOD,
-        params: { kind: "request", request }, timeoutMs: 30_000 });
+      const native = this.options.native?.(peer);
+      const response = native?.requestOriginals
+        ? await native.requestOriginals(request)
+        : await this.options.rpc(peer).request<PwrAgentMessagingResponse>({ method: MESSAGING_ORIGINALS_METHOD,
+          params: { kind: "request", request }, timeoutMs: 30_000 });
       if (!response.ok) return response;
       if (!("attachments" in response.data) || response.data.attachments.length > 25
         || !response.data.attachments.every((a) => validAttachment(a, this.now()))) return unavailable();
@@ -110,9 +114,12 @@ export class FederationMessagingAttachmentExports {
       }) };
     this.receipts.set(receiptId, receipt);
     try {
-      const response = await this.options.rpc(peer).request<PwrAgentMessagingResponse>({
-        method: MESSAGING_ORIGINALS_METHOD, params: { kind: "request", request, receiptId }, timeoutMs: RECEIPT_MS,
-      });
+      const native = this.options.native?.(peer);
+      const response = native?.requestOriginals
+        ? await native.requestOriginals(request, receiptId)
+        : await this.options.rpc(peer).request<PwrAgentMessagingResponse>({
+          method: MESSAGING_ORIGINALS_METHOD, params: { kind: "request", request, receiptId }, timeoutMs: RECEIPT_MS,
+        });
       if (!response.ok) return response;
       const remote = "attachments" in response.data && response.data.attachments.length === 1
         ? response.data.attachments[0] : undefined;

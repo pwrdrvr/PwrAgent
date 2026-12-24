@@ -48,6 +48,7 @@ const linkLookup = vi.hoisted(() => vi.fn());
 const canonical = vi.hoisted(() => vi.fn());
 const hydrate = vi.hoisted(() => vi.fn());
 const queuedMode = vi.hoisted(() => vi.fn());
+const readQueued = vi.hoisted(() => vi.fn());
 const queue = vi.hoisted(() => vi.fn());
 vi.mock(import("../app-server/navigation-query-source"), async original => ({
   ...await original(), loadLocalNavigationQueryIndex: index, readNavigationStackLayers: stackLayers,
@@ -55,7 +56,7 @@ vi.mock(import("../app-server/navigation-query-source"), async original => ({
 vi.mock("../app-server/pwf3-attention-order", () => ({ localAttentionOrder: order }));
 vi.mock("../app-server/backend-registry", () => ({
   getDesktopBackendRegistry: () => ({
-    iterateQueuedTurnSummaries: queue, getQueuedExecutionModeForThread: queuedMode,
+    readQueuedTurn: readQueued, iterateQueuedTurnSummaries: queue, getQueuedExecutionModeForThread: queuedMode,
     getCachedThreadSummary: () => undefined,
     resolveThread: async (key: typeof ref) => ((await index()) as NavigationQueryIndex).threads
       .find(row => row.id === key.threadId && row.source === key.backend),
@@ -233,6 +234,12 @@ it.each([false, true])("reads the owner through native IPC (gateway %s)", async 
   const projected = await client.queue(request);
   expect(await client.queue(request)).toEqual(projected);
   expect(projected.entries).toEqual(queue.mock.results.at(-1)?.value);
+  const inspected = { queueEntryId: "q", contentHash: "authoritative", input: [
+    { type: "text", text: "original, untruncated" }, { type: "skill", name: "check", path: "skills/check" },
+  ], messageOrigin: { kind: "agent", sourceThread: { backend: "claude", threadId: "sender" } } };
+  readQueued.mockResolvedValue(inspected);
+  expect(await client.queueEntry({ ...request.ref, queueEntryId: "q", forEdit: true })).toEqual(inspected);
+  expect(readQueued).toHaveBeenCalledWith({ ...request.ref, queueEntryId: "q", forEdit: true }, true);
   expect(projected.revision).toBe(Buffer.from(actual.header.manifest.get(Id.THREAD_QUEUE)!.rev).toString("base64url"));
   expect(await client.queue({ ...request, knownRevision: projected.revision })).toMatchObject({ unchanged: true });
   expect(frames.mock.calls.some(([frame]) => frame.lane === 3)).toBe(false);
@@ -1439,4 +1446,21 @@ it("reports partial coverage when an encrypted owner read outlives the gateway d
     reads.closed(phone);
     vi.useRealTimers();
   }
+});
+
+it.each([false, true])("checks the decoded queue file bound and rejects malformed base64 (gateway %s)", async routed => {
+  const { reader } = await topology(routed);
+  const client = new Pwf3DesktopNavigation(reader, "owner");
+  const read = (data: string) => {
+    readQueued.mockResolvedValue({ queueEntryId: "q", contentHash: "owner", input: [
+      { type: "file", name: "queue.bin", mimeType: "application/octet-stream", data },
+    ] });
+    return client.queueEntry({ backend: "codex", threadId: "same", queueEntryId: "q", forEdit: true });
+  };
+  const exact = Buffer.alloc(32768, 0xa5).toString("base64");
+  const over = Buffer.alloc(32769, 0xa5).toString("base64");
+  expect(over.length).toBe(exact.length);
+  expect((await read(exact)).input).toMatchObject([{ data: exact }]);
+  await expect(read(over)).rejects.toThrow();
+  await expect(read("AA!!")).rejects.toThrow();
 });

@@ -184,18 +184,22 @@ it.each(["unset", "legacy", "force_legacy", "auto", "experimental_v3", "unencryp
           for (let i = 0; i < 4; i++) {
             store.upsertPeer({ peer: {
               id: "peer_" + i, label: "Peer", role: "client", status: "disconnected",
-              capabilities: [], protocolVersion: 1, pinnedPublicKeyPem: offline.publicKeyPem,
+              capabilities: i === 2 ? ["peer_roles_v1"] : [], protocolVersion: 1, pinnedPublicKeyPem: offline.publicKeyPem,
             }, assignedRole: "full", updatedAt: 1 });
           }
           const approved = ["peer_1"];
           const readEntry = vi.fn(() => "peer_1");
           Object.defineProperty(approved, 0, { get: readEntry });
-          Object.assign(settings, { nativeThreadManagePeers: approved });
+          expect(runtime.productionCarrier!.pins().some(pin => pin.scopes & 4096n)).toBe(false);
+          Object.assign(settings, { nativeThreadManagePeers: approved, nativePeerAdmins: ["peer_1", "peer_2"] });
           readConfig.mockClear();
           const pins = runtime.productionCarrier!.pins();
           expect(pins.filter(pin => pin.scopes & 8n).map(pin => pin.id)).toEqual(["peer_1"]);
           expect(readConfig).toHaveBeenCalledTimes(1);
           expect(readEntry).toHaveBeenCalledOnce();
+          expect(pins.filter(pin => pin.scopes & 4096n).map(pin => pin.id)).toEqual(["peer_2"]);
+          Object.assign(settings, { nativePeerAdmins: [] });
+          expect(runtime.productionCarrier!.pins().some(pin => pin.scopes & 4096n)).toBe(false);
           Object.assign(settings, { nativeThreadManagePeers: ["peer_3"] });
           expect(runtime.productionCarrier!.pins().filter(pin => pin.scopes & 8n).map(pin => pin.id)).toEqual(["peer_3"]);
         }
@@ -314,6 +318,7 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
       instanceLabel: string;
       visiblePeers(): { id: string; label: string }[];
       broadcastPeerDirectory(): void;
+      publishRemotePtyStreamEvent(envelope: { method: string }, peer: string): boolean;
       retryHandoffNow: DesktopFederationRuntime["retryHandoffNow"];
       threadServices: DesktopFederationRuntime["threadServices"];
       remoteBackend: DesktopFederationRuntime["remoteBackend"];
@@ -736,9 +741,6 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
       await pty.close({ sessionId });
       return;
     }
-    const rpc = client.rpcFor({ scope: "remote", instanceId: "gateway_one" });
-    await expect(rpc.request({ method: "federation.peerRole.v1", params: {}, timeoutMs: 1500 }))
-      .resolves.toEqual({ role: "full" });
     expect.soft(checkout()).toEqual(negotiated);
     const navigation = client.application.navigation("gateway_one")!;
     await vi.waitFor(() => expect(navigation.directory?.peers.has("gateway_one")).toBe(true));
@@ -753,25 +755,13 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
         .resolves.toMatchObject({ ok: false, error: { code: WireErrorCode.ERR_PEER_DISCONNECTED, retryable: true } });
       return;
     }
-    const [page, read] = await Promise.all([
-      navigation.read(request, 2000, new AbortController().signal),
-      rpc.request({ method: "backend.readThread", params: { threadId: "thread_one", backend: "codex" }, timeoutMs: 2000 }),
-    ]);
+    const page = await navigation.read(request, 2000, new AbortController().signal);
     expect(page.ok).toBe(true);
-    expect((read as { text: string }).text?.length).toBe(mocks.transcript.length);
     const owner = gateway.application.navigation("client_one")!;
-    const start = { id: "create", protocolVersion: 1, kind: "request" as const, sourceInstanceId: "client_one",
-      method: "backend.startThread", params: { backend: "codex" }, createdAt: Date.now() };
-    const created = gateway.application.origins.authorize(owner, start, "turn_control")!;
-    if (typeof created !== "function") throw new Error("Expected a creation completion");
-    created({ backend: "codex", threadId: "created" });
+    gateway.application.origins.created(owner.authority("client_one"), "codex", "created");
     const recovered = new ThreadOrigins(join(mocks.profile, "state/pwf3/thread-origins"));
-    const mutation = { ...start, method: "backend.renameThread", params: { backend: "codex", threadId: "created" } };
-    expect(recovered.get("codex", "created")).toBeUndefined();
-    expect(() => recovered.authorize(owner, mutation, "turn_control")).not.toThrow();
-    expect(() => recovered.authorize(owner, { ...mutation, params: { backend: "codex", threadId: "thread_one" } }, "turn_control")).not.toThrow();
-    expect(() => recovered.authorize(owner, { ...mutation, params: { link_origin: "client_one" } })).toThrow();
-    expect(() => recovered.authorize(owner, { ...mutation, params: { linkOriginId: "client_one" } })).toThrow();
+    expect(recovered.get("codex", "created")).toBe(owner.authority("client_one").creationOrigin);
+    expect(recovered.get("codex", "thread_one")).toBeUndefined();
     // "gateway first" switched allowFilePush off and on above without a
     // settings event, and that permission is part of the gateway's row. Publish
     // it before counting: a refresh still pending from startup would otherwise
@@ -786,7 +776,6 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
       reset: vi.fn(),
     };
     expect(() => navigation.events.open(123, request, subscription)).toThrow();
-    await rpc.request({ method: "federation.peerRole.v1", params: {}, timeoutMs: 1500 });
     gateway.instanceLabel = "Transient";
     gateway.broadcastPeerDirectory();
     gateway.instanceLabel = "Renamed";
@@ -802,12 +791,13 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
       id: "test_blob", sourceInstanceId: "client_one", targetInstanceId: "gateway_one",
       protocolVersion: 1, createdAt: Date.now(), transferId: "blob_one", kind: "blob_chunk",
       chunkIndex: 0, chunkCount: 1, totalSize: data.length, sha256, name: "proof.bin", inputType: "localFile", data,
-    })).rejects.toThrow("native resource");
+    })).rejects.toThrow("Native operation required");
     expect(() => readFileSync(join(mocks.profile, "state/federation-turn-inputs/client_one", sha256, "proof.bin")))
       .toThrow(expect.objectContaining({ code: "ENOENT" }));
     const thread = { backend: "codex" as const, threadId: "thread_one" };
     const terminal = client.remotePty({ scope: "remote", instanceId: "gateway_one" });
     const events = vi.fn();
+    const legacyPty = vi.spyOn(client, "publishRemotePtyStreamEvent");
     const unsubscribe = client.onRemotePtyEvent(events);
     const { sessionId, snapshot } = await terminal.open({ ...thread, cols: 80, rows: 25 });
     const dataBase64 = Buffer.from("hello 雪").toString("base64");
@@ -842,8 +832,8 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
     // Close schedules a reap. The owner can still receive data during grace.
     const beforeLate = client.pwf3Session;
     mocks.emit("still running");
-    await client.rpcFor({ scope: "remote", instanceId: "gateway_one" })
-      .request({ method: "federation.peerRole.v1", params: {}, timeoutMs: 1500 });
+    await expect(client.application.navigation("gateway_one")!.read(request, 1500, new AbortController().signal))
+      .resolves.toMatchObject({ ok: true });
     expect(client.pwf3Session).toBe(beforeLate);
     if (first === "gateway first") {
       // A shell that prints far more than one stream window and exits at once.
@@ -859,6 +849,7 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
       for (let block = 0; block < 3; block++) mocks.emit(String(block).repeat(100 * 1024));
       mocks.exit();
       await expect(exited).resolves.toBe(300 * 1024);
+      expect(legacyPty.mock.calls.map(([envelope]) => envelope.method)).not.toContain("pty.output");
     }
     unsubscribe();
     const server = createServer(socket => socket.pipe(socket));

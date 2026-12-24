@@ -144,8 +144,8 @@ it("rejects unavailable operations before admission and rechecks revocation afte
 it("denies every registered operation without its feature or grants", async () => {
   const open = profile();
   const denied = { code: E.ERR_SCOPE_DENIED };
-  expect(Object.keys(queries)).toHaveLength(79);
-  expect(Object.keys(commands)).toHaveLength(159);
+  expect(Object.keys(queries)).toHaveLength(86);
+  expect(Object.keys(commands)).toHaveLength(165);
   for (const grants of [8191n, 0n]) {
     const owner = open({ capabilities: () => grants ? [] : FEDERATION_CAPABILITIES });
     const caller = { ...context, grants };
@@ -390,7 +390,7 @@ it.each([false, true])("keeps a listener after a submit exception only for obser
 
 it("binds the desktop platform behind authorization and deduplicates service calls after reopen", async () => {
   const open = profile();
-  const name = vi.fn(async () => true);
+  const name = vi.fn(async () => [{ instanceId: "owner", shortLabel: "studio", basis: "host", source: "override", updatedAt: 1 }]);
   const probe = vi.fn(async () => ({ reachable: true, latencyMs: 2 }));
   const deps = { host: { name, probe } } as unknown as DesktopPlatformServices;
   const owner = open({}, deps);
@@ -406,7 +406,7 @@ it("binds the desktop platform behind authorization and deduplicates service cal
   request.payloadHash = await commandHash(request, encodeCbor);
   const first = await owner.dispatch(request, context);
   expect(first).toMatchObject({ state: "completed", outcome: "completed" });
-  expect(name).toHaveBeenCalledWith("studio", expect.objectContaining({
+  expect(name).toHaveBeenCalledWith({ shortName: "studio" }, expect.objectContaining({
     authenticatedOrigin: "viewer", workId: expect.any(String),
   }));
   const restarted = open({}, deps);
