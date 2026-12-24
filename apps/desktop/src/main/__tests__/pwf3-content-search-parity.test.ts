@@ -1,6 +1,9 @@
 import { expect, it, onTestFinished, vi } from "vitest";
+import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { ThreadSearchRequest, ThreadSearchResponse } from "@pwragent/shared/contracts/thread-search";
 import * as navigation from "../app-server/navigation-query-source";
+import { searchFederatedContent } from "../federation/federated-content-search-service";
 import { DesktopRemoteBackend } from "../federation/pwf3-desktop-engine";
 import { ThreadSearchStore } from "../storage/thread-search-store";
 import { OwnerContentSearch } from "../thread-search/owner-content-search";
@@ -11,18 +14,24 @@ import { openInMemoryStateDb } from "./sqlite-test-utils";
 
 type OwnedThread = {
   id: string; hits: number; title?: string; projectKey?: string; reactions?: string[]; archived?: boolean;
+  row?: Partial<NavigationThreadSummary>;
 };
 
 // One owner answers both protocols from the same inventory and transcripts.
 // Its full search is the oracle for every request a native viewer sends.
-async function owner(routed: boolean, threads: readonly OwnedThread[], onRead?: (reads: number) => void) {
-  const graph = await network(routed);
+async function owner(routed: boolean, threads: readonly OwnedThread[], onRead?: (reads: number) => void, threadsVersion?: number) {
+  // Lane 2 stream items, by the node that received them.
+  const items: string[] = [];
+  const graph = await network(routed, false, undefined, (receiver, _sender, frame) => {
+    if (frame.lane === 2 && frame.frameType === 5) items.push(receiver);
+  }, threadsVersion);
   const summaries = threads.map((thread, index) => ({
     id: thread.id, source: "codex" as const, title: thread.title ?? `Thread ${index}`, titleSource: "explicit" as const,
     updatedAt: 1_000 - index, createdAt: 1, linkedDirectories: [], inbox: { inInbox: false },
     ...(thread.projectKey && { projectKey: thread.projectKey }),
     ...(thread.reactions && { reactions: thread.reactions }),
     ...(thread.archived && { archivedAt: 2 }),
+    ...thread.row,
   }));
   const index = vi.spyOn(navigation, "loadLocalNavigationQueryIndex").mockResolvedValue({
     threads: summaries.filter(summary => !summary.archivedAt), directories: [],
@@ -42,8 +51,12 @@ async function owner(routed: boolean, threads: readonly OwnedThread[], onRead?: 
   }) as never);
   const db = openInMemoryStateDb();
   onTestFinished(() => db.close());
+  const lists = vi.fn();
   const service = new ThreadSearchService(new ThreadSearchStore(db),
-    async ({ archived }) => summaries.filter(summary => !!summary.archivedAt === !!archived),
+    async ({ archived }) => {
+      lists();
+      return summaries.filter(summary => !!summary.archivedAt === !!archived);
+    },
     new ProviderTranscriptThreadSearchAdapter(async request =>
       await graph.owner.desktop.registry.readThread(request as never) as never));
   const search = new OwnerContentSearch(async (request, signal) => await service.search(request, signal));
@@ -59,11 +72,17 @@ async function owner(routed: boolean, threads: readonly OwnedThread[], onRead?: 
   const standalone = legacyClient(graph);
   standalone.capabilities.push("thread_detail");
   const native = new DesktopRemoteBackend(() => graph.viewer.engine.client("owner"), () => [], standalone.rpc);
-  return { native, legacy: standalone.engine, service, reads, runs, graph };
+  return { native, legacy: standalone.engine, service, reads, lists, runs, items, graph };
 }
 
 const threads: OwnedThread[] = [
-  { id: "dense", hits: 6, projectKey: "alpha", reactions: ["👍"] },
+  // Every optional field a result can carry, so a hop that drops one fails.
+  { id: "dense", hits: 6, projectKey: "alpha", reactions: ["👍"], row: {
+    summary: "Look for the needle", model: "gpt-test", gitBranch: "feat/needle", threadStatus: "idle",
+    inbox: { inInbox: true, reason: "updated-since-seen", lastSeenAt: 3, lastSeenUpdatedAt: 4 },
+    gitWorkingState: { dirtyFiles: 2, dirtyAdditions: 8, dirtyDeletions: 4, untrackedFiles: 1, unpushedCommits: 3, baseBranch: "origin/main" },
+    linkedDirectories: [{ id: "dir", kind: "local", label: "alpha", path: "/work/alpha" }],
+  } },
   { id: "quiet", hits: 0, projectKey: "alpha" },
   { id: "beta", hits: 1, projectKey: "beta" },
   { id: "liked", hits: 2, projectKey: "beta", reactions: ["👍"] },
@@ -71,8 +90,9 @@ const threads: OwnedThread[] = [
   { id: "titled", hits: 0, title: "Find the needle" },
 ];
 
-function outcome(response: ThreadSearchResponse) {
-  return { threads: response.results.map(result => result.threadId).sort(), truncated: response.truncated === true };
+// The whole answer in rank order. Only the clock can differ between two runs.
+function outcome({ fetchedAt: _fetchedAt, ...response }: ThreadSearchResponse) {
+  return response;
 }
 
 const requests: Array<[string, ThreadSearchRequest]> = [
@@ -95,7 +115,7 @@ it.each([false, true].flatMap(routed => requests.map(([name, request]) => [name,
   "matches the owner's full search for %s (gateway %s)", async (_name, routed, request) => {
     const { native, legacy, service } = await owner(routed, threads);
     const expected = outcome(await service.search(request));
-    expect(expected.threads).not.toEqual([]);
+    expect(expected.results).not.toEqual([]);
     expect(outcome(await legacy.searchThreadContent({ searchId: "legacy", request }))).toEqual(expected);
     expect(outcome(await native.searchThreadContent({ searchId: "native", request }))).toEqual(expected);
   });
@@ -112,6 +132,61 @@ it.each([false, true])("searches a whole owner with one owner request (gateway %
   expect(reads.mock.calls.length).toBeLessThanOrEqual(50);
 });
 
+it.each([false, true])("streams at most the requested results on each hop (gateway %s)", async routed => {
+  const dense = Array.from({ length: 60 }, (_, index) => ({ id: `t${index}`, hits: 40 }));
+  const { native, items } = await owner(routed, dense);
+  const { results, truncated } = await native.searchThreadContent({ searchId: "dense", request: { query: "needle", limit: 5 } });
+  expect(results).toHaveLength(5);
+  expect(truncated).toBe(true);
+  expect(items.filter(receiver => receiver === "viewer")).toHaveLength(5);
+  expect(items).toHaveLength(routed ? 10 : 5);
+});
+
+// v1.6.37 and earlier owners negotiate THREADS_CORE v4 and have no owner-wide search.
+it.each([false, true])("asks for an update when an owner cannot negotiate owner-wide search (gateway %s)", async routed => {
+  const { native, reads, lists, graph } = await owner(routed, threads, undefined, 4);
+  const response = await searchFederatedContent({
+    request: { query: "needle" }, includeLocal: false, local: async () => { throw new Error("Unexpected local search"); },
+    peers: [{ instanceId: "owner", label: "Owner", backend: native }],
+  });
+  expect(response.results).toEqual([]);
+  expect(response.remoteInstances).toEqual([
+    expect.objectContaining({ instanceId: "owner", failed: true, error: expect.stringContaining("Update PwrAgent") }),
+  ]);
+  // It never falls back to the per-thread walk, which finds different threads.
+  expect(graph.methods.filter(method => method === "search.content" || method === "collection.read")).toEqual([]);
+  expect(lists).not.toHaveBeenCalled();
+  expect(reads).not.toHaveBeenCalled();
+});
+
+it("refuses an unnegotiated search at the owner without listing its threads", async () => {
+  const { native, reads, lists, runs, graph } = await owner(false, threads, undefined, 4);
+  // A viewer that ignores the negotiated versions still puts the request on the wire.
+  vi.spyOn(graph.last.client, "profiles", "get").mockReturnValue(new Map([[1, 5], [2, 5]]));
+  const sent = vi.spyOn(graph.last.server, "send");
+  await expect(native.searchThreadContent({ searchId: "raw", request: { query: "needle" } }))
+    .rejects.toMatchObject({ code: E.ERR_PROFILE_UNSUPPORTED });
+  expect(sent.mock.calls.filter(([frame]) => frame.lane === 2).map(([frame]) => frame.frameType)).toEqual([3]);
+  expect(runs).toEqual([]);
+  expect(lists).not.toHaveBeenCalled();
+  expect(reads).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("rechecks detail access before each result (gateway %s)", async routed => {
+  const { native, items, graph } = await owner(routed, threads);
+  const { server } = graph.last;
+  const sendStream = server.sendStream.bind(server);
+  const sent = vi.spyOn(server, "sendStream").mockImplementation(async (...args) => {
+    await sendStream(...args);
+    if (routed) graph.owner.sourceCapabilities.set("viewer", ["thread_navigation"]);
+    else graph.owner.caps.splice(graph.owner.caps.indexOf("thread_detail"), 1);
+  });
+  await expect(native.searchThreadContent({ searchId: "narrowed", request: { query: "needle" } }))
+    .rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(sent).toHaveBeenCalledOnce();
+  expect(items).toHaveLength(routed ? 2 : 1);
+});
+
 it.each([false, true])("withholds results when the viewer loses detail access during a search (gateway %s)", async routed => {
   let revoke = () => {};
   const { native, graph } = await owner(routed, threads, read => { if (read === 2) revoke(); });
@@ -123,7 +198,7 @@ it.each([false, true])("withholds results when the viewer loses detail access du
       graph.owner.caps.splice(index, 1);
     };
   await expect(native.searchThreadContent({ searchId: "revoked", request: { query: "needle found" } }))
-    .rejects.toMatchObject({ code: 0x0202 });
+    .rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
 });
 
 it.each([false, true])("stops owner reads when the viewer's session closes during a search (gateway %s)", async routed => {

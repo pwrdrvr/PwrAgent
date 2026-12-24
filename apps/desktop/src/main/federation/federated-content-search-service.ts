@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { buildFederatedThreadRef, federatedThreadIdentityKey } from "@pwragent/shared/contracts/federation";
 import type { NavigationThreadFilter } from "@pwragent/shared/contracts/navigation";
+import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import {
   normalizeThreadSearchLimit,
   type ThreadSearchRequest,
@@ -71,6 +72,16 @@ function resultMatchesThreadFilter(
     },
     filter,
   );
+}
+
+// Owners before v1.6.38 cannot negotiate search.threads. The refusal can
+// also come from an older gateway on the route. Neither may fall back to the
+// per-thread walk, which finds a different set of threads.
+function updateNeeded(error: unknown): string | undefined {
+  if (hasFederationErrorCode(error, "method_not_found")) return "Update PwrAgent on this instance to search message content.";
+  const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+  return code === WireErrorCode.ERR_PROFILE_UNSUPPORTED || code === WireErrorCode.ERR_UNSUPPORTED_VERSION
+    ? "Update PwrAgent on this instance, and on any gateway used to reach it, to search message content." : undefined;
 }
 
 /** Run the same search on each owner, publishing each answer independently. */
@@ -243,9 +254,7 @@ export async function searchFederatedContent(options: {
         });
       } catch (error) {
         if (signal?.aborted) return;
-        const message = hasFederationErrorCode(error, "method_not_found")
-          ? "Update PwrAgent on this instance to search message content."
-          : error instanceof Error ? error.message : String(error);
+        const message = updateNeeded(error) ?? (error instanceof Error ? error.message : String(error));
         instances.set(peer.instanceId, { instanceId: peer.instanceId, instanceLabel: peer.label,
           resultCount: 0, failed: true, error: message });
         failures.push({ scope: "provider_content", reason: "error", message: `${peer.label}: ${message}` });

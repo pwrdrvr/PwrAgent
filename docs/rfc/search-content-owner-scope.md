@@ -1,9 +1,9 @@
-# Proposal: owner-wide federated content search
+# Owner-wide federated content search
 
 ```text
-Status:    Proposal. No wire change. Companion to pwragent-federation-protocol-v3.md §8.2
+Status:    Implemented as search.threads (#5780, v1.6.38). See Outcome.
+Contract:  pwragent-federation-protocol-v3.md §8.2
 Baseline:  344592112f (measured), Linear PWR-922
-Must land: before PWR-767 removes embedded legacy in 1.7.0
 ```
 
 ## Problem
@@ -21,14 +21,11 @@ which legacy, embedded and local search share) in these cases:
 - inline `@project`, `is:` and `has:` tokens, explicit thread filters and archived threads
 - truncation, when one thread had `limit` or more hits
 
-A viewer now sends every content search on a native session to the owner's full search
-(`backend.searchThreadContent`) through embedded legacy. Owners keep serving
-`search.content` for 1.6.x viewers that still walk it.
-
-PWR-767 deletes that bridge. Without a negotiated owner-wide selector, remote content
-search on native sessions would have no path that matches the owner's answer. After
-the deletion it must report that the owner needs an update. It must not fall back to
-the walk, because the walk silently returns a different set of threads.
+#5731 replaced the walk with the owner's full search (`backend.searchThreadContent`)
+through embedded legacy. That bridge was due for removal, and without an owner-wide
+selector native sessions would then have had no path that matches the owner's answer.
+Falling back to the walk is not acceptable, because it silently returns a different set
+of threads.
 
 ## Measured case
 
@@ -60,36 +57,24 @@ request stops owner reads within a few transcripts, and so does closing the sess
 that carried the search. A revoked grant has no signal of its own, so owner reads
 still run to the end of the candidate window before the refusal.
 
-## Proposal
+## Outcome
 
-Register an owner scope for content search, for example
-`search.content {1: {kind: "owner", backend?}, 2: query, 3: limit}`, or a separate
-`search.threads` operation that carries the portable fields of `ThreadSearchRequest`.
+`search.threads` implements the separate-operation form of this proposal. #5780 added
+it, and v1.6.38 was the first release to carry it. The contract is in
+[RFC §8.2](pwragent-federation-protocol-v3.md). Two points differ from the original
+proposal:
 
-- The owner enumerates the same authorized inventory that `THREAD_LIST` serves this
-  viewer and applies every filter before ranking and limiting. It must not reveal a
-  thread that the inventory would hide.
-- The owner uses the same `ThreadSearchService` semantics, including metadata matches.
-- Stream one item per thread in rank order, each with title, timestamps and project.
-  End with RPC_OK carrying the count and `truncated`. Never truncate silently.
-- Recheck authorization on every item and on the terminal reply, and propagate
-  RPC_CANCEL through every hop to stop owner reads, as `search.content` does.
+- It needs NAVIGATION v2 and THREADS_CORE v5, not a new NAVIGATION version.
+- An unnegotiated request gets `ERR_PROFILE_UNSUPPORTED`, the registry's usual refusal
+  for a missing profile, not `ERR_INVALID_REQUEST`. The refusal still comes before the
+  owner lists any thread.
 
-Budget: one RPC per owner and at most *L* stream items. Owner reads stay within the
-owner's candidate window.
+#5780 also removed embedded legacy from native sessions, so there is no fallback for an
+older owner. A viewer connected natively to an owner or gateway before v1.6.38 reports
+that it needs an update. The standalone legacy connection keeps
+`backend.searchThreadContent`, and owners keep serving `search.content`.
 
-## Compatibility plan
-
-1. Negotiate it as a new NAVIGATION profile version or core feature bit. Do not
-   change existing wire IDs, the `search.content` thread and project scopes, or
-   negotiation defaults.
-2. A viewer sends the owner scope only when every hop negotiated it. Otherwise it
-   keeps the owner's full search through embedded legacy while that bridge exists.
-3. An owner that receives the scope without negotiation returns `ERR_INVALID_REQUEST`
-   without enumerating its inventory.
-4. After PWR-767 a viewer that cannot negotiate the scope reports that the owner needs
-   an update.
-5. Gate the change with `pwf3-content-search-parity.test.ts`, extended to the new
-   scope. It should compare results with the owner's full search over the same
-   inventory, direct and routed, assert the request and stream-item budget, and keep
-   the revocation case.
+`pwf3-content-search-parity.test.ts` gates the operation, direct and through a gateway.
+It compares every result field and the rank order with the owner's `ThreadSearchService`
+called directly. It also asserts one request per owner and at most *L* stream items per
+hop, and covers revocation, session close and the unnegotiated cases.
