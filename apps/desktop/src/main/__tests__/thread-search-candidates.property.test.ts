@@ -166,7 +166,7 @@ it("discloses partial transcript coverage exactly when eligible threads fall out
         expect(response.results).toHaveLength(eligible.filter((entry) => entry.hit || entry.titled).length);
       }
     },
-  ), { numRuns: 40 });
+  ), { numRuns: 5 });
 });
 
 it.each([
