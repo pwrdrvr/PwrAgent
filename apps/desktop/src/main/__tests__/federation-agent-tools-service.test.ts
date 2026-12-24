@@ -1,3 +1,4 @@
+import { threadTodoStartUnconfirmedMessage } from "@pwragent/shared/contracts/thread-todos";
 import { buildPwrAgentFederationToolDefinitions, normalizePwrAgentFederationRequest } from "../agent-tools/pwragent-federation-agent-tools";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -290,6 +291,23 @@ it("materializes only an explicitly approved Daybreak program still offered by t
   expect(materializeDirectoryLaunchpad).toHaveBeenLastCalledWith(expect.objectContaining({
     launchpad: expect.not.objectContaining({ cyberAccessProgram: expect.any(String) }),
   }), expect.anything());
+});
+
+it.each([
+  [{ uncertain: true }, { code: "outcome_unknown", message: threadTodoStartUnconfirmedMessage("Local Mac") }],
+  [{}, { code: "internal_error", message: "Reply lost" }],
+] as const)("never reports a creation that may have run as failed (%o)", async (detail, error) => {
+  const directory = { key: "dir:/repo", kind: "directory" as const, label: "Repo", path: "/repo", threadKeys: [], needsAttentionCount: 0 };
+  const handler = createFederationAgentToolsHandler({
+    collectHostInfo: async () => localHostInfo, resolveCallerExecutionMode: () => "full-access",
+    runtime: buildRuntime({ health: async () => buildHealth(), localBackend: (() => ({
+      readPopulation: async () => buildSnapshot({ directories: [directory] }),
+      listBackends: async () => ({ backends: [] }),
+      materializeDirectoryLaunchpad: async () => { throw Object.assign(new Error("Reply lost"), detail); },
+    })) as never }),
+  });
+  expect(await handler({ operation: "create_instance_thread", context,
+    args: { instanceId: "pwr_local", projectKey: directory.key } })).toEqual({ ok: false, error });
 });
 
 it("uses the project catalog and replaces saved speed before creating the thread", async () => {

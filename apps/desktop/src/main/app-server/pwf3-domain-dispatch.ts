@@ -8,6 +8,7 @@ import {
 import type {
   commands, queries, CommandTag, Dispatch, DomainRead, Lookup, PeerRole,
 } from "@pwragent/shared/contracts/pwf3-registry";
+import { reportReplyDrift } from "./pwf3-reply-drift";
 import type { Infer } from "@pwragent/shared/contracts/pwf3-schema";
 
 type QueryTag = keyof typeof queries;
@@ -316,7 +317,7 @@ export class DomainDispatcher {
 
   constructor(owner: string, store: CommandReceiptStore,
     private readonly reads: OwnerQueries, private readonly writes: OwnerCommands) {
-    this.receipts = new CommandReceipts(owner, store, encodeCbor);
+    this.receipts = new CommandReceipts(owner, store, encodeCbor, undefined, reportReplyDrift);
   }
 
   read(request: DomainRead, context: OwnerContext, signal: AbortSignal) {

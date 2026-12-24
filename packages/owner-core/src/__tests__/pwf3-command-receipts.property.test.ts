@@ -1,10 +1,11 @@
+import { inspect } from "node:util";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import type { Dispatch, Lookup, Receipt } from "@pwragent/shared/contracts/pwf3-registry";
 import type { DurableRequestReceipt } from "../durable-turn-request-storage";
 import {
-  CommandReceipts, commandHash, type CommandReceiptStore, type CommandWork, type StoredCommand,
+  CommandReceipts, commandHash, type CommandProgress, type CommandReceiptStore, type CommandWork, type ReplyDrift, type StoredCommand,
 } from "../pwf3-command-receipts";
 
 const caller = { authenticatedOrigin: "phone", callerNamespace: "phone:device-key", grants: 7n };
@@ -27,7 +28,7 @@ async function command(input = "one", requestId = "id") {
   return { ...request, payloadHash: await commandHash(request, encode) };
 }
 
-function fixture(crashAfter?: Receipt["state"]) {
+function fixture(crashAfter?: Receipt["state"], onReplyDrift?: (tag: Receipt["tag"], drift: ReplyDrift) => void) {
   const rows = new Map<string, StoredCommand>();
   const legacy = new Map<string, DurableRequestReceipt>();
   const events: Receipt[] = [];
@@ -78,7 +79,7 @@ function fixture(crashAfter?: Receipt["state"]) {
       return earliest;
     },
   };
-  const open = () => new CommandReceipts("owner", store, encode, () => time);
+  const open = () => new CommandReceipts("owner", store, encode, () => time, onReplyDrift);
   return {
     engine: open(), open, rows, events, legacy, pruning,
     advance(ms: number) { time += ms; },
@@ -410,4 +411,78 @@ it("enriches terminal proof when the queue start arrives late", () => replayQueu
 it("preserves both start and terminal evidence across redelivery and reload", async () => {
   await fc.assert(fc.asyncProperty(fc.array(fc.constantFrom<QueueEvent>("start", "terminal", "read", "restart", "ack"),
     { minLength: 1, maxLength: 12, size: "max" }), replayQueue), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
+});
+
+// The owner's local result, and what may reach the wire. Every one of them
+// comes from an effect that finished, except the last.
+const created = { backend: "claude", threadId: "new", executionMode: "auto" };
+const cyclic: Record<string, unknown> = { ...created };
+cyclic.linkedDirectory = cyclic;
+const replies = {
+  clean: { result: created, wire: created, state: "completed" },
+  extraField: { result: { ...created, local: { secret: "private" } }, wire: created, state: "completed", drift: { dropped: ["local"] } },
+  newValue: { result: { ...created, executionMode: "private" }, state: "completed", drift: { dropped: [], lost: "executionMode" } },
+  cyclicField: { result: cyclic, wire: created, state: "completed", drift: { dropped: ["linkedDirectory"] } },
+  unreadable: { result: { ...created, get threadId() { throw new TypeError("private"); } }, state: "completed", drift: { dropped: [], lost: "result" } },
+  threw: { state: "uncertain" },
+} as const;
+type LaunchStep = "dispatch" | "lookup" | "restart" | "step";
+
+// Retries, lookups and owner restarts race one creation. Whatever its result
+// looks like, the creation runs once, no caller sees it fail, and every later
+// answer agrees with what the owner did.
+async function replayLaunch(scheduler: fc.Scheduler, kind: keyof typeof replies, reporterFails: boolean, steps: LaunchStep[]) {
+  const reply: { result?: unknown; wire?: unknown; state: Receipt["state"]; drift?: object } = replies[kind];
+  const drifts: ReplyDrift[] = [];
+  const f = fixture(undefined, (_tag, drift) => {
+    drifts.push(drift);
+    if (reporterFails) throw new Error("reporter");
+  });
+  const launch = { tag: "thread.create", owner: "owner", requestId: "id", target: { owner: "owner" }, callerScope: caller.callerNamespace } as const;
+  const input: Dispatch = { ...launch, typedInput: { backend: "claude" }, createdAtMs: 100n, payloadHash: new Uint8Array(32) };
+  input.payloadHash = await commandHash(input, encode);
+  const principal = { ...caller, grants: 8191n };
+  let owner = f.engine;
+  let settled = 0;
+  const run = vi.fn(async () => {
+    await scheduler.schedule(Promise.resolve(), "effect");
+    if (kind === "threw") throw new Error("provider");
+    return { state: "completed", outcome: "completed", result: reply.result } as CommandProgress;
+  });
+  const calls: Promise<Receipt | Error>[] = [];
+  const dispatch = () => {
+    calls.push(owner.dispatch(principal, input, run).catch((error: Error) => error).finally(() => settled++));
+  };
+  const turn = () => new Promise<void>(resolve => { setImmediate(resolve); });
+  dispatch();
+  for (const step of steps) {
+    if (step === "dispatch") dispatch();
+    else if (step === "restart") owner = f.open();
+    else if (step === "step" && scheduler.count()) await scheduler.waitOne();
+    else if (step === "lookup" && f.rows.size) owner.lookup(principal, launch);
+    await turn();
+  }
+  for (let i = 0; i < 2000 && settled < calls.length; i++) {
+    if (scheduler.count()) await scheduler.waitOne();
+    await turn();
+  }
+  dispatch();
+  for (const answer of await Promise.all(calls)) expect(answer).not.toBeInstanceOf(Error);
+  const final = f.open().lookup(principal, launch);
+  expect(final).toMatchObject({ state: reply.state, ...(reply.state === "completed" && { outcome: "completed" }) });
+  expect(final.result).toEqual(reply.wire);
+  expect(await calls.at(-1)).toEqual(final);
+  expect(run).toHaveBeenCalledTimes(1);
+  expect(f.events.map(event => event.state)).toEqual(["accepted", "dispatching", reply.state]);
+  expect(drifts).toEqual(reply.drift ? [expect.objectContaining(reply.drift)] : []);
+  expect(inspect(f.events, { depth: 20 })).not.toContain("private");
+}
+
+it.each(Object.keys(replies) as (keyof typeof replies)[])("keeps a finished creation whose local result is %s", kind =>
+  replayLaunch(fc.schedulerFor([1]), kind, true, []));
+
+it("never fails, repeats or misreports a creation while retries and restarts race it", async () => {
+  await fc.assert(fc.asyncProperty(fc.scheduler(), fc.constantFrom(...Object.keys(replies) as (keyof typeof replies)[]), fc.boolean(),
+    fc.array(fc.constantFrom<LaunchStep>("dispatch", "lookup", "restart", "step"), { maxLength: 12, size: "max" }), replayLaunch),
+  { numRuns: Number(process.env.MBT_RUNS ?? 5) });
 });

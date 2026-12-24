@@ -17,9 +17,12 @@ import { inlineWorkspaceLimit, threadListAnchor, type PeerDirectoryEntry } from 
 import { type NavigationDirectorySummary, type NavigationRow,
   buildThreadIdentityKey, isAppServerBackendKind, isNavigationThreadRunning, type NavigationSelectedDetailResponse,
   type NavigationThreadSummary, type ThreadQueuedTurnSummary } from "@pwragent/shared/contracts/navigation";
+import type { CodexThreadEnvironmentRuntime } from "@pwragent/shared/contracts/normalized-app-server";
+import type { commands } from "@pwragent/shared/contracts/pwf3-registry";
 import type { ScheduledThreadAction } from "@pwragent/shared/contracts/scheduled-thread-actions";
 import type { ThreadDependency } from "@pwragent/shared/contracts/thread-dependencies";
 import { threadTodoActionProject, type ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import { projectReply } from "./pwf3-reply-drift";
 import {
   MAX_PWF3_PROJECTION_BYTES, projectCollection, projectWorkspaceBranches, projectWorkspaceDirs,
   readRetainedProjection, readRetainedRanks, retainProjection, retainRanks, type Pwf3CollectionProjection,
@@ -282,29 +285,55 @@ function normalizeWirePullRequest(pr: Record<string, unknown>) {
 // The registry validates every retained value before the RPC is sent.
 export function projectChildSummary(thread: NavigationThreadSummary) {
   const fields = navigationFields(thread, summaryFields, true);
-  const summary = selectedSummary.parse({ title: thread.title, ...fields }, "encode", []).value;
+  const summary = projectReply("thread.summary", selectedSummary, { title: thread.title, ...fields }).value;
   return { id: thread.id, source: thread.source, ...summary };
 }
 
-const WIRE_CODEX_ENVIRONMENT_RUNTIME_KEYS = new Set(
-  (() => {
-    const descriptor = wireCodexEnvironmentRuntime.describe();
-    return descriptor.kind === "record" ? descriptor.fields.map((field) => field.name) : [];
-  })(),
-);
+type WireRuntime = Infer<typeof wireCodexEnvironmentRuntime>;
+// Every local field states whether it crosses. A new one fails typecheck
+// until it is classified, and "wire" needs a registered key.
+const CODEX_ENVIRONMENT_RUNTIME_POLICY = {
+  environmentId: "wire", environmentName: "wire", executionTarget: "wire", selectedActionIdByEnvironmentId: "wire",
+  cwd: "wire", setupStatus: "wire", setupCommand: "wire", setupOutput: "wire", setupExitCode: "wire",
+  setupDurationMs: "wire", setupStartedAt: "wire", setupFinishedAt: "wire", setupFailureAcknowledgedAt: "wire",
+  // Captured from the owner's shell and processes. Neither leaves the owner.
+  shellEnvironment: "local", actionOutput: "local",
+  actions: "wire", actionRuns: "wire", sourcePath: "wire", actionId: "wire", actionName: "wire", actionCommand: "wire",
+  actionStatus: "wire", actionPid: "wire", actionStartedAt: "wire", actionExitedAt: "wire", actionExitCode: "wire",
+  actionExitSignal: "wire", actionDurationMs: "wire",
+} as const satisfies {
+  [K in keyof Required<CodexThreadEnvironmentRuntime>]: K extends keyof WireRuntime ? "wire" : "local";
+};
 
-// Closed PWF3 wire schemas reject legacy persisted overlay fields (such as
-// `setupEnabled`) and owner-local fields (`shellEnvironment`, `actionOutput`).
-// Project strictly to the fields registered by the wire schema.
-export function projectCodexEnvironmentRuntimeForWire<T extends object>(
-  value: T,
-): Infer<typeof wireCodexEnvironmentRuntime> {
+// Persisted overlays can also hold fields no current type declares, such as
+// `setupEnabled`. Only a field the policy sends crosses.
+export function projectCodexEnvironmentRuntimeForWire<T extends object>(value: T): WireRuntime {
   const projected: Record<string, unknown> = {};
   for (const [key, field] of Object.entries(value)) {
-    if (field === undefined || !WIRE_CODEX_ENVIRONMENT_RUNTIME_KEYS.has(key)) continue;
+    if (field === undefined || !Object.hasOwn(CODEX_ENVIRONMENT_RUNTIME_POLICY, key)
+      || CODEX_ENVIRONMENT_RUNTIME_POLICY[key as keyof typeof CODEX_ENVIRONMENT_RUNTIME_POLICY] !== "wire") continue;
     projected[key] = field;
   }
-  return projected as Infer<typeof wireCodexEnvironmentRuntime>;
+  return projected as WireRuntime;
+}
+
+type CreationTag = "thread.create" | "thread.fork" | "launchpad.materialize";
+type CreationReply<K extends CreationTag> = Infer<(typeof commands)[K]["result"]>;
+// Names the local fields a reply has no key for. Only an empty set compiles.
+type Unregistered<Local, Wire> = Exclude<keyof Local, keyof Wire>;
+
+/**
+ * The reply to a command that created a thread. The thread already exists, so
+ * a field added to the local response must fail typecheck here instead of
+ * making the owner's reply unsendable.
+ */
+export function projectCreatedThread<K extends CreationTag, T extends { codexEnvironmentRuntime?: CodexThreadEnvironmentRuntime }>(
+  _tag: K, { codexEnvironmentRuntime, ...created }: T & Record<Unregistered<T, CreationReply<K>>, never>,
+) {
+  return {
+    ...created,
+    ...(codexEnvironmentRuntime && { codexEnvironmentRuntime: projectCodexEnvironmentRuntimeForWire(codexEnvironmentRuntime) }),
+  } as unknown as CreationReply<K>;
 }
 
 function navigationFields(thread: NavigationThreadSummary | NavigationRow, shape: object, git: boolean) {
@@ -387,12 +416,12 @@ async function describeSelection(owner: AuthorizedInventory, request: DescribeRe
   }
   const { thread, identity, readiness, collections, collectionPage, unchanged } = response;
   if (git && owner.gitAllowed?.() === false) return unavailable();
-  const projected = selection.parse(defined({
+  const projected = projectReply("thread.selection", selection, defined({
     identity, readiness, unchanged, revision: response.revision,
     configuration: thread && navigationFields(thread, configurationFields, git),
     collections, collectionPage, workspaceDirectories: response.workspaceDirectories,
     workspaceDirectoriesIncomplete: response.workspaceDirectoriesIncomplete,
-  }), "encode", []).value;
+  })).value;
   return {
     thread: request.thread, snapshot,
     header: { threadId, workspaceCount: git ? thread?.linkedDirectories.length ?? 0 : 0,
@@ -432,9 +461,9 @@ export async function describeThread(owner: AuthorizedInventory, request: Descri
     ...(thread.model && { model: thread.model }),
     ...(thread.executionMode && { executionMode: thread.executionMode }),
     ...(thread.threadStatus && { providerState: thread.threadStatus }),
-    ...(thread.title !== undefined && { selected: selectedSummary.parse(defined({
+    ...(thread.title !== undefined && { selected: projectReply("thread.summary", selectedSummary, defined({
       title: thread.title, ...navigationFields(thread, summaryFields, git), linkedDirectories: selectedLinks,
-    }), "encode", []).value }),
+    })).value }),
     workspaceCount: git ? thread.linkedDirectories.length : 0,
     inline: [],
     manifest: new Map(),
@@ -471,16 +500,16 @@ export function scheduledRow(action: ScheduledThreadAction) {
   const target = review?.target;
   const projected = target?.type === "commit" && target.title === null
     ? { ...action, review: { ...review, target: { ...target, title: undefined } } } : action;
-  return collections[Id.SCHEDULED_ACTIONS].item.parse(defined({
+  return projectReply("schedule.row", collections[Id.SCHEDULED_ACTIONS].item, defined({
     id, kind, status, scheduledTime: BigInt(scheduledFor), displayText: displayText.slice(0, 512), action: projected,
-  }), "encode", []).wire;
+  })).wire;
 }
 
 export function queueRow(entry: ThreadQueuedTurnSummary) {
   const { queueEntryId, origin, displayText, createdAt, position, paused, model, manualReleaseRequired, holdReason,
     pauseRevision, concurrencyWait, title } = entry;
-  const options = queueOptions.parse(defined({ model, manualReleaseRequired, holdReason, pauseRevision, concurrencyWait,
-    title, explicitPause: paused === false ? true : undefined }), "encode", []);
+  const options = projectReply("queue.options", queueOptions, defined({ model, manualReleaseRequired, holdReason, pauseRevision, concurrencyWait,
+    title, explicitPause: paused === false ? true : undefined }));
   const fields = { queueEntryId, origin, displayText, createdAtMs: BigInt(createdAt), position, paused: !!paused };
   const digest = revision(encodeCbor(tuple(queueEntryId, origin, displayText, createdAt, position, !!paused, options.wire)));
   return { ...fields, options: options.value, revision: digest.subarray(0, 16) };
@@ -534,7 +563,7 @@ function queueProjection(owner: AuthorizedInventory, thread: NavigationThreadSum
     }
     return projectCollection(rows(), seq, anchors, summary ? {
       scope: tuple(Id.THREAD_QUEUE, tuple(tuple(ref.threadId, ref.backend), "summary")),
-      metadata: queueMetadata.parse(defined(mode), "encode", []).wire,
+      metadata: projectReply("queue.metadata", queueMetadata, defined(mode)).wire,
     } : undefined, "queue");
   });
   if (read !== "manifest" || previous && readRetainedProjection(previous.slot)) {
@@ -656,8 +685,8 @@ async function selectList(owner: AuthorizedInventory, index: NavigationQueryInde
   const projected = await service.collection(context, request, index, live ? owner.scopeKey : undefined);
   signal.throwIfAborted();
   const { counts, coverage, collectionSize, attentionReactionFacets, lensReactionFacets } = projected;
-  const metadata = lensMetadata.parse(defined({ counts, coverage, collectionSize, attentionReactionFacets,
-    lensReactionFacets }), "encode", []).wire;
+  const metadata = projectReply("lens.metadata", lensMetadata, defined({ counts, coverage, collectionSize, attentionReactionFacets,
+    lensReactionFacets })).wire;
   const entries = projected.entries.map(entry => ({ entry, item: lookup(entry.row) }));
   const attention = lens.query.lens === "attention";
   if (attention && !lens.attentionView) entries.sort((a, b) => Number(b.item.get(7)) - Number(a.item.get(7)));
@@ -667,11 +696,11 @@ async function selectList(owner: AuthorizedInventory, index: NavigationQueryInde
     if (row.prCount !== undefined) item.set(13, row.prCount);
     else if (live) item.delete(13);
     anchors.set(threadListAnchor(row.source, row.id), i);
-    item.set(18, desktopEntry.parse(defined({
+    item.set(18, projectReply("navigation.entry", desktopEntry, defined({
       fields: navigationFields(row, entryFields, git), orderKey, siblingOrder,
       attentionRank: attention ? Number(item.get(7)) : undefined,
       ...(placement.kind === "child" ? { parent: placement.parent } : { directoryAncestors: placement.directoryAncestors }),
-    }), "encode", []).wire);
+    })).wire);
     item.set(16, revision(encodeCbor(item)).subarray(0, 16));
     return item;
   });
@@ -726,8 +755,8 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
       const { directories, ...metadata } = await owner.picker(query.projectPicker, signal);
       signal.throwIfAborted();
       owner.authorizeNavigation?.();
-      const rows = directories.map(({ threadKeys: _keys, ...item }) => pickerProject.parse(defined(item), "encode", []).wire);
-      return projectCollection(rows, seq, undefined, { scope, metadata: pickerMetadata.parse(defined(metadata), "encode", []).wire });
+      const rows = directories.map(({ threadKeys: _keys, ...item }) => projectReply("picker.project", pickerProject, defined(item)).wire);
+      return projectCollection(rows, seq, undefined, { scope, metadata: projectReply("picker.metadata", pickerMetadata, defined(metadata)).wire });
     }
     if (query.kind === "archive" && query.archiveLookup && owner.archived) {
       const backend = query.selector[0]?.backend;
@@ -736,8 +765,8 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
       const { threads, parentLinks } = await owner.archived({ backend, threadIds, ...query.archiveLookup }, signal);
       signal.throwIfAborted();
       owner.authorizeNavigation?.();
-      const rows = threads.map(item => archivedThread.parse(defined(item), "encode", []).wire);
-      return projectCollection(rows, seq, undefined, { scope, metadata: archiveMetadata.parse(defined({ parentLinks }), "encode", []).wire });
+      const rows = threads.map(item => projectReply("archive.thread", archivedThread, defined(item)).wire);
+      return projectCollection(rows, seq, undefined, { scope, metadata: projectReply("archive.metadata", archiveMetadata, defined({ parentLinks })).wire });
     }
     return unavailable();
   }
@@ -757,9 +786,9 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
     signal.throwIfAborted();
     owner.authorizeDetail?.();
     function* rows() {
-      for (const item of dependencies) yield dependency.parse(defined(item), "encode", []).wire;
+      for (const item of dependencies) yield projectReply("dependency.row", dependency, defined(item)).wire;
     }
-    return projectCollection(rows(), seq, undefined, { scope, metadata: dependencyMetadata.parse(defined(metadata), "encode", []).wire });
+    return projectCollection(rows(), seq, undefined, { scope, metadata: projectReply("dependency.metadata", dependencyMetadata, defined(metadata)).wire });
   }
   if (id === Id.SCHEDULED_ACTIONS && scope instanceof Map && scope.get(1) === "project") {
     const schema = collections[Id.SCHEDULED_ACTIONS];
@@ -774,7 +803,7 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
     function* rows() {
       for (const action of actions) yield scheduledRow(action);
     }
-    return projectCollection(rows(), seq, undefined, { scope, metadata: scheduleMetadata.parse(defined(metadata), "encode", []).wire });
+    return projectCollection(rows(), seq, undefined, { scope, metadata: projectReply("schedule.metadata", scheduleMetadata, defined(metadata)).wire });
   }
   const service = owner.sidebar?.service ?? ownerNavigation;
   const context = owner.sidebar ? { ...owner.sidebar.context, signal } : {
@@ -865,7 +894,7 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
       const value = defined({ queueEntryId: entryId, origin, displayText, createdAtMs, position, paused, revision,
         input, resources: [],
         inspection: inspect && { contentHash, parts, imageParts, messageOrigin: provenance } });
-      return projectCollection([collections[Id.THREAD_QUEUE].item.parse(value, "encode", []).wire], seq);
+      return projectCollection([projectReply("queue.row", collections[Id.THREAD_QUEUE].item, value).wire], seq);
     }
     return queueProjection(owner, thread, key, !!summary, seq, signal, request.cursor ? "cursor" : "initial");
   }
@@ -1045,7 +1074,7 @@ export function projectWorkspaceFullRow(
     queueDepth,
     rowRev,
     backend,
-    navigation: decodeValue(desktopEntry, desktopEntry.parse(navigation, "encode", []).wire),
+    navigation: decodeValue(desktopEntry, projectReply("navigation.entry", desktopEntry, navigation).wire),
   };
   return base;
 }

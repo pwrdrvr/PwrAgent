@@ -60,6 +60,8 @@ export const PWRAGENT_FEDERATION_ERROR_CODES = [
   "peer_unavailable",
   "forbidden",
   "turn_start_failed",
+  /** The owner may have done the work. Check there before repeating it. */
+  "outcome_unknown",
   "internal_error",
 ] as const;
 

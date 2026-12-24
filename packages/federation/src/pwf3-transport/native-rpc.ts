@@ -5,7 +5,7 @@ import {
   type Operation, type Dispatch, type Lookup, type DomainRead, type Receipt,
   type describe, type detail, type history, type historyWindow,
 } from "@pwragent/shared/contracts/pwf3-registry";
-import { decodeValue, encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
+import { decodeValue, encodeValue, projectValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
 import { failure } from "../pwf3/cbor";
 import { connectLeg, connectLinkScopes, connectNavigationVersion } from "./connect-route";
 import type { Session } from "./session";
@@ -21,6 +21,8 @@ interface Contracts {
 }
 type Request<M extends string> = M extends keyof Contracts ? Contracts[M][0] : unknown;
 type Response<M extends string> = M extends keyof Contracts ? Contracts[M][1] : unknown;
+
+export type ReplyDropped = (operation: string, dropped: readonly string[]) => void;
 
 export interface NativeCall<M extends string = string> {
   method: M;
@@ -169,13 +171,16 @@ export function decodeNativeResponse(call: NativeCall, wire: DetCbor, stream = f
 }
 
 export function encodeNativeResponse<M extends string>(call: NativeCall<M>,
-  response: Response<NoInfer<M>>): Pwf3IpcResult<DetCbor>;
-export function encodeNativeResponse(call: NativeCall, response: unknown, stream: boolean): Pwf3IpcResult<DetCbor>;
-export function encodeNativeResponse(call: NativeCall, response: unknown, stream = false): Pwf3IpcResult<DetCbor> {
+  response: Response<NoInfer<M>>, stream?: false, onDropped?: ReplyDropped): Pwf3IpcResult<DetCbor>;
+export function encodeNativeResponse(call: NativeCall, response: unknown, stream: boolean, onDropped?: ReplyDropped): Pwf3IpcResult<DetCbor>;
+export function encodeNativeResponse(call: NativeCall, response: unknown, stream = false, onDropped?: ReplyDropped): Pwf3IpcResult<DetCbor> {
   try {
     const schema = stream ? call.operation.streamItemSchema : call.operation.responseSchema;
     if (!schema) return failure(E.ERR_INVALID_REQUEST);
-    const value = encodeValue(schema, response);
+    // The local reply can carry fields the wire has no key for. They stay
+    // here, and the closed schema still checks every byte that leaves.
+    const { wire: value, dropped } = projectValue(schema, response);
+    if (dropped.length) onDropped?.(String(call.operation.variant ?? call.method), dropped);
     const checked = decodeNativeResponse(call, value, stream);
     return checked.ok ? { ok: true, value } : checked;
   } catch {

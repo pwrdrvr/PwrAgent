@@ -38,6 +38,8 @@ import {
 import type { desktopFilePush } from "./pwf3-desktop-resource-adapter";
 import type { ReviewedTodoWorkflow } from "./pwf3-todo-start";
 import type { TurnInputViewers } from "./turn-input-viewers";
+import { projectCreatedThread } from "../app-server/pwf3-owner-projections";
+import { projectReply } from "../app-server/pwf3-reply-drift";
 import type { ReadMcpAppRequest } from "@pwragent/shared/contracts/agent";
 
 type Destination = Extract<Dispatch, { tag: "messaging.upload" }>["target"];
@@ -280,7 +282,7 @@ function bindGitPorts(desktop: DesktopEngineServices): DesktopPlatformServices["
           }
         }
         omitNull(reply);
-        return forgeReply.parse(reply, "encode", []).value;
+        return projectReply("git.forge", forgeReply, reply).value;
       } catch (error) {
         if (error instanceof ForgeReadError) return { error: { code: error.code, message: error.message } };
         throw error;
@@ -401,7 +403,7 @@ function bindWorkspacePorts(desktop: DesktopEngineServices): DesktopPlatformServ
         const { clearSkillProfile, ...draft } = launchpad ?? {};
         const sourceInstanceId = caller.authenticatedOrigin;
         const text = input === undefined ? undefined : [{ type: "text" as const, text: input }];
-        const { scheduledAction, ...created } = await requireFn(backend.materializeDirectoryLaunchpad)({
+        const { scheduledAction, ...local } = await requireFn(backend.materializeDirectoryLaunchpad)({
           ...settings, directoryKey: dirId, input: text,
           reviewTarget: settings.reviewTarget?.type === "commit"
             ? { ...settings.reviewTarget, title: settings.reviewTarget.title ?? null } : settings.reviewTarget,
@@ -420,6 +422,7 @@ function bindWorkspacePorts(desktop: DesktopEngineServices): DesktopPlatformServ
           sourceInstanceId, messageOrigin, resolveInput: resolveInput ?? (text && (async () => text)),
           turnInputSource: federationTurnInputSource(sourceInstanceId, messageOrigin, true),
         });
+        const created = projectCreatedThread("launchpad.materialize", local);
         if (!scheduledAction) return omitUndefinedFields(created);
         const { id, kind, origin, status, scheduledFor, createdAt, updatedAt } = scheduledAction;
         return omitUndefinedFields({ ...created, scheduledAction: { id, kind, origin, status, scheduledFor, createdAt, updatedAt } });

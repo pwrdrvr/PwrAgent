@@ -16,6 +16,7 @@ import {
 import {
   matchesScope, type ConsumeHit, type SearchHit, type SearchRequest, type SearchResult, type searchProjection,
 } from "../app-server/pwf3-search-projection";
+import { reportDropped } from "../app-server/pwf3-reply-drift";
 import { remainingBudget, validPath } from "./pwf3-stream-relay";
 
 import type { OwnerSearchRequest, OwnerSearchHit, OwnerSearchSummary } from "@pwragent/shared/contracts/pwf3-registry";
@@ -285,7 +286,7 @@ export class HistorySearchRpc {
       const consume = async (hit: SearchHit | OwnerSearchHit) => {
         check();
         if (count >= request.limit || ("scope" in request && (!("thread" in hit) || !matchesScope(request, hit)))) reject(E.ERR_INVALID_REQUEST);
-        const encoded = encodeNativeResponse(call, hit, true);
+        const encoded = encodeNativeResponse(call, hit, true, reportDropped);
         if (!encoded.ok) reject(encoded.error.code);
         // Discard a credit-blocked hit before a WINDOW_UPDATE can release it.
         const retire = () => this.session.abortReply(streamId, E.ERR_SCOPE_DENIED);
@@ -306,7 +307,7 @@ export class HistorySearchRpc {
       if (result.ok && result.value.count !== count) return failure(E.ERR_INVALID_REQUEST);
     }
     check();
-    return result.ok ? encodeNativeResponse(call, result.value) : result;
+    return result.ok ? encodeNativeResponse(call, result.value, false, reportDropped) : result;
   }
 }
 

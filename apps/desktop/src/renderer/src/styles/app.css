@@ -37662,6 +37662,10 @@ ol.connect-grants { padding-left: 36px; margin: 0; }
   color: var(--status-error);
 }
 
+.thread-todo-launches__row.is-unconfirmed .thread-todo-launches__glyph {
+  color: var(--status-warning-text);
+}
+
 .thread-todo-launches__main {
   display: flex;
   min-width: 0;
@@ -37691,6 +37695,10 @@ ol.connect-grants { padding-left: 36px; margin: 0; }
 
 .thread-todo-launches__row.is-failed .thread-todo-launches__state {
   color: var(--danger-text);
+}
+
+.thread-todo-launches__row.is-unconfirmed .thread-todo-launches__state {
+  color: var(--status-warning-text);
 }
 
 .thread-todo-launches__message {

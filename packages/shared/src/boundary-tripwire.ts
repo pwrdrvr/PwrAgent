@@ -9,6 +9,7 @@ export const BOUNDARY_TRIPWIRE_KINDS = [
   "federated-image-parts-dropped",
   "federated-agent-event-key-drift",
   "stale-read-overwrite",
+  "federated-reply-field-drift",
 ] as const;
 
 export type BoundaryTripwireKind = typeof BOUNDARY_TRIPWIRE_KINDS[number];
@@ -31,6 +32,8 @@ export const BOUNDARY_TRIPWIRE_REASONS = [
   "federated-key-lost",
   "stale-page-regression",
   "cache-restore-rollback",
+  "unregistered-reply-field",
+  "unencodable-reply",
 ] as const;
 
 export type BoundaryTripwireReason = typeof BOUNDARY_TRIPWIRE_REASONS[number];
@@ -79,6 +82,7 @@ function emptyCountsByKind(): Record<BoundaryTripwireKind, number> {
     "federated-image-parts-dropped": 0,
     "federated-agent-event-key-drift": 0,
     "stale-read-overwrite": 0,
+    "federated-reply-field-drift": 0,
   };
 }
 

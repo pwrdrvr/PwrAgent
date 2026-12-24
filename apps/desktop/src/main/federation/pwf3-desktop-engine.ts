@@ -43,6 +43,7 @@ import type { HistorySegment, HistoryWindow } from "../app-server/pwf3-history-p
 import { parseRemoteProjectRequest } from "./remote-project-input";
 import { FederationRemoteBackendClient, MERGE_THREAD_PULL_REQUEST_TIMEOUT_MS, type DesktopCommand } from "./federation-backend-bridge";
 import { federationReadThreadDedupKey } from "./federation-thread-read";
+import { unconfirmedCreation } from "./pwf3-command-outcome";
 import { pickFederatedForkThreadIngress, pickFederatedStartThreadIngress, pickFederatedStartTurnIngress } from "./federation-turn-ingress";
 import { prepareDesktopTurnInput, prepareDurableFiles } from "./federation-turn-input-attachments";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
@@ -1556,7 +1557,7 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
         ...admission(this), tag: "handoff.prepare", target: { owner: peer }, typedInput: omitUndefinedFields(request),
       });
       if (receipt.tag !== "handoff.prepare" || receipt.outcome !== "completed" || !receipt.result) {
-        throw new Error("Handoff preparation was not confirmed.");
+        throw unconfirmedCreation("Handoff preparation was not confirmed.", receipt);
       }
       return receipt.result;
     },
@@ -1565,7 +1566,7 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
         ...admission(this, request.handoffId), tag: "handoff.import", target: { owner: peer }, typedInput: omitUndefinedFields(request),
       }, AbortSignal.timeout(600000));
       if (receipt.tag !== "handoff.import" || receipt.outcome !== "completed" || !receipt.result) {
-        throw new Error("Handoff import was not confirmed.");
+        throw unconfirmedCreation("Handoff import was not confirmed.", receipt);
       }
       return receipt.result;
     },
@@ -1578,7 +1579,7 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
         typedInput: omitUndefinedFields({ ...settings, ...(continuation && { continuation: { ...options, executionMode } }) }),
       }, AbortSignal.timeout(600000));
       if (receipt.tag !== "handoff.send" || receipt.outcome !== "completed" || !receipt.result) {
-        throw new Error("Handoff was not confirmed.");
+        throw unconfirmedCreation("Handoff was not confirmed.", receipt);
       }
       return receipt.result;
     },
@@ -1624,22 +1625,35 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
       if (active.aborted) throw new CommandError(abortCode());
       const result = await route.dispatch({ ...request, payloadHash }, budget, active);
       if (result.ok) return result.value;
-      if (result.error.retryable && !active.aborted) {
-        const { owner, tag, target, requestId, callerScope } = request;
-        const identity = { owner, tag, target, requestId, ...(callerScope && { callerScope }) } as Lookup;
-        // Recover by identity only. A dispatching receipt is not a final answer.
-        for (let delay = 100; !active.aborted; delay = Math.min(delay * 2, 2000)) {
-          const remaining = Math.floor(budget - (performance.now() - started));
-          if (remaining <= 0) break;
-          const found = await app.domain(peer)?.receipt(identity, Math.min(5000, remaining), active);
-          if (!found?.ok || !Buffer.from(payloadHash).equals(found.value.payloadHash)) break;
-          if (!long || found.value.state === "completed" || found.value.result) return found.value;
-          try {
-            await waitForReceipt(delay, undefined, { signal: active });
-          } catch (error) {
-            if (!active.aborted) throw error;
-            break;
-          }
+      // Any code can hide finished work: an older owner refuses its own reply
+      // after the effect. Recover by identity only. A refusal before admission
+      // leaves no receipt, so a matching one means that the owner took the work.
+      let admitted = false;
+      const { owner, tag, target, requestId, callerScope } = request;
+      const identity = { owner, tag, target, requestId, ...(callerScope && { callerScope }) } as Lookup;
+      for (let delay = 100; !active.aborted; delay = Math.min(delay * 2, 2000)) {
+        const remaining = Math.floor(budget - (performance.now() - started));
+        if (remaining <= 0) break;
+        const found = await app.domain(peer)?.receipt(identity, Math.min(5000, remaining), active);
+        if (!found?.ok) {
+          // A reply that could not be read can have a receipt that cannot be
+          // read either. Only a missing receipt proves that nothing ran.
+          admitted ||= replyCodes.has(result.error.code) && found?.error.code !== E.ERR_RESOURCE_NOT_FOUND;
+          break;
+        }
+        if (!Buffer.from(payloadHash).equals(found.value.payloadHash)) break;
+        const { state } = found.value;
+        if (state === "completed" || found.value.result
+          || (!long && (result.error.retryable || state !== "dispatching"))) return found.value;
+        admitted = true;
+        // A dispatching receipt is not a final answer. Follow it only when the
+        // reply was lost. Otherwise the owner has already stopped answering.
+        if (!result.error.retryable) break;
+        try {
+          await waitForReceipt(delay, undefined, { signal: active });
+        } catch (error) {
+          if (!active.aborted) throw error;
+          break;
         }
       }
       // Wire retryability applies to recovery reads. A lost dispatch
@@ -1648,7 +1662,7 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
       // RPC signal as explicit cancellation. Only the latter is cancelled.
       const error = active.aborted ? { code: abortCode(), retryable: false } : result.error;
       const { code } = error;
-      if (code === E.ERR_PEER_DISCONNECTED || code === E.ERR_PEER_OFFLINE || code === E.ERR_DEADLINE_EXCEEDED
+      if (admitted || code === E.ERR_PEER_DISCONNECTED || code === E.ERR_PEER_OFFLINE || code === E.ERR_DEADLINE_EXCEEDED
         || code === E.ERR_INTERNAL || code === E.ERR_STORAGE_IO || code === E.ERR_BACKEND_UNAVAILABLE) {
         throw Object.assign(new Error("PWF3 command outcome unknown (" + code + "). Check the original receipt before retrying."), {
           code, requestId: request.requestId, uncertain: true, retryable: false,
@@ -1904,6 +1918,8 @@ function wireWorkspaceQuery(query: Parameters<Backend["getNavigationQueryPage"]>
   }
   return query;
 }
+
+const replyCodes: ReadonlySet<E> = new Set([E.ERR_INVALID_REQUEST, E.ERR_ITEM_TOO_LARGE, E.ERR_FRAME_TOO_LARGE]);
 
 function composerSettings(request: Input<"startTurn">) {
   const { backend: _backend, threadId: _thread, queueEntryId: _queue, input: _input,
@@ -2541,7 +2557,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
         typedInput: { ...typedInput, ...(resources && { resources }) },
       }, signal);
       if (receipt.tag !== "launchpad.materialize" || receipt.outcome !== "completed" || !receipt.result) {
-        throw new Error("Launchpad creation was not confirmed.");
+        throw unconfirmedCreation("Launchpad creation was not confirmed.", receipt);
       }
       const { scheduledAction, ...created } = receipt.result;
       return scheduledAction ? { ...created, scheduledAction: {
@@ -2562,7 +2578,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
       typedInput: { ...settings, ...(directoryKey !== undefined && { projectKey: directoryKey }) },
     }, AbortSignal.timeout(600000));
     if (receipt.tag !== "thread.create" || receipt.outcome !== "completed" || !receipt.result) {
-      throw new Error("Thread creation was not confirmed.");
+      throw unconfirmedCreation("Thread creation was not confirmed.", receipt);
     }
     return receipt.result;
   }
@@ -2576,7 +2592,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
       typedInput: { ...settings, ...(lastTurnId !== undefined && { turnId: lastTurnId }) },
     }, AbortSignal.timeout(600000));
     if (receipt.tag !== "thread.fork" || receipt.outcome !== "completed" || !receipt.result) {
-      throw new Error("Fork was not confirmed.");
+      throw unconfirmedCreation("Fork was not confirmed.", receipt);
     }
     return receipt.result;
   }
