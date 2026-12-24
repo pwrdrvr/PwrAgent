@@ -678,6 +678,18 @@ describe("FederationPtyService reaping", () => {
     await vi.waitFor(() => expect(sent.map(({ params }) => params)).toEqual([{ sessionId, exitCode: 3, signal: null }]));
   });
 
+  it("holds an exit for a viewer that left, until it asks for the shell again", async () => {
+    const { pty, sent, service } = createHarness();
+    const { sessionId } = await service.open("peer-a", OPEN_REQUEST);
+    // A closed window keeps its connection, so no reconnect notice follows.
+    service.close("peer-a", { sessionId, retainHistory: true });
+    pty.emitExit(3);
+    expect(sent).toEqual([]);
+    await expect(service.snapshot("peer-a", { sessionId })).resolves.toMatchObject({ status: "exited" });
+    expect(sent.map(({ params }) => params)).toEqual([{ sessionId, exitCode: 3, signal: null }]);
+    expect(service.sessionCountForPeer("peer-a")).toBe(0);
+  });
+
   it("does not wait for a viewer, or kill a finished shell, at shutdown", async () => {
     const { pty, sent, service } = createHarness();
     const output: RawOutput = () => {};

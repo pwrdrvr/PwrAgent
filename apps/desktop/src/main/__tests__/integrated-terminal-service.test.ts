@@ -22,6 +22,7 @@ import {
   prepareIntegratedTerminalShellEnvironment,
   resetBundledClaudeLookupForTests,
   resolveTerminalShell,
+  spawnTerminalPty,
   writeZshIntegrationDirectory,
 } from "../terminal/integrated-terminal-service";
 import { PTY_RESIZE_INTERVAL_MS } from "../terminal/pty-resize";
@@ -2024,6 +2025,26 @@ function fakeWebContents(): WebContents & {
 type TestPty = IPty & {
   destroy: ReturnType<typeof vi.fn>;
 };
+
+// node-pty drops unread output 200 ms after the process exits. Nothing here
+// ever resumes the terminal, as with a viewer slower than that.
+it.skipIf(process.platform === "win32")("reads a paused terminal's last output once its process exits", async () => {
+  const { spawn } = await import("node-pty");
+  const { pty } = await spawnTerminalPty({
+    cols: 80, rows: 24,
+    loadNodePty: async () => ({
+      spawn: (_file, _args, options) => spawn("/bin/sh", ["-c", "exec head -c 100000 /dev/zero"], options),
+    }),
+  });
+  let printed = 0;
+  const exited = new Promise(resolve => pty.onExit(resolve));
+  pty.onData(data => {
+    printed += data.length;
+    if (printed >= 99_000) pty.pause();
+  });
+  await exited;
+  expect(printed).toBe(100_000);
+});
 
 function fakePty(overrides: Partial<IPty> = {}): TestPty {
   return {

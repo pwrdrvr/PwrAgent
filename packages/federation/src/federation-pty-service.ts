@@ -437,12 +437,14 @@ export class FederationPtyService {
       this.clearAckWatchdog(session);
       if (session.paused) { session.paused = false; session.pty.resume(); }
     }
-    if (session.reapReason === "disconnect" && session.reapTimer) {
-      clearTimeout(session.reapTimer);
+    const returned = session.reapReason === "disconnect" && session.reapTimer;
+    if (returned) {
+      clearTimeout(returned);
       session.reapTimer = undefined;
       session.reapReason = undefined;
     }
     const snapshot = await session.replay.snapshot();
+    if (returned) this.settleExit(session);
     return { sessionId: session.sessionId, cwd: session.cwd, shell: session.shell,
       foregroundCommand: session.foregroundCommand, status: this.liveStatus(session, rawOutput), snapshot };
   }
@@ -801,6 +803,7 @@ export class FederationPtyService {
         }).catch(() => {
           if (session.heldOutput === held) this.releaseHeldOutput(session);
         });
+        this.settleExit(session);
       }
     }
   }
@@ -1083,10 +1086,14 @@ export class FederationPtyService {
    *  viewer has yet to see: what the shell printed offline, with its recovery
    *  snapshot, or a newer one after another drop, then the live stream. */
   private settleExit(session: FederationPtySession): void {
+    if (!session.ended) return;
+    // The link is down, so the exit would be lost. It waits for the viewer to
+    // return, or for the reap.
+    if (session.reapTimer && session.reapReason === "disconnect") return;
     const output = session.rawOutput;
     const recovering = session.heldOutput && session.recovered;
     const waiting = recovering || output?.drained?.();
-    if (!waiting) return session.ended?.();
+    if (!waiting) return session.ended();
     void waiting.then(() => {
       // A stream that settled without draining has nothing more to wait for.
       if (!recovering && session.rawOutput === output) session.rawOutput = undefined;
