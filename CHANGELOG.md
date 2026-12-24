@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.6.39 - 2026-12-24
+- iPhone - Paste images into new threads and replies. Keep the selected thread steady as Connect updates the list.
+- Federation - Route remote navigation through native PWF3 and choose whether native QUIC links prefer a VPN. Relayed terminals recover output when gateway routes return out of order.
+- Factory and Setup - Dismiss settled setup proposals and delegations while retaining their history. Keep Factory rows steady while scope lists load.
+- Pull Requests - Clear merge to-dos when a PR closes or merges, and stop showing stale branch drift once the PR’s changes have landed.
+- Desktop Reliability - Resume queued checkouts automatically and surface unexpected main-process errors in a notification.
+
 ## v1.6.38 - 2026-12-24
 - Federation - Move remote Desktop operations onto the native PWF3 protocol and show how each connected computer is reached.
 - Factory Routing - Route approved Factory work by time and recent measured usage when choosing among eligible coding targets.
