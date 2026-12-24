@@ -20,6 +20,7 @@ import {
   navigationQueryEventRequiresRefresh,
   navigationWorkingStatePath,
   readNavigationDirectoryScope,
+  readNavigationReconciledRows,
   readReconciledDirectoryGit,
   readNavigationSidebarEnrichmentRows,
 } from "@pwragent/shared/navigation-query-events";
@@ -953,9 +954,10 @@ export class NavigationWindowQueries {
       viewerKeys: new Set(enrichmentRows.map((ref) => navigationIdentityKey({ ...ref, ownerInstanceId: enrichmentOwner }))),
     };
     const workingState = method === "navigation/threadGitWorkingState/updated";
-    const activityIndex = !id && (method === "turn/started" || method === "navigation/thread/seen")
-      ? activityDirectoryIndex(this.resources.get("directory-index")?.value.state, this.activityDirectoryKeys) : undefined;
     const reconciled = notification?.method === "navigation/invalidated" && method === NAVIGATION_LIVE_INDEX_RECONCILED_METHOD ? notification.params : undefined;
+    const reconciledRows = reconciled && readNavigationReconciledRows(reconciled.reconciledRows);
+    const activityIndex = !id && (method === "turn/started" || method === "navigation/thread/seen" || reconciledRows)
+      ? activityDirectoryIndex(this.resources.get("directory-index")?.value.state, this.activityDirectoryKeys) : undefined;
     const reconciledBackend = reconciled?.directoryGitBackend;
     const fanout: ReconciliationFanout | undefined = reconciled && navigationListingDiagnostics.isRecording()
       ? { reconciliationProofs: 0, reconciliationFallbacks: 0, reconciliationDeferred: 0, reconciliationFenced: 0 } : undefined;
@@ -976,6 +978,12 @@ export class NavigationWindowQueries {
       // Project keys can differ between the full inventory and a provider filter.
       const git = reconciledBackend === undefined || reconciledBackend === (request.backend ?? "all") ? directoryGit : undefined;
       const proofsBefore = fanout?.reconciliationProofs;
+      const rows = reconciledRows?.backend === (request.backend ?? "all") ? reconciledRows : undefined;
+      if (rows && !resource.membershipUncertain
+        && !this.reconciledRowsAffectResource(resource, rows, event?.federationTarget, activityIndex)) {
+        if (fanout) fanout.reconciliationProofs++;
+        continue;
+      }
       const affected = enrichment ? this.sidebarEnrichmentAffectsResource(resource, enrichment, enrichmentOwner)
         : event ? this.eventAffectsResource(resource, event, directoryScope, git, activityIndex, fanout) : true;
       if (!affected) continue;
@@ -1049,7 +1057,7 @@ export class NavigationWindowQueries {
       // An instance-only summary notice can discover new mounted children.
       // Its pending replacement cannot use the old membership to exclude a
       // subsequent metadata change to one of those newly discovered rows.
-      if (!childRowChange && !metadataRowChange && (reactionFilteredLensChange || navigationInvalidationMayChangeMembership(method))) {
+      if (!childRowChange && !metadataRowChange && !rows && (reactionFilteredLensChange || navigationInvalidationMayChangeMembership(method))) {
         resource.membershipUncertain = true;
       }
       if (method === "thread/pullRequests/updated" || method === "navigation/remoteThreadPins/changed") resource.prAttachmentsUncertain = true;
@@ -1072,7 +1080,8 @@ export class NavigationWindowQueries {
     navigationListingDiagnostics.record({ ...this.diagnostic, phase: "invalidate", batch, count,
       cause: navigationDiagnosticCause(event), trigger: navigationDiagnosticTrigger(event),
       ...(fanout ? { ...fanout, reconciliation: reconciled?.reconciliationDiagnostic,
-        proofPresent: reconciled?.directoryGitChanges !== undefined, proofAdmitted: directoryGit !== undefined } : {}),
+        proofPresent: reconciled?.directoryGitChanges !== undefined || reconciled?.reconciledRows !== undefined,
+        proofAdmitted: directoryGit !== undefined || reconciledRows !== undefined } : {}),
       source: event ? event.federationTarget?.scope === "remote" ? "remote" : "local" : undefined });
     if (changed) {
       this.pendingWindowRefreshes.clear();
@@ -1325,6 +1334,34 @@ export class NavigationWindowQueries {
     resource.anchor = neighbor ? { kind: "thread", ref: neighbor.row.ref } : undefined;
     resource.value = { ...resource.value, state: { ...resource.value.state, rebaselineRequired: false } };
     return true;
+  }
+
+  /** The owner listed every row it changed and none moved between groups, so
+   * a page with a complete dependency proof can tell that it shows none. */
+  private reconciledRowsAffectResource(resource: Resource, changes: NonNullable<ReturnType<typeof readNavigationReconciledRows>>,
+    source: AgentEvent["federationTarget"], activityIndex: ActivityDirectoryIndex | undefined): boolean {
+    const { request, page, stale } = resource.value.state;
+    const { query } = request;
+    if (page?.coverage.state !== "complete" || query.kind === "directory-index") return true;
+    const sameOwner = federationTargetsEqual(request.federationTarget, source);
+    const remote = request.federationTarget?.scope === "remote";
+    if (remote && !sameOwner) return true;
+    const proof = this.ownerPageProofs.get(page);
+    if (changes.directoryGit && (!sameOwner || resource.pending || stale || !proof?.directoryGitProof
+      || directoryGitChanged(proof.directoryGitProof, changes.directoryGit))) return true;
+    const ownerInstanceId = source?.scope === "remote" ? source.instanceId : undefined;
+    const refs = changes.rows.map((ref) => ({ ...ref, ownerInstanceId }));
+    const named = query.kind === "children" ? [query.parent] : query.kind === "exact" ? query.identities : [];
+    if (named.some((ref) => refs.some((changed) => navigationIdentitiesEqual(ref, changed)))) return true;
+    const childRows = proof?.childRowDependencies;
+    const covered = indexCoversTrayActivity(activityIndex, request, page, Boolean(childRows));
+    if (covered && page.complete && (page.rangeStart ?? 0) === 0) {
+      return refs.some((ref) => navigationPageContainsIdentity(page, navigationIdentityKey(ref)));
+    }
+    const dependencies = covered ? childRows : proof?.dependencies ?? this.metadataDependencies(page);
+    // The peer builds its proof before row expansion stamps federated refs.
+    return !dependencies || changes.rows.some((ref) =>
+      this.hasThreadDependency(dependencies, navigationIdentityKey(remote ? ref : { ...ref, ownerInstanceId })));
   }
 
   private eventAffectsResource(resource: Resource, event: AgentEvent, directoryScope?: readonly string[],

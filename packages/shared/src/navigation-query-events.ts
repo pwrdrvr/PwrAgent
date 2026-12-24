@@ -1,4 +1,5 @@
 import { isAppServerBackendKind, type NavigationDirectoryGitRevisions, type NavigationIdentity } from "./contracts/navigation";
+import type { AppServerBackendScope } from "./contracts/normalized-app-server";
 import { readDirectoryGitRevisions } from "./navigation-metadata-dependencies";
 
 /**
@@ -15,6 +16,10 @@ export const NAVIGATION_SIDEBAR_ENRICHMENT_MAX_ROWS = 32;
 
 /** An omitted or invalid scope requires a refresh of every row-bearing page. */
 export function readNavigationSidebarEnrichmentRows(value: unknown): readonly NavigationIdentity[] | undefined {
+  return readOwnerRows(value);
+}
+
+function readOwnerRows(value: unknown): readonly NavigationIdentity[] | undefined {
   if (!Array.isArray(value) || !value.length || value.length > NAVIGATION_SIDEBAR_ENRICHMENT_MAX_ROWS) return undefined;
   const rows: NavigationIdentity[] = [];
   for (const row of value) {
@@ -48,6 +53,30 @@ export function readReconciledDirectoryGit(value: unknown): ReadonlyMap<string, 
     changes.set(change.key, revisions);
   }
   return readNavigationDirectoryScope({ version: 1, directoryKeys: [...changes.keys()] }) ? changes : undefined;
+}
+
+/** Everything one reconciliation changed, when no thread changed groups. The
+ * directory Git part is nested because an older viewer reads the top-level
+ * `directoryGitChanges` as the whole change. */
+export type NavigationReconciledRows = {
+  backend: AppServerBackendScope;
+  rows: readonly NavigationIdentity[];
+  directoryGitChanges?: readonly { key: string; revisions: NavigationDirectoryGitRevisions }[];
+};
+
+/** Any unreadable part voids the whole list. A partial one could hide a change. */
+export function readNavigationReconciledRows(value: unknown): {
+  backend: AppServerBackendScope;
+  rows: readonly NavigationIdentity[];
+  directoryGit?: ReadonlyMap<string, NavigationDirectoryGitRevisions>;
+} | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const { backend, rows: listed, directoryGitChanges } = value as Partial<NavigationReconciledRows>;
+  if (typeof backend !== "string" || (backend !== "all" && !isAppServerBackendKind(backend))) return undefined;
+  const rows = readOwnerRows(listed);
+  const directoryGit = directoryGitChanges === undefined ? undefined : readReconciledDirectoryGit(directoryGitChanges);
+  if (!rows || (directoryGitChanges !== undefined && !directoryGit)) return undefined;
+  return { backend, rows, ...(directoryGit ? { directoryGit } : {}) };
 }
 
 /** Validate once per event, before a viewer uses an owner's exclusion proof. */

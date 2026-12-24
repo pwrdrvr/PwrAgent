@@ -1,5 +1,6 @@
 import type { AcpAgentStorage } from "@pwragent/owner-core/acp-storage";
 import type { AcpBackendId } from "@pwragent/shared/contracts/normalized-app-server";
+import { prepareSqliteRead } from "./sqlite-prepared-read";
 import type { StateDb } from "./state-db.js";
 /** Only SQLite index fields and the existing defensive payload guard belong here.
  * Launch descriptors, capabilities and registry policy remain host-owned. */
@@ -88,11 +89,10 @@ export class AcpAgentStore<
   }
 
   getInstalledAgent(backendId: AcpBackendId): InstalledAgentRecord | undefined {
-    const row = this.stateDb.raw
-      .prepare(
-        `SELECT payload FROM acp_installed_agents WHERE backend_id = ?`,
-      )
-      .get(backendId) as { payload: string } | undefined;
+    const row = prepareSqliteRead(
+      this.stateDb.raw,
+      `SELECT payload FROM acp_installed_agents WHERE backend_id = ?`,
+    ).get(backendId) as { payload: string } | undefined;
 
     const parsed = row ? parseJson(row.payload) : undefined;
     return isInstalledRecord<InstalledAgentRecord>(parsed) ? parsed : undefined;
