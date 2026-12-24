@@ -847,6 +847,11 @@ export type FederationPeerSummary = {
    */
   transportProtocol?: "pwf3" | "legacy";
   /**
+   * The directly connected peer that relays to this one. Attached only on
+   * health reads, only while connected through it, and never gossiped.
+   */
+  viaPeerId?: FederationPeerId;
+  /**
    * Negotiated PWF3 core feature names (e.g. `["zstd", "native"]`) on an
    * active direct PWF3 session. Attached only on health reads, never gossiped.
    */
@@ -1000,6 +1005,18 @@ export type FederationEndpointStatus = {
 
 export type FederationConnectionVia = "cloudflare-tunnel" | "tailscale-funnel" | "tailscale-serve";
 
+/**
+ * The network path an authenticated session uses now, as its carrier reports it.
+ * `connect-relay` is the PwrDrvr Connect WebSocket relay (TCP); `turn-udp` is a
+ * TURN server. A session can move to a better path at any time.
+ */
+export type FederationConnectionPath = {
+  kind: "direct-lan" | "direct-wan" | "turn-udp" | "connect-relay";
+  /** The direct path leaves through a VPN tunnel interface. */
+  vpn?: true;
+  rttMs?: number;
+};
+
 /** Local authenticated transports only; never advertised in the peer directory. */
 export type FederationActiveConnection = {
   peerId: FederationInstanceId;
@@ -1018,6 +1035,11 @@ export type FederationActiveConnection = {
   via?: FederationConnectionVia;
   /** The client address Cloudflare reported for a tunnelled connection. Display only; never trusted. */
   reportedClientAddress?: string;
+  /**
+   * Set when the carrier knows its path: native QUIC, or the Connect relay.
+   * It outranks every address here, which only describe the first socket.
+   */
+  path?: FederationConnectionPath;
   /** Active transport protocol for this connection when known (`pwf3` or `legacy`). */
   protocol?: "pwf3" | "legacy";
   /** Negotiated PWF3 core features on this connection when `protocol === "pwf3"`. */

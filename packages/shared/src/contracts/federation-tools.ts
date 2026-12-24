@@ -450,7 +450,7 @@ export type FederationTelemetryPeerSummary = {
   /** What carries this PWF3 session. An SSH tunnel or a proxy still counts as `websocket`. */
   pwf3Carrier?: "websocket" | "quic";
   /** The QUIC path in use at capture. It never includes addresses. */
-  pwf3Path?: { kind: "direct-lan" | "direct-wan" | "turn-udp"; rttMs: number; changes: number };
+  pwf3Path?: { kind: "direct-lan" | "direct-wan" | "turn-udp"; vpn?: boolean; rttMs: number; changes: number };
   transfer?: FederationTransferStats;
   compression?: FederationTelemetryPeerCompression;
 };

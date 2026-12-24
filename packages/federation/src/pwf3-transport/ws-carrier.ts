@@ -1,16 +1,18 @@
 import type WebSocket from "ws";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import type { FederationIngress } from "../ingress";
 import type { Pin } from "../pwf3-crypto/index";
 import { Session, type Options } from "./session";
 
 export const subprotocol = "pwragent-fed.v3";
 
-export function bindSocket(socket: WebSocket, options: Options, pin?: Pin) {
+export function bindSocket(socket: WebSocket, options: Options, pin?: Pin, ingress?: FederationIngress) {
   if (socket.protocol !== subprotocol) {
     socket.terminate();
     throw new Error("Missing PWF3 subprotocol");
   }
   const session = new Session({
+    ingress,
     write(bytes, done) {
       socket.send(bytes, { binary: true }, error => error ? session.close() : done());
     },

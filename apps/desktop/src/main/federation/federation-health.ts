@@ -39,6 +39,7 @@ export function buildFederationHealthStatus(params: {
       ...(peer.transfer ? { transfer: { ...peer.transfer } } : {}),
       ...(peer.assignsLocalRole ? { assignsLocalRole: peer.assignsLocalRole } : {}),
       ...(peer.transportProtocol ? { transportProtocol: peer.transportProtocol } : {}),
+      ...(peer.viaPeerId ? { viaPeerId: peer.viaPeerId } : {}),
       ...(peer.pwf3Features ? { pwf3Features: [...peer.pwf3Features] } : {}),
       ...(peer.pwf3Profiles ? { pwf3Profiles: { ...peer.pwf3Profiles } } : {}),
     })),

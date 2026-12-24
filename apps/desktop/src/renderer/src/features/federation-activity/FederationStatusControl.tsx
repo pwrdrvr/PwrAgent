@@ -7,6 +7,7 @@ import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import { useMenuNavigation } from "../../lib/useMenuNavigation";
 import { useDismissOnOutsidePointer } from "../../lib/useDismissOnOutsidePointer";
 import { StarMapIcon } from "../../icons/StarMapIcon";
+import { formatFederationPeerShortDisplayLabel } from "@pwragent/shared/contracts/federation";
 import { federationRuntimeLabel, useFederationActivity } from "./useFederationActivity";
 import { federationInstanceChips } from "./FederationInstanceChips";
 import { FederationStarMapPreview } from "./FederationStarMapPreview";
@@ -172,7 +173,11 @@ export function FederationStatusControl(props: {
             {snapshot ? (
               <div className="federation-status-control__body">
                 <FederationStarMapPreview chips={chips}
-                  localLabel={snapshot.health.localShortLabel ?? snapshot.health.localLabel}
+                  localLabel={snapshot.health.localLabel ? formatFederationPeerShortDisplayLabel({
+                    label: snapshot.health.localLabel,
+                    shortLabel: snapshot.health.localShortLabel,
+                    profileName: snapshot.health.localProfileName,
+                  }) : undefined}
                   serving={Boolean(snapshot.health.enabled && !snapshot.health.leaseHolder)} peerSeries={snapshot.activity.peers}
                   onOpen={openStarMap} onOpenAllMachines={openAllMachines} onOpenInstance={openInstance} />
                 {leaseHolder ? <p className="federation-status-control__note">

@@ -46,7 +46,9 @@ function online(exporter, open) {
   local.listen(0, "127.0.0.1", () => {
     say({ type: "connected", path: { kind: "direct-lan", rttMs: 0.1, mtu: 1400, changes: 0 }, exporter: b64(exporter),
       socket: { tcp: "127.0.0.1:" + local.address().port }, token: b64(token) });
-    say({ type: "path", path: { kind: "direct-lan", rttMs: 0.2, mtu: 1400, changes: 1 } });
+    say({ type: "path", path: {
+      kind: "direct-lan", ...(fault === "vpn" && { vpn: true }), rttMs: 0.2, mtu: 1400, changes: 1,
+    } });
     if (fault === "linger") setTimeout(() => say({ type: "closed", reason: "path-lost" }), 100);
   });
 }

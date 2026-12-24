@@ -32,6 +32,8 @@ export interface IceServer {
 
 export interface LinkPath {
   kind: "direct-lan" | "direct-wan" | "turn-udp";
+  /** Reported by newer versions, and only when the path leaves through a VPN tunnel. */
+  vpn?: true;
   rttMs: number;
   mtu: number;
   changes: number;
@@ -90,7 +92,10 @@ function parsePath(value: unknown): LinkPath {
   const path = value as Json | undefined;
   const kind = path?.kind;
   if (kind !== "direct-lan" && kind !== "direct-wan" && kind !== "turn-udp") throw new LinkError("protocol");
-  return { kind, rttMs: number(path!.rttMs), mtu: number(path!.mtu), changes: number(path!.changes) };
+  return {
+    kind, ...(path!.vpn === true && { vpn: true }),
+    rttMs: number(path!.rttMs), mtu: number(path!.mtu), changes: number(path!.changes),
+  };
 }
 
 function bytes(value: unknown, size: number) {

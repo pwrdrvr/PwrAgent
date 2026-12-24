@@ -27,7 +27,7 @@ import type {
   GetFederationTelemetryToolArgs,
 } from "@pwragent/shared/contracts/federation-tools";
 import type { TelemetryExportStatusRequest } from "@pwragent/shared/otlp-export";
-import { Pwf3LiveSessions } from "./pwf3-live-sessions";
+import { Pwf3LiveSessions, sessionPath } from "./pwf3-live-sessions";
 import { Pwf3ObservabilityHub, pwf3WireErrorName } from "./pwf3-observability";
 import { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
 import { bindDesktopEngine, desktopGatewayGrants, DesktopRemoteBackend, DesktopThreadServices } from "./pwf3-desktop-engine";
@@ -3360,13 +3360,15 @@ export class DesktopFederationRuntime {
           : peer.status === "connected" && direct
             ? ("legacy" as const)
             : undefined;
-        return transfer || short || assignsLocalRole || pwf3 || transportProtocol
+        const viaPeerId = !direct && peer.status === "connected" ? this.nextHopPeerId(peer.id) : undefined;
+        return transfer || short || assignsLocalRole || pwf3 || transportProtocol || viaPeerId
           ? {
               ...peer,
               ...(transfer ? { transfer } : {}),
               ...(short ? { shortLabel: short.shortLabel, shortLabelSource: short.source } : {}),
               ...(assignsLocalRole ? { assignsLocalRole } : {}),
               ...(transportProtocol ? { transportProtocol } : {}),
+              ...(viaPeerId ? { viaPeerId } : {}),
               ...(pwf3 ? { pwf3Features: pwf3.features, pwf3Profiles: pwf3.profiles } : {}),
             }
           : peer;
@@ -3434,9 +3436,12 @@ export class DesktopFederationRuntime {
       if (active.direction === "incoming" && !incomingPeers.has(active.peerId)
         && (!direct || direct.wireVersion === 3)) {
         incomingPeers.add(active.peerId);
+        const path = sessionPath(active);
         health.activeConnections.push({
           peerId: active.peerId,
           direction: "incoming",
+          ...active.ingress,
+          ...(path ? { path } : {}),
           protocol: "pwf3",
           pwf3Features: [...active.features],
         });
@@ -3444,10 +3449,12 @@ export class DesktopFederationRuntime {
     }
     if (this.client && this.gatewayInstanceId && this.gatewayUrl) {
       const outgoingPwf3 = this.pwf3Session && this.liveSessions.active.get(this.gatewayInstanceId);
+      const path = outgoingPwf3 && sessionPath(outgoingPwf3);
       health.activeConnections.push({
         peerId: this.gatewayInstanceId,
         direction: "outgoing",
         endpoint: this.gatewayUrl,
+        ...(path ? { path } : {}),
         protocol: this.client.wireVersion === 3 ? "pwf3" : "legacy",
         ...(outgoingPwf3 ? { pwf3Features: [...outgoingPwf3.features] } : {}),
       });

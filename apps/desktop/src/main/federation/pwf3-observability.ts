@@ -136,7 +136,7 @@ Pick<FederationTelemetryPeerSummary, "pwf3Carrier" | "pwf3Path"> {
   const { carrier, path } = link;
   return {
     pwf3Carrier: carrier,
-    ...(path && { pwf3Path: { kind: path.kind, rttMs: path.rttMs, changes: path.changes } }),
+    ...(path && { pwf3Path: { kind: path.kind, ...(path.vpn && { vpn: true }), rttMs: path.rttMs, changes: path.changes } }),
   };
 }
 

@@ -3,6 +3,8 @@ import type { SkyMeasure, SkyRect } from "./federation-sky-fixture";
 
 type Chip = { host: string; profileName?: string; online?: boolean };
 
+const ROUTES = ["Direct LAN", "Direct WAN", "Relay UDP", "Via gateway"] as const;
+
 const inside = (inner: SkyRect, outer: SkyRect) => inner.left >= outer.left - 0.5 && inner.right <= outer.right + 0.5
   && inner.top >= outer.top - 0.5 && inner.bottom <= outer.bottom + 0.5;
 const overlaps = (a: SkyRect, b: SkyRect) => a.left < b.right - 0.5 && b.left < a.right - 0.5
@@ -29,6 +31,13 @@ function violations(measure: SkyMeasure): string[] {
       }
     }
   }
+  // A long machine name gives way; its route badge stays whole and inside its chip.
+  measure.chips.forEach((chip, i) => {
+    if (!inside(chip, measure.card)) found.push(`chip ${i} leaves the card`);
+  });
+  measure.badges.forEach((badge, i) => {
+    if (!measure.chips.some((chip) => inside(badge, chip))) found.push(`route badge ${i} leaves its chip`);
+  });
   measure.bodies.forEach((a, i) => measure.bodies.slice(i + 1).forEach((b) => {
     if (overlaps(a.name, b.name) || overlaps(a.planet, b.planet)) found.push(`${a.label} overlaps ${b.label}`);
   }));
@@ -41,6 +50,7 @@ const chips = (list: Chip[]) => list.map((chip, index) => ({
   host: chip.host,
   ...(chip.profileName ? { profileName: chip.profileName } : {}),
   online: chip.online ?? true,
+  ...(chip.online === false ? {} : { transport: ROUTES[index % ROUTES.length], viaHost: LONG_HOST }),
 }));
 
 const LONG_PROFILE = "feature-branch-experiment-long";

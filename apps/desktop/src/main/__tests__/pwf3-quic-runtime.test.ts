@@ -68,6 +68,7 @@ type Runtime = {
   router: { getConnection(peer: string): unknown; registerHandler(method: string, handler: () => Promise<unknown>): void };
   revokePeer: DesktopFederationRuntime["revokePeer"];
   readFederationTelemetry: DesktopFederationRuntime["readFederationTelemetry"];
+  health: DesktopFederationRuntime["health"];
   liveSessions: { active: ReadonlyMap<string, { carrier: string }> };
   remoteBackend: DesktopFederationRuntime["remoteBackend"];
   remotePty: DesktopFederationRuntime["remotePty"];
@@ -195,6 +196,12 @@ describe.skipIf(process.platform === "win32")("QUIC between two desktop runtimes
     const first = client.pwf3Session!;
     expect(first.carrier).toBe("websocket");
     await onCarrier("quic");
+    // The addresses of the first socket no longer describe this connection.
+    for (const [runtime, direction] of [[gateway, "incoming"], [client, "outgoing"]] as const) {
+      const [connection] = (await runtime.health()).activeConnections!;
+      expect(connection).toMatchObject({ direction, path: { kind: expect.stringMatching(/^direct-/), rttMs: expect.any(Number) } });
+      expect(connection.remoteAddress).toBeUndefined();
+    }
     expect(first.signal.aborted).toBe(true);
     await expect(read()).resolves.toMatchObject({ threadId: thread.threadId });
     await turn(client);
@@ -389,9 +396,18 @@ describe.skipIf(process.platform === "win32")("PwrDrvr Connect between two paire
 
   it("works through the relay alone when neither side has a link program", async () => {
     const shared = await service();
-    const { client, read, restart } = await pair({}, shared);
+    const { gateway, client, read, restart } = await pair({}, shared);
+    // A plain socket reports no path. Its own addresses say where it came from.
+    const [plain] = (await gateway.health()).activeConnections!;
+    expect(plain).toMatchObject({ direction: "incoming", remoteAddress: expect.stringMatching(/^127\.0\.0\.1:\d+$/) });
+    expect(plain.path).toBeUndefined();
     await restart({ gatewayEndpoints: unreachable });
     await connected(client);
+    await vi.waitFor(async () => {
+      for (const runtime of [gateway, client]) {
+        expect((await runtime.health()).activeConnections).toEqual([expect.objectContaining({ path: { kind: "connect-relay" } })]);
+      }
+    }, waiting);
     await expect(read()).resolves.toMatchObject({ threadId: thread.threadId });
     await turn(client);
     expect(mocks.submit).toHaveBeenCalledTimes(1);
