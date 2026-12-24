@@ -1,8 +1,14 @@
 import type { FederationCapability } from "@pwragent/shared/contracts/federation";
-import { Pwf3GrantScope } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3GrantScope, WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 
 export const VIEWER_OBSERVATION_DENIAL_TTL_MS = 30_000;
 const MAX_DENIED_ENTRIES = 256;
+
+export function isPwf3ObservationDeniedError(error: unknown): boolean {
+  if (typeof error !== "object" || error === null || !("code" in error)) return false;
+  const code = (error as { code?: unknown }).code;
+  return code === WireErrorCode.ERR_SCOPE_DENIED || code === WireErrorCode.ERR_PROFILE_UNSUPPORTED;
+}
 
 export interface RemoteObservationRoute {
   readonly capabilities: readonly FederationCapability[] | undefined;
@@ -39,7 +45,8 @@ export class Pwf3ViewerObservationGate {
   canAccessRemoteApplications(instanceId: string, route: RemoteObservationRoute): boolean {
     if (route.native) {
       if (this.isDenied("applications", instanceId, route.native.sessionSignal)) return false;
-      return route.capabilities?.includes("peer_roles_v1") === true
+      return route.native.threadsVersion >= 5
+        && route.capabilities?.includes("peer_roles_v1") === true
         && route.native.hasScope(Pwf3GrantScope.SCOPE_PEER_ADMIN);
     }
     if (route.isNativeRoute) return false;
@@ -53,7 +60,9 @@ export class Pwf3ViewerObservationGate {
       if (route.native.threadsVersion >= 6) {
         return route.native.hasScope(Pwf3GrantScope.SCOPE_NAV_READ | Pwf3GrantScope.SCOPE_TRANSCRIPT_READ);
       }
-      return route.native.hasScope(Pwf3GrantScope.SCOPE_PEER_ADMIN);
+      return route.native.threadsVersion >= 5
+        && route.capabilities?.includes("peer_roles_v1") === true
+        && route.native.hasScope(Pwf3GrantScope.SCOPE_PEER_ADMIN);
     }
     if (route.isNativeRoute) return false;
     return true;
@@ -66,7 +75,9 @@ export class Pwf3ViewerObservationGate {
       if (route.native.threadsVersion >= 6) {
         return route.native.hasScope(Pwf3GrantScope.SCOPE_NAV_READ);
       }
-      return route.native.hasScope(Pwf3GrantScope.SCOPE_PEER_ADMIN);
+      return route.native.threadsVersion >= 5
+        && route.capabilities?.includes("peer_roles_v1") === true
+        && route.native.hasScope(Pwf3GrantScope.SCOPE_PEER_ADMIN);
     }
     if (route.isNativeRoute) return false;
     return true;

@@ -1,5 +1,5 @@
 import fc from "fast-check";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished } from "vitest";
 import type { CommandReceiptStore } from "@pwragent/owner-core/pwf3-command-receipts";
 import type { FederationCapability } from "@pwragent/shared/contracts/federation";
 import { Pwf3GrantScope, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
@@ -7,6 +7,7 @@ import { PeerRole, type DomainRead } from "@pwragent/shared/contracts/pwf3-regis
 import { createDesktopDomainAdapter } from "../federation/pwf3-desktop-domain-adapter";
 import { authorizeAdminRequest } from "../federation/pwf3-desktop-engine";
 import {
+  isPwf3ObservationDeniedError,
   Pwf3ViewerObservationGate,
   VIEWER_OBSERVATION_DENIAL_TTL_MS,
   type RemoteObservationRoute,
@@ -37,7 +38,7 @@ describe("PWF3 viewer observation gate (MBT, DST, and scaling)", () => {
     fc.assert(fc.property(
       fc.boolean(),
       fc.boolean(),
-      fc.integer({ min: 1, max: 7 }),
+      fc.integer({ min: 0, max: 7 }),
       fc.bigInt({ min: 0n, max: 8191n }),
       fc.subarray([...ALL_CAPS]),
       (isNativeRoute, nativePresent, threadsVersion, scopes, caps) => {
@@ -56,21 +57,24 @@ describe("PWF3 viewer observation gate (MBT, DST, and scaling)", () => {
         };
 
         const hasScope = (mask: bigint) => (scopes & mask) === mask;
+        const canUseV5AdminObservation = threadsVersion >= 5
+          && caps.includes("peer_roles_v1")
+          && hasScope(Pwf3GrantScope.SCOPE_PEER_ADMIN);
         const expectedApps = nativePresent
-          ? caps.includes("peer_roles_v1") && hasScope(Pwf3GrantScope.SCOPE_PEER_ADMIN)
+          ? canUseV5AdminObservation
           : !isNativeRoute && caps.includes("remote_window");
         const expectedPwrSnap = caps.includes("pwrsnap_connection") && (
           nativePresent
             ? (threadsVersion >= 6
                 ? hasScope(Pwf3GrantScope.SCOPE_NAV_READ | Pwf3GrantScope.SCOPE_TRANSCRIPT_READ)
-                : hasScope(Pwf3GrantScope.SCOPE_PEER_ADMIN))
+                : canUseV5AdminObservation)
             : !isNativeRoute
         );
         const expectedLoad = caps.includes("thread_navigation") && (
           nativePresent
             ? (threadsVersion >= 6
                 ? hasScope(Pwf3GrantScope.SCOPE_NAV_READ)
-                : hasScope(Pwf3GrantScope.SCOPE_PEER_ADMIN))
+                : canUseV5AdminObservation)
             : !isNativeRoute
         );
 
@@ -105,6 +109,27 @@ describe("PWF3 viewer observation gate (MBT, DST, and scaling)", () => {
       },
     };
     expect(gate.canAccessRemoteApplications("peer-1", route)).toBe(false);
+  });
+
+  it("named counterexample: denies native v5 observation fallback when THREADS_CORE < 5 even with SCOPE_PEER_ADMIN", () => {
+    const gate = new Pwf3ViewerObservationGate(() => 1_000);
+    for (const threadsVersion of [0, 4]) {
+      const route: RemoteObservationRoute = {
+        capabilities: ["remote_window", "peer_roles_v1", "pwrsnap_connection", "thread_navigation"],
+        isNativeRoute: true,
+        native: {
+          threadsVersion,
+          sessionSignal: new AbortController().signal,
+          hasScope: () => true,
+        },
+      };
+      expect(gate.canAccessRemoteApplications("peer-v4", route)).toBe(false);
+      expect(gate.canObserveRemotePwrSnapStatus("peer-v4", route)).toBe(false);
+      expect(gate.canObserveRemoteLoadStatus("peer-v4", route)).toBe(false);
+    }
+    expect(isPwf3ObservationDeniedError({ code: E.ERR_SCOPE_DENIED })).toBe(true);
+    expect(isPwf3ObservationDeniedError({ code: E.ERR_PROFILE_UNSUPPORTED })).toBe(true);
+    expect(isPwf3ObservationDeniedError({ code: E.ERR_INTERNAL })).toBe(false);
   });
 
   it("enforces owner authorizeAdminRequest invariants across arbitrary grants, capabilities, and delegated namespaces", () => {
@@ -325,6 +350,7 @@ describe("PWF3 viewer observation gate (MBT, DST, and scaling)", () => {
 
       let appWireCalls = 0;
       let pwrSnapWireCalls = 0;
+      let loadWireCalls = 0;
       for (let i = 0; i < n; i += 1) {
         if (gate.canAccessRemoteApplications("routed-owner", routedAdminGateway)) {
           appWireCalls += 1;
@@ -334,9 +360,26 @@ describe("PWF3 viewer observation gate (MBT, DST, and scaling)", () => {
           pwrSnapWireCalls += 1;
           gate.noteScopeDenied("pwrsnap", "routed-owner", session.signal);
         }
+        if (gate.canObserveRemoteLoadStatus("routed-owner", routedAdminGateway)) {
+          loadWireCalls += 1;
+          gate.noteScopeDenied("load", "routed-owner", session.signal);
+        }
       }
       expect(appWireCalls).toBe(1);
       expect(pwrSnapWireCalls).toBe(1);
+      expect(loadWireCalls).toBe(1);
+
+      // Lifecycle transitions on a routed peer (same gateway sessionSignal)
+      // must clear immediately via clearPeer / clear without waiting for TTL.
+      gate.clearPeer("routed-owner");
+      expect(gate.canAccessRemoteApplications("routed-owner", routedAdminGateway)).toBe(true);
+      expect(gate.canObserveRemotePwrSnapStatus("routed-owner", routedAdminGateway)).toBe(true);
+      expect(gate.canObserveRemoteLoadStatus("routed-owner", routedAdminGateway)).toBe(true);
+      gate.noteScopeDenied("load", "routed-owner", session.signal);
+      expect(gate.canObserveRemoteLoadStatus("routed-owner", routedAdminGateway)).toBe(false);
+      gate.clear();
+      expect(gate.canObserveRemoteLoadStatus("routed-owner", routedAdminGateway)).toBe(true);
+      gate.noteScopeDenied("applications", "routed-owner", session.signal);
 
       // Clock rollback must never pin a denial entry past reconnect/NTP skew.
       clock.jump(-60_000);

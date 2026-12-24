@@ -1918,6 +1918,12 @@ export class DesktopFederationRuntime {
     );
   }
 
+  noteRemoteLoadScopeDenied(target: FederationRemoteTarget): void {
+    const native = this.application?.client(target.instanceId);
+    if (!native) return;
+    this.viewerObservationGate.noteScopeDenied("load", target.instanceId, native.sessionSignal);
+  }
+
   localOutpostHostPolicy(): ReadOutpostHostPolicyResponse {
     return { policy: projectOutpostHostPolicy(getOwnerHostServices().runtimePolicy, localMemberRole) };
   }
@@ -3104,6 +3110,7 @@ export class DesktopFederationRuntime {
     this.replacingWithQuic = false;
     this.pwf3Session = undefined;
     this.liveSessions.clear();
+    this.viewerObservationGate.clear();
     this.pwf3Observability.stop();
     this.legacyLinks.clear();
     this.gatewayCheckoutV2 = false;
@@ -4132,6 +4139,7 @@ export class DesktopFederationRuntime {
 
   async setPeerRole(peerId: string, role: FederationPeerRole): Promise<FederationPeerSummary> {
     this.checkoutRoster = undefined;
+    this.viewerObservationGate.clearPeer(peerId);
     this.store().setPeerRole(peerId, role, Date.now());
     this.pwf3Policy.refresh();
     const connection = this.router?.getConnection(peerId);
@@ -4172,6 +4180,7 @@ export class DesktopFederationRuntime {
     }
     const revokedAt = Date.now();
     this.checkoutRoster = undefined;
+    this.viewerObservationGate.clearPeer(peerId);
     store.revokePeer(peerId, revokedAt);
     if (isAppStateInitialized()) desktopFederationState.rememberPeerPwf3Checkout(peerId, undefined);
     this.pwf3Policy.refresh();
@@ -8749,6 +8758,7 @@ export class DesktopFederationRuntime {
     this.serviceForwarder.disconnectPeer(peerId);
     this.shutdown.disconnected(peerId);
     this.clearNativeWatches(peerId);
+    this.viewerObservationGate.clearPeer(peerId);
     this.retireDirectoryBinding(peerId);
     this.receivedEventStreams.delete(peerId);
     this.desiredEventStreams.delete(peerId);
@@ -8826,6 +8836,7 @@ export class DesktopFederationRuntime {
     if (this.router?.getConnection(peerId)) return;
     this.receivedEventStreams.delete(peerId);
     this.clearNativeWatches(peerId);
+    this.viewerObservationGate.clearPeer(peerId);
     this.desiredEventStreams.delete(peerId);
     this.sentNavigationSubscriptions.delete(peerId);
     if (this.batchedRelayedCacheInvalidations) {
@@ -10073,13 +10084,20 @@ export class DesktopFederationRuntime {
       const rpc = this.rpcByPeer.get(peerId);
       const reads = rpc && this.pendingReadsByRpc.get(rpc);
       const checkGrants = !nativeGrantsChanged || reads?.size;
-      if (replaced || (checkGrants && (!previous
+      const peerAccessChanged =
+        replaced
+        || !previous
+        || !isDeepStrictEqual(previousHints, hints)
         || previousRoutes.get(peerId) !== nextRoute
         || previous.status !== peer.status
         || previous.revokedAt !== peer.revokedAt
         || previous.permissionRole !== peer.permissionRole
         || previous.capabilities.length !== peer.capabilities.length
-        || previous.capabilities.some((capability, index) => capability !== peer.capabilities[index])))) {
+        || previous.capabilities.some((capability, index) => capability !== peer.capabilities[index]);
+      if (peerAccessChanged) {
+        this.viewerObservationGate.clearPeer(peerId);
+      }
+      if (replaced || (checkGrants && peerAccessChanged)) {
         nativeGrantsChanged = true;
         reads?.clear();
       }
@@ -10196,6 +10214,7 @@ export class DesktopFederationRuntime {
     for (const peerId of previousPeers.keys()) {
       changedProxyPeerIds.add(peerId);
       directoryChanged = true;
+      this.viewerObservationGate.clearPeer(peerId);
       if (this.router?.getConnection(peerId)) continue;
       const previousPeer = previousPeers.get(peerId);
       if (previousPeer?.status === "connected") {

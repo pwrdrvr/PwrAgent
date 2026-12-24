@@ -110,7 +110,7 @@ import {
   showFederationActivityWindow,
   setFederationActivityTopmost,
 } from "../federation-activity-window";
-import { getAdministrationOwner } from "../../federation/owner-access";
+import { getAdministrationOwner, isPwf3ObservationDeniedError } from "../../federation/owner-access";
 import {
   buildFederationAdvertisedEndpoints,
   collectFederationInterfaceAddresses,
@@ -541,9 +541,16 @@ export function registerFederationIpcHandlers(): void {
           // dialog, when a peer drops mid-poll.
           return {};
         }
-        return {
-          load: await runtime.remoteBackend(peer.target).getLoadStatus(),
-        };
+        try {
+          return {
+            load: await runtime.remoteBackend(peer.target).getLoadStatus(),
+          };
+        } catch (error) {
+          if (isPwf3ObservationDeniedError(error)) {
+            runtime.noteRemoteLoadScopeDenied?.(peer.target);
+          }
+          return {};
+        }
       } catch {
         return {};
       }

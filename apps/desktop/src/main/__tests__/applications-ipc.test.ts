@@ -396,6 +396,9 @@ describe("application IPC", () => {
     const denied = Object.assign(new Error("PWF3 request failed (514)"), {
       code: WireErrorCode.ERR_SCOPE_DENIED,
     });
+    const unsupported = Object.assign(new Error("PWF3 request failed (512)"), {
+      code: WireErrorCode.ERR_PROFILE_UNSUPPORTED,
+    });
     mocks.readApplications.mockRejectedValueOnce(denied);
     mocks.remoteBackend.applicationWorkspaceExists.mockRejectedValueOnce(denied);
     const federationTarget = { scope: "remote" as const, instanceId: "routed-peer" };
@@ -411,6 +414,19 @@ describe("application IPC", () => {
       targetPath: "/remote/repo",
     })).resolves.toBe(false);
     expect(mocks.noteRemoteApplicationsScopeDenied).toHaveBeenCalledTimes(2);
+
+    mocks.readApplications.mockRejectedValueOnce(unsupported);
+    mocks.remoteBackend.applicationWorkspaceExists.mockRejectedValueOnce(unsupported);
+    await expect(mocks.handlers.get(APPLICATIONS_READ_CHANNEL)?.({}, {
+      federationTarget,
+    } satisfies ReadDesktopApplicationsRequest)).resolves.toMatchObject({
+      applications: { editors: [], terminals: [] },
+    });
+    await expect(mocks.handlers.get(APPLICATION_WORKSPACE_EXISTS_CHANNEL)?.({}, {
+      federationTarget,
+      targetPath: "/remote/repo",
+    })).resolves.toBe(false);
+    expect(mocks.noteRemoteApplicationsScopeDenied).toHaveBeenCalledTimes(4);
 
     mocks.readApplications.mockRejectedValueOnce(new Error("Peer disconnected"));
     await expect(mocks.handlers.get(APPLICATIONS_READ_CHANNEL)?.({}, {

@@ -8,6 +8,7 @@ import { FederationCoordinator, type FederationProtocolEngine } from "./federati
 import type { FederationRemoteTarget, FederationTarget } from "@pwragent/shared/contracts/federation";
 
 export { federationEventClassForMethod, setFederationMessagingPlatformStatusReader } from "./federation-runtime";
+export { isPwf3ObservationDeniedError } from "./pwf3-viewer-observation-gate";
 
 // Structural ports preserve optional startup and runtime replacement. No proxy,
 // method copying or per-request allocation. Protocol controls stay in the adapter.
@@ -204,7 +205,7 @@ export const getHandoffOwner = (): HandoffOwner => getDesktopFederationRuntime()
 
 export type AdministrationOwner = Port<
   "activity" | "canObserveRemoteLoadStatus" | "clearRendererEventSubscriptions" | "connectedPeerTargets" | "diagnostics"
-  | "generateInvite" | "health" | "importInvite" | "loopbackListenPort"
+  | "generateInvite" | "health" | "importInvite" | "loopbackListenPort" | "noteRemoteLoadScopeDenied"
   | "readOutpostModelProxies" | "readRemoteOutpostHostPolicy" | "readRemoteThreadPinImpact"
   | "reconcileOutpostModelProxies" | "remoteProject" | "resetActivity" | "resetEnrollment"
   | "revokePeer" | "setCelestialIcon" | "setDetailedTrafficCapture" | "setEnabledForSession"
@@ -272,9 +273,9 @@ export type ThreadToolBackend = BackendPort<
 >;
 
 export type ThreadToolsOwner = Port<
-  "assertRemoteNavigationQueryProtocol" | "configureFederationObservability"
+  "assertRemoteNavigationQueryProtocol" | "canObserveRemoteLoadStatus" | "configureFederationObservability"
   | "connectedPeerTargets" | "handoffInstanceThread" | "health"
-  | "localFederationInstanceId" | "mountCreatedThreadOnTurnViewers" | "pushFile"
+  | "localFederationInstanceId" | "mountCreatedThreadOnTurnViewers" | "noteRemoteLoadScopeDenied" | "pushFile"
   | "readFederationTelemetry" | "remoteNavigationLaunchpadConfig"
   | "remoteNavigationQueryPage" | "remoteNavigationSelectedDetail"
   | "requireThreadFileRoute" | "threadServices"

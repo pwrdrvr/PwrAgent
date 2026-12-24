@@ -9,7 +9,6 @@ import {
 } from "@pwragent/shared/artifact-review";
 import { filePreviewKind, isFilePreviewPath, MAX_TEXT_FILE_PREVIEW_BYTES } from "@pwragent/shared/file-preview";
 import { isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
-import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import {
   type DesktopApplicationsSnapshot,
   type OpenDesktopApplicationRequest,
@@ -63,7 +62,7 @@ import {
   readMarkdownFileViewerSnapshot,
   showMarkdownFileViewerWindow,
 } from "../markdown-files-window";
-import { getFilesOwner } from "../../federation/owner-access";
+import { getFilesOwner, isPwf3ObservationDeniedError } from "../../federation/owner-access";
 import { getDesktopBackendRegistry } from "../../app-server/backend-registry";
 import { listAntigravityThreadArtifacts } from "../../acp/antigravity-artifacts";
 import { resolveFilePullThread } from "../../federation/federation-file-pull";
@@ -314,13 +313,6 @@ async function openApplication(
   return await openDesktopApplication(request);
 }
 
-function isPwf3ScopeDeniedError(error: unknown): boolean {
-  return typeof error === "object"
-    && error !== null
-    && "code" in error
-    && (error as { code?: unknown }).code === WireErrorCode.ERR_SCOPE_DENIED;
-}
-
 function emptyRemoteDesktopApplicationsSnapshot(): DesktopApplicationsSnapshot {
   return {
     editors: [],
@@ -354,7 +346,7 @@ async function readApplications(
           .readApplications(),
       };
     } catch (error) {
-      if (isPwf3ScopeDeniedError(error)) {
+      if (isPwf3ObservationDeniedError(error)) {
         filesOwner.noteRemoteApplicationsScopeDenied?.(request.federationTarget);
         return { applications: emptyRemoteDesktopApplicationsSnapshot() };
       }
@@ -416,7 +408,7 @@ export function registerApplicationIpcHandlers(): void {
           .remoteBackend(request.federationTarget)
           .applicationWorkspaceExists(request.targetPath);
       } catch (error) {
-        if (isPwf3ScopeDeniedError(error)) {
+        if (isPwf3ObservationDeniedError(error)) {
           filesOwner.noteRemoteApplicationsScopeDenied?.(request.federationTarget);
           return false;
         }
