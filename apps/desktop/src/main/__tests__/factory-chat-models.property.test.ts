@@ -40,7 +40,11 @@ it("offers independent review only to Codex and managed ACP reviewers", () => {
       expect(factoryModelPlan(models, backends, decision).holds.length === 0).toBe(permitted);
     }
   }
-  expect(factoryModelChoices([{ ...catalog[0]!, kind: "claude", account: undefined }], []).holds.join()).toContain("Claude");
+  const claude = { ...catalog[0]!, kind: "claude" as const };
+  expect(factoryModelChoices([{ ...claude, account: undefined }], []).holds.join()).toContain("implementing thread");
+  expect(factoryModelChoices([claude], []).coding[0]?.sessionRequirement).toContain("no background work");
+  expect(factoryModelChoices(catalog, []).coding[0]).not.toHaveProperty("sessionRequirement");
+  expect(factoryModelPlan(models, [claude], decision).summaries.join()).toContain("implementing thread");
 });
 
 it.each([64, 128, 256])("scans the catalog linearly over a complete role plan with %i choices", (count) => {

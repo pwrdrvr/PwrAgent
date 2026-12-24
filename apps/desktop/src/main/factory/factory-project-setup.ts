@@ -57,6 +57,8 @@ type Catalog = readonly (Pick<BackendSummary, "kind" | "account" | "launchpadOpt
   & { codexOpenAiProviderEnabled?: boolean; capabilities?: Pick<BackendSummary["capabilities"], "reviewRunner"> })[];
 type Decision = { model: string; accountRevision: string };
 
+const claudeSessionRequirement = "Claude requires an existing idle first-party session on the implementing thread with a verified account, plan, matching context and no background work.";
+
 /** Only return unambiguous owner-advertised routes. No provider call, raw account ID or credentials. */
 export function factoryModelChoices(backends: Catalog, decisions: readonly (Decision | undefined)[]) {
   const coding = [];
@@ -73,6 +75,7 @@ export function factoryModelChoices(backends: Catalog, decisions: readonly (Deci
       if (model.providerId || counts.get(id) !== 1 || !capableCodingModel(id) || id.length > 128 || codexProviderIdOfModel(id)) continue;
       coding.push({
         model: id, backend: kind, plan: account.planType, accountRef,
+        ...(kind === "claude" ? { sessionRequirement: claudeSessionRequirement } : {}),
         roles: ["investigation", "repair", "fallback",
           ...(kind === "codex" && capabilities?.reviewRunner !== false) || (kind.startsWith("acp:") && capabilities?.reviewRunner) ? ["review"] : []],
         reasoningEfforts: model.supportsReasoning ? reasoningEffortsForModel(launchpadOptions, model) : [],
@@ -83,7 +86,7 @@ export function factoryModelChoices(backends: Catalog, decisions: readonly (Deci
   return {
     coding,
     holds: backends.some((backend) => backend.kind === "claude" && (!backend.account?.accountId || !backend.account.planType))
-      ? ["Claude needs a current signed-in session with a confirmed account and subscription plan."] : [],
+      ? [claudeSessionRequirement] : [],
     decision: decisions.flatMap((item) => item?.accountRevision ? [{
       model: item.model, provider: item.model === OPENAI_DECISIONS_MODEL ? "OpenAI" : "Jev", accountRef: item.accountRevision,
     }] : []),
@@ -127,6 +130,7 @@ export function factoryModelPlan(
     const { reasoningEffort, contextWindow } = modelOptions?.[role] ?? {};
     if (reasoningEffort && !route.reasoningEfforts.includes(reasoningEffort)) invalid(`Unsupported ${role} effort for ${id}.`);
     if (contextWindow && contextWindow !== route.contextWindow) invalid(`Unsupported ${role} context window for ${id}.`);
+    if (route.sessionRequirement && !summaries.includes(route.sessionRequirement)) summaries.push(route.sessionRequirement);
     const details = [reasoningEffort, contextWindow && `${contextWindow} tokens`].filter(Boolean).join(" · ");
     summaries.push(`${role} · ${route.backend} / ${id} · ${route.plan} (${route.accountRef.slice(0, 8)})${details ? " · " + details : ""}`);
     return [role, id, route.accountRef, ...ref ? [ref] : [], ...reasoningEffort || contextWindow ? [reasoningEffort, contextWindow] : []];
