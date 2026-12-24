@@ -2,7 +2,6 @@ import {
   ValueType,
   type Counter,
   type Gauge,
-  type Histogram,
   type HrTime,
 } from "@opentelemetry/api";
 import {
@@ -18,15 +17,13 @@ import {
   type ResourceMetrics,
 } from "@opentelemetry/sdk-metrics";
 import type { Operation, Outcome, QueueMode, Refresh } from "@pwragent/shared/app-observability";
-import { rendererFields, type RendererBatch } from "@pwragent/shared/renderer-metrics";
+import type { RendererBatch } from "@pwragent/shared/renderer-metrics";
 import {
   OtlpSdkJsonSignalExporter,
   safeNonNegFloat,
   safeNonNegInt,
   sanitizeOtlpAttrValue,
-  type DynamicOtlpResource,
-  type OtlpFetch,
-  type OtlpSignalKind,
+  type OtlpPipelineOptions,
 } from "./otlp-sdk-transport";
 
 export const MAX_METRIC_SERIES = 512;
@@ -49,6 +46,16 @@ export const OPERATION_DURATION_BOUNDS_MS = [
 export const rendererGauges = ["transcripts", "items", "retained_bytes"] as const;
 export type WindowGauges = Pick<RendererBatch, typeof rendererGauges[number]>;
 
+type RendererCounterKey = Exclude<keyof RendererBatch, typeof rendererGauges[number]>;
+const rendererCounterKeys = [
+  "commits",
+  "paints",
+  "long_tasks",
+  "commit_ms",
+  "paint_ms",
+  "long_task_ms",
+] as const satisfies readonly RendererCounterKey[];
+
 const rendererSignals = {
   commits: ["commits", "{commit}"],
   paints: ["paints", "{paint}"],
@@ -67,10 +74,7 @@ export type OtlpAttributeValue =
   | { doubleValue: number }
   | { boolValue: boolean };
 
-export type OtlpKeyValue = {
-  key: string;
-  value: OtlpAttributeValue;
-};
+export type OtlpKeyValue = { key: string; value: OtlpAttributeValue };
 
 type OtlpSumDataPoint = {
   attributes: OtlpKeyValue[];
@@ -102,28 +106,19 @@ export type OtlpMetric =
       name: string;
       unit: string;
       description?: string;
-      sum: {
-        aggregationTemporality: 2;
-        isMonotonic: true;
-        dataPoints: OtlpSumDataPoint[];
-      };
+      sum: { aggregationTemporality: 2; isMonotonic: true; dataPoints: OtlpSumDataPoint[] };
     }
   | {
       name: string;
       unit: string;
       description?: string;
-      gauge: {
-        dataPoints: OtlpGaugeDataPoint[];
-      };
+      gauge: { dataPoints: OtlpGaugeDataPoint[] };
     }
   | {
       name: string;
       unit: string;
       description?: string;
-      histogram: {
-        aggregationTemporality: 2;
-        dataPoints: OtlpHistogramDataPoint[];
-      };
+      histogram: { aggregationTemporality: 2; dataPoints: OtlpHistogramDataPoint[] };
     };
 
 export type OtlpMetricsPayload = {
@@ -137,8 +132,9 @@ export type OtlpMetricsPayload = {
 };
 
 const textDecoder = new TextDecoder();
-
 const OVERFLOW_ATTRIBUTES = Object.freeze({ "otel.metric.overflow": true });
+
+type BoundedRecorder = (value: number, key: string, attrs: Record<string, string | boolean>) => void;
 
 /**
  * Enforces a process-lifetime 512-series ceiling per instrument across all
@@ -166,17 +162,10 @@ function isHrTimeBefore(a: HrTime, b: HrTime): boolean {
   return a[0] < b[0] || (a[0] === b[0] && a[1] < b[1]);
 }
 
-function clampMetricDataPoints<TMetric extends ResourceMetrics["scopeMetrics"][number]["metrics"][number]>(
-  metric: TMetric,
-): TMetric {
-  let clamped = false;
-  for (const dp of metric.dataPoints) {
-    if (isHrTimeBefore(dp.endTime, dp.startTime)) {
-      clamped = true;
-      break;
-    }
-  }
-  if (!clamped) return metric;
+function clampMetricDataPoints<
+  TMetric extends ResourceMetrics["scopeMetrics"][number]["metrics"][number],
+>(metric: TMetric): TMetric {
+  if (!metric.dataPoints.some((dp) => isHrTimeBefore(dp.endTime, dp.startTime))) return metric;
   return {
     ...metric,
     dataPoints: metric.dataPoints.map((dp) =>
@@ -220,7 +209,6 @@ class PullMetricReader extends MetricReader {
   }
 
   protected async onForceFlush(): Promise<void> {}
-
   protected async onShutdown(): Promise<void> {}
 }
 
@@ -233,208 +221,130 @@ export type MetricsSnapshot = {
 };
 
 export class OtlpSdkMetricsPipeline {
-  private readonly reader: PullMetricReader;
+  private readonly reader = new PullMetricReader();
   private readonly provider: MeterProvider;
   private readonly exporter: OtlpSdkJsonSignalExporter<
     ResourceMetrics,
     IExportMetricsServiceResponse
   >;
 
+  // Multi-instrument series bounders shared across paired counters
+  private readonly refreshBounder = new SeriesBounder();
+  private readonly peerBounder = new SeriesBounder();
+  private readonly queueBounder = new SeriesBounder();
   private readonly refreshRows: Counter;
   private readonly refreshBytes: Counter;
-  private readonly wireBytes: Counter;
   private readonly peerWireBytes: Counter;
   private readonly peerFrames: Counter;
-  private readonly requests: Counter;
   private readonly queueOperations: Counter;
   private readonly queueScopes: Counter;
-  private readonly uncompressedBytes: Counter;
-  private readonly frames: Counter;
-  private readonly rpcErrors: Counter;
-  private readonly subResets: Counter;
-  private readonly refusals: Counter;
 
-  private readonly rpcDuration: Histogram;
-  private readonly operationDuration: Histogram;
+  // Single-instrument series-bounded counters & histograms
+  private readonly wireBytes: BoundedRecorder;
+  private readonly requests: BoundedRecorder;
+  private readonly uncompressedBytes: BoundedRecorder;
+  private readonly frames: BoundedRecorder;
+  private readonly rpcErrors: BoundedRecorder;
+  private readonly subResets: BoundedRecorder;
+  private readonly refusals: BoundedRecorder;
+  private readonly rpcDuration: BoundedRecorder;
+  private readonly operationDuration: BoundedRecorder;
 
-  private readonly rendererCounters: Record<
-    "commits" | "paints" | "long_tasks" | "commit_ms" | "paint_ms" | "long_task_ms",
-    Counter
-  >;
+  // Unbounded scalar counters & gauges
+  private readonly rendererCounters: Record<RendererCounterKey, Counter>;
+  private readonly rendererLiveGauges: Record<typeof rendererGauges[number], Gauge>;
   private readonly eventLoopStallsCounter: Counter;
   private readonly activeConnectionsGauge: Gauge;
-  private readonly rendererTranscriptsGauge: Gauge;
-  private readonly rendererItemsGauge: Gauge;
-  private readonly rendererRetainedBytesGauge: Gauge;
   private readonly processMemoryUsageGauge: Gauge;
   private readonly v8HeapUsedGauge: Gauge;
   private readonly eventLoopLagGauge: Gauge;
   private collectChain: Promise<unknown> = Promise.resolve();
 
-  private readonly refreshBounder = new SeriesBounder();
-  private readonly wireBytesBounder = new SeriesBounder();
-  private readonly peerBounder = new SeriesBounder();
-  private readonly requestsBounder = new SeriesBounder();
-  private readonly queueBounder = new SeriesBounder();
-  private readonly uncompressedBytesBounder = new SeriesBounder();
-  private readonly framesBounder = new SeriesBounder();
-  private readonly rpcErrorsBounder = new SeriesBounder();
-  private readonly subResetsBounder = new SeriesBounder();
-  private readonly refusalsBounder = new SeriesBounder();
-  private readonly rpcDurationBounder = new SeriesBounder();
-  private readonly operationDurationBounder = new SeriesBounder();
-
-  constructor(options: {
-    endpoint: string;
-    timeoutMs: number;
-    resource: DynamicOtlpResource;
-    fetchImpl: OtlpFetch;
-    getStopSignal: () => AbortSignal;
-    onPartialSuccess?: (signal: OtlpSignalKind, rejectedCount: number) => void;
-  }) {
-    this.reader = new PullMetricReader();
+  constructor(options: OtlpPipelineOptions) {
     this.provider = new MeterProvider({
       resource: options.resource,
       readers: [this.reader],
     });
     this.exporter = new OtlpSdkJsonSignalExporter({
+      ...options,
       signal: "metrics",
-      url: `${options.endpoint}/v1/metrics`,
-      timeoutMs: options.timeoutMs,
       serializer: JsonMetricsSerializer,
       metricsHelper: MetricsExporterMetricsHelper,
-      fetchImpl: options.fetchImpl,
-      getStopSignal: options.getStopSignal,
-      onPartialSuccess: options.onPartialSuccess,
     });
 
     const meter = this.provider.getMeter("pwragent.federation.pwf3", "1.0.0");
-
-    this.refreshRows = meter.createCounter("pwragent.refresh.rows", {
-      unit: "{row}",
-      valueType: ValueType.INT,
-    });
-    this.refreshBytes = meter.createCounter("pwragent.refresh.bytes", {
-      unit: "By",
-      valueType: ValueType.INT,
-    });
-    this.wireBytes = meter.createCounter("pwragent.federation.wire.bytes", {
-      unit: "By",
-      description: FEDERATION_BYTE_ACCOUNTING,
-      valueType: ValueType.INT,
-    });
-    this.peerWireBytes = meter.createCounter("pwragent.federation.peer.wire.bytes", {
-      unit: "By",
-      description: FEDERATION_BYTE_ACCOUNTING,
-      valueType: ValueType.INT,
-    });
-    this.peerFrames = meter.createCounter("pwragent.federation.peer.frames", {
-      unit: "{frame}",
-      valueType: ValueType.INT,
-    });
-    this.requests = meter.createCounter("pwragent.federation.requests", {
-      unit: "{request}",
-      valueType: ValueType.INT,
-    });
-    this.queueOperations = meter.createCounter("pwragent.operator.queue.operations", {
-      unit: "{operation}",
-      valueType: ValueType.INT,
-    });
-    this.queueScopes = meter.createCounter("pwragent.operator.queue.scopes", {
-      unit: "{scope}",
-      valueType: ValueType.INT,
-    });
-    this.uncompressedBytes = meter.createCounter("pwragent.federation.uncompressed.bytes", {
-      unit: "By",
-      valueType: ValueType.INT,
-    });
-    this.frames = meter.createCounter("pwragent.federation.frames", {
-      unit: "{frame}",
-      valueType: ValueType.INT,
-    });
-    this.rpcErrors = meter.createCounter("pwragent.federation.rpc.errors", {
-      unit: "{error}",
-      valueType: ValueType.INT,
-    });
-    this.subResets = meter.createCounter("pwragent.federation.sub_resets", {
-      unit: "{reset}",
-      valueType: ValueType.INT,
-    });
-    this.refusals = meter.createCounter("pwragent.federation.refusals", {
-      unit: "{refusal}",
-      valueType: ValueType.INT,
-    });
-
-    this.rpcDuration = meter.createHistogram("pwragent.federation.rpc.duration", {
-      unit: "ms",
-      valueType: ValueType.DOUBLE,
-      advice: { explicitBucketBoundaries: [...RPC_DURATION_BOUNDS_MS] },
-    });
-    this.operationDuration = meter.createHistogram("pwragent.operation.duration", {
-      unit: "ms",
-      valueType: ValueType.DOUBLE,
-      advice: { explicitBucketBoundaries: [...OPERATION_DURATION_BOUNDS_MS] },
-    });
-
-    this.rendererCounters = {
-      commits: meter.createCounter(`pwragent.renderer.${rendererSignals.commits[0]}`, {
-        unit: rendererSignals.commits[1],
+    const intCounter = (name: string, unit: string, description?: string) =>
+      meter.createCounter(name, {
+        unit,
         valueType: ValueType.INT,
-      }),
-      paints: meter.createCounter(`pwragent.renderer.${rendererSignals.paints[0]}`, {
-        unit: rendererSignals.paints[1],
-        valueType: ValueType.INT,
-      }),
-      long_tasks: meter.createCounter(`pwragent.renderer.${rendererSignals.long_tasks[0]}`, {
-        unit: rendererSignals.long_tasks[1],
-        valueType: ValueType.INT,
-      }),
-      commit_ms: meter.createCounter(`pwragent.renderer.${rendererSignals.commit_ms[0]}`, {
-        unit: rendererSignals.commit_ms[1],
+        ...(description ? { description } : {}),
+      });
+    const intGauge = (name: string, unit: string) =>
+      meter.createGauge(name, { unit, valueType: ValueType.INT });
+    const boundedCounter = (name: string, unit: string, description?: string): BoundedRecorder => {
+      const counter = intCounter(name, unit, description);
+      const bounder = new SeriesBounder();
+      return (value, key, attrs) => counter.add(value, bounder.bound(key, attrs));
+    };
+    const boundedHistogram = (name: string, bounds: readonly number[]): BoundedRecorder => {
+      const histogram = meter.createHistogram(name, {
+        unit: "ms",
         valueType: ValueType.DOUBLE,
-      }),
-      paint_ms: meter.createCounter(`pwragent.renderer.${rendererSignals.paint_ms[0]}`, {
-        unit: rendererSignals.paint_ms[1],
-        valueType: ValueType.DOUBLE,
-      }),
-      long_task_ms: meter.createCounter(`pwragent.renderer.${rendererSignals.long_task_ms[0]}`, {
-        unit: rendererSignals.long_task_ms[1],
-        valueType: ValueType.DOUBLE,
-      }),
+        advice: { explicitBucketBoundaries: [...bounds] },
+      });
+      const bounder = new SeriesBounder();
+      return (value, key, attrs) => histogram.record(value, bounder.bound(key, attrs));
     };
 
-    this.eventLoopStallsCounter = meter.createCounter("pwragent.event_loop.stalls", {
-      unit: "{stall}",
-      valueType: ValueType.INT,
-    });
-    this.activeConnectionsGauge = meter.createGauge(
-      "pwragent.federation.connections.active",
-      { unit: "{connection}", valueType: ValueType.INT },
+    this.refreshRows = intCounter("pwragent.refresh.rows", "{row}");
+    this.refreshBytes = intCounter("pwragent.refresh.bytes", "By");
+    this.peerWireBytes = intCounter(
+      "pwragent.federation.peer.wire.bytes",
+      "By",
+      FEDERATION_BYTE_ACCOUNTING,
     );
-    this.rendererTranscriptsGauge = meter.createGauge(
-      `pwragent.renderer.${rendererSignals.transcripts[0]}`,
-      { unit: rendererSignals.transcripts[1], valueType: ValueType.INT },
+    this.peerFrames = intCounter("pwragent.federation.peer.frames", "{frame}");
+    this.queueOperations = intCounter("pwragent.operator.queue.operations", "{operation}");
+    this.queueScopes = intCounter("pwragent.operator.queue.scopes", "{scope}");
+
+    this.wireBytes = boundedCounter(
+      "pwragent.federation.wire.bytes",
+      "By",
+      FEDERATION_BYTE_ACCOUNTING,
     );
-    this.rendererItemsGauge = meter.createGauge(
-      `pwragent.renderer.${rendererSignals.items[0]}`,
-      { unit: rendererSignals.items[1], valueType: ValueType.INT },
+    this.requests = boundedCounter("pwragent.federation.requests", "{request}");
+    this.uncompressedBytes = boundedCounter("pwragent.federation.uncompressed.bytes", "By");
+    this.frames = boundedCounter("pwragent.federation.frames", "{frame}");
+    this.rpcErrors = boundedCounter("pwragent.federation.rpc.errors", "{error}");
+    this.subResets = boundedCounter("pwragent.federation.sub_resets", "{reset}");
+    this.refusals = boundedCounter("pwragent.federation.refusals", "{refusal}");
+    this.rpcDuration = boundedHistogram("pwragent.federation.rpc.duration", RPC_DURATION_BOUNDS_MS);
+    this.operationDuration = boundedHistogram(
+      "pwragent.operation.duration",
+      OPERATION_DURATION_BOUNDS_MS,
     );
-    this.rendererRetainedBytesGauge = meter.createGauge(
-      `pwragent.renderer.${rendererSignals.retained_bytes[0]}`,
-      { unit: rendererSignals.retained_bytes[1], valueType: ValueType.INT },
-    );
-    this.processMemoryUsageGauge = meter.createGauge("process.memory.usage", {
-      unit: "By",
-      valueType: ValueType.INT,
-    });
-    this.v8HeapUsedGauge = meter.createGauge("v8js.memory.heap.used", {
-      unit: "By",
-      valueType: ValueType.INT,
-    });
-    this.eventLoopLagGauge = meter.createGauge("pwragent.event_loop.lag", {
-      unit: "ms",
-      valueType: ValueType.INT,
-    });
+
+    this.rendererCounters = Object.fromEntries(
+      rendererCounterKeys.map((key) => [
+        key,
+        meter.createCounter(`pwragent.renderer.${rendererSignals[key][0]}`, {
+          unit: rendererSignals[key][1],
+          valueType: key.endsWith("_ms") ? ValueType.DOUBLE : ValueType.INT,
+        }),
+      ]),
+    ) as Record<RendererCounterKey, Counter>;
+    this.rendererLiveGauges = Object.fromEntries(
+      rendererGauges.map((key) => [
+        key,
+        intGauge(`pwragent.renderer.${rendererSignals[key][0]}`, rendererSignals[key][1]),
+      ]),
+    ) as Record<typeof rendererGauges[number], Gauge>;
+
+    this.eventLoopStallsCounter = intCounter("pwragent.event_loop.stalls", "{stall}");
+    this.activeConnectionsGauge = intGauge("pwragent.federation.connections.active", "{connection}");
+    this.processMemoryUsageGauge = intGauge("process.memory.usage", "By");
+    this.v8HeapUsedGauge = intGauge("v8js.memory.heap.used", "By");
+    this.eventLoopLagGauge = intGauge("pwragent.event_loop.lag", "ms");
   }
 
   recordEventLoopStall(delta: number): void {
@@ -478,16 +388,14 @@ export class OtlpSdkMetricsPipeline {
       attrs.mode,
       attrs.route,
     ].join("\0");
-    this.requests.add(1, this.requestsBounder.bound(key, attrs));
+    this.requests(1, key, attrs);
   }
 
   addRendererBatch(batch: RendererBatch): void {
-    for (const key of rendererFields) {
-      if (key === "transcripts" || key === "items" || key === "retained_bytes") continue;
-      const value = key === "commit_ms" || key === "paint_ms" || key === "long_task_ms"
-        ? safeNonNegFloat(batch[key])
-        : safeNonNegInt(batch[key]);
-      this.rendererCounters[key].add(value);
+    for (const key of rendererCounterKeys) {
+      this.rendererCounters[key].add(
+        key.endsWith("_ms") ? safeNonNegFloat(batch[key]) : safeNonNegInt(batch[key]),
+      );
     }
   }
 
@@ -497,13 +405,12 @@ export class OtlpSdkMetricsPipeline {
     result: Outcome,
     trigger?: string,
   ): void {
-    const safeElapsed = safeNonNegFloat(elapsedMs);
     const safeTrigger = trigger ? sanitizeOtlpAttrValue(trigger) : undefined;
     const attrs: Record<string, string> = safeTrigger
       ? { operation: name, result, trigger: safeTrigger }
       : { operation: name, result };
     const key = safeTrigger ? `${name}\0${result}\0${safeTrigger}` : `${name}\0${result}`;
-    this.operationDuration.record(safeElapsed, this.operationDurationBounder.bound(key, attrs));
+    this.operationDuration(safeNonNegFloat(elapsedMs), key, attrs);
   }
 
   recordFrame(params: {
@@ -519,6 +426,7 @@ export class OtlpSdkMetricsPipeline {
     error?: string;
     latencyMs?: number;
   }): void {
+    const { peer, protocol, direction } = params;
     const lane = sanitizeOtlpAttrValue(params.lane, 32);
     const frameType = sanitizeOtlpAttrValue(params.frameType, 48);
     const wire = safeNonNegInt(params.wireBytes);
@@ -526,90 +434,50 @@ export class OtlpSdkMetricsPipeline {
       ? safeNonNegInt(params.uncompressedBytes)
       : wire;
 
-    const peerAttrs = this.peerBounder.bound(
-      `${params.peer}\0${params.protocol}\0${params.direction}`,
-      {
-        peer: params.peer,
-        protocol: params.protocol,
-        direction: params.direction,
-      },
-    );
+    const peerAttrs = this.peerBounder.bound(`${peer}\0${protocol}\0${direction}`, {
+      peer,
+      protocol,
+      direction,
+    });
     this.peerWireBytes.add(wire, peerAttrs);
     this.peerFrames.add(1, peerAttrs);
 
-    this.wireBytes.add(
-      wire,
-      this.wireBytesBounder.bound(
-        `${params.protocol}\0${params.direction}\0${lane}\0${frameType}`,
-        {
-          protocol: params.protocol,
-          direction: params.direction,
-          lane,
-          "frame.type": frameType,
-        },
-      ),
-    );
-    this.uncompressedBytes.add(
-      uncompressed,
-      this.uncompressedBytesBounder.bound(
-        `${params.protocol}\0${params.direction}\0${lane}`,
-        {
-          protocol: params.protocol,
-          direction: params.direction,
-          lane,
-        },
-      ),
-    );
+    this.wireBytes(wire, `${protocol}\0${direction}\0${lane}\0${frameType}`, {
+      protocol,
+      direction,
+      lane,
+      "frame.type": frameType,
+    });
+    this.uncompressedBytes(uncompressed, `${protocol}\0${direction}\0${lane}`, {
+      protocol,
+      direction,
+      lane,
+    });
     const compressed = params.compressed === true;
-    this.frames.add(
+    this.frames(
       1,
-      this.framesBounder.bound(
-        `${params.protocol}\0${params.direction}\0${lane}\0${frameType}\0${compressed ? "1" : "0"}`,
-        {
-          protocol: params.protocol,
-          direction: params.direction,
-          lane,
-          "frame.type": frameType,
-          compressed,
-        },
-      ),
+      `${protocol}\0${direction}\0${lane}\0${frameType}\0${compressed ? "1" : "0"}`,
+      { protocol, direction, lane, "frame.type": frameType, compressed },
     );
 
     if (params.latencyMs !== undefined && Number.isFinite(params.latencyMs) && params.latencyMs >= 0) {
       const method = sanitizeOtlpAttrValue(params.method ?? "other", 64);
       const outcome = params.error ? "error" : "ok";
-      this.rpcDuration.record(
-        params.latencyMs,
-        this.rpcDurationBounder.bound(`${method}\0${outcome}`, { method, outcome }),
-      );
+      this.rpcDuration(params.latencyMs, `${method}\0${outcome}`, { method, outcome });
     }
-
     if (params.frameType === "RPC_ERR" && params.error) {
       const method = sanitizeOtlpAttrValue(params.method ?? "other", 64);
       const code = sanitizeOtlpAttrValue(params.error, 48);
-      this.rpcErrors.add(
-        1,
-        this.rpcErrorsBounder.bound(`${method}\0${code}`, { method, "error.code": code }),
-      );
+      this.rpcErrors(1, `${method}\0${code}`, { method, "error.code": code });
     }
-
     if (params.frameType === "SUB_RESET") {
       const code = sanitizeOtlpAttrValue(params.error ?? "unknown", 48);
-      this.subResets.add(
-        1,
-        this.subResetsBounder.bound(`${params.direction}\0${code}`, {
-          direction: params.direction,
-          "error.code": code,
-        }),
-      );
+      this.subResets(1, `${direction}\0${code}`, { direction, "error.code": code });
     }
   }
 
   recordRefusal(reason: string, surface: string): void {
-    this.refusals.add(
-      1,
-      this.refusalsBounder.bound(`${reason}\0${surface}`, { reason, surface }),
-    );
+    this.refusals(1, `${reason}\0${surface}`, { reason, surface });
   }
 
   collectResourceMetrics(snapshot: MetricsSnapshot): Promise<ResourceMetrics> {
@@ -618,9 +486,9 @@ export class OtlpSdkMetricsPipeline {
       this.activeConnectionsGauge.record(snapshot.legacyConnections, { protocol: "legacy" });
       if (snapshot.started) {
         const memory = process.memoryUsage();
-        this.rendererTranscriptsGauge.record(Math.round(snapshot.live.transcripts));
-        this.rendererItemsGauge.record(Math.round(snapshot.live.items));
-        this.rendererRetainedBytesGauge.record(Math.round(snapshot.live.retained_bytes));
+        for (const key of rendererGauges) {
+          this.rendererLiveGauges[key].record(Math.round(snapshot.live[key]));
+        }
         this.processMemoryUsageGauge.record(Math.round(memory.rss));
         this.v8HeapUsedGauge.record(Math.round(memory.heapUsed));
         this.eventLoopLagGauge.record(Math.round(snapshot.lag));
@@ -640,8 +508,8 @@ export class OtlpSdkMetricsPipeline {
     return JSON.parse(textDecoder.decode(bytes)) as OtlpMetricsPayload;
   }
 
-  async exportMetrics(resourceMetrics: ResourceMetrics): Promise<void> {
-    await this.exporter.exportOnce(resourceMetrics);
+  exportMetrics(resourceMetrics: ResourceMetrics): Promise<void> {
+    return this.exporter.exportOnce(resourceMetrics);
   }
 
   async shutdown(): Promise<void> {

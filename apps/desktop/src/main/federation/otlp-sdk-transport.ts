@@ -6,7 +6,6 @@ import {
   ExporterMetrics,
   OTLPExporterBase,
   OTLPExporterError,
-  type ExportResponse,
   type IExporterTransport,
 } from "@opentelemetry/otlp-exporter-base";
 import type {
@@ -30,6 +29,12 @@ const MAX_RESPONSE_BODY_CHARS = 65_536;
 const textDecoder = new TextDecoder();
 const textEncoder = new TextEncoder();
 
+const PARTIAL_REJECTED_FIELD: Record<OtlpSignalKind, string> = {
+  metrics: "rejectedDataPoints",
+  traces: "rejectedSpans",
+  logs: "rejectedLogRecords",
+};
+
 let processInstanceId: string | undefined;
 
 export type OtlpSignalKind = "metrics" | "logs" | "traces";
@@ -43,6 +48,15 @@ export type OtlpFetch = (
     signal?: AbortSignal;
   },
 ) => Promise<{ ok: boolean; status: number; text?: () => Promise<string> }>;
+
+export type OtlpPipelineOptions = {
+  endpoint: string;
+  timeoutMs: number;
+  resource: DynamicOtlpResource;
+  fetchImpl: OtlpFetch;
+  getStopSignal: () => AbortSignal;
+  onPartialSuccess?: (signal: OtlpSignalKind, rejectedCount: number) => void;
+};
 
 export function sanitizeOtlpAttrValue(value: string, maxLen = MAX_ATTRIBUTE_LENGTH): string {
   const cleaned = value.replace(/[^\x20-\x7E]/g, "").trim();
@@ -63,10 +77,8 @@ function sameBuildInfo(
 ): boolean {
   if (a === b) return true;
   if (!a || !b || a.kind !== b.kind) return false;
-  if (a.kind === "development" && b.kind === "development") {
-    return a.commitSha === b.commitSha && Boolean(a.detachedHead) === Boolean(b.detachedHead);
-  }
-  return true;
+  return a.kind !== "development"
+    || (a.commitSha === b.commitSha && Boolean(a.detachedHead) === Boolean(b.detachedHead));
 }
 
 /** A content-free failure category: never the error message or URL. */
@@ -109,146 +121,54 @@ export class DynamicOtlpResource implements Resource {
         changed = true;
       }
     }
-    if (changed) {
-      this.current = this.buildResource();
-    }
+    if (changed) this.current = this.buildResource();
   }
 
-  get asyncAttributesPending(): boolean {
-    return false;
-  }
-
-  get attributes(): Attributes {
-    return this.current.attributes;
-  }
-
-  get schemaUrl(): string | undefined {
-    return this.current.schemaUrl;
-  }
-
-  waitForAsyncAttributes(): Promise<void> {
-    return Promise.resolve();
-  }
-
-  merge(other: Resource | null): Resource {
-    return this.current.merge(other);
-  }
-
-  getRawAttributes() {
-    return this.current.getRawAttributes();
-  }
+  get asyncAttributesPending(): boolean { return false; }
+  get attributes(): Attributes { return this.current.attributes; }
+  get schemaUrl(): string | undefined { return this.current.schemaUrl; }
+  waitForAsyncAttributes(): Promise<void> { return Promise.resolve(); }
+  merge(other: Resource | null): Resource { return this.current.merge(other); }
+  getRawAttributes() { return this.current.getRawAttributes(); }
 
   private buildResource(): Resource {
     const attrs: Record<string, string | boolean> = {
       "service.instance.id": processInstanceId ??= randomUUID(),
       "service.name": process.versions.electron ? "pwragent.desktop" : "pwragent.headless",
     };
-    if (this.appVersion) {
-      attrs["service.version"] = sanitizeOtlpAttrValue(this.appVersion);
-    }
+    if (this.appVersion) attrs["service.version"] = sanitizeOtlpAttrValue(this.appVersion);
     if (this.build) {
       attrs["pwragent.build.kind"] = sanitizeOtlpAttrValue(this.build.kind);
       if (this.build.kind === "development") {
         if (this.build.commitSha) {
           attrs["pwragent.build.commit"] = sanitizeOtlpAttrValue(this.build.commitSha);
         }
-        if (this.build.detachedHead) {
-          attrs["pwragent.build.detached_head"] = true;
-        }
+        if (this.build.detachedHead) attrs["pwragent.build.detached_head"] = true;
       }
     }
     return resourceFromAttributes(attrs);
   }
 }
 
-function parseRejectedCount(value: unknown): number {
-  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
-    return Math.trunc(value);
-  }
-  if (typeof value === "string" && /^\d+$/.test(value)) {
-    const parsed = Number(value);
+function extractPartialRejectedCount(signal: OtlpSignalKind, response: unknown): number {
+  if (!response || typeof response !== "object") return 0;
+  const partial = (response as { partialSuccess?: Record<string, unknown> }).partialSuccess;
+  if (!partial || typeof partial !== "object") return 0;
+  const raw = partial[PARTIAL_REJECTED_FIELD[signal]];
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) return Math.trunc(raw);
+  if (typeof raw === "string" && /^\d+$/.test(raw)) {
+    const parsed = Number(raw);
     return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0;
   }
   return 0;
 }
 
-export function extractPartialRejectedCount(
-  signal: OtlpSignalKind,
-  response: unknown,
-): number {
-  if (!response || typeof response !== "object") return 0;
-  const partial = (response as { partialSuccess?: Record<string, unknown> }).partialSuccess;
-  if (!partial || typeof partial !== "object") return 0;
-  if (signal === "metrics") return parseRejectedCount(partial.rejectedDataPoints);
-  if (signal === "traces") return parseRejectedCount(partial.rejectedSpans);
-  return parseRejectedCount(partial.rejectedLogRecords);
-}
-
 /**
- * OTLP/HTTP JSON transport backed by PwrAgent's validated endpoint and
+ * OTLP/HTTP JSON exporter backed by PwrAgent's validated endpoint and
  * injectable fetch seam. Ignores OTEL_* and proxy environment overrides,
  * preserves exact HTTP status codes on failure, aborts immediately on stop(),
  * and inspects bounded 2xx responses for OTLP partialSuccess rejections.
  */
-class FetchOtlpTransport<TResponse> implements IExporterTransport {
-  constructor(
-    private readonly options: {
-      signal: OtlpSignalKind;
-      url: string;
-      fetchImpl: OtlpFetch;
-      getStopSignal: () => AbortSignal;
-      deserializeResponse: (data: Uint8Array) => TResponse;
-      onPartialSuccess?: (signal: OtlpSignalKind, rejectedCount: number) => void;
-    },
-  ) {}
-
-  async send(data: Uint8Array, timeoutMillis: number): Promise<ExportResponse> {
-    const stopSignal = this.options.getStopSignal();
-    const signal = AbortSignal.any([AbortSignal.timeout(timeoutMillis), stopSignal]);
-    try {
-      const response = await this.options.fetchImpl(this.options.url, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: textDecoder.decode(data),
-        signal,
-      });
-      if (!response.ok) {
-        return {
-          status: "failure",
-          error: new OTLPExporterError(`OTLP export HTTP ${response.status}`, response.status),
-        };
-      }
-      if (typeof response.text === "function") {
-        try {
-          const text = await response.text();
-          if (text.length > 0 && text.length <= MAX_RESPONSE_BODY_CHARS) {
-            const responseBytes = textEncoder.encode(text);
-            const parsed = this.options.deserializeResponse(responseBytes);
-            const rejected = extractPartialRejectedCount(this.options.signal, parsed);
-            if (rejected > 0) {
-              this.options.onPartialSuccess?.(this.options.signal, rejected);
-            }
-          }
-        } catch {
-          // Malformed 2xx response bodies must not turn an accepted export into a retry loop.
-        }
-      }
-      // Omit `data` so OTLPExportDelegate does not re-parse the response or
-      // forward raw collector partialSuccess.errorMessage strings to diag.warn.
-      return { status: "success" };
-    } catch (error) {
-      return {
-        status: "failure",
-        error: error instanceof Error ? error : new Error(String(error)),
-      };
-    }
-  }
-
-  shutdown(): void {
-    // In-flight requests are aborted through the exporter's stop AbortController.
-  }
-}
-
 export class OtlpSdkJsonSignalExporter<
   TExportItem,
   TResponse extends
@@ -256,21 +176,18 @@ export class OtlpSdkJsonSignalExporter<
     | IExportTraceServiceResponse
     | IExportLogsServiceResponse,
 > extends OTLPExporterBase<TExportItem> {
-  constructor(options: {
-    signal: OtlpSignalKind;
-    url: string;
-    timeoutMs: number;
-    serializer: ISerializer<TExportItem, TResponse>;
-    metricsHelper: IExporterMetricsHelper<TExportItem>;
-    fetchImpl: OtlpFetch;
-    getStopSignal: () => AbortSignal;
-    onPartialSuccess?: (signal: OtlpSignalKind, rejectedCount: number) => void;
-  }) {
-    const componentType = `otlp_http_json_${options.signal}_exporter`;
+  constructor(
+    options: OtlpPipelineOptions & {
+      signal: OtlpSignalKind;
+      serializer: ISerializer<TExportItem, TResponse>;
+      metricsHelper: IExporterMetricsHelper<TExportItem>;
+    },
+  ) {
+    const url = `${options.endpoint}/v1/${options.signal}`;
     const metrics = new ExporterMetrics({
-      componentType,
+      componentType: `otlp_http_json_${options.signal}_exporter`,
       metricsHelper: options.metricsHelper,
-      url: options.url,
+      url,
       meterProvider: undefined,
       responseAttributesFromError: (error) => {
         if (!error) return { "http.response.status_code": 200 };
@@ -280,35 +197,70 @@ export class OtlpSdkJsonSignalExporter<
         return {};
       },
     });
-    const transport = new FetchOtlpTransport({
-      signal: options.signal,
-      url: options.url,
-      fetchImpl: options.fetchImpl,
-      getStopSignal: options.getStopSignal,
-      deserializeResponse: (bytes) => options.serializer.deserializeResponse(bytes),
-      onPartialSuccess: options.onPartialSuccess,
-    });
-    const delegate = createOtlpNetworkExportDelegate(
-      {
-        timeoutMillis: options.timeoutMs,
-        concurrencyLimit: 1,
-        compression: CompressionAlgorithm.NONE,
+    const transport: IExporterTransport = {
+      async send(data, timeoutMillis) {
+        const signal = AbortSignal.any([
+          AbortSignal.timeout(timeoutMillis),
+          options.getStopSignal(),
+        ]);
+        try {
+          const response = await options.fetchImpl(url, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: textDecoder.decode(data),
+            signal,
+          });
+          if (!response.ok) {
+            return {
+              status: "failure",
+              error: new OTLPExporterError(`OTLP export HTTP ${response.status}`, response.status),
+            };
+          }
+          if (typeof response.text === "function") {
+            try {
+              const text = await response.text();
+              if (text.length > 0 && text.length <= MAX_RESPONSE_BODY_CHARS) {
+                const parsed = options.serializer.deserializeResponse(textEncoder.encode(text));
+                const rejected = extractPartialRejectedCount(options.signal, parsed);
+                if (rejected > 0) options.onPartialSuccess?.(options.signal, rejected);
+              }
+            } catch {
+              // Malformed 2xx response bodies must not turn an accepted export into a retry loop.
+            }
+          }
+          // Omit `data` so OTLPExportDelegate does not re-parse the response or
+          // forward raw collector partialSuccess.errorMessage strings to diag.warn.
+          return { status: "success" };
+        } catch (error) {
+          return {
+            status: "failure",
+            error: error instanceof Error ? error : new Error(String(error)),
+          };
+        }
       },
-      options.serializer,
-      metrics,
-      transport,
+      shutdown() {
+        // In-flight requests are aborted through the exporter's stop AbortController.
+      },
+    };
+    super(
+      createOtlpNetworkExportDelegate(
+        {
+          timeoutMillis: options.timeoutMs,
+          concurrencyLimit: 1,
+          compression: CompressionAlgorithm.NONE,
+        },
+        options.serializer,
+        metrics,
+        transport,
+      ),
     );
-    super(delegate);
   }
 
   exportOnce(items: TExportItem): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       this.export(items, (result) => {
-        if (result.code === ExportResultCode.SUCCESS) {
-          resolve();
-        } else {
-          reject(result.error ?? new OTLPExporterError("OTLP export failed"));
-        }
+        if (result.code === ExportResultCode.SUCCESS) resolve();
+        else reject(result.error ?? new OTLPExporterError("OTLP export failed"));
       });
     });
   }

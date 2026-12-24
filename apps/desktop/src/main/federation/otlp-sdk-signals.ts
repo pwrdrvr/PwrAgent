@@ -16,31 +16,18 @@ import {
   type IExportLogsServiceResponse,
   type IExportTraceServiceResponse,
 } from "@opentelemetry/otlp-transformer";
-import {
-  LoggerProvider,
-  type LogRecordProcessor,
-  type ReadableLogRecord,
-  type ReadWriteLogRecord,
-} from "@opentelemetry/sdk-logs";
-import {
-  TracerProvider,
-  type ReadableSpan,
-  type SpanProcessor,
-} from "@opentelemetry/sdk-trace";
+import { LoggerProvider, type ReadableLogRecord } from "@opentelemetry/sdk-logs";
+import { TracerProvider, type ReadableSpan } from "@opentelemetry/sdk-trace";
 import type { Operation, Outcome } from "@pwragent/shared/app-observability";
 import type { OtlpKeyValue } from "./otlp-sdk-metrics";
 import {
   OtlpSdkJsonSignalExporter,
   sanitizeOtlpAttrValue,
-  type DynamicOtlpResource,
-  type OtlpFetch,
-  type OtlpSignalKind,
+  type OtlpPipelineOptions,
 } from "./otlp-sdk-transport";
 
 export const MAX_PENDING_LOGS = 64;
 export const MAX_PENDING_SPANS = 512;
-
-const textDecoder = new TextDecoder();
 
 export type OtlpLogRecord = {
   timeUnixNano: string;
@@ -76,44 +63,12 @@ function nanosToHrTime(totalNs: bigint): HrTime {
 }
 
 /**
- * Bounded 64-record SDK LogRecordProcessor whose records are explicitly
- * drained on flush and requeued in arrival order on failure or stop() abort,
- * preserving delivery across Federation restarts.
+ * Bounded 64-record SDK LoggerProvider pipeline whose records are drained on
+ * flush and requeued in arrival order on failure or stop() abort, preserving
+ * delivery across Federation restarts.
  */
-class BoundedRetryLogRecordProcessor implements LogRecordProcessor {
-  private readonly queue: ReadableLogRecord[] = [];
-
-  get pendingCount(): number {
-    return this.queue.length;
-  }
-
-  onEmit(logRecord: ReadWriteLogRecord): void {
-    if (this.queue.length >= MAX_PENDING_LOGS) {
-      this.queue.shift();
-    }
-    this.queue.push(logRecord);
-  }
-
-  drainBatch(): ReadableLogRecord[] {
-    return this.queue.splice(0, MAX_PENDING_LOGS);
-  }
-
-  requeue(unsent: ReadableLogRecord[]): void {
-    const combined = [...unsent, ...this.queue];
-    const excess = combined.length - MAX_PENDING_LOGS;
-    this.queue.length = 0;
-    this.queue.push(...(excess > 0 ? combined.slice(excess) : combined));
-  }
-
-  async forceFlush(): Promise<void> {}
-
-  async shutdown(): Promise<void> {
-    this.queue.length = 0;
-  }
-}
-
 export class OtlpSdkLogPipeline {
-  private readonly processor = new BoundedRetryLogRecordProcessor();
+  private readonly queue: ReadableLogRecord[] = [];
   private readonly provider: LoggerProvider;
   private readonly logger: ReturnType<LoggerProvider["getLogger"]>;
   private readonly exporter: OtlpSdkJsonSignalExporter<
@@ -121,34 +76,30 @@ export class OtlpSdkLogPipeline {
     IExportLogsServiceResponse
   >;
 
-  constructor(options: {
-    endpoint: string;
-    timeoutMs: number;
-    resource: DynamicOtlpResource;
-    fetchImpl: OtlpFetch;
-    getStopSignal: () => AbortSignal;
-    onPartialSuccess?: (signal: OtlpSignalKind, rejectedCount: number) => void;
-  }) {
+  constructor(options: OtlpPipelineOptions) {
     this.provider = new LoggerProvider({
       resource: options.resource,
-      processors: [this.processor],
+      processors: [
+        {
+          onEmit: (record) => {
+            if (this.queue.length >= MAX_PENDING_LOGS) this.queue.shift();
+            this.queue.push(record);
+          },
+          forceFlush: async () => {},
+          shutdown: async () => { this.queue.length = 0; },
+        },
+      ],
     });
     this.logger = this.provider.getLogger("pwragent.federation.pwf3", "1.0.0");
     this.exporter = new OtlpSdkJsonSignalExporter({
+      ...options,
       signal: "logs",
-      url: `${options.endpoint}/v1/logs`,
-      timeoutMs: options.timeoutMs,
       serializer: JsonLogsSerializer,
       metricsHelper: LogsExporterMetricsHelper,
-      fetchImpl: options.fetchImpl,
-      getStopSignal: options.getStopSignal,
-      onPartialSuccess: options.onPartialSuccess,
     });
   }
 
-  get pendingCount(): number {
-    return this.processor.pendingCount;
-  }
+  get pendingCount(): number { return this.queue.length; }
 
   emit(params: {
     timestampMs: number;
@@ -178,21 +129,18 @@ export class OtlpSdkLogPipeline {
   }
 
   drainBatch(): ReadableLogRecord[] {
-    return this.processor.drainBatch();
+    return this.queue.splice(0, MAX_PENDING_LOGS);
   }
 
   requeue(unsent: ReadableLogRecord[]): void {
-    this.processor.requeue(unsent);
+    const combined = [...unsent, ...this.queue];
+    const excess = combined.length - MAX_PENDING_LOGS;
+    this.queue.length = 0;
+    this.queue.push(...(excess > 0 ? combined.slice(excess) : combined));
   }
 
-  async exportBatch(records: ReadableLogRecord[]): Promise<void> {
-    await this.exporter.exportOnce(records);
-  }
-
-  buildPayload(records: ReadableLogRecord[]): OtlpLogsPayload {
-    const bytes = JsonLogsSerializer.serializeRequest(records);
-    if (!bytes) return { resourceLogs: [] };
-    return JSON.parse(textDecoder.decode(bytes)) as OtlpLogsPayload;
+  exportBatch(records: ReadableLogRecord[]): Promise<void> {
+    return this.exporter.exportOnce(records);
   }
 
   async shutdown(): Promise<void> {
@@ -201,46 +149,12 @@ export class OtlpSdkLogPipeline {
 }
 
 /**
- * Bounded 512-span SDK SpanProcessor that keeps the in-flight prefix queued
- * until acknowledged so a collector outage retries the exact batch without
+ * Bounded 512-span SDK TracerProvider pipeline that keeps the in-flight prefix
+ * queued until acknowledged so collector outages retry the exact batch without
  * dropping spans or replaying already-accepted metrics.
  */
-class BoundedRetrySpanProcessor implements SpanProcessor {
-  private readonly queue: ReadableSpan[] = [];
-
-  get pendingCount(): number {
-    return this.queue.length;
-  }
-
-  onStart(): void {}
-
-  onEnd(span: ReadableSpan): void {
-    if (this.queue.length < MAX_PENDING_SPANS) {
-      this.queue.push(span);
-    }
-  }
-
-  snapshot(): ReadableSpan[] {
-    return this.queue.slice();
-  }
-
-  acknowledge(count: number): void {
-    this.queue.splice(0, count);
-  }
-
-  clear(): void {
-    this.queue.length = 0;
-  }
-
-  async forceFlush(): Promise<void> {}
-
-  async shutdown(): Promise<void> {
-    this.queue.length = 0;
-  }
-}
-
 export class OtlpSdkTracePipeline {
-  private readonly processor = new BoundedRetrySpanProcessor();
+  private readonly queue: ReadableSpan[] = [];
   private readonly provider: TracerProvider;
   private readonly tracer: ReturnType<TracerProvider["getTracer"]>;
   private readonly exporter: OtlpSdkJsonSignalExporter<
@@ -248,34 +162,30 @@ export class OtlpSdkTracePipeline {
     IExportTraceServiceResponse
   >;
 
-  constructor(options: {
-    endpoint: string;
-    timeoutMs: number;
-    resource: DynamicOtlpResource;
-    fetchImpl: OtlpFetch;
-    getStopSignal: () => AbortSignal;
-    onPartialSuccess?: (signal: OtlpSignalKind, rejectedCount: number) => void;
-  }) {
+  constructor(options: OtlpPipelineOptions) {
     this.provider = new TracerProvider({
       resource: options.resource,
-      spanProcessors: [this.processor],
+      spanProcessors: [
+        {
+          onStart() {},
+          onEnd: (span) => {
+            if (this.queue.length < MAX_PENDING_SPANS) this.queue.push(span);
+          },
+          forceFlush: async () => {},
+          shutdown: async () => { this.queue.length = 0; },
+        },
+      ],
     });
     this.tracer = this.provider.getTracer("pwragent");
     this.exporter = new OtlpSdkJsonSignalExporter({
+      ...options,
       signal: "traces",
-      url: `${options.endpoint}/v1/traces`,
-      timeoutMs: options.timeoutMs,
       serializer: JsonTraceSerializer,
       metricsHelper: TraceExporterMetricsHelper,
-      fetchImpl: options.fetchImpl,
-      getStopSignal: options.getStopSignal,
-      onPartialSuccess: options.onPartialSuccess,
     });
   }
 
-  get pendingCount(): number {
-    return this.processor.pendingCount;
-  }
+  get pendingCount(): number { return this.queue.length; }
 
   /**
    * Materialize a real SDK span only after PwrAgent's tail sampling decision
@@ -298,9 +208,7 @@ export class OtlpSdkTracePipeline {
       operation: sanitizeOtlpAttrValue(measurement.name),
       result: sanitizeOtlpAttrValue(measurement.result),
     };
-    if (measurement.reason) {
-      attributes.trigger = sanitizeOtlpAttrValue(measurement.reason);
-    }
+    if (measurement.reason) attributes.trigger = sanitizeOtlpAttrValue(measurement.reason);
     if (measurement.attributes) {
       for (const [key, value] of Object.entries(measurement.attributes)) {
         attributes[key] = typeof value === "string" ? sanitizeOtlpAttrValue(value) : value;
@@ -313,34 +221,20 @@ export class OtlpSdkTracePipeline {
 
     const span = this.tracer.startSpan(
       measurement.name,
-      {
-        kind: SpanKind.INTERNAL,
-        startTime: nanosToHrTime(startNs),
-        attributes,
-      },
+      { kind: SpanKind.INTERNAL, startTime: nanosToHrTime(startNs), attributes },
       parentContext ?? ROOT_CONTEXT,
     );
-    if (measurement.result !== "ok") {
-      span.setStatus({ code: SpanStatusCode.ERROR });
-    }
+    if (measurement.result !== "ok") span.setStatus({ code: SpanStatusCode.ERROR });
     span.end(nanosToHrTime(endNs));
     return trace.setSpanContext(ROOT_CONTEXT, span.spanContext());
   }
 
-  snapshot(): ReadableSpan[] {
-    return this.processor.snapshot();
-  }
+  snapshot(): ReadableSpan[] { return this.queue.slice(); }
+  acknowledge(count: number): void { this.queue.splice(0, count); }
+  clear(): void { this.queue.length = 0; }
 
-  acknowledge(count: number): void {
-    this.processor.acknowledge(count);
-  }
-
-  clear(): void {
-    this.processor.clear();
-  }
-
-  async exportBatch(spans: ReadableSpan[]): Promise<void> {
-    await this.exporter.exportOnce(spans);
+  exportBatch(spans: ReadableSpan[]): Promise<void> {
+    return this.exporter.exportOnce(spans);
   }
 
   async shutdown(): Promise<void> {

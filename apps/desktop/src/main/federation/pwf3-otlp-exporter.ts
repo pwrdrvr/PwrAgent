@@ -45,6 +45,7 @@ import {
   safeNonNegInt,
   sanitizeOtlpAttrValue,
   type OtlpFetch,
+  type OtlpPipelineOptions,
   type OtlpSignalKind,
 } from "./otlp-sdk-transport";
 
@@ -56,9 +57,6 @@ export const PWF3_OTLP_ENDPOINT_ENV = OTLP_EXPORT_ENDPOINT_ENV;
 export const PWF3_OTLP_INTERVAL_MS_ENV = OTLP_EXPORT_INTERVAL_MS_ENV;
 export const PWF3_OTLP_ALLOW_REMOTE_ENV = OTLP_EXPORT_ALLOW_REMOTE_ENV;
 
-const DEFAULT_INTERVAL_MS = OTLP_EXPORT_INTERVAL_DEFAULT_MS;
-const MIN_INTERVAL_MS = OTLP_EXPORT_INTERVAL_MIN_MS;
-const MAX_INTERVAL_MS = OTLP_EXPORT_INTERVAL_MAX_MS;
 const DEFAULT_TIMEOUT_MS = 2_000;
 const MAX_BACKOFF_MS = 120_000;
 const MAX_REFRESH_SPANS = 65;
@@ -238,56 +236,38 @@ export class Pwf3OtlpExporter {
   constructor(options: Pwf3OtlpExporterOptions) {
     this.endpoint = options.endpoint.replace(/\/+$/, "");
     this.intervalMs = Math.max(
-      MIN_INTERVAL_MS,
-      Math.min(options.intervalMs ?? DEFAULT_INTERVAL_MS, MAX_INTERVAL_MS),
+      OTLP_EXPORT_INTERVAL_MIN_MS,
+      Math.min(options.intervalMs ?? OTLP_EXPORT_INTERVAL_DEFAULT_MS, OTLP_EXPORT_INTERVAL_MAX_MS),
     );
-    const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.now = options.now ?? (() => Date.now());
     this.monotonicNow = options.monotonicNow ?? (() => performance.now());
     this.beforeFlush = options.beforeFlush;
     this.startTimeMs = this.now();
 
-    const fetchImpl: OtlpFetch = options.fetchImpl ?? ((url, init) => fetch(url, init));
-    const getStopSignal = () => this.stopController.signal;
-    const onPartialSuccess = (signal: OtlpSignalKind, rejectedCount: number) => {
-      this.partialRejections += rejectedCount;
-      if (!this.warnedPartial.has(signal)) {
-        this.warnedPartial.add(signal);
-        log.warn("federation OTLP collector partially rejected batch", {
-          signal,
-          rejectedCount,
-        });
-      }
-    };
-
     this.resource = new DynamicOtlpResource({
       appVersion: options.appVersion,
       build: options.build,
     });
-    this.metrics = new OtlpSdkMetricsPipeline({
+    const pipelineOptions: OtlpPipelineOptions = {
       endpoint: this.endpoint,
-      timeoutMs,
+      timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
       resource: this.resource,
-      fetchImpl,
-      getStopSignal,
-      onPartialSuccess,
-    });
-    this.logs = new OtlpSdkLogPipeline({
-      endpoint: this.endpoint,
-      timeoutMs,
-      resource: this.resource,
-      fetchImpl,
-      getStopSignal,
-      onPartialSuccess,
-    });
-    this.traces = new OtlpSdkTracePipeline({
-      endpoint: this.endpoint,
-      timeoutMs,
-      resource: this.resource,
-      fetchImpl,
-      getStopSignal,
-      onPartialSuccess,
-    });
+      fetchImpl: options.fetchImpl ?? ((url, init) => fetch(url, init)),
+      getStopSignal: () => this.stopController.signal,
+      onPartialSuccess: (signal, rejectedCount) => {
+        this.partialRejections += rejectedCount;
+        if (!this.warnedPartial.has(signal)) {
+          this.warnedPartial.add(signal);
+          log.warn("federation OTLP collector partially rejected batch", {
+            signal,
+            rejectedCount,
+          });
+        }
+      },
+    };
+    this.metrics = new OtlpSdkMetricsPipeline(pipelineOptions);
+    this.logs = new OtlpSdkLogPipeline(pipelineOptions);
+    this.traces = new OtlpSdkTracePipeline(pipelineOptions);
   }
 
   setBeforeFlush(hook?: () => void): void {
@@ -601,19 +581,7 @@ export class Pwf3OtlpExporter {
     error?: string;
     latencyMs?: number;
   }): void {
-    this.metrics.recordFrame({
-      peer: peerLabel(params.peerId),
-      protocol: params.protocol,
-      direction: params.direction,
-      lane: params.lane,
-      frameType: params.frameType,
-      wireBytes: params.wireBytes,
-      uncompressedBytes: params.uncompressedBytes,
-      compressed: params.compressed,
-      method: params.method,
-      error: params.error,
-      latencyMs: params.latencyMs,
-    });
+    this.metrics.recordFrame({ ...params, peer: peerLabel(params.peerId) });
     this.revision += 1;
   }
 
