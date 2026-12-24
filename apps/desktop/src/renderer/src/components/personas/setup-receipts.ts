@@ -1,10 +1,6 @@
 import type { SetupProposal } from "@pwragent/shared/setup-proposal";
 import type { TaskThread } from "@pwragent/shared/assigned-agents";
-import { useCallback, useEffect, useState } from "react";
-
-const STORAGE_KEY = "pwragent.setup.dismissedReceipts";
-const MAX_KEYS = 200;
-const CHANGE_EVENT = "pwragent:setup-receipts-changed";
+import { receiptKey, useDismissedReceipts } from "./dismissed-receipts";
 
 /** Completed results may collapse and be dismissed. Everything else still needs the operator. */
 export function setupSettled({ status, closedAt }: Pick<SetupProposal, "status" | "closedAt">) {
@@ -17,62 +13,57 @@ export function setupSettled({ status, closedAt }: Pick<SetupProposal, "status" 
  * arrives later is a different receipt, so an earlier dismissal cannot hide it.
  */
 export function setupReceiptKey(p: SetupProposal) {
-  return JSON.stringify([p.id, p.version, p.status, p.closedAt ?? null,
-    Boolean(p.deliveryFailed), Boolean(p.deliveryUncertain), Boolean(p.bootstrapUncertain)]);
+  return receiptKey(p.id, p.version, p.status, p.closedAt ?? null,
+    Boolean(p.deliveryFailed), Boolean(p.deliveryUncertain), Boolean(p.bootstrapUncertain));
+}
+
+/** Every request this thread made, newest first. */
+export function threadSetupHistory(proposals: SetupProposal[], origin: TaskThread) {
+  return proposals.filter((p) => p.origin.backend === origin.backend && p.origin.threadId === origin.threadId)
+    .sort((a, b) => b.createdAt - a.createdAt);
 }
 
 /**
  * What a thread keeps beside its composer, newest first. Asking again for the
  * same project replaces an earlier refusal or expiry that changed nothing. An
- * approved attempt may have saved something, whatever it ended as. Approvals
- * still lists those.
+ * approved attempt may have saved something, whatever it ended as. Details
+ * still lists what is not shown here.
  */
 export function threadSetupRows(proposals: SetupProposal[], origin: TaskThread, dismissed: ReadonlySet<string>) {
   const requested = new Set<string>();
-  return proposals.filter((p) => p.origin.backend === origin.backend && p.origin.threadId === origin.threadId)
-    .sort((a, b) => b.createdAt - a.createdAt)
-    .filter((p) => {
-      const { projectKey } = p.plan;
-      const replaced = requested.has(projectKey);
-      requested.add(projectKey);
-      if (!setupSettled(p)) return true;
-      if (replaced && (p.status === "denied" || p.status === "expired") && !p.applied
-        && !p.approvedGrants.length && !p.outcome
-        && !p.deliveryFailed && !p.deliveryUncertain && !p.bootstrapUncertain) return false;
-      return !dismissed.has(setupReceiptKey(p));
-    });
+  return threadSetupHistory(proposals, origin).filter((p) => {
+    const { projectKey } = p.plan;
+    const replaced = requested.has(projectKey);
+    requested.add(projectKey);
+    if (!setupSettled(p)) return true;
+    if (replaced && (p.status === "denied" || p.status === "expired") && !p.applied
+      && !p.approvedGrants.length && !p.outcome
+      && !p.deliveryFailed && !p.deliveryUncertain && !p.bootstrapUncertain) return false;
+    return !dismissed.has(setupReceiptKey(p));
+  });
 }
 
-function read(): string[] {
-  try {
-    const parsed: unknown = JSON.parse(window.localStorage.getItem(STORAGE_KEY) ?? "[]");
-    return Array.isArray(parsed) ? parsed.filter((entry): entry is string => typeof entry === "string").slice(-MAX_KEYS) : [];
-  } catch {
-    return [];
-  }
+export function setupProjectName({ plan }: Pick<SetupProposal, "plan">) {
+  const path = plan.projectKey.replace(/^directory:/, "");
+  return path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
 }
 
-/** Dismissal belongs to this viewer. It never reaches the owner or changes the proposal. */
+/** Reasons the owner fills in when the operator gives none. The status already says this. */
+const DEFAULT_REASONS = new Set(["Denied by operator.", "Closed by operator."]);
+
+export function setupOperatorReason({ reason }: Pick<SetupProposal, "reason">) {
+  return reason && !DEFAULT_REASONS.has(reason) ? reason : undefined;
+}
+
+/** Refusing what was left never undoes what the operator approved before. */
+export function setupKeptSummary({ applied }: Pick<SetupProposal, "applied">) {
+  if (!applied) return undefined;
+  const count = applied.grants.length;
+  return count === 1 ? "The change you approved earlier was kept."
+    : count ? `The ${count} changes you approved earlier were kept.`
+      : "Changes you approved earlier were kept.";
+}
+
 export function useDismissedSetupReceipts() {
-  const [dismissed, setDismissed] = useState<ReadonlySet<string>>(() => new Set(read()));
-  useEffect(() => {
-    const sync = () => setDismissed(new Set(read()));
-    window.addEventListener(CHANGE_EVENT, sync);
-    window.addEventListener("storage", sync);
-    return () => {
-      window.removeEventListener(CHANGE_EVENT, sync);
-      window.removeEventListener("storage", sync);
-    };
-  }, []);
-  const dismiss = useCallback((key: string) => {
-    const next = [...read().filter((entry) => entry !== key), key].slice(-MAX_KEYS);
-    setDismissed((prev) => new Set(prev).add(key));
-    try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-      window.dispatchEvent(new CustomEvent(CHANGE_EVENT));
-    } catch {
-      // Without storage the receipt stays dismissed until this view remounts.
-    }
-  }, []);
-  return { dismissed, dismiss };
+  return useDismissedReceipts("pwragent.setup.dismissedReceipts");
 }

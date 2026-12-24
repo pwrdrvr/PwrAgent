@@ -7,6 +7,7 @@ import { createSetupProposalService } from "@pwragent/owner-core/setup-proposal-
 import type { FactorySetupSpending, SetupProposal } from "@pwragent/shared/setup-proposal";
 import { SetupProposalStore } from "@pwragent/sqlite-storage/setup-proposal-store";
 import { StateDb } from "@pwragent/sqlite-storage/state-db";
+import { ThreadTodoStore } from "@pwragent/sqlite-storage/thread-todo-store";
 import { launchElectronApp } from "./fixtures/electron-app";
 import type { Locator } from "@playwright/test";
 import { expect, test } from "./fixtures/electron-test";
@@ -55,10 +56,52 @@ function writeRemainder(store: SetupProposalStore, proposal: SetupProposal) {
   })).toBe(true);
 }
 
+const saved = {
+  grants: ["pr_late", "route_jev", "open_ready_pr", "repair_push"] as SetupProposal["approvedGrants"],
+  readback: [{ setting: "workflowId", value: "pr-late" }, { setting: "openPrAuthority", value: "auto_ready" }],
+};
+
+/**
+ * What 1.6.35 and earlier left behind: version 3 saved four changes and is only in the archive, the refused
+ * version 7 does not mention it, and the Setup Agent it created is listed as a finished task. A long to-do
+ * card is open over the transcript.
+ */
+function writeLegacyRefusal(db: StateDb, store: SetupProposalStore, proposal: SetupProposal) {
+  const record = store.get(proposal.id)!;
+  const agent = { backend: "codex", threadId: "01a00000-0000-7000-8000-000000000001", name: "Setup Agent" } as const;
+  const past: SetupProposal = {
+    ...proposal, version: 3, status: "partial", approvedGrants: saved.grants, readbackAt: proposal.createdAt,
+    outcome: { status: "partial", readback: saved.readback, remaining: [{ grant: "semi_auto", reason: "Choose a review model" }] },
+  };
+  db.raw.prepare("INSERT INTO setup_result_history(id, version, payload) VALUES (?, 3, ?)").run(proposal.id, JSON.stringify(past));
+  const { proposal: _, ...rest } = record;
+  const refused: SetupProposal = {
+    ...proposal, version: 7, status: "denied", reason: "Denied by operator.", agent,
+    plan: {
+      ...proposal.plan, requiredGrants: ["semi_auto"], prerequisites: [],
+      changes: [{ grant: "semi_auto", setting: "decisionPolicy.mode", before: "observe", after: "semi_auto" }],
+    },
+  };
+  expect(store.write({ ...rest, sequence: record.sequence + 1, proposal: refused })).toBe(true);
+  const now = Date.now();
+  const child = { backend: agent.backend, threadId: agent.threadId };
+  db.raw.prepare("INSERT INTO task_edges(id, parent_backend, parent_thread, backend, thread, metadata) VALUES (?, ?, ?, ?, ?, ?)")
+    .run(JSON.stringify([child.backend, child.threadId, null]), "codex", "thread-smoke", child.backend, child.threadId, JSON.stringify({
+      child, parent: { backend: "codex", threadId: "thread-smoke", turnId: "setup" }, roleSlug: "setup-agent", roleName: "Setup Agent",
+      agentMode: "isolated", title: "Setup Agent", startedAt: now, finishedAt: now, status: "completed",
+    }));
+  new ThreadTodoStore(db).insert({
+    id: "long-card", backend: "codex", threadId: "thread-smoke", kind: "handoff", title: "Choose the models each workflow step runs on",
+    detail: "The last step is held until an investigation, a review and a repair model are set. ".repeat(4),
+    action: { type: "start_thread", title: "Model selection", prompt: "Compare the models. ".repeat(60), workMode: "worktree" },
+    now,
+  });
+}
+
 function launchProposal(
   status?: typeof previews[number] | "denied",
   flags?: typeof uncertain[keyof typeof uncertain],
-  scenario?: "blocked" | "remainder",
+  scenario?: "blocked" | "remainder" | "legacy",
   windowSize = { width: 1440, height: capture ? 2250 : 940 },
   spending?: FactorySetupSpending,
 ) {
@@ -118,6 +161,7 @@ function launchProposal(
         const proposal = await service.requester.request(caller, "directory:/fixture");
         if (!status) {
           if (scenario === "remainder") writeRemainder(store, proposal);
+          else if (scenario === "legacy") writeLegacyRefusal(db, store, proposal);
           else service.requester.recordRefusal?.(caller, proposal.id);
           return;
         }
@@ -403,7 +447,7 @@ test("close the blocked remainder by keyboard in a small window and give the spa
     const details = card.getByRole("button", { name: "Details" });
     await expect(details).toBeFocused();
     await expect(details).toHaveAttribute("aria-expanded", "false");
-    await expect(card).toContainText("Changes applied in v3 stay in effect.");
+    await expect(card).toContainText("The 4 changes you approved earlier were kept.");
     if (capture) await window.screenshot({ path: path.join(capture, "small-closed.png") });
     // The replay cannot run the turn that reports the result, so a failed turn
     // joins the transcript. Measure with it there: it takes space from Reply.
@@ -452,6 +496,58 @@ test("close the blocked remainder by keyboard in a small window and give the spa
     // Expanding and dismissing stay in this window. The owner keeps the same record and settings.
     expect(storedDecisions(app.homeRoot)).toEqual(settled);
     expect(setupEffects(app.homeRoot)).toEqual(before);
+  } finally {
+    await app.close();
+  }
+});
+
+test("dismiss a legacy refusal under an open to-do card for good, and find it again in Details", async () => {
+  const app = await launchProposal(undefined, undefined, "legacy", { width: 1280, height: 620 });
+  try {
+    const { window } = app;
+    const card = window.getByRole("article", { name: "Setup proposal" });
+    const deck = window.locator(".thread-todo-card");
+    await expect(window.getByText("The replay harness is live.")).toBeVisible();
+    await expect(deck).toBeVisible();
+    await expect(card).toBeVisible();
+    if (capture) await window.screenshot({ path: path.join(capture, "legacy-thread.png"), animations: "disabled" });
+    // Version 3 saved four changes, whatever version 7 says about itself.
+    await expect(card.getByRole("status")).toHaveText("Rest denied");
+    await expect(card).toContainText("The 4 changes you approved earlier were kept.");
+    await expect(card).not.toContainText("No changes made");
+    // One setup, one receipt: the Agent it created is not also a finished delegation.
+    await expect(window.getByRole("region", { name: "Delegations" })).toHaveCount(0);
+    const settled = storedDecisions(app.homeRoot);
+    const over = async () => {
+      const [above, below] = [await deck.boundingBox(), await card.boundingBox()];
+      return above!.y + above!.height - below!.y;
+    };
+    for (const height of [620, 520]) {
+      await window.setViewportSize({ width: 1280, height });
+      await expect.poll(over).toBeLessThanOrEqual(1);
+    }
+    await card.getByRole("button", { name: "Dismiss setup proposal" }).click({ timeout: 5_000 });
+    await expect(card).toHaveCount(0);
+    await expect(window.getByRole("textbox", { name: "Reply", exact: true })).toBeFocused();
+    if (capture) await window.screenshot({ path: path.join(capture, "legacy-dismissed.png"), animations: "disabled" });
+
+    await window.reload();
+    await expect(window.getByText("The replay harness is live.")).toBeVisible();
+    await expect(deck).toBeVisible();
+    await expect(card).toHaveCount(0);
+    await expect(window.getByRole("region", { name: "Delegations" })).toHaveCount(0);
+
+    await window.setViewportSize({ width: 1280, height: 900 });
+    const history = window.getByRole("region", { name: "Setup and delegation history" });
+    if (!await history.isVisible()) await window.getByRole("tab", { name: "Details" }).click();
+    await history.getByRole("button", { name: /Setup and delegations/ }).click();
+    await expect(history.getByRole("listitem")).toHaveCount(2);
+    await expect(history.getByRole("button", { name: "Open worker: Setup Agent" })).toBeEnabled();
+    if (capture) await window.screenshot({ path: path.join(capture, "legacy-history.png"), animations: "disabled" });
+    await history.getByRole("button", { name: /^Show in thread: Setup/ }).click();
+    await expect(card).toContainText("The 4 changes you approved earlier were kept.");
+    // Hiding and showing stay in this window.
+    expect(storedDecisions(app.homeRoot)).toEqual(settled);
   } finally {
     await app.close();
   }

@@ -50,6 +50,11 @@ export class SetupProposalStore implements SetupStore {
     return typeof payload === "string" ? JSON.parse(payload) as SetupProposal : undefined;
   }
 
+  history(id: string, from: number, before: number) {
+    return (this.db.raw.prepare(`SELECT payload FROM setup_result_history
+      WHERE id = ? AND version >= ? AND version < ? ORDER BY version`).pluck().all(id, from, before) as string[]).map(payload => JSON.parse(payload) as SetupProposal);
+  }
+
   latest(origin: SetupThread, project: string, turnId?: string) {
     return decode(this.db.raw.prepare(`SELECT payload FROM setup_proposals WHERE origin = ? AND project = ?
       AND (turn IS ? OR status IN ('pending','blocked','applying')) ORDER BY created DESC, rowid DESC LIMIT 1`)

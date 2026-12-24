@@ -367,7 +367,7 @@ it("excludes roles from other projects in Thread Info Delegate form and renders 
   fireEvent.click(within(delegations).getByRole("button", { name: "Result in conversation" }));
   expect(onJumpToResult).toHaveBeenCalledWith(expect.objectContaining({ id: "req-1" }));
 
-  fireEvent.click(within(delegations).getByRole("button", { name: /Triage unfinished work/ }));
+  fireEvent.click(within(delegations).getByRole("button", { name: /^Triage unfinished work/ }));
   fireEvent.click(within(delegations).getByRole("button", { name: "Open Chief of Staff worker" }));
   expect(onOpenWorker).toHaveBeenCalledWith({ backend: "codex", threadId: "worker-chief-1", turnId: "turn-1" });
 

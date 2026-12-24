@@ -9,7 +9,10 @@ import { SELF_APPROVAL_WARNING, useSetupProposals } from "../../lib/useSetupProp
 import { PendingSpinner } from "../PendingSpinner";
 import { PersonaWarning } from "./PersonaLabels";
 import { type OpenSetupSettings, SetupInputs, useSetupRemedies } from "./SetupRemedies";
-import { setupReceiptKey, setupSettled, threadSetupRows, useDismissedSetupReceipts } from "./setup-receipts";
+import { DISMISS_TOOLTIP } from "./dismissed-receipts";
+import {
+  setupKeptSummary, setupOperatorReason, setupProjectName, setupReceiptKey, setupSettled, threadSetupRows, useDismissedSetupReceipts,
+} from "./setup-receipts";
 import { SetupSpendingSection, useSetupSpending } from "./SetupSpendingSection";
 import "./personas.css";
 
@@ -22,11 +25,16 @@ export type PanelProps = {
   ) => void;
 };
 
-const labels = {
+export const setupStatusLabels = {
   pending: "Pending", applying: "Applying…", applied: "Applied", partial: "Partial",
   denied: "Denied", stale: "Stale", expired: "Expired", failed: "Failed", blocked: "Missing prerequisite",
   closed: "Closed", needs_input: "Needs input",
 };
+
+/** An earlier approval stands, so a refusal covers only what was left. */
+export function setupStatusLabel(status: keyof typeof setupStatusLabels, kept?: SetupProposal["applied"]) {
+  return status === "denied" && kept ? "Rest denied" : setupStatusLabels[status];
+}
 
 const optInLabels: Partial<Record<FactorySetupGrant, string>> = {
   auto_merge_low: "Merge low-risk PRs automatically",
@@ -39,13 +47,14 @@ function valueText(value: unknown) {
 /** Viewer-local presentation. None of it reaches the owner. */
 type Receipt = { expanded: boolean; onToggle: () => void; onDismiss?: () => void };
 
-export function SetupProposalCard({ proposal, busy, error, decide, receipt, onOpenSettings, onOpenThread }: {
+export function SetupProposalCard({ proposal, busy, error, decide, receipt, onOpenSettings, onOpenThread, onOpenAgent }: {
   proposal: SetupProposal;
   busy: boolean;
   error?: string;
   decide?: (input: SetupProposalDecision) => void | Promise<void>;
   receipt?: Receipt;
   onOpenSettings?: OpenSetupSettings;
+  onOpenAgent?: (agent: TaskThread) => void;
 } & Partial<PanelProps>) {
   const { plan, origin, agent, id, version, expiresAt, outcome } = proposal;
   const [reason, setReason] = useState("");
@@ -59,7 +68,7 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, onOp
   const unconfirmedAgent = !agent && proposal.bootstrapUncertain;
   const pending = status === "pending" || status === "blocked";
   const projectPath = plan.projectKey.replace(/^directory:/, "");
-  const projectName = projectPath.split(/[\\/]/).filter(Boolean).at(-1) ?? projectPath;
+  const projectName = setupProjectName(proposal);
   const scope = [projectPath, plan.instanceLabel || plan.instanceId, id].join("\n");
   const blocked = new Map<FactorySetupGrant, Set<string>>();
   for (const { grant, reason } of plan.prerequisites) {
@@ -140,14 +149,15 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, onOp
     if (failures.has(change.grant)) settings.add(change.setting);
   }
   const collapsed = receipt !== undefined && !receipt.expanded;
+  const operatorReason = setupOperatorReason(proposal);
   const summary = [
-    status === "denied" && proposal.reason,
+    status === "denied" && operatorReason,
     status === "denied" && !proposal.dismissedFrom && !readback.length && !kept && "No changes made.",
-    status === "expired" && !proposal.approvedGrants.length && "Nothing was applied.",
+    status === "expired" && !proposal.approvedGrants.length && !kept && "Nothing was applied.",
     status === "stale" && "Settings changed since this was proposed.",
     (status === "applied" || status === "partial") && "Approved changes are in effect.",
     status === "partial" && remaining.length > 0 && "Some settings weren’t applied.",
-    kept && "Changes applied in v" + kept.version + " stay in effect.",
+    setupKeptSummary(proposal),
   ].filter(Boolean).join(" · ");
   const failure = status === "failed" && <PersonaWarning>Couldn’t apply: {failureMessage}</PersonaWarning>;
   const warnings = <>
@@ -172,15 +182,15 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, onOp
     <article className="transcript-request persona-card" aria-label="Setup proposal"
       data-kind="setup-proposal" data-status={displayStatus} data-collapsed={collapsed || undefined} tabIndex={-1}>
       <header className="persona-row">
-        <strong>Setup proposal · {collapsed ? projectName : "Configure PwrAgent on this machine"}</strong>
-        {version > 1 && <span className="chip">v{version}</span>}
+        <strong>{collapsed ? "Setup · " + projectName : "Setup proposal · Configure PwrAgent on this machine"}</strong>
+        {version > 1 && !collapsed && <span className="chip">v{version}</span>}
         <span className="persona-row" role="status">{status === "applying" && <PendingSpinner pairing="paired" />}
-          {labels[displayStatus]}
+          {setupStatusLabel(displayStatus, kept)}
         </span>
         {receipt && <button type="button" className="button button--ghost" data-setup-toggle aria-expanded={receipt.expanded}
           onClick={receipt.onToggle}>Details</button>}
-        {receipt?.onDismiss && <button type="button" className="button button--ghost persona-icon-button"
-          aria-label="Dismiss setup proposal" onClick={receipt.onDismiss}><CloseIcon size={14} /></button>}
+        {receipt?.onDismiss && <button type="button" className="button button--ghost persona-icon-button tooltip-target"
+          data-tooltip={DISMISS_TOOLTIP} aria-label="Dismiss setup proposal" onClick={receipt.onDismiss}><CloseIcon size={14} /></button>}
       </header>
       {collapsed ? <div className="persona-receipt">
         {summary && <div>{summary}</div>}
@@ -232,7 +242,8 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, onOp
       </footer>
       <div className="persona-body">
         {status === "denied" && <div>
-          {[proposal.reason, !proposal.dismissedFrom && !readback.length && "No changes made."].filter(Boolean).join(" · ")}
+          {[operatorReason, setupKeptSummary(proposal) ?? (!proposal.dismissedFrom && !readback.length && "No changes made.")]
+            .filter(Boolean).join(" · ")}
         </div>}
         {status === "stale" && <div>Settings changed since this was proposed.</div>}
         {warnings}
@@ -245,6 +256,9 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, onOp
           : status === "denied" || status === "expired" || needsInput ? "New Setup Agent (not created)"
             : replacedAgent ? "New Setup Agent (replaces the current one if you approve)"
               : "New Setup Agent (created if you approve)"}</div>
+        {receipt && agent && onOpenAgent && <div className="persona-row">
+          <button type="button" className="button button--secondary" onClick={() => onOpenAgent(agent)}>Open {agent.name}</button>
+        </div>}
         <div className="persona-row">
           <span className="tooltip-target" data-tooltip={scope} data-tooltip-format="identifier">{projectName}</span>
           {plan.repositoryKey && <span className="persona-repository">{plan.repositoryKey}</span>}
@@ -317,9 +331,11 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, onOp
   );
 }
 
-type ThreadProps = { onOpenSettings?: OpenSetupSettings; onFocusComposer?: () => void };
+type ThreadProps = {
+  onOpenSettings?: OpenSetupSettings; onFocusComposer?: () => void; onOpenAgent?: (agent: TaskThread) => void;
+};
 
-function SetupList({ origin, onOpenThread, onOpenSettings, onFocusComposer }: {
+function SetupList({ origin, onOpenThread, onOpenSettings, onOpenAgent, onFocusComposer }: {
   origin?: TaskThread;
 } & Partial<PanelProps> & ThreadProps) {
   const { store, state, operator } = useSetupProposals();
@@ -384,7 +400,7 @@ function SetupList({ origin, onOpenThread, onOpenSettings, onFocusComposer }: {
       {rows?.map((proposal) => (
         <div key={proposal.id} data-setup-id={proposal.id} onFocus={(event) => track(proposal.id, event)} onBlur={release}>
           <SetupProposalCard key={proposal.version} proposal={proposal}
-            onOpenThread={onOpenThread} onOpenSettings={onOpenSettings} receipt={receipt(proposal)}
+            onOpenThread={onOpenThread} onOpenSettings={onOpenSettings} onOpenAgent={onOpenAgent} receipt={receipt(proposal)}
             busy={state.busy.has(proposal.id) || Boolean(state.error)}
             error={state.errors.get(proposal.id)} decide={operator ? store.decide : undefined} />
         </div>
@@ -400,7 +416,8 @@ type ThreadSetupProps = { origin: TaskThread } & ThreadProps;
 export const ThreadSetup = memo(function ThreadSetup(props: ThreadSetupProps) {
   return <SetupList {...props} />;
 }, (prev, next) => prev.origin.backend === next.origin.backend && prev.origin.threadId === next.origin.threadId
-  && prev.onOpenSettings === next.onOpenSettings && prev.onFocusComposer === next.onFocusComposer);
+  && prev.onOpenSettings === next.onOpenSettings && prev.onOpenAgent === next.onOpenAgent
+  && prev.onFocusComposer === next.onFocusComposer);
 
 export function ApprovalsPanel(props: PanelProps) {
   return <SetupList {...props} />;
