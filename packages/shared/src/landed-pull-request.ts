@@ -148,8 +148,18 @@ export function resolveLandedPullRequest(
   let best: LandedCandidate | undefined;
   for (const pr of prs) {
     if (!isMergedPullRequest(pr)) continue;
+    const prBaseBranch = normalizeBranchName(pr.baseRefName);
+    const prHeadBranch = normalizeBranchName(pr.headRefName);
+    // After a fast-forward merge, the base branch itself points at `pr.headSha`.
+    // Checking out the base branch must not label it as the merged feature PR.
+    if (branch && prBaseBranch && prBaseBranch === branch && prHeadBranch !== branch) {
+      continue;
+    }
     let matchRank = 0;
     const prHeadSha = normalizeCommitSha(pr.headSha);
+    const hasKnownPrCommit = Boolean(
+      prHeadSha || pr.commitShas?.some((sha) => normalizeCommitSha(sha) !== undefined),
+    );
     if (headCommit && prHeadSha === headCommit) {
       matchRank = 3;
     } else if (
@@ -158,10 +168,11 @@ export function resolveLandedPullRequest(
     ) {
       matchRank = 2;
     } else if (
-      git.baseAheadCommitCount === 0
+      (!headCommit || !hasKnownPrCommit)
+      && git.baseAheadCommitCount === 0
       && (git.unpushedCommits ?? 0) === 0
       && branch !== undefined
-      && normalizeBranchName(pr.headRefName) === branch
+      && prHeadBranch === branch
       && prMatchesBaseRepository(pr, effectiveRepository)
     ) {
       // Fallback for regular/fast-forward merges when `headCommit` or

@@ -15,6 +15,7 @@ import { GitWorkingStateService } from "../app-server/git-working-state-service"
 import { PrStatusRegistry } from "../pr-status/pr-status-registry";
 import { readCommitPushPlan, type ThreadGitRunner } from "../app-server/thread-git-actions";
 import { mergedPrCommitShas, publishedPrCommitShas } from "../../shared/pull-request-publication";
+import { threadPromptContext } from "../saved-prompts/prompt-context-tokens";
 import { createSimulatedClock, drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 
 function shaFor(id: number): string {
@@ -469,5 +470,70 @@ describe("landed pull request DST, MBT, and scaling audit", () => {
     const targetSha = shaFor(50_777);
     const hits = [...registry.atHead(targetSha)];
     expect(hits.map((pr) => pr.number)).toEqual([777]);
+  });
+
+  it("uses canonicalized merged PR status in threadPromptContext over stale overlay.prs", () => {
+    const headSha = shaFor(303);
+    const staleOpenOverlayPr = makePr({
+      number: 114,
+      branch: "feat/squashed",
+      headSha,
+      lifecycleState: "open",
+    });
+    const canonicalMergedPr = makePr({
+      number: 114,
+      branch: "feat/squashed",
+      headSha,
+      lifecycleState: "merged",
+    });
+    const thread = {
+      id: "t-1",
+      source: "codex" as const,
+      title: "Prompt context",
+      linkedDirectories: [{
+        id: "/repo",
+        label: "dormer",
+        path: "/repo",
+        kind: "worktree" as const,
+        worktreePath: "/repo/wt",
+        gitBranch: "feat/squashed",
+        repositoryKey: "github.com/pwrdrvr/dormer",
+      }],
+      gitWorkingState: {
+        dirtyFiles: 0,
+        dirtyAdditions: 0,
+        dirtyDeletions: 0,
+        untrackedFiles: 0,
+        unpushedCommits: 0,
+        headCommit: headSha,
+        baseBranch: "main",
+        baseAheadCommitCount: 4,
+        baseBehindCommitCount: 6,
+        baseDiffFiles: 49,
+        baseDiffAdditions: 4604,
+        baseDiffDeletions: 530,
+      },
+    };
+    const overlay = {
+      prs: [staleOpenOverlayPr],
+      extraLinkedDirectories: [],
+    };
+    // Both explicit canonicalPrs and single canonical pr override stale overlay.prs.
+    const withCanonicalList = threadPromptContext(
+      "t-1",
+      thread as never,
+      overlay as never,
+      canonicalMergedPr,
+      [canonicalMergedPr],
+    );
+    expect(withCanonicalList.git?.diff_stat).toBe("0 files, +0 -0");
+
+    const withSingleCanonicalPr = threadPromptContext(
+      "t-1",
+      thread as never,
+      overlay as never,
+      canonicalMergedPr,
+    );
+    expect(withSingleCanonicalPr.git?.diff_stat).toBe("0 files, +0 -0");
   });
 });

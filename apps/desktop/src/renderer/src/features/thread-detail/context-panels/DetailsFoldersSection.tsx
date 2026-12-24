@@ -454,14 +454,17 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
     () => buildLocalBranchPickerOptions(branch, branchGitStatus ? { gitStatus: branchGitStatus } : undefined),
     [branch, branchGitStatus],
   );
+  const landedBranch = onPrimary
+    ? (props.thread.observedGitBranch?.trim() || branch)
+    : branch;
   const landedPr = useMemo(
     () => resolveLandedPullRequest({
       prs: targetPrs,
       gitWorkingState: workingState,
-      branch,
+      branch: landedBranch,
       repositoryKey: gitTarget?.repositoryKey ?? props.thread.primaryGitRepository,
     }),
-    [branch, gitTarget?.repositoryKey, props.thread.primaryGitRepository, targetPrs, workingState],
+    [gitTarget?.repositoryKey, landedBranch, props.thread.primaryGitRepository, targetPrs, workingState],
   );
   // The owner's dirtyFiles already counts untracked files.
   const changedFiles = workingState?.dirtyFiles ?? 0;

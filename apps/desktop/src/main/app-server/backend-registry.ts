@@ -2332,7 +2332,13 @@ export class DesktopBackendRegistry {
           openPrBaseHints: openPrBaseHints(attached),
         }).catch(() => undefined)
       : undefined;
-    const context = threadPromptContext(threadId, thread && live ? { ...thread, gitWorkingState: live } : thread, overlay, attached[0]);
+    const context = threadPromptContext(
+      threadId,
+      thread && live ? { ...thread, gitWorkingState: live } : thread,
+      overlay,
+      attached[0],
+      attached,
+    );
     const project = thread?.projectKey ?? directory?.path;
     if (preview && thread && project) {
       const key = project.startsWith("directory:") ? project : "directory:" + project;

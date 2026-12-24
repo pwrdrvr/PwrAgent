@@ -416,4 +416,45 @@ describe("DetailsFoldersSection", () => {
     expect(screen.getByRole("button", { name: /Changes/ })).not.toHaveTextContent("merged");
     expect(screen.getByRole("button", { name: /Commit & push/ })).toBeVisible();
   });
+
+  it("uses observedGitBranch on primary checkout so an open PR on the switched branch blocks merged state", () => {
+    const headSha = "66edff9d60c12e26d95e67ac71b9136fa5ce6865";
+    const mergedPr = {
+      provider: "github.com", org: "pwrdrvr", repo: "dormer", number: 114,
+      headRefName: "feat/old-merged", baseRefName: "main", headSha,
+      url: "https://github.com/pwrdrvr/dormer/pull/114",
+      state: "passing" as const, checkState: "passing" as const, lifecycleState: "merged" as const,
+    };
+    const openOnObservedBranch = {
+      provider: "github.com", org: "pwrdrvr", repo: "dormer", number: 120,
+      headRefName: "feat/new-open", baseRefName: "main", headSha: "9".repeat(40),
+      url: "https://github.com/pwrdrvr/dormer/pull/120",
+      state: "pending" as const, checkState: "pending" as const, lifecycleState: "open" as const,
+    };
+    render(<DetailsFoldersSection
+      desktopApi={{
+        readThreadCommitPushPlan: vi.fn(),
+        draftThreadCommitMessage: vi.fn(),
+        commitAndPushThread: vi.fn(),
+      }}
+      onShowChanges={() => undefined}
+      thread={{
+        ...childThread,
+        gitBranch: "feat/old-merged",
+        observedGitBranch: "feat/new-open",
+        linkedDirectories: [{ ...sharedCheckout, gitBranch: "feat/old-merged" }],
+        prs: [mergedPr, openOnObservedBranch],
+        gitWorkingState: {
+          dirtyFiles: 0, dirtyAdditions: 0, dirtyDeletions: 0, untrackedFiles: 0, unpushedCommits: 2,
+          headCommit: headSha, baseBranch: "main", baseRepository: "github.com/pwrdrvr/dormer",
+          baseAheadCommitCount: 2, baseBehindCommitCount: 0,
+        },
+      }}
+      hideTooltip={() => undefined} showTooltip={() => undefined}
+    />);
+
+    expect(screen.getByRole("button", { name: /Changes/ })).toHaveTextContent("2 ahead");
+    expect(screen.getByRole("button", { name: /Changes/ })).not.toHaveTextContent("merged");
+    expect(screen.getByRole("button", { name: /Push/ })).toBeVisible();
+  });
 });

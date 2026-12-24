@@ -251,6 +251,61 @@ describe("resolveLandedPullRequest", () => {
     })).toBeUndefined();
   });
 
+  it("does not fall back to branch matching when both headCommit and pr.headSha are known and differ", () => {
+    const mergedSha = "a".repeat(40);
+    const resetToOlderMainSha = "b".repeat(40);
+    const merged = makePr({
+      number: 51,
+      headRefName: "feat/reset-to-main",
+      baseRefName: "main",
+      headSha: mergedSha,
+      commitShas: [mergedSha],
+    });
+    expect(resolveLandedPullRequest({
+      prs: [merged],
+      gitWorkingState: {
+        headCommit: resetToOlderMainSha,
+        baseAheadCommitCount: 0,
+        unpushedCommits: 0,
+        baseRepository: "github.com/pwrdrvr/dormer",
+      },
+      branch: "feat/reset-to-main",
+    })).toBeUndefined();
+  });
+
+  it("does not treat the base branch itself as a merged feature PR after a fast-forward merge", () => {
+    const ffHeadSha = "c".repeat(40);
+    const merged = makePr({
+      number: 52,
+      headRefName: "feat/ff-merged",
+      baseRefName: "main",
+      headSha: ffHeadSha,
+      commitShas: [ffHeadSha],
+    });
+    // Checked out on `main` at the exact fast-forward commit: must NOT read as merged PR #52.
+    expect(resolveLandedPullRequest({
+      prs: [merged],
+      gitWorkingState: {
+        headCommit: ffHeadSha,
+        baseAheadCommitCount: 0,
+        unpushedCommits: 0,
+        baseRepository: "github.com/pwrdrvr/dormer",
+      },
+      branch: "main",
+    })).toBeUndefined();
+    // Checked out on the feature branch itself: DOES read as merged PR #52.
+    expect(resolveLandedPullRequest({
+      prs: [merged],
+      gitWorkingState: {
+        headCommit: ffHeadSha,
+        baseAheadCommitCount: 0,
+        unpushedCommits: 0,
+        baseRepository: "github.com/pwrdrvr/dormer",
+      },
+      branch: "feat/ff-merged",
+    })).toBe(merged);
+  });
+
   it("keeps navigation git filter kinds and counts in sync for landed merged PRs", () => {
     const headSha = "a".repeat(40);
     const pr = makePr({ number: 7, headRefName: "feat/squashed", headSha });

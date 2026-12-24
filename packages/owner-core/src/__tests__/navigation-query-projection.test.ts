@@ -745,4 +745,57 @@ describe("Lens split by root pin", () => {
     expect(lens("pinned", "thread t4").entries).toEqual([]);
     expect(lens("pinned", "thread t4").collectionSize).toBe(0);
   });
+
+  it("does not count or filter a landed merged PR as unpushed in Star Map projection", () => {
+    const headSha = "66edff9d60c12e26d95e67ac71b9136fa5ce6865";
+    const landedThread = thread("t-landed", {
+      gitBranch: "feat/squashed",
+      prs: [{
+        provider: "github.com",
+        org: "pwrdrvr",
+        repo: "dormer",
+        number: 114,
+        headRefName: "feat/squashed",
+        baseRefName: "main",
+        headSha,
+        commitShas: [headSha],
+        state: "passing",
+        checkState: "passing",
+        lifecycleState: "merged",
+        url: "https://github.com/pwrdrvr/dormer/pull/114",
+      }],
+      gitWorkingState: {
+        dirtyFiles: 0,
+        dirtyAdditions: 0,
+        dirtyDeletions: 0,
+        untrackedFiles: 0,
+        unpushedCommits: 4,
+        headCommit: headSha,
+        baseBranch: "main",
+        baseAheadCommitCount: 4,
+      },
+    });
+    const unpushedThread = thread("t-unpushed", {
+      gitBranch: "feat/wip",
+      gitWorkingState: {
+        dirtyFiles: 0,
+        dirtyAdditions: 0,
+        dirtyDeletions: 0,
+        untrackedFiles: 0,
+        unpushedCommits: 2,
+        headCommit: "b".repeat(40),
+        baseBranch: "main",
+        baseAheadCommitCount: 2,
+      },
+    });
+    const page = projectNavigationQuery({
+      index: snapshot([landedThread, unpushedThread]),
+      request: request({
+        kind: "star-map",
+        filters: { unpushed: "include" },
+      }),
+    });
+    expect(page.entries.map(({ row }) => row.id)).toEqual(["t-unpushed"]);
+    expect(page.facets?.matches.unpushed).toBe(1);
+  });
 });

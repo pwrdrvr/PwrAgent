@@ -35,15 +35,27 @@ export function threadPromptContext(
   thread?: AppServerThreadSummary,
   overlay?: ThreadOverlayState,
   pr?: PrSummary,
+  canonicalPrs?: readonly PrSummary[],
 ): PromptContext {
   const directory = thread?.linkedDirectories[0] ?? overlay?.extraLinkedDirectories[0];
   const git = thread?.gitWorkingState;
   const branch = overlay?.observedGitBranch ?? thread?.observedGitBranch ?? directory?.gitBranch
     ?? overlay?.gitBranch ?? thread?.gitBranch;
+  const prsForLandedCheck = canonicalPrs
+    ?? (pr
+      ? [
+          pr,
+          ...(overlay?.prs ?? []).filter((candidate) =>
+            candidate.url !== pr.url
+            && !(candidate.provider === pr.provider && candidate.org === pr.org
+              && candidate.repo === pr.repo && candidate.number === pr.number)),
+        ]
+      : overlay?.prs);
   const landed = Boolean(git && resolveLandedPullRequest({
-    prs: overlay?.prs ?? (pr ? [pr] : undefined),
+    prs: prsForLandedCheck,
     gitWorkingState: git,
     branch,
+    repositoryKey: directory?.repositoryKey,
   }));
   const diff = git && (!landed && git.baseDiffFiles !== undefined
     ? [git.baseDiffFiles, git.baseDiffAdditions, git.baseDiffDeletions]
