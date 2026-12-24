@@ -932,6 +932,8 @@ The owner authenticates the origin and any delegated caller namespace (preserve 
 
 A transport ACK confirms delivery only. States are `accepted`, `dispatching`, `dispatched`, `completed` and `uncertain`. Only completed carries a terminal outcome (completed, failed or cancelled). Steer acceptance does not complete the running turn. Preserve queueEntryId for queued work, including durable turns, and seven-day turn receipt retention. After disconnect, timeout or ambiguous dispatch, look up the original receipt. Report uncertainty if the effect cannot be established, including missing or expired evidence. Never automatically resubmit a mutation on that basis. A retryable WireError cannot override this rule.
 
+**Replies after an effect.** An owner validates a request strictly before it runs, and refuses an unregistered field. Once the command has run, its reply cannot fail it. The owner projects its local result onto the closed result schema, keeps any unregistered field off the wire and reports the drift locally. If the wire cannot represent a registered value, the receipt keeps its state and outcome and omits the result. The bytes sent always satisfy the closed schema, so §6.3 still applies to every decoder. A requester that receives `ERR_INVALID_REQUEST`, `ERR_ITEM_TOO_LARGE` or `ERR_FRAME_TOO_LARGE` for a dispatch looks up the original receipt once. A matching or unreadable receipt means the command may have run, so report uncertainty, never failure.
+
 | Command family | Required input and owner rule |
 |---|---|
 | `thread.create`, fork, manage | Selected owner, backend and creation options or source ThreadKey. Return the new ThreadKey. Management mask 8. |

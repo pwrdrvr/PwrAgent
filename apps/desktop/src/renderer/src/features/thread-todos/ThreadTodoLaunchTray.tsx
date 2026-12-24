@@ -104,7 +104,7 @@ function ThreadTodoLaunchRow(props: {
     : undefined;
   return (
     <li
-      className={`thread-todo-launches__row is-${launch.phase.replace("_", "-")}${
+      className={`thread-todo-launches__row is-${unconfirmed ? "unconfirmed" : launch.phase.replace("_", "-")}${
         arriving ? " is-arriving" : ""}${props.landing ? " is-landing" : ""}`}
       data-launch-id={launch.id}
     >
