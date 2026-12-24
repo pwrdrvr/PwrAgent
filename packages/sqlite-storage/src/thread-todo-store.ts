@@ -282,6 +282,23 @@ export class ThreadTodoStore implements ThreadTodoStorage {
     return rows.map(rowToThreadTodo);
   }
 
+  /** Every open merge card and PR review/merge offer card, unbounded by list limits. */
+  listOpenPullRequestCards(): ThreadTodo[] {
+    const rows = this.stateDb.raw
+      .prepare(
+        `SELECT 
+  todo_id, backend, thread_id, todo_key, kind, status, title, detail,
+  action_json, cwd, result_json, error, created_at, updated_at, resolved_at,
+  source_project_json, target_project_json, items_json, dependency_id
+ FROM thread_todos
+          WHERE status = 'open'
+            AND (kind = 'merge' OR dependency_id LIKE 'pr-offer:%')
+          ORDER BY created_at DESC, todo_id DESC`,
+      )
+      .all() as ThreadTodoRow[];
+    return rows.map(rowToThreadTodo);
+  }
+
   /** Archiving a thread dismisses its open cards, in one commit. */
   dismissOpenForThread(params: {
     backend: AppServerBackendKind;

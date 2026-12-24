@@ -33,6 +33,7 @@ import type {
   ThreadTodoResolution,
 } from "@pwragent/shared/contracts/thread-todos";
 import { pullRequestMergeMethods } from "@pwragent/shared/pull-request-merge-offer";
+import { resolveLifecycleState } from "@pwragent/shared/pull-request-rollup";
 import {
   describeMergeQueueRemoval,
   describeMergeQueueState,
@@ -816,12 +817,14 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
     todo,
     action?.type === "merge_pull_request" && todo.status === "open" ? action.pullRequest : undefined,
   );
+  const mergePrLifecycle = mergePullRequest ? resolveLifecycleState(mergePullRequest) : undefined;
+  const mergePrTerminal = mergePrLifecycle === "merged" || mergePrLifecycle === "closed";
   const mergeQueue = mergePullRequest?.mergeQueue && mergePullRequest.mergeQueue.state !== "merged_by_queue"
-    && mergePullRequest.lifecycleState !== "merged" && mergePullRequest.lifecycleState !== "closed"
+    && !mergePrTerminal
     ? mergePullRequest.mergeQueue
     : undefined;
   const mergeHeld = blockingMergeHolds.length > 0;
-  const mergeConfirmationUnavailable = mergeHeld || mergePullRequest?.viewerCanMerge === false;
+  const mergeConfirmationUnavailable = mergeHeld || mergePrTerminal || mergePullRequest?.viewerCanMerge === false;
   useEffect(() => {
     if (mergeConfirmationUnavailable) setConfirmingMerge(undefined);
   }, [mergeConfirmationUnavailable]);
@@ -1110,6 +1113,16 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
           </>
         );
       case "merge_pull_request": {
+        if (mergePrTerminal) {
+          return (
+            <>
+              {done}
+              <span role="status" className="thread-todo-card__hint">
+                {mergePrLifecycle === "merged" ? "Pull request already merged" : "Pull request closed"}
+              </span>
+            </>
+          );
+        }
         if (mergePullRequest?.viewerCanMerge === false) {
           return (
             <>

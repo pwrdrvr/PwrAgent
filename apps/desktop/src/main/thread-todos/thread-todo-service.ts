@@ -54,6 +54,16 @@ import {
   threadTodoSteps,
 } from "@pwragent/shared/contracts/thread-todos";
 import { PR_OFFER_RETIRE_RESULTS } from "../pr-status/pr-review-readiness";
+import {
+  OpenPullRequestCardIndex,
+  extractPullRequestCardIdentity,
+  terminalPullRequestDismissResult,
+  terminalPullRequestRefusalMessage,
+  type TerminalPullRequestCardMatch,
+  type TerminalPullRequestLifecycle,
+  type TerminalPullRequestLookup,
+  type TerminalPullRequestObservation,
+} from "./terminal-pr-merge-todos";
 import type { ThreadTodoStorage } from "@pwragent/owner-core/thread-todo-storage";
 import {
   THREAD_TODO_PLAN_DETAIL,
@@ -314,6 +324,9 @@ export class ThreadTodoService {
   private readonly now: () => number;
   private readonly newId: () => string;
   private readonly running = new Set<string>();
+  private prCardIndexLoaded = false;
+  private readonly openPrCards = new OpenPullRequestCardIndex();
+  private terminalPullRequestLookup: TerminalPullRequestLookup | undefined;
   private runners: ThreadTodoActionRunners | undefined;
   private readonly defaultMergeMethod: () => ThreadTodoMergeMethod;
   private onChanged: ((event: ThreadTodosChangedEvent) => void) | undefined;
@@ -362,6 +375,142 @@ export class ThreadTodoService {
   /** Installed by the owner with its forge client; absent, the cards offer Review on GitHub alone. */
   setCiDeploymentReviewer(reviewer: ThreadTodoCiDeploymentReviewer | undefined): void {
     this.ciDeploymentReviewer = reviewer;
+  }
+
+  /**
+   * Installed by the owner's PR status service so merge cards cannot be
+   * created, reopened, or left errored for a pull request already known to be
+   * merged or closed.
+   */
+  setTerminalPullRequestLookup(lookup: TerminalPullRequestLookup | undefined): void {
+    this.terminalPullRequestLookup = lookup;
+  }
+
+  hasOpenPullRequestCards(): boolean {
+    return this.ensureOpenPrCardIndex().size > 0;
+  }
+
+  /**
+   * Dismisses every open merge card and `pr-offer:*` card matching any
+   * terminal (`merged` or `closed`) pull request observation in one SQLite
+   * transaction. Runs in `O(observations)` memory lookups with zero SQLite
+   * reads or writes when no open merge/offer card matches.
+   */
+  dismissForTerminalPullRequests(
+    observations: readonly TerminalPullRequestObservation[],
+    options: {
+      threadHasPullRequest?: (
+        thread: { backend: AppServerBackendKind; threadId: string },
+        observation: TerminalPullRequestObservation,
+      ) => boolean;
+    } = {},
+  ): ThreadTodo[] {
+    if (observations.length === 0) return [];
+    const index = this.ensureOpenPrCardIndex();
+    if (index.size === 0) return [];
+    const matches = index.findMatches(observations, {
+      skipIds: this.running,
+      ...(options.threadHasPullRequest ? { threadHasPullRequest: options.threadHasPullRequest } : {}),
+    });
+    return this.dismissMatchedTerminalPullRequestCards(matches);
+  }
+
+  /**
+   * Reconciles currently open merge and `pr-offer:*` cards against the
+   * installed terminal-PR lookup in `O(openMergeCards)` time and at most one
+   * SQLite commit. Used after bulk cache hydration, overlay seeding, and
+   * repository-rename alias discovery to avoid scanning thousands of PRs.
+   */
+  reconcileOpenPullRequestCardsWithTerminalLookup(): ThreadTodo[] {
+    const lookup = this.terminalPullRequestLookup;
+    if (!lookup) return [];
+    const index = this.ensureOpenPrCardIndex();
+    if (index.size === 0) return [];
+    const matches = new Map<string, TerminalPullRequestCardMatch>();
+    for (const entry of index.values()) {
+      if (this.running.has(entry.id)) continue;
+      const lifecycleState = lookup(entry);
+      if (lifecycleState) {
+        matches.set(entry.id, { lifecycleState, isPrOffer: entry.isPrOffer });
+      }
+    }
+    return this.dismissMatchedTerminalPullRequestCards(matches);
+  }
+
+  private ensureOpenPrCardIndex(): OpenPullRequestCardIndex {
+    if (!this.prCardIndexLoaded) {
+      this.openPrCards.clear();
+      for (const todo of this.store.listOpenPullRequestCards()) {
+        this.openPrCards.sync(todo);
+      }
+      this.prCardIndexLoaded = true;
+    }
+    return this.openPrCards;
+  }
+
+  private syncOpenPrCard(todo: ThreadTodo): void {
+    if (!this.prCardIndexLoaded) return;
+    this.openPrCards.sync(todo);
+  }
+
+  private lookupTerminalForTodo(
+    todo: Pick<ThreadTodo, "backend" | "threadId" | "action" | "dependencyId" | "sourceProject" | "targetProject">,
+  ): TerminalPullRequestLifecycle | undefined {
+    const lookup = this.terminalPullRequestLookup;
+    if (!lookup) return undefined;
+    const identity = extractPullRequestCardIdentity(todo);
+    return identity ? lookup(identity) : undefined;
+  }
+
+  private dismissMatchedTerminalPullRequestCards(
+    matches: ReadonlyMap<string, TerminalPullRequestCardMatch>,
+  ): ThreadTodo[] {
+    if (matches.size === 0) return [];
+    const now = this.now();
+    const dismissed = this.store.transaction(() => {
+      const updated: ThreadTodo[] = [];
+      for (const [id, match] of matches) {
+        if (this.running.has(id)) continue;
+        const current = this.store.get(id);
+        if (!current || current.status !== "open") {
+          this.openPrCards.remove(id);
+          continue;
+        }
+        updated.push(this.store.setStatus({
+          id,
+          status: "dismissed",
+          now,
+          result: { result: terminalPullRequestDismissResult(match.lifecycleState, match.isPrOffer) },
+        }));
+      }
+      return updated;
+    });
+    if (dismissed.length === 0) return [];
+    const notifiedThreads = new Set<string>();
+    for (const todo of dismissed) {
+      this.syncOpenPrCard(todo);
+      const threadKey = JSON.stringify([todo.backend, todo.threadId]);
+      if (notifiedThreads.has(threadKey)) continue;
+      notifiedThreads.add(threadKey);
+      this.emit(todo);
+    }
+    return dismissed;
+  }
+
+  private dismissForKnownTerminalPullRequest(
+    todo: ThreadTodo,
+    lifecycleState: TerminalPullRequestLifecycle,
+  ): ThreadTodo {
+    const isPrOffer = extractPullRequestCardIdentity(todo)?.isPrOffer === true;
+    const dismissed = this.store.setStatus({
+      id: todo.id,
+      status: "dismissed",
+      now: this.now(),
+      result: { result: terminalPullRequestDismissResult(lifecycleState, isPrOffer) },
+    });
+    this.syncOpenPrCard(dismissed);
+    this.emit(dismissed);
+    return dismissed;
   }
 
   setRunners(runners: ThreadTodoActionRunners | undefined): void {
@@ -417,6 +566,18 @@ export class ThreadTodoService {
     // Read and write in one transaction: a re-raise merges into the steps
     // the operator may be ticking from another window at the same moment.
     const result = this.store.transaction((): { todo: ThreadTodo; created: boolean } => {
+      if (action?.type === "merge_pull_request") {
+        const terminal = this.lookupTerminalForTodo({
+          backend,
+          threadId,
+          action,
+          sourceProject,
+          targetProject,
+        });
+        if (terminal) {
+          throw new ThreadTodoError("conflict", terminalPullRequestRefusalMessage(terminal));
+        }
+      }
       const existing = input.key
         ? this.store.findOpenByKey({ backend, threadId, key: input.key })
         : undefined;
@@ -474,6 +635,7 @@ export class ThreadTodoService {
       });
       return { todo, created: true };
     });
+    this.syncOpenPrCard(result.todo);
     this.emit(result.todo, params.draftsOnly);
     return result;
   }
@@ -735,7 +897,17 @@ export class ThreadTodoService {
       }
       // A card whose merge is still running stays the only offer: the next
       // event reconciles again once the run ends.
-      const raise = retiring?.status === "open" && !result.retired ? undefined : params.raise;
+      let raise = retiring?.status === "open" && !result.retired ? undefined : params.raise;
+      if (raise) {
+        const terminal = this.lookupTerminalForTodo({
+          backend: params.backend,
+          threadId: params.threadId,
+          action: raise.action,
+          dependencyId: raise.offerId,
+          sourceProject: raise.sourceProject,
+        });
+        if (terminal) raise = undefined;
+      }
       const earlier = raise ? this.store.findByDependency(raise.offerId) : undefined;
       if (
         raise
@@ -779,6 +951,8 @@ export class ThreadTodoService {
       }
       return result;
     });
+    if (changed.retired) this.syncOpenPrCard(changed.retired);
+    if (changed.raised) this.syncOpenPrCard(changed.raised);
     const todo = changed.raised ?? changed.retired;
     if (todo) this.emit(todo);
     return changed;
@@ -916,17 +1090,28 @@ export class ThreadTodoService {
     if (this.running.has(current.id)) {
       throw new ThreadTodoError("conflict", "This to-do's action is running now.");
     }
-    if (params.status === "open" && current.key) {
-      const conflicting = this.store.findOpenByKey({
-        backend: current.backend,
-        threadId: current.threadId,
-        key: current.key,
-      });
-      if (conflicting) {
-        throw new ThreadTodoError(
-          "conflict",
-          "The thread raised a newer card with the same key. Resolve that one instead.",
-        );
+    if (params.status === "open") {
+      if (current.action?.type === "merge_pull_request" || extractPullRequestCardIdentity(current)?.isPrOffer) {
+        const terminal = this.lookupTerminalForTodo(current);
+        if (terminal) {
+          throw new ThreadTodoError("conflict", terminalPullRequestRefusalMessage(terminal, {
+            operation: "reopen",
+            kind: current.action?.type === "start_review" ? "review" : "merge",
+          }));
+        }
+      }
+      if (current.key) {
+        const conflicting = this.store.findOpenByKey({
+          backend: current.backend,
+          threadId: current.threadId,
+          key: current.key,
+        });
+        if (conflicting) {
+          throw new ThreadTodoError(
+            "conflict",
+            "The thread raised a newer card with the same key. Resolve that one instead.",
+          );
+        }
       }
     }
     const todo = this.store.setStatus({
@@ -937,6 +1122,7 @@ export class ThreadTodoService {
         ? { result: { result: THREAD_TODO_RESOLUTION_RESULTS[params.resolution] } }
         : {}),
     });
+    this.syncOpenPrCard(todo);
     this.emit(todo, params.draftsOnly);
     return todo;
   }
@@ -1035,6 +1221,7 @@ export class ThreadTodoService {
     });
 
     for (const todo of updated) {
+      this.syncOpenPrCard(todo);
       this.emit(todo);
     }
     return { todos: updated, failed };
@@ -1171,6 +1358,7 @@ export class ThreadTodoService {
       }
       return this.replaceOpenContent(current, params);
     });
+    this.syncOpenPrCard(todo);
     this.emit(todo, params.draftsOnly);
     return todo;
   }
@@ -1305,6 +1493,22 @@ export class ThreadTodoService {
     // Only a placement named in this change is checked: a proposal made
     // before the card moved to another project just no longer applies.
     assertPlacementFitsProject(params.action?.placement ?? undefined, targetProject);
+    if (action?.type === "merge_pull_request") {
+      const terminal = this.lookupTerminalForTodo({
+        backend: current.backend,
+        threadId: current.threadId,
+        action,
+        dependencyId: current.dependencyId,
+        sourceProject: current.sourceProject,
+        targetProject,
+      });
+      if (terminal) {
+        throw new ThreadTodoError("conflict", terminalPullRequestRefusalMessage(terminal, {
+          operation: "update",
+          kind: "merge",
+        }));
+      }
+    }
     return this.store.replaceContent({
       id: current.id,
       kind: current.kind,
@@ -1532,6 +1736,10 @@ export class ThreadTodoService {
         return this.finish(id, { result });
       }
       if (action.type === "merge_pull_request") {
+        const terminal = this.lookupTerminalForTodo(todo);
+        if (terminal) {
+          return this.dismissForKnownTerminalPullRequest(todo, terminal);
+        }
         const method = settleMergeMethod({
           offered: pullRequestMergeMethods({ url: action.pullRequest }),
           requested: options.mergeMethod,
@@ -1618,6 +1826,12 @@ export class ThreadTodoService {
       }
       return this.finish(id, startResult(started));
     } catch (error) {
+      if (action.type === "merge_pull_request") {
+        const terminal = this.lookupTerminalForTodo(todo);
+        if (terminal) {
+          return this.dismissForKnownTerminalPullRequest(todo, terminal);
+        }
+      }
       const failed = this.store.setError({
         id,
         error: error instanceof Error ? error.message : String(error),
@@ -1639,6 +1853,9 @@ export class ThreadTodoService {
       now: this.now(),
     });
     if (changed > 0) {
+      if (this.prCardIndexLoaded) {
+        this.openPrCards.removeForThread(params.backend, params.threadId);
+      }
       this.notifyChanged({ at: this.now(), ...params });
     }
   }
@@ -1653,6 +1870,7 @@ export class ThreadTodoService {
       now: this.now(),
       result,
     });
+    this.syncOpenPrCard(todo);
     this.emit(todo);
     return todo;
   }

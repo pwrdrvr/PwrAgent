@@ -70,6 +70,8 @@ export interface ThreadTodoStorage {
     threadId?: string;
     limit?: number;
   }): ThreadTodo[];
+  /** Every open merge card and PR review/merge offer card, unbounded by list limits. */
+  listOpenPullRequestCards(): ThreadTodo[];
   dismissOpenForThread(params: {
     backend: AppServerBackendKind;
     threadId: string;

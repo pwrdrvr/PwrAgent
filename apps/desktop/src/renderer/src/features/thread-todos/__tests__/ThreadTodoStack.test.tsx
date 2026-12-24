@@ -2094,4 +2094,60 @@ describe("ThreadTodosPanel group disclosure", () => {
     );
     expect(screen.getByText("Adding to merge train…")).toBeTruthy();
   });
+
+  it("hides merge action and clears confirmation when the live PR is already merged or closed", () => {
+    const prUrl = "https://github.com/pwrdrvr/riser/pull/42";
+    const card = todo({
+      id: "gh-terminal",
+      threadId: "thread-gh",
+      kind: "merge",
+      action: { type: "merge_pull_request", pullRequest: prUrl },
+    });
+    const threadWithPr = (overrides: Partial<PrSummary>): NavigationThreadSummary => ({
+      backend: "codex",
+      threadId: "thread-gh",
+      title: "GitHub PR",
+      prs: [{
+        provider: "github.com",
+        org: "pwrdrvr",
+        repo: "riser",
+        number: 42,
+        url: prUrl,
+        baseRefName: "main",
+        state: "passing",
+        checkState: "passing",
+        lifecycleState: "open",
+        reviewState: "ready_for_review",
+        mergeState: "mergeable",
+        ...overrides,
+      }],
+    } as unknown as NavigationThreadSummary);
+
+    const view = createView([card]);
+    const { rerender } = render(
+      <PullRequestLinkProvider threads={[threadWithPr({ lifecycleState: "open" })]}>
+        <ThreadTodoStack threadKey="codex:thread-gh" todos={[card]} view={view} onStartReview={vi.fn()} />
+      </PullRequestLinkProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Squash merge" }));
+    expect(screen.getByText(/Squash merge this pull request\?/)).toBeTruthy();
+
+    rerender(
+      <PullRequestLinkProvider threads={[threadWithPr({ lifecycleState: "merged" })]}>
+        <ThreadTodoStack threadKey="codex:thread-gh" todos={[card]} view={view} onStartReview={vi.fn()} />
+      </PullRequestLinkProvider>,
+    );
+    expect(screen.getByText("Pull request already merged")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Squash merge" })).toBeNull();
+    expect(screen.queryByText(/Squash merge this pull request\?/)).toBeNull();
+
+    rerender(
+      <PullRequestLinkProvider threads={[threadWithPr({ lifecycleState: "closed" })]}>
+        <ThreadTodoStack threadKey="codex:thread-gh" todos={[card]} view={view} onStartReview={vi.fn()} />
+      </PullRequestLinkProvider>,
+    );
+    expect(screen.getByText("Pull request closed")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Squash merge" })).toBeNull();
+  });
 });
