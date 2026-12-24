@@ -9,12 +9,12 @@ import {
   sanitizeUserVisibleErrorText,
 } from "../../packages/shared/src/connect-display-labels";
 import {
-  ReadError, createThreadDispatch, imageRefusal, inventory, openViewer, projectTargets, readHistory, selectedReview, selectedRow,
+  ReadError, createThreadDispatch, createThreadLookup, imageRefusal, inventory, openViewer, projectTargets, readHistory, selectedReview, selectedRow,
   sendImage, threadTodos, transcriptItems, turnDispatch, tuple, type LaunchChoice, type LiveChange, type PhoneIdentity, type ViewerSocket,
 } from "../../packages/federation/relay/viewer";
 import { maxConnectImages } from "../../packages/shared/src/contracts/pwf3-registry";
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
-import { connectImageVersion, connectLaunchVersion } from "../../packages/federation/src/pwf3-transport/connect-route";
+import { connectImageVersion, connectLaunchVersion, createdSetupFailureField } from "../../packages/federation/src/pwf3-transport/connect-route";
 import type { OpenReview, ReviewLink } from "./forge-links";
 import { LinkPage, loopbackLink, type LoopbackLink } from "./links";
 import { messageArticle } from "./transcript";
@@ -28,7 +28,7 @@ import { gatewaySession, type GatewayWindow, type RemoteOwner } from "./gateway"
 import { age, groups, route, work, type Computer, type Review, type Thread, type Work } from "./dashboard";
 import { belongs, combine, pairedWith, serves, through } from "./combined";
 import { TodoReads } from "./todo-reads";
-import { LaunchControls, launchState, launchValues, modelItems, modelValue, parseModelValue, Pick, pickModel, pickSetting, type LaunchPicks } from "./launch";
+import { followStart, LaunchControls, launchState, launchValues, modelItems, modelValue, parseModelValue, Pick, pickModel, pickSetting, type LaunchPicks, type LaunchPlace } from "./launch";
 import { decodeLaunchTargets, decodeTodos, refusalText, renderTodoCard, type ConnectLaunchTargets, type ConnectTodo } from "./todos";
 
 
@@ -194,6 +194,9 @@ type ActiveDashboard = {
   signal: AbortSignal;
   purge(host: Computer, threadKey?: string): void;
   reconnect(host: Computer): void;
+  /** The live session with a paired computer. */
+  viewer(host: Computer): Viewer | undefined;
+  newThread(): void;
   reopenReview(target: ReviewReturn): void;
   openSettings(): void;
   dismissControls(): void;
@@ -220,12 +223,24 @@ type NewThreadDraft = {
   request?: { id: string; asks: string; created: number; model?: string; choice?: LaunchChoice; picks?: string };
   /** What the person chose, by computer and provider, and where the thread works, by computer and project. */
   picks?: Map<string, LaunchPicks>;
-  places?: Map<string, "local" | "worktree">;
+  places?: Map<string, LaunchPlace>;
   /** A Start is on its way. It outlives the sheet it began in. */
   starting?: boolean;
+  /** The computer that said it is still working on this Start. */
+  following?: string;
+  /** Why the last Start failed, for a sheet that was closed by then. */
+  problem?: string;
   /** Redraws the sheet that shows this draft now, with why a Start failed. */
   show?: (problem?: string, stale?: boolean) => void;
 };
+const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+/** A thread opens by itself only over the list, never over what a person is reading. */
+async function listShown() {
+  while (!activeDashboard || activeDashboard.signal.aborted || document.hidden || !detailPane.hidden) await pause(500);
+  return activeDashboard;
+}
+
 const emptyThread = (): NewThreadDraft => ({ text: "", images: new DraftImages() });
 let newThread = emptyThread();
 const watched = new Set<string>();
@@ -1040,7 +1055,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     const shownSheet = new AbortController();
     newThreadSheet.addEventListener("close", () => shownSheet.abort(), { once: true });
     const draft = newThread;
-    const kept = !!(draft.text.trim() || draft.images.count);
+    const kept = !!(draft.text.trim() || draft.images.count || draft.starting || draft.problem);
     if (!kept) draft.request = draft.picks = draft.places = undefined;
     let selected = (kept ? eligible.find(target => target.id === draft.owner) : undefined)
       ?? (filter ? eligible.find(target => target.id === filter) : undefined) ?? eligible[0]!;
@@ -1079,7 +1094,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     const model = new Pick("Model", "model");
     const controls = new LaunchControls({
       pick: picks => { choose(pickSetting(provider()!.launch!, picksOf(), picks)); draw(); },
-      place: workspace => { (draft.places ??= new Map()).set(placeKey(), workspace); draw(); },
+      place: place => { putPlace(place); draw(); },
     });
     const submitBtn = button("", () => {});
     submitBtn.type = "button";
@@ -1100,8 +1115,10 @@ function openDashboard(returnTo?: ReviewReturn) {
     clear.setAttribute("aria-label", "Clear draft");
     const old = element("p", "", "launch-old");
     const foot = element("div", "", "new-how");
-    foot.append(old, controls.access.node, controls.workspace.node, clear);
-    newThreadForm.append(box, errorNode, foot);
+    foot.append(old, controls.access.node, controls.workspace.node, controls.environment.node, clear);
+    const progress = element("p", "", "new-thread-progress");
+    progress.setAttribute("role", "status");
+    newThreadForm.append(box, errorNode, progress, foot);
 
     let targetLoadGen = 0;
     let cachedTargets: ConnectLaunchTargets | undefined;
@@ -1114,6 +1131,8 @@ function openDashboard(returnTo?: ReviewReturn) {
     projectSelect.onchange = () => { userPickedProject = true; Object.assign(draft, { owner: selected.id, project: projectSelect.value }); draw(); };
     // Choices belong to one provider on one computer, and never move to another.
     const placeKey = () => JSON.stringify([selected.id, projectSelect.value]);
+    const placeOf = (): LaunchPlace => draft.places?.get(placeKey()) ?? {};
+    const putPlace = (place: LaunchPlace) => { (draft.places ??= new Map()).set(placeKey(), { ...placeOf(), ...place }); };
     const pickKey = () => JSON.stringify([selected.id, backend]);
     const picksOf = (): LaunchPicks => draft.picks?.get(pickKey()) ?? {};
     const choose = (picks: LaunchPicks) => { (draft.picks ??= new Map()).set(pickKey(), picks); };
@@ -1121,7 +1140,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     const settings = () => {
       const options = provider()?.launch;
       return options && launchState(options, picksOf(),
-        cachedTargets!.projects.find(({ key }) => key === projectSelect.value)?.workspace, draft.places?.get(placeKey()));
+        cachedTargets!.projects.find(({ key }) => key === projectSelect.value), placeOf());
     };
     model.select.onchange = () => {
       const [picked, id] = parseModelValue(model.select.value);
@@ -1143,9 +1162,9 @@ function openDashboard(returnTo?: ReviewReturn) {
       const message = promptInput.value.trim(), state = settings();
       const title = message ? message.split(/\r?\n/, 1)[0]!.slice(0, 80) : undefined;
       const choice = state && launchValues(state, picksOf());
-      const { model, effort, speed, access } = picksOf();
+      const { model, effort, speed, access } = picksOf(), { workspace, environment } = placeOf();
       return { title, choice, asks: JSON.stringify([selected.id, backend, projectSelect.value, title]),
-        picks: JSON.stringify([model, effort, speed, access, draft.places?.get(placeKey())]) };
+        picks: JSON.stringify([model, effort, speed, access, workspace, environment]) };
     };
     // An unconfirmed Start is repeated exactly while the person asks for the
     // same. That the computer offers something else by now changes nothing.
@@ -1181,6 +1200,10 @@ function openDashboard(returnTo?: ReviewReturn) {
       for (const { select } of [computer, project, model, ...controls.all]) select.disabled = starting;
       submitBtn.setAttribute("aria-label", starting ? "Starting…" : "Start thread");
       submitBtn.setAttribute("aria-busy", String(starting));
+      const working = draft.following ? "Setting up on " + draft.following
+        + ". This can take a few minutes. You can close this. The thread opens when it’s ready." : "";
+      if (progress.textContent !== working) progress.textContent = working;
+      progress.hidden = !working;
       dot.replaceChildren(icon("0 0 16 16", starting ? SEND_ARC : SEND_ARROW));
       submitBtn.disabled = starting || !provider() || !projectSelect.value || draft.images.waiting || !!blockedImages()
         || !!state?.gone.length;
@@ -1302,7 +1325,8 @@ function openDashboard(returnTo?: ReviewReturn) {
       const settle = () => {
         if (choice && !again) {
           choose({ model: choice.model, effort: choice.effort, speed: choice.speed, access: choice.access });
-          if (choice.workspace) (draft.places ??= new Map()).set(placeKey(), choice.workspace);
+          putPlace({ ...(choice.workspace && { workspace: choice.workspace }),
+            ...(choice.environment !== undefined && { environment: choice.environment }) });
         }
         request.picks = wanted().picks;
       };
@@ -1313,7 +1337,7 @@ function openDashboard(returnTo?: ReviewReturn) {
       }
       const request = draft.request!, { id: reqId, created, model } = request;
       const sent = request.choice, asking = backend;
-      Object.assign(draft, { owner: selected.id, project: projectSelect.value, backend, starting: true });
+      Object.assign(draft, { owner: selected.id, project: projectSelect.value, backend, starting: true, problem: undefined });
       userPickedProject = userPickedBackend = true;
       draft.show?.();
       let problem: string | undefined, stale = false;
@@ -1329,8 +1353,16 @@ function openDashboard(returnTo?: ReviewReturn) {
           remote ?? owner.host.id, reqId, created, asking, projectKey, model, titleHint, sent,
         );
         settle();
-        const receiptPage = await viewer.read("command.dispatch", req, remote);
-        if (signal.aborted) return;
+        let receiptPage = await viewer.read("command.dispatch", req, remote);
+        if (receiptPage.get(4) === "dispatching") {
+          draft.following = name;
+          draft.show?.();
+          const lookup = createThreadLookup(remote ?? owner.host.id, reqId);
+          // The session can be another one by now, or none for a while.
+          receiptPage = await followStart(() => activeDashboard?.viewer(owner.host)?.read("command.receipt", lookup, remote));
+        } else if (signal.aborted) return;
+        // The list can be another one by now, as this iPhone may have slept.
+        const list = await listShown();
         const result = receiptPage.get(9);
         if (!(result instanceof Map)) throw new Error("Unexpected response from computer.");
         const createdThreadId = String(result.get(1) ?? "");
@@ -1338,7 +1370,7 @@ function openDashboard(returnTo?: ReviewReturn) {
         if (!createdThreadId) throw new Error("Computer returned no thread ID.");
         newThreadSheet.close();
         if (newThread === draft) newThread = emptyThread();
-        void owner.load?.();
+        list.reconnect(owner.host);
         const thread: Thread = { id: createdThreadId, backend: createdBackend, title: titleHint || "New thread",
           ...(remote && { remote, machine: name }) };
         if (initialPrompt) {
@@ -1352,7 +1384,12 @@ function openDashboard(returnTo?: ReviewReturn) {
           draftImages.set(route(owner.host, thread), draft.images);
           void draft.images.keep(imageStore(owner.host)).catch(storageFailure);
         }
-        connect(owner.host, thread, undefined, undefined, initialPrompt || images ? initialPrompt : undefined);
+        // An agent must not begin in a workspace that is not ready. The message waits for the person.
+        const failed = result.get(createdSetupFailureField);
+        const why = failed instanceof Map
+          ? "Setup failed on " + name + ". " + (initialPrompt || images ? "Your message wasn’t sent. " : "")
+            + sanitizeUserVisibleErrorText(String(failed.get(1))) : undefined;
+        connect(owner.host, thread, undefined, undefined, !why && (initialPrompt || images) ? initialPrompt : undefined, why);
       } catch (error) {
         // Keep the request ID after any failure. Access can change after the
         // computer started the thread, so even a refusal proves nothing. It
@@ -1364,14 +1401,24 @@ function openDashboard(returnTo?: ReviewReturn) {
         }
         problem = refusalText(error, name) ?? (error instanceof Error ? error.message : "Couldn’t start thread.");
       } finally {
+        const followed = !!draft.following;
         draft.starting = false;
+        draft.following = undefined;
         // The sheet can have been closed, or opened again, since Start.
-        draft.show?.(problem, stale);
+        if (draft.show) draft.show(problem, stale);
+        else if (problem) {
+          draft.problem = problem;
+          // Nobody is waiting at the sheet after minutes. Bring back what they wrote, and why.
+          if (followed) void listShown().then(list => { if (draft.problem && !newThreadSheet.open) list.newThread(); });
+        }
       }
     };
 
     openModalDialog(newThreadSheet);
+    const { problem } = draft;
+    draft.problem = undefined;
     void loadTargets(selected);
+    if (problem) draft.show(problem);
   }
   let focus: string | undefined;
   let restoring = true;
@@ -1633,6 +1680,8 @@ function openDashboard(returnTo?: ReviewReturn) {
       if (owner.viewer) void owner.load?.();
       else owner.reconnect?.();
     },
+    viewer: host => byHost.get(host)?.viewer,
+    newThread: () => openNewThreadSheet(),
     reopenReview(target) {
       if (tab !== "Reviews") return;
       const owner = byHost.get(target.host);
@@ -2840,7 +2889,7 @@ function reviewLink(link: string, initial = false) {
 }
 
 function connect(host: Computer, selected?: Thread, invite?: { expires: number; nonce: string; code: string },
-  returnTo?: ReviewReturn, initialPrompt?: string) {
+  returnTo?: ReviewReturn, initialPrompt?: string, problem?: string) {
   const onBack = () => {
     if (activeDashboard && !activeDashboard.signal.aborted) {
       popView(returnTo ? () => activeDashboard?.reopenReview(returnTo) : undefined);
@@ -3792,6 +3841,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         pendingInitialPrompt = undefined;
         // A draft whose images cannot go stays in the composer, with the reason.
         if (text || shots?.count) if (!shots?.count || !blocker()) void submitReply(text);
+      }
+      if (problem) {
+        line("fail", "alert", problem);
+        problem = undefined;
       }
       if (!cursor) void refreshDetailTodos(session);
       if (!replyable()) detailStatus.textContent = "Read only · " + named();

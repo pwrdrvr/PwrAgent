@@ -17,7 +17,11 @@ export const connectImageVersion = 9;
 // call, so an owner without it still starts threads on its defaults.
 export const connectLaunchVersion = 10;
 /** The input fields of a new thread that carry a choice. Anything up to the title is older. */
-export const launchFields = { executionMode: 5, serviceTier: 6, reasoningEffort: 7, fastMode: 8, workMode: 14 } as const;
+export const launchFields = {
+  executionMode: 5, serviceTier: 6, reasoningEffort: 7, fastMode: 8, workMode: 14, environment: 22,
+} as const;
+/** A thread that started although its environment's setup failed says so here. */
+export const createdSetupFailureField = 7;
 export const lastPlainLaunchField = 4;
 /** Where a turn's input names its images, and a history read asks for them. */
 export const turnImagesField = 23, historyImagesField = 6;

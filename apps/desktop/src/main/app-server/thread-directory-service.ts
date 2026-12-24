@@ -393,7 +393,7 @@ export class ThreadDirectoryService {
     owner?: { backend: AppServerBackendKind; threadId: string };
     /** Run setup in a workspace that is not a new worktree. */
     forceSetup?: boolean;
-    /** Restore has already read this option from the recreated worktree. */
+    /** The caller has already read this option, so do not read it from the worktree. */
     restoredEnvironment?: CodexEnvironmentOption;
     onSetupProgress?: (
       event: Omit<CodexEnvironmentSetupProgressEvent, "directoryKey">,
@@ -2315,7 +2315,10 @@ export class ThreadDirectoryService {
    */
   async rememberPhoneLaunchSettings(
     backend: AppServerBackendKind,
-    settings: Pick<NavigationLaunchpadDefaults, "model" | "reasoningEffort" | "serviceTier" | "fastMode" | "workMode">,
+    settings: Pick<NavigationLaunchpadDefaults,
+      "executionMode" | "model" | "reasoningEffort" | "serviceTier" | "fastMode" | "workMode">,
+    /** The environment a phone chose for a project, or none of them. */
+    project?: { key: string; label: string; path: string; environmentId: string | undefined },
   ): Promise<void> {
     const launchpads = this.context.stores.launchpads;
     const provider = providerPickerValue(backend, settings.model);
@@ -2325,6 +2328,7 @@ export class ThreadDirectoryService {
       const program = navigationLaunchpadProviderKey(defaults) === provider
         ? defaults.cyberAccessProgram : defaults.providerSettings?.[provider]?.cyberAccessProgram;
       const defaultsPatch: Partial<NavigationLaunchpadDefaults> = {
+        executionMode: settings.executionMode,
         ...(settings.workMode ? { workMode: settings.workMode } : {}),
         ...(program === undefined && settings.model ? {
           model: settings.model,
@@ -2333,12 +2337,36 @@ export class ThreadDirectoryService {
           fastMode: settings.fastMode,
         } : {}),
       };
+      const updateDirectory = (current: NavigationLaunchpadDraft | undefined): NavigationLaunchpadDraft | undefined => {
+        if (!project || current?.codexEnvironmentId === project.environmentId) return current;
+        const now = Date.now();
+        return {
+          // A project New Chat never opened gets a row the lists do not show.
+          ...(current ?? {
+            directoryKey: project.key,
+            directoryKind: "directory" as const,
+            directoryLabel: project.label,
+            directoryPath: project.path,
+            backend: defaults.backend,
+            executionMode: defaults.executionMode,
+            workMode: defaults.workMode ?? "local",
+            prompt: "",
+            createdAt: now,
+            hiddenFromDirectoryList: true as const,
+          }),
+          codexEnvironmentId: project.environmentId,
+          codexEnvironmentExecutionTarget: project.environmentId ? "local" as const : undefined,
+          codexEnvironmentActionId: undefined,
+          updatedAt: now,
+        };
+      };
       if (launchpads.rememberLaunchpadStickyState) {
         await launchpads.rememberLaunchpadStickyState({
-          defaultsPatch, defaultsProvider: provider, directoryKey: "", updateDirectory: (current) => current,
+          defaultsPatch, defaultsProvider: provider, directoryKey: project?.key ?? "", updateDirectory,
         });
       } else {
         await launchpads.setLaunchpadDefaults(defaultsPatch, { provider });
+        if (project) await launchpads.mutateDirectoryLaunchpad(project.key, updateDirectory);
       }
     } catch (error) {
       // The thread already exists. A failed defaults write cannot retry the launch.

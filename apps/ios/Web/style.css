@@ -532,9 +532,13 @@ article.streaming > .message-body::after {
 #composer textarea { padding-left: 2px; }
 .new-how { display: flex; align-items: center; gap: 16px; min-height: 40px; padding: 3px 14px calc(5px + env(safe-area-inset-bottom, 0px)); font-size: .84rem; color: var(--secondary); }
 .new-how button { margin-left: auto; min-height: 44px; margin-block: -4px; padding: 0 4px; font-size: .84rem; }
+/* What a thread may do always shows in full. An environment's name gives way. */
+.new-how .pick:not(.environment) { flex: none; }
+.new-thread-progress { margin: 0; padding: 7px 14px 0; font-size: .85rem; line-height: 1.35; color: var(--secondary); }
 .launch-old { margin: 0; padding-block: 3px; line-height: 1.35; }
 @media (max-width: 359px) {
-  .new-with .pick:not(.model) > svg:not(.bolt), #new-thread-title small { display: none; }
+  .new-with .pick:not(.model) > svg:not(.bolt), .new-how .pick > svg, #new-thread-title small { display: none; }
+  .new-how { gap: 14px; }
 }
 .image-count { display: inline-flex; align-items: center; gap: 6px; font-size: .86rem; color: var(--bright); }
 .image-count svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linejoin: round; }

@@ -52,7 +52,7 @@ test("a native Paste reaches a new thread and a reply, and a draft survives a re
     backends: () => [{ id: "codex", label: "OpenAI" }, { id: "claude", label: "Text only" }],
     launch: async () => ({ workspace: "local", providers: new Map([["codex", "sees"], ["claude", "blind"]].map(([kind, model]) => [kind, {
       models: [{ id: model, label: model === "sees" ? "Sees images" : "Reads text", effort: "high", efforts: ["low", "high"], speeds: ["standard", "fast"] }],
-      more: 0, model, speed: "standard", access: ["default", "auto"], withheld: ["full-access"] }])) }),
+      more: 0, model, speed: "standard", access: ["default", "auto", "full-access"], opens: "default" }])) }),
     createThread: async ({ title, choice }: { title?: string; choice?: object }) => {
       choices.push(choice);
       threads.push({ id: "new", title: title || "New thread" });

@@ -213,6 +213,8 @@ export interface LaunchChoice {
   speed?: CodexSpeed;
   access?: "default" | "auto" | "full-access";
   workspace?: "local" | "worktree";
+  /** An environment of the project, or an empty string for none. */
+  environment?: string;
 }
 
 export function createThreadDispatch(owner: string, id: string, created: number,
@@ -223,7 +225,13 @@ export function createThreadDispatch(owner: string, id: string, created: number,
   if (choice.effort) input.set(launchFields.reasoningEffort, choice.effort);
   if (fastMode !== undefined) input.set(launchFields.fastMode, fastMode);
   if (choice.workspace) input.set(launchFields.workMode, choice.workspace);
+  if (choice.environment !== undefined) input.set(launchFields.environment, tuple(choice.environment || undefined, undefined, "local"));
   return commandDispatch("thread.create", owner, tuple(owner), id, created, input);
+}
+
+/** Ask what became of a new thread that takes a while. It never starts one. */
+export function createThreadLookup(owner: string, id: string) {
+  return tuple("thread.create", owner, id, tuple(owner));
 }
 
 export function todoRevision(updatedAtMs: number | bigint): Uint8Array {
@@ -882,7 +890,8 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         // may wait there for 8 seconds, then send 128 KB over a slow network.
         const deadline = (dispatch && "sign" in pair) || link || image ? 30000 : 10000;
         // Another owner can stall on any call. That never ends this session.
-        const phoneRpc = "sign" in pair && (method === "collection.read" || method === "thread.history" || dispatch || link || image || !!owner);
+        const phoneRpc = "sign" in pair && (method === "collection.read" || method === "thread.history" || dispatch || link || image || !!owner
+          || (command && params.get(1) === "thread.create"));
         // Session can abort a read or command silently at its deadline. Allow an error
         // to cross the wire, then cancel just this RPC and probe liveness
         // separately. Concurrent timeouts share one outstanding PING.

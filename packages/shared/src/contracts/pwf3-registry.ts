@@ -551,6 +551,9 @@ const connectLaunchProjectRow = row({
   key: text(4106, 1), label: units(100), kind: one("project", "scratch"), defaultBackend: opt(id),
   // Where a thread opens. Absent where the project has no choice.
   workspace: opt(one("local", "worktree")),
+  // The project's own environments, and the one a thread opens on. Absent
+  // where it has none, or where they could not be read in time.
+  environments: opt(array(row({ id, name: opt(units(64)) }), 16, 1)), environment: opt(id),
 });
 const connectLaunchModel = row({
   id, label: opt(units(64)), group: opt(units(64)),
@@ -559,8 +562,8 @@ const connectLaunchModel = row({
 });
 const connectLaunch = row({
   models: array(connectLaunchModel, maxConnectLaunchModels), more: opt(u32), model: opt(id), speed: opt(launchSpeed),
-  // Access a phone may ask for, and access that only the computer itself can start.
-  access: opt(array(launchAccess, 3, 1)), withheld: opt(array(launchAccess, 3, 1)),
+  // Access this provider can run here, and the one a thread opens on.
+  access: opt(array(launchAccess, 3, 1)), opens: opt(launchAccess),
 });
 const connectLaunchMetadata = row({
   backends: array(row({ id, label: units(64), defaultModel: opt(id), launch: connectLaunch }), 32),

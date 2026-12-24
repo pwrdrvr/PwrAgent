@@ -3,6 +3,7 @@ import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import type { BackendModelOption, BackendSummary } from "@pwragent/shared/contracts/backend";
 import {
   navigationLaunchpadProviderKey,
+  type CodexEnvironmentOption,
   type NavigationLaunchpadDefaults,
 } from "@pwragent/shared/contracts/navigation";
 import type { ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
@@ -35,8 +36,8 @@ export interface ConnectLaunchOptions {
   model?: string;
   speed?: CodexSpeed;
   access: ThreadExecutionMode[];
-  /** Access that only this computer can start. */
-  withheld: ThreadExecutionMode[];
+  /** The access New Chat would open on. */
+  opens: ThreadExecutionMode;
 }
 
 export interface ConnectLaunchRequest {
@@ -50,6 +51,7 @@ export interface ConnectLaunchRequest {
 // A collection page is 256 KiB with its metadata. Projects keep the rest.
 export const maxLaunchBytes = 96 * 1024;
 const maxEfforts = 16, maxId = 512;
+const accessLevels = ["default", "auto", "full-access"] as const satisfies ThreadExecutionMode[];
 const fits = (id: string) => id.length > 0 && Buffer.byteLength(id) <= maxId && !/[\uD800-\uDFFF]/u.test(id);
 
 /** The efforts a start with this model would accept. */
@@ -96,7 +98,7 @@ export function launchModelRow(model: ConnectLaunchModel) {
 
 export function launchRow(launch: ConnectLaunchOptions): Map<number, DetCbor> {
   return tuple(launch.models.map(launchModelRow), launch.more || undefined, launch.model, launch.speed,
-    launch.access.length ? launch.access : undefined, launch.withheld.length ? launch.withheld : undefined);
+    launch.access, launch.opens);
 }
 
 /** One provider's choices, in the order of the desktop menu, within `bytes`. */
@@ -130,19 +132,21 @@ export function describeLaunch(provider: LaunchProvider, defaults?: NavigationLa
   const shown = listed.flatMap(id => chosen.get(id) ?? []);
   const start = opening && chosen.get(opening.id);
   const speed = selectedCodexSpeed(saved);
-  const modes = provider.executionModes.filter(({ available }) => available).map(({ mode }) => mode);
+  // Default Access is always offered. The start itself fails where a provider lacks it.
+  const access = accessLevels.filter(level => level === "default"
+    || provider.executionModes.some(({ mode, available }) => mode === level && available));
+  const mode = saved.executionMode ?? "default";
   return {
     models: shown,
     more: listed.length - shown.length,
     ...(start ? { model: start.id, speed: start.speeds.includes(speed) ? speed : "standard" } : {}),
-    // A phone always opens on Default Access. The start itself fails where a provider lacks it.
-    access: modes.includes("auto") ? ["default", "auto"] : ["default"],
-    withheld: modes.includes("full-access") ? ["full-access"] : [],
+    access,
+    opens: access.includes(mode) ? mode : "default",
   };
 }
 
-function refuse(message: string, wireCode: E = E.ERR_INVALID_REQUEST): never {
-  throw Object.assign(new Error(message), { wireCode });
+function refuse(message: string): never {
+  throw Object.assign(new Error(message), { wireCode: E.ERR_INVALID_REQUEST });
 }
 
 /**
@@ -168,13 +172,44 @@ export function admitLaunch(provider: LaunchProvider, request: ConnectLaunchRequ
   if (!speeds(provider, model).includes(speed)) {
     refuse(`${name} doesn’t offer ${CODEX_SPEED_LABELS[speed]} speed. Choose another speed.`);
   }
-  // A phone's Full Access start needs a rule of its own. Until the operator
-  // approves one, only this computer raises a thread that far.
-  if (request.executionMode === "full-access") {
-    refuse("Full Access can only be started on the computer.", E.ERR_SCOPE_DENIED);
-  }
   const mode = request.executionMode ?? "default";
   if (mode !== "default" && !provider.executionModes.some(option => option.mode === mode && option.available)) {
-    refuse(`Auto access isn’t available for ${boundedText(provider.label, 64)}. Choose Default Access.`);
+    refuse(`${mode === "auto" ? "Auto access" : "Full Access"} isn’t available for ${boundedText(provider.label, 64)}. Choose Default Access.`);
   }
+}
+
+/** A project's environments as a phone shows them, and the one New Chat there opens on. */
+export interface ConnectProjectEnvironments {
+  options: { id: string; name?: string }[];
+  opens?: string;
+}
+
+export const maxEnvironmentBytes = 32 * 1024;
+const maxEnvironments = 16;
+
+export function describeEnvironments(options: readonly CodexEnvironmentOption[], remembered?: string): ConnectProjectEnvironments {
+  const usable = options.filter(({ id }) => fits(id));
+  const opens = usable.find(({ id }) => id === remembered);
+  // The one a thread opens on always has a place.
+  const shown = new Set([...opens ? [opens] : [], ...usable].slice(0, maxEnvironments));
+  return {
+    options: usable.filter(option => shown.has(option)).map(({ id, name }) =>
+      ({ id, ...(name && name !== id ? { name: boundedText(name, 64) } : {}) })),
+    ...(opens ? { opens: opens.id } : {}),
+  };
+}
+
+/**
+ * The environment a start runs with. A phone that names none gets the one New
+ * Chat in this project opens on. One that names an environment gets exactly
+ * that, or is told it is gone.
+ */
+export function admitEnvironment(options: readonly CodexEnvironmentOption[], requested: string | null | undefined,
+  remembered: string | undefined): CodexEnvironmentOption | undefined {
+  if (requested === null) return;
+  const found = options.find(({ id }) => id === (requested ?? remembered));
+  if (requested !== undefined && !found) {
+    refuse(`Environment ${boundedText(requested, 64)} is no longer in this project. Choose another environment.`);
+  }
+  return found;
 }

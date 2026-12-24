@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { selectableNewThreadBackends } from "@pwragent/shared/backend-selection";
+import type { CodexEnvironmentOption } from "@pwragent/shared/contracts/navigation";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { findModelOption } from "@pwragent/shared/model-context-variant";
 import {
@@ -8,6 +9,7 @@ import {
 } from "@pwragent/shared/contracts/thread-todos";
 import { acpImageInputUnviewable } from "../acp/acp-image-input";
 import type { getDesktopBackendRegistry } from "../app-server/backend-registry";
+import { listBackgroundCodexEnvironmentOptions, listCodexEnvironmentOptions } from "../app-server/codex-environment-config";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
 import { stageTurnInputAttachment } from "../app-server/turn-input-attachment-files";
 import type { ForgeObservation } from "../pr-status/forge-read-service";
@@ -15,10 +17,16 @@ import { getThreadTodoService } from "../thread-todos/thread-todo-runtime";
 import { ThreadTodoError } from "../thread-todos/thread-todo-service";
 import type { ConnectActionsPort } from "./connect-actions";
 import { boundedText } from "./connect-inventory";
-import { admitLaunch, describeLaunch, maxLaunchBytes } from "./connect-launch";
+import {
+  admitEnvironment, admitLaunch, describeEnvironments, describeLaunch, maxLaunchBytes,
+  type ConnectProjectEnvironments,
+} from "./connect-launch";
 import type { ConnectThreadOwner } from "./connect-threads";
 import { normalizeFederationImage } from "./federation-image-normalization";
 import type { ConnectOwner } from "./owner-access";
+
+/** How long an open New Thread sheet waits for its projects' environments. */
+const environmentOfferMs = 1_500;
 
 type Runtime = Pick<ConnectOwner, "getDurableTurnRequest" | "localFederationInstanceId" | "submitDurableTurnRequest">;
 
@@ -28,6 +36,16 @@ type Runtime = Pick<ConnectOwner, "getDurableTurnRequest" | "localFederationInst
  */
 export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRegistry>,
   runtime: Runtime): ConnectThreadOwner & ConnectActionsPort {
+  // Several phones, or one that asks again, share a read of the same project.
+  const environmentReads = new Map<string, ReturnType<typeof listBackgroundCodexEnvironmentOptions>>();
+  const readEnvironments = (path: string) => {
+    let read = environmentReads.get(path);
+    if (!read) {
+      read = listBackgroundCodexEnvironmentOptions(path).finally(() => environmentReads.delete(path));
+      environmentReads.set(path, read);
+    }
+    return read;
+  };
   return {
     canonicalReview: async (pr, signal) => {
       // The overlay owns membership. Consult the status registry without
@@ -96,7 +114,20 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
           [provider.kind, describeLaunch(provider, defaults, Math.floor(maxLaunchBytes / providers.length))])),
       };
     },
-    createThread: async ({ backend, projectKey, cwd, model, title, choice }) => {
+    environments: async projects => {
+      const remembered = await registry.readLaunchpadEnvironments();
+      const found = new Map<string, ConnectProjectEnvironments>();
+      const reads = Promise.all(projects.map(async ({ key, path }) => {
+        const options = await readEnvironments(path).catch(() => []);
+        if (options.length) found.set(key, describeEnvironments(options, remembered.get(key)));
+      }));
+      // One project on a drive that does not answer must not hold up the sheet.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([reads, new Promise<void>(resolve => { timer = setTimeout(resolve, environmentOfferMs); })]);
+      clearTimeout(timer);
+      return new Map(found);
+    },
+    createThread: async ({ backend, projectKey, projectLabel, cwd, model, title, choice }) => {
       if (choice) {
         const { backends } = await registry.listBackends();
         const provider = selectableNewThreadBackends(backends).find(({ kind }) => kind === backend);
@@ -105,6 +136,18 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
             { wireCode: E.ERR_INVALID_REQUEST });
         }
         admitLaunch(provider, { model, ...choice });
+      }
+      let environment: CodexEnvironmentOption | undefined;
+      if (choice && choice.environment !== null) {
+        const remembered = choice.environment === undefined && projectKey
+          ? (await registry.readLaunchpadEnvironments()).get(projectKey) : undefined;
+        if (choice.environment || remembered) {
+          const options = await listCodexEnvironmentOptions(cwd).catch(() => {
+            throw Object.assign(new Error("This project’s environments couldn’t be read. Try again."),
+              { wireCode: E.ERR_INVALID_REQUEST });
+          });
+          environment = admitEnvironment(options, choice.environment, remembered);
+        }
       }
       const worktree = choice?.workMode === "worktree";
       const created = await registry.startThread({
@@ -117,27 +160,46 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
           serviceTier: choice.serviceTier,
           fastMode: choice.fastMode,
         } : {}),
-        // Setting up a worktree takes a while, so every list shows the start.
         ...(worktree ? {
           workMode: "worktree" as const,
           requiredWorkMode: "worktree" as const,
           worktreeBase: "default_branch" as const,
-          pendingStart: { startId: randomUUID(), title: title ?? "New thread", directoryKey: projectKey },
         } : {}),
-        executionMode: choice?.executionMode === "auto" ? "auto" : "default",
+        // startThread prepares an environment only for a named work mode.
+        ...(environment ? {
+          ...(worktree ? {} : { workMode: "local" as const }),
+          codexEnvironment: environment,
+          codexEnvironmentRuntime: {
+            environmentId: environment.id, environmentName: environment.name, executionTarget: "local" as const,
+          },
+          rerunCodexEnvironmentSetup: true,
+        } : {}),
+        // A worktree and its setup take a while, so every list shows the start.
+        ...(worktree || environment?.setupScript ? {
+          pendingStart: {
+            startId: randomUUID(), title: title ?? "New thread", directoryKey: projectKey, directoryLabel: projectLabel,
+          },
+        } : {}),
+        executionMode: choice?.executionMode ?? "default",
+        // Only a person who chose Full Access gets it.
         rejectExecutionModePromotion: true,
       });
       if (choice) {
         await registry.rememberPhoneLaunchSettings(created.backend, {
+          executionMode: choice.executionMode ?? "default",
           model, reasoningEffort: choice.reasoningEffort, serviceTier: choice.serviceTier, fastMode: choice.fastMode,
           workMode: choice.workMode,
-        });
+        }, projectKey && cwd && choice.environment !== undefined
+          ? { key: projectKey, label: projectLabel ?? projectKey, path: cwd, environmentId: environment?.id } : undefined);
       }
       if (title) {
         await registry.renameThread({ backend: created.backend, threadId: created.threadId, name: title })
           .catch(() => {});
       }
-      return { backend: created.backend, threadId: created.threadId, executionMode: created.executionMode };
+      return {
+        backend: created.backend, threadId: created.threadId, executionMode: created.executionMode,
+        ...(created.codexEnvironmentStartupFailure ? { setupFailure: created.codexEnvironmentStartupFailure } : {}),
+      };
     },
     todos: {
       list: async thread => {

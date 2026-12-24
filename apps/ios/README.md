@@ -129,11 +129,17 @@ the phone says why. Ports below 1024 do not open.
 
 **New** opens one small composer. Its title names the project and the computer,
 and is how to change them. The words under the message are the model, reasoning
-level, speed, access and workspace; tap one to change it. They open on what New
-Chat on that computer last used, except that access always opens on Default
-Access. The computer checks each choice again at Start. If one is gone, the sheet
-says so and waits for another; it never picks one for you. Full Access can only
-be started on the computer. On a computer older than CONNECT v10 the sheet offers
+level, speed, access, workspace and environment; tap one to change it. They open on
+what New Chat on that computer last used, Full Access included. The computer
+checks each choice again at Start. If one is gone, the sheet says so and waits for
+another; it never picks one for you.
+
+A project with environments in `.codex/environments` shows **Environment**, and its
+setup runs in the new thread’s workspace before the first message goes out. That can
+take minutes. You can close the sheet or lock the iPhone; the thread opens once it is
+ready and you are back at the list. If setup fails, the thread opens with your
+message unsent and the reason. An environment’s action does not start by itself; run
+it from the computer. On a computer older than CONNECT v10 the sheet offers
 its providers, starts threads on its defaults, and says that it needs an update.
 
 On CONNECT v9 paste images into a reply or into the first message of a new

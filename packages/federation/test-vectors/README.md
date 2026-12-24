@@ -25,7 +25,7 @@ CONNECT v8 adds the `connect.link` family: `open`, `pull`, `push` and `close`. I
 
 CONNECT v9 adds the `connect.image` family (`check` and `put`), the optional `connectImages` field of `turn.start` and the optional `images` field of `thread.history`. The two suffixes are removed for the historical comparison, and all four signatures are pinned with the extensions. Links between computers offer v9, because the owner of a thread can be behind the gateway. [The image tests](../../../scripts/connect-ios-images.test.mjs) run the phone page against that topology, an owner on v7 and a gateway on v8.
 
-CONNECT v10 adds no operation. It adds the optional `launch` field to the PROJECT_DIRS roots scope, and lets a phone use five `thread.create` input fields that exist since v1.6.32. The compatibility test removes that field and finds the published signatures.
+CONNECT v10 adds no operation. It adds the optional `launch` field to the PROJECT_DIRS roots scope, and lets a phone use six `thread.create` input fields that exist since v1.6.32. The compatibility test removes that field and finds the published signatures.
 
 ## Executable examples
 

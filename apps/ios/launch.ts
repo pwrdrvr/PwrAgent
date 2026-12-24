@@ -1,13 +1,19 @@
 import { CODEX_SPEED_LABELS, type CodexSpeed } from "../../packages/shared/src/codex-speed";
-import type { LaunchChoice } from "../../packages/federation/relay/viewer";
+import { WireErrorCode, wireRetryable } from "../../packages/shared/src/contracts/pwf3";
+import { ReadError, type LaunchChoice } from "../../packages/federation/relay/viewer";
 import { icon } from "./images";
-import type { ConnectBackendOption, ConnectLaunchModel, ConnectLaunchOptions } from "./todos";
+import type { ConnectBackendOption, ConnectLaunchModel, ConnectLaunchOptions, ConnectProjectTarget } from "./todos";
 
 type Access = NonNullable<LaunchChoice["access"]>;
 type Workspace = NonNullable<LaunchChoice["workspace"]>;
 
 /** What a person chose for one provider on one computer. Absent means "as it opened". */
 export type LaunchPicks = { model?: string; effort?: string; speed?: CodexSpeed; access?: Access };
+
+/** Where a person chose to run in one project. An empty environment is a choice of none. */
+export type LaunchPlace = { workspace?: Workspace; environment?: string };
+
+type LaunchProject = Partial<ConnectProjectTarget>;
 
 export type LaunchState = {
   options: ConnectLaunchOptions;
@@ -17,11 +23,14 @@ export type LaunchState = {
   access?: Access;
   /** Absent where the project has no choice. */
   workspace?: Workspace;
+  /** The one it sets up with, or an empty string for none. Absent where the project has none. */
+  environment?: string;
+  environments: readonly { id: string; name?: string }[];
   /**
    * Choices the computer no longer offers. They are shown as missing and stop
    * Start. Nothing else takes their place.
    */
-  gone: readonly (keyof LaunchPicks | "workspace")[];
+  gone: readonly (keyof LaunchPicks | keyof LaunchPlace)[];
 };
 
 const ACCESS: Record<Access, string> = { default: "Default Access", auto: "Auto", "full-access": "Full Access" };
@@ -31,7 +40,8 @@ export const modelLabel = (model: ConnectLaunchModel) => model.label ?? model.id
 
 /** The settings a sheet shows: the person's picks over what the computer opens on. */
 export function launchState(options: ConnectLaunchOptions, picks: LaunchPicks,
-  opens?: Workspace, place?: Workspace): LaunchState {
+  project: LaunchProject = {}, place: LaunchPlace = {}): LaunchState {
+  const opens = project.workspace;
   const gone: LaunchState["gone"][number][] = [];
   const wanted = picks.model ?? options.model;
   const model = options.models.find(({ id }) => id === wanted);
@@ -42,13 +52,18 @@ export function launchState(options: ConnectLaunchOptions, picks: LaunchPicks,
   if (model && picks.speed !== undefined && picks.speed !== "standard" && !speeds.includes(picks.speed)) gone.push("speed");
   if (picks.access !== undefined && !options.access.includes(picks.access)) gone.push("access");
   // Local is all that is left where a project has stopped offering a worktree.
-  if (!opens && place === "worktree") gone.push("workspace");
-  const workspace = opens ? place ?? opens : place === "worktree" ? place : undefined;
+  if (!opens && place.workspace === "worktree") gone.push("workspace");
+  const workspace = opens ? place.workspace ?? opens : place.workspace === "worktree" ? place.workspace : undefined;
+  // A list that is missing can be one the computer read too slowly. It checks
+  // the chosen environment itself.
+  const environments = project.environments ?? (place.environment ? [{ id: place.environment }] : []);
+  if (place.environment && !environments.some(({ id }) => id === place.environment)) gone.push("environment");
   return {
-    options, model, workspace, gone,
+    options, model, workspace, environments, gone,
+    environment: environments.length ? place.environment ?? project.environment ?? "" : undefined,
     effort: picks.effort ?? model?.effort,
     speed: picks.speed ?? (model && model.id === options.model ? options.speed : undefined) ?? "standard",
-    access: picks.access ?? options.access[0],
+    access: picks.access ?? options.opens ?? options.access[0],
   };
 }
 
@@ -62,6 +77,7 @@ export function launchValues(state: LaunchState, picks: LaunchPicks): { model?: 
       : picks.speed ?? (state.model && state.speed),
     access: state.access,
     workspace: state.workspace,
+    environment: state.environment,
   };
 }
 
@@ -79,6 +95,35 @@ export function pickModel(options: ConnectLaunchOptions, picks: LaunchPicks, id:
 export function pickSetting(options: ConnectLaunchOptions, picks: LaunchPicks, choice: LaunchPicks): LaunchPicks {
   const model = "effort" in choice || "speed" in choice ? picks.model ?? options.model : picks.model;
   return { ...picks, model, ...choice };
+}
+
+/** Ask this often what became of a Start, and give up after this many asks in a row without an answer. */
+export const followEveryMs = 3000, followMisses = 40;
+
+/**
+ * What became of a Start that the computer is still working on. A worktree and
+ * its environment can take minutes, across a locked iPhone or a new network.
+ * This only asks, through whatever session there is. It never starts anything.
+ */
+export async function followStart<Page extends { get(field: number): unknown }>(ask: () => Promise<Page> | undefined): Promise<Page> {
+  for (let missed = 0; missed < followMisses;) {
+    await new Promise<void>(resolve => setTimeout(resolve, followEveryMs));
+    // Nothing answers a locked iPhone, so that time says nothing about the computer.
+    if (document.hidden) continue;
+    missed++;
+    try {
+      const page = await ask();
+      if (!page) continue;
+      if (page.get(4) !== "dispatching") return page;
+      missed = 0;
+    } catch (error) {
+      if (!(error instanceof ReadError) || wireRetryable[error.code as WireErrorCode]) continue;
+      // It restarted, and cannot say how far it got.
+      if (error.code === WireErrorCode.ERR_RESOURCE_NOT_FOUND) break;
+      throw error;
+    }
+  }
+  throw new ReadError(WireErrorCode.ERR_PEER_DISCONNECTED);
 }
 
 type Item = { value: string; label: string; off?: boolean; group?: string };
@@ -156,29 +201,33 @@ export class LaunchControls {
   readonly speed = new Pick("Speed", "speed", true);
   readonly access = new Pick("Access");
   readonly workspace = new Pick("Workspace");
+  readonly environment = new Pick("Environment", "environment");
 
-  constructor(changed: { pick(picks: LaunchPicks): void; place(workspace: Workspace): void }) {
+  constructor(changed: { pick(picks: LaunchPicks): void; place(place: LaunchPlace): void }) {
     this.effort.select.onchange = () => changed.pick({ effort: this.effort.select.value });
     this.speed.select.onchange = () => changed.pick({ speed: this.speed.select.value as CodexSpeed });
     this.access.select.onchange = () => changed.pick({ access: this.access.select.value as Access });
-    this.workspace.select.onchange = () => changed.place(this.workspace.select.value as Workspace);
+    this.workspace.select.onchange = () => changed.place({ workspace: this.workspace.select.value as Workspace });
+    this.environment.select.onchange = () => changed.place({ environment: this.environment.select.value.slice(1) });
   }
 
-  get all() { return [this.effort, this.speed, this.access, this.workspace]; }
+  get all() { return [this.effort, this.speed, this.access, this.workspace, this.environment]; }
 
   show(state: LaunchState | undefined) {
-    const { options, model, gone = [], effort, speed, access, workspace } = state ?? {};
+    const { options, model, gone = [], effort, speed, access, workspace, environment, environments = [] } = state ?? {};
     const lost = (field: LaunchState["gone"][number], text: string) => gone.includes(field) ? text : undefined;
     this.effort.show(model?.efforts.map(value => ({ value, label: effortLabel(value) })) ?? [], effort,
       { text: effort === "xhigh" ? "Extra" : undefined, lost: lost("effort", "Choose reasoning") ?? (model?.efforts.length && !effort ? "Reasoning" : undefined) });
     this.speed.show(model && model.speeds.length > 1
       ? model.speeds.map(value => ({ value, label: CODEX_SPEED_LABELS[value] })) : [], speed,
     { text: speed === "standard" ? "" : undefined, on: speed !== "standard", lost: lost("speed", "Choose a speed") });
-    this.access.show([
-      ...options?.access.map(value => ({ value, label: ACCESS[value] })) ?? [],
-      ...options?.withheld.map(value => ({ value, label: ACCESS[value] + " (on the computer only)", off: true })) ?? [],
-    ], access, { lost: lost("access", "Choose access") });
+    this.access.show(options?.access.map(value => ({ value, label: ACCESS[value] })) ?? [], access,
+      { lost: lost("access", "Choose access") });
     this.workspace.show(!workspace ? [] : (gone.includes("workspace") ? ["local" as const] : ["local" as const, "worktree" as const])
       .map(value => ({ value, label: WORKSPACE[value] })), workspace, { lost: lost("workspace", "Choose where") });
+    // "=" keeps a choice of none apart from no choice, which a menu shows as empty.
+    this.environment.show(environment === undefined ? [] : [{ value: "=", label: "No environment" },
+      ...environments.map(({ id, name }) => ({ value: "=" + id, label: name ?? id }))], "=" + environment,
+    { lost: lost("environment", "Choose an environment") });
   }
 }

@@ -3,9 +3,10 @@ import fc from "fast-check";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import type { BackendModelOption } from "@pwragent/shared/contracts/backend";
 import type { ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
+import type { CodexEnvironmentOption } from "@pwragent/shared/contracts/navigation";
 import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { codexSpeedSettings } from "@pwragent/shared/codex-speed";
-import { admitLaunch, describeLaunch, launchRow, maxLaunchBytes, type LaunchProvider } from "../federation/connect-launch";
+import { admitEnvironment, admitLaunch, describeEnvironments, describeLaunch, launchRow, maxLaunchBytes, type LaunchProvider } from "../federation/connect-launch";
 import { connectOwnerPort } from "../federation/connect-owner";
 
 const levels = ["low", "medium", "high", "xhigh"];
@@ -48,7 +49,7 @@ describe("what a phone may choose for a new thread", () => {
         }
         expect(admitted).toBe(offered);
         expect(offer.access[0]).toBe("default");
-        expect(offer.access).not.toContain("full-access");
+        expect(offer.access).toContain(offer.opens);
       }), { numRuns: 100 });
   });
 
@@ -62,7 +63,10 @@ describe("what a phone may choose for a new thread", () => {
         return;
       }
       const row = offer.models.find(model => model.id === offer.model)!;
-      admitLaunch(provider, { model: row.id, reasoningEffort: row.effort, ...codexSpeedSettings(offer.speed!) });
+      admitLaunch(provider, { model: row.id, reasoningEffort: row.effort, executionMode: offer.opens, ...codexSpeedSettings(offer.speed!) });
+      // The access last used here, unless this provider has lost it.
+      if (offer.access.includes(saved.executionMode)) expect(offer.opens).toBe(saved.executionMode);
+      else expect(offer.opens).toBe("default");
       if (offer.models.some(({ id }) => id === saved.model)) expect(offer.model).toBe(saved.model);
     }), { numRuns: 100 });
   });
@@ -81,24 +85,53 @@ describe("what a phone may choose for a new thread", () => {
 });
 
 function owner(executionModes: LaunchProvider["executionModes"]) {
-  const startThread = vi.fn(async () => ({ backend: "codex", threadId: "t", executionMode: "default" }));
-  const registry = { startThread, rememberPhoneLaunchSettings: vi.fn(), listBackends: async () => ({ backends: [{ kind: "codex", label: "Codex",
+  const startThread = vi.fn(async (_request: Record<string, unknown>) => ({ backend: "codex", threadId: "t", executionMode: "default" }));
+  const registry = { startThread, rememberPhoneLaunchSettings: vi.fn(),
+    readLaunchpadEnvironments: async () => new Map(), listBackends: async () => ({ backends: [{ kind: "codex", label: "Codex",
     available: true, capabilities: { createThread: true }, executionModes, launchpadOptions: { models: [{ id: "m1" }] } }] }) };
   return { startThread, create: connectOwnerPort(registry as unknown as Parameters<typeof connectOwnerPort>[0],
     {} as Parameters<typeof connectOwnerPort>[1]).createThread! };
 }
 const available = modes.map(mode => ({ mode, label: mode, available: true }));
 
-it("never starts Full Access for a phone, whatever the provider offers", async () => {
+it("starts Full Access for a phone that chose it, and never for one that did not", async () => {
   const { create, startThread } = owner(available);
-  await expect(create({ backend: "codex", model: "m1", choice: { executionMode: "full-access" } }))
-    .rejects.toMatchObject({ wireCode: WireErrorCode.ERR_SCOPE_DENIED, message: "Full Access can only be started on the computer." });
+  await create({ backend: "codex", model: "m1", choice: { executionMode: "full-access" } });
+  await create({ backend: "codex", model: "m1", choice: {} });
+  await create({ backend: "codex", model: "m1" });
+  expect(startThread.mock.calls.map(([request]) => [request.executionMode, request.rejectExecutionModePromotion]))
+    .toEqual([["full-access", true], ["default", true], ["default", true]]);
+});
+
+it("refuses an access the runtime has lost, rather than starting on Default Access", async () => {
+  const { create, startThread } = owner(available.map(option => ({ ...option, available: option.mode === "default" })));
+  for (const executionMode of ["auto", "full-access"] as const) await expect(create({ backend: "codex", model: "m1", choice: { executionMode } }))
+    .rejects.toMatchObject({ wireCode: WireErrorCode.ERR_INVALID_REQUEST });
   expect(startThread).not.toHaveBeenCalled();
 });
 
-it("refuses Auto where the runtime has lost it, rather than starting on Default Access", async () => {
-  const { create, startThread } = owner(available.map(option => ({ ...option, available: option.mode !== "auto" })));
-  await expect(create({ backend: "codex", model: "m1", choice: { executionMode: "auto" } }))
-    .rejects.toMatchObject({ wireCode: WireErrorCode.ERR_INVALID_REQUEST });
-  expect(startThread).not.toHaveBeenCalled();
+const environment = (id: string, name = id): CodexEnvironmentOption => ({ id, name, sourcePath: "/" + id, actions: [] });
+it("property: runs the environment that was asked for, the one it opens on, or says it is gone", () => {
+  const names = ["web", "ios", "gone"];
+  fc.assert(fc.property(fc.subarray(names.slice(0, 2)), fc.constantFrom(undefined, null, ...names), fc.constantFrom(undefined, ...names),
+    (here, requested, remembered) => {
+      const options = here.map(id => environment(id)), offer = describeEnvironments(options, remembered);
+      expect(offer.options.map(({ id }) => id)).toEqual(here);
+      const asked = requested === undefined ? remembered : requested;
+      if (requested && !here.includes(requested)) {
+        expect(() => admitEnvironment(options, requested, remembered)).toThrow("no longer in this project");
+        return;
+      }
+      const runs = admitEnvironment(options, requested, remembered)?.id;
+      expect(runs).toBe(here.find(id => id === asked));
+      // A phone that takes what is on show gets what the computer would open on.
+      if (requested === undefined) expect(runs).toBe(offer.opens);
+    }), { numRuns: 100 });
+});
+
+it("always lists the environment a project opens on, within the limit", () => {
+  const offer = describeEnvironments(Array.from({ length: 40 }, (_, i) => environment("e" + i, "é".repeat(200))), "e39");
+  expect(offer.options).toHaveLength(16);
+  expect(offer.options.at(-1)!.id).toBe("e39");
+  expect(offer.options[0]!.name!.length).toBeLessThanOrEqual(64);
 });

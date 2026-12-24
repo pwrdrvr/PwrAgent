@@ -70,6 +70,9 @@ export type ConnectProjectTarget = {
   defaultBackend?: string;
   /** Where a thread opens. Absent where the project has no choice. */
   workspace?: "local" | "worktree";
+  /** The project's environments, and the one a thread opens on. Absent where it has none to offer. */
+  environments?: { id: string; name?: string }[];
+  environment?: string;
 };
 
 export type ConnectLaunchModel = {
@@ -92,7 +95,8 @@ export type ConnectLaunchOptions = {
   model?: string;
   speed?: CodexSpeed;
   access: LaunchAccess[];
-  withheld: LaunchAccess[];
+  /** The access it opens on. */
+  opens?: LaunchAccess;
 };
 
 export type ConnectBackendOption = {
@@ -138,7 +142,7 @@ function decodeLaunch(value: DetCbor | undefined): ConnectLaunchOptions | undefi
         efforts: list(row.get(5)), speeds: list<CodexSpeed>(row.get(6)) };
     }),
     more: num(value.get(2)), model: str(value.get(3)), speed: str(value.get(4)) as CodexSpeed | undefined,
-    access: list<LaunchAccess>(value.get(5)), withheld: list<LaunchAccess>(value.get(6)),
+    access: list<LaunchAccess>(value.get(5)), opens: str(value.get(6)) as LaunchAccess | undefined,
   };
 }
 
@@ -154,8 +158,13 @@ export function decodeLaunchTargets(page: Fields): ConnectLaunchTargets {
       if (!key || !rawLabel) continue;
       const label = sanitizeProjectDisplayName(rawLabel, { projectKey: key })
         ?? (kind === "scratch" ? "Scratch" : FALLBACK_PROJECT_UNAVAILABLE_LABEL);
+      const environments = row.get(6);
       projects.push({ key, label, kind, defaultBackend: str(row.get(4)),
-        workspace: str(row.get(5)) as ConnectProjectTarget["workspace"] });
+        workspace: str(row.get(5)) as ConnectProjectTarget["workspace"],
+        ...(Array.isArray(environments) && { environment: str(row.get(7)), environments: environments.map(raw => {
+          const item = fields(raw);
+          return { id: String(item.get(1)), name: str(item.get(2)) };
+        }) }) });
     }
   }
   const backends: ConnectBackendOption[] = [];

@@ -11968,6 +11968,8 @@ export class DesktopBackendRegistry {
      * new worktree. A named environment has never run there.
      */
     rerunCodexEnvironmentSetup?: boolean;
+    /** The environment as the caller read it. A new worktree has no uncommitted environment file. */
+    codexEnvironment?: CodexEnvironmentOption;
     linkedDirectories?: LinkedDirectorySummary[];
     /**
      * Initial prompt-derived placeholder title for a newly created ACP thread
@@ -11987,6 +11989,13 @@ export class DesktopBackendRegistry {
   /** What New Chat opens on, for the launch settings a phone sees. */
   readLaunchpadDefaults(): Promise<NavigationLaunchpadDefaults> {
     return this.overlayStore.getLaunchpadDefaults();
+  }
+
+  /** The environment New Chat opens on in each project. */
+  async readLaunchpadEnvironments(): Promise<Map<string, string>> {
+    const launchpads = await this.overlayStore.listDirectoryLaunchpads();
+    return new Map(launchpads.flatMap(({ directoryKey, codexEnvironmentId, codexEnvironmentExecutionTarget }) =>
+      codexEnvironmentId && codexEnvironmentExecutionTarget !== "remote" ? [[directoryKey, codexEnvironmentId]] : []));
   }
 
   rememberPhoneLaunchSettings(
@@ -12226,6 +12235,7 @@ export class DesktopBackendRegistry {
       mcpProviderServersEnabled,
       codexSkillProfileId,
       rerunCodexEnvironmentSetup,
+      codexEnvironment,
       pendingStart: _pendingStart,
       ...request
     } = params;
@@ -12299,6 +12309,7 @@ export class DesktopBackendRegistry {
             cwd,
             forceSetup: rerunCodexEnvironmentSetup,
             onSetupProgress: pending?.setupProgress,
+            restoredEnvironment: codexEnvironment,
             sourceRuntime: request.codexEnvironmentRuntime,
             workMode: effectiveWorkMode ?? "local",
           });

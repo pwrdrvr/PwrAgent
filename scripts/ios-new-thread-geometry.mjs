@@ -31,15 +31,17 @@ export async function openViewer(host, identity, signal, changed, offline) {
     checkLiveness: noop, close: () => identity.socket.close(), followThread: noop, followText: noop,
     async read(method, params) {
       if (method === "connect.image") return tuple(scene.blind);
+      if (scene.working && method !== "collection.read") return new Map([[4, "dispatching"]]);
       if (method === "command.dispatch") {
         scene.backends = scene.backends.map(backend => ({ ...backend, models: backend.models.slice(1), opens: backend.models[1]?.[0] }));
         throw new ReadError(0x0404, scene.refusal, false);
       }
       if (params.get(1) === 2) {
         const model = ([id, label, group, effort, efforts, speeds]) => tuple(id, label, group, effort, efforts, speeds);
-        const rows = [tuple("scratch", "Scratch", "scratch"), tuple("app", scene.project ?? "PwrAgnt", "project", undefined, scene.old ? undefined : "worktree")];
-        const backends = scene.backends.map(({ id, label, models, opens, access = ["default", "auto"] }) => scene.old ? tuple(id, label)
-          : tuple(id, label, undefined, tuple(models.map(model), undefined, opens, undefined, access, ["full-access"])));
+        const rows = [tuple("scratch", "Scratch", "scratch"), tuple("app", scene.project ?? "PwrAgnt", "project", undefined, scene.old ? undefined : "worktree",
+          scene.environments?.map(name => tuple(name.toLowerCase(), name)), scene.environments?.[0].toLowerCase())];
+        const backends = scene.backends.map(({ id, label, models, opens, access = ["default", "auto", "full-access"] }) => scene.old ? tuple(id, label)
+          : tuple(id, label, undefined, tuple(models.map(model), undefined, opens, undefined, access, scene.access ?? "default")));
         return new Map([[6, scene.scratch ? rows : rows.reverse()], [10, tuple(backends, backends[0].get(1))]]);
       }
       return new Map([[6, []]]);
@@ -65,9 +67,11 @@ const claude = { id: "claude", label: "Claude", opens: "opus", models: [["opus",
 const long = { id: "codex", label: "Codex", opens: "@x/y", models: [
   ["@x/y", "Refuseless / community-model-70b-instruct-q6_K_M", "Refuseless", "xhigh", levels, ["standard", "fast"]]] };
 const scenes = {
-  opens: { names: ["Studio", "Mini"], backends: [codex, claude] },
+  opens: { names: ["Studio", "Mini"], backends: [codex, claude], environments: ["Web app", "iPhone app"] },
   writing: { names: ["Studio", "Mini"], backends: [codex, claude], width: 375, height: 407, text: "The settings header overlaps on small phones. Fix it like the second shot.", fast: true },
-  long: { names: ["Avery’s 16-inch MacBook Pro", "Mini"], project: "customer-notifications-service", backends: [long, claude], width: 320, height: 352, text: "Fix the flaky test" },
+  long: { names: ["Avery’s 16-inch MacBook Pro", "Mini"], project: "customer-notifications-service", backends: [long, claude], width: 320, height: 352, text: "Fix the flaky test",
+    access: "full-access", environments: ["Notifications service with local queues"] },
+  setup: { names: ["Studio", "Mini"], backends: [codex, claude], environments: ["Web app"], text: "Fix the flaky test", start: true, working: true, width: 320, height: 420 },
   plain: { names: ["Studio"], scratch: true, backends: [{ id: "acp:x", label: "Local agent", models: [], access: ["default"] }] },
   old: { names: ["Studio", "Mini"], old: true, backends: [codex, claude], width: 320, height: 568 },
   refused: { names: ["Studio", "Mini"], backends: [codex, claude], text: "Fix the flaky test", start: true, width: 320, height: 352,
@@ -95,9 +99,9 @@ try {
     if (scene.fast) await page.getByLabel("Speed").selectOption("fast");
     if (scene.start) {
       await page.locator(".start").click();
-      await page.locator(".new-thread-error:visible").waitFor();
+      await page.locator(scene.working ? ".new-thread-progress:visible" : ".new-thread-error:visible").waitFor();
       // The computer has dropped the model. A Start that is off has to look it.
-      await page.waitForFunction(() => document.querySelector(".pick.model.lost"));
+      if (!scene.working) await page.waitForFunction(() => document.querySelector(".pick.model.lost"));
     }
     await page.waitForTimeout(150);
     await page.screenshot({ path: join(out, name + ".png") });
@@ -120,7 +124,10 @@ try {
       }
     }
     const dot = () => page.evaluate(() => getComputedStyle(document.querySelector(".start .dot")).backgroundColor);
-    expect((await dot() === "rgb(255, 138, 31)") === !scene.start, "Start looks " + await dot());
+    expect((await dot() === "rgb(255, 138, 31)") === (!scene.start || !!scene.working), "Start looks " + await dot());
+    for (const control of facts.controls) if (/^(Access|Workspace)$/.test(control.name)) expect(!control.cut, control.name + " is cut short");
+    const environment = facts.controls.find(control => control.name === "Environment");
+    expect(!environment || !environment.cut || environment.width >= 50, "a long environment name has only " + environment?.width + "px");
     const model = facts.controls.find(control => control.name === "Model");
     expect(model && (!model.cut || model.width >= 100), "a long model name has only " + model?.width + "px");
     await page.close();

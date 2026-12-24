@@ -289,6 +289,7 @@ describe("Connect v5 thread creation and to-do cards", () => {
       expect(createdCalls).toHaveBeenCalledWith({
         backend: "codex",
         projectKey: "directory:/Users/dev/PwrAgnt",
+        projectLabel: "PwrAgnt",
         cwd: "/Users/dev/PwrAgnt",
         model: "gpt-5.4",
         title: "Audit",
