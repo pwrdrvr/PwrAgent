@@ -47,19 +47,23 @@ export function displayAgentCommand(command: string): string {
   }
 }
 
-/**
- * Codex often starts a background command as a heredoc script of dozens of
- * lines. Every place that names the command shows this one-line preview; only
- * the expanded rail row shows the whole text.
- */
-export function agentCommandPreview(command: string): AgentCommandPreview {
-  const lines = displayAgentCommand(command).trim().split(/\r?\n/);
+function previewCommandText(visible: string): AgentCommandPreview {
+  const lines = visible.trim().split(/\r?\n/);
   const first = lines[0].trimEnd();
   return {
     text: lines.length > 1 ? `${first} …` : first,
     lineCount: lines.length,
     cut: lines.length > 1 || first.length > AGENT_COMMAND_PREVIEW_CHARS,
   };
+}
+
+/**
+ * Codex often starts a background command as a heredoc script of dozens of
+ * lines. Every place that names the command shows this one-line preview; only
+ * the expanded rail row shows the whole text.
+ */
+export function agentCommandPreview(command: string): AgentCommandPreview {
+  return previewCommandText(displayAgentCommand(command));
 }
 
 /** Break opportunities after each separator, so a path wraps at a directory. */
@@ -137,7 +141,7 @@ export function BackgroundTerminalsView(props: BackgroundTerminalsViewProps) {
             terminal.memoryKb !== undefined ? `${(terminal.memoryKb / 1024).toFixed(1)} MiB` : undefined,
           ].filter(Boolean).join(" · ");
           const command = displayAgentCommand(terminal.command);
-          const preview = agentCommandPreview(command);
+          const preview = previewCommandText(command);
           const kindLabel = terminal.kind === "agent" ? "Sub-agent" : terminal.kind === "task" ? "Task" : undefined;
           return (
             <details key={terminal.processId}

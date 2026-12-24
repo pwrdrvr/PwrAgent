@@ -183,7 +183,15 @@ async function cleanupInterruptedAcquire(
   return latest?.state === "ended";
 }
 
-type QueuedContinuationOutcome = "registered" | "short_hold" | "unavailable";
+type QueuedContinuationOutcome = "registered" | "short_hold" | "unavailable" | "settled";
+
+function registrationResultIsActive(value: unknown): boolean {
+  if (!value || typeof value !== "object") return true;
+  const dependencies = (value as { dependencies?: unknown }).dependencies;
+  if (!Array.isArray(dependencies) || dependencies.length === 0) return true;
+  const status = (dependencies[0] as { status?: unknown } | undefined)?.status;
+  return status === "waiting" || status === "ready" || status === "dispatching";
+}
 
 function parseOptionalContinuation(value: unknown): string | undefined {
   if (value === undefined) return undefined;
@@ -271,7 +279,7 @@ async function acquireCheckout(
         ...(receipt.outcome === "queued" ? { queueEntryId: receipt.queueEntryId } : {}),
         position: status.position,
         ...(registration === "registered" ? { continuationRegistered: true as const } : {}),
-        next: queuedOutcomeNextStep(registration, resourceId, idempotencyKey),
+        ...(registration === "settled" ? {} : { next: queuedOutcomeNextStep(registration, resourceId, idempotencyKey) }),
       };
     }
   } else if (interrupted()) {
@@ -453,24 +461,52 @@ function createCheckoutOperationHandler(
   // Requests that already had their one bounded wait. Agents waited in 45s
   // rounds, a turn each, instead of registering a continuation.
   const boundedWaits = new Set<string>();
+  // Per-(actor, resource) monotonic counter bumped whenever the thread cancels
+  // or releases its own checkout, so a concurrent request's late continuation
+  // registration cannot leave a zombie wait after withdrawEndedResourceCheckouts.
+  const ownEndEpochs = new Map<string, number>();
+  const ownEndKey = (actorKey: string, resourceId: string) => `${actorKey}\0${resourceId}`;
+  const readOwnEndEpoch = (actorKey: string, resourceId: string) => ownEndEpochs.get(ownEndKey(actorKey, resourceId)) ?? 0;
+  const bumpOwnEndEpoch = (actorKey: string, resourceId: string) => {
+    const key = ownEndKey(actorKey, resourceId);
+    const next = (ownEndEpochs.get(key) ?? 0) + 1;
+    if (!ownEndEpochs.has(key) && ownEndEpochs.size >= MAX_TRACKED_BOUNDED_WAITS) {
+      ownEndEpochs.delete(ownEndEpochs.keys().next().value!);
+    }
+    ownEndEpochs.set(key, next);
+  };
   const ensureQueuedContinuation = async (
     context: AgentToolCallContext,
+    actor: ReturnType<DesktopResourceCheckoutService["threadActor"]>,
     params: {
       resourceId: string;
       idempotencyKey: string;
       expectedDurationMs: number;
       purpose: string;
       explicitContinuation?: string;
+      startEndEpoch: number;
     },
   ): Promise<QueuedContinuationOutcome> => {
     if (params.expectedDurationMs < MIN_CHECKOUT_CONTINUATION_HOLD_MS) return "short_hold";
     if (!registerContinuation) return "unavailable";
+    if (readOwnEndEpoch(actor.key, params.resourceId) !== params.startEndEpoch) return "settled";
     const alreadyRegistered = continuations.registered?.(context, params.resourceId, params.idempotencyKey) === true;
     if (alreadyRegistered && params.explicitContinuation === undefined) return "registered";
+    // Replayed receipts or concurrent cancellations can report outcome: "queued"
+    // after the checkout has already ended; never create a zombie wait for them.
+    if (!alreadyRegistered && typeof service.status === "function") {
+      const live = await service.status(actor, params.resourceId, params.idempotencyKey).catch(() => undefined);
+      if (live?.state === "ended") return "settled";
+    }
+    if (readOwnEndEpoch(actor.key, params.resourceId) !== params.startEndEpoch) return "settled";
     const continuation = params.explicitContinuation ?? defaultCheckoutContinuation(params.resourceId, params.purpose);
     try {
-      await registerContinuation(context, params.resourceId, params.idempotencyKey, continuation);
-      return "registered";
+      const created = await registerContinuation(context, params.resourceId, params.idempotencyKey, continuation);
+      if (readOwnEndEpoch(actor.key, params.resourceId) !== params.startEndEpoch) {
+        await ownCheckoutEnded?.(context, params.resourceId).catch(() => undefined);
+        return "settled";
+      }
+      return registrationResultIsActive(created) ? "registered" : "settled";
     } catch {
       return alreadyRegistered ? "registered" : "unavailable";
     }
@@ -520,9 +556,16 @@ function createCheckoutOperationHandler(
       return views.map((view) => projectCompactDiscoverView(view, includeQueue));
     }
     if (op === "resource_checkout_acquire") {
+      const targetResourceId = args.resourceId === undefined
+        ? service.localMachineResourceId()
+        : typeof args.resourceId === "string" ? args.resourceId.trim() : "";
+      const startEndEpoch = targetResourceId ? readOwnEndEpoch(actor.key, targetResourceId) : 0;
       return await acquireCheckout(service, actor, args, context.signal,
-        ownCheckoutEnded && ((resourceId) => ownCheckoutEnded(context, resourceId)),
-        (queued) => ensureQueuedContinuation(context, queued));
+        async (resourceId) => {
+          bumpOwnEndEpoch(actor.key, resourceId);
+          await ownCheckoutEnded?.(context, resourceId);
+        },
+        (queued) => ensureQueuedContinuation(context, actor, { ...queued, startEndEpoch }));
     }
     if (op === "resource_checkout_status" || op === "resource_checkout_wait") {
       const resourceId = text(args.resourceId, "resource ID");
@@ -587,28 +630,32 @@ function createCheckoutOperationHandler(
       throw new Error("This action is unavailable to agents.");
     }
     const explicitContinuation = action.kind === "request" ? parseOptionalContinuation(action.continuation) : undefined;
+    const requestResourceId = action.kind === "request" && typeof action.resourceId === "string" ? action.resourceId.trim() : undefined;
+    const startEndEpoch = requestResourceId ? readOwnEndEpoch(actor.key, requestResourceId) : 0;
     const result = await service.perform(action, actor);
     if ((action.kind === "cancel_request" || action.kind === "release") && result.outcome === "accepted"
       && typeof action.resourceId === "string") {
-      await ownCheckoutEnded?.(context, action.resourceId.trim()).catch(() => undefined);
+      const resourceId = action.resourceId.trim();
+      bumpOwnEndEpoch(actor.key, resourceId);
+      await ownCheckoutEnded?.(context, resourceId).catch(() => undefined);
     }
     if (
       action.kind === "request"
       && result.outcome === "queued"
-      && typeof action.resourceId === "string"
+      && requestResourceId
       && typeof action.idempotencyKey === "string"
     ) {
-      const resourceId = action.resourceId.trim();
+      const resourceId = requestResourceId;
       const idempotencyKey = action.idempotencyKey.trim();
       const expectedDurationMs = typeof action.expectedDurationMs === "number" ? action.expectedDurationMs : 0;
       const purpose = typeof action.purpose === "string" && action.purpose.trim() ? action.purpose.trim() : "reserved work";
-      const registration = await ensureQueuedContinuation(context, {
-        resourceId, idempotencyKey, expectedDurationMs, purpose, explicitContinuation,
+      const registration = await ensureQueuedContinuation(context, actor, {
+        resourceId, idempotencyKey, expectedDurationMs, purpose, explicitContinuation, startEndEpoch,
       });
       return {
         ...result,
         ...(registration === "registered" ? { continuationRegistered: true as const } : {}),
-        next: queuedOutcomeNextStep(registration, resourceId, idempotencyKey),
+        ...(registration === "settled" ? {} : { next: queuedOutcomeNextStep(registration, resourceId, idempotencyKey) }),
       };
     }
     // Name the key as the authority stored it, trimmed, as status and wait do.

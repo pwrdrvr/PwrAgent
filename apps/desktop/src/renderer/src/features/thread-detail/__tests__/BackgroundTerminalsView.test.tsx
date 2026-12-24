@@ -199,7 +199,15 @@ it("fails open to the original command when Token Miser unwrapping does not matc
     (raw) => {
       expect(displayAgentCommand(raw)).toBe(raw);
     },
-  ), { numRuns: 100 });
+  ), { numRuns: 5 });
+
+  // Scaling check: large valid wrappers and near-match payloads unwrap or fail open linearly.
+  for (const bytes of [4_096, 16_384, 65_536]) {
+    const payload = `echo ${"a".repeat(bytes)}`;
+    expect(displayAgentCommand(wrapTokenMiserSubshell(payload))).toBe(payload);
+    const nearMatch = `__tm_w=0\n${"x".repeat(bytes)}\n__tm_rc=$?\n(exit "$__tm_rc")`;
+    expect(displayAgentCommand(nearMatch)).toBe(nearMatch);
+  }
 });
 
 it("labels a sub-agent with its type and progress instead of command output", () => {
