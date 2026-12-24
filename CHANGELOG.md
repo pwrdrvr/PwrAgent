@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.6.38 - 2026-12-24
+- Federation - Move remote Desktop operations onto the native PWF3 protocol and show how each connected computer is reached.
+- Factory Routing - Route approved Factory work by time and recent measured usage when choosing among eligible coding targets.
+- Factory Pull Requests - Refresh work after a PR changes outside PwrAgent or is squash-merged, and retire approvals tied to an older revision.
+- PwrAgent Connect - Refresh the saved Cloudflare gateway expiry when an account audit finds that the credential was renewed externally.
+- Model Effort - Keep the previewed effort when you release the slider and cancel stale drags when the picker or thread changes.
+
 ## v1.6.37 - 2026-12-23
 - Federation - Try direct connections between paired computers through Dormer and PwrDrvr Connect with the new Experimental setting.
 - Running Servers - List servers associated with a thread on Windows. On iPhone, see a thread’s running servers and open its localhost links through Connect.
