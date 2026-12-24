@@ -52,22 +52,26 @@ const jpeg = (seed, width = 300, height = 200, bytes) => file("image.jpeg", "ima
 
 /** One computer: its threads, and what its provider was given. */
 function desk(id) {
-  const desk = { id, threads: ["same"], turns: [], created: [], stored: [], blind: new Set(), messages: new Map(), receipts: new Map(), changed() {},
+  const desk = { id, threads: ["same"], turns: [], created: [], stored: [], asked: [], models: new Map(), blind: new Set(), messages: new Map(), receipts: new Map(), changed() {},
     backends: [{ id: "codex", label: "Codex", defaultModel: "sees" }, { id: "claude", label: "Claude", defaultModel: "blind" }],
     async create(request) {
       const threadId = "new-" + (desk.created.push(request));
       desk.threads.push(threadId);
+      desk.models.set(threadId, request.model);
       return { backend: request.backend, threadId, executionMode: "default" };
     } };
   desk.port = {
     index: async () => ({ directories: [{ key: "/work", label: "App", path: "/work", kind: "directory" }],
-      threads: desk.threads.map(thread => ({ id: thread, source: "codex", title: thread + " on " + id, model: "sees", updatedAt: 1,
+      threads: desk.threads.map(thread => ({ id: thread, source: "codex", title: thread + " on " + id, model: desk.models.get(thread) ?? "sees", updatedAt: 1,
         linkedDirectories: [], inbox: { inInbox: false } })) }),
     backends: () => desk.backends,
     createThread: request => desk.create(request),
     read: async ({ threadId }) => ({ replay: { messages: desk.messages.get(threadId) ?? [], pagination: { hasPreviousPage: false } } }),
     images: {
-      refusal: async ({ backend, model }) => desk.blind.has(model) || desk.blind.has(backend) ? "This model can’t read images." : undefined,
+      async refusal({ backend, model }) {
+        desk.asked.push(model);
+        return desk.blind.has(model) || desk.blind.has(backend) ? "This model can’t read images." : undefined;
+      },
       async stage(bytes) {
         desk.stored.push(Buffer.from(bytes));
         return { type: "localImage", path: "/staged/" + createHash("sha256").update(bytes).digest("hex") };
@@ -446,7 +450,11 @@ it("refuses a provider that cannot see images before any thread exists", async (
   net.studio.backends = net.studio.backends.map(backend => ({ ...backend, defaultModel: "newer" }));
   page.$("#close-new-thread").click();
   await page.newThread();
-  await vi.waitFor(() => expect(start(page).disabled).toBe(false), 3000);
+  // The sheet opens with the list it had, and then reads the current one.
+  await vi.waitFor(() => {
+    expect(net.studio.asked).toContain("newer");
+    expect(start(page).disabled).toBe(false);
+  }, 5000);
   start(page).click();
   await said(page, "Sent");
   expect(net.studio.created).toMatchObject([{ model: "newer" }]);
