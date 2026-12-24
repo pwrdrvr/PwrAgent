@@ -5,7 +5,7 @@ import {
   allFactoryWorkflows, BUILTIN_PR_LATE_WORKFLOW_ID, FACTORY_PR_LATE_SKILLS, resolveFactoryProjectAutomation,
 } from "@pwragent/shared/factory-workflow";
 import { setupSpendingError, offeredSetupGrants, type FactorySetupGrant } from "@pwragent/shared/setup-proposal";
-import type { FactorySetupEnvironment } from "../factory/factory-project-setup";
+import { factorySetupModelCatalog, type FactorySetupEnvironment } from "../factory/factory-project-setup";
 import { createFactorySetupReconciler, type FactoryReconciliationPorts } from "../factory/factory-setup-reconciliation";
 import { factorySettingsRevision } from "../settings/factory-project-automation";
 import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
@@ -412,4 +412,25 @@ it("only commits before a concurrent fleet cap reduction", async () => {
   await fc.assert(fc.asyncProperty(
     fc.scheduler(), fc.integer({ min: 0, max: 32 }), fc.constantFrom("reduce", "renew", "other"), raceFleetChange,
   ), { numRuns: dstRunCount(5) });
+});
+
+it.each([64, 128, 256])("indexes %i owner models once per grouped setup inspection", async (count) => {
+  const { env, engine, ports, state } = fixture();
+  let reads = 0;
+  const catalog = [{
+    kind: "codex" as const, available: true, account: { accountId: "owner", planType: "pro" },
+    launchpadOptions: { models: Array.from({ length: count }, (_, i) => ({
+      get id() { reads++; return i === count - 1 ? "coder" : "model-" + i; },
+    })) },
+  }];
+  const decision = { model: "jev-latest", accountRevision: "fixture" };
+  ports.environment = async () => ({ ...env, ...factorySetupModelCatalog(catalog, [decision]) });
+  const plan = await engine.plan(projectKey, { models: { fallback: "coder" }, semiAuto: true, turnMaxUsd: 1 });
+  expect(plan.codingPlan?.requiresConfirmation).toBe(true);
+  expect(reads).toBeLessThanOrEqual(2 * count);
+  catalog[0]!.account.accountId = "different";
+  const changed = await engine.apply(plan, plan.requiredGrants);
+  expect(changed.status).toBe("stale");
+  expect(state.commits).toEqual([]);
+  expect(reads).toBeLessThanOrEqual(4 * count);
 });

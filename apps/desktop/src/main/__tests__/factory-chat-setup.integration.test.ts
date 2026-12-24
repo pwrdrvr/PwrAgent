@@ -12,7 +12,7 @@ import { DesktopConfigStore } from "../settings/config-store/desktop-config-stor
 import { DurableConfigSnapshotStore } from "../storage/durable-config-snapshot-store";
 import { SetupProposalStore } from "@pwragent/sqlite-storage/setup-proposal-store";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
-import { factoryModelChoices, factoryModelPlan, type FactorySetupEnvironment } from "../factory/factory-project-setup";
+import { factorySetupModelCatalog, type factoryModelChoices, type FactorySetupEnvironment } from "../factory/factory-project-setup";
 import { createFactorySetupReconciler } from "../factory/factory-setup-reconciliation";
 import { StateDb } from "../state/state-db";
 import { emitCompletedTurn, MockBackendClient, nonRepositoryCwd } from "./helpers/backend-registry-fixture";
@@ -86,8 +86,7 @@ decision_model = "jev-latest"
     localOnly: false, localThreadRefs: [], repositoryKey: "github.com/example/fixture",
     githubEnabled: true, recoveryEnabled: true, config: settings.read("factory"),
     jevModel: binding()?.model, decisionRevision: () => binding()?.accountRevision,
-    modelChoices: () => factoryModelChoices(catalog, [binding()]),
-    modelPlan: (choices, options) => factoryModelPlan(choices, catalog, binding(), options),
+    ...factorySetupModelCatalog(catalog, [binding()]),
   });
   const readRegisteredPolicy = async () => ({
     directory: nonRepositoryCwd, origin: { host: "github.com", owner: "example", repo: "fixture" },

@@ -97,7 +97,26 @@ export function factoryModelPlan(
   models: FactoryModelSelection["models"], backends: Catalog, decision?: Decision,
   modelOptions?: FactoryModelSelection["modelOptions"],
 ): Plan {
-  const choices = factoryModelChoices(backends, [decision]);
+  return factorySetupModelCatalog(backends, [decision]).modelPlan(models, modelOptions);
+}
+
+/** Each owner read gets a new index. Never reuse account evidence across inspections. */
+export function factorySetupModelCatalog(backends: Catalog, decisions: readonly (Decision | undefined)[]) {
+  const choices = factoryModelChoices(backends, decisions);
+  const coding = new Map(choices.coding.map((choice) => [choice.model, choice]));
+  return {
+    modelChoices: () => choices,
+    modelPlan: (models: FactoryModelSelection["models"], options?: FactoryModelSelection["modelOptions"]) =>
+      evaluateModelPlan(models, choices.decision, coding, options),
+  };
+}
+
+type Choices = ReturnType<typeof factoryModelChoices>;
+
+function evaluateModelPlan(
+  models: FactoryModelSelection["models"], decisions: Choices["decision"],
+  coding: ReadonlyMap<string, Choices["coding"][number]>, modelOptions?: FactoryModelSelection["modelOptions"],
+): Plan {
   const summaries: string[] = [];
   const holds: string[] = [];
   const invalidChoices: string[] = [];
@@ -113,7 +132,7 @@ export function factoryModelPlan(
       return [role];
     }
     if (role === "decision") {
-      const route = choices.decision.find((item) => item.model === id);
+      const route = decisions.find((item) => item.model === id);
       if (!route || (ref && route.accountRef !== ref)) {
         invalid("Select the configured decision model and a named provider account.");
         return [role, id];
@@ -121,7 +140,7 @@ export function factoryModelPlan(
       summaries.push(`Decision · ${route.provider} / ${id} (${route.accountRef.slice(0, 8)})`);
       return [role, route.provider, id, route.accountRef, ...ref ? [ref] : []];
     }
-    const route = choices.coding.find((item) => item.model === id);
+    const route = coding.get(id);
     if (!route || (ref && ref !== route.accountRef)) {
       invalid(`Cannot verify a unique provider, account and plan for ${role} (${id}).`);
       return [role, id];

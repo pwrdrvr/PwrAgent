@@ -86,7 +86,7 @@ import type { FactoryRun } from "@pwragent/shared/factory-autopilot";
 import { checkedPeerInventory, holdAbsentMemberBranches, IncompleteFactoryPeerInventory } from "../factory/factory-setup-inventory";
 import { factorySpentTodayUsd } from "../factory/factory-launch-spend";
 import { factoryFleetMembers } from "@pwragent/owner-core/factory-fleet";
-import { factoryModelChoices, factoryModelPlan, operatorProjectSetup, type FactorySetupEnvironment, type FactorySetupOrigin } from "../factory/factory-project-setup";
+import { factorySetupModelCatalog, operatorProjectSetup, type FactorySetupEnvironment, type FactorySetupOrigin } from "../factory/factory-project-setup";
 import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
 import { defaultInstanceLabel } from "../federation/federation-instance-label";
 import { readFactoryDeliveryRemote, readFactoryGitCheckout } from "../factory/factory-branch-evidence";
@@ -5101,8 +5101,7 @@ class DesktopAppServerService {
       config: store.read("factory"), localOnly: !origin, repositoryKey,
       jevModel: bindings?.jev?.model,
       decisionRevision: (model) => model && decision(model)?.model === model ? decision(model)?.accountRevision : undefined,
-      modelChoices: () => factoryModelChoices(summaries?.backends ?? [], [bindings?.jev, bindings?.openai]),
-      modelPlan: (choices, options) => factoryModelPlan(choices, summaries?.backends ?? [], decision(choices.decision), options),
+      ...factorySetupModelCatalog(summaries?.backends ?? [], [bindings?.jev, bindings?.openai]),
     };
   }
 
