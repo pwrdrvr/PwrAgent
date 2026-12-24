@@ -4,6 +4,8 @@ import type { StateDb } from "./state-db";
 // This is a provider submission fence, not a role or an authorization.
 // A missing acknowledgement is ambiguous forever, including across lease
 // changes. Neither a new caller nor a new proposal can clear the fence.
+// An acknowledged worker is not ambiguous. An operator-approved proposal may
+// replace that exact worker, which starts a new fence in the same row.
 export const SETUP_BOOTSTRAP_SCHEMA = `
   CREATE TABLE IF NOT EXISTS setup_bootstrap (
     project TEXT PRIMARY KEY, machine TEXT NOT NULL, instance TEXT NOT NULL,
@@ -31,11 +33,20 @@ export class SetupBootstrapStore {
       | undefined;
   }
 
-  reserve(key: Reservation, authorize: () => void) {
+  reserve(key: Reservation, authorize: () => void, replaces?: SetupThread) {
     const db = this.state.raw;
     if (db.inTransaction) throw new Error("Setup requires a durable provider reservation.");
     db.transaction(() => {
       authorize();
+      if (replaces) {
+        if (db.prepare(`UPDATE setup_bootstrap SET proposal = @proposal, version = @version, backend = @backend, thread = NULL
+          WHERE project = @project AND machine = @machine AND instance = @instance
+          AND backend = @oldBackend AND thread = @oldThread`)
+          .run({ ...key, oldBackend: replaces.backend, oldThread: replaces.threadId }).changes !== 1) {
+          throw new Error("The recorded setup worker changed.");
+        }
+        return;
+      }
       db.prepare(`INSERT INTO setup_bootstrap (project, machine, instance, proposal, version, backend)
         VALUES (@project, @machine, @instance, @proposal, @version, @backend)`).run(key);
     }).immediate();

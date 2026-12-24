@@ -1,7 +1,7 @@
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
 import type { AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import {
-  approvableSetupGrants, missingSetupInputs, setupNeedsInput, setupNextStep,
+  approvableSetupGrants, missingSetupInputs, replaceableSetupWorker, setupNeedsInput, setupNextStep,
   type FactorySetupBlocker, type FactorySetupGrant, type FactorySetupRemedy, type SetupDiscovery, type SetupProposal, type SetupProposalRequester,
 } from "@pwragent/shared/setup-proposal";
 import { redactSecretStringValue } from "../util/redact-mcp-tool-args";
@@ -61,13 +61,19 @@ const nextSteps = {
 
 /** One summary of what is effective, what can be approved and what is missing. It describes authority and grants none. */
 function preview(result: SetupDiscovery | SetupProposal) {
-  const { plan } = result;
+  const { plan, worker } = result;
   const proposal = "status" in result ? result : undefined;
   // An operator who already set a daily limit can change it, but nothing is left to ask for.
   const settled = !plan.requiredGrants.length && !plan.prerequisites.length
     && !plan.optIns?.some(({ grant, before }) => grant !== "daily_spend" || !before);
+  // A request made now could not be approved, so the thread must not send one.
+  const waiting = worker && !replaceableSetupWorker(worker) ? worker : undefined;
   const next = proposal ? setupNextStep(proposal)
-    : setupNeedsInput(plan) ? "resolve_blockers" : settled ? "none" : "request";
+    : waiting && !settled ? waiting.state === "unavailable" ? "refresh" : "none"
+      : setupNeedsInput(plan) ? "resolve_blockers" : settled ? "none" : "request";
+  const nextStepDetail = waiting && (proposal ? proposal.status === "failed" : !settled) ? waiting.message
+    : worker && !waiting && (next === "approve" || next === "request") ? worker.message + " " + nextSteps[next]
+      : nextSteps[next];
   const outcome = proposal?.outcome;
   const describe = (grant: FactorySetupGrant) => ({
     grant, allows: allows[grant], changes: plan.changes.filter((change) => change.grant === grant)
@@ -80,7 +86,7 @@ function preview(result: SetupDiscovery | SetupProposal) {
     project: { projectKey: plan.projectKey, repository: plan.repositoryKey ?? null, machine: plan.instanceLabel ?? plan.instanceId },
     modelPlan: plan.info?.find(({ setting }) => setting === "Models and accounts")?.value ?? null,
     nextStep: next,
-    nextStepDetail: nextSteps[next],
+    nextStepDetail,
     ...(outcome ? {
       approved: proposal.approvedGrants,
       verified: { status: outcome.status, at: proposal.readbackAt ?? null, settings: outcome.readback },

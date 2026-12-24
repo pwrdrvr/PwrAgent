@@ -149,6 +149,18 @@ it("previews what can be approved, what is missing and where, without implying m
     expect(await discover.dispatch({}, context)).toMatchObject({ data: { preview: { nextStep } } });
   }
 
+  // A thread asks only when the operator could approve the result.
+  for (const [state, nextStep] of [
+    ["archived", "request"], ["missing", "request"], ["changed", "request"],
+    ["unavailable", "refresh"], ["other_owner", "none"], ["uncertain", "none"],
+  ] as const) {
+    const worker = { state, message: "Worker is " + state + "." };
+    requester.discover.mockResolvedValueOnce({ agent: null, plan, worker });
+    const found = await discover.dispatch({}, context);
+    expect(found).toMatchObject({ ok: true, data: { plan, worker, preview: { nextStep } } });
+    expect(found).toHaveProperty("data.preview.nextStepDetail", expect.stringContaining(worker.message));
+  }
+
   // Only the owner's readback counts as verified, never the values that were proposed.
   requester.status.mockResolvedValueOnce({ ...proposal(plan, "partial"), approvedGrants: ["pr_late"], readbackAt: 5, outcome: {
     status: "partial", readback: [{ setting: "autopilotMode", value: null }],

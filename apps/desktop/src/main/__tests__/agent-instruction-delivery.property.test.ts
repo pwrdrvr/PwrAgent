@@ -949,3 +949,15 @@ it("gates memory mutations on the profile owner across independent database conn
   await expect(second.accessAgentMemorySettings({ ...identity, operation: { action: "read_index" } }))
     .resolves.toMatchObject({ content: "winner" });
 });
+
+// The Setup Agent never runs a turn, so after a restart only this read finds it.
+it.each(["claude", ACP] as const)("reads a %s Agent without a turn by its exact id after a restart", async (backend) => {
+  const { open, root } = await createFixture();
+  const first = open();
+  const { threadId } = await first.registry.startThread({ backend, cwd: root, agent: agent(FIRST) });
+  await first.registry.close();
+  const { registry } = open();
+  expect(await registry.readOwnedThread({ backend, threadId }))
+    .toMatchObject({ id: threadId, source: backend, linkedDirectories: [{ path: root }] });
+  expect(await registry.readOwnedThread({ backend, threadId: "00000000-0000-4000-8000-000000000000" })).toBe("missing");
+});

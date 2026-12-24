@@ -18,6 +18,7 @@ import { projectSetupSnapshot } from "../factory/factory-project-setup";
 import { createFactorySetupReconciler } from "../factory/factory-setup-reconciliation";
 import { StateDb } from "../state/state-db";
 import { emitCompletedTurn, MockBackendClient, nonRepositoryCwd } from "./helpers/backend-registry-fixture";
+import { setupProvider, setupWorkerReads } from "./helpers/setup-worker-host";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 
 it("takes an ordinary MCP request through a durable one-use approval and reports the actual TOML after restart", async () => {
@@ -33,6 +34,7 @@ it("takes an ordinary MCP request through a durable one-use approval and reports
     codexClient, overlayStore: overlay, threadTitleGenerationService: null,
   });
   registry.assignedAgents = new DesktopAssignedAgents(registry, roles);
+  Object.assign(codexClient, setupWorkerReads(setupProvider("restricted")));
   const start = vi.spyOn(codexClient, "startThread").mockResolvedValueOnce({ threadId: "origin" })
     .mockResolvedValue({ threadId: "restricted" });
   const wake = vi.spyOn(registry, "deliverOwnerWakeup");
