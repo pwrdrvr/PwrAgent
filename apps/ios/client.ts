@@ -3176,6 +3176,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       signal.addEventListener("abort", abort, { once: true });
       submitting = true;
       const going = shots.list.map(() => 0);
+      let why = "The images didn’t reach " + named() + ".";
       line(undefined, "clock", "Sending " + counted(shots.count) + "…", button("Stop", abort));
       updateSend();
       try {
@@ -3183,22 +3184,26 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         refusedImages = await imageRefusal(session, { thread }, remote);
         stop.signal.throwIfAborted();
         if (refusedImages) return clearLine();
+        // A new thread's images can still be on their way to this iPhone's
+        // storage. A refused message comes back from there.
+        await shots.saved().catch(error => {
+          why = "The images couldn’t be saved on this iPhone.";
+          throw error;
+        });
+        stop.signal.throwIfAborted();
         for (const [i, { stored, bytes }] of shots.list.entries()) {
           await sendImage(session, { digest: imageBytes(stored!.digest), type: stored!.type, bytes: bytes! }, remote, stop.signal, sent => {
             going[i] = sent / stored!.size;
             shots.progress(going);
           });
         }
-        // A new thread's images can still be on their way to this iPhone's
-        // storage. A refused message comes back from there.
-        await shots.saved();
         stop.signal.throwIfAborted();
         check(session === viewer && replyable());
         images = shots.stored;
       } catch (error) {
         if (signal.aborted) return;
         if (stop.signal.aborted) line(undefined, "alert", "Stopped. Nothing was sent.");
-        else line("fail", "alert", (error instanceof ReadError && error.detail || "The images didn’t reach " + named() + ".")
+        else line("fail", "alert", (error instanceof ReadError && error.detail || why)
           + " Nothing was sent, and your draft is still here.");
         return;
       } finally {

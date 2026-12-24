@@ -9,6 +9,8 @@ type Shot = {
   stored?: StoredImage;
   bytes?: Uint8Array<ArrayBuffer>;
   url?: string;
+  /** Its bytes are also a file on this iPhone. */
+  filed?: boolean;
   /** The share already sent, while a message is going out. */
   sent?: number;
 };
@@ -87,7 +89,7 @@ export class DraftImages {
   private shots: Shot[] = [];
   private working: Promise<unknown> = Promise.resolve();
   private loading?: Promise<void>;
-  private keeping?: Promise<void>;
+  private saving: Promise<void> = Promise.resolve();
   /** Pastes that the iPhone is still converting. */
   private readonly pasting = new Set<object>();
   /** Why something was left out, until the next change. */
@@ -134,7 +136,7 @@ export class DraftImages {
           if (!held()) return;
           await this.store?.write(shot.id, bytes);
           if (!held()) return;
-          Object.assign(shot, { stored, bytes, url: URL.createObjectURL(blob) });
+          Object.assign(shot, { stored, bytes, filed: !!this.store, url: URL.createObjectURL(blob) });
         } catch (error) {
           if (!held()) return;
           this.shots.splice(this.shots.indexOf(shot), 1);
@@ -204,7 +206,7 @@ export class DraftImages {
         if (!this.shots.includes(shot)) continue;
         if (bytes === null) this.say(UNREAD);
         else if (bytes?.length === shot.stored!.size) {
-          Object.assign(shot, { bytes, url: URL.createObjectURL(new Blob([bytes], { type: shot.stored!.type })) });
+          Object.assign(shot, { bytes, filed: true, url: URL.createObjectURL(new Blob([bytes], { type: shot.stored!.type })) });
           this.update(false);
         } else {
           this.shots.splice(this.shots.indexOf(shot), 1);
@@ -218,15 +220,27 @@ export class DraftImages {
   /** Hand a new thread's images to its first reply, and keep them there. */
   keep(store: ImageStore) {
     this.store = store;
-    return this.keeping = (async () => {
-      // Removing one meanwhile must not skip the next.
-      try { for (const shot of [...this.shots]) if (shot.bytes && this.shots.includes(shot)) await store.write(shot.id, shot.bytes); }
-      finally { this.update(); }
-    })();
+    return this.saved();
   }
 
-  /** Once every file is written, or has failed to be. Sending lets go of the bytes, so only a file can come back. */
-  async saved() { await this.keeping?.catch(() => {}); }
+  /**
+   * Write every file that is still missing, or fail and keep the bytes here.
+   * Sending lets go of the bytes, so only a file can come back after it.
+   */
+  saved() {
+    return this.saving = this.saving.catch(() => {}).then(async () => {
+      const missing = this.shots.filter(({ bytes, filed }) => bytes && !filed);
+      if (!missing.length) return;
+      try {
+        for (const shot of missing) {
+          // Removing one meanwhile must not skip the next.
+          if (!this.shots.includes(shot)) continue;
+          await this.store?.write(shot.id, shot.bytes!);
+          shot.filed = true;
+        }
+      } finally { this.update(); }
+    });
+  }
 
   /** Show how much of each image has gone, or stop showing it. */
   progress(sent?: readonly number[]) {

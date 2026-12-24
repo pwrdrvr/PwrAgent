@@ -214,7 +214,10 @@ async function launch(net, { frame, version } = {}) {
     if (action === "writeLocal") keychain.set("local." + slot, data);
     if (action === "public") return user.key.toString("base64");
     if (action === "sign") return sign(null, Buffer.from(data, "base64"), user.privateKey).toString("base64");
-    if (action === "writeImage") files.set(message.image, data);
+    if (action === "writeImage") {
+      if (net.full) throw new Error("storage-error");
+      files.set(message.image, data);
+    }
     if (action === "pasteImages") {
       await net.converting?.promise;
       return JSON.stringify(net.clipboard.length > Number(message.given) ? net.clipboard : []);
@@ -842,6 +845,35 @@ it("keeps a converted paste in its own draft after the person leaves the thread"
   page.$("#back").click();
   await page.thread("same on " + gatewayId);
   await page.ready(composer, 1);
+});
+
+it("sends a new thread’s images only once this iPhone can give them back", async () => {
+  const net = await network();
+  const { stage } = net.studio.port.images;
+  const page = await launch(net);
+  const message = await page.newThread();
+  page.paste(message, { files: [png(1), jpeg(2)] });
+  await page.ready(form, 2);
+  page.type(message, "First");
+  net.full = true;
+  start(page).click();
+  await said(page, "The images couldn’t be saved on this iPhone. Nothing was sent, and your draft is still here.");
+  expect(puts()).toBe(0);
+  expect(net.studio.turns).toEqual([]);
+  expect(page.shots(composer)).toHaveLength(2);
+  // Send writes the missing files. The computer then refuses the turn, so the
+  // images come back from those files.
+  net.full = false;
+  net.studio.port.images.stage = async () => { throw new Error("No space"); };
+  page.$("#send").click();
+  await said(page, "Nothing was sent.");
+  await said(page, "Remove it and send again.");
+  await page.ready(composer, 2);
+  net.studio.port.images.stage = stage;
+  page.$("#send").click();
+  await said(page, "Sent");
+  expect(net.studio.turns).toEqual([{ thread: "new-1", text: "First", images: [1, 2] }]);
+  expect(net.studio.created).toHaveLength(1);
 });
 
 it("takes the next message’s image while the last one is still going out", async () => {

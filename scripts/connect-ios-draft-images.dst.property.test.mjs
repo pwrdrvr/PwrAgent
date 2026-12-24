@@ -33,7 +33,7 @@ const step = fc.oneof(
   { weight: 3, arbitrary: fc.record({ kind: fc.constant("remove"), at: fc.nat({ max: 7 }) }) },
   { weight: 2, arbitrary: fc.record({ kind: fc.constant("send"), refused: fc.boolean() }) },
   { weight: 1, arbitrary: fc.constant({ kind: "clear" }) },
-  { weight: 2, arbitrary: fc.constant({ kind: "start" }) },
+  { weight: 2, arbitrary: fc.record({ kind: fc.constant("start"), failures: fc.nat({ max: 3 }) }) },
   { weight: 1, arbitrary: fc.constant({ kind: "restart" }) },
   { weight: 1, arbitrary: fc.constant({ kind: "lock" }) },
   { weight: 6, arbitrary: fc.record({ kind: fc.constant("wait"), steps: fc.integer({ min: 1, max: 6 }) }) },
@@ -49,13 +49,16 @@ const step = fc.oneof(
 async function replay(steps, scheduler) {
   urls = new Set();
   // The bridge runs calls in the order they were made.
-  let bridge = Promise.resolve(), locked = false, seed = 0;
+  let bridge = Promise.resolve(), locked = false, seed = 0, failures = 0, handed = new Set();
   const native = (label, run) => bridge = bridge.catch(() => {}).then(() => scheduler.schedule(Promise.resolve(), label)).then(run);
   decoding = run => scheduler.schedule(Promise.resolve(), "decode").then(run);
   const files = new Map(), sent = [];
   let durable = [], held = [];
   const store = {
-    write: (id, bytes) => native("write", () => { files.set(id, bytes); }),
+    write: (id, bytes) => native("write", () => {
+      if (handed.has(id) && failures-- > 0) throw new Error("storage-error");
+      files.set(id, bytes);
+    }),
     read: id => native("read", () => {
       if (locked) throw new Error("protected-data-unavailable");
       return files.get(id);
@@ -78,6 +81,12 @@ async function replay(steps, scheduler) {
       if (scheduler.count()) await scheduler.waitOne();
       await new Promise(resolve => setImmediate(resolve));
     }
+  };
+  const saved = async () => {
+    let outcome;
+    void Promise.resolve(draft.saved?.()).then(() => { outcome = "saved"; }, () => { outcome = "failed"; });
+    await drainSchedulerUntil(scheduler, () => outcome);
+    return outcome === "saved";
   };
   const shown = () => draft.list.map(({ bytes }) => bytes?.[0]);
   try {
@@ -103,6 +112,9 @@ async function replay(steps, scheduler) {
       // Start waits for every image, and then the thread owns them.
       if (step.kind === "start" && !started && !draft.waiting) {
         started = true;
+        // Writing the thread's files can fail, and Send tries again.
+        failures = step.failures ?? 0;
+        handed = new Set(draft.ids);
         void draft.keep(store).catch(() => {});
       }
       if (step.kind === "lock" && started) {
@@ -111,6 +123,8 @@ async function replay(steps, scheduler) {
         locked = false;
       }
       if (step.kind === "restart" && started && !locked) {
+        // The page has said so if a file is still missing here.
+        while (!await saved());
         await advance();
         expected = expected.filter(({ picture }) => picture);
         for (const { url } of draft.list) urls.delete(url);
@@ -118,9 +132,8 @@ async function replay(steps, scheduler) {
         void draft.load();
       }
       if (step.kind === "send" && started && draft.count && !draft.waiting) {
-        const saving = draft.saved?.();
-        if (saving) await drainSchedulerUntil(scheduler, (() => { let done = false; void saving.then(() => { done = true; }); return () => done; })());
-        if (!draft.count || draft.waiting) continue;
+        // A message that could not come back does not go out.
+        if (!await saved() || !draft.count || draft.waiting) continue;
         const images = draft.stored, pictures = shown();
         held = images;
         draft.clear();
@@ -137,7 +150,10 @@ async function replay(steps, scheduler) {
     }
     await advance();
     // Opening the thread again reads whatever could not be read before.
-    if (started) void draft.load();
+    if (started) {
+      void draft.load();
+      while (!await saved());
+    }
     await advance();
     expected = expected.filter(({ picture }) => picture);
     expect(shown()).toEqual(expected.map(({ picture }) => picture));
@@ -166,6 +182,8 @@ it.each([
     [paste, paste, wait(3), { kind: "start" }, { kind: "remove", at: 0 }, wait(1)]],
   ["was not stored yet when its first message was refused",
     [{ ...paste, count: 2 }, wait(3), { kind: "start" }, { kind: "send", refused: true }]],
+  ["could not be stored before its first message was refused",
+    [paste, wait(3), { kind: "start", failures: 1 }, wait(1), { kind: "send", refused: true }]],
 ])("keeps an image that %s", (_, steps) => replay(steps, inOrder()));
 
 it("keeps every image a person pasted until they remove or send it", async () => {
