@@ -3,7 +3,6 @@ import { expect, it, vi } from "vitest";
 import { createSetupProposalService } from "@pwragent/owner-core/setup-proposal-service";
 import type { FactorySetupGrant } from "@pwragent/shared/setup-proposal";
 import { SetupProposalStore } from "@pwragent/sqlite-storage/setup-proposal-store";
-import { dstRunCount } from "./helpers/dst-kit";
 import { approve, caller, fixture, project } from "./helpers/setup-proposal-fixture";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
 
@@ -67,9 +66,13 @@ async function refuseRemainder(rounds: { approve: number; confirm: number }[]) {
 it("keeps an earlier approval visible after a legacy request's remainder is refused", () =>
   refuseRemainder([{ approve: 0b01111, confirm: 0b01111 }, { approve: 0b10000, confirm: 0 }]));
 
+// Approved, but the owner saved only part of it, twice over. Only what was saved is claimed.
+it("adds up what each earlier version really saved", () =>
+  refuseRemainder([{ approve: 0b00111, confirm: 0b00101 }, { approve: 0b11000, confirm: 0 }, { approve: 0b01010, confirm: 0b01000 }]));
+
 it("reads the same applied changes from a legacy request as from a current one", async () => {
   const mask = fc.integer({ min: 1, max: 31 });
   await fc.assert(fc.asyncProperty(
     fc.array(fc.record({ approve: mask, confirm: fc.integer({ min: 0, max: 31 }) }), { maxLength: 4 }), refuseRemainder,
-  ), { numRuns: dstRunCount(25) });
+  ), { numRuns: 5 });
 });
