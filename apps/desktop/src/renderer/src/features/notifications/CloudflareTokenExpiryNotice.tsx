@@ -15,13 +15,15 @@ export function CloudflareTokenExpiryNotice(props: {
   // must not bring back a dismissed notice. Another token coming due, or a
   // dismissed one lapsing, is news and does.
   const incident = JSON.stringify(props.health?.enabled ? props.health.cloudflareTokensExpiring ?? [] : []);
-  const [dismissed, setDismissed] = useState<readonly string[]>([]);
+  const [dismissed, setDismissed] = useState<ReadonlySet<string>>(() => new Set());
 
   const notice = useMemo<AppNoticeToastNotice | undefined>(() => {
-    const tokens = JSON.parse(incident) as CloudflareExpiringToken[];
-    const keys = tokens.map(token => JSON.stringify(token));
-    if (keys.every(key => dismissed.includes(key))) return undefined;
-    const dismiss = () => setDismissed(keys);
+    const due = JSON.parse(incident) as CloudflareExpiringToken[];
+    const keys = due.map(token => JSON.stringify(token));
+    // Only new warnings should pick the title or take one of the three rows.
+    const tokens = due.filter((_, index) => !dismissed.has(keys[index]));
+    if (!tokens.length) return undefined;
+    const dismiss = () => setDismissed(new Set(keys));
     // Health knows the saved date. A gateway renewed in Cloudflare can
     // still pass every live check long after that date.
     const checkGateway = tokens.some(token => token.expired && !token.label);
