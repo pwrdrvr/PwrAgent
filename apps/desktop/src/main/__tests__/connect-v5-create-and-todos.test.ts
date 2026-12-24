@@ -1,7 +1,8 @@
 import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
-import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
+import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
+import { WireErrorCode, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import type { AppServerThreadReplay } from "@pwragent/shared/contracts/normalized-app-server";
 import {
@@ -313,6 +314,35 @@ describe("Connect v5 thread creation and to-do cards", () => {
         model: undefined,
         title: undefined,
       });
+    } finally {
+      pair.close();
+    }
+  });
+
+  it("takes launch settings and nothing else beside them", async () => {
+    const { reads, createdCalls } = makeFixture();
+    const pair = await connectPair({ reads });
+    const create = async (extra: Record<number, DetCbor>, projectKey = "scratch") => {
+      const input = tuple("codex", projectKey);
+      for (const [field, value] of Object.entries(extra)) input.set(Number(field), value);
+      const target = tuple(pair.hostId);
+      const hash = createHash("sha256").update(encodeCbor(tuple("thread.create", pair.hostId,
+        undefined, undefined, undefined, target, input))).digest();
+      return pair.viewer.read("command.dispatch", tuple("thread.create", pair.hostId, randomUUID(), Date.now(), hash, target, input));
+    };
+    try {
+      await create({ 3: "gpt-5.4", 5: "auto", 6: "ultrafast", 7: "high", 8: false });
+      expect(createdCalls).toHaveBeenCalledExactlyOnceWith({ backend: "codex", projectKey: undefined, cwd: undefined, model: "gpt-5.4", title: undefined,
+        choice: { executionMode: "auto", serviceTier: "ultrafast", reasoningEffort: "high", fastMode: false, workMode: undefined } });
+      // Sandbox, approval policy, a parent, a branch: none is a phone's to set.
+      for (const extra of [{ 9: "danger-full-access" }, { 10: "never" }, { 11: "parent" }, { 7: "high", 15: "main" }] as Record<number, DetCbor>[]) {
+        await expect(create(extra)).rejects.toMatchObject({ code: WireErrorCode.ERR_SCOPE_DENIED });
+      }
+      // Neither Scratch nor a project without Git has a worktree to give.
+      for (const projectKey of ["scratch", opaqueConnectProjectKey("directory:/Users/dev/PwrAgnt")]) {
+        await expect(create({ 14: "worktree" }, projectKey)).rejects.toMatchObject({ code: WireErrorCode.ERR_INVALID_REQUEST });
+      }
+      expect(createdCalls).toHaveBeenCalledTimes(1);
     } finally {
       pair.close();
     }

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { hostId } from "@pwragent/federation/connect";
 import { encodeCbor, failure } from "@pwragent/federation/pwf3/cbor";
 import type { Read } from "@pwragent/federation/pwf3-navigation/rpc";
+import { lastPlainLaunchField, launchFields } from "@pwragent/federation/pwf3-transport/connect-route";
 import { record, string, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { findLocalNavigationThread, type NavigationQueryIndex as Inventory } from "@pwragent/owner-core/navigation-query-projection";
 import type { CollectionSources } from "@pwragent/owner-core/pwf3-collection-service";
@@ -17,12 +18,13 @@ import {
   type ThreadTodo,
   type ThreadTodoMergeMethod,
 } from "@pwragent/shared/contracts/thread-todos";
-import { formatDirectoryDisplayLabel, SCRATCH_WORKSPACE_LABEL } from "@pwragent/shared/directory-navigation";
+import { directoryOffersWorktree, formatDirectoryDisplayLabel, SCRATCH_WORKSPACE_LABEL } from "@pwragent/shared/directory-navigation";
 import { FALLBACK_PROJECT_UNAVAILABLE_LABEL, sanitizeProjectDisplayName } from "@pwragent/shared/connect-display-labels";
 import { createCollectionService, projectCollection } from "../app-server/pwf3-collection-service";
 import { prSummariesEqual } from "../app-server/thread-pull-request-summaries";
 import { ThreadTodoError } from "../thread-todos/thread-todo-service";
 import { boundedText, threadRow } from "./connect-inventory";
+import { launchRow, type ConnectLaunchOptions, type ConnectLaunchRequest } from "./connect-launch";
 import { refusal, refusalCode, type ConnectCaller } from "./connect-threads";
 
 // The phone has no general-purpose owner projection. Bind only the snapshot
@@ -41,6 +43,14 @@ export interface ConnectBackendChoice {
   label: string;
   defaultModel?: string;
 }
+
+export interface ConnectLaunchTargets {
+  providers: ReadonlyMap<string, ConnectLaunchOptions>;
+  /** Where New Chat opens a thread in a project that offers a worktree. */
+  workspace: "local" | "worktree";
+}
+
+export type ConnectLaunchChoice = Omit<ConnectLaunchRequest, "model"> & { workMode?: "local" | "worktree" };
 
 export interface ConnectTodoStartedThread {
   backend: string;
@@ -98,12 +108,16 @@ export interface ConnectActionsPort {
   canonicalReview(pr: PrSummary, signal: AbortSignal): Promise<PrSummary | undefined>;
   verify?(thread: NavigationThreadSummary, pr: PrSummary, signal: AbortSignal): Promise<Observation | undefined>;
   backends?(): Promise<readonly ConnectBackendChoice[]> | readonly ConnectBackendChoice[];
+  /** What a new thread can run with, for a phone that asks (CONNECT v10). */
+  launch?(): Promise<ConnectLaunchTargets>;
   createThread?(request: {
     backend: AppServerBackendKind;
     projectKey?: string;
     cwd?: string;
     model?: string;
     title?: string;
+    /** A v10 phone's settings. Absent, the thread starts on this computer's defaults. */
+    choice?: ConnectLaunchChoice;
   }): Promise<{ backend: AppServerBackendKind; threadId: string; executionMode: ThreadExecutionMode }>;
   todos?: ConnectTodoPort;
 }
@@ -112,6 +126,23 @@ const actionTags = ["thread.create", "todo.action", "todo.resolve", "todo.check"
 export type ConnectActionTag = typeof actionTags[number];
 export function isConnectAction(tag: unknown): tag is ConnectActionTag {
   return (actionTags as readonly unknown[]).includes(tag);
+}
+
+const launchInputs = new Set<number>(Object.values(launchFields));
+
+/** The settings in a v10 request. An older phone sends none. */
+function launchChoice(input: ReturnType<typeof record>): ConnectLaunchChoice | undefined {
+  if (![...launchInputs].some(field => input.has(field))) return;
+  const text = (field: number) => input.has(field) ? string(input.get(field)) : undefined;
+  const fastMode = input.get(launchFields.fastMode);
+  if (fastMode !== undefined && typeof fastMode !== "boolean") throw refusal(E.ERR_INVALID_REQUEST);
+  return {
+    executionMode: text(launchFields.executionMode) as ThreadExecutionMode | undefined,
+    serviceTier: text(launchFields.serviceTier),
+    reasoningEffort: text(launchFields.reasoningEffort),
+    fastMode,
+    workMode: text(launchFields.workMode) as ConnectLaunchChoice["workMode"],
+  };
 }
 
 const maxReceipts = 128;
@@ -378,9 +409,12 @@ export class ConnectActions {
 
   // Selectable projects, Scratch and providers for a new thread.
   async projects(caller: ConnectCaller, request: Collection, abort: AbortSignal, page: Parameters<Read>[2]) {
-    const [index, backends] = await Promise.all([
+    // Only a v10 phone asks for launch settings, and only it can read them.
+    const asked = request.scope_params instanceof Map && request.scope_params.has(2);
+    const [index, backends, launch] = await Promise.all([
       this.inventory(abort),
       Promise.resolve(this.port.backends?.() ?? []),
+      asked ? this.port.launch?.() : undefined,
     ]);
     abort.throwIfAborted();
     const seen = new Set<string>();
@@ -393,6 +427,7 @@ export class ConnectActions {
           ?? sanitizeProjectDisplayName(dir.label, { projectKey: dir.key })
           ?? FALLBACK_PROJECT_UNAVAILABLE_LABEL,
         defaultBackend: undefined as string | undefined,
+        workspace: launch && directoryOffersWorktree(dir) ? launch.workspace : undefined,
       }))
       .filter(dir => {
         if (seen.has(dir.key)) return false;
@@ -402,11 +437,16 @@ export class ConnectActions {
       .sort((a, b) => a.label.localeCompare(b.label));
     const rows = [
       tuple("scratch", SCRATCH_WORKSPACE_LABEL, "scratch"),
-      ...dirs.slice(0, 199).map(dir => tuple(dir.key, boundedText(dir.label, 100), "project", dir.defaultBackend)),
+      ...dirs.slice(0, 199).map(dir => tuple(dir.key, boundedText(dir.label, 100), "project", dir.defaultBackend, dir.workspace)),
     ];
-    const backendRows = backends.slice(0, 32).map(b => tuple(b.id, boundedText(b.label, 64), b.defaultModel));
+    const backendRows = backends.slice(0, 32).flatMap(b => {
+      const row = tuple(b.id, boundedText(b.label, 64), b.defaultModel);
+      if (!asked) return [row];
+      const options = launch?.providers.get(b.id);
+      return options ? [row.set(4, launchRow(options))] : [];
+    });
     const metadata = tuple(backendRows, backends[0]?.id);
-    const snapshot = projectCollection(rows, 1n, undefined, { scope: tuple("roots"), metadata });
+    const snapshot = projectCollection(rows, 1n, undefined, { scope: tuple("roots", asked || undefined), metadata });
     abort.throwIfAborted();
     if (!caller.allows(3n)) return failure(E.ERR_SCOPE_DENIED);
     return this.collections.read("connect:" + caller.receipts, request, {
@@ -545,13 +585,13 @@ export class ConnectActions {
       const acceptedAt = Date.now();
       if (tag === "thread.create") {
         // Target must be this exact owner. Input may only specify backend,
-        // projectKey (or "scratch"), model, and optional title — never cwd or
-        // elevated executionMode.
+        // projectKey (or "scratch"), model, optional title, and from v10 the
+        // launch settings that `admitLaunch` checks. Never cwd.
         if (target.size !== 1 || target.get(1) !== caller.owner) {
           throw Object.assign(new Error("Owner target mismatch"), { wireCode: E.ERR_SCOPE_DENIED });
         }
         for (const key of input.keys()) {
-          if (key < 1 || key > 4) {
+          if ((key < 1 || key > lastPlainLaunchField) && !launchInputs.has(key)) {
             throw Object.assign(new Error("Disallowed thread creation option"), { wireCode: E.ERR_SCOPE_DENIED });
           }
         }
@@ -564,6 +604,8 @@ export class ConnectActions {
         const projectKeyRaw = input.has(2) ? string(input.get(2)) : undefined;
         const model = input.has(3) ? string(input.get(3)).trim() || undefined : undefined;
         const title = input.has(4) ? string(input.get(4)).trim().slice(0, 200) || undefined : undefined;
+        const choice = launchChoice(input);
+        const worktree = choice?.workMode === "worktree";
         let cwd: string | undefined;
         let resolvedProjectKey: string | undefined;
         if (projectKeyRaw && projectKeyRaw !== "scratch") {
@@ -574,8 +616,13 @@ export class ConnectActions {
           if (!dir?.path) {
             throw Object.assign(new Error("Selected project is unavailable on this computer."), { wireCode: E.ERR_SCOPE_DENIED });
           }
+          if (worktree && !directoryOffersWorktree(dir)) {
+            throw Object.assign(new Error("This project can’t start a worktree now. Choose Local."), { wireCode: E.ERR_INVALID_REQUEST });
+          }
           cwd = dir.path;
           resolvedProjectKey = dir.key;
+        } else if (worktree) {
+          throw Object.assign(new Error("Scratch has no worktrees. Choose Local."), { wireCode: E.ERR_INVALID_REQUEST });
         }
         if (!caller.allows(15n)) {
           throw Object.assign(new Error("Send permission revoked"), { wireCode: E.ERR_SCOPE_DENIED });
@@ -586,6 +633,7 @@ export class ConnectActions {
           cwd,
           model,
           title,
+          ...(choice ? { choice } : {}),
         });
         this.changed();
         const result = tuple(created.threadId, created.backend, created.executionMode);

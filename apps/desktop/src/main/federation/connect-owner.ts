@@ -1,5 +1,6 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { selectableNewThreadBackends } from "@pwragent/shared/backend-selection";
+import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { findModelOption } from "@pwragent/shared/model-context-variant";
 import {
   threadTodoCiDeploymentReviewRequest,
@@ -14,6 +15,7 @@ import { getThreadTodoService } from "../thread-todos/thread-todo-runtime";
 import { ThreadTodoError } from "../thread-todos/thread-todo-service";
 import type { ConnectActionsPort } from "./connect-actions";
 import { boundedText } from "./connect-inventory";
+import { admitLaunch, describeLaunch, maxLaunchBytes } from "./connect-launch";
 import type { ConnectThreadOwner } from "./connect-threads";
 import { normalizeFederationImage } from "./federation-image-normalization";
 import type { ConnectOwner } from "./owner-access";
@@ -85,15 +87,52 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
         ...(backend.modelDefaults?.model ? { defaultModel: backend.modelDefaults.model } : {}),
       }));
     },
-    createThread: async ({ backend, projectKey, cwd, model, title }) => {
+    launch: async () => {
+      const [{ backends }, defaults] = await Promise.all([registry.listBackends(), registry.readLaunchpadDefaults()]);
+      const providers = selectableNewThreadBackends(backends);
+      return {
+        workspace: defaults.workMode ?? "local",
+        providers: new Map(providers.map(provider =>
+          [provider.kind, describeLaunch(provider, defaults, Math.floor(maxLaunchBytes / providers.length))])),
+      };
+    },
+    createThread: async ({ backend, projectKey, cwd, model, title, choice }) => {
+      if (choice) {
+        const { backends } = await registry.listBackends();
+        const provider = selectableNewThreadBackends(backends).find(({ kind }) => kind === backend);
+        if (!provider) {
+          throw Object.assign(new Error("Selected provider is unavailable on this computer."),
+            { wireCode: E.ERR_INVALID_REQUEST });
+        }
+        admitLaunch(provider, { model, ...choice });
+      }
+      const worktree = choice?.workMode === "worktree";
       const created = await registry.startThread({
         backend,
         cwd,
         directoryKey: projectKey,
         model,
-        executionMode: "default",
+        ...(choice ? {
+          reasoningEffort: choice.reasoningEffort,
+          serviceTier: choice.serviceTier,
+          fastMode: choice.fastMode,
+        } : {}),
+        // Setting up a worktree takes a while, so every list shows the start.
+        ...(worktree ? {
+          workMode: "worktree" as const,
+          requiredWorkMode: "worktree" as const,
+          worktreeBase: "default_branch" as const,
+          pendingStart: { startId: randomUUID(), title: title ?? "New thread", directoryKey: projectKey },
+        } : {}),
+        executionMode: choice?.executionMode === "auto" ? "auto" : "default",
         rejectExecutionModePromotion: true,
       });
+      if (choice) {
+        await registry.rememberPhoneLaunchSettings(created.backend, {
+          model, reasoningEffort: choice.reasoningEffort, serviceTier: choice.serviceTier, fastMode: choice.fastMode,
+          workMode: choice.workMode,
+        });
+      }
       if (title) {
         await registry.renameThread({ backend: created.backend, threadId: created.threadId, name: title })
           .catch(() => {});

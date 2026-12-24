@@ -11984,6 +11984,17 @@ export class DesktopBackendRegistry {
     return this.startThreadWithAdmission(params, preparedStart);
   }
 
+  /** What New Chat opens on, for the launch settings a phone sees. */
+  readLaunchpadDefaults(): Promise<NavigationLaunchpadDefaults> {
+    return this.overlayStore.getLaunchpadDefaults();
+  }
+
+  rememberPhoneLaunchSettings(
+    ...params: Parameters<ThreadDirectoryService["rememberPhoneLaunchSettings"]>
+  ): Promise<void> {
+    return this.threadDirectoryService.rememberPhoneLaunchSettings(...params);
+  }
+
   /** Trusted host hook only. Never accept a provider admission callback from a thread start request. */
   async startSetupWorker(
     params: Parameters<DesktopBackendRegistry["startThread"]>[0],

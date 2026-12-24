@@ -267,12 +267,14 @@ footer { padding: 6px 8px calc(6px + env(safe-area-inset-bottom, 0px)); }
 }
 #composer textarea::placeholder { color: #6f675e; }
 #composer textarea:focus-visible { outline: none; }
-#send { flex: none; display: grid; place-items: center; width: 44px; height: 44px; padding: 0; border-radius: 22px; }
-#send .dot { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 50%; background: var(--accent); }
-#send svg { width: 16px; height: 16px; fill: none; stroke: #120800; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
-#send[aria-disabled=true] .dot { background: #2a2622; }
-#send[aria-disabled=true] svg { stroke: #6f675e; }
-#send[aria-busy=true] svg { animation: send-spin .8s linear infinite; }
+#send, .start { flex: none; display: grid; place-items: center; width: 44px; height: 44px; padding: 0; border-radius: 22px; }
+#send .dot, .start .dot { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 50%; background: var(--accent); }
+#send svg, .start svg { width: 16px; height: 16px; fill: none; stroke: #120800; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+#send[aria-disabled=true] .dot, .start:disabled:not([aria-busy=true]) .dot { background: #2a2622; }
+#send[aria-disabled=true] svg, .start:disabled:not([aria-busy=true]) svg { stroke: #6f675e; }
+#send[aria-busy=true] svg, .start[aria-busy=true] svg { animation: send-spin .8s linear infinite; }
+.start { margin-left: auto; }
+.start:disabled { opacity: 1; }
 @keyframes send-spin { to { transform: rotate(360deg); } }
 #read-only { display: none; }
 footer.read-only #composer { display: none; }
@@ -297,7 +299,7 @@ article.streaming > .message-body::after {
 }
 @keyframes writing { to { opacity: .25; } }
 @media (prefers-reduced-motion: reduce) {
-  #send[aria-busy=true] svg, article.streaming > .message-body::after, #receipt.pulse { animation: none; }
+  #send[aria-busy=true] svg, .start[aria-busy=true] svg, article.streaming > .message-body::after, #receipt.pulse { animation: none; }
 }
 #dock {
   flex: none; gap: 0; padding: 0 0 env(safe-area-inset-bottom, 0px);
@@ -335,11 +337,7 @@ article.streaming > .message-body::after {
   border: 0; text-align: right;
 }
 #filter-sheet .row, #computers-sheet .row, #new-thread-sheet .row { position: sticky; top: 0; background: var(--panel); }
-#new-thread-form { display: flex; flex-direction: column; gap: 10px; padding: 6px 0 4px; }
-#new-thread-form label { display: flex; flex-direction: column; gap: 4px; font-size: .82rem; color: var(--secondary); }
-#new-thread-form select { background: #16130f; border: 1px solid var(--line); padding: 8px 10px; color: inherit; width: 100%; }
-#new-thread-form textarea { border: 1px solid var(--line); }
-.new-thread-error { color: #ffb0a1; font-size: .85rem; margin: 0; }
+.new-thread-error { color: #ffb0a1; font-size: .85rem; line-height: 1.35; margin: 0; padding: 7px 14px 0; }
 #computers-list { padding: 4px 0 8px; }
 .computer-row {
   display: flex; justify-content: space-between; align-items: baseline; gap: 12px;
@@ -493,16 +491,51 @@ article.streaming > .message-body::after {
 .shots-note:empty { display: none; }
 .shots-note.fail { color: #ffb0a1; }
 .compose-box { display: flex; flex-wrap: wrap; background: #16130f; border: 1px solid var(--line); border-radius: 10px; }
-.compose-box:focus-within { outline: 2px solid var(--bright); outline-offset: -2px; }
-#new-thread-form .compose-box textarea { flex: 1 0 100%; border: 0; background: transparent; }
-#new-thread-form .compose-box textarea:focus-visible { outline: none; }
-#new-thread-sheet { scroll-padding: 64px 0 72px; }
-#new-thread-sheet .row { z-index: 2; }
-#new-thread-form > .primary { position: sticky; bottom: 0; z-index: 1; box-shadow: 0 -8px 0 8px var(--panel); }
-/* It covers what scrolls under it, so it cannot fade when it is off. */
-#new-thread-form > .primary:disabled { opacity: 1; background: color-mix(in srgb, var(--accent) 50%, var(--panel)); }
-.message-head { display: flex; justify-content: space-between; align-items: center; min-height: 24px; }
-.message-head button { min-height: 44px; margin: -10px 0; padding: 0 4px; font-size: .82rem; }
+.compose-box:has(textarea:focus) { border-color: #93500f; }
+/* The new thread sheet is one composer. Its title says where the thread goes,
+   and each choice is a few words that open the iPhone's own menu. */
+/* Above a keyboard it may take all the room there is. */
+#new-thread-sheet { padding: 0 10px; max-height: calc(100dvh - 6px); }
+#new-thread-sheet .row { align-items: flex-start; gap: 4px; z-index: 2; }
+#new-thread-title {
+  flex: 1; display: flex; flex-wrap: wrap; column-gap: 6px; min-width: 0; margin: 0; padding: 2px 0 0 4px;
+  font-size: 1.06rem; font-weight: 400; line-height: 34px; letter-spacing: -.01em; text-transform: none; color: var(--secondary);
+}
+#new-thread-title small { font: inherit; margin: 0; color: inherit; }
+#new-thread-title > span { display: flex; gap: 6px; min-width: 0; max-width: 100%; white-space: nowrap; }
+#new-thread-title .pick { font-weight: 600; color: #f7f3eb; }
+#close-new-thread { flex: none; display: grid; place-items: center; width: 44px; height: 44px; margin: -4px -6px 0 0; padding: 0; color: var(--secondary); }
+#close-new-thread svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; }
+.pick { position: relative; display: inline-flex; align-items: center; gap: 4px; min-width: 0; max-width: 100%; min-height: 34px; }
+.pick > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pick > svg { flex: none; width: 10px; height: 10px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; opacity: .6; }
+.pick > .bolt { width: 13px; height: 13px; fill: currentColor; stroke: none; opacity: 1; }
+/* The menu opens from the words and a little around them. */
+.pick select { position: absolute; inset: -5px -4px; width: calc(100% + 8px); height: calc(100% + 10px); padding: 0; opacity: 0; font-size: 16px; }
+.pick:has(select:focus-visible) { outline: 2px solid var(--bright); outline-offset: 1px; border-radius: 8px; }
+.pick:has(select:disabled) { opacity: .55; }
+#new-thread-form { padding-top: 4px; }
+#new-thread-form .compose-box { border-radius: 20px; }
+#new-thread-form textarea {
+  flex: 1 0 100%; min-height: 62px; max-height: var(--composer-cap, 154px); padding: 12px 15px 4px; background: transparent;
+  font-size: 17px; line-height: 22px; caret-color: var(--accent);
+}
+#new-thread-form textarea::placeholder { color: #8a8175; }
+#new-thread-form textarea:focus-visible { outline: none; }
+.new-with { flex: 1 0 100%; display: flex; align-items: center; gap: 2px; min-width: 0; padding: 0 2px 2px; }
+.new-with .pick { flex: none; padding: 0 7px; font-size: .88rem; color: var(--secondary); }
+.new-with .model { flex: 0 1 auto; color: #f7f3eb; }
+.new-with .on { color: var(--bright); }
+.pick.lost { color: #ffb0a1; }
+.add-photos { flex: none; align-self: flex-end; display: grid; place-items: center; width: 44px; height: 44px; padding: 0; color: var(--secondary); border-radius: 22px; }
+.add-photos svg { width: 21px; height: 21px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+#composer textarea { padding-left: 2px; }
+.new-how { display: flex; align-items: center; gap: 16px; min-height: 40px; padding: 3px 14px calc(5px + env(safe-area-inset-bottom, 0px)); font-size: .84rem; color: var(--secondary); }
+.new-how button { margin-left: auto; min-height: 44px; margin-block: -4px; padding: 0 4px; font-size: .84rem; }
+.launch-old { margin: 0; padding-block: 3px; line-height: 1.35; }
+@media (max-width: 359px) {
+  .new-with .pick:not(.model) > svg:not(.bolt), #new-thread-title small { display: none; }
+}
 .image-count { display: inline-flex; align-items: center; gap: 6px; font-size: .86rem; color: var(--bright); }
 .image-count svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linejoin: round; }
 @media (prefers-reduced-motion: reduce) { .shot.waiting::after { animation: none; } }

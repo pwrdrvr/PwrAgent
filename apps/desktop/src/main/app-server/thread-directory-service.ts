@@ -2308,6 +2308,44 @@ export class ThreadDirectoryService {
     }
   }
 
+  /**
+   * Remember what a phone started a thread with, so New Chat here and the
+   * phone's next sheet both open on it, as a peer's start does. Access is not
+   * among the settings: a phone always opens on Default Access.
+   */
+  async rememberPhoneLaunchSettings(
+    backend: AppServerBackendKind,
+    settings: Pick<NavigationLaunchpadDefaults, "model" | "reasoningEffort" | "serviceTier" | "fastMode" | "workMode">,
+  ): Promise<void> {
+    const launchpads = this.context.stores.launchpads;
+    const provider = providerPickerValue(backend, settings.model);
+    try {
+      const defaults = await launchpads.getLaunchpadDefaults();
+      // An access program and the model chosen for it stay together.
+      const program = navigationLaunchpadProviderKey(defaults) === provider
+        ? defaults.cyberAccessProgram : defaults.providerSettings?.[provider]?.cyberAccessProgram;
+      const defaultsPatch: Partial<NavigationLaunchpadDefaults> = {
+        ...(settings.workMode ? { workMode: settings.workMode } : {}),
+        ...(program === undefined && settings.model ? {
+          model: settings.model,
+          reasoningEffort: settings.reasoningEffort,
+          serviceTier: settings.serviceTier,
+          fastMode: settings.fastMode,
+        } : {}),
+      };
+      if (launchpads.rememberLaunchpadStickyState) {
+        await launchpads.rememberLaunchpadStickyState({
+          defaultsPatch, defaultsProvider: provider, directoryKey: "", updateDirectory: (current) => current,
+        });
+      } else {
+        await launchpads.setLaunchpadDefaults(defaultsPatch, { provider });
+      }
+    } catch (error) {
+      // The thread already exists. A failed defaults write cannot retry the launch.
+      backendRegistryLog.warn("phone-launch-settings-save-failed", { error: String(error) });
+    }
+  }
+
   private async startMaterializedLaunchpadRequest(
     pending: PendingEnvironmentLaunch,
   ): Promise<ContinueThreadEnvironmentStartupResponse> {

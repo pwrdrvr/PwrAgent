@@ -12,6 +12,13 @@ export const connectLinkVersion = 8;
 // v9 carries the images of a message, to any owner, and counts them in a
 // thread's history. An owner on an older build says so before anything is sent.
 export const connectImageVersion = 9;
+// v10 adds what a new thread can run with: each provider's models and settings
+// in the launch targets, and the choices in the request. It changes no older
+// call, so an owner without it still starts threads on its defaults.
+export const connectLaunchVersion = 10;
+/** The input fields of a new thread that carry a choice. Anything up to the title is older. */
+export const launchFields = { executionMode: 5, serviceTier: 6, reasoningEffort: 7, fastMode: 8, workMode: 14 } as const;
+export const lastPlainLaunchField = 4;
 /** Where a turn's input names its images, and a history read asks for them. */
 export const turnImagesField = 23, historyImagesField = 6;
 // The phone projections these reads use. A desktop link negotiates an older
@@ -34,11 +41,14 @@ export function connectCallVersion(method: unknown, params: DetCbor | undefined)
   if (method === "command.dispatch" || method === "command.receipt") {
     const input = params.get(7);
     if (tag === "turn.start") return input instanceof Map && input.has(turnImagesField) ? connectImageVersion : 5;
+    if (tag === "thread.create" && input instanceof Map
+      && [...input.keys()].some(key => Number(key) > lastPlainLaunchField)) return connectLaunchVersion;
     return actions.has(tag) ? connectActionsVersion : undefined;
   }
   const scope = params.get(2);
   if (method !== "collection.read" || !(scope instanceof Map)) return;
   const kind = scope.get(1);
+  if (tag === Id.PROJECT_DIRS && kind === "roots" && scope.has(2)) return connectLaunchVersion;
   return (tag === Id.PROJECT_DIRS && kind === "roots")
     || (tag === Id.THREAD_TODOS && (kind === "thread" || (kind === "feed" && scope.get(2) === "connect")))
     || (tag === Id.THREAD_LIST && kind === "exact" && scope.get(2) === "summary" && scope.has(4))

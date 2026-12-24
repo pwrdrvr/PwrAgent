@@ -1,3 +1,4 @@
+import type { CodexSpeed } from "../../packages/shared/src/codex-speed";
 import { WireErrorCode, type DetCbor } from "../../packages/shared/src/contracts/pwf3";
 import {
   FALLBACK_PROJECT_UNAVAILABLE_LABEL,
@@ -67,12 +68,39 @@ export type ConnectProjectTarget = {
   label: string;
   kind: "project" | "scratch";
   defaultBackend?: string;
+  /** Where a thread opens. Absent where the project has no choice. */
+  workspace?: "local" | "worktree";
+};
+
+export type ConnectLaunchModel = {
+  id: string;
+  label?: string;
+  group?: string;
+  /** The level it opens on. */
+  effort?: string;
+  efforts: string[];
+  /** Empty when it has only the one. */
+  speeds: CodexSpeed[];
+};
+
+type LaunchAccess = "default" | "auto" | "full-access";
+
+/** What the computer offers for a new thread. It checks each choice again. */
+export type ConnectLaunchOptions = {
+  models: ConnectLaunchModel[];
+  more: number;
+  model?: string;
+  speed?: CodexSpeed;
+  access: LaunchAccess[];
+  withheld: LaunchAccess[];
 };
 
 export type ConnectBackendOption = {
   id: string;
   label: string;
   defaultModel?: string;
+  /** Only a computer that takes choices sends them (CONNECT v10). */
+  launch?: ConnectLaunchOptions;
 };
 
 export type ConnectLaunchTargets = {
@@ -99,6 +127,21 @@ function num(value: DetCbor | undefined): number {
   return typeof value === "bigint" ? Number(value) : typeof value === "number" ? value : 0;
 }
 
+// The contract has already checked every value. These only name the fields.
+function decodeLaunch(value: DetCbor | undefined): ConnectLaunchOptions | undefined {
+  if (!(value instanceof Map)) return;
+  const list = <T extends string>(item: DetCbor | undefined) => (Array.isArray(item) ? item : []) as T[];
+  return {
+    models: (Array.isArray(value.get(1)) ? value.get(1) as DetCbor[] : []).map(raw => {
+      const row = fields(raw);
+      return { id: String(row.get(1)), label: str(row.get(2)), group: str(row.get(3)), effort: str(row.get(4)),
+        efforts: list(row.get(5)), speeds: list<CodexSpeed>(row.get(6)) };
+    }),
+    more: num(value.get(2)), model: str(value.get(3)), speed: str(value.get(4)) as CodexSpeed | undefined,
+    access: list<LaunchAccess>(value.get(5)), withheld: list<LaunchAccess>(value.get(6)),
+  };
+}
+
 export function decodeLaunchTargets(page: Fields): ConnectLaunchTargets {
   const rows = page.get(6);
   const projects: ConnectProjectTarget[] = [];
@@ -111,7 +154,8 @@ export function decodeLaunchTargets(page: Fields): ConnectLaunchTargets {
       if (!key || !rawLabel) continue;
       const label = sanitizeProjectDisplayName(rawLabel, { projectKey: key })
         ?? (kind === "scratch" ? "Scratch" : FALLBACK_PROJECT_UNAVAILABLE_LABEL);
-      projects.push({ key, label, kind, defaultBackend: str(row.get(4)) });
+      projects.push({ key, label, kind, defaultBackend: str(row.get(4)),
+        workspace: str(row.get(5)) as ConnectProjectTarget["workspace"] });
     }
   }
   const backends: ConnectBackendOption[] = [];
@@ -125,7 +169,7 @@ export function decodeLaunchTargets(page: Fields): ConnectLaunchTargets {
         const id = str(entry.get(1));
         const label = str(entry.get(2));
         if (!id || !label) continue;
-        backends.push({ id, label, defaultModel: str(entry.get(3)) });
+        backends.push({ id, label, defaultModel: str(entry.get(3)), launch: decodeLaunch(entry.get(4)) });
       }
     }
     defaultBackend = str(meta.get(2));

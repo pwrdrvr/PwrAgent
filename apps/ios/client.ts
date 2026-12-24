@@ -10,15 +10,16 @@ import {
 } from "../../packages/shared/src/connect-display-labels";
 import {
   ReadError, createThreadDispatch, imageRefusal, inventory, openViewer, projectTargets, readHistory, selectedReview, selectedRow,
-  sendImage, threadTodos, transcriptItems, turnDispatch, tuple, type LiveChange, type PhoneIdentity, type ViewerSocket,
+  sendImage, threadTodos, transcriptItems, turnDispatch, tuple, type LaunchChoice, type LiveChange, type PhoneIdentity, type ViewerSocket,
 } from "../../packages/federation/relay/viewer";
+import { maxConnectImages } from "../../packages/shared/src/contracts/pwf3-registry";
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
-import { connectImageVersion } from "../../packages/federation/src/pwf3-transport/connect-route";
+import { connectImageVersion, connectLaunchVersion } from "../../packages/federation/src/pwf3-transport/connect-route";
 import type { OpenReview, ReviewLink } from "./forge-links";
 import { LinkPage, loopbackLink, type LoopbackLink } from "./links";
 import { messageArticle } from "./transcript";
 import { composerCap, grow, pillLabel, receiptLine, SEND_ARC, SEND_ARROW, sendBlocker, type Icon, type Tone } from "./composer";
-import { counted, DraftImages, drawImages, imageBytes, imageCount, insertText, pasted, type ImageStore, type StoredImage, type Strip } from "./images";
+import { counted, DraftImages, drawImages, icon, imageBytes, imageCount, insertText, pasted, photosButton, type ImageStore, type StoredImage, type Strip } from "./images";
 import { connectKey, hostId } from "../../packages/federation/src/connect";
 import { bindBack, bindSheetDismiss, listControls, openModalDialog, reducedMotion } from "./list-controls";
 import { DashboardSupervisor, RetrySchedule } from "./connection-supervisor";
@@ -27,6 +28,7 @@ import { gatewaySession, type GatewayWindow, type RemoteOwner } from "./gateway"
 import { age, groups, route, work, type Computer, type Review, type Thread, type Work } from "./dashboard";
 import { belongs, combine, pairedWith, serves, through } from "./combined";
 import { TodoReads } from "./todo-reads";
+import { LaunchControls, launchState, launchValues, modelItems, modelValue, parseModelValue, Pick, pickModel, pickSetting, type LaunchPicks } from "./launch";
 import { decodeLaunchTargets, decodeTodos, refusalText, renderTodoCard, type ConnectLaunchTargets, type ConnectTodo } from "./todos";
 
 
@@ -154,7 +156,8 @@ const back = byId("back");
 const refresh = byId("refresh");
 const footer = document.querySelector("footer")!;
 const editor = document.querySelector("textarea")!;
-const replyImages: Strip = { list: byId("shots") as HTMLUListElement, note: byId("shots-note"), field: editor };
+const replyImages: Strip = { list: byId("shots") as HTMLUListElement, note: byId("shots-note"), field: editor,
+  photos: byId("photos") as HTMLButtonElement };
 const send = byId("send") as HTMLButtonElement;
 const readOnlyLabel = document.querySelector("#read-only span")!;
 // The keyboard leaves less room: five lines instead of six. Refit a grown
@@ -170,6 +173,7 @@ const computersSheet = byId("computers-sheet") as HTMLDialogElement;
 const computersList = byId("computers-list");
 const newThreadSheet = byId("new-thread-sheet") as HTMLDialogElement;
 const newThreadForm = byId("new-thread-form");
+const newThreadTitle = byId("new-thread-title");
 const SPRING_ANIM: KeyframeAnimationOptions = { duration: 260, easing: "cubic-bezier(.22, 1, .36, 1)" };
 const FADE_ANIM: KeyframeAnimationOptions = { duration: 150, easing: "ease" };
 let skipNextPopAnim = false;
@@ -213,11 +217,14 @@ const heldImages = new Map<string, string[]>();
 type NewThreadDraft = {
   text: string; images: DraftImages; owner?: string; project?: string; backend?: string;
   /** The last Start, and what it asked for. Asking for the same again must repeat it exactly. */
-  request?: { id: string; asks: string; created: number; model?: string };
+  request?: { id: string; asks: string; created: number; model?: string; choice?: LaunchChoice; picks?: string };
+  /** What the person chose, by computer and provider, and where the thread works, by computer and project. */
+  picks?: Map<string, LaunchPicks>;
+  places?: Map<string, "local" | "worktree">;
   /** A Start is on its way. It outlives the sheet it began in. */
   starting?: boolean;
   /** Redraws the sheet that shows this draft now, with why a Start failed. */
-  show?: (problem?: string) => void;
+  show?: (problem?: string, stale?: boolean) => void;
 };
 const emptyThread = (): NewThreadDraft => ({ text: "", images: new DraftImages() });
 let newThread = emptyThread();
@@ -381,6 +388,17 @@ async function pasteImages(event: ClipboardEvent, field: HTMLTextAreaElement, im
   await images.convert(window.webkit.messageHandlers.phone.postMessage({ action: "pasteImages", given })
     .then(data => (JSON.parse(data || "[]") as string[]).map(item => new Blob([imageBytes(item)], { type: "image/jpeg" })), () => [])
     .then(all => all.length ? all : files));
+}
+
+/** Add photos the person chooses in the iPhone's own picker. The app sees no others. */
+async function pickPhotos(images: DraftImages, update: string | undefined) {
+  if (images.converting) return;
+  const room = maxConnectImages - images.count;
+  if (update || room <= 0) return images.say(update ?? maxConnectImages + " is the most.");
+  await images.convert(window.webkit.messageHandlers.phone.postMessage({ action: "pickPhotos", limit: String(room) })
+    // One it could not read arrives empty, and is left out by name.
+    .then(data => (JSON.parse(data || "[]") as { type: string; data: string }[]).map(({ type, data }) => new Blob([imageBytes(data)], { type })))
+    .then(all => all.length ? all : "", () => "Photos couldn’t be opened. Try again."), "Adding photos…");
 }
 
 async function readPending(host: Computer) {
@@ -993,6 +1011,12 @@ function openDashboard(returnTo?: ReviewReturn) {
   }, { once: true });
 
   type LaunchTarget = { owner: Owner; id: string; remote?: string; name: string };
+  /** Which computer needs a newer build before a new thread there takes choices. */
+  const launchNeedsUpdate = ({ owner, remote, name }: LaunchTarget) => {
+    const behind = !owner.viewer?.launch ? displayName(owner.host)
+      : remote && (owner.window?.owners.get(remote)?.version ?? 0) < connectLaunchVersion ? name : undefined;
+    return behind && "Update PwrAgent on " + behind + " to choose a model and settings here.";
+  };
   const manages = (owner: Owner) => owner.state === "Live" && !!owner.viewer && (owner.viewer.scopes & 15) === 15;
   const launchTargets = () => {
     const targets: LaunchTarget[] = [];
@@ -1017,26 +1041,30 @@ function openDashboard(returnTo?: ReviewReturn) {
     newThreadSheet.addEventListener("close", () => shownSheet.abort(), { once: true });
     const draft = newThread;
     const kept = !!(draft.text.trim() || draft.images.count);
-    if (!kept) draft.request = undefined;
+    if (!kept) draft.request = draft.picks = draft.places = undefined;
     let selected = (kept ? eligible.find(target => target.id === draft.owner) : undefined)
       ?? (filter ? eligible.find(target => target.id === filter) : undefined) ?? eligible[0]!;
     newThreadForm.replaceChildren();
 
     const errorNode = element("p", "", "new-thread-error");
+    errorNode.setAttribute("role", "alert");
     errorNode.hidden = true;
-    const ownerSelect = document.createElement("select");
-    ownerSelect.setAttribute("aria-label", "Computer");
-    for (const candidate of eligible) {
-      ownerSelect.append(new window.Option(candidate.name, candidate.id));
-    }
-    ownerSelect.value = selected.id;
+    // The title says where the thread goes, and is how to change it.
+    const project = new Pick("Project"), computer = new Pick("Computer");
+    const ownerSelect = computer.select, projectSelect = project.select;
+    computer.show(eligible.map(({ id, name }) => ({ value: id, label: name })), selected.id);
+    const words = (text: string, pick: Pick) => {
+      const node = element("span", text);
+      node.append(" ", pick.node);
+      return node;
+    };
+    const where = words(" in", project);
+    // A narrow phone leaves out "thread" before it wraps the title.
+    where.prepend("New", element("small", " thread"));
+    newThreadTitle.replaceChildren(where, ...eligible.length > 1 ? [" ", words("on", computer)] : []);
 
-    const projectSelect = document.createElement("select");
-    projectSelect.setAttribute("aria-label", "Project");
-    const backendSelect = document.createElement("select");
-    backendSelect.setAttribute("aria-label", "Provider");
     const promptInput = document.createElement("textarea");
-    promptInput.rows = 3;
+    promptInput.rows = 2;
     promptInput.placeholder = "First message (optional)";
     promptInput.setAttribute("aria-label", "First message");
     promptInput.id = "first-message";
@@ -1046,56 +1074,85 @@ function openDashboard(returnTo?: ReviewReturn) {
     list.setAttribute("aria-label", "Images in this message");
     const note = document.createElement("p");
     note.setAttribute("role", "status");
-    const strip: Strip = { list, note, field: promptInput };
+    const photos = photosButton();
+    const strip: Strip = { list, note, field: promptInput, photos };
+    const model = new Pick("Model", "model");
+    const controls = new LaunchControls({
+      pick: picks => { choose(pickSetting(provider()!.launch!, picksOf(), picks)); draw(); },
+      place: workspace => { (draft.places ??= new Map()).set(placeKey(), workspace); draw(); },
+    });
+    const submitBtn = button("", () => {});
+    submitBtn.type = "button";
+    submitBtn.className = "start";
+    const dot = element("span", "", "dot");
+    submitBtn.append(dot);
+    const tools = element("div", "", "new-with");
+    tools.append(photos, model.node, controls.effort.node, controls.speed.node, submitBtn);
     const box = element("div", "", "compose-box");
-    box.append(list, note, promptInput);
-    const clear = button("Clear draft", () => {
+    box.append(list, note, promptInput, tools);
+    const clear = button("Clear", () => {
       promptInput.value = "";
       typed();
       draft.images.clear();
       promptInput.focus();
     });
     clear.type = "button";
-    const head = element("div", "", "message-head");
-    const caption = element("label", "Message");
-    caption.htmlFor = promptInput.id;
-    head.append(caption, clear);
-    const message = document.createElement("div");
-    message.append(head, box);
-    const submitBtn = element("button", "Start thread", "primary");
-    submitBtn.type = "button";
-
-    const wrapField = (labelText: string, control: HTMLElement) => {
-      const label = document.createElement("label");
-      label.textContent = labelText;
-      label.append(control);
-      return label;
-    };
-
-    if (eligible.length > 1) newThreadForm.append(wrapField("Computer", ownerSelect));
-    newThreadForm.append(
-      wrapField("Project", projectSelect),
-      wrapField("Provider", backendSelect),
-      message,
-      errorNode,
-      submitBtn,
-    );
+    clear.setAttribute("aria-label", "Clear draft");
+    const old = element("p", "", "launch-old");
+    const foot = element("div", "", "new-how");
+    foot.append(old, controls.access.node, controls.workspace.node, clear);
+    newThreadForm.append(box, errorNode, foot);
 
     let targetLoadGen = 0;
     let cachedTargets: ConnectLaunchTargets | undefined;
     let userPickedProject = false;
     let userPickedBackend = false;
+    let backend = "";
     let refusedImages: string | undefined, asked = 0;
 
     const typed = () => { draft.text = promptInput.value; draw(); };
-    projectSelect.onchange = () => { userPickedProject = true; draft.project = projectSelect.value; };
-    backendSelect.onchange = () => { userPickedBackend = true; draft.backend = backendSelect.value; void askImages(); };
+    projectSelect.onchange = () => { userPickedProject = true; Object.assign(draft, { owner: selected.id, project: projectSelect.value }); draw(); };
+    // Choices belong to one provider on one computer, and never move to another.
+    const placeKey = () => JSON.stringify([selected.id, projectSelect.value]);
+    const pickKey = () => JSON.stringify([selected.id, backend]);
+    const picksOf = (): LaunchPicks => draft.picks?.get(pickKey()) ?? {};
+    const choose = (picks: LaunchPicks) => { (draft.picks ??= new Map()).set(pickKey(), picks); };
+    const provider = () => cachedTargets?.backends.find(({ id }) => id === backend);
+    const settings = () => {
+      const options = provider()?.launch;
+      return options && launchState(options, picksOf(),
+        cachedTargets!.projects.find(({ key }) => key === projectSelect.value)?.workspace, draft.places?.get(placeKey()));
+    };
+    model.select.onchange = () => {
+      const [picked, id] = parseModelValue(model.select.value);
+      backend = picked;
+      Object.assign(draft, { owner: selected.id, backend });
+      userPickedBackend = true;
+      const options = provider()?.launch;
+      if (options && id !== undefined) choose(pickModel(options, picksOf(), id));
+      void askImages().catch(() => {});
+    };
     promptInput.oninput = typed;
 
     const outdated = () => imagesNeedUpdate(selected.owner.host, selected.owner.viewer, selected.remote,
       selected.owner.window?.owners.get(selected.remote ?? ""), selected.name);
     const blockedImages = () => !draft.images.count ? undefined
-      : outdated() ?? (refusedImages && refusedImages + " Remove them or pick another provider.");
+      : outdated() ?? (refusedImages && refusedImages + " Remove them or pick another model.");
+    // What this Start would ask for.
+    const wanted = () => {
+      const message = promptInput.value.trim(), state = settings();
+      const title = message ? message.split(/\r?\n/, 1)[0]!.slice(0, 80) : undefined;
+      const choice = state && launchValues(state, picksOf());
+      const { model, effort, speed, access } = picksOf();
+      return { title, choice, asks: JSON.stringify([selected.id, backend, projectSelect.value, title]),
+        picks: JSON.stringify([model, effort, speed, access, draft.places?.get(placeKey())]) };
+    };
+    // An unconfirmed Start is repeated exactly while the person asks for the
+    // same. That the computer offers something else by now changes nothing.
+    const repeats = () => {
+      const { request } = draft, { choice, asks, picks } = wanted();
+      return !!request && request.asks === asks && (request.picks === picks || JSON.stringify(request.choice) === JSON.stringify(choice));
+    };
     // The keyboard and Start leave a small window. Keep the field in it, and
     // the images above the field where they fit.
     const reveal = () => {
@@ -1108,19 +1165,37 @@ function openDashboard(returnTo?: ReviewReturn) {
       drawImages(strip, draft.images, starting, blockedImages());
       clear.hidden = starting || !(draft.images.count || promptInput.value);
       promptInput.readOnly = starting;
-      for (const select of [ownerSelect, projectSelect, backendSelect]) select.disabled = starting;
-      submitBtn.textContent = starting ? "Starting…" : "Start thread";
-      submitBtn.disabled = starting || !cachedTargets || !backendSelect.value || draft.images.waiting || !!blockedImages();
+      // An unconfirmed Start is shown as it was sent, to be repeated.
+      const now = settings(), again = !!now && repeats();
+      const state = now && again ? { ...now, gone: [] } : now;
+      if (cachedTargets) {
+        model.show(modelItems(cachedTargets.backends), modelValue(backend, state?.model?.id), {
+          text: again && !state?.model ? draft.request?.model : undefined,
+          lost: backend && (!provider() || state?.gone.includes("model")) ? "Choose a model" : undefined,
+        });
+      }
+      controls.show(state);
+      const update = cachedTargets && !state && launchNeedsUpdate(selected);
+      old.hidden = !update;
+      old.textContent = update || "";
+      for (const { select } of [computer, project, model, ...controls.all]) select.disabled = starting;
+      submitBtn.setAttribute("aria-label", starting ? "Starting…" : "Start thread");
+      submitBtn.setAttribute("aria-busy", String(starting));
+      dot.replaceChildren(icon("0 0 16 16", starting ? SEND_ARC : SEND_ARROW));
+      submitBtn.disabled = starting || !provider() || !projectSelect.value || draft.images.waiting || !!blockedImages()
+        || !!state?.gone.length;
+      grow(promptInput);
       reveal();
     };
     // Ask while pasting, not after writing. No image leaves this iPhone.
     const askImages = async () => {
-      const ask = ++asked, viewer = selected.owner.viewer, backend = backendSelect.value;
+      const ask = ++asked, viewer = selected.owner.viewer;
       refusedImages = undefined;
       draw();
       if (!viewer || !cachedTargets || !backend || !draft.images.count || outdated()) return;
-      const model = cachedTargets.backends.find(b => b.id === backend)?.defaultModel;
-      const refusal = await imageRefusal(viewer, { backend, model }, selected.remote);
+      const state = settings();
+      if (state?.gone.includes("model")) return;
+      const refusal = await imageRefusal(viewer, { backend, model: state ? state.model?.id : provider()?.defaultModel }, selected.remote);
       if (ask !== asked || signal.aborted) return;
       refusedImages = refusal;
       draw();
@@ -1133,72 +1208,60 @@ function openDashboard(returnTo?: ReviewReturn) {
       if (first) void askImages().catch(() => {});
       else draw();
     };
-    draft.show = problem => {
+    draft.show = (problem, stale) => {
       errorNode.hidden = !problem;
       errorNode.textContent = problem ?? "";
       draw();
+      // The computer has moved on from the list on show. Say why, and read it again.
+      if (stale) void loadTargets(selected, true);
     };
     promptInput.onpaste = event => void pasteImages(event, promptInput, draft.images, () => !draft.starting);
+    photos.onclick = () => void pickPhotos(draft.images, outdated());
 
     const populateOptions = (targets: ConnectLaunchTargets) => {
-      const prevProject = projectSelect.value;
-      const prevBackend = backendSelect.value;
       cachedTargets = targets;
-      projectSelect.replaceChildren();
-      for (const target of targets.projects) {
-        projectSelect.append(new window.Option(target.label, target.key));
-      }
-      if (!projectSelect.options.length) projectSelect.append(new window.Option("Scratch", "scratch"));
-      if (userPickedProject && prevProject && targets.projects.some(p => p.key === prevProject)) {
-        projectSelect.value = prevProject;
-      } else if (preferredProject) {
-        const match = targets.projects.find(p => p.label === preferredProject);
-        if (match) projectSelect.value = match.key;
-      } else if (kept && draft.owner === selected.id && targets.projects.some(p => p.key === draft.project)) {
-        projectSelect.value = draft.project!;
-      }
-      backendSelect.replaceChildren();
-      for (const b of targets.backends) {
-        backendSelect.append(new window.Option(b.label, b.id));
-      }
-      if (userPickedBackend && prevBackend && targets.backends.some(b => b.id === prevBackend)) {
-        backendSelect.value = prevBackend;
-      } else if (kept && draft.owner === selected.id && targets.backends.some(b => b.id === draft.backend)) {
-        backendSelect.value = draft.backend!;
-      } else if (targets.defaultBackend && targets.backends.some(b => b.id === targets.defaultBackend)) {
-        backendSelect.value = targets.defaultBackend;
-      }
+      const projects = targets.projects.length ? targets.projects : [{ key: "scratch", label: "Scratch" }];
+      const mine = kept && draft.owner === selected.id;
+      // A project or provider that the person chose has to be chosen again if
+      // it is gone. Another one never takes its place.
+      const chosen = (userPickedProject && draft.project)
+        || (preferredProject ? projects.find(p => p.label === preferredProject)?.key : mine && draft.project) || projects[0]!.key;
+      project.show(projects.map(({ key, label }) => ({ value: key, label })), chosen,
+        { lost: projects.some(({ key }) => key === chosen) ? undefined : "Choose a project" });
+      const opens = targets.backends.find(b => b.id === targets.defaultBackend) ?? targets.backends[0];
+      backend = !targets.backends.length ? "" : (userPickedBackend && backend) || (mine && draft.backend) || opens!.id;
       void askImages().catch(() => {});
-      if (!backendSelect.options.length) {
+      if (!backend) {
         errorNode.hidden = false;
         errorNode.textContent = "No agent providers are ready on " + selected.name + ".";
       }
     };
 
-    const loadTargets = async (target: LaunchTarget) => {
+    const loadTargets = async (target: LaunchTarget, keepProblem = false) => {
       const { owner, remote } = target;
       const viewer = owner.viewer;
       if (!viewer) return;
       const gen = ++targetLoadGen;
       const current = () => !signal.aborted && newThreadSheet.open && gen === targetLoadGen;
-      errorNode.hidden = true;
-      const cached = owner.targets?.get(remote ?? "");
+      if (!keepProblem) errorNode.hidden = true;
+      const cached = keepProblem ? undefined : owner.targets?.get(remote ?? "");
       if (cached) {
         populateOptions(cached);
-      } else {
+      } else if (!keepProblem) {
         cachedTargets = undefined;
+        project.show([{ value: "", label: "…" }], "");
+        model.show([{ value: "", label: "Loading models…" }], "");
         draw();
-        projectSelect.replaceChildren(new window.Option("Loading projects…", ""));
-        backendSelect.replaceChildren(new window.Option("Loading providers…", ""));
       }
       try {
-        const page = await projectTargets(viewer, remote);
+        const page = await projectTargets(viewer, remote, !launchNeedsUpdate(target));
         if (!current()) return;
         const decoded = decodeLaunchTargets(page);
         if (owner.viewer === viewer) (owner.targets ??= new Map()).set(remote ?? "", decoded);
         populateOptions(decoded);
       } catch (error) {
-        if (!current()) return;
+        if (!current() || keepProblem) return;
+        if (!cached) for (const pick of [project, model]) pick.show([{ value: "", label: "—" }], "");
         errorNode.hidden = false;
         errorNode.textContent = refusalText(error, target.name) ?? "Couldn’t load projects from " + target.name + ".";
       } finally {
@@ -1212,55 +1275,66 @@ function openDashboard(returnTo?: ReviewReturn) {
       const match = eligible.find(target => target.id === ownerSelect.value);
       if (!match) return;
       selected = match;
-      draft.owner = match.id;
+      // Neither names anything on another computer.
+      Object.assign(draft, { owner: match.id, project: undefined, backend: undefined });
       userPickedProject = false;
       userPickedBackend = false;
       void loadTargets(selected);
     };
 
     submitBtn.onclick = async () => {
+      draw();
       const { owner, remote, name } = selected;
       const viewer = owner.viewer;
-      if (draft.starting || !cachedTargets || !viewer || (viewer.scopes & 15) !== 15 || draft.images.waiting || blockedImages()) return;
-      const backend = backendSelect.value;
-      const projectKey = projectSelect.value || "scratch";
-      if (!backend) return;
+      if (submitBtn.disabled || !viewer || (viewer.scopes & 15) !== 15) return;
+      const projectKey = projectSelect.value;
       const initialPrompt = promptInput.value.trim();
       if (initialPrompt && new TextEncoder().encode(initialPrompt).length > 16384) {
         errorNode.hidden = false;
         errorNode.textContent = "Your message exceeds 16 KiB.";
         return;
       }
-      const titleHint = initialPrompt ? initialPrompt.split(/\r?\n/, 1)[0]!.slice(0, 80) : undefined;
       // The draft owns these, so they survive the sheet that sent them. A
       // computer refuses an ID it knows with any other request, such as one
       // that names a new default model.
-      const asks = JSON.stringify([selected.id, backend, projectKey, titleHint]);
-      if (draft.request?.asks !== asks) {
-        draft.request = { asks, id: crypto.randomUUID(), created: Date.now(),
-          model: cachedTargets.backends.find(b => b.id === backend)?.defaultModel };
+      const { title: titleHint, choice, asks } = wanted();
+      // What goes out stays chosen, whatever the computer opens on next.
+      const settle = () => {
+        if (choice && !again) {
+          choose({ model: choice.model, effort: choice.effort, speed: choice.speed, access: choice.access });
+          if (choice.workspace) (draft.places ??= new Map()).set(placeKey(), choice.workspace);
+        }
+        request.picks = wanted().picks;
+      };
+      const again = repeats();
+      if (!again) {
+        draft.request = { asks, id: crypto.randomUUID(), created: Date.now(), choice,
+          model: choice ? choice.model : provider()?.defaultModel };
       }
-      const { id: reqId, created, model } = draft.request;
+      const request = draft.request!, { id: reqId, created, model } = request;
+      const sent = request.choice, asking = backend;
       Object.assign(draft, { owner: selected.id, project: projectSelect.value, backend, starting: true });
+      userPickedProject = userPickedBackend = true;
       draft.show?.();
-      let problem: string | undefined;
+      let problem: string | undefined, stale = false;
       try {
         // A thread that cannot take its first message should never start.
         if (draft.images.count) {
-          refusedImages = await imageRefusal(viewer, { backend, model }, remote);
+          refusedImages = await imageRefusal(viewer, { backend: asking, model }, remote);
           // This model never got as far as a thread. Ask with the next default.
           if (refusedImages) draft.request = undefined;
           if (signal.aborted || refusedImages) return;
         }
         const req = await createThreadDispatch(
-          remote ?? owner.host.id, reqId, created, backend, projectKey, model, titleHint,
+          remote ?? owner.host.id, reqId, created, asking, projectKey, model, titleHint, sent,
         );
+        settle();
         const receiptPage = await viewer.read("command.dispatch", req, remote);
         if (signal.aborted) return;
         const result = receiptPage.get(9);
         if (!(result instanceof Map)) throw new Error("Unexpected response from computer.");
         const createdThreadId = String(result.get(1) ?? "");
-        const createdBackend = String(result.get(2) ?? backend);
+        const createdBackend = String(result.get(2) ?? asking);
         if (!createdThreadId) throw new Error("Computer returned no thread ID.");
         newThreadSheet.close();
         if (newThread === draft) newThread = emptyThread();
@@ -1284,12 +1358,15 @@ function openDashboard(returnTo?: ReviewReturn) {
         // computer started the thread, so even a refusal proves nothing. It
         // answers a repeated request once and runs one that never ran. Only a
         // request it would not run at all may change, as its model may be gone.
-        if (error instanceof ReadError && error.code === WireErrorCode.ERR_INVALID_REQUEST) draft.request = undefined;
+        if (error instanceof ReadError && error.code === WireErrorCode.ERR_INVALID_REQUEST) {
+          draft.request = undefined;
+          stale = true;
+        }
         problem = refusalText(error, name) ?? (error instanceof Error ? error.message : "Couldn’t start thread.");
       } finally {
         draft.starting = false;
         // The sheet can have been closed, or opened again, since Start.
-        draft.show?.(problem);
+        draft.show?.(problem, stale);
       }
     };
 
@@ -3578,6 +3655,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       if (pinned) detailContent.scrollTop = detailContent.scrollHeight;
     };
     editor.onpaste = event => void pasteImages(event, editor, shots, () => !signal.aborted && !editor.readOnly);
+    replyImages.photos.onclick = () => void pickPhotos(shots, imagesNeedUpdate(host, viewer, remote, behind(), named()));
   }
 
   async function load(cursor?: Cursor) {

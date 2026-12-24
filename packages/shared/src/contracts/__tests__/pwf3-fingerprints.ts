@@ -73,7 +73,7 @@ const optionalSuffixes = new Map([
   ["command.dispatch/dependency.write", ["dependencyReply/2"]],
   ["command.receipt/dependency.write", ["dependencyReply/2"]],
   ["collection.read/1", ["projectPicker/4", "archiveLookup/4", "headCommit/19"]],
-  ["events.subscribe/collection", ["projectPicker/4", "archiveLookup/4", "dependencySelection/3", "inspect/4", "inspection/10", "scheduleSelection/3", "action/6", "headCommit/19"]],
+  ["events.subscribe/collection", ["projectPicker/4", "archiveLookup/4", "dependencySelection/3", "inspect/4", "inspection/10", "scheduleSelection/3", "action/6", "headCommit/19", "launch/2"]],
   ["collection.read/10", ["scheduleSelection/3", "action/6"]],
   ["command.dispatch/schedule.upsert", ["scheduleWrite/5"]],
   ["collection.read/6", ["inspect/4", "inspection/10"]],
@@ -325,4 +325,5 @@ const optionalSuffixes = new Map([
   ["search.threads", ["headCommit/19"]],
   ["resource.prepare", ["preview/5", "offset/6", "maxBytes/7", "media/3"]],
   ["thread.history", ["desktop/5", "images/6"]],
+  ["collection.read/2", ["launch/2"]],
 ]);

@@ -543,6 +543,29 @@ const queueScope = tagged("kind", 2, [
 const connectProjectRow = row({
   key: text(4106, 1), label: units(100), kind: one("project", "scratch"), defaultBackend: opt(id),
 });
+// CONNECT v10. What a phone may choose for a new thread. Every list comes from
+// the owner's own catalog, and the owner checks each choice against it again.
+const launchAccess = one("default", "auto", "full-access"), launchSpeed = one("standard", "fast", "ultrafast");
+export const maxConnectLaunchModels = 100;
+const connectLaunchProjectRow = row({
+  key: text(4106, 1), label: units(100), kind: one("project", "scratch"), defaultBackend: opt(id),
+  // Where a thread opens. Absent where the project has no choice.
+  workspace: opt(one("local", "worktree")),
+});
+const connectLaunchModel = row({
+  id, label: opt(units(64)), group: opt(units(64)),
+  // The level this model opens on, and every level it offers.
+  effort: opt(id), efforts: opt(array(id, 16, 1)), speeds: opt(array(launchSpeed, 3, 2)),
+});
+const connectLaunch = row({
+  models: array(connectLaunchModel, maxConnectLaunchModels), more: opt(u32), model: opt(id), speed: opt(launchSpeed),
+  // Access a phone may ask for, and access that only the computer itself can start.
+  access: opt(array(launchAccess, 3, 1)), withheld: opt(array(launchAccess, 3, 1)),
+});
+const connectLaunchMetadata = row({
+  backends: array(row({ id, label: units(64), defaultModel: opt(id), launch: connectLaunch }), 32),
+  defaultBackend: opt(id),
+});
 const connectProjectsMetadata = row({
   backends: array(row({ id, label: units(64), defaultModel: opt(id) }), 32),
   defaultBackend: opt(id),
@@ -576,7 +599,7 @@ function collection<S, T>(profileId: ProfileId, mask: bigint, scope: Schema<S>, 
 export const collections = {
   [Id.THREAD_LIST]: collection(1, 1n, listScope, union(fullRow, compactRow, inventoryRow)),
   [Id.PROJECT_DIRS]: collection(1, 1n, union(
-    row({ kind: lit("roots") }), row({ kind: lit("children"), projectKey: id }),
+    row({ kind: lit("roots"), launch: opt(lit(true)) }), row({ kind: lit("children"), projectKey: id }),
   ), row({ key: id, label, path: id })),
   [Id.WORKSPACE_DIRS]: collection(5, 17n, threadKey, gitSummary),
   [Id.WORKSPACE_BRANCHES]: collection(5, 17n, directory, row({ name: id, flags: u8, lastCommitAtMs: opt(u64) })),
@@ -1987,6 +2010,11 @@ function buildRegistry() {
       } else if (key === Id.PROJECT_DIRS && (navigationVersion ?? 0) >= 5) {
         requiredGrantScopes = 3n;
         profileVersion = 5;
+        const selected = collections[Id.PROJECT_DIRS].scope.parse(value.scope, "encode", []).value;
+        if (selected.kind === "roots" && selected.launch) {
+          return { requiredGrantScopes, profileVersion, additionalProfiles: [[ProfileId.CONNECT, 10]] as const,
+            responseSchema: collectionResponse(connectLaunchProjectRow, connectLaunchMetadata) };
+        }
         projection = connectProjectRow;
         metadata = connectProjectsMetadata;
       } else if (key === Id.THREAD_TODOS && (navigationVersion ?? 0) >= 5) {

@@ -127,14 +127,25 @@ server. The page opens in a sheet over the thread. Close the sheet, or leave the
 app for long enough to disconnect, and the page stops. When a page cannot open,
 the phone says why. Ports below 1024 do not open.
 
+**New** opens one small composer. Its title names the project and the computer,
+and is how to change them. The words under the message are the model, reasoning
+level, speed, access and workspace; tap one to change it. They open on what New
+Chat on that computer last used, except that access always opens on Default
+Access. The computer checks each choice again at Start. If one is gone, the sheet
+says so and waits for another; it never picks one for you. Full Access can only
+be started on the computer. On a computer older than CONNECT v10 the sheet offers
+its providers, starts threads on its defaults, and says that it needs an update.
+
 On CONNECT v9 paste images into a reply or into the first message of a new
-thread. Paste several at once, or paste again to add more. A message holds up to
+thread, or tap the photo button beside the message and choose from the iPhone’s own
+picker. That picker needs no permission: the app sees only the photos you choose,
+in the order you chose them. Paste or choose again to add more. A message holds up to
 eight images, with or without text. Each one shows in the composer with a remove
 button. Nothing leaves the iPhone until you send. The phone turns each image
 upright, removes its metadata, and makes it at most as large as a provider reads.
 The result is a PNG or a JPEG of up to 5 MB. A model that cannot read images is refused before a
-thread starts or a message goes out, and the draft stays. **Close** keeps an unsent new thread
-until the app quits, and **Clear draft** empties it. A sent message shows how many images it has.
+thread starts or a message goes out, and the draft stays. Closing the sheet keeps an unsent new
+thread until the app quits, and **Clear** empties it. A sent message shows how many images it has.
 
 When a computer connects or disconnects, only its rows come and go. The rest
 of the list stays on screen. This needs CONNECT v6 on both the phone and the
@@ -349,11 +360,17 @@ The simulator and CA are deleted. Live Managed OAuth, physical-device behavior
 and public edge performance still need verification. A previous public test
 used the retired tunnel without Access and cannot verify this flow.
 
+`node scripts/ios-new-thread-geometry.mjs` measures the New thread sheet in headless
+Chromium at iPhone sizes and saves screenshots. The page is the real one; only the
+computers are made up.
+
 `scripts/connect-iphone-images.test.ts` runs the same way. It fills the
 Simulator's clipboard, sends UIKit's Paste action to the app and checks the
 decoded images that a local computer receives, their order and orientation, a
 restart with an unsent draft, and that the files are gone afterwards. Its socket
-is a local one, without Cloudflare Access. It cannot cover the **Allow Paste**
+is a local one, without Cloudflare Access. It also opens the system
+photo picker, and hands the app photos as that picker would. It cannot tap inside
+the picker, which is another process. It cannot cover the **Allow Paste**
 prompt, the keyboard's **Paste from Screenshots** suggestion or a physical iPhone.
 
 The owner storage test measured three

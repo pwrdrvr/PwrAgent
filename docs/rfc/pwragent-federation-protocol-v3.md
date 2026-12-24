@@ -1313,7 +1313,7 @@ The projection reads summaries only. Search spans all authorized targets indepen
 | Operation | Params |
 | --- | --- |
 | `collection.read` THREAD_TODOS | scope {kind: "feed", "connect"} or one thread's to-dos |
-| `collection.read` PROJECT_DIRS | scope {kind: "roots"}: launch projects and ready providers |
+| `collection.read` PROJECT_DIRS | scope {kind: "roots"}: launch projects and ready providers. CONNECT ≥10 adds their settings |
 | `collection.read` THREAD_LIST | scope {kind: "exact", projection: "summary"} with `verify`: one live review check |
 | `command.dispatch`, `command.receipt` | tags `thread.create`, `todo.action`, `todo.resolve`, `todo.check`, `todo.deploy` |
 
@@ -1371,6 +1371,16 @@ Offsets are multiples of 60 KiB, and only the last piece is shorter. `turn.start
 * *Storage.* Pieces stay in the owner's memory: 40 MiB and 32 images per phone, 120 MiB in all, dropped after ten idle minutes. An accepted turn does not drop its images, because the phone may have been told that one is `complete` for another message. An owner that is full drops used images first, then the same phone's oldest, or answers busy. An authorized turn checks each digest, file signature and pixel count, then decodes the image and stores it like any other attachment.
 * *Refusals.* A refusal of a turn for its images has a message and proves that the turn was not accepted. Any other failure is ambiguous, and the phone looks up the receipt.
 * *Versions.* Links between computers offer v9. A caller never sends these fields on a lower version. The phone says which computer needs an update and still sends text there.
+
+**What a new thread runs with (CONNECT ≥10, verified phone ingress).** A phone can choose the model, reasoning effort, speed, access and workspace of a thread it starts. It adds no operation.
+
+* *Offer.* The PROJECT_DIRS scope takes `{1: roots, 2: true}`. The answer then adds field 5 to a project row, `local` or `worktree`: where a thread opens, absent where the project has no choice. Field 4 of a backend row lists up to 100 models with their efforts and speeds, how many more there are, the model and speed New Chat would open on, the access a phone may ask for, and access that only the computer can start. One answer spends at most 96 KiB on models. Without field 2 the answer is the v5 one, byte for byte.
+* *Request.* `thread.create` may name input fields 5 (`executionMode`), 6 (`serviceTier`), 7 (`reasoningEffort`), 8 (`fastMode`) and 14 (`workMode`), which the operation already had. Any other field past 4 is refused. The command hash covers them all.
+* *Admission.* The owner checks every value against its own catalog when the request arrives, and never against what it offered. It replaces nothing: a model, effort, speed, access level or worktree that is gone refuses the start with a sentence for the person.
+* *Access.* A phone opens on Default Access each time and may choose Auto. The owner refuses `full-access` from every phone, whatever the caller’s grant.
+* *Retry.* A receipt answers a repeated request before admission, so an uncertain start that already ran returns its thread even if its model has gone since.
+* *Memory.* The owner keeps the model, effort, speed and workspace of a start as New Chat’s last used for that provider. It does not keep access.
+* *Versions.* Links between computers offer v10. A caller never sends these fields on a lower version. The phone then starts threads on the computer’s defaults and says which computer needs an update.
 
 ### 11.4 Graph acceptance gate
 

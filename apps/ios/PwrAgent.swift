@@ -173,6 +173,7 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
   private var invitation: String?
   private var ready = false
   private var linkPage: LinkPage?
+  private let photos = PhotoPicker()
   private var page: URL { Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "Web")! }
 
   override init() {
@@ -232,6 +233,7 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
     connections.values.forEach { $0.dispose() }
     connections.removeAll()
     linkPage?.close()
+    photos.cancel()
     ready = false
     webView.loadFileURL(page, allowingReadAccessTo: page.deletingLastPathComponent())
   }
@@ -365,6 +367,14 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
         do { replyHandler(try await access.handle(input, window: window), nil) }
         catch { replyHandler(nil, "Cloudflare Access connection failed.") }
       }
+      return
+    }
+    if input["action"] == "pickPhotos" {
+      guard let window = view?.window, let limit = Int(input["limit"] ?? ""), limit > 0 else {
+        replyHandler(nil, "This iPhone could not open its photos.")
+        return
+      }
+      Task { @MainActor in replyHandler(await Photos.encoded(await self.photos.choose(limit, over: window)), nil) }
       return
     }
     if input["action"] == "pasteImages" {
