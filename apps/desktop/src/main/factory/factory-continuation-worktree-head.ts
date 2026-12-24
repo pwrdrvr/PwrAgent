@@ -8,6 +8,7 @@ import { readStatusWithoutNestedWorktrees } from "@pwragent/shared/nested-worktr
 export type FactoryContinuationWorktreeHead = {
   /** Absent on an unborn branch or unreadable output. */
   headOid?: string;
+  branch?: string;
   /** Staged, unstaged, conflicted, or untracked changes. */
   dirty: boolean;
 };
@@ -18,11 +19,15 @@ const BRANCH_OID_HEADER = "# branch.oid ";
 /** Parses `git status --porcelain=v2 -z --branch` output. */
 export function parseWorktreeHeadStatus(output: string): FactoryContinuationWorktreeHead {
   let headOid: string | undefined;
+  let branch: string | undefined;
   let dirty = false;
   for (const record of output.split("\0")) {
     if (record.startsWith(BRANCH_OID_HEADER)) {
       const value = record.slice(BRANCH_OID_HEADER.length).trim();
       if (/^[0-9a-f]{7,64}$/i.test(value)) headOid = value;
+    } else if (record.startsWith("# branch.head ")) {
+      const name = record.slice("# branch.head ".length);
+      branch = name === "(detached)" ? "HEAD" : name;
     } else if (/^[12u?] /.test(record)) {
       // A submodule whose only change is untracked content inside it (`S..U`) is
       // not a change in the thread's working-state summary (`git diff --numstat`
@@ -31,7 +36,7 @@ export function parseWorktreeHeadStatus(output: string): FactoryContinuationWork
       dirty = true;
     }
   }
-  return { ...(headOid ? { headOid } : {}), dirty };
+  return { ...(headOid ? { headOid, branch } : {}), dirty };
 }
 
 /**
