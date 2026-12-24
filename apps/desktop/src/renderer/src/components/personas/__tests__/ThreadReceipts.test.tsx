@@ -28,16 +28,27 @@ const denied = {
 function profile(tasks: PersonaTaskSummary[], proposals: SetupProposal[] = []) {
   let changed = () => {};
   let current = tasks;
+  let failing = false;
+  let setupChanged = () => {};
   vi.stubGlobal("pwragent", {
-    listSetupProposals: async () => proposals,
+    listSetupProposals: async () => {
+      if (failing) throw new Error("Owner unavailable.");
+      return proposals;
+    },
+    onSetupProposalsChanged: (listener: () => void) => { setupChanged = listener; return () => {}; },
     decideSetupProposal: vi.fn(),
     readPersonaDirectory: async () => ({ tasks: current, roles: [], projects: [], workers: [{ ...agent, name: agent.threadId }] }),
     onPersonaDirectoryChanged: (listener: () => void) => { changed = listener; return () => {}; },
   });
-  return async (next: PersonaTaskSummary[]) => {
+  return Object.assign(async (next: PersonaTaskSummary[]) => {
     current = next;
     await act(async () => changed());
-  };
+  }, {
+    async failSetupRead() {
+      failing = true;
+      await act(async () => setupChanged());
+    },
+  });
 }
 
 const delegations = () => screen.queryByRole("region", { name: "Delegations" });
@@ -89,6 +100,29 @@ it("leaves the Setup Agent to the setup receipt, and both to history", async () 
   expect(onOpenWorker).toHaveBeenCalledWith(agent);
   fireEvent.click(within(history).getByRole("button", { name: "Show in thread: Setup · widgets" }));
   expect(screen.getByRole("article")).toHaveTextContent("Rest denied");
+});
+
+it("keeps the Setup Agent record away while its request cannot be read again", async () => {
+  const set = profile([setupAgent], [denied]);
+  render(<><ThreadSetup origin={origin} /><ThreadDelegations origin={origin} /></>);
+  await screen.findByRole("article");
+  await set.failSetupRead();
+  expect(screen.getByRole("button", { name: "Reload" })).toBeVisible();
+  expect(delegations()).toBeNull();
+});
+
+it("does not work through its records again while the thread streams", async () => {
+  let reads = 0;
+  profile(Array.from({ length: 50 }, (_, i) => Object.defineProperty(task(`task-${i}`), "deliveryState", {
+    enumerable: true, get() { reads++; return "failed" as const; },
+  })));
+  const view = render(<ThreadDelegations origin={{ ...origin }} />);
+  await screen.findByRole("region", { name: "Delegations" });
+  const settle = () => { reads = 0; view.rerender(<ThreadDelegations origin={{ ...origin }} />); return reads; };
+  const each = settle();
+  // Rendering a row reads its state a fixed number of times. Sorting and matching all rows must not add to it.
+  expect(each).toBeLessThanOrEqual(50 * 8);
+  expect(settle()).toBe(each);
 });
 
 it("sweeps away finished work only, and keeps the keyboard in the list", async () => {

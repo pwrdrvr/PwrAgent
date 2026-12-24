@@ -448,6 +448,8 @@ export function ThreadDelegations({
 }) {
   const { directory } = usePersonaDirectory();
   const { state: setup } = useSetupProposals();
+  const proposals = setup?.proposals;
+  const setupLoading = setup !== undefined && !setup.error;
   const { dismissed, dismiss } = useDismissedDelegations();
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [eventFocusNonce, setEventFocusNonce] = useState(() =>
@@ -485,13 +487,17 @@ export function ThreadDelegations({
     () => threadDelegations(directory?.tasks ?? [], { backend: origin.backend, threadId: origin.threadId }),
     [directory, origin.backend, origin.threadId],
   );
-  // The setup receipt already covers the Agent it created. Until the requests
-  // load, wait rather than show a row that would then disappear.
-  const setupCovered = setup !== undefined && !setup.error && (!setup.proposals
-    || threadSetupHistory(setup.proposals, origin).length > 0);
-  const tasks = all.filter((task) => !(setupCovered && isSetupAgentRecord(task))
-    && !(delegationSettled(task) && dismissed.has(delegationReceiptKey(task))));
-  const finished = tasks.filter((task) => delegationSettled(task) && !delegationNeedsLook(task));
+  // The thread renders for every streamed update. These change only with their records.
+  const { tasks, finished } = useMemo(() => {
+    // The setup receipt already covers the Agent it created. Until the requests
+    // load, wait rather than show a row that would then disappear.
+    const covered = proposals
+      ? threadSetupHistory(proposals, { backend: origin.backend, threadId: origin.threadId }).length > 0
+      : setupLoading;
+    const tasks = all.filter((task) => !(covered && isSetupAgentRecord(task))
+      && !(delegationSettled(task) && dismissed.has(delegationReceiptKey(task))));
+    return { tasks, finished: tasks.filter((task) => delegationSettled(task) && !delegationNeedsLook(task)) };
+  }, [all, dismissed, origin.backend, origin.threadId, proposals, setupLoading]);
 
   const announcement = useTaskStatusAnnouncement(all);
   const effectiveFocusNonce = (focusNonce ?? 0) + eventFocusNonce;

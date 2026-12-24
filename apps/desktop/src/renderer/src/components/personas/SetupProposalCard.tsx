@@ -256,7 +256,7 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, onOp
           : status === "denied" || status === "expired" || needsInput ? "New Setup Agent (not created)"
             : replacedAgent ? "New Setup Agent (replaces the current one if you approve)"
               : "New Setup Agent (created if you approve)"}</div>
-        {agent && onOpenAgent && <div className="persona-row">
+        {receipt && agent && onOpenAgent && <div className="persona-row">
           <button type="button" className="button button--secondary" onClick={() => onOpenAgent(agent)}>Open {agent.name}</button>
         </div>}
         <div className="persona-row">

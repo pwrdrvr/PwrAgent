@@ -1,5 +1,6 @@
 import fc from "fast-check";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
+import { createSetupProposalService } from "@pwragent/owner-core/setup-proposal-service";
 import type { FactorySetupGrant } from "@pwragent/shared/setup-proposal";
 import { SetupProposalStore } from "@pwragent/sqlite-storage/setup-proposal-store";
 import { dstRunCount } from "./helpers/dst-kit";
@@ -12,7 +13,8 @@ const grants: FactorySetupGrant[] = ["pr_late", "route_jev", "open_ready_pr", "r
 async function refuseRemainder(rounds: { approve: number; confirm: number }[]) {
   const db = openInMemoryStateDb();
   try {
-    const f = fixture(new SetupProposalStore(db));
+    const store = new SetupProposalStore(db);
+    const f = fixture(store);
     f.plan.requiredGrants = grants;
     f.plan.changes = grants.map((grant) => ({ grant, setting: grant, before: null, after: true }));
     let round = { approve: 0, confirm: 0 };
@@ -42,7 +44,12 @@ async function refuseRemainder(rounds: { approve: number; confirm: number }[]) {
     db.raw.prepare("UPDATE setup_proposals SET payload = json_remove(payload, '$.proposal.applied')").run();
     db.raw.prepare("UPDATE setup_result_history SET payload = json_remove(payload, '$.applied')").run();
     const stored = db.raw.prepare("SELECT payload FROM setup_proposals").pluck().all();
-    expect(await f.operator.list()).toEqual([current]);
+    // A service that starts over these records, as after an update.
+    const { operator } = createSetupProposalService(f.ports);
+    const archive = vi.spyOn(store, "history");
+    for (let read = 0; read < 3; read++) expect(await operator.list()).toEqual([current]);
+    // The archive can hold every version of a long request. Listing again must not read it again.
+    expect(archive).toHaveBeenCalledTimes(rounds.length ? 1 : 0);
     // Reading a legacy receipt corrects what is shown, never the record.
     expect(db.raw.prepare("SELECT payload FROM setup_proposals").pluck().all()).toEqual(stored);
   } finally {

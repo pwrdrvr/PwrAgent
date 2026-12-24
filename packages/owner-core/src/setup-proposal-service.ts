@@ -188,6 +188,9 @@ export function createSetupProposalService(ports: SetupPorts): {
     return now < p.createdAt || now >= p.expiresAt;
   }
 
+  // Archived versions never change, so each current version needs its archive once, not once per list.
+  const recovered = new Map<string, { version: number; applied?: SetupAppliedChanges }>();
+
   /**
    * Versions saved before 1.6.36 did not carry earlier applied changes forward, so only their archive
    * has them. Without it, refusing what is left reads as if nothing was ever saved. Reads only.
@@ -195,11 +198,15 @@ export function createSetupProposalService(ports: SetupPorts): {
   function withApplied(record: SetupRecord): SetupRecord {
     const { proposal: p } = record;
     if (p.applied || p.version === 1) return record;
-    let applied: SetupAppliedChanges | undefined;
-    for (const past of store.history?.(p.id) ?? []) {
-      if (past.version < p.version) applied = appliedChanges({ ...past, applied: past.applied ?? applied });
+    let found = recovered.get(p.id);
+    if (found?.version !== p.version) {
+      found = { version: p.version };
+      for (const past of store.history?.(p.id) ?? []) {
+        if (past.version < p.version) found.applied = appliedChanges({ ...past, applied: past.applied ?? found.applied });
+      }
+      recovered.set(p.id, found);
     }
-    return applied ? { ...record, proposal: { ...p, applied } } : record;
+    return found.applied ? { ...record, proposal: { ...p, applied: structuredClone(found.applied) } } : record;
   }
 
   function read(id: string) {
