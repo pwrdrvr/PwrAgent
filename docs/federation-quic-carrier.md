@@ -109,6 +109,7 @@ and the default service, `https://connect.pwrapps.dev`, is for testing only.
 | --- | --- |
 | `direct_connections` | Use `pwr-link` from an installed Dormer, and PwrDrvr Connect after a sign-in |
 | `pwrdrvr_connect_route` | `"fallback"` (default) tries PwrDrvr Connect after the configured endpoints. `"first"` tries it before them |
+| `vpn_preference` | `"avoid"` (default) ranks split-tunnel VPN paths below direct WAN on native QUIC links. `"prefer"` ranks them above direct WAN. Full-tunnel VPNs keep full priority in both modes |
 | `pwrdrvr_connect_origin` | Another service address, such as a local test service. Only in the file |
 
 - It is one more route between computers that are already paired. It cannot
@@ -128,10 +129,53 @@ and the default service, `https://connect.pwrapps.dev`, is for testing only.
 - Links that start over a direct WebSocket use Cloudflare's STUN server, but
   only while this computer is signed in.
 
-The switch, the account and the route order are in **Settings → Experimental →
-Direct connections**. The section shows only where Dormer is installed, or while
+The switch, the account, the route order and the VPN preference (**Prefer
+direct** / **Prefer VPN**) are in **Settings → Experimental → Direct
+connections**. The section shows only where Dormer is installed, or while
 this computer is still signed in. It never changes the account when another
 PwrAgent process runs Federation for the profile.
+
+### VPN preference and mixed peers
+
+PwrAgent passes `vpnPreference` to `pwr-link` on both the dialing and listening
+sides, but only when `pwr-link`'s `hello` line lists the `vpn-preference`
+feature. An older Dormer without that feature never receives the field, and
+Settings tells the operator that Dormer needs an update instead of silently
+ignoring the choice.
+
+In Dormer's `pwr-link`, each computer ranks only its own local host candidates
+with RFC 8445 type preferences (private LAN and full-tunnel VPN hosts stay at
+`126`, STUN server-reflexive addresses at `100`, and TURN at `0`):
+
+- Under `avoid` (default), split-tunnel VPN host candidates drop to `90` while
+  public host addresses stay at `126`.
+- Under `prefer`, split-tunnel VPN host candidates rise to `120` while public
+  host addresses drop to `95`.
+
+ICE scores each candidate pair with
+`2^32 * min(G, D) + 2 * max(G, D) + (G > D ? 1 : 0)`, and the dialing side
+nominates the highest-priority pair that succeeds. Because `min(G, D)`
+dominates, the result is symmetric between dialer and listener:
+
+- **One computer sets `avoid`, the other sets `prefer`:** `avoid` wins whenever
+  the `avoid` side sends over a split-tunnel VPN interface. Its tunnel
+  candidate is `90`, so the VPN pair has `min <= 90`, which ranks below every
+  working direct WAN pair (`min = 100` for STUN-to-STUN, or `min = 95` when the
+  `prefer` side uses a public host address). Set both computers to `prefer` if
+  you want split-tunnel VPN paths to beat direct WAN.
+- **Only the `prefer` side has a local tunnel interface:** for example, if the
+  `avoid` side reaches the peer through a LAN subnet router (`126`) rather than
+  a local tunnel interface, the VPN pair has `min(120, 126) = 120` and beats
+  direct WAN (`min <= 100`).
+- **No direct LAN or WAN path works:** the split-tunnel VPN path still
+  connects; `avoid` only demotes it below direct WAN and above TURN.
+- **Full-tunnel VPNs:** default-route tunnel interfaces keep priority `126` in
+  both modes because `pwr-link` follows OS routing policy.
+- **Mixed Dormer versions:** an older Dormer without `vpn-preference` that
+  already classifies tunnels defaults to `avoid` (`90`), so it still overrides
+  a peer set to `prefer`. An even older Dormer that does not classify tunnels
+  keeps all host candidates at `126`, so a peer set to `prefer` (`120`) ranks
+  the VPN pair above direct WAN.
 
 ## Try it on macOS
 

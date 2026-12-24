@@ -170,6 +170,7 @@ import type {
   DesktopCodexProfileModel,
   DesktopFederationMode,
   DesktopFederationProtocolMode,
+  DesktopFederationVpnPreference,
   DesktopPwrDrvrConnectRoute,
   DesktopGitDiscoverySnapshot,
   DesktopGitRuntimeChoice,
@@ -6489,6 +6490,10 @@ export class DesktopSettingsService {
         value: federation?.pwrdrvrConnectRoute ?? "fallback",
         source: federation?.pwrdrvrConnectRoute === undefined ? "default" : "config",
       } satisfies DesktopSettingsValue<DesktopPwrDrvrConnectRoute>,
+      vpnPreference: {
+        value: federation?.vpnPreference ?? "avoid",
+        source: federation?.vpnPreference === undefined ? "default" : "config",
+      } satisfies DesktopSettingsValue<DesktopFederationVpnPreference>,
       memberRole: this.resolveFederationMemberRole(federation?.memberRole),
       instanceLabel: this.resolveConfigString(federation?.instanceLabel),
       instanceNotes: this.resolveConfigString(federation?.instanceNotes),

@@ -120,7 +120,7 @@ export function DirectConnectionsSettings(props: {
 }) {
   const configure = props.desktopApi?.configureFederationDirectConnections;
   const focusSection = useFocusSettingsSection();
-  const { directConnections, mode, protocolMode, pwrdrvrConnectRoute } = props.snapshot.federation;
+  const { directConnections, mode, protocolMode, pwrdrvrConnectRoute, vpnPreference } = props.snapshot.federation;
   const [status, setStatus] = useState<FederationDirectConnectionsStatus>();
   const [busy, setBusy] = useState<FederationDirectConnectionsAction>();
   const [error, setError] = useState<{ text: string; dormer?: boolean }>();
@@ -296,6 +296,63 @@ export function DirectConnectionsSettings(props: {
             await props.onWriteConfig({ federation: { directConnections: value } });
           }}
         />
+        {enabled && dormer.state === "ready" ? (
+          <SegmentedField
+            label="When Tailscale or a VPN is on"
+            sub={vpnPreference.value === "prefer"
+              ? "Rank split-tunnel VPN paths above direct WAN on direct connections. Full-tunnel VPNs always keep priority."
+              : "Rank direct WAN paths above split-tunnel VPNs on direct connections. Full-tunnel VPNs always keep priority."}
+            help={!dormer.supportsVpnPreference
+              ? vpnPreference.value === "prefer"
+                ? "This version of Dormer doesn't support VPN preference yet, so Prefer VPN isn't applied. Update Dormer to use it."
+                : "This version of Dormer doesn't support VPN preference yet. Update Dormer to choose how VPN paths are ranked."
+              : "Changing this restarts Federation connections."}
+            source={sourceBadge(vpnPreference)}
+            disabled={props.saving || !dormer.supportsVpnPreference}
+            actions={!dormer.supportsVpnPreference ? (
+              <div className="settings-control-row">
+                {vpnPreference.value === "prefer" ? (
+                  <button
+                    className="button button--secondary"
+                    disabled={props.saving || busy !== undefined}
+                    type="button"
+                    onClick={() => {
+                      void props.onWriteConfig({ federation: { vpnPreference: "avoid" } });
+                    }}
+                  >
+                    Reset to Prefer direct
+                  </button>
+                ) : null}
+                {dormer.canOpen ? (
+                  <button
+                    className="button button--secondary"
+                    disabled={busy !== undefined}
+                    type="button"
+                    onClick={() => { void act("open-dormer"); }}
+                  >
+                    Open Dormer
+                  </button>
+                ) : null}
+                <button
+                  className="button button--secondary"
+                  disabled={busy !== undefined}
+                  type="button"
+                  onClick={() => { void act("check-dormer"); }}
+                >
+                  Check again
+                </button>
+              </div>
+            ) : undefined}
+            options={[
+              { label: "Prefer direct", value: "avoid" },
+              { label: "Prefer VPN", value: "prefer" },
+            ]}
+            value={vpnPreference.value}
+            onChange={async (value) => {
+              await props.onWriteConfig({ federation: { vpnPreference: value } });
+            }}
+          />
+        ) : null}
         {enabled || account !== "signed_out" ? (
           <SettingsField
             layout="trailing"

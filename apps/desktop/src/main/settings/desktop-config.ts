@@ -147,6 +147,7 @@ import type {
   DesktopOpenAIDecisionsSettings,
   DesktopFederationMode,
   DesktopFederationProtocolMode,
+  DesktopFederationVpnPreference,
   DesktopPwrDrvrConnectRoute,
   DesktopGithubEnterpriseHostsSetting,
   GithubEnterpriseAccountPin,
@@ -210,6 +211,7 @@ import {
   isDesktopCodexProfileModel,
   isDesktopFederationMode,
   isDesktopFederationProtocolMode,
+  isDesktopFederationVpnPreference,
   isDesktopPwrDrvrConnectRoute,
   isDesktopHotCpuProfileStartDelayMs,
   isDesktopHotCpuProfileTriggerMode,
@@ -417,6 +419,8 @@ export type DesktopSettingsConfig = {
     directConnections?: boolean;
     /** Whether PwrDrvr Connect is tried after or before the configured endpoints. */
     pwrdrvrConnectRoute?: DesktopPwrDrvrConnectRoute;
+    /** Whether native QUIC links rank split-tunnel VPN paths below (`avoid`) or above (`prefer`) direct WAN. */
+    vpnPreference?: DesktopFederationVpnPreference;
     /** Another Connect service, for development. */
     pwrdrvrConnectOrigin?: string;
     /**
@@ -2125,6 +2129,9 @@ export function desktopSettingsPatchToEdits(
   if (patch.federation?.pwrdrvrConnectRoute !== undefined) {
     set(["federation", "pwrdrvr_connect_route"], patch.federation.pwrdrvrConnectRoute);
   }
+  if (patch.federation?.vpnPreference !== undefined) {
+    set(["federation", "vpn_preference"], patch.federation.vpnPreference);
+  }
   if (patch.federation?.cloudflareGatewayEnabled !== undefined) {
     set(["federation", "cloudflare_gateway_enabled"], patch.federation.cloudflareGatewayEnabled);
   }
@@ -3376,6 +3383,8 @@ function normalizeDesktopConfig(
       directConnections: readBoolean(federation?.direct_connections),
       pwrdrvrConnectRoute: isDesktopPwrDrvrConnectRoute(federation?.pwrdrvr_connect_route)
         ? federation.pwrdrvr_connect_route : undefined,
+      vpnPreference: isDesktopFederationVpnPreference(federation?.vpn_preference)
+        ? federation.vpn_preference : undefined,
       pwrdrvrConnectOrigin: readString(federation?.pwrdrvr_connect_origin),
       memberRole: readFederationMemberRole(federation?.member_role),
       instanceLabel: readString(federation?.instance_label),

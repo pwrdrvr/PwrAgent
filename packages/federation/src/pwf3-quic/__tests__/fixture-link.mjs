@@ -1,10 +1,13 @@
 // Stand-in for the pwr-link process: contract version 1 over loopback TCP.
 // It has no encryption or NAT traversal. FIXTURE selects a fault.
 import { createHash, createHmac, createPrivateKey, createPublicKey, randomBytes } from "node:crypto";
+import { writeFileSync } from "node:fs";
 import { connect, createServer } from "node:net";
 import { createInterface } from "node:readline";
 
-const fault = process.argv[2];
+const args = process.argv.slice(2);
+const has = flag => args.includes(flag);
+const recordStart = args.find(arg => arg.startsWith("--record-start="))?.slice("--record-start=".length);
 const say = message => process.stdout.write(JSON.stringify(message) + "\n");
 const b64 = data => Buffer.from(data).toString("base64url");
 const finish = (reason, code = reason === "local" || reason === "peer" ? 0 : 1) => {
@@ -12,10 +15,11 @@ const finish = (reason, code = reason === "local" || reason === "peer" ? 0 : 1) 
   process.exit(code);
 };
 
-if (fault === "silent") setInterval(() => {}, 1000);
-else if (fault === "crash") process.exit(3);
-else if (fault === "garbage") process.stdout.write("not json\n");
-else say({ v: fault === "version" ? 2 : 1, type: "hello", version: "0.0.0", features: ["streams", "exporter", "stats"] });
+const features = ["streams", "exporter", "stats", ...(has("no-vpn-preference") ? [] : ["vpn-preference"])];
+if (has("silent")) setInterval(() => {}, 1000);
+else if (has("crash")) process.exit(3);
+else if (has("garbage")) process.stdout.write("not json\n");
+else say({ v: has("version") ? 2 : 1, type: "hello", version: "0.0.0", features });
 
 let start;
 let remote;
@@ -47,9 +51,9 @@ function online(exporter, open) {
     say({ type: "connected", path: { kind: "direct-lan", rttMs: 0.1, mtu: 1400, changes: 0 }, exporter: b64(exporter),
       socket: { tcp: "127.0.0.1:" + local.address().port }, token: b64(token) });
     say({ type: "path", path: {
-      kind: "direct-lan", ...(fault === "vpn" && { vpn: true }), rttMs: 0.2, mtu: 1400, changes: 1,
+      kind: "direct-lan", ...(has("vpn") && { vpn: true }), rttMs: 0.2, mtu: 1400, changes: 1,
     } });
-    if (fault === "linger") setTimeout(() => say({ type: "closed", reason: "path-lost" }), 100);
+    if (has("linger")) setTimeout(() => say({ type: "closed", reason: "path-lost" }), 100);
   });
 }
 
@@ -59,7 +63,7 @@ function begin() {
   })).export({ type: "spki", format: "der" })).digest("base64url");
   const pins = start.role === "dial" ? [own, start.peerPin] : [start.peerPin, own];
   const exporter = nonce => createHmac("sha256", nonce).update(start.exporterLabel + pins.join()).digest();
-  if (fault === "no-path") return setTimeout(() => finish("no-path"), 20);
+  if (has("no-path")) return setTimeout(() => finish("no-path"), 20);
   if (start.role === "listen") {
     const nonce = randomBytes(32);
     const waiting = new Map();
@@ -91,10 +95,12 @@ function begin() {
 createInterface({ input: process.stdin }).on("line", line => {
   const message = JSON.parse(line);
   if (message.type === "start") {
+    if (recordStart) writeFileSync(recordStart, JSON.stringify(message));
+    if (has("no-vpn-preference") && Object.hasOwn(message, "vpnPreference")) return finish("protocol");
     start = message;
     begin();
   } else if (message.type === "signal") remote?.(JSON.parse(Buffer.from(message.payload, "base64url")));
   else if (message.type === "stats") say({ type: "stats", id: message.id, udpTxBytes: 7, rttMs: 0.2 });
-  else if (message.type === "close" && fault !== "stuck") finish("local");
-}).on("close", () => { if (fault !== "stuck") finish("local"); });
-if (fault === "stuck") setInterval(() => {}, 1000);
+  else if (message.type === "close" && !has("stuck")) finish("local");
+}).on("close", () => { if (!has("stuck")) finish("local"); });
+if (has("stuck")) setInterval(() => {}, 1000);

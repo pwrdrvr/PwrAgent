@@ -97,19 +97,24 @@ afterEach(async () => {
 });
 
 /** An executable that records its process id and then becomes the link. */
-function linkCommand(name: string) {
+function linkCommand(name: string, extraArgs: readonly string[] = []) {
   const pids = join(mocks.profile, name + ".pids");
+  const startFile = join(mocks.profile, name + ".start.json");
   const command = join(mocks.profile, name);
   const binary = process.env.PWR_LINK_BIN;
   const fixture = resolve(import.meta.dirname, "../../../../../packages/federation/src/pwf3-quic/__tests__/fixture-link.mjs");
-  const run = binary ? `"${binary}"` : `"${process.execPath}" "${fixture}"`;
+  const extra = binary ? "" : ` ${[`--record-start=${startFile}`, ...extraArgs].map(arg => `"${arg}"`).join(" ")}`;
+  const run = binary ? `"${binary}"` : `"${process.execPath}" "${fixture}"${extra}`;
   writeFileSync(command, `#!/bin/sh\necho $$ >> "${pids}"\nexec ${run}\n`);
   chmodSync(command, 0o755);
   const started = () => existsSync(pids) ? readFileSync(pids, "utf8").trim().split("\n").map(Number) : [];
   const alive = () => started().filter(pid => {
     try { return process.kill(pid, 0); } catch { return false; }
   });
-  return { command, started, alive };
+  const startMessage = () => existsSync(startFile)
+    ? JSON.parse(readFileSync(startFile, "utf8")) as Record<string, unknown>
+    : undefined;
+  return { command, started, alive, startMessage };
 }
 
 type Service = Awaited<ReturnType<typeof fakePwrDrvrConnect>>;
@@ -125,7 +130,11 @@ function signedIn(service: Service) {
   });
 }
 
-async function pair(quic: { gateway?: string; client?: string }, service?: Service) {
+async function pair(
+  quic: { gateway?: string; client?: string },
+  service?: Service,
+  vpnPreference?: { gateway?: "avoid" | "prefer"; client?: "avoid" | "prefer" },
+) {
   const db = openInMemoryStateDb();
   const viewer = openInMemoryStateDb();
   const gatewayKeys = generateFederationIdentityKeyPair();
@@ -148,10 +157,11 @@ async function pair(quic: { gateway?: string; client?: string }, service?: Servi
   }) as unknown as Runtime;
   const gateway = runtime("gateway_one", store);
   const client = runtime("client_one", new FederationStore(viewer));
-  const configure = (host: boolean, change: { gatewayEndpoints?: string[]; directConnections?: boolean; pwrdrvrConnectRoute?: "first" } = {}) => {
+  const configure = (host: boolean, change: { gatewayEndpoints?: string[]; directConnections?: boolean; pwrdrvrConnectRoute?: "first"; vpnPreference?: "avoid" | "prefer" } = {}) => {
     const config = { allowPortForwarding: true, allowFilePush: true, allowRemoteShells: true, protocolMode: "auto" as const,
       listenHost: "127.0.0.1", listenPort: 0, mode: host ? "gateway" as const : "client" as const,
       gatewayEndpoints: host ? [] : [gateway.listenUrl], quicLinkPath: host ? quic.gateway : quic.client,
+      vpnPreference: host ? vpnPreference?.gateway : vpnPreference?.client,
       directConnections: service !== undefined, ...change };
     mocks.db.mockReturnValue(host ? db : viewer);
     mocks.settings.mockReturnValue({
@@ -346,6 +356,18 @@ describe.skipIf(process.platform === "win32")("QUIC between two desktop runtimes
     await expect(read()).resolves.toMatchObject({ threadId: thread.threadId });
   }, testMs);
 
+  it("passes vpnPreference to pwr-link on both the dialing and listening sides", async () => {
+    if (process.env.PWR_LINK_BIN) return;
+    const [a, b] = [linkCommand("gateway-link"), linkCommand("client-link")];
+    const { onCarrier } = await pair({ gateway: a.command, client: b.command }, undefined, {
+      gateway: "prefer",
+      client: "prefer",
+    });
+    await onCarrier("quic");
+    expect(a.startMessage()).toMatchObject({ role: "listen", vpnPreference: "prefer" });
+    expect(b.startMessage()).toMatchObject({ role: "dial", vpnPreference: "prefer" });
+  }, testMs);
+
   it("keeps working on WebSocket when the link cannot start", async () => {
     const a = linkCommand("gateway-link");
     const { client, read } = await pair({ gateway: a.command, client: join(mocks.profile, "missing") });
@@ -462,7 +484,7 @@ it("uses a Dormer that appeared after the start only when asked, and restarts on
   await expect(quicCommand()).resolves.toBeUndefined();
   await runtime.recheckDormer();
   expect(restart).not.toHaveBeenCalled();
-  dormer = { state: "ready", command: ["/opt/example/dormer", "pwr-link"], version: "0.2.0" };
+  dormer = { state: "ready", command: ["/opt/example/dormer", "pwr-link"], version: "0.2.0", vpnPreference: true };
   await runtime.recheckDormer();
   expect(restart).toHaveBeenCalledTimes(1);
   await expect(quicCommand()).resolves.toEqual(["/opt/example/dormer", "pwr-link"]);

@@ -2,7 +2,7 @@ import { PWF3_CORE_FEATURE_MASK, Pwf3CoreFeature } from "@pwragent/shared/contra
 import type { Pin } from "../pwf3-crypto/index";
 import type { Options, Session } from "../pwf3-transport/session";
 import { bindLanes } from "./carrier";
-import { openLink, type IceServer, type Link, type LinkRole, type PathPolicy, type SignalChannel } from "./link-process";
+import { openLink, type IceServer, type Link, type LinkRole, type PathPolicy, type SignalChannel, type VpnPreference } from "./link-process";
 
 // Move an authenticated PWF3 session from its first carrier to native QUIC.
 // Setup messages travel inside that session, so addresses and ICE credentials
@@ -13,6 +13,7 @@ export interface QuicOptions {
   command: readonly [string, ...string[]];
   iceServers?: readonly IceServer[];
   pathPolicy?: PathPolicy;
+  vpnPreference?: VpnPreference;
   loopback?: boolean;
   /** Work the transport cannot see, such as an open terminal. */
   busy?(session: Session): boolean;
@@ -110,8 +111,8 @@ function settled(session: Session, quic: QuicOptions, signal: AbortSignal, waitM
   });
 }
 
-function start(role: LinkRole, channel: SignalChannel, { command, iceServers, pathPolicy, loopback }: QuicOptions, signal: AbortSignal) {
-  return openLink({ command, role, channel, iceServers, pathPolicy, loopback }, signal);
+function start(role: LinkRole, channel: SignalChannel, { command, iceServers, pathPolicy, vpnPreference, loopback }: QuicOptions, signal: AbortSignal) {
+  return openLink({ command, role, channel, iceServers, pathPolicy, vpnPreference, loopback }, signal);
 }
 
 export interface Upgraded {

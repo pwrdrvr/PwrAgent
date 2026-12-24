@@ -23,7 +23,12 @@ export function dormerApp(file: string): string | undefined {
 function describeDormer(link: DormerLink | undefined): DormerLinkStatus {
   if (!link) return { state: "missing" };
   return link.state === "ready"
-    ? { state: "ready", version: link.version }
+    ? {
+      state: "ready",
+      version: link.version,
+      canOpen: dormerApp(link.command[0]) !== undefined,
+      supportsVpnPreference: link.vpnPreference,
+    }
     : { state: "outdated", canOpen: dormerApp(link.path) !== undefined };
 }
 

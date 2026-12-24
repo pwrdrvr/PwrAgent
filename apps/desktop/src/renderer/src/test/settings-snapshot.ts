@@ -193,6 +193,7 @@ export function createSettingsSnapshot(
       protocolMode: { value: "legacy", source: "default" },
       directConnections: { value: false, source: "default" },
       pwrdrvrConnectRoute: { value: "fallback", source: "default" },
+      vpnPreference: { value: "avoid", source: "default" },
       memberRole: { value: "full", source: "default" },
       instanceLabel: { value: "", source: "default" },
       instanceNotes: { value: "", source: "default" },

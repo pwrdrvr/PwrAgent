@@ -2,13 +2,14 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { DormerLinkFinder, dormerPaths, linkVersion, probeEnvironment } from "../federation/dormer-link";
+import { DormerLinkFinder, dormerPaths, linkGreeting, linkVersion, probeEnvironment, type LinkGreeting } from "../federation/dormer-link";
 
 let folder = "";
 beforeEach(() => { folder = mkdtempSync(join(tmpdir(), "dormer-link-")); });
 afterEach(() => { rmSync(folder, { recursive: true, force: true }); });
 
 const hello = { type: "hello", v: 1, version: "0.2.0", features: ["streams", "exporter"] };
+const helloWithVpn = { ...hello, features: ["streams", "exporter", "vpn-preference"] };
 
 it("looks only where Dormer installs", () => {
   expect(dormerPaths("darwin", "/Users/someone")).toEqual([
@@ -31,17 +32,23 @@ it("keeps the one variable that Windows sockets need", () => {
   }
 });
 
-it("accepts only a greeting that offers what QUIC links need", () => {
+it("accepts only a greeting that offers what QUIC links need and reports vpn-preference", () => {
   expect(linkVersion(JSON.stringify(hello))).toBe("0.2.0");
+  expect(linkGreeting(JSON.stringify(hello))).toEqual({ version: "0.2.0", vpnPreference: false });
+  expect(linkGreeting(JSON.stringify(helloWithVpn))).toEqual({ version: "0.2.0", vpnPreference: true });
   for (const change of [{ type: "error" }, { v: 2 }, { features: ["streams"] }, { features: undefined }, { version: "0.2 <b>" }]) {
     expect(linkVersion(JSON.stringify({ ...hello, ...change }))).toBeUndefined();
+    expect(linkGreeting(JSON.stringify({ ...hello, ...change }))).toBeUndefined();
   }
-  for (const line of ["", "null", "[]", "error: unrecognized subcommand 'pwr-link'"]) expect(linkVersion(line)).toBeUndefined();
+  for (const line of ["", "null", "[]", "error: unrecognized subcommand 'pwr-link'"]) {
+    expect(linkVersion(line)).toBeUndefined();
+    expect(linkGreeting(line)).toBeUndefined();
+  }
 });
 
 it("starts Dormer again only after it changed", async () => {
   const file = join(folder, "dormer");
-  const probe = vi.fn(async (): Promise<string | undefined> => undefined);
+  const probe = vi.fn(async (): Promise<LinkGreeting | undefined> => undefined);
   const finder = new DormerLinkFinder([join(folder, "missing"), file], probe);
   expect(await finder.find()).toBeUndefined();
   expect(probe).not.toHaveBeenCalled();
@@ -50,8 +57,8 @@ it("starts Dormer again only after it changed", async () => {
   await finder.find();
   expect(probe).toHaveBeenCalledTimes(1);
   writeFileSync(file, "newer version");
-  probe.mockResolvedValue("0.2.0");
-  expect(await finder.find()).toEqual({ state: "ready", command: [file, "pwr-link"], version: "0.2.0" });
+  probe.mockResolvedValue({ version: "0.2.0", vpnPreference: true });
+  expect(await finder.find()).toEqual({ state: "ready", command: [file, "pwr-link"], version: "0.2.0", vpnPreference: true });
   rmSync(file);
   expect(await finder.find()).toBeUndefined();
 });
@@ -60,12 +67,12 @@ it("asks an unusable Dormer again when the operator does", async () => {
   // The first start after an install can outlast the probe while the system checks the new app.
   const file = join(folder, "dormer");
   writeFileSync(file, "new");
-  const probe = vi.fn(async (): Promise<string | undefined> => undefined);
+  const probe = vi.fn(async (): Promise<LinkGreeting | undefined> => undefined);
   const finder = new DormerLinkFinder([file], probe);
   expect(await finder.find()).toMatchObject({ state: "outdated" });
-  probe.mockResolvedValue("0.2.0");
+  probe.mockResolvedValue({ version: "0.2.0", vpnPreference: false });
   expect(await finder.find()).toMatchObject({ state: "outdated" });
-  expect(await finder.find(true)).toMatchObject({ state: "ready" });
+  expect(await finder.find(true)).toMatchObject({ state: "ready", vpnPreference: false });
   await finder.find(true);
   expect(probe).toHaveBeenCalledTimes(2);
 });
@@ -75,9 +82,9 @@ it("prefers a usable Dormer over an old one that comes first", async () => {
   const current = join(folder, "current");
   writeFileSync(old, "old");
   writeFileSync(current, "current");
-  const probe = vi.fn(async (file: string) => file === current ? "0.2.0" : undefined);
+  const probe = vi.fn(async (file: string) => file === current ? { version: "0.2.0", vpnPreference: true } : undefined);
   const finder = new DormerLinkFinder([old, current], probe);
-  expect(await finder.find()).toMatchObject({ state: "ready", command: [current, "pwr-link"] });
+  expect(await finder.find()).toMatchObject({ state: "ready", command: [current, "pwr-link"], vpnPreference: true });
   await finder.find();
   expect(probe).toHaveBeenCalledTimes(2);
   rmSync(current);
@@ -98,7 +105,9 @@ describe.skipIf(process.platform === "win32")("a program that is started for rea
     process.env.PWRAGENT_DORMER_PROBE_SECRET = "leaked";
     try {
       const found = await program(`[ "$1" = pwr-link ] && [ -z "$PWRAGENT_DORMER_PROBE_SECRET" ] && echo '${JSON.stringify(hello)}'`);
-      expect(found).toMatchObject({ state: "ready", version: "0.2.0" });
+      expect(found).toMatchObject({ state: "ready", version: "0.2.0", vpnPreference: false });
+      const withVpn = await program(`[ "$1" = pwr-link ] && echo '${JSON.stringify(helloWithVpn)}'`);
+      expect(withVpn).toMatchObject({ state: "ready", version: "0.2.0", vpnPreference: true });
     } finally {
       delete process.env.PWRAGENT_DORMER_PROBE_SECRET;
     }
