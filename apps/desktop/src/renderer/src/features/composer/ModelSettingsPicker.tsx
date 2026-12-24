@@ -732,7 +732,15 @@ function EffortAndToggles({ props, lastEffortLevel, accessChange }: SectionProps
         ? <SpeedBolts speed={speed} /> : null}
     />
   );
-  return showEffort && effort ? <EffortSection effort={effort}>{toggles}</EffortSection> : toggles;
+  return showEffort && effort ? (
+    <EffortSection
+      effort={effort}
+      disabled={props.disabled}
+      scope={JSON.stringify([model.kind, props.provider?.choices?.value, model.value, effort.value])}
+    >
+      {toggles}
+    </EffortSection>
+  ) : toggles;
 }
 
 function PanelSections(sectionProps: SectionProps) {
@@ -1345,14 +1353,21 @@ function ModelList({ model, rememberAccess }: { model: ModelSettingsPickerProps[
   );
 }
 
-function EffortSection({ effort, children }: {
+function EffortSection({ effort, disabled, scope, children }: {
   effort: NonNullable<ModelSettingsPickerProps["effort"]>;
+  disabled?: boolean;
+  scope: string;
   children: ReactNode;
 }) {
   const { levels } = effortBar(effort.stops);
   const count = levels.length;
   const index = levels.indexOf(effort.value ?? "");
   const [preview, setPreview] = useState<number>();
+  // With only Default or Persistent left, the track unmounts before it
+  // can report a cancelled drag. Its heading survives that refresh.
+  useLayoutEffect(() => {
+    if (count === 0) setPreview(undefined);
+  }, [count]);
   const shown = preview ?? index;
   const isDefault = Boolean(effort.defaultOption) && effort.value === effort.defaultOption?.value;
   const isPersistent = effort.value === PERSISTENT_EFFORT;
@@ -1377,7 +1392,7 @@ function EffortSection({ effort, children }: {
           <button
             aria-pressed={isDefault}
             className={`model-settings__effort-default${isDefault ? " is-on" : ""}`}
-            disabled={effort.disabled}
+            disabled={disabled || effort.disabled}
             type="button"
             onClick={() => {
               if (!isDefault && effort.defaultOption) effort.onChange(effort.defaultOption.value);
@@ -1391,7 +1406,8 @@ function EffortSection({ effort, children }: {
             ariaLabel="Effort"
             className="model-settings__effort-bar"
             dataAttribute="effort"
-            disabled={effort.disabled}
+            disabled={disabled || effort.disabled}
+            scope={scope}
             labelled={(stop, chosen) => effortStopLabelled(stop, count, chosen)}
             stops={levels.map((stop) => ({ key: stop, tick: stop }))}
             ticksOnTrack

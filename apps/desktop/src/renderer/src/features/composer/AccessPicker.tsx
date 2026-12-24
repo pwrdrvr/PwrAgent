@@ -343,6 +343,7 @@ export function AccessPicker(props: AccessPickerProps) {
         <SteppedLevelBar
           ariaDescribedBy={descriptionId}
           ariaLabel="Access level"
+          scope={props.backend}
           dataAttribute="access"
           disabled={props.disabled}
           hot={shownHot}

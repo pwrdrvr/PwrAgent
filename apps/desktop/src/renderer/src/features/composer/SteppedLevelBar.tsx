@@ -1,4 +1,4 @@
-import { useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { effortStopAtPointer, steppedStopForKey } from "./model-settings-picker-model";
 
 /** One stop on a stepped level bar. */
@@ -22,6 +22,8 @@ export type SteppedLevelStop = {
  */
 export function SteppedLevelBar(props: {
   ariaLabel: string;
+  /** The setting this bar edits, even when two settings offer identical stops. */
+  scope?: string;
   /** The id of text that describes the chosen stop. */
   ariaDescribedBy?: string;
   stops: readonly SteppedLevelStop[];
@@ -50,7 +52,14 @@ export function SteppedLevelBar(props: {
   const enabled = stops.map((stop) => !stop.disabled);
   const [preview, setPreviewState] = useState<number>();
   const [hover, setHover] = useState<number>();
-  const drag = useRef<{ pointerId: number; stop: number | undefined }>(undefined);
+  const drag = useRef<{
+    pointerId: number;
+    stop: number | undefined;
+    stops: readonly SteppedLevelStop[];
+    scope: string | undefined;
+    base: number;
+    value: number;
+  }>(undefined);
   const trackRef = useRef<HTMLDivElement>(null);
   // Where the bar stands: a stop shown in place of the value (one awaiting
   // confirmation) is where keys step from and what a press measures against,
@@ -66,6 +75,21 @@ export function SteppedLevelBar(props: {
   const cancelDrag = (event: ReactPointerEvent<HTMLElement>): void => {
     if (drag.current?.pointerId === event.pointerId) setDrag(undefined);
   };
+
+  // A catalog or owner update can land between press and release. Never
+  // reinterpret an index on a new scale or overwrite a newer selection.
+  // Hosts rebuild equivalent stops even when just rendering the preview.
+  useLayoutEffect(() => {
+    const held = drag.current;
+    if (!held) return;
+    const changed = disabled
+      || held.scope !== props.scope
+      || held.base !== base
+      || held.value !== value
+      || held.stops.length !== count
+      || held.stops.some((stop, i) => stop.key !== stops[i]!.key || Boolean(stop.disabled) !== Boolean(stops[i]!.disabled));
+    if (changed) setDrag(undefined);
+  });
 
   // The segment under the pointer when the event names one; while the track
   // holds pointer capture every event targets the track, so the position
@@ -160,16 +184,21 @@ export function SteppedLevelBar(props: {
           event.currentTarget.setPointerCapture?.(event.pointerId);
           const stop = stopAt(event);
           // A press on a disabled stop starts the drag where the value is.
-          setDrag({ pointerId: event.pointerId, stop: usable(stop) ? stop : base >= 0 ? base : undefined });
+          setDrag({
+            pointerId: event.pointerId,
+            stop: usable(stop) ? stop : base >= 0 ? base : undefined,
+            stops, scope: props.scope, base, value,
+          });
         }}
         onPointerLeave={() => setHover(undefined)}
         onPointerMove={(event) => {
-          if (disabled) return;
+          const held = drag.current;
+          if (disabled || (held && held.pointerId !== event.pointerId)) return;
           const stop = stopAt(event);
-          if (drag.current) {
+          if (held) {
             // Passing over a disabled stop holds the last stop that can be
             // chosen, so the bar never shows a level it would not commit.
-            if (drag.current.pointerId === event.pointerId && usable(stop)) setDrag({ pointerId: event.pointerId, stop });
+            if (usable(stop) && stop !== held.stop) setDrag({ ...held, stop });
           } else {
             setHover(usable(stop) ? stop : undefined);
           }
