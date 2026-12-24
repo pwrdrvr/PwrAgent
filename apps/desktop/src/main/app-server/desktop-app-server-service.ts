@@ -16788,6 +16788,13 @@ class DesktopAppServerService {
     return text ? [{ type: "text", text }] : entry.input;
   }
 
+  beginResourceCheckoutWithdrawal(
+    target: { backend: AppServerBackendKind; threadId: string },
+    resourceId: string,
+  ): () => void {
+    return this.getThreadDependencyCoordinator().beginResourceCheckoutWithdrawal(target, resourceId);
+  }
+
   async withdrawEndedResourceCheckoutContinuations(
     target: { backend: AppServerBackendKind; threadId: string },
     resourceId: string,

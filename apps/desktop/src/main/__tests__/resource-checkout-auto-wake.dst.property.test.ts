@@ -21,7 +21,10 @@ import { createSimulatedClock, drainSchedulerUntil } from "./helpers/dst-kit";
  * ThreadDependencyStore, real ThreadDependencyCoordinator, and real
  * resource-checkout agent tool handler.
  */
-function openHarness(scheduler?: fc.Scheduler) {
+function openHarness(scheduler?: fc.Scheduler, options?: {
+  liveSubscribe?: boolean;
+  onChanged?: () => Promise<void>;
+}) {
   const root = mkdtempSync(path.join(os.tmpdir(), "pwragent-checkout-dst-"));
   const clock = createSimulatedClock(1_800_000_000_000);
   const stateDb = StateDb.open(path.join(root, "state.db"));
@@ -41,6 +44,11 @@ function openHarness(scheduler?: fc.Scheduler) {
     (context: AgentToolCallContext, resId: string, key: string, continuation: string) => Promise<unknown>
   >();
   const withdrawCalls = vi.fn<(context: AgentToolCallContext, resId: string) => Promise<void>>();
+  const pendingChecks = new Set<Promise<void>>();
+  const triggerLiveCheck = () => {
+    const check = coordinator.checkResourceCheckouts().finally(() => { pendingChecks.delete(check); });
+    pendingChecks.add(check);
+  };
 
   const coordinator = new ThreadDependencyCoordinator({
     store: dependencyStore,
@@ -59,8 +67,12 @@ function openHarness(scheduler?: fc.Scheduler) {
       wakes.push({ threadId: entry.threadId, text: entry.input[0]?.text ?? "" });
       return { status: "started", turnId: `wake-${wakes.length}` };
     },
-    changed: async () => {},
+    changed: async () => {
+      if (options?.liveSubscribe) triggerLiveCheck();
+      await options?.onChanged?.();
+    },
   });
+  const unsubscribe = options?.liveSubscribe ? service.subscribe(() => triggerLiveCheck()) : undefined;
 
   const schedule = <T>(label: string, run: () => Promise<T>): Promise<T> =>
     scheduler ? scheduler.schedule(Promise.resolve(), label).then(run) : run();
@@ -85,6 +97,7 @@ function openHarness(scheduler?: fc.Scheduler) {
     },
     undefined,
     {
+      ending: (context, resId) => coordinator.beginResourceCheckoutWithdrawal(context, resId),
       ended: (context, resId) => {
         withdrawCalls(context, resId);
         return schedule(`withdraw:${context.threadId}`, () =>
@@ -108,7 +121,12 @@ function openHarness(scheduler?: fc.Scheduler) {
     wakes,
     registerCalls,
     withdrawCalls,
+    async flushLiveChecks() {
+      while (pendingChecks.size > 0) await Promise.all([...pendingChecks]);
+    },
     async close() {
+      unsubscribe?.();
+      await Promise.all([...pendingChecks]);
       await service.close();
       stateDb.close();
       clock.restore();
@@ -218,10 +236,117 @@ describe("DST + MBT audit: automatic checkout wake continuations", () => {
     }
   });
 
+  // Regression for review P1: parallel release(old) + request(new) in one batch
+  // bumps the per-resource end epoch for old, but must still auto-register new.
+  it("still registers auto-wake on a new queued request issued in parallel with releasing an older grant", async () => {
+    const h = openHarness();
+    try {
+      const other = h.ctx("other");
+      const thread = h.ctx("thread");
+      // Each thread holds 2 of 4 CPUs.
+      const otherGrant = await h.handle("resource_checkout_action", {
+        action: { kind: "request", resourceId: h.resourceId, idempotencyKey: "other-hold", purpose: "Other", expectedDurationMs: 60_000, units: 2 },
+      }, other) as { outcome: string; allocationId: string; generation: number };
+      const ownGrant = await h.handle("resource_checkout_action", {
+        action: { kind: "request", resourceId: h.resourceId, idempotencyKey: "own-old", purpose: "Old", expectedDurationMs: 60_000, units: 2 },
+      }, thread) as { outcome: string; allocationId: string; generation: number };
+      expect(otherGrant.outcome).toBe("granted");
+      expect(ownGrant.outcome).toBe("granted");
+
+      // Issue release(ownOld) and request(ownNew for 4 CPUs) concurrently in one batch.
+      // Because other still holds 2 CPUs, ownNew queues even after ownOld is released.
+      const [releaseRes, requestRes] = await Promise.all([
+        h.handle("resource_checkout_action", {
+          action: {
+            kind: "release", resourceId: h.resourceId, idempotencyKey: "rel-old",
+            allocationId: ownGrant.allocationId, generation: ownGrant.generation,
+          },
+        }, thread) as Promise<{ outcome: string }>,
+        h.handle("resource_checkout_action", {
+          action: {
+            kind: "request", resourceId: h.resourceId, idempotencyKey: "own-new",
+            purpose: "Next checks", expectedDurationMs: 60_000, units: 4,
+            continuation: "Run full checks after 4 CPUs are granted.",
+          },
+        }, thread) as Promise<{ outcome: string; continuationRegistered?: boolean; next?: string }>,
+      ]);
+      expect(releaseRes.outcome).toBe("accepted");
+      expect(requestRes).toMatchObject({
+        outcome: "queued",
+        continuationRegistered: true,
+        next: AUTO_REGISTERED_CONTINUATION_NEXT_STEP,
+      });
+      expect(h.coordinator.hasResourceCheckoutContinuation(thread, h.resourceId, "own-new")).toBe(true);
+
+      // Releasing other's 2 CPUs promotes own-new and wakes thread with its plan.
+      await h.handle("resource_checkout_action", {
+        action: {
+          kind: "release", resourceId: h.resourceId, idempotencyKey: "rel-other",
+          allocationId: otherGrant.allocationId, generation: otherGrant.generation,
+        },
+      }, other);
+      await h.coordinator.checkResourceCheckouts();
+      expect(h.wakes).toHaveLength(1);
+      expect(h.wakes[0]!.threadId).toBe("thread");
+      expect(h.wakes[0]!.text).toContain("Run full checks after 4 CPUs are granted.");
+    } finally {
+      await h.close();
+    }
+  });
+
+  // Regression for review P2: cancel_request firing service.subscribe while
+  // createLocked awaits changed(item) must never fire a spurious failure wake.
+  it("never fires a spurious failure wake when cancel_request fires live subscribe during createLocked's changed await", async () => {
+    let releaseChanged: (() => void) | undefined;
+    let changedHit: (() => void) | undefined;
+    const changedEntered = new Promise<void>((resolve) => { changedHit = resolve; });
+    const changedGate = new Promise<void>((resolve) => { releaseChanged = resolve; });
+    let gateOnce = true;
+
+    const h = openHarness(undefined, {
+      liveSubscribe: true,
+      onChanged: async () => {
+        if (!gateOnce) return;
+        gateOnce = false;
+        changedHit?.();
+        await changedGate;
+      },
+    });
+    try {
+      const holder = h.ctx("holder");
+      const waiter = h.ctx("waiter");
+      await h.handle("resource_checkout_action", {
+        action: { kind: "request", resourceId: h.resourceId, idempotencyKey: "hold", purpose: "Hold", expectedDurationMs: 60_000, units: 4 },
+      }, holder);
+
+      const reqPromise = h.handle("resource_checkout_action", {
+        action: { kind: "request", resourceId: h.resourceId, idempotencyKey: "mid-changed", purpose: "Mid", expectedDurationMs: 60_000, units: 4 },
+      }, waiter);
+
+      await changedEntered;
+      const queueEntryId = h.service.read().resources[0]!.queue[0]!.queueEntryId;
+      // Cancel while createLocked still holds serialize awaiting changed(item).
+      // service.subscribe synchronously triggers checkResourceCheckouts()!
+      const cancelPromise = h.handle("resource_checkout_action", {
+        action: { kind: "cancel_request", resourceId: h.resourceId, idempotencyKey: "cancel-mid", queueEntryId },
+      }, waiter);
+
+      releaseChanged?.();
+      await Promise.all([reqPromise, cancelPromise]);
+      await h.flushLiveChecks();
+      await h.coordinator.checkResourceCheckouts();
+      expect(h.coordinator.hasResourceCheckoutContinuation(waiter, h.resourceId, "mid-changed")).toBe(false);
+      expect(h.wakes).toEqual([]);
+    } finally {
+      releaseChanged?.();
+      await h.close();
+    }
+  });
+
   it("never leaves a zombie failure wake when cancel_request races with async continuation registration", async () => {
     await fc.assert(
       fc.asyncProperty(fc.scheduler(), async (scheduler) => {
-        const h = openHarness(scheduler);
+        const h = openHarness(scheduler, { liveSubscribe: true });
         try {
           const holder = h.ctx("holder");
           const waiter = h.ctx("waiter");
@@ -249,6 +374,7 @@ describe("DST + MBT audit: automatic checkout wake continuations", () => {
           await Promise.resolve();
           await drainSchedulerUntil(scheduler, () => requestSettled && cancelSettled);
           await Promise.all([requestPromise, cancelPromise]);
+          await h.flushLiveChecks();
           await h.coordinator.checkResourceCheckouts();
 
           // Universal invariants: no active wait remains and the thread is never
@@ -411,9 +537,10 @@ describe("DST + MBT audit: automatic checkout wake continuations", () => {
           }, waiter) as { continuationRegistered?: boolean };
           expect(res.continuationRegistered).toBe(true);
         }
-        // Only the first request writes to thread_dependencies; retries are O(1) no-ops.
+        // Only the first request writes to thread_dependencies; retries are O(1) no-ops
+        // (at most 2 status probes on the initial registration: handler + createLocked liveness check).
         expect(h.registerCalls).toHaveBeenCalledTimes(1);
-        expect(statusSpy.mock.calls.length).toBeLessThanOrEqual(1);
+        expect(statusSpy.mock.calls.length).toBeLessThanOrEqual(2);
       }
     } finally {
       await h.close();
