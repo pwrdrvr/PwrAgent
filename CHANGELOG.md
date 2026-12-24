@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.6.37 - 2026-12-23
+- Federation - Try direct connections between paired computers through Dormer and PwrDrvr Connect with the new Experimental setting.
+- Running Servers - List servers associated with a thread on Windows. On iPhone, see a thread’s running servers and open its localhost links through Connect.
+- Remote Terminals - Preserve terminal output when reattaching and deliver the last shell output before reporting that the shell exited.
+- Codex Worktrees - Keep new worktrees under PwrAgent’s configured worktree folder and protect in-use worktrees in the older Codex location from automatic cleanup.
+- Setup Agent - Recover the Setup Agent and its project plan after a restart, even if the agent has yet to run a turn.
+- Claude and Outpost - End a Claude turn when its history can’t be saved. Make Outpost preflight results and cancellation during startup more reliable.
+
 ## v1.6.36 - 2026-12-23
 - iPhone - Open and reply to threads across connected computers, start new threads and to-dos, and check PR status through your paired gateway. The thread list stays in place when one computer changes.
 - Factory - Run one Factory project across several machines. See which hosts are available and how Factory selects where to run work.
