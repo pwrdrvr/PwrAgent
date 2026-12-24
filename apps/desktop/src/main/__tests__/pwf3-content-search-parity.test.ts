@@ -112,6 +112,19 @@ it.each([false, true])("searches a whole owner with one owner request (gateway %
   expect(reads.mock.calls.length).toBeLessThanOrEqual(50);
 });
 
+it.each([false, true])("carries the owner's partial transcript coverage to every viewer (gateway %s)", async routed => {
+  const many = Array.from({ length: 200 }, (_, index) => ({ id: `t${index}`, hits: index % 25 ? 0 : 1 }));
+  const { native, legacy, service } = await owner(routed, many);
+  const request = { query: "needle" };
+  const expected = await service.search(request);
+  expect(expected.unavailableScopes).toMatchObject([{ scope: "provider_content", reason: "not_indexed" }]);
+  for (const viewer of [legacy, native]) {
+    const response = await viewer.searchThreadContent({ searchId: "partial", request });
+    expect(outcome(response)).toEqual(outcome(expected));
+    expect(response.unavailableScopes).toEqual(expected.unavailableScopes);
+  }
+});
+
 it.each([false, true])("withholds results when the viewer loses detail access during a search (gateway %s)", async routed => {
   let revoke = () => {};
   const { native, graph } = await owner(routed, threads, read => { if (read === 2) revoke(); });

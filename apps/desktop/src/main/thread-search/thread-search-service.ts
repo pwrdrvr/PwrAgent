@@ -116,17 +116,22 @@ export class ThreadSearchService {
       .filter((result) => matchesFilters(result, filters))
       .map((result) => attachThreadSummaryFields(result, threadsByIdentity.get(result.identityKey)));
     const contentStartedAt = performance.now();
+    let candidatesOmitted = false;
     const contentResults =
       contentMode === "metadata" || !this.contentAdapter
         ? emptyContentSearchResponse()
         : await this.contentAdapter.searchContent({
-            candidates: () => buildContentCandidates({
-              backend,
-              filters,
-              identityKeys,
-              metadataResults,
-              store: this.store,
-            }),
+            candidates: () => {
+              const window = buildContentCandidates({
+                backend,
+                filters,
+                identityKeys,
+                metadataResults,
+                store: this.store,
+              });
+              candidatesOmitted = window.omitted;
+              return window.candidates;
+            },
             limit,
             query,
             signal,
@@ -176,6 +181,7 @@ export class ThreadSearchService {
           contentSearchAttempted: Boolean(this.contentAdapter),
           semanticMode,
         }),
+        ...(candidatesOmitted ? [buildPartialContentScope(backend)] : []),
         ...contentResults.unavailableScopes,
       ],
       truncated: results.length >= limit,
@@ -288,22 +294,40 @@ function buildUnavailableScopes(params: {
   ];
 }
 
+/**
+ * `truncated` means the limit cut the results, so a larger limit helps. This
+ * means matching transcripts may never have been read, which a larger limit
+ * cannot fix. The reason must stay one that shipped viewers can decode: PWF3
+ * rejects an unknown reason, and every viewer shows the message as written.
+ */
+function buildPartialContentScope(backend: AppServerBackendScope): ThreadSearchUnavailableScope {
+  return {
+    scope: "provider_content",
+    backend: backend === "all" ? undefined : backend,
+    reason: "not_indexed",
+    message:
+      `Checked messages in at most ${CONTENT_SEARCH_CANDIDATE_LIMIT} threads, so older matches may be missing. Narrow by project or filter to reach them.`,
+  };
+}
+
 function buildContentCandidates(params: {
   backend: AppServerBackendScope;
   filters: ThreadSearchFilters;
   identityKeys?: string[];
   metadataResults: ThreadSearchResponse["results"];
   store: ThreadSearchStorage;
-}): ThreadSearchResponse["results"] {
-  const recentResults = params.store
+}): { candidates: ThreadSearchResponse["results"]; omitted: boolean } {
+  // One row past the window shows whether any eligible thread is left out.
+  const recentWindow = params.store
     .search({
       backend: params.backend === "all" ? undefined : params.backend,
       filters: params.filters,
       identityKeys: params.identityKeys,
       includeArchived: params.filters.includeArchived,
-      limit: CONTENT_SEARCH_CANDIDATE_LIMIT,
+      limit: CONTENT_SEARCH_CANDIDATE_LIMIT + 1,
     })
     .filter((result) => matchesFilters(result, params.filters));
+  const recentResults = recentWindow.slice(0, CONTENT_SEARCH_CANDIDATE_LIMIT);
   // Preserve the original exact-then-recent window. Relaxed projections can
   // use spare slots, but cannot displace a transcript-only candidate.
   const exact = params.metadataResults.filter((result) => result.score >= 0);
@@ -313,7 +337,10 @@ function buildContentCandidates(params: {
     if (!candidates.has(result.identityKey)) candidates.set(result.identityKey, result);
     if (candidates.size === CONTENT_SEARCH_CANDIDATE_LIMIT) break;
   }
-  return [...candidates.values()];
+  return {
+    candidates: [...candidates.values()],
+    omitted: recentWindow.length > CONTENT_SEARCH_CANDIDATE_LIMIT,
+  };
 }
 
 function mergeSearchResults(
