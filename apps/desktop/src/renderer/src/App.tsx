@@ -1482,7 +1482,7 @@ function DesktopAppShell(props: {
       else dispatchAppNotice({ type: "dismiss", id: CLOUDFLARE_TOKEN_EXPIRY_NOTICE_ID });
     }, [showAppNotice]);
 
-    const openFederationSettings = useCallback(() => openSettingsSection("federation"), [openSettingsSection]);
+    const openFederationSettings = useCallback(() => openSettingsSection("federation", "connect"), [openSettingsSection]);
 
     const syncMessagingErrorNotice = useCallback((
       platform: MessagingChannelKind,

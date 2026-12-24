@@ -871,9 +871,18 @@ export class CloudflareSetupService {
       // Every id the policy admits has to still exist as a live token. A policy
       // naming a deleted token would otherwise read as a passing allowlist.
       checks.push({ label: "Issued service tokens", passed: admitted.length > 0 && admitted.every((id) => live.has(id)), detail: "Every token the policy admits still exists in this account." });
-      // An expired token stays listed, so existing is not enough.
-      checks.push({ id: "validator-expiry", label: "Validator token expiry", passed: !(Date.parse(state.verifier.expiresAt) <= Date.now()),
-        detail: "The token this gateway checks itself with has not expired." });
+      // Only a date read from the account can authorize a renewal. A saved
+      // date may predate an external refresh. Keep an unknown date distinct
+      // from a confirmed expiry, which validation can repair.
+      const expires = Date.parse(live.get(state.verifier.id)?.expires_at ?? "");
+      if (Number.isFinite(expires)) {
+        const passed = expires > Date.now();
+        checks.push({ id: "validator-expiry", label: "Validator token expiry", passed,
+          detail: passed ? "The gateway token has not expired." : "The gateway token has expired." });
+      } else if (validatorRenewalDue(state)) {
+        checks.push({ id: "validator-expiry-unknown", label: "Validator token expiry", passed: false,
+          detail: "PwrAgent could not confirm the gateway token’s expiry with Cloudflare. Check again before renewing." });
+      }
       if (state.clients.some((client) => !client.revoked)) checks.push(clientExpiryCheck(state));
     }
     if (dns) {
@@ -890,12 +899,14 @@ export class CloudflareSetupService {
    * change. Call it only once the audit has found the policy exact.
    */
   private async renewValidator(checks: CloudflareSecurityCheck[]): Promise<void> {
+    const expiry = checks.find(check => check.id === "validator-expiry");
+    if (!expiry) return;
     const state = await this.state();
     if (!validatorRenewalDue(state)) return;
     state.verifier = { ...state.verifier, expiresAt: await this.refreshToken(state, state.verifier.id) };
     await this.deps.save(state);
-    const expiry = checks.find(check => check.id === "validator-expiry");
-    if (expiry) expiry.passed = true;
+    expiry.passed = true;
+    expiry.detail = "The gateway token was renewed.";
   }
 
   /** Restart a service token's 90 days, returning when it now lapses. */
@@ -1151,7 +1162,9 @@ export class CloudflareSetupService {
     }
     // Issuing or revoking can stop halfway and leave a token the policy does
     // not admit. Extending it would promise access that Cloudflare refuses.
-    if ((await this.audit()).some((check) => blocksGateway(check) && check.id !== "validator-expiry")) {
+    // The validator's expiry, known or unknown, is independent of this client.
+    if ((await this.audit()).some((check) => blocksGateway(check)
+      && check.id !== "validator-expiry" && check.id !== "validator-expiry-unknown")) {
       throw new Error("Resolve the policy audit before renewing a client.");
     }
     const state = await this.state();

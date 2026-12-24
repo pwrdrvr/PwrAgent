@@ -161,7 +161,8 @@ export type CloudflareClientConnection = {
 };
 
 export type CloudflareSecurityCheck = {
-  id?: "dns" | "https-auth" | "https-anon" | "wss-auth" | "wss-anon" | "signin" | "validator-expiry" | "client-expiry";
+  id?: "dns" | "https-auth" | "https-anon" | "wss-auth" | "wss-anon" | "signin"
+    | "validator-expiry" | "validator-expiry-unknown" | "client-expiry";
   transient?: boolean;
   label: string;
   passed: boolean;

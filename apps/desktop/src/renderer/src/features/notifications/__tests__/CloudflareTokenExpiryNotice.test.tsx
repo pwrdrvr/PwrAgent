@@ -32,6 +32,46 @@ it("names the computers whose tokens are due and opens Settings", () => {
   expect(screen.queryByRole("status")).not.toBeInTheDocument();
 });
 
+it("bounds dismissal membership work when only the last of three clients is still due", () => {
+  const clients = ["First", "Second", "Last"].map(label => ({ ...laptop, label }));
+  const view = render(<Harness health={health(clients)} />);
+  fireEvent.click(screen.getByRole("button", { name: "Open Settings" }));
+  // One surviving client used to scan every dismissed key to find its own.
+  const scans = vi.spyOn(Array.prototype, "includes");
+  try {
+    view.rerender(<Harness health={health(clients.slice(-1))} />);
+    expect(scans.mock.calls.filter(([key]) => key === JSON.stringify(clients[2]))).toHaveLength(0);
+  } finally {
+    scans.mockRestore();
+  }
+  expect(screen.queryByRole("status")).toBeNull();
+});
+
+it("shows the new gateway check even when three older client warnings were dismissed", () => {
+  const clients = ["A", "B", "C"].map(label => ({ label, expired: true, expiresAt: "2020-01-01T00:00:00Z" }));
+  const view = render(<Harness health={health(clients)} />);
+  fireEvent.click(screen.getByRole("button", { name: "Open Settings" }));
+  view.rerender(<Harness health={health([...clients, { expired: true, expiresAt: "2020-01-02T00:00:00Z" }])} />);
+  const toast = screen.getByRole("status");
+  expect(toast).toHaveTextContent("Check Cloudflare token");
+  expect(toast).toHaveTextContent("This gateway");
+  expect(toast).not.toHaveTextContent(/expired|more/i);
+});
+
+it("treats a past gateway date as a request to check, even alongside a client warning", () => {
+  const gateway = { expiresAt: "2026-12-22T12:00:00Z", expired: true };
+  const view = render(<Harness health={health([gateway])} />);
+  const toast = screen.getByRole("status");
+  expect(toast).toHaveTextContent("Check Cloudflare token");
+  expect(toast).toHaveTextContent("Saved expiry");
+  expect(toast).not.toHaveTextContent(/expired|refuses/i);
+  view.rerender(<Harness health={health([gateway, { ...laptop, expired: true }])} />);
+  expect(screen.getByRole("status")).toHaveTextContent("Travel laptopExpired");
+  expect(screen.getByRole("status")).toHaveTextContent("This gatewaySaved expiry");
+  view.rerender(<Harness health={health()} />);
+  expect(screen.queryByRole("status")).not.toBeInTheDocument();
+});
+
 it("stays dismissed across health updates, returns when the token lapses, and clears once renewed", () => {
   const view = render(<Harness health={health([laptop])} />);
   fireEvent.click(screen.getByRole("button", { name: "Open Settings" }));

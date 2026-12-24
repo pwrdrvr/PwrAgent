@@ -166,6 +166,22 @@ export function CloudflareSetup(props: Props) {
   const [gate, setGate] = useState<CloudflareFederationGate>("service-token");
   const [savedDraft, setSavedDraft] = useState("");
   const operationGeneration = useRef(0);
+  const pendingRecovery = useRef<{
+    generation: number;
+    removing: boolean;
+    pristineAllowlist?: string;
+  } | undefined>(undefined);
+  // The recovery read and the next poll can finish in either order. Apply
+  // the failed operation's form cleanup once, using the winning snapshot.
+  const reconcileRecovery = useCallback((generation: number, next: CloudflareSetupStatus) => {
+    const pending = pendingRecovery.current;
+    if (pending?.generation !== generation) return;
+    pendingRecovery.current = undefined;
+    if (pending.removing && !next.hostname) setHostname("");
+    if (pending.pristineAllowlist !== undefined) {
+      setAllowlistText(current => current === pending.pristineAllowlist ? (next.emails ?? []).join("\n") : current);
+    }
+  }, []);
   const clientFlow = useRef<HTMLDivElement>(null);
   const refreshedPolicy = useRef(0);
 
@@ -248,6 +264,10 @@ export function CloudflareSetup(props: Props) {
       try {
         const next = await configure({ action: "status" });
         if (active && generation === operationGeneration.current) {
+          // A recovery read after an error or phone repair can still be in
+          // flight. It must not restore an older date after this poll wins.
+          operationGeneration.current++;
+          reconcileRecovery(generation, next);
           setStatus((previous) => ({ ...next, message: previous?.message }));
         }
       } catch {
@@ -265,7 +285,7 @@ export function CloudflareSetup(props: Props) {
     };
     timer = setTimeout(() => { void poll(); }, 5000);
     return () => { active = false; clearTimeout(timer); };
-  }, [api, guide, published, tab, busy, listenerBusy, dnsCheckAfter, waitingForClient]);
+  }, [api, guide, published, tab, busy, listenerBusy, dnsCheckAfter, waitingForClient, reconcileRecovery]);
   // Once the account is connected, offer a free conventional name as a real
   // value. As a placeholder it read as already filled in, while Create stayed
   // disabled. The main process picks one nothing in the zone uses yet, since
@@ -393,13 +413,14 @@ export function CloudflareSetup(props: Props) {
         // Issuing a credential or removing an endpoint can persist changes
         // before a later step fails. Reconcile without holding the controls,
         // and never let this read overwrite a newer operation or user edit.
+        pendingRecovery.current = {
+          generation, removing: request.action === "remove",
+          pristineAllowlist: allowlistPristine ? allowlistText : undefined,
+        };
         void api.configureFederationCloudflare({ action: "status" }).then((refreshed) => {
           if (operationGeneration.current !== generation) return;
           setStatus(refreshed);
-          if (allowlistPristine) {
-            setAllowlistText((current) => current === allowlistText ? (refreshed.emails ?? []).join("\n") : current);
-          }
-          if (request.action === "remove" && !refreshed.hostname) setHostname("");
+          reconcileRecovery(generation, refreshed);
         }).catch(() => { /* Keep the operation's error if reconciliation fails. */ });
       }
       if (restore && next && !next.hostname) {
@@ -489,6 +510,10 @@ export function CloudflareSetup(props: Props) {
   // A computer's lapsed token shuts out that computer alone, so it is listed
   // with the checks but leaves the gateway and new clients usable.
   const failedChecks = Boolean(status?.checks?.some((check) => !check.passed && check.id !== "client-expiry"));
+  // Sign-in gateways report the validator under Access verification.
+  // Only the account audit can read back a date changed in Cloudflare.
+  const renewBy = status?.accessVerification?.renewBy ?? status?.gatewayTokenRenewBy;
+  const pastExpiry = renewBy && Date.parse(renewBy) <= Date.now() ? renewBy : undefined;
   const renewalsDue = Boolean(published && status?.clients.some((client) => client.renewalDue));
   const clientList = useRef<HTMLDetailsElement>(null);
   useEffect(() => {
@@ -618,6 +643,8 @@ export function CloudflareSetup(props: Props) {
     {busy?.action === "authorize-account" && <button type="button" className="button button--secondary"
       onClick={() => void api?.configureFederationCloudflare?.({ action: "cancel-authorization" })}>Cancel sign-in</button>}
   </div>;
+  const gatewaySignIn = browser ? signIn("gateway") : <button type="button" className="cloudflare-setup__link"
+    onClick={showToken}>Connect with an account token</button>;
   // Repair can authorize the account as well as start Connect. Reconcile the
   // gateway now, without replacing unsaved form fields or a newer operation.
   const onRepaired = useCallback(() => {
@@ -721,7 +748,7 @@ export function CloudflareSetup(props: Props) {
           {dnsCheckAfter && gatewayEnabled
             ? !guide && <DnsCountdown deadline={dnsCheckAfter} />
             : verified ? <p>Endpoint security validation passed this session.</p>
-              : connected && <p>Check now verifies the Access policy, HTTPS and WebSocket access.</p>}
+              : connected && !pastExpiry && <p>Check now verifies the Access policy, HTTPS and WebSocket access.</p>}
           {status?.checks?.length ? <small className="connect-check-summary">
             {busy?.action === "validate" ? <SettingsPendingIndicator pending label={busy.progress} />
               : `${status.checks.filter(check => check.passed).length} of ${status.checks.length} checks passed`}
@@ -732,10 +759,15 @@ export function CloudflareSetup(props: Props) {
               <span>{check.transient ? "WAIT" : "FAIL"}</span><div><strong>{check.label}</strong><p>{check.detail}</p></div>
             </div>)}
           </div> : null}
-          {status?.gatewayTokenRenewBy ? <p role="note">This gateway’s own Cloudflare token {Date.parse(status.gatewayTokenRenewBy) <= Date.now() ? "expired" : "expires"} {new Date(status.gatewayTokenRenewBy).toLocaleDateString()}. Check now renews it.</p> : null}
+          {pastExpiry ? <p role="note">
+            The saved expiry date for this gateway’s Cloudflare token was {new Date(pastExpiry).toLocaleDateString()}.{" "}
+            {connected ? "PwrAgent will check the expiry with Cloudflare and renew the token only if it’s still due."
+              : "Connect your Cloudflare account to check the current expiry and renew the token if needed."}
+          </p> : status?.gatewayTokenRenewBy ? <p role="note">This gateway’s own Cloudflare token expires {new Date(status.gatewayTokenRenewBy).toLocaleDateString()}. Check now renews it.</p> : null}
+          {pastExpiry && !connected && gatewaySignIn}
           {/* Both checks share a row, so a run's ring lands beside them, not on a new line under the card's text. */}
           <div className="settings-button-row">
-            {connected && action("Check now", { action: "validate" }, "Checking Access and admission…", false, !!dnsCheckAfter || !gatewayEnabled || !status?.gatewayListening, "gateway")}
+            {connected && action(pastExpiry ? "Check and renew" : "Check now", { action: "validate" }, "Checking Access and admission…", !!pastExpiry, !!dnsCheckAfter || !gatewayEnabled || !status?.gatewayListening, "gateway")}
             {action("Check gateway status", { action: "status", refresh: true }, "Checking gateway…", false, !!dnsCheckAfter || !gatewayEnabled, "gateway")}
             {gatewayEnabled && !gatewayConnected && !status?.connectorRunning
               ? action("Start connector", { action: "start" }, "Checking for an existing tunnel, then starting connector…", false, !installed, "gateway") : null}
@@ -743,10 +775,9 @@ export function CloudflareSetup(props: Props) {
           {status?.hostname && <SettingsCopyValue iconOnly label="address" value={`wss://${status.hostname}`} desktopApi={api} />}
           {!guide && computer}
           {phones && <div className="cloudflare-setup__phone" role="group" aria-label="iPhone pairing">{phones}</div>}
-          {!connected && <>
+          {!connected && !pastExpiry && <>
             <p>{browser ? "Sign in to manage this gateway and check Access policies." : "Connect your Cloudflare account to manage this gateway."} The gateway keeps running without setup access.</p>
-            {browser ? signIn("gateway") : <button type="button" className="cloudflare-setup__link"
-              onClick={showToken}>Connect with an account token</button>}
+            {gatewaySignIn}
           </>}
           {connected && failedChecks && <button type="button" className="cloudflare-setup__link" onClick={() => {
             if (advanced.current) {
