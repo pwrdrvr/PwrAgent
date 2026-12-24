@@ -5,7 +5,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { expect, it } from "vitest";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
-import { collectFactoryLocalItems } from "../factory/factory-local-threads";
+import { collectFactoryLocalItems, type FactoryLocalItemsPorts } from "../factory/factory-local-threads";
 import { factoryLaunchChecks } from "../factory/factory-launch-checks";
 import { localDeliveryGit } from "../factory/factory-local-delivery";
 
@@ -50,12 +50,13 @@ it("uses the trusted delivery ref and holds on unsigned commits or candidate-sup
       gitWorkingState: { dirtyFiles: 0, dirtyAdditions: 0, dirtyDeletions: 0, untrackedFiles: 0, unpushedCommits: 0, baseBranch: "other",
         baseTipCommit: headOid, baseAheadCommitCount: 0, baseBehindCommitCount: 0 },
     };
-    const items = await collectFactoryLocalItems({
+    const ports: FactoryLocalItemsPorts = {
       listThreads: () => [thread], hasActiveTurn: () => false, isLiveReviewRunning: () => false,
       iterateThreadReviews: () => [], readWorkflowRun: () => undefined, readDeliveryBaseBranch: () => "main",
       readWorkflowLibrary: () => ({ workflows: [], snippets: [], assignments: { [projectKey]: { workflowId: "pr-late" } } }),
       readProjectAutopilotMode: () => "semi_auto", projectLabel: () => "Fixture",
-    }, [projectKey]);
+    };
+    const items = await collectFactoryLocalItems(ports, [projectKey]);
     expect(items[0]?.git).toMatchObject({ baseTipCommit: baseOid, baseAheadCommitCount: 1, baseBehindCommitCount: 0 });
     expect(items[0]?.disposition.nextStep?.step.id).toBe("investigate");
     expect(await factoryLaunchChecks.inspect(target)).toEqual([["test"], ["lint"], ["typecheck"], ["lint:boundaries"], ["build"]]);
@@ -64,6 +65,20 @@ it("uses the trusted delivery ref and holds on unsigned commits or candidate-sup
     await expect(factoryLaunchChecks.inspect(target)).rejects.toThrow("base changed");
     expect(await git("rev-parse", "HEAD")).toBe(headOid);
     await git("update-ref", "refs/remotes/origin/main", baseOid, moved);
+    // Simulate an external squash and branch deletion while the cached
+    // directory still says feature. The merged tip is absent from main.
+    thread.prs = [{
+      provider: "github.com", org: "example", repo: "fixture", number: 1,
+      url: "https://github.com/example/fixture/pull/1", headRefName: "feature",
+      state: "passing", lifecycleState: "merged", headSha: headOid, linkedDirectoryPaths: [cwd],
+    }];
+    await git("switch", "--detach", headOid);
+    await git("branch", "-D", "feature");
+    expect(await collectFactoryLocalItems(ports, [projectKey])).toEqual([]);
+    await writeFile(path.join(cwd, "new.ts"), "export const followUp = 1;");
+    expect(await collectFactoryLocalItems(ports, [projectKey])).toMatchObject([{ detached: true, git: { dirtyFiles: 1 } }]);
+    await rm(path.join(cwd, "new.ts"));
+    await git("switch", "-c", "feature");
     await git("config", "gpg.ssh.allowedSignersFile", path.join(cwd, "check.js"));
     await expect(factoryLaunchChecks.inspect(target)).rejects.toThrow("outside");
     await git("config", "gpg.ssh.allowedSignersFile", trusted);

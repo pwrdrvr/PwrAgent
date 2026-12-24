@@ -914,6 +914,22 @@ function FactoryWorkspace(props: {
     return singleProject ? [singleProject] : props.projects;
   }, [activeSelectedKeys, props.projects, singleProject]);
 
+  // Status bursts can contain one notification per PR. Index the tracked
+  // repositories once per scope change instead of scanning projects per PR.
+  const statusProjects = useMemo(() => {
+    const byRepo = new Map<string, FactoryProjectOption[]>();
+    for (const project of props.projects) {
+      const key = projectRepositoryKey(project);
+      if (!key) continue;
+      const visible = byRepo.get(key) ?? [];
+      if (!activeSelectedKeys || activeSelectedKeys.has(project.key)) visible.push(project);
+      byRepo.set(key, visible);
+    }
+    return byRepo;
+  }, [activeSelectedKeys, props.projects]);
+  const statusProjectsRef = useRef(statusProjects);
+  statusProjectsRef.current = statusProjects;
+
   const fleet = useFactoryFleetReads({
     readProject: props.read,
     readProjectsBatch: props.readBatch,
@@ -1057,13 +1073,13 @@ function FactoryWorkspace(props: {
         setLocalRefreshNonce((n) => n + 1);
       }, REVIEW_COVERAGE_REFRESH_DEBOUNCE_MS);
     };
-    const scheduleThreadProjectionRefresh = (projects = scopedProjectsRef.current) => {
+    const scheduleThreadProjectionRefresh = (projects = scopedProjectsRef.current, refreshAutopilot = true) => {
       if (projects.length === 0) return;
       coverageGenRef.current += 1;
       for (const project of projects) {
         dirtyCoverageKeysRef.current.add(project.key);
       }
-      pendingAutopilotRefreshRef.current = true;
+      if (refreshAutopilot) pendingAutopilotRefreshRef.current = true;
       if (coverageTimerRef.current !== undefined) clearTimeout(coverageTimerRef.current);
       coverageTimerRef.current = setTimeout(() => {
         coverageTimerRef.current = undefined;
@@ -1094,13 +1110,13 @@ function FactoryWorkspace(props: {
           const key = ref && normalizeCanonicalRepositoryKey(`${ref.provider}/${ref.org}/${ref.repo}`);
           return key ? [key] : [];
         }));
-        const affected = (project: FactoryProjectOption) => keys.has(projectRepositoryKey(project) ?? "");
-        if (![...projectByKeyRef.current.values()].some(affected)) return;
+        const affected = [...keys].filter((key) => statusProjectsRef.current.has(key));
+        if (!affected.length) return;
         // The attachment list need not change on close, reopen or merge.
         // Discard an earlier local read even during the debounce interval.
         prePrRequestSeqRef.current += 1;
         scheduleLocalRefresh();
-        scheduleThreadProjectionRefresh(scopedProjectsRef.current.filter(affected));
+        scheduleThreadProjectionRefresh(affected.flatMap((key) => statusProjectsRef.current.get(key) ?? []), false);
         return;
       }
       if (refreshDecision.stopAfterRefresh || isRemote) return;
