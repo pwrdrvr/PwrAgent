@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   navigationInvalidationMayChangeMembership,
+  navigationInvalidationOnlyThreadId,
   navigationQueryEventRequiresRefresh,
 } from "../navigation-query-events";
 import { isThreadPendingWakeInvalidation } from "../contracts/thread-pending-wakes";
@@ -53,6 +54,22 @@ describe("navigation query events", () => {
     // Old owners and notices without a named thread carry no exclusion proof.
     expect(navigationQueryEventRequiresRefresh(method, { ...source, threadId: "thread" })).toBe(true);
     expect(navigationQueryEventRequiresRefresh(method, { ...params, threadId: undefined })).toBe(true);
+  });
+
+  it.each([
+    ["thread/name/updated", "thread", "thread"],
+    ["turn/completed", "thread", "thread"],
+    ["thread/name/updated", undefined, undefined],
+    ["thread/name/updated", "", undefined],
+    // Membership can change for more threads than the one named.
+    ["thread/parent/set", "thread", undefined],
+    ["some/future/event", "thread", undefined],
+    // Every thread on the worktree, directory or pull request shows these.
+    ["navigation/threadGitWorkingState/updated", "thread", undefined],
+    ["navigation/directoryGitStatus/updated", "thread", undefined],
+    ["pullRequest/status/updated", "thread", undefined],
+  ])("limits %s naming %j to %j", (method, threadId, only) => {
+    expect(navigationInvalidationOnlyThreadId(method, threadId)).toBe(only);
   });
 
   it("ignores streamed output", () => {

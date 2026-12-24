@@ -20,6 +20,7 @@ import type {
 import {
   NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD,
   navigationInvalidationMayChangeMembership,
+  navigationInvalidationOnlyThreadId,
   navigationWorkingStatePath,
   readNavigationSidebarEnrichmentRows,
 } from "@pwragent/shared/navigation-query-events";
@@ -273,6 +274,13 @@ export class RemoteThreadSummaryCache {
   >();
   private globalGeneration = 0;
   private readonly peerGenerations = new Map<string, number>();
+  /**
+   * The newest generation at which an owner notice could change every pin
+   * batch, and the later ones that named one mounted thread. A retained batch
+   * records the generation it was read at, so a failed, fenced or dropped read
+   * never consumes a notice.
+   */
+  private readonly batchNotices = new Map<string, { everyBatch: number; threads: Map<string, number> }>();
   /** Peers whose most recent background refresh failed while connected. */
   private readonly refreshFailures = new Set<string>();
   private readonly pendingProviderChecks = new Map<string, number>();
@@ -398,6 +406,7 @@ export class RemoteThreadSummaryCache {
 
   invalidate(instanceId?: string, event?: AgentEvent): void {
     if (this.disposed) return;
+    let onlyThreadKey: string | undefined;
     if (instanceId && event) {
       const params = event.notification.params as {
         sourceMethod?: unknown; threadId?: unknown; threadIds?: unknown; worktreePath?: unknown; directoryKey?: unknown; directoryGitRevisions?: unknown;
@@ -454,6 +463,10 @@ export class RemoteThreadSummaryCache {
         const key = buildThreadIdentityKey(event.backend, params.threadId);
         const keys = this.noticeMemberKeys(instanceId, true);
         if (keys?.size && !keys.has(key)) return;
+        // Scope the read to this thread's batches only while every mounted
+        // root is observed and no membership notice is outstanding.
+        if (navigationInvalidationOnlyThreadId(sourceMethod, params.threadId)
+          && this.noticeMemberKeys(instanceId)?.has(key)) onlyThreadKey = key;
       }
     }
     const invalidationMethod = event
@@ -468,6 +481,7 @@ export class RemoteThreadSummaryCache {
       for (const id of this.mountedRefreshWindows.keys()) this.cancelMountedRefreshWindow(id);
       this.pendingProviderChecks.clear();
       this.globalGeneration += 1;
+      for (const id of this.mountedOwners()) this.fenceOwner(id);
       for (const id of this.cache.keys()) this.expirePeerSnapshot(id);
       this.archivedCache.clear();
       this.provenArchived.clear();
@@ -475,7 +489,7 @@ export class RemoteThreadSummaryCache {
       this.refreshMountedPins();
       return;
     }
-    this.expireOwner(instanceId);
+    this.expireOwner(instanceId, onlyThreadKey);
     // Fence stale reads immediately, including a response already on the
     // wire. Mount changes, reconnects and subscription repairs are explicit
     // invalidations and must never wait behind background row traffic.
@@ -531,8 +545,8 @@ export class RemoteThreadSummaryCache {
     }
   }
 
-  private expireOwner(instanceId: string): void {
-    this.fenceOwner(instanceId);
+  private expireOwner(instanceId: string, onlyThreadKey?: string): void {
+    this.fenceOwner(instanceId, onlyThreadKey);
     this.expirePeerSnapshot(instanceId);
     this.provenArchived.delete(instanceId);
     this.provenSettled.delete(instanceId);
@@ -543,9 +557,31 @@ export class RemoteThreadSummaryCache {
     }
   }
 
-  private fenceOwner(instanceId: string): void {
+  /** Without `onlyThreadKey`, the fence makes every retained pin batch stale. */
+  private fenceOwner(instanceId: string, onlyThreadKey?: string): void {
     this.pendingProviderChecks.delete(instanceId);
-    this.peerGenerations.set(instanceId, (this.peerGenerations.get(instanceId) ?? 0) + 1);
+    const generation = (this.peerGenerations.get(instanceId) ?? 0) + 1;
+    this.peerGenerations.set(instanceId, generation);
+    // No record means no notice yet, so a batch read at any generation is current.
+    const notices = onlyThreadKey ? this.batchNotices.get(instanceId) ?? { everyBatch: 0, threads: new Map() }
+      : { everyBatch: generation, threads: new Map() };
+    if (onlyThreadKey) notices.threads.set(onlyThreadKey, generation);
+    this.batchNotices.set(instanceId, notices);
+  }
+
+  /**
+   * Marks the batches that no notice since their last read can have changed.
+   * The proof needs every notice, so it holds only while subscribed.
+   */
+  private markCurrentBatches(instanceId: string, state: PinnedNavigationReadState): void {
+    const { everyBatch, threads } = this.batchNotices.get(instanceId) ?? { everyBatch: 0, threads: new Map<string, number>() };
+    const subscribed = Boolean(this.options.hasNavigationSubscription?.(instanceId));
+    for (const [batchKey, held] of state) {
+      const seen = held.noticesSeen;
+      const current = subscribed && seen !== undefined && seen >= everyBatch
+        && !held.threads.some((thread) => (threads.get(buildThreadIdentityKey(thread.source, thread.id)) ?? 0) > seen);
+      state.set(batchKey, { ...held, current });
+    }
   }
 
   private forgetMountedOwner(instanceId: string): void {
@@ -626,6 +662,7 @@ export class RemoteThreadSummaryCache {
     this.archivedCache.clear();
     this.refreshFailures.clear();
     this.pinnedReadStates.clear();
+    this.batchNotices.clear();
     this.pendingProviderChecks.clear();
     this.uncertainPinnedMembership.clear();
     this.unpublishedPinnedRows.clear();
@@ -1549,6 +1586,9 @@ export class RemoteThreadSummaryCache {
         }
       },
       (error: unknown) => {
+        // A failed read, including one the owner answered as incomplete, leaves
+        // no batch proven. The next attempt asks the owner for all of them.
+        for (const held of this.pinnedReadStates.get(instanceId)?.values() ?? []) held.noticesSeen = undefined;
         if (this.disposed || generation !== this.generationFor(instanceId) || !this.hasMountedDemand(instanceId)) return;
         if (error instanceof PinnedNavigationCoveragePending) {
           // The owner's provider publication normally fences this read. The
@@ -1920,6 +1960,10 @@ export class RemoteThreadSummaryCache {
     const promise = (async () => {
       const rpcOptions = deadlineAt !== undefined ? { deadlineAt }
         : descendants ? { deadlineAt: this.now() + REMOTE_SNAPSHOT_PEER_TIMEOUT_MS } : undefined;
+      // Decide and record against the generation this read starts at. Waiting
+      // for another read above can admit notices the caller had not seen.
+      const noticesSeen = this.peerGenerations.get(target.instanceId) ?? 0;
+      if (pinState) this.markCurrentBatches(target.instanceId, pinState);
       const snapshot = await this.awaitPeerSnapshot(
         descendants && selection.kind === "threads"
           ? this.options.fetchPinnedSnapshot!(target, selection.threads.map((thread) =>
@@ -1929,6 +1973,7 @@ export class RemoteThreadSummaryCache {
           : this.options.fetchSnapshot(target, selection),
         deadlineAt,
       );
+      for (const held of pinState?.values() ?? []) held.noticesSeen = noticesSeen;
       if (this.disposed) {
         return [];
       }

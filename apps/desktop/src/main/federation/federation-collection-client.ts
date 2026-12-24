@@ -19,8 +19,8 @@ import { hasFederationErrorCode, type FederationRpcRequestOptions } from "./fede
 
 type PinPageBases = Map<number, { token: string; page: NavigationQueryPage }>;
 
-/** One retained complete baseline per bounded root query; replaced atomically after a successful read. */
-export type PinnedNavigationReadState = Map<string, {
+/** One retained complete baseline of a bounded root query. */
+export type PinnedNavigationBatch = {
   queryKey: string;
   revision: string;
   ownerEpoch: string;
@@ -28,7 +28,14 @@ export type PinnedNavigationReadState = Map<string, {
   /** Raw owner pages by starting offset, sharing rows with threads before viewer stamping. */
   patchBases?: PinPageBases;
   threads: NavigationThreadSummary[];
-}>;
+  /** The caller's count of this owner's notices when the batch was last known current. */
+  noticesSeen?: number;
+  /** The caller proved that no later notice can change this batch. Read it only if the owner restarted. */
+  current?: boolean;
+};
+
+/** Baselines by root batch; replaced atomically after a successful read. */
+export type PinnedNavigationReadState = Map<string, PinnedNavigationBatch>;
 
 export class PinnedNavigationCoveragePending extends Error {
   constructor() { super("Pinned navigation owner coverage is checking."); }
@@ -78,10 +85,33 @@ export async function readFederationPinnedSnapshot(
       // The pin cache must use the same owner projection as visible rows.
       // The retired descendant-snapshot RPC leaves persisted unread flags
       // stuck forever on peers that correctly reject that old protocol.
+      const batches: Array<{ batch: typeof roots; batchKey: string; baseline?: PinnedNavigationBatch }> = [];
       for (let offset = 0; offset < roots.length; offset += NAVIGATION_QUERY_MAX_PAGE_ROWS) {
         const batch = roots.slice(offset, offset + NAVIGATION_QUERY_MAX_PAGE_ROWS);
         const batchKey = JSON.stringify(batch);
-        const baseline = state?.get(batchKey);
+        batches.push({ batch, batchKey, baseline: state?.get(batchKey) });
+      }
+      const retain = (batchKey: string, retained: PinnedNavigationBatch) => {
+        // Charge a full admitted page plus its token, avoiding another serialization
+        // of the retained group on every compact acknowledgement.
+        patchBytes += (retained.patchBases?.size ?? 0) * (NAVIGATION_QUERY_MAX_RESULT_BYTES + 1024);
+        if (retained.directoryGitProof) {
+          proofBytes += Buffer.byteLength(JSON.stringify({ directoryGitProof: retained.directoryGitProof })) - 1;
+        }
+        nextState.set(batchKey, retained);
+      };
+      const batchRows = new Map<string, NavigationThreadSummary[]>();
+      let observedEpoch: string | undefined;
+      // Read the stale batches first. A current batch is reused only beside a
+      // reply from the same owner process, so every refresh reads the owner.
+      for (const { batch, batchKey, baseline } of [
+        ...batches.filter((entry) => !entry.baseline?.current), ...batches.filter((entry) => entry.baseline?.current),
+      ]) {
+        if (baseline?.current && baseline.ownerEpoch === observedEpoch) {
+          retain(batchKey, baseline);
+          batchRows.set(batchKey, baseline.threads);
+          continue;
+        }
         let patchBases: PinPageBases = new Map();
         const batchThreads: NavigationThreadSummary[] = [];
         let batchProof: NavigationDirectoryGitProof | undefined;
@@ -178,18 +208,16 @@ export async function readFederationPinnedSnapshot(
           cursor = page.complete ? undefined : page.nextCursor;
           if (cursor) cursors.add(cursor);
         } while (cursor !== undefined);
-        result.threads.push(...batchThreads);
+        observedEpoch = ownerEpoch;
+        batchRows.set(batchKey, batchThreads);
         if (batchRevision && batchQueryKey && ownerEpoch) {
-          // Charge a full admitted page plus its token, avoiding another serialization
-          // of the retained group on every compact acknowledgement.
-          patchBytes += patchBases.size * (NAVIGATION_QUERY_MAX_RESULT_BYTES + 1024);
-          nextState.set(batchKey, {
+          retain(batchKey, {
             queryKey: batchQueryKey, revision: batchRevision, ownerEpoch, threads: batchThreads,
             directoryGitProof: batchProof, patchBases,
           });
-          if (batchProof) proofBytes += Buffer.byteLength(JSON.stringify({ directoryGitProof: batchProof })) - 1;
         }
       }
+      for (const { batchKey } of batches) result.threads.push(...batchRows.get(batchKey)!);
       result.threads = [...new Map(result.threads.map((thread) => [
         thread.federation?.ref ? federatedThreadIdentityKey(thread.federation.ref)
           : buildThreadIdentityKey(thread.source, thread.id), thread,

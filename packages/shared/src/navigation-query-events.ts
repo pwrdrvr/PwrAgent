@@ -168,6 +168,19 @@ export function navigationInvalidationMayChangeMembership(sourceMethod: unknown)
   return typeof sourceMethod !== "string" || !THREAD_ROW_ONLY_METHODS.has(sourceMethod);
 }
 
+// Row-only notices that name a worktree, repository or pull request. Any number
+// of threads can show it, so a thread id beside it does not bound the change.
+const SHARED_ROW_RESOURCE_METHODS = new Set([
+  NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD,
+  "navigation/threadGitWorkingState/updated", "navigation/directoryGitStatus/updated", "pullRequest/status/updated",
+]);
+
+/** The only thread whose row a notice can change, or undefined when it may change others. */
+export function navigationInvalidationOnlyThreadId(sourceMethod: unknown, threadId: unknown): string | undefined {
+  return typeof threadId === "string" && threadId && !navigationInvalidationMayChangeMembership(sourceMethod)
+    && !SHARED_ROW_RESOURCE_METHODS.has(sourceMethod as string) ? threadId : undefined;
+}
+
 /** Same path precedence used by owner working-state probes and visible rows. */
 export function navigationWorkingStatePath(thread: {
   projectKey?: string;
