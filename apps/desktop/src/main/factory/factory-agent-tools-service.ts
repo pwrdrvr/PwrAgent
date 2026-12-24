@@ -23,6 +23,7 @@ import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { FactoryPolicy, FactoryPrMergeableState, FactoryRun } from "@pwragent/shared/factory-autopilot";
 import type { FactoryFleetSnapshot } from "@pwragent/shared/factory-fleet";
+import type { FactoryLocalItem } from "@pwragent/shared/factory-workflow";
 import { sensitiveKind, type FactoryRiskAssessment, type LandingRisk } from "@pwragent/shared/factory-landing-risk";
 import {
   classifyFactoryQueueBucket,
@@ -60,7 +61,7 @@ import type { FactoryAutopilotGuardState } from "@pwragent/owner-core/factory-au
 import {
   allFactoryWorkflows, FACTORY_OPEN_PR_AUTHORITY_OPERATOR_MESSAGE, normalizeWorkflowSteps, raisesFactoryOpenPrAuthority,
   resolvePromptSnippet,
-  type FactoryLocalItem, type FactoryProjectSkill, type FactoryProjectWorkflowAssignment, type FactoryWorkflowLibrarySnapshot,
+  type FactoryProjectSkill, type FactoryProjectWorkflowAssignment, type FactoryWorkflowLibrarySnapshot,
 } from "@pwragent/shared/factory-workflow";
 import { defaultFactoryDeliveryLoopConfig, type FactoryDeliveryLoopConfig } from "@pwragent/shared/factory-delivery-loop";
 import { resolveEnabledTrackers } from "@pwragent/owner-core/factory-tracker";
