@@ -266,6 +266,7 @@ export interface DesktopPlatformServices extends DesktopServices {
     destinations(caller: Read): List<Destination>;
     binding(destination: Destination, caller: Read): Promise<Status>;
     deliver: Change<Destination & Input<"messaging.deliver">>;
+    unbind(request: Thread & Input<"messaging.unbind">, caller: Write): Promise<Result<"messaging.unbind">>;
     upload: Change<Destination & Input<"messaging.upload">>;
   };
   factory: {
@@ -1506,6 +1507,7 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       if (reply.kind === "permission") return failed;
       return { ...completed, result: { revision: revision([w.workId, action.kind]), reply } };
     },
+    messagingUnbind: async (t, i, c, w) => ({ ...completed, result: await d.messaging.unbind({ ...local(t), ...i }, { ...c, ...w }) }),
     async messagingExportOriginal(t, i, c, w) {
       local(t.thread);
       if (!d.messaging.exportOriginal) return failed;

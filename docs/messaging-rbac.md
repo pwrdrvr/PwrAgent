@@ -436,6 +436,17 @@ exempt because it is a local unbind that never touches the peer**: gating it
 would strand an actor whose scope was revoked mid-binding, unable to drive the
 conversation and unable to leave it. Detaching is how they get unstuck.
 
+**Unbind from another machine's window is not a messaging action.** When the
+operator unbinds a peer's thread from a desktop or remote viewer window, the
+viewer asks the owning instance to revoke the binding
+(`backend.revokeThreadMessagingBindingV1`; see
+[Unbinding a peer's thread](messaging-architecture.md#unbinding-a-peers-thread)).
+No messaging actor is involved, so no role applies, just as none applies to the
+local right-click Unbind. The owner does not take the viewer's word for it:
+Federation requires the `turn_control` grant and denies contained peers, PWF3
+checks the thread originates on the owner, and the owner revokes only a binding
+its own thread shows.
+
 **The picker filters, it doesn't just refuse.** The resume browser lists thread
 titles and projects, so enforcement alone would still leak a peer's work to an
 actor who can't touch it. `renderResumeBrowser` strips remote threads for actors

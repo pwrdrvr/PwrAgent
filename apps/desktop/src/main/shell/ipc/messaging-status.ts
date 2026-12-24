@@ -52,6 +52,7 @@ import {
 import { getDesktopMessagingRuntime } from "../../messaging/messaging-runtime";
 import {
   getMessagingOwner,
+  getMessagingUnbindOwner,
 } from "../../federation/owner-access";
 import {
   isFederationPeerUnavailableError,
@@ -73,7 +74,10 @@ import { resolveRuntimeMessagingOverride } from "../../runtime-flags";
 import { getRuntimeMessagingLeaseCoordinator } from "../../runtime-messaging-lease";
 import { isFederationWindowWebContents } from "../federation-window-registry";
 import { isLocalOnlyMainWindowEventChannel } from "../main-window-channels";
-import { subscribersForChannel } from "../window-channels";
+import {
+  federationTargetForChannelSubscriber,
+  subscribersForChannel,
+} from "../window-channels";
 import {
   MESSAGING_BINDINGS_CHANGED_EVENT_CHANNEL,
   MESSAGING_APPROVE_PAIRING_CHANNEL,
@@ -111,6 +115,11 @@ import {
   resolveTelegramConnectionConversations,
   withOriginalTelegramEnabled,
 } from "../../messaging/telegram-connection-catalog";
+import { revokeOwnedThreadMessagingBinding } from "../../messaging/thread-binding-revoke";
+import {
+  readMessagingUnbindOwner,
+  unbindRemoteThreadMessagingBinding,
+} from "../../messaging/thread-binding-revoke-federation";
 import {
   clearDesktopMessagingDefaultAgent,
   listDesktopMessagingRoutes,
@@ -1005,20 +1014,30 @@ export function registerMessagingStatusIpcHandlers(): void {
   ipcMain.handle(
     MESSAGING_UNBIND_THREAD_CHANNEL,
     async (
-      _event,
+      event,
       request: UnbindMessagingThreadRequest,
     ): Promise<UnbindMessagingThreadResponse> => {
+      // A peer's thread, named by the request or fronted by a viewer
+      // window, keeps its bindings on its owner, which revokes them
+      // through its own pipeline. This runtime holds none of them.
+      const owner = readMessagingUnbindOwner(request, federationTargetForChannelSubscriber(event.sender));
+      if (owner) {
+        const response = await unbindRemoteThreadMessagingBinding(request, owner, getMessagingUnbindOwner());
+        log.info("peer messaging binding unbind requested", {
+          bindingId: request.bindingId,
+          ownerInstanceId: owner.instanceId,
+          revoked: response.revoked,
+        });
+        return response;
+      }
       // Emit on the runtime bus rather than touching the store
       // directly. The runtime fans out to whichever controller owns
       // the binding's channel, which delivers the platform-side
       // retirement + "Thread detached" confirmation. This keeps the
       // IPC layer free of any per-platform knowledge — adding
-      // Slack / Mattermost requires zero changes here.
-      const result = await runtime.requestBindingRevoke({
-        bindingId: request.bindingId,
-        ...(request.connectionId === undefined ? {} : { connectionId: request.connectionId }),
-        origin: "ui",
-      });
+      // Slack / Mattermost requires zero changes here. A peer's
+      // Unbind on this owner runs the same step.
+      const result = await revokeOwnedThreadMessagingBinding(runtime, request, "ui");
       log.info("messaging binding unbound", {
         bindingId: request.bindingId,
         revoked: result.revoked,

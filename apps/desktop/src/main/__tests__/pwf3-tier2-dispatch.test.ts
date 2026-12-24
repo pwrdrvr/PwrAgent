@@ -174,7 +174,7 @@ it.each(offers.flatMap(published => [false, true].map(routed => ({ routed, publi
       expect(calls).toEqual([]);
       continue;
     }
-    if (published && (tag === "tcp.declareLink" || tag === "tcp.stopServer"
+    if (published && (tag === "tcp.declareLink" || tag === "tcp.stopServer" || tag === "messaging.unbind"
       || tag === "todo.change" || tag === "operator.respond" || tag === "research.apply" || tag === "notifications.change")) {
       expect(receipt, tag).toMatchObject({ ok: false, error: { code: E.ERR_PROFILE_UNSUPPORTED } });
       expect(await domain.receipt(key as Dispatch, 5000, signal)).toMatchObject({
@@ -230,7 +230,7 @@ it("accounts for RFC 8.9, subsequent backend additions and consolidated desktop 
     .split("### 8.9 Complete backend disposition")[1].split("**Outside the 183.")[0];
   const names = Object.keys(FEDERATION_BACKEND_METHODS);
   const documented = new Set(Array.from(rfc.matchAll(/`(\w+)`/g), match => match[1]));
-  expect(names.filter(name => documented.has(name))).toHaveLength(183);
+  expect(names.filter(name => documented.has(name))).toHaveLength(184);
   expect(names.filter(name => !documented.has(name)).sort()).toEqual([
     "configureFactoryPeer", "createMessagingReviewTodo", "dispatchFactoryPeerThread", "readFactoryPeerStatus",
   ]);

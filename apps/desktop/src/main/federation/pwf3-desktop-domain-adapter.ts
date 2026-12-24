@@ -262,6 +262,7 @@ const commandBindings = {
   "handoff.send": ["handoffSend", "thread_handoff"],
   "handoff.import": ["handoffImport", "thread_handoff"],
   "messaging.deliver": ["messagingDeliver", "messaging_route"],
+  "messaging.unbind": ["messagingUnbind", "messaging_binding_revoke_v1"],
   "file.push": ["filePush", "file_push"],
   "messaging.exportOriginal": ["messagingExportOriginal", "messaging_original_attachments_v1"],
   "pty.rename": ["ptyRename", "remote_pty"],

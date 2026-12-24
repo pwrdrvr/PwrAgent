@@ -810,19 +810,31 @@ If you find yourself writing `if (binding.channel.channel === "discord") …` or
 
 Layers above the controller (Electron IPC handlers, desktop windowing code, future CLI / scheduled-task entry points) **must not import controller classes or call controller methods directly**. They emit events on the runtime bus; the runtime fans them out to whichever controller's adapter scopes the affected binding's channel.
 
-Two reasons: it prevents circular references between IPC and controller modules (IPC imports runtime, runtime imports controller; controller never sees IPC), and it stops every new caller from learning the per-platform layout. The right-click "Unbind" handler does not look up `DiscordMessagingController`; it calls `runtime.requestBindingRevoke({ bindingId, origin: "ui" })` and the runtime routes by binding metadata.
+Two reasons: it prevents circular references between IPC and controller modules (IPC imports runtime, runtime imports controller; controller never sees IPC), and it stops every new caller from learning the per-platform layout. The right-click "Unbind" handler does not look up `DiscordMessagingController`; it calls `runtime.requestBindingRevoke({ bindingId, thread, origin: "ui" })` and the runtime routes by binding metadata.
 
 Available command-bus entry points today, all on `DesktopMessagingRuntime`:
 
 | Method | Origin examples | Direction |
 |---|---|---|
-| `requestBindingRevoke(req)` | UI context-menu unbind, future archive flow on a single binding | caller → controllers |
+| `requestBindingRevoke(req)` | UI context-menu unbind (`ui`), a peer's Unbind (`peer-ui`), future archive flow on a single binding | caller → controllers |
 | `requestBindingRevokeAllForThread(req)` | Future "Unbind all" context-menu item, implicit unbind on thread archive | caller → controllers |
 | `notifyBindingsChanged()` | Controller mutations after bind/sync/detach | controllers → renderer |
 
 **Direction-typed events.** Each topic flows in one direction only. `notifyBindingsChanged` is mutation-broadcast (controllers and the runtime fallback emit; renderer subscribes). The two `request*` methods are commands (callers emit; controllers handle). Do not invert either — a command that broadcasts to the renderer becomes a state-mutation race; a mutation event that controllers subscribe to becomes a re-entrancy footgun.
 
 If no controller's scope matches a `request*` event (messaging is disabled, or the platform's adapter failed to start), the runtime falls back to a store-only revoke so the renderer chip clears regardless. Best-effort platform notification, guaranteed local cleanup.
+
+A request that names a `thread` revokes the binding only while that thread shows it as its chip (`isBindingShownOnThread`, the same rule the navigation chip builder uses). A binding that belongs to another thread, or one that drives a peer's thread from here, is reported as not revoked and left alone.
+
+### Unbinding a peer's thread
+
+A binding chip on a thread owned by another machine is that machine's binding: the owner's messaging runtime holds it and posts the platform confirmation. The viewer never revokes it locally. When the operator picks **Unbind from <Platform>** on such a thread — in a local window's remote row or in a remote viewer window — `MESSAGING_UNBIND_THREAD_CHANNEL` forwards it to the owner over Federation as `backend.revokeThreadMessagingBindingV1` (`apps/desktop/src/main/messaging/thread-binding-revoke-federation.ts`). A request that names no thread stays on this machine in every window: it comes from Settings' route list, which shows this machine's routes.
+
+- **Transport.** Over PWF3 the viewer sends the `messaging.unbind` command (MESSAGING v3, `DesktopRemoteBackend.revokeThreadMessagingBindingV1`); over legacy Federation it sends the RPC. Both call the same owner operation. The command requires the `turn_control` and `messaging_route` grants, and its receipt lets the viewer recover an answer lost with the connection instead of asking twice.
+- **Fields.** `UNBIND_MESSAGING_THREAD_FIELD_POLICY` (`packages/shared/src/contracts/messaging-binding-revoke.ts`) classifies every field of the IPC request. The binding id, connection id, backend and thread id travel; the viewer's `federationTarget` never does. The viewer and the owner both read the request through `readFederationRevokeThreadMessagingBindingRequest`, so the RPC carries exactly the forwarded fields. A test holds the native command's schema to the same list.
+- **Owner policy.** The router requires the `turn_control` grant (the grant that already lets a peer archive, which revokes the same bindings), contained peers are denied, and PWF3 checks that the named thread originates on the owner. The owner then runs the request through its own `requestBindingRevoke` with origin `peer-ui` and the thread scope above, so the platform-side "Thread detached" confirmation and `notifyBindingsChanged` behave exactly as a local unbind does. The viewer's navigation refresh picks up the change through the owner's bindings revision.
+- **Capability.** The owner advertises `messaging_binding_revoke_v1`. The renderer offers the item only while the owner is connected and advertises both the capability and `turn_control` (`messagingUnbindOffered`); an older owner hides it instead of failing.
+- **Failures.** The viewer reports an offline owner, an owner without the capability or grant, an outcome the owner did not confirm, and a binding that is already gone (`revoked: false`) as notices instead of silently doing nothing.
 
 ### New-thread backend selection is pre-thread state
 

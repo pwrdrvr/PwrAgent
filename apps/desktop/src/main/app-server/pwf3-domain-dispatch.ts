@@ -279,6 +279,7 @@ export const commandHandlers: CommandHandlers = {
   "handoff.send": (s, r, c, w) => s.handoffSend(r.target, r.typedInput, c, w),
   "handoff.import": (s, r, c, w) => s.handoffImport(r.target, r.typedInput, c, w),
   "messaging.deliver": (s, r, c, w) => s.messagingDeliver(r.target, r.typedInput, c, w),
+  "messaging.unbind": (s, r, c, w) => s.messagingUnbind(r.target, r.typedInput, c, w),
   "file.push": (s, r, c, w) => s.filePush(r.target, r.typedInput, c, w),
   "messaging.exportOriginal": (s, r, c, w) => s.messagingExportOriginal(r.target, r.typedInput, c, w),
   "pty.rename": (s, r, c, w) => s.ptyRename(r.target, r.typedInput, c, w),

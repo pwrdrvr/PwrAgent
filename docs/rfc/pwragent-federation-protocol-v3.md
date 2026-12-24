@@ -981,6 +981,8 @@ Use profile 10 controls for PTY list, open, snapshot, resize, detach, reattach a
 
 A viewer can ask the owner to declare a thread's loopback link with `tcp.declareLink` (profile 11 and THREADS_CORE ≥5). The owner checks the thread, port evidence and forwarding permission. With REALTIME_TCP ≥3 and THREADS_CORE ≥5, `tcp.servers` returns up to 64 listening servers for one visible thread. Each row contains an opaque process identity, port and command name. The receipted `tcp.stopServer` command targets that thread and carries the identity and port. The owner verifies the process start identity, ownership and current authority before signaling. Both controls require mask 128. Never infer authority to stop a process from a lease, a port number or discovery alone.
 
+A viewer can ask the owner to unbind one messaging conversation from a thread with `messaging.unbind` (MESSAGING ≥3 and THREADS_CORE ≥5). The command targets the thread and carries the `bindingId` and, for a named connection, its `connectionId`. It requires masks 4 and 2048, `turn_control` and authority over the thread's origin, and rejects a device namespace. The owner revokes the binding only if its own row for that thread shows it. The receipt's `outcome` is `revoked`, or `not_found` when that thread has no such active binding, and `notifiedPlatform` reports whether the platform got its confirmation. An owner that offers MESSAGING 1 or 2 refuses the tag with `ERR_PROFILE_UNSUPPORTED`.
+
 One bound Lane 4 stream carries raw PTY input and output (eight-byte output sequence prefix) or TCP bytes. PTY_RESIZE and TCP_OPEN apply only to the matching binding. Never mirror bytes over RPC, base64 polling or another window protocol. Detach drops the binding and output interest without closing the shell. Forward exit and interruption explicitly. An owner sends the exit after the viewer has returned credit for all output, or has returned none for 10 seconds. If the link drops first, the exit waits for the viewer to reconnect within the disconnect grace. §11.3 governs relay and credit.
 
 ### 8.9 Complete backend disposition
@@ -1029,6 +1031,7 @@ The [backend registry](../../packages/federation/src/federation-backend-methods.
 | 5 | D handoff, new worktree, recreate, move and removal | `handoffThreadWorkspace`, `handoffThreadWorkspaceToNewWorktree`, `recreateThreadWorktree`, `moveThreadToMainCheckout`, `removeLockedThreadWorktrees` |
 | 10 | Q / D background terminal inventory and termination | `listBackgroundTerminals`, `terminateBackgroundTerminal` |
 | 7 | Q PDF support and platform status | `supportsMessagingPdfTools`, `readMessagingPlatformStatuses` |
+| 7 + 2 | D `messaging.unbind`: revoke one binding of an owned thread (4 + 2048). Added after `9e206c5bd`. | `revokeThreadMessagingBindingV1` |
 | 1 admin | Q applications, capture and load | `applicationWorkspaceExists`, `readApplications`, `readPwrSnapConnectionStatus`, `getLoadStatus` |
 | 1 admin | D MCP reload, app launch, trust, identity and intake | `reloadCodexMcpConfig`, `openApplication`, `trustCodexProject`, `setCelestialIcon`, `setFederationShortName`, `starMapIntake` |
 | 8 | Q items, PR states, projects and policies | `readFactoryPeerLocalItems`, `readFactoryPeerPrStates`, `listFactoryPeerProjects`, `readFactoryPeerPolicies` |

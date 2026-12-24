@@ -1300,6 +1300,9 @@ export function buildDesktopPlatformServices(params: {
           { platform: req.platform, channelId: req.channelId, ...(req.bindingId ? { bindingId: req.bindingId } : {}) },
           { input: req.input, ...(req.resources ? { resources: req.resources } : {}) },
         ) : unsupported(),
+      unbind: (req, caller) => requireFn(backend.revokeThreadMessagingBindingV1)(
+        req, { requesterInstanceId: caller.authenticatedOrigin },
+      ),
       upload,
     },
     factory: bindFactoryPorts(desktop, git),

@@ -33,6 +33,9 @@ import {
   type DurableSteerReceipt, type DurableTurnReceipt,
 } from "@pwragent/shared/contracts/durable-turn-requests";
 import type { FederationCapability, FederationReceiverPermissions } from "@pwragent/shared/contracts/federation";
+import {
+  MESSAGING_BINDING_REVOKE_FORBIDDEN_MESSAGE, MESSAGING_BINDING_REVOKE_UNCONFIRMED_MESSAGE, MESSAGING_BINDING_REVOKE_UNSUPPORTED_MESSAGE,
+} from "@pwragent/shared/contracts/messaging-binding-revoke";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { Pwf3GrantScope, WireErrorCode as E, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { type Dispatch, type DomainRead, type Lookup, type Receipt, type ReplayCursor, type ResourceRef, type SubscriptionChange, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
@@ -42,6 +45,7 @@ import { MCP_RESOURCE_IMAGE_MIME_TYPES } from "@pwragent/shared/transcript-image
 import type { HistorySegment, HistoryWindow } from "../app-server/pwf3-history-projection";
 import { parseRemoteProjectRequest } from "./remote-project-input";
 import { FederationRemoteBackendClient, MERGE_THREAD_PULL_REQUEST_TIMEOUT_MS, type DesktopCommand } from "./federation-backend-bridge";
+import { FederationPeerUnavailableError } from "./federation-peer-unavailable-error";
 import { federationReadThreadDedupKey } from "./federation-thread-read";
 import { unconfirmedCreation } from "./pwf3-command-outcome";
 import { pickFederatedForkThreadIngress, pickFederatedStartThreadIngress, pickFederatedStartTurnIngress } from "./federation-turn-ingress";
@@ -126,6 +130,7 @@ const originFencedTags = new Set<string>([
   "thread.cancelExecution", "thread.option", "thread.agent", "thread.decision", "thread.guardian",
   "git.handoff", "git.newWorktree", "git.remove", "git.recreate", "git.moveMain",
   "directory.attach", "directory.detach", "git.detach", "thread.continueEnvironment", "thread.acknowledgeEnvironment", "thread.dependency",
+  "messaging.unbind",
 ]);
 
 export function desktopGatewayGrants(migrated: bigint, manage: bigint) {
@@ -609,6 +614,10 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           if (!caps.includes("messaging_destinations")) return false;
           if (request.typedInput.delivery.action.kind === "send_messaging_file"
             && (!caps.includes("messaging_files") || !host.permissions().filePush)) return false;
+        }
+        if (request.tag === "messaging.unbind") {
+          if (!desktop.backend.revokeThreadMessagingBindingV1) unsupported();
+          if (context.callerNamespace) return false;
         }
         if (request.tag.startsWith("pty.") && !host.permissions().remoteShells) return false;
         if (request.tag === "pty.list" && request.selector.background && (context.callerNamespace
@@ -2426,6 +2435,22 @@ async function placed<T extends Dispatch>(client: Client, command: T): Promise<P
   if (!result || !("placementResult" in result) || !result.placementResult) throw new CommandError(E.ERR_PROFILE_UNSUPPORTED);
   // A receipt's result and tag are correlated by the native decoder.
   return result.placementResult as PlacementResults[T["tag"]];
+}
+
+/** Native refusals carry a code. Say what the RPC refusal for each one says. */
+function unbindFailure(peer: string, cause: unknown): Error {
+  switch ((cause as { code?: unknown } | undefined)?.code) {
+    case E.ERR_PEER_OFFLINE:
+    case E.ERR_PEER_DISCONNECTED:
+      return Object.assign(new FederationPeerUnavailableError(peer), { cause });
+    case E.ERR_PROFILE_UNSUPPORTED:
+      return new Error(MESSAGING_BINDING_REVOKE_UNSUPPORTED_MESSAGE, { cause });
+    case E.ERR_SCOPE_DENIED:
+    case E.ERR_LINK_ORIGIN_FENCED:
+      return new Error(MESSAGING_BINDING_REVOKE_FORBIDDEN_MESSAGE, { cause });
+    default:
+      return new Error(MESSAGING_BINDING_REVOKE_UNCONFIRMED_MESSAGE, { cause });
+  }
 }
 
 export class DesktopRemoteBackend extends FederationRemoteBackendClient {
@@ -4409,6 +4434,25 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     if (!client) return super.readMessagingPlatformStatuses();
     const res = await client.read({ tag: "messaging.platforms", selector: { observation: true } });
     return res.platforms ?? unsupported();
+  }
+
+  override async revokeThreadMessagingBindingV1(request: Input<"revokeThreadMessagingBindingV1">) {
+    const client = this.native();
+    if (!client) return super.revokeThreadMessagingBindingV1(request);
+    const { backend, threadId, ...typedInput } = request;
+    let receipt: Receipt;
+    try {
+      receipt = await client.command({
+        ...admission(client), tag: "messaging.unbind", target: { backend, threadId }, typedInput: omitUndefinedFields(typedInput),
+      });
+    } catch (error) {
+      throw unbindFailure(client.peer, error);
+    }
+    // The owner may have retired the binding before its effect failed.
+    if (receipt.tag !== "messaging.unbind" || receipt.outcome !== "completed" || !receipt.result) {
+      throw new Error(MESSAGING_BINDING_REVOKE_UNCONFIRMED_MESSAGE);
+    }
+    return receipt.result;
   }
 
   override async readPwrSnapConnectionStatus() {
