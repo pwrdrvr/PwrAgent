@@ -510,7 +510,7 @@ test("dismiss a legacy refusal under an open to-do card for good, and find it ag
     await expect(window.getByText("The replay harness is live.")).toBeVisible();
     await expect(deck).toBeVisible();
     await expect(card).toBeVisible();
-    if (capture) await window.screenshot({ path: path.join(capture, "legacy-thread.png") });
+    if (capture) await window.screenshot({ path: path.join(capture, "legacy-thread.png"), animations: "disabled" });
     // Version 3 saved four changes, whatever version 7 says about itself.
     await expect(card.getByRole("status")).toHaveText("Rest denied");
     await expect(card).toContainText("The 4 changes you approved earlier were kept.");
@@ -529,7 +529,7 @@ test("dismiss a legacy refusal under an open to-do card for good, and find it ag
     await card.getByRole("button", { name: "Dismiss setup proposal" }).click({ timeout: 5_000 });
     await expect(card).toHaveCount(0);
     await expect(window.getByRole("textbox", { name: "Reply", exact: true })).toBeFocused();
-    if (capture) await window.screenshot({ path: path.join(capture, "legacy-dismissed.png") });
+    if (capture) await window.screenshot({ path: path.join(capture, "legacy-dismissed.png"), animations: "disabled" });
 
     await window.reload();
     await expect(window.getByText("The replay harness is live.")).toBeVisible();
