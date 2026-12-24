@@ -895,6 +895,8 @@ export function isClaudeCompactTurnInput(input: readonly AppServerTurnInputItem[
 }
 
 type ClaudeTurnParams = {
+  /** Owner-only admission pin. Never relaunch or substitute a process for this turn. */
+  factoryAccountId?: string;
   threadId: string; input: AppServerTurnInputItem[]; model?: string; reasoningEffort?: string;
   executionMode?: ThreadExecutionMode; instructions?: string;
   isCompactCommand?: boolean;
@@ -1223,11 +1225,23 @@ export class ClaudeBackend {
     return undefined;
   }
 
+  /** Thread execution must use the very session that confirmed the provider account. */
+  factorySessionAccountId(threadId: string, model?: string): string | undefined {
+    const live = this.sessions.get(threadId);
+    if (!live?.query || !live.usesProviderAuth || live.closed || live.closing || live.released
+      || live.controller.signal.aborted || live.accountEpoch !== this.launchEpoch
+      || (model !== undefined && this.resolveWireModel(model).contextWindow !== live.config.contextWindow)
+      || live.config.providerEnvRevision !== this.options.providerEnvRevision?.()) return undefined;
+    const account = this.currentProviderAccount();
+    return account && live.providerAccount?.accountId === account.accountId ? account.accountId : undefined;
+  }
+
   /** Only current SDK sessions can confirm identity. Closing the newest one cannot resurrect an older login. */
   private currentProviderAccount() {
     const latest = this.latestProviderSession && this.sessions.get(this.latestProviderSession);
-    if (!latest || !latest.providerAccount || this.closing || this.authObservation.expired
+    if (!latest || !latest.providerAccount || latest.controller.signal.aborted || !this.available() || this.closing || this.authObservation.expired
       || this.installation.authMethod !== "claude-account" || this.installation.authStatus !== "signed-in"
+      || latest.config.providerEnvRevision !== this.options.providerEnvRevision?.()
       || latest.accountEpoch !== this.launchEpoch || latest.closed || latest.closing || latest.released) return undefined;
     const { accountId, planType } = latest.providerAccount;
     for (const live of this.sessions.values()) {
@@ -2103,6 +2117,18 @@ export class ClaudeBackend {
     else release();
   }
 
+  private assertFactorySession(params: ClaudeTurnParams, live?: LiveSession, sending = false): void {
+    if (params.factoryAccountId === undefined) return;
+    const { threadId, model, reasoningEffort } = params;
+    if (!live || !model || live !== this.sessions.get(threadId)
+      || params.factoryAccountId !== this.factorySessionAccountId(threadId, model)
+      || (reasoningEffort !== undefined && !CLAUDE_EFFORTS.has(reasoningEffort))
+      || (sending && (live.config.model !== model || live.config.effort !== reasoningEffort
+        || live.config.wireModel !== this.resolveWireModel(model).wireModel))) {
+      throw new Error("Factory requires the same live Claude session, account and model settings.");
+    }
+  }
+
   private async startTurnInSession(
     params: ClaudeTurnParams,
     carriedReleases: (() => void)[],
@@ -2114,6 +2140,8 @@ export class ClaudeBackend {
     if (this.continuing.has(params.threadId)) {
       throw new ClaudeTurnActiveError("A Claude turn is already active for this thread.");
     }
+    const admitted = this.sessions.get(params.threadId);
+    this.assertFactorySession(params, admitted);
     this.continuing.add(params.threadId);
     try {
       for (;;) {
@@ -2121,6 +2149,7 @@ export class ClaudeBackend {
         if (this.rewinding.has(params.threadId)) {
           throw new ClaudeTurnActiveError("Claude is rewinding this thread.");
         }
+        this.assertFactorySession(params, admitted);
         const control = this.rewindQueries.get(params.threadId);
         if (control) {
           await control;
@@ -2503,7 +2532,9 @@ export class ClaudeBackend {
     const content = await claudeInput(this.claudePrompt(session.cwd, params.input));
     // A message that cannot be sent must not change the session's settings.
     if (live.turn) throw new ClaudeTurnActiveError("A Claude turn is already active for this thread.");
+    this.assertFactorySession(params, live);
     if (!live.closing && !await this.reconfigure(live, this.resolveTurnConfig(params, session))) {
+      if (params.factoryAccountId !== undefined) throw new Error("Factory cannot relaunch the verified Claude session.");
       // A native follow-up turn may have opened while reconfigure() awaited the CLI.
       // Never close the session out from under an active turn.
       if (live.turn) throw new ClaudeTurnActiveError("A Claude turn is already active for this thread.");
@@ -2517,6 +2548,7 @@ export class ClaudeBackend {
     }
     if (live.turn) throw new ClaudeTurnActiveError("A Claude turn is already active for this thread.");
     if (live.closing || this.sessions.get(threadId) !== live) return undefined;
+    this.assertFactorySession(params, live, true);
     const turn = claudeTurn(threadId, ++this.authSequence, live.session);
     if (params.isCompactCommand === true || isClaudeCompactTurnInput(params.input)) {
       turn.isCompactCommand = true;
@@ -2535,6 +2567,7 @@ export class ClaudeBackend {
       await this.beginTurn(live, turn, session, params.input, params.messageOrigin);
       // The session closed while the turn opened; its prompt was never sent.
       if (live.closing) throw new Error("Claude stopped before the message was sent.");
+      this.assertFactorySession(params, live, true);
       // The turn id doubles as the prompt's UUID, which a rewind targets.
       const uuid = claudePromptUuid(turn);
       turn.pendingSteers.add(uuid);

@@ -1950,6 +1950,31 @@ describe("Claude SDK backend", () => {
       observedAt: (await f.store.readRateLimits()).observedAt });
   });
 
+  it.each([
+    { apiProvider: "firstParty", subscriptionType: "pro" },
+    { apiProvider: "firstParty", email: "account@example.org" },
+    { apiProvider: "gateway", email: "account@example.org", subscriptionType: "pro" },
+  ])("rejects incomplete or non-first-party SDK account information %#", async (info) => {
+    const exit = Promise.withResolvers<void>();
+    const f = await fixture(async function* () {
+      yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
+      await exit.promise;
+    }, { accountInfo: vi.fn().mockResolvedValue(info) });
+    const backend = f.openBackend({
+      ...f.backendOptions,
+      inspectInstallation: async () => ({ executable: "/fixture/claude", authStatus: "signed-in", authMethod: "claude-account" }),
+    });
+    try {
+      const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
+      await backend.startTurn({ threadId, input: [{ type: "text", text: "Hi" }] });
+      await backend.usageAccountKey(threadId);
+      expect(backend.factorySessionAccountId(threadId)).toBeUndefined();
+      expect(backend.summary().account).toBeUndefined();
+    } finally {
+      exit.resolve();
+    }
+  });
+
   it("binds Factory only to a live, unambiguous Claude session and never to restored usage", async () => {
     const exit = Promise.withResolvers<void>();
     const accountInfo = vi.fn().mockResolvedValueOnce({ apiProvider: "firstParty", email: "one@example.org", subscriptionType: "max" })
@@ -1967,15 +1992,20 @@ describe("Claude SDK backend", () => {
       const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
       await backend.startTurn({ threadId, input: [{ type: "text", text: "Hi" }] });
       await backend.usageAccountKey(threadId);
+      return threadId;
     };
     try {
       expect(backend.summary().account).toBeUndefined();
-      await start();
+      const first = await start();
       const identity = backend.summary().account;
       expect(identity).toEqual({ accountId: expect.stringMatching(/^[a-f0-9]{64}$/), planType: "max" });
       expect(identity?.accountId?.slice(0, 16)).toBe(await backend.usageAccountKey());
-      await start();
+      expect(backend.factorySessionAccountId(first)).toBe(identity?.accountId);
+      expect(backend.factorySessionAccountId("other")).toBeUndefined();
+      const second = await start();
       expect(backend.summary().account).toBeUndefined();
+      expect(backend.factorySessionAccountId(first)).toBeUndefined();
+      expect(backend.factorySessionAccountId(second)).toBeUndefined();
       expect(accountInfo).toHaveBeenCalledTimes(2);
     } finally {
       exit.resolve();
@@ -4027,6 +4057,63 @@ describe("Claude SDK backend", () => {
       && (event.notification.params.item as { id?: string }).id === "tool-bash")?.notification.params)
       .toMatchObject({ turnId: first.turnId, item: { status: "cancelled" } });
     expect((await f.store.read(threadId)).modelUsage?.opus.costUSD).toBe(5);
+  });
+
+  it("sends pinned Factory turns only on the verified live Claude session", async () => {
+    let answers = 0;
+    let revision = "one";
+    const controls = {
+      accountInfo: vi.fn().mockResolvedValue({ apiProvider: "firstParty", email: "worker@example.org", subscriptionType: "pro" }),
+      setModel: vi.fn().mockResolvedValue(undefined),
+      applyFlagSettings: vi.fn().mockResolvedValue(undefined),
+      setPermissionMode: vi.fn().mockResolvedValue(undefined),
+      setMcpServers: vi.fn().mockResolvedValue({ added: [], removed: [], errors: {} }),
+    };
+    const f = await fixture(async function* (_options, prompt) {
+      yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
+      yield { type: "system", subtype: "task_started", task_id: "task-1", description: "pnpm dev", task_type: "local_bash", is_backgrounded: true } as SDKMessage;
+      for await (const message of prompt) {
+        answers += 1;
+        yield { type: "assistant", parent_tool_use_id: null, message: { id: `answer-${answers}`, content: [{ type: "text", text: "OK" }] } } as SDKMessage;
+        yield { type: "result", subtype: "success", is_error: false, result: "OK",
+          ...(message.uuid ? { user_message_uuids: [message.uuid] } : {}) } as unknown as SDKMessage;
+      }
+    }, controls);
+    const backend = f.openBackend({
+      ...f.backendOptions, providerEnvRevision: () => revision,
+      inspectInstallation: async () => ({ executable: "/fixture/claude", authStatus: "signed-in", authMethod: "claude-account" }),
+    });
+    const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
+    const input = [{ type: "text" as const, text: "Start" }];
+    await backend.startTurn({ threadId, input, model: "opus" });
+    await f.waitForTurn();
+    const factoryAccountId = backend.factorySessionAccountId(threadId, "sonnet")!;
+    expect(factoryAccountId).toBeTruthy();
+    const pinned = { threadId, input, model: "sonnet", reasoningEffort: "high", factoryAccountId };
+    expect(backend.factorySessionAccountId(threadId, "sonnet[200k]")).toBeUndefined();
+    await expect(backend.startTurn({ ...pinned, model: "sonnet[200k]" })).rejects.toThrow(/Factory/);
+    await expect(backend.startTurn({ ...pinned, factoryAccountId: "wrong" })).rejects.toThrow(/Factory/);
+    await backend.startTurn(pinned);
+    await f.waitForTurn();
+    expect(controls.setModel).toHaveBeenCalledWith("sonnet");
+    expect(controls.applyFlagSettings).toHaveBeenCalledWith({ effortLevel: "high" });
+    controls.setModel.mockRejectedValueOnce(new Error("Unsupported model"));
+    await expect(backend.startTurn({ ...pinned, model: "opus" })).rejects.toThrow(/Unsupported model/);
+    // A session replaced during an awaited live update may have the same account.
+    const sessions = backend["sessions"];
+    const admitted = sessions.get(threadId)!;
+    controls.setModel.mockImplementationOnce(async () => { sessions.set(threadId, { ...admitted }); });
+    try {
+      await expect(backend.startTurn({ ...pinned, model: "opus" })).rejects.toThrow(/Factory/);
+    } finally {
+      sessions.set(threadId, admitted);
+    }
+    controls.setModel.mockImplementationOnce(async () => { revision = "two"; });
+    await expect(backend.startTurn(pinned)).rejects.toThrow(/Factory/);
+    expect(backend.factorySessionAccountId(threadId)).toBeUndefined();
+    expect(answers).toBe(2);
+    await expect(backend.startTurn({ ...pinned, threadId: "no-session" })).rejects.toThrow(/Factory/);
+    expect(f.run).toHaveBeenCalledOnce();
   });
 
   it("applies a later turn's settings to the live session without stopping its tasks", async () => {
