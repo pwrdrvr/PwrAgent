@@ -248,6 +248,9 @@ export function CloudflareSetup(props: Props) {
       try {
         const next = await configure({ action: "status" });
         if (active && generation === operationGeneration.current) {
+          // A recovery read after an error or phone repair can still be in
+          // flight. It must not restore an older date after this poll wins.
+          operationGeneration.current++;
           setStatus((previous) => ({ ...next, message: previous?.message }));
         }
       } catch {

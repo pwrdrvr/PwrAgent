@@ -1081,6 +1081,36 @@ describe("Cloudflare partial-operation recovery", () => {
     expect(screen.queryByRole("button", { name: "Remove endpoint" })).not.toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
+
+  it("never restores an old gateway date when a recovery read finishes after a successful poll", async () => {
+    vi.useFakeTimers();
+    try {
+      const due: CloudflareSetupStatus = { ...published, gate: "oauth", gatewayListening: true,
+        accessVerification: { missing: [], renewBy: "2020-01-01T00:00:00Z" } };
+      const recovery = Promise.withResolvers<CloudflareSetupStatus>();
+      let reads = 0;
+      const call = async ({ action }: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
+        if (action === "validate") throw new Error("Account check failed");
+        if (++reads === 1) return due;
+        if (reads === 2) return recovery.promise;
+        // Another window has since reconciled the gateway.
+        return { ...due, accessVerification: { missing: [] } };
+      };
+      const view = render(<CloudflareSetup api={{ configureFederationCloudflare: call } as DesktopApi}
+        listenPort="47830" onWriteConfig={async () => true} onSettingsChanged={async () => {}} />);
+      await act(async () => {});
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Check and renew" })); });
+      expect(reads).toBe(2);
+      await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+      expect(reads).toBe(3);
+      expect(screen.queryByText(/saved expiry/i)).toBeNull();
+      await act(async () => recovery.resolve(due));
+      expect(screen.queryByText(/saved expiry/i)).toBeNull();
+      view.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 it("reconnects and opens the token template for the provisioned scope instead of a stale draft", async () => {
