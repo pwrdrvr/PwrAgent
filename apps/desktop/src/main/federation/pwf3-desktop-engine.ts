@@ -1350,20 +1350,57 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
   const navigation = app.navigation(peer) ?? app.reader(peer);
   if (!domain || !history || !navigation) throw new CommandError(E.ERR_SCOPE_DENIED);
   const transfers = desktopTransfers(app.resources, peer);
+  const read = async <Q extends DomainRead>(query: Q, signal?: AbortSignal) => {
+    const budget = query.tag === "research.records"
+      && (query.selector.kind === "harnessCheck" || query.selector.kind === "listMathosSwarms") ? 600000
+      : query.tag === "usage.analysis" ? 120000 : query.tag === "git.forge" ? 60000 : 30000;
+    return unwrap(await domain.read(query, budget, signal ?? AbortSignal.timeout(budget)));
+  };
   return {
     peer, localInstanceId, sessionSignal, domain, history, desktopHistory: threadsVersion >= 4, threadsVersion, navigation, transfers, shareRead, digests, fileSession, resources: app.resources, subscriptions: app.subscriptions,
-    async read<Q extends DomainRead>(query: Q, signal?: AbortSignal) {
-      const budget = query.tag === "research.records"
-        && (query.selector.kind === "harnessCheck" || query.selector.kind === "listMathosSwarms") ? 600000
-        : query.tag === "usage.analysis" ? 120000 : query.tag === "git.forge" ? 60000 : 30000;
-      return unwrap(await domain.read(query, budget, signal ?? AbortSignal.timeout(budget)));
-    },
+    read,
     async dispatch(command: DesktopCommand, signal?: AbortSignal) {
       return this.command({ ...command, owner: peer, payloadHash: new Uint8Array(32) }, signal);
     },
     async receipt(lookup: Lookup, signal = AbortSignal.timeout(5000)) {
       if (lookup.owner !== peer) throw new CommandError(E.ERR_SCOPE_DENIED);
       return unwrap(await domain.receipt(lookup, 5000, signal));
+    },
+    async workspacePage(
+      request: Parameters<Backend["getNavigationQueryPage"]>[0],
+      options?: Parameters<Backend["getNavigationQueryPage"]>[1],
+    ) {
+      const result = await read({
+        tag: "navigation.workspace",
+        selector: queries["navigation.workspace"].selector.parse(omitUndefinedFields({
+          pageIdentity: true,
+          anchor: request.anchor?.kind === "thread" ? identity(request.anchor.ref)
+            : request.anchor && { key: request.anchor.key },
+          retainedRange: request.retainedRange,
+          query: request.query,
+          consumer: request.consumer,
+          backend: request.backend,
+          readReason: request.readReason,
+          pageSize: request.pageSize,
+          cursor: request.cursor,
+          completeBaselineRevision: request.completeBaselineRevision,
+        }), "encode", []).value,
+      }, fleetSignal(options, 30000));
+      return {
+        protocol: 2 as const,
+        ...(result.identity ?? unsupported()),
+        generation: result.revision,
+        ownerEpoch: result.ownerEpoch,
+        rangeStart: result.rangeStart,
+        rangeUnchanged: result.rangeUnchanged,
+        modelGroups: result.modelGroups,
+        ...(result.metadata ?? unsupported()),
+        entries: result.threads.map(decodeFullRowEntry),
+        directories: result.directories.map(({ git: _, threadCount: _count, directoryFields, ...row }) =>
+          ({ ...row, ...(directoryFields ?? unsupported()) })),
+        nextCursor: result.nextCursor,
+        ...(result.unchanged && { unchanged: true }),
+      };
     },
     // The owner snapshot supplies the cursor. Never synthesize one from
     // wall time or a separate read of a live event stream.
@@ -2813,44 +2850,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   }
 
   override async getNavigationQueryPage(...args: Parameters<Backend["getNavigationQueryPage"]>) {
-    const client = this.native();
-    if (!client) return super.getNavigationQueryPage(...args);
-    const [request, options] = args;
-    if (request.query.kind === "lens") {
-      return new Pwf3DesktopNavigation(client.navigation, client.peer, options)
-        .page({ ...request, pageSize: request.pageSize ?? 100 });
-    }
-    const result = await client.read({
-      tag: "navigation.workspace",
-      selector: queries["navigation.workspace"].selector.parse(omitUndefinedFields({
-        pageIdentity: true,
-        anchor: request.anchor?.kind === "thread" ? identity(request.anchor.ref)
-          : request.anchor && { key: request.anchor.key },
-        retainedRange: request.retainedRange,
-        query: request.query,
-        consumer: request.consumer,
-        backend: request.backend,
-        readReason: request.readReason,
-        pageSize: request.pageSize,
-        cursor: request.cursor,
-        completeBaselineRevision: request.completeBaselineRevision,
-      }), "encode", []).value,
-    }, fleetSignal(options, 30000));
-    return {
-      protocol: 2 as const,
-      ...(result.identity ?? unsupported()),
-      generation: result.revision,
-      ownerEpoch: result.ownerEpoch,
-      rangeStart: result.rangeStart,
-      rangeUnchanged: result.rangeUnchanged,
-      modelGroups: result.modelGroups,
-      ...(result.metadata ?? unsupported()),
-      entries: result.threads.map(decodeFullRowEntry),
-      directories: result.directories.map(({ git: _, threadCount: _count, directoryFields, ...row }) =>
-        ({ ...row, ...(directoryFields ?? unsupported()) })),
-      nextCursor: result.nextCursor,
-      ...(result.unchanged && { unchanged: true }),
-    };
+    return super.getNavigationQueryPage(...args);
   }
 
   override async getProjectPage(...args: Parameters<Backend["getProjectPage"]>) {

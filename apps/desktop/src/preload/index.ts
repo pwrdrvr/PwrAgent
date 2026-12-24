@@ -1056,6 +1056,7 @@ import type {
   ImageUploadNormalizationLogRequest,
 } from "../shared/image-normalization";
 import type { HotCpuFinalCaptureFailedEvent, HotCpuPostCapEvent, HotCpuProfileCapturedEvent, HotCpuRearmableCapture, RearmHotCpuProfileRequest } from "../shared/hot-cpu-profile";
+import type { MainProcessErrorEvent } from "../shared/main-process-error";
 import type { ManagedRuntimeProgress } from "../shared/managed-runtime-progress";
 import type { CodexUserUpdateState } from "../shared/codex-user-update";
 import type {
@@ -1425,6 +1426,7 @@ import {
   HOT_CPU_FINAL_CAPTURE_FAILED_EVENT_CHANNEL,
   HOT_CPU_POST_CAP_EVENT_CHANNEL,
   HOT_CPU_PROFILE_CAPTURED_EVENT_CHANNEL,
+  MAIN_PROCESS_ERROR_EVENT_CHANNEL,
   HOT_CPU_PROFILE_REARM_CHANNEL,
   HOT_CPU_PROFILE_REARMABLE_CHANNEL,
   IMAGE_UPLOAD_FALLBACK_CHANNEL,
@@ -2148,6 +2150,13 @@ const desktopApi = Object.freeze({
     ipcRenderer.on(HOT_CPU_FINAL_CAPTURE_FAILED_EVENT_CHANNEL, listener);
     return () => {
       ipcRenderer.off(HOT_CPU_FINAL_CAPTURE_FAILED_EVENT_CHANNEL, listener);
+    };
+  },
+  onMainProcessError: (callback: (event: MainProcessErrorEvent) => void): (() => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, payload: MainProcessErrorEvent) => callback(payload);
+    ipcRenderer.on(MAIN_PROCESS_ERROR_EVENT_CHANNEL, listener);
+    return () => {
+      ipcRenderer.off(MAIN_PROCESS_ERROR_EVENT_CHANNEL, listener);
     };
   },
   onHotCpuPostCap: (callback: (event: HotCpuPostCapEvent) => void): (() => void) => {

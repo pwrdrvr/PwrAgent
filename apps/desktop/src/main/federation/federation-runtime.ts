@@ -30,7 +30,8 @@ import type { TelemetryExportStatusRequest } from "@pwragent/shared/otlp-export"
 import { Pwf3LiveSessions, sessionPath } from "./pwf3-live-sessions";
 import { Pwf3ObservabilityHub, pwf3WireErrorName } from "./pwf3-observability";
 import { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
-import { bindDesktopEngine, desktopGatewayGrants, DesktopRemoteBackend, DesktopThreadServices } from "./pwf3-desktop-engine";
+import { CommandError } from "@pwragent/owner-core/pwf3-command-receipts";
+import { bindDesktopEngine, desktopGatewayGrants, DesktopRemoteBackend, DesktopThreadServices, type DesktopNativeClient } from "./pwf3-desktop-engine";
 import {
   createNativeServiceRpc, declareNativeThreadService, listNativeThreadServices, NativeEventSubscriptionManager,
   listNativeThreadServers, stopNativeThreadServer,
@@ -4918,9 +4919,7 @@ export class DesktopFederationRuntime {
             });
           }
           return (
-            await new FederationRemoteBackendClient(
-              this.rpcFor({ scope: "remote", instanceId }),
-            ).resolveThread({
+            await this.remoteBackend({ scope: "remote", instanceId }).resolveThread({
               backend: source.backend,
               threadId: source.threadId,
             })
@@ -5858,6 +5857,7 @@ export class DesktopFederationRuntime {
     return FederationCoordinator.bind({
       preferred: this.preferredEngine && (() => this.preferredEngine?.(target)),
       client: () => {
+        if (this.application?.client) return this.application.client(target.instanceId);
         const navigation = this.nativeReader(target);
         return navigation && { navigation, peer: target.instanceId };
       },
@@ -9925,6 +9925,7 @@ export class DesktopFederationRuntime {
 
     const changedProxyPeerIds = new Set<string>();
     const newlyRoutedPeers: FederationInstanceId[] = [];
+    const disconnectedRelayedPeers: Array<{ peerId: FederationInstanceId; reason?: string }> = [];
     let policyReadInvalidated = false;
     let directoryChanged = previousPeers.size !== nextPeers.size;
     let nativeGrantsChanged = directoryChanged;
@@ -10030,7 +10031,7 @@ export class DesktopFederationRuntime {
           newlyRoutedPeers.push(peerId);
         } else {
           if (!direct && (previousRoutes.get(peerId) !== nextRoute || replaced)) {
-            this.retireRelayedRoute(peerId);
+            disconnectedRelayedPeers.push({ peerId, reason: "Federation route changed." });
             this.ptyService?.notifyPeerRerouted(peerId);
             newlyRoutedPeers.push(peerId);
           }
@@ -10053,7 +10054,7 @@ export class DesktopFederationRuntime {
           });
           this.ptyService?.notifyPeerDisconnected(peerId);
         }
-        this.disconnectRelayedPeer(peerId, peer.unavailableReason);
+        disconnectedRelayedPeers.push({ peerId, reason: peer.unavailableReason });
       }
       previousPeers.delete(peerId);
     }
@@ -10063,6 +10064,12 @@ export class DesktopFederationRuntime {
     if (nativeGrantsChanged) {
       this.application?.refreshNative();
       this.connectBridge.refresh();
+    }
+
+    // Disconnect relayed peers only after the complete directory snapshot is
+    // installed so invalidation listeners never observe a half-rebuilt map.
+    for (const { peerId, reason } of disconnectedRelayedPeers) {
+      this.disconnectRelayedPeer(peerId, reason);
     }
 
     // Publish only after the complete snapshot is installed. Status listeners
@@ -11091,7 +11098,16 @@ export class DesktopFederationRuntime {
   }
 
   private syncNativeWatches(peer: string, wanted: ReadonlySet<string>, control: boolean) {
-    const client = this.application?.client(peer);
+    let client: DesktopNativeClient | undefined;
+    try {
+      client = this.application?.client(peer);
+    } catch (error) {
+      if (error instanceof CommandError) {
+        this.clearNativeWatches(peer);
+        return;
+      }
+      throw error;
+    }
     if (!client || client.threadsVersion < 5) return;
     const watches = this.nativeWatches.get(peer) ?? new Map<OwnerEvent["interest"], {
       signal?: AbortSignal; suspend(): void;
@@ -11182,7 +11198,16 @@ export class DesktopFederationRuntime {
       this.desiredEventStreams.delete(sourceInstanceId);
       this.receivedEventStreams.delete(sourceInstanceId);
     }
-    const native = this.application?.client(sourceInstanceId);
+    let native: DesktopNativeClient | undefined;
+    try {
+      native = this.application?.client(sourceInstanceId);
+    } catch (error) {
+      if (error instanceof CommandError) {
+        this.clearNativeWatches(sourceInstanceId);
+        return;
+      }
+      throw error;
+    }
     if (native) {
       if (subscription.eventClasses.has("navigation")) this.sentNavigationSubscriptions.add(sourceInstanceId);
       this.syncNativeWatches(sourceInstanceId, subscription.eventClasses, false);

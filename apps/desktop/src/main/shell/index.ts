@@ -88,7 +88,12 @@ import {
   PWRAGENT_DOCUMENTATION_URL,
   PWRAGENT_HOMEPAGE_URL,
 } from "../../shared/app-metadata";
-import { WINDOW_OPEN_SETTINGS_CHANNEL, WINDOW_UNDO_THREAD_ACTION_CHANNEL } from "../../shared/ipc";
+import {
+  MAIN_PROCESS_ERROR_EVENT_CHANNEL,
+  WINDOW_OPEN_SETTINGS_CHANNEL,
+  WINDOW_UNDO_THREAD_ACTION_CHANNEL,
+} from "../../shared/ipc";
+import { MainProcessErrorReporter } from "./main-process-error-reporter";
 import {
   extractFederationPairingDeepLinkFromArgv,
   handleFederationPairingDeepLinkUrl,
@@ -452,6 +457,30 @@ function surfaceBootFailure(reason: string, error?: unknown): void {
 
 let bootErrorHandlersInstalled = false;
 
+const mainProcessErrorReporter = new MainProcessErrorReporter({
+  emit: (event) => {
+    for (const subscriber of subscribersForChannel(MAIN_PROCESS_ERROR_EVENT_CHANNEL)) {
+      try {
+        subscriber.send(MAIN_PROCESS_ERROR_EVENT_CHANNEL, event);
+      } catch {
+        // Ignore destroyed or unready windows while reporting process errors.
+      }
+    }
+  },
+});
+
+function safeLogMainProcessError(label: string, error: unknown): void {
+  try {
+    mainLog.error(label, {
+      bootCompleted: mainWindowEverShown,
+      error: error instanceof Error ? error.message : error,
+      ...(error instanceof Error && error.stack ? { stack: error.stack } : {}),
+    });
+  } catch {
+    // Logging itself can fail under ENOSPC; never throw from a process error handler.
+  }
+}
+
 function installBootErrorHandlers(): void {
   // Idempotent: bootstrapApp may run more than once across a process (notably
   // in unit tests), and we must not stack a new process listener each time.
@@ -459,20 +488,27 @@ function installBootErrorHandlers(): void {
     return;
   }
   bootErrorHandlersInstalled = true;
-  // We deliberately do NOT register an uncaughtException handler here: doing so
-  // would change Node/Electron's crash semantics for *post*-boot exceptions.
-  // This handler gives specific reporting for the common async-rejection case
-  // and ensures stray rejections are always logged (previously they produced no
-  // log line at all).
+  // Pre-boot failures surface the native startup-failure dialog so the
+  // operator is never left with a silent exit. Post-boot uncaught exceptions
+  // (including ENOSPC) route to a non-blocking local toast instead of
+  // Electron's blocking native error modal.
+  process.on("uncaughtException", (error) => {
+    safeLogMainProcessError("uncaught exception", error);
+    if (!mainWindowEverShown) {
+      lastBootError = error;
+      surfaceBootFailure("uncaughtException", error);
+      return;
+    }
+    mainProcessErrorReporter.report("uncaughtException", error);
+  });
   process.on("unhandledRejection", (reason) => {
-    mainLog.error("unhandled promise rejection", {
-      bootCompleted: mainWindowEverShown,
-      error: reason instanceof Error ? reason.message : reason,
-    });
+    safeLogMainProcessError("unhandled promise rejection", reason);
     if (!mainWindowEverShown) {
       lastBootError = reason;
       surfaceBootFailure("unhandledRejection", reason);
+      return;
     }
+    mainProcessErrorReporter.report("unhandledRejection", reason);
   });
 }
 

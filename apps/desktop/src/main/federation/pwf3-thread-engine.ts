@@ -2,7 +2,7 @@ import type { TranscriptSink } from "@pwragent/owner-core/owner-transcripts";
 import { randomUUID } from "node:crypto";
 import type { RenameThread } from "@pwragent/owner-core/owner-capabilities";
 import type { Dispatch, Receipt } from "@pwragent/shared/contracts/pwf3-registry";
-import type { NavigationQueueProjectionRequest, FederationNavigationPageRequest, NavigationSelectedDetailRequest } from "@pwragent/shared/contracts/navigation";
+import type { NavigationQueueProjectionRequest, FederationNavigationPageRequest, FederationNavigationPageResult, NavigationSelectedDetailRequest } from "@pwragent/shared/contracts/navigation";
 import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { Pwf3DesktopNavigation, type Reader } from "./pwf3-desktop-navigation";
 import type { FederationRpcRequestOptions } from "./federation-rpc";
@@ -27,7 +27,12 @@ export class Pwf3Engine implements FederationProtocolEngine {
     };
   }
 
-  constructor(private readonly client: { dispatch?(command: RenameCommand): Promise<Receipt>; peer?: string; navigation?: Reader },
+  constructor(private readonly client: {
+    dispatch?(command: RenameCommand): Promise<Receipt>;
+    peer?: string;
+    navigation?: Reader;
+    workspacePage?(request: FederationNavigationPageRequest, options?: FederationRpcRequestOptions): Promise<FederationNavigationPageResult>;
+  },
     private readonly defaultPageSize = 50, private readonly turnPort?: TurnEngine,
     private readonly historyPort?: HistoryEngine) {}
 
@@ -43,8 +48,12 @@ export class Pwf3Engine implements FederationProtocolEngine {
 
   async sidebar(request: FederationNavigationPageRequest, options?: FederationRpcRequestOptions) {
     const { peer, navigation } = this.client;
-    if (!navigation || !peer) throw Object.assign(new Error("Sidebar unavailable"), { code: WireErrorCode.ERR_UPGRADE_REQUIRED });
-    return new Pwf3DesktopNavigation(navigation, peer, options).page({ ...request, pageSize: request.pageSize ?? this.defaultPageSize });
+    if (request.query.kind === "lens") {
+      if (!navigation || !peer) throw Object.assign(new Error("Sidebar unavailable"), { code: WireErrorCode.ERR_UPGRADE_REQUIRED });
+      return new Pwf3DesktopNavigation(navigation, peer, options).page({ ...request, pageSize: request.pageSize ?? this.defaultPageSize });
+    }
+    if (!this.client.workspacePage) throw Object.assign(new Error("Sidebar unavailable"), { code: WireErrorCode.ERR_UPGRADE_REQUIRED });
+    return this.client.workspacePage(request, options);
   }
 
   async queue(request: NavigationQueueProjectionRequest, options?: FederationRpcRequestOptions) {

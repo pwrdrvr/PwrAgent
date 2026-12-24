@@ -375,6 +375,7 @@ import {
   HEAP_SNAPSHOT_SECRET_WARNING,
 } from "../../shared/heap-snapshot";
 import { useHotCpuProfileNotices } from "./features/notifications/useHotCpuProfileNotices";
+import { useMainProcessErrorNotices } from "./features/notifications/main-process-error-notice";
 import type { BundledGitLfsAdvisoryEvent } from "../../shared/bundled-git-lfs";
 import {
   githubPrAccessTargetKey,
@@ -1636,6 +1637,7 @@ function DesktopAppShell(props: {
     }, [desktopApi, showPrAutoDispatchBudgetNotice]);
 
     useHotCpuProfileNotices(desktopApi, dispatchAppNotice);
+    useMainProcessErrorNotices(desktopApi, dispatchAppNotice);
 
     // On-demand heap snapshots. The capture (and its countdown) run in main, so
     // the result can land here even if Settings was closed to stage the scenario.
