@@ -306,6 +306,41 @@ describe("resolveLandedPullRequest", () => {
     })).toBe(merged);
   });
 
+  it("does not treat a different named branch as landed by another branch's merged PR, while detached HEAD still matches by SHA", () => {
+    fc.assert(fc.property(
+      shaArb,
+      branchArb,
+      branchArb,
+      (headSha, prBranch, checkoutBranch) => {
+        fc.pre(prBranch !== checkoutBranch);
+        const merged = makePr({
+          number: 53,
+          headRefName: prBranch,
+          headSha,
+          commitShas: [headSha],
+        });
+        const gitWorkingState = {
+          headCommit: headSha,
+          baseAheadCommitCount: 3,
+          unpushedCommits: 3,
+          baseRepository: "github.com/pwrdrvr/dormer",
+        };
+        // Different named branch at the same commit must not be suppressed.
+        expect(resolveLandedPullRequest({
+          prs: [merged],
+          gitWorkingState,
+          branch: checkoutBranch,
+        })).toBeUndefined();
+        // Detached HEAD still resolves by exact commit SHA.
+        expect(resolveLandedPullRequest({
+          prs: [merged],
+          gitWorkingState,
+          branch: "HEAD",
+        })).toBe(merged);
+      },
+    ), { numRuns: 40 });
+  });
+
   it("keeps navigation git filter kinds and counts in sync for landed merged PRs", () => {
     const headSha = "a".repeat(40);
     const pr = makePr({ number: 7, headRefName: "feat/squashed", headSha });

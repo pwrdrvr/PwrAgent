@@ -150,8 +150,13 @@ export function resolveLandedPullRequest(
     if (!isMergedPullRequest(pr)) continue;
     const prBaseBranch = normalizeBranchName(pr.baseRefName);
     const prHeadBranch = normalizeBranchName(pr.headRefName);
-    // After a fast-forward merge, the base branch itself points at `pr.headSha`.
-    // Checking out the base branch must not label it as the merged feature PR.
+    // When both the checkout's named branch and the merged PR's head branch
+    // are known, they must agree (detached HEAD normalizes `branch` to
+    // undefined and still matches by commit SHA). Also reject matching a PR's
+    // base branch after a fast-forward merge when `headRefName` is absent.
+    if (branch && prHeadBranch && prHeadBranch !== branch) {
+      continue;
+    }
     if (branch && prBaseBranch && prBaseBranch === branch && prHeadBranch !== branch) {
       continue;
     }

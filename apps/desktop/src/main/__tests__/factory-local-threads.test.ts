@@ -795,4 +795,20 @@ it("excludes clean idle squash-merged local and remote threads from Factory item
     }, [PROJECT_KEY]);
     expect(items).toEqual([]);
   }
+
+  // Local checkouts must still observe a newer live HEAD even when cached
+  // `gitWorkingState.headCommit` still matches the merged PR.
+  const revisedItems = await collectFactoryLocalItems({
+    listThreads: () => [localMerged],
+    hasActiveTurn: () => false,
+    isLiveReviewRunning: () => false,
+    iterateThreadReviews: () => [],
+    readWorkflowRun: () => undefined,
+    readWorkflowLibrary: () => ({ workflows: [], snippets: [], assignments: { [PROJECT_KEY]: { workflowId: "pr-early" } } }),
+    readProjectAutopilotMode: () => "semi_auto",
+    projectLabel: () => "Fixture",
+    readHeadOid: () => HEAD_B,
+  }, [PROJECT_KEY]);
+  expect(revisedItems).toHaveLength(1);
+  expect(revisedItems[0]?.headOid).toBe(HEAD_B);
 });

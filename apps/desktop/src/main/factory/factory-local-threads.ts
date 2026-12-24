@@ -875,7 +875,10 @@ export async function collectFactoryLocalItems(
       || primaryDir?.gitBranch?.trim()
       || thread.gitBranch?.trim()
       || undefined;
-    const prelimLanded = Boolean(thread.gitWorkingState && resolveLandedPullRequest({
+    // Only filter remote threads from cached `gitWorkingState` here. Local
+    // checkouts read live HEAD/branch/status below, so a stale cached
+    // `headCommit` must not hide newly committed or dirtied local work.
+    const prelimLanded = isRemote && Boolean(thread.gitWorkingState && resolveLandedPullRequest({
       prs: attached,
       gitWorkingState: thread.gitWorkingState,
       branch: prelimBranch,
