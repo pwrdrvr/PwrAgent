@@ -643,6 +643,7 @@
 .persona-delegations .persona-task-toggle,
 .persona-task-line {
   display: flex;
+  flex-wrap: nowrap;
   min-width: 0;
   min-height: 28px;
   flex: 1;
@@ -726,6 +727,15 @@
   .persona-task-chevron {
     transition: none;
   }
+}
+
+.persona-history {
+  margin-block: 8px;
+}
+
+.persona-history .persona-disclosure {
+  font-size: 13px;
+  font-weight: var(--font-weight-medium);
 }
 
 .persona-history__list {

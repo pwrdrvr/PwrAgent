@@ -36370,8 +36370,7 @@ ol.connect-grants { padding-left: 36px; margin: 0; }
 /* The shadow is on the deck, not the card, so the slivers of the cards
    behind sit inside it rather than under the card's own shadow. */
 .thread-todo-stack > .thread-todo-stack__deck {
-  /* Its body gives way first, down to a title and an action. */
-  min-height: 128px;
+  min-height: 0;
   flex: 0 1 auto;
 }
 
@@ -36384,6 +36383,12 @@ ol.connect-grants { padding-left: 36px; margin: 0; }
 
 .thread-todo-stack__card {
   flex: 0 1 auto;
+}
+
+/* The body gives way first. When not even the title and action fit, the whole
+   card scrolls. */
+.thread-todo-stack .thread-todo-card {
+  overflow-y: auto;
 }
 
 .thread-todo-stack .thread-todo-card > :not(.thread-todo-card__body) {

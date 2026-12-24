@@ -39,17 +39,23 @@ async function refuseRemainder(rounds: { approve: number; confirm: number }[]) {
     await f.operator.decide({ action: "deny", id: p.id, version: p.version });
     const [current] = await f.operator.list();
     expect(new Set(current.applied?.grants)).toEqual(kept);
+    const versions = Array.from({ length: current.version }, (_, i) => i + 1);
+    const readable = async (requester: ReturnType<typeof createSetupProposalService>["requester"]) =>
+      Promise.all(versions.map((version) => requester.status(caller, current.id, version).then((past) => past, () => null)));
+    const history = await readable(f.requester);
 
     // Before 1.6.36 no version carried its applied changes. Nothing else about the record differs.
     db.raw.prepare("UPDATE setup_proposals SET payload = json_remove(payload, '$.proposal.applied')").run();
     db.raw.prepare("UPDATE setup_result_history SET payload = json_remove(payload, '$.applied')").run();
     const stored = db.raw.prepare("SELECT payload FROM setup_proposals").pluck().all();
     // A service that starts over these records, as after an update.
-    const { operator } = createSetupProposalService(f.ports);
+    const { operator, requester } = createSetupProposalService(f.ports);
     const archive = vi.spyOn(store, "history");
     for (let read = 0; read < 3; read++) expect(await operator.list()).toEqual([current]);
     // The archive can hold every version of a long request. Listing again must not read it again.
     expect(archive).toHaveBeenCalledTimes(rounds.length ? 1 : 0);
+    // The Agent that asked reads the same history as the operator, version by version.
+    expect(await readable(requester)).toEqual(history);
     // Reading a legacy receipt corrects what is shown, never the record.
     expect(db.raw.prepare("SELECT payload FROM setup_proposals").pluck().all()).toEqual(stored);
   } finally {

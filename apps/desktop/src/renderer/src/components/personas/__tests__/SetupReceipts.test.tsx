@@ -88,6 +88,14 @@ it("tells a refusal of what was left from an earlier approval", async () => {
   expect(screen.getByRole("article")).toHaveTextContent("Not this week · The 4 changes");
 });
 
+it("does not say nothing was applied when an expired request kept earlier changes", async () => {
+  owner([{ ...blocked, status: "expired" }]);
+  render(<ThreadSetup origin={origin} />);
+  const card = await screen.findByRole("article", { name: "Setup proposal" });
+  expect(card).toHaveTextContent("The 4 changes you approved earlier were kept.");
+  expect(card).not.toHaveTextContent("Nothing was applied.");
+});
+
 it("mounts an already denied request collapsed, and opening or closing it decides nothing", async () => {
   const { decide } = owner([denied]);
   render(<ThreadSetup origin={origin} />);

@@ -53,6 +53,28 @@ test("a long to-do card never covers the receipts under the transcript", async (
   await expect(page.getByRole("article", { name: "Setup proposal" })).toHaveCount(0);
 });
 
+// 200% zoom, a long draft and the delegations list each leave the transcript almost no height.
+test("receipt controls stay reachable when the transcript is nearly gone", async ({ page }) => {
+  for (const [width, height, reply] of [[1200, 340, 66], [1200, 450, 150], [720, 450, 150], [720, 400, 66]] as const) {
+    await page.setViewportSize({ width, height });
+    await page.goto("/thread-receipts.html?scenario=delegations&todo");
+    await page.getByRole("textbox", { name: "Reply" }).evaluate((node, px) => { node.style.height = `${px}px`; }, reply);
+    const card = page.getByRole("article", { name: "Setup proposal" });
+    const deck = page.locator(".thread-todo-card");
+    await expect(card).toBeVisible();
+    await expect.poll(async () => {
+      const [above, below] = [await deck.boundingBox(), await card.boundingBox()];
+      return above!.y + above!.height - below!.y;
+    }, { message: `${width}x${height}` }).toBeLessThanOrEqual(1);
+    await shoot(page, `short-${width}x${height}`);
+    await card.getByRole("button", { name: "Details" }).click({ trial: true, timeout: 2_000 });
+    await card.getByRole("button", { name: "Dismiss setup proposal" }).click({ trial: true, timeout: 2_000 });
+    // What no longer fits can still be scrolled to.
+    await deck.getByRole("button", { name: "Start thread", exact: true }).scrollIntoViewIfNeeded();
+    await expect(deck.getByRole("button", { name: "Start thread", exact: true })).toBeInViewport();
+  }
+});
+
 test("a settled setup takes one line, says what was kept, and covers the Agent it created", async ({ page }) => {
   await page.goto("/thread-receipts.html?details");
   const card = page.getByRole("article", { name: "Setup proposal" });
@@ -101,6 +123,14 @@ test("delegations stay compact, and work that needs a look is never swept away",
       await shoot(page, `delegations-${theme}-${width}`);
     }
   }
+  // 200% zoom on a small window. A title shortens before its row grows.
+  for (const width of [400, 500]) {
+    await page.setViewportSize({ width, height: 900 });
+    for (const toggle of await list.locator(".persona-task-toggle").all()) {
+      expect((await toggle.boundingBox())!.height, String(width)).toBeLessThanOrEqual(30);
+    }
+  }
+  await page.setViewportSize({ width: 1200, height: 900 });
   await list.getByRole("button", { name: "Dismiss finished" }).press("Enter");
   await expect(list.locator("[data-delegation-row]")).toHaveCount(2);
   await expect(list).toContainText("Draft the announcement");

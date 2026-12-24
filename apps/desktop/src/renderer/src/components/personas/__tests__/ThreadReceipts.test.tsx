@@ -156,3 +156,27 @@ it("does not carry a request to focus dismissed work over to the next delegation
   expect(rows()).toHaveLength(1);
   expect(screen.getByLabelText("Reply")).toHaveFocus();
 });
+
+it("answers a request to focus delegations once, and leaves later dismissals to their own focus", async () => {
+  profile([task("one"), task("two"), task("three")]);
+  render(<ThreadDelegations origin={origin} />);
+  await screen.findByRole("region", { name: "Delegations" });
+  act(() => notifyDelegationsFocus("codex:origin"));
+  const heading = screen.getByRole("heading", { name: "Delegations" });
+  expect(heading).toHaveFocus();
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss one" }));
+  expect(screen.getByRole("button", { name: "Dismiss two" })).toHaveFocus();
+  act(() => notifyDelegationsFocus("codex:origin"));
+  expect(heading).toHaveFocus();
+});
+
+it("drops a request to focus delegations that were all dismissed", async () => {
+  const set = profile([task("one")]);
+  render(<><textarea aria-label="Reply" /><ThreadDelegations origin={origin} /></>);
+  fireEvent.click(await screen.findByRole("button", { name: "Dismiss one" }));
+  act(() => notifyDelegationsFocus("codex:origin"));
+  screen.getByLabelText("Reply").focus();
+  await set([task("one"), task("two", { status: "running" })]);
+  expect(rows()).toHaveLength(1);
+  expect(screen.getByLabelText("Reply")).toHaveFocus();
+});

@@ -10,7 +10,8 @@ import { useSetupProposals } from "../../lib/useSetupProposals";
 import { Select } from "../Select";
 import { DISMISS_TOOLTIP } from "./dismissed-receipts";
 import {
-  delegationNeedsLook, delegationReceiptKey, delegationSettled, isSetupAgentRecord, threadDelegations, useDismissedDelegations,
+  delegationDismissed, delegationNeedsLook, delegationReceiptKey, delegationSettled, isSetupAgentRecord, threadDelegations,
+  useDismissedDelegations,
 } from "./delegation-receipts";
 import { PersonaWarning, projectIndex } from "./PersonaLabels";
 import {
@@ -495,23 +496,34 @@ export function ThreadDelegations({
       ? threadSetupHistory(proposals, { backend: origin.backend, threadId: origin.threadId }).length > 0
       : setupLoading;
     const tasks = all.filter((task) => !(covered && isSetupAgentRecord(task))
-      && !(delegationSettled(task) && dismissed.has(delegationReceiptKey(task))));
+      && !(delegationSettled(task) && delegationDismissed(task, dismissed)));
     return { tasks, finished: tasks.filter((task) => delegationSettled(task) && !delegationNeedsLook(task)) };
   }, [all, dismissed, origin.backend, origin.threadId, proposals, setupLoading]);
 
   const announcement = useTaskStatusAnnouncement(all);
   const effectiveFocusNonce = (focusNonce ?? 0) + eventFocusNonce;
 
+  // One request moves focus once. Later changes to the list must not repeat it.
+  const focusRequest = useRef({ nonce: 0, waiting: false });
+
   useEffect(() => {
-    if (!effectiveFocusNonce || !directory) return;
+    const request = focusRequest.current;
+    if (effectiveFocusNonce > request.nonce) request.waiting = true;
+    request.nonce = effectiveFocusNonce;
+    if (!request.waiting || !directory) return;
     if (pendingDelegationsFocusKey === originKey) {
       pendingDelegationsFocusKey = undefined;
     }
-    if (tasks.length === 0) return;
+    if (tasks.length === 0) {
+      // Everything was dismissed. The next delegation is not what was asked for.
+      if (all.length > 0 && (proposals || !setupLoading)) request.waiting = false;
+      return;
+    }
+    request.waiting = false;
     cardRef.current?.scrollIntoView?.({ block: "nearest" });
     headingRef.current?.focus();
     onFocusHandled?.();
-  }, [effectiveFocusNonce, originKey, directory, tasks.length, onFocusHandled]);
+  }, [all.length, effectiveFocusNonce, originKey, directory, proposals, setupLoading, tasks.length, onFocusHandled]);
 
   useLayoutEffect(() => {
     const index = dismissedRow.current;

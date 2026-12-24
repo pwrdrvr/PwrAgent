@@ -153,7 +153,7 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, onOp
   const summary = [
     status === "denied" && operatorReason,
     status === "denied" && !proposal.dismissedFrom && !readback.length && !kept && "No changes made.",
-    status === "expired" && !proposal.approvedGrants.length && "Nothing was applied.",
+    status === "expired" && !proposal.approvedGrants.length && !kept && "Nothing was applied.",
     status === "stale" && "Settings changed since this was proposed.",
     (status === "applied" || status === "partial") && "Approved changes are in effect.",
     status === "partial" && remaining.length > 0 && "Some settings weren’t applied.",

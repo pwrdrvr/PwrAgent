@@ -543,7 +543,7 @@ test("dismiss a legacy refusal under an open to-do card for good, and find it ag
     await history.getByRole("button", { name: /Setup and delegations/ }).click();
     await expect(history.getByRole("listitem")).toHaveCount(2);
     await expect(history.getByRole("button", { name: "Open worker: Setup Agent" })).toBeEnabled();
-    if (capture) await window.screenshot({ path: path.join(capture, "legacy-history.png") });
+    if (capture) await window.screenshot({ path: path.join(capture, "legacy-history.png"), animations: "disabled" });
     await history.getByRole("button", { name: /^Show in thread: Setup/ }).click();
     await expect(card).toContainText("The 4 changes you approved earlier were kept.");
     // Hiding and showing stay in this window.

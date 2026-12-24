@@ -195,15 +195,20 @@ export function createSetupProposalService(ports: SetupPorts): {
    * Versions saved before 1.6.36 did not carry earlier applied changes forward, so only their archive
    * has them. Without it, refusing what is left reads as if nothing was ever saved. Reads only.
    */
+  function appliedBefore({ id, version }: SetupProposal): SetupAppliedChanges | undefined {
+    let applied: SetupAppliedChanges | undefined;
+    for (const past of store.history?.(id) ?? []) {
+      if (past.version < version) applied = appliedChanges({ ...past, applied: past.applied ?? applied });
+    }
+    return applied;
+  }
+
   function withApplied(record: SetupRecord): SetupRecord {
     const { proposal: p } = record;
     if (p.applied || p.version === 1) return record;
     let found = recovered.get(p.id);
     if (found?.version !== p.version) {
-      found = { version: p.version };
-      for (const past of store.history?.(p.id) ?? []) {
-        if (past.version < p.version) found.applied = appliedChanges({ ...past, applied: past.applied ?? found.applied });
-      }
+      found = { version: p.version, applied: appliedBefore(p) };
       recovered.set(p.id, found);
     }
     return found.applied ? { ...record, proposal: { ...p, applied: structuredClone(found.applied) } } : record;
@@ -508,7 +513,8 @@ export function createSetupProposalService(ports: SetupPorts): {
           const result = store.historical?.(id, version);
           if (!result || !same(result.origin, record.proposal.origin)
             || result.plan.instanceId !== record.proposal.plan.instanceId) throw new Error("Unknown setup proposal version.");
-          return result;
+          const applied = result.applied ?? appliedBefore(result);
+          return applied ? { ...result, applied } : result;
         }
         return open(record.proposal) && expired(record.proposal) ? { ...record.proposal, status: "expired" } : record.proposal;
       },

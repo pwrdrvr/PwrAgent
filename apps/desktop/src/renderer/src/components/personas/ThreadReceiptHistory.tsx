@@ -4,7 +4,7 @@ import type { PersonaTaskSummary } from "@pwragent/shared/persona-directory";
 import { ChevronRightIcon } from "../../icons";
 import { useSetupProposals } from "../../lib/useSetupProposals";
 import {
-  delegationReceiptKey, delegationSettled, isSetupAgentRecord, threadDelegations, useDismissedDelegations,
+  delegationDismissed, delegationReceiptKey, delegationSettled, isSetupAgentRecord, threadDelegations, useDismissedDelegations,
 } from "./delegation-receipts";
 import { firstLine, taskStatusLabel } from "./RoleTasks";
 import {
@@ -59,7 +59,7 @@ export function ThreadReceiptHistory({ origin, tasks, onOpenWorker }: {
     }),
     ...threadDelegations(tasks ?? [], origin).filter(delegationSettled).map((task): HistoryRow => {
       const key = delegationReceiptKey(task);
-      const shown = !delegations.dismissed.has(key);
+      const shown = !delegationDismissed(task, delegations.dismissed);
       const created = isSetupAgentRecord(task);
       return {
         id: "task:" + task.id, title: firstLine(task.title), status: created ? "Created" : taskStatusLabel(task.status),

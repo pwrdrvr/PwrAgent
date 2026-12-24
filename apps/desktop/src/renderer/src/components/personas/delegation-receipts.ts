@@ -18,10 +18,20 @@ export function delegationNeedsLook(task: PersonaTaskSummary): boolean {
  * Names one displayed result. The worker's turn identifies it when known: an
  * older dispatch leaves the owner's list before the record of the same turn.
  */
-export function delegationReceiptKey(task: PersonaTaskSummary): string {
-  const { child, deliveryState } = task;
-  return receiptKey(child?.turnId ? JSON.stringify([child.backend, child.threadId, child.turnId]) : task.id,
-    task.status, deliveryState === "failed" || deliveryState === "uncertain" ? deliveryState : null);
+export function delegationReceiptKey({ id, child, status, deliveryState }: PersonaTaskSummary): string {
+  return receiptKey(child?.turnId ? JSON.stringify([child.backend, child.threadId, child.turnId]) : id,
+    status === "completed", deliveryState === "failed" || deliveryState === "uncertain" ? deliveryState : null);
+}
+
+/**
+ * The turn's own record keeps no delivery state and has its own word for a
+ * failure, so a result dismissed with a problem stays dismissed without one.
+ */
+export function delegationDismissed(task: PersonaTaskSummary, dismissed: ReadonlySet<string>): boolean {
+  return dismissed.has(delegationReceiptKey(task))
+    || task.deliveryState !== "failed" && task.deliveryState !== "uncertain"
+      && (["failed", "uncertain"] as const).some((deliveryState) =>
+        dismissed.has(delegationReceiptKey({ ...task, deliveryState })));
 }
 
 /** Written when an approved setup creates its Agent. It records the thread, not a task that ran. */

@@ -2,7 +2,7 @@ import fc from "fast-check";
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, expect, it } from "vitest";
 import type { PersonaTaskSummary } from "@pwragent/shared/persona-directory";
-import { delegationNeedsLook, delegationReceiptKey, delegationSettled } from "../delegation-receipts";
+import { delegationDismissed, delegationNeedsLook, delegationReceiptKey, delegationSettled } from "../delegation-receipts";
 import { receiptKey, useDismissedReceipts } from "../dismissed-receipts";
 
 afterEach(() => {
@@ -34,11 +34,22 @@ it("lets go only of work that ended and whose result has nowhere left to go", ()
 
 it("shows a dismissed result again only if it ends differently or loses its delivery", () => {
   fc.assert(fc.property(task, task, (before, after) => {
-    const shown = ({ status, deliveryState }: PersonaTaskSummary) =>
-      [status, deliveryState === "failed" || deliveryState === "uncertain" ? deliveryState : ""].join();
-    expect(delegationReceiptKey(before) === delegationReceiptKey(after)).toBe(shown(before) === shown(after));
-    // The same turn is listed under its worker once its dispatch is no longer recent.
-    expect(delegationReceiptKey({ ...before, id: "edge" })).toBe(delegationReceiptKey(before));
+    const dismissed = new Set([delegationReceiptKey(before)]);
+    const trouble = ({ deliveryState }: PersonaTaskSummary) =>
+      deliveryState === "failed" || deliveryState === "uncertain" ? deliveryState : undefined;
+    const news = (before.status === "completed") !== (after.status === "completed")
+      || Boolean(trouble(after)) && trouble(after) !== trouble(before);
+    expect(delegationDismissed(after, dismissed)).toBe(!news);
+  }), { numRuns: 100 });
+});
+
+// The record of the turn outlives its dispatch in the owner's list. It has its
+// own id, no delivery state, and "timeout" where the dispatch says "failed".
+it("keeps a result dismissed once only the record of its turn is listed", () => {
+  fc.assert(fc.property(task, (item) => {
+    const status = item.status === "failed" ? "timeout" : item.status;
+    const record: PersonaTaskSummary = { ...item, id: "edge", status, deliveryState: undefined };
+    expect(delegationDismissed(record, new Set([delegationReceiptKey(item)]))).toBe(true);
   }), { numRuns: 100 });
 });
 
