@@ -24,6 +24,7 @@ import type {
   SDKResultMessage, SDKUserMessage, SlashCommand, UserPromptSubmitHookInput,
 } from "@anthropic-ai/claude-agent-sdk";
 import { loadClaudeAgentSdk } from "./claude-sdk";
+import { AGENT_CLI_ENV } from "../child-process-env";
 import type { OwnedAgentToolMcpRegistration } from "../agent-tools/agent-tool-mcp-server";
 import { resolveHostSpawnEnv } from "../host-spawn-env";
 import { hasInlineReasoningBodyText } from "@pwragent/shared/codex-protocol-items";
@@ -2188,6 +2189,7 @@ export class ClaudeBackend {
         ...(claudeEnvFile ? { CLAUDE_ENV_FILE: claudeEnvFile.filePath } : {}),
         PWRAGENT_BACKEND: "claude",
         PWRAGENT_THREAD_ID: threadId,
+        [AGENT_CLI_ENV]: "claude",
       }, { contextWindow: config.contextWindow }), overlay);
       if (overlay?.hasSecrets) current.redactSecrets = (text) => overlay.redact(text);
       controller.signal.throwIfAborted();

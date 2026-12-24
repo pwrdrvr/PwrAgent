@@ -73,6 +73,19 @@ public static partial class PwrAgentWindowsJobRunner
                 return 127;
             }
         }
+        if (arguments.Length > 0 && (arguments[0] == "--thread-servers" || arguments[0] == "--end-process")
+            && Environment.GetEnvironmentVariable("PWRAGENT_JOB_WRAPPER_EXECUTABLE") == null)
+        {
+            try
+            {
+                return arguments[0] == "--end-process" ? EndProcess(arguments) : ListThreadServers(arguments);
+            }
+            catch (Exception exception)
+            {
+                Console.Error.WriteLine("PwrAgent could not " + (arguments[0] == "--end-process" ? "end the server: " : "list servers: ") + exception.Message);
+                return 127;
+            }
+        }
         string status = null;
         long startedAt = 0;
         bool invokingJob = false;

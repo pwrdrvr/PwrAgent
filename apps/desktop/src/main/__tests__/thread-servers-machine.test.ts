@@ -1,33 +1,84 @@
-import { spawn, type ChildProcess } from "node:child_process";
-import { once } from "node:events";
-import { afterEach, describe, expect, it } from "vitest";
-import { threadProcessEnv } from "../child-process-env";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { AGENT_CLI_ENV, threadProcessEnv } from "../child-process-env";
 import { ThreadServers } from "../federation/thread-servers";
+import { isProcessIdAlive } from "../process-tree";
+import { windowsJobLauncherPath } from "../windows-job-launcher-path";
+import { resolveWindowsBashShell } from "../windows-shell";
 
-describe.skipIf(process.platform === "win32")("on this machine", () => {
-  const children: ChildProcess[] = [];
-  afterEach(() => { for (const child of children.splice(0)) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); });
+const windows = process.platform === "win32";
 
-  async function serve(owner: { backend: string; threadId: string }): Promise<{ child: ChildProcess; port: number }> {
-    const child = spawn(process.execPath, ["-e",
-      "const s=require('net').createServer().listen(0,'127.0.0.1',()=>console.log(s.address().port));setTimeout(()=>process.exit(),20000)"],
-    { detached: true, stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, ...threadProcessEnv(owner) } });
-    children.push(child);
-    const [data] = await once(child.stdout!, "data") as [Buffer];
-    return { child, port: Number(data.toString()) };
+describe("on this machine", () => {
+  const cleanups: (() => unknown)[] = [];
+  afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+  // Another test's servers never share these threads.
+  const thread = (backend: "codex" | "claude", name: string) => ({ backend, threadId: `servers-${name}-${process.pid}` });
+
+  /** A real server. `inBackground` leaves it running after the shell that started it. */
+  async function serve(env: Record<string, string>, inBackground = false): Promise<{ pid: number; port: number; child: number }> {
+    const directory = await mkdtemp(path.join(tmpdir(), "thread-servers-"));
+    cleanups.push(() => rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+    await writeFile(path.join(directory, "server.cjs"), `
+      const server = require("net").createServer().listen(0, "127.0.0.1", () => {
+        const child = require("child_process").spawn(process.execPath, ["-e", "setTimeout(() => {}, 20000)"], { stdio: "ignore", windowsHide: true });
+        require("fs").writeFileSync("ready.tmp", JSON.stringify({ pid: process.pid, port: server.address().port, child: child.pid }));
+        require("fs").renameSync("ready.tmp", "ready");
+      });
+      setTimeout(() => process.exit(), 20000);`);
+    const [file, args] = inBackground
+      ? [windows ? resolveWindowsBashShell() : "/bin/bash", ["-c", "\"$SERVER_NODE\" server.cjs > /dev/null 2>&1 &"]]
+      : [process.execPath, ["server.cjs"]];
+    const child: ChildProcess = spawn(file, args, {
+      cwd: directory, detached: !windows, stdio: "ignore", windowsHide: true,
+      env: { ...process.env, SERVER_NODE: process.execPath, ...env },
+    });
+    if (inBackground) await new Promise((resolve) => { child.once("close", resolve); });
+    const ready = await vi.waitFor(async () =>
+      JSON.parse(await readFile(path.join(directory, "ready"), "utf8")) as { pid: number; port: number; child: number }, { timeout: 4000 });
+    for (const pid of [ready.pid, ready.child]) cleanups.push(() => { try { process.kill(pid, "SIGKILL"); } catch { /* It has exited. */ } });
+    return ready;
   }
 
   it("finds a real server through its environment and stops only that one", async () => {
-    const mine = { backend: "codex" as const, threadId: `servers-${process.pid}` };
-    const theirs = { backend: "claude" as const, threadId: `servers-${process.pid}` };
-    const [first, second] = await Promise.all([serve(mine), serve(theirs)]);
+    const mine = thread("codex", "stop"), theirs = thread("claude", "stop");
+    const [first, second] = await Promise.all([serve(threadProcessEnv(mine)), serve(threadProcessEnv(theirs))]);
     const servers = new ThreadServers();
     const [server, ...rest] = await servers.list(mine);
     expect([server?.port, rest]).toEqual([first.port, []]);
     expect(server!.command).toMatch(/node/iu);
     await servers.stop(mine, server!.serverId, first.port);
-    expect(first.child.signalCode).toBe("SIGTERM");
+    expect([isProcessIdAlive(first.pid), isProcessIdAlive(second.pid)]).toEqual([false, true]);
     await expect(servers.list(mine)).resolves.toEqual([]);
     expect((await servers.list(theirs)).map(({ port }) => port)).toEqual([second.port]);
+  });
+
+  it("finds a server whose shell has exited", async () => {
+    const owner = thread("codex", "background");
+    const { port } = await serve(threadProcessEnv(owner), true);
+    expect((await new ThreadServers().list(owner)).map((server) => server.port)).toEqual([port]);
+  });
+
+  it.runIf(windows)("ends a process by the time it started, with what it started", async () => {
+    const owner = thread("codex", "end");
+    const { pid, child } = await serve(threadProcessEnv(owner));
+    const end = (started: string) => spawnSync(windowsJobLauncherPath()!, ["--end-process", String(pid), started], { encoding: "utf8", windowsHide: true });
+    expect([end("1").status, isProcessIdAlive(pid), isProcessIdAlive(child)]).toEqual([0, true, true]);
+    const [server] = await new ThreadServers().list(owner);
+    const started = server!.serverId.split(":")[1]!;
+    expect(end(started).status).toBe(0);
+    // Windows leaves a child running when its parent ends, and that child can hold the port.
+    await vi.waitFor(() => { expect([isProcessIdAlive(pid), isProcessIdAlive(child)]).toEqual([false, false]); }, { timeout: 4000 });
+    // Ending one that has exited is not an error.
+    expect(end(started)).toMatchObject({ status: 0, stderr: "" });
+  });
+
+  it.runIf(windows)("lists what Claude ran, and neither Claude nor its MCP servers", async () => {
+    const owner = thread("claude", "agent");
+    const cli = { ...threadProcessEnv(owner), [AGENT_CLI_ENV]: "claude", CLAUDE_CODE_CHILD_SESSION: "" };
+    const [command] = await Promise.all([serve({ ...cli, CLAUDE_CODE_CHILD_SESSION: "1" }), serve(cli)]);
+    expect((await new ThreadServers().list(owner)).map((server) => server.port)).toEqual([command.port]);
   });
 });

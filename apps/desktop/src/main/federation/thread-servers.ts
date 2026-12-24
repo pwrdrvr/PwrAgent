@@ -3,8 +3,10 @@ import { readdir, readFile, readlink } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { ServiceThread, ThreadServer } from "@pwragent/shared/contracts/federation-services";
+import { AGENT_CLI_ENV, buildPwrAgentChildProcessEnv } from "../child-process-env";
 import { getMainLogger } from "../log";
 import { isProcessIdAlive } from "../process-tree";
+import { windowsJobLauncherPath } from "../windows-job-launcher-path";
 import { SERVICE_MIN_PORT } from "./federation-service-links";
 
 const log = getMainLogger("pwragent:thread-servers");
@@ -17,15 +19,21 @@ const PROBE_MAX_BYTES = 32 * 1024 * 1024;
 const STOP_WAIT_MS = 5000;
 const MAX_ANCESTORS = 32;
 
-export type Listener = { pid: number; port: number; command: string };
+/** `started` is set where the list of listeners already tells it: Windows. */
+export type Listener = { pid: number; port: number; command: string; started?: string };
 /** `marks` holds the threads a process's environment names, as `backend:threadId`. */
 export type ProcessRow = { pid: number; ppid: number; pgid: number; started: string; marks: readonly string[] };
 export type ServerProbe = {
-  /** TCP listeners that loopback reaches. */
+  /** TCP listeners that loopback reaches. A scan asks for these first. */
   listeners(): Promise<Listener[]>;
   processes(): Promise<Map<number, ProcessRow>>;
+  /**
+   * Ends the process with this ID only if it began at `started`. Without it, a
+   * signal goes to whatever holds the ID just after the scan that proved it.
+   */
+  end?(pid: number, started: string): Promise<void>;
 };
-type FoundServer = ThreadServer & { pid: number; marks: readonly string[] };
+type FoundServer = ThreadServer & { pid: number; started: string; marks: readonly string[] };
 
 const threadMark = ({ backend, threadId }: ServiceThread): string => `${backend}:${threadId}`;
 
@@ -159,10 +167,66 @@ function linuxProbe(): ServerProbe {
   };
 }
 
-/** Undefined where a process's environment cannot be read: Windows. */
+const WINDOWS_VARIABLES = ["PWRAGENT_BACKEND", "PWRAGENT_THREAD_ID", "CODEX_THREAD_ID", AGENT_CLI_ENV, "CLAUDE_CODE_CHILD_SESSION"];
+
+/**
+ * The helper's `L` lines (listener: pid, port) and `P` lines (process: pid,
+ * start time, command, then the variables above that it has).
+ */
+export function parseWindowsServers(output: string): { listeners: Listener[]; processes: Map<number, ProcessRow> } {
+  const ports: { pid: number; port: number }[] = [];
+  const known = new Map<number, { command: string; started: string }>();
+  const processes = new Map<number, ProcessRow>();
+  for (const line of output.split("\n")) {
+    const [kind, id, value, command = "", ...variables] = line.split("\t");
+    const pid = Number(id);
+    if (kind === "L") ports.push({ pid, port: Number(value) });
+    if (kind !== "P" || !value) continue;
+    known.set(pid, { command, started: value });
+    // Claude Code sets this on its commands, and never on its MCP servers.
+    const agents = variables.some((entry) => entry.startsWith(`${AGENT_CLI_ENV}=`))
+      && !variables.includes("CLAUDE_CODE_CHILD_SESSION=1");
+    // Windows has no process groups. The environment alone names the owner.
+    processes.set(pid, { pid, ppid: 0, pgid: pid, started: value, marks: agents ? [] : marksIn(variables.join("\0")) });
+  }
+  const listeners = new Map(ports.map(({ pid, port }) => [`${pid}:${port}`, { pid, port, command: "", ...known.get(pid) }]));
+  return { listeners: [...listeners.values()], processes };
+}
+
+/**
+ * PwrAgent's own helper, because no Windows command shows another process's
+ * environment. Parent processes prove nothing here: Git Bash replaces itself
+ * on the way to `npm run dev`, and the chain to its shell is lost.
+ *
+ * One run answers both questions, so a process that exits between two runs
+ * cannot give its ID, and its port, to another thread's process.
+ */
+export function windowsProbe(helper: (...args: string[]) => Promise<string>): ServerProbe {
+  let latest: ReturnType<typeof parseWindowsServers> | undefined;
+  return {
+    listeners: async () => (latest = parseWindowsServers(await helper("--thread-servers", ...WINDOWS_VARIABLES))).listeners,
+    processes: async () => latest?.processes ?? new Map<number, ProcessRow>(),
+    end: async (pid, started) => {
+      await helper("--end-process", String(pid), started).catch((cause: unknown) => {
+        throw new Error("Windows did not let PwrAgent stop this server. Stop it in its terminal, or ask the agent.", { cause });
+      });
+    },
+  };
+}
+
+function helperProbe(): ServerProbe | undefined {
+  const helper = windowsJobLauncherPath();
+  if (!helper) return undefined;
+  return windowsProbe(async (...args) => (await run(helper, args, {
+    timeout: PROBE_TIMEOUT_MS, maxBuffer: PROBE_MAX_BYTES, windowsHide: true, env: buildPwrAgentChildProcessEnv(process.env),
+  })).stdout);
+}
+
+/** Undefined where a process's environment cannot be read. */
 function platformProbe(): ServerProbe | undefined {
   if (process.platform === "darwin") return macProbe;
   if (process.platform === "linux") return linuxProbe();
+  if (process.platform === "win32") return helperProbe();
   return undefined;
 }
 
@@ -211,7 +275,9 @@ export class ThreadServers {
     const server = await find();
     if (!server) throw new Error(`This thread no longer runs a server on port ${port}.`);
     try {
-      (this.options.signal ?? ((pid) => { process.kill(pid, "SIGTERM"); }))(server.pid);
+      if (this.options.signal) this.options.signal(server.pid);
+      else if (this.probe?.end) await this.probe.end(server.pid, server.started);
+      else process.kill(server.pid, "SIGTERM");
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
     }
@@ -260,7 +326,10 @@ export class ThreadServers {
     try {
       const listeners = (await probe.listeners()).filter(({ port }) => port >= SERVICE_MIN_PORT);
       const known = new Map<number, { started: string; marks: readonly string[] }>();
-      const processes = verify || listeners.some(({ pid }) => !this.known.has(pid)) ? await probe.processes() : undefined;
+      // Windows soon gives a free process ID to another process.
+      const unfamiliar = ({ pid, started }: Listener) =>
+        !this.known.has(pid) || (started !== undefined && started !== this.known.get(pid)!.started);
+      const processes = verify || listeners.some(unfamiliar) ? await probe.processes() : undefined;
       for (const { pid } of listeners) {
         const before = this.known.get(pid);
         const started = processes ? processes.get(pid)?.started : before?.started;
@@ -273,7 +342,7 @@ export class ThreadServers {
       this.known = known;
       const servers = listeners.flatMap((listener) => {
         const { started, marks } = known.get(listener.pid)!;
-        return marks.length ? [{ ...listener, serverId: `${listener.pid}:${started}`, marks }] : [];
+        return marks.length ? [{ ...listener, started, serverId: `${listener.pid}:${started}`, marks }] : [];
       }).sort((left, right) => left.port - right.port);
       this.scanned = { at: this.now(), servers };
       return servers;

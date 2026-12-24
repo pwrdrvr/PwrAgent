@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
 import {
-  marksIn, owningMarks, parseLsof, parseProcNetTcp, parsePs, ThreadServers,
+  marksIn, owningMarks, parseLsof, parseProcNetTcp, parsePs, parseWindowsServers, ThreadServers, windowsProbe,
   type Listener, type ProcessRow, type ServerProbe,
 } from "../federation/thread-servers";
 import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
@@ -43,6 +43,28 @@ describe("reading processes", () => {
     expect(parseProcNetTcp(["header", line("0100007F:0BB8", "0A", "1"), line("00000000:0BB9", "0A", "2"),
       line("00000000000000000000000001000000:0BBA", "0A", "3"), line("0501A8C0:0BBB", "0A", "4"), line("0100007F:0BBC", "01", "5")].join("\n")))
       .toEqual(new Map([["1", 3000], ["2", 3001], ["3", 3002]]));
+  });
+});
+
+describe("reading the Windows helper", () => {
+  const variables = (names: string[]) => names.map((name) => `\t${name}`).join("");
+  const claude = ["PWRAGENT_BACKEND=claude", "PWRAGENT_THREAD_ID=t1"];
+
+  it("joins listeners to their processes, once per port, and keeps one it could not open", () => {
+    expect(parseWindowsServers(`L\t10\t3000\nL\t10\t3000\nL\t4\t445\nP\t10\t134115\tnode${variables(["CODEX_THREAD_ID=t1"])}\n`)).toEqual({
+      listeners: [{ pid: 10, port: 3000, command: "node", started: "134115" }, { pid: 4, port: 445, command: "" }],
+      processes: new Map([[10, row(10, 0, 10, ["codex:t1"], "134115")]]),
+    });
+  });
+
+  it.each([
+    ["a terminal in a Claude thread", claude, ["claude:t1"]],
+    ["a command Claude ran", [...claude, "PWRAGENT_AGENT_CLI=claude", "CLAUDE_CODE_CHILD_SESSION=1"], ["claude:t1"]],
+    ["Claude itself, or its MCP server", [...claude, "PWRAGENT_AGENT_CLI=claude"], []],
+    ["a process that names no thread", [], []],
+  ])("names the thread of %s", (_name, names, marks) => {
+    const { processes } = parseWindowsServers(`P\t10\t1\tnode${variables(names)}\n`);
+    expect(owningMarks(10, processes, APP)).toEqual(marks);
   });
 });
 
@@ -286,3 +308,95 @@ async function fakeRefresh(servers: ThreadServers, state: { clock: { now: number
   state.clock.now += 1;
   return await servers.list(thread);
 }
+
+describe("ThreadServers on Windows", () => {
+  const owners = [thread, other];
+  // No machine gives these out, so a mistake here cannot signal a real process.
+  const FIRST_PID = 2_000_000_000;
+  type Change = { pid: number; owner: number };
+  type Step = { kind: "change" | "list" | "stop"; change: Change; during: boolean; who: number };
+  const step: fc.Arbitrary<Step> = fc.record({
+    kind: fc.constantFrom("change" as const, "list" as const, "list" as const, "stop" as const),
+    // A few process IDs, because Windows gives a free one out again at once.
+    change: fc.record({ pid: fc.integer({ min: FIRST_PID, max: FIRST_PID + 2 }), owner: fc.nat(2) }),
+    during: fc.boolean(), who: fc.nat(1),
+  });
+
+  /** Processes start and exit between helper runs, and also while one is under way. */
+  async function replay(steps: Step[]): Promise<void> {
+    type Running = { pid: number; started: string; owner: number };
+    let machine: Running[] = [];
+    const moments = [machine];
+    let born = 0, helpers = 0;
+    let during: Change | undefined;
+    // Ends the process with this ID, or gives the ID to a new one on the same port.
+    const apply = ({ pid, owner }: Change) => {
+      const rest = machine.filter((entry) => entry.pid !== pid);
+      machine = owner === 2 && rest.length < machine.length ? rest : [...rest, { pid, started: String(++born), owner }];
+      moments.push(machine);
+    };
+    const output = () => machine.map(({ pid, started, owner }) => `L\t${pid}\t${3000 + pid - FIRST_PID}\nP\t${pid}\t${started}\tnode${
+      owners[owner] ? `\tPWRAGENT_BACKEND=${owners[owner].backend}\tPWRAGENT_THREAD_ID=${owners[owner].threadId}` : ""}\n`).join("");
+    const clock = { now: 0 };
+    const signalled: Running[] = [];
+    const servers = new ThreadServers({
+      probe: windowsProbe(async (mode, pid, started) => {
+        if (mode === "--end-process") {
+          const target = machine.find((entry) => entry.pid === Number(pid) && entry.started === started);
+          if (target) {
+            signalled.push(target);
+            machine = machine.filter((entry) => entry !== target);
+            moments.push(machine);
+          }
+          return "";
+        }
+        helpers += 1;
+        const seen = output();
+        if (during) apply(during);
+        during = undefined;
+        return seen;
+      }),
+      now: () => clock.now, self: APP, stopWaitMs: 0, alive: (pid) => machine.some((entry) => entry.pid === pid),
+    });
+    const rowsOf = (moment: Running[], owner: number) => moment.filter((entry) => entry.owner === owner)
+      .map(({ pid, started }) => ({ serverId: `${pid}:${started}`, port: 3000 + pid - FIRST_PID, command: "node" })).sort((a, b) => a.port - b.port);
+    const listed = new Map<number, { serverId: string; port: number }>();
+
+    for (const { kind, change, during: races, who } of steps) {
+      if (kind === "change") { apply(change); continue; }
+      if (races) during = change;
+      const from = moments.length - 1;
+      if (kind === "list") {
+        clock.now += 10_000;
+        helpers = 0;
+        const rows = await servers.list(owners[who]!);
+        expect(moments.slice(from).map((moment) => rowsOf(moment, who))).toContainEqual(rows);
+        expect(helpers).toBe(1);
+        if (rows[0]) listed.set(who, rows[0]);
+        else listed.delete(who);
+      } else {
+        const target = listed.get(who);
+        if (!target) continue;
+        signalled.length = 0;
+        // A race can end the server first, or give its port to a new one.
+        await servers.stop(owners[who]!, target.serverId, target.port).catch(() => undefined);
+        expect(signalled.every((entry) => `${entry.pid}:${entry.started}` === target.serverId && entry.owner === who)).toBe(true);
+      }
+      during = undefined;
+    }
+  }
+
+  const at = (kind: Step["kind"], owner = 0, who = 0, during = false): Step => ({ kind, change: { pid: FIRST_PID, owner }, during, who });
+
+  // Both listed the first process, whose Stop Server was then refused, until another process listened.
+  it("lists a restarted server that got the same process ID", () => replay([at("change"), at("list"), at("change"), at("list")]));
+  it("moves a reused process ID to its new thread", () =>
+    replay([at("change"), at("list"), at("change", 1), at("list"), at("list", 0, 1)]));
+
+  // A signal would have gone to the process that got the ID after the scan.
+  it("ends no process that got the ID after the scan", () => replay([at("change"), at("list"), at("stop", 1, 0, true)]));
+
+  it("lists what one moment of the machine really had, with one helper start", async () => {
+    await fc.assert(fc.asyncProperty(fc.array(step, { minLength: 2, maxLength: 16, size: "max" }), replay), { numRuns: dstRunCount(5) });
+  });
+});

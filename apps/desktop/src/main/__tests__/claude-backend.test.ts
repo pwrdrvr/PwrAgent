@@ -2758,10 +2758,12 @@ describe("Claude SDK backend", () => {
     const {
       PWRAGENT_BACKEND: queryBackend,
       PWRAGENT_THREAD_ID: queryThreadId,
+      PWRAGENT_AGENT_CLI: queryAgentCli,
       ...baseQueryEnv
     } = f.queries[0].env ?? {};
     expect(queryBackend).toBe("claude");
     expect(queryThreadId).toBe(threadId);
+    expect(queryAgentCli).toBe("claude");
     expect(f.queries[0].env).not.toHaveProperty("ANTHROPIC_API_KEY");
     expect(f.queries[0].env).not.toHaveProperty("CLAUDE_CODE_OAUTH_TOKEN");
     expect(f.backendOptions.inspectInstallation).toHaveBeenCalledWith({

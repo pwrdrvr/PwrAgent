@@ -15,6 +15,7 @@ const consumers = {
   stackEngine: ["gitlab-stack-publish.test.ts", "stack-engine-ports.test.ts", "stack-provisioning.property.test.ts", "stack-recovery.property.test.ts"],
   windowsGitJobLauncher: [
     "windows-git-job-launcher.test.ts",
+    "thread-servers-machine.test.ts",
     "navigation-stack-git-reuse.property.test.ts",
     "archive-cleanup-discovery.property.test.ts",
     "archive-cleanup-fleet.property.test.ts",

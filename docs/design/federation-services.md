@@ -106,12 +106,34 @@ Nothing is guessed from working directories or port numbers.
 | Integrated or remote terminal | `PWRAGENT_BACKEND` and `PWRAGENT_THREAD_ID` |
 
 macOS hides the environment of system binaries, so a parent's is the fallback.
+On Windows no command shows another process's environment. The helper that ships
+with PwrAgent reads it from the process's memory, as `psutil` does, and returns only
+the variables above and the two below (`native/windows-thread-servers.cs`). A
+process it cannot read names no thread: another user's, an elevated one, or one
+with an environment over 1 MB.
+
 An ACP agent that runs commands itself, in one process for several threads,
 leaves no evidence, and its servers are not listed. A link to one still opens.
 
 **Hidden listeners.** Ports below 1024, Federation's own ports, other addresses
 than loopback and all interfaces, and the agent CLIs and stdio MCP servers that
 share PwrAgent's process group.
+
+Windows has no process groups. Only Claude's CLI carries its thread's names, so
+PwrAgent also gives it `PWRAGENT_AGENT_CLI`. A process with that variable counts
+only with `CLAUDE_CODE_CHILD_SESSION=1`, which Claude Code sets on its commands and
+hooks, and not on its MCP servers. Claude Code before 2.1.172 does not set it, so
+its servers are not listed on Windows.
+
+**Why Windows does not use parent processes.** Measured on `windows-latest` with
+Codex 0.179.0, Claude Code 2.1.354, and a server started by `npm run dev`:
+
+| Evidence | Result |
+| --- | --- |
+| Parent process IDs with creation times | Lost under Git Bash, which Claude uses: every `npm run dev` there ends at a parent that has exited. PowerShell and `cmd` keep the chain |
+| Codex's `thread/backgroundTerminals/list` | `osPid` is `null`. One app-server runs every thread's commands, so its children do not say which thread they serve |
+| A job object per command | Found every server, at 50 to 60 ms per command. Codex and Claude start their own commands, so it cannot cover them |
+| The listener's own environment | Named the thread for every server that Codex and Claude started, also where the parent had exited |
 
 **Cost.** The owner looks only while a viewer shows the thread in a visible window.
 All viewers and threads share one scan, at most every ten seconds.
@@ -120,9 +142,9 @@ All viewers and threads share one scan, at most every ten seconds.
 | --- | --- |
 | macOS | One `lsof`, about 50 ms. One `ps`, about 75 ms and 1 MB for 911 processes, only when an unfamiliar process listens |
 | Linux and Outposts | Reads `/proc`. Starts no process |
-| Windows | Not supported. Links and declarations still work |
+| Windows | One helper start, about 42 ms for 42 listeners in 10 processes it can read, and 54 ms for 82 in 50. It returns the listeners and their processes together |
 
-At most six `lsof` starts per minute, and none with no viewer. Opening or stopping
+At most six scans per minute, and none with no viewer. Opening or stopping
 needs a fresh scan, and requests that arrive together share one. A failed scan
 keeps the last list. It writes nothing to SQLite. A viewer waits 1.5 seconds for
 the servers, then shows the declared ports and adds the servers when they arrive.
@@ -134,7 +156,12 @@ machine's own operator always sees them and can stop them.
 **Stop Server** names the process ID and start time from the listing. The owner
 scans again and signals only if the same process, with the same start time,
 still listens on that port for that thread. Otherwise nothing is signalled. When
-the owner cannot check that a live process stopped listening, it says so.
+the owner cannot check that a live process stopped listening, it says so. On
+Windows the helper checks the start time and ends the process through one open
+handle, because Windows soon gives a free process ID to another process. Windows
+has no `SIGTERM`, so there the server ends at once, without its own cleanup. The
+helper therefore also ends the processes it started: under `uvicorn --reload`, a
+child would otherwise keep serving the port.
 
 ## Wire protocol v1
 
