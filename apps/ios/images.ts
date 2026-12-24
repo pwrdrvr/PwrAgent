@@ -112,7 +112,7 @@ export class DraftImages {
     const images = files.filter(({ type }) => type.startsWith("image/"));
     const taken = images.slice(0, Math.max(0, maxConnectImages - this.shots.length));
     const over = images.length - taken.length;
-    this.problem = over ? maxConnectImages + " images max · " + counted(over) + " left out"
+    this.problem = over ? over + " not added. " + maxConnectImages + " is the most."
       : images.length < files.length ? (files.length - images.length === 1 ? "That file isn’t an image" : "Some files aren’t images") : "";
     for (const file of taken) {
       const shot: Shot = { id: crypto.randomUUID() };

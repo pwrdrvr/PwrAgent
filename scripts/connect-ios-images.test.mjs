@@ -345,7 +345,7 @@ it("sends nothing until Send, and says what it left out", async () => {
   expect(note(page, composer)).toBe("1 image · That file isn’t an image");
   page.paste(editor, { files: [2, 3, 4, 5, 6, 7, 8, 9].map(seed => png(seed)) });
   await page.ready(composer, 8);
-  expect(note(page, composer)).toBe("8 images · 8 images max · 1 image left out");
+  expect(note(page, composer)).toBe("8 images · 1 not added. 8 is the most.");
   expect(names(page, composer)[7]).toBe("Image 8 of 8");
   expect(puts()).toBe(0);
   expect(net.studio.turns).toEqual([]);

@@ -284,7 +284,7 @@ enum TestPicture {
         await paste(editor, "jpeg", "#composer", 3);
         await shot("reply");
         await paste(editor, "png,png,png,png,png,png,png", "#composer", 8);
-        if (!q("#shots-note").textContent.includes("2 images left out")) throw Error(q("#shots-note").textContent);
+        if (!q("#shots-note").textContent.includes("2 not added. 8 is the most.")) throw Error(q("#shots-note").textContent);
         await shot("limit");
         // The draft is saved after a pause in typing.
         await sleep(1500);
