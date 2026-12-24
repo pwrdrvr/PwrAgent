@@ -90,6 +90,94 @@ export class LinkError extends Error {
 type Json = Record<string, unknown>;
 const number = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : 0;
 
+/** Validates the first `hello` line and extracts optional contract capabilities. */
+export function parseHelloFeatures(message: Json): { supportsVpnPreference: boolean } | undefined {
+  const { features } = message;
+  if (message.type !== "hello" || message.v !== 1 || !Array.isArray(features)
+    || !features.includes("streams") || !features.includes("exporter")) return undefined;
+  return { supportsVpnPreference: features.includes("vpn-preference") };
+}
+
+/** Builds the `start` message, gating optional fields on advertised `hello` features. */
+export function buildStartMessage(
+  options: Pick<LinkOptions, "role" | "iceServers" | "pathPolicy" | "vpnPreference" | "timeoutMs" | "expiresAtMs" | "loopback">,
+  params: { certPkcs8: string; peerPin: string; supportsVpnPreference: boolean },
+): Json {
+  return {
+    v: 1,
+    type: "start",
+    role: options.role,
+    alpn,
+    exporterLabel,
+    streams: laneCount,
+    streamPriorities,
+    timeoutMs: options.timeoutMs ?? 15000,
+    certPkcs8: params.certPkcs8,
+    peerPin: params.peerPin,
+    iceServers: options.iceServers ?? [],
+    pathPolicy: options.pathPolicy ?? "any",
+    ...(params.supportsVpnPreference && { vpnPreference: options.vpnPreference ?? "avoid" }),
+    ...(options.expiresAtMs !== undefined && { expiresAtMs: options.expiresAtMs }),
+    ...(options.loopback && { loopback: true }),
+  };
+}
+
+/**
+ * Splits a stream of chunks into `\n`-delimited lines with O(n) buffer copying
+ * and strict per-line byte bounds (including oversized single-chunk lines).
+ * Stops immediately once `stop()` is called or a line exceeds `maxBytes`.
+ */
+export function createLineReader(
+  maxBytes: number,
+  onLine: (text: string) => void,
+  onOverflow: () => void,
+) {
+  let chunks: Buffer[] = [];
+  let buffered = 0;
+  let stopped = false;
+
+  const stop = () => {
+    stopped = true;
+    chunks = [];
+    buffered = 0;
+  };
+
+  const push = (chunk: Buffer) => {
+    if (stopped || !chunk.length) return;
+    let offset = 0;
+    while (!stopped && offset < chunk.length) {
+      const nl = chunk.indexOf(10, offset);
+      if (nl < 0) {
+        const tail = offset === 0 ? chunk : chunk.subarray(offset);
+        buffered += tail.length;
+        if (buffered > maxBytes) {
+          stop();
+          onOverflow();
+          return;
+        }
+        chunks.push(tail);
+        return;
+      }
+      const part = chunk.subarray(offset, nl);
+      const lineLength = buffered + part.length;
+      if (lineLength > maxBytes) {
+        stop();
+        onOverflow();
+        return;
+      }
+      const text = chunks.length === 0
+        ? part.toString()
+        : Buffer.concat([...chunks, part], lineLength).toString();
+      chunks = [];
+      buffered = 0;
+      offset = nl + 1;
+      onLine(text);
+    }
+  };
+
+  return { push, stop };
+}
+
 function parsePath(value: unknown): LinkPath {
   const path = value as Json | undefined;
   const kind = path?.kind;
@@ -146,7 +234,7 @@ const signalTag = 2;
  * trusted: a rendezvous that swaps pins fails the exporter proof.
  */
 export async function openLink(options: LinkOptions, signal: AbortSignal): Promise<Link> {
-  const { channel, role, timeoutMs = 15000 } = options;
+  const { channel, timeoutMs = 15000 } = options;
   const lifetime = AbortSignal.any([signal, channel.signal]);
   if (lifetime.aborted) throw new LinkError("aborted");
   const { privateKey, publicKey } = generateKeyPairSync("ed25519");
@@ -195,10 +283,24 @@ export async function openLink(options: LinkOptions, signal: AbortSignal): Promi
     kill.unref();
   };
   const fail = (cause: CloseReason) => {
+    reader.stop();
     reason ??= cause;
     refuse(new LinkError(reason));
     close();
   };
+  const reader = createLineReader(
+    maxLine,
+    text => {
+      try {
+        const message: unknown = JSON.parse(text);
+        if (!message || typeof message !== "object") throw new LinkError("protocol");
+        handle(message as Json);
+      } catch {
+        fail("protocol");
+      }
+    },
+    () => fail("protocol"),
+  );
   const helloTimer = setTimeout(() => fail("internal"), helloMs);
 
   child.stdin.on("error", () => {});
@@ -231,23 +333,19 @@ export async function openLink(options: LinkOptions, signal: AbortSignal): Promi
   function start(peerPin: Uint8Array) {
     if (started || peerPin.length !== 32) return fail("protocol");
     started = true;
-    write({
-      v: 1, type: "start", role, alpn, exporterLabel, streams: laneCount, streamPriorities, timeoutMs,
+    write(buildStartMessage({ ...options, timeoutMs }, {
       certPkcs8: privateKey.export({ type: "pkcs8", format: "der" }).toString("base64url"),
       peerPin: Buffer.from(peerPin).toString("base64url"),
-      iceServers: options.iceServers ?? [], pathPolicy: options.pathPolicy ?? "any",
-      ...(supportsVpnPreference && { vpnPreference: options.vpnPreference ?? "avoid" }),
-      ...(options.expiresAtMs !== undefined && { expiresAtMs: options.expiresAtMs }),
-      ...(options.loopback && { loopback: true }),
-    });
+      supportsVpnPreference,
+    }));
   }
 
   function handle(message: Json) {
+    if (reason || (kill && message.type !== "closed")) return;
     if (!hello) {
-      const features = message.features;
-      if (message.type !== "hello" || message.v !== 1 || !Array.isArray(features)
-        || !features.includes("streams") || !features.includes("exporter")) return fail("protocol");
-      supportsVpnPreference = features.includes("vpn-preference");
+      const parsed = parseHelloFeatures(message);
+      if (!parsed) return fail("protocol");
+      supportsVpnPreference = parsed.supportsVpnPreference;
       hello = true;
       clearTimeout(helloTimer);
       // Hold the peer's messages until the process can take them.
@@ -300,22 +398,7 @@ export async function openLink(options: LinkOptions, signal: AbortSignal): Promi
     }
   }
 
-  let line = Buffer.alloc(0);
-  child.stdout.on("data", (chunk: Buffer) => {
-    line = Buffer.concat([line, chunk]);
-    for (let end = line.indexOf(10); end >= 0; end = line.indexOf(10)) {
-      const text = line.subarray(0, end).toString();
-      line = line.subarray(end + 1);
-      try {
-        const message: unknown = JSON.parse(text);
-        if (!message || typeof message !== "object") throw new LinkError("protocol");
-        handle(message as Json);
-      } catch {
-        fail("protocol");
-      }
-    }
-    if (line.length > maxLine) fail("protocol");
-  });
+  child.stdout.on("data", (chunk: Buffer) => reader.push(chunk));
 
   try {
     const ready = await connected;

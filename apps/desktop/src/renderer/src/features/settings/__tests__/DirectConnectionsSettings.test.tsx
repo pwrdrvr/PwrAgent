@@ -222,6 +222,11 @@ describe("DirectConnectionsSettings", () => {
     fireEvent.click(screen.getByRole("radio", { name: "Prefer direct" }));
     expect(onWriteConfig).not.toHaveBeenCalled();
 
+    // Operator can still clear an unsupported Prefer VPN opt-in back to Prefer direct.
+    fireEvent.click(screen.getByRole("button", { name: "Reset to Prefer direct" }));
+    await waitFor(() => expect(onWriteConfig).toHaveBeenCalledWith({ federation: { vpnPreference: "avoid" } }));
+    onWriteConfig.mockClear();
+
     fireEvent.click(screen.getByRole("button", { name: "Check again" }));
     await waitFor(() => expect(screen.getByRole("radio", { name: "Prefer direct" })).toBeEnabled());
     expect(configure).toHaveBeenLastCalledWith({ action: "check-dormer" });

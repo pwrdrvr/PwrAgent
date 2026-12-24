@@ -1984,6 +1984,10 @@ export class DesktopFederationRuntime {
   readonly dormerLinks = new DormerLinkFinder();
   /** This run wanted a Dormer and had none it could use. */
   private dormerWanted = false;
+  /** This run started on a Dormer lacking `vpn-preference` while `prefer` was configured. */
+  private dormerVpnPreferenceWanted = false;
+  /** The Dormer executable path selected for this run's QUIC carrier. */
+  private dormerCommandPath?: string;
   readonly pwrdrvrConnect = new PwrDrvrConnect({
     load: loadPwrDrvrConnectAccount,
     save: savePwrDrvrConnectAccount,
@@ -1995,7 +1999,9 @@ export class DesktopFederationRuntime {
   /** The process that opens native QUIC links, from the operator's path or an installed Dormer. */
   private async quicCommand(): Promise<[string, ...string[]] | undefined> {
     this.dormerWanted = false;
-    const { quicLinkPath, directConnections } = getDesktopSettingsService().readFederationConfig();
+    this.dormerVpnPreferenceWanted = false;
+    this.dormerCommandPath = undefined;
+    const { quicLinkPath, directConnections, vpnPreference } = getDesktopSettingsService().readFederationConfig();
     if (quicLinkPath) {
       if (path.isAbsolute(quicLinkPath)) return [quicLinkPath];
       log.warn("quic_link_path must be an absolute path. QUIC stays off.");
@@ -2003,7 +2009,11 @@ export class DesktopFederationRuntime {
     }
     if (!directConnections) return;
     const dormer = await this.dormerLinks.find();
-    if (dormer?.state === "ready") return dormer.command;
+    if (dormer?.state === "ready") {
+      this.dormerCommandPath = dormer.command[0];
+      this.dormerVpnPreferenceWanted = !dormer.vpnPreference && vpnPreference === "prefer";
+      return dormer.command;
+    }
     this.dormerWanted = true;
     log.info("Direct connections stay off. No Dormer that shares pwr-link was found.", { state: dormer?.state ?? "missing" });
   }
@@ -2011,9 +2021,15 @@ export class DesktopFederationRuntime {
   /** Looks again after the operator updated Dormer, and starts using it. */
   async recheckDormer() {
     const dormer = await this.dormerLinks.find(true);
-    if (dormer?.state === "ready" && this.dormerWanted) {
+    const vpnNowSupported = this.dormerVpnPreferenceWanted && dormer?.state === "ready" && dormer.vpnPreference;
+    const commandChanged = this.dormerCommandPath !== undefined
+      && dormer?.state === "ready"
+      && dormer.command[0] !== this.dormerCommandPath;
+    if (dormer?.state === "ready" && (this.dormerWanted || vpnNowSupported || commandChanged)) {
       // A second click while this restart runs must not ask for another.
       this.dormerWanted = false;
+      this.dormerVpnPreferenceWanted = false;
+      this.dormerCommandPath = dormer.command[0];
       await this.restart();
     }
     return dormer;

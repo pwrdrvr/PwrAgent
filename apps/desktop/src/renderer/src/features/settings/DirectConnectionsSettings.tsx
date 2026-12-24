@@ -311,6 +311,18 @@ export function DirectConnectionsSettings(props: {
             disabled={props.saving || !dormer.supportsVpnPreference}
             actions={!dormer.supportsVpnPreference ? (
               <div className="settings-control-row">
+                {vpnPreference.value === "prefer" ? (
+                  <button
+                    className="button button--secondary"
+                    disabled={props.saving || busy !== undefined}
+                    type="button"
+                    onClick={() => {
+                      void props.onWriteConfig({ federation: { vpnPreference: "avoid" } });
+                    }}
+                  >
+                    Reset to Prefer direct
+                  </button>
+                ) : null}
                 {dormer.canOpen ? (
                   <button
                     className="button button--secondary"

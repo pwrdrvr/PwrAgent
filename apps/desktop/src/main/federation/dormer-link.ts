@@ -77,8 +77,9 @@ function greet(file: string): Promise<LinkGreeting | undefined> {
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => {
       text += chunk;
-      if (text.length > lineLimit) finish();
-      else if (text.includes("\n")) finish(text.split("\n")[0]);
+      const newline = text.indexOf("\n");
+      if ((newline >= 0 ? newline : text.length) > lineLimit) finish();
+      else if (newline >= 0) finish(text.slice(0, newline));
     });
   });
 }
@@ -92,6 +93,8 @@ interface Known {
 /** Finds Dormer again on each call, and starts it again only after it changed or when asked to. */
 export class DormerLinkFinder {
   private readonly known = new Map<string, Known>();
+  private readonly statSeq = new Map<string, number>();
+  private seq = 0;
 
   constructor(private readonly paths = dormerPaths(), private readonly probe = greet) {}
 
@@ -102,7 +105,18 @@ export class DormerLinkFinder {
   async find(again = false): Promise<DormerLink | undefined> {
     let outdated: DormerLink | undefined;
     for (const file of this.paths) {
+      const token = ++this.seq;
       const found = await stat(file).catch(() => undefined);
+      const latest = this.statSeq.get(file) ?? 0;
+      if (token < latest) {
+        const current = this.known.get(file);
+        if (!current) continue;
+        const link = await current.link;
+        if (link.state === "ready") return link;
+        outdated ??= link;
+        continue;
+      }
+      this.statSeq.set(file, token);
       if (!found?.isFile()) {
         this.known.delete(file);
         continue;
