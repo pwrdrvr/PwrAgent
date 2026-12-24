@@ -1004,6 +1004,8 @@ function openDashboard(returnTo?: ReviewReturn) {
     const eligible = launchTargets();
     if (!eligible.length || signal.aborted) return;
     // Closing the sheet keeps what was written and pasted.
+    const shownSheet = new AbortController();
+    newThreadSheet.addEventListener("close", () => shownSheet.abort(), { once: true });
     const draft = newThread;
     const kept = !!(draft.text.trim() || draft.images.count);
     if (!kept) draft.request = undefined;
@@ -1087,11 +1089,19 @@ function openDashboard(returnTo?: ReviewReturn) {
       selected.owner.window?.owners.get(selected.remote ?? ""), selected.name);
     const blockedImages = () => !draft.images.count ? undefined
       : outdated() ?? (refusedImages && refusedImages + " Remove them or pick another provider.");
+    // The keyboard and Start leave a small window. Keep the field in it, and
+    // the images above the field where they fit.
+    const reveal = () => {
+      if (document.activeElement !== promptInput) return;
+      box.scrollIntoView?.({ block: "nearest" });
+      promptInput.scrollIntoView?.({ block: "nearest" });
+    };
     const draw = () => {
       drawImages(strip, draft.images, creating, blockedImages());
       clear.hidden = creating || !(draft.images.count || promptInput.value);
       promptInput.readOnly = creating;
       submitBtn.disabled = creating || !cachedTargets || !backendSelect.value || draft.images.waiting || !!blockedImages();
+      reveal();
     };
     // Ask while pasting, not after writing. No image leaves this iPhone.
     const askImages = async () => {
@@ -1105,6 +1115,7 @@ function openDashboard(returnTo?: ReviewReturn) {
       refusedImages = refusal;
       draw();
     };
+    window.visualViewport?.addEventListener("resize", reveal, { signal: shownSheet.signal });
     let shown = draft.images.count;
     draft.images.changed = () => {
       const first = !shown && draft.images.count;

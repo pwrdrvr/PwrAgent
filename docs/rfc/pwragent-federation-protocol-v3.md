@@ -1348,7 +1348,22 @@ A stream change is `{stream: u32, data?: bstr 1–32768, end?, reset?, hold?}`. 
 
 * *Authority.* `open` grants nothing by itself. The gateway declares and leases the port with the same checks that a desktop viewer gets on its selected transport: the thread names the port, and its owner has Allow port forwarding on. For another owner the gateway is the viewer, so that owner sees the gateway's lease. The phone also needs its pairing's send grant, and access 7 to a remote owner. All of this is checked again on every call. Losing any of it ends the link with a reason.
 * *Lifetime.* A link belongs to one session and is never resumed. It ends on `close`, when the session ends, or after 45 seconds without a call. A phone may hold two.
-* *Versions.* Desktop links stay on CONNECT v7. A gateway on v8 opens pages from any owner that can forward a port to it. The gateway terminates phone calls locally. On a native owner leg it uses profile 11 controls and Lane 4 data, including through a relay. Only the standalone legacy transport uses service RPC envelopes.
+* *Versions.* Desktop links never carry `connect.link`, whichever version they negotiate. A gateway on v8 opens pages from any owner that can forward a port to it. The gateway terminates phone calls locally. On a native owner leg it uses profile 11 controls and Lane 4 data, including through a relay. Only the standalone legacy transport uses service RPC envelopes.
+
+**Images in a message (CONNECT ≥9, verified phone ingress).** A phone sends the images of one message ahead of it, then names them in the turn. `connect.image` (mask 7, routed like the CONNECT v7 calls) has two variants:
+
+| Tag | Params | Result |
+| --- | --- | --- |
+| `check` | a thread, or a backend and optional model for a new one | `{refusal?: text}`, a sentence for the person |
+| `put` | SHA-256 of the image, `image/png` or `image/jpeg`, length up to 5 MiB, offset, up to 60 KiB of bytes | `{complete: bool}` |
+
+Offsets are multiples of 60 KiB, and only the last piece is shorter. `turn.start` then adds input field 23, `connectImages`: up to eight `{digest, mediaType}` rows in order. The command hash covers them, so a turn is bound to exact bytes. The text may be empty when images are present. `thread.history` accepts field 6, `images: true`, and then adds to a message the number of images it has. The pictures themselves are not returned.
+
+* *Repeats.* A piece is stored by content, so sending it again changes nothing, and the first piece reports an image that the owner already holds. The owner looks up the durable receipt before the images. A repeated `turn.start` returns its receipt after the images are gone, and a different payload under that ID is a conflict.
+* *Authority.* The owner of the thread checks grant 7 on every call and again after each wait, and it checks the model when the turn arrives as well as on `check`. A phone can only name images that it sent. It never sends a path, a name or a URL.
+* *Storage.* Pieces stay in the owner's memory: 40 MiB per phone and 120 MiB in all, dropped after ten idle minutes. An owner that is full drops the same phone's oldest images or answers busy. An authorized turn checks each digest, file signature and pixel count, then decodes the image and stores it like any other attachment.
+* *Refusals.* A refusal of a turn for its images has a message and proves that the turn was not accepted. Any other failure is ambiguous, and the phone looks up the receipt.
+* *Versions.* Links between computers offer v9. A caller never sends these fields on a lower version. The phone says which computer needs an update and still sends text there.
 
 ### 11.4 Graph acceptance gate
 

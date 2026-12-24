@@ -2,6 +2,7 @@ import CryptoKit
 import Network
 import Security
 import SwiftUI
+import UniformTypeIdentifiers
 import WebKit
 
 @main
@@ -253,7 +254,11 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
   /// does that when an image has only a format web pages cannot read, such as
   /// HEIC. The page asks only while it handles the person's own Paste.
   private func pasteImages() throws -> String {
-    let images = UIPasteboard.general.images ?? []
+    // The pasteboard's own list of images leaves out one it holds only as HEIC data.
+    let images = UIPasteboard.general.items.compactMap { item in
+      item.lazy.filter { UTType($0.key)?.conforms(to: .image) == true }
+        .compactMap { $0.value as? UIImage ?? ($0.value as? Data).flatMap(UIImage.init(data:)) }.first
+    }
     let encoded = images.enumerated().map { index, image in
       // Name every image, so the page can say how many it leaves out.
       guard index < 8, image.size.width > 0, image.size.height > 0 else { return "" }

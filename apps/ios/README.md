@@ -127,6 +127,15 @@ server. The page opens in a sheet over the thread. Close the sheet, or leave the
 app for long enough to disconnect, and the page stops. When a page cannot open,
 the phone says why. Ports below 1024 do not open.
 
+On CONNECT v9 paste images into a reply or into the first message of a new
+thread. Paste several at once, or paste again to add more. A message holds up to
+eight images, with or without text. Each one shows in the composer with a remove
+button. Nothing leaves the iPhone until you send. The phone turns each image
+upright, removes its metadata, and makes it at most as large as a provider reads.
+The result is a PNG or a JPEG of up to 5 MB. A model that cannot read images is refused before a
+thread starts or a message goes out, and the draft stays. **Close** keeps an unsent new thread
+until the app quits, and **Clear draft** empties it. A sent message shows how many images it has.
+
 When a computer connects or disconnects, only its rows come and go. The rest
 of the list stays on screen. This needs CONNECT v6 on both the phone and the
 gateway. With an older one, the list clears and loads again when a computer
@@ -203,6 +212,12 @@ sending another copy. Clearing the receipt cannot cancel work on the computer.
 Unsubmitted drafts and watches stay in a separate per-computer entry in
 the unlocked-device-only Keychain. Forgetting the computer clears them.
 
+The images of an unsent or unconfirmed reply are files in the app's private
+storage. iOS encrypts them while the iPhone is locked and leaves them out of
+backups. The phone deletes them once the computer has the message, when you
+remove them, or when you forget the computer. Images go out before the message.
+If one does not arrive, or you tap **Stop**, nothing was sent and the draft stays.
+
 If Keychain is briefly unavailable, startup retries the read silently after
 200 ms, 500 ms and 1 second. Returning to the app or regaining access to
 protected data skips the wait. **Retry** appears only if the read keeps
@@ -273,12 +288,17 @@ against the saved identities and its expiration time.
   on the iPhone could reach that port during that time. The page loads in its own
   web view, without the native bridge, saved cookies or the client's keys.
 * Grant 3 allows reading. With grant 7 the phone can also issue
-  `command.dispatch` and `command.receipt` for a text-only `turn.start` on
-  an authorized local thread. The owner checks the command hash and binds
+  `command.dispatch` and `command.receipt` for a `turn.start` with text and
+  images on an authorized local thread. The owner checks the command hash and binds
   delivery to the approved device key. For a thread on another computer that
   owner binds delivery to the device key and the gateway together. Lookup keeps the same durable namespace
-  across upgrades. The phone cannot choose an execution mode, submit resources,
+  across upgrades. The phone cannot choose an execution mode, submit files or paths,
   impersonate another caller or name more than one computer behind the gateway.
+* `connect.image` carries a message's images in pieces named by their SHA-256.
+  The owner of the thread checks the grant, the digest, the format, the size and the
+  model again when the turn arrives. The [protocol](../../docs/rfc/pwragent-federation-protocol-v3.md)
+  has the limits. The page reads the clipboard only from your own Paste. WebKit
+  hands over no HEIC image, so the page asks Swift for a JPEG of it during that Paste.
 * Upgrade the owner and phone together. The shared endpoint uses the saved
   device pins and Access identity. An older phone requires an app update.
   There is no protocol downgrade.
@@ -307,7 +327,7 @@ mkdir -p .local
 pnpm exec esbuild scripts/connect-iphone.test.ts --bundle --platform=node --format=cjs --outfile=.local/connect-iphone.cjs
 node --test .local/connect-iphone.cjs
 pnpm exec vitest run --config vitest.workspace.mts --maxWorkers=4 \
-  scripts/connect-ios.test.mjs \
+  scripts/connect-ios \
   apps/desktop/src/main/__tests__/connect- \
   apps/desktop/src/renderer/src/features/settings/__tests__/ConnectSetup.test.tsx
 ```
@@ -327,6 +347,13 @@ large transfers in both directions, and disconnects on revocation.
 The simulator and CA are deleted. Live Managed OAuth, physical-device behavior
 and public edge performance still need verification. A previous public test
 used the retired tunnel without Access and cannot verify this flow.
+
+`scripts/connect-iphone-images.test.ts` runs the same way. It fills the
+Simulator's clipboard, sends UIKit's Paste action to the app and checks the
+decoded images that a local computer receives, their order and orientation, a
+restart with an unsent draft, and that the files are gone afterwards. Its socket
+is a local one, without Cloudflare Access. It cannot cover the **Allow Paste**
+prompt, the keyboard's **Paste from Screenshots** suggestion or a physical iPhone.
 
 The owner storage test measured three
 commits and 24,752 WAL bytes for one submission, one retry and two lookups.

@@ -496,7 +496,11 @@ article.streaming > .message-body::after {
 .compose-box:focus-within { outline: 2px solid var(--bright); outline-offset: -2px; }
 #new-thread-form .compose-box textarea { flex: 1 0 100%; border: 0; background: transparent; }
 #new-thread-form .compose-box textarea:focus-visible { outline: none; }
+#new-thread-sheet { scroll-padding: 64px 0 72px; }
+#new-thread-sheet .row { z-index: 2; }
 #new-thread-form > .primary { position: sticky; bottom: 0; z-index: 1; box-shadow: 0 -8px 0 8px var(--panel); }
+/* It covers what scrolls under it, so it cannot fade when it is off. */
+#new-thread-form > .primary:disabled { opacity: 1; background: color-mix(in srgb, var(--accent) 50%, var(--panel)); }
 .message-head { display: flex; justify-content: space-between; align-items: center; min-height: 24px; }
 .message-head button { min-height: 44px; margin: -10px 0; padding: 0 4px; font-size: .82rem; }
 .image-count { display: inline-flex; align-items: center; gap: 6px; font-size: .86rem; color: var(--bright); }
