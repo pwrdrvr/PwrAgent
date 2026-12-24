@@ -97,16 +97,20 @@ export function pickSetting(options: ConnectLaunchOptions, picks: LaunchPicks, c
   return { ...picks, model, ...choice };
 }
 
-/** Ask this often what became of a Start, and give up after this many asks in a row without an answer. */
-export const followEveryMs = 3000, followMisses = 40;
+/**
+ * Ask this often what became of a Start, and give up after this many asks in a
+ * row without an answer. Fewer will do before the computer has said it has it.
+ */
+export const followEveryMs = 3000, followMisses = 40, lostMisses = 5;
 
 /**
  * What became of a Start that the computer is still working on. A worktree and
  * its environment can take minutes, across a locked iPhone or a new network.
  * This only asks, through whatever session there is. It never starts anything.
  */
-export async function followStart<Page extends { get(field: number): unknown }>(ask: () => Promise<Page> | undefined): Promise<Page> {
-  for (let missed = 0; missed < followMisses;) {
+export async function followStart<Page extends { get(field: number): unknown }>(ask: () => Promise<Page> | undefined,
+  started: () => void = () => {}, misses = followMisses): Promise<Page> {
+  for (let missed = 0; missed < misses;) {
     await new Promise<void>(resolve => setTimeout(resolve, followEveryMs));
     // Nothing answers a locked iPhone, so that time says nothing about the computer.
     if (document.hidden) continue;
@@ -115,7 +119,9 @@ export async function followStart<Page extends { get(field: number): unknown }>(
       const page = await ask();
       if (!page) continue;
       if (page.get(4) !== "dispatching") return page;
+      started();
       missed = 0;
+      misses = followMisses;
     } catch (error) {
       if (!(error instanceof ReadError) || wireRetryable[error.code as WireErrorCode]) continue;
       // It restarted, and cannot say how far it got.
@@ -125,6 +131,10 @@ export async function followStart<Page extends { get(field: number): unknown }>(
   }
   throw new ReadError(WireErrorCode.ERR_PEER_DISCONNECTED);
 }
+
+/** Whether a Start can be with the computer although its answer never came. */
+export const lostAnswer = (error: unknown) => !(error instanceof ReadError)
+  || error.code === WireErrorCode.ERR_PEER_DISCONNECTED || error.code === WireErrorCode.ERR_DEADLINE_EXCEEDED;
 
 type Item = { value: string; label: string; off?: boolean; group?: string };
 

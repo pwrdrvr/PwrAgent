@@ -2310,8 +2310,7 @@ export class ThreadDirectoryService {
 
   /**
    * Remember what a phone started a thread with, so New Chat here and the
-   * phone's next sheet both open on it, as a peer's start does. Access is not
-   * among the settings: a phone always opens on Default Access.
+   * phone's next sheet both open on it, as a peer's start does.
    */
   async rememberPhoneLaunchSettings(
     backend: AppServerBackendKind,

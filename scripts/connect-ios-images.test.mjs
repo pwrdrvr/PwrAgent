@@ -182,6 +182,7 @@ async function launch(net, { frame, version } = {}) {
   async function native(message) {
     const { action, slot, id, data } = message;
     if (id && action === "open") {
+      if (net.unreachable) throw new Error("Disconnected");
       const inbox = [], waiting = [];
       const pin = { id: user.id, key: user.key, scopes: net.scopes };
       const options = phoneOptions({
@@ -314,6 +315,14 @@ async function launch(net, { frame, version } = {}) {
 
 const modelValue = (backend, model) => JSON.stringify([backend, model]);
 const form = "#new-thread-form", composer = "#composer";
+/** Let up to `ms` go by on this iPhone and its computers, far faster than on a clock. */
+async function soon(check, ms = 60_000) {
+  for (let passed = 0; ; passed += 100) {
+    try { return check(); } catch (error) { if (passed >= ms) throw error; }
+    await vi.advanceTimersByTimeAsync(100);
+    await new Promise(resolve => setImmediate(resolve));
+  }
+}
 const start = page => page.$(form + " .start");
 
 it("starts a new thread with the pasted images and the text, once and in order", async () => {
@@ -777,7 +786,7 @@ it.each(["the default model", "nothing"])("finds the thread of an unanswered Sta
   const page = await launch(net);
   net.studio.create = async request => {
     const created = await create(request);
-    if (cut) { cut = false; page.drop(); }
+    if (cut) { cut = false; net.unreachable = true; page.drop(); }
     return created;
   };
   const message = await page.newThread();
@@ -786,7 +795,8 @@ it.each(["the default model", "nothing"])("finds the thread of an unanswered Sta
   page.type(message, "Again");
   start(page).click();
   await vi.waitFor(() => expect(net.studio.created).toHaveLength(1), 3000);
-  await vi.waitFor(() => expect(start(page).getAttribute("aria-label")).toBe("Start thread"), 3000);
+  await soon(() => expect(start(page).getAttribute("aria-label")).toBe("Start thread"));
+  net.unreachable = false;
   if (changed !== "nothing") net.studio.backends = net.studio.backends.map(backend => ({ ...backend, defaultModel: "newer" }));
   page.$("#close-new-thread").click();
   await vi.advanceTimersByTimeAsync(5000);
@@ -1177,12 +1187,12 @@ it.each([["this computer", undefined, "Studio"], ["a computer behind the gateway
     const setup = slowly(desk);
     page.type(page.$("#first-message"), "Fix the build");
     start(page).click();
-    await vi.waitFor(() => expect(progress(page)).toContain("Setting up on " + name), 20000);
+    await soon(() => expect(progress(page)).toContain("Setting up on " + name));
     await vi.advanceTimersByTimeAsync(120_000);
     expect(page.$("#new-thread-sheet").open).toBe(true);
     expect(page.$(form + " .new-thread-error").hidden).toBe(true);
     setup.finish();
-    await vi.waitFor(() => expect(desk.turns).toEqual([{ thread: "new-1", text: "Fix the build", images: [] }]), 20000);
+    await soon(() => expect(desk.turns).toEqual([{ thread: "new-1", text: "Fix the build", images: [] }]));
     expect(page.$("#new-thread-sheet").open).toBe(false);
     expect(desk.created).toHaveLength(1);
   });
@@ -1194,7 +1204,7 @@ it("waits for the list before it opens a slow thread over what a person is readi
   const setup = slowly(desk);
   page.type(page.$("#first-message"), "Fix the build");
   start(page).click();
-  await vi.waitFor(() => expect(progress(page)).toContain("Setting up on"), 20000);
+  await soon(() => expect(progress(page)).toContain("Setting up on"));
   page.$("#close-new-thread").click();
   await page.thread("same on " + gatewayId);
   const reading = page.$("#detail-title").textContent;
@@ -1203,7 +1213,48 @@ it("waits for the list before it opens a slow thread over what a person is readi
   expect(page.$("#detail-title").textContent).toBe(reading);
   expect(desk.turns).toEqual([]);
   page.$("#back").click();
-  await vi.waitFor(() => expect(desk.turns).toEqual([{ thread: "new-1", text: "Fix the build", images: [] }]), 20000);
+  await soon(() => expect(desk.turns).toEqual([{ thread: "new-1", text: "Fix the build", images: [] }]));
+});
+
+it("finds a thread whose answer was lost, and sends its message once", async () => {
+  const net = await network();
+  const { create } = net.studio;
+  const { page } = await launchSheet(net);
+  net.studio.create = async request => {
+    page.drop();
+    return create(request);
+  };
+  page.type(page.$("#first-message"), "Fix the build");
+  start(page).click();
+  await soon(() => expect(net.studio.turns).toEqual([{ thread: "new-1", text: "Fix the build", images: [] }]));
+  expect(net.studio.created).toHaveLength(1);
+});
+
+it("lets a person start another thread while one is being set up, and gives back both messages", async () => {
+  const net = await network();
+  await withEnvironments(net, { remembered: "web" });
+  const { page, desk } = await launchSheet(net);
+  const { create } = desk, setup = slowly(desk);
+  page.type(page.$("#first-message"), "Fix the build");
+  start(page).click();
+  await soon(() => expect(progress(page)).toContain("Setting up on"));
+  page.$("#close-new-thread").click();
+  desk.create = create;
+  await page.newThread();
+  expect(page.$("#first-message").value).toBe("");
+  expect(start(page).disabled).toBe(false);
+  page.type(page.$("#first-message"), "Write the notes");
+  setup.fail("The disk is full.");
+  await vi.advanceTimersByTimeAsync(20_000);
+  // What is being written stays on the screen.
+  expect(page.$("#first-message").value).toBe("Write the notes");
+  page.$("#close-new-thread").click();
+  await soon(() => expect(page.$(form + " .new-thread-error")?.textContent).toContain("The disk is full."));
+  expect(page.$("#first-message").value).toBe("Fix the build");
+  page.$(form + " [aria-label='Clear draft']").click();
+  page.$("#close-new-thread").click();
+  await page.newThread();
+  expect(page.$("#first-message").value).toBe("Write the notes");
 });
 
 it("opens the thread but sends nothing when its setup failed", async () => {
@@ -1213,9 +1264,9 @@ it("opens the thread but sends nothing when its setup failed", async () => {
   const setup = slowly(desk);
   page.type(page.$("#first-message"), "Fix the build");
   start(page).click();
-  await vi.waitFor(() => expect(progress(page)).toContain("Setting up on"), 20000);
+  await soon(() => expect(progress(page)).toContain("Setting up on"));
   setup.finish({ codexEnvironmentStartupFailure: { message: "pnpm install exited with 1", phase: "setup", worktreeCleanupAvailable: true } });
-  await vi.waitFor(() => expect(page.$("#receipt").textContent).toContain("Setup failed on Studio. Your message wasn’t sent. pnpm install exited with 1"), 20000);
+  await soon(() => expect(page.$("#receipt").textContent).toContain("Setup failed on Studio. Your message wasn’t sent. pnpm install exited with 1"));
   expect(page.$("#composer textarea").value).toBe("Fix the build");
   expect(desk.turns).toEqual([]);
 });
@@ -1227,11 +1278,11 @@ it("brings back the message and the reason when a slow start fails after its she
   const setup = slowly(desk);
   page.type(page.$("#first-message"), "Fix the build");
   start(page).click();
-  await vi.waitFor(() => expect(progress(page)).toContain("Setting up on"), 20000);
+  await soon(() => expect(progress(page)).toContain("Setting up on"));
   page.$("#close-new-thread").click();
   expect(page.$("#new-thread-sheet").open).toBe(false);
   setup.fail("The disk is full.");
-  await vi.waitFor(() => expect(page.$("#new-thread-sheet").open).toBe(true), 20000);
+  await soon(() => expect(page.$("#new-thread-sheet").open).toBe(true));
   expect(page.$(form + " .new-thread-error").textContent).toContain("The disk is full.");
   expect(page.$("#first-message").value).toBe("Fix the build");
   expect(desk.turns).toEqual([]);
@@ -1257,7 +1308,7 @@ it("repeats an unanswered Start exactly, though the computer has dropped its mod
   let cut = true;
   net.studio.create = async request => {
     const created = await create(request);
-    if (cut) { cut = false; page.drop(); }
+    if (cut) { cut = false; net.unreachable = true; page.drop(); }
     return created;
   };
   await page.pick("Reasoning", "high");
@@ -1265,7 +1316,8 @@ it("repeats an unanswered Start exactly, though the computer has dropped its mod
   page.type(page.$(form + " textarea"), "Again");
   start(page).click();
   await vi.waitFor(() => expect(net.studio.created).toHaveLength(1), 3000);
-  await vi.waitFor(() => expect(start(page).getAttribute("aria-label")).toBe("Start thread"), 3000);
+  await soon(() => expect(start(page).getAttribute("aria-label")).toBe("Start thread"));
+  net.unreachable = false;
   net.studio.backends = [{ ...catalog[0], defaultModel: "plain", models: [{ id: "other" }] }, catalog[1]];
   net.studio.git = { worktreeCreationAvailable: false };
   page.$("#close-new-thread").click();

@@ -28,7 +28,7 @@ import { gatewaySession, type GatewayWindow, type RemoteOwner } from "./gateway"
 import { age, groups, route, work, type Computer, type Review, type Thread, type Work } from "./dashboard";
 import { belongs, combine, pairedWith, serves, through } from "./combined";
 import { TodoReads } from "./todo-reads";
-import { followStart, LaunchControls, launchState, launchValues, modelItems, modelValue, parseModelValue, Pick, pickModel, pickSetting, type LaunchPicks, type LaunchPlace } from "./launch";
+import { followStart, LaunchControls, launchState, launchValues, lostAnswer, lostMisses, modelItems, modelValue, parseModelValue, Pick, pickModel, pickSetting, type LaunchPicks, type LaunchPlace } from "./launch";
 import { decodeLaunchTargets, decodeTodos, refusalText, renderTodoCard, type ConnectLaunchTargets, type ConnectTodo } from "./todos";
 
 
@@ -235,14 +235,26 @@ type NewThreadDraft = {
 };
 const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
-/** A thread opens by itself only over the list, never over what a person is reading. */
-async function listShown() {
-  while (!activeDashboard || activeDashboard.signal.aborted || document.hidden || !detailPane.hidden) await pause(500);
-  return activeDashboard;
+const emptyThread = (): NewThreadDraft => ({ text: "", images: new DraftImages() });
+const inUse = (draft: NewThreadDraft) => !!(draft.text.trim() || draft.images.count || draft.starting || draft.problem);
+let newThread = emptyThread();
+// What a person was writing when a slow Start failed and its draft came back.
+const shelved: NewThreadDraft[] = [];
+function bringBack(draft: NewThreadDraft) {
+  if (newThread === draft) return;
+  if (inUse(newThread)) shelved.push(newThread);
+  newThread = draft;
 }
 
-const emptyThread = (): NewThreadDraft => ({ text: "", images: new DraftImages() });
-let newThread = emptyThread();
+/**
+ * A slow Start shows its thread, or why there is none, only over the list. It
+ * never covers what a person is reading, or another thread they are writing.
+ */
+async function listShown(draft: NewThreadDraft) {
+  while (!activeDashboard || activeDashboard.signal.aborted || document.hidden || !detailPane.hidden
+    || (newThreadSheet.open && !draft.show)) await pause(500);
+  return activeDashboard;
+}
 const watched = new Set<string>();
 const watchButton = byId("watch") as HTMLButtonElement;
 const dirtyLocal = new Map<Computer, ReturnType<typeof setTimeout>>();
@@ -1015,11 +1027,6 @@ function openDashboard(returnTo?: ReviewReturn) {
   const closeNewThread = bindSheetDismiss(newThreadSheet, { signal: sheetListeners.signal });
   const closeNewThreadBtn = byId("close-new-thread");
   closeNewThreadBtn.addEventListener("click", closeNewThread, { signal: sheetListeners.signal });
-  newThreadSheet.addEventListener("close", () => {
-    newThread.images.changed = () => {};
-    newThread.show = undefined;
-    newThreadForm.replaceChildren();
-  }, { signal: sheetListeners.signal });
   signal.addEventListener("abort", () => {
     if (newThreadSheet.open) newThreadSheet.close();
     newThreadForm.replaceChildren();
@@ -1051,11 +1058,17 @@ function openDashboard(returnTo?: ReviewReturn) {
   function openNewThreadSheet(preferredProject?: string) {
     const eligible = launchTargets();
     if (!eligible.length || signal.aborted) return;
+    if (!inUse(newThread)) newThread = shelved.pop() ?? newThread;
     // Closing the sheet keeps what was written and pasted.
     const shownSheet = new AbortController();
-    newThreadSheet.addEventListener("close", () => shownSheet.abort(), { once: true });
     const draft = newThread;
-    const kept = !!(draft.text.trim() || draft.images.count || draft.starting || draft.problem);
+    newThreadSheet.addEventListener("close", () => {
+      shownSheet.abort();
+      draft.images.changed = () => {};
+      draft.show = undefined;
+      newThreadForm.replaceChildren();
+    }, { once: true });
+    const kept = inUse(draft);
     if (!kept) draft.request = draft.picks = draft.places = undefined;
     let selected = (kept ? eligible.find(target => target.id === draft.owner) : undefined)
       ?? (filter ? eligible.find(target => target.id === filter) : undefined) ?? eligible[0]!;
@@ -1353,16 +1366,28 @@ function openDashboard(returnTo?: ReviewReturn) {
           remote ?? owner.host.id, reqId, created, asking, projectKey, model, titleHint, sent,
         );
         settle();
-        let receiptPage = await viewer.read("command.dispatch", req, remote);
-        if (receiptPage.get(4) === "dispatching") {
+        const lookup = createThreadLookup(remote ?? owner.host.id, reqId);
+        // The session can be another one by now, or none for a while.
+        const ask = () => activeDashboard?.viewer(owner.host)?.read("command.receipt", lookup, remote);
+        // From here the Start has a life of its own, and New is free for another.
+        const slow = () => {
+          if (draft.following) return;
           draft.following = name;
+          if (newThread === draft) newThread = emptyThread();
           draft.show?.();
-          const lookup = createThreadLookup(remote ?? owner.host.id, reqId);
-          // The session can be another one by now, or none for a while.
-          receiptPage = await followStart(() => activeDashboard?.viewer(owner.host)?.read("command.receipt", lookup, remote));
-        } else if (signal.aborted) return;
+        };
+        let receiptPage = await viewer.read("command.dispatch", req, remote).catch((error: unknown) => {
+          // An iPhone locked right after Start loses the answer, not the thread.
+          if (!sent || !lostAnswer(error)) throw error;
+          return followStart(ask, slow, lostMisses);
+        });
+        if (receiptPage.get(4) === "dispatching") {
+          slow();
+          receiptPage = await followStart(ask);
+        }
         // The list can be another one by now, as this iPhone may have slept.
-        const list = await listShown();
+        const list = await listShown(draft);
+        if (!computers.some(({ id }) => id === owner.host.id)) throw new Error(name + " is no longer paired with this iPhone.");
         const result = receiptPage.get(9);
         if (!(result instanceof Map)) throw new Error("Unexpected response from computer.");
         const createdThreadId = String(result.get(1) ?? "");
@@ -1405,11 +1430,16 @@ function openDashboard(returnTo?: ReviewReturn) {
         draft.starting = false;
         draft.following = undefined;
         // The sheet can have been closed, or opened again, since Start.
-        if (draft.show) draft.show(problem, stale);
-        else if (problem) {
+        if (draft.show) {
+          if (problem) bringBack(draft);
+          draft.show(problem, stale);
+        } else if (problem) {
           draft.problem = problem;
           // Nobody is waiting at the sheet after minutes. Bring back what they wrote, and why.
-          if (followed) void listShown().then(list => { if (draft.problem && !newThreadSheet.open) list.newThread(); });
+          if (followed) void listShown(draft).then(list => {
+            bringBack(draft);
+            list.newThread();
+          });
         }
       }
     };

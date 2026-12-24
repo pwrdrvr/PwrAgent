@@ -2,7 +2,7 @@ import fc from "fast-check";
 import { afterEach, expect, it, vi } from "vitest";
 import { ReadError } from "../packages/federation/relay/viewer";
 import { WireErrorCode as E } from "../packages/shared/src/contracts/pwf3";
-import { followEveryMs, followMisses, followStart, launchState, launchValues, pickModel, pickSetting } from "../apps/ios/launch";
+import { followEveryMs, followMisses, followStart, launchState, launchValues, lostMisses, pickModel, pickSetting } from "../apps/ios/launch";
 
 const levels = ["low", "medium", "high"], speeds = ["standard", "fast", "ultrafast"], access = ["default", "auto", "full-access"];
 const list = values => fc.subarray(values);
@@ -80,10 +80,10 @@ const quiet = ["none", "offline", "late", "dropped"];
 const asks = fc.array(fc.record({
   // What the next ask meets: no session, an unreachable computer, a lost reply, a closed socket, or an answer.
   meets: fc.constantFrom(...quiet, "working", "working", "done", "refused", "restarted"),
-  times: fc.constantFrom(1, 2, followMisses - 1, followMisses), locked: fc.nat(100),
+  times: fc.constantFrom(1, 2, lostMisses, followMisses - 1, followMisses), locked: fc.nat(100),
 }), { minLength: 1, maxLength: 8, size: "max" });
 
-async function follow(steps) {
+async function follow(steps, heard = true) {
   vi.useFakeTimers({ toFake: ["setTimeout"] });
   const page = { hidden: false };
   vi.stubGlobal("document", page);
@@ -98,17 +98,17 @@ async function follow(steps) {
       late: E.ERR_DEADLINE_EXCEEDED, refused: E.ERR_INVALID_REQUEST, restarted: E.ERR_RESOURCE_NOT_FOUND }[meets], meets));
   };
   // The person's view: every answer resets their patience, and a locked iPhone does not use it.
-  let want, silence = 0, count = 0;
+  let want, silence = 0, count = 0, started = 0, patience = heard ? followMisses : lostMisses;
   for (const { meets } of [...line, { meets: "done" }]) {
     count++;
     if (meets === "done") want = "completed";
     else if (meets === "refused") want = E.ERR_INVALID_REQUEST;
     else if (meets === "restarted") want = E.ERR_PEER_DISCONNECTED;
-    else if (meets === "working") silence = 0;
-    else if (++silence === followMisses) want = E.ERR_PEER_DISCONNECTED;
+    else if (meets === "working") { silence = 0; patience = followMisses; }
+    else if (++silence === patience) want = E.ERR_PEER_DISCONNECTED;
     if (want) break;
   }
-  const done = followStart(ask).then(answer => { lastly = answer.get(4); }, error => { lastly = error.code; });
+  const done = followStart(ask, () => { started++; }, heard ? undefined : lostMisses).then(answer => { lastly = answer.get(4); }, error => { lastly = error.code; });
   while (lastly === undefined) {
     const { locked } = line[at] ?? { locked: 0 };
     page.hidden = true;
@@ -119,10 +119,12 @@ async function follow(steps) {
   await done;
   expect(lastly).toBe(want);
   expect(at).toBe(count);
+  // The sheet says it is being set up only once the computer has said so.
+  expect(started).toBe(line.slice(0, count).filter(({ meets }) => meets === "working").length);
 }
 
 it("property: following a Start ends with what the computer says, and gives up only on a computer that stays silent", async () => {
-  await fc.assert(fc.asyncProperty(asks, follow), { numRuns: Number(process.env.MBT_RUNS ?? 20) });
+  await fc.assert(fc.asyncProperty(asks, fc.boolean(), follow), { numRuns: Number(process.env.MBT_RUNS ?? 20) });
 }, process.env.MBT_RUNS ? 120_000 : undefined);
 
 it("keeps following across an hour in a pocket and a new network", () => follow([
