@@ -612,6 +612,20 @@ it("withdraws a linked open PR when a truncated inventory confirms it ended", as
   expect(screen.getByRole("button", { name: /^fix\/focus/ })).toBeVisible();
 });
 
+it("retires the verified branch too when a truncated inventory confirms its exact PR head merged", async () => {
+  const { read } = depot(2);
+  await load();
+  await confirmPublication(read);
+  read.mockResolvedValueOnce({
+    ...list(2), pullRequests: list(2).pullRequests.slice(1), truncated: true,
+    terminalPullRequestNumbers: [1], mergedPullRequestHeads: [{ number: 1, headOid }],
+  });
+  await load();
+  expect(screen.queryByRole("button", { name: /^Improve cache 1/ })).toBeNull();
+  expect(screen.queryByRole("button", { name: /^fix\/focus/ })).toBeNull();
+  expect(prRow(2)).toBeVisible();
+});
+
 it("compares an explicitly tracked off-page PR in one selected read through the local row", async () => {
   const { read } = depot(25);
   await load();

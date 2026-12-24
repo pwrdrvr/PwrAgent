@@ -25,7 +25,7 @@ import {
   type ThreadTodoStalenessPrSummary,
   type ThreadTodoStalenessThreadContext,
 } from "@pwragent/shared/thread-todo-staleness";
-import { buildThreadIdentityKey, type PrSummary } from "@pwragent/shared/contracts/navigation";
+import { buildThreadIdentityKey, resolvePullRequestIdentity, type PrSummary } from "@pwragent/shared/contracts/navigation";
 import { federatedThreadIdentityKey } from "@pwragent/shared/contracts/federation";
 import type {
   FactoryAutopilotCommand,
@@ -1057,10 +1057,10 @@ function FactoryWorkspace(props: {
         setLocalRefreshNonce((n) => n + 1);
       }, REVIEW_COVERAGE_REFRESH_DEBOUNCE_MS);
     };
-    const scheduleThreadProjectionRefresh = () => {
-      if (scopedProjectsRef.current.length === 0) return;
+    const scheduleThreadProjectionRefresh = (projects = scopedProjectsRef.current) => {
+      if (projects.length === 0) return;
       coverageGenRef.current += 1;
-      for (const project of scopedProjectsRef.current) {
+      for (const project of projects) {
         dirtyCoverageKeysRef.current.add(project.key);
       }
       pendingAutopilotRefreshRef.current = true;
@@ -1082,16 +1082,28 @@ function FactoryWorkspace(props: {
         scheduleThreadProjectionRefresh();
       }
       if (refreshDecision.refreshLocalItems) {
+        if (method === "thread/pullRequests/updated") prePrRequestSeqRef.current += 1;
         scheduleLocalRefresh();
       }
-      if (refreshDecision.stopAfterRefresh || isRemote) return;
       if (method === "pullRequest/status/updated") {
-        const prParams = event.notification.params as { pr?: PrSummary } | undefined;
-        if (prParams?.pr) {
-          prStatusStore.observeLiveStatuses([prParams.pr], Date.now());
-        }
+        const pr = (event.notification.params as { pr?: PrSummary } | undefined)?.pr;
+        if (!pr) return;
+        if (!isRemote) prStatusStore.observeLiveStatuses([pr], Date.now());
+        const identity = resolvePullRequestIdentity(pr);
+        const keys = new Set([identity, identity.sourceRepository].flatMap((ref) => {
+          const key = ref && normalizeCanonicalRepositoryKey(`${ref.provider}/${ref.org}/${ref.repo}`);
+          return key ? [key] : [];
+        }));
+        const affected = (project: FactoryProjectOption) => keys.has(projectRepositoryKey(project) ?? "");
+        if (![...projectByKeyRef.current.values()].some(affected)) return;
+        // The attachment list need not change on close, reopen or merge.
+        // Discard an earlier local read even during the debounce interval.
+        prePrRequestSeqRef.current += 1;
+        scheduleLocalRefresh();
+        scheduleThreadProjectionRefresh(scopedProjectsRef.current.filter(affected));
         return;
       }
+      if (refreshDecision.stopAfterRefresh || isRemote) return;
       if (method !== "factory/reviewCoverage/updated") return;
       const notification = event.notification as FactoryReviewCoverageUpdatedNotification;
       const targetKey = notification.params.projectKey;
