@@ -1,5 +1,6 @@
 import { fields, type Machine } from "../../packages/federation/relay/viewer";
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
+import { sanitizeProjectDisplayName } from "../../packages/shared/src/connect-display-labels";
 
 export type Computer = Machine & { device: string; team: string };
 // remote is the owner behind this computer's gateway, and machine its label.
@@ -66,7 +67,7 @@ export function work(host: Computer, value: Value): Work {
   return {
     host, id, backend, title: text(4) || "Untitled thread", state, group,
     updated: Number(row.get(8) ?? 0), created: Number(row.get(27) ?? 0),
-    unread: row.get(19) === true, project: text(20), reviews,
+    unread: row.get(19) === true, project: sanitizeProjectDisplayName(row.get(20)) ?? "", reviews,
     omitted: Number(row.get(22) ?? 0) - reviews.length, summary: text(23),
     pinned: row.get(25) === true,
   };

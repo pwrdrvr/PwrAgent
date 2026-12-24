@@ -7,6 +7,7 @@ import type {
   CloudflareSetupRequest, CloudflareSetupStatus, ConnectGatewayReadiness,
 } from "@pwragent/shared/contracts/federation-cloudflare";
 import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
+import { FALLBACK_LOCAL_MACHINE_LABEL, sanitizeMachineDisplayName } from "@pwragent/shared/connect-display-labels";
 import { navigationQueryEventRequiresRefresh } from "@pwragent/shared/navigation-query-events";
 import { getDesktopBackendRegistry } from "../app-server/backend-registry";
 import { getMainLogger } from "../log";
@@ -349,10 +350,7 @@ class ManagedConnect {
         access: phone => runtime.connectBridge.threadAccess(phone),
         version: (phone, owner) => runtime.connectBridge.ownerVersion(phone, owner),
         threads: (phone, owner) => runtime.connectBridge.ownerThreads(phone, owner),
-        labels: () => new Map(runtime.connectedPeerTargets().flatMap(({ target, label }) => {
-          const name = displayName(label);
-          return name ? [[target.instanceId, name] as const] : [];
-        })),
+        labels: () => connectPeerDisplayLabels(runtime.connectedPeerTargets()),
         retained: (device, grants, owners) => active()
           && this.pins.some(pin => !pin.revoked && pin.id === device && (pin.scopes & grants) === grants)
           ? runtime.connectBridge.remainingSummaryOwners(owners) : undefined,
@@ -480,13 +478,21 @@ class ManagedConnect {
   }
 }
 
-function displayName(value: string) {
-  const name = value.trim();
-  return name && name.length <= 64 && !/[\p{Cc}\p{Cf}\uD800-\uDFFF]/u.test(name) ? name : undefined;
+export function connectPeerDisplayLabels(
+  peers: readonly { target: { instanceId: string }; label: string; shortLabel?: string }[],
+): Map<string, string> {
+  return new Map(peers.flatMap(({ target, label, shortLabel }) => {
+    const name = sanitizeMachineDisplayName(shortLabel ?? label, { instanceId: target.instanceId })
+      ?? sanitizeMachineDisplayName(label, { instanceId: target.instanceId });
+    return name ? [[target.instanceId, name] as const] : [];
+  }));
 }
 
 function ownerName() {
-  return displayName(getConnectOwner().localFederationDisplayName()) ?? "Computer";
+  const owner = getConnectOwner();
+  return sanitizeMachineDisplayName(owner.localFederationDisplayName(), {
+    instanceId: owner.localFederationInstanceId?.(),
+  }) ?? FALLBACK_LOCAL_MACHINE_LABEL;
 }
 
 let current: ManagedConnect | undefined;

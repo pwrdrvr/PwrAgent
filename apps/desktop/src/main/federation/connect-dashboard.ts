@@ -8,6 +8,7 @@ import { record, seq, string, tuple } from "@pwragent/federation/pwf3-navigation
 import type { DashboardChange } from "@pwragent/shared/contracts/pwf3-registry";
 import type { Baseline, Candidate, Contributor, DashboardHistory, Head } from "./connect-dashboard-history";
 import type { FederationEventSubscription } from "@pwragent/shared/contracts/federation";
+import { sanitizeMachineDisplayName } from "@pwragent/shared/connect-display-labels";
 import {
   Pwf3PeerRole, Pwf3ProfileId as Profile, WireErrorCode as E,
   type CollectionRead, type CollectionResponse, type DetCbor, type Pwf3IpcResult,
@@ -301,11 +302,15 @@ export class ConnectDashboard {
     const digest = createHash("sha256");
     for (const [id, { state, revision }] of [...contributors].sort(([a], [b]) => a < b ? -1 : 1)) {
       const shown = silent.size && id === local ? "catching-up" : state;
-      const entry = detailed && id !== local ? tuple(id, shown, access?.get(id), labels?.get(id), version(id)) : tuple(id, shown);
+      const safeLabel = detailed && id !== local
+        ? sanitizeMachineDisplayName(labels?.get(id), { instanceId: id })
+        : undefined;
+      const entry = detailed && id !== local ? tuple(id, shown, access?.get(id), safeLabel, version(id)) : tuple(id, shown);
       coverage.push(entry);
       digest.update(encodeCbor([entry, revision]));
     }
-    const metadata = profile >= 3 ? tuple(coverage, 90, local, contributors.get(local)!.name) : tuple(coverage, 90);
+    const localName = sanitizeMachineDisplayName(contributors.get(local)!.name, { instanceId: local });
+    const metadata = profile >= 3 ? tuple(coverage, 90, local, localName) : tuple(coverage, 90);
     return { rev: digest.digest(), metadata };
   }
 

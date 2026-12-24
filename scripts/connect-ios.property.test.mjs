@@ -1269,3 +1269,166 @@ it("DST: to-dos from other computers settle on what each one has, in any order o
   await fc.assert(fc.asyncProperty(fc.array(todoStep, { maxLength: 24, size: "max" }), fc.constantFrom(2, 300, 7000), replayTodos),
     { numRuns: Number(process.env.MBT_RUNS ?? 40) });
 });
+
+const labelNavStep = fc.oneof(
+  fc.record({
+    kind: fc.constant("reorder"),
+    bump: fc.integer({ min: 0, max: 3 }),
+    peerAName: fc.constantFrom(
+      undefined,
+      "pwr_10000001-aaaa-4bbb-8ccc-000000000001",
+      "Workstation A",
+      "Workstation A / dev",
+      "Studio Mini",
+    ),
+    peerBProject: fc.constantFrom("", "directory:/Users/dev/work/beacon", "proj:deadbeef", "beacon", "cobalt"),
+  }),
+  fc.record({ kind: fc.constant("tap"), index: fc.integer({ min: 0, max: 3 }) }),
+  fc.record({ kind: fc.constant("tapDuringReorder"), index: fc.integer({ min: 0, max: 3 }), bump: fc.integer({ min: 0, max: 3 }) }),
+  fc.record({ kind: fc.constant("retargetTap"), pressIndex: fc.integer({ min: 0, max: 3 }), clickIndex: fc.integer({ min: 0, max: 3 }) }),
+);
+
+it("property: live reorders, renames, opaque metadata, and retargeted taps never leak raw IDs or open the wrong thread", async () => {
+  const localId = "pwr_aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+  const peerAId = "pwr_10000001-aaaa-4bbb-8ccc-000000000001";
+  const peerBId = "pwr_10000002-aaaa-4bbb-8ccc-000000000002";
+  const rawLeak = /pwr_[a-f0-9-]{8,}|000001|000002|directory:|proj:|\/Users\//i;
+
+  await fc.assert(fc.asyncProperty(fc.array(labelNavStep, { minLength: 1, maxLength: 8, size: "max" }), async steps => {
+    try {
+      let peerAName = peerAId;
+      let peerBProject = "directory:/Users/dev/work/beacon";
+      const specs = [
+        { owner: localId, id: "t-same", title: "Release checklist", project: "cobalt", updated: 40 },
+        { owner: peerAId, id: "t-same", title: "Investigate telemetry spike", project: "atlas", updated: 30 },
+        { owner: localId, id: "t-below", title: "Pin onboarding proposal", project: "cobalt", updated: 20 },
+        { owner: peerBId, id: "t-peer-b", title: "Profile worker pool", project: peerBProject, updated: 10 },
+      ];
+      let rev = 0;
+      let seq = 0;
+      let clock = 100;
+      const buildMeta = () => tuple([
+        tuple(localId, "included"),
+        tuple(peerAId, "included", 7, peerAName, 7),
+        tuple(peerBId, "included", 7, undefined, 7),
+      ], 90, localId, "Studio Mini");
+      const sortedRows = () => [...specs]
+        .sort((a, b) => b.updated - a.updated || (a.owner < b.owner ? -1 : a.owner > b.owner ? 1 : 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+        .map(s => {
+          const inner = tuple(s.id, undefined, undefined, s.title, undefined, 1, undefined, s.updated)
+            .set(17, "codex").set(18, "running").set(19, false);
+          const proj = s.owner === peerBId ? peerBProject : s.project;
+          if (proj) inner.set(20, proj);
+          return tuple(s.owner, inner);
+        });
+      let listener;
+      const routed = [];
+      const page = () => tuple(3, new Uint8Array(32).fill(rev), tuple(9, seq), undefined, undefined, sortedRows()).set(10, buildMeta());
+      vi.spyOn(crypto.subtle, "digest").mockImplementation(async (_, bytes) =>
+        Uint8Array.from(createHash("sha256").update(bytes).digest()).buffer);
+      dom = new JSDOM(source("Web/index.html"), { pretendToBeVisual: true });
+      vi.stubGlobal("window", dom.window);
+      vi.stubGlobal("document", dom.window.document);
+      dom.window.HTMLDialogElement.prototype.showModal ??= function () { this.open = true; };
+      dom.window.HTMLDialogElement.prototype.close ??= function () { this.open = false; this.dispatchEvent(new dom.window.Event("close")); };
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+      const host = { id: ownerId, hostname: "mini.example.com", label: "Studio Mini", key: "A".repeat(43), team: "team.cloudflareaccess.com", device: phoneKey, protocol: 3, provisioned: true };
+      dom.window.webkit = { messageHandlers: { phone: { postMessage: vi.fn(async ({ action, slot }) => {
+        if (action === "read" && slot === "hosts") return JSON.stringify([host]);
+        if (action === "public") return phoneKey;
+        if (action === "open") return "ready";
+        return "";
+      }) } } };
+      openViewer.mockImplementation(async (_host, identity, signal, _inv, offline) => {
+        identity.socket.addEventListener("close", () => { if (!signal.aborted) offline(); });
+        return {
+          navigation: 5, todos: 0, scopes: 7, routing: true, actions: true, dashboard: true,
+          checkLiveness() {}, close: () => identity.socket.close(), followThread() {}, followText() {}, closeDashboard() {},
+          followDashboard(_cursor, l) { listener = l; l.ready(); },
+          async read(method, params, owner) {
+            if (method === "collection.read" && !owner && params.get(2).get(1) === "gateway") return page();
+            if (method === "collection.read" && params.get(2).get(1) === "exact") {
+              const key = params.get(2).get(3);
+              const match = specs.find(s => s.owner === localId && s.id === key.get(1));
+              return new Map([[6, [tuple(key.get(1), undefined, undefined, match?.title ?? "Thread").set(17, key.get(2))]]]);
+            }
+            if (method === "thread.history") {
+              routed.push({ owner: owner ?? localId, threadId: params.get(1).get(1) });
+              return tuple([tuple("m1", [tuple("m1", "assistant", "From " + (owner ?? localId), "message", 0)])], undefined, undefined, tuple(1, 0));
+            }
+            return new Map([[6, []]]);
+          },
+        };
+      });
+      await import("../apps/ios/client");
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(0);
+      const main = document.getElementById("main");
+      const detail = document.getElementById("detail");
+      const detailStatus = document.getElementById("detail-status");
+      const pushBatch = () => {
+        rev++;
+        const rows = sortedRows();
+        const order = rows.map(r => tuple(r.get(1), "codex", r.get(2).get(1)));
+        const change = tuple(new Uint8Array(32).fill(rev), order, rows, buildMeta());
+        listener.batch(tuple(1, seq, ++seq, [change], undefined, 9));
+      };
+      const assertNoLeaks = () => {
+        expect(main.textContent ?? "").not.toMatch(rawLeak);
+        expect(detailStatus.textContent ?? "").not.toMatch(rawLeak);
+      };
+      assertNoLeaks();
+      for (const step of steps) {
+        const buttons = [...main.querySelectorAll("button.thread")];
+        if (!buttons.length) continue;
+        if (step.kind === "reorder") {
+          specs[step.bump % specs.length].updated = ++clock;
+          peerAName = step.peerAName;
+          peerBProject = step.peerBProject;
+          pushBatch();
+          await vi.advanceTimersByTimeAsync(0);
+        } else if (step.kind === "tap") {
+          const btn = buttons[step.index % buttons.length];
+          const [ , , expectedId, expectedRemote ] = JSON.parse(btn.dataset.key);
+          const expectedOwner = expectedRemote ?? localId;
+          routed.length = 0;
+          btn.click();
+          await vi.advanceTimersByTimeAsync(0);
+          expect(routed).toEqual([{ owner: expectedOwner, threadId: expectedId }]);
+          assertNoLeaks();
+          document.getElementById("back").click();
+          await vi.advanceTimersByTimeAsync(0);
+        } else if (step.kind === "tapDuringReorder") {
+          const btn = buttons[step.index % buttons.length];
+          const [ , , expectedId, expectedRemote ] = JSON.parse(btn.dataset.key);
+          const expectedOwner = expectedRemote ?? localId;
+          routed.length = 0;
+          btn.dispatchEvent(new dom.window.Event("pointerdown", { bubbles: true }));
+          specs[step.bump % specs.length].updated = ++clock;
+          pushBatch();
+          btn.dispatchEvent(new dom.window.Event("pointerup", { bubbles: true }));
+          btn.click();
+          await vi.advanceTimersByTimeAsync(0);
+          expect(routed).toEqual([{ owner: expectedOwner, threadId: expectedId }]);
+          assertNoLeaks();
+          document.getElementById("back").click();
+          await vi.advanceTimersByTimeAsync(0);
+        } else if (step.kind === "retargetTap") {
+          const pressBtn = buttons[step.pressIndex % buttons.length];
+          const clickBtn = buttons[step.clickIndex % buttons.length];
+          if (pressBtn === clickBtn) continue;
+          routed.length = 0;
+          pressBtn.dispatchEvent(new dom.window.Event("pointerdown", { bubbles: true }));
+          pressBtn.dispatchEvent(new dom.window.Event("pointerup", { bubbles: true }));
+          clickBtn.click();
+          await vi.advanceTimersByTimeAsync(0);
+          expect(detail.hidden).toBe(true);
+          expect(routed).toEqual([]);
+        }
+        assertNoLeaks();
+      }
+    } finally {
+      teardown();
+    }
+  }), { numRuns: Number(process.env.MBT_RUNS ?? 6) });
+});

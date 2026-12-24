@@ -18,6 +18,7 @@ import {
   type ThreadTodoMergeMethod,
 } from "@pwragent/shared/contracts/thread-todos";
 import { formatDirectoryDisplayLabel, SCRATCH_WORKSPACE_LABEL } from "@pwragent/shared/directory-navigation";
+import { FALLBACK_PROJECT_UNAVAILABLE_LABEL, sanitizeProjectDisplayName } from "@pwragent/shared/connect-display-labels";
 import { createCollectionService, projectCollection } from "../app-server/pwf3-collection-service";
 import { prSummariesEqual } from "../app-server/thread-pull-request-summaries";
 import { ThreadTodoError } from "../thread-todos/thread-todo-service";
@@ -226,7 +227,8 @@ function formatTodoAction(todo: ThreadTodo, todos: ConnectTodoPort) {
 }
 
 function todoRow(todo: ThreadTodo, thread: NavigationThreadSummary, todos: ConnectTodoPort) {
-  const projectLabel = todo.targetProject?.label ?? todo.sourceProject?.label;
+  const projectLabel = sanitizeProjectDisplayName(todo.targetProject?.label, { projectKey: todo.targetProject?.key })
+    ?? sanitizeProjectDisplayName(todo.sourceProject?.label, { projectKey: todo.sourceProject?.key });
   const action = formatTodoAction(todo, todos);
   const githubOnlyNote = !action && todo.ciApprovals?.length
     ? ["Review on GitHub:", ...todo.ciApprovals.slice(0, 2).map(e => e.url)].join(" ")
@@ -387,7 +389,9 @@ export class ConnectActions {
         && dir.localAvailability !== "unconfigured" && Boolean(dir.path))
       .map(dir => ({
         key: opaqueConnectProjectKey(dir.key),
-        label: formatDirectoryDisplayLabel(dir) || dir.label || "Project",
+        label: sanitizeProjectDisplayName(formatDirectoryDisplayLabel(dir), { projectKey: dir.key })
+          ?? sanitizeProjectDisplayName(dir.label, { projectKey: dir.key })
+          ?? FALLBACK_PROJECT_UNAVAILABLE_LABEL,
         defaultBackend: undefined as string | undefined,
       }))
       .filter(dir => {

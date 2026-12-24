@@ -148,6 +148,7 @@ jobs:
               "packages/shared/src/codex-model-order.ts",
               "packages/shared/src/codex-model-providers.ts",
               "packages/shared/src/codex-provider-gateway.ts",
+              "packages/shared/src/connect-display-labels.ts",
               "packages/shared/src/contracts/celestial.ts",
               "packages/shared/src/contracts/durable-turn-requests.ts",
               "packages/shared/src/contracts/forge-references.ts",

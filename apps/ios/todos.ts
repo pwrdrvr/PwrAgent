@@ -1,5 +1,10 @@
 import { WireErrorCode, type DetCbor } from "../../packages/shared/src/contracts/pwf3";
 import {
+  FALLBACK_PROJECT_UNAVAILABLE_LABEL,
+  sanitizeProjectDisplayName,
+  sanitizeUserVisibleErrorText,
+} from "../../packages/shared/src/connect-display-labels";
+import {
   fields, ReadError, todoActionDispatch, todoCheckDispatch, todoDeployDispatch, todoResolveDispatch, tuple,
   type openViewer,
 } from "../../packages/federation/relay/viewer";
@@ -79,7 +84,7 @@ export type ConnectLaunchTargets = {
 /** Say why another computer did not answer, without claiming an outcome. */
 export function refusalText(error: unknown, name: string) {
   if (!(error instanceof ReadError)) return;
-  if (error.detail) return error.detail;
+  if (error.detail) return sanitizeUserVisibleErrorText(error.detail);
   if (error.code === WireErrorCode.ERR_PEER_OFFLINE) return name + " is offline. Try again when it reconnects.";
   if (error.code === WireErrorCode.ERR_PEER_DISCONNECTED || error.code === WireErrorCode.ERR_DEADLINE_EXCEEDED) {
     return name + " didn’t confirm this. Check it there before you try again.";
@@ -101,9 +106,11 @@ export function decodeLaunchTargets(page: Fields): ConnectLaunchTargets {
     for (const raw of rows) {
       const row = fields(raw);
       const key = str(row.get(1));
-      const label = str(row.get(2));
+      const rawLabel = str(row.get(2));
       const kind = row.get(3) === "scratch" ? "scratch" : "project";
-      if (!key || !label) continue;
+      if (!key || !rawLabel) continue;
+      const label = sanitizeProjectDisplayName(rawLabel, { projectKey: key })
+        ?? (kind === "scratch" ? "Scratch" : FALLBACK_PROJECT_UNAVAILABLE_LABEL);
       projects.push({ key, label, kind, defaultBackend: str(row.get(4)) });
     }
   }
@@ -194,7 +201,7 @@ export function decodeTodos(host: Computer, page: Fields, remote?: string): Conn
       backend,
       threadId,
       threadTitle: str(row.get(4)),
-      project: str(row.get(5)),
+      project: sanitizeProjectDisplayName(row.get(5)),
       title,
       detail: str(row.get(7)),
       kind,
@@ -308,7 +315,7 @@ export function renderTodoCard(todo: ConnectTodo, handlers: TodoCardHandlers): H
     card.append(el("p", todo.action.prompt, "todo-prompt"));
   }
 
-  const feedback = el("p", todo.error ?? "", todo.error ? "todo-error" : "todo-feedback");
+  const feedback = el("p", todo.error ? sanitizeUserVisibleErrorText(todo.error) : "", todo.error ? "todo-error" : "todo-feedback");
   if (!todo.error) feedback.hidden = true;
 
   let busy = todo.running;
