@@ -27,7 +27,7 @@ function relayCleanup() {
   };
 }
 
-function fixture() {
+function fixture(routed = true) {
   const signal = new AbortController();
   const send = vi.fn<(frame: Pwf3Frame) => void>();
   const cleanup = relayCleanup();
@@ -36,8 +36,8 @@ function fixture() {
   let authorized = true;
   const clear = vi.fn();
   const relay = new StreamRelay({
-    routing: { local: "D", next: () => "C", revoked: () => false,
-      source: () => authorized ? ["remote_pty"] : [] },
+    routing: { local: "D", next: () => routed ? "C" : undefined, revoked: () => false,
+      source: () => !routed ? undefined : authorized ? ["remote_pty"] : [] },
     direct: () => session, full: () => true, upstream: () => true, clear,
   });
   const id = 0x40000002;
@@ -47,8 +47,39 @@ function fixture() {
   const data = (frameType: number) => relay.forward(session, {
     lane: 4, flags: 0, streamId: id, frameType, payload: Buffer.alloc(0),
   });
-  return { id, open, send, data, clear, cleanup, revoke: () => { authorized = false; }, disconnect: () => signal.abort() };
+  const announce = () => { routed = true; StreamRelay.refresh(session); };
+  return { id, open, send, data, clear, cleanup, announce, revoke: () => { authorized = false; }, disconnect: () => signal.abort() };
 }
+
+// After A–C reconnects, B can learn of D before D learns of B. The
+// original request must suffice in either order, without granting early.
+it.each(["directory first", "request first"])("binds once after both sides have a route (%s)", async order => {
+  const { open, send, data, announce, disconnect } = fixture(false);
+  if (order === "directory first") announce();
+  const pending = open("D");
+  if (order === "request first") {
+    expect(await data(1)).toBeUndefined();
+    expect(send).not.toHaveBeenCalled();
+    announce();
+  }
+  await pending;
+  expect(send.mock.calls.map(([frame]) => frame.frameType)).toEqual([2]);
+  expect(await data(1)).toBe("B");
+  disconnect();
+});
+
+it.each(["revoke", "disconnect", "reset"])("does not admit a waiting PTY after %s", async reason => {
+  const { open, send, data, announce, revoke, disconnect } = fixture(false);
+  const pending = open("D");
+  if (reason === "revoke") revoke();
+  if (reason === "disconnect") disconnect();
+  if (reason === "reset") await data(6);
+  announce();
+  await pending;
+  expect(send.mock.calls.some(([frame]) => frame.frameType === 2)).toBe(false);
+  expect(await data(1)).toBeUndefined();
+  disconnect();
+});
 
 it.each(["reset", "disconnect", "revoke"])("retires the binding once after %s and drops late bytes", async reason => {
   const fixtureState = fixture();
