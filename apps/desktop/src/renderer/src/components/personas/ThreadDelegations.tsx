@@ -1,11 +1,18 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { AssignedAgent, TaskThread } from "@pwragent/shared/assigned-agents";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import type { PersonaTaskSummary } from "@pwragent/shared/persona-directory";
+import { ChevronRightIcon, CloseIcon } from "../../icons";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
+import { useSetupProposals } from "../../lib/useSetupProposals";
 import { Select } from "../Select";
+import { DISMISS_TOOLTIP } from "./dismissed-receipts";
+import {
+  delegationDismissed, delegationNeedsLook, delegationReceiptKey, delegationSettled, isSetupAgentRecord, threadDelegations,
+  useDismissedDelegations,
+} from "./delegation-receipts";
 import { PersonaWarning, projectIndex } from "./PersonaLabels";
 import {
   createDispatchRequestId,
@@ -15,6 +22,8 @@ import {
   taskStatusLabel,
   useTaskStatusAnnouncement,
 } from "./RoleTasks";
+import { threadSetupHistory } from "./setup-receipts";
+import { ThreadReceiptHistory } from "./ThreadReceiptHistory";
 import { usePersonaDirectory } from "./usePersonaDirectory";
 import "./personas.css";
 
@@ -163,7 +172,14 @@ export function ThreadDelegateSection({
     onDismiss: requestClose,
   });
 
-  if (!dispatchable) return null;
+  const history = <ThreadReceiptHistory
+    key={`${thread.source}:${thread.id}`}
+    origin={{ backend: thread.source, threadId: thread.id }}
+    tasks={directory?.tasks}
+    onOpenWorker={desktopApi?.openThreadInMainWindow
+      ? (worker) => void desktopApi.openThreadInMainWindow?.(worker) : undefined}
+  />;
+  if (!dispatchable) return history;
 
   const roleOptions = [
     ...(eligibleRoles.length !== 1 ? [{ value: "", label: "Choose role…" }] : []),
@@ -223,7 +239,7 @@ export function ThreadDelegateSection({
     }
   }
 
-  return <div className="persona-thread-delegate">
+  return <>{history}<div className="persona-thread-delegate">
     {!open ? (
       <div className="context-list__item">
         <button
@@ -338,7 +354,7 @@ export function ThreadDelegateSection({
         )}
       </form>
     )}
-  </div>;
+  </div></>;
 }
 
 const DELEGATIONS_FOCUS_EVENT = "pwragent:focus-delegations";
@@ -422,20 +438,28 @@ export function ThreadDelegations({
   onFocusHandled,
   onOpenWorker,
   onJumpToResult,
+  onFocusComposer,
 }: {
   origin: TaskThread;
   focusNonce?: number;
   onFocusHandled?: () => void;
   onOpenWorker?: (worker: TaskThread & { turnId?: string }) => void;
   onJumpToResult?: (task: PersonaTaskSummary) => void;
+  onFocusComposer?: () => void;
 }) {
   const { directory } = usePersonaDirectory();
+  const { state: setup } = useSetupProposals();
+  const proposals = setup?.proposals;
+  const setupLoading = setup !== undefined && !setup.error;
+  const { dismissed, dismiss } = useDismissedDelegations();
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [eventFocusNonce, setEventFocusNonce] = useState(() =>
     pendingDelegationsFocusKey === `${origin.backend}:${origin.threadId}` ? 1 : 0,
   );
   const cardRef = useRef<HTMLElement>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
+  // Where the dismissed row was, until the list without it has rendered.
+  const dismissedRow = useRef<number | undefined>(undefined);
   const originKey = `${origin.backend}:${origin.threadId}`;
 
   useEffect(() => {
@@ -454,84 +478,144 @@ export function ThreadDelegations({
   const workerNames = useMemo(() => {
     const map = new Map<string, string>();
     for (const worker of directory?.workers ?? []) {
-      map.set(`${worker.backend}:${worker.threadId}`, worker.name);
+      // An untitled worker is named by its thread id, which says nothing here.
+      if (worker.name !== worker.threadId) map.set(`${worker.backend}:${worker.threadId}`, worker.name);
     }
     return map;
   }, [directory]);
 
-  const tasks = useMemo(() => {
-    const all = directory?.tasks ?? [];
-    return all
-      .filter((task) =>
-        task.parent?.backend === origin.backend && task.parent?.threadId === origin.threadId,
-      )
-      .sort((a, b) => {
-        const aActive = isTaskActive(a.status) ? 1 : 0;
-        const bActive = isTaskActive(b.status) ? 1 : 0;
-        if (aActive !== bActive) return bActive - aActive;
-        return b.startedAt - a.startedAt;
-      });
-  }, [directory, origin.backend, origin.threadId]);
+  const all = useMemo(
+    () => threadDelegations(directory?.tasks ?? [], { backend: origin.backend, threadId: origin.threadId }),
+    [directory, origin.backend, origin.threadId],
+  );
+  // The thread renders for every streamed update. These change only with their records.
+  const { tasks, finished } = useMemo(() => {
+    // The setup receipt already covers the Agent it created. Until the requests
+    // load, wait rather than show a row that would then disappear.
+    const covered = proposals
+      ? threadSetupHistory(proposals, { backend: origin.backend, threadId: origin.threadId }).length > 0
+      : setupLoading;
+    const tasks = all.filter((task) => !(covered && isSetupAgentRecord(task))
+      && !(delegationSettled(task) && delegationDismissed(task, dismissed)));
+    return { tasks, finished: tasks.filter((task) => delegationSettled(task) && !delegationNeedsLook(task)) };
+  }, [all, dismissed, origin.backend, origin.threadId, proposals, setupLoading]);
 
-  const announcement = useTaskStatusAnnouncement(tasks);
+  const announcement = useTaskStatusAnnouncement(all);
   const effectiveFocusNonce = (focusNonce ?? 0) + eventFocusNonce;
 
+  // One request moves focus once, in the thread it was made for. Later changes
+  // to the list must not repeat it, and another thread must not inherit it.
+  const focusRequest = useRef({ originKey, nonce: 0, waiting: false });
+
   useEffect(() => {
-    if (!effectiveFocusNonce || tasks.length === 0) return;
+    const request = focusRequest.current;
+    if (request.originKey !== originKey) {
+      if (pendingDelegationsFocusKey === request.originKey) pendingDelegationsFocusKey = undefined;
+      Object.assign(request, { originKey, waiting: false });
+    }
+    if (effectiveFocusNonce > request.nonce) request.waiting = true;
+    request.nonce = effectiveFocusNonce;
+    if (!request.waiting || !directory) return;
     if (pendingDelegationsFocusKey === originKey) {
       pendingDelegationsFocusKey = undefined;
     }
+    if (tasks.length === 0) {
+      // Everything was dismissed. The next delegation is not what was asked for.
+      if (all.length > 0 && (proposals || !setupLoading)) request.waiting = false;
+      return;
+    }
+    request.waiting = false;
     cardRef.current?.scrollIntoView?.({ block: "nearest" });
     headingRef.current?.focus();
     onFocusHandled?.();
-  }, [effectiveFocusNonce, originKey, tasks.length, onFocusHandled]);
+  }, [all.length, effectiveFocusNonce, originKey, directory, proposals, setupLoading, tasks.length, onFocusHandled]);
+
+  useLayoutEffect(() => {
+    const index = dismissedRow.current;
+    if (index === undefined) return;
+    dismissedRow.current = undefined;
+    const rows = cardRef.current?.querySelectorAll<HTMLElement>("[data-delegation-row]");
+    const row = rows?.[Math.min(index, rows.length - 1)];
+    const target = row?.querySelector<HTMLElement>("[data-delegation-dismiss]") ?? row?.querySelector<HTMLElement>("button");
+    if (target) target.focus();
+    else onFocusComposer?.();
+  });
+
+  function hide(index: number, hidden: readonly PersonaTaskSummary[]) {
+    dismissedRow.current = index;
+    dismiss(...hidden.map(delegationReceiptKey));
+  }
 
   if (tasks.length === 0) return null;
 
-  return <section ref={cardRef} className="persona-card persona-delegations" aria-label="Delegations">
-    <h3 ref={headingRef} tabIndex={-1} className="settings-nav__group-label">Delegations</h3>
+  return <section ref={cardRef} className="persona-delegations" aria-label="Delegations">
+    <header className="persona-delegations__head">
+      <h3 ref={headingRef} tabIndex={-1} className="settings-nav__group-label">Delegations</h3>
+      {finished.length > 1 && <button
+        type="button"
+        className="button button--ghost"
+        onClick={() => hide(0, finished)}
+      >Dismiss finished</button>}
+    </header>
     <div className="persona-sr-only" role="status" aria-live="polite">{announcement}</div>
     <div className="persona-task-list">
-      {tasks.map((task) => {
+      {tasks.map((task, index) => {
         const isOpen = Boolean(expanded[task.id]);
-        const status = taskStatusLabel(task.status);
+        const created = isSetupAgentRecord(task);
+        const title = firstLine(task.title);
         const workerLabel = task.child
-          ? (workerNames.get(`${task.child.backend}:${task.child.threadId}`)
-            ?? (task.agentMode === "singleton" ? "Standing worker" : "Task worker"))
+          ? workerNames.get(`${task.child.backend}:${task.child.threadId}`)
+            ?? (task.agentMode === "singleton" ? "Standing worker" : undefined)
           : "Starting";
         const subtasks = task.children ?? [];
         const isTerminal = task.status === "completed" || task.status === "failed";
         const isDelivered = task.deliveryState === "delivered"
           || (!task.deliveryState && Boolean(task.resultDelivered));
         const shortExcerpt = task.resultExcerpt ? firstLine(task.resultExcerpt).slice(0, 180) : undefined;
-        return <div key={task.id} className="persona-task-row" data-status={task.status}>
+        const openWorker = task.child && onOpenWorker && <button
+          type="button"
+          className="button button--ghost"
+          aria-label={`Open ${task.roleName ?? "role"} worker`}
+          onClick={() => onOpenWorker(task.child!)}
+        >Open worker</button>;
+        return <div key={task.id} className="persona-task-row" data-status={task.status} data-delegation-row>
           <div className="persona-task-row__head">
-            <button
+            {created ? <div className="persona-task-line">
+              <span className="persona-task-title">{title}</span>
+              <span className="chip">Created</span>
+            </div> : <button
               type="button"
               className="persona-task-toggle"
               aria-expanded={isOpen}
               onClick={() => setExpanded((prev) => ({ ...prev, [task.id]: !prev[task.id] }))}
             >
-              <span className="persona-task-title">{firstLine(task.title)}</span>
-              <span className="chip">{status}</span>
-            </button>
-          </div>
-          <div className="persona-task-meta">
-            <span>{task.roleName ?? "Role"} · {workerLabel}</span>
-            {subtasks.length > 0 && (
-              <span>{subtasks.length} {subtasks.length === 1 ? "sub-task" : "sub-tasks"}</span>
-            )}
-          </div>
-          {isTerminal && isDelivered && <div className="persona-row persona-delegation-result">
-            {shortExcerpt && <span className="persona-muted">{shortExcerpt}</span>}
-            {onJumpToResult && <button
+              <ChevronRightIcon className="persona-task-chevron" size={12} />
+              <span className="persona-task-title">{title}</span>
+              <span className="chip">{taskStatusLabel(task.status)}</span>
+              <span className="persona-task-meta">
+                <span>{[task.roleName ?? "Role", workerLabel].filter(Boolean).join(" · ")}</span>
+                {subtasks.length > 0 && (
+                  <span>{subtasks.length} {subtasks.length === 1 ? "sub-task" : "sub-tasks"}</span>
+                )}
+              </span>
+            </button>}
+            {created && openWorker}
+            {isTerminal && isDelivered && onJumpToResult && <button
               type="button"
-              className="button button--secondary"
+              className="button button--ghost"
               onClick={() => onJumpToResult(task)}
             >Result in conversation</button>}
-          </div>}
+            {delegationSettled(task) && <button
+              type="button"
+              className="button button--ghost persona-icon-button tooltip-target"
+              data-delegation-dismiss
+              data-tooltip={DISMISS_TOOLTIP}
+              aria-label={`Dismiss ${title}`}
+              onClick={() => hide(index, [task])}
+            ><CloseIcon size={14} /></button>}
+          </div>
+          {isTerminal && shortExcerpt && <div className="persona-muted persona-task-summary">{shortExcerpt}</div>}
           {isTerminal && !isDelivered && <>
-            {shortExcerpt && <div className="persona-muted">{shortExcerpt}</div>}
             {(task.deliveryState === "pending" || task.deliveryState === "submitting") && (
               <div className="persona-muted">Result will post here after the current turn.</div>
             )}
@@ -540,25 +624,11 @@ export function ThreadDelegations({
               {formatDeliveryFailureReason(task.deliveryError) && (
                 <div className="persona-muted">{formatDeliveryFailureReason(task.deliveryError)}</div>
               )}
-              {task.child && onOpenWorker && <div className="persona-row">
-                <button
-                  type="button"
-                  className="button button--secondary"
-                  aria-label={`Open ${task.roleName ?? "role"} worker`}
-                  onClick={() => onOpenWorker(task.child!)}
-                >Open worker</button>
-              </div>}
+              {openWorker && <div className="persona-row">{openWorker}</div>}
             </PersonaWarning>}
             {task.deliveryState === "uncertain" && <PersonaWarning>
               <div>Couldn’t confirm the result posted here. Check above, or open the worker.</div>
-              {task.child && onOpenWorker && <div className="persona-row">
-                <button
-                  type="button"
-                  className="button button--secondary"
-                  aria-label={`Open ${task.roleName ?? "role"} worker`}
-                  onClick={() => onOpenWorker(task.child!)}
-                >Open worker</button>
-              </div>}
+              {openWorker && <div className="persona-row">{openWorker}</div>}
             </PersonaWarning>}
           </>}
           {isOpen && <div className="persona-task-details">
@@ -571,7 +641,7 @@ export function ThreadDelegations({
                     <span>{sub.roleName ?? sub.title} · {modeLabel} · {taskStatusLabel(sub.status)}</span>
                     {sub.child && onOpenWorker && <button
                       type="button"
-                      className="button button--secondary"
+                      className="button button--ghost"
                       aria-label={`Open ${sub.roleName ?? sub.title} worker`}
                       onClick={() => onOpenWorker(sub.child!)}
                     >Open worker</button>}
@@ -579,14 +649,7 @@ export function ThreadDelegations({
                 </div>;
               })}
             </div>}
-            {task.child && onOpenWorker && <div className="persona-row">
-              <button
-                type="button"
-                className="button button--secondary"
-                aria-label={`Open ${task.roleName ?? "role"} worker`}
-                onClick={() => onOpenWorker(task.child!)}
-              >Open worker</button>
-            </div>}
+            {openWorker && <div className="persona-row">{openWorker}</div>}
           </div>}
         </div>;
       })}

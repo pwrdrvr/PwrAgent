@@ -58,8 +58,6 @@ button.primary { background: var(--accent); color: #120800; padding: 9px 16px; b
 .row { justify-content: space-between; }
 .row > button:first-child { text-align: left; min-width: 0; }
 .row > .forget { flex: none; white-space: nowrap; }
-#available-owners .row > button { min-width: 44px; }
-#available-owners small { text-align: right; max-width: 62%; }
 #filters { flex-wrap: wrap; padding-block: 12px; }
 #filters > * {
   max-width: 100%; min-width: 44px; border: 1px solid #363330; border-radius: 24px;
@@ -348,6 +346,7 @@ article.streaming > .message-body::after {
   padding: 10px 2px; border-bottom: 1px solid var(--line);
 }
 .computer-row:last-child { border-bottom: 0; }
+.computers-hint { margin: 10px 2px 0; font-size: .82rem; color: var(--secondary); }
 .computer-row strong { font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
 .computer-row small { margin: 0; text-align: right; flex: none; max-width: 60%; }
 #drawer {
@@ -443,6 +442,10 @@ article.streaming > .message-body::after {
   color: var(--bright); background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
   overflow-wrap: anywhere; text-align: start;
 }
+.message-body .localhost-link {
+  display: inline; min-height: 0; padding: 0; font: inherit; color: var(--bright); text-align: start;
+  text-decoration: underline; text-underline-offset: .18em; overflow-wrap: anywhere; border-radius: 4px;
+}
 .forge-sheet {
   position: fixed; inset: auto 0 0; margin: 0 auto; width: 100%; max-width: 36rem; max-height: 85dvh;
   padding: 0 18px calc(20px + env(safe-area-inset-bottom, 0px)); overflow: auto; overflow-wrap: anywhere;
@@ -459,3 +462,47 @@ article.streaming > .message-body::after {
   body.has-detail #base::after { display: none; }
   #detail { box-shadow: none; }
 }
+
+/* A message's images: one strip, shared by the reply and the new thread. */
+#composer { flex-wrap: wrap; }
+#composer textarea { flex: 1 1 0; }
+.shots {
+  display: flex; flex: 1 0 100%; gap: 8px; margin: 0; padding: 9px 9px 0; list-style: none;
+  overflow-x: auto; scrollbar-width: none; overscroll-behavior-x: contain;
+}
+.shot { position: relative; flex: none; width: 64px; height: 64px; border-radius: 13px; overflow: hidden; background: #2a241d; }
+.shot img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.shot button { position: absolute; top: 0; right: 0; width: 44px; height: 44px; min-width: 0; min-height: 44px; padding: 0; border-radius: 13px; }
+.shot button::before {
+  content: ""; position: absolute; top: 4px; right: 4px; width: 22px; height: 22px; border-radius: 50%;
+  background: rgb(0 0 0 / 74%); box-shadow: 0 0 0 1px rgb(255 255 255 / 26%);
+}
+.shot svg { position: absolute; top: 10px; right: 10px; width: 10px; height: 10px; fill: none; stroke: #fff; stroke-width: 2.2; stroke-linecap: round; }
+.shot.waiting img { opacity: .45; }
+.shot.waiting::after {
+  content: ""; position: absolute; inset: 21px; border: 2.5px solid rgb(255 255 255 / 25%); border-top-color: var(--accent);
+  border-radius: 50%; animation: send-spin .8s linear infinite;
+}
+.shot progress {
+  position: absolute; inset: auto 6px 6px; width: 52px; height: 4px; appearance: none; border: 0; border-radius: 2px;
+  overflow: hidden; background: rgb(0 0 0 / 65%);
+}
+.shot progress::-webkit-progress-bar { background: rgb(0 0 0 / 65%); }
+.shot progress::-webkit-progress-value { background: var(--accent); }
+.shots-note { flex: 1 0 100%; margin: 0; padding: 6px 15px 0; font-size: 13px; line-height: 17px; color: var(--muted); }
+.shots-note:empty { display: none; }
+.shots-note.fail { color: #ffb0a1; }
+.compose-box { display: flex; flex-wrap: wrap; background: #16130f; border: 1px solid var(--line); border-radius: 10px; }
+.compose-box:focus-within { outline: 2px solid var(--bright); outline-offset: -2px; }
+#new-thread-form .compose-box textarea { flex: 1 0 100%; border: 0; background: transparent; }
+#new-thread-form .compose-box textarea:focus-visible { outline: none; }
+#new-thread-sheet { scroll-padding: 64px 0 72px; }
+#new-thread-sheet .row { z-index: 2; }
+#new-thread-form > .primary { position: sticky; bottom: 0; z-index: 1; box-shadow: 0 -8px 0 8px var(--panel); }
+/* It covers what scrolls under it, so it cannot fade when it is off. */
+#new-thread-form > .primary:disabled { opacity: 1; background: color-mix(in srgb, var(--accent) 50%, var(--panel)); }
+.message-head { display: flex; justify-content: space-between; align-items: center; min-height: 24px; }
+.message-head button { min-height: 44px; margin: -10px 0; padding: 0 4px; font-size: .82rem; }
+.image-count { display: inline-flex; align-items: center; gap: 6px; font-size: .86rem; color: var(--bright); }
+.image-count svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linejoin: round; }
+@media (prefers-reduced-motion: reduce) { .shot.waiting::after { animation: none; } }

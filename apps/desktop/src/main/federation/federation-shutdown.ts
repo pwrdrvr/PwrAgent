@@ -12,6 +12,7 @@ import type { FederationRouterConnection } from "./federation-router";
 /** Ephemeral control-plane state: countdown ticks never write or send traffic. */
 export class FederationShutdown {
   private local?: FederationShutdownNotice;
+  private drainTimer?: NodeJS.Timeout;
   private readonly received = new Map<string, FederationShutdownNotice>();
   private readonly remote = new Map<string, FederationPeerShutdown>();
 
@@ -20,10 +21,34 @@ export class FederationShutdown {
     connections: () => FederationRouterConnection[];
     label: (peerId: string) => string;
     changed: (notices: FederationPeerShutdown[]) => void;
+    localChanged?: () => void;
     now?: () => number;
   }) {}
 
   get draining(): boolean { return this.local !== undefined; }
+  get phase() {
+    return this.local?.state === "exiting" ? "completed" as const
+      : this.local?.state === "scheduled" ? "draining" as const : "running" as const;
+  }
+
+  // A scheduled native drain belongs to the same shutdown generation.
+  // A pause, cancellation or local shutdown takes precedence.
+  scheduleDrain(ms: number, authorized: () => boolean, quit: () => void) {
+    if (this.draining || !Number.isSafeInteger(ms) || ms < 0 || ms > 2147483647 || !authorized()) return false;
+    this.begin(this.now() + ms);
+    const expected = this.local;
+    this.drainTimer = setTimeout(() => {
+      this.drainTimer = undefined;
+      if (this.local !== expected) return;
+      try {
+        if (!authorized()) return this.cancel();
+        quit();
+      } catch {
+        this.cancel();
+      }
+    }, ms).unref();
+    return true;
+  }
 
   snapshot(): FederationPeerShutdown[] { return [...this.remote.values()]; }
 
@@ -86,7 +111,21 @@ export class FederationShutdown {
       || (envelope.targetInstanceId && envelope.targetInstanceId !== this.options.instanceId())
       || !Number.isFinite(envelope.createdAt)
       || !isFederationShutdownNotice(envelope.params)) return true;
-    const notice = envelope.params;
+    return this.applyNotice(sourcePeerId, envelope.params, envelope.createdAt);
+  }
+
+  localNotice() {
+    return { interest: "shutdown" as const, sentAt: this.now(), ...(this.local && { notice: { ...this.local } }) };
+  }
+
+  receiveNative(sourcePeerId: string, sentAt: number, notice?: FederationShutdownNotice) {
+    const connection = this.options.connections().find(peer => peer.peerId === sourcePeerId);
+    if (connection?.wireVersion !== 3 || !connection.capabilities.includes("shutdown_notice")) return;
+    if (!notice) return this.disconnected(sourcePeerId);
+    if (isFederationShutdownNotice(notice)) this.applyNotice(sourcePeerId, notice, sentAt);
+  }
+
+  private applyNotice(sourcePeerId: string, notice: FederationShutdownNotice, sentAt: number) {
     const previous = this.received.get(sourcePeerId);
     if (previous?.shutdownId === notice.shutdownId && previous.revision >= notice.revision) return true;
     if (notice.state === "cancelled" && previous?.shutdownId !== notice.shutdownId) return true;
@@ -97,7 +136,7 @@ export class FederationShutdown {
     }
     // Count down from the sender's remaining duration, not its wall clock.
     const deadlineAt = notice.deadlineAt === null ? null
-      : this.now() + Math.max(0, Math.min(300_000, notice.deadlineAt - envelope.createdAt));
+      : this.now() + Math.max(0, Math.min(300_000, notice.deadlineAt - sentAt));
     this.remote.set(sourcePeerId, {
       ...notice, deadlineAt, instanceId: sourcePeerId, label: this.options.label(sourcePeerId),
     });
@@ -108,12 +147,15 @@ export class FederationShutdown {
   peerDraining(peerId: string): boolean { return this.remote.has(peerId); }
 
   private broadcast(): void {
+    clearTimeout(this.drainTimer);
+    this.drainTimer = undefined;
+    this.options.localChanged?.();
     for (const peer of this.options.connections()) this.send(peer.peerId);
   }
 
   private send(peerId: string): void {
     const peer = this.options.connections().find((candidate) => candidate.peerId === peerId);
-    if (!this.local || !peer?.capabilities.includes("shutdown_notice")) return;
+    if (!this.local || peer?.wireVersion === 3 || !peer?.capabilities.includes("shutdown_notice")) return;
     try {
       peer.sendEnvelope({
         id: `federation-shutdown:${randomUUID()}`,

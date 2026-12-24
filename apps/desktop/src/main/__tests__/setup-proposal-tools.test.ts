@@ -62,9 +62,9 @@ it("offers setup in a fresh ordinary thread with no Agent and reserves decisions
       expect(contents[0]).toMatchObject({ text: expect.stringContaining(phrase) });
     }
     const call = (name: string, args = {}) => client.callTool({ name, arguments: args, _meta: { threadId } });
-    expect((await call("setup_discover")).structuredContent).toEqual(discovery);
-    expect((await call("setup_request", { projectKey })).structuredContent).toEqual(pending);
-    expect((await call("setup_status", { proposalId })).structuredContent).toEqual(pending);
+    expect((await call("setup_discover")).structuredContent).toEqual({ ...discovery, preview: expect.any(Object) });
+    expect((await call("setup_request", { projectKey })).structuredContent).toEqual({ ...pending, preview: expect.any(Object) });
+    expect((await call("setup_status", { proposalId })).structuredContent).toEqual({ ...pending, preview: expect.any(Object) });
     for (const [name, args] of [
       ["setup_discover", { backend: "claude" }],
       ["setup_request", { projectKey, grants: ["semi_auto"] }],

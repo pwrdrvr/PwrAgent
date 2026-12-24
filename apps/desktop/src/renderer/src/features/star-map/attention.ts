@@ -1,4 +1,5 @@
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { effectiveUnpushedCommitCount } from "@pwragent/shared/landed-pull-request";
 import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
 import { isThreadActive } from "../navigation/ThreadRowStatus";
 import { isOpenPullRequest } from "./star-map-preferences";
@@ -55,7 +56,12 @@ export function threadAttentionCategories(
   if (thread.prs?.some(isOpenPullRequest)) {
     categories.push("pr");
   }
-  if ((thread.gitWorkingState?.unpushedCommits ?? 0) > 0) {
+  if (effectiveUnpushedCommitCount({
+    prs: thread.prs,
+    gitWorkingState: thread.gitWorkingState,
+    branch: thread.observedGitBranch ?? thread.gitBranch,
+    repositoryKey: thread.primaryGitRepository,
+  }) > 0) {
     categories.push("unpushed");
   }
   return categories;

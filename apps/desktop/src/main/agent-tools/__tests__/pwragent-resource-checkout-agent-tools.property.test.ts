@@ -3,11 +3,15 @@ import { describe, expect, it } from "vitest";
 import type { DesktopResourceCheckoutService } from "../../resource-checkouts/resource-checkout-service";
 import type { AgentToolCallContext } from "../agent-tool-definition";
 import {
+  ADVERTISED_RESOURCE_CHECKOUT_TOOL_NAMES,
+  AUTO_REGISTERED_CONTINUATION_NEXT_STEP,
   buildResourceCheckoutToolDefinitions,
   createResourceCheckoutToolHandler,
+  defaultCheckoutContinuation,
   queuedCheckoutNextStep,
   REGISTERED_CONTINUATION_NEXT_STEP,
   repeatedWaitNextStep,
+  SHORT_HOLD_QUEUED_NEXT_STEP,
 } from "../pwragent-resource-checkout-agent-tools";
 
 /**
@@ -176,16 +180,92 @@ describe("resource checkout tools: waiting for a grant", () => {
     expect(REGISTERED_CONTINUATION_NEXT_STEP).not.toMatch(/end the turn/i);
   });
 
+  it("auto-registers a wake continuation whenever a request with hold >= 5s queues, without needing resource_checkout_wait", async () => {
+    const durationArb = fc.oneof(
+      fc.integer({ min: 1, max: 4_999 }),
+      fc.integer({ min: 5_000, max: 600_000 }),
+    );
+    const continuationArb = fc.option(fc.stringMatching(/^[A-Za-z0-9 .,_-]{1,40}$/).filter((s) => s.trim().length > 0), { nil: undefined });
+    await fc.assert(fc.asyncProperty(
+      actionResultArb, keyArb, paddingArb, durationArb, continuationArb,
+      async (result, key, pad, expectedDurationMs, continuation) => {
+        const registered = new Map<string, string>();
+        let calls = 0;
+        const service = {
+          threadActor: () => ({ key: "thread:claude:t1" }),
+          perform: async () => result,
+        } as unknown as DesktopResourceCheckoutService;
+        const handler = createResourceCheckoutToolHandler(
+          service,
+          async (_ctx, resourceId, requestKey, text) => {
+            calls++;
+            registered.set(`${resourceId}:${requestKey}`, text);
+          },
+          undefined,
+          { registered: (_ctx, resourceId, requestKey) => registered.has(`${resourceId}:${requestKey}`) },
+        );
+        const sent = `${pad}${key}${pad}`;
+        const requestArgs = {
+          action: {
+            kind: "request", resourceId: RESOURCE, idempotencyKey: sent,
+            purpose: "focused tests", expectedDurationMs, units: 4,
+            ...(continuation !== undefined ? { continuation } : {}),
+          },
+        };
+        const answer = await handler("resource_checkout_action", requestArgs, context) as {
+          next?: string; continuationRegistered?: boolean;
+        };
+        if (result.outcome !== "queued") {
+          expect(calls).toBe(0);
+          expect(answer.continuationRegistered).toBeUndefined();
+          expect(answer.next).toBeUndefined();
+          return;
+        }
+        if (expectedDurationMs < 5_000) {
+          expect(calls).toBe(0);
+          expect(answer.continuationRegistered).toBeUndefined();
+          expect(answer.next).toBe(SHORT_HOLD_QUEUED_NEXT_STEP);
+          return;
+        }
+        expect(calls).toBe(1);
+        expect(answer.continuationRegistered).toBe(true);
+        expect(answer.next).toBe(AUTO_REGISTERED_CONTINUATION_NEXT_STEP);
+        expect(registered.get(`${RESOURCE}:${key}`)).toBe(
+          continuation?.trim() ?? defaultCheckoutContinuation(RESOURCE, "focused tests"),
+        );
+
+        // Retrying the same queued request without a new continuation must not re-write the continuation.
+        const retry = await handler("resource_checkout_action", {
+          action: { kind: "request", resourceId: RESOURCE, idempotencyKey: sent, purpose: "focused tests", expectedDurationMs, units: 4 },
+        }, context) as { next?: string; continuationRegistered?: boolean };
+        expect(calls).toBe(1);
+        expect(retry.continuationRegistered).toBe(true);
+        expect(retry.next).toBe(AUTO_REGISTERED_CONTINUATION_NEXT_STEP);
+      },
+    ), { numRuns: 30 });
+  });
+
+  it("hides legacy resource_checkout_wait from advertisement while keeping it callable", () => {
+    const tools = buildResourceCheckoutToolDefinitions(async () => null, "enabled");
+    const wait = tools.find((tool) => tool.name === "resource_checkout_wait");
+    expect(wait).toBeDefined();
+    expect(wait?.advertise).toBe(false);
+    expect(tools.filter((tool) => tool.advertise !== false).map((tool) => tool.name)).toEqual(
+      ADVERTISED_RESOURCE_CHECKOUT_TOOL_NAMES,
+    );
+  });
+
   it("never tells an agent to poll for a grant", () => {
     const tools = buildResourceCheckoutToolDefinitions(async () => null);
     const description = (name: string) => tools.find((tool) => tool.name === name)!.description;
     for (const tool of tools) {
       expect(tool.description).not.toMatch(/inspect status .* to see a queued request/i);
     }
-    expect(description("resource_checkout_action")).toMatch(/resource_checkout_wait .*continuation, then continue other work or end the turn/);
+    expect(description("resource_checkout_action")).toMatch(/automatically registers a wake continuation/i);
     expect(description("resource_checkout_action")).not.toMatch(/omit units to reserve the full machine pool/i);
     expect(description("resource_checkout_acquire")).toMatch(/try\/finally/i);
-    expect(description("resource_checkout_wait")).toMatch(/Pass continuation.*continue other work or end the turn/);
+    expect(description("resource_checkout_acquire")).toMatch(/automatically registers a wake continuation/i);
+    expect(description("resource_checkout_wait")).toMatch(/legacy compatibility tool/i);
     expect(description("resource_checkout_status")).toMatch(/Do not call it repeatedly to wait for a grant/);
   });
 });

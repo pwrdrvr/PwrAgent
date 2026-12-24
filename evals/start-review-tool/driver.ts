@@ -35,10 +35,6 @@ import {
   isAppStateInitialized,
 } from "@pwragent/desktop-main/storage/desktop-state-lifecycle";
 import { issueProviderDiscoveryPermit } from "@pwragent/desktop-main/settings/provider-discovery-permit";
-import {
-  createOutpostRuntimePolicy,
-  type OwnerRuntimePolicy,
-} from "@pwragent/desktop-main/owner-runtime-policy";
 import { createHeadlessOwnerHostServices } from "@pwragent/desktop-main/headless/owner-host-services";
 import {
   disposeOwnerServices,
@@ -46,6 +42,7 @@ import {
   prepareOwnerShutdown,
   startOwnerServices,
 } from "@pwragent/desktop-main/owner-services";
+import { createEvalRuntimePolicy } from "../shared/runtime-policy";
 import { registryModules } from "@pwragent/desktop-main/app-server/backend-registry-wiring";
 import {
   START_REVIEW_EVAL_CASES,
@@ -131,17 +128,14 @@ async function runCase(params: {
     consoleEnabled: false,
   });
 
-  const basePolicy = createOutpostRuntimePolicy();
-  const runtimePolicy: OwnerRuntimePolicy = {
-    ...basePolicy,
+  const runtimePolicy = createEvalRuntimePolicy({
     enabledBackends: [evalCase.backend],
     codexOpenAiProviderEnabled: evalCase.backend === "codex",
     approvals: "ask",
-    agentNetwork: false,
     memberRole: "full",
     executionModes: ["default"],
     sandboxByMode: { default: "workspace-write" },
-  };
+  });
 
   const host = createHeadlessOwnerHostServices({
     runtime: {

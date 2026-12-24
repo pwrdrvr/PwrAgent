@@ -1,6 +1,7 @@
 import type { FederationHealthStatus } from "@pwragent/shared/contracts/federation";
 import { formatFederationPeerDisplayLabel } from "@pwragent/shared/contracts/federation";
-import { federationViaLabel } from "./federation-transport";
+import { FederationRouteBadge } from "./FederationInstanceChips";
+import { federationTransportTag, federationViaLabel, isPwrDrvrConnectEndpoint } from "./federation-transport";
 
 /**
  * Only authenticated local transports belong here, not relayed directory peers.
@@ -16,10 +17,19 @@ export function FederationConnections({ health, collapsible = false }: {
   const list = connections.length === 0 ? null : <ul aria-label="Active federation connections">
     {connections.map((connection) => {
       const peer = peers.get(connection.peerId);
+      const { path } = connection;
+      const rtt = path?.rttMs ? ` · ${path.rttMs < 1 ? "<1" : Math.round(path.rttMs)} ms` : "";
       return <li key={`${connection.direction}:${connection.peerId}`}>
-        <span>{peer ? formatFederationPeerDisplayLabel(peer) : connection.peerId}</span>
-        {connection.protocol ? <code>{connection.protocol === "pwf3" ? "PWF3" : "Legacy"}</code> : null}
-        {connection.direction === "outgoing" ? <p>Outgoing · <code>{connection.endpoint ?? "Endpoint unavailable"}</code></p>
+        <div className="federation-connections__head">
+          <span>{peer ? formatFederationPeerDisplayLabel(peer) : connection.peerId}</span>
+          <FederationRouteBadge transport={federationTransportTag(connection)} />
+          {connection.protocol ? <span className="federation-connections__protocol">
+            {connection.protocol === "pwf3" ? "PWF3" : "Legacy"}</span> : null}
+        </div>
+        {connection.direction === "outgoing" ? <p>Outgoing · {isPwrDrvrConnectEndpoint(connection.endpoint)
+          ? "PwrDrvr Connect" : <code>{connection.endpoint ?? "Endpoint unavailable"}</code>}{rtt}</p>
+          // No socket of ours carries this session, so it has no address to show.
+          : path ? <p>Incoming · {path.kind === "connect-relay" ? "PwrDrvr Connect" : "Native QUIC"}{rtt}</p>
           : connection.via === "cloudflare-tunnel" ? <>
             {/* The remote socket is this computer's own cloudflared, which read as a local peer. */}
             <p>Incoming · via Cloudflare Tunnel{connection.reportedClientAddress
@@ -36,7 +46,7 @@ export function FederationConnections({ health, collapsible = false }: {
       </li>;
     })}
   </ul>;
-  const proxyNote = connections.some((connection) => connection.direction === "incoming" && !connection.via)
+  const proxyNote = connections.some((connection) => connection.direction === "incoming" && !connection.via && !connection.path)
     ? <p>Socket addresses show this hop; incoming tunnels or proxies may appear as the remote.</p> : null;
   if (collapsible) {
     return <details className="federation-connections federation-connections--collapsible">

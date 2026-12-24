@@ -892,6 +892,7 @@ export class WorktreeArchiveService {
         ownProcessTree: params.restoreSourceCheckout,
         purpose: "worktree-restore",
       }),
+      codexHome: this.gitEnv?.CODEX_HOME,
     });
     if (sourceHead && sourceHead !== restoreCommit) {
       // Populate the saved file tree, then return the index to the original
@@ -971,6 +972,7 @@ export class WorktreeArchiveService {
       worktreePath,
       addArgs: ["--detach", worktreePath, snapshotCommit],
       git: (args) => this.runGit(repositoryPath, args),
+      codexHome: this.gitEnv?.CODEX_HOME,
     });
 
     const restoredAt = params.now ?? Date.now();

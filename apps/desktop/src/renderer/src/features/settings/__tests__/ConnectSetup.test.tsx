@@ -31,15 +31,6 @@ it("uses an existing protected gateway and unlinks only phone access", async () 
     .toEqual(["connect-gateway", "connect-pair", "connect-unlink"]);
 });
 
-it("offers only routed pairing while the owner's direct gateway is unavailable", async () => {
-  const configure = vi.fn(async (): Promise<CloudflareSetupStatus> => ({
-    ...off, connect: { linked: true, state: "reconnecting", share: true, hostname: "studio.example.com" },
-  }));
-  render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
-  expect(await screen.findByRole("button", { name: "Pair through a gateway" })).toBeEnabled();
-  expect(screen.queryByRole("button", { name: "Pair iPhone" })).not.toBeInTheDocument();
-});
-
 it("keeps pairing unavailable when Access could not be verified", async () => {
   const configure = vi.fn(async ({ action }: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
     if (action === "connect-gateway") return { ...off, connect: { linked: false, state: "failed", detail: "Access unavailable" } };
@@ -53,6 +44,40 @@ it("keeps pairing unavailable when Access could not be verified", async () => {
   expect(configure.mock.calls.some(([r]) => r.action === "connect-pair")).toBe(false);
 });
 
+const linked = { connected: false, connectorRunning: true, connectorInstalled: true, clients: [] };
+const phone = { key: "A".repeat(43), send: true };
+it("renews an expired gateway token and reconnects the paired phone without a new pairing code", async () => {
+  let current: CloudflareSetupStatus = { ...linked, connect: { linked: true, state: "failed", hostname: "gateway.example.com",
+    devices: [phone], detail: "The Cloudflare service token has expired.", readiness: { kind: "validator-expired" } } };
+  const configure = vi.fn(async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
+    if (request.action === "connect-repair") {
+      current = { ...linked, connect: { linked: true, state: "online", hostname: "gateway.example.com", devices: [phone] } };
+    }
+    return current;
+  });
+  // Failed gateway checks disable pairing. Renewal is their remedy, so it stays available.
+  render(<ConnectSetup enabled={false} canRepair renewBy="2020-01-01T00:00:00.000Z" api={{ configureFederationCloudflare: configure } as DesktopApi} />);
+  const renew = await screen.findByRole("button", { name: "Renew and reconnect" });
+  expect(screen.getByRole("group", { name: "iPhone route" })).toHaveTextContent("Gateway token expired");
+  expect(screen.getByRole("group", { name: "iPhone route" })).not.toHaveTextContent("Not paired");
+  expect(screen.getByRole("button", { name: "Retry Connect" })).toBeEnabled();
+  expect(screen.queryByRole("button", { name: "Repair and pair iPhone" })).not.toBeInTheDocument();
+  fireEvent.click(renew);
+  await screen.findByText("iPhones · Online");
+  expect(configure.mock.calls.filter(([r]) => r.action === "connect-repair")).toHaveLength(1);
+  expect(configure.mock.calls.some(([r]) => r.action === "connect-pair")).toBe(false);
+  // The saved date can lag a refresh made in Cloudflare. An online route is not called expired.
+  expect(screen.queryByRole("note")).not.toBeInTheDocument();
+});
+it("warns before the gateway token lapses while phones still connect", async () => {
+  const configure = vi.fn(async (_request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => ({ ...linked,
+    connect: { linked: true, state: "online", hostname: "gateway.example.com", devices: [phone] } }));
+  render(<ConnectSetup canRepair renewBy={new Date(Date.now() + 5 * 86_400_000).toISOString()}
+    api={{ configureFederationCloudflare: configure } as DesktopApi} />);
+  expect(await screen.findByRole("note")).toHaveTextContent(/token expires .* iPhones cannot reconnect until it is renewed/);
+  fireEvent.click(screen.getByRole("button", { name: "Renew token" }));
+  await waitFor(() => expect(configure).toHaveBeenCalledWith({ action: "connect-repair" }));
+});
 it("repairs an older sign-in gateway in one click, showing each step, then shows the pairing code", async () => {
   const detail = "The saved gateway is missing the Access application audience and Access team domain.";
   let current = off;
@@ -287,25 +312,6 @@ it("points to the repair while gateway checks keep pairing closed", async () => 
   expect(screen.queryByRole("button")).toBeNull();
 });
 
-it("keeps forwarding controls in place without allowing new grants during a gateway check", async () => {
-  const status: CloudflareSetupStatus = { ...off, connect: {
-    linked: true, state: "online", share: true,
-    devices: [{ key: "first", send: true }, { key: "second", send: false, forward: true }],
-    invite: { nonce: "test-nonce", expires: Date.now() + 300_000, url: "pwragent-mobile://pair?example" },
-  } };
-  const api = { configureFederationCloudflare: async () => status } as DesktopApi;
-  const view = render(<ConnectSetup api={api} />);
-  const allow = await screen.findByRole("button", { name: "Allow other computers" });
-  expect(allow).toBeEnabled();
-  view.rerender(<ConnectSetup api={api} checking enabled={false} />);
-  expect(allow).toBeInTheDocument();
-  expect(allow).toBeDisabled();
-  expect(screen.getByRole("button", { name: "Stop forwarding" })).toBeEnabled();
-  expect(screen.queryByRole("button", { name: "Pair through a gateway" })).toBeNull();
-  view.rerender(<ConnectSetup api={api} />);
-  expect(allow).toBeEnabled();
-});
-
 it.each([false, true])("pauses an open phone invitation on failed checks and keeps management available (candidate %s)", async candidate => {
   const status: CloudflareSetupStatus = { ...off, connect: {
     linked: true, state: "online", devices: [{ key: "paired-phone", send: false }],
@@ -356,4 +362,27 @@ it("pairs an unlinked iPhone on a ready gateway with one click and no account to
   await screen.findByTitle("Pair this computer with PwrAgent on iPhone");
   expect(configure.mock.calls.map(([r]) => r.action).filter(name => name !== "connect-status"))
     .toEqual(["connect-gateway", "connect-pair"]);
+});
+
+it("names each computer missing from iPhones once, with its own remedy", async () => {
+  const reasons = ["protocol", "relayed", "update", "access", "read-only"] as const;
+  await fc.assert(fc.asyncProperty(fc.uniqueArray(fc.record({
+    label: fc.constantFrom("Laptop", "Studio", "Office", "Build box", "Outpost"), reason: fc.constantFrom(...reasons),
+  }), { selector: item => item.label, maxLength: 5 }), async omitted => {
+    const configure = vi.fn(async (): Promise<CloudflareSetupStatus> => ({ ...linked,
+      connect: { linked: true, state: "online", hostname: "gateway.example.com", devices: [phone], omitted } }));
+    const { unmount } = render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
+    await screen.findByText(/also opens threads on your other connected computers/);
+    const group = screen.queryByRole("group", { name: "Computers missing from iPhones" });
+    if (omitted.length) {
+      const lines = [...group!.querySelectorAll("li")];
+      expect(lines).toHaveLength(new Set(omitted.map(item => item.reason)).size);
+      for (const { label } of omitted) {
+        expect(lines.filter(line => line.textContent!.split(" · ")[0]!.split(", ").includes(label))).toHaveLength(1);
+      }
+      // A computer that is listed is never called missing.
+      expect(!group!.textContent!.includes("Missing from")).toBe(omitted.every(item => item.reason === "read-only"));
+    } else expect(group).toBeNull();
+    unmount();
+  }), { numRuns: 5 });
 });

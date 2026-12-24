@@ -212,6 +212,7 @@ const ISOLATED_FIELD_CASES: IsolatedCase[] = [
   { name: "factory.projectWorkflow", patch: { factory: { projectWorkflow: { projectKey: "directory:/tmp/repo-a", assignment: { workflowId: "pr-late" } } } }, read: (c) => c.factory?.workflowLibrary?.assignments?.["directory:/tmp/repo-a"]?.workflowId, expected: "pr-late" },
   { name: "factory.workflowLibrary", patch: { factory: { workflowLibrary: { workflows: [], snippets: [{ id: "snip-1", name: "Check", scope: "profile", text: "Run checks", revision: 1 }], assignments: {} } } }, read: (c) => c.factory?.workflowLibrary?.snippets?.[0]?.id, expected: "snip-1" },
   { name: "factory.refineryAssignment", patch: { factory: { refineryAssignment: { repositoryKey: "github.com/pwrdrvr/pwragent", mode: "pinned", hostInstanceId: "inst-1", epoch: 2, updatedAt: 1_700_000_000_000 } } }, read: (c) => c.factory?.refineryAssignments?.["github.com/pwrdrvr/pwragent"]?.mode, expected: "pinned" },
+  { name: "factory.enrollment", patch: { factory: { enrollment: { managers: ["pwr_a"], grants: ["track_project"], dailySpendUsd: 5 } } }, read: (c) => c.factory?.enrollment, expected: { managers: ["pwr_a"], grants: ["track_project"], dailySpendUsd: 5 } },
 
   // --- ui ---
   { name: "ui.sidebarHidden=true", patch: { ui: { sidebarHidden: true } }, read: (c) => c.ui?.sidebarHidden, expected: true },
@@ -248,6 +249,10 @@ const ISOLATED_FIELD_CASES: IsolatedCase[] = [
   { name: "federation.gatewayUrl", patch: { federation: { gatewayUrl: "wss://gw.example.com" } }, read: (c) => c.federation?.gatewayUrl, expected: "wss://gw.example.com" },
   { name: "federation.gatewayEndpoints", patch: { federation: { gatewayEndpoints: ["wss://gw1.example.com"] } }, read: (c) => c.federation?.gatewayEndpoints, expected: ["wss://gw1.example.com"] },
   { name: "federation.advertisedEndpoints", patch: { federation: { advertisedEndpoints: ["wss://adv1.example.com"] } }, read: (c) => c.federation?.advertisedEndpoints, expected: ["wss://adv1.example.com"] },
+  { name: "federation.directConnections=true", patch: { federation: { directConnections: true } }, read: (c) => c.federation?.directConnections, expected: true },
+  { name: "federation.pwrdrvrConnectRoute=first", patch: { federation: { pwrdrvrConnectRoute: "first" } }, read: (c) => c.federation?.pwrdrvrConnectRoute, expected: "first" },
+  { name: "federation.vpnPreference=prefer", patch: { federation: { vpnPreference: "prefer" } }, read: (c) => c.federation?.vpnPreference, expected: "prefer" },
+  { name: "federation.vpnPreference=avoid", patch: { federation: { vpnPreference: "avoid" } }, read: (c) => c.federation?.vpnPreference, expected: "avoid" },
   { name: "federation.cloudflareEndpoint", patch: { federation: { cloudflareEndpoint: "https://cf.example.com" } }, read: (c) => c.federation?.cloudflareEndpoint, expected: "https://cf.example.com" },
   { name: "federation.cloudflareMtlsEnabled=true", patch: { federation: { cloudflareMtlsEnabled: true } }, read: (c) => c.federation?.cloudflareMtlsEnabled, expected: true },
   { name: "federation.cloudflareAccessServiceAuthEnabled=true", patch: { federation: { cloudflareAccessServiceAuthEnabled: true } }, read: (c) => c.federation?.cloudflareAccessServiceAuthEnabled, expected: true },
@@ -417,7 +422,6 @@ const ISOLATED_FIELD_CASES: IsolatedCase[] = [
   { name: "worktrees.hibernate.restoreOn=open", patch: { worktrees: { hibernate: { restoreOn: "open" } } }, read: (c) => c.worktrees?.hibernate?.restoreOn, expected: "open" },
   { name: "worktrees.storage=in-repo", patch: { worktrees: { storage: "in-repo" } }, read: (c) => c.worktrees?.storage, expected: "in-repo" },
   { name: "worktrees.baseDirectory", patch: { worktrees: { baseDirectory: "/Volumes/Dev/Worktrees" } }, read: (c) => c.worktrees?.baseDirectory, expected: "/Volumes/Dev/Worktrees" },
-  { name: "worktrees.baseDirectoryIncludesCodex=true", patch: { worktrees: { baseDirectoryIncludesCodex: true } }, read: (c) => c.worktrees?.baseDirectoryIncludesCodex, expected: true },
 ];
 
 const COVERED_PATCH_SECTIONS = {
@@ -562,6 +566,9 @@ describe("desktop config round-trip audit", () => {
       "[federation]",
       'remote_project_roots = ["/srv/repos"]',
       'native_thread_manage_peers = ["peer-1"]',
+      'native_peer_admins = ["peer-2"]',
+      'quic_link_path = "/opt/pwr-link"',
+      'pwrdrvr_connect_origin = "http://127.0.0.1:8790"',
       'remote_project_manager_ids = ["mgr-1"]',
       "[models.codex.app_server_recycle]",
       "enabled = true",
@@ -572,6 +579,9 @@ describe("desktop config round-trip audit", () => {
     expect(parsed.general?.diagnosticCaptureRetentionHours).toBe(48);
     expect(parsed.federation?.remoteProjectRoots).toEqual(["/srv/repos"]);
     expect(parsed.federation?.nativeThreadManagePeers).toEqual(["peer-1"]);
+    expect(parsed.federation?.nativePeerAdmins).toEqual(["peer-2"]);
+    expect(parsed.federation?.quicLinkPath).toBe("/opt/pwr-link");
+    expect(parsed.federation?.pwrdrvrConnectOrigin).toBe("http://127.0.0.1:8790");
     expect(parsed.federation?.remoteProjectManagerIds).toEqual(["mgr-1"]);
     expect(parsed.models?.codex?.appServerRecycle).toMatchObject({ enabled: true, idleMinutes: 15 });
   });

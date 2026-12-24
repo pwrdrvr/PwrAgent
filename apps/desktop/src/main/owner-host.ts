@@ -48,6 +48,8 @@ export interface HostImage {
   resize(options: { width?: number; height?: number; quality?: "best" | "good" | "better" }): HostImage;
   toPNG(): Buffer;
   toJPEG(quality: number): Buffer;
+  /** Raw pixels, four bytes each with alpha last; color order is the host's. */
+  toBitmap(): Buffer;
   toDataURL(): string;
 }
 
@@ -89,6 +91,8 @@ export interface OwnerHostServices {
   };
   /** Read-only adapter for local desktop integrated terminals; headless hosts omit it. */
   localTerminalOutputSource?: (ownerInstanceId: () => string) => TerminalOutputSource | undefined;
+  /** Whether the machine runs on battery. Headless hosts have no portable source and omit it. */
+  isOnBattery?: () => boolean;
   application: {
     getVersion(): string;
     isPackaged: boolean;

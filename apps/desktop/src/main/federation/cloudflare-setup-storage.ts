@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import type { CloudflareSetupDraft } from "@pwragent/shared/contracts/federation-cloudflare";
 import { resolveDesktopConfigPath } from "../settings/desktop-config";
 import { isSecretStorageDisabledByEnv } from "../settings/desktop-secret-store";
+import type { ConnectLogin } from "@pwragent/federation/pwr-connect/client";
 import type { CloudflareAccessSession } from "./cloudflare-access-oauth";
 import type { CloudflareSetupState } from "./cloudflare-setup-service";
 
@@ -23,9 +24,7 @@ export interface ConnectRegistration {
   hostname: string;
   // Absent on early direct-tunnel registrations. Never reconnect those.
   gateway?: { applicationId: string; audience: string; team: string };
-  viaOnly?: boolean;
-  share?: boolean;
-  devices: { key: string; send: boolean; forward?: boolean }[];
+  devices: { key: string; send: boolean }[];
   privateKeyPem: string;
 }
 
@@ -33,13 +32,52 @@ export async function loadConnectRegistration(): Promise<ConnectRegistration | u
   const data = await readOptional(CONNECT_FILE);
   if (!data) return undefined;
   requireSecureStorage();
-  return JSON.parse(secretEncryption.decryptString(data)) as ConnectRegistration;
+  const saved = JSON.parse(secretEncryption.decryptString(data)) as ConnectRegistration & { viaOnly?: boolean };
+  // Builds 1.6.32 to 1.6.35 could register a computer that phones reached
+  // only through another gateway. A phone now reaches it through Federation,
+  // so it has no phone route of its own. Drop that mode's other options too.
+  if (saved.viaOnly) return undefined;
+  const { host, hostname, gateway, privateKeyPem } = saved;
+  return { host, hostname, ...(gateway && { gateway }), privateKeyPem,
+    devices: saved.devices.map(({ key, send }) => ({ key, send })) };
 }
 
 export async function saveConnectRegistration(value?: ConnectRegistration) {
   if (!value) return fs.rm(stateFile(CONNECT_FILE), { force: true });
   requireSecureStorage();
   await writeAtomic(CONNECT_FILE, secretEncryption.encryptString(JSON.stringify(value)));
+}
+
+const PWRDRVR_CONNECT_FILE = "pwrdrvr-connect.enc";
+
+/** This install's PwrDrvr Connect device key, and its login while signed in. */
+export interface PwrDrvrConnectAccount {
+  origin: string;
+  privateKeyPem: string;
+  login?: ConnectLogin;
+}
+
+/**
+ * An account that cannot be read, such as one from another computer's keychain,
+ * counts as none. Its file stays until a new sign-in replaces it.
+ */
+export async function loadPwrDrvrConnectAccount(): Promise<PwrDrvrConnectAccount | undefined> {
+  const data = await readOptional(PWRDRVR_CONNECT_FILE);
+  if (!data) return undefined;
+  requireSecureStorage();
+  try {
+    const account = JSON.parse(secretEncryption.decryptString(data)) as Partial<PwrDrvrConnectAccount> | null;
+    if (typeof account?.origin !== "string" || typeof account.privateKeyPem !== "string") return undefined;
+    return account as PwrDrvrConnectAccount;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function savePwrDrvrConnectAccount(account?: PwrDrvrConnectAccount): Promise<void> {
+  if (!account) return fs.rm(stateFile(PWRDRVR_CONNECT_FILE), { force: true });
+  requireSecureStorage();
+  await writeAtomic(PWRDRVR_CONNECT_FILE, secretEncryption.encryptString(JSON.stringify(account)));
 }
 
 let cloudflareSetupStorageVersion = 0;

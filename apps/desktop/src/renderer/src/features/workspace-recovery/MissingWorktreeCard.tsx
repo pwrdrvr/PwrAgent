@@ -236,7 +236,7 @@ export function MissingWorktreeCard(props: MissingWorktreeCardProps) {
           {!missing.repositoryAvailable
             ? "The folder no longer exists, and neither does the main checkout it belonged to."
             : missing.checkpoint
-              ? `PwrAgent archived this worktree${day ? ` on ${day}` : ""} and kept a checkpoint.`
+              ? `The folder no longer exists. A checkpoint of its uncommitted changes was saved${day ? ` on ${day}` : ""}; files Git ignores are not in it.`
               : "The folder no longer exists."}{" "}
           Choose where this thread works next; the composer comes back once it has a folder.
         </p>

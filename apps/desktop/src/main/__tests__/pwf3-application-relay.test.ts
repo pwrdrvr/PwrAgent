@@ -18,12 +18,12 @@ vi.mock("../app-server/pwf3-attention-order", () => ({ localAttentionOrder: () =
 
 const relayRead = ["thread_navigation", "thread_detail", "gateway_relay"];
 
-function relay(direct = false) {
+function relay(direct = false, inventory = false) {
   const policy = new ProductionPolicy();
   const delegate = vi.spyOn(policy, "setPwf3RpcDelegate");
   const carrier = {} as CarrierConfig;
   const originRoot = mkdtempSync(join(tmpdir(), "pwf3-relay-"));
-  let grants = direct ? relayRead : ["thread_navigation", "thread_detail"];
+  let grants = inventory ? [...relayRead, "thread_todos"] : direct ? relayRead : ["thread_navigation", "thread_detail"];
   const work = { rows: 0, todos: 0 };
   const app = bindApplication(policy, carrier, {
     originRoot, full: () => true, capabilities: () => direct ? grants : ["thread_navigation", "thread_detail"], directory: () => direct ? grants : [], resourceCheckoutProtocol: () => undefined,
@@ -34,6 +34,11 @@ function relay(direct = false) {
         { threadId: "remote", backend: "codex", target: { scope: "remote", instanceId: "other" } }, { threadId: "a", backend: "claude" },
       ],
     }],
+    todoInventory: async () => {
+      work.todos++;
+      return ["a", "b", "c"].map((id, index) => ({ id, title: id, status: "open", backend: "codex", threadId: String(index),
+        sourceProject: { key: "p" }, ...(id === "b" && { targetProject: { key: "q" } }) }));
+    },
     todos: async () => {
       work.todos++;
       return ["a", "b", "c"].map(id => ({ id, title: id, status: "open" }));
@@ -76,6 +81,22 @@ function relay(direct = false) {
 }
 
 const todos = { collection_id: Id.THREAD_TODOS, scope_params: tuple("thread", tuple("0", "codex")), page_limit: 1 };
+
+it.each([false, true])("keeps feed and project scopes distinct from thread pairs, direct=%s", async direct => {
+  const { read, grant, work } = relay(direct, true);
+  const all = { ...todos, scope_params: tuple("feed", "all") };
+  const first = await read(all);
+  expect(first).toMatchObject({ items: [tuple("a", "a", "open", tuple("0", "codex"))] });
+  if (typeof first === "number") throw new Error(String(first));
+  expect(first.next_cursor).toBeDefined();
+  expect(await read({ ...all, cursor: first.next_cursor })).toMatchObject({ items: [tuple("b", "b", "open", tuple("1", "codex"))] });
+  expect(work.todos).toBe(1);
+  expect(await read({ ...todos, scope_params: tuple("project", "p"), page_limit: 10 })).toMatchObject({
+    items: [tuple("a", "a", "open", tuple("0", "codex")), tuple("c", "c", "open", tuple("2", "codex"))],
+  });
+  grant(relayRead);
+  expect(await read(all)).toBe(WireErrorCode.ERR_SCOPE_DENIED);
+});
 
 it("retains a routed detail snapshot for the same viewer across interleaved reads", async () => {
   const { publish, read, work, grant } = relay();

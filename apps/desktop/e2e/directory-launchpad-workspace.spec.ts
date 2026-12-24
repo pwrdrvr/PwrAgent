@@ -15,7 +15,7 @@ import { chooseComposerWorkspaceAction } from "./fixtures/composer-row";
 // every platform (see `canonicalizeNavigationPath`). `path.join` and
 // `path.sep` are native, so spelling these by hand matched nothing on Windows
 // — and a hand-written key even registered a second row for FixtureRepo.
-const WORKTREES_FRAGMENT = "/.codex/worktrees/";
+const WORKTREES_FRAGMENT = "/.pwragent/worktrees/";
 function navigationPath(value: string): string {
   return canonicalizeNavigationPath(value);
 }

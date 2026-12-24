@@ -1,5 +1,6 @@
 import { memo, useId, useMemo, useState, type ReactNode } from "react";
 import { findPrimaryThreadLinkedDirectory } from "@pwragent/shared/navigation-state";
+import { resolveLandedPullRequest } from "@pwragent/shared/landed-pull-request";
 import {
   isNavigationThreadRunning,
   pullRequestMatchesRepositoryKey,
@@ -453,9 +454,21 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
     () => buildLocalBranchPickerOptions(branch, branchGitStatus ? { gitStatus: branchGitStatus } : undefined),
     [branch, branchGitStatus],
   );
+  const landedBranch = onPrimary
+    ? (props.thread.observedGitBranch?.trim() || branch)
+    : branch;
+  const landedPr = useMemo(
+    () => resolveLandedPullRequest({
+      prs: targetPrs,
+      gitWorkingState: workingState,
+      branch: landedBranch,
+      repositoryKey: gitTarget?.repositoryKey ?? props.thread.primaryGitRepository,
+    }),
+    [gitTarget?.repositoryKey, landedBranch, props.thread.primaryGitRepository, targetPrs, workingState],
+  );
   // The owner's dirtyFiles already counts untracked files.
   const changedFiles = workingState?.dirtyFiles ?? 0;
-  const unpushedCommits = workingState?.unpushedCommits ?? 0;
+  const unpushedCommits = landedPr ? 0 : (workingState?.unpushedCommits ?? 0);
   const showCommitPush = onPrimary && Boolean(commitPushApi) && (changedFiles > 0 || unpushedCommits > 0);
   const branchEyebrow = turnRunning
     ? "Switching waits for the current turn to finish"
@@ -593,7 +606,7 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
                     ) : null}
                   </span>
                 </span>
-                {workingState ? <WorkingStateMeta state={workingState} /> : null}
+                {workingState ? <WorkingStateMeta state={workingState} landed={Boolean(landedPr)} /> : null}
               </button>
             </li>
           ) : null}
@@ -722,12 +735,16 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
   );
 });
 
-function WorkingStateMeta(props: { state: NonNullable<NavigationThreadSummary["gitWorkingState"]> }) {
-  const { state } = props;
-  const ahead = state.baseAheadCommitCount ?? 0;
+function WorkingStateMeta(props: {
+  state: NonNullable<NavigationThreadSummary["gitWorkingState"]>;
+  landed?: boolean;
+}) {
+  const { state, landed } = props;
+  const ahead = landed ? 0 : (state.baseAheadCommitCount ?? 0);
   const dirty = state.dirtyAdditions > 0 || state.dirtyDeletions > 0;
-  if (!dirty && ahead === 0 && state.untrackedFiles === 0) {
-    return <span className="details-row__meta">clean</span>;
+  const changedCount = Math.max(state.dirtyFiles, state.untrackedFiles);
+  if (!dirty && ahead === 0 && changedCount === 0) {
+    return <span className="details-row__meta">{landed ? "merged" : "clean"}</span>;
   }
   return (
     <span className="details-row__meta">
@@ -737,8 +754,10 @@ function WorkingStateMeta(props: { state: NonNullable<NavigationThreadSummary["g
           {" "}
           <span className="details-row__del">−{state.dirtyDeletions}</span>
         </span>
+      ) : changedCount > 0 ? (
+        <span>{changedCount} changed</span>
       ) : null}
-      {ahead > 0 ? <span>{dirty ? " · " : ""}{ahead} ahead</span> : null}
+      {ahead > 0 ? <span>{dirty || changedCount > 0 ? " · " : ""}{ahead} ahead</span> : null}
     </span>
   );
 }

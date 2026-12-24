@@ -4,15 +4,18 @@ import type { Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import { body } from "@pwragent/federation/pwf3-navigation/wire";
 import { NativeSubscriptionClient, type SubscriptionView } from "@pwragent/federation/pwf3-transport/native-subscriptions-client";
 import { NativeSubscriptionServer } from "@pwragent/federation/pwf3-transport/native-subscriptions-server";
+import type { ThreadCall } from "@pwragent/federation/pwf3-transport/connect-bridge";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import type { FederationCapability } from "@pwragent/shared/contracts/federation";
 import { Pwf3GrantScope, WireErrorCode as E, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { PeerRole, type Dispatch, type DomainRead, type Lookup } from "@pwragent/shared/contracts/pwf3-registry";
 import { HistoryProjection, type CaptureHistory, type HistoryRequest } from "../app-server/pwf3-history-projection";
 import { searchProjection, type ConsumeHit, type SearchIndex, type SearchRequest } from "../app-server/pwf3-search-projection";
+import { ConnectCalls } from "./connect-calls";
 import { deviceCallerNamespace, threadAuthority } from "./pwf3-thread-authority";
 import { DomainCommandRpc, type DomainServer } from "./pwf3-domain-command-rpc";
-import { HistorySearchRpc, supportsHistorySearch, type HistorySearchOwner } from "./pwf3-history-search-rpc";
+import type { OwnerSearchRequest } from "@pwragent/shared/contracts/pwf3-registry";
+import { type ConsumeThread, HistorySearchRpc, supportsHistorySearch, type HistorySearchOwner } from "./pwf3-history-search-rpc";
 import { StreamRelay, validPath, type Routing } from "./pwf3-stream-relay";
 
 export interface NativeHost {
@@ -22,7 +25,7 @@ export interface NativeHost {
   capabilities(peer: string, upstream: boolean): FederationCapability[] | undefined;
   // Capture the cursor, immutable turn view and anchor index together. The
   // index must constrain project searches at the producer for this viewer.
-  historySearch?(viewer: string): { capture: CaptureHistory; index: SearchIndex } | undefined;
+  historySearch?(viewer: string): { capture: CaptureHistory; index: SearchIndex; threads?: HistorySearchOwner["threads"] } | undefined;
   domain?: DomainServer["owner"];
   allowThreadManage?(peer: string): boolean;
   nativeScopes?(viewer: string, target: string, capabilities: FederationCapability[]): bigint;
@@ -59,6 +62,7 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
     upstream: boolean;
     domain: DomainCommandRpc;
     history: HistorySearchRpc;
+    connect: ConnectCalls;
     owners: Map<string, { path: string[]; projection: HistorySearchOwner }>;
   }>();
 
@@ -146,12 +150,14 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
 
   function attach(session: Session, upstream: boolean) {
     const domain = new DomainCommandRpc(session, () => session.allocateRpcId());
-    sessions.set(session, { upstream, domain, history: new HistorySearchRpc(session), owners: new Map() });
+    const connect = new ConnectCalls(session);
+    sessions.set(session, { upstream, domain, connect, history: new HistorySearchRpc(session), owners: new Map() });
     server.ready(session);
     // Clients and relays watch their own links. Reserve the full traversal
     // for routing and policy changes, especially during mass disconnects.
     session.signal.addEventListener("abort", () => {
       domain.close();
+      connect.close();
       sessions.delete(session);
     }, { once: true });
   }
@@ -165,7 +171,7 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
       if (!projections) return;
       value = {
         path,
-        projection: { history: new HistoryProjection(projections.capture), search: searchProjection(projections.index) },
+        projection: { history: new HistoryProjection(projections.capture), search: searchProjection(projections.index), threads: projections.threads },
       };
     }
     owners.delete(viewer);
@@ -175,8 +181,8 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
   }
 
   async function handle(frame: Pwf3Frame, signal: AbortSignal, session: Session) {
-    const { history, domain } = sessions.get(session)!;
-    if (frame.frameType !== 1) return await history.handle(frame, signal) || domain.handle(frame, signal, { local, authenticate: () => undefined });
+    const { history, domain, connect } = sessions.get(session)!;
+    if (frame.frameType !== 1) return connect.handle(frame) || await history.handle(frame, signal) || domain.handle(frame, signal, { local, authenticate: () => undefined });
     const request = body(frame.payload);
     const method = request.get(1);
     if (typeof method !== "string" || !supportsApplicationMethod(method)) return false;
@@ -209,6 +215,9 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
           authenticate(link, route, call) {
             const path = route?.path ?? [link.peer!];
             const target = route?.target ?? local;
+            // Role notices refer to this session's enrolled peer only.
+            if (call.method !== "domain.read" && (call.request.tag === "admin.membership" || call.request.tag === "admin.peerPolicy")
+              && (target !== local || path.length !== 1 || path[0] !== link.peer)) return;
             const reviewed = call.method !== "domain.read" && call.request.tag === "todo.action";
             const current = access(link, path, target, reviewed);
             if (!current || (authorized && !authorized())) return;
@@ -273,7 +282,7 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
       const resolve = (path: string[], target: string) => {
         const current = access(session, path, target);
         const allowed = (value: typeof current) => !!value && (value.grants & 3n) === 3n
-          && (method !== "search.content" || value.caps.includes("federated_search"));
+          && (method === "thread.history" || value.caps.includes("federated_search"));
         if (!current || !allowed(current)) return failure(E.ERR_SCOPE_DENIED);
         const { onward } = current;
         authorized = () => {
@@ -303,6 +312,17 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
             check();
             return page;
           },
+        },
+        async threads(input, abort, consume) {
+          if (!direct) return failure(error);
+          if (!direct.threads) return failure(E.ERR_PROFILE_UNSUPPORTED);
+          const response = await direct.threads(input, abort, hit => {
+            check();
+            abort.throwIfAborted();
+            return consume(hit);
+          });
+          check();
+          return response;
         },
         async search(input, abort, consume) {
           if (!direct) return failure(error);
@@ -361,6 +381,11 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
           guard(signal, active => history.read(request, budget, active, route)),
         readTurnAssistantReply: (request: Parameters<typeof history.readTurnAssistantReply>[0], budget: number, signal: AbortSignal) =>
           guard(signal, active => history.readTurnAssistantReply(request, budget, active, route)),
+        callThreads: (request: OwnerSearchRequest, budget: number, signal: AbortSignal, consume: ConsumeThread) =>
+          guard(signal, active => history.callThreads(request, budget, active, hit => {
+            if (!allowed()) throw Object.assign(new Error("Route retired"), { code: E.ERR_SCOPE_DENIED });
+            return consume(hit);
+          }, route)),
         callStream: (request: SearchRequest, budget: number, signal: AbortSignal, consume: ConsumeHit) =>
           guard(signal, active => history.callStream(request, budget, active, hit => {
             if (!allowed()) throw Object.assign(new Error("Route retired"), { code: E.ERR_SCOPE_DENIED });
@@ -376,6 +401,13 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
           guard(signal, active => domain.receipt(request, budget, active, route)),
       },
     };
+  }
+
+  // Connect attests the original phone itself, so its calls skip the
+  // peer-identity checks in client().
+  function threads(session: Session): ThreadCall {
+    return async (...args) => sessions.get(session)?.connect.call(...args)
+      ?? failure(session.closeCode ?? E.ERR_PEER_DISCONNECTED);
   }
 
   function create<S, T>(view: View<S, T>) {
@@ -423,7 +455,7 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
   }
 
   return {
-    attach, refresh, handle, events: server.handle,
+    attach, refresh, handle, threads, events: server.handle,
     history: (peer: string) => client(peer)?.history,
     domain: (peer: string) => client(peer)?.domain,
     subscriptions: { register: server.register.bind(server), create },

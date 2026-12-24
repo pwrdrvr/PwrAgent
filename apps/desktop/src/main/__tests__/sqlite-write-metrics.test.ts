@@ -5156,6 +5156,21 @@ describe("sqlite write metrics", () => {
       expectSqliteWriteBudget({
         scenario: "connect-profile-lease", note: "gateway start, Connect restore and five tunnel retries, gateway stop", writes,
       });
+      // Cloudflare refuses the gateway's token until someone repairs it there.
+      const refused = ["https-auth", "https-anon", "wss-auth", "wss-anon"].map(id => ({ id, label: id, passed: false, detail: "" }));
+      const check = vi.mocked(validation.validateCloudflareBoundary).mockReset().mockResolvedValue(refused as Awaited<ReturnType<typeof validation.validateCloudflareBoundary>>);
+      const repair = await measureSqliteWrites(async () => {
+        leases.acquire("federation");
+        await getManagedConnect().run({ action: "restore" });
+        await vi.advanceTimersByTimeAsync(3_600_000);
+        expect(check).toHaveBeenCalledTimes(13);
+        await disposeManagedConnect();
+        leases.release("federation");
+      });
+      expectSqliteWriteBudget({
+        scenario: "connect-repair-checks", note: "gateway start, Connect restore and one hour of checks for a repair made in Cloudflare, gateway stop",
+        writes: repair.writes,
+      });
     } finally {
       await disposeManagedConnect();
       vi.useRealTimers();

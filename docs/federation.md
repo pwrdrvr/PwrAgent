@@ -15,6 +15,9 @@ the phone and approve the device on the computer for reading or reading and
 sending. Only local threads are available. This PWF3-only route leaves ad hoc
 Federation, desktop invites and the peer roster unchanged.
 
+To try the newer wire protocol on a few machines, or to go back, see
+[Federation Protocol v3 Rollout](federation-v3-rollout.md).
+
 ## Security Boundaries
 
 Federation uses two independent admission layers:
@@ -131,6 +134,18 @@ A client imports the encrypted `.pwrcf` file under "Connect this client". The
 file's enrollment invite expires after 1, 4, 8, or 24 hours, chosen when it
 is saved.
 
+A client's service token lasts 90 days, and nothing extends it on its own: a
+computer cannot renew its own token, and PwrAgent keeps no Cloudflare account
+authorization to do it unattended. From 14 days before a token lapses, the
+gateway shows a notice naming the computer (or itself, for its validation
+token), and **Renew token** appears beside that computer under
+"Add a computer or manage clients". Renewing needs a connected Cloudflare
+account and restarts the 90 days with the same ID and secret, so the computer
+needs no new setup file. It runs the audit first, so a computer the policy does
+not admit is not renewed. A revoked client cannot be renewed. The audit names
+each lapsed client but does not fail the gateway for it. Certificates cannot be
+renewed; issue a new setup file.
+
 Access checks a credential only when a connection opens, so removing it from
 the policy alone would leave an open session running. Revoking an issued
 client therefore also revokes the federation peer that enrolled with its
@@ -186,6 +201,17 @@ permitted emails, and a Service Auth policy admitting only the gateway's own
 validation token so endpoint validation can run with no person present. The
 audit fails if any third policy, an https redirect URI, or a changed email
 list appears.
+
+The validation token lasts 90 days. With a Cloudflare account connected,
+**Check now** extends it once it is within 14 days of expiry, and the audit
+reports it once it has lapsed. Extending keeps the token's ID and secret, so nothing is paired again.
+Computers that sign in do not use this token, but PwrAgent Connect does: the
+iPhone route opens only after a live check with it. If the token has lapsed
+when Connect starts, Settings offers **Renew and reconnect**. The token can
+also be refreshed in Cloudflare Zero Trust under **Service credentials**, even
+after it has lapsed. While a phone is paired and its route is closed, Connect
+checks for such a repair every 5 minutes and after **Check now**; choose
+**Retry Connect** to check at once.
 
 A client signs in in the system browser (authorization code with PKCE S256 and
 an RFC 8707 resource indicator) and stores the grant encrypted under the

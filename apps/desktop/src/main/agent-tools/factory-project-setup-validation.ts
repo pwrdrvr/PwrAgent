@@ -79,6 +79,7 @@ export const operatorSetup = z.union([setupRead, setupRead.extend({
     workflowId: stepId,
     openPrAuthority: z.enum(FACTORY_OPEN_PR_AUTHORITIES).optional(),
     attestedPlanDigest: stepId.optional(),
+    decisionCalls: z.strictObject({ planDigest: stepId, maxUsd: z.number().positive() }).optional(),
     automation: automation.extend({
       jevMaxUsd: z.number().nonnegative().optional(),
       turnMaxUsd: z.number().nonnegative().optional(),
@@ -129,6 +130,10 @@ const setItemPlacement = setupRead.extend({
   executionTarget: z.enum(FACTORY_EXECUTION_TARGETS).nullable(),
   pinnedInstanceId: z.string().trim().min(1).max(256).optional(),
   pinnedHostLabel: z.string().trim().min(1).max(256).optional(),
+  takeoverFromInstanceId: z.string().trim().min(1).max(256).optional()
+    .describe("Move the item off this unreachable machine. Its unfinished work may still exist there, so use only when the operator asked."),
+  ignoreSoftAvailability: z.boolean().optional()
+    .describe("Use a machine despite battery power, a metered network, or an upcoming departure."),
 });
 const adoptCurrentThread = setupRead.extend({
   action: z.literal("adopt_current_thread"),

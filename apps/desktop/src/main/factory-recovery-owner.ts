@@ -4,16 +4,21 @@ import { isLightweightHelperModel } from "@pwragent/shared/helper-models";
 import type { DesktopBackendRegistry } from "./app-server/backend-registry";
 import { factoryReasoningEffort } from "./app-server/factory-turn-pin";
 import { readTurnStatus } from "./app-server/backend-registry-notifications";
+import { selectFactoryCoding } from "./factory-selection";
 import type { RecoveryDeps } from "./factory-launch-recovery";
 import { normalizeBranch } from "./pr-status/pr-auto-dispatch";
 import { checkRecoveryCheckout, readRecoveryHead } from "./workflows/merge-conflict-git";
 
 export function recoveryWorktree(registry: Pick<DesktopBackendRegistry,
-  "resolveThreadWorkspaceCwd" | "hasActiveTurn" | "onEvent" | "submitFactoryLaunchTurn" | "listBackends">,
-): Pick<RecoveryDeps, "directory" | "idle" | "check" | "repair" | "validateModel"> {
+  "resolveThreadWorkspaceCwd" | "hasActiveTurn" | "onEvent" | "submitFactoryLaunchTurn" | "listBackends" | "turnRouting" | "factoryUsageWindows"
+  | "factoryClaudeAccount" | "codexThreadProvider" | "factoryReviewerSupported">,
+): Pick<RecoveryDeps, "directory" | "idle" | "check" | "repair" | "validateModel" | "selectRepair"> {
   return {
     directory: event => registry.resolveThreadWorkspaceCwd(event.backend, event.threadId),
     idle: event => !registry.hasActiveTurn(event.threadId, event.backend),
+    selectRepair: (event, automation) => selectFactoryCoding({
+      ...event, role: "repair", stepKind: "recovery", automation, planDigest: automation.planDigest,
+    }, registry, () => registry.turnRouting?.storage?.list() ?? []),
     validateModel: async (model: string, backend: AppServerBackendKind) => {
       const choices = (await registry.listBackends()).backends.filter(b =>
         b.launchpadOptions?.models?.some(m => m.id === model));
@@ -23,7 +28,7 @@ export function recoveryWorktree(registry: Pick<DesktopBackendRegistry,
       cwd, branch: normalizeBranch(pr.headRefName), baseRefName: normalizeBranch(pr.baseRefName),
       baseSha: pr.baseSha!, headSha: pr.headSha!, prKey: buildPullRequestStatusKey(pr), isIdle: () => true,
     }, candidate),
-    repair: async ({ pr, backend, threadId }, cwd, evidence, model, authorize, admitRecovery) => {
+    repair: async ({ pr, backend, threadId }, cwd, evidence, model, authorize, admitRecovery, reasoningEffort, factoryAccountId) => {
       if (isLightweightHelperModel(model)) throw new Error("A capable coding model is required.");
       const prKey = buildPullRequestStatusKey(pr);
       const done = Promise.withResolvers<boolean>();
@@ -55,7 +60,7 @@ export function recoveryWorktree(registry: Pick<DesktopBackendRegistry,
             "Do not push, retry CI, rebase, change branches or open a PR. Stop if the branch or checkout changed.",
           ].join("\n") }],
         }, {
-          model, worktreePath: cwd, reasoningEffort: factoryReasoningEffort(model),
+          model, worktreePath: cwd, factoryAccountId, reasoningEffort: reasoningEffort ?? factoryReasoningEffort(model),
           authorize: async reservation => {
             // The queue checks eligibility first. Only the provider boundary
             // owns the turn reservation and should consume the workload slot.

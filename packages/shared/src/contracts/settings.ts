@@ -1,3 +1,4 @@
+import type { ThreadArtifactDocument } from "../artifact-review";
 import type { EmbeddingSettings } from "../embeddings";
 import type { CodexSkillProfile } from "./codex-skill-profiles";
 import type { HotCpuCaptureRules, HotCpuRulePlan } from "../hot-cpu-rules";
@@ -81,13 +82,11 @@ export const DESKTOP_WORKTREE_STORAGE_DEFAULT: DesktopWorktreeStorageLocation =
   "user-home";
 
 /**
- * The operator's worktree folder for `user-home` worktrees: PwrAgent's go
- * straight into `<directory>`, and Codex threads' to `<directory>/codex` only
- * when `includeCodex` is on.
+ * The operator's worktree folder for `user-home` worktrees. Every backend's
+ * worktrees go straight into `<directory>`.
  */
 export type DesktopWorktreeFolder = {
   directory: string;
-  includeCodex: boolean;
 };
 
 /**
@@ -815,6 +814,20 @@ export const DESKTOP_FEDERATION_PROTOCOL_MODE_DEFAULT: DesktopFederationProtocol
 
 export function isDesktopFederationProtocolMode(value: unknown): value is DesktopFederationProtocolMode {
   return DESKTOP_FEDERATION_PROTOCOL_MODES.some(mode => mode === value);
+}
+
+export const DESKTOP_PWRDRVR_CONNECT_ROUTES = ["fallback", "first"] as const;
+export type DesktopPwrDrvrConnectRoute = (typeof DESKTOP_PWRDRVR_CONNECT_ROUTES)[number];
+
+export function isDesktopPwrDrvrConnectRoute(value: unknown): value is DesktopPwrDrvrConnectRoute {
+  return DESKTOP_PWRDRVR_CONNECT_ROUTES.some(route => route === value);
+}
+
+export const DESKTOP_FEDERATION_VPN_PREFERENCES = ["avoid", "prefer"] as const;
+export type DesktopFederationVpnPreference = (typeof DESKTOP_FEDERATION_VPN_PREFERENCES)[number];
+
+export function isDesktopFederationVpnPreference(value: unknown): value is DesktopFederationVpnPreference {
+  return DESKTOP_FEDERATION_VPN_PREFERENCES.some(preference => preference === value);
 }
 
 export const DESKTOP_FEDERATION_MODES = [
@@ -1784,6 +1797,12 @@ export type ManagedGitActionResponse = {
 export type DesktopFederationSettingsSnapshot = {
   mode: DesktopSettingsValue<DesktopFederationMode>;
   protocolMode: DesktopSettingsValue<DesktopFederationProtocolMode>;
+  /** `[federation] direct_connections`: native QUIC through Dormer, and PwrDrvr Connect. */
+  directConnections: DesktopSettingsValue<boolean>;
+  /** `[federation] pwrdrvr_connect_route`: when a client tries PwrDrvr Connect. */
+  pwrdrvrConnectRoute: DesktopSettingsValue<DesktopPwrDrvrConnectRoute>;
+  /** `[federation] vpn_preference`: whether native QUIC links rank split-tunnel VPN paths below (`avoid`) or above (`prefer`) direct WAN. */
+  vpnPreference: DesktopSettingsValue<DesktopFederationVpnPreference>;
   /**
    * This instance's own containment, `[federation] member_role`. Contained
    * refuses the federation requests this instance would originate and gives
@@ -2424,8 +2443,6 @@ export type DesktopSettingsSnapshot = {
      * then live directly in `<baseDirectory>`. Absent: home folder.
      */
     baseDirectory?: string;
-    /** Codex threads use the folder too; Codex Desktop then does not list them. */
-    baseDirectoryIncludesCodex?: boolean;
   };
 };
 
@@ -2566,6 +2583,10 @@ export type DesktopSettingsConfigPatch = {
     projectWorkflow?: { projectKey: string; assignment: import("../factory-workflow").FactoryProjectWorkflowAssignment };
     workflowLibrary?: import("../factory-workflow").FactoryWorkflowLibrarySnapshot;
     refineryAssignment?: import("../factory-refinery").FactoryRefineryAssignment;
+    availability?: import("../factory-availability").FactoryAvailabilityPlan;
+    /** `null` ends enrollment, so managers can no longer change anything here. */
+    enrollment?: import("../factory-fleet").FactoryFleetEnrollment | null;
+    fleetRecord?: import("../factory-fleet").FactoryFleetRecord;
   };
   ui?: {
     sidebarHidden?: boolean;
@@ -2582,6 +2603,9 @@ export type DesktopSettingsConfigPatch = {
   federation?: {
     mode?: DesktopFederationMode;
     protocolMode?: DesktopFederationProtocolMode;
+    directConnections?: boolean;
+    pwrdrvrConnectRoute?: DesktopPwrDrvrConnectRoute;
+    vpnPreference?: DesktopFederationVpnPreference;
     /** `full` is the default, so it deletes `member_role`. */
     memberRole?: FederationPeerRole;
     instanceLabel?: string;
@@ -2840,7 +2864,6 @@ export type DesktopSettingsConfigPatch = {
     storage?: DesktopWorktreeStorageLocation;
     /** An absolute folder for `user-home` worktrees; null returns to the home folder. */
     baseDirectory?: string | null;
-    baseDirectoryIncludesCodex?: boolean;
   };
 };
 
@@ -3666,6 +3689,8 @@ export type MarkdownFileViewerFile = {
    * through the retained-PDF read, which checks the bytes.
    */
   viewerKind?: "pdf";
+  /** Artifact metadata when this file is a reviewable thread artifact. */
+  artifact?: ThreadArtifactDocument;
   line?: number;
   endLine?: number;
   column?: number;
@@ -3684,6 +3709,10 @@ export type MarkdownFileViewerContext = {
 export type OpenMarkdownFileViewerRequest = {
   context: MarkdownFileViewerContext;
   file: MarkdownFileViewerFile;
+  /** Additional files to seed into the viewer sidebar (e.g. sibling thread artifacts). */
+  files?: MarkdownFileViewerFile[];
+  /** Enables the artifact reviewer chrome (inline section comments, approve, send feedback). */
+  artifactReview?: boolean;
   editorApplication?: DesktopApplicationDiscoveryCandidate;
 };
 
@@ -3695,6 +3724,7 @@ export type MarkdownFileViewerSnapshot = {
   context: MarkdownFileViewerContext;
   files: MarkdownFileViewerFile[];
   selectedPath: string;
+  artifactReview?: boolean;
   editorApplication?: DesktopApplicationDiscoveryCandidate;
   /** Advances on each explicit open, including when the selected path is unchanged. */
   openSequence?: number;

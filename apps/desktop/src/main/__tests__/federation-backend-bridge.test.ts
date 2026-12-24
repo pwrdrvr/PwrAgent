@@ -40,6 +40,8 @@ import {
 import { FederationRouter } from "../federation/federation-router";
 import { registerNavigationBackendHandlers } from "../federation/federation-navigation-handlers";
 import { FederationRpcEndpoint } from "../federation/federation-rpc";
+import { CLAUDE_MCP_STARTUP_TIMEOUT_MS } from "../claude/claude-backend";
+import { START_TURN_TIMEOUT_MS } from "../federation/start-turn-timeout";
 import { THREAD_PR_WATCHES_UNSUPPORTED_MESSAGE } from "../pr-status/thread-pr-watches-federation";
 import { FEDERATION_MAX_FRAME_BYTES } from "../federation/federation-transport";
 import { pageNormalizedReplay } from "../app-server/thread-replay-pagination";
@@ -477,6 +479,39 @@ describe("federation backend bridge", () => {
     expect(prepareTurnInput).toHaveBeenCalledOnce();
     expect(prepareTurnInput.mock.calls[0]![0]).toEqual([{ type: "text", text: expected }]);
     expect(input[0]).toEqual({ type: "text", text: `${local} vs ${peer}` });
+  });
+
+  // The owner answers startTurn only once the agent has launched, but shows the
+  // message before that. A viewer that gives up first reports a send that
+  // landed as failed: the composer restores it and a to-do card stays open.
+  it.each<[string, (client: FederationRemoteBackendClient) => Promise<unknown>]>([
+    ["turn", (client) => client.startTurn({ backend: "claude", threadId: "owner-thread", input: [{ type: "text", text: "Go" }] })],
+    // The owner runs a Claude review as a turn, so it launches the agent too.
+    ["review", (client) => client.startReview({ backend: "claude", threadId: "owner-thread", target: { type: "uncommittedChanges" } })],
+  ])("waits for an owner's slowest agent launch before calling a %s start failed", async (_kind, start) => {
+    vi.useFakeTimers();
+    try {
+      await fc.assert(fc.asyncProperty(
+        // Launch, owned MCP registration, then its fallback, each at its limit.
+        fc.array(fc.integer({ min: 0, max: CLAUDE_MCP_STARTUP_TIMEOUT_MS }), { minLength: 1, maxLength: 3 }),
+        async (phases) => {
+          let rpc: FederationRpcEndpoint;
+          const response = { backend: "claude" as const, threadId: "owner-thread", turnId: "turn-1" };
+          rpc = new FederationRpcEndpoint({ localInstanceId: "viewer", remoteInstanceId: "owner",
+            sendEnvelope: (envelope) => {
+              setTimeout(() => rpc.receiveEnvelope({ id: "response", kind: "response", requestId: envelope.id,
+                protocolVersion: envelope.protocolVersion, sourceInstanceId: "owner", targetInstanceId: "viewer",
+                createdAt: Date.now(), result: response }), phases.reduce((total, ms) => total + ms, 0));
+            } });
+          const client = new FederationRemoteBackendClient(rpc);
+          const settled = start(client).then((value) => ({ value }), (error: Error) => ({ error: error.message }));
+          await vi.advanceTimersByTimeAsync(3 * CLAUDE_MCP_STARTUP_TIMEOUT_MS);
+          expect(await settled).toEqual({ value: response });
+        },
+      ), { examples: [[[CLAUDE_MCP_STARTUP_TIMEOUT_MS, 1]], [[30_000, 30_000, 30_000]]] });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("round-trips directory detachment and requires environment_actions", async () => {
@@ -942,7 +977,8 @@ describe("federation backend bridge", () => {
     const client = new FederationRemoteBackendClient({ request } as unknown as FederationRpcEndpoint);
     const review = { backend: "codex" as const, threadId: "parent", target: { type: "uncommittedChanges" as const }, runMode: "codex-sub-agent" as const };
     await client.startReview(review);
-    expect(request).toHaveBeenLastCalledWith({ method: FEDERATION_BACKEND_METHODS.startReview, params: review });
+    expect(request).toHaveBeenLastCalledWith({ method: FEDERATION_BACKEND_METHODS.startReview, params: review,
+      timeoutMs: START_TURN_TIMEOUT_MS });
   });
 
   it("requires both Federation grants and binds retained Claude review provenance to the authenticated sender", async () => {
@@ -1078,6 +1114,7 @@ describe("federation backend bridge", () => {
     expect(request).toHaveBeenLastCalledWith({
       method: FEDERATION_BACKEND_METHODS.startPullRequestReview,
       params: { backend: "codex", threadId: "thread", target },
+      timeoutMs: START_TURN_TIMEOUT_MS,
     });
     await expect(client.createScheduledThreadAction({
       backend: "codex", threadId: "thread", kind: "review", scheduledFor: 1,

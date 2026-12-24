@@ -78,7 +78,8 @@ export class LiveCollections {
 
   // Access may change while a rank read or an admitted pool operation waits.
   authorizeRead(id: Id | "thread.describe") {
-    if (id !== Id.PEER_DIRECTORY) this.inventory?.authorizeNavigation?.();
+    if (id === "thread.describe" && this.inventory?.authorizeDescription) this.inventory.authorizeDescription();
+    else if (id !== Id.PEER_DIRECTORY) this.inventory?.authorizeNavigation?.();
     if (id === Id.THREAD_QUEUE || id === "thread.describe") {
       this.inventory?.authorizeDetail?.();
       this.inventory?.authorizeSelection?.();

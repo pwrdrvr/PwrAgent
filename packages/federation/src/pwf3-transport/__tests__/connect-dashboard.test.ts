@@ -2,26 +2,6 @@ import { expect, it } from "vitest";
 import { Pwf3CoreFeature, Pwf3PeerRole, Pwf3ProfileId } from "@pwragent/shared/contracts/pwf3";
 import { ConnectBridge } from "../connect-bridge";
 import type { Session } from "../session";
-import { tuple } from "../../pwf3-navigation/wire";
-import { encodeBytes } from "../../pwf3/cbor-values";
-import { unpackPacket } from "../connect-channel";
-
-const gateway = { owner: "00000000-0000-4000-8000-000000000001", key: "A".repeat(43) };
-const target = { owner: "00000000-0000-4000-8000-000000000002", key: "E".repeat(43) };
-const device = "c".repeat(43);
-
-it("keeps retired approval and monitor packets out of private circuits", () => {
-  const pin = tuple(gateway.owner, gateway.key);
-  const owner = tuple(target.owner, target.key);
-  for (const message of [
-    tuple(7, pin, device, true, 3, 7),
-    tuple(8, 1, pin, device, owner, 50),
-    tuple(9, 1, "included", new Uint8Array(32)),
-    tuple(10, 1), tuple(11, 1), tuple(12, pin),
-  ]) {
-    expect(() => unpackPacket(encodeBytes(message))).toThrow();
-  }
-});
 
 it("counts only native summary readers against the dashboard peer limit", () => {
   const bridge = new ConnectBridge();
@@ -29,7 +9,7 @@ it("counts only native summary readers against the dashboard peer limit", () => 
     peer, signal: new AbortController().signal, receiveScopes: 3n, peerReceiveScopes: 3n,
     profiles: new Map([[Pwf3ProfileId.CONNECT, 2], [Pwf3ProfileId.NAVIGATION, 1]]),
     role: Pwf3PeerRole.dual, peerRole: Pwf3PeerRole.dual, features: Pwf3CoreFeature.CORE_NATIVE,
-    bindConnect() {}, send() {}, ...overrides,
+    onConnectNarrowed() {}, ...overrides,
   }) as unknown as Session;
   const phone = session("device", { authenticatedConnectIngress: true });
   bridge.phone(phone);
@@ -51,11 +31,17 @@ it("counts only native summary readers against the dashboard peer limit", () => 
   expect([...eligible.keys()]).toEqual(ids);
   expect(eligible.get("current-1")?.supportsKnownRev).toBe(false);
   bridge.refresh();
-  expect(bridge.retainsSummaryOwners(eligible)).toBe(true);
+  expect(bridge.remainingSummaryOwners(eligible)).toEqual(eligible);
   const replacement = new Map(eligible);
   replacement.set("current-1", async () => { throw new Error("Replaced link"); });
-  expect(bridge.retainsSummaryOwners(replacement)).toBe(false);
+  expect([...bridge.remainingSummaryOwners(replacement)!.keys()]).toEqual(ids.filter(id => id !== "current-1"));
+  // Two links for one computer withhold that computer alone.
+  const second = new AbortController();
+  bridge.peer(session("current-2", { signal: second.signal }), () => 3, reader);
+  expect([...bridge.summaryOwners(phone)!.keys()]).toEqual(ids.filter(id => id !== "current-2"));
+  second.abort();
+  expect(bridge.summaryOwners(phone)).toEqual(eligible);
   bridge.peer(session("over-limit"), () => 3, reader);
-  expect(bridge.retainsSummaryOwners(eligible)).toBe(false);
+  expect(bridge.remainingSummaryOwners(eligible)).toBeUndefined();
   expect(bridge.summaryOwners(phone)).toBeUndefined();
 });

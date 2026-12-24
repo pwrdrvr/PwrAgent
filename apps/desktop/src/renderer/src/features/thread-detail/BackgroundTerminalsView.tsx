@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
+import { unwrapAutomaticTokenMiserCommand } from "@pwragent/shared/command-action-labels";
 import { EnvActionControlButton, EnvActionStopIcon } from "./EnvActionRunsView";
 import { CheckIcon, CopyIcon } from "../../icons";
 import { copyText } from "../../lib/copy-text";
@@ -34,18 +35,35 @@ export type AgentCommandPreview = {
 };
 
 /**
- * Codex often starts a background command as a heredoc script of dozens of
- * lines. Every place that names the command shows this one-line preview; only
- * the expanded rail row shows the whole text.
+ * Removes PwrAgent's automatic Token Miser v2 shell wrapper when it matches
+ * deterministically, failing open to the original command otherwise.
  */
-export function agentCommandPreview(command: string): AgentCommandPreview {
-  const lines = command.trim().split(/\r?\n/);
+export function displayAgentCommand(command: string): string {
+  try {
+    const unwrapped = unwrapAutomaticTokenMiserCommand(command);
+    return unwrapped && unwrapped.trim() ? unwrapped : command;
+  } catch {
+    return command;
+  }
+}
+
+function previewCommandText(visible: string): AgentCommandPreview {
+  const lines = visible.trim().split(/\r?\n/);
   const first = lines[0].trimEnd();
   return {
     text: lines.length > 1 ? `${first} …` : first,
     lineCount: lines.length,
     cut: lines.length > 1 || first.length > AGENT_COMMAND_PREVIEW_CHARS,
   };
+}
+
+/**
+ * Codex often starts a background command as a heredoc script of dozens of
+ * lines. Every place that names the command shows this one-line preview; only
+ * the expanded rail row shows the whole text.
+ */
+export function agentCommandPreview(command: string): AgentCommandPreview {
+  return previewCommandText(displayAgentCommand(command));
 }
 
 /** Break opportunities after each separator, so a path wraps at a directory. */
@@ -122,7 +140,8 @@ export function BackgroundTerminalsView(props: BackgroundTerminalsViewProps) {
             terminal.cpuPercent !== undefined ? `CPU ${terminal.cpuPercent.toFixed(1)}%` : undefined,
             terminal.memoryKb !== undefined ? `${(terminal.memoryKb / 1024).toFixed(1)} MiB` : undefined,
           ].filter(Boolean).join(" · ");
-          const preview = agentCommandPreview(terminal.command);
+          const command = displayAgentCommand(terminal.command);
+          const preview = previewCommandText(command);
           const kindLabel = terminal.kind === "agent" ? "Sub-agent" : terminal.kind === "task" ? "Task" : undefined;
           return (
             <details key={terminal.processId}
@@ -144,7 +163,7 @@ export function BackgroundTerminalsView(props: BackgroundTerminalsViewProps) {
                   </span>
                 </span>
                 <span className="composer__queued-env-action-actions">
-                  <AgentCommandCopyButton command={terminal.command}
+                  <AgentCommandCopyButton command={command}
                     noun={kindLabel ? "task" : "command"}
                     preview={preview.text} />
                   <EnvActionControlButton className="composer__queued-env-action-stop"
@@ -166,7 +185,7 @@ export function BackgroundTerminalsView(props: BackgroundTerminalsViewProps) {
                     <div className="agent-command-run__output-head">
                       <span>{kindLabel ? "Task" : "Command"}</span>
                     </div>
-                    <pre className="agent-command-run__command-text"><code>{terminal.command}</code></pre>
+                    <pre className="agent-command-run__command-text"><code>{command}</code></pre>
                   </div>
                 ) : null}
                 <dl className="agent-command-run__facts">

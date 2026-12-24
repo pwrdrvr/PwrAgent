@@ -7,6 +7,7 @@ import {
   formatDirectoryDisplayLabel,
   SCRATCH_WORKSPACE_LABEL,
 } from "@pwragent/shared/directory-navigation";
+import { isOpaqueIdentityLabel } from "@pwragent/shared/connect-display-labels";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import type { NavigationQueryIndex as Inventory } from "@pwragent/owner-core/navigation-query-projection";
 import { parsePullRequestReferenceUrl } from "../pr-status/forge-reference";
@@ -104,15 +105,23 @@ function projectLookup(index: Inventory): ProjectLookup {
   return lookup;
 }
 
+function safeProjectedProjectLabel(value: string | undefined, projectKey?: string): string | undefined {
+  const trimmed = value?.trim();
+  if (!trimmed || isOpaqueIdentityLabel(trimmed, projectKey)) return undefined;
+  return trimmed;
+}
+
 function resolveProjectLabel(thread: NavigationThreadSummary, index: Inventory): string | undefined {
-  if (thread.checkoutProject?.label) return thread.checkoutProject.label;
+  const cleanCheckout = safeProjectedProjectLabel(thread.checkoutProject?.label, thread.checkoutProject?.key);
+  if (cleanCheckout) return cleanCheckout;
   const lookup = index.directories?.length ? projectLookup(index) : undefined;
   if (lookup) {
     const threadKey = buildThreadIdentityKey(thread.source, thread.id);
     const ownerLabel = lookup.workspaceByThreadKey.get(threadKey)
       ?? lookup.checkoutByThreadKey.get(threadKey)
       ?? lookup.directoryByThreadKey.get(threadKey);
-    if (ownerLabel) return ownerLabel;
+    const cleanOwner = safeProjectedProjectLabel(ownerLabel);
+    if (cleanOwner) return cleanOwner;
   }
   const primary = thread.linkedDirectories?.[0];
   if (!primary) return undefined;
@@ -120,9 +129,10 @@ function resolveProjectLabel(thread: NavigationThreadSummary, index: Inventory):
   if (lookup && classified.kind !== "workspace") {
     const aliased = lookup.caseProjects.get(classified.key)
       ?? lookup.foldedProjects.get(`directory:${canonicalizeNavigationPath(primary.path)}`);
-    if (aliased) return aliased;
+    const cleanAliased = safeProjectedProjectLabel(aliased, classified.key);
+    if (cleanAliased) return cleanAliased;
   }
-  return classified.label;
+  return safeProjectedProjectLabel(classified.label, classified.key);
 }
 
 export const inventoryScope = tuple("lens", "summary", tuple("inventory"));

@@ -77,6 +77,27 @@ it("accepts only unique owner-qualified rows under requested coverage", () => {
   }
 });
 
+it("bounds access and names to other owners that can answer", () => {
+  const other = "00000000-0000-4000-8000-000000000002";
+  const admits = (state: string, access: number | undefined, name: string | undefined, id = other) => {
+    const entry = tuple(id, state, access, name);
+    const entries = id === other ? [tuple(owner, "included"), entry] : [entry];
+    try {
+      validatePwf3Response("collection.read", read, page([], tuple(entries, 90, owner)), CORE_NATIVE, 3);
+      return true;
+    } catch { return false; }
+  };
+  for (const state of ["included", "catching-up", "not-responding", "needs-update"]) {
+    for (const access of [undefined, 1, 2, 3, 7, 15]) {
+      const live = state === "included" || state === "catching-up";
+      expect(admits(state, access, undefined)).toBe(access === undefined || live && (access === 3 || access === 7));
+      if (access !== undefined) expect(admits(state, access, undefined, owner)).toBe(false);
+    }
+  }
+  expect(admits("included", 7, "n".repeat(64))).toBe(true);
+  expect(admits("included", 7, "n".repeat(65))).toBe(false);
+});
+
 it("allows a coverage-only event and rejects an upsert absent from the new order", () => {
   const apply = (rows: DetCbor[]) => validatePwf3StreamItem("events.subscribe", open,
     tuple(1, 1, 2, [tuple(rev, [], rows, coverage)], undefined, 17), CORE_NATIVE, 3);

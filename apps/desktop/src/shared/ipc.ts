@@ -59,6 +59,7 @@ export const FEDERATION_RESET_ENROLLMENT_CHANNEL =
 export const FEDERATION_PIN_IMPACT_CHANNEL = "federation:pin-impact";
 export const FEDERATION_TAILSCALE_STATUS_CHANNEL = "federation:tailscale-status";
 export const FEDERATION_CLOUDFLARE_SETUP_CHANNEL = "federation:cloudflare-setup";
+export const FEDERATION_DIRECT_CONNECTIONS_CHANNEL = "federation:direct-connections";
 export const FEDERATION_TAILSCALE_CONFIGURE_CHANNEL =
   "federation:tailscale-configure";
 export const FEDERATION_TAILSCALE_OPEN_LINK_CHANNEL =
@@ -1070,6 +1071,7 @@ export const PATH_REVEAL_CHANNEL = "path:reveal";
 export const MARKDOWN_COPY_REVEAL_CHANNEL = "markdown-file:reveal-copy";
 export const MARKDOWN_COPY_SAVE_CHANNEL = "markdown-file:save-copy";
 export const MARKDOWN_FILE_READ_CHANNEL = "markdown-file:read";
+export const THREAD_ARTIFACTS_LIST_CHANNEL = "thread-artifacts:list";
 export const PLAN_SAVE_TO_WORKSPACE_CHANNEL = "plan:save-to-workspace";
 export const HTML_PREVIEW_ASSETS_READ_CHANNEL = "html-preview:assets:read";
 export const TRANSCRIPT_FILES_RESOLVE_CHANNEL = "transcript-files:resolve";
@@ -1149,6 +1151,7 @@ export const HOT_CPU_PROFILE_CAPTURED_EVENT_CHANNEL =
   "hot-cpu-profile:captured";
 export const HOT_CPU_POST_CAP_EVENT_CHANNEL = "hot-cpu-profile:post-cap";
 export const HOT_CPU_FINAL_CAPTURE_FAILED_EVENT_CHANNEL = "hot-cpu-profile:final-capture-failed";
+export const MAIN_PROCESS_ERROR_EVENT_CHANNEL = "app:main-process-error";
 export const HOT_CPU_PROFILE_REARMABLE_CHANNEL = "hot-cpu-profile:list-rearmable";
 export const HOT_CPU_PROFILE_REARM_CHANNEL = "hot-cpu-profile:rearm";
 /** Main → renderer push: appearance (theme + density) was written to
@@ -1288,6 +1291,7 @@ export const FACTORY_LANDING_CHANNEL = "factory:landing";
 export const FACTORY_ADMISSION_CHANNEL = "factory:admission";
 export const FACTORY_AUTOPILOT_CHANNEL = "factory:autopilot";
 export const FACTORY_DELIVERY_LOOP_CHANNEL = "factory:delivery-loop";
+export const FACTORY_FLEET_CHANNEL = "factory:fleet";
 export const FACTORY_LINEAR_SCOPE_OPTIONS_CHANNEL = "factory:linear-scope-options";
 export const FACTORY_ATLASSIAN_SCOPE_OPTIONS_CHANNEL = "factory:atlassian-scope-options";
 export const FACTORY_READ_LOCAL_ITEMS_CHANNEL = "factory:readLocalItems";

@@ -1,26 +1,27 @@
 import { Pwf3ProfileId } from "@pwragent/shared/contracts/pwf3";
 import type { FrameObserver, Session } from "@pwragent/federation/pwf3-transport/session";
-import type { FederationProtocolEnvelope } from "@pwragent/shared/contracts/federation";
 
-type Carrier = "pwf3_ws" | "legacy";
+type Carrier = "pwf3_ws" | "pwf3_quic" | "legacy";
 type Route = "direct" | "routed";
 type Fallback = "unavailable" | "upgrade_required" | "closed";
 const known = new Set([
-  "federation.envelope", "backend.readThread", "collection.read", "collection.subscribe",
+  "collection.read", "collection.subscribe", "thread.describe",
   "resource.prepare", "resource.open", "resource.status", "resource.commit", "resource.abort",
   "domain.read", "command.dispatch", "command.receipt", "events.subscribe", "thread.subscribe",
-  "relay.tcp", "relay.pty", "lane4", "lane5", "rpc", "thread.readPage",
-  "backend.searchNavigationThreads", "backend.listThreads", "backend.startThread", "backend.renameThread",
-  "navigation.read", "navigation/invalidated", "response", "error",
+  "relay.tcp", "relay.pty", "lane4", "lane5", "rpc", "thread.history",
+  "search.content", "search.threads", "navigation.read", "navigation/invalidated", "response", "error",
 ]);
 
 // Independent bounded dimensions. Never retain caller strings, identifiers, frames or errors.
 function counters() {
   return {
-    selections: new Map<string, number>(), emissions: new Map<string, number>(),
-    innerMethods: new Map<string, number>(), profiles: new Map<string, number>(),
-    fallbacks: new Map<string, number>(), outcomes: new Map<string, number>(),
-    sentBytes: new Map<string, number>(), receivedBytes: new Map<string, number>(),
+    selections: new Map<string, number>(),
+    emissions: new Map<string, number>(),
+    profiles: new Map<string, number>(),
+    fallbacks: new Map<string, number>(),
+    outcomes: new Map<string, number>(),
+    sentBytes: new Map<string, number>(),
+    receivedBytes: new Map<string, number>(),
   };
 }
 let counts = counters();
@@ -47,25 +48,15 @@ export function selectPwf3Method(method: string, route: Route, carrier: Carrier,
   if (fallback) add(counts.fallbacks, fallback);
 }
 
-export function recordEnvelopeMethod(session: Session, envelope: FederationProtocolEnvelope,
-  direction: "sent" | "received", localInstanceId?: string) {
-  // At the first relay the source still matches the peer and hopCount is zero.
-  const destination = direction === "sent" ? session.peer : localInstanceId;
-  const routed = !!envelope.hopCount
-    || (destination !== undefined && envelope.targetInstanceId !== undefined && envelope.targetInstanceId !== destination)
-    || (direction === "received" && envelope.sourceInstanceId !== session.peer);
-  const inner = "method" in envelope ? envelope.method : envelope.kind;
-  add(counts.innerMethods, [direction, routed ? "routed" : "direct", label(inner)].join("/"));
+export function carrierLabel(session: Session): Carrier {
+  return session.carrier === "quic" ? "pwf3_quic" : "pwf3_ws";
 }
 
 // Encoded frame sizes include the header and any compression, before sealing.
 // Application error notifications never pass through the transport decoder.
-const observer: FrameObserver = {
+const observerFor = (carrier: Carrier): FrameObserver => ({
   selected(method, routed) {
-    // EnvelopeLink knows the end-to-end route for these two methods.
-    if (method !== "federation.envelope" && method !== "backend.readThread") {
-      selectPwf3Method(method, routed || method.startsWith("relay.") ? "routed" : "direct", "pwf3_ws");
-    }
+    selectPwf3Method(method, routed || method.startsWith("relay.") ? "routed" : "direct", carrier);
   },
   sent(lane, frameType, size, method) {
     if (lane !== 2 && lane !== 4 && lane !== 5) return;
@@ -79,13 +70,14 @@ const observer: FrameObserver = {
     if (error !== undefined) add(counts.outcomes, String(error));
     else if (lane === 2 && frameType === 2) add(counts.outcomes, "ok");
   },
-};
+});
 
 export function observePwf3Session(session: Session, extraObserver?: FrameObserver) {
   for (const id of Object.values(Pwf3ProfileId)) {
     const version = session.profiles?.get(id);
     if (version) add(counts.profiles, id + "/" + (version === 1 ? "1" : "other"));
   }
+  const observer = observerFor(carrierLabel(session));
   if (!extraObserver) {
     session.observeFrames?.(observer);
     return;

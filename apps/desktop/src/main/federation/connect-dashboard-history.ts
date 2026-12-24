@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { body, record, seq } from "@pwragent/federation/pwf3-navigation/wire";
-import { ReplayLog, type ReplayCursor } from "@pwragent/federation/pwf3-transport/replay-log";
-import type { CollectionResponse } from "@pwragent/shared/contracts/pwf3";
+import { ReplayLog, type ReplayCursor, type Update } from "@pwragent/federation/pwf3-transport/replay-log";
+import { WireErrorCode as E, type CollectionResponse, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import {
   dashboardChange, dashboardItem, dashboardMetadata, eventBatch, type DashboardChange, type DashboardItem,
 } from "@pwragent/shared/contracts/pwf3-registry";
@@ -16,6 +16,29 @@ export type Baseline = {
   items: Buffer[];
   bytes: number;
 };
+export type Candidate = { owner: string; time: bigint; backend: string; id: string };
+export type Contributor = {
+  // Unset for this computer's own rows, which have no link.
+  link?: unknown;
+  state: string;
+  revision: Uint8Array;
+  name?: DetCbor;
+  // The first owner page, whose prefix is on the phone.
+  count: number;
+  next?: Uint8Array;
+};
+export type Head = {
+  contributors: ReadonlyMap<string, Contributor>;
+  rows: readonly Candidate[];
+  // With more rows behind the cursor, every unseen row sorts after this.
+  end?: Candidate;
+  // Owners that did not answer. Never name or count them to the phone.
+  silent: ReadonlySet<string>;
+  limit: number;
+};
+// The last event taken from the log, and the owners it told the phone about
+// for the first time. That is all a write in progress can still disclose.
+type Feed = { sent: bigint; writing: boolean; fresh?: ReadonlySet<string> };
 const baselineBudget = 1536 * 1024;
 const batch = eventBatch(dashboardChange);
 
@@ -36,10 +59,6 @@ function encodeBaseline(page: Page, budget: number): Baseline | undefined {
     items.push(encoded);
   }
   return { revision, next_cursor, times, items, bytes };
-}
-
-function key({ owner, summary }: DashboardItem) {
-  return { owner, backend: summary.backend, threadId: summary.threadId };
 }
 
 // Keep fingerprints of the live head. History size includes a full
@@ -63,6 +82,11 @@ export class DashboardHistory {
     return body(page.items[index]!);
   }
 
+  // Replace the pages of some owners and keep the rest.
+  update(pages: ReadonlyMap<string, Page>) {
+    this.retain(new Map<string, Page | Baseline>([...this.baselines, ...pages]));
+  }
+
   retain(pages: ReadonlyMap<string, Page | Baseline>) {
     if (this.signal.aborted) return;
     const next = new Map<string, Baseline>();
@@ -77,13 +101,19 @@ export class DashboardHistory {
   }
 
   readonly log = new ReplayLog<DashboardChange, null>(null, () => null, 128);
-  private readonly entries: { seq: bigint; expires: number; bytes: number }[] = [];
+  private readonly entries: { seq: bigint; expires: number; bytes: number; fresh: ReadonlySet<string> }[] = [];
   private timer?: NodeJS.Timeout;
   private bytes = 0;
   private snapshotBytes = 0;
   private hashes = new Map<string, Buffer>();
   private included = new Set<string>();
+  private feed?: Feed;
   revision?: Buffer;
+  head?: Head;
+  // A removal left room for rows the gateway has not read yet.
+  short = false;
+  // Owners that refused a later page. Their rows still have to go.
+  readonly refused = new Set<string>();
   private readonly lifetime = new AbortController();
   get signal() { return this.lifetime.signal; }
 
@@ -93,43 +123,113 @@ export class DashboardHistory {
     return this.included.has(owner);
   }
 
-  install(page: Page, snapshotBytes: number) {
-    if (this.revision?.equals(page.collection_rev)) return true;
-    const metadata = decodeValue(dashboardMetadata, page.metadata);
+  // The phone already shows exactly this, contributed over the same links.
+  holds(revision: Uint8Array, contributors: Head["contributors"]) {
+    return !this.short && !!this.revision?.equals(revision)
+      && [...contributors].every(([id, { link }]) => this.head?.contributors.get(id)?.link === link);
+  }
+
+  install(page: Page, snapshotBytes: number, head: Head) {
+    if (this.holds(page.collection_rev, head.contributors)) return;
+    const items = new Map(head.rows.map((row, index) => [row, page.items[index]!]));
+    return this.commit(head, items, page.collection_rev, page.metadata, page.next_cursor, snapshotBytes);
+  }
+
+  // Record the head that the phone will hold and publish the difference.
+  // An item may be omitted only for a row that the phone already holds.
+  commit(head: Head, items: ReadonlyMap<Candidate, DetCbor>, revision: Uint8Array, coverage: DetCbor | undefined,
+    nextCursor: Uint8Array | undefined, snapshotBytes = this.snapshotBytes): E | undefined {
+    const metadata = decodeValue(dashboardMetadata, coverage);
     const owners = new Set(metadata.coverage.map(c => c.owner));
+    const lost = [...this.included].filter(owner => !owners.has(owner));
+    if (lost.length) {
+      if (this.exposes(lost)) return E.ERR_SCOPE_DENIED;
+      this.forget(lost);
+    }
     const hashes = new Map<string, Buffer>();
     const order: DashboardChange["order"] = [];
     const upserts: DashboardItem[] = [];
-    for (const row of page.items) {
-      const item = decodeValue(dashboardItem, row);
-      const identity = key(item);
-      const id = JSON.stringify([identity.owner, identity.backend, identity.threadId]);
-      const digest = createHash("sha256").update(encodeCbor(row)).digest();
-      if (!this.hashes.get(id)?.equals(digest)) upserts.push(item);
+    const fresh = new Set([...owners].filter(owner => !this.included.has(owner)));
+    for (const row of head.rows) {
+      const id = JSON.stringify([row.owner, row.backend, row.id]);
+      const known = this.hashes.get(id);
+      const item = items.get(row);
+      const digest = item ? createHash("sha256").update(encodeCbor(item)).digest() : known;
+      if (!digest) return E.ERR_CURSOR_EXPIRED;
+      if (item && !known?.equals(digest)) {
+        upserts.push(decodeValue(dashboardItem, item));
+        fresh.add(row.owner);
+      }
       hashes.set(id, digest);
-      order.push(identity);
+      order.push({ owner: row.owner, backend: row.backend, threadId: row.id });
     }
     const initial = !this.revision;
-    this.revision = Buffer.from(page.collection_rev);
+    this.revision = Buffer.from(revision);
+    this.head = head;
     this.hashes = hashes;
     this.included = owners;
     this.snapshotBytes = snapshotBytes;
-    if (initial) return true;
+    this.short = false;
+    if (initial) return;
     const event: DashboardChange = {
-      order, upserts, collectionRev: page.collection_rev, metadata,
-      ...page.next_cursor ? { nextCursor: page.next_cursor } : {},
+      order, upserts, collectionRev: revision, metadata, ...nextCursor ? { nextCursor } : {},
     };
     const { epoch, seq } = this.log.current;
     const bytes = encodeCbor(encodeValue(batch, {
       subId: 0xffffffff, epoch, baseSeq: seq, newSeq: seq + 1n, events: [event],
     })).length;
-    if (bytes > 65536) return false;
+    if (bytes > 65536) return E.ERR_CURSOR_EXPIRED;
     this.prune(bytes);
-    this.entries.push({ seq: seq + 1n, expires: performance.now() + 90000, bytes });
+    this.entries.push({ seq: seq + 1n, expires: performance.now() + 90000, bytes, fresh });
     this.bytes += bytes;
     this.schedule();
     this.log.append(event);
-    return true;
+  }
+
+  // Nothing before a removal may be replayed, and a new link for the same
+  // computer never receives a revision learned through the old one.
+  forget(owners: Iterable<string>) {
+    for (const owner of owners) this.baselines.delete(owner);
+    this.entries.length = 0;
+    this.bytes = 0;
+    this.log.pruneThrough(this.log.current.seq);
+  }
+
+  // True if the stream still has to carry something of these owners that
+  // the phone does not hold. Only a reset can withdraw it.
+  exposes(owners: readonly string[]) {
+    const { feed } = this;
+    if (!feed) return false;
+    if (feed.sent !== this.log.current.seq) return true;
+    return feed.writing && owners.some(owner => feed.fresh?.has(owner));
+  }
+
+  get writing() { return !!this.feed?.writing; }
+
+  // Track what the live stream has taken from the log.
+  follow(after: ReplayCursor, signal: AbortSignal, ack: (cursor: ReplayCursor) => void | Promise<void>,
+    deliver: (update: Update<DashboardChange>) => void | Promise<void>, expired: (current: ReplayCursor) => void,
+    idle: () => void) {
+    const feed: Feed = this.feed = { sent: after.seq, writing: false };
+    const end = () => { if (this.feed === feed) this.feed = undefined; };
+    signal.addEventListener("abort", end, { once: true });
+    this.log.follow(after, signal, ack, update => {
+      feed.sent = update.seq;
+      feed.fresh = this.entries.find(entry => entry.seq === update.seq)?.fresh;
+      feed.writing = true;
+      const write = deliver(update);
+      if (!write) {
+        feed.writing = false;
+        return;
+      }
+      return write.finally(() => {
+        feed.writing = false;
+        if (this.feed === feed) idle();
+      });
+    }, current => {
+      end();
+      expired(current);
+    });
   }
 
   affordable(cursor: ReplayCursor) {

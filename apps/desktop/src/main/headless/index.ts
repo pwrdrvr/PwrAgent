@@ -20,10 +20,24 @@ export function processRuntimeInstanceId(): string {
   return getProcessRuntimeIdentity().instanceId;
 }
 
+let startup: Promise<unknown> | undefined;
+let stopping = false;
+
 export async function shutdownHeadlessHost(source: string) {
+  stopping = true;
+  const interrupted = startup;
   prepareOwnerShutdown();
   try { await disposeOwnerServices(source); }
-  finally { if (isAppStateInitialized()) { disposeOwnerServicesSync(); disposeAppState(); } }
+  finally {
+    // A start still in flight uses the profile state until it sees the
+    // shutdown, so the state, and the owner lock the caller releases next,
+    // must outlive it.
+    if (interrupted) {
+      await interrupted.catch(() => undefined);
+      prepareOwnerShutdown();
+    }
+    if (isAppStateInitialized()) { disposeOwnerServicesSync(); disposeAppState(); }
+  }
 }
 
 export async function startHeadlessHost(runtime = readNodeRuntimeMetadata(), options: {
@@ -47,17 +61,25 @@ export async function startHeadlessHost(runtime = readNodeRuntimeMetadata(), opt
   }
   process.once("exit", () => { if (isAppStateInitialized()) { try { disposeOwnerServicesSync(); } finally { disposeAppState(); } } });
   const host = createHeadlessOwnerHostServices({ runtime, profileDirectory, onQuit: options.onQuit ?? (() => signal("owner-request")), onRelaunch: options.onRelaunch, runtimePolicy });
-  try {
+  const starting = (async () => {
     const services = await startOwnerServices(host, { bootMode: "active-profile", startedAt: Date.now() });
-    for (const error of await services.settings.readFederationKeyAccessErrors()) {
+    const keyErrors = await services.settings.readFederationKeyAccessErrors();
+    if (stopping) throw new Error("Headless startup was cancelled by shutdown.");
+    for (const error of keyErrors) {
       log.error("Stored federation private key is unavailable in the headless host", error);
     }
     services.prewarm(issueProviderDiscoveryPermit("startup"));
     log.info("headless owner services started", { version: runtime.version, profile: resolveActiveProfileName() });
     return services;
+  })();
+  startup = starting;
+  try {
+    return await starting;
   } catch (error) {
     await shutdown("headless-startup-failed");
     throw error;
+  } finally {
+    startup = undefined;
   }
 }
 

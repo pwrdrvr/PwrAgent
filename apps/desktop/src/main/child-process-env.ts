@@ -38,6 +38,21 @@ export function buildPwrAgentChildProcessEnv(
   return mergePwrAgentChildProcessEnv({}, ...sources);
 }
 
+/**
+ * Names the thread that a command or terminal runs for. A server it starts
+ * keeps this after the shell exits, which is how `ThreadServers` finds it.
+ */
+export function threadProcessEnv(thread: { backend: string; threadId: string }): Record<string, string> {
+  return { PWRAGENT_BACKEND: thread.backend, PWRAGENT_THREAD_ID: thread.threadId };
+}
+
+/**
+ * Set on an agent CLI that already carries its thread's names, as Claude's
+ * does. Windows has no process group to tell the CLI's commands from its MCP
+ * servers, so there a server counts only if the CLI marked it as a command.
+ */
+export const AGENT_CLI_ENV = "PWRAGENT_AGENT_CLI";
+
 function isParentDevRunnerEnvKey(upperKey: string): boolean {
   return (
     upperKey === "NODE_ENV" ||

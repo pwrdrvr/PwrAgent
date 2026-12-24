@@ -121,3 +121,25 @@ it("shares a single launch budget across workers, restarts and duplicate deliver
     removeTempStateDbDir(tempDir);
   }
 });
+
+it("refuses a charge when the fleet share drops while the setup is being read", async () => {
+  const db = openInMemoryStateDb();
+  let shareUsd = 1;
+  const ledger = factoryLaunchSpend(
+    new SqliteFactoryLaunchSpendStore(db),
+    async () => {
+      // The coordinator takes most of the share back during this read.
+      const before = { spendUsd: shareUsd, planDigest: call.planDigest };
+      shareUsd = 0.2;
+      return before;
+    },
+    undefined,
+    () => shareUsd,
+  );
+  try {
+    await expect(ledger.reserveSpend(call)).rejects.toThrow(/budget/);
+    await ledger.reserveSpend({ ...call, maxUsd: 0.2 });
+  } finally {
+    db.close();
+  }
+});

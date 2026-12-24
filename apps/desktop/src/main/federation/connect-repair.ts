@@ -10,9 +10,15 @@ export type ConnectRepairPort = {
   browserAuthorization: boolean;
   authorize(signal: AbortSignal): Promise<void>;
   /** The saved Access values phones lack; undefined when the gateway is not a published sign-in gateway. */
-  verification(): Promise<{ missing: readonly ConnectVerificationField[]; teamDomainRead?: AccessTeamDomainReadFailure } | undefined>;
+  verification(): Promise<{ missing: readonly ConnectVerificationField[]; teamDomainRead?: AccessTeamDomainReadFailure; renewBy?: string } | undefined>;
   /** Reads the Access values back from Cloudflare and saves them. Changes nothing in Cloudflare. */
   audit(): Promise<void>;
+  /**
+   * Checks the gateway in full, extending its validator token if it is still
+   * due. Names a failed check before an unextended token, because the token is
+   * extended only once every other audit check passes.
+   */
+  validate(): Promise<"checks" | "renewal" | undefined>;
   linked(): boolean;
   connect(action: "connect-gateway" | "connect-retry"): Promise<void>;
   step(step: ConnectRepairStep): void;
@@ -20,11 +26,11 @@ export type ConnectRepairPort = {
 
 /**
  * Take a sign-in gateway that lacks the Access values phones are checked
- * against to a running Connect: sign in only when no account authorization is
- * held (or the operator asked to replace one, or Cloudflare refuses the one
- * held), read the values back, then check Connect. Connect never starts
- * while a value is still missing; the returned reason says why the repair
- * stopped, naming no value.
+ * against, or whose validator token is due for renewal, to a running Connect:
+ * sign in only when no account authorization is held (or the operator asked to
+ * replace one, or Cloudflare refuses the one held), read the values back, then
+ * check Connect. Connect never starts while a value is still missing; the
+ * returned reason says why the repair stopped, naming no value.
  */
 export async function repairConnect(
   port: ConnectRepairPort,
@@ -40,7 +46,7 @@ export async function repairConnect(
     return true;
   };
   const before = await port.verification();
-  if (before?.missing.length) {
+  if (before?.missing.length || before?.renewBy) {
     if (options.reauthorize || !await port.accountConnected()) {
       if (!await signIn()) return "account-token";
     }
@@ -60,6 +66,15 @@ export async function repairConnect(
     signal.throwIfAborted();
     const after = await port.verification();
     if (after?.missing.length) return after.teamDomainRead ?? "missing";
+    // Even a token someone already refreshed in Cloudflare needs the live
+    // check: the refused token may have left an earlier check failed.
+    if (before?.renewBy || after?.renewBy) {
+      const failed = await port.validate();
+      // A token that still works opens the route. Failing to extend it early
+      // must not hold back the values this repair was run to restore.
+      const works = Date.parse(after?.renewBy ?? "") > Date.now();
+      if (failed && !(failed === "renewal" && works && before?.missing.length)) return failed;
+    }
   }
   signal.throwIfAborted();
   port.step("check");

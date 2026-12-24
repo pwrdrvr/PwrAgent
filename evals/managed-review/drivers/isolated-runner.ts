@@ -13,12 +13,14 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { beforeDeadline, deadlineExceeded, runThenShutDownOwner } from "./owner-shutdown";
 import { reviewedMergeBase } from "./review-range.mjs";
 import { initReviewWorkspace } from "./review-workspace.mjs";
 import {
   extractReviewFromExitedItem,
   isReviewTerminalEventMatch,
 } from "./review-event-normalizer";
+import { createEvalRuntimePolicy } from "../../shared/runtime-policy";
 import { readCellUsageFromRegistry, type CellUsageMetrics } from "../../shared/usage-metrics";
 import { buildPendingRequestResponse } from "@pwragent/shared/pending-request-response";
 import type {
@@ -38,19 +40,10 @@ import {
   resolveActiveProfileName,
 } from "@pwragent/desktop-main/profile";
 import { getDesktopOverlayStore } from "@pwragent/desktop-main/storage/desktop-overlay-store";
-import {
-  disposeAppState,
-  isAppStateInitialized,
-} from "@pwragent/desktop-main/storage/desktop-state-lifecycle";
 import { issueProviderDiscoveryPermit } from "@pwragent/desktop-main/settings/provider-discovery-permit";
-import { createOutpostRuntimePolicy, type OwnerRuntimePolicy } from "@pwragent/desktop-main/owner-runtime-policy";
+import type { OwnerRuntimePolicy } from "@pwragent/desktop-main/owner-runtime-policy";
 import { createHeadlessOwnerHostServices } from "@pwragent/desktop-main/headless/owner-host-services";
-import {
-  disposeOwnerServices,
-  disposeOwnerServicesSync,
-  prepareOwnerShutdown,
-  startOwnerServices,
-} from "@pwragent/desktop-main/owner-services";
+import { startOwnerServices } from "@pwragent/desktop-main/owner-services";
 
 type IsolatedArmId = "codex" | "codex-native" | "neon";
 const ARM_BACKEND: Readonly<Record<IsolatedArmId, AppServerBackendKind>> = {
@@ -133,7 +126,6 @@ const SHA_PATTERN = /^[0-9a-f]{40}$/;
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{4,64}$/;
 const PR_URL_PATTERN = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/([1-9]\d*)$/;
 
-const deadlineExceeded = Symbol("deadline exceeded");
 const approvalMethods = new Set([
   "turn/requestApproval",
   "review/requestApproval",
@@ -143,20 +135,6 @@ const approvalMethods = new Set([
   "applyPatchApproval",
   "execCommandApproval",
 ]);
-
-async function beforeDeadline<T>(operation: Promise<T>, timeout: number): Promise<T | typeof deadlineExceeded> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      operation,
-      new Promise<typeof deadlineExceeded>((resolve) => {
-        timer = setTimeout(() => resolve(deadlineExceeded), Math.max(0, timeout));
-      }),
-    ]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
 
 function writeAtomicJson(file: string, record: unknown): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -372,7 +350,14 @@ async function main(): Promise<void> {
     consoleEnabled: false,
   });
 
-  const basePolicy = createOutpostRuntimePolicy();
+  const basePolicy = createEvalRuntimePolicy({
+    enabledBackends: [backend],
+    codexOpenAiProviderEnabled: true,
+    approvals: "ask",
+    memberRole: "full",
+    executionModes: ["default"],
+    sandboxByMode: { default: "read-only" },
+  });
   const mergedProtectedRoots = [
     ...new Set([
       ...(basePolicy.codexProtectedRoots ?? []),
@@ -388,13 +373,6 @@ async function main(): Promise<void> {
 
   const runtimePolicy: OwnerRuntimePolicy = {
     ...basePolicy,
-    enabledBackends: [backend],
-    codexOpenAiProviderEnabled: true,
-    approvals: "ask",
-    agentNetwork: false,
-    memberRole: "full",
-    executionModes: ["default"],
-    sandboxByMode: { default: "read-only" },
     codexProtectedRoots: mergedProtectedRoots,
     codexReadOnlyRoots: mergedReadOnlyRoots,
   };
@@ -420,7 +398,11 @@ async function main(): Promise<void> {
   const registry = services.registry;
   let unsubscribe: (() => void) | undefined;
 
-  try {
+  await runThenShutDownOwner({
+    reason: "isolated-eval-complete",
+    stopListening: () => unsubscribe?.(),
+    reportHiddenFailure: (error) => writeFailure("Owner shutdown also failed: ", error),
+  }, async () => {
     const modelOverride = job.model ?? (isCodexArm(arm) ? "gpt-6.2-sol" : "gemini-4-neon");
     const explicitNeonModel = Boolean(job.explicitNeonModel);
     let backendsList: Awaited<ReturnType<typeof registry.listBackends>>["backends"] = [];
@@ -754,23 +736,14 @@ async function main(): Promise<void> {
       completedAt: new Date().toISOString(),
     };
     writeAtomicJson(job.outputPath, record);
-  } finally {
-    unsubscribe?.();
-    prepareOwnerShutdown();
-    try {
-      if (await beforeDeadline(disposeOwnerServices("isolated-eval-complete"), 10_000) === deadlineExceeded) {
-        throw new Error("Headless owner shutdown did not complete.");
-      }
-    } finally {
-      if (isAppStateInitialized()) {
-        disposeOwnerServicesSync();
-        disposeAppState();
-      }
-    }
-  }
+  });
+}
+
+function writeFailure(prefix: string, error: unknown): void {
+  process.stderr.write(`[isolated-runner] ${prefix}${error instanceof Error ? error.message : String(error)}\n`);
 }
 
 main().catch((error) => {
-  process.stderr.write(`[isolated-runner] ${error instanceof Error ? error.message : String(error)}\n`);
+  writeFailure("", error);
   process.exit(1);
 });

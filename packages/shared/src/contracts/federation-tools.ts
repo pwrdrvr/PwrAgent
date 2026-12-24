@@ -447,6 +447,10 @@ export type FederationTelemetryPeerSummary = {
   zstdEnabled?: boolean;
   pwf3Features?: string[];
   pwf3Profiles?: Record<string, number>;
+  /** What carries this PWF3 session. An SSH tunnel or a proxy still counts as `websocket`. */
+  pwf3Carrier?: "websocket" | "quic";
+  /** The QUIC path in use at capture. It never includes addresses. */
+  pwf3Path?: { kind: "direct-lan" | "direct-wan" | "turn-udp"; vpn?: boolean; rttMs: number; changes: number };
   transfer?: FederationTransferStats;
   compression?: FederationTelemetryPeerCompression;
 };
@@ -525,7 +529,6 @@ export type FederationTelemetryWindowSummary = {
 export type Pwf3TelemetryCounterSnapshot = {
   selections: Record<string, number>;
   emissions: Record<string, number>;
-  innerMethods: Record<string, number>;
   profiles: Record<string, number>;
   fallbacks: Record<string, number>;
   outcomes: Record<string, number>;

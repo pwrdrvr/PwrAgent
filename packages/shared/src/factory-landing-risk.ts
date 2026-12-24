@@ -28,6 +28,10 @@ export type FactoryDecisionRoute = {
   fallback?: string;
 } | { hold: string };
 
+/** Fixed Factory preset and at most 256 KiB JSON. Even one token per byte plus
+ * 32 KiB overhead at the doubled cache-write rate fits below eight cents. */
+export const OPENAI_FACTORY_DECISION_MAX_USD = 0.08;
+
 /** Owner supplies only current, verified plan bounds. No coding model or implicit fallback. */
 export function selectFactoryDecisionRoute(input: FactoryRiskAutomation & {
   jevModel?: string;
@@ -38,9 +42,7 @@ export function selectFactoryDecisionRoute(input: FactoryRiskAutomation & {
   if (!model) return { hold: "Select an explicit decision model in Factory setup." };
   if (model === OPENAI_DECISIONS_MODEL) {
     if (!input.openaiReady) return { hold: "OpenAI Decisions is unavailable." };
-    // Fixed Factory preset and at most 256 KiB JSON. Even one token per byte plus
-    // 32 KiB overhead at the doubled cache-write rate fits below eight cents.
-    const maxUsd = 0.08;
+    const maxUsd = OPENAI_FACTORY_DECISION_MAX_USD;
     if (maxUsd > input.spendUsd) return { hold: "Insufficient decision budget." };
     return { provider: "openai", model, maxUsd, reason: "Configured OpenAI Decisions model." };
   }

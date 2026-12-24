@@ -14,7 +14,9 @@ port, protocol, expiry, and active local mapping. An explicit **Connect** create
 a viewer-bound lease and a listener on `127.0.0.1`, with an OS-assigned port.
 **Open** separately opens that exact generated HTTP(S) URL. **Disconnect** closes
 the listener, sockets, and lease. **Remove** revokes the declaration and every
-lease. Neither agent tools nor automatic reconnect can activate forwarding.
+lease. Clicking a loopback link in the thread does the same in one step; see
+[Links](#links). Neither agent tools nor automatic reconnect can activate
+forwarding.
 
 Federation currently trusts enrolled instances as the same operator
 (`federation-policy.ts`), not individual remote users. The new protocol preserves
@@ -40,10 +42,126 @@ should be removed when stopped; expiry bounds forgotten declarations. A refused
 TCP connection fails visibly. A restart requires another declaration.
 
 Viewer leases expire without renewal. Peer/route loss closes active forwards;
-reconnect requires a fresh click. Closing the viewing window or leaving the thread
-releases that window's forwards. Other windows have independent leases. Removing
+reconnect requires a fresh click. Closing or reloading the viewing window releases
+that window's forwards. Showing another thread does not, since a browser tab may
+still be using one. Other windows have independent leases. Removing
 a service or expiring it destroys every socket using it. No state is persisted;
 new SQLite commits and projected WAL cost are zero (0 MB/day).
+
+## Links
+
+A loopback link (`http://127.0.0.1:43117/`) in a thread names a port on the
+machine that runs the thread. When the viewer is another machine, a click on it
+in the transcript, terminal, or an HTML preview forwards the port and opens the
+link through the forward (`open_link`, `thread-links.tsx`). The agent does not
+need to declare anything. Path, query, and fragment are kept.
+
+1. The viewer sends `services.v1.declare_link` with the scheme, host, and port.
+   The owner requires Allow port forwarding, and either an existing declaration
+   for the port, a server the thread runs on it (see
+   [Discovered servers](#discovered-servers)), or a loopback URL with that port in
+   its own transcript or terminals for the thread. User messages do not count, because a peer can send
+   one. The transcript search reads at most ten pages, and only on a click.
+2. The owner then checks that something answers on the port. The order matters:
+   a refusal in step 1 does not reveal what listens on the machine.
+3. An owner that predates links answers `method_not_found`. The viewer then uses
+   an existing declaration, or asks for an update.
+4. `localhost` tries `127.0.0.1`, then `::1`, where some dev servers listen alone.
+
+A declaration made this way expires an hour after its last live forward, and at
+the declaration limit an unused one gives way. One the agent made keeps the
+agent's name and expiry, even when the agent makes it during the click. A peer that shares this machine's
+`machineId`, and is not an Outpost, shares its loopback, so the link opens as
+written. When a link cannot be forwarded, the thread says why and offers **Open
+Here Anyway**, for example for a tunnel the operator runs.
+
+Several links to one server share one forward per window, also across threads:
+that forward already holds the server's port number here. A link checks that the
+owner still honors a forward before it uses it, and otherwise connects again. A window's
+forwards outlive a thread switch, so at the limit of 16 a new link ends the
+forward that a link opened and that has gone unused the longest. It never ends
+one with an open connection, or one from **Forward Port**.
+
+Every forward listens on the service's own port number when nothing on the
+viewer answers there on `127.0.0.1` or `::1`, so sign-in callbacks, allowed
+origins, and hot reload keep working. Otherwise the system assigns a port. The
+check connects instead of binding: macOS lets `127.0.0.1` bind over a server on
+all interfaces, which would hide the operator's own server.
+
+## Discovered servers
+
+A thread also shows the servers it runs without a link or a declaration. The
+rows sit with its services under **Ports**. **Open in Browser** opens one like a
+link, through a forward when the thread runs elsewhere, and **Stop Server** ends it
+(`thread-servers.ts`, `ThreadServices.tsx`).
+
+**Attribution.** A listener belongs to a thread only when its process says so.
+Nothing is guessed from working directories or port numbers.
+
+| Started by | Evidence in the process environment |
+| --- | --- |
+| Claude | `PWRAGENT_BACKEND` and `PWRAGENT_THREAD_ID` |
+| Codex | `CODEX_THREAD_ID`, which Codex sets on each command |
+| ACP agent, through PwrAgent's client terminals | `PWRAGENT_BACKEND` and `PWRAGENT_THREAD_ID` |
+| Integrated or remote terminal | `PWRAGENT_BACKEND` and `PWRAGENT_THREAD_ID` |
+
+macOS hides the environment of system binaries, so a parent's is the fallback.
+On Windows no command shows another process's environment. The helper that ships
+with PwrAgent reads it from the process's memory, as `psutil` does, and returns only
+the variables above and the two below (`native/windows-thread-servers.cs`). A
+process it cannot read names no thread: another user's, an elevated one, or one
+with an environment over 1 MB.
+
+An ACP agent that runs commands itself, in one process for several threads,
+leaves no evidence, and its servers are not listed. A link to one still opens.
+
+**Hidden listeners.** Ports below 1024, Federation's own ports, other addresses
+than loopback and all interfaces, and the agent CLIs and stdio MCP servers that
+share PwrAgent's process group.
+
+Windows has no process groups. Only Claude's CLI carries its thread's names, so
+PwrAgent also gives it `PWRAGENT_AGENT_CLI`. A process with that variable counts
+only with `CLAUDE_CODE_CHILD_SESSION=1`, which Claude Code sets on its commands and
+hooks, and not on its MCP servers. Claude Code before 2.1.172 does not set it, so
+its servers are not listed on Windows.
+
+**Why Windows does not use parent processes.** Measured on `windows-latest` with
+Codex 0.179.0, Claude Code 2.1.354, and a server started by `npm run dev`:
+
+| Evidence | Result |
+| --- | --- |
+| Parent process IDs with creation times | Lost under Git Bash, which Claude uses: every `npm run dev` there ends at a parent that has exited. PowerShell and `cmd` keep the chain |
+| Codex's `thread/backgroundTerminals/list` | `osPid` is `null`. One app-server runs every thread's commands, so its children do not say which thread they serve |
+| A job object per command | Found every server, at 50 to 60 ms per command. Codex and Claude start their own commands, so it cannot cover them |
+| The listener's own environment | Named the thread for every server that Codex and Claude started, also where the parent had exited |
+
+**Cost.** The owner looks only while a viewer shows the thread in a visible window.
+All viewers and threads share one scan, at most every ten seconds.
+
+| Owner | Work per scan |
+| --- | --- |
+| macOS | One `lsof`, about 50 ms. One `ps`, about 75 ms and 1 MB for 911 processes, only when an unfamiliar process listens |
+| Linux and Outposts | Reads `/proc`. Starts no process |
+| Windows | One helper start, about 42 ms for 42 listeners in 10 processes it can read, and 54 ms for 82 in 50. It returns the listeners and their processes together |
+
+At most six scans per minute, and none with no viewer. Opening or stopping
+needs a fresh scan, and requests that arrive together share one. A failed scan
+keeps the last list. It writes nothing to SQLite. A viewer waits 1.5 seconds for
+the servers, then shows the declared ports and adds the servers when they arrive.
+
+**Permission.** Another machine needs the owner's Allow port forwarding to list,
+forward, or stop a server. Without it the list is empty and starts no scan. The
+machine's own operator always sees them and can stop them.
+
+**Stop Server** names the process ID and start time from the listing. The owner
+scans again and signals only if the same process, with the same start time,
+still listens on that port for that thread. Otherwise nothing is signalled. When
+the owner cannot check that a live process stopped listening, it says so. On
+Windows the helper checks the start time and ends the process through one open
+handle, because Windows soon gives a free process ID to another process. Windows
+has no `SIGTERM`, so there the server ends at once, without its own cleanup. The
+helper therefore also ends the processes it started: under `uvicorn --reload`, a
+child would otherwise keep serving the port.
 
 ## Wire protocol v1
 
@@ -75,6 +193,9 @@ and optional per-hop Noise apply; payloads must never enter diagnostic captures.
 | `exchange` | Ordered bidirectional bounded data + independent FIN bits |
 | `close` | Cancel one stream |
 | `remove` | Withdraw a declaration in the selected thread |
+| `declare_link` | Declare the port of a loopback link the thread shows; older owners answer `method_not_found` |
+| `list_servers` | Servers the thread runs; older owners answer `method_not_found` |
+| `stop_server` | Stop one of them, after the owner checks that it is the same process |
 
 Use one outstanding exchange per stream, a 16 KiB raw-byte quantum per direction,
 strict canonical base64 validation, monotonically increasing sequence numbers,
@@ -146,6 +267,31 @@ other `close` resets the stream. The owner reaps streams that neither carry
 frames nor appear in a renewal for 30 seconds, and closes every stream with its
 reason when a lease is released or forwarding is disabled.
 
+## Links on the iPhone
+
+The iPhone app speaks PWF3 CONNECT over unary calls and feeds. It has no TCP
+lane, and `services.v1.*` belongs to the older protocol, so it cannot hold a
+forward itself. CONNECT v8 adds one method, `connect.link`, that carries the
+connections of one page ([specification](../rfc/pwragent-federation-protocol-v3.md)).
+The gateway acts as the viewer for the phone (`connect-links.ts`):
+
+- For its own thread it makes the `declare_link` checks, takes a lease, and
+  connects to the port.
+- For another computer's thread it sends `services.v1.declare_link` to that owner
+  and uses the desktop forwarder. That owner's Allow port forwarding decides, and
+  its refusal reaches the phone in the same words.
+
+The phone needs send access. It may have two links open, each with eight live
+connections. Both sides pause a stream that the other cannot drain. The gateway
+releases the lease when the page closes, the phone disconnects or is revoked, or
+45 seconds pass without a request. **Ports** shows the lease as **iPhone**.
+
+On the phone, a listener on `127.0.0.1` takes the server's own port when it can,
+and a separate web view without stored data loads the page through it. The
+bundled client numbers a connection when the page first sends on it, because
+WebKit opens spare ones and uses them in any order. The title names the computer
+only while the page comes from that listener, and any other site by its host.
+
 ## Familiar port-forwarding terminology
 
 The UI uses **Ports**, **Forward Port**, **Stop Forwarding**, and **Open in Browser**,
@@ -154,7 +300,7 @@ The local-to-owner address mapping stays visible. An advertisement is a separate
 step and opens no listener; the agent tool names retain that distinction.
 This is terminology and workflow alignment, not VS Code protocol interoperability.
 Unlike VS Code’s optional restored forwards and configurable local port, v1 always
-requires a fresh user action and assigns an available loopback port. It provides
+requires a fresh user action. It takes the service's port when free, or assigns one. It provides
 no public URL or Microsoft dev-tunnel visibility modes.
 
 ## Browser and other protocols
@@ -165,7 +311,8 @@ application terminates TLS and its certificate must match the local URL; PwrAgen
 does not issue certificates or disable validation. Raw TCP is supported, UDP and
 Unix sockets are not. Raw TCP has no browser Open action.
 
-The browser sees `127.0.0.1:<assigned-port>`. Host, Origin, cookies, redirects,
+The browser sees `127.0.0.1:<local-port>`, or `localhost` when a link says so and
+the port did not change. Host, Origin, cookies, redirects,
 absolute asset URLs, and CORS rules are unchanged bytes. Apps must accept/configure
 that origin; hardcoded owner ports/hostnames and HMR URLs are not automatically
 rewritten. Secure cookies still require HTTPS; domain cookies for the owner's
@@ -224,8 +371,7 @@ thread, expand **Ports**, click **Forward Port**, then **Open in Browser**.
 **Stop Forwarding** closes only this viewer’s forward. **Remove** (accessible
 name Remove Advertisement) withdraws the declaration for every viewer. A local
 owner shows declarations and Remove; it does not create a redundant local tunnel.
-Open is available only for HTTP(S). Leaving the thread or closing the window
-disconnects its forwards. Removal revokes all viewers.
+Open is available only for HTTP(S). Closing the window disconnects its forwards. Removal revokes all viewers.
 
 The **Ports** bar appears only when the thread has an advertisement or a live
 forward. Its collapsed status shows the state without expanding:
@@ -308,10 +454,9 @@ from 22% to 9–12%.
 - No OS process identity verification: a different process reusing the same port
   during an advertisement's lifetime is indistinguishable. No service restart
   replay, URL/header rewriting, public URL, UDP, automatic local port selection
-  matching the owner, certificate issuance, or mobile listener.
-- Known Federation listener ports are rejected. Other loopback APIs are not
-  auto-discovered or automatically authorized: only explicit declarations are
-  available. Local processes can access an active local listener. Application
+  matching the owner, or certificate issuance.
+- Known Federation listener ports are rejected. A discovered server is listed,
+  never forwarded, until an operator asks for it. Local processes can access an active local listener. Application
   authentication and browser-origin protections still belong to the app.
 - All enrolled peers share the same operator trust domain. Service names and
   descriptions are visible to trusted viewers of the thread; never put secrets

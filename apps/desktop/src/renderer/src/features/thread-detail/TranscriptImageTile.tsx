@@ -12,6 +12,7 @@ import {
 import {
   assertNever,
   parseTranscriptImageUrl,
+  transcriptImagePreviewUrl,
   transcriptImageUnavailableReason,
   unwrapTranscriptImageProtocolSourceUrl,
 } from "@pwragent/shared/transcript-image-sources";
@@ -29,6 +30,7 @@ import {
   formatImageDimensionsLabel,
   getCachedTranscriptImageMetadata,
   isSquareTileImageIntrinsic,
+  setCachedTranscriptImageMetadata,
   type TranscriptImageMetadata,
 } from "./transcript-image-layout";
 
@@ -161,13 +163,17 @@ export const TranscriptImageTile = memo(function TranscriptImageTile(props: {
   onOpenImage?: (image: AppServerThreadImagePart) => void;
 }): ReactNode {
   const tileId = useId();
+  const originalSrc = props.imagePart.url;
+  const displaySrc = useMemo(() => transcriptImagePreviewUrl(originalSrc), [originalSrc]);
+  const partWidth = props.imagePart.width;
+  const partHeight = props.imagePart.height;
   const [failedSrc, setFailedSrc] = useState<string>();
   const [metadataState, setMetadataState] = useState<{
     src: string;
     metadata: TranscriptImageMetadata | undefined;
   }>(() => ({
-    src: props.imagePart.url,
-    metadata: getCachedTranscriptImageMetadata(props.imagePart.url),
+    src: displaySrc,
+    metadata: getCachedTranscriptImageMetadata(displaySrc),
   }));
   const pointerDownRef = useRef(false);
   const pointerResetTimerRef = useRef<number | undefined>(undefined);
@@ -198,9 +204,21 @@ export const TranscriptImageTile = memo(function TranscriptImageTile(props: {
 
   const handleImageMetadata = useCallback(
     (next: TranscriptImageMetadata) => {
+      // The lightbox opens the original. What the preview established lets it
+      // size and back the image before those bytes arrive.
+      if (displaySrc !== originalSrc && partWidth && partHeight) {
+        const known = getCachedTranscriptImageMetadata(originalSrc);
+        if (!known || known.alphaPending) {
+          setCachedTranscriptImageMetadata(originalSrc, {
+            ...next,
+            naturalWidth: partWidth,
+            naturalHeight: partHeight,
+          });
+        }
+      }
       setMetadataState((current) => {
         if (
-          current.src === props.imagePart.url
+          current.src === displaySrc
           && current.metadata?.naturalWidth === next.naturalWidth
           && current.metadata?.naturalHeight === next.naturalHeight
           && current.metadata?.hasAlpha === next.hasAlpha
@@ -209,25 +227,26 @@ export const TranscriptImageTile = memo(function TranscriptImageTile(props: {
         ) {
           return current;
         }
-        return { src: props.imagePart.url, metadata: next };
+        return { src: displaySrc, metadata: next };
       });
     },
-    [props.imagePart.url],
+    [displaySrc, originalSrc, partHeight, partWidth],
   );
 
   const metadata =
-    metadataState.src === props.imagePart.url
+    metadataState.src === displaySrc
       ? metadataState.metadata
-      : getCachedTranscriptImageMetadata(props.imagePart.url);
+      : getCachedTranscriptImageMetadata(displaySrc);
   // Until the bytes load, the owner's header read sizes the frame, so it does
   // not change size when they arrive. Alpha and loaded state wait for the image.
-  const partWidth = props.imagePart.width;
-  const partHeight = props.imagePart.height;
-  const layoutMetadata = useMemo(
-    () => metadata
-      ?? (partWidth && partHeight ? { naturalWidth: partWidth, naturalHeight: partHeight } : undefined),
-    [metadata, partHeight, partWidth],
-  );
+  // A preview's own size is not the image's, so there the header read stays.
+  const previewed = displaySrc !== originalSrc;
+  const layoutMetadata = useMemo(() => {
+    const part = partWidth && partHeight
+      ? { naturalWidth: partWidth, naturalHeight: partHeight }
+      : undefined;
+    return previewed ? part ?? metadata : metadata ?? part;
+  }, [metadata, partHeight, partWidth, previewed]);
   // A fluid tile's width comes from its container, and a table sizes its
   // columns from what the image reports as its own size: nothing until it
   // decodes. Declaring the natural size keeps the columns, and so the frame,
@@ -422,7 +441,7 @@ export const TranscriptImageTile = memo(function TranscriptImageTile(props: {
     >
       <TranscriptImage
         className={props.imageClassName ?? "transcript-message__image-preview"}
-        src={props.imagePart.url}
+        src={displaySrc}
         alt={props.alt ?? props.imagePart.alt ?? "Transcript image"}
         loading="lazy"
         style={imageStyle}

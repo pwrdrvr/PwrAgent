@@ -1,7 +1,9 @@
+import { parseArtifactSlashCommand } from "@pwragent/shared/artifact-review";
 import { useAccessReset } from "./CyberAccess";
 import { isDaybreak, isRetiredDaybreakAlias, modelCyberPrograms, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import { useTokenMiserComposerConsent } from "./useTokenMiserComposerConsent";
 import { codexAudioAttachmentLabel } from "@pwragent/shared/codex-audio";
+import { transcriptImagePreviewUrl } from "@pwragent/shared/transcript-image-sources";
 import type { CodexSkillProfile } from "@pwragent/shared/contracts/codex-skill-profiles";
 import {
   formatProviderConcurrencyWaitLabel,
@@ -428,7 +430,7 @@ import { useComposerEmojiAutocomplete } from "./useComposerEmojiAutocomplete";
 import { useComposerAutocomplete, useComposerHashReferences } from "./useComposerAutocomplete";
 import { useHashReferenceDismissal } from "./useHashReferenceDismissal";
 import { HashReferencePickerHeader } from "./HashReferencePickerHeader";
-import { SkillPickerHeader } from "./SkillPickerHeader";
+import { SKILLS_UNAVAILABLE, SkillPickerHeader } from "./SkillPickerHeader";
 import { ComposerErrorRail, type ComposerErrorEntry } from "./ComposerErrorRail";
 import {
   clearScopedErrorSlot,
@@ -674,6 +676,8 @@ export type ComposerProps = {
     collaborationMode?: AppServerCollaborationModeRequest;
   };
   onReplySubmissionSettled?: (id: number, accepted: boolean) => void;
+  /** The composer is sending this submission, so `settled` will follow. */
+  onReplySubmissionTaken?: (id: number) => void;
   /**
    * Opens the `/review` panel from outside the composer, as a to-do card's
    * Start review does. The operator still picks the target and reviewer.
@@ -919,6 +923,8 @@ export type ComposerProps = {
   onShowMcpInventory?: (detail: CodexMcpInventoryDetail) => void;
   /** `/lock [note]`: locks this thread. Rejects with the error to show. */
   onLockThread?: (note: string) => Promise<void>;
+  /** `/artifact [query]`: opens the thread's artifact reviewer. */
+  onOpenArtifactReviewer?: (query?: string) => void;
   onShowMcpAccess?: () => void;
   onShowRunningMonitors?: () => void;
   /** Managed connections this thread has selected, for the composer badge. */
@@ -1319,6 +1325,16 @@ const LOCK_SLASH_COMMAND: SlashCommandSuggestion = {
   sourceLabel: "PwrAgent",
 };
 
+const ARTIFACT_SLASH_COMMAND: SlashCommandSuggestion = {
+  id: "artifact-review",
+  label: "/artifact",
+  aliases: ["artifacts"],
+  insertText: "/artifact",
+  description: "Review artifacts created in this thread",
+  source: "pwragent",
+  sourceLabel: "PwrAgent",
+};
+
 /** The note of a `/lock [note]` draft, or undefined for any other draft. */
 function parseLockCommandNote(draft: string): string | undefined {
   const match = /^\/lock(?:\s+([\s\S]*))?$/i.exec(draft.trim());
@@ -1343,6 +1359,65 @@ const CODEX_MCP_SLASH_COMMANDS: SlashCommandSuggestion[] = [
     sourceLabel: "Codex",
   },
 ];
+
+function resolveLocalThreadSlashState(
+  isLaunchpad: boolean,
+  thread: NavigationThreadSummary | undefined,
+  onLockThread: ((note: string) => Promise<void>) | undefined,
+  onOpenArtifactReviewer: ((query?: string) => void) | undefined,
+  draft: string,
+): {
+  supportsLockCommand: boolean;
+  supportsArtifactCommand: boolean;
+  lockCommandNote: string | undefined;
+  artifactCommand: { query: string } | undefined;
+} {
+  const supportsLockCommand =
+    !isLaunchpad
+    && Boolean(thread)
+    && Boolean(onLockThread)
+    && (thread?.federation?.capabilities?.includes("turn_control") ?? true);
+  const supportsArtifactCommand =
+    !isLaunchpad && Boolean(thread) && Boolean(onOpenArtifactReviewer);
+  return {
+    supportsLockCommand,
+    supportsArtifactCommand,
+    lockCommandNote: supportsLockCommand ? parseLockCommandNote(draft) : undefined,
+    artifactCommand: supportsArtifactCommand ? parseArtifactSlashCommand(draft) : undefined,
+  };
+}
+
+function buildComposerSlashCommandSuggestions(params: {
+  providerCommands?: readonly ThreadProviderCommand[];
+  backends?: BackendSummary[];
+  localGoalThreadId?: string;
+  goalSupported?: boolean;
+  supportsReview: boolean;
+  supportsMcpInventory: boolean;
+  supportsForkOrSubthread: boolean;
+  supportsLockCommand: boolean;
+  supportsArtifactCommand: boolean;
+}): SlashCommandSuggestion[] {
+  const commands =
+    params.providerCommands?.filter((command) =>
+      command.backend !== "codex" || command.name.replace(/^\//, "") !== "goal"
+      || (params.localGoalThreadId && params.goalSupported !== false)
+    ).map((command) => providerCommandToSlashSuggestion(command, params.backends)) ?? [];
+  const localCommands = params.supportsReview ? [...SLASH_COMMANDS] : [];
+  if (params.supportsMcpInventory) {
+    localCommands.push(...CODEX_MCP_SLASH_COMMANDS);
+  }
+  if (params.supportsForkOrSubthread) {
+    localCommands.push(FORK_SLASH_COMMAND);
+  }
+  if (params.supportsLockCommand) {
+    localCommands.push(LOCK_SLASH_COMMAND);
+  }
+  if (params.supportsArtifactCommand) {
+    localCommands.push(ARTIFACT_SLASH_COMMAND);
+  }
+  return [...localCommands, ...commands];
+}
 
 function providerCommandToSlashSuggestion(
   command: ThreadProviderCommand,
@@ -2006,7 +2081,7 @@ function QueuedImageAttachments(props: {
           type="button"
           onClick={() => open(index)}
         >
-          <img src={attachment.url} alt="" />
+          <img src={transcriptImagePreviewUrl(attachment.url)} alt="" />
         </button>
       ))}
       {overflowCount > 0 ? (
@@ -4592,13 +4667,18 @@ function useComposerController(props: ComposerProps) {
       : undefined;
   // No `/unlock`: a locked thread's composer is disabled, and its lock card
   // carries Unlock.
-  const supportsLockCommand =
-    !isLaunchpad
-    && Boolean(props.thread)
-    && Boolean(props.onLockThread)
-    // A peer's thread locks only where the owner grants turn control, as in
-    // the sidebar's menu.
-    && (props.thread?.federation?.capabilities?.includes("turn_control") ?? true);
+  const {
+    supportsLockCommand,
+    supportsArtifactCommand,
+    lockCommandNote,
+    artifactCommand,
+  } = resolveLocalThreadSlashState(
+    isLaunchpad,
+    props.thread,
+    props.onLockThread,
+    props.onOpenArtifactReviewer,
+    draft,
+  );
 
   const selectionStart = Math.min(
     inputRef.current?.selectionStart ?? draft.length,
@@ -5211,6 +5291,7 @@ function useComposerController(props: ComposerProps) {
     // that gate opens instead of consuming its id and rejecting it silently.
     if (props.disabled) return;
     appliedReplySubmissionId.current = submission.id;
+    props.onReplySubmissionTaken?.(submission.id);
     void submitReplyText(
       submission.text,
       submission.busyBehavior,
@@ -6453,34 +6534,31 @@ function useComposerController(props: ComposerProps) {
   // The folder card and the launchpad's folder notice. A peer's folders are
   // paths on that machine: no file manager here, and no move from here.
   const directoryReferenceCard = useComposerProjectFolders(props, filesystemFederationTarget?.scope !== "remote");
-  const slashCommandSuggestions = useMemo(() => {
-    const commands =
-      props.providerCommands?.filter((command) =>
-        command.backend !== "codex" || command.name.replace(/^\//, "") !== "goal"
-        || (localGoalThreadId && goalControls.state?.supported !== false)
-      ).map((command) => providerCommandToSlashSuggestion(command, props.backends)) ?? [];
-    const localCommands = supportsReview ? [...SLASH_COMMANDS] : [];
-    if (supportsMcpInventory) {
-      localCommands.push(...CODEX_MCP_SLASH_COMMANDS);
-    }
-    if (supportsForkCommand || supportsSubthreadCommand) {
-      localCommands.push(FORK_SLASH_COMMAND);
-    }
-    if (supportsLockCommand) {
-      localCommands.push(LOCK_SLASH_COMMAND);
-    }
-    return [...localCommands, ...commands];
-  }, [
-    goalControls.state?.supported,
-    localGoalThreadId,
-    props.backends,
-    props.providerCommands,
-    supportsLockCommand,
-    supportsMcpInventory,
-    supportsReview,
-    supportsForkCommand,
-    supportsSubthreadCommand,
-  ]);
+  const slashCommandSuggestions = useMemo(
+    () => buildComposerSlashCommandSuggestions({
+      providerCommands: props.providerCommands,
+      backends: props.backends,
+      localGoalThreadId,
+      goalSupported: goalControls.state?.supported,
+      supportsReview,
+      supportsMcpInventory,
+      supportsForkOrSubthread: supportsForkCommand || supportsSubthreadCommand,
+      supportsLockCommand,
+      supportsArtifactCommand,
+    }),
+    [
+      goalControls.state?.supported,
+      localGoalThreadId,
+      props.backends,
+      props.providerCommands,
+      supportsArtifactCommand,
+      supportsLockCommand,
+      supportsMcpInventory,
+      supportsReview,
+      supportsForkCommand,
+      supportsSubthreadCommand,
+    ],
+  );
   const slashPicker = useSlashPickerSources(
     slashCommandSuggestions,
     slashTrigger?.query,
@@ -6898,9 +6976,6 @@ function useComposerController(props: ComposerProps) {
       : supportsMcpInventory && draft.trim().toLowerCase() === "/mcp verbose"
         ? "full"
         : undefined;
-  const lockCommandNote = supportsLockCommand
-    ? parseLockCommandNote(draft)
-    : undefined;
   const isReviewComposerOpen = Boolean(
     supportsReview && reviewConfig && parsedReviewCommand
   );
@@ -10655,6 +10730,11 @@ function useComposerController(props: ComposerProps) {
       await lockThreadFromCommand(lockCommandNote);
       return;
     }
+    if (artifactCommand !== undefined) {
+      consumeLocalCommandDraft();
+      props.onOpenArtifactReviewer?.(artifactCommand.query || undefined);
+      return;
+    }
 
     if (shouldQueueThreadSubmit()) {
       if (
@@ -11106,6 +11186,13 @@ function useComposerController(props: ComposerProps) {
 
     if (command.id === "review-current") {
       enterReviewComposer();
+      return;
+    }
+
+    if (command.id === "artifact-review") {
+      consumeLocalCommandDraft();
+      setDismissedAutocompleteKey(undefined);
+      props.onOpenArtifactReviewer?.();
       return;
     }
 
@@ -12873,7 +12960,7 @@ function useComposerController(props: ComposerProps) {
     );
     // Only recognized commands that dispatch no chat turn can bypass admission.
     // Unknown slash-prefixed text still goes to the model.
-    const commandWithoutTurn = goalCommand || lockCommandNote !== undefined || mcpInventoryDetail
+    const commandWithoutTurn = goalCommand || lockCommandNote !== undefined || artifactCommand !== undefined || mcpInventoryDetail
       || forkCommand || draftOpensCodeReviewPanel || (parsedReviewCommand && isBareReviewCommand);
     const cyberBlocksSubmit = cyberBlocked && !commandWithoutTurn;
     const sendBlocked =
@@ -12904,7 +12991,7 @@ function useComposerController(props: ComposerProps) {
       (!props.thread && !props.launchpad) ||
       Boolean(props.launchpad && !props.onMaterializeLaunchpad) ||
       isCompactCommand || Boolean(forkCommand) ||
-      lockCommandNote !== undefined || Boolean(goalCommand);
+      lockCommandNote !== undefined || artifactCommand !== undefined || Boolean(goalCommand);
     // Only surface the schedule caret where scheduling actually applies. In the
     // compact command or a thread-less composer there is nothing to schedule,
     // so the split collapses to a plain Send pill instead of parking a
@@ -12915,7 +13002,7 @@ function useComposerController(props: ComposerProps) {
       Boolean(
         props.thread
         || (props.launchpad && props.onMaterializeLaunchpad)
-      ) && !isCompactCommand && !forkCommand && !goalCommand && lockCommandNote === undefined;
+      ) && !isCompactCommand && !forkCommand && !goalCommand && lockCommandNote === undefined && artifactCommand === undefined;
     // A pending draft schedule (e.g. after editing a scheduled item) surfaces as
     // a checkable toggle between the caret and Send rather than hijacking the
     // Send label into a countdown. Armed → Send keeps the schedule; unarmed →
@@ -14879,7 +14966,7 @@ function useComposerController(props: ComposerProps) {
                   >
                     <img
                       className="composer__attachment-preview"
-                      src={attachment.url}
+                      src={transcriptImagePreviewUrl(attachment.url)}
                       alt={formatPastedImageAlt(attachment, index)}
                     />
                   </button>
@@ -15431,7 +15518,7 @@ function useComposerController(props: ComposerProps) {
             <span>Reviewer</span>
             <div className="composer__review-reviewer-chips">
               {reviewerOverridesSupported && !claudeCodeReviewMode ? (
-                <ModelSettingsPicker {...buildReviewerModelSettingsPicker()} />
+                <ModelSettingsPicker key={composerScopeKey} {...buildReviewerModelSettingsPicker()} />
               ) : null}
               {claudeCodeReviewMode ? (
                 <ClaudeCodeReviewEffort
@@ -15540,7 +15627,7 @@ function useComposerController(props: ComposerProps) {
                 ? `No usable skills match. ${hiddenMatchingSkills.length} are hidden by ${profileName}.`
                 : props.launchpad?.backend === "acp:grok"
                   ? "No matching skills. Grok lists repository skills in trusted workspaces. It can ask for trust when you start the thread."
-                  : "No matching skills."}
+                  : props.skillError && props.onEnsureSkillsLoaded ? SKILLS_UNAVAILABLE : "No matching skills."}
             </p>
           ) : null}
           <div
@@ -17138,6 +17225,8 @@ function useComposerController(props: ComposerProps) {
             </span>
           ) : null}
 
+          {/* The composer survives navigation. Remount both pickers so a held
+              pointer or pending confirmation cannot follow it to another thread. */}
           {providerAccessControl &&
           (props.launchpad
             || (props.thread
@@ -17145,6 +17234,7 @@ function useComposerController(props: ComposerProps) {
                 ? Boolean(props.onSetAcpRuntimeOption)
                 : Boolean(props.onSetExecutionMode)))) ? (
             <AccessPicker
+              key={`access:${composerScopeKey}`}
               backend={backend?.kind}
               control={providerAccessControl}
               disabled={
@@ -17192,6 +17282,7 @@ function useComposerController(props: ComposerProps) {
 
           {modelSettingsPicker ? (
             <ModelSettingsPicker
+              key={`model:${composerScopeKey}`}
               id="composer-model"
               disabled={launchpadSubmitting}
               size="composer"

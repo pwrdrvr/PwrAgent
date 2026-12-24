@@ -14,7 +14,7 @@ function readOptional(path) {
 function workspaceDirectories(root) {
   const solution = readOptional(join(root, "tsconfig.typecheck.json"));
   const references = solution ? JSON.parse(solution).references ?? [] : [];
-  return new Set([root, ...references.map(({ path }) => {
+  return new Set([root, join(root, "evals"), ...references.map(({ path }) => {
     const project = resolve(root, path);
     return path.endsWith(".json") ? dirname(project) : project;
   })]);

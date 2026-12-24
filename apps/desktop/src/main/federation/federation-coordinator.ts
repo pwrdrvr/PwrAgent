@@ -59,9 +59,8 @@ export class FederationCoordinator {
     return target && isRemoteFederationTarget(target) ? ports.remote(target).protocolEngine() : ports.local();
   }
 
-  static sidebar(request: FederationNavigationPageRequest, engines: RemoteEngines) {
-    return request.consumer === "main-sidebar" && request.query.kind === "lens"
-      ? this.remote(engines) : engines.legacy();
+  static sidebar(_request: FederationNavigationPageRequest, engines: RemoteEngines) {
+    return this.remote(engines);
   }
 
   static remote(engines: RemoteEngines): FederationProtocolEngine {

@@ -6,7 +6,6 @@ import path from "node:path";
 import { IterableMapper } from "@shutterstock/p-map-iterable";
 import type {
   AppServerThreadSummary,
-  AppServerBackendKind,
   ArchiveThreadCleanupResult,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
@@ -25,7 +24,6 @@ import type {
 import { DESKTOP_WORKTREE_STORAGE_DEFAULT } from "@pwragent/shared/contracts/settings";
 import { normalizeGitOriginUrl } from "@pwragent/shared/directory-navigation";
 import { readStatusWithoutNestedWorktrees } from "@pwragent/shared/nested-worktree-pathspec";
-import { WORKTREE_FOLDER_CODEX_SUBFOLDER } from "@pwragent/shared/worktree-paths";
 import { bundledGitExecutable, isPackagedBundledGit } from "../bundled-git";
 import { getSelectedManagedGit } from "../git-command";
 import { isGitLaunchCircuitOpenError } from "../git-info/git-launch-circuit-breaker";
@@ -394,23 +392,14 @@ function worktreesRootFor(
   repoRoot: string,
   storage: DesktopWorktreeStorageLocation,
   options?: {
-    backend?: AppServerBackendKind;
-    codexHome?: string;
     homeDir?: string;
     worktreeFolder?: DesktopWorktreeFolder;
   },
 ): string {
   const folder = options?.worktreeFolder;
-  if (storage === "user-home" && options?.backend === "codex") {
-    // Codex Desktop lists only worktrees under $CODEX_HOME/worktrees, so
-    // Codex threads leave it only when the operator opts them in.
-    if (folder?.includeCodex) return path.join(folder.directory, WORKTREE_FOLDER_CODEX_SUBFOLDER);
-    return codexHomeWorktreesRoot({
-      codexHome: options.codexHome,
-      homeDir: options.homeDir,
-    });
-  }
-
+  // Every backend shares one root, Codex included. Never put a worktree under
+  // $CODEX_HOME/worktrees: Codex Desktop deletes the ones past its keep limit,
+  // including those of threads PwrAgent still has open.
   if (storage !== "user-home") return path.join(repoRoot, ".worktrees");
   // The operator's folder is the root itself: worktrees go straight into it.
   return folder ? folder.directory : userHomeWorktreesRoot(options?.homeDir);
@@ -419,8 +408,7 @@ function worktreesRootFor(
 /**
  * The operator's worktree folder is used as given, never created: with an
  * external drive unmounted, `mkdir -p /Volumes/<drive>/...` would silently
- * put worktrees on the startup disk. Only the Codex subfolder is created
- * inside it. A folder that already holds other files is refused, and an
+ * put worktrees on the startup disk. A folder that already holds other files is refused, and an
  * accepted one is marked as PwrAgent's before its first worktree.
  */
 async function assertWorktreeBaseDirectoryAvailable(baseDirectory: string): Promise<void> {
@@ -440,19 +428,6 @@ async function assertWorktreeBaseDirectoryAvailable(baseDirectory: string): Prom
       `Worktree folder ${baseDirectory} is not available. Connect the drive or choose another folder in Settings → Worktrees.`,
     );
   }
-}
-
-function codexHomeWorktreesRoot(options: {
-  codexHome?: string;
-  homeDir?: string;
-}): string {
-  const codexHome =
-    options.codexHome?.trim() ||
-    (options.homeDir === undefined ? process.env.CODEX_HOME?.trim() : undefined);
-  return path.join(
-    codexHome || path.join(options.homeDir ?? os.homedir(), ".codex"),
-    "worktrees",
-  );
 }
 
 async function normalizeFilesystemPath(target: string): Promise<string> {
@@ -492,8 +467,6 @@ async function removeWorktreeAndPrune(params: {
 }
 
 export async function computeWorktreePath(params: {
-  backend?: AppServerBackendKind;
-  codexHome?: string;
   repoRoot: string;
   storage: DesktopWorktreeStorageLocation;
   homeDir?: string;
@@ -503,16 +476,14 @@ export async function computeWorktreePath(params: {
 }): Promise<string> {
   // Resolved, so a trailing slash or `..` cannot slip past the guard below.
   const directory = params.worktreeFolder?.directory.trim();
-  const worktreeFolder = directory ? { ...params.worktreeFolder!, directory: path.resolve(directory) } : undefined;
+  const worktreeFolder = directory ? { directory: path.resolve(directory) } : undefined;
   const root = worktreesRootFor(params.repoRoot, params.storage, {
-    backend: params.backend,
-    codexHome: params.codexHome,
     homeDir: params.homeDir,
     worktreeFolder,
   });
   const projectName = path.basename(path.resolve(params.repoRoot)) || "project";
   const baseTimestamp = params.timestamp ?? Date.now();
-  if (worktreeFolder && (root === worktreeFolder.directory || path.dirname(root) === worktreeFolder.directory)) {
+  if (worktreeFolder && root === worktreeFolder.directory) {
     await assertWorktreeBaseDirectoryAvailable(worktreeFolder.directory);
     await markWorktreeFolder(worktreeFolder.directory);
   }
@@ -1038,7 +1009,6 @@ type GitDirectoryServiceOptions = {
   cacheTtlMs?: number;
   statusConcurrency?: number;
   statusMaxUnread?: number;
-  codexHome?: string;
   gitEnv?: NodeJS.ProcessEnv;
   runGit?: GitCommandRunner;
   resolveWorktreeStorage?: () =>
@@ -1069,7 +1039,6 @@ export class GitDirectoryService {
   private readonly cacheTtlMs: number;
   private readonly statusConcurrency: number;
   private readonly statusMaxUnread: number;
-  private readonly codexHome?: string;
   private readonly gitEnv?: NodeJS.ProcessEnv;
   private readonly runGitCommand: GitCommandRunner;
   private readonly resolveStorage: () => Promise<DesktopWorktreeStorageLocation>;
@@ -1086,7 +1055,6 @@ export class GitDirectoryService {
       normalized.statusMaxUnread ?? 8,
       this.statusConcurrency,
     );
-    this.codexHome = normalized.codexHome;
     this.gitEnv = normalized.gitEnv;
     this.runGitCommand = normalized.runGit ?? defaultRunGit;
     this.homeDir = normalized.homeDir ?? os.homedir();
@@ -1483,8 +1451,6 @@ export class GitDirectoryService {
    */
   async allocateCodexWorktreePath(repoRoot: string): Promise<string> {
     return await computeWorktreePath({
-      backend: "codex",
-      codexHome: this.codexHome,
       repoRoot,
       storage: await this.resolveStorage(),
       worktreeFolder: await this.resolveWorktreeFolder(),
@@ -1492,9 +1458,9 @@ export class GitDirectoryService {
     });
   }
 
-  async allocateFactoryPoolPath(repoRoot: string, backend: AppServerBackendKind): Promise<string> {
+  async allocateFactoryPoolPath(repoRoot: string): Promise<string> {
     const checkout = await computeWorktreePath({
-      backend, repoRoot, codexHome: this.codexHome, homeDir: this.homeDir,
+      repoRoot, homeDir: this.homeDir,
       storage: await this.resolveStorage(), worktreeFolder: await this.resolveWorktreeFolder(),
     });
     return path.join(await realpath(path.dirname(checkout)), path.basename(checkout));
@@ -1503,14 +1469,14 @@ export class GitDirectoryService {
   // Stack callers hold the clone's worktree mutation lock and the operation
   // journal lock across reservation, checkout creation and provider admission.
   async reserveStackWorktree(params: {
-    cwd: string; commonDir: string; backend: AppServerBackendKind; branch: string; tip: string; runGit?: GitCommandRunner;
+    cwd: string; commonDir: string; branch: string; tip: string; runGit?: GitCommandRunner;
   }): Promise<StackWorktreeReservation> {
-    const { cwd, commonDir, backend, branch, tip, runGit = this.runGitCommand } = params;
+    const { cwd, commonDir, branch, tip, runGit = this.runGitCommand } = params;
     const [primary] = await readWorktreeEntries({ repoRoot: cwd, runGit, gitEnv: this.gitEnv });
     const repoRoot = primary?.path;
     if (!repoRoot) throw new Error("Cannot locate the primary checkout for the stack worktree.");
     const allocated = await computeWorktreePath({
-      backend, repoRoot, codexHome: backend === "codex" ? this.codexHome : undefined,
+      repoRoot,
       storage: await this.resolveStorage(), worktreeFolder: await this.resolveWorktreeFolder(), homeDir: this.homeDir,
     });
     const parent = await realpath(path.dirname(allocated));
@@ -1802,8 +1768,6 @@ export class GitDirectoryService {
       try {
         const storage = await this.resolveStorage();
         const worktreePath = await computeWorktreePath({
-          backend: launchpad.backend,
-          codexHome: launchpad.backend === "codex" ? this.codexHome : undefined,
           repoRoot,
           storage,
           worktreeFolder: await this.resolveWorktreeFolder(),
@@ -1864,8 +1828,6 @@ export class GitDirectoryService {
 
     const storage = await this.resolveStorage();
     const worktreePath = await computeWorktreePath({
-      backend: launchpad.backend,
-      codexHome: launchpad.backend === "codex" ? this.codexHome : undefined,
       repoRoot,
       storage,
       worktreeFolder: await this.resolveWorktreeFolder(),

@@ -1,4 +1,10 @@
 {
+  "thread-todo-terminal-pr-dismiss-batch-10": {"commits": 1, "note": "Batched dismissal of 10 open merge cards across 5 threads plus duplicate terminal replay commits once in one IMMEDIATE transaction.", "observedWalBytes": 20600, "rowsChanged": 10, "statements": 10},
+  "thread-todo-terminal-pr-noop-1750": {"commits": 0, "note": "1,750 non-matching terminal PR observations across 250/500/1000 scale points hit the O(1) in-memory index with 0 SQLite reads and 0 commits (0 MB/day).", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
+  "native-peer-role-exchange": {"commits": 6, "note": "One direct native membership declaration and one assignment with owner receipts", "observedWalBytes": 49472, "rowsChanged": 6, "statements": 7},
+  "factory-work-holder-announcement": {"commits": 3, "note": "One item placed on the coordinator with two other machines: one holder row on each of the three. The next step and a reconnect add none.", "observedWalBytes": 12456, "rowsChanged": 3, "statements": 6},
+  "factory-remote-dispatch-lost-reply": {"commits": 3, "note": "One remote dispatch: the coordinator's intent, then the owner's reservation and thread receipt. Settling the lost reply only reads.", "observedWalBytes": 16512, "rowsChanged": 3, "statements": 4},
+  "connect-repair-checks": {"commits": 2, "note": "gateway start, Connect restore and one hour of checks for a repair made in Cloudflare, gateway stop", "observedWalBytes": 16480, "rowsChanged": 2, "statements": 2},
   "factory-mixed-pr-revocation": {"commits": 2, "note": "One synchronous commit revokes the claim and queue together. One guarded commit applies the latest PR snapshot.", "observedWalBytes": 24720, "rowsChanged": 2, "statements": 2},
   "factory-base-only-invalidation": {"commits": 1, "note": "One commit to invalidate the saved assessment. Duplicate base notifications make zero writes.", "observedWalBytes": 12360, "rowsChanged": 1, "statements": 1},
   "factory-delivery-loop-reconciled-lease-refresh-failed": {"commits": 1, "note": "Persist the reconciled issue batch once when the final ownership check fails.", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},

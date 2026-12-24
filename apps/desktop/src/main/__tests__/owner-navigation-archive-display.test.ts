@@ -1,7 +1,7 @@
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
-import type { NavigationQueryRequest, PrSummary } from "@pwragent/shared/contracts/navigation";
+import { buildThreadIdentityKey, type NavigationQueryRequest, type PrSummary } from "@pwragent/shared/contracts/navigation";
 import { createMessagingArchiveCleanupStoreMock, flushAsync, waitForCondition } from "./helpers/backend-registry-fixture";
 import { ArchiveCleanupTransport } from "./fixtures/archive-cleanup-transport";
 import { CodexAppServerClient } from "../codex-app-server/desktop-client";
@@ -10,6 +10,12 @@ import { disposeDesktopBackendRegistry, initializeDesktopBackendRegistry } from 
 import { disposeDesktopAppServerService, initializeDesktopAppServerService } from "../app-server/desktop-app-server-service";
 import { loadLocalNavigationQueryIndex, loadSidebarNavigationQueryIndex } from "../app-server/navigation-query-source";
 import { DesktopFederationRuntime } from "../federation/federation-runtime";
+import { FederationRemoteBackendClient, FEDERATION_BACKEND_METHOD_CAPABILITIES } from "../federation/federation-backend-bridge";
+import { readFederationPinnedSnapshot } from "../federation/federation-collection-client";
+import { registerNavigationBackendHandlers } from "../federation/federation-navigation-handlers";
+import { navigationRequestForOwner } from "../federation/federation-navigation-query";
+import { FederationRouter } from "../federation/federation-router";
+import { FederationRpcEndpoint } from "../federation/federation-rpc";
 import { StateDb } from "../state/state-db";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { resetDesktopOverlayStoreForTests, setDesktopOverlayStoreForTests } from "../storage/desktop-overlay-store";
@@ -53,7 +59,7 @@ async function fixture(messagingStore: ReturnType<typeof createMessagingArchiveC
       await restored.promise;
     } finally { off(); }
   };
-  return { dir: temp.tempDir, service, registry, lists, schedules, transport, client, overlay, display, restore,
+  return { dir: temp.tempDir, service, registry, lists, schedules, transport, client, overlay, remote, display, restore,
     cursors: () => transport.listings.filter(({ archived }) => archived).map(({ cursor }) => cursor),
     close: async () => {
       transport.releaseListings();
@@ -66,6 +72,259 @@ async function fixture(messagingStore: ReturnType<typeof createMessagingArchiveC
     },
   };
 }
+
+function connectPinnedViewer(f: Awaited<ReturnType<typeof fixture>>) {
+  const target = { scope: "remote", instanceId: "owner" } as const;
+  const router = new FederationRouter({ localInstanceId: target.instanceId, methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES });
+  registerNavigationBackendHandlers({ router, backend: f.remote });
+  const rpc = new FederationRpcEndpoint({ localInstanceId: "viewer", remoteInstanceId: target.instanceId,
+    sendEnvelope: (envelope) => { void router.routeEnvelope({ envelope, sourcePeerId: "viewer" }); },
+  });
+  const reconnect = () => router.registerConnection({
+    peerId: "viewer", capabilities: ["thread_navigation", "navigation_page_deltas_v1"], sendEnvelope: (envelope) => rpc.receiveEnvelope(envelope),
+  });
+  reconnect();
+  const backend = new FederationRemoteBackendClient(rpc);
+  return {
+    reconnect,
+    read: (ids: string[], state?: Parameters<typeof readFederationPinnedSnapshot>[3]) => readFederationPinnedSnapshot({
+      getNavigationQueryPage: (request, options) => backend.getNavigationQueryPage(navigationRequestForOwner(request, target), options),
+    }, ids.map((id) => buildThreadIdentityKey("codex", id)), undefined, state, state !== undefined),
+  };
+}
+
+function localPins(f: Awaited<ReturnType<typeof fixture>>, ids: string[]) {
+  return f.service.getNavigationQueryPage({ protocol: 2, consumer: "main-sidebar", inventory: "owner", readReason: "pins",
+    query: { kind: "group-members", roots: ids.map((threadId) => ({ backend: "codex", threadId })) },
+  });
+}
+
+it("bounds archive display work for a cold Federation Pinned group answered by active inventory", async () => {
+  const provider = vi.spyOn(ArchiveCleanupTransport.prototype, "userAgent", "get").mockReturnValue("codex_cli_rs/0.179.0");
+  const f = await fixture();
+  const viewer = connectPinnedViewer(f);
+  const time = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(time);
+  try {
+    f.transport.rows!.active.push({ id: "other-active", cwd: "/fixture/project" });
+    const probes: string[][] = [];
+    f.transport.listReply = ({ includedThreadIds }) => {
+      if (!includedThreadIds) return undefined;
+      probes.push(includedThreadIds);
+      return { result: { data: [], nextCursor: null } };
+    };
+    f.transport.holdNextListing(true);
+    const state = new Map();
+    const [read, local] = await Promise.all([viewer.read(["target"], state), localPins(f, ["target"])]);
+    expect(read.threads.map(({ id, title }) => ({ id, title }))).toEqual([{ id: "target", title: "target" }]);
+    expect(local.entries.map(({ row }) => ({ id: row.id, title: row.title }))).toEqual([{ id: "target", title: "target" }]);
+    await f.transport.whenListing(true);
+    f.transport.releaseListings(true);
+    await flushAsync();
+    // The archive sidecar never blocks first paint. For this active observation
+    // its cost depends on the bounded active IDs, independent of archive size.
+    expect(f.cursors()).toEqual([undefined]);
+    expect(probes.map((ids) => [...ids].sort())).toEqual([["other-active", "target"]]);
+    const paged: NavigationQueryRequest = { protocol: 2, consumer: "main-sidebar", inventory: "owner", readReason: "pins",
+      pageSize: 1, query: { kind: "group-members", roots: ["target", "other-active"].map((threadId) => ({ backend: "codex", threadId })) },
+    };
+    const head = await f.service.getNavigationQueryPage(paged);
+    expect(head.nextCursor).toBeDefined();
+    const next = await f.service.getNavigationQueryPage({ ...paged, cursor: head.nextCursor });
+    expect([...head.entries, ...next.entries].map(({ row }) => row.id).sort()).toEqual(["other-active", "target"]);
+    viewer.reconnect();
+    const retained = await viewer.read(["target"], state);
+    expect(retained.threads).toEqual(read.threads);
+    await flushAsync();
+    expect(f.cursors()).toHaveLength(1);
+
+    clock.mockReturnValue(time + 60_000);
+    await viewer.read(["target"], state);
+    await flushAsync();
+    expect(probes).toHaveLength(2);
+    expect(f.cursors()).toHaveLength(2);
+
+    const archive = await f.client.listThreads({ archived: true, enrichDirectories: false });
+    expect(archive).toHaveLength(51);
+    expect(f.cursors()).toEqual([undefined, undefined, undefined, "50"]);
+  } finally {
+    clock.mockRestore();
+    await f.close();
+    provider.mockRestore();
+  }
+});
+
+it.each(["unsupported", "incomplete", "same-ID title", "missing pin", "wide inventory"] as const)(
+  "keeps the full display refresh for %s", async (condition) => {
+    const provider = vi.spyOn(ArchiveCleanupTransport.prototype, "userAgent", "get")
+      .mockReturnValue(condition === "unsupported" ? "codex_cli_rs/0.170.0" : "codex_cli_rs/0.179.0");
+    const f = await fixture();
+    try {
+      const sameId = { id: "target", cwd: "/fixture/project", name: "Archive title", updatedAt: 2 };
+      if (condition === "wide inventory") {
+        f.transport.rows!.active.push(...Array.from({ length: 50 }, (_, i) => ({ id: `active-${i}`, cwd: "/fixture/project" })));
+      }
+      const scoped = condition === "incomplete" || condition === "same-ID title";
+      f.transport.listReply = ({ archived, cursor, includedThreadIds }) => {
+        if (!archived) return undefined;
+        if (includedThreadIds) return { result: condition === "incomplete"
+          ? { data: [], nextCursor: "partial" } : { data: [sameId], nextCursor: null } };
+        if (condition === "same-ID title" && cursor === "50") return { result: { data: [sameId], nextCursor: null } };
+        return undefined;
+      };
+      const result = await connectPinnedViewer(f).read(condition === "missing pin" ? ["archive-0", "missing"] : ["target"]);
+      expect(result.threads.map(({ id }) => id)).toEqual(condition === "missing pin" ? [] : ["target"]);
+      await waitForCondition(() => f.cursors().includes("50"));
+      expect(f.cursors()).toEqual(scoped ? [undefined, undefined, "50"] : [undefined, "50"]);
+      if (condition === "same-ID title") {
+        const current = await f.client.listThreads({ cacheOnlyArchivedMetadata: true, enrichDirectories: false });
+        expect(current.find(({ id }) => id === "target")?.title).toBe("Archive title");
+      }
+      if (condition === "missing pin") {
+        const archiveProof = await f.remote.lookupArchivedThreads!({ backend: "codex", threadIds: ["archive-0", "missing"] });
+        expect(archiveProof.threads.map(({ id }) => id)).toEqual(["archive-0"]);
+      }
+    } finally {
+      await f.close();
+      provider.mockRestore();
+    }
+  },
+);
+
+it("keeps a required full refresh when a second viewer joins after a turn evicts the first observation", async () => {
+  const provider = vi.spyOn(ArchiveCleanupTransport.prototype, "userAgent", "get").mockReturnValue("codex_cli_rs/0.179.0");
+  const f = await fixture();
+  try {
+    const admit = vi.spyOn(f.registry, "checkPinnedNavigationArchiveDisplay");
+    f.transport.listReply = ({ includedThreadIds }) => includedThreadIds
+      ? { result: { data: [{ id: "target", name: "Archive title", updatedAt: 2 }], nextCursor: null } } : undefined;
+    f.transport.holdNextListing(true);
+    const viewer = connectPinnedViewer(f);
+    await viewer.read(["target"]);
+    await f.transport.whenListing(true);
+    const observed = Promise.withResolvers<void>();
+    const off = f.registry.onEvent(({ notification }) => {
+      if (notification.method === "turn/started") observed.resolve();
+    });
+    try {
+      f.transport.emitNotification({ method: "turn/started", params: { threadId: "target", turnId: "new-turn", turn: { id: "new-turn" } } });
+      await observed.promise;
+    } finally { off(); }
+    await localPins(f, ["target"]);
+    expect(admit.mock.results.map(({ value }) => value)).toEqual([true, true]);
+    expect(f.cursors()).toEqual([undefined]);
+    f.transport.releaseListings(true);
+    await waitForCondition(() => f.cursors().includes("50"));
+    expect(f.cursors()).toEqual([undefined, undefined, "50"]);
+  } finally {
+    await f.close();
+    provider.mockRestore();
+  }
+});
+
+it("keeps archive work scoped when a newer Pinned head sees an added active thread", async () => {
+  const provider = vi.spyOn(ArchiveCleanupTransport.prototype, "userAgent", "get").mockReturnValue("codex_cli_rs/0.179.0");
+  const f = await fixture();
+  try {
+    const probes: string[][] = [];
+    f.transport.listReply = ({ includedThreadIds }) => {
+      if (!includedThreadIds) return undefined;
+      probes.push([...includedThreadIds].sort());
+      return { result: { data: [], nextCursor: includedThreadIds.length === 1 ? "obsolete-partial" : null } };
+    };
+    f.transport.holdNextListing(true);
+    const viewer = connectPinnedViewer(f);
+    expect((await viewer.read(["target"])).threads.map(({ id }) => id)).toEqual(["target"]);
+    await f.transport.whenListing(true);
+
+    f.transport.rows!.active.push({ id: "new-active", cwd: "/fixture/project" });
+    const observed = Promise.withResolvers<void>();
+    const off = f.registry.onEvent(({ notification }) => {
+      if (notification.method === "thread/started") observed.resolve();
+    });
+    try {
+      f.transport.emitNotification({ method: "thread/started", params: { thread: { id: "new-active", name: "New active", cwd: "/fixture/project" } } });
+      await observed.promise;
+    } finally { off(); }
+    const inventory = await f.client.listThreads({ cacheOnlyArchivedMetadata: true, enrichDirectories: false });
+    expect(inventory.map(({ id }) => id).sort()).toEqual(["new-active", "target"]);
+    expect((await localPins(f, ["target"])).entries.map(({ row }) => row.id)).toEqual(["target"]);
+    f.transport.releaseListings(true);
+    await waitForCondition(() => f.cursors().length > 1);
+    await flushAsync();
+    expect({ probes, archivePages: f.cursors() }).toEqual({
+      probes: [["target"], ["new-active", "target"]],
+      archivePages: [undefined, undefined],
+    });
+  } finally {
+    await f.close();
+    provider.mockRestore();
+  }
+});
+
+function addClaudeNavigationRows(f: Awaited<ReturnType<typeof fixture>>, count: number) {
+  const read = f.overlay.readNavigationQueryIndex.bind(f.overlay);
+  const claudeRows = Array.from({ length: count }, (_, i) => ({
+    id: `claude-${i}`, source: "claude" as const, title: `Claude ${i}`, titleSource: "explicit" as const,
+    linkedDirectories: [], inbox: { inInbox: true },
+  }));
+  vi.spyOn(f.overlay, "readNavigationQueryIndex").mockImplementation((params) => {
+    const index = read(params);
+    if (params.backend !== "codex") index.threads.push(...claudeRows);
+    return index;
+  });
+}
+
+it("does not start a Codex probe when the Pinned query is scoped to Claude", async () => {
+  const provider = vi.spyOn(ArchiveCleanupTransport.prototype, "userAgent", "get").mockReturnValue("codex_cli_rs/0.179.0");
+  const f = await fixture();
+  try {
+    addClaudeNavigationRows(f, 1);
+    await loadLocalNavigationQueryIndex({ callerReason: "owner-navigation-metadata" });
+    f.transport.listReply = ({ includedThreadIds }) => includedThreadIds ? { result: { data: [], nextCursor: null } } : undefined;
+    const page = await f.service.getNavigationQueryPage({
+      protocol: 2, consumer: "main-sidebar", inventory: "owner", backend: "claude", readReason: "pins",
+      query: { kind: "group-members", roots: [{ backend: "claude", threadId: "claude-0" }] },
+    });
+    expect(page.entries.map(({ row }) => row.id)).toEqual(["claude-0"]);
+    await flushAsync();
+    expect(f.cursors()).toEqual([]);
+  } finally {
+    await f.close();
+    provider.mockRestore();
+  }
+});
+
+it("reuses the active archive eligibility scan on an unchanged mixed-provider Pinned snapshot", async () => {
+  const provider = vi.spyOn(ArchiveCleanupTransport.prototype, "userAgent", "get").mockReturnValue("codex_cli_rs/0.179.0");
+  const f = await fixture();
+  try {
+    addClaudeNavigationRows(f, 128);
+    f.transport.listReply = ({ includedThreadIds }) => includedThreadIds ? { result: { data: [], nextCursor: null } } : undefined;
+    const viewer = connectPinnedViewer(f);
+    const state = new Map();
+    await viewer.read(["target"], state);
+    const index = await loadLocalNavigationQueryIndex({ callerReason: "federation-navigation-query", reuseSettledLive: true });
+    expect(index.threads).toHaveLength(129);
+    const descriptor = Object.getOwnPropertyDescriptor(Array.prototype, Symbol.iterator)!;
+    const iterator = Array.prototype[Symbol.iterator];
+    let fullScans = 0;
+    Object.defineProperty(Array.prototype, Symbol.iterator, {
+      ...descriptor,
+      value(this: unknown[]) {
+        if (this === index.threads) fullScans++;
+        return iterator.call(this);
+      },
+    });
+    try {
+      await viewer.read(["target"], state);
+    } finally { Object.defineProperty(Array.prototype, Symbol.iterator, descriptor); }
+    expect(fullScans).toBe(0);
+  } finally {
+    await f.close();
+    provider.mockRestore();
+  }
+});
 
 it.each([
   { cursorShape: "canonical", displayTiming: "before" },

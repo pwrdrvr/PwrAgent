@@ -159,6 +159,9 @@ export async function serve({ directory, workspace, home, command, opencodeComma
     console.log(JSON.stringify({ ready: true, socket: socketPath }));
     return await done;
   } catch (error) {
+    // A stop cancels a start still in flight, which then rejects. That is the
+    // stop's own outcome, not a startup failure.
+    if (shutdown) return await done;
     await stop(error);
     throw error;
   }

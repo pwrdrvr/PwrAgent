@@ -1,6 +1,8 @@
 # PwrAgent Connect for iPhone
 
-Connect links an installed iPhone app to one or more PwrAgent computers.
+Connect links an installed iPhone app to a PwrAgent computer and, through it,
+to the other computers in its Federation. A phone can also pair with several
+computers that are not connected to each other.
 Each computer uses its owner's existing Federation gateway and Cloudflare
 Access application. Access authenticates the phone before the WebSocket
 upgrade enters the tunnel. PWF3 then authenticates the approved device and
@@ -61,7 +63,8 @@ and [Xcode configuration files](https://developer.apple.com/documentation/xcode/
    Sending can start agent work with the existing thread's permissions and
    incur provider charges. Browse local threads, open one, load earlier messages
    and send plain text. The dashboard reconnects saved computers when reopened.
-   Pair each additional computer independently.
+   Threads on computers connected to this one open through it, with the same
+   access. They need no pairing of their own.
 5. **Revoke** on the computer removes one phone's grant and closes its session.
    Already accepted work can continue. **Forget** on the phone clears its key,
    local Access grant and pending receipt. **Unlink this computer** removes all
@@ -94,16 +97,61 @@ reviews per thread. Filters and Reviews cover loaded pages only. Star a
 thread to include it in the phone’s Watched filter. Switching tabs, opening
 a thread or returning from the background keeps list positions and filters
 in memory. The thread key includes the pinned computer, backend and thread
-ID. With one directly paired computer on CONNECT v3, the phone requests
+ID. From each paired computer on CONNECT v3 or later, the phone requests
 one recent dashboard from that gateway. Each authorized owner contributes
 its own summaries over an authenticated link. The gateway can read the
 summaries. A partial response is marked as catching up. Remote rows include
-the federation instance ID and remain summary-only. They cannot open the
-gateway’s similarly named threads, reviews, drafts or reply routes.
+the federation instance ID, so they never open the gateway’s similarly named
+threads, reviews, drafts or reply routes.
 
-Phones with multiple saved pairings, private circuits or older gateways
-continue to read each paired owner's inventory directly. Neither path
-uses the desktop's cached copies of federated rows.
+On CONNECT v5 a remote row opens its own thread through the gateway. Pairing
+the phone is the only approval: Read only or Read and send applies to every
+connected computer, within the access that computer already gives the
+gateway. A row shows Summary only when either computer needs an update.
+If the owner goes offline, the draft stays and the phone reads again when it
+returns. An unconfirmed reply is looked up and never sent twice.
+
+On CONNECT v7 the phone also lists and runs that computer’s to-dos, starts
+threads on it and checks its reviews live. The work happens on the computer
+that has the thread, with its own projects, providers and forge account. A
+computer on an older version keeps threads and replies. Its reviews show the last
+saved status, and the computers sheet asks for an update. The phone sends each
+action once. After any failure, trying again repeats the same request.
+To-dos of each computer refresh when one of its own threads changes, after an
+action and when Attention opens, with at least five seconds between reads.
+
+On CONNECT v8, tap a `localhost` or `127.0.0.1` link in a thread to open the page
+from the computer that runs the thread. This needs **Read and send**, and **Allow
+port forwarding** on that computer. The thread must show the link or run the
+server. The page opens in a sheet over the thread. Close the sheet, or leave the
+app for long enough to disconnect, and the page stops. When a page cannot open,
+the phone says why. Ports below 1024 do not open.
+
+On CONNECT v9 paste images into a reply or into the first message of a new
+thread. Paste several at once, or paste again to add more. A message holds up to
+eight images, with or without text. Each one shows in the composer with a remove
+button. Nothing leaves the iPhone until you send. The phone turns each image
+upright, removes its metadata, and makes it at most as large as a provider reads.
+The result is a PNG or a JPEG of up to 5 MB. A model that cannot read images is refused before a
+thread starts or a message goes out, and the draft stays. **Close** keeps an unsent new thread
+until the app quits, and **Clear draft** empties it. A sent message shows how many images it has.
+
+When a computer connects or disconnects, only its rows come and go. The rest
+of the list stays on screen. This needs CONNECT v6 on both the phone and the
+gateway. With an older one, the list clears and loads again when a computer
+leaves.
+
+The phone is never told that a computer it cannot see exists. If one is
+missing, the gateway’s PwrAgent Connect settings name it and say what to do.
+
+A phone with several pairings merges their dashboards into one list. Each
+thread shows once. Its own computer’s pairing comes first. Otherwise the
+phone uses a live gateway that can do the most. **Filter by computer** lists
+every computer, paired or not. If a pairing is away for more than 90 seconds,
+its threads come back through another paired gateway that is connected to it.
+
+Older gateways send only their own inventory. Neither path uses the desktop's
+cached copies of federated rows.
 
 Opening a review on a NAVIGATION v4 or newer owner checks just that attached PR or
 MR using the owner's forge read policy and shared request budget. The list
@@ -126,7 +174,7 @@ invalidations, including renames and rewinds. A scrolled transcript requires
 a refresh before sending when the owner reports changes. Updates arrive at
 turn and item boundaries, without token streaming or background push. Paged
 replay returns message text. It omits terminal access, tools, attachments,
-workspace transfers, new threads, steering, approvals and remote routing.
+workspace transfers, steering and approvals.
 A phone can save 32 computers. Initial dashboard connections and reconnects
 share four dial slots. Each owner allows up to 16 devices. Opening a thread
 pushes over the mounted dashboard while dashboard subscriptions stay live
@@ -163,6 +211,12 @@ it to an empty draft before clearing the receipt. Check the thread before
 sending another copy. Clearing the receipt cannot cancel work on the computer.
 Unsubmitted drafts and watches stay in a separate per-computer entry in
 the unlocked-device-only Keychain. Forgetting the computer clears them.
+
+The images of an unsent or unconfirmed reply are files in the app's private
+storage. iOS encrypts them while the iPhone is locked and leaves them out of
+backups. The phone deletes them once the computer has the message, when you
+remove them, or when you forget the computer. Images go out before the message.
+If one does not arrive, or you tap **Stop**, nothing was sent and the draft stays.
 
 If Keychain is briefly unavailable, startup retries the read silently after
 200 ms, 500 ms and 1 second. Returning to the app or regaining access to
@@ -227,12 +281,25 @@ against the saved identities and its expiration time.
   A new head invalidates old continuations and the phone repairs the range
   it had loaded. An expired cursor starts a fresh read. A refusal purges
   the projection. The phone never replays a send during this process.
+* `connect.link` carries the TCP connections of one localhost page. The computer
+  that runs the thread decides which port may open, exactly as for a desktop
+  viewer, and the phone cannot name another. A listener on the iPhone's
+  `127.0.0.1` accepts the page's connections while the sheet is open. Another app
+  on the iPhone could reach that port during that time. The page loads in its own
+  web view, without the native bridge, saved cookies or the client's keys.
 * Grant 3 allows reading. With grant 7 the phone can also issue
-  `command.dispatch` and `command.receipt` for a text-only `turn.start` on
-  an authorized local thread. The owner checks the command hash and binds
-  delivery to the approved device key. Lookup keeps the same durable namespace
-  across upgrades. The phone cannot choose an execution mode, submit resources,
-  impersonate another caller or forward through this session.
+  `command.dispatch` and `command.receipt` for a `turn.start` with text and
+  images on an authorized local thread. The owner checks the command hash and binds
+  delivery to the approved device key. For a thread on another computer that
+  owner binds delivery to the device key and the gateway together. Lookup keeps the same durable namespace
+  across upgrades. The phone cannot choose an execution mode, submit files or paths,
+  impersonate another caller or name more than one computer behind the gateway.
+* `connect.image` carries a message's images in pieces named by their SHA-256.
+  The owner of the thread checks the grant, the digest, the format, the size and the
+  model again when the turn arrives. The [protocol](../../docs/rfc/pwragent-federation-protocol-v3.md)
+  has the limits. The page reads the clipboard only from your own Paste. WebKit
+  hands over no HEIC image, so during that Paste the page asks Swift whether the
+  clipboard holds more images, and takes JPEGs of them all if it does.
 * Upgrade the owner and phone together. The shared endpoint uses the saved
   device pins and Access identity. An older phone requires an app update.
   There is no protocol downgrade.
@@ -261,7 +328,7 @@ mkdir -p .local
 pnpm exec esbuild scripts/connect-iphone.test.ts --bundle --platform=node --format=cjs --outfile=.local/connect-iphone.cjs
 node --test .local/connect-iphone.cjs
 pnpm exec vitest run --config vitest.workspace.mts --maxWorkers=4 \
-  scripts/connect-ios.test.mjs \
+  scripts/connect-ios \
   apps/desktop/src/main/__tests__/connect- \
   apps/desktop/src/renderer/src/features/settings/__tests__/ConnectSetup.test.tsx
 ```
@@ -276,10 +343,18 @@ PKCE, the loopback callback and token rotation. The app pairs with two PWF3
 owners with colliding thread IDs, opens the read-only copy first, then reads an automated message, recovers a refused submission, taps Send
 twice and loses the connection after dispatch. The owner reopens the SQLite
 ledger. The fixture models provisional and queued receipts before returning
-the saved dispatch result. The phone receives an update and disconnects on revocation.
+the saved dispatch result. The phone receives an update, opens a localhost page through its own listener with
+large transfers in both directions, and disconnects on revocation.
 The simulator and CA are deleted. Live Managed OAuth, physical-device behavior
 and public edge performance still need verification. A previous public test
 used the retired tunnel without Access and cannot verify this flow.
+
+`scripts/connect-iphone-images.test.ts` runs the same way. It fills the
+Simulator's clipboard, sends UIKit's Paste action to the app and checks the
+decoded images that a local computer receives, their order and orientation, a
+restart with an unsent draft, and that the files are gone afterwards. Its socket
+is a local one, without Cloudflare Access. It cannot cover the **Allow Paste**
+prompt, the keyboard's **Paste from Screenshots** suggestion or a physical iPhone.
 
 The owner storage test measured three
 commits and 24,752 WAL bytes for one submission, one retry and two lookups.

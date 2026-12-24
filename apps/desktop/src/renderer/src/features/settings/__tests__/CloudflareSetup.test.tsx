@@ -31,6 +31,32 @@ async function statusApplied(call: { mock: { calls: unknown[][]; results: { valu
 }
 
 describe("Cloudflare setup flow", () => {
+  it.each(["oauth", "service-token"] as const)("reconciles a past %s gateway date through the account check", async gate => {
+    const date = "2020-01-01T12:00:00Z";
+    let authorized = false;
+    let due = true;
+    const call = vi.fn(async ({ action }: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
+      if (action === "authorize-account") authorized = true;
+      if (action === "validate") due = false;
+      const renewBy = due ? date : undefined;
+      return { ...connected, gate, connected: authorized, browserAuthorization: true,
+        hostname: "gateway.example.com", phase: "Published", gatewayListening: true,
+        gatewayConnection: { state: "connected", connector: "external" },
+        ...(gate === "oauth" ? { accessVerification: { missing: [], renewBy } } : { gatewayTokenRenewBy: renewBy }) };
+    });
+    render(<CloudflareSetup api={{ configureFederationCloudflare: call } as DesktopApi}
+      listenPort="47830" onWriteConfig={async () => true} onSettingsChanged={async () => {}} />);
+    await screen.findByText("Gateway connected");
+    const note = screen.getByText(/saved expiry/i);
+    expect(note).not.toHaveTextContent(/expired/i);
+    expect(call.mock.calls.map(([request]) => request.action)).toEqual(["status"]);
+    const gateway = within(note.closest<HTMLElement>(".connect-gateway")!);
+    fireEvent.click(gateway.getByRole("button", { name: "Sign in with Cloudflare" }));
+    fireEvent.click(await gateway.findByRole("button", { name: "Check and renew" }));
+    await waitFor(() => expect(gateway.queryByText(/saved expiry/i)).not.toBeInTheDocument());
+    expect(call.mock.calls.map(([request]) => request.action)).toEqual(["status", "authorize-account", "validate"]);
+  });
+
   it("shows a working external tunnel and toggles gateway access without offering to stop its service", async () => {
     let enabled = true;
     const call = vi.fn(async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
@@ -1054,6 +1080,77 @@ describe("Cloudflare partial-operation recovery", () => {
     await act(async () => refresh(published));
     expect(screen.queryByRole("button", { name: "Remove endpoint" })).not.toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  // The action fails, a second window updates the setup, and the next
+  // poll reads it while the first window's recovery response is in flight.
+  async function withDelayedRecovery(
+    initial: CloudflareSetupStatus,
+    next: CloudflareSetupStatus,
+    action: "remove" | "validate",
+    button: string,
+    check: (poll: () => Promise<void>, finishRecovery: () => Promise<void>) => Promise<void>,
+  ) {
+    vi.useFakeTimers();
+    const recovery = Promise.withResolvers<CloudflareSetupStatus>();
+    let reads = 0;
+    const call = async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
+      if (request.action === action) throw new Error("Operation partially completed");
+      if (++reads === 1) return initial;
+      if (reads === 2) return recovery.promise;
+      return next;
+    };
+    const view = render(<CloudflareSetup api={{ configureFederationCloudflare: call } as DesktopApi}
+      listenPort="47830" onWriteConfig={async () => true} onSettingsChanged={async () => {}} />);
+    try {
+      await act(async () => {});
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: button })); });
+      expect(reads).toBe(2);
+      await check(async () => {
+        await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+        expect(reads).toBe(3);
+      }, async () => { await act(async () => recovery.resolve(initial)); });
+    } finally {
+      view.unmount();
+      vi.useRealTimers();
+    }
+  }
+
+  it("clears a removed hostname from the winning poll and preserves the next edit", async () => {
+    const suggestedHostname = "next.example.com";
+    await withDelayedRecovery(published, { ...connected, suggestedHostname }, "remove", "Remove endpoint", async (poll, finish) => {
+      await poll();
+      const name = screen.getByLabelText("Cloudflare public hostname");
+      expect(name).toHaveValue(suggestedHostname);
+      fireEvent.change(name, { target: { value: "custom.example.com" } });
+      await finish();
+      expect(screen.getByLabelText("Cloudflare public hostname")).toHaveValue("custom.example.com");
+    });
+  });
+
+  it.each([false, true])("reconciles the allowlist from the winning poll with pending edits = %s", async edited => {
+    const original: CloudflareSetupStatus = { ...published, gate: "oauth", gatewayListening: true,
+      emails: ["first@example.com"] };
+    const next = { ...original, emails: ["updated@example.com"] };
+    await withDelayedRecovery(original, next, "validate", "Check now", async (poll, finish) => {
+      const emails = screen.getByLabelText("People who can sign in");
+      if (edited) fireEvent.change(emails, { target: { value: "draft@example.com" } });
+      await poll();
+      await finish();
+      expect(emails).toHaveValue(edited ? "draft@example.com" : "updated@example.com");
+    });
+  });
+
+  it("never restores an old gateway date when a recovery read finishes after a successful poll", async () => {
+    const due: CloudflareSetupStatus = { ...published, gate: "oauth", gatewayListening: true,
+      accessVerification: { missing: [], renewBy: "2020-01-01T00:00:00Z" } };
+    const next = { ...due, accessVerification: { missing: [] } };
+    await withDelayedRecovery(due, next, "validate", "Check and renew", async (poll, finish) => {
+      await poll();
+      expect(screen.queryByText(/saved expiry/i)).toBeNull();
+      await finish();
+      expect(screen.queryByText(/saved expiry/i)).toBeNull();
+    });
   });
 });
 

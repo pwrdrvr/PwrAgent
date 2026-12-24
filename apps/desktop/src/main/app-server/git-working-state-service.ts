@@ -1636,6 +1636,7 @@ export async function probeWorktreeWorkingState(
     dirtyDeletions: numstat.deletions,
     untrackedFiles: untracked.files,
     unpushedCommits,
+    ...(headCommit ? { headCommit: headCommit.toLowerCase() } : {}),
     ...(baseState ?? {}),
     ...(prBaseDrifts.length ? { prBaseDrifts } : {}),
     ...(baseDiffStat

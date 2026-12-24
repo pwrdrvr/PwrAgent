@@ -12,7 +12,7 @@ import { legacyClient, network } from "./helpers/pwf3-desktop-network";
 
 const request = { protocol: 2, ref: { backend: "codex", threadId: "same" } } as const;
 
-it.each([false, true])("reads one authorized FIFO through local, standalone, embedded and native engines (gateway %s)", async routed => {
+it.each([false, true])("reads one authorized FIFO through local, standalone and native engines (gateway %s)", async routed => {
   const graph = await network(routed);
   const { owner, backend, legacy } = graph;
   const host = ownerCapabilities(owner.desktop.registry);
@@ -37,15 +37,15 @@ it.each([false, true])("reads one authorized FIFO through local, standalone, emb
   vi.spyOn(source, "loadLocalNavigationQueryIndex").mockImplementation(async () => structuredClone(index));
   const local = localEngine("owner", host);
   const runtime = new DesktopFederationRuntime();
-  const [standalone, embedded] = [false, true].map(native => {
-    const client = legacyClient(graph, native);
+  const standalone = (() => {
+    const client = legacyClient(graph);
     client.capabilities.push("thread_detail");
     registerNavigationBackendHandlers({
-      router: client.router, backend: runtime.localBackend(), detailAuthority: owner.engine.detailAuthority,
+      router: client.router, backend: runtime.localBackend(),
     });
     return client;
-  });
-  for (const client of [undefined, standalone.engine, embedded.engine, backend]) {
+  })();
+  for (const client of [undefined, standalone.engine, backend]) {
     scan.mockClear();
     project.mockClear();
     const read = (options: { cursor?: string; knownRevision?: string } = {}) => client
@@ -78,7 +78,6 @@ it.each([false, true])("reads one authorized FIFO through local, standalone, emb
   await expect(standalone.engine.getNavigationQueueProjection(request)).rejects.toThrow();
   if (routed) owner.sourceCapabilities.set("viewer", ["thread_navigation"]);
   else owner.caps.splice(owner.caps.indexOf("thread_detail"), 1);
-  await expect(embedded.engine.getNavigationQueueProjection(request)).rejects.toThrow();
   await expect(backend.getNavigationQueueProjection(request)).rejects.toMatchObject({ code: WireErrorCode.ERR_SCOPE_DENIED });
   expect(scan).not.toHaveBeenCalled();
   expect(legacy).not.toHaveBeenCalled();

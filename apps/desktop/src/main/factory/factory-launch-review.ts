@@ -2,6 +2,7 @@ import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { FactoryWorkflowCompletedStep } from "@pwragent/shared/factory-workflow";
 import { FactoryLaunchHeld, type FactoryLaunchInput, type FactoryLaunchResult } from "../factory-automatic-scheduler";
 import { FactoryDispatchRefused, factoryReasoningEffort } from "../app-server/factory-turn-pin";
+import { capableCodingModel } from "./factory-selection-policy";
 import { investigationPrompt, investigationProof } from "./factory-launch-investigation";
 import { launchJournal } from "./factory-launch-review-journal";
 import type { LaunchAttempt, LaunchReviewPorts, LaunchRole } from "./factory-launch-review-ports";
@@ -12,7 +13,7 @@ const blocked = (reason: string): Result => ({ status: "blocked", reason });
 
 function roleModel(input: FactoryLaunchInput, role: LaunchRole) {
   const model = input.automation.models[role];
-  if (!model?.trim() || /(?:^|[-:._])(mini|nano|haiku|flash|jev|luna)(?:$|[-:._])/i.test(model)) {
+  if (!capableCodingModel(model)) {
     throw new Error(`Select a capable coding model for ${role} on ${input.backend}.`);
   }
   return model;
@@ -42,8 +43,31 @@ async function dispatch(
   ports: LaunchReviewPorts, journal: Journal, input: FactoryLaunchInput, role: LaunchRole,
   round = 0, repair?: ThreadReview,
 ): Promise<Result> {
-  const model = roleModel(input, role);
-  const provider = await ports.backendForModel?.(model) ?? input.backend;
+  const selection = await ports.select?.(input, role);
+  const target = selection?.effective;
+  if (selection && !target) return blocked(selection.diagnostics.join(" "));
+  const model = target?.model ?? roleModel(input, role);
+  const provider = target?.backend ?? await ports.backendForModel?.(model) ?? input.backend;
+  if (target) {
+    const original = input;
+    const recheck = async (authorize: () => Promise<void>) => {
+      const current = (await ports.select!(original, role, authorize)).effective;
+      if (!current || current.backend !== provider || current.model !== model || current.slot !== target.slot
+        || current.reasoningEffort !== target.reasoningEffort || current.accountRef !== target.accountRef
+        || current.planDigest !== target.planDigest) {
+        throw new FactoryLaunchHeld("Factory selection changed. Replan before starting a provider turn.");
+      }
+    };
+    input = {
+      ...original,
+      async authorize() {
+        await recheck(() => original.authorize());
+      },
+      ...(original.authorizeReserved ? { async authorizeReserved(reservation) {
+        await recheck(() => original.authorizeReserved!(reservation));
+      } } : {}),
+    };
+  }
   if (role !== "review" && provider !== input.backend) {
     return blocked(`Select a ${role} model on the implementing thread's ${input.backend} provider.`);
   }
@@ -67,14 +91,14 @@ async function dispatch(
     projectKey: input.ownerProjectKey, threadRef: input.item.threadRef,
     claimId: id, planDigest: input.planDigest, maxUsd, kind: role,
   });
-  const reasoningEffort = factoryReasoningEffort(model);
+  const reasoningEffort = target?.reasoningEffort ?? factoryReasoningEffort(model);
   const base = { id, claimId: input.claimId, headOid: input.headOid, round, role, model, reasoningEffort, maxUsd };
   let submitting = false;
   try {
     await input.authorize();
     submitting = true;
     if (prompt !== undefined) {
-      const { turnId } = await ports.startTurn(input, { id, prompt, model, reasoningEffort, repair });
+      const { turnId } = await ports.startTurn(input, { id, prompt, model, reasoningEffort, repair, factoryAccountId: target?.factoryAccountId });
       const attempt = { ...base, turnId, reviewId: repair?.id };
       journal.accept(input, attempt);
       return running(attempt);

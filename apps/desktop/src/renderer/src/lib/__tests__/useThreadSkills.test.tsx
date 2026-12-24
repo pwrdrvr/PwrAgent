@@ -1,8 +1,8 @@
 import "@testing-library/jest-dom/vitest";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import type { DesktopApi } from "../desktop-api";
-import type { AppServerListSkillsResponse } from "@pwragent/shared/contracts/normalized-app-server";
-import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import type { AppServerListSkillsRequest, AppServerListSkillsResponse } from "@pwragent/shared/contracts/normalized-app-server";
+import type { NavigationLaunchpadDraft, NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useThreadSkills } from "../useThreadSkills";
 
@@ -622,6 +622,67 @@ describe("useThreadSkills", () => {
     });
     expect(listSkills).toHaveBeenCalledTimes(1);
     expect(result.current.skills.map((skill) => skill.name)).toEqual(["release"]);
+  });
+
+  describe("a remote Claude launchpad", () => {
+    const launchpad = {
+      backend: "claude", directoryKey: "directory:/repo", directoryKind: "directory", directoryLabel: "repo",
+      directoryPath: "/repo", executionMode: "default", workMode: "local", createdAt: 1, updatedAt: 1, prompt: "",
+      federationTarget: { scope: "remote", instanceId: "owner" },
+    } as unknown as NavigationLaunchpadDraft;
+    const answer = (data: AppServerListSkillsResponse["data"]): AppServerListSkillsResponse =>
+      ({ backend: "claude", fetchedAt: 1, data });
+    const listed = answer([{ commands: [], skills: [{ name: "release", path: "/repo/.claude/skills/release/SKILL.md", enabled: true }] }]);
+    const mount = (listSkills: DesktopApi["listSkills"], onAgentEvent?: DesktopApi["onAgentEvent"]) => {
+      const desktopApi: DesktopApi = { listSkills, onAgentEvent };
+      return renderHook(() => useThreadSkills({ desktopApi, launchpad })).result;
+    };
+
+    // An owner on an older build answers a failed probe with an empty list and no error.
+    it.each([
+      ["an empty list", answer([])],
+      ["an error", answer([{ commands: [], skills: [], errors: ["Claude did not answer."] }])],
+      ["commands alone", answer([{ commands: [{ name: "init", backend: "claude", scope: "session", source: "provider" }], skills: [] }])],
+    ])("asks again when the picker reopens after %s, then keeps the skills", async (_name, first) => {
+      const listSkills = vi.fn(async () => listed).mockResolvedValueOnce(first);
+      const result = mount(listSkills);
+      await act(async () => { await result.current.ensureLoaded(); });
+      expect(result.current.skills).toEqual([]);
+      expect(result.current.error).toBe(first.data[0]?.errors?.[0]);
+      await act(async () => { await result.current.ensureLoaded(); });
+      expect(result.current.skills.map((skill) => skill.name)).toEqual(["release"]);
+      expect(result.current.error).toBeUndefined();
+      await act(async () => { await result.current.ensureLoaded(); });
+      expect(listSkills).toHaveBeenCalledTimes(2);
+    });
+
+    it("shares one request between openings while the owner is still answering", async () => {
+      const slow = Promise.withResolvers<AppServerListSkillsResponse>();
+      const listSkills = vi.fn(() => slow.promise);
+      const result = mount(listSkills);
+      await act(async () => {
+        const openings = [result.current.ensureLoaded(), result.current.ensureLoaded(), result.current.ensureLoaded()];
+        slow.resolve(listed);
+        await Promise.all(openings);
+      });
+      expect(listSkills).toHaveBeenCalledTimes(1);
+    });
+
+    it("tells the owner to retry only when the operator chooses Refresh", async () => {
+      const listSkills = vi.fn(async (_request?: AppServerListSkillsRequest) => answer([]));
+      let emit: Parameters<NonNullable<DesktopApi["onAgentEvent"]>>[0] | undefined;
+      const result = mount(listSkills, (handler) => { emit = handler; return () => { emit = undefined; }; });
+      await act(async () => { await result.current.ensureLoaded(); });
+      await act(async () => { await result.current.ensureLoaded(); });
+      await act(async () => {
+        emit?.({
+          backend: "claude", federationTarget: { scope: "remote", instanceId: "owner" },
+          notification: { method: "skills/changed", params: {} },
+        });
+      });
+      await act(async () => { await result.current.ensureLoaded({ force: true }); });
+      expect(listSkills.mock.calls.map(([request]) => request?.refresh)).toEqual([undefined, undefined, undefined, true]);
+    });
   });
 
   it("updates cached ACP provider commands when session metadata changes", async () => {

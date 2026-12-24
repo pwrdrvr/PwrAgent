@@ -5,17 +5,26 @@ import type { NativeSubscriptionServer } from "@pwragent/federation/pwf3-transpo
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { eventFields, subscriptionReset, type SubscriptionOpen } from "@pwragent/federation/pwf3-transport/subscriptions";
 import { WireErrorCode as E, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
-import { validatePwf3Request } from "@pwragent/shared/contracts/pwf3-registry";
-import type { ConnectDashboard } from "./connect-dashboard";
+import { validatePwf3Request, type DashboardChange } from "@pwragent/shared/contracts/pwf3-registry";
+import { removable, sameAccess, type Binding, type ConnectDashboard } from "./connect-dashboard";
 import { DashboardHistory } from "./connect-dashboard-history";
 
 type View = {
   device: string;
   phone?: Session;
   request: CollectionRead;
-  binding: NonNullable<ReturnType<ConnectDashboard["binding"]>>;
+  binding: Binding;
   history: DashboardHistory;
   dirty: boolean;
+  // Computers to read on their own, because only they changed.
+  changed: Set<string>;
+  // The head no longer matches the binding, and no read is needed to fix it.
+  stale?: boolean;
+  // When to ask again for computers that did not answer, and how long to wait.
+  retry?: NodeJS.Timeout;
+  delay?: number;
+  // The view ended without anything to withdraw from the phone.
+  expired?: boolean;
   updating?: boolean;
   expires?: number;
   expiry?: NodeJS.Timeout;
@@ -53,14 +62,19 @@ export class DashboardStreams {
       sourceInstanceId, eventClasses: ["navigation"], threadSelection: { kind: "all" },
     })));
     // A change may have raced the snapshot and the start of demand.
-    // Reconcile once through the same coalesced, authorized read path.
-    for (const id of added) this.invalidate(id);
+    // Check each new source once through the coalesced, authorized read path.
+    for (const view of this.views.values()) {
+      for (const id of added) if (view.history.includedOwner(id)) view.changed.add(id);
+      this.schedule(view);
+    }
   }
 
   private drop(view: View, denied = false) {
     if (this.views.get(view.device) !== view) return;
     this.views.delete(view.device);
+    view.expired = !denied;
     clearTimeout(view.expiry);
+    clearTimeout(view.retry);
     view.history.dispose();
     this.aggregate.close(view.history);
     view.subscription?.remove(denied ? E.ERR_SCOPE_DENIED : E.ERR_CURSOR_EXPIRED);
@@ -90,24 +104,87 @@ export class DashboardStreams {
   }
 
   refresh() {
-    for (const view of this.views.values()) {
-      const { gateway } = this.aggregate;
-      const valid = view.phone ? this.aggregate.matches(view.phone, view.binding)
-        : gateway.local() === view.binding.local
-          && gateway.retained?.(view.device, view.binding.grants, view.binding.owners);
-      if (!valid) this.drop(view, true);
+    for (const view of this.views.values()) this.settle(view);
+  }
+
+  // Names change without any owner changing, so nothing has to be read.
+  relabel() {
+    for (const view of this.views.values()) this.amend(view);
+  }
+
+  // Bring one view up to date with the computers this phone may list now.
+  // Only the phone's own authority ends the view. Another computer that left
+  // loses its rows here, before anything else is sent, and one that arrived
+  // waits for a read. A computer the phone never saw changes nothing it can see.
+  private settle(view: View, phone = view.phone) {
+    const prior = view.binding;
+    const now = phone ? this.aggregate.binding(phone) : this.aggregate.retained(view.device, prior);
+    if (!now || now.local !== prior.local || now.grants !== prior.grants || now.profile !== prior.profile) {
+      this.drop(view, true);
+      return false;
     }
+    view.binding = now;
+    const departed = [...prior.owners].filter(([id, link]) => now.owners.get(id) !== link).map(([id]) => id);
+    for (const id of departed) view.changed.delete(id);
+    for (const [id, link] of now.owners) if (prior.owners.get(id) !== link) view.changed.add(id);
+    if (departed.length ? !this.evict(view, departed) : !sameAccess(prior.access, now.access) && !this.amend(view)) return false;
+    this.schedule(view);
+    return true;
+  }
+
+  private evict(view: View, departed: readonly string[]) {
+    const lost = departed.filter(id => view.history.includedOwner(id));
+    if (lost.length) {
+      if (!removable(view.binding) || view.history.exposes(lost)) {
+        this.drop(view, true);
+        return false;
+      }
+      view.history.forget(lost);
+      this.aggregate.close(view.history);
+    }
+    if (!this.amend(view)) return false;
+    this.syncInterest();
+    return true;
+  }
+
+  // Several changes that arrive during one event write leave in the next.
+  private amend(view: View) {
+    view.stale = true;
+    return !view.subscription || view.history.writing || this.publish(view, view.phone!);
+  }
+
+  // Publish the installed head as the binding now allows it, without a read.
+  private publish(view: View, phone: Session) {
+    view.stale = false;
+    const code = this.aggregate.edit(phone, view.binding, view.history);
+    view.history.refused.clear();
+    if (code !== undefined) {
+      this.drop(view, code === E.ERR_SCOPE_DENIED);
+      return false;
+    }
+    if (view.history.short) view.dirty = true;
+    this.schedule(view);
+    return true;
   }
 
   async read(phone: Session, request: CollectionRead, signal: AbortSignal, capture: (bytes: Uint8Array) => void) {
+    // A phone reads its next page as soon as an event arrives. Let it follow
+    // the gateway's own short refresh, since a refusal would end its session.
+    while (this.draining && this.aggregate.pendingRead) await this.aggregate.pendingRead;
+    if (signal.aborted) return failure(E.ERR_CANCELLED);
     const device = phone.peer;
     const binding = this.aggregate.binding(phone);
     if (!device || !binding) return failure(E.ERR_SCOPE_DENIED);
     const prior = this.views.get(device);
     if (request.cursor) {
-      if (!prior || prior.phone !== phone || !this.aggregate.matches(phone, prior.binding)) return failure(E.ERR_CURSOR_EXPIRED);
+      if (!prior || prior.phone !== phone || !this.settle(prior)) return failure(E.ERR_CURSOR_EXPIRED);
       const result = await this.aggregate.read(phone, request, signal, capture, prior.history);
+      // A view that merely expired during this read withdraws nothing, so the
+      // phone keeps its rows and reads again.
+      if (prior.expired) return failure(this.aggregate.binding(phone) ? E.ERR_CURSOR_EXPIRED : E.ERR_SCOPE_DENIED);
       if (!result.ok && result.error.code === E.ERR_SCOPE_DENIED) this.drop(prior, true);
+      // An owner refused this page, so its rows on the head go too.
+      else if (prior.history.refused.size && this.views.get(device) === prior) this.evict(prior, [...prior.history.refused]);
       return result;
     }
     if (this.aggregate.busy) return failure(E.ERR_OVERLOADED_BUSY);
@@ -120,12 +197,14 @@ export class DashboardStreams {
       if (oldest.expires === undefined) return failure(E.ERR_OVERLOADED_BUSY);
       this.drop(oldest);
     }
-    const view: View = { device, phone, request, binding, dirty: false, history: new DashboardHistory() };
+    const view: View = { device, phone, request, binding, dirty: false, changed: new Set(), history: new DashboardHistory() };
     this.views.set(device, view);
     try {
       const result = await this.aggregate.read(phone, request, signal, capture, view.history);
-      if (result.ok && this.views.get(device) !== view) return failure(E.ERR_SCOPE_DENIED);
-      return result;
+      if (result.ok ? this.views.get(device) === view : result.error.code !== E.ERR_SCOPE_DENIED) return result;
+      // This view ended during the read, so its rows must not leave. It is
+      // a refusal only if the phone has no authority now.
+      return failure(this.aggregate.binding(phone) ? E.ERR_CURSOR_EXPIRED : E.ERR_SCOPE_DENIED);
     } finally {
       if (!view.history.revision) this.drop(view);
     }
@@ -141,30 +220,33 @@ export class DashboardStreams {
       return reset(E.ERR_CURSOR_EXPIRED);
     }
     if (view.phone && view.phone !== phone || view.opening || view.subscription) return reset(E.ERR_OVERLOADED_BUSY);
-    if (!this.aggregate.matches(phone, view.binding)) {
-      this.drop(view, true);
-      return reset(E.ERR_SCOPE_DENIED);
-    }
+    if (!this.settle(view, phone)) return reset(E.ERR_SCOPE_DENIED);
     const history = view.history;
     if (!history.affordable(resume)) return reset(E.ERR_CURSOR_EXPIRED);
     view.opening = signal;
     try {
       if (view.dirty || !view.phone && view.binding.owners.size) {
-        const code = await this.update(view, phone, signal);
+        const code = await this.update(view, phone, signal, true);
         if (code !== undefined) return reset(code);
       }
       if (signal.aborted || phone.signal.aborted) return;
-      if (this.views.get(view.device) !== view || view.expires !== undefined && view.expires <= performance.now()
-        || !history.affordable(resume)) return reset(E.ERR_CURSOR_EXPIRED);
-      if (!this.aggregate.matches(phone, view.binding)) return reset(E.ERR_SCOPE_DENIED);
+      if (this.views.get(view.device) !== view || view.expires !== undefined && view.expires <= performance.now()) {
+        return reset(E.ERR_CURSOR_EXPIRED);
+      }
+      if (!this.settle(view, phone)) return reset(E.ERR_SCOPE_DENIED);
+      if (view.stale && !this.publish(view, phone) || !history.affordable(resume)) return reset(E.ERR_CURSOR_EXPIRED);
       clearTimeout(view.expiry);
       view.expiry = undefined;
       view.expires = undefined;
       view.phone = phone;
-      const remove = server.register(view.device, { owner: phone.localId, topic, scope }, {
+      const remove = server.register<DashboardChange>(view.device, { owner: phone.localId, topic, scope }, {
         get current() { return history.log.current; },
-        follow: history.log.follow.bind(history.log),
-        authorized: () => view.phone === phone && this.aggregate.matches(phone, view.binding),
+        follow: (after, active, ack, deliver, expired) => history.follow(after, active, ack, deliver, expired, () => {
+          if (this.views.get(view.device) !== view || !view.subscription) return;
+          if (view.stale) this.publish(view, phone);
+          this.schedule(view);
+        }),
+        authorized: event => view.phone === phone && this.aggregate.permits(phone, view.binding, event),
       });
       view.subscription = { signal, remove };
       const detach = () => {
@@ -185,7 +267,8 @@ export class DashboardStreams {
       this.syncInterest();
     } finally {
       if (view.opening === signal) view.opening = undefined;
-      if (view.dirty && view.subscription) this.schedule();
+      this.schedule(view);
+      this.remind(view);
     }
   }
 
@@ -193,16 +276,39 @@ export class DashboardStreams {
     for (const view of this.views.values()) {
       if (owner && !view.binding.owners.has(owner)) continue;
       view.dirty = true;
-      if (view.subscription) this.schedule();
+      this.schedule(view);
     }
   }
 
-  private schedule() {
-    if (this.draining || this.scheduled) return;
+  // An event still being written holds the next read, so that later
+  // changes join it instead of forming a queue.
+  private waiting(view: View) {
+    return !!view.subscription && !view.history.writing && (view.dirty || view.changed.size > 0);
+  }
+
+  private schedule(view: View) {
+    if (this.draining || this.scheduled || !this.waiting(view)) return;
     this.scheduled = setTimeout(() => {
       this.scheduled = undefined;
       void this.drain();
     }, 100).unref();
+  }
+
+  // A computer that did not answer is not listed, so no event of its own
+  // would bring it back. Ask it again, ever less often, while a phone watches.
+  private remind(view: View) {
+    if (view.retry && view.subscription) return;
+    clearTimeout(view.retry);
+    view.retry = undefined;
+    if (!view.history.head?.silent.size) view.delay = undefined;
+    else if (view.subscription && this.views.get(view.device) === view) {
+      view.delay = Math.min(60000, 2 * (view.delay ?? 2500));
+      view.retry = setTimeout(() => {
+        view.retry = undefined;
+        for (const id of view.history.head!.silent) if (view.binding.owners.has(id)) view.changed.add(id);
+        this.schedule(view);
+      }, view.delay).unref();
+    }
   }
 
   private async drain() {
@@ -213,33 +319,36 @@ export class DashboardStreams {
       for (const device of [...this.views.keys()]) {
         while (this.aggregate.pendingRead) await this.aggregate.pendingRead;
         const view = this.views.get(device);
-        if (!view?.dirty || !view.phone || !view.subscription || view.opening) continue;
-        await this.update(view, view.phone, view.subscription.signal);
+        if (!view || !this.waiting(view) || !view.phone || view.opening) continue;
+        await this.update(view, view.phone, view.subscription!.signal);
       }
     } finally {
       this.draining = false;
-      if ([...this.views.values()].some(v => v.dirty && v.subscription)) this.schedule();
+      for (const view of this.views.values()) this.schedule(view);
     }
   }
 
-  private async update(view: View, phone: Session, signal: AbortSignal) {
+  private async update(view: View, phone: Session, signal: AbortSignal, all = view.dirty) {
     if (view.updating) return E.ERR_OVERLOADED_BUSY;
     // The grant or owner link can change while a refresh waits in the
     // coalescer. Never send a prior view's revision to a replacement.
-    if (!this.aggregate.matches(phone, view.binding)) {
-      this.drop(view, true);
-      return E.ERR_SCOPE_DENIED;
-    }
+    if (!this.settle(view, phone)) return E.ERR_SCOPE_DENIED;
+    all ||= view.dirty;
+    const only = all ? undefined : new Set(view.changed);
     view.updating = true;
-    view.dirty = false;
+    if (all) view.dirty = false;
+    view.changed.clear();
     try {
-      const result = await this.aggregate.read(phone, view.request, signal, () => {}, view.history);
+      const result = await this.aggregate.read(phone, view.request, signal, () => {}, view.history, only);
       if (result.ok) {
-        if (view.subscription && result.value.kind === "Page") this.syncInterest();
+        if (view.history.short) view.dirty = true;
+        if (view.subscription) this.syncInterest();
         return;
       }
-      if (result.error.code === E.ERR_OVERLOADED_BUSY) view.dirty = true;
-      else this.drop(view, result.error.code === E.ERR_SCOPE_DENIED);
+      if (result.error.code === E.ERR_OVERLOADED_BUSY) {
+        if (all) view.dirty = true;
+        for (const id of only ?? []) view.changed.add(id);
+      } else this.drop(view, result.error.code === E.ERR_SCOPE_DENIED);
       return result.error.code;
     } catch {
       if (signal.aborted) view.dirty = true;
@@ -247,6 +356,7 @@ export class DashboardStreams {
       return E.ERR_CURSOR_EXPIRED;
     } finally {
       view.updating = false;
+      this.remind(view);
     }
   }
 }

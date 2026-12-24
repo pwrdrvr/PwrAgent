@@ -354,9 +354,13 @@ it("continues the same item after a mid-turn snapshot refresh", async () => {
   publisher.dispose();
 });
 
-it("requires a fresh snapshot for recovered terminal output without deltas", async () => {
+it.each([false, true])("requires a fresh snapshot for recovered terminal output without deltas, pending=%s", async pending => {
+  const start = "pending:" + thread.threadId;
   const { publisher, watch, signal } = fixture();
   const feed = publisher.thread("a", thread, signal);
+  if (pending) publisher.agent("a", { backend: "codex", notification: { method: "turn/started", params: {
+    threadId: thread.threadId, turn: { id: start },
+  } } });
   const live = await watch("a", "thread", thread, feed.cursor());
   publisher.agent("a", { backend: "codex", notification: { method: "turn/completed", params: {
     threadId: thread.threadId, turnId: "t",
@@ -914,6 +918,7 @@ it("publishes exactly twenty owner batches per second of tiny registry fragments
         method: "item/agentMessage/delta", params: { threadId: "same", turnId: "t", itemId: "i", delta: "λ" },
       } });
       await vi.advanceTimersByTimeAsync(1);
+      if (ms % 50 >= 48) expect(receiver.types().length - 1).toBe(Math.floor((ms + 1) / 50));
     }
     expect(receiver.types().length - 1).toBe(20);
     expect(receiver.batches()).toEqual(Array.from({ length: 20 }, (_, i) => expect.objectContaining({

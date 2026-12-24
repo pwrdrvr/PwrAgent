@@ -20,6 +20,7 @@ import {
   type FactoryWorkItemDagGithubClient,
   type HydratedGithubIssue,
   type HydratedGithubIssueRef,
+  parseGithubIssueAuthor,
 } from "./factory-work-item-dag-github";
 import { mapGithubIssueStateToDeliveryLoopState } from "./factory-work-item-dag-hydration";
 
@@ -186,6 +187,8 @@ export function hydratedGithubIssueToTrackerWorkItem(
     url: issue.url,
     priority: 2,
     updatedAt: issue.updatedAt,
+    ...(issue.authorLogin ? { authorLogin: issue.authorLogin } : {}),
+    authorAssociation: issue.authorAssociation,
     blockedBy: issue.blockedBy.map(toTrackerRelationRef),
     ...(issue.parent ? { parent: toTrackerRelationRef(issue.parent) } : {}),
     ...(issue.subIssues.length > 0 ? { subIssues: issue.subIssues.map(toTrackerRelationRef) } : {}),
@@ -412,6 +415,8 @@ function buildFetchByNumbersQuery(numbers: readonly number[], includeRelations: 
       state
       stateReason
       updatedAt
+      author { login }
+      authorAssociation
       labels(first: 20) {
         nodes { name }
       }
@@ -533,6 +538,7 @@ function parseAliasedIssuesPayload(
       ...(stateReason ? { stateReason } : {}),
       labels,
       updatedAt: parseIsoMs(node.updatedAt),
+      ...parseGithubIssueAuthor(node),
       ...(parent ? { parent } : {}),
       subIssues,
       blockedBy,

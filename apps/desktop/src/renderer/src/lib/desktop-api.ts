@@ -1,3 +1,7 @@
+import type {
+  ListThreadArtifactsRequest,
+  ListThreadArtifactsResponse,
+} from "@pwragent/shared/artifact-review";
 import type { PersonaDirectory, PersonaMutation } from "@pwragent/shared/persona-directory";
 import type { SetupProposal, SetupProposalDecision } from "@pwragent/shared/setup-proposal";
 import type { PlanStreamFrame } from "@pwragent/shared/plan-step-stream";
@@ -253,6 +257,7 @@ import type {
   CodexProtocolCaptureStatus,
 } from "../../../shared/codex-protocol-capture";
 import type { HotCpuFinalCaptureFailedEvent, HotCpuPostCapEvent, HotCpuProfileCapturedEvent, HotCpuRearmableCapture, RearmHotCpuProfileRequest } from "../../../shared/hot-cpu-profile";
+import type { MainProcessErrorEvent } from "../../../shared/main-process-error";
 import type { ManagedRuntimeProgress } from "../../../shared/managed-runtime-progress";
 import type { CodexUserUpdateState } from "../../../shared/codex-user-update";
 import type {
@@ -1179,6 +1184,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   rearmHotCpuProfile?: (request: RearmHotCpuProfileRequest) => Promise<boolean>;
   listRearmableHotCpuProfiles?: () => Promise<HotCpuRearmableCapture[]>;
   onHotCpuFinalCaptureFailed?: (callback: (event: HotCpuFinalCaptureFailedEvent) => void) => () => void;
+  onMainProcessError?: (callback: (event: MainProcessErrorEvent) => void) => () => void;
   onHotCpuPostCap?: (callback: (event: HotCpuPostCapEvent) => void) => () => void;
   onHotCpuProfileCaptured?: (
     callback: (event: HotCpuProfileCapturedEvent) => void,
@@ -1402,6 +1408,9 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   configureFederationCloudflare?: (
     request: import("@pwragent/shared/contracts/federation-cloudflare").CloudflareSetupRequest,
   ) => Promise<import("@pwragent/shared/contracts/federation-cloudflare").CloudflareSetupStatus>;
+  configureFederationDirectConnections?: (
+    request: import("@pwragent/shared/contracts/federation-direct-connections").FederationDirectConnectionsRequest,
+  ) => Promise<import("@pwragent/shared/contracts/federation-direct-connections").FederationDirectConnectionsStatus>;
   configureFederationTailscale?: (
     request: ConfigureFederationTailscaleRequest,
   ) => Promise<ConfigureFederationTailscaleResponse>;
@@ -1850,6 +1859,9 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
     request: import("@pwragent/shared/factory-refinery").FactoryViewerSetRefineryHostRequest,
   ) => Promise<import("@pwragent/shared/factory-refinery").FactoryViewerSetRefineryHostResponse>;
   factoryAutopilot?: <C extends FactoryAutopilotCommand>(request: C) => Promise<FactoryAutopilotCommandResult<C>>;
+  factoryFleet?: (
+    request: import("@pwragent/shared/factory-fleet").FactoryFleetCommand,
+  ) => Promise<import("@pwragent/shared/factory-fleet").FactoryFleetCommandResult>;
   factoryDeliveryLoop?: (request: FactoryDeliveryLoopCommand) => Promise<FactoryDeliveryLoopSnapshot>;
   readFactoryLinearScopeOptions?: (teamKey?: string) => Promise<FactoryLinearScopeOptions>;
   readFactoryAtlassianScopeOptions?: (site?: string) => Promise<FactoryAtlassianScopeOptions>;
@@ -2227,6 +2239,9 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   readMarkdownFile?: (
     request: ReadMarkdownFileRequest
   ) => Promise<ReadMarkdownFileResponse>;
+  listThreadArtifacts?: (
+    request: ListThreadArtifactsRequest
+  ) => Promise<ListThreadArtifactsResponse>;
   /** Saves a proposed plan into its local thread's working folder. */
   savePlanToWorkspace?: (
     request: SavePlanToWorkspaceRequest

@@ -8849,6 +8849,8 @@ type RawThreadInventory = ThreadPageWalk<RawCodexThreadSummary> & {
   completeArchiveMetadata: boolean;
 };
 
+type PinnedArchiveDisplayReaders = Map<"all" | "codex", { ids: ReadonlySet<string>; fallback: () => void }>;
+
 function matchesArchiveMetadataScope(payload: unknown, filter?: string): boolean {
   const params = asRecord(payload);
   return params?.archived === true && params.searchTerm === (filter?.trim() || undefined);
@@ -9093,6 +9095,12 @@ export class CodexAppServerClient {
   >();
   private readonly archivedThreadMetadataScheduledByFilter = new Set<string>();
   private readonly archivedMetadataFailures = new Map<string, number>();
+  private pinnedArchiveActiveIds?: { generation: number; ids: ReadonlySet<string> };
+  private pinnedArchiveDisplayCheck?: {
+    ids: ReadonlySet<string>;
+    checkedAt?: number;
+    readers: PinnedArchiveDisplayReaders;
+  };
   private initialized = false;
   private skillExtraRoots?: { roots: readonly string[]; registered: boolean };
   private tokenMiserActivationNegotiated = false;
@@ -11572,13 +11580,24 @@ export class CodexAppServerClient {
       this.archivedThreadMetadataByFilter.clear();
       this.archivedThreadMetadataScheduledByFilter.clear();
       this.archivedMetadataFailures.clear();
-      // A thread can be archived and restored between active observations.
-      // Reuse fresh display metadata only if it overlaps no current active ID.
-      if (typeof scope !== "object" || !unfiltered || !this.isArchivedThreadMetadataFresh(unfiltered.refreshedAt)) return;
+      this.pinnedArchiveDisplayCheck = undefined;
+      if (typeof scope !== "object") return;
+      // Complete active additions can hide a restore. Discard the old archive
+      // check, but carry the raw active census forward if the owner just
+      // published that exact complete inventory. Only the census survives.
+      const observed = this.pinnedArchiveActiveIds;
+      let unmatched = observed?.generation === this.activeThreadListingGeneration - 1 ? new Set(observed.ids) : undefined;
+      let reusableMetadata = this.isArchivedThreadMetadataFresh(unfiltered?.refreshedAt) ? unfiltered : undefined;
+      if (!unmatched && !reusableMetadata) return;
       for (const id of scope.activeThreadIds) {
-        if (unfiltered.rows.has(id)) return;
+        if (unmatched && !unmatched.delete(id)) unmatched = undefined;
+        if (reusableMetadata?.rows.has(id)) reusableMetadata = undefined;
+        if (!unmatched && !reusableMetadata) return;
       }
-      this.archivedThreadMetadataByFilter.set("", unfiltered);
+      if (observed && unmatched?.size === 0) {
+        this.pinnedArchiveActiveIds = { ids: observed.ids, generation: this.activeThreadListingGeneration };
+      }
+      if (reusableMetadata) this.archivedThreadMetadataByFilter.set("", reusableMetadata);
     }
   }
 
@@ -11759,9 +11778,15 @@ export class CodexAppServerClient {
     diagnostics?: JsonRpcObserverDiagnostics,
   ): Promise<ThreadPageWalk<AppServerThreadSummary>> {
     const generation = this.archivedThreadListingGeneration;
+    const activeGeneration = this.activeThreadListingGeneration;
     const { threads: raw, cursorExhausted, exactCursorExhaustion } = await this.readThreadInventory(params, diagnostics);
     const visible = filterVisibleCodexThreads(raw);
     const cacheKey = buildThreadMetadataCacheKey(params?.filter);
+    if (!params?.archived && !cacheKey && params?.limit === undefined && params?.maxPages === undefined
+      && activeGeneration === this.activeThreadListingGeneration) {
+      this.pinnedArchiveActiveIds = exactCursorExhaustion && visible.length <= CODEX_THREAD_DISCOVERY_PAGE_SIZE
+        ? { generation: activeGeneration, ids: new Set(visible.map(({ id }) => id)) } : undefined;
+    }
     const cached = this.archivedThreadMetadataByFilter.get(cacheKey);
     // A complete explicit archive listing (including messaging reconciliation)
     // can satisfy display metadata for the same filter. Only the ordinary,
@@ -11923,6 +11948,82 @@ export class CodexAppServerClient {
       || this.archivedThreadMetadataInFlightByFilter.get(key)?.generation === this.archivedThreadListingGeneration
       || this.isArchivedThreadMetadataFresh(this.archivedThreadMetadataByFilter.get(key)?.refreshedAt)
       || this.isArchivedThreadMetadataFresh(this.archivedMetadataFailures.get(key));
+  }
+
+  /** A negative scoped check can avoid display work for these active IDs.
+   * Keep it separate from the full display cache and archive authority. */
+  checkPinnedNavigationArchiveDisplay(
+    scope: "all" | "codex",
+    displayed: ReadonlySet<string>,
+    diagnostics: JsonRpcObserverDiagnostics,
+    fallback: () => void,
+  ): boolean {
+    if (this.shouldDeferArchivedThreadMetadataRefresh()) return true;
+    const active = this.pinnedArchiveActiveIds;
+    if (!this.initialized || this.pendingCloses || this.retired || this.isAuthenticationRequired()
+      || !active || active.generation !== this.activeThreadListingGeneration
+      || !supportsCodexThreadListIdFilter(this.initializeResult?.userAgent)
+      || [...displayed].some((id) => !active.ids.has(id))) return false;
+    const { ids } = active;
+    if (!ids.size) return true;
+    const previous = this.pinnedArchiveDisplayCheck;
+    const cached = this.archivedThreadMetadataByFilter.get("");
+    if ([...ids].some((id) => cached?.rows.has(id))) return false;
+    if (previous && previous.checkedAt === undefined) {
+      // Keep the latest observation per scope. The in-flight reply can answer
+      // subsets; wider observations share one follow-up after it settles.
+      previous.readers.set(scope, { ids, fallback });
+      return true;
+    }
+    if (previous && this.isArchivedThreadMetadataFresh(previous.checkedAt)
+      && [...ids].every((id) => previous.ids.has(id))) return true;
+
+    this.schedulePinnedArchiveDisplayCheck(ids, new Map([[scope, { ids, fallback }]]), diagnostics);
+    return true;
+  }
+
+  private schedulePinnedArchiveDisplayCheck(
+    ids: ReadonlySet<string>,
+    readers: PinnedArchiveDisplayReaders,
+    diagnostics: JsonRpcObserverDiagnostics,
+  ): void {
+    const check: NonNullable<typeof this.pinnedArchiveDisplayCheck> = { ids, readers };
+    this.pinnedArchiveDisplayCheck = check;
+    const server = this.serverGeneration;
+    setTimeout(() => {
+      const current = () => this.pinnedArchiveDisplayCheck === check && this.serverGeneration === server
+        && this.initialized && !this.pendingCloses && !this.retired && !this.isAuthenticationRequired();
+      const finish = (overlap?: ReadonlySet<string>) => {
+        if (!current()) return;
+        if (overlap?.size !== 0) {
+          this.pinnedArchiveDisplayCheck = undefined;
+          for (const reader of readers.values()) reader.fallback();
+          return;
+        }
+
+        check.checkedAt = Date.now();
+        const followUpIds = new Set<string>();
+        const followUpReaders: typeof readers = new Map();
+        for (const [scope, reader] of readers) {
+          if ([...reader.ids].every((id) => ids.has(id))) continue;
+          for (const id of reader.ids) followUpIds.add(id);
+          followUpReaders.set(scope, reader);
+        }
+        readers.clear();
+        if (followUpIds.size > CODEX_THREAD_DISCOVERY_PAGE_SIZE) {
+          for (const reader of followUpReaders.values()) reader.fallback();
+        } else if (followUpIds.size) {
+          this.schedulePinnedArchiveDisplayCheck(followUpIds, followUpReaders, diagnostics);
+        }
+      };
+      if (!current() || this.shouldDeferArchivedThreadMetadataRefresh()) {
+        if (this.pinnedArchiveDisplayCheck === check) this.pinnedArchiveDisplayCheck = undefined;
+        return;
+      }
+      void withCodexRequestActivity({ countsAsActivity: false }, () => this.tryReadArchivedMembershipPage(ids, {
+        ...diagnostics, callerReason: `${diagnostics.callerReason}:pinned-archive-display-check`,
+      })).then(finish, () => finish());
+    }, 0);
   }
 
   /** Request display metadata for an active observation the caller already has. */

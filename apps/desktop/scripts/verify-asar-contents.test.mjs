@@ -9,8 +9,14 @@ import { requiredPackagedRuntimeFiles } from "./asar-entry-paths.mjs";
 
 const asar = createRequire(import.meta.url)("@electron/asar");
 const verifier = fileURLToPath(new URL("./verify-asar-contents.mjs", import.meta.url));
+const x509PeerEntries = [
+  "/node_modules/@peculiar/asn1-schema/package.json",
+  "/node_modules/@peculiar/asn1-schema/build/index.js",
+  "/node_modules/asn1js/package.json",
+  "/node_modules/asn1js/build/index.js",
+];
 
-for (const scenario of ["local", "remote", "unreadable"]) {
+for (const scenario of ["local", "remote", "unreadable", "missing-x509-peers"]) {
   it(`verifies ${scenario} renderer HTML in a real ASAR on the host platform`, async () => {
     const temp = mkdtempSync(join(tmpdir(), "verify-asar-html-"));
     try {
@@ -20,8 +26,9 @@ for (const scenario of ["local", "remote", "unreadable"]) {
       writeFileSync(join(input, htmlPath), scenario === "remote"
         ? '<script src="https://example.com/remote.js"></script>'
         : '<script src="./assets/index.js"></script>');
-      // Supply the required native-file layout; no binary executes.
+      // Supply the required file layout without executing any binaries.
       for (const { entry } of requiredPackagedRuntimeFiles(process.platform, process.arch)) {
+        if (scenario === "missing-x509-peers" && x509PeerEntries.includes(entry)) continue;
         const target = join(input, ...entry.slice(1).split("/"));
         mkdirSync(dirname(target), { recursive: true });
         writeFileSync(target, "fixture");
@@ -40,6 +47,9 @@ for (const scenario of ["local", "remote", "unreadable"]) {
       if (scenario === "local") expect(result.stdout).toContain("no remote scripts");
       if (scenario === "remote") expect(result.stderr).toContain("packaged HTML file(s) load a remote script");
       if (scenario === "unreadable") expect(result.stderr).toContain("packaged HTML file(s) could not be read");
+      if (scenario === "missing-x509-peers") {
+        for (const entry of x509PeerEntries) expect(result.stderr).toContain(entry);
+      }
     } finally {
       rmSync(temp, { recursive: true, force: true });
     }

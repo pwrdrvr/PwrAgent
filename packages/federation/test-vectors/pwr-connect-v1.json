@@ -1,0 +1,587 @@
+{
+  "contract": 1,
+  "note": "Published test keys and synthetic values. Never use them.",
+  "origin": "https://connect.example.com",
+  "workspace": "00112233445566778899aabbccddeeff",
+  "keys": {
+    "viewer": {
+      "seed": "nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A",
+      "publicKey": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+      "deviceId": "kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k"
+    },
+    "host": {
+      "seed": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
+      "publicKey": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw",
+      "deviceId": "--6IM5l0OosLj9yWskISYhUA3n_3CURQkmrYMSha_ck"
+    },
+    "identity": {
+      "seed": "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk",
+      "publicKey": "_RckOFqgx1tk-3jNYC-h2ZH96_drE8WO1wLqyDXp9hg",
+      "deviceId": "atZR63tNG3W2GhPpVleKnfrw1N7N6LAqOe5grE2SBR4"
+    }
+  },
+  "pkce": {
+    "verifier": "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+    "challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+  },
+  "dpop": {
+    "token": {
+      "header": {
+        "typ": "dpop+jwt",
+        "alg": "EdDSA",
+        "jwk": {
+          "kty": "OKP",
+          "crv": "Ed25519",
+          "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
+        }
+      },
+      "claims": {
+        "htm": "POST",
+        "htu": "https://connect.example.com/oauth/token",
+        "iat": 1797984000,
+        "jti": "vector-token-0000001"
+      },
+      "signingInput": "eyJ0eXAiOiJkcG9wK2p3dCIsImFsZyI6IkVkRFNBIiwiandrIjp7Imt0eSI6Ik9LUCIsImNydiI6IkVkMjU1MTkiLCJ4IjoiMTFxWUFZS3hDcmZWU183VHlXUUhPZzdoY3ZQYXBpTWxyd0lhYVBjSFVSbyJ9fQ.eyJodG0iOiJQT1NUIiwiaHR1IjoiaHR0cHM6Ly9jb25uZWN0LmV4YW1wbGUuY29tL29hdXRoL3Rva2VuIiwiaWF0IjoxNzk3OTg0MDAwLCJqdGkiOiJ2ZWN0b3ItdG9rZW4tMDAwMDAwMSJ9",
+      "jwt": "eyJ0eXAiOiJkcG9wK2p3dCIsImFsZyI6IkVkRFNBIiwiandrIjp7Imt0eSI6Ik9LUCIsImNydiI6IkVkMjU1MTkiLCJ4IjoiMTFxWUFZS3hDcmZWU183VHlXUUhPZzdoY3ZQYXBpTWxyd0lhYVBjSFVSbyJ9fQ.eyJodG0iOiJQT1NUIiwiaHR1IjoiaHR0cHM6Ly9jb25uZWN0LmV4YW1wbGUuY29tL29hdXRoL3Rva2VuIiwiaWF0IjoxNzk3OTg0MDAwLCJqdGkiOiJ2ZWN0b3ItdG9rZW4tMDAwMDAwMSJ9.qcYuVvf4875pm4b1tYpeCol_4m_TNunYnmSLBesqLlUbkeyig20LIYdCHrquV4i8rluKK6-tzWaWj1HMyHXADg"
+    },
+    "api": {
+      "accessToken": "pwc_at_00112233445566778899aabbccddeeff_a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "header": {
+        "typ": "dpop+jwt",
+        "alg": "EdDSA",
+        "jwk": {
+          "kty": "OKP",
+          "crv": "Ed25519",
+          "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
+        }
+      },
+      "claims": {
+        "htm": "GET",
+        "htu": "https://connect.example.com/v1/devices",
+        "iat": 1797984000,
+        "jti": "vector-api-000000001",
+        "ath": "opWhWdzCquIXm8t--LFWkEdVgdKT8bDImVR_bYG0tZA"
+      },
+      "signingInput": "eyJ0eXAiOiJkcG9wK2p3dCIsImFsZyI6IkVkRFNBIiwiandrIjp7Imt0eSI6Ik9LUCIsImNydiI6IkVkMjU1MTkiLCJ4IjoiMTFxWUFZS3hDcmZWU183VHlXUUhPZzdoY3ZQYXBpTWxyd0lhYVBjSFVSbyJ9fQ.eyJodG0iOiJHRVQiLCJodHUiOiJodHRwczovL2Nvbm5lY3QuZXhhbXBsZS5jb20vdjEvZGV2aWNlcyIsImlhdCI6MTc5Nzk4NDAwMCwianRpIjoidmVjdG9yLWFwaS0wMDAwMDAwMDEiLCJhdGgiOiJvcFdoV2R6Q3F1SVhtOHQtLUxGV2tFZFZnZEtUOGJESW1WUl9iWUcwdFpBIn0",
+      "jwt": "eyJ0eXAiOiJkcG9wK2p3dCIsImFsZyI6IkVkRFNBIiwiandrIjp7Imt0eSI6Ik9LUCIsImNydiI6IkVkMjU1MTkiLCJ4IjoiMTFxWUFZS3hDcmZWU183VHlXUUhPZzdoY3ZQYXBpTWxyd0lhYVBjSFVSbyJ9fQ.eyJodG0iOiJHRVQiLCJodHUiOiJodHRwczovL2Nvbm5lY3QuZXhhbXBsZS5jb20vdjEvZGV2aWNlcyIsImlhdCI6MTc5Nzk4NDAwMCwianRpIjoidmVjdG9yLWFwaS0wMDAwMDAwMDEiLCJhdGgiOiJvcFdoV2R6Q3F1SVhtOHQtLUxGV2tFZFZnZEtUOGJESW1WUl9iWUcwdFpBIn0.IE3uB7Dt1GVGKa8pG-KT53uWGqK2cm3DTBR-S-Wgd9vSKcr-EV-05xnrHhlvPL_l6Sah4R-Jq-7d6dkTv_WFBA"
+    }
+  },
+  "identity": {
+    "input": {
+      "origin": "https://connect.example.com",
+      "product": "dormer",
+      "workspace": "00112233445566778899aabbccddeeff",
+      "deviceId": "--6IM5l0OosLj9yWskISYhUA3n_3CURQkmrYMSha_ck",
+      "publicKey": "_RckOFqgx1tk-3jNYC-h2ZH96_drE8WO1wLqyDXp9hg"
+    },
+    "messageUtf8": "pwrconnect-identity-v1\nhttps://connect.example.com\ndormer\n00112233445566778899aabbccddeeff\n--6IM5l0OosLj9yWskISYhUA3n_3CURQkmrYMSha_ck\n_RckOFqgx1tk-3jNYC-h2ZH96_drE8WO1wLqyDXp9hg",
+    "messageHex": "707772636f6e6e6563742d6964656e746974792d76310a68747470733a2f2f636f6e6e6563742e6578616d706c652e636f6d0a646f726d65720a30303131323233333434353536363737383839396161626263636464656566660a2d2d36494d356c304f6f734c6a397957736b495359685541336e5f33435552516b6d72594d5368615f636b0a5f52636b4f4671677831746b2d336a4e59432d68325a4839365f64724538574f31774c7179445870396867",
+    "signature": "FbS_gHBWRbHVFw1sz2H13OEaGjVntoFZrGil71ucl15PDmTVPd49Hw0YyizKjh98_z1hO1K9p8lyDBHEMuOnCQ"
+  },
+  "transcript": {
+    "open": [
+      {
+        "from": "viewer",
+        "request": "POST /v1/sessions",
+        "body": {
+          "targetDeviceId": "--6IM5l0OosLj9yWskISYhUA3n_3CURQkmrYMSha_ck",
+          "capabilities": [
+            "view",
+            "control"
+          ]
+        },
+        "status": 201,
+        "response": {
+          "id": "5f0c7c8e-3f0a-4a57-9d53-2f1f6c1d0b11",
+          "product": "dormer",
+          "role": "viewer",
+          "state": "pending",
+          "requested": [
+            "view",
+            "control"
+          ],
+          "granted": [],
+          "peer": {
+            "deviceId": "--6IM5l0OosLj9yWskISYhUA3n_3CURQkmrYMSha_ck",
+            "publicKey": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw",
+            "product": "dormer",
+            "name": "Studio Mac",
+            "platform": "macos",
+            "roles": [
+              "host",
+              "viewer"
+            ],
+            "capabilities": [
+              "view",
+              "control"
+            ],
+            "visibility": "private",
+            "identity": {
+              "publicKey": "_RckOFqgx1tk-3jNYC-h2ZH96_drE8WO1wLqyDXp9hg",
+              "signature": "FbS_gHBWRbHVFw1sz2H13OEaGjVntoFZrGil71ucl15PDmTVPd49Hw0YyizKjh98_z1hO1K9p8lyDBHEMuOnCQ"
+            },
+            "mine": true,
+            "self": false,
+            "online": true,
+            "lastSeenAt": 1797984000000
+          },
+          "createdAt": 1797984000000,
+          "expiresAt": 1797984120000,
+          "endedReason": null
+        }
+      },
+      {
+        "to": "host",
+        "on": "device",
+        "event": {
+          "type": "offer",
+          "session": {
+            "id": "5f0c7c8e-3f0a-4a57-9d53-2f1f6c1d0b11",
+            "product": "dormer",
+            "role": "host",
+            "state": "pending",
+            "requested": [
+              "view",
+              "control"
+            ],
+            "granted": [],
+            "peer": {
+              "deviceId": "kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k",
+              "publicKey": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+              "product": "dormer",
+              "name": "Laptop",
+              "platform": "macos",
+              "roles": [
+                "viewer"
+              ],
+              "capabilities": [
+                "view",
+                "control"
+              ],
+              "visibility": "private",
+              "identity": null,
+              "mine": true,
+              "self": false,
+              "online": true,
+              "lastSeenAt": 1797984000000
+            },
+            "createdAt": 1797984000000,
+            "expiresAt": 1797984120000,
+            "endedReason": null
+          }
+        }
+      },
+      {
+        "from": "host",
+        "request": "POST /v1/sessions/5f0c7c8e-3f0a-4a57-9d53-2f1f6c1d0b11/accept",
+        "body": {
+          "capabilities": [
+            "view"
+          ]
+        },
+        "status": 200,
+        "response": {
+          "id": "5f0c7c8e-3f0a-4a57-9d53-2f1f6c1d0b11",
+          "product": "dormer",
+          "role": "host",
+          "state": "accepted",
+          "requested": [
+            "view",
+            "control"
+          ],
+          "granted": [
+            "view"
+          ],
+          "peer": {
+            "deviceId": "kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k",
+            "publicKey": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+            "product": "dormer",
+            "name": "Laptop",
+            "platform": "macos",
+            "roles": [
+              "viewer"
+            ],
+            "capabilities": [
+              "view",
+              "control"
+            ],
+            "visibility": "private",
+            "identity": null,
+            "mine": true,
+            "self": false,
+            "online": true,
+            "lastSeenAt": 1797984000000
+          },
+          "createdAt": 1797984000000,
+          "expiresAt": 1798027205000,
+          "endedReason": null
+        }
+      },
+      {
+        "to": "viewer",
+        "on": "device",
+        "event": {
+          "type": "accepted",
+          "session": {
+            "id": "5f0c7c8e-3f0a-4a57-9d53-2f1f6c1d0b11",
+            "product": "dormer",
+            "role": "viewer",
+            "state": "accepted",
+            "requested": [
+              "view",
+              "control"
+            ],
+            "granted": [
+              "view"
+            ],
+            "peer": {
+              "deviceId": "--6IM5l0OosLj9yWskISYhUA3n_3CURQkmrYMSha_ck",
+              "publicKey": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw",
+              "product": "dormer",
+              "name": "Studio Mac",
+              "platform": "macos",
+              "roles": [
+                "host",
+                "viewer"
+              ],
+              "capabilities": [
+                "view",
+                "control"
+              ],
+              "visibility": "private",
+              "identity": {
+                "publicKey": "_RckOFqgx1tk-3jNYC-h2ZH96_drE8WO1wLqyDXp9hg",
+                "signature": "FbS_gHBWRbHVFw1sz2H13OEaGjVntoFZrGil71ucl15PDmTVPd49Hw0YyizKjh98_z1hO1K9p8lyDBHEMuOnCQ"
+              },
+              "mine": true,
+              "self": false,
+              "online": true,
+              "lastSeenAt": 1797984000000
+            },
+            "createdAt": 1797984000000,
+            "expiresAt": 1798027205000,
+            "endedReason": null
+          }
+        }
+      },
+      {
+        "from": "viewer",
+        "request": "POST /v1/sessions/5f0c7c8e-3f0a-4a57-9d53-2f1f6c1d0b11/join",
+        "body": {},
+        "status": 200,
+        "response": {
+          "url": "wss://connect.example.com/v1/sessions/5f0c7c8e-3f0a-4a57-9d53-2f1f6c1d0b11/socket",
+          "ticket": "d35ca5051b82ffc326a3b0b6574a9a3161dee16b9478a199ee39cd803ce5b799",
+          "ticketExpiresAt": 1797984066000,
+          "expiresAt": 1798027205000,
+          "iceServers": [
+            {
+              "urls": [
+                "stun:stun.cloudflare.com:3478"
+              ]
+            },
+            {
+              "urls": [
+                "turn:turn.cloudflare.com:3478?transport=udp"
+              ],
+              "username": "synthetic-viewer",
+              "credential": "synthetic-not-a-credential"
+            }
+          ],
+          "iceExpiresAt": 1797987606000,
+          "relay": {
+            "maxFrameBytes": 131072,
+            "bytesPerSecond": 4000000
+          }
+        }
+      },
+      {
+        "from": "host",
+        "request": "POST /v1/sessions/5f0c7c8e-3f0a-4a57-9d53-2f1f6c1d0b11/join",
+        "body": {},
+        "status": 200,
+        "response": {
+          "url": "wss://connect.example.com/v1/sessions/5f0c7c8e-3f0a-4a57-9d53-2f1f6c1d0b11/socket",
+          "ticket": "4740ae6347b0172c01254ff55bae5aff5199f4446e7f6d643d40185b3f475145",
+          "ticketExpiresAt": 1797984066000,
+          "expiresAt": 1798027205000,
+          "iceServers": [
+            {
+              "urls": [
+                "stun:stun.cloudflare.com:3478"
+              ]
+            },
+            {
+              "urls": [
+                "turn:turn.cloudflare.com:3478?transport=udp"
+              ],
+              "username": "synthetic-host",
+              "credential": "synthetic-not-a-credential"
+            }
+          ],
+          "iceExpiresAt": 1797987606000,
+          "relay": {
+            "maxFrameBytes": 131072,
+            "bytesPerSecond": 4000000
+          }
+        }
+      },
+      {
+        "to": "viewer",
+        "on": "session",
+        "event": {
+          "type": "peer",
+          "present": false
+        }
+      },
+      {
+        "to": "host",
+        "on": "session",
+        "event": {
+          "type": "peer",
+          "present": true
+        }
+      },
+      {
+        "to": "viewer",
+        "on": "session",
+        "event": {
+          "type": "peer",
+          "present": true
+        }
+      },
+      {
+        "from": "viewer",
+        "on": "session",
+        "send": {
+          "type": "signal",
+          "seq": 0,
+          "payload": "c2VhbGVkIHZpZXdlciBjYW5kaWRhdGU"
+        }
+      },
+      {
+        "to": "host",
+        "on": "session",
+        "event": {
+          "type": "signal",
+          "seq": 0,
+          "payload": "c2VhbGVkIHZpZXdlciBjYW5kaWRhdGU"
+        }
+      },
+      {
+        "from": "host",
+        "on": "session",
+        "send": {
+          "type": "signal",
+          "seq": 0,
+          "payload": "c2VhbGVkIGhvc3QgY2FuZGlkYXRl"
+        }
+      },
+      {
+        "to": "viewer",
+        "on": "session",
+        "event": {
+          "type": "signal",
+          "seq": 0,
+          "payload": "c2VhbGVkIGhvc3QgY2FuZGlkYXRl"
+        }
+      }
+    ],
+    "closed": [
+      {
+        "from": "viewer",
+        "request": "DELETE /v1/sessions/5f0c7c8e-3f0a-4a57-9d53-2f1f6c1d0b11",
+        "status": 204
+      },
+      {
+        "to": "viewer",
+        "on": "device",
+        "event": {
+          "type": "ended",
+          "sessionId": "5f0c7c8e-3f0a-4a57-9d53-2f1f6c1d0b11",
+          "reason": "closed"
+        }
+      },
+      {
+        "to": "host",
+        "on": "device",
+        "event": {
+          "type": "ended",
+          "sessionId": "5f0c7c8e-3f0a-4a57-9d53-2f1f6c1d0b11",
+          "reason": "closed"
+        }
+      },
+      {
+        "to": "viewer",
+        "on": "session",
+        "event": {
+          "type": "ended",
+          "reason": "closed"
+        }
+      },
+      {
+        "to": "host",
+        "on": "session",
+        "event": {
+          "type": "ended",
+          "reason": "closed"
+        }
+      },
+      {
+        "to": "viewer",
+        "on": "session",
+        "close": 1000
+      },
+      {
+        "to": "host",
+        "on": "session",
+        "close": 1000
+      }
+    ],
+    "expired": [
+      {
+        "to": "viewer",
+        "on": "device",
+        "event": {
+          "type": "ended",
+          "sessionId": "5f0c7c8e-3f0a-4a57-9d53-2f1f6c1d0b11",
+          "reason": "expired"
+        }
+      },
+      {
+        "to": "host",
+        "on": "device",
+        "event": {
+          "type": "ended",
+          "sessionId": "5f0c7c8e-3f0a-4a57-9d53-2f1f6c1d0b11",
+          "reason": "expired"
+        }
+      },
+      {
+        "to": "viewer",
+        "on": "session",
+        "event": {
+          "type": "ended",
+          "reason": "expired"
+        }
+      },
+      {
+        "to": "host",
+        "on": "session",
+        "event": {
+          "type": "ended",
+          "reason": "expired"
+        }
+      },
+      {
+        "to": "viewer",
+        "on": "session",
+        "close": 4408
+      },
+      {
+        "to": "host",
+        "on": "session",
+        "close": 4408
+      }
+    ],
+    "revoked": [
+      {
+        "to": "viewer",
+        "on": "device",
+        "event": {
+          "type": "ended",
+          "sessionId": "5f0c7c8e-3f0a-4a57-9d53-2f1f6c1d0b11",
+          "reason": "revoked"
+        }
+      },
+      {
+        "to": "host",
+        "on": "device",
+        "event": {
+          "type": "ended",
+          "sessionId": "5f0c7c8e-3f0a-4a57-9d53-2f1f6c1d0b11",
+          "reason": "revoked"
+        }
+      },
+      {
+        "to": "viewer",
+        "on": "session",
+        "event": {
+          "type": "ended",
+          "reason": "revoked"
+        }
+      },
+      {
+        "to": "host",
+        "on": "session",
+        "event": {
+          "type": "ended",
+          "reason": "revoked"
+        }
+      },
+      {
+        "to": "viewer",
+        "on": "session",
+        "close": 4401
+      },
+      {
+        "to": "host",
+        "on": "session",
+        "close": 4401
+      }
+    ],
+    "declined": [
+      {
+        "from": "host",
+        "request": "POST /v1/sessions/5f0c7c8e-3f0a-4a57-9d53-2f1f6c1d0b11/decline",
+        "body": {},
+        "status": 204
+      },
+      {
+        "to": "viewer",
+        "on": "device",
+        "event": {
+          "type": "declined",
+          "sessionId": "5f0c7c8e-3f0a-4a57-9d53-2f1f6c1d0b11"
+        }
+      }
+    ],
+    "refusals": [
+      {
+        "when": "Unknown, hidden, blocked by the host, or another product",
+        "status": 404,
+        "error": "not_found"
+      },
+      {
+        "when": "The host has no live device socket",
+        "status": 409,
+        "error": "device_offline"
+      },
+      {
+        "when": "Too many offers",
+        "status": 429,
+        "error": "rate_limited"
+      },
+      {
+        "when": "Too many open sessions",
+        "status": 429,
+        "error": "limit_reached"
+      },
+      {
+        "when": "join before accept, or after the end",
+        "status": 409,
+        "error": "session_state"
+      },
+      {
+        "when": "Access token lapsed or login revoked",
+        "status": 401,
+        "error": "invalid_token"
+      },
+      {
+        "when": "This device was revoked",
+        "status": 403,
+        "error": "device_revoked"
+      }
+    ]
+  }
+}

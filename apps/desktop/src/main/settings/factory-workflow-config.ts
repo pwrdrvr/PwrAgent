@@ -23,7 +23,7 @@ import {
   type FactoryWorkflowStep,
   type FactoryWorkflowStepKind,
 } from "@pwragent/shared/factory-workflow";
-import type { FactorySetupGrant } from "@pwragent/shared/setup-proposal";
+import { isSpendAmount, type FactorySetupGrant } from "@pwragent/shared/setup-proposal";
 import {
   automationFields, projectAutomationFields, raisesProjectAutomation, readProjectAutomation,
 } from "./factory-project-automation";
@@ -207,11 +207,13 @@ export function readFactoryWorkflowLibrary(factoryTable: Record<string, TomlValu
 // guarded write as tracking and policy. Never reserialize overrides or snippets.
 function approvedProjectEdit(
   projectKey: string, before: FactoryProjectWorkflowAssignment | undefined,
-  grants: readonly FactorySetupGrant[], decision?: string, preserveTracking?: boolean,
+  grants: readonly FactorySetupGrant[], approved: FactoryProjectWorkflowAssignment, preserveTracking?: boolean,
 ): TomlEdit {
+  const decision = approved.automation?.models.decision;
   const row: TomlRow = { project_key: projectKey };
   const remove: string[] = [];
-  if (!before?.automation && grants.some((grant) => grant === "route_jev" || grant === "repair_push" || grant === "semi_auto")) {
+  if (!before?.automation && grants.some((grant) => grant === "route_jev" || grant === "repair_push" || grant === "semi_auto"
+    || grant === "daily_spend" || grant === "decision_calls" || grant === "auto_merge_low")) {
     Object.assign(row, projectAutomationFields({
       workflowId: before?.workflowId ?? BUILTIN_PR_EARLY_WORKFLOW_ID, automation: resolveFactoryProjectAutomation(),
     }));
@@ -227,12 +229,25 @@ function approvedProjectEdit(
   if (grants.includes("route_jev")) {
     if (!decision?.startsWith("jev-")) throw new Error("Select a bound Jev model.");
     row.decision_model = decision;
-    remove.push("attested_plan_digest", "turn_max_usd", "jev_max_usd");
+    remove.push("attested_plan_digest", "turn_max_usd", "jev_max_usd", "decision_call_plan_digest", "decision_call_max_usd");
+  }
+  if (grants.includes("daily_spend")) {
+    const usd = approved.automation?.spendUsd;
+    if (!isSpendAmount(usd)) throw new Error("Enter a daily limit above $0.");
+    row.automation_spend_usd = usd;
+  }
+  if (grants.includes("decision_calls")) {
+    const { decisionCalls } = approved;
+    if (!decision || !decisionCalls || !isSpendAmount(decisionCalls.maxUsd)) throw new Error("Confirm the decision call cost.");
+    row.decision_call_plan_digest = decisionCalls.planDigest;
+    row.decision_call_max_usd = decisionCalls.maxUsd;
   }
   if (grants.includes("semi_auto")) {
     row.autopilot_mode = "semi_auto";
     row.automation_mode = "live";
   }
+  // The operator's separate opt-in outranks the observation default approved with it.
+  if (grants.includes("auto_merge_low")) row.merge_authority = "auto_low";
   return {
     op: "setTableArray", path: ["factory", "projects"], identityKey: "project_key",
     replaceRowsWhere: { field: "project_key", equals: projectKey, ownedFields: remove },
@@ -251,7 +266,7 @@ export function factoryProjectWorkflowEdits(
   const library = readFactoryWorkflowLibrary(factoryTable);
   const before = library.assignments[projectKey];
   if (operatorGrants) {
-    return [approvedProjectEdit(projectKey, before, operatorGrants, assignment.automation?.models.decision, operatorTracking)];
+    return [approvedProjectEdit(projectKey, before, operatorGrants, assignment, operatorTracking)];
   }
   if (operatorTracking === undefined && raisesProjectAutomation(before, assignment)) {
     throw new Error("Only the local operator can raise Factory automation authority.");

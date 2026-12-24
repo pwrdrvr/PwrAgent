@@ -22,6 +22,7 @@ import {
   prepareIntegratedTerminalShellEnvironment,
   resetBundledClaudeLookupForTests,
   resolveTerminalShell,
+  spawnTerminalPty,
   writeZshIntegrationDirectory,
 } from "../terminal/integrated-terminal-service";
 import { PTY_RESIZE_INTERVAL_MS } from "../terminal/pty-resize";
@@ -509,6 +510,16 @@ describe("resolveTerminalShell", () => {
       expect(session.snapshot?.data.includes("Workspace unavailable. Shell opened in your home directory.")).toBe(workspace === "deleted");
     },
   );
+
+  it.each([
+    ["codex:thread-a", { PWRAGENT_BACKEND: "codex", PWRAGENT_THREAD_ID: "thread-a" }],
+    ["acp:gemini:session-1", { PWRAGENT_BACKEND: "acp:gemini", PWRAGENT_THREAD_ID: "session-1" }],
+  ])("names the thread %s in its shell's environment, so a server started there is found", async (threadKey, env) => {
+    const spawn = vi.fn((..._args: Parameters<typeof import("node-pty").spawn>) => fakePty());
+    const service = new IntegratedTerminalService({ loadNodePty: async () => ({ spawn }) });
+    await service.createOrAttach({ threadKey, cwd: os.tmpdir(), cols: 80, rows: 24 }, fakeWebContents());
+    expect(spawn.mock.calls[0]![2].env).toMatchObject(env);
+  });
 
   it("reports native node-pty load failures without creating a session", async () => {
     const service = new IntegratedTerminalService({
@@ -2014,6 +2025,26 @@ function fakeWebContents(): WebContents & {
 type TestPty = IPty & {
   destroy: ReturnType<typeof vi.fn>;
 };
+
+// node-pty drops unread output 200 ms after the process exits. Nothing here
+// ever resumes the terminal, as with a viewer slower than that.
+it.skipIf(process.platform === "win32")("reads a paused terminal's last output once its process exits", async () => {
+  const { spawn } = await import("node-pty");
+  const { pty } = await spawnTerminalPty({
+    cols: 80, rows: 24,
+    loadNodePty: async () => ({
+      spawn: (_file, _args, options) => spawn("/bin/sh", ["-c", "exec head -c 100000 /dev/zero"], options),
+    }),
+  });
+  let printed = 0;
+  const exited = new Promise(resolve => pty.onExit(resolve));
+  pty.onData(data => {
+    printed += data.length;
+    if (printed >= 99_000) pty.pause();
+  });
+  await exited;
+  expect(printed).toBe(100_000);
+});
 
 function fakePty(overrides: Partial<IPty> = {}): TestPty {
   return {

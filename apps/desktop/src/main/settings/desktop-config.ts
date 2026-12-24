@@ -147,6 +147,8 @@ import type {
   DesktopOpenAIDecisionsSettings,
   DesktopFederationMode,
   DesktopFederationProtocolMode,
+  DesktopFederationVpnPreference,
+  DesktopPwrDrvrConnectRoute,
   DesktopGithubEnterpriseHostsSetting,
   GithubEnterpriseAccountPin,
   DesktopHotCpuProfileStartDelayMs,
@@ -209,6 +211,8 @@ import {
   isDesktopCodexProfileModel,
   isDesktopFederationMode,
   isDesktopFederationProtocolMode,
+  isDesktopFederationVpnPreference,
+  isDesktopPwrDrvrConnectRoute,
   isDesktopHotCpuProfileStartDelayMs,
   isDesktopHotCpuProfileTriggerMode,
   isDesktopIntegratedTerminalWindowsShell,
@@ -235,6 +239,7 @@ import {
   readFactoryProjectSettings,
   readFactoryRefineryAssignments,
 } from "./factory-project-policy";
+import { factoryFleetEdits, readFactoryFleetConfig } from "./factory-fleet-config";
 import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
 import { factoryDecisionBinding, factorySettingsRevision } from "./factory-project-automation";
 import { factoryProjectWorkflowEdits, factoryWorkflowLibraryEdits, readFactoryWorkflowLibrary } from "./factory-workflow-config";
@@ -389,6 +394,10 @@ export type DesktopSettingsConfig = {
     tracking?: Record<string, boolean>;
     workflowLibrary?: import("@pwragent/shared/factory-workflow").FactoryWorkflowLibrarySnapshot;
     refineryAssignments?: Record<string, import("@pwragent/shared/factory-refinery").FactoryRefineryAssignment>;
+    /** `[factory.availability]`, `[factory.enrollment]` and `[[factory.fleet]]`. */
+    availability?: import("@pwragent/shared/factory-availability").FactoryAvailabilityPlan;
+    enrollment?: import("@pwragent/shared/factory-fleet").FactoryFleetEnrollment;
+    fleet?: Record<string, import("@pwragent/shared/factory-fleet").FactoryFleetRecord>;
   };
   ui?: {
     sidebarHidden?: boolean;
@@ -404,6 +413,16 @@ export type DesktopSettingsConfig = {
   federation?: {
     mode?: DesktopFederationMode;
     protocolMode?: DesktopFederationProtocolMode;
+    /** Absolute path to a `pwr-link` executable. Setting it opts in to native QUIC. */
+    quicLinkPath?: string;
+    /** Moves peers to native QUIC with an installed Dormer, and allows PwrDrvr Connect. */
+    directConnections?: boolean;
+    /** Whether PwrDrvr Connect is tried after or before the configured endpoints. */
+    pwrdrvrConnectRoute?: DesktopPwrDrvrConnectRoute;
+    /** Whether native QUIC links rank split-tunnel VPN paths below (`avoid`) or above (`prefer`) direct WAN. */
+    vpnPreference?: DesktopFederationVpnPreference;
+    /** Another Connect service, for development. */
+    pwrdrvrConnectOrigin?: string;
     /**
      * This instance's own containment (member-containment.ts). Contained
      * refuses its own outbound federation requests and limits its models'
@@ -424,6 +443,7 @@ export type DesktopSettingsConfig = {
     filePushDirectory?: string;
     remoteProjectRoots?: string[];
     nativeThreadManagePeers?: string[];
+    nativePeerAdmins?: string[];
     remoteProjectManagerIds?: string[];
     publicUrl?: string;
     gatewayUrl?: string;
@@ -675,8 +695,6 @@ export type DesktopSettingsConfig = {
     storage?: DesktopWorktreeStorageLocation;
     /** `base_directory`: replaces the home folder for `user-home` worktrees. */
     baseDirectory?: string;
-    /** `base_directory_includes_codex`: Codex threads use the folder too. */
-    baseDirectoryIncludesCodex?: boolean;
   };
 };
 
@@ -908,6 +926,9 @@ export type LegacySettingRetirement = Readonly<{
   migrate?: (tables: TomlTables) => TomlEdit[];
 }>;
 
+/** Codex threads once needed this to leave `$CODEX_HOME/worktrees`. The folder now applies to every backend. */
+const LEGACY_WORKTREE_FOLDER_CODEX = ["worktrees", "base_directory_includes_codex"] as const;
+const LEGACY_WORKTREE_FOLDER_CODEX_LAST_VERSION = "1.6.36";
 const LEGACY_CODEX_TOOL_DISCOVERY = ["experimental", "codex_tool_discovery"] as const;
 const LEGACY_CODEX_TOOL_DISCOVERY_LAST_VERSION = "1.5.2";
 const LEGACY_EXPERIMENTAL_RESOURCE_CHECKOUTS = ["experimental", "resource_checkouts_enabled"] as const;
@@ -932,6 +953,7 @@ export const LEGACY_SETTINGS_RETIREMENTS: readonly LegacySettingRetirement[] = [
   // The retired selector never authorized either broader inference policy. Both default off.
   { legacy: LEGACY_CAPTURE_HELPER, keptThroughSeries: "1.6" },
   { legacy: LEGACY_CODEX_TOOL_DISCOVERY, keptThroughSeries: "1.6" },
+  { legacy: LEGACY_WORKTREE_FOLDER_CODEX, keptThroughSeries: "1.7" },
   {
     legacy: LEGACY_EXPERIMENTAL_RESOURCE_CHECKOUTS,
     keptThroughSeries: "1.7",
@@ -2101,6 +2123,15 @@ export function desktopSettingsPatchToEdits(
       );
     }
   }
+  if (patch.federation?.directConnections !== undefined) {
+    set(["federation", "direct_connections"], patch.federation.directConnections);
+  }
+  if (patch.federation?.pwrdrvrConnectRoute !== undefined) {
+    set(["federation", "pwrdrvr_connect_route"], patch.federation.pwrdrvrConnectRoute);
+  }
+  if (patch.federation?.vpnPreference !== undefined) {
+    set(["federation", "vpn_preference"], patch.federation.vpnPreference);
+  }
   if (patch.federation?.cloudflareGatewayEnabled !== undefined) {
     set(["federation", "cloudflare_gateway_enabled"], patch.federation.cloudflareGatewayEnabled);
   }
@@ -2895,6 +2926,7 @@ function factorySettingsEdits(
   if (factory.refineryAssignment) {
     edits.push(factoryRefineryAssignmentEdit(currentTables.factory?.refinery, factory.refineryAssignment));
   }
+  edits.push(...factoryFleetEdits(factory, currentTables));
 
   return edits;
 }
@@ -2905,24 +2937,26 @@ function worktreeFolderEdits(
   currentTables: TomlTables,
 ): TomlEdit[] {
   const edits: TomlEdit[] = [];
-  if (worktrees.baseDirectory !== undefined) {
-    const baseDirectory = worktrees.baseDirectory?.trim();
-    if (baseDirectory) {
-      edits.push({ op: "set", path: ["worktrees", "base_directory"], value: baseDirectory });
-    } else {
-      // Use home folder clears the Codex opt-in too, so a later folder
-      // never moves Codex worktrees without being asked again.
-      for (const key of ["base_directory", "base_directory_includes_codex"]) {
-        if (currentTables["worktrees"]?.[key] !== undefined) edits.push({ op: "delete", path: ["worktrees", key] });
-      }
+  if (worktrees.baseDirectory === undefined) return edits;
+  const legacyMarker = `${LEGACY_SETTINGS_MARKER} key=${LEGACY_WORKTREE_FOLDER_CODEX[1]} `;
+  const baseDirectory = worktrees.baseDirectory?.trim();
+  if (baseDirectory) {
+    edits.push({ op: "set", path: ["worktrees", "base_directory"], value: baseDirectory });
+    if (typeof currentTables["worktrees"]?.[LEGACY_WORKTREE_FOLDER_CODEX[1]] === "boolean") {
+      edits.push({
+        op: "ensureCommentBefore",
+        path: LEGACY_WORKTREE_FOLDER_CODEX,
+        marker: legacyMarker,
+        comment: `# ${legacyMarker}shape=boolean used_through=${LEGACY_WORKTREE_FOLDER_CODEX_LAST_VERSION} kept_for_older_clients`,
+      });
     }
-  }
-  if (worktrees.baseDirectoryIncludesCodex !== undefined && worktrees.baseDirectory !== null) {
-    edits.push({
-      op: "set",
-      path: ["worktrees", "base_directory_includes_codex"],
-      value: worktrees.baseDirectoryIncludesCodex,
-    });
+  } else {
+    // An older client reads the Codex key only beside a folder.
+    const current = currentTables["worktrees"];
+    if (current?.base_directory !== undefined) edits.push({ op: "delete", path: ["worktrees", "base_directory"] });
+    if (current?.[LEGACY_WORKTREE_FOLDER_CODEX[1]] !== undefined) {
+      edits.push({ op: "delete", path: LEGACY_WORKTREE_FOLDER_CODEX, marker: legacyMarker });
+    }
   }
   return edits;
 }
@@ -3327,6 +3361,7 @@ function normalizeDesktopConfig(
         ...readFactoryProjectSettings(factory?.projects),
         ...(hasWorkflowLibrary ? { workflowLibrary } : {}),
         ...(refineryAssignments ? { refineryAssignments } : {}),
+        ...readFactoryFleetConfig(tables),
         requireExactHeadReview: readBoolean(factory?.require_exact_head_review),
       };
     })(),
@@ -3344,6 +3379,13 @@ function normalizeDesktopConfig(
     federation: {
       mode: readFederationMode(federation?.mode),
       protocolMode: isDesktopFederationProtocolMode(federation?.protocol_mode) ? federation.protocol_mode : undefined,
+      quicLinkPath: readString(federation?.quic_link_path),
+      directConnections: readBoolean(federation?.direct_connections),
+      pwrdrvrConnectRoute: isDesktopPwrDrvrConnectRoute(federation?.pwrdrvr_connect_route)
+        ? federation.pwrdrvr_connect_route : undefined,
+      vpnPreference: isDesktopFederationVpnPreference(federation?.vpn_preference)
+        ? federation.vpn_preference : undefined,
+      pwrdrvrConnectOrigin: readString(federation?.pwrdrvr_connect_origin),
       memberRole: readFederationMemberRole(federation?.member_role),
       instanceLabel: readString(federation?.instance_label),
       instanceNotes: readString(federation?.instance_notes),
@@ -3360,6 +3402,7 @@ function normalizeDesktopConfig(
       filePushDirectory: readString(federation?.file_push_directory),
       remoteProjectRoots: readStringArray(federation?.remote_project_roots),
       nativeThreadManagePeers: readStringArray(federation?.native_thread_manage_peers),
+      nativePeerAdmins: readStringArray(federation?.native_peer_admins),
       remoteProjectManagerIds: readStringArray(federation?.remote_project_manager_ids),
       publicUrl: readString(federation?.public_url),
       gatewayUrl: readString(federation?.gateway_url),
@@ -3730,7 +3773,6 @@ function normalizeDesktopConfig(
       } : undefined,
       storage: readWorktreeStorage(worktrees?.storage),
       baseDirectory: readWorktreeBaseDirectory(worktrees?.base_directory),
-      baseDirectoryIncludesCodex: readBoolean(worktrees?.base_directory_includes_codex),
     },
   });
 }

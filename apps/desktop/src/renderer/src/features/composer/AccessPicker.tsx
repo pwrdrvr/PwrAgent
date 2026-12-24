@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
@@ -75,7 +75,7 @@ export function AccessPicker(props: AccessPickerProps) {
   const panelId = useId();
   const descriptionId = useId();
 
-  const stops = accessStops(control);
+  const stops = useMemo(() => accessStops(control), [control]);
   const valueIndex = stops.findIndex((stop) => stop.option.value === control.value);
   const current = accessCurrentLevel(control, stops);
   const chosen = current.option;
@@ -343,6 +343,7 @@ export function AccessPicker(props: AccessPickerProps) {
         <SteppedLevelBar
           ariaDescribedBy={descriptionId}
           ariaLabel="Access level"
+          scope={props.backend}
           dataAttribute="access"
           disabled={props.disabled}
           hot={shownHot}

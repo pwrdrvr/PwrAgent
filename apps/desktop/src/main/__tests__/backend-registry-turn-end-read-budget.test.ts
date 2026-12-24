@@ -441,7 +441,8 @@ describe("turn end read budget", () => {
 
     // The final usage line and its end time were written before the failure.
     expect(emits.get(THREAD_ID)).toBe(1);
-    expect(completedEvents).toBe(0);
+    // Viewers still hear that the turn ended.
+    expect(completedEvents).toBe(1);
     const pricing = await store.readThreadPricing({ backend: "codex", threadId: THREAD_ID });
     const finalLine = pricing.lines.find((line) =>
       line.turnId === FINAL_TURN_ID && line.parentThreadId === undefined);

@@ -92,7 +92,7 @@ if (missingRuntimeFiles.length > 0) {
     }
   }
   console.error(
-    "\nKeep platform-native optional dependencies explicit in apps/desktop/package.json,",
+    "\nKeep required runtime peers and platform-native optional dependencies explicit in apps/desktop/package.json,",
   );
   console.error("and let beforePack stage native prebuilds under build/Release.");
   process.exit(1);

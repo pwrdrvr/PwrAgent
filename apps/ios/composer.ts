@@ -1,6 +1,6 @@
 // The thread composer's pure rules. Send availability never depends on
 // whether the transcript snapshot is current: a reply carries only its
-// thread, client ID, time and text.
+// thread, client ID, time, text and images.
 
 export interface ComposerFacts {
   // A thread view that has connected at least once and is not denied.
@@ -12,9 +12,14 @@ export interface ComposerFacts {
   // An unresolved local receipt on this owner, for any thread.
   pending: boolean;
   text: string;
+  /** Images in the draft, and whether one is still being read. */
+  images: number;
+  reading: boolean;
+  /** Why this computer or model cannot take the draft's images. */
+  imagesRefused: boolean;
 }
 
-export type Blocker = "hidden" | "offline" | "read-only" | "busy" | "pending" | "empty" | "too-long";
+export type Blocker = "hidden" | "offline" | "read-only" | "busy" | "pending" | "empty" | "too-long" | "reading" | "images";
 
 export const MAX_REPLY_BYTES = 16384;
 
@@ -24,8 +29,10 @@ export function sendBlocker(facts: ComposerFacts): Blocker | undefined {
   if (!facts.online) return "offline";
   if (facts.submitting) return "busy";
   if (facts.pending) return "pending";
-  if (!facts.text.trim()) return "empty";
+  if (!facts.text.trim() && !facts.images) return "empty";
   if (new TextEncoder().encode(facts.text).length > MAX_REPLY_BYTES) return "too-long";
+  if (facts.reading) return "reading";
+  if (facts.images && facts.imagesRefused) return "images";
   return undefined;
 }
 

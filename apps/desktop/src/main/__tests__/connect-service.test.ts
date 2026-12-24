@@ -4,7 +4,7 @@ import https from "node:https";
 import { once } from "node:events";
 import WebSocket from "ws";
 import fc from "fast-check";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { generateFederationIdentityKeyPair } from "@pwragent/federation/federation-identity";
 import { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
 import { bindSocket, subprotocol } from "@pwragent/federation/pwf3-transport/ws-carrier";
@@ -14,7 +14,7 @@ import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { Pwf3PeerRole, Pwf3CollectionId, WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { Pwf3IdentityKeyStore } from "../federation/pwf3-identity-key-store";
 import type { ConnectRegistration } from "../federation/cloudflare-setup-storage";
-import { connectSessionShowsMismatch, disposeManagedConnect, getManagedConnect } from "../federation/connect-service";
+import { connectPeerDisplayLabels, connectSessionShowsMismatch, disposeManagedConnect, getManagedConnect } from "../federation/connect-service";
 import { ConnectReads } from "../federation/connect-reads";
 
 const deviceHeaders = { "x-pwragent-device": "1" };
@@ -27,6 +27,9 @@ const setup = {
 };
 const state = vi.hoisted(() => ({
   name: "Studio",
+  localId: "pwr_aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+  peers: [] as Array<{ target: { scope: "remote"; instanceId: string }; label: string; shortLabel?: string }>,
+  omissions: [] as { label: string; reason: string }[],
   labels: vi.fn<(listener: () => void) => () => void>(() => () => {}),
   saved: undefined as ConnectRegistration | undefined,
   release: vi.fn(), secure: vi.fn(), load: vi.fn(), boundary: vi.fn(), probe: vi.fn(),
@@ -39,6 +42,9 @@ vi.mock("../federation/federation-runtime", () => ({ getDesktopFederationRuntime
   connectBridge,
   connectGateway: () => (state.offline ? undefined : gateway),
   localFederationDisplayName: () => state.name,
+  localFederationInstanceId: () => state.localId,
+  connectedPeerTargets: () => state.peers,
+  phoneOmissions: () => state.omissions,
   onPeerLabelsChanged: state.labels,
   onRemoteBackendEvent: () => () => {},
 }) }));
@@ -105,67 +111,6 @@ it("does not probe the phone route while the newly published DNS record propagat
   expect(state.boundary).not.toHaveBeenCalled();
   expect(state.probe).not.toHaveBeenCalled();
   expect(state.saved).toBeUndefined();
-});
-
-it("offers an owner without a listener and preserves its identity when attaching verified Access", async () => {
-  await prepare();
-  const service = getManagedConnect();
-  await service.run({ action: "connect-owner" });
-  const original = state.saved;
-  expect(service.status).toMatchObject({ viaOnly: true, share: true, state: "online", devices: [] });
-  expect(state.boundary).not.toHaveBeenCalled();
-  await expect(service.run({ action: "connect-pair" })).rejects.toThrow();
-  await service.run({ action: "connect-route-pair" });
-  expect(service.status.invite).toMatchObject({ routed: true, url: "" });
-  await service.run({ action: "connect-share", enabled: false });
-  expect(service.status.invite).toBeUndefined();
-  await expect(service.run({ action: "connect-route-pair" })).rejects.toThrow();
-  await service.run({ action: "connect-gateway" });
-  expect(state.boundary).toHaveBeenCalledOnce();
-  expect(service.status).toMatchObject({ state: "online", hostname, share: false, viaOnly: false });
-  expect(state.saved?.host).toBe(original?.host);
-  expect(state.saved?.privateKeyPem).toBe(original?.privateKeyPem);
-});
-
-it("keeps one routed owner alive through direct gateway loss, restore and retry", async () => {
-  await prepare();
-  const service = getManagedConnect();
-  await service.run({ action: "connect-owner" });
-  await service.run({ action: "connect-gateway" });
-  const original = state.saved?.host;
-  await disposeManagedConnect();
-  state.offline = true;
-  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout"] });
-  const activate = vi.spyOn(connectBridge, "activate");
-  const restored = getManagedConnect();
-  await restored.run({ action: "restore" });
-  expect(activate).toHaveBeenCalledOnce();
-  const [owner, signal] = activate.mock.calls[0];
-  expect(owner.offer()?.id).toBe(original);
-  await expect(restored.run({ action: "connect-pair" })).rejects.toThrow();
-  await restored.run({ action: "connect-route-pair" });
-  const invite = owner.offer()?.nonce;
-  expect(invite).toBeTruthy();
-  await restored.run({ action: "connect-retry" });
-  state.offline = false;
-  await restored.run({ action: "connect-retry" });
-  expect(restored.status.state).toBe("online");
-  expect(signal.aborted).toBe(false);
-  expect(owner.offer()?.nonce).toBe(invite);
-  expect(activate).toHaveBeenCalledOnce();
-  state.offline = true;
-  expect(owner.offer()?.id).toBe(original);
-  await vi.advanceTimersByTimeAsync(2000);
-  expect(restored.status.readiness?.kind).toBe("gateway-unavailable");
-  expect(signal.aborted).toBe(false);
-  expect(owner.offer()?.nonce).toBe(invite);
-  state.offline = false;
-  await vi.advanceTimersByTimeAsync(2000);
-  expect(restored.status.state).toBe("online");
-  expect(activate).toHaveBeenCalledOnce();
-  await restored.run({ action: "connect-unlink" });
-  expect(signal.aborted).toBe(true);
-  expect(owner.offer()).toBeUndefined();
 });
 
 it("binds only to the existing verified gateway and unlinks without stopping it", async () => {
@@ -501,6 +446,22 @@ it.each([false, true])("restores only explicitly approved phone keys and persist
   await expect(connect("device-" + key)).rejects.toBeDefined();
 });
 
+it("explains missing computers only while a phone is paired", async () => {
+  await prepare();
+  await getManagedConnect().run({ action: "connect-gateway" });
+  const key = "A".repeat(43);
+  await disposeManagedConnect();
+  state.saved = { ...state.saved!, devices: [{ key, send: true }] };
+  state.omissions = [{ label: "Laptop", reason: "protocol" }];
+  onTestFinished(() => { state.omissions = []; });
+  const service = getManagedConnect();
+  await service.run({ action: "restore" });
+  expect(service.status.omitted).toEqual(state.omissions);
+  // Without a phone there is nothing to explain.
+  await service.run({ action: "connect-revoke", key });
+  expect(service.status.omitted).toBeUndefined();
+});
+
 it("never restarts a tunnel with no edge authentication, even with approved phones", async () => {
   const host = randomUUID();
   state.saved = { host, hostname: "pwa-" + host + ".example.com",
@@ -584,6 +545,83 @@ it("keeps retrying a linked gateway through transient problems and says why", as
   await vi.advanceTimersByTimeAsync(2000);
   expect(service.status).toMatchObject({ linked: true, state: "online" });
   expect(service.status.readiness).toBeUndefined();
+});
+
+it("brings a paired phone's route back after any transient outage, however long, without an operator", async () => {
+  await fc.assert(fc.asyncProperty(
+    fc.array(fc.constantFrom("gateway", "edge", "discovery", "network"), { minLength: 1, maxLength: 12 }),
+    async outages => {
+      await prepare();
+      await getManagedConnect().run({ action: "connect-gateway" });
+      await disposeManagedConnect();
+      let next: typeof outages[number] | undefined;
+      let attempts = 0;
+      state.load.mockImplementation(async () => {
+        next = outages[attempts++];
+        state.offline = next === "gateway";
+        return setup;
+      });
+      state.boundary.mockImplementation(async () => {
+        if (next === "network") throw new Error("Endpoint probe failed (ENOTFOUND)");
+        return next === "edge" ? failing("HTTPS request with service token", true)
+          : Array.from({ length: 4 }, () => ({ passed: true }));
+      });
+      state.probe.mockImplementation(async () => {
+        if (next === "discovery") throw new Error("unavailable");
+        return hostname;
+      });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const service = getManagedConnect();
+        await service.run({ action: "restore" });
+        for (let failed = 1; failed <= outages.length; failed++) {
+          // Quiet at first, then visible to the operator, but never abandoned.
+          expect(service.status).toMatchObject({ linked: true, state: failed <= 5 ? "reconnecting" : "failed" });
+          expect(attempts).toBe(failed);
+          // Exactly one check per period, so a long outage stays cheap.
+          await vi.advanceTimersByTimeAsync(Math.min(60_000, 2000 * 2 ** (failed - 1)) - 1);
+          expect(attempts).toBe(failed);
+          await vi.advanceTimersByTimeAsync(1);
+          await service.run({ action: "connect-status" });
+        }
+        expect(attempts).toBe(outages.length + 1);
+        expect(service.status).toMatchObject({ linked: true, state: "online" });
+      } finally {
+        await disposeManagedConnect();
+        vi.useRealTimers();
+        state.offline = false;
+        state.saved = undefined;
+        await gateway.stop();
+      }
+    },
+  ), { numRuns: 20, examples: [[Array.from({ length: 7 }, () => "edge" as const)]] });
+});
+
+it("blames an expired validator only when the edge refused it and the saved date has passed", async () => {
+  await prepare();
+  await getManagedConnect().run({ action: "connect-gateway" });
+  const ids = ["https-auth", "https-anon", "wss-auth", "wss-anon"];
+  await fc.assert(fc.asyncProperty(
+    fc.array(fc.constantFrom("passed", "failed", "transient"), { minLength: 4, maxLength: 4 }),
+    fc.constantFrom(-86_400_000, 86_400_000, undefined),
+    async (outcomes, offset) => {
+      await disposeManagedConnect();
+      const expiresAt = offset === undefined ? undefined : new Date(Date.now() + offset).toISOString();
+      state.load.mockResolvedValue({ ...setup, verifier: { ...setup.verifier, expiresAt } });
+      state.boundary.mockResolvedValue(outcomes.map((outcome, index) => ({
+        id: ids[index], label: ids[index], passed: outcome === "passed", ...(outcome === "transient" && { transient: true }),
+      })));
+      const service = getManagedConnect();
+      await service.run({ action: "restore" });
+      // A stale saved date never takes a proven route down.
+      const kind = outcomes.every(outcome => outcome === "passed") ? undefined
+        : !outcomes.includes("failed") ? "edge-unavailable"
+        : (outcomes[0] === "failed" || outcomes[2] === "failed") && offset !== undefined && offset < 0 ? "validator-expired"
+        : "access-checks";
+      expect(service.status.readiness?.kind).toBe(kind);
+      expect(service.status.state === "online").toBe(kind === undefined);
+    },
+  ), { numRuns: 100, examples: [[["failed", "failed", "failed", "failed"], -86_400_000]] });
 });
 
 it("notes a likely build mismatch only for a paired phone that broke the session role exchange", async () => {
@@ -743,4 +781,33 @@ it("shows the mismatch note only for a paired phone's latest evidence while onli
   await fc.assert(fc.asyncProperty(fc.array(phoneStep, { minLength: 1, maxLength: 12 }), replayPhones), {
     numRuns: Number(process.env.MBT_RUNS ?? 5),
   });
+});
+
+it("prefers short peer labels and never exposes raw pwr_ instance IDs in Connect invite or dashboard labels", async () => {
+  await prepare();
+  const peerAId = "pwr_10000001-aaaa-4bbb-8ccc-000000000001";
+  const peerBId = "pwr_10000002-aaaa-4bbb-8ccc-000000000002";
+  const devId = "pwr_11111111-2222-4333-8444-555555555555";
+  state.name = state.localId;
+  state.peers = [
+    { target: { scope: "remote", instanceId: peerAId }, label: peerAId },
+    { target: { scope: "remote", instanceId: peerBId }, label: "Build-Laptop.local", shortLabel: "Workstation B" },
+    { target: { scope: "remote", instanceId: devId }, label: "Workstation A / dev" },
+  ];
+  try {
+    const labels = connectPeerDisplayLabels(state.peers);
+    expect(labels.has(peerAId)).toBe(false);
+    expect(labels.get(peerBId)).toBe("Workstation B");
+    expect(labels.get(devId)).toBe("Workstation A / dev");
+    const service = getManagedConnect();
+    await service.run({ action: "connect-gateway" });
+    await service.run({ action: "connect-pair" });
+    const inviteUrl = new URL(service.status.invite!.url);
+    expect(inviteUrl.searchParams.get("name")).toBe("Computer");
+    expect(inviteUrl.searchParams.get("name")).not.toContain("pwr_");
+    await disposeManagedConnect();
+  } finally {
+    state.name = "Studio";
+    state.peers = [];
+  }
 });

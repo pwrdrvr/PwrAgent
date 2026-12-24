@@ -10,11 +10,11 @@ import {
   type FactoryExecutionTarget,
   type FactoryPlacementPolicy,
 } from "@pwragent/shared/factory-delivery-loop";
+import { isUntrustedExternalWorkItem } from "@pwragent/shared/factory-external-work";
 import { evaluateDeliveryLoopTick } from "../factory-delivery-loop";
 import {
   comparePlacementCandidates,
   deduplicateCandidatesByMachine,
-  isUntrustedExternalWorkItem,
   mergePlacementPoliciesWithRatchet,
   resolveEffectivePlacementRequirement,
   selectFactoryPlacementHost,

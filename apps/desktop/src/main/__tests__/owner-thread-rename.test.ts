@@ -1,6 +1,5 @@
 import { expect, it, vi } from "vitest";
 import { ThreadNamingLifecycle } from "@pwragent/owner-core/thread-naming-lifecycle";
-import type { FederationProtocolEnvelope } from "@pwragent/shared/contracts/federation";
 import type { RenameThreadRequest } from "@pwragent/shared/contracts/normalized-app-server";
 import { Pwf3GrantScope, WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { localEngine, ownerCapabilities } from "../app-server/owner-capabilities";
@@ -28,11 +27,10 @@ it.each([false, true])("applies the same conditional rename and publishes once a
   const local = FederationCoordinator.select(undefined, {
     local: () => localEngine("owner", host), remote: () => { throw new Error("Unexpected remote access"); },
   });
-  const standalone = legacyClient(graph, false);
-  const embedded = legacyClient(graph, true);
+  const standalone = legacyClient(graph);
   const path = routed ? ["viewer", "gateway"] : ["viewer"];
   for (const [name, engine] of [
-    ["local", local], ["standalone", standalone.engine], ["embedded", embedded.engine], ["native", backend],
+    ["local", local], ["standalone", standalone.engine], ["native", backend],
   ] as const) {
     const request = { ...thread, name, expectedName: title };
     await expect(engine.renameThread(request)).resolves.toMatchObject(thread);
@@ -50,36 +48,33 @@ it.each([false, true])("applies the same conditional rename and publishes once a
     write.mockClear();
     emit.mockClear();
   }
-  expect(rename).toHaveBeenCalledTimes(8);
+  expect(rename).toHaveBeenCalledTimes(6);
   expect(legacy).not.toHaveBeenCalled();
   standalone.capabilities.length = 0;
   await expect(standalone.engine.renameThread({ ...thread, name: "no grant" })).rejects.toThrow();
   graph.last.pin.scopes = graph.last.server.receiveScopes & ~Pwf3GrantScope.SCOPE_THREAD_OPERATE;
   graph.last.server.refresh();
   const foreign = { ...thread, threadId: "foreign", name: "denied" };
-  await expect(embedded.engine.renameThread(foreign)).rejects.toThrow("Thread origin mismatch");
   await expect(backend.renameThread(foreign)).rejects.toMatchObject({ code: WireErrorCode.ERR_LINK_ORIGIN_FENCED });
   expect(write).not.toHaveBeenCalled();
   expect(emit).not.toHaveBeenCalled();
   expect(legacy).not.toHaveBeenCalled();
 });
 
-it.each(["viewer", "gateway"])("refuses an embedded rename on the viewer's own thread after the %s loses turn control", async peer => {
+it.each(["viewer", "gateway"])("refuses a native rename on the viewer's own thread after the %s loses turn control", async peer => {
   const graph = await network(true);
   const { owner, renameThread } = graph;
-  const embedded = legacyClient(graph, true);
   const viewer = [...owner.caps];
   owner.sourceCapabilities.set("viewer", viewer);
   expect(owner.engine.origins.get(thread.backend, thread.threadId)).toBe("viewer");
   renameThread.mockResolvedValue({ ...thread, renamedAt: 1 });
-  await embedded.engine.renameThread({ ...thread, name: "before" });
+  await graph.backend.renameThread({ ...thread, name: "before" });
   const granted = peer === "viewer" ? viewer : owner.caps;
   granted.splice(granted.indexOf("turn_control"), 1);
-  expect(embedded.capabilities).toContain("turn_control");
-  await expect(embedded.engine.renameThread({ ...thread, name: "after" })).rejects.toThrow("Rename is not permitted");
+  await expect(graph.backend.renameThread({ ...thread, name: "after" })).rejects.toThrow();
   expect(renameThread).toHaveBeenCalledOnce();
   // The standalone connection's own capability set remains authoritative.
-  await legacyClient(graph, false).engine.renameThread({ ...thread, name: "standalone" });
+  await legacyClient(graph).engine.renameThread({ ...thread, name: "standalone" });
   expect(renameThread).toHaveBeenCalledTimes(2);
 });
 
@@ -124,22 +119,11 @@ it("recovers the completed rename receipt after disconnect without repeating the
   expect(legacy).not.toHaveBeenCalled();
 });
 
-it("rejects a held embedded rename after its exact receiving session was replaced", async () => {
+it("rejects the old session before a rename can reach the owner", async () => {
   const graph = await network(false);
-  const { last, owner, renameThread } = graph;
-  const { router } = legacyClient(graph, true);
-  const held = Promise.withResolvers<FederationProtocolEnvelope>();
-  owner.receiveEnvelope.mockImplementationOnce(held.resolve);
-  last.transport.sendEnvelope({
-    kind: "request", id: "held", method: "backend.renameThread", protocolVersion: 1,
-    sourceInstanceId: "viewer", targetInstanceId: "owner", createdAt: Date.now(),
-    params: { ...thread, name: "old session" },
-  });
-  const envelope = await held.promise;
-  last.client.close();
-  last.server.close();
+  const pending = graph.backend.renameThread({ ...thread, name: "old session" });
+  graph.last.disconnect();
+  await expect(pending).rejects.toThrow();
   await graph.reconnect();
-  await expect(router.routeEnvelope({ sourcePeerId: "viewer", envelope }))
-    .resolves.toMatchObject({ status: "rejected", message: "Invalid request session" });
-  expect(renameThread).not.toHaveBeenCalled();
+  expect(graph.renameThread).not.toHaveBeenCalled();
 });

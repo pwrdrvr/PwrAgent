@@ -1,3 +1,7 @@
+import type {
+  ListThreadArtifactsRequest,
+  ListThreadArtifactsResponse,
+} from "@pwragent/shared/artifact-review";
 import type { PersonaDirectory, PersonaMutation } from "@pwragent/shared/persona-directory";
 import type { SetupProposal, SetupProposalDecision } from "@pwragent/shared/setup-proposal";
 import { describePwf3Thread, desktopNavigationReads, readCollection } from "./pwf3-collection";
@@ -169,7 +173,7 @@ import {
 } from "../shared/native-voice";
 import { USAGE_ACTIVITY_ANALYZE_CHANNEL } from "../shared/ipc";
 import {
-  FACTORY_ADMISSION_CHANNEL, FACTORY_AUTOPILOT_CHANNEL, FACTORY_DELIVERY_LOOP_CHANNEL, FACTORY_LINEAR_SCOPE_OPTIONS_CHANNEL, FACTORY_ATLASSIAN_SCOPE_OPTIONS_CHANNEL,
+  FACTORY_ADMISSION_CHANNEL, FACTORY_AUTOPILOT_CHANNEL, FACTORY_DELIVERY_LOOP_CHANNEL, FACTORY_FLEET_CHANNEL, FACTORY_LINEAR_SCOPE_OPTIONS_CHANNEL, FACTORY_ATLASSIAN_SCOPE_OPTIONS_CHANNEL,
   FACTORY_LANDING_CHANNEL, FACTORY_OPEN_THREAD_CHANNEL, FACTORY_READ_STAGE_HISTORY_CHANNEL,
   FACTORY_MERGE_PR_CHANNEL,
   FACTORY_LIST_SNOOZES_CHANNEL,
@@ -220,6 +224,7 @@ import {
   WINDOW_OPEN_THREAD_IN_MAIN_CHANNEL,
 } from "../shared/ipc";
 import { createUsageActivityFocusSubscription } from "./usage-activity-focus";
+import { signalNativeCopies } from "./native-copy-signal";
 import { createPlainTextPasteSubscription } from "./plain-text-paste";
 import { PASTE_WITHOUT_FORMATTING_CHANNEL } from "../shared/plain-text-paste";
 import type {
@@ -1051,6 +1056,7 @@ import type {
   ImageUploadNormalizationLogRequest,
 } from "../shared/image-normalization";
 import type { HotCpuFinalCaptureFailedEvent, HotCpuPostCapEvent, HotCpuProfileCapturedEvent, HotCpuRearmableCapture, RearmHotCpuProfileRequest } from "../shared/hot-cpu-profile";
+import type { MainProcessErrorEvent } from "../shared/main-process-error";
 import type { ManagedRuntimeProgress } from "../shared/managed-runtime-progress";
 import type { CodexUserUpdateState } from "../shared/codex-user-update";
 import type {
@@ -1308,6 +1314,7 @@ import {
   MARKDOWN_COPY_REVEAL_CHANNEL,
   MARKDOWN_COPY_SAVE_CHANNEL,
   MARKDOWN_FILE_READ_CHANNEL,
+  THREAD_ARTIFACTS_LIST_CHANNEL,
   PLAN_SAVE_TO_WORKSPACE_CHANNEL,
   HTML_PREVIEW_ASSETS_READ_CHANNEL,
   TRANSCRIPT_FILES_RESOLVE_CHANNEL,
@@ -1407,6 +1414,7 @@ import {
   FEDERATION_PAIRING_DEEP_LINK_CHANNEL,
   FEDERATION_CHECK_ROUTES_CHANNEL,
   FEDERATION_CLOUDFLARE_SETUP_CHANNEL,
+  FEDERATION_DIRECT_CONNECTIONS_CHANNEL,
   CODEX_ENVIRONMENT_SETUP_PROGRESS_CHANNEL,
   COMPOSER_DRAFT_CLEAR_CHANNEL,
   COMPOSER_DRAFT_LIST_CANDIDATES_CHANNEL,
@@ -1418,6 +1426,7 @@ import {
   HOT_CPU_FINAL_CAPTURE_FAILED_EVENT_CHANNEL,
   HOT_CPU_POST_CAP_EVENT_CHANNEL,
   HOT_CPU_PROFILE_CAPTURED_EVENT_CHANNEL,
+  MAIN_PROCESS_ERROR_EVENT_CHANNEL,
   HOT_CPU_PROFILE_REARM_CHANNEL,
   HOT_CPU_PROFILE_REARMABLE_CHANNEL,
   IMAGE_UPLOAD_FALLBACK_CHANNEL,
@@ -1717,6 +1726,8 @@ function recordPreloadLog(
 function isEnvEnabled(value: string | undefined): boolean {
   return ["1", "true", "yes", "on"].includes(value?.trim().toLowerCase() ?? "");
 }
+
+signalNativeCopies(window, ipcRenderer);
 
 const startupProfileEnabled =
   isEnvEnabled(process.env.PWRAGENT_STARTUP_PROFILE) ||
@@ -2141,6 +2152,13 @@ const desktopApi = Object.freeze({
       ipcRenderer.off(HOT_CPU_FINAL_CAPTURE_FAILED_EVENT_CHANNEL, listener);
     };
   },
+  onMainProcessError: (callback: (event: MainProcessErrorEvent) => void): (() => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, payload: MainProcessErrorEvent) => callback(payload);
+    ipcRenderer.on(MAIN_PROCESS_ERROR_EVENT_CHANNEL, listener);
+    return () => {
+      ipcRenderer.off(MAIN_PROCESS_ERROR_EVENT_CHANNEL, listener);
+    };
+  },
   onHotCpuPostCap: (callback: (event: HotCpuPostCapEvent) => void): (() => void) => {
     const listener = (_event: Electron.IpcRendererEvent, payload: HotCpuPostCapEvent) => callback(payload);
     ipcRenderer.on(HOT_CPU_POST_CAP_EVENT_CHANNEL, listener);
@@ -2466,6 +2484,10 @@ const desktopApi = Object.freeze({
     request: import("@pwragent/shared/contracts/federation-cloudflare").CloudflareSetupRequest,
   ): Promise<import("@pwragent/shared/contracts/federation-cloudflare").CloudflareSetupStatus> =>
     await ipcRenderer.invoke(FEDERATION_CLOUDFLARE_SETUP_CHANNEL, request),
+  configureFederationDirectConnections: async (
+    request: import("@pwragent/shared/contracts/federation-direct-connections").FederationDirectConnectionsRequest,
+  ): Promise<import("@pwragent/shared/contracts/federation-direct-connections").FederationDirectConnectionsStatus> =>
+    await ipcRenderer.invoke(FEDERATION_DIRECT_CONNECTIONS_CHANNEL, request),
   configureFederationTailscale: async (
     request: ConfigureFederationTailscaleRequest,
   ): Promise<ConfigureFederationTailscaleResponse> =>
@@ -3082,6 +3104,10 @@ const desktopApi = Object.freeze({
     request: ReadMarkdownFileRequest,
   ): Promise<ReadMarkdownFileResponse> =>
     await ipcRenderer.invoke(MARKDOWN_FILE_READ_CHANNEL, request),
+  listThreadArtifacts: async (
+    request: ListThreadArtifactsRequest,
+  ): Promise<ListThreadArtifactsResponse> =>
+    await ipcRenderer.invoke(THREAD_ARTIFACTS_LIST_CHANNEL, request),
   savePlanToWorkspace: async (
     request: SavePlanToWorkspaceRequest,
   ): Promise<SavePlanToWorkspaceResponse> =>
@@ -3321,6 +3347,10 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(FACTORY_ADMISSION_CHANNEL, request),
   factoryAutopilot: async <C extends FactoryAutopilotCommand>(request: C): Promise<FactoryAutopilotCommandResult<C>> =>
     await ipcRenderer.invoke(FACTORY_AUTOPILOT_CHANNEL, request),
+  factoryFleet: (
+    request: import("@pwragent/shared/factory-fleet").FactoryFleetCommand,
+  ): Promise<import("@pwragent/shared/factory-fleet").FactoryFleetCommandResult> =>
+    ipcRenderer.invoke(FACTORY_FLEET_CHANNEL, request),
   factoryDeliveryLoop: async (request: FactoryDeliveryLoopCommand): Promise<FactoryDeliveryLoopSnapshot> =>
     await ipcRenderer.invoke(FACTORY_DELIVERY_LOOP_CHANNEL, request),
   readFactoryLinearScopeOptions: async (teamKey?: string): Promise<FactoryLinearScopeOptions> =>

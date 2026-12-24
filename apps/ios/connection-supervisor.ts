@@ -8,13 +8,12 @@ export class RetrySchedule {
     this.liveSince ??= Date.now();
   }
 
-  failed(alternate: boolean) {
+  failed() {
     if (this.liveSince !== undefined && Date.now() - this.liveSince >= 10000) this.failures = 0;
     this.liveSince = undefined;
     const ceiling = Math.min(30000, 1000 * 2 ** Math.min(this.failures, 5));
-    const immediate = alternate && !this.failures;
     this.failures++;
-    return immediate ? 0 : Math.floor(ceiling * (1 + Math.random()) / 2);
+    return Math.floor(ceiling * (1 + Math.random()) / 2);
   }
 }
 

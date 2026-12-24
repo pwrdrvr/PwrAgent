@@ -1,5 +1,5 @@
 import AxeBuilder from "@axe-core/playwright";
-import { expect, test } from "@playwright/test";
+import { expect, test, type Locator } from "@playwright/test";
 import { runAxeAudit, wcagWithExtraRules } from "./axe-audit";
 import type { FaultInjectionKind, WorkbenchConfig } from "./ui-invariants-workbench-fixture";
 
@@ -24,6 +24,96 @@ const A11Y_EXTRA_RULES = [
 ];
 
 test.describe("Geometric & interaction UI invariants workbench", () => {
+  test("long effort and access labels fit their segments without clipping", async ({ page }) => {
+    await page.goto("/ui-invariants-workbench.html");
+    await page.waitForFunction(() => document.body.dataset.workbenchReady === "true");
+    for (const width of [650, 1440]) {
+      await page.setViewportSize({ width, height: 800 });
+      await page.evaluate(() => window.uiInvariantsWorkbench!.mount({
+        theme: "dark", composerMode: "launchpad", daybreakCatalog: true, sidebarHidden: true,
+      }));
+      const pill = page.getByTestId("composer-model-settings");
+      for (const trigger of [pill, page.locator(".access-picker__trigger")]) {
+        await trigger.click();
+        const ticks = page.locator(".stepped-bar__tick:visible");
+        await expect(ticks.first()).toBeVisible();
+        // Substitute translated display text without changing the provider's values.
+        const label = trigger === pill ? "Außergewöhnlich" : "Standardeinstellungen der Anwendung";
+        await ticks.evaluateAll(async (nodes, longLabel) => {
+          nodes.forEach((node, i) => { node.textContent = i % 2 ? "Très élevé" : longLabel; });
+          await document.fonts.ready;
+          await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+        }, label);
+        expect(await ticks.count()).toBeGreaterThan(1);
+        const clipped = await ticks.evaluateAll((nodes) => nodes
+          .filter((node) => !node.clientWidth || !node.clientHeight
+            || node.scrollWidth > node.clientWidth + 1 || node.scrollHeight > node.clientHeight + 1)
+          .map((node) => node.textContent));
+        expect(clipped, `clipped level labels at ${width}px`).toEqual([]);
+        if (trigger === pill) {
+          await ticks.nth(3).click();
+          await expect(pill).toHaveAttribute("data-effort", "xhigh");
+        }
+        await page.keyboard.press("Escape");
+      }
+    }
+  });
+
+  test("each Astra effort label selects the same level as its segment", async ({ page }) => {
+    await page.goto("/ui-invariants-workbench.html");
+    await page.waitForFunction(() => document.body.dataset.workbenchReady === "true");
+    await page.evaluate(() => window.uiInvariantsWorkbench!.mount({
+      theme: "dark", composerMode: "launchpad", daybreakCatalog: true, sidebarHidden: true,
+    }));
+    const pill = page.getByTestId("composer-model-settings");
+    await pill.click();
+    const bar = page.getByTestId("composer-model-settings-panel").locator(".model-settings__effort-bar");
+    await page.evaluate(() => document.fonts.ready.then(() => undefined));
+    const labels = await bar.locator(".stepped-bar__tick").allTextContents();
+    expect(labels).toEqual(["low", "medium", "high", "xhigh", "max", "ultra"]);
+    for (const label of labels) {
+      await bar.getByText(label, { exact: true }).click();
+      await expect(pill).toHaveAttribute("data-effort", label);
+      await expect(bar.getByRole("slider")).toHaveAttribute("aria-valuetext", label);
+    }
+  });
+
+  test("a remote mouse-up keeps the previewed effort and requests confirmation for Full Access", async ({ page }) => {
+    await page.goto("/ui-invariants-workbench.html");
+    await page.waitForFunction(() => document.body.dataset.workbenchReady === "true");
+    await page.evaluate(() => window.uiInvariantsWorkbench!.mount({
+      theme: "dark", composerMode: "launchpad", daybreakCatalog: true, sidebarHidden: true,
+    }));
+    const pill = page.getByTestId("composer-model-settings");
+    await pill.click();
+    const bar = page.getByTestId("composer-model-settings-panel").locator(".model-settings__effort-bar");
+    await bar.locator('[data-effort="low"]').click();
+    await expect(pill).toHaveAttribute("data-effort", "low");
+    // Deliver a release at the origin without dragging there. Let Chromium
+    // handle pointer capture and retarget the release to the slider.
+    const cdp = await page.context().newCDPSession(page);
+    const remoteClick = async (stop: Locator, preview: string) => {
+      await expect(stop).toBeVisible();
+      const box = (await stop.boundingBox())!;
+      await cdp.send("Input.dispatchMouseEvent", {
+        type: "mousePressed", button: "left", buttons: 1, clickCount: 1,
+        x: box.x + box.width / 2, y: box.y + box.height / 2,
+      });
+      await expect(page.locator(".stepped-bar__tick.is-on")).toHaveText(preview);
+      await cdp.send("Input.dispatchMouseEvent", {
+        type: "mouseReleased", button: "left", buttons: 0, clickCount: 1, x: 0, y: 0,
+      });
+    };
+    await remoteClick(bar.locator('[data-effort="high"]'), "high");
+    await expect(pill).toHaveAttribute("data-effort", "high");
+    await page.keyboard.press("Escape");
+    const access = page.locator(".access-picker__trigger");
+    await access.click();
+    await remoteClick(page.locator('[data-access="full-access"]'), "Full");
+    await expect(page.getByRole("button", { name: "Allow Full Access" })).toBeVisible();
+    await expect(access).toHaveAttribute("data-value", "default");
+  });
+
   test("Daybreak keeps eligible older models reachable and makes a change to Standard reversible", async ({ page }) => {
     await page.goto("/ui-invariants-workbench.html");
     await page.waitForFunction(() => document.body.dataset.workbenchReady === "true");

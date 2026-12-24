@@ -89,6 +89,7 @@ const mocks = vi.hoisted(() => {
           kind: string;
           peerId: string;
           params: Record<string, unknown>;
+          reattached?: true;
         }) => void)
       | undefined,
   };
@@ -1190,6 +1191,25 @@ describe("integrated terminal IPC federation branch", () => {
     expect(firstResponse.sessionId).toBe("remote-session");
     expect(secondResponse.sessionId).toBe("remote-session");
     expect(mocks.remotePtyOpen).toHaveBeenCalledTimes(1);
+  });
+
+  it("repaints from its own reattach only when that is ahead of the pane", async () => {
+    const sender = fakeWebContents(7);
+    mocks.federationWindowIds.add(7);
+    mocks.federationTargets.set(7, { scope: "remote", instanceId: "peer-a" });
+    await invoke(INTEGRATED_TERMINAL_CREATE_CHANNEL, sender, { threadKey: "codex:remote-thread", cols: 80, rows: 24 });
+    const reattached = (seq: number) => mocks.remotePtyEventListener!({
+      kind: "output", peerId: "peer-a", reattached: true,
+      params: { sessionId: "remote-session", seq, dataBase64: "",
+        snapshot: { data: "screen " + seq, seq, timestamp: 1, cols: 80, rows: 24, truncated: false } },
+    });
+    const painted = () => (sender.send as ReturnType<typeof vi.fn>).mock.calls
+      .filter(([channel]) => channel === "integrated-terminal:output")
+      .map(([, payload]) => (payload as { snapshot: { data: string } }).snapshot.data);
+    reattached(2);
+    reattached(2);
+    reattached(1);
+    expect(painted()).toEqual(["screen 2"]);
   });
 
   it("surfaces a stream sequence gap instead of silently repairing it", async () => {

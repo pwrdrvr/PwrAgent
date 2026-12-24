@@ -171,7 +171,7 @@ export function useThreadSkills(params: {
   }, [commitState, grokThreadKey]);
 
   const loadTarget = useCallback(
-    async (options: { force?: boolean; replacePending?: boolean; commandsOnly?: boolean; includeCommands?: boolean } = {}): Promise<void> => {
+    async (options: { force?: boolean; refresh?: boolean; replacePending?: boolean; commandsOnly?: boolean; includeCommands?: boolean } = {}): Promise<void> => {
       if (!skillTarget) {
         return;
       }
@@ -193,8 +193,11 @@ export function useThreadSkills(params: {
       // An empty slash response can be a timed-out or cooling-down owner
       // probe. Reopening the picker should ask again after the owner recovers.
       const needsCommands = options.commandsOnly || (skillTarget.backend === "acp:grok" && options.includeCommands);
-      const hasCachedResult = currentState?.response && (!needsCommands
-        || currentState.response.data.some(({ commands }) => commands?.length));
+      // Claude's owner answers without skills when its probe fails (older
+      // owners without saying so), so only a list with skills settles.
+      const hasCachedResult = currentState?.response
+        && (!needsCommands || currentState.response.data.some(({ commands }) => commands?.length))
+        && (skillTarget.backend !== "claude" || currentState.response.data.some(({ skills }) => skills.length > 0));
       const upgradeLookup = needsCommands && currentState?.pendingSkillsOnly;
       if ((currentState?.loading && !options.replacePending && !upgradeLookup) || (!options.force && hasCachedResult)) {
         return;
@@ -220,6 +223,9 @@ export function useThreadSkills(params: {
         const response = await desktopApi.listSkills({
           backend: skillTarget.backend,
           ...(skillTarget.backend === "acp:grok" && options.force ? { refresh: true } : {}),
+          // Skips the owner's wait after a failed probe. A reload that a
+          // `skills/changed` event forces keeps that wait.
+          ...(skillTarget.backend === "claude" && options.refresh ? { refresh: true } : {}),
           // A draft's slash-command fallback may start a provider session to
           // discover commands. The dollar picker only needs the list extension.
           ...(skillsOnly ? { catalog: "skills" } : {}),
@@ -241,7 +247,9 @@ export function useThreadSkills(params: {
         commitState((current) => ({
           ...current,
           [key]: {
-            error: skillTarget.backend === "acp:grok" ? response.data.find((entry) => entry.errors?.length)?.errors?.[0] : undefined,
+            error: skillTarget.backend === "acp:grok" || skillTarget.backend === "claude"
+              ? response.data.find((entry) => entry.errors?.length)?.errors?.[0]
+              : undefined,
             loadedAt: now(),
             loading: false,
             response,
@@ -368,7 +376,7 @@ export function useThreadSkills(params: {
     const stale = (skillTarget?.backend === "codex" || separateCommands)
       && (age === undefined || age >= SKILL_CATALOG_FRESH_MS || age < 0);
     await Promise.all([
-      loadTarget({ force: options?.force || stale, includeCommands: options?.includeCommands }),
+      loadTarget({ force: options?.force || stale, refresh: options?.force, includeCommands: options?.includeCommands }),
       separateCommands && options?.includeCommands
         ? loadTarget({ force: options.force, commandsOnly: true })
         : undefined,

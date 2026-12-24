@@ -612,7 +612,7 @@ export class GitWorkspaceHandoffService {
         targetPath = candidates[0].path;
       } else if (params.sourceWorkMode === "worktree") {
         targetPath = await computeWorktreePath({
-          backend: params.backend, repoRoot: repositoryPath,
+          repoRoot: repositoryPath,
           storage: await this.resolveStorage(), worktreeFolder: await this.resolveWorktreeFolder(),
           homeDir: this.homeDir, timestamp: params.now,
         });
@@ -767,7 +767,6 @@ export class GitWorkspaceHandoffService {
 
     const storage = await this.resolveStorage();
     const targetPath = await computeWorktreePath({
-      backend: context.backend,
       repoRoot: context.repositoryPath,
       storage,
       worktreeFolder: await this.resolveWorktreeFolder(),
@@ -846,7 +845,6 @@ export class GitWorkspaceHandoffService {
 
     const storage = await this.resolveStorage();
     const targetPath = await computeWorktreePath({
-      backend: context.backend,
       repoRoot: context.repositoryPath,
       storage,
       worktreeFolder: await this.resolveWorktreeFolder(),
@@ -905,7 +903,6 @@ export class GitWorkspaceHandoffService {
     const baseSha = context.headSha;
     const storage = await this.resolveStorage();
     const targetPath = await computeWorktreePath({
-      backend: context.backend,
       repoRoot: context.repositoryPath,
       storage,
       worktreeFolder: await this.resolveWorktreeFolder(),
@@ -1041,7 +1038,6 @@ export class GitWorkspaceHandoffService {
     }
 
     const targetPath = await computeWorktreePath({
-      backend: context.backend,
       repoRoot: context.repositoryPath,
       storage: await this.resolveStorage(),
       worktreeFolder: await this.resolveWorktreeFolder(),
@@ -1119,7 +1115,6 @@ export class GitWorkspaceHandoffService {
       throw new Error(`The previous worktree has uncommitted changes, so it cannot switch to ${leave}. Leave it on Detached HEAD, or commit or stash them there first.`);
     }
     const targetPath = await computeWorktreePath({
-      backend: context.backend,
       repoRoot: context.repositoryPath,
       storage: await this.resolveStorage(),
       worktreeFolder: await this.resolveWorktreeFolder(),

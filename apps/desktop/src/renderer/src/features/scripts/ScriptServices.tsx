@@ -72,7 +72,8 @@ export function Services({ api, actor, owner, detail, scope, access, policy, loc
       : !data && <p role="status">Reading services…</p>}
     {data?.op === "error" && <p role="alert">{data.message}</p>}
     {error && <p role="alert">{error}</p>}
-    {data?.op !== "error" && result && <section className="sw-notice" role="status">
+    {/* The only copy of a new token. A list that fails to reload hides it only on a refusal. */}
+    {!(data?.op === "error" && data.code === "denied") && result && <section className="sw-notice" role="status">
       {"token" in result ? <>
         <strong>Save this bearer token now. It appears only once.</strong>
         <code>{result.api.url}</code><code>{result.token}</code>

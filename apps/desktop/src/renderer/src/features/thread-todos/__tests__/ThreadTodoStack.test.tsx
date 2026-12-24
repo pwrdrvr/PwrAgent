@@ -463,8 +463,13 @@ describe("ThreadTodoStack", () => {
     );
 
     fireEvent.click(screen.getByRole("button", { name: "Handoff options" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Do it here" }));
-    expect(onDoHere).toHaveBeenCalledWith(handoff, undefined);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("menuitem", { name: "Do it here" }));
+    });
+    expect(onDoHere).toHaveBeenCalledWith(handoff, undefined, { onBegin: expect.any(Function) });
+    // This fixture never resolves the card, so closing its row returns it.
+    expect(screen.getByText("Sent")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /^Close: / }));
 
     // The peer is the card's Machine now, not a submenu of the split.
     fireEvent.click(screen.getByRole("button", { name: "Handoff options" }));
@@ -531,8 +536,32 @@ describe("ThreadTodoStack", () => {
     await act(async () => {
       fireEvent.click(screen.getByRole("menuitem", { name: "Do it here" }));
     });
-    expect(onDoHere).toHaveBeenCalledWith(handoff, undefined);
+    expect(onDoHere).toHaveBeenCalledWith(handoff, undefined, { onBegin: expect.any(Function) });
     expect(screen.getByRole("status").textContent).toContain("The composer is busy.");
+  });
+
+  it("moves on to the next card while Do it here sends", async () => {
+    const cards = ["First task", "Second task"].map((title, index) => todo({
+      id: `here-${index}`, kind: "handoff", title, action: { type: "start_thread", prompt: title },
+    }));
+    let accept!: (sent: boolean) => void;
+    const onDoHere = vi.fn((_todo: ThreadTodo, _options: unknown, hooks?: { onBegin?: () => void }) => {
+      hooks?.onBegin?.();
+      return new Promise<boolean>((resolve) => { accept = resolve; });
+    });
+    render(
+      <ThreadTodoStack threadKey="codex:thread-a" todos={cards} view={createView(cards)} onStartReview={vi.fn()} onDoHere={onDoHere} />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Handoff options" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Do it here" }));
+    const tray = screen.getByRole("region", { name: "Started to-dos" });
+    expect(within(tray).getByText("First task")).toBeTruthy();
+    expect(within(tray).getByText("Sending…")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Second task" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Start thread" })).toBeTruthy();
+    await act(async () => accept(true));
+    expect(within(tray).getByText("Sent")).toBeTruthy();
   });
 
   it("copies the handoff prompt", async () => {
@@ -727,6 +756,23 @@ describe("thread to-do checklists", () => {
       fireEvent.click(screen.getByRole("button", { name: "Done" }));
     });
     expect(view.resolve).toHaveBeenCalledWith(card, "done", undefined, undefined);
+  });
+
+  it("says in the panel when Do it here is refused, and clears it on the next send", async () => {
+    const card = todo({ id: "here", threadId: "thread-a", kind: "handoff",
+      action: { type: "start_thread", prompt: "Implement it" } });
+    const onDoHere = vi.fn(async () => false);
+    render(<ThreadTodosPanel view={createView([card])} threadKey={threadTodoThreadKey(card)}
+      onStartReview={vi.fn()} onDoHere={onDoHere} />);
+    const send = async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Handoff options" }));
+      await act(async () => { fireEvent.click(screen.getByRole("menuitem", { name: "Do it here" })); });
+    };
+    await send();
+    expect(screen.getByRole("alert").textContent).toContain("The message was not sent.");
+    onDoHere.mockResolvedValueOnce(true);
+    await send();
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("reports a failed resolved-queue read", async () => {
@@ -2047,5 +2093,61 @@ describe("ThreadTodosPanel group disclosure", () => {
       </PullRequestLinkProvider>,
     );
     expect(screen.getByText("Adding to merge train…")).toBeTruthy();
+  });
+
+  it("hides merge action and clears confirmation when the live PR is already merged or closed", () => {
+    const prUrl = "https://github.com/pwrdrvr/riser/pull/42";
+    const card = todo({
+      id: "gh-terminal",
+      threadId: "thread-gh",
+      kind: "merge",
+      action: { type: "merge_pull_request", pullRequest: prUrl },
+    });
+    const threadWithPr = (overrides: Partial<PrSummary>): NavigationThreadSummary => ({
+      backend: "codex",
+      threadId: "thread-gh",
+      title: "GitHub PR",
+      prs: [{
+        provider: "github.com",
+        org: "pwrdrvr",
+        repo: "riser",
+        number: 42,
+        url: prUrl,
+        baseRefName: "main",
+        state: "passing",
+        checkState: "passing",
+        lifecycleState: "open",
+        reviewState: "ready_for_review",
+        mergeState: "mergeable",
+        ...overrides,
+      }],
+    } as unknown as NavigationThreadSummary);
+
+    const view = createView([card]);
+    const { rerender } = render(
+      <PullRequestLinkProvider threads={[threadWithPr({ lifecycleState: "open" })]}>
+        <ThreadTodoStack threadKey="codex:thread-gh" todos={[card]} view={view} onStartReview={vi.fn()} />
+      </PullRequestLinkProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Squash merge" }));
+    expect(screen.getByText(/Squash merge this pull request\?/)).toBeTruthy();
+
+    rerender(
+      <PullRequestLinkProvider threads={[threadWithPr({ lifecycleState: "merged" })]}>
+        <ThreadTodoStack threadKey="codex:thread-gh" todos={[card]} view={view} onStartReview={vi.fn()} />
+      </PullRequestLinkProvider>,
+    );
+    expect(screen.getByText("Pull request already merged")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Squash merge" })).toBeNull();
+    expect(screen.queryByText(/Squash merge this pull request\?/)).toBeNull();
+
+    rerender(
+      <PullRequestLinkProvider threads={[threadWithPr({ lifecycleState: "closed" })]}>
+        <ThreadTodoStack threadKey="codex:thread-gh" todos={[card]} view={view} onStartReview={vi.fn()} />
+      </PullRequestLinkProvider>,
+    );
+    expect(screen.getByText("Pull request closed")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Squash merge" })).toBeNull();
   });
 });

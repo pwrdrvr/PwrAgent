@@ -21,6 +21,8 @@ export interface OwnerContext extends CommandCaller {
   readonly route?: readonly string[];
   readonly operation?: OwnerOperationContext;
   readonly threadAuthority?: ThreadAuthority;
+  /** Recheck the admitted request just before a deferred owner effect. */
+  recheck?: () => void;
   currentAccess?(): {
     caps: readonly FederationCapability[];
     grants: bigint;
@@ -65,6 +67,7 @@ export const queryHandlers: QueryHandlers = {
   "usage.analysis": (s, r, c) => s.usageAnalysis(r.selector, c),
   "output.inspect": (s, r, c) => s.outputInspect(r.selector, c),
   "tools.history": (s, r, c) => s.toolsHistory(r.selector, c),
+  "queue.lookup": (s, r, c) => s.queueLookup(r.selector, c),
   "turn.active": (s, r, c) => s.turnActive(r.selector, c),
   "rewind.preview": (s, r, c) => s.rewindPreview(r.selector, c),
   "mcp.connections": (s, r, c) => s.mcpConnections(r.selector, c),
@@ -89,6 +92,7 @@ export const queryHandlers: QueryHandlers = {
   "pty.state": (s, r, c) => s.ptyState(r.selector, c),
   "pty.list": (s, r, c) => s.ptyList(r.selector, c),
   "pty.snapshot": (s, r, c) => s.ptySnapshot(r.selector, c),
+  "tcp.servers": (s, r, c) => s.tcpServers(r.selector, c),
   "tcp.services": (s, r, c) => s.tcpServices(r.selector, c),
   "messaging.pdf": (s, r, c) => s.messagingPdf(r.selector, c),
   "messaging.platforms": (s, r, c) => s.messagingPlatforms(r.selector, c),
@@ -132,6 +136,11 @@ export const queryHandlers: QueryHandlers = {
   "research.listMathosSwarms": (s, r, c) => s.researchListMathosSwarms(r.selector, c),
   "checkout.discovery": (s, r, c) => s.checkoutDiscovery(r.selector, c),
   "checkout.status": (s, r, c) => s.checkoutStatus(r.selector, c),
+  "owner.watch": (s, r, c) => s.ownerWatch(r.selector, c),
+  "todo.cards": (s, r, c) => s.todoCards(r.selector, c),
+  "operator.queue": (s, r, c) => s.operatorQueue(r.selector, c),
+  "research.records": (s, r, c) => s.researchRecords(r.selector, c),
+  "notifications.inbox": (s, r, c) => s.notificationsInbox(r.selector, c),
 };
 
 export const commandHandlers: CommandHandlers = {
@@ -236,6 +245,12 @@ export const commandHandlers: CommandHandlers = {
   "pty.detach": (s, r, c, w) => s.ptyDetach(r.target, r.typedInput, c, w),
   "pty.reattach": (s, r, c, w) => s.ptyReattach(r.target, r.typedInput, c, w),
   "pty.close": (s, r, c, w) => s.ptyClose(r.target, r.typedInput, c, w),
+  "tcp.stopServer": (s, r, c, w) => s.tcpStopServer(r.target, r.typedInput, c, w),
+  "todo.change": (s, r, c, w) => s.todoChange(r.target, r.typedInput, c, w),
+  "operator.respond": (s, r, c, w) => s.operatorRespond(r.target, r.typedInput, c, w),
+  "research.apply": (s, r, c, w) => s.researchApply(r.target, r.typedInput, c, w),
+  "notifications.change": (s, r, c, w) => s.notificationsChange(r.target, r.typedInput, c, w),
+  "tcp.declareLink": (s, r, c, w) => s.tcpDeclareLink(r.target, r.typedInput, c, w),
   "tcp.lease": (s, r, c, w) => s.tcpLease(r.target, r.typedInput, c, w),
   "tcp.renew": (s, r, c, w) => s.tcpRenew(r.target, r.typedInput, c, w),
   "tcp.release": (s, r, c, w) => s.tcpRelease(r.target, r.typedInput, c, w),

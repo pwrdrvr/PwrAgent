@@ -1280,6 +1280,64 @@ describe("resource_checkout_acquire (blocking Code Mode checkout)", () => {
     }
   });
 
+  it("automatically registers a wake continuation when resource_checkout_acquire ends its default block queued", async () => {
+    const { service, close } = openRealService(8);
+    const registered: Array<{ resourceId: string; key: string; continuation: string }> = [];
+    const handle = createResourceCheckoutToolHandler(
+      service,
+      async (_ctx, resourceId, key, continuation) => {
+        registered.push({ resourceId, key, continuation });
+      },
+    );
+    const subscribed = Promise.withResolvers<void>();
+    const subscribe = service.subscribe.bind(service);
+    vi.spyOn(service, "subscribe").mockImplementation((listener) => {
+      subscribed.resolve();
+      return subscribe(listener);
+    });
+    try {
+      await handle("resource_checkout_acquire", {
+        ...acquireArgs, units: 8, expectedDurationMs: 4 * 3_600_000,
+      }, holder);
+      vi.useFakeTimers({ toFake: ["performance"] });
+      const pending = handle("resource_checkout_acquire", {
+        ...acquireArgs, units: 4, idempotencyKey: "acquire-auto-wake",
+        expectedDurationMs: 60_000, continuation: "Run verify-routing.sh once granted.",
+      }, caller);
+      await subscribed.promise;
+      vi.advanceTimersByTime(30 * 60_000);
+      await handle("resource_checkout_action", {
+        action: {
+          kind: "request", resourceId: service.localMachineResourceId(), idempotencyKey: "bystander-auto-wake",
+          purpose: "Bystander", expectedDurationMs: 60_000, units: 1,
+        },
+      }, { ...caller, threadId: "bystander" });
+
+      expect(await pending).toMatchObject({
+        outcome: "queued",
+        idempotencyKey: "acquire-auto-wake",
+        position: 1,
+        continuationRegistered: true,
+        next: expect.stringMatching(/automatic wake continuation is registered/i),
+      });
+      expect(registered).toEqual([
+        {
+          resourceId: service.localMachineResourceId(),
+          key: "bystander-auto-wake",
+          continuation: expect.stringContaining("Bystander"),
+        },
+        {
+          resourceId: service.localMachineResourceId(),
+          key: "acquire-auto-wake",
+          continuation: "Run verify-routing.sh once granted.",
+        },
+      ]);
+    } finally {
+      vi.useRealTimers();
+      await close();
+    }
+  });
+
   /**
    * Scaling: every blocked acquire re-read its status, a SQLite transaction
    * that parses the whole pool record, every 500ms whether or not anything

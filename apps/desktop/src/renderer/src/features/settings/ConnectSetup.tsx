@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode, type Ref } from "react";
 import { QRCodeSVG } from "qrcode.react";
-import type { CloudflareSetupRequest, CloudflareSetupStatus } from "@pwragent/shared/contracts/federation-cloudflare";
+import type { CloudflareSetupRequest, CloudflareSetupStatus, ConnectOmission } from "@pwragent/shared/contracts/federation-cloudflare";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { PendingSpinner } from "../../components/PendingSpinner";
 import { SettingsCopyButton } from "./SettingsCopyValue";
@@ -48,6 +48,14 @@ const stops: Record<Stop, { access: Node; failed: Step; message: string }> = {
     access: ["fail", "Values not returned"], failed: "read",
     message: "Cloudflare answered without the Access values. Repair again; if this repeats, run Audit Cloudflare settings under Cloudflare Access for details.",
   },
+  checks: {
+    access: ["fail", "Checks failed"], failed: "read",
+    message: "Some Cloudflare Access checks failed, so the iPhone route stays closed. Fix the failed checks listed for this gateway, then repair again.",
+  },
+  renewal: {
+    access: ["fail", "Token not renewed"], failed: "read",
+    message: "Cloudflare didn’t extend the gateway’s service token. In Cloudflare Zero Trust, open Service credentials and refresh the token ending in “Endpoint validator”, then choose Retry Connect.",
+  },
 };
 
 const glyphs = {
@@ -62,6 +70,29 @@ const badges: Partial<Record<Tone, ReactNode>> = {
   fail: <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17" /></svg>,
 };
 
+// Only this pane names these computers. An iPhone is never told that a
+// computer it cannot see exists.
+const omissions: [ConnectOmission, string][] = [
+  ["protocol", "Uses the legacy Federation protocol. Turn on “Use Federation protocol v3” in Settings → Federation on both computers."],
+  ["update", "Update PwrAgent on it."],
+  ["relayed", "Connected through another gateway. Connect it directly to this computer, or pair the iPhone with that gateway."],
+  ["access", "Peer access does not cover threads. Set Peer access to Full in Settings → Federation on both computers."],
+  ["read-only", "Listed, but its threads do not open. Update PwrAgent on it."],
+];
+
+function Omitted({ computers }: { computers: NonNullable<NonNullable<CloudflareSetupStatus["connect"]>["omitted"]> }) {
+  const listed = computers.every(({ reason }) => reason === "read-only");
+  return <div className="connect-grants" role="group" aria-label="Computers missing from iPhones">
+    <strong>{listed ? "Some threads do not open on your iPhone" : "Missing from your iPhone"}</strong>
+    <ul>
+      {omissions.map(([reason, remedy]) => {
+        const names = computers.filter(item => item.reason === reason).map(({ label }) => label);
+        return names.length ? <li key={reason}><strong>{names.join(", ")}</strong> · {remedy}</li> : null;
+      })}
+    </ul>
+  </div>;
+}
+
 function RouteNode({ glyph, label, node: [tone, note] }: { glyph: ReactNode; label: string; node: Node }) {
   return <div className={`connect-route__node connect-route__node--${tone}`}>
     <span className="connect-route__tile">
@@ -74,12 +105,14 @@ function RouteNode({ glyph, label, node: [tone, note] }: { glyph: ReactNode; lab
   </div>;
 }
 
-export function ConnectSetup({ api, enabled = true, checking = false, repair = false, canRepair = false, showToken, onRepaired, pairRef }: {
+export function ConnectSetup({ api, enabled = true, checking = false, repair = false, renewBy, canRepair = false, showToken, onRepaired, pairRef }: {
   api?: DesktopApi;
   enabled?: boolean;
   checking?: boolean;
   /** The saved sign-in gateway lacks the values Connect checks phones against. */
   repair?: boolean;
+  /** Saved expiry of the gateway’s own Cloudflare token, once it is due for renewal. */
+  renewBy?: string;
   canRepair?: boolean;
   showToken?: () => void;
   onRepaired?: () => void;
@@ -193,16 +226,17 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
     void configure?.({ action: "cancel-authorization" }).catch(() => undefined);
   };
 
+  const expired = status?.readiness?.kind === "validator-expired";
   useImperativeHandle(pairRef, () => () => {
-    if (enabled) void run({ action: repair ? "connect-repair" : "connect-gateway" }, true);
-  }, [enabled, repair, run]);
+    if (enabled) void run({ action: repair || expired ? "connect-repair" : "connect-gateway" }, true);
+  }, [enabled, repair, expired, run]);
 
   const button = (label: string, request: Request, primary = false) => (
     <button type="button" className={primary ? "button button--primary" : "button button--secondary"}
-      disabled={!configure || !status || !!busy || (request.action === "connect-forward" && request.enabled && !enabled)}
+      disabled={!configure || !status || !!busy}
       aria-busy={busy === request.action || undefined} onClick={() => void run(request)}>{label}</button>
   );
-  const invite = enabled || status?.invite?.routed ? status?.invite : undefined;
+  const invite = enabled ? status?.invite : undefined;
   const candidate = invite?.candidate;
   const readiness = status?.readiness?.kind;
   const qr = useRef<HTMLDivElement>(null);
@@ -210,7 +244,7 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
   // Only focus it once, so a recheck never takes focus back from Cancel.
   const focusedNonce = useRef<string | undefined>(undefined);
   const qrNonce = candidate ? undefined : invite?.nonce;
-  const checkingQr = checking && status?.invite && !status.invite.routed && !status.invite.candidate;
+  const checkingQr = checking && status?.invite && !status.invite.candidate;
   useEffect(() => {
     const node = qr.current;
     if (!node || !qrNonce || focusedNonce.current === qrNonce) return;
@@ -222,33 +256,33 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
     node.scrollIntoView?.({ block: "center", inline: "nearest" });
   }, [qrNonce]);
   const repairing = busy === "connect-repair";
-  const showRepair = !status?.viaOnly && available && ((repair && !repaired) || readiness === "verification-metadata" || !!stopped || repairing);
+  const showRepair = available && ((repair && !repaired) || readiness === "verification-metadata" || expired || !!stopped || repairing);
   if (!enabled && !showRepair && !status?.linked) {
     if (repair) return <p role="status">Repair and pair iPhone appears here once the gateway checks pass.</p>;
     // Unlinking a legacy tunnel leaves the DNS record and tunnel to remove.
-    return <>{status?.detail && <p role="status">{status.detail}</p>}
-      {status && <div className="settings-button-row">
-        {button("Offer this computer through trusted gateways", { action: "connect-owner" })}
-      </div>}</>;
+    return status?.detail ? <p role="status">{status.detail}</p> : null;
   }
+  // Renewing only extends a token. The saved Access values are complete.
+  const renewing = !repair && (expired || !!renewBy);
   const stop = stopped && stops[stopped];
   // A step the repair passed without stopping to show it was not needed.
   const current = repairing ? step : stop?.failed;
   const position = current ? steps.findIndex(([id]) => id === current) : -1;
   const route: Record<"phone" | "access" | "mac", Node> = repairing && step === "check"
-    ? { phone: ["active", "Checking…"], access: ["ok", "Signed in"], mac: ["ok", "Values saved"] }
+    ? { phone: ["active", "Checking…"], access: ["ok", "Signed in"], mac: ["ok", renewing ? "Token renewed" : "Values saved"] }
     : {
-      phone: ["dim", "Not paired"],
+      phone: status?.devices?.length ? ["idle", "Paired"] : ["dim", "Not paired"],
       access: stop ? stop.access
         : repairing && step === "sign-in" ? ["active", "Finish in your browser…"]
         : repairing && step === "read" ? ["ok", "Signed in"]
         : ["idle", "Checks each sign-in"],
-      mac: repairing && step === "read" ? ["active", "Saving values…"] : ["warn", "Access values missing"],
+      mac: repairing && step === "read" ? ["active", renewing ? "Renewing token…" : "Saving values…"]
+        : ["warn", renewing ? "Gateway token expired" : "Access values missing"],
     };
   const repairButton = (label: string, primary: boolean, reauthorize = false) => <button type="button"
     className={primary ? "button button--primary" : "button button--secondary"}
     disabled={!configure || !status || !!busy}
-    onClick={() => void run(reauthorize ? { action: "connect-repair", reauthorize } : { action: "connect-repair" }, true)}>{label}</button>;
+    onClick={() => void run(reauthorize ? { action: "connect-repair", reauthorize } : { action: "connect-repair" }, !renewing || !status?.devices?.length)}>{label}</button>;
   const repairView = showRepair && <div className="connect-repair">
     <div className="connect-route" role="group" aria-label="iPhone route">
       <RouteNode glyph={glyphs.phone} label="iPhone" node={route.phone} />
@@ -263,20 +297,22 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
       {steps.map(([id, title, note], index) => {
         const state = index < position ? "done" : index > position ? "pending" : repairing ? "current" : "failed";
         const skipped = state === "done" && !reached.has(id);
+        const renews = renewing && id === "read";
         return <li key={id} className={`connect-repair__step connect-repair__step--${state}`}
           aria-current={state === "current" ? "step" : undefined}>
           <span className="connect-repair__dot">
             {state === "current" ? <PendingSpinner pairing="paired" size="sm" />
               : state === "done" ? badges.ok : state === "failed" ? badges.fail : index + 1}
           </span>
-          <span>{title}<small>{skipped ? "Not needed" : note}</small></span>
+          <span>{renews ? "Renew gateway token" : title}
+            <small>{skipped ? "Not needed" : renews ? "Keeps every pairing" : note}</small></span>
           {state === "current" && id !== "check" && <button type="button" className="button button--ghost"
             onClick={cancelRepair}>Cancel</button>}
         </li>;
       })}
     </ol>}
     {!repairing && <div className="settings-button-row">
-      {!stop && repairButton("Repair and pair iPhone", true)}
+      {!stop && repairButton(renewing ? "Renew and reconnect" : "Repair and pair iPhone", true)}
       {stopped === "account-token" && <button type="button" className="button button--primary"
         onClick={showToken ?? (() => open({ action: "account-token-link", gate: "oauth" }))}>Connect with an account token</button>}
       {stopped === "refused" && repairButton("Sign in with Cloudflare instead", true, true)}
@@ -294,31 +330,25 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
         <div className="settings-button-row">
           <button type="button" className="button button--primary" disabled={!configure || !status || !!busy}
             onClick={() => void run({ action: "connect-gateway" }, true)}>Pair iPhone</button>
-          {button("Offer this computer through trusted gateways", { action: "connect-owner" })}
         </div>
       </> : <>
-        <p>End-to-end encrypted · {status.viaOnly ? "Through a paired gateway" : status.hostname}</p>
-        {(status.state === "online" || status.share) && <>
-          {status.state !== "online" && <p>Direct access is unavailable. Pairing through trusted gateways is still available.</p>}
-          <p>Offering shares this computer’s name with trusted gateways. Each phone still needs your approval here.</p>
+        <p>End-to-end encrypted · {status.hostname}</p>
+        {status.state === "online" && !showRepair && available && renewBy && Date.parse(renewBy) > Date.now() && <>
+          <p role="note">This gateway’s Cloudflare token expires {new Date(renewBy).toLocaleDateString()}. After that, iPhones cannot reconnect until it is renewed.</p>
           <div className="settings-button-row">
-            {button(status.share ? "Stop offering this computer" : "Offer through trusted gateways",
-              { action: "connect-share", enabled: !status.share })}
-            {status.share && !status.invite && button("Pair through a gateway", { action: "connect-route-pair" })}
-            {status.viaOnly && enabled && button("Enable direct access", { action: "connect-gateway" })}
+            {button("Renew token", { action: "connect-repair" })}
           </div>
         </>}
         {status.devices?.length ? <div className="connect-devices">
-          {status.devices.map(({ key, send, forward }) => <div key={key} className="cloudflare-setup__client">
+          {status.devices.map(({ key, send }) => <div key={key} className="cloudflare-setup__client">
             <span>iPhone · {key.slice(0, 8)} · {send ? "Read and send" : "Read only"}</span>
-            {!status.viaOnly && (enabled || checking || forward) && button(forward ? "Stop forwarding" : "Allow other computers",
-              { action: "connect-forward", key, enabled: !forward })}
             {button("Revoke " + key.slice(0, 8), { action: "connect-revoke", key })}
           </div>)}
         </div> : null}
-        {!enabled && status.invite && !status.invite.routed && !checkingQr && <p role="status">Pairing is paused until gateway checks pass.</p>}
-        {invite?.routed && !candidate && <p role="status">On your iPhone, open Settings and add this computer through your gateway. Compare the code here within five minutes.</p>}
-        {(checkingQr || (invite && !invite.routed && !candidate)) && <>
+        {status.devices?.length ? <p>A paired iPhone also opens threads on your other connected computers, with the same access it has here.</p> : null}
+        {status.omitted?.length ? <Omitted computers={status.omitted} /> : null}
+        {!enabled && status.invite && !checkingQr && <p role="status">Pairing is paused until gateway checks pass.</p>}
+        {(checkingQr || (invite && !candidate)) && <>
           <p>Scan with the iPhone Camera, then sign in through Cloudflare Access. This code expires in five minutes.</p>
           {invite ? <div className="connect-qr" tabIndex={-1} ref={qr}><QRCodeSVG title="Pair this computer with PwrAgent on iPhone" value={invite.url} size={216} marginSize={4} /></div>
             : <div className="connect-qr-paused" role="status">Pairing is paused while the gateway is checked.</div>}
@@ -335,8 +365,8 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
           </div>
         </>}
         <div className="settings-button-row">
-          {status.state === "failed" && !showRepair && button("Retry Connect", { action: "connect-retry" }, true)}
-          {enabled && !status.viaOnly && !showRepair && status.state === "online" && !invite && button("Pair iPhone", { action: "connect-pair" }, true)}
+          {status.state === "failed" && (!showRepair || (renewing && !repairing)) && button("Retry Connect", { action: "connect-retry" }, !showRepair)}
+          {enabled && !showRepair && status.state === "online" && !invite && button("Pair iPhone", { action: "connect-pair" }, true)}
           {status.invite && button("Cancel pairing", { action: "connect-dismiss" })}
           {!confirmUnlink && <button type="button" className="button button--secondary"
             onClick={() => setConfirmUnlink(true)}>Unlink this computer</button>}

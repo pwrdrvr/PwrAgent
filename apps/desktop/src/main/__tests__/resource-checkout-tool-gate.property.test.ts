@@ -25,15 +25,19 @@ import {
   MockBackendClient,
 } from "./helpers/backend-registry-fixture";
 
-const RESOURCE_CHECKOUT_TOOLS = [
+const ADVERTISED_RESOURCE_CHECKOUT_TOOLS = [
   "resource_checkout_discover",
   "resource_checkout_acquire",
   "resource_checkout_action",
   "resource_checkout_status",
-  "resource_checkout_wait",
   "resource_checkout_handoff",
   "resource_checkout_execute",
   "resource_checkout_publish",
+] as const;
+
+const RESOURCE_CHECKOUT_TOOLS = [
+  ...ADVERTISED_RESOURCE_CHECKOUT_TOOLS,
+  "resource_checkout_wait",
 ] as const;
 
 const CHECKOUT_CLEANUP_TOOLS = ["resource_checkout_action", "resource_checkout_status"];
@@ -135,7 +139,8 @@ describe("resource checkout tool gate", () => {
 
             const advertised = flattenTools(await catalog.buildCodexParentDynamicTools(false))
               .filter((tool) => tool.name.startsWith("resource_checkout_"));
-            expect(advertised).toHaveLength(enabled ? RESOURCE_CHECKOUT_TOOLS.length : 0);
+            expect(advertised).toHaveLength(enabled ? ADVERTISED_RESOURCE_CHECKOUT_TOOLS.length : 0);
+            expect(advertised.map(({ name }) => name)).not.toContain("resource_checkout_wait");
             expect(advertised.every((tool) => tool.deferLoading === true)).toBe(true);
 
             const id = `codex-call-${++callSeq}`;
@@ -262,11 +267,11 @@ describe("resource checkout tool gate", () => {
   });
 
   it.each([
-    { scenario: "legacy", enabled: true, expected: RESOURCE_CHECKOUT_TOOLS.filter((name) => name !== "resource_checkout_publish") },
+    { scenario: "legacy", enabled: true, expected: ADVERTISED_RESOURCE_CHECKOUT_TOOLS.filter((name) => name !== "resource_checkout_publish") },
     { scenario: "legacy", enabled: false, expected: CHECKOUT_CLEANUP_TOOLS },
     { scenario: "unknown", enabled: true, expected: [] },
     { scenario: "goal", enabled: true, expected: [] },
-    { scenario: "refreshed", enabled: true, expected: RESOURCE_CHECKOUT_TOOLS },
+    { scenario: "refreshed", enabled: true, expected: ADVERTISED_RESOURCE_CHECKOUT_TOOLS },
   ])("uses the frozen catalog for $scenario search (enabled $enabled)", async ({ scenario, enabled, expected }) => {
     const codexClient = new MockBackendClient({
       threads: [],
@@ -334,7 +339,7 @@ describe("resource checkout tool gate", () => {
     const checkoutTools = (specs: unknown) => flattenTools(specs as DynamicToolSpec[])
       .filter((tool) => tool.name.startsWith("resource_checkout_"));
     const initialTools = checkoutTools(codexClient.lastStartThreadParams?.dynamicTools);
-    expect(initialTools.map(({ name }) => name)).toEqual(RESOURCE_CHECKOUT_TOOLS);
+    expect(initialTools.map(({ name }) => name)).toEqual(ADVERTISED_RESOURCE_CHECKOUT_TOOLS);
     expect(initialTools.every(({ deferLoading }) => deferLoading === true)).toBe(true);
 
     const resourceId = "machine:fixture:cpu";
@@ -437,22 +442,24 @@ describe("resource checkout tool gate", () => {
     expect(codexClient.lastStartTurnParams?.dynamicTools).toBeUndefined();
     const client = await connect();
     const tools = (await client.listTools()).tools.map(tool => tool.name);
-    expect(tools.filter(name => name.startsWith("resource_checkout_")).sort()).toEqual([...RESOURCE_CHECKOUT_TOOLS].sort());
+    expect(tools.filter(name => name.startsWith("resource_checkout_")).sort()).toEqual([...ADVERTISED_RESOURCE_CHECKOUT_TOOLS].sort());
     const invoke = (name: string) => client.callTool({ name, arguments: {}, _meta: { threadId } });
     if (transport === "native") {
-      expect(tools).toHaveLength(RESOURCE_CHECKOUT_TOOLS.length);
+      expect(tools).toHaveLength(ADVERTISED_RESOURCE_CHECKOUT_TOOLS.length);
       expect((await invoke("list_reviews")).isError).toBe(true);
       expect(codexClient.lastStartTurnParams?.additionalContext?.pwragent_capabilities?.value).toContain("resource_checkout_discover");
       expect(codexClient.lastStartTurnParams?.additionalContext?.pwragent_capabilities?.value).toContain(PWRAGENT_AGENT_TOOLS_HTTP_MCP_SERVER_NAME);
     }
     expect((await invoke("resource_checkout_discover")).isError).not.toBe(true);
-    expect(handler).toHaveBeenCalledTimes(1);
+    // Legacy resource_checkout_wait is hidden from listing/search but still callable directly.
+    expect((await invoke("resource_checkout_wait")).isError).not.toBe(true);
+    expect(handler).toHaveBeenCalledTimes(2);
     await emitCompletedTurn(registry, "codex", threadId, second);
     await start();
     expect(codexClient.lastStartTurnParams?.reloadThreadForMcpConfig).toBeUndefined();
     enabled = false;
     expect((await invoke("resource_checkout_discover")).isError).toBe(true);
-    expect(handler).toHaveBeenCalledTimes(1);
+    expect(handler).toHaveBeenCalledTimes(2);
     expect((await client.listTools()).tools.some(tool => tool.name.startsWith("resource_checkout_"))).toBe(false);
   });
 
@@ -630,11 +637,15 @@ describe("resource checkout tool gate", () => {
     });
     await promptStarted.promise;
     const context = expect.objectContaining({ backend, threadId, turnId });
-    const allTools = [...RESOURCE_CHECKOUT_TOOLS].sort();
+    const allTools = [...ADVERTISED_RESOURCE_CHECKOUT_TOOLS].sort();
     expect((await client.listTools()).tools.filter(({ name }) => name.startsWith("resource_checkout_"))).toEqual([]);
     expect(await searchCheckoutTools()).toEqual(allTools);
     expect((await discover()).isError).not.toBe(true);
     expect(handler).toHaveBeenCalledExactlyOnceWith("resource_checkout_discover", {}, context);
+    // Legacy resource_checkout_wait stays callable by exact name even though search omits it.
+    handler.mockClear();
+    expect((await invoke("resource_checkout_wait", { resourceId: "machine:fixture:cpu", idempotencyKey: "k1" })).isError).not.toBe(true);
+    expect(handler).toHaveBeenCalledExactlyOnceWith("resource_checkout_wait", { resourceId: "machine:fixture:cpu", idempotencyKey: "k1" }, context);
 
     // Disabling the flag hides the catalog immediately for a nonholder on this connection.
     enabled = false;

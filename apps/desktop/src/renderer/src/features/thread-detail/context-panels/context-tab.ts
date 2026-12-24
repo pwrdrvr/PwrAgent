@@ -5,6 +5,7 @@
  */
 export type ContextTabId =
   | "info"
+  | "artifacts"
   | "todos"
   | "research"
   | "waiting"
@@ -24,6 +25,7 @@ export type ContextTabId =
 
 export const CONTEXT_TAB_IDS: ContextTabId[] = [
   "info",
+  "artifacts",
   "todos",
   "research",
   "waiting",
@@ -54,6 +56,7 @@ export function isContextTabId(value: unknown): value is ContextTabId {
  */
 export type ContextRailTabId =
   | "details"
+  | "artifacts"
   | "todos"
   | "research"
   | "waiting"
@@ -120,6 +123,7 @@ export function resolveContextTabTarget(id: ContextTabId): ContextRailTarget {
       return { tab: "details", segment: "jobs", section: "subagents" };
     case "automations":
       return { tab: "details", segment: "jobs", section: "scheduled" };
+    case "artifacts":
     case "todos":
     case "research":
     case "waiting":

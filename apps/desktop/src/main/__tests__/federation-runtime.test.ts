@@ -672,7 +672,7 @@ describe("DesktopFederationRuntime", () => {
     const runtime = new DesktopFederationRuntime();
     (runtime as unknown as RuntimeHarness).localInstanceId = "service-owner";
     vi.spyOn(runtime, "threadServices").mockReturnValue({ list: async () => [] } as never);
-    const leave = vi.spyOn(runtime, "leaveThreadServices");
+    const leave = vi.spyOn(runtime as unknown as { leaveServiceView: (windowId: number) => void }, "leaveServiceView");
     const watch = { action: "watch" as const, viewId: "mounted-view", backend: "codex" as const, threadId: "service-thread" };
     try {
       await runtime.threadServiceAction(1, watch);
@@ -705,7 +705,7 @@ describe("DesktopFederationRuntime", () => {
     vi.spyOn(runtime, "receiverPermissions").mockReturnValue({
       remoteShells: false, portForwarding: true, filePush: false, filePull: false, filePullOutsideThreadDirectories: false,
     });
-    const leave = vi.spyOn(runtime, "leaveThreadServices");
+    const leave = vi.spyOn(runtime as unknown as { leaveServiceView: (windowId: number) => void }, "leaveServiceView");
     try {
       const watch1 = runtime.threadServiceAction(1, { action: "watch", viewId: "view-1", backend: "codex", threadId: "thread-1" });
       await runtime.threadServiceAction(1, { action: "leave", viewId: "view-1", backend: "codex", threadId: "thread-1" });
@@ -2151,6 +2151,23 @@ describe("DesktopFederationRuntime", () => {
       expect(manage).toHaveBeenCalledTimes(2);
     },
   );
+
+  it("reports why each connected computer is missing from a paired phone", () => {
+    const runtime = new DesktopFederationRuntime();
+    const reasons = [
+      ["open", 3, undefined], ["list", 3, "read-only"], ["access", 3, "access"], ["update", 3, "update"],
+      ["none", 3, "update"], ["none", 1, "protocol"], ["none", undefined, "relayed"],
+    ] as const;
+    vi.spyOn(runtime, "connectedPeerTargets").mockReturnValue(reasons.map((_, i) => (
+      { target: { scope: "remote", instanceId: String(i) }, label: "Computer " + i, capabilities: [] })));
+    vi.spyOn(runtime.connectBridge, "contribution").mockImplementation(id => reasons[Number(id)]![0]);
+    Object.assign(runtime, { router: { getConnection: (id: string) => {
+      const wireVersion = reasons[Number(id)]![1];
+      return wireVersion && { wireVersion };
+    } } });
+    expect(runtime.phoneOmissions()).toEqual(reasons.flatMap(([, , reason], i) => (
+      reason ? [{ label: "Computer " + i, reason }] : [])));
+  });
 
   it("invalidates Continue After snapshots on peer status transitions", async () => {
     const runtime = new DesktopFederationRuntime();

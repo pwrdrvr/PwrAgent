@@ -14,8 +14,12 @@ const fields = new Set(["delivery", "clientUserMessageId", "model"]);
 
 export const durableFileGrants = 7n | 512n;
 
-// Only select the new variant when reconstruction is lossless. Other V1
-// shapes retain their existing inline representation on mixed networks.
+// Display metadata participates in the caller hash, never a staging path.
+function displayName(name: string) {
+  return name.length > 0 && name !== "." && name !== ".." && Buffer.byteLength(name) <= 1024
+    && !/[\x00-\x1f/\\]/.test(name);
+}
+
 export function durableFileLayout({ request, callerScope }: FederationSubmitDurableTurnRequest) {
   if (callerScope !== undefined || request.input.length > 9
     || Object.keys(request).some(key => !["backend", "threadId", "input"].includes(key) && !fields.has(key))) return;
@@ -38,8 +42,10 @@ export function durableFileLayout({ request, callerScope }: FederationSubmitDura
     } else return;
   }
   if (files.length && files.length <= 8 && Buffer.byteLength(text) <= 32768
-    && files.every(file => portableDurableFileName(file.name))) {
-    return { text, files, kinds, ...(textIndex >= 0 && { textIndex }) };
+    && files.every(file => displayName(file.name))) {
+    const displayNames = files.some(file => !portableDurableFileName(file.name)) ? files.map(file => file.name) : undefined;
+    const staged = files.map((file, index) => portableDurableFileName(file.name) ? file : { ...file, name: "attachment-" + index });
+    return { text, files: staged, kinds, ...(displayNames && { displayNames }), ...(textIndex >= 0 && { textIndex }) };
   }
 }
 
@@ -60,6 +66,8 @@ export async function receiveDurableFiles(command: Start, caller: OwnerContext, 
     const submit = async (request: Extract<Dispatch, { tag: "turn.start" }>) => {
       const { durableFiles, resources, input: text, queuePolicy, ...settings } = request.typedInput;
       if (!durableFiles || queuePolicy !== "queue" || !resources?.length || resources.length > 8
+        || (durableFiles.displayNames && (durableFiles.displayNames.length !== resources.length
+          || !durableFiles.displayNames.every(displayName)))
         || durableFiles.kinds.length !== resources.length || (durableFiles.textIndex === undefined ? !!text : durableFiles.textIndex > resources.length)
         || Object.keys(settings).some(key => !fields.has(key))
         || resources.some(ref => ref.purpose !== "turnInput" || ref.owner !== owner)
@@ -68,13 +76,15 @@ export async function receiveDurableFiles(command: Start, caller: OwnerContext, 
       const input: AppServerTurnInputItem[] = attachments.map(({ ref, bytes }, index) => {
         const data = bytes.toString("base64");
         const kind = durableFiles.kinds[index];
+        const name = durableFiles.displayNames?.[index] ?? ref.name;
+        if (ref.name !== (portableDurableFileName(name) ? name : "attachment-" + index)) throw new CommandError(E.ERR_INVALID_REQUEST);
         if (kind === "image" || kind === "namedImage") {
           if (!/^image\/[a-z0-9.+-]+$/.test(ref.mediaType) || (kind === "image" && ref.name !== "image")) {
             throw new CommandError(E.ERR_INVALID_REQUEST);
           }
-          return { type: "image", url: "data:" + ref.mediaType + ";base64," + data, ...(kind === "namedImage" && { name: ref.name }) };
+          return { type: "image", url: "data:" + ref.mediaType + ";base64," + data, ...(kind === "namedImage" && { name }) };
         }
-        return { type: "file", name: ref.name, mimeType: ref.mediaType, data, ...(kind === "sizedFile" && { sizeBytes: bytes.length }) };
+        return { type: "file", name, mimeType: ref.mediaType, data, ...(kind === "sizedFile" && { sizeBytes: bytes.length }) };
       });
       if (durableFiles.textIndex !== undefined) input.splice(durableFiles.textIndex, 0, { type: "text", text });
       return turns.submit(context, inbox, {

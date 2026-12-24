@@ -72,6 +72,7 @@ export const UNSEARCHED_COMPONENTS = {
   JoinComputer: "The address and code are transient steps opened from the Connect card.",
   ConnectGatewaySetup: "The Connect card opens this guided dialog. No route opens a setup step.",
   DomainChoice: "Cloudflare shows the domain picker only during account discovery.",
+  DirectConnectionsSettings: "Shown only where Dormer is installed, which search does not know.",
   EnvironmentEditor: "Edits one environment; it opens from that environment's row, not from a route.",
   ScriptFields: "Part of the environment editor above.",
 };

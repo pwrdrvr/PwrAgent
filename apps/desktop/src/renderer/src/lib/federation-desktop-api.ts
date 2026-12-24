@@ -27,6 +27,7 @@ export function scopeDesktopApiToFederationTarget(
   const openApplication = desktopApi.openApplication;
   const resolveTranscriptFiles = desktopApi.resolveTranscriptFiles;
   const readMarkdownFile = desktopApi.readMarkdownFile;
+  const listThreadArtifacts = desktopApi.listThreadArtifacts;
   const renderTranscriptPdfCover = desktopApi.renderTranscriptPdfCover;
   const scopedRenderTranscriptPdfCover = renderTranscriptPdfCover
     ? async (request: Parameters<typeof renderTranscriptPdfCover>[0]) =>
@@ -182,6 +183,9 @@ export function scopeDesktopApiToFederationTarget(
       : undefined,
     readMarkdownFile: readMarkdownFile
       ? async (request) => await readMarkdownFile({ ...request, federationTarget })
+      : undefined,
+    listThreadArtifacts: listThreadArtifacts
+      ? async (request) => await listThreadArtifacts({ ...request, federationTarget })
       : undefined,
     // The Pricing rail's limit card is drawn from the owner's backends, so its
     // limit history and spend must come from the owner's ledger too. The

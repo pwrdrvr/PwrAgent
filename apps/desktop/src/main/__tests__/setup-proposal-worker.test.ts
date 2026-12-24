@@ -6,6 +6,7 @@ import { DesktopAssignedAgents } from "../assigned-agents/desktop-assigned-agent
 import { desktopSetupProposals } from "../factory/setup-proposal-owner";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { emitCompletedTurn, MockBackendClient, nonRepositoryCwd } from "./helpers/backend-registry-fixture";
+import { setupProvider, setupWorkerReads } from "./helpers/setup-worker-host";
 import { rmSync } from "node:fs";
 import { StateDb } from "../state/state-db";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
@@ -24,6 +25,7 @@ it("binds the ceiling before publishing a real Agent, then reuses it with no inh
   });
   const registry = createDesktopBackendRegistry({ codexClient, overlayStore: overlay, threadTitleGenerationService: null });
   registry.assignedAgents = new DesktopAssignedAgents(registry, roles);
+  Object.assign(codexClient, setupWorkerReads(setupProvider("setup")));
   const start = vi.spyOn(codexClient, "startThread").mockResolvedValueOnce({ threadId: "origin" })
     .mockResolvedValue({ threadId: "setup" });
   const wake = vi.spyOn(registry, "deliverOwnerWakeup").mockResolvedValue(undefined);

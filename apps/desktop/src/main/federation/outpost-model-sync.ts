@@ -41,20 +41,23 @@ type SyncStatus = NonNullable<OutpostModelProxyStatusEntry["provisioning"]>;
 export function registerOutpostModelSync(router: FederationRouter, options: {
   pinnedGatewayOnOutpost: () => string | undefined;
   replace: (gateway: string, declarations: unknown) => Promise<SyncResult>;
-}): void {
-  router.registerHandler(OUTPOST_SYNC_METHOD, async (envelope, source) => {
+}) {
+  async function sync(origin: string, source: string | undefined, input: unknown) {
     const gateway = options.pinnedGatewayOnOutpost();
-    if (!gateway || source !== gateway || envelope.sourceInstanceId !== gateway) {
+    if (!gateway || source !== gateway || origin !== gateway) {
       throw new Error("Only this Outpost's enrolled gateway can configure model proxies.");
     }
     try {
-      const status = await options.replace(gateway, envelope.params);
+      const status = await options.replace(gateway, input);
       return status === "synced" ? status : { ...status, reason: conflict };
     } catch {
       // Validation and TOML errors can contain input. Never echo them to the wire.
-      return { status: "failed", reason: failure };
+      return { status: "failed" as const, reason: failure };
     }
-  });
+  }
+  router.registerHandler(OUTPOST_SYNC_METHOD, (envelope, source) =>
+    sync(envelope.sourceInstanceId, source, envelope.params));
+  return sync;
 }
 
 // RPC latency cannot hold up local route revocation. Each peer receives complete

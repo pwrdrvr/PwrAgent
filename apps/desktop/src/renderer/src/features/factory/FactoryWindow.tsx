@@ -25,7 +25,7 @@ import {
   type ThreadTodoStalenessPrSummary,
   type ThreadTodoStalenessThreadContext,
 } from "@pwragent/shared/thread-todo-staleness";
-import { buildThreadIdentityKey, type PrSummary } from "@pwragent/shared/contracts/navigation";
+import { buildThreadIdentityKey, resolvePullRequestIdentity, type PrSummary } from "@pwragent/shared/contracts/navigation";
 import { federatedThreadIdentityKey } from "@pwragent/shared/contracts/federation";
 import type {
   FactoryAutopilotCommand,
@@ -224,6 +224,7 @@ import { useFactoryFleetReads, type FactoryProjectFleetEntry } from "./useFactor
 import { useFactoryKeyboard } from "./useFactoryKeyboard";
 import { isPublicationWorkflow, launchApproval } from "./factory-launch-policy";
 import { FactoryLaunchSetup } from "./FactoryLaunchSetup";
+import { FactoryMachinesPanel, type FactoryMachinesProject } from "./FactoryMachinesPanel";
 import "./factory.css";
 import "./factory-launch.css";
 import "./factory-guided-setup.css";
@@ -235,9 +236,31 @@ const MODE_LABELS: Record<FactoryAutopilotMode, string> = {
   enforce: "Enforce",
 };
 
-type FactoryOverlay = "launch" | "policy" | "brief" | "mergeAll" | "keys" | "prepare" | "remotePrs" | null;
+type FactoryOverlay = "launch" | "policy" | "machines" | "brief" | "mergeAll" | "keys" | "prepare" | "remotePrs" | null;
+
+/** Overlays that hold a form the operator may not have saved. */
+function overlayHoldsForm(overlay: FactoryOverlay): boolean {
+  return overlay === "launch" || overlay === "policy" || overlay === "machines";
+}
 
 const AUTOPILOT_IPC_CONCURRENCY = 2;
+
+function projectRepositoryKey(project: Pick<FactoryProjectOption, "repositoryKey" | "origin">): string | undefined {
+  if (project.repositoryKey) return normalizeCanonicalRepositoryKey(project.repositoryKey);
+  return project.origin ? canonicalRepositoryKeyFromOrigin(project.origin) : undefined;
+}
+
+/** One entry per repository: two checkouts of it are the same project on the fleet. */
+function machinesProjects(projects: readonly FactoryProjectOption[]): FactoryMachinesProject[] {
+  const found = new Map<string, FactoryMachinesProject>();
+  for (const project of projects) {
+    const repositoryKey = projectRepositoryKey(project);
+    if (repositoryKey && !found.has(repositoryKey)) {
+      found.set(repositoryKey, { repositoryKey, projectKey: project.key, label: project.label });
+    }
+  }
+  return [...found.values()];
+}
 
 function sameStringArray(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
   if (a === b) return true;
@@ -456,7 +479,7 @@ export function FactoryWindow() {
   const narrow = useFactoryNarrowWidth(windowRef);
 
   const closeOverlay = useCallback(() => {
-    if (overlay === "policy" || overlay === "launch") {
+    if (overlayHoldsForm(overlay)) {
       unsaved.confirmLeave(() => setOverlay(null));
     } else {
       setOverlay(null);
@@ -472,9 +495,15 @@ export function FactoryWindow() {
       setAutopilotTargetProjectKey(targetProjectKey);
       setOverlay("policy");
     };
-    if (overlay === "launch") unsaved.confirmLeave(open);
+    if (overlay === "launch" || overlay === "machines") unsaved.confirmLeave(open);
     else open();
   }, [overlay, unsaved]);
+
+  const toggleMachinesOverlay = () => {
+    if (overlay === "machines") closeOverlay();
+    else if (overlayHoldsForm(overlay)) unsaved.confirmLeave(() => setOverlay("machines"));
+    else setOverlay("machines");
+  };
 
   const markProjectTracked = useCallback((projectKey: string) => {
     setProjects((prev) => prev?.map((row) => (
@@ -526,6 +555,18 @@ export function FactoryWindow() {
                     onOpen={titlebarSetup.onOpen}
                   />
                 ) : null}
+                {api?.factoryFleet ? (
+                  <button
+                    type="button"
+                    className="factory-mode-pill"
+                    aria-haspopup="dialog"
+                    aria-expanded={overlay === "machines"}
+                    data-testid="factory-machines-pill"
+                    onClick={toggleMachinesOverlay}
+                  >
+                    Machines
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   className="factory-mode-pill"
@@ -564,7 +605,7 @@ export function FactoryWindow() {
             added={added}
             overlay={overlay}
             autopilotTargetProjectKey={autopilotTargetProjectKey}
-            setOverlay={overlay === "launch" ? (next) => unsaved.confirmLeave(() => setOverlay(next)) : setOverlay}
+            setOverlay={overlay === "launch" || overlay === "machines" ? (next) => unsaved.confirmLeave(() => setOverlay(next)) : setOverlay}
             closeOverlay={closeOverlay}
             confirmLeave={unsaved.confirmLeave}
             openPolicyOverlay={openPolicyOverlay}
@@ -873,6 +914,22 @@ function FactoryWorkspace(props: {
     return singleProject ? [singleProject] : props.projects;
   }, [activeSelectedKeys, props.projects, singleProject]);
 
+  // Status bursts can contain one notification per PR. Index the tracked
+  // repositories once per scope change instead of scanning projects per PR.
+  const statusProjects = useMemo(() => {
+    const byRepo = new Map<string, FactoryProjectOption[]>();
+    for (const project of props.projects) {
+      const key = projectRepositoryKey(project);
+      if (!key) continue;
+      const visible = byRepo.get(key) ?? [];
+      if (!activeSelectedKeys || activeSelectedKeys.has(project.key)) visible.push(project);
+      byRepo.set(key, visible);
+    }
+    return byRepo;
+  }, [activeSelectedKeys, props.projects]);
+  const statusProjectsRef = useRef(statusProjects);
+  statusProjectsRef.current = statusProjects;
+
   const fleet = useFactoryFleetReads({
     readProject: props.read,
     readProjectsBatch: props.readBatch,
@@ -1016,13 +1073,13 @@ function FactoryWorkspace(props: {
         setLocalRefreshNonce((n) => n + 1);
       }, REVIEW_COVERAGE_REFRESH_DEBOUNCE_MS);
     };
-    const scheduleThreadProjectionRefresh = () => {
-      if (scopedProjectsRef.current.length === 0) return;
+    const scheduleThreadProjectionRefresh = (projects = scopedProjectsRef.current, refreshAutopilot = true) => {
+      if (projects.length === 0) return;
       coverageGenRef.current += 1;
-      for (const project of scopedProjectsRef.current) {
+      for (const project of projects) {
         dirtyCoverageKeysRef.current.add(project.key);
       }
-      pendingAutopilotRefreshRef.current = true;
+      if (refreshAutopilot) pendingAutopilotRefreshRef.current = true;
       if (coverageTimerRef.current !== undefined) clearTimeout(coverageTimerRef.current);
       coverageTimerRef.current = setTimeout(() => {
         coverageTimerRef.current = undefined;
@@ -1041,16 +1098,28 @@ function FactoryWorkspace(props: {
         scheduleThreadProjectionRefresh();
       }
       if (refreshDecision.refreshLocalItems) {
+        if (method === "thread/pullRequests/updated") prePrRequestSeqRef.current += 1;
         scheduleLocalRefresh();
       }
-      if (refreshDecision.stopAfterRefresh || isRemote) return;
       if (method === "pullRequest/status/updated") {
-        const prParams = event.notification.params as { pr?: PrSummary } | undefined;
-        if (prParams?.pr) {
-          prStatusStore.observeLiveStatuses([prParams.pr], Date.now());
-        }
+        const pr = (event.notification.params as { pr?: PrSummary } | undefined)?.pr;
+        if (!pr) return;
+        if (!isRemote) prStatusStore.observeLiveStatuses([pr], Date.now());
+        const identity = resolvePullRequestIdentity(pr);
+        const keys = new Set([identity, identity.sourceRepository].flatMap((ref) => {
+          const key = ref && normalizeCanonicalRepositoryKey(`${ref.provider}/${ref.org}/${ref.repo}`);
+          return key ? [key] : [];
+        }));
+        const affected = [...keys].filter((key) => statusProjectsRef.current.has(key));
+        if (!affected.length) return;
+        // The attachment list need not change on close, reopen or merge.
+        // Discard an earlier local read even during the debounce interval.
+        prePrRequestSeqRef.current += 1;
+        scheduleLocalRefresh();
+        scheduleThreadProjectionRefresh(affected.flatMap((key) => statusProjectsRef.current.get(key) ?? []), false);
         return;
       }
+      if (refreshDecision.stopAfterRefresh || isRemote) return;
       if (method !== "factory/reviewCoverage/updated") return;
       const notification = event.notification as FactoryReviewCoverageUpdatedNotification;
       const targetKey = notification.params.projectKey;
@@ -2018,16 +2087,8 @@ function FactoryWorkspace(props: {
     boardSelectedRowKey,
   });
 
-  const primaryRepoKey = useMemo(() => {
-    if (!primaryProject) return undefined;
-    if (primaryProject.repositoryKey) {
-      return normalizeCanonicalRepositoryKey(primaryProject.repositoryKey);
-    }
-    if (primaryProject.origin) {
-      return canonicalRepositoryKeyFromOrigin(primaryProject.origin);
-    }
-    return undefined;
-  }, [primaryProject]);
+  const primaryRepoKey = primaryProject ? projectRepositoryKey(primaryProject) : undefined;
+  const fleetProjects = useMemo(() => machinesProjects(props.projects), [props.projects]);
 
   const primaryPrTiming = useMemo<"early" | "late">(() => {
     if (!primaryProject || !workflowLibrary?.assignments || !Array.isArray(workflowLibrary.workflows)) {
@@ -5293,6 +5354,20 @@ function FactoryWorkspace(props: {
               }}
             />
           </FactorySlideover>
+        ) : null}
+
+        {props.overlay === "machines" && api?.factoryFleet ? (
+          <FactoryMachinesPanel
+            send={api.factoryFleet}
+            projects={fleetProjects}
+            initialRepositoryKey={primaryRepoKey}
+            confirmLeave={props.confirmLeave}
+            onClose={props.closeOverlay}
+            onChangeCoordinator={(projectKey) => {
+              setInitialPolicySection("mode");
+              props.openPolicyOverlay(projectKey);
+            }}
+          />
         ) : null}
 
         {props.overlay === "prepare" && props.submit && primaryProject ? (

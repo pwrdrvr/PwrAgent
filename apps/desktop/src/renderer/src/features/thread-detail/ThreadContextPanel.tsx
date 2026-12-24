@@ -33,6 +33,7 @@ import { isThreadPendingWakeLive } from "@pwragent/shared/contracts/thread-pendi
 import { operatorTodoItemKey } from "@pwragent/shared/contracts/operator-requests";
 import type { WindowPointerSnapshot } from "../../../../shared/window-pointer";
 import {
+  ArtifactStackIcon,
   DecisionsIcon,
   GaugeIcon,
   InfoIcon,
@@ -93,6 +94,10 @@ import {
   type EditedFilesDock,
 } from "./context-panels/context-tab";
 import { DetailsPanel } from "./context-panels/DetailsPanel";
+import {
+  ArtifactsContextPanel,
+  type ArtifactsContextPanelProps,
+} from "./context-panels/ArtifactsContextPanel";
 import { DetailsThreadView, type DetailsThreadControls } from "./context-panels/DetailsThreadView";
 import {
   countChangedFiles,
@@ -124,6 +129,7 @@ type ContextTab = {
 const CONTEXT_TABS: ContextTab[] = [
   { id: "connections", label: "Connections", hint: "PwrGit, PwrSnap, and Boat", Icon: PlugIcon },
   { id: "details", label: "Details", hint: "where it runs, its changes, PRs, and jobs", Icon: InfoIcon },
+  { id: "artifacts", label: "Artifacts", hint: "artifacts created in this thread", Icon: ArtifactStackIcon },
   { id: "todos", label: "To-dos", hint: "cards raised for this thread", Icon: TodoIcon },
   { id: "research", label: "Research", hint: "this thread's research runs", Icon: ResearchIcon },
   { id: "waiting", label: "Waiting for", hint: "wakes, watches, and follow-ups", Icon: HourglassIcon },
@@ -170,6 +176,8 @@ type ThreadContextPanelProps = {
     /** A thread row's to-do chip asked to show this thread's cards. */
     revealRequest?: ThreadTodoRevealRequest;
   };
+  /** Artifact reviewer state for threads that produce reviewable artifacts (e.g. Antigravity). */
+  artifactReviewer?: ArtifactsContextPanelProps & { hasFeedbackRequest?: boolean };
   activeTurnId?: string;
   backendError?: string;
   backends: BackendSummary[];
@@ -389,6 +397,8 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
       : "providers"
     : props.activeTab === "pricing" && !threadPricingSummaryEnabled
       ? "info"
+      : props.activeTab === "artifacts" && !props.artifactReviewer
+        ? "info"
       : props.activeTab === "todos" && !props.todos
         ? "info"
       : props.activeTab === "research" && !researchEnabled
@@ -469,6 +479,7 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
     props.thread
       ? tab.id !== "connections"
         && (tab.id !== "pricing" || threadPricingSummaryEnabled)
+        && (tab.id !== "artifacts" || props.artifactReviewer !== undefined)
         && (tab.id !== "todos" || props.todos !== undefined)
         && (tab.id !== "research" || researchEnabled)
         && (tab.id !== "decisions" || decisionsVisible)
@@ -935,8 +946,14 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
       : undefined;
     const watchCount = tab.id === "waiting" ? pendingWakeCount : 0;
     const suspended = tab.id === "waiting" && (followUpsSuspended || monitorWakesSuspended);
+    const artifactCount = tab.id === "artifacts" ? (props.artifactReviewer?.artifacts.length ?? 0) : 0;
+    const artifactFeedbackRequested = tab.id === "artifacts" && props.artifactReviewer?.hasFeedbackRequest === true;
     const baseLabel = jobsRunning
       ? `${tab.label} · ${jobsRunning} job${jobsRunning === 1 ? "" : "s"} running`
+      : artifactFeedbackRequested
+        ? `${tab.label} · review requested`
+        : artifactCount > 0
+          ? `${tab.label} · ${artifactCount} artifact${artifactCount === 1 ? "" : "s"}`
       : watchCount
         ? `${tab.label} · ${watchCount} pending wake${watchCount === 1 ? "" : "s"}`
         : todoBadge?.unread
@@ -978,6 +995,16 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
             assistive tech without changing the tab's accessible name. */}
         <span id={`context-rail-tab-${tab.id}-hint`} hidden>{tab.hint}</span>
         {jobsRunning > 0 ? <span className="context-rail__activity status-dot status-dot--active" aria-hidden="true" /> : null}
+        {artifactCount > 0 ? (
+          <span
+            className={`context-rail__activity context-rail__activity--todos${
+              artifactFeedbackRequested ? "" : " context-rail__activity--quiet"
+            }`}
+            aria-hidden="true"
+          >
+            {artifactCount > 9 ? "9+" : artifactCount}
+          </span>
+        ) : null}
         {todoBadge ? (
           <span
             className={`context-rail__activity context-rail__activity--todos${
@@ -1045,6 +1072,9 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
     switch (activeRailTab) {
       case "details":
         return renderDetails();
+      case "artifacts":
+        if (!props.artifactReviewer) return null;
+        return <ArtifactsContextPanel {...props.artifactReviewer} />;
       case "connections":
         if (!props.launchpadConnections) return null;
         return (

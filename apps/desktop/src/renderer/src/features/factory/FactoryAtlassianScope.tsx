@@ -174,7 +174,7 @@ function ScopeInput({ label, placeholder, value, maxLength, disabled, onCommit }
   onCommit: (value: string) => void;
 }) {
   return (
-    <input key={value} type="text" className="factory-linear-scope__input factory-atlassian-scope__input factory-mono"
+    <input key={value} type="text" className="factory-linear-scope__input factory-mono"
       aria-label={label} placeholder={placeholder} defaultValue={value ?? ""} disabled={disabled}
       maxLength={maxLength}
       onBlur={(event) => onCommit(event.currentTarget.value)}

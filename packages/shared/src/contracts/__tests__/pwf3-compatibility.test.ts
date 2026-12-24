@@ -10,9 +10,32 @@ import extensions from "./pwf3-extensions.json";
 
 it("preserves v1.6.32 with the three published v1.6.33 Connect changes after removing negotiated suffixes", () => {
   expect(Object.keys(connect)).toEqual(["collection.read/1", "events.subscribe/collection", "events.subscribe/dashboard"]);
-  const published = { ...base, ...connect };
-  expect(pwf3Operations).toHaveLength(Object.keys(published).length);
-  expect(fingerprints(pwf3Operations, true)).toEqual(published);
+  const published = { ...base, ...connect,
+    "command.dispatch/tcp.declareLink": "dYk/5zhxcSbrW9NjiYz/jDqiisMfoZBRQv2/kh8/u/E=",
+    "command.receipt/tcp.declareLink": "EW7BdVq2CM+BA5sMkjedNAlxAoRTEF6L8IHD+Q1jMug=",
+    "domain.read/queue.lookup": "Ttt3MAPN4bVx7eGu9IugxaBrMxr0D1jY9xiOOl9cfDM=",
+    "search.threads": "PgS8VmcYme+204KZcjSRxvmd2VNIYaXy/bHJua9f3Kg=",
+  };
+  // CONNECT v8 and v9 each add a family. No published operation may join it.
+  const added = pwf3Operations.filter(({ method }) => method === "connect.link" || method === "connect.image");
+  expect(added.map(({ method, variant }) => method + "/" + variant)).toEqual([
+    "connect.link/open", "connect.link/pull", "connect.link/push", "connect.link/close",
+    "connect.image/check", "connect.image/put",
+  ]);
+  const serverOps = pwf3Operations.filter(op => op.variant === "tcp.servers" || op.variant === "tcp.stopServer");
+  expect(serverOps.map(op => [op.method, op.variant, op.profileId, op.profileVersion, op.requiredGrantScopes])).toEqual([
+    ["domain.read", "tcp.servers", 11, 3, 128n],
+    ["command.dispatch", "tcp.stopServer", 11, 3, 128n],
+    ["command.receipt", "tcp.stopServer", 11, 3, 128n],
+  ]);
+  const work = pwf3Operations.filter(op => [
+    "owner", "owner.watch", "todo.cards", "operator.queue", "research.records", "notifications.inbox",
+    "todo.change", "operator.respond", "research.apply", "notifications.change",
+  ].includes(String(op.variant)));
+  expect(work).toHaveLength(14);
+  const earlier = pwf3Operations.filter(op => !added.includes(op) && !serverOps.includes(op) && !work.includes(op));
+  expect(earlier).toHaveLength(Object.keys(published).length);
+  expect(fingerprints(earlier, true)).toEqual(published);
   expect(fingerprints(pwf3Operations)).toEqual({ ...published, ...extensions });
 });
 

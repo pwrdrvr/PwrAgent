@@ -1,0 +1,192 @@
+import { randomBytes } from "node:crypto";
+import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import { CommandError } from "@pwragent/owner-core/pwf3-command-receipts";
+import type { OwnerCommands, OwnerQueries, QueryResult } from "../app-server/pwf3-domain-dispatch";
+import type { DesktopEngineServices } from "./pwf3-desktop-owner-bindings";
+import { omitUndefinedFields as clean } from "./pwf3-desktop-domain-adapter";
+
+const completed = { state: "completed", outcome: "completed" } as const;
+type Cards = QueryResult<"todo.cards">;
+
+// Materialize each owner read once. Continuations consume a single page,
+// scoped to the authenticated viewer, operation and original filters.
+function cardReader(desktop: Pick<DesktopEngineServices, "reviews">): OwnerQueries["todoCards"] {
+  type Entry = { scope: string; pages: Cards[]; expires: number; bytes: number };
+  const continuations = new Map<string, Entry>();
+  const budget = 16 * 1024 * 1024;
+  return async (input, caller) => {
+    const scope = JSON.stringify([caller.authenticatedOrigin, input.kind, input.value]);
+    const pages: Cards[] = [];
+    let entry: Entry;
+    if ("cursor" in input && input.cursor) {
+      const key = Buffer.from(input.cursor).toString("hex");
+      const saved = continuations.get(key);
+      if (!saved || saved.expires <= Date.now() || saved.scope !== scope) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+      continuations.delete(key);
+      entry = saved;
+    } else {
+      const service = desktop.reviews;
+      let bytes = 0;
+      function page<T>(items: T[], project: (rows: T[]) => Cards) {
+        let rows: T[] = [];
+        let size = 0;
+        for (const item of items) {
+          const length = Buffer.byteLength(JSON.stringify(item));
+          if ((bytes += length) > budget) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
+          if (rows.length && (rows.length >= 200 || size + length > 512 * 1024)) {
+            pages.push(project(rows));
+            rows = [];
+            size = 0;
+          }
+          size += length;
+          rows.push(item);
+        }
+        pages.push(project(rows));
+      }
+      switch (input.kind) {
+        case "listTodos": {
+          const { todos, ...info } = await service.listTodos(input.value);
+          page(todos, rows => ({ kind: "listTodos", value: { ...info, todos: rows } }));
+          break;
+        }
+        case "snapshotFeed": {
+          const { todos, ...info } = await service.snapshotFeed(input.value);
+          page(todos, rows => ({ kind: "snapshotFeed", value: { ...info, todos: rows } }));
+          break;
+        }
+        case "listReviews": {
+          const { reviews } = await service.listReviews(input.value);
+          page(reviews, rows => ({ kind: "listReviews", value: { reviews: rows } }));
+          break;
+        }
+        case "listProjects": return { kind: input.kind, value: clean(await service.listProjects(input.value)) };
+        case "listDispatchEnvironments": return { kind: input.kind, value: clean(await service.listDispatchEnvironments(input.value)) };
+        case "readReviewAutoFix": return { kind: input.kind, value: clean(service.readReviewAutoFix(input.value)) };
+      }
+      entry = { scope, pages: pages.reverse(), expires: Date.now() + 60_000, bytes };
+    }
+    caller.signal.throwIfAborted();
+    const result = clean(entry.pages.pop()!);
+    if (!entry.pages.length) return result;
+    let retained = entry.bytes;
+    for (const [key, other] of continuations) {
+      if (other.expires <= Date.now()) continuations.delete(key);
+      else retained += other.bytes;
+    }
+    while (retained > budget || continuations.size >= 32) {
+      const [key, oldest] = continuations.entries().next().value!;
+      retained -= oldest.bytes;
+      continuations.delete(key);
+    }
+    const cursor = randomBytes(20);
+    continuations.set(cursor.toString("hex"), entry);
+    return { ...result, cursor };
+  };
+}
+
+export function ownerWork(desktop: Pick<DesktopEngineServices, "reviews" | "questions" | "research" | "notices">) {
+  const reads: Pick<OwnerQueries, "todoCards" | "operatorQueue" | "researchRecords" | "notificationsInbox"> = {
+    todoCards: cardReader(desktop),
+    async operatorQueue(input) {
+      switch (input.kind) {
+        case "list":
+          return { kind: input.kind, value: clean(await desktop.questions.list(input.value)) };
+        case "listPending":
+          return { kind: input.kind, value: clean(desktop.questions.listPending(input.value).map(({ notification, ...item }) => ({
+            ...item, notification: { method: notification.method, params: notification.params },
+          }))) };
+        case "listDismissed":
+          return { kind: input.kind, value: clean(await desktop.questions.listDismissed(input.value)) };
+      }
+    },
+    async researchRecords(input) {
+      switch (input.kind) {
+        case "snapshot":
+          return { kind: input.kind, value: clean(await desktop.research.snapshot(input.value)) };
+        case "changes":
+          return { kind: input.kind, value: clean(await desktop.research.changes(input.value)) };
+        case "events":
+          return { kind: input.kind, value: clean(await desktop.research.events(input.value)) };
+        case "search":
+          return { kind: input.kind, value: clean(await desktop.research.search(input.value)) };
+        case "readItem":
+          return { kind: input.kind, value: clean(await desktop.research.readItem(input.value)) };
+        case "harnessStatus":
+          return { kind: input.kind, value: clean(await desktop.research.harnessStatus(input.value)) };
+        case "harnessCheck":
+          return { kind: input.kind, value: clean(await desktop.research.harnessCheck(input.value)) };
+        case "listMathosSwarms":
+          return { kind: input.kind, value: clean(await desktop.research.listMathosSwarms(input.value)) };
+      }
+    },
+    async notificationsInbox(input) {
+      return { kind: input.kind, value: clean(await desktop.notices(input.value)) };
+    },
+  };
+  const writes: Pick<OwnerCommands, "todoChange" | "operatorRespond" | "researchApply" | "notificationsChange"> = {
+    async todoChange(_, input, caller) {
+      caller.recheck?.();
+      switch (input.kind) {
+        case "updateReview":
+          return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.updateReview(input.value)) } };
+        case "resolveTodo":
+          return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.resolveTodo(input.value)) } };
+        case "resolveTodosBatch":
+          return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.resolveTodosBatch(input.value)) } };
+        case "setItemChecked":
+          return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.setItemChecked(input.value)) } };
+        case "setProject":
+          return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.setProject(input.value)) } };
+        case "setAccess":
+          return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.setAccess(input.value)) } };
+        case "runAction":
+          return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.runAction(input.value)) } };
+        case "raisePlan":
+          return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.raisePlan(input.value)) } };
+        case "disarmReviewAutoFix":
+          return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.disarmReviewAutoFix(input.value)) } };
+        case "reviewCiDeployment":
+          return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.reviewCiDeployment(input.value)) } };
+        case "viewerStart":
+          return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.viewerStart(input.value)) } };
+      }
+    },
+    async operatorRespond(_, input, caller) {
+      caller.recheck?.();
+      switch (input.kind) {
+        case "reply":
+          return { ...completed, result: { kind: input.kind, value: clean(await desktop.questions.reply(input.value)) } };
+        case "markSeen":
+          await desktop.questions.markSeen(input.value);
+          return { ...completed, result: { kind: input.kind, value: {} } };
+        case "dismiss":
+          await desktop.questions.dismiss(input.value);
+          return { ...completed, result: { kind: input.kind, value: {} } };
+      }
+    },
+    async researchApply(_, input, caller) {
+      caller.recheck?.();
+      switch (input.kind) {
+        case "prepare":
+          return { ...completed, result: { kind: input.kind, value: clean(await desktop.research.prepare(input.value)) } };
+        case "work":
+          return { ...completed, result: { kind: input.kind, value: clean(await desktop.research.work(input.value)) } };
+        case "withdraw":
+          await desktop.research.withdraw(input.value);
+          return { ...completed, result: { kind: input.kind, value: {} } };
+        case "update":
+          return { ...completed, result: { kind: input.kind, value: clean(await desktop.research.update(input.value)) } };
+        case "harnessStart":
+          return { ...completed, result: { kind: input.kind, value: clean(await desktop.research.harnessStart(input.value)) } };
+        case "harnessReconcile":
+          return { ...completed, result: { kind: input.kind, value: clean(await desktop.research.harnessReconcile(input.value)) } };
+      }
+    },
+    async notificationsChange(_, input, caller) {
+      caller.recheck?.();
+      if (input.kind !== input.value.action) throw new CommandError(E.ERR_INVALID_REQUEST);
+      return { ...completed, result: { kind: input.kind, value: clean(await desktop.notices(input.value)) } };
+    },
+  };
+  return { reads, writes };
+}

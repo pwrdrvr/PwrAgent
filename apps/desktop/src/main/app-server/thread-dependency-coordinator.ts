@@ -735,6 +735,16 @@ export class ThreadDependencyCoordinator {
         : []),
       createdAt: now, updatedAt: now,
     };
+    // Before inserting a new checkout wait, check liveness inside the
+    // serialized critical section so a concurrent cancel_request never leaves
+    // a newly inserted "waiting" row observable to checkResourceCheckouts().
+    if (checkout && this.options.observeResourceCheckout
+      && !this.options.store.get(candidate.backend, candidate.threadId, candidate.id)) {
+      const live = await this.options.observeResourceCheckout(candidate);
+      if (live?.state === "failed") {
+        return this.mutationResponse(request, undefined, actor);
+      }
+    }
     // A replacement is the same plan pinned to later turns. Mark Done is a
     // judgement, final for the plan, and a prerequisite told about the plan
     // is not told again: both carry over from the waits it replaces, in the
@@ -1185,6 +1195,40 @@ export class ThreadDependencyCoordinator {
   }
 
   /**
+   * Active own-withdrawal guards keyed by `(backend, threadId, resourceId)`.
+   * While a thread is cancelling or releasing its own checkout, live
+   * `checkResourceCheckouts()` scans defer `"failed"` observations for that
+   * thread+resource so `service.subscribe` cannot race ahead of
+   * `withdrawEndedResourceCheckouts` and deliver a spurious failure wake.
+   */
+  private readonly withdrawingResourceCheckouts = new Map<string, number>();
+
+  private checkoutWithdrawalKey(target: Pick<ThreadDependency, "backend" | "threadId">, resourceId: string): string {
+    return `${identity(target)}\0${resourceId}`;
+  }
+
+  beginResourceCheckoutWithdrawal(
+    target: Pick<ThreadDependency, "backend" | "threadId">,
+    resourceId: string,
+  ): () => void {
+    const key = this.checkoutWithdrawalKey(target, resourceId);
+    this.withdrawingResourceCheckouts.set(key, (this.withdrawingResourceCheckouts.get(key) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const remaining = (this.withdrawingResourceCheckouts.get(key) ?? 1) - 1;
+      if (remaining > 0) this.withdrawingResourceCheckouts.set(key, remaining);
+      else this.withdrawingResourceCheckouts.delete(key);
+    };
+  }
+
+  private isWithdrawingResourceCheckout(item: ThreadDependency): boolean {
+    const resourceId = item.conditions[0]?.resourceCheckout?.resourceId;
+    return Boolean(resourceId && (this.withdrawingResourceCheckouts.get(this.checkoutWithdrawalKey(item, resourceId)) ?? 0) > 0);
+  }
+
+  /**
    * The thread cancelled or released its own request on this resource. A
    * continuation for a request that has ended now has no grant to wake for:
    * withdraw it rather than wake the thread to report its own action. That
@@ -1194,25 +1238,30 @@ export class ThreadDependencyCoordinator {
   async withdrawEndedResourceCheckouts(target: Pick<ThreadDependency, "backend" | "threadId">, resourceId: string): Promise<void> {
     const observe = this.options.observeResourceCheckout;
     if (!observe) return;
+    const releaseGuard = this.beginResourceCheckoutWithdrawal(target, resourceId);
     const withdrawable = (item: ThreadDependency | undefined): item is ThreadDependency => item !== undefined
       && (isPendingResourceCheckout(item) || (item.status === "dispatching" && item.conditions[0]?.resourceCheckout !== undefined))
       && item.conditions[0]!.resourceCheckout!.resourceId === resourceId;
-    const candidates = this.options.store.list(target.backend, target.threadId, { includeHistory: false }).filter(withdrawable);
-    for (const item of candidates) {
-      if ((await observe(item))?.state !== "failed") continue;
+    try {
       await this.serialize(async () => {
-        const current = this.options.store.get(item.backend, item.threadId, item.id);
-        if (!withdrawable(current)) return;
-        let changed: ThreadDependency;
-        if (current.status === "dispatching") {
-          changed = { ...current, status: "cancelled", updatedAt: this.now() };
-          if (!this.options.store.replace(current, changed)) return;
-        } else {
-          changed = this.options.store.cancel(current.backend, current.threadId, current.id, this.now());
+        const candidates = this.options.store.list(target.backend, target.threadId, { includeHistory: false }).filter(withdrawable);
+        for (const item of candidates) {
+          if ((await observe(item))?.state !== "failed") continue;
+          const current = this.options.store.get(item.backend, item.threadId, item.id);
+          if (!withdrawable(current)) continue;
+          let changed: ThreadDependency;
+          if (current.status === "dispatching") {
+            changed = { ...current, status: "cancelled", updatedAt: this.now() };
+            if (!this.options.store.replace(current, changed)) continue;
+          } else {
+            changed = this.options.store.cancel(current.backend, current.threadId, current.id, this.now());
+          }
+          this.forgetDelivery(changed);
+          await this.changed(changed);
         }
-        this.forgetDelivery(changed);
-        await this.changed(changed);
       });
+    } finally {
+      releaseGuard();
     }
   }
 
@@ -1222,9 +1271,12 @@ export class ThreadDependencyCoordinator {
     await Promise.all(this.options.store.active().filter(isPendingResourceCheckout).map(async (item) => {
       const observation = await observe(item);
       if (!observation) return;
+      if (observation.state === "failed" && this.isWithdrawingResourceCheckout(item)) return;
       await this.serialize(async () => {
         const current = this.options.store.get(item.backend, item.threadId, item.id);
-        if (current && isPendingResourceCheckout(current)) await this.evaluate(current, { localFileObservation: observation });
+        if (!current || !isPendingResourceCheckout(current)) return;
+        if (observation.state === "failed" && this.isWithdrawingResourceCheckout(current)) return;
+        await this.evaluate(current, { localFileObservation: observation });
       });
     }));
   }

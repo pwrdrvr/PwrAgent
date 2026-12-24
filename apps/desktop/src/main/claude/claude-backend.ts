@@ -1,4 +1,5 @@
 import { CompactTurnSteerDeferred } from "@pwragent/owner-core/thread-steer-submission-lifecycle";
+import { threadTurnError, turnFailureEntry } from "@pwragent/shared/turn-error";
 import { redactUrlCredentials } from "@pwragent/shared/network-proxy";
 import { markPlanSteps } from "@pwragent/shared/plan-step-stream";
 import {
@@ -23,6 +24,7 @@ import type {
   SDKResultMessage, SDKUserMessage, SlashCommand, UserPromptSubmitHookInput,
 } from "@anthropic-ai/claude-agent-sdk";
 import { loadClaudeAgentSdk } from "./claude-sdk";
+import { AGENT_CLI_ENV } from "../child-process-env";
 import type { OwnedAgentToolMcpRegistration } from "../agent-tools/agent-tool-mcp-server";
 import { resolveHostSpawnEnv } from "../host-spawn-env";
 import { hasInlineReasoningBodyText } from "@pwragent/shared/codex-protocol-items";
@@ -54,6 +56,7 @@ import type {
   AppServerThreadPlanStep,
   AppServerThreadReasoningEntry,
   AppServerThreadReplay,
+  AppServerThreadTurnMetadata,
   AppServerThreadReviewEntry,
   AppServerThreadSummary,
   AppServerTurnInputItem,
@@ -276,6 +279,11 @@ export type ClaudeBackendOptions = {
 
 const claudeBackendLog = getMainLogger("pwragent:claude-backend");
 
+/** How long an unasked retry waits after Claude could not list a folder's commands. */
+const COMMAND_PROBE_COOLDOWN_MS = 60_000;
+/** Shown to viewers on other machines too, so the cause stays in this machine's log. */
+const CLAUDE_CATALOG_UNAVAILABLE = "Claude Code didn't list its commands and skills for this folder. The PwrAgent log on the project's machine has the cause.";
+
 const MAX_TURN_STDERR_LENGTH = 4_096;
 
 /** Error subtypes are authoritative even when the producer leaves is_error false. */
@@ -290,6 +298,40 @@ function claudeReplay(
     lastAssistantMessage: messages.findLast((entry) => entry.role === "assistant")?.text,
     pagination: { supportsPagination: false, hasPreviousPage: false },
     threadStatus,
+  };
+}
+
+/** Shown to viewers on other machines too, so it names no "this computer". */
+function claudeSaveFailure(error: unknown): string {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  if (code === "ENOSPC" || code === "EDQUOT") {
+    return `The disk on this thread's computer is full (${code}), so PwrAgent stopped the turn. `
+      + "Free some space there, then send another message to continue.";
+  }
+  return `Could not save Claude history: ${error instanceof Error ? error.message : String(error)}`;
+}
+
+/**
+ * Only a live turn can be running. Saved history can say otherwise when the
+ * turn's end never reached it: the disk was full, or PwrAgent quit mid-turn.
+ * Rows of a background task that still runs come from its session, not here.
+ */
+function settleClaudeEntry(
+  entry: AppServerThreadEntry, liveTurnId: string | undefined,
+  ends: ReadonlyMap<string, AppServerThreadTurnMetadata>,
+): AppServerThreadEntry {
+  if (entry.turn && entry.turn.id === liveTurnId) return entry;
+  const open = entry.turn?.status === "in_progress";
+  const turn = open ? ends.get(entry.turn!.id) ?? { ...entry.turn!, status: "interrupted" as const } : entry.turn;
+  const settled = open ? { ...entry, turn } : entry;
+  if ((settled.type !== "activity" && settled.type !== "review" && settled.type !== "reasoning") || settled.status !== "in_progress") return settled;
+  // A row can only have completed if its turn did since this history was read.
+  const status = turn?.status === "failed" ? "failed" : open && turn?.status === "completed" ? "completed" : "cancelled";
+  if (settled.type === "reasoning") return { ...settled, status: "completed" };
+  if (settled.type === "review") return { ...settled, status };
+  return {
+    ...settled, status,
+    details: settled.details.map((detail) => detail.status === "in_progress" ? { ...detail, status } : detail),
   };
 }
 
@@ -465,7 +507,8 @@ const CLAUDE_AUTH_CHANGING_ENV_NAMES = new Set<string>([
  * of its own; this bounds the wait when it does not.
  */
 const CLAUDE_TASK_FOLLOW_UP_GRACE_MS = 5_000;
-const CLAUDE_MCP_STARTUP_TIMEOUT_MS = 30_000;
+/** Bounds each MCP step of a launch. Raise `START_TURN_TIMEOUT_MS` with it. */
+export const CLAUDE_MCP_STARTUP_TIMEOUT_MS = 30_000;
 
 function checkClaudeMcpServerResults(
   servers: NonNullable<Options["mcpServers"]>,
@@ -1005,6 +1048,8 @@ export class ClaudeBackend {
    * `sessions` before its last turn's terminal event has reached listeners.
    */
   private readonly sessionRuns = new Set<Promise<void>>();
+  /** How recent turns ended. A read can hold history from just before the end was saved. */
+  private readonly recentTurnEnds = new Map<string, AppServerThreadTurnMetadata>();
   private closing = false;
   private closeOperation?: Promise<void>;
   /** Threads a rewind is changing; a message for one waits in the queue. */
@@ -1055,7 +1100,7 @@ export class ClaudeBackend {
   private readonly catalogVersions = new Map<string, number>();
   private readonly commandProbes = new Map<string, Promise<ClaudeCommandCatalog>>();
   private readonly mcpServerProbes = new Map<string, Promise<McpServerStatus[]>>();
-  private readonly commandProbeRetryAt = new Map<string, number>();
+  private readonly commandProbeFailedAt = new Map<string, number>();
   private terminalCommands = new Set(CLAUDE_TERMINAL_COMMANDS_SEED);
 
   constructor(private readonly options: ClaudeBackendOptions) {
@@ -1773,18 +1818,22 @@ export class ClaudeBackend {
         contextWindow: live?.contextWindow ?? session.contextWindow,
       }, options);
     }
+    // A task row can finish, and leave its session, while history is read.
+    const taskRows = [...this.sessions.get(threadId)?.toolRows.values() ?? []];
     const history = await this.store.transcript(threadId);
     if (options?.before === undefined && options?.importReviews) history.importReviews(options.importReviews);
 
     const live = this.sessions.get(threadId);
     const liveEntries = new Map(live?.turn?.entries);
     // A task row that outlived its turn changes after that turn was saved.
-    for (const { entry } of live?.toolRows.values() ?? []) liveEntries.set(entry.id, entry);
+    for (const { entry } of [...taskRows, ...live?.toolRows.values() ?? []]) liveEntries.set(entry.id, entry);
     const status = live?.turn ? "active" : "idle";
+    const settle = (rows: AppServerThreadEntry[]) => rows.map((entry) => liveEntries.has(entry.id)
+      ? entry : settleClaudeEntry(entry, live?.turn?.turnId, this.recentTurnEnds));
     const contextWindow = live?.contextWindow ?? session.contextWindow;
     const page = history.page(options ?? {}, liveEntries);
     if (!page || page.unresolvedCursor) {
-      const rows = await withRetainedFilePaths(page?.entries ?? history.entries(), { backend: "claude", threadId });
+      const rows = await withRetainedFilePaths(settle(page?.entries ?? history.entries()), { backend: "claude", threadId });
       const entries = new Map(rows.map((entry) => [entry.id, entry]));
       if (!page) for (const entry of liveEntries.values()) entries.set(entry.id, entry);
       return pageNormalizedReplay(
@@ -1792,7 +1841,7 @@ export class ClaudeBackend {
         { ...options, backend: "claude", threadId },
       );
     }
-    const entries = groupClaudeActivities(await withRetainedFilePaths(page.entries, { backend: "claude", threadId }));
+    const entries = groupClaudeActivities(await withRetainedFilePaths(settle(page.entries), { backend: "claude", threadId }));
     const replay = { ...claudeReplay(entries, status), contextWindow };
     if (options?.limit === undefined && options?.before === undefined) return replay;
     return replayWithEntries(replay, entries, mintEntryCursorPagination(
@@ -1811,7 +1860,9 @@ export class ClaudeBackend {
     turnId?: string,
   ): Promise<AppServerThreadReasoningEntry | undefined> {
     const liveEntry = this.sessions.get(threadId)?.turn?.entries.get(entryId);
-    const candidate = liveEntry ?? (await this.store.transcript(threadId)).entryById(entryId);
+    const saved = liveEntry ? undefined : (await this.store.transcript(threadId)).entryById(entryId);
+    const live = this.sessions.get(threadId);
+    const candidate = liveEntry ?? (saved && settleClaudeEntry(saved, live?.turn?.turnId, this.recentTurnEnds));
     if (candidate?.type !== "reasoning") return undefined;
     if (turnId && candidate.turn?.id !== turnId) return undefined;
     return candidate;
@@ -2138,6 +2189,7 @@ export class ClaudeBackend {
         ...(claudeEnvFile ? { CLAUDE_ENV_FILE: claudeEnvFile.filePath } : {}),
         PWRAGENT_BACKEND: "claude",
         PWRAGENT_THREAD_ID: threadId,
+        [AGENT_CLI_ENV]: "claude",
       }, { contextWindow: config.contextWindow }), overlay);
       if (overlay?.hasSecrets) current.redactSecrets = (text) => overlay.redact(text);
       controller.signal.throwIfAborted();
@@ -2370,7 +2422,11 @@ export class ClaudeBackend {
       const done = current.done = this.consume(current);
       // consume owns every error after launch, including terminal notification.
       this.sessionRuns.add(done);
-      void done.catch(() => {}).finally(() => this.sessionRuns.delete(done));
+      void done.catch((error) => {
+        claudeBackendLog.warn("Claude session ended with an error", {
+          threadId, turnId: turn.turnId, error: error instanceof Error ? error.message : String(error),
+        });
+      }).finally(() => this.sessionRuns.delete(done));
       return { backend: "claude", threadId, turnId: turn.turnId };
     } catch (error) {
       const cancelled = controller.signal.aborted;
@@ -2663,7 +2719,9 @@ export class ClaudeBackend {
     }
     try {
       const loginRejected = !cancelled && await this.observeTurnAuth(turn, usesProviderAuth, failure);
-      await this.store.append(threadId, this.unsavedTurnEntries(turn), end);
+      this.rememberTurnEnd({ id: turn.turnId, status, startedAt: turn.startedAt });
+      try { await this.store.append(threadId, this.unsavedTurnEntries(turn), end); }
+      catch (error) { this.holdUnsavedTurn(threadId, turn, end, failure, error); }
       if (cancelled) {
         await this.emit({ method: "turn/cancelled", params: {
           threadId, turnId: turn.turnId, turn: { id: turn.turnId, status: "cancelled", startedAt: turn.startedAt },
@@ -2681,6 +2739,38 @@ export class ClaudeBackend {
       } });
     } finally {
       turn.ended.resolve();
+    }
+  }
+
+  private rememberTurnEnd(turn: AppServerThreadTurnMetadata): void {
+    this.recentTurnEnds.set(turn.id, turn);
+    if (this.recentTurnEnds.size > 256) this.recentTurnEnds.delete(this.recentTurnEnds.keys().next().value!);
+  }
+
+  /** Keep a turn's end that could not be saved, with a row that says why it failed. */
+  private holdUnsavedTurn(
+    threadId: string, turn: RunningTurn,
+    end: Parameters<ClaudeSessionStore["holdUnsaved"]>[2] & {}, failure: string, error: unknown,
+  ): void {
+    claudeBackendLog.warn("Could not save the end of a Claude turn", {
+      threadId, turnId: turn.turnId, error: error instanceof Error ? error.message : String(error),
+    });
+    const entries = this.unsavedTurnEntries(turn);
+    if (end.status === "failed") {
+      const { turnId: id, status, startedAt } = end;
+      entries.push(turnFailureEntry(threadTurnError(id, { message: failure }, end.completedAt ?? Date.now()), { id, status, startedAt }));
+    }
+    this.store.holdUnsaved(threadId, entries, end);
+  }
+
+  /** Save a row whose turn has ended. No turn is left to fail, or to save it again. */
+  private async appendAfterTurn(threadId: string, entry: AppServerThreadEntry): Promise<void> {
+    try { await this.store.append(threadId, [entry]); }
+    catch (error) {
+      claudeBackendLog.warn("Could not save a Claude row after its turn", {
+        threadId, itemId: entry.id, error: error instanceof Error ? error.message : String(error),
+      });
+      this.store.holdUnsaved(threadId, [entry]);
     }
   }
 
@@ -3436,13 +3526,14 @@ export class ClaudeBackend {
       if (!row || row.entry.status !== "in_progress") continue;
       row.entry.status = cancelled ? "cancelled" : "failed";
       row.entry.details = row.entry.details.map((detail) => ({ ...detail, status: row.entry.status }));
+      const warn = (error: unknown) => claudeBackendLog.warn("Could not close a Claude task row", { threadId, itemId: id, error });
       try {
+        // The open turn's own end saves its rows if this cannot.
         if (row.turnId === live.turn?.turnId) await this.appendTurnEntries(threadId, live.turn, [row.entry]);
-        else await this.store.append(threadId, [row.entry]);
-        await this.emit({ method: "item/completed", params: { threadId, turnId: row.turnId, item: claudeActivityItem(row.entry) } });
-      } catch (error) {
-        claudeBackendLog.warn("Could not close a Claude task row", { threadId, itemId: id, error });
-      }
+        else await this.appendAfterTurn(threadId, row.entry);
+      } catch (error) { warn(error); }
+      try { await this.emit({ method: "item/completed", params: { threadId, turnId: row.turnId, item: claudeActivityItem(row.entry) } }); }
+      catch (error) { warn(error); }
     }
   }
 
@@ -3471,8 +3562,15 @@ export class ClaudeBackend {
       await this.store.append(threadId, this.unsavedTurnEntries(turn), end);
       await this.saveSessionMetadata(live);
     } catch (error) {
-      failure = `Could not save Claude history: ${error instanceof Error ? error.message : String(error)}`;
+      failure = claudeSaveFailure(error);
+      const saveEnd = { ...end, status: cancelled ? "cancelled" : "failed" } as const;
+      for (const entry of turn.entries.values()) entry.turn = { ...entry.turn!, status: saveEnd.status };
+      this.holdUnsavedTurn(threadId, turn, saveEnd, failure, error);
     }
+    this.rememberTurnEnd({
+      id: turnId, status: cancelled ? "cancelled" : failure ? "failed" : "completed",
+      startedAt: end.startedAt, completedAt: end.completedAt,
+    });
     if (live.turn === turn) live.turn = undefined;
     // A task row outlives its turn only while its task runs.
     const running = live.tasks.runningToolUseIds();
@@ -3480,8 +3578,13 @@ export class ClaudeBackend {
       if (!running.has(id) && !live.launchedToolUseIds.has(id) && !live.detachedToolUseIds.has(id)) live.toolRows.delete(id);
     }
     try {
-      await release?.();
-      for (const notification of settledReasoning.notifications) await this.emit(notification);
+      try {
+        await release?.();
+        for (const notification of settledReasoning.notifications) await this.emit(notification);
+      } catch (error) {
+        // Viewers learn only from the terminal event below that the turn ended.
+        claudeBackendLog.warn("Could not report the end of a Claude turn's work", { threadId, turnId, error });
+      }
       const diagnostics = {
         threadId, turnId, status: cancelled ? "cancelled" : failure ? "failed" : "completed",
         receivedResult: Boolean(turn.lastResult), ...turn.resultSummary, pendingSteerCount: turn.pendingSteers.size,
@@ -3774,7 +3877,7 @@ export class ClaudeBackend {
       await this.appendTurnEntries(threadId, live.turn, [entry]);
     } else {
       live.toolRows.delete(entry.id);
-      await this.store.append(threadId, [entry]);
+      await this.appendAfterTurn(threadId, entry);
     }
     await this.emit({ method: "item/completed", params: { threadId, turnId: row.turnId, item: claudeActivityItem(entry, output) } });
   }
@@ -4096,6 +4199,10 @@ export class ClaudeBackend {
     return this.planLimits.snapshot("claude")?.account;
   }
 
+  confirmedUsageWindows() {
+    return this.planLimits.confirmedWindows("claude");
+  }
+
   /** The limits summary() shows, as a Usage Activity reading. */
   limitObservation(): UsageLimitObservation | undefined {
     const reading = this.planLimits.snapshot("claude");
@@ -4223,9 +4330,12 @@ export class ClaudeBackend {
    * Slash commands and skills for a thread or a launchpad folder. A folder
    * Claude has not reported for yet is asked once, through a session that
    * receives no prompt. A failed probe waits a minute before the next try, so
-   * a `/` typed while the CLI is broken cannot spawn a process per keystroke.
+   * a `/` typed while the CLI is broken cannot spawn a process per keystroke;
+   * `refresh` is the operator asking, and skips that wait. An answer with no
+   * list because Claude could not be read carries `error`, so a viewer never
+   * takes it for a folder without skills.
    */
-  async listCatalog(params: { threadId?: string; cwd?: string }): Promise<ClaudeCommandCatalog> {
+  async listCatalog(params: { threadId?: string; cwd?: string; refresh?: boolean }): Promise<ClaudeCommandCatalog & { error?: string }> {
     const cwd = (params.threadId ? await this.store.read(params.threadId).then((session) => session.cwd, () => undefined) : undefined)
       ?? params.cwd;
     const empty: ClaudeCommandCatalog = { commands: [], skills: [] };
@@ -4234,7 +4344,12 @@ export class ClaudeBackend {
     if (known) return known;
     const inFlight = this.commandProbes.get(cwd);
     if (inFlight) return await inFlight;
-    if (Date.now() < (this.commandProbeRetryAt.get(cwd) ?? 0)) return empty;
+    const failed = { ...empty, error: CLAUDE_CATALOG_UNAVAILABLE };
+    const failedAt = this.commandProbeFailedAt.get(cwd);
+    // A clock that moved back leaves a negative age, which ends the wait.
+    const failureAge = failedAt === undefined ? undefined : Date.now() - failedAt;
+    if (!params.refresh && failureAge !== undefined && failureAge >= 0 && failureAge < COMMAND_PROBE_COOLDOWN_MS) return failed;
+    const startedAt = Date.now();
     const probe = (async () => {
       try {
         const { executable } = await this.requireInstallation();
@@ -4250,11 +4365,25 @@ export class ClaudeBackend {
         if (fresher) return fresher;
         if (!this.skillEvidenceByCwd.has(cwd)) this.skillEvidenceByCwd.set(cwd, skills);
         const catalog = await this.updateCatalog(cwd, commands, { probe: true });
-        if (!catalog) this.commandProbeRetryAt.set(cwd, Date.now() + 60_000);
-        return this.catalogByCwd.get(cwd) ?? catalog ?? empty;
-      } catch {
-        this.commandProbeRetryAt.set(cwd, Date.now() + 60_000);
-        return empty;
+        const listed = this.catalogByCwd.get(cwd) ?? catalog;
+        if (!listed) {
+          // Keep a blank probe's listing from sorting the next probe's rows.
+          if (this.skillEvidenceByCwd.get(cwd) === skills) this.skillEvidenceByCwd.delete(cwd);
+          throw new Error("Claude Code listed no commands or skills.");
+        }
+        this.commandProbeFailedAt.delete(cwd);
+        return listed;
+      } catch (error) {
+        // A live turn's report stands even though the probe beside it failed.
+        const reported = this.catalogByCwd.get(cwd);
+        if (reported) return reported;
+        this.commandProbeFailedAt.set(cwd, Date.now());
+        if (!this.closing) {
+          claudeBackendLog.error("Could not list Claude commands and skills", {
+            cwd, elapsedMs: Date.now() - startedAt, error: error instanceof Error ? error.message : String(error),
+          });
+        }
+        return failed;
       } finally {
         this.commandProbes.delete(cwd);
       }
@@ -4536,7 +4665,7 @@ export class ClaudeBackend {
         await this.appendTurnEntries(threadId, turn, [entry]);
         turn.hasCompletedToolActivity = true;
       } else {
-        await this.store.append(threadId, [entry]);
+        await this.appendAfterTurn(threadId, entry);
         live.toolRows.delete(entry.id);
       }
       if (launchedTask) continue;
@@ -4628,7 +4757,7 @@ export class ClaudeBackend {
         await this.appendTurnEntries(threadId, turn, [entry]);
         turn.entries.set(entry.id, entry);
       } else {
-        await this.store.append(threadId, [entry]);
+        await this.appendAfterTurn(threadId, entry);
       }
     };
     const record = async (summary: string, label: string, tone?: "warning", noticeId?: string) => {
@@ -5462,6 +5591,8 @@ export class ClaudeBackend {
     // A session already gone from `sessions` may still be reporting its last
     // turn, and that report's listeners read the store and the workspace.
     await Promise.allSettled([...this.sessionRuns]);
+    const unsaved = await this.store.saveAllUnsaved();
+    if (unsaved.length > 0) claudeBackendLog.warn("Closing with Claude history that could not be saved", { threadIds: unsaved });
     await this.rateLimitWrites;
   }
 }

@@ -571,7 +571,7 @@ describe("connect-inventory project labels", () => {
             key: safeSegmentArb.map((segment) => `directory:/projects/${segment}`),
             label: fc.oneof(
               safeSegmentArb,
-              fc.string({ minLength: 101, maxLength: 130 }),
+              fc.stringMatching(/^[A-Za-z0-9][A-Za-z0-9 _.-]{99,128}[A-Za-z0-9]$/),
             ),
           }),
           { nil: undefined },
@@ -1093,5 +1093,46 @@ describe("connect-inventory project labels", () => {
       ),
       { numRuns: dstRunCount(8) },
     );
+  });
+
+  it("never emits raw workstation paths, non-standard Unix paths, whitespace, pwr_ instance IDs, or internal project keys in wire field 20", () => {
+    const opaqueLabels = [
+      "/Users/dev/work/beacon",
+      "/home/dev/repos/atlas",
+      "/workspace/repo",
+      "/repos/app",
+      "./repo",
+      "../repo",
+      "foo\\bar",
+      "   ",
+      "~/dev/secret-repo",
+      "C:\\Users\\dev\\repo",
+      "\\\\fileserver\\share\\repo",
+      "directory:/Users/dev/work/beacon",
+      "proj:deadbeef1234",
+      "pwr_10000001-aaaa-4bbb-8ccc-000000000001",
+      "10000001-aaaa-4bbb-8ccc-000000000001",
+    ];
+    for (const label of opaqueLabels) {
+      const thread = makeThread({
+        checkoutProject: { key: "proj:opaque-check", label },
+        linkedDirectories: [],
+      });
+      const row = threadRow(thread, EMPTY_INDEX, 1_700_000_000_000, "list");
+      expect(row.has(20), `field 20 should omit opaque label: ${JSON.stringify(label)}`).toBe(false);
+
+      // When checkoutProject.label is opaque/whitespace, fall through to a valid linked directory label.
+      const fallbackThread = makeThread({
+        checkoutProject: { key: "proj:opaque-check", label },
+        linkedDirectories: [{
+          id: "dir-1",
+          kind: "local",
+          label: "atlas",
+          path: "/workspace/atlas",
+        }],
+      });
+      const fallbackRow = threadRow(fallbackThread, EMPTY_INDEX, 1_700_000_000_000, "list");
+      expect(fallbackRow.get(20), `should fall through past ${JSON.stringify(label)}`).toBe("atlas");
+    }
   });
 });

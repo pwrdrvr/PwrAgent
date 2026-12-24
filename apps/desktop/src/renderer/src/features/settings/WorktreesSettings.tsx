@@ -14,7 +14,6 @@ import {
   SettingsPanelHead,
   SettingsSection,
   SettingsSectionStack,
-  ToggleField,
 } from "./SettingsLayout";
 import { sourceBadge } from "./settings-fields";
 
@@ -88,18 +87,6 @@ export function WorktreesSettings(props: {
               disabled={props.saving}
               desktopApi={props.desktopApi}
               onWriteConfig={props.onWriteConfig}
-            />
-          ) : null}
-
-          {storage.value === "user-home" && props.snapshot.worktrees.baseDirectory ? (
-            <ToggleField
-              label="Use for Codex threads too"
-              sub="Codex threads' worktrees go to the codex folder inside this folder. Codex Desktop lists only worktrees in its own folder, so it won't show these."
-              checked={props.snapshot.worktrees.baseDirectoryIncludesCodex === true}
-              disabled={props.saving || !props.onWriteConfig}
-              onChange={async (baseDirectoryIncludesCodex) => {
-                await props.onWriteConfig?.({ worktrees: { baseDirectoryIncludesCodex } });
-              }}
             />
           ) : null}
 
@@ -214,7 +201,7 @@ function WorktreeFolderField(props: {
     <SettingsField
       layout="stacked"
       label="Worktree folder"
-      sub="Put worktrees on a drive with more room. Existing worktrees stay where they are."
+      sub="New worktrees for every thread, Codex included, go here. Existing worktrees stay where they are."
       error={error ?? (props.baseDirectory ? folderStatusError(props.baseDirectory, status) : undefined)}
       control={
         <div className="worktree-folder__row">

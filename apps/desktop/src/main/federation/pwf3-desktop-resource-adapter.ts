@@ -14,7 +14,7 @@ import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { threadInboxRoot, THREAD_FILE_MIME } from "../app-server/thread-file-delivery";
 import { MAX_TURN_INPUT_ATTACHMENT_BYTES as maxBytes, sanitizeTurnAttachmentName } from "../app-server/turn-input-attachment-files";
 import { checkHostFilePathSafety, readSafeRegularFileBounded, resolveCanonicalPwragentRoots } from "../host-path-safety";
-import { readTranscriptImageProtocolRequest, toTranscriptImageProtocolUrl } from "../transcript-images";
+import { parseSupportedImageDataUrl, readTranscriptImageProtocolRequest, toTranscriptImageProtocolUrl } from "../transcript-images";
 import { FILE_PUSH_MAX_BYTES, type FilePushResult } from "@pwragent/federation/federation-file-push";
 import { reconnectUpload, type ResourceHost, type ResourceRpc, type UploadProgress } from "./pwf3-resource-rpc";
 
@@ -30,6 +30,9 @@ type Access = {
   canRead(viewer: string, thread: ThreadKey, purpose: Download["purpose"]): boolean;
   // Resolve only retained URLs belonging to this thread, through the owning
   // media service. Never interpret a caller's URL as a filesystem path.
+  ownerMedia?(caller: string, selector: Extract<Download["selector"], { url: string }>):
+    ReturnType<NonNullable<Resources["download"]>>;
+  inlineMedia?: ReturnType<typeof desktopHistoryMedia>["inline"];
   retainedMedia?(caller: string, thread: ThreadKey, selector: Extract<Download["selector"], { url: string }>):
     ReturnType<NonNullable<Resources["download"]>>;
   inbox?: string;
@@ -56,16 +59,51 @@ async function readImage(url: string, additionalAllowedRoots: string[]) {
 
 export function desktopHistoryMedia(owner: string, options: Pick<Access, "registry" | "canRead">) {
   const canRead = (viewer: string, thread: ThreadKey) => options.canRead(viewer, thread, "transcriptMedia");
+  // Inline-only providers cannot re-read a turn by selector. Retain just
+  // the authorized bytes, bounded across every viewer of this engine.
+  type Inline = { name: string; mediaType: string; bytes: Buffer; expires: number };
+  const retained = new Map<string, Inline>();
+  let retainedBytes = 0;
+  const budget = 32 * 1024 * 1024;
+  const key = (viewer: string, thread: ThreadKey, turnId: string, id: string) =>
+    JSON.stringify([viewer, thread.backend, thread.threadId, turnId, id]);
+  function evict(id: string) {
+    retainedBytes -= retained.get(id)!.bytes.length;
+    retained.delete(id);
+  }
   return {
     canRead,
+    inline(viewer: string, thread: ThreadKey, turnId: string, id: string) {
+      const entry = key(viewer, thread, turnId, id);
+      const cached = retained.get(entry);
+      if (!cached) return;
+      if (cached.expires <= Date.now()) return evict(entry);
+      if (canRead(viewer, thread)) return cached;
+    },
     capture(viewer: string, thread: ThreadKey) {
       // Resolve the owner roots lazily once per authorized capture, even for
       // long tool transcripts with multiple screenshots per activity.
       let roots: Promise<string[]> | undefined;
       return async (turnId: string, itemId: string, index: number, url: string): Promise<ResourceRef | undefined> => {
-        // A selector is redeemable only via readThreadTurnReplay, which
-        // currently supports Codex. Other providers keep the image slot.
-        if (thread.backend !== "codex" || !canRead(viewer, thread)) return;
+        if (!canRead(viewer, thread)) return;
+        if (url.startsWith("data:")) {
+          if (url.length > budget * 2) fail(E.ERR_ITEM_TOO_LARGE);
+          const image = parseSupportedImageDataUrl(url);
+          if (!image || !MCP_RESOURCE_IMAGE_MIME_TYPES.has(image.mimeType)) return;
+          const bytes = image.buffer;
+          if (bytes.length > budget) fail(E.ERR_ITEM_TOO_LARGE);
+          const digest = hash(bytes);
+          const transferId = Buffer.from(digest).toString("hex");
+          const entry = key(viewer, thread, turnId, transferId);
+          if (retained.has(entry)) evict(entry);
+          while (retainedBytes + bytes.length > budget || retained.size >= 512) evict(retained.keys().next().value!);
+          const expires = Date.now() + 600000;
+          retained.set(entry, { name: "image", mediaType: image.mimeType, expires, bytes });
+          retainedBytes += bytes.length;
+          return { owner, transferId, purpose: "transcriptMedia", digest, length: BigInt(bytes.length),
+            name: "image", mediaType: image.mimeType, lifetime: BigInt(expires) };
+        }
+        if (thread.backend !== "codex") return;
         roots ??= options.registry.getThreadTranscriptImageRoots({ backend: thread.backend, threadId: thread.threadId });
         const allowed = await roots;
         if (!canRead(viewer, thread)) return;
@@ -87,6 +125,10 @@ export function createDesktopResourceAdapter(options: Access): Resources {
     inbox: options.inbox ?? threadInboxRoot(),
     filePushEnabled: options.filePushEnabled,
     async download({ purpose, target, selector }, caller) {
+      if (target.kind === "owner" && purpose === "transcriptMedia" && "url" in selector) {
+        if (!options.ownerMedia) fail(E.ERR_PROFILE_UNSUPPORTED);
+        return options.ownerMedia(caller, selector);
+      }
       if (target.kind !== "thread" || !isAppServerBackendKind(target.thread.backend)) fail();
       const key = { backend: target.thread.backend, threadId: target.thread.threadId };
       const check = () => {
@@ -101,6 +143,8 @@ export function createDesktopResourceAdapter(options: Access): Resources {
           return source;
         }
         if (!("turnId" in selector)) fail();
+        const inline = options.inlineMedia?.(caller, key, selector.turnId, selector.itemId);
+        if (inline) return { name: inline.name, mediaType: inline.mediaType, bytes: inline.bytes };
         const turn = await registry.readThreadTurnReplay({ ...key, turnId: selector.turnId });
         for (const entry of turn?.entries ?? []) {
           if (entry.turn?.id !== selector.turnId) continue;
@@ -204,7 +248,7 @@ export function desktopTransfers(client: Client, owner: string) {
   async function download(request: Omit<Download, "direction">, signal?: AbortSignal, expected?: ResourceRef) {
     signal?.throwIfAborted();
     if (expected && expected.lifetime <= BigInt(Date.now())) fail(E.ERR_RESOURCE_NOT_FOUND);
-    const { ref } = await client.prepare(owner, { ...request, direction: "download" }, signal);
+    const { ref, media } = await client.prepare(owner, { ...request, direction: "download" }, signal);
     try {
       if (ref.owner !== owner || ref.purpose !== request.purpose || ref.length > BigInt(maxBytes)) fail(E.ERR_CONFLICT);
       // A stable history selector may now resolve to different bytes.
@@ -216,7 +260,7 @@ export function desktopTransfers(client: Client, owner: string) {
       }
       const bytes = await client.download(ref, undefined, signal);
       await verifiedCommit(client, ref, bytes, signal);
-      return { ref, bytes };
+      return { ref, bytes, ...(media && { media }) };
     } catch (error) {
       await client.abort(ref).catch(() => {});
       throw error;
@@ -227,8 +271,11 @@ export function desktopTransfers(client: Client, owner: string) {
     upload,
     releaseUpload,
     download,
-    launchpadInput(projectKey: string, name: string, mediaType: string, bytes: Uint8Array, signal?: AbortSignal) {
-      return upload({ purpose: "turnInput", target: { kind: "project", projectKey }, name, mediaType }, bytes, signal);
+    launchpadInput(projectKey: string, name: string, mediaType: string, bytes: Uint8Array, signal?: AbortSignal, report?: import("./pwf3-resource-rpc").UploadProgress) {
+      return upload({ purpose: "turnInput", target: { kind: "project", projectKey }, name, mediaType }, bytes, signal, report);
+    },
+    retained(selector: Extract<Download["selector"], { url: string }>, signal?: AbortSignal) {
+      return download({ purpose: "transcriptMedia", target: { kind: "owner", owner }, selector }, signal);
     },
     transcriptUrl(thread: ThreadKey, selector: Extract<Download["selector"], { url: string }>, signal?: AbortSignal) {
       return download({ purpose: "transcriptMedia", target: { kind: "thread", thread }, selector }, signal);
@@ -236,14 +283,14 @@ export function desktopTransfers(client: Client, owner: string) {
     filePush(name: string, bytes: Uint8Array, signal?: AbortSignal, report?: import("./pwf3-resource-rpc").UploadProgress) {
       return upload({ purpose: "filePush", target: { kind: "owner", owner }, name, mediaType: "application/octet-stream" }, bytes, signal, report);
     },
-    turnInput(thread: ThreadKey, name: string, mediaType: string, bytes: Uint8Array, signal?: AbortSignal) {
-      return upload({ purpose: "turnInput", target: { kind: "thread", thread }, name, mediaType }, bytes, signal);
+    turnInput(thread: ThreadKey, name: string, mediaType: string, bytes: Uint8Array, signal?: AbortSignal, report?: import("./pwf3-resource-rpc").UploadProgress) {
+      return upload({ purpose: "turnInput", target: { kind: "thread", thread }, name, mediaType }, bytes, signal, report);
     },
-    messagingAttachment(destination: Destination, name: string, mediaType: string, bytes: Uint8Array, signal?: AbortSignal) {
-      return upload({ purpose: "messagingAttachment", target: messagingTarget(destination), name, mediaType }, bytes, signal);
+    messagingAttachment(destination: Destination, name: string, mediaType: string, bytes: Uint8Array, signal?: AbortSignal, report?: import("./pwf3-resource-rpc").UploadProgress) {
+      return upload({ purpose: "messagingAttachment", target: messagingTarget(destination), name, mediaType }, bytes, signal, report);
     },
-    threadFile(thread: ThreadKey, name: string, bytes: Uint8Array, signal?: AbortSignal) {
-      return upload({ purpose: "threadFile", target: { kind: "thread", thread }, name, mediaType: THREAD_FILE_MIME }, bytes, signal);
+    threadFile(thread: ThreadKey, name: string, bytes: Uint8Array, signal?: AbortSignal, report?: import("./pwf3-resource-rpc").UploadProgress) {
+      return upload({ purpose: "threadFile", target: { kind: "thread", thread }, name, mediaType: THREAD_FILE_MIME }, bytes, signal, report);
     },
     async transcriptMedia(thread: ThreadKey, turnId: string, reference: ResourceRef, signal?: AbortSignal) {
       if (reference.owner !== owner || reference.purpose !== "transcriptMedia") fail();

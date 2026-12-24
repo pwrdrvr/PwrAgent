@@ -147,6 +147,38 @@ for (const theme of ["dark", "light"] as const) {
   });
 }
 
+for (const theme of ["dark", "light"] as const) {
+  test(`an expired gateway token offers renewal, not re-pairing (${theme})`, async ({ page }, testInfo) => {
+    for (const { query, name } of [
+      { query: "cloudflare=expired", name: "Renew and reconnect" },
+      { query: "cloudflare=expired&repair=read", name: "Cancel" },
+      { query: "cloudflare=expired&repair=renewal", name: "Repair again" },
+      { query: "cloudflare=expired&repair=checks", name: "Repair again" },
+      { query: "cloudflare=expiring", name: "Renew token" },
+    ]) {
+      await openPane(page, `theme=${theme}&${query}`);
+      const connect = page.getByRole("region", { name: "PwrAgent Connect" });
+      if (query.includes("repair=")) await connect.getByRole("button", { name: "Renew and reconnect" }).click();
+      const phone = connect.getByRole("group", { name: "iPhone pairing" });
+      await expect(phone.getByRole("button", { name })).toBeVisible();
+      await expect(phone.getByRole("button", { name: "Repair and pair iPhone" })).toHaveCount(0);
+      for (const width of WIDTHS) {
+        await page.setViewportSize({ width, height: VIEWPORT_HEIGHT });
+        expect(await overflowing(page, ".connect-repair, .connect-route__node, .connect-repair__step, [aria-label=\"iPhone pairing\"] :is(p, button):visible"),
+          `${query} ${width}px`).toEqual([]);
+      }
+      await page.setViewportSize({ width: WIDTHS[0], height: VIEWPORT_HEIGHT });
+      const { violations } = await runAxeAudit(page, ".settings-content");
+      expect(violations.map((violation) => ({
+        id: violation.id, targets: violation.nodes.map((node) => node.target.join(" ")),
+      })), query).toEqual([]);
+      if (process.env.PWRAGENT_SCREENSHOT_CAPTURE === "1") {
+        await phone.screenshot({ path: testInfo.outputPath(`${query.replace(/\W+/g, "-")}-${theme}.png`) });
+      }
+    }
+  });
+}
+
 test("a refreshed gateway pairs, and a build mismatch is a note beside it", async ({ page }, testInfo) => {
   for (const scenario of ["refreshed", "mismatch"] as const) {
     await openPane(page, `theme=dark&cloudflare=${scenario}`);
@@ -161,3 +193,54 @@ test("a refreshed gateway pairs, and a build mismatch is a note beside it", asyn
     }
   }
 });
+
+for (const theme of ["dark", "light"] as const) {
+  test(`computers whose tokens are due can be renewed one by one (${theme})`, async ({ page }, testInfo) => {
+    await openPane(page, `theme=${theme}&connect=tokens`);
+    const connect = page.getByRole("region", { name: "PwrAgent Connect" });
+    await expect(connect.getByText("Gateway connected", { exact: true })).toBeVisible();
+    await expect(connect.getByRole("note").filter({ hasText: /own Cloudflare token expires .* Check now renews it/ })).toBeVisible();
+    // Open without a click: the notice that brought the operator here says to renew.
+    const rows = connect.locator(".cloudflare-setup__funnel .cloudflare-setup__client");
+    await expect(rows).toHaveCount(4);
+    const laptop = rows.filter({ hasText: "Travel laptop" });
+    await expect(laptop).toContainText(/Expired .*This computer cannot connect/);
+    await expect(rows.filter({ hasText: "Build server" })).toContainText("in 9 days");
+    await expect(rows.getByRole("button", { name: "Renew token" })).toHaveCount(2);
+    for (const width of WIDTHS) {
+      await page.setViewportSize({ width, height: VIEWPORT_HEIGHT });
+      expect(await overflowing(page, ".cloudflare-setup__client, .cloudflare-setup__client *, .cloudflare-setup__checks"), `${width}px`).toEqual([]);
+    }
+    const edges = await rows.getByRole("button", { name: "Renew token" }).evaluateAll(buttons => buttons.map(button => button.getBoundingClientRect().right));
+    expect(new Set(edges.map(Math.round)).size, "Renew lines up between rows").toBe(1);
+    await page.setViewportSize({ width: WIDTHS[0], height: VIEWPORT_HEIGHT });
+    const { violations } = await runAxeAudit(page, ".settings-content");
+    expect(violations.map((violation) => ({
+      id: violation.id, targets: violation.nodes.map((node) => node.target.join(" ")),
+    }))).toEqual([]);
+    if (process.env.PWRAGENT_SCREENSHOT_CAPTURE === "1") {
+      await connect.locator(".cloudflare-setup__state").first().screenshot({ path: testInfo.outputPath(`tokens-card-${theme}.png`) });
+      await connect.locator("details", { has: page.getByText("Add a computer or manage clients") }).last().screenshot({ path: testInfo.outputPath(`tokens-clients-${theme}.png`) });
+    }
+    await laptop.getByRole("button", { name: "Renew token" }).click();
+    await expect(connect.getByRole("status").filter({ hasText: /Travel laptop can connect until/ })).toBeVisible();
+    await expect(rows.getByRole("button", { name: "Renew token" })).toHaveCount(1);
+  });
+
+  test(`the token notice names each computer and fits a narrow window (${theme})`, async ({ page }, testInfo) => {
+    await openPane(page, `theme=${theme}&connect=tokens&notice`);
+    const notice = page.locator('[data-notice-id="cloudflare-token-expiry"]');
+    await expect(notice).toContainText("Travel laptop");
+    await expect(notice).toContainText("This gateway");
+    for (const width of [650, 960]) {
+      await page.setViewportSize({ width, height: 900 });
+      const box = (await notice.boundingBox())!;
+      expect(box.x).toBeGreaterThanOrEqual(0);
+      expect(box.x + box.width).toBeLessThanOrEqual(width);
+      expect(await notice.evaluate((element) => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(0);
+    }
+    if (process.env.PWRAGENT_SCREENSHOT_CAPTURE === "1") {
+      await notice.screenshot({ path: testInfo.outputPath(`token-notice-${theme}.png`) });
+    }
+  });
+}

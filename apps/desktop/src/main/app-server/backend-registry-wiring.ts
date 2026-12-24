@@ -1408,7 +1408,6 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
   const gitDirectoryService =
     options?.gitDirectoryService ??
     new GitDirectoryService({
-      codexHome,
       gitEnv: codexEnv,
       resolveWorktreeStorage: () =>
         getDesktopSettingsService().resolveWorktreeStorage(),
@@ -1432,7 +1431,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
   const worktreeRecoveryService =
     options?.worktreeRecoveryService ??
     new WorktreeRecoveryService({ gitEnv: codexEnv });
-  const worktreeContainerService = new WorktreeContainerService({ codexHome });
+  const worktreeContainerService = new WorktreeContainerService({ codexHome, managedRoots: managedMaintenanceRoots });
   const managedReviewCandidateLedger = new ManagedReviewCandidateLedger();
   const managedReviewLedgerRouter = buildManagedReviewLedgerToolRouter(
     managedReviewCandidateLedger,
@@ -1569,6 +1568,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       : ports.getBackendLaunchpadOptions(backend, "thread-start-defaults"), resolveCodexFastAllowedFn) : undefined);
   const routingTools: RegistryDependencies["routingTools"] = routing && {
     service: routing,
+    factoryAccess: caller => ports.factoryRoutingAccess(caller),
     access: async (caller) => {
       if (!caller.turnId || !ports.isLiveDynamicToolCall(caller.backend, caller)) return undefined;
       const mode = await ports.resolveAgentCallerExecutionMode(caller);
@@ -2511,6 +2511,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     disableAutomaticCheckoutHibernation: getOwnerHostServices().disableAutomaticCheckoutHibernation,
     archiveCleanupCheckpointStore,
     worktreeContainerService,
+    codexHome,
   }, handlers, () => ports);
   const threadWorkspaceService = new ThreadWorkspaceService(context, {
     threadArchiveCoordinator,

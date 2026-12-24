@@ -1,9 +1,38 @@
-import type { Socket } from "node:net";
+import { connect, type Socket } from "node:net";
 
 export const SERVICE_CHUNK_BYTES = 16 * 1024;
 export const SERVICE_LEASE_MS = 30_000;
 export const SERVICE_MAX_STREAMS = 32;
 export const SERVICE_MAX_PEER_STREAMS = 8;
+
+/**
+ * Whether something on this machine accepts connections on a loopback port.
+ * Loopback answers at once, so a slow refusal (Windows) counts as nothing there.
+ */
+export function loopbackPortAnswers(address: "127.0.0.1" | "::1", port: number, milliseconds: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = connect({ host: address, port, family: address === "::1" ? 6 : 4 });
+    const timer = setTimeout(() => {
+      socket.destroy();
+      resolve(false);
+    }, milliseconds);
+    socket.once("connect", () => {
+      clearTimeout(timer);
+      resolve(true);
+      // Hang up as a client that is done. Closing at once breaks the pipe of a
+      // server that writes on connect, which ends one with no error handler.
+      socket.resume();
+      socket.end();
+      const drain = setTimeout(() => socket.destroy(), 1000);
+      drain.unref();
+      socket.once("close", () => clearTimeout(drain));
+    });
+    socket.on("error", () => {
+      clearTimeout(timer);
+      resolve(false);
+    });
+  });
+}
 
 export function decodeServiceData(value: unknown): Buffer {
   if (typeof value !== "string" || value.length > Math.ceil(SERVICE_CHUNK_BYTES / 3) * 4) {

@@ -61,6 +61,9 @@ type SweeperDeps = {
     onFailure: (error: unknown, details?: SweepFailureDetails) => void;
   }) => Promise<void>;
   listCandidates: (signal: AbortSignal) => Promise<ThreadArchiveCandidate[]>;
+  /** Locks thread worktrees another app's cleanup could remove. Runs first,
+   * and lists threads only when it finds one without a lock. */
+  protectWorktrees?: (listCandidates: () => Promise<ThreadArchiveCandidate[]>, signal: AbortSignal) => Promise<void>;
   onError: (error: unknown, threadId?: string) => void;
   onStatus?: (status: DesktopThreadArchiveSweepStatus) => void;
   /** Idle checkout hibernation, the sweep's last phase. Absent: no phase. */
@@ -382,6 +385,15 @@ export class ThreadArchiveSweeper {
 
   private async run(tally: SweepTally, manual: boolean): Promise<void> {
     // Each phase reports its own failures; none of them stops a later phase.
+    // Hibernation reuses this pass's list, and each removal checks a fresh one.
+    let listed: Promise<ThreadArchiveCandidate[]> | undefined;
+    try {
+      if (this.deps.protectWorktrees) await this.deps.protectWorktrees(() => listed ??= this.deps.listCandidates(this.abort.signal), this.abort.signal);
+    } catch (error) {
+      listed = undefined;
+      if (!this.abort.signal.aborted) this.fail(tally, "worktrees", error);
+    }
+    if (this.abort.signal.aborted) return;
     try {
       await this.deps.cleanupWorktrees?.({ manual,
         onProgress: (worktrees) => this.publish({ ...this.status, ...tally, worktrees }),
@@ -391,10 +403,10 @@ export class ThreadArchiveSweeper {
     try { tally.deleted += await this.deps.cleanupRetention?.((error, details) => this.count(tally, "retention", error, details)) || 0; }
     catch (error) { if (!this.abort.signal.aborted) this.fail(tally, "retention", error); }
     if (this.abort.signal.aborted) return;
-    await this.hibernateCheckouts(tally, manual);
+    await this.hibernateCheckouts(tally, manual, listed);
   }
 
-  private async hibernateCheckouts(tally: SweepTally, manual: boolean): Promise<void> {
+  private async hibernateCheckouts(tally: SweepTally, manual: boolean, listed?: Promise<ThreadArchiveCandidate[]>): Promise<void> {
     const deps = this.deps.hibernation;
     if (!deps) return;
     if (deps.disableAutomatic && !manual) {
@@ -422,7 +434,7 @@ export class ThreadArchiveSweeper {
     progress();
     const keep = (reason: string) => { hibernation.kept[reason] = (hibernation.kept[reason] ?? 0) + 1; };
     let candidates: ThreadArchiveCandidate[];
-    try { candidates = await this.deps.listCandidates(this.abort.signal); }
+    try { candidates = await (listed ?? this.deps.listCandidates(this.abort.signal)); }
     catch (error) {
       if (!this.abort.signal.aborted) this.fail(tally, "hibernation", error);
       hibernation.skipped = "Threads could not be listed";

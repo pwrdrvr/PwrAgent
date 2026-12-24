@@ -22,11 +22,13 @@ export function validPath(path: string[], local: string, from: string, target: s
 }
 
 type Leg = { session: Session; id: number };
+type WaitingPty = { refresh(revocations: Map<string, boolean>, next?: RouteResolver): void; cancel(): void };
 type Kind = "relay.pty" | "relay.tcp";
 type RouteResolver = (peer: string) => string | undefined;
 type RelayRefresh = {
   next: RouteResolver;
   cache: Map<string, string | undefined>;
+  revocations?: Map<string, boolean>;
   checked: Set<Binding["stop"]>;
 };
 type Binding = {
@@ -37,6 +39,7 @@ type Binding = {
   stop: (skip?: Session, close?: Uint8Array) => void;
 };
 const base = 0x40000000;
+const maxBindings = 64;
 const scope = (kind: Kind) => kind === "relay.pty" ? 64n : 128n;
 const error = (code: E) => Object.assign(new Error("PWF3 relay unavailable"), { code });
 const supported = (session: Session) => Boolean(session.features & Pwf3CoreFeature.CORE_STREAM_RELAY);
@@ -49,14 +52,24 @@ export class StreamRelay {
   // A Session belongs to one application. Its native route refresh must
   // invalidate even idle streams before the same hop can become valid again.
   private static readonly routes = new WeakMap<Session, Map<number, Binding>>();
+  private static readonly waiting = new WeakMap<Session, Map<number, WaitingPty>>();
 
   static refresh(session: Session, context?: RelayRefresh) {
+    const waiting = StreamRelay.waiting.get(session);
     const bindings = StreamRelay.routes.get(session);
-    if (!bindings) return;
+    if (!bindings && !waiting?.size) return;
     const next = context && ((peer: string) => {
       if (!context.cache.has(peer)) context.cache.set(peer, context.next(peer));
       return context.cache.get(peer);
     });
+    if (waiting?.size) {
+      // Directory and policy reads can touch the peer store. Share them
+      // across streams for this refresh only, including negative results.
+      const revocations = context?.revocations ?? new Map<string, boolean>();
+      if (context) context.revocations = revocations;
+      for (const request of waiting.values()) request.refresh(revocations, next);
+    }
+    if (!bindings) return;
     for (const binding of bindings.values()) {
       if (context?.checked.has(binding.stop)) continue;
       context?.checked.add(binding.stop);
@@ -88,18 +101,63 @@ export class StreamRelay {
     return routed ? base + id : id;
   }
 
-  private bind(leg: Leg, peer: string, kind: Kind, allowed: Binding["allowed"], setup: AbortController, other?: Leg) {
+  private checkCapacity(session: Session, id: number) {
+    const routes = StreamRelay.routes.get(session);
+    const waiting = StreamRelay.waiting.get(session);
+    if (waiting?.has(id) || routes?.has(id) || (routes?.size ?? 0) + (waiting?.size ?? 0) >= maxBindings) {
+      throw error(E.ERR_OVERLOADED_BUSY);
+    }
+  }
+
+  // After a gateway reconnects the forward route can be visible before
+  // the reverse one. Keep the original RPC (and its deadline) until the
+  // directory catches up. Reserve the ID so the transport delivers a
+  // reset, but admit no traffic before bind checks the current grants.
+  private waitForSource(session: Session, id: number, source: string, target: string, rpc: AbortSignal) {
+    this.checkCapacity(session, id);
+    const waiting = StreamRelay.waiting.get(session) ?? new Map<number, WaitingPty>();
+    StreamRelay.waiting.set(session, waiting);
+    const routing = this.host.routing!;
+    const signal = AbortSignal.any([rpc, session.signal, session.streamSignal(scope("relay.pty"), id)]);
+    const ready = Promise.withResolvers<void>();
+    // A reset or revocation can follow refresh before the awaiting
+    // handler resumes. Restoring a peer starts a new grant lifetime.
+    let failure: E | undefined;
+    const cancel = () => {
+      failure ??= E.ERR_CANCELLED;
+      ready.resolve();
+    };
+    const refresh = (revocations: Map<string, boolean>, next?: RouteResolver) => {
+      for (const peer of [source, target]) {
+        if (!revocations.has(peer)) revocations.set(peer, routing.revoked(peer));
+        if (revocations.get(peer)) failure ??= E.ERR_PEER_REVOKED;
+      }
+      if (failure !== undefined || (next ? next(source) : routing.next(source))) ready.resolve();
+    };
+    waiting.set(id, { refresh, cancel });
+    if (signal.aborted) cancel();
+    else signal.addEventListener("abort", cancel, { once: true });
+    return {
+      ready: ready.promise,
+      release() {
+        waiting.delete(id);
+        signal.removeEventListener("abort", cancel);
+        if (failure !== undefined) throw error(failure);
+      },
+    };
+  }
+
+  private bind(leg: Leg & { reserved?: boolean }, peer: string, kind: Kind, allowed: Binding["allowed"], setup: AbortController, other?: Leg) {
     const legs = other ? [leg, other] : [leg];
     if (!allowed()) throw error(E.ERR_SCOPE_DENIED);
-    for (const { session, id } of legs) {
-      const map = StreamRelay.routes.get(session);
-      if (map && (map.has(id) || map.size >= 64)) throw error(E.ERR_OVERLOADED_BUSY);
-    }
+    for (const { session, id } of legs) this.checkCapacity(session, id);
     const signals = legs.map(({ session, id }) => session.streamSignal(scope(kind), id));
     if (signals.some(signal => signal.aborted)) {
       // A directional grant can deny just one leg. Release the other
       // lifetime even though no binding was installed to stop it later.
-      for (const { session, id } of legs) session.retireRelayStream(id);
+      // The waiting caller owns its reservation until bind succeeds.
+      if (!leg.reserved) leg.session.retireRelayStream(leg.id);
+      if (other) other.session.retireRelayStream(other.id);
       throw error(E.ERR_SCOPE_DENIED);
     }
     const abort = () => stop();
@@ -145,7 +203,10 @@ export class StreamRelay {
     if (frame.streamId < base) return frame.frameType === 6 ? undefined : session.peer;
     if (!supported(session)) return;
     const binding = StreamRelay.routes.get(session)?.get(frame.streamId);
-    if (!binding) return;
+    if (!binding) {
+      if (frame.frameType === 6) StreamRelay.waiting.get(session)?.get(frame.streamId)?.cancel();
+      return;
+    }
     const pty = frame.frameType <= 2 || frame.frameType === 6;
     if (pty !== (binding.kind === "relay.pty") || !binding.allowed()) return binding.stop();
     if (frame.frameType === 6 && frame.payload.length) return binding.stop();
@@ -230,6 +291,7 @@ export class StreamRelay {
     const kind = rpc.get(1);
     if (kind !== "relay.pty" && kind !== "relay.tcp") return false;
     let stop: Binding["stop"] | undefined;
+    let reserved: number | undefined;
     try {
       const routing = this.host.routing;
       const params = record(rpc.get(3));
@@ -246,6 +308,14 @@ export class StreamRelay {
         || id < base || id % 2 === Number(this.host.upstream(session))) throw error(E.ERR_SCOPE_DENIED);
       const source = path[0];
       if (routing.revoked(source) || routing.revoked(target)) throw error(E.ERR_PEER_REVOKED);
+      if (kind === "relay.pty" && source !== from && !routing.next(source) && this.host.full(from)) {
+        const waiting = this.waitForSource(session, id, source, target, signal);
+        reserved = id;
+        await waiting.ready;
+        waiting.release();
+        signal.throwIfAborted();
+        if (routing.revoked(source) || routing.revoked(target)) throw error(E.ERR_PEER_REVOKED);
+      }
       const hop = target === routing.local ? undefined : routing.next(target);
       const next = hop && this.host.direct(hop);
       if (target !== routing.local && !next) throw error(E.ERR_UPGRADE_REQUIRED);
@@ -257,7 +327,7 @@ export class StreamRelay {
         && (!hop || (this.host.full(hop) && this.host.full(target) && (nextRoute ?? (peer => routing.next(peer)))(target) === hop));
       const other = next ? { session: next, id: this.allocate(next, true) } : undefined;
       const setup = new AbortController();
-      stop = this.bind({ session, id }, source, kind, allowed, setup, other);
+      stop = this.bind({ session, id, reserved: reserved !== undefined }, source, kind, allowed, setup, other);
       if (!other && kind === "relay.tcp") session.bindTcpRelay(id, setup.signal);
       const remaining = remainingBudget(started, uint(rpc.get(2)));
       if (!remaining) throw error(E.ERR_DEADLINE_EXCEEDED);
@@ -270,6 +340,7 @@ export class StreamRelay {
       // The incoming leg gets the typed RPC error. Sending a reset first
       // would turn that failure into cancellation at the previous gateway.
       stop?.(signal.aborted ? undefined : session);
+      if (!stop && reserved !== undefined) session.retireRelayStream(reserved);
       const code = cause instanceof Error && "code" in cause && typeof cause.code === "number"
         && Object.hasOwn(wireRetryable, cause.code) ? cause.code as E : E.ERR_SCOPE_DENIED;
       if (!signal.aborted) session.send({ lane: 2, frameType: 3, streamId, flags: 0,

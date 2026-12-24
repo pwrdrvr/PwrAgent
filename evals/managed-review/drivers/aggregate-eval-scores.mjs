@@ -10,11 +10,11 @@
  *   unless `--allow-inspect-test` is explicitly passed.
  *
  * Usage:
- *   node .agents/skills/managed-review-eval/scripts/aggregate-eval-scores.mjs \
- *     --cohort .agents/skills/managed-review-eval/cohorts/dev-1.json \
- *     --results .local/managed-review-eval/runs/dev-1/results \
- *     --scoring .local/managed-review-eval/runs/dev-1/scoring \
- *     --out .local/managed-review-eval/runs/dev-1
+ *   node evals/managed-review/drivers/aggregate-eval-scores.mjs \
+ *     --cohort evals/managed-review/cohorts/dev-1.json \
+ *     --results evals/runs/dev-1/results \
+ *     --scoring evals/runs/dev-1/scoring \
+ *     --out evals/runs/dev-1
  */
 import { createHash } from "node:crypto";
 import fs from "node:fs";

@@ -10,7 +10,7 @@ import {
 // order and append-only. This projection is independent of the portable
 // history/event segment and never appears in a baseline subscription.
 const body = text(16 * 1024 * 1024);
-const nil: Schema<null> = {
+export const nil: Schema<null> = {
   describe: () => ({ kind: "ref", name: "null" }),
   parse(input, _, path) {
     if (input !== null) throw new SchemaError("type", path, "null");
@@ -19,7 +19,7 @@ const nil: Schema<null> = {
 };
 // The deterministic profile is integer-only. Preserve fractional provider
 // timings with a canonical decimal string, never a rounded integer.
-const decimal: Schema<number> = {
+export const decimal: Schema<number> = {
   describe: () => ({ kind: "ref", name: "decimal" }),
   parse(input, mode, path) {
     const value = mode === "decode" && typeof input === "string" ? Number(input) : input;
@@ -32,8 +32,8 @@ const decimal: Schema<number> = {
 
 // Provider approval evidence is a data record. Its keys are data, never
 // operation fields. Preserve nulls, arrays and nested records distinctly.
-const record: Schema<Record<string, unknown>> = {
-  describe: () => ({ kind: "ref", name: "approval evidence" }),
+export const providerValue: Schema<unknown> = {
+  describe: () => ({ kind: "ref", name: "provider value" }),
   parse(input, mode, path) {
     function visit(v: unknown, depth: number): { value: unknown; wire: DetCbor } {
       if (depth > 32) throw new SchemaError("depth", path, "approval evidence");
@@ -63,7 +63,13 @@ const record: Schema<Record<string, unknown>> = {
       }
       return { value: Object.fromEntries(entries), wire: new Map([[2, pairs]]) };
     }
-    const parsed = visit(input, 0);
+    return visit(input, 0);
+  },
+};
+export const approvalEvidence: Schema<Record<string, unknown>> = {
+  describe: () => ({ kind: "ref", name: "approval evidence" }),
+  parse(input, mode, path) {
+    const parsed = providerValue.parse(input, mode, path);
     if (!parsed.value || typeof parsed.value !== "object" || Array.isArray(parsed.value)) {
       throw new SchemaError("type", path, "approval record");
     }
@@ -212,7 +218,7 @@ const guardianReviewDetail = row({
   reviewId: body, threadId: body, turnId: opt(body),
   status: one("in_progress", "approved", "denied", "timed_out", "aborted"), actionSummary: body,
   riskLevel: opt(body), userAuthorization: opt(body), rationale: opt(body), decisionSource: opt(body),
-  approvalEvent: opt(record),
+  approvalEvent: opt(approvalEvidence),
 });
 const imageGenerationDetail = row({
   status: body, revisedPrompt: opt(body), savedPath: opt(body), transparentBackground: opt(bool),
@@ -235,7 +241,7 @@ const activityDetailOutputFiles0 = row({
 const activityDetailOutputFiles1 = row({
   kind: lit("projectDocument"), documentId: body, name: body,
 });
-const activityDetail = row({
+export const activityDetail = row({
   startedAtMs: opt(decimal), completedAtMs: opt(decimal), hookRunId: opt(body), id: body,
   kind: one("read", "write", "command"), label: body, images: opt(array(imagePart, 65536)), markdown: opt(body),
   path: opt(body), url: opt(body), status: opt(one("cancelled", "in_progress", "completed", "failed")),

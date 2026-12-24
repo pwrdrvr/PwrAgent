@@ -2,6 +2,7 @@ import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import type { Duplex } from "node:stream";
 import { outerSocketAgent } from "../outer-socket-agent";
 import WebSocket from "ws";
+import { offersUpgrade, type QuicOptions } from "../pwf3-quic/upgrade";
 import { NegotiationError, pinnedScopes, type Pin } from "../pwf3-crypto/index";
 import { RetrySupervisor } from "./retry";
 import type { Options, Session } from "./session";
@@ -17,6 +18,8 @@ export interface DialOptions extends Options {
   pin: Pin;
   /** Outbound request ceiling when the local pin separately limits reverse calls. */
   requestScopes?: bigint;
+  /** Offer a later move to native QUIC. The caller starts it with `dialUpgrade`. */
+  quic?: QuicOptions;
   subscribePins(refresh: () => void): () => void;
 }
 
@@ -108,7 +111,7 @@ export async function dial(options: DialOptions, signal: AbortSignal) {
       opened = true;
       try {
         const session = bindSocket(socket, {
-          ...sessionOptions, scopes,
+          ...sessionOptions, scopes, features: offersUpgrade(options.features, options.quic),
           ready(active) {
             clearTimeout(timer);
             signal.throwIfAborted();

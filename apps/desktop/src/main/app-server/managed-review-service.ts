@@ -557,6 +557,14 @@ export class ManagedReviewService {
     const notification = event.notification;
     const turnId = turnIdFromTerminalNotification(event.notification);
     const { managedReview } = delivery;
+    // Inline review waiters use the returned outer turn ID, even when
+    // Codex terminates the observed inner interrupt turn.
+    const lifecycleTurnId = managedReview?.mode === "native"
+      && managedReview.reviewThreadId === managedReview.parentThreadId
+      ? managedReview.turnId
+      : turnId;
+    // Later observers need it even when this one fails.
+    delivery.lifecycleTurnId = lifecycleTurnId;
     if (managedReview?.mode === "native"
       && managedReview.reviewThreadId !== managedReview.parentThreadId) {
       await this.releaseNativeReviewParent(managedReview, {
@@ -567,19 +575,12 @@ export class ManagedReviewService {
         errorMessage: errorMessageFromTerminalNotification(event.notification),
       });
     }
-    // Inline review waiters use the returned outer turn ID, even when
-    // Codex terminates the observed inner interrupt turn.
-    const lifecycleTurnId = managedReview?.mode === "native"
-      && managedReview.reviewThreadId === managedReview.parentThreadId
-      ? managedReview.turnId
-      : turnId;
     const terminal = {
       backend: event.backend,
       threadId: notification.params.threadId,
       turnId: lifecycleTurnId,
       method: event.notification.method,
     };
-    delivery.lifecycleTurnId = lifecycleTurnId;
     if ((terminal.backend === "claude" || delivery.deliveryOrder === "ordered") && terminal.method === "turn/completed"
       && this.context.turnState.reviewQueue.hasWaiting(terminal, terminal.turnId)) {
       // A managed review awaits its synthetic parent start, which an ordered

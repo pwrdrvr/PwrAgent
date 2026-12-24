@@ -85,6 +85,7 @@ import {
   normalizeNavigationThreadFilter,
   passesNavigationThreadFilter,
 } from "@pwragent/shared/navigation-thread-filter";
+import { effectiveUnpushedCommitCount } from "@pwragent/shared/landed-pull-request";
 import { rankDirectoryMentionMatches } from "@pwragent/shared/directory-mention-match";
 import { rankThreadJumpMatches } from "@pwragent/shared/thread-jump-match";
 import { textMatchesJumpQuery } from "@pwragent/shared/jump-search-text";
@@ -1461,7 +1462,11 @@ function countsForThreads(
     if (threadStates && !options.inSettled?.(thread)) {
       addNavigationThreadStateCounts(threadStates, thread, { now, needsInput, hasApproval, hasInputRequest, hasOpenQuestion });
       if (threadGitStates) {
-        addNavigationThreadGitCounts(threadGitStates, thread.gitWorkingState);
+        addNavigationThreadGitCounts(threadGitStates, thread.gitWorkingState, {
+          prs: thread.prs,
+          branch: thread.observedGitBranch ?? thread.gitBranch,
+          repositoryKey: thread.primaryGitRepository,
+        });
       }
     }
   }
@@ -2280,7 +2285,12 @@ function starMapSignals(thread: NavigationThreadSummary, index: NavigationQueryI
     approval: threadNeedsInput(thread, index),
     pr: thread.prs?.some((pr) => pr.state !== "merged" && pr.state !== "closed"
       && pr.lifecycleState !== "merged" && pr.lifecycleState !== "closed") ?? false,
-    unpushed: (thread.gitWorkingState?.unpushedCommits ?? 0) > 0,
+    unpushed: effectiveUnpushedCommitCount({
+      prs: thread.prs,
+      gitWorkingState: thread.gitWorkingState,
+      branch: thread.observedGitBranch ?? thread.gitBranch,
+      repositoryKey: thread.primaryGitRepository,
+    }) > 0,
     pinned: thread.pinnedRank !== undefined,
     agent: thread.agent !== undefined,
     ...(thread.reactions?.length ? { reactions: thread.reactions } : {}),

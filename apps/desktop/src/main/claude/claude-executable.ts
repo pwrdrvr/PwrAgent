@@ -57,6 +57,9 @@ export function claudeEnvironment(
   for (const key of [
     "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
     "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+    // Marks what a Claude session's command started. A PwrAgent started by one
+    // would pass it to every MCP server, and `ThreadServers` would list them.
+    "CLAUDE_CODE_CHILD_SESSION",
   ]) {
     delete result[key];
   }

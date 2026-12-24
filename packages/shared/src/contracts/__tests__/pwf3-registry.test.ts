@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { TextDecoder } from "node:util";
 import fc from "fast-check";
 import { expect, it } from "vitest";
-import { WireErrorCode as E, type DetCbor } from "../pwf3";
+import { PWF3_CORE_FEATURE_MASK, WireErrorCode as E, type DetCbor } from "../pwf3";
 import {
   array, bytes, decodeCanonical, decodeValue, encodeCanonical, encodeValue, integer, optional,
   recursive, SchemaError, serializeSchema, struct, text, u32, u64, type CanonicalCodec,
@@ -96,7 +96,8 @@ const sha256 = (data: Uint8Array) => Uint8Array.from(createHash("sha256").update
 const examples = vectors(codec, sha256);
 const fromHex = (s: string) => Uint8Array.from(Buffer.from(s, "hex"));
 const support = {
-  coreFeatureBits: 511n, profiles: new Map(Object.values(ProfileId).map(k => [k, k === ProfileId.NAVIGATION ? 4 : 2])),
+  coreFeatureBits: PWF3_CORE_FEATURE_MASK, profiles: new Map(Object.values(ProfileId).map(k =>
+    [k, k === ProfileId.NAVIGATION ? 4 : k === ProfileId.CONNECT ? 9 : k === ProfileId.THREADS_CORE ? 5 : k === ProfileId.REALTIME_TCP ? 3 : 2])),
 };
 const client = PeerRole.client;
 
@@ -402,6 +403,9 @@ const inventory: Record<string, Disposition> = {
   controlFactoryThreadContinuation: ["command.dispatch", "factory.continuation"],
   setFactoryPeerAutopilotMode: ["command.dispatch", "factory.autopilot"],
   syncFactoryRefineryAssignment: ["command.dispatch", "factory.refinery"],
+  readFactoryPeerStatus: ["domain.read", "factory.policies"],
+  dispatchFactoryPeerThread: ["command.dispatch", "factory.step"],
+  configureFactoryPeer: ["command.dispatch", "factory.autopilot"],
 };
 
 it("accounts for each backend name once, including four retired handlers", () => {
@@ -436,7 +440,14 @@ function sample(d: Descriptor): DetCbor {
     case "pair": return [sample(d.first), sample(d.second)];
     case "union": return sample(d.variants[0]);
     case "tagged": return sample(d.cases[0][1]);
+    case "ref":
+      if (d.name === "decimal") return "1";
+      throw new Error(d.name);
     case "refine":
+      // Both destinations are optional fields, and exactly one is present.
+      if (d.name === "one destination" && d.type.kind === "record") {
+        return new Map([[1, sample(d.type.fields[0].type)], [2, sample(d.type.fields[1].type)]]);
+      }
       return d.name === "backend" ? "codex" : sample(d.type);
     case "record": {
       const entries = new Map<number, DetCbor>();
@@ -462,7 +473,7 @@ it("admits every registered variant, then denies missing profiles, grants and cl
     const responder = resolved.allowedResponderRoles[0];
     const grant = resolved.requiredGrantScopes;
     const authorize = (profiles: ReadonlyMap<number, number>, mask: bigint, to: PeerRole) =>
-      authorizePwf3Operation(client, { ...support, profiles, authenticatedConnectIngress: op.variant === "dashboard" },
+      authorizePwf3Operation(client, { ...support, profiles, authenticatedConnectIngress: op.variant === "dashboard" || op.method.startsWith("connect.") },
         mask, op.method, wire, to);
     expect(authorize(support.profiles, grant, responder), key).toBeUndefined();
     expect(authorize(support.profiles, 0n, responder), key).toBe(E.ERR_SCOPE_DENIED);
@@ -470,6 +481,11 @@ it("admits every registered variant, then denies missing profiles, grants and cl
     const missing = new Map(support.profiles);
     missing.delete(resolved.profileId);
     expect(authorize(missing, grant, responder), key).toBe(E.ERR_PROFILE_UNSUPPORTED);
+    for (const [id, version] of resolved.additionalProfiles) {
+      const narrow = new Map(support.profiles);
+      narrow.set(id, version - 1);
+      expect(authorize(narrow, grant, responder), key).toBe(E.ERR_PROFILE_UNSUPPORTED);
+    }
     const roundTrip = encodeValue(op.requestSchema, validatePwf3Request(op.method, wire));
     expect(hex(encodeCbor(roundTrip)), key).toBe(hex(encodeCbor(wire)));
     if (op.variant !== undefined) {

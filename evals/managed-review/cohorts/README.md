@@ -27,7 +27,7 @@ Every single PR in all four cohorts (`40 / 40`) was verified against `origin` (`
 2. `headCommit` was either identical to `refs/pull/<N>/head` (`PERM_PR_TIP`) or an exact ancestor of `refs/pull/<N>/head` (`PERM_PR_ANCESTOR`).
 3. Dangling pre-force-push commits (`dangling_not_in_pr_tip`) are excluded during extraction.
 
-The PR ref can retain the commit chain after branch deletion or a squash merge. A force-push can change which commits it retains. Follow [cohort maintenance](../references/cohort-maintenance.md) to recheck reachability without disclosing blind cases.
+The PR ref can retain the commit chain after branch deletion or a squash merge. A force-push can change which commits it retains. Follow [cohort maintenance](../../../.agents/skills/managed-review-eval/references/cohort-maintenance.md) to recheck reachability without disclosing blind cases.
 
 ## Recorded Baseline Benchmark (`dev-1`, `origin/main` `165910030`)
 

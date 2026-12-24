@@ -3,6 +3,7 @@ import { act, cleanup, render, renderHook, waitFor } from "@testing-library/reac
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
+import { transcriptImagePreviewUrl } from "@pwragent/shared/transcript-image-sources";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type {
   AppServerBackendKind,
@@ -146,7 +147,7 @@ describe("federated live transcript image rendering", () => {
         );
         const renderedImg = container.querySelector("img");
         expect(renderedImg).not.toBeNull();
-        expect(renderedImg?.getAttribute("src")).toBe(federatedImage.url);
+        expect(renderedImg?.getAttribute("src")).toBe(transcriptImagePreviewUrl(federatedImage.url));
         expect(renderedImg?.getAttribute("alt")).toBe("Preview");
         expect(container.querySelector(".thread-markdown__image-literal")).toBeNull();
         expect(rendererBoundaryTripwire.snapshot().total).toBe(0);
@@ -291,7 +292,7 @@ describe("federated live transcript image rendering", () => {
       const { container } = render(<TranscriptActivity entry={okActivity} />);
       const renderedImg = container.querySelector("img");
       expect(renderedImg).not.toBeNull();
-      expect(renderedImg?.getAttribute("src")).toBe(federatedImage.url);
+      expect(renderedImg?.getAttribute("src")).toBe(transcriptImagePreviewUrl(federatedImage.url));
       expect(rendererBoundaryTripwire.snapshot().total).toBe(0);
     });
   });

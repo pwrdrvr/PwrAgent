@@ -42,8 +42,10 @@ async function bounded(promise, ms, message) {
 export async function cleanupProbeProcessGroup(child, closed) {
   if (process.platform === "win32" || !child.pid) return;
   // A descendant can retain the launcher pipes after the group leader exits.
+  // macOS reports EPERM for a group that holds only unreaped zombies. The wait
+  // below still fails if anything survived.
   try { process.kill(-child.pid, "SIGKILL"); } catch (error) {
-    if (error.code !== "ESRCH") throw error;
+    if (error.code !== "ESRCH" && error.code !== "EPERM") throw error;
   }
   await bounded(closed, 1_000, "Probe process group did not close after cleanup");
 }

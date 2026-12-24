@@ -1,4 +1,5 @@
 import { Pwf3CoreFeature, Pwf3ProfileId } from "@pwragent/shared/contracts/pwf3";
+import type { FederationConnectionPath } from "@pwragent/shared/contracts/federation";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 
 const CORE_FEATURE_NAMES: ReadonlyArray<readonly [bigint, string]> = [
@@ -11,6 +12,7 @@ const CORE_FEATURE_NAMES: ReadonlyArray<readonly [bigint, string]> = [
   [Pwf3CoreFeature.CORE_BULK_RESUME, "bulk_resume"],
   [Pwf3CoreFeature.CORE_STREAM_RELAY, "stream_relay"],
   [Pwf3CoreFeature.CORE_NATIVE, "native"],
+  [Pwf3CoreFeature.CORE_CARRIER_UPGRADE, "carrier_upgrade"],
 ];
 
 const PROFILE_NAMES = new Map<number, string>(
@@ -54,13 +56,23 @@ export type Pwf3ActiveSessionInfo = {
   features: string[];
   profiles: Record<string, number>;
   zstdEnabled: boolean;
+  carrier: Session["carrier"];
 };
 
 type TrackedSession = Pwf3ActiveSessionInfo & {
   signal: AbortSignal;
+  readonly path: Session["carrierPath"];
+  relayed: boolean;
+  ingress: Session["ingress"];
   replaced: boolean;
   detachedByStop: boolean;
 };
+
+/** The path to show for a session, or nothing when only its addresses can tell. */
+export function sessionPath({ path, relayed }: Pick<TrackedSession, "path" | "relayed">): FederationConnectionPath | undefined {
+  if (path) return { kind: path.kind, ...(path.vpn ? { vpn: true } : {}), rttMs: path.rttMs };
+  return relayed ? { kind: "connect-relay" } : undefined;
+}
 
 /** Authenticated transports only. Directory advertisements never create links.
  * Keep exact peer keys, independent of diagnostic cardinality and label limits. */
@@ -81,6 +93,8 @@ export class Pwf3LiveSessions {
     const current: TrackedSession = {
       signal, peerId, direction, connectedAt, sessionId: formatSessionId(session),
       features, profiles: formatPwf3Profiles(session.profiles), zstdEnabled: features.includes("zstd"),
+      carrier: session.carrier ?? "websocket", get path() { return session.carrierPath; },
+      relayed: session.relayed, ingress: session.ingress,
       replaced: false, detachedByStop: false,
     };
     this.links.set(peerId, current);

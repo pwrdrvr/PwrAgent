@@ -72,7 +72,7 @@ export function wireFactoryWorktreePool({ registry, deliveryLoopStore, readRepoP
       };
     },
     readDeliveryRemote,
-    allocatePath: async (repository, backend) => await registry.allocateFactoryPoolPath(repository, backend),
+    allocatePath: async (repository) => await registry.allocateFactoryPoolPath(repository),
     shouldRecover: async (slot) => {
       if (!slot.threadId || slot.state === "resetting") return true;
       const issue = deliveryLoopStore.listIssues(slot.projectKey).find((entry) => entry.id === slot.issueId);

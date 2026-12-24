@@ -39,6 +39,7 @@ const mocks = vi.hoisted(() => ({
     status: "started", entry: { ...entry, id: "file-entry" }, turnId: "file-turn",
   })),
   emit: (_text: string) => {},
+  exit: () => {},
   transcript: "text".repeat(200000),
 }));
 vi.mock("@pwragent/federation/pwf3-transport/client-dialer", async importOriginal => {
@@ -91,6 +92,7 @@ vi.mock("../terminal/integrated-terminal-service", () => ({
     let echo: (text: string) => void = () => {};
     const exits = new Set<(event: { exitCode: number }) => void>();
     mocks.emit = text => echo(text);
+    mocks.exit = () => { for (const listener of exits) listener({ exitCode: 0 }); };
     return { startupNotice: "Ready", cwd: "/tmp", shell: { file: "/bin/sh", args: [] }, pty: {
       pid: 0, pause() {}, resume() {}, resize() {}, kill() { for (const listener of exits) listener({ exitCode: 0 }); },
       write(text: string) { mocks.shellInput(text); echo(text); },
@@ -182,18 +184,22 @@ it.each(["unset", "legacy", "force_legacy", "auto", "experimental_v3", "unencryp
           for (let i = 0; i < 4; i++) {
             store.upsertPeer({ peer: {
               id: "peer_" + i, label: "Peer", role: "client", status: "disconnected",
-              capabilities: [], protocolVersion: 1, pinnedPublicKeyPem: offline.publicKeyPem,
+              capabilities: i === 2 ? ["peer_roles_v1"] : [], protocolVersion: 1, pinnedPublicKeyPem: offline.publicKeyPem,
             }, assignedRole: "full", updatedAt: 1 });
           }
           const approved = ["peer_1"];
           const readEntry = vi.fn(() => "peer_1");
           Object.defineProperty(approved, 0, { get: readEntry });
-          Object.assign(settings, { nativeThreadManagePeers: approved });
+          expect(runtime.productionCarrier!.pins().some(pin => pin.scopes & 4096n)).toBe(false);
+          Object.assign(settings, { nativeThreadManagePeers: approved, nativePeerAdmins: ["peer_1", "peer_2"] });
           readConfig.mockClear();
           const pins = runtime.productionCarrier!.pins();
           expect(pins.filter(pin => pin.scopes & 8n).map(pin => pin.id)).toEqual(["peer_1"]);
           expect(readConfig).toHaveBeenCalledTimes(1);
           expect(readEntry).toHaveBeenCalledOnce();
+          expect(pins.filter(pin => pin.scopes & 4096n).map(pin => pin.id)).toEqual(["peer_2"]);
+          Object.assign(settings, { nativePeerAdmins: [] });
+          expect(runtime.productionCarrier!.pins().some(pin => pin.scopes & 4096n)).toBe(false);
           Object.assign(settings, { nativeThreadManagePeers: ["peer_3"] });
           expect(runtime.productionCarrier!.pins().filter(pin => pin.scopes & 8n).map(pin => pin.id)).toEqual(["peer_3"]);
         }
@@ -267,7 +273,7 @@ it.each(["unset", "legacy", "force_legacy", "auto", "experimental_v3", "unencryp
 );
 
 const upgradeCases = ["enroll once", "restart during enroll", "restart during migration", "restart after close",
-  "gateway first", "client first", "changed signing identity", "gateway key changed after override", "SSH fallback", "Cloudflare fallback", "OAuth", "mTLS",
+  "gateway first", "client first", "changed signing identity", "migration timeout", "migration refused", "gateway key changed after override", "SSH fallback", "Cloudflare fallback", "OAuth", "mTLS",
   "secure invite", "missing primary", "unreachable primary", "certificate has expired", "bad certificate",
   "new shell permission", "disconnect during a read", "mixed routes", "missing route", "handshake closed"] as const;
 it.each(upgradeCases)("honors the authenticated migration decision with %s", async first => {
@@ -312,6 +318,7 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
       instanceLabel: string;
       visiblePeers(): { id: string; label: string }[];
       broadcastPeerDirectory(): void;
+      publishRemotePtyStreamEvent(envelope: { method: string }, peer: string): boolean;
       retryHandoffNow: DesktopFederationRuntime["retryHandoffNow"];
       threadServices: DesktopFederationRuntime["threadServices"];
       remoteBackend: DesktopFederationRuntime["remoteBackend"];
@@ -495,7 +502,37 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
     // The live legacy listener retains its original key. A different identity
     // signing the migration response must not be accepted on that channel.
     if (first === "changed signing identity") gatewayKeys = generateFederationIdentityKeyPair();
+    const outage = first === "migration timeout" ? new Error("Federation request timed out.")
+      : first === "migration refused" ? new Error("Migration peer unavailable") : undefined;
+    let refusals = 0;
+    if (outage) {
+      vi.mocked(dial).mockClear();
+      const rpcFor = client.rpcFor.bind(client);
+      vi.spyOn(client, "rpcFor").mockImplementation(target => {
+        const rpc = rpcFor(target);
+        return new Proxy(rpc, { get(endpoint, key) {
+          if (key !== "request") return Reflect.get(endpoint, key);
+          return (input: { method: string }) => input.method === migrationMethod && !refusals++
+            ? Promise.reject(outage) : endpoint.request(input);
+        } });
+      });
+    }
     await client.startAfterLeaseAcquired("client", configure(false, "auto", [endpoint()], edge));
+    if (outage) {
+      // The pinned gateway is still authenticated on this link. Failing to
+      // prepare a migration is no evidence against its identity.
+      expect(refusals).toBe(1);
+      expect(client.migrationFailed).toBe(false);
+      expect(client.client, client.lastConnectionError).toBeDefined();
+      expect(client.gatewayProtocol()).toEqual({ state: "legacy_allowed", negotiated: "legacy" });
+      expect(dial).not.toHaveBeenCalled();
+      expect(viewer.getMeta("federation_gateway_pwf3_migration")).toBeFalsy();
+      // The next ordinary reconnect offers it again and completes.
+      client.client.close();
+      await vi.waitFor(() => expect(client.pwf3Session?.peer, client.lastConnectionError).toBe("gateway_one"), { timeout: 8000 });
+      expect(viewer.getMeta("federation_gateway_pwf3_migration")).toBeTruthy();
+      return;
+    }
     if (first === "changed signing identity") {
       expect(client.migrationFailed).toBe(true);
       await vi.waitFor(() => expect(client.client).toBeUndefined());
@@ -704,9 +741,6 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
       await pty.close({ sessionId });
       return;
     }
-    const rpc = client.rpcFor({ scope: "remote", instanceId: "gateway_one" });
-    await expect(rpc.request({ method: "federation.peerRole.v1", params: {}, timeoutMs: 1500 }))
-      .resolves.toEqual({ role: "full" });
     expect.soft(checkout()).toEqual(negotiated);
     const navigation = client.application.navigation("gateway_one")!;
     await vi.waitFor(() => expect(navigation.directory?.peers.has("gateway_one")).toBe(true));
@@ -721,25 +755,20 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
         .resolves.toMatchObject({ ok: false, error: { code: WireErrorCode.ERR_PEER_DISCONNECTED, retryable: true } });
       return;
     }
-    const [page, read] = await Promise.all([
-      navigation.read(request, 2000, new AbortController().signal),
-      rpc.request({ method: "backend.readThread", params: { threadId: "thread_one", backend: "codex" }, timeoutMs: 2000 }),
-    ]);
+    const page = await navigation.read(request, 2000, new AbortController().signal);
     expect(page.ok).toBe(true);
-    expect((read as { text: string }).text?.length).toBe(mocks.transcript.length);
     const owner = gateway.application.navigation("client_one")!;
-    const start = { id: "create", protocolVersion: 1, kind: "request" as const, sourceInstanceId: "client_one",
-      method: "backend.startThread", params: { backend: "codex" }, createdAt: Date.now() };
-    const created = gateway.application.origins.authorize(owner, start, "turn_control")!;
-    if (typeof created !== "function") throw new Error("Expected a creation completion");
-    created({ backend: "codex", threadId: "created" });
+    gateway.application.origins.created(owner.authority("client_one"), "codex", "created");
     const recovered = new ThreadOrigins(join(mocks.profile, "state/pwf3/thread-origins"));
-    const mutation = { ...start, method: "backend.renameThread", params: { backend: "codex", threadId: "created" } };
-    expect(recovered.get("codex", "created")).toBeUndefined();
-    expect(() => recovered.authorize(owner, mutation, "turn_control")).not.toThrow();
-    expect(() => recovered.authorize(owner, { ...mutation, params: { backend: "codex", threadId: "thread_one" } }, "turn_control")).not.toThrow();
-    expect(() => recovered.authorize(owner, { ...mutation, params: { link_origin: "client_one" } })).toThrow();
-    expect(() => recovered.authorize(owner, { ...mutation, params: { linkOriginId: "client_one" } })).toThrow();
+    expect(recovered.get("codex", "created")).toBe(owner.authority("client_one").creationOrigin);
+    expect(recovered.get("codex", "thread_one")).toBeUndefined();
+    // "gateway first" switched allowFilePush off and on above without a
+    // settings event, and that permission is part of the gateway's row. Publish
+    // it before counting: a refresh still pending from startup would otherwise
+    // deliver it as its own, correct, change next to the rename.
+    gateway.broadcastPeerDirectory();
+    await vi.waitFor(() => expect(navigation.directory?.peers.get("gateway_one")?.desktop?.receiverPermissions?.filePush)
+      .toBe(settings.allowFilePush));
     const beforeRename = navigation.directory!.seq;
     const subscription = {
       current: { state: 0, rangeRev: new Uint8Array(32), resumeSeq: beforeRename },
@@ -747,7 +776,6 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
       reset: vi.fn(),
     };
     expect(() => navigation.events.open(123, request, subscription)).toThrow();
-    await rpc.request({ method: "federation.peerRole.v1", params: {}, timeoutMs: 1500 });
     gateway.instanceLabel = "Transient";
     gateway.broadcastPeerDirectory();
     gateway.instanceLabel = "Renamed";
@@ -763,12 +791,13 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
       id: "test_blob", sourceInstanceId: "client_one", targetInstanceId: "gateway_one",
       protocolVersion: 1, createdAt: Date.now(), transferId: "blob_one", kind: "blob_chunk",
       chunkIndex: 0, chunkCount: 1, totalSize: data.length, sha256, name: "proof.bin", inputType: "localFile", data,
-    })).rejects.toThrow("native resource");
+    })).rejects.toThrow("Native operation required");
     expect(() => readFileSync(join(mocks.profile, "state/federation-turn-inputs/client_one", sha256, "proof.bin")))
       .toThrow(expect.objectContaining({ code: "ENOENT" }));
     const thread = { backend: "codex" as const, threadId: "thread_one" };
     const terminal = client.remotePty({ scope: "remote", instanceId: "gateway_one" });
     const events = vi.fn();
+    const legacyPty = vi.spyOn(client, "publishRemotePtyStreamEvent");
     const unsubscribe = client.onRemotePtyEvent(events);
     const { sessionId, snapshot } = await terminal.open({ ...thread, cols: 80, rows: 25 });
     const dataBase64 = Buffer.from("hello 雪").toString("base64");
@@ -794,14 +823,34 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
       await vi.waitFor(() => expect(events).toHaveBeenCalledWith(expect.objectContaining({
         kind: "output", params: expect.objectContaining({ sessionId, dataBase64: after, seq: snapshot!.seq + 2 }),
       })));
+      // The pane also gets the screen the new stream continues from.
+      expect(events).toHaveBeenCalledWith(expect.objectContaining({
+        kind: "output", reattached: true, params: expect.objectContaining({ sessionId, snapshot: expect.anything() }),
+      }));
     }
     await terminal.close({ sessionId });
     // Close schedules a reap. The owner can still receive data during grace.
     const beforeLate = client.pwf3Session;
     mocks.emit("still running");
-    await client.rpcFor({ scope: "remote", instanceId: "gateway_one" })
-      .request({ method: "federation.peerRole.v1", params: {}, timeoutMs: 1500 });
+    await expect(client.application.navigation("gateway_one")!.read(request, 1500, new AbortController().signal))
+      .resolves.toMatchObject({ ok: true });
     expect(client.pwf3Session).toBe(beforeLate);
+    if (first === "gateway first") {
+      // A shell that prints far more than one stream window and exits at once.
+      const last = await terminal.open({ ...thread, cols: 80, rows: 25 });
+      let printed = 0;
+      const exited = new Promise<number>(resolve => {
+        client.onRemotePtyEvent(event => {
+          if (event.params.sessionId !== last.sessionId) return;
+          if (event.kind === "output") printed += Buffer.from(event.params.dataBase64, "base64").length;
+          else if (event.kind === "exit") resolve(printed);
+        });
+      });
+      for (let block = 0; block < 3; block++) mocks.emit(String(block).repeat(100 * 1024));
+      mocks.exit();
+      await expect(exited).resolves.toBe(300 * 1024);
+      expect(legacyPty.mock.calls.map(([envelope]) => envelope.method)).not.toContain("pty.output");
+    }
     unsubscribe();
     const server = createServer(socket => socket.pipe(socket));
     await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));

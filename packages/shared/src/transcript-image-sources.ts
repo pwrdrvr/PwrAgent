@@ -10,6 +10,7 @@ type ParsedUrl = {
   hostname: string;
   origin: string;
   pathname: string;
+  search: string;
   username: string;
   password: string;
 };
@@ -43,6 +44,8 @@ export type ParsedFederatedTranscriptImageUrl = {
   ownerImageUrl: string;
   /** Present only when `ownerImageUrl` itself parses as a valid `pwragent-image://file/...` URL. */
   ownerImage?: ParsedLocalTranscriptImageUrl;
+  /** Set when the URL asks the owner for a copy scaled to the inline frame. */
+  preview?: true;
   rawUrl: string;
 };
 
@@ -88,6 +91,7 @@ export function assertNever(value: never, context?: string): never {
 }
 
 const TRANSCRIPT_IMAGE_PROTOCOL_PREFIX = `${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}:`;
+const TRANSCRIPT_IMAGE_PREVIEW_QUERY = "?preview=1";
 const MAX_INSPECTED_SCHEME_LENGTH = 32;
 const MAX_DATA_MIME_TYPE_LENGTH = 128;
 
@@ -286,6 +290,7 @@ export function parseTranscriptImageUrl(rawUrl: string): ParsedTranscriptImageUr
         instanceId,
         ownerImageUrl,
         ...(ownerImage ? { ownerImage } : {}),
+        ...(parsed.search === TRANSCRIPT_IMAGE_PREVIEW_QUERY ? { preview: true } : {}),
         rawUrl,
       };
     } catch {
@@ -303,6 +308,27 @@ export function parseTranscriptImageUrl(rawUrl: string): ParsedTranscriptImageUr
     }
   }
   return { kind: "other", rawUrl };
+}
+
+/**
+ * The URL an inline frame loads for an image. A peer's image asks its owner
+ * for a scaled copy, so showing a transcript does not transfer every original;
+ * every other URL is returned unchanged. Opening or copying the image uses the
+ * original URL.
+ */
+export function transcriptImagePreviewUrl(rawUrl: string): string {
+  const parsed = parseTranscriptImageUrl(rawUrl);
+  return parsed.kind === "federated" && parsed.ownerImage && !/[?#]/u.test(rawUrl)
+    ? `${rawUrl}${TRANSCRIPT_IMAGE_PREVIEW_QUERY}`
+    : rawUrl;
+}
+
+/** The original behind a preview URL, or undefined for any other URL. */
+export function transcriptImagePreviewOriginalUrl(rawUrl: string): string | undefined {
+  const parsed = parseTranscriptImageUrl(rawUrl);
+  return parsed.kind === "federated" && parsed.preview
+    ? rawUrl.slice(0, rawUrl.indexOf("?"))
+    : undefined;
 }
 
 /**

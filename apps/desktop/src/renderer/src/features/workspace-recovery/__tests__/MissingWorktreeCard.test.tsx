@@ -82,7 +82,7 @@ describe("MissingWorktreeCard", () => {
     }
   });
 
-  it("promises the checkpoint when PwrAgent kept one", () => {
+  it("promises the checkpoint when one was saved, whichever app saved it", () => {
     render(
       <MissingWorktreeCard
         missing={{ ...missing, checkpoint: { snapshotRef: "refs/codex/snapshots/a", snapshotCommit: "a41c9e2", archivedAt: Date.UTC(2026, 9, 20, 12) } }}
@@ -90,7 +90,7 @@ describe("MissingWorktreeCard", () => {
         onRecovered={vi.fn()}
       />,
     );
-    expect(card()).toHaveTextContent(/archived this worktree on Oct 20 and kept a checkpoint/);
+    expect(card()).toHaveTextContent(/A checkpoint of its uncommitted changes was saved on Oct 20; files Git ignores are not in it/);
     expect(card()).toHaveTextContent(/with the uncommitted changes saved on Oct 20/);
   });
 

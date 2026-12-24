@@ -22,7 +22,7 @@ const threads: OperatorRequestThread[] = [
   { backend: "claude", threadId: "same" },
 ];
 
-function fixture(rows: OperatorRequestThread[], routed = false) {
+function fixture(rows: OperatorRequestThread[], routed = false, command = "λ".repeat(1500)) {
   const db = openInMemoryStateDb();
   const store = new OperatorRequestStore(db);
   const pending = [...rows, { backend: "codex" as const, threadId: "unmounted" }];
@@ -33,7 +33,7 @@ function fixture(rows: OperatorRequestThread[], routed = false) {
   installOperatorRequestService(new OperatorRequestService({ store,
     registry: { getThreadInfo: () => undefined, onEvent: () => () => {},
       listPendingServerRequests: () => pending.map(({ backend, threadId }) => ({ backend, notification: {
-        method: "item/commandExecution/requestApproval" as const, params: { threadId, requestId: "ask", command: "λ".repeat(1500) },
+        method: "item/commandExecution/requestApproval" as const, params: { threadId, requestId: "ask", command },
       } })),
     }, broadcast: vi.fn(),
   }));
@@ -72,7 +72,7 @@ function fixture(rows: OperatorRequestThread[], routed = false) {
     mountedThreads: async () => [...rows, rows[0]!].map(row => ({ ...row, target })),
     remote: (peer, op, request) => runtime.requestOperatorQuestionOperation(peer, op, request),
   });
-  return { queue, owner, sent, rpc, router };
+  return { queue, owner, sent, rpc, router, runtime };
 }
 
 function checkCoverage(result: Awaited<ReturnType<FederatedOperatorRequestService["list"]>>, rows: OperatorRequestThread[]) {
@@ -207,7 +207,28 @@ it("preserves both scopes and records batch mode for preview viewers that still 
   }
 });
 
-it.each(["legacy", "pwf3"])("splits only oversized pending replies before the %s carrier and keeps the session usable", async protocol => {
+it.each([false, true])("splits only oversized native pending replies and reuses the session (routed %s)", async routed => {
+  // Two UTF-8 commands exceed the 256 KiB RPC lane, but each fits alone.
+  const command = "λ".repeat(70_000);
+  const { queue, runtime, sent } = fixture(threads, routed, command);
+  const graph = await network(routed);
+  graph.owner.caps.push(...grants);
+  const list = vi.fn(localOperatorQuestionOperations.list);
+  const listPending = vi.fn(localOperatorQuestionOperations.listPending);
+  Object.assign(graph.owner.desktop.questions, { list, listPending });
+  Object.assign(runtime, { application: graph.viewer.engine });
+
+  const result = await queue.list();
+  checkCoverage(result, threads);
+  expect(result.serverRequests.map(row => row.notification.params)).toMatchObject([{ command }, { command }]);
+  expect(list).toHaveBeenCalledTimes(1);
+  expect(listPending).toHaveBeenCalledTimes(3);
+  checkCoverage(await queue.list(), threads);
+  expect(sent).toHaveLength(0);
+  expect(graph.legacy).not.toHaveBeenCalled();
+});
+
+it("splits only oversized pending replies before the legacy carrier and keeps the session usable", async () => {
   const { queue, owner, rpc } = fixture(threads);
   // Each pending row fits the test budget but their UTF-8 bytes together do not.
   registerFederationOperatorQuestionHandlers(owner, 4096);
@@ -216,46 +237,34 @@ it.each(["legacy", "pwf3"])("splits only oversized pending replies before the %s
     if (envelope.kind === "request") methods.push(envelope.method);
     void owner.routeEnvelope({ envelope, sourcePeerId: "viewer" });
   };
-  let send: (envelope: FederationProtocolEnvelope) => void;
   const wire = new FederationRpcEndpoint({ localInstanceId: "viewer", remoteInstanceId: "owner",
-    sendEnvelope: envelope => send(envelope) });
+    sendEnvelope: envelope => client.sendEnvelope(envelope) });
   vi.spyOn(rpc, "request").mockImplementation(wire.request.bind(wire));
   const sizes: number[] = [];
   function respond(envelope: FederationProtocolEnvelope) {
     if (envelope.kind === "response") sizes.push(Buffer.byteLength(JSON.stringify(envelope.result)));
     wire.receiveEnvelope(envelope);
   }
-  if (protocol === "pwf3") {
-    const graph = await network(false);
-    graph.owner.receiveEnvelope.mockImplementation(deliver);
-    graph.first.receive.mockImplementation(respond);
-    graph.first.transport.startReceiving();
-    send = envelope => graph.first.transport.sendEnvelope(envelope);
-    owner.registerConnection({ peerId: "viewer", capabilities: grants, wireVersion: 3,
-      sendEnvelope: envelope => graph.owner.connections.get("viewer")!.sendEnvelope(envelope) });
-  } else {
-    const { FederationGatewayWebSocketServer, connectFederationClient } = await import("../federation/federation-transport");
-    const { generateFederationIdentityKeyPair } = await import("../federation/federation-identity");
-    const { createFederationEnrollmentInvite } = await import("../federation/federation-enrollment");
-    const { FederationStore } = await import("../storage/federation-store");
-    const db = openInMemoryStateDb();
-    const store = new FederationStore(db);
-    const keys = generateFederationIdentityKeyPair();
-    const viewer = generateFederationIdentityKeyPair();
-    const invite = createFederationEnrollmentInvite({ store, token: "operator-queue-fixture", gatewayInstanceId: "owner",
-      generatedAt: Date.now(), expiresAt: Date.now() + 60_000 });
-    const server = new FederationGatewayWebSocketServer({ host: "127.0.0.1", port: 0, store, gatewayInstanceId: "owner",
-      gatewayPrivateKeyPem: keys.privateKeyPem, gatewayPublicKeyPem: keys.publicKeyPem,
-      onConnection: connection => owner.registerConnection(connection), onEnvelope: deliver });
-    const { url } = await server.start();
-    onTestFinished(async () => { await server.stop(); db.close(); });
-    const client = await connectFederationClient({ url, mode: "enroll", gatewayInstanceId: "owner",
-      gatewayPublicKeyPem: keys.publicKeyPem, peerInstanceId: "viewer", privateKeyPem: viewer.privateKeyPem,
-      publicKeyPem: viewer.publicKeyPem, capabilities: grants, inviteToken: invite.token, role: "client", label: "Viewer",
-      onEnvelope: respond });
-    onTestFinished(() => client.close());
-    send = envelope => client.sendEnvelope(envelope);
-  }
+  const { FederationGatewayWebSocketServer, connectFederationClient } = await import("../federation/federation-transport");
+  const { generateFederationIdentityKeyPair } = await import("../federation/federation-identity");
+  const { createFederationEnrollmentInvite } = await import("../federation/federation-enrollment");
+  const { FederationStore } = await import("../storage/federation-store");
+  const db = openInMemoryStateDb();
+  const store = new FederationStore(db);
+  const keys = generateFederationIdentityKeyPair();
+  const viewer = generateFederationIdentityKeyPair();
+  const invite = createFederationEnrollmentInvite({ store, token: "operator-queue-fixture", gatewayInstanceId: "owner",
+    generatedAt: Date.now(), expiresAt: Date.now() + 60_000 });
+  const server = new FederationGatewayWebSocketServer({ host: "127.0.0.1", port: 0, store, gatewayInstanceId: "owner",
+    gatewayPrivateKeyPem: keys.privateKeyPem, gatewayPublicKeyPem: keys.publicKeyPem,
+    onConnection: connection => owner.registerConnection(connection), onEnvelope: deliver });
+  const { url } = await server.start();
+  onTestFinished(async () => { await server.stop(); db.close(); });
+  const client = await connectFederationClient({ url, mode: "enroll", gatewayInstanceId: "owner",
+    gatewayPublicKeyPem: keys.publicKeyPem, peerInstanceId: "viewer", privateKeyPem: viewer.privateKeyPem,
+    publicKeyPem: viewer.publicKeyPem, capabilities: grants, inviteToken: invite.token, role: "client", label: "Viewer",
+    onEnvelope: respond });
+  onTestFinished(() => client.close());
   checkCoverage(await queue.list(), threads);
   expect(Math.max(...sizes)).toBeLessThanOrEqual(4096);
   expect(methods.filter(method => method === "operatorRequests.list")).toHaveLength(1);

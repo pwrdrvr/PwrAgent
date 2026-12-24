@@ -242,3 +242,50 @@ it("backs off watch polling exponentially on consecutive failures and resets to 
   await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
   expect(watchCalls).toBe(4);
 });
+
+it("offers a server nobody declared: opens it through a forward, and stops it", async () => {
+  let servers: ServiceUiResponse["servers"] = [{ serverId: "200:start", port: 5173, command: "node" }];
+  const api = vi.fn(async (request: ServiceUiRequest): Promise<ServiceUiResponse> => {
+    if (request.action === "open_link") return { services: [], forwards: [], linkUrl: "http://127.0.0.1:43210/" };
+    if (request.action === "stop_server") servers = [];
+    return { services: [], forwards: [], servers };
+  });
+  render(<ThreadServices api={api} backend="codex" threadId="fixture-thread" instanceId="fixture-owner" ownerLabel="Fixture Mac" />);
+  fireEvent.click(await screen.findByRole("button", { name: "Ports (1)" }));
+  expect(screen.getByText("localhost:5173 on Fixture Mac")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Open Port 5173 in Browser" }));
+  await waitFor(() => expect(api).toHaveBeenCalledWith(expect.objectContaining({ action: "open_link", url: "http://localhost:5173/", instanceId: "fixture-owner" })));
+  // The link's own reply lists no ports, and must not empty the panel.
+  await waitFor(() => expect(screen.getByRole("button", { name: "Stop Server on Port 5173" })).toBeEnabled());
+  fireEvent.click(screen.getByRole("button", { name: "Stop Server on Port 5173" }));
+  await waitFor(() => expect(screen.queryByRole("region", { name: "Thread ports" })).not.toBeInTheDocument());
+  expect(api).toHaveBeenCalledWith(expect.objectContaining({ action: "stop_server", serverId: "200:start", port: 5173 }));
+});
+
+it("shows a declared port once, with Stop Server while its process runs", async () => {
+  const api = vi.fn(async (): Promise<ServiceUiResponse> => ({
+    services: [service], forwards: [], forwarding: "allowed", servers: [{ serverId: "200:start", port: 3000, command: "node" }],
+  }));
+  render(<ThreadServices api={api} backend="codex" threadId="fixture-thread" />);
+  fireEvent.click(await screen.findByRole("button", { name: "Ports (1)" }));
+  expect(screen.getByText("Preview app")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Stop Server on Port 3000" })).toBeInTheDocument();
+});
+
+it("does not look for servers while the window is hidden, and keeps the ones it found", async () => {
+  vi.useFakeTimers();
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+  const api = vi.fn(async (request: ServiceUiRequest): Promise<ServiceUiResponse> => ({
+    services: [], forwards: [], ...(request.discover ? { servers: [{ serverId: "200:start", port: 5173, command: "node" }] } : {}),
+  }));
+  try {
+    await act(async () => { render(<ThreadServices api={api} backend="codex" threadId="fixture-thread" />); });
+    expect(screen.getByRole("button", { name: "Ports (1)" })).toHaveAccessibleDescription("Running on this machine");
+    hidden.mockReturnValue(true);
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(api.mock.calls.map(([request]) => request.discover)).toEqual([true, false]);
+    expect(screen.getByRole("button", { name: "Ports (1)" })).toBeInTheDocument();
+  } finally {
+    hidden.mockRestore();
+  }
+});

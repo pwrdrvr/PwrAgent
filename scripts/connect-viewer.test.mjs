@@ -1,5 +1,4 @@
 import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
-import { pack, unpackPacket } from "../packages/federation/src/pwf3-transport/connect-channel";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { PWF3_MAGIC, WireErrorCode } from "../packages/shared/src/contracts/pwf3";
@@ -57,6 +56,9 @@ async function handshake(grantReduced, navigation = 4) {
   expect(init.features).toBe(0x120n);
   expect(init.profiles.get(1)).toBe(5);
   expect(init.profiles.get(3)).toBe(1);
+  // Every view of a paired computer offers CONNECT. A thread view that did not
+  // told the reader to update a current computer to open its localhost links.
+  expect(init.profiles.get(13)).toBe(9);
   expect(init.pq).toBeUndefined();
   const server = respond(host, init, { ...init, profiles: new Map([[1, navigation], [2, 1]]) });
   deliver(encodeServerAccept(server.reply));
@@ -108,7 +110,8 @@ it.each([1, 5, 20])("resumes the encrypted phone dashboard with %i contributors 
       calls.push(frame.lane);
       return reads.handle(frame, signal, active);
     } };
-  expect(phoneOptions(options, pins).profiles.get(13)).toBe(1);
+  // Without verified Access there is no gateway view at all.
+  expect(phoneOptions(options, pins).profiles.has(13)).toBe(false);
   const life = new AbortController();
   async function dial() {
     const socket = Object.assign(new EventTarget(), {
@@ -124,9 +127,9 @@ it.each([1, 5, 20])("resumes the encrypted phone dashboard with %i contributors 
       pause() {}, resume() {}, close() {},
     }, phoneOptions(options, pins, true));
     session.signal.addEventListener("abort", () => reads.closed(session));
-    const viewer = await openViewer(machine, { socket, key: device.key, sign: async data => device.sign(data),
-      onOffers() {}, dashboard: true }, life.signal, () => {}, () => {});
+    const viewer = await openViewer(machine, { socket, key: device.key, sign: async data => device.sign(data) }, life.signal, () => {}, () => {});
     expect(viewer.dashboard).toBe(true);
+    expect(viewer.links).toBe(true);
     expect(viewer.scopes).toBe(3);
     return viewer;
   }
@@ -333,6 +336,27 @@ it("gives command.dispatch a 30s deadline and cancels the RPC without closing th
   }
 });
 
+it.each([
+  ["pull", tuple("pull", 1)],
+  ["push", tuple("push", 1, [tuple(1, new Uint8Array(32768))])],
+])("keeps a localhost page open while a slow network carries its %s", async (_name, params) => {
+  const { send, opening, closed } = await handshake(undefined, 5);
+  send(message(1, 11, 2, 15));
+  const viewer = await opening;
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const settled = vi.fn();
+    viewer.read("connect.link", params).then(settled, settled);
+    // The gateway may hold a pull for 8 seconds, then send 128 KB.
+    await vi.advanceTimersByTimeAsync(25000);
+    expect(settled).not.toHaveBeenCalled();
+    expect(closed).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+    viewer.close();
+  }
+});
+
 it.each([2, 3, 4])("authenticates a phone with the owner's selected navigation v%i", async navigation => {
   const { send, opening, rx, tx, take } = await handshake(undefined, navigation);
   send(message(1, 11, 2, 3));
@@ -457,243 +481,6 @@ it("retains the partial frame across a count-based update", async () => {
     expect(peer.rx.receive(await peer.take())[7]).toBe(6);
     expect(peer.changed).toHaveBeenCalledTimes(61);
   } finally { peer.close(); }
-});
-
-// Real phone/edge, gateway/peer and nested phone/owner sessions. Only
-// the byte pipes, caller pins and the owner's data source are fixtures.
-it("requires both grants and isolates colliding histories on one gateway", async () => {
-  const life = new AbortController();
-  const edge = new ConnectBridge();
-  const pin = (device, scopes) => ({ ...device, id: "device-" + device.key.toString("base64url"), scopes });
-  const gateway = identity(randomUUID());
-  const machine = host => ({ id: host.id, key: host.key.toString("base64url"), label: "Owner",
-    hostname: "example.com", provisioned: true, protocol: 3 });
-  const grant = 7n;
-  const sender = { ...gateway, scopes: grant };
-  const port = target => ({
-    pause() {}, resume() {}, close() {},
-    write(bytes, done) { queueMicrotask(() => { target().receive(bytes); done(); }); },
-  });
-  const scope = { features: 0x120n, profiles: new Map([[1, 1], [13, 1]]), scopes: grant, receiveScopes: grant,
-    now: () => performance.now(), async handle() { throw new Error("Unexpected outer read"); } };
-  const handset = identity("device");
-  const via = (bridge, host, pins, handle) => phoneOptions({
-    identity: host, connected: bridge?.phone, handle, local: { pins }, signal: life.signal,
-  }, pins);
-  let forward = false;
-  const outer = via(edge, gateway, () => [pin(handset, 7n)], scope.handle);
-  edge.activate({ owner: outer, offer: () => undefined, forward: () => forward }, life.signal);
-  const targets = ["First", "Second"].map((label, index) => {
-    const bridge = new ConnectBridge();
-    const host = identity(randomUUID()), device = identity("device");
-    const receiver = { ...host, scopes: grant };
-    const peer = new Session(port(() => source), {
-      ...scope, identity: receiver, pins: () => [sender], ready: session => bridge.peer(session, () => 7),
-    });
-    const source = new Session(port(() => peer), {
-      ...scope, identity: sender, pins: () => [receiver], ready: session => edge.peer(session, () => 7),
-    }, receiver);
-    let approved = true;
-    let offered = true;
-    const calls = [];
-    const owner = via(undefined, host, () => approved ? [pin(device, index ? 3n : 7n)] : [],
-      async (frame, signal, session) => {
-        if (frame.lane !== 2) return;
-        calls.push(session.peer);
-        const items = Array.from({ length: 3 }, (_, n) => tuple(String(n), "assistant", label.repeat(4800), "local", 0));
-        session.send({ ...frame, frameType: 2, payload: fields(tuple([tuple(label, items)], undefined, undefined, tuple(1, 0))) });
-      });
-    bridge.activate({ owner, offer: () => offered ? { id: host.id, key: machine(host).key, label, grant: 7 } : undefined,
-      forward: () => false }, life.signal);
-    life.signal.addEventListener("abort", () => { peer.close(); source.close(); });
-    return { device, host, calls, peer, withdraw() { offered = false; bridge.refresh(); },
-      revoke() { approved = false; bridge.refresh(); } };
-  });
-  const socket = Object.assign(new EventTarget(), {
-    protocol: "pwragent-fed.v3", bufferedAmount: 0, close() { session.close(); },
-    send(bytes) { session.receive(Buffer.from(bytes)); },
-  });
-  const session = new Session({
-    write(bytes, done) {
-      socket.dispatchEvent(new MessageEvent("message", { data: Uint8Array.from(bytes).buffer }));
-      done();
-    },
-    pause() {}, resume() {}, close() { socket.dispatchEvent(new Event("close")); },
-  }, outer);
-  const connect = (host, device, socket, onOffers) => openViewer(machine(host), {
-    socket, key: device.key, sign: async bytes => device.sign(bytes), onOffers,
-  }, life.signal, () => {}, () => {});
-  const directory = vi.fn();
-  const history = viewer => viewer.read("thread.history", tuple(tuple("same", "codex"), 10));
-  try {
-    const gatewayViewer = await connect(gateway, handset, socket, directory);
-    await vi.waitFor(() => expect(directory).toHaveBeenCalled(), { interval: 1 });
-    expect(gatewayViewer.offers).toEqual([]);
-    forward = true;
-    edge.refresh();
-    await vi.waitFor(() => expect(gatewayViewer.offers).toHaveLength(2), { interval: 1 });
-    const open = async (target, device = target.device) =>
-      connect(target.host, device, await gatewayViewer.openOwner(machine(target.host)));
-    await expect(open(targets[0], handset)).rejects.toThrow();
-    const [first, second] = await Promise.all(targets.map(target => open(target)));
-    expect([first.scopes, second.scopes]).toEqual([7, 3]);
-    // Stall the first fragment at the target's real Session port. The
-    // nested writer must not enqueue a second fragment or the next record.
-    const gate = Promise.withResolvers();
-    const targetPeer = targets[0].peer;
-    const write = targetPeer.sendStream.bind(targetPeer);
-    let held = 0;
-    const pause = vi.spyOn(targetPeer, "sendStream").mockImplementation(async frame => {
-      const packet = unpackPacket(frame.payload);
-      if (packet.kind === 5 && (packet.more || held)) {
-        held++;
-        await gate.promise;
-      }
-      return write(frame);
-    });
-    const pendingPage = history(first);
-    let otherPage;
-    try {
-      await vi.waitFor(() => expect(held).toBe(1), { interval: 1 });
-      otherPage = await history(second);
-      expect(held).toBe(1);
-    } finally {
-      pause.mockRestore();
-      gate.resolve();
-    }
-    const pages = [await pendingPage, otherPage];
-    expect(pages.map(page => page.get(1)[0].get(1))).toEqual(["First", "Second"]);
-    for (const target of targets) expect(target.calls).toEqual([pin(target.device, 0n).id]);
-    targets[0].revoke();
-    await vi.waitFor(() => expect(first.scopes).toBe(0), { interval: 1 });
-    expect((await history(second)).get(1)[0].get(1)).toBe("Second");
-    targets[1].withdraw();
-    await vi.waitFor(() => expect(second.scopes).toBe(0), { interval: 1 });
-    expect(gatewayViewer.scopes).toBe(7);
-  } finally { life.abort(); }
-});
-
-// A single clock step delivers one authenticated packet or a policy change.
-// The oracle tracks only the live binding for an owner, never the gateway's
-// rewritten channel number. A delayed reply must reach that binding or none.
-function circuitLink(wait) {
-  const abort = new AbortController();
-  const writes = [];
-  let receive;
-  return {
-    session: {
-      signal: abort.signal, profiles: new Map([[13, 1]]), receiveScopes: 7n, peerReceiveScopes: 7n,
-      bindConnect(handler) { receive = handler; },
-      send(frame) { writes.push(unpackPacket(frame.payload)); },
-      sendStream(frame) { this.send(frame); return wait ?? Promise.resolve(); },
-    },
-    writes,
-    emit(value) { return receive({ payload: pack(value) }); },
-  };
-}
-
-const ownerOffer = { id: "12345678-1234-4234-8234-000000000001", key: "a".repeat(43), grant: 7, label: "Owner" };
-
-it.each([2, 4, 8])("bounds startup policy lookups for %i peers with and without owner sharing", size => {
-  const counts = [false, true].map(sharing => {
-    const bridge = new ConnectBridge();
-    const policy = vi.fn(() => 7);
-    if (sharing) bridge.activate({ offer: () => ownerOffer }, new AbortController().signal);
-    for (let i = 0; i < size; i++) bridge.peer(circuitLink().session, policy);
-    return policy.mock.calls.length;
-  });
-  expect(counts).toEqual([0, size]);
-});
-
-it.each([3, 7])("keeps the requested grant %i across changes to the offered ceiling", grant => {
-  const bridge = new ConnectBridge();
-  const phone = circuitLink(), peer = circuitLink();
-  bridge.activate({ forward: () => true, offer: () => undefined }, new AbortController().signal);
-  bridge.peer(peer.session, () => 7);
-  bridge.phone(phone.session);
-  const offer = ceiling => peer.emit({ kind: 1, offers: [{ ...ownerOffer, grant: ceiling }] });
-  offer(3);
-  offer(7);
-  const { id, key } = ownerOffer;
-  phone.emit({ kind: 2, id, key, channel: 1, grant });
-  expect(peer.writes.at(-1)).toMatchObject({ kind: 2, grant });
-  const chunk = { channel: 1, bytes: Uint8Array.of(42), more: false };
-  phone.emit({ kind: 3, ...chunk });
-  expect(peer.writes.at(-1).kind).toBe(3);
-  peer.emit({ kind: 5, ...chunk });
-  expect(phone.writes.at(-1).kind).toBe(5);
-  offer(3);
-  expect(peer.writes.at(-1).kind).toBe(grant === 3 ? 3 : 4);
-});
-
-it.each([3, 5])("withholds inbound credit until the downstream write completes for kind %i", async kind => {
-  const bridge = new ConnectBridge();
-  const gate = Promise.withResolvers();
-  const phone = circuitLink(kind === 5 ? gate.promise : undefined);
-  const peer = circuitLink(kind === 3 ? gate.promise : undefined);
-  bridge.activate({ forward: () => true, offer: () => undefined }, new AbortController().signal);
-  bridge.peer(peer.session, () => 7);
-  bridge.phone(phone.session);
-  peer.emit({ kind: 1, offers: [ownerOffer] });
-  const { id, key } = ownerOffer;
-  phone.emit({ kind: 2, id, key, channel: 1, grant: 7 });
-  const source = kind === 3 ? phone : peer;
-  const consumed = vi.fn();
-  const work = Promise.resolve(source.emit({ kind, channel: 1, bytes: new Uint8Array(60000), more: true })).then(consumed);
-  await Promise.resolve();
-  expect(consumed).not.toHaveBeenCalled();
-  gate.resolve();
-  await work;
-  expect(consumed).toHaveBeenCalledOnce();
-});
-
-it.each([2, 4, 8])("bounds forwarded work with %i owners across withdrawal and late delivery", size => {
-  const bridge = new ConnectBridge();
-  const life = new AbortController();
-  let forward = true;
-  bridge.activate({ forward: () => forward, offer: () => undefined }, life.signal);
-  const phone = circuitLink();
-  const owners = Array.from({ length: size }, (_, i) => {
-    const peer = circuitLink();
-    bridge.peer(peer.session, () => 7);
-    const id = "12345678-1234-4234-8234-" + String(i).padStart(12, "0");
-    const offer = { id, key: "a".repeat(43), grant: 7, label: "Machine " + i };
-    peer.emit({ kind: 1, offers: [offer] });
-    return { ...peer, offer };
-  });
-  bridge.phone(phone.session);
-  expect(phone.writes.at(-1).offers).toHaveLength(size);
-  let next = 0;
-  function open(peer) {
-    const { id, key } = peer.offer;
-    phone.emit({ kind: 2, id, key, channel: ++next, grant: 7 });
-    expect(peer.writes.at(-1).kind).toBe(2);
-    return { from: peer.writes.at(-1).channel, to: next };
-  }
-  const routes = owners.map(open);
-  const reply = (peer, channel) => peer.emit({ kind: 5, channel, bytes: Uint8Array.of(1), more: false });
-  for (const [i, peer] of owners.entries()) {
-    reply(peer, routes[i].from);
-    expect(phone.writes.at(-1)).toMatchObject({ kind: 5, channel: routes[i].to });
-  }
-  expect(owners.reduce((n, peer) => n + peer.writes.length, 0)).toBe(size);
-  expect(phone.writes).toHaveLength(size + 1);
-  const first = owners[0];
-  first.emit({ kind: 1, offers: [] });
-  first.emit({ kind: 1, offers: [first.offer] });
-  const replacement = open(first);
-  const baseline = phone.writes.length;
-  reply(first, routes[0].from);
-  expect(phone.writes).toHaveLength(baseline);
-  reply(first, replacement.from);
-  expect(phone.writes.at(-1)).toMatchObject({ kind: 5, channel: replacement.to });
-  forward = false;
-  bridge.refresh();
-  const retired = phone.writes.length;
-  for (const [i, peer] of owners.entries()) reply(peer, i ? routes[i].from : replacement.from);
-  expect(phone.writes).toHaveLength(retired);
-  expect(phone.writes.at(-1).offers).toEqual([]);
-  life.abort();
 });
 
 it("ignores a duplicate transcript batch and retires a gapped feed before late frames", async () => {

@@ -129,6 +129,16 @@ const configureInputSchema = {
     executionTarget: { anyOf: [{ type: "string", enum: FACTORY_EXECUTION_TARGETS }, { type: "null" }] },
     pinnedInstanceId: { type: "string", minLength: 1, maxLength: 256 },
     pinnedHostLabel: { type: "string", minLength: 1, maxLength: 256 },
+    takeoverFromInstanceId: {
+      type: "string",
+      minLength: 1,
+      maxLength: 256,
+      description: "Move the item off this unreachable machine. Its unfinished work may still exist there, so use only when the operator asked.",
+    },
+    ignoreSoftAvailability: {
+      type: "boolean",
+      description: "Use a machine despite battery power, a metered network, or an upcoming departure.",
+    },
   },
 };
 
@@ -185,7 +195,7 @@ function descriptionForOperation(operation: PwrAgentFactoryOperationName): strin
     case "configure_factory_project_workflow":
       return "Authorized full-access Agent only. Use assign_workflow with preview and expectedRevision from setup. Only the local Factory operator can raise authority or attest costs. Assign a workflow, enroll in dry run, adopt issues from this thread, resize the pool, or purge cached checkouts. Set Linear or Jira intake scope. Existing live enrollment stays live. Use factory-project-setup for repository policy PRs.";
     case "read_factory_state":
-      return "Read Factory projects, board lanes, PR summaries, Project to-dos, backlog, and current Factory focus.";
+      return "Read Factory projects, board lanes, PR summaries, Project to-dos, backlog, and focus. includeFleet adds machines.";
     case "read_factory_pr_evidence":
       return "Read a Factory PR's CI checks, changed files, linked threads, reviews, and review-vs-logic staleness.";
     case "focus_factory_item":
@@ -218,6 +228,7 @@ function inputSchemaForOperation(operation: PwrAgentFactoryOperationName): Recor
           repository: { type: "string" },
           includeTodos: { type: "boolean" },
           includeBacklog: { type: "boolean" },
+          includeFleet: { type: "boolean" },
           refresh: { type: "boolean" },
           limit: { type: "integer", minimum: 1, maximum: 50 },
         },
@@ -394,7 +405,7 @@ async function parseArgs(
       return result.success ? { args: result.data } : { error: result.error.message };
     }
     case "read_factory_state": {
-      const unknown = rejectUnknownKeys(obj, ["projectKey", "repository", "includeTodos", "includeBacklog", "refresh", "limit"]);
+      const unknown = rejectUnknownKeys(obj, ["projectKey", "repository", "includeTodos", "includeBacklog", "includeFleet", "refresh", "limit"]);
       if (unknown) return { error: unknown };
       const projectKey = optionalText(obj.projectKey, "projectKey");
       if ("error" in projectKey) return projectKey;
@@ -404,6 +415,8 @@ async function parseArgs(
       if ("error" in includeTodos) return includeTodos;
       const includeBacklog = optionalBool(obj.includeBacklog, "includeBacklog");
       if ("error" in includeBacklog) return includeBacklog;
+      const includeFleet = optionalBool(obj.includeFleet, "includeFleet");
+      if ("error" in includeFleet) return includeFleet;
       const refresh = optionalBool(obj.refresh, "refresh");
       if ("error" in refresh) return refresh;
       const limit = optionalPositiveInt(obj.limit, "limit", 50);
@@ -413,6 +426,7 @@ async function parseArgs(
         ...(repository.value !== undefined ? { repository: repository.value } : {}),
         ...(includeTodos.value !== undefined ? { includeTodos: includeTodos.value } : {}),
         ...(includeBacklog.value !== undefined ? { includeBacklog: includeBacklog.value } : {}),
+        ...(includeFleet.value !== undefined ? { includeFleet: includeFleet.value } : {}),
         ...(refresh.value !== undefined ? { refresh: refresh.value } : {}),
         ...(limit.value !== undefined ? { limit: limit.value } : {}),
       };

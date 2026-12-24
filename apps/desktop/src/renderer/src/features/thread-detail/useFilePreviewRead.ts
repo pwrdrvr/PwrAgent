@@ -2,10 +2,12 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { ReadMarkdownFileRequest } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../lib/desktop-api";
 
-type LoadState =
+export type FilePreviewLoadState =
   | { status: "idle" | "loading" }
   | { status: "loaded"; content: string; threadWorkspace?: boolean }
   | { status: "error"; error: string };
+
+type LoadState = FilePreviewLoadState;
 
 /** Retain pending and successful reads; retry failures after transport changes. */
 export function useFilePreviewRead(

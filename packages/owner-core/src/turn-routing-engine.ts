@@ -59,11 +59,12 @@ export function isRoutingDownshift({ original, effective }: TurnRouteDecision) {
 // Project predicates may only lower a known effort. A project cannot opt
 // itself into a more expensive model, a different endpoint or another key.
 export function checkRouteScope(rule: TurnRoutingRule): boolean {
+  if (rule.factory) return false; // Factory preferences never authorize ordinary turn settings.
   return !rule.match.projectKey || Object.keys(rule.set).every((field) => field === "reasoningEffort");
 }
 
 export function matchingTurnRules(context: TurnRouteContext, rules: readonly StoredTurnRoutingRule[]) {
-  return rules.filter(({ match, enabled }) => enabled && Object.entries(match)
+  return rules.filter(({ match, enabled, factory }) => !factory && enabled && Object.entries(match)
     .every(([key, value]) => context[key as keyof TurnRouteContext] === value))
     .sort((a, b) => b.priority - a.priority || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 }
@@ -76,7 +77,7 @@ export function indexTurnRules(rules: readonly StoredTurnRoutingRule[]) {
   const fields = ["selector", "projectKey", "role", "provenance", "stepKind", "model", "callerKind", "backend", "reasoningEffort", "serviceTier"] as const;
   const buckets = new Map<typeof fields[number], Map<string, StoredTurnRoutingRule[]>>();
   for (const rule of rules) {
-    if (!rule.enabled) continue;
+    if (rule.factory || !rule.enabled) continue;
     const field = fields.find((key) => rule.match[key] !== undefined);
     if (!field) {
       all.push(rule);
@@ -251,4 +252,46 @@ export function explainTurnRoute(
     : decision.auditReason === "fallback" ? "catalog"
     : taken.has("model") ? "rule" : context.model ? "request" : "default";
   return { selector, provenance, callerKind, role, stepKind, modelSource, chosen, skipped };
+}
+
+export type FactoryWindow = {
+  window: string;
+  backend: string;
+  name: string;
+  observedAt: number;
+  resetAt: number;
+  usedPercent: number;
+};
+export const FACTORY_USAGE_TTL_MS = 15 * 60_000;
+
+export function factoryWindowProblem(row: FactoryWindow | undefined, now: number) {
+  if (!row) return "Window unavailable or account changed.";
+  if (!Number.isSafeInteger(row.observedAt) || row.observedAt <= 0 || row.observedAt > now
+    || !Number.isSafeInteger(row.resetAt) || row.resetAt <= row.observedAt
+    || !Number.isFinite(row.usedPercent) || row.usedPercent < 0 || row.usedPercent > 100) return "Invalid usage observation.";
+  if (now >= row.resetAt || now - row.observedAt >= FACTORY_USAGE_TTL_MS) return "Stale usage observation.";
+}
+
+export function factoryPreferenceProblem(
+  rule: StoredTurnRoutingRule, context: TurnRouteContext, now: number, windows: ReadonlyMap<string, FactoryWindow>,
+) {
+  if (!rule.enabled) return "Disabled.";
+  if (!rule.factory || !Number.isSafeInteger(now)) return "Unavailable.";
+  if (rule.match.projectKey !== context.projectKey || (rule.match.role && context.role !== rule.match.role)
+    || (rule.match.stepKind && context.stepKind !== rule.match.stepKind)) return "Scope mismatch.";
+  const { startsAt, expiresAt, usage } = rule.factory;
+  if (now < startsAt) return "Scheduled.";
+  if (now >= expiresAt) return "Expired.";
+  if (!usage) return;
+  if (usage.condition === "until_reset" && now >= usage.resetAt) return "Reset deadline reached.";
+  const row = windows.get(usage.window);
+  const issue = factoryWindowProblem(row, now);
+  if (issue || !row) return issue;
+  // Waiting out a deadline never proves a reset. Require a newer window
+  // and an actual observation from that window on this same account.
+  if (usage.condition === "after_reset" && (row.observedAt < usage.resetAt || row.resetAt <= usage.resetAt)) {
+    return "Waiting for a verified reset.";
+  }
+  if (usage.condition === "until_reset" && row.resetAt !== usage.resetAt) return "Usage window changed.";
+  if (usage.belowPercent !== undefined && row.usedPercent >= usage.belowPercent) return "Usage at or above threshold.";
 }

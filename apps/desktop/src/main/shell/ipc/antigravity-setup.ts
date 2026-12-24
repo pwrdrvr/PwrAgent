@@ -2,6 +2,7 @@ import type { AntigravityBillingDetectionStatus } from "@pwragent/shared/antigra
 import type { AntigravityPlanStatus } from "../../../shared/antigravity-plan";
 import { BrowserWindow, clipboard, ipcMain, type WebContents } from "electron";
 import { openExternal } from "../open-external";
+import { supersedePendingCopy } from "./clipboard";
 import { ANTIGRAVITY_SETUP_CHANNEL } from "../../../shared/ipc";
 import type { AntigravitySetupRequest, AntigravitySetupResult } from "../../../shared/antigravity-setup";
 import type { AcpLaunchDescriptor } from "../../acp/acp-launch-descriptor";
@@ -282,6 +283,7 @@ export function registerAntigravitySetupIpc(options: {
         await attempt.openPage();
         return accepted;
       case "copy-link":
+        supersedePendingCopy();
         attempt.copyLink((url) => clipboard.writeText(url));
         return accepted;
       case "wait":

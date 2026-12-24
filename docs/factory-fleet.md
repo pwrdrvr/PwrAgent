@@ -1,0 +1,56 @@
+# One Factory project on several machines
+
+Read this before changing Factory placement, enrolment, availability, project budgets, dispatch between machines or work for outside contributors. For the peer read and step protocol, see [Factory over Federation](federation-factory-architecture.md).
+
+## Who decides what
+
+| Question | Decided by | Where |
+| --- | --- | --- |
+| May other instances manage this machine's Factory? | The machine's own operator, once per machine | `[factory.enrollment]`, `factory-fleet-owner.ts` |
+| Which machines share the project, with which grants and daily budget? | Any manager that the owners enrolled | `[[factory.fleet]]`, joined by revision |
+| Which machine starts new work? | One coordinator per repository, by epoch | `[[factory.refinery]]`, `factory-refinery.ts` |
+| Does this machine accept new work now? | The machine itself | `[factory.availability]`, `factory-availability.ts` |
+| May a turn run on this worktree? | The worktree's owner, at every step | `factory-launch-authority.ts` |
+
+A manager can only ask. The owner applies the intersection of the shared grants and its own enrolment, and reports each missing grant with a reason. An enrolment names its managers, grants and spending limit. It reuses model costs that its operator already confirmed for another project on the same machine. Spending limits, decision calls and automatic low-risk merging are not shared grants: the first two come from the enrolment and budget share, and the last stays with the operator of each machine.
+
+`factory_federation_v3` adds `backend.readFactoryPeerStatus` (`thread_navigation`), `backend.dispatchFactoryPeerThread` and `backend.configureFactoryPeer` (both `turn_control`). Contained callers are denied all three.
+
+## Rules
+
+1. **Matching.** A project is one canonical `repositoryKey`. Each owner uses its own registered checkout and never a path from the caller.
+2. **Reach.** Every known peer is shown as `ready`, `disconnected`, `stale`, `denied`, `unsupported` or `no_checkout`. Reach says whether the peer answers. Availability says whether it accepts work.
+3. **Placement.** `selectFactoryPlacementHost` drops machines that fail isolation, membership, availability or capacity. It ranks the rest by free memory and load. Instances with the same `machineId` count once. Every refusal has a block reason, and an operator can pin a machine or take work over.
+4. **Members.** New ordinary work goes only to enrolled members. Machines leave a project together: if one of them does not answer, nothing changes until it does or the operator removes it anyway. A machine that already holds an item's thread may finish it.
+5. **Delivery.** The sender stores an intent before it sends, and the receiver stores a receipt before it starts. A lost answer is settled with the same key. The item waits as `dispatch_unconfirmed` until then.
+6. **Handover.** Work holders record which machine has an item's thread. They can only make a coordinator wait. They never start work. A record is withdrawn only by the coordinator that made it, after proof that the item never started there. A coordinator that runs the item later takes the record over.
+7. **Budget.** The coordinator divides the daily budget into shares. A machine without a share holds paid work. A raise waits until every other machine has confirmed its lower share. Money already spent is never divided again.
+8. **Absent machines.** An offline member keeps the branches and pull requests its threads had when last seen. Work on other branches continues. An offline machine outside the project leaves ownership unconfirmed.
+9. **Outside work.** An issue or pull request whose author is not a repository owner, member or collaborator (or not in the configured owner logins) goes only to an isolated Outpost. Without one it is held. Its text is fenced in prompts and gives no authority. Outposts receive no workflow, budget or merge authority. Enrolment and shared workflows can be changed only by an operator, not by an Agent.
+10. **Merges.** Only the coordinator decides a merge.
+
+PR Late does not go through placement. Each owner runs it on its own branches, also while the coordinator is offline.
+
+## Known limits
+
+- **Setup.** Enrolment needs one project with confirmed costs on that machine. Nobody receives a share until every peer known to have the repository has answered once.
+- **Budget.**
+  - Days are UTC, so clock differences matter around midnight.
+  - Shares are equal. A small budget can fall below one turn's maximum, which is shown as a hold. A lower owner limit is not given to the others.
+  - Spending by another checkout on the first day is reported but not deducted.
+  - A member that ends its enrolment stops raises until it is removed from the project. Removing an unreachable member accepts that it may still spend its share until it reconnects or the day ends.
+- **Handover.**
+  - Read-only runs may repeat.
+  - A coordinator does not know about a placement made while it was disconnected until it hears from a machine that does.
+  - If the app stops between starting a local thread and saving the item, that thread is not linked to the item.
+  - Receipts and work holders are kept for 90 days.
+- **Moved checkouts.** A machine keeps the managed checkout it first chose. If that folder is gone and spent nothing that UTC day, the next change to the project's workflow, or removing the machine and adding it back, picks another checkout there.
+- **Absent machines.** A branch that an absent member created after it was last seen is unknown to the others. Publication then relies on a leased push and on reusing an existing pull request.
+- **Older versions.** Peers without v3 cannot settle a lost answer. A machine that never enrolled relies on the `turn_control` grant alone and does not itself refuse a Factory dispatch.
+- **Conditions.** A metered connection is detected only for an iPhone hotspot. Set it by hand for other hotspots. Headless hosts report no battery.
+- **Outside work in projects that are not shared.** The Outpost requirement stays a project setting that is off by default. The prompt fence always applies.
+- **Trusting an outside issue.** A shared project has no switch for this. An operator reads the issue and creates their own.
+
+## Tests
+
+[`factory-fleet-journey.integration.test.ts`](../apps/desktop/src/main/__tests__/factory-fleet-journey.integration.test.ts) runs the full journey on an M4, an M2, an M5 and an Outpost. Each has its own database, `config.toml` and checkout. They are connected by the real Federation router, grants and request validation. Agent backends, GitHub, machine load and the clock are stand-ins. The PR Late case uses real Git worktrees and signed commits. See the [verification map](../apps/desktop/docs/factory-verification.md#shared-projects).

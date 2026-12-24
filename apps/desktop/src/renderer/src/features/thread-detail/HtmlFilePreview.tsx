@@ -9,7 +9,7 @@ import { BanIcon, FileCodeIcon, ShieldIcon } from "../../icons";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { useHtmlPreviewRunScripts } from "../../lib/html-preview-preferences";
 import { isLoopbackHost } from "../../lib/loopback-host";
-import { openExternalUrl } from "../../lib/open-external-url";
+import { useOpenThreadLink } from "../federation/thread-links";
 import {
   fileUrlForPath,
   htmlPreviewLocalLinkPath,
@@ -59,6 +59,7 @@ export function HtmlFilePreview(props: {
   threadWorkspace?: boolean;
 }) {
   const runScriptsByDefault = useHtmlPreviewRunScripts(props.desktopApi);
+  const openThreadLink = useOpenThreadLink();
   // The operator's choice for this page, once made, outlasts the default
   // arriving or changing.
   const [chosenScripts, setChosenScripts] = useState<boolean>();
@@ -192,7 +193,7 @@ export function HtmlFilePreview(props: {
           onDismiss={() => setPendingLink(undefined)}
           onOpen={() => {
             setPendingLink(undefined);
-            if (pendingLink.kind === "web") openExternalUrl(pendingLink.url);
+            if (pendingLink.kind === "web") openThreadLink(pendingLink.url);
             if (pendingLink.kind === "file") onOpenLocalFile?.(pendingLink.path);
           }}
         />

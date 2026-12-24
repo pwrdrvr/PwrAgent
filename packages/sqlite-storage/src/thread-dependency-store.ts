@@ -338,7 +338,27 @@ export class ThreadDependencyStore {
       }
       if (candidate.conditions[0]?.resourceCheckout) {
         const existing = this.get(candidate.backend, candidate.threadId, candidate.id);
-        if (existing) return { dependency: existing, superseded: [] };
+        if (existing) {
+          if (existing.status !== "waiting" && existing.status !== "ready") {
+            return { dependency: existing, superseded: [] };
+          }
+          // One wake answers both requests, so updating or reusing a waiting/ready
+          // checkout continuation keeps no more authority than the narrower origin.
+          const nextContinuation = existing.status === "waiting" && candidate.continuation
+            ? candidate.continuation
+            : existing.continuation;
+          const merged: ThreadDependency = {
+            ...existing,
+            ...(nextContinuation !== undefined ? { continuation: nextContinuation } : {}),
+            ...mergeCausalMessagingContext([existing, candidate]),
+          };
+          if (JSON.stringify(merged) === JSON.stringify(existing)) {
+            return { dependency: existing, superseded: [] };
+          }
+          const updated: ThreadDependency = { ...merged, updatedAt: candidate.createdAt };
+          if (!this.replace(existing, updated)) throw new Error("Dependency changed while updating its checkout continuation. Try again.");
+          return { dependency: updated, superseded: [] };
+        }
       }
       const file = candidate.conditions[0]?.localFile;
       if (file) {

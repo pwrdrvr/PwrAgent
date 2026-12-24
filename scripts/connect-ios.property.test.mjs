@@ -140,9 +140,7 @@ async function mountPhone({ multiple = false, width = 6, page, waapi: enableWaap
     identity.socket.addEventListener("close", () => { if (!signal.aborted) offline(); });
     return {
       navigation: 4,
-      offers: [],
       followThread() {},
-      openOwner: () => Object.assign(new dom.window.EventTarget(), { close() {} }),
       close: () => identity.socket.close(),
       scopes: 7,
       read: async (method, args) => {
@@ -1106,4 +1104,331 @@ it("MBT: sheet swipe-down ignores gestures that start by scrolling upward and sn
   sendPointer(ui.dom.window, "pointerup", 110, 180, 350);
   await ui.tick();
   expect(ui.drawer.open).toBe(false);
+});
+
+// The computers are the truth here: each has threads, some are paired with
+// the phone, and each paired one lists the others it can reach. Whatever the
+// pairings show, the phone lists every reachable thread once.
+it("property: any set of pairings shows each thread once, by the best route", async () => {
+  const { belongs, combine, pairedWith, through } = await import("../apps/ios/combined");
+  const threads = ["a", "b", "c"];
+  const scenario = fc.array(fc.record({
+    computer: fc.nat(3),
+    state: fc.constantFrom("Live", "Offline", "Connecting"),
+    // An older build has no window, so it cannot name itself or others.
+    named: fc.boolean(),
+    // A paired computer that is away can still have its last list, or not.
+    listed: fc.boolean(),
+    others: fc.array(fc.record({
+      computer: fc.nat(3), access: fc.constantFrom(undefined, 3, 7), version: fc.constantFrom(5, 7),
+      shown: fc.subarray(threads),
+    }), { maxLength: 4 }),
+  }), { minLength: 1, maxLength: 4 });
+  fc.assert(fc.property(scenario, pairings => {
+    // A phone pairs with one computer once.
+    const unique = pairings.filter((pairing, i) => pairings.findIndex(other => other.computer === pairing.computer) === i);
+    const owner = n => "computer-" + n;
+    // Two computers never create a provider thread at one moment.
+    const item = (host, n, id, remote) => ({ host, id, backend: "codex", created: n * 10 + threads.indexOf(id) + 1,
+      updated: n * 10 + threads.indexOf(id), reviews: [], ...(remote && { remote: owner(n) }) });
+    const views = unique.map((pairing, index) => {
+      const host = { id: "pairing-" + index };
+      const rows = pairing.listed ? threads.map(id => item(host, pairing.computer, id)) : [];
+      const owners = new Map();
+      if (pairing.named) {
+        for (const other of pairing.others) {
+          if (other.computer === pairing.computer || owners.has(owner(other.computer))) continue;
+          owners.set(owner(other.computer), { state: "included", access: other.access, version: other.access && other.version });
+          for (const id of other.shown) rows.push(item(host, other.computer, id, true));
+        }
+      }
+      return { host, state: pairing.state, items: new Map(rows.map((row, i) => [String(i), row])),
+        ...(pairing.named && { window: { local: owner(pairing.computer), owners } }) };
+    });
+    const truth = (view, row) => row.remote ?? owner(unique[views.findIndex(({ host }) => host === row.host)].computer);
+    const shown = combine(views);
+    const listed = new Set(views.flatMap(view => [...view.items.values()].map(row => truth(view, row) + row.id)));
+    expect(shown.map(row => truth(undefined, row) + row.id).sort()).toEqual([...listed].sort());
+    for (const row of shown) {
+      if (!row.remote) continue;
+      // The computer's own pairing always wins while it has the thread.
+      const direct = unique.findIndex(({ computer }) => owner(computer) === row.remote);
+      expect(direct >= 0 && unique[direct].listed).toBe(false);
+      // Otherwise no other pairing that lists it can do more.
+      const power = view => {
+        const { access = 0, version = 0 } = view.window.owners.get(row.remote);
+        return [view.state === "Live", access, version].map(Number);
+      };
+      const mine = power(views.find(({ host }) => host === row.host));
+      for (const view of views) {
+        if (![...view.items.values()].some(other => other.remote === row.remote && other.id === row.id)) continue;
+        const theirs = power(view);
+        const first = theirs.findIndex((value, i) => value !== mine[i]);
+        expect(first < 0 || theirs[first] < mine[first]).toBe(true);
+      }
+    }
+    // Filters by computer split the list and lose nothing.
+    if (views.length > 1) {
+      const filters = new Set(shown.map(row => row.remote ? pairedWith(views, row.remote)?.host.id ?? row.remote : row.host.id));
+      const filtered = [...filters].flatMap(filter => shown.filter(row => belongs(views, row, filter)));
+      expect(filtered.map(row => shown.indexOf(row)).sort((a, b) => a - b)).toEqual(shown.map((_, i) => i));
+    }
+    // Every other computer is asked through one pairing, never a second time
+    // when its own pairing is live.
+    for (const [id, { view }] of through(views)) {
+      expect(view.window.owners.has(id)).toBe(true);
+      expect(pairedWith(views, id)?.state).not.toBe("Live");
+    }
+  }), { numRuns: 100 });
+});
+
+// A gateway and three computers behind it. A read takes time, can fail, and shows
+// the cards that computer had when it answered.
+const todoStep = fc.oneof(
+  fc.record({ kind: fc.constant("row"), id: fc.nat(3) }),
+  fc.record({ kind: fc.constant("act"), id: fc.nat(3) }),
+  fc.record({ kind: fc.constant("look") }),
+  fc.record({ kind: fc.constant("route"), id: fc.nat(3), wanted: fc.boolean() }),
+  fc.record({ kind: fc.constant("health"), id: fc.nat(3), healthy: fc.boolean() }),
+  fc.record({ kind: fc.constant("wait"), ms: fc.constantFrom(1, 50, 400, 3000, 6000, 40000) }),
+);
+async function replayTodos(steps, delay) {
+  const { TodoReads } = await import("../apps/ios/todo-reads");
+  vi.useFakeTimers();
+  const lifetime = new AbortController();
+  try {
+    const ids = ["a", "b", "c", "d"];
+    const truth = new Map(ids.map(id => [id, 0]));
+    // What the phone was told about, by a changed row, an action or a look.
+    const wanted = new Set(ids), broken = new Set();
+    const reads = [];
+    const asked = new Set();
+    let reading = 0, painted = 0;
+    // The gateway itself is "a". Its own rows name no other computer.
+    const row = id => id === "a" ? {} : { remote: id };
+    let items = new Map(ids.map(id => [id, row(id)]));
+    const todos = new TodoReads({
+      wanted: id => wanted.has(id),
+      async read(id) {
+        expect(++reading).toBe(1);
+        const last = reads.findLast(read => read.id === id);
+        // Only an action on this computer can ask again without a pause.
+        if (last && !asked.delete(id)) expect(Date.now() - last.at).toBeGreaterThanOrEqual(5000);
+        reads.push({ id, at: Date.now() });
+        await new Promise(resolve => setTimeout(resolve, delay / 2));
+        const seen = truth.get(id);
+        await new Promise(resolve => setTimeout(resolve, delay / 2));
+        reading--;
+        if (broken.has(id)) throw new Error("Away");
+        return [{ seen }];
+      },
+      changed: () => { painted++; follow(); },
+    }, lifetime.signal);
+    const follow = () => todos.follow({ items, local: "a", owners: new Map(ids.slice(1).map(id => [id, {}])) });
+    follow();
+    for (const step of steps) {
+      const id = ids[step.id];
+      if (step.kind === "row") {
+        truth.set(id, truth.get(id) + 1);
+        items = new Map(items).set(id, row(id));
+        follow();
+      } else if (step.kind === "act") {
+        truth.set(id, truth.get(id) + 1);
+        asked.add(id);
+        todos.refresh(id);
+      } else if (step.kind === "look") {
+        truth.forEach((value, key) => truth.set(key, value + 1));
+        todos.refresh();
+      } else if (step.kind === "route") {
+        if (step.wanted) wanted.add(id);
+        else wanted.delete(id);
+        follow();
+      } else if (step.kind === "health") {
+        if (step.healthy) broken.delete(id);
+        else broken.add(id);
+      } else await vi.advanceTimersByTimeAsync(step.ms);
+      // A computer that another pairing serves never shows here as well.
+      expect([...todos.cards.keys()].filter(key => !wanted.has(key))).toEqual([]);
+    }
+    broken.clear();
+    await vi.advanceTimersByTimeAsync(120000);
+    expect(Object.fromEntries([...todos.cards].map(([key, [card]]) => [key, card.seen])))
+      .toEqual(Object.fromEntries([...truth].filter(([key]) => wanted.has(key))));
+    // Quiet computers are left alone.
+    const count = reads.length;
+    await vi.advanceTimersByTimeAsync(600000);
+    expect(reads).toHaveLength(count);
+    expect(painted).toBeLessThanOrEqual(reads.length + steps.length);
+  } finally {
+    lifetime.abort();
+    vi.useRealTimers();
+  }
+}
+
+it("DST: to-dos from other computers settle on what each one has, in any order of changes and failures", async () => {
+  await fc.assert(fc.asyncProperty(fc.array(todoStep, { maxLength: 24, size: "max" }), fc.constantFrom(2, 300, 7000), replayTodos),
+    { numRuns: Number(process.env.MBT_RUNS ?? 40) });
+});
+
+const labelNavStep = fc.oneof(
+  fc.record({
+    kind: fc.constant("reorder"),
+    bump: fc.integer({ min: 0, max: 3 }),
+    peerAName: fc.constantFrom(
+      undefined,
+      "pwr_10000001-aaaa-4bbb-8ccc-000000000001",
+      "Workstation A",
+      "Workstation A / dev",
+      "Studio Mini",
+    ),
+    peerBProject: fc.constantFrom("", "directory:/Users/dev/work/beacon", "proj:deadbeef", "beacon", "cobalt"),
+  }),
+  fc.record({ kind: fc.constant("tap"), index: fc.integer({ min: 0, max: 3 }) }),
+  fc.record({ kind: fc.constant("tapDuringReorder"), index: fc.integer({ min: 0, max: 3 }), bump: fc.integer({ min: 0, max: 3 }) }),
+  fc.record({ kind: fc.constant("retargetTap"), pressIndex: fc.integer({ min: 0, max: 3 }), clickIndex: fc.integer({ min: 0, max: 3 }) }),
+);
+
+it("property: live reorders, renames, opaque metadata, and retargeted taps never leak raw IDs or open the wrong thread", async () => {
+  const localId = "pwr_aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+  const peerAId = "pwr_10000001-aaaa-4bbb-8ccc-000000000001";
+  const peerBId = "pwr_10000002-aaaa-4bbb-8ccc-000000000002";
+  const rawLeak = /pwr_[a-f0-9-]{8,}|000001|000002|directory:|proj:|\/Users\//i;
+
+  await fc.assert(fc.asyncProperty(fc.array(labelNavStep, { minLength: 1, maxLength: 8, size: "max" }), async steps => {
+    try {
+      let peerAName = peerAId;
+      let peerBProject = "directory:/Users/dev/work/beacon";
+      const specs = [
+        { owner: localId, id: "t-same", title: "Release checklist", project: "cobalt", updated: 40 },
+        { owner: peerAId, id: "t-same", title: "Investigate telemetry spike", project: "atlas", updated: 30 },
+        { owner: localId, id: "t-below", title: "Pin onboarding proposal", project: "cobalt", updated: 20 },
+        { owner: peerBId, id: "t-peer-b", title: "Profile worker pool", project: peerBProject, updated: 10 },
+      ];
+      let rev = 0;
+      let seq = 0;
+      let clock = 100;
+      const buildMeta = () => tuple([
+        tuple(localId, "included"),
+        tuple(peerAId, "included", 7, peerAName, 7),
+        tuple(peerBId, "included", 7, undefined, 7),
+      ], 90, localId, "Studio Mini");
+      const sortedRows = () => [...specs]
+        .sort((a, b) => b.updated - a.updated || (a.owner < b.owner ? -1 : a.owner > b.owner ? 1 : 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+        .map(s => {
+          const inner = tuple(s.id, undefined, undefined, s.title, undefined, 1, undefined, s.updated)
+            .set(17, "codex").set(18, "running").set(19, false);
+          const proj = s.owner === peerBId ? peerBProject : s.project;
+          if (proj) inner.set(20, proj);
+          return tuple(s.owner, inner);
+        });
+      let listener;
+      const routed = [];
+      const page = () => tuple(3, new Uint8Array(32).fill(rev), tuple(9, seq), undefined, undefined, sortedRows()).set(10, buildMeta());
+      vi.spyOn(crypto.subtle, "digest").mockImplementation(async (_, bytes) =>
+        Uint8Array.from(createHash("sha256").update(bytes).digest()).buffer);
+      dom = new JSDOM(source("Web/index.html"), { pretendToBeVisual: true });
+      vi.stubGlobal("window", dom.window);
+      vi.stubGlobal("document", dom.window.document);
+      dom.window.HTMLDialogElement.prototype.showModal ??= function () { this.open = true; };
+      dom.window.HTMLDialogElement.prototype.close ??= function () { this.open = false; this.dispatchEvent(new dom.window.Event("close")); };
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+      const host = { id: ownerId, hostname: "mini.example.com", label: "Studio Mini", key: "A".repeat(43), team: "team.cloudflareaccess.com", device: phoneKey, protocol: 3, provisioned: true };
+      dom.window.webkit = { messageHandlers: { phone: { postMessage: vi.fn(async ({ action, slot }) => {
+        if (action === "read" && slot === "hosts") return JSON.stringify([host]);
+        if (action === "public") return phoneKey;
+        if (action === "open") return "ready";
+        return "";
+      }) } } };
+      openViewer.mockImplementation(async (_host, identity, signal, _inv, offline) => {
+        identity.socket.addEventListener("close", () => { if (!signal.aborted) offline(); });
+        return {
+          navigation: 5, todos: 0, scopes: 7, routing: true, actions: true, dashboard: true,
+          checkLiveness() {}, close: () => identity.socket.close(), followThread() {}, followText() {}, closeDashboard() {},
+          followDashboard(_cursor, l) { listener = l; l.ready(); },
+          async read(method, params, owner) {
+            if (method === "collection.read" && !owner && params.get(2).get(1) === "gateway") return page();
+            if (method === "collection.read" && params.get(2).get(1) === "exact") {
+              const key = params.get(2).get(3);
+              const match = specs.find(s => s.owner === localId && s.id === key.get(1));
+              return new Map([[6, [tuple(key.get(1), undefined, undefined, match?.title ?? "Thread").set(17, key.get(2))]]]);
+            }
+            if (method === "thread.history") {
+              routed.push({ owner: owner ?? localId, threadId: params.get(1).get(1) });
+              return tuple([tuple("m1", [tuple("m1", "assistant", "From " + (owner ?? localId), "message", 0)])], undefined, undefined, tuple(1, 0));
+            }
+            return new Map([[6, []]]);
+          },
+        };
+      });
+      await import("../apps/ios/client");
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(0);
+      const main = document.getElementById("main");
+      const detail = document.getElementById("detail");
+      const detailStatus = document.getElementById("detail-status");
+      const pushBatch = () => {
+        rev++;
+        const rows = sortedRows();
+        const order = rows.map(r => tuple(r.get(1), "codex", r.get(2).get(1)));
+        const change = tuple(new Uint8Array(32).fill(rev), order, rows, buildMeta());
+        listener.batch(tuple(1, seq, ++seq, [change], undefined, 9));
+      };
+      const assertNoLeaks = () => {
+        expect(main.textContent ?? "").not.toMatch(rawLeak);
+        expect(detailStatus.textContent ?? "").not.toMatch(rawLeak);
+      };
+      assertNoLeaks();
+      for (const step of steps) {
+        const buttons = [...main.querySelectorAll("button.thread")];
+        if (!buttons.length) continue;
+        if (step.kind === "reorder") {
+          specs[step.bump % specs.length].updated = ++clock;
+          peerAName = step.peerAName;
+          peerBProject = step.peerBProject;
+          pushBatch();
+          await vi.advanceTimersByTimeAsync(0);
+        } else if (step.kind === "tap") {
+          const btn = buttons[step.index % buttons.length];
+          const [ , , expectedId, expectedRemote ] = JSON.parse(btn.dataset.key);
+          const expectedOwner = expectedRemote ?? localId;
+          routed.length = 0;
+          btn.click();
+          await vi.advanceTimersByTimeAsync(0);
+          expect(routed).toEqual([{ owner: expectedOwner, threadId: expectedId }]);
+          assertNoLeaks();
+          document.getElementById("back").click();
+          await vi.advanceTimersByTimeAsync(0);
+        } else if (step.kind === "tapDuringReorder") {
+          const btn = buttons[step.index % buttons.length];
+          const [ , , expectedId, expectedRemote ] = JSON.parse(btn.dataset.key);
+          const expectedOwner = expectedRemote ?? localId;
+          routed.length = 0;
+          btn.dispatchEvent(new dom.window.Event("pointerdown", { bubbles: true }));
+          specs[step.bump % specs.length].updated = ++clock;
+          pushBatch();
+          btn.dispatchEvent(new dom.window.Event("pointerup", { bubbles: true }));
+          btn.click();
+          await vi.advanceTimersByTimeAsync(0);
+          expect(routed).toEqual([{ owner: expectedOwner, threadId: expectedId }]);
+          assertNoLeaks();
+          document.getElementById("back").click();
+          await vi.advanceTimersByTimeAsync(0);
+        } else if (step.kind === "retargetTap") {
+          const pressBtn = buttons[step.pressIndex % buttons.length];
+          const clickBtn = buttons[step.clickIndex % buttons.length];
+          if (pressBtn === clickBtn) continue;
+          routed.length = 0;
+          pressBtn.dispatchEvent(new dom.window.Event("pointerdown", { bubbles: true }));
+          pressBtn.dispatchEvent(new dom.window.Event("pointerup", { bubbles: true }));
+          clickBtn.click();
+          await vi.advanceTimersByTimeAsync(0);
+          expect(detail.hidden).toBe(true);
+          expect(routed).toEqual([]);
+        }
+        assertNoLeaks();
+      }
+    } finally {
+      teardown();
+    }
+  }), { numRuns: Number(process.env.MBT_RUNS ?? 6) });
 });

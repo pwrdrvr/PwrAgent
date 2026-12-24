@@ -1,5 +1,6 @@
 import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
-import type { NavigationPresentationOrder } from "./navigation-presentation-order";
+import { navigationThreadSelectionKey } from "../../lib/navigation-query-state";
+import type { NavigationPresentationEntry, NavigationPresentationOrder } from "./navigation-presentation-order";
 import { sameFilter, type HoverStableSidebarSnapshot } from "./hover-stable-sidebar-snapshot";
 
 /**
@@ -12,6 +13,12 @@ function sameKeys(a: readonly string[], b: readonly string[]): boolean {
   return a === b || (a.length === b.length && a.every((key, index) => key === b[index]));
 }
 
+/** All Machines keeps every tray's rows in one list, so a move between parents shows only here. */
+function sameEntryPlacement(a: NavigationPresentationEntry["placement"], b: NavigationPresentationEntry["placement"]): boolean {
+  if (a.kind !== "child" || b.kind !== "child") return a.kind === b.kind;
+  return navigationThreadSelectionKey(a.parent) === navigationThreadSelectionKey(b.parent);
+}
+
 function sameOrder(a: NavigationPresentationOrder, b: NavigationPresentationOrder): boolean {
   if (a === b) return true;
   if (a.size !== b.size) return false;
@@ -21,7 +28,7 @@ function sameOrder(a: NavigationPresentationOrder, b: NavigationPresentationOrde
     for (let index = 0; index < entries.length; index += 1) {
       const entry = entries[index]!;
       const otherEntry = other[index]!;
-      if (entry.key !== otherEntry.key || entry.placement.kind !== otherEntry.placement.kind) return false;
+      if (entry.key !== otherEntry.key || !sameEntryPlacement(entry.placement, otherEntry.placement)) return false;
     }
   }
   return true;

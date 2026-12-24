@@ -376,10 +376,24 @@ topologyTest("relays binary traffic on every PWF3 route and retains terminals ac
       if (before) expect.soft(await call(owner, "resetTerminal", { id: ids[viewer], sessionId })).toBe(false);
       await terminal("close", { sessionId });
     }
-    const service = await call<{ serviceId: string; port: number }>(owner, "echo", ref);
+    const service = await call<{
+      serviceId: string; port: number; name: string; protocol: string; address: string;
+      ownerInstanceId: string; backend: string; threadId: string;
+    }>(owner, "echo", ref);
     const tcpBefore = before && await counters();
     const view = { ...ref, instanceId: id, viewId: "fixture-view" };
-    await expect(call(viewer, "service", { ...view, action: "watch" })).resolves.toMatchObject({ services: [service] });
+    await expect(call(viewer, "service", { ...view, action: "watch" })).resolves.toMatchObject({
+      services: [expect.objectContaining({
+        serviceId: service.serviceId,
+        name: service.name,
+        port: service.port,
+        protocol: service.protocol,
+        address: service.address,
+        ownerInstanceId: service.ownerInstanceId,
+        backend: service.backend,
+        threadId: service.threadId,
+      })],
+    });
     try {
       const forwarded = await call<{ forwards: Array<{ localPort: number }> }>(viewer, "service", {
         ...view, action: "connect", serviceId: service.serviceId,
@@ -481,13 +495,37 @@ topologyTest("relays binary traffic on every PWF3 route and retains terminals ac
     const previous = await counters();
     await call("C", "retry", ids.A);
     await converges("relay reconnect " + cycle);
-    await wait(() => assertHops(previous, ["2/relay.pty/plain"]));
-    await expect(remote("snapshot", { sessionId })).resolves.toMatchObject({ sessionId, status: "running" });
+    // The hop counters include rejected requests. A manual snapshot or
+    // input can repair a failed rebind, so require its result first.
+    await wait(async () => {
+      await assertHops(previous, ["2/relay.pty/plain"]);
+      expect(await call("B", "terminalEvents")).toContainEqual(expect.objectContaining({
+        reattached: true, peerId: ids.D, params: expect.objectContaining({ sessionId }),
+      }));
+    });
     await remote("input", { sessionId, dataBase64: Buffer.from("echo relay" + cycle + "\r").toString("base64") });
     await wait(() => assertHops(previous, ["2/relay.pty/plain", "4/1/relay"]));
+    await expect(remote("snapshot", { sessionId })).resolves.toMatchObject({ sessionId, status: "running" });
     await expect(directoryRead()).resolves.toMatchObject({ ok: true });
   }
   await remote("close", { sessionId });
+  // The gateway returns credit only as B does, so D's exit follows the output.
+  const last = await remote<{ sessionId: string }>("open", { ...binaryRefs.get("BD"), cols: 80, rows: 25 });
+  // The command takes the shell's place, so its last byte is the shell's.
+  await remote("input", { sessionId: last.sessionId, dataBase64: Buffer.from("exec head -c 900000 /dev/zero\r").toString("base64") });
+  let printed = 0;
+  let exited = false;
+  // Each wait ends with the next output, however long the whole takes.
+  while (!exited) await wait(async () => {
+    const before = printed;
+    for (const event of await call<Array<{ kind: string; params: { sessionId: string; dataBase64?: string } }>>("B", "terminalEvents")) {
+      if (event.params.sessionId !== last.sessionId) continue;
+      if (event.kind === "exit") exited = true;
+      else if (!exited && event.params.dataBase64) printed += Buffer.from(event.params.dataBase64, "base64").filter(byte => byte === 0).length;
+    }
+    expect(exited || printed > before).toBe(true);
+  });
+  expect(printed).toBe(900_000);
   const final = await usage();
   expect(final.listeners).toBe(baseline.listeners);
   expect(final.abort).toBeLessThanOrEqual(baseline.abort + 1);
@@ -724,6 +762,14 @@ topologyTest("keeps authenticated links visible across telemetry loss and reconn
   await wait(async () => expect((await state("B")).pwf3).toBe(ids.A));
   await wait(check);
   expect((await health("B")).peers.find(p => p.id === ids.C)?.transportProtocol).toBeUndefined();
+  // The directory that says who relays arrives after the link itself.
+  await wait(async () => expect((await health("B")).peers.find(p => p.id === ids.C)?.viaPeerId).toBe(ids.A));
+  // A named relay is always a direct connection, and a direct peer names none.
+  for (const name of ["A", "B"] as const) {
+    const { activeConnections, peers } = await health(name);
+    const linked = new Set(activeConnections?.map(c => c.peerId));
+    for (const peer of peers) if (peer.viaPeerId) expect([linked.has(peer.viaPeerId), linked.has(peer.id)]).toEqual([true, false]);
+  }
   await replace("C", ports.C, "force_legacy");
   await wait(async () => {
     const links = (await health("A")).activeConnections;

@@ -12,15 +12,21 @@ says when to read this document. Relative links were updated for this location.
 
 ## Worktree Roots and the Worktree Folder
 
-`worktreesRootFor` picks `<root>` from Settings → Worktrees:
+`worktreesRootFor` picks `<root>` from Settings → Worktrees, the same for every
+backend:
 
-| Storage (`[worktrees] storage`) | Backend | Root |
-| --- | --- | --- |
-| `in-repo` | any | `<repo>/.worktrees` |
-| `user-home` (default) | Codex | `$CODEX_HOME/worktrees` (default `~/.codex/worktrees`) |
-| `user-home` + folder + `base_directory_includes_codex` | Codex | `<folder>/codex` |
-| `user-home` + folder | others | `<folder>` |
-| `user-home`, no folder | others | `~/.pwragent/worktrees` |
+| Storage (`[worktrees] storage`) | Root |
+| --- | --- |
+| `in-repo` | `<repo>/.worktrees` |
+| `user-home` (default) | `~/.pwragent/worktrees` |
+| `user-home` + folder | `<folder>` |
+
+**Never create a worktree under `$CODEX_HOME/worktrees`.** Codex Desktop (the
+ChatGPT app) owns that folder. It keeps a limited number of worktrees there (15
+by default) across all repositories and force-removes the rest, at launch and
+while it runs. It cannot see PwrAgent's queued work or waits, so it deleted
+the checkouts of open PwrAgent threads. PwrAgent put Codex threads there
+through 1.6.36.
 
 `<folder>` is `[worktrees] base_directory`. Operators set it with **Worktree folder → Choose…** in
 Settings → Worktrees, for example to keep worktrees on an external drive instead of a small startup
@@ -41,9 +47,9 @@ ignores the key and uses the home folder.
   first worktree, and maintenance counts the folder as a managed root only once it is marked. The
   `codex` subfolder is never a managed root (`isInManagedWorktreeRoot`), as `$CODEX_HOME/worktrees`
   never was.
-- `computeWorktreePath` never creates the folder itself, only the `codex` subfolder and hash folders in
-  it. With an external drive unmounted, `mkdir -p /Volumes/<drive>/…` would silently put worktrees on
-  the startup disk, so allocation throws "Worktree folder … is not available" instead.
+- `computeWorktreePath` never creates the folder itself, only hash folders in it. With an external
+  drive unmounted, `mkdir -p /Volumes/<drive>/…` would silently put worktrees on the startup disk, so
+  allocation throws "Worktree folder … is not available" instead.
 - The settings snapshot never stats the folder: on a stale network mount a stat can block the main
   process for the network timeout. Settings → Worktrees asks `settings:worktree-folder-check`
   (`checkWorktreeFolder` in `src/main/settings/worktree-folder-check.ts`) when it shows the folder and
@@ -60,10 +66,14 @@ ignores the key and uses the home folder.
   repository is known. The owner restores any saved checkout first. If the
   recorded branch and saved commit are both unavailable, it recreates the
   original worktree path detached at the main checkout's current commit.
-- Codex threads keep `$CODEX_HOME/worktrees` unless **Use for Codex threads too**
-  (`base_directory_includes_codex = true`) is on. Codex Desktop lists an owner-marked worktree
-  (`codex-thread.json` in its Git directory) only under `$CODEX_HOME/worktrees` (#164), so it does not
-  show worktrees in the folder. The Codex CLI and App Server treat the folder as an ordinary `cwd`.
+- Existing Codex worktrees stay in `$CODEX_HOME/worktrees`, or in `<folder>/codex` where an operator had
+  turned on the retired `base_directory_includes_codex`. Both are still recognized as Codex's, and
+  `WorktreeContainerService` prunes empty hash folders under `$CODEX_HOME/worktrees` and every managed
+  root. A restored or recreated checkout returns to its recorded path; under `$CODEX_HOME/worktrees` it
+  is locked, as [below](#worktrees-in-the-codex-folder).
+- PwrAgent still writes `codex-thread.json` in a Codex worktree's Git directory. Codex Desktop lists
+  such a worktree only under `$CODEX_HOME/worktrees` (#164), so it does not show new ones. The Codex CLI
+  and App Server treat the folder as an ordinary `cwd`.
 - Changing the folder does not move existing worktrees. Archive and hibernation manage the home root,
   the folder, and the folder's `.pwragent/worktrees` that earlier builds used (`managedMaintenanceRoots`
   in `backend-registry-wiring.ts`), so older worktrees age out.
@@ -85,9 +95,7 @@ as Git's documentation advises for removable media.
   add, remove, lock, or unlock anywhere else in the main process.
 - The add locks the new worktree only when `needsDriveLock` holds: its volume (`stat().dev`) differs from
   both the repository's and the home folder's. A prune runs in the repository, so a worktree on the
-  repository's drive never looks missing, and the home folder's drive is always mounted. So a worktree in
-  `$CODEX_HOME/worktrees` for a repository on an external drive stays unlocked, and Codex Desktop and plain
-  `git worktree remove` keep working on it. The add never fails creation over the lock.
+  repository's drive never looks missing, and the home folder's drive is always mounted. The add never fails creation over the lock.
 - The remove clears only PwrAgent's own lock, so a lock someone else set still stops the removal. It
   reads only this worktree's `locked` file (never `git worktree list`, which would make archiving a fleet
   quadratic), or, when the checkout folder may be gone, the `lock` record the caller passes.
@@ -115,6 +123,32 @@ as Git's documentation advises for removable media.
 - A thread handed in from another instance is created by `packages/federation`, which cannot import
   desktop code. The desktop wrapper in `src/main/federation/thread-instance-handoff-service.ts` calls
   `lockExternallyAddedWorktree` after the import and `unlockBeforeExternalRemoval` before its rollback.
-- Recovery (`worktree-recovery-service.ts`) clears PwrAgent's lock only when the worktree's `<hash>`
+- Recovery (`worktree-recovery-service.ts`) clears PwrAgent's drive lock only when the worktree's `<hash>`
   container still exists. With the drive unplugged the container is gone too, and recovery refuses
   with "The drive that holds … is not connected" rather than recreating the checkout on the startup disk.
+
+## Worktrees in the Codex Folder
+
+The ChatGPT app's cleanup skips a worktree Git has locked. Threads from earlier builds still work under
+`$CODEX_HOME/worktrees`, so PwrAgent locks those with `PWRAGENT_CODEX_FOLDER_LOCK_REASON`. It is PwrAgent's
+own lock like the drive lock: `readWorktreeLockHolder` reads `pwragent`, and every PwrAgent removal clears it.
+Both the selected Codex home and the process's default one are covered (`codexWorktreesRoots`): an auth profile
+has its own, and the ChatGPT app does not follow PwrAgent's selection.
+
+- `addManagedWorktree` sets it on a checkout restored or recreated there. The hourly sweep's first step
+  (`codex-folder-worktrees.ts`, one minute after launch) sets it on the existing ones.
+- That step locks only a worktree PwrAgent created, by its folder id (a base-36 creation time; the ChatGPT
+  app uses four hex digits), and only while an unarchived thread works in it. `codex-thread.json` does not
+  tell the two apart: both write it. Any existing lock stays as it is.
+- It scans the whole folder, without the maintenance scan's limit of 1,000 worktrees. It lists threads only
+  when it finds such a worktree without a lock, and runs one Git command per worktree, once.
+- `managed-worktree.ts` never locks an existing checkout while PwrAgent is removing it, and a removal waits
+  for a lock command already running, so the step cannot lock a checkout between the unlock and the remove. Checkouts are matched by real
+  path, since a symlinked Codex home gives one checkout two spellings.
+- It does not mean an unplugged drive, so recovery clears it when the whole `<hash>` folder is gone.
+- Builds through 1.6.36 read it as someone else's lock: they keep the worktree and ask before removing it.
+
+Before it removes a worktree, the ChatGPT app commits its uncommitted files on top of HEAD
+(`Codex worktree snapshot: …`) at `refs/codex/snapshots/<sha1 of the path>`, the ref PwrAgent uses for Codex
+threads. Recreate and an automatic send restore from it, and the missing-worktree card shows it as the
+checkpoint (`findUnrecordedCheckpoint`). Files Git ignores are not in it.

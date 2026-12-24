@@ -1,5 +1,52 @@
 # Changelog
 
+## v1.6.39 - 2026-12-24
+- iPhone - Paste images into new threads and replies. Keep the selected thread steady as Connect updates the list.
+- Federation - Route remote navigation through native PWF3 and choose whether native QUIC links prefer a VPN. Relayed terminals recover output when gateway routes return out of order.
+- Factory and Setup - Dismiss settled setup proposals and delegations while retaining their history. Keep Factory rows steady while scope lists load.
+- Pull Requests - Clear merge to-dos when a PR closes or merges, and stop showing stale branch drift once the PR’s changes have landed.
+- Desktop Reliability - Resume queued checkouts automatically and surface unexpected main-process errors in a notification.
+
+## v1.6.38 - 2026-12-24
+- Federation - Move remote Desktop operations onto the native PWF3 protocol and show how each connected computer is reached.
+- Factory Routing - Route approved Factory work by time and recent measured usage when choosing among eligible coding targets.
+- Factory Pull Requests - Refresh work after a PR changes outside PwrAgent or is squash-merged, and retire approvals tied to an older revision.
+- PwrAgent Connect - Refresh the saved Cloudflare gateway expiry when an account audit finds that the credential was renewed externally.
+- Model Effort - Keep the previewed effort when you release the slider and cancel stale drags when the picker or thread changes.
+
+## v1.6.37 - 2026-12-23
+- Federation - Try direct connections between paired computers through Dormer and PwrDrvr Connect with the new Experimental setting.
+- Running Servers - List servers associated with a thread on Windows. On iPhone, see a thread’s running servers and open its localhost links through Connect.
+- Remote Terminals - Preserve terminal output when reattaching and deliver the last shell output before reporting that the shell exited.
+- Codex Worktrees - Keep new worktrees under PwrAgent’s configured worktree folder and protect in-use worktrees in the older Codex location from automatic cleanup.
+- Setup Agent - Recover the Setup Agent and its project plan after a restart, even if the agent has yet to run a turn.
+- Claude and Outpost - End a Claude turn when its history can’t be saved. Make Outpost preflight results and cancellation during startup more reliable.
+
+## v1.6.36 - 2026-12-23
+- iPhone - Open and reply to threads across connected computers, start new threads and to-dos, and check PR status through your paired gateway. The thread list stays in place when one computer changes.
+- Factory - Run one Factory project across several machines. See which hosts are available and how Factory selects where to run work.
+- Remote Threads - Open localhost links from another computer’s thread through a port forward. Remote terminal sessions survive viewer route changes and preserve terminal resize order.
+- Federation and Connect - Improve v3 connection recovery and add opt-in QUIC for idle sessions. Renew the gateway credential that keeps iPhones connected and warn before a computer’s Cloudflare token expires.
+- Desktop - Show previews for remote transcript images, keep sub-threads nested in All Machines, and make Script workbench directories and newly created tokens easier to find.
+- Setup - Ask for missing information before requesting approval, and let operators approve daily spending limits and decision calls during setup.
+
+## v1.6.35 - 2026-12-22
+- Desktop Startup - Fix a launch error in v1.6.34 caused by missing Cloudflare certificate dependencies in the packaged app.
+- Artifact Review - Open Antigravity thread artifacts with `/artifact` and leave inline comments before approving.
+- All Machines - Browse threads across connected computers in one window, search full thread content, and filter by directory or working tree.
+- Agent Roles and Factory - Configure Agent roles in Automations, delegate through the Chief of Staff, and set up Factory from chat. PR publication and merges now check that required reviews, approvals, and verification are current.
+- iPhone - Create threads, work with to-do cards, and read GitHub-flavored Markdown. Thread updates arrive live, and you can reply while the transcript catches up.
+- Federation - Load remote navigation and queues in batches, reuse unchanged pages, and recover transcript reads after a reconnect.
+- Providers and Diagnostics - Keep Claude turns running when optional MCP servers fail, update support for Opus 5.6 and Sonnet 5.6, and configure telemetry export from Settings.
+
+## v1.6.34 - 2026-12-22
+- Artifact Review - Open Antigravity thread artifacts with `/artifact`, review them in a dedicated view, and leave inline comments before approving.
+- All Machines - Browse threads across connected computers in one window. Filter by directory or working tree, search across full thread content on the owning computer, and see which computer will receive your reply.
+- Agent Roles and Factory - Configure Agent roles in Automations, delegate through the Chief of Staff, and set up Factory from chat. PR publication and merge decisions now check that required reviews, approvals, and verification are current.
+- iPhone - Create threads, work with to-do cards, and read GitHub-flavored Markdown. Thread updates arrive live, and you can send a reply while the transcript catches up.
+- Federation - Batch remote navigation and queue reads, reuse unchanged pages, and recover transcript reads when a connection restarts.
+- Providers and Diagnostics - Keep Claude turns running when optional MCP servers fail, update support for Opus 5.6 and Sonnet 5.6, and configure telemetry export from Settings.
+
 ## v1.6.33 - 2026-12-20
 - AI Providers - Register third-party models and share them with Outposts from the same settings editor. Recent model choices are dimmed when their provider is unavailable.
 - PwrAgent Connect - Resume the trusted iPhone dashboard from the last applied update and refresh remote summaries without reloading unchanged pages. Read Markdown in transcripts and open verified review cards from thread links.

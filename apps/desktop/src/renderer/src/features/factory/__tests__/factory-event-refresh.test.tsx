@@ -208,6 +208,42 @@ describe("FactoryWindow federated remote refresh & action routing", () => {
     vi.unstubAllGlobals();
   });
 
+  it("drops the selected #5779 local drawer on a status-only squash merge despite a late focus read", async () => {
+    vi.useFakeTimers();
+    const id = "01a2a694-cdcf-7f80-879d-05bd4c1f46a7";
+    const item: FactoryLocalItem = {
+      ...makeRemoteLocalItem(), key: `thread:codex:${id}`, threadId: id, threadRef: `pwragent://thread/codex/${id}`,
+      title: "Token Renewal Message Mismatch", backend: "codex", peer: undefined, ownerProjectKey: projectKey,
+      branch: undefined, detached: true, headOid: "69d4db945c5418cd1eb2eec21e45415ccc96b3d3",
+    };
+    const stale = Promise.withResolvers<FactoryLocalItem[]>();
+    const readLocals = vi.fn(async (): Promise<FactoryLocalItem[]> => [])
+      .mockResolvedValueOnce([item]).mockReturnValueOnce(stale.promise);
+    let emit!: (event: AgentEvent) => void;
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: async () => [projectOption], openFactoryThread: vi.fn(), readFactoryProject: async () => makeEmptyProjection(),
+      readFactoryLocalItems: readLocals, onAgentEvent: (cb: typeof emit) => { emit = cb; return () => {}; },
+    });
+    render(<FactoryWindow />);
+    await act(async () => {});
+    fireEvent.click(screen.getAllByText(item.title)[0]!);
+    expect(screen.getByTestId("factory-local-drawer")).toHaveTextContent(item.title);
+    act(() => { window.dispatchEvent(new Event("focus")); });
+    expect(readLocals).toHaveBeenCalledTimes(2);
+    act(() => emit({
+      backend: "codex", notification: { method: "pullRequest/status/updated", params: {
+        prKey: "github.com/pwrdrvr/pwragent#5779",
+        pr: { provider: "github.com", org: "pwrdrvr", repo: "PwrAgent", number: 5779,
+          url: "https://github.com/pwrdrvr/PwrAgent/pull/5779", state: "passing", lifecycleState: "merged", headSha: item.headOid },
+      } },
+    } as AgentEvent));
+    await act(async () => { await vi.advanceTimersByTimeAsync(REVIEW_COVERAGE_REFRESH_DEBOUNCE_MS + 50); });
+    await act(async () => { stale.resolve([item]); });
+    expect(readLocals).toHaveBeenCalledTimes(3);
+    expect(screen.queryByTestId("factory-local-drawer")).toBeNull();
+    expect(screen.queryAllByText(item.title)).toHaveLength(0);
+  });
+
   it.each(["pr-late", "repo"])("refreshes remote items and routes only peer-safe actions for %s", async (workflowId) => {
     vi.useFakeTimers();
     let emitEvent: ((event: AgentEvent) => void) | undefined;

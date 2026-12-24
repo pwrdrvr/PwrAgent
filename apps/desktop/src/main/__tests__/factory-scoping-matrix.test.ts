@@ -16,6 +16,7 @@ import {
   FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL,
   FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL,
   FACTORY_DELIVERY_LOOP_CHANNEL,
+  FACTORY_FLEET_CHANNEL,
   FACTORY_LANDING_CHANNEL,
   FACTORY_LINEAR_SCOPE_OPTIONS_CHANNEL,
   FACTORY_LIST_PROJECT_SKILLS_CHANNEL,
@@ -512,7 +513,7 @@ describe("Factory linked-thread read scoping matrix (#5109)", () => {
   });
 });
 
-describe("Factory IPC 29-channel x 9-sender authorization matrix", () => {
+describe("Factory IPC 30-channel x 9-sender authorization matrix", () => {
   type SenderRole =
     | "localMain"
     | "localFactory"
@@ -608,6 +609,7 @@ describe("Factory IPC 29-channel x 9-sender authorization matrix", () => {
   const landingCommand = vi.fn(async () => ({ ok: "landing" }));
   const autopilotCommand = vi.fn(async () => ({ ok: "autopilot" }));
   const deliveryLoopCommand = vi.fn(async () => ({ ok: "deliveryLoop" }));
+  const fleetCommand = vi.fn(async () => ({ ok: true }));
   const readLinearScopeOptions = vi.fn(async () => ({ projects: [{ id: "aster-web", name: "Aster Web" }] }));
   const readAtlassianScopeOptions = vi.fn(async () => ({ projects: [{ key: "ACME", name: "Acme" }] }));
 
@@ -643,6 +645,7 @@ describe("Factory IPC 29-channel x 9-sender authorization matrix", () => {
     },
     { channel: FACTORY_AUTOPILOT_CHANNEL, policy: "local_main_or_factory", payload: { action: "snapshot" }, spy: () => autopilotCommand },
     { channel: FACTORY_DELIVERY_LOOP_CHANNEL, policy: "local_main_or_factory", payload: { action: "snapshot" }, spy: () => deliveryLoopCommand },
+    { channel: FACTORY_FLEET_CHANNEL, policy: "local_main_or_factory", payload: { action: "read", repositoryKeys: [] }, spy: () => fleetCommand },
     { channel: FACTORY_LINEAR_SCOPE_OPTIONS_CHANNEL, policy: "local_main_or_factory", payload: "AST", spy: () => readLinearScopeOptions },
     { channel: FACTORY_ATLASSIAN_SCOPE_OPTIONS_CHANNEL, policy: "local_main_or_factory", payload: "acme.atlassian.net", spy: () => readAtlassianScopeOptions },
     { channel: FACTORY_LANDING_CHANNEL, policy: "local_main_or_factory", payload: { action: "enqueue" }, spy: () => landingCommand },
@@ -682,6 +685,7 @@ describe("Factory IPC 29-channel x 9-sender authorization matrix", () => {
       deliveryLoopCommand,
       readLinearScopeOptions,
       readAtlassianScopeOptions,
+      fleetCommand,
     );
   });
 

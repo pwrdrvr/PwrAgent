@@ -5,9 +5,10 @@ import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 export const THREAD_TODO_LAUNCH_DISMISS_MS = 6_000;
 
 /**
- * A start-thread card the operator started from the stack. The card leaves
- * the deck at once and its start is reported in the tray below it, so the
- * operator can go on to the next card while worktree and setup run.
+ * A card the operator started, or sent to its own thread, from the stack. The
+ * card leaves the deck at once and its start is reported in the tray below it,
+ * so the operator can go on to the next card while worktree, setup or an
+ * agent launch runs.
  */
 export type ThreadTodoLaunchPhase = "starting" | "started" | "setup_failed" | "failed";
 
@@ -17,6 +18,8 @@ export type ThreadTodoLaunch = {
   /** The thread whose stack started it; the tray shows only that thread's. */
   threadKey: string;
   title: string;
+  /** Absent: a new thread. `here` sends the card to its own thread. */
+  destination?: "here";
   phase: ThreadTodoLaunchPhase;
   startedAt: number;
   /** The card as it ended. Carries the started thread for Open thread. */
@@ -157,7 +160,7 @@ export function threadTodoLaunchDismissRemainingMs(launch: ThreadTodoLaunch): nu
  * prompt never begins, so its card stays in the deck.
  */
 export function launchThreadTodo(
-  params: { todo: ThreadTodo; threadKey: string },
+  params: { todo: ThreadTodo; threadKey: string; destination?: "here" },
   run: (begin: () => void) => Promise<ThreadTodo | undefined>,
 ): Promise<void> {
   const id = params.todo.id;
@@ -168,6 +171,7 @@ export function launchThreadTodo(
       id,
       threadKey: params.threadKey,
       title: params.todo.title,
+      ...(params.destination ? { destination: params.destination } : {}),
       phase: "starting",
       startedAt: Date.now(),
       todo: params.todo,

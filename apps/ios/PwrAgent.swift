@@ -2,6 +2,7 @@ import CryptoKit
 import Network
 import Security
 import SwiftUI
+import UniformTypeIdentifiers
 import WebKit
 
 @main
@@ -75,6 +76,40 @@ enum Vault {
     if status != errSecSuccess && status != errSecItemNotFound { throw Failure.invalid }
   }
 
+  // The Keychain holds text. A draft's images are files beside it, under the
+  // same lock: unreadable while the iPhone is locked, and never in a backup.
+  static func images(_ slot: String) throws -> URL {
+    var folder = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+      appropriateFor: nil, create: true).appendingPathComponent("DraftImages/" + slot, isDirectory: true)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
+      attributes: [.protectionKey: FileProtectionType.complete])
+    var values = URLResourceValues()
+    values.isExcludedFromBackup = true
+    try folder.setResourceValues(values)
+    return folder
+  }
+
+  static func image(_ action: String, _ slot: String, _ input: [String: String]) throws -> String {
+    let folder = try images(slot)
+    if action == "sweepImages" {
+      guard let kept = try JSONSerialization.jsonObject(with: Data((input["data"] ?? "").utf8)) as? [String]
+      else { throw Failure.invalid }
+      for file in try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+      where !kept.contains(file.lastPathComponent) { try FileManager.default.removeItem(at: file) }
+      return ""
+    }
+    guard let name = input["image"], UUID(uuidString: name) != nil else { throw Failure.invalid }
+    let file = folder.appendingPathComponent(name)
+    if action == "readImage" {
+      guard FileManager.default.fileExists(atPath: file.path) else { return "" }
+      return try Data(contentsOf: file).base64EncodedString()
+    }
+    guard let bytes = Data(base64Encoded: input["data"] ?? ""), !bytes.isEmpty, bytes.count <= 5 * 1024 * 1024
+    else { throw Failure.invalid }
+    try bytes.write(to: file, options: [.atomic, .completeFileProtection])
+    return ""
+  }
+
   static func handle(_ input: [String: String]) throws -> String {
     guard let action = input["action"], let slot = input["slot"],
       slot == "hosts" || UUID(uuidString: slot) != nil else { throw Failure.invalid }
@@ -97,10 +132,14 @@ enum Vault {
       try write(name, Data(data.utf8))
     case "forget":
       guard slot != "hosts" else { throw Failure.invalid }
+      try FileManager.default.removeItem(at: images(slot))
       try delete("local." + slot)
       try delete("access." + slot)
       try delete(signingSlot)
       try delete(slot)
+    case "writeImage", "readImage", "sweepImages":
+      guard slot != "hosts" else { throw Failure.invalid }
+      return try image(action, slot, input)
     case "public", "sign":
       guard slot != "hosts" else { throw Failure.invalid }
       let key: Curve25519.Signing.PrivateKey
@@ -133,6 +172,7 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
   private weak var view: WKWebView?
   private var invitation: String?
   private var ready = false
+  private var linkPage: LinkPage?
   private var page: URL { Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "Web")! }
 
   override init() {
@@ -191,6 +231,7 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
   func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
     connections.values.forEach { $0.dispose() }
     connections.removeAll()
+    linkPage?.close()
     ready = false
     webView.loadFileURL(page, allowingReadAccessTo: page.deletingLastPathComponent())
   }
@@ -209,11 +250,93 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
     decisionHandler(action.targetFrame?.isMainFrame == true && action.request.url == page ? .allow : .cancel)
   }
 
+  /// The clipboard's images, when it holds more than the page was `given`.
+  /// WebKit leaves out one with only a format web pages cannot read, such as
+  /// HEIC. The page asks only while it handles the person's own Paste.
+  private func pasteImages(given: Int) throws -> String {
+    // Types alone answer for an ordinary Paste, without reading it again.
+    let held = (UIPasteboard.general.types(forItemSet: nil) ?? []).filter { types in
+      types.contains { UTType($0)?.conforms(to: .image) == true }
+    }.count
+    guard held > given else { return "[]" }
+    // The pasteboard's own list of images leaves out one it holds only as HEIC data.
+    let images = UIPasteboard.general.items.compactMap { item in
+      item.lazy.filter { UTType($0.key)?.conforms(to: .image) == true }
+        .compactMap { $0.value as? UIImage ?? ($0.value as? Data).flatMap(UIImage.init(data:)) }.first
+    }
+    let encoded = images.enumerated().map { index, image in
+      // Name every image, so the page can say how many it leaves out.
+      guard index < 8, image.size.width > 0, image.size.height > 0 else { return "" }
+      return autoreleasepool {
+        let pixels = CGSize(width: image.size.width * image.scale, height: image.size.height * image.scale)
+        let scale = min(1, (4_194_304 / (pixels.width * pixels.height)).squareRoot())
+        let size = CGSize(width: max(1, floor(pixels.width * scale)), height: max(1, floor(pixels.height * scale)))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        return UIGraphicsImageRenderer(size: size, format: format).jpegData(withCompressionQuality: 0.92) { context in
+          UIColor.white.setFill()
+          context.fill(CGRect(origin: .zero, size: size))
+          image.draw(in: CGRect(origin: .zero, size: size))
+        }.base64EncodedString()
+      }
+    }
+    return String(decoding: try JSONSerialization.data(withJSONObject: encoded), as: UTF8.self)
+  }
+
+  /// One page behind a localhost link. The client opened its port already.
+  private func link(_ action: String, _ input: [String: String], over window: UIWindow) async throws {
+    guard let id = input["id"], UUID(uuidString: id) != nil else { throw Vault.Failure.invalid }
+    if action == "open" {
+      guard linkPage == nil, let raw = input["url"], let url = URL(string: raw), ["http", "https"].contains(url.scheme),
+        let host = url.host, host == "localhost" || host.hasSuffix(".localhost") || ["127.0.0.1", "::1", "[::1]"].contains(host),
+        url.user == nil, url.password == nil else { throw Vault.Failure.invalid }
+      let opened = LinkPage(id: id, link: url, computer: input["computer"] ?? "Computer", client: { [weak self] script, arguments in
+        _ = try? await self?.view?.callAsyncJavaScript(script, arguments: arguments, in: nil, contentWorld: .page)
+      }, closed: { [weak self] in
+        guard let self, self.linkPage?.id == id else { return }
+        self.linkPage = nil
+        Task { _ = try? await self.view?.callAsyncJavaScript("window.localhostPage.closed(id)", arguments: ["id": id], in: nil, contentWorld: .page) }
+      })
+      linkPage = opened
+      do { try await opened.open(over: window) }
+      catch {
+        opened.close()
+        throw error
+      }
+      return
+    }
+    guard let linkPage, linkPage.id == id else { throw Vault.Failure.invalid }
+    switch action {
+    case "close": linkPage.close()
+    case "fail": linkPage.fail(input["message"] ?? "")
+    default:
+      guard let stream = Int(input["stream"] ?? "") else { throw Vault.Failure.invalid }
+      switch action {
+      case "write":
+        guard let data = Data(base64Encoded: input["data"] ?? "") else { throw Vault.Failure.invalid }
+        try await linkPage.write(stream, data)
+      case "end": linkPage.end(stream)
+      case "reset": linkPage.reset(stream)
+      default: throw Vault.Failure.invalid
+      }
+    }
+  }
+
   func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage,
     replyHandler: @escaping (Any?, String?) -> Void) {
     guard message.frameInfo.isMainFrame, message.webView === view, view?.url == page,
       let input = message.body as? [String: String] else {
       replyHandler(nil, "Invalid local client")
+      return
+    }
+    if let action = input["page"], let window = view?.window {
+      Task { @MainActor in
+        do {
+          try await self.link(action, input, over: window)
+          replyHandler("", nil)
+        } catch { replyHandler(nil, "This iPhone could not open the page.") }
+      }
       return
     }
     if input["action"] == "forget", let slot = input["slot"] {
@@ -242,6 +365,10 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
         do { replyHandler(try await access.handle(input, window: window), nil) }
         catch { replyHandler(nil, "Cloudflare Access connection failed.") }
       }
+      return
+    }
+    if input["action"] == "pasteImages" {
+      do { replyHandler(try pasteImages(given: Int(input["given"] ?? "") ?? 0), nil) } catch { replyHandler(nil, "storage-error") }
       return
     }
     do {

@@ -3,6 +3,7 @@ import type {
   ServiceForward,
   ServiceUiRequest,
   ServiceUiResponse,
+  ThreadServer,
   ThreadService,
 } from "@pwragent/shared/contracts/federation-services";
 import type { DesktopApi } from "../../lib/desktop-api";
@@ -21,7 +22,8 @@ type Props = {
   onOpenFederationSettings?: () => void;
 };
 
-const LIFETIME_NOTE = "Forwarding stops when you leave this thread or close the window.";
+const LIFETIME_NOTE = "Forwarding stops when you click Stop Forwarding or close this window.";
+const STOP_NOTE = "End this process. The agent or a terminal can start it again.";
 const REMOVE_NOTE = "Withdraw this port for every viewer. Ends their forwards.";
 const SERVICE_WATCH_BASE_POLL_MS = 3_000;
 const SERVICE_WATCH_MAX_ERROR_BACKOFF_MS = 30_000;
@@ -32,6 +34,11 @@ function nextServiceWatchDelayMs(consecutiveErrors: number): number {
     SERVICE_WATCH_BASE_POLL_MS * 2 ** consecutiveErrors,
     SERVICE_WATCH_MAX_ERROR_BACKOFF_MS,
   );
+}
+
+/** A window that did not look for servers keeps the ones it last found. */
+function merge(previous: ServiceUiResponse, next: ServiceUiResponse): ServiceUiResponse {
+  return { ...next, servers: next.servers ?? previous.servers };
 }
 
 /** Key the mounted component by owner/backend/thread, so stale async results
@@ -45,7 +52,7 @@ export function ThreadServices({ api, backend, threadId, instanceId, ownerLabel,
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [expanded, setExpanded] = useState(false);
-  const [hadServices, setHadServices] = useState(false);
+  const [hadPorts, setHadPorts] = useState(false);
   const bodyId = useId();
   const statusId = useId();
   useEffect(() => {
@@ -64,13 +71,15 @@ export function ThreadServices({ api, backend, threadId, instanceId, ownerLabel,
       try {
         // Registration is idempotent. Re-establish it after runtime restarts,
         // which clear watches and forwards without remounting this component.
-        const result = await api({ action: "watch", viewId: currentViewId, backend, threadId, instanceId });
+        const result = await api({
+          action: "watch", viewId: currentViewId, backend, threadId, instanceId, discover: !document.hidden,
+        });
         consecutiveErrors = 0;
         if (alive && !result.cancelled && seq >= appliedSeq.current) {
           appliedSeq.current = seq;
-          setState(result);
+          setState((previous) => merge(previous, result));
           setError(undefined);
-          if (result.services.length) setHadServices(true);
+          if (result.services.length || result.servers?.length) setHadPorts(true);
         }
       } catch (cause) {
         consecutiveErrors += 1;
@@ -95,18 +104,21 @@ export function ThreadServices({ api, backend, threadId, instanceId, ownerLabel,
     };
   }, [api, backend, threadId, instanceId]);
 
-  const act = async (action: ServiceUiRequest["action"], serviceId?: string, forwardId?: string): Promise<void> => {
+  const act = async (request: Pick<ServiceUiRequest, "action" | "serviceId" | "forwardId" | "serverId" | "port" | "url">): Promise<void> => {
     const activeViewId = viewId.current;
     const seq = ++requestSeq.current;
+    const target = { viewId: activeViewId, backend, threadId, instanceId };
     setBusy(true);
     setActionError(undefined);
     try {
-      const result = await api({ action, viewId: activeViewId, backend, threadId, instanceId, serviceId, forwardId });
+      let result = await api({ ...request, ...target });
+      // Opening a link reports that link alone, not every port of the thread.
+      if (request.action === "open_link") result = await api({ action: "watch", discover: true, ...target });
       if (viewId.current === activeViewId && seq >= appliedSeq.current) {
         appliedSeq.current = seq;
-        setState(result);
+        setState((previous) => merge(previous, result));
         setError(undefined);
-        if (result.services.length) setHadServices(true);
+        if (result.services.length || result.servers?.length) setHadPorts(true);
       }
     } catch (cause) {
       if (viewId.current === activeViewId) setActionError(cause instanceof Error ? cause.message : "Service action failed.");
@@ -115,10 +127,16 @@ export function ThreadServices({ api, backend, threadId, instanceId, ownerLabel,
     }
   };
 
-  // Most threads advertise nothing. Show the bar only for a thread that has
-  // ports, or had them before an error, so ordinary threads stay quiet.
-  if (!state.services.length && !state.forwards.length && !(error && hadServices)) return null;
+  // A declared port has its own row, which also stops the server behind it.
+  const servers = state.servers ?? [];
+  const undeclared = servers.filter((server) => !state.services.some((service) => service.port === server.port));
+  const count = state.services.length + undeclared.length;
 
+  // Most threads run no server. Show the bar only for a thread that has
+  // ports, or had them before an error, so ordinary threads stay quiet.
+  if (!count && !state.forwards.length && !(error && hadPorts)) return null;
+
+  const stopServer = ({ serverId, port }: ThreadServer): void => { void act({ action: "stop_server", serverId, port }); };
   const remote = instanceId !== undefined;
   const owner = ownerLabel ?? state.services[0]?.ownerInstanceId ?? "the owning machine";
   const blocked = state.forwarding === "blocked";
@@ -139,6 +157,8 @@ export function ThreadServices({ api, backend, threadId, instanceId, ownerLabel,
     status = <b>Forwarding {state.forwards.length} ports</b>;
   } else if (live) {
     status = <><b>Forwarded to</b> {inboundPeers.join(", ")}</>;
+  } else if (!remote && !state.services.length) {
+    status = "Running on this machine";
   } else if (blocked) {
     status = remote ? `Forwarding is off on ${owner}` : "Forwarding is off on this machine";
   } else {
@@ -154,7 +174,7 @@ export function ThreadServices({ api, backend, threadId, instanceId, ownerLabel,
         <button
           type="button"
           className={`thread-services__toggle${remote && live ? " tooltip-target" : ""}`}
-          aria-label={`Ports (${state.services.length})`}
+          aria-label={`Ports (${count})`}
           aria-describedby={statusId}
           aria-expanded={expanded}
           aria-controls={bodyId}
@@ -167,7 +187,7 @@ export function ThreadServices({ api, backend, threadId, instanceId, ownerLabel,
           />
           <PlugIcon className="thread-services__icon" size={14} />
           <span className="thread-services__label">Ports</span>
-          <span className="thread-services__count">{state.services.length}</span>
+          <span className="thread-services__count">{count}</span>
           <span
             id={statusId}
             className={`thread-services__status${live ? "" : " is-muted"}`}
@@ -182,7 +202,7 @@ export function ThreadServices({ api, backend, threadId, instanceId, ownerLabel,
             className="thread-services__open"
             aria-label={`Open 127.0.0.1:${soleForward.localPort} in Browser`}
             disabled={busy}
-            onClick={() => { void act("open", soleForward.service.serviceId, soleForward.forwardId); }}
+            onClick={() => { void act({ action: "open", serviceId: soleForward.service.serviceId, forwardId: soleForward.forwardId }); }}
           >
             Open
           </button>
@@ -211,12 +231,24 @@ export function ThreadServices({ api, backend, threadId, instanceId, ownerLabel,
               key={service.serviceId}
               service={service}
               forward={state.forwards.find((entry) => entry.service.serviceId === service.serviceId)}
+              server={servers.find((server) => server.port === service.port)}
               inUseBy={inbound.find((entry) => entry.serviceId === service.serviceId)?.peerLabels ?? []}
               remote={remote}
               owner={owner}
               blocked={blocked}
               busy={busy}
-              onAction={(action, forwardId) => { void act(action, service.serviceId, forwardId); }}
+              onAction={(action, forwardId) => { void act({ action, serviceId: service.serviceId, forwardId }); }}
+              onStop={stopServer}
+            />
+          ))}
+          {undeclared.map((server) => (
+            <ServerRow
+              key={`${server.serverId}:${server.port}`}
+              server={server}
+              place={remote ? ` on ${owner}` : ""}
+              busy={busy}
+              onOpen={() => { void act({ action: "open_link", url: `http://localhost:${server.port}/` }); }}
+              onStop={stopServer}
             />
           ))}
           {state.services.length ? (
@@ -232,8 +264,62 @@ export function ThreadServices({ api, backend, threadId, instanceId, ownerLabel,
   );
 }
 
+function StopServerButton({ server, busy, onStop }: {
+  server: ThreadServer;
+  busy: boolean;
+  onStop: (server: ThreadServer) => void;
+}) {
+  return (
+    <button
+      type="button"
+      className="button button--ghost tooltip-target"
+      aria-label={`Stop Server on Port ${server.port}`}
+      data-tooltip={STOP_NOTE}
+      disabled={busy}
+      onClick={() => onStop(server)}
+    >
+      Stop Server
+    </button>
+  );
+}
+
+/** A server the thread runs that nobody declared. Opening it forwards the port, as a link does. */
+function ServerRow({ server, place, busy, onOpen, onStop }: {
+  server: ThreadServer;
+  place: string;
+  busy: boolean;
+  onOpen: () => void;
+  onStop: (server: ThreadServer) => void;
+}) {
+  return (
+    <div className="thread-services__row">
+      <div className="thread-services__head">
+        <div className="thread-services__name"><strong>{server.command || `Port ${server.port}`}</strong></div>
+        <div className="thread-services__actions">
+          <button
+            type="button"
+            className="button button--secondary"
+            aria-label={`Open Port ${server.port} in Browser`}
+            disabled={busy}
+            onClick={onOpen}
+          >
+            <PopoutIcon size={13} />
+            Open in Browser
+          </button>
+          <StopServerButton server={server} busy={busy} onStop={onStop} />
+        </div>
+      </div>
+      <div className="thread-services__identity">
+        <div className="thread-services__mapping"><span>localhost:{server.port}{place}</span></div>
+        <div className="thread-services__meta">Started in this thread</div>
+      </div>
+    </div>
+  );
+}
+
 function ServiceRow(props: {
   service: ThreadService;
+  server?: ThreadServer;
   forward?: ServiceForward;
   inUseBy: string[];
   remote: boolean;
@@ -241,6 +327,7 @@ function ServiceRow(props: {
   blocked: boolean;
   busy: boolean;
   onAction: (action: ServiceUiRequest["action"], forwardId?: string) => void;
+  onStop: (server: ThreadServer) => void;
 }) {
   const { service, forward, remote, owner } = props;
   const endpoint = `${service.address}:${service.port}`;
@@ -282,6 +369,7 @@ function ServiceRow(props: {
               {forward ? "Stop Forwarding" : "Forward Port"}
             </button>
           ) : null}
+          {props.server ? <StopServerButton server={props.server} busy={props.busy} onStop={props.onStop} /> : null}
           <button
             type="button"
             className="button button--ghost tooltip-target"

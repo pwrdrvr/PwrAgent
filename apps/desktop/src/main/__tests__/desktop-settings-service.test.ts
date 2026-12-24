@@ -296,6 +296,36 @@ describe("DesktopSettingsService", () => {
     expect(saved).toContain('# Keep this pairing\nmode = "dual"');
   });
 
+  it("projects direct connections, the PwrDrvr Connect route, and VPN preference with defaults", async () => {
+    const configPath = path.join(createTempRoot(), "config.toml");
+    fs.writeFileSync(configPath, '[federation]\nmode = "client"\n');
+    const service = new DesktopSettingsService({ configPath, env: {}, secretStore: new MemoryDesktopSecretStore() });
+    const read = async () => {
+      const { directConnections, pwrdrvrConnectRoute, vpnPreference } = (await service.readSettingsProjection()).federation;
+      return { directConnections, pwrdrvrConnectRoute, vpnPreference };
+    };
+    expect(await read()).toEqual({
+      directConnections: { value: false, source: "default" },
+      pwrdrvrConnectRoute: { value: "fallback", source: "default" },
+      vpnPreference: { value: "avoid", source: "default" },
+    });
+    await service.writeConfigPatchTargeted({
+      federation: { directConnections: true, pwrdrvrConnectRoute: "first", vpnPreference: "prefer" },
+    });
+    expect(await read()).toEqual({
+      directConnections: { value: true, source: "config" },
+      pwrdrvrConnectRoute: { value: "first", source: "config" },
+      vpnPreference: { value: "prefer", source: "config" },
+    });
+    await service.writeConfigPatchTargeted({ federation: { vpnPreference: "avoid" } });
+    expect((await read()).vpnPreference).toEqual({ value: "avoid", source: "config" });
+    const invalidPath = path.join(createTempRoot(), "config.toml");
+    fs.writeFileSync(invalidPath, '[federation]\nvpn_preference = "bogus"\n');
+    const invalidService = new DesktopSettingsService({ configPath: invalidPath, env: {}, secretStore: new MemoryDesktopSecretStore() });
+    expect((await invalidService.readSettingsProjection()).federation.vpnPreference)
+      .toEqual({ value: "avoid", source: "default" });
+  });
+
   it("projects this instance's member role, with full as an absent key", async () => {
     const configPath = path.join(createTempRoot(), "config.toml");
     const service = new DesktopSettingsService({

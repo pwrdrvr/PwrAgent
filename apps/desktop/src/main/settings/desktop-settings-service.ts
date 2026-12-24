@@ -170,6 +170,8 @@ import type {
   DesktopCodexProfileModel,
   DesktopFederationMode,
   DesktopFederationProtocolMode,
+  DesktopFederationVpnPreference,
+  DesktopPwrDrvrConnectRoute,
   DesktopGitDiscoverySnapshot,
   DesktopGitRuntimeChoice,
   DesktopManagedGitSnapshot,
@@ -2261,9 +2263,6 @@ export class DesktopSettingsService {
       },
       worktrees: {
         ...this.resolveWorktrees(config.worktrees?.storage, config.worktrees?.baseDirectory),
-        ...(config.worktrees?.baseDirectory && config.worktrees.baseDirectoryIncludesCodex
-          ? { baseDirectoryIncludesCodex: true }
-          : {}),
         archive: normalizeThreadArchivePolicy(config.worktrees?.archive),
         hibernate: normalizeCheckoutHibernationPolicy(config.worktrees?.hibernate),
       },
@@ -2694,11 +2693,8 @@ export class DesktopSettingsService {
 
   /** The operator's worktree folder, replacing the home folder for `user-home`. */
   resolveWorktreeFolder(): DesktopWorktreeFolder | undefined {
-    const worktrees = this.configStore.read("worktrees");
-    const directory = worktrees.baseDirectory?.trim();
-    return directory
-      ? { directory, includeCodex: worktrees.baseDirectoryIncludesCodex === true }
-      : undefined;
+    const directory = this.configStore.read("worktrees").baseDirectory?.trim();
+    return directory ? { directory } : undefined;
   }
 
   resolveUpdateChannel(): DesktopUpdateChannel {
@@ -6489,6 +6485,15 @@ export class DesktopSettingsService {
         value: federation?.protocolMode ?? DESKTOP_FEDERATION_PROTOCOL_MODE_DEFAULT,
         source: federation?.protocolMode === undefined ? "default" : "config",
       } satisfies DesktopSettingsValue<DesktopFederationProtocolMode>,
+      directConnections: this.resolveConfigBoolean(federation?.directConnections, false),
+      pwrdrvrConnectRoute: {
+        value: federation?.pwrdrvrConnectRoute ?? "fallback",
+        source: federation?.pwrdrvrConnectRoute === undefined ? "default" : "config",
+      } satisfies DesktopSettingsValue<DesktopPwrDrvrConnectRoute>,
+      vpnPreference: {
+        value: federation?.vpnPreference ?? "avoid",
+        source: federation?.vpnPreference === undefined ? "default" : "config",
+      } satisfies DesktopSettingsValue<DesktopFederationVpnPreference>,
       memberRole: this.resolveFederationMemberRole(federation?.memberRole),
       instanceLabel: this.resolveConfigString(federation?.instanceLabel),
       instanceNotes: this.resolveConfigString(federation?.instanceNotes),

@@ -10,6 +10,7 @@ import { WorkflowService } from "../workflows/workflow-service";
 import { createFactoryLaunchRecovery, type FactoryRecoveryOwnerPorts } from "../factory-launch-recovery";
 import { createRecoveryCi } from "../factory-recovery-ci";
 import { recoveryWorktree } from "../factory-recovery-owner";
+import { createFactoryLaunchSpendStorage } from "../storage/factory-admission-storage";
 import { createFactoryRecoveryStorage } from "../storage/factory-recovery-storage";
 import { getResourceCheckoutService } from "../resource-checkouts/checkout-runtime";
 import { allowsForgeRepair, forgeObserverOrder, forgeProviderBlock, readForgeRouting } from "./forge-routing";
@@ -82,7 +83,9 @@ import {
   trackedFactoryPath,
 } from "../factory/factory-local-authority";
 import type { FactoryRun } from "@pwragent/shared/factory-autopilot";
-import { checkedPeerInventory, IncompleteFactoryPeerInventory } from "../factory/factory-setup-inventory";
+import { checkedPeerInventory, holdAbsentMemberBranches, IncompleteFactoryPeerInventory } from "../factory/factory-setup-inventory";
+import { factorySpentTodayUsd } from "../factory/factory-launch-spend";
+import { factoryFleetMembers } from "@pwragent/owner-core/factory-fleet";
 import { factoryModelPlan, operatorProjectSetup, type FactorySetupEnvironment, type FactorySetupOrigin } from "../factory/factory-project-setup";
 import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
 import { defaultInstanceLabel } from "../federation/federation-instance-label";
@@ -152,6 +155,7 @@ import { confirmFactoryLaunchCheckout, discoverFactoryLaunchThreads, type Launch
 import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import {
   advanceFactoryLocalStep,
+  assertFactoryLaunchUnpublished,
   collectFactoryLocalItems,
   collectFactoryProjectSkills,
   FactoryWorkflowAuthorityChanged,
@@ -347,6 +351,13 @@ import {
   type ProjectForgeAutomationResolution,
 } from "../app-server/project-forge-automation-index";
 import { getThreadTodoService, readProjectMergeMethodPreference, readThreadTodoPlacement, setThreadTodoMergeOfferGate } from "../thread-todos/thread-todo-runtime";
+import type { ThreadTodoService } from "../thread-todos/thread-todo-service";
+import {
+  buildTerminalPullRequestObservation,
+  type PullRequestCardIdentity,
+  type TerminalPullRequestLifecycle,
+  type TerminalPullRequestObservation,
+} from "../thread-todos/terminal-pr-merge-todos";
 import { dependencyHoldCardPrefix, dependencyHoldCards } from "./thread-dependency-hold-cards";
 import { archiveCandidateProtectionReason } from "../app-server/thread-archive-sweeper";
 import { threadArtifactDirectory } from "../app-server/thread-assets";
@@ -736,7 +747,7 @@ import {
 import { getDesktopNavigationQueryStore } from "../app-server/navigation-query-store";
 import { searchNavigationOwners } from "../app-server/navigation-jump-search";
 import { appendViewerNavigationPins, archivedRemoteThreadPinMounts, attachRemoteThreadsToLocalDirectories, loadViewerNavigationPins, loadViewerWatchedNavigationRows } from "../app-server/navigation-viewer-pins";
-import { awaitStartupProviderCoverage, isArchivePlanningQuery, isSidebarDisplayQuery, nonLiveNavigationSummaryRevision, loadLocalNavigationQueryIndex, loadSidebarNavigationQueryIndex, navigationPullRequestProjection, isExplicitSettledPrRequest, navigationQueryShowsStacks } from "../app-server/navigation-query-source";
+import { awaitStartupProviderCoverage, isArchivePlanningQuery, isSidebarDisplayQuery, nonLiveNavigationSummaryRevision, loadLocalNavigationQueryIndex, loadLocalNavigationDisplayIndex, loadSidebarNavigationQueryIndex, navigationPullRequestProjection, isExplicitSettledPrRequest, navigationQueryShowsStacks } from "../app-server/navigation-query-source";
 import { reconcileWindowsDirectoryAliases } from "../app-server/navigation-windows-directory-aliases";
 import { navigationDirectoriesWithActiveDemand, navigationLocalAncestryKnown, navigationSettledThreadResolver, type NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import { createThreadSettlementReader } from "./thread-settlement-placement";
@@ -1698,6 +1709,8 @@ class DesktopAppServerService {
   private readonly refineryHandoffInFlightCounts = new Map<string, number>();
   private readonly refineryHandoffChains = new Map<string, Promise<unknown>>();
   private readonly refineryWriteChains = new Map<string, Promise<unknown>>();
+  /** Told after a repository's coordinator changed here. Must not throw or wait on the handoff. */
+  onFactoryRefineryChange: ((repositoryKey: string) => void) | undefined;
   private inFlightLocalFactoryProjects: Promise<FactoryProjectOption[]> | undefined;
   private readonly automaticFactorySteps = new Map<string, string>();
   private factoryLaunchOwner?: FactoryLaunchOwner;
@@ -1789,6 +1802,7 @@ class DesktopAppServerService {
     filterStoredDiscoveredPrs: (...args) => this.filterStoredDiscoveredPrs(...args),
     mergePrHistory: (...args) => this.mergePrHistory(...args),
     rememberPrStatuses: (...args) => this.rememberPrStatuses(...args),
+    reconcileTerminalPullRequestTodos: () => this.reconcileOpenMergeTodosWithKnownTerminalPrs(),
     canonicalizePrs: (...args) => this.canonicalizePrs(...args),
     detachedPrKeyCanonicalizer: (...args) => this.detachedPrKeyCanonicalizer(...args),
     publishThreadPullRequestsUpdated: (...args) => this.publishThreadPullRequestsUpdated(...args),
@@ -1856,6 +1870,7 @@ class DesktopAppServerService {
   private prAutoDispatchCoordinator: PrAutoDispatchCoordinator | undefined;
   private prReviewOfferCoordinator: PrReviewOfferCoordinator | undefined;
   private prReviewOfferUnsubscribe: (() => void) | undefined;
+  private installedTerminalTodoService: ThreadTodoService | undefined;
   private prStatusWatchCoordinator: PrStatusWatchCoordinator | undefined;
   /**
    * CI re-runs this instance requested, by PR. In memory only: they explain
@@ -2791,7 +2806,7 @@ class DesktopAppServerService {
         const viewerPins = summaries && { source: summaries, prepare, appendsPins: true as const };
         const index = sidebar
           ? await loadSidebarNavigationQueryIndex({ ...params, viewerPins })
-          : await loadLocalNavigationQueryIndex({ ...params, viewerPins, viewer: summaries && { source: summaries,
+          : await loadLocalNavigationDisplayIndex(request, { ...params, viewerPins, viewer: summaries && { source: summaries,
             project: async (local) => (await prepare())(local) } });
         rpcOptions?.signal.throwIfAborted();
         if (summaries) {
@@ -3614,6 +3629,7 @@ class DesktopAppServerService {
     }
     const liveThreadKeys = new Set<string>();
     const candidates: Array<{ backend: AppServerBackendKind; threadId: string; prKeys: string[] }> = [];
+    let populatedAnyPrs = false;
     for (const [index, thread] of threads.entries()) {
       if (options.isCurrent && !options.isCurrent()) return;
       const threadKey = buildThreadIdentityKey(thread.source, thread.id);
@@ -3624,6 +3640,7 @@ class DesktopAppServerService {
       // is still running. A new conclusive absence also replaces an old key.
       const primaryRepoKey = current?.conclusiveSampleOrder !== undefined
         && current.conclusiveSampleOrder > (stored?.conclusiveSampleOrder ?? 0) ? current.key : primaryRepoKeys[index];
+      if (thread.prs && thread.prs.length > 0) populatedAnyPrs = true;
       this.setThreadPrAttachment(threadKey, {
         backend: thread.source,
         workspace: { gitOriginUrl: thread.gitOriginUrl, linkedDirectories: thread.linkedDirectories },
@@ -3653,6 +3670,7 @@ class DesktopAppServerService {
       }
     }
     if (options.isCurrent && !options.isCurrent()) return;
+    if (populatedAnyPrs) this.reconcileOpenMergeTodosWithKnownTerminalPrs();
     this.publishPrAutoFixCandidateChanges(
       await this.getOverlayStore().syncThreadPrAutoDispatchCandidatesBatch({ threads: candidates, now: Date.now() }),
     );
@@ -3679,6 +3697,7 @@ class DesktopAppServerService {
         ...(knownPrimaryRepoKey ? { primaryRepoKey: knownPrimaryRepoKey } : {}),
       },
     );
+    if (params.prs.length > 0) this.reconcileOpenMergeTodosWithKnownTerminalPrs();
     if (params.prs.length > 0 && !knownPrimaryRepoKey) {
       const primaryRepoKey = (await this.resolveUncachedPrimaryRepository(params))?.key;
       // Patch only the key onto whatever list is now current. A refresh may
@@ -4080,9 +4099,21 @@ class DesktopAppServerService {
     const accepted = new Set<string>();
     const attachedPrs: PrSummary[] = [];
     const normalizedWorktreePath = worktreePath.trim();
+    const cachedHeadCommit = getDesktopBackendRegistry()
+      .getThreadGitWorkingStateCache()
+      .get(normalizedWorktreePath)
+      ?.gitWorkingState
+      ?.headCommit;
+    if (cachedHeadCommit) {
+      for (const sha of publishedPrCommitShas([
+        ...this.prStatusRegistry.atHead(cachedHeadCommit),
+      ])) {
+        accepted.add(sha);
+      }
+    }
     const threadKeys = this.publishedPrThreadKeysByWorktree.get(normalizedWorktreePath);
     if (!threadKeys) {
-      return { acceptedPushedCommitShas: [], openPrBaseHints: [] };
+      return { acceptedPushedCommitShas: [...accepted], openPrBaseHints: [] };
     }
     for (const threadKey of threadKeys) {
       const entry = this.publishedPrCommitsByThread.get(threadKey);
@@ -4543,6 +4574,8 @@ class DesktopAppServerService {
     if (this.prPollingShuttingDown) return;
     this.ownerNavigationActive = true;
     this.installCiDeploymentReviewer();
+    this.ensureTerminalPullRequestTodoLookupInstalled();
+    this.reconcileOpenMergeTodosWithKnownTerminalPrs();
     // Continue After waits while a quiet restart's continuations go first.
     this.unsubscribeRestartGate ??= getDesktopBackendRegistry().onRestartGateChanged?.((closed) => {
       if (!closed && this.ownerNavigationActive) {
@@ -5042,10 +5075,14 @@ class DesktopAppServerService {
     const identity = existingThreadOwner()?.factoryLocalIdentity();
     const label = store.read("federation").instanceLabel?.trim() || defaultInstanceLabel();
     const warnings: string[] = [];
+    const notices: string[] = [];
     const repositoryKey = origin && normalizeCanonicalRepositoryKey(`${origin.host}/${origin.owner}/${origin.repo}`);
     if (origin && !repositoryKey) warnings.push("Cannot verify the delivery repository for this project.");
     const [rows, summaries, bindings] = await Promise.all([
-      this.factoryOwnershipInventory(projectKey, label, { warnings, repositoryKey }).catch(() => {
+      this.factoryOwnershipInventory(projectKey, label, {
+        warnings, notices, repositoryKey,
+        members: factoryFleetMembers(store.read("factory").fleet, { projectKey, repositoryKey }),
+      }).catch(() => {
         warnings.push("Local ownership inventory unavailable.");
         return [];
       }),
@@ -5058,7 +5095,7 @@ class DesktopAppServerService {
     const decision = (model?: string) => model === OPENAI_DECISIONS_MODEL ? bindings?.openai : bindings?.jev;
     return {
       owner: { instanceId: identity?.instanceId ?? "", label },
-      ownership: { complete: !warnings.length, warnings },
+      ownership: { complete: !warnings.length, warnings: [...warnings, ...notices] },
       localThreadRefs: rows.filter((row) => row.adoptionAllowed && !parseThreadUrl(row.threadRef)?.instanceId)
         .map((row) => row.threadRef),
       config: store.read("factory"), localOnly: !origin, repositoryKey,
@@ -5074,6 +5111,7 @@ class DesktopAppServerService {
     return {
       ...env,
       githubEnabled: getDesktopSettingsService().isForgeEnabled("github"),
+      spentTodayUsd: factorySpentTodayUsd(createFactoryLaunchSpendStorage(), projectKey, Date.now()),
       recoveryEnabled: this.isPrAutoDispatchAvailable() && projectAllowsAutoFixKind(rules, "ci-failure")
         && projectAllowsAutoFixKind(rules, "merge-conflict")
         && !findHandsOffMatch(rules, { org: origin?.owner ?? "", repo: origin?.repo ?? "", labels: [] }),
@@ -5166,7 +5204,7 @@ class DesktopAppServerService {
       const prs = Array.isArray(rawPrs) && rawPrs.length > 0
         ? this.canonicalizePrs(rawPrs)
         : undefined;
-      const worktreePath = this.resolveThreadWorkingStatePath(thread);
+      const worktreePath = thread.linkedDirectories[0]?.worktreePath ?? this.resolveThreadWorkingStatePath(thread);
       const factoryTurnCwd = includeFactoryTurnCwd ? resolveThreadWorkspaceCwd(thread, overlay?.extraLinkedDirectories) : undefined;
       const expected = includeFactoryTurnCwd ? resolveExpectedThreadBranch({ thread, overlay }) : undefined;
       const cached = worktreePath
@@ -5178,7 +5216,7 @@ class DesktopAppServerService {
         ...(overlay?.settledAt !== undefined ? { settledAt: overlay.settledAt } : {}),
         ...(overlay?.snoozedUntil !== undefined ? { snoozedUntil: overlay.snoozedUntil } : {}),
         ...(overlay?.lock !== undefined ? { lock: overlay.lock } : {}),
-        ...(prs ? { prs } : {}),
+        prs,
         ...(cached?.gitWorkingState ? { gitWorkingState: cached.gitWorkingState } : {}),
       } as FactoryOwnershipThreadSummary;
     });
@@ -5208,7 +5246,8 @@ class DesktopAppServerService {
   }
 
   private async factoryOwnershipInventory(
-    projectKey: string, localHostLabel: string, setup?: { warnings: string[]; repositoryKey?: string },
+    projectKey: string, localHostLabel: string,
+    setup?: { warnings: string[]; notices: string[]; repositoryKey?: string; members: readonly string[] },
   ) {
     const warnings = setup?.warnings;
     const registry = getDesktopBackendRegistry();
@@ -5252,10 +5291,12 @@ class DesktopAppServerService {
       })],
       hasActiveTurn: (ref) => registry.getActiveTurnForThread(ref) !== undefined,
     });
-    if (warnings && visible.some((item) => item.status === "offline")) {
-      warnings.push("A peer with project threads is offline.");
-    }
-    return [...visible, ...peerRows.flat()];
+    const rows = [...visible, ...peerRows.flat()];
+    if (!setup) return rows;
+    const held = holdAbsentMemberBranches(rows, setup.members);
+    if (held.unverified) setup.warnings.push("A peer with project threads is offline.");
+    setup.notices.push(...held.notices);
+    return held.rows;
   }
 
   private async readLocalOnlyFactoryItems(
@@ -5304,12 +5345,15 @@ class DesktopAppServerService {
     const localBases = new Map<string, string | undefined>();
     const localPaths = new Map<string, string>();
     const deliveryRemotes = new Map<string, string>();
+    const repositoryKeys = new Map(options?.repoKeyByProjectKey);
     const landingWarnings = new Map<string, Promise<string | undefined>>();
     for (const projectKey of projectKeys) {
       const project = await this.resolveFactoryProject(projectKey, undefined, { useCachedOrigin: true }).catch(() => undefined);
       if (!project?.path) continue;
       if (project.origin) {
         deliveryRemotes.set(projectKey, project.origin.remoteName ?? "origin");
+        const { host, owner, repo } = project.origin;
+        if (!repositoryKeys.has(projectKey)) repositoryKeys.set(projectKey, `${host}/${owner}/${repo}`.toLowerCase());
         continue;
       }
       const ref = await readFactoryLocalBaseRef(localDeliveryGit, project.path).catch(() => undefined);
@@ -5357,7 +5401,14 @@ class DesktopAppServerService {
         },
         // The only attached PR admitted above is an incomplete publication
         // receipt. Reconcile its existing claim instead of creating another PR.
-        hasOpenPullRequest: options?.launch ? () => false : undefined,
+        reconcilePublication: options?.launch ? (thread) => {
+          const running = workflowRunStore.get(thread.source, thread.id)?.running;
+          return running?.stepId === "open_pr" && Boolean(running.claim);
+        } : undefined,
+        currentPullRequests: (thread) => {
+          const key = buildThreadIdentityKey(thread.source, thread.id);
+          return this.canonicalizePrs(this.attachedPrsByThreadKey.get(key)?.prs ?? thread.prs ?? []);
+        },
         hasActiveTurn: (identity) => registry?.getActiveTurnForThread(identity) !== undefined,
         isLiveReviewRunning: (identity) => {
           if (!registry) return false;
@@ -5409,7 +5460,7 @@ class DesktopAppServerService {
           const folder = projectKey.startsWith("directory:") ? projectKey.slice("directory:".length) : projectKey;
           return path.basename(folder) || folder;
         },
-        repositoryKey: (projectKey) => options?.repoKeyByProjectKey?.get(projectKey),
+        repositoryKey: (projectKey) => repositoryKeys.get(projectKey),
       },
       projectKeys,
     );
@@ -5441,7 +5492,10 @@ class DesktopAppServerService {
     };
   }
 
-  async readFactoryLocalItems(request: FactoryReadLocalItemsRequest): Promise<FactoryLocalItem[]> {
+  async readFactoryLocalItems(
+    request: FactoryReadLocalItemsRequest,
+    options?: { readOnly?: boolean },
+  ): Promise<FactoryLocalItem[]> {
     const projectKeys = Array.isArray(request?.projectKeys)
       ? request.projectKeys.filter((key): key is string => typeof key === "string" && isFactoryProjectKey(key))
       : [];
@@ -5575,8 +5629,10 @@ class DesktopAppServerService {
       seen.add(item.key);
       merged.push(item);
     }
-    this.scheduleAutoEligibleContinuationDispatches(merged);
-    this.scheduleAutomaticFactorySteps(localItems);
+    if (!options?.readOnly) {
+      this.scheduleAutoEligibleContinuationDispatches(merged);
+      this.scheduleAutomaticFactorySteps(localItems);
+    }
     return merged;
   }
 
@@ -6229,6 +6285,8 @@ class DesktopAppServerService {
     await confirmFactoryLaunchCheckout(item, project.path, `${host}/${org}/${repo}`, remoteName ?? "origin");
     const overlay = await this.getOverlayStore().getThreadOverlayState({ backend, threadId });
     if ((overlay?.snoozedUntil ?? 0) > Date.now()) throw new Error("The Factory thread is snoozed.");
+    const attached = this.attachedPrsByThreadKey.get(buildThreadIdentityKey(backend, threadId))?.prs ?? overlay?.prs ?? [];
+    assertFactoryLaunchUnpublished(item, `${host}/${org}/${repo}`, this.canonicalizePrs(attached), replay);
     if (failedTurn) return failedTurn;
     if (!selected.reconcileOnly && (selected.step.kind === "verify" || selected.step.kind === "open_pr")) {
       const live = registry.reviewsInProgress();
@@ -6568,7 +6626,10 @@ class DesktopAppServerService {
     const identity = { provider: ref.provider, org: ref.org, repo: ref.repo, number: ref.number, url: ref.url };
     const statusKey = getPrStatusKey(identity);
     const current = this.prStatusRegistry.get(statusKey)?.pr;
-    if (current?.lifecycleState === "merged") return;
+    if (current?.lifecycleState === "merged") {
+      this.dismissTerminalPullRequestTodos([current]);
+      return;
+    }
     const observedAt = this.nextPrObservationTimestamp();
     const mergedPr: PrSummary = {
       ...(current ?? { ...identity, state: "unknown" as const }),
@@ -7096,6 +7157,7 @@ class DesktopAppServerService {
       forgeCache: this.factoryForgeCache,
       resolveProject: async () => project,
       cachedStatuses: (keys) => this.readFactoryCachedPrStatuses(keys),
+      liveStatus: (key) => this.getCachedPrStatus(key),
       readLocalPrStates: (repository, pullRequests, now, resolved) =>
         this.readFactoryLocalAndPeerPrStates({
           repository,
@@ -7142,6 +7204,7 @@ class DesktopAppServerService {
         fallbackToCachedOriginOnThrottle: true,
       }),
       cachedStatuses: (keys) => this.readFactoryCachedPrStatuses(keys),
+      liveStatus: (key) => this.getCachedPrStatus(key),
       readLocalPrStates: (repository, pullRequests, now, project) =>
         this.readFactoryLocalAndPeerPrStates({
           repository,
@@ -7941,6 +8004,7 @@ class DesktopAppServerService {
         this.refineryWriteChains.delete(repoKey);
       }
     }
+    if (result.changed) this.onFactoryRefineryChange?.(repoKey);
     return result;
   }
 
@@ -8053,7 +8117,7 @@ class DesktopAppServerService {
     });
   }
 
-  private async resolveCanonicalRepositoryKeyForProject(projectKey: string): Promise<string | undefined> {
+  async resolveCanonicalRepositoryKeyForProject(projectKey: string): Promise<string | undefined> {
     const remote = parseRemoteFactoryProjectKey(projectKey);
     if (remote) return remote.repositoryKey;
     const direct = normalizeCanonicalRepositoryKey(projectKey);
@@ -8264,6 +8328,53 @@ class DesktopAppServerService {
     };
   }
 
+  /** One local checkout per repository, whichever paths this machine uses. */
+  async resolveFactoryOwnerCheckouts(
+    repositoryKeys: readonly string[], required = false,
+  ): Promise<Map<string, FactoryProjectOption>> {
+    const localProjects = await this.listLocalFactoryProjects(true).catch((error: unknown) => {
+      if (required) throw error;
+      return [] as FactoryProjectOption[];
+    });
+    const matched = matchOwnerProjectsByRepositoryKeys(localProjects, repositoryKeys);
+    const projectByKey = new Map(localProjects.map((project) => [project.key, project]));
+    // Pick one representative local checkout per canonical repositoryKey (prefer tracked, non-worktree).
+    const bestByRepoKey = new Map<string, FactoryProjectOption>();
+    for (const [projectKey, repoKey] of matched.entries()) {
+      const candidate = projectByKey.get(projectKey);
+      if (!candidate) continue;
+      const existing = bestByRepoKey.get(repoKey);
+      if (!existing) {
+        bestByRepoKey.set(repoKey, candidate);
+        continue;
+      }
+      const candTracked = Boolean(candidate.tracked ?? !candidate.requiresRegistration);
+      const existingTracked = Boolean(existing.tracked ?? !existing.requiresRegistration);
+      if (candTracked !== existingTracked) {
+        if (candTracked) bestByRepoKey.set(repoKey, candidate);
+      } else if (Boolean(candidate.linkedWorktree) !== Boolean(existing.linkedWorktree) && !candidate.linkedWorktree) {
+        bestByRepoKey.set(repoKey, candidate);
+      }
+    }
+    return bestByRepoKey;
+  }
+
+  /** The checkout a shared project uses here. Rejects when the inventory cannot be read. */
+  async findFactoryFleetCheckout(
+    repositoryKey: string, ownerProjectKey?: string,
+  ): Promise<FactoryProjectOption | undefined> {
+    if (!ownerProjectKey) return (await this.resolveFactoryOwnerCheckouts([repositoryKey], true)).get(repositoryKey);
+    const projects = await this.listLocalFactoryProjects(true);
+    const matched = matchOwnerProjectsByRepositoryKeys(projects, [repositoryKey]);
+    return projects.find((project) => project.key === ownerProjectKey && matched.has(project.key));
+  }
+
+  /** Whether each peer has the repository, as last observed. */
+  factoryRepositoryHosts(repositoryKey: string): Map<string, "yes" | "no" | "unknown"> {
+    return new Map(this.buildRefineryPeerObservations(repositoryKey)
+      .map((peer) => [peer.instanceId, peer.hasRepository]));
+  }
+
   async readFactoryPeerPoliciesForFederation(
     request: FactoryPeerPoliciesRequest,
   ): Promise<FactoryPeerPoliciesResponse> {
@@ -8292,30 +8403,7 @@ class DesktopAppServerService {
         policies: [],
       };
     }
-    const localProjects = await this.listLocalFactoryProjects(true).catch(
-      () => [] as FactoryProjectOption[],
-    );
-    const matched = matchOwnerProjectsByRepositoryKeys(localProjects, request.repositoryKeys);
-    const projectByKey = new Map(localProjects.map((project) => [project.key, project]));
-    // Pick one representative local checkout per canonical repositoryKey (prefer tracked, non-worktree).
-    const bestByRepoKey = new Map<string, FactoryProjectOption>();
-    for (const [projectKey, repoKey] of matched.entries()) {
-      const candidate = projectByKey.get(projectKey);
-      if (!candidate) continue;
-      const existing = bestByRepoKey.get(repoKey);
-      if (!existing) {
-        bestByRepoKey.set(repoKey, candidate);
-        continue;
-      }
-      const candTracked = Boolean(candidate.tracked ?? !candidate.requiresRegistration);
-      const existingTracked = Boolean(existing.tracked ?? !existing.requiresRegistration);
-      if (candTracked !== existingTracked) {
-        if (candTracked) bestByRepoKey.set(repoKey, candidate);
-      } else if (Boolean(candidate.linkedWorktree) !== Boolean(existing.linkedWorktree) && !candidate.linkedWorktree) {
-        bestByRepoKey.set(repoKey, candidate);
-      }
-    }
-
+    const bestByRepoKey = await this.resolveFactoryOwnerCheckouts(request.repositoryKeys);
     const policies = await Promise.all(
       [...bestByRepoKey.entries()].map(([repoKey, project]) =>
         this.readLocalProjectPolicyStatus(project, repoKey),
@@ -8737,6 +8825,8 @@ class DesktopAppServerService {
     } finally {
       if (this.refineryHandoffChains.get(repoKey) === runHandoff) {
         this.refineryHandoffChains.delete(repoKey);
+        // The coordinator refuses to act while its handoff runs, so tell it again now.
+        this.onFactoryRefineryChange?.(repoKey);
       }
     }
   }
@@ -11362,7 +11452,10 @@ class DesktopAppServerService {
       ?? this.canonicalizePrs(overlay?.prs ?? []).find((pr) => getPrStatusKey(pr) === requestedKey)
       ?? { ...identity, state: "unknown" as const };
     if (requestedKey !== key) this.learnPullRequestRepository(requestedUrl, { ...previous, ...identity });
-    if (current?.lifecycleState === "merged") return;
+    if (current?.lifecycleState === "merged") {
+      this.dismissTerminalPullRequestTodos([current]);
+      return;
+    }
     if (!current) this.rememberPrStatuses([{ ...previous, ...identity }], 0, "merge-card-attachment");
     const observedAt = this.nextPrObservationTimestamp();
     const { changed } = this.rememberPrStatuses([{
@@ -11391,6 +11484,7 @@ class DesktopAppServerService {
       skipMergeBuildWatch?: boolean;
       fetchedAtByKey?: ReadonlyMap<string, number>;
       transcriptOnlyPrs?: PrSummary[];
+      deferTerminalTodoDismissal?: boolean;
     } = {},
   ): PrStatusObservations {
     const accepted: PrSummary[] = [];
@@ -11459,6 +11553,9 @@ class DesktopAppServerService {
     }
     const transcriptPrs = options.transcriptOnlyPrs ? [...accepted, ...options.transcriptOnlyPrs] : accepted;
     this.transcriptPrSubscriptions.observe(transcriptPrs, fetchedAt, options.fetchedAtByKey);
+    if (!options.deferTerminalTodoDismissal) {
+      this.dismissTerminalPullRequestTodos(transcriptPrs);
+    }
     this.githubForgeStackDiscovery.observe(prs);
     if (staleKeys.length > 0) {
       // Losing to a newer registry entry is ordinary bookkeeping: cache loads
@@ -11610,9 +11707,10 @@ class DesktopAppServerService {
       this.prStatusRegistryLoadPromise = (async () => {
         const entries = await this.getOverlayStore().readPrStatusCache();
         for (const entry of Object.values(entries)) {
-          this.rememberPrStatuses([entry.pr], entry.fetchedAt, "pr-status-cache");
+          this.rememberPrStatuses([entry.pr], entry.fetchedAt, "pr-status-cache", { deferTerminalTodoDismissal: true });
         }
         this.prStatusRegistryLoaded = true;
+        this.reconcileOpenMergeTodosWithKnownTerminalPrs();
       })();
     }
     const loadPromise = this.prStatusRegistryLoadPromise;
@@ -11732,6 +11830,7 @@ class DesktopAppServerService {
       this.prRenameRetryQueued = true;
       queueMicrotask(() => {
         this.prRenameRetryQueued = false;
+        this.reconcileOpenMergeTodosWithKnownTerminalPrs();
         void this.retryPendingPrTerminalWatches().catch((error) => {
           appServerLog.warn("pr terminal watch retry after a repository rename failed", {
             error: error instanceof Error ? error.message : String(error),
@@ -11934,12 +12033,15 @@ class DesktopAppServerService {
   private seedPrStatusRegistryFromThreads(
     threads: NavigationSnapshot["threads"],
   ): void {
+    let seeded = false;
     for (const thread of threads) {
       if (!thread.prs?.length) {
         continue;
       }
-      this.rememberPrStatuses(thread.prs, 0, "navigation-overlay");
+      seeded = true;
+      this.rememberPrStatuses(thread.prs, 0, "navigation-overlay", { deferTerminalTodoDismissal: true });
     }
+    if (seeded) this.reconcileOpenMergeTodosWithKnownTerminalPrs();
   }
 
   private applyCanonicalPrStatuses(
@@ -12574,7 +12676,7 @@ class DesktopAppServerService {
           (hasWatch || this.primaryPrThreadsByKey.has(key) ? attached : mentions).push(pr);
         }
         if (!attached.length) {
-          this.transcriptPrSubscriptions.observe(mentions, fetchedAt, fetchedAtByKey);
+          this.observeTranscriptPullRequests(mentions, fetchedAt, fetchedAtByKey);
           return [];
         }
         return await this.applyPolledPrStatuses(attached, fetchedAt, fetchedAtByKey, mentions, watched);
@@ -15967,6 +16069,8 @@ class DesktopAppServerService {
     } catch {
       // Profile state never opened; nothing was installed.
     }
+    this.installedTerminalTodoService?.setTerminalPullRequestLookup(undefined);
+    this.installedTerminalTodoService = undefined;
     this.prAutoDispatchBudgetPaused = false;
     this.prAutoDispatchBudgetPausedAt = undefined;
     this.prPollingSettingsUnsubscribe?.();
@@ -16303,7 +16407,148 @@ class DesktopAppServerService {
    * docs/pr-review-readiness.md. Created with the PR poller, because only its
    * transitions and review changes drive it.
    */
+  private ensureTerminalPullRequestTodoLookupInstalled(): ThreadTodoService | undefined {
+    let todos: ThreadTodoService;
+    try {
+      todos = getThreadTodoService();
+    } catch {
+      // Profile state is not open yet; later observations retry automatically.
+      return undefined;
+    }
+    if (this.installedTerminalTodoService !== todos) {
+      todos.setTerminalPullRequestLookup((card) => this.lookupTerminalPullRequestForTodo(card));
+      this.installedTerminalTodoService = todos;
+    }
+    return todos;
+  }
+
+  private readAuthoritativePullRequestLifecycle(
+    prKey: string,
+  ): "open" | TerminalPullRequestLifecycle | undefined {
+    const canonical = this.prRepositoryAliases.canonicalizeKey(prKey).toLowerCase();
+    const candidates = new Set<string>([canonical]);
+    const folded = prKey.trim().toLowerCase();
+    if (folded) candidates.add(folded);
+    for (const alias of this.prRepositoryAliases.equivalentStatusKeys(canonical)) {
+      candidates.add(alias.toLowerCase());
+    }
+    let freshest: {
+      lifecycle: "open" | "closed";
+      fetchedAt: number;
+      isCanonical: boolean;
+    } | undefined;
+    const consider = (pr: PrSummary, fetchedAt: number, isCanonical: boolean): "merged" | undefined => {
+      const lifecycle = resolveLifecycleState(pr);
+      if (lifecycle === "merged") return "merged";
+      if (
+        !freshest
+        || fetchedAt > freshest.fetchedAt
+        || (fetchedAt === freshest.fetchedAt && isCanonical && !freshest.isCanonical)
+        || (fetchedAt === freshest.fetchedAt && isCanonical === freshest.isCanonical && lifecycle === "open" && freshest.lifecycle === "closed")
+      ) {
+        freshest = { lifecycle, fetchedAt, isCanonical };
+      }
+      return undefined;
+    };
+    for (const candidate of candidates) {
+      const isCanonical = candidate === canonical;
+      const registryEntry = this.prStatusRegistry.get(candidate);
+      if (registryEntry && consider(registryEntry.pr, registryEntry.fetchedAt, isCanonical) === "merged") {
+        return "merged";
+      }
+      const transcriptEntry = this.transcriptPrSubscriptions.getCachedStatus(candidate);
+      if (transcriptEntry && consider(transcriptEntry.pr, transcriptEntry.fetchedAt, isCanonical) === "merged") {
+        return "merged";
+      }
+    }
+    return freshest?.lifecycle;
+  }
+
+  private lookupTerminalPullRequestForTodo(
+    card: PullRequestCardIdentity,
+  ): TerminalPullRequestLifecycle | undefined {
+    const toTerminal = (lifecycle: "open" | TerminalPullRequestLifecycle | undefined): TerminalPullRequestLifecycle | undefined =>
+      lifecycle === "merged" || lifecycle === "closed" ? lifecycle : undefined;
+    if (card.prKey) {
+      return toTerminal(this.readAuthoritativePullRequestLifecycle(card.prKey));
+    }
+    if (card.bareNumber === undefined) return undefined;
+    const attachment = this.attachedPrsByThreadKey.get(buildThreadIdentityKey(card.backend, card.threadId));
+    const matches = (attachment?.prs ?? []).filter((pr) => pr.number === card.bareNumber);
+    if (matches.length === 1) {
+      const pr = matches[0]!;
+      const known = this.readAuthoritativePullRequestLifecycle(getPrStatusKey(pr));
+      if (known !== undefined) return toTerminal(known);
+      return toTerminal(resolveLifecycleState(pr));
+    }
+    for (const repoKey of card.projectRepoKeys) {
+      const lifecycle = this.readAuthoritativePullRequestLifecycle(`${repoKey}#${card.bareNumber}`);
+      if (lifecycle !== undefined) return toTerminal(lifecycle);
+    }
+    return undefined;
+  }
+
+  private threadHasPullRequestForTerminalTodo(
+    thread: { backend: AppServerBackendKind; threadId: string },
+    observation: TerminalPullRequestObservation,
+  ): boolean {
+    const attachment = this.attachedPrsByThreadKey.get(buildThreadIdentityKey(thread.backend, thread.threadId));
+    const matches = (attachment?.prs ?? []).filter((pr) => pr.number === observation.number);
+    if (matches.length !== 1) return false;
+    const key = this.prRepositoryAliases.canonicalizeKey(getPrStatusKey(matches[0]!)).toLowerCase();
+    return key === observation.prKey || Boolean(observation.aliasPrKeys?.includes(key));
+  }
+
+  private observeTranscriptPullRequests(
+    prs: PrSummary[],
+    fetchedAt: number,
+    fetchedAtByKey?: ReadonlyMap<string, number>,
+  ): void {
+    this.transcriptPrSubscriptions.observe(prs, fetchedAt, fetchedAtByKey);
+    this.dismissTerminalPullRequestTodos(prs);
+  }
+
+  private dismissTerminalPullRequestTodos(prs: readonly PrSummary[]): void {
+    if (prs.length === 0) return;
+    let observations: TerminalPullRequestObservation[] | undefined;
+    for (const pr of prs) {
+      const observation = buildTerminalPullRequestObservation(pr, {
+        canonicalizeKey: (key) => this.prRepositoryAliases.canonicalizeKey(key),
+        equivalentStatusKeys: (key) => this.prRepositoryAliases.equivalentStatusKeys(key),
+      });
+      if (!observation) continue;
+      observations ??= [];
+      observations.push(observation);
+    }
+    if (!observations || observations.length === 0) return;
+    const todos = this.ensureTerminalPullRequestTodoLookupInstalled();
+    if (!todos) return;
+    try {
+      todos.dismissForTerminalPullRequests(observations, {
+        threadHasPullRequest: (thread, observation) =>
+          this.threadHasPullRequestForTerminalTodo(thread, observation),
+      });
+    } catch (error) {
+      appServerLog.warn("could not dismiss merge to-dos for terminal pull requests", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  private reconcileOpenMergeTodosWithKnownTerminalPrs(): void {
+    const todos = this.ensureTerminalPullRequestTodoLookupInstalled();
+    if (!todos) return;
+    try {
+      todos.reconcileOpenPullRequestCardsWithTerminalLookup();
+    } catch (error) {
+      appServerLog.warn("could not reconcile open merge to-dos against terminal pull requests", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
   private ensurePrReviewOfferCoordinator(): void {
+    this.ensureTerminalPullRequestTodoLookupInstalled();
     if (this.prReviewOfferCoordinator || !this.backgroundPrPollingEnabled) return;
     let reviews: ReturnType<typeof getThreadReviewService>;
     let todos: ReturnType<typeof getThreadTodoService>;
@@ -16726,6 +16971,13 @@ class DesktopAppServerService {
   }, id: string): Promise<AppServerTurnInputItem[]> {
     const text = await this.getThreadDependencyCoordinator().resourceCheckoutDeliveryText(entry, id);
     return text ? [{ type: "text", text }] : entry.input;
+  }
+
+  beginResourceCheckoutWithdrawal(
+    target: { backend: AppServerBackendKind; threadId: string },
+    resourceId: string,
+  ): () => void {
+    return this.getThreadDependencyCoordinator().beginResourceCheckoutWithdrawal(target, resourceId);
   }
 
   async withdrawEndedResourceCheckoutContinuations(

@@ -26,6 +26,7 @@ import type {
   IntegratedTerminalSetPanelHiddenRequest,
   IntegratedTerminalWriteRequest,
 } from "../../shared/integrated-terminal";
+import { parseThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import { getMainLogger } from "../log";
 import {
   clampTerminalColumns,
@@ -33,7 +34,7 @@ import {
   PtyResizeCoalescer,
 } from "./pty-resize";
 import { getDesktopSettingsService } from "../settings/desktop-settings-singleton";
-import { buildPwrAgentChildProcessEnv } from "../child-process-env";
+import { buildPwrAgentChildProcessEnv, threadProcessEnv } from "../child-process-env";
 import { resolveBundledClaudeExecutable } from "../claude/claude-bundled-executable";
 import { resolveClaudeExecutable } from "../claude/claude-executable";
 import { resolvePwragentRoot } from "../profile";
@@ -428,6 +429,7 @@ export class IntegratedTerminalService {
         // A resumed terminal starts where it was launched, not wherever the
         // pane happens to suggest.
         cwd: archived?.summary.cwd ?? request.cwd,
+        thread: parseThreadIdentityKey(threadKey),
         cols: request.cols,
         rows: request.rows,
         platform: this.platform,
@@ -560,7 +562,17 @@ export class IntegratedTerminalService {
 
   write(request: IntegratedTerminalWriteRequest): void {
     if (updateBlockingWorkIsHeld()) throw new Error("PwrAgent is restarting. Retry after it relaunches.");
-    this.sessionsById.get(request.sessionId)?.pty.write(request.data);
+    const session = this.sessionsById.get(request.sessionId);
+    if (!session) return;
+    // Set a recent resize again in case the shell wrote an older size back.
+    // ConPTY keeps the console size itself. A paced resize is left to its
+    // timer, at most one interval away: xterm's automatic replies arrive here
+    // too, so flushing would let a repaint that queries the terminal defeat
+    // the pacing during a window drag.
+    if (this.platform !== "win32") {
+      session.resizes.reassert((cols, rows) => session.pty.resize(cols, rows));
+    }
+    session.pty.write(request.data);
   }
 
   resize(request: IntegratedTerminalResizeRequest): void {
@@ -1011,6 +1023,8 @@ export type SpawnedTerminalPty = {
  */
 export async function spawnTerminalPty(params: {
   cwd?: string;
+  /** Named in the shell's environment, so a server it starts can be traced to the thread. */
+  thread?: { backend: string; threadId: string };
   cols: number;
   rows: number;
   platform?: NodeJS.Platform;
@@ -1052,9 +1066,42 @@ export async function spawnTerminalPty(params: {
     env: buildPwrAgentChildProcessEnv(env, {
       TERM: "xterm-256color",
       COLORTERM: "truecolor",
-    }),
+    }, params.thread && threadProcessEnv(params.thread)),
   });
+  keepOutputOfPausedExit(pty);
   return { pty, shell, ...directory };
+}
+
+const PAUSED_EXIT_CHECK_MS = 50;
+
+/**
+ * node-pty drops what a terminal has yet to read 200 ms after its process
+ * exits, and reports the exit only then. A terminal that is paused until its
+ * reader catches up would lose the process's last output, so reading resumes
+ * once the process is gone. No more than a few buffers are left by then.
+ */
+function keepOutputOfPausedExit(pty: Pick<IPty, "pid" | "pause" | "resume">): void {
+  const { pause, resume } = pty;
+  let check: ReturnType<typeof setInterval> | undefined;
+  const exited = () => {
+    try {
+      process.kill(pty.pid, 0);
+      return false;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "ESRCH";
+    }
+  };
+  pty.pause = () => {
+    if (exited()) return;
+    pause.call(pty);
+    check ??= setInterval(() => { if (exited()) pty.resume(); }, PAUSED_EXIT_CHECK_MS);
+    check.unref?.();
+  };
+  pty.resume = () => {
+    clearInterval(check);
+    check = undefined;
+    resume.call(pty);
+  };
 }
 
 // The bundled binary's location is fixed for the life of the app.

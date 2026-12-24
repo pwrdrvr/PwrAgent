@@ -1,8 +1,10 @@
 import { fields, type Machine } from "../../packages/federation/relay/viewer";
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
+import { sanitizeProjectDisplayName } from "../../packages/shared/src/connect-display-labels";
 
-export type Computer = Machine & { device: string; team: string; via?: string };
-export type Thread = { id: string; backend: string; title: string };
+export type Computer = Machine & { device: string; team: string };
+// remote is the owner behind this computer's gateway, and machine its label.
+export type Thread = { id: string; backend: string; title: string; remote?: string; machine?: string };
 export type Review = {
   provider: string; org: string; repo: string; number: number; title: string;
   checks: string; lifecycle: string; review: string; base: string; head: string;
@@ -12,15 +14,15 @@ export type Review = {
 
 export const groups = ["Needs you", "Running", "To review", "Other"] as const;
 export type Work = Thread & {
-  remote?: string;
   host: Computer; state: string; group: typeof groups[number]; unread: boolean;
   project: string; summary: string; updated: number; created: number;
   pinned: boolean; reviews: Review[]; omitted: number;
 };
 
 // Never use an id from a row as a routing authority. The pinned computer
-// that supplied this authenticated local inventory owns the route.
-export function route(host: Computer, thread: Thread & { remote?: string }) {
+// that supplied this authenticated inventory owns the route. It authorizes
+// this phone for the remote owner on every call.
+export function route(host: Computer, thread: Thread) {
   const key = [host.id, thread.backend, thread.id];
   if (thread.remote) key.push(thread.remote);
   return JSON.stringify(key);
@@ -65,7 +67,7 @@ export function work(host: Computer, value: Value): Work {
   return {
     host, id, backend, title: text(4) || "Untitled thread", state, group,
     updated: Number(row.get(8) ?? 0), created: Number(row.get(27) ?? 0),
-    unread: row.get(19) === true, project: text(20), reviews,
+    unread: row.get(19) === true, project: sanitizeProjectDisplayName(row.get(20)) ?? "", reviews,
     omitted: Number(row.get(22) ?? 0) - reviews.length, summary: text(23),
     pinned: row.get(25) === true,
   };

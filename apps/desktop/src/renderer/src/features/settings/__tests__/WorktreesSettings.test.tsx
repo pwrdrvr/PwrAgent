@@ -64,16 +64,11 @@ describe("WorktreesSettings worktree folder", () => {
     await waitFor(() => expect(onWriteConfig).toHaveBeenCalledWith({ worktrees: { baseDirectory: null } }));
   });
 
-  it("offers Codex threads the folder only once a folder is chosen", async () => {
-    renderSettings({});
-    expect(screen.queryByRole("switch", { name: /Use for Codex threads too/ })).toBeNull();
-    cleanup();
-    const { onWriteConfig } = renderSettings({ baseDirectory: "/Volumes/Dev" });
-    const codex = screen.getByRole("switch", { name: /Use for Codex threads too/ });
-    expect(codex).not.toBeChecked();
-    expect(screen.getByText(/Codex Desktop lists only worktrees in its own folder/)).toBeInTheDocument();
-    fireEvent.click(codex);
-    await waitFor(() => expect(onWriteConfig).toHaveBeenCalledWith({ worktrees: { baseDirectoryIncludesCodex: true } }));
+  it("has one folder for every thread, with no separate Codex choice", async () => {
+    renderSettings({ baseDirectory: "/Volumes/Dev" });
+    expect(await screen.findByText("Available")).toBeInTheDocument();
+    expect(screen.getByText(/New worktrees for every thread, Codex included, go here/)).toBeInTheDocument();
+    expect(screen.queryByRole("switch", { name: /Codex/ })).toBeNull();
   });
 
   it("shows Checking until the main process answers, then re-checks when the window regains focus", async () => {
@@ -109,6 +104,5 @@ describe("WorktreesSettings worktree folder", () => {
   it("hides the folder for in-repository worktrees", () => {
     renderSettings({ storage: { value: "in-repo", source: "config" }, effectivePath: ".worktrees" });
     expect(screen.queryByLabelText("Worktree folder")).toBeNull();
-    expect(screen.queryByRole("switch", { name: /Use for Codex threads too/ })).toBeNull();
   });
 });

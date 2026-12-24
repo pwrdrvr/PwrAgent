@@ -8,6 +8,7 @@ import { ScriptToolError } from "@pwragent/shared/script-tools";
 import type { ScriptSdkHandler } from "../agent-tools/pwragent-script-sdk-tool";
 import { EMBEDDINGS_EMBED_TOOL } from "@pwragent/shared/embeddings";
 import type { DesktopAssignedAgents } from "../assigned-agents/desktop-assigned-agents";
+import { factoryWorkerGrants } from "../factory/factory-worker-grants";
 import { readFactoryContinuationWorktreeHead } from "../factory/factory-continuation-worktree-head";
 import type { WorkflowHandler } from "../agent-tools/pwragent-workflow-graph-agent-tools";
 import { isDaybreak, isRetiredDaybreakAlias, modelCyberPrograms, threadCyberProgram } from "@pwragent/shared/codex-daybreak";
@@ -34,7 +35,7 @@ import {
 import { snapshotCodexSkillProfile } from "@pwragent/shared/contracts/codex-skill-profiles";
 import type { ClaudeGatewayRequest, ClaudeGatewayResponse } from "@pwragent/shared/contracts/claude-gateway";
 import {
-  isResourceCheckoutCleanupCall, LEGACY_RESOURCE_CHECKOUT_TOOL_NAMES, RESOURCE_CHECKOUT_TOOL_NAMES,
+  ADVERTISED_RESOURCE_CHECKOUT_TOOL_NAMES, isResourceCheckoutCleanupCall, LEGACY_RESOURCE_CHECKOUT_TOOL_NAMES,
   type CheckoutToolHandler, type CheckoutToolMode,
 } from "../agent-tools/pwragent-resource-checkout-agent-tools";
 import type { ThreadModelSettings } from "./thread-model-settings";
@@ -143,7 +144,7 @@ import {
   changeThreadStartupStage,
   settleThreadStartupStages,
 } from "@pwragent/shared/thread-startup-stages";
-import type { SetupProposalRequester } from "@pwragent/shared/setup-proposal";
+import { awaitsSetupApproval, type SetupProposalRequester } from "@pwragent/shared/setup-proposal";
 import type { SetupProposalBridge } from "../agent-tools/pwragent-setup-tools";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
 import { TASK_MONITOR_TOOL_NAMESPACE, type TaskMonitorRequest, type TaskMonitorResponse } from "@pwragent/shared/contracts/task-monitor-tools";
@@ -198,6 +199,7 @@ import {
 import { listingDiagnostics } from "../diagnostics/listing-diagnostics";
 import { joinConcurrent } from "../../shared/concurrent-work";
 import {
+  mergedPrCommitShas,
   openPrBaseHints,
   publishedPrCommitShas,
   type OpenPrBaseHint,
@@ -680,6 +682,7 @@ import {
   type PwrAgentThreadTodoHandler,
 } from "../agent-tools/pwragent-thread-todo-agent-tools";
 import type { TerminalOutputToolHandler } from "../agent-tools/pwragent-terminal-output-tools";
+import { TERMINAL_OUTPUT_MAX_CHARS } from "../terminal/terminal-output-reader";
 import type { PwrAgentOpenAIDecisionsHandler } from "../agent-tools/pwragent-openai-decisions-agent-tools";
 import type { PromptTemplateOwner } from "../agent-tools/pwragent-prompt-template-agent-tools";
 import { PromptTemplateService } from "../saved-prompts/prompt-template-service";
@@ -1318,6 +1321,17 @@ export class DesktopBackendRegistry {
   // A failure can beat the admission response, before the owner has flushed its overlay.
   private readonly recentTurnErrors = new Map<string, ThreadTurnError>();
 
+  /** Failures the overlay could not record, as on a full disk. Reads still report them. */
+  private readonly unsavedTurnFailures = new Map<string, ThreadTurnFailure[]>();
+
+  private withUnsavedTurnFailures(
+    backend: AppServerBackendKind, threadId: string, recorded: ThreadTurnFailure[] | undefined,
+  ): ThreadTurnFailure[] | undefined {
+    const unsaved = this.unsavedTurnFailures.get(buildThreadIdentityKey(backend, threadId))
+      ?.filter((failure) => !recorded?.some((entry) => entry.turnId === failure.turnId));
+    return unsaved?.length ? [...recorded ?? [], ...unsaved] : recorded;
+  }
+
   private rememberTurnError(backend: AppServerBackendKind, threadId: string, notification: AppServerNotification): void {
     const error = terminalTurnError(notification, Date.now())!;
     this.recentTurnErrors.set(buildActiveTurnKey(backend, threadId, error.turnId), error);
@@ -1758,11 +1772,14 @@ export class DesktopBackendRegistry {
       const revision = ++generation;
       void service.list().then(rows => {
         if (revision !== generation) return;
-        const pending = rows.filter(p => p.status === "pending" || p.status === "blocked");
-        const next = new Set(pending.map(p => buildThreadIdentityKey(p.origin.backend, p.origin.threadId)));
+        const next = new Set(rows.filter(awaitsSetupApproval)
+          .map(p => buildThreadIdentityKey(p.origin.backend, p.origin.threadId)));
+        // Reading an overdue request settles it and tells its thread, so every
+        // open request needs this, including one with nothing to approve yet.
+        const open = rows.filter(p => p.status === "pending" || p.status === "blocked");
         clearTimeout(expiration);
-        if (pending.length) {
-          const first = pending.reduce((time, item) => Math.min(time, item.expiresAt), Infinity);
+        if (open.length) {
+          const first = open.reduce((time, item) => Math.min(time, item.expiresAt), Infinity);
           expiration = setTimeout(refresh, Math.max(1, first - Date.now()));
           expiration.unref();
         }
@@ -2315,7 +2332,13 @@ export class DesktopBackendRegistry {
           openPrBaseHints: openPrBaseHints(attached),
         }).catch(() => undefined)
       : undefined;
-    const context = threadPromptContext(threadId, thread && live ? { ...thread, gitWorkingState: live } : thread, overlay, attached[0]);
+    const context = threadPromptContext(
+      threadId,
+      thread && live ? { ...thread, gitWorkingState: live } : thread,
+      overlay,
+      attached[0],
+      attached,
+    );
     const project = thread?.projectKey ?? directory?.path;
     if (preview && thread && project) {
       const key = project.startsWith("directory:") ? project : "directory:" + project;
@@ -2958,6 +2981,16 @@ export class DesktopBackendRegistry {
       publishLocalEvent: (...args: Parameters<typeof this.publishLocalEvent>) => this.publishLocalEvent(...args),
       publishNativeVoiceMcpToolCall: (call: CodexAgentToolMcpResult) => this.publishNativeVoiceMcpToolCall(call),
       readCausalMessagingContext: (...args: Parameters<typeof this.readCausalMessagingContext>) => this.readCausalMessagingContext(...args),
+      factoryRoutingAccess: async (caller: import("../agent-tools/agent-tool-definition").AgentToolCallContext) => {
+        if (!caller.turnId || caller.source === "script" || !this.isLiveDynamicToolCall(caller.backend, caller)) return false;
+        const grants = await factoryWorkerGrants(this, caller, caller.turnId);
+        if (!grants.includes("configure_factory_project_workflow")) return false;
+        const origin = await this.readTurnCausalMessagingOrigin(caller);
+        const messaging = origin?.causalMessagingSource || origin?.kind === "messaging"
+          || this.currentTurnInputSource({ ...caller, turnId: caller.turnId }) === "messaging";
+        if (origin?.causalMessagingAmbiguous || (messaging && !await this.canManagePwrAgent(caller))) return false;
+        return this.isLiveDynamicToolCall(caller.backend, caller);
+      },
       readTurnCausalMessagingOrigin: (context: Parameters<typeof this.readTurnCausalMessagingOrigin>[0]) => this.readTurnCausalMessagingOrigin(context),
       readCodexDefaultModelsOnce: (...args: Parameters<typeof this.readCodexDefaultModelsOnce>) => this.readCodexDefaultModelsOnce(...args),
       readDelegatedTurnAncestry: (...args: Parameters<typeof this.readDelegatedTurnAncestry>) => this.readDelegatedTurnAncestry(...args),
@@ -5398,6 +5431,64 @@ export class DesktopBackendRegistry {
     return descendants.some((thread) => thread.id === threadId && thread.archivedAt === undefined);
   }
 
+  /**
+   * Reads one exact thread, including one that no listing returns because it
+   * never ran a turn. It neither lists active threads nor publishes to
+   * navigation. An answer that is not authoritative throws, never "missing".
+   */
+  async readOwnedThread(ref: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }): Promise<AppServerThreadSummary | "archived" | "missing"> {
+    const { backend, threadId } = ref;
+    await this.subAgentStartupReconciliation;
+    this.assertNotBootstrap("readOwnedThread");
+    if (this.closed || (backend === "codex" && this.isCodexBootstrapDeferredFn())) {
+      throw new Error("Thread discovery is unavailable during startup or shutdown.");
+    }
+    const overlay = await this.overlayStore.getThreadOverlayState(ref);
+    if (overlay?.archiveTombstonedAt !== undefined) return "missing";
+    // Cached rows and archive flags miss what another instance does to the thread.
+    if (backend === "claude") {
+      const thread = await this.claudeBackend.readThreadSummary(threadId, { requireComplete: true });
+      return !thread ? "missing" : thread.archivedAt === undefined ? thread : "archived";
+    }
+    if (isAcpBackendId(backend)) {
+      const session = this.acpBackend.getSession(backend, threadId);
+      if (!session) return "missing";
+      return session.archivedAt === undefined ? this.acpBackend.sessionToThreadSummary(session) : "archived";
+    }
+    return await this.withCodexThreadClient(threadId, async (client) => {
+      if (!client.readThreadSummary || !client.readArchivedThreadMembership) throw new Error("Exact thread reads are unavailable.");
+      let thread: AppServerThreadSummary;
+      try {
+        thread = await client.readThreadSummary(threadId);
+      } catch (error) {
+        // Codex's explicit absence response. Any other failure proves nothing.
+        if (error instanceof Error && error.message === `json-rpc error (-32600): thread not loaded: ${threadId}`) return "missing";
+        throw error;
+      }
+      if (thread.id !== threadId) throw new Error("Codex returned another thread.");
+      // thread/read also returns archived threads and does not say so.
+      const archive = await client.readArchivedThreadMembership(new Set([threadId]), { callerReason: "owned-thread" });
+      if (!archive?.isCurrent() || (archive.coveredThreadIds && !archive.coveredThreadIds.has(threadId))) {
+        throw new Error("The archived thread lookup was not complete.");
+      }
+      return archive.threadIds.has(threadId) ? "archived" : thread;
+    }, undefined, false);
+  }
+
+  /** The plain screens of the thread's own terminals, for checking what they printed. */
+  async readThreadTerminalScreens(thread: { backend: AppServerBackendKind; threadId: string }): Promise<string[]> {
+    const terminals = this.terminalOutputHandler;
+    if (!terminals) return [];
+    const { terminals: listed } = await terminals.list(thread);
+    const screens = await Promise.allSettled(listed.map(({ ownerInstanceId, terminalId }) =>
+      terminals.read(thread, { ownerInstanceId, terminalId, format: "plain", maxChars: TERMINAL_OUTPUT_MAX_CHARS })));
+    return screens.flatMap((screen) =>
+      screen.status === "fulfilled" && "data" in screen.value ? [screen.value.data] : []);
+  }
+
   listThreads(params: RegistryThreadListParams = {}): Promise<AppServerThreadSummary[]> {
     return this.readThreadInventory(params);
   }
@@ -6937,6 +7028,11 @@ export class DesktopBackendRegistry {
     this.scheduleNavigationArchiveDisplay({ callerReason }, key, startup);
   }
 
+  checkPinnedNavigationArchiveDisplay(scope: "all" | "codex", ids: ReadonlySet<string>, callerReason: ThreadListCallerReason, fallback: () => void): boolean {
+    if (this.closed || this.isBootstrapModeFn() || this.isCodexBootstrapDeferredFn()) return false;
+    return this.codexClient.checkPinnedNavigationArchiveDisplay?.(scope, ids, { callerReason, ownerId: this.threadListCacheOwnerId }, fallback) ?? false;
+  }
+
   private liveSavedCodexInventory(): ThreadListCacheState | undefined {
     const key = this.buildThreadListCacheKey({ backend: "codex", enrichDirectories: false });
     const cached = this.threadListCache.get(key);
@@ -7976,10 +8072,12 @@ export class DesktopBackendRegistry {
     }
 
     if (backend === "claude") {
-      const { commands, skills } = await this.claudeBackend.listCatalog({
+      const { commands, skills, error } = await this.claudeBackend.listCatalog({
         threadId: params.threadId,
         cwd: params.cwd ?? params.cwds?.[0],
+        refresh: params.refresh,
       });
+      if (error) return { data: [{ commands, skills, errors: [error] }] };
       return { data: commands.length > 0 || skills.length > 0 ? [{ commands, skills }] : [] };
     }
     const client = this.getClient(backend);
@@ -8719,6 +8817,20 @@ export class DesktopBackendRegistry {
     return await this.acpBackend.resolveImageInput(backend, threadId, model, options);
   }
 
+  /**
+   * Whether the model a thread, or a new one, would run on can view an image.
+   * Undefined where the backend's model catalog alone decides.
+   */
+  async readImageInput(target: {
+    backend: AppServerBackendKind;
+    threadId?: string;
+    model?: string;
+  }): Promise<AcpImageInput | undefined> {
+    return isAcpBackendId(target.backend)
+      ? await this.acpBackend.resolveImageInput(target.backend, target.threadId ?? "", target.model)
+      : undefined;
+  }
+
   private async startAcpTurnLocked(
     params: Parameters<RegistryHostPorts["startAcpTurn"]>[0],
     report?: Parameters<DesktopBackendRegistry["startTurnNow"]>[0],
@@ -9224,8 +9336,8 @@ export class DesktopBackendRegistry {
     this.threadArchiveCoordinator.setFactoryPoolPathLookup(lookup);
   }
 
-  async allocateFactoryPoolPath(repository: string, backend: AppServerBackendKind): Promise<string> {
-    return await this.gitDirectoryService.allocateFactoryPoolPath(repository, backend);
+  async allocateFactoryPoolPath(repository: string): Promise<string> {
+    return await this.gitDirectoryService.allocateFactoryPoolPath(repository);
   }
 
   async discardUnownedFactoryCheckout(
@@ -9418,6 +9530,11 @@ export class DesktopBackendRegistry {
     emit: async (event) => { await this.emit(event); },
     now: () => Date.now(),
   });
+
+  findUnrecordedWorktreeCheckpoint(params: { backend: AppServerBackendKind; repositoryPath: string; worktreePath: string }):
+    ReturnType<WorktreeRecoveryService["findUnrecordedCheckpoint"]> {
+    return this.worktreeRecoveryService.findUnrecordedCheckpoint(params);
+  }
 
   async readSelectedWorkspaceGitStatus(path: string): Promise<NavigationDirectoryGitStatus | undefined> {
     return this.gitDirectoryService.readDirectoryStatus({ path }, { selected: true });
@@ -10568,7 +10685,8 @@ export class DesktopBackendRegistry {
           : undefined,
         this.readAutomaticTokenMiserState(backend, request.threadId),
       ]);
-      const failures = (await this.overlayStore.getThreadOverlayState(target))?.turnFailureLog;
+      const failures = this.withUnsavedTurnFailures(backend, request.threadId,
+        (await this.overlayStore.getThreadOverlayState(target))?.turnFailureLog);
       const last = latestRecordedFailure(failures);
       return { ...target, fetchedAt: Date.now(),
         replay: request.includeTurns === false || request.display ? replay : withTurnFailures(replay, failures, request.before),
@@ -10800,7 +10918,8 @@ export class DesktopBackendRegistry {
       : undefined;
 
     const page = contextWindow ? { ...finalReplay, contextWindow } : finalReplay;
-    const last = !request.before ? latestRecordedFailure(overlay?.turnFailureLog) : undefined;
+    const failures = this.withUnsavedTurnFailures(backend, request.threadId, overlay?.turnFailureLog);
+    const last = !request.before ? latestRecordedFailure(failures) : undefined;
     return {
       backend,
       fetchedAt: Date.now(),
@@ -10817,7 +10936,7 @@ export class DesktopBackendRegistry {
         ? { threadStatus: replayWithReviewMetadata.threadStatus }
         : {}),
       ...(last ? { lastError: recordedTurnError(last) } : {}),
-      replay: withTurnFailures(page, overlay?.turnFailureLog, request.before,
+      replay: withTurnFailures(page, failures, request.before,
         request.includeTurns === false || request.display !== undefined),
     };
   }
@@ -10989,6 +11108,17 @@ export class DesktopBackendRegistry {
   private forgetCodexAccountRateLimits(): void {
     this.codexAccountRevision += 1;
     this.planLimits.clear("codex");
+  }
+
+  /** Cached protocol readings only. Never use an account group to infer a particular login. */
+  factoryUsageWindows() {
+    const account = this.codexBackendSummary?.account;
+    const codex = this.planLimits.confirmedWindows("codex")
+      .filter(row => row.account === usageAccountKey(account))
+      .map(row => ({ ...row, backend: "codex" as const, plan: account?.planType }));
+    const claude = this.claudeBackend.confirmedUsageWindows()
+      .map(row => ({ ...row, backend: "claude" as const }));
+    return [...codex, ...claude];
   }
 
   /** Account limits from providers other than Codex, each with its ledger provider. */
@@ -11250,17 +11380,30 @@ export class DesktopBackendRegistry {
     }
 
     if (params.backend === "acp:antigravity") {
-      const session = this.acpBackend.getSession("acp:antigravity", params.threadId);
-      for (const brainRoot of antigravityThreadBrainRoots({
-        backend: params.backend,
-        threadId: params.threadId,
-        agentSessionId: session?.agentSessionId,
-      })) {
+      for (const brainRoot of this.getAntigravityThreadBrainRoots(params.threadId)) {
         roots.add(brainRoot);
       }
     }
 
     return [...roots];
+  }
+
+  /**
+   * Returns the owning Antigravity brain root(s) for one thread, matching the
+   * exact session scoping used by transcript image reads.
+   */
+  getAntigravityThreadBrainRoots(threadId: string): string[] {
+    const session = this.acpBackend.getSession("acp:antigravity", threadId);
+    return antigravityThreadBrainRoots({
+      backend: "acp:antigravity",
+      threadId,
+      agentSessionId: session?.agentSessionId,
+    });
+  }
+
+  /** Returns the resolved Antigravity agent session id for a thread when known. */
+  getAntigravityAgentSessionId(threadId: string): string | undefined {
+    return this.acpBackend.getSession("acp:antigravity", threadId)?.agentSessionId;
   }
 
   /**
@@ -11842,11 +11985,24 @@ export class DesktopBackendRegistry {
   }
 
   /** Trusted host hook only. Never accept a provider admission callback from a thread start request. */
-  startSetupWorker(
+  async startSetupWorker(
     params: Parameters<DesktopBackendRegistry["startThread"]>[0],
     admit: NonNullable<ThreadCreationPorts["withWorkspaceWrite"]>,
   ) {
-    return this.startThreadWithAdmission(params, undefined, admit);
+    const started = await this.startThreadWithAdmission(params, undefined, admit);
+    const name = params.agent?.name;
+    if (started.backend === "codex" && name) {
+      // Codex saves a thread only once it has a turn, a name or Git metadata.
+      // This worker never runs a turn, so without a name a restart can lose it.
+      await this.withCodexThreadClient(started.threadId, (client) =>
+        this.renameWithClient(client, started.threadId, name), undefined, false).catch((error) => {
+        backendRegistryLog.warn("failed to name setup worker", {
+          error: error instanceof Error ? error.message : String(error),
+          threadId: started.threadId,
+        });
+      });
+    }
+    return started;
   }
 
   private async startThreadWithAdmission(
@@ -14606,6 +14762,10 @@ export class DesktopBackendRegistry {
     }
   }
 
+  locateQueuedEntry(entryId: string) {
+    return this.threadTurnQueue.locateQueuedEntry(entryId);
+  }
+
   hasQueuedTurn(request: ReadQueuedTurnRequest): boolean {
     return this.threadTurnQueue.hasQueuedEntry(request);
   }
@@ -15651,7 +15811,7 @@ export class DesktopBackendRegistry {
       || this.subAgentMonitorService.isTaskMonitorThread({ backend: "codex", threadId })) return;
     const mode = this.resourceCheckoutToolMode({ backend: "codex", threadId });
     if (mode === "hidden") return;
-    const needed = RESOURCE_CHECKOUT_TOOL_NAMES.filter(name => isAgentToolAdvertisedLocally(name)
+    const needed = ADVERTISED_RESOURCE_CHECKOUT_TOOL_NAMES.filter(name => isAgentToolAdvertisedLocally(name)
       && (mode === "enabled" || name === "resource_checkout_status" || name === "resource_checkout_action"));
     if (!needed.length) return;
     if (fullRegistration) {
@@ -15735,6 +15895,17 @@ export class DesktopBackendRegistry {
       });
       return undefined;
     }
+  }
+
+  factoryClaudeAccount(threadId: string, model: string) {
+    const backend: typeof this.claudeBackend & {
+      factorySessionAccountId?(threadId: string, model: string): string | undefined;
+    } = this.claudeBackend;
+    return backend.factorySessionAccountId?.(threadId, model);
+  }
+
+  factoryReviewerSupported(backend: AppServerBackendKind) {
+    return backend === "codex" || (isAcpBackendId(backend) && this.acpBackend.supportsManagedReview(backend));
   }
 
   codexThreadProvider(threadId: string) {
@@ -15946,7 +16117,7 @@ export class DesktopBackendRegistry {
       const overlay = await this.overlayStore.getThreadOverlayState(params);
       const baseSettings = await this.resolveModelSettings("claude", {
         model: params.model ?? overlay?.model,
-        reasoningEffort: params.reasoningEffort ?? overlay?.reasoningEffort,
+        reasoningEffort: factoryPin ? params.reasoningEffort : params.reasoningEffort ?? overlay?.reasoningEffort,
       });
       const modelSettings = factoryPin ? baseSettings
         : await this.routingTools?.service.route(params, baseSettings, this.routingProjectKey(params)) ?? baseSettings;
@@ -16044,7 +16215,16 @@ export class DesktopBackendRegistry {
           try {
             if (factoryPin) await assertFactoryTurnPin(factoryPin, prepared,
               await this.resolveThreadWorkspaceCwd(params.backend, params.threadId));
-            const started = await this.submitReportOrTurn(params, () => this.claudeBackend.startTurn({ ...prepared, onSessionClosed: handleSessionClosed }));
+            const started = await this.submitReportOrTurn(params, () => {
+              if (factoryPin && (!factoryPin.factoryAccountId
+                || factoryPin.factoryAccountId !== this.factoryClaudeAccount(params.threadId, factoryPin.model))) {
+                throw new Error("Factory Claude session or account changed before dispatch.");
+              }
+              return this.claudeBackend.startTurn({
+                ...prepared, onSessionClosed: handleSessionClosed,
+                ...(factoryPin ? { factoryAccountId: factoryPin.factoryAccountId } : {}),
+              });
+            });
             startedTurnId = started.turnId;
             if (endedTurnIds) {
               if (!endedTurnIds.has(started.turnId)) {
@@ -16133,8 +16313,8 @@ export class DesktopBackendRegistry {
         model: requestedModel,
         reasoningEffort: migrationApplied
           ? overlay?.reasoningEffort
-          : params.reasoningEffort ?? overlay?.reasoningEffort,
-        reasoningEffortsByModel: overlay?.reasoningEffortsByModel,
+          : factoryPin ? params.reasoningEffort : params.reasoningEffort ?? overlay?.reasoningEffort,
+        reasoningEffortsByModel: factoryPin ? undefined : overlay?.reasoningEffortsByModel,
       });
       const modelSettings = factoryPin ? baseSettings
         : await this.routingTools?.service.route(params, baseSettings, this.routingProjectKey(params)) ?? baseSettings;
@@ -20279,6 +20459,11 @@ export class DesktopBackendRegistry {
         failure: params.failure,
       });
     } catch (error) {
+      const threadKey = buildThreadIdentityKey(params.backend ?? "codex", params.threadId);
+      const unsaved = this.unsavedTurnFailures.get(threadKey) ?? [];
+      this.unsavedTurnFailures.delete(threadKey);
+      this.unsavedTurnFailures.set(threadKey, [...unsaved, params.failure].slice(-16));
+      if (this.unsavedTurnFailures.size > 256) this.unsavedTurnFailures.delete(this.unsavedTurnFailures.keys().next().value!);
       backendRegistryLog.error("failed to append turn failure", {
         backend: params.backend ?? "codex",
         threadId: params.threadId,
@@ -21245,13 +21430,41 @@ export class DesktopBackendRegistry {
     return result;
   }
 
+  private async readThreadMergedPrCommitShas(identity: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }): Promise<string[]> {
+    const overlay = await this.overlayStore.getThreadOverlayState(identity);
+    const storedPrs = [...(overlay?.prs ?? []), ...(overlay?.detachedPrs ?? [])];
+    if (storedPrs.length === 0) return [];
+    let canonicalPrs = storedPrs;
+    if (this.forgeToolBridge.pullRequestCanonicalizer) {
+      try {
+        canonicalPrs = await this.forgeToolBridge.pullRequestCanonicalizer(storedPrs);
+      } catch (error) {
+        backendRegistryLog.warn("commit-push PR canonicalization failed", {
+          error: error instanceof Error ? error.message : String(error),
+          threadId: identity.threadId,
+        });
+      }
+    }
+    return mergedPrCommitShas(canonicalPrs);
+  }
+
   async readThreadCommitPushPlan(
     request: ReadThreadCommitPushPlanRequest,
   ): Promise<ReadThreadCommitPushPlanResponse> {
     const cwd = await this.threadWorkspaceService.resolveThreadPrimaryCheckout(request);
     if (!cwd) return { ok: false, reason: "no_checkout", message: THREAD_GIT_NO_CHECKOUT_MESSAGE };
     try {
-      return { ok: true, ...await readCommitPushPlan(defaultThreadGitRunner, cwd) };
+      const acceptedPushedCommitShas = await this.readThreadMergedPrCommitShas({
+        backend: request.backend,
+        threadId: request.threadId,
+      });
+      return {
+        ok: true,
+        ...await readCommitPushPlan(defaultThreadGitRunner, cwd, { acceptedPushedCommitShas }),
+      };
     } catch (error) {
       return { ok: false, reason: "failed", message: `Could not read this checkout. ${error instanceof Error ? error.message : String(error)}` };
     }
@@ -21298,11 +21511,12 @@ export class DesktopBackendRegistry {
    */
   async commitAndPushThread(request: CommitAndPushThreadRequest): Promise<CommitAndPushThreadResponse> {
     const identity = { backend: request.backend, threadId: request.threadId };
+    const acceptedPushedCommitShas = await this.readThreadMergedPrCommitShas(identity);
     const result = await this.threadWorkspaceService.withIdleThreadCheckout(identity, async (cwd) =>
       await commitAndPushCheckout(defaultThreadGitRunner, cwd, {
         message: typeof request.message === "string" ? request.message : "",
         remote: typeof request.remote === "string" ? request.remote : "",
-      }));
+      }, { acceptedPushedCommitShas }));
     backendRegistryLog.info("thread commit and push", {
       ...identity,
       ok: result.ok,

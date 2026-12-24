@@ -4188,6 +4188,50 @@ describe("Composer", () => {
     expect(button).not.toHaveTextContent("VS Code");
   });
 
+  it.each(["effort", "access"] as const)("keeps a held %s selection with its original thread", (setting) => {
+    const onSetThreadModelSettings = vi.fn(async () => undefined);
+    const onSetExecutionMode = vi.fn(async () => undefined);
+    const composer = (id: string) => (
+      <Composer
+        backends={[{
+          ...backendSummary("codex", { models: [
+            { id: "astra", label: "Astra", supportsReasoning: true, reasoningEfforts: ["low", "high"] },
+          ] }),
+          executionModes: [
+            { mode: "default", label: "Default Access", available: true, isDefault: true },
+            { mode: "auto", label: "Auto", available: true },
+          ],
+        }]}
+        onSetExecutionMode={onSetExecutionMode}
+        onSetThreadModelSettings={onSetThreadModelSettings}
+        skills={[]}
+        thread={{
+          id, title: "Same settings", titleSource: "explicit", source: "codex",
+          executionMode: "default", model: "astra", reasoningEffort: "low",
+          linkedDirectories: [], inbox: { inInbox: false },
+        }}
+      />
+    );
+    const { rerender } = render(composer("thread-1"));
+    const press = () => {
+      const panel = setting === "effort" ? openModelSettings() : openAccessPicker();
+      const stop = setting === "effort" ? '[data-effort="high"]' : '[data-access="auto"]';
+      const track = within(panel).getByRole("slider");
+      fireEvent.pointerDown(panel.querySelector(stop)!, { button: 0, pointerId: 1 });
+      return track;
+    };
+    const commit = setting === "effort" ? onSetThreadModelSettings : onSetExecutionMode;
+    const original = press();
+    rerender(composer("thread-2"));
+    fireEvent.pointerUp(original, { pointerId: 1 });
+    expect(commit).not.toHaveBeenCalled();
+
+    const current = press();
+    rerender(composer("thread-2"));
+    fireEvent.pointerUp(current, { pointerId: 1 });
+    expect(commit).toHaveBeenCalledExactlyOnceWith(setting === "effort" ? { reasoningEffort: "high" } : "auto");
+  });
+
   it.each([true, false])("shows Auto with runtime availability %s as a stop, its reason on hover and focus when unavailable", (available) => {
     const onSetExecutionMode = vi.fn(async () => undefined);
     render(
@@ -12762,11 +12806,13 @@ describe("Composer", () => {
         threadId: request.threadId,
         turnId: "turn-answer",
       }));
+      const onReplySubmissionTaken = vi.fn();
       const onReplySubmissionSettled = vi.fn();
       const props = {
         backends: [backendSummary("codex")],
         desktopApi: { onAgentEvent: () => () => undefined, startTurn },
         onReplySubmissionSettled,
+        onReplySubmissionTaken,
         replySubmission: { id: 1, threadId: thread.id, backend: "codex" as const, text: reply },
         skills: [],
         thread,
@@ -12775,10 +12821,12 @@ describe("Composer", () => {
       await act(async () => undefined);
       expect(startTurn).not.toHaveBeenCalled();
       expect(onReplySubmissionSettled).not.toHaveBeenCalled();
+      expect(onReplySubmissionTaken).not.toHaveBeenCalled();
 
       view.rerender(<Composer {...props} disabled={false} />);
       await waitFor(() => expect(onReplySubmissionSettled).toHaveBeenCalledWith(1, true));
       expect(startTurn).toHaveBeenCalledTimes(1);
+      expect(onReplySubmissionTaken).toHaveBeenCalledExactlyOnceWith(1);
       expect(startTurn).toHaveBeenCalledWith(expect.objectContaining({
         threadId: thread.id,
         input: [{ type: "text", text: reply }],
@@ -14753,6 +14801,20 @@ describe("Composer", () => {
       manualReleaseRequired: true, holdReason: "Operator hold",
     }]);
     expect(draftStore.getQueuedTurns(scopeKey)).toHaveLength(1);
+  });
+
+  it("loads a peer's queued image as a preview", () => {
+    const draftStore = createComposerDraftStore();
+    const url = `pwragent-image://federation/owner_one/${encodeURIComponent("pwragent-image://file/shot.png")}`;
+    draftStore.setQueuedTurns(buildThreadComposerScopeKey("codex", "thread-1"), [{
+      id: "mirror", queueEntryId: "owner-entry", text: "Look at this", fileAttachments: [],
+      imageAttachments: [{ id: "image-1", name: "shot.png", url, type: "image/png", size: 1 }],
+    }]);
+    render(<Composer activeTurnId="active" backends={[backendSummary("codex")]} draftStore={draftStore}
+      desktopApi={{ onAgentEvent: () => () => undefined }} disabled={false} skills={[]}
+      thread={{ id: "thread-1", title: "Recipient", titleSource: "explicit", source: "codex", linkedDirectories: [], inbox: { inInbox: false } }} />);
+    const thumbnails = screen.getByLabelText("Queued image attachments: 1");
+    expect(thumbnails.querySelector("img")).toHaveAttribute("src", `${url}?preview=1`);
   });
 
   it("inspects and edits mirrored long markdown from authoritative queue input", async () => {

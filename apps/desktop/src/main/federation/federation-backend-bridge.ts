@@ -46,6 +46,7 @@ export {
 } from "./federation-turn-ingress";
 import { isAgentMemoryRead } from "@pwragent/shared/contracts/agent-memory";
 import { registerNavigationBackendHandlers, type DetailAuthority, type NavigationBackendOperations } from "./federation-navigation-handlers";
+import { START_TURN_TIMEOUT_MS } from "./start-turn-timeout";
 import { startTurnInputOutcome, steerInputOutcome, type TurnInputOutcome } from "./turn-input-viewers";
 import type {
   ManageThreadDependenciesRequest,
@@ -73,6 +74,7 @@ import {
   type SetThreadSnoozeRequest,
   type SetThreadSnoozeResponse,
 } from "@pwragent/shared/contracts/thread-snooze";
+import { authenticateClaudeReviewSource } from "./review-source";
 import { authenticateMessageOrigin, type ResolvedSourceInstance } from "@pwragent/federation/federation-message-origin";
 import { resolveTurnInputSource, type TurnInputSource } from "@pwragent/owner-core/turn-input-source";
 import {
@@ -125,6 +127,16 @@ import type {
   FactorySyncRefineryAssignmentResponse,
 } from "@pwragent/shared/factory-refinery";
 import type {
+  FactoryPeerConfigureRequest,
+  FactoryPeerConfigureResponse,
+  FactoryPeerStatusRequest,
+  FactoryPeerStatusResponse,
+} from "@pwragent/shared/factory-fleet";
+import type {
+  FactoryPeerDispatchRequest,
+  FactoryPeerDispatchResponse,
+} from "@pwragent/shared/factory-dispatch";
+import type {
   FactoryAdvanceLocalStepRequestPayload,
   FactoryAdvanceLocalStepResultPayload,
   FactoryOpenLocalPrRequestPayload,
@@ -142,6 +154,9 @@ import {
   validateFactoryRemoteOpenPrRequest,
   validateFactorySetPeerAutopilotModeRequest,
   validateFactorySyncRefineryAssignmentRequest,
+  validateFactoryPeerConfigureRequest,
+  validateFactoryPeerDispatchRequest,
+  validateFactoryPeerStatusRequest,
 } from "../factory/factory-federation-peer";
 import type {
   CommitAndPushThreadRequest,
@@ -156,7 +171,7 @@ import type {
 } from "@pwragent/shared/contracts/thread-git-actions";
 
 /** A peer's PR card merge: `gh pr merge` (60s) plus merge-queue reads. */
-const MERGE_THREAD_PULL_REQUEST_TIMEOUT_MS = 180_000;
+export const MERGE_THREAD_PULL_REQUEST_TIMEOUT_MS = 180_000;
 // Each covers the owner's own worst case, so a viewer never reports a switch
 // or a push as failed while the owner is still running it. The owner gives
 // each Git read 15s and each write 120s (thread-git-actions.ts).
@@ -517,11 +532,15 @@ export const FEDERATION_LOAD_STATUS_TIMEOUT_MS = 2_500;
 
 export type FederationReadTranscriptImageRequest = {
   url: string;
+  /** Asks for a copy scaled to the inline frame. Older owners send the original. */
+  preview?: true;
 };
 
 export type FederatedTranscriptImageResponse = {
   dataBase64: string;
   mimeType: string;
+  /** Set when these bytes are a scaled preview rather than the original. */
+  preview?: true;
 };
 
 export type FederationReadTranscriptPdfRequest = ReadRetainedTranscriptPdfChunkRequest;
@@ -938,21 +957,6 @@ function authenticateScheduledTurnOrigin<
   };
 }
 
-function authenticateClaudeReviewSource(
-  backend: StartReviewRequest["backend"],
-  runMode: StartReviewRequest["runMode"],
-  source: StartReviewRequest["messagingSource"],
-  sourceInstanceId: string,
-): NonNullable<StartReviewRequest["messagingSource"]> {
-  if (backend !== "claude" || runMode !== "claude-code-review"
-    || typeof source?.ownerId !== "string" || !source.ownerId
-    || typeof source.requestId !== "string" || !source.requestId
-    || (source.instanceId !== undefined && source.instanceId !== sourceInstanceId)) {
-    throw new Error("The messaging contact's permissions could not be preserved for this review.");
-  }
-  return { ...source, instanceId: sourceInstanceId };
-}
-
 /** What a viewer hears when the owning instance cannot unlock and remove a worktree. */
 export const REMOVE_LOCKED_WORKTREES_UNSUPPORTED_MESSAGE =
   "Update PwrAgent on the owning instance to unlock and remove this worktree.";
@@ -1341,7 +1345,7 @@ export type FederationBackendOperations = NavigationBackendOperations & DirectBa
   ): Promise<ReadThreadPullRequestMergeResponse>;
   mergeThreadPullRequestV1?(
     request: unknown,
-    rpcOptions?: FederationRpcRequestOptions,
+    rpcOptions?: FederationRpcRequestOptions & { expectedHeadSha?: string },
   ): Promise<FederationMergeThreadPullRequestResultV1>;
   /**
    * Optional on owner adapters so a viewer of an older owner receives
@@ -1524,6 +1528,25 @@ export type FederationBackendOperations = NavigationBackendOperations & DirectBa
     request: FactorySyncRefineryAssignmentRequest,
     rpcOptions?: FederationRpcRequestOptions,
   ): Promise<FactorySyncRefineryAssignmentResponse>;
+  /**
+   * Federated Factory v3 RPCs (`factory_federation_v3`). `callerInstanceId` is
+   * the authenticated peer on the owner, and is ignored on the client.
+   */
+  readFactoryPeerStatus?(
+    request: FactoryPeerStatusRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+    callerInstanceId?: string,
+  ): Promise<FactoryPeerStatusResponse>;
+  dispatchFactoryPeerThread?(
+    request: FactoryPeerDispatchRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+    callerInstanceId?: string,
+  ): Promise<FactoryPeerDispatchResponse>;
+  configureFactoryPeer?(
+    request: FactoryPeerConfigureRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+    callerInstanceId?: string,
+  ): Promise<FactoryPeerConfigureResponse>;
   controlFactoryThreadContinuation?(
     request: Omit<FactoryControlThreadContinuationRequest, "instanceId">,
     rpcOptions?: FederationRpcRequestOptions,
@@ -2757,6 +2780,39 @@ export function registerFederationBackendHandlers(params: {
         ),
     );
   }
+  if (params.backend.readFactoryPeerStatus) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.readFactoryPeerStatus,
+      async (envelope) =>
+        await params.backend.readFactoryPeerStatus!(
+          validateFactoryPeerStatusRequest(envelope.params),
+          undefined,
+          envelope.sourceInstanceId,
+        ),
+    );
+  }
+  if (params.backend.dispatchFactoryPeerThread) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.dispatchFactoryPeerThread,
+      async (envelope) =>
+        await params.backend.dispatchFactoryPeerThread!(
+          validateFactoryPeerDispatchRequest(envelope.params),
+          undefined,
+          envelope.sourceInstanceId,
+        ),
+    );
+  }
+  if (params.backend.configureFactoryPeer) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.configureFactoryPeer,
+      async (envelope) =>
+        await params.backend.configureFactoryPeer!(
+          validateFactoryPeerConfigureRequest(envelope.params),
+          undefined,
+          envelope.sourceInstanceId,
+        ),
+    );
+  }
   if (params.backend.controlFactoryThreadContinuation) {
     params.router.registerHandler(
       FEDERATION_BACKEND_METHODS.controlFactoryThreadContinuation,
@@ -2777,6 +2833,7 @@ export type DesktopCommand = {
 export interface DesktopDomainClient {
   peer?: string;
   navigation?: import("./pwf3-desktop-navigation").Reader;
+  workspacePage?(request: FederationNavigationPageRequest, options?: FederationRpcRequestOptions): Promise<FederationNavigationPageResult>;
   read<Q extends DomainRead>(query: Q, signal?: AbortSignal): Promise<QueryResult<Q["tag"]>>;
   dispatch(command: DesktopCommand, signal?: AbortSignal): Promise<Receipt>;
   receipt(lookup: Lookup, signal?: AbortSignal): Promise<Receipt>;
@@ -3607,7 +3664,8 @@ export class FederationRemoteBackendClient extends BoundClient implements Federa
     if (request.runMode !== undefined) await this.assertReviewModeOwner(request.backend);
     if (request.messagingSource) {
       try {
-        return await this.rpc.request<StartReviewResponse>({ method: FEDERATION_BACKEND_METHODS.startMessagingClaudeReview, params: request });
+        return await this.rpc.request<StartReviewResponse>({ method: FEDERATION_BACKEND_METHODS.startMessagingClaudeReview,
+          params: request, timeoutMs: START_TURN_TIMEOUT_MS });
       } catch (error) {
         if (hasFederationErrorCode(error, "method_not_found")) {
           throw new Error("Update PwrAgent on the owning instance to preserve the messaging contact's permissions in Claude reviews.", { cause: error });
@@ -3625,6 +3683,8 @@ export class FederationRemoteBackendClient extends BoundClient implements Federa
         extended: FEDERATION_BACKEND_METHODS.startExtendedReview,
       }[route],
       params: request,
+      // A Claude review is a turn, so the owner launches the agent first.
+      timeoutMs: START_TURN_TIMEOUT_MS,
     }));
   }
 
@@ -4187,6 +4247,45 @@ export class FederationRemoteBackendClient extends BoundClient implements Federa
       method: FEDERATION_BACKEND_METHODS.syncFactoryRefineryAssignment,
       params: request,
       timeoutMs: 10_000,
+      ...(rpcOptions?.deadlineAt !== undefined ? { deadlineAt: rpcOptions.deadlineAt } : {}),
+      ...(rpcOptions?.signal ? { signal: rpcOptions.signal } : {}),
+    });
+  }
+
+  async readFactoryPeerStatus(
+    request: FactoryPeerStatusRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryPeerStatusResponse> {
+    return await this.rpc.request<FactoryPeerStatusResponse>({
+      method: FEDERATION_BACKEND_METHODS.readFactoryPeerStatus,
+      params: request,
+      timeoutMs: 15_000,
+      ...(rpcOptions?.deadlineAt !== undefined ? { deadlineAt: rpcOptions.deadlineAt } : {}),
+      ...(rpcOptions?.signal ? { signal: rpcOptions.signal } : {}),
+    });
+  }
+
+  async dispatchFactoryPeerThread(
+    request: FactoryPeerDispatchRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryPeerDispatchResponse> {
+    return await this.rpc.request<FactoryPeerDispatchResponse>({
+      method: FEDERATION_BACKEND_METHODS.dispatchFactoryPeerThread,
+      params: request,
+      timeoutMs: 120_000,
+      ...(rpcOptions?.deadlineAt !== undefined ? { deadlineAt: rpcOptions.deadlineAt } : {}),
+      ...(rpcOptions?.signal ? { signal: rpcOptions.signal } : {}),
+    });
+  }
+
+  async configureFactoryPeer(
+    request: FactoryPeerConfigureRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryPeerConfigureResponse> {
+    return await this.rpc.request<FactoryPeerConfigureResponse>({
+      method: FEDERATION_BACKEND_METHODS.configureFactoryPeer,
+      params: request,
+      timeoutMs: 30_000,
       ...(rpcOptions?.deadlineAt !== undefined ? { deadlineAt: rpcOptions.deadlineAt } : {}),
       ...(rpcOptions?.signal ? { signal: rpcOptions.signal } : {}),
     });

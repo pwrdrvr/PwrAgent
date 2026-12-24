@@ -37,6 +37,8 @@ function fixture({ nativeCompiler = true } = {}) {
       files: ["empty.ts"], compilerOptions: { noEmit: true, types: [] },
     });
   }
+  put(root, "evals/empty.ts", "export {};\n");
+  put(root, "evals/tsconfig.json", { files: ["empty.ts"], compilerOptions: { noEmit: true, types: [] } });
   return root;
 }
 
@@ -174,6 +176,7 @@ it.each([
     { config: "tsconfig.typecheck.json", ...stage },
     ...tests.map((name) => ({ config: `apps/desktop/tsconfig.${name}.json`, ...stage })),
     { config: "apps/desktop/tsconfig.renderer.json", ...stage },
+    { config: "evals/tsconfig.json", ...stage },
   ]);
 
   const combined = run(root, ...args, "--combined-tests", "--checkers", override ? "1" : "2", "--dry");
@@ -183,6 +186,7 @@ it.each([
     { config: "tsconfig.typecheck.json", ...ci },
     { config: "apps/desktop/tsconfig.tests.json", ...ci },
     { config: "apps/desktop/tsconfig.renderer.json", ...ci },
+    { config: "evals/tsconfig.json", ...ci },
   ]);
 
   const watch = run(root, ...args, "--desktop", "--watch", ...flags);

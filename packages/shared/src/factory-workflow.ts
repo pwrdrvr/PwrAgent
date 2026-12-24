@@ -141,6 +141,8 @@ export interface FactoryProjectSetupSnapshot {
   localPolicy?: import("./factory-autopilot").FactoryLocalProjectPolicy;
   effectiveMode: FactoryAutopilotMode;
   plan: { digest: string; summaries: string[]; holds: string[] };
+  /** Present only while the saved approval matches the current model and account. */
+  decisionCalls?: FactoryDecisionCallApproval;
   projectKey: string;
   revision: string;
   tracked: boolean;
@@ -155,9 +157,17 @@ export interface FactoryProjectSetupSnapshot {
   preview: { stepId: string; automatic: boolean; reason: string }[];
 }
 
+export interface FactoryDecisionCallApproval {
+  planDigest: string;
+  maxUsd: number;
+}
+
 export interface FactoryProjectWorkflowAssignment {
   /** Set only by the owner after verifying an operator's cost attestation. */
   attestedPlanDigest?: string;
+  /** Operator approval for decision calls alone. Binds provider, model, account
+   * and per-call maximum. Never confirms a coding model or its costs. */
+  decisionCalls?: FactoryDecisionCallApproval;
   automation?: FactoryProjectAutomation;
   workflowId: string;
   openPrAuthority?: FactoryOpenPrAuthority;

@@ -50,6 +50,21 @@ describe("detectMissingThreadWorkspace", () => {
     }
   });
 
+  it("looks for saved changes only when the worktree is gone and no snapshot is recorded", async () => {
+    const found = { snapshotRef: "refs/codex/snapshots/abc", snapshotCommit: "922bd21", sourceHead: "20ee781", archivedAt: 30 };
+    const findCheckpoint = vi.fn(async () => found);
+    const missing = { pathExists: async (target: string) => target === MAIN, findCheckpoint };
+    expect((await detectMissingThreadWorkspace(thread(), missing))?.checkpoint).toEqual(found);
+    expect(findCheckpoint).toHaveBeenCalledExactlyOnceWith({ repositoryPath: MAIN, worktreePath: WORKTREE });
+    findCheckpoint.mockClear();
+    expect((await detectMissingThreadWorkspace(thread({ worktreeSnapshots: [snapshot()] }), missing))?.checkpoint?.snapshotCommit).toBe("a41c9e2");
+    await detectMissingThreadWorkspace(thread(), { ...missing, pathExists: async () => true });
+    await detectMissingThreadWorkspace(thread(), { ...missing, pathExists: async () => false });
+    expect(findCheckpoint).not.toHaveBeenCalled();
+    findCheckpoint.mockRejectedValueOnce(new Error("git failed"));
+    expect(await detectMissingThreadWorkspace(thread(), missing)).not.toHaveProperty("checkpoint");
+  });
+
   it("says nothing while the worktree folder exists, without reading the main checkout", async () => {
     const readBranch = vi.fn(async () => "main");
     expect(await detectMissingThreadWorkspace(thread(), {

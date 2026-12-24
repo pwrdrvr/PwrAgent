@@ -1,6 +1,11 @@
 import { SqliteFactoryWorktreePoolStore } from "@pwragent/sqlite-storage/factory-worktree-pool-store";
 import { SqliteFactoryAutopilotStore } from "@pwragent/sqlite-storage/factory-autopilot-store";
 import { SqliteFactoryDeliveryLoopStore } from "@pwragent/sqlite-storage/factory-delivery-loop-store";
+import {
+  SqliteFactoryDispatchIntentStore,
+  SqliteFactoryWorkHolderStore,
+  SqliteFactoryDispatchReceiptStore,
+} from "@pwragent/sqlite-storage/factory-dispatch-store";
 import { SqliteFactoryWorkItemDagStore } from "@pwragent/sqlite-storage/factory-work-item-dag-store";
 import { SqliteFactoryStandingStore } from "@pwragent/sqlite-storage/factory-standing-store";
 import { SqliteFactoryLandingStore } from "@pwragent/sqlite-storage/factory-landing-store";
@@ -45,6 +50,18 @@ export function createFactoryAutopilotStorage(): SqliteFactoryAutopilotStore {
 
 export function createFactoryDeliveryLoopStorage(): SqliteFactoryDeliveryLoopStore {
   return new SqliteFactoryDeliveryLoopStore(getAppStateDb());
+}
+
+export function createFactoryDispatchReceiptStorage(): SqliteFactoryDispatchReceiptStore {
+  return new SqliteFactoryDispatchReceiptStore(getAppStateDb());
+}
+
+export function createFactoryDispatchIntentStorage(): SqliteFactoryDispatchIntentStore {
+  return new SqliteFactoryDispatchIntentStore(getAppStateDb());
+}
+
+export function createFactoryWorkHolderStorage(): SqliteFactoryWorkHolderStore {
+  return new SqliteFactoryWorkHolderStore(getAppStateDb());
 }
 
 export function createFactoryWorkItemDagStorage(): SqliteFactoryWorkItemDagStore {

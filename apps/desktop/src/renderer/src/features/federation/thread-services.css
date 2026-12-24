@@ -291,3 +291,22 @@
   font-size: 12px;
   line-height: 1.5;
 }
+
+.thread-link-notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 6px 12px;
+}
+
+.thread-link-notice__text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.thread-link-notice__text b {
+  color: var(--status-error);
+  font-weight: 600;
+}

@@ -98,7 +98,7 @@ async function setup(options?: { directoryPath?: string; originPolicy?: { full: 
   };
   const router = new FederationRouter({
     localInstanceId: target.instanceId, methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES,
-    authorizeRequest: options?.originPolicy ? (envelope, _peer, capability) => origins.authorize(bridge, envelope, capability) : undefined,
+    authorizeRequest: options?.originPolicy ? envelope => origins.launchpad(bridge.authority(envelope.sourceInstanceId)) : undefined,
   });
   registerFederationBackendHandlers({
     router, backend: {

@@ -89,10 +89,13 @@ import {
   type FactoryItemPlacementOverride,
   type FactoryLeaseReclaimResult,
   type FactoryPlacementBlockReason,
+  type FactoryPlacementExplanation,
+  type FactoryPlacementHolder,
   type FactoryPlacementHostSummary,
   type FactoryPlacementPolicy,
   type FactoryTrackerKind,
 } from "@pwragent/shared/factory-delivery-loop";
+import { isUntrustedExternalWorkItem } from "@pwragent/shared/factory-external-work";
 import type { DeliveryLoopIntakeTriageResult } from "./factory-intake-triage";
 import { createFactoryDeliveryLoopStorage } from "../storage/factory-admission-storage";
 import {
@@ -274,6 +277,10 @@ export interface FactoryDeliveryLoopDispatchResult {
   blockReason?: FactoryPlacementBlockReason;
   /** Human-readable explanation when placement blocked dispatch. */
   blockDetail?: string;
+  /** Why each machine was or was not chosen. */
+  explanations?: FactoryPlacementExplanation[];
+  /** The machine this item waits for. */
+  heldBy?: FactoryPlacementHolder;
   taskId?: string;
   /** Unique per-turn run identity so reused owning threads classify every turn independently. */
   runId?: string;
@@ -290,6 +297,8 @@ export interface FactoryDeliveryLoopDispatchResult {
   cpuCheckoutRequestId?: string;
   /** Singleton Refinery fencing epoch under which dispatch was admitted. */
   refineryEpoch?: number;
+  /** Key of the remote dispatch that produced this result. */
+  dispatchKey?: string;
   /** Owning thread reference for worktree-backed builder/fixer tasks. */
   owningThreadId?: string;
   /** Isolated worktree path bound to `owningThreadId`. */
@@ -728,6 +737,11 @@ function parsePlacementPolicy(raw: unknown, field = "placement"): FactoryPlaceme
   return policy;
 }
 
+function parseOverrideFlag(raw: unknown, field: string): boolean {
+  if (typeof raw !== "boolean") throw new Error(`Invalid Factory delivery loop ${field}.`);
+  return raw;
+}
+
 function parseItemPlacementOverride(raw: unknown, field = "override"): FactoryItemPlacementOverride {
   const input = asRecord(raw);
   if (!isFactoryExecutionTarget(input.executionTarget)) {
@@ -740,6 +754,12 @@ function parseItemPlacementOverride(raw: unknown, field = "override"): FactoryIt
       : {}),
     ...(input.pinnedHostLabel !== undefined
       ? { pinnedHostLabel: requireText(input.pinnedHostLabel, `${field}.pinnedHostLabel`, 256) }
+      : {}),
+    ...(input.takeoverFromInstanceId !== undefined
+      ? { takeoverFromInstanceId: requireText(input.takeoverFromInstanceId, `${field}.takeoverFromInstanceId`, 256) }
+      : {}),
+    ...(input.ignoreSoftAvailability !== undefined
+      ? { ignoreSoftAvailability: parseOverrideFlag(input.ignoreSoftAvailability, `${field}.ignoreSoftAvailability`) }
       : {}),
     ...(input.updatedAt !== undefined ? { updatedAt: parseFiniteNumber(input.updatedAt, `${field}.updatedAt`) } : {}),
   };
@@ -1286,6 +1306,9 @@ function parseIssueInputList(raw: unknown): FactoryDeliveryLoopIssueInput[] {
         : {}),
       ...(input.leaseGeneration !== undefined
         ? { leaseGeneration: parseNonNegInt(input.leaseGeneration, `${prefix}.leaseGeneration`) }
+        : {}),
+      ...(input.lastDispatchKey !== undefined
+        ? { lastDispatchKey: requireText(input.lastDispatchKey, `${prefix}.lastDispatchKey`, 128) }
         : {}),
       ...(input.placementBlockedReason !== undefined
         ? {
@@ -1999,6 +2022,7 @@ function applyPlannedActionToIssue(
     issue.executionLease?.generation ?? 0,
     acquiredLease?.generation ?? 0,
   ) || undefined;
+  const nextLastDispatchKey = dispatchMeta?.dispatchKey ?? issue.lastDispatchKey;
 
   const nextPlacementBlockedReason: FactoryPlacementBlockReason | undefined = extras?.placementBlocked
     ? extras.placementBlocked.reason
@@ -2027,12 +2051,13 @@ function applyPlannedActionToIssue(
     ? undefined
     : isWorktreeDispatch
       ? (dispatchMeta?.owningThreadId ?? nextLiveTask?.taskId ?? issue.owningThreadId)
-      : issue.owningThreadId;
+      // A read-only step can be the one that learns about a builder whose start reply was lost.
+      : issue.owningThreadId ?? dispatchMeta?.owningThreadId;
   const nextOwningWorktreePath = cleanedUpWorktree
     ? undefined
     : isWorktreeDispatch
       ? (dispatchMeta?.owningWorktreePath ?? issue.owningWorktreePath)
-      : issue.owningWorktreePath;
+      : issue.owningThreadId ? issue.owningWorktreePath : (dispatchMeta?.owningWorktreePath ?? issue.owningWorktreePath);
   const nextWorktreeCleanedUpAt = cleanedUpWorktree
     ? now
     : isWorktreeDispatch
@@ -2111,6 +2136,7 @@ function applyPlannedActionToIssue(
     || (nextExecutionLease !== issue.executionLease
       && JSON.stringify(nextExecutionLease) !== JSON.stringify(issue.executionLease))
     || nextLeaseGeneration !== issue.leaseGeneration
+    || nextLastDispatchKey !== issue.lastDispatchKey
     || nextPlacementBlockedReason !== issue.placementBlockedReason
     || nextPlacementBlockedDetail !== issue.placementBlockedDetail
     || (nextLastCompletedTask !== issue.lastCompletedTask
@@ -2175,6 +2201,7 @@ function applyPlannedActionToIssue(
     ...(issue.placementOverride !== undefined ? { placementOverride: issue.placementOverride } : {}),
     ...(nextExecutionLease ? { executionLease: nextExecutionLease } : {}),
     ...(nextLeaseGeneration !== undefined ? { leaseGeneration: nextLeaseGeneration } : {}),
+    ...(nextLastDispatchKey !== undefined ? { lastDispatchKey: nextLastDispatchKey } : {}),
     ...(nextPlacementBlockedReason !== undefined ? { placementBlockedReason: nextPlacementBlockedReason } : {}),
     ...(nextPlacementBlockedDetail !== undefined ? { placementBlockedDetail: nextPlacementBlockedDetail } : {}),
   };
@@ -3307,12 +3334,14 @@ export function createFactoryDeliveryLoopRuntime(
                 }
                 if (result && typeof result === "object") {
                   dispatchMeta = result;
+                  if (result.explanations?.length) planned.placementExplanations = result.explanations;
                   if (result.placed === false) {
                     placementBlocked = {
                       reason: result.blockReason ?? "no_eligible_host_with_capacity",
                       ...(result.blockDetail ? { detail: result.blockDetail } : {}),
                     };
                     planned.placementBlockedReason = placementBlocked.reason;
+                    if (result.heldBy) planned.placementHeldBy = result.heldBy;
                   } else {
                     dispatchSucceeded = true;
                   }
@@ -3343,6 +3372,8 @@ export function createFactoryDeliveryLoopRuntime(
                   && planned.recordedDisposition.subtasks
                   && planned.recordedDisposition.subtasks.length > 0
                   && ports.createSubtasks
+                  // Subtasks carry no author, so an outsider's text would become trusted work.
+                  && !isUntrustedExternalWorkItem(issue, config)
                 ) {
                   assertCurrentScope();
                   createdSubtasks = await ports.createSubtasks({
@@ -3581,11 +3612,13 @@ export function createFactoryDeliveryLoopRuntime(
       const placementItem = placement ? appliedByIssueId.get(placement.issueId) : undefined;
       const waitingItem = tick.actions.find((action) => action.state === "todo" && action.action === "hold");
       const hadDispatchPlan = tick.actions.some((action) => action.action.startsWith("dispatch_"));
+      const waitsForCapacity = placement?.placementBlockedReason === "no_eligible_host_with_capacity"
+        || placement?.placementBlockedReason === "hosts_not_accepting_work";
       const blockedBy: FactoryDeliveryLoopBlocker | undefined = placement
         ? {
-          check: placement.placementBlockedReason === "no_eligible_host_with_capacity" ? "capacity" : "harness",
+          check: waitsForCapacity ? "capacity" : "harness",
           detail: placementItem?.placementBlockedDetail ?? "No eligible Factory host can start this item.",
-          fix: placement.placementBlockedReason === "no_eligible_host_with_capacity" ? "retry_sync" : "reconnect",
+          fix: waitsForCapacity ? "retry_sync" : "reconnect",
         }
         : deferred ? {
           check: "capacity",

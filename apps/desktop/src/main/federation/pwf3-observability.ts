@@ -130,6 +130,16 @@ function peerIdentitySignature(remote?: {
   ].join("|");
 }
 
+/** Only the path kind and its quality. Addresses never reach telemetry. */
+function carrierSummary(link: { carrier: Session["carrier"]; path: Session["carrierPath"] }):
+Pick<FederationTelemetryPeerSummary, "pwf3Carrier" | "pwf3Path"> {
+  const { carrier, path } = link;
+  return {
+    pwf3Carrier: carrier,
+    ...(path && { pwf3Path: { kind: path.kind, ...(path.vpn && { vpn: true }), rttMs: path.rttMs, changes: path.changes } }),
+  };
+}
+
 const NOOP_FRAME_OBSERVER: FrameObserver = {
   selected: () => {},
   sent: () => {},
@@ -798,6 +808,7 @@ export class Pwf3ObservabilityHub {
       features: [...tracked.features],
       profiles: { ...tracked.profiles },
       zstdEnabled: tracked.zstdEnabled,
+      carrier: tracked.carrier,
     };
   }
 
@@ -810,6 +821,7 @@ export class Pwf3ObservabilityHub {
       features: [...tracked.features],
       profiles: { ...tracked.profiles },
       zstdEnabled: tracked.zstdEnabled,
+      carrier: tracked.carrier,
     }));
   }
 
@@ -878,6 +890,7 @@ export class Pwf3ObservabilityHub {
               zstdEnabled: pwf3.zstdEnabled,
               pwf3Features: [...pwf3.features],
               pwf3Profiles: { ...pwf3.profiles },
+              ...carrierSummary(pwf3),
             }
           : (protocol === "pwf3" || protocol === "legacy") && peer.lastConnectedAt !== undefined
             ? { connectedAt: peer.lastConnectedAt }
@@ -902,6 +915,7 @@ export class Pwf3ObservabilityHub {
         zstdEnabled: pwf3.zstdEnabled,
         pwf3Features: [...pwf3.features],
         pwf3Profiles: { ...pwf3.profiles },
+        ...carrierSummary(pwf3),
         ...(compression ? { compression } : {}),
       });
     }

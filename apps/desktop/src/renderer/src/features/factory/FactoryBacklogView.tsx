@@ -23,6 +23,7 @@ import {
   type FactoryItemPlacementOverride,
   type FactoryTrackerKind,
 } from "@pwragent/shared/factory-delivery-loop";
+import { isUntrustedExternalWorkItem } from "@pwragent/shared/factory-external-work";
 import type { FactoryAutopilotProjectSnapshot } from "@pwragent/shared/factory-autopilot";
 import type { FactoryFederationRepositoryPolicySummary } from "@pwragent/shared/factory-refinery";
 import {
@@ -94,7 +95,10 @@ import {
   type ProjectDeliveryLoopMeta,
 } from "./factory-backlog-aggregation";
 import {
+  BacklogBlockActions,
   BacklogBlockedReason,
+  BacklogPlacementExplanation,
+  backlogBlockRemedy,
   BacklogPlacementSelect,
   DeliveryLoopCapacityStrip,
   HostPill,
@@ -1733,15 +1737,25 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                 const rowPlacementUiHosts = rowPlacementMeta?.hosts ?? EMPTY_PLACEMENT_HOSTS;
                 const rowOnlineContainedCount = rowPlacementMeta?.onlineContainedCount ?? 0;
                 const rowProjectPlacementTarget = rowPlacementMeta?.projectPlacementTarget ?? "any";
-                const isExternalIssue = Boolean(row.issue?.isExternalContributor || row.issue?.pr?.isCrossRepository);
+                const isExternalIssue = Boolean(row.issue && isUntrustedExternalWorkItem(row.issue, rowSnapshot?.config ?? {}));
                 const lockedToOutpost = Boolean(
-                  row.issue && issueRequiresLockedOutpost(row.issue, rowSnapshot?.config.placement),
+                  row.issue && issueRequiresLockedOutpost(row.issue, rowSnapshot?.config),
                 );
                 const rowBlockDisplay = row.issue?.placementBlockedReason
                   ? formatPlacementBlockDisplay(row.issue.placementBlockedReason, row.issue.placementBlockedDetail)
                   : (lockedToOutpost && rowPlacementUiHosts.length > 0 && rowOnlineContainedCount === 0
                     ? formatPlacementBlockDisplay("external_pr_requires_contained_outpost")
                     : undefined);
+                const rowTickAction = row.issue && !dispatched
+                  ? rowSnapshot?.lastTick?.actions.find((action) => action.issueId === row.issue!.id)
+                  : undefined;
+                const rowBlockRemedy = row.issue && onDeliveryLoopCommand && !ownerHold
+                  ? backlogBlockRemedy({
+                    issue: row.issue,
+                    heldBy: rowTickAction?.placementHeldBy,
+                    hosts: rowSnapshot?.placementHosts,
+                  })
+                  : undefined;
                 const lockedTooltip = lockedToOutpost
                   ? "External contributor · project requires a Contained Outpost"
                   : undefined;
@@ -1801,6 +1815,20 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                       </div>
                       {rowBlockDisplay ? (
                         <BacklogBlockedReason rowId={row.id}>{rowBlockDisplay.message}</BacklogBlockedReason>
+                      ) : null}
+                      {row.issue && rowSnapshot && rowBlockRemedy ? (
+                        <BacklogBlockActions
+                          key={rowBlockRemedy.kind === "take_over" ? rowBlockRemedy.instanceId : rowBlockRemedy.kind}
+                          rowTitle={row.title}
+                          remedy={rowBlockRemedy}
+                          override={row.issue.placementOverride}
+                          projectPlacement={rowSnapshot.config.placement}
+                          disabled={deliveryLoopBusy}
+                          onChange={(next) => handleSetItemPlacement(rowSnapshot.projectKey, row.issue!.id, next)}
+                        />
+                      ) : null}
+                      {rowTickAction?.placementExplanations?.length ? (
+                        <BacklogPlacementExplanation explanations={rowTickAction.placementExplanations} />
                       ) : null}
                     </div>
                     <div className="factory-brow__who" data-testid="factory-backlog-who-acts">
@@ -2184,7 +2212,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                               ) : null}
                               {blockDisplay ? (
                                 <>
-                                  {issue.isExternalContributor || issue.pr?.isCrossRepository
+                                  {isUntrustedExternalWorkItem(issue, activeLoopSnapshot.config)
                                     ? <PlacementBadge kind="external" />
                                     : null}
                                   <PlacementBadge kind="blocked" targetLabel={blockDisplay.targetLabel} />

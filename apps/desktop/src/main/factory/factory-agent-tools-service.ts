@@ -22,6 +22,8 @@ import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { FactoryPolicy, FactoryPrMergeableState, FactoryRun } from "@pwragent/shared/factory-autopilot";
+import type { FactoryFleetSnapshot } from "@pwragent/shared/factory-fleet";
+import type { FactoryLocalItem } from "@pwragent/shared/factory-workflow";
 import { sensitiveKind, type FactoryRiskAssessment, type LandingRisk } from "@pwragent/shared/factory-landing-risk";
 import {
   classifyFactoryQueueBucket,
@@ -39,6 +41,7 @@ import {
   type FactoryQueueDecision,
   type FactoryQueueInput,
 } from "@pwragent/shared/factory-proof";
+import { FACTORY_PROJECT_PAGE_LIMIT } from "@pwragent/shared/factory-projection";
 import type {
   FactoryLinkedThreadSummary,
   FactoryProjectOption,
@@ -70,6 +73,7 @@ import type { PwrAgentFactoryHandler } from "../agent-tools/pwragent-factory-age
 import { FACTORY_PR_PRESET } from "../openai-decisions/factory-pr-assessment";
 import { openFindingCount } from "../pr-status/pr-review-offer-coordinator";
 import { factoryChangePaths, type GithubPrLiveSnapshot } from "./factory-autopilot-live-pr";
+import { factoryFleetAgentView } from "./factory-fleet-agent-view";
 import { createFactoryRiskAssessor, type FactoryRiskPorts } from "./factory-risk-assessment";
 import type { ConditionalMergeCoordinator } from "./factory-conditional-merge-coordinator";
 import { selectFactoryReviewTarget, type FactoryReviewTarget } from "./factory-review-target";
@@ -85,7 +89,7 @@ import {
   type ReviewDiffReaderPorts,
 } from "./factory-review-staleness";
 
-const MAX_LISTED_PRS = 30;
+const MAX_LISTED_PRS = 50;
 const MAX_LISTED_TODOS = 30;
 
 export interface FactoryDispatchThreadResult {
@@ -384,6 +388,8 @@ export async function handleFactoryProjectSetup(
     workflowId: preset.id,
     openPrAuthority: args.openPrAuthority ?? previous?.openPrAuthority,
     ...(automation ? { automation } : {}),
+    // Keep the operator's approval. A changed model or account drops it below; an Agent cannot supply one.
+    ...(previous?.decisionCalls ? { decisionCalls: previous.decisionCalls } : {}),
     ...(args.steps ? { override: { basedOnRevision: preset.revision, steps: normalizeWorkflowSteps(args.steps) } } : {}),
   };
   const proposed = projectSetupSnapshot(projectKey, environment, project, {
@@ -406,6 +412,7 @@ export interface FactoryAgentToolsDeps extends FactoryRiskPorts {
   assessRisk?: ReturnType<typeof createFactoryRiskAssessor>;
   projectSetup?: FactoryProjectSetupPorts;
   listProjects: () => Promise<FactoryProjectOption[]>;
+  readLocalItems?: (projectKey: string) => Promise<FactoryLocalItem[]>;
   readProject: (request: FactoryProjectReadRequest) => Promise<FactoryProjectProjection>;
   readFocus: () => { focus: OperatorFocusSnapshot; receivedAt: number } | undefined;
   sendUiCommand: (command: FactoryUiCommandInput) => Promise<PwrAgentFactoryResponse<FocusFactoryItemToolData> | undefined>;
@@ -419,6 +426,8 @@ export interface FactoryAgentToolsDeps extends FactoryRiskPorts {
     | Pick<FactoryAutopilotGuardState, "handsOff" | "mergeHeld" | "forgeAutomationPaused">;
   listProjectTodos?: (projectKey: string, repositoryKey?: string) => Promise<ThreadTodo[]>;
   listAutopilotRuns?: (projectKey: string) => FactoryRun[];
+  /** The machines of one repository: who coordinates, who accepts work and what holds the rest. */
+  readFleet?: (repositoryKey: string) => Promise<FactoryFleetSnapshot>;
   readGithubCompare?: (params: {
     repository: string;
     reviewedHeadSha: string;
@@ -1045,7 +1054,7 @@ export function createFactoryAgentToolsHandler(
       tracked: project.tracked ?? !project.requiresRegistration,
     }));
 
-    if (!active || !active.origin) {
+    if (!active) {
       return {
         ok: true,
         data: {
@@ -1056,17 +1065,27 @@ export function createFactoryAgentToolsHandler(
     }
 
     const limit = Math.min(args.limit ?? MAX_LISTED_PRS, MAX_LISTED_PRS);
-    const [projection, policy, todos] = await Promise.all([
-      deps.readProject({
+    const fleetKey = args.includeFleet ? active.repositoryKey : undefined;
+    const [projection, policy, todos, fleet, locals] = await Promise.all([
+      active.origin ? deps.readProject({
         projectKey: active.key,
         repository: active.origin.repository,
-        limit,
+        // The tool also lists pinned PRs outside the bounded inventory page.
+        limit: Math.min(limit, FACTORY_PROJECT_PAGE_LIMIT),
         refresh: Boolean(args.refresh),
-      }),
+      }) : { pullRequests: [], truncated: false },
       deps.readPolicy(active.key),
       (args.includeTodos !== false || args.includeBacklog !== false) && deps.listProjectTodos
         ? deps.listProjectTodos(active.key, active.repositoryKey).catch(() => [])
         : Promise.resolve([]),
+      // The machine view is extra. A failed read must not hide the board.
+      fleetKey && deps.readFleet
+        ? deps.readFleet(fleetKey).then(
+          (snapshot) => factoryFleetAgentView(snapshot, fleetKey, now),
+          () => ({ error: "The machines of this project could not be read." }),
+        )
+        : Promise.resolve(undefined),
+      deps.readLocalItems?.(active.key),
     ]);
     const runs = deps.listAutopilotRuns ? deps.listAutopilotRuns(active.key) : [];
     const runByPr = new Map<number, FactoryRun>();
@@ -1085,7 +1104,8 @@ export function createFactoryAgentToolsHandler(
     };
     const queueReadyToLand: Array<Record<string, unknown>> = [];
     const queueNeedsYou: Array<{
-      number: number; title: string; url: string; draft: boolean; headSha?: string; tag: string; reason: string;
+      number?: number; title: string; url?: string; draft?: boolean; headSha?: string; tag: string; reason: string;
+      threadRef?: string;
       priority: number; updatedAt: number; isBot: boolean; hasOwningThread: boolean;
     }> = [];
     let queueBackgroundCount = 0;
@@ -1224,7 +1244,30 @@ export function createFactoryAgentToolsHandler(
       }
     }
 
+    const prePr: Array<Record<string, unknown>> = [];
+    for (const item of locals?.slice(0, limit) ?? []) {
+      const { disposition } = item;
+      const summary = {
+        key: item.key, threadRef: item.threadRef, title: item.title, branch: item.branch,
+        headSha: item.headOid, reason: disposition.reasonLine, agentRunning: item.agentRunning,
+      };
+      const needsYou = disposition.lane === "needs_you";
+      lanes[needsYou ? "Needs you" : item.agentRunning ? "Agents working" : "Waiting"]!.push(summary);
+      if (!needsYou) {
+        prePr.push(summary);
+        continue;
+      }
+      const blocked = disposition.pillKind === "blocked";
+      if (blocked) queueBlockedCount += 1;
+      else queueNeedsReviewCount += 1;
+      queueNeedsYou.push({
+        ...summary, tag: blocked ? "blocked" : "needs_review", priority: disposition.reasonRank,
+        updatedAt: item.lastActivityAt, isBot: false, hasOwningThread: true,
+      });
+    }
+
     const queue = {
+      prePr,
       readyToLand: queueReadyToLand,
       needsYou: queueNeedsYou.sort(compareFactoryNeedsPriority),
       backgroundCount: queueBackgroundCount,
@@ -1276,11 +1319,13 @@ export function createFactoryAgentToolsHandler(
           alwaysHumanPaths: policy.seats.alwaysHuman,
         },
         pullRequestCount: projection.pullRequests.length,
-        truncated: projection.truncated,
+        truncated: projection.truncated || projection.pullRequests.length > limit || (locals?.length ?? 0) > limit,
+        localItemCount: locals?.length ?? 0,
         queue,
         lanes,
         ...(decisionTodos !== undefined ? { todos: decisionTodos } : {}),
         ...(backlogTodos !== undefined ? { backlog: backlogTodos } : {}),
+        ...(fleet ? { fleet } : {}),
         focus: focus?.view === "factory" ? focus.factory : undefined,
       },
     };

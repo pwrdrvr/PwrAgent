@@ -7,6 +7,8 @@ import type {
   FactoryLeaseReclaimEntry,
   FactoryLeaseReclaimResult,
   FactoryPlacementBlockReason,
+  FactoryPlacementExplanation,
+  FactoryPlacementHolder,
   FactoryPlacementHostSummary,
   FactoryPlacementPolicy,
 } from "./factory-placement";
@@ -15,6 +17,7 @@ export {
   DEFAULT_FACTORY_STAGE_WIP_CAPS,
   FACTORY_EXECUTION_TARGET_ISOLATION_RANK,
   FACTORY_EXECUTION_TARGETS,
+  FACTORY_PEER_REACH_STATES,
   FACTORY_PLACEMENT_BLOCK_REASONS,
   FACTORY_WIP_STAGES,
   isFactoryExecutionTarget,
@@ -24,11 +27,15 @@ export {
   type FactoryDeliveryLoopWipStage,
   type FactoryExecutionLease,
   type FactoryExecutionTarget,
+  type FactoryHostResources,
   type FactoryItemPlacementOverride,
   type FactoryLeaseReclaimDisposition,
   type FactoryLeaseReclaimEntry,
   type FactoryLeaseReclaimResult,
+  type FactoryPeerReachState,
   type FactoryPlacementBlockReason,
+  type FactoryPlacementExplanation,
+  type FactoryPlacementHolder,
   type FactoryPlacementHostSummary,
   type FactoryPlacementPolicy,
 } from "./factory-placement";
@@ -665,6 +672,8 @@ export interface FactoryDeliveryLoopIssueInput {
   executionLease?: FactoryExecutionLease;
   /** Highest monotonically issued lease generation for this work item (preserved across reclaims). */
   leaseGeneration?: number;
+  /** Key of the newest remote dispatch whose thread this item has recorded. */
+  lastDispatchKey?: string;
   /** Fail-closed placement block reason when dispatch is waiting on isolation/capacity/Refinery. */
   placementBlockedReason?: FactoryPlacementBlockReason;
   /** Human-readable explanation when placement blocked dispatch. */
@@ -722,6 +731,10 @@ export interface FactoryDeliveryLoopPlannedAction {
   };
   /** Non-empty when placement failed closed (e.g. no Contained Outpost available). */
   placementBlockedReason?: FactoryPlacementBlockReason;
+  /** Why each machine was or was not chosen when this action was dispatched. */
+  placementExplanations?: FactoryPlacementExplanation[];
+  /** The machine this action waits for. An operator can take the item over from it. */
+  placementHeldBy?: FactoryPlacementHolder;
   disarmAutoMerge: boolean;
   autoMergeDisarmed?: FactoryDeliveryLoopAutoMergeDisarm;
   /** Non-empty when a running turn must be interrupted (and optionally its terminal worktree cleaned up). */

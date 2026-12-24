@@ -129,8 +129,12 @@ export function ScriptEditor({ detail, api, actor, owner, sdk, policy, setBusy, 
     try {
       if (action === "Discard") {
         setDirty(false);
-        if (!detail) open();
-        else {
+        if (!detail || !item) open();
+        else if (stale) {
+          // This revision lost the race, so editing it again could only conflict. Open the compared one.
+          // An exact revision stays readable if the script is retired meanwhile.
+          open(publication(head?.op === "get" ? head.item : item), true);
+        } else {
           setEditing(false);
           setForm(fields(detail));
           setConflict(undefined);
@@ -194,6 +198,7 @@ export function ScriptEditor({ detail, api, actor, owner, sdk, policy, setBusy, 
       {notice && <p role="status">{notice}</p>}
       {error && <p role="alert">{error}</p>}
       {stale && !item && <p>Choose a different slug or scope to publish this draft.</p>}
+      {stale && head?.op === "error" && <p role="alert">Could not read a current version to compare. The script may be retired.</p>}
       {stale && head?.op === "get" && <details open><summary>Compare current v{head.item.version} with this draft</summary>
         <Comparison from={fields(head)} to={form} /><p>Keep editing or discard this draft to reopen the current version.</p>
       </details>}

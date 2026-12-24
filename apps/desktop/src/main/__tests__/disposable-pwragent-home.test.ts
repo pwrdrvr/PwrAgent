@@ -43,6 +43,7 @@ const GUARDED_ENV_VARS = [
   PWRAGENT_HOME_ENV,
   "XDG_CONFIG_HOME",
   "XDG_STATE_HOME",
+  "CODEX_HOME",
 ];
 
 type ConfiguredProject = {
@@ -86,7 +87,7 @@ describe("disposable PWRAGENT_HOME", () => {
     },
   );
 
-  it.each(["XDG_CONFIG_HOME", "XDG_STATE_HOME"])(
+  it.each(["XDG_CONFIG_HOME", "XDG_STATE_HOME", "CODEX_HOME"])(
     "points this worker's %s at a disposable directory",
     (variable) => {
       expect(isDisposable(process.env[variable] ?? "")).toBe(true);

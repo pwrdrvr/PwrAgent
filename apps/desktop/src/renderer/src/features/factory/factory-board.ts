@@ -358,9 +358,11 @@ export function factoryRows(
     }
   }
 
+  const terminal = new Set(project?.terminalPullRequestNumbers);
   const linked = local?.linked;
   const inventory = new Map(project?.pullRequests.map((pr) => [pr.number, pr]));
   for (const [number, detail] of evidence) {
+    if (terminal.has(number) && detail.pullRequest.lifecycle === "open") continue;
     if (!inventory.has(number) || detail.pullRequest.lifecycle !== "open") inventory.set(number, detail.pullRequest);
   }
   const published = linked && (inventory.get(linked.pullRequest.number) ?? linked.pullRequest);
@@ -390,6 +392,8 @@ export function factoryRows(
   // still needs attention, is actively working, or was reverted after merge.
   for (const run of runs) {
     if (attachedRunIds.has(run.id)) continue;
+    if (run.prNumber !== undefined && terminal.has(run.prNumber)
+      && !run.postMerge?.revertCommitOid && run.blockerKind !== "reverted") continue;
     const isOrphanedPrRun = run.prNumber !== undefined;
     const mustSurfaceOrphan = run.status === "needs_you"
       || run.status === "active"

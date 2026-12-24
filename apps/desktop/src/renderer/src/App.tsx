@@ -9,6 +9,7 @@ import { type AddRemoteThreadPinResponse } from "@pwragent/shared/contracts/navi
 import { FederationShutdownNotices } from "./features/notifications/FederationShutdownNotices";
 import { AgentThreadRenameNotice } from "./features/notifications/AgentThreadRenameNotice";
 import { CloudflareSignInNotice, CLOUDFLARE_SIGN_IN_NOTICE_ID } from "./features/notifications/CloudflareSignInNotice";
+import { CloudflareTokenExpiryNotice, CLOUDFLARE_TOKEN_EXPIRY_NOTICE_ID } from "./features/notifications/CloudflareTokenExpiryNotice";
 import { CodexAuthProfileLoginDialog } from "./features/settings/CodexAuthProfileSelect";
 import { notifyDelegationsFocus } from "./components/personas/ThreadDelegations";
 import { FactoryReturnBar } from "./features/settings/FactoryReturnBar";
@@ -374,6 +375,7 @@ import {
   HEAP_SNAPSHOT_SECRET_WARNING,
 } from "../../shared/heap-snapshot";
 import { useHotCpuProfileNotices } from "./features/notifications/useHotCpuProfileNotices";
+import { useMainProcessErrorNotices } from "./features/notifications/main-process-error-notice";
 import type { BundledGitLfsAdvisoryEvent } from "../../shared/bundled-git-lfs";
 import {
   githubPrAccessTargetKey,
@@ -699,6 +701,7 @@ function buildAllMachinesSidebarExtras(
     allMachinesAttentionReactionFacets: allMachinesNav.attentionReactionFacets,
     allMachinesLensReactionFacets: allMachinesNav.lensReactionFacets,
     allMachinesFilterMatches: allMachinesNav.filterMatches,
+    allMachinesThreadParents: allMachinesNav.threadParents,
     allMachinesPartialCounts: allMachinesNav.hasPartialCounts,
     allMachinesFilterCardNote: allMachinesNav.filterCardNote,
     machineFilter: allMachinesNav.machineFilter,
@@ -980,6 +983,12 @@ function useDesktopComposerFocus(params: {
   const parkJumpFocus = (): void => {
     mainRef.current?.focus({ preventScroll: true });
   };
+  const handleReceiptComposerFocus = useEventCallback(() => {
+    const origin = mainRef.current;
+    if (mainView !== "thread" || !selectedItemKey || !origin) return;
+    parkJumpFocus();
+    requestComposerFocus(selectedItemKey, origin);
+  });
   const requestJumpComposerFocus = (thread: NavigationThreadSummary): void => {
     const origin = mainRef.current;
     if (!origin || document.activeElement !== origin) return;
@@ -1010,6 +1019,7 @@ function useDesktopComposerFocus(params: {
     requestComposerFocus,
     handleComposerFocusRequestHandled,
     handleSidebarComposerFocus,
+    handleReceiptComposerFocus,
     parkJumpFocus,
     requestJumpComposerFocus,
   };
@@ -1268,6 +1278,7 @@ function DesktopAppShell(props: {
     handleEditEnvironments,
     syncFederationShutdownNotice,
     syncCloudflareSignInNotice,
+    syncCloudflareTokenExpiryNotice, openFederationSettings,
     syncMessagingErrorNotice,
     agentUpdateNotices,
     syncCodexVersionNotice,
@@ -1467,6 +1478,13 @@ function DesktopAppShell(props: {
       else dispatchAppNotice({ type: "dismiss", id: CLOUDFLARE_SIGN_IN_NOTICE_ID });
     }, [showAppNotice]);
 
+    const syncCloudflareTokenExpiryNotice = useCallback((notice: AppNoticeToastNotice | undefined): void => {
+      if (notice) showAppNotice(notice);
+      else dispatchAppNotice({ type: "dismiss", id: CLOUDFLARE_TOKEN_EXPIRY_NOTICE_ID });
+    }, [showAppNotice]);
+
+    const openFederationSettings = useCallback(() => openSettingsSection("federation", "connect"), [openSettingsSection]);
+
     const syncMessagingErrorNotice = useCallback((
       platform: MessagingChannelKind,
       notice: AppNoticeToastNotice | undefined,
@@ -1619,6 +1637,7 @@ function DesktopAppShell(props: {
     }, [desktopApi, showPrAutoDispatchBudgetNotice]);
 
     useHotCpuProfileNotices(desktopApi, dispatchAppNotice);
+    useMainProcessErrorNotices(desktopApi, dispatchAppNotice);
 
     // On-demand heap snapshots. The capture (and its countdown) run in main, so
     // the result can land here even if Settings was closed to stage the scenario.
@@ -2217,6 +2236,7 @@ function DesktopAppShell(props: {
       handleEditEnvironments,
       syncFederationShutdownNotice,
       syncCloudflareSignInNotice,
+      syncCloudflareTokenExpiryNotice, openFederationSettings,
       syncMessagingErrorNotice,
       agentUpdateNotices: {
         desktopApi,
@@ -4362,6 +4382,7 @@ function DesktopAppShell(props: {
     requestComposerFocus,
     handleComposerFocusRequestHandled,
     handleSidebarComposerFocus,
+    handleReceiptComposerFocus,
     parkJumpFocus,
     requestJumpComposerFocus,
   } = useDesktopComposerFocus({
@@ -4741,6 +4762,8 @@ function DesktopAppShell(props: {
         onOpenMcpImport: () => openSettingsSection("plugins", "import"),
         decisionSettings: props.settings,
         onOpenDecisionSettings: (focus?: string) => openSettingsSection("models", focus),
+        onOpenSetupSettings: openSettingsSection,
+        onFocusComposer: handleReceiptComposerFocus,
         onOpenResearchSettings: () => openSettingsSection("experimental"),
         onRevealSelectedThreadInList: revealSelectedThreadInList,
         onRevealSelectedProjectInList: revealSelectedProjectInList,
@@ -5615,6 +5638,11 @@ function DesktopAppShell(props: {
           />
           {!windowFederationTarget ? (
             <>
+              <CloudflareTokenExpiryNotice
+                health={liveFederationHealth}
+                onNoticeChanged={syncCloudflareTokenExpiryNotice}
+                onOpenSettings={openFederationSettings}
+              />
               <MessagingErrorNotices
                 desktopApi={desktopApi}
                 onNoticeChanged={syncMessagingErrorNotice}

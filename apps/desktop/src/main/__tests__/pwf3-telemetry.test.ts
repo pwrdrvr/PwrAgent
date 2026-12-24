@@ -12,9 +12,8 @@ import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { fields, type FrameObserver, Session } from "@pwragent/federation/pwf3-transport/session";
 import { encodeWireError, Pwf3Codec, type Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import { WireErrorCode, type DetCbor } from "@pwragent/shared/contracts/pwf3";
-import { EnvelopeLink } from "../federation/pwf3-envelope";
 import {
-  observePwf3Session, recordEnvelopeMethod, resetPwf3Telemetry,
+  observePwf3Session, resetPwf3Telemetry,
   selectPwf3Method, snapshotPwf3Telemetry,
 } from "../federation/pwf3-telemetry";
 
@@ -23,42 +22,33 @@ afterEach(resetPwf3Telemetry);
 const route = { destination: "owner", path: ["viewer"], effectiveScopeMask: 1n };
 const directory = tuple(Pwf3CollectionId.PEER_DIRECTORY, tuple("visible"));
 
-const envelope = { kind: "request" as const, id: "secret-id", protocolVersion: 1, sourceInstanceId: "secret-source",
-  targetInstanceId: "secret-target", createdAt: 1, method: "backend.startThread", params: { title: "secret-title" } };
-
-it("counts dispatched RPCs and matches the codec's serialized frames without counting cancelled writes", async () => {
+it("counts dispatched native RPCs and matches the codec's serialized frames", () => {
   const controller = new AbortController();
   const bytes: number[] = [];
-  let id = 0;
   let observer: FrameObserver;
   const session = {
     peer: "secret-target", sessionBindingId: Buffer.alloc(32), signal: controller.signal,
-    profiles: new Map([[1, 1], [4, 1], [10, 1], [11, 1], [12, 1]]), allocateRpcId: () => ++id,
+    profiles: new Map([[1, 1], [4, 1], [10, 1], [11, 1], [12, 1]]), allocateRpcId: () => 1,
     close: () => controller.abort(),
     observeFrames(value: FrameObserver) { observer = value; },
-    request(streamId: number, method: string, budget: number, params: DetCbor, _signal: AbortSignal, via?: typeof route) {
+    request(streamId: number, method: string, budget: number, params: DetCbor, _signal: AbortSignal, via?: typeof route,
+      _written?: (sent: boolean) => void) {
       observer.selected(method, !!via);
       const frame = { lane: 2, streamId, frameType: 1, flags: 0, payload: fields(method, budget, params) } as const;
       const wire = Pwf3Codec.encode(frame);
       if (!wire.ok) throw new Error("Expected valid frame");
       bytes.push(wire.value.length);
       observer.sent(frame.lane, frame.frameType, wire.value.length, method);
-      if (frame.streamId === 1) queueMicrotask(() => {
-        void link.handle({ ...frame, frameType: 2, payload: fields(true) }, controller.signal);
-      });
     },
   } as unknown as Session;
   observePwf3Session(session);
-  const link = new EnvelopeLink(session, [], { onEnvelope: vi.fn() });
-  link.client.sendEnvelope(envelope, { beforeWrite: () => undefined });
-  await link.client.sendEnvelopeWithBackpressure!(envelope);
-  await link.client.sendEnvelopeWithBackpressure!({ ...envelope, method: "backend.readThread" });
+  session.request(1, "domain.read", 10, directory, controller.signal);
+  session.request(2, "command.dispatch", 10, directory, controller.signal);
   expect(snapshotPwf3Telemetry()).toMatchObject({
     profiles: { "1/1": 1, "4/1": 1, "10/1": 1, "11/1": 1, "12/1": 1 },
-    selections: { "pwf3_ws/direct/federation.envelope": 1, "pwf3_ws/direct/backend.readThread": 1 },
-    innerMethods: { "sent/direct/backend.startThread": 1, "sent/direct/backend.readThread": 1 },
-    emissions: { "federation.envelope": 1, "backend.readThread": 1 },
-    sentBytes: { "federation.envelope": bytes[0], "backend.readThread": bytes[1] },
+    selections: { "pwf3_ws/direct/domain.read": 1, "pwf3_ws/direct/command.dispatch": 1 },
+    emissions: { "domain.read": 1, "command.dispatch": 1 },
+    sentBytes: { "domain.read": bytes[0], "command.dispatch": bytes[1] },
   });
   resetPwf3Telemetry();
   session.request(3, "collection.read", 10, directory, controller.signal, route);
@@ -68,21 +58,18 @@ it("counts dispatched RPCs and matches the codec's serialized frames without cou
 });
 
 it("bounds hostile labels and keeps user content out of snapshots", () => {
-  const session = { peer: "secret-hop" } as Session;
   for (let i = 0; i < 1000; i++) {
     const method = "secret-" + i;
-    recordEnvelopeMethod(session, { ...envelope, method }, "sent");
     selectPwf3Method(method, "routed", "pwf3_ws");
   }
   selectPwf3Method("lane4", "direct", "legacy", "upgrade_required");
   const snapshot = snapshotPwf3Telemetry();
-  expect(snapshot.innerMethods).toEqual({ "sent/routed/other": 1000 });
   expect(snapshot.selections).toEqual({ "pwf3_ws/routed/other": 1000, "legacy/direct/lane4": 1 });
   expect(snapshot.fallbacks).toEqual({ upgrade_required: 1 });
   expect(JSON.stringify(snapshot)).not.toContain("secret");
   resetPwf3Telemetry();
-  expect(snapshotPwf3Telemetry().innerMethods).toEqual({});
-  expect(snapshot.innerMethods["sent/routed/other"]).toBe(1000);
+  expect(snapshotPwf3Telemetry().selections).toEqual({});
+  expect(snapshot.selections["pwf3_ws/routed/other"]).toBe(1000);
 });
 
 it("counts successful Lane 4 and Lane 5 writes and excludes rejected writes", async () => {
@@ -99,22 +86,6 @@ it("counts successful Lane 4 and Lane 5 writes and excludes rejected writes", as
   await expect(interrupted).rejects.toThrow("interrupted");
   expect(snapshotPwf3Telemetry().sentBytes).toEqual({ lane4: 64, lane5: 64 });
   expect(snapshotPwf3Telemetry().emissions).toEqual({ lane4: 1, lane5: 1 });
-});
-
-it("distinguishes a first-hop relay from a local delivery before the router increments hopCount", () => {
-  const session = { peer: envelope.sourceInstanceId, sessionBindingId: Buffer.alloc(32),
-    signal: new AbortController().signal } as Session;
-  const link = new EnvelopeLink(session, [], { onEnvelope: vi.fn() }, undefined, "secret-local");
-  link.client.startReceiving!();
-  link.deliver(envelope, 100);
-  link.deliver({ ...envelope, targetInstanceId: "secret-local" }, 100);
-  link.deliver({ ...envelope, targetInstanceId: undefined }, 100);
-  const snapshot = snapshotPwf3Telemetry();
-  expect(snapshot.innerMethods).toEqual({
-    "received/direct/backend.startThread": 2,
-    "received/routed/backend.startThread": 1,
-  });
-  expect(JSON.stringify(snapshot)).not.toContain("secret");
 });
 
 function identity(id: string) {
@@ -229,16 +200,15 @@ function observe() {
   return { frames, session };
 }
 
-it("accounts for bulk frames independently of embedded federation traffic", () => {
+it("accounts for raw Lane 5 bulk frames without legacy compatibility counters", () => {
   const { frames } = observe();
   for (const [type, bytes] of [[1, 64], [2, 512], [2, 128], [4, 24]] as const) {
     frames.sent(5, type, bytes);
     frames.received(5, 3, 24);
   }
-  expect(snapshotPwf3Telemetry()).toMatchObject({
+  const snapshot = snapshotPwf3Telemetry();
+  expect(snapshot).toMatchObject({
     emissions: { lane5: 1 }, sentBytes: { lane5: 728 }, receivedBytes: { lane5: 96 },
   });
-  const { emissions, innerMethods } = snapshotPwf3Telemetry();
-  expect(emissions).toEqual({ lane5: 1 });
-  expect(innerMethods).toEqual({});
+  expect(snapshot.emissions).toEqual({ lane5: 1 });
 });

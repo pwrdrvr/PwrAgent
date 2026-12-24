@@ -166,6 +166,23 @@ describe("Federation activity surfaces", () => {
     expect(screen.queryByText(/incoming tunnels or proxies may appear as the remote/)).not.toBeInTheDocument();
   });
 
+  it("names the route of a session that left its first socket, not the socket", () => {
+    const health = fixture().health;
+    health.activeConnections = [
+      { peerId: "mini", direction: "outgoing", endpoint: "pwrdrvr-connect://gateway", protocol: "pwf3",
+        path: { kind: "direct-wan", rttMs: 24.4 } },
+      { peerId: "laptop", direction: "incoming", protocol: "pwf3", path: { kind: "connect-relay" } },
+      { peerId: "dev", direction: "incoming", protocol: "pwf3", path: { kind: "direct-lan", rttMs: 0.04 } },
+    ];
+    render(<FederationConnections health={health} />);
+    expect(screen.getAllByRole("listitem").map((row) => row.textContent)).toEqual([
+      "miniDirect WANPWF3Outgoing · PwrDrvr Connect · 24 ms",
+      "laptopRelay TCPPWF3Incoming · PwrDrvr Connect",
+      "devDirect LANPWF3Incoming · Native QUIC · <1 ms",
+    ]);
+    expect(screen.queryByText(/Socket addresses show this hop/)).not.toBeInTheDocument();
+  });
+
   it("folds the Activity window's connection list behind a count so it cannot push the charts down", () => {
     const health = fixture().health;
     health.role = "gateway";
@@ -519,20 +536,26 @@ describe("Activity report controls", () => {
     const sky = await openSky();
     const buttons = within(sky).getAllByRole("button");
     expect(buttons.map((button) => button.getAttribute("aria-label") ?? button.textContent?.replace("↗", "").trim())).toEqual([
-      "Open Laptop LAN on the Star Map",
-      "Open Travel laptop CF on the Star Map",
+      "Open Laptop Direct LAN on the Star Map",
+      "Open Travel laptop Cloudflare on the Star Map",
       "Open the Star Map",
     ]);
     // The transport is in the name, not on the face; the chip list it replaced is gone.
     expect(buttons.slice(0, 2).map((button) => button.textContent?.trim())).toEqual(["Laptop", "Travel laptop"]);
     // An offline instance is no body on the sky, as the Profiles menu leaves it
-    // out; the caption counts it and the machine chips name it as offline.
+    // out; the caption counts it and the last machine chip names it.
     expect(within(sky).queryByRole("button", { name: /Build VM/ })).not.toBeInTheDocument();
     const machineChips = screen.getByRole("group", { name: "Machines" });
-    expect(within(machineChips).getByText("Build VM").closest(".federation-sky__chip")).toHaveClass("is-offline");
+    expect([...machineChips.children].map((chip) => chip.textContent)).toEqual([
+      "LaptopDirect LAN", "Travel laptopCloudflare", "+1 offline",
+    ]);
+    const away = within(machineChips).getByRole("button", { name: "+1 offline; open the Star Map" });
+    fireEvent.mouseEnter(away);
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("Build VM");
+    fireEvent.mouseLeave(away);
     expect(sky.querySelector(".federation-sky__label")).toHaveTextContent(/^4 machines · 3 online · 1 offline$/);
     expect(screen.queryByRole("list", { name: "Federation instances" })).not.toBeInTheDocument();
-    fireEvent.click(within(sky).getByRole("button", { name: "Open Travel laptop CF on the Star Map" }));
+    fireEvent.click(within(sky).getByRole("button", { name: "Open Travel laptop Cloudflare on the Star Map" }));
     await waitFor(() => expect(openStarMapWindow).toHaveBeenCalledWith({ instanceId: "travel" }));
     expect(onOpen).not.toHaveBeenCalled();
     fireEvent.click(within(await openSky()).getByRole("button", { name: "Open the Star Map" }));
@@ -547,9 +570,13 @@ describe("Activity report controls", () => {
     snapshot.health.role = "client";
     snapshot.health.peers = [
       { id: "gateway", label: "Studio", profileName: "default", role: "gateway", status: "connected", capabilities: [] },
-      { id: "studio-dev", label: "Studio", profileName: "dev", role: "client", status: "connected", capabilities: [] },
-      { id: "vm", label: "Build VM", role: "client", status: "disconnected", capabilities: [] },
+      { id: "studio-dev", label: "Studio", profileName: "dev", role: "client", status: "connected", capabilities: [],
+        viaPeerId: "gateway" },
+      { id: "vm", label: "Build VM", profileName: "default", role: "client", status: "disconnected", capabilities: [] },
+      { id: "vm-dev", label: "Build VM", profileName: "dev", role: "client", status: "disconnected", capabilities: [] },
     ];
+    snapshot.health.localLabel = "Laptop";
+    snapshot.health.localProfileName = "default";
     snapshot.health.activeConnections = [
       { peerId: "gateway", direction: "outgoing", endpoint: "wss://gateway.example.test" },
     ];
@@ -558,8 +585,8 @@ describe("Activity report controls", () => {
     const sky = await openSky();
     const bodies = within(sky).getAllByRole("button").slice(0, 2);
     expect(bodies.map((body) => body.getAttribute("aria-label"))).toEqual([
-      "Open Studio Direct on the Star Map",
-      "Open Studio / dev on the Star Map",
+      "Open Studio WAN on the Star Map",
+      "Open Studio / dev Via Studio on the Star Map",
     ]);
     // The profile is its own element, so the host's ellipsis cannot reach it.
     expect(bodies.map((body) => body.querySelector(".federation-sky__profile")?.textContent))
@@ -567,6 +594,13 @@ describe("Activity report controls", () => {
     // The gateway is reached directly, so its line from the sun is solid; the relayed peer's is dashed.
     expect([...sky.querySelectorAll(".federation-sky__link")].map((line) => line.getAttribute("class")))
       .toEqual(["federation-sky__link federation-sky__link--direct", "federation-sky__link"]);
+    // The chips tell two profiles of one machine apart, online or not.
+    const machines = screen.getByRole("group", { name: "Machines" });
+    expect([...machines.children].map((chip) => chip.textContent)).toEqual([
+      "Laptop", "StudioWAN", "Studio / devVia Studio", "+2 offline",
+    ]);
+    fireEvent.focus(within(machines).getByRole("button"));
+    expect((await screen.findByRole("tooltip")).textContent).toBe("Build VM\nBuild VM / dev");
     // Two planets face each other across the sun, names running outward.
     expect(bodies.map((body) => [body.style.left, body.style.top, body.className]))
       .toEqual([
@@ -592,9 +626,9 @@ describe("Activity report controls", () => {
     expect(bodies.map((body) => body.querySelector(".federation-sky__host")?.textContent))
       .toEqual(["MBP-M2-Max", "M5 Max", "M5 Max"]);
     expect(bodies.map((body) => body.getAttribute("aria-label"))).toEqual([
-      "Open MBP-M2-Max on the Star Map",
-      "Open M5 Max (Studio-MBP-M5-Max) on the Star Map",
-      "Open M5 Max / dev (Studio-MBP-M5-Max) on the Star Map",
+      "Open MBP-M2-Max Via gateway on the Star Map",
+      "Open M5 Max Via gateway (Studio-MBP-M5-Max) on the Star Map",
+      "Open M5 Max / dev Via gateway (Studio-MBP-M5-Max) on the Star Map",
     ]);
     fireEvent.focus(bodies[2]);
     expect(await screen.findByRole("tooltip")).toHaveTextContent("Studio-MBP-M5-Max / dev");
@@ -610,7 +644,7 @@ describe("Activity report controls", () => {
     const { unmount } = render(<FederationStatusControl
       desktopApi={{ readFederationActivity: async () => structuredClone(snapshot) }} onOpen={onOpen} />);
     const sky = await openSky();
-    expect(within(sky).getAllByRole("button", { name: /^Open Peer \d on the Star Map$/ })).toHaveLength(7);
+    expect(within(sky).getAllByRole("button", { name: /^Open Peer \d Via gateway on the Star Map$/ })).toHaveLength(7);
     fireEvent.click(within(sky).getByRole("button", { name: "3 more instances; open the Star Map" }));
     expect(onOpen).toHaveBeenCalledOnce();
     unmount();

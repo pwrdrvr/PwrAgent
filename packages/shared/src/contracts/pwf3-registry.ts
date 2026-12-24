@@ -1,5 +1,23 @@
+import { nil } from "./pwf3-history-entry";
+import * as ownerWork from "./pwf3-owner-work";
+import { forgeRead, forgeReply } from "./pwf3-forge-reads";
+import * as observations from "./pwf3-host-observations";
+import * as mcp from "./pwf3-mcp";
+import { dependency, dependencyMetadata, dependencyMutation, dependencyReply, dependencySelection } from "./pwf3-dependencies";
+import * as catalog from "./pwf3-backend-catalog";
+import * as factoryReads from "./pwf3-factory-reads";
+import * as factoryV2 from "./pwf3-factory-v2";
+import * as launchpadFields from "./pwf3-launchpad";
 import {
-  Pwf3CollectionId as Id, Pwf3CoreFeature as Feature, Pwf3GrantScope, WireErrorCode as E, wireRetryable,
+  automationSettings, branchDrift, commitPlan, draftedMessage, heldWake, pushResult, resolveWake, retainedBranch,
+  handedOff, handoff, lockState, moved, recreated, removal, removed, switchedBranch, updatedBranch, watchCommand, watchResult,
+} from "./pwf3-forge";
+import { activityDetail, approvalEvidence, decimal } from "./pwf3-history-entry";
+import { CELESTIAL_ICON_IDS } from "./celestial";
+import { fleetConfiguration, fleetConfigured, fleetDispatch, fleetDispatched, fleetRequest, fleetStatus } from "./pwf3-factory-fleet";
+import {
+  Pwf3CollectionId as Id, Pwf3CoreFeature as Feature, Pwf3GrantScope, PWF3_CORE_FEATURE_MASK,
+  WireErrorCode as E, wireRetryable,
   type DetCbor,
 } from "./pwf3";
 import {
@@ -11,7 +29,14 @@ import {
 import { FACTORY_BUILDER_ISOLATION } from "./durable-turn-requests";
 import { QUEUED_DISPLAY_TEXT_MAX_RAW } from "../queued-display-text";
 import { acpRuntime, runtime, selection, selectionRequest } from "./pwf3-selected-detail";
-import { backend as nativeBackend, directory as linkedDirectory, desktopEntry, lensMetadata, lensSelector, queueMetadata, queueOptions, selectedSummary } from "./pwf3-navigation-fields";
+import { activityReport, activityWindow, analysisOptions, analysisReport, family, familyOptions, pricing } from "./pwf3-pricing";
+import { checkoutAction, checkoutOutcome, checkoutQuery, checkoutReply } from "./pwf3-checkouts";
+import { placement, parentMutation, parentReply, childOrder, ordered, mount } from "./pwf3-placement";
+import { deliveryAction, destinationQuery, destinationReply } from "./pwf3-messaging";
+import { accounting, coverage } from "./pwf3-accounting";
+import { NAVIGATION_ATTENTION_SCOPES, NAVIGATION_GIT_FILTER_KINDS } from "./navigation";
+import { THREAD_SEARCH_SCOPE_NAMES, THREAD_SEARCH_MATCH_REASON_KINDS } from "./thread-search";
+import { inbox, pullRequest, gitWorkingState, backend as nativeBackend, directory as linkedDirectory, desktopEntry, lensMetadata, lensSelector, queueMetadata, queueOptions, selectedSummary, summaryFields, forgeAutomation } from "./pwf3-navigation-fields";
 
 export const CORE_NATIVE = 0x100n;
 export const PeerRole = { client: 1, owner: 2, gateway: 3, dual: 4 } as const;
@@ -78,7 +103,7 @@ export function checkNegotiation(offer: OperationSupport, selection: OperationSu
     return E.ERR_UNSUPPORTED_VERSION;
   }
   if ((selection.coreFeatureBits & ~offer.coreFeatureBits) || (granted & ~requested)
-    || (requested & ~8191n) || (selection.coreFeatureBits & ~511n)) return E.ERR_PROTOCOL_VIOLATION;
+    || (requested & ~8191n) || (selection.coreFeatureBits & ~PWF3_CORE_FEATURE_MASK)) return E.ERR_PROTOCOL_VIOLATION;
   for (const [key, version] of selection.profiles) {
     if (!(version > 0 && version <= (offer.profiles.get(key) ?? 0))) return E.ERR_PROTOCOL_VIOLATION;
   }
@@ -94,6 +119,24 @@ export const threadKey = row({ threadId: id, backend: id });
 export type ThreadKey = Infer<typeof threadKey>;
 const project = row({ kind: lit("project"), projectKey: text(4106, 1) });
 const ownerTarget = row({ owner: peer });
+const watchScope = row({
+  owner: peer, interest: one("scheduled_actions", "agent_notifications", "todo_feed", "shutdown", "identity"),
+});
+const assignmentFields = { instanceId: peer, source: one("auto", "override"), updatedAt: u53, removed: opt(bool) };
+export const ownerEvent = tagged("interest", 1, [
+  ["scheduled_actions", row({ interest: lit("scheduled_actions") })],
+  ["agent_notifications", row({ interest: lit("agent_notifications") })],
+  ["todo_feed", row({ interest: lit("todo_feed"), delta: opt(ownerWork.todoDelta) })],
+  ["shutdown", row({ interest: lit("shutdown"), sentAt: u53, notice: opt(row({
+    shutdownId: text(128, 1), revision: u53, state: one("scheduled", "cancelled", "exiting"),
+    reason: lit("quit"), deadlineAt: union(u53, nil),
+  })) })],
+  ["identity", row({ interest: lit("identity"),
+    assignments: array(row({ ...assignmentFields, icon: one(...CELESTIAL_ICON_IDS) }), 512),
+    entries: array(row({ ...assignmentFields, basis: label, shortLabel: label }), 512),
+  })],
+]);
+export type OwnerEvent = Infer<typeof ownerEvent>;
 
 // Owner-authored change markers. Sensitive state stays behind the matching
 // authenticated read. A missing thread denotes a change to the owner inbox.
@@ -145,7 +188,10 @@ const prepare = tagged("direction", 1, [
     // URL/kind and turn/item are both pairs of strings. Their wire keys
     // must be disjoint or a retained URL silently decodes as a turn ID.
     selector: union(row({ path: id }), row({ turnId: id, itemId: id }),
-      row({ url: text(8192, 1), kind: one("image", "audio", "pdf", "pdfCover") }, { url: 3, kind: 4 })),
+      row({
+        url: text(8192, 1), kind: one("image", "audio", "pdf", "pdfCover"), preview: opt(lit(true)),
+        offset: opt(u53), maxBytes: opt(integer(1, Number.MAX_SAFE_INTEGER)),
+      }, { url: 3, kind: 4, preview: 5, offset: 6, maxBytes: 7 })),
   })],
 ]);
 
@@ -206,15 +252,131 @@ const gitSummary = row({
   gitFlags: u16, ahead: u16, behind: u16, branchCount: u16, commitCount: u16, gitRev: revision,
 });
 const pr = row({ org: id, repo: id, number: integer(1, 0xffffffff), title: label });
+const refreshIntent = row({ provider: opt(id), trigger: opt(one("user", "scheduled", "post-turn")) });
+const pullRefresh = row({
+  backend: nativeBackend, threadId: id, provider: id, prs: array(pullRequest, 200),
+  providerAvailable: opt(bool), providerAvailability: opt(array(row({ provider: id, cli: one("gh", "glab"), available: bool, error: opt(body) }), 64)),
+  lastStatusCheckAt: opt(u53), lastStatusCheckAgeMs: opt(u53), refreshStarted: opt(bool), ghAvailable: bool, shortCircuited: opt(bool),
+  skippedReason: opt(one("remote_refresh_unsupported", "remote_peer_unavailable", "thread_not_found", "no_refresh_context")),
+});
+const worktreeCommits = row({
+  totalCommits: u32, truncated: bool, maxCommits: u32, maxFilesPerCommit: u32,
+  commits: array(row({
+    sha: id, shortSha: id, subject: body, committedAt: opt(u53), totalFiles: u32, filesTruncated: bool, additions: u32, removals: u32,
+    files: array(row({ path: text(4096), repoPath: text(4096), binary: opt(bool), additions: opt(u32), removals: opt(u32) }), 1024),
+  }), 512),
+});
 const commit = row({ sha: id, summary: label, author: id, time: u64 });
 // Keep the owner's raw Markdown bound in UTF-16 units, including multibyte link targets.
+const collaborationMode = row({
+  mode: one("default", "plan"), settings: opt(row({ model: opt(id), reasoningEffort: opt(id), developerInstructions: opt(body) })),
+});
+const reviewTarget = tagged("type", 1, [
+  ["pullRequest", row({ type: lit("pullRequest"), url: text(4096, 1) })],
+  ["pullRequests", row({ type: lit("pullRequests"), pullRequests: array(row({ url: text(4096, 1) }), 32, 1) })],
+  ["branch", row({ type: lit("branch"), branch: id })],
+  ["path", row({ type: lit("path"), path: text(4096, 1) })],
+  ["uncommittedChanges", row({ type: lit("uncommittedChanges") })],
+  ["baseBranch", row({ type: lit("baseBranch"), branch: id })],
+  ["commit", row({ type: lit("commit"), sha: id, title: opt(label) })],
+  ["custom", row({ type: lit("custom"), instructions: body })],
+]);
+const reviewOptions = row({
+  target: reviewTarget, delivery: opt(one("inline", "detached")), cwd: opt(text(4096, 1)),
+  runMode: opt(one("codex-sub-agent", "pwragent-sub-agent", "claude-code-review")),
+  afterReview: opt(one("auto-fix", "wait")), reviewBackend: opt(nativeBackend), model: opt(id),
+  serviceTier: opt(id), reasoningEffort: opt(id), fastMode: opt(bool),
+});
+const reviewSource = row({ ownerId: id, requestId: id, connectionId: opt(id), surfaceSelector: opt(label), instanceId: opt(peer) });
+const attribution = row({
+  kind: one("agent", "sub-agent", "automation"),
+  sourceThread: opt(row({ backend: nativeBackend, threadId: id, messageId: opt(id), turnId: opt(id), rootTurnId: opt(id), title: opt(label) })),
+  threadTodo: opt(row({ id, title: opt(label) })),
+});
+const scheduledReview = {
+  target: reviewTarget, delivery: opt(one("inline", "detached")), cwd: opt(text(4096, 1)),
+  runMode: opt(one("codex-sub-agent", "pwragent-sub-agent", "claude-code-review")),
+  afterReview: opt(one("auto-fix", "wait")), reviewBackend: opt(nativeBackend), model: opt(id),
+  serviceTier: opt(id), reasoningEffort: opt(id), fastMode: opt(bool), messagingSource: opt(reviewSource),
+  todo: opt(row({ id, allowOpenItems: opt(bool) })), draftText: opt(body),
+};
+// Only the owner can capture a review. The write grammar deliberately
+// accepts URL references without a caller-supplied repository snapshot.
+const capturedReview = {
+  url: text(4096, 1),
+  snapshot: opt(row({
+    pullRequest: row({ provider: id, org: id, repo: id, number: u32, url: text(4096, 1), title: opt(body),
+      headRefName: opt(label), baseRefName: opt(label) }),
+    baseCommit: id, headCommit: id, mergeBaseCommit: id, capturedAt: u53, changedPaths: opt(array(text(4096), 500)),
+  })),
+};
+const scheduledReadTarget = union(reviewTarget, row({ type: lit("pullRequest"), ...capturedReview }),
+  row({ type: lit("pullRequests"), pullRequests: array(row(capturedReview), 32, 1) }));
+const scheduleKind = one("turn", "review", "notification");
+const scheduleOrigin = one("desktop", "messaging", "agent");
+const scheduleContent = {
+  turn: opt(row({
+    input: array(union(row({ type: lit("text"), text: body }), row({ type: lit("skill"), name: label, path: label }),
+      row({ type: lit("image"), name: opt(label), url: body })), 128),
+    executionMode: opt(one("default", "auto", "full-access")), approvalPolicy: opt(id), sandbox: opt(id),
+    model: opt(id), collaborationMode: opt(collaborationMode), serviceTier: opt(id), reasoningEffort: opt(id),
+    fastMode: opt(bool), messageOrigin: opt(attribution), reviewFix: opt(bool),
+    steerFallbackInputSource: opt(one("desktop", "federation")),
+  })),
+  review: opt(row(scheduledReview)),
+  fileAttachments: opt(array(row({ id, label, path: text(4096),
+    originalInput: opt(row({ type: lit("localFile"), path: text(4096), name: opt(label), mimeType: opt(id),
+      sizeBytes: opt(u53), textPreview: opt(body), textPreviewTruncated: opt(bool),
+      pdfRenderProfile: opt(one("low", "medium", "high", "actual")) })),
+  }), 32)),
+  imageAttachments: opt(array(row({ id, name: label, type: id, url: body, height: opt(u53), width: opt(u53), size: u53,
+    originalInput: opt(union(row({ type: lit("localImage"), path: text(4096), name: opt(label) }),
+      row({ type: lit("image"), url: body, name: opt(label) }))),
+  }), 32)),
+};
+const scheduleWrite = union(
+  row({ operation: lit("create"), kind: scheduleKind, origin: opt(scheduleOrigin), manualReleaseRequired: opt(bool),
+    displayText: body, ...scheduleContent }),
+  row({ operation: lit("update"), displayText: opt(body), reschedule: bool, ...scheduleContent }),
+);
+const scheduleAction = row({
+  id, backend: nativeBackend, threadId: id, kind: scheduleKind, origin: scheduleOrigin,
+  status: one("held", "scheduled", "dispatching", "queued", "started", "cancelled", "failed"),
+  scheduledFor: u53, displayText: body, ...scheduleContent, review: opt(row({ ...scheduledReview, target: scheduledReadTarget })),
+  notification: opt(row({ title: label, body, urgency: one("normal", "high"),
+    link: opt(union(row({ kind: lit("url"), url: label }), row({ kind: lit("file"), path: label }))) })),
+  queueEntryId: opt(id), turnId: opt(id), errorMessage: opt(body), manualReleaseRequired: opt(bool),
+  holdCause: opt(lit("thread_lock")), createdAt: u53, updatedAt: u53,
+});
+export const scheduleSelection = union(
+  row({ actionId: id }),
+  row({ projectionProtocol: opt(lit(2)), cursor: opt(label), backend: opt(nativeBackend), threadId: opt(id),
+    kind: opt(scheduleKind), includeTerminal: opt(bool), includeFailed: opt(bool), terminalUpdatedAfter: opt(u53) }),
+);
+export const scheduleMetadata = row({ projectionProtocol: opt(lit(2)), revision: opt(label), complete: opt(bool),
+  nextCursor: opt(label), observedAt: opt(u53) });
 const queueDisplay = refine(text(3 * QUEUED_DISPLAY_TEXT_MAX_RAW), "bounded queue display",
   value => value.length <= QUEUED_DISPLAY_TEXT_MAX_RAW);
 const queueFields = {
   queueEntryId: id, origin: id, displayText: queueDisplay, createdAtMs: u64, position: u32, paused: bool, revision,
 };
 const queueSummary = row({ ...queueFields, options: opt(queueOptions) });
-const queueEntry = row({ ...queueFields, input: body, resources });
+const queuedPart = union(
+  row({ type: lit("text"), text: body }),
+  row({ type: lit("skill"), name: label, path: text(4096) }),
+  row({ type: lit("image"), url: body, name: opt(label) }),
+  row({ type: lit("file"), name: label, mimeType: id, content: bytes(32768), sizeBytes: opt(u53),
+    pdfRenderProfile: opt(one("low", "medium", "high", "actual")) }),
+);
+const queueEntry = row({ ...queueFields, input: body, resources, inspection: opt(row({
+  contentHash: id, parts: array(queuedPart, 128),
+  imageParts: opt(array(row({ type: lit("image"), url: body, alt: opt(label) }), 128)),
+  messageOrigin: opt(row({ kind: one("agent", "automation", "messaging", "pwragent", "sub-agent"),
+    sourceThread: opt(row({ backend: nativeBackend, threadId: id, messageId: opt(id), turnId: opt(id),
+      rootTurnId: opt(id), title: opt(label), instanceId: opt(id), instanceLabel: opt(label) })),
+    threadTodo: opt(row({ id, title: opt(label) })), dependencyId: opt(id), operatorApproved: opt(bool),
+  })),
+})) });
 const todo = row({ id, title: label, status: id, thread: threadKey });
 const edge = row({ id, mode: id, onFailure: id, from: threadKey, to: threadKey });
 // NAVIGATION v2 appends desktop routing hints. The compact keys remain
@@ -262,11 +424,29 @@ const projection = one("compact", "full");
 function listSelector<const K extends string, T>(kind: K, selector: Schema<T>) {
   return [kind, row({ kind: lit(kind), projection, selector })] as const;
 }
+const pickerKey = text(4106, 1);
+export const pickerProject = row({
+  key: pickerKey, kind: one("workspace", "directory"), label: text(4096), path: opt(text(4096)),
+  checkoutPaths: opt(array(text(4096), 512)), localAvailability: opt(lit("unconfigured")), repositoryKey: opt(pickerKey),
+  needsAttentionCount: u32, latestUpdatedAt: opt(u53), pinnedRank: opt(id),
+});
+export const pickerMetadata = row({
+  backend: union(nativeBackend, lit("all")), fetchedAt: u53, launchpadDefaults: launchpadFields.settings, nextAfterKey: opt(pickerKey),
+});
+export const archivedThread = row({
+  id: text(1024, 1), source: nativeBackend, title: body, titleSource: one("explicit", "derived", "fallback"),
+  projectKey: opt(pickerKey), createdAt: opt(u53), updatedAt: opt(u53), archivedAt: opt(u53),
+  linkedDirectories: array(linkedDirectory, 64),
+});
+export const archiveMetadata = row({ parentLinks: opt(array(row({ backend: nativeBackend, threadId: text(1024, 1),
+  parentThreadId: opt(text(1024, 1)), parentThreadBackend: opt(nativeBackend), parentThreadInstanceId: opt(id) }), 100)) });
 const baseListScope = tagged("kind", 1, [
   listSelector("lens", lensSelector),
-  listSelector("project", row({ projectKey: id, group: opt(id) })),
+  ["project", row({ kind: lit("project"), projection, selector: row({ projectKey: id, group: opt(id) }),
+    projectPicker: opt(row({ projectKey: opt(pickerKey), afterKey: opt(pickerKey) })) })],
   listSelector("exact", threadKey),
-  listSelector("archive", array(threadKey, 200, 1)),
+  ["archive", row({ kind: lit("archive"), projection, selector: array(threadKey, 200, 1),
+    archiveLookup: opt(row({ includeParent: opt(lit(true)) })) })],
   listSelector("search", row({ query: id, projectKey: opt(id), lensId: opt(id) })),
 ]);
 const reviewKey = row({ provider: id, org: id, repo: id, number: integer(1, 0xffffffff) });
@@ -292,6 +472,12 @@ export type DashboardItem = Infer<typeof dashboardItem>;
 export const dashboardMetadata = row({
   coverage: array(row({
     owner: peer, state: one("included", "catching-up", "not-responding", "needs-update"),
+    // CONNECT v5: what this phone may do with the owner's threads through
+    // the gateway. Absent means its summaries are read-only.
+    access: opt(one(3, 7)), name: opt(units(64)),
+    // CONNECT v7: the version this phone's calls to the owner can use, when
+    // that is at least v7. It adds to-dos, new threads and review checks.
+    version: opt(integer(7, 255)),
   }), 32),
   graceSeconds: lit(90),
   gatewayOwner: opt(peer),
@@ -317,8 +503,9 @@ function dashboardBefore(a: DashboardItem, b: DashboardItem) {
 function validDashboard(metadata: Infer<typeof dashboardMetadata>,
   items: DashboardItem[], order?: DashboardChange["order"]) {
   const coverage = new Map<string, boolean>();
-  for (const { owner, state } of metadata.coverage) {
-    if (coverage.has(owner)) return false;
+  for (const { owner, state, access, version } of metadata.coverage) {
+    if (coverage.has(owner) || (version !== undefined && access === undefined)) return false;
+    if (access !== undefined && (owner === metadata.gatewayOwner || (state !== "included" && state !== "catching-up"))) return false;
     coverage.set(owner, state === "included" || state === "catching-up");
   }
   if (metadata.gatewayOwner !== undefined ? !coverage.get(metadata.gatewayOwner) : metadata.gatewayName !== undefined) return false;
@@ -350,7 +537,7 @@ function validDashboard(metadata: Infer<typeof dashboardMetadata>,
 
 const queueScope = tagged("kind", 2, [
   ["summary", row({ thread: threadKey, kind: lit("summary") })],
-  ["entry", row({ thread: threadKey, kind: lit("entry"), queueEntryId: id })],
+  ["entry", row({ thread: threadKey, kind: lit("entry"), queueEntryId: id, inspect: opt(row({ forEdit: bool })) })],
 ]);
 
 const connectProjectRow = row({
@@ -400,11 +587,13 @@ export const collections = {
   [Id.THREAD_AUDIT_LOGS]: collection(2, 3n, threadKey, row({
     transitionId: id, fromMode: id, toMode: id, status: id, time: u64,
   })),
-  [Id.SCHEDULED_ACTIONS]: collection(6, 1n, union(threadScope, project), row({
-    id, kind: id, status: id, displayText: label, scheduledTime: u64,
+  [Id.SCHEDULED_ACTIONS]: collection(6, 1n, union(threadScope,
+    row({ kind: lit("project"), projectKey: text(4106, 1), scheduleSelection: opt(scheduleSelection) })), row({
+    id, kind: id, status: id, displayText: label, scheduledTime: u64, action: opt(scheduleAction),
   })),
   [Id.THREAD_TODOS]: collection(3, 1n, workScope, todo),
-  [Id.THREAD_DEPENDENCIES]: collection(4, 1n, workScope, edge),
+  [Id.THREAD_DEPENDENCIES]: collection(4, 1n, union(threadScope, project,
+    row({ kind: lit("feed"), feedId: id, dependencySelection: opt(dependencySelection) })), edge),
   [Id.PEER_DIRECTORY]: collection(1, 1n, row({ kind: lit("visible") }), peerSummary),
 } satisfies Record<Id, ReturnType<typeof collection>>;
 
@@ -467,17 +656,26 @@ export function descriptionFor(request: Infer<typeof describe>) {
 
 export const history = refine(row({
   thread: threadKey, limit, beforeTurnId: opt(id), gapCursor: opt(cursor), desktop: opt(lit(true)),
-}), "one history continuation", v => v.beforeTurnId === undefined || v.gapCursor === undefined);
+  // CONNECT v9. Count the images of each message for a phone that asks.
+  images: opt(lit(true)),
+}), "one history continuation", v => (v.beforeTurnId === undefined || v.gapCursor === undefined) && !(v.desktop && v.images));
 const segment = {
   itemId: id, role: one("user", "assistant", "tool", "system", "developer"),
   content: union(body, resourceRef), origin: id, offset: u32,
 };
-const turn = row({ turnId: id, items: array(row(segment), 512), gapAfterOffset: opt(u32) });
+const turnFields = { turnId: id, items: array(row(segment), 512), gapAfterOffset: opt(u32) };
+const turn = row(turnFields);
+const threadEvent = row({ ...turnFields, status: opt(one("inProgress", "completed", "failed", "interrupted")) });
+export type ThreadEvent = Infer<typeof threadEvent>;
 const desktopTurn = row({
   turnId: id, items: array(row({ ...segment, entry: opt(bytes(32768, 1)) }), 512), gapAfterOffset: opt(u32),
 });
 const portableHistory = row({
   turns: array(turn, 200), earlierTurnId: opt(id), gapCursor: opt(cursor), snapshot: replayCursor,
+});
+const imageHistory = row({
+  turns: array(row({ ...turnFields, items: array(row({ ...segment, images: opt(integer(1, 255)) }), 512) }), 200),
+  earlierTurnId: opt(id), gapCursor: opt(cursor), snapshot: replayCursor,
 });
 export const historyWindow = row({
   turns: array(desktopTurn, 200), earlierTurnId: opt(id), gapCursor: opt(cursor), snapshot: replayCursor,
@@ -485,10 +683,8 @@ export const historyWindow = row({
 
 // §8.9. Each key is a native discriminator. The migration inventory lives
 // exclusively in tests. Keep selector and result together for each query.
-const empty = row({});
 const page = { cursor: opt(cursor), limit: opt(limit) };
 const threadPage = row({ thread: threadKey, ...page });
-const projectPage = row({ projectKey: id, ...page });
 const listing = row(page);
 function list<T>(item: Schema<T>) {
   return row({ items: array(item, 200), nextCursor: opt(cursor) });
@@ -497,10 +693,58 @@ const named = row({ id, name: label });
 const state = row({ id, status: id, revision });
 const totals = row({ inputTokens: u64, outputTokens: u64, costMicros: u64 });
 const file = row({ path: id, name: id, length: u64 });
+const memoryVersion = row({ version: id, exists: bool });
+const noteId = text(64, 1);
+const promptTarget = row({ messageId: id, turnId: opt(id) });
+const rewindMode = one("conversation", "conversation-and-files");
+const rewindPreview = row({
+  unavailableReason: opt(body), filesUnavailableReason: opt(body),
+  files: opt(row({ paths: array(text(4096, 1), 200), insertions: u53, deletions: u53 })),
+});
+const agentDesignation = row({
+  name: id, instructions: opt(body), instructionsDelivery: opt(lit("workspace-file")),
+  instructionLineCount: u32, instructionsTooLong: bool, updatedAt: u53,
+});
+const designationResult = row({
+  agent: opt(agentDesignation), agentChange: opt(row({ enabled: bool, error: opt(body), requestedAt: opt(u53) })),
+});
+const recentScope = one("review", "composer", "todo-dispatch");
+const recentSetting = row({ backend: nativeBackend, model: opt(id), reasoningEffort: opt(id), serviceTier: opt(id), fastMode: opt(bool) });
+const skillListing = row({
+  backend: nativeBackend, fetchedAt: u53,
+  codexSkillProfiles: opt(array(row({ id, name: label, hiddenSkills: array(id, 4096) }), 256)),
+  data: array(row({
+    cwd: opt(text(4096)), errors: opt(array(body, 256)),
+    commands: opt(array(row({ name: id, description: opt(body), aliases: opt(array(id, 256)), argumentHint: opt(body),
+      backend: opt(nativeBackend), scope: opt(one("backend", "session")), source: opt(lit("provider")) }), 4096)),
+    skills: array(row({
+      name: id, description: opt(body), shortDescription: opt(body), path: opt(text(4096)), enabled: opt(bool),
+      scope: opt(id), mentionOnly: opt(bool), pluginId: opt(id), origin: opt(row({
+        kind: one("project", "repository", "personal", "codex-home", "pwragent", "plugin", "built-in", "admin", "other"),
+        label, directoryIndex: opt(u32), worktree: opt(bool), pluginId: opt(id),
+      })),
+    }), 4096),
+  }), 256),
+});
 const model = row({ backend: id, model: id, effort: opt(id) });
+const gitThread = row({ gitThread: threadKey });
+const prMethod = one("squash", "merge", "rebase");
+const mergeSummary = row({
+  fallback: prMethod, remembered: opt(prMethod), neverMergeProject: opt(label), mergeBranches: opt(array(label, 256)),
+});
+const mergeOutcome = union(row({ ok: lit(true), summary: body, queued: opt(bool) }), row({ ok: lit(false), message: body }));
 const pull = row({ repository: id, pr: integer(1, 0xffffffff) });
 const run = row({ runId: id });
 const service = row({ serviceId: id });
+const threadService = row({
+  backend: nativeBackend, threadId: id, serviceId: id, ownerInstanceId: peer, ownerSessionId: id,
+  address: one("127.0.0.1", "::1"), port: positive, name: id, description: label,
+  protocol: one("http", "https", "tcp"), createdAt: u53, expiresAt: u53,
+});
+const serverIdentity = { serverId: text(512, 1), port: integer(1024, 65535) };
+const linkEndpoint = row({
+  protocol: one("http", "https"), host: one("localhost", "127.0.0.1", "::1"), port: integer(1024, 65535),
+});
 const terminal = row({ sessionId: id });
 const size = { columns: positive, rows: positive };
 const pty = row({
@@ -529,7 +773,7 @@ const terminalScope = row({ sessionId: id, lease: id });
 const terminalState = row({
   sessionId: id, state: one("attached", "detached", "exit", "interrupted"), exitCode: opt(u32),
 });
-const lifecycle = row({
+export const lifecycle = row({
   state: one("pending", "draining", "running", "completed", "failed"),
   progress: integer(0, 100), error: opt(wireError),
 });
@@ -562,32 +806,68 @@ const createdThread = {
     message: body, phase: one("setup", "action"), worktreeCleanupAvailable: bool,
   })),
 };
+const materialized = row({
+  ...createdThread, workMode: one("local", "worktree"), linkedDirectory: opt(linkedDirectory), turnId: opt(id),
+  scheduledAction: opt(row({
+    id, kind: one("turn", "review", "notification"), origin: one("desktop", "messaging", "agent"),
+    status: one("held", "scheduled", "dispatching", "queued", "started", "cancelled", "failed"),
+    scheduledFor: u53, createdAt: u53, updatedAt: u53,
+  })),
+  codexSkillProfile: opt(row({ profileId: id, profileName: label, hiddenSkills: array(label, 4096) })),
+  codexSkillProfilePersistenceFailure: opt(launchFailure), turnStartFailure: opt(row({ message: body, phase: one("turn", "review") })),
+});
+const creationStatus = row({
+  operation: opt(row({ ...launchpadFields.creation, result: opt(materialized) })), cancellationAccepted: opt(bool),
+});
 const launchSettings = row({
   backend: id, model: opt(id), ...launch, codexModelProviderId: opt(id), codexEnvironmentId: opt(id),
   codexEnvironmentActionId: opt(id), codexEnvironmentExecutionTarget: opt(id), tokenMiserEnabled: opt(bool),
   prAutoDispatchEnabled: opt(bool), messagingToolUpdateMode: opt(id),
 });
-const collaborationMode = row({
-  mode: one("default", "plan"), settings: opt(row({ model: opt(id), reasoningEffort: opt(id), developerInstructions: opt(body) })),
-});
-const reviewTarget = tagged("type", 1, [
-  ["pullRequest", row({ type: lit("pullRequest"), url: text(4096, 1) })],
-  ["pullRequests", row({ type: lit("pullRequests"), pullRequests: array(row({ url: text(4096, 1) }), 32, 1) })],
-  ["branch", row({ type: lit("branch"), branch: id })],
-  ["path", row({ type: lit("path"), path: text(4096, 1) })],
-  ["uncommittedChanges", row({ type: lit("uncommittedChanges") })],
-  ["baseBranch", row({ type: lit("baseBranch"), branch: id })],
-  ["commit", row({ type: lit("commit"), sha: id, title: opt(label) })],
-  ["custom", row({ type: lit("custom"), instructions: body })],
-]);
-const attribution = row({
-  kind: one("agent", "sub-agent", "automation"),
-  sourceThread: opt(row({ backend: nativeBackend, threadId: id, messageId: opt(id), turnId: opt(id), rootTurnId: opt(id), title: opt(label) })),
-  threadTodo: opt(row({ id, title: opt(label) })),
-});
 const reactions = row({ include: opt(array(text(128), 32)), exclude: opt(array(text(128), 32)) });
 const triIds = row({ include: opt(array(id, 32)), exclude: opt(array(id, 32)) });
 const threadFilter = row({ state: opt(id), reactions: opt(reactions), states: opt(triIds), git: opt(triIds) });
+// Threads Core v5 carries ranked owner results. Portable thread and project
+// searches keep their original literal matching, schema and operation IDs.
+const attention = one(...NAVIGATION_ATTENTION_SCOPES);
+const gitFilter = one(...NAVIGATION_GIT_FILTER_KINDS);
+export const rankedThreadFilter = row({
+  state: opt(attention), reactions: opt(reactions),
+  states: opt(row({ include: opt(array(attention, 32)), exclude: opt(array(attention, 32)) })),
+  git: opt(row({ include: opt(array(gitFilter, 32)), exclude: opt(array(gitFilter, 32)) })),
+});
+const searchFilters = row({
+  backend: opt(id), includeArchived: opt(bool), dateRange: opt(row({ from: opt(u53), to: opt(u53) })),
+  projectKeys: opt(array(id, 100)), directoryIds: opt(array(id, 100)), directoryPaths: opt(array(text(4096), 100)),
+  models: opt(array(id, 100)), threadFilter: opt(rankedThreadFilter),
+});
+const searchModes = { contentMode: one("metadata", "available", "required"), semanticMode: one("disabled", "available", "required") };
+const searchScope = one(...THREAD_SEARCH_SCOPE_NAMES);
+const rank = refine(text(32, 1), "finite decimal", value => Number.isFinite(Number(value)) && String(Number(value)) === value);
+export const ownerSearchRequest = row({
+  query: text(4096), limit: integer(1, 100), filters: searchFilters,
+  contentMode: opt(searchModes.contentMode), semanticMode: opt(searchModes.semanticMode),
+});
+export const ownerSearchHit = row({
+  backend: nativeBackend, threadId: id, identityKey: text(4096), title: body, titleSource: opt(one("explicit", "derived", "fallback")),
+  summary: opt(body), projectKey: opt(id), createdAt: opt(u53), updatedAt: opt(u53), archivedAt: opt(u53),
+  linkedDirectories: array(linkedDirectory, 64), source: nativeBackend, gitBranch: opt(id), gitWorkingState: opt(gitWorkingState),
+  threadStatus: opt(one("active", "idle", "notLoaded", "systemError", "unknown")), inbox: opt(inbox),
+  reactions: opt(array(text(128), 32)), model: opt(id), score: rank, confidence: one("high", "medium", "low"),
+  matchReasons: array(row({ kind: one(...THREAD_SEARCH_MATCH_REASON_KINDS), field: opt(id), value: opt(body), weight: opt(rank) }), 100),
+  snippets: array(row({ scope: searchScope, field: opt(id), text: body, truncated: opt(bool), turnId: opt(id) }), 100),
+});
+export const ownerSearchSummary = row({
+  count: u32, truncated: opt(bool), fetchedAt: u53, query: text(4096), filters: searchFilters, ...searchModes,
+  searchedScopes: array(searchScope, 4), unavailableScopes: array(row({
+    scope: searchScope, backend: opt(nativeBackend), reason: one("disabled", "unsupported", "not_configured", "not_indexed", "error"),
+    message: body,
+  }), 100),
+});
+export type OwnerSearchRequest = Infer<typeof ownerSearchRequest>;
+export type OwnerSearchHit = Infer<typeof ownerSearchHit>;
+export type OwnerSearchSummary = Infer<typeof ownerSearchSummary>;
+
 const messagingFilter = {
   filter: opt(label), agentOnly: opt(bool), allowedBackends: opt(array(id, 64)), excludeFullAccess: opt(bool), directoryKey: opt(id),
 };
@@ -614,18 +894,20 @@ const workspaceQuery = tagged("kind", 1, [
 // Preserve the lens field numbers without changing the collection profile.
 // Directory state counts include quiet threads outside Attention.
 const workspaceFacet = row({ emoji: text(128), count: u32 });
-const workspaceMetadata = row({
-  counts: row({
-    total: u32, active: u32, activeRemote: opt(u32), pinned: opt(u32), unread: u32, review: u32,
+const workspaceCounts = row({
+  total: u32, active: u32, activeRemote: opt(u32), pinned: opt(u32), unread: u32, review: u32,
+  approval: opt(u32), input: opt(u32), question: opt(u32), failed: opt(u32), held: opt(u32),
+  delivery: opt(u32), blocked: opt(u32), waiting: opt(u32),
+  threadStates: opt(row({
+    active: opt(u32), "active-local": opt(u32), "active-remote": opt(u32), review: opt(u32),
     approval: opt(u32), input: opt(u32), question: opt(u32), failed: opt(u32), held: opt(u32),
     delivery: opt(u32), blocked: opt(u32), waiting: opt(u32),
-    threadStates: opt(row({
-      active: opt(u32), "active-local": opt(u32), "active-remote": opt(u32), review: opt(u32),
-      approval: opt(u32), input: opt(u32), question: opt(u32), failed: opt(u32), held: opt(u32),
-      delivery: opt(u32), blocked: opt(u32), waiting: opt(u32),
-    })),
-    threadGitStates: opt(row({ uncommitted: u32, unpushed: u32, unknown: u32 })),
-  }),
+  })),
+  threadGitStates: opt(row({ uncommitted: u32, unpushed: u32, unknown: u32 })),
+  backends: opt(array(nativeBackend, 256)), providers: opt(array(id, 256)),
+});
+const workspaceMetadata = row({
+  counts: workspaceCounts,
   coverage: row({ state: one("checking", "degraded", "complete"), failedProviders: opt(u32), pendingProviders: opt(u32) }),
   collectionSize: opt(u32), attentionReactionFacets: opt(array(workspaceFacet, 64)), lensReactionFacets: opt(array(workspaceFacet, 64)),
 });
@@ -633,9 +915,44 @@ const modelGroup = row({
   backend: nativeBackend, model: opt(label), modelMigrationRevision: opt(id), threadCount: u32, fastThreadCount: u32,
 });
 const interval = { start: u32, count: integer(1, 0xffffffff) };
+const directoryFields = {
+  counts: workspaceCounts, checkoutPaths: opt(array(text(4096), 256)), emptyCheckoutGroupCount: opt(u32),
+  repositoryKey: opt(id), repositoryKeys: opt(array(id, 256)), localAvailability: opt(lit("unconfigured")),
+  ownerMembershipRevision: opt(id), pinnedRootCount: u32, unpinnedRootCount: u32,
+  unpinnedThreadCount: opt(u32), settledRootCount: opt(u32), settledThreadCount: opt(u32),
+  settledUnpinnedRootCount: opt(u32), settledUnpinnedThreadCount: opt(u32),
+  snoozedRootCount: opt(u32), snoozedThreadCount: opt(u32), snoozedPinnedRootCount: opt(u32),
+  snoozedUnpinnedRootCount: opt(u32), snoozedUnpinnedThreadCount: opt(u32),
+  nextSnoozeWakeAt: opt(u53), latestUpdatedAt: opt(u53), directoryThreadsCollapsed: opt(bool),
+  settledCollapsed: opt(bool), snoozedCollapsed: opt(bool), forgeAutomation: opt(forgeAutomation),
+  peerProject: opt(row({ target: row({ scope: lit("remote"), instanceId: peer }), directoryKey: id })),
+  gitStatus: opt(launchpadFields.gitStatus), launchpadPresent: bool, launchpadBackend: opt(nativeBackend),
+};
+const directoryIdentity = { key: id, label, path: opt(text(4096)), kind: one("directory", "workspace", "unlinked") };
+const directoryOrder = { threadFilterMatchCount: opt(u32), pinnedRank: opt(id) };
 const workspaceDirectory = row({
-  key: id, label, path: opt(text(4096)), kind: one("directory", "workspace", "unlinked"), git: opt(gitSummary),
-  threadCount: opt(u32), threadFilterMatchCount: opt(u32), pinnedRank: opt(id),
+  ...directoryIdentity, git: opt(gitSummary), threadCount: opt(u32), ...directoryOrder, directoryFields: opt(row(directoryFields)),
+});
+const selectionDirectory = row({ ...directoryIdentity, ...directoryOrder, ...directoryFields });
+const pageDependencies = row({
+  version: lit(1), threadKeys: array(text(4096), 4096), prKeys: array(text(4096), 0),
+  prKeysComplete: opt(lit(true)), workingStatePaths: opt(array(text(4096), 4096)),
+});
+const starMapFacets = row({
+  matches: row({ attention: u32, approval: u32, pr: u32, unpushed: u32, pinned: u32, agent: u32 }),
+  active: u32, unread: u32, attentionReactions: opt(array(workspaceFacet, 64)),
+});
+const navigationSummary = row({ id, source: nativeBackend, title: label, ...summaryFields });
+const admissionState = row({
+  activeTurn: opt(row({ backend: nativeBackend, threadId: id, turnId: id })),
+  factoryBuilderIsolation: opt(lit(FACTORY_BUILDER_ISOLATION)),
+  threadStatus: summaryFields.threadStatus, thread: opt(navigationSummary),
+  pendingRequest: opt(row({ method: id, params: row({
+    threadId: id, turnId: opt(id), nullTurn: opt(lit(true)), requestId: id, prompt: opt(body),
+    bypassSandbox: opt(bool), blockedPath: opt(body), securityWarning: opt(body), justification: opt(body),
+    acpMcpToolName: opt(label), acpMcpToolDetail: opt(body), options: opt(array(body, 100)),
+    subAgent: opt(row({ kind: one("codex-native", "claude"), threadId: opt(id), label: opt(label), role: opt(label) })),
+  }) })),
 });
 const originalContext = row({
   thread: threadKey, turnId: opt(id), causalMessagingSource: opt(row({
@@ -662,57 +979,125 @@ function buildQueries() {
       items: array(row({ path: text(4352, 1), name: id, length: u64 }), 100), nextCursor: opt(cursor), truncated: bool,
     })),
     "directory.launchpad": nav(directory, row({ command: label, path: id })),
-    "thread.admission": metadata(threadKey, state),
-    "thread.skills": metadata(threadPage, list(named)),
-    "thread.backends": metadata(listing, list(named)),
-    "model.recents": metadata(listing, list(model)),
-    "usage.activity": sensitive(threadPage, list(totals)),
-    "usage.pricing": sensitive(threadKey, totals),
-    "usage.analysis": sensitive(threadKey, totals),
-    "output.inspect": sensitive(row({ thread: threadKey, outputId: id, offset: u32 }), row({ text: body, end: bool })),
-    "tools.history": sensitive(threadPage, list(row({ tool: id, calls: u32, tokens: u64 }))),
+    "thread.admission": metadata(row({ threadId: id, backend: id, ownerAdmission: opt(lit(true)) }),
+      row({ id, status: id, revision, admissionState: opt(admissionState) })),
+    "thread.skills": metadata(row({ thread: threadKey, ...page, skillRequest: opt(row({
+      cwd: opt(text(4096)), cwds: opt(array(text(4096), 256)), threadId: opt(id),
+      refresh: opt(bool), catalog: opt(one("skills", "commands")),
+    })) }), row({ items: array(named, 200), nextCursor: opt(cursor), skillListing: opt(skillListing) })),
+    "thread.backends": metadata(row({ ...page, providerQuery: opt(catalog.listBackendsRequest) }),
+      row({ items: array(named, 200), nextCursor: opt(cursor), providers: opt(catalog.listBackendsResponse) })),
+    "model.recents": metadata(row({ ...page, recentScope: opt(recentScope) }),
+      row({ items: array(model, 200), nextCursor: opt(cursor), settings: opt(array(recentSetting, 200)) })),
+    "usage.activity": sensitive(row({ thread: threadKey, ...page, window: opt(activityWindow) }),
+      row({ items: array(totals, 200), nextCursor: opt(cursor), report: opt(activityReport) })),
+    "usage.pricing": sensitive(row({
+      threadId: id, backend: id, ledger: opt(lit(true)), lineage: opt(familyOptions),
+    }), row({
+      inputTokens: u64, outputTokens: u64, costMicros: u64, pricing: opt(pricing), family: opt(family),
+    })),
+    "usage.analysis": sensitive(row({ threadId: id, backend: id, options: opt(analysisOptions) }),
+      row({ inputTokens: u64, outputTokens: u64, costMicros: u64, report: opt(analysisReport) })),
+    "output.inspect": sensitive(row({ thread: threadKey, outputId: id, offset: u32, source: opt(one("original", "summary")) }),
+      row({ text: body, end: bool, range: opt(union(row({ available: lit(false) }),
+        row({ available: lit(true), offset: u53, nextOffset: opt(u53), totalCharacters: u53 }))) })),
+    "tools.history": sensitive(row({ thread: threadKey, ...page, detail: opt(one("accounting", "analyze")) }), row({
+      items: array(row({ tool: id, calls: u32, tokens: u64 }), 200), nextCursor: opt(cursor),
+      accounting: opt(accounting), coverage: opt(coverage),
+    })),
+    "queue.lookup": query(2, 4n)(row({ queueEntryId: id }), row({
+      waiting: opt(row({ thread: threadKey, revision })), admitted: opt(row({ turnId: opt(id) })),
+    })),
     "turn.active": query(2, 4n)(threadKey, row({ turnId: opt(id) })),
-    "rewind.preview": sensitive(row({ thread: threadKey, turnId: id }), list(file)),
-    "mcp.connections": sensitive(listing, list(state)),
-    "mcp.threadConnections": sensitive(threadPage, list(state)),
-    "mcp.describe": sensitive(threadPage, list(named)),
-    "mcp.app": sensitive(row({ appId: id }), named),
-    "mcp.servers": sensitive(threadPage, list(named)),
-    "agent.memory": sensitive(threadKey, row({ text: body, revision })),
-    "files.recent": sensitive(threadPage, list(file)),
+    "rewind.preview": sensitive(row({ thread: threadKey, turnId: id, promptTarget: opt(promptTarget) }),
+      row({ items: array(file, 200), nextCursor: opt(cursor), rewindPreview: opt(rewindPreview) })),
+    "mcp.connections": sensitive(row({ ...page, mcpDetails: opt(lit(true)) }),
+      row({ items: array(state, 200), nextCursor: opt(cursor), connectionPage: opt(array(mcp.connections, 200)) })),
+    "mcp.threadConnections": sensitive(row({ thread: threadKey, ...page, mcpDetails: opt(lit(true)) }),
+      row({ items: array(state, 200), nextCursor: opt(cursor), mcpSelection: opt(mcp.selection) })),
+    "mcp.describe": sensitive(row({ thread: threadKey, ...page, mcpDetails: opt(lit(true)) }),
+      row({ items: array(named, 200), nextCursor: opt(cursor), mcpReport: opt(mcp.report) })),
+    "mcp.app": sensitive(row({ appId: id, invocation: opt(mcp.invocation) }),
+      row({ id, name: label, mcpDocument: opt(mcp.document) })),
+    "mcp.servers": sensitive(row({ thread: threadKey, ...page, mcpDetails: opt(row({ detail: opt(mcp.detail) })) }),
+      row({ items: array(named, 200), nextCursor: opt(cursor), mcpInventory: opt(mcp.servers) })),
+    "agent.memory": sensitive(row({ threadId: id, backend: id, memoryRead: opt(union(
+      row({ action: one("list", "read_index") }), row({ action: lit("read_note"), noteId }),
+    )) }), row({ text: body, revision, memoryResult: opt(union(memoryVersion, row({ noteIds: array(noteId, 128) }))) })),
+    "files.recent": sensitive(row({ thread: threadKey, ...page, references: opt(lit(true)) }),
+      row({ items: array(file, 200), nextCursor: opt(cursor), recentFiles: opt(array(row({ path: text(4096), label }), 200)) })),
     "files.browse": sensitive(row({ thread: threadKey, path: id, ...page }), list(file)),
-    "git.forge": git(projectPage, list(pr)),
-    "git.preflight": git(pull, row({ head: id, base: id, mergeable: bool, checksPassed: bool })),
-    "git.heldWakes": git(projectPage, list(state)),
-    "git.drift": git(directory, row({ expected: id, actual: id })),
-    "git.plan": git(directory, list(file)),
-    "git.pullRequests": git(threadPage, list(pr)),
-    "git.status": git(directory, atomic(gitSummary)),
-    "git.workingState": git(threadPage, list(gitSummary)),
-    "git.commits": git(row({ dirId: id, ...page }), list(commit)),
-    "git.diff": git(row({ dirId: id, base: id, head: id, ...page }), list(row({ path: id, patch: body }))),
-    "git.lock": git(directory, row({ holder: opt(threadKey), revision })),
+    "git.forge": git(row({ projectKey: id, ...page, forgeRead: opt(forgeRead) }),
+      row({ items: array(pr, 200), nextCursor: opt(cursor), forgeReply: opt(forgeReply) })),
+    "git.preflight": git(union(pull, row({ gitThread: threadKey, url: opt(label) })), union(
+      row({ head: id, base: id, mergeable: bool, checksPassed: bool }),
+      row({ gitPolicy: mergeSummary, snapshot: opt(row({ repository: id, pr: u32, head: id, base: id, ready: bool })) }),
+    )),
+    "git.heldWakes": git(row({ projectKey: id, ...page, detailed: opt(lit(true)) }),
+      row({ items: array(state, 200), nextCursor: opt(cursor), wakeups: opt(array(heldWake, 200)) })),
+    "git.drift": git(union(directory, row({ gitThread: threadKey, expectedBranch: opt(id) })),
+      union(row({ expected: id, actual: id }), row({ gitResult: branchDrift }))),
+    "git.plan": git(union(directory, gitThread), union(list(file), row({ gitResult: commitPlan }))),
+    "git.pullRequests": git(row({ thread: threadKey, ...page, refreshIntent: opt(refreshIntent) }),
+      row({ items: array(pr, 200), nextCursor: opt(cursor), pullRefresh: opt(pullRefresh) })),
+    "git.status": git(row({ dirId: text(4106, 1), directoryRefresh: opt(row({ additional: array(pickerKey, 511), force: opt(bool) })) }),
+      union(atomic(gitSummary), row({ scheduledCount: u32 }))),
+    "git.workingState": git(row({ thread: threadKey, ...page, refreshTrigger: opt(one("scheduled", "user")) }),
+      row({ items: array(gitSummary, 200), nextCursor: opt(cursor), scheduled: opt(bool) })),
+    "git.commits": git(row({ dirId: id, ...page, unpublished: opt(row({ thread: threadKey, maxCommits: opt(u32), maxFilesPerCommit: opt(u32) })) }),
+      row({ items: array(commit, 200), nextCursor: opt(cursor), worktreeCommits: opt(worktreeCommits) })),
+    "git.diff": git(row({ dirId: id, base: id, head: id, ...page, unpublished: opt(row({ thread: threadKey, maxBytes: opt(u32) })) }),
+      row({ items: array(row({ path: id, patch: body }), 200), nextCursor: opt(cursor), worktreeDiff: opt(row({ detail: opt(activityDetail) })) })),
+    "git.lock": git(union(directory, row({ gitThread: threadKey, worktreePath: id })),
+      union(row({ holder: opt(threadKey), revision }), row({ gitResult: lockState }))),
     "pty.state": query(10, 64n)(terminalScope, atomic(terminalState)),
-    "pty.list": query(10, 64n)(row({ ...page, thread: opt(threadKey) }), list(pty)),
+    "pty.list": query(10, 64n)(row({ ...page, thread: opt(threadKey), background: opt(lit(true)) }), row({
+      items: array(pty, 200), nextCursor: opt(cursor), inventory: opt(row({
+        supported: bool, terminals: array(row({
+          itemId: id, processId: id, command: body, cwd: label, osPid: opt(u53), cpuPercent: opt(decimal),
+          memoryKb: opt(decimal), kind: opt(one("command", "agent", "task")), agentType: opt(label),
+          progress: opt(body), background: opt(bool), startedAt: opt(u53),
+        }), 200),
+      })),
+    })),
     "pty.snapshot": query(10, 64n)(row({ sessionId: id, lease: id, lastOutputSeq: u64 }), snapshot),
-    "tcp.services": query(11, 128n)(listing, list(row({ serviceId: id, name: id, port: positive }))),
+    "tcp.servers": query(11, 128n)(threadKey, row({ servers: array(row({ ...serverIdentity, command: text(1024) }), 64) })),
+    "tcp.services": query(11, 128n)(row({ ...page, thread: opt(threadKey), declarations: opt(lit(true)) }),
+      row({ items: array(row({ serviceId: id, name: id, port: positive }), 200), nextCursor: opt(cursor),
+        declarations: opt(array(threadService, 200)) })),
     "messaging.pdf": messaging(destination, flag),
-    "messaging.platforms": messaging(listing, list(state)),
-    "messaging.destinations": messaging(listing, list(destination)),
+    "messaging.platforms": messaging(row({ ...page, observation: opt(lit(true)) }),
+      row({ items: array(state, 200), nextCursor: opt(cursor), platforms: opt(observations.platforms) })),
+    "messaging.destinations": messaging(row({ ...page, lookup: opt(row({ context: originalContext, query: destinationQuery })) }),
+      row({ items: array(destination, 200), nextCursor: opt(cursor), reply: opt(destinationReply) })),
     "messaging.binding": messaging(destination, state),
     "admin.workspace": admin(directory, flag),
-    "admin.applications": admin(listing, list(named)),
-    "admin.capture": admin(empty, state),
-    "admin.load": admin(empty, row({ busy: u16, capacity: u16 })),
+    "admin.applications": admin(row({ ...page, observation: opt(lit(true)) }),
+      row({ items: array(named, 200), nextCursor: opt(cursor), applications: opt(observations.applications) })),
+    "admin.capture": admin(row({ observation: opt(lit(true)) }),
+      row({ id, status: id, revision, capture: opt(observations.capture) })),
+    "admin.load": admin(row({ observation: opt(lit(true)) }),
+      row({ busy: u16, capacity: u16, load: opt(observations.load) })),
     "admin.shutdown": admin(ownerTarget, atomic(lifecycle)),
     "admin.update": admin(ownerTarget, atomic(lifecycle)),
-    "admin.hostPolicy": admin(empty, policy),
+    "admin.hostPolicy": admin(row({ facts: opt(lit(true)) }), row({
+      enabled: bool, revision, facts: opt(row({
+        federationRole: one("full", "contained"), effectiveRole: one("full", "contained"),
+        executionModes: array(one("default", "auto", "full-access"), 3),
+        agentNetworkByMode: row({ default: bool, auto: bool }), approvals: one("ask", "never"),
+        codexOpenAiProviderEnabled: bool,
+      })),
+    })),
     "admin.peers": admin(listing, list(access)),
     "admin.probe": admin(ownerTarget, row({ reachable: bool, latencyMs: u32 })),
-    "factory.items": production(projectPage, list(factory)),
-    "factory.prStates": production(projectPage, list(pr)),
-    "factory.projects": production(listing, list(named)),
-    "factory.policies": production(projectPage, list(policy)),
+    "factory.items": production(row({ projectKey: id, ...page, peerQuery: opt(factoryReads.factoryPeerLocalItemsRequest) }),
+      row({ items: array(factory, 200), nextCursor: opt(cursor), peerResult: opt(factoryReads.factoryPeerLocalItemsResponse) })),
+    "factory.prStates": production(row({ projectKey: id, ...page, peerQuery: opt(factoryReads.factoryPeerPrStatesRequest) }),
+      row({ items: array(pr, 200), nextCursor: opt(cursor), peerResult: opt(factoryReads.factoryPeerPrStatesResponse) })),
+    "factory.projects": production(row({ ...page, projectSelection: opt(row({ includeUntracked: opt(bool) })) }),
+      row({ items: array(named, 200), nextCursor: opt(cursor), catalog: opt(factoryV2.projects) })),
+    "factory.policies": production(row({ projectKey: id, ...page, fleet: opt(fleetRequest), repositories: opt(array(id, 1024)) }),
+      row({ items: array(policy, 200), nextCursor: opt(cursor), fleetStatus: opt(fleetStatus), peerPolicies: opt(factoryV2.policies) })),
     "todo.review": query(3, 1n)(workScope, list(review)),
     "todo.environment": query(3, 1n)(threadKey, state),
     "todo.autoFix": query(3, 1n)(threadKey, policy),
@@ -725,31 +1110,40 @@ function buildQueries() {
     "navigation.workspace": nav(refine(row({
       query: workspaceQuery, consumer: id, backend: opt(id), readReason: opt(id), pageSize: opt(integer(1, 100)),
       cursor: opt(text(4096, 1)), anchor: opt(union(threadKey, row({ key: id }))), completeBaselineRevision: opt(id),
-      retainedRange: opt(row({ revision: id, ownerEpoch: id, ...interval })),
+      retainedRange: opt(row({ revision: id, ownerEpoch: id, ...interval })), pageIdentity: opt(lit(true)),
     }), "single continuation", s => !(s.anchor && (s.cursor || s.completeBaselineRevision))
       && !(s.retainedRange && (s.cursor || s.completeBaselineRevision))), row({
       revision: id, ownerEpoch: id, nextCursor: opt(text(4096, 1)), unchanged: opt(bool), metadata: opt(workspaceMetadata),
       threads: array(fullRow, 100), directories: array(workspaceDirectory, 100),
       modelGroups: opt(array(modelGroup, 100)), rangeUnchanged: opt(row(interval)), rangeStart: opt(u32),
+      identity: opt(row({ queryKey: body, countsRevision: id, observation: opt(u53), complete: bool, directoryMatch: opt(lit("mention")),
+        selectionDirectory: opt(selectionDirectory), facets: opt(starMapFacets),
+        metadataDependencies: opt(pageDependencies), childRowDependencies: opt(pageDependencies),
+        directoryGitProof: opt(row({ version: lit(1), directories: array(pair(text(4096), id), 4096) })) })),
     })),
-    "navigation.launchpad": nav(row({ directoryKey: opt(id), knownRevision: opt(id) }), row({
+    "navigation.launchpad": nav(row({ directoryKey: opt(id), knownRevision: opt(id), configuration: opt(lit(true)) }), row({
       revision: id, unchanged: opt(bool), directoryKey: opt(id), defaults: opt(launchSettings),
-      launchpad: opt(launchSettings), directoryGitStatus: opt(gitSummary),
+      launchpad: opt(launchSettings), directoryGitStatus: opt(gitSummary), configuration: opt(launchpadFields.config),
     })),
     "search.metadata": metadata(row({
       query: label, limit, backend: opt(id), includeArchived: opt(bool), projectKeys: opt(array(id, 100)),
-      updatedAfter: opt(u64), updatedBefore: opt(u64), threadFilter: opt(threadFilter),
-    }), row({ threads: array(fullRow, 200), totalCount: u32, truncated: bool })),
+      updatedAfter: opt(u64), updatedBefore: opt(u64), threadFilter: opt(threadFilter), jump: opt(lit(true)), rankedMetadata: opt(lit(true)),
+    }), row({ threads: array(fullRow, 200), totalCount: u32, truncated: bool,
+      jumpResults: opt(row({ results: array(navigationSummary, 50), incomplete: opt(bool), notes: opt(array(body, 100)) })),
+      matches: opt(array(row({ id, source: nativeBackend, title: label, ...summaryFields,
+        summary: opt(body), isPinned: opt(bool), archiveRetentionStartedAt: opt(u53), archiveRetentionProtectedReason: opt(label),
+      }), 200)),
+    })),
     "files.resolve": query(2, 257n)(row({ thread: threadKey, references: array(text(4096, 1), 100, 1) }),
       row({ files: array(row({ reference: text(4096, 1), path: text(4096, 1), line: opt(u32), endLine: opt(u32),
         column: opt(u32), previewable: bool }), 100) })),
     "messaging.originals": messaging(row({ context: originalContext, cursor: opt(id) }),
       row({ items: array(original, 100), nextCursor: opt(id) })),
-    "launchpad.status": metadata(row({ operationId: id }), row({
+    "launchpad.status": metadata(row({ operationId: id, creationStatus: opt(lit(true)) }), union(row({
       operationId: id, directoryKey: id, backend: opt(id), threadId: opt(id), submittedAt: u64, startedAt: u64,
       updatedAt: u64, finishedAt: opt(u64), cancellable: bool, error: opt(body),
       phase: one("preparing", "setup", "creating", "dispatching", "cancelling", "cancelled", "completed", "failed"),
-    })),
+    }), row({ creationStatus }))),
     "operator.requests": sensitive(row({ thread: threadKey, filter: one("all", "pending", "dismissed"), ...page }), list(notification)),
     "notifications.snapshot": sensitive(threadPage, list(notification)),
     "research.snapshot": research(run, atomic(state)),
@@ -760,8 +1154,14 @@ function buildQueries() {
     "research.harnessStatus": research(run, state),
     "research.harnessCheck": research(run, policy),
     "research.listMathosSwarms": research(listing, list(named)),
-    "checkout.discovery": query(12, 1024n)(listing, list(named)),
+    "checkout.discovery": query(12, 1024n)(row({ ...page, authorityQuery: opt(checkoutQuery) }),
+      row({ items: array(named, 200), nextCursor: opt(cursor), authorityReply: opt(checkoutReply) })),
     "checkout.status": query(12, 1024n)(allocation, state),
+    "owner.watch": metadata(watchScope, atomic(ownerEvent)),
+    "todo.cards": query(3, 3n)(ownerWork.todoCardsRequest, ownerWork.todoCardsReply),
+    "operator.queue": sensitive(ownerWork.operatorQueueRequest, ownerWork.operatorQueueReply),
+    "research.records": research(ownerWork.researchRecordsRequest, ownerWork.researchRecordsReply),
+    "notifications.inbox": sensitive(ownerWork.notificationsInboxRequest, ownerWork.notificationsInboxReply),
   };
 }
 
@@ -813,6 +1213,13 @@ const bindingId = integer(1, 0x7fffffff);
 // receipt, replay or retry after a stream replacement.
 export const ptyStreamAck = row({ sessionId: id, lease: id, streamId: bindingId, bytes: integer(1, 0xffffffff) });
 
+// What one phone message may carry (CONNECT v9). A piece fits one phone frame.
+export const maxConnectImages = 8;
+export const maxConnectImageBytes = 5 * 1024 * 1024;
+export const connectImagePiece = 60 * 1024;
+const imageType = one("image/png", "image/jpeg");
+export type ConnectImageType = Infer<typeof imageType>;
+
 function buildCommands() {
   const place = command(1, 8n);
   const manage = command(2, 8n);
@@ -828,8 +1235,25 @@ function buildCommands() {
   const forward = command(11, 128n);
   const checkout = command(12, 1024n);
   const host = command(1, 4096n);
+  const assignment = { instanceId: peer, source: one("auto", "override"), updatedAt: u53, removed: opt(bool) };
+  const override = row({ instanceId: peer, clear: bool });
+  const intakeResult = union(
+    row({ status: lit("created"), requestId: id, backend: id, threadId: id }),
+    row({ status: lit("failed"), requestId: id, error: body }),
+    row({ status: lit("needs_disambiguation"), requestId: id, input: opt(body),
+      candidateSource: one("resolver", "label", "recent", "unresolved"),
+      candidates: array(row({ directoryKey: label, label, path: opt(label), reason: opt(label) }), 200) }),
+  );
 
   const expected = { expectedTurnId: id };
+  const reviewReceipt = row({ revision, reviewResult: opt(row({ backend: nativeBackend, threadId: id, reviewThreadId: id, turnId: id })) });
+  const recoveryReceipt = row({ revision, recoveryResult: opt(row({
+    dispatched: opt(bool), turnId: opt(id), status: opt(row({
+      threadId: id, phase: one("idle", "offered", "armed", "dispatching", "exhausted"),
+      mode: opt(one("rate-limit", "transient-error")), attempt: opt(u32), maxAttempts: opt(u32), scheduledAt: opt(u53),
+      resetAt: opt(u53), reason: opt(body), armedAt: opt(u53),
+    })),
+  })) });
   const message = { input: body, resources: opt(resources) };
   const turnOptions = {
     ...execution, model: opt(id), clientUserMessageId: opt(id), reasoningSummary: opt(one("auto", "concise", "detailed", "none")),
@@ -848,7 +1272,10 @@ function buildCommands() {
     factoryBuilderIsolation: opt(lit(FACTORY_BUILDER_ISOLATION)),
     durableFiles: opt(row({
       textIndex: opt(integer(0, 8)), kinds: array(one("file", "sizedFile", "image", "namedImage"), 8, 1),
+      displayNames: opt(array(text(1024, 1), 8, 1)),
     })),
+    // CONNECT v9. Images a phone already sent ahead of this turn, in order.
+    connectImages: opt(array(row({ digest, mediaType: imageType }), maxConnectImages, 1)),
   });
   const pushedFile = row({ path: text(4096, 1), sizeBytes: u32, sha256: text(64, 64) });
   const receiveHandoff = command(2, Pwf3GrantScope.SCOPE_THREAD_MANAGE | Pwf3GrantScope.SCOPE_THREAD_OPERATE
@@ -865,7 +1292,25 @@ function buildCommands() {
     ["prReview", row({ kind: lit("prReview"), pull })],
     ["extendedReview", row({ kind: lit("extendedReview"), instructions: body })],
   ]);
-  const approval = row({ ...expected, requestId: id, decision: one("approve", "decline", "cancel") });
+  const approval = { ...expected, requestId: id, decision: one("approve", "decline", "cancel") };
+  const executionMode = one("default", "auto", "full-access");
+  const modeResult = row({ revision, modeResult: opt(row({ backend: nativeBackend, threadId: id, executionMode })) });
+  const modelOptions = {
+    model: opt(id), serviceTier: opt(id), reasoningEffort: opt(id), fastMode: opt(bool),
+    cyberAccessProgram: opt(one("standard", "daybreakBlue", "daybreakRed")), resetCyberAccess: opt(lit(true)),
+  };
+  const controlled = { backend: nativeBackend, threadId: id, requestId: id };
+  const controlResult = union(
+    row({ ok: lit(true), ...controlled, turnId: id, disposition: one("interrupted", "queued", "steered"),
+      idempotentReplay: opt(bool), queueEntryId: opt(id), position: opt(u32), sendPosition: opt(u32),
+      queueBlocker: opt(one("review_auto_fix", "earlier_turn", "active_turn", "held", "paused",
+        "provider_capacity", "dispatch_in_flight", "dispatch_suspended")) }),
+    row({ ok: lit(false), ...controlled, error: row({
+      code: one("forbidden", "invalid_arguments", "no_active_turn", "stale_target", "unsupported_backend",
+        "unsupported_capability", "project_paused", "provider_automation_restricted"),
+      message: body, activeTurnId: opt(id), expectedTurnId: opt(id),
+    }) }),
+  );
   const branch = row({ branch: id, expectedHead: id });
   const move = row({ dirId: id, destination: id, expectedHead: id });
   const work = row({ runId: id, itemId: id, revision });
@@ -879,16 +1324,28 @@ function buildCommands() {
   });
   const request = row({ requestId: id });
   const action = row({ actionId: id });
+  const environmentRunResult = row({ revision, environmentResult: opt(row({
+    backend: nativeBackend, threadId: id, codexEnvironmentRuntime: runtime,
+  })) });
+  const fallbackTurn = row({
+    ...execution, queueEntryId: opt(id), model: opt(id), clientUserMessageId: opt(id), reviewFix: opt(bool),
+    reasoningSummary: opt(one("auto", "concise", "detailed", "none")),
+    collaborationMode: opt(collaborationMode), clearInstructions: opt(lit(true)), acpRuntime: opt(acpRuntime),
+    input: array(row({ type: lit("text"), text: body }), 128, 1),
+  });
   const setting = row({ name: id, value: union(id, bool, u32) });
   const order = row({ threads: array(threadKey, 200), revision });
   const binding = { lease: id, streamId: bindingId };
   const tcpBinding = row({ ...binding, port: positive, expiresAtMs: u64 });
 
-  return {
+  const placementCommands = () => ({
     "directory.register": place(ownerTarget, row({ path: text(4096, 1), name: label }), row({ dirId: text(4106, 1) })),
-    "directory.remove": place(directory, changed),
-    "directory.archive": place(directory, changed),
-    "directory.seen": place(directory, changed),
+    "directory.remove": place(directory, row({ revision, placementInput: opt(placement.directory) }),
+      row({ revision, placementResult: opt(placement.removed) })),
+    "directory.archive": place(directory, row({ revision, placementInput: opt(placement.directory) }),
+      row({ revision, placementResult: opt(placement.removed) })),
+    "directory.seen": place(directory, row({ revision, placementInput: opt(placement.directory) }),
+      row({ revision, placementResult: opt(placement.marked) })),
     "attention.release": place(ownerTarget, row({ lease: id })),
     "thread.create": manage(ownerTarget, row({
       backend: nativeBackend, projectKey: opt(text(4106, 1)), model: opt(id), title: opt(label), ...launch,
@@ -906,27 +1363,44 @@ function buildCommands() {
       ...createdThread, sourceThreadId: id, workMode: one("local", "worktree"), linkedDirectory: opt(linkedDirectory),
       gitBranch: opt(id), observedGitBranch: opt(id),
     })),
-    "thread.archive": manage(threadKey, changed),
-    "thread.restore": manage(threadKey, changed),
-    "thread.undoArchive": manage(threadKey, request),
+    "thread.archive": manage(threadKey, row({ revision, placementInput: opt(placement.archive) }),
+      row({ revision, placementResult: opt(placement.archived) })),
+    "thread.restore": manage(threadKey, row({ revision, placementInput: opt(placement.restore) }),
+      row({ revision, placementResult: opt(placement.restored) })),
+    "thread.undoArchive": manage(threadKey, row({ requestId: id, placementInput: opt(placement.restore) }),
+      row({ revision, placementResult: opt(placement.restored) })),
     "thread.rename": manage(threadKey, row({ title: label, expectedName: opt(label) })),
-    "thread.seen": manage(threadKey, row({ seq: u64 })),
+    "thread.seen": manage(threadKey, row({ seq: u64, placementInput: opt(row({ seenAt: opt(u53), keepWatermark: bool })) }),
+      row({ revision, placementResult: opt(placement.seen) })),
     "thread.reaction": manage(threadKey, row({ reaction: label, present: opt(bool) }), row({ reactions: array(text(128), 200) })),
-    "thread.lock": manage(threadKey, flag),
+    "thread.lock": manage(threadKey, row({ enabled: bool, placementInput: opt(placement.lock) }),
+      row({ revision, placementResult: opt(placement.locked) })),
     "thread.hibernate": manage(threadKey, row({ enabled: opt(bool), restore: opt(bool) }),
       row({ hibernated: bool, keepAwake: bool, restoreError: opt(body) })),
     "thread.pin": manage(threadKey, row({ enabled: bool, rank: opt(id) }), row({ pinnedRank: opt(id) })),
-    "thread.settle": manage(threadKey, flag),
-    "directory.settle": manage(directory, changed),
-    "thread.snooze": manage(threadKey, row({ until: u64 })),
-    "thread.undoPlacement": manage(threadKey, request),
-    "thread.reorderPins": manage(project, order),
-    "directory.pin": manage(directory, flag),
-    "directory.reorderPins": manage(ownerTarget, row({ dirs: array(id, 200), revision })),
-    "thread.mount": manage(threadKey, row({ owner: peer, child: threadKey })),
-    "thread.parent": manage(threadKey, row({ parent: opt(threadKey), revision })),
-    "thread.order": manage(threadKey, order),
-    "thread.collapse": manage(threadKey, flag),
+    "thread.settle": manage(threadKey, row({ enabled: bool, placementInput: opt(placement.settle) }),
+      row({ revision, placementResult: opt(placement.settled) })),
+    "directory.settle": manage(directory, row({ revision, placementInput: opt(placement.settleDirectory) }),
+      row({ revision, placementResult: opt(placement.settledDirectory) })),
+    "thread.snooze": manage(threadKey, row({ until: u64, placementInput: opt(lit(true)) }),
+      row({ revision, placementResult: opt(placement.snoozed) })),
+    "thread.undoPlacement": manage(threadKey, row({ requestId: id, placementInput: opt(placement.undo) }),
+      row({ revision, placementResult: opt(placement.undone) })),
+    "thread.reorderPins": manage(project, row({ threads: array(threadKey, 200), revision, placementInput: opt(placement.threadOrder) }),
+      row({ revision, placementResult: opt(placement.ranks) })),
+    "directory.pin": manage(directory, row({ enabled: bool, placementInput: opt(placement.pin) }),
+      row({ revision, placementResult: opt(placement.pinned) })),
+    "directory.reorderPins": manage(ownerTarget, row({ dirs: array(id, 200), revision, placementInput: opt(placement.directoryOrder) }),
+      row({ revision, placementResult: opt(placement.ranks) })),
+    "thread.mount": manage(threadKey, row({ owner: peer, child: threadKey, mount: opt(mount) }),
+      row({ revision, mounted: opt(lit(true)) })),
+    "thread.parent": manage(threadKey, union(row({ parent: opt(threadKey), revision }), row({ groupAction: parentMutation })),
+      row({ revision, parentReply: opt(parentReply) })),
+    "thread.order": manage(threadKey, union(order, row({ groupAction: childOrder })), row({ revision, ordered: opt(ordered) })),
+    "thread.collapse": manage(threadKey, row({ enabled: bool, collapseDetails: opt(lit(true)) }),
+      row({ revision, collapseResult: opt(row({ backend: nativeBackend, parentThreadId: id, collapsed: bool })) })),
+  });
+  const turnCommands = () => ({
     "turn.start": submit(row({ threadId: id, backend: id, factoryAdmission: opt(lit(true)), durableFiles: opt(lit(true)) }), turnInput, row({ turnId: id })),
     "turn.steer": submit(threadKey, row({
       ...message, ...expected, fallback: one("none", "queue", "start"), delivery: opt(one("next", "now")),
@@ -947,7 +1421,7 @@ function buildCommands() {
       })),
     })),
     "turn.queue": submit(threadKey, row({ ...message, ...turnOptions }), row({ queueEntryId: id })),
-    "turn.restart": operate(threadKey, row(expected)),
+    "turn.restart": operate(threadKey, row({ ...expected, recoverNow: opt(lit(true)) }), recoveryReceipt),
     "queue.edit": operate(threadKey, union(
       row({ ...queued, ...message }), row({ queueEntryId: id, replacement: attribution, ...message }),
     ), row({
@@ -955,51 +1429,96 @@ function buildCommands() {
       queueBlocker: opt(one("review_auto_fix", "earlier_turn", "active_turn", "held", "paused",
         "provider_capacity", "dispatch_in_flight", "dispatch_suspended")),
     })),
-    "queue.cancel": operate(threadKey, row(queued)),
-    "queue.release": operate(threadKey, row(queued)),
-    "queue.reorder": operate(threadKey, row({ ...queued, position: u32 })),
-    "queue.pause": operate(threadKey, row({ ...queued, paused: bool })),
-    "turn.recover": operate(threadKey, row({ ...expected, action: one("resume", "abandon", "retry") })),
-    "review.start": operate(threadKey, row({ ...expected, instructions: body })),
-    "review.pr": operate(threadKey, row({ ...expected, pull })),
-    "review.extended": operate(threadKey, row({ ...expected, instructions: body, scope: id })),
-    "review.messaging": command(2, 2052n)(threadKey, row({ ...expected, destination })),
-    "turn.control": operate(threadKey, row({ ...expected, action: one("pause", "resume", "stop") })),
+    "queue.cancel": operate(threadKey, row({ ...queued, queueOptions: opt(row({ expectedContentHash: opt(id) })) }),
+      row({ revision, queueResult: opt(row({ queueEntryId: id, cancelled: bool, turnId: opt(id),
+        disposition: opt(one("cancelled", "already_admitted", "not_found", "content_changed")) })) })),
+    "queue.release": operate(threadKey, row({ ...queued, queueOptions: opt(lit(true)) }),
+      row({ revision, queueResult: opt(row({ queueEntryId: id, turnId: opt(id), errorMessage: opt(body),
+        disposition: one("started", "blocked", "busy", "not_found", "not_head", "not_held") })) })),
+    "queue.reorder": operate(threadKey, row({ ...queued, position: u32, queueOptions: opt(row({ beforeQueueEntryId: opt(id) })) }),
+      row({ revision, queueResult: opt(row({ queueEntryId: id, queueEntryIds: opt(array(id, 4096)),
+        disposition: one("moved", "unchanged", "not_found", "anchor_not_found", "held") })) })),
+    "queue.pause": operate(threadKey, row({ ...queued, paused: bool, queueOptions: opt(lit(true)) }),
+      row({ revision, queueResult: opt(row({ queueEntryId: id, paused: opt(bool), pauseRevision: opt(u53),
+        disposition: one("updated", "unchanged", "not_found", "held") })) })),
+    "turn.recover": operate(threadKey, row({ ...expected, action: one("resume", "abandon", "retry"),
+      recoveryAction: opt(one("arm", "disarm", "cancel", "retry-now")) }), recoveryReceipt),
+    "review.start": operate(threadKey, row({ ...expected, instructions: body, reviewOptions: opt(reviewOptions) }), reviewReceipt),
+    "review.pr": operate(threadKey, row({ ...expected, pull, reviewOptions: opt(reviewOptions) }), reviewReceipt),
+    "review.extended": operate(threadKey, row({ ...expected, instructions: body, scope: id, reviewOptions: opt(reviewOptions) }), reviewReceipt),
+    "review.messaging": command(2, 2052n)(threadKey, row({ ...expected, destination,
+      reviewOptions: opt(reviewOptions), reviewSource: opt(reviewSource) }), reviewReceipt),
+    "turn.control": operate(threadKey, union(row({ ...expected, action: one("pause", "resume", "stop") }),
+      row({ operation: one("stop", "steer"), requestId: id, expectedTurnId: opt(id), texts: opt(array(body, 128)),
+        messageOrigin: opt(attribution), resources: opt(resources) })), row({ revision, controlResult: opt(controlResult) })),
     "turn.interrupt": operate(threadKey, row(expected)),
-    "agent.stop": operate(threadKey, row({ ...expected, agentId: id })),
-    "agent.dismissFailed": operate(threadKey, row(expected)),
-    "thread.compact": operate(threadKey, row(expected)),
-    "thread.rewind": operate(threadKey, row({ ...expected, toTurnId: id })),
-    "thread.undoRewind": operate(threadKey, request),
+    "agent.stop": operate(threadKey, row({ ...expected, agentId: id, stopDetails: opt(lit(true)) }),
+      row({ revision, stoppedAt: opt(u53) })),
+    "agent.dismissFailed": operate(threadKey, row({ ...expected, attempts: opt(array(row({ monitorId: id, attemptId: id }), 256)) }),
+      row({ revision, dismissedCount: opt(u32) })),
+    "thread.compact": operate(threadKey, row({ ...expected, compactDetails: opt(lit(true)) }),
+      row({ revision, compactResult: opt(row({ backend: nativeBackend, threadId: id, turnId: id, itemId: opt(id) })) })),
+    "thread.rewind": operate(threadKey, row({ ...expected, toTurnId: id,
+      rewindRequest: opt(row({ target: promptTarget, mode: rewindMode, removedTurnCount: opt(u32) })),
+    }), row({ revision, rewindResult: opt(row({ updatedAt: u53, restoredFileCount: opt(u32), logged: bool })) })),
+    "thread.undoRewind": operate(threadKey, row({ requestId: id, undoDetails: opt(lit(true)) }),
+      row({ revision, undoneAt: opt(u53) })),
     "schedule.upsert": schedule(threadKey, row({
-      existing: opt(row(scheduled)), scheduledAt: u64, repeatMs: opt(bigint(1n)), target: scheduleTarget,
+      existing: opt(row(scheduled)), scheduledAt: u64, repeatMs: opt(bigint(1n)), target: scheduleTarget, scheduleWrite: opt(scheduleWrite),
     }), action),
     "schedule.cancel": schedule(threadKey, row(scheduled)),
     "schedule.run": schedule(threadKey, row(scheduled)),
-    "mcp.configure": manage(threadKey, row({ connections: array(id, 100) })),
+    "mcp.configure": manage(threadKey, row({ connections: array(id, 100), mcpOptions: opt(mcp.options) }),
+      row({ revision, mcpSelection: opt(mcp.selection) })),
     "execution.set": manage(threadKey, row({ mode: id, acpMode: opt(row({
       source: one("configOption", "mode", "model"), optionId: id, value: id,
-    })) })),
-    "execution.queue": manage(threadKey, row({ mode: id, ...expected })),
-    "execution.cancel": manage(threadKey, request),
-    "runtime.option": manage(threadKey, setting),
-    "thread.agent": manage(threadKey, row({ agentId: id })),
-    "agent.writeMemory": manage(threadKey, row({ text: body, revision })),
+    })), modeDetails: opt(lit(true)) }), modeResult),
+    "execution.queue": manage(threadKey, row({ mode: id, ...expected, modeDetails: opt(lit(true)) }),
+      row({ revision, queuedMode: opt(row({ backend: nativeBackend, threadId: id, queuedExecutionMode: executionMode, queuedAt: u53 })) })),
+    "execution.cancel": manage(threadKey, row({ requestId: id, modeDetails: opt(lit(true)) }), modeResult),
+    "runtime.option": manage(threadKey, row({ name: id, value: union(id, bool, u32), source: opt(one("configOption", "mode", "model")) }),
+      row({ revision, runtimeResult: opt(row({ backend: nativeBackend, threadId: id, runtimeState: opt(acpRuntime) })) })),
+    "thread.agent": manage(threadKey, row({ agentId: id, agentEdit: opt(union(
+      lit("clear"), row({ name: id, instructions: opt(body) }),
+    )) }), row({ revision, designationResult: opt(designationResult) })),
+    "agent.writeMemory": manage(threadKey, row({ text: body, revision, memoryEdit: opt(union(
+      row({ action: lit("write_index"), version: id }),
+      row({ action: one("write_note", "delete_note"), noteId, version: id }),
+    )) }), row({ revision, memoryVersion: opt(memoryVersion) })),
     "thread.tokenMiser": manage(threadKey, row({ enabled: union(bool, lit("inherit")) })),
     "thread.jobMonitor": manage(threadKey, flag),
-    "thread.model": manage(threadKey, model),
-    "model.record": manage(ownerTarget, model),
-    "mcp.call": operate(threadKey, row({ ...expected, appId: id, tool: id, arguments: array(setting, 64) })),
-    "approval.decide": operate(threadKey, approval),
-    "approval.guardian": operate(threadKey, approval),
-    "environment.continue": operate(threadKey, action),
-    "environment.acknowledge": operate(threadKey, action),
-    "environment.run": operate(threadKey, action),
-    "environment.stop": operate(threadKey, action),
-    "environment.set": manage(threadKey, row({ environmentId: id })),
-    "launchpad.ensure": manage(directory, empty),
-    "directory.attach": manage(threadKey, directory),
-    "directory.detach": manage(threadKey, directory),
+    "thread.model": manage(threadKey, row({ backend: id, model: id, effort: opt(id), modelOptions: opt(row(modelOptions)) }),
+      row({ revision, modelResult: opt(row({ backend: nativeBackend, threadId: id, ...modelOptions })) })),
+    "model.record": manage(ownerTarget, union(model, row({ recentScope, recent: recentSetting }))),
+    "mcp.call": operate(threadKey, row({ ...expected, appId: id, tool: id, arguments: array(setting, 64),
+      toolCall: opt(mcp.toolCall) }), row({ revision, toolReply: opt(mcp.toolReply) })),
+    "approval.decide": operate(threadKey, row({ ...approval, answer: opt(approvalEvidence),
+      screenshots: opt(array(row({ questionId: id, ref: resourceRef }), 8, 1)) }),
+      row({ revision, answered: opt(row({ ...controlled, turnId: opt(id) })) })),
+    "approval.guardian": operate(threadKey, row({ ...approval, event: opt(approvalEvidence) }),
+      row({ revision, approved: opt(bool) })),
+    "environment.continue": operate(threadKey, row({ actionId: id, environmentRequest: opt(row({ fallbackTurn: opt(fallbackTurn) })) }),
+      row({ revision, environmentResult: opt(row({
+        backend: nativeBackend, threadId: id, turnId: opt(id),
+        scheduledActionId: opt(id),
+        turnStartFailure: opt(row({ message: body, phase: one("turn", "review") })),
+      })) })),
+    "environment.acknowledge": operate(threadKey, row({ actionId: id, environmentRequest: opt(row({ acknowledgedAt: opt(u53) })) }),
+      row({ revision, environmentResult: opt(row({ backend: nativeBackend, threadId: id, acknowledged: bool })) })),
+    "environment.run": operate(threadKey, row({ actionId: id, environmentRequest: opt(row({ cwd: opt(text(4096, 1)) })) }), environmentRunResult),
+    "environment.stop": operate(threadKey, row({ actionId: id, environmentRequest: opt(row({ mode: one("stop", "terminate") })) }), environmentRunResult),
+    "environment.set": manage(threadKey, row({
+      environmentId: id, environmentRequest: opt(row({ clear: bool, actionId: opt(id) })),
+    }), row({ revision, environmentResult: opt(row({
+      backend: nativeBackend, threadId: id, codexEnvironmentRuntime: opt(runtime),
+    })) })),
+    "launchpad.ensure": manage(directory, row({ ensure: opt(launchpadFields.ensure) }),
+      row({ revision, ensured: opt(launchpadFields.ensured) })),
+    "directory.attach": manage(threadKey, row({ dirId: text(4106, 1), attachment: opt(row({ preferredBackend: opt(nativeBackend) })) }),
+      row({ revision, attachedDirectory: opt(launchpadFields.attached) })),
+    "directory.detach": manage(threadKey, row({ dirId: text(4106, 1), detachment: opt(row({
+      id, path: label, label, kind: one("local", "worktree"), worktreePath: opt(label),
+    })) }), row({ revision, detachedDirectory: opt(launchpadFields.detached) })),
     "launchpad.materialize": manage(directory, row({
       operationId: opt(id), submittedAt: opt(u53), input: opt(body), resources: opt(resources),
       launchpad: opt(row({
@@ -1017,53 +1536,71 @@ function buildCommands() {
       scheduledFor: opt(u53), releaseLaunchpadOnSubmit: opt(bool), codexEnvironmentSetupProgressKey: opt(id),
       codexEnvironmentSelector: opt(id), worktreeBase: opt(one("current_branch", "default_branch")),
       requiredWorkMode: opt(one("local", "worktree")), collaborationMode: opt(collaborationMode), reviewTarget: opt(reviewTarget),
-    }), row({
-      ...createdThread, workMode: one("local", "worktree"), linkedDirectory: opt(linkedDirectory), turnId: opt(id),
-      scheduledAction: opt(row({
-        id, kind: one("turn", "review", "notification"), origin: one("desktop", "messaging", "agent"),
-        status: one("held", "scheduled", "dispatching", "queued", "started", "cancelled", "failed"),
-        scheduledFor: u53, createdAt: u53, updatedAt: u53,
-      })),
-      codexSkillProfile: opt(row({ profileId: id, profileName: label, hiddenSkills: array(label, 4096) })),
-      codexSkillProfilePersistenceFailure: opt(launchFailure), turnStartFailure: opt(row({ message: body, phase: one("turn", "review") })),
-    })),
-    "launchpad.manage": manage(directory, row({ action: one("create", "cancel"), revision, operationId: opt(id) })),
+    }), materialized),
+    "launchpad.manage": manage(union(directory, row({ creationKey: row({ operationId: id }) })),
+      union(row({ action: one("create", "cancel"), revision, operationId: opt(id) }), row({ cancelCreation: lit(true) })),
+      row({ revision, creationStatus: opt(creationStatus) })),
     "files.record": manage(threadKey, row({ files: array(file, 100) })),
+  });
+  const workspaceCommands = () => ({
     "git.clone": writeGit(union(project, ownerTarget), row({
       repository: text(2048, 1), branch: opt(id), root: opt(text(4096, 1)), folderName: opt(text(255, 1)),
     }), union(row({ directoryKey: text(4106, 1), directoryPath: text(4096, 1), directoryLabel: label }), row({ cancelled: lit(true) }))),
     "git.cancelClone": writeGit(union(project, ownerTarget), request, row({ requested: bool })),
-    "git.detach": writeGit(threadKey, pull),
-    "git.autoDispatch": writeGit(pull, flag),
-    "git.cancelDispatch": writeGit(pull, request),
-    "git.dispatch": writeGit(pull, row({ expectedHead: id })),
-    "git.watch": writeGit(pull, flag),
-    "git.automation": writeGit(project, policy),
-    "git.resolveWake": writeGit(project, row({ wakeId: id, decision: one("resume", "dismiss") })),
-    "git.squashMerge": writeGit(pull, row({ expectedHead: id, expectedBase: id, strategy: lit("squash") }), row({ sha: id })),
-    "git.expectedBranch": writeGit(directory, branch),
-    "git.retainDrift": writeGit(directory, branch),
-    "git.switch": writeGit(directory, branch),
-    "git.draft": writeGit(directory, branch, row({ message: body })),
-    "git.commitPush": writeGit(directory, row({ expectedHead: id, message: body, branch: id })),
-    "git.handoff": writeGit(threadKey, move),
-    "git.newWorktree": writeGit(threadKey, move),
-    "git.recreate": writeGit(threadKey, move),
-    "git.moveMain": writeGit(threadKey, move),
-    "git.remove": writeGit(threadKey, row({ dirId: id, lease: id })),
+    "git.detach": writeGit(threadKey, row({ repository: id, pr: integer(1, 0xffffffff), provider: opt(id) }),
+      row({ revision, detached: opt(row({ backend: nativeBackend, threadId: id, detachedPrKeys: array(id, 128), prs: array(pullRequest, 128) })) })),
+    "git.autoDispatch": writeGit(union(pull, row({ gitThread: threadKey, prKey: opt(id) })), flag,
+      row({ revision, autoFix: opt(row({ backend: nativeBackend, threadId: id, enabled: bool, prKey: opt(id) })) })),
+    "git.cancelDispatch": writeGit(union(pull, gitThread), union(request, row({ fingerprint: id, pending: lit(true) })),
+      row({ revision, cancellation: opt(row({ backend: nativeBackend, threadId: id, fingerprint: id, cancelled: bool })) })),
+    "git.dispatch": writeGit(union(pull, gitThread), union(row({ expectedHead: id }), row({ fingerprint: id, pending: lit(true) })),
+      row({ revision, acceptance: opt(row({ backend: nativeBackend, threadId: id, fingerprint: id, accepted: bool })) })),
+    "git.watch": writeGit(union(pull, gitThread), union(flag, row({ watchCommand })),
+      row({ revision, watchResult: opt(watchResult) })),
+    "git.automation": writeGit(project, union(policy, row({ automation: automationSettings })),
+      row({ revision, configured: opt(row({ directoryKey: id, automation: automationSettings })) })),
+    "git.resolveWake": writeGit(project, union(row({ wakeId: id, decision: one("resume", "dismiss") }),
+      row({ resolutions: array(resolveWake, 512, 1) })), row({ revision, results: opt(array(row({
+        entryId: id, status: one("sent", "discarded", "suppressed", "not_found", "failed"), error: opt(body),
+      }), 512)) })),
+    "git.squashMerge": writeGit(union(pull, row({ gitThread: threadKey, repository: id, pr: integer(1, 0xffffffff), url: label })),
+      row({ expectedHead: id, expectedBase: id, strategy: lit("squash"), rememberMethod: opt(bool) }),
+      union(row({ sha: id }), row({ gitMerge: mergeOutcome }))),
+    "git.expectedBranch": writeGit(union(directory, gitThread), union(branch,
+      row({ gitAction: row({ branch: id }) })), union(changed, row({ gitResult: updatedBranch }))),
+    "git.retainDrift": writeGit(union(directory, gitThread), union(branch,
+      row({ gitAction: row({ expectedBranch: id, observedBranch: id }) })), union(changed, row({ gitResult: retainedBranch }))),
+    "git.switch": writeGit(union(directory, gitThread), union(branch,
+      row({ gitAction: row({ branch: id }) })), union(changed, row({ gitResult: switchedBranch }))),
+    "git.draft": writeGit(union(directory, gitThread), union(branch,
+      row({ gitAction: lit(true) })), union(row({ message: body }), row({ gitResult: draftedMessage }))),
+    "git.commitPush": writeGit(union(directory, gitThread), union(row({ expectedHead: id, message: body, branch: id }),
+      row({ gitAction: row({ remote: id, message: body }) })), union(changed, row({ gitResult: pushResult }))),
+    "git.handoff": writeGit(threadKey, union(move, row({ gitAction: handoff })), union(changed, row({ gitResult: handedOff }))),
+    "git.newWorktree": writeGit(threadKey, union(move, row({ gitAction: handoff })), union(changed, row({ gitResult: handedOff }))),
+    "git.recreate": writeGit(threadKey, union(move, row({ gitAction: row({
+      worktreePath: id, skipCheckpoint: opt(bool), detached: opt(bool),
+    }) })), union(changed, row({ gitResult: recreated }))),
+    "git.moveMain": writeGit(threadKey, union(move, row({ gitAction: row({
+      worktreePath: id, approvedLockReason: opt(body),
+    }) })), union(changed, row({ gitResult: moved }))),
+    "git.remove": writeGit(threadKey, union(row({ dirId: id, lease: id }), row({ gitAction: array(removal, 256, 1) })),
+      union(changed, row({ gitResult: row({ results: array(removed, 256) }) }))),
     "pty.open": shell(ownerTarget, row({ ...size, dirId: opt(id), thread: opt(threadKey),
       streamId: opt(bindingId), resumeSessionId: opt(id) }), pty),
     "pty.resize": shell(terminal, row({ ...binding, ...size })),
     "pty.detach": shell(terminal, row(binding)),
     "pty.reattach": shell(terminal, row({ lease: opt(id), streamId: bindingId, lastOutputSeq: u64 }), snapshot),
-    "pty.close": shell(terminal, row({ lease: id, retainHistory: opt(bool), streamId: opt(bindingId) })),
+    "pty.close": shell(terminal, union(row({ lease: id, retainHistory: opt(bool), streamId: opt(bindingId) }),
+      row({ backgroundThread: threadKey })), row({ revision, terminated: opt(bool) })),
     "tcp.lease": forward(service, row({ port: positive, requestedExpiry: u64 }), lease),
     "tcp.renew": forward(service, lease, lease),
     "tcp.release": forward(service, lease),
     "tcp.open": forward(service, tcpBinding, tcpBinding),
     "tcp.close": forward(service, tcpBinding),
     "tcp.remove": forward(service, lease),
-    "dependency.write": command(4, 8n)(threadKey, row({ action: one("upsert", "remove"), edge, revision })),
+    "dependency.write": command(4, 8n)(threadKey, union(row({ action: one("upsert", "remove"), edge, revision }),
+      row({ dependencyMutation })), row({ revision, dependencyReply: opt(dependencyReply) })),
     "todo.write": todos(workScope, row({ ...todoAction, title: label, status: id })),
     "todo.review": todos(workScope, review),
     "todo.resolve": todos(workScope, row(todoAction)),
@@ -1105,40 +1642,77 @@ function buildCommands() {
     "handoff.import": receiveHandoff(ownerTarget, row({
       handoffId: id, file: pushedFile, targetRepositoryPath: opt(text(4096, 1)), automatedInitiator: opt(bool),
     }), handoffResult),
-    "messaging.deliver": deliver(destination, row(message)),
+    "messaging.deliver": deliver(destination, row({ ...message, delivery: opt(row({ context: originalContext, action: deliveryAction })) }),
+      row({ revision, reply: opt(destinationReply) })),
     "file.push": command(2, 512n)(ownerTarget, row({ ref: row({ ...resourceIdentity, purpose: lit("filePush") }) }),
       pushedFile),
     "messaging.exportOriginal": deliver(originalContext, row({ attachmentId: id, receiptId: id }), original),
     "pty.rename": shell(terminal, row({ lease: id, name: label })),
     "messaging.upload": deliver(destination, ref),
-    "factory.step": build(project, factory),
-    "factory.pr": command(8, 1056n)(project, row({ factory, branch: id, base: id, title: label })),
-    "factory.continuation": build(threadKey, row({ factory, enabled: bool })),
-    "factory.autopilot": build(project, policy),
-    "factory.refinery": build(project, row({ factory, assignee: peer })),
+    "factory.step": build(project, union(row({ projectKey: id, runId: id, step: id, generation: u64, dispatch: opt(fleetDispatch) }),
+      row({ factoryAction: factoryV2.advance })), row({ revision, dispatched: opt(fleetDispatched), factoryReply: opt(factoryV2.advanced) })),
+    "factory.pr": command(8, 1056n)(project, union(row({ factory, branch: id, base: id, title: label }),
+      row({ factoryAction: factoryV2.open })), row({ revision, factoryReply: opt(factoryV2.opened) })),
+    "factory.continuation": build(threadKey, union(row({ factory, enabled: bool }),
+      row({ factoryAction: factoryV2.control })), row({ revision, factoryReply: opt(factoryV2.controlled) })),
+    "factory.autopilot": build(project, union(row({ enabled: bool, revision, configure: opt(fleetConfiguration) }),
+      row({ factoryAction: factoryV2.setMode })), row({ revision, configured: opt(fleetConfigured), factoryReply: opt(factoryV2.modeResult) })),
+    "factory.refinery": build(project, union(row({ factory, assignee: peer }),
+      row({ factoryAction: factoryV2.sync })), row({ revision, factoryReply: opt(factoryV2.synced) })),
     "research.work": investigate(run, work),
     "research.prepare": investigate(run, row({ instructions: body })),
     "research.withdraw": investigate(run, work),
     "research.update": investigate(run, researchItem),
     "research.harnessStart": investigate(run, model),
     "research.harnessReconcile": investigate(run, work),
-    "checkout.request": checkout(ownerTarget, row({ resourceId: id, units: positive, durationMs: bigint(1n), holder: peer }), allocation),
-    "checkout.extend": checkout(allocation, row({ expiry: u64 }), allocation),
-    "checkout.release": checkout(allocation, empty),
-    "checkout.cancel": checkout(ownerTarget, request),
-    "checkout.delegate": checkout(allocation, row({ delegate: peer }), allocation),
-    "admin.reloadMcp": host(ownerTarget, empty),
-    "admin.launch": host(ownerTarget, row({ applicationId: id })),
-    "admin.trust": host(project, flag),
-    "admin.icon": host(ownerTarget, row({ icon: id })),
-    "admin.name": host(ownerTarget, row({ shortName: id })),
-    "admin.intake": host(ownerTarget, row({ peerId: peer })),
-    "admin.peerPolicy": host(ownerTarget, access),
-    "admin.membership": host(ownerTarget, row({ peerId: peer, member: bool })),
-    "outpost.modelSync": host(ownerTarget, model),
-    "outpost.update": host(ownerTarget, row({ version: id })),
+    "checkout.request": checkout(ownerTarget, row({ resourceId: id, units: positive, durationMs: bigint(1n), holder: peer,
+      authorityAction: opt(checkoutAction) }), union(allocation, checkoutOutcome)),
+    "checkout.extend": checkout(allocation, row({ expiry: u64, authorityAction: opt(checkoutAction) }), union(allocation, checkoutOutcome)),
+    "checkout.release": checkout(allocation, row({ authorityAction: opt(checkoutAction) }), union(changed, checkoutOutcome)),
+    "checkout.cancel": checkout(ownerTarget, row({ requestId: id, authorityAction: opt(checkoutAction) }), union(changed, checkoutOutcome)),
+    "checkout.delegate": checkout(allocation, row({ delegate: peer, authorityAction: opt(checkoutAction) }), union(allocation, checkoutOutcome)),
+  });
+  const administration = () => ({
+    "admin.reloadMcp": host(ownerTarget, row({ reloadThread: opt(threadKey) })),
+    "admin.launch": host(ownerTarget, row({ applicationId: id, launch: opt(row({
+      kind: one("editor", "terminal"), targetPath: label, targetLine: opt(u32), targetColumn: opt(u32),
+    })) })),
+    "admin.trust": host(project, row({ enabled: bool, trust: opt(row({ configPath: opt(label) })) }),
+      row({ revision, trustResult: opt(row({ projectPath: label, configPath: opt(label), trusted: bool })) })),
+    "admin.icon": host(ownerTarget, row({ icon: id, assignment: opt(override) }),
+      row({ revision, assignments: opt(array(row({ ...assignment, icon: one(...CELESTIAL_ICON_IDS) }), 256)) })),
+    "admin.name": host(ownerTarget, row({ shortName: id, assignment: opt(override) }),
+      row({ revision, entries: opt(array(row({ ...assignment, basis: label, shortLabel: label }), 256)) })),
+    "admin.intake": host(ownerTarget, row({ peerId: peer, intake: opt(row({
+      requestId: id, request: body, directoryKey: opt(label), input: opt(body),
+    })), resources: opt(resources) }), row({ revision, intakeResult: opt(intakeResult) })),
+    "admin.peerPolicy": host(ownerTarget, row({
+      peerId: peer, role: one(...Object.values(PeerRole)), revision,
+      assignedRole: opt(one("full", "contained")), sequence: opt(u53),
+    })),
+    "admin.membership": host(ownerTarget, row({ peerId: peer, member: bool, declaredRole: opt(one("full", "contained")) }),
+      row({ revision, assignedRole: opt(one("full", "contained")) })),
+    "outpost.modelSync": host(ownerTarget, row({
+      backend: id, model: id, effort: opt(id), providers: opt(array(row({
+        id, name: label, port: integer(1, 65535), placeholder: label, models: opt(array(id, 512)),
+        discoverModels: opt(bool), contextWindowCap: opt(u53), harnesses: opt(array(one("codex", "opencode"), 2)), local: opt(bool),
+      }), 256)),
+    }), row({ revision, sync: opt(union(lit("synced"), row({ conflicts: array(id, 256), reason: body }),
+      row({ status: lit("failed"), reason: body }))) })),
+    "outpost.update": host(ownerTarget, row({ version: id, details: opt(lit(true)) }), row({
+      revision, installation: opt(row({ status: one("updated", "up_to_date", "unsupported", "failed"),
+        currentVersion: opt(id), targetVersion: opt(id), restarting: opt(bool), message: body })),
+    })),
     "outpost.shutdown": host(ownerTarget, row({ drainMs: u32 })),
-  };
+    "tcp.declareLink": forward(threadKey, linkEndpoint, threadService),
+    "tcp.stopServer": forward(threadKey, row(serverIdentity)),
+    "todo.change": todos(ownerTarget, ownerWork.todoChangeRequest, ownerWork.todoChangeReply),
+    "operator.respond": operate(row({ owner: peer, operatorAction: one("reply", "markSeen", "dismiss") }),
+      ownerWork.operatorRespondRequest, ownerWork.operatorRespondReply),
+    "research.apply": investigate(ownerTarget, ownerWork.researchApplyRequest, ownerWork.researchApplyReply),
+    "notifications.change": operate(ownerTarget, ownerWork.notificationsChangeRequest, ownerWork.notificationsChangeReply),
+  });
+  return { ...placementCommands(), ...turnCommands(), ...workspaceCommands(), ...administration() };
 }
 
 export const commands = /* @__PURE__ */ buildCommands();
@@ -1197,6 +1771,44 @@ const streamId = integer(0x40000000, 0x7fffffff);
 const relay = row({ linkStreamId: streamId });
 const relayed = row({ ownerLinkStreamId: streamId });
 const ack = row({ subId: u32, current: replayCursor });
+
+// CONNECT v8: the TCP streams behind one localhost link, carried in calls
+// because a phone has no Lane 4. The phone numbers the streams. `end` is a
+// FIN, `reset` drops the stream, and `hold` asks the other side to pause it.
+export const linkStreams = array(refine(row({
+  stream: integer(1, 0xffffffff), data: opt(bytes(32768, 1)), end: opt(lit(true)), reset: opt(lit(true)), hold: opt(bool),
+}), "a stream change", item => item.data !== undefined || !!item.end || !!item.reset || item.hold !== undefined), 64);
+export type LinkStreams = Infer<typeof linkStreams>;
+const link = row({ link: u32 });
+const empty = row({});
+const linkCalls = {
+  open: [row({
+    tag: lit("open"), thread: threadKey, protocol: one("http", "https"),
+    host: one("localhost", "127.0.0.1", "::1"), port: integer(1024, 65535),
+    // Absent for the gateway's own threads.
+    owner: opt(peer),
+  }), link],
+  pull: [row({ tag: lit("pull"), link: u32 }), row({ streams: linkStreams })],
+  push: [row({ tag: lit("push"), link: u32, streams: linkStreams }), empty],
+  close: [row({ tag: lit("close"), link: u32 }), empty],
+} as const;
+export type LinkOpen = Infer<(typeof linkCalls)["open"][0]>;
+
+// CONNECT v9: a phone sends the images of one message ahead of it, in calls
+// that fit its frames. They are named by content, so a repeated piece changes
+// nothing, and a turn that names them is bound to exactly these bytes.
+const imageCalls = {
+  // Asks before anything is sent. A refusal is a sentence for the person.
+  check: [refine(row({
+    tag: lit("check"), thread: opt(threadKey), launch: opt(row({ backend: id, model: opt(id) })),
+  }), "one destination", v => !v.thread !== !v.launch), row({ refusal: opt(text(240, 1)) })],
+  put: [refine(row({
+    tag: lit("put"), digest, mediaType: imageType, length: integer(1, maxConnectImageBytes),
+    offset: integer(0, maxConnectImageBytes), data: bytes(connectImagePiece, 1),
+  }), "one aligned piece", v => v.offset % connectImagePiece === 0
+    && v.data.length === Math.min(connectImagePiece, v.length - v.offset)), row({ complete: bool })],
+} as const;
+export type ImageCall = Infer<(typeof imageCalls)["check"][0]> | Infer<(typeof imageCalls)["put"][0]>;
 export const reset = row({ subId: u32, current: replayCursor, reasonCode: u16 });
 export const close = row({ subId: u32, reasonCode: opt(u16) });
 export function eventBatch<T>(event: Schema<T>) {
@@ -1305,6 +1917,17 @@ function buildRegistry() {
       let requiredGrantScopes = mask;
       if (key === Id.THREAD_LIST) {
         const selected = listScope.parse(value.scope, "encode", []).value;
+        if ((selected.kind === "project" && selected.projectPicker) || (selected.kind === "archive" && selected.archiveLookup)) {
+          if (selected.projection !== "full" || value.anchor || value.knownRev || value.knownBaseline || value.resume
+            || (selected.kind === "project" && (selected.selector.projectKey !== "picker" || selected.selector.group))
+            || (selected.kind === "archive" && (selected.selector.length > 100
+              || selected.selector.some(key => key.backend !== selected.selector[0]?.backend)))) {
+            throw new SchemaError("constraint", ["collection.read"], "bounded project or archived lookup");
+          }
+          return { requiredGrantScopes: 1n, additionalProfiles: [[2, 5]] as const,
+            responseSchema: selected.kind === "project" ? collectionResponse(pickerProject, pickerMetadata)
+              : collectionResponse(archivedThread, archiveMetadata) };
+        }
         if (selected.kind === "connect-owner") {
           if ((value.pageLimit ?? 50) > 50 || value.anchor || (value.knownRev && value.cursor) || value.knownBaseline || value.resume) {
             throw new SchemaError("constraint", ["collection.read"], "bounded Connect owner page");
@@ -1366,8 +1989,23 @@ function buildRegistry() {
         projection = connectTodoRow;
       } else if (key === Id.PEER_DIRECTORY && (navigationVersion ?? 0) < 2) {
         projection = portablePeer;
+      } else if (key === Id.THREAD_DEPENDENCIES) {
+        const selected = collections[Id.THREAD_DEPENDENCIES].scope.parse(value.scope, "encode", []).value;
+        if (selected.kind === "feed" && selected.dependencySelection) {
+          return { requiredGrantScopes: 3n, additionalProfiles: [[1, 1], [2, 5]] as const,
+            responseSchema: collectionResponse(dependency, dependencyMetadata) };
+        }
+      } else if (key === Id.SCHEDULED_ACTIONS) {
+        const selected = collections[Id.SCHEDULED_ACTIONS].scope.parse(value.scope, "encode", []).value;
+        if (selected.kind === "project" && selected.scheduleSelection) {
+          requiredGrantScopes = 3n;
+          return { requiredGrantScopes, additionalProfiles: [[1, 1], [2, 5]] as const,
+            responseSchema: collectionResponse(collections[Id.SCHEDULED_ACTIONS].item, scheduleMetadata) };
+        }
       } else if (key === Id.THREAD_QUEUE) {
-        const entry = queueScope.parse(value.scope, "encode", []).value.kind === "entry";
+        const selected = queueScope.parse(value.scope, "encode", []).value;
+        const entry = selected.kind === "entry";
+        if (entry && selected.inspect) profileVersion = 5;
         requiredGrantScopes = entry ? 3n : mask;
         projection = entry ? queueEntry : queueSummary;
       }
@@ -1389,7 +2027,11 @@ function buildRegistry() {
 
   register("thread.describe", 2, 1n, describe, detail, {}, request => ({ responseSchema: descriptionFor(request) }));
   register("thread.history", 2, 3n, history, portableHistory, {}, request =>
-    request.desktop ? { profileVersion: 4, responseSchema: historyWindow } : {});
+    request.images ? { additionalProfiles: [[ProfileId.CONNECT, 9]], responseSchema: imageHistory }
+      : request.desktop ? { profileVersion: 4, responseSchema: historyWindow } : {});
+  register("search.threads", 1, 3n, ownerSearchRequest, ownerSearchSummary, {
+    profileVersion: 2, additionalProfiles: [[2, 5]], streaming: "server_stream", coreFeatureBits: Feature.CORE_RPC_CANCEL, streamItemSchema: ownerSearchHit,
+  });
   register("search.content", 1, 3n,
     row({ scope: tagged("kind", 1, [["thread", threadScope], ["project", row({ kind: lit("project"), projectKey: id, backend: opt(id) })]] as const), query: id, limit }), row({ count: u32 }), {
       streaming: "server_stream", coreFeatureBits: Feature.CORE_RPC_CANCEL,
@@ -1397,8 +2039,133 @@ function buildRegistry() {
     });
   for (const tag of Object.keys(queries) as QueryTag[]) {
     const q = queries[tag];
+    if (tag === "owner.watch") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag, profileVersion: 5 });
+      continue;
+    }
+    if (tag === "todo.cards" || tag === "operator.queue" || tag === "research.records" || tag === "notifications.inbox") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag, additionalProfiles: [[2, 5]] });
+      continue;
+    }
+    if (tag === "factory.projects") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        selector.projectSelection ? { additionalProfiles: [[2, 5]] } : {});
+      continue;
+    }
+    if (tag === "factory.items" || tag === "factory.prStates") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        selector.peerQuery ? { additionalProfiles: [[2, 5]], requiredGrantScopes: q.mask | 1n } : {});
+      continue;
+    }
+    if (tag === "thread.backends") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        selector.providerQuery ? { profileVersion: 5, requiredGrantScopes: q.mask | 2n } : {});
+      continue;
+    }
+    if (tag === "factory.policies") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        selector.fleet || selector.repositories ? { additionalProfiles: [[2, 5]], requiredGrantScopes: q.mask | 1n } : {});
+      continue;
+    }
+    if (tag === "navigation.launchpad" || tag === "launchpad.status") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        "configuration" in selector || "creationStatus" in selector ? { additionalProfiles: [[2, 5]] } : {});
+      continue;
+    }
+    if (tag === "pty.list") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        selector.background ? { additionalProfiles: [[2, 5]], requiredGrantScopes: q.mask | 1n } : {});
+      continue;
+    }
+    if (tag === "git.heldWakes") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        selector.detailed ? { additionalProfiles: [[2, 5]] } : {});
+      continue;
+    }
+    if (tag === "git.preflight" || tag === "git.drift" || tag === "git.plan" || tag === "git.lock") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        "gitThread" in selector ? { additionalProfiles: [[2, 5]] } : {});
+      continue;
+    }
+    if (tag === "git.forge") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        selector.forgeRead ? { requiredGrantScopes: q.mask | 2n, additionalProfiles: [[2, 5]] } : {});
+      continue;
+    }
+    if (tag === "git.status" || tag === "git.pullRequests" || tag === "git.workingState" || tag === "git.commits" || tag === "git.diff") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        "unpublished" in selector ? { requiredGrantScopes: q.mask | 2n, additionalProfiles: [[2, 5]] }
+          : "refreshIntent" in selector || "refreshTrigger" in selector || "directoryRefresh" in selector
+            ? { additionalProfiles: [[2, 5]] } : {});
+      continue;
+    }
+    if (tag === "messaging.platforms" || tag === "admin.applications" || tag === "admin.capture" || tag === "admin.load") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        selector.observation ? { additionalProfiles: [[2, 5]] } : {});
+      continue;
+    }
+    if (tag === "thread.skills" || tag === "model.recents" || tag === "files.recent") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        "skillRequest" in selector || "recentScope" in selector || "references" in selector ? { profileVersion: 5 } : {});
+      continue;
+    }
+    if (tag.startsWith("mcp.")) {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        "mcpDetails" in selector || "invocation" in selector ? { profileVersion: 5 } : {});
+      continue;
+    }
+    if (tag === "agent.memory" || tag === "rewind.preview") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        "memoryRead" in selector || "promptTarget" in selector ? { profileVersion: 5 } : {});
+      continue;
+    }
+    if (tag === "queue.lookup") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag, profileVersion: 5 });
+      continue;
+    }
+    if (tag === "checkout.discovery") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        selector.authorityQuery ? { additionalProfiles: [[2, 5]] } : {});
+      continue;
+    }
+    if (tag === "messaging.destinations") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        selector.lookup ? { profileVersion: 2 } : {});
+      continue;
+    }
+    if (tag === "admin.hostPolicy") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        selector.facts ? { additionalProfiles: [[2, 5]] } : {});
+      continue;
+    }
+    if (tag === "usage.activity" || tag === "usage.analysis" || tag === "output.inspect") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        "window" in selector || "options" in selector || "source" in selector ? { profileVersion: 5 } : {});
+      continue;
+    }
+    if (tag === "tcp.servers") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, {
+        variant: tag, profileVersion: 3, additionalProfiles: [[2, 5]],
+      });
+      continue;
+    }
+    if (tag === "tools.history" || tag === "tcp.services" || tag === "usage.pricing") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) => {
+        if (tag === "tcp.services") return "declarations" in selector ? { profileVersion: 2, additionalProfiles: [[2, 5]] }
+          : "thread" in selector ? { profileVersion: 2 } : {};
+        return "detail" in selector || "ledger" in selector || "lineage" in selector ? { profileVersion: 5 } : {};
+      });
+      continue;
+    }
+    if (tag === "thread.admission" || tag === "search.metadata") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        "ownerAdmission" in selector ? { profileVersion: 5, requiredGrantScopes: q.mask | 2048n }
+          : "jump" in selector || "rankedMetadata" in selector ? { profileVersion: 5 } : {});
+      continue;
+    }
     if (tag === "navigation.workspace") {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) => ({
+        ...(selector.pageIdentity && { additionalProfiles: [[2, 5] as const] }),
         responseSchema: refine(queries[tag].result, "matching workspace page", page => !workspacePageError(selector, page)),
       }));
       continue;
@@ -1417,12 +2184,17 @@ function buildRegistry() {
     const { profileId, mask } = commands[tag];
     const { dispatch, lookup, receipt } = commandSchemas(tag);
     const additionalProfiles: Gate["additionalProfiles"] =
-      tag === "factory.pr" ? [[5, 1]] : tag === "review.messaging" ? [[7, 1]] : [];
+      tag === "tcp.declareLink" || tag === "tcp.stopServer"
+      || tag === "todo.change" || tag === "operator.respond" || tag === "research.apply" || tag === "notifications.change" ? [[2, 5]] : tag === "factory.pr" ? [[5, 1]] : tag === "review.messaging" ? [[7, 1]] : [];
     const shared = {
       variant: tag, additionalProfiles,
+      ...(tag === "tcp.stopServer" && { profileVersion: 3 }),
       coreFeatureBits: tag === "pty.reattach" ? relayFeature : 0n,
     };
     function turnGate(target: object) {
+      if (tag === "operator.respond" && "operatorAction" in target && target.operatorAction === "markSeen") {
+        return { requiredGrantScopes: 3n };
+      }
       if (tag === "turn.start" && "durableFiles" in target) {
         if ("factoryAdmission" in target) throw new SchemaError("constraint", ["target"], "non-Factory file target");
         return { profileVersion: 3, requiredGrantScopes: mask | Pwf3GrantScope.SCOPE_BLOB_WRITE };
@@ -1433,13 +2205,86 @@ function buildRegistry() {
       } : undefined;
     }
     register("command.dispatch", profileId, mask, dispatch, receipt, shared, v => {
+      if (tag === "operator.respond" && "operatorAction" in v.target
+        && (!("kind" in v.typedInput) || v.target.operatorAction !== v.typedInput.kind)) {
+        throw new SchemaError("constraint", ["target"], "matching operator action");
+      }
+      if ((tag === "admin.membership" && "declaredRole" in v.typedInput)
+        || (tag === "admin.peerPolicy" && ("assignedRole" in v.typedInput || "sequence" in v.typedInput))) {
+        return { additionalProfiles: [[2, 5]] as const };
+      }
+      if ("dependencyMutation" in v.typedInput || "reloadThread" in v.typedInput) {
+        return { additionalProfiles: [...additionalProfiles, [2, 5] as const] };
+      }
+      if ("toolCall" in v.typedInput) return { profileVersion: 5, requiredGrantScopes: mask | 3n };
+      if ("recentScope" in v.typedInput || "mcpOptions" in v.typedInput || "agentEdit" in v.typedInput || "memoryEdit" in v.typedInput
+        || "rewindRequest" in v.typedInput || "undoDetails" in v.typedInput) return { profileVersion: 5 };
+      if ("factoryAction" in v.typedInput) return {
+        additionalProfiles: [...additionalProfiles, [2, 5] as const], requiredGrantScopes: mask | 4n,
+      };
+      if ("groupAction" in v.typedInput || "collapseDetails" in v.typedInput || "mount" in v.typedInput) return { profileVersion: 5 };
+      if ("ensure" in v.typedInput || "attachment" in v.typedInput && tag === "directory.attach" || "detachment" in v.typedInput
+        || "creationKey" in v.target || "cancelCreation" in v.typedInput) return { profileVersion: 5 };
+      if ("backgroundThread" in v.typedInput) return { additionalProfiles: [[2, 5]] as const, requiredGrantScopes: mask | 4n };
+      if ("gitThread" in v.target || "gitAction" in v.typedInput || (tag.startsWith("git.") && ("fingerprint" in v.typedInput
+        || "watchCommand" in v.typedInput || "automation" in v.typedInput || "resolutions" in v.typedInput
+        || "rememberMethod" in v.typedInput || "provider" in v.typedInput))) {
+        return { additionalProfiles: [[2, 5]] as const };
+      }
+      if (tag === "messaging.deliver" && "delivery" in v.typedInput && typeof v.typedInput.delivery === "object") {
+        return { profileVersion: 2, requiredGrantScopes: mask
+          | (v.typedInput.delivery.action.kind === "send_messaging_file" ? Pwf3GrantScope.SCOPE_BLOB_WRITE : 0n) };
+      }
+      if ((tag === "outpost.modelSync" && "providers" in v.typedInput)
+        || (tag === "outpost.update" && "details" in v.typedInput)) return { additionalProfiles: [[2, 5]] as const };
+      if ((tag === "factory.step" && "dispatch" in v.typedInput)
+        || (tag === "factory.autopilot" && "configure" in v.typedInput)) {
+        return { additionalProfiles: [[2, 5]] as const, requiredGrantScopes: mask | 4n };
+      }
+      if (tag.startsWith("admin.") && ("launch" in v.typedInput || "trust" in v.typedInput
+        || "assignment" in v.typedInput || "intake" in v.typedInput)) {
+        return { additionalProfiles: [[2, 5]] as const, requiredGrantScopes: attached(v.typedInput) ? mask | 512n : mask };
+      }
+      if (tag === "schedule.upsert" && "scheduleWrite" in v.typedInput && v.typedInput.scheduleWrite) {
+        const write = v.typedInput.scheduleWrite;
+        const messaging = write.operation === "create" && write.origin === "messaging" && write.review?.todo;
+        return { additionalProfiles: [[2, 5]] as const, requiredGrantScopes: messaging ? mask | 2048n : mask };
+      }
+      if ("authorityAction" in v.typedInput || "placementInput" in v.typedInput) return { additionalProfiles: [[2, 5]] as const };
+      if (tag === "approval.decide" && "screenshots" in v.typedInput) {
+        return { profileVersion: 5, requiredGrantScopes: mask | 512n };
+      }
+      if (tag === "turn.control" && "operation" in v.typedInput) {
+        return { profileVersion: 5, requiredGrantScopes: attached(v.typedInput) ? mask | 512n : mask };
+      }
+      if ("environmentRequest" in v.typedInput && v.typedInput.environmentRequest && "fallbackTurn" in v.typedInput.environmentRequest
+        && v.typedInput.environmentRequest.fallbackTurn) {
+        return { profileVersion: 5, requiredGrantScopes: 7n };
+      }
+      if ("environmentRequest" in v.typedInput) return { profileVersion: 5 };
+      if ((tag === "runtime.option" && "source" in v.typedInput)
+        || (tag === "approval.decide" && "answer" in v.typedInput)
+        || (tag === "approval.guardian" && "event" in v.typedInput)
+        || "stopDetails" in v.typedInput || "attempts" in v.typedInput || "modeDetails" in v.typedInput
+        || "modelOptions" in v.typedInput) return { profileVersion: 5 };
+      if ("queueOptions" in v.typedInput || "reviewOptions" in v.typedInput || "reviewSource" in v.typedInput || "recoveryAction" in v.typedInput
+        || "recoverNow" in v.typedInput || "compactDetails" in v.typedInput) return { profileVersion: 5 };
       const gate = turnGate(v.target);
+      if ("connectImages" in v.typedInput) {
+        // Only a phone uploads this way. Another caller would name images
+        // that its owner never received.
+        if (gate || attached(v.typedInput)) throw new SchemaError("constraint", ["typedInput"], "one kind of attachment");
+        return { additionalProfiles: [[ProfileId.CONNECT, 9]] as const, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client] };
+      }
       if (tag === "turn.start") {
         const files = "durableFiles" in v.target;
         if (files !== ("durableFiles" in v.typedInput)) {
           throw new SchemaError("constraint", ["typedInput"], "matching durable file markers");
         }
-        if (files && gate) return gate;
+        if (files && gate) {
+          const layout = "durableFiles" in v.typedInput && v.typedInput.durableFiles;
+          return layout && typeof layout === "object" && "displayNames" in layout ? { ...gate, profileVersion: 5 } : gate;
+        }
       }
       if (!attached(v.typedInput)) return gate ?? {};
       return {
@@ -1447,7 +2292,8 @@ function buildRegistry() {
         additionalProfiles: [...(gate?.additionalProfiles ?? additionalProfiles), [2, 2]],
       };
     });
-    register("command.receipt", profileId, mask, lookup, receipt, shared, v => turnGate(v.target) ?? {});
+    register("command.receipt", profileId, mask, lookup, receipt, shared, v =>
+      "creationKey" in v.target ? { profileVersion: 5 } : "gitThread" in v.target ? { additionalProfiles: [[2, 5]] as const } : turnGate(v.target) ?? {});
   }
 
   const bulk = { profileVersion: 2 };
@@ -1462,8 +2308,25 @@ function buildRegistry() {
     };
   }
 
-  register("resource.prepare", 2, 512n, prepare, row({ ref: resourceRef, status }), bulk,
-    v => resourceGate(v.purpose));
+  register("resource.prepare", 2, 512n, prepare, row({
+    ref: resourceRef, status,
+    media: opt(tagged("kind", 1, [
+      ["pdf", row({ kind: lit("pdf"), offset: u53, totalBytes: u53, fileVersion: opt(id) })],
+      ["pdfCover", row({ kind: lit("pdfCover"), width: u32, height: u32, pageCount: u32 })],
+      ["image", row({ kind: lit("image"), preview: opt(lit(true)) })],
+    ] as const)),
+  }), bulk, v => {
+    const gate = resourceGate(v.purpose);
+    if (v.direction === "download" && "url" in v.selector) {
+      const { preview, offset, maxBytes, kind } = v.selector;
+      if (v.purpose !== "transcriptMedia" || (preview && kind !== "image")
+        || (kind !== "pdf" && (offset !== undefined || maxBytes !== undefined))) {
+        throw new SchemaError("constraint", ["selector"], "retained media selector");
+      }
+      if (v.target.kind === "owner" || preview || offset !== undefined || maxBytes !== undefined) return { ...gate, profileVersion: 5 };
+    }
+    return gate;
+  });
   const open = refine(row({
     ref: resourceRef, direction: one("upload", "download"), streamId: bindingId,
     verifiedOffset: u64, prefixDigest: opt(digest),
@@ -1491,6 +2354,18 @@ function buildRegistry() {
     });
   }
 
+  // Direct only. The gateway opens the port as itself, and that owner's Allow
+  // port forwarding and thread checks decide, as they do for a desktop viewer.
+  for (const [tag, [request, response]] of Object.entries(linkCalls)) {
+    register<unknown>("connect.link", ProfileId.CONNECT, 7n, request, response, {
+      variant: tag, profileVersion: 8, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
+    });
+  }
+  for (const [tag, [request, response]] of Object.entries(imageCalls)) {
+    register<unknown>("connect.image", ProfileId.CONNECT, 7n, request, response, {
+      variant: tag, profileVersion: 9, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
+    });
+  }
   register("events.subscribe", ProfileId.CONNECT, 3n,
     refine(subscription("dashboard", dashboardScope), "direct dashboard", v => !v.route), ack, {
       variant: "dashboard", lane: 3, streaming: "server_stream", profileVersion: 2, requiresConnectIngress: true,
@@ -1498,7 +2373,12 @@ function buildRegistry() {
       streamItemSchema: dashboardBatch(refine(dashboardChange, "matching dashboard", event =>
         validDashboard(event.metadata, event.upserts, event.order))),
     });
-  subscribe("thread", 2, 3n, threadKey, turn);
+  register("events.subscribe", 2, 1n, subscription("owner", watchScope), ack, {
+    variant: "owner", profileVersion: 5, lane: 3, streaming: "server_stream", streamItemSchema: eventBatch(ownerEvent),
+  }, request => ({
+    streamItemSchema: eventBatch(refine(ownerEvent, "matching owner interest", event => event.interest === request.scope.interest)),
+  }));
+  subscribe("thread", 2, 3n, threadKey, threadEvent);
   subscribe("git", 5, 17n, directory, gitSummary, (scope, event) => event.dirId === scope.dirId);
   subscribe("terminal", 10, 64n, terminalScope, terminalState, (scope, event) => event.sessionId === scope.sessionId);
   subscribe("research", 9, 3n, run, researchItem, (scope, event) => event.runId === scope.runId);

@@ -229,6 +229,21 @@ describe("centralized host spawn environment", () => {
     },
   );
 
+  it("names the session's thread in an ACP command's environment, over what the agent asks for", async () => {
+    const root = makeTempRoot("pwragent-acp-term-thread-");
+    const spawn = vi.fn<AcpClientTerminalSpawn>(() => new MockChildProcess() as unknown as ReturnType<AcpClientTerminalSpawn>);
+    const host = new AcpClientTerminalHost({ spawn, backendId: "acp:gemini", baseEnv: { PATH: "/usr/bin" } });
+    try {
+      await host.createTerminal({
+        sessionId: "sess-1", command: "node", args: ["server.js"], cwd: root, executionMode: "full-access", workspaceRoots: [root],
+        env: { PORT: "3000", PWRAGENT_THREAD_ID: "someone-else" },
+      });
+      expect(spawn.mock.calls[0]?.[2].env).toMatchObject({ PORT: "3000", PWRAGENT_BACKEND: "acp:gemini", PWRAGENT_THREAD_ID: "sess-1" });
+    } finally {
+      host.disposeAll();
+    }
+  });
+
   it("enforces maxLiveTerminals atomically across concurrent async env resolution and blocks post-disposal spawns", async () => {
     const root = makeTempRoot("pwragent-acp-term-toctou-");
     const envGate = Promise.withResolvers<NodeJS.ProcessEnv>();

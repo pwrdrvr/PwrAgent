@@ -1,6 +1,6 @@
 import { outgoingRoute, type CollectionRoute } from "@pwragent/federation/pwf3-navigation/rpc";
 import { body, uint } from "@pwragent/federation/pwf3-navigation/wire";
-import { failure } from "@pwragent/federation/pwf3/cbor";
+import { CborSizeError, failure } from "@pwragent/federation/pwf3/cbor";
 import { decodeWireError, encodeWireError, type Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import {
   authorizeNative, decodeNativeRequest, decodeNativeResponse, encodeNativeRequest, encodeNativeResponse,
@@ -200,8 +200,18 @@ export class DomainCommandRpc {
       result = errorResult(error);
     }
     if (!signal.aborted && !this.session.signal.aborted) {
+      // A valid result can exceed the RPC byte limit once framed. Reply on
+      // this stream so a batched reader can split without losing the session.
+      let payload: Buffer;
+      try {
+        payload = result.ok ? fields(result.value) : encodeWireError(result.error);
+      } catch (error) {
+        if (!(error instanceof CborSizeError) || !result.ok) throw error;
+        result = failure(E.ERR_ITEM_TOO_LARGE);
+        payload = encodeWireError(result.error);
+      }
       this.session.send({ lane: 2, streamId: frame.streamId, flags: 0, frameType: result.ok ? 2 : 3,
-        payload: result.ok ? fields(result.value) : encodeWireError(result.error) });
+        payload });
     }
     return true;
   }

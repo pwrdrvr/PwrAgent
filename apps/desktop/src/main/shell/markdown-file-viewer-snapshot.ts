@@ -13,17 +13,23 @@ export function upsertMarkdownFileViewerSnapshot(
   current: MarkdownFileViewerSnapshot | undefined,
   request: OpenMarkdownFileViewerRequest,
 ): MarkdownFileViewerSnapshot {
-  const { file, editorApplication } = request;
-  const listed = current?.files ?? [];
-  const files = listed.some((candidate) => candidate.path === file.path)
-    ? listed.map((candidate) => candidate.path === file.path ? file : candidate)
-    : [...listed, file];
+  const { file, files: extraFiles, artifactReview, editorApplication } = request;
+  const byPath = new Map<string, MarkdownFileViewerSnapshot["files"][number]>();
+  for (const existing of current?.files ?? []) {
+    byPath.set(existing.path, existing);
+  }
+  for (const incoming of extraFiles ?? []) {
+    byPath.set(incoming.path, incoming);
+  }
+  byPath.set(file.path, file);
 
+  const nextArtifactReview = artifactReview ?? current?.artifactReview;
   return {
     ...current,
     context: request.context,
-    files,
+    files: [...byPath.values()],
     selectedPath: file.path,
+    ...(nextArtifactReview !== undefined ? { artifactReview: nextArtifactReview } : {}),
     openSequence: (current?.openSequence ?? 0) + 1,
     ...(editorApplication ? { editorApplication } : {}),
   };

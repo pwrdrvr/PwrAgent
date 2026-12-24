@@ -5,6 +5,7 @@ import type {
 } from "@pwragent/shared/contracts/agent";
 import { LaunchpadCreationOperations } from "../../src/main/app-server/launchpad-creation-operations";
 import { FederationServices, registerFederationServices, SERVICE_METHOD_CAPABILITIES } from "../../src/main/federation/federation-services";
+import { threadNamesLoopbackPort } from "../../src/main/federation/federation-service-links";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdtemp } from "node:fs/promises";
 import os from "node:os";
@@ -679,6 +680,10 @@ export async function startInProcessFederationGateway(params: {
     instanceId: gatewayInstanceId,
     allowForwarding: () => true,
     threadExists: async ({ threadId }) => threads.some((thread) => thread.id === threadId),
+    threadNamesPort: async (request, port) => await threadNamesLoopbackPort(port, {
+      readPage: async (before) => (await backend.readThread({ ...request, before })).replay,
+      readTerminals: async () => [],
+    }),
   });
   registerFederationServices(router, threadServices);
   for (const seed of params.threadServices ?? []) await threadServices.advertise({ backend: "codex", threadId: seed.threadId }, seed.args);

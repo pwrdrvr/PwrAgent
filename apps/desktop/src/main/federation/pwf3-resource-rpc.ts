@@ -32,7 +32,7 @@ type Download = {
   purpose: "filePull" | "preview" | "transcriptMedia";
   target: Target;
   selector: { path: string } | { turnId: string; itemId: string }
-    | { url: string; kind: "image" | "audio" | "pdf" | "pdfCover" };
+    | { url: string; kind: "image" | "audio" | "pdf" | "pdfCover"; preview?: true; offset?: number; maxBytes?: number };
 };
 type Prepare = Download | (Pick<ResourceRef, "name" | "digest" | "mediaType" | "length"> & {
   direction: "upload";
@@ -42,8 +42,10 @@ type Prepare = Download | (Pick<ResourceRef, "name" | "digest" | "mediaType" | "
 });
 type Open = { ref: ResourceRef; direction: Prepare["direction"]; streamId: number; verifiedOffset: bigint; prefixDigest?: Uint8Array };
 type Status = { state: "prepared" | "transferring" | "aborted" | "committed" | "expired"; verifiedOffset: bigint };
-type Prepared = { ref: ResourceRef; status: Status };
-type Source = { name: string; mediaType: string; bytes: Buffer };
+type Media = { kind: "image"; preview?: true } | { kind: "pdfCover"; width: number; height: number; pageCount: number }
+  | { kind: "pdf"; offset: number; totalBytes: number; fileVersion?: string };
+type Prepared = { ref: ResourceRef; status: Status; media?: Media };
+type Source = { name: string; mediaType: string; bytes: Buffer; media?: Media };
 type Receipt = Prepared & {
   caller: string;
   request: Prepare;
@@ -195,7 +197,9 @@ export class ResourceRpc {
 
   private next(owner: string) {
     const routing = this.host.routing;
-    const peer = this.host.session(owner) ? owner : routing?.next(owner);
+    // A direct socket may outlive its route. Follow the same selected hop
+    // as domain reads and subscriptions, including a withdrawn route.
+    const peer = routing?.next(owner);
     const session = peer && this.host.session(peer);
     if (this.disposed || !routing || routing.revoked(owner) || (peer && routing.revoked(peer))) fail();
     if (!peer || !session || session.signal.aborted) fail(E.ERR_PEER_DISCONNECTED);
@@ -232,11 +236,13 @@ export class ResourceRpc {
     }
   }
 
-  private request(owner: string, method: string, request: unknown, signal?: AbortSignal) {
+  private async request(owner: string, method: string, request: unknown, signal?: AbortSignal) {
     const session = this.next(owner);
     const call = value(encodeNativeRequest(session, method, request));
     const route = session.peer === owner ? undefined : { target: owner, path: [this.host.routing!.local] };
-    return this.call(session, call, signal ?? session.signal, route);
+    const reply = await this.call(session, call, signal ?? session.signal, route);
+    if (session !== this.next(owner)) fail(E.ERR_PEER_DISCONNECTED);
+    return reply;
   }
 
   async prepare(owner: string, request: Prepare, signal?: AbortSignal) {
@@ -538,7 +544,7 @@ export class ResourceRpc {
       if (grant) this.stage(entry, session, grant, check);
       this.reserved -= size - bytes.length;
       this.receipts.set(ref.transferId, entry);
-      return { ref, status };
+      return { ref, status, ...(source?.media && { media: source.media }) };
     } catch (error) {
       this.release(caller, size);
       throw error;
@@ -549,11 +555,14 @@ export class ResourceRpc {
 
   private stage(entry: Receipt, session: Session, grant: AbortSignal, authorize: () => void) {
     const abort = () => {
-      // Only interrupted file pushes can retain an unclaimed prefix. The
-      // original idle timer still bounds the reservation during reconnect.
-      if (session.closeCode === E.ERR_PEER_DISCONNECTED && entry.ref.purpose === "filePush" && !entry.claim
-        && (entry.status.state === "committed"
-          || (entry.status.state === "transferring" && entry.status.verifiedOffset >= 1048576n))) {
+      // Interrupted file pushes retain a verified prefix or committed stage;
+      // turnInput and messagingAttachment retain an unclaimed committed stage
+      // so a lost commit reply can be recovered after reconnect.
+      const recoverableCommit = entry.status.state === "committed"
+        && (entry.ref.purpose === "filePush" || entry.ref.purpose === "turnInput" || entry.ref.purpose === "messagingAttachment");
+      const recoverablePrefix = entry.ref.purpose === "filePush"
+        && entry.status.state === "transferring" && entry.status.verifiedOffset >= 1048576n;
+      if (session.closeCode === E.ERR_PEER_DISCONNECTED && !entry.claim && (recoverableCommit || recoverablePrefix)) {
         if (entry.status.state === "committed") entry.idle.refresh();
         entry.stage = undefined;
         entry.stream?.abort();
@@ -587,11 +596,12 @@ export class ResourceRpc {
       fail(E.ERR_RESOURCE_NOT_FOUND);
     }
     if (call.method === "resource.status") {
-      // After losing the commit reply, rebind only a verified, unclaimed
-      // stage for this exact authenticated caller. Never replay file.push.
-      if (ref.purpose === "filePush" && !entry.stage && !entry.claim && entry.bytes && status.state === "committed") {
+      // After losing a commit reply, rebind only a verified, unclaimed
+      // committed stage for this exact authenticated caller.
+      const rebindable = ref.purpose === "filePush" || ref.purpose === "turnInput" || ref.purpose === "messagingAttachment";
+      if (rebindable && !entry.stage && !entry.claim && entry.bytes && status.state === "committed") {
         check();
-        if (!this.host.resources?.filePushEnabled?.(caller)) fail();
+        if (ref.purpose === "filePush" && !this.host.resources?.filePushEnabled?.(caller)) fail();
         this.stage(entry, session, this.stageGrant(session, call.operation.requiredGrantScopes), authorize);
         clearTimeout(entry.idle);
       }
@@ -600,8 +610,9 @@ export class ResourceRpc {
     if (call.method === "resource.abort") {
       if (entry.publishing) await entry.publishing.catch(() => {});
       // A sender cleaning up after a lost commit reply must still be able to recover it.
+      const rebindable = ref.purpose === "filePush" || ref.purpose === "turnInput" || ref.purpose === "messagingAttachment";
       const surrender = "release" in open && open.release === true && !entry.claim
-        && (entry.stage?.session === session || (!entry.stage && ref.purpose === "filePush")) && entry.request.direction === "upload";
+        && (entry.stage?.session === session || (!entry.stage && rebindable)) && entry.request.direction === "upload";
       if (status.state !== "committed" || surrender) this.discard(entry, "aborted");
       return status;
     }

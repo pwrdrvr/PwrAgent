@@ -41,6 +41,19 @@ See [Factory contracts](factory-primitives.md), [Script runtime](script-runtime.
 4. The PR registry sends base-only changes to the Factory owner through `includeBaseOnly`. This clears stale evidence without triggering a model call or a merge. A pending policy lookup retains its head update and applies the latest base. Replay `factory-pr-transition.dst.property.test` for delayed delivery and the base-only cases in `app-server-ipc.test` and `factory-autopilot-write-budget.test` for notification and persistence.
 5. Replay `factory-owner-tools-wiring.test`, `factory-merge-admission.test`, `factory-risk-assessment.property.test` and `factory-conditional-merge.dst.property.test` with fixture providers. Change just the base during a delayed decision, withdraw the provider after a cache hit and change the head after the claim. Each case must leave the recording Forge untouched.
 
+## Shared projects
+
+The rules are in [One Factory project on several machines](../../../docs/factory-fleet.md). Files without a suite above are in the `__tests__` directories of `packages/shared` and `packages/owner-core`.
+
+| Rule | What to demonstrate | Where to look |
+| --- | --- | --- |
+| Setup and grants | One enrolment per machine and one shared workflow configure every checkout. A missing grant is named and never applied. | `factory-fleet-journey.integration.test`, `factory-fleet-owner.test`, `factory-fleet-peer.test`, `factory-fleet-config.test`, `factory-fleet-command.test` |
+| Placement and availability | The machine with the most free memory that accepts work is chosen. Draining, battery, metered and planned offline periods are respected, and profiles on one machine count once. | `factory-placement-availability.property.test`, `factory-availability.property.test`, `factory-host-conditions.test`, `factory-placement.spec`, `factory-machines.spec` |
+| Delivery and handover | Lose the answer, restart, change the coordinator and reconnect the old one. Each item keeps one thread. | `factory-dispatch-owner.property.test`, `factory-dispatch-delivery.property.test`, `factory-handover.property.test`, `factory-work-holders.dst.property.test`, `factory-held-work.test`, `factory-dispatch-store.test` in `packages/sqlite-storage` |
+| Budget | Shares and money already spent stay within the project budget through lost answers and lower budgets. | `factory-budget-coordinator.property.test`, `factory-fleet-read-budget.property.test` |
+| Absent machine | A member holds only its own branches. The M2 publishes its branches while the M4 and the M5 are offline. | `factory-absent-member.property.test`, `factory-federation-peer.test`, `factory-fleet-journey.integration.test` |
+| Outside work | Synthetic injected text never reaches a machine with authority. Without an Outpost the item is held. | `factory-external-isolation.property.test`, `factory-fleet-journey.integration.test` |
+
 ## PR Late acceptance
 
 The launch addendum extends §6. Each test below exercises a boundary in the release journey. A synthetic Forge response cannot establish the number of CI runs on a hosted repository. For that count use the Forge's pull request event, workflow run IDs and attempts on the candidate being accepted.

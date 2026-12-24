@@ -1,4 +1,4 @@
-import { readFile, stat } from "node:fs/promises";
+import { readFile, realpath, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -15,16 +15,23 @@ import path from "node:path";
 export const PWRAGENT_WORKTREE_LOCK_REASON =
   "PwrAgent: on a different drive from its repository; kept while that drive is disconnected";
 
+/**
+ * The ChatGPT app keeps only the newest worktrees under $CODEX_HOME/worktrees
+ * and removes the rest, uncommitted work included, unless Git has them locked.
+ * This marks PwrAgent's lock on a worktree it put there. Keep the text, as
+ * above. Earlier builds read it as someone else's lock and ask the operator
+ * before they archive the worktree.
+ */
+export const PWRAGENT_CODEX_FOLDER_LOCK_REASON =
+  "PwrAgent: used by a PwrAgent thread; locked so the ChatGPT app's worktree cleanup keeps it";
+
 type GitRunner = (args: string[]) => Promise<unknown>;
 
 /**
  * A worktree needs the lock only when its volume can be unplugged while the
  * repository stays: different from the repository's volume (a prune runs in
  * the repository, so a worktree beside it never looks missing) and from the
- * home folder's, which is always mounted. A worktree in $CODEX_HOME/worktrees
- * for a repository on an external drive is not locked: nothing can prune it
- * while the repository is reachable, and a lock there would stop Codex
- * Desktop and the operator from removing it with plain Git.
+ * home folder's, which is always mounted.
  */
 export function needsDriveLock(devices: { repository: number; worktree: number; home: number }): boolean {
   return devices.worktree !== devices.repository && devices.worktree !== devices.home;
@@ -61,16 +68,64 @@ export async function lockWorktreeOnSeparateVolume(params: {
   }
 }
 
+/** The folder whose worktrees the ChatGPT app's cleanup removes. */
+export function codexWorktreesRoot(codexHome?: string): string {
+  return path.resolve(codexHome?.trim() || process.env.CODEX_HOME?.trim() || path.join(os.homedir(), ".codex"), "worktrees");
+}
+
+/**
+ * Every folder that cleanup can run in: the Codex home PwrAgent selected, such
+ * as an auth profile's, and this process's default one. The ChatGPT app does
+ * not follow PwrAgent's selection, and earlier builds used either.
+ */
+export function codexWorktreesRoots(codexHome?: string): string[] {
+  return [...new Set([codexWorktreesRoot(codexHome), codexWorktreesRoot()])];
+}
+
+/**
+ * Locks a worktree in a folder the ChatGPT app cleans up. Returns false for
+ * a worktree elsewhere, and for one that already has any lock: every lock
+ * stops that cleanup, and another holder's reason must stay. Best effort,
+ * like the drive lock.
+ */
+export async function lockWorktreeInCodexFolder(params: {
+  worktreePath: string;
+  git: GitRunner;
+  codexRoots: readonly string[];
+}): Promise<boolean> {
+  try {
+    const worktree = await realpath(params.worktreePath);
+    const roots = await Promise.all(params.codexRoots.map((root) => realpath(root).catch(() => undefined)));
+    const inside = roots.some((root) => {
+      if (root === undefined) return false;
+      const relative = path.relative(root, worktree);
+      return relative && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+    });
+    if (!inside) return false;
+    if ((await readWorktreeLockAt(params.worktreePath)).holder !== "none") return false;
+    await params.git(["worktree", "lock", "--reason", PWRAGENT_CODEX_FOLDER_LOCK_REASON, params.worktreePath]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** A `git worktree list --porcelain` record: `locked` alone, or `locked <reason>`. */
 export type WorktreeLockRecord = { locked: boolean; lockReason?: string };
 
-export function isPwrAgentWorktreeLock(record: WorktreeLockRecord): boolean {
+/** PwrAgent's drive lock: a missing folder can mean an unplugged drive. */
+export function isPwrAgentDriveLock(record: WorktreeLockRecord): boolean {
   return record.locked && record.lockReason === PWRAGENT_WORKTREE_LOCK_REASON;
+}
+
+/** Any lock PwrAgent set, and so may clear. */
+export function isPwrAgentWorktreeLock(record: WorktreeLockRecord): boolean {
+  return isPwrAgentDriveLock(record) || (record.locked && record.lockReason === PWRAGENT_CODEX_FOLDER_LOCK_REASON);
 }
 
 /**
  * A worktree's lock, from its own Git directory. `pwragent` is only
- * PwrAgent's drive lock: PwrAgent's removal clears it first, so it must never
+ * a lock PwrAgent set: PwrAgent's removal clears it first, so it must never
  * stop archiving or hibernation. `other` is an operator's or another tool's
  * hold, which must, unless the operator approved unlocking it while it said
  * exactly `reason`. `reason` is Git's lock text, trimmed ("" when the lock
@@ -92,7 +147,7 @@ export async function readWorktreeLock(gitDirectory: string): Promise<WorktreeLo
     throw error;
   }
   const trimmed = reason.trim();
-  return trimmed === PWRAGENT_WORKTREE_LOCK_REASON ? { holder: "pwragent" } : { holder: "other", reason: trimmed };
+  return isPwrAgentWorktreeLock({ locked: true, lockReason: trimmed }) ? { holder: "pwragent" } : { holder: "other", reason: trimmed };
 }
 
 /** Who holds the lock in a worktree's own Git directory; see `readWorktreeLock`. */

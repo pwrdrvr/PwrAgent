@@ -1,4 +1,6 @@
+import type { TaskThread } from "@pwragent/shared/assigned-agents";
 import { ThreadSetup } from "../../components/personas/SetupProposalCard";
+import type { OpenSetupSettings } from "../../components/personas/SetupRemedies";
 import { ThreadDelegations, useDelegationResultJump } from "../../components/personas/ThreadDelegations";
 import { transcriptDirectoryPaths } from "../../lib/transcript-directory-paths";
 import {
@@ -36,6 +38,7 @@ import { StartupTiming } from "../composer/StartupTiming";
 import { ThreadStartupSteps } from "./ThreadStartupSteps";
 import { LaunchpadFirstTurnError, LaunchpadStartupCancelledError } from "../../lib/launchpad-creation-client";
 import { ThreadServices } from "../federation/ThreadServices";
+import { OpenThreadLinkProvider, useThreadLinks } from "../federation/thread-links";
 import type { BackgroundTerminalsViewProps } from "./BackgroundTerminalsView";
 import type { AgentCommandsStatus } from "../../lib/useThreadSessionState";
 import { useEventCallback } from "../../lib/useEventCallback";
@@ -134,7 +137,9 @@ import { ThreadTodoStack } from "../thread-todos/ThreadTodoStack";
 import type { ThreadTodoReviewSetup } from "../thread-todos/ThreadTodoCard";
 import { useQueuedReviewTodoIds } from "../thread-todos/queued-review-todos";
 import type { ThreadTodoRevealRequest } from "../thread-todos/thread-todo-reveal";
+import { beginSendingTodoHere } from "../thread-todos/sending-here-todos";
 import type {
+  ThreadTodoDoHereHooks,
   ThreadTodoDoHereOptions,
   ThreadTodoResolveOptions,
   ThreadTodosView,
@@ -168,6 +173,7 @@ import { resolvePreferredEditor } from "../../lib/preferred-application";
 import { backendDefaultModel } from "@pwragent/shared/model-defaults";
 import { Composer, type ComposerProps, type ComposerReviewSetup } from "../composer/Composer";
 import { ComposerTerminalToggle } from "../composer/ComposerTerminalToggle";
+import { useThreadArtifactReviewer } from "./useThreadArtifactReviewer";
 import { usePlanReviewHandlers } from "./usePlanReviews";
 import type { EnvironmentSetupRowModel } from "../composer/EnvironmentSetupRow";
 import {
@@ -996,6 +1002,10 @@ export type ThreadViewProps = {
   decisionSettings?: DecisionSetupSettings;
   /** Opens Settings → AI Providers, at a decision provider's screen when one is named. */
   onOpenDecisionSettings?: (focus?: string) => void;
+  /** Opens the setting that a setup request is missing. */
+  onOpenSetupSettings?: OpenSetupSettings;
+  /** Returns the keyboard to the composer after the last setup receipt is dismissed. */
+  onFocusComposer?: () => void;
   /** Settings › Experimental, where Open Math Harness is configured. */
   onOpenResearchSettings?: () => void;
   onRevealSelectedThreadInList?: () => void;
@@ -1962,6 +1972,9 @@ export function ThreadView(props: ThreadViewProps) {
     visibleEntries: visibleTranscriptEntries,
     visiblePagination: visibleTranscriptPagination,
   } = transcriptWindow;
+  const openWorkerThread = useEventCallback((worker: TaskThread & { turnId?: string }) => {
+    void props.desktopApi?.openThreadInMainWindow?.(worker);
+  });
   const delegationJump = useDelegationResultJump(
     props.transcriptEntries,
     expandTranscriptEntryLimit,
@@ -2055,10 +2068,11 @@ export function ThreadView(props: ThreadViewProps) {
     selectedThreadKey,
     transcriptTurnPageRequestPending,
   ]);
+  const fileViewer = useThreadFileViewerContext(selectedThread, selectedThreadKey);
   const {
     directoryPaths: selectedThreadDirectoryPaths,
     fileViewerContext,
-  } = useThreadFileViewerContext(selectedThread, selectedThreadKey);
+  } = fileViewer;
   const {
     open: selectedThreadTerminalOpen,
     running: selectedThreadTerminalRunning,
@@ -2321,6 +2335,7 @@ export function ThreadView(props: ThreadViewProps) {
     handleReviewRequestHandled,
     handleReviewStarted,
     doTodoHere,
+    handleReplySubmissionTaken,
     handleReplySubmissionSettled,
   } = useThreadQuestionReplies(props, setPendingRequestError);
   const retryMcpSignIn = useEventCallback((threadOwnerKey: string) =>
@@ -2608,6 +2623,15 @@ export function ThreadView(props: ThreadViewProps) {
   const preferredEditor = useMemo(
     () => resolvePreferredEditor(applications),
     [applications],
+  );
+  const artifactReviewerController = useThreadArtifactReviewer(
+    props,
+    selectedThread,
+    selectedThreadKey,
+    threadView,
+    fileViewer,
+    Boolean(threadLock),
+    handleAnswerAsyncQuestions,
   );
   const handleOpenEditedFile = useCallback(
     (absolutePath: string) => {
@@ -3308,11 +3332,13 @@ export function ThreadView(props: ThreadViewProps) {
           onShowMcpInventory: showMcpInventory,
           onShowRunningMonitors: showRunningMonitors,
           onLockThread: lockThreadFromComposer,
+          onOpenArtifactReviewer: artifactReviewerController.composerOpenHandler,
           mcpConnectionCount: threadMcpConnectionCount,
           replySubmission: asyncQuestionReply,
           draftRestore: rewoundPromptRestore,
           onDraftRestoreHandled: handleDraftRestoreHandled,
           onReplySubmissionSettled: handleReplySubmissionSettled,
+          onReplySubmissionTaken: handleReplySubmissionTaken,
           reviewRequest: todoReviewRequest,
           onReviewRequestHandled: handleReviewRequestHandled,
           onReviewSetupChange: handleReviewSetupChange,
@@ -3945,41 +3971,18 @@ export function ThreadView(props: ThreadViewProps) {
           worktreeArchiveError: props.worktreeArchiveError,
           onRestoreWorktree: props.onRestoreWorktree,
           initialLoadDurationMs: props.initialLoadDurationMs,
-          detailsControls: selectedThread ? {
-            machineLabel: selectedThread.federation?.instanceLabel
-              ?? (readRendererFederationTarget()
-                ? readRendererFederationLabel() ?? "Owner"
-                : props.localMachineLabel ?? "This machine"),
-            ...(selectedThread.federation
-              ? { peer: { status: selectedThread.federation.peerStatus } }
-              : readRendererFederationTarget() ? { peer: {} } : {}),
-            applications: props.applications,
-            integratedTerminal,
-            // The dialog lives in the composer; with it replaced, nothing could answer.
-            onRequestWorkspaceHandoff: props.onHandoffThreadWorkspace && !composerReplacedByRecovery
-              ? requestWorkspaceHandoff
-              : undefined,
-            workspaceHandoffAvailability,
-            workspaceHandoffBlocked: Boolean(
-              props.pendingRequest || props.pendingUserInput || props.pendingMcpInteraction,
-            ),
-            workspaceActionsBlocked: props.workspaceActionsBlocked,
-            onEditEnvironments: props.onEditEnvironments,
-            environmentSetup: selectedThreadEnvironmentSetup?.phase === "setup"
-              && selectedThreadEnvironmentSetup.status === "running"
-              ? selectedThreadEnvironmentSetup
-              : undefined,
-            configurationReadOnly: props.threadConfigurationReady === false,
-            directories: props.directories,
-            workspaceDirectories: props.selectedWorkspaceDirectories,
-            autoFix: {
-              backgroundPrPollingEnabled: props.backgroundPrPollingEnabled,
-              prAutoDispatchAllowed: props.prAutoDispatchAllowed,
-              watchMergeBuildsDefault: props.watchMergeBuildsDefault,
-              directories: props.directories,
-              onSetThreadPrAutoDispatch: props.onSetThreadPrAutoDispatch,
-            },
-          } : undefined,
+          detailsControls: selectedThread
+            ? buildThreadDetailsControls(
+                props,
+                selectedThread,
+                integratedTerminal,
+                composerReplacedByRecovery,
+                requestWorkspaceHandoff,
+                workspaceHandoffAvailability,
+                selectedThreadEnvironmentSetup,
+              )
+            : undefined,
+          artifactReviewer: artifactReviewerController.contextPanelProps,
           todos: threadTodos ? {
             view: threadTodos.view,
             threadKey: threadTodos.threadKey,
@@ -3998,6 +4001,13 @@ export function ThreadView(props: ThreadViewProps) {
 
   const serviceTarget = selectedThread?.federation?.ref.target ?? props.activeFederationTarget;
   const serviceInstanceId = serviceTarget?.scope === "remote" ? serviceTarget.instanceId : undefined;
+  const threadLinks = useThreadLinks({
+    api: props.desktopApi?.threadServices,
+    backend: selectedThread?.source,
+    threadId: selectedThread?.id,
+    instanceId: serviceInstanceId,
+    ownerLabel: selectedThread?.federation?.instanceLabel ?? props.activeFederationOwnerLabel,
+  });
   // Compile JSX separately from setup so both functions stay optimizable by V8.
   function renderThreadLayout() {
     return (
@@ -4006,6 +4016,8 @@ export function ThreadView(props: ThreadViewProps) {
         className={`thread-view${
           emptyView || threadView ? "" : " thread-view--launchpad"
         }`}
+        onClickCapture={threadLinks.onLinkClick}
+        onAuxClickCapture={threadLinks.onLinkClick}
         style={
           emptyView
             ? undefined
@@ -4067,16 +4079,24 @@ export function ThreadView(props: ThreadViewProps) {
                 ownerLabel={props.activeFederationOwnerLabel}
                 onOpenFederationSettings={props.starMap?.onOpenFederationSettings}
               /> : null}
+              {threadLinks.notice}
               {selectedThread ? <ContinueAfterStatus thread={selectedThread} api={props.desktopApi} /> : null}
               {primaryContent}
               {selectedThread && threadOwnerTarget?.scope !== "remote" ? (
-                <ThreadSetup origin={{ backend: selectedThread.source, threadId: selectedThread.id }} />
+                <ThreadSetup
+                  key={`${selectedThread.source}:${selectedThread.id}`}
+                  origin={{ backend: selectedThread.source, threadId: selectedThread.id }}
+                  onOpenSettings={props.onOpenSetupSettings}
+                  onOpenAgent={openWorkerThread}
+                  onFocusComposer={props.onFocusComposer}
+                />
               ) : null}
               {selectedThread && threadOwnerTarget?.scope !== "remote" ? (
                 <ThreadDelegations
                   origin={{ backend: selectedThread.source, threadId: selectedThread.id }}
-                  onOpenWorker={(worker) => void props.desktopApi?.openThreadInMainWindow?.(worker)}
+                  onOpenWorker={openWorkerThread}
                   onJumpToResult={delegationJump.jumpToResult}
+                  onFocusComposer={props.onFocusComposer}
                 />
               ) : null}
               {selectedThread && props.turnRecovery ? (
@@ -4164,6 +4184,7 @@ export function ThreadView(props: ThreadViewProps) {
         )}
 
         {composerView ? imageLightbox : null}
+        {artifactReviewerController.modal}
 
         {threadView && branchDriftDialog && selectedThread ? (
           <div className="workspace-handoff-modal">
@@ -4348,7 +4369,55 @@ export function ThreadView(props: ThreadViewProps) {
     );
   }
 
-  return renderThreadLayout();
+  return <OpenThreadLinkProvider value={threadLinks.open}>{renderThreadLayout()}</OpenThreadLinkProvider>;
+}
+
+type ThreadDetailsControls = NonNullable<ComponentProps<typeof ThreadContextPanel>["detailsControls"]>;
+
+function buildThreadDetailsControls(
+  props: ThreadViewProps,
+  selectedThread: NavigationThreadSummary,
+  integratedTerminal: ComponentProps<typeof Composer>["integratedTerminal"],
+  composerReplacedByRecovery: boolean,
+  requestWorkspaceHandoff: ThreadDetailsControls["onRequestWorkspaceHandoff"],
+  workspaceHandoffAvailability: WorkspaceHandoffAvailability | undefined,
+  selectedThreadEnvironmentSetup: { phase: string; status: string } & ThreadDetailsControls["environmentSetup"] | undefined,
+): ThreadDetailsControls {
+  return {
+    machineLabel: selectedThread.federation?.instanceLabel
+      ?? (readRendererFederationTarget()
+        ? readRendererFederationLabel() ?? "Owner"
+        : props.localMachineLabel ?? "This machine"),
+    ...(selectedThread.federation
+      ? { peer: { status: selectedThread.federation.peerStatus } }
+      : readRendererFederationTarget() ? { peer: {} } : {}),
+    applications: props.applications,
+    integratedTerminal,
+    // The dialog lives in the composer; with it replaced, nothing could answer.
+    onRequestWorkspaceHandoff: props.onHandoffThreadWorkspace && !composerReplacedByRecovery
+      ? requestWorkspaceHandoff
+      : undefined,
+    workspaceHandoffAvailability,
+    workspaceHandoffBlocked: Boolean(
+      props.pendingRequest || props.pendingUserInput || props.pendingMcpInteraction,
+    ),
+    workspaceActionsBlocked: props.workspaceActionsBlocked,
+    onEditEnvironments: props.onEditEnvironments,
+    environmentSetup: selectedThreadEnvironmentSetup?.phase === "setup"
+      && selectedThreadEnvironmentSetup.status === "running"
+      ? selectedThreadEnvironmentSetup
+      : undefined,
+    configurationReadOnly: props.threadConfigurationReady === false,
+    directories: props.directories,
+    workspaceDirectories: props.selectedWorkspaceDirectories,
+    autoFix: {
+      backgroundPrPollingEnabled: props.backgroundPrPollingEnabled,
+      prAutoDispatchAllowed: props.prAutoDispatchAllowed,
+      watchMergeBuildsDefault: props.watchMergeBuildsDefault,
+      directories: props.directories,
+      onSetThreadPrAutoDispatch: props.onSetThreadPrAutoDispatch,
+    },
+  };
 }
 
 function useThreadFileViewerContext(
@@ -5100,8 +5169,14 @@ function useThreadQuestionReplies(
 ) {
   const selectedThread = props.selectedThread;
   const asyncQuestionReplyId = useRef(0);
-  const asyncQuestionReplySettlers = useRef(new Map<number, (accepted: boolean) => void>());
-  const asyncQuestionSubmissions = useRef(new Map<number, { threadKey: string; text: string }>());
+  const asyncQuestionSubmissions = useRef(new Map<number, {
+    threadKey: string;
+    text: string;
+    /** The composer is sending it, so its outcome will arrive. */
+    taken?: boolean;
+    /** Reports the send's own outcome, even after the operator left the thread. */
+    settle: (accepted: boolean) => void;
+  }>());
   const [asyncQuestionReply, setAsyncQuestionReply] = useState<{
     id: number;
     threadId: string;
@@ -5159,12 +5234,16 @@ function useThreadQuestionReplies(
     );
   }, [asyncQuestionThreadKey, panelSentAsyncQuestionAnswers, sentAsyncQuestionAnswers]);
   useEffect(() => {
-    const settlers = asyncQuestionReplySettlers.current;
+    const submissions = asyncQuestionSubmissions.current;
     return () => {
       // The composer drops a reply addressed to a thread it no longer shows.
-      for (const settle of settlers.values()) settle(false);
-      settlers.clear();
+      // One it already took is still being sent, and settles by that send.
       setAsyncQuestionReply(undefined);
+      for (const [id, submission] of submissions) {
+        if (submission.taken) continue;
+        submissions.delete(id);
+        submission.settle(false);
+      }
     };
   }, [asyncQuestionThreadKey]);
   const handleAnswerAsyncQuestions = useEventCallback((
@@ -5173,23 +5252,25 @@ function useThreadQuestionReplies(
     reviewFix?: boolean,
     collaborationMode?: AppServerCollaborationModeRequest,
   ): Promise<boolean> => {
-    // One answer at a time: the composer applies only the newest submission.
+    // One answer at a time per thread: the composer applies only the newest
+    // submission, and coming back mid-send must not send the same one again.
     if (
       props.composerDisabled
       || !selectedThread
-      || asyncQuestionReplySettlers.current.size > 0
+      || [...asyncQuestionSubmissions.current.values()]
+        .some((submission) => submission.threadKey === asyncQuestionThreadKey)
     ) {
       return Promise.resolve(false);
     }
     asyncQuestionReplyId.current += 1;
     const id = asyncQuestionReplyId.current;
     const thread = selectedThread;
-    asyncQuestionSubmissions.current.set(id, {
-      threadKey: threadSummaryIdentityKey(thread),
-      text,
-    });
     return new Promise<boolean>((resolve) => {
-      asyncQuestionReplySettlers.current.set(id, resolve);
+      asyncQuestionSubmissions.current.set(id, {
+        threadKey: threadSummaryIdentityKey(thread),
+        text,
+        settle: resolve,
+      });
       setAsyncQuestionReply({
         id,
         threadId: thread.id,
@@ -5303,13 +5384,20 @@ function useThreadQuestionReplies(
   const doTodoHere = useEventCallback(async (
     todo: ThreadTodo,
     options?: ThreadTodoDoHereOptions,
+    hooks?: ThreadTodoDoHereHooks,
   ): Promise<boolean> => {
     const { prompt, reviewFix, ...resolveOptions } = options ?? {};
     const handoff = todo.action?.type === "start_thread" || todo.action?.type === "send_message" ? todo.action.prompt : undefined;
     const text = prompt ?? handoff;
     if (!text || !selectedThread || selectedThread.lock || threadTodoThreadKey(todo) !== threadSummaryIdentityKey(selectedThread)) return false;
+    const previousReplyId = asyncQuestionReplyId.current;
+    const outcome = handleAnswerAsyncQuestions(text, "queue", reviewFix);
+    // A refused reply, as while another is still sending, takes no id.
+    if (asyncQuestionReplyId.current === previousReplyId) return false;
+    const endSending = beginSendingTodoHere(todo.id);
+    hooks?.onBegin?.();
     try {
-      const accepted = await handleAnswerAsyncQuestions(text, "queue", reviewFix);
+      const accepted = await outcome;
       if (accepted && prompt === undefined) {
         await props.threadTodos?.resolve(todo, "done", "sent_here", resolveOptions);
       }
@@ -5317,14 +5405,22 @@ function useThreadQuestionReplies(
     } catch (error) {
       props.onShowNotice?.({ id: `todo-dispatch:${todo.id}`, tone: "error", title: "To-do dispatch failed",
         message: error instanceof Error ? error.message : String(error) });
-      return false;
+      // The message was sent. Only closing the card failed.
+      return true;
+    } finally {
+      endSending();
     }
   });
+  const handleReplySubmissionTaken = useEventCallback((id: number) => {
+    const submission = asyncQuestionSubmissions.current.get(id);
+    if (submission) submission.taken = true;
+    // A send can wait minutes on an agent launch. A Composer mounted during it,
+    // as after the launchpad, must not send the same reply again.
+    setAsyncQuestionReply((current) => (current?.id === id ? undefined : current));
+  });
   const handleReplySubmissionSettled = useEventCallback((id: number, accepted: boolean) => {
-    const settle = asyncQuestionReplySettlers.current.get(id);
-    asyncQuestionReplySettlers.current.delete(id);
-    // Record the answer even when the operator has left the thread, whose
-    // card was already told the send did not settle there.
+    // Record the answer even when the operator has left the thread, so its
+    // card shows the answer as sent on return.
     const submission = asyncQuestionSubmissions.current.get(id);
     asyncQuestionSubmissions.current.delete(id);
     if (accepted && submission) {
@@ -5336,8 +5432,8 @@ function useThreadQuestionReplies(
         return next;
       });
     }
-    settle?.(accepted);
-    // A Composer mounted later, as after the launchpad, must not send it again.
+    submission?.settle(accepted);
+    // A refused reply was never taken.
     setAsyncQuestionReply((current) => (current?.id === id ? undefined : current));
   });
   // A question dismissed from the To-dos panel folds here too. Copied in
@@ -5418,6 +5514,7 @@ function useThreadQuestionReplies(
     handleReviewRequestHandled,
     handleReviewStarted,
     doTodoHere,
+    handleReplySubmissionTaken,
     handleReplySubmissionSettled,
   };
 }

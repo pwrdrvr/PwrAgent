@@ -262,6 +262,12 @@ export const FEDERATION_CAPABILITIES = [
    */
   "factory_federation_v2",
   /**
+   * The owner answers `backend.readFactoryPeerStatus`, starts keyed work at
+   * most once through `backend.dispatchFactoryPeerThread`, and accepts
+   * `backend.configureFactoryPeer` within its own operator's enrollment.
+   */
+  "factory_federation_v3",
+  /**
    * The owner accepts v2 tri-state `NavigationThreadFilter` (`states` and
    * `git`) on `directory-index` and `directory` queries and reports
    * `threadGitStates` counts on the directory index.
@@ -848,6 +854,11 @@ export type FederationPeerSummary = {
    */
   transportProtocol?: "pwf3" | "legacy";
   /**
+   * The directly connected peer that relays to this one. Attached only on
+   * health reads, only while connected through it, and never gossiped.
+   */
+  viaPeerId?: FederationPeerId;
+  /**
    * Negotiated PWF3 core feature names (e.g. `["zstd", "native"]`) on an
    * active direct PWF3 session. Attached only on health reads, never gossiped.
    */
@@ -1001,6 +1012,18 @@ export type FederationEndpointStatus = {
 
 export type FederationConnectionVia = "cloudflare-tunnel" | "tailscale-funnel" | "tailscale-serve";
 
+/**
+ * The network path an authenticated session uses now, as its carrier reports it.
+ * `connect-relay` is the PwrDrvr Connect WebSocket relay (TCP); `turn-udp` is a
+ * TURN server. A session can move to a better path at any time.
+ */
+export type FederationConnectionPath = {
+  kind: "direct-lan" | "direct-wan" | "turn-udp" | "connect-relay";
+  /** The direct path leaves through a VPN tunnel interface. */
+  vpn?: true;
+  rttMs?: number;
+};
+
 /** Local authenticated transports only; never advertised in the peer directory. */
 export type FederationActiveConnection = {
   peerId: FederationInstanceId;
@@ -1019,6 +1042,11 @@ export type FederationActiveConnection = {
   via?: FederationConnectionVia;
   /** The client address Cloudflare reported for a tunnelled connection. Display only; never trusted. */
   reportedClientAddress?: string;
+  /**
+   * Set when the carrier knows its path: native QUIC, or the Connect relay.
+   * It outranks every address here, which only describe the first socket.
+   */
+  path?: FederationConnectionPath;
   /** Active transport protocol for this connection when known (`pwf3` or `legacy`). */
   protocol?: "pwf3" | "legacy";
   /** Negotiated PWF3 core features on this connection when `protocol === "pwf3"`. */
@@ -1029,6 +1057,9 @@ export type FederationActiveConnection = {
 export type FederationGatewayProtocol =
   | { state: "legacy_allowed" | "native_trial" | "native_required" | "explicit_legacy_override"; negotiated?: "legacy" | "pwf3" }
   | { state: "native_unavailable"; refusal: "migration_pinned"; negotiated?: never };
+
+/** A Cloudflare service token that has lapsed or soon will. Without a label it is the gateway's own. */
+export type CloudflareExpiringToken = { label?: string; expiresAt: string; expired: boolean };
 
 export type FederationHealthStatus = {
   gatewayProtocol?: FederationGatewayProtocol;
@@ -1043,6 +1074,8 @@ export type FederationHealthStatus = {
    * again before then starts a new grant without a disconnected gap.
    */
   cloudflareSignInExpiring?: { endpoint: string; expiresAt: string; pending?: boolean };
+  /** Tokens this gateway's operator should renew, soonest first. Absent when none is due. */
+  cloudflareTokensExpiring?: CloudflareExpiringToken[];
   enabled: boolean;
   role: FederationInstanceRole;
   status: FederationConnectionState;

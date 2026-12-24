@@ -422,6 +422,7 @@ export function registerAppServerIpcHandlers(
   factoryDeliveryLoop?: Parameters<typeof registerFactoryIpcHandlers>[4],
   readFactoryLinearScopeOptions?: Parameters<typeof registerFactoryIpcHandlers>[5],
   readFactoryAtlassianScopeOptions?: Parameters<typeof registerFactoryIpcHandlers>[6],
+  factoryFleet?: Parameters<typeof registerFactoryIpcHandlers>[7],
 ): void {
   registerRendererMetrics();
   registerFactoryIpcHandlers(
@@ -432,6 +433,7 @@ export function registerAppServerIpcHandlers(
     factoryDeliveryLoop,
     readFactoryLinearScopeOptions,
     readFactoryAtlassianScopeOptions,
+    factoryFleet,
   );
   ipcMain.removeHandler(SCRIPT_WORKBENCH_CHANNEL);
   ipcMain.removeHandler(AGENT_PRESETS_CHANNEL);

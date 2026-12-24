@@ -9,13 +9,13 @@ A review by PR number can read a moving target. Historical reviews without this 
 Use the same candidate source checkout for the bundle and the driver. Run inventory before spending provider usage. Coordinate the case cap and account with the operator.
 
 ```bash
-skill=.agents/skills/managed-review-eval
+drivers=evals/managed-review/drivers
 work=.local/managed-review-eval
 plan="$work/plans/collection-001.json"
 run="$work/collection-001"
 
-node "$skill/scripts/extract-cohorts.mjs" --repo "$PWD" --profile default --inventory --limit 10000
-node "$skill/scripts/extract-cohorts.mjs" --repo "$PWD" --profile default --limit 10000 \
+node "$drivers/extract-cohorts.mjs" --repo "$PWD" --profile default --inventory --limit 10000
+node "$drivers/extract-cohorts.mjs" --repo "$PWD" --profile default --limit 10000 \
   --plan-claude "$plan" --plan-count 12
 ```
 
@@ -24,7 +24,7 @@ Set `--plan-count` to the operator-approved number for the batch. Planning freez
 After approval, run the native arm by itself on Default Access.
 
 ```bash
-node "$skill/scripts/build-eval-driver.mjs" --repo "$PWD" --out "$work/dist"
+node "$drivers/build-driver.mjs" --repo "$PWD" --out "$work/dist"
 node "$work/dist/review-matrix-driver.js" --repo "$PWD" --cohort "$plan" \
   --out "$run" --arms claude-native --concurrency 2
 ```
@@ -39,11 +39,11 @@ The extractor accepts a capture directory with `--claude-captures`. Repeat that 
 
 ```bash
 draft="$work/verified-cohorts"
-node "$skill/scripts/extract-cohorts.mjs" --repo "$PWD" --profile default --limit 10000 \
+node "$drivers/extract-cohorts.mjs" --repo "$PWD" --profile default --limit 10000 \
   --claude-captures "$run" --inventory
-node "$skill/scripts/extract-cohorts.mjs" --repo "$PWD" --profile default --limit 10000 \
+node "$drivers/extract-cohorts.mjs" --repo "$PWD" --profile default --limit 10000 \
   --claude-captures "$run" --out "$draft"
-node "$skill/scripts/extract-cohorts.mjs" --repo "$PWD" --verify-staged --out "$draft"
+node "$drivers/extract-cohorts.mjs" --repo "$PWD" --verify-staged --out "$draft"
 ```
 
 The draw excludes every published PR and assigns new split names. Staged verification checks range flags, Git reachability, the recipe, blinding, paths, and overlap with published cohorts. Report aggregate results and coordinate publication with the operator after verification.

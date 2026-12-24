@@ -58,6 +58,7 @@ export class TurnRoutingService {
     private readonly fastAllowed: () => boolean,
   ) {}
 
+  factory?: import("./factory-routing").FactoryRoutingOwner;
   workerDefaults?: WorkerDefaults;
   private readonly plans = new WeakMap<TurnRouteTags, SelectionPlan>();
 
