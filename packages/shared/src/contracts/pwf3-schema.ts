@@ -69,6 +69,35 @@ export function decodeValue<T>(schema: Schema<T>, value: unknown): T {
   return schema.parse(value, "decode", []).value;
 }
 
+// Fields the current projection left out, or undefined while encoding strictly.
+// Parsing is synchronous, so one slot covers a whole nested value.
+let omitted: string[] | undefined;
+
+/**
+ * Encode a value this process already owns, such as a finished command's
+ * result. The local types can carry more than the wire does. A field with no
+ * registered key stays here, and its name is returned so the caller can report
+ * the drift. The bytes always satisfy the closed schema.
+ *
+ * Never use this for a request. Dropping a condition the caller asked for
+ * would change what the owner does, so requests keep failing closed.
+ */
+export function projectValue<T>(schema: Schema<T>, value: unknown): Parsed<T> & { dropped: string[] } {
+  try {
+    return { ...schema.parse(value, "encode", []), dropped: [] };
+  } catch (error) {
+    if (!(error instanceof SchemaError)) throw error;
+  }
+  const outer = omitted;
+  const dropped: string[] = [];
+  omitted = dropped;
+  try {
+    return { ...schema.parse(value, "encode", []), dropped: [...new Set(dropped)] };
+  } finally {
+    omitted = outer;
+  }
+}
+
 export function encodeCanonical<T>(codec: CanonicalCodec, schema: Schema<T>, value: NoInfer<T>) {
   const wire = encodeValue(schema, value);
   try {
@@ -276,13 +305,15 @@ export function struct<S extends Shape>(
         }
       } else if (local) {
         for (const key of Object.keys(local)) {
-          if (!Object.hasOwn(shape, key)) fail("unknown", [...path, key], "registered field");
+          if (Object.hasOwn(shape, key)) continue;
+          if (!omitted) fail("unknown", [...path, key], "registered field");
+          if (local[key] !== undefined) omitted.push([...path, key].filter(part => typeof part === "string").join("."));
         }
       } else return fail("type", path, "record");
       const value: Record<string, unknown> = {};
       const wire = new Map<number, DetCbor>();
       for (const { name, key, schema } of fields) {
-        if (source ? !source.has(key) : !Object.hasOwn(local!, name)) {
+        if (source ? !source.has(key) : !Object.hasOwn(local!, name) || (omitted && local![name] === undefined)) {
           if (schema.optional) continue;
           return fail("missing", [...path, name], "required field");
         }
@@ -311,13 +342,29 @@ export function union<T extends readonly Schema[]>(...variants: T): Schema<Infer
     describe: () => ({ kind: "union", variants: variants.map(v => v.describe()) }),
     parse(input, mode, path) {
       let best: SchemaError | undefined;
-      for (const schema of variants) {
-        try {
-          return schema.parse(input, mode, path) as Parsed<Infer<T[number]>>;
-        } catch (error) {
-          if (!(error instanceof SchemaError)) throw error;
-          if (!best || error.path.length > best.path.length) best = error;
+      // Several variants can accept a value once fields may be left out. Take
+      // the one that keeps the most. An exact match leaves out nothing.
+      const outer = omitted;
+      let closest: { parsed: Parsed<Infer<T[number]>>; dropped: string[] } | undefined;
+      try {
+        for (const schema of variants) {
+          const dropped: string[] | undefined = outer && [];
+          omitted = dropped;
+          try {
+            const parsed = schema.parse(input, mode, path) as Parsed<Infer<T[number]>>;
+            if (!dropped?.length) return parsed;
+            if (!closest || dropped.length < closest.dropped.length) closest = { parsed, dropped };
+          } catch (error) {
+            if (!(error instanceof SchemaError)) throw error;
+            if (!best || error.path.length > best.path.length) best = error;
+          }
         }
+      } finally {
+        omitted = outer;
+      }
+      if (closest) {
+        outer?.push(...closest.dropped);
+        return closest.parsed;
       }
       throw best ?? new SchemaError("tag", path, "union variant");
     },

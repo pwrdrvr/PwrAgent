@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FocusEvent } from "react";
-import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import { threadTodoStartUnconfirmedDetail, type ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { BanIcon, CheckIcon, CloseIcon, InfoIcon } from "../../icons";
 import { PendingSpinner } from "../../components/PendingSpinner";
 import { useNowWhileActive } from "../thread-detail/context-panels/RailCardTiming";
@@ -90,12 +90,14 @@ function ThreadTodoLaunchRow(props: {
   }, [launch, props.paused]);
   const started = launch.todo.startedThread;
   const here = launch.destination === "here";
+  const unconfirmed = launch.phase === "failed" ? threadTodoStartUnconfirmedDetail(launch.message) : undefined;
   const state = here && launch.phase === "starting" ? "Sending…"
     : here && launch.phase === "started" ? "Sent"
     : here && launch.phase === "failed" ? "Could not send"
     : launch.phase === "starting" ? "Starting…"
     : launch.phase === "started" ? (started?.instanceLabel ? `Started on ${started.instanceLabel}` : "Started")
     : launch.phase === "setup_failed" ? "Started · setup failed"
+    : unconfirmed ? "Start not confirmed"
     : "Could not start";
   const returnLabel = launch.phase === "failed" ? "Review card"
     : launch.phase === "starting" && elapsed >= SHOW_CARD_AFTER_SECONDS ? "Show card"
@@ -109,7 +111,7 @@ function ThreadTodoLaunchRow(props: {
       <span className="thread-todo-launches__glyph" aria-hidden="true">
         {launch.phase === "starting" ? <PendingSpinner pairing="paired" size="sm" />
           : launch.phase === "started" ? <CheckIcon size={13} />
-          : launch.phase === "setup_failed" ? <InfoIcon size={13} />
+          : launch.phase === "setup_failed" || unconfirmed ? <InfoIcon size={13} />
           : <BanIcon size={13} />}
       </span>
       <span className="thread-todo-launches__main">
@@ -118,7 +120,7 @@ function ThreadTodoLaunchRow(props: {
           {state}
           {launch.phase === "starting" ? <span aria-hidden="true"> {elapsed}s</span> : null}
         </span>
-        {launch.message ? <span className="thread-todo-launches__message">{launch.message}</span> : null}
+        {launch.message ? <span className="thread-todo-launches__message">{unconfirmed ?? launch.message}</span> : null}
       </span>
       <span className="thread-todo-launches__actions">
         {launch.phase !== "starting" && launch.phase !== "failed" && started ? (

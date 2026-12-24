@@ -43,6 +43,7 @@ import type { HistorySegment, HistoryWindow } from "../app-server/pwf3-history-p
 import { parseRemoteProjectRequest } from "./remote-project-input";
 import { FederationRemoteBackendClient, MERGE_THREAD_PULL_REQUEST_TIMEOUT_MS, type DesktopCommand } from "./federation-backend-bridge";
 import { federationReadThreadDedupKey } from "./federation-thread-read";
+import { unconfirmedCreation } from "./pwf3-command-outcome";
 import { pickFederatedForkThreadIngress, pickFederatedStartThreadIngress, pickFederatedStartTurnIngress } from "./federation-turn-ingress";
 import { prepareDesktopTurnInput, prepareDurableFiles } from "./federation-turn-input-attachments";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
@@ -1617,13 +1618,30 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
           }
         }
       }
+      // These codes can also come from a reply that could not be encoded or
+      // decoded after the owner ran the command. A refusal before that leaves
+      // no receipt, so a matching receipt means the work was admitted.
+      let admitted = false;
+      const remaining = Math.floor(budget - (performance.now() - started));
+      if (replyCodes.has(result.error.code) && !active.aborted && remaining > 0) {
+        const { owner, tag, target, requestId, callerScope } = request;
+        const identity = { owner, tag, target, requestId, ...(callerScope && { callerScope }) } as Lookup;
+        const found = await app.domain(peer)?.receipt(identity, Math.min(5000, remaining), active);
+        if (found?.ok && Buffer.from(payloadHash).equals(found.value.payloadHash)) {
+          if (found.value.state === "completed") return found.value;
+          admitted = true;
+        } else if (found && !found.ok) {
+          // The receipt can be as unreadable as the reply it records.
+          admitted = replyCodes.has(found.error.code) || found.error.retryable;
+        }
+      }
       // Wire retryability applies to recovery reads. A lost dispatch
       // response without matching evidence is not permission to repeat it.
       // A local deadline (including time spent staging) aborts the same
       // RPC signal as explicit cancellation. Only the latter is cancelled.
       const error = active.aborted ? { code: abortCode(), retryable: false } : result.error;
       const { code } = error;
-      if (code === E.ERR_PEER_DISCONNECTED || code === E.ERR_PEER_OFFLINE || code === E.ERR_DEADLINE_EXCEEDED
+      if (admitted || code === E.ERR_PEER_DISCONNECTED || code === E.ERR_PEER_OFFLINE || code === E.ERR_DEADLINE_EXCEEDED
         || code === E.ERR_INTERNAL || code === E.ERR_STORAGE_IO || code === E.ERR_BACKEND_UNAVAILABLE) {
         throw Object.assign(new Error("PWF3 command outcome unknown (" + code + "). Check the original receipt before retrying."), {
           code, requestId: request.requestId, uncertain: true, retryable: false,
@@ -1879,6 +1897,8 @@ function wireWorkspaceQuery(query: Parameters<Backend["getNavigationQueryPage"]>
   }
   return query;
 }
+
+const replyCodes: ReadonlySet<E> = new Set([E.ERR_INVALID_REQUEST, E.ERR_ITEM_TOO_LARGE, E.ERR_FRAME_TOO_LARGE]);
 
 function composerSettings(request: Input<"startTurn">) {
   const { backend: _backend, threadId: _thread, queueEntryId: _queue, input: _input,
@@ -2516,7 +2536,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
         typedInput: { ...typedInput, ...(resources && { resources }) },
       }, signal);
       if (receipt.tag !== "launchpad.materialize" || receipt.outcome !== "completed" || !receipt.result) {
-        throw new Error("Launchpad creation was not confirmed.");
+        throw unconfirmedCreation("Launchpad creation was not confirmed.", receipt);
       }
       const { scheduledAction, ...created } = receipt.result;
       return scheduledAction ? { ...created, scheduledAction: {
@@ -2537,7 +2557,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
       typedInput: { ...settings, ...(directoryKey !== undefined && { projectKey: directoryKey }) },
     }, AbortSignal.timeout(600000));
     if (receipt.tag !== "thread.create" || receipt.outcome !== "completed" || !receipt.result) {
-      throw new Error("Thread creation was not confirmed.");
+      throw unconfirmedCreation("Thread creation was not confirmed.", receipt);
     }
     return receipt.result;
   }
@@ -2551,7 +2571,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
       typedInput: { ...settings, ...(lastTurnId !== undefined && { turnId: lastTurnId }) },
     }, AbortSignal.timeout(600000));
     if (receipt.tag !== "thread.fork" || receipt.outcome !== "completed" || !receipt.result) {
-      throw new Error("Fork was not confirmed.");
+      throw unconfirmedCreation("Fork was not confirmed.", receipt);
     }
     return receipt.result;
   }

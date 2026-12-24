@@ -34,6 +34,7 @@ import type { FederationMessagingDestinationOperation, FederationMessagingDestin
 import { local, page, revision, omitUndefinedFields, type DesktopServices, type PlatformReads, type PlatformWrites } from "./pwf3-desktop-domain-adapter";
 import { runReviewedTodoStart, type ReviewedTodoWorkflow } from "./pwf3-todo-start";
 import type { ChangeTarget, createDesktopEventPublisher } from "./pwf3-desktop-event-publisher";
+import { projectReply } from "../app-server/pwf3-reply-drift";
 import type { FederationPtyService } from "./federation-pty-service";
 
 type Thread = ReturnType<typeof local>;
@@ -1022,7 +1023,7 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       }
       const { operation: _operation, ...request } = i.groupAction;
       const response = await placement.mutate({ ...target, ...request });
-      const inspection = parentReply.parse({ inspection: omitUndefinedFields(response) }, "encode", []).value;
+      const inspection = projectReply("thread.parent", parentReply, { inspection: omitUndefinedFields(response) }).value;
       return { ...completed, result: { revision: revision(inspection), parentReply: inspection } };
     },
     async threadOrder(t, i) {

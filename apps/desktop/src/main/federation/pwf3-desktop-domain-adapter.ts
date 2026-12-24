@@ -24,7 +24,7 @@ import type { MessagingPlatformStatus } from "@pwragent/shared/contracts/messagi
 import type { FactoryPeerProjectsResponse } from "@pwragent/shared/factory-projection";
 import { resolveDurableFederationCallerOrigin } from "@pwragent/shared/provider-automation-policy";
 import { assertDesktopProviderAutomationAllowed } from "../settings/provider-automation-policy-service";
-import { projectCodexEnvironmentRuntimeForWire } from "../app-server/pwf3-owner-projections";
+import { projectCodexEnvironmentRuntimeForWire, projectCreatedThread } from "../app-server/pwf3-owner-projections";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { commandHandlers, DomainDispatcher, type OwnerCommands, type OwnerContext, type OwnerQueries } from "../app-server/pwf3-domain-dispatch";
 import type { FederationServices } from "./federation-services";
@@ -622,7 +622,7 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
       const result = { backend: created.backend, threadId: created.threadId };
       options.recordCreation(context.threadAuthority, result);
       if (title !== undefined) await registry.renameThread({ ...result, name: title });
-      return { ...completed, result: omitUndefinedFields(created) };
+      return { ...completed, result: omitUndefinedFields(projectCreatedThread("thread.create", created)) };
     },
     async threadFork(thread, { turnId, title, projectKey, ...settings }, context) {
       if (!options.recordCreation || !context.threadAuthority) return failed;
@@ -640,7 +640,7 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
       const result = { backend: fork.backend, threadId: fork.threadId };
       options.recordCreation(context.threadAuthority, result);
       if (title !== undefined) await registry.renameThread({ ...result, name: title });
-      return { ...completed, result: omitUndefinedFields(fork) };
+      return { ...completed, result: omitUndefinedFields(projectCreatedThread("thread.fork", fork)) };
     },
     async threadLock(thread, { enabled, placementInput }, context) {
       const result = await registry.setThreadLock({ ...local(thread), locked: enabled, ...placementInput }, {

@@ -12,6 +12,7 @@ import {
   authorizePwf3Operation, PeerRole, route as routeSchema, type Dispatch, type DomainRead, type Lookup, type Receipt,
 } from "@pwragent/shared/contracts/pwf3-registry";
 import { encodeValue, SchemaError } from "@pwragent/shared/contracts/pwf3-schema";
+import { reportDropped } from "../app-server/pwf3-reply-drift";
 import type { DomainDispatcher, OwnerContext, QueryResult } from "../app-server/pwf3-domain-dispatch";
 
 type Method = "domain.read" | "command.dispatch" | "command.receipt";
@@ -194,7 +195,8 @@ export class DomainCommandRpc {
         // Lookup omits the input that determined the original grant mask.
         // On any narrowing require a fresh lookup under current authority.
         if (call.method === "command.receipt" && (context.grants & ~current.grants)) denied();
-        result = response.ok ? encodeNativeResponse(call, response.value, false) : response;
+        result = response.ok ? encodeNativeResponse(call, response.value, false,
+          reportDropped) : response;
       }
     } catch (error) {
       result = errorResult(error);
