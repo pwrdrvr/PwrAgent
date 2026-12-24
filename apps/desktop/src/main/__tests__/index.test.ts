@@ -1843,6 +1843,62 @@ describe("bootstrapApp", async () => {
     );
   });
 
+  it("routes post-boot uncaught exceptions to local main-window toasts instead of showing a modal dialog", async () => {
+    startupProfilerInstance.start.mockResolvedValue();
+
+    await import("../shell/index");
+    await flushMicrotasks();
+
+    const { _resetWindowChannelsForTests, registerWindowChannels, WINDOW_KIND_MAIN } =
+      await import("../shell/window-channels");
+    const { MAIN_PROCESS_ERROR_EVENT_CHANNEL } = await import("../../shared/ipc");
+    const send = vi.fn();
+    const fakeWindow = Object.assign(new EventEmitter(), {
+      isDestroyed: () => false,
+      webContents: Object.assign(new EventEmitter(), {
+        id: 901,
+        isDestroyed: () => false,
+        send,
+      }),
+    });
+    try {
+      registerWindowChannels(fakeWindow as never, WINDOW_KIND_MAIN, [
+        MAIN_PROCESS_ERROR_EVENT_CHANNEL,
+      ]);
+      const createOptions = createMainWindowMock.mock.calls.at(-1)?.[0] as
+        | { onShown?: () => void }
+        | undefined;
+      createOptions?.onShown?.();
+
+      const uncaughtHandler = processEventHandlers.get("uncaughtException");
+      expect(uncaughtHandler).toBeTypeOf("function");
+
+      const enospc = Object.assign(new Error("ENOSPC: no space left on device, write"), {
+        code: "ENOSPC",
+      });
+      uncaughtHandler!(enospc);
+
+      expect(showMessageBoxSyncMock).not.toHaveBeenCalled();
+      expect(mainLogErrorMock).toHaveBeenCalledWith(
+        "uncaught exception",
+        expect.objectContaining({
+          bootCompleted: true,
+          error: "ENOSPC: no space left on device, write",
+        }),
+      );
+      expect(send).toHaveBeenCalledWith(
+        MAIN_PROCESS_ERROR_EVENT_CHANNEL,
+        expect.objectContaining({
+          origin: "uncaughtException",
+          kind: "disk-full",
+          code: "ENOSPC",
+        }),
+      );
+    } finally {
+      _resetWindowChannelsForTests();
+    }
+  });
+
   it("uses the PwrAgent icon for the development Dock icon on macOS", async () => {
     if (process.platform !== "darwin") {
       return;

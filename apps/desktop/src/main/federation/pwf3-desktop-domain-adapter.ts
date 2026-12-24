@@ -24,6 +24,7 @@ import type { MessagingPlatformStatus } from "@pwragent/shared/contracts/messagi
 import type { FactoryPeerProjectsResponse } from "@pwragent/shared/factory-projection";
 import { resolveDurableFederationCallerOrigin } from "@pwragent/shared/provider-automation-policy";
 import { assertDesktopProviderAutomationAllowed } from "../settings/provider-automation-policy-service";
+import { projectCodexEnvironmentRuntimeForWire } from "../app-server/pwf3-owner-projections";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { commandHandlers, DomainDispatcher, type OwnerCommands, type OwnerContext, type OwnerQueries } from "../app-server/pwf3-domain-dispatch";
 import type { FederationServices } from "./federation-services";
@@ -401,7 +402,37 @@ function registryReads(registry: Registry, { admissionState: admission, listProv
         const backends = result.backends.map(provider => {
           const runtime = provider.acp?.runtime;
           if (!runtime?.agentCapabilities || !provider.acp) return provider;
-          const { raw: _, ...agentCapabilities } = runtime.agentCapabilities;
+          const caps = runtime.agentCapabilities;
+          // Closed PWF3 wire schemas reject provider-native extensions like
+          // `raw` and `_meta` (e.g. Antigravity and Grok ACP capabilities).
+          const agentCapabilities = omitUndefinedFields({
+            loadSession: caps.loadSession,
+            sessionHistoryReplay: caps.sessionHistoryReplay,
+            session: caps.session && {
+              list: caps.session.list,
+              resume: caps.session.resume,
+              close: caps.session.close,
+              delete: caps.session.delete,
+              fork: caps.session.fork,
+              cancel: caps.session.cancel,
+              additionalDirectories: caps.session.additionalDirectories,
+            },
+            prompt: caps.prompt && {
+              image: caps.prompt.image,
+              audio: caps.prompt.audio,
+              embeddedContext: caps.prompt.embeddedContext,
+            },
+            mcp: caps.mcp && {
+              http: caps.mcp.http,
+              sse: caps.mcp.sse,
+              acp: caps.mcp.acp,
+              stdio: caps.mcp.stdio,
+            },
+            auth: caps.auth && {
+              logout: caps.auth.logout,
+            },
+            providers: caps.providers,
+          });
           return { ...provider, acp: { ...provider.acp, runtime: { ...runtime, agentCapabilities } } };
         });
         return { items: [], providers: omitUndefinedFields({ ...result, backends }) };
@@ -639,16 +670,26 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
       return mcpOptions ? { ...completed, result: { revision: revision(mcpSelection), mcpSelection } } : completed;
     },
     async environmentRun(thread, { actionId, environmentRequest }) {
-      const environmentResult = omitUndefinedFields(await registry.runCodexEnvironmentAction({
+      const raw = await registry.runCodexEnvironmentAction({
         ...local(thread), actionId, ...environmentRequest,
-      }));
+      });
+      const environmentResult = omitUndefinedFields({
+        ...raw,
+        codexEnvironmentRuntime: projectCodexEnvironmentRuntimeForWire(raw.codexEnvironmentRuntime),
+      });
       return environmentRequest ? { ...completed, result: { revision: revision(environmentResult), environmentResult } } : completed;
     },
     async environmentSet(thread, { environmentId, environmentRequest }) {
-      const environmentResult = omitUndefinedFields(await registry.setCodexThreadEnvironment({
+      const raw = await registry.setCodexThreadEnvironment({
         ...local(thread), ...(!environmentRequest?.clear && { environmentId }),
         ...(environmentRequest?.actionId && { actionId: environmentRequest.actionId }),
-      }));
+      });
+      const environmentResult = omitUndefinedFields({
+        ...raw,
+        ...(raw.codexEnvironmentRuntime
+          ? { codexEnvironmentRuntime: projectCodexEnvironmentRuntimeForWire(raw.codexEnvironmentRuntime) }
+          : {}),
+      });
       return environmentRequest ? { ...completed, result: { revision: revision(environmentResult), environmentResult } } : completed;
     },
     async turnInterrupt(thread, { expectedTurnId }) {

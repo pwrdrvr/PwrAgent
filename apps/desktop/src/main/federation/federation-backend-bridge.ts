@@ -2803,6 +2803,7 @@ export type DesktopCommand = {
 export interface DesktopDomainClient {
   peer?: string;
   navigation?: import("./pwf3-desktop-navigation").Reader;
+  workspacePage?(request: FederationNavigationPageRequest, options?: FederationRpcRequestOptions): Promise<FederationNavigationPageResult>;
   read<Q extends DomainRead>(query: Q, signal?: AbortSignal): Promise<QueryResult<Q["tag"]>>;
   dispatch(command: DesktopCommand, signal?: AbortSignal): Promise<Receipt>;
   receipt(lookup: Lookup, signal?: AbortSignal): Promise<Receipt>;

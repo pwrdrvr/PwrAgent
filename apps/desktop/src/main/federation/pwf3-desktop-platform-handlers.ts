@@ -24,6 +24,7 @@ import { encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema"
 import type { AgentNotificationsSnapshot } from "@pwragent/shared/contracts/scheduled-thread-actions";
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { ThreadUsageLineRecord } from "@pwragent/shared/token-usage-pricing";
+import { projectCodexEnvironmentRuntimeForWire } from "../app-server/pwf3-owner-projections";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import type { OwnerContext, QueryResult } from "../app-server/pwf3-domain-dispatch";
 import type { DesktopOwnerStorage } from "../storage/desktop-overlay-store";
@@ -599,8 +600,18 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
       const thread = local(t);
       if (!t.ledger && !t.lineage) return totals(await usage.pricing(thread, c));
       const pricing = await d.ledger?.(thread) ?? reject(E.ERR_PROFILE_UNSUPPORTED);
-      const matches = (line: { backend: string; threadId: string }) => line.backend === thread.backend && line.threadId === thread.threadId;
-      if (!pricing.lines.every(matches) || !pricing.summaries.every(matches) || !pricing.compactions?.every(matches) && pricing.compactions) {
+      const matchesThread = (record: { backend: string; threadId: string }) =>
+        record.backend === thread.backend && record.threadId === thread.threadId;
+      // `readThreadPricing` intentionally includes sub-agent usage lines whose
+      // `parentThreadId` matches the queried thread.
+      const matchesLine = (line: { backend: string; threadId: string; parentThreadId?: string }) =>
+        line.backend === thread.backend
+        && (line.threadId === thread.threadId || line.parentThreadId === thread.threadId);
+      if (
+        !pricing.lines.every(matchesLine)
+        || !pricing.summaries.every(matchesThread)
+        || (pricing.compactions && !pricing.compactions.every(matchesThread))
+      ) {
         reject(E.ERR_SCOPE_DENIED);
       }
       const total = { inputTokens: 0n, outputTokens: 0n, costMicros: 0n };
@@ -1275,9 +1286,13 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     async environmentStop(t, i) {
       const thread = local(t);
       if (i.environmentRequest) {
-        const environmentResult = omitUndefinedFields(await registry.stopCodexEnvironmentAction({
+        const raw = await registry.stopCodexEnvironmentAction({
           ...thread, runId: i.actionId, mode: i.environmentRequest.mode,
-        }));
+        });
+        const environmentResult = omitUndefinedFields({
+          ...raw,
+          codexEnvironmentRuntime: projectCodexEnvironmentRuntimeForWire(raw.codexEnvironmentRuntime),
+        });
         return { ...completed, result: { revision: revision(environmentResult), environmentResult } };
       }
       const overlay = await d.overlay.getThreadOverlayState(thread);

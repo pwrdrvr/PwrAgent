@@ -1151,6 +1151,7 @@ export const HOT_CPU_PROFILE_CAPTURED_EVENT_CHANNEL =
   "hot-cpu-profile:captured";
 export const HOT_CPU_POST_CAP_EVENT_CHANNEL = "hot-cpu-profile:post-cap";
 export const HOT_CPU_FINAL_CAPTURE_FAILED_EVENT_CHANNEL = "hot-cpu-profile:final-capture-failed";
+export const MAIN_PROCESS_ERROR_EVENT_CHANNEL = "app:main-process-error";
 export const HOT_CPU_PROFILE_REARMABLE_CHANNEL = "hot-cpu-profile:list-rearmable";
 export const HOT_CPU_PROFILE_REARM_CHANNEL = "hot-cpu-profile:rearm";
 /** Main → renderer push: appearance (theme + density) was written to
