@@ -48,13 +48,12 @@ function host(path: string) {
   };
 }
 
-it.each(["ambiguous", "ceiling", "metadata"] as const)("does not repeat creation after a crash at %s", async cut => {
+it.each(["ambiguous", "ceiling"] as const)("does not repeat creation after a crash at %s", async cut => {
   const { dbPath, tempDir } = createTempStateDb("setup-cut-");
   let h = host(dbPath);
   try {
     if (cut === "ambiguous") h.start.mockRejectedValueOnce(new Error("lost provider acknowledgement"));
     if (cut === "ceiling") vi.spyOn(h.roles, "restrict").mockImplementationOnce(() => { throw new Error("disk full"); });
-    if (cut === "metadata") vi.spyOn(h.overlay, "setThreadAgent").mockRejectedValueOnce(new Error("disk full"));
     const p = await h.request("one");
     const first = await h.operator.decide(approve(p));
     expect(h.start).toHaveBeenCalledOnce();
@@ -71,8 +70,42 @@ it.each(["ambiguous", "ceiling", "metadata"] as const)("does not repeat creation
     const retry = await h.operator.decide({ action: "retry", id: first.id, version: first.version });
     expect(retry.bootstrapUncertain).toBe(true);
     expect(retry.version).toBeGreaterThan(first.version);
-    expect(h.roles.tools(worker)).toEqual(cut === "metadata" ? [] : undefined);
-    expect(h.store.isolated(worker)).toBe(cut === "metadata" ? "setup-agent" : undefined);
+    expect(h.roles.tools(worker)).toBeUndefined();
+    expect(h.store.isolated(worker)).toBeUndefined();
+  } finally {
+    await h.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it("never uses a known worker whose role was not saved, and replaces it only after a new approval", async () => {
+  const { dbPath, tempDir } = createTempStateDb("setup-cut-");
+  let h = host(dbPath);
+  try {
+    vi.spyOn(h.overlay, "setThreadAgent").mockRejectedValueOnce(new Error("disk full"));
+    const first = await h.operator.decide(approve(await h.request("one")));
+    expect(first).toMatchObject({ status: "failed", agent: null, worker: { state: "changed", thread: worker } });
+    expect(h.start).toHaveBeenCalledOnce();
+    await h.close();
+    h = host(dbPath);
+    h.start.mockResolvedValue({ threadId: "replacement" });
+    const next = await h.request("two");
+    const retry = await h.operator.decide({ action: "retry", id: first.id, version: first.version });
+    for (const p of [next, retry]) {
+      expect(p).toMatchObject({ status: "pending", agent: null, approvedGrants: [], worker: { state: "changed" } });
+    }
+    expect(h.start).not.toHaveBeenCalled();
+    expect(h.save).not.toHaveBeenCalled();
+    expect(await h.operator.decide(approve(next))).toMatchObject({ status: "applied", agent: { threadId: "replacement" } });
+    expect(h.start).toHaveBeenCalledOnce();
+    expect(h.save).toHaveBeenCalledOnce();
+    // The other card was reviewed before the replacement existed.
+    expect((await h.operator.decide(approve(retry))).status).not.toBe("applied");
+    expect(h.start).toHaveBeenCalledOnce();
+    expect(h.save).toHaveBeenCalledOnce();
+    // The unusable worker keeps no tools.
+    expect(h.roles.tools(worker)).toEqual([]);
+    expect(h.store.isolated(worker)).toBe("setup-agent");
   } finally {
     await h.close();
     removeTempStateDbDir(tempDir);

@@ -5413,6 +5413,55 @@ export class DesktopBackendRegistry {
     return descendants.some((thread) => thread.id === threadId && thread.archivedAt === undefined);
   }
 
+  /**
+   * Reads one exact thread, including one that no listing returns because it
+   * never ran a turn. It neither lists active threads nor publishes to
+   * navigation. An answer that is not authoritative throws, never "missing".
+   */
+  async readOwnedThread(ref: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }): Promise<AppServerThreadSummary | "archived" | "missing"> {
+    const { backend, threadId } = ref;
+    await this.subAgentStartupReconciliation;
+    this.assertNotBootstrap("readOwnedThread");
+    if (this.closed || (backend === "codex" && this.isCodexBootstrapDeferredFn())) {
+      throw new Error("Thread discovery is unavailable during startup or shutdown.");
+    }
+    const overlay = await this.overlayStore.getThreadOverlayState(ref);
+    if (overlay?.archiveTombstonedAt !== undefined) return "missing";
+    if (this.getThreadInfo(ref)?.archived) return "archived";
+    const cached = this.getCachedNavigationThread(ref);
+    if (cached) return cached.archivedAt === undefined ? cached : "archived";
+    if (backend === "claude") {
+      const thread = await this.claudeBackend.readThreadSummary(threadId, { requireComplete: true });
+      return !thread ? "missing" : thread.archivedAt === undefined ? thread : "archived";
+    }
+    if (isAcpBackendId(backend)) {
+      const session = this.acpBackend.getSession(backend, threadId);
+      if (!session) return "missing";
+      return session.archivedAt === undefined ? this.acpBackend.sessionToThreadSummary(session) : "archived";
+    }
+    return await this.withCodexThreadClient(threadId, async (client) => {
+      if (!client.readThreadSummary || !client.readArchivedThreadMembership) throw new Error("Exact thread reads are unavailable.");
+      let thread: AppServerThreadSummary;
+      try {
+        thread = await client.readThreadSummary(threadId);
+      } catch (error) {
+        // Codex's explicit absence response. Any other failure proves nothing.
+        if (error instanceof Error && error.message === `json-rpc error (-32600): thread not loaded: ${threadId}`) return "missing";
+        throw error;
+      }
+      if (thread.id !== threadId) throw new Error("Codex returned another thread.");
+      // thread/read also returns archived threads and does not say so.
+      const archive = await client.readArchivedThreadMembership(new Set([threadId]), { callerReason: "owned-thread" });
+      if (!archive?.isCurrent() || (archive.coveredThreadIds && !archive.coveredThreadIds.has(threadId))) {
+        throw new Error("The archived thread lookup was not complete.");
+      }
+      return archive.threadIds.has(threadId) ? "archived" : thread;
+    }, undefined, false);
+  }
+
   /** The plain screens of the thread's own terminals, for checking what they printed. */
   async readThreadTerminalScreens(thread: { backend: AppServerBackendKind; threadId: string }): Promise<string[]> {
     const terminals = this.terminalOutputHandler;
@@ -11895,11 +11944,24 @@ export class DesktopBackendRegistry {
   }
 
   /** Trusted host hook only. Never accept a provider admission callback from a thread start request. */
-  startSetupWorker(
+  async startSetupWorker(
     params: Parameters<DesktopBackendRegistry["startThread"]>[0],
     admit: NonNullable<ThreadCreationPorts["withWorkspaceWrite"]>,
   ) {
-    return this.startThreadWithAdmission(params, undefined, admit);
+    const started = await this.startThreadWithAdmission(params, undefined, admit);
+    const name = params.agent?.name;
+    if (started.backend === "codex" && name) {
+      // Codex saves a thread only once it has a turn, a name or Git metadata.
+      // This worker never runs a turn, so without a name a restart can lose it.
+      await this.withCodexThreadClient(started.threadId, (client) =>
+        this.renameWithClient(client, started.threadId, name), undefined, false).catch((error) => {
+        backendRegistryLog.warn("failed to name setup worker", {
+          error: error instanceof Error ? error.message : String(error),
+          threadId: started.threadId,
+        });
+      });
+    }
+    return started;
   }
 
   private async startThreadWithAdmission(

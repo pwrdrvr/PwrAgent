@@ -102,10 +102,28 @@ export interface SetupThread {
   threadId: string;
 }
 
+export type SetupWorkerState = "uncertain" | "unavailable" | "archived" | "missing" | "changed" | "other_owner";
+
+/** Why the Setup Agent recorded for this project cannot be used now. */
+export interface SetupWorkerIssue {
+  state: SetupWorkerState;
+  /** Absent only when creation was never acknowledged. */
+  thread?: SetupThread;
+  /** Written for the operator, including what to do next. */
+  message: string;
+}
+
+/** The recorded worker is known to be unusable, so the operator may approve a new one. Every other state waits. */
+export function replaceableSetupWorker({ state }: SetupWorkerIssue) {
+  return state === "archived" || state === "missing" || state === "changed";
+}
+
 export interface SetupDiscovery {
   plan: FactorySetupPlan;
   /** A null candidate requires operator approval to create a new Agent. */
   agent: (SetupThread & { name: string }) | null;
+  /** Set only while the recorded Setup Agent cannot be used. Never set together with an agent. */
+  worker?: SetupWorkerIssue;
 }
 
 export interface SetupProposal extends SetupDiscovery {
@@ -236,12 +254,12 @@ export function awaitsSetupApproval({ status, plan }: Pick<SetupProposal, "statu
 export type SetupNextStep = "approve" | "resolve_blockers" | "refresh" | "wait" | "none";
 
 /** One answer for the card, Attention and the Agent tools about who acts next. */
-export function setupNextStep({ status, plan, outcome, closedAt, bootstrapUncertain }: Pick<SetupProposal,
-  "status" | "plan" | "outcome" | "closedAt" | "bootstrapUncertain">): SetupNextStep {
+export function setupNextStep({ status, plan, outcome, closedAt, bootstrapUncertain, worker }: Pick<SetupProposal,
+  "status" | "plan" | "outcome" | "closedAt" | "bootstrapUncertain" | "worker">): SetupNextStep {
   if (closedAt !== undefined || status === "denied" || status === "applied") return "none";
   if (status === "applying") return "wait";
   if (status === "pending" || status === "blocked") return setupNeedsInput(plan) ? "resolve_blockers" : "approve";
   if (status === "partial" && outcome?.remaining.length && outcome.remaining.every((blocker) =>
     blocker.kind || plan.prerequisites.some((entry) => entry.grant === blocker.grant && entry.reason === blocker.reason))) return "resolve_blockers";
-  return status === "failed" && bootstrapUncertain ? "none" : "refresh";
+  return status === "failed" && (bootstrapUncertain || worker?.state === "other_owner") ? "none" : "refresh";
 }

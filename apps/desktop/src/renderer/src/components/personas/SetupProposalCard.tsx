@@ -1,7 +1,8 @@
 import { type FocusEvent, memo, useLayoutEffect, useRef, useState } from "react";
 import type { TaskThread } from "@pwragent/shared/assigned-agents";
 import {
-  type FactorySetupGrant, missingSetupInputs, setupNeedsInput, setupNextStep, type SetupProposal, type SetupProposalDecision,
+  type FactorySetupGrant, missingSetupInputs, replaceableSetupWorker, setupNeedsInput, setupNextStep,
+  type SetupProposal, type SetupProposalDecision,
 } from "@pwragent/shared/setup-proposal";
 import { CloseIcon } from "../../icons";
 import { SELF_APPROVAL_WARNING, useSetupProposals } from "../../lib/useSetupProposals";
@@ -164,6 +165,7 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, onOp
       </PersonaWarning>
     )}
   </>;
+  const replacedAgent = !agent && proposal.worker && replaceableSetupWorker(proposal.worker) ? proposal.worker : undefined;
   const raises = plan.changes.filter((item) => grants.includes(item.grant)
     && (item.grant === "open_ready_pr" || item.grant === "repair_push" || item.grant === "semi_auto"));
   return (
@@ -197,9 +199,9 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, onOp
           {status === "stale" && <button className="button button--secondary" disabled={busy} onClick={deny}>Deny</button>}
           {pending && (!needsInput || approvals.length > 0) && <button className="button button--primary" disabled={!canApprove} onClick={approve}>Approve</button>}
           {pending && !needsInput && <>
-            {status === "blocked" &&
+            {(status === "blocked" || replacedAgent) &&
               <button className="button button--secondary" disabled={busy}
-                onClick={() => void refresh()}>Refresh proposal</button>}
+                onClick={() => void refresh()}>{replacedAgent ? "Check again" : "Refresh proposal"}</button>}
             <button className="button button--secondary" aria-expanded={expanded} aria-pressed={expanded}
               onClick={() => setExpanded(!expanded)}>Review each</button>
             <button className="button button--secondary" disabled={busy} onClick={deny}>Deny</button>
@@ -225,7 +227,7 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, onOp
           </>}
         </div>}
         <div aria-live="polite" className="persona-checked">
-          {checked && !busy && !error && resolving && "Nothing has changed since the last check."}
+          {checked && !busy && !error && (resolving || pending && replacedAgent) && "Nothing has changed since the last check."}
         </div>
       </footer>
       <div className="persona-body">
@@ -234,12 +236,15 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, onOp
         </div>}
         {status === "stale" && <div>Settings changed since this was proposed.</div>}
         {warnings}
+        {pending && replacedAgent && <PersonaWarning>{replacedAgent.message}</PersonaWarning>}
         {inputs.length > 0 && <SetupInputs blockers={inputs} />}
         <div>Who applies it · {agent ? agent.name + " · Existing Agent"
           : unconfirmedAgent ? "New Setup Agent (not confirmed)"
+          : status === "failed" && proposal.worker ? "Setup Agent (can’t be used)"
           : status === "failed" || proposal.dismissedFrom || status === "applying" ? "New Setup Agent"
           : status === "denied" || status === "expired" || needsInput ? "New Setup Agent (not created)"
-            : "New Setup Agent (created if you approve)"}</div>
+            : replacedAgent ? "New Setup Agent (replaces the current one if you approve)"
+              : "New Setup Agent (created if you approve)"}</div>
         <div className="persona-row">
           <span className="tooltip-target" data-tooltip={scope} data-tooltip-format="identifier">{projectName}</span>
           {plan.repositoryKey && <span className="persona-repository">{plan.repositoryKey}</span>}

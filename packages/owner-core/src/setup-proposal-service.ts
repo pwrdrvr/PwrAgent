@@ -3,11 +3,12 @@ import { isAbsolute } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import {
-  approvableSetupGrants, factorySetupGrants, missingSetupInputs, offeredSetupGrants, setupNeedsInput, setupSpendingError,
+  approvableSetupGrants, factorySetupGrants, missingSetupInputs, offeredSetupGrants, replaceableSetupWorker,
+  setupNeedsInput, setupSpendingError,
   type FactorySetupBlocker, type FactorySetupGrant, type FactorySetupOutcome, type FactorySetupPlan,
   type FactorySpendingApproval, type SetupAppliedChanges, type SetupCaller,
   type SetupProposal, type SetupProposalDecision, type SetupProposalOperator, type SetupProposalRequester,
-  type SetupThread,
+  type SetupThread, type SetupWorkerIssue,
 } from "@pwragent/shared/setup-proposal";
 
 type Candidate = NonNullable<SetupProposal["agent"]> & { stamp: string };
@@ -32,9 +33,17 @@ export interface SetupStore {
   write(record: SetupRecord, enqueueReport?: boolean): boolean;
 }
 
-export class SetupBootstrapUncertain extends Error {
+/** The project has a recorded Setup Agent, and it cannot be used now. */
+export class SetupWorkerUnusable extends Error {
+  constructor(readonly worker: SetupWorkerIssue) {
+    super(worker.message);
+  }
+}
+
+/** The provider may have accepted a worker that was never recorded. Nothing clears this. */
+export class SetupBootstrapUncertain extends SetupWorkerUnusable {
   constructor() {
-    super("Setup Agent creation could not be verified. No additional worker will be created.");
+    super({ state: "uncertain", message: "Setup Agent creation could not be verified. No additional worker will be created." });
   }
 }
 
@@ -44,7 +53,9 @@ export interface SetupPorts {
   alive(pid: number): boolean;
   owner(): { instanceId: string; machineId: string; leaseId?: string } | undefined;
   origin(thread: SetupThread, project: string, turnId?: string): { title?: string; stamp?: string } | undefined;
+  /** Null only if the project has no recorded worker. Throws SetupWorkerUnusable if it has one that cannot be used. */
   candidate(origin: SetupThread, project: string): Promise<Candidate | null>;
+  /** Replaces the recorded worker only if the approved proposal names that exact one. */
   create(
     origin: SetupThread, project: string, turnId: string | undefined,
     proposal: SetupProposal, authorize: () => void, revalidate: () => Promise<void>,
@@ -76,6 +87,13 @@ function agentRef(agent: Candidate | null) {
   return agent && { backend: agent.backend, threadId: agent.threadId, name: agent.name };
 }
 
+function blockedBy(error: SetupWorkerUnusable) {
+  return {
+    status: "failed" as const, reason: error.message, worker: error.worker,
+    ...(error.worker.state === "uncertain" ? { bootstrapUncertain: true } : {}),
+  };
+}
+
 // Compare the same representation before and after a SQLite round trip.
 function jsonPlan(plan: FactorySetupPlan): FactorySetupPlan {
   return JSON.parse(JSON.stringify(plan)) as FactorySetupPlan;
@@ -103,9 +121,9 @@ function inputKeys(plan: FactorySetupPlan, blockers?: FactorySetupBlocker[]) {
 function unchanged(record: SetupRecord, next: SetupRecord) {
   const { proposal: p } = record;
   const { proposal: fresh } = next;
-  if (p.status === "blocked") {
-    return fresh.status === "blocked" && isDeepStrictEqual(fresh.plan, p.plan) && isDeepStrictEqual(fresh.agent, p.agent)
-      && next.stamp === record.stamp && next.originStamp === record.originStamp;
+  if (p.status === "blocked" || p.status === "pending") {
+    return fresh.status === p.status && isDeepStrictEqual(fresh.plan, p.plan) && isDeepStrictEqual(fresh.agent, p.agent)
+      && isDeepStrictEqual(fresh.worker, p.worker) && next.stamp === record.stamp && next.originStamp === record.originStamp;
   }
   return p.status === "partial" && setupNeedsInput(fresh.plan) && !fresh.plan.optIns?.length
     && isDeepStrictEqual(inputKeys(fresh.plan), inputKeys(fresh.plan, p.outcome?.remaining ?? []));
@@ -218,10 +236,9 @@ export function createSetupProposalService(ports: SetupPorts): {
         try {
           await ports.candidate(p.origin, p.plan.projectKey);
         } catch (error) {
-          if (error instanceof SetupBootstrapUncertain) {
-            return reconcile({ status: "failed", bootstrapUncertain: true, reason: error.message });
-          }
-          throw error;
+          if (error instanceof SetupBootstrapUncertain) return reconcile(blockedBy(error));
+          // A recorded worker that cannot be used says nothing about this application.
+          if (!(error instanceof SetupWorkerUnusable)) throw error;
         }
       }
       return reconcile({ status: "failed", reason: "Setup was interrupted. Read current settings before approving again." });
@@ -229,7 +246,7 @@ export function createSetupProposalService(ports: SetupPorts): {
     return p;
   }
 
-  async function prepare(caller: SetupCaller, project: string, previous?: SetupRecord, discovery = false): Promise<SetupRecord> {
+  async function prepare(caller: SetupCaller, project: string, previous?: SetupRecord): Promise<SetupRecord> {
     const origin = identity(caller);
     const owner = requireOwner(previous);
     if (!project.startsWith("directory:") || !isAbsolute(project.slice(10)) || project.length > 512
@@ -237,12 +254,12 @@ export function createSetupProposalService(ports: SetupPorts): {
     const plan = jsonPlan(await ports.plan(project));
     checkPlan(plan, project);
     let candidate: Candidate | null = null;
-    let uncertainty: SetupBootstrapUncertain | undefined;
+    let unusable: SetupWorkerUnusable | undefined;
     try {
       candidate = await ports.candidate(origin, project);
     } catch (error) {
-      if (discovery || !(error instanceof SetupBootstrapUncertain)) throw error;
-      uncertainty = error;
+      if (!(error instanceof SetupWorkerUnusable)) throw error;
+      unusable = error;
     }
     const source = ports.origin(origin, project, caller.turnId);
     if (!source || candidate && same(candidate, origin) || owner.instanceId !== plan.instanceId
@@ -259,9 +276,10 @@ export function createSetupProposalService(ports: SetupPorts): {
         id: previous?.proposal.id ?? randomUUID(), version: (previous?.proposal.version ?? 0) + 1,
         origin, originTitle: source.title, agent: agentRef(candidate), plan, createdAt,
         expiresAt: createdAt + 15 * 60_000, authority: "one-shot", approvedGrants: [],
-        status: uncertainty ? "failed" : plan.prerequisites.length ? "blocked" : "pending",
+        status: plan.prerequisites.length ? "blocked" : "pending",
         ...(applied ? { applied } : {}),
-        ...(uncertainty ? { bootstrapUncertain: true, reason: uncertainty.message } : {}),
+        // The operator may approve a new worker in place of one that is known to be unusable.
+        ...(!unusable ? {} : replaceableSetupWorker(unusable.worker) ? { worker: unusable.worker } : blockedBy(unusable)),
       },
     };
   }
@@ -298,7 +316,9 @@ export function createSetupProposalService(ports: SetupPorts): {
     if (p.version !== input.version) throw new Error("Proposal version changed.");
     if (input.action === "refresh" || input.action === "retry") {
       if (input.action === "retry" ? p.status !== "failed"
-        : p.closedAt === undefined && !["partial", "stale", "expired", "blocked"].includes(p.status)) {
+        : p.closedAt === undefined && !["partial", "stale", "expired", "blocked"].includes(p.status)
+          // The operator can restore the recorded worker and check again instead of replacing it.
+          && !(p.status === "pending" && p.worker)) {
         throw new Error("Proposal cannot be refreshed.");
       }
       const other = store.list().find(({ proposal: entry }) => entry.id !== p.id && same(entry.origin, p.origin)
@@ -382,6 +402,17 @@ export function createSetupProposalService(ports: SetupPorts): {
         throw new Stale();
       }
     };
+    // The recorded worker may have come back, or changed, since the operator's review.
+    const reviewedWorker = async () => {
+      let worker: SetupWorkerIssue | undefined;
+      try {
+        if (await ports.candidate(p.origin, project)) throw new Stale();
+      } catch (error) {
+        if (!(error instanceof SetupWorkerUnusable) || !replaceableSetupWorker(error.worker)) throw error;
+        worker = error.worker;
+      }
+      if (!isDeepStrictEqual(worker, p.worker)) throw new Stale();
+    };
     const authorize = async () => {
       if (!p.agent || same(p.agent, p.origin)) throw new Stale();
       const candidate = await ports.inspect(p.agent, project);
@@ -394,18 +425,19 @@ export function createSetupProposalService(ports: SetupPorts): {
       current();
       if (!isDeepStrictEqual(jsonPlan(await ports.plan(project)), p.plan)) throw new Stale();
       if (grants.length && !p.agent) {
-        if (await ports.candidate(p.origin, project)) throw new Stale();
+        await reviewedWorker();
         current();
         const created = await ports.create(p.origin, project, record.turnId, p, current, async () => {
           current();
           if (!isDeepStrictEqual(jsonPlan(await ports.plan(project)), p.plan)) throw new Stale();
+          if (p.worker) await reviewedWorker();
         });
         if (same(created, p.origin)) throw new Stale();
         const agent = await ports.inspect(created, project);
         if (!agent || !same(agent, created)) throw new SetupBootstrapUncertain();
         accepted = agentRef(agent);
         current();
-        record = publish({ ...record, stamp: agent.stamp }, { ...p, agent: agentRef(agent), ...approval });
+        record = publish({ ...record, stamp: agent.stamp }, { ...p, agent: accepted, worker: undefined, ...approval });
         p = record.proposal;
       } else if (grants.length) {
         await authorize();
@@ -417,8 +449,7 @@ export function createSetupProposalService(ports: SetupPorts): {
       const outcome = await ports.apply(structuredClone(p.plan), [...grants], authorize, spending && { ...spending });
       result = { status: outcome.status, outcome, readbackAt: ports.now() };
     } catch (error) {
-      result = error instanceof SetupBootstrapUncertain
-        ? { status: "failed", bootstrapUncertain: true, reason: error.message }
+      result = error instanceof SetupWorkerUnusable ? blockedBy(error)
         : expired(p) ? { status: "expired" }
         : error instanceof Stale ? { status: "stale", reason: "Scope, settings or Agent changed." }
           : { status: "failed", reason: "Unable to verify setup. Check current settings before retrying." };
@@ -426,7 +457,7 @@ export function createSetupProposalService(ports: SetupPorts): {
     sameLease();
     // The external creation is a fact even if the receipt expired before
     // acknowledgement. Recording identity does not issue any permissions.
-    if (accepted && !p.agent) result.agent = accepted;
+    if (accepted && !p.agent) Object.assign(result, { agent: accepted, worker: undefined });
     return finish(record, result);
   }
 
@@ -441,8 +472,8 @@ export function createSetupProposalService(ports: SetupPorts): {
         publish(record, { ...p, selfApprovalRefused: true });
       },
       async discover(caller, project) {
-        const { agent, plan } = (await prepare(caller, project, undefined, true)).proposal;
-        return { agent, plan };
+        const { agent, plan, worker } = (await prepare(caller, project)).proposal;
+        return { agent, plan, ...(worker ? { worker } : {}) };
       },
       request,
       async status(caller, id, version) {

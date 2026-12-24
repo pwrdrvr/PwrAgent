@@ -298,6 +298,32 @@ it.each([
   }
 });
 
+const archivedWorker = {
+  state: "archived", thread: { backend: "codex", threadId: "worker" }, message: "The Setup Agent is archived. Restore it and check again.",
+} as const;
+
+it("says when an approval replaces the recorded Agent, and lets the operator check again first", async () => {
+  const decide = vi.fn();
+  render(<SetupProposalCard proposal={{ ...proposal, worker: archivedWorker }} busy={false} decide={decide} />);
+  expect(screen.getByText(archivedWorker.message)).toBeVisible();
+  expect(screen.getByText("Who applies it · New Setup Agent (replaces the current one if you approve)")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Check again" })));
+  expect(decide).toHaveBeenCalledExactlyOnceWith({ id: "setup", version: 3, action: "refresh" });
+  expect(screen.getByText("Nothing has changed since the last check.")).toBeVisible();
+});
+
+it("does not present an unreachable recorded Agent as a new one", () => {
+  const message = "The Setup Agent could not be checked right now.";
+  render(<SetupProposalCard busy={false} decide={vi.fn()} proposal={{
+    ...proposal, status: "failed", reason: message, worker: { ...archivedWorker, state: "unavailable", message },
+  }} />);
+  expect(screen.getByText("Couldn’t apply: " + message)).toBeVisible();
+  expect(screen.getByText("Who applies it · Setup Agent (can’t be used)")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Retry" })).toBeEnabled();
+  expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+});
+
 it("keeps a confirmed Agent identity ahead of an uncertain bootstrap flag", () => {
   const agent = { ...proposal.origin, name: "Known agent" };
   render(<SetupProposalCard proposal={{ ...proposal, agent, bootstrapUncertain: true }} busy={false} />);
