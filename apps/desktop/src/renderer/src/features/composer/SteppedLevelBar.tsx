@@ -173,6 +173,9 @@ export function SteppedLevelBar(props: {
           if (next === undefined) return;
           event.preventDefault();
           event.stopPropagation();
+          // A key takes over even if the owner has not echoed its selection
+          // by the time the older pointer is released.
+          if (drag.current) setDrag(undefined);
           commit(next);
         }}
         onLostPointerCapture={cancelDrag}
