@@ -803,6 +803,40 @@ describe("Cloudflare service-token admission", () => {
     expect(checks.find((check) => check.label === "Mandatory service token")?.passed).toBe(true);
   });
 
+  it.each([undefined, "invalid"])("does not extend a token on the saved date alone when the account expiry is %s", async expiresAt => {
+    const h = harness("oauth");
+    await h.connect();
+    await h.provision();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 120_001);
+    const validate = vi.spyOn(boundary, "validateCloudflareBoundary").mockResolvedValue([]);
+    try {
+      const verifier = h.state()!.verifier;
+      verifier.expiresAt = "2020-01-01T00:00:00Z";
+      const path = `/accounts/${"a".repeat(32)}/access/service_tokens/${verifier.id}`;
+      h.resources.set(path, { ...h.resources.get(path), expires_at: expiresAt });
+      h.calls.length = 0;
+      await h.service.validate();
+      expect(h.calls.filter(call => call.method !== "GET").map(call => call.path)).toEqual([]);
+      expect((await h.service.status()).checks).toContainEqual(expect.objectContaining({
+        passed: false, detail: expect.stringMatching(/could not confirm.*expiry/i),
+      }));
+    } finally {
+      clock.mockRestore();
+      validate.mockRestore();
+    }
+  });
+
+  it("reports a failed expiry check consistently when another check prevents renewal", async () => {
+    const h = harness("oauth");
+    await h.connect();
+    await h.provision();
+    const path = `/accounts/${"a".repeat(32)}/access/service_tokens/${h.state()!.verifier.id}`;
+    h.resources.set(path, { ...h.resources.get(path), expires_at: "2020-01-01T00:00:00Z" });
+    h.tamper();
+    const check = (await h.service.audit()).find(entry => entry.id === "validator-expiry");
+    expect(check).toMatchObject({ passed: false, detail: expect.stringMatching(/has expired/) });
+  });
+
   it("renews the validator exactly when it is due and its policy is proven, changing nothing else", async () => {
     const day = 86_400_000;
     const service = `/accounts/${"a".repeat(32)}/access/service_tokens`;
