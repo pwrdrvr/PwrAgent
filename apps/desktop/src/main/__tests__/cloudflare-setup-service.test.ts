@@ -826,6 +826,29 @@ describe("Cloudflare service-token admission", () => {
     }
   });
 
+  it.each([undefined, "invalid"])("renews only an admitted client when the gateway expiry is %s", async expiresAt => {
+    const h = harness("service-token");
+    await h.connect();
+    await h.provision();
+    const client = await h.service.issue("Travel laptop");
+    const { verifier } = h.state()!;
+    const tokens = `/accounts/${"a".repeat(32)}/access/service_tokens`;
+    const validator = `${tokens}/${verifier.id}`;
+    const laptop = `${tokens}/${client.id}`;
+    verifier.expiresAt = "2020-01-01T00:00:00Z";
+    h.resources.set(validator, { ...h.resources.get(validator), expires_at: expiresAt });
+    h.resources.set(laptop, { ...h.resources.get(laptop), expires_at: verifier.expiresAt });
+    h.calls.length = 0;
+    await expect(h.service.renewClient(client.id)).resolves.toMatchObject({ id: client.id });
+    expect(h.state()!.verifier).toEqual(verifier);
+    expect((await h.service.status()).checks).toContainEqual(expect.objectContaining({
+      passed: false, detail: expect.stringMatching(/could not confirm.*expiry/i),
+    }));
+    h.tamper();
+    await expect(h.service.renewClient(client.id)).rejects.toThrow(/policy audit/);
+    expect(h.calls.filter(call => call.method !== "GET").map(call => call.path)).toEqual([`${laptop}/refresh`]);
+  });
+
   it("reports a failed expiry check consistently when another check prevents renewal", async () => {
     const h = harness("oauth");
     await h.connect();

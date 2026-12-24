@@ -166,6 +166,22 @@ export function CloudflareSetup(props: Props) {
   const [gate, setGate] = useState<CloudflareFederationGate>("service-token");
   const [savedDraft, setSavedDraft] = useState("");
   const operationGeneration = useRef(0);
+  const pendingRecovery = useRef<{
+    generation: number;
+    removing: boolean;
+    pristineAllowlist?: string;
+  } | undefined>(undefined);
+  // The recovery read and the next poll can finish in either order. Apply
+  // the failed operation's form cleanup once, using the winning snapshot.
+  const reconcileRecovery = useCallback((generation: number, next: CloudflareSetupStatus) => {
+    const pending = pendingRecovery.current;
+    if (pending?.generation !== generation) return;
+    pendingRecovery.current = undefined;
+    if (pending.removing && !next.hostname) setHostname("");
+    if (pending.pristineAllowlist !== undefined) {
+      setAllowlistText(current => current === pending.pristineAllowlist ? (next.emails ?? []).join("\n") : current);
+    }
+  }, []);
   const clientFlow = useRef<HTMLDivElement>(null);
   const refreshedPolicy = useRef(0);
 
@@ -251,6 +267,7 @@ export function CloudflareSetup(props: Props) {
           // A recovery read after an error or phone repair can still be in
           // flight. It must not restore an older date after this poll wins.
           operationGeneration.current++;
+          reconcileRecovery(generation, next);
           setStatus((previous) => ({ ...next, message: previous?.message }));
         }
       } catch {
@@ -268,7 +285,7 @@ export function CloudflareSetup(props: Props) {
     };
     timer = setTimeout(() => { void poll(); }, 5000);
     return () => { active = false; clearTimeout(timer); };
-  }, [api, guide, published, tab, busy, listenerBusy, dnsCheckAfter, waitingForClient]);
+  }, [api, guide, published, tab, busy, listenerBusy, dnsCheckAfter, waitingForClient, reconcileRecovery]);
   // Once the account is connected, offer a free conventional name as a real
   // value. As a placeholder it read as already filled in, while Create stayed
   // disabled. The main process picks one nothing in the zone uses yet, since
@@ -396,13 +413,14 @@ export function CloudflareSetup(props: Props) {
         // Issuing a credential or removing an endpoint can persist changes
         // before a later step fails. Reconcile without holding the controls,
         // and never let this read overwrite a newer operation or user edit.
+        pendingRecovery.current = {
+          generation, removing: request.action === "remove",
+          pristineAllowlist: allowlistPristine ? allowlistText : undefined,
+        };
         void api.configureFederationCloudflare({ action: "status" }).then((refreshed) => {
           if (operationGeneration.current !== generation) return;
           setStatus(refreshed);
-          if (allowlistPristine) {
-            setAllowlistText((current) => current === allowlistText ? (refreshed.emails ?? []).join("\n") : current);
-          }
-          if (request.action === "remove" && !refreshed.hostname) setHostname("");
+          reconcileRecovery(generation, refreshed);
         }).catch(() => { /* Keep the operation's error if reconciliation fails. */ });
       }
       if (restore && next && !next.hostname) {
