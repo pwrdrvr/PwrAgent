@@ -27,7 +27,7 @@ function relayCleanup() {
   };
 }
 
-function fixture(routed = true) {
+function fixture(routed = true, revoked: (peer: string) => boolean = () => false) {
   const signal = new AbortController();
   const send = vi.fn<(frame: Pwf3Frame) => void>();
   const cleanup = relayCleanup();
@@ -36,7 +36,7 @@ function fixture(routed = true) {
   let authorized = true;
   const clear = vi.fn();
   const relay = new StreamRelay({
-    routing: { local: "D", next: () => routed ? "C" : undefined, revoked: () => false,
+    routing: { local: "D", next: () => routed ? "C" : undefined, revoked,
       source: () => !routed ? undefined : authorized ? ["remote_pty"] : [] },
     direct: () => session, full: () => true, upstream: () => true, clear,
   });
@@ -47,8 +47,9 @@ function fixture(routed = true) {
   const data = (frameType: number) => relay.forward(session, {
     lane: 4, flags: 0, streamId: id, frameType, payload: Buffer.alloc(0),
   });
-  const announce = () => { routed = true; StreamRelay.refresh(session); };
-  return { id, open, send, data, clear, cleanup, announce, revoke: () => { authorized = false; }, disconnect: () => signal.abort() };
+  const refresh = () => StreamRelay.refresh(session);
+  const announce = () => { routed = true; refresh(); };
+  return { id, open, send, data, clear, cleanup, refresh, announce, revoke: () => { authorized = false; }, disconnect: () => signal.abort() };
 }
 
 // After A–C reconnects, B can learn of D before D learns of B. The
@@ -83,6 +84,35 @@ it.each(["revoke", "disconnect", "reset", "cancel", "reset during refresh"])("do
   expect(send.mock.calls.some(([frame]) => frame.frameType === 2)).toBe(false);
   expect(await data(1)).toBeUndefined();
   disconnect();
+});
+
+it.each(["B", "D"])("does not carry a waiting request across revocation and restoration of %s", async peer => {
+  const revoked = new Set<string>();
+  const { open, refresh, announce, send, data, disconnect } = fixture(false, id => revoked.has(id));
+  const pending = open("D");
+  revoked.add(peer);
+  refresh();
+  // The next directory update can run before the setup continuation.
+  revoked.delete(peer);
+  announce();
+  await pending;
+  expect(decodeWireError(send.mock.calls[0][0].payload)).toMatchObject({
+    ok: true, value: { code: WireErrorCode.ERR_PEER_REVOKED },
+  });
+  expect(await data(1)).toBeUndefined();
+  disconnect();
+});
+
+it("checks each endpoint once per refresh across waiting PTYs", async () => {
+  const revoked = vi.fn((_peer: string) => false);
+  const { open, refresh, disconnect, id } = fixture(false, revoked);
+  const pending = Array.from({ length: 8 }, (_, i) => open("D", undefined, id + 2 * i));
+  revoked.mockClear();
+  refresh();
+  refresh();
+  disconnect();
+  await Promise.all(pending);
+  expect(revoked.mock.calls.map(([peer]) => peer).sort()).toEqual(["B", "B", "D", "D"]);
 });
 
 it("counts waiting PTYs against the session's relay limit and releases them on cancellation", async () => {
@@ -124,6 +154,32 @@ it.each(["split horizon", "missing source capability"])("denies %s before stream
     ok: true, value: { code: WireErrorCode.ERR_SCOPE_DENIED },
   });
   expect(await data(1)).toBeUndefined();
+});
+
+it("retires a waiting gateway reservation once when the downstream grant is gone", async () => {
+  const { signal } = new AbortController();
+  const incoming = relayCleanup();
+  const outgoing = relayCleanup();
+  const send = vi.fn<(frame: Pwf3Frame) => void>();
+  const from = { peer: "A", signal, features: 384n, profiles: new Map([[10, 1]]),
+    streamSignal: () => signal, send, ...incoming } as unknown as Session;
+  const next = { peer: "D", signal, features: 384n, profiles: new Map([[10, 1]]),
+    streamSignal: () => AbortSignal.abort(), allocateRpcId: () => 1, ...outgoing } as unknown as Session;
+  const routes = new Map([["D", "D"]]);
+  const relay = new StreamRelay({
+    routing: { local: "C", next: peer => routes.get(peer), revoked: () => false, source: () => ["remote_pty"] },
+    direct: peer => peer === "A" ? from : next, full: () => true, upstream: () => true, clear: vi.fn(),
+  });
+  const pending = relay.handle(from, { lane: 2, flags: 0, frameType: 1, streamId: 2,
+    payload: encodeCbor(tuple("relay.pty", 5000, tuple(0x40000002), undefined, tuple("D", ["B", "A"], 64))) }, signal);
+  routes.set("B", "A");
+  StreamRelay.refresh(from);
+  await pending;
+  expect(decodeWireError(send.mock.calls[0][0].payload)).toMatchObject({
+    ok: true, value: { code: WireErrorCode.ERR_SCOPE_DENIED },
+  });
+  expect(incoming.retireRelayStream).toHaveBeenCalledExactlyOnceWith(0x40000002);
+  expect(outgoing.retireRelayStream).toHaveBeenCalledTimes(1);
 });
 
 it.each([25, 100])("charges %i ms of gateway work and settles setup on downstream loss", async elapsed => {

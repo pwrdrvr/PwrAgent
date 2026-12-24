@@ -22,12 +22,13 @@ export function validPath(path: string[], local: string, from: string, target: s
 }
 
 type Leg = { session: Session; id: number };
-type WaitingPty = { refresh(next?: RouteResolver): void; cancel(): void };
+type WaitingPty = { refresh(revocations: Map<string, boolean>, next?: RouteResolver): void; cancel(): void };
 type Kind = "relay.pty" | "relay.tcp";
 type RouteResolver = (peer: string) => string | undefined;
 type RelayRefresh = {
   next: RouteResolver;
   cache: Map<string, string | undefined>;
+  revocations?: Map<string, boolean>;
   checked: Set<Binding["stop"]>;
 };
 type Binding = {
@@ -61,7 +62,13 @@ export class StreamRelay {
       if (!context.cache.has(peer)) context.cache.set(peer, context.next(peer));
       return context.cache.get(peer);
     });
-    if (waiting) for (const request of waiting.values()) request.refresh(next);
+    if (waiting?.size) {
+      // Directory and policy reads can touch the peer store. Share them
+      // across streams for this refresh only, including negative results.
+      const revocations = context?.revocations ?? new Map<string, boolean>();
+      if (context) context.revocations = revocations;
+      for (const request of waiting.values()) request.refresh(revocations, next);
+    }
     if (!bindings) return;
     for (const binding of bindings.values()) {
       if (context?.checked.has(binding.stop)) continue;
@@ -113,14 +120,19 @@ export class StreamRelay {
     const routing = this.host.routing!;
     const signal = AbortSignal.any([rpc, session.signal, session.streamSignal(scope("relay.pty"), id)]);
     const ready = Promise.withResolvers<void>();
-    // A reset can follow refresh before the awaiting handler resumes.
-    let cancelled = false;
+    // A reset or revocation can follow refresh before the awaiting
+    // handler resumes. Restoring a peer starts a new grant lifetime.
+    let failure: E | undefined;
     const cancel = () => {
-      cancelled = true;
+      failure ??= E.ERR_CANCELLED;
       ready.resolve();
     };
-    const refresh = (next?: RouteResolver) => {
-      if (routing.revoked(source) || routing.revoked(target) || (next ? next(source) : routing.next(source))) ready.resolve();
+    const refresh = (revocations: Map<string, boolean>, next?: RouteResolver) => {
+      for (const peer of [source, target]) {
+        if (!revocations.has(peer)) revocations.set(peer, routing.revoked(peer));
+        if (revocations.get(peer)) failure ??= E.ERR_PEER_REVOKED;
+      }
+      if (failure !== undefined || (next ? next(source) : routing.next(source))) ready.resolve();
     };
     waiting.set(id, { refresh, cancel });
     if (signal.aborted) cancel();
@@ -130,12 +142,12 @@ export class StreamRelay {
       release() {
         waiting.delete(id);
         signal.removeEventListener("abort", cancel);
-        if (cancelled) throw error(E.ERR_CANCELLED);
+        if (failure !== undefined) throw error(failure);
       },
     };
   }
 
-  private bind(leg: Leg, peer: string, kind: Kind, allowed: Binding["allowed"], setup: AbortController, other?: Leg) {
+  private bind(leg: Leg & { reserved?: boolean }, peer: string, kind: Kind, allowed: Binding["allowed"], setup: AbortController, other?: Leg) {
     const legs = other ? [leg, other] : [leg];
     if (!allowed()) throw error(E.ERR_SCOPE_DENIED);
     for (const { session, id } of legs) this.checkCapacity(session, id);
@@ -143,7 +155,9 @@ export class StreamRelay {
     if (signals.some(signal => signal.aborted)) {
       // A directional grant can deny just one leg. Release the other
       // lifetime even though no binding was installed to stop it later.
-      for (const { session, id } of legs) session.retireRelayStream(id);
+      // The waiting caller owns its reservation until bind succeeds.
+      if (!leg.reserved) leg.session.retireRelayStream(leg.id);
+      if (other) other.session.retireRelayStream(other.id);
       throw error(E.ERR_SCOPE_DENIED);
     }
     const abort = () => stop();
@@ -313,7 +327,7 @@ export class StreamRelay {
         && (!hop || (this.host.full(hop) && this.host.full(target) && (nextRoute ?? (peer => routing.next(peer)))(target) === hop));
       const other = next ? { session: next, id: this.allocate(next, true) } : undefined;
       const setup = new AbortController();
-      stop = this.bind({ session, id }, source, kind, allowed, setup, other);
+      stop = this.bind({ session, id, reserved: reserved !== undefined }, source, kind, allowed, setup, other);
       if (!other && kind === "relay.tcp") session.bindTcpRelay(id, setup.signal);
       const remaining = remainingBudget(started, uint(rpc.get(2)));
       if (!remaining) throw error(E.ERR_DEADLINE_EXCEEDED);
