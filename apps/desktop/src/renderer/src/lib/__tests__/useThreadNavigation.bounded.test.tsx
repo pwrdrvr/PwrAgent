@@ -1506,7 +1506,7 @@ it("keeps one PR burst bounded across 36 open project collections and preserves 
     expect({ reads: f.read.mock.calls.length, commits,
       row: result.current.threads.find((thread) => thread.federation)?.prs?.[0]?.state,
       page: projectQueries().flatMap(({ state }) => state.page?.entries ?? []).find(({ row }) => row.federation)?.row.prs?.[0]?.state })
-      .toEqual({ reads: 2, commits: 6, row: "passing", page: "passing" });
+      .toEqual({ reads: 2, commits: 4, row: "passing", page: "passing" });
     expect(result.current.selectedThreadKey).toBe("codex:selection");
   } finally { unmount(); vi.useRealTimers(); }
 });

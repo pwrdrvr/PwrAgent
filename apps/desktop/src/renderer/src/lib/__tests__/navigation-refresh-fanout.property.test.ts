@@ -96,7 +96,9 @@ it("keeps a completed page covered while another page holds the window refresh o
     read.mockClear();
     read.mockImplementationOnce(async (sent) => { await gate.promise; return page(sent); });
     const first = queries.refresh(undefined, owners);
-    await until(() => read.mock.calls.length === 2 && !queries.getSnapshot().resources.get("fast")!.loading);
+    await until(() => read.mock.calls.length === 2);
+    // The slow page holds the batch open until its window ends.
+    await vi.waitFor(() => expect(queries.getSnapshot().resources.get("fast")!.loading).toBe(false));
     const duplicate = queries.refresh(undefined, [{ scope: "local" }]);
     gate.resolve();
     await Promise.all([first, duplicate]);
@@ -116,11 +118,13 @@ it("refreshes a completed page invalidated during the rest of its window refresh
     read.mockClear();
     read.mockImplementationOnce(async (sent) => { await gate.promise; return page(sent); });
     const first = queries.refresh();
-    await until(() => read.mock.calls.length === 2 && !queries.getSnapshot().resources.get("fast")!.loading);
+    await until(() => read.mock.calls.length === 2);
+    // The slow page holds the batch open until its window ends.
+    await vi.waitFor(() => expect(queries.getSnapshot().resources.get("fast")!.loading).toBe(false));
     read.mockImplementation(async (sent) => page(sent, "changed"));
     queries.invalidate("fast", undefined, event(1));
     const changed = queries.refresh();
-    await until(() => queries.getSnapshot().resources.get("fast")!.state.page?.countsRevision === "changed");
+    await vi.waitFor(() => expect(queries.getSnapshot().resources.get("fast")!.state.page?.countsRevision).toBe("changed"));
     gate.resolve();
     await Promise.all([first, changed]);
     expect(read).toHaveBeenCalledTimes(3);

@@ -1098,6 +1098,25 @@ describe("Navigation repaint stability MBT (Tier A)", () => {
     );
   });
 
+  it("pinned counterexample: a sub-agent event between a sibling's reply and the rest of its batch keeps the event's rows", async () => {
+    const harness = new InMemoryNavigationRepaintHarness({
+      browseMode: "recents",
+      pinnedThreadsOnTop: true,
+      selectedThreadId: "t1",
+      includeChildrenResourceFor: "t1",
+    });
+    await harness.boot();
+    // One read of the refresh has replied; the others are still in flight.
+    harness.triggerRefresh(false);
+    await flushMicrotasks(4);
+    expect(harness.pendingReads.length).toBeGreaterThanOrEqual(2);
+    await harness.releasePendingRead(0);
+    // The held reply predates this event and must not replace its rows.
+    harness.updateSubAgents("t1", 0);
+    harness.assertFrameInvariants();
+    await harness.settleAndVerifyEndState();
+  });
+
   it("pinned counterexample: refreshAfterPending bumping pendingSequence while stale page is published by sibling resource stays fenced", async () => {
     const harness = new InMemoryNavigationRepaintHarness({
       browseMode: "recents",
