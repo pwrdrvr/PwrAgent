@@ -799,7 +799,8 @@ it.each(["the default model", "nothing"])("finds the thread of an unanswered Sta
   net.unreachable = false;
   if (changed !== "nothing") net.studio.backends = net.studio.backends.map(backend => ({ ...backend, defaultModel: "newer" }));
   page.$("#close-new-thread").click();
-  await vi.advanceTimersByTimeAsync(5000);
+  // The longer it was away, the longer it waits before it connects again.
+  await soon(() => expect(page.$("#new-thread").hidden).toBe(false));
   await page.newThread();
   await page.ready(form, 1);
   await vi.waitFor(() => expect(start(page).disabled).toBe(false), 3000);
@@ -1321,7 +1322,8 @@ it("repeats an unanswered Start exactly, though the computer has dropped its mod
   net.studio.backends = [{ ...catalog[0], defaultModel: "plain", models: [{ id: "other" }] }, catalog[1]];
   net.studio.git = { worktreeCreationAvailable: false };
   page.$("#close-new-thread").click();
-  await vi.advanceTimersByTimeAsync(5000);
+  // The longer it was away, the longer it waits before it connects again.
+  await soon(() => expect(page.$("#new-thread").hidden).toBe(false));
   await page.newThread();
   await vi.waitFor(() => expect([...page.menu("Model").options].map(({ value }) => value)).toContain(modelValue("codex", "other")), 5000);
   expect(start(page).disabled).toBe(false);
