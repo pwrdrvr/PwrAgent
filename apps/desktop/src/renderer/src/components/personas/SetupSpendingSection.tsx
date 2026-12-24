@@ -33,16 +33,21 @@ export function useSetupSpending(plan: FactorySetupPlan, grants: readonly Factor
   };
 }
 
-export function SetupSpendingSection({ plan, state, editable, busy, approved }: {
+export function SetupSpendingSection({ plan, state, editable, busy, approved, observed }: {
   plan: FactorySetupPlan;
   state: ReturnType<typeof useSetupSpending>;
   editable: boolean;
   busy: boolean;
   approved?: FactorySpendingApproval;
+  observed?: ReadonlyMap<string, unknown>;
 }) {
   const { spending } = plan;
   if (!spending) return null;
   const { decision, codingTurns, requestCeilings: ceilings } = spending;
+  const confirmed = observed ? observed.get("costsConfirmed") : codingTurns.confirmed;
+  const maximum = observed
+    ? observed.get(observed.has("effectiveTurnMaxUsd") ? "effectiveTurnMaxUsd" : "turnMaxUsd")
+    : codingTurns.maxUsd;
   const offered = offeredSetupGrants(plan);
   const selected = (grant: FactorySpendingGrant) => state.selected.includes(grant);
   const entered = selected("daily_spend") ? amount(state.daily) : spending.currentDailyUsd;
@@ -108,9 +113,11 @@ export function SetupSpendingSection({ plan, state, editable, busy, approved }: 
         {approved?.turnMaxUsd !== undefined && <div>Approved per turn · {usd(approved.turnMaxUsd)}</div>}
         <div>Coding turns · {editable && selected("coding_turns")
           ? "Approval confirms these costs. A running turn isn’t stopped at that amount."
-          : codingTurns.confirmed
-          ? "Costs confirmed. They share this limit, up to " + usd(codingTurns.maxUsd ?? 0) + " counted per turn. A running turn isn’t stopped at that amount."
-          : "Costs not confirmed. They stay held."}</div>
+          : confirmed === true && typeof maximum === "number"
+          ? "Costs confirmed. They share this limit, up to " + usd(maximum) + " counted per turn. A running turn isn’t stopped at that amount."
+          : confirmed === false || maximum === null
+          ? "Costs not confirmed. They stay held."
+          : "The owner couldn’t verify coding costs."}</div>
         <div>Up to {ceilings.threadsPerProjectDay} threads per day, each with {ceilings.turnsPerThreadDay} turns
           and {ceilings.decisionsPerThreadDay} decision calls.</div>
         <div>Limits set in your provider account aren’t visible here and may stop calls sooner.</div>

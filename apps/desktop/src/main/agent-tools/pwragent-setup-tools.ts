@@ -77,9 +77,10 @@ const nextSteps = {
 function preview(result: SetupDiscovery | SetupProposal) {
   const { plan, worker } = result;
   const proposal = "status" in result ? result : undefined;
-  // An operator who already set a daily limit can change it, but nothing is left to ask for.
+  // A standing offer to edit a positive limit needs no review until a different amount is requested.
   const settled = !plan.requiredGrants.length && !plan.prerequisites.length
-    && !plan.optIns?.some(({ grant, before }) => grant !== "daily_spend" || !before);
+    && !plan.optIns?.some(({ grant, before }) => grant !== "daily_spend" || !before
+      || (plan.preferences?.dailyUsd !== undefined && plan.preferences.dailyUsd !== before));
   // A request made now could not be approved, so the thread must not send one.
   const waiting = worker && !replaceableSetupWorker(worker) ? worker : undefined;
   const next = proposal ? setupNextStep(proposal)

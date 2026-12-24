@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { factoryFleetSpendLimit } from "@pwragent/owner-core/factory-fleet";
 import type { ApiKeyRecord } from "@pwragent/shared/api-keys";
 import type { DesktopOpenAIDecisionsSettings } from "@pwragent/shared/contracts/settings";
@@ -7,7 +8,7 @@ import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
 import type { FactoryLocalProjectPolicy } from "@pwragent/shared/factory-autopilot";
 import type { FactoryFleetEnrollment, FactoryFleetRecord } from "@pwragent/shared/factory-fleet";
 import {
-  resolveFactoryProjectAutomation, type FactoryProjectAutomation, type FactoryProjectModelRole,
+  resolveFactoryProjectAutomation, type FactoryModelOptions, type FactoryProjectAutomation, type FactoryProjectModelRole,
   type FactoryProjectWorkflowAssignment, type FactoryWorkflowLibrarySnapshot,
 } from "@pwragent/shared/factory-workflow";
 import { isSpendAmount } from "@pwragent/shared/setup-proposal";
@@ -104,25 +105,8 @@ export function readProjectAutomation(row: Record<string, unknown>): Pick<
     if (typeof value !== "string" || !value.trim() || value.length > 128) return invalid;
     models[role] = value;
   }
-  const modelOptions: NonNullable<FactoryProjectAutomation["modelOptions"]> = {};
-  for (const role of modelRoles) {
-    const accountRef = row[role + "_account_ref"];
-    if (accountRef !== undefined && (!models[role] || !isDigest(accountRef))) return invalid;
-    if (role === "decision") {
-      if (accountRef) modelOptions.decision = { accountRef };
-      continue;
-    }
-    const reasoningEffort = row[role + "_reasoning_effort"];
-    const contextWindow = row[role + "_context_window"];
-    if (accountRef === undefined && reasoningEffort === undefined && contextWindow === undefined) continue;
-    if (!models[role] || (reasoningEffort !== undefined && (typeof reasoningEffort !== "string" || !reasoningEffort.trim()))
-      || (contextWindow !== undefined && (typeof contextWindow !== "number" || !Number.isSafeInteger(contextWindow) || contextWindow <= 0))) return invalid;
-    modelOptions[role] = {
-      ...(accountRef ? { accountRef } : {}),
-      ...(reasoningEffort ? { reasoningEffort } : {}),
-      ...(contextWindow ? { contextWindow } : {}),
-    };
-  }
+  const modelOptions = readModelOptions(row, models);
+  if (!modelOptions) return invalid;
   const attested = isDigest(digest);
   return {
     automation: {
@@ -157,7 +141,37 @@ export function projectAutomationFields({ automation, attestedPlanDigest, decisi
   for (const role of modelRoles) {
     const value = automation.models[role];
     if (value) row[modelFields[role]] = value;
-    const options = automation.modelOptions?.[role];
+  }
+  return Object.assign(row, modelOptionValues(automation.modelOptions));
+}
+
+export function readModelOptions(row: Record<string, unknown>, models: FactoryProjectAutomation["models"]) {
+  const modelOptions: FactoryModelOptions = {};
+  for (const role of modelRoles) {
+    const accountRef = row[role + "_account_ref"];
+    if (accountRef !== undefined && (!models[role] || !isDigest(accountRef))) return undefined;
+    if (role === "decision") {
+      if (accountRef) modelOptions.decision = { accountRef };
+      continue;
+    }
+    const reasoningEffort = row[role + "_reasoning_effort"];
+    const contextWindow = row[role + "_context_window"];
+    if (accountRef === undefined && reasoningEffort === undefined && contextWindow === undefined) continue;
+    if (!models[role] || (reasoningEffort !== undefined && (typeof reasoningEffort !== "string" || !reasoningEffort.trim()))
+      || (contextWindow !== undefined && (typeof contextWindow !== "number" || !Number.isSafeInteger(contextWindow) || contextWindow <= 0))) return undefined;
+    modelOptions[role] = {
+      ...(accountRef ? { accountRef } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+      ...(contextWindow ? { contextWindow } : {}),
+    };
+  }
+  return modelOptions;
+}
+
+export function modelOptionValues(modelOptions: FactoryModelOptions | undefined) {
+  const row: Record<string, string | number> = {};
+  for (const role of modelRoles) {
+    const options = modelOptions?.[role];
     if (options?.accountRef) row[role + "_account_ref"] = options.accountRef;
     if (options && "reasoningEffort" in options && options.reasoningEffort) row[role + "_reasoning_effort"] = options.reasoningEffort;
     if (options && "contextWindow" in options && options.contextWindow) row[role + "_context_window"] = options.contextWindow;
@@ -178,6 +192,6 @@ export function raisesProjectAutomation(before: FactoryProjectWorkflowAssignment
     || (next.attestedPlanDigest !== undefined && before?.attestedPlanDigest !== next.attestedPlanDigest)
     || (next.decisionCalls !== undefined && (before?.decisionCalls?.planDigest !== next.decisionCalls.planDigest
       || before.decisionCalls.maxUsd !== next.decisionCalls.maxUsd || a.models.decision !== b.models.decision))
-    || (next.attestedPlanDigest !== undefined && setupDigest(a.modelOptions ?? {}) !== setupDigest(b.modelOptions ?? {}))
+    || (next.attestedPlanDigest !== undefined && !isDeepStrictEqual(a.modelOptions ?? {}, b.modelOptions ?? {}))
     || (next.attestedPlanDigest !== undefined && modelRoles.some((role) => a.models[role] !== b.models[role]));
 }

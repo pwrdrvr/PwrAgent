@@ -612,3 +612,31 @@ it("validates an optional merge against the coding costs before submitting", () 
   expect(approve).toBeDisabled();
   expect(screen.getByText("Confirm coding costs before enabling automation.")).toBeVisible();
 });
+
+it.each([true, false])("shows the owner's settled coding costs (confirmed = %s)", (confirmed) => {
+  const spending = { ...spendingProposal.plan.spending!, codingTurns: { confirmed: !confirmed, maxUsd: 1 } };
+  const plan = { ...spendingProposal.plan, spending };
+  render(<SetupProposalCard proposal={{
+    ...spendingProposal, plan, status: "applied", approvedGrants: confirmed ? ["coding_turns"] : ["model_plan"],
+    approvedSpending: confirmed ? { turnMaxUsd: 0.5 } : undefined,
+    outcome: { status: "applied", remaining: [], readback: [
+      { setting: "costsConfirmed", value: confirmed }, { setting: "turnMaxUsd", value: confirmed ? 0.5 : null },
+    ] },
+  }} busy={false} />);
+  const section = screen.getByRole("region", { name: "Spending" });
+  expect(section).toHaveTextContent(confirmed ? "Costs confirmed. They share this limit, up to $0.50" : "Costs not confirmed.");
+  expect(section).not.toHaveTextContent(confirmed ? "Costs not confirmed." : "Costs confirmed.");
+});
+
+it.each([0, null])("uses the effective coding maximum even when the saved amount differs (%s)", (value) => {
+  render(<SetupProposalCard proposal={{
+    ...spendingProposal, status: "partial", approvedGrants: ["coding_turns"],
+    outcome: { status: "partial", remaining: [], readback: [
+      { setting: "costsConfirmed", value: true }, { setting: "turnMaxUsd", value: 1 },
+      { setting: "effectiveTurnMaxUsd", value },
+    ] },
+  }} busy={false} />);
+  expect(screen.getByRole("region", { name: "Spending" })).toHaveTextContent(
+    value === null ? "Costs not confirmed." : "Costs confirmed. They share this limit, up to $0.00",
+  );
+});

@@ -315,7 +315,8 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, onOp
             {grant === "open_ready_pr" && "Single ready PR · "}<code>{setting} → {valueText(after)}</code>
           </div>)}
         </div>}
-        <SetupSpendingSection plan={plan} state={spending} editable={Boolean(decide) && pending && !expired} busy={busy} approved={proposal.approvedSpending} />
+        <SetupSpendingSection plan={plan} state={spending} editable={Boolean(decide) && pending && !expired}
+          busy={busy} approved={proposal.approvedSpending} observed={actual ? observed : undefined} />
         <strong>Not included</strong>
         <div>Unlinked branches aren’t picked up. Only branches a thread worked on.</div>
         {Array.from(omissions, (message) => <div key={message}>{message}</div>)}

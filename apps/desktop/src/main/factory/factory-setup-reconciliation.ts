@@ -279,6 +279,7 @@ function describe(
     }
   }
   if (isLive(current)) relies(["track_project", "pr_late", "repair_push", "open_ready_pr"], ["observe_merge", "pr_late", "route_jev", "semi_auto"]);
+  relies(["model_plan"], ["route_jev"]);
   relies(["semi_auto"], ["observe_merge", "pr_late", "route_jev"]);
   relies(["open_ready_pr", "repair_push", "semi_auto"], ["pr_late", "observe_merge", "track_project"]);
   const requiredGrants = factorySetupGrants.filter((grant) => changes.some((change) => change.grant === grant));
@@ -373,8 +374,8 @@ function selectedGrants(state: Observation, approved: readonly Grant[], spending
   if (!ready("route_jev")) selected.delete("model_plan");
   if (plan.codingPlan) {
     const offered = offeredSetupGrants(plan);
-    const requested = approved.filter((grant) => offered.includes(grant));
-    if (requested.includes("auto_merge_low") && !autoMergeRequires.every(ready)) return [];
+    const requested = approved.filter((grant) => offered.includes(grant)
+      && (grant !== "auto_merge_low" || autoMergeRequires.every(ready)));
     const next = [...selected, ...requested];
     return setupSpendingError(plan, next, spending) ? [] : next;
   }

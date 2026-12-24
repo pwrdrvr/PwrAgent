@@ -16213,7 +16213,9 @@ export class DesktopBackendRegistry {
             onSessionClosed();
           };
           try {
-            if (factoryPin) await assertFactoryTurnPin(factoryPin, prepared,
+            // Claude can still refuse a pinned session during live reconfiguration.
+            // Defer submission until the backend is about to enqueue the prompt.
+            if (factoryPin) await assertFactoryTurnPin({ ...factoryPin, submitting: undefined }, prepared,
               await this.resolveThreadWorkspaceCwd(params.backend, params.threadId));
             const started = await this.submitReportOrTurn(params, () => {
               if (factoryPin && (!factoryPin.factoryAccountId
@@ -16222,7 +16224,10 @@ export class DesktopBackendRegistry {
               }
               return this.claudeBackend.startTurn({
                 ...prepared, onSessionClosed: handleSessionClosed,
-                ...(factoryPin ? { factoryAccountId: factoryPin.factoryAccountId } : {}),
+                ...(factoryPin ? {
+                  factoryAccountId: factoryPin.factoryAccountId,
+                  factorySubmitting: () => factoryPin.submitting?.(),
+                } : {}),
               });
             });
             startedTurnId = started.turnId;

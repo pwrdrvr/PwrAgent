@@ -57,6 +57,15 @@ it("an Agent can narrow each grant independently but cannot resume, remove exclu
   expect(raisesProjectAutomation(calling, { ...calling, decisionCalls: { ...decisionCalls, planDigest: "c".repeat(64) } })).toBe(true);
   expect(raisesProjectAutomation(calling, calling)).toBe(false);
   expect(raisesProjectAutomation(calling, approved)).toBe(false);
+  const accountRef = "d".repeat(64);
+  const withOptions = (review: { accountRef: string; reasoningEffort: string }) => ({
+    ...approved, attestedPlanDigest: "a".repeat(64),
+    automation: { ...approved.automation, models: { review: "code" }, modelOptions: { review } },
+  });
+  const saved = withOptions({ accountRef, reasoningEffort: "high" });
+  expect(raisesProjectAutomation(saved, withOptions({ reasoningEffort: "high", accountRef }))).toBe(false);
+  expect(raisesProjectAutomation(saved, withOptions({ reasoningEffort: "low", accountRef }))).toBe(true);
+  expect(raisesProjectAutomation(saved, withOptions({ reasoningEffort: "high", accountRef: "e".repeat(64) }))).toBe(true);
   expect(readProjectAutomation({ automation_mode: "live", automation_paused: "false" }).automation)
     .toMatchObject({ mode: "observe", paused: true, spendUsd: 0 });
 });

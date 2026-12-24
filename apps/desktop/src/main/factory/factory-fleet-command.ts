@@ -116,6 +116,7 @@ export function createFactoryFleetCommands(deps: FactoryFleetCommandDeps) {
     }
     return {
       planDigest: plan.digest, models: automation.models, turnMaxUsd,
+      ...(automation.modelOptions ? { modelOptions: automation.modelOptions } : {}),
       ...(jevMaxUsd === undefined ? {} : { jevMaxUsd }),
     };
   }

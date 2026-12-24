@@ -4089,11 +4089,14 @@ describe("Claude SDK backend", () => {
     await f.waitForTurn();
     const factoryAccountId = backend.factorySessionAccountId(threadId, "sonnet")!;
     expect(factoryAccountId).toBeTruthy();
-    const pinned = { threadId, input, model: "sonnet", reasoningEffort: "high", factoryAccountId };
+    const factorySubmitting = vi.fn();
+    const pinned = { threadId, input, model: "sonnet", reasoningEffort: "high", factoryAccountId, factorySubmitting };
     expect(backend.factorySessionAccountId(threadId, "sonnet[200k]")).toBeUndefined();
     await expect(backend.startTurn({ ...pinned, model: "sonnet[200k]" })).rejects.toThrow(/Factory/);
     await expect(backend.startTurn({ ...pinned, factoryAccountId: "wrong" })).rejects.toThrow(/Factory/);
+    expect(factorySubmitting).not.toHaveBeenCalled();
     await backend.startTurn(pinned);
+    expect(factorySubmitting).toHaveBeenCalledOnce();
     await f.waitForTurn();
     expect(controls.setModel).toHaveBeenCalledWith("sonnet");
     expect(controls.applyFlagSettings).toHaveBeenCalledWith({ effortLevel: "high" });
@@ -4113,6 +4116,7 @@ describe("Claude SDK backend", () => {
     expect(backend.factorySessionAccountId(threadId)).toBeUndefined();
     expect(answers).toBe(2);
     await expect(backend.startTurn({ ...pinned, threadId: "no-session" })).rejects.toThrow(/Factory/);
+    expect(factorySubmitting).toHaveBeenCalledOnce();
     expect(f.run).toHaveBeenCalledOnce();
   });
 

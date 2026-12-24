@@ -11,6 +11,7 @@ import { expect, it, vi } from "vitest";
 import { parseTurnRoutingRule } from "@pwragent/shared/turn-routing";
 import { TurnRoutingStore } from "../storage/turn-routing-storage";
 import { TurnRoutingService } from "../turn-routing";
+import { FactoryDispatchRefused } from "../app-server/factory-turn-pin";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
 import type { FactoryLaunchInput, FactoryLaunchReservation } from "../factory-automatic-scheduler";
 import type { FactoryLaunchSpend } from "../factory/factory-launch-review-ports";
@@ -515,14 +516,22 @@ it.each([true, false])("forwards only the verified Factory account into Claude a
     });
     const identity = vi.spyOn(backend, "factorySessionAccountId").mockReturnValue(match ? factoryAccountId : undefined);
     const send = vi.spyOn(backend, "startTurn").mockResolvedValue({ backend: "claude", threadId, turnId: "audit" });
-    const submitted = registry.submitFactoryLaunchTurn({
+    const submit = () => registry.submitFactoryLaunchTurn({
       backend: "claude", threadId, model: "opus", input: [{ type: "text", text: "Inspect" }],
     }, { model: "opus", reasoningEffort: "high", worktreePath: cwd, authorize: async () => {}, factoryAccountId });
     if (match) {
-      await submitted;
+      const failure = new Error("Claude reconfiguration refused.");
+      send.mockRejectedValueOnce(failure);
+      await expect(submit()).rejects.toBeInstanceOf(FactoryDispatchRefused);
+      send.mockImplementationOnce(async (params) => {
+        params.factorySubmitting?.();
+        throw failure;
+      });
+      await expect(submit()).rejects.toBe(failure);
+      await submit();
       expect(send).toHaveBeenCalledWith(expect.objectContaining({ threadId, factoryAccountId, model: "opus", reasoningEffort: "high" }));
     } else {
-      await expect(submitted).rejects.toThrow(/session or account/);
+      await expect(submit()).rejects.toBeInstanceOf(FactoryDispatchRefused);
       expect(send).not.toHaveBeenCalled();
     }
     expect(identity).toHaveBeenCalledWith(threadId, "opus");

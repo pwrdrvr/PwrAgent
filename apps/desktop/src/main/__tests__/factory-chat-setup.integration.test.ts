@@ -14,6 +14,8 @@ import { SetupProposalStore } from "@pwragent/sqlite-storage/setup-proposal-stor
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
 import { factorySetupModelCatalog, type factoryModelChoices, type FactorySetupEnvironment } from "../factory/factory-project-setup";
 import { createFactorySetupReconciler } from "../factory/factory-setup-reconciliation";
+import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
+import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { StateDb } from "../state/state-db";
 import { emitCompletedTurn, MockBackendClient, nonRepositoryCwd } from "./helpers/backend-registry-fixture";
 import { setupProvider, setupWorkerReads } from "./helpers/setup-worker-host";
@@ -25,6 +27,7 @@ import { handleFactoryProjectSetup, type FactoryProjectSetupPorts } from "../fac
 import { factoryWorkerGrants } from "../factory/factory-worker-grants";
 
 it("configures a 1.6.37 PR Late project over MCP and rechecks the grouped operator approval", async () => {
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
   const { dbPath, tempDir } = createTempStateDb("setup-conversation-");
   const db = StateDb.open(dbPath);
   const overlay = new SqliteOverlayStore(db);
@@ -165,11 +168,17 @@ decision_model = "jev-latest"
       expect((await call(configure, { ...args, modelOptions: { review: invalid } })).isError).toBe(true);
     }
     expect((await call(configure, { ...args, models: { review: "invented" }, modelOptions: {} })).isError).toBe(true);
-    const preview = (await call(configure, args)).structuredContent as { plan: { digest: string } };
+    const dryRun = await measureSqliteWrites(() => call(configure, args));
+    expectSqliteWriteBudget({ scenario: "factory-set-models-preview", writes: dryRun.writes,
+      note: "Preview Factory models via MCP without persisting settings" });
+    const preview = dryRun.result.structuredContent as { plan: { digest: string } };
     expect(preview).toMatchObject({ automation: { models: args.models, modelOptions: args.modelOptions } });
     expect(save).not.toHaveBeenCalled();
     const update = { ...args, preview: false, expectedPlanDigest: preview.plan.digest };
-    expect((await call(configure, update)).structuredContent).toMatchObject({
+    const commit = await measureSqliteWrites(() => call(configure, update));
+    expectSqliteWriteBudget({ scenario: "factory-set-models-save", writes: commit.writes,
+      note: "Save explicit Factory models via MCP and read back the effective owner plan" });
+    expect(commit.result.structuredContent).toMatchObject({
       verified: true, automation: { models: args.models, modelOptions: args.modelOptions, spendUsd: 0, mergeAuthority: "observe" },
     });
     expect((await call(configure, update)).isError).toBe(true);
@@ -194,6 +203,10 @@ decision_model = "jev-latest"
         excludedThreadRefs: ["excluded"], models: args.models, modelOptions: args.modelOptions },
     });
     expect(save).toHaveBeenCalledTimes(2);
+    for (const [dailyUsd, nextStep] of [[5, "none"], [6, "request"], [4, "request"]] as const) {
+      const discovery = await call("setup_discover", { projectKey, preferences: { dailyUsd } });
+      expect(discovery.structuredContent).toMatchObject({ preview: { nextStep } });
+    }
     const saved = (await read()).structuredContent as { revision: string };
     const replacement = await call(configure, {
       projectKey, action: "assign_workflow", expectedRevision: saved.revision, preview: true, workflowId: "pr-late",
@@ -205,6 +218,18 @@ decision_model = "jev-latest"
     expect(replacement.structuredContent).toMatchObject({ automation: { models: { review: "code" } } });
     expect(replacement.structuredContent).not.toHaveProperty("automation.models.fallback");
     expect(replacement.structuredContent).not.toHaveProperty("automation.modelOptions.fallback");
+    // The tool schema emits accountRef last, while the TOML reader returns it first.
+    const unchanged = await call(configure, {
+      projectKey, action: "assign_workflow", expectedRevision: saved.revision, workflowId: "pr-late",
+      automation: {
+        mode: "live", paused: false, excludedThreadRefs: ["excluded"], repairAuthority: "auto_push", mergeAuthority: "observe",
+        spendUsd: 5, models: args.models, modelOptions: args.modelOptions,
+      },
+    });
+    expect(unchanged.structuredContent).toMatchObject({
+      plan: { digest: preview.plan.digest, holds: [] },
+      automation: { modelOptions: args.modelOptions, turnMaxUsd: 0.4, jevMaxUsd: 0.03 },
+    });
   } finally {
     registry.setupProposalOperator = undefined;
     await client.close();
@@ -213,5 +238,6 @@ decision_model = "jev-latest"
     settings.dispose();
     db.close();
     removeTempStateDbDir(tempDir);
+    vi.unstubAllEnvs();
   }
 });

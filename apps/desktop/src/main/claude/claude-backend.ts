@@ -897,6 +897,8 @@ export function isClaudeCompactTurnInput(input: readonly AppServerTurnInputItem[
 type ClaudeTurnParams = {
   /** Owner-only admission pin. Never relaunch or substitute a process for this turn. */
   factoryAccountId?: string;
+  /** Cross the reservation boundary only when the verified session can accept the prompt. */
+  factorySubmitting?: () => void;
   threadId: string; input: AppServerTurnInputItem[]; model?: string; reasoningEffort?: string;
   executionMode?: ThreadExecutionMode; instructions?: string;
   isCompactCommand?: boolean;
@@ -2571,6 +2573,7 @@ export class ClaudeBackend {
       // The turn id doubles as the prompt's UUID, which a rewind targets.
       const uuid = claudePromptUuid(turn);
       turn.pendingSteers.add(uuid);
+      params.factorySubmitting?.();
       live.input.push({ type: "user", uuid, priority: "next", parent_tool_use_id: null, message: { role: "user", content } });
     } catch (error) {
       turn.ending = true;

@@ -2,7 +2,7 @@ import type { FederationCapability } from "./contracts/federation";
 import type { FactoryAvailabilityPlan, FactoryAvailabilitySnapshot } from "./factory-availability";
 import type { FactoryPeerReachState } from "./factory-delivery-loop";
 import type { FactoryWorkHolder } from "./factory-dispatch";
-import type { FactoryProjectModelRole } from "./factory-workflow";
+import type { FactoryModelSelection } from "./factory-workflow";
 import type { FactorySetupGrant } from "./setup-proposal";
 
 export const FACTORY_FEDERATION_V3_CAPABILITY = "factory_federation_v3" satisfies FederationCapability;
@@ -75,9 +75,8 @@ export interface FactoryFleetEnrollment {
   /** Largest daily ceiling a manager can set for one project here. */
   dailySpendUsd: number;
   /** The operator's cost confirmation. It holds only while the model plan digest still matches. */
-  costs?: {
+  costs?: FactoryModelSelection & {
     planDigest: string;
-    models: Partial<Record<FactoryProjectModelRole, string>>;
     turnMaxUsd: number;
     jevMaxUsd?: number;
   };
