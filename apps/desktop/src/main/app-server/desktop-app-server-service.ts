@@ -351,6 +351,13 @@ import {
   type ProjectForgeAutomationResolution,
 } from "../app-server/project-forge-automation-index";
 import { getThreadTodoService, readProjectMergeMethodPreference, readThreadTodoPlacement, setThreadTodoMergeOfferGate } from "../thread-todos/thread-todo-runtime";
+import type { ThreadTodoService } from "../thread-todos/thread-todo-service";
+import {
+  buildTerminalPullRequestObservation,
+  type PullRequestCardIdentity,
+  type TerminalPullRequestLifecycle,
+  type TerminalPullRequestObservation,
+} from "../thread-todos/terminal-pr-merge-todos";
 import { dependencyHoldCardPrefix, dependencyHoldCards } from "./thread-dependency-hold-cards";
 import { archiveCandidateProtectionReason } from "../app-server/thread-archive-sweeper";
 import { threadArtifactDirectory } from "../app-server/thread-assets";
@@ -1795,6 +1802,7 @@ class DesktopAppServerService {
     filterStoredDiscoveredPrs: (...args) => this.filterStoredDiscoveredPrs(...args),
     mergePrHistory: (...args) => this.mergePrHistory(...args),
     rememberPrStatuses: (...args) => this.rememberPrStatuses(...args),
+    reconcileTerminalPullRequestTodos: () => this.reconcileOpenMergeTodosWithKnownTerminalPrs(),
     canonicalizePrs: (...args) => this.canonicalizePrs(...args),
     detachedPrKeyCanonicalizer: (...args) => this.detachedPrKeyCanonicalizer(...args),
     publishThreadPullRequestsUpdated: (...args) => this.publishThreadPullRequestsUpdated(...args),
@@ -1862,6 +1870,7 @@ class DesktopAppServerService {
   private prAutoDispatchCoordinator: PrAutoDispatchCoordinator | undefined;
   private prReviewOfferCoordinator: PrReviewOfferCoordinator | undefined;
   private prReviewOfferUnsubscribe: (() => void) | undefined;
+  private installedTerminalTodoService: ThreadTodoService | undefined;
   private prStatusWatchCoordinator: PrStatusWatchCoordinator | undefined;
   /**
    * CI re-runs this instance requested, by PR. In memory only: they explain
@@ -3620,6 +3629,7 @@ class DesktopAppServerService {
     }
     const liveThreadKeys = new Set<string>();
     const candidates: Array<{ backend: AppServerBackendKind; threadId: string; prKeys: string[] }> = [];
+    let populatedAnyPrs = false;
     for (const [index, thread] of threads.entries()) {
       if (options.isCurrent && !options.isCurrent()) return;
       const threadKey = buildThreadIdentityKey(thread.source, thread.id);
@@ -3630,6 +3640,7 @@ class DesktopAppServerService {
       // is still running. A new conclusive absence also replaces an old key.
       const primaryRepoKey = current?.conclusiveSampleOrder !== undefined
         && current.conclusiveSampleOrder > (stored?.conclusiveSampleOrder ?? 0) ? current.key : primaryRepoKeys[index];
+      if (thread.prs && thread.prs.length > 0) populatedAnyPrs = true;
       this.setThreadPrAttachment(threadKey, {
         backend: thread.source,
         workspace: { gitOriginUrl: thread.gitOriginUrl, linkedDirectories: thread.linkedDirectories },
@@ -3659,6 +3670,7 @@ class DesktopAppServerService {
       }
     }
     if (options.isCurrent && !options.isCurrent()) return;
+    if (populatedAnyPrs) this.reconcileOpenMergeTodosWithKnownTerminalPrs();
     this.publishPrAutoFixCandidateChanges(
       await this.getOverlayStore().syncThreadPrAutoDispatchCandidatesBatch({ threads: candidates, now: Date.now() }),
     );
@@ -3685,6 +3697,7 @@ class DesktopAppServerService {
         ...(knownPrimaryRepoKey ? { primaryRepoKey: knownPrimaryRepoKey } : {}),
       },
     );
+    if (params.prs.length > 0) this.reconcileOpenMergeTodosWithKnownTerminalPrs();
     if (params.prs.length > 0 && !knownPrimaryRepoKey) {
       const primaryRepoKey = (await this.resolveUncachedPrimaryRepository(params))?.key;
       // Patch only the key onto whatever list is now current. A refresh may
@@ -4549,6 +4562,8 @@ class DesktopAppServerService {
     if (this.prPollingShuttingDown) return;
     this.ownerNavigationActive = true;
     this.installCiDeploymentReviewer();
+    this.ensureTerminalPullRequestTodoLookupInstalled();
+    this.reconcileOpenMergeTodosWithKnownTerminalPrs();
     // Continue After waits while a quiet restart's continuations go first.
     this.unsubscribeRestartGate ??= getDesktopBackendRegistry().onRestartGateChanged?.((closed) => {
       if (!closed && this.ownerNavigationActive) {
@@ -6599,7 +6614,10 @@ class DesktopAppServerService {
     const identity = { provider: ref.provider, org: ref.org, repo: ref.repo, number: ref.number, url: ref.url };
     const statusKey = getPrStatusKey(identity);
     const current = this.prStatusRegistry.get(statusKey)?.pr;
-    if (current?.lifecycleState === "merged") return;
+    if (current?.lifecycleState === "merged") {
+      this.dismissTerminalPullRequestTodos([current]);
+      return;
+    }
     const observedAt = this.nextPrObservationTimestamp();
     const mergedPr: PrSummary = {
       ...(current ?? { ...identity, state: "unknown" as const }),
@@ -11422,7 +11440,10 @@ class DesktopAppServerService {
       ?? this.canonicalizePrs(overlay?.prs ?? []).find((pr) => getPrStatusKey(pr) === requestedKey)
       ?? { ...identity, state: "unknown" as const };
     if (requestedKey !== key) this.learnPullRequestRepository(requestedUrl, { ...previous, ...identity });
-    if (current?.lifecycleState === "merged") return;
+    if (current?.lifecycleState === "merged") {
+      this.dismissTerminalPullRequestTodos([current]);
+      return;
+    }
     if (!current) this.rememberPrStatuses([{ ...previous, ...identity }], 0, "merge-card-attachment");
     const observedAt = this.nextPrObservationTimestamp();
     const { changed } = this.rememberPrStatuses([{
@@ -11451,6 +11472,7 @@ class DesktopAppServerService {
       skipMergeBuildWatch?: boolean;
       fetchedAtByKey?: ReadonlyMap<string, number>;
       transcriptOnlyPrs?: PrSummary[];
+      deferTerminalTodoDismissal?: boolean;
     } = {},
   ): PrStatusObservations {
     const accepted: PrSummary[] = [];
@@ -11519,6 +11541,9 @@ class DesktopAppServerService {
     }
     const transcriptPrs = options.transcriptOnlyPrs ? [...accepted, ...options.transcriptOnlyPrs] : accepted;
     this.transcriptPrSubscriptions.observe(transcriptPrs, fetchedAt, options.fetchedAtByKey);
+    if (!options.deferTerminalTodoDismissal) {
+      this.dismissTerminalPullRequestTodos(transcriptPrs);
+    }
     this.githubForgeStackDiscovery.observe(prs);
     if (staleKeys.length > 0) {
       // Losing to a newer registry entry is ordinary bookkeeping: cache loads
@@ -11670,9 +11695,10 @@ class DesktopAppServerService {
       this.prStatusRegistryLoadPromise = (async () => {
         const entries = await this.getOverlayStore().readPrStatusCache();
         for (const entry of Object.values(entries)) {
-          this.rememberPrStatuses([entry.pr], entry.fetchedAt, "pr-status-cache");
+          this.rememberPrStatuses([entry.pr], entry.fetchedAt, "pr-status-cache", { deferTerminalTodoDismissal: true });
         }
         this.prStatusRegistryLoaded = true;
+        this.reconcileOpenMergeTodosWithKnownTerminalPrs();
       })();
     }
     const loadPromise = this.prStatusRegistryLoadPromise;
@@ -11792,6 +11818,7 @@ class DesktopAppServerService {
       this.prRenameRetryQueued = true;
       queueMicrotask(() => {
         this.prRenameRetryQueued = false;
+        this.reconcileOpenMergeTodosWithKnownTerminalPrs();
         void this.retryPendingPrTerminalWatches().catch((error) => {
           appServerLog.warn("pr terminal watch retry after a repository rename failed", {
             error: error instanceof Error ? error.message : String(error),
@@ -11994,12 +12021,15 @@ class DesktopAppServerService {
   private seedPrStatusRegistryFromThreads(
     threads: NavigationSnapshot["threads"],
   ): void {
+    let seeded = false;
     for (const thread of threads) {
       if (!thread.prs?.length) {
         continue;
       }
-      this.rememberPrStatuses(thread.prs, 0, "navigation-overlay");
+      seeded = true;
+      this.rememberPrStatuses(thread.prs, 0, "navigation-overlay", { deferTerminalTodoDismissal: true });
     }
+    if (seeded) this.reconcileOpenMergeTodosWithKnownTerminalPrs();
   }
 
   private applyCanonicalPrStatuses(
@@ -12634,7 +12664,7 @@ class DesktopAppServerService {
           (hasWatch || this.primaryPrThreadsByKey.has(key) ? attached : mentions).push(pr);
         }
         if (!attached.length) {
-          this.transcriptPrSubscriptions.observe(mentions, fetchedAt, fetchedAtByKey);
+          this.observeTranscriptPullRequests(mentions, fetchedAt, fetchedAtByKey);
           return [];
         }
         return await this.applyPolledPrStatuses(attached, fetchedAt, fetchedAtByKey, mentions, watched);
@@ -16027,6 +16057,8 @@ class DesktopAppServerService {
     } catch {
       // Profile state never opened; nothing was installed.
     }
+    this.installedTerminalTodoService?.setTerminalPullRequestLookup(undefined);
+    this.installedTerminalTodoService = undefined;
     this.prAutoDispatchBudgetPaused = false;
     this.prAutoDispatchBudgetPausedAt = undefined;
     this.prPollingSettingsUnsubscribe?.();
@@ -16363,7 +16395,148 @@ class DesktopAppServerService {
    * docs/pr-review-readiness.md. Created with the PR poller, because only its
    * transitions and review changes drive it.
    */
+  private ensureTerminalPullRequestTodoLookupInstalled(): ThreadTodoService | undefined {
+    let todos: ThreadTodoService;
+    try {
+      todos = getThreadTodoService();
+    } catch {
+      // Profile state is not open yet; later observations retry automatically.
+      return undefined;
+    }
+    if (this.installedTerminalTodoService !== todos) {
+      todos.setTerminalPullRequestLookup((card) => this.lookupTerminalPullRequestForTodo(card));
+      this.installedTerminalTodoService = todos;
+    }
+    return todos;
+  }
+
+  private readAuthoritativePullRequestLifecycle(
+    prKey: string,
+  ): "open" | TerminalPullRequestLifecycle | undefined {
+    const canonical = this.prRepositoryAliases.canonicalizeKey(prKey).toLowerCase();
+    const candidates = new Set<string>([canonical]);
+    const folded = prKey.trim().toLowerCase();
+    if (folded) candidates.add(folded);
+    for (const alias of this.prRepositoryAliases.equivalentStatusKeys(canonical)) {
+      candidates.add(alias.toLowerCase());
+    }
+    let freshest: {
+      lifecycle: "open" | "closed";
+      fetchedAt: number;
+      isCanonical: boolean;
+    } | undefined;
+    const consider = (pr: PrSummary, fetchedAt: number, isCanonical: boolean): "merged" | undefined => {
+      const lifecycle = resolveLifecycleState(pr);
+      if (lifecycle === "merged") return "merged";
+      if (
+        !freshest
+        || fetchedAt > freshest.fetchedAt
+        || (fetchedAt === freshest.fetchedAt && isCanonical && !freshest.isCanonical)
+        || (fetchedAt === freshest.fetchedAt && isCanonical === freshest.isCanonical && lifecycle === "open" && freshest.lifecycle === "closed")
+      ) {
+        freshest = { lifecycle, fetchedAt, isCanonical };
+      }
+      return undefined;
+    };
+    for (const candidate of candidates) {
+      const isCanonical = candidate === canonical;
+      const registryEntry = this.prStatusRegistry.get(candidate);
+      if (registryEntry && consider(registryEntry.pr, registryEntry.fetchedAt, isCanonical) === "merged") {
+        return "merged";
+      }
+      const transcriptEntry = this.transcriptPrSubscriptions.getCachedStatus(candidate);
+      if (transcriptEntry && consider(transcriptEntry.pr, transcriptEntry.fetchedAt, isCanonical) === "merged") {
+        return "merged";
+      }
+    }
+    return freshest?.lifecycle;
+  }
+
+  private lookupTerminalPullRequestForTodo(
+    card: PullRequestCardIdentity,
+  ): TerminalPullRequestLifecycle | undefined {
+    const toTerminal = (lifecycle: "open" | TerminalPullRequestLifecycle | undefined): TerminalPullRequestLifecycle | undefined =>
+      lifecycle === "merged" || lifecycle === "closed" ? lifecycle : undefined;
+    if (card.prKey) {
+      return toTerminal(this.readAuthoritativePullRequestLifecycle(card.prKey));
+    }
+    if (card.bareNumber === undefined) return undefined;
+    const attachment = this.attachedPrsByThreadKey.get(buildThreadIdentityKey(card.backend, card.threadId));
+    const matches = (attachment?.prs ?? []).filter((pr) => pr.number === card.bareNumber);
+    if (matches.length === 1) {
+      const pr = matches[0]!;
+      const known = this.readAuthoritativePullRequestLifecycle(getPrStatusKey(pr));
+      if (known !== undefined) return toTerminal(known);
+      return toTerminal(resolveLifecycleState(pr));
+    }
+    for (const repoKey of card.projectRepoKeys) {
+      const lifecycle = this.readAuthoritativePullRequestLifecycle(`${repoKey}#${card.bareNumber}`);
+      if (lifecycle !== undefined) return toTerminal(lifecycle);
+    }
+    return undefined;
+  }
+
+  private threadHasPullRequestForTerminalTodo(
+    thread: { backend: AppServerBackendKind; threadId: string },
+    observation: TerminalPullRequestObservation,
+  ): boolean {
+    const attachment = this.attachedPrsByThreadKey.get(buildThreadIdentityKey(thread.backend, thread.threadId));
+    const matches = (attachment?.prs ?? []).filter((pr) => pr.number === observation.number);
+    if (matches.length !== 1) return false;
+    const key = this.prRepositoryAliases.canonicalizeKey(getPrStatusKey(matches[0]!)).toLowerCase();
+    return key === observation.prKey || Boolean(observation.aliasPrKeys?.includes(key));
+  }
+
+  private observeTranscriptPullRequests(
+    prs: PrSummary[],
+    fetchedAt: number,
+    fetchedAtByKey?: ReadonlyMap<string, number>,
+  ): void {
+    this.transcriptPrSubscriptions.observe(prs, fetchedAt, fetchedAtByKey);
+    this.dismissTerminalPullRequestTodos(prs);
+  }
+
+  private dismissTerminalPullRequestTodos(prs: readonly PrSummary[]): void {
+    if (prs.length === 0) return;
+    let observations: TerminalPullRequestObservation[] | undefined;
+    for (const pr of prs) {
+      const observation = buildTerminalPullRequestObservation(pr, {
+        canonicalizeKey: (key) => this.prRepositoryAliases.canonicalizeKey(key),
+        equivalentStatusKeys: (key) => this.prRepositoryAliases.equivalentStatusKeys(key),
+      });
+      if (!observation) continue;
+      observations ??= [];
+      observations.push(observation);
+    }
+    if (!observations || observations.length === 0) return;
+    const todos = this.ensureTerminalPullRequestTodoLookupInstalled();
+    if (!todos) return;
+    try {
+      todos.dismissForTerminalPullRequests(observations, {
+        threadHasPullRequest: (thread, observation) =>
+          this.threadHasPullRequestForTerminalTodo(thread, observation),
+      });
+    } catch (error) {
+      appServerLog.warn("could not dismiss merge to-dos for terminal pull requests", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  private reconcileOpenMergeTodosWithKnownTerminalPrs(): void {
+    const todos = this.ensureTerminalPullRequestTodoLookupInstalled();
+    if (!todos) return;
+    try {
+      todos.reconcileOpenPullRequestCardsWithTerminalLookup();
+    } catch (error) {
+      appServerLog.warn("could not reconcile open merge to-dos against terminal pull requests", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
   private ensurePrReviewOfferCoordinator(): void {
+    this.ensureTerminalPullRequestTodoLookupInstalled();
     if (this.prReviewOfferCoordinator || !this.backgroundPrPollingEnabled) return;
     let reviews: ReturnType<typeof getThreadReviewService>;
     let todos: ReturnType<typeof getThreadTodoService>;

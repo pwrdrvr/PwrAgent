@@ -221,7 +221,9 @@ type ThreadPullRequestLookupPorts = {
     prs: PrSummary[],
     fetchedAt: number,
     source: string,
+    options?: { deferTerminalTodoDismissal?: boolean },
   ): PrStatusObservations;
+  reconcileTerminalPullRequestTodos?(): void;
   canonicalizePrs(prs: PrSummary[]): PrSummary[];
   detachedPrKeyCanonicalizer(): { canonicalizePrKey?: (key: string) => string };
   publishThreadPullRequestsUpdated(params: {
@@ -1346,11 +1348,14 @@ export class ThreadPullRequestLookup {
     if (!this.prLookupRegistryLoadPromise) {
       this.prLookupRegistryLoadPromise = (async () => {
         const entries = await this.ports.getOverlayStore().readPrLookupCache();
+        let hydratedAny = false;
         for (const entry of Object.values(entries)) {
           this.rememberPrLookup(entry);
-          this.ports.rememberPrStatuses(entry.prs, entry.fetchedAt, "pr-lookup-cache");
+          if (entry.prs.length > 0) hydratedAny = true;
+          this.ports.rememberPrStatuses(entry.prs, entry.fetchedAt, "pr-lookup-cache", { deferTerminalTodoDismissal: true });
         }
         this.prLookupRegistryLoaded = true;
+        if (hydratedAny) this.ports.reconcileTerminalPullRequestTodos?.();
       })();
     }
     const loadPromise = this.prLookupRegistryLoadPromise;
