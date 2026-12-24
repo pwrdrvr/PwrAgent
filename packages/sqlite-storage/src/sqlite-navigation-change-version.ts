@@ -10,13 +10,6 @@ const OWNER_NAVIGATION_TABLES = [
   // Rows carry their messaging bindings; a bind or unbind changes the row.
   "bindings",
 ];
-// Every Git probe rewrites its cache row to record when it ran, usually with
-// the same state. Probe times only schedule the next probe and never enter the
-// index, so count the columns that do. An unkeyed change rejoins every thread.
-const OWNER_GIT_CACHE_TABLES = [
-  { table: "directory_git_status", key: "directory_key", content: ["directory_path", "payload"] },
-  { table: "thread_git_working_state", key: "worktree_path", content: ["payload"] },
-];
 const VIEWER_NAVIGATION_TABLES = [
   "remote_directory_overlay", "remote_thread_pins",
 ];
@@ -35,22 +28,31 @@ function ensureNavigationVersion(db: Database.Database): { owner: number; viewer
           AFTER ${operation} ON main.${table} BEGIN SELECT pwragent_navigation_changed(); END`);
       }
     }
-    for (const { table, key, content } of OWNER_GIT_CACHE_TABLES) {
-      const columns = [key, ...content];
-      const row = (name: string) => `(${columns.map((column) => `${name}.${column}`).join(", ")})`;
-      // BEFORE, because INSERT OR REPLACE removes the old row without firing
-      // DELETE triggers. An AFTER trigger could not see what it replaced.
-      db.exec(`
-        CREATE TEMP TRIGGER pwragent_navigation_${table}_insert BEFORE INSERT ON main.${table}
-          WHEN NOT EXISTS (SELECT 1 FROM main.${table} AS prior WHERE prior.${key} = NEW.${key} AND ${row("prior")} IS ${row("NEW")})
-          BEGIN SELECT pwragent_navigation_changed(); END;
-        CREATE TEMP TRIGGER pwragent_navigation_${table}_update AFTER UPDATE ON main.${table}
-          WHEN ${row("NEW")} IS NOT ${row("OLD")}
-          BEGIN SELECT pwragent_navigation_changed(); END;
-        CREATE TEMP TRIGGER pwragent_navigation_${table}_delete AFTER DELETE ON main.${table}
-          BEGIN SELECT pwragent_navigation_changed(); END;
-      `);
-    }
+    // Every Git probe rewrites its cache row to record when it ran, usually
+    // with the same state. Probe times only schedule the next probe and never
+    // enter the index, so count the columns that do. An unkeyed change rejoins
+    // every thread. Inserts are checked BEFORE, because INSERT OR REPLACE
+    // removes the old row without firing DELETE triggers.
+    db.exec(`
+      CREATE TEMP TRIGGER pwragent_navigation_directory_git_status_insert BEFORE INSERT ON main.directory_git_status
+        WHEN NOT EXISTS (SELECT 1 FROM main.directory_git_status AS prior WHERE prior.directory_key = NEW.directory_key
+          AND (prior.directory_path, prior.payload) IS (NEW.directory_path, NEW.payload))
+        BEGIN SELECT pwragent_navigation_changed(); END;
+      CREATE TEMP TRIGGER pwragent_navigation_directory_git_status_update AFTER UPDATE ON main.directory_git_status
+        WHEN (NEW.directory_key, NEW.directory_path, NEW.payload) IS NOT (OLD.directory_key, OLD.directory_path, OLD.payload)
+        BEGIN SELECT pwragent_navigation_changed(); END;
+      CREATE TEMP TRIGGER pwragent_navigation_directory_git_status_delete AFTER DELETE ON main.directory_git_status
+        BEGIN SELECT pwragent_navigation_changed(); END;
+      CREATE TEMP TRIGGER pwragent_navigation_thread_git_working_state_insert BEFORE INSERT ON main.thread_git_working_state
+        WHEN NOT EXISTS (SELECT 1 FROM main.thread_git_working_state AS prior WHERE prior.worktree_path = NEW.worktree_path
+          AND prior.payload IS NEW.payload)
+        BEGIN SELECT pwragent_navigation_changed(); END;
+      CREATE TEMP TRIGGER pwragent_navigation_thread_git_working_state_update AFTER UPDATE ON main.thread_git_working_state
+        WHEN (NEW.worktree_path, NEW.payload) IS NOT (OLD.worktree_path, OLD.payload)
+        BEGIN SELECT pwragent_navigation_changed(); END;
+      CREATE TEMP TRIGGER pwragent_navigation_thread_git_working_state_delete AFTER DELETE ON main.thread_git_working_state
+        BEGIN SELECT pwragent_navigation_changed(); END;
+    `);
     for (const table of VIEWER_NAVIGATION_TABLES) {
       for (const operation of ["INSERT", "UPDATE", "DELETE"]) {
         db.exec(`CREATE TEMP TRIGGER pwragent_navigation_${table}_${operation.toLowerCase()}
