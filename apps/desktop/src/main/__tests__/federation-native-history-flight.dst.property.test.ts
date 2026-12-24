@@ -229,11 +229,12 @@ it("keeps a pending native read on a replaced route separate from reads on the r
   const results = Promise.all([read(), read()]);
   await settle(() => graph.requests.length === 2);
   replies.release();
-  // Once the route moves, the old route's read is denied, not shared.
-  await expect(earlier).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  // Once the route moves, the old route's reply is dropped, not shared. Its
+  // reader asks again on the replacement and gets the owner's current text.
   const oracle = await graph.transcript();
+  expect(texts(await earlier)).toEqual(oracle);
   expect((await results).map(texts)).toEqual([oracle, oracle]);
-  expect(graph.requests).toHaveLength(2);
+  expect(graph.requests).toHaveLength(3);
 });
 
 type Command = "read" | "page" | "change" | "epoch" | "duplicate" | "unrelated" | "refresh"

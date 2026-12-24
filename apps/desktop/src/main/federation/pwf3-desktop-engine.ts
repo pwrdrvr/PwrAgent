@@ -8,7 +8,7 @@ import { collections, commands, fullRow, queries, scheduleMetadata, type schedul
 import { decodeValue, encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
 import { Pwf3CollectionId as Id } from "@pwragent/shared/contracts/pwf3";
 import { normalizeThreadSearchLimit, type ThreadSearchResponse } from "@pwragent/shared/contracts/thread-search";
-import { Pwf3DesktopNavigation } from "./pwf3-desktop-navigation";
+import { Pwf3DesktopNavigation, type Reader } from "./pwf3-desktop-navigation";
 const emptyRev = () => new Uint8Array(16);
 import type { EngineResolver, TurnEngine } from "./federation-coordinator";
 import { durableFileGrants, durableFileLayout, receiveDurableFiles } from "./pwf3-durable-turn";
@@ -1049,6 +1049,8 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   // Different desktop windows obtain different backend objects. Coalesce
   // only outstanding reads on this engine and authenticated route.
   const digests = new SubmissionDigests(join(host.originRoot, "outbound"));
+  // The epoch of each running owner that cannot acknowledge an unchanged page.
+  const refusesUnchanged = new Map<string, string>();
   const terminalCatalogs = new WeakMap<Session, Map<string, string>>();
   const viewerTerminals = new Map<string, Set<string>>();
   const exitWatches = new Map<string, ReturnType<ReturnType<typeof desktopClient>["subscribeTerminal"]>>();
@@ -1340,7 +1342,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         finally {
           if (pending.get(id) === entry) pending.delete(id);
         }
-      });
+      }, refusesUnchanged);
     },
     dispose() {
       for (const watch of exitWatches.values()) watch.suspend();
@@ -1370,11 +1372,48 @@ type ChangeInterest = {
     : K extends "checkout" ? { resourceId: string } : object)
 }[keyof SubscriptionChange];
 
-function desktopClient(app: Application, peer: string, localInstanceId: string, digests: SubmissionDigests, threadsVersion: number, hasScope: (scope: bigint) => boolean, sessionSignal: AbortSignal | undefined, fileSession: ((phase?: "staging" | "delivery") => Session) | undefined, shareRead: ShareRead) {
-  const domain = app.domain(peer);
-  const history = app.history(peer);
-  const navigation = app.navigation(peer) ?? app.reader(peer);
-  if (!domain || !history || !navigation) throw new CommandError(E.ERR_SCOPE_DENIED);
+// A read has no effects. When its link is replaced, or its peer moves to a
+// better path, ask again on the route that is there now. A new connection can
+// settle through a relay before its direct link opens, so allow two moves. A
+// command never repeats: it recovers by receipt.
+async function acrossRoutes<R, T>(first: R, route: () => R | undefined, signal: AbortSignal, ask: (via: R) => Promise<Pwf3IpcResult<T>>) {
+  let result = await ask(first);
+  for (let moves = 0; moves < 2; moves++) {
+    if (result.ok || result.error.code !== E.ERR_PEER_DISCONNECTED || signal.aborted) break;
+    const next = route();
+    if (!next) break;
+    result = await ask(next);
+  }
+  return result;
+}
+
+function desktopClient(app: Application, peer: string, localInstanceId: string, digests: SubmissionDigests, threadsVersion: number, hasScope: (scope: bigint) => boolean, sessionSignal: AbortSignal | undefined, fileSession: ((phase?: "staging" | "delivery") => Session) | undefined, shareRead: ShareRead, refusesUnchanged: Map<string, string>) {
+  const domains = () => app.domain(peer);
+  const histories = () => app.history(peer);
+  const readers = () => app.navigation(peer) ?? app.reader(peer);
+  const link = domains();
+  const past = histories();
+  const reader = readers();
+  if (!link || !past || !reader) throw new CommandError(E.ERR_SCOPE_DENIED);
+  const domain: typeof link = {
+    // Preparing a command may have crossed a reconnect or a move to a better
+    // path, so it leaves on the route that is authorized now.
+    dispatch: (request, budget, signal) => (domains() ?? link).dispatch(request, budget, signal),
+    read: <Q extends DomainRead>(query: Q, budget: number, signal: AbortSignal) =>
+      acrossRoutes(link, domains, signal, via => via.read(query, budget, signal)),
+    receipt: (lookup, budget, signal) =>
+      acrossRoutes(link, domains, signal, via => via.receipt(lookup, budget, signal)),
+  };
+  const history: typeof past = {
+    ...past,
+    read: (request, budget, signal) => acrossRoutes(past, histories, signal, via => via.read(request, budget, signal)),
+    readTurnAssistantReply: (request, budget, signal) =>
+      acrossRoutes(past, histories, signal, via => via.readTurnAssistantReply(request, budget, signal)),
+  };
+  const navigation: Reader = {
+    read: (request, budget, signal) => acrossRoutes(reader, readers, signal, via => via.read(request, budget, signal)),
+    describe: (request, budget, signal) => acrossRoutes(reader, readers, signal, via => via.describe(request, budget, signal)),
+  };
   const transfers = desktopTransfers(app.resources, peer);
   const read = async <Q extends DomainRead>(query: Q, signal?: AbortSignal) => {
     const budget = query.tag === "research.records"
@@ -1413,13 +1452,18 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
           completeBaselineRevision,
         }), "encode", []).value,
       }, signal);
-      const { completeBaselineRevision: baseline } = request;
-      const result = await load(baseline).catch((error: unknown) => {
-        // Owners through 1.6.39 refuse their own "unchanged" answer. Ask once
-        // for the full page. A viewer without access is refused again.
-        if (baseline && error instanceof Error && "code" in error && error.code === E.ERR_SCOPE_DENIED) return load();
-        throw error;
+      // Owners through 1.6.39 refuse their own "unchanged" answer. Ask again
+      // for the full page, and offer that running owner no more baselines. A
+      // viewer without access is refused both times. An upgrade restarts the
+      // owner, and its new epoch ends the exception.
+      const baseline = refusesUnchanged.has(peer) ? undefined : request.completeBaselineRevision;
+      const result = await load(baseline).catch(async (error: unknown) => {
+        if (!baseline || !(error instanceof Error) || !("code" in error) || error.code !== E.ERR_SCOPE_DENIED) throw error;
+        const page = await load();
+        refusesUnchanged.set(peer, page.ownerEpoch);
+        return page;
       });
+      if (refusesUnchanged.get(peer) !== result.ownerEpoch) refusesUnchanged.delete(peer);
       return {
         protocol: 2 as const,
         ...(result.identity ?? unsupported()),
@@ -1625,13 +1669,10 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
       // bytes at the owner. Transient resource handles never enter identity.
       const payloadHash = request.tag === "turn.start" && request.target.durableFiles && request.typedInput.durableFiles
         ? request.payloadHash : await commandHash(request, encodeCbor);
-      // File staging may have crossed a reconnect. Resolve the authorized
-      // route once before dispatch, then recover only by receipt.
-      const route = request.tag === "file.push" ? app.domain(peer) : domain;
-      if (!route) throw new CommandError(E.ERR_PEER_DISCONNECTED);
+      if (!domains()) throw new CommandError(E.ERR_PEER_DISCONNECTED);
       const abortCode = () => active.reason?.name === "TimeoutError" ? E.ERR_DEADLINE_EXCEEDED : E.ERR_CANCELLED;
       if (active.aborted) throw new CommandError(abortCode());
-      const result = await route.dispatch({ ...request, payloadHash }, budget, active);
+      const result = await domain.dispatch({ ...request, payloadHash }, budget, active);
       if (result.ok) return result.value;
       // Any code can hide finished work: an older owner refuses its own reply
       // after the effect. Recover by identity only. A refusal before admission
@@ -1650,11 +1691,13 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
           break;
         }
         if (!Buffer.from(payloadHash).equals(found.value.payloadHash)) break;
-        const { state } = found.value;
-        if (state === "completed" || found.value.result
-          || (!long && (result.error.retryable || state !== "dispatching"))) return found.value;
+        const { state, result: value, queueEntryId } = found.value;
+        // The owner can still be starting it. Calling that a failure invites
+        // the operator to send the same message twice.
+        const running = state === "dispatching" || (state === "accepted" && !value && !queueEntryId);
+        if (long ? state === "completed" || value : !running) return found.value;
         admitted = true;
-        // A dispatching receipt is not a final answer. Follow it only when the
+        // A running receipt is not a final answer. Follow it only when the
         // reply was lost. Otherwise the owner has already stopped answering.
         if (!result.error.retryable) break;
         try {
@@ -1929,6 +1972,15 @@ function wireWorkspaceQuery(query: Parameters<Backend["getNavigationQueryPage"]>
 
 const replyCodes: ReadonlySet<E> = new Set([E.ERR_INVALID_REQUEST, E.ERR_ITEM_TOO_LARGE, E.ERR_FRAME_TOO_LARGE]);
 
+// A window echoes the mode of its last-read row with every reply. The owner
+// stores an explicit mode on the thread and accepts no Full Access from a peer,
+// so an operator's reply leaves it out and runs at the thread's own access.
+// Changing access is its own command. An attributed request keeps its mode,
+// for the owner to refuse or accept.
+function replyTurn<T extends { executionMode?: unknown; messageOrigin?: unknown }>(turn: T): T {
+  return turn.messageOrigin ? turn : { ...turn, executionMode: undefined };
+}
+
 function composerSettings(request: Input<"startTurn">) {
   const { backend: _backend, threadId: _thread, queueEntryId: _queue, input: _input,
     acpRuntime, collaborationMode, messageOrigin: _origin, boundedStart: _bounded,
@@ -1963,7 +2015,7 @@ function composerSettings(request: Input<"startTurn">) {
 function steerRecovery(request: Input<"steerTurn">) {
   if (!request.fallback) return { fallback: "none" as const };
   const { displayText, turn } = request.fallback;
-  const { input, executionMode, approvalPolicy, sandbox, steerFallbackInputSource, messageOrigin, collaborationMode, ...settings } = turn;
+  const { input, executionMode, approvalPolicy, sandbox, steerFallbackInputSource, messageOrigin, collaborationMode, ...settings } = replyTurn(turn);
   if (executionMode === "full-access" || approvalPolicy || sandbox || messageOrigin || steerFallbackInputSource) {
     throw new CommandError(E.ERR_SCOPE_DENIED);
   }
@@ -2772,7 +2824,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const target = identity(request);
     const base = { ...admission(client, requestId), target };
     const command: Dispatch = expectedTurnId === undefined
-      ? { ...base, tag: "turn.start", typedInput: { ...composerSettings(request as Input<"startTurn">), input: staged.input, queuePolicy: "queue" } }
+      ? { ...base, tag: "turn.start", typedInput: { ...composerSettings(replyTurn(request as Input<"startTurn">)), input: staged.input, queuePolicy: "queue" } }
       : { ...base, tag: "turn.steer", typedInput: {
         input: staged.input, expectedTurnId, ...steerRecovery(request as Input<"steerTurn">),
         ...("delivery" in request && request.delivery && request.delivery !== "new_turn" && { delivery: request.delivery }),
@@ -3419,7 +3471,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const { backend, threadId, federationTarget: _, scheduledFor, ...fields } = request;
     const typedInput = commands["schedule.upsert"].input.parse(omitUndefinedFields({
       scheduledAt: BigInt(scheduledFor), target: { kind: "thread", input: "" },
-      scheduleWrite: { operation: "create", ...fields, review: scheduledReviewInput(fields.review) },
+      scheduleWrite: { operation: "create", ...fields, turn: fields.turn && replyTurn(fields.turn), review: scheduledReviewInput(fields.review) },
     }), "encode", []).value;
     const receipt = await confirmed(client, { ...admission(client), tag: "schedule.upsert", target: { backend, threadId }, typedInput });
     if (receipt.tag !== "schedule.upsert" || !receipt.result) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
@@ -3435,7 +3487,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const { target, existing, action } = await readAction(client, id);
     const typedInput = commands["schedule.upsert"].input.parse(omitUndefinedFields({
       existing, scheduledAt: BigInt(scheduledFor ?? action.scheduledFor), target: { kind: "thread", input: "" },
-      scheduleWrite: { operation: "update", reschedule: scheduledFor !== undefined, ...fields, review: scheduledReviewInput(fields.review) },
+      scheduleWrite: { operation: "update", reschedule: scheduledFor !== undefined, ...fields, turn: fields.turn && replyTurn(fields.turn), review: scheduledReviewInput(fields.review) },
     }), "encode", []).value;
     const receipt = await confirmed(client, { ...admission(client), tag: "schedule.upsert", target, typedInput });
     if (receipt.tag !== "schedule.upsert" || receipt.result?.actionId !== id) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
@@ -3890,9 +3942,9 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async continueThreadEnvironmentStartup(request: Input<"continueThreadEnvironmentStartup">) {
     const client = this.native();
     if (!client) return super.continueThreadEnvironmentStartup(request);
-    const { collaborationMode, ...settings } = request.fallbackTurn ?? {};
+    const { collaborationMode, ...settings } = request.fallbackTurn ? replyTurn(request.fallbackTurn) : {};
     const { developerInstructions, ...options } = collaborationMode?.settings ?? {};
-    const fallbackTurn = request.fallbackTurn && {
+    const fallbackTurn = request.fallbackTurn && omitUndefinedFields({
       ...settings, ...(collaborationMode && { collaborationMode: {
         mode: collaborationMode.mode, ...(collaborationMode.settings && { settings: {
           ...options, ...(developerInstructions != null && { developerInstructions }),
@@ -3903,7 +3955,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
         if (item.type !== "text") throw new CommandError(E.ERR_SCOPE_DENIED);
         return { type: item.type, text: item.text };
       }),
-    };
+    });
     const receipt = await confirmed(client, { ...admission(client), tag: "environment.continue", target: identity(request),
       typedInput: { actionId: "startup", environmentRequest: fallbackTurn ? { fallbackTurn } : {} } });
     if (receipt.tag !== "environment.continue" || !receipt.result?.environmentResult) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);

@@ -95,6 +95,23 @@ it("reloads the full list from a 1.6.39 owner that refuses its own unchanged ans
   expect(replies.map(({ unchanged }) => !!unchanged)).toEqual([false, true, false]);
 });
 
+it("asks a 1.6.39 owner once per refresh after its first refusal, until that owner restarts", async () => {
+  let upgraded = false;
+  const { read, replies } = await remoteWindow(true, page => {
+    if (upgraded) return { ...page, ownerEpoch: "upgraded" };
+    if (page.unchanged) throw new CommandError(WireErrorCode.ERR_SCOPE_DENIED);
+    return page;
+  });
+  const query = queries[0]!;
+  for (let i = 0; i < 6; i++) await read(query);
+  // One first page, one refused refresh and its retry, then one read each.
+  expect(replies).toHaveLength(7);
+  upgraded = true;
+  await read(query);
+  await read(query);
+  expect(replies.slice(7).map(({ unchanged }) => !!unchanged)).toEqual([false, true]);
+});
+
 it("still reports a refusal when the viewer has no access", async () => {
   let revoked = false;
   const { read, replies } = await remoteWindow(true, page => {
@@ -135,5 +152,5 @@ it.each([false, true])("shows the owner's current rows after any order of refres
         }
       }
     },
-  ), { numRuns: 5, examples: [[[{ refresh: 0 }, { refresh: 0 }]], [[{ refresh: 1 }, { rename: 0 }, { refresh: 1 }, { refresh: 1 }]]] });
+  ), { numRuns: Number(process.env.MBT_RUNS ?? 5), examples: [[[{ refresh: 0 }, { refresh: 0 }]], [[{ refresh: 1 }, { rename: 0 }, { refresh: 1 }, { refresh: 1 }]]] });
 });
