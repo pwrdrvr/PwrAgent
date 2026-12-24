@@ -262,7 +262,9 @@ it.each([4, 16, 48])("budgets one unrelated metadata notification across %i loca
       const expected = event.notification.method === "pullRequest/status/updated"
         ? [...demand(groups)].filter(([id]) => id.startsWith("remote-")).map(([, request]) => request.query) : [];
       expect(read.mock.calls.map(([request]) => request.query)).toEqual(expected);
-      expect(published).toHaveBeenCalledTimes(expected.length ? expected.length + 2 : 0);
+      // Invalidation, loading and one publish for the whole settled batch,
+      // whatever the number of collections.
+      expect(published).toHaveBeenCalledTimes(expected.length ? 3 : 0);
     }
   } finally { unsubscribe(); queries.dispose(); }
 });

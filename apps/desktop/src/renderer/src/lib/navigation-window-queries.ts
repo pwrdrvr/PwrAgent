@@ -59,6 +59,10 @@ const OWNER_ROW_CHANGES = new Set([
   "navigation/threadDirectories/updated",
 ]);
 const MAX_CONCURRENT_READS = 4;
+/** Longest time a background reply may wait for the rest of its batch. */
+const REPLY_BATCH_WINDOW_MS = 100;
+/** A replacement that has used up that time still shares one display frame. */
+const REPLY_BATCH_FRAME_MS = 16;
 const MAX_DEMAND_BYTES = 1024 * 1024;
 const MAX_RETAINED_BYTES = 8 * 1024 * 1024;
 const MAX_RECENT_PIN_PUBLICATIONS = 64;
@@ -208,6 +212,10 @@ type Resource = {
   /** A correlated viewer pin publication is waiting for this resource. */
   pinPublicationPending?: boolean;
   refreshAfterPending: boolean;
+  /** When this read, or the replacement for a fenced one, must stop waiting for its batch. */
+  holdUntil?: number;
+  /** An explicit action waits for this read or for the replacement of a fenced one. */
+  operatorWaiting?: boolean;
   invalidated: boolean;
   /** Row metadata can be stale while complete membership still excludes unrelated events. */
   membershipUncertain?: boolean;
@@ -324,6 +332,10 @@ export class NavigationWindowQueries {
   private visible = true;
   private disposed = false;
   private activeReads = 0;
+  private replyBatch?: { held: Set<Resource>; promise: Promise<void>; open: () => void; until: number; timer?: ReturnType<typeof setTimeout> };
+  private batchSettled = false;
+  /** Current reads without a reply. A read pacing remote notices is not one. */
+  private readonly unansweredReads = new Set<Resource>();
   private activePageBytes = 0;
   private ownerProofBytes = 0;
   // Optional proofs are only held for active pages and can be evicted without
@@ -391,7 +403,77 @@ export class NavigationWindowQueries {
     return () => { this.listeners.delete(listener); };
   };
 
+  /**
+   * Every publish renders the whole window. One refresh re-reads each mounted
+   * collection, so accepting replies one at a time rendered it once per
+   * disclosed parent. Hold background replies until every read in flight has
+   * one, or for a bounded time so a slow owner cannot withhold the others.
+   *
+   * A held read is still pending. Events that arrive meanwhile fence it like
+   * any other reply in flight, so an older page never lands on newer rows.
+   */
+  private holdForBatch(resource: Resource): Promise<void> {
+    // A fenced reply and its replacement share one window. Otherwise a steady
+    // run of events could discard every held reply and never show a new one.
+    const now = Date.now();
+    resource.holdUntil = Math.min(resource.holdUntil ?? Infinity, now + REPLY_BATCH_WINDOW_MS);
+    const until = Math.max(resource.holdUntil, now + REPLY_BATCH_FRAME_MS);
+    if (!this.replyBatch) {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      this.replyBatch = { held: new Set(), promise, open: resolve, until: Infinity };
+    }
+    const batch = this.replyBatch;
+    batch.held.add(resource);
+    this.unansweredReads.delete(resource);
+    if (until < batch.until) {
+      clearTimeout(batch.timer);
+      batch.until = until;
+      batch.timer = setTimeout(() => this.openReplyBatch(), until - now);
+    }
+    // Let the caller start waiting first: its continuation must run before
+    // the batch publishes.
+    if (!this.unansweredReads.size) queueMicrotask(() => this.openAnsweredReplyBatch());
+    return batch.promise;
+  }
+
+  private openAnsweredReplyBatch(): void {
+    if (!this.unansweredReads.size) this.openReplyBatch();
+  }
+
+  private openReplyBatch(): void {
+    const batch = this.replyBatch;
+    if (!batch) return;
+    clearTimeout(batch.timer);
+    this.replyBatch = undefined;
+    // Runs after every held read has accepted its reply and settled.
+    void batch.promise.then(() => {
+      if (this.batchSettled && !this.disposed) this.publish();
+    });
+    batch.open();
+  }
+
+  /**
+   * Replies that cannot wait still arrived after the held ones. Publishing
+   * them alone would show the newer page beside rows the held replies replace.
+   */
+  private publishReply(): void {
+    if (!this.replyBatch) {
+      this.publish();
+      return;
+    }
+    this.batchSettled = true;
+    this.openReplyBatch();
+  }
+
+  /** The operator is waiting for this collection. Stop holding its reply. */
+  private expedite(resource: Resource): void {
+    resource.operatorWaiting = true;
+    if (this.replyBatch?.held.has(resource)) this.openReplyBatch();
+  }
+
   private publish(): void {
+    // Each publish carries every resource, including a settled batch.
+    this.batchSettled = false;
     const admissionError = this.snapshot.admissionError;
     this.snapshot = { resources: new Map([...this.resources].map(([id, resource]) => [id, resource.value])), admissionError };
     for (const listener of this.listeners) listener();
@@ -401,6 +483,7 @@ export class NavigationWindowQueries {
     this.finishResume(resource);
     navigationListingDiagnostics.record({ ...this.diagnostic, phase: "cancel", logical: resource.diagnosticLogical, count: resource.pending ? 1 : 0 });
     resource.released = true;
+    this.unansweredReads.delete(resource);
     resource.membershipRead = undefined;
     const waiter = this.readWaiters.get(resource);
     this.readWaiters.delete(resource);
@@ -827,7 +910,7 @@ export class NavigationWindowQueries {
       } else {
         // Replace the lifetime rather than revive a released token or pending read.
         const next: Resource = { ...resource, token: `${this.prefix}:${++this.nextResource}`,
-          released: false, pending: undefined, refreshCompletion: undefined, refreshAfterPending: false, directoryGitRead: undefined,
+          released: false, pending: undefined, refreshCompletion: undefined, refreshAfterPending: false, holdUntil: undefined, operatorWaiting: false, directoryGitRead: undefined,
           invalidated: false, membershipUncertain: true };
         // Hiding the window ends a restore early. Showing it is a new opening.
         if (!next.resumeExpansion) budget = this.armResume(next, budget);
@@ -1647,7 +1730,10 @@ export class NavigationWindowQueries {
     if (revealKey && page && stale && !error && !resource.pending && navigationPageContainsIdentity(page, revealKey)) {
       void this.read(resource, false);
     }
-    while (this.isCurrent(resource) && resource.pending) await resource.pending;
+    while (this.isCurrent(resource) && resource.pending) {
+      this.expedite(resource);
+      await resource.pending;
+    }
     if (!this.isCurrent(resource)) return;
     const state = resource.value.state;
     // A directory reveal can scroll to a loaded root in place. Seeking it
@@ -1700,6 +1786,7 @@ export class NavigationWindowQueries {
             // demand update can replace the same collection while that refresh settles.
             while (isAlive() && resource && this.resumeKey(resource) === targetResumeKey && resource.pending) {
               activeLifetime.resource = resource;
+              this.expedite(resource);
               await resource.pending;
               if (!isAlive()) break;
               resource = this.resources.get(id);
@@ -1857,6 +1944,11 @@ export class NavigationWindowQueries {
     if (explicitLoadMore || explicitAnchor || fromStart) this.pendingWindowRefreshes.clear();
     const queryKey = this.resumeKey(resource);
     const previousExpandedRows = resource.expandedRows;
+    // Only a re-read of rows already on screen can wait for its batch. First
+    // pages, paging and reveals answer the operator.
+    const pageBefore = resource.value.state.page;
+    if (explicitLoadMore || explicitAnchor || fromStart) resource.operatorWaiting = true;
+    const background = Boolean(pageBefore) && !resource.operatorWaiting;
     const restoringBeforeRead = explicitAnchor || fromStart ? 0 : navigationLoadedRows(resource.value.state);
     const read = ++this.nextDiagnosticRead;
     const queuedAt = Date.now();
@@ -1871,8 +1963,19 @@ export class NavigationWindowQueries {
     let started = beginNavigationPageRead(resource.value.state);
     resource.value = { ...resource.value, state: started, loading: true };
     if (publishLoading) this.publish();
+    if (!this.remoteNoticeReads.has(resource)) this.unansweredReads.add(resource);
     const promise = Promise.resolve().then(async () => {
       let acquired = false;
+      let held = false;
+      // Returns the batch's own promise. An async wrapper would resume this read
+      // a microtask later, after the batch has already published.
+      const hold = (): Promise<void> => {
+        // Queued reads of the same batch need this slot to finish it.
+        if (acquired) this.releaseReadSlot();
+        acquired = false;
+        held = true;
+        return this.holdForBatch(resource);
+      };
       let placementEpoch = 0;
       let acceptedTrigger: string | undefined;
       // A published range can fold several IPC pages together. Correlate its
@@ -1924,6 +2027,7 @@ export class NavigationWindowQueries {
         const ready = this.remoteNoticeReads.get(resource);
         if (ready && reason === "refresh" && !explicitLoadMore && !explicitAnchor && !fromStart) await ready;
         this.remoteNoticeReads.delete(resource);
+        if (ready && this.isCurrent(resource)) this.unansweredReads.add(resource);
         acquired = await this.acquireReadSlot(resource);
         if (!acquired || !this.isCurrent(resource)) return;
         const waitMs = Math.max(0, Date.now() - queuedAt);
@@ -2266,7 +2370,7 @@ export class NavigationWindowQueries {
           if (this.needsWorkingStateReplacement(resource, next)) return;
           acceptReply(next, nextReply);
           nextReply = undefined;
-          this.publish();
+          this.publishReply();
         }
         let extensions = 0;
         // Restore displayed rows before applying continuation budgets. Spare
@@ -2313,6 +2417,11 @@ export class NavigationWindowQueries {
           }
           extensions += 1;
         }
+        if (background && !resource.operatorWaiting) {
+          await hold();
+          if (!this.isCurrent(resource) || resource.value.state.pendingSequence !== started.pendingSequence) return;
+          assertRetained(next.state);
+        }
         if (this.needsSeenReplacement(resource, next) || this.needsWorkingStateReplacement(resource, next)) return;
         acceptReply(next, nextReply);
         resource.pinPublicationPending = false;
@@ -2321,6 +2430,8 @@ export class NavigationWindowQueries {
       } catch (error) {
         if (error === READ_OVERTAKEN) return;
         if (error instanceof BoundaryTripwireError) throw error;
+        // One lost peer fails every collection it owns.
+        if (background && !held && !resource.operatorWaiting) await hold();
         if (explicitLoadMore && navigationLoadedRows(resource.value.state) <= restoringBeforeRead) {
           resource.expandedRows = previousExpandedRows;
         }
@@ -2343,13 +2454,20 @@ export class NavigationWindowQueries {
         }
         if (acquired) this.releaseReadSlot();
         if (resource.pending === promise) resource.pending = undefined;
+        this.unansweredReads.delete(resource);
         if (this.isCurrent(resource)) {
           const repeat = resource.refreshAfterPending;
           resource.refreshAfterPending = false;
           if (repeat && !resource.value.state.rebaselineRequired) {
             if (explicitLoadMore && !resource.value.state.error) this.sessionExpandedQueries.add(queryKey);
-            void this.read(resource, false);
+            // The window already shows this collection loading. A replacement
+            // has news only if the read it replaces changed the page, and a held
+            // reply publishes that with its batch.
+            void this.read(resource, false, undefined, false, undefined, !held && resource.value.state.page !== pageBefore);
+            if (held) this.batchSettled = true;
           } else {
+            resource.holdUntil = undefined;
+            resource.operatorWaiting = false;
             const activePaging = this.activeExplicitPaging.get(resource.value.id);
             const clearLoadingMore = (explicitLoadMore || fromStart)
               && activePaging?.resource === resource
@@ -2357,9 +2475,11 @@ export class NavigationWindowQueries {
               && activePaging.queue[0]?.kind === (fromStart ? "restart" : "loadMore");
             resource.value = { ...resource.value, loading: false,
               ...(clearLoadingMore ? { loadingMore: false } : {}) };
-            this.publish();
+            if (held) this.batchSettled = true;
+            else this.publishReply();
           }
         }
+        this.openAnsweredReplyBatch();
       }
     });
     resource.pending = promise;
@@ -2370,6 +2490,7 @@ export class NavigationWindowQueries {
     if (this.disposed) return;
     navigationListingDiagnostics.record({ ...this.diagnostic, phase: "dispose" });
     this.disposed = true;
+    this.openReplyBatch();
     this.remoteNoticeWindow?.finish();
     this.pendingWindowRefreshes.clear();
     this.activeExplicitPaging.clear();
