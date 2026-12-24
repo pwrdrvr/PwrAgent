@@ -1,0 +1,196 @@
+import { Pwf3GrantScope, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import type { ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
+import type { Dispatch } from "@pwragent/shared/contracts/pwf3-registry";
+import { THREAD_EXECUTION_MODES_BY_ACCESS as modes } from "@pwragent/shared/thread-execution-mode";
+import { expect, it, vi } from "vitest";
+import { allowsRequestedAccess, ownerAccess, wireAccess } from "../federation/pwf3-full-access";
+import { network } from "./helpers/pwf3-desktop-network";
+
+const thread = { backend: "codex", threadId: "t" } as const;
+const input = [{ type: "text" as const, text: "go" }];
+type Graph = Awaited<ReturnType<typeof network>>;
+
+// A reply runs at the thread's own access, so its command names none.
+const replies = new Set(["send", "steer", "schedule", "environment"]);
+
+// Every way the operator's window names an access level for a remote thread.
+// Each owner stub records the level that reached the owner.
+function operations({ backend, client, owner, viewer, gateway, submitTurn }: Graph) {
+  for (const node of [owner, viewer, gateway]) {
+    node?.caps.push("scheduled_actions", "launchpad_metadata", "environment_actions", "thread_handoff");
+  }
+  const seen = vi.fn<(name: string, mode: unknown) => void>();
+  const action = {
+    ...thread, id: "id", kind: "turn", origin: "desktop", status: "scheduled", displayText: "go", turn: { input },
+    scheduledFor: 400, createdAt: 1, updatedAt: 1,
+  };
+  submitTurn.mockImplementation(async (request: object) => {
+    seen("send", (request as { executionMode?: string }).executionMode);
+    return { status: "started", turnId: "next", entry: { ...thread, id: "entry" } };
+  });
+  Object.assign(owner.desktop, {
+    scheduledAction: async () => action,
+    handoff: () => ({ send: async (request: { continuation: { executionMode: string } }) => {
+      seen("handoff", request.continuation.executionMode);
+      return { handoffId: "61d449db-b067-4e51-a408-a5a9763767db", sourceThreadId: "t", instanceId: "viewer", backend: "codex",
+        threadId: "copy", directoryPath: "/new", sourceArchived: false, warnings: [] };
+    } }),
+  });
+  Object.assign(owner.desktop.registry, {
+    startThread: async (request: { executionMode: string }) => {
+      seen("create", request.executionMode);
+      return { backend: "codex", threadId: "created", executionMode: request.executionMode };
+    },
+    forkThread: async (request: { executionMode: string }) => {
+      seen("fork", request.executionMode);
+      return { backend: "codex", threadId: "fork", sourceThreadId: "t", executionMode: request.executionMode, workMode: "local" };
+    },
+  });
+  Object.assign(owner.desktop.backend, {
+    setThreadExecutionMode: async (request: { executionMode: string }) => {
+      seen("set", request.executionMode);
+      return { ...thread, executionMode: request.executionMode };
+    },
+    queueThreadExecutionMode: async (request: { executionMode: string }) => {
+      seen("queue", request.executionMode);
+      return { ...thread, queuedExecutionMode: request.executionMode, queuedAt: 22 };
+    },
+    steerTurn: async (request: { fallback: { turn: { executionMode: string } } }) => {
+      seen("steer", request.fallback.turn.executionMode);
+      return { ...thread, turnId: "active", disposition: "steered" };
+    },
+    createScheduledThreadAction: async (request: { turn: { executionMode: string } }) => {
+      seen("schedule", request.turn.executionMode);
+      return { action };
+    },
+    listScheduledThreadActions: async () => ({ actions: [action], observedAt: 1, projectionProtocol: 2, complete: true, revision: "1" }),
+    materializeDirectoryLaunchpad: async (request: { launchpad: object }) => {
+      expect(request.launchpad).not.toHaveProperty("fullAccess");
+      const { executionMode } = request.launchpad as { executionMode: string };
+      seen("launch", executionMode);
+      return { backend: "codex", threadId: "launched", executionMode, workMode: "local" };
+    },
+    continueThreadEnvironmentStartup: async (request: { fallbackTurn: { executionMode: string } }) => {
+      seen("environment", request.fallbackTurn.executionMode);
+      return { ...thread, turnId: "continued" };
+    },
+  });
+  const run: Record<string, (executionMode: ThreadExecutionMode) => Promise<unknown>> = {
+    set: executionMode => backend.setThreadExecutionMode({ ...thread, executionMode }),
+    queue: executionMode => backend.queueThreadExecutionMode({ ...thread, executionMode }),
+    send: executionMode => backend.startTurn({ ...thread, input, executionMode }),
+    steer: executionMode => backend.steerTurn({
+      ...thread, input, expectedTurnId: "active", requestId: "steer-" + executionMode,
+      fallback: { displayText: "go", turn: { input, executionMode } },
+    }),
+    schedule: executionMode => backend.createScheduledThreadAction({
+      ...thread, kind: "turn", scheduledFor: 400, displayText: "go", turn: { input, executionMode },
+    }),
+    environment: executionMode => backend.continueThreadEnvironmentStartup({ ...thread, fallbackTurn: { input, executionMode } }),
+    create: executionMode => backend.startThread({ backend: "codex", executionMode }),
+    fork: executionMode => backend.forkThread({ backend: "codex", sourceThreadId: "t", lastTurnId: "old", executionMode }),
+    launch: executionMode => backend.materializeDirectoryLaunchpad({
+      directoryKey: "dir", operationId: "launch-" + executionMode, launchpad: {
+        backend: "codex", directoryKey: "dir", directoryKind: "directory", directoryLabel: "repo", prompt: "",
+        createdAt: 1, updatedAt: 1, workMode: "local", executionMode,
+      },
+    }),
+    handoff: executionMode => client.sendHandoff({
+      sourceThreadId: "t", targetInstanceId: "viewer", operation: "copy", continuation: { executionMode },
+    }),
+  };
+  return { run, seen };
+}
+
+it.each(modes.flatMap(mode => [[mode, false], [mode, true]] as const))(
+  "runs a remote thread at the access the operator chose: %s (gateway %s)", async (mode, routed) => {
+    const graph = await network(routed);
+    const { run, seen } = operations(graph);
+    for (const [name, send] of Object.entries(run)) {
+      await send(mode);
+      expect(seen).toHaveBeenLastCalledWith(name, replies.has(name) ? undefined : mode);
+    }
+    expect(seen).toHaveBeenCalledTimes(Object.keys(run).length);
+    expect(graph.legacy).not.toHaveBeenCalled();
+  });
+
+it("asks for an update when the owner predates Full Access, without sending anything", async () => {
+  const { run, seen } = operations(await network(false, false, undefined, undefined, 5));
+  for (const [name, send] of Object.entries(run)) {
+    if (!replies.has(name)) await expect(send("full-access")).rejects.toThrow("Update PwrAgent");
+  }
+  expect(seen).not.toHaveBeenCalled();
+  await run.set("auto");
+  expect(seen).toHaveBeenCalledExactlyOnceWith("set", "auto");
+});
+
+it("keeps a peer without full thread access from changing a thread it did not create", async () => {
+  const graph = await network(false);
+  const { seen } = operations(graph);
+  const { backend, last } = graph;
+  last.pin.scopes = last.server.receiveScopes & ~Pwf3GrantScope.SCOPE_THREAD_OPERATE;
+  last.server.refresh();
+  const other = { backend: "codex", threadId: "other" } as const;
+  const fenced = { code: E.ERR_LINK_ORIGIN_FENCED };
+  for (const executionMode of modes) {
+    await expect(backend.setThreadExecutionMode({ ...other, executionMode })).rejects.toMatchObject(fenced);
+    await expect(backend.createScheduledThreadAction({
+      ...other, kind: "turn", scheduledFor: 400, displayText: "go", turn: { input, executionMode },
+    })).rejects.toMatchObject(fenced);
+  }
+  await expect(backend.cancelThreadExecutionModeQueue(other)).rejects.toMatchObject(fenced);
+  await expect(backend.setAcpSessionRuntimeOption({ ...other, source: "mode", optionId: "mode", value: "yolo" })).rejects.toMatchObject(fenced);
+  expect(seen).not.toHaveBeenCalled();
+  // The same peer still controls the thread it created.
+  await backend.setThreadExecutionMode({ ...thread, executionMode: "auto" });
+  expect(seen).toHaveBeenCalledExactlyOnceWith("set", "auto");
+});
+
+it("refuses an unknown access level before admitting the command", async () => {
+  const { client, owner } = await network(false);
+  const set = vi.fn();
+  Object.assign(owner.desktop.backend, { setThreadExecutionMode: set });
+  // Refusing inside the admitted command returned an "uncertain" receipt.
+  await expect(client.command({
+    owner: "owner", tag: "execution.set", target: thread, requestId: "unknown", createdAtMs: BigInt(Date.now()),
+    payloadHash: new Uint8Array(32), typedInput: { mode: "root" },
+  })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(set).not.toHaveBeenCalled();
+});
+
+it.each(modes)("never gives a delegated caller Full Access: %s", mode => {
+  const identity = { owner: "owner", requestId: "r", createdAtMs: 1n, payloadHash: new Uint8Array(32) };
+  const commands = [
+    { ...identity, tag: "execution.set", target: thread, typedInput: { mode } },
+    { ...identity, tag: "handoff.send", target: thread, typedInput: { targetInstanceId: "viewer", operation: "copy",
+      continuation: wireAccess(mode) } },
+  ] satisfies Dispatch[];
+  for (const command of commands) {
+    expect(allowsRequestedAccess(command, undefined)).toBe(true);
+    expect(allowsRequestedAccess(command, "phone:p")).toBe(mode !== "full-access");
+  }
+});
+
+it.each(modes)("gives an attributed request Full Access only for the operator's to-do card: %s", mode => {
+  const identity = { owner: "owner", requestId: "r", createdAtMs: 1n, payloadHash: new Uint8Array(32) };
+  const threadTodo = { id: "card" };
+  for (const kind of ["agent", "sub-agent", "automation"] as const) {
+    for (const messageOrigin of [{ kind }, { kind, threadTodo }]) {
+      const commands = [
+        { ...identity, tag: "turn.start", target: thread, typedInput: { input: "go", queuePolicy: "queue", executionMode: mode, messageOrigin } },
+        { ...identity, tag: "launchpad.materialize", target: { directoryKey: "dir" }, typedInput: { messageOrigin, launchpad: {
+          backend: "codex", workMode: "local", directoryKind: "directory", directoryLabel: "repo", createdAt: 1, updatedAt: 1, ...wireAccess(mode),
+        } } },
+        { ...identity, tag: "schedule.upsert", target: thread, typedInput: { scheduledAt: 1n, target: { kind: "thread", input: "" },
+          scheduleWrite: { operation: "create", turn: { input, executionMode: mode, messageOrigin } } } },
+      ] as unknown as Dispatch[];
+      for (const command of commands) {
+        expect(allowsRequestedAccess(command, undefined)).toBe(mode !== "full-access" || "threadTodo" in messageOrigin);
+      }
+    }
+  }
+});
+
+it.each([undefined, ...modes])("carries %s through the published rows unchanged", mode => {
+  expect(ownerAccess(wireAccess(mode)).executionMode).toBe(mode);
+});

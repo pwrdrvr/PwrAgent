@@ -118,6 +118,5 @@ it.each([false, true])("still refuses an agent's request for Full Access and any
   await expect(backend.startTurn({ ...thread, input, executionMode: "full-access", messageOrigin })).rejects.toMatchObject(refused);
   await expect(backend.startTurn({ ...thread, input, sandbox: "danger-full-access" })).rejects.toMatchObject(refused);
   await expect(backend.startTurn({ ...thread, input, approvalPolicy: "never" })).rejects.toMatchObject(refused);
-  await expect(backend.setThreadExecutionMode({ ...thread, executionMode: "full-access" })).rejects.toThrow();
   expect(submitTurn).not.toHaveBeenCalled();
 });

@@ -1562,6 +1562,7 @@ function buildCommands() {
         codexEnvironmentId: opt(id), codexEnvironmentActionId: opt(id), codexEnvironmentExecutionTarget: opt(one("local", "remote")),
         messagingToolUpdateMode: opt(one("show_none", "show_less", "show_some", "show_more", "show_all")),
         tokenMiserEnabled: opt(bool), prAutoDispatchEnabled: opt(bool), ...parent,
+        fullAccess: opt(lit(true)),
       })), agent: opt(agent), ...parent, messageOrigin: opt(attribution), clearDeveloperInstructions: opt(lit(true)),
       scheduledFor: opt(u53), releaseLaunchpadOnSubmit: opt(bool), codexEnvironmentSetupProgressKey: opt(id),
       codexEnvironmentSelector: opt(id), worktreeBase: opt(one("current_branch", "default_branch")),
@@ -1667,6 +1668,7 @@ function buildCommands() {
       automatedInitiator: opt(bool), continuation: opt(row({
         backend: opt(nativeBackend), model: opt(id), reasoningEffort: opt(id), executionMode: opt(one("default", "auto")),
         summaryMode: opt(one("agent", "digest")), instructions: opt(body), runningPolicy: opt(one("wrap_up", "wait", "stop")),
+        fullAccess: opt(lit(true)),
       })),
     }), handoffResult),
     "handoff.import": receiveHandoff(ownerTarget, row({
@@ -2227,6 +2229,13 @@ function buildRegistry() {
     return "target" in input && attached(input.target);
   }
 
+  // These published rows name only Default and Auto. An owner before v6 must
+  // refuse the marker rather than run the thread with less access.
+  function asksFullAccess(input: object): boolean {
+    const marked = (row: unknown) => !!row && typeof row === "object" && "fullAccess" in row;
+    return ("launchpad" in input && marked(input.launchpad)) || ("continuation" in input && marked(input.continuation));
+  }
+
   for (const tag of Object.keys(commands) as CommandTag[]) {
     const { profileId, mask } = commands[tag];
     const { dispatch, lookup, receipt } = commandSchemas(tag);
@@ -2333,8 +2342,10 @@ function buildRegistry() {
           return layout && typeof layout === "object" && "displayNames" in layout ? { ...gate, profileVersion: 5 } : gate;
         }
       }
-      if (!attached(v.typedInput)) return gate ?? {};
+      const access = asksFullAccess(v.typedInput) ? { profileVersion: 6 } : {};
+      if (!attached(v.typedInput)) return { ...access, ...gate };
       return {
+        ...access,
         requiredGrantScopes: (gate?.requiredGrantScopes ?? mask) | 512n | (profileId === 7 ? 1n : 0n),
         additionalProfiles: [...(gate?.additionalProfiles ?? additionalProfiles), [2, 2]],
       };

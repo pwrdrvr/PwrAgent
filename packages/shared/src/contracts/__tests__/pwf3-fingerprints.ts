@@ -100,6 +100,8 @@ const optionalSuffixes = new Map([
   ["domain.read/launchpad.status", ["creationStatus/2"]],
   ["command.dispatch/launchpad.ensure", ["ensure/1", "ensured/2"]],
   ["command.receipt/launchpad.ensure", ["ensured/2"]],
+  ["command.dispatch/launchpad.materialize", ["fullAccess/31"]],
+  ["command.dispatch/handoff.send", ["fullAccess/8"]],
   ["command.dispatch/launchpad.manage", ["creationStatus/2"]],
   ["command.receipt/launchpad.manage", ["creationStatus/2"]],
   ["command.dispatch/directory.attach", ["attachment/2", "attachedDirectory/2"]],

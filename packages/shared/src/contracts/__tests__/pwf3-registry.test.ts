@@ -705,3 +705,18 @@ it("never accepts an offset beyond the length of the requested resource", () => 
     expect(() => read(length + 1n)).toThrow(SchemaError);
   }
 });
+
+it("refuses the Full Access marker below THREADS_CORE v6", () => {
+  const base = { owner: "owner", requestId: "r", createdAtMs: 1n, payloadHash: new Uint8Array(32) };
+  const target = { backend: "codex", threadId: "t" };
+  const operation = getPwf3Operation("command.dispatch", "handoff.send")!;
+  for (const [version, marker, expected] of [
+    [5, {}, undefined], [5, { fullAccess: true }, E.ERR_PROFILE_UNSUPPORTED], [6, { fullAccess: true }, undefined],
+  ] as const) {
+    const request = encodeValue(operation.requestSchema, { ...base, tag: "handoff.send", target, typedInput: {
+      targetInstanceId: "viewer", operation: "copy", continuation: { executionMode: "auto", ...marker },
+    } });
+    expect(authorizePwf3Operation(PeerRole.client, { coreFeatureBits: PWF3_CORE_FEATURE_MASK, profiles: new Map([[2, version]]) },
+      8191n, "command.dispatch", request)).toBe(expected);
+  }
+});

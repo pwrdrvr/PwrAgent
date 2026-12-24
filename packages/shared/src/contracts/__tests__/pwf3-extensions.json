@@ -195,6 +195,8 @@
   "command.receipt/launchpad.manage": "44HTvFWNOuDFeMGw2TToU93d0GYZ37ApEs8rJaluW0A=",
   "domain.read/launchpad.status": "/hyBpnlaTyIRjH9t6w9oC9vLsCvWMVJBKAttaIYdzd4=",
   "domain.read/navigation.launchpad": "fGp7kt9UZV4iQoLZnCGMZ7QxkHQSsiSO0Hkr0YQRayg=",
+  "command.dispatch/handoff.send": "O+kdqvAmHk2FuETKJO5C/tc/tGncYz6ozEmndGn82tc=",
+  "command.dispatch/launchpad.materialize": "/ZpNsZSv0ETly5sPAuoF2quEgxgsh0xbKKCqa5YrAoE=",
   "command.dispatch/thread.collapse": "ckruBAGZx4XKjlEBZf221OapZj9JIg6LNvPOlGR4NR4=",
   "command.dispatch/thread.mount": "Ch363jjYqvkk88LZdx5Cw9A94AW73nJsWqSXIpeQjIQ=",
   "command.dispatch/thread.order": "QK9p1owGfevA+UYjmgB8oO8qBsMrtm2rvgqcGNTQrtc=",
