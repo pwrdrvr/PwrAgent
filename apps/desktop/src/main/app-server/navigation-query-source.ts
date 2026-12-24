@@ -2130,7 +2130,7 @@ function liveOwnerIndex(registry: DesktopBackendRegistry, backend: AppServerBack
         notification: {
           method: "navigation/invalidated", params: row
             ? { sourceMethod: NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD, threadId: row.threadId }
-            : { sourceMethod: NAVIGATION_LIVE_INDEX_RECONCILED_METHOD, ...options?.directoryGit,
+            : { sourceMethod: NAVIGATION_LIVE_INDEX_RECONCILED_METHOD, ...options?.directoryGit, ...options?.rowDelta,
               ...(reconciliationDiagnostic ? { reconciliationDiagnostic } : {}) },
         },
       }).catch((error: unknown) => navigationQueryLog.warn("navigation reconciliation notification failed", { error: String(error) }));

@@ -1267,7 +1267,8 @@ it.each([
     f.emit({ method: "navigation/providerThreads/refreshed", params: { failedProviders: 0 } });
     await settledOwner(f.live);
     expect(f.notified).toHaveBeenCalledExactlyOnceWith(undefined, { localOnly: true,
-      reconciliation: { producer: "owner-reconcile", reason, gap: true, proof, proofKeys: cap + excess } });
+      reconciliation: { producer: "owner-reconcile", reason, gap: true, proof, proofKeys: cap + excess,
+        gapSources: ["provider"], ...(last === "label" ? { broadField: "label" } : {}) } });
   } finally { f.close(); }
 });
 
