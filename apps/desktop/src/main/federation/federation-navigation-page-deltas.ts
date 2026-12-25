@@ -24,6 +24,10 @@ export class NavigationBaselineCache<T> {
 
   constructor(private readonly maxBytes: number, private readonly maxEntries: number) {}
 
+  get retainedBytes(): number {
+    return this.bytes;
+  }
+
   get(key: string): T | undefined {
     return this.entries.get(key)?.value;
   }
@@ -58,13 +62,17 @@ type OwnerBaseline = PageFingerprints & {
   connection: WeakRef<object>;
 };
 
+type PageOffers = {
+  offered: OwnerBaseline;
+  overlapping?: OwnerBaseline;
+  confirmed?: OwnerBaseline;
+};
+
 /** Fingerprints only. Every read still runs the authorized owner projection, including cursor validation. */
 export class FederationNavigationPageDeltas {
-  private readonly baselines = new NavigationBaselineCache<{
-    offered: OwnerBaseline;
-    overlapping?: OwnerBaseline;
-    confirmed?: OwnerBaseline;
-  }>(1024 * 1024, 128);
+  // Evict pages within a requester first. One viewer can retain 64 pages,
+  // but its offers (including overlaps) can spend at most 1/32 of the owner budget.
+  private readonly requesters = new NavigationBaselineCache<NavigationBaselineCache<PageOffers>>(8 * 1024 * 1024, 128);
 
   encode(
     requester: string, connection: object, request: FederationNavigationPageRequest, page: NavigationQueryPage,
@@ -87,7 +95,7 @@ export class FederationNavigationPageDeltas {
     // Two reads can echo the same token and finish in either order. Keep
     // both offers until the viewer echoes one, charging all fingerprints
     // together to the same cache limit. Never infer acceptance from send order.
-    const held = this.baselines.get(key);
+    const held = this.requesters.get(requester)?.get(key);
     const confirmed = held && [held.offered, held.overlapping, held.confirmed].find(prior =>
       prior && prior.token === request.ownerPageBase && prior.scope === scope && prior.connection.deref() === connection);
     const overlapping = held && held.offered !== confirmed && held.offered.scope === scope
@@ -120,7 +128,10 @@ export class FederationNavigationPageDeltas {
     }
     const baseline = { offered: { ...current, metadataHash, token, scope, connection: new WeakRef(connection) }, overlapping, confirmed };
     return { result, bytes, commit: () => {
-      this.baselines.set(key, baseline, Buffer.byteLength(JSON.stringify(baseline)) + key.length);
+      const pages = this.requesters.get(requester) ?? new NavigationBaselineCache<PageOffers>(256 * 1024, 64);
+      pages.set(key, baseline, Buffer.byteLength(JSON.stringify(baseline)) + key.length);
+      // Refresh recency and replace the previous charge only for committed replies.
+      this.requesters.set(requester, pages, Buffer.byteLength(requester) + pages.retainedBytes);
     } };
   }
 }

@@ -311,6 +311,28 @@ it("drops removed directory slots, including the last row, and preserves fresh c
   expect(viewer.results.at(-1)!.ownerPagePatch?.length).toBe(0);
 });
 
+it("evicts a busy requester's own pages first under key and byte pressure", async () => {
+  const query = request(1);
+  const page = await fixture(1).fresh(query);
+  const connection = {};
+  for (const [count, orderBytes] of [[65, 10], [2, 129 * 1024]] as const) {
+    // Two large order keys exceed the requester's 256 KiB even with just one row each.
+    const encoder = new FederationNavigationPageDeltas();
+    const quiet = encoder.encode("quiet", connection, query, page).ownerPagePatch!.token;
+    const entry = { ...page.entries[0]!, orderKey: "x".repeat(orderBytes) };
+    const offers = Array.from({ length: count }, (_, i) => {
+      const continuation = { ...query, cursor: String(i + 1) };
+      const current = { ...page, rangeStart: i + 1, entries: [entry] };
+      const ownerPageBase = encoder.encode("busy", connection, continuation, current).ownerPagePatch!.token;
+      return { request: { ...continuation, ownerPageBase }, current };
+    });
+    // Inspect both without committing the first miss and displacing the second page.
+    expect(encoder.offer("busy", connection, offers[0]!.request, offers[0]!.current).result.entries).toHaveLength(1);
+    expect(encoder.offer("busy", connection, offers[1]!.request, offers[1]!.current).result.entries).toHaveLength(0);
+    expect(encoder.encode("quiet", connection, { ...query, ownerPageBase: quiet }, page).entries).toHaveLength(0);
+  }
+});
+
 it("evicts owner fingerprints across requesters and keeps full baseline offers within the result budget", async () => {
   const f = fixture(32);
   const query = request(8);
