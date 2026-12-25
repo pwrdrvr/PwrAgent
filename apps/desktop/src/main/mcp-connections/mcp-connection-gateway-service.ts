@@ -35,6 +35,7 @@ import { McpDiscovery, discoveryFailure, isMcpDiscoveryError, mcpDiscoveryContex
 import { listedMcpSkills, offersMcpSkills, skillsAwareInstructions } from "./mcp-skills-relay";
 import { MAX_MCP_CONTEXT_RESULT_BYTES, mcpContextMethods, parseMcpContextRequest, type McpContextRequest } from "./mcp-gateway-context";
 import { unrelayedMcpCapabilities } from "./mcp-bridge-capabilities";
+import { createBoatHttpFetch } from "./boat-api";
 import { BoatConnection, type BoatSessionScope } from "./boat-connection";
 import type { BoatTunnelRuntime } from "./boat-port-forward";
 import type { BoatWorkspaceGit } from "./boat-workspace";
@@ -989,7 +990,10 @@ export class McpConnectionGatewayService {
     this.threadSandboxes = options.threadSandboxes ?? desktopThreadSandboxes;
     this.boat = new BoatConnection({
       secrets: this.stdioSecrets,
-      fetchFn: createMcpSafeFetch({ fetchFn: this.fetchFn, connectionId: BOAT_MCP_CONNECTION_ID }),
+      fetchFn: createMcpSafeFetch({
+        fetchFn: options.fetchFn ?? createBoatHttpFetch(),
+        connectionId: BOAT_MCP_CONNECTION_ID,
+      }),
       policy: () => this.requireConnection(BOAT_MCP_CONNECTION_ID).boatPolicy!,
       openExternal: this.openExternal,
       ...(options.boatTunnelRuntime ? { tunnelRuntime: options.boatTunnelRuntime } : {}),
