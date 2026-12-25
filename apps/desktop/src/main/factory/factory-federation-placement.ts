@@ -14,6 +14,7 @@ import type {
   FederationLoadStatus,
   FederationPeerRole,
 } from "@pwragent/shared/contracts/federation";
+import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import {
   resolveFactoryAvailability,
@@ -112,9 +113,34 @@ const NOT_HANDLED_CODES = [
   "relay_not_authorized", "relay_hop_limit", "relay_origin_mismatch",
 ] as const;
 
+const PWF3_NOT_HANDLED_CODES = new Set<number>([
+  WireErrorCode.ERR_SCOPE_DENIED,
+  WireErrorCode.ERR_PROFILE_UNSUPPORTED,
+  WireErrorCode.ERR_UNSUPPORTED_VERSION,
+  WireErrorCode.ERR_UPGRADE_REQUIRED,
+  WireErrorCode.ERR_PEER_REVOKED,
+  WireErrorCode.ERR_AUTH_FAILED,
+  WireErrorCode.ERR_LINK_ORIGIN_FENCED,
+  WireErrorCode.ERR_PEER_OFFLINE,
+  WireErrorCode.ERR_INVALID_REQUEST,
+]);
+
+const PWF3_WIRE_ERROR_NAMES = new Map<number, string>(
+  Object.entries(WireErrorCode).map(([name, code]) => [code, name]),
+);
+
+function pwf3WireErrorCode(error: unknown): number | undefined {
+  if (typeof error !== "object" || error === null || !("code" in error) || typeof error.code !== "number") {
+    return undefined;
+  }
+  return PWF3_WIRE_ERROR_NAMES.has(error.code) ? error.code : undefined;
+}
+
 /** Anything else, including a timeout or a dropped connection, leaves the outcome unknown. */
 export function factoryDispatchNeverRan(error: unknown): boolean {
+  const wireCode = pwf3WireErrorCode(error);
   return error instanceof FactoryDispatchRefusedError
+    || (wireCode !== undefined && PWF3_NOT_HANDLED_CODES.has(wireCode))
     || NOT_HANDLED_CODES.some((code) => hasFederationErrorCode(error, code));
 }
 
@@ -318,6 +344,58 @@ type PeerProjectLookup =
 export function classifyFactoryPeerFailure(
   error: unknown,
 ): { reach: "denied" | "unsupported" | "stale"; detail: string } {
+  const wireCode = pwf3WireErrorCode(error);
+  if (wireCode !== undefined) {
+    const wireName = PWF3_WIRE_ERROR_NAMES.get(wireCode)!;
+    if (
+      wireCode === WireErrorCode.ERR_PROFILE_UNSUPPORTED
+      || wireCode === WireErrorCode.ERR_UNSUPPORTED_VERSION
+      || wireCode === WireErrorCode.ERR_UPGRADE_REQUIRED
+    ) {
+      return {
+        reach: "unsupported",
+        detail: `Its PwrAgent version does not support Factory federation (${wireName}). Update PwrAgent on that machine.`,
+      };
+    }
+    if (
+      wireCode === WireErrorCode.ERR_SCOPE_DENIED
+      || wireCode === WireErrorCode.ERR_PEER_REVOKED
+      || wireCode === WireErrorCode.ERR_AUTH_FAILED
+      || wireCode === WireErrorCode.ERR_LINK_ORIGIN_FENCED
+    ) {
+      return {
+        reach: "denied",
+        detail: `Its owner has not granted this machine Factory access (${wireName}). Update PwrAgent and reconnect the peer.`,
+      };
+    }
+    if (wireCode === WireErrorCode.ERR_DEADLINE_EXCEEDED) {
+      return {
+        reach: "stale",
+        detail: `Factory status request timed out (${wireName}), so its checkout is unconfirmed.`,
+      };
+    }
+    if (wireCode === WireErrorCode.ERR_PEER_DISCONNECTED || wireCode === WireErrorCode.ERR_PEER_OFFLINE) {
+      return {
+        reach: "stale",
+        detail: `The peer disconnected before answering (${wireName}), so its checkout is unconfirmed.`,
+      };
+    }
+    if (
+      wireCode === WireErrorCode.ERR_INVALID_REQUEST
+      || wireCode === WireErrorCode.ERR_PROTOCOL_VIOLATION
+      || wireCode === WireErrorCode.ERR_ITEM_TOO_LARGE
+      || wireCode === WireErrorCode.ERR_FRAME_TOO_LARGE
+    ) {
+      return {
+        reach: "stale",
+        detail: `Factory status request failed validation (${wireName}), so its checkout is unconfirmed.`,
+      };
+    }
+    return {
+      reach: "stale",
+      detail: `Factory status request failed on the peer (${wireName}), so its checkout is unconfirmed.`,
+    };
+  }
   if (error instanceof FactoryPeerUnsupportedError || hasFederationErrorCode(error, "method_not_found")) {
     return {
       reach: "unsupported",

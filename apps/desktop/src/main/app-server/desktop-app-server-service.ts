@@ -83,7 +83,7 @@ import {
   trackedFactoryPath,
 } from "../factory/factory-local-authority";
 import type { FactoryRun } from "@pwragent/shared/factory-autopilot";
-import { checkedPeerInventory, holdAbsentMemberBranches, IncompleteFactoryPeerInventory } from "../factory/factory-setup-inventory";
+import { checkedPeerInventory, describeFactoryPeerInventoryError, holdAbsentMemberBranches } from "../factory/factory-setup-inventory";
 import { factorySpentTodayUsd } from "../factory/factory-launch-spend";
 import { factoryFleetMembers } from "@pwragent/owner-core/factory-fleet";
 import { factoryProjectDispatchHolds } from "../factory/factory-dispatch-readiness";
@@ -5290,9 +5290,7 @@ class DesktopAppServerService {
         });
       }).map((pending, index) => pending.catch((error: unknown) => {
         if (!warnings) throw error;
-        warnings.push(error instanceof IncompleteFactoryPeerInventory
-          ? error.message
-          : `Factory ownership inventory from ${peers[index]!.label} is unavailable.`);
+        warnings.push(describeFactoryPeerInventoryError(peers[index]!.label, error));
         return [];
       }))) : [];
     const visible = projectFactoryRepoThreads({

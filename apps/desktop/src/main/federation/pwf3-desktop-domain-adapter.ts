@@ -1098,7 +1098,8 @@ function check(options: DesktopDomainOptions, context: OwnerContext, request: Re
   if (request.tag === "thread.admission" && request.selector.ownerAdmission && !(context.grants & 2048n)) deny();
   if (request.tag === "thread.backends" && request.selector.providerQuery
     && (context.callerNamespace || !caps.includes("thread_detail") || !(context.grants & 2n))) deny();
-  if ((request.tag === "factory.items" || request.tag === "factory.prStates") && request.selector.peerQuery
+  if ((((request.tag === "factory.items" || request.tag === "factory.prStates") && request.selector.peerQuery)
+    || (request.tag === "factory.policies" && request.selector.repositories))
     && (context.callerNamespace || !caps.includes("thread_navigation") || !(context.grants & 1n))) deny();
   // A contact's input needs the same grant as any other messaging control.
   if ("typedInput" in request && "messagingOrigin" in request.typedInput && request.typedInput.messagingOrigin
