@@ -141,7 +141,7 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
       const { backend, threadId } = thread;
       const visible = () => options.visible(viewer, thread, projectKey);
       const anchor = selection?.beforeTurnId;
-      const maxLiveRetries = 2;
+      const maxLiveRetries = 1;
       for (let attempt = 0; ; attempt++) {
         signal.throwIfAborted();
         if (!isAppServerBackendKind(backend) || !visible()) return;

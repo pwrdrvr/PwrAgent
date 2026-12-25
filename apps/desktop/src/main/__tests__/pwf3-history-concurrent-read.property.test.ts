@@ -1,13 +1,15 @@
 import fc from "fast-check";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { FederationRpcEndpoint } from "@pwragent/federation/federation-rpc";
 import { failure } from "@pwragent/federation/pwf3/cbor";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { AppServerReadThreadResponse, AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import { WireErrorCode as E, wireRetryable } from "@pwragent/shared/contracts/pwf3";
+import { ownerCapabilities } from "../app-server/owner-capabilities";
 import { HistoryProjection, type HistoryRequest } from "../app-server/pwf3-history-projection";
 import { createDesktopHistoryAdapter } from "../federation/pwf3-desktop-history-adapter";
 import { DesktopRemoteBackend } from "../federation/pwf3-desktop-engine";
+import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 import { network } from "./helpers/pwf3-desktop-network";
 
 const thread = { backend: "codex", threadId: "t" } as const;
@@ -208,10 +210,10 @@ it("model: concurrent transcript updates during remote readThread stay consisten
         );
         let activeTurnId: string | undefined = startsLive ? `t${initialTurns - 1}` : undefined;
 
-        // Mirror the exact two-level retry model (owner: up to 2 live same-epoch
-        // re-captures; viewer: up to 3 wire retries on ERR_CONFLICT / ERR_CURSOR_EXPIRED).
+        // Mirror the exact two-level retry model (owner: up to 1 live same-epoch
+        // re-capture; viewer: up to 3 wire retries on ERR_CONFLICT / ERR_CURSOR_EXPIRED).
         const maxViewerAttempts = 4;
-        const maxOwnerLiveRetries = 2;
+        const maxOwnerLiveRetries = 1;
         let simIdx = 0;
         let simLive = startsLive;
         let expectedViewerCalls = 0;
@@ -299,7 +301,253 @@ it("model: concurrent transcript updates during remote readThread stay consisten
         }
       },
     ),
-    { numRuns: 80 },
+    { numRuns: dstRunCount(50) },
+  );
+});
+
+// Audit Finding 1 (DST): If a turn completes while source.capture is awaiting,
+// bindDesktopEngine must not pass the pre-capture active turnId to feed.capture,
+// which would resurrect the completed turn in the thread feed and drop the next
+// turn's streamed deltas.
+it("counterexample: turn completion during capture does not resurrect completed turn or drop next turn deltas", async () => {
+  const { owner, client, backend } = await network(false);
+  const emit = (event: AgentEvent) => { for (const listener of owner.listeners) void listener(event); };
+  const stream = ownerCapabilities(owner.desktop.registry).transcripts.stream;
+  let activeTurn: { turnId: string } | undefined = { turnId: "t1" };
+  Object.assign(owner.desktop.registry, {
+    getActiveTurnForThread: () => activeTurn,
+  });
+
+  // Establish subscription on turn t1.
+  const received: { turnId: string; text: string }[] = [];
+  const installed = vi.fn();
+  const failed = vi.fn();
+  const sub = client.subscribeThread(thread, event => {
+    for (const item of event.items) {
+      if (typeof item.content === "string") received.push({ turnId: event.turnId, text: item.content });
+    }
+  }, failed, installed);
+  await sub.resume();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(installed).toHaveBeenCalledTimes(1);
+  emit({ backend: "codex", notification: { method: "turn/started", params: { threadId: "t", turn: { id: "t1" } } } });
+  emit({ backend: "codex", notification: { method: "item/agentMessage/delta", params: { threadId: "t", turnId: "t1", itemId: "m1", delta: "draft" } } });
+  stream.flush();
+  await new Promise<void>(resolve => setImmediate(resolve));
+
+  // Start a remote readThread while t1 is active; pause the first provider read.
+  const gate = Promise.withResolvers<void>();
+  owner.reads.set("t", gate.promise);
+  const reading = backend.readThread({ ...thread, limit: 20 });
+  await new Promise<void>(resolve => setImmediate(resolve));
+
+  // While paused, t1 completes cleanly (same feed epoch) and provider has final text.
+  owner.entries.push(makeMessage("m1", "t1", "draft", "assistant"));
+  activeTurn = undefined;
+  emit({ backend: "codex", notification: { method: "turn/completed", params: { threadId: "t", turnId: "t1", turn: { id: "t1", status: "completed", output: [{ type: "text", text: "draft" }] } } } });
+  owner.reads.delete("t");
+  gate.resolve();
+  const result = await reading;
+  expect(result.replay.entries.map(entry => entry.id)).toEqual(["msg", "m1"]);
+
+  // Now a subsequent turn t2 streams text before its turn/started arrives.
+  // With dead t1 resurrected, feed silently ignores t2 (no reset, no resnapshot).
+  // Without resurrection, feed rotates cleanly so the subscriber re-snapshots t2.
+  received.length = 0;
+  activeTurn = { turnId: "t2" };
+  owner.entries.push(makeMessage("m2", "t2", "second-turn", "assistant"));
+  emit({ backend: "codex", notification: { method: "item/agentMessage/delta", params: { threadId: "t", turnId: "t2", itemId: "m2", delta: "second-turn" } } });
+  stream.flush();
+  await vi.waitFor(() => expect(installed).toHaveBeenCalledTimes(2));
+  sub.suspend();
+  expect(failed).not.toHaveBeenCalled();
+});
+
+// Audit Finding 2 (DST / Scaling): Multi-page remote readThread must not thrash
+// with ERR_CURSOR_EXPIRED when the active trailing turn streams assistant deltas
+// between Page 1 and Page 2 (earlier pages are immutable on the same epoch & history seq).
+it("counterexample: multi-page readThread succeeds in one pass while active turn streams assistant deltas", async () => {
+  const { owner, client, methods, legacy } = await network(false);
+  const backend = new DesktopRemoteBackend(() => client, () => [], new FederationRpcEndpoint({
+    localInstanceId: "viewer", remoteInstanceId: "owner", sendEnvelope: legacy,
+  }));
+  const emit = (event: AgentEvent) => { for (const listener of owner.listeners) void listener(event); };
+  const stream = ownerCapabilities(owner.desktop.registry).transcripts.stream;
+  const activeTurn = { turnId: "active" };
+  Object.assign(owner.desktop.registry, {
+    getActiveTurnForThread: () => activeTurn,
+  });
+
+  // Two large turns (~140 KB each) so HistoryProjection splits them across 2 wire pages.
+  owner.entries.splice(
+    0,
+    owner.entries.length,
+    makeMessage("older-msg", "older", "a".repeat(140000), "assistant"),
+    makeMessage("active-msg", "active", "b".repeat(140000), "assistant"),
+  );
+  // Seed the thread feed on the active turn.
+  await backend.readThread({ ...thread, limit: 1 });
+  emit({ backend: "codex", notification: { method: "turn/started", params: { threadId: "t", turn: { id: "active" } } } });
+  methods.length = 0;
+
+  // Flush a burst of live assistant deltas between Page 1 and Page 2 of readNativeThread.
+  const origRead = client.history.read.bind(client.history);
+  let deltaIndex = 0;
+  const spy = vi.spyOn(client.history, "read").mockImplementation(async (...args) => {
+    if (args[0].beforeTurnId) {
+      for (let i = 0; i < 10; i++) {
+        emit({
+          backend: "codex",
+          notification: {
+            method: "item/agentMessage/delta",
+            params: { threadId: "t", turnId: "active", itemId: "stream-item", delta: `d${deltaIndex++}` },
+          },
+        });
+        stream.flush();
+      }
+    }
+    return origRead(...args);
+  });
+  const providerSpy = vi.spyOn(owner.desktop.registry, "readThread");
+  try {
+    const page = await backend.readThread({ ...thread, limit: 2 });
+    expect(deltaIndex).toBeGreaterThan(0);
+    expect(page.replay.entries.map(entry => entry.turn?.id)).toContain("older");
+    expect(page.replay.entries.map(entry => entry.turn?.id)).toContain("active");
+    // Exactly 2 wire pages (Page 1 + Page 2), zero ERR_CURSOR_EXPIRED retries.
+    expect(methods.filter(method => method === "thread.history")).toHaveLength(2);
+    // Page 2 reuses the owner's cached generation from Page 1 -> 1 provider read.
+    expect(providerSpy).toHaveBeenCalledOnce();
+  } finally {
+    spy.mockRestore();
+    providerSpy.mockRestore();
+  }
+});
+
+// Audit Scaling Probe: concurrent viewers coalescing on retry stay O(1) in provider reads.
+it("scaling: concurrent viewers during a live conflict coalesce retries to O(1) provider reads", async () => {
+  for (const viewers of [1, 4, 16]) {
+    const cursor = { epoch: 1n, seq: 1n };
+    const gate = Promise.withResolvers<void>();
+    const entries: AppServerThreadEntry[] = [makeMessage("m1", "active", "initial")];
+    let providerCalls = 0;
+    const host = createDesktopHistoryAdapter({
+      registry: {
+        getActiveTurnForThread: () => ({ turnId: "active" }) as never,
+        readThread: async () => {
+          const call = providerCalls++;
+          if (call === 0) {
+            await gate.promise;
+            entries[0] = makeMessage("m1", "active", "updated");
+            cursor.seq++;
+          }
+          return makePage(entries.slice());
+        },
+      },
+      cursor: () => cursor,
+      visible: () => true,
+    });
+    const viewer = host("viewer")!;
+    const reads = Array.from({ length: viewers }, () => viewer.capture(thread, signal, 20, { desktop: true }));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    gate.resolve();
+    const snapshots = await Promise.all(reads);
+    expect(snapshots).toHaveLength(viewers);
+    for (const snap of snapshots) {
+      expect(snap?.snapshot).toEqual({ epoch: 1n, seq: 2n });
+    }
+    // 1 initial shared attempt + 1 shared re-capture = 2 provider calls regardless of reader fanout.
+    expect(providerCalls).toBe(2);
+  }
+});
+
+// Audit DST Property: arbitrary interleavings of live deltas, turn completion,
+// and remote readThread under fc.scheduler never fail or drop subsequent turn deltas.
+it("dst: scheduled interleavings of streaming deltas, turn completion, and remote readThread preserve consistency", async () => {
+  const graph = await network(false);
+  const { owner, client, backend } = graph;
+  const emit = (event: AgentEvent) => { for (const listener of owner.listeners) void listener(event); };
+  const stream = ownerCapabilities(owner.desktop.registry).transcripts.stream;
+  const base = owner.entries.slice();
+  const baseRead = owner.desktop.registry.readThread.bind(owner.desktop.registry);
+  let activeTurn: { turnId: string } | undefined;
+  Object.assign(owner.desktop.registry, {
+    getActiveTurnForThread: () => activeTurn,
+  });
+
+  let run = 0;
+  await fc.assert(
+    fc.asyncProperty(fc.scheduler(), async scheduler => {
+      const id = ++run;
+      const t1 = `t1-${id}`;
+      const t2 = `t2-${id}`;
+      owner.entries.splice(0, owner.entries.length, ...base);
+      activeTurn = { turnId: t1 };
+      const readSpy = vi.spyOn(owner.desktop.registry, "readThread").mockImplementation(async req => {
+        const snapshotEntries = owner.entries.slice() as AppServerThreadEntry[];
+        await scheduler.schedule(Promise.resolve(), "provider.readThread");
+        return {
+          backend: req.backend ?? "codex",
+          threadId: req.threadId,
+          fetchedAt: 0,
+          replay: {
+            entries: snapshotEntries,
+            messages: [],
+            pagination: { supportsPagination: true, hasPreviousPage: false },
+          },
+        };
+      });
+
+      const received: { turnId: string; text: string }[] = [];
+      const failed = vi.fn();
+      const sub = client.subscribeThread(thread, event => {
+        for (const item of event.items) {
+          if (typeof item.content === "string") received.push({ turnId: event.turnId, text: item.content });
+        }
+      }, failed);
+
+      let done = false;
+      try {
+        // Open subscription before starting the concurrent race.
+        readSpy.mockImplementationOnce(baseRead);
+        await sub.resume();
+        await new Promise<void>(resolve => setImmediate(resolve));
+        emit({ backend: "codex", notification: { method: "turn/started", params: { threadId: "t", turn: { id: t1 } } } });
+
+        const outcome = Promise.all([
+          backend.readThread({ ...thread, limit: 20 }),
+          scheduler.schedule(Promise.resolve(), "stream-delta").then(async () => {
+            emit({ backend: "codex", notification: { method: "item/commandExecution/outputDelta", params: { threadId: "t", turnId: t1, itemId: "cmd", delta: "out" } } });
+            emit({ backend: "codex", notification: { method: "item/agentMessage/delta", params: { threadId: "t", turnId: t1, itemId: `m-${id}`, delta: "ok" } } });
+            stream.flush();
+            await scheduler.schedule(Promise.resolve(), "complete-turn");
+            owner.entries.push(makeMessage(`m-${id}`, t1, "ok", "assistant"));
+            activeTurn = undefined;
+            emit({ backend: "codex", notification: { method: "turn/completed", params: { threadId: "t", turnId: t1, turn: { id: t1, status: "completed", output: [{ type: "text", text: "ok" }] } } } });
+          }),
+        ]).finally(() => { done = true; });
+
+        await drainSchedulerUntil(scheduler, () => done);
+        const [readResult] = await outcome;
+        const entryIds = readResult.replay.entries.map(entry => entry.id);
+        expect(new Set(entryIds).size).toBe(entryIds.length);
+        expect(entryIds[0]).toBe("msg");
+
+        // Verify the feed is still healthy for the next turn t2.
+        received.length = 0;
+        activeTurn = { turnId: t2 };
+        emit({ backend: "codex", notification: { method: "turn/started", params: { threadId: "t", turn: { id: t2 } } } });
+        emit({ backend: "codex", notification: { method: "item/agentMessage/delta", params: { threadId: "t", turnId: t2, itemId: `m2-${id}`, delta: "next" } } });
+        stream.flush();
+        await new Promise<void>(resolve => setImmediate(resolve));
+        expect(failed).not.toHaveBeenCalled();
+        expect(received).toEqual([{ turnId: t2, text: "next" }]);
+      } finally {
+        sub.suspend();
+        readSpy.mockRestore();
+      }
+    }),
+    { numRuns: dstRunCount(5) },
   );
 });
 

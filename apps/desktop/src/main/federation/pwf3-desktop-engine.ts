@@ -230,6 +230,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   type Producer = ThreadFeed & {
     users: number;
     liveEdge?: { epoch: ReplayCursor["epoch"]; turnId: string; previous: string };
+    lastCut?: { cursor: ReplayCursor; history: ReplayCursor };
   };
   type Producers = { all: Map<string, Producer>; idle: Set<string> };
   const feeds = new Map<string, Producers>();
@@ -320,16 +321,29 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           if (link.signal.aborted || ingress(viewer) !== link || group.all.get(id) !== feed || !result
             || !visible(viewer, thread) || !isAppServerBackendKind(thread.backend)) return;
           if (feed.cursor().epoch !== snapshot.epoch) throw new CommandError(E.ERR_CURSOR_EXPIRED);
-          // A prior page cannot establish or advance a live baseline.
+          // A prior page cannot establish or advance a live baseline. Keep the
+          // latest live cut's cursor while only active-turn streaming deltas
+          // have moved feed.cursor().seq on the same epoch and history seq.
           if (selection?.beforeTurnId) {
-            const prior = { ...result, snapshot: feed.cursor() };
+            const liveCut = feed.lastCut
+              && feed.lastCut.cursor.epoch === feed.cursor().epoch
+              && feed.lastCut.history.epoch === result.snapshot.epoch
+              && feed.lastCut.history.seq === result.snapshot.seq
+              ? feed.lastCut.cursor : undefined;
+            const prior = { ...result, snapshot: liveCut ? { ...liveCut } : feed.cursor() };
             if (!edge || prior.indexOf(edge.turnId) >= 0) return prior;
             // A committed turn can precede its first provider row. Only
             // reuse the exact predecessor observed at that live cut.
             if (!prior.length || prior.at(prior.length - 1).turnId !== edge.previous) throw new CommandError(E.ERR_CURSOR_EXPIRED);
             return { ...prior, indexOf: id => id === edge.turnId ? prior.length : prior.indexOf(id) };
           }
-          const joined = feed.capture(result, active);
+          // Re-read the active turn after source.capture so a turn that ended
+          // while reading is never resurrected in the thread feed.
+          const currentActive = registry.getActiveTurnForThread?.({ backend: thread.backend, threadId: thread.threadId })?.turnId;
+          const joined = feed.capture(result, currentActive);
+          if (!selection?.gap) {
+            feed.lastCut = { cursor: { ...joined.snapshot }, history: { ...result.snapshot } };
+          }
           if (result.length && joined.length > result.length) {
             feed.liveEdge = { epoch: snapshot.epoch, turnId: joined.at(result.length).turnId,
               previous: result.at(result.length - 1).turnId };
@@ -3133,7 +3147,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
       if (before) seen.add(before);
       let bytes = 0;
       let firstPage = true;
-      let restartFullRead = false;
+      let restartFullRead: boolean;
       try {
         do {
           restartFullRead = false;
