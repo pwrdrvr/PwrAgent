@@ -1,5 +1,5 @@
 import fc from "fast-check";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { DirectoryLaunchpadOverlayState, NavigationDirectoryGitStatus, NavigationQueryPage, NavigationQueryRequest, NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
@@ -34,6 +34,7 @@ import {
 } from "../app-server/navigation-query-source";
 import { resetDesktopOverlayStoreForTests, setDesktopOverlayStoreForTests, type DesktopOwnerStorage } from "../storage/desktop-overlay-store";
 import { navigationInvalidationForLocalEvent, projectLocalEventForFederation } from "../federation/federation-runtime";
+import * as worktreeStore from "../git-info/worktree-store";
 import { dstRunCount } from "./helpers/dst-kit";
 
 const coverage = { state: "complete" as const };
@@ -854,6 +855,10 @@ function createRetentionHarness(options: {
   budgetBytes?: number;
   idleReleaseMs?: number;
 }) {
+  // Absolute fixture paths otherwise reach real Git metadata probes during
+  // verification. Their I/O can outlast any number of setImmediate turns.
+  const rootProbe = vi.spyOn(worktreeStore, "resolveWorktreeRepositoryDirectory").mockResolvedValue(undefined);
+  const separateProbe = vi.spyOn(worktreeStore, "readSeparateGitProjectCheckout").mockResolvedValue(undefined);
   const dirCount = options.directoryCount ?? 2;
   const pad = "x".repeat(options.titlePadding ?? 512);
   const rows: NavigationThreadSummary[] = Array.from({ length: options.threadCount }, (_, i) => ({
@@ -986,13 +991,22 @@ function createRetentionHarness(options: {
   const read = (backend: "all" | "codex" = "all", callerReason = "sidebar", viewerPins?: Parameters<typeof loadSidebarNavigationQueryIndex>[0]["viewerPins"]) =>
     loadSidebarNavigationQueryIndex({ registry, backend, callerReason, ...(viewerPins ? { viewerPins } : {}) });
 
-  const settleComplete = async (backend: "all" | "codex" = "all") => {
-    let index = await read(backend, "settle");
-    for (let i = 0; i < 20 && index.coverage?.state === "checking"; i++) {
+  // Coverage (even "complete") describes the last publication. A replacement
+  // can still be in flight, and real checking/degraded states can be current.
+  let scheduler: fc.Scheduler | undefined;
+  const ready = () => inspectLiveIndexRetentionForTests(registry).every((scope) => !scope.alive || scope.current);
+  const drain = async (steps: number) => {
+    for (let i = 0; i < steps && !ready(); i++) {
+      if (scheduler?.count()) await scheduler.waitOne();
       await new Promise<void>((resolve) => setImmediate(resolve));
-      index = await read(backend, "settle");
     }
-    return index;
+    expect(ready(), "live navigation reconciliation did not settle").toBe(true);
+  };
+  const settle = async (backend: "all" | "codex", viewerPins?: Parameters<typeof read>[2]) => {
+    const index = await read(backend, "settle", viewerPins);
+    if (ready()) return index;
+    await drain(20);
+    return read(backend, "settled", viewerPins);
   };
 
   return {
@@ -1011,13 +1025,52 @@ function createRetentionHarness(options: {
       version += 1;
       emit({ backend: "codex", notification: { method: "thread/name/updated", params: { threadId: rows[0]!.id, threadName: rows[0]!.title } } });
     },
-    read, settleComplete,
+    read, settle, drain,
+    scheduleProbes: (order: number[]) => {
+      const probes = fc.schedulerFor(order);
+      scheduler = probes;
+      rootProbe.mockImplementation((cwd) => probes.schedule(Promise.resolve(undefined), cwd));
+      return probes;
+    },
     close: () => {
+      rootProbe.mockRestore();
+      separateProbe.mockRestore();
       setLiveIndexRetentionForTests(undefined);
       resetDesktopOverlayStoreForTests();
     },
   };
 }
+
+it("waits for both project probes before treating the saved inventory as verified", async () => {
+  const h = createRetentionHarness({ threadCount: 8, budgetBytes: 3 * 1024 });
+  try {
+    const scheduler = h.scheduleProbes([2, 1]);
+    expect((await h.read()).coverage?.state).toBe("checking");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(scheduler.count()).toBe(2);
+    expect((await h.settle("all")).coverage?.state).toBe("complete");
+  } finally { h.close(); }
+});
+
+it("publishes the edited title when a refresh overtakes the edit during project verification", async () => {
+  const h = createRetentionHarness({ threadCount: 8, budgetBytes: 3 * 1024 });
+  try {
+    const baseline = await h.settle("all");
+    expect(baseline.coverage?.state).toBe("complete");
+    const originalTitle = h.rows[0]!.title;
+    const scheduler = h.scheduleProbes([2, 1, 4, 3]);
+    h.editRow(19);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(scheduler.count()).toBe(2);
+    h.setCoverage("complete");
+    const prior = await h.read();
+    expect(prior.coverage?.state).toBe("complete");
+    expect(prior.threads.find((row) => row.id === "t-0")?.title).toBe(originalTitle);
+    const settled = await h.settle("all");
+    expect(settled.coverage?.state).toBe("complete");
+    expect(settled.threads.find((row) => row.id === "t-0")?.title).toBe(h.rows[0]!.title);
+  } finally { h.close(); }
+});
 
 it("does not rebuild or emit repeated coverage notices for an unchanged inventory over the retention budget", async () => {
   const h = createRetentionHarness({ threadCount: 12, budgetBytes: 4 * 1024, idleReleaseMs: 60_000 });
@@ -1025,7 +1078,7 @@ it("does not rebuild or emit repeated coverage notices for an unchanged inventor
     // Cold start seeds and verifies once.
     const first = await h.read("all", "cold-start");
     expect(first.coverage?.state).toBe("checking");
-    const baseline = await h.settleComplete("all");
+    const baseline = await h.settle("all");
     expect(baseline.coverage?.state).toBe("complete");
     // Optional projection acceleration is shed before giving up live retention.
     expect(navigationQuerySnapshotAuxiliaryBytes(baseline)).toBe(0);
@@ -1052,7 +1105,7 @@ it("does not rebuild or emit repeated coverage notices for an unchanged inventor
 it("reclaims an idle over-budget live index and warm-rebuilds directly at complete without coverage notices", async () => {
   const h = createRetentionHarness({ threadCount: 12, budgetBytes: 4 * 1024, idleReleaseMs: 60_000 });
   try {
-    const baseline = await h.settleComplete("all");
+    const baseline = await h.settle("all");
     expect(baseline.coverage?.state).toBe("complete");
     const stateBeforeIdle = inspectLiveIndexRetentionForTests(h.registry);
     expect(stateBeforeIdle[0]?.retained).toBe(true);
@@ -1080,22 +1133,14 @@ it("reclaims an idle over-budget live index and warm-rebuilds directly at comple
 it("still reports genuine checking and degraded coverage after initial startup completes", async () => {
   const h = createRetentionHarness({ threadCount: 12, budgetBytes: 4 * 1024, idleReleaseMs: 60_000 });
   try {
-    expect((await h.settleComplete("all")).coverage?.state).toBe("complete");
+    expect((await h.settle("all")).coverage?.state).toBe("complete");
 
     h.setCoverage("degraded");
-    let degraded = await h.read("all", "degraded-check");
-    for (let i = 0; i < 20 && degraded.coverage?.state !== "degraded"; i++) {
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      degraded = await h.read("all", "degraded-read");
-    }
+    const degraded = await h.settle("all");
     expect(degraded.coverage?.state).toBe("degraded");
 
     h.setCoverage("checking");
-    let checking = await h.read("all", "checking-check");
-    for (let i = 0; i < 20 && checking.coverage?.state !== "checking"; i++) {
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      checking = await h.read("all", "checking-read");
-    }
+    const checking = await h.settle("all");
     expect(checking.coverage?.state).toBe("checking");
 
     // Even across an idle reclamation while genuinely checking, coverage stays checking.
@@ -1104,7 +1149,7 @@ it("still reports genuine checking and degraded coverage after initial startup c
     expect((await h.read("all", "checking-after-gc")).coverage?.state).toBe("checking");
 
     h.setCoverage("complete");
-    expect((await h.settleComplete("all")).coverage?.state).toBe("complete");
+    expect((await h.settle("all")).coverage?.state).toBe("complete");
   } finally { h.close(); }
 });
 
@@ -1122,11 +1167,7 @@ it("keeps a realistic multi-repo inventory with bulky gitStatus and viewer pins 
       appendsPins: true as const,
       prepare: async () => (index: NavigationQueryIndex) => appendViewerNavigationPins({ ...index, localInstanceId: "local" }, [pin]),
     };
-    let settled = await h.read("all", "cold-start", viewerPins);
-    for (let i = 0; i < 20 && settled.coverage?.state === "checking"; i++) {
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      settled = await h.read("all", "settle", viewerPins);
-    }
+    const settled = await h.settle("all", viewerPins);
     expect(settled.coverage?.state).toBe("complete");
     // Compacted gitStatus stripped branch/commit lists from the retained index.
     expect(settled.directories[0]?.gitStatus?.currentBranch).toBe("main");
@@ -1143,7 +1184,7 @@ it("keeps a realistic multi-repo inventory with bulky gitStatus and viewer pins 
 it("does not extend or resurrect an over-budget idle release lease on background events", async () => {
   const h = createRetentionHarness({ threadCount: 12, budgetBytes: 4 * 1024, idleReleaseMs: 60_000 });
   try {
-    const baseline = await h.settleComplete("all");
+    const baseline = await h.settle("all");
     expect(baseline.coverage?.state).toBe("complete");
     const initialDeadline = inspectLiveIndexRetentionForTests(h.registry)[0]?.idleReleaseAt;
     expect(initialDeadline).toBe(h.now() + 60_000);
@@ -1151,7 +1192,7 @@ it("does not extend or resurrect an over-budget idle release lease on background
     // Background event halfway through the idle window must NOT extend idleReleaseAt.
     h.advance(30_000);
     h.editRow(1);
-    for (let i = 0; i < 6; i++) await new Promise<void>((r) => setImmediate(r));
+    await h.drain(6);
     expect(inspectLiveIndexRetentionForTests(h.registry)[0]?.idleReleaseAt).toBe(initialDeadline);
 
     // Expire the idle lease past initialDeadline without GC yet.
@@ -1161,7 +1202,7 @@ it("does not extend or resurrect an over-budget idle release lease on background
 
     // A background event arriving before GC must NOT resurrect strong retention.
     h.editRow(2);
-    for (let i = 0; i < 6; i++) await new Promise<void>((r) => setImmediate(r));
+    await h.drain(6);
     expect(inspectLiveIndexRetentionForTests(h.registry)[0]).toMatchObject({ retained: false, alive: true });
     expect(inspectLiveIndexRetentionForTests(h.registry)[0]?.idleReleaseAt).toBeUndefined();
     expect(collectUnretainedLiveIndexesForTests(h.registry)).toBe(1);
@@ -1171,7 +1212,7 @@ it("does not extend or resurrect an over-budget idle release lease on background
 it("re-retains an idle-expired over-budget live index when an active read arrives before GC", async () => {
   const h = createRetentionHarness({ threadCount: 12, budgetBytes: 4 * 1024, idleReleaseMs: 60_000 });
   try {
-    expect((await h.settleComplete("all")).coverage?.state).toBe("complete");
+    expect((await h.settle("all")).coverage?.state).toBe("complete");
     const joinsAfterWarm = h.joins();
 
     // Idle lease expires, but V8 has not yet collected the WeakRef.
@@ -1220,7 +1261,7 @@ it("maintains retention bounds and genuine coverage across arbitrary read, GC, i
   await fc.assert(fc.asyncProperty(fc.array(commandArb, { minLength: 4, maxLength: 16, size: "max" }), async (commands) => {
     const h = createRetentionHarness({ threadCount: 8, budgetBytes, idleReleaseMs });
     try {
-      expect((await h.settleComplete("all")).coverage?.state).toBe("complete");
+      expect((await h.settle("all")).coverage?.state).toBe("complete");
       let expectedCoverage: "complete" | "checking" | "degraded" = "complete";
       let expectedTitle = h.rows[0]!.title;
       const lastReadAt = new Map<"all" | "codex", number>([["all", h.now()]]);
@@ -1280,7 +1321,7 @@ it("maintains retention bounds and genuine coverage across arbitrary read, GC, i
           h.editRow(cmd.value);
           expectedTitle = h.rows[0]!.title;
           // Let background drain publish so we verify background events never extend or resurrect idle leases.
-          for (let i = 0; i < 4; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+          await h.drain(4);
           assertRetentionBounds();
         } else {
           const scopeBefore = inspectLiveIndexRetentionForTests(h.registry).find((s) => s.backend === cmd.backend);
@@ -1289,14 +1330,7 @@ it("maintains retention bounds and genuine coverage across arbitrary read, GC, i
             && priorReadAt !== undefined && h.now() - priorReadAt < idleReleaseMs
             && expectedCoverage === "complete";
           const noticesBefore = h.coverageNotices.length;
-          let index = await h.read(cmd.backend, "model-read");
-          const matchesOracle = (candidate: NavigationQueryIndex) =>
-            candidate.coverage?.state === expectedCoverage
-            && (expectedCoverage !== "complete" || candidate.threads.find((row) => row.id === "t-0")?.title === expectedTitle);
-          for (let i = 0; i < 20 && !matchesOracle(index); i++) {
-            await new Promise<void>((resolve) => setImmediate(resolve));
-            index = await h.read(cmd.backend, "model-settle");
-          }
+          const index = await h.settle(cmd.backend);
           lastReadAt.set(cmd.backend, h.now());
           expect(index.coverage?.state).toBe(expectedCoverage);
           if (expectedCoverage === "complete") {

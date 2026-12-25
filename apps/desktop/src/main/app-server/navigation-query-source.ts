@@ -1913,18 +1913,24 @@ export function inspectLiveIndexRetentionForTests(registry: DesktopBackendRegist
   backend: AppServerBackendScope;
   retained: boolean;
   alive: boolean;
+  current: boolean;
   bytes: number;
   idleReleaseAt?: number;
 }> {
   const owner = liveOwners.get(registry);
   if (!owner) return [];
-  return [...owner.scopes.entries()].map(([backend, scope]) => ({
-    backend,
-    retained: Boolean(scope.live),
-    alive: Boolean(scope.reference.deref()),
-    bytes: scope.bytes,
-    ...(scope.overBudgetDeadlineAt !== undefined ? { idleReleaseAt: scope.overBudgetDeadlineAt } : {}),
-  }));
+  return [...owner.scopes.entries()].map(([backend, scope]) => {
+    const live = scope.reference.deref();
+    const published = live?.readPublished();
+    return {
+      backend,
+      retained: Boolean(scope.live),
+      alive: Boolean(live),
+      current: Boolean(published && live?.isCurrent(published)),
+      bytes: scope.bytes,
+      ...(scope.overBudgetDeadlineAt !== undefined ? { idleReleaseAt: scope.overBudgetDeadlineAt } : {}),
+    };
+  });
 }
 
 // A single oversized inventory can finish serving its readers and background
