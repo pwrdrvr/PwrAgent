@@ -34,6 +34,7 @@ import {
 } from "../app-server/navigation-query-source";
 import { resetDesktopOverlayStoreForTests, setDesktopOverlayStoreForTests, type DesktopOwnerStorage } from "../storage/desktop-overlay-store";
 import { navigationInvalidationForLocalEvent, projectLocalEventForFederation } from "../federation/federation-runtime";
+import { listingDiagnostics } from "../diagnostics/listing-diagnostics";
 import * as worktreeStore from "../git-info/worktree-store";
 import { dstRunCount } from "./helpers/dst-kit";
 
@@ -857,6 +858,7 @@ function createRetentionHarness(options: {
 }) {
   // Absolute fixture paths otherwise reach real Git metadata probes during
   // verification. Their I/O can outlast any number of setImmediate turns.
+  listingDiagnostics.setEnabled(true, "replay");
   const rootProbe = vi.spyOn(worktreeStore, "resolveWorktreeRepositoryDirectory").mockResolvedValue(undefined);
   const separateProbe = vi.spyOn(worktreeStore, "readSeparateGitProjectCheckout").mockResolvedValue(undefined);
   const dirCount = options.directoryCount ?? 2;
@@ -1033,6 +1035,7 @@ function createRetentionHarness(options: {
       return probes;
     },
     close: () => {
+      listingDiagnostics.setEnabled(false, "replay");
       rootProbe.mockRestore();
       separateProbe.mockRestore();
       setLiveIndexRetentionForTests(undefined);
@@ -1083,6 +1086,7 @@ it("does not rebuild or emit repeated coverage notices for an unchanged inventor
     // Optional projection acceleration is shed before giving up live retention.
     expect(navigationQuerySnapshotAuxiliaryBytes(baseline)).toBe(0);
 
+    expect(h.coverageNotices).toHaveLength(1);
     const joinsAfterWarm = h.joins();
     const listCallsAfterWarm = h.listCalls();
     h.coverageNotices.length = 0;
@@ -1127,6 +1131,22 @@ it("reclaims an idle over-budget live index and warm-rebuilds directly at comple
     expect(h.joins()).toBe(joinsBeforeRebuild + 1);
     expect(h.listCalls()).toBe(listsBeforeRebuild + 1);
     expect(h.coverageNotices).toHaveLength(0);
+  } finally { h.close(); }
+});
+
+it("announces the return from checking to complete once across warm reads", async () => {
+  const h = createRetentionHarness({ threadCount: 8, budgetBytes: 3 * 1024 });
+  try {
+    expect((await h.settle("all")).coverage?.state).toBe("complete");
+    h.coverageNotices.length = 0;
+    h.setCoverage("checking");
+    expect((await h.settle("all")).coverage?.state).toBe("checking");
+    expect(h.coverageNotices).toHaveLength(1);
+    h.setCoverage("complete");
+    expect((await h.settle("all")).coverage?.state).toBe("complete");
+    expect(h.coverageNotices).toHaveLength(2);
+    expect((await h.settle("all")).coverage?.state).toBe("complete");
+    expect(h.coverageNotices).toHaveLength(2);
   } finally { h.close(); }
 });
 
@@ -1315,8 +1335,14 @@ it("maintains retention bounds and genuine coverage across arbitrary read, GC, i
           }
           assertRetentionBounds();
         } else if (cmd.kind === "setCoverage") {
-          expectedCoverage = cmd.state;
+          // Count real transitions separately from notices caused by a warm read.
+          const liveScopes = inspectLiveIndexRetentionForTests(h.registry).filter((scope) => scope.alive);
+          const noticesBefore = h.coverageNotices.length;
           h.setCoverage(cmd.state);
+          await h.drain(4);
+          expect(h.coverageNotices.length - noticesBefore).toBe(cmd.state === expectedCoverage ? 0 : liveScopes.length);
+          expectedCoverage = cmd.state;
+          assertRetentionBounds();
         } else if (cmd.kind === "editRow") {
           h.editRow(cmd.value);
           expectedTitle = h.rows[0]!.title;
