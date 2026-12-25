@@ -93,6 +93,15 @@ export function hasTransientResult(tag: Receipt["tag"]) {
 
 type Command = Dispatch | Lookup;
 const staleDispatchMs = 5n * 60_000n;
+
+/**
+ * The owner's work ended without an outcome, so no later read can add one. An
+ * uncertain receipt that only went stale can still be completed by its work.
+ */
+export function endedUncertain({ state, acceptedAtMs, updatedAtMs }: Pick<Receipt, "state" | "acceptedAtMs" | "updatedAtMs">) {
+  return state === "uncertain" && updatedAtMs - acceptedAtMs < staleDispatchMs;
+}
+
 type Run = (work: CommandWork, request: Dispatch) => Promise<CommandProgress>;
 
 /** Local fields a finished command's result carried that the wire has no key for. */

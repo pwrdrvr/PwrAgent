@@ -414,6 +414,54 @@ it("reports an uncertain long command if the deadline expires during receipt bac
   }
 });
 
+// Found by a model of remote access changes: a lost reply made the caller poll
+// a finished receipt for the full ten minutes that long work is allowed.
+it.each([
+  { work: "that failed", lateMs: 0, fails: true, state: "uncertain" },
+  { work: "that is still running past the stale limit", lateMs: 6 * 60_000, fails: false, state: "completed" },
+])("follows long work $work after its reply is lost", async ({ lateMs, fails, state }) => {
+  const read = Promise.withResolvers<void>();
+  let recovering = false;
+  const graph = await network(true, false, undefined, (to, from, frame) => {
+    if (recovering && to === "viewer" && from === "backup" && frame.lane === 2 && frame.frameType === 2) {
+      setImmediate(read.resolve);
+    }
+  });
+  const { owner, backend, first, last } = graph;
+  const next = await graph.alternate("backup");
+  const started = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const registry = owner.desktop.registry;
+  const start = vi.spyOn(registry, "startThread").mockImplementationOnce(async () => {
+    started.resolve();
+    await finish.promise;
+    if (fails) throw new Error("Backend failed");
+    return { backend: "codex", threadId: "created", executionMode: "default" };
+  });
+  const caller = new AbortController();
+  const pending = backend.dispatchDesktop({ tag: "thread.create", target: { owner: "owner" },
+    requestId, createdAtMs: BigInt(Date.now()), typedInput: { backend: "codex" } }, caller.signal);
+  const now = Date.now;
+  const clock = vi.spyOn(Date, "now");
+  try {
+    await started.promise;
+    recovering = true;
+    clock.mockImplementation(() => now() + lateMs);
+    next.select();
+    first.disconnect();
+    last.disconnect();
+    await read.promise;
+    finish.resolve();
+    const stuck = setTimeout(() => caller.abort(), 3_000);
+    await expect(pending).resolves.toMatchObject({ state });
+    clearTimeout(stuck);
+    expect(start).toHaveBeenCalledOnce();
+  } finally {
+    clock.mockRestore();
+    finish.resolve();
+  }
+});
+
 it.each(["file", "rename"])("looks up the committed %s when the live route changes before disconnect", async kind => {
   const graph = await network(true);
   const { first, last, backend, viewer, methods, submitTurn, renameThread, legacy } = graph;

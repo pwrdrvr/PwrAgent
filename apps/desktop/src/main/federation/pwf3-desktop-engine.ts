@@ -25,7 +25,7 @@ import type { QueryResult } from "../app-server/pwf3-domain-dispatch";
 import { FederationServices } from "./federation-services";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
-import { CommandError, commandHash, type CommandReceiptStore } from "@pwragent/owner-core/pwf3-command-receipts";
+import { CommandError, commandHash, endedUncertain, type CommandReceiptStore } from "@pwragent/owner-core/pwf3-command-receipts";
 import { canonicalizeNavigationPath } from "@pwragent/shared/directory-navigation";
 import { canonicalDurableSteerRequest, canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
 import {
@@ -1717,7 +1717,7 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
         // The owner can still be starting it. Calling that a failure invites
         // the operator to send the same message twice.
         const running = state === "dispatching" || (state === "accepted" && !value && !queueEntryId);
-        if (long ? state === "completed" || value : !running) return found.value;
+        if (long ? state === "completed" || value || endedUncertain(found.value) : !running) return found.value;
         admitted = true;
         // A running receipt is not a final answer. Follow it only when the
         // reply was lost. Otherwise the owner has already stopped answering.
