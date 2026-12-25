@@ -487,6 +487,19 @@ function registryReads(registry: Registry, { admissionState: admission, listProv
   };
 }
 
+function truncateUtf8(value: string, maxBytes: number): string {
+  if (Buffer.byteLength(value, "utf8") <= maxBytes) return value;
+  let bytes = 0;
+  let end = 0;
+  for (const ch of value) {
+    const size = Buffer.byteLength(ch, "utf8");
+    if (bytes + size > maxBytes) break;
+    bytes += size;
+    end += ch.length;
+  }
+  return value.slice(0, end);
+}
+
 // One owner-local subscription while work is outstanding. Install before
 // submission because even a terminal event can precede the admission ACK.
 function queueProgress(registry: Registry, update: DomainDispatcher["receipts"]["update"]) {
@@ -494,6 +507,7 @@ function queueProgress(registry: Registry, update: DomainDispatcher["receipts"][
     work: CommandWork;
     thread: ThreadKey;
     queuedCommand: boolean;
+    includeRefusalReason: boolean;
     observed: boolean;
     startedTurnId: string | undefined;
     timer: NodeJS.Timeout;
@@ -508,15 +522,20 @@ function queueProgress(registry: Registry, update: DomainDispatcher["receipts"][
     }
   }
   return async <T extends { status: string }>(work: CommandWork, thread: ThreadKey, queuedCommand: boolean,
-    submit: () => Promise<T>) => {
+    submit: () => Promise<T>, includeRefusalReason = false) => {
     unsubscribe ??= registry.onEvent(({ backend, federationTarget, notification }) => {
       if (federationTarget || notification.method !== "thread/turnQueue/updated") return;
-      const { queueEntryId, threadId, status, turnId, terminalStatus } = notification.params;
+      const { queueEntryId, threadId, status, turnId, terminalStatus, errorMessage } = notification.params;
       if (typeof queueEntryId !== "string") return;
       const item = pending.get(queueEntryId);
       if (!item || backend !== item.thread.backend || threadId !== item.thread.threadId) return;
       item.observed = true;
-      const result = item.queuedCommand ? { queueEntryId } : turnId ? { turnId } : undefined;
+      const refusalReason = status === "cancelled" && item.includeRefusalReason
+        && typeof errorMessage === "string" && errorMessage.trim().length > 0
+        ? truncateUtf8(errorMessage, 1024) : undefined;
+      const result = item.queuedCommand ? { queueEntryId }
+        : turnId ? { turnId }
+        : refusalReason ? { refusalReason } : undefined;
       try {
         if (status === "started" && turnId) {
           item.startedTurnId = turnId;
@@ -542,7 +561,7 @@ function queueProgress(registry: Registry, update: DomainDispatcher["receipts"][
       }
     });
     const timer = setTimeout(() => forget(work.workId), DURABLE_TURN_REQUEST_RETENTION_MS).unref();
-    const item = { work, thread, queuedCommand, observed: false, startedTurnId: undefined, timer };
+    const item = { work, thread, queuedCommand, includeRefusalReason, observed: false, startedTurnId: undefined, timer };
     pending.set(work.workId, item);
     try {
       const result = await submit();
@@ -749,7 +768,7 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
       }
       const { result, progress } = await track(work, target, false, () => run(() => registry.submitTurn({
         ...settings, ...target, messageOrigin, input: items, origin: message.boundedStart ? "manual" : origin, queueEntryId: work.workId,
-      }, turnInputSource)));
+      }, turnInputSource)), thread.refusalReason === true);
       accepted(result.status === "queued" ? progress.startedTurnId : result.turnId);
       return result.status === "queued" ? { state: "accepted" }
         : { state: "dispatched", result: { turnId: result.turnId } };
@@ -1102,6 +1121,9 @@ function check(options: DesktopDomainOptions, context: OwnerContext, request: Re
     && (context.callerNamespace || !caps.includes("thread_navigation") || !(context.grants & 1n))) deny();
   // A contact's input needs the same grant as any other messaging control.
   if ("typedInput" in request && "messagingOrigin" in request.typedInput && request.typedInput.messagingOrigin
+    && (context.callerNamespace || !caps.includes("messaging_route")
+      || !(context.grants & Pwf3GrantScope.SCOPE_MESSAGING_MANAGE))) deny();
+  if (request.tag === "turn.start" && request.target.refusalReason
     && (context.callerNamespace || !caps.includes("messaging_route")
       || !(context.grants & Pwf3GrantScope.SCOPE_MESSAGING_MANAGE))) deny();
   if ("typedInput" in request && attributedOrigin(request.typedInput)?.causalMessagingSource

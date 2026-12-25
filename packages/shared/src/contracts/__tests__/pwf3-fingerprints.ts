@@ -54,6 +54,9 @@ export function fingerprints(operations: readonly Operation[], portable = false)
         && value.variants[1].fields?.[0]?.name === "dependencyMutation") return value.variants[0];
       if (key === "command.dispatch/turn.control" && value?.kind === "union" && value.variants.length === 2
         && value.variants[1].fields?.[0]?.name === "operation") return value.variants[0];
+      if ((key === "command.dispatch/turn.start" || key === "command.receipt/turn.start" || key === "events.subscribe/command")
+        && value?.kind === "union" && value.variants.length === 2
+        && value.variants[1].fields?.[0]?.name === "refusalReason") return value.variants[0];
       if (name !== "fields") return value;
       return value.filter((field: { name: string; key: number; optional: boolean }) =>
         !field.optional || !suffixes.includes(field.name + "/" + field.key));
@@ -79,11 +82,11 @@ const optionalSuffixes = new Map([
   ["collection.read/6", ["inspect/4", "inspection/10"]],
   ["collection.read/13", ["desktop/6"]],
   ["directory", ["desktop/6"]],
-  ["command.dispatch/turn.start", ["durableFiles/4", "durableFiles/22", "connectImages/23", "messagingOrigin/24", "causalMessagingSource/4", "causalMessagingAmbiguous/5"]],
+  ["command.dispatch/turn.start", ["durableFiles/4", "refusalReason/5", "durableFiles/22", "connectImages/23", "messagingOrigin/24", "causalMessagingSource/4", "causalMessagingAmbiguous/5"]],
   ["command.dispatch/turn.steer", ["messagingOrigin/9", "causalMessagingSource/4", "causalMessagingAmbiguous/5"]],
   ["command.dispatch/turn.queue", ["causalMessagingSource/4", "causalMessagingAmbiguous/5"]],
   ["command.dispatch/queue.edit", ["causalMessagingSource/4", "causalMessagingAmbiguous/5"]],
-  ["command.receipt/turn.start", ["durableFiles/4"]],
+  ["command.receipt/turn.start", ["durableFiles/4", "refusalReason/5"]],
   ["domain.read/git.status", ["directoryRefresh/2"]],
   ["domain.read/git.pullRequests", ["refreshIntent/4", "pullRefresh/3"]],
   ["domain.read/git.workingState", ["refreshTrigger/4", "scheduled/3"]],
@@ -316,7 +319,7 @@ const optionalSuffixes = new Map([
   ["command.receipt/outpost.modelSync", ["sync/2"]],
   ["command.dispatch/outpost.update", ["details/2", "installation/2"]],
   ["command.receipt/outpost.update", ["installation/2"]],
-  ["events.subscribe/command", ["assignedRole/2", "dependencyReply/2", "durableFiles/4", "reply/2", "sync/2", "installation/2", "placementResult/2",
+  ["events.subscribe/command", ["assignedRole/2", "dependencyReply/2", "durableFiles/4", "refusalReason/5", "reply/2", "sync/2", "installation/2", "placementResult/2",
     "reviewResult/2", "recoveryResult/2", "compactResult/2", "rewindResult/2", "undoneAt/2", "designationResult/2", "memoryVersion/2", "mcpSelection/2", "toolReply/2", "queueResult/2", "dispatched/2", "configured/2",
     "trustResult/2", "assignments/2", "entries/2", "intakeResult/2",
     "controlResult/2", "stoppedAt/2", "dismissedCount/2", "modeResult/2", "queuedMode/2",

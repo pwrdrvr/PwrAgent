@@ -1,3 +1,4 @@
+import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { OwnerEvent } from "@pwragent/shared/contracts/pwf3-registry";
 import { ForgeReadError, validateForgeReadArgs } from "../pr-status/forge-tool-contract";
 import { dependency, dependencyMetadata, dependencyMutation, dependencySelection } from "@pwragent/shared/contracts/pwf3-dependencies";
@@ -69,6 +70,7 @@ import {
   createDesktopResourceAdapter, desktopFilePush, desktopHistoryMedia, desktopMessagingAttachment, desktopThreadFileInput,
   desktopTransfers, desktopTurnInput,
 } from "./pwf3-desktop-resource-adapter";
+import { createContactQueueTracker, type ContactQueueWatchClient } from "./pwf3-contact-queue-outcomes";
 import { gatewayOffer, nativeScopes } from "./pwf3-production-policy";
 import { START_TURN_TIMEOUT_MS } from "./start-turn-timeout";
 
@@ -85,6 +87,7 @@ type DesktopHost = Omit<Host, "domain" | "nativeScopes" | "historySearch" | "res
   routing: NonNullable<Host["routing"]>;
   permissions(): FederationReceiverPermissions & ReturnType<Host["permissions"]>;
   exited?(peer: string, event: FederationPtyExitParams): void;
+  queueOutcome?(event: AgentEvent): void;
   routedThreadsVersion?(peer: string): number | undefined;
   draining?(): boolean;
   allowPeerAdmin?: (viewer: string, target: string) => boolean;
@@ -996,6 +999,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     session.signal.addEventListener("abort", () => {
       if (links.get(peer)?.session === session) links.delete(peer);
     }, { once: true });
+    queueMicrotask(() => contactQueues.resume(peer));
   }
   const ready = carrier.ready!.bind(carrier);
   const adapt = carrier.adaptClient!.bind(carrier);
@@ -1088,7 +1092,9 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         case "research": return caps.includes("thread_research");
         case "command": return target.scope.owner === owner && caps.length > 0
           && (target.scope.tag !== "turn.start" || !target.scope.target.durableFiles
-            || (caps.includes("durable_turn_requests_v1") && caps.includes("turn_control") && caps.includes("turn_input_blobs")));
+            || (caps.includes("durable_turn_requests_v1") && caps.includes("turn_control") && caps.includes("turn_input_blobs")))
+          && (target.scope.tag !== "turn.start" || !target.scope.target.refusalReason
+            || (caps.includes("messaging_route") && caps.includes("turn_control")));
         case "operator":
         case "notifications":
           return caps.includes(target.topic === "operator" ? "operator_requests" : "agent_notifications")
@@ -1148,8 +1154,16 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   };
 
   const pending = new Map<string, { peer: string; link: Session; read: ReturnType<Backend["readThread"]> }>();
-  return {
+  const contactQueues = createContactQueueTracker({
+    client: peer => engine.client(peer),
+    nextHop: peer => routing.next(peer),
+    emit: event => host.queueOutcome?.(event),
+  });
+  const engine = {
     ...app, publisher,
+    resumeContactQueues(peer?: string) {
+      contactQueues.resume(peer);
+    },
     // Only a direct peer can speak for its own containment or the role
     // it assigns this host. Neither claim can set our receive grants.
     peerRoles(peer: string) {
@@ -1400,9 +1414,10 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         finally {
           if (pending.get(id) === entry) pending.delete(id);
         }
-      }, refusesUnchanged);
+      }, refusesUnchanged, (receipt, client) => contactQueues.watch(peer, receipt, client));
     },
     dispose() {
+      contactQueues.dispose();
       for (const watch of exitWatches.values()) watch.suspend();
       exitWatches.clear();
       viewerTerminals.clear();
@@ -1419,6 +1434,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       app.dispose();
     },
   };
+  return engine;
 }
 
 type ThreadRead = ReturnType<Backend["readThread"]>;
@@ -1445,7 +1461,7 @@ async function acrossRoutes<R, T>(first: R, route: () => R | undefined, signal: 
   return result;
 }
 
-function desktopClient(app: Application, peer: string, localInstanceId: string, digests: SubmissionDigests, threadsVersion: number, hasScope: (scope: bigint) => boolean, sessionSignal: AbortSignal | undefined, fileSession: ((phase?: "staging" | "delivery") => Session) | undefined, shareRead: ShareRead, refusesUnchanged: Map<string, string>) {
+function desktopClient(app: Application, peer: string, localInstanceId: string, digests: SubmissionDigests, threadsVersion: number, hasScope: (scope: bigint) => boolean, sessionSignal: AbortSignal | undefined, fileSession: ((phase?: "staging" | "delivery") => Session) | undefined, shareRead: ShareRead, refusesUnchanged: Map<string, string>, watchContactQueue?: (receipt: Extract<Receipt, { tag: "turn.start" }>, client: ContactQueueWatchClient) => void) {
   const domains = () => app.domain(peer);
   const histories = () => app.history(peer);
   const readers = () => app.navigation(peer) ?? app.reader(peer);
@@ -1486,6 +1502,9 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
   }
   return {
     assertAccessSupported, peer, localInstanceId, sessionSignal, domain, history, desktopHistory: threadsVersion >= 4, threadsVersion, hasScope, navigation, transfers, shareRead, digests, fileSession, resources: app.resources, subscriptions: app.subscriptions,
+    watchContactQueue(receipt: Extract<Receipt, { tag: "turn.start" }>) {
+      watchContactQueue?.(receipt, this);
+    },
     read,
     async dispatch(command: DesktopCommand, signal?: AbortSignal) {
       return this.command({ ...command, owner: peer, payloadHash: new Uint8Array(32) }, signal);
@@ -2431,7 +2450,7 @@ function durableReceipt(receipt: TurnReceipt, hash: string): DurableTurnReceipt 
     acceptedAt: Number(receipt.acceptedAtMs), updatedAt: Number(receipt.updatedAtMs),
     expiresAt: Number(receipt.expiresAtMs), state: receipt.state, outcome: receipt.outcome,
   };
-  const turnId = receipt.result?.turnId;
+  const turnId = receipt.result && "turnId" in receipt.result ? receipt.result.turnId : undefined;
   if (receipt.tag === "turn.steer") {
     return { ...base, operation: "steerTurn", result: turnId ? {
       ok: true, disposition: "steered", requestId: base.id, backend, threadId, turnId,
@@ -3041,7 +3060,10 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const sender = this.localId?.();
     const staged = await prepareDesktopTurnInput(request.input.map(item =>
       sender && item.type === "text" ? { ...item, text: qualifyThreadUrlsInText(item.text, sender) } : item), this.roots(), signal);
-    const target = identity(request);
+    const target = {
+      ...identity(request),
+      ...(expectedTurnId === undefined && messagingOrigin && client.threadsVersion >= 9 && { refusalReason: true as const }),
+    };
     const base = { ...admission(client, requestId), target };
     const command: Dispatch = expectedTurnId === undefined
       ? { ...base, tag: "turn.start", typedInput: { ...composerSettings(client, replyTurn(request as Input<"startTurn">)), input: staged.input, queuePolicy: "queue", ...contact } }
@@ -3150,13 +3172,22 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const result = await this.submitInput(client, request, request.queueEntryId).catch((error: unknown) => {
       throw contact ? contactRefusal(error, true) : error;
     });
+    if (contact && result.tag === "turn.start" && result.outcome === "cancelled"
+      && result.result && "refusalReason" in result.result) {
+      throw new Error(result.result.refusalReason);
+    }
     if (contact && result.outcome === "failed") {
       throw new Error("The machine that owns this thread refused the message. Check the thread's access there, then send the message again.");
     }
+    const turnId = result.tag === "turn.start" && result.result && "turnId" in result.result
+      ? result.result.turnId : undefined;
     if (result.tag !== "turn.start" || result.outcome === "failed" || result.outcome === "cancelled"
-      || (!result.result && !(result.state === "accepted" && result.queueEntryId))) throw new Error("Turn submission was not confirmed.");
-    return { backend: request.backend, threadId: request.threadId, turnId: result.result?.turnId ?? "",
-      queueStatus: result.result ? "started" : "queued", queueEntryId: result.queueEntryId };
+      || (!turnId && !(result.state === "accepted" && result.queueEntryId))) throw new Error("Turn submission was not confirmed.");
+    if (contact && !turnId && result.state === "accepted" && result.queueEntryId && result.target.refusalReason) {
+      client.watchContactQueue(result);
+    }
+    return { backend: request.backend, threadId: request.threadId, turnId: turnId ?? "",
+      queueStatus: turnId ? "started" : "queued", queueEntryId: result.queueEntryId };
   }
 
   override async steerTurn(request: Input<"steerTurn"> & { messageOrigin?: AppServerThreadMessageOrigin }): ReturnType<Backend["steerTurn"]> {

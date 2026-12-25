@@ -7264,6 +7264,9 @@ export class DesktopFederationRuntime {
             allowPeerAdmin: (peer, target) => target !== peer && this.nativeAdmins().has(peer)
               && this.peerRole(peer) === "full",
             executionModes: () => getOwnerHostServices().runtimePolicy?.executionModes,
+            queueOutcome: event => {
+              this.publishReceivedBackendEvent(event, false);
+            },
             desktop: {
               durableTurns: this.durableTurnRequestService(),
               registry: getDesktopBackendRegistry(),
@@ -11435,6 +11438,7 @@ export class DesktopFederationRuntime {
     const replay = this.subscriptionsForReplay(changed);
     for (const peerId of changed) {
       this.application?.recoverPeerTerminals?.(peerId);
+      this.application?.resumeContactQueues?.(peerId);
       const subscription = replay.get(peerId);
       if (subscription) this.sendDesiredEventSubscription(peerId, subscription);
     }
