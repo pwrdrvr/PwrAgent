@@ -137,6 +137,7 @@ type Observation = {
   lookups: IndexLookups;
   scoped: WeakMap<NavigationThreadSummary, Map<Id, Projection>>;
   externalKeys: WeakMap<NavigationThreadSummary, Map<Id, symbol>>;
+  fullGitStatusByKey?: Map<string, NavigationDirectoryGitStatus | undefined>;
 };
 // Only raw lookup tables are intrinsic to the immutable index. A caller
 // must still acquire that exact index through its authorized inventory.
@@ -144,7 +145,6 @@ type IndexLookups = {
   positions?: Map<string, number>;
   roots?: Map<number, string>;
   byPath?: Map<string | undefined, NavigationDirectorySummary>;
-  fullGitStatusByKey?: Map<string, NavigationDirectoryGitStatus | undefined>;
 };
 const indexLookups = new WeakMap<NavigationQueryIndex, IndexLookups>();
 const observations = new WeakMap<AuthorizedInventory, WeakMap<NavigationQueryIndex, Observation>>();
@@ -180,7 +180,7 @@ function resolveDirectoryGitStatus(
 ): NavigationDirectoryGitStatus | undefined {
   if (!directory?.gitStatus) return undefined;
   if (!owner.directoryGitStatus) return directory.gitStatus;
-  const cache = observation.lookups.fullGitStatusByKey ??= new Map();
+  const cache = observation.fullGitStatusByKey ??= new Map();
   if (cache.has(directory.key)) return cache.get(directory.key) ?? directory.gitStatus;
   const full = owner.directoryGitStatus(directory.key);
   cache.set(directory.key, full);

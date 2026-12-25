@@ -664,3 +664,36 @@ it("serves full PWF3 workspace branches and commits via directoryGitStatus when 
     p.close();
   }
 });
+
+it("isolates directoryGitStatus caches per AuthorizedInventory sharing the same NavigationQueryIndex", async () => {
+  const compacted = compactNavigationDirectoryGitStatus({ currentBranch: "main", branches: ["main"] });
+  const sharedIndex = {
+    threads: [{ id: "t", source: "codex", title: "T", inbox: { inInbox: false }, linkedDirectories: [{ id: "d", path: "/repo" }] }],
+    directories: [{ key: "d", label: "repo", path: "/repo", gitStatus: compacted }],
+  } as unknown as NavigationQueryIndex;
+  const ownerA = new LiveCollections({
+    index: async () => sharedIndex,
+    directoryGitStatus: () => ({ currentBranch: "main", branches: ["alpha"] }),
+    peers: () => [],
+    todos: async () => [],
+    dependencies: async () => [],
+  });
+  const ownerB = new LiveCollections({
+    index: async () => sharedIndex,
+    directoryGitStatus: () => ({ currentBranch: "main", branches: ["beta", "gamma"] }),
+    peers: () => [],
+    todos: async () => [],
+    dependencies: async () => [],
+  });
+  const pairA = await pair(undefined, 8191n, ownerA);
+  const pairB = await pair(undefined, 8191n, ownerB);
+  try {
+    const resA = await pairA.read({ collection_id: Id.WORKSPACE_BRANCHES, scope_params: tuple("d") });
+    const resB = await pairB.read({ collection_id: Id.WORKSPACE_BRANCHES, scope_params: tuple("d") });
+    expect(resA.ok && resA.value.kind === "Page" ? resA.value.items.length : -1).toBe(1);
+    expect(resB.ok && resB.value.kind === "Page" ? resB.value.items.length : -1).toBe(2);
+  } finally {
+    pairA.close();
+    pairB.close();
+  }
+});

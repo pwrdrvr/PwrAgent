@@ -28,6 +28,7 @@ import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import {
   collectUnretainedLiveIndexesForTests,
   inspectLiveIndexRetentionForTests,
+  loadLocalNavigationQueryIndex,
   loadSidebarNavigationQueryIndex,
   setLiveIndexRetentionForTests,
 } from "../app-server/navigation-query-source";
@@ -533,7 +534,117 @@ it("rejects a changed-directory list that could be partial", () => {
   }
 });
 
-it("matches full rejoin latestUpdatedAt after incremental unread toggle on a collapsed workspace without timestamps", async () => {
+it("falls back to broad refresh when directory activity overflows even alongside a valid Git or row change", async () => {
+  for (const includeRowChange of [false, true]) {
+    const dirCount = 102;
+    const threads = new Map<string, NavigationThreadSummary>();
+    const launchpads: Record<string, DirectoryLaunchpadOverlayState> = {};
+    const git = new Map<string, NavigationDirectoryGitStatus>();
+    for (let d = 0; d < dirCount; d++) {
+      const directoryKey = `directory:/fixture/${d}`;
+      launchpads[directoryKey] = {
+        directoryKey, directoryKind: "directory", directoryLabel: `Project ${d}`, directoryPath: `/fixture/${d}`,
+        backend: "codex", executionMode: "default", workMode: "local", prompt: "", registeredAt: 1, createdAt: 1, updatedAt: 1,
+      };
+      threads.set(`t-${d}`, {
+        id: `t-${d}`, source: "codex", title: `Thread ${d}`, titleSource: "explicit",
+        createdAt: 1, updatedAt: 10, threadStatus: "idle", inbox: { inInbox: false },
+        linkedDirectories: [{ id: String(d), label: `Project ${d}`, kind: "local", path: `/fixture/${d}` }],
+      });
+    }
+    git.set("directory:/fixture/0", { currentBranch: "main" });
+    let version = 0;
+    const events: AgentEvent[] = [];
+    const reads: string[] = [];
+    let refreshed: Promise<void> | undefined;
+    const store = new NavigationQueryStore();
+    const demand = new Map<string, NavigationQueryRequest>([
+      ["directory-index", { protocol: 2, consumer: "main-sidebar", inventory: "owner", query: { kind: "directory-index" } }],
+      ["dir-0", { protocol: 2, consumer: "main-sidebar", inventory: "owner", query: { kind: "directory", directoryKey: "directory:/fixture/0", roots: "unpinned" } }],
+      ["dir-100", { protocol: 2, consumer: "main-sidebar", inventory: "owner", query: { kind: "directory", directoryKey: "directory:/fixture/100", roots: "unpinned" } }],
+      ["attention", { protocol: 2, consumer: "main-sidebar", inventory: "owner", query: { kind: "lens", lens: "attention" } }],
+    ]);
+    const names = new Map([...demand].map(([id, request]) => [JSON.stringify(request.query), id]));
+    const build = () => {
+      const rows = structuredClone([...threads.values()]);
+      return {
+        threads: rows,
+        coverage,
+        directories: buildDirectorySummaries({ threads: rows, launchpadsByKey: structuredClone(launchpads) }).map((directory) =>
+          git.has(directory.key) ? { ...directory, gitStatus: git.get(directory.key) } : directory),
+      };
+    };
+    const live = new LiveNavigationIndex({
+      backend: "all",
+      version: () => String(version),
+      changedKeys: () => undefined,
+      list: async () => ({ rows: build().threads, coverage }),
+      sqlite: async (rows) => rows,
+      cached: () => undefined,
+      inputKeys: () => new Set(),
+      join: async () => build(),
+      projectRows: async (rows) => rows.flatMap(({ id }) => structuredClone(threads.get(id) ?? [])),
+      directories: async () => ({ directories: build().directories }),
+      notify: (_row, options) => {
+        const event: AgentEvent = {
+          backend: "codex",
+          notification: {
+            method: "navigation/invalidated",
+            params: {
+              sourceMethod: NAVIGATION_LIVE_INDEX_RECONCILED_METHOD,
+              ...options?.directoryGit,
+              ...options?.rowDelta,
+              ...options?.directoryDelta,
+            },
+          },
+        };
+        events.push(structuredClone(event));
+        window.invalidate(undefined, [{ scope: "local" }], event);
+        refreshed = window.refresh(undefined, undefined, true);
+      },
+      failed: (error) => { throw error; },
+    });
+    const window = new NavigationWindowQueries({
+      getNavigationQueryPage: (request) => {
+        reads.push(names.get(JSON.stringify(request.query))!);
+        return store.readPage({ scopeKey: "overflow", incremental: true, request, loadIndex: () => live.read() });
+      },
+    });
+    try {
+      window.setDemand(demand);
+      await window.refresh();
+      reads.length = 0;
+      events.length = 0;
+
+      for (let d = 0; d < dirCount; d++) launchpads[`directory:/fixture/${d}`]!.updatedAt = 999;
+      git.set("directory:/fixture/0", { currentBranch: "topic" });
+      if (includeRowChange) threads.get("t-0")!.threadStatus = "active";
+      version += 1;
+      for (let i = 0; i < 10; i++) {
+        await live.read();
+        await new Promise<void>((r) => setImmediate(r));
+        await refreshed;
+      }
+
+      expect(events).toHaveLength(1);
+      const wire = events[0]!;
+      const params = wire.notification.method === "navigation/invalidated" && typeof wire.notification.params.sourceMethod === "string"
+        ? wire.notification.params : undefined;
+      expect(params?.reconciledDirectories).toBeUndefined();
+      expect(params?.reconciledRows).toBeUndefined();
+      expect(params?.directoryGitChanges).toBeUndefined();
+      // Every mounted page must refresh broadly, including directory 100 whose activity changed.
+      expect([...new Set(reads)].sort()).toEqual(["attention", "dir-0", "dir-100", "directory-index"]);
+      expect(window.getSnapshot().resources.get("dir-100")?.state.page?.selectionDirectory?.latestUpdatedAt).toBe(999);
+    } finally {
+      window.dispose();
+      live.close();
+    }
+  }
+});
+
+it("matches full rejoin latestUpdatedAt after incremental unread toggle on collapsed and single workspaces", async () => {
+  // Case 1: collapsed workspace (`latestUpdatedAt: undefined`) with both undefined and explicit 0 timestamps.
   const workspaceRow: NavigationThreadSummary = {
     id: "ws-1", source: "codex", title: "Scratch", titleSource: "explicit",
     createdAt: 1, threadStatus: "idle", inbox: { inInbox: false },
@@ -541,7 +652,7 @@ it("matches full rejoin latestUpdatedAt after incremental unread toggle on a col
   };
   const workspaceRow2: NavigationThreadSummary = {
     id: "ws-2", source: "codex", title: "Scratch 2", titleSource: "explicit",
-    createdAt: 2, threadStatus: "idle", inbox: { inInbox: false },
+    createdAt: 2, updatedAt: 0, threadStatus: "idle", inbox: { inInbox: false },
     linkedDirectories: [{ id: "ws2", label: "Scratch 2", kind: "local", path: "/workspaces-b/ws-b" }],
   };
   const state = new Map<string, NavigationThreadSummary>([[workspaceRow.id, workspaceRow], [workspaceRow2.id, workspaceRow2]]);
@@ -572,14 +683,112 @@ it("matches full rejoin latestUpdatedAt after incremental unread toggle on a col
 
     state.get("ws-1")!.inbox = { inInbox: true };
     live.event({ backend: "codex", notification: { method: "navigation/thread/seen", params: { threadId: "ws-1" } } });
-    const afterToggle = await live.read();
-    expect(afterToggle.directories[0]!.latestUpdatedAt).toBeUndefined();
+    expect((await live.read()).directories[0]!.latestUpdatedAt).toBeUndefined();
+
+    // Toggling unread on a thread with explicit `updatedAt: 0` in a collapsed workspace must also preserve `undefined`.
+    state.get("ws-2")!.inbox = { inInbox: true };
+    live.event({ backend: "codex", notification: { method: "navigation/thread/seen", params: { threadId: "ws-2" } } });
+    expect((await live.read()).directories[0]!.latestUpdatedAt).toBeUndefined();
 
     // A full rejoin immediately afterward must agree with incremental apply (zero directory-delta notice).
     version += 1;
     await live.read();
     await new Promise<void>((resolve) => setImmediate(resolve));
     expect(notices).toEqual([]);
+  } finally { live.close(); }
+
+  // Case 2: single uncollapsed workspace keeps latestUpdatedAt: 0 when timestamps drop to 0.
+  const singleRow: NavigationThreadSummary = {
+    id: "single-1", source: "codex", title: "Single Scratch", titleSource: "explicit",
+    createdAt: 1, updatedAt: 10, threadStatus: "idle", inbox: { inInbox: false },
+    linkedDirectories: [{ id: "ws", label: "Scratch", kind: "local", path: "/workspaces-a/ws-a" }],
+  };
+  const singleState = new Map<string, NavigationThreadSummary>([[singleRow.id, singleRow]]);
+  let singleVersion = 0;
+  const singleNotices: unknown[] = [];
+  const buildSingle = () => {
+    const rows = structuredClone([...singleState.values()]);
+    return { threads: rows, coverage, directories: buildDirectorySummaries({ threads: rows, workspaceRoots: ["/workspaces-a"] }) };
+  };
+  const singleLive = new LiveNavigationIndex({
+    backend: "all",
+    version: () => String(singleVersion),
+    changedKeys: () => undefined,
+    list: async () => ({ rows: buildSingle().threads, coverage }),
+    sqlite: async (rows) => rows,
+    cached: () => undefined,
+    inputKeys: () => new Set(),
+    join: async () => buildSingle(),
+    projectRows: async (rows) => rows.flatMap(({ id }) => structuredClone(singleState.get(id) ?? [])),
+    directories: async () => ({ directories: buildSingle().directories }),
+    notify: (_row, options) => { singleNotices.push(options?.reconciliation); },
+    failed: (error) => { throw error; },
+  });
+  try {
+    expect((await singleLive.read()).directories[0]!.latestUpdatedAt).toBe(10);
+    singleState.get("single-1")!.updatedAt = 0;
+    singleLive.event({ backend: "codex", notification: { method: "navigation/thread/seen", params: { threadId: "single-1" } } });
+    let afterDrop = await singleLive.read();
+    for (let i = 0; i < 10 && afterDrop.directories[0]!.latestUpdatedAt !== 0; i++) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      afterDrop = await singleLive.read();
+    }
+    expect(afterDrop.directories[0]!.latestUpdatedAt).toBe(0);
+    singleNotices.length = 0;
+    singleVersion += 1;
+    await singleLive.read();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(singleNotices).toEqual([]);
+  } finally { singleLive.close(); }
+});
+
+it("evaluates shouldSeed once per drain even if it flips while list is awaiting", async () => {
+  const row: NavigationThreadSummary = {
+    id: "t-seed", source: "codex", title: "Seed", titleSource: "explicit",
+    createdAt: 1, updatedAt: 1, threadStatus: "idle", inbox: { inInbox: false },
+    linkedDirectories: [],
+  };
+  let shouldSeedValue = true;
+  const listSavedCalls: boolean[] = [];
+  const joinModes: string[] = [];
+  const live = new LiveNavigationIndex({
+    backend: "all",
+    version: () => "1",
+    changedKeys: () => undefined,
+    shouldSeed: () => shouldSeedValue,
+    list: async (_scope, saved) => {
+      listSavedCalls.push(saved);
+      // Simulate another instance finishing startup publication while this list awaits.
+      await Promise.resolve();
+      shouldSeedValue = false;
+      return { rows: [row], coverage: saved ? { state: "checking" } : coverage, verifyAfterSeed: saved };
+    },
+    sqlite: async (rows) => rows,
+    cached: () => undefined,
+    inputKeys: () => new Set(),
+    join: async (rows, cov, mode) => {
+      joinModes.push(mode);
+      return { threads: rows as NavigationThreadSummary[], directories: [], coverage: cov };
+    },
+    projectRows: async (rows) => rows as NavigationThreadSummary[],
+    directories: async () => ({ directories: [] }),
+    notify: () => {},
+    failed: (error) => { throw error; },
+  });
+  try {
+    const seeded = await live.read();
+    expect(seeded.coverage?.state).toBe("checking");
+    expect(listSavedCalls[0]).toBe(true);
+    expect(joinModes[0]).toBe("saved");
+    // Follow-up verification transitions to complete cleanly.
+    let settled = seeded;
+    for (let i = 0; i < 10 && settled.coverage?.state !== "complete"; i++) {
+      await new Promise<void>((r) => setImmediate(r));
+      settled = await live.read();
+    }
+    expect(settled.coverage?.state).toBe("complete");
+    expect(listSavedCalls).toEqual([true, false]);
+    expect(joinModes).toEqual(["saved", "refresh"]);
   } finally { live.close(); }
 });
 
@@ -631,6 +840,7 @@ it("compacts directory gitStatus without changing projected status or revision p
 
 type RetentionCommand =
   | { kind: "read"; backend: "all" | "codex" }
+  | { kind: "expireIdle" }
   | { kind: "gc" }
   | { kind: "advance"; ms: number }
   | { kind: "setCoverage"; state: "complete" | "checking" | "degraded" }
@@ -930,42 +1140,156 @@ it("keeps a realistic multi-repo inventory with bulky gitStatus and viewer pins 
   } finally { h.close(); }
 });
 
+it("does not extend or resurrect an over-budget idle release lease on background events", async () => {
+  const h = createRetentionHarness({ threadCount: 12, budgetBytes: 4 * 1024, idleReleaseMs: 60_000 });
+  try {
+    const baseline = await h.settleComplete("all");
+    expect(baseline.coverage?.state).toBe("complete");
+    const initialDeadline = inspectLiveIndexRetentionForTests(h.registry)[0]?.idleReleaseAt;
+    expect(initialDeadline).toBe(h.now() + 60_000);
+
+    // Background event halfway through the idle window must NOT extend idleReleaseAt.
+    h.advance(30_000);
+    h.editRow(1);
+    for (let i = 0; i < 6; i++) await new Promise<void>((r) => setImmediate(r));
+    expect(inspectLiveIndexRetentionForTests(h.registry)[0]?.idleReleaseAt).toBe(initialDeadline);
+
+    // Expire the idle lease past initialDeadline without GC yet.
+    h.advance(31_000);
+    expect(collectUnretainedLiveIndexesForTests(h.registry, { collect: false })).toBe(1);
+    expect(inspectLiveIndexRetentionForTests(h.registry)[0]).toMatchObject({ retained: false, alive: true });
+
+    // A background event arriving before GC must NOT resurrect strong retention.
+    h.editRow(2);
+    for (let i = 0; i < 6; i++) await new Promise<void>((r) => setImmediate(r));
+    expect(inspectLiveIndexRetentionForTests(h.registry)[0]).toMatchObject({ retained: false, alive: true });
+    expect(inspectLiveIndexRetentionForTests(h.registry)[0]?.idleReleaseAt).toBeUndefined();
+    expect(collectUnretainedLiveIndexesForTests(h.registry)).toBe(1);
+  } finally { h.close(); }
+});
+
+it("re-retains an idle-expired over-budget live index when an active read arrives before GC", async () => {
+  const h = createRetentionHarness({ threadCount: 12, budgetBytes: 4 * 1024, idleReleaseMs: 60_000 });
+  try {
+    expect((await h.settleComplete("all")).coverage?.state).toBe("complete");
+    const joinsAfterWarm = h.joins();
+
+    // Idle lease expires, but V8 has not yet collected the WeakRef.
+    h.advance(61_000);
+    expect(collectUnretainedLiveIndexesForTests(h.registry, { collect: false })).toBe(1);
+    expect(inspectLiveIndexRetentionForTests(h.registry)[0]).toMatchObject({ retained: false, alive: true });
+
+    // Active sidebar read on unchanged inventory re-retains and re-arms the lease with 0 rebuilds.
+    const next = await h.read("all", "active-return");
+    expect(next.coverage?.state).toBe("complete");
+    expect(inspectLiveIndexRetentionForTests(h.registry)[0]).toMatchObject({
+      retained: true,
+      alive: true,
+      idleReleaseAt: h.now() + 60_000,
+    });
+    expect(collectUnretainedLiveIndexesForTests(h.registry)).toBe(0);
+    expect(h.joins()).toBe(joinsAfterWarm);
+
+    // Same for the reuseSettledLive fast path after another idle expiry before GC.
+    h.advance(61_000);
+    expect(collectUnretainedLiveIndexesForTests(h.registry, { collect: false })).toBe(1);
+    expect(inspectLiveIndexRetentionForTests(h.registry)[0]).toMatchObject({ retained: false, alive: true });
+    const reused = await loadLocalNavigationQueryIndex({ registry: h.registry, callerReason: "pwf3-read", reuseSettledLive: true });
+    expect(reused.coverage?.state).toBe("complete");
+    expect(inspectLiveIndexRetentionForTests(h.registry)[0]).toMatchObject({
+      retained: true,
+      alive: true,
+      idleReleaseAt: h.now() + 60_000,
+    });
+    expect(collectUnretainedLiveIndexesForTests(h.registry)).toBe(0);
+    expect(h.joins()).toBe(joinsAfterWarm);
+  } finally { h.close(); }
+});
+
 it("maintains retention bounds and genuine coverage across arbitrary read, GC, idle, and coverage sequences", async () => {
   const commandArb: fc.Arbitrary<RetentionCommand> = fc.oneof(
     fc.record({ kind: fc.constant("read" as const), backend: fc.constantFrom("all" as const, "codex" as const) }),
+    fc.constant({ kind: "expireIdle" as const }),
     fc.constant({ kind: "gc" as const }),
     fc.record({ kind: fc.constant("advance" as const), ms: fc.constantFrom(10_000, 70_000) }),
     fc.record({ kind: fc.constant("setCoverage" as const), state: fc.constantFrom("complete" as const, "checking" as const, "degraded" as const) }),
     fc.record({ kind: fc.constant("editRow" as const), value: fc.integer({ min: 1, max: 20 }) }),
   );
+  const budgetBytes = 3 * 1024;
+  const idleReleaseMs = 60_000;
   await fc.assert(fc.asyncProperty(fc.array(commandArb, { minLength: 4, maxLength: 16, size: "max" }), async (commands) => {
-    const h = createRetentionHarness({ threadCount: 8, budgetBytes: 3 * 1024, idleReleaseMs: 60_000 });
+    const h = createRetentionHarness({ threadCount: 8, budgetBytes, idleReleaseMs });
     try {
-      // Finish initial cold-start seeding for both scopes we exercise.
       expect((await h.settleComplete("all")).coverage?.state).toBe("complete");
       let expectedCoverage: "complete" | "checking" | "degraded" = "complete";
       let expectedTitle = h.rows[0]!.title;
       const lastReadAt = new Map<"all" | "codex", number>([["all", h.now()]]);
       const warmed = new Set<"all" | "codex">(["all"]);
 
+      const assertRetentionBounds = () => {
+        const scopes = inspectLiveIndexRetentionForTests(h.registry);
+        const retained = scopes.filter((scope) => scope.retained);
+        const overBudgetRetained = retained.filter((scope) => scope.bytes > budgetBytes);
+        // At most one active over-budget scope may be retained, always carrying an idle lease bound to lastReadAt.
+        expect(overBudgetRetained.length).toBeLessThanOrEqual(1);
+        for (const scope of overBudgetRetained) {
+          const readAt = lastReadAt.get(scope.backend as "all" | "codex");
+          expect(readAt).toBeDefined();
+          expect(scope.idleReleaseAt).toBe(readAt! + idleReleaseMs);
+        }
+        const permanentBytes = retained.filter((scope) => scope.idleReleaseAt === undefined)
+          .reduce((sum, scope) => sum + scope.bytes, 0);
+        expect(permanentBytes).toBeLessThanOrEqual(budgetBytes);
+      };
+
+      assertRetentionBounds();
       for (const cmd of commands) {
         if (cmd.kind === "advance") {
           h.advance(cmd.ms);
+        } else if (cmd.kind === "expireIdle") {
+          collectUnretainedLiveIndexesForTests(h.registry, { collect: false });
+          for (const scope of inspectLiveIndexRetentionForTests(h.registry)) {
+            const readAt = lastReadAt.get(scope.backend as "all" | "codex");
+            if (scope.bytes > budgetBytes && readAt !== undefined && h.now() - readAt >= idleReleaseMs) {
+              expect(scope.retained).toBe(false);
+              expect(scope.idleReleaseAt).toBeUndefined();
+            }
+          }
+          assertRetentionBounds();
         } else if (cmd.kind === "gc") {
           collectUnretainedLiveIndexesForTests(h.registry);
+          for (const scope of inspectLiveIndexRetentionForTests(h.registry)) {
+            const readAt = lastReadAt.get(scope.backend as "all" | "codex");
+            if (scope.bytes > budgetBytes && readAt !== undefined) {
+              if (h.now() - readAt >= idleReleaseMs) {
+                // Idle over-budget scopes MUST be reclaimed on GC even if background edits occurred while idle.
+                expect(scope.retained).toBe(false);
+                expect(scope.alive).toBe(false);
+              } else {
+                expect(scope.retained).toBe(true);
+                expect(scope.alive).toBe(true);
+                expect(scope.idleReleaseAt).toBe(readAt + idleReleaseMs);
+              }
+            }
+          }
+          assertRetentionBounds();
         } else if (cmd.kind === "setCoverage") {
           expectedCoverage = cmd.state;
           h.setCoverage(cmd.state);
         } else if (cmd.kind === "editRow") {
           h.editRow(cmd.value);
           expectedTitle = h.rows[0]!.title;
+          // Let background drain publish so we verify background events never extend or resurrect idle leases.
+          for (let i = 0; i < 4; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+          assertRetentionBounds();
         } else {
-          const scopeState = inspectLiveIndexRetentionForTests(h.registry).find((s) => s.backend === cmd.backend);
-          const wasWarmAndActive = warmed.has(cmd.backend) && scopeState?.alive === true
+          const scopeBefore = inspectLiveIndexRetentionForTests(h.registry).find((s) => s.backend === cmd.backend);
+          const priorReadAt = lastReadAt.get(cmd.backend);
+          const wasWarmAndActive = warmed.has(cmd.backend) && scopeBefore?.alive === true
+            && priorReadAt !== undefined && h.now() - priorReadAt < idleReleaseMs
             && expectedCoverage === "complete";
           const noticesBefore = h.coverageNotices.length;
           let index = await h.read(cmd.backend, "model-read");
-          // Let any queued provider refresh, row edit, or first-time cold-start verification finish.
           const matchesOracle = (candidate: NavigationQueryIndex) =>
             candidate.coverage?.state === expectedCoverage
             && (expectedCoverage !== "complete" || candidate.threads.find((row) => row.id === "t-0")?.title === expectedTitle);
@@ -973,15 +1297,23 @@ it("maintains retention bounds and genuine coverage across arbitrary read, GC, i
             await new Promise<void>((resolve) => setImmediate(resolve));
             index = await h.read(cmd.backend, "model-settle");
           }
+          lastReadAt.set(cmd.backend, h.now());
           expect(index.coverage?.state).toBe(expectedCoverage);
           if (expectedCoverage === "complete") {
             expect(index.threads.find((row) => row.id === "t-0")?.title).toBe(expectedTitle);
             warmed.add(cmd.backend);
-            if (wasWarmAndActive && lastReadAt.get(cmd.backend) !== undefined) {
+            if (wasWarmAndActive) {
               expect(h.coverageNotices.length).toBe(noticesBefore);
             }
           }
-          lastReadAt.set(cmd.backend, h.now());
+          const scopeAfter = inspectLiveIndexRetentionForTests(h.registry).find((s) => s.backend === cmd.backend);
+          expect(scopeAfter?.alive).toBe(true);
+          expect(scopeAfter?.retained).toBe(true);
+          if (scopeAfter && scopeAfter.bytes > budgetBytes) {
+            expect(scopeAfter.idleReleaseAt).toBe(h.now() + idleReleaseMs);
+            expect(navigationQuerySnapshotAuxiliaryBytes(index)).toBe(0);
+          }
+          assertRetentionBounds();
         }
       }
     } finally { h.close(); }

@@ -222,12 +222,20 @@ function reconcileDirectories(before: readonly NavigationDirectorySummary[], aft
   }
   if (activityKeys.length) {
     const directoryScope = readNavigationDirectoryScope({ version: 1, directoryKeys: activityKeys });
+    if (!directoryScope) {
+      return {
+        reason: "directory-delta",
+        proof: "overflow",
+        proofKeys: activityKeys.length,
+        broadField: "size",
+      };
+    }
     return {
       reason: "directory-delta",
-      proof: directoryScope ? "directories" : "overflow",
+      proof: "directories",
       proofKeys: activityKeys.length,
       ...(directoryGit ? { directoryGit } : {}),
-      ...(directoryScope ? { activityKeys } : { broadField: "size" }),
+      activityKeys,
     };
   }
   return { reason: "git-delta", proof: "directory-git", proofKeys: changes.length, directoryGit };
@@ -1003,6 +1011,7 @@ export class LiveNavigationIndex {
       }
     } else if (!index || gaps.length) {
       const scopes = !index || gaps.includes(this.source.backend) ? [this.source.backend] : gaps;
+      const seed = !prior && (this.source.shouldSeed?.() ?? true);
       let coverage = this.seedCoverage ?? index?.coverage;
       for (const scope of scopes) {
         if (scope === "geometry" || scope === "overlay" || scope === "checkout") continue;
@@ -1020,7 +1029,6 @@ export class LiveNavigationIndex {
         }
         const providerScope = scope;
         this.lastDiscovery = Date.now();
-        const seed = !prior && (this.source.shouldSeed?.() ?? true);
         const listing = await list(providerScope, seed, gaps.includes("saved"));
         if (this.disposed) throw new Error("Navigation source was replaced.");
         // A failed provider listing has no authority to remove its saved rows.
@@ -1054,7 +1062,6 @@ export class LiveNavigationIndex {
         this.providerBytes = 0;
         for (const row of this.providers.values()) this.providerBytes += jsonBytes(row);
       }
-      const seed = !prior && (this.source.shouldSeed?.() ?? true);
       const verifySeed = this.seedVerification;
       const seedCurrent = seed && verifySeed
         ? () => !this.disposed && !this.changes.size && this.seedVerification === verifySeed && this.gaps.size === 1
@@ -1151,7 +1158,9 @@ export class LiveNavigationIndex {
           ? reconcileDirectories(prior.directories, index.directories, this.source.backend, new Set(delta.rows.map(key))) : undefined;
         if (reason || directories) {
           const complete = prior.coverage?.state === "complete" && index?.coverage?.state === "complete";
-          const directoryGit = complete ? directories?.directoryGit : undefined;
+          const gitProofOnly = directories?.proof === "directory-git" && !directories.broadField;
+          const directoryGit = complete && (gitProofOnly || (directories?.proof === "directories" && !directories.broadField))
+            ? directories?.directoryGit : undefined;
           const activityKeys = directories?.activityKeys;
           const hasDirectoryActivity = Boolean(activityKeys?.length);
           // Carry directory activity in `reconciledDirectories` without top-level
@@ -1170,10 +1179,12 @@ export class LiveNavigationIndex {
           // it also covers a peer that read it and a gap nobody announced.
           const reconciledRows: NavigationReconciledRows | undefined = !hasDirectoryActivity && delta?.rows.length ? {
             backend: this.source.backend, rows: delta.rows.map((row) => ({ backend: row.source, threadId: row.id })),
-            ...(directoryGit ? { directoryGitChanges: directoryGit.directoryGitChanges } : {}),
+            ...(directoryGit && gitProofOnly ? { directoryGitChanges: directoryGit.directoryGitChanges } : {}),
           } : undefined;
-          const explained = complete && !delta?.broadField && !hasDirectoryActivity && (!directories || Boolean(directoryGit));
+          const explained = complete && !delta?.broadField && !hasDirectoryActivity
+            && (!directories || Boolean(directoryGit && gitProofOnly));
           const rowDelta = explained && readNavigationReconciledRows(reconciledRows) ? reconciledRows : undefined;
+          const standaloneDirectoryGit = directoryGit && gitProofOnly && !reason ? directoryGit : undefined;
           const broadField = delta?.broadField ?? directories?.broadField
             ?? (directoriesExplained && reconciledDirectories && !directoryDelta ? "size" as const : undefined)
             ?? (explained && reconciledRows && !rowDelta ? "size" as const : undefined);
@@ -1184,13 +1195,13 @@ export class LiveNavigationIndex {
               ? { directoryDelta: { reconciledDirectories: directoryDelta } }
               : rowDelta
                 ? { rowDelta: { reconciledRows: rowDelta } }
-                : directoryGit && !reason ? { directoryGit } : {}),
+                : standaloneDirectoryGit ? { directoryGit: standaloneDirectoryGit } : {}),
             reconciliation: { producer: "owner-reconcile", reason: reason ?? directories!.reason, gap: gaps.length > 0 || unannouncedGap,
               proof: directoryDelta ? "directories"
                 : rowDelta ? "rows"
                 : reason ? "none"
                 : directories?.activityKeys?.length && !directoryDelta ? "unusable"
-                : directories?.directoryGit && !directoryGit ? "unusable"
+                : directories?.directoryGit && !standaloneDirectoryGit ? "unusable"
                 : directories?.proof ?? "none",
               proofKeys: directoryDelta ? directoryDelta.directoryKeys.length
                 : rowDelta ? rowDelta.rows.length
@@ -1433,7 +1444,7 @@ export class LiveNavigationIndex {
           }
           const nextLatest = Math.max(directory.latestUpdatedAt ?? 0, row.updatedAt ?? 0);
           patch.directories.set(position, {
-            latestUpdatedAt: nextLatest === 0 && directory.latestUpdatedAt === undefined && row.updatedAt === undefined
+            latestUpdatedAt: nextLatest === 0 && directory.latestUpdatedAt === undefined
               ? undefined
               : nextLatest,
             needsAttentionCount: directory.needsAttentionCount + Number(row.inbox.inInbox) - Number(previous.inbox.inInbox),
@@ -1449,10 +1460,7 @@ export class LiveNavigationIndex {
       const directory = index.directories[position]!;
       let latest = directory.launchpad?.updatedAt ?? 0;
       for (const id of directory.threadKeys) latest = Math.max(latest, this.rows.get(id)?.updatedAt ?? 0);
-      patch.directories.get(position)!.latestUpdatedAt =
-        latest === 0 && (directory.kind === "workspace" || Boolean(directory.caseAliasKeys?.length))
-          ? undefined
-          : latest;
+      patch.directories.get(position)!.latestUpdatedAt = latest;
     }
     const inputRequestThreadKeys = this.source.inputKeys();
     const requestKindKeys = this.source.requestKindKeys?.();

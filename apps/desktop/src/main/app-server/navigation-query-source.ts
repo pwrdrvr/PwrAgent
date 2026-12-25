@@ -719,8 +719,8 @@ export async function loadLocalNavigationQueryIndex(params: {
       const owner = liveOwners.get(registry);
       const scope = owner?.overlay === overlayStore ? owner.scopes.get(backend) : undefined;
       const live = scope?.reference.deref();
-      if (owner && scope && live && scope.overBudgetDeadlineAt !== undefined) {
-        scheduleOverBudgetIdleRelease(owner, backend, scope, live);
+      if (owner && scope && live) {
+        retainScopeOnRead(owner, backend, scope, live);
       }
       const settled = live
         ? await waitForSidebarRead(live.readComplete(display), params.signal)
@@ -1793,6 +1793,7 @@ type LiveScope = {
   live?: LiveNavigationIndex;
   reference: LiveIndexReference;
   bytes: number;
+  lastReadAt: number;
   idleTimer?: ReturnType<typeof setTimeout>;
   overBudgetDeadlineAt?: number;
   unsubscribe: () => void;
@@ -1835,10 +1836,19 @@ function scheduleOverBudgetIdleRelease(
   backend: AppServerBackendScope,
   scope: LiveScope,
   live: LiveNavigationIndex,
+  deadlineAt: number,
 ): void {
-  const idleMs = liveIndexIdleReleaseMs();
+  const remainingMs = deadlineAt - liveIndexNow();
+  if (remainingMs <= 0) {
+    clearOverBudgetIdleRelease(scope);
+    if (scope.live === live) {
+      scope.live = undefined;
+      live.setTrayBudget(0);
+    }
+    return;
+  }
   if (scope.idleTimer) clearTimeout(scope.idleTimer);
-  scope.overBudgetDeadlineAt = liveIndexNow() + idleMs;
+  scope.overBudgetDeadlineAt = deadlineAt;
   scope.idleTimer = setTimeout(() => {
     if (owner.scopes.get(backend) !== scope) return;
     clearOverBudgetIdleRelease(scope);
@@ -1846,8 +1856,21 @@ function scheduleOverBudgetIdleRelease(
       scope.live = undefined;
       live.setTrayBudget(0);
     }
-  }, idleMs);
+  }, remainingMs);
   scope.idleTimer.unref?.();
+}
+
+function retainScopeOnRead(
+  owner: LiveOwner,
+  backend: AppServerBackendScope,
+  scope: LiveScope,
+  live: LiveNavigationIndex,
+): void {
+  scope.lastReadAt = liveIndexNow();
+  if (scope.bytes <= 0) return;
+  const budget = liveIndexRetainedBudget();
+  if (scope.live === live && scope.bytes <= budget && scope.overBudgetDeadlineAt === undefined) return;
+  admitLiveIndex(owner, backend, live, scope.bytes);
 }
 
 /** Test-only seam to control live-index retention bounds without real GC timing. */
@@ -1855,20 +1878,26 @@ export function setLiveIndexRetentionForTests(seam?: LiveIndexRetentionTestSeam)
   liveIndexRetentionSeam = seam;
 }
 
-/** Test-only seam: expire any idle over-budget leases, then simulate garbage
- * collection of every scope not strongly retained. */
-export function collectUnretainedLiveIndexesForTests(registry: DesktopBackendRegistry): number {
+/** Test-only seam: expire any idle over-budget leases, then optionally simulate
+ * garbage collection of every scope not strongly retained. */
+export function collectUnretainedLiveIndexesForTests(
+  registry: DesktopBackendRegistry,
+  options?: { collect?: boolean },
+): number {
   const owner = liveOwners.get(registry);
   if (!owner) return 0;
   const now = liveIndexNow();
+  let expired = 0;
   for (const scope of owner.scopes.values()) {
     if (scope.live && scope.overBudgetDeadlineAt !== undefined && now >= scope.overBudgetDeadlineAt) {
       const live = scope.live;
       clearOverBudgetIdleRelease(scope);
       scope.live = undefined;
       live.setTrayBudget(0);
+      expired += 1;
     }
   }
+  if (options?.collect === false) return expired;
   let collected = 0;
   for (const scope of owner.scopes.values()) {
     if (!scope.live && scope.reference.deref()) {
@@ -1924,8 +1953,16 @@ function admitLiveIndex(owner: LiveOwner, backend: AppServerBackendScope, live: 
     clearOverBudgetIdleRelease(scope);
     scope.live = live;
   } else if (admittedBytes <= hardCap) {
-    scope.live = live;
-    scheduleOverBudgetIdleRelease(owner, backend, scope, live);
+    // Tie the over-budget idle lease strictly to explicit reader access so
+    // background events neither extend the deadline nor resurrect an idle scope.
+    const deadlineAt = scope.lastReadAt + liveIndexIdleReleaseMs();
+    if (liveIndexNow() < deadlineAt) {
+      scope.live = live;
+      scheduleOverBudgetIdleRelease(owner, backend, scope, live, deadlineAt);
+    } else {
+      clearOverBudgetIdleRelease(scope);
+      scope.live = undefined;
+    }
   } else {
     clearOverBudgetIdleRelease(scope);
     scope.live = undefined;
@@ -1975,9 +2012,7 @@ function liveOwnerIndex(registry: DesktopBackendRegistry, backend: AppServerBack
     owner.scopes.delete(backend);
     if (cached) {
       owner.scopes.set(backend, existing);
-      if (existing.overBudgetDeadlineAt !== undefined && existing.live === cached) {
-        scheduleOverBudgetIdleRelease(owner, backend, existing, cached);
-      }
+      retainScopeOnRead(owner, backend, existing, cached);
       return cached;
     }
     clearOverBudgetIdleRelease(existing);
@@ -2243,7 +2278,7 @@ function liveOwnerIndex(registry: DesktopBackendRegistry, backend: AppServerBack
     retentionChanged: (bytes) => admitLiveIndex(owner, backend, live, bytes),
     failed: (error) => navigationQueryLog.warn("navigation reconciliation failed", { error: String(error) }),
   });
-  const scope: LiveScope = { live, reference: new WeakRef(live), bytes: 0, unsubscribe: () => {} };
+  const scope: LiveScope = { live, reference: new WeakRef(live), bytes: 0, lastReadAt: liveIndexNow(), unsubscribe: () => {} };
   scope.unsubscribe = listenToLiveIndex(registry, scope);
   owner.scopes.set(backend, scope);
   return live;
