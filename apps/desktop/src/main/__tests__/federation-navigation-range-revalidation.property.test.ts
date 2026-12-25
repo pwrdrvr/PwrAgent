@@ -208,6 +208,40 @@ it("sends one edited row across 65 pages shared by two owners and five window qu
   expect(peers.map(({ viewer }) => [viewer.traffic.rpcs, viewer.traffic.rows])).toEqual([[2, 1], [3, 0]]);
 });
 
+it("keeps cursor offsets while a second head is pending and then cancelled", async () => {
+  const o = owner(8);
+  const viewer = o.connect("viewer", { viewerRange: false });
+  await walk(viewer.read, 8, 2);
+  o.rename(5, "edited continuation");
+  viewer.clear();
+  const first = walk(viewer.read, 8, 2);
+  const pending = Promise.withResolvers<FederationNavigationPageResult>();
+  const second = viewer.cache().read(request(2), () => pending.promise, true);
+  const pages = await first;
+  pending.reject(new Error("cancelled"));
+  await expect(second).rejects.toThrow("cancelled");
+  expect(contents(pages)).toEqual(contents(await o.fresh(8, 2)));
+  expect(viewer.traffic.rows).toBe(1);
+});
+
+it("retains a live walk across 128 unrelated heads on another owner", async () => {
+  const o = owner(8);
+  const viewer = o.connect();
+  const remote = { ...target, instanceId: "other" };
+  const other = owner(0, 0, remote).connect();
+  const head = await viewer.read(request(2));
+  for (let i = 0; i < 128; i++) {
+    await viewer.cache().read({ ...request(2), federationTarget: remote,
+      query: { kind: "lens", lens: "inbox", filter: String(i) } }, other.raw);
+  }
+  let page = head;
+  while (page.nextCursor) page = await viewer.read(request(2, page.nextCursor));
+  o.rename(5, "edited continuation");
+  viewer.clear();
+  expect(contents(await walk(viewer.read, 8, 2))).toEqual(contents(await o.fresh(8, 2)));
+  expect([viewer.traffic.rpcs, viewer.traffic.rows]).toEqual([1, 1]);
+});
+
 it.each(["head", "continuation"] as const)("keeps the latest completed range after a delayed %s reply", async part => {
   const o = owner(8);
   const viewer = o.connect();
