@@ -4267,7 +4267,7 @@ const seamCommand = fc.oneof(
 );
 
 async function replaySeams(commands, scheduler) {
-  const owner = new Map(), sent = new Map(), settled = new Set();
+  const owner = new Map(), sent = new Map(), delivered = new Set();
   let outcome = { now: "dispatched", later: "dispatched" }, inFlight = 0;
   const shape = (id, state) => state === "queued"
     ? tuple(id, ownerId, undefined, "accepted", undefined, undefined, undefined, 1)
@@ -4288,12 +4288,12 @@ async function replaySeams(commands, scheduler) {
       // The owner answers with now; a lost answer leaves it at later.
       const { now, later } = outcome;
       owner.set(id, now === "lost" ? later : now);
-      if (now === "dispatched") settled.add(id);
       sent.set(id, receipt().text);
       try {
         await scheduler.schedule(Promise.resolve(), "dispatch");
       } finally { inFlight--; }
       if (now === "lost") throw new Error("Lost reply");
+      if (now === "dispatched") delivered.add(id);
       return shape(id, now);
     },
     configureViewer(viewer) {
@@ -4303,7 +4303,7 @@ async function replaySeams(commands, scheduler) {
         await scheduler.schedule(Promise.resolve(), "receipt");
         const state = owner.get(args.get(3));
         if (state === undefined) throw new Error("Unknown receipt");
-        if (state === "dispatched") settled.add(args.get(3));
+        if (state === "dispatched") delivered.add(args.get(3));
         return shape(args.get(3), state);
       };
     } });
@@ -4324,8 +4324,11 @@ async function replaySeams(commands, scheduler) {
   const editor = document.querySelector("footer textarea");
   const line = document.getElementById("receipt");
   let link = 0, down = false, taps = 0;
+  // A "dispatched" answer that reached the phone is final: the owner has the
+  // text, and its transcript shows a later failure.
   const kept = text => editor.value === text || receipt()?.text === text
-    || [...sent].some(([id, value]) => value === text && ["dispatched", "queued"].includes(owner.get(id)));
+    || [...sent].some(([id, value]) => value === text && (delivered.has(id) || ["dispatched", "queued"].includes(owner.get(id))));
+  const failed = text => [...sent].some(([id, value]) => value === text && owner.get(id) === "failed");
   // Tapped text a failed turn put back in the composer, in the operator's view.
   const tapped = new Set(), restored = new Set();
   const check = command => {
@@ -4352,10 +4355,8 @@ async function replaySeams(commands, scheduler) {
       }
     } else if (command.op === "owner") {
       // Only a reply the phone still holds a receipt for can change state.
-      // A "dispatched" answer is final for the phone, even on its way there:
-      // the owner has the text, and its transcript shows a later failure.
       const held = receipt()?.id;
-      if (held && owner.has(held) && !settled.has(held)) owner.set(held, command.state);
+      if (held && owner.has(held)) owner.set(held, command.state);
     } else if (command.op === "check") {
       [...line.querySelectorAll("button")].find(node => node.textContent === "Check delivery")?.click();
     } else if (command.op === "rotate") push(answer("0", "dup", true));
@@ -4367,7 +4368,7 @@ async function replaySeams(commands, scheduler) {
       if (scheduler.count()) await scheduler.waitOne();
     } else await tick(command.ms);
     await tick();
-    if (command.op !== "type" && editor.value !== shown && tapped.has(editor.value)) restored.add(editor.value);
+    if (command.op !== "type" && editor.value !== shown && tapped.has(editor.value) && failed(editor.value)) restored.add(editor.value);
     if (down && historyReads(reads) > link) down = false;
     check(command);
   }
@@ -4426,11 +4427,11 @@ it.each([["one view", replaySeams], ["views", replayViews]])("accepts a dispatch
 // The native Keychain applies calls in the order they are made, so its form of
 // the same race is a reply tapped after the reconnect's read was issued.
 it("keeps the receipt of a reply tapped while a reconnect's Keychain read is out", async () => {
-  let holding = false;
+  let holding = false, lose;
   const held = [];
   const { main, tick, calls, disconnect, receipt } = await phone({ durableVault: true,
     vaultReply: action => holding && action === "read" ? new Promise(resolve => held.push(resolve)) : undefined,
-    async reply() { throw new Error("Lost reply"); },
+    reply: () => new Promise((_, reject) => { lose = () => reject(new Error("Lost reply")); }),
     configureViewer(viewer) {
       const read = viewer.read;
       viewer.read = async (method, args) => {
@@ -4452,6 +4453,10 @@ it("keeps the receipt of a reply tapped while a reconnect's Keychain read is out
   holding = false;
   for (const release of held) release();
   await tick(1100);
+  // The reply is still on its way, so nothing is unconfirmed yet.
+  expect(document.getElementById("receipt").textContent).toBe("Sending…");
+  lose();
+  await tick();
   expect(type("Another reply")).toBe(true);
   document.getElementById("send").click();
   await tick();
@@ -4487,7 +4492,7 @@ const viewCommand = fc.oneof(
 );
 
 async function replayViews(commands, scheduler) {
-  const owner = new Map(), sent = new Map(), settled = new Set();
+  const owner = new Map(), sent = new Map(), delivered = new Set();
   let outcome = { now: "dispatched", later: "dispatched" }, inFlight = 0;
   const shape = (id, state) => state === "queued"
     ? tuple(id, ownerId, undefined, "accepted", undefined, undefined, undefined, 1)
@@ -4508,12 +4513,12 @@ async function replayViews(commands, scheduler) {
       inFlight++;
       const { now, later } = outcome;
       owner.set(id, now === "lost" ? later : now);
-      if (now === "dispatched") settled.add(id);
       sent.set(id, receipt().text);
       try {
         await scheduler.schedule(Promise.resolve(), "dispatch");
       } finally { inFlight--; }
       if (now === "lost") throw new Error("Lost reply");
+      if (now === "dispatched") delivered.add(id);
       return shape(id, now);
     },
     configureViewer(viewer) {
@@ -4523,7 +4528,7 @@ async function replayViews(commands, scheduler) {
         await scheduler.schedule(Promise.resolve(), "receipt");
         const state = owner.get(args.get(3));
         if (state === undefined) throw new Error("Unknown receipt");
-        if (state === "dispatched") settled.add(args.get(3));
+        if (state === "dispatched") delivered.add(args.get(3));
         return shape(args.get(3), state);
       };
     } });
@@ -4559,7 +4564,8 @@ async function replayViews(commands, scheduler) {
   const restored = new Set();
   const kept = text => (view !== undefined && editor.value === text) || receipt()?.text === text
     || saved().some(([, value]) => value === text)
-    || [...sent].some(([id, value]) => value === text && ["dispatched", "queued"].includes(owner.get(id)));
+    || [...sent].some(([id, value]) => value === text && (delivered.has(id) || ["dispatched", "queued"].includes(owner.get(id))));
+  const failed = text => [...sent].some(([id, value]) => value === text && owner.get(id) === "failed");
   const check = command => {
     expect(dispatches(calls)).toBeLessThanOrEqual(taps);
     for (const text of tapped.keys()) expect({ command, text, kept: kept(text) }).toEqual({ command, text, kept: true });
@@ -4594,7 +4600,7 @@ async function replayViews(commands, scheduler) {
       }
     } else if (command.op === "owner") {
       const held = receipt()?.id;
-      if (held && owner.has(held) && !settled.has(held)) owner.set(held, command.state);
+      if (held && owner.has(held)) owner.set(held, command.state);
     } else if (command.op === "check") {
       [...line.querySelectorAll("button")].find(node => node.textContent === "Check delivery")?.click();
     } else if (command.op === "back") {
@@ -4635,7 +4641,8 @@ async function replayViews(commands, scheduler) {
     else await tick(command.ms);
     await tick();
     if (view === undefined || view !== from) restored.clear();
-    else if (!typing && command.op !== "open" && editor.value !== shown && tapped.get(editor.value) === view) restored.add(editor.value);
+    // A reopened thread also loads its saved draft, which no failure restored.
+    else if (!typing && editor.value !== shown && tapped.get(editor.value) === view && failed(editor.value)) restored.add(editor.value);
     check(command);
   }
   await drain();
