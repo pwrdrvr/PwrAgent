@@ -1,6 +1,6 @@
 # Native federation Tier 2 owner evidence
 
-This maps the 86 native queries and 165 native commands to the evidence that a production owner does what each one says. It was made on 2026-12-24 against `f130a3c729`, which contains the Tier 2 merge `b1ea9c82f1` (#5780). It is an audit. It does not change a release gate, authorize a wire freeze or replace the RFC §11.5 checks in [the protocol RFC](rfc/pwragent-federation-protocol-v3.md). Commands and measurements are in [the Tier 2 verification record](pwf3-tier2-verification.md).
+This maps the 86 native queries and 165 native commands to the evidence that a production owner does what each one says. It was made on 2026-12-24 against `f130a3c729`, which contains the Tier 2 merge `b1ea9c82f1` (#5780). `messaging.unbind` (#5735) came later and is not counted. It records what the audit found and the owner fixes made with it. It does not change a release gate, authorize a wire freeze or replace the RFC §11.5 checks in [the protocol RFC](rfc/pwragent-federation-protocol-v3.md). Commands and measurements are in [the Tier 2 verification record](pwf3-tier2-verification.md).
 
 ## Evidence classes
 
@@ -24,9 +24,9 @@ The recorder and released codec apply to every row below, apart from the later a
 | Threads | 3 / 26 | Create, rename, archive, parent, seen, rewind undo, origin records | Restore, pin, order, mount, settle, snooze, lock and the other controls |
 | Schedules | 0 / 3 | Create, update, cancel, **compact create** | Run |
 | Dependencies | 0 / 1 | Create, list | Cancel, hold, dismiss, notices |
-| To-dos and reviews | 4 / 13 | List, raise a plan, dismiss, defer, **decline** | Other `todo.change` actions. See the gaps below for the compact commands. |
-| Notifications | 3 / 4 | **Dismiss** | Other `notifications.change` actions. See the gaps below for the compact commands. |
-| Checkouts | 3 / 5 | Request, status and release through `authorityAction` | Extend, delegate. See the gaps below for the compact commands. |
+| To-dos and reviews | 4 / 13 | List, raise a plan, dismiss, defer, **decline** | Other `todo.change` actions. `todo.project`, `todo.plan` |
+| Notifications | 3 / 4 | **Dismiss** | Other `notifications.change` actions |
+| Checkouts | 3 / 5 | Request, status and release through `authorityAction` | Extend, delegate |
 | Git and forge | 11 / 20 | Forge reads, pull request list | Every write: merge, commit and push, worktrees, handoff, clone |
 | Files and blobs | 3 / 2 | Push, reads and interrupted transfers | Record |
 | Directories | 3 / 9 | Roots, browse, register, attach | Remove, archive, settle, pins, detach |
@@ -42,12 +42,12 @@ The recorder and released codec apply to every row below, apart from the later a
 
 **Bold** entries are new in `pwf3-tier2-owner-effects.test.ts`.
 
-A text search finds 35 operations with only the recorder before this audit. It finds no current desktop code that sends them, but any full peer can:
+Before this audit, a text search found 35 operations with only the recorder. It found no current desktop code that sends them, but any full peer can:
 
 - Queries: `directory.launchpad`, `messaging.binding`, `admin.peers`, `todo.environment`, `todo.autoFix`, `operator.state`, `factory.state`, `checkout.state`, `checkout.status` and `research.snapshot`, `changes`, `events`, `search`, `readItem`, `harnessStatus`, `harnessCheck`.
 - Commands: `pty.detach`, `operator.reply`, `todo.resolve`, `batch`, `check`, `project`, `access`, `plan`, `disarm`, `deploy`, `notifications.seen`, `dismiss`, `manage` and `research.work`, `prepare`, `withdraw`, `update`, `harnessStart`, `harnessReconcile`. The owner refuses `todo.deploy` and four of the research commands before admission.
 
-The new authority tests now run some of the compact to-do, notification and checkout commands against real services.
+The authority tests now run `todo.autoFix`, `operator.reply`, the compact to-do commands except `project`, `plan` and `deploy`, and the compact notification commands against real services.
 
 ## Dimensions
 
@@ -57,7 +57,7 @@ The new authority tests now run some of the compact to-do, notification and chec
 |---|---|
 | Direct and routed | Both, for every case below except the message limit |
 | Duplicate IDs | Concurrent, repeated and changed payloads leave one effect |
-| Revoked | A grant that ends between the durable claim and the effect leaves no effect |
+| Revoked | A grant that ends between the durable claim and the effect leaves no effect. The caller gets a failed receipt or "outcome unknown", never a refusal. |
 | Reconnect and stale reply | Recovery is a lookup on the replacement session. The late reply changes nothing. |
 | Uncertain receipt | The effect commits and its completion receipt does not. The command never reports completion, never repeats and becomes `uncertain` after five minutes. |
 | Oversized input | For schedule, dependency, queue and checkout, one character over the field limit is refused at the owner's session, before dispatch. The other three share a 262,144-character limit that no message can carry. A command over the 256 KiB message limit fails unsent and is not called uncertain. |
@@ -65,17 +65,29 @@ The new authority tests now run some of the compact to-do, notification and chec
 
 Four temporary changes to the owner confirmed that these tests fail when the rule is removed: no duplicate guard, no payload comparison, no authorization before the effect and a wrong notification binding. The duplicate and payload guards each exist twice, so removing one copy alone changes nothing.
 
-## Known gaps in the owner
+## Gaps found and fixed
 
-`pwf3-tier2-command-authority.test.ts` states each rule and marks it as an expected failure. A fix turns the test red until it becomes an ordinary test.
+`pwf3-tier2-command-authority.test.ts` states each rule and reads the result from the owner's services. Every rule failed on the owner before its fix.
 
-1. **The origin fence misses nine commands.** `originFencedTags` in `pwf3-desktop-engine.ts` lists 13 names that no command has. A viewer whose hop lacks the operate grant but has manage is refused `thread.rename` on another origin's thread. It is not refused `schedule.upsert`, `schedule.cancel`, `schedule.run`, `execution.set`, `execution.queue`, `execution.cancel`, `runtime.option`, `thread.jobMonitor` or `dependency.write`. The test creates a real schedule and a real wait on such a thread. A peer with both grants is unfenced by design, so this needs a hop that separates them.
-2. **Compact to-do commands ignore their target.** `todo.write`, `todo.resolve`, `todo.check` and `todo.access` change a card on another thread and accept a stale revision. The phone path checks both.
-3. **`todo.write` completes a card it was asked to keep open**, and ignores its title. `todo.review` accepts a stale revision.
-4. **Compact checkout commands cannot work.** The production authority rejects their shape, so `checkout.request` and `checkout.release` end as `uncertain` with no effect. The desktop sends `authorityAction`, which works.
-5. **`notifications.dismiss` ignores its thread**, and `notifications.manage` reports completion for an enable that does nothing.
+| Gap | Rule now |
+|---|---|
+| The origin fence listed 13 command names that do not exist, so nine commands ran on another origin's thread with the manage grant alone. | The list is typed by the registry, so an unknown name does not compile. The test sends every thread command and allows only the two exceptions below. |
+| `todo.change` and the compact to-do commands had no fence. `todo.change` names a card by ID. | A card or review counts as the thread it is on. |
+| Compact to-do commands changed a card on any thread, at any revision. | The thread and the revision must match, or the receipt says failed and nothing changes. `todo.batch` checks every item first. If the owner then settles only some, the receipt says uncertain. |
+| `todo.write` completed a card it was asked to keep open, and dropped its title. | It applies open, done and dismissed. It refuses another status or a changed title, because the owner cannot rename a card. |
+| `todo.action` could start a thread without a reviewed prompt. `todo.access` accepted any peer name. | `todo.action` must name the card's own action, and `start_thread` needs the reviewed form. `todo.access` accepts only the caller. |
+| Compact checkout commands ended as uncertain, because the authority needs a versioned operation. | They are refused as unsupported before a receipt exists. `authorityAction` is unchanged. |
+| `notifications.dismiss` ignored its thread, and `notifications.manage` reported an enable that did nothing. | Both need a notice on that thread. An enable fails. |
+| `operator.reply` ignored its request ID. `notifications.seen` saved a mark that no window reads. | Both need an item open on that thread. The mark uses the key the owner's windows read. |
 
-Whether the fence should also cover `thread.reaction`, `thread.pin`, `files.record` and `factory.continuation` is undecided. All four are admitted today.
+The fence applies to a peer without both full thread access and the operate grant, and to a delegated caller. Any other peer is unfenced by design and sees no change from it.
+
+The fence covers `thread.seen`, `thread.settle`, `thread.snooze`, `thread.pin` and `thread.reaction`, because each is saved on the owner's thread like `thread.order` and `thread.collapse`. The desktop already handles a refused `thread.seen` by leaving the thread unread.
+
+Two thread commands stay outside it:
+
+- `files.record` adds to the owner's recent files and does not change the thread.
+- `factory.continuation` does nothing in its compact form. The form that acts also needs the operate grant and has its own origin check.
 
 ## Still unproven
 
@@ -84,5 +96,6 @@ Whether the fence should also cover `thread.reaction`, `thread.pin`, `files.reco
 - A published binary on either end. The synthetic sessions and the source codec do not replace one.
 - An owner process that dies between an effect and its receipt. These tests fail the commit in a live process.
 - Revocation while a provider call is already running.
-- Fence results for `thread.seen`, `thread.settle` and `thread.snooze`, whose sample inputs are refused earlier as unsupported.
+- `todo.project` and `todo.plan` against a real owner. `todo.plan` creates a card and does not check the revision it carries.
+- `todo.environment`, which passes a thread ID where the owner expects a card ID. It is a read with no sender.
 - Live providers, a physical phone, real hosts and latency.

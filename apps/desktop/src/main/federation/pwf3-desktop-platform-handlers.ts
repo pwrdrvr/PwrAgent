@@ -46,7 +46,7 @@ type Write = OwnerContext & CommandWork;
 type Selector<K extends keyof typeof queries> = Infer<(typeof queries)[K]["selector"]>;
 type Input<K extends keyof typeof commands> = Infer<(typeof commands)[K]["input"]>;
 type Result<K extends keyof typeof commands> = Infer<(typeof commands)[K]["result"]>;
-type Scope = Selector<"todo.review">;
+export type TodoScope = Selector<"todo.review">;
 type FileEntry = { path: string; size: number | bigint };
 type Status = { id: string; status: string; version: string | number };
 type Policy = { enabled: boolean; version: string | number };
@@ -57,7 +57,7 @@ type Change<T> = (request: T, caller: Write) => Promise<boolean>;
 type PlacementChange<K extends keyof typeof commands, T> =
   (input: T & Input<K>, caller: Write) => Promise<NonNullable<Result<K>["placementResult" & keyof Result<K>]>>;
 type ThreadChange<K extends keyof typeof commands> = Change<Thread & Input<K>>;
-type TodoChange<K extends keyof typeof commands> = Change<{ scope: Scope } & Input<K>>;
+type TodoChange<K extends keyof typeof commands> = Change<{ scope: TodoScope } & Input<K>>;
 type RunChange<K extends keyof typeof commands> = Change<{ runId: string } & Input<K>>;
 type Destination = Selector<"messaging.binding">;
 type List<T> = Promise<readonly T[]>;
@@ -226,7 +226,7 @@ export interface DesktopPlatformServices extends DesktopServices {
     close(serviceId: string, input: Input<"tcp.close">, caller: Write): Promise<boolean>;
   };
   todos: {
-    reviews(scope: Scope, caller: Read): List<ThreadReview>;
+    reviews(scope: TodoScope, caller: Read): List<ThreadReview>;
     environment(thread: Thread, caller: Read): Promise<Status>;
     autoFix(thread: Thread, caller: Read): Promise<Policy>;
     write: TodoChange<"todo.write">;
@@ -309,11 +309,6 @@ export interface DesktopPlatformServices extends DesktopServices {
     authority?: ReturnType<typeof import("./pwf3-checkout-operations").bindCheckoutAuthority>;
     discover(caller: Read): List<{ resourceId: string; displayName: string }>;
     status(allocation: Allocation, caller: Read): Promise<Status>;
-    request(input: Input<"checkout.request">, caller: Write): Promise<Allocation | undefined>;
-    extend(allocation: Allocation, expiry: bigint, caller: Write): Promise<Allocation | undefined>;
-    release(allocation: Allocation, caller: Write): Promise<boolean>;
-    cancel(requestId: string, caller: Write): Promise<boolean>;
-    delegate(allocation: Allocation, peer: string, caller: Write): Promise<Allocation | undefined>;
   };
   host: {
     capture(caller: Read): Promise<Status & Pick<QueryResult<"admin.capture">, "capture">>;
@@ -904,9 +899,10 @@ class StaleQueueEdit extends Error {}
 
 function writesFor(d: DesktopPlatformServices): PlatformWrites {
   const { registry, workspace, placement, turns, git, pty, todos, factory, research, checkout, host } = d;
-  async function performCheckout(caller: OwnerContext, input: NonNullable<Input<"checkout.request">["authorityAction"]>) {
+  async function performCheckout({ authorityAction }: Pick<Input<"checkout.request">, "authorityAction">, caller: OwnerContext) {
+    if (!authorityAction) reject(E.ERR_PROFILE_UNSUPPORTED);
     if (!checkout.authority || caller.callerNamespace) reject();
-    return { ...completed, result: await checkout.authority.act(caller.authenticatedOrigin, input) };
+    return { ...completed, result: await checkout.authority.act(caller.authenticatedOrigin, authorityAction) };
   }
   function current(thread: Thread, expectedTurnId: string) {
     return (turns.latestTurnId(thread) ?? "idle") === expectedTurnId;
@@ -1591,25 +1587,11 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     operatorRespond: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).writes.operatorRespond(...args),
     researchApply: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).writes.researchApply(...args),
     notificationsChange: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).writes.notificationsChange(...args),
-    async checkoutRequest(_, i, c, w) {
-      if (i.authorityAction) return performCheckout(c, i.authorityAction);
-      const result = await checkout.request(i, { ...c, ...w });
-      return result ? { ...completed, result } : failed;
-    },
-    async checkoutExtend(t, i, c, w) {
-      if (i.authorityAction) return performCheckout(c, i.authorityAction);
-      const result = await checkout.extend(t, i.expiry, { ...c, ...w });
-      return result ? { ...completed, result } : failed;
-    },
-    checkoutRelease: (t, i, c, w) => i.authorityAction ? performCheckout(c, i.authorityAction)
-      : confirm(checkout.release(t, { ...c, ...w })),
-    checkoutCancel: (_, i, c, w) => i.authorityAction ? performCheckout(c, i.authorityAction)
-      : confirm(checkout.cancel(i.requestId, { ...c, ...w })),
-    async checkoutDelegate(t, i, c, w) {
-      if (i.authorityAction) return performCheckout(c, i.authorityAction);
-      const result = await checkout.delegate(t, i.delegate, { ...c, ...w });
-      return result ? { ...completed, result } : failed;
-    },
+    checkoutRequest: (_, i, c) => performCheckout(i, c),
+    checkoutExtend: (_, i, c) => performCheckout(i, c),
+    checkoutRelease: (_, i, c) => performCheckout(i, c),
+    checkoutCancel: (_, i, c) => performCheckout(i, c),
+    checkoutDelegate: (_, i, c) => performCheckout(i, c),
     adminReloadMcp: (_, i, c, w) => confirm(d.mcp.reload({ ...c, ...w }, i.reloadThread && local(i.reloadThread))),
     adminLaunch: (_, i, c, w) => confirm(host.launch(i, { ...c, ...w })),
     async adminTrust(t, i, c, w) {

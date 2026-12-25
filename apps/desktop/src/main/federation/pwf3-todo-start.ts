@@ -14,7 +14,7 @@ import type { DomainCommandRpc, DomainServer } from "./pwf3-domain-command-rpc";
 type Start = Extract<Dispatch, { tag: "todo.action" }>;
 type Client = Pick<DomainCommandRpc, "dispatch" | "receipt"> | undefined;
 
-function revision(updatedAt: number) {
+export function todoRevision(updatedAt: number) {
   const bytes = Buffer.alloc(16);
   bytes.writeBigUInt64BE(BigInt(updatedAt), 8);
   return bytes;
@@ -46,7 +46,7 @@ export async function runReviewedTodoStart(
   try {
     const card = workflow.get(typedInput.itemId);
     if (card.backend !== target.thread.backend || card.threadId !== target.thread.threadId
-      || !revision(card.updatedAt).equals(typedInput.revision)
+      || !todoRevision(card.updatedAt).equals(typedInput.revision)
       || !(card.action?.type === "start_thread" || (card.action?.type === "send_message" && start.startNewThread))) {
       return { state: "completed", outcome: "failed" };
     }
@@ -66,7 +66,7 @@ export async function runReviewedTodoStart(
     return {
       state: "completed", outcome: todo.status === "done" ? "completed" : "failed",
       result: {
-        revision: revision(todo.updatedAt),
+        revision: todoRevision(todo.updatedAt),
         ...(todo.startedThread ? { startedThread: todo.startedThread } : {}),
         ...(message ? { result: operatorText(message) } : {}),
       },
@@ -117,7 +117,7 @@ export async function dispatchReviewedTodoStart(owner: string, source: Client | 
   const command: Start = {
     ...lookup, createdAtMs: BigInt(Date.now()), payloadHash: new Uint8Array(32),
     typedInput: {
-      itemId: request.id, revision: revision(card.updatedAt), actionId: "start_thread",
+      itemId: request.id, revision: todoRevision(card.updatedAt), actionId: "start_thread",
       start: {
         model: settings.model, program, promptHash: promptHash(request.seenPrompt), executionMode: request.seenExecutionMode,
         ...(request.seenNativeAccessMode !== undefined && { nativeAccessMode: request.seenNativeAccessMode }),

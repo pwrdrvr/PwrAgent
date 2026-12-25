@@ -123,18 +123,20 @@ export function authorizeAdminRequest(
     && (context.grants & Pwf3GrantScope.SCOPE_PEER_ADMIN) === Pwf3GrantScope.SCOPE_PEER_ADMIN;
 }
 
-// Commands a peer without full thread access can send only to its own threads.
-// Each name must be a real command: a misspelled one fences nothing.
-const originFencedTags: ReadonlySet<string> = new Set<Dispatch["tag"]>([
+// A command here changes a thread, so a viewer without broader authority may
+// send it only for a thread its own origin created. The names are typed
+// because an unknown one would silently fence nothing.
+const originFencedTags: ReadonlySet<string> = new Set<keyof typeof commands>([
   "review.start", "review.pr", "review.extended", "review.messaging",
   "thread.fork", "handoff.send", "agent.stop", "thread.rename", "thread.hibernate", "thread.lock",
   "thread.tokenMiser", "thread.model", "agent.writeMemory", "mcp.configure", "thread.archive",
   "thread.restore", "thread.undoArchive", "thread.undoPlacement", "thread.mount", "thread.parent",
-  "thread.order", "thread.collapse", "agent.dismissFailed", "thread.compact", "schedule.upsert",
-  "schedule.cancel", "schedule.run", "execution.set", "execution.queue",
-  "execution.cancel", "runtime.option", "thread.agent", "approval.decide", "approval.guardian",
+  "thread.order", "thread.collapse", "thread.settle", "thread.snooze", "thread.seen", "thread.pin", "thread.reaction",
+  "thread.compact", "thread.agent", "thread.jobMonitor", "agent.dismissFailed", "schedule.upsert",
+  "schedule.cancel", "schedule.run", "execution.set", "execution.queue", "execution.cancel",
+  "runtime.option", "approval.decide", "approval.guardian", "dependency.write",
   "git.handoff", "git.newWorktree", "git.remove", "git.recreate", "git.moveMain",
-  "directory.attach", "directory.detach", "git.detach", "dependency.write", "messaging.unbind",
+  "directory.attach", "directory.detach", "git.detach", "messaging.unbind",
 ]);
 
 export function desktopGatewayGrants(migrated: bigint, manage: bigint) {
@@ -169,6 +171,23 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       || routing.revoked(viewer) || routing.revoked(via)) return [];
     return (via === viewer ? host.capabilities(via, !!links.get(via)?.upstream) : routing.source(viewer, via)) ?? [];
   }
+  // A card or review ID stands for the thread it is on. An ID this owner does
+  // not hold gives no thread, which a fenced caller may not change either.
+  const changedThreads = ({ kind, value }: Extract<Dispatch, { tag: "todo.change" }>["typedInput"]): (ThreadKey | undefined)[] => {
+    if ("threadId" in value) return [value];
+    const ids = "items" in value ? value.items.map(item => item.id) : [value.id];
+    return ids.map(id => {
+      const reviewId = kind === "updateReview" ? id : id.startsWith("review:") ? id.slice("review:".length) : undefined;
+      if (reviewId !== undefined) {
+        return desktop.reviews.listReviews({ status: "all" }).reviews.find(review => review.id === reviewId);
+      }
+      try {
+        return desktop.reviewedStart.get(id);
+      } catch {
+        return undefined;
+      }
+    });
+  };
   const visible = (viewer: string, thread: ThreadKey) =>
     isAppServerBackendKind(thread.backend) && !!thread.threadId && capabilities(viewer).includes("thread_detail");
   const access = {
@@ -547,7 +566,10 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         if ("typedInput" in request && (request.tag === "tcp.open" || request.tag === "tcp.close"
           || request.tag === "todo.ack" || request.tag === "todo.deploy" || request.tag === "research.work"
           || request.tag === "research.prepare" || request.tag === "research.update"
-          || request.tag === "research.harnessStart")) unsupported();
+          || request.tag === "research.harnessStart"
+          // The checkout authority acts only on a versioned operation.
+          || (request.tag.startsWith("checkout.") && !("authorityAction" in request.typedInput && request.typedInput.authorityAction))
+          )) unsupported();
         if (!allowsRequestedAccess(request, context.callerNamespace, host.executionModes?.())) return false;
         if (request.tag === "owner.watch") {
           return !context.callerNamespace && publisher.visible(context.authenticatedOrigin, { topic: "owner", scope: request.selector });
@@ -671,6 +693,11 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
               && (!caps.includes("turn_input_blobs") || !(context.grants & 512n))) return false;
             if ("threadId" in value && value.threadId && !context.threadAuthority?.allows(() =>
               [app.origins.get(value.backend, value.threadId)])) return false;
+            if (request.tag === "todo.change") {
+              const change = request.typedInput;
+              if (!context.threadAuthority?.allows(() => changedThreads(change).map(thread =>
+                thread && app.origins.get(thread.backend, thread.threadId)))) return false;
+            }
           }
         }
         if ((request.tag === "operator.requests" || request.tag === "operator.state" || request.tag === "operator.reply")
@@ -744,6 +771,11 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           } else {
             app.origins.guardCreation(authority, request.typedInput.backend, input);
           }
+        }
+        // These change a card on the thread their scope names.
+        if ("target" in request && request.tag.startsWith("todo.") && "thread" in request.target) {
+          const { backend, threadId } = request.target.thread;
+          if (!authority?.allows(() => [app.origins.get(backend, threadId)])) throw new CommandError(E.ERR_LINK_ORIGIN_FENCED);
         }
         if ("target" in request && request.tag !== "turn.start" && (request.tag.startsWith("turn.") || request.tag.startsWith("queue.")
           || (request.tag === "thread.fork" && !("typedInput" in request)) || request.tag === "handoff.send" || request.tag === "agent.stop"

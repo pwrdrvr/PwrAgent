@@ -103,7 +103,8 @@ it.each(routes)("leaves owner state alone when a grant ends after admission (%s)
     });
     await client.dispatch(command(family, name)).then(
       receipt => expect(receipt, name).toMatchObject({ state: "completed", outcome: "failed" }),
-      error => expect(error, name).toMatchObject({ code: E.ERR_SCOPE_DENIED }),
+      // The withheld receipt must not read as a refusal: the command was admitted.
+      error => expect(error, name).toMatchObject({ code: E.ERR_INTERNAL }),
     );
     expect(owner.caps, name).not.toContain(family.capability);
     expect(family.state(), name).toEqual(before);

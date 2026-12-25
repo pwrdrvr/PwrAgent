@@ -8,12 +8,15 @@ import { DesktopBackendRegistry } from "../../app-server/backend-registry";
 import { queueRow } from "../../app-server/pwf3-owner-projections";
 import { ThreadDependencyCoordinator } from "../../app-server/thread-dependency-coordinator";
 import { checkoutCommand } from "../../federation/pwf3-checkout-operations";
+import { disposeOperatorRequestService, installOperatorRequestService, localOperatorQuestionOperations } from "../../operator-requests/operator-request-runtime";
+import { OperatorRequestService } from "../../operator-requests/operator-request-service";
 import { readExternalCheckoutBindings } from "../../resource-checkouts/checkout-configuration";
 import { DesktopResourceCheckoutService } from "../../resource-checkouts/resource-checkout-service";
 import { AgentNotificationCenter } from "../../scheduled-actions/agent-notification-center";
 import { manageLocalAgentNotifications } from "../../scheduled-actions/agent-notification-operations";
 import { ScheduledThreadActionService } from "../../scheduled-actions/scheduled-thread-action-service";
 import { ThreadDependencyStore } from "../../state/thread-dependency-store";
+import { OperatorRequestStore } from "../../storage/operator-request-store";
 import { openFederationCheckoutStorage } from "../../storage/resource-checkout-storage";
 import { ScheduledThreadActionStore } from "../../storage/scheduled-thread-action-store";
 import { SqliteThreadReviewStorage } from "../../storage/thread-review-storage-sqlite";
@@ -54,13 +57,32 @@ export async function ownerFamilies({ db, owner, viewer, gateway, root }: Graph)
   }
 
   const cards = new ThreadTodoService({ store: new ThreadTodoStore(db) });
+  const unavailable = async () => { throw new Error("This fixture runs merge actions only"); };
+  cards.setRunners({
+    mergePullRequest: async () => ({ summary: "Merged." }), startReview: unavailable, startThread: unavailable,
+  } as unknown as Parameters<typeof cards.setRunners>[0]);
   const reviews = new ThreadReviewService(new SqliteThreadReviewStorage(db));
   const getCards = vi.spyOn(todoRuntime, "getThreadTodoService").mockReturnValue(cards);
   const getReviews = vi.spyOn(reviewRuntime, "getThreadReviewService").mockReturnValue(reviews);
   Object.assign(desktop.reviews, localThreadTodoOperations);
+  Object.assign(desktop, {
+    reviewedStart: { get: (id: string) => cards.get(id), run: localThreadTodoOperations.runAction } satisfies typeof desktop.reviewedStart,
+  });
   const card = (threadId: string, title: string) => cards.add({ ...thread, threadId, input: { title } }).todo;
   const review = reviews.record(thread, { sourceKey: "family", title: "Review", items: [{ title: "Finding" }] });
   const dismissed = card("t", "Dismiss");
+
+  // A question and its seen mark live in the owner's own store. Only the turn
+  // that would carry a reply is recorded, because it needs a provider.
+  const stored = new OperatorRequestStore(db);
+  stored.insertQuestion({ ...thread, messageId: "question", questions: [{ title: "Which environment?", options: null }], now: 1 });
+  const questions = new OperatorRequestService({
+    store: stored, broadcast: vi.fn(), now: () => 100,
+    registry: { getThreadInfo: () => undefined, listPendingServerRequests: () => [], onEvent: () => () => undefined },
+  });
+  installOperatorRequestService(questions);
+  const submitted: unknown[] = [];
+  Object.assign(desktop, { questions: { ...localOperatorQuestionOperations, reply: async (request: unknown) => { submitted.push(request); } } });
 
   const actions = new ScheduledThreadActionStore(db);
   const schedule = new ScheduledThreadActionService({
@@ -134,6 +156,7 @@ export async function ownerFamilies({ db, owner, viewer, gateway, root }: Graph)
   };
 
   onTestFinished(async () => {
+    disposeOperatorRequestService();
     getCards.mockRestore();
     getReviews.mockRestore();
     coordinator.dispose();
@@ -197,5 +220,5 @@ export async function ownerFamilies({ db, owner, viewer, gateway, root }: Graph)
       applied: 1,
     },
   };
-  return { cards, card, reviews, review, schedule, actions, waits, coordinator, center, notices, queue, authority, allocations, families };
+  return { cards, card, reviews, review, questions, submitted, schedule, actions, waits, coordinator, center, notices, queue, authority, allocations, families };
 }
