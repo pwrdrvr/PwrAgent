@@ -181,7 +181,7 @@ it("sends only the edited row to each viewer after 17 eight-page walks cross 128
   expect(viewers.map(viewer => viewer.traffic.rows)).toEqual(viewers.map(() => 1));
 });
 
-// Bases are per offset, so a row crossing page boundaries is resent once per boundary.
+// A range sends only new or edited rows, regardless of how many page boundaries shift.
 it("budgets reorder, membership and insertion changes across a retained 400-row range", async () => {
   const changes = {
     "title edit": (o: ReturnType<typeof owner>) => o.rename(350, "renamed"),
@@ -204,6 +204,14 @@ it("budgets reorder, membership and insertion changes across a retained 400-row 
     }
   }
   expect(measured).toMatchSnapshot();
+  expect(Object.fromEntries(Object.entries(measured)
+    .filter(([name]) => name.endsWith("(range)"))
+    .map(([name, traffic]) => [name, [traffic.rpcs, traffic.rows]]))).toEqual({
+    "title edit (range)": [1, 1],
+    "row 350 moves to the top (range)": [1, 1],
+    "row 10 is removed (range)": [1, 0],
+    "new row at the top (range)": [1, 1],
+  });
 });
 
 it("keeps one RPC per revalidation as the retained range grows to the batch limit", async () => {
