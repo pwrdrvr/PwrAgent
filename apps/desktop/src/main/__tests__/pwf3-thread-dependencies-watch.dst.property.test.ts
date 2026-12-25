@@ -17,21 +17,35 @@ const FULL_DEPS_CAPS: readonly FederationCapability[] = [
 type ModelCommand =
   | { kind: "subscribeNav" }
   | { kind: "unsubscribeNav" }
+  | { kind: "clickThread"; id: number }
   | { kind: "emitOwnerUpdate" }
-  | { kind: "toggleCap"; cap: "thread_dependencies_v1" | "turn_control" | "thread_detail" }
-  | { kind: "reconnect"; failFirstWithCursorExpired: boolean };
+  | { kind: "toggleCap"; cap: "thread_navigation" | "thread_dependencies_v1" | "turn_control" | "thread_detail" }
+  | { kind: "reconnect"; threadsVersion: 8 | 9; failure?: "cursor_expired" | "scope_denied" | "invalid_request" | "profile_unsupported" };
 
 const modelCommandArb: fc.Arbitrary<ModelCommand> = fc.oneof(
   fc.constant({ kind: "subscribeNav" as const }),
   fc.constant({ kind: "unsubscribeNav" as const }),
+  fc.record({ kind: fc.constant("clickThread" as const), id: fc.integer({ min: 1, max: 6 }) }),
   fc.constant({ kind: "emitOwnerUpdate" as const }),
   fc.record({
     kind: fc.constant("toggleCap" as const),
-    cap: fc.constantFrom("thread_dependencies_v1" as const, "turn_control" as const, "thread_detail" as const),
+    cap: fc.constantFrom(
+      "thread_navigation" as const,
+      "thread_dependencies_v1" as const,
+      "turn_control" as const,
+      "thread_detail" as const,
+    ),
   }),
   fc.record({
     kind: fc.constant("reconnect" as const),
-    failFirstWithCursorExpired: fc.boolean(),
+    threadsVersion: fc.constantFrom(8 as const, 9 as const),
+    failure: fc.constantFrom(
+      undefined,
+      "cursor_expired" as const,
+      "scope_denied" as const,
+      "invalid_request" as const,
+      "profile_unsupported" as const,
+    ),
   }),
 );
 
@@ -52,7 +66,7 @@ describe("PWFv3 thread_dependencies watch DST & scaling audit", () => {
     let liveReceive: ((event: OwnerEvent) => void) | undefined;
     const sessionSignal = new AbortController().signal;
     const client = {
-      threadsVersion: 5,
+      threadsVersion: 9,
       sessionSignal,
       watchOwner: vi.fn((interest: OwnerEvent["interest"], receive: (event: OwnerEvent) => void,
         failed: (error: unknown) => void, acknowledged?: () => void) => ({
@@ -103,7 +117,7 @@ describe("PWFv3 thread_dependencies watch DST & scaling audit", () => {
     );
     let attempts = 0;
     const client = {
-      threadsVersion: 5,
+      threadsVersion: 9,
       sessionSignal: new AbortController().signal,
       watchOwner: vi.fn((_interest: OwnerEvent["interest"], _receive: (event: OwnerEvent) => void,
         failed: (error: unknown) => void) => ({
@@ -172,7 +186,7 @@ describe("PWFv3 thread_dependencies watch DST & scaling audit", () => {
       );
       let watchOpens = 0;
       const client = {
-        threadsVersion: 5,
+        threadsVersion: 9,
         sessionSignal: new AbortController().signal,
         subscribeThread: vi.fn(() => ({ suspend: vi.fn(), resume: vi.fn(async () => {}) })),
         watchOwner: vi.fn(() => {
@@ -199,6 +213,110 @@ describe("PWFv3 thread_dependencies watch DST & scaling audit", () => {
     }
   });
 
+  it("gates thread_dependencies watch on THREADS_CORE v9 and thread_navigation capability", () => {
+    const runCase = (threadsVersion: number, caps: readonly FederationCapability[]) => {
+      const runtime = new DesktopFederationRuntime();
+      const target = { scope: "remote", instanceId: "owner_m2" } as const;
+      vi.spyOn(runtime, "connectedPeerTargets").mockReturnValue([
+        { target, label: "M2", capabilities: [...caps] },
+      ]);
+      vi.spyOn(runtime, "remoteTargetSupportsCapability").mockImplementation(
+        (_target, cap) => caps.includes(cap),
+      );
+      const watched: OwnerEvent["interest"][] = [];
+      const client = {
+        threadsVersion,
+        sessionSignal: new AbortController().signal,
+        watchOwner: vi.fn((interest: OwnerEvent["interest"]) => {
+          watched.push(interest);
+          return { suspend: vi.fn(), resume: vi.fn(async () => {}) };
+        }),
+      };
+      Object.assign(runtime, {
+        application: { client: (peer: string) => (peer === "owner_m2" ? client : undefined) },
+        ensureLocalInstanceId: () => "viewer_m5",
+      });
+      runtime.setRendererEventSubscriptions(10, "remote-window", [{
+        sourceInstanceId: "owner_m2",
+        eventClasses: ["navigation"],
+      }]);
+      return watched;
+    };
+
+    // Pre-PR THREADS_CORE v8 peers do not support owner.watch("thread_dependencies").
+    expect(runCase(8, FULL_DEPS_CAPS)).not.toContain("thread_dependencies");
+    // Missing thread_navigation must not open owner.watch("thread_dependencies")
+    // (owner authorization requires thread_navigation).
+    expect(runCase(9, FULL_DEPS_CAPS.filter(cap => cap !== "thread_navigation"))).not.toContain("thread_dependencies");
+    // THREADS_CORE v9 + full capabilities opens the watch.
+    expect(runCase(9, FULL_DEPS_CAPS)).toContain("thread_dependencies");
+  });
+
+  it("caches terminal watch rejections per session across n = 1, 4, 16 thread clicks and retries after reconnect", async () => {
+    for (const terminalCode of [E.ERR_SCOPE_DENIED, E.ERR_INVALID_REQUEST, E.ERR_PROFILE_UNSUPPORTED]) {
+      for (const n of [1, 4, 16]) {
+        const runtime = new DesktopFederationRuntime();
+        const target = { scope: "remote", instanceId: "owner_m2" } as const;
+        vi.spyOn(runtime, "connectedPeerTargets").mockReturnValue([
+          { target, label: "M2", capabilities: [...FULL_DEPS_CAPS] },
+        ]);
+        vi.spyOn(runtime, "remoteTargetSupportsCapability").mockImplementation(
+          (_target, cap) => FULL_DEPS_CAPS.includes(cap),
+        );
+        let sessionController = new AbortController();
+        let watchOpens = 0;
+        let rejectNext = true;
+        const makeClient = (controller: AbortController) => ({
+          threadsVersion: 9,
+          sessionSignal: controller.signal,
+          subscribeThread: vi.fn(() => ({ suspend: vi.fn(), resume: vi.fn(async () => {}) })),
+          watchOwner: vi.fn((interest: OwnerEvent["interest"], _receive: (event: OwnerEvent) => void,
+            failed: (error: unknown) => void) => ({
+            suspend: vi.fn(),
+            resume: vi.fn(async () => {
+              if (interest !== "thread_dependencies") return;
+              watchOpens += 1;
+              if (rejectNext) failed(new CommandError(terminalCode));
+            }),
+          })),
+        });
+        let client = makeClient(sessionController);
+        Object.assign(runtime, {
+          application: { client: (peer: string) => (peer === "owner_m2" ? client : undefined) },
+          ensureLocalInstanceId: () => "viewer_m5",
+        });
+
+        runtime.setRemoteWindowEventSubscription(10, "owner_m2", FULL_DEPS_CAPS);
+        await flush();
+        expect(watchOpens).toBe(1);
+
+        for (let i = 0; i < n; i++) {
+          runtime.setRendererEventSubscriptions(10, "thread-view", [{
+            sourceInstanceId: "owner_m2",
+            eventClasses: ["navigation", "transcript"],
+            threadSelection: { kind: "threads", threads: [{ backend: "codex", threadId: `t-${i}` }] },
+          }]);
+          await flush();
+        }
+        // O(1) per session: clicking n threads must never re-open a rejected watch.
+        expect(watchOpens, `terminalCode=${terminalCode} n=${n}`).toBe(1);
+
+        // Reconnect replaces sessionSignal and allows a fresh watch attempt.
+        rejectNext = false;
+        sessionController.abort();
+        sessionController = new AbortController();
+        client = makeClient(sessionController);
+        runtime.setRendererEventSubscriptions(10, "thread-view", [{
+          sourceInstanceId: "owner_m2",
+          eventClasses: ["navigation", "transcript"],
+          threadSelection: { kind: "threads", threads: [{ backend: "codex", threadId: "t-after" }] },
+        }]);
+        await flush();
+        expect(watchOpens, `after reconnect terminalCode=${terminalCode} n=${n}`).toBe(2);
+      }
+    }
+  });
+
   it("converges viewer dependency invalidations under arbitrary scheduler interleavings, snapshot races, and capability toggles", async () => {
     await fc.assert(
       fc.asyncProperty(
@@ -218,8 +336,11 @@ describe("PWFv3 thread_dependencies watch DST & scaling audit", () => {
           let ownerEpoch = 0;
           let viewerSeenEpoch = -1;
           let navSubscribed = false;
+          let threadsVersion: 8 | 9 = 9;
           let sessionController = new AbortController();
           let failNextWithCursorExpired = false;
+          let sessionTerminalCode: E | undefined;
+          let sessionWatchOpens = 0;
 
           type ActiveWatch = {
             session: AbortController;
@@ -236,9 +357,10 @@ describe("PWFv3 thread_dependencies watch DST & scaling audit", () => {
             }
           });
 
-          const makeClient = (controller: AbortController) => ({
-            threadsVersion: 5,
+          const makeClient = (controller: AbortController, version: 8 | 9, terminalCode?: E) => ({
+            threadsVersion: version,
             sessionSignal: controller.signal,
+            subscribeThread: () => ({ suspend() {}, resume: async () => {} }),
             watchOwner(interest: OwnerEvent["interest"], receive: (event: OwnerEvent) => void,
               failed: (error: unknown) => void, acknowledged?: () => void) {
               const entry: ActiveWatch = { session: controller, receive, suspended: false, ready: false };
@@ -249,8 +371,13 @@ describe("PWFv3 thread_dependencies watch DST & scaling audit", () => {
                 },
                 async resume() {
                   if (interest !== "thread_dependencies") return;
+                  if (controller === sessionController) sessionWatchOpens += 1;
                   await scheduler.schedule(Promise.resolve(), `open:${interest}`);
                   if (entry.suspended || controller.signal.aborted) return;
+                  if (terminalCode !== undefined) {
+                    failed(new CommandError(terminalCode));
+                    return;
+                  }
                   if (failNextWithCursorExpired) {
                     failNextWithCursorExpired = false;
                     failed(new CommandError(E.ERR_CURSOR_EXPIRED));
@@ -265,23 +392,29 @@ describe("PWFv3 thread_dependencies watch DST & scaling audit", () => {
             },
           });
 
-          let client = makeClient(sessionController);
+          let client = makeClient(sessionController, threadsVersion);
           Object.assign(runtime, {
             application: { client: (peer: string) => (peer === "owner_m2" ? client : undefined) },
             ensureLocalInstanceId: () => "viewer_m5",
           });
 
           const canWatch = () => navSubscribed
+            && threadsVersion >= 9
             && caps.has("event_subscriptions")
+            && caps.has("thread_navigation")
             && caps.has("thread_detail")
             && caps.has("thread_dependencies_v1")
             && caps.has("turn_control");
 
           const syncSubscription = () => {
             if (navSubscribed) {
-              runtime.setRemoteWindowEventSubscription(10, "owner_m2", [...caps]);
+              runtime.setRendererEventSubscriptions(10, "remote-window", [{
+                sourceInstanceId: "owner_m2",
+                eventClasses: ["navigation"],
+              }]);
             } else {
               runtime.clearRendererEventSubscriptions(10, "remote-window");
+              runtime.clearRendererEventSubscriptions(10, "thread-view");
             }
           };
 
@@ -292,24 +425,44 @@ describe("PWFv3 thread_dependencies watch DST & scaling audit", () => {
             } else if (cmd.kind === "unsubscribeNav") {
               navSubscribed = false;
               syncSubscription();
+            } else if (cmd.kind === "clickThread") {
+              if (navSubscribed) {
+                const opensBeforeClick = sessionWatchOpens;
+                runtime.setRendererEventSubscriptions(10, "thread-view", [{
+                  sourceInstanceId: "owner_m2",
+                  eventClasses: ["navigation", "transcript"],
+                  threadSelection: { kind: "threads", threads: [{ backend: "codex", threadId: `t-${cmd.id}` }] },
+                }]);
+                // Clicking threads while already subscribed must never re-open a
+                // watch that was already opened or terminally rejected.
+                if (opensBeforeClick > 0) expect(sessionWatchOpens).toBe(opensBeforeClick);
+              }
             } else if (cmd.kind === "toggleCap") {
               if (caps.has(cmd.cap)) caps.delete(cmd.cap);
               else caps.add(cmd.cap);
               // Re-apply subscription so capability change is reflected, as on
               // peer reconnect / capability refresh.
               runtime.clearRendererEventSubscriptions(10, "remote-window");
+              runtime.clearRendererEventSubscriptions(10, "thread-view");
               syncSubscription();
             } else if (cmd.kind === "reconnect") {
               const previous = activeWatch;
               sessionController.abort();
               sessionController = new AbortController();
-              client = makeClient(sessionController);
-              failNextWithCursorExpired = cmd.failFirstWithCursorExpired;
+              threadsVersion = cmd.threadsVersion;
+              sessionWatchOpens = 0;
+              failNextWithCursorExpired = cmd.failure === "cursor_expired";
+              sessionTerminalCode = cmd.failure === "scope_denied" ? E.ERR_SCOPE_DENIED
+                : cmd.failure === "invalid_request" ? E.ERR_INVALID_REQUEST
+                : cmd.failure === "profile_unsupported" ? E.ERR_PROFILE_UNSUPPORTED
+                : undefined;
+              client = makeClient(sessionController, threadsVersion, sessionTerminalCode);
               // Stale event from aborted session must never update viewer state.
               const beforeStale = viewerSeenEpoch;
               if (previous) previous.receive({ interest: "thread_dependencies" });
               expect(viewerSeenEpoch).toBe(beforeStale);
               runtime.clearRendererEventSubscriptions(10, "remote-window");
+              runtime.clearRendererEventSubscriptions(10, "thread-view");
               syncSubscription();
             } else if (cmd.kind === "emitOwnerUpdate") {
               ownerEpoch += 1;
@@ -319,15 +472,16 @@ describe("PWFv3 thread_dependencies watch DST & scaling audit", () => {
             }
           }
 
+          const expectActive = () => canWatch() && sessionTerminalCode === undefined;
           await drainSchedulerUntil(
             scheduler,
-            () => scheduler.count() === 0 && (!canWatch() || activeWatch?.ready === true),
+            () => scheduler.count() === 0 && (!expectActive() || activeWatch?.ready === true),
           );
 
-          // Final owner update after settling: if authorized and watching,
-          // viewer MUST observe it; if unauthorized or unsubscribed, viewer
-          // MUST NOT have an active watch.
-          if (canWatch()) {
+          // Final owner update after settling: if authorized and not terminally
+          // rejected, viewer MUST observe it; otherwise viewer MUST NOT have an
+          // active watch.
+          if (expectActive()) {
             expect(activeWatch?.ready).toBe(true);
             ownerEpoch += 1;
             activeWatch!.receive({ interest: "thread_dependencies" });

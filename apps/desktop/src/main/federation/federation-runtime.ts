@@ -11363,7 +11363,9 @@ export class DesktopFederationRuntime {
     const wantsTopic = (topic: OwnerEvent["interest"]): boolean => {
       if (topic !== "thread_dependencies") return wanted.has(topic);
       return wanted.has("navigation")
+        && client.threadsVersion >= 9
         && this.remoteTargetSupportsCapability(target, "event_subscriptions")
+        && this.remoteTargetSupportsCapability(target, "thread_navigation")
         && this.remoteTargetSupportsCapability(target, "thread_detail")
         && this.remoteTargetSupportsCapability(target, "thread_dependencies_v1")
         && this.remoteTargetSupportsCapability(target, "turn_control");
@@ -11382,9 +11384,8 @@ export class DesktopFederationRuntime {
         && !client.sessionSignal?.aborted;
       const failed = (error?: unknown) => {
         if (watches.get(topic) !== handle) return;
-        const cursorExpired = (error instanceof CommandError && error.code === WireErrorCode.ERR_CURSOR_EXPIRED)
-          || error === WireErrorCode.ERR_CURSOR_EXPIRED;
-        if (cursorExpired && current() && cursorRetries < MAX_CURSOR_EXPIRED_RETRIES) {
+        const code = error instanceof CommandError ? error.code : typeof error === "number" ? error : undefined;
+        if (code === WireErrorCode.ERR_CURSOR_EXPIRED && current() && cursorRetries < MAX_CURSOR_EXPIRED_RETRIES) {
           if (retryPending) return;
           retryPending = true;
           cursorRetries += 1;
@@ -11392,6 +11393,16 @@ export class DesktopFederationRuntime {
             retryPending = false;
             if (current()) void stream.resume().catch(failed);
           });
+          return;
+        }
+        if (code === WireErrorCode.ERR_INVALID_REQUEST
+          || code === WireErrorCode.ERR_SCOPE_DENIED
+          || code === WireErrorCode.ERR_PROFILE_UNSUPPORTED) {
+          stream.suspend();
+          if (current()) {
+            watches.set(topic, { signal: client.sessionSignal, suspend() {} });
+          }
+          if (topic === "shutdown" && this.nativeWatches.get(peer) === watches) this.shutdown.disconnected(peer);
           return;
         }
         watches.delete(topic);

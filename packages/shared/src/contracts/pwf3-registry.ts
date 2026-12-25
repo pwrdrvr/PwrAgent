@@ -2109,7 +2109,8 @@ function buildRegistry() {
   for (const tag of Object.keys(queries) as QueryTag[]) {
     const q = queries[tag];
     if (tag === "owner.watch") {
-      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag, profileVersion: 5 });
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag, profileVersion: 5 },
+        ({ selector }) => selector.interest === "thread_dependencies" ? { profileVersion: 9 } : {});
       continue;
     }
     if (tag === "todo.cards" || tag === "operator.queue" || tag === "research.records"
@@ -2497,6 +2498,7 @@ function buildRegistry() {
   register("events.subscribe", 2, 1n, subscription("owner", watchScope), ack, {
     variant: "owner", profileVersion: 5, lane: 3, streaming: "server_stream", streamItemSchema: eventBatch(ownerEvent),
   }, request => ({
+    ...(request.scope.interest === "thread_dependencies" ? { profileVersion: 9 } : {}),
     streamItemSchema: eventBatch(refine(ownerEvent, "matching owner interest", event => event.interest === request.scope.interest)),
   }));
   subscribe("thread", 2, 3n, threadKey, threadEvent);

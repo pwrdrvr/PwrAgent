@@ -2175,7 +2175,7 @@ describe("DesktopFederationRuntime", () => {
     }>();
     const sessionSignal = new AbortController().signal;
     const client = {
-      threadsVersion: 5,
+      threadsVersion: 9,
       sessionSignal,
       watchOwner: vi.fn((interest: string, receive: (event: { interest: string }) => void) => {
         const suspend = vi.fn();
