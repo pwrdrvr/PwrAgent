@@ -57,7 +57,7 @@ it.each([
       app = bindApplication(policy, config, {
         originRoot: join(directory, "origins"), capabilities: () => undefined, callbacks: () => ({}), directory: () => [],
       } as unknown as Parameters<typeof bindApplication>[2]);
-      expect(config.features).toBe(uncompressed ? 0x1e8n : 0x1e9n);
+      expect(config.features).toBe(uncompressed ? 0x1ecn : 0x1edn);
     }
     const close = vi.fn();
     const queue: (() => void)[] = [];
@@ -93,11 +93,11 @@ it.each([
         await Promise.resolve();
       } while (queue.length);
       const common = new Map(Array.from({ length: 13 }, (_, i) => [
-        i + 1, i === 1 ? (current ? 11 : 2) : i === 0 && current ? 2
+        i + 1, i === 1 ? (current ? 12 : 2) : i === 0 && current ? 2
           : [6, 10].includes(i) && current ? 3 : i === 12 ? (current ? 10 : scenario.startsWith("v1.6.33") ? 3 : 1) : 1,
       ] as const));
       for (const session of [client, server]) {
-        expect(session.features).toBe(bare ? 0x1a9n : current && !uncompressed ? 0x1e9n : 0x1e8n);
+        expect(session.features).toBe(!current ? 0x1e8n : bare ? 0x1adn : uncompressed ? 0x1ecn : 0x1edn);
         expect(session.profiles).toEqual(common);
       }
       expect(client.peerRole).toBe(4);
@@ -276,9 +276,9 @@ it("advertises CORE_ZSTD by default and omits it when compressionEnabled is fals
     const defaultConfig = policy.build(settings, "host", directory, [], pin => pin);
     const enabledConfig = policy.build(settings, "host", directory, [], pin => pin, undefined, { compressionEnabled: true });
     const disabledConfig = policy.build(settings, "host", directory, [], pin => pin, undefined, { compressionEnabled: false });
-    expect(defaultConfig?.features).toBe(0x1a9n);
-    expect(enabledConfig?.features).toBe(0x1a9n);
-    expect(disabledConfig?.features).toBe(0x1a8n);
+    expect(defaultConfig?.features).toBe(0x1adn);
+    expect(enabledConfig?.features).toBe(0x1adn);
+    expect(disabledConfig?.features).toBe(0x1acn);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
