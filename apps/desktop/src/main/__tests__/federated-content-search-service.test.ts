@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
+import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import type { ThreadSearchRequest, ThreadSearchResponse } from "@pwragent/shared/contracts/thread-search";
 import { searchFederatedContent, type ContentSearchPeer } from "../federation/federated-content-search-service";
 import { OwnerContentSearch } from "../thread-search/owner-content-search";
@@ -113,15 +114,28 @@ describe("federated content search", () => {
     expect(result.unavailableScopes).toContainEqual(expect.objectContaining({ message: "remote: Missing replay" }));
   });
 
-  it("reports an old peer and a local failure while retaining healthy peer results", async () => {
-    const old = peer("old", vi.fn(async () => { throw Object.assign(new Error("Unknown method"), { code: "method_not_found" }); }));
-    const result = await searchFederatedContent({ request: { query: "DKIM" },
-      local: async () => { throw new Error("Local unavailable"); }, peers: [old, peer("healthy")] });
-    expect(result.remoteInstances).toEqual([
-      expect.objectContaining({ instanceId: "old", failed: true, error: expect.stringContaining("Update PwrAgent") }),
-      expect.objectContaining({ instanceId: "healthy", resultCount: 0 }),
-    ]);
-    expect(result.unavailableScopes).toHaveLength(2);
+  it.each(["method_not_found", WireErrorCode.ERR_PROFILE_UNSUPPORTED, WireErrorCode.ERR_UNSUPPORTED_VERSION])(
+    "reports an old peer (%s) and a local failure while retaining healthy peer results", async code => {
+      const old = peer("old", vi.fn(async () => { throw Object.assign(new Error("Unknown method"), { code }); }));
+      const result = await searchFederatedContent({ request: { query: "DKIM" },
+        local: async () => { throw new Error("Local unavailable"); }, peers: [old, peer("healthy")] });
+      expect(result.remoteInstances).toEqual([
+        expect.objectContaining({ instanceId: "old", failed: true, error: expect.stringContaining("Update PwrAgent") }),
+        expect.objectContaining({ instanceId: "healthy", resultCount: 0 }),
+      ]);
+      expect(result.unavailableScopes).toHaveLength(2);
+    });
+
+  it.each([
+    [WireErrorCode.ERR_DEADLINE_EXCEEDED, "did not finish in time"],
+    [WireErrorCode.ERR_CANCELLED, "did not finish in time"],
+    [WireErrorCode.ERR_SCOPE_DENIED, "does not allow searching"],
+    [WireErrorCode.ERR_PEER_OFFLINE, "disconnected"],
+    [WireErrorCode.ERR_PEER_DISCONNECTED, "disconnected"],
+  ])("explains wire error %s without its number", async (code, text) => {
+    const failing = peer("remote", vi.fn(async () => { throw Object.assign(new Error(`PWF3 request failed (${code})`), { code }); }));
+    const result = await searchFederatedContent({ request: { query: "DKIM" }, local: async () => response(), peers: [failing] });
+    expect(result.remoteInstances).toEqual([expect.objectContaining({ failed: true, error: expect.stringContaining(text) })]);
   });
 
   it("cancels owner work and stops publishing when the viewer cancels", async () => {

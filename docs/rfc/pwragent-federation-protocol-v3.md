@@ -623,6 +623,7 @@ T3Code's `orchestrationV2.ts`, `rpc.ts` and `orchestrationV2ShellWire.ts` demons
 | 1 NAVIGATION v4 | — | 1 | selected review verification | R→O | One-shot exact summary (§8.1) |
 | 1 NAVIGATION | 3 | 1 | directory topic | G→interested peer | §8.4 PeerDirDelta |
 | 1 NAVIGATION | 5 | 3 | `search.content` | R→O | §8.2 scoped query → hits, end |
+| 1 NAVIGATION v2 + 2 THREADS_CORE v5 | 5 | 3 | `search.threads` | R→O | §8.2 owner-wide search → ranked threads, summary |
 | 1 NAVIGATION | — | 1 / 8 | Q / D | R→O | directory reads / placement and attention commands |
 | 2 THREADS_CORE | — | 1 / 3 | `collection.read` | R→O | queue summary, subagents / audit, queue entry → page variants |
 | 2 THREADS_CORE | — | 1 / 3 | `thread.describe` / `thread.history` | R→O | §8.5 header / history window |
@@ -838,6 +839,14 @@ Tags are text literals. Ordered field lists use consecutive positive map keys fr
 
 Content search uses `search.content {1: ThreadKey or project scope, 2: query, 3: limit (1..200)}`. Stream ordered Lane 2 items `{1: ThreadKey, 2: turnId, 3: itemId, 4: excerpt}` and end with RPC_OK carrying the hit count. Propagate RPC_CANCEL through every hop and stop owner work.
 
+**Owner-wide thread search.** `search.threads` runs the owner's full thread search once. It requires NAVIGATION v2, THREADS_CORE v5 and `CORE_RPC_CANCEL` on every hop. The request is `{1: query, 2: limit (1..100), 3: filters, 4?: contentMode, 5?: semanticMode}`. `filters` carries the backend, archive, date, project, directory, model and thread-state filters. The viewer removes its own machine filter before sending.
+
+- The owner MUST list threads under the rules that THREAD_LIST uses for this viewer. It MUST apply every filter before ranking and limiting. Title and other metadata matches count as well as transcript matches.
+- Stream one Lane 2 item per matching thread, in rank order and at most `limit` items. Each item carries the thread identity, title, timestamps, project, score, match reasons and snippets. Scores are canonical decimal text.
+- End with RPC_OK carrying the item count, `truncated`, the applied filters and the searched and unavailable scopes. A receiver MUST reject a count that differs from the items it received.
+- Recheck the viewer's detail grant and route before each item and before the terminal reply. After a withdrawal, end with `ERR_SCOPE_DENIED`. Propagate RPC_CANCEL through every hop and stop owner reads. Closing the session has the same effect.
+- A hop that did not negotiate both profile versions MUST return `ERR_PROFILE_UNSUPPORTED` before the owner lists any thread. The viewer then reports that the owner or a gateway needs an update. It MUST NOT walk threads with `search.content` instead, because that finds a different set.
+
 #### 8.2.1 Trusted Connect dashboard
 
 The gateway owns one THREAD_LIST projection across the caller’s authorized federation. Only direct Connect phone ingress with NAVIGATION ≥3, CONNECT ≥2 and mask 3 may use it. Reject route metadata, ordinary federation requests and older versions. In the following closed maps, fields are numbered from 1 in the order shown.
@@ -1010,7 +1019,7 @@ The [backend registry](../../packages/federation/src/federation-backend-methods.
 | Profile | Native disposition | Source names |
 |---|---|---|
 | 1 | collection.read THREAD_LIST (lens, project, archive, search, exact) | `getNavigationQueryPage`, `getProjectPage`, `lookupArchivedThreads`, `searchNavigationThreads`, `searchFederatedThreads`, `resolveThread` |
-| 1 | search.content / RPC_CANCEL | `searchThreadContent`, `cancelThreadContentSearch` |
+| 1 | search.threads / RPC_CANCEL | `searchThreadContent`, `cancelThreadContentSearch` |
 | — | Retire upgrade-only handlers. Use bounded THREAD_LIST. | `getNavigationDescendantPage`, `getNavigationSnapshot`, `listThreads` |
 | 1 | Q directory, roots and launchpad | `listRemoteProjectRoots`, `browseRemoteProjectFolders`, `getNavigationLaunchpadConfig` |
 | 1 | D directory registration, removal, archive, seen and attention lease | `registerRemoteProjectFolder`, `removeNavigationDirectory`, `archiveNavigationDirectory`, `markNavigationDirectorySeen`, `releaseNavigationAttentionView` |
