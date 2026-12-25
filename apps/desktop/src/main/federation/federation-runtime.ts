@@ -10361,7 +10361,7 @@ export class DesktopFederationRuntime {
     // route just came up or changed.
     if (directoryChanged || newlyRoutedPeers.length) this.restoreSubscriptions(newlyRoutedPeers);
     for (const peerId of reconnectedRelayedPeers) {
-      this.application?.resumeContactQueues?.(peerId);
+      this.application?.resumeContactQueues?.(peerId, true);
     }
     // A dual hub's clients reach the root gateway's view this way. Same
     // guard as the connect path: unit harnesses install directories
@@ -11531,7 +11531,7 @@ export class DesktopFederationRuntime {
     const replay = this.subscriptionsForReplay(changed);
     for (const peerId of changed) {
       this.application?.recoverPeerTerminals?.(peerId);
-      this.application?.resumeContactQueues?.(peerId);
+      this.application?.resumeContactQueues?.(peerId, true);
       const subscription = replay.get(peerId);
       if (subscription) this.sendDesiredEventSubscription(peerId, subscription);
     }

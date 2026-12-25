@@ -1826,7 +1826,10 @@ function commandRecords<K extends string, T extends Schema, I extends Schema, R 
   }), "owner receipt lifecycle", v =>
     (v.state === "completed") === (v.outcome !== undefined)
     && v.acceptedAtMs <= v.updatedAtMs && v.updatedAtMs <= v.expiresAtMs
-    && (tag !== "turn.queue" || v.queueEntryId !== undefined));
+    && (tag !== "turn.queue" || v.queueEntryId !== undefined)
+    && (tag !== "turn.start" || !v.result || typeof v.result !== "object" || !("refusalReason" in v.result)
+      || (v.outcome === "cancelled" && typeof v.target === "object" && v.target !== null
+        && "refusalReason" in v.target && v.target.refusalReason === true)));
   return { dispatch, lookup, receipt };
 }
 

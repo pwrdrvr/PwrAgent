@@ -694,3 +694,112 @@ it("does not evict an active queued contact watch after 260 completed queued con
     },
   });
 });
+
+it("force-restarts a relayed watch when Lane 1 directory delta beats Lane 3 SUB_RESET", () => {
+  const clock = createSimulatedClock(1_700_000_000_000);
+  const emitted: AgentEvent[] = [];
+  const gatewayController = new AbortController();
+  const watches: Array<{
+    suspended: boolean;
+    changed: (r: Receipt) => void;
+    failed: (e: unknown) => void;
+  }> = [];
+  const client: ContactQueueWatchClient = {
+    threadsVersion: 9,
+    sessionSignal: gatewayController.signal,
+    subscribeCommand(_scope, changed, failed) {
+      const watch = { suspended: false, changed, failed };
+      watches.push(watch);
+      return {
+        current: undefined,
+        suspend() { watch.suspended = true; },
+        resume: async () => undefined,
+      };
+    },
+  };
+  const tracker = createContactQueueTracker({
+    client: () => client,
+    nextHop: () => "gateway",
+    now: clock.now,
+    emit: event => emitted.push(event),
+  });
+  try {
+    const start = clock.now();
+    tracker.watch(PEER, makeReceipt("req-lane-race", "q-lane-race", start), client);
+    expect(watches).toHaveLength(1);
+
+    // Relayed owner reconnects behind the same unaborted gateway session:
+    // Lane 1 PEER_DIR_DELTA triggers resume(PEER, true) BEFORE Lane 3 SUB_RESET arrives.
+    tracker.resume(PEER, true);
+    expect(watches).toHaveLength(2);
+    expect(watches[0]!.suspended).toBe(true);
+    expect(watches[1]!.suspended).toBe(false);
+
+    // Delayed Lane 3 SUB_RESET for the old watch must be ignored and not clear the new watch.
+    watches[0]!.failed(E.ERR_PEER_DISCONNECTED);
+    expect(watches[1]!.suspended).toBe(false);
+
+    watches[1]!.changed(makeReceipt("req-lane-race", "q-lane-race", start, {
+      state: "completed",
+      outcome: "cancelled",
+      result: { refusalReason: CONTACT_FULL_ACCESS_REFUSAL },
+      snapshot: { epoch: 1n, seq: 2n },
+    }));
+    expect(emitted).toHaveLength(1);
+  } finally {
+    tracker.dispose();
+    clock.restore();
+  }
+});
+
+it("retains pending contact watch across a transient threadsVersion < 9 route and recovers on v9", () => {
+  const clock = createSimulatedClock(1_700_000_000_000);
+  const emitted: AgentEvent[] = [];
+  const controller = new AbortController();
+  let version = 9;
+  const watches: Array<{ suspended: boolean; changed: (r: Receipt) => void }> = [];
+  const client = (): ContactQueueWatchClient => ({
+    threadsVersion: version,
+    sessionSignal: controller.signal,
+    subscribeCommand(_scope, changed) {
+      const watch = { suspended: false, changed };
+      watches.push(watch);
+      return {
+        current: undefined,
+        suspend() { watch.suspended = true; },
+        resume: async () => undefined,
+      };
+    },
+  });
+  const tracker = createContactQueueTracker({
+    client,
+    nextHop: () => "gateway",
+    now: clock.now,
+    emit: event => emitted.push(event),
+  });
+  try {
+    const start = clock.now();
+    tracker.watch(PEER, makeReceipt("req-transient-v8", "q-transient-v8", start), client());
+    expect(watches).toHaveLength(1);
+
+    // Route temporarily fails over through a v8 gateway (or legacy directory row with 0).
+    version = 8;
+    tracker.resume(PEER, true);
+    expect(watches[0]!.suspended).toBe(true);
+    expect(watches).toHaveLength(1);
+
+    // Direct or v9 relayed route returns: pending entry must still exist and re-attach.
+    version = 9;
+    tracker.resume(PEER, true);
+    expect(watches).toHaveLength(2);
+    watches[1]!.changed(makeReceipt("req-transient-v8", "q-transient-v8", start, {
+      state: "dispatched",
+      result: { turnId: "t-recovered" },
+      snapshot: { epoch: 1n, seq: 2n },
+    }));
+    expect(emitted).toHaveLength(1);
+  } finally {
+    tracker.dispose();
+    clock.restore();
+  }
+});

@@ -416,3 +416,25 @@ it("retires once across any permutation and duplication of router outcomes and n
     },
   ), { numRuns: 50 });
 });
+
+it("recovers the stored receipt when retrying a contact turn with an attachment and explicit queueEntryId", async () => {
+  const graph = await network(false, true);
+  const dataBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/aV0AAAAASUVORK5CYII=";
+  const request = {
+    ...thread,
+    queueEntryId: "contact-attach-retry-1",
+    input: [
+      { type: "text" as const, text: "Check this screenshot" },
+      { type: "image" as const, url: "data:image/png;base64," + dataBase64 },
+    ],
+    messageOrigin: received,
+  };
+  const first = await graph.backend.startTurn(request);
+  expect(first.queueStatus).toBe("queued");
+
+  // Retry with the same queueEntryId and attachment payload: must match the
+  // stored receipt (preserving target.refusalReason) instead of throwing ERR_CONFLICT.
+  const retry = await graph.backend.startTurn(request);
+  expect(retry).toEqual(first);
+  expect(graph.submitTurn).toHaveBeenCalledTimes(1);
+});

@@ -37,11 +37,12 @@ export function contactQueueOutcomeFromReceipt(receipt: TurnStartReceipt): Conta
   if (turnId) return { status: "started", turnId };
   if (receipt.state === "dispatched") return;
   if (receipt.state === "uncertain") return { status: "failed" };
-  const errorMessage = receipt.result && "refusalReason" in receipt.result
-    ? receipt.result.refusalReason : undefined;
-  return receipt.outcome === "cancelled"
-    ? { status: "cancelled", ...(errorMessage ? { errorMessage } : {}) }
-    : { status: "failed", ...(errorMessage ? { errorMessage } : {}) };
+  if (receipt.outcome === "cancelled") {
+    const errorMessage = receipt.result && "refusalReason" in receipt.result
+      ? receipt.result.refusalReason : undefined;
+    return { status: "cancelled", ...(errorMessage ? { errorMessage } : {}) };
+  }
+  return { status: "failed" };
 }
 
 function isPermanentQueueWatchError(error: unknown): boolean {
@@ -122,8 +123,14 @@ export function createContactQueueTracker(options: {
 
   function start(id: string, entry: Entry, client: ContactQueueWatchClient) {
     if (entries.get(id) !== entry) return;
-    if (now() >= entry.expiresAtMs || client.threadsVersion < 9) {
+    if (now() >= entry.expiresAtMs) {
       drop(id);
+      return;
+    }
+    if (client.threadsVersion < 9) {
+      entry.watch?.suspend();
+      entry.watch = undefined;
+      entry.sessionSignal = undefined;
       return;
     }
     entry.watch?.suspend();
@@ -151,7 +158,7 @@ export function createContactQueueTracker(options: {
 
   return {
     watch(peer: string, receipt: TurnStartReceipt, client: ContactQueueWatchClient) {
-      if (!receipt.queueEntryId || !receipt.target.refusalReason || receipt.owner !== peer) return;
+      if (!receipt.queueEntryId || !receipt.target.refusalReason || receipt.owner !== peer || client.threadsVersion < 9) return;
       const id = JSON.stringify([peer, receipt.requestId]);
       drop(id);
       if (entries.size >= MAX_WATCHED_CONTACT_QUEUES) {
@@ -175,7 +182,7 @@ export function createContactQueueTracker(options: {
       entries.set(id, entry);
       start(id, entry, client);
     },
-    resume(peer?: string) {
+    resume(peer?: string, force = false) {
       const currentTime = now();
       for (const [id, entry] of [...entries]) {
         if (peer !== undefined && entry.peer !== peer && options.nextHop(entry.peer) !== peer) continue;
@@ -185,7 +192,13 @@ export function createContactQueueTracker(options: {
         }
         const client = options.client(entry.peer);
         if (!client || client.sessionSignal?.aborted) continue;
-        if (entry.watch && !entry.sessionSignal?.aborted && entry.sessionSignal === client.sessionSignal) continue;
+        if (client.threadsVersion < 9) {
+          entry.watch?.suspend();
+          entry.watch = undefined;
+          entry.sessionSignal = undefined;
+          continue;
+        }
+        if (!force && entry.watch && !entry.sessionSignal?.aborted && entry.sessionSignal === client.sessionSignal) continue;
         start(id, entry, client);
       }
     },

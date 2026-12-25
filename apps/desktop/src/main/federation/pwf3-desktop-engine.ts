@@ -1197,8 +1197,8 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   });
   const engine = {
     ...app, publisher,
-    resumeContactQueues(peer?: string) {
-      contactQueues.resume(peer);
+    resumeContactQueues(peer?: string, force = false) {
+      contactQueues.resume(peer, force);
     },
     // Only a direct peer can speak for its own containment or the role
     // it assigns this host. Neither claim can set our receive grants.
@@ -2379,14 +2379,16 @@ class SubmissionDigests {
   }
 }
 
-function durableLookup(client: Client, key: RequestKey, tag: TurnReceipt["tag"]): Lookup {
+function durableLookup(client: Client, key: RequestKey & { refusalReason?: true }, tag: TurnReceipt["tag"]): Lookup {
   return { tag, requestId: key.id, target: {
-    ...identity(key), ...(tag === "turn.start" && key.callerScope === FACTORY_ADMISSION_CALLER_SCOPE && { factoryAdmission: true as const }),
+    ...identity(key),
+    ...(tag === "turn.start" && key.callerScope === FACTORY_ADMISSION_CALLER_SCOPE && { factoryAdmission: true as const }),
+    ...(tag === "turn.start" && key.refusalReason && { refusalReason: true as const }),
   }, owner: client.peer,
     ...(key.callerScope !== undefined && { callerScope: key.callerScope }) };
 }
 
-async function readReceipt(client: Client, key: RequestKey, tag: TurnReceipt["tag"]) {
+async function readReceipt(client: Client, key: RequestKey & { refusalReason?: true }, tag: TurnReceipt["tag"]) {
   const result = await client.domain.receipt(durableLookup(client, key, tag), 5000, AbortSignal.timeout(5000));
   if (!result.ok && result.error.code === E.ERR_RESOURCE_NOT_FOUND) return null;
   const receipt = unwrap(result);

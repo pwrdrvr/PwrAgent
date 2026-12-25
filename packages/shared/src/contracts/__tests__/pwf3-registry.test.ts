@@ -765,4 +765,29 @@ it("gates queued contact refusal reasons on THREADS_CORE v9 and messaging scope"
     outcome: "cancelled",
     result: { refusalReason: "This thread now has Full Access, so your message was not sent." },
   });
+
+  // Receipt rejects refusalReason unless target.refusalReason was opted in and outcome is cancelled.
+  const withoutOptInLookup = encodeValue(receiptOp.requestSchema, {
+    tag: "turn.start", owner: "owner", requestId: "r", target: { backend: "codex", threadId: "t" },
+  });
+  const baseReceipt = {
+    requestId: "r", owner: "owner", payloadHash: new Uint8Array(32),
+    acceptedAtMs: 1n, updatedAtMs: 2n, expiresAtMs: 10n, queueEntryId: "q1",
+    result: { refusalReason: "Denied" }, tag: "turn.start" as const, snapshot: { epoch: 1n, seq: 2n },
+  };
+  for (const invalid of [
+    { ...baseReceipt, state: "completed" as const, outcome: "cancelled" as const, target: { backend: "codex", threadId: "t" } },
+    { ...baseReceipt, state: "completed" as const, outcome: "failed" as const, target },
+    { ...baseReceipt, state: "completed" as const, outcome: "completed" as const, target },
+    { ...baseReceipt, state: "dispatched" as const, target },
+  ]) {
+    expect(() => encodeValue(receiptOp.responseSchema, invalid)).toThrow(SchemaError);
+  }
+  const wireWithoutOptIn = encodeValue(receiptOp.responseSchema, {
+    ...baseReceipt, state: "completed", outcome: "cancelled", target,
+  });
+  // Mutate wire target to drop refusalReason (key 5) and verify decode rejects it.
+  const targetMap = (wireWithoutOptIn as Map<number, unknown>).get(12) as Map<number, unknown>;
+  targetMap.delete(5);
+  expect(() => validatePwf3Response("command.receipt", withoutOptInLookup, wireWithoutOptIn)).toThrow(SchemaError);
 });
