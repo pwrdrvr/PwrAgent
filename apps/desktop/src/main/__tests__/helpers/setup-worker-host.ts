@@ -1,4 +1,5 @@
 import { vi } from "vitest";
+import { canonicalizeNavigationPath } from "@pwragent/shared/directory-navigation";
 import { AssignedAgentStore } from "@pwragent/sqlite-storage/assigned-agent-store";
 import { SetupProposalStore } from "@pwragent/sqlite-storage/setup-proposal-store";
 import type { AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
@@ -10,7 +11,7 @@ import { SqliteOverlayStore } from "../../state/overlay-store-sqlite";
 import { StateDb } from "../../state/state-db";
 import { MockBackendClient, nonRepositoryCwd } from "./backend-registry-fixture";
 
-export const setupProject = "directory:" + nonRepositoryCwd;
+export const setupProject = "directory:" + canonicalizeNavigationPath(nonRepositoryCwd);
 
 /**
  * What the provider keeps across a PwrAgent restart. Measured against Codex

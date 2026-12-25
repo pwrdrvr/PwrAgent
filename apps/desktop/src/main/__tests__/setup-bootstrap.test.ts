@@ -1,4 +1,5 @@
 import { expect, it, vi } from "vitest";
+import { canonicalizeNavigationPath } from "@pwragent/shared/directory-navigation";
 import { AssignedAgentStore } from "@pwragent/sqlite-storage/assigned-agent-store";
 import { SetupProposalStore } from "@pwragent/sqlite-storage/setup-proposal-store";
 import type { SetupProposal } from "@pwragent/shared/setup-proposal";
@@ -11,7 +12,7 @@ import { MockBackendClient, nonRepositoryCwd } from "./helpers/backend-registry-
 import { setupProvider, setupWorkerReads } from "./helpers/setup-worker-host";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 
-const project = "directory:" + nonRepositoryCwd;
+const project = "directory:" + canonicalizeNavigationPath(nonRepositoryCwd);
 const worker = { backend: "codex", threadId: "worker" } as const;
 const approve = (p: SetupProposal) => ({ id: p.id, version: p.version, action: "approve" as const, grants: p.plan.requiredGrants });
 

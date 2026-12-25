@@ -14,7 +14,7 @@ import { createFactoryLaunchSpendStorage } from "../storage/factory-admission-st
 import { createFactoryRecoveryStorage } from "../storage/factory-recovery-storage";
 import { getResourceCheckoutService } from "../resource-checkouts/checkout-runtime";
 import { allowsForgeRepair, forgeObserverOrder, forgeProviderBlock, readForgeRouting } from "./forge-routing";
-import { navigationPathIdentity } from "@pwragent/shared/directory-navigation";
+import { canonicalizeNavigationPath, navigationPathIdentity } from "@pwragent/shared/directory-navigation";
 import {
   applyThreadReactionMutation,
   diffThreadReactionsForRemoteSync,
@@ -5060,7 +5060,9 @@ class DesktopAppServerService {
     const entry = await this.getOverlayStore().getDirectoryLaunchpad({ directoryKey: projectKey });
     // Explicit untracking removes dispatch authority but not the ability to inspect a registered checkout.
     const directory = trackedFactoryPath(projectKey, isFactoryProjectTracked(projectKey, config) || undefined, entry);
-    if (!directory || projectKey !== `directory:${directory}` || !await readFactoryGitCheckout(directory)) {
+    if (!directory || !projectKey.startsWith("directory:")
+      || canonicalizeNavigationPath(projectKey.slice("directory:".length)) !== canonicalizeNavigationPath(directory)
+      || !await readFactoryGitCheckout(directory)) {
       throw new Error("Select a registered local Git checkout in Factory.");
     }
     const origin = await readFactoryDeliveryRemote(directory);

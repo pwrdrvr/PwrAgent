@@ -6,6 +6,7 @@ import {
   createSetupProposalService, SetupBootstrapUncertain, SetupWorkerUnusable, type SetupPorts,
 } from "@pwragent/owner-core/setup-proposal-service";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
+import { canonicalizeNavigationPath } from "@pwragent/shared/directory-navigation";
 import type { AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import { replaceableSetupWorker, type SetupThread, type SetupWorkerState } from "@pwragent/shared/setup-proposal";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
@@ -42,7 +43,8 @@ const log = getMainLogger("pwragent:setup-proposals");
 /** Providers may report the resolved path of a project that was opened through a symlink. */
 async function inProject(row: AppServerThreadSummary, project: string) {
   const path = project.slice("directory:".length);
-  if (row.linkedDirectories.some(dir => dir.path === path)) return true;
+  const canonical = canonicalizeNavigationPath(path);
+  if (row.linkedDirectories.some(dir => canonicalizeNavigationPath(dir.path) === canonical)) return true;
   const resolve = (value: string) => realpath(value).catch(() => undefined);
   const target = await resolve(path);
   if (!target) return false;
@@ -82,9 +84,11 @@ export function desktopSetupProposals(
   };
   const local = (thread: SetupThread, project: string) => {
     if (!isAppServerBackendKind(thread.backend) || registry.getThreadInfo(thread)?.archived) return;
+    const expectedPath = project.startsWith("directory:") ? canonicalizeNavigationPath(project.slice("directory:".length)) : undefined;
     const row = registry.getCachedNavigationThread(thread);
     if (row && row.archivedAt === undefined && row.source === thread.backend && row.id === thread.threadId
-      && row.linkedDirectories.some(dir => "directory:" + dir.path === project)) return row;
+      && expectedPath !== undefined
+      && row.linkedDirectories.some(dir => canonicalizeNavigationPath(dir.path) === expectedPath)) return row;
   };
   const bootstrap = overlay.setupBootstrap;
   // The recorded worker never runs a turn, so no listing includes it and a

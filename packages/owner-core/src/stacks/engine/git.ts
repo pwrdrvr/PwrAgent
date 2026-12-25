@@ -3,6 +3,25 @@ import type { GitRunner, RefMove, WorktreeFollow } from "./types";
 export const branchRef = (branch: string) => `refs/heads/${branch}`;
 export const isOid = (value: string) => /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value);
 
+/** Git's check_refname_format(ref, 0) for printable ASCII refs. Non-ASCII
+ * falls back to Git so platform encoding rules stay owned by Git. */
+export function isAsciiValidGitRefFormat(ref: string): boolean | undefined {
+  if (!ref || ref.startsWith("/") || ref.endsWith("/") || ref.endsWith(".") || !ref.includes("/")) return false;
+  if (ref.includes("..") || ref.includes("@{") || ref.includes("//")) return false;
+  for (let i = 0; i < ref.length; i++) {
+    const code = ref.charCodeAt(i);
+    if (code >= 0x80) return undefined;
+    if (code <= 0x20 || code === 0x7f || code === 0x7e || code === 0x5e
+      || code === 0x3a || code === 0x3f || code === 0x2a || code === 0x5b || code === 0x5c) {
+      return false;
+    }
+  }
+  for (const component of ref.split("/")) {
+    if (!component || component.startsWith(".") || component.endsWith(".lock")) return false;
+  }
+  return true;
+}
+
 function overlaps(dirty: string[], diff: string): string[] {
   const changed = diff.split("\0").filter(Boolean);
   return dirty.filter(file => changed.some(name => name === file || name.startsWith(file + "/") || file.startsWith(name + "/")));
@@ -21,9 +40,41 @@ export class StackGit {
     return result.stdout;
   }
 
+  async checkRefFormat(ref: string): Promise<void> {
+    const ascii = isAsciiValidGitRefFormat(ref);
+    if (ascii === true) return;
+    if (ascii === false) throw new Error(`Invalid Git ref format: ${ref}`);
+    await this.output(["check-ref-format", ref]);
+  }
+
+  async tips(branches: readonly string[]): Promise<Record<string, string | null>> {
+    const unique = [...new Set(branches)];
+    if (!unique.length) return {};
+    const refToBranch = new Map<string, string>();
+    for (const branch of unique) {
+      const ref = branchRef(branch);
+      await this.checkRefFormat(ref);
+      refToBranch.set(ref, branch);
+    }
+    const result: Record<string, string | null> = Object.fromEntries(unique.map(branch => [branch, null]));
+    const output = await this.output(["for-each-ref", "--format=%(refname) %(objectname)", "--", ...refToBranch.keys()]);
+    for (const line of output.split(/\r?\n/)) {
+      if (!line) continue;
+      const space = line.indexOf(" ");
+      if (space <= 0) continue;
+      const ref = line.slice(0, space);
+      const oid = line.slice(space + 1).trim();
+      const branch = refToBranch.get(ref);
+      if (branch === undefined) continue;
+      if (!isOid(oid)) throw new Error(`Cannot read ${ref}`);
+      result[branch] = oid;
+    }
+    return result;
+  }
+
   async tip(branch: string): Promise<string | null> {
     const ref = branchRef(branch);
-    await this.output(["check-ref-format", ref]);
+    await this.checkRefFormat(ref);
     const result = await this.run(["show-ref", "--verify", "--hash", ref]);
     if (result.exitCode === 128 && !result.stdout) {
       const exists = await this.run(["show-ref", "--exists", ref]);
@@ -42,7 +93,7 @@ export class StackGit {
 
   async transaction(moves: RefMove[], expected: Record<string, string | null>, extraCommands: string[] = []) {
     for (const branch of new Set([...Object.keys(expected), ...moves.map(move => move.branch)])) {
-      await this.output(["check-ref-format", branchRef(branch)]);
+      await this.checkRefFormat(branchRef(branch));
     }
     const oids = [...Object.values(expected), ...moves.flatMap(({ old, next }) => [old, next])];
     if (oids.some(oid => oid !== null && (typeof oid !== "string" || !isOid(oid)))) {
@@ -118,10 +169,16 @@ export class StackGit {
 
   private async requireCheckout(path: string, branch: string): Promise<void> {
     const common = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
-    const [directory, prefix] = (await this.output([...common, "--show-prefix"], undefined, path)).split(/\r?\n/);
-    const expected = (await this.output(common)).trimEnd();
-    const head = await this.run(["symbolic-ref", "-q", "HEAD"], undefined, path);
-    if (directory !== expected || prefix !== "" || head.exitCode !== 0 || head.stdout.trim() !== branchRef(branch)) {
+    const [info, expectedRaw] = await Promise.all([
+      this.output([...common, "--show-prefix", "--symbolic-full-name", "HEAD"], undefined, path),
+      path === this.cwd ? Promise.resolve(undefined) : this.output(common),
+    ]);
+    const lines = info.split(/\r?\n/);
+    const directory = lines[0];
+    const prefix = lines[1];
+    const head = lines[2]?.trim();
+    const expected = expectedRaw === undefined ? directory : expectedRaw.trimEnd();
+    if (!directory || directory !== expected || prefix !== "" || head !== branchRef(branch)) {
       throw new Error(`Stack worktree is missing or changed: ${path}`);
     }
   }
@@ -140,10 +197,12 @@ export class StackGit {
     const blocked = [];
     for (const follow of follows) {
       const { branch, path, old, next } = follow;
-      await this.requireCheckout(path, branch);
-      const porcelain = await this.output(["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored", "--no-renames", "--ignore-submodules=none"], undefined, path);
+      const [, porcelain, diff] = await Promise.all([
+        this.requireCheckout(path, branch),
+        this.output(["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored", "--no-renames", "--ignore-submodules=none"], undefined, path),
+        this.output(["diff-tree", "-r", "--name-only", "--no-renames", "-z", old, next]),
+      ]);
       const dirty = porcelain.split("\0").filter(Boolean).map(entry => entry.slice(3).replace(/\/$/, ""));
-      const diff = await this.output(["diff-tree", "-r", "--name-only", "--no-renames", "-z", old, next]);
       const files = overlaps(dirty, diff);
       if (files.length) blocked.push({ path, files });
       else await this.output(["read-tree", "--dry-run", "-m", "-u", old, next], undefined, path);
@@ -153,12 +212,15 @@ export class StackGit {
 
   async follow(worktree: WorktreeFollow): Promise<void> {
     const { branch, path, old, next } = worktree;
-    await this.requireCheckout(path, branch);
-    if (await this.tip(branch) !== next) {
+    const [, tip, ignored, diff] = await Promise.all([
+      this.requireCheckout(path, branch),
+      this.tip(branch),
+      this.output(["ls-files", "--others", "--ignored", "--exclude-standard", "-z"], undefined, path),
+      this.output(["diff-tree", "-r", "--name-only", "--no-renames", "-z", old, next]),
+    ]);
+    if (tip !== next) {
       throw new Error(`Worktree changed while applying the stack: ${path}`);
     }
-    const ignored = await this.output(["ls-files", "--others", "--ignored", "--exclude-standard", "-z"], undefined, path);
-    const diff = await this.output(["diff-tree", "-r", "--name-only", "--no-renames", "-z", old, next]);
     const files = overlaps(ignored.split("\0").filter(Boolean), diff);
     if (files.length) throw new Error(`Ignored local files in ${path}: ${files.join(", ")}`);
     await this.output(["read-tree", "-m", "-u", old, next], undefined, path);

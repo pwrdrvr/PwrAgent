@@ -8,8 +8,7 @@ export function stackRoot(stack: GhStack): string | undefined {
 }
 
 async function collectTips(git: StackGit, branches: GhStackBranch[]) {
-  const entries = await Promise.all(branches.map(async ({ branch }) => [branch, await git.tip(branch)] as const));
-  return Object.fromEntries(entries);
+  return await git.tips(branches.map(({ branch }) => branch));
 }
 
 function requireTip(tips: StackPlan["expectedTips"], branch: string): string {

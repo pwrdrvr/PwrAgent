@@ -2,6 +2,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import { StackEngine, type GitRunner } from "../index";
+import { isAsciiValidGitRefFormat, StackGit } from "../git";
 import { StackCoordinator } from "../../stack-coordinator";
 import { commit, git, memoryStore, repository, runner, withRepo, withStack } from "./fixture.test-support";
 
@@ -201,4 +202,67 @@ test("a patch newly present upstream is accounted for in the proof", () => withR
   expect(plan.steps[0].proof).toEqual({ preserved: 0, dropped: [{ commit: tip, id: expect.any(String) }] });
   await engine.apply(plan, "upstream-patch", 1);
   expect(await git(cwd, "diff", upstream, "layer")).toBe("");
+}));
+
+test("StackGit.checkRefFormat matches git check-ref-format and skips subprocesses for ASCII refs", () => withRepo(async (cwd) => {
+  const calls: string[][] = [];
+  const tracked: GitRunner = {
+    run: (dir, args, opts) => {
+      calls.push(args);
+      return runner.run(dir, args, opts);
+    },
+  };
+  const stackGit = new StackGit(tracked, cwd);
+  const refs = [
+    "refs/heads/main",
+    "refs/heads/feature/a-1_b.c",
+    "refs/heads/@",
+    "refs/heads/a..b",
+    "refs/heads/.hidden",
+    "refs/heads/foo.lock",
+    "refs/heads/foo/bar/",
+    "refs/heads/foo@{0}",
+    "refs/heads/a~1",
+    "refs/heads/a^2",
+    "refs/heads/a:b",
+    "refs/heads/a?b",
+    "refs/heads/a*b",
+    "refs/heads/a[b",
+    "refs/heads/a\\b",
+    "refs/heads/a b",
+    "bare-without-slash",
+    "@",
+  ];
+  for (const ref of refs) {
+    const expected = (await runner.run(cwd, ["check-ref-format", ref])).exitCode === 0;
+    expect(isAsciiValidGitRefFormat(ref), ref).toBe(expected);
+    if (expected) {
+      await expect(stackGit.checkRefFormat(ref)).resolves.toBeUndefined();
+    } else {
+      await expect(stackGit.checkRefFormat(ref)).rejects.toThrow(/Invalid Git ref format/);
+    }
+  }
+  expect(calls.filter(args => args[0] === "check-ref-format")).toHaveLength(0);
+  expect(isAsciiValidGitRefFormat("refs/heads/café")).toBeUndefined();
+  await expect(stackGit.checkRefFormat("refs/heads/café")).resolves.toBeUndefined();
+  expect(calls.filter(args => args[0] === "check-ref-format")).toEqual([["check-ref-format", "refs/heads/café"]]);
+}));
+
+test("StackGit.tips matches StackGit.tip across existing, missing, and prefix-overlapping branches", () => withRepo(async (cwd, base) => {
+  await git(cwd, "switch", "-qc", "feature/a");
+  const branchA = await commit(cwd, "a.txt", "a\n");
+  await git(cwd, "switch", "-qc", "feature/a-2", "main");
+  const branchA2 = await commit(cwd, "a2.txt", "a2\n");
+  await git(cwd, "switch", "-q", "main");
+  const calls: string[][] = [];
+  const stackGit = new StackGit({
+    run: (dir, args, opts) => {
+      calls.push(args);
+      return runner.run(dir, args, opts);
+    },
+  }, cwd);
+  const tips = await stackGit.tips(["main", "feature/a", "feature/a-2", "missing", "main"]);
+  expect(tips).toEqual({ main: base, "feature/a": branchA, "feature/a-2": branchA2, missing: null });
+  expect(calls).toHaveLength(1);
+  expect(calls[0]?.[0]).toBe("for-each-ref");
 }));
