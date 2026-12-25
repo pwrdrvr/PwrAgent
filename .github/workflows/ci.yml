@@ -505,7 +505,7 @@ jobs:
         uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
         timeout-minutes: 10
         with:
-          node-version: "^24.22.1"
+          node-version: "^24.24.0"
           cache-electron: "true"
           lookup-only: "true"
 
@@ -521,7 +521,7 @@ jobs:
           persist-credentials: false
       - uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
         with:
-          node-version: "^24.22.1"
+          node-version: "^24.24.0"
       - name: Lint the app and test scripts when workspace Lint is skipped
         if: needs.changes.outputs.code_impacting == 'false'
         run: |
@@ -569,7 +569,7 @@ jobs:
         uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
         timeout-minutes: 10
         with:
-          node-version: "^24.22.1"
+          node-version: "^24.24.0"
           cache-electron: "true"
 
       - name: Resolve model request benchmark runtime directory
@@ -708,7 +708,7 @@ jobs:
         uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
         timeout-minutes: 10
         with:
-          node-version: "^24.22.1"
+          node-version: "^24.24.0"
           cache-electron: "true"
 
       - name: Build
@@ -737,7 +737,7 @@ jobs:
       - name: Install Node.js and dependencies
         uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
         with:
-          node-version: "^24.22.1"
+          node-version: "^24.24.0"
           cache-electron: "true"
 
       - name: Resolve Chromium headless shell cache key
@@ -840,7 +840,7 @@ jobs:
         uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
         timeout-minutes: 10
         with:
-          node-version: "^24.22.1"
+          node-version: "^24.24.0"
           cache-electron: "true"
 
       - name: Install ripgrep
@@ -1140,7 +1140,7 @@ jobs:
         uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
         timeout-minutes: 10
         with:
-          node-version: "^24.22.1"
+          node-version: "^24.24.0"
           working-directory: .
           cache-electron: "true"
           lookup-only: "true"
@@ -1162,7 +1162,7 @@ jobs:
         uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
         timeout-minutes: 10
         with:
-          node-version: "^24.22.1"
+          node-version: "^24.24.0"
           working-directory: .
           cache-electron: "true"
 
@@ -1194,7 +1194,7 @@ jobs:
         uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
         timeout-minutes: 10
         with:
-          node-version: "^24.22.1"
+          node-version: "^24.24.0"
           working-directory: .
           cache-electron: "true"
 
@@ -1311,7 +1311,7 @@ jobs:
         uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
         timeout-minutes: 10
         with:
-          node-version: "^24.22.1"
+          node-version: "^24.24.0"
           working-directory: .
           cache-electron: "true"
 
@@ -1400,7 +1400,7 @@ jobs:
         uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
         timeout-minutes: 15
         with:
-          node-version: "^24.22.1"
+          node-version: "^24.24.0"
           working-directory: .
           cache-electron: "true"
 
@@ -1474,7 +1474,7 @@ jobs:
         uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
         timeout-minutes: 10
         with:
-          node-version: "^24.22.1"
+          node-version: "^24.24.0"
           cache-electron: "true"
 
       - name: Install Linux window manager
@@ -1579,7 +1579,7 @@ jobs:
         uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
         timeout-minutes: 10
         with:
-          node-version: "^24.22.1"
+          node-version: "^24.24.0"
           cache-electron: "true"
 
       - name: Install Linux window manager
@@ -1704,7 +1704,7 @@ jobs:
         uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
         timeout-minutes: 10
         with:
-          node-version: "^24.22.1"
+          node-version: "^24.24.0"
           cache-electron: "true"
 
       - name: Install Linux window manager
@@ -1914,7 +1914,7 @@ jobs:
         uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
         timeout-minutes: 10
         with:
-          node-version: "^24.22.1"
+          node-version: "^24.24.0"
           cache-electron: "true"
           lookup-only: "true"
 
@@ -1965,7 +1965,7 @@ jobs:
             uses: pwrdrvr/configure-nodejs@2b052650176a940c4aaf67b88ba87b4f58ed5c46 # v1.8.0
             timeout-minutes: 10
             with:
-              node-version: "^24.22.1"
+              node-version: "^24.24.0"
               dependency-cache: none
               cache-electron: "true"
 
@@ -2127,7 +2127,7 @@ jobs:
         uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
         timeout-minutes: 10
         with:
-          node-version: "^24.22.1"
+          node-version: "^24.24.0"
           cache-electron: "true"
 
       - name: Download the test plan
@@ -2284,7 +2284,7 @@ jobs:
       - name: Install Node.js and dependencies
         uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
         with:
-          node-version: "^24.22.1"
+          node-version: "^24.24.0"
           working-directory: .
           cache-electron: "true"
 
@@ -2567,7 +2567,7 @@ jobs:
       - name: Install Node.js and dependencies
         uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
         with:
-          node-version: "^24.22.1"
+          node-version: "^24.24.0"
 
       - name: Plan the affected tests
         env:
