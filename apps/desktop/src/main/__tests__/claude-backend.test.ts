@@ -4129,7 +4129,7 @@ describe("Claude SDK backend", () => {
     });
     const input = [{ type: "text" as const, text: "Start" }];
     /** Answers each prompt. `wake` has Claude schedule its own wake-up in the first turn. */
-    async function factoryFixture({ wake }: { wake: boolean }) {
+    async function factoryFixture({ wake, providerEnvRevision }: { wake: boolean; providerEnvRevision?: () => string }) {
       const answers: string[] = [];
       const controls = verified();
       const f = await fixture(async function* (options, prompt) {
@@ -4147,6 +4147,7 @@ describe("Claude SDK backend", () => {
       const backend = f.openBackend({
         ...f.backendOptions,
         inspectInstallation: async () => ({ executable: "/fixture/claude", authStatus: "signed-in", authMethod: "claude-account" }),
+        ...(providerEnvRevision ? { providerEnvRevision } : {}),
       });
       const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
       await backend.startTurn({ threadId, input, model: "opus" });
@@ -4212,6 +4213,70 @@ describe("Claude SDK backend", () => {
         expect(factorySubmitting).not.toHaveBeenCalled();
         expect(f.answers).toHaveLength(1);
         expect(f.run).toHaveBeenCalledOnce();
+      }
+    });
+
+    type Loss = "closed" | "dropped" | "replaced" | "environment" | "signed-in-again" | "other-account";
+    const losses: Loss[] = ["closed", "dropped", "replaced", "environment", "signed-in-again", "other-account"];
+    /** Sends one Factory turn. The identity is lost as the send resumes from its `at`th await, counted from zero. */
+    async function sendLosing(loss?: Loss, at = -1) {
+      let revision = "one";
+      const f = await factoryFixture({ wake: true, providerEnvRevision: () => revision });
+      const { backend, threadId } = f;
+      const sessions = backend["sessions"];
+      const live = sessions.get(threadId)!;
+      const factoryAccountId = backend.factorySessionAccountId(threadId, "sonnet")!;
+      const lose: Record<Loss, () => void> = {
+        closed: () => void backend["closeSession"](live),
+        dropped: () => void sessions.delete(threadId),
+        // The same account in another process never confirmed this selection.
+        replaced: () => void sessions.set(threadId, { ...live }),
+        environment: () => { revision = "two"; },
+        "signed-in-again": () => { backend["launchEpoch"] += 1; },
+        "other-account": () => void sessions.set("other", { ...live, providerAccount: { accountId: "b".repeat(64), planType: "pro" } }),
+      };
+      const seams: string[] = [];
+      const factorySubmitting = vi.fn();
+      const seam = <T extends object>(target: T, name: keyof T & string) => {
+        type Step = (...args: unknown[]) => Promise<unknown>;
+        const spy = vi.spyOn(target as Record<string, Step>, name);
+        // A control is already a mock, and spying on it returns that mock.
+        const original = spy.getMockImplementation() ?? (Object.getPrototypeOf(target) as Record<string, Step>)[name]!;
+        spy.mockImplementation(async (...args) => {
+          const result = await original.apply(target, args);
+          if (!factorySubmitting.mock.calls.length && seams.push(name) - 1 === at && loss) lose[loss]();
+          return result;
+        });
+      };
+      for (const name of ["setModel", "applyFlagSettings", "setMcpServers"] as const) seam(f.controls, name);
+      for (const name of ["read", "save", "append"] as const) seam(f.store, name);
+      seam(backend as unknown as { emit(): Promise<void> }, "emit");
+      const outcome = await backend.startTurn({
+        threadId, input, model: "sonnet", reasoningEffort: "high", factoryAccountId, factorySubmitting,
+      }).then(() => "sent", () => "refused");
+      if (outcome === "sent") await f.waitForTurn();
+      const result = {
+        outcome, submitted: factorySubmitting.mock.calls.length, prompts: f.answers.length - 1, processes: f.run.mock.calls.length,
+      };
+      sessions.delete("other");
+      if (loss === "dropped" || loss === "replaced") sessions.set(threadId, live);
+      return { seams, result };
+    }
+
+    // The last awaits are inside the opening turn, after every earlier identity check has passed.
+    // MBT_RUNS widens this to every await in the send.
+    it("submits nothing when the identity is lost at an await before submission", async () => {
+      const clean = await sendLosing();
+      expect(clean.result).toEqual({ outcome: "sent", submitted: 1, prompts: 1, processes: 1 });
+      expect(clean.seams).toEqual(expect.arrayContaining(["setModel", "applyFlagSettings", "read", "append", "emit"]));
+      const last = clean.seams.length - 1;
+      for (let at = process.env.MBT_RUNS ? 0 : last; at <= last; at++) {
+        for (const loss of losses) {
+          const { seams, result } = await sendLosing(loss, at);
+          expect(seams.length).toBeGreaterThan(at);
+          expect({ loss, at, seam: seams[at], ...result })
+            .toEqual({ loss, at, seam: clean.seams[at], outcome: "refused", submitted: 0, prompts: 0, processes: 1 });
+        }
       }
     });
   });

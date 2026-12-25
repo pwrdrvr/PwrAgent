@@ -12,17 +12,21 @@ const roles = ["investigation", "review", "repair"] as const;
 type Role = typeof roles[number];
 const account = "a".repeat(64);
 /** "closed" is an ordinary completed turn. "retained" is an idle session Claude's own wake keeps open. */
-type Session = "closed" | "retained" | "background" | "other-account";
+type Session = "closed" | "retained" | "background" | "other-account"
+  /** A first turn is running and Claude has not reported the account yet. */
+  | "starting";
 type World = {
   sessions: Session[];
-  codexThreads: ("plain" | "provider")[];
+  codexThreads: ("plain" | "provider" | "busy")[];
+  /** A third provider that also advertises a Codex model ID. Dispatch counts it even while it is unavailable. */
+  gemini?: "down" | "up";
   models: Record<Role, string> & { fallback?: string };
   confirmed: boolean;
   codexHeld: boolean;
 };
-const ids = ["gpt-main", "gpt-other", "opus", "sonnet[1m]", "gpt-mini"];
+const ids = ["gpt-main", "gpt-other", "opus", "sonnet[1m]", "gpt-mini", "gemini-pro"];
 
-function world({ sessions, codexThreads, models, confirmed, codexHeld }: World) {
+function world({ sessions, codexThreads, models, confirmed, codexHeld, gemini }: World) {
   const claude = new Map(sessions.map((session, i) => ["claude-" + i, session]));
   const live = [...claude.values()].some((session) => session === "retained" || session === "background");
   const backends = [
@@ -34,17 +38,25 @@ function world({ sessions, codexThreads, models, confirmed, codexHeld }: World) 
     { kind: "claude", available: true, capabilities: { startTurn: true, reviewRunner: true },
       ...live ? { account: { accountId: account, planType: "max" } } : {},
       launchpadOptions: { models: [{ id: "opus" }, { id: "sonnet[1m]" }] } },
+    ...gemini ? [{ kind: "acp:gemini", available: gemini === "up", account: { accountId: "gemini-account", planType: "pro" },
+      capabilities: { startTurn: true, reviewRunner: true },
+      launchpadOptions: { models: [{ id: "gemini-pro" }, { id: "gpt-other" }] } }] : [],
   ] as unknown as BackendSummary[];
+  const busy = ({ threadId }: { threadId: string }) => ["background", "starting"].includes(claude.get(threadId) ?? "")
+    || codexThreads[Number(threadId.replace("codex-", ""))] === "busy";
+  /** Each one rebuilds the whole index of running work in the real owner. */
+  const activitySnapshot = vi.fn();
   const owner = {
     listBackends: async () => ({ backends, fetchedAt: 0 }),
     codexThreadProvider: (id: string) => codexThreads[Number(id.replace("codex-", ""))] === "provider" ? "custom" : undefined,
     factoryClaudeAccount: vi.fn((id: string, model?: string) => {
       const session = claude.get(id);
-      if (!session || session === "closed" || model === "sonnet[1m]") return;
+      if (!session || session === "closed" || session === "starting" || model === "sonnet[1m]") return;
       return session === "other-account" ? "b".repeat(64) : account;
     }),
-    stackThreadActive: ({ threadId }: { threadId: string }) => claude.get(threadId) === "background",
-    factoryReviewerSupported: (kind: string) => kind === "codex",
+    stackThreadActive: (thread: { threadId: string }) => { activitySnapshot(); return busy(thread); },
+    stackThreadActivity: () => { activitySnapshot(); return busy; },
+    factoryReviewerSupported: (kind: string) => kind !== "claude",
     factoryUsageWindows: () => [],
   } as unknown as DispatchReadinessOwner;
   const threads = [
@@ -68,17 +80,18 @@ function world({ sessions, codexThreads, models, confirmed, codexHeld }: World) 
     }, owner, () => [], () => 100);
     return decision.effective;
   };
-  return { owner, backends, setup, threads, dispatches };
+  return { owner, backends, setup, threads, dispatches, busy, activitySnapshot };
 }
 
 const worlds: fc.Arbitrary<World> = fc.record({
-  sessions: fc.array(fc.constantFrom<Session>("closed", "retained", "background", "other-account"), { maxLength: 4 }),
-  codexThreads: fc.array(fc.constantFrom("plain" as const, "provider" as const), { maxLength: 3 }),
+  sessions: fc.array(fc.constantFrom<Session>("closed", "retained", "background", "other-account", "starting"), { maxLength: 4 }),
+  codexThreads: fc.array(fc.constantFrom("plain" as const, "provider" as const, "busy" as const), { maxLength: 3 }),
   models: fc.record({
     investigation: fc.constantFrom(...ids), review: fc.constantFrom(...ids), repair: fc.constantFrom(...ids),
     fallback: fc.option(fc.constantFrom(...ids), { nil: undefined }),
   }),
   confirmed: fc.boolean(), codexHeld: fc.boolean(),
+  gemini: fc.option(fc.constantFrom("down" as const, "up" as const), { nil: undefined }),
 });
 
 it("explains exactly what the authority refuses and offers exactly what it would accept", async () => {
@@ -109,7 +122,7 @@ it("groups threads without changing what any one of them would be told", () => {
     const expected = new Map<string, number>();
     for (const thread of f.threads) {
       for (const role of roles) {
-        const hold = f.owner.stackThreadActive(thread)
+        const hold = f.busy(thread)
           ? { model: state.models[role], reason: FACTORY_THREAD_ACTIVE, alternatives: [], alternativeCount: 0 }
           : factoryThreadDispatchHold(f.setup, f.owner, f.backends, 100, thread, role);
         if (!hold) continue;
@@ -169,19 +182,28 @@ it("offers a Codex reviewer for a Claude review and marks only the confirmed fal
   expect(review(false).map((item) => item.approval)).toEqual(["operator", "operator"]);
 });
 
-it("inspects the catalog once per cause rather than once per closed thread", () => {
+// Dispatch and routing_rule_test refuse a busy thread on every provider, before they look at any session.
+it("reports running work on every provider, and never calls a starting Claude session closed", () => {
+  const f = world({ ...base, sessions: ["starting"], codexThreads: ["busy", "plain"], models: { investigation: "gpt-main", review: "gpt-main", repair: "gpt-main" } });
+  const active = { model: "gpt-main", reason: FACTORY_THREAD_ACTIVE, alternatives: [], alternativeCount: 0, roles: [...roles], threads: 1 };
+  expect(factoryProjectDispatchHolds(f.setup, f.owner, f.backends, 100)).toEqual([
+    { ...active, threadBackend: "claude" }, { ...active, threadBackend: "codex" },
+  ]);
+});
+
+it.each<Session>(["closed", "retained"])("inspects the catalog and running work once per cause rather than once per %s thread", (session) => {
   const visits = (count: number) => {
-    const f = world({ ...base, sessions: Array<Session>(count).fill("closed"), models: { investigation: "opus", review: "opus", repair: "opus" } });
+    const f = world({ ...base, sessions: Array<Session>(count).fill(session), models: { investigation: "gpt-main", review: "gpt-mini", repair: "gpt-main" } });
     let reads = 0;
-    const models = f.backends[0]!.launchpadOptions!.models!.map((model) => new Proxy(model, {
-      get: (target, key) => { if (key === "id") reads++; return Reflect.get(target, key); },
-    }));
-    const backends = [{ ...f.backends[0]!, launchpadOptions: { models } }, f.backends[1]!] as BackendSummary[];
+    const backends = f.backends.map((entry) => ({ ...entry, launchpadOptions: { models: entry.launchpadOptions!.models!.map((model) => new Proxy(model, {
+      get: (target, key) => { reads++; return Reflect.get(target, key); },
+    })) } })) as BackendSummary[];
     factoryProjectDispatchHolds(f.setup, f.owner, backends, 100);
-    return { reads, session: vi.mocked(f.owner.factoryClaudeAccount).mock.calls.length };
+    return { reads, activity: f.activitySnapshot.mock.calls.length, session: vi.mocked(f.owner.factoryClaudeAccount).mock.calls.length };
   };
-  const one = visits(1);
-  const many = visits(400);
-  expect(many.reads).toBe(one.reads);
-  expect(many.session).toBe(one.session + 399);
+  const [one, many, more] = [visits(1), visits(200), visits(400)];
+  expect(many).toMatchObject({ reads: one.reads, activity: 1 });
+  expect(more).toMatchObject({ reads: one.reads, activity: 1 });
+  // Identity reads stay linear in threads: one for a closed session, and one more per Claude model for a live one.
+  expect(more.session - many.session).toBe(200 * (session === "closed" ? 1 : 3));
 });

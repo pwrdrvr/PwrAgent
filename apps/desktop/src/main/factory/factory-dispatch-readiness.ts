@@ -7,7 +7,7 @@ import { factoryDispatchThread } from "./factory-dispatch-backend";
 import type { LaunchRole } from "./factory-launch-review-ports";
 import { codingResolver, type CodingOwner } from "./factory-selection-policy";
 
-export type DispatchReadinessOwner = CodingOwner & Pick<DesktopBackendRegistry, "stackThreadActive">;
+export type DispatchReadinessOwner = CodingOwner & Pick<DesktopBackendRegistry, "stackThreadActivity">;
 type Setup = Pick<FactoryProjectSetupSnapshot, "automation" | "plan" | "assignment" | "eligibleThreadRefs">;
 type Thread = { backend: BackendSummary["kind"]; threadId: string };
 
@@ -16,7 +16,7 @@ const ALTERNATIVE_LIMIT = 8;
 const roles: LaunchRole[] = ["investigation", "review", "repair"];
 
 /** Reads the same checks dispatch uses. It opens no session, selects nothing and reserves nothing. */
-function dispatchInspector(setup: Setup, owner: DispatchReadinessOwner, backends: readonly BackendSummary[], now: number) {
+function dispatchInspector(setup: Setup, owner: CodingOwner, backends: readonly BackendSummary[], now: number) {
   const { automation, plan, assignment } = setup;
   const { models, resolve } = codingResolver(owner, backends, now);
   const confirmed = !plan.holds.length && plan.digest === assignment.attestedPlanDigest;
@@ -41,7 +41,7 @@ function dispatchInspector(setup: Setup, owner: DispatchReadinessOwner, backends
 }
 
 export function factoryThreadDispatchHold(
-  setup: Setup, owner: DispatchReadinessOwner, backends: readonly BackendSummary[], now: number, thread: Thread, role: LaunchRole,
+  setup: Setup, owner: CodingOwner, backends: readonly BackendSummary[], now: number, thread: Thread, role: LaunchRole,
 ) {
   return dispatchInspector(setup, owner, backends, now)(thread, role);
 }
@@ -50,17 +50,21 @@ export function factoryThreadDispatchHold(
 export function factoryProjectDispatchHolds(
   setup: Setup, owner: DispatchReadinessOwner, backends: readonly BackendSummary[], now: number,
 ): FactoryProjectDispatchHold[] {
+  const threadActive = owner.stackThreadActivity();
+  const claudeModels = [...new Set(backends.filter((entry) => entry.kind === "claude")
+    .flatMap((entry) => entry.launchpadOptions?.models?.map((model) => model.id) ?? []))];
   const scopes = new Map<string, { thread: Thread; threads: number; active: boolean }>();
   for (const ref of setup.eligibleThreadRefs) {
     const parsed = factoryDispatchThread([ref]);
     if (!parsed) continue;
     const thread = { backend: parsed.backend, threadId: parsed.threadId };
-    // Only these facts vary between threads of one backend. A live Claude session is
-    // rare enough to inspect alone, and is the one case where activity hides a valid identity.
-    const live = thread.backend === "claude" && owner.factoryClaudeAccount(thread.threadId) !== undefined;
-    const active = live && owner.stackThreadActive(thread);
-    const key = JSON.stringify([thread.backend, live && !active && thread.threadId, active,
-      thread.backend === "codex" && Boolean(owner.codexThreadProvider(thread.threadId))]);
+    // Dispatch refuses a busy thread before it reads any session. Among idle threads of one
+    // backend, only the provider pin and the identity a live Claude session gives each model vary.
+    const active = threadActive(thread);
+    const account = !active && thread.backend === "claude" ? owner.factoryClaudeAccount(thread.threadId) : undefined;
+    const key = JSON.stringify([thread.backend, active,
+      account !== undefined && [account, ...claudeModels.map((model) => owner.factoryClaudeAccount(thread.threadId, model))],
+      !active && thread.backend === "codex" && Boolean(owner.codexThreadProvider(thread.threadId))]);
     const scope = scopes.get(key);
     if (scope) scope.threads++;
     else scopes.set(key, { thread, threads: 1, active });

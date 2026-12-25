@@ -5087,7 +5087,7 @@ class DesktopAppServerService {
         warnings.push("Local ownership inventory unavailable.");
         return [];
       }),
-      getDesktopBackendRegistry().listBackends().catch(() => undefined),
+      getDesktopBackendRegistry().listBackends({ includeUnavailable: true }).catch(() => undefined),
       getDesktopSettingsService().readFactoryDecisionBindings().catch(() => undefined),
     ]);
     if (!identity?.instanceId || !getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld) {
@@ -5102,8 +5102,9 @@ class DesktopAppServerService {
       config: store.read("factory"), localOnly: !origin, repositoryKey,
       jevModel: bindings?.jev?.model,
       decisionRevision: (model) => model && decision(model)?.model === model ? decision(model)?.accountRevision : undefined,
-      ...factorySetupModelCatalog(summaries?.backends ?? [], [bindings?.jev, bindings?.openai]),
+      ...factorySetupModelCatalog((summaries?.backends ?? []).filter((entry) => entry.available), [bindings?.jev, bindings?.openai]),
       ...(summaries ? {
+        // Dispatch also reads unavailable providers. One of them can make a model ID ambiguous.
         dispatchHolds: (setup: FactoryProjectSetupSnapshot) =>
           factoryProjectDispatchHolds(setup, getDesktopBackendRegistry(), summaries.backends, Date.now()),
       } : {}),

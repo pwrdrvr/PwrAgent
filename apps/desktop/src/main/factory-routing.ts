@@ -4,7 +4,8 @@ import {
 } from "@pwragent/shared/turn-routing";
 import { BUILTIN_PR_LATE_WORKFLOW_ID } from "@pwragent/shared/factory-workflow";
 import { factoryDispatchThread } from "./factory/factory-dispatch-backend";
-import { FACTORY_THREAD_ACTIVE, factoryThreadDispatchHold, type DispatchReadinessOwner } from "./factory/factory-dispatch-readiness";
+import { FACTORY_THREAD_ACTIVE, factoryThreadDispatchHold } from "./factory/factory-dispatch-readiness";
+import type { CodingOwner } from "./factory/factory-selection-policy";
 import { factoryUsage } from "./factory/factory-selection-policy";
 import { selectFactoryCoding } from "./factory-selection";
 import type { FactoryLaunchOwner } from "./factory-automatic-scheduler";
@@ -60,7 +61,7 @@ export async function factoryRouting(service: TurnRoutingService, request: unkno
 }
 
 export type FactoryRoutingOwner = {
-  registry: DispatchReadinessOwner & Pick<import("./app-server/backend-registry").DesktopBackendRegistry, "hasActiveTurn">;
+  registry: CodingOwner & Pick<import("./app-server/backend-registry").DesktopBackendRegistry, "hasActiveTurn" | "stackThreadActive">;
   readSetup: FactoryLaunchOwner["readSetup"];
   now?: () => number;
 };

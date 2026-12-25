@@ -3,6 +3,7 @@ import { codexProviderIdOfModel } from "@pwragent/shared/codex-model-providers";
 import { reasoningEffortsForModel } from "@pwragent/shared/model-defaults";
 import { capableCodingModel, factoryCodingAccountRef } from "./factory-selection-policy";
 import { factoryFleetSpendLimit } from "@pwragent/owner-core/factory-fleet";
+import { getMainLogger } from "../log";
 import type { ParsedFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
 import {
@@ -361,9 +362,17 @@ export async function operatorProjectSetup(ports: FactorySetupOwnerPorts, input:
     projectKey, preview.assignment, factorySettingsRevision(env.config, projectKey), request.tracked, decisionRevision,
   );
   // An untrack can revoke access to the directory. Acknowledge the write from its committed result.
-  return explain(projectSetupSnapshot(projectKey, {
+  const committed = projectSetupSnapshot(projectKey, {
     ...env, config: {
       ...env.config, workflowLibrary: saved, tracking: { ...env.config.tracking, [projectKey]: request.tracked },
     },
-  }, parsed));
+  }, parsed);
+  try {
+    return explain(committed);
+  } catch (error) {
+    getMainLogger("pwragent:factory-setup").warn("could not explain dispatch after a Factory setup save", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return committed;
+  }
 }

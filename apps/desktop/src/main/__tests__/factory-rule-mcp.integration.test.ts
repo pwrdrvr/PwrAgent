@@ -120,3 +120,26 @@ it("uses a live full-access Factory Agent over MCP without granting profile or c
     db.close();
   }
 });
+
+it("answers for many threads from one snapshot of running work, as each thread alone would be answered", async () => {
+  const db = openInMemoryStateDb();
+  const registry = createDesktopBackendRegistry({
+    codexClient: new MockBackendClient({}), overlayStore: new SqliteOverlayStore(db), isBootstrapMode: () => false,
+  });
+  try {
+    const { claudeBackend } = registry as unknown as { claudeBackend: { backgroundTaskThreadIds(): string[] } };
+    vi.spyOn(claudeBackend, "backgroundTaskThreadIds").mockReturnValue(["t-1"]);
+    registryModules(registry).turnState.reserveStart("t-2", "turn");
+    const threads = Array.from({ length: 200 }, (_, i) => ({ backend: i % 2 ? "claude" as const : "codex" as const, threadId: `t-${i}` }));
+    const alone = threads.map((thread) => registry.stackThreadActive(thread));
+    expect(threads.filter((_, i) => alone[i]).map((thread) => thread.threadId)).toEqual(["t-1", "t-2"]);
+    const snapshot = vi.spyOn(registry as unknown as { getInProgressThreadSnapshot(): object }, "getInProgressThreadSnapshot");
+    const active = registry.stackThreadActivity();
+    expect(threads.map(active)).toEqual(alone);
+    expect(snapshot).toHaveBeenCalledOnce();
+  } finally {
+    vi.restoreAllMocks();
+    await registry.close();
+    db.close();
+  }
+});

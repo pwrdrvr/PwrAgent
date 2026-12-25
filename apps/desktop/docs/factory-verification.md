@@ -81,16 +81,16 @@ Factory runs a Claude model only on the implementing thread's own live session, 
 | --- | --- | --- |
 | Completed turn, no scheduled wake | None. The session closed. | Held |
 | Idle, kept open by a wake Claude scheduled during real work | Present | Allowed after every other check |
-| Running turn, background task or sub-agent | Present | Held until the work ends |
+| Running turn, background task or sub-agent, on any provider | Present once Claude reports the account | Held until the work ends |
 | Closed session while another Claude thread is live | Belongs to the other thread | Held |
 | Session closed or replaced after selection | Lost | The send is refused before submission |
 
-Factory setup, the MCP readback and preview, and `routing_rule_test` name the cause and list models the same checks would accept. Investigation and repair stay on the thread's own provider, so a closed Claude thread has no alternative for them. The list never changes an approved model. A saved fallback counts as approved only under a confirmed plan, and only a routing rule can select it.
+Factory setup, the MCP readback and preview, and `routing_rule_test` name the cause and list models the same checks would accept. They check for running work first and read the same provider catalog as dispatch, including unavailable providers. Investigation and repair stay on the thread's own provider, so a closed Claude thread has no alternative for them. The list never changes an approved model. A saved fallback counts as approved only under a confirmed plan, and only a routing rule can select it.
 
 Costs cannot be confirmed, and Claude models cannot be selected through setup, while no Claude session is live. A confirmed plan becomes valid again when a session returns with the same account and plan. Saving from Factory setup while the session is closed removes that confirmation.
 
 **Open product decision:** should PR Late run on ordinary idle Claude threads? Today it reaches only threads whose session is still open for Claude's own work. Supporting the rest needs an explicit operator action that establishes and verifies a session, with its cost and account shown first. Until that is decided, Factory does not open or refresh a session, or schedule a wake to keep one open.
 
-Coverage: `claude-backend.test`, `factory-dispatch-readiness.property.test`, `factory-chat-models.property.test`, `factory-rule-mcp.integration.test`, `factory-chat-setup.integration.test` and `FactoryLaunchSetup.test`.
+Coverage: `claude-backend.test`, `factory-dispatch-readiness.property.test`, `factory-federation-peer.test`, `factory-chat-models.property.test`, `factory-rule-mcp.integration.test`, `factory-chat-setup.integration.test` and `FactoryLaunchSetup.test`.
 
 For event-driven workflows, catalog starts accept predicates and pinned scripts without capabilities. Event waits can also use data validation and waits within the restricted graph. The five automatic retry tools are `get_pull_request`, `get_commit_checks`, `get_forge_status`, `list_ci_runs` and `get_ci_run`. A signed webhook can supply input to the reviewed pin and wake an independently filtered run. It cannot enable model calls, grant tool access or authorize publication.
