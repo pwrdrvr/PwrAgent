@@ -93,7 +93,8 @@ import { getDesktopMessagingStore } from "../messaging/desktop-messaging-store";
 import { toMessagingThreadBindingSummary } from "../messaging/messaging-bindings-snapshot";
 import { createThreadSearchStorage, type MessagingStoreLike } from "../storage/desktop-runtime-storage";
 import { ProviderTranscriptThreadSearchAdapter, registryTranscriptReader } from "../thread-search/thread-search-provider-adapters";
-import { ThreadSearchService, type ThreadSearchFilterFactsReader } from "../thread-search/thread-search-service";
+import { ThreadSearchService } from "../thread-search/thread-search-service";
+import type { NavigationFilterFactsReader } from "./navigation-filter-facts";
 import type { RegistryHandlers } from "./backend-registry-handlers";
 import { readRecord } from "./backend-registry-notification-values";
 import {
@@ -186,7 +187,7 @@ export interface ThreadInspectionToolsHost extends ThreadMessageExportHost, Pick
     backend: AppServerBackendKind;
     threadId: string;
   }): "running" | "queued" | undefined;
-  readNavigationFilterFacts: ThreadSearchFilterFactsReader;
+  readNavigationFilterFacts: NavigationFilterFactsReader;
   readonly federationHandler: RegistryHandlers["federationHandler"];
   readonly federatedThreadInspectionHandler: RegistryHandlers["federatedThreadInspectionHandler"];
   readonly threadDependencyToolHandler: RegistryHandlers["threadDependencyToolHandler"];

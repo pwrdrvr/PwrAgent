@@ -30,8 +30,9 @@ import {
 } from "@pwragent/shared/contracts/thread-search";
 import type { ThreadSearchStorage } from "@pwragent/owner-core/thread-search-storage";
 import {
+  navigationFilterResultFields,
   threadPassesNavigationFilter,
-  type NavigationFilterFactsByKey,
+  type NavigationFilterFactsReader,
 } from "../app-server/navigation-filter-facts";
 import type { RegistryThreadSearchOrigin } from "../app-server/registry-host-ports";
 import { getMainLogger } from "../log";
@@ -50,21 +51,12 @@ export type ThreadSearchThreadLister = (request: {
   archived?: boolean;
 }) => Promise<AppServerThreadSummary[]>;
 
-/**
- * Joins what the navigation filter reads onto the listed threads. Every
- * production service needs one: a listing carries none of those fields.
- */
-export type ThreadSearchFilterFactsReader = (
-  threads: readonly AppServerThreadSummary[],
-  signal?: AbortSignal,
-) => Promise<NavigationFilterFactsByKey>;
-
 export class ThreadSearchService {
   constructor(
     private readonly store: ThreadSearchStorage,
     private readonly listThreads: ThreadSearchThreadLister,
     private readonly contentAdapter?: ProviderTranscriptThreadSearchAdapter,
-    private readonly readFilterFacts?: ThreadSearchFilterFactsReader,
+    private readonly readFilterFacts?: NavigationFilterFactsReader,
   ) {}
 
   async search(
@@ -238,13 +230,9 @@ function attachThreadSummaryFields(
   thread: AppServerThreadSummary | undefined,
 ): ThreadSearchResult {
   if (!thread) return result;
-  const summary = thread as Partial<NavigationThreadSummary> & AppServerThreadSummary;
   return {
     ...result,
-    ...(summary.gitWorkingState ? { gitWorkingState: summary.gitWorkingState } : {}),
-    ...(summary.threadStatus ? { threadStatus: summary.threadStatus } : {}),
-    ...(summary.inbox ? { inbox: summary.inbox } : {}),
-    ...(summary.reactions?.length ? { reactions: summary.reactions } : {}),
+    ...navigationFilterResultFields(thread as Partial<NavigationThreadSummary> & AppServerThreadSummary),
   };
 }
 

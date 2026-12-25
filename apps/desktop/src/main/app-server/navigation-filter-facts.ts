@@ -74,6 +74,27 @@ export async function readNavigationFilterFacts(
   return facts;
 }
 
+/**
+ * Joins what the navigation filter reads onto listed threads. Every
+ * production search needs one: a listing carries none of those fields.
+ */
+export type NavigationFilterFactsReader = (
+  threads: readonly AppServerThreadSummary[],
+  signal?: AbortSignal,
+) => Promise<NavigationFilterFactsByKey>;
+
+/** The filter's fields that a search result carries to its viewer. */
+export function navigationFilterResultFields(
+  row: Partial<Pick<NavigationThreadSummary, "gitWorkingState" | "threadStatus" | "inbox" | "reactions">>,
+) {
+  return {
+    ...(row.gitWorkingState ? { gitWorkingState: row.gitWorkingState } : {}),
+    ...(row.threadStatus ? { threadStatus: row.threadStatus } : {}),
+    ...(row.inbox ? { inbox: row.inbox } : {}),
+    ...(row.reactions?.length ? { reactions: row.reactions } : {}),
+  };
+}
+
 /** Without facts, a listed thread is judged by whatever fields it carries. */
 export function threadPassesNavigationFilter(
   thread: AppServerThreadSummary,

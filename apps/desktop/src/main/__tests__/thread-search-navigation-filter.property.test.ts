@@ -12,6 +12,8 @@ import {
 import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
 import { getDesktopAppServerService, resetAppServerServiceForTests } from "../app-server/desktop-app-server-service";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
+import { FederatedSearchService } from "../federation/federated-search-service";
+import { DesktopMessagingBackendBridge } from "../messaging/desktop-backend-bridge";
 import { setOpenQuestionSource } from "../operator-requests/open-question-thread-keys";
 import { installTestOwnerHost } from "../shell/testing/owner-host-fixture";
 import * as appState from "../state/app-state";
@@ -21,10 +23,11 @@ import { StateDb } from "../state/state-db";
 import { resetDesktopOverlayStoreForTests, setDesktopOverlayStoreForTests } from "../storage/desktop-overlay-store";
 import * as runtimeStorage from "../storage/desktop-runtime-storage";
 import type { ThreadSearchService } from "../thread-search/thread-search-service";
+import { legacyClient, network } from "./helpers/pwf3-desktop-network";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 
 /**
- * Rule: a filtered content search returns exactly the text matches that the
+ * Rule: a filtered search returns exactly the text matches that the
  * Directories thread filter accepts for the same thread state. The real
  * navigation index is the oracle. The real listers feed the search: they
  * return provider rows, which carry none of the filter's fields.
@@ -120,6 +123,22 @@ afterAll(async () => {
   removeTempStateDbDir(tempDir);
 });
 
+/** The metadata search behind `search_federation_threads`, on this owner. */
+const federated: typeof DesktopMessagingBackendBridge.prototype.searchFederatedThreads = (request, options) =>
+  new DesktopMessagingBackendBridge(registry).searchFederatedThreads(request, options);
+
+async function searchFederated(
+  options: Pick<ConstructorParameters<typeof FederatedSearchService>[0], "includeLocal" | "peers">,
+  { query = "", filters }: ThreadSearchRequest,
+) {
+  const unused = async () => { throw new Error("Unexpected thread listing"); };
+  const { results, failures, localSearch } = await new FederatedSearchService({
+    ...options, local: { listThreads: unused, searchFederatedThreads: federated },
+  }).search({ query, limit: 50, threadFilter: filters?.threadFilter });
+  expect([failures, localSearch?.error]).toEqual([[], undefined]);
+  return { results: results.map(({ thread }) => ({ threadId: thread.id })) };
+}
+
 const searchers = {
   local: (request: ThreadSearchRequest) => (getDesktopAppServerService() as unknown as {
     getThreadSearchService(): ThreadSearchService;
@@ -129,8 +148,13 @@ const searchers = {
   agent: (request: ThreadSearchRequest) => (registryModules(registry).threadInspectionTools as unknown as {
     getThreadInspectionSearchService(): ThreadSearchService;
   }).getThreadInspectionSearchService().search(request),
+  "federated local": (request: ThreadSearchRequest) => searchFederated({ peers: () => [] }, request),
+  "federated peer": (request: ThreadSearchRequest) => searchFederated({ includeLocal: false, peers: () => [{
+    instanceId: "owner", label: "Owner", supportsThreadFilter: true,
+    backend: { listThreads: vi.fn(), searchFederatedThreads: federated },
+  }] }, request),
 };
-const SURFACES = ["local", "owner", "agent"] as const;
+const SURFACES = ["local", "owner", "agent", "federated local", "federated peer"] as const;
 
 async function search(surface: (typeof SURFACES)[number], request: ThreadSearchRequest): Promise<string[]> {
   const { results } = await searchers[surface]({ contentMode: "metadata", limit: 50, ...request });
@@ -151,7 +175,7 @@ const directories = (threadFilter: NavigationThreadFilter) => index.directories.
 
 const without = (...ids: ThreadId[]) => THREAD_IDS.filter((id) => !ids.includes(id)).sort();
 
-describe.each(SURFACES)("%s content search", (surface) => {
+describe.each(SURFACES)("%s search", (surface) => {
   const review = ["approval", "blocked", "delivery", "held", "input", "unread"] as const;
   it.each<[string, ThreadSearchRequest, NavigationThreadFilter, readonly ThreadId[]]>([
     ["is:review", { query: "orchard is:review" }, { states: { include: ["review"] } }, review],
@@ -207,4 +231,44 @@ it("filters an owner search without navigation maintenance", async () => {
   const probe = vi.spyOn(registry, "readWorktreeWorkingStateEntries");
   await search("owner", { query: "orchard has:uncommitted is:review" });
   for (const spy of [listWithMaintenance, reconcile, probe]) expect(spy).not.toHaveBeenCalled();
+});
+
+// v1.6.34 to v1.6.40 judge each returned row again, by these fields alone.
+const recheckedByShippedViewer: Array<[string, NavigationThreadFilter, ThreadId]> = [
+  ["state", { states: { include: ["review"] } }, "unread"],
+  ["a turn the provider listing missed", { states: { include: ["active"] } }, "running"],
+  ["reaction", { reactions: { include: ["👍"] } }, "liked"],
+  ["working tree", { git: { include: ["uncommitted"] } }, "dirty"],
+];
+it.each([false, true].flatMap((routed) => recheckedByShippedViewer.map((entry) => [routed, ...entry] as const)))(
+  "sends the fields a shipped viewer rechecks (gateway %s, %s)", async (routed, _name, threadFilter, id) => {
+    const graph = await network(routed);
+    Object.assign(graph.owner.desktop.backend, { searchFederatedThreads: federated });
+    const legacy = legacyClient(graph);
+    legacy.capabilities.push("federated_search");
+    for (const viewer of [graph.backend, legacy.engine]) {
+      const { threads } = await viewer.searchFederatedThreads({ query: "orchard", limit: 50, threadFilter });
+      const kept = threads.filter((thread) => {
+        const row = { inbox: { inInbox: false }, ...thread };
+        return passesNavigationThreadFilter({
+          threadStatus: row.threadStatus, inbox: row.inbox, gitWorkingState: row.gitWorkingState,
+          reactions: (row as { reactions?: string[] }).reactions,
+        }, threadFilter);
+      });
+      expect(kept.map((thread) => thread.id)).toContain(id);
+    }
+  });
+
+it("still filters the rows of a peer that cannot filter", async () => {
+  const searchFederatedThreads = vi.fn(async () => ({
+    threads: (["liked", "plain"] as const).map((id) => ({
+      id, title: "Orchard", titleSource: "explicit" as const, source: "codex" as const, linkedDirectories: [],
+      ...(id === "liked" ? { reactions: ["👍"] } : {}),
+    })), totalCount: 2, truncated: false,
+  }));
+  const { results } = await searchFederated({ includeLocal: false, peers: () => [{
+    instanceId: "old", label: "Old", backend: { listThreads: vi.fn(), searchFederatedThreads },
+  }] }, { query: "orchard", filters: { threadFilter: { reactions: { include: ["👍"] } } } });
+  expect(searchFederatedThreads).toHaveBeenCalledWith(expect.not.objectContaining({ threadFilter: expect.anything() }), expect.anything());
+  expect(results).toEqual([{ threadId: "liked" }]);
 });
