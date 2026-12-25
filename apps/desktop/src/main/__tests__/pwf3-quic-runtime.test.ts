@@ -69,6 +69,8 @@ type Runtime = {
   revokePeer: DesktopFederationRuntime["revokePeer"];
   readFederationTelemetry: DesktopFederationRuntime["readFederationTelemetry"];
   health: DesktopFederationRuntime["health"];
+  onPeerStatusChanged: DesktopFederationRuntime["onPeerStatusChanged"];
+  application?: { client(peer: string): unknown };
   liveSessions: { active: ReadonlyMap<string, { carrier: string }> };
   remoteBackend: DesktopFederationRuntime["remoteBackend"];
   remotePty: DesktopFederationRuntime["remotePty"];
@@ -225,6 +227,30 @@ describe.skipIf(process.platform === "win32")("QUIC between two desktop runtimes
     await client.stop();
     await gateway.stop();
     await vi.waitFor(() => expect([...a.alive(), ...b.alive()]).toEqual([]), waiting);
+  }, testMs);
+
+  it("upgrades a gateway session to QUIC without publishing a disconnected transition or throwing from application.client", async () => {
+    const [a, b] = [linkCommand("gateway-link"), linkCommand("client-link")];
+    const { gateway, read, onCarrier } = await pair({ gateway: a.command, client: b.command });
+    const statuses: string[] = [];
+    const clientErrors: unknown[] = [];
+    const stopWatching = gateway.onPeerStatusChanged((instanceId, status) => {
+      if (instanceId !== "client_one") return;
+      statuses.push(status);
+      try {
+        gateway.application?.client(instanceId);
+      } catch (error) {
+        clientErrors.push(error);
+      }
+    });
+    try {
+      await onCarrier("quic");
+      await expect(read()).resolves.toMatchObject({ threadId: thread.threadId });
+    } finally {
+      stopWatching();
+    }
+    expect(statuses).not.toContain("disconnected");
+    expect(clientErrors).toEqual([]);
   }, testMs);
 
   it("waits for an admitted native mutation awaiting its receipt", async () => {

@@ -60,6 +60,7 @@ interface Host extends NativeHost {
   connected(connection: FederationGatewayConnection): void;
   disconnected(connection: FederationGatewayConnection): void;
   sessionOpened?(session: Session, direction: "incoming" | "outgoing"): FrameObserver | undefined;
+  sessionAttached?(session: Session, upstream: boolean): void;
   canPublishDirectory?(): boolean;
   publishedDirectory?(principal: string): DirectoryRow[];
   // Threads and actions this owner serves to phones that a trusted gateway attests.
@@ -626,10 +627,9 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       opening: new Map(), attaching: new Map(), exits: new Set(), draining: new Map(),
       receivers: new Map(), upstream: !!callbacks });
     native.attach(session, !!callbacks);
+    const old = capabilities ? byPeer.get(peer) : undefined;
     if (capabilities) {
-      const old = byPeer.get(peer);
       byPeer.set(peer, session);
-      old?.close();
       if (host.installDirectory && negotiatedDirectory(session) && session.peerReceiveScopes & Pwf3GrantScope.SCOPE_NAV_READ) {
         session.directorySignal.addEventListener("abort", () => {
           if (!session.signal.aborted && byPeer.get(peer) === session) {
@@ -668,9 +668,20 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       directory.dispose();
       if (connection) host.disconnected(connection);
     }, { once: true });
-    if (connection) {
-      host.connected(connection);
+    if (capabilities) host.sessionAttached?.(session, !!callbacks);
+    // Register the replacement connection before closing its predecessor so
+    // host.disconnected(old) sees the live replacement instead of triggering a
+    // spurious peer disconnect while byPeer already points at the new session.
+    // If host.connected throws, close the new session first so byPeer is cleared
+    // before old.close() tears down the previous route.
+    try {
+      if (connection) host.connected(connection);
+    } catch (error) {
+      session.close();
+      old?.close();
+      throw error;
     }
+    old?.close();
     host.connectBridge?.peer(session, connectGrant, (phone, limit, cursor, signal, knownRev) =>
       navigation.readConnect(phone, limit, cursor, signal, knownRev), native.threads(session));
     return client;
