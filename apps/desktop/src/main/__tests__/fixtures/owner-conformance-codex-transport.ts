@@ -62,6 +62,8 @@ export class OwnerConformanceCodexTransport implements JsonRpcTransport {
   private handler: (message: string) => void = () => {};
   private readonly ownedActiveTurns = new Set<string>();
   private readonly heldText = new Map<string, () => void>();
+  /** Turns held until the owner has read their transcript and the test releases them. */
+  private readonly completeAfterRead = new Map<string, () => void>();
   private get activeTurns() { return OwnerConformanceCodexTransport.activeTurns; }
   private readonly helpers = new Set<string>();
   private readonly timers = new Set<ReturnType<typeof setTimeout>>();
@@ -88,6 +90,7 @@ export class OwnerConformanceCodexTransport implements JsonRpcTransport {
   async close(): Promise<void> {
     for (const timer of this.timers) clearTimeout(timer);
     this.timers.clear();
+    this.completeAfterRead.clear();
     for (const gate of this.gates) gate.destroy();
     this.gates.clear();
     for (const threadId of this.ownedActiveTurns) {
@@ -204,6 +207,13 @@ export class OwnerConformanceCodexTransport implements JsonRpcTransport {
       const turns = [...(thread?.turns ?? [])];
       if (params.sortDirection === "desc") turns.reverse();
       result = { data: turns.map(turn => ({ ...turn, itemsView: "full" })), nextCursor: null };
+      const complete = this.completeAfterRead.get(String(params.threadId));
+      this.completeAfterRead.delete(String(params.threadId));
+      // Reach the gate only once this read has been answered.
+      if (complete) this.schedule(() => {
+        void holdOwnerFixtureBoundary(process.env.PWRAGENT_TEST_TURN_COMPLETION_PORT!, this.gates)
+          .then(released => { if (released) complete(); });
+      }, 0);
     } else if (request.method === "thread/list") {
       result = { data: [...threads.values()].filter(thread => Boolean(thread.archived) === (params.archived === true)).map(wire), nextCursor: null, backwardsCursor: null };
     } else if (request.method === "thread/archive" || request.method === "thread/unarchive") {
@@ -294,6 +304,8 @@ export class OwnerConformanceCodexTransport implements JsonRpcTransport {
         const completionPort = /^hold-completion (\d+)$/.exec(prompt)?.[1];
         if (completionPort) {
           void holdOwnerFixtureBoundary(completionPort, this.gates).then(released => { if (released) complete(); });
+        } else if (process.env.PWRAGENT_TEST_TURN_COMPLETION_PORT) {
+          this.completeAfterRead.set(thread.id, complete);
         } else {
           this.schedule(complete, 100);
         }
