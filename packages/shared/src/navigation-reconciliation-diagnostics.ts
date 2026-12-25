@@ -1,7 +1,7 @@
 const PRODUCERS = ["owner-reconcile", "viewer-pins", "unattributed"] as const;
 const REASONS = ["coverage", "owner-state", "row-delta", "directory-delta", "git-delta", "pin-recovery", "unknown"] as const;
 const SCOPES = ["all", "codex", "claude", "acp", "unknown"] as const;
-const PROOFS = ["none", "directory-git", "rows", "overflow", "unusable", "unknown"] as const;
+const PROOFS = ["none", "directory-git", "rows", "directories", "overflow", "unusable", "unknown"] as const;
 /** What opened the gap. A provider's own gap is recorded without its name. */
 const GAP_SOURCES = ["overlay", "saved", "checkout", "geometry", "provider"] as const;
 /** The first change that kept a reconciliation from naming its rows. */

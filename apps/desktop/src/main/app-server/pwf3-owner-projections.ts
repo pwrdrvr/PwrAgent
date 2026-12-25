@@ -15,7 +15,7 @@ import { peerRow } from "@pwragent/federation/pwf3-navigation/directory";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { Pwf3CollectionId as Id, WireErrorCode, unsupportedInventoryScope, type CollectionRead, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import { inlineWorkspaceLimit, threadListAnchor, type PeerDirectoryEntry } from "@pwragent/shared/contracts/pwf3-domain";
-import { type NavigationDirectorySummary, type NavigationRow,
+import { type NavigationDirectoryGitStatus, type NavigationDirectorySummary, type NavigationRow,
   buildThreadIdentityKey, isAppServerBackendKind, isNavigationThreadRunning, type NavigationSelectedDetailResponse,
   type NavigationThreadSummary, type ThreadQueuedTurnSummary } from "@pwragent/shared/contracts/navigation";
 import type { AppServerThreadMessageOrigin, CodexThreadEnvironmentRuntime } from "@pwragent/shared/contracts/normalized-app-server";
@@ -30,6 +30,7 @@ import {
 } from "./pwf3-collection-service";
 import { getDesktopNavigationDetailService, orderWorkspaceDirectories } from "./navigation-detail-service";
 import { getDesktopBackendRegistry } from "./backend-registry";
+import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
 import { NavigationQueryError } from "./navigation-query-store";
 import { workspaceFields, OwnerOperationError, type DetailSource, type OwnerNavigationService, type SidebarContext } from "@pwragent/owner-core/owner-capabilities";
 import { admittedDescriptions } from "./detail-admission";
@@ -48,6 +49,8 @@ export interface AuthorizedInventory {
   attentionOrder?(index: NavigationQueryIndex, signal: AbortSignal): AttentionRanks | Promise<AttentionRanks>;
   /** Return a new immutable observation when membership or any row changes. */
   index(signal: AbortSignal, backend?: NavigationThreadSummary["source"]): Promise<NavigationQueryIndex>;
+  /** Full cached directory Git status (branches/commits) read on demand when the navigation index holds compacted Git metadata. */
+  directoryGitStatus?(directoryKey: string): NavigationDirectoryGitStatus | undefined;
   scopeKey?: string;
   selected?: DetailSource["read"];
   todoInventory?(): Promise<readonly ThreadTodo[]>;
@@ -98,6 +101,9 @@ export const readPwf3QueueMode: NonNullable<AuthorizedInventory["queueMode"]> = 
 export const readPwf3Queue: NonNullable<AuthorizedInventory["queue"]> = thread =>
   getDesktopBackendRegistry().iterateQueuedTurnSummaries({ backend: thread.source, threadId: thread.id });
 
+export const readPwf3DirectoryGitStatus: NonNullable<AuthorizedInventory["directoryGitStatus"]> = directoryKey =>
+  getDesktopOverlayStore().readDirectoryGitStatusCacheEntry?.(directoryKey)?.gitStatus;
+
 export async function* readPwf3Scheduled(thread: NavigationThreadSummary, signal: AbortSignal) {
   const { getScheduledThreadActionService } = await import("../scheduled-actions/scheduled-thread-action-service");
   const service = getScheduledThreadActionService();
@@ -131,6 +137,7 @@ type Observation = {
   lookups: IndexLookups;
   scoped: WeakMap<NavigationThreadSummary, Map<Id, Projection>>;
   externalKeys: WeakMap<NavigationThreadSummary, Map<Id, symbol>>;
+  fullGitStatusByKey?: Map<string, NavigationDirectoryGitStatus | undefined>;
 };
 // Only raw lookup tables are intrinsic to the immutable index. A caller
 // must still acquire that exact index through its authorized inventory.
@@ -166,7 +173,21 @@ const directoryIndexes = new WeakMap<NavigationQueryIndex, Map<string, Navigatio
 const commitPages = new WeakMap<NonNullable<NavigationDirectorySummary["gitStatus"]>, Projection>();
 const branchPages = new WeakMap<NonNullable<NavigationDirectorySummary["gitStatus"]>, Projection>();
 
-function gitProjection(index: NavigationQueryIndex, key: unknown, id: Id, seq: bigint) {
+function resolveDirectoryGitStatus(
+  owner: AuthorizedInventory,
+  observation: Observation,
+  directory: NavigationDirectorySummary | undefined,
+): NavigationDirectoryGitStatus | undefined {
+  if (!directory?.gitStatus) return undefined;
+  if (!owner.directoryGitStatus) return directory.gitStatus;
+  const cache = observation.fullGitStatusByKey ??= new Map();
+  if (cache.has(directory.key)) return cache.get(directory.key) ?? directory.gitStatus;
+  const full = owner.directoryGitStatus(directory.key);
+  cache.set(directory.key, full);
+  return full ?? directory.gitStatus;
+}
+
+function gitProjection(owner: AuthorizedInventory, index: NavigationQueryIndex, key: unknown, id: Id, seq: bigint) {
   if (typeof key !== "string") return unavailable();
   let byKey = directoryIndexes.get(index);
   if (!byKey) {
@@ -176,7 +197,7 @@ function gitProjection(index: NavigationQueryIndex, key: unknown, id: Id, seq: b
     }
     directoryIndexes.set(index, byKey);
   }
-  const git = byKey.get(key)?.gitStatus ?? unavailable();
+  const git = resolveDirectoryGitStatus(owner, observationFor(owner, index), byKey.get(key)) ?? unavailable();
   const cache = id === Id.WORKSPACE_BRANCHES ? branchPages : commitPages;
   const cached = cache.get(git);
   if (cached) return { ...cached, seq };
@@ -474,7 +495,7 @@ export async function describeThread(owner: AuthorizedInventory, request: Descri
     const observation = observationFor(owner, index);
     const byPath = observation.lookups.byPath ??= new Map(index.directories.map(d => [d.path, d]));
     for (const link of workspaces) {
-      const status = byPath.get(link.path)?.gitStatus;
+      const status = resolveDirectoryGitStatus(owner, observation, byPath.get(link.path));
       if (!status) continue;
       const workspace = projectWorkspaceGitSummary(status, {
         dirId: link.id, path: link.path, gitFlags: 0,
@@ -859,7 +880,7 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
   const key = summary?.threadId ?? scope.get(1);
   if (id === Id.WORKSPACE_BRANCHES || id === Id.WORKSPACE_COMMITS) {
     if (scope.size !== 1) return unavailable();
-    return gitProjection(index, key, id, seq);
+    return gitProjection(owner, index, key, id, seq);
   }
   if (!selection && scope.size !== 2) return unavailable();
   const backend = summary?.backend ?? scope.get(2);
@@ -996,7 +1017,7 @@ async function projectScoped(owner: AuthorizedInventory, thread: NavigationThrea
       const byPath = observation.lookups.byPath ??= new Map(index.directories.map(d => [d.path, d]));
       return projectWorkspaceDirs(thread.linkedDirectories.map(link => {
         const directory = byPath.get(link.path);
-        const git = directory?.gitStatus ?? {};
+        const git = resolveDirectoryGitStatus(owner, observation, directory) ?? {};
         return projectWorkspaceGitSummary(git, { dirId: directory?.key ?? link.id, path: link.path,
           gitFlags: 0, gitRev: revision(Buffer.from(JSON.stringify(git))).subarray(0, 16) });
       }), seq);

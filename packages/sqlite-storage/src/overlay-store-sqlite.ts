@@ -13592,6 +13592,39 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     }).immediate();
   }
 
+  readDirectoryGitStatusCacheEntry(
+    directoryKey: string,
+  ): DirectoryGitStatusCacheEntry | undefined {
+    const row = this.stateDb.raw
+      .prepare(
+        `SELECT directory_key, directory_path, directory_updated_at, fetched_at, payload
+         FROM directory_git_status
+         WHERE directory_key = ?`,
+      )
+      .get(directoryKey) as
+      | {
+          directory_key: string;
+          directory_path: string | null;
+          directory_updated_at: number | null;
+          fetched_at: number;
+          payload: string | null;
+        }
+      | undefined;
+    if (!row) {
+      return undefined;
+    }
+    const gitStatus = parseDirectoryGitStatusCachePayload(row.payload);
+    return {
+      directoryKey: row.directory_key,
+      ...(row.directory_path ? { directoryPath: row.directory_path } : {}),
+      ...(row.directory_updated_at !== null
+        ? { directoryUpdatedAt: row.directory_updated_at }
+        : {}),
+      fetchedAt: row.fetched_at,
+      ...(gitStatus ? { gitStatus } : {}),
+    };
+  }
+
   async readDirectoryGitStatusCache(): Promise<
     Record<string, DirectoryGitStatusCacheEntry>
   > {

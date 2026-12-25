@@ -79,6 +79,36 @@ export function readNavigationReconciledRows(value: unknown): {
   return { backend, rows, ...(directoryGit ? { directoryGit } : {}) };
 }
 
+/** Everything one reconciliation changed when directory activity or launchpad
+ * metadata changed without membership changes. Carried separately from
+ * `reconciledRows` and `directoryGitChanges` so older peers keep broad refresh. */
+export type NavigationReconciledDirectories = {
+  backend: AppServerBackendScope;
+  directoryKeys: readonly string[];
+  rows?: readonly NavigationIdentity[];
+  directoryGitChanges?: readonly { key: string; revisions: NavigationDirectoryGitRevisions }[];
+};
+
+/** Any unreadable part voids the whole scope. A partial one could hide a change. */
+export function readNavigationReconciledDirectories(value: unknown): {
+  backend: AppServerBackendScope;
+  directoryKeys: ReadonlySet<string>;
+  rows?: readonly NavigationIdentity[];
+  directoryGit?: ReadonlyMap<string, NavigationDirectoryGitRevisions>;
+} | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const { backend, directoryKeys: listedKeys, rows: listedRows, directoryGitChanges } = value as Partial<NavigationReconciledDirectories>;
+  if (typeof backend !== "string" || (backend !== "all" && !isAppServerBackendKind(backend))) return undefined;
+  const scoped = readNavigationDirectoryScope({ version: 1, directoryKeys: listedKeys });
+  if (!scoped?.length) return undefined;
+  const directoryKeys = new Set(scoped);
+  if (directoryKeys.size !== scoped.length) return undefined;
+  const rows = listedRows === undefined ? undefined : readOwnerRows(listedRows);
+  const directoryGit = directoryGitChanges === undefined ? undefined : readReconciledDirectoryGit(directoryGitChanges);
+  if ((listedRows !== undefined && !rows) || (directoryGitChanges !== undefined && !directoryGit)) return undefined;
+  return { backend, directoryKeys, ...(rows ? { rows } : {}), ...(directoryGit ? { directoryGit } : {}) };
+}
+
 /** Validate once per event, before a viewer uses an owner's exclusion proof. */
 export function readNavigationDirectoryScope(value: unknown): readonly string[] | undefined {
   if (!value || typeof value !== "object") return undefined;

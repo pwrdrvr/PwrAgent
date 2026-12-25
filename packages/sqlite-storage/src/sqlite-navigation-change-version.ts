@@ -6,7 +6,7 @@ const versions = new WeakMap<Database.Database, { owner: number; viewer: number 
 export const PROJECT_CHECKOUT_GROUPS_META_KEY = "project-checkout-groups";
 export const PROJECT_PATH_REDIRECTS_META_KEY = "project-path-redirects";
 const OWNER_NAVIGATION_TABLES = [
-  "directory_launchpads", "directory_overlay",
+  "directory_overlay",
   // Rows carry their messaging bindings; a bind or unbind changes the row.
   "bindings",
 ];
@@ -28,6 +28,26 @@ function ensureNavigationVersion(db: Database.Database): { owner: number; viewer
           AFTER ${operation} ON main.${table} BEGIN SELECT pwragent_navigation_changed(); END`);
       }
     }
+    // Subthread and remote-peer launchpad records never enter the owner's
+    // directory summaries (`buildDirectorySummaries` skips `subthread:` and
+    // `peer:<id>:` keys). Exclude them here so drafting a subthread or remote
+    // launchpad never forces an owner-wide navigation overlay rejoin.
+    db.exec(`
+      CREATE TEMP TRIGGER pwragent_navigation_directory_launchpads_insert AFTER INSERT ON main.directory_launchpads
+        WHEN substr(NEW.directory_path, 1, 10) != 'subthread:'
+          AND NOT (substr(NEW.directory_path, 1, 5) = 'peer:' AND instr(substr(NEW.directory_path, 6), ':') > 1)
+        BEGIN SELECT pwragent_navigation_changed(); END;
+      CREATE TEMP TRIGGER pwragent_navigation_directory_launchpads_update AFTER UPDATE ON main.directory_launchpads
+        WHEN (substr(NEW.directory_path, 1, 10) != 'subthread:'
+          AND NOT (substr(NEW.directory_path, 1, 5) = 'peer:' AND instr(substr(NEW.directory_path, 6), ':') > 1))
+          OR (substr(OLD.directory_path, 1, 10) != 'subthread:'
+          AND NOT (substr(OLD.directory_path, 1, 5) = 'peer:' AND instr(substr(OLD.directory_path, 6), ':') > 1))
+        BEGIN SELECT pwragent_navigation_changed(); END;
+      CREATE TEMP TRIGGER pwragent_navigation_directory_launchpads_delete AFTER DELETE ON main.directory_launchpads
+        WHEN substr(OLD.directory_path, 1, 10) != 'subthread:'
+          AND NOT (substr(OLD.directory_path, 1, 5) = 'peer:' AND instr(substr(OLD.directory_path, 6), ':') > 1)
+        BEGIN SELECT pwragent_navigation_changed(); END;
+    `);
     // Every Git probe rewrites its cache row to record when it ran, usually
     // with the same state. Probe times only schedule the next probe and never
     // enter the index, so count the columns that do. An unkeyed change rejoins

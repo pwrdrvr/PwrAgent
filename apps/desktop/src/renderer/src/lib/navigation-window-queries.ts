@@ -20,6 +20,7 @@ import {
   navigationQueryEventRequiresRefresh,
   navigationWorkingStatePath,
   readNavigationDirectoryScope,
+  readNavigationReconciledDirectories,
   readNavigationReconciledRows,
   readReconciledDirectoryGit,
   readNavigationSidebarEnrichmentRows,
@@ -1039,7 +1040,8 @@ export class NavigationWindowQueries {
     const workingState = method === "navigation/threadGitWorkingState/updated";
     const reconciled = notification?.method === "navigation/invalidated" && method === NAVIGATION_LIVE_INDEX_RECONCILED_METHOD ? notification.params : undefined;
     const reconciledRows = reconciled && readNavigationReconciledRows(reconciled.reconciledRows);
-    const activityIndex = !id && (method === "turn/started" || method === "navigation/thread/seen" || reconciledRows)
+    const reconciledDirectories = reconciled && readNavigationReconciledDirectories(reconciled.reconciledDirectories);
+    const activityIndex = !id && (method === "turn/started" || method === "navigation/thread/seen" || reconciledRows || reconciledDirectories)
       ? activityDirectoryIndex(this.resources.get("directory-index")?.value.state, this.activityDirectoryKeys) : undefined;
     const reconciledBackend = reconciled?.directoryGitBackend;
     const fanout: ReconciliationFanout | undefined = reconciled && navigationListingDiagnostics.isRecording()
@@ -1064,6 +1066,12 @@ export class NavigationWindowQueries {
       const rows = reconciledRows?.backend === (request.backend ?? "all") ? reconciledRows : undefined;
       if (rows && !resource.membershipUncertain
         && !this.reconciledRowsAffectResource(resource, rows, event?.federationTarget, activityIndex)) {
+        if (fanout) fanout.reconciliationProofs++;
+        continue;
+      }
+      const directories = reconciledDirectories?.backend === (request.backend ?? "all") ? reconciledDirectories : undefined;
+      if (directories && !resource.membershipUncertain
+        && !this.reconciledDirectoriesAffectResource(resource, directories, event?.federationTarget, activityIndex)) {
         if (fanout) fanout.reconciliationProofs++;
         continue;
       }
@@ -1140,7 +1148,7 @@ export class NavigationWindowQueries {
       // An instance-only summary notice can discover new mounted children.
       // Its pending replacement cannot use the old membership to exclude a
       // subsequent metadata change to one of those newly discovered rows.
-      if (!childRowChange && !metadataRowChange && !rows && (reactionFilteredLensChange || navigationInvalidationMayChangeMembership(method))) {
+      if (!childRowChange && !metadataRowChange && !rows && !directories && (reactionFilteredLensChange || navigationInvalidationMayChangeMembership(method))) {
         resource.membershipUncertain = true;
       }
       if (method === "thread/pullRequests/updated" || method === "navigation/remoteThreadPins/changed") resource.prAttachmentsUncertain = true;
@@ -1163,8 +1171,9 @@ export class NavigationWindowQueries {
     navigationListingDiagnostics.record({ ...this.diagnostic, phase: "invalidate", batch, count,
       cause: navigationDiagnosticCause(event), trigger: navigationDiagnosticTrigger(event),
       ...(fanout ? { ...fanout, reconciliation: reconciled?.reconciliationDiagnostic,
-        proofPresent: reconciled?.directoryGitChanges !== undefined || reconciled?.reconciledRows !== undefined,
-        proofAdmitted: directoryGit !== undefined || reconciledRows !== undefined } : {}),
+        proofPresent: reconciled?.directoryGitChanges !== undefined || reconciled?.reconciledRows !== undefined
+          || reconciled?.reconciledDirectories !== undefined,
+        proofAdmitted: directoryGit !== undefined || reconciledRows !== undefined || reconciledDirectories !== undefined } : {}),
       source: event ? event.federationTarget?.scope === "remote" ? "remote" : "local" : undefined });
     if (changed) {
       this.pendingWindowRefreshes.clear();
@@ -1445,6 +1454,52 @@ export class NavigationWindowQueries {
     // The peer builds its proof before row expansion stamps federated refs.
     return !dependencies || changes.rows.some((ref) =>
       this.hasThreadDependency(dependencies, navigationIdentityKey(remote ? ref : { ...ref, ownerInstanceId })));
+  }
+
+  /** The owner listed every directory whose activity or launchpad descriptor
+   * changed (plus any coalesced rows or Git changes), with no membership edits. */
+  private reconciledDirectoriesAffectResource(
+    resource: Resource,
+    changes: NonNullable<ReturnType<typeof readNavigationReconciledDirectories>>,
+    source: AgentEvent["federationTarget"],
+    activityIndex: ActivityDirectoryIndex | undefined,
+  ): boolean {
+    const { request, page, stale } = resource.value.state;
+    const { query } = request;
+    if (page?.coverage.state !== "complete") return true;
+    const sameOwner = federationTargetsEqual(request.federationTarget, source);
+    const remote = request.federationTarget?.scope === "remote";
+    if (remote && !sameOwner) return true;
+    const proof = this.ownerPageProofs.get(page);
+    if (changes.directoryGit && (!sameOwner || resource.pending || stale || !proof?.directoryGitProof
+      || directoryGitChanged(proof.directoryGitProof, changes.directoryGit))) return true;
+    if (changes.rows && this.reconciledRowsAffectResource(
+      resource,
+      { backend: changes.backend, rows: changes.rows },
+      source,
+      activityIndex,
+    )) return true;
+    if (!sameOwner) return false;
+    switch (query.kind) {
+      case "lens":
+        return false;
+      case "directory":
+        return !page.selectionDirectory
+          || changes.directoryKeys.has(query.directoryKey)
+          || changes.directoryKeys.has(page.selectionDirectory.key);
+      case "children": {
+        if (!query.directoryKey) return false;
+        const covered = indexCoversTrayActivity(activityIndex, request, page, Boolean(proof?.childRowDependencies));
+        if (covered) return false;
+        return !page.selectionDirectory
+          || changes.directoryKeys.has(query.directoryKey)
+          || changes.directoryKeys.has(page.selectionDirectory.key);
+      }
+      case "exact":
+        return Boolean(page.selectionDirectory && changes.directoryKeys.has(page.selectionDirectory.key));
+      default:
+        return true;
+    }
   }
 
   private eventAffectsResource(resource: Resource, event: AgentEvent, directoryScope?: readonly string[],

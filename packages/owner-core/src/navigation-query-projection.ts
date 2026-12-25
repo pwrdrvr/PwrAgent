@@ -1798,6 +1798,25 @@ function projectDirectoryGitStatus(status: NavigationDirectoryGitStatus | undefi
   };
 }
 
+/** Retain only the fields navigation projections and Git revision proofs read,
+ * dropping branch/commit inventories from every retained index snapshot. */
+export function compactNavigationDirectoryGitStatus(
+  status: NavigationDirectoryGitStatus | undefined,
+): NavigationDirectoryGitStatus | undefined {
+  if (!status) {
+    return undefined;
+  }
+  return {
+    ...projectDirectoryGitStatus(status),
+    ...(status.originRepository !== undefined
+      ? { originRepository: status.originRepository }
+      : {}),
+    ...(status.remoteRepositories !== undefined
+      ? { remoteRepositories: status.remoteRepositories }
+      : {}),
+  };
+}
+
 export function navigationDirectoryRepositoryRevision(status: NavigationDirectoryGitStatus | undefined): string | undefined {
   const remotes = status?.remoteRepositories;
   if ((status?.originRepository?.length ?? 0) > 1024
