@@ -121,7 +121,6 @@ const PWF3_NOT_HANDLED_CODES = new Set<number>([
   WireErrorCode.ERR_PEER_REVOKED,
   WireErrorCode.ERR_AUTH_FAILED,
   WireErrorCode.ERR_LINK_ORIGIN_FENCED,
-  WireErrorCode.ERR_PEER_OFFLINE,
   WireErrorCode.ERR_INVALID_REQUEST,
 ]);
 
@@ -138,6 +137,9 @@ function pwf3WireErrorCode(error: unknown): number | undefined {
 
 /** Anything else, including a timeout or a dropped connection, leaves the outcome unknown. */
 export function factoryDispatchNeverRan(error: unknown): boolean {
+  if (typeof error === "object" && error !== null && "uncertain" in error && error.uncertain === true) {
+    return false;
+  }
   const wireCode = pwf3WireErrorCode(error);
   return error instanceof FactoryDispatchRefusedError
     || (wireCode !== undefined && PWF3_NOT_HANDLED_CODES.has(wireCode))

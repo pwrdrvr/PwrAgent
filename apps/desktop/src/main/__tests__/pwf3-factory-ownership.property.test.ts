@@ -1,6 +1,7 @@
 import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
 import { FederationRpcEndpoint } from "@pwragent/federation/federation-rpc";
+import { body, uint } from "@pwragent/federation/pwf3-navigation/wire";
 import { Pwf3GrantScope, WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { defaultFactoryAvailabilityPlan } from "@pwragent/shared/factory-availability";
 import { FACTORY_PEER_LOCAL_ITEMS_LIMIT, type FactoryPeerLocalItemsResponse } from "@pwragent/shared/factory-workflow";
@@ -372,30 +373,120 @@ describe("PWF3 Factory gateway grants and two-peer ownership reads", () => {
     expect(policiesHandler).not.toHaveBeenCalled();
   });
 
-  it("DST: backward clock jump never expands remaining deadline budget on route moves or fleetBudget", async () => {
-    const clock = createSimulatedClock(1_700_000_100_000);
-    try {
-      const graph = await network(false, false, true);
-      const { viewer } = graph;
-      let observedBudget = 0;
-      const itemsHandler = vi.fn(async (_request: unknown, options?: { deadlineAt?: number }) => {
-        observedBudget = (options?.deadlineAt ?? 0) - clock.now();
-        return { items: [], deliveryOwnership: { [REPO]: [] } };
-      });
-      Object.assign(viewer.desktop.backend, { readFactoryPeerLocalItems: itemsHandler });
-      const gatewayToPeer = reverseBackend(graph);
+  it("factoryDispatchNeverRan treats ERR_PEER_OFFLINE and uncertain PWF3 errors as unknown, and rejects invalid dispatch/configure pre-admission", async () => {
+    expect(factoryDispatchNeverRan(Object.assign(new Error("offline"), { code: WireErrorCode.ERR_PEER_OFFLINE }))).toBe(false);
+    expect(factoryDispatchNeverRan(Object.assign(new Error("admitted then denied"), {
+      code: WireErrorCode.ERR_SCOPE_DENIED, uncertain: true,
+    }))).toBe(false);
+    expect(factoryDispatchNeverRan(Object.assign(new Error("admitted then revoked"), {
+      code: WireErrorCode.ERR_PEER_REVOKED, uncertain: true,
+    }))).toBe(false);
+    expect(factoryDispatchNeverRan(Object.assign(new Error("denied before admission"), {
+      code: WireErrorCode.ERR_SCOPE_DENIED,
+    }))).toBe(true);
+    expect(factoryDispatchNeverRan(Object.assign(new Error("invalid before admission"), {
+      code: WireErrorCode.ERR_INVALID_REQUEST,
+    }))).toBe(true);
 
-      // Jump wall clock backward by 60s before a read with an 8s deadline:
-      // fleetBudget must clamp to the 15s cap instead of ballooning to 68s.
+    const graph = await network(false, false, true);
+    const { viewer, owner } = graph;
+    for (const node of [owner, viewer]) node.caps.push("factory_federation_v3");
+    const dispatchHandler = vi.fn(async () => ({ status: "in_progress" as const }));
+    const configureHandler = vi.fn(async () => ({ ok: true as const }));
+    Object.assign(viewer.desktop.backend, {
+      dispatchFactoryPeerThread: dispatchHandler,
+      configureFactoryPeer: configureHandler,
+    });
+    const gatewayToPeer = reverseBackend(graph);
+
+    const dispatchError = await gatewayToPeer.dispatchFactoryPeerThread({
+      operation: "start",
+      dispatchKey: "dispatch-invalid-repo",
+      repositoryKey: "not-a-valid-repo",
+      workItemKey: "issue-1",
+      action: "implement",
+      refineryEpoch: 1,
+      backend: "codex",
+      workMode: "worktree",
+      prompt: "build",
+    }).catch((error: unknown) => error);
+    expect(dispatchError).toMatchObject({ code: WireErrorCode.ERR_INVALID_REQUEST });
+    expect((dispatchError as { uncertain?: boolean }).uncertain).toBeUndefined();
+    expect(factoryDispatchNeverRan(dispatchError)).toBe(true);
+    expect(dispatchHandler).not.toHaveBeenCalled();
+
+    const configureError = await gatewayToPeer.configureFactoryPeer({
+      operation: "holders",
+      repositoryKey: "not-a-valid-repo",
+      holders: [],
+    }).catch((error: unknown) => error);
+    expect(configureError).toMatchObject({ code: WireErrorCode.ERR_INVALID_REQUEST });
+    expect((configureError as { uncertain?: boolean }).uncertain).toBeUndefined();
+    expect(configureHandler).not.toHaveBeenCalled();
+  });
+
+  it("DST: backward clock jump clamps wire budget and route move subtracts monotonic elapsed time", async () => {
+    const clock = createSimulatedClock(1_700_000_100_000);
+    let monotonicMs = 1_000;
+    const perfSpy = vi.spyOn(performance, "now").mockImplementation(() => monotonicMs);
+    try {
+      // 1. Direct read: backward wall-clock jump must clamp wire envelope budget to <= 15_000 (and > 0).
+      const directBudgets: number[] = [];
+      const directGraph = await network(false, false, true, (receiver, sender, frame) => {
+        if (sender === "owner" && receiver === "viewer" && frame.lane === 2 && frame.frameType === 1) {
+          const envelope = body(frame.payload);
+          if (envelope.get(1) === "domain.read") directBudgets.push(uint(envelope.get(2)));
+        }
+      });
+      Object.assign(directGraph.viewer.desktop.backend, {
+        readFactoryPeerLocalItems: async () => ({ items: [], deliveryOwnership: { [REPO]: [] } }),
+      });
       const callerDeadline = clock.now() + 8_000;
       clock.jump(-60_000);
-      const result = await gatewayToPeer.readFactoryPeerLocalItems(
+      const directResult = await reverseBackend(directGraph).readFactoryPeerLocalItems(
         { repositoryKeys: [REPO], deliveryOwnership: true },
         { deadlineAt: callerDeadline },
       );
-      expect(checkedPeerInventory(result, REPO, "M2 Max")).toEqual([]);
-      expect(observedBudget).toBeLessThanOrEqual(15_000);
+      expect(checkedPeerInventory(directResult, REPO, "M2 Max")).toEqual([]);
+      expect(directBudgets).toHaveLength(1);
+      expect(directBudgets[0]).toBeGreaterThan(0);
+      expect(directBudgets[0]).toBeLessThanOrEqual(15_000);
+
+      // 2. Routed read with route move: primary link disconnects after 2,500ms monotonic elapsed
+      //    and a -60,000ms wall-clock jump; retry on alternate route must shrink the wire budget.
+      const routedBudgets: Array<{ via: string; budget: number }> = [];
+      const routedGraph = await network(true, false, true, (receiver, sender, frame) => {
+        if (sender === "viewer" && (receiver === "gateway" || receiver === "alt") && frame.lane === 2 && frame.frameType === 1) {
+          const envelope = body(frame.payload);
+          if (envelope.get(1) === "domain.read") routedBudgets.push({ via: receiver, budget: uint(envelope.get(2)) });
+        }
+      });
+      const alt = await routedGraph.alternate("alt");
+      let attempt = 0;
+      Object.assign(routedGraph.owner.desktop.backend, {
+        readFactoryPeerLocalItems: async () => {
+          attempt += 1;
+          if (attempt === 1) {
+            monotonicMs += 2_500;
+            clock.jump(-60_000);
+            alt.select();
+            routedGraph.first.disconnect();
+            return await new Promise(() => {});
+          }
+          return { items: [], deliveryOwnership: { [REPO]: [] } };
+        },
+      });
+      const routedResult = await routedGraph.backend.readFactoryPeerLocalItems(
+        { repositoryKeys: [REPO], deliveryOwnership: true },
+        { deadlineAt: clock.now() + 8_000 },
+      );
+      expect(checkedPeerInventory(routedResult, REPO, "Owner")).toEqual([]);
+      expect(routedBudgets.map((entry) => entry.via)).toEqual(["gateway", "alt"]);
+      expect(routedBudgets[0]!.budget).toBe(8_000);
+      expect(routedBudgets[1]!.budget).toBeGreaterThan(0);
+      expect(routedBudgets[1]!.budget).toBeLessThanOrEqual(8_000 - 2_500);
     } finally {
+      perfSpy.mockRestore();
       clock.restore();
     }
   });

@@ -871,11 +871,11 @@ function bindFactoryPorts(
         { signal: caller.signal, deadlineAt: caller.deadlineAt }, caller.authenticatedOrigin);
     },
     dispatch(request, caller) {
-      return requireFn(desktop.backend.dispatchFactoryPeerThread)(validated(() => validateFactoryPeerDispatchRequest(request)),
+      return requireFn(desktop.backend.dispatchFactoryPeerThread)(validateFactoryPeerDispatchRequest(request),
         { signal: caller.signal, deadlineAt: caller.deadlineAt }, caller.authenticatedOrigin);
     },
     configure(request, caller) {
-      return requireFn(desktop.backend.configureFactoryPeer)(validated(() => validateFactoryPeerConfigureRequest(request)),
+      return requireFn(desktop.backend.configureFactoryPeer)(validateFactoryPeerConfigureRequest(request),
         { signal: caller.signal, deadlineAt: caller.deadlineAt }, caller.authenticatedOrigin);
     },
     async items(projectKey, { authenticatedOrigin }) {

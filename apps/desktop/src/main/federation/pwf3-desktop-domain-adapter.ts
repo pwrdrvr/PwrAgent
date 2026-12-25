@@ -24,6 +24,10 @@ import type { DesktopApplicationsSnapshot } from "@pwragent/shared/contracts/set
 import type { MessagingPlatformStatus } from "@pwragent/shared/contracts/messaging";
 import type { FactoryPeerProjectsResponse } from "@pwragent/shared/factory-projection";
 import { resolveDurableFederationCallerOrigin } from "@pwragent/shared/provider-automation-policy";
+import {
+  validateFactoryPeerConfigureRequest,
+  validateFactoryPeerDispatchRequest,
+} from "../factory/factory-federation-peer";
 import { assertDesktopProviderAutomationAllowed } from "../settings/provider-automation-policy-service";
 import { projectCodexEnvironmentRuntimeForWire, projectCreatedThread } from "../app-server/pwf3-owner-projections";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
@@ -1392,6 +1396,20 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
         // A steer joins the turn that runs now. The registry checks again.
         if (await options.registry?.resolveTurnExecutionMode(local(request.target), request.typedInput.expectedTurnId) === "full-access") {
           deny(E.ERR_CONFLICT);
+        }
+      }
+      if (request.tag === "factory.step" && "dispatch" in request.typedInput && request.typedInput.dispatch) {
+        try {
+          validateFactoryPeerDispatchRequest(request.typedInput.dispatch);
+        } catch {
+          deny(E.ERR_INVALID_REQUEST);
+        }
+      }
+      if (request.tag === "factory.autopilot" && "configure" in request.typedInput && request.typedInput.configure) {
+        try {
+          validateFactoryPeerConfigureRequest(request.typedInput.configure);
+        } catch {
+          deny(E.ERR_INVALID_REQUEST);
         }
       }
       // Admission is asynchronous. Revalidate the stored copy immediately
