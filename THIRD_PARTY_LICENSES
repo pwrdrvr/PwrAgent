@@ -1343,7 +1343,7 @@ MIT
 - @types/ms@2.1.0 | https://github.com/DefinitelyTyped/DefinitelyTyped
 - @types/nlcst@2.0.3 | https://github.com/DefinitelyTyped/DefinitelyTyped
 - @types/node@24.19.5 | https://github.com/DefinitelyTyped/DefinitelyTyped
-- @types/react@19.3.3 | https://github.com/DefinitelyTyped/DefinitelyTyped
+- @types/react@19.3.4 | https://github.com/DefinitelyTyped/DefinitelyTyped
 - @types/react-dom@19.3.0 | https://github.com/DefinitelyTyped/DefinitelyTyped
 - @types/retry@0.12.0 | https://github.com/DefinitelyTyped/DefinitelyTyped
 - @types/retry@0.12.5 | https://github.com/DefinitelyTyped/DefinitelyTyped
@@ -5766,7 +5766,7 @@ Applies to:
 - @types/ms@2.1.0 (MIT)
 - @types/nlcst@2.0.3 (MIT)
 - @types/node@24.19.5 (MIT)
-- @types/react@19.3.3 (MIT)
+- @types/react@19.3.4 (MIT)
 - @types/react-dom@19.3.0 (MIT)
 - @types/retry@0.12.5 (MIT)
 - @types/trusted-types@2.0.7 (MIT)
