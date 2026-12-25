@@ -4267,7 +4267,7 @@ const seamCommand = fc.oneof(
 );
 
 async function replaySeams(commands, scheduler) {
-  const owner = new Map(), sent = new Map();
+  const owner = new Map(), sent = new Map(), settled = new Set();
   let outcome = { now: "dispatched", later: "dispatched" }, inFlight = 0;
   const shape = (id, state) => state === "queued"
     ? tuple(id, ownerId, undefined, "accepted", undefined, undefined, undefined, 1)
@@ -4288,6 +4288,7 @@ async function replaySeams(commands, scheduler) {
       // The owner answers with now; a lost answer leaves it at later.
       const { now, later } = outcome;
       owner.set(id, now === "lost" ? later : now);
+      if (now === "dispatched") settled.add(id);
       sent.set(id, receipt().text);
       try {
         await scheduler.schedule(Promise.resolve(), "dispatch");
@@ -4302,6 +4303,7 @@ async function replaySeams(commands, scheduler) {
         await scheduler.schedule(Promise.resolve(), "receipt");
         const state = owner.get(args.get(3));
         if (state === undefined) throw new Error("Unknown receipt");
+        if (state === "dispatched") settled.add(args.get(3));
         return shape(args.get(3), state);
       };
     } });
@@ -4324,15 +4326,19 @@ async function replaySeams(commands, scheduler) {
   let link = 0, down = false, taps = 0;
   const kept = text => editor.value === text || receipt()?.text === text
     || [...sent].some(([id, value]) => value === text && ["dispatched", "queued"].includes(owner.get(id)));
-  const tapped = new Set();
+  // Tapped text a failed turn put back in the composer, in the operator's view.
+  const tapped = new Set(), restored = new Set();
   const check = command => {
     expect(dispatches(calls)).toBeLessThanOrEqual(taps);
     for (const text of tapped) expect({ command, text, kept: kept(text) }).toEqual({ command, text, kept: true });
   };
   for (const command of commands) {
+    const shown = editor.value;
     if (command.op === "type") {
-      // The operator replaces a restored draft on purpose.
-      if (!receipt()) tapped.clear();
+      // The operator replaces a restored draft on purpose, even while its
+      // receipt is still being cleared.
+      if (!receipt() || restored.has(shown)) tapped.clear();
+      restored.clear();
       type(command.text);
     } else if (command.op === "send") {
       outcome = command;
@@ -4341,12 +4347,15 @@ async function replaySeams(commands, scheduler) {
       if (!blocked) {
         taps++;
         tapped.clear();
+        restored.clear();
         tapped.add(text);
       }
     } else if (command.op === "owner") {
       // Only a reply the phone still holds a receipt for can change state.
+      // A "dispatched" answer is final for the phone, even on its way there:
+      // the owner has the text, and its transcript shows a later failure.
       const held = receipt()?.id;
-      if (held && owner.has(held)) owner.set(held, command.state);
+      if (held && owner.has(held) && !settled.has(held)) owner.set(held, command.state);
     } else if (command.op === "check") {
       [...line.querySelectorAll("button")].find(node => node.textContent === "Check delivery")?.click();
     } else if (command.op === "rotate") push(answer("0", "dup", true));
@@ -4358,6 +4367,7 @@ async function replaySeams(commands, scheduler) {
       if (scheduler.count()) await scheduler.waitOne();
     } else await tick(command.ms);
     await tick();
+    if (command.op !== "type" && editor.value !== shown && tapped.has(editor.value)) restored.add(editor.value);
     if (down && historyReads(reads) > link) down = false;
     check(command);
   }
@@ -4372,6 +4382,81 @@ async function replaySeams(commands, scheduler) {
 
 it("keeps receipts durable and dispatches once across interleaved Keychain, dispatch and receipt awaits", async () => {
   await fc.assert(fc.asyncProperty(fc.array(seamCommand, { minLength: 4, maxLength: 20 }), fc.scheduler(), replaySeams), { numRuns: 5 });
+});
+
+// Counterexamples from CI seeds 2054181826 and -770884912. The reconnect reads
+// the Keychain while the reply's receipt write is still out. That older read
+// must not make the view forget the receipt it is submitting.
+it.each([
+  ["the turn fails", [
+    { op: "type", text: "Reply" }, { op: "send", now: "failed", later: "dispatched" }, { op: "offline" },
+    { op: "tick", ms: 0 }, { op: "tick", ms: 1100 }, { op: "check" }, { op: "check" },
+  ], [2, 1, 3, 4, 5, 6]],
+  ["the turn is dispatched and a newer draft waits", [
+    { op: "type", text: "λ😀 two" }, { op: "send", now: "dispatched", later: "dispatched" }, { op: "type", text: "Reply" },
+    { op: "check" }, { op: "offline" }, { op: "tick", ms: 1100 }, { op: "step" },
+  ], [2, 1, 3, 4, 5, 6]],
+])("keeps the receipt when a reconnect reads the Keychain before its write lands and %s", async (_, commands, order) => {
+  await replaySeams(commands, fc.schedulerFor(order));
+});
+
+// Releases every await in the order the client started it.
+const inOrder = () => fc.schedulerFor(Array.from({ length: 40 }, (_, i) => i + 1));
+
+// Counterexample from seed 387537804: the operator erases the draft a failed
+// turn restored while the phone is still clearing its receipt.
+const erasedWalk = [
+  { op: "type", text: "Reply" }, { op: "send", now: "failed", later: "dispatched" },
+  { op: "step" }, { op: "step" }, { op: "step" }, { op: "type", text: "" },
+];
+it.each([["one view", replaySeams], ["views", replayViews]])("lets the operator erase a restored draft in %s before its receipt clears", async (_, replay) => {
+  await replay(erasedWalk, inOrder());
+});
+
+// Counterexample from seed -1276713956: the turn fails after the owner's
+// "dispatched" answer left, but before the phone clears its receipt.
+const settledWalk = [
+  { op: "type", text: "Reply" }, { op: "send", now: "dispatched", later: "dispatched" },
+  { op: "step" }, { op: "step" }, { op: "owner", state: "failed" }, { op: "step" }, { op: "step" }, { op: "step" },
+];
+it.each([["one view", replaySeams], ["views", replayViews]])("accepts a dispatched answer as final in %s when its turn fails on the way", async (_, replay) => {
+  await replay(settledWalk, inOrder());
+});
+
+// The native Keychain applies calls in the order they are made, so its form of
+// the same race is a reply tapped after the reconnect's read was issued.
+it("keeps the receipt of a reply tapped while a reconnect's Keychain read is out", async () => {
+  let holding = false;
+  const held = [];
+  const { main, tick, calls, disconnect, receipt } = await phone({ durableVault: true,
+    vaultReply: action => holding && action === "read" ? new Promise(resolve => held.push(resolve)) : undefined,
+    async reply() { throw new Error("Lost reply"); },
+    configureViewer(viewer) {
+      const read = viewer.read;
+      viewer.read = async (method, args) => {
+        if (method === "command.receipt") throw new Error("Unknown receipt");
+        return read(method, args);
+      };
+    } });
+  main.querySelector(".thread").click();
+  await tick();
+  type("Reply");
+  holding = true;
+  disconnect(ownerId);
+  await tick(1100);
+  expect(held.length).toBeGreaterThan(0);
+  document.getElementById("send").click();
+  await tick();
+  const id = receipt()?.id;
+  expect({ text: receipt()?.text, sent: dispatches(calls) }).toEqual({ text: "Reply", sent: 1 });
+  holding = false;
+  for (const release of held) release();
+  await tick(1100);
+  expect(type("Another reply")).toBe(true);
+  document.getElementById("send").click();
+  await tick();
+  expect({ id: receipt()?.id, sent: dispatches(calls) }).toEqual({ id, sent: 1 });
+  expect(document.getElementById("receipt").textContent).toContain("Reply not confirmed");
 });
 
 // DST across views: the operator taps Back, opens another thread or follows
@@ -4397,12 +4482,12 @@ const viewCommand = fc.oneof(
   // Everything out settles, including what it starts.
   { weight: 3, arbitrary: fc.constant({ op: "settle" }) },
   { weight: 1, arbitrary: fc.record({ op: fc.constant("tick"), ms: fc.constantFrom(0, 450, 1100) }) },
-  // The owner narrows or restores this device's grant mid-reply.
+  // The owner narrows this device's grant mid-reply, or restores it.
   { weight: 2, arbitrary: fc.record({ op: fc.constant("grant"), scopes: fc.constantFrom(3, 7) }) },
 );
 
 async function replayViews(commands, scheduler) {
-  const owner = new Map(), sent = new Map();
+  const owner = new Map(), sent = new Map(), settled = new Set();
   let outcome = { now: "dispatched", later: "dispatched" }, inFlight = 0;
   const shape = (id, state) => state === "queued"
     ? tuple(id, ownerId, undefined, "accepted", undefined, undefined, undefined, 1)
@@ -4423,6 +4508,7 @@ async function replayViews(commands, scheduler) {
       inFlight++;
       const { now, later } = outcome;
       owner.set(id, now === "lost" ? later : now);
+      if (now === "dispatched") settled.add(id);
       sent.set(id, receipt().text);
       try {
         await scheduler.schedule(Promise.resolve(), "dispatch");
@@ -4437,6 +4523,7 @@ async function replayViews(commands, scheduler) {
         await scheduler.schedule(Promise.resolve(), "receipt");
         const state = owner.get(args.get(3));
         if (state === undefined) throw new Error("Unknown receipt");
+        if (state === "dispatched") settled.add(args.get(3));
         return shape(args.get(3), state);
       };
     } });
@@ -4468,6 +4555,8 @@ async function replayViews(commands, scheduler) {
   await drain();
   // Tapped text and the thread it was tapped in.
   const tapped = new Map();
+  // Tapped text a failed turn put back in this view's composer.
+  const restored = new Set();
   const kept = text => (view !== undefined && editor.value === text) || receipt()?.text === text
     || saved().some(([, value]) => value === text)
     || [...sent].some(([id, value]) => value === text && ["dispatched", "queued"].includes(owner.get(id)));
@@ -4478,11 +4567,16 @@ async function replayViews(commands, scheduler) {
   for (const command of commands) {
     const typing = command.op === "type" || command.op === "reply";
     const sending = command.op === "send" || command.op === "reply";
+    const shown = editor.value, from = view;
     if ((typing || sending) && (view === undefined || footer.hidden)) continue;
     if (typing || sending) {
       if (typing) {
-        // The operator replaces this thread's draft on purpose.
-        for (const [text, index] of tapped) if (index === view && receipt()?.text !== text) tapped.delete(text);
+        // The operator replaces this thread's draft on purpose, even while a
+        // restored draft's receipt is still being cleared.
+        for (const [text, index] of tapped) {
+          if (index === view && (receipt()?.text !== text || shown === text && restored.has(text))) tapped.delete(text);
+        }
+        restored.clear();
         type(command.text);
       }
       if (sending) {
@@ -4494,12 +4588,13 @@ async function replayViews(commands, scheduler) {
         if (held) expect({ command, view, receipt: receipt()?.id }).toEqual({ command, view, receipt: held });
         if (!blocked) {
           taps++;
+          restored.clear();
           tapped.set(text, view);
         }
       }
     } else if (command.op === "owner") {
       const held = receipt()?.id;
-      if (held && owner.has(held)) owner.set(held, command.state);
+      if (held && owner.has(held) && !settled.has(held)) owner.set(held, command.state);
     } else if (command.op === "check") {
       [...line.querySelectorAll("button")].find(node => node.textContent === "Check delivery")?.click();
     } else if (command.op === "back") {
@@ -4520,16 +4615,27 @@ async function replayViews(commands, scheduler) {
         link.click();
       }
     } else if (command.op === "grant") {
-      if (view !== undefined && !footer.hidden) {
-        downgrade(command.scopes);
-        grant = command.scopes;
-        granted = opens();
+      if (opens() > granted) grant = 7;
+      if (view !== undefined && !footer.hidden && command.scopes !== grant) {
+        if (command.scopes === 7) {
+          // A session's grant only narrows. The operator reopens the thread
+          // for a new session with the restored grant.
+          backButton.click();
+          await tick();
+          open(view);
+        } else {
+          downgrade(command.scopes);
+          grant = command.scopes;
+          granted = opens();
+        }
       }
     } else if (command.op === "step") {
       if (scheduler.count()) await scheduler.waitOne();
     } else if (command.op === "settle") await drain();
     else await tick(command.ms);
     await tick();
+    if (view === undefined || view !== from) restored.clear();
+    else if (!typing && command.op !== "open" && editor.value !== shown && tapped.get(editor.value) === view) restored.add(editor.value);
     check(command);
   }
   await drain();
