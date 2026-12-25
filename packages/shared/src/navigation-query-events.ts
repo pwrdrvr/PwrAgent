@@ -166,6 +166,8 @@ export function navigationPullRequestKeysMayMatch(left: string, right: string): 
 // Only these events are known to leave group membership unchanged. Creation,
 // archive, reparenting, provider refreshes and unknown future events retain
 // discovery coverage even when the new child's identity is not subscribed yet.
+// A thread id on one of these also limits the read to that thread's pin batches.
+// A notice other threads' rows depend on belongs in SHARED_ROW_RESOURCE_METHODS too.
 const THREAD_ROW_ONLY_METHODS = new Set([
   NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD,
   NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD,
@@ -195,6 +197,19 @@ const THREAD_ROW_ONLY_METHODS = new Set([
 
 export function navigationInvalidationMayChangeMembership(sourceMethod: unknown): boolean {
   return typeof sourceMethod !== "string" || !THREAD_ROW_ONLY_METHODS.has(sourceMethod);
+}
+
+// Row-only notices that name a worktree, repository or pull request. Any number
+// of threads can show it, so a thread id beside it does not bound the change.
+const SHARED_ROW_RESOURCE_METHODS = new Set([
+  NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD,
+  "navigation/threadGitWorkingState/updated", "navigation/directoryGitStatus/updated", "pullRequest/status/updated",
+]);
+
+/** The only thread whose row a notice can change, or undefined when it may change others. */
+export function navigationInvalidationOnlyThreadId(sourceMethod: unknown, threadId: unknown): string | undefined {
+  return typeof threadId === "string" && threadId && !navigationInvalidationMayChangeMembership(sourceMethod)
+    && !SHARED_ROW_RESOURCE_METHODS.has(sourceMethod as string) ? threadId : undefined;
 }
 
 /** Same path precedence used by owner working-state probes and visible rows. */

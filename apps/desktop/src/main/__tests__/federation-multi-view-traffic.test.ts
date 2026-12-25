@@ -32,7 +32,37 @@ const ACTIVE_MINUTE_READS: Record<string, number> = {
   "pins:group-members": 49,
 };
 
+// The same minute with 106 mounted M4 roots, which the viewer reads as two
+// batches, 40 ms from the owner and with work under way before the first read
+// returns. Only the first batch holds the active thread.
+// The second batch took 51 reads when every row notice read both batches. Most
+// of the rest follow Git notices, which name a worktree or directory instead of
+// a thread.
+const TWO_BATCH_ACTIVE_MINUTE_READS: Record<string, number> = {
+  "pins:group-members:from 0-0": 51,
+  "pins:group-members:from 0-0:continuation": 36,
+  "pins:group-members:from x-098": 28,
+};
+
 it("bounds one viewer's remote navigation reads across views during active owner work", async () => {
+  const { reads, changedRows } = await measureActiveMinute({ extraRoots: 0, latencyMs: 0, settleFirst: true });
+  // The M4 window's Pinned group holds no row this work changes.
+  expect(reads["m4-window:lens:pinned"]).toBeUndefined();
+  for (const [key, count] of Object.entries(reads)) {
+    expect(count, key).toBeLessThanOrEqual(ACTIVE_MINUTE_READS[key] ?? 0);
+  }
+  // Delta replies carry only changed rows; nearly every read carried one.
+  expect(changedRows).toBeLessThanOrEqual(175);
+});
+
+it("bounds mounted-pin reads when the viewer mounts more than one batch of roots", async () => {
+  const { reads } = await measureActiveMinute({ extraRoots: 104, latencyMs: 40, settleFirst: false });
+  const pins = Object.entries(reads).filter(([key]) => key.startsWith("pins:"));
+  expect(pins.map(([key]) => key).sort()).toEqual(Object.keys(TWO_BATCH_ACTIVE_MINUTE_READS).sort());
+  for (const [key, count] of pins) expect(count, key).toBeLessThanOrEqual(TWO_BATCH_ACTIVE_MINUTE_READS[key]!);
+});
+
+async function measureActiveMinute({ extraRoots, latencyMs, settleFirst }: { extraRoots: number; latencyMs: number; settleFirst: boolean }) {
   vi.useFakeTimers();
   const capabilities = ["thread_navigation", "event_subscriptions", "navigation_group_invalidations", "navigation_page_deltas_v1"] as const;
   const owner = new DesktopFederationRuntime() as unknown as {
@@ -51,6 +81,13 @@ it("bounds one viewer's remote navigation reads across views during active owner
     ...(i === 1 && !j ? { pinnedRank: "a" } : {}),
     inbox: { inInbox: !j }, ...(j ? { parentThreadId: `${i}-0`, parentThreadBackend: "codex" } : {}),
   } as unknown as NavigationThreadSummary & Record<string, unknown>))).flat();
+  // Idle mounted roots, after the active thread in root order.
+  const extra = Array.from({ length: extraRoots }, (_, i) => `x-${String(i).padStart(3, "0")}`);
+  rows.push(...extra.map((id, i) => ({
+    source: "codex", id, title: `Thread ${id}`, titleSource: "explicit", projectKey: "/fixture/3",
+    linkedDirectories: [{ id: "d3", kind: "local", label: "p3", path: "/fixture/3" }],
+    createdAt: 500 + i, updatedAt: 500 + i, threadStatus: { type: "idle" }, inbox: { inInbox: false },
+  } as unknown as NavigationThreadSummary & Record<string, unknown>)));
   const active = rows[0]! as Record<string, unknown>;
   const gitStatus = (i: number, ahead = 0) => ({ originRepository: `repo-${i}`, currentBranch: "main", ahead });
   const directories: NavigationQueryIndex["directories"] = Array.from({ length: 4 }, (_, i) => ({
@@ -75,6 +112,7 @@ it("bounds one viewer's remote navigation reads across views during active owner
   const resourceKey = (request: FederationNavigationPageRequest) => {
     const query = request.query as Record<string, unknown>;
     return [query.kind, query.roots && !Array.isArray(query.roots) ? query.roots : undefined,
+      Array.isArray(query.roots) && extraRoots ? `from ${(query.roots as { threadId: string }[])[0]!.threadId}` : undefined,
       Array.isArray(query.identities) ? `ids${query.identities.length}${query.includeAncestry ? "+anc" : ""}` : undefined,
       request.cursor ? "continuation" : undefined].filter(Boolean).join(":");
   };
@@ -85,6 +123,7 @@ it("bounds one viewer's remote navigation reads across views during active owner
   };
   // Emulates the owner's legacy handler, including page deltas.
   const ownerRead = async (component: string, target: FederationRemoteTarget, wire: FederationNavigationPageRequest) => {
+    if (latencyMs) await new Promise((resolve) => setTimeout(resolve, latencyMs));
     const request = navigationRequestForOwner(wire, target);
     const { ownerPageBase, reuseOwnerMetadata, ...rest } = request;
     const pins = rest.readReason === "pins" && rest.query.kind === "group-members";
@@ -155,9 +194,10 @@ it("bounds one viewer's remote navigation reads across views during active owner
   try {
     // A remote window for M4 subscribes to every M4 navigation event.
     runtime.setEventSubscriptions("renderer:2:remote-window", [{ sourceInstanceId: "node-m4", eventClasses: ["navigation"], threadSelection: { kind: "all" } }]);
-    await cache.resolvePinnedThreads(["0-0", "1-0"].map((threadId) => ({
+    const mounted = cache.resolvePinnedThreads(["0-0", "1-0", ...extra].map((threadId) => ({
       ref: buildFederatedThreadRef({ backend: "codex", instanceId: "node-m4", threadId }), addedAt: 1, instanceLabel: "M4",
     })));
+    if (settleFirst) await mounted;
     const attentionView = { id: "view", promoteOnTurnEnd: true };
     // M5 local window: viewer inventory with two mounted M4 roots.
     const mountedRows = rows.filter((row) => row.id === "0-0" || row.id === "1-0");
@@ -179,11 +219,13 @@ it("bounds one viewer's remote navigation reads across views during active owner
     const m2Window = makeWindow("m2-window", m2);
     m2Window.setPreparedDemand(prepareNavigationDemand(buildNavigationWindowDemand({ browseMode: "inbox", target: m2, attentionView,
       directories: [], expandedByKey: {}, unpinnedExpandedByKey: {} })));
-    await settle();
-    await vi.advanceTimersByTimeAsync(2_000);
-    expect(notifications).toBe(0);
-    reads = {};
-    changedRows = 0;
+    if (settleFirst) {
+      await settle();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(notifications).toBe(0);
+      reads = {};
+      changedRows = 0;
+    }
     const emit = async (method: string, params: Record<string, unknown>, mutate?: () => void) => {
       clock += 1;
       mutate?.();
@@ -200,7 +242,7 @@ it("bounds one viewer's remote navigation reads across views during active owner
         await emit("thread/status/changed", { threadId: "0-0", status: { type: "active", activeFlags: [] } },
           () => { active.threadStatus = { type: "active", activeFlags: [] }; });
       }
-      if (second % 3 === 1) await emit("navigation/threadGitWorkingState/updated", { threadId: "0-0", worktreePath: "/fixture/0" }, () => {
+      if (second % 3 === 1) await emit("navigation/threadGitWorkingState/updated", { worktreePath: "/fixture/0" }, () => {
         additions += 3;
         active.gitWorkingState = { dirtyFiles: 2, dirtyAdditions: additions, dirtyDeletions: 1, untrackedFiles: 0 };
         active.gitWorkingStateFetchedAt = clock;
@@ -222,16 +264,17 @@ it("bounds one viewer's remote navigation reads across views during active owner
     }
     await vi.advanceTimersByTimeAsync(5_000);
     expect(notifications).toBe(69);
-    // The M4 window's Pinned group holds no row this work changes.
-    expect(reads["m4-window:lens:pinned"]).toBeUndefined();
-    for (const [key, count] of Object.entries(reads)) {
-      expect(count, key).toBeLessThanOrEqual(ACTIVE_MINUTE_READS[key] ?? 0);
-    }
-    // Delta replies carry only changed rows; nearly every read carried one.
-    expect(changedRows).toBeLessThanOrEqual(175);
+    // Reading less must not leave a mounted row behind its owner.
+    const oracle = new NavigationQueryStore();
+    const { threads: owned } = await readFederationPinnedSnapshot({ getNavigationQueryPage: async (request) =>
+      await oracle.readPage({ request, scopeKey: "oracle", loadIndex: async () => ownerIndex }) },
+    ["0-0", "1-0", ...extra].map((threadId) => buildThreadIdentityKey("codex", threadId)), {});
+    expect(owned).toHaveLength(12 + extraRoots);
+    expect(cache.cachedRemoteThreads()).toEqual(owned);
+    return { reads, changedRows };
   } finally {
     cache.dispose();
     for (const { window } of windows) window.dispose();
     vi.useRealTimers();
   }
-});
+}
