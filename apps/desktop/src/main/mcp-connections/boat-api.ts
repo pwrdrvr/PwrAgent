@@ -1,3 +1,6 @@
+import { request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
+import { Readable } from "node:stream";
 import type { FetchLike } from "@modelcontextprotocol/sdk/shared/transport.js";
 import {
   BOAT_API_URL,
@@ -26,6 +29,108 @@ const REQUEST_TIMEOUT_MS = 60_000;
 const ERROR_TEXT_LIMIT = 400;
 /** A retry never waits longer than this; a longer Retry-After is reported. */
 const MAX_RETRY_WAIT_MS = 10_000;
+const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
+const TRANSPORT_TIMEOUT_CODES = new Set([
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "ETIMEDOUT",
+  "ESOCKETTIMEDOUT",
+]);
+
+/**
+ * HTTP/HTTPS `FetchLike` built on Node's `node:http` / `node:https` client.
+ *
+ * Undici's default `globalThis.fetch` dispatcher enforces a 300 s
+ * `headersTimeout`, which aborts blocking `boat/exec` commands (`timeoutSeconds`
+ * up to 600 s) and workspace scripts with `UND_ERR_HEADERS_TIMEOUT` before
+ * `BoatApi`'s own `AbortSignal.timeout` fires. Node's HTTP client imposes no
+ * response-headers deadline when `timeout: 0`, so `init.signal` is the sole
+ * deadline.
+ */
+export function createBoatHttpFetch(): FetchLike {
+  return async (input, init) => {
+    const url = new URL(input);
+    if (url.protocol !== "https:" && url.protocol !== "http:") {
+      throw new TypeError(`Unsupported Boat HTTP protocol: ${url.protocol}`);
+    }
+    const signal = init?.signal ?? undefined;
+    signal?.throwIfAborted();
+    const method = (init?.method ?? "GET").toUpperCase();
+    const headers = new Headers(init?.headers);
+    const payload = serializeRequestBody(init?.body);
+    if (payload !== undefined && !headers.has("content-length")) {
+      headers.set("content-length", String(payload.byteLength));
+    }
+    const requestFn = url.protocol === "https:" ? httpsRequest : httpRequest;
+    return await new Promise<Response>((resolveResponse, reject) => {
+      let settled = false;
+      const fail = (error: unknown): void => {
+        if (settled) return;
+        settled = true;
+        reject(error);
+      };
+      const req = requestFn(url, {
+        method,
+        headers: Object.fromEntries(headers.entries()),
+        timeout: 0,
+        ...(signal ? { signal } : {}),
+      }, (res) => {
+        if (settled) {
+          res.resume();
+          return;
+        }
+        const status = res.statusCode ?? 0;
+        if (status >= 300 && status < 400 && init?.redirect === "error") {
+          res.resume();
+          fail(new TypeError("Redirect is not allowed."));
+          return;
+        }
+        const responseHeaders = new Headers();
+        for (let i = 0; i < res.rawHeaders.length; i += 2) {
+          responseHeaders.append(res.rawHeaders[i]!, res.rawHeaders[i + 1]!);
+        }
+        settled = true;
+        if (method === "HEAD" || NULL_BODY_STATUSES.has(status)) {
+          res.resume();
+          resolveResponse(new Response(null, {
+            status,
+            statusText: res.statusMessage ?? "",
+            headers: responseHeaders,
+          }));
+          return;
+        }
+        resolveResponse(new Response(Readable.toWeb(res) as ReadableStream<Uint8Array>, {
+          status,
+          statusText: res.statusMessage ?? "",
+          headers: responseHeaders,
+        }));
+      });
+      req.once("error", fail);
+      if (payload !== undefined) req.end(payload);
+      else req.end();
+    });
+  };
+}
+
+function serializeRequestBody(body: RequestInit["body"]): Buffer | undefined {
+  if (body === undefined || body === null) return undefined;
+  if (typeof body === "string") return Buffer.from(body, "utf8");
+  if (ArrayBuffer.isView(body)) return Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+  if (body instanceof ArrayBuffer) return Buffer.from(body);
+  throw new TypeError("Unsupported Boat HTTP request body type.");
+}
+
+function isTransportTimeoutError(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth <= 3 && current && typeof current === "object"; depth += 1) {
+    const entry = current as { name?: unknown; code?: unknown; cause?: unknown };
+    if (entry.name === "TimeoutError") return true;
+    if (typeof entry.code === "string" && TRANSPORT_TIMEOUT_CODES.has(entry.code)) return true;
+    current = entry.cause;
+  }
+  return false;
+}
 
 export type BoatApiErrorKind = "not_connected" | "rejected" | "not_found" | "limited" | "unavailable" | "failed";
 
@@ -212,7 +317,9 @@ export class BoatApi {
       return {
         ok: false,
         error: new BoatApiError(
-          timeout.aborted ? "Boat did not answer in time." : "Could not reach Boat.",
+          timeout.aborted || isTransportTimeoutError(cause)
+            ? "Boat did not answer in time."
+            : "Could not reach Boat.",
           "unavailable",
         ),
       };
