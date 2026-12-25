@@ -246,11 +246,14 @@ export class CollectionRpc {
       result = failure(code ?? (error instanceof SchemaError ? E.ERR_SCOPE_DENIED : request ? E.ERR_INTERNAL : E.ERR_INVALID_REQUEST));
     }
     if (result.ok) {
-      if (request?.collection_id === Id.THREAD_LIST && (session.profiles?.get(Pwf3ProfileId.THREADS_CORE) ?? 0) < 9) {
+      const fullThreadList = request?.collection_id === Id.THREAD_LIST
+        && request.scope_params instanceof Map && request.scope_params.get(2) === "full";
+      if (fullThreadList && (session.profiles?.get(Pwf3ProfileId.THREADS_CORE) ?? 0) < 9) {
         let changed = false;
         const downgradeRow = (item: DetCbor): DetCbor => {
           if (!(item instanceof Map) || !item.has(18)) return item;
-          const entry = item.get(18)!;
+          const entry = item.get(18);
+          if (!(entry instanceof Map)) return item;
           const next = stripV9PullRequestFromDesktopEntry(entry);
           if (next === entry) return item;
           changed = true;
