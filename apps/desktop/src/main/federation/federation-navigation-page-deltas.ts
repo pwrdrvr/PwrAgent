@@ -110,6 +110,19 @@ class RequesterBaselines {
   }
 }
 
+type PageOffer = {
+  result: FederationNavigationRangePage;
+  bytes: number;
+  commit(): void;
+  // Only for this reply. Even a page with no local matches may have range matches.
+  range?: {
+    kind: ReturnType<typeof collection>;
+    confirmed: OwnerBaseline;
+    current: PageFingerprints;
+    patch: FederationNavigationPagePatch;
+  };
+};
+
 /** Fingerprints only. Every read still runs the authorized owner projection, including cursor validation. */
 export class FederationNavigationPageDeltas {
   private readonly requesters = new NavigationBaselineCache<RequesterBaselines>(8 * 1024 * 1024, 128);
@@ -126,7 +139,7 @@ export class FederationNavigationPageDeltas {
    * that omits this page would leave the cache holding a token the viewer never saw. */
   offer(
     requester: string, connection: object, request: FederationNavigationPageRequest, page: NavigationQueryPage,
-  ): { result: FederationNavigationRangePage; bytes: number; commit(): void } {
+  ): PageOffer {
     // Cursors change with every generation. Only after the authorized read
     // validates one can its actual offset identify a prior continuation.
     const key = ownerPageKey(requester, request, request.cursor ? page.rangeStart : undefined);
@@ -144,6 +157,7 @@ export class FederationNavigationPageDeltas {
       ?? { ...current, metadataHash, token: randomUUID(), scope, connection: new WeakRef(connection) };
     const { token } = offered;
     let result: FederationNavigationRangePage = { ...page, ownerPagePatch: { token } };
+    let range: PageOffer["range"];
     if (confirmed) {
       const { slots, orderKeys } = navigationPageSlots(confirmed, current);
       const changes = Object.fromEntries(slots.flatMap((slot, i) => slot === i ? [] : [[i, slot]]));
@@ -152,6 +166,7 @@ export class FederationNavigationPageDeltas {
         ...(Object.keys(changes).length ? { slots: changes } : {}),
         ...(Object.keys(orderKeys).length ? { orderKeys } : {}),
       };
+      range = { kind, confirmed, current, patch };
       // Even if every visible row changed, the off-page dependencies may be identical.
       const reuseMetadata = request.reuseOwnerMetadata === true && metadataHash && metadataHash === confirmed.metadataHash;
       if (reuseMetadata || !slots.length || slots.some(slot => slot >= 0)) {
@@ -172,12 +187,60 @@ export class FederationNavigationPageDeltas {
     const overlapping = held[0] !== confirmed && held.find(prior => prior !== offered && prior !== confirmed);
     if (overlapping) older.push(overlapping);
     if (confirmed && confirmed !== offered) older.push(confirmed);
-    return { result, bytes, commit: () => {
+    return { result, bytes, range, commit: () => {
       const pages = this.requesters.get(requester) ?? new RequesterBaselines();
       const retained = pages.set(key, pins, offered, older);
       // Refresh recency and replace the previous charge only for committed replies.
       this.requesters.set(requester, pages, Buffer.byteLength(requester) + retained);
     } };
+  }
+}
+
+/** A consistency check inside the authenticated reply. In-bounds coordinates alone
+ * cannot distinguish a different held row, or a reference copied from another patch. */
+function rangeRowCheck(
+  generation: string, patch: FederationNavigationPagePatch, position: number, source: number, slot: number, base: string, row: object,
+): string {
+  const binding = [generation, patch.token, patch.base, position, source, slot, base, row];
+  return createHash("sha256").update(JSON.stringify(binding)).digest("base64url");
+}
+
+/** Only admitted, authorized pages contribute confirmed bases. Index them once so
+ * shifts in either direction cost one lookup per changed payload. */
+export function compactRangeRows(pages: FederationNavigationRangePage[], offers: PageOffer[]): void {
+  if (!offers.some(({ range }) => range?.patch.slots && Object.values(range.patch.slots).includes(-1))) return;
+  const sources = new Map<string, { page: number; slot: number; token: string }>();
+  for (const [page, { range }] of offers.entries()) {
+    if (!range) continue;
+    const { kind, confirmed } = range;
+    confirmed.hashes.forEach((hash, slot) => sources.set(kind + hash, { page, slot, token: confirmed.token }));
+  }
+  for (const [index, page] of pages.entries()) {
+    const { range, result } = offers[index]!;
+    if (!range?.patch.slots) continue;
+    const { kind, current, patch } = range;
+    const rangeRows: NonNullable<FederationNavigationPagePatch["rangeRows"]> = {};
+    const orderKeys = { ...patch.orderKeys };
+    const retained = [];
+    let next = 0;
+    for (const [i, hash] of current.hashes.entries()) {
+      if (patch.slots![i] !== -1) continue;
+      const row = page[kind]![next++]!;
+      const source = sources.get(kind + hash);
+      if (!source || source.page === index) {
+        retained.push(row);
+        continue;
+      }
+      const check = rangeRowCheck(result.generation, patch, i, source.page, source.slot, source.token, row);
+      rangeRows[i] = [source.page, source.slot, check];
+      if (kind === "entries") orderKeys[i] = current.order[i]!;
+    }
+    if (!Object.keys(rangeRows).length) continue;
+    const compact = { ...page, [kind]: retained, ownerPagePatch: {
+      ...patch, ...page.ownerPagePatch, rangeRows, ...(Object.keys(orderKeys).length && { orderKeys }),
+    } };
+    // Keep the original page if references and order keys would grow the admitted reply.
+    if (Buffer.byteLength(JSON.stringify(compact)) < Buffer.byteLength(JSON.stringify(page))) pages[index] = compact;
   }
 }
 
@@ -220,9 +283,57 @@ export function hasNavigationPageRows(page: NavigationQueryPage): boolean {
     && (page.modelGroups === undefined || Array.isArray(page.modelGroups));
 }
 
+type ViewerBase = { token?: string; page: NavigationQueryPage; codecBytes?: number; rowBytes?: number[] };
+
+/** Resolve against the immutable offers from this request, never newly expanded pages. */
+export function expandRangePage(
+  wire: FederationNavigationRangePage, index: number, bases: (ViewerBase | undefined)[], offset?: number,
+): NavigationQueryPage | undefined {
+  const patch = wire?.ownerPagePatch;
+  const base = bases[index];
+  if (patch?.rangeRows === undefined) return expandOwnerPage(wire, base, offset);
+  if (sidebarAdmission(wire)?.lens) return undefined;
+  const { rangeRows, ...ordinary } = patch;
+  if (!base?.token || patch.base !== base.token || !hasNavigationPageRows(wire)
+    || typeof patch.token !== "string" || patch.token.length > 128
+    || !rangeRows || typeof rangeRows !== "object" || Array.isArray(rangeRows)) return undefined;
+  const kind = collection(base.page);
+  const payloads = wire[kind];
+  if (!payloads) return undefined;
+  const length = patch.length ?? base.page[kind]!.length;
+  if (!Number.isInteger(length) || length < 1 || length > NAVIGATION_QUERY_MAX_PAGE_ROWS) return undefined;
+  const changed = [];
+  const used = new Set<string>();
+  let next = 0;
+  for (let i = 0; i < length; i++) {
+    if (patch.slots?.[i] !== -1) continue;
+    if (!Object.hasOwn(rangeRows, i)) {
+      changed.push(payloads[next++]);
+      continue;
+    }
+    const ref = rangeRows[i];
+    if (!Array.isArray(ref) || ref.length !== 3) return undefined;
+    const [source, slot, check] = ref;
+    if (!Number.isInteger(source) || source === index || !Number.isInteger(slot) || slot < 0) return undefined;
+    const held = bases[source];
+    if (!held?.token || held.page.ownerEpoch !== wire.ownerEpoch || held.page.queryKey !== wire.queryKey
+      || collection(held.page) !== kind || used.has(`${source}:${slot}`)) return undefined;
+    used.add(`${source}:${slot}`);
+    const prior = held.page[kind]![slot];
+    if (!prior) return undefined;
+    const orderKey = patch.orderKeys?.[i];
+    if (kind === "entries" && typeof orderKey !== "string") return undefined;
+    const row = kind === "entries" ? { ...prior, orderKey } : prior;
+    if (check !== rangeRowCheck(wire.generation, patch, i, source, slot, held.token, row)) return undefined;
+    changed.push(row);
+  }
+  if (!used.size || used.size !== Object.keys(rangeRows).length || next !== payloads.length) return undefined;
+  return expandOwnerPage({ ...wire, [kind]: changed, ownerPagePatch: ordinary }, base);
+}
+
 export function expandOwnerPage(
   wire: FederationNavigationPageResult,
-  baseline?: { token?: string; page: NavigationQueryPage; codecBytes?: number; rowBytes?: number[] },
+  baseline?: ViewerBase,
   offset?: number,
 ): NavigationQueryPage | undefined {
   if (!wire || !hasNavigationPageRows(wire)) return undefined;
@@ -233,8 +344,7 @@ export function expandOwnerPage(
   if (lens && offset) page.rangeStart = offset;
   if (!patch) return page;
   if (typeof patch.token !== "string" || !patch.token.length || patch.token.length > 128) return undefined;
-  // Only a range reply can resolve inherited fields, before its pages reach here.
-  if (patch.inherit !== undefined) return undefined;
+  if (patch.inherit !== undefined || patch.rangeRows !== undefined) return undefined;
   if (patch.base === undefined) {
     if (patch.slots || patch.orderKeys || patch.length !== undefined || patch.metadataUnchanged !== undefined) return undefined;
     return lens ? admitLens(page, lens.header, lens.rows) : page;

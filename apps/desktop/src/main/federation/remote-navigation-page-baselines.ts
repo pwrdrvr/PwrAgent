@@ -10,7 +10,7 @@ import {
   type FederationNavigationRangeBase,
   type FederationNavigationRangePage,
 } from "@pwragent/shared/contracts/navigation";
-import { expandOwnerPage, hasNavigationPageRows, inheritRangePage, NavigationBaselineCache, ownerPageKey } from "./federation-navigation-page-deltas";
+import { expandOwnerPage, expandRangePage, hasNavigationPageRows, inheritRangePage, NavigationBaselineCache, ownerPageKey } from "./federation-navigation-page-deltas";
 
 type Baseline = { page: NavigationQueryPage; token?: string; codecBytes?: number; rowBytes?: number[] };
 type Load = (request: FederationNavigationPageRequest) => Promise<FederationNavigationPageResult>;
@@ -65,7 +65,7 @@ export class RemoteNavigationPageBaselines {
 
   /** `range` is the peer's current navigation_range_revalidation_v1 grant, checked on every read. */
   async read(request: NavigationQueryRequest, load: Load, negotiated = false, range = false): Promise<NavigationQueryPage> {
-    const { ownerPageBase: _peer, reuseOwnerMetadata: _reuse, ownerRange: _range, windowPageBase: _window,
+    const { ownerPageBase: _peer, reuseOwnerMetadata: _reuse, ownerRange: _range, reuseRangeRows: _rows, windowPageBase: _window,
       windowProjectProofView: _projectProof, retainedRange, completeBaselineRevision: _revision,
       ...ownerRequest } = request as FederationNavigationPageRequest;
     const target = request.federationTarget;
@@ -123,7 +123,7 @@ export class RemoteNavigationPageBaselines {
         let wire = await load({ ...ownerRequest, completeBaselineRevision: revisionBase?.countsRevision,
           ...(negotiated && prior?.token && prior.page.metadataDependencies ? { reuseOwnerMetadata: true } : {}),
           ...(negotiated ? { ownerPageBase: prior?.token ?? "" } : {}),
-          ...(offers.length ? { ownerRange: offers.map(rangeBase) } : {}) });
+          ...(offers.length ? { ownerRange: offers.map(rangeBase), reuseRangeRows: true } : {}) });
         let admission = sidebarAdmission(wire);
         limit ??= admission?.lens?.limit;
         if (wire?.unchanged || wire?.rangeUnchanged) {
@@ -134,9 +134,13 @@ export class RemoteNavigationPageBaselines {
             throw new Error("Remote navigation returned an invalid owner baseline.");
           }
         } else if (negotiated || !wire?.ownerPagePatch) {
-          page = expandOwnerPage(wire, negotiated ? prior : undefined, offset);
-          if (page && offers.length && wire.ownerRangePages?.length) {
-            this.batch(peer, ownerRequest, page, wire.ownerRangePages, offers, { walk: head!, round, failures });
+          const wires = offers.length && Array.isArray(wire?.ownerRangePages) ? wire.ownerRangePages.slice(0, offers.length) : [];
+          if (wires.length) {
+            const bases = [prior, ...offers.slice(0, wires.length).map(offer => offer.prior)];
+            page = expandRangePage(wire, 0, bases);
+            if (page) this.batch(peer, ownerRequest, page, wires, offers, bases, { walk: head!, round, failures });
+          } else {
+            page = expandOwnerPage(wire, negotiated ? prior : undefined, offset);
           }
         }
         if (!page) {
@@ -239,7 +243,8 @@ export class RemoteNavigationPageBaselines {
 
   /** Expand the whole reply now, against the bases it was offered, and keep each page for its own cursor. */
   private batch(peer: string, ownerRequest: NavigationQueryRequest, head: NavigationQueryPage,
-    wires: FederationNavigationRangePage[], offers: RangeOffer[], from: Pick<BatchedPage, "walk" | "round" | "failures">): void {
+    wires: FederationNavigationRangePage[], offers: RangeOffer[], bases: (Baseline | undefined)[],
+    from: Pick<BatchedPage, "walk" | "round" | "failures">): void {
     // A later head read of this walk was issued meanwhile. Its own reply answers the cursors.
     if (this.rounds.get(from.walk) !== from.round) return;
     const batchedAt = Date.now();
@@ -248,7 +253,7 @@ export class RemoteNavigationPageBaselines {
       const offer = offers[i];
       if (!offer || previous.complete || !previous.nextCursor) return;
       const owned = inheritRangePage(wire, head);
-      const page = owned && expandOwnerPage(owned, offer.prior, (previous.rangeStart ?? 0) + pageRows(previous));
+      const page = owned && expandRangePage(owned, i + 1, bases, (previous.rangeStart ?? 0) + pageRows(previous));
       const rows = page ? pageRows(page) : 0;
       // A page that does not continue this exact generation ends the batch. Its cursor reads the owner.
       if (!page || page.generation !== head.generation || page.ownerEpoch !== head.ownerEpoch
