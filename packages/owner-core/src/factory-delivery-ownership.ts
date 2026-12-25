@@ -172,6 +172,7 @@ export function projectFactoryDeliveryOwnership(input: {
         const competingThread = matchingThread(threadByIssueKey.get(key), thread?.threadRef)
           ?? (branch ? matchingThread(threadByBranch.get(branch), thread?.threadRef) : undefined);
         if (competingThread) holds.set(issue.id, outsideThreadHold(competingThread));
+        else if (thread?.offlineHoldReason) holds.set(issue.id, { kind: "adopted_thread", reason: thread.offlineHoldReason });
       }
     }
     const pr = (issue.pr?.state === "open" ? issue.pr : undefined)
@@ -193,7 +194,7 @@ export function projectFactoryDeliveryOwnership(input: {
     if (thread) {
       const display = displayByRef.get(thread.threadRef)!;
       display.keys.add(key);
-      if (thread.status !== "offline" && thread.adoptionAllowed !== false) display.adoptable.add(key);
+      if (thread.status !== "offline" && thread.adoptionAllowed !== false && !thread.offlineHoldReason) display.adoptable.add(key);
       holds.set(issue.id, outsideThreadHold(thread));
       continue;
     }

@@ -872,6 +872,8 @@ export interface FactoryRepoThread {
   status: FactoryDeliveryLoopExternalThread["status"];
   worktreePath?: string;
   adoptionAllowed?: boolean;
+  /** Local-only hold reason when an offline or unverified peer owns a matching branch or open PR. */
+  offlineHoldReason?: string;
   branches: readonly string[];
   issueReferences: readonly string[];
   pullRequests: readonly FactoryRepoPullRequest[];

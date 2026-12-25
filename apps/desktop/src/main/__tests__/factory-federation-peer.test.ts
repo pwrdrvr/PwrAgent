@@ -915,8 +915,12 @@ describe("factory-federation-peer", () => {
         expect(env.localThreadRefs).toEqual([`pwragent://thread/${threadId(2)}?backend=codex`]);
 
         const deliveryRows = await appServerService.readFactoryDeliveryRepoThreads(key, "local");
-        expect(deliveryRows.find((row) => row.threadRef.includes(threadId(1)))?.adoptionAllowed).toBe(false);
-        expect(deliveryRows.find((row) => row.threadRef.includes(threadId(2)))?.adoptionAllowed).toBe(true);
+        const heldDeliveryRow = deliveryRows.find((row) => row.threadRef.includes(threadId(1)));
+        const freeDeliveryRow = deliveryRows.find((row) => row.threadRef.includes(threadId(2)));
+        expect(heldDeliveryRow?.adoptionAllowed).toBe(true);
+        expect(heldDeliveryRow?.offlineHoldReason).toBe("Held while M5 Max is offline (topic/shared stays with M5 Max).");
+        expect(freeDeliveryRow?.adoptionAllowed).toBe(true);
+        expect(freeDeliveryRow?.offlineHoldReason).toBeUndefined();
       },
     );
 

@@ -455,6 +455,28 @@ describe("offline peer ownership across setup, reconciliation, routing, and disp
         diagnostics: ["Held while M5 Max is offline (#5840 stays with M5 Max)."],
       });
 
+      // Prototype keys and backend mismatches never leak non-strings or peer-offline messages.
+      for (const protoKey of ["toString", "constructor", "__proto__"]) {
+        const protoPreview = await factoryRuleOperation(harness.routing, "routing_rule_test", {
+          projectKey: PROJECT_KEY,
+          threadRef: protoKey,
+          context: { backend: "codex", role: "investigation", stepKind: "prompt" },
+        }, async () => true);
+        expect(protoPreview).toEqual({
+          source: "held",
+          diagnostics: ["Thread excluded or unavailable on this owner."],
+        });
+      }
+      const wrongBackendPreview = await factoryRuleOperation(harness.routing, "routing_rule_test", {
+        projectKey: PROJECT_KEY,
+        threadRef: harness.localSharedRef,
+        context: { backend: "claude", role: "investigation", stepKind: "prompt" },
+      }, async () => true);
+      expect(wrongBackendPreview).toEqual({
+        source: "held",
+        diagnostics: ["Thread excluded or unavailable on this owner."],
+      });
+
       // 5. Launch authority allows M4's own unrelated thread and refuses M5's held threads.
       const authority = factoryLaunchAuthority({
         readSetup: harness.readSetup,
@@ -514,6 +536,32 @@ describe("offline peer ownership across setup, reconciliation, routing, and disp
           expect(external.adoptableIssueKeys).not.toContain("PWR-401");
         }
       }
+
+      // Already-adopted local thread overlapping an offline peer reports external_thread (not checkout drift).
+      const adoptedOverlap = projectFactoryDeliveryOwnership({
+        issues: [{
+          id: "pwr-403",
+          key: "PWR-403",
+          title: "Adopted issue overlapping offline M5 branch",
+          state: "in_progress",
+          labels: [],
+          updatedAt: 1,
+          blockedBy: [],
+          branchName: "feat/m5-shared",
+          adoptedThread: true,
+          owningThreadId: harness.localSharedRef,
+          owningWorktreePath: `/worktrees/019f0000-0000-7000-8000-000000000401`,
+          preflightStatus: "posted",
+          attempts: createEmptyDeliveryLoopAttempts(),
+        }],
+        threads: deliveryThreads,
+        openPullRequests: [],
+        trackUnownedInProgress: true,
+      });
+      expect(adoptedOverlap.holds.get("pwr-403")).toMatchObject({
+        kind: "external_thread",
+        threadRef: buildThreadUrl({ backend: "codex", threadId: "019f0000-0000-7000-8000-000000000501", instanceId: M5_ID }),
+      });
     } finally {
       await harness.close();
     }
@@ -691,5 +739,81 @@ share_usd = 2.5
       },
       { step: { id: "review", kind: "review", label: "Review", gate: "auto" }, resume: false, reconcileOnly: false },
     )).rejects.toThrow("Factory could not confirm a single idle owner on the intended branch.");
+  });
+
+  it("confirmFactoryLaunch still blocks L1 when competing local checkout L2 is held by an offline peer on a separate PR", async () => {
+    const l1Id = "019f0000-0000-7000-8000-000000000411";
+    const l2Id = "019f0000-0000-7000-8000-000000000412";
+    const l1Ref = buildThreadUrl({ backend: "codex", threadId: l1Id });
+    const l2Ref = buildThreadUrl({ backend: "codex", threadId: l2Id });
+    const headOid = "a".repeat(40);
+    const harness = await createIntegratedHarness({
+      m2Outcome: "absent",
+      m5Online: false,
+      localThreads: [
+        localThread(l1Id, "feat/shared"),
+        localThread(l2Id, "feat/shared", 99),
+      ],
+      m5Pins: [
+        pinnedOfflineSummary("019f0000-0000-7000-8000-000000000599", M5_ID, "M5 Max", {
+          gitBranch: "feat/other-m5", prNumber: 99, prHeadBranch: "feat/other-m5",
+        }),
+      ],
+    });
+    try {
+      const service = appServerService as unknown as {
+        resolveFactoryProject(key: string): Promise<{ path: string; origin: typeof ORIGIN & { remoteName?: string } }>;
+        readDependencyPrerequisiteActivity(): Promise<{ working: boolean; latestStatus: string }>;
+        confirmFactoryLaunch(
+          item: Record<string, unknown>,
+          selected: { step: { id: string; kind: string; label: string; gate: string }; resume: boolean; reconcileOnly: boolean },
+        ): Promise<unknown>;
+      };
+      const baseRegistry = registryModule.getDesktopBackendRegistry();
+      vi.spyOn(registryModule, "getDesktopBackendRegistry").mockReturnValue({
+        ...baseRegistry,
+        isThreadLocked: async () => false,
+        resolveThreadWorkspaceCwd: async (_backend: string, threadId: string) => `/worktrees/${threadId}`,
+        reviewsInProgress: () => [],
+      } as unknown as ReturnType<typeof registryModule.getDesktopBackendRegistry>);
+      vi.spyOn(service, "resolveFactoryProject").mockResolvedValue({ path: PROJECT_DIR, origin: ORIGIN });
+      vi.spyOn(service, "readDependencyPrerequisiteActivity").mockResolvedValue({ working: false, latestStatus: "completed" });
+      vi.spyOn(factoryBranchEvidence, "readFactoryDeliveryRemote").mockResolvedValue(ORIGIN);
+      vi.spyOn(factoryLocalDelivery, "localDeliveryGit").mockResolvedValue(headOid);
+
+      // L1 must NOT bypass otherPublisher just because L2 is held by offline M5 on PR #99.
+      await expect(service.confirmFactoryLaunch(
+        {
+          projectKey: PROJECT_KEY,
+          backend: "codex",
+          threadId: l1Id,
+          threadRef: l1Ref,
+          worktreePath: `/worktrees/${l1Id}`,
+          branch: "feat/shared",
+          baseBranch: "main",
+          headOid,
+          git: { baseTipCommit: "b".repeat(40), dirtyFiles: 0, untrackedFiles: 0, unpushedCommits: 1, dirtyAdditions: 0, dirtyDeletions: 0 },
+        },
+        { step: { id: "review", kind: "review", label: "Review", gate: "auto" }, resume: false, reconcileOnly: false },
+      )).rejects.toThrow("Factory could not confirm a single idle owner on the intended branch.");
+
+      // L2 itself is also refused because offline M5 holds PR #99 (offlineHoldReason set).
+      await expect(service.confirmFactoryLaunch(
+        {
+          projectKey: PROJECT_KEY,
+          backend: "codex",
+          threadId: l2Id,
+          threadRef: l2Ref,
+          worktreePath: `/worktrees/${l2Id}`,
+          branch: "feat/shared",
+          baseBranch: "main",
+          headOid,
+          git: { baseTipCommit: "b".repeat(40), dirtyFiles: 0, untrackedFiles: 0, unpushedCommits: 1, dirtyAdditions: 0, dirtyDeletions: 0 },
+        },
+        { step: { id: "review", kind: "review", label: "Review", gate: "auto" }, resume: false, reconcileOnly: false },
+      )).rejects.toThrow("Factory could not confirm a single idle owner on the intended branch.");
+    } finally {
+      await harness.close();
+    }
   });
 });

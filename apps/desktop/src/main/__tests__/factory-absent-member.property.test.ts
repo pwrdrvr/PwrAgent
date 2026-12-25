@@ -2,7 +2,7 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { FactoryRepoThread } from "@pwragent/shared/factory-delivery-loop";
-import { holdAbsentMemberBranches } from "../factory/factory-setup-inventory";
+import { checkedPeerInventory, holdAbsentMemberBranches } from "../factory/factory-setup-inventory";
 
 // Thread links carry only well-formed instance ids.
 const ids = {
@@ -267,6 +267,28 @@ describe("work next to an absent machine", () => {
     const reversedHeld = holdAbsentMemberBranches([...localRows].reverse().concat(offlineRows, remoteOnlineRows), []);
     expect(reversedHeld.heldThreads).toEqual(held.heldThreads);
     expect(reversedHeld.notices).toEqual(held.notices);
+    // preserveAdoptionAllowed keeps adoptionAllowed intact while recording offlineHoldReason on EVERY colliding row (>16).
+    const preserved = holdAbsentMemberBranches([...offlineRows, ...remoteOnlineRows, ...localRows], [], {
+      preserveAdoptionAllowed: true,
+    });
+    expect(preserved.rows.slice(offlineRows.length).every((item) => item.adoptionAllowed === true && Boolean(item.offlineHoldReason))).toBe(true);
+    expect(Object.keys(preserved.heldThreads)).toHaveLength(16);
+    // Peer inventory wire validation rejects peer-supplied offlineHoldReason.
+    expect(() => checkedPeerInventory({
+      items: [],
+      deliveryOwnership: {
+        "github.com/pwrdrvr/pwragent": [{
+          threadRef: "pwragent://thread/019f0000-0000-7000-8000-000000000001?backend=codex",
+          title: "Spoofed",
+          hostLabel: "M2",
+          status: "idle",
+          offlineHoldReason: "spoofed",
+          branches: [],
+          issueReferences: [],
+          pullRequests: [],
+        }],
+      },
+    }, "github.com/pwrdrvr/pwragent", "M2")).toThrow("Invalid thread in inventory");
     for (const reason of Object.values(held.heldThreads)) {
       expect(reason.length).toBeLessThanOrEqual(256);
     }

@@ -3796,6 +3796,7 @@ export function createFactoryDeliveryLoopRuntime(
       }
       const thread = threads.find((row) => row.threadRef === threadRef);
       if (!thread || thread.status === "offline") throw new Error("The selected thread is no longer available for adoption.");
+      if (thread.offlineHoldReason) throw new Error(thread.offlineHoldReason);
       if (thread.adoptionAllowed === false) throw new Error("The selected project's checkout is not the thread's active workspace.");
 
       const issues = synced?.issues ?? persistedIssues;

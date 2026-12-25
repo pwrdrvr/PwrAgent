@@ -5112,7 +5112,7 @@ class DesktopAppServerService {
         ...(warnings.length && notices.length ? { blockingWarningCount: warnings.length } : {}),
         ...(Object.keys(heldThreads).length ? { heldThreads } : {}),
       },
-      localThreadRefs: rows.filter((row) => row.adoptionAllowed && !parseThreadUrl(row.threadRef)?.instanceId)
+      localThreadRefs: rows.filter((row) => row.adoptionAllowed && !row.offlineHoldReason && !parseThreadUrl(row.threadRef)?.instanceId)
         .map((row) => row.threadRef),
       config: store.read("factory"), localOnly: !origin, repositoryKey,
       jevModel: bindings?.jev?.model,
@@ -5349,6 +5349,7 @@ class DesktopAppServerService {
     const rows = [...visible, ...peerRows.flat()];
     const held = holdAbsentMemberBranches(rows, setup?.members ?? [], {
       suppressNoticeInstanceIds: failedPeerIds,
+      preserveAdoptionAllowed: !setup,
     });
     if (!setup) {
       if (held.unverified) {
@@ -6337,10 +6338,11 @@ class DesktopAppServerService {
         || (thread.branches.includes(item.branch!)
           && (thread.status === "active"
             || thread.adoptionAllowed
+            || Boolean(thread.worktreePath)
             || (!isNonOwnedFactoryBranch(item.branch)
               && (thread.status === "offline" || Boolean(parseThreadUrl(thread.threadRef)?.instanceId)))))));
     if (!project?.path || !project.origin || !item.worktreePath || !item.branch || !cwd
-      || own.length !== 1 || !owner?.adoptionAllowed || !owner.worktreePath
+      || own.length !== 1 || !owner?.adoptionAllowed || Boolean(owner.offlineHoldReason) || !owner.worktreePath
       || (owner.status !== "idle" && !(reservation && owner.status === "active"))
       || normalizeWorktreePathForComparison(cwd) !== normalizeWorktreePathForComparison(item.worktreePath)
       || normalizeWorktreePathForComparison(owner.worktreePath) !== normalizeWorktreePathForComparison(cwd)

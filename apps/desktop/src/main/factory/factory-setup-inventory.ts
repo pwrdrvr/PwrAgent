@@ -104,7 +104,8 @@ export function checkedPeerInventory(response: FactoryPeerLocalItemsResponse | u
     const ref = typeof row?.threadRef === "string" ? parseThreadUrl(row.threadRef) : undefined;
     return ref?.backend && !ref.instanceId && typeof row.title === "string"
       && (row.status === "idle" || row.status === "active")
-      && (row.adoptionAllowed === undefined || typeof row.adoptionAllowed === "boolean") && optionalText(row.worktreePath)
+      && (row.adoptionAllowed === undefined || typeof row.adoptionAllowed === "boolean")
+      && row.offlineHoldReason === undefined && optionalText(row.worktreePath)
       && strings(row.branches) && strings(row.issueReferences) && Array.isArray(row.pullRequests)
       && row.pullRequests.every((pr) => Number.isSafeInteger(pr?.number) && pr.number > 0
         && optionalText(pr.repositoryKey) && optionalText(pr.url) && optionalText(pr.title)
@@ -169,7 +170,7 @@ function addOwnedPrHost(index: Map<number, Set<string>>, number: number, hostId:
 export function holdAbsentMemberBranches(
   rows: readonly FactoryRepoThread[],
   members: readonly string[] = [],
-  options?: { suppressNoticeInstanceIds?: ReadonlySet<string> },
+  options?: { suppressNoticeInstanceIds?: ReadonlySet<string>; preserveAdoptionAllowed?: boolean },
 ) {
   const memberSet = new Set(members);
   const sharedProject = memberSet.size > 0;
@@ -235,11 +236,31 @@ export function holdAbsentMemberBranches(
       else host.unbranchedThreads += 1;
     }
   }
-  const heldLocalCandidates: Array<{
-    threadRef: string;
-    matchedItems: Set<string>;
-    matchedHostIds: Set<string>;
-  }> = [];
+  const formatHoldReason = (matchedItems: ReadonlySet<string>, matchedHostIds: ReadonlySet<string>): string => {
+    const hostLabels = [...new Set(
+      [...matchedHostIds].map((id) => byHost.get(id)?.label ?? compactToken(id)),
+    )].sort();
+    const shownHosts = hostLabels.slice(0, 3);
+    const extraHosts = hostLabels.length - shownHosts.length;
+    const hostList = `${shownHosts.join(", ")}${extraHosts > 0 ? ` and ${extraHosts} more` : ""}`;
+    const items = [...matchedItems].sort();
+    const shownItems = items.slice(0, NAMED_BRANCH_LIMIT).join(", ");
+    const extraItems = items.length - NAMED_BRANCH_LIMIT;
+    const itemList = `${shownItems}${extraItems > 0 ? ` and ${extraItems} more` : ""}`;
+    let suppressedCount = 0;
+    for (const id of matchedHostIds) {
+      if (options?.suppressNoticeInstanceIds?.has(id)) suppressedCount += 1;
+    }
+    const reason = suppressedCount > 0 && suppressedCount === matchedHostIds.size
+      ? `Held while ${hostList} ownership inventory is unavailable (${itemList}).`
+      : suppressedCount > 0
+        ? `Held while ${hostList} ownership inventory is unavailable or offline (${itemList}).`
+        : hostLabels.length === 1
+          ? `Held while ${hostList} is offline (${itemList} stays with ${hostList}).`
+          : `Held while ${hostList} are offline (${itemList}).`;
+    return compactToken(reason, MAX_HOLD_REASON_LENGTH);
+  };
+  const heldLocalCandidates: Array<{ threadRef: string; reason: string }> = [];
   const nextRows = rows.map((row) => {
     if (!row.adoptionAllowed) return row;
     const matchedItems = new Set<string>();
@@ -260,36 +281,20 @@ export function holdAbsentMemberBranches(
       if (numberHeld) for (const ownerId of prOwners.get(pr.number) ?? []) matchedHostIds.add(ownerId);
     }
     if (!matchedItems.size) return row;
+    const reason = formatHoldReason(matchedItems, matchedHostIds);
     if (!parseThreadUrl(row.threadRef)?.instanceId) {
-      heldLocalCandidates.push({ threadRef: row.threadRef, matchedItems, matchedHostIds });
+      heldLocalCandidates.push({ threadRef: row.threadRef, reason });
     }
-    return { ...row, adoptionAllowed: false };
+    return {
+      ...row,
+      ...(options?.preserveAdoptionAllowed ? {} : { adoptionAllowed: false }),
+      offlineHoldReason: reason,
+    };
   });
   heldLocalCandidates.sort((a, b) => a.threadRef.localeCompare(b.threadRef));
   const heldThreads: Record<string, string> = {};
   for (const candidate of heldLocalCandidates.slice(0, MAX_HELD_THREADS)) {
-    const hostLabels = [...new Set(
-      [...candidate.matchedHostIds].map((id) => byHost.get(id)?.label ?? compactToken(id)),
-    )].sort();
-    const shownHosts = hostLabels.slice(0, 3);
-    const extraHosts = hostLabels.length - shownHosts.length;
-    const hostList = `${shownHosts.join(", ")}${extraHosts > 0 ? ` and ${extraHosts} more` : ""}`;
-    const items = [...candidate.matchedItems].sort();
-    const shownItems = items.slice(0, NAMED_BRANCH_LIMIT).join(", ");
-    const extraItems = items.length - NAMED_BRANCH_LIMIT;
-    const itemList = `${shownItems}${extraItems > 0 ? ` and ${extraItems} more` : ""}`;
-    let suppressedCount = 0;
-    for (const id of candidate.matchedHostIds) {
-      if (options?.suppressNoticeInstanceIds?.has(id)) suppressedCount += 1;
-    }
-    const reason = suppressedCount > 0 && suppressedCount === candidate.matchedHostIds.size
-      ? `Held while ${hostList} ownership inventory is unavailable (${itemList}).`
-      : suppressedCount > 0
-        ? `Held while ${hostList} ownership inventory is unavailable or offline (${itemList}).`
-        : hostLabels.length === 1
-          ? `Held while ${hostList} is offline (${itemList} stays with ${hostList}).`
-          : `Held while ${hostList} are offline (${itemList}).`;
-    heldThreads[candidate.threadRef] = compactToken(reason, MAX_HOLD_REASON_LENGTH);
+    heldThreads[candidate.threadRef] = candidate.reason;
   }
   const orderedHosts = [...byHost.values()]
     .filter((host) => !options?.suppressNoticeInstanceIds?.has(host.instanceId))

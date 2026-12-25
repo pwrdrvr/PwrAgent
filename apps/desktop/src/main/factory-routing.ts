@@ -141,8 +141,11 @@ export async function factoryRuleOperation(
   const held = (reason: string) => ({ source: "held", diagnostics: [reason] });
   if (!thread || typeof threadRef !== "string" || !setup.eligibleThreadRefs.includes(threadRef)
     || setup.automation.excludedThreadRefs.includes(threadRef)) {
-    const offlineHold = typeof threadRef === "string" && !setup.automation.excludedThreadRefs.includes(threadRef)
-      ? setup.ownership.heldThreads?.[threadRef]
+    const heldThreads = setup.ownership.heldThreads;
+    const offlineHold = thread && typeof threadRef === "string"
+      && !setup.automation.excludedThreadRefs.includes(threadRef)
+      && heldThreads && Object.hasOwn(heldThreads, threadRef)
+      ? heldThreads[threadRef]
       : undefined;
     return held(offlineHold ?? "Thread excluded or unavailable on this owner.");
   }
