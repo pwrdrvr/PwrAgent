@@ -31,6 +31,7 @@ import type { DesktopOwnerStorage } from "../storage/desktop-overlay-store";
 import { PerKeyAsyncLock } from "../util/per-key-async-lock";
 import { destinationOperation, packDestination } from "./pwf3-destinations";
 import type { FederationMessagingDestinationOperation, FederationMessagingDestinationResult } from "./federation-messaging-tools";
+import { isThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
 import { local, page, revision, omitUndefinedFields, type DesktopServices, type PlatformReads, type PlatformWrites } from "./pwf3-desktop-domain-adapter";
 import { runReviewedTodoStart, type ReviewedTodoWorkflow } from "./pwf3-todo-start";
 import type { ChangeTarget, createDesktopEventPublisher } from "./pwf3-desktop-event-publisher";
@@ -1163,12 +1164,12 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     scheduleCancel: (t, i, c, w) => confirm(turns.cancel({ ...local(t), ...i }, { ...c, ...w })),
     scheduleRun: (t, i, c, w) => confirm(turns.run({ ...local(t), ...i }, { ...c, ...w })),
     async executionSet(t, { mode, acpMode, modeDetails }) {
-      if (mode !== "default" && mode !== "auto") reject(E.ERR_SCOPE_DENIED);
+      if (!isThreadExecutionMode(mode)) reject(E.ERR_SCOPE_DENIED);
       const modeResult = await turns.execution({ ...local(t), executionMode: mode, ...(acpMode && { acpMode }) });
       return modeDetails ? { ...completed, result: { revision: revision(modeResult), modeResult } } : completed;
     },
     async executionQueue(t, { mode, expectedTurnId, modeDetails }) {
-      if (mode !== "default" && mode !== "auto") reject(E.ERR_SCOPE_DENIED);
+      if (!isThreadExecutionMode(mode)) reject(E.ERR_SCOPE_DENIED);
       const thread = local(t);
       if (!current(thread, expectedTurnId)) return failed;
       const queuedMode = await turns.queueExecution({ ...thread, executionMode: mode });

@@ -1,4 +1,5 @@
 import { ownerWork } from "./pwf3-owner-work";
+import { ownerAccess } from "./pwf3-full-access";
 import { forgeReply } from "@pwragent/shared/contracts/pwf3-forge-reads";
 import { ForgeReadError, validateForgeReadArgs } from "../pr-status/forge-tool-contract";
 import { parsePullRequestReferenceUrl } from "../pr-status/forge-reference";
@@ -400,7 +401,7 @@ function bindWorkspacePorts(desktop: DesktopEngineServices): DesktopPlatformServ
     detach: request => requireFn(backend.detachDirectoryFromThread)(request),
       async materialize({ dirId, launchpad, input, messageOrigin, resolveInput, clearDeveloperInstructions, collaborationMode, ...settings }, caller) {
         if (!caller.threadAuthority) throw new CommandError(E.ERR_SCOPE_DENIED);
-        const { clearSkillProfile, ...draft } = launchpad ?? {};
+        const { clearSkillProfile, fullAccess: _fullAccess, ...draft } = launchpad ?? {};
         const sourceInstanceId = caller.authenticatedOrigin;
         const text = input === undefined ? undefined : [{ type: "text" as const, text: input }];
         const { scheduledAction, ...local } = await requireFn(backend.materializeDirectoryLaunchpad)({
@@ -414,7 +415,7 @@ function bindWorkspacePorts(desktop: DesktopEngineServices): DesktopPlatformServ
             ...draft, backend: launchpad.backend, directoryKey: dirId, prompt: input ?? "",
             directoryKind: launchpad.directoryKind, directoryLabel: launchpad.directoryLabel,
             createdAt: launchpad.createdAt, updatedAt: launchpad.updatedAt,
-            workMode: launchpad.workMode, executionMode: launchpad.executionMode,
+            workMode: launchpad.workMode, executionMode: launchpad.fullAccess ? "full-access" : launchpad.executionMode,
             ...(clearSkillProfile && { codexSkillProfileId: null }),
           },
         }, {
@@ -491,9 +492,6 @@ function scheduledPayload(thread: ThreadKey, write: NonNullable<Infer<typeof com
   viewer: string) {
   const { turn, review } = write;
   if (turn) {
-    if (turn.executionMode === "full-access" || turn.sandbox === "danger-full-access" || turn.steerFallbackInputSource) {
-      throw new CommandError(E.ERR_SCOPE_DENIED);
-    }
     return { turn: { ...turn, ...(turn.messageOrigin && { messageOrigin: authenticateMessageOrigin({
       messageOrigin: turn.messageOrigin, sourceInstanceId: viewer,
     }) }) } };
@@ -1271,9 +1269,10 @@ export function buildDesktopPlatformServices(params: {
       async import(req, caller) {
         return omitUndefinedFields(await handoff(req.automatedInitiator).receive(caller.authenticatedOrigin, req));
       },
-      async send({ threadId, backend: b, ...req }) {
+      async send({ threadId, backend: b, continuation, ...req }) {
         return omitUndefinedFields(await handoff(req.automatedInitiator).send({
           ...req, sourceBackend: b, sourceThreadId: threadId,
+          ...(continuation && { continuation: ownerAccess(continuation) }),
         }));
       },
     },

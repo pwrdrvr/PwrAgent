@@ -7268,6 +7268,7 @@ export class DesktopFederationRuntime {
             draining: () => this.shutdown.draining,
             allowPeerAdmin: (peer, target) => target !== peer && this.nativeAdmins().has(peer)
               && this.peerRole(peer) === "full",
+            executionModes: () => getOwnerHostServices().runtimePolicy?.executionModes,
             desktop: {
               durableTurns: this.durableTurnRequestService(),
               registry: getDesktopBackendRegistry(),

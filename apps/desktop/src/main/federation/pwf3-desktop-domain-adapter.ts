@@ -1136,7 +1136,7 @@ function check(options: DesktopDomainOptions, context: OwnerContext, request: Re
     if (request.tag === "environment.continue" && request.typedInput.environmentRequest?.fallbackTurn) {
       const fallback = request.typedInput.environmentRequest.fallbackTurn;
       if (context.callerNamespace || (context.grants & 7n) !== 7n || !caps.includes("turn_control")
-        || fallback.executionMode === "full-access" || fallback.sandbox !== undefined || fallback.approvalPolicy !== undefined) deny();
+        || fallback.sandbox !== undefined || fallback.approvalPolicy !== undefined) deny();
     }
     if (request.tag === "turn.start") {
       const m = request.typedInput;

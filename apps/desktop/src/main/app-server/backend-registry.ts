@@ -19883,17 +19883,27 @@ export class DesktopBackendRegistry {
   async cancelThreadExecutionModeQueue(
     params: CancelThreadExecutionModeQueueRequest,
   ): Promise<CancelThreadExecutionModeQueueResponse> {
+    const queueKey = executionModeQueueKey(params.backend, params.threadId);
+    // Claim the change before any await, as a flush does. Otherwise a turn that
+    // ends now could apply it after this call reported the previous mode.
+    const claim = () => {
+      const queued = this.backendUsesQueuedExecutionModes(params.backend)
+        ? this.queuedExecutionModes.get(queueKey)
+        : undefined;
+      if (queued) this.deleteQueuedExecutionMode(queueKey);
+      return queued;
+    };
+    let queue = claim();
+    if (!queue) {
+      // A flush may have claimed it first. Report what that flush applied, and
+      // cancel the retry that a failed flush leaves queued.
+      await this.queuedExecutionModeFlushes.get(queueKey);
+      queue = claim();
+    }
     const currentApplied = await this.readAppliedExecutionMode(
       params.backend,
       params.threadId,
     );
-
-    const queue =
-      this.backendUsesQueuedExecutionModes(params.backend)
-        ? this.queuedExecutionModes.get(
-            executionModeQueueKey(params.backend, params.threadId),
-          )
-        : undefined;
     if (!queue) {
       // Idempotent: cancel of nothing is a no-op that returns the
       // current applied mode.
@@ -19903,8 +19913,6 @@ export class DesktopBackendRegistry {
         executionMode: currentApplied,
       };
     }
-
-    this.deleteQueuedExecutionMode(executionModeQueueKey(params.backend, params.threadId));
 
     await this.appendPermissionTransition({
       backend: params.backend,
