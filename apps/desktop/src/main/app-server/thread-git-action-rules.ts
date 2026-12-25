@@ -160,17 +160,15 @@ export function pickDefaultRemote(
   return names[0];
 }
 
-/**
- * Splits `@{upstream}`'s short name (`origin/feature/x`) into remote and
- * branch. Remote names may hold slashes, so the longest known remote that
- * prefixes it wins.
- */
-export function splitUpstream(
-  upstream: string,
+/** A for-each-ref pattern can also match descendants of an unborn branch. */
+export function parseBranchUpstream(
+  row: string,
+  expectedRef: string,
   remotes: readonly string[],
 ): { remote: string; branch: string } | undefined {
-  const remote = [...remotes]
-    .sort((left, right) => right.length - left.length)
-    .find((name) => upstream.startsWith(`${name}/`) && upstream.length > name.length + 1);
-  return remote ? { remote, branch: upstream.slice(remote.length + 1) } : undefined;
+  const [ref, remote, source] = row.split("\t");
+  const prefix = "refs/heads/";
+  if (ref !== expectedRef || !remote || !remotes.includes(remote) || !source?.startsWith(prefix)) return undefined;
+  const branch = source.slice(prefix.length);
+  return branch ? { remote, branch } : undefined;
 }

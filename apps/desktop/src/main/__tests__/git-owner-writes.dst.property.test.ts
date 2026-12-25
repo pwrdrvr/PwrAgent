@@ -20,10 +20,8 @@ function checkout(branch: string, dirty: boolean, otherRemotes: number) {
       if (args.includes("--short")) return tagged ? `heads/${branch}` : branch;
       return `refs/heads/${branch}`;
     }
-    if (command === "rev-parse" && args.includes("@{upstream}")) {
-      const name = `${remote}/${branch}`;
-      if (args.includes("--abbrev-ref")) return tagged ? `remotes/${name}` : name;
-      return `refs/remotes/${name}`;
+    if (command === "for-each-ref" && args.includes(`refs/heads/${branch}`)) {
+      return `refs/heads/${branch}\t${remote}\trefs/heads/${branch}`;
     }
     if (command === "remote" && !option) return names.join("\n");
     if (command === "rev-parse" && (args.includes("HEAD") || args.includes(`refs/heads/${branch}`))) return "abcd123";

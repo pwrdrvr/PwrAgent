@@ -10,7 +10,7 @@ import {
   decideCommitAndPush,
   isAcceptableBranchName,
   pickDefaultRemote,
-  splitUpstream,
+  parseBranchUpstream,
   type BranchSwitchState,
   type CommitPushState,
 } from "./thread-git-action-rules";
@@ -180,10 +180,14 @@ async function readRemoteNames(git: ThreadGitRunner, cwd: string): Promise<strin
     .split("\n").map((name) => name.trim()).filter(Boolean);
 }
 
-async function readUpstream(git: ThreadGitRunner, cwd: string, names: readonly string[]) {
-  const ref = await readOptional(git, cwd, ["rev-parse", "--symbolic-full-name", "@{upstream}"]);
-  const name = withinRef(ref, "refs/remotes/");
-  return name ? splitUpstream(name, names) : undefined;
+async function readUpstream(git: ThreadGitRunner, cwd: string, branch: string, names: readonly string[]) {
+  // A custom fetch refspec can put the tracking ref anywhere. Ask Git for
+  // the remote and the source ref instead of parsing the local destination.
+  const ref = `refs/heads/${branch}`;
+  const row = await readOptional(git, cwd, [
+    "for-each-ref", "--count=1", "--format=%(refname)%09%(upstream:remotename)%09%(upstream:remoteref)", ref,
+  ]);
+  return row ? parseBranchUpstream(row, ref, names) : undefined;
 }
 
 async function countUnpushedCommits(
@@ -246,7 +250,7 @@ export async function readCommitPushPlan(
 ): Promise<ThreadCommitPushPlan> {
   const branch = await readCurrentBranch(git, cwd);
   const remotes = await readRemotes(git, cwd, options.acceptedPushedCommitShas);
-  const upstream = branch ? await readUpstream(git, cwd, remotes.map((remote) => remote.name)) : undefined;
+  const upstream = branch ? await readUpstream(git, cwd, branch, remotes.map((remote) => remote.name)) : undefined;
   const defaultBranch = await readDefaultBranch(git, cwd, remotes);
   const defaultRemote = pickDefaultRemote(remotes, upstream);
   return {
@@ -272,7 +276,7 @@ export async function commitAndPushCheckout(
     // remote. A write needs history only for a push without a new commit.
     const branch = await readCurrentBranch(git, cwd);
     const remoteNames = await readRemoteNames(git, cwd);
-    const upstream = branch ? await readUpstream(git, cwd, remoteNames) : undefined;
+    const upstream = branch ? await readUpstream(git, cwd, branch, remoteNames) : undefined;
     const changedFiles = await countChangedFiles(git, cwd, "all");
     const conflictedFiles = await countConflictedFiles(git, cwd);
     const hasUnpushedCommits = changedFiles === 0 && conflictedFiles === 0

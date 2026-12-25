@@ -5,7 +5,7 @@ import {
   decideCommitAndPush,
   isAcceptableBranchName,
   pickDefaultRemote,
-  splitUpstream,
+  parseBranchUpstream,
   type BranchSwitchState,
   type CommitPushState,
 } from "../app-server/thread-git-action-rules";
@@ -149,19 +149,24 @@ describe("decideCommitAndPush", () => {
 });
 
 describe("remotes", () => {
-  it("splits an upstream at the longest remote that prefixes it", () => {
+  it("preserves the remote and source branch Git reports even when their names overlap", () => {
+    const ref = "refs/heads/topic";
     fc.assert(fc.property(
-      fc.uniqueArray(remoteName, { minLength: 1, maxLength: 4 }),
+      fc.constantFrom("fork", "fork/team"),
       branchName,
-      (remotes, branch) => {
-        const remote = [...remotes].sort((left, right) => right.length - left.length)[0]!;
-        expect(splitUpstream(`${remote}/${branch}`, remotes)).toEqual({ remote, branch });
+      (remote, branch) => {
+        const source = `team/${branch}`;
+        const row = `${ref}\t${remote}\trefs/heads/${source}`;
+        expect(parseBranchUpstream(row, ref, ["fork", "fork/team"])).toEqual({ remote, branch: source });
       },
     ));
   });
 
-  it("splits fork/team/x at the remote fork/team, not fork", () => {
-    expect(splitUpstream("fork/team/x", ["fork", "fork/team"])).toEqual({ remote: "fork/team", branch: "x" });
+  it("ignores a descendant ref, local upstream or non-branch source", () => {
+    const ref = "refs/heads/topic";
+    expect(parseBranchUpstream(`${ref}/other\tfork\trefs/heads/main`, ref, ["fork"])).toBeUndefined();
+    expect(parseBranchUpstream(`${ref}\t.\trefs/heads/main`, ref, ["fork"])).toBeUndefined();
+    expect(parseBranchUpstream(`${ref}\tfork\trefs/tags/main`, ref, ["fork"])).toBeUndefined();
   });
 
   it("selects the upstream's remote, then origin, then the first", () => {

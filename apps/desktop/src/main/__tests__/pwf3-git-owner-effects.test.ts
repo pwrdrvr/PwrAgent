@@ -164,6 +164,29 @@ it.each(["direct", "routed"])("switches once and recovers the actual pushed comm
   expect(graph.legacy).not.toHaveBeenCalled();
 });
 
+it("preserves a custom fetch refspec's upstream when previewing and pushing to another remote", async () => {
+  const { graph, local, bare, base, file } = await gitOwner(false);
+  const origin = join(graph.root, "origin.git");
+  await runIsolatedGit(graph.root, ["init", "--template=", "--bare", "-b", "main", origin]);
+  await local("remote", "add", "origin", origin);
+  await local("config", "remote.fork.fetch", "+refs/heads/*:refs/fork/*");
+  await local("switch", "feature");
+  await local("push", "-u", "fork", "feature");
+  expect(await local("rev-parse", "--symbolic-full-name", "@{upstream}")).toBe("refs/fork/feature");
+
+  writeFileSync(file, "publish to origin\n");
+  const plan = await graph.backend.readThreadCommitPushPlan(thread);
+  expect(await graph.backend.commitAndPushThread({ ...thread, remote: "origin", message }))
+    .toMatchObject({ ok: true, branch: "feature", remote: "origin" });
+  expect((await runIsolatedGit(origin, ["rev-parse", "refs/heads/feature"])).stdout.trim()).toBe(await local("rev-parse", "HEAD"));
+  expect(await bare("rev-parse", "refs/heads/feature")).toBe(base);
+  expect({ plan, upstream: await local("rev-parse", "--symbolic-full-name", "@{upstream}") }).toMatchObject({
+    plan: { ok: true, defaultRemote: "fork", upstream: { remote: "fork", branch: "feature" } },
+    upstream: "refs/fork/feature",
+  });
+  expect(graph.legacy).not.toHaveBeenCalled();
+});
+
 it("keeps the local commit and its refusal receipt when the bare branch advances after planning", async () => {
   const { graph, local, bare, base, main, file } = await gitOwner(true);
   const { client, backend } = graph;

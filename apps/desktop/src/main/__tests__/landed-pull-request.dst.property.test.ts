@@ -190,7 +190,7 @@ describe("landed pull request DST, MBT, and scaling audit", () => {
               if (args[0] === "remote" && args.length === 1) return "origin\n";
               if (args[0] === "remote" && args[1] === "get-url") return "https://github.com/pwrdrvr/dormer.git\n";
               if (args[0] === "rev-parse" && args.includes("HEAD")) return `${head}\n`;
-              if (args[0] === "rev-parse" && args.includes("@{upstream}")) return remoteTip ? `refs/remotes/origin/${branch}\n` : "";
+              if (args[0] === "for-each-ref") return remoteTip ? `refs/heads/${branch}\torigin\trefs/heads/${branch}\n` : "";
               if (args[0] === "rev-list" && args.includes("--count")) {
                 return `${countUnpushed(parseExcludedInput(options?.input))}\n`;
               }
