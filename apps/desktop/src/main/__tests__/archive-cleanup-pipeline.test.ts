@@ -1493,7 +1493,7 @@ describe("archive cleanup pipeline", () => {
     fixture.client.listArchiveCleanupThreadsPage.mockImplementation(async (params) => {
       const rows = params.archived ? archived : [
         codexThread({ id: "live-codex", linkedDirectories: archived[0]!.linkedDirectories }),
-        codexThread({ id: "live-overlay" }),
+        codexThread({ id: "live-overlay", projectKey: "/contrived/live-overlay-home" }),
       ];
       const offset = Number(params.cursor ?? 0);
       const threads = rows.slice(offset, offset + params.limit);
@@ -1524,6 +1524,47 @@ describe("archive cleanup pipeline", () => {
     expect(Math.max(...pages)).toBe(100);
     expect(fixture.archiveWorktree).not.toHaveBeenCalled();
     expect(fixture.client.archiveThread).not.toHaveBeenCalled();
+  });
+
+  it("preserves unknownWorkspaceThreadKeys across repair enrichment splice and marks protectedWorktreeDetails as unknownWorkspaceOnly", async () => {
+    vi.useFakeTimers();
+    const fixture = build([]);
+    const archived = [
+      codexThread({ id: "archived-0", linkedDirectories: [{
+        id: "0", kind: "worktree", label: "repo", path: "/contrived/repo", worktreePath: "/contrived/worktree-0",
+      }] }),
+    ];
+    fixture.client.listArchiveCleanupThreadsPage.mockImplementation(async (params) => ({
+      threads: params.archived ? archived : [codexThread({ id: "unknown-overlay-only", linkedDirectories: [] })],
+      nextCursor: undefined,
+    }));
+    const unrelatedOverlay = {
+      id: "other", kind: "worktree" as const, label: "other", path: "/contrived/other-repo", worktreePath: "/contrived/unrelated-wt",
+    };
+    fixture.overlays.set("unknown-overlay-only", {
+      backend: "codex",
+      threadId: "unknown-overlay-only",
+      extraLinkedDirectories: [unrelatedOverlay],
+    });
+    Object.assign(fixture.registry, {
+      acpWorktreeRepositoryResolver: async (cwd: string) =>
+        cwd === "/contrived/unrelated-wt"
+          ? unrelatedOverlay
+          : archived[0]!.linkedDirectories[0],
+    });
+    vi.mocked(stat).mockImplementation(async () => ({ isDirectory: () => true }) as Awaited<ReturnType<typeof stat>>);
+    const scan = registryModules(fixture.registry).threadArchiveCoordinator.repairArchivedThreadWorktrees({ dryRun: true });
+    await vi.advanceTimersByTimeAsync(100_000);
+    const result = await drivePacer(fixture.registry, scan);
+    expect(result.candidates).toEqual([]);
+    expect(result.protectedWorktrees).toBe(1);
+    expect(result.protectedWorktreeDetails).toEqual([
+      expect.objectContaining({
+        worktreePath: "/contrived/worktree-0",
+        externallyManaged: false,
+        unknownWorkspaceOnly: true,
+      }),
+    ]);
   });
 
   it("acknowledges before discovery and bounds each provider/overlay slice for 1000 active threads", async () => {

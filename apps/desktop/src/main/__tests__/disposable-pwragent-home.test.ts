@@ -32,7 +32,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import workspaceConfig from "../../../../../vitest.workspace.mts";
 import { isPathWithin } from "../../shared/path-within";
 import { PWRAGENT_HOME_ENV, resolvePwragentRoot } from "../profile";
-import { installTestOwnerHost } from "../shell/testing/owner-host-fixture";
+import { assertDisposablePwragentRoot, installTestOwnerHost } from "../shell/testing/owner-host-fixture";
 
 const GUARDED_PROJECTS = [
   "desktop-main",
@@ -141,17 +141,52 @@ describe("installTestOwnerHost operator-home guard", () => {
     );
   });
 
-  it("refuses a symlink whose target resolves to or inside ~/.pwragent", async () => {
-    if (process.platform === "win32") return;
-    const operatorRoot = path.join(os.homedir(), ".pwragent");
-    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "pwragent-guard-symlink-"));
-    const link = path.join(scratch, "escape");
+  it("allows a disposable HOME inside os.tmpdir() when PWRAGENT_HOME is unset (E2E driver pattern)", async () => {
+    const scratchHome = fs.mkdtempSync(path.join(os.tmpdir(), "pwragent-e2e-home-"));
     try {
-      fs.symlinkSync(operatorRoot, link);
-      vi.stubEnv(PWRAGENT_HOME_ENV, link);
-      await expect(installTestOwnerHost()).rejects.toThrow(/PWRAGENT_HOME|operator/i);
-      vi.stubEnv(PWRAGENT_HOME_ENV, path.join(link, "profiles", "default"));
-      await expect(installTestOwnerHost()).rejects.toThrow(/PWRAGENT_HOME|operator/i);
+      vi.stubEnv("HOME", scratchHome);
+      vi.stubEnv("USERPROFILE", scratchHome);
+      vi.stubEnv(PWRAGENT_HOME_ENV, "");
+      await expect(installTestOwnerHost()).resolves.toBeUndefined();
+    } finally {
+      fs.rmSync(scratchHome, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a symlink (including dangling symlinks) whose target resolves to or inside ~/.pwragent", () => {
+    if (process.platform === "win32") return;
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "pwragent-guard-symlink-"));
+    const cleanHome = path.join(scratch, "clean-home");
+    const separateTmp = path.join(scratch, "disposable-tmp");
+    fs.mkdirSync(cleanHome);
+    fs.mkdirSync(separateTmp);
+    const operatorRoot = path.join(cleanHome, ".pwragent");
+    const danglingToRoot = path.join(separateTmp, "escape-dangling-root");
+    const danglingToSubdir = path.join(separateTmp, "escape-dangling-subdir");
+    const loopA = path.join(separateTmp, "loop-a");
+    const loopB = path.join(separateTmp, "loop-b");
+    const guardOpts = { operatorHomeDir: cleanHome, tmpDir: separateTmp };
+    try {
+      // Case 1: ~/.pwragent does not exist yet (clean CI host) -> dangling symlink to root.
+      fs.symlinkSync(operatorRoot, danglingToRoot);
+      vi.stubEnv(PWRAGENT_HOME_ENV, danglingToRoot);
+      expect(() => assertDisposablePwragentRoot(guardOpts)).toThrow(/PWRAGENT_HOME|operator/i);
+      vi.stubEnv(PWRAGENT_HOME_ENV, path.join(danglingToRoot, "profiles", "default"));
+      expect(() => assertDisposablePwragentRoot(guardOpts)).toThrow(/PWRAGENT_HOME|operator/i);
+
+      // Case 2: ~/.pwragent exists, but symlink targets a not-yet-created subdir inside it.
+      fs.mkdirSync(operatorRoot);
+      fs.symlinkSync(path.join(operatorRoot, "profiles", "not-created-yet"), danglingToSubdir);
+      vi.stubEnv(PWRAGENT_HOME_ENV, danglingToSubdir);
+      expect(() => assertDisposablePwragentRoot(guardOpts)).toThrow(/PWRAGENT_HOME|operator/i);
+      vi.stubEnv(PWRAGENT_HOME_ENV, path.join(danglingToSubdir, "state"));
+      expect(() => assertDisposablePwragentRoot(guardOpts)).toThrow(/PWRAGENT_HOME|operator/i);
+
+      // Case 3: symlink cycle inside tmpDir terminates cleanly without hanging.
+      fs.symlinkSync(loopB, loopA);
+      fs.symlinkSync(loopA, loopB);
+      vi.stubEnv(PWRAGENT_HOME_ENV, loopA);
+      expect(() => assertDisposablePwragentRoot(guardOpts)).not.toThrow();
     } finally {
       fs.rmSync(scratch, { recursive: true, force: true });
     }

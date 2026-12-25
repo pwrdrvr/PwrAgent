@@ -67,7 +67,7 @@ function canonicalAncestors(value: string): string[] {
  * one canonical path cache across every checkout checked against it.
  */
 export async function buildCanonicalArchiveOwnershipIndex(
-  params: Pick<ArchiveCleanupMetadata, "activeThreads" | "archivedThreads" | "ownershipPaths" | "unknownWorkspaceThreads">,
+  params: Pick<ArchiveCleanupMetadata, "activeThreads" | "archivedThreads" | "ownershipPaths" | "unknownWorkspaceThreadKeys">,
   options: {
     finishedWorkerKeys?: ReadonlySet<string>;
     canonical?: (value: string) => Promise<string>;
@@ -79,9 +79,10 @@ export async function buildCanonicalArchiveOwnershipIndex(
   const unknown = new Set<AppServerThreadSummary>();
   const external = new Map<string, Set<AppServerThreadSummary>>();
   for (const thread of params.activeThreads) {
-    if (finishedWorkers?.has(buildThreadIdentityKey(thread.source, thread.id))) continue;
+    const identityKey = buildThreadIdentityKey(thread.source, thread.id);
+    if (finishedWorkers?.has(identityKey)) continue;
     const paths = archiveWorkspacePaths(thread);
-    if (!paths.length || params.unknownWorkspaceThreads?.has(thread)) unknown.add(thread);
+    if (!paths.length || params.unknownWorkspaceThreadKeys?.has(identityKey)) unknown.add(thread);
     for (const value of params.ownershipPaths?.get(thread) ?? paths) {
       try {
         const resolved = await canonical(value);
@@ -167,7 +168,13 @@ export function archivedWorktreeKeptReasons(report: ArchivedWorktreeRepairReport
   const kept: Record<string, number> = {};
   const add = (reason: string) => { kept[reason] = (kept[reason] ?? 0) + 1; };
   for (const detail of report.protectedWorktreeDetails) {
-    add(detail.externallyManaged ? "Externally managed" : "Used by an active thread");
+    add(
+      detail.externallyManaged
+        ? "Externally managed"
+        : detail.unknownWorkspaceOnly
+          ? "Active thread has unknown workspace"
+          : "Used by an active thread",
+    );
   }
   for (const item of report.cleanup) {
     if (item.removedWorktree || item.error || !item.skippedReason) continue;

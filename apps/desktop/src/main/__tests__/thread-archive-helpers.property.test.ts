@@ -48,13 +48,30 @@ describe("formatActiveWorktreeBlockerReason", () => {
     );
   });
 
-  it("buckets unknown-workspace kept reasons separately from confirmed active-thread usage", () => {
+  it("buckets unknown-workspace kept reasons separately from confirmed active-thread usage in both cleanup and protectedWorktreeDetails", () => {
     const reasons = archivedWorktreeKeptReasons({
-      archivedThreads: 3,
-      discoveredWorktrees: 3,
+      archivedThreads: 5,
+      discoveredWorktrees: 5,
       missingWorktrees: 0,
-      protectedWorktrees: 0,
-      protectedWorktreeDetails: [],
+      protectedWorktrees: 3,
+      protectedWorktreeDetails: [
+        {
+          worktreePath: "/contrived/p-unknown",
+          externallyManaged: false,
+          unknownWorkspaceOnly: true,
+          activeThreads: [{ backend: "acp:fixture", threadId: "linked-acp" }],
+        },
+        {
+          worktreePath: "/contrived/p-confirmed",
+          externallyManaged: false,
+          activeThreads: [{ backend: "codex", threadId: "active-2", projectKey: "/contrived/p-confirmed" }],
+        },
+        {
+          worktreePath: "/contrived/p-external",
+          externallyManaged: true,
+          activeThreads: [],
+        },
+      ],
       candidates: [],
       cleanup: [
         {
@@ -80,8 +97,9 @@ describe("formatActiveWorktreeBlockerReason", () => {
       containerCleanup: [],
     });
     expect(reasons).toEqual({
-      "Active thread has unknown workspace": 2,
-      "Used by an active thread": 1,
+      "Active thread has unknown workspace": 3,
+      "Used by an active thread": 2,
+      "Externally managed": 1,
     });
   });
 });

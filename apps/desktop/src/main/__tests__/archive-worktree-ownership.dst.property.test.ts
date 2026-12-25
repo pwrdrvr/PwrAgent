@@ -1,6 +1,7 @@
 import fc from "fast-check";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import type { AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import {
   ArchiveWorkspaceAdmission,
@@ -16,6 +17,7 @@ import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 const realpathMock = vi.hoisted(() => ({
   aliases: new Map<string, string>(),
   unreadable: new Set<string>(),
+  calls: 0,
 }));
 
 vi.mock("node:fs/promises", async (importOriginal) => {
@@ -32,6 +34,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
     realpath: vi.fn(async (input: string) => {
       const value = toModel(input);
       if (!value.startsWith("/dst-model")) return await actual.realpath(input);
+      realpathMock.calls += 1;
       if (realpathMock.unreadable.has(value) || value.includes("/unreadable")) {
         throw Object.assign(new Error("EACCES"), { code: "EACCES" });
       }
@@ -116,7 +119,7 @@ describe("canonical archive ownership index (MBT oracle & scaling)", () => {
         fc.constantFrom("/dst-model/wt-a", "/dst-model/wt-a-sibling", "/dst-model/wt-b", "/dst-model/link-a"),
         async (specs, queryPath) => {
           const activeThreads: AppServerThreadSummary[] = [];
-          const unknownWorkspaceThreads = new Set<AppServerThreadSummary>();
+          const unknownWorkspaceThreadKeys = new Set<string>();
           specs.forEach((spec, index) => {
             const thread = makeThread(`t-${index}`, {
               projectKey: spec.projectKey,
@@ -124,11 +127,15 @@ describe("canonical archive ownership index (MBT oracle & scaling)", () => {
               externalPaths: spec.externalPaths,
             });
             activeThreads.push(thread);
-            if (spec.unknownProviderWorkspace) unknownWorkspaceThreads.add(thread);
+            if (spec.unknownProviderWorkspace) {
+              unknownWorkspaceThreadKeys.add(buildThreadIdentityKey(thread.source, thread.id));
+            }
           });
 
+          // Simulate repair enrichment splicing cloned thread objects into activeThreads.
+          const splicedActiveThreads = activeThreads.map((thread) => ({ ...thread }));
           const index = await buildCanonicalArchiveOwnershipIndex(
-            { activeThreads, archivedThreads: [], unknownWorkspaceThreads },
+            { activeThreads: splicedActiveThreads, archivedThreads: [], unknownWorkspaceThreadKeys },
             { canonical },
           );
           const actual = await lookupCanonicalArchiveOwnership(index, queryPath);
@@ -138,12 +145,12 @@ describe("canonical archive ownership index (MBT oracle & scaling)", () => {
           const expectedConfirmed = new Set<AppServerThreadSummary>();
           const expectedUnknown = new Set<AppServerThreadSummary>();
           let expectedExternal = false;
-          for (const thread of activeThreads) {
+          for (const thread of splicedActiveThreads) {
             const rawPaths = [
               thread.projectKey,
               ...thread.linkedDirectories.flatMap((dir) => [dir.worktreePath, dir.path]),
             ].filter((v): v is string => Boolean(v));
-            if (!rawPaths.length || unknownWorkspaceThreads.has(thread)) {
+            if (!rawPaths.length || unknownWorkspaceThreadKeys.has(buildThreadIdentityKey(thread.source, thread.id))) {
               expectedUnknown.add(thread);
             }
             for (const value of rawPaths) {
@@ -176,47 +183,87 @@ describe("canonical archive ownership index (MBT oracle & scaling)", () => {
     );
   });
 
-  it("reuses one canonical path cache and avoids O(N*M) rescans across growing active/worktree counts", async () => {
+  it("reuses the default canonicalWorktreePaths cache and performs O(1) map lookups without O(N*M) rescans", async () => {
+    realpathMock.aliases.clear();
+    realpathMock.aliases.set("/dst-model/alias-0", "/dst-model/repo/active-0");
+
     const measure = async (size: number) => {
-      const canonicalCalls = new Map<string, number>();
-      const base = new Map<string, Promise<string>>();
-      const canonical = (value: string): Promise<string> => {
-        let pending = base.get(value);
-        if (!pending) {
-          canonicalCalls.set(value, (canonicalCalls.get(value) ?? 0) + 1);
-          pending = Promise.resolve(path.resolve(value));
-          base.set(value, pending);
-        }
-        return pending;
-      };
+      realpathMock.calls = 0;
       const activeThreads = Array.from({ length: size }, (_, i) =>
-        makeThread(`active-${i}`, { projectKey: `/dst-model/repo/active-${i}/nested` }),
+        makeThread(`active-${i}`, { projectKey: `/dst-model/repo/active-${i}` }),
       );
+      // Half overlap active thread paths directly (must hit cached realpath with 0 new calls),
+      // half are archived paths queried twice (second pass must also hit cached realpath).
       const worktrees = Array.from({ length: size }, (_, i) =>
         i % 2 === 0 ? `/dst-model/repo/active-${i}` : `/dst-model/repo/archived-${i}`,
       );
-      const index = await buildCanonicalArchiveOwnershipIndex(
-        { activeThreads, archivedThreads: [] },
-        { canonical },
-      );
+      const index = await buildCanonicalArchiveOwnershipIndex({ activeThreads, archivedThreads: [] });
+      const callsAfterBuild = realpathMock.calls;
+
+      const getSpy = vi.spyOn(index.activeUnder, "get");
+      const iterSpy = vi.spyOn(index.activeUnder, Symbol.iterator);
+      const entriesSpy = vi.spyOn(index.activeUnder, "entries");
+      const keysSpy = vi.spyOn(index.activeUnder, "keys");
+      const valuesSpy = vi.spyOn(index.activeUnder, "values");
+      const forEachSpy = vi.spyOn(index.activeUnder, "forEach");
+
       let confirmedHits = 0;
       for (const worktree of worktrees) {
         const result = await lookupCanonicalArchiveOwnership(index, worktree);
         if (result.confirmedUsers.length > 0) confirmedHits += 1;
       }
-      const totalUniqueResolutions = [...canonicalCalls.values()].reduce((a, b) => a + b, 0);
-      return { totalUniqueResolutions, confirmedHits };
+      const callsAfterFirstLookupPass = realpathMock.calls;
+      // Second lookup pass over the exact same worktrees must make 0 additional realpath calls.
+      for (const worktree of worktrees) {
+        await lookupCanonicalArchiveOwnership(index, worktree);
+      }
+      const callsAfterSecondLookupPass = realpathMock.calls;
+
+      const mapScanCount = iterSpy.mock.calls.length
+        + entriesSpy.mock.calls.length
+        + keysSpy.mock.calls.length
+        + valuesSpy.mock.calls.length
+        + forEachSpy.mock.calls.length;
+      return {
+        callsAfterBuild,
+        firstPassNewCalls: callsAfterFirstLookupPass - callsAfterBuild,
+        secondPassNewCalls: callsAfterSecondLookupPass - callsAfterFirstLookupPass,
+        getCalls: getSpy.mock.calls.length,
+        mapScanCount,
+        confirmedHits,
+      };
     };
 
     const small = await measure(40);
     const medium = await measure(80);
     const large = await measure(160);
 
-    // Every unique path is resolved once (size active + size worktrees = 2 * size).
-    expect(small).toEqual({ totalUniqueResolutions: 80, confirmedHits: 20 });
-    expect(medium).toEqual({ totalUniqueResolutions: 160, confirmedHits: 40 });
-    expect(large).toEqual({ totalUniqueResolutions: 320, confirmedHits: 80 });
-    expect(large.totalUniqueResolutions / small.totalUniqueResolutions).toBe(4);
+    // Every overlapping active path is already cached from build, so first pass only resolves
+    // the size/2 archived paths, and the second pass makes 0 realpath calls.
+    expect(small).toEqual({
+      callsAfterBuild: 40,
+      firstPassNewCalls: 20,
+      secondPassNewCalls: 0,
+      getCalls: 80,
+      mapScanCount: 0,
+      confirmedHits: 20,
+    });
+    expect(medium).toEqual({
+      callsAfterBuild: 80,
+      firstPassNewCalls: 40,
+      secondPassNewCalls: 0,
+      getCalls: 160,
+      mapScanCount: 0,
+      confirmedHits: 40,
+    });
+    expect(large).toEqual({
+      callsAfterBuild: 160,
+      firstPassNewCalls: 80,
+      secondPassNewCalls: 0,
+      getCalls: 320,
+      mapScanCount: 0,
+      confirmedHits: 80,
+    });
   });
 });
 
