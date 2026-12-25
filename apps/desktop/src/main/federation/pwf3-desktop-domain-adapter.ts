@@ -18,12 +18,16 @@ import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import type { AppServerTurnInputItem } from "@pwragent/shared/contracts/normalized-app-server";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import {
-  commands, queries, type CommandTag, type Dispatch, type DomainRead, type Lookup, type ResourceRef, type ThreadKey,
+  attributedOrigin, commands, queries, type CommandTag, type Dispatch, type DomainRead, type Lookup, type ResourceRef, type ThreadKey,
 } from "@pwragent/shared/contracts/pwf3-registry";
 import type { DesktopApplicationsSnapshot } from "@pwragent/shared/contracts/settings";
 import type { MessagingPlatformStatus } from "@pwragent/shared/contracts/messaging";
 import type { FactoryPeerProjectsResponse } from "@pwragent/shared/factory-projection";
 import { resolveDurableFederationCallerOrigin } from "@pwragent/shared/provider-automation-policy";
+import {
+  validateFactoryPeerConfigureRequest,
+  validateFactoryPeerDispatchRequest,
+} from "../factory/factory-federation-peer";
 import { assertDesktopProviderAutomationAllowed } from "../settings/provider-automation-policy-service";
 import { projectCodexEnvironmentRuntimeForWire, projectCreatedThread } from "../app-server/pwf3-owner-projections";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
@@ -126,6 +130,7 @@ const queryBindings = {
   "operator.queue": ["operatorQueue", "operator_requests"],
   "research.records": ["researchRecords", "thread_research"],
   "notifications.inbox": ["notificationsInbox", "agent_notifications"],
+  "setup.proposals": ["setupProposals", "setup_proposals"],
 } as const satisfies Bindings<QueryTag>;
 
 const commandBindings = {
@@ -235,6 +240,7 @@ const commandBindings = {
   "operator.respond": ["operatorRespond", "operator_requests"],
   "research.apply": ["researchApply", "thread_research"],
   "notifications.change": ["notificationsChange", "agent_notifications"],
+  "setup.decide": ["setupDecide", "setup_proposals"],
   "tcp.declareLink": ["tcpDeclareLink", "service_forward_v2"],
   "tcp.lease": ["tcpLease", "service_forward_v2"],
   "tcp.renew": ["tcpRenew", "service_forward_v2"],
@@ -303,7 +309,7 @@ type Registry = Pick<DesktopBackendRegistry,
   | "setThreadJobMonitorCreation" | "setThreadTokenMiser" | "setThreadModelSettings" | "interruptTurn"
   | "runCodexEnvironmentAction" | "setCodexThreadEnvironment" | "undoThreadRewind"
   | "onEvent" | "unsnoozeThreadAndAncestorsOnOperatorReply" | "submitTurn" | "submitTurnIfIdle" | "steerTurn"
-  | "resolveNextTurnExecutionMode">;
+  | "resolveNextTurnExecutionMode" | "resolveTurnExecutionMode">;
 
 type Request = DomainRead | Dispatch | Lookup;
 type Policy = {
@@ -730,7 +736,7 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
       };
       const { turnInputSource, messageOrigin, origin } = attribution(context, claimed, messagingOrigin);
       // Admission and attachments take time, and access can change meanwhile.
-      // Like an agent's request, this is not checked when a queue releases.
+      // The registry checks a queued message again when it starts.
       if (messagingOrigin && !messagingOrigin.fullAccess
         && await registry.resolveNextTurnExecutionMode(target) === "full-access") return failed;
       // Bounded work must go through submitTurn's checkout verification,
@@ -1098,10 +1104,16 @@ function check(options: DesktopDomainOptions, context: OwnerContext, request: Re
   if (request.tag === "thread.admission" && request.selector.ownerAdmission && !(context.grants & 2048n)) deny();
   if (request.tag === "thread.backends" && request.selector.providerQuery
     && (context.callerNamespace || !caps.includes("thread_detail") || !(context.grants & 2n))) deny();
-  if ((request.tag === "factory.items" || request.tag === "factory.prStates") && request.selector.peerQuery
+  if ((((request.tag === "factory.items" || request.tag === "factory.prStates") && request.selector.peerQuery)
+    || (request.tag === "factory.policies" && request.selector.repositories))
     && (context.callerNamespace || !caps.includes("thread_navigation") || !(context.grants & 1n))) deny();
   // A contact's input needs the same grant as any other messaging control.
   if ("typedInput" in request && "messagingOrigin" in request.typedInput && request.typedInput.messagingOrigin
+    && (context.callerNamespace || !caps.includes("messaging_route")
+      || !(context.grants & Pwf3GrantScope.SCOPE_MESSAGING_MANAGE))) deny();
+  if ("typedInput" in request && attributedOrigin(request.typedInput)?.causalMessagingSource
+    && (!caps.includes("messaging_route") || !(context.grants & Pwf3GrantScope.SCOPE_MESSAGING_MANAGE))) deny();
+  if (request.tag === "schedule.upsert" && "typedInput" in request && request.typedInput.scheduleWrite?.turn?.messagingOrigin
     && (context.callerNamespace || !caps.includes("messaging_route")
       || !(context.grants & Pwf3GrantScope.SCOPE_MESSAGING_MANAGE))) deny();
   if (request.tag === "dependency.write") {
@@ -1381,6 +1393,26 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
         // access it last read. Refuse a reply that it cleared for less, before
         // admission so that the contact can learn why. turnStart checks again.
         if (await options.registry?.resolveNextTurnExecutionMode(local(request.target)) === "full-access") deny(E.ERR_CONFLICT);
+      }
+      if (request.tag === "turn.steer" && request.typedInput.messagingOrigin && !request.typedInput.messagingOrigin.fullAccess) {
+        // A steer joins the turn that runs now. The registry checks again.
+        if (await options.registry?.resolveTurnExecutionMode(local(request.target), request.typedInput.expectedTurnId) === "full-access") {
+          deny(E.ERR_CONFLICT);
+        }
+      }
+      if (request.tag === "factory.step" && "dispatch" in request.typedInput && request.typedInput.dispatch) {
+        try {
+          validateFactoryPeerDispatchRequest(request.typedInput.dispatch);
+        } catch {
+          deny(E.ERR_INVALID_REQUEST);
+        }
+      }
+      if (request.tag === "factory.autopilot" && "configure" in request.typedInput && request.typedInput.configure) {
+        try {
+          validateFactoryPeerConfigureRequest(request.typedInput.configure);
+        } catch {
+          deny(E.ERR_INVALID_REQUEST);
+        }
       }
       // Admission is asynchronous. Revalidate the stored copy immediately
       // before execution, including all target-specific revision checks.

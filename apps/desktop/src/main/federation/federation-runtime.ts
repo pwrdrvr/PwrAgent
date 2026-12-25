@@ -41,6 +41,7 @@ import {
   requestNativeMessagingOriginals, requestNativeOperatorQuestionOperation, requestNativeOutpostHostPolicy,
   requestNativeOutpostModels, requestNativeOutpostUpdate,
   requestNativeResearchOperation, requestNativeResolveTranscriptFiles, requestNativeResourceCheckout,
+  requestNativeSetupProposalDecide, requestNativeSetupProposalsList,
   requestNativeThreadTodoOperation,
 } from "./pwf3-desktop-remote-services";
 import { migrationMethod, migrationProof, restoreGatewayMigration, verifyMigration, type GatewayMigration } from "./pwf3-migration";
@@ -180,6 +181,17 @@ import {
   FEDERATION_AGENT_NOTIFICATION_METHODS,
   registerFederationAgentNotificationHandlers,
 } from "./federation-agent-notifications";
+import {
+  additionalFederationSetupProposalCapabilities,
+  FEDERATION_SETUP_PROPOSAL_CAPABILITIES,
+  FEDERATION_SETUP_PROPOSAL_METHODS,
+  registerFederationSetupProposalHandlers,
+} from "./federation-setup-proposals";
+import type {
+  SetupProposalDecideResponse,
+  SetupProposalDecision,
+  SetupProposalListResponse,
+} from "@pwragent/shared/setup-proposal";
 import { desktopThreadPullRequestMergeDeps } from "../pr-status/desktop-thread-pull-request-merge";
 import {
   mergeThreadPullRequest,
@@ -961,6 +973,7 @@ export const DEFAULT_CAPABILITIES: FederationCapability[] = [
   "thread_dependency_holds_v1",
   "thread_research",
   "agent_notifications",
+  "setup_proposals",
   "thread_settle_snooze",
   "thread_git_actions_v1",
   "questionnaire_answer_images_v1",
@@ -1166,6 +1179,9 @@ export function federationEventClassForMethod(
   }
   if (method === "agentNotifications/updated") {
     return "agent_notifications";
+  }
+  if (method === "setupProposals/updated") {
+    return "setup_proposals";
   }
   // Fail closed: newly introduced notification methods do not reach
   // navigation-only or Star Map subscribers until explicitly classified.
@@ -1449,7 +1465,8 @@ export function eventMatchesThreadSelection(
   if (selection.kind === "all") return true;
   // A directory set, a To-do feed and agent notices belong to the owner,
   // never to one thread.
-  if (eventClass === "directory_set" || eventClass === "todo_feed" || eventClass === "agent_notifications") return true;
+  if (eventClass === "directory_set" || eventClass === "todo_feed"
+    || eventClass === "agent_notifications" || eventClass === "setup_proposals") return true;
   // Private execution threads do not appear in navigation. Notice events
   // name their visible owner separately, so its sparse subscribers receive
   // both the incident and model-progress recovery before the terminal event.
@@ -1532,6 +1549,10 @@ function eventClassAllowedByCapabilities(
       // It names only a thread; the notices themselves are read with
       // thread_detail.
       return capabilities.includes("thread_navigation");
+    case "setup_proposals":
+      return capabilities.includes("setup_proposals")
+        && capabilities.includes("thread_detail")
+        && capabilities.includes("pending_request_control");
   }
 }
 
@@ -3047,9 +3068,15 @@ export class DesktopFederationRuntime {
     if (direct) return direct.capabilities.includes(capability);
     // Match visiblePeers' precedence using only the requested peer's records.
     if (id === this.localInstanceId || !isFederationInstanceId(id)) return false;
+    let stored: FederationPeerSummary | undefined;
+    try {
+      stored = this.store().getPeer(id);
+    } catch {
+      stored = undefined;
+    }
     const peer = this.resolveEffectivePeer(
       id,
-      isAppStateInitialized() ? this.store().getPeer(id) : undefined,
+      stored,
       this.remotePeerDirectory.get(id),
       undefined,
     );
@@ -4672,6 +4699,59 @@ export class DesktopFederationRuntime {
         ? FEDERATION_AGENT_NOTIFICATION_METHODS.snapshot
         : FEDERATION_AGENT_NOTIFICATION_METHODS.manage,
       params: owned,
+    });
+  }
+
+  /**
+   * Read a connected peer's Setup Proposals, stamped with the owner's clock.
+   * Requires `setup_proposals`, `thread_detail`, and `pending_request_control`.
+   */
+  async requestSetupProposalsList(
+    target: FederationRemoteTarget,
+  ): Promise<SetupProposalListResponse> {
+    const unavailable = this.todoQueueUnavailableInstance(target, "setup_proposals")
+      ?? this.todoQueueUnavailableInstance(target, "thread_detail")
+      ?? this.todoQueueUnavailableInstance(target, "pending_request_control");
+    if (unavailable) {
+      if (unavailable.reason === "disconnected") throw new Error(`${unavailable.label} is disconnected.`);
+      return { proposals: [], ownerNow: Date.now() };
+    }
+    const native = this.application?.client(target.instanceId);
+    if (native) return await requestNativeSetupProposalsList(native);
+    return await this.rpcFor(target).request({
+      method: FEDERATION_SETUP_PROPOSAL_METHODS.list,
+      params: {},
+    });
+  }
+
+  /**
+   * Submit an operator Setup Proposal decision to its owning instance.
+   * Requires `setup_proposals`, `pending_request_control`, and `turn_control`.
+   */
+  async requestSetupProposalDecide(
+    target: FederationRemoteTarget,
+    decision: SetupProposalDecision,
+  ): Promise<SetupProposalDecideResponse> {
+    const unsupported = this.todoQueueUnavailableInstance(target, "setup_proposals");
+    const unavailable = unsupported
+      ?? this.todoQueueUnavailableInstance(target, "pending_request_control")
+      ?? this.todoQueueUnavailableInstance(target, "turn_control");
+    if (unavailable) {
+      if (unavailable.reason === "disconnected") {
+        throw new Error(`${unavailable.label} is disconnected. Reconnect to review or decide this proposal.`);
+      }
+      throw new Error(unsupported
+        ? `${unavailable.label} does not support remote Setup Proposal decisions. Update that PwrAgent instance.`
+        : `${unavailable.label} does not allow this machine to decide its Setup Proposals.`);
+    }
+    const { federationTarget: _target, ...owned } = decision as SetupProposalDecision & { federationTarget?: unknown };
+    const native = this.application?.client(target.instanceId);
+    if (native) return await requestNativeSetupProposalDecide(native, owned);
+    return await this.rpcFor(target).request({
+      method: FEDERATION_SETUP_PROPOSAL_METHODS.decide,
+      params: owned,
+      // Applying a setup receipt can create a Setup Agent and read back settings.
+      timeoutMs: null,
     });
   }
 
@@ -6767,6 +6847,7 @@ export class DesktopFederationRuntime {
         ...FEDERATION_OPERATOR_QUESTION_CAPABILITIES,
         ...FEDERATION_RESEARCH_CAPABILITIES,
         ...FEDERATION_AGENT_NOTIFICATION_CAPABILITIES,
+        ...FEDERATION_SETUP_PROPOSAL_CAPABILITIES,
         ...FEDERATION_PTY_METHOD_CAPABILITIES,
         ...SERVICE_METHOD_CAPABILITIES,
         ...FILE_PUSH_METHOD_CAPABILITIES,
@@ -6792,7 +6873,8 @@ export class DesktopFederationRuntime {
             ? ["turn_control", "environment_actions"]
             : envelope.method === THREAD_HANDOFF_METHODS.prepare
               ? ["environment_actions"]
-              : additionalFederationBackendCapabilities(envelope),
+              : additionalFederationSetupProposalCapabilities(envelope.method)
+                ?? additionalFederationBackendCapabilities(envelope),
     });
     router.registerHandler(migrationMethod, async (envelope, source) => {
       const carrier = this.productionCarrier;
@@ -6898,6 +6980,7 @@ export class DesktopFederationRuntime {
     registerFederationOperatorQuestionHandlers(router);
     registerFederationResearchHandlers(router, localResearchOperations);
     registerFederationAgentNotificationHandlers(router, manageLocalAgentNotifications);
+    registerFederationSetupProposalHandlers(router, () => getDesktopBackendRegistry().setupProposalOperator);
     router.registerHandler(CHECKOUT_FEDERATION_METHOD, (envelope) => {
       if (!this.resourceCheckoutHandler || !this.resourceCheckoutPeerConnected(envelope.sourceInstanceId)) {
         throw new FederationRoleDeniedError("This Federation owner does not provide checkout access to the peer.");
@@ -11275,7 +11358,7 @@ export class DesktopFederationRuntime {
     this.nativeWatches.set(peer, watches);
     const topics: OwnerEvent["interest"][] = control
       ? ["identity", "shutdown"]
-      : ["todo_feed", "agent_notifications", "scheduled_actions", "thread_dependencies"];
+      : ["todo_feed", "agent_notifications", "scheduled_actions", "setup_proposals", "thread_dependencies"];
     const target = { scope: "remote", instanceId: peer } as const;
     const wantsTopic = (topic: OwnerEvent["interest"]): boolean => {
       if (topic !== "thread_dependencies") return wanted.has(topic);
@@ -11362,6 +11445,10 @@ export class DesktopFederationRuntime {
       case "agent_notifications":
         this.publishReceivedBackendEvent({ backend: "codex", federationTarget: target,
           notification: { method: "agentNotifications/updated", params: {} } });
+        return;
+      case "setup_proposals":
+        this.publishReceivedBackendEvent({ backend: "codex", federationTarget: target,
+          notification: { method: "setupProposals/updated", params: {} } });
         return;
       case "thread_dependencies": {
         const invalidation: AgentEvent = {

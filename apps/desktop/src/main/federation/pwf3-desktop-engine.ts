@@ -149,10 +149,14 @@ const projectWideTags: ReadonlySet<string> = new Set<keyof typeof commands>([
 export function desktopGatewayGrants(migrated: bigint, manage: bigint) {
   const operations = Pwf3GrantScope.SCOPE_THREAD_MANAGE | Pwf3GrantScope.SCOPE_THREAD_OPERATE
     | Pwf3GrantScope.SCOPE_MESSAGING_MANAGE;
-  // Request Factory and Git write access only on an authenticated full-peer migration
-  // that advertised it. Keep the inbound gateway pin unchanged.
-  const requested = migrated & (Pwf3GrantScope.SCOPE_FACTORY_OPERATE | Pwf3GrantScope.SCOPE_GIT_WRITE);
-  return { pinScopes: gatewayOffer | manage | (migrated & operations), requestScopes: gatewayOffer | operations | requested };
+  // Carry migrated Factory authority in both directions on a full-peer link
+  // that advertised it. Keep Git write outbound-only on the gateway pin.
+  const factory = migrated & Pwf3GrantScope.SCOPE_FACTORY_OPERATE;
+  const requested = factory | (migrated & Pwf3GrantScope.SCOPE_GIT_WRITE);
+  return {
+    pinScopes: gatewayOffer | manage | (migrated & operations) | factory,
+    requestScopes: gatewayOffer | operations | requested,
+  };
 }
 
 export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host: DesktopHost) {
@@ -687,6 +691,14 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           if ("threadId" in value && value.threadId && (!value.backend
             || !visible(context.authenticatedOrigin, { backend: value.backend, threadId: value.threadId }))) return false;
         }
+        if (request.tag === "setup.proposals") {
+          if (context.callerNamespace || !caps.includes("setup_proposals")
+            || !caps.includes("thread_detail") || !caps.includes("pending_request_control")) return false;
+        }
+        if (request.tag === "setup.decide") {
+          if (context.callerNamespace || request.target.owner !== owner || !caps.includes("setup_proposals")
+            || !caps.includes("pending_request_control") || !caps.includes("turn_control")) return false;
+        }
         if (request.tag === "todo.change" || request.tag === "research.apply"
           || request.tag === "notifications.change" || request.tag === "operator.respond") {
           if (context.callerNamespace || request.target.owner !== owner) return false;
@@ -1080,6 +1092,8 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           if (!caps.includes("event_subscriptions")) return false;
           if (interest === "todo_feed") return caps.includes("thread_detail") && caps.includes("thread_todos")
             && caps.includes("thread_todo_feed");
+          if (interest === "setup_proposals") return caps.includes("setup_proposals")
+            && caps.includes("thread_detail") && caps.includes("pending_request_control");
           if (interest === "thread_dependencies") return caps.includes("thread_detail")
             && caps.includes("thread_dependencies_v1") && caps.includes("turn_control");
           return caps.includes(interest);
@@ -1459,8 +1473,13 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
     // Preparing a command may have crossed a reconnect or a move to a better
     // path, so it leaves on the route that is authorized now.
     dispatch: (request, budget, signal) => (domains() ?? link).dispatch(request, budget, signal),
-    read: <Q extends DomainRead>(query: Q, budget: number, signal: AbortSignal) =>
-      acrossRoutes(link, domains, signal, via => via.read(query, budget, signal)),
+    read: <Q extends DomainRead>(query: Q, budget: number, signal: AbortSignal) => {
+      const startedAt = performance.now();
+      return acrossRoutes(link, domains, signal, via => {
+        const elapsed = Math.max(0, Math.floor(performance.now() - startedAt));
+        return via.read(query, Math.max(0, Math.min(budget, budget - elapsed)), signal);
+      });
+    },
     receipt: (lookup, budget, signal) =>
       acrossRoutes(link, domains, signal, via => via.receipt(lookup, budget, signal)),
   };
@@ -1475,11 +1494,12 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
     describe: (request, budget, signal) => acrossRoutes(reader, readers, signal, via => via.describe(request, budget, signal)),
   };
   const transfers = desktopTransfers(app.resources, peer);
-  const read = async <Q extends DomainRead>(query: Q, signal?: AbortSignal) => {
-    const budget = query.tag === "research.records"
+  const neverAborted = new AbortController().signal;
+  const read = async <Q extends DomainRead>(query: Q, signal?: AbortSignal, budgetMs?: number) => {
+    const budget = budgetMs ?? (query.tag === "research.records"
       && (query.selector.kind === "harnessCheck" || query.selector.kind === "listMathosSwarms") ? 600000
-      : query.tag === "usage.analysis" ? 120000 : query.tag === "git.forge" ? 60000 : 30000;
-    return unwrap(await domain.read(query, budget, signal ?? AbortSignal.timeout(budget)));
+      : query.tag === "usage.analysis" ? 120000 : query.tag === "git.forge" ? 60000 : 30000);
+    return unwrap(await domain.read(query, budget, signal ?? neverAborted));
   };
   function assertAccessSupported(mode: string | undefined) {
     if (mode === "full-access" && threadsVersion < FULL_ACCESS_THREADS_VERSION) {
@@ -2053,21 +2073,56 @@ function replyTurn<T extends { executionMode?: unknown; messageOrigin?: unknown 
  * it refuses it. Never drop the origin to reach an older owner: that owner
  * would run the message with the operator's authority.
  */
-function contactOrigin(client: Client, request: { messageOrigin?: AppServerThreadMessageOrigin; executionMode?: unknown }) {
+function contactOrigin(client: Client, request: { messageOrigin?: AppServerThreadMessageOrigin }, version = 7) {
   const origin = request.messageOrigin;
   if (origin?.kind !== "messaging") return;
-  if (client.threadsVersion < 7) {
+  if (client.threadsVersion < version) {
     throw new CommandError(E.ERR_PROFILE_UNSUPPORTED, "The machine that owns this thread, or one that relays to it, runs a PwrAgent "
       + "version that cannot accept messages from a messaging app. Update PwrAgent there, then send the message again.");
   }
   const { messaging, causalMessagingSource } = origin;
   const { instanceId, ...source } = causalMessagingSource ?? {};
   if (instanceId !== undefined && instanceId !== client.localInstanceId) throw new CommandError(E.ERR_SCOPE_DENIED);
-  // Messaging checks the contact's permissions before it asks for Full Access.
+  // Only messaging clears a contact. An access that the turn names does not:
+  // an edited schedule can still name the access of the one who wrote it.
   return omitUndefinedFields({
     messaging, source: causalMessagingSource && !origin.causalMessagingAmbiguous ? source as Omit<typeof causalMessagingSource, "instanceId"> : undefined,
-    fullAccess: request.executionMode === "full-access" ? true as const : undefined,
+    fullAccess: origin.fullAccessCleared,
   });
+}
+
+/**
+ * An agent's or automation's request. A contact whose message caused it goes
+ * along, so the owner keeps the contact's limits. An owner that cannot read
+ * the contact gets no request: without it, the turn would have no limits.
+ */
+function agentOrigin(client: Client, origin: AppServerThreadMessageOrigin) {
+  const { kind, sourceThread, threadTodo, causalMessagingSource, causalMessagingAmbiguous } = origin;
+  if (kind === "messaging" || kind === "pwragent") throw new CommandError(E.ERR_SCOPE_DENIED);
+  const contact = causalMessagingAmbiguous ? { causalMessagingAmbiguous: true as const }
+    : causalMessagingSource && { causalMessagingSource: omitUndefinedFields({
+      ...causalMessagingSource, instanceId: causalMessagingSource.instanceId ?? client.localInstanceId,
+    }) };
+  if (contact && client.threadsVersion < 8) {
+    throw new CommandError(E.ERR_PROFILE_UNSUPPORTED, "A messaging contact caused this request, and the machine that owns the target thread, "
+      + "or one that relays to it, runs a PwrAgent version that cannot apply the contact's permissions. Update PwrAgent there, then try again.");
+  }
+  if (contact && "causalMessagingSource" in contact && !client.hasScope(Pwf3GrantScope.SCOPE_MESSAGING_MANAGE)) {
+    throw new CommandError(E.ERR_SCOPE_DENIED, "A messaging contact caused this request, and the machine that owns the target thread "
+      + "does not accept messaging requests from this machine.");
+  }
+  if (!sourceThread) return { kind, ...contact };
+  const { instanceId: _owner, instanceLabel: _label, celestialIcon: _icon, ...source } = sourceThread;
+  return { kind, sourceThread: source, ...(threadTodo && { threadTodo }), ...contact };
+}
+
+// The owner schedules a turn at the thread's own access, like any reply.
+function scheduledTurn(client: Client, turn: Input<"createScheduledThreadAction">["turn"]) {
+  if (!turn) return undefined;
+  const messagingOrigin = contactOrigin(client, turn, 8);
+  const { messageOrigin, ...settings } = turn;
+  if (messagingOrigin) return { ...settings, executionMode: undefined, messagingOrigin };
+  return { ...replyTurn(turn), messageOrigin: messageOrigin && agentOrigin(client, messageOrigin) };
 }
 
 // The contact reads these. An uncertain outcome keeps its own text, because
@@ -2079,30 +2134,28 @@ function contactRefusal(error: unknown, start: boolean) {
     return new CommandError(code, "This thread has Full Access on the machine that owns it, now or after its current turn. "
       + "Refresh the thread's status, then send the message again.");
   }
+  if (!start && code === E.ERR_CONFLICT) {
+    return new CommandError(code, "The current turn has Full Access on the machine that owns it, or is not running anymore. "
+      + "This message was not added to it.");
+  }
   if (code === E.ERR_SCOPE_DENIED) {
     return new CommandError(code, "The machine that owns this thread does not accept messages from a messaging app on this machine.");
   }
   return error;
 }
 
-function composerSettings(request: Input<"startTurn">) {
+function composerSettings(client: Client, request: Input<"startTurn">) {
   const { backend: _backend, threadId: _thread, queueEntryId: _queue, input: _input,
     acpRuntime, collaborationMode, messageOrigin: _origin, boundedStart: _bounded,
     factoryBuilderIsolation: _isolation, federationTarget: _target, ...settings } = pickFederatedStartTurnIngress(request, [], undefined);
   const origin = request.messageOrigin;
-  function attribution({ kind, sourceThread, threadTodo }: NonNullable<typeof origin>) {
-    if (kind === "messaging" || kind === "pwragent") throw new CommandError(E.ERR_SCOPE_DENIED);
-    if (!sourceThread) return { kind };
-    const { instanceId: _owner, instanceLabel: _label, celestialIcon: _icon, ...source } = sourceThread;
-    return { kind, sourceThread: source, ...(threadTodo && { threadTodo }) };
-  }
   const mode = collaborationMode?.settings;
   const { developerInstructions, ...modeSettings } = mode ?? {};
   const { configValues, ...runtime } = acpRuntime ?? {};
   return {
     ...settings,
     ...(request.mountCreatedThreads === false && { mountCreatedThreads: false as const }),
-    ...(origin && { messageOrigin: attribution(origin) }),
+    ...(origin && { messageOrigin: agentOrigin(client, origin) }),
     ...(collaborationMode && { collaborationMode: {
       mode: collaborationMode.mode,
       ...(mode && { settings: {
@@ -2116,7 +2169,7 @@ function composerSettings(request: Input<"startTurn">) {
   };
 }
 
-function steerRecovery(request: Input<"steerTurn">) {
+function steerRecovery(client: Client, request: Input<"steerTurn">) {
   if (!request.fallback) return { fallback: "none" as const };
   const { displayText, turn } = request.fallback;
   const { input, approvalPolicy, sandbox, steerFallbackInputSource, messageOrigin, collaborationMode, ...settings } = turn;
@@ -2125,7 +2178,7 @@ function steerRecovery(request: Input<"steerTurn">) {
   }
   const text = input.every(item => item.type === "text") ? input.map(item => item.text) : undefined;
   if (!text && digest(input) !== digest(request.input)) throw new CommandError(E.ERR_INVALID_REQUEST);
-  const mode = composerSettings({ backend: request.backend, threadId: request.threadId, input, collaborationMode });
+  const mode = composerSettings(client, { backend: request.backend, threadId: request.threadId, input, collaborationMode });
   return { fallback: "queue" as const, followUp: omitUndefinedFields({
     // Like any reply, a steer runs at the thread's own access.
     ...settings, ...mode, executionMode: undefined, displayText, text,
@@ -2151,7 +2204,9 @@ function scheduledReviewInput(review: Input<"createScheduledThreadAction">["revi
 
 async function schedulePage(client: Client, selection: Infer<typeof scheduleSelection>, signal: AbortSignal) {
   const schema = collections[Id.SCHEDULED_ACTIONS];
-  const scope_params = encodeValue(schema.scope, { kind: "project", projectKey: "scheduler", scheduleSelection: selection });
+  const scope_params = encodeValue(schema.scope, { kind: "project", projectKey: "scheduler", scheduleSelection: {
+    ...selection, ...(client.threadsVersion >= 8 && { contacts: true as const }),
+  } });
   const actions: import("@pwragent/shared/contracts/scheduled-thread-actions").ScheduledThreadAction[] = [];
   let metadata: Infer<typeof scheduleMetadata>;
   let cursor: Uint8Array | undefined;
@@ -2165,7 +2220,11 @@ async function schedulePage(client: Client, selection: Infer<typeof scheduleSele
       const { id, action } = decodeValue(schema.item, raw);
       if (!action || action.id !== id || seen.has(id)) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
       seen.add(id);
-      const { review, ...fields } = action;
+      const { review, turn, ...rest } = action;
+      const { messagingOrigin, ...payload } = turn ?? {};
+      const fields = { ...rest, ...(turn && { turn: { ...payload, input: turn.input, ...(messagingOrigin && { messageOrigin: omitUndefinedFields({
+        kind: "messaging" as const, messaging: messagingOrigin.messaging, fullAccessCleared: messagingOrigin.fullAccess,
+      }) }) } }) };
       if (!review) actions.push(fields);
       else actions.push({ ...fields, review: { ...review, target: review.target.type === "commit"
         ? { ...review.target, title: review.target.title ?? null } : review.target } });
@@ -2184,8 +2243,14 @@ async function readAction(client: Client, actionId: string) {
     existing: { actionId, expectedRevision: revision([action.id, action.updatedAt, action.status]) } };
 }
 
+function fleetBudget(options: Parameters<Backend["readFactoryPeerStatus"]>[1], budget: number) {
+  if (options?.deadlineAt === undefined) return budget;
+  if (!Number.isFinite(options.deadlineAt)) return 0;
+  return Math.max(0, Math.min(budget, Math.ceil(options.deadlineAt - Date.now())));
+}
+
 function fleetSignal(options: Parameters<Backend["readFactoryPeerStatus"]>[1], budget: number) {
-  const deadline = AbortSignal.timeout(Math.max(0, Math.min(budget, (options?.deadlineAt ?? Infinity) - Date.now())));
+  const deadline = AbortSignal.timeout(fleetBudget(options, budget));
   return options?.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
 }
 
@@ -2365,7 +2430,7 @@ async function submitFiles(client: Client, submission: Input<"submitTurnRequest"
       const command: Dispatch = {
         owner: client.peer, requestId: id, payloadHash: Buffer.from(payloadHash, "hex"),
         createdAtMs: BigInt(createdAt), target: { ...identity(request), durableFiles: true },
-        tag: "turn.start", typedInput: { ...composerSettings(request), input: text, queuePolicy: "queue", resources, durableFiles },
+        tag: "turn.start", typedInput: { ...composerSettings(client, request), input: text, queuePolicy: "queue", resources, durableFiles },
       };
       if (!saved) await client.digests.save(record, payloadHash, command);
       client.fileSession?.();
@@ -2427,7 +2492,7 @@ async function submitDurable(client: Client, submission: Durable) {
   const command: Dispatch = "expectedTurnId" in request
     ? { ...key, tag: "turn.steer", typedInput: { input: item.text, expectedTurnId: request.expectedTurnId, fallback: "none" } }
     : { ...key, tag: "turn.start", typedInput: {
-      ...composerSettings(request), input: item.text, queuePolicy: request.boundedStart ? "reject" : "queue",
+      ...composerSettings(client, request), input: item.text, queuePolicy: request.boundedStart ? "reject" : "queue",
       ...(request.boundedStart && { boundedStart: request.boundedStart }),
       ...(request.factoryBuilderIsolation && { factoryBuilderIsolation: request.factoryBuilderIsolation }),
     } };
@@ -2459,6 +2524,48 @@ async function readAccounting(client: Client, thread: ThreadKey, signal: AbortSi
 }
 
 const historyPrefix = "pwf3:turn:";
+const terminalTurnStatuses = new Set(["completed", "failed", "interrupted", "cancelled"]);
+
+function isTerminalTurnMetadata(turn: NonNullable<AppServerThreadEntry["turn"]>): boolean {
+  return (turn.status !== undefined && terminalTurnStatuses.has(turn.status))
+    || typeof turn.completedAt === "number"
+    || typeof turn.durationMs === "number";
+}
+
+export function inferNativeThreadStatus(
+  entries: readonly AppServerThreadEntry[],
+  hasPreviousPage = false,
+): "active" | "idle" | undefined {
+  let trailingTurnId: string | undefined;
+  let trailingRootTurnId: string | undefined;
+  let trailingTerminal = false;
+  let trailingInProgress = false;
+  // Bitmask per non-trailing turn: 0 = seen without status, 1 = in_progress, 2 = terminal.
+  const otherTurnFlags = new Map<string, number>();
+  for (let index = entries.length - 1; index >= 0; index--) {
+    const turn = entries[index]?.turn;
+    if (!turn) continue;
+    if (!trailingTurnId) trailingTurnId = turn.id;
+    if (turn.id === trailingTurnId) {
+      if (typeof turn.rootTurnId === "string" && turn.rootTurnId !== trailingTurnId) {
+        trailingRootTurnId = turn.rootTurnId;
+      }
+      if (isTerminalTurnMetadata(turn)) trailingTerminal = true;
+      else if (turn.status === "in_progress") trailingInProgress = true;
+    } else {
+      const bit = isTerminalTurnMetadata(turn) ? 2 : turn.status === "in_progress" ? 1 : 0;
+      otherTurnFlags.set(turn.id, (otherTurnFlags.get(turn.id) ?? 0) | bit);
+    }
+  }
+  if (!trailingTurnId) return undefined;
+  if (trailingRootTurnId) {
+    const rootFlags = otherTurnFlags.get(trailingRootTurnId);
+    if (rootFlags === 1) return "active";
+    if (trailingTerminal && rootFlags === undefined && hasPreviousPage) return undefined;
+  }
+  if (trailingTerminal) return "idle";
+  return trailingInProgress ? "active" : undefined;
+}
 
 async function transcript(client: Client, thread: ThreadKey, turnId: string, items: HistorySegment[], signal: AbortSignal, desktop = false) {
   const entries: AppServerThreadEntry[] = [];
@@ -2704,6 +2811,14 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const [{ directoryKey, launchpad, input, federationTarget: _target, collaborationMode, ...settings }, options] = args;
     // Refuse before uploading the draft's images.
     client.assertAccessSupported(launchpad?.executionMode);
+    // An owner accepts a contact's text only on a turn, which can carry the
+    // contact. Create the thread empty, and only if that owner takes the turn.
+    const contact = options?.messageOrigin?.kind === "messaging";
+    if (contact) {
+      contactOrigin(client, options);
+      if (input?.length || settings.reviewTarget) throw new CommandError(E.ERR_INVALID_REQUEST);
+      if (!client.hasScope(Pwf3GrantScope.SCOPE_MESSAGING_MANAGE)) throw contactRefusal(new CommandError(E.ERR_SCOPE_DENIED), true);
+    }
     const signal = AbortSignal.timeout(600000);
     const sender = this.localId?.();
     const staged = input && await prepareDesktopTurnInput(input.map(item => sender && item.type === "text"
@@ -2724,8 +2839,9 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
         prAutoDispatchEnabled, parentThreadId, parentThreadBackend, parentThreadInstanceId,
       };
     }
-    const { messageOrigin, collaborationMode: mode, clearDeveloperInstructions } = composerSettings({
-      backend: launchpad?.backend ?? "codex", threadId: directoryKey, input: [], collaborationMode, messageOrigin: options?.messageOrigin,
+    const { messageOrigin, collaborationMode: mode, clearDeveloperInstructions } = composerSettings(client, {
+      backend: launchpad?.backend ?? "codex", threadId: directoryKey, input: [], collaborationMode,
+      messageOrigin: contact ? undefined : options?.messageOrigin,
     });
     const typedInput = omitUndefinedFields({
       ...settings, messageOrigin, collaborationMode: mode, clearDeveloperInstructions, input: staged?.input,
@@ -2907,10 +3023,13 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const pricing = request.includeAccounting || request.display?.resource === "pricing"
       ? (await client.read({ tag: "usage.pricing", selector: { ...thread, ledger: true } }, signal)).pricing ?? unsupported()
       : undefined;
+    const threadStatus = !request.before ? inferNativeThreadStatus(entries, !!before) : undefined;
     return this.transformReadThreadResponse({
-      ...thread, fetchedAt: Date.now(), ...(toolAccounting && { toolAccounting }), ...(pricing && { pricing }),
+      ...thread, fetchedAt: Date.now(), ...(threadStatus && { threadStatus }),
+      ...(toolAccounting && { toolAccounting }), ...(pricing && { pricing }),
       replay: {
         entries, messages,
+        ...(threadStatus && { threadStatus }),
         lastUserMessage: messages.findLast(m => m.role === "user")?.text,
         lastAssistantMessage: messages.findLast(m => m.role === "assistant")?.text,
         pagination: { supportsPagination: true, hasPreviousPage: !!before, previousCursor: before && historyPrefix + before },
@@ -2953,9 +3072,9 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const target = identity(request);
     const base = { ...admission(client, requestId), target };
     const command: Dispatch = expectedTurnId === undefined
-      ? { ...base, tag: "turn.start", typedInput: { ...composerSettings(replyTurn(request as Input<"startTurn">)), input: staged.input, queuePolicy: "queue", ...contact } }
+      ? { ...base, tag: "turn.start", typedInput: { ...composerSettings(client, replyTurn(request as Input<"startTurn">)), input: staged.input, queuePolicy: "queue", ...contact } }
       : { ...base, tag: "turn.steer", typedInput: {
-        input: staged.input, expectedTurnId, ...steerRecovery(request as Input<"steerTurn">), ...contact,
+        input: staged.input, expectedTurnId, ...steerRecovery(client, request as Input<"steerTurn">), ...contact,
         ...("delivery" in request && request.delivery && request.delivery !== "new_turn" && { delivery: request.delivery }),
         ...(request.mountCreatedThreads === false && { mountCreatedThreads: false }),
       } };
@@ -3030,7 +3149,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async replaceQueuedMessage(request: Input<"replaceQueuedMessage">): ReturnType<Backend["replaceQueuedMessage"]> {
     const client = this.native();
     if (!client) return super.replaceQueuedMessage(request);
-    const replacement = composerSettings(request).messageOrigin;
+    const replacement = composerSettings(client, request).messageOrigin;
     if (replacement?.kind !== "agent" || !("sourceThread" in replacement)) throw new CommandError(E.ERR_SCOPE_DENIED);
     const signal = AbortSignal.timeout(60000);
     const sender = this.localId?.();
@@ -3608,7 +3727,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const { backend, threadId, federationTarget: _, scheduledFor, ...fields } = request;
     const typedInput = commands["schedule.upsert"].input.parse(omitUndefinedFields({
       scheduledAt: BigInt(scheduledFor), target: { kind: "thread", input: "" },
-      scheduleWrite: { operation: "create", ...fields, turn: fields.turn && replyTurn(fields.turn), review: scheduledReviewInput(fields.review) },
+      scheduleWrite: { operation: "create", ...fields, turn: scheduledTurn(client, fields.turn), review: scheduledReviewInput(fields.review) },
     }), "encode", []).value;
     const receipt = await confirmed(client, { ...admission(client), tag: "schedule.upsert", target: { backend, threadId }, typedInput });
     if (receipt.tag !== "schedule.upsert" || !receipt.result) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
@@ -3624,7 +3743,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const { target, existing, action } = await readAction(client, id);
     const typedInput = commands["schedule.upsert"].input.parse(omitUndefinedFields({
       existing, scheduledAt: BigInt(scheduledFor ?? action.scheduledFor), target: { kind: "thread", input: "" },
-      scheduleWrite: { operation: "update", reschedule: scheduledFor !== undefined, ...fields, turn: fields.turn && replyTurn(fields.turn), review: scheduledReviewInput(fields.review) },
+      scheduleWrite: { operation: "update", reschedule: scheduledFor !== undefined, ...fields, turn: scheduledTurn(client, fields.turn), review: scheduledReviewInput(fields.review) },
     }), "encode", []).value;
     const receipt = await confirmed(client, { ...admission(client), tag: "schedule.upsert", target, typedInput });
     if (receipt.tag !== "schedule.upsert" || receipt.result?.actionId !== id) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
@@ -3904,6 +4023,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     if (!client) return super.controlActiveTurn(request);
     const target = identity(request);
     const { requestId, operation, expectedTurnId, input, messageOrigin } = structuredClone(request);
+    const attributed = messageOrigin && agentOrigin(client, messageOrigin);
     const sender = this.localId?.();
     const qualified = input?.map(item => sender && item.type === "text"
       ? { ...item, text: qualifyThreadUrlsInText(item.text, sender) } : item);
@@ -3914,7 +4034,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const resources = await staged?.upload(client.resources, client.peer, target);
     try {
       const typedInput = commands["turn.control"].input.parse(omitUndefinedFields({
-        operation, requestId, expectedTurnId, texts, messageOrigin, resources,
+        operation, requestId, expectedTurnId, texts, messageOrigin: attributed, resources,
       }), "encode", []).value;
       const receipt = await confirmed(client, { ...admission(client), tag: "turn.control", target, typedInput }, signal);
       if (receipt.tag !== "turn.control" || receipt.result?.controlResult?.requestId !== requestId) {
@@ -4701,7 +4821,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const [request, options] = args;
     const result = await client.read({ tag: "factory.policies", selector: {
       projectKey: "fleet", fleet: omitUndefinedFields(request),
-    } }, fleetSignal(options, 15000));
+    } }, options?.signal, fleetBudget(options, 15000));
     if (!result.fleetStatus || result.fleetStatus.instanceId !== client.peer) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
     return result.fleetStatus;
   }
@@ -4738,7 +4858,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     if (!client) return super.readFactoryPeerLocalItems(...args);
     const res = await client.read({ tag: "factory.items", selector: {
       projectKey: "fleet", peerQuery: omitUndefinedFields(args[0]),
-    } }, fleetSignal(args[1], 15000));
+    } }, args[1]?.signal, fleetBudget(args[1], 15000));
     return res.peerResult ?? unsupported();
   }
 
@@ -4747,23 +4867,33 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     if (!client) return super.readFactoryPeerPrStates(...args);
     const res = await client.read({ tag: "factory.prStates", selector: {
       projectKey: "fleet", peerQuery: omitUndefinedFields(args[0]),
-    } }, fleetSignal(args[1], 15000));
+    } }, args[1]?.signal, fleetBudget(args[1], 15000));
     return res.peerResult ?? unsupported();
   }
 
-  override async listFactoryPeerProjects(request?: Input<"listFactoryPeerProjects">) {
+  override async listFactoryPeerProjects(...args: Parameters<Backend["listFactoryPeerProjects"]>) {
     const client = this.native();
-    if (!client) return super.listFactoryPeerProjects(request);
-    const result = await client.read({ tag: "factory.projects", selector: { projectSelection: request ?? { includeUntracked: true } } });
+    if (!client) return super.listFactoryPeerProjects(...args);
+    const [request, options] = args;
+    const result = await client.read(
+      { tag: "factory.projects", selector: { projectSelection: request ?? { includeUntracked: true } } },
+      options?.signal,
+      fleetBudget(options, 10000),
+    );
     if (!result.catalog) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
     return result.catalog;
   }
 
-  override async readFactoryPeerPolicies(request: Input<"readFactoryPeerPolicies">) {
+  override async readFactoryPeerPolicies(...args: Parameters<Backend["readFactoryPeerPolicies"]>) {
     const client = this.native();
-    if (!client) return super.readFactoryPeerPolicies(request);
-    const result = await client.read({ tag: "factory.policies", selector: { projectKey: "fleet", repositories: request.repositoryKeys } });
-    if (!result.peerPolicies) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    if (!client) return super.readFactoryPeerPolicies(...args);
+    const [request, options] = args;
+    const result = await client.read(
+      { tag: "factory.policies", selector: { projectKey: "fleet", repositories: request.repositoryKeys } },
+      options?.signal,
+      fleetBudget(options, 10000),
+    );
+    if (!result.peerPolicies || result.peerPolicies.instanceId !== client.peer) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
     return result.peerPolicies;
   }
 

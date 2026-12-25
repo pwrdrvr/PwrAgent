@@ -1,3 +1,4 @@
+import type { FederationRemoteTarget } from "./contracts/federation";
 import type { AppServerBackendKind } from "./contracts/normalized-app-server";
 
 export const factorySetupGrants = [
@@ -160,6 +161,12 @@ export interface SetupProposal extends SetupDiscovery {
   bootstrapUncertain?: boolean;
   dismissedFrom?: "stale" | "failed";
   selfApprovalRefused?: boolean;
+  /** Owner clock reading when this snapshot was read. Viewer timing only, never authority. */
+  ownerNow?: number;
+  /** Owning peer stamped by a viewer; absent on the owner itself. */
+  federationTarget?: FederationRemoteTarget;
+  /** Owning machine display label stamped by a viewer or derived from plan metadata. */
+  ownerLabel?: string;
 }
 
 export type SetupProposalDecision = { id: string; version: number } & (
@@ -167,6 +174,34 @@ export type SetupProposalDecision = { id: string; version: number } & (
   | { action: "deny"; reason?: string }
   | { action: "refresh" | "retry" }
 );
+
+/** Decision sent from an operator window, naming the owning peer for remote proposals. */
+export type SetupProposalDecisionInput = SetupProposalDecision & {
+  federationTarget?: FederationRemoteTarget;
+};
+
+/** Wire reply for listing setup proposals from an owner, stamped with the owner's clock. */
+export interface SetupProposalListResponse {
+  proposals: SetupProposal[];
+  ownerNow: number;
+}
+
+/** Wire reply for deciding a setup proposal on its owner, stamped with the owner's clock. */
+export interface SetupProposalDecideResponse {
+  proposal: SetupProposal;
+  ownerNow: number;
+}
+
+export function setupProposalOwnerLabel(proposal: Pick<SetupProposal, "ownerLabel" | "plan">): string {
+  return proposal.ownerLabel?.trim() || proposal.plan.instanceLabel?.trim() || proposal.plan.instanceId;
+}
+
+export function setupProposalMatchesOwner(
+  proposal: Pick<SetupProposal, "federationTarget">,
+  target?: FederationRemoteTarget,
+): boolean {
+  return (proposal.federationTarget?.instanceId ?? null) === (target?.instanceId ?? null);
+}
 
 export interface SetupProposalRequester {
   /** Audit an already refused request. Cannot resolve, refresh or issue a grant. */

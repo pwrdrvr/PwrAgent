@@ -97,7 +97,7 @@ const examples = vectors(codec, sha256);
 const fromHex = (s: string) => Uint8Array.from(Buffer.from(s, "hex"));
 const support = {
   coreFeatureBits: PWF3_CORE_FEATURE_MASK, profiles: new Map(Object.values(ProfileId).map(k =>
-    [k, k === ProfileId.NAVIGATION ? 4 : k === ProfileId.CONNECT ? 10 : k === ProfileId.THREADS_CORE ? 7 : k === ProfileId.REALTIME_TCP || k === ProfileId.MESSAGING ? 3 : 2])),
+    [k, k === ProfileId.NAVIGATION ? 4 : k === ProfileId.CONNECT ? 10 : k === ProfileId.THREADS_CORE ? 8 : k === ProfileId.REALTIME_TCP || k === ProfileId.MESSAGING ? 3 : 2])),
 };
 const client = PeerRole.client;
 

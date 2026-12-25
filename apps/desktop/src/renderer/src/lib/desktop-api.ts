@@ -3,7 +3,7 @@ import type {
   ListThreadArtifactsResponse,
 } from "@pwragent/shared/artifact-review";
 import type { PersonaDirectory, PersonaMutation } from "@pwragent/shared/persona-directory";
-import type { SetupProposal, SetupProposalDecision } from "@pwragent/shared/setup-proposal";
+import type { SetupProposal, SetupProposalDecisionInput } from "@pwragent/shared/setup-proposal";
 import type { PlanStreamFrame } from "@pwragent/shared/plan-step-stream";
 import type { SavePlanToWorkspaceRequest, SavePlanToWorkspaceResponse } from "../../../shared/plan-workspace-save";
 import type {
@@ -2897,7 +2897,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
     input: import("@pwragent/shared/persona-directory").PersonaDispatchRequest,
   ) => Promise<import("@pwragent/shared/persona-directory").PersonaDispatchResult>;
   listSetupProposals?: () => Promise<SetupProposal[]>;
-  decideSetupProposal?: (input: SetupProposalDecision) => Promise<SetupProposal>;
+  decideSetupProposal?: (input: SetupProposalDecisionInput) => Promise<SetupProposal>;
   onPersonaDirectoryChanged?: (listener: () => void) => () => void;
   onSetupProposalsChanged?: (listener: () => void) => () => void;
   listSavedPrompts?: (

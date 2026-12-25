@@ -35,13 +35,13 @@ const ACTIVE_MINUTE_READS: Record<string, number> = {
 // The same minute with 106 mounted M4 roots, which the viewer reads as two
 // batches, 40 ms from the owner and with work under way before the first read
 // returns. Only the first batch holds the active thread.
-// The second batch took 51 reads when every row notice read both batches. Most
-// of the rest follow Git notices, which name a worktree or directory instead of
-// a thread.
+// The second batch took 51 reads when every row notice read both batches, and 28
+// when worktree notices still read both. Directory Git notices cause most of the
+// rest.
 const TWO_BATCH_ACTIVE_MINUTE_READS: Record<string, number> = {
   "pins:group-members:from 0-0": 51,
   "pins:group-members:from 0-0:continuation": 36,
-  "pins:group-members:from x-098": 28,
+  "pins:group-members:from x-098": 10,
 };
 
 it("bounds one viewer's remote navigation reads across views during active owner work", async () => {

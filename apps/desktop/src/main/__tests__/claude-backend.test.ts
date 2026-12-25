@@ -7841,4 +7841,93 @@ describe("Claude history turn ends", () => {
       turn: { id: turn.turnId, status: "completed" },
     });
   });
+
+  it("stamps and persists createdAt on streamed, completed, and local-command assistant messages", async () => {
+    const f = await fixture(async function* () {
+      yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
+      yield {
+        type: "system", subtype: "local_command_output", uuid: "11111111-2222-4333-8444-555555555555",
+        session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd", content: "Cleared context.",
+      } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "message_start", message: { id: "msg_timed" },
+      } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Hello " },
+      } } as SDKMessage;
+      yield { type: "assistant", parent_tool_use_id: null, message: {
+        id: "msg_timed", content: [{ type: "text", text: "Hello world" }],
+      } } as SDKMessage;
+      yield { type: "result", subtype: "success", is_error: false, result: "Hello world" } as SDKMessage;
+    });
+
+    const before = Date.now();
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Say hello" }] });
+    await f.waitForTurn();
+    const after = Date.now();
+
+    const coldEntries = await new ClaudeSessionStore(f.root).entries(threadId);
+    const localOut = coldEntries.find((entry) => entry.type === "message" && entry.id === "11111111-2222-4333-8444-555555555555");
+    const answer = coldEntries.find((entry) => entry.type === "message" && entry.id === "msg_timed");
+    expect(localOut?.type === "message" && typeof localOut.createdAt === "number").toBe(true);
+    expect(answer?.type === "message" && typeof answer.createdAt === "number").toBe(true);
+    if (localOut?.type === "message" && answer?.type === "message") {
+      expect(localOut.createdAt).toBeGreaterThanOrEqual(before);
+      expect(localOut.createdAt).toBeLessThanOrEqual(after);
+      expect(answer.createdAt).toBeGreaterThanOrEqual(before);
+      expect(answer.createdAt).toBeLessThanOrEqual(after);
+    }
+
+    const deltaEvent = f.events.find((event) => event.notification.method === "item/agentMessage/delta");
+    expect(deltaEvent?.notification.method === "item/agentMessage/delta"
+      && deltaEvent.notification.params.startedAtMs).toBe(answer?.type === "message" ? answer.createdAt : undefined);
+
+    const completedItems = f.events
+      .filter((event) => event.notification.method === "item/completed")
+      .map((event) => (event.notification.params as { item?: Record<string, unknown> }).item);
+    expect(completedItems.find((item) => item?.id === "11111111-2222-4333-8444-555555555555")?.startedAtMs)
+      .toBe(localOut?.type === "message" ? localOut.createdAt : undefined);
+    expect(completedItems.find((item) => item?.id === "msg_timed")?.startedAtMs)
+      .toBe(answer?.type === "message" ? answer.createdAt : undefined);
+  });
+
+  it("keeps in_progress turn metadata on interim assistant messages so mid-turn reads and crash recovery stay accurate", async () => {
+    const release = Promise.withResolvers<void>();
+    const saved = Promise.withResolvers<void>();
+    const f = await fixture(async function* () {
+      yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
+      yield { type: "assistant", parent_tool_use_id: null, message: {
+        id: "msg_interim", content: [{ type: "text", text: "Checking files..." }],
+      } } as SDKMessage;
+      saved.resolve();
+      await release.promise;
+      yield { type: "result", subtype: "success", is_error: false, result: "Done" } as SDKMessage;
+    });
+
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    const turn = await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Check" }] });
+    try {
+      await saved.promise;
+      await vi.waitFor(async () => {
+        const midTurn = await f.backend.readThread(threadId);
+        expect(midTurn.entries.some((entry) => entry.id === "msg_interim")).toBe(true);
+      });
+
+      const midTurn = await f.backend.readThread(threadId);
+      expect(midTurn.entries.find((entry) => entry.id === "msg_interim")).toMatchObject({
+        type: "message",
+        role: "assistant",
+        turn: { id: turn.turnId, status: "in_progress" },
+      });
+
+      const coldBeforeEnd = await new ClaudeSessionStore(f.root).entries(threadId);
+      expect(coldBeforeEnd.find((entry) => entry.id === "msg_interim")).toMatchObject({
+        turn: { id: turn.turnId, status: "in_progress" },
+      });
+    } finally {
+      release.resolve();
+    }
+    await f.waitForTurn();
+  });
 });

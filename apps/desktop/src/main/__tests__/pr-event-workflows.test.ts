@@ -1,6 +1,8 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import { expect, it, onTestFinished, vi } from "vitest";
+import type { WorkerOptions } from "node:worker_threads";
+import { afterAll, beforeAll, expect, it, onTestFinished, vi } from "vitest";
 import { ScriptRegistry } from "@pwragent/owner-core/script-registry";
 import { automationSavings } from "@pwragent/owner-core/automation-savings-ledger";
 import { savingsPresets } from "@pwragent/shared/automation-savings";
@@ -32,6 +34,21 @@ import { builtinWorkflows } from "../workflows/builtin-workflows";
 import { WorkflowService } from "../workflows/workflow-service";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
+
+// Every script step boots a worker that loads the QuickJS engine. Compile it
+// once for the file; the ten-PR batches boot 26 workers each.
+const compileCache = vi.hoisted(() => ({ directory: "" }));
+vi.mock("node:worker_threads", async (importOriginal) => {
+  const original = await importOriginal<typeof import("node:worker_threads")>();
+  class Worker extends original.Worker {
+    constructor(entry: string | URL, options: WorkerOptions = {}) {
+      super(entry, { ...options, env: { ...options.env as NodeJS.ProcessEnv, NODE_COMPILE_CACHE: compileCache.directory } });
+    }
+  }
+  return { ...original, Worker, default: { ...original, Worker } };
+});
+beforeAll(() => { compileCache.directory = fs.mkdtempSync(path.join(os.tmpdir(), "pwragent-script-compile-cache-")); });
+afterAll(() => { fs.rmSync(compileCache.directory, { recursive: true, force: true }); });
 
 const actor = { backend: "codex", threadId: "author", turnId: "turn", transport: "mcp" } as const;
 const headSha = "a".repeat(40);

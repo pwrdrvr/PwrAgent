@@ -4578,6 +4578,89 @@ describe("DesktopBackendRegistry", () => {
       }
     });
 
+    // The model is one rule: a contact's message runs with Full Access only if
+    // messaging cleared the contact, whenever the thread got that access. A
+    // refused message must not hold the operator's message behind it.
+    it("checks a queued contact message again when it starts", async () => {
+      const mode = fc.constantFrom("default", "auto", "full-access");
+      await fc.assert(fc.asyncProperty(mode, fc.option(mode, { nil: undefined }), fc.boolean(), async (stored, asked, cleared) => {
+        const codexClient = new MockBackendClient({ initializeResult: { methods: ["turn/start", "thread/resume"] } });
+        const registry = createDesktopBackendRegistry({ codexClient, overlayStore: createOverlayStoreMock({ executionMode: stored }) });
+        const ref = { backend: "codex", threadId: "thread-1" } as const;
+        const updates: { queueEntryId?: unknown; status?: unknown; errorMessage?: unknown }[] = [];
+        registry.onEvent(({ notification }) => {
+          if (notification.method === "thread/turnQueue/updated") updates.push(notification.params as (typeof updates)[number]);
+        });
+        const settled = (id: string) => updates.find(({ queueEntryId, status }) => queueEntryId === id && ["started", "cancelled", "blocked", "held"].includes(String(status)));
+        const complete = (turnId: string) => codexClient.emit({
+          method: "turn/completed",
+          params: { threadId: ref.threadId, turnId, turn: { id: turnId, status: "completed", output: [] } },
+        });
+        try {
+          const first = await startActiveTurn(registry, ref.threadId);
+          const contact = await registry.submitTurn({ ...ref, origin: "messaging", queueEntryId: "contact",
+            input: [{ type: "text", text: "From a contact" }],
+            messageOrigin: { kind: "messaging", ...(cleared && { fullAccessCleared: true as const }) } });
+          const operator = await registry.submitTurn({ ...ref, origin: "manual", queueEntryId: "operator",
+            input: [{ type: "text", text: "From the operator" }] });
+          expect([contact.status, operator.status]).toEqual(["queued", "queued"]);
+          if (asked && asked !== stored) await registry.setThreadExecutionMode({ ...ref, executionMode: asked });
+          await complete(first);
+          await waitForCondition(() => settled("contact") !== undefined);
+          const allowed = cleared || (asked ?? stored) !== "full-access";
+          expect(settled("contact")).toMatchObject(allowed ? { status: "started" }
+            : { status: "cancelled", errorMessage: expect.stringContaining("not allowed to use it from messaging") });
+          if (!allowed) await waitForCondition(() => settled("operator")?.status === "started");
+        } finally {
+          await registry.close();
+        }
+      }), { numRuns: 12, examples: [["default", "full-access", false], ["default", "full-access", true], ["full-access", undefined, false]] });
+    });
+
+    it("lets a contact steer a Full Access turn only when messaging cleared the contact", async () => {
+      const mode = fc.constantFrom("default", "auto", "full-access");
+      await fc.assert(fc.asyncProperty(mode, fc.option(mode, { nil: undefined }), fc.boolean(), async (running, asked, cleared) => {
+        const codexClient = new MockBackendClient({ initializeResult: { methods: ["turn/start", "turn/steer", "thread/resume"] } });
+        const overlayStore = createOverlayStoreMock({ executionMode: running });
+        const registry = createDesktopBackendRegistry({ codexClient, overlayStore });
+        const ref = { backend: "codex", threadId: "thread-1" } as const;
+        try {
+          const expectedTurnId = await startActiveTurn(registry, ref.threadId);
+          // A change that waits for this turn does not change its access.
+          if (asked && asked !== running) await registry.setThreadExecutionMode({ ...ref, executionMode: asked });
+          const outcome = await registry.steerTurn({
+            ...ref, expectedTurnId, requestId: "steer", input: [{ type: "text", text: "From a contact" }],
+          }, { kind: "messaging", ...(cleared && { fullAccessCleared: true as const }) }).then(() => "steered", (error: Error) => error.message);
+          const allowed = cleared || running !== "full-access";
+          expect(outcome).toEqual(allowed ? "steered" : expect.stringContaining("not allowed to use it from messaging"));
+          expect(codexClient.lastSteerTurnParams === undefined).toBe(!allowed);
+          for (const [{ origin }] of vi.mocked(overlayStore.upsertThreadMessageOrigin!).mock.calls) expect(origin).not.toHaveProperty("fullAccessCleared");
+        } finally {
+          await registry.close();
+        }
+      }), { numRuns: 12, examples: [["full-access", undefined, false], ["full-access", "default", false], ["default", "full-access", false]] });
+    });
+
+    // One Claude turn can run with more access than its thread keeps, and a
+    // plan turn keeps the thread's access for the work after the plan.
+    it.each([
+      ["bypassPermissions", "default", "full-access"], ["default", "full-access", "default"], ["auto", "full-access", "auto"],
+      ["plan", "full-access", "full-access"], ["plan", "default", "default"],
+      [undefined, "full-access", "full-access"], [undefined, "default", "default"],
+    ] as const)("reads a Claude turn's access from its process (%s, thread %s)", async (live, stored, expected) => {
+      const ref = { backend: "claude", threadId: "thread-1" } as const;
+      const registry = createDesktopBackendRegistry({
+        codexClient: new MockBackendClient({}),
+        overlayStore: createOverlayStoreMock({ overlays: { "claude:thread-1": { ...ref, executionMode: stored, extraLinkedDirectories: [] } } }),
+      });
+      try {
+        vi.spyOn(registry["claudeBackend"], "livePermissionMode").mockReturnValue(live);
+        await expect(registry.resolveTurnExecutionMode(ref, "turn-1")).resolves.toBe(expected);
+      } finally {
+        await registry.close();
+      }
+    });
+
     it("startReview waits for an in-flight permission queue flush before review/start", async () => {
       const permissionFlush = createDeferred<void>();
       const codexClient = new MockBackendClient({

@@ -278,14 +278,21 @@ it("submits at most once when the owner drops during a reply, and recovers only 
 
 it.each(["history", "dispatch", "receipt"] as const)("keeps the phone's session when another computer never answers a %s", async call => {
   const { owners: [owner, other], active } = await connected();
-  const stalled = new Promise<never>(() => {});
-  owner!.owner.read = () => stalled;
-  owner!.owner.replies!.submit = () => stalled;
-  owner!.owner.replies!.get = () => stalled;
+  const reached = Promise.withResolvers<void>();
+  const stall = () => {
+    reached.resolve();
+    return new Promise<never>(() => {});
+  };
+  owner!.owner.read = stall;
+  owner!.owner.replies!.submit = stall;
+  owner!.owner.replies!.get = stall;
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   onTestFinished(() => { vi.useRealTimers(); });
   const result = code(call === "history" ? readHistory(active.viewer, { ...thread, remote: owner!.id })
     : call === "dispatch" ? send(active.viewer, owner!.id, 1) : lookup(active.viewer, owner!.id, 1));
+  // The phone hashes a dispatch in real time before it starts the deadline.
+  // Once the owner holds the call, every deadline on its route is running.
+  await reached.promise;
   for (let i = 0; i < 40; i++) await vi.advanceTimersByTimeAsync(1000);
   expect(await result).toBe(E.ERR_DEADLINE_EXCEEDED);
   vi.useRealTimers();

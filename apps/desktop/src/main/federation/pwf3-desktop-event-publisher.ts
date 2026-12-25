@@ -478,6 +478,9 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     publish(viewer, "owner:agent_notifications", { interest: "agent_notifications" });
     publish(viewer, "notifications", { owner, kind: "updated", ...(thread && { thread }) });
   }
+  function setupProposalsChanged(viewer: string | undefined) {
+    publish(viewer, "owner:setup_proposals", { interest: "setup_proposals" });
+  }
   function factoryChanged(viewer: string | undefined, projectKey: string, kind: SubscriptionChange["factory"]["kind"]) {
     publish(viewer, changeKey("factory", projectKey), { owner, projectKey, kind });
   }
@@ -514,6 +517,14 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
       if (viewer !== undefined || !queueEvents) operatorChanged(viewer, "questions", t);
     } else if (method === "agentNotifications/updated") {
       return notificationsChanged(viewer, t);
+    } else if (method === "setupProposals/updated") {
+      setupProposalsChanged(viewer);
+      if (t) notify(threadKey("row", t));
+      return;
+    }
+    if (method === "navigation/invalidated" && params.sourceMethod === "setup/approval") {
+      if (t) notify(threadKey("row", t));
+      return;
     }
     if (method === "navigation/directorySet/changed" || method === "navigation/directory/removed") {
       notify("roots");

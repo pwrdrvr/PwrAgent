@@ -24,6 +24,11 @@ import {
   threadSearchTextTerms,
   matchesThreadSearchProjects,
 } from "@pwragent/shared/thread-search-query";
+import {
+  navigationFilterResultFields,
+  threadPassesNavigationFilter,
+  type NavigationFilterFactsReader,
+} from "../app-server/navigation-filter-facts";
 import type { FederationBackendOperations } from "./federation-backend-bridge";
 import {
   hasFederationErrorCode,
@@ -187,13 +192,12 @@ export class FederatedSearchService {
           buildOwnerSearchRequest(query, request),
           rpcOptions,
         );
-    // Older peers may treat mentions or filter tokens as text. Never admit an out-of-scope hit.
+    // The owner search above already applied the thread filter to live state,
+    // which these rows do not fully carry.
     const parsed = parseThreadSearchFilterQuery(query);
-    const effectiveFilter = mergeFederatedThreadFilters(request.threadFilter, parsed.threadFilter);
     const phrases = searchPhrases(parsed.query);
     const scopedThreads = ownerResponse.threads.filter((thread) =>
-      matchesThreadSearchProjects(thread, parsed.projects)
-      && (!effectiveFilter || summaryMatchesThreadFilter(thread, effectiveFilter)),
+      matchesThreadSearchProjects(thread, parsed.projects),
     );
     return {
       results: scopedThreads.map((thread) => ({
@@ -241,10 +245,12 @@ export class FederatedSearchService {
       throw new Error("Upgrade this PwrAgent peer and its gateways: bounded federated search is required.");
     }
     // Older peers may treat mentions or filter tokens as text. Never admit an out-of-scope hit.
+    // A capable owner already filtered on live state, such as pending requests,
+    // that its rows do not carry. Judging those rows again would drop true matches.
     const phrases = searchPhrases(parsed.query);
     const scopedThreads = ownerResponse.threads.filter((thread) =>
       matchesThreadSearchProjects(thread, parsed.projects)
-      && (!effectiveFilter || summaryMatchesThreadFilter(thread, effectiveFilter)),
+      && (!needsLocalFilter || summaryMatchesThreadFilter(thread, effectiveFilter!)),
     );
     return {
       results: scopedThreads.map((thread) => ({
@@ -345,6 +351,7 @@ export async function searchFederatedThreadsOnOwner(
   backendOperations: Pick<FederationBackendOperations, "listThreads">,
   request: FederationThreadSearchRequest,
   rpcOptions?: FederationRpcRequestOptions,
+  readFilterFacts?: NavigationFilterFactsReader,
 ): Promise<FederationThreadSearchResponse> {
   const limit = searchLimit(request.limit);
   const parsed = parseThreadSearchFilterQuery(request.query);
@@ -357,15 +364,24 @@ export async function searchFederatedThreadsOnOwner(
   );
   const phrases = searchPhrases(query);
   const exact = phrases.length === 1 && looksLikeExactThreadId(phrases[0]!);
-  const matches = [];
+  const textMatches: Array<{ thread: AppServerThreadSummary; score: number }> = [];
   for (const thread of threads) {
     if (!matchesThreadSearchProjects(thread, projects)) continue;
-    if (effectiveFilter && !summaryMatchesThreadFilter(thread, effectiveFilter)) continue;
     if (exact && thread.id.toLowerCase() !== phrases[0]) continue;
     const score = scoreThread(thread, phrases);
     if (exact || !phrases.length || score > 0 || phrases.some((phrase) => thread.id.toLowerCase().includes(phrase))) {
-      matches.push({ thread, score });
+      textMatches.push({ thread, score });
     }
+  }
+  let matches = textMatches;
+  if (effectiveFilter) {
+    const facts = await readFilterFacts?.(textMatches.map(({ thread }) => thread), rpcOptions?.signal);
+    matches = textMatches.flatMap(({ thread, score }) => {
+      const known = facts?.get(buildThreadIdentityKey(thread.source, thread.id));
+      if (!threadPassesNavigationFilter(thread, effectiveFilter, known)) return [];
+      // v1.6.34 to v1.6.40 viewers judge each returned row again by these fields.
+      return [{ thread: known ? { ...thread, ...navigationFilterResultFields(known.row) } : thread, score }];
+    });
   }
   matches.sort((left, right) =>
     right.score - left.score

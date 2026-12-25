@@ -10,6 +10,7 @@ import { once } from "node:events";
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
 import { join } from "node:path";
+import fc from "fast-check";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { FederationRpcEndpoint } from "@pwragent/federation/federation-rpc";
 import * as navigation from "../app-server/navigation-query-source";
@@ -102,7 +103,7 @@ it("bounds TCP membership work per lease independently of unrelated declarations
 
 it.each([false, true])("negotiates checkout discovery using the configured gateway grant %s", async granted => {
   const { backend, first } = await network(false, false, granted);
-  expect(first.client.receiveScopes & Pwf3GrantScope.SCOPE_FACTORY_OPERATE).toBe(0n);
+  expect(Boolean(first.client.receiveScopes & Pwf3GrantScope.SCOPE_FACTORY_OPERATE)).toBe(granted);
   expect(Boolean(first.client.peerReceiveScopes & Pwf3GrantScope.SCOPE_FACTORY_OPERATE)).toBe(granted);
   const result = backend.readDesktop({ tag: "checkout.discovery", selector: {} });
   if (granted) await expect(result).resolves.toMatchObject({ items: [{ id: "viewer0" }, { id: "viewer1" }] });
@@ -1873,4 +1874,32 @@ it("ignores a delayed role declaration reply after a direct peer reconnects", as
   expect(installed).toEqual(["contained"]);
   expect(membership).toHaveBeenCalledTimes(2);
   expect(legacy).not.toHaveBeenCalled();
+});
+
+it("reports threadStatus on native PWF3 latest reads from the trailing turn lifecycle", async () => {
+  const { backend, owner } = await network(false);
+  await fc.assert(fc.asyncProperty(
+    fc.constantFrom("in_progress" as const, "completed" as const, "failed" as const, "interrupted" as const, "cancelled" as const, undefined),
+    fc.boolean(),
+    async (trailingStatus, trailingOverlay) => {
+      const turn = trailingStatus ? { id: "latest", status: trailingStatus } : { id: "latest" };
+      owner.entries.splice(0, owner.entries.length,
+        { type: "message", id: "earlier", role: "assistant", text: "done", turn: { id: "earlier", status: "completed" } },
+        { type: "message", id: "user-latest", role: "user", text: "go", turn },
+        { type: "message", id: "msg-latest", role: "assistant", text: "reply", turn },
+        ...(trailingOverlay ? [{ type: "message" as const, id: "note", role: "user" as const, text: "correspondence" }] : []),
+      );
+      const latest = await backend.readThread({ ...thread, limit: trailingOverlay ? 2 : 1 });
+      const expected = trailingStatus === "in_progress" ? "active" : trailingStatus ? "idle" : undefined;
+      expect(latest.threadStatus).toBe(expected);
+      expect(latest.replay.threadStatus).toBe(expected);
+
+      // Paging older history must not report current thread status from an older turn.
+      if (latest.replay.pagination.previousCursor) {
+        const older = await backend.readThread({ ...thread, limit: 1, before: latest.replay.pagination.previousCursor });
+        expect(older.threadStatus).toBeUndefined();
+        expect(older.replay.threadStatus).toBeUndefined();
+      }
+    },
+  ), { numRuns: 24 });
 });

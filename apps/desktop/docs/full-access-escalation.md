@@ -58,3 +58,6 @@ says when to read this document. Relative links were updated for this location.
   `thread.execution.full_access` permission, the operator's `warningPolicy`,
   and a per-contact dismissal. The desktop-local preference is the operator's
   own acknowledgement and must never dismiss a contact's warning.
+  A contact's message to a thread that already has Full Access is checked by
+  the thread's owner when it starts or joins a turn. See
+  [messaging RBAC](../../../docs/messaging-rbac.md).

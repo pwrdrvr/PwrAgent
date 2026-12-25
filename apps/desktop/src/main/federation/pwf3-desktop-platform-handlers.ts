@@ -31,6 +31,7 @@ import type { DesktopOwnerStorage } from "../storage/desktop-overlay-store";
 import { PerKeyAsyncLock } from "../util/per-key-async-lock";
 import { destinationOperation, packDestination } from "./pwf3-destinations";
 import type { FederationMessagingDestinationOperation, FederationMessagingDestinationResult } from "./federation-messaging-tools";
+import { normalizeCanonicalRepositoryKey } from "@pwragent/shared/factory-federation";
 import { isThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
 import { local, page, revision, omitUndefinedFields, type DesktopServices, type PlatformReads, type PlatformWrites } from "./pwf3-desktop-domain-adapter";
 import { runReviewedTodoStart, type ReviewedTodoWorkflow } from "./pwf3-todo-start";
@@ -780,7 +781,9 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
       if (s.projectKey !== "fleet" || s.cursor || s.limit) reject(E.ERR_INVALID_REQUEST);
       const result = await factory.peerItems?.(s.peerQuery, { signal: c.signal, deadlineAt: c.deadlineAt })
         ?? reject(E.ERR_PROFILE_UNSUPPORTED);
-      const requested = new Set(s.peerQuery.repositoryKeys);
+      const requested = new Set(s.peerQuery.repositoryKeys
+        .map(key => normalizeCanonicalRepositoryKey(key))
+        .filter((key): key is string => Boolean(key)));
       if (result.items.some(item => item.peer || !item.repositoryKey || !requested.has(item.repositoryKey))
         || (result.deliveryOwnership && (!s.peerQuery.deliveryOwnership
           || Object.keys(result.deliveryOwnership).some(key => !requested.has(key))))) reject();
@@ -799,6 +802,10 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
       if (s.repositories) {
         if (s.fleet || s.cursor || s.limit || s.projectKey !== "fleet") reject(E.ERR_INVALID_REQUEST);
         const peerPolicies = await factory.peerPolicies({ repositoryKeys: s.repositories }, { signal: c.signal, deadlineAt: c.deadlineAt });
+        const requested = new Set(s.repositories
+          .map(key => normalizeCanonicalRepositoryKey(key))
+          .filter((key): key is string => Boolean(key)));
+        if (peerPolicies.policies.some(entry => !requested.has(entry.repositoryKey))) reject();
         return { items: [], peerPolicies: omitUndefinedFields(peerPolicies) };
       }
       if (!s.fleet) return page((await factory.policies(s.projectKey, c)).map(policy), s);
@@ -875,6 +882,7 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
     operatorQueue: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).reads.operatorQueue(...args),
     researchRecords: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).reads.researchRecords(...args),
     notificationsInbox: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).reads.notificationsInbox(...args),
+    setupProposals: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).reads.setupProposals(...args),
     checkoutStatus: async (s, c) => status(await d.checkout.status(s, c)),
   };
 }
@@ -1587,6 +1595,7 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     operatorRespond: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).writes.operatorRespond(...args),
     researchApply: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).writes.researchApply(...args),
     notificationsChange: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).writes.notificationsChange(...args),
+    setupDecide: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).writes.setupDecide(...args),
     checkoutRequest: (_, i, c) => performCheckout(i, c),
     checkoutExtend: (_, i, c) => performCheckout(i, c),
     checkoutRelease: (_, i, c) => performCheckout(i, c),

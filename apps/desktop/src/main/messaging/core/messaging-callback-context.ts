@@ -9,6 +9,7 @@ import type {
   AppServerTurnInputItem,
   AppServerBackendKind,
   ThreadIdentifier,
+  AppServerThreadMessageOrigin,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { FederatedThreadRef, FederationTarget } from "@pwragent/shared/contracts/federation";
@@ -97,6 +98,7 @@ export interface MessagingCallbackHost {
   readonly signalTurnActivity: (binding: MessagingBindingRecord, activeTurn: MessagingActiveTurnSummary, options?: { force?: boolean; reason?: string; refreshMs?: number; }) => Promise<void>;
   readonly detachBinding: (event: MessagingInboundEvent) => Promise<void>;
   readonly rememberHumanMessagingSource: (binding: MessagingBindingRecord, event: MessagingInboundEvent) => MessagingRequestSource | undefined;
+  readonly contactMessageOrigin: (binding: MessagingBindingRecord, event: MessagingInboundEvent | undefined) => Promise<AppServerThreadMessageOrigin>;
   readonly dismissActiveSkillsWorkflow: (binding: MessagingBindingRecord, event: MessagingInboundEvent, options?: { allowCallbackFallback?: boolean; }) => Promise<boolean>;
   readonly clearActiveBindingSubmodeIntent: (event: MessagingInboundEvent, binding: MessagingBindingRecord) => Promise<void>;
   readonly presentSkillsBrowser: (binding: MessagingBindingRecord, event: MessagingInboundEvent, options?: { pageIndex?: number; query?: string; targetSurface?: MessagingSurfaceRef; }) => Promise<void>;

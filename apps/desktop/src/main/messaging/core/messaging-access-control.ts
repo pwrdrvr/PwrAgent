@@ -596,6 +596,25 @@ export class MessagingAccessControl {
   }
 
   /**
+   * Whether a contact may reply to a Full Access thread, by the same rules as
+   * a reply that starts a turn there. It travels with the message: the
+   * thread's owner checks it when the message joins or starts a turn, because
+   * this machine may have read the thread's access before it changed. This is
+   * no refusal, so it records none.
+   */
+  clearedForFullAccess(event: MessagingInboundEvent, remote: boolean): boolean | Promise<boolean> {
+    const decide = ({ allowThreadResume }: MessagingFullAccessControls) => {
+      if (!allowThreadResume) return false;
+      const resolution = this.resolveActorPermissions(event);
+      if (resolution === null) return this.isAuthorized(event.actor.platformUserId);
+      return resolution.permissions.has("message.reply") && resolution.permissions.has("thread.execution.full_access")
+        && (!remote || resolution.permissions.has("federation.remote_control"));
+    };
+    const controls = this.resolveFullAccessControls();
+    return isPromiseLike(controls) ? controls.then(decide) : decide(controls);
+  }
+
+  /**
    * Federation SCOPE gate. Every other permission answers "what may this actor
    * do"; this one answers "where". Required IN ADDITION to the action's own
    * permission whenever the thread being acted on lives on another instance —
