@@ -1172,10 +1172,13 @@ export function workspacePageError(selector: Infer<Workspace["selector"]>, page:
   const size = page.threads.length + page.directories.length + (page.modelGroups?.length ?? 0);
   if (size > (selector.pageSize ?? 100)) return E.ERR_ITEM_TOO_LARGE;
   if (page.modelGroups?.length && selector.query.kind !== "model-inventory") return E.ERR_SCOPE_DENIED;
-  if (page.unchanged && (size || page.nextCursor || page.revision !== selector.completeBaselineRevision)) return E.ERR_SCOPE_DENIED;
+  // An acknowledgement names the content the viewer already holds. A page's
+  // own revision can be a snapshot ID that is new on every owner read.
+  const content = page.identity?.countsRevision ?? page.revision;
+  if (page.unchanged && (size || page.nextCursor || content !== selector.completeBaselineRevision)) return E.ERR_SCOPE_DENIED;
   const ack = page.rangeUnchanged;
   const range = selector.retainedRange;
-  if (ack && (page.unchanged || size || !range || range.revision !== page.revision || range.ownerEpoch !== page.ownerEpoch
+  if (ack && (page.unchanged || size || !range || range.revision !== content || range.ownerEpoch !== page.ownerEpoch
     || range.start !== ack.start || range.count !== ack.count || (page.rangeStart !== undefined && page.rangeStart !== ack.start))) {
     return E.ERR_SCOPE_DENIED;
   }

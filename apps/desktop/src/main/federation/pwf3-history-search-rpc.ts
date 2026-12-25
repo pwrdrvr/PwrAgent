@@ -37,6 +37,8 @@ export interface HistorySearchRelay {
   local: string;
   resolve(route: CollectionRoute, from: string): Pwf3IpcResult<{
     authorized(): boolean;
+    // Why it stopped being authorized. A moved path is not a refusal.
+    refusal?(): E;
     // Abort synchronously when this reverse path or its policy is retired.
     invalidated: AbortSignal;
   } & ({ owner: HistorySearchOwner } | { next: HistorySearchRpc })>;
@@ -245,6 +247,7 @@ export class HistorySearchRpc {
     let next: HistorySearchRpc | undefined;
     let onward: CollectionRoute | undefined;
     let authorized = () => true;
+    let refusal = (): E => E.ERR_SCOPE_DENIED;
     let invalidated: AbortSignal | undefined;
     if (route) {
       const from = this.session.peer;
@@ -253,6 +256,7 @@ export class HistorySearchRpc {
       if (!resolved.ok) return resolved;
       const binding = resolved.value;
       authorized = () => binding.authorized();
+      refusal = () => binding.refusal?.() ?? E.ERR_SCOPE_DENIED;
       invalidated = binding.invalidated;
       if ("owner" in binding) {
         if (route.target !== relay.local) return failure(E.ERR_SCOPE_DENIED);
@@ -268,7 +272,7 @@ export class HistorySearchRpc {
     const active = invalidated ? AbortSignal.any([signal, invalidated]) : signal;
     const check = () => {
       signal.throwIfAborted();
-      if (invalidated?.aborted || !authorized()) reject(E.ERR_SCOPE_DENIED);
+      if (invalidated?.aborted || !authorized()) reject(refusal());
       const denied = authorizeNative(this.session, "incoming", call.method, call.params);
       if (denied) reject(denied);
     };
@@ -289,7 +293,7 @@ export class HistorySearchRpc {
         const encoded = encodeNativeResponse(call, hit, true, reportDropped);
         if (!encoded.ok) reject(encoded.error.code);
         // Discard a credit-blocked hit before a WINDOW_UPDATE can release it.
-        const retire = () => this.session.abortReply(streamId, E.ERR_SCOPE_DENIED);
+        const retire = () => this.session.abortReply(streamId, refusal());
         invalidated?.addEventListener("abort", retire, { once: true });
         try {
           await this.session.sendStream({ lane: 2, streamId, flags: 0, frameType: 5, payload: fields(count++, encoded.value) });

@@ -256,8 +256,10 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     if (!remaining) return failure(WireErrorCode.ERR_DEADLINE_EXCEEDED);
     const forwarded = mask & next.peerReceiveScopes;
     const result = await send(next, remaining, { target, path: [...path, routing.local], effectiveScopeMask: forwarded });
-    return stillAuthorized() && (next.peerReceiveScopes & forwarded) === forwarded && byPeer.get(hop) === next && routing.next(target) === hop
-      && host.full(hop) && host.full(target) && !routing.revoked(hop) ? result : reject();
+    if (!stillAuthorized() || !host.full(hop) || !host.full(target) || routing.revoked(hop)) return reject();
+    // The onward link was replaced or the target moved to another path.
+    if (next.signal.aborted || byPeer.get(hop) !== next || routing.next(target) !== hop) return failure(WireErrorCode.ERR_PEER_DISCONNECTED);
+    return (next.peerReceiveScopes & forwarded) === forwarded ? result : reject();
   }
 
   const relay = (session: Session, started: number): RelayRead => (route, budget, request, signal, page) =>
@@ -798,12 +800,20 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       if (!routing || !session) return;
       const { navigation } = get(session);
       const route = { target: peer, path: [routing.local] };
-      const allowed = () => host.full(hop) && host.full(peer) && !routing.revoked(hop) && !routing.revoked(peer)
-        && routing.next(peer) === hop && byPeer.get(hop) === session;
+      const trusted = () => host.full(hop) && host.full(peer) && !routing.revoked(hop) && !routing.revoked(peer);
+      const allowed = () => trusted() && routing.next(peer) === hop && byPeer.get(hop) === session;
+      // Losing the link is retryable, whether to its replacement or to a
+      // better path. Only lost authority is a refusal.
+      const lost = () => {
+        if (!trusted()) return failure(WireErrorCode.ERR_SCOPE_DENIED);
+        if (session.signal.aborted) return failure(session.closeCode ?? WireErrorCode.ERR_PEER_DISCONNECTED);
+        const current = routing.next(peer);
+        return failure(current && byPeer.has(current) ? WireErrorCode.ERR_PEER_DISCONNECTED : WireErrorCode.ERR_PEER_OFFLINE);
+      };
       async function guarded<T>(read: () => Promise<Pwf3IpcResult<T>>) {
-        if (!allowed()) return failure(WireErrorCode.ERR_SCOPE_DENIED);
+        if (!allowed()) return lost();
         const result = await read();
-        return allowed() ? result : failure(WireErrorCode.ERR_SCOPE_DENIED);
+        return allowed() ? result : lost();
       }
       return {
         describe: (request: Parameters<typeof navigation.describe>[0], budget: number, signal: AbortSignal) =>

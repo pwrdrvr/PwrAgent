@@ -188,19 +188,20 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     const connections = new Map<string, Parameters<Host["connected"]>[0]>();
     const receiveEnvelope = vi.fn((_envelope: FederationProtocolEnvelope): void => legacy());
     const inheritedOrigin = vi.fn((_actor: string, _via: string): string | undefined => undefined);
+    const untrusted = new Set<string>();
     const engine = bindDesktopEngine(policy, carrier, {
       routedThreadsVersion: () => ownerThreadsVersion ?? carrier.profiles.get(2),
       desktop, inheritedOrigin, originRoot: join(root, local), directory: () => [], resourceCheckoutProtocol: () => undefined,
       full: () => true, capabilities: () => caps, permissions: () => permissions,
       ...(peerAdmin && { allowPeerAdmin: () => true }),
-      routing: { local, next: peer => routes.get(peer), revoked: () => false,
+      routing: { local, next: peer => routes.get(peer), revoked: peer => untrusted.has(peer),
         source: (peer, via) => routes.get(peer) === via ? sourceCapabilities.get(peer) ?? caps : undefined },
       callbacks: () => ({ onEnvelope: receiveEnvelope }), connected(connection) { connections.set(connection.peerId, connection); }, disconnected() {},
       todos: async () => [], dependencies: async () => [],
       services: () => services, pty: () => pty, output: vi.fn(),
     });
     close.push(() => engine.dispose());
-    return { identity, pem, engine, inheritedOrigin, connections, receiveEnvelope, pty: pty!, writers, ack, services, threadExists, screen, desktop, carrier, routes, sourceCapabilities, permissions, listeners, caps, entries, turnViewers, turnStore, reads };
+    return { identity, pem, engine, inheritedOrigin, connections, receiveEnvelope, pty: pty!, writers, ack, services, threadExists, screen, desktop, carrier, routes, sourceCapabilities, permissions, listeners, caps, entries, turnViewers, turnStore, reads, untrust: (peer: string) => { untrusted.add(peer); } };
   }
 
   type Node = ReturnType<typeof node>;
@@ -292,12 +293,13 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     viewer.routes.set("owner", "gateway");
     owner.routes.set("viewer", "gateway");
   }
-  async function alternate(id: string) {
+  async function alternate(id: string, from = viewer) {
     const relay = gateway?.identity.id === id ? gateway : node(id);
     const last = await link(relay, owner);
-    const first = await link(viewer, relay);
+    const first = await link(from, relay);
     function select() {
-      viewer.routes.set("owner", id);
+      from.routes.set("owner", id);
+      if (from !== viewer) relay.routes.set("viewer", from.identity.id);
       owner.routes.set("viewer", id);
     }
     return { first, last, relay, select };
@@ -307,7 +309,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     localInstanceId: "viewer", remoteInstanceId: "owner", sendEnvelope: legacy,
   }), async response => response);
   resetPwf3Telemetry();
-  return { db, alternate, reconnect: () => link(viewer, gateway ?? owner), backend: openBackend(), openBackend, viewer, gateway, client: native()!, root, first, last, owner, methods, received, submitTurn, renameThread, legacy };
+  return { db, alternate, reconnect: () => link(viewer, gateway ?? owner), relinkOwner: () => link(gateway ?? viewer, owner), backend: openBackend(), openBackend, viewer, gateway, client: native()!, root, first, last, owner, methods, received, submitTurn, renameThread, legacy };
 }
 
 type Graph = Awaited<ReturnType<typeof network>>;

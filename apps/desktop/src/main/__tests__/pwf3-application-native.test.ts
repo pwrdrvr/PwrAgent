@@ -161,7 +161,7 @@ async function network(routed: boolean, index: SearchIndex = async function* () 
     const { client } = await link(viewer, other);
     return { app: other.app, client };
   }
-  return { app: viewer.app, viewer, unrelated, owner, gateway, inbound: last.server, last, first, capture, historySearch, methods, turnActive, turnQueue,
+  return { app: viewer.app, viewer, link, unrelated, owner, gateway, inbound: last.server, last, first, capture, historySearch, methods, turnActive, turnQueue,
     bytes: () => bytes, turns };
 }
 
@@ -541,6 +541,23 @@ it("preserves a retryable disconnect during a relayed history read", async () =>
     error: { code: E.ERR_PEER_DISCONNECTED, retryable: true },
   });
   expect(first.client.signal.aborted).toBe(false);
+});
+
+it("reports a relayed read on a replaced link as a retryable disconnect", async () => {
+  const { app, viewer, gateway, link, turnActive } = await network(true);
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  turnActive.mockImplementationOnce(async () => {
+    started.resolve();
+    await release.promise;
+    return { turnId: "old" };
+  });
+  const pending = app.domain("owner")!.read(active, 3000, signal);
+  await started.promise;
+  await link(viewer, gateway!);
+  release.resolve();
+  expect(await pending).toMatchObject({ ok: false, error: { code: E.ERR_PEER_DISCONNECTED, retryable: true } });
+  expect(await app.domain("owner")!.read(active, 3000, signal)).toMatchObject({ ok: true });
 });
 
 it("does not recheck unrelated subscriptions when other sessions close", async () => {
