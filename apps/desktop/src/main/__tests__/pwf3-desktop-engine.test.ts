@@ -103,7 +103,7 @@ it("bounds TCP membership work per lease independently of unrelated declarations
 
 it.each([false, true])("negotiates checkout discovery using the configured gateway grant %s", async granted => {
   const { backend, first } = await network(false, false, granted);
-  expect(first.client.receiveScopes & Pwf3GrantScope.SCOPE_FACTORY_OPERATE).toBe(0n);
+  expect(Boolean(first.client.receiveScopes & Pwf3GrantScope.SCOPE_FACTORY_OPERATE)).toBe(granted);
   expect(Boolean(first.client.peerReceiveScopes & Pwf3GrantScope.SCOPE_FACTORY_OPERATE)).toBe(granted);
   const result = backend.readDesktop({ tag: "checkout.discovery", selector: {} });
   if (granted) await expect(result).resolves.toMatchObject({ items: [{ id: "viewer0" }, { id: "viewer1" }] });

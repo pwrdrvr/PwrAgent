@@ -149,10 +149,14 @@ const projectWideTags: ReadonlySet<string> = new Set<keyof typeof commands>([
 export function desktopGatewayGrants(migrated: bigint, manage: bigint) {
   const operations = Pwf3GrantScope.SCOPE_THREAD_MANAGE | Pwf3GrantScope.SCOPE_THREAD_OPERATE
     | Pwf3GrantScope.SCOPE_MESSAGING_MANAGE;
-  // Request Factory and Git write access only on an authenticated full-peer migration
-  // that advertised it. Keep the inbound gateway pin unchanged.
-  const requested = migrated & (Pwf3GrantScope.SCOPE_FACTORY_OPERATE | Pwf3GrantScope.SCOPE_GIT_WRITE);
-  return { pinScopes: gatewayOffer | manage | (migrated & operations), requestScopes: gatewayOffer | operations | requested };
+  // Carry migrated Factory authority in both directions on a full-peer link
+  // that advertised it. Keep Git write outbound-only on the gateway pin.
+  const factory = migrated & Pwf3GrantScope.SCOPE_FACTORY_OPERATE;
+  const requested = factory | (migrated & Pwf3GrantScope.SCOPE_GIT_WRITE);
+  return {
+    pinScopes: gatewayOffer | manage | (migrated & operations) | factory,
+    requestScopes: gatewayOffer | operations | requested,
+  };
 }
 
 export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host: DesktopHost) {
@@ -1457,8 +1461,13 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
     // Preparing a command may have crossed a reconnect or a move to a better
     // path, so it leaves on the route that is authorized now.
     dispatch: (request, budget, signal) => (domains() ?? link).dispatch(request, budget, signal),
-    read: <Q extends DomainRead>(query: Q, budget: number, signal: AbortSignal) =>
-      acrossRoutes(link, domains, signal, via => via.read(query, budget, signal)),
+    read: <Q extends DomainRead>(query: Q, budget: number, signal: AbortSignal) => {
+      const startedAt = performance.now();
+      return acrossRoutes(link, domains, signal, via => {
+        const elapsed = Math.max(0, Math.floor(performance.now() - startedAt));
+        return via.read(query, Math.max(0, Math.min(budget, budget - elapsed)), signal);
+      });
+    },
     receipt: (lookup, budget, signal) =>
       acrossRoutes(link, domains, signal, via => via.receipt(lookup, budget, signal)),
   };
@@ -1473,11 +1482,12 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
     describe: (request, budget, signal) => acrossRoutes(reader, readers, signal, via => via.describe(request, budget, signal)),
   };
   const transfers = desktopTransfers(app.resources, peer);
-  const read = async <Q extends DomainRead>(query: Q, signal?: AbortSignal) => {
-    const budget = query.tag === "research.records"
+  const neverAborted = new AbortController().signal;
+  const read = async <Q extends DomainRead>(query: Q, signal?: AbortSignal, budgetMs?: number) => {
+    const budget = budgetMs ?? (query.tag === "research.records"
       && (query.selector.kind === "harnessCheck" || query.selector.kind === "listMathosSwarms") ? 600000
-      : query.tag === "usage.analysis" ? 120000 : query.tag === "git.forge" ? 60000 : 30000;
-    return unwrap(await domain.read(query, budget, signal ?? AbortSignal.timeout(budget)));
+      : query.tag === "usage.analysis" ? 120000 : query.tag === "git.forge" ? 60000 : 30000);
+    return unwrap(await domain.read(query, budget, signal ?? neverAborted));
   };
   function assertAccessSupported(mode: string | undefined) {
     if (mode === "full-access" && threadsVersion < FULL_ACCESS_THREADS_VERSION) {
@@ -2221,8 +2231,14 @@ async function readAction(client: Client, actionId: string) {
     existing: { actionId, expectedRevision: revision([action.id, action.updatedAt, action.status]) } };
 }
 
+function fleetBudget(options: Parameters<Backend["readFactoryPeerStatus"]>[1], budget: number) {
+  if (options?.deadlineAt === undefined) return budget;
+  if (!Number.isFinite(options.deadlineAt)) return 0;
+  return Math.max(0, Math.min(budget, Math.ceil(options.deadlineAt - Date.now())));
+}
+
 function fleetSignal(options: Parameters<Backend["readFactoryPeerStatus"]>[1], budget: number) {
-  const deadline = AbortSignal.timeout(Math.max(0, Math.min(budget, (options?.deadlineAt ?? Infinity) - Date.now())));
+  const deadline = AbortSignal.timeout(fleetBudget(options, budget));
   return options?.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
 }
 
@@ -4793,7 +4809,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const [request, options] = args;
     const result = await client.read({ tag: "factory.policies", selector: {
       projectKey: "fleet", fleet: omitUndefinedFields(request),
-    } }, fleetSignal(options, 15000));
+    } }, options?.signal, fleetBudget(options, 15000));
     if (!result.fleetStatus || result.fleetStatus.instanceId !== client.peer) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
     return result.fleetStatus;
   }
@@ -4830,7 +4846,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     if (!client) return super.readFactoryPeerLocalItems(...args);
     const res = await client.read({ tag: "factory.items", selector: {
       projectKey: "fleet", peerQuery: omitUndefinedFields(args[0]),
-    } }, fleetSignal(args[1], 15000));
+    } }, args[1]?.signal, fleetBudget(args[1], 15000));
     return res.peerResult ?? unsupported();
   }
 
@@ -4839,23 +4855,33 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     if (!client) return super.readFactoryPeerPrStates(...args);
     const res = await client.read({ tag: "factory.prStates", selector: {
       projectKey: "fleet", peerQuery: omitUndefinedFields(args[0]),
-    } }, fleetSignal(args[1], 15000));
+    } }, args[1]?.signal, fleetBudget(args[1], 15000));
     return res.peerResult ?? unsupported();
   }
 
-  override async listFactoryPeerProjects(request?: Input<"listFactoryPeerProjects">) {
+  override async listFactoryPeerProjects(...args: Parameters<Backend["listFactoryPeerProjects"]>) {
     const client = this.native();
-    if (!client) return super.listFactoryPeerProjects(request);
-    const result = await client.read({ tag: "factory.projects", selector: { projectSelection: request ?? { includeUntracked: true } } });
+    if (!client) return super.listFactoryPeerProjects(...args);
+    const [request, options] = args;
+    const result = await client.read(
+      { tag: "factory.projects", selector: { projectSelection: request ?? { includeUntracked: true } } },
+      options?.signal,
+      fleetBudget(options, 10000),
+    );
     if (!result.catalog) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
     return result.catalog;
   }
 
-  override async readFactoryPeerPolicies(request: Input<"readFactoryPeerPolicies">) {
+  override async readFactoryPeerPolicies(...args: Parameters<Backend["readFactoryPeerPolicies"]>) {
     const client = this.native();
-    if (!client) return super.readFactoryPeerPolicies(request);
-    const result = await client.read({ tag: "factory.policies", selector: { projectKey: "fleet", repositories: request.repositoryKeys } });
-    if (!result.peerPolicies) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    if (!client) return super.readFactoryPeerPolicies(...args);
+    const [request, options] = args;
+    const result = await client.read(
+      { tag: "factory.policies", selector: { projectKey: "fleet", repositories: request.repositoryKeys } },
+      options?.signal,
+      fleetBudget(options, 10000),
+    );
+    if (!result.peerPolicies || result.peerPolicies.instanceId !== client.peer) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
     return result.peerPolicies;
   }
 
