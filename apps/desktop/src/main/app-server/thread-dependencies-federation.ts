@@ -17,9 +17,14 @@ import type {
 import type { DependencyPrerequisiteNoticeWait } from "@pwragent/shared/contracts/thread-system-messages";
 import {
   THREAD_DEPENDENCIES_FEDERATION_CAPABILITY,
+  THREAD_DEPENDENCY_HOLD_BLOCKERS,
+  THREAD_DEPENDENCY_HOLD_NOTE_MAX_LENGTH,
   THREAD_DEPENDENCY_HOLDS_FEDERATION_CAPABILITY,
+  THREAD_DEPENDENCY_MARK_DONE_NOTE_MAX_LENGTH,
   THREAD_DEPENDENCY_NOTICES_FEDERATION_CAPABILITY,
   THREAD_DEPENDENCY_PROVENANCE_FEDERATION_CAPABILITY,
+  parseThreadDependencyMarkDoneCaller,
+  resolveThreadDependencyMarkDoneIndex,
   threadDependencyCiRunOutcomes,
 } from "@pwragent/shared/contracts/thread-dependencies";
 
@@ -106,10 +111,11 @@ export async function manageRemoteThreadDependencies(
   viewerInstanceId: string | undefined,
   runtime: ThreadDependenciesFederationRuntime,
   provenance: CausalMessagingContext = {},
+  actor?: string,
 ): Promise<ManageThreadDependenciesResponse> {
   const remote = runtime.remoteBackend(target);
   if (!supports(runtime, target) || !remote.manageThreadDependencies) throw new Error(THREAD_DEPENDENCIES_UNSUPPORTED_MESSAGE);
-  const owned = readFederationThreadDependenciesRequest(request);
+  let owned = readFederationThreadDependenciesRequest(request);
   if (!owned) throw new Error("Unknown Continue After action.");
   // Only a create stores its requester; an older owner would drop the
   // contact and run the wait as this peer.
@@ -120,6 +126,51 @@ export async function manageRemoteThreadDependencies(
   // An older owner rejects the action outright; say what to do instead.
   if (owned.action === "hold" && !runtime.remoteTargetSupportsCapability(target, THREAD_DEPENDENCY_HOLDS_FEDERATION_CAPABILITY)) {
     throw new Error(THREAD_DEPENDENCY_HOLDS_UNSUPPORTED_MESSAGE);
+  }
+  // A remote caller omitting conditionIndex resolves against the owner's
+  // active wait using full remote thread identity (viewer instanceId +
+  // backend + threadId) — or operator default for explicit remote operator
+  // calls — before any mutation crosses the wire.
+  if ((owned.action === "mark_done" || owned.action === "hold")
+    && owned.conditionIndex === undefined
+    && actor !== undefined
+    && typeof owned.dependencyId === "string" && owned.dependencyId.trim().length > 0
+    && owned.backend !== undefined
+    && typeof owned.threadId === "string" && owned.threadId.trim().length > 0) {
+    const note = typeof owned.note === "string" ? owned.note.trim() : "";
+    if (owned.action === "hold") {
+      if (!note) throw new Error("note is required: say what this prerequisite is waiting for.");
+      if (note.length > THREAD_DEPENDENCY_HOLD_NOTE_MAX_LENGTH) {
+        throw new Error(`note is at most ${THREAD_DEPENDENCY_HOLD_NOTE_MAX_LENGTH} characters.`);
+      }
+      if (owned.blockedOn !== undefined && !THREAD_DEPENDENCY_HOLD_BLOCKERS.includes(owned.blockedOn)) {
+        throw new Error(`blockedOn must be ${THREAD_DEPENDENCY_HOLD_BLOCKERS.map((value) => `"${value}"`).join(" or ")}.`);
+      }
+    } else if (note.length > THREAD_DEPENDENCY_MARK_DONE_NOTE_MAX_LENGTH) {
+      throw new Error(`note is at most ${THREAD_DEPENDENCY_MARK_DONE_NOTE_MAX_LENGTH} characters.`);
+    }
+    const remoteViewerInstanceId = viewerInstanceId?.trim();
+    const caller = actor === "operator"
+      ? { kind: "operator" as const }
+      : remoteViewerInstanceId
+        ? parseThreadDependencyMarkDoneCaller(actor, remoteViewerInstanceId)
+        : { kind: "peer" as const };
+    const listed = await remote.manageThreadDependencies({
+      action: "list",
+      backend: owned.backend,
+      threadId: owned.threadId.trim(),
+      includeHistory: false,
+      brief: true,
+    });
+    const targetWait = listed.dependencies.find((item) => item.id === owned!.dependencyId);
+    if (!targetWait || (targetWait.status !== "waiting" && targetWait.status !== "ready")) {
+      throw new Error(owned.action === "hold"
+        ? "This wait is no longer active. The hold was not recorded."
+        : "This wait is no longer active. The report was not recorded.");
+    }
+    const selected = resolveThreadDependencyMarkDoneIndex(targetWait, undefined, { action: owned.action, caller });
+    if (!selected.ok) throw new Error(selected.message);
+    owned = { ...owned, conditionIndex: selected.index };
   }
   return qualifyPeerDependentOwners(
     await remote.manageThreadDependencies(causal ? { ...owned, provenance } : owned), target, viewerInstanceId);

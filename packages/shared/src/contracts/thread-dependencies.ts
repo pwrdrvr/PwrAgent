@@ -1,6 +1,6 @@
 import { graphemePrefix } from "../text-graphemes";
 import type { FederationCapability, FederationTarget } from "./federation";
-import { isAppServerBackendKind } from "./navigation";
+import { isAppServerBackendKind, parseThreadIdentityKey } from "./navigation";
 import type { AppServerBackendKind, AppServerThreadTurnMetadata } from "./normalized-app-server";
 
 export const THREAD_DEPENDENCIES_CHANNEL = "thread:dependencies";
@@ -628,13 +628,198 @@ export function threadDependencyOperatorHeldIndexes(
   });
 }
 
+export type ThreadDependencyMarkDoneCaller =
+  | { kind: "operator" }
+  | { kind: "thread"; backend: AppServerBackendKind; threadId: string; instanceId?: string }
+  | { kind: "peer"; instanceId?: string }
+  | { kind: "agent" };
+
+export type ThreadDependencyMarkDoneSelection =
+  | { ok: true; index: number }
+  | { ok: false; reason: "none_open" | "already_satisfied" | "ambiguous"; message: string };
+
+/**
+ * Parses an actor string (`"operator"`, `"agent:<backend>:<threadId>"`,
+ * `"peer:<instanceId>"`, `"peer"`) into a caller identity for `mark_done` and
+ * `hold` condition resolution. Passing `instanceId` qualifies an agent thread
+ * to its remote owning instance for local/remote identity parity.
+ */
+export function parseThreadDependencyMarkDoneCaller(
+  actor = "operator",
+  instanceId?: string,
+): ThreadDependencyMarkDoneCaller {
+  if (actor === "operator") return { kind: "operator" };
+  if (actor.startsWith("agent:")) {
+    if (instanceId !== undefined && !instanceId.trim()) return { kind: "peer" };
+    const parsed = parseThreadIdentityKey(actor.slice("agent:".length));
+    if (parsed && parsed.threadId.trim().length > 0) {
+      const remoteInstanceId = instanceId?.trim();
+      return {
+        kind: "thread",
+        backend: parsed.backend,
+        threadId: parsed.threadId,
+        ...(remoteInstanceId ? { instanceId: remoteInstanceId } : {}),
+      };
+    }
+    return { kind: "agent" };
+  }
+  if (actor === "peer") return { kind: "peer" };
+  if (actor.startsWith("peer:")) {
+    const peerId = actor.slice("peer:".length).trim();
+    return peerId ? { kind: "peer", instanceId: peerId } : { kind: "peer" };
+  }
+  return { kind: "agent" };
+}
+
+function conditionMatchesCallerThread(
+  condition: ThreadDependencyCondition,
+  caller: Extract<ThreadDependencyMarkDoneCaller, { kind: "thread" }>,
+): boolean {
+  if (!isThreadDependencyThreadCondition(condition)) return false;
+  if (condition.backend !== caller.backend || condition.threadId !== caller.threadId) return false;
+  if (caller.instanceId !== undefined) {
+    return condition.target?.scope === "remote" && condition.target.instanceId === caller.instanceId;
+  }
+  return condition.target === undefined;
+}
+
+function formatMarkDoneCaller(caller: ThreadDependencyMarkDoneCaller): string {
+  if (caller.kind === "thread") {
+    return `${caller.backend}:${caller.threadId}${caller.instanceId ? ` on ${caller.instanceId}` : ""}`;
+  }
+  if (caller.kind === "peer") {
+    return caller.instanceId ? `peer ${caller.instanceId}` : "a remote peer";
+  }
+  return caller.kind;
+}
+
+function formatOpenMarkedDoneChoices(
+  dependency: Pick<ThreadDependency, "conditions">,
+  indexes: readonly number[],
+): string {
+  return indexes.map((index) => {
+    const condition = dependency.conditions[index]!;
+    const label = condition.subject !== undefined
+      ? JSON.stringify(condition.subject)
+      : `${condition.backend}:${condition.threadId}${condition.target ? ` on ${condition.target.instanceId}` : ""}`;
+    return `${index} (${label})`;
+  }).join(", ");
+}
+
+/**
+ * Resolves which open `marked_done` prerequisite a `mark_done` or `hold` call
+ * targets. Explicit indexes and operator/single-condition defaults preserve
+ * existing behavior; on multi-condition waits, an omitted index from a non-
+ * operator caller resolves only to its unique matching condition by full
+ * thread identity, or returns an actionable ambiguity error with no mutation.
+ */
+export function resolveThreadDependencyMarkDoneIndex(
+  dependency: Pick<ThreadDependency, "conditions" | "evidence">,
+  requested?: number,
+  options: {
+    action?: "mark_done" | "hold";
+    actor?: string;
+    caller?: ThreadDependencyMarkDoneCaller;
+  } = {},
+): ThreadDependencyMarkDoneSelection {
+  const action = options.action ?? "mark_done";
+  const verb = action === "hold" ? "hold" : "mark done";
+  const noneOpen: ThreadDependencyMarkDoneSelection = {
+    ok: false,
+    reason: "none_open",
+    message: `This wait has no prerequisite left to ${verb}.`,
+  };
+  if (requested !== undefined) {
+    const condition = dependency.conditions[requested];
+    if (condition?.when !== "marked_done") return noneOpen;
+    const key = JSON.stringify(condition);
+    const entry = dependency.evidence.find((candidate) => JSON.stringify(candidate.condition) === key);
+    return entry?.state !== "satisfied" ? { ok: true, index: requested } : noneOpen;
+  }
+
+  const byCondition = new Map<string, ThreadDependencyEvidence>();
+  for (const entry of dependency.evidence) {
+    const key = JSON.stringify(entry.condition);
+    if (!byCondition.has(key)) byCondition.set(key, entry);
+  }
+  const isOpen = (index: number) => {
+    const condition = dependency.conditions[index];
+    return condition?.when === "marked_done" && byCondition.get(JSON.stringify(condition))?.state !== "satisfied";
+  };
+
+  const markedDoneIndexes: number[] = [];
+  const openIndexes: number[] = [];
+  for (let index = 0; index < dependency.conditions.length; index++) {
+    if (dependency.conditions[index]?.when !== "marked_done") continue;
+    markedDoneIndexes.push(index);
+    if (isOpen(index)) openIndexes.push(index);
+  }
+  if (openIndexes.length === 0) return noneOpen;
+  const openSet = new Set(openIndexes);
+
+  const caller = options.caller ?? parseThreadDependencyMarkDoneCaller(options.actor ?? "operator");
+  if (caller.kind === "operator") {
+    return { ok: true, index: openIndexes[0]! };
+  }
+
+  if (markedDoneIndexes.length === 1) {
+    const onlyIndex = markedDoneIndexes[0]!;
+    if (caller.kind === "thread" && dependency.conditions.length > 1) {
+      const matchesMarkedDone = conditionMatchesCallerThread(dependency.conditions[onlyIndex]!, caller);
+      const matchesOtherCondition = dependency.conditions.some((condition, index) =>
+        index !== onlyIndex && conditionMatchesCallerThread(condition, caller));
+      if (!matchesMarkedDone && matchesOtherCondition) {
+        return {
+          ok: false,
+          reason: "ambiguous",
+          message: `Caller ${formatMarkDoneCaller(caller)} is not the marked_done prerequisite on this wait. Pass conditionIndex explicitly to ${verb} another prerequisite (open: ${formatOpenMarkedDoneChoices(dependency, openIndexes)}).`,
+        };
+      }
+    }
+    return { ok: true, index: onlyIndex };
+  }
+
+  if (caller.kind !== "thread") {
+    return {
+      ok: false,
+      reason: "ambiguous",
+      message: `This wait has multiple marked_done prerequisites and ${formatMarkDoneCaller(caller)} did not supply conditionIndex. Pass conditionIndex explicitly (open: ${formatOpenMarkedDoneChoices(dependency, openIndexes)}).`,
+    };
+  }
+
+  const matchingAll = markedDoneIndexes.filter((index) =>
+    conditionMatchesCallerThread(dependency.conditions[index]!, caller));
+  if (matchingAll.length === 0) {
+    return {
+      ok: false,
+      reason: "ambiguous",
+      message: `This wait has multiple marked_done prerequisites and none match ${formatMarkDoneCaller(caller)}. Pass conditionIndex explicitly (open: ${formatOpenMarkedDoneChoices(dependency, openIndexes)}).`,
+    };
+  }
+  if (matchingAll.length > 1) {
+    const matchingOpen = matchingAll.filter((index) => openSet.has(index));
+    return {
+      ok: false,
+      reason: "ambiguous",
+      message: `Multiple marked_done prerequisites match ${formatMarkDoneCaller(caller)} (conditionIndex ${matchingAll.join(", ")}). Pass conditionIndex explicitly (open: ${formatOpenMarkedDoneChoices(dependency, matchingOpen.length ? matchingOpen : openIndexes)}).`,
+    };
+  }
+
+  const matchedIndex = matchingAll[0]!;
+  if (!openSet.has(matchedIndex)) {
+    return {
+      ok: false,
+      reason: "already_satisfied",
+      message: `Prerequisite at conditionIndex ${matchedIndex} for ${formatMarkDoneCaller(caller)} is already marked done; pass conditionIndex explicitly to ${verb} another prerequisite (open: ${formatOpenMarkedDoneChoices(dependency, openIndexes)}).`,
+    };
+  }
+  return { ok: true, index: matchedIndex };
+}
+
 /** The first `marked_done` prerequisite still open, or the requested one. */
 export function threadDependencyMarkDoneIndex(dependency: Pick<ThreadDependency, "conditions" | "evidence">, requested?: number): number | undefined {
-  const open = (index: number) => dependency.conditions[index]?.when === "marked_done"
-    && dependency.evidence.find((entry) => JSON.stringify(entry.condition) === JSON.stringify(dependency.conditions[index]))?.state !== "satisfied";
-  if (requested !== undefined) return open(requested) ? requested : undefined;
-  const index = dependency.conditions.findIndex((_, candidate) => open(candidate));
-  return index >= 0 ? index : undefined;
+  const resolved = resolveThreadDependencyMarkDoneIndex(dependency, requested, { caller: { kind: "operator" } });
+  return resolved.ok ? resolved.index : undefined;
 }
 
 /**
