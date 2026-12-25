@@ -12,7 +12,7 @@ import {
 } from "@pwragent/shared/contracts/navigation";
 import { expandOwnerPage, hasNavigationPageRows, inheritRangePage, NavigationBaselineCache, ownerPageKey } from "./federation-navigation-page-deltas";
 
-type Baseline = { page: NavigationQueryPage; token?: string; codecBytes?: number };
+type Baseline = { page: NavigationQueryPage; token?: string; codecBytes?: number; rowBytes?: number[] };
 type Load = (request: FederationNavigationPageRequest) => Promise<FederationNavigationPageResult>;
 /** One continuation of the last walk from a head read, as its own request asked for it. */
 type RangeStep = { offset: number; pageSize: number };
@@ -21,7 +21,7 @@ type RangeChain = { steps: RangeStep[]; followed: boolean };
 type Continuation = { start: number; head: string; depth: number };
 type RangeOffer = { step: RangeStep; prior: Baseline };
 /** A page from one head read's range reply, for that read's walk only. */
-type BatchedPage = { bytes: Uint8Array; token?: string; batchedAt: number; walk: string; round: number; failures: number };
+type BatchedPage = { bytes: Uint8Array; current?: () => boolean; batchedAt: number; walk: string; round: number; failures: number };
 
 /** A renderer follows a head page's cursors at once. Never serve a batched page much later. */
 const RANGE_PAGE_TTL_MS = 5_000;
@@ -88,7 +88,8 @@ export class RemoteNavigationPageBaselines {
     // A clock that moved back proves nothing about the page's age.
     const age = held ? Date.now() - held.batchedAt : -1;
     const batched = held && negotiated && range && held.walk === head && this.rounds.get(held.walk) === held.round
-      && held.failures === this.failures && age >= 0 && age < RANGE_PAGE_TTL_MS ? held : undefined;
+      && held.failures === this.failures && age >= 0 && age < RANGE_PAGE_TTL_MS
+      && (!held.current || held.current()) ? held : undefined;
     // Each head read starts a round. Only its own range reply answers the cursors that follow it.
     const round = !request.cursor && head ? ++this.round : 0;
     if (round) this.rounds.set(head!, round, head!.length + 8);
@@ -114,10 +115,11 @@ export class RemoteNavigationPageBaselines {
       let page: NavigationQueryPage | undefined;
       let token: string | undefined;
       let unchanged = false;
+      let rowBytes: number[] | undefined;
+      let codecBytes: number | undefined;
       let admission: ReturnType<typeof sidebarAdmission> = undefined;
       if (batched) {
-        page = deserialize(batched.bytes) as NavigationQueryPage;
-        token = batched.token;
+        ({ page, token, codecBytes, rowBytes } = deserialize(batched.bytes) as Baseline);
       } else {
         let wire = await load({ ...ownerRequest, completeBaselineRevision: revisionBase?.countsRevision,
           ...(negotiated && prior?.token && prior.page.metadataDependencies ? { reuseOwnerMetadata: true } : {}),
@@ -132,7 +134,7 @@ export class RemoteNavigationPageBaselines {
             throw new Error("Remote navigation returned an invalid owner baseline.");
           }
         } else if (negotiated || !wire?.ownerPagePatch) {
-          page = expandOwnerPage(wire, negotiated ? prior : undefined);
+          page = expandOwnerPage(wire, negotiated ? prior : undefined, offset);
           if (page && offers.length && wire.ownerRangePages?.length) {
             this.batch(peer, ownerRequest, page, wire.ownerRangePages, offers, { walk: head!, round, failures });
           }
@@ -145,6 +147,9 @@ export class RemoteNavigationPageBaselines {
         }
         token = wire.ownerPagePatch?.token;
         unchanged = wire.unchanged === true;
+        admission = sidebarAdmission(page) ?? admission;
+        rowBytes = admission?.lens?.rows;
+        codecBytes = admission && (unchanged ? prior?.codecBytes : admission.bytes);
       }
       if (negotiated && page.nextCursor && !page.complete) {
         const count = pageRows(page);
@@ -172,7 +177,6 @@ export class RemoteNavigationPageBaselines {
           this.ranges.set(continuation.head, { steps, followed: true }, continuation.head.length + steps.length * 24);
         }
       }
-      const codecBytes = admission && (unchanged ? prior?.codecBytes : admission.bytes);
       if (codecBytes !== undefined) recordSidebarAdmission(page, codecBytes);
       if (sequence > pending.accepted) {
         const superseded = pending.accepted !== acceptedAtStart;
@@ -180,7 +184,7 @@ export class RemoteNavigationPageBaselines {
         if (token || (eligible && page.complete && (page.rangeStart ?? 0) === 0 && !page.nextCursor && page.coverage.state === "complete")) {
           // A compact revision acknowledgment can keep the already charged rows.
           if (!unchanged || superseded || !this.entries.get(peer, key, 0)) {
-            const baseline = { page, token, codecBytes };
+            const baseline = { page, token, codecBytes, rowBytes };
             this.recency.delete(key);
             this.entries.delete(peer, key);
             if (this.maxEntries > 0 && this.entries.set(peer, key, serialize(baseline))) {
@@ -236,7 +240,7 @@ export class RemoteNavigationPageBaselines {
       const offer = offers[i];
       if (!offer || previous.complete || !previous.nextCursor) return;
       const owned = inheritRangePage(wire, head);
-      const page = owned && expandOwnerPage(owned, offer.prior);
+      const page = owned && expandOwnerPage(owned, offer.prior, (previous.rangeStart ?? 0) + pageRows(previous));
       const rows = page ? pageRows(page) : 0;
       // A page that does not continue this exact generation ends the batch. Its cursor reads the owner.
       if (!page || page.generation !== head.generation || page.ownerEpoch !== head.ownerEpoch
@@ -244,8 +248,9 @@ export class RemoteNavigationPageBaselines {
         || (page.rangeStart ?? 0) !== (previous.rangeStart ?? 0) + pageRows(previous)
         || rows < 1 || rows > offer.step.pageSize || (!page.complete && !page.nextCursor)) return;
       const exact = ownerPageKey(peer, { ...ownerRequest, cursor: previous.nextCursor, pageSize: offer.step.pageSize });
-      const bytes = serialize(page);
-      this.batched.set(exact, { bytes, token: wire.ownerPagePatch?.token, batchedAt, ...from }, bytes.byteLength + exact.length);
+      const admission = sidebarAdmission(page);
+      const bytes = serialize({ page, token: wire.ownerPagePatch?.token, codecBytes: admission?.bytes, rowBytes: admission?.lens?.rows });
+      this.batched.set(exact, { bytes, current: sidebarAdmission(wire)?.lens?.current, batchedAt, ...from }, bytes.byteLength + exact.length);
       previous = page;
     }
   }

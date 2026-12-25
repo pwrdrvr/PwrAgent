@@ -1,11 +1,11 @@
-import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
+import { responseMap, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import type { PeerDirectoryEntry } from "@pwragent/shared/contracts/pwf3-domain";
 import { navigationIpcFailure } from "../../shared/navigation-ipc-result";
 import { DescribeRpc, type RelayDescribe } from "./pwf3-describe-rpc";
 import type { DescribeRequest } from "../../shared/pwf3-navigation";
 import { describe } from "@pwragent/shared/contracts/pwf3-registry";
 import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
-import { failure } from "@pwragent/federation/pwf3/cbor";
+import { encodeCbor, encodeStreamedCbor, failure } from "@pwragent/federation/pwf3/cbor";
 import { projectCollection } from "../app-server/pwf3-collection-service";
 import { EventStream } from "@pwragent/federation/pwf3-navigation/events";
 import { CollectionRpc, connectOwnerRead, registeredProjection, type CollectionRoute, type RelayRead, type Read } from "@pwragent/federation/pwf3-navigation/rpc";
@@ -14,7 +14,7 @@ import { peerRow, readDelta, readPeer, type PeerDirectoryPublisher } from "@pwra
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import type { Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import { acceptsPeerDirDelta, type DirectorySnapshot } from "@pwragent/owner-core/pwf3-peer-dir-delta";
-import { Pwf3PeerRole, Pwf3ProfileId as Profile, Pwf3CollectionId as Id, WireErrorCode, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3PeerRole, Pwf3ProfileId as Profile, Pwf3CollectionId as Id, WireErrorCode, type CollectionRead, type CollectionResponse } from "@pwragent/shared/contracts/pwf3";
 import type { LiveCollections } from "../app-server/pwf3-live-collections";
 import type { NavigationQueryPool } from "../app-server/navigation-query-pool";
 import { NavigationQueryError } from "../app-server/navigation-query-store";
@@ -248,6 +248,37 @@ export class Pwf3NavigationBridge {
     return this.rpc.handle(this.session, frame, signal, this.serve(this.session.peer), relay);
   }
 
+  // The registered lens head has one admitted, immutable projection. Only
+  // cursors minted during this walk can select the next window. Check live
+  // authority throughout and again after the pool releases the operation.
+  private lensRange(request: CollectionRead, head: CollectionResponse, owner: LiveCollections,
+    read: (request: CollectionRead) => ReturnType<NavigationQueryPool["readCollection"]>, signal: AbortSignal) {
+    if (!request.known_range || head.kind === "Unchanged" || !head.next_cursor) return head;
+    const pages: CollectionResponse[] = [];
+    let cursor: Uint8Array | undefined = head.next_cursor;
+    // RPC_OK map/key, key 11 and a short array header. Charge each child
+    // once at its final nesting depth, never encode a growing prefix.
+    let remaining = 256 * 1024 - 4 - encodeCbor(responseMap(head)).length;
+    for (const { page_limit, baseline_token, range_rev } of request.known_range) {
+      if (!cursor || remaining <= 0) break;
+      signal.throwIfAborted();
+      owner.authorizeRead(Id.THREAD_LIST);
+      const next = read({ collection_id: Id.THREAD_LIST, scope_params: request.scope_params, cursor, page_limit,
+        known_baseline: { baseline_token, range_rev } });
+      if (!next.ok || next.value.kind === "Unchanged") break;
+      const { metadata: _shared, ...page } = next.value;
+      try {
+        remaining -= encodeStreamedCbor(responseMap(page), remaining, 3).length;
+      } catch (error) {
+        if (error instanceof RangeError) break;
+        throw error;
+      }
+      pages.push(page);
+      cursor = page.next_cursor;
+    }
+    return pages.length ? { ...head, range_pages: pages } : head;
+  }
+
   serve(peer: string | undefined, owner?: LiveCollections): Read {
     return async (request, abort, page) => {
       if (!peer) throw new Error("Unauthenticated navigation");
@@ -270,7 +301,16 @@ export class Pwf3NavigationBridge {
           let encodedPage: Uint8Array | undefined;
           const binding = connectOwnerRead(request)
             ? JSON.stringify([peer, Buffer.from(this.session.sessionBindingId!).toString("hex")]) : peer;
-          const result = this.pool.readCollection(request, sources, binding, bytes => { encodedPage = bytes; });
+          const authority = owner ?? this.owner;
+          const projection = request.collection_id === Id.THREAD_LIST && request.scope_params instanceof Map
+            && request.scope_params.get(1) === "lens" ? authority.selectionScope().projection : undefined;
+          const result = this.pool.readCollection(request, sources, binding, bytes => { encodedPage = bytes; }, projection);
+          if (result.ok && request.known_range) {
+            const value = this.lensRange(request, result.value, authority,
+              next => this.pool.readCollection(next, sources, binding, undefined, projection), admitted);
+            // A pre-encoded single page cannot represent the appended range.
+            if (value.range_pages) return { result: { ok: true as const, value } };
+          }
           return { result, encodedPage };
         });
         if (directory && this.binding) {

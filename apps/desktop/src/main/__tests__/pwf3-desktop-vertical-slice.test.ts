@@ -36,6 +36,7 @@ import { disposeDesktopAppServerService, initializeDesktopAppServerService } fro
 import { disposeDesktopFederationRuntime, initializeDesktopFederationRuntime } from "../federation/federation-runtime";
 import { ownerNavigationTransport } from "../shell/ipc/navigation-reads";
 import { navigationBridgeReads } from "../../shared/navigation-ipc-result";
+import { RemoteNavigationPageBaselines } from "../federation/remote-navigation-page-baselines";
 import { Pwf3DesktopNavigation } from "../federation/pwf3-desktop-navigation";
 import { ProductionPolicy } from "../federation/pwf3-production-policy";
 import { resetPwf3Telemetry, snapshotPwf3Telemetry } from "../federation/pwf3-telemetry";
@@ -361,14 +362,104 @@ it("revalidates an expanded native Inbox in one THREAD_LIST read per edit", asyn
   expect(edited).toMatchObject({ rpcs: 1, rows: 1 });
   expect(edited.bytes).toBeLessThan(4000);
   expect(index).toHaveBeenCalledTimes(1);
+
+  // A previously full last page shrinks, then disappears. The old tail
+  // cannot survive in either the response or the next revalidation.
+  expect(await walk(threads.slice(0, 399))).toMatchObject({ rpcs: 1 });
+  expect(await walk(threads.slice(0, 350))).toMatchObject({ rpcs: 1, rows: 0 });
+  expect(await walk(threads.slice(0, 350))).toMatchObject({ rpcs: 1, rows: 0 });
+  expect(await walk([])).toMatchObject({ rpcs: 1, rows: 0 });
 });
 
-it("keeps a codec-admitted sidebar page across window IPC and viewer expansion without a smaller second read", async () => {
-  const { desktop, target } = await desktopWindow(true);
-  index.mockClear().mockResolvedValue({ directories: [], threads: Array.from({ length: 100 }, (_, i) => ({
+it.each([false, true])("walks only authorized native cursors, even with stale range proofs (gateway %s)", async routed => {
+  const { owner, reader, client } = await topology(routed);
+  const request = { ...list, scope_params: tuple("lens", "full", tuple("inbox")) };
+  const read = (params: CollectionRead) => reader.read(params, 2000, client.signal);
+  const head = await read(request);
+  if (!head.ok || head.value.kind !== "Page" || !head.value.next_cursor) throw new Error("Missing head");
+  const next = await read({ ...request, cursor: head.value.next_cursor });
+  if (!next.ok || next.value.kind !== "Page") throw new Error("Missing continuation");
+  const range = { ...request, known_baseline: head.value, known_range: [{ ...next.value, page_limit: 1 }] };
+  const warm = await read(range);
+  expect(warm).toMatchObject({ ok: true, value: { kind: "RangeUnchanged", range_pages: [{ kind: "RangeUnchanged" }] } });
+  // Even a genuine proof for a different offset cannot choose the page or
+  // suppress its rows. Wrong proofs fall back to the current full window.
+  expect(await read({ ...range, known_range: [{ ...head.value, page_limit: 1 }] })).toMatchObject({
+    ok: true, value: { range_pages: [{ kind: "Page", items: next.value.items }] },
+  });
+  const changed = { directories: [], threads: [
+    { id: "insert", source: "codex", title: "new", updatedAt: 10, inbox: { inInbox: true }, linkedDirectories: [] },
+    { id: "same", source: "codex", title: "codex", updatedAt: 5, inbox: { inInbox: true }, linkedDirectories: [] },
+  ] };
+  index.mockResolvedValue(changed);
+  const fresh = await read(range);
+  if (!fresh.ok) throw new Error(JSON.stringify(fresh.error));
+  expect(fresh).toMatchObject({ ok: true, value: { kind: "Page", range_pages: [{ kind: "Page" }] } });
+  const started = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  index.mockImplementationOnce(async () => {
+    started.resolve();
+    await resume.promise;
+    return changed;
+  });
+  const pending = read(range);
+  await started.promise;
+  owner.grants.splice(0, 1);
+  resume.resolve();
+  expect(await pending).toMatchObject({ ok: false, error: { code: E.ERR_SCOPE_DENIED } });
+});
+
+it("stops before a range overflows the frame and follows the remaining owner cursor", async () => {
+  const { reader } = await topology(false);
+  const cache = new RemoteNavigationPageBaselines();
+  const requests = vi.spyOn(Session.prototype, "request");
+  async function walk(title: string) {
+    requests.mockClear();
+    const threads = Array.from({ length: 300 }, (_, i) => ({
+      id: String(i), source: "codex", title: title.repeat(900), model: "m".repeat(400),
+      updatedAt: 300 - i, linkedDirectories: [], inbox: { inInbox: true },
+    }));
+    index.mockResolvedValue({ directories: [], threads });
+    const seen = [];
+    let cursor: string | undefined;
+    do {
+      const page = await cache.read({
+        ...inboxRequest, federationTarget: { scope: "remote", instanceId: "owner" }, pageSize: 100, cursor,
+      }, request => new Pwf3DesktopNavigation(reader, "owner").page(request), true, true);
+      seen.push(...page.entries.map(({ row }) => [row.id, row.title]));
+      cursor = page.nextCursor;
+    } while (cursor && seen.length < threads.length);
+    expect(seen).toEqual(threads.map(row => [row.id, row.title]));
+    return requests.mock.calls.length;
+  }
+  expect(await walk("a")).toBe(3);
+  // No pair of these full replacements fits the 256 KiB RPC budget.
+  expect(await walk("b")).toBe(3);
+  expect(await walk("b")).toBe(1);
+});
+
+it("retires a batched native continuation when its authenticated link closes", async () => {
+  const { reader, client } = await topology(false);
+  const cache = new RemoteNavigationPageBaselines();
+  const read = (cursor?: string) => cache.read({
+    ...inboxRequest, federationTarget: { scope: "remote", instanceId: "owner" }, pageSize: 1, cursor,
+  }, request => new Pwf3DesktopNavigation(reader, "owner").page(request), true, true);
+  const head = await read();
+  await read(head.nextCursor);
+  const refreshed = await read();
+  expect(refreshed.nextCursor).toBeDefined();
+  client.close();
+  await expect(read(refreshed.nextCursor)).rejects.toThrow();
+});
+
+it.each([false, true])("keeps a codec-admitted sidebar page across window IPC and viewer expansion (deltas %s)", async deltas => {
+  const { desktop, target, runtime } = await desktopWindow(true);
+  Object.assign(runtime, { remoteTargetSupportsCapability: () => deltas });
+  const threads = Array.from({ length: 100 }, (_, i) => ({
     id: String(i).padStart(390, "x"), source: "codex", title: '"'.repeat(1000), model: "m".repeat(400), serviceTier: "s".repeat(180),
     linkedDirectories: [], inbox: { inInbox: true },
-  })) });
+  }));
+  index.mockClear().mockResolvedValue({ directories: [], threads });
   const frames = vi.spyOn(Session.prototype, "send");
   const page = await desktop.getNavigationQueryPage({ ...inboxRequest, federationTarget: target, pageSize: 100 }, "large");
   const replies = frames.mock.calls.map(([frame]) => frame).filter(frame => frame.lane === 2 && frame.frameType === 2);
@@ -386,6 +477,13 @@ it("keeps a codec-admitted sidebar page across window IPC and viewer expansion w
   expect(index).toHaveBeenCalledTimes(2);
   expect(navigationQueryPageBudgetBytes(refreshed)).toBe(navigationQueryPageBudgetBytes(page));
   expect(refreshed.entries).toHaveLength(100);
+  if (deltas) {
+    index.mockResolvedValue({ directories: [], threads: [{ ...threads[0], title: "x".repeat(1000) }, ...threads.slice(1)] });
+    const edit = await desktop.getNavigationQueryPage({ ...inboxRequest, federationTarget: target, pageSize: 100 }, "large");
+    expect(index).toHaveBeenCalledTimes(3);
+    expect(edit.entries.find(entry => entry.row.id === threads[0].id)?.row.title).toBe("x".repeat(1000));
+    expect(navigationQueryPageBudgetBytes(edit)).toBe(navigationQueryPageBudgetBytes(page));
+  }
 });
 
 it.each([false, true])("dispatches window reads through the desktop runtime (gateway %s)", async routed => {
