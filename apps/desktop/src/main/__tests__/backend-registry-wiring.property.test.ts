@@ -30,18 +30,37 @@ const productionSources = readdirSync(sourceRoot, { recursive: true, encoding: "
   .filter((file) => /\.tsx?$/.test(file) && !file.split(path.sep).includes("__tests__") && !/\.test\.tsx?$/.test(file))
   .map((file) => path.join(sourceRoot, file));
 
-function parse(file: string): ts.SourceFile {
-  return ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true);
+const sourceCache = new Map<string, string>();
+
+function readSource(file: string): string {
+  let source = sourceCache.get(file);
+  if (source === undefined) {
+    source = readFileSync(file, "utf8");
+    sourceCache.set(file, source);
+  }
+  return source;
 }
+
+function unicodeEscapePatternFor(text: string): RegExp {
+  const codes = [...new Set(text)].map((char) => char.charCodeAt(0).toString(16));
+  const fixed = codes.map((hex) => hex.padStart(4, "0")).join("|");
+  const braced = codes.join("|");
+  return new RegExp(`\\\\u(?:${fixed}|\\{0*(?:${braced})\\})`, "i");
+}
+
+const registryModulesName = "registryModules";
+const registryModulesUnicodeEscapePattern = unicodeEscapePatternFor(registryModulesName);
 
 /** Identifiers in code only: comments and string literals do not count. */
 function mentionsRegistryModules(file: string, source: string, createSourceFile = ts.createSourceFile): boolean {
-  const name = "registryModules";
   // An identifier can spell any of its characters with a Unicode escape.
-  if (!source.includes(name) && !source.includes("\\u")) return false;
+  if (!source.includes(registryModulesName)
+    && !(source.includes("\\u") && registryModulesUnicodeEscapePattern.test(source))) {
+    return false;
+  }
 
   const visit = (node: ts.Node): true | undefined => {
-    if (ts.isIdentifier(node) && node.text === name) return true;
+    if (ts.isIdentifier(node) && node.text === registryModulesName) return true;
     return ts.forEachChild(node, visit);
   };
   return visit(createSourceFile(file, source, ts.ScriptTarget.Latest)) === true;
@@ -51,7 +70,7 @@ it("keeps the composition root's module accessor out of production code", () => 
   const allowed = path.join(sourceRoot, "app-server", "backend-registry-wiring.ts");
   // Any code mention counts, so an aliased or namespace import is caught too.
   const users = productionSources
-    .filter((file) => file !== allowed && mentionsRegistryModules(file, readFileSync(file, "utf8")))
+    .filter((file) => file !== allowed && mentionsRegistryModules(file, readSource(file)))
     .map((file) => path.relative(sourceRoot, file));
   // Importers call the registry's facade members; only tests reach a module directly.
   expect(users).toEqual([]);
@@ -59,7 +78,7 @@ it("keeps the composition root's module accessor out of production code", () => 
 
 it("skips AST construction when a source cannot contain the module accessor identifier", () => {
   const createSourceFile = vi.fn(ts.createSourceFile);
-  expect(mentionsRegistryModules("unrelated.ts", "export const unrelated = 0;", createSourceFile)).toBe(false);
+  expect(mentionsRegistryModules("unrelated.ts", 'export const unrelated = "\\u2014";', createSourceFile)).toBe(false);
   expect(createSourceFile).not.toHaveBeenCalled();
 });
 
@@ -127,19 +146,120 @@ function constructionTimeReads(file: ts.SourceFile): string[] {
   return reads;
 }
 
+const registryContextSpecifierPattern = /(^|\/)registry-context(\.js)?$/;
+const escapedImportSpecifierPattern =
+  /(?:(?:^|[^\w$])(?:import|from)|\\u[\w${}]*)(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\r\n\u2028\u2029]*)*(?:"[^"\\\r\n]*\\|'[^'\\\r\n]*\\)/;
+
+function parseRegistryContextModule(
+  file: string,
+  source: string,
+  createSourceFile = ts.createSourceFile,
+): ts.SourceFile | undefined {
+  // An import specifier can spell characters with string escapes (\u, \x,
+  // line continuations, or identity escapes), so only skip AST parsing when
+  // neither the literal specifier nor an escaped import string can appear.
+  if (!source.includes("registry-context")
+    && !(source.includes("\\") && escapedImportSpecifierPattern.test(source))) {
+    return undefined;
+  }
+
+  const parsed = createSourceFile(file, source, ts.ScriptTarget.Latest);
+  const importsContext = parsed.statements.some((statement) =>
+    ts.isImportDeclaration(statement)
+    && ts.isStringLiteral(statement.moduleSpecifier)
+    && registryContextSpecifierPattern.test(statement.moduleSpecifier.text));
+  return importsContext ? parsed : undefined;
+}
+
 it("lets no extracted module read its host or store ports while it is constructed", () => {
   const composition = new Set(["registry-context.ts", "backend-registry.ts", "backend-registry-wiring.ts", "backend-registry-construction.ts"]
     .map((file) => path.join(sourceRoot, "app-server", file)));
   // Any module that imports the context, from any folder and in any import form.
-  const modules = productionSources.filter((file) => {
-    if (composition.has(file)) return false;
-    return parse(file).statements.some((statement) =>
-      ts.isImportDeclaration(statement)
-      && ts.isStringLiteral(statement.moduleSpecifier)
-      && /(^|\/)registry-context(\.js)?$/.test(statement.moduleSpecifier.text));
-  });
-  expect(modules.map((file) => path.basename(file))).toEqual(expect.arrayContaining(["forge-tool-bridge.ts", "thread-inspection-tools.ts", "thread-mcp-connections.ts", "managed-review-service.ts", "subagent-monitor-service.ts", "thread-usage-ledger.ts", "thread-archive-coordinator.ts", "thread-workspace-service.ts", "thread-directory-service.ts", "codex-runtime-supervisor.ts"]));
-  const violations = modules.flatMap((file) =>
-    constructionTimeReads(parse(file)).map((read) => `${path.relative(sourceRoot, file)}: ${read}`));
+  const modules: Array<{ file: string; parsed: ts.SourceFile }> = [];
+  for (const file of productionSources) {
+    if (composition.has(file)) continue;
+    const parsed = parseRegistryContextModule(file, readSource(file));
+    if (parsed) modules.push({ file, parsed });
+  }
+  expect(modules.map(({ file }) => path.basename(file))).toEqual(expect.arrayContaining(["forge-tool-bridge.ts", "thread-inspection-tools.ts", "thread-mcp-connections.ts", "managed-review-service.ts", "subagent-monitor-service.ts", "thread-usage-ledger.ts", "thread-archive-coordinator.ts", "thread-workspace-service.ts", "thread-directory-service.ts", "codex-runtime-supervisor.ts"]));
+  const violations = modules.flatMap(({ file, parsed }) =>
+    constructionTimeReads(parsed).map((read) => `${path.relative(sourceRoot, file)}: ${read}`));
   expect(violations).toEqual([]);
+});
+
+it("skips AST construction when a source cannot import registry-context", () => {
+  const createSourceFile = vi.fn(ts.createSourceFile);
+  const source = 'import { x } from "./other";\nconst re = /\\s+/;\nconst text = "a\\nb";';
+  expect(parseRegistryContextModule("unrelated.ts", source, createSourceFile)).toBeUndefined();
+  expect(createSourceFile).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["a relative type import", "fixture.ts", 'import type { RegistryContext } from "./registry-context";', true],
+  ["a .js relative import", "fixture.ts", 'import { foo } from "../app-server/registry-context.js";', true],
+  ["a side-effect import", "fixture.ts", 'import "./registry-context";', true],
+  ["a Unicode-escaped specifier", "fixture.ts", 'import type { RegistryContext } from "./reg\\u0069stry-context";', true],
+  ["a braced Unicode-escaped specifier", "fixture.ts", 'import type { RegistryContext } from "./reg\\u{69}stry-context";', true],
+  ["a hex-escaped specifier", "fixture.ts", 'import type { RegistryContext } from "./reg\\x69stry-context";', true],
+  ["an identity-escaped specifier", "fixture.ts", 'import type { RegistryContext } from "./re\\gistry-context";', true],
+  ["a line-continued specifier", "fixture.ts", 'import type { RegistryContext } from "./registry-\\\ncontext";', true],
+  ["a Unicode-escaped from keyword and specifier", "fixture.ts", 'import type { RegistryContext } \\u0066rom "./reg\\u0069stry-context";', true],
+  ["a Unicode-escaped import keyword and specifier", "fixture.ts", '\\u0069mport "./reg\\u0069stry-context";', true],
+  ["a commented escaped specifier", "fixture.ts", 'import type { RegistryContext } from /* c */ "./reg\\u0069stry-context";', true],
+  ["a comment", "fixture.ts", '// import type { RegistryContext } from "./registry-context";', false],
+  ["a plain string literal", "fixture.ts", 'const target = "./registry-context";', false],
+  ["a suffixed module name", "fixture.ts", 'import { x } from "./registry-context-helper";', false],
+  ["a prefixed module name", "fixture.ts", 'import { x } from "./my-registry-context";', false],
+])("detects registry-context imports in %s", (_description, file, source, expected) => {
+  expect(parseRegistryContextModule(file, source) !== undefined).toBe(expected);
+});
+
+it("catches extracted modules that read host or store ports during construction", () => {
+  const source = [
+    'import type { RegistryContext, RegistryHost } from "./registry-context";',
+    "export class LeakyModule {",
+    "  private readonly eagerStore = this.context.stores;",
+    "  private readonly hostField: RegistryHost<unknown>;",
+    "  constructor(private readonly context: RegistryContext, host: RegistryHost<unknown>) {",
+    "    const { turnState } = context;",
+    '    void context["stores"];',
+    "    this.hostField = host;",
+    "    host();",
+    "    this.hostField();",
+    "    const deferred = () => [context.stores, this.hostField(), turnState];",
+    "    void deferred;",
+    "  }",
+    "  readLater() {",
+    "    return [this.context.stores, this.context.turnState, this.hostField()];",
+    "  }",
+    "}",
+  ].join("\n");
+  const parsed = parseRegistryContextModule("leaky-module.ts", source);
+  expect(parsed).toBeDefined();
+  expect(constructionTimeReads(parsed!)).toEqual([
+    "turnState",
+    'context["stores"]',
+    "host()",
+    "this.hostField()",
+    "this.context.stores",
+  ]);
+});
+
+it("allows extracted modules that read host and store ports only after construction", () => {
+  const source = [
+    'import type { RegistryContext, RegistryHost } from "./registry-context";',
+    "export class CleanModule {",
+    "  private readonly deferred = () => [this.context.stores, this.host()];",
+    "  constructor(private readonly context: RegistryContext, private readonly host: RegistryHost<unknown>) {",
+    "    const callback = () => [context.turnState, host()];",
+    "    void callback;",
+    "  }",
+    "  readLater() {",
+    "    return [this.context.stores, this.context.turnState, this.host(), this.deferred()];",
+    "  }",
+    "}",
+  ].join("\n");
+  const parsed = parseRegistryContextModule("clean-module.ts", source);
+  expect(parsed).toBeDefined();
+  expect(constructionTimeReads(parsed!)).toEqual([]);
 });
