@@ -164,6 +164,23 @@ it("revalidates an expanded 400-row range after one edit in one owner reply, not
   expect({ cold: ranged.cold, pageByPage: pageByPage.edited, ranged: ranged.edited }).toMatchSnapshot();
 });
 
+it("sends only the edited row to each viewer after 17 eight-page walks cross 128 owner keys", async () => {
+  // Two rows per page exercise the same offsets cheaply. Mix both transports on one owner.
+  const o = owner(16);
+  const viewers = Array.from({ length: 17 }, (_, i) => o.connect(`viewer-${i}`, { viewerRange: i % 2 === 0 }));
+  for (const viewer of viewers) {
+    await walk(viewer.read, 16, 2);
+    viewer.clear();
+  }
+  o.rename(11, "edited");
+  const expected = contents(await o.fresh(16, 2));
+  for (const viewer of viewers) {
+    expect(contents(await walk(viewer.read, 16, 2))).toEqual(expected);
+    expect(viewer.traffic.rpcs).toBe(viewer.flags.range ? 1 : 8);
+  }
+  expect(viewers.map(viewer => viewer.traffic.rows)).toEqual(viewers.map(() => 1));
+});
+
 // Bases are per offset, so a row crossing page boundaries is resent once per boundary.
 it("budgets reorder, membership and insertion changes across a retained 400-row range", async () => {
   const changes = {
@@ -625,6 +642,25 @@ function pinnedGroup(size: number) {
   o.publish();
   return o;
 }
+
+it("retains all 64 sidebar pages alongside the independent pin snapshot", async () => {
+  const o = owner(32);
+  const viewer = o.connect();
+  const state: PinnedNavigationReadState = new Map();
+  const views = Array.from({ length: 4 }, (_, i): Read => query =>
+    viewer.read({ ...query, attentionView: { id: `window-${i}`, promoteOnTurnEnd: true } }));
+  for (const title of ["original", "edited", "edited again"]) {
+    o.rename(0, title);
+    viewer.clear();
+    for (const read of views) {
+      const pages = await walk(read, 32, 2);
+      expect(pages.flatMap(page => page.entries.map(entry => entry.row.title))).toEqual(o.threads.map(row => row.title));
+    }
+    if (title !== "original") expect([viewer.traffic.rpcs, viewer.traffic.rows]).toEqual([4, 4]);
+    const pins = await readFederationPinnedSnapshot({ getNavigationQueryPage: viewer.raw }, ["codex:0"], {}, state, true, true);
+    expect(pins.threads[0]!.title).toBe(title);
+  }
+});
 
 it.each([false, true])("revalidates a 304-row pinned group after one edit (range %s)", async (range) => {
   const o = pinnedGroup(304);

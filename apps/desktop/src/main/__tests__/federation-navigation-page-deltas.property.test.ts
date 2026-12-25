@@ -311,6 +311,90 @@ it("drops removed directory slots, including the last row, and preserves fresh c
   expect(viewer.results.at(-1)!.ownerPagePatch?.length).toBe(0);
 });
 
+it("charges an unchanged page only once when its viewer confirms it", async () => {
+  const query = request(1);
+  const page = await fixture(1).fresh(query);
+  // One copy fits the requester budget, two do not.
+  page.entries[0]!.orderKey = "x".repeat(129 * 1024);
+  const encoder = new FederationNavigationPageDeltas();
+  const connection = {};
+  let ownerPageBase = encoder.encode("viewer", connection, query, page).ownerPagePatch!.token;
+  for (let i = 0; i < 2; i++) {
+    const result = encoder.encode("viewer", connection, { ...query, ownerPageBase }, page);
+    expect(result.entries).toHaveLength(0);
+    ownerPageBase = result.ownerPagePatch!.token;
+  }
+});
+
+it("keeps the accepted base when three overlapping reads see the same edit", async () => {
+  const f = fixture(8);
+  const query = request(8);
+  const viewer = f.connect("viewer");
+  const cache = new RemoteNavigationPageBaselines();
+  await cache.read(query, viewer.raw, true);
+  f.threads[2] = { ...f.threads[2]!, title: "first edit" };
+  f.publish();
+  // The last-issued read reaches the owner first. Two older requests still echo the original token.
+  const older = [0, 1].map(() => {
+    const gate = Promise.withResolvers<void>();
+    const read = cache.read(query, async sent => {
+      await gate.promise;
+      return viewer.raw(sent);
+    }, true);
+    return { gate, read };
+  });
+  await cache.read(query, viewer.raw, true);
+  for (const { gate, read } of older) {
+    gate.resolve();
+    await read;
+  }
+  f.threads[5] = { ...f.threads[5]!, title: "second edit" };
+  f.publish();
+  const page = await cache.read(query, viewer.raw, true);
+  expect(page.entries).toEqual((await f.fresh(query)).entries);
+  expect(viewer.results.at(-1)!.entries).toHaveLength(1);
+});
+
+it("drops old offers before a head edit can evict the next live continuation", async () => {
+  const query = request(2);
+  const viewer = fixture(4).connect("source");
+  const page = await viewer.read(query);
+  const continuation = { ...query, cursor: page.nextCursor };
+  const tail = await viewer.read(continuation);
+  // Two pages fit together. Retaining a second copy of the head would displace the tail.
+  page.entries[0]!.orderKey = "x".repeat(100 * 1024);
+  tail.entries[0]!.orderKey = "y".repeat(100 * 1024);
+  const encoder = new FederationNavigationPageDeltas();
+  const connection = {};
+  const headBase = encoder.encode("viewer", connection, query, page).ownerPagePatch!.token;
+  const tailBase = encoder.encode("viewer", connection, continuation, tail).ownerPagePatch!.token;
+  page.entries[1]!.row.title = "edited";
+  expect(encoder.encode("viewer", connection, { ...query, ownerPageBase: headBase }, page).entries).toHaveLength(1);
+  expect(encoder.encode("viewer", connection, { ...continuation, ownerPageBase: tailBase }, tail).entries).toHaveLength(0);
+});
+
+it("evicts a busy requester's own pages first under key and byte pressure", async () => {
+  const query = request(1);
+  const page = await fixture(1).fresh(query);
+  const connection = {};
+  for (const [count, orderBytes] of [[65, 10], [2, 129 * 1024]] as const) {
+    // Two large order keys exceed the requester's 256 KiB even with just one row each.
+    const encoder = new FederationNavigationPageDeltas();
+    const quiet = encoder.encode("quiet", connection, query, page).ownerPagePatch!.token;
+    const entry = { ...page.entries[0]!, orderKey: "x".repeat(orderBytes) };
+    const offers = Array.from({ length: count }, (_, i) => {
+      const continuation = { ...query, cursor: String(i + 1) };
+      const current = { ...page, rangeStart: i + 1, entries: [entry] };
+      const ownerPageBase = encoder.encode("busy", connection, continuation, current).ownerPagePatch!.token;
+      return { request: { ...continuation, ownerPageBase }, current };
+    });
+    // Inspect both without committing the first miss and displacing the second page.
+    expect(encoder.offer("busy", connection, offers[0]!.request, offers[0]!.current).result.entries).toHaveLength(1);
+    expect(encoder.offer("busy", connection, offers[1]!.request, offers[1]!.current).result.entries).toHaveLength(0);
+    expect(encoder.encode("quiet", connection, { ...query, ownerPageBase: quiet }, page).entries).toHaveLength(0);
+  }
+});
+
 it("evicts owner fingerprints across requesters and keeps full baseline offers within the result budget", async () => {
   const f = fixture(32);
   const query = request(8);
@@ -642,6 +726,24 @@ it("restores an empty directory's dependencies only from the matching renderer p
   const replacement = ipc.encode("window", next.windowPagePatch!.token, { ...page, metadataDependencies: changed });
   expect(replacement.metadataDependencies).toEqual(changed);
   expect(replacement.windowPagePatch?.metadataUnchanged).toBeUndefined();
+});
+
+it("distinguishes identical rows with different order keys or directory dependencies", async () => {
+  const f = directoryFixture(1, 16);
+  const query = f.demand.get("directory:/project-0")!;
+  const page = await f.fresh(query);
+  const encoder = new FederationNavigationPageDeltas();
+  const connection = {};
+  const cache = new RemoteNavigationPageBaselines();
+  const read = (current: NavigationQueryPage) => cache.read(query, async sent =>
+    encoder.encode("viewer", connection, sent, current), true);
+  const reordered = { ...page, entries: page.entries.map(entry => ({ ...entry, orderKey: "new-" + entry.orderKey })) };
+  const changed = { ...page, metadataDependencies: { ...page.metadataDependencies!,
+    threadKeys: page.metadataDependencies!.threadKeys.slice(0, -1) } };
+  // A stale token for the original would acknowledge the wrong content on the way back.
+  for (const current of [page, reordered, page, changed, page]) {
+    expect(await read(current)).toEqual(current);
+  }
 });
 
 it("resends directory metadata when membership changes, even outside the visible page", async () => {
