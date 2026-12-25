@@ -1,3 +1,4 @@
+import { recordSidebarAdmission, sidebarAdmission } from "./sidebar-admission";
 import { createHash, randomUUID } from "node:crypto";
 import { navigationQueryKey } from "@pwragent/owner-core/navigation-query-projection";
 import {
@@ -221,27 +222,41 @@ export function hasNavigationPageRows(page: NavigationQueryPage): boolean {
 
 export function expandOwnerPage(
   wire: FederationNavigationPageResult,
-  baseline?: { token?: string; page: NavigationQueryPage },
+  baseline?: { token?: string; page: NavigationQueryPage; codecBytes?: number; rowBytes?: number[] },
+  offset?: number,
 ): NavigationQueryPage | undefined {
   if (!wire || !hasNavigationPageRows(wire)) return undefined;
   // Range pages are read separately, each against its own base.
   const { ownerPagePatch: patch, ownerRangePages: _range, ...page } = wire as FederationNavigationPageResult;
   if (page.protocol !== 2 || page.windowPagePatch || page.windowProjectProof || page.remoteOwner || page.unchanged || page.rangeUnchanged) return undefined;
+  const lens = sidebarAdmission(wire)?.lens;
+  if (lens && offset) page.rangeStart = offset;
   if (!patch) return page;
   if (typeof patch.token !== "string" || !patch.token.length || patch.token.length > 128) return undefined;
   // Only a range reply can resolve inherited fields, before its pages reach here.
   if (patch.inherit !== undefined) return undefined;
-  if (patch.base === undefined) return patch.slots || patch.orderKeys || patch.length !== undefined
-    || patch.metadataUnchanged !== undefined ? undefined : page;
+  if (patch.base === undefined) {
+    if (patch.slots || patch.orderKeys || patch.length !== undefined || patch.metadataUnchanged !== undefined) return undefined;
+    return lens ? admitLens(page, lens.header, lens.rows) : page;
+  }
   if (!baseline || patch.base !== baseline.token || page.ownerEpoch !== baseline.page.ownerEpoch
     || page.queryKey !== baseline.page.queryKey || (page.rangeStart ?? 0) !== (baseline.page.rangeStart ?? 0)) return undefined;
+  // RangeUnchanged omits the Page total_hint. For the identical snapshot
+  // retain the exact prior admission (including its optional fields).
+  if (lens && patch.length === undefined && baseline.rowBytes && baseline.codecBytes
+    && page.generation === baseline.page.generation) {
+    const restored = { ...page, entries: baseline.page.entries };
+    recordSidebarAdmission(restored, baseline.codecBytes, { header: lens.header, rows: baseline.rowBytes });
+    return restored;
+  }
   if (patch.metadataUnchanged !== undefined) {
     if (patch.metadataUnchanged !== true || page.metadataDependencies !== undefined || !baseline.page.metadataDependencies) return undefined;
     page.metadataDependencies = baseline.page.metadataDependencies;
   }
   // Patched entries can be empty. The original page determines their collection type.
-  const kind = collection(baseline.page);
-  if (kind !== collection(page)) return undefined;
+  const kind = lens ? "entries" : collection(baseline.page);
+  if (!lens && kind !== collection(page)) return undefined;
+  if (lens && !baseline.rowBytes) return undefined;
   const prior = baseline.page[kind]!;
   const changed = page[kind]!;
   const length = patch.length ?? prior.length;
@@ -249,6 +264,7 @@ export function expandOwnerPage(
   if (Object.keys(patch.slots ?? {}).some(key => !validPosition(key, length))) return undefined;
   const used = new Set<number>();
   const rows = [];
+  const rowBytes: number[] = [];
   let next = 0;
   for (let i = 0; i < length; i++) {
     const slot = patch.slots && Object.hasOwn(patch.slots, i) ? patch.slots[i] : i;
@@ -256,6 +272,7 @@ export function expandOwnerPage(
     if (slot !== -1) used.add(slot);
     const row = slot === -1 ? changed[next++] : Number.isInteger(slot) && slot >= 0 ? prior[slot] : undefined;
     if (!row) return undefined;
+    if (lens) rowBytes.push(slot === -1 ? lens.rows[next - 1] : baseline.rowBytes![slot]);
     rows.push(row);
   }
   if (next !== changed.length) return undefined;
@@ -264,5 +281,14 @@ export function expandOwnerPage(
     rows[Number(key)] = { ...rows[Number(key)]!, orderKey };
   }
   const expanded = { ...page, [kind]: rows };
+  if (lens) return admitLens(expanded, lens.header, rowBytes);
   return Buffer.byteLength(JSON.stringify(expanded)) <= NAVIGATION_QUERY_MAX_RESULT_BYTES ? expanded : undefined;
+}
+
+function admitLens(page: NavigationQueryPage, header: number, rows: number[]) {
+  // The empty CBOR array in the header gains one byte at 24 items (max 200).
+  const bytes = rows.reduce((total, size) => total + size, header + Number(rows.length >= 24));
+  if (!Number.isSafeInteger(bytes) || bytes > 256 * 1024) return undefined;
+  recordSidebarAdmission(page, bytes, { header, rows });
+  return page;
 }

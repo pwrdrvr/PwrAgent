@@ -2699,6 +2699,7 @@ class DesktopAppServerService {
       && runtime.remoteTargetSupportsCapability(request.federationTarget, "navigation_page_deltas_v1");
     // Checked per read: a revoked or disconnected owner never serves a batched page.
     const range = negotiated
+      && runtime.remoteTargetSupportsCapability(request.federationTarget, "thread_navigation")
       && runtime.remoteTargetSupportsCapability(request.federationTarget, "navigation_range_revalidation_v1");
     return readRemoteNavigationPageWithinBudget({
       request,

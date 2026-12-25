@@ -198,6 +198,8 @@ export type Pwf3IpcResult<T> =
 export type DetCbor = null | boolean | string | number | bigint | Uint8Array
   | readonly DetCbor[] | ReadonlyMap<number, DetCbor>;
 
+export const PWF3_LENS_RANGE_VERSION = 12;
+
 export interface CollectionRead {
   collection_id: Pwf3CollectionId;
   scope_params: DetCbor;
@@ -208,6 +210,8 @@ export interface CollectionRead {
   known_baseline?: { baseline_token: Uint8Array; range_rev: Uint8Array };
   resume_seq?: bigint;
   resume_epoch?: bigint;
+  /** Unanchored full lens head only. No client offsets or cursors. */
+  known_range?: readonly { page_limit: number; baseline_token: Uint8Array; range_rev: Uint8Array }[];
 }
 
 export function unsupportedInventoryScope({ collection_id: id, scope_params }: CollectionRead) {
@@ -230,7 +234,7 @@ interface PageMetadata extends WindowMetadata {
   string_table?: readonly string[];
 }
 
-export type CollectionResponse<T = DetCbor> = {
+export type CollectionPageResult<T = DetCbor> = {
   collection_rev: Uint8Array;
   resume_seq: bigint;
   metadata?: DetCbor;
@@ -241,3 +245,8 @@ export type CollectionResponse<T = DetCbor> = {
   | ({ kind: "Page"; items: readonly T[] } & PageMetadata)
   | ({ kind: "Delta"; ops: readonly DeltaOp<T>[] } & PageMetadata)
 );
+
+export type CollectionResponse<T = DetCbor> = CollectionPageResult<T> & {
+  /** A prefix of the requested continuations, sharing the head's metadata. */
+  range_pages?: readonly CollectionPageResult<T>[];
+};

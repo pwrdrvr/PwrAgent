@@ -547,10 +547,10 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 | Offer | Core features | Profiles | Scope ceiling |
 |---|---|---|---:|
 | Phase 1 desktop (baseline, §6.1.1) | `0x1e9` | `{1:2,2:4,3:1,4:1,5:1,6:1,7:1,8:1,9:1,10:1,11:1,12:1,13:3}` | 8191 |
-| Current desktop | `0x1e9` | `{1:2,2:11,3:1,4:1,5:1,6:1,7:3,8:1,9:1,10:1,11:3,12:1,13:10}` | 8191 |
+| Current desktop | `0x1ed` | `{1:2,2:12,3:1,4:1,5:1,6:1,7:3,8:1,9:1,10:1,11:3,12:1,13:10}` | 8191 |
 | Verified phone | `0x120` | `{1:5,2:1,3:1,13:10}` | 15 |
 
-- *Desktop.* Clear bit 0 when compression is disabled (`0x1e8`). Set bit 9 only while a native QUIC link is available (`0x3e9` with compression).
+- *Desktop.* Clear bit 0 when compression is disabled (`0x1ec`). Set bit 9 only while a native QUIC link is available (`0x3ed` with compression).
 - *Verified phone.* The iPhone and the gateway's phone ingress each make this offer. The gateway includes profile 13 only after it verifies Cloudflare Access (§11.3.2), and the phone omits it while pairing. The device pin grants read (3) or read and send (15).
 - *One protocol.* The phone offer is a subset of the profiles and features above, at the versions listed. It uses the same endpoint, handshake, frames, deterministic CBOR, §6.3 registry, typed errors and intersection rules as a desktop. It is not a separate protocol or method table. With neither `CORE_STREAM_RELAY` nor profiles 10 and 11, it has no Lane 4 stream (§8.8).
 
@@ -796,10 +796,11 @@ CollectionId: u16 =
           1: baseline_token: bstr[16],
           2: range_rev: bstr[32]
         },
-    8?: resume: ReplayCursor         // Last applied collection cursor (§8.5)
+    8?: resume: ReplayCursor,        // Last applied collection cursor (§8.5)
+    9?: known_range: [{1: page_limit, 2: baseline_token, 3: range_rev}] // THREADS_CORE v12
   }
   ```
-- **Response (`CollectionResponse` — 4 Mutually Exclusive Variants, 1-indexed DetCBOR keys `1..10`):**
+- **Response (`CollectionResponse` — 4 Mutually Exclusive Variants, 1-indexed DetCBOR keys `1..11`):**
   1. **`1 = Unchanged`**: `{ 1: 1, 2: collection_rev (bstr[32]), 3: snapshot (ReplayCursor) }` — entire collection matches `known_rev`.
   2. **`2 = RangeUnchanged`**: `{ 1: 2, 2: collection_rev (bstr[32]), 3: snapshot (ReplayCursor), 4: range_rev (bstr[32]), 7?: next_cursor (bstr <= 64 B) }` — requested page window matches `known_baseline.range_rev`.
   3. **`3 = Page`**: `{ 1: 3, 2: collection_rev (bstr[32]), 3: snapshot (ReplayCursor), 4: range_rev (bstr[32]), 5: baseline_token (bstr[16]), 6: items (Item[]), 7?: next_cursor (bstr <= 64 B), 8?: total_hint (u32), 9?: string_table (tstr[]) }` — full page encoded in a single `O(k)` pass.
@@ -809,6 +810,12 @@ CollectionId: u16 =
      - Strict validator enforces `0 <= prior_idx < prior.length` and rejects invalid references fail-closed in one shared `applyCollectionDelta()` function in `packages/federation`.
 
 Response key 10 is optional scope-specific metadata on any variant. For inventory `summary`, NAVIGATION v2 permits only `{1: coverageState}` with `checking`, `degraded` or `complete`. The inventory owner includes coverage even on empty pages. Include all returned metadata in the collection revision. Never repeat metadata on each row.
+
+**Retained lens ranges (THREADS_CORE v12).** Require `CORE_COLLECTION_DELTA` and the existing navigation grant. On an unanchored `THREAD_LIST` full lens head (inbox, recents or attention), request key 9 may accompany key 7. Disallow keys 3, 5, 6 and 8. Offer 1–16 consecutive retained windows, each with a page limit of 1–200, a 16-byte token and a 32-byte range revision. A gateway drops key 9 on an older hop and drops both proofs without bit 2.
+
+Read the current authorized projection once. Follow only the owner's fresh cursors. Check each proof against its own authenticated scope, offset and limit. A missing or stale proof can cost a full page. Always return current membership, order, metadata and continuations. Recheck authority before delivery.
+
+Only a reply to key 9 may append key 11, a nonempty prefix of the offered windows in order. Each child is a Page, Delta or RangeUnchanged with the head's collection revision and replay cursor. It inherits key 10 and omits keys 10 and 11. Stop at the end of the collection or before exceeding the single RPC frame budget. The viewer follows the last returned cursor for any remaining pages.
 
 **NAVIGATION profile 1, version 3.** On a direct authenticated inventory read the owner MAY add key 2 to that metadata for its resolved display name (nonempty trimmed text, at most 64 UTF-16 units, no control or format characters). Connect uses the federation short name, falling back to the instance label. A rename invalidates the summary through the existing subscription. Omit key 2 for older sessions. A name confers no authority and cannot replace a pinned identity, select a route or key any data. No new operation, directory access or grant is required.
 

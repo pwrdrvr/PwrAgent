@@ -1,5 +1,5 @@
 import {
-  Pwf3CollectionId as Id, Pwf3CoreFeature, Pwf3ProfileId, unsupportedInventoryScope, WireErrorCode as E, wireRetryable,
+  Pwf3CollectionId as Id, Pwf3CoreFeature, Pwf3GrantScope, Pwf3ProfileId, PWF3_LENS_RANGE_VERSION, unsupportedInventoryScope, WireErrorCode as E, wireRetryable,
   type CollectionRead, type CollectionResponse, type DetCbor, type Pwf3IpcResult,
 } from "@pwragent/shared/contracts/pwf3";
 import { decodeCollectionResponse, validTotalHint } from "../pwf3/budget-encoder";
@@ -28,12 +28,34 @@ function inspectionError(session: Session, request: CollectionRead, mask: bigint
 }
 
 function negotiated(session: Session, request: CollectionRead): CollectionRead {
-  if (!request.known_baseline || (session.features & Pwf3CoreFeature.CORE_COLLECTION_DELTA)) return request;
-  return { ...request, known_baseline: undefined };
+  if (!request.known_baseline && !request.known_range) return request;
+  if (!(session.features & Pwf3CoreFeature.CORE_COLLECTION_DELTA)) {
+    return { ...request, known_baseline: undefined, known_range: undefined };
+  }
+  // Each relay negotiates its own onward link. A shorter reply is valid.
+  if (request.known_range && (session.profiles?.get(Pwf3ProfileId.THREADS_CORE) ?? 0) < PWF3_LENS_RANGE_VERSION) {
+    return { ...request, known_range: undefined };
+  }
+  return request;
 }
 
 // Only a successful, bounded codec decode supplies this evidence. Never
 // accept admission metadata from a peer or serialize it into a request.
+const deltaPages = new WeakMap<CollectionResponse, {
+  link: WeakRef<Session>;
+  git: bigint;
+  current?: CollectionRoute["current"];
+}>();
+export function collectionDeltaGrant(result: CollectionResponse) {
+  const grant = deltaPages.get(result);
+  return grant && (() => {
+    const session = grant.link.deref();
+    return !!session && !session.signal.aborted && !denied(session, Id.THREAD_LIST, session.peerReceiveScopes)
+      && (session.peerReceiveScopes & grant.git) === grant.git
+      && (!grant.current || grant.current(session));
+  });
+}
+
 const admittedPages = new WeakMap<CollectionResponse, Uint8Array>();
 export function admittedCollectionPage(result: CollectionResponse) {
   return admittedPages.get(result);
@@ -48,6 +70,8 @@ export interface CollectionRoute {
   effectiveScopeMask?: bigint;
   // Only a gateway that authenticated path[0] itself may attest this.
   delegatedCaller?: string;
+  // Local selection guard for retained replies. Never sent on the wire.
+  current?: (session: Session) => boolean;
 }
 
 export function outgoingRoute(session: Session, route?: CollectionRoute) {
@@ -150,7 +174,10 @@ export class CollectionRpc {
     if (this.closed !== undefined) return Promise.resolve(failure(this.closed));
     if (signal.aborted) return Promise.resolve(failure(E.ERR_CANCELLED));
     if (budget <= 0) return Promise.resolve(failure(E.ERR_DEADLINE_EXCEEDED));
-    const error = inspectionError(session, request, session.peerReceiveScopes);
+    // Capture visibility at dispatch. Git access can narrow while a
+    // navigation read remains permitted, including before the reply arrives.
+    const scopes = session.peerReceiveScopes;
+    const error = inspectionError(session, request, scopes);
     if (error) return Promise.resolve(failure(error));
     const id = this.nextId();
     return new Promise(resolve => {
@@ -158,6 +185,11 @@ export class CollectionRpc {
       const finish = (result: Result) => {
         this.pending.delete(id);
         signal.removeEventListener("abort", cancel);
+        if (result.ok && (session.features & Pwf3CoreFeature.CORE_COLLECTION_DELTA)) {
+          deltaPages.set(result.value, {
+            link: new WeakRef(session), git: scopes & Pwf3GrantScope.SCOPE_GIT_READ, current: route?.current,
+          });
+        }
         resolve(result);
       };
       this.pending.set(id, finish);
@@ -187,7 +219,7 @@ export class CollectionRpc {
         const bytes = payload.subarray(2);
         const result = frameType === 2 && payload[0] === 0xa1 && payload[1] === 1
           ? decodeCollectionResponse(bytes) : failure();
-        if (result.ok && (result.value.kind === "Delta" || result.value.kind === "RangeUnchanged")
+        if (result.ok && (result.value.range_pages || result.value.kind === "Delta" || result.value.kind === "RangeUnchanged")
           && !(session.features & Pwf3CoreFeature.CORE_COLLECTION_DELTA)) {
           finish(failure());
           return true;
@@ -219,7 +251,7 @@ export class CollectionRpc {
       const target = delegated ? record(request.scope_params).get(3) : undefined;
       if (code) result = failure(code);
       else if (!native && (registeredProjection(request) || envelope.has(5))
-        || [...params.keys()].some(k => k < 1 || k > 8)) result = failure(E.ERR_INVALID_REQUEST);
+        || [...params.keys()].some(k => k < 1 || k > (native && request?.known_range ? 9 : 8))) result = failure(E.ERR_INVALID_REQUEST);
       else if (delegated && (envelope.has(5) || !this.allowsGateway(session, target))) result = failure(E.ERR_SCOPE_DENIED);
       else if (delegated && request.known_rev && (session.profiles?.get(Pwf3ProfileId.CONNECT) ?? 0) < 3) {
         result = failure(E.ERR_PROFILE_UNSUPPORTED);

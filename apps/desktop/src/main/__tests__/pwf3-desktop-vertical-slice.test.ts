@@ -36,6 +36,7 @@ import { disposeDesktopAppServerService, initializeDesktopAppServerService } fro
 import { disposeDesktopFederationRuntime, initializeDesktopFederationRuntime } from "../federation/federation-runtime";
 import { ownerNavigationTransport } from "../shell/ipc/navigation-reads";
 import { navigationBridgeReads } from "../../shared/navigation-ipc-result";
+import { RemoteNavigationPageBaselines } from "../federation/remote-navigation-page-baselines";
 import { Pwf3DesktopNavigation } from "../federation/pwf3-desktop-navigation";
 import { ProductionPolicy } from "../federation/pwf3-production-policy";
 import { resetPwf3Telemetry, snapshotPwf3Telemetry } from "../federation/pwf3-telemetry";
@@ -306,12 +307,284 @@ it("keeps legacy baseline repair on its original engine until the next viewer re
   expect(legacy).toHaveBeenCalledTimes(2);
 });
 
-it("keeps a codec-admitted sidebar page across window IPC and viewer expansion without a smaller second read", async () => {
-  const { desktop, target } = await desktopWindow(true);
-  index.mockClear().mockResolvedValue({ directories: [], threads: Array.from({ length: 100 }, (_, i) => ({
+// Count the same boundary as the JSON range snapshot, before compression,
+// framing and encryption. A Keep, or an unchanged page, carries no row.
+it("revalidates an expanded native Inbox in one THREAD_LIST read per edit", async () => {
+  const { desktop, target, runtime } = await desktopWindow(false);
+  Object.assign(runtime, { remoteTargetSupportsCapability: () => true });
+  const requests = vi.spyOn(Session.prototype, "request");
+  const frames = vi.spyOn(Session.prototype, "send");
+  async function walk(threads: NavigationQueryIndex["threads"]) {
+    index.mockResolvedValue({ threads, directories: [] });
+    index.mockClear();
+    requests.mockClear();
+    frames.mockClear();
+    const entries = [];
+    let cursor: string | undefined;
+    do {
+      const page = await desktop.getNavigationQueryPage({
+        ...inboxRequest, federationTarget: target, pageSize: 50, ...(cursor && { cursor, readReason: "continuation" }),
+      }, "native-inbox");
+      entries.push(...page.entries.map(({ row }) => [row.id, row.title]));
+      cursor = page.nextCursor;
+    } while (cursor && entries.length <= threads.length);
+    expect(entries).toEqual(threads.map(row => [row.id, row.title]));
+    const traffic = { rpcs: 0, requestBytes: 0, bytes: 0, rows: 0 };
+    for (const [id, method, , params] of requests.mock.calls) {
+      expect(method).toBe("collection.read");
+      expect(params).toBeInstanceOf(Map);
+      if (!(params instanceof Map) || params.get(1) !== Id.THREAD_LIST) throw new Error("Expected THREAD_LIST");
+      traffic.rpcs++;
+      traffic.requestBytes += encodeCbor(params).length;
+      const reply = frames.mock.calls.find(([f]) => f.streamId === id && f.lane === 2 && f.frameType === 2)![0];
+      const bytes = reply.payload.subarray(2);
+      traffic.bytes += bytes.length;
+      const head = body(bytes);
+      const tail = head.get(11) ?? [];
+      if (!Array.isArray(tail)) throw new Error("Invalid range");
+      for (const page of [head, ...tail]) {
+        if (!(page instanceof Map)) throw new Error("Invalid page");
+        const rows = page.get(6) ?? [];
+        if (!Array.isArray(rows)) throw new Error("Invalid rows");
+        traffic.rows += page.get(1) === 4 ? rows.filter(op => Array.isArray(op) && op[0] === 2).length : rows.length;
+      }
+    }
+    return traffic;
+  }
+  const threads: NavigationQueryIndex["threads"] = Array.from({ length: 400 }, (_, i) => ({
+    id: String(i), source: "codex", title: `Thread ${i}`, titleSource: "explicit",
+    linkedDirectories: [], updatedAt: 400 - i, createdAt: 1, inbox: { inInbox: true },
+  }));
+  const cold = await walk(threads);
+  const edited = await walk(threads.map((row, i) => i === 133 ? { ...row, title: "changed at the owner" } : row));
+  if (process.env.MBT_RUNS) console.info("Native lens evidence", { cold, edited });
+  expect(cold).toMatchObject({ rpcs: 8, rows: 400 });
+  expect(edited).toMatchObject({ rpcs: 1, rows: 1 });
+  expect(edited.bytes).toBeLessThan(4000);
+  expect(index).toHaveBeenCalledTimes(1);
+
+  // A previously full last page shrinks, then disappears. The old tail
+  // cannot survive in either the response or the next revalidation.
+  expect(await walk(threads.slice(0, 399))).toMatchObject({ rpcs: 1 });
+  expect(await walk(threads.slice(0, 350))).toMatchObject({ rpcs: 1, rows: 0 });
+  expect(await walk(threads.slice(0, 350))).toMatchObject({ rpcs: 1, rows: 0 });
+  expect(await walk([])).toMatchObject({ rpcs: 1, rows: 0 });
+});
+
+async function retainedInbox(count: number, pageSize?: number) {
+  const { desktop, target, runtime } = await desktopWindow(false);
+  Object.assign(runtime, { remoteTargetSupportsCapability: () => true });
+  const threads = Array.from({ length: count }, (_, i) => ({
+    id: String(i), source: "codex", title: `Thread ${i}`, titleSource: "explicit",
+    linkedDirectories: [], updatedAt: count - i, createdAt: 1, inbox: { inInbox: true },
+  }));
+  const publish = () => index.mockResolvedValue({ threads: [...threads], directories: [] });
+  publish();
+  const requests = vi.spyOn(Session.prototype, "request");
+  const read = (cursor?: string, anchor?: string) => desktop.getNavigationQueryPage({
+    ...inboxRequest, federationTarget: target, pageSize, cursor,
+    ...(anchor && { anchor: { kind: "thread" as const, ref: { backend: "codex" as const, threadId: anchor } } }),
+  }, "audit-inbox");
+  async function walk() {
+    requests.mockClear();
+    const pages = [];
+    let cursor: string | undefined;
+    do {
+      const page = await read(cursor);
+      pages.push(page);
+      cursor = page.nextCursor;
+    } while (cursor && pages.length <= count);
+    expect(pages.flatMap(page => page.entries.map(({ row }) => [row.id, row.title])))
+      .toEqual(threads.map(row => [row.id, row.title]));
+    return { calls: requests.mock.calls.length, charges: pages.map(navigationQueryPageBudgetBytes) };
+  }
+  return {
+    read, walk,
+    rename(i: number) {
+      threads[i] = { ...threads[i], title: "edited" };
+      publish();
+    },
+  };
+}
+
+it("batches retained native pages when the viewer uses the default limit", async () => {
+  const inbox = await retainedInbox(150);
+  expect((await inbox.walk()).calls).toBe(3);
+  inbox.rename(51);
+  expect((await inbox.walk()).calls).toBe(1);
+  expect((await inbox.walk()).calls).toBe(1);
+});
+
+it("keeps the Inbox chain when an anchored walk reaches the same native cursor", async () => {
+  const inbox = await retainedInbox(8, 2);
+  await inbox.walk();
+  const anchor = await inbox.read(undefined, "2");
+  expect(anchor.entries[0].row.id).toBe("2");
+  const continuation = await inbox.read(anchor.nextCursor);
+  expect(continuation.rangeStart).toBe(4);
+  inbox.rename(1);
+  const frames = vi.spyOn(Session.prototype, "send");
+  expect((await inbox.walk()).calls).toBe(1);
+  const reply = frames.mock.calls.find(([frame]) => frame.lane === 2 && frame.frameType === 2)![0];
+  const tail = body(reply.payload.subarray(2)).get(11);
+  if (!Array.isArray(tail)) throw new Error("Missing retained continuations");
+  // The anchor must not evict any of the three unchanged windows.
+  expect(tail.map(page => page.get(1))).toEqual([2, 2, 2]);
+});
+
+it("does not undercharge an unchanged native window after an edit outside it", async () => {
+  const inbox = await retainedInbox(6, 2);
+  const cold = await inbox.read();
+  inbox.rename(5);
+  const edited = await inbox.read();
+  expect(edited.entries).toEqual(cold.entries);
+  expect(navigationQueryPageBudgetBytes(edited)).toBeGreaterThanOrEqual(navigationQueryPageBudgetBytes(cold));
+});
+
+it("charges retained native rows like a fresh read after an edit to a different window", async () => {
+  const inbox = await retainedInbox(6, 2);
+  const cold = await inbox.walk();
+  inbox.rename(2);
+  const edited = await inbox.walk();
+  expect(edited.charges[0]).toBe(cold.charges[0]);
+  expect(edited.charges[2]).toBe(cold.charges[2]);
+});
+
+it.each([false, true])("walks only authorized native cursors, even with stale range proofs (gateway %s)", async routed => {
+  const { owner, reader, client } = await topology(routed);
+  const request = { ...list, scope_params: tuple("lens", "full", tuple("inbox")) };
+  const read = (params: CollectionRead) => reader.read(params, 2000, client.signal);
+  const head = await read(request);
+  if (!head.ok || head.value.kind !== "Page" || !head.value.next_cursor) throw new Error("Missing head");
+  const next = await read({ ...request, cursor: head.value.next_cursor });
+  if (!next.ok || next.value.kind !== "Page") throw new Error("Missing continuation");
+  const range = { ...request, known_baseline: head.value, known_range: [{ ...next.value, page_limit: 1 }] };
+  const warm = await read(range);
+  expect(warm).toMatchObject({ ok: true, value: { kind: "RangeUnchanged", range_pages: [{ kind: "RangeUnchanged" }] } });
+  // Even a genuine proof for a different offset cannot choose the page or
+  // suppress its rows. Wrong proofs fall back to the current full window.
+  expect(await read({ ...range, known_range: [{ ...head.value, page_limit: 1 }] })).toMatchObject({
+    ok: true, value: { range_pages: [{ kind: "Page", items: next.value.items }] },
+  });
+  const changed = { directories: [], threads: [
+    { id: "insert", source: "codex", title: "new", updatedAt: 10, inbox: { inInbox: true }, linkedDirectories: [] },
+    { id: "same", source: "codex", title: "codex", updatedAt: 5, inbox: { inInbox: true }, linkedDirectories: [] },
+  ] };
+  index.mockResolvedValue(changed);
+  const fresh = await read(range);
+  if (!fresh.ok) throw new Error(JSON.stringify(fresh.error));
+  expect(fresh).toMatchObject({ ok: true, value: { kind: "Page", range_pages: [{ kind: "Page" }] } });
+  const started = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  index.mockImplementationOnce(async () => {
+    started.resolve();
+    await resume.promise;
+    return changed;
+  });
+  const pending = read(range);
+  await started.promise;
+  owner.grants.splice(0, 1);
+  resume.resolve();
+  expect(await pending).toMatchObject({ ok: false, error: { code: E.ERR_SCOPE_DENIED } });
+});
+
+it("stops before a range overflows the frame and follows the remaining owner cursor", async () => {
+  const { reader } = await topology(false);
+  const cache = new RemoteNavigationPageBaselines();
+  const requests = vi.spyOn(Session.prototype, "request");
+  async function walk(title: string) {
+    requests.mockClear();
+    const threads = Array.from({ length: 300 }, (_, i) => ({
+      id: String(i), source: "codex", title: title.repeat(900), model: "m".repeat(400),
+      updatedAt: 300 - i, linkedDirectories: [], inbox: { inInbox: true },
+    }));
+    index.mockResolvedValue({ directories: [], threads });
+    const seen = [];
+    let cursor: string | undefined;
+    do {
+      const page = await cache.read({
+        ...inboxRequest, federationTarget: { scope: "remote", instanceId: "owner" }, pageSize: 100, cursor,
+      }, request => new Pwf3DesktopNavigation(reader, "owner").page(request), true, true);
+      seen.push(...page.entries.map(({ row }) => [row.id, row.title]));
+      cursor = page.nextCursor;
+    } while (cursor && seen.length < threads.length);
+    expect(seen).toEqual(threads.map(row => [row.id, row.title]));
+    return requests.mock.calls.length;
+  }
+  expect(await walk("a")).toBe(3);
+  // No pair of these full replacements fits the 256 KiB RPC budget.
+  expect(await walk("b")).toBe(3);
+  expect(await walk("b")).toBe(1);
+});
+
+it.each(["Git grant narrows", "direct route takes over"])("retires a native range when the %s", async change => {
+  const routed = change === "direct route takes over";
+  const { viewer, owner, client, server } = await topology(routed, 19n);
+  const link = { id: "directory", label: "Repo", kind: "local", path: "/repo" };
+  index.mockResolvedValue({
+    directories: [],
+    threads: ["first", "second"].map((id, i) => ({
+      source: "codex", id, title: id, titleSource: "explicit", createdAt: 1, updatedAt: 2 - i, inbox: { inInbox: true },
+      linkedDirectories: [link],
+    })),
+  });
+  const cache = new RemoteNavigationPageBaselines();
+  const read = (cursor?: string, pages = cache) => pages.read({
+    ...inboxRequest, federationTarget: { scope: "remote", instanceId: "owner" }, pageSize: 1, cursor,
+  }, request => {
+    const selected = viewer.app.navigation("owner") ?? viewer.app.reader("owner")!;
+    return new Pwf3DesktopNavigation(selected, "owner").page(request);
+  }, true, true);
+  const head = await read();
+  expect((await read(head.nextCursor)).entries[0].row.linkedDirectories).toEqual([link]);
+  const requests = vi.spyOn(Session.prototype, "request");
+  const refreshed = await read();
+  expect(refreshed.nextCursor).toBeDefined();
+  const params = requests.mock.calls[0][3];
+  expect(params instanceof Map && params.has(9)).toBe(true);
+
+  if (routed) {
+    await connect(viewer, owner, 3n);
+    expect(viewer.app.navigation("owner")).toBeDefined();
+  } else {
+    owner.policy.changeGrant("client", 3n);
+    server.refresh();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(client.peerReceiveScopes).toBe(3n);
+  }
+  expect(client.signal.aborted).toBe(false);
+  // A fresh read rejects the previous projection's cursor. A retained
+  // continuation must do the same, then a new walk must reflect redaction.
+  const fresh = new RemoteNavigationPageBaselines();
+  await expect(read(refreshed.nextCursor, fresh)).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+  await expect(read(refreshed.nextCursor)).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+  const expected = await read((await read(undefined, fresh)).nextCursor, fresh);
+  expect(expected.entries[0].row.linkedDirectories).toEqual([]);
+  expect((await read((await read()).nextCursor)).entries).toEqual(expected.entries);
+});
+
+it("retires a batched native continuation when its authenticated link closes", async () => {
+  const { reader, client } = await topology(false);
+  const cache = new RemoteNavigationPageBaselines();
+  const read = (cursor?: string) => cache.read({
+    ...inboxRequest, federationTarget: { scope: "remote", instanceId: "owner" }, pageSize: 1, cursor,
+  }, request => new Pwf3DesktopNavigation(reader, "owner").page(request), true, true);
+  const head = await read();
+  await read(head.nextCursor);
+  const refreshed = await read();
+  expect(refreshed.nextCursor).toBeDefined();
+  client.close();
+  await expect(read(refreshed.nextCursor)).rejects.toThrow();
+});
+
+it.each([false, true])("keeps a codec-admitted sidebar page across window IPC and viewer expansion (deltas %s)", async deltas => {
+  const { desktop, target, runtime } = await desktopWindow(true);
+  Object.assign(runtime, { remoteTargetSupportsCapability: () => deltas });
+  const threads = Array.from({ length: 100 }, (_, i) => ({
     id: String(i).padStart(390, "x"), source: "codex", title: '"'.repeat(1000), model: "m".repeat(400), serviceTier: "s".repeat(180),
     linkedDirectories: [], inbox: { inInbox: true },
-  })) });
+  }));
+  index.mockClear().mockResolvedValue({ directories: [], threads });
   const frames = vi.spyOn(Session.prototype, "send");
   const page = await desktop.getNavigationQueryPage({ ...inboxRequest, federationTarget: target, pageSize: 100 }, "large");
   const replies = frames.mock.calls.map(([frame]) => frame).filter(frame => frame.lane === 2 && frame.frameType === 2);
@@ -329,6 +602,13 @@ it("keeps a codec-admitted sidebar page across window IPC and viewer expansion w
   expect(index).toHaveBeenCalledTimes(2);
   expect(navigationQueryPageBudgetBytes(refreshed)).toBe(navigationQueryPageBudgetBytes(page));
   expect(refreshed.entries).toHaveLength(100);
+  if (deltas) {
+    index.mockResolvedValue({ directories: [], threads: [{ ...threads[0], title: "x".repeat(1000) }, ...threads.slice(1)] });
+    const edit = await desktop.getNavigationQueryPage({ ...inboxRequest, federationTarget: target, pageSize: 100 }, "large");
+    expect(index).toHaveBeenCalledTimes(3);
+    expect(edit.entries.find(entry => entry.row.id === threads[0].id)?.row.title).toBe("x".repeat(1000));
+    expect(navigationQueryPageBudgetBytes(edit)).toBe(navigationQueryPageBudgetBytes(page));
+  }
 });
 
 it.each([false, true])("dispatches window reads through the desktop runtime (gateway %s)", async routed => {

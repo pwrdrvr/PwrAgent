@@ -772,6 +772,15 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         && !!host.routing?.source(principal, hop)?.includes("thread_navigation")));
   }
 
+  // Keep the cached guard independent of the reader's strong session reference.
+  function routeGuard(routing: NonNullable<Host["routing"]>, peer: string, hop: string) {
+    const trusted = () => host.full(hop) && host.full(peer) && !routing.revoked(hop) && !routing.revoked(peer);
+    const allowed = (link: Session) => trusted() && routing.next(peer) === hop && byPeer.get(hop) === link;
+    // The desktop selects a direct reader before consulting the next hop.
+    const current = (link: Session) => !byPeer.has(peer) && allowed(link);
+    return { trusted, allowed, current };
+  }
+
   function currentDetail(session: Session, principal: string) {
     const hop = session.peer!;
     const state = sessions.get(session);
@@ -813,9 +822,8 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       const session = hop && byPeer.get(hop);
       if (!routing || !session) return;
       const { navigation } = get(session);
-      const route = { target: peer, path: [routing.local] };
-      const trusted = () => host.full(hop) && host.full(peer) && !routing.revoked(hop) && !routing.revoked(peer);
-      const allowed = () => trusted() && routing.next(peer) === hop && byPeer.get(hop) === session;
+      const { trusted, allowed, current: selected } = routeGuard(routing, peer, hop);
+      const route = { target: peer, path: [routing.local], current: selected };
       // Losing the link is retryable, whether to its replacement or to a
       // better path. Only lost authority is a refusal.
       const lost = () => {
@@ -824,11 +832,11 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         const current = routing.next(peer);
         return failure(current && byPeer.has(current) ? WireErrorCode.ERR_PEER_DISCONNECTED : WireErrorCode.ERR_PEER_OFFLINE);
       };
-      async function guarded<T>(read: () => Promise<Pwf3IpcResult<T>>) {
-        if (!allowed()) return lost();
+      const guarded = async <T>(read: () => Promise<Pwf3IpcResult<T>>) => {
+        if (!allowed(session)) return lost();
         const result = await read();
-        return allowed() ? result : lost();
-      }
+        return allowed(session) ? result : lost();
+      };
       return {
         describe: (request: Parameters<typeof navigation.describe>[0], budget: number, signal: AbortSignal) =>
           guarded(() => navigation.describe(request, budget, signal, route)),

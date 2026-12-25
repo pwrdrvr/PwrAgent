@@ -16,7 +16,7 @@ import { activityDetail, approvalEvidence, decimal, messageOriginMessaging } fro
 import { CELESTIAL_ICON_IDS } from "./celestial";
 import { fleetConfiguration, fleetConfigured, fleetDispatch, fleetDispatched, fleetRequest, fleetStatus } from "./pwf3-factory-fleet";
 import {
-  Pwf3CollectionId as Id, Pwf3CoreFeature as Feature, Pwf3GrantScope, PWF3_CORE_FEATURE_MASK,
+  Pwf3CollectionId as Id, Pwf3CoreFeature as Feature, Pwf3GrantScope, PWF3_CORE_FEATURE_MASK, PWF3_LENS_RANGE_VERSION,
   WireErrorCode as E, wireRetryable,
   type DetCbor,
 } from "./pwf3";
@@ -34,7 +34,7 @@ import { checkoutAction, checkoutOutcome, checkoutQuery, checkoutReply } from ".
 import { placement, parentMutation, parentReply, childOrder, ordered, mount } from "./pwf3-placement";
 import { deliveryAction, destinationQuery, destinationReply } from "./pwf3-messaging";
 import { accounting, coverage } from "./pwf3-accounting";
-import { NAVIGATION_ATTENTION_SCOPES, NAVIGATION_GIT_FILTER_KINDS } from "./navigation";
+import { NAVIGATION_ATTENTION_SCOPES, NAVIGATION_GIT_FILTER_KINDS, NAVIGATION_RANGE_REVALIDATION_MAX_PAGES } from "./navigation";
 import { THREAD_SEARCH_SCOPE_NAMES, THREAD_SEARCH_MATCH_REASON_KINDS } from "./thread-search";
 import { inbox, pullRequest, gitWorkingState, backend as nativeBackend, directory as linkedDirectory, desktopEntry, lensMetadata, lensSelector, queueMetadata, queueOptions, selectedSummary, summaryFields, forgeAutomation } from "./pwf3-navigation-fields";
 
@@ -646,11 +646,17 @@ const paging = {
   cursor: opt(cursor), pageLimit: opt(limit),
   knownRev: opt(digest), knownBaseline: opt(row({ baselineToken: revision, rangeRev: digest })), resume: opt(replayCursor),
 };
+const lensRange = array(row({ pageLimit: limit, baselineToken: revision, rangeRev: digest }),
+  NAVIGATION_RANGE_REVALIDATION_MAX_PAGES, 1);
+
 export function collectionRequest<K extends Id, S, A>(collectionId: K, scope: Schema<S>, anchor: Schema<A>) {
-  return row({
+  const fields = {
     collectionId: lit(collectionId), scope, cursor: paging.cursor, pageLimit: paging.pageLimit,
     anchor: opt(anchor), knownRev: paging.knownRev, knownBaseline: paging.knownBaseline, resume: paging.resume,
-  });
+  };
+  const withRange = row({ ...fields, knownRange: opt(lensRange) });
+  const schema: typeof withRange = collectionId === Id.THREAD_LIST ? withRange : row(fields);
+  return schema;
 }
 
 const listMetadata = union(lensMetadata, queueMetadata);
@@ -670,6 +676,34 @@ export function collectionResponse<T, M = Infer<typeof listMetadata>>(
     [3, row({ kind: lit(3), ...window, baselineToken: revision, items: array(item, 200), ...meta, metadata })],
     [4, row({ kind: lit(4), ...window, baselineToken: revision, ops, ...meta, metadata })],
   ]);
+}
+
+// THREADS_CORE v12. Only a head offering continuations can receive key 11.
+// Child pages use the original closed shape, with metadata inherited from the head.
+function lensRangeResponse(bases: Infer<typeof lensRange>, head: Infer<typeof paging.knownBaseline>) {
+  const tail = opt(array(collectionResponse(fullRow, lensMetadata), bases.length, 1));
+  const common = { collectionRev: digest, snapshot: replayCursor, rangeRev: digest };
+  const meta = { nextCursor: opt(cursor), totalHint: opt(u32), stringTable: opt(array(text(4096), 4096)),
+    metadata: lensMetadata, rangePages: tail };
+  const ops = array(union(pair(lit(1), u16), pair(lit(2), fullRow)), 200);
+  return refine(tagged("kind", 1, [
+    [2, row({ kind: lit(2), ...common, nextCursor: meta.nextCursor, metadata: lensMetadata, rangePages: tail }, {
+      kind: 1, collectionRev: 2, snapshot: 3, rangeRev: 4, nextCursor: 7, metadata: 10, rangePages: 11,
+    })],
+    [3, row({ kind: lit(3), ...common, baselineToken: revision, items: array(fullRow, 200), ...meta })],
+    [4, row({ kind: lit(4), ...common, baselineToken: revision, ops, ...meta })],
+  ]), "one lens snapshot and matching range proofs", result => {
+    if (result.kind === 2 && !sameValue(head.rangeRev, result.rangeRev)) return false;
+    let more = !!result.nextCursor;
+    return !result.rangePages || result.rangePages.every((page, i) => {
+      const base = bases[i];
+      if (!more || page.kind === 1 || page.metadata || !sameValue(page.collectionRev, result.collectionRev)
+        || page.snapshot.epoch !== result.snapshot.epoch || page.snapshot.seq !== result.snapshot.seq) return false;
+      more = !!page.nextCursor;
+      return page.kind === 2 ? sameValue(base.rangeRev, page.rangeRev)
+        : (page.kind === 3 ? page.items : page.ops).length <= base.pageLimit;
+    });
+  });
 }
 
 const header = refine(row({
@@ -1995,6 +2029,16 @@ function buildRegistry() {
       let requiredGrantScopes = mask;
       if (key === Id.THREAD_LIST) {
         const selected = listScope.parse(value.scope, "encode", []).value;
+        if (value.knownRange) {
+          if (selected.kind !== "lens" || selected.projection !== "full"
+            || !["inbox", "recents", "attention"].includes(selected.selector.lensId)
+            || !value.knownBaseline || value.cursor || value.anchor || value.resume || value.knownRev) {
+            throw new SchemaError("constraint", ["collection.read"], "retained full lens head");
+          }
+          return { additionalProfiles: [[ProfileId.THREADS_CORE, PWF3_LENS_RANGE_VERSION]] as const,
+            coreFeatureBits: CORE_NATIVE | Feature.CORE_COLLECTION_DELTA,
+            responseSchema: lensRangeResponse(value.knownRange, value.knownBaseline) };
+        }
         if ((selected.kind === "project" && selected.projectPicker) || (selected.kind === "archive" && selected.archiveLookup)) {
           if (selected.projection !== "full" || value.anchor || value.knownRev || value.knownBaseline || value.resume
             || (selected.kind === "project" && (selected.selector.projectKey !== "picker" || selected.selector.group))
@@ -2587,7 +2631,11 @@ function buildRegistry() {
       variant: topic, lane: 3, streaming: "server_stream",
       streamItemSchema: eventBatch(union(...sources.map(op => op.responseSchema))),
     }, (v, navigationVersion) => {
-      const source = resolveOperation(method, encodeValue(scope, v.scope), v.route ? undefined : navigationVersion);
+      const request = encodeValue(scope, v.scope);
+      if (topic === "collection" && request instanceof Map && request.has(9)) {
+        throw new SchemaError("constraint", [method], "retained ranges are one-shot reads");
+      }
+      const source = resolveOperation(method, request, v.route ? undefined : navigationVersion);
       if (topic === "collection" && (source.requiresConnectIngress || source.requiresConnectOwner)) {
         throw new SchemaError("constraint", [method], "use dashboard subscription");
       }
@@ -2705,7 +2753,7 @@ export function validatePwf3Response(method: string, request: DetCbor, response:
     }
   }
   if (method === "collection.read" && response instanceof Map
-    && (response.get(1) === 2 || response.get(1) === 4) && !(features & Feature.CORE_COLLECTION_DELTA)) {
+    && (response.has(11) || response.get(1) === 2 || response.get(1) === 4) && !(features & Feature.CORE_COLLECTION_DELTA)) {
     throw new SchemaError("constraint", [method], "CORE_COLLECTION_DELTA");
   }
   return result;

@@ -75,8 +75,9 @@ const optionalSuffixes = new Map([
   ["command.receipt/admin.membership", ["assignedRole/2"]],
   ["command.dispatch/dependency.write", ["dependencyReply/2"]],
   ["command.receipt/dependency.write", ["dependencyReply/2"]],
-  ["collection.read/1", ["projectPicker/4", "archiveLookup/4", "headCommit/19", "mergeProtectionBlocked/36", "viewerCanMergeAsAdmin/37"]],
-  ["events.subscribe/collection", ["projectPicker/4", "archiveLookup/4", "dependencySelection/3", "inspect/4", "inspection/10", "scheduleSelection/3", "action/6", "headCommit/19", "launch/2", "mergeProtectionBlocked/36", "viewerCanMergeAsAdmin/37"]],
+  // Subscriptions embed the THREAD_LIST descriptor, but only one-shot reads can use knownRange.
+  ["collection.read/1", ["projectPicker/4", "archiveLookup/4", "headCommit/19", "mergeProtectionBlocked/36", "viewerCanMergeAsAdmin/37", "knownRange/9"]],
+  ["events.subscribe/collection", ["projectPicker/4", "archiveLookup/4", "dependencySelection/3", "inspect/4", "inspection/10", "scheduleSelection/3", "action/6", "headCommit/19", "launch/2", "mergeProtectionBlocked/36", "viewerCanMergeAsAdmin/37", "knownRange/9"]],
   ["collection.read/10", ["scheduleSelection/3", "action/6"]],
   ["command.dispatch/schedule.upsert", ["scheduleWrite/5"]],
   ["collection.read/6", ["inspect/4", "inspection/10"]],
