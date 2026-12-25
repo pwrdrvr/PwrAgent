@@ -3049,7 +3049,7 @@ export class DesktopFederationRuntime {
     if (id === this.localInstanceId || !isFederationInstanceId(id)) return false;
     const peer = this.resolveEffectivePeer(
       id,
-      this.store().getPeer(id),
+      isAppStateInitialized() ? this.store().getPeer(id) : undefined,
       this.remotePeerDirectory.get(id),
       undefined,
     );
