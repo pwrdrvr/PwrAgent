@@ -608,6 +608,38 @@ it.each(["prepend", "remove"])("budgets the compact reply when a full page shift
   expect([viewer.traffic.rpcs, viewer.traffic.rows]).toEqual([1, size]);
 });
 
+it.each(["head", "continuation"])("keeps the latest walk's range after an older %s arrives late", async kind => {
+  const o = owner(12);
+  const viewer = o.connect();
+  await walk(viewer.read, 12, 3);
+  // Hold one old reply while a new walk visits all four pages.
+  const scheduler = fc.schedulerFor([1]);
+  const old = kind === "head" ? request(3)
+    : request(3, (await viewer.cache().read(request(3), viewer.raw, true, false)).nextCursor);
+  const delayed = viewer.cache().read(old, sent => scheduler.schedule(viewer.raw(sent), "late reply"), true, true);
+  expect(scheduler.count()).toBe(1);
+  o.threads[10] = { ...o.threads[10]!, updatedAt: 1_000 };
+  o.publish();
+  await walk(viewer.read, 12, 3);
+  await scheduler.waitOne();
+  await delayed;
+  viewer.clear();
+  const pages = await walk(viewer.read, 12, 3);
+  expect(contents(pages)).toEqual(contents(await o.fresh(12, 3)));
+  expect([viewer.traffic.rpcs, viewer.traffic.rows]).toEqual([1, 0]);
+});
+
+it("keeps the rest of a completed walk when another reader repeats its first cursor", async () => {
+  const o = owner(6);
+  const viewer = o.connect();
+  const pages = await walk(viewer.read, 6, 2);
+  await viewer.read(request(2, pages[0]!.nextCursor));
+  o.rename(5, "changed on the last page");
+  viewer.clear();
+  expect(contents(await walk(viewer.read, 6, 2))).toEqual(contents(await o.fresh(6, 2)));
+  expect([viewer.traffic.rpcs, viewer.traffic.rows]).toEqual([1, 1]);
+});
+
 it("drops tentative references when their source page exceeds the reply budget", async () => {
   const o = owner(73, 3800);
   const viewer = o.connect();
