@@ -36,10 +36,13 @@ export function useResearchSync(
     const unsubscribeRecovery = ownerId && subscribeAgentEvent
       ? subscribeAgentEvent((event) => {
           if (event.federationTarget?.scope !== "remote" || event.federationTarget.instanceId !== ownerId) return;
-          if (
-            event.notification.method === "federation/eventStream/changed"
-            || (event.notification.method === "federation/peerStatus/changed" && event.notification.params.status === "connected")
-          ) {
+          if (event.notification.method === "federation/eventStream/changed") {
+            if (typeof event.notification.params.threadId === "string"
+              && (event.backend !== backend || event.notification.params.threadId !== threadId)) {
+              return;
+            }
+            current.resync();
+          } else if (event.notification.method === "federation/peerStatus/changed" && event.notification.params.status === "connected") {
             current.resync();
           }
         })

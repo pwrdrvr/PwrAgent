@@ -2482,17 +2482,19 @@ function isTerminalTurnMetadata(turn: NonNullable<AppServerThreadEntry["turn"]>)
 
 function isSettledNativeTurn(turn: DecodedNativeTurn): boolean {
   if (turn.entries.length === 0) return false;
+  let sawTerminalTurn = false;
   for (const entry of turn.entries) {
     if (entry.turn) {
       if (entry.turn.status === "in_progress" || !isTerminalTurnMetadata(entry.turn)) return false;
       if (typeof entry.turn.rootTurnId === "string" && entry.turn.rootTurnId !== turn.turnId) return false;
+      sawTerminalTurn = true;
     }
     if ((entry.type === "activity" || entry.type === "review" || entry.type === "reasoning")
       && entry.status === "in_progress") {
       return false;
     }
   }
-  return true;
+  return sawTerminalTurn;
 }
 
 export function inferNativeThreadStatus(
@@ -2947,7 +2949,9 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     if (before) seen.add(before);
     let bytes = 0;
     let firstPage = true;
+    let restartFullRead = false;
     do {
+      restartFullRead = false;
       const probedLatest = firstPage && canProbeLatestTurn;
       const requestLimit = probedLatest ? 1 : limit - turns.length;
       firstPage = false;
@@ -3003,8 +3007,20 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
           break;
         }
         cache?.delete(cacheKey);
+        // On a probe miss where earlier turns still exist, restart cleanly
+        // from scratch so the full `limit` page is fetched under a single
+        // snapshot instead of failing with ERR_CURSOR_EXPIRED across RTTs.
+        if (before && turns.length < limit) {
+          turns.length = 0;
+          seen.clear();
+          bytes = 0;
+          snapshot = undefined;
+          before = undefined;
+          restartFullRead = true;
+          continue;
+        }
       }
-    } while (before && turns.length < limit);
+    } while (restartFullRead || (before && turns.length < limit));
     turns.reverse();
     const entries = turns.flatMap(turn => turn.entries);
     const messages = turns.flatMap(turn => turn.messages);

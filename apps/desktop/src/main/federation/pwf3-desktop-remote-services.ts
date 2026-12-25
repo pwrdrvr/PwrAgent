@@ -593,8 +593,8 @@ export class NativeEventSubscriptionManager {
           if (this.peers.get(peerId) !== existing || existing.get(key) !== sub) return;
           // A one-turn snapshot cannot replace the renderer's transcript.
           // Invalidate only this thread's cached view before committing its cursor;
-          // navigation, todo, and operator streams run on independent PWF3 topics.
-          this.hooks.onStreamCleared(peerId);
+          // navigation, todo, and operator streams run on independent PWF3 topics,
+          // so keep peer-wide stream readiness intact across thread-scoped SUB_RESETs.
           this.hooks.onEvent({
             backend: thread.backend, federationTarget: { scope: "remote", instanceId: peerId },
             notification: {

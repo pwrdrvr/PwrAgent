@@ -128,7 +128,7 @@ export function createDesktopEventPublisher({
 
   function install<T, U = unknown>(viewer: string, interest: Target, signal: AbortSignal,
     source: Pick<ReplayLog<U, unknown>, "current" | "follow">, emit: (value: T) => void,
-    visible?: (event: U) => boolean) {
+    visible?: (event: U) => boolean, onClose?: () => void) {
     signal.throwIfAborted();
     if (disposed) throw new Error("Desktop publisher is closed");
     const target = structuredClone(interest);
@@ -157,6 +157,7 @@ export function createDesktopEventPublisher({
     function detach(reason: typeof E.ERR_SCOPE_DENIED | typeof E.ERR_CURSOR_EXPIRED) {
       if (feeds.get(id)?.close !== close) return;
       signal.removeEventListener("abort", close);
+      onClose?.();
       if (unindex) unindex();
       if (target.topic === "thread") transcripts?.forget(target.scope.backend, target.scope.threadId);
       if (target.topic === "factory") {
@@ -261,11 +262,13 @@ export function createDesktopEventPublisher({
       }
     }
     function start(turnId: string) {
+      const hadPendingMidTurnRotate = pendingMidTurnRotate;
       clearPendingMidTurnRotate();
       lastMidTurnRotateAt = undefined;
       active = turnId;
       window.clear(true);
       streamed = createHash("sha256");
+      if (hadPendingMidTurnRotate) log.rotate();
       log.append({ turnId, items: [], ...(lifecycle && { status: "inProgress" as const }) });
     }
     // The owner records a provider's start before it reports it. The turn's
@@ -405,20 +408,12 @@ export function createDesktopEventPublisher({
           if (active) rotateMidTurn();
           else rotateImmediate();
       }
-    });
-    const onAbort = () => {
+    }, undefined, () => {
       closed = true;
       clearPendingMidTurnRotate();
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
+    });
     return {
       ...registration,
-      close() {
-        closed = true;
-        signal.removeEventListener("abort", onAbort);
-        clearPendingMidTurnRotate();
-        registration.close();
-      },
       capture(view: HistorySnapshot, turnId?: string) {
         const dirty = transcripts?.stream.pendingText(scope.backend, scope.threadId);
         active ??= dirty?.turnId ?? turnId;

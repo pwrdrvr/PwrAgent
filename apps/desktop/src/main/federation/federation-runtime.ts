@@ -12269,7 +12269,8 @@ export class DesktopFederationRuntime {
       && (event.notification.method === "thread/dependencies/updated"
         || (event.notification.method === "navigation/invalidated"
           && event.notification.params.sourceMethod === "thread/dependencies/updated")
-        || event.notification.method === "federation/eventStream/changed")) {
+        || (event.notification.method === "federation/eventStream/changed"
+          && !event.notification.params.navigationContinuous))) {
       invalidatePeerActiveDependencies(this, event.federationTarget.instanceId);
     }
     this.publishAgentEvent?.(event, ownerFlushed);

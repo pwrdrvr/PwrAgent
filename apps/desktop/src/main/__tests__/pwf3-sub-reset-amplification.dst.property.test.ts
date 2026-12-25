@@ -295,9 +295,10 @@ describe("PWFv3 SUB_RESET amplification controlled scaling probes (K = 5, 10, 20
   it("scopes NativeEventSubscriptionManager resets to the reset thread without triggering peer-wide navigation or cross-thread invalidations", () => {
     const peerId = "owner-m4" as FederationInstanceId;
     const events: AgentEvent[] = [];
+    let streamClearedCount = 0;
     const manager = new NativeEventSubscriptionManager({
       onStreamReady: () => undefined,
-      onStreamCleared: () => undefined,
+      onStreamCleared: () => { streamClearedCount += 1; },
       onEvent: (event) => events.push(event),
     });
     const retainedThreads = [
@@ -344,8 +345,10 @@ describe("PWFv3 SUB_RESET amplification controlled scaling probes (K = 5, 10, 20
       }
       expect(navInvalidations).toBe(0);
       expect(unrelatedThreadInvalidations).toBe(0);
+      expect(streamClearedCount).toBe(0);
     }
     manager.clearAll();
+    expect(streamClearedCount).toBe(1);
   });
 });
 
@@ -495,6 +498,76 @@ describe("Incremental readNativeThread differential oracle MBT", () => {
     expect(afterRewind.threadStatus).toBe("idle");
     expect(afterRewind.replay.entries).toEqual(expected.replay.entries);
     expect(afterRewind.replay.pagination).toEqual(expected.replay.pagination);
+  });
+
+  it("restarts a clean single-snapshot read on probe miss even when snapshot advances across RTTs", async () => {
+    let seq = 1n;
+    const turns: TurnSpec[] = [
+      makeTurn(0, "completed"),
+      makeTurn(1, "completed"),
+      makeTurn(2, "in_progress", 0),
+    ];
+    // Advance snapshot.seq on every history.read RPC to simulate an active
+    // streaming turn changing state between RTT 1 (probe) and RTT 2 (fallback).
+    const cachedHarness = makeNativeReadClient(() => turns, () => ({ epoch: 1n, seq: seq++ }));
+
+    const initial = await cachedHarness.backend.readThread({ ...THREAD, limit: 10 });
+    expect(initial.threadStatus).toBe("active");
+
+    // Previous active turn finishes and a brand-new active turn starts.
+    turns[2] = makeTurn(2, "completed", 1);
+    turns.push(makeTurn(3, "in_progress", 0));
+
+    const refreshed = await cachedHarness.backend.readThread({ ...THREAD, limit: 10 });
+    expect(refreshed.threadStatus).toBe("active");
+    expect(refreshed.replay.entries.map((entry) => entry.id)).toEqual([
+      "user:turn-0",
+      "assistant:turn-0",
+      "user:turn-1",
+      "assistant:turn-1",
+      "user:turn-2",
+      "tool:turn-2:0",
+      "assistant:turn-2",
+      "user:turn-3",
+    ]);
+  });
+
+  it("does not cache earlier turns whose entries lack terminal turn metadata", async () => {
+    let epoch = 1n;
+    const turns: TurnSpec[] = [
+      {
+        turnId: "turn-0",
+        entries: [
+          {
+            type: "message",
+            id: "user:turn-0",
+            role: "user",
+            text: "Metadata-less entry",
+            createdAt: 100,
+          },
+        ],
+      },
+      makeTurn(1, "in_progress", 0),
+    ];
+    const cachedHarness = makeNativeReadClient(() => turns, () => ({ epoch, seq: 0n }));
+
+    const initial = await cachedHarness.backend.readThread({ ...THREAD, limit: 10 });
+    expect(initial.threadStatus).toBe("active");
+    cachedHarness.resetCounters();
+
+    epoch += 1n;
+    turns[0]!.entries.push({
+      type: "message",
+      id: "assistant:turn-0",
+      role: "assistant",
+      text: "Late update",
+      createdAt: 200,
+    });
+    turns[1] = makeTurn(1, "in_progress", 1);
+
+    const refreshed = await cachedHarness.backend.readThread({ ...THREAD, limit: 10 });
+    expect(cachedHarness.counters().turnsTransferred).toBe(2);
+    expect(refreshed.replay.entries.some((entry) => entry.id === "assistant:turn-0")).toBe(true);
   });
 });
 
@@ -712,6 +785,125 @@ describe("Owner coalesced rotation DST — transcript parity & immediate termina
         ),
         { numRuns: dstRunCount(50) },
       );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("flushes a pending coalesced mid-turn rotation when start() replaces an admitted placeholder or starts a new turn", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(1_700_000_000_000);
+      const { publisher, watch, abort } = createPublisherHarness();
+      const feed = publisher.thread("viewer", THREAD, abort.signal, `pending:${THREAD.threadId}`);
+      let receiver = await watch(feed.cursor());
+
+      // Tool 1 rotates on leading edge; Tool 2 sets pendingMidTurnRotate = true.
+      publisher.agent("viewer", {
+        backend: "claude",
+        notification: {
+          method: "item/completed",
+          params: {
+            threadId: THREAD.threadId,
+            item: { id: "tool-1", type: "commandExecution", command: "ls", status: "completed" },
+          },
+        },
+      });
+      expect(receiver.resetCount()).toBe(1);
+      receiver = await watch(feed.cursor());
+
+      vi.advanceTimersByTime(50);
+      publisher.agent("viewer", {
+        backend: "claude",
+        notification: {
+          method: "item/completed",
+          params: {
+            threadId: THREAD.threadId,
+            item: { id: "tool-2", type: "commandExecution", command: "pwd", status: "completed" },
+          },
+        },
+      });
+      expect(receiver.resetCount()).toBe(0);
+
+      // Concrete provider turnId replaces the admitted placeholder -> must flush SUB_RESET immediately.
+      publisher.agent("viewer", {
+        backend: "claude",
+        notification: {
+          method: "turn/started",
+          params: { threadId: THREAD.threadId, turn: { id: "real-turn-1" } },
+        },
+      });
+      expect(receiver.resetCount()).toBe(1);
+      publisher.dispose();
+      abort.abort();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("clears armed mid-turn coalescing timers when the feed detaches via authorization denial or dispose()", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(1_700_000_000_000);
+      let allow = true;
+      const abort = new AbortController();
+      const server = new NativeSubscriptionServer({
+        localId: "owner",
+        authorize: (_, path) => ({ caller: path[0]!, grants: 8191n }),
+      });
+      const publisher = createDesktopEventPublisher({
+        owner: "owner",
+        server,
+        authorized: () => allow,
+      });
+      const feed = publisher.thread("viewer", THREAD, abort.signal, "t-detach-1");
+
+      // Tool 1 rotates immediately; Tool 2 arms the trailing timer.
+      publisher.agent("viewer", {
+        backend: "claude",
+        notification: {
+          method: "item/completed",
+          params: {
+            threadId: THREAD.threadId,
+            turnId: "t-detach-1",
+            item: { id: "tool-1", type: "commandExecution", command: "ls", status: "completed" },
+          },
+        },
+      });
+      vi.advanceTimersByTime(50);
+      publisher.agent("viewer", {
+        backend: "claude",
+        notification: {
+          method: "item/completed",
+          params: {
+            threadId: THREAD.threadId,
+            turnId: "t-detach-1",
+            item: { id: "tool-2", type: "commandExecution", command: "pwd", status: "completed" },
+          },
+        },
+      });
+      expect(vi.getTimerCount()).toBe(1);
+
+      // Revoke authorization and emit an event so internal feed.deny() detaches the feed.
+      allow = false;
+      const cursorBeforeDeny = feed.cursor();
+      publisher.agent("viewer", {
+        backend: "claude",
+        notification: {
+          method: "item/completed",
+          params: {
+            threadId: THREAD.threadId,
+            turnId: "t-detach-1",
+            item: { id: "tool-3", type: "commandExecution", command: "id", status: "completed" },
+          },
+        },
+      });
+      expect(vi.getTimerCount()).toBe(0);
+      vi.advanceTimersByTime(5_000);
+      expect(feed.cursor()).toEqual(cursorBeforeDeny);
+
+      publisher.dispose();
+      abort.abort();
     } finally {
       vi.useRealTimers();
     }
