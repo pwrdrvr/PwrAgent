@@ -1441,16 +1441,21 @@ Connect a phone client C to G1 with owners A and B. Add G2, a G1–G2 link and p
 
 ### 11.5 Release gates
 
-**Evidence so far.** The [Tier 2 verification record](../pwf3-tier2-verification.md) holds the commits, commands, results and limits. It does not close a gate, freeze the wire or change a default. The gates below are unchanged.
+**Evidence so far.** Two dated documents hold it. Neither closes a gate, freezes the wire or changes a default. The gates below are unchanged.
 
-| Area | Demonstrated in the record | Still pending |
+- The [Tier 2 verification record](../pwf3-tier2-verification.md) (2026-12-23) holds the commits, commands, results and limits. It stops at CONNECT v8.
+- The [owner evidence map](../pwf3-tier2-owner-evidence.md) (2026-12-24, at `f130a3c729`) sorts 86 queries and 165 commands by whether a production owner or only a bound port was behind the test. In seven families (to-do, review, schedule, dependency, notification, queue and checkout) it runs one command each through the failure cases below and reads the result from the owner's own state.
+
+**Changes since the map.** At `d80840ba56` (2026-12-25) the registry has 87 queries and 167 commands. It added `setup.proposals`, `setup.decide` (#5824) and `messaging.unbind` (#5735), and removed none. The current desktop offer (§6.1) rose from THREADS_CORE v5, MESSAGING v2 and CONNECT v9 to v11, v3 and v10. The dispatch tests read the live registry, so they include the three additions. The map does not. Later work, such as chunked `domain.read` replies (#5825) and pull request merge methods (#5831), has its own tests. The #5831 tests run the owner's merge rules against a stubbed forge, so Git and forge writes over native federation still have no proof of real effects.
+
+| Area | Demonstrated | Still pending |
 |---|---|---|
-| Operations | Every registered query and command, direct and routed, with duplicate IDs, revocation, reconnect and receipt recovery. Owners are recording ports. Selected operations also run against isolated owner services. | Owner-visible effects of every operation and optional field |
+| Operations | Every registered query and command, direct and routed, with duplicate IDs, revocation, reconnect and receipt recovery. Owners are recording ports. Selected operations also run against real owner services, seven of them through the failure cases. | Owner-visible effects of every operation and optional field, Git writes first. The failure cases outside the map's coverage. An owner process that dies between an effect and its receipt. |
 | Mixed versions | v1.6.32 and v1.6.33 source codecs in both directions with generated values. Historical session offers are synthetic. | Historical executables and hosts |
 | Legacy removal | Source, registry and decoded-frame checks that run in CI | Standalone listener removal in 1.7.0 |
 | Graph gate (§11.4) | Four-node runs with isolated owner processes, including gateway loss and concurrent PTY and file load | Matched timings on the merged code. PTY and file latency parity is not established. |
 | Clients | Swift and Python application vectors. The phone's TypeScript client over serialized sessions. | An installed app, a physical phone and a live Cloudflare route |
-| CONNECT v9 and v10 | Not covered. The record stops at v8. | A record for message images and new-thread settings (§11.3.2), which landed later with their own tests |
+| CONNECT v9 (message images) and v10 (new-thread settings, §11.3.2) | Neither document covers them. Their own tests run the phone page over encrypted sessions, to the gateway and to one owner behind it. Images are refused with a v7 owner or a v8 gateway, and text still sends. With v9 on either, a thread starts on the owner's defaults. The provider, turn receipts and thread list are fakes. | A dated record. A real provider, a published build on either end, a physical phone and a live Cloudflare route. A Simulator test covers both versions over a local socket, but CI only bundles it. |
 
 **Tier 1 — before wire freeze and before default auto**
 
