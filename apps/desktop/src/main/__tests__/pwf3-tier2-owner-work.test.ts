@@ -243,16 +243,17 @@ it("invalidates history before readiness and fences snapshot callbacks from repl
   }
   const old = link();
   old.install!();
-  expect(order).toEqual(["cleared", "federation/eventStream/changed"]);
+  expect(order).toEqual(["federation/eventStream/changed"]);
   old.ack!();
   const current = link();
   expect(old.suspend).toHaveBeenCalledOnce();
+  expect(order.at(-1)).toBe("cleared");
   order.length = 0;
   old.install!();
   old.ack!();
   current.install!();
   current.ack!();
-  expect(order).toEqual(["cleared", "federation/eventStream/changed", "ready"]);
+  expect(order).toEqual(["federation/eventStream/changed", "ready"]);
   manager.clearAll();
   expect(current.suspend).toHaveBeenCalledOnce();
 });
