@@ -416,7 +416,8 @@ export function createDesktopEventPublisher({
       ...registration,
       capture(view: HistorySnapshot, turnId?: string) {
         const dirty = transcripts?.stream.pendingText(scope.backend, scope.threadId);
-        active ??= dirty?.turnId ?? turnId;
+        const liveTurnId = turnId && turnId !== ended ? turnId : undefined;
+        active ??= dirty?.turnId ?? liveTurnId;
         // Text that waits to replace the placeholder is not committed yet.
         const current = replaces(dirty?.turnId) ? dirty?.turnId : active;
         return window.capture(view, log.current, current, dirty?.turnId && dirty.turnId !== current ? undefined : dirty);

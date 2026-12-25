@@ -20,6 +20,9 @@ interface Options {
   cursor(thread: ThreadKey): ReplayCursor;
   visible(viewer: string, thread: ThreadKey, projectKey?: string): boolean;
   projectThreads?(viewer: string, projectKey: string, signal: AbortSignal): AsyncIterable<ThreadKey>;
+  // Allow callers that coordinate their own live feed epoch (such as
+  // bindDesktopEngine) to own the single live re-capture loop.
+  retryLive?: boolean;
 }
 
 function segment(entry: AppServerThreadEntry): HistorySegment {
@@ -138,66 +141,82 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
   return viewer => {
     if (!viewer) return;
     async function observe(thread: ThreadKey, signal: AbortSignal, history: boolean, projectKey?: string, limit?: number, selection?: HistorySelection) {
-      signal.throwIfAborted();
       const { backend, threadId } = thread;
       const visible = () => options.visible(viewer, thread, projectKey);
-      if (!isAppServerBackendKind(backend) || !visible()) return;
-      const snapshot = { ...options.cursor(thread) };
-      const media = history && options.media?.canRead(viewer, thread) ? options.media : undefined;
       const anchor = selection?.beforeTurnId;
-      const scope = JSON.stringify([viewer, backend, threadId, !!media, !!selection?.desktop]);
-      const key = projectKey === undefined ? JSON.stringify([scope, anchor]) : undefined;
-      // Never seed a new live feed from a stale provider page. Interior
-      // fills and prior pages can reuse the captured generation.
-      const live = key && !anchor && !selection?.gap && options.registry.getActiveTurnForThread?.({ backend, threadId });
-      let suffix: Cached | undefined;
-      let end = 0;
-      if (key && !live) {
-        for (const [id, cached] of cache) {
-          if (cached.scope !== scope) continue;
-          const previous = cached.view.snapshot;
-          if (previous.epoch !== snapshot.epoch || previous.seq !== snapshot.seq || cached.expires <= Date.now()) {
-            remove(id);
-            continue;
-          }
-          if (!anchor && id !== key) continue;
-          const index = anchor ? cached.view.indexOf(anchor) : cached.view.length;
-          if (index < 0) continue;
-          if ((!cached.view.previousCursor && !cached.view.hasEarlier) || (limit && index >= limit)) {
-            cache.delete(id);
-            cache.set(id, cached);
-            return cached.view;
-          }
-          if (!suffix || index > end) {
-            suffix = cached;
-            end = index;
+      const maxLiveRetries = options.retryLive === false ? 0 : 1;
+      for (let attempt = 0; ; attempt++) {
+        signal.throwIfAborted();
+        if (!isAppServerBackendKind(backend) || !visible()) return;
+        const snapshot = { ...options.cursor(thread) };
+        const media = history && options.media?.canRead(viewer, thread) ? options.media : undefined;
+        const scope = JSON.stringify([viewer, backend, threadId, !!media, !!selection?.desktop]);
+        const key = projectKey === undefined ? JSON.stringify([scope, anchor]) : undefined;
+        // Never seed a new live feed from a stale provider page. Interior
+        // fills and prior pages can reuse the captured generation.
+        const live = Boolean(key && !anchor && !selection?.gap && options.registry.getActiveTurnForThread?.({ backend, threadId }));
+        let suffix: Cached | undefined;
+        let end = 0;
+        if (key && !live) {
+          for (const [id, cached] of cache) {
+            if (cached.scope !== scope) continue;
+            const previous = cached.view.snapshot;
+            if (previous.epoch !== snapshot.epoch || previous.seq !== snapshot.seq || cached.expires <= Date.now()) {
+              remove(id);
+              continue;
+            }
+            if (!anchor && id !== key) continue;
+            const index = anchor ? cached.view.indexOf(anchor) : cached.view.length;
+            if (index < 0) continue;
+            if ((!cached.view.previousCursor && !cached.view.hasEarlier) || (limit && index >= limit)) {
+              cache.delete(id);
+              cache.set(id, cached);
+              return cached.view;
+            }
+            if (!suffix || index > end) {
+              suffix = cached;
+              end = index;
+            }
           }
         }
-      }
-      const build = async (signal: AbortSignal) => {
-        let reserved = 0;
-        const reserve = (row: AppServerThreadEntry) => {
-          const total = budget - charge(row, budget - reserved);
-          if (inFlight + total - reserved > budget) {
-            throw Object.assign(new Error("Concurrent history captures exceed budget"), { code: E.ERR_OVERLOADED_BUSY });
+        const build = async (signal: AbortSignal) => {
+          let reserved = 0;
+          const reserve = (row: AppServerThreadEntry) => {
+            const total = budget - charge(row, budget - reserved);
+            if (inFlight + total - reserved > budget) {
+              throw Object.assign(new Error("Concurrent history captures exceed budget"), { code: E.ERR_OVERLOADED_BUSY });
+            }
+            inFlight += total - reserved;
+            reserved = total;
+          };
+          try {
+            return await read({ backend, threadId }, snapshot, signal, visible, media,
+              scope, key, limit, selection, suffix, end, reserve);
+          } finally {
+            inFlight -= reserved;
           }
-          inFlight += total - reserved;
-          reserved = total;
         };
         try {
-          return await read({ backend, threadId }, snapshot, signal, visible, media,
-            scope, key, limit, selection, suffix, end, reserve);
-        } finally {
-          inFlight -= reserved;
+          if (!key) return await build(signal);
+          const result = await share(JSON.stringify([key, String(snapshot.epoch), String(snapshot.seq)]), signal, limit, build);
+          signal.throwIfAborted();
+          if (!visible() || (media && !media.canRead(viewer, thread))) return;
+          const latest = options.cursor(thread);
+          if (snapshot.epoch !== latest.epoch || snapshot.seq !== latest.seq) conflict();
+          return result;
+        } catch (error) {
+          const isConflict = error instanceof Error && "code" in error && error.code === E.ERR_CONFLICT;
+          const latest = options.cursor(thread);
+          // Re-capture on the owner when a live streaming turn advances its
+          // sequence mid-read, so viewers get a consistent snapshot and cursor
+          // instead of a spurious ERR_CONFLICT.
+          if (live && attempt < maxLiveRetries && isConflict && !signal.aborted
+            && snapshot.epoch === latest.epoch && snapshot.seq !== latest.seq) {
+            continue;
+          }
+          throw error;
         }
-      };
-      if (!key) return build(signal);
-      const result = await share(JSON.stringify([key, String(snapshot.epoch), String(snapshot.seq)]), signal, limit, build);
-      signal.throwIfAborted();
-      if (!visible() || (media && !media.canRead(viewer, thread))) return;
-      const latest = options.cursor(thread);
-      if (snapshot.epoch !== latest.epoch || snapshot.seq !== latest.seq) conflict();
-      return result;
+      }
     }
 
     async function read(thread: { backend: AppServerBackendKind; threadId: string }, snapshot: ReplayCursor,

@@ -1712,7 +1712,7 @@ it.each(["sequence", "capture", "header"])("rejects native %s failures without a
   await expect(backend.readThread({ ...thread, limit: 2 })).rejects.toMatchObject({
     code: mode === "sequence" ? E.ERR_CURSOR_EXPIRED : E.ERR_ITEM_TOO_LARGE,
   });
-  expect(continuation).toHaveBeenCalledTimes(mode === "sequence" ? 1 : 0);
+  expect(continuation).toHaveBeenCalledTimes(mode === "sequence" ? 4 : 0);
   expect(compat).not.toHaveBeenCalled();
   expect(legacy).not.toHaveBeenCalled();
 });
