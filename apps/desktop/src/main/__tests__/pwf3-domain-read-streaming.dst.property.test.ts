@@ -3,6 +3,7 @@ import * as fc from "fast-check";
 import { expect, it, onTestFinished, vi } from "vitest";
 import * as cbor from "@pwragent/federation/pwf3/cbor";
 import { type Pwf3Frame } from "@pwragent/federation/pwf3/codec";
+import * as nativeRpc from "@pwragent/federation/pwf3-transport/native-rpc";
 import { fields, Session } from "@pwragent/federation/pwf3-transport/session";
 import { type CommandReceiptStore } from "@pwragent/owner-core/pwf3-command-receipts";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
@@ -352,7 +353,10 @@ it("scaling probe: oversized domain.read encodes full payload once (O(1) encodes
   onTestFinished(() => clock.restore());
 
   for (const routed of [false, true]) {
-    const counts: Array<{ n: number; streamFrames: number; maxFrameBytes: number; cborThrows: number }> = [];
+    const counts: Array<{
+      n: number; streamFrames: number; maxFrameBytes: number;
+      cborThrows: number; streamedEncodes: number; nativeEncodes: number;
+    }> = [];
     for (const n of [700, 1400, 2800]) {
       const report = makeReport(n);
       const { server } = createOwnerServer({
@@ -366,7 +370,7 @@ it("scaling probe: oversized domain.read encodes full payload once (O(1) encodes
 
       let cborThrows = 0;
       const origEncode = cbor.encodeCbor;
-      const spy = vi.spyOn(cbor, "encodeCbor").mockImplementation((value) => {
+      const encodeCborSpy = vi.spyOn(cbor, "encodeCbor").mockImplementation((value) => {
         try {
           return origEncode(value);
         } catch (error) {
@@ -374,6 +378,8 @@ it("scaling probe: oversized domain.read encodes full payload once (O(1) encodes
           throw error;
         }
       });
+      const streamedEncodeSpy = vi.spyOn(cbor, "encodeStreamedCbor");
+      const encodeNativeSpy = vi.spyOn(nativeRpc, "encodeNativeResponse");
 
       let done = false;
       let res: Awaited<ReturnType<DomainCommandRpc["read"]>> | undefined;
@@ -383,22 +389,29 @@ it("scaling probe: oversized domain.read encodes full payload once (O(1) encodes
       });
       await drainSchedulerUntil(scheduler, () => done, 4000);
       await p;
-      spy.mockRestore();
+      const streamedEncodes = streamedEncodeSpy.mock.calls.length;
+      const nativeEncodes = encodeNativeSpy.mock.calls.length;
+      encodeCborSpy.mockRestore();
+      streamedEncodeSpy.mockRestore();
+      encodeNativeSpy.mockRestore();
 
       expect(res).toEqual({ ok: true, value: { items: [], report } });
       const streamFrames = first.frames.filter(f => f.frameType === 5);
       const maxFrameBytes = Math.max(...first.frames.map(f => f.payload.length));
-      counts.push({ n, streamFrames: streamFrames.length, maxFrameBytes, cborThrows });
+      counts.push({ n, streamFrames: streamFrames.length, maxFrameBytes, cborThrows, streamedEncodes, nativeEncodes });
       first.close();
       if (routed) last.close();
     }
 
-    // Strictly <= 256 KiB per frame, ZERO wasted 256 KiB CborSizeError double-encodes,
+    // Strictly <= 256 KiB per frame, O(1) full-payload encodes (1 on owner, 0 on
+    // gateway hops via relayed wire-byte passthrough), ZERO wasted 256 KiB throws,
     // and linear chunk growth from n -> 2n -> 4n.
     for (const row of counts) {
       expect(row.maxFrameBytes).toBeLessThanOrEqual(256 * 1024);
       expect(row.streamFrames).toBeGreaterThanOrEqual(2);
       expect(row.cborThrows).toBe(0);
+      expect(row.streamedEncodes).toBe(1);
+      expect(row.nativeEncodes).toBe(1);
     }
     const [c1, c2, c4] = counts;
     expect(c2.streamFrames).toBeLessThanOrEqual(c1.streamFrames * 2 + 1);
@@ -489,30 +502,42 @@ it("revocation mid-stream discards queued chunks via abortReply before sending E
   link.close();
 });
 
-it("Session.sendStream wakes immediately when an active RPC is aborted via abortReply", async () => {
+it("Session.sendStream wakes immediately when an in-flight RPC write is aborted via abortReply", async () => {
   const clock = createSimulatedClock();
   onTestFinished(() => clock.restore());
   const scheduler = fc.sample(fc.scheduler(), 1)[0]!;
-  const entered = Promise.withResolvers<void>();
+  let settledBeforeAbort = false;
+  let settledBeforeUnpause = false;
   let streamSendError: unknown;
-  const holder: { session?: Session } = {};
+  const holder: { link?: ScheduledLink } = {};
   const { server } = createOwnerServer({
     usageActivity: async () => {
-      entered.resolve();
-      // Abort this running RPC mid-handler, then verify sendStream rejects immediately.
-      holder.session!.abortReply(1, E.ERR_SCOPE_DENIED);
-      try {
-        await holder.session!.sendStream({
-          lane: 2, streamId: 1, flags: 0, frameType: 5, payload: fields(0, Uint8Array.of(1, 2, 3)),
-        });
-      } catch (error) {
-        streamSendError = error;
-      }
+      const activeLink = holder.link!;
+      // Hold outbound writes so sendStream pops from mux and blocks in-flight on port.write.
+      activeLink.pauseDelivery(true);
+      let settled = false;
+      const sendPromise = activeLink.receiving.sendStream({
+        lane: 2, streamId: 1, flags: 0, frameType: 5, payload: fields(0, Uint8Array.of(1, 2, 3)),
+      }).then(
+        () => { settled = true; },
+        (error: unknown) => { settled = true; streamSendError = error; },
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      settledBeforeAbort = settled;
+
+      // Abort the running RPC while outbound delivery is still paused.
+      // Only sendStream's rpc.task.signal lifetime listener can wake sendPromise before unpausing.
+      activeLink.receiving.abortReply(1, E.ERR_SCOPE_DENIED);
+      await sendPromise;
+      settledBeforeUnpause = settled;
+
+      activeLink.pauseDelivery(false);
       return { items: [], report: makeReport(1) };
     },
   });
   const link = await connectScheduled(scheduler, clock, "viewer", server, { zstd: false });
-  holder.session = link.receiving;
+  holder.link = link;
   let done = false;
   let res: Awaited<ReturnType<DomainCommandRpc["read"]>> | undefined;
   const p = link.rpc.read(usageQuery(1), 5_000, new AbortController().signal).then(r => {
@@ -521,9 +546,10 @@ it("Session.sendStream wakes immediately when an active RPC is aborted via abort
   });
   await drainSchedulerUntil(scheduler, () => done, 500);
   await p;
+  expect(settledBeforeAbort).toBe(false);
+  expect(settledBeforeUnpause).toBe(true);
   expect(streamSendError).toBeInstanceOf(Error);
   expect((streamSendError as Error).message).toContain("PWF3 stream interrupted");
   expect(res).toMatchObject({ ok: false, error: { code: E.ERR_SCOPE_DENIED } });
-  expect(link.frames.filter(f => f.frameType === 5)).toHaveLength(0);
   link.close();
 });
