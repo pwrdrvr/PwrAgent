@@ -16,8 +16,8 @@ export function encodeCbor(value: DetCbor): Buffer {
   return encodeBuffer(value, 0);
 }
 
-export function encodeStreamedCbor(value: DetCbor, budget = MAX_STREAMED_CBOR_BYTES): Buffer {
-  const data = encodeBytes(value, 0, budget, MAX_STREAMED_CBOR_BYTES);
+export function encodeStreamedCbor(value: DetCbor, budget = MAX_STREAMED_CBOR_BYTES, initialDepth = 0): Buffer {
+  const data = encodeBytes(value, initialDepth, budget, MAX_STREAMED_CBOR_BYTES);
   return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
 }
 
