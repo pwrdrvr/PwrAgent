@@ -74,6 +74,17 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
     if (session && !session.signal.aborted) return session;
   }
 
+  /**
+   * Why a session no longer serves this target. A peer often moves to a better
+   * path, such as a direct link that just opened, while its old link stays up.
+   * Only lost trust is a refusal. The other codes let the viewer ask again.
+   */
+  function retiredCode(target: string) {
+    const hop = routing?.next(target);
+    if (!routing || routing.revoked(target) || !host.full(target) || (hop && (routing.revoked(hop) || !host.full(hop)))) return E.ERR_SCOPE_DENIED;
+    return next(target) ? E.ERR_PEER_DISCONNECTED : E.ERR_PEER_OFFLINE;
+  }
+
   function access(session: Session, path: readonly string[], target: string, reviewed = false) {
     const from = session.peer;
     const source = path[0];
@@ -188,6 +199,8 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
     if (typeof method !== "string" || !supportsApplicationMethod(method)) return false;
     const invalidated = new AbortController();
     let authorized: (() => boolean) | undefined;
+    // Losing the onward path does not refuse the viewer. Losing its grant does.
+    let refusal = (): E => E.ERR_SCOPE_DENIED;
     let relay: Session | undefined;
     // When the next hop disappears, cancel queued output before the RPC
     // delegate rechecks the missing route and reports a policy failure.
@@ -200,7 +213,7 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
       if (relay?.signal.aborted) disconnected();
       else if (authorized && !authorized() && !invalidated.signal.aborted) {
         invalidated.abort();
-        session.abortReply(frame.streamId, E.ERR_SCOPE_DENIED);
+        session.abortReply(frame.streamId, refusal());
       }
     };
     const releaseIfUnsent = session.trackReply(frame.streamId, () => {
@@ -220,7 +233,8 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
               && (target !== local || path.length !== 1 || path[0] !== link.peer)) return;
             const reviewed = call.method !== "domain.read" && call.request.tag === "todo.action";
             const current = access(link, path, target, reviewed);
-            if (!current || (authorized && !authorized())) return;
+            if (authorized && !authorized()) throw Object.assign(new Error("Route retired"), { code: refusal() });
+            if (!current) return;
             function permitted(live: NonNullable<typeof current>) {
               return call.method === "domain.read" || permitsCommand(live, call.request);
             }
@@ -232,6 +246,12 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
             authorized = () => {
               const live = access(link, path, target, reviewed);
               return !!live && permitted(live) && live.onward === onward && !(required & ~live.grants);
+            };
+            refusal = () => {
+              if (target !== local && !next(target)) return retiredCode(target);
+              const live = access(link, path, target, reviewed);
+              return live && permitted(live) && live.onward !== onward && !(required & ~live.grants)
+                ? E.ERR_PEER_DISCONNECTED : E.ERR_SCOPE_DENIED;
             };
             // Device IDs are key-bound by enrollment. Only a verified transit
             // path may attest a namespace on behalf of another origin.
@@ -289,7 +309,12 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
           const live = access(session, path, target);
           return allowed(live) && live?.onward === onward && (!onward || (onward.peerReceiveScopes & 3n) === 3n);
         };
-        const binding = { authorized, invalidated: invalidated.signal };
+        refusal = () => {
+          if (target !== local && !next(target)) return retiredCode(target);
+          const live = access(session, path, target);
+          return allowed(live) && live?.onward !== onward ? E.ERR_PEER_DISCONNECTED : E.ERR_SCOPE_DENIED;
+        };
+        const binding = { authorized, refusal, invalidated: invalidated.signal };
         if (onward) {
           watch(onward);
           return { ok: true as const, value: { ...binding, next: sessions.get(onward)!.history } };
@@ -346,21 +371,18 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
     const { history, domain } = sessions.get(session)!;
     const route = session.peer === peer ? undefined : { target: peer, path: [local] };
     const allowed = () => next(peer) === session;
-    const guard = async <T>(signal: AbortSignal, read: (active: AbortSignal) => Promise<Pwf3IpcResult<T>>,
-      dispatch = false) => {
+    const guard = async <T>(signal: AbortSignal, read: (active: AbortSignal) => Promise<Pwf3IpcResult<T>>) => {
       if (session.signal.aborted) return failure(session.closeCode ?? E.ERR_PEER_DISCONNECTED);
-      if (!allowed()) return failure(E.ERR_SCOPE_DENIED);
+      if (!allowed()) return failure(retiredCode(peer));
       const task = new AbortController();
       // The RPC owns transport closure, including the retryable outcome
       // when a command was accepted but its receipt never arrived.
       let retired: E | undefined;
       const check = () => {
-        if (session.signal.aborted || task.signal.aborted) return;
-        const current = next(peer);
-        if (current === session) return;
-        // Discard the old reply. Only a live replacement permits dispatch
-        // recovery, which performs a separately authorized receipt lookup.
-        retired = dispatch && current ? E.ERR_PEER_DISCONNECTED : E.ERR_SCOPE_DENIED;
+        if (session.signal.aborted || task.signal.aborted || allowed()) return;
+        // Discard the old reply. Only a live replacement permits another read,
+        // or dispatch recovery through a separately authorized receipt lookup.
+        retired = retiredCode(peer);
         task.abort();
       };
       checks.add(check);
@@ -396,7 +418,7 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
         read: <Q extends DomainRead>(request: Q, budget: number, signal: AbortSignal) =>
           guard(signal, active => domain.read(request, budget, active, route)),
         dispatch: (request: Dispatch, budget: number, signal: AbortSignal) =>
-          guard(signal, active => domain.dispatch(request, budget, active, route), true),
+          guard(signal, active => domain.dispatch(request, budget, active, route)),
         receipt: (request: Lookup, budget: number, signal: AbortSignal) =>
           guard(signal, active => domain.receipt(request, budget, active, route)),
       },
@@ -425,13 +447,13 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
     };
     const check = () => {
       if (session?.signal.aborted) failed(session.closeCode ?? E.ERR_PEER_DISCONNECTED);
-      else if (session && next(owner) !== session) failed(E.ERR_SCOPE_DENIED);
+      else if (session && next(owner) !== session) failed(retiredCode(owner));
     };
     const client = new NativeSubscriptionClient<S, T>({
       ...view, caller: local, failed,
       async read(link, signal) {
         const snapshot = await view.read(signal);
-        if (next(owner) !== link) throw E.ERR_SCOPE_DENIED;
+        if (next(owner) !== link) throw retiredCode(owner);
         return snapshot;
       },
       apply(state, batch) {

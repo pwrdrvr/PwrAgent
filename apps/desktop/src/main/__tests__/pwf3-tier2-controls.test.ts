@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import { Pwf3GrantScope, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import type { AgentMemoryArgs, AgentMemoryRequest } from "@pwragent/shared/contracts/agent-memory";
 import { AgentMemoryStore } from "../app-server/agent-memory-store";
 import { expect, it, vi } from "vitest";
@@ -632,6 +633,55 @@ it.each([false, true])("returns only owner-observed application, capture, load a
   expect(legacy).not.toHaveBeenCalled();
 });
 
+it.each([false, true])("allows normal full peers to observe PwrSnap and load on THREADS_CORE v6 while keeping admin operations fenced (routed %s)", async routed => {
+  const { owner, viewer, backend, legacy } = await network(routed, false, undefined, undefined, undefined, false);
+  const load = { cpuCount: 8, loadAvg1: 0.5, loadAvg5: 1.25, loadAvg15: 0.75, availableMemoryBytes: 4096, sampledAt: 456 };
+  const capture = { connectionId: "pwrsnap", displayName: "PwrSnap", availability: "running", configured: true };
+  Object.assign(owner.desktop.admin!, { getLoadStatus: async () => load });
+  Object.assign(owner.desktop.backend, { readPwrSnapConnectionStatus: async () => capture });
+
+  expect(viewer.engine.client("owner")?.hasScope(Pwf3GrantScope.SCOPE_PEER_ADMIN)).toBe(false);
+  expect(await backend.getLoadStatus()).toEqual(load);
+  expect(await backend.readPwrSnapConnectionStatus()).toEqual(capture);
+
+  // Non-viewer observation and legacy admin selectors still require SCOPE_PEER_ADMIN.
+  await expect(backend.readDesktop({ tag: "admin.capture", selector: {} })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  await expect(backend.readDesktop({ tag: "admin.capture", selector: { observation: true } })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  await expect(backend.readDesktop({ tag: "admin.load", selector: {} })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  await expect(backend.readDesktop({ tag: "admin.load", selector: { observation: true } })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+
+  // Application launcher discovery, arbitrary workspace stat, and app launch remain admin-only.
+  await expect(backend.readApplications()).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  await expect(backend.applicationWorkspaceExists("/repo")).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  await expect(backend.openApplication({ applicationId: "vscode", kind: "editor", targetPath: "/repo" })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+
+  // Revoking pwrsnap_connection denies viewer capture observation without affecting load observation.
+  const index = owner.caps.indexOf("pwrsnap_connection");
+  if (index >= 0) owner.caps.splice(index, 1);
+  await expect(backend.readPwrSnapConnectionStatus()).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(await backend.getLoadStatus()).toEqual(load);
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("falls back to v5 admin observation against THREADS_CORE v5 owners (peerAdmin %s)", async peerAdmin => {
+  const { owner, viewer, backend, legacy } = await network(false, false, undefined, undefined, 5, peerAdmin);
+  const load = { cpuCount: 4, loadAvg1: 1.0, loadAvg5: 1.0, loadAvg15: 1.0, availableMemoryBytes: 2048, sampledAt: 789 };
+  const capture = { connectionId: "pwrsnap", displayName: "PwrSnap", availability: "installed", configured: false };
+  Object.assign(owner.desktop.admin!, { getLoadStatus: async () => load });
+  Object.assign(owner.desktop.backend, { readPwrSnapConnectionStatus: async () => capture });
+
+  expect(viewer.engine.client("owner")?.threadsVersion).toBe(5);
+  expect(viewer.engine.client("owner")?.hasScope(Pwf3GrantScope.SCOPE_PEER_ADMIN)).toBe(peerAdmin);
+  if (peerAdmin) {
+    expect(await backend.getLoadStatus()).toEqual(load);
+    expect(await backend.readPwrSnapConnectionStatus()).toEqual(capture);
+  } else {
+    await expect(backend.getLoadStatus()).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+    await expect(backend.readPwrSnapConnectionStatus()).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  }
+  expect(legacy).not.toHaveBeenCalled();
+});
+
 it.each([false, true])("keeps admission evidence, bounded search variants and owner workspace revisions (routed %s)", async routed => {
   const { owner, backend, legacy } = await network(routed);
   const thread = { backend: "codex", threadId: "t" } as const;
@@ -640,7 +690,8 @@ it.each([false, true])("keeps admission evidence, bounded search variants and ow
     pendingRequest: { method: "approval", params: { threadId: "t", requestId: "r", prompt: "Continue?", turnId: null } } };
   const search = vi.fn(async (_request: unknown) => ({ threads: [], totalCount: 9, truncated: true }));
   const jump = vi.fn(async (_request: unknown) => ({ results: [summary], incomplete: true, notes: ["warming"] }));
-  const range = { revision: "rev", ownerEpoch: "epoch", start: 10, count: 3 };
+  // A viewer retains rows by content revision, never by the owner's snapshot ID.
+  const range = { revision: "counts", ownerEpoch: "epoch", start: 10, count: 3 };
   const page = { protocol: 2, queryKey: "owner-key", generation: "rev", countsRevision: "counts", ownerEpoch: "epoch",
     observation: 6, coverage: { state: "complete" }, counts: { total: 21, active: 1, unread: 1, review: 0 },
     rangeUnchanged: { start: 10, count: 3 }, rangeStart: 10, entries: [], directories: [], nextCursor: "next", complete: false };

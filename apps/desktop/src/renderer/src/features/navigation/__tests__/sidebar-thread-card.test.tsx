@@ -2023,6 +2023,41 @@ describe("sidebar thread card", () => {
     ]]);
   });
 
+  it("skips applicationWorkspaceExists across N hovered cards when the remote peer exposes no terminals", async () => {
+    const emptyApps = {
+      ...APPLICATIONS,
+      editors: [],
+      terminals: [],
+    };
+    const readApplications = vi.fn(async () => ({ applications: emptyApps }));
+    const applicationWorkspaceExists = vi.fn(async () => true);
+    (window as { pwragent?: unknown }).pwragent = {
+      openApplication: vi.fn(),
+      readApplications,
+      applicationWorkspaceExists,
+    };
+    const threads = ["a", "b", "c", "d"].map((id) => {
+      const row = peerThread(id);
+      row.linkedDirectories = [{ ...row.linkedDirectories![0]!, worktreePath: `/wt/${id}` }];
+      return row;
+    });
+    renderSidebar({ threads });
+    const a = screen.getByText("Thread a");
+    move(document.querySelector(".sidebar")!, a);
+    await act(async () => vi.advanceTimersByTime(PROJECT_CARD_HOVER_DELAY_MS));
+    let previous = a;
+    for (const label of ["Thread b", "Thread c", "Thread d"]) {
+      const next = screen.getByText(label);
+      await act(async () => {
+        move(previous, next);
+        vi.advanceTimersByTime(HOVER_CARD_SWAP_REST_MS);
+      });
+      previous = next;
+    }
+    expect(readApplications).toHaveBeenCalledTimes(1);
+    expect(applicationWorkspaceExists).not.toHaveBeenCalled();
+  });
+
   it("removes the terminal from an open card when the owner revokes remote_window", async () => {
     const readApplications = vi.fn(async () => ({ applications: APPLICATIONS }));
     (window as { pwragent?: unknown }).pwragent = { openApplication: vi.fn(), readApplications, applicationWorkspaceExists: async () => true };

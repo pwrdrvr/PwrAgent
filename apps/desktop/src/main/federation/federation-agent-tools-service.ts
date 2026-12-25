@@ -3,6 +3,8 @@ import path from "node:path";
 import { PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE } from "@pwragent/shared/provider-automation-policy";
 import { isProviderAutomationRestrictedError } from "../settings/provider-automation-policy-service";
 import { hasFederationErrorCode } from "./federation-rpc";
+import { isOutcomeUnknown } from "./pwf3-command-outcome";
+import { threadTodoStartUnconfirmedMessage } from "@pwragent/shared/contracts/thread-todos";
 import type {
   AppServerThreadMessageOrigin,
   AppServerTurnInputItem,
@@ -88,6 +90,7 @@ import { CreatedThreadPublication } from "./turn-input-viewers";
 import { rememberBoundedMap } from "../bounded-map";
 import {
   getThreadToolsOwner,
+  isPwf3ObservationDeniedError,
   type ThreadToolsOwner,
 } from "./owner-access";
 
@@ -438,22 +441,31 @@ async function queryInstanceLoad(
   },
   instance: FederationInstanceDescriptor,
 ): Promise<FederationLoadStatus | undefined> {
+  if (instance.isLocal) {
+    try {
+      return await params.collectLoadStatus();
+    } catch (error) {
+      log.debug("instance load query failed", {
+        instanceId: instance.instanceId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return undefined;
+    }
+  }
+  const target: FederationRemoteTarget = { scope: "remote", instanceId: instance.instanceId };
   if (
-    !instance.isLocal
-    && (
-      instance.status !== "connected"
-      || !instance.capabilities.includes("thread_navigation")
-    )
+    instance.status !== "connected"
+    || !instance.capabilities.includes("thread_navigation")
+    || params.runtime.canObserveRemoteLoadStatus?.(target) === false
   ) {
     return undefined;
   }
   try {
-    return instance.isLocal
-      ? await params.collectLoadStatus()
-      : await params.runtime
-          .remoteBackend({ scope: "remote", instanceId: instance.instanceId })
-          .getLoadStatus();
+    return await params.runtime.remoteBackend(target).getLoadStatus();
   } catch (error) {
+    if (isPwf3ObservationDeniedError(error)) {
+      params.runtime.noteRemoteLoadScopeDenied?.(target);
+    }
     log.debug("instance load query failed", {
       instanceId: instance.instanceId,
       error: error instanceof Error ? error.message : String(error),
@@ -908,29 +920,39 @@ async function createInstanceThread(
         context.backend, context.threadId, context.turnId, context.callId,
       ])).digest("hex")}`
     : undefined;
-  const response = await backend.materializeDirectoryLaunchpad(
-    {
-      ...(operationId ? { operationId } : {}),
-      directoryKey: args.projectKey,
-      launchpad: draft,
-      ...(groupingParent
-        ? {
-            parentThreadId: groupingParent.threadId,
-            parentThreadBackend: groupingParent.backend,
-            ...(parentThreadInstanceId
-              ? { parentThreadInstanceId }
-              : {}),
-          }
-        : {}),
-      ...(input.length > 0 ? { input } : {}),
-      ...(environment.selector
-        ? { codexEnvironmentSelector: environment.selector }
-        : {}),
-      ...(args.worktreeBase ? { worktreeBase: args.worktreeBase } : {}),
-      ...(args.requiredWorkMode ? { requiredWorkMode: args.requiredWorkMode } : {}),
-    },
-    { messageOrigin },
-  );
+  let response: Awaited<ReturnType<typeof backend.materializeDirectoryLaunchpad>>;
+  try {
+    response = await backend.materializeDirectoryLaunchpad(
+      {
+        ...(operationId ? { operationId } : {}),
+        directoryKey: args.projectKey,
+        launchpad: draft,
+        ...(groupingParent
+          ? {
+              parentThreadId: groupingParent.threadId,
+              parentThreadBackend: groupingParent.backend,
+              ...(parentThreadInstanceId
+                ? { parentThreadInstanceId }
+                : {}),
+            }
+          : {}),
+        ...(input.length > 0 ? { input } : {}),
+        ...(environment.selector
+          ? { codexEnvironmentSelector: environment.selector }
+          : {}),
+        ...(args.worktreeBase ? { worktreeBase: args.worktreeBase } : {}),
+        ...(args.requiredWorkMode ? { requiredWorkMode: args.requiredWorkMode } : {}),
+      },
+      { messageOrigin },
+    );
+  } catch (error) {
+    if (!isOutcomeUnknown(error)) throw error;
+    // Never report this as a failed start: a retry could create a second thread.
+    log.warn("create_instance_thread outcome unknown", {
+      instanceId: instance.instanceId, error: error instanceof Error ? error.message : String(error),
+    });
+    return failure("outcome_unknown", threadTodoStartUnconfirmedMessage(instance.label));
+  }
   const publicationKey = JSON.stringify([context.backend, context.threadId, context.turnId,
     instance.instanceId, response.backend, response.threadId]);
   let published = publications.get(publicationKey);

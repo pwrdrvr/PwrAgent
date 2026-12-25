@@ -1,8 +1,10 @@
+import { threadTodoStartUnconfirmedMessage } from "@pwragent/shared/contracts/thread-todos";
 import { buildPwrAgentFederationToolDefinitions, normalizePwrAgentFederationRequest } from "../agent-tools/pwragent-federation-agent-tools";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import type {
   CreateInstanceThreadResult,
   CreateInstanceThreadToolArgs,
@@ -289,6 +291,23 @@ it("materializes only an explicitly approved Daybreak program still offered by t
   expect(materializeDirectoryLaunchpad).toHaveBeenLastCalledWith(expect.objectContaining({
     launchpad: expect.not.objectContaining({ cyberAccessProgram: expect.any(String) }),
   }), expect.anything());
+});
+
+it.each([
+  [{ uncertain: true }, { code: "outcome_unknown", message: threadTodoStartUnconfirmedMessage("Local Mac") }],
+  [{}, { code: "internal_error", message: "Reply lost" }],
+] as const)("never reports a creation that may have run as failed (%o)", async (detail, error) => {
+  const directory = { key: "dir:/repo", kind: "directory" as const, label: "Repo", path: "/repo", threadKeys: [], needsAttentionCount: 0 };
+  const handler = createFederationAgentToolsHandler({
+    collectHostInfo: async () => localHostInfo, resolveCallerExecutionMode: () => "full-access",
+    runtime: buildRuntime({ health: async () => buildHealth(), localBackend: (() => ({
+      readPopulation: async () => buildSnapshot({ directories: [directory] }),
+      listBackends: async () => ({ backends: [] }),
+      materializeDirectoryLaunchpad: async () => { throw Object.assign(new Error("Reply lost"), detail); },
+    })) as never }),
+  });
+  expect(await handler({ operation: "create_instance_thread", context,
+    args: { instanceId: "pwr_local", projectKey: directory.key } })).toEqual({ ok: false, error });
 });
 
 it("uses the project catalog and replaces saved speed before creating the thread", async () => {
@@ -678,6 +697,87 @@ describe("federation agent tools service", () => {
     // Only load-eligible peers are queried at all.
     expect(remoteBackend.mock.calls.map(([target]) => target.instanceId).sort())
       .toEqual(["pwr_slow", "pwr_studio"]);
+  });
+
+  it("gates remote load queries via canObserveRemoteLoadStatus and records scope/profile denials", async () => {
+    const localLoad: FederationLoadStatus = {
+      loadAvg1: 0.5,
+      loadAvg5: 0.4,
+      loadAvg15: 0.3,
+      availableMemoryBytes: 32_000_000_000,
+      sampledAt: 1_000,
+    };
+    const canObserveRemoteLoadStatus = vi.fn(
+      (target: { instanceId: string }) => target.instanceId !== "pwr_v5_suppressed",
+    );
+    const noteRemoteLoadScopeDenied = vi.fn();
+    const remoteBackend = vi.fn(
+      (target: { instanceId: string }) =>
+        ({
+          getLoadStatus: async () => {
+            const code = target.instanceId === "pwr_routed_denied"
+              ? WireErrorCode.ERR_SCOPE_DENIED
+              : WireErrorCode.ERR_PROFILE_UNSUPPORTED;
+            throw Object.assign(new Error(`PWF3 request failed (${code})`), { code });
+          },
+        }) as unknown as ReturnType<DesktopFederationRuntime["remoteBackend"]>,
+    );
+    const handler = createFederationAgentToolsHandler({
+      collectHostInfo: async () => localHostInfo,
+      collectLoadStatus: async () => localLoad,
+      runtime: buildRuntime({
+        health: async () =>
+          buildHealth({
+            peers: [
+              {
+                id: "pwr_v5_suppressed",
+                label: "Older v5 Peer",
+                role: "client",
+                status: "connected",
+                capabilities: ["thread_navigation"],
+              },
+              {
+                id: "pwr_routed_denied",
+                label: "Routed Peer",
+                role: "client",
+                status: "connected",
+                capabilities: ["thread_navigation"],
+              },
+              {
+                id: "pwr_routed_old",
+                label: "Old Routed Peer",
+                role: "client",
+                status: "connected",
+                capabilities: ["thread_navigation"],
+              },
+            ],
+          }),
+        canObserveRemoteLoadStatus:
+          canObserveRemoteLoadStatus as unknown as DesktopFederationRuntime["canObserveRemoteLoadStatus"],
+        noteRemoteLoadScopeDenied:
+          noteRemoteLoadScopeDenied as unknown as DesktopFederationRuntime["noteRemoteLoadScopeDenied"],
+        remoteBackend:
+          remoteBackend as unknown as DesktopFederationRuntime["remoteBackend"],
+      }),
+    });
+
+    const response = await handler({
+      operation: "list_federation_instances",
+      context,
+      args: { includeLoad: true },
+    });
+
+    expect(response.ok).toBe(true);
+    expect(remoteBackend.mock.calls.map(([target]) => target.instanceId).sort())
+      .toEqual(["pwr_routed_denied", "pwr_routed_old"]);
+    expect(noteRemoteLoadScopeDenied).toHaveBeenCalledWith({
+      scope: "remote",
+      instanceId: "pwr_routed_denied",
+    });
+    expect(noteRemoteLoadScopeDenied).toHaveBeenCalledWith({
+      scope: "remote",
+      instanceId: "pwr_routed_old",
+    });
   });
 
   it("does not fan out load queries unless includeLoad is set", async () => {

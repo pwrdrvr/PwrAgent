@@ -145,7 +145,7 @@ it("denies every registered operation without its feature or grants", async () =
   const open = profile();
   const denied = { code: E.ERR_SCOPE_DENIED };
   expect(Object.keys(queries)).toHaveLength(86);
-  expect(Object.keys(commands)).toHaveLength(165);
+  expect(Object.keys(commands)).toHaveLength(166);
   for (const grants of [8191n, 0n]) {
     const owner = open({ capabilities: () => grants ? [] : FEDERATION_CAPABILITIES });
     const caller = { ...context, grants };

@@ -12,6 +12,7 @@ import {
   authorizePwf3Operation, PeerRole, route as routeSchema, type Dispatch, type DomainRead, type Lookup, type Receipt,
 } from "@pwragent/shared/contracts/pwf3-registry";
 import { encodeValue, SchemaError } from "@pwragent/shared/contracts/pwf3-schema";
+import { reportDropped } from "../app-server/pwf3-reply-drift";
 import type { DomainDispatcher, OwnerContext, QueryResult } from "../app-server/pwf3-domain-dispatch";
 
 type Method = "domain.read" | "command.dispatch" | "command.receipt";
@@ -35,6 +36,11 @@ function denied(): never {
   throw Object.assign(new Error("Denied domain request"), { code: E.ERR_SCOPE_DENIED });
 }
 
+// The dispatch left this process, and its answer cannot be used. Why the link
+// closed or the authority changed says nothing about what the owner did, so
+// this must never look like the owner's refusal.
+const lost = failure(E.ERR_PEER_DISCONNECTED);
+
 function errorResult(error: unknown) {
   if (error instanceof Error && "code" in error && typeof error.code === "number"
     && Object.hasOwn(wireRetryable, error.code)) return failure(error.code as E);
@@ -47,7 +53,9 @@ export class DomainCommandRpc {
   constructor(private readonly session: Session, private readonly nextId: () => number) {}
 
   close() {
-    for (const call of this.pending.values()) call.finish(failure(this.session.closeCode ?? E.ERR_PEER_DISCONNECTED));
+    for (const { call, finish } of this.pending.values()) {
+      finish(call.method === "command.dispatch" ? lost : failure(this.session.closeCode ?? E.ERR_PEER_DISCONNECTED));
+    }
   }
 
   read<Q extends DomainRead>(request: Q, budget: number, signal: AbortSignal, route?: CollectionRoute) {
@@ -98,7 +106,7 @@ export class DomainCommandRpc {
     const { call, finish } = pending;
     try {
       const code = authorizeNative(this.session, "outgoing", call.method, call.params, call.route);
-      if (code) finish(failure(code));
+      if (code) finish(call.method === "command.dispatch" ? lost : failure(code));
       else if (call.method === "command.receipt" && (pending.grants & ~this.session.peerReceiveScopes)) {
         finish(failure(E.ERR_SCOPE_DENIED));
       } else if (frame.frameType === 3) {
@@ -171,6 +179,7 @@ export class DomainCommandRpc {
     const method = envelope.get(1);
     if (method !== "domain.read" && method !== "command.dispatch" && method !== "command.receipt") return false;
     let result: Pwf3IpcResult<DetCbor>;
+    let ran = false;
     try {
       const params = envelope.get(3);
       if (params === undefined) throw new RangeError();
@@ -189,15 +198,19 @@ export class DomainCommandRpc {
         const context = this.admit(server, call, route);
         const remaining = uint(envelope.get(2)) - Math.ceil(performance.now() - start);
         const response = await this.serve(server, call, route, context, remaining, signal);
+        ran = call.method === "command.dispatch";
         const current = this.admit(server, call, route);
         if (current.callerNamespace !== context.callerNamespace || current.role !== context.role) denied();
         // Lookup omits the input that determined the original grant mask.
         // On any narrowing require a fresh lookup under current authority.
         if (call.method === "command.receipt" && (context.grants & ~current.grants)) denied();
-        result = response.ok ? encodeNativeResponse(call, response.value, false) : response;
+        result = response.ok ? encodeNativeResponse(call, response.value, false,
+          reportDropped) : response;
       }
     } catch (error) {
-      result = errorResult(error);
+      // Authority that narrowed while the command ran withholds the receipt.
+      // It cannot undo the command, so do not answer with a refusal.
+      result = ran ? failure(E.ERR_INTERNAL) : errorResult(error);
     }
     if (!signal.aborted && !this.session.signal.aborted) {
       // A valid result can exceed the RPC byte limit once framed. Reply on

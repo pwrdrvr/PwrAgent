@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { registerApplicationIpcHandlers } from "../shell/ipc/applications";
 import { APPLICATION_WORKSPACE_EXISTS_CHANNEL, MARKDOWN_FILE_READ_CHANNEL, MARKDOWN_COPY_SAVE_CHANNEL, MARKDOWN_COPY_REVEAL_CHANNEL, TRANSCRIPT_FILES_RESOLVE_CHANNEL } from "../../shared/ipc";
+import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import type {
   DesktopApplicationsSnapshot,
   OpenDesktopApplicationRequest,
@@ -63,6 +64,8 @@ const mocks = vi.hoisted(() => {
     ),
     remoteBackend,
     remoteBackendForTarget: vi.fn(() => remoteBackend),
+    canAccessRemoteApplications: vi.fn(() => true),
+    noteRemoteApplicationsScopeDenied: vi.fn(),
     showThreadFromToolOutputIncidentExplorer: vi.fn(),
     showToolOutputIncidentExplorerWindow: vi.fn(),
   };
@@ -99,6 +102,8 @@ vi.mock("../settings/application-discovery", () => ({
 
 vi.mock("../federation/federation-runtime", () => ({
   getDesktopFederationRuntime: () => ({
+    canAccessRemoteApplications: mocks.canAccessRemoteApplications,
+    noteRemoteApplicationsScopeDenied: mocks.noteRemoteApplicationsScopeDenied,
     remoteBackend: mocks.remoteBackendForTarget,
     resolveTranscriptFiles: mocks.resolveTranscriptFiles,
     pullMarkdownFile: mocks.pullMarkdownFile,
@@ -135,6 +140,10 @@ describe("application IPC", () => {
     mocks.discoverDesktopApplications.mockClear();
     mocks.openDesktopApplication.mockClear();
     mocks.remoteBackendForTarget.mockClear();
+    mocks.remoteBackend.applicationWorkspaceExists.mockClear();
+    mocks.canAccessRemoteApplications.mockReset();
+    mocks.canAccessRemoteApplications.mockReturnValue(true);
+    mocks.noteRemoteApplicationsScopeDenied.mockClear();
     mocks.showThreadFromToolOutputIncidentExplorer.mockClear();
     mocks.showToolOutputIncidentExplorerWindow.mockClear();
   });
@@ -355,6 +364,74 @@ describe("application IPC", () => {
     expect(mocks.readApplications).toHaveBeenCalledTimes(1);
     expect(mocks.discoverDesktopApplications).not.toHaveBeenCalled();
     expect(response).toEqual({ applications: remoteApplications });
+  });
+
+  it("suppresses remote applications:read and applications:workspace-exists when the peer lacks SCOPE_PEER_ADMIN", async () => {
+    const { APPLICATIONS_READ_CHANNEL } = await import("../../shared/ipc");
+    registerApplicationIpcHandlers();
+    mocks.canAccessRemoteApplications.mockReturnValue(false);
+    const federationTarget = { scope: "remote" as const, instanceId: "normal-full-peer" };
+
+    const readResponse = await mocks.handlers.get(APPLICATIONS_READ_CHANNEL)?.({}, {
+      federationTarget,
+    } satisfies ReadDesktopApplicationsRequest);
+    const existsResponse = await mocks.handlers.get(APPLICATION_WORKSPACE_EXISTS_CHANNEL)?.({}, {
+      federationTarget,
+      targetPath: "/remote/repo",
+    });
+
+    expect(mocks.canAccessRemoteApplications).toHaveBeenCalledWith(federationTarget);
+    expect(mocks.remoteBackendForTarget).not.toHaveBeenCalled();
+    expect(mocks.readApplications).not.toHaveBeenCalled();
+    expect(mocks.remoteBackend.applicationWorkspaceExists).not.toHaveBeenCalled();
+    expect(readResponse).toMatchObject({
+      applications: { editors: [], terminals: [] },
+    });
+    expect(existsResponse).toBe(false);
+  });
+
+  it("degrades cleanly without IPC rejection when a routed peer returns ERR_SCOPE_DENIED", async () => {
+    const { APPLICATIONS_READ_CHANNEL } = await import("../../shared/ipc");
+    registerApplicationIpcHandlers();
+    const denied = Object.assign(new Error("PWF3 request failed (514)"), {
+      code: WireErrorCode.ERR_SCOPE_DENIED,
+    });
+    const unsupported = Object.assign(new Error("PWF3 request failed (512)"), {
+      code: WireErrorCode.ERR_PROFILE_UNSUPPORTED,
+    });
+    mocks.readApplications.mockRejectedValueOnce(denied);
+    mocks.remoteBackend.applicationWorkspaceExists.mockRejectedValueOnce(denied);
+    const federationTarget = { scope: "remote" as const, instanceId: "routed-peer" };
+
+    await expect(mocks.handlers.get(APPLICATIONS_READ_CHANNEL)?.({}, {
+      federationTarget,
+    } satisfies ReadDesktopApplicationsRequest)).resolves.toMatchObject({
+      applications: { editors: [], terminals: [] },
+    });
+    expect(mocks.noteRemoteApplicationsScopeDenied).toHaveBeenCalledWith(federationTarget);
+    await expect(mocks.handlers.get(APPLICATION_WORKSPACE_EXISTS_CHANNEL)?.({}, {
+      federationTarget,
+      targetPath: "/remote/repo",
+    })).resolves.toBe(false);
+    expect(mocks.noteRemoteApplicationsScopeDenied).toHaveBeenCalledTimes(2);
+
+    mocks.readApplications.mockRejectedValueOnce(unsupported);
+    mocks.remoteBackend.applicationWorkspaceExists.mockRejectedValueOnce(unsupported);
+    await expect(mocks.handlers.get(APPLICATIONS_READ_CHANNEL)?.({}, {
+      federationTarget,
+    } satisfies ReadDesktopApplicationsRequest)).resolves.toMatchObject({
+      applications: { editors: [], terminals: [] },
+    });
+    await expect(mocks.handlers.get(APPLICATION_WORKSPACE_EXISTS_CHANNEL)?.({}, {
+      federationTarget,
+      targetPath: "/remote/repo",
+    })).resolves.toBe(false);
+    expect(mocks.noteRemoteApplicationsScopeDenied).toHaveBeenCalledTimes(4);
+
+    mocks.readApplications.mockRejectedValueOnce(new Error("Peer disconnected"));
+    await expect(mocks.handlers.get(APPLICATIONS_READ_CHANNEL)?.({}, {
+      federationTarget,
+    } satisfies ReadDesktopApplicationsRequest)).rejects.toThrow("Peer disconnected");
   });
 
   it("opens the thread-scoped tool-output incident explorer", async () => {

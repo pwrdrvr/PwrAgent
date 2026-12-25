@@ -7,6 +7,7 @@ import type { RunThreadTodoActionRequest, ThreadTodo } from "@pwragent/shared/co
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import type { Dispatch, Lookup } from "@pwragent/shared/contracts/pwf3-registry";
+import { reportReplyDrift } from "../app-server/pwf3-reply-drift";
 import type { OwnerCommands } from "../app-server/pwf3-domain-dispatch";
 import type { DomainCommandRpc, DomainServer } from "./pwf3-domain-command-rpc";
 
@@ -82,7 +83,7 @@ export function reviewedTodoOwner(owner: string, store: () => CommandReceiptStor
   get: ReviewedTodoWorkflow["get"], run: ReviewedTodoWorkflow["run"],
 ): NonNullable<DomainServer["owner"]> {
   let receipts: CommandReceipts | undefined;
-  const ledger = () => receipts ??= new CommandReceipts(owner, store(), encodeCbor);
+  const ledger = () => receipts ??= new CommandReceipts(owner, store(), encodeCbor, undefined, reportReplyDrift);
   return {
     read() { throw new CommandError(E.ERR_PROFILE_UNSUPPORTED); },
     receipt(request, caller) {

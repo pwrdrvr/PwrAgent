@@ -24,7 +24,7 @@ import type { MessagingPlatformStatus } from "@pwragent/shared/contracts/messagi
 import type { FactoryPeerProjectsResponse } from "@pwragent/shared/factory-projection";
 import { resolveDurableFederationCallerOrigin } from "@pwragent/shared/provider-automation-policy";
 import { assertDesktopProviderAutomationAllowed } from "../settings/provider-automation-policy-service";
-import { projectCodexEnvironmentRuntimeForWire } from "../app-server/pwf3-owner-projections";
+import { projectCodexEnvironmentRuntimeForWire, projectCreatedThread } from "../app-server/pwf3-owner-projections";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { commandHandlers, DomainDispatcher, type OwnerCommands, type OwnerContext, type OwnerQueries } from "../app-server/pwf3-domain-dispatch";
 import type { FederationServices } from "./federation-services";
@@ -262,6 +262,7 @@ const commandBindings = {
   "handoff.send": ["handoffSend", "thread_handoff"],
   "handoff.import": ["handoffImport", "thread_handoff"],
   "messaging.deliver": ["messagingDeliver", "messaging_route"],
+  "messaging.unbind": ["messagingUnbind", "messaging_binding_revoke_v1"],
   "file.push": ["filePush", "file_push"],
   "messaging.exportOriginal": ["messagingExportOriginal", "messaging_original_attachments_v1"],
   "pty.rename": ["ptyRename", "remote_pty"],
@@ -622,7 +623,7 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
       const result = { backend: created.backend, threadId: created.threadId };
       options.recordCreation(context.threadAuthority, result);
       if (title !== undefined) await registry.renameThread({ ...result, name: title });
-      return { ...completed, result: omitUndefinedFields(created) };
+      return { ...completed, result: omitUndefinedFields(projectCreatedThread("thread.create", created)) };
     },
     async threadFork(thread, { turnId, title, projectKey, ...settings }, context) {
       if (!options.recordCreation || !context.threadAuthority) return failed;
@@ -640,7 +641,7 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
       const result = { backend: fork.backend, threadId: fork.threadId };
       options.recordCreation(context.threadAuthority, result);
       if (title !== undefined) await registry.renameThread({ ...result, name: title });
-      return { ...completed, result: omitUndefinedFields(fork) };
+      return { ...completed, result: omitUndefinedFields(projectCreatedThread("thread.fork", fork)) };
     },
     async threadLock(thread, { enabled, placementInput }, context) {
       const result = await registry.setThreadLock({ ...local(thread), locked: enabled, ...placementInput }, {
@@ -1058,16 +1059,24 @@ function bindPty(pty: NonNullable<DesktopDomainOptions["pty"]>, writes: Partial<
   };
 }
 
+function isViewerAdminObservation(request: Request): request is Extract<DomainRead, { tag: "admin.capture" | "admin.load" }> {
+  return (request.tag === "admin.capture" || request.tag === "admin.load")
+    && request.selector.observation === true
+    && request.selector.viewer === true;
+}
+
 function check(options: DesktopDomainOptions, context: OwnerContext, request: Request, executing = false) {
   const viewer = context.authenticatedOrigin;
   const read = "selector" in request;
   const target = read ? request.selector : request.target;
   const mask = request.tag === "operator.respond" && request.target.operatorAction === "markSeen" ? 3n
+    : isViewerAdminObservation(request) ? (request.tag === "admin.capture" ? 3n : 1n)
     : read ? queries[request.tag].mask : commands[request.tag].mask;
   const capability = request.tag === "operator.queue" && request.selector.kind === "listDismissed" ? "operator_questions"
     : request.tag === "operator.respond" && request.target.operatorAction === "dismiss" ? "operator_questions"
     : request.tag === "thread.admission" && request.selector.ownerAdmission ? "messaging_route"
     : request.tag === "search.metadata" && request.selector.jump ? "thread_navigation"
+    : isViewerAdminObservation(request) ? (request.tag === "admin.capture" ? "pwrsnap_connection" : "thread_navigation")
       : read ? queryBindings[request.tag][1] : commandBindings[request.tag][1];
   const live = context.currentAccess?.();
   if (context.currentAccess && !live) deny();
@@ -1127,7 +1136,7 @@ function check(options: DesktopDomainOptions, context: OwnerContext, request: Re
     if (request.tag === "environment.continue" && request.typedInput.environmentRequest?.fallbackTurn) {
       const fallback = request.typedInput.environmentRequest.fallbackTurn;
       if (context.callerNamespace || (context.grants & 7n) !== 7n || !caps.includes("turn_control")
-        || fallback.executionMode === "full-access" || fallback.sandbox !== undefined || fallback.approvalPolicy !== undefined) deny();
+        || fallback.sandbox !== undefined || fallback.approvalPolicy !== undefined) deny();
     }
     if (request.tag === "turn.start") {
       const m = request.typedInput;

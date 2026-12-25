@@ -7,7 +7,6 @@ export const PROJECT_CHECKOUT_GROUPS_META_KEY = "project-checkout-groups";
 export const PROJECT_PATH_REDIRECTS_META_KEY = "project-path-redirects";
 const OWNER_NAVIGATION_TABLES = [
   "directory_launchpads", "directory_overlay",
-  "directory_git_status", "thread_git_working_state",
   // Rows carry their messaging bindings; a bind or unbind changes the row.
   "bindings",
 ];
@@ -29,6 +28,31 @@ function ensureNavigationVersion(db: Database.Database): { owner: number; viewer
           AFTER ${operation} ON main.${table} BEGIN SELECT pwragent_navigation_changed(); END`);
       }
     }
+    // Every Git probe rewrites its cache row to record when it ran, usually
+    // with the same state. Probe times only schedule the next probe and never
+    // enter the index, so count the columns that do. An unkeyed change rejoins
+    // every thread. Inserts are checked BEFORE, because INSERT OR REPLACE
+    // removes the old row without firing DELETE triggers.
+    db.exec(`
+      CREATE TEMP TRIGGER pwragent_navigation_directory_git_status_insert BEFORE INSERT ON main.directory_git_status
+        WHEN NOT EXISTS (SELECT 1 FROM main.directory_git_status AS prior WHERE prior.directory_key = NEW.directory_key
+          AND (prior.directory_path, prior.payload) IS (NEW.directory_path, NEW.payload))
+        BEGIN SELECT pwragent_navigation_changed(); END;
+      CREATE TEMP TRIGGER pwragent_navigation_directory_git_status_update AFTER UPDATE ON main.directory_git_status
+        WHEN (NEW.directory_key, NEW.directory_path, NEW.payload) IS NOT (OLD.directory_key, OLD.directory_path, OLD.payload)
+        BEGIN SELECT pwragent_navigation_changed(); END;
+      CREATE TEMP TRIGGER pwragent_navigation_directory_git_status_delete AFTER DELETE ON main.directory_git_status
+        BEGIN SELECT pwragent_navigation_changed(); END;
+      CREATE TEMP TRIGGER pwragent_navigation_thread_git_working_state_insert BEFORE INSERT ON main.thread_git_working_state
+        WHEN NOT EXISTS (SELECT 1 FROM main.thread_git_working_state AS prior WHERE prior.worktree_path = NEW.worktree_path
+          AND prior.payload IS NEW.payload)
+        BEGIN SELECT pwragent_navigation_changed(); END;
+      CREATE TEMP TRIGGER pwragent_navigation_thread_git_working_state_update AFTER UPDATE ON main.thread_git_working_state
+        WHEN (NEW.worktree_path, NEW.payload) IS NOT (OLD.worktree_path, OLD.payload)
+        BEGIN SELECT pwragent_navigation_changed(); END;
+      CREATE TEMP TRIGGER pwragent_navigation_thread_git_working_state_delete AFTER DELETE ON main.thread_git_working_state
+        BEGIN SELECT pwragent_navigation_changed(); END;
+    `);
     for (const table of VIEWER_NAVIGATION_TABLES) {
       for (const operation of ["INSERT", "UPDATE", "DELETE"]) {
         db.exec(`CREATE TEMP TRIGGER pwragent_navigation_${table}_${operation.toLowerCase()}

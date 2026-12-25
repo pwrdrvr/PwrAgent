@@ -963,7 +963,7 @@ export class ThreadInspectionTools {
     if (!response.ok) {
       if (params.instanceId) {
         return threadInspectionFailure(
-          response.error.code === "turn_start_failed"
+          response.error.code === "turn_start_failed" || response.error.code === "outcome_unknown"
             ? "internal_error"
             : response.error.code,
           response.error.message,

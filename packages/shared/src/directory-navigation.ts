@@ -27,6 +27,26 @@ export type DirectoryDescriptor = Pick<
   "key" | "kind" | "label" | "path"
 >;
 
+/**
+ * Whether a new thread in this directory can get its own worktree. Only the
+ * directory's owner has the Git status this reads.
+ */
+export function directoryOffersWorktree(
+  directory: Pick<NavigationDirectorySummary, "kind" | "path" | "gitStatus"> | undefined,
+): boolean {
+  if (!directory?.path || directory.kind !== "directory") {
+    return false;
+  }
+  if (directory.gitStatus?.worktreeCreationAvailable !== undefined) {
+    return directory.gitStatus.worktreeCreationAvailable;
+  }
+  return Boolean(
+    directory.gitStatus?.currentBranch
+    || (directory.gitStatus?.baseBranches?.length ?? 0) > 0
+    || (directory.gitStatus?.branches?.length ?? 0) > 0,
+  );
+}
+
 function pathBaseName(value?: string): string {
   if (!value) {
     return value ?? "";

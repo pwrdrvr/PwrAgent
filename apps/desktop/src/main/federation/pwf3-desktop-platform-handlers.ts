@@ -31,9 +31,11 @@ import type { DesktopOwnerStorage } from "../storage/desktop-overlay-store";
 import { PerKeyAsyncLock } from "../util/per-key-async-lock";
 import { destinationOperation, packDestination } from "./pwf3-destinations";
 import type { FederationMessagingDestinationOperation, FederationMessagingDestinationResult } from "./federation-messaging-tools";
+import { isThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
 import { local, page, revision, omitUndefinedFields, type DesktopServices, type PlatformReads, type PlatformWrites } from "./pwf3-desktop-domain-adapter";
 import { runReviewedTodoStart, type ReviewedTodoWorkflow } from "./pwf3-todo-start";
 import type { ChangeTarget, createDesktopEventPublisher } from "./pwf3-desktop-event-publisher";
+import { projectReply } from "../app-server/pwf3-reply-drift";
 import type { FederationPtyService } from "./federation-pty-service";
 
 type Thread = ReturnType<typeof local>;
@@ -265,6 +267,7 @@ export interface DesktopPlatformServices extends DesktopServices {
     destinations(caller: Read): List<Destination>;
     binding(destination: Destination, caller: Read): Promise<Status>;
     deliver: Change<Destination & Input<"messaging.deliver">>;
+    unbind(request: Thread & Input<"messaging.unbind">, caller: Write): Promise<Result<"messaging.unbind">>;
     upload: Change<Destination & Input<"messaging.upload">>;
   };
   factory: {
@@ -1022,7 +1025,7 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       }
       const { operation: _operation, ...request } = i.groupAction;
       const response = await placement.mutate({ ...target, ...request });
-      const inspection = parentReply.parse({ inspection: omitUndefinedFields(response) }, "encode", []).value;
+      const inspection = projectReply("thread.parent", parentReply, { inspection: omitUndefinedFields(response) }).value;
       return { ...completed, result: { revision: revision(inspection), parentReply: inspection } };
     },
     async threadOrder(t, i) {
@@ -1161,12 +1164,12 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     scheduleCancel: (t, i, c, w) => confirm(turns.cancel({ ...local(t), ...i }, { ...c, ...w })),
     scheduleRun: (t, i, c, w) => confirm(turns.run({ ...local(t), ...i }, { ...c, ...w })),
     async executionSet(t, { mode, acpMode, modeDetails }) {
-      if (mode !== "default" && mode !== "auto") reject(E.ERR_SCOPE_DENIED);
+      if (!isThreadExecutionMode(mode)) reject(E.ERR_SCOPE_DENIED);
       const modeResult = await turns.execution({ ...local(t), executionMode: mode, ...(acpMode && { acpMode }) });
       return modeDetails ? { ...completed, result: { revision: revision(modeResult), modeResult } } : completed;
     },
     async executionQueue(t, { mode, expectedTurnId, modeDetails }) {
-      if (mode !== "default" && mode !== "auto") reject(E.ERR_SCOPE_DENIED);
+      if (!isThreadExecutionMode(mode)) reject(E.ERR_SCOPE_DENIED);
       const thread = local(t);
       if (!current(thread, expectedTurnId)) return failed;
       const queuedMode = await turns.queueExecution({ ...thread, executionMode: mode });
@@ -1505,6 +1508,7 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       if (reply.kind === "permission") return failed;
       return { ...completed, result: { revision: revision([w.workId, action.kind]), reply } };
     },
+    messagingUnbind: async (t, i, c, w) => ({ ...completed, result: await d.messaging.unbind({ ...local(t), ...i }, { ...c, ...w }) }),
     async messagingExportOriginal(t, i, c, w) {
       local(t.thread);
       if (!d.messaging.exportOriginal) return failed;

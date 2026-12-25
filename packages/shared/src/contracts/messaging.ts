@@ -294,13 +294,32 @@ export type GetMessagingActivitySummaryResponse = {
   summaries: MessagingPlatformActivitySummary[];
 };
 
+/**
+ * Unbind one conversation from the thread whose chip it is. Each field's
+ * route to a peer owner is in `UNBIND_MESSAGING_THREAD_FIELD_POLICY`.
+ */
 export type UnbindMessagingThreadRequest = {
   connectionId?: string;
   bindingId: string;
+  /**
+   * The thread the chip was on. When present, only a binding that thread's
+   * row shows is revoked. A peer owner requires it.
+   */
+  backend?: AppServerBackendKind;
+  threadId?: ThreadIdentifier;
+  /**
+   * A peer's thread: its owner holds the binding and revokes it. A peer's
+   * window may omit it, since main routes that window's requests to the
+   * peer it fronts.
+   */
+  federationTarget?: FederationTarget;
 };
 
 export type UnbindMessagingThreadResponse = {
-  /** True when the binding existed and was revoked. */
+  /**
+   * True when the binding existed and was revoked. False means it was
+   * already gone on the instance that holds it.
+   */
   revoked: boolean;
   /** Echoed for client-side cache eviction. */
   bindingId: string;

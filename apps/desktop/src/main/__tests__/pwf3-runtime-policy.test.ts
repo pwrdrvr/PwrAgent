@@ -1,17 +1,21 @@
-import { generateKeyPairSync } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { generateKeyPairSync, randomUUID } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { FEDERATION_CAPABILITIES, type FederationCapability } from "@pwragent/shared/contracts/federation";
 import { Pwf3GrantScope, WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { authorizeNative } from "@pwragent/federation/pwf3-transport/native-rpc";
+import { decodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { decodeWireError } from "@pwragent/federation/pwf3/codec";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
+import { phoneOptions } from "@pwragent/federation/pwf3-transport/connect-host";
 import { Session } from "@pwragent/federation/pwf3-transport/session";
+import { openViewer } from "../../../../../packages/federation/relay/viewer";
 import { bindApplication } from "../federation/pwf3-application";
 import { gatewayPin, nativeScopes, ProductionPolicy, trustedPeerPin } from "../federation/pwf3-production-policy";
 import { Pwf3IdentityKeyStore } from "../federation/pwf3-identity-key-store";
+import { phoneIdentity } from "./helpers/connect-phone";
 
 function pair() {
   const keys = generateKeyPairSync("ed25519");
@@ -89,8 +93,8 @@ it.each([
         await Promise.resolve();
       } while (queue.length);
       const common = new Map(Array.from({ length: 13 }, (_, i) => [
-        i + 1, i === 1 ? (current ? 5 : 2) : [0, 6].includes(i) && current ? 2
-          : i === 10 && current ? 3 : i === 12 ? (current ? 9 : scenario.startsWith("v1.6.33") ? 3 : 1) : 1,
+        i + 1, i === 1 ? (current ? 6 : 2) : i === 0 && current ? 2
+          : [6, 10].includes(i) && current ? 3 : i === 12 ? (current ? 10 : scenario.startsWith("v1.6.33") ? 3 : 1) : 1,
       ] as const));
       for (const session of [client, server]) {
         expect(session.features).toBe(bare ? 0x1a9n : current && !uncompressed ? 0x1e9n : 0x1e8n);
@@ -133,6 +137,71 @@ it.each([
     }
   } finally {
     app?.dispose();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+// Other implementations read these numbers from the RFC. A version bump that
+// misses the document leaves it describing a build that nobody ships.
+it("makes the desktop and verified phone offers listed in RFC 6.1", async () => {
+  const rfc = readFileSync(new URL("../../../../../docs/rfc/pwragent-federation-protocol-v3.md", import.meta.url), "utf8");
+  const listed = Object.fromEntries(Array.from(
+    rfc.matchAll(/^\| (Current desktop|Verified phone) \| `(0x[\da-f]+)` \| `\{([\d:,]+)\}` \| (\d+) \|$/gm),
+    ([, name, features, profiles, scopes]) => [name, {
+      features: BigInt(features), scopes: BigInt(scopes),
+      profiles: new Map(profiles.split(",").map(entry => entry.split(":").map(Number) as [number, number])),
+    }]));
+  const offer = ({ features, profiles, scopes }: { features?: bigint; profiles?: ReadonlyMap<number, number>; scopes: bigint }) =>
+    ({ features, scopes, profiles: new Map(profiles) });
+
+  const directory = mkdtempSync(join(tmpdir(), "pwf3-offers-"));
+  const policy = new ProductionPolicy();
+  const keys = pair();
+  const abort = new AbortController();
+  const config = policy.build({
+    readSecretStorageState: () => ({ available: true, encrypted: true, backend: "file-key" }),
+    getOrCreateFederationIdentityKeyPair: async () => keys,
+  }, "host", directory, [], pin => pin)!;
+  const app = bindApplication(policy, config, {
+    originRoot: join(directory, "origins"), capabilities: () => undefined, callbacks: () => ({}), directory: () => [],
+  } as unknown as Parameters<typeof bindApplication>[2]);
+  try {
+    expect(offer(config)).toEqual(listed["Current desktop"]);
+    expect(config.receiveScopes).toBe(listed["Current desktop"].scopes);
+
+    const identity = Pwf3IdentityKeyStore.fromPem(randomUUID(), keys.privateKeyPem);
+    const ingress = (verified: boolean) => phoneOptions({
+      identity, origin: "null", signal: abort.signal, dashboard: true, handle: async () => {},
+      local: { pins: () => [], pairing: () => false, observe() {}, subscribe: () => () => {} },
+    }, () => [], verified);
+    expect(offer(ingress(true))).toEqual(listed["Verified phone"]);
+    // Without verified Access the gateway withholds CONNECT alone.
+    const unverified = new Map(listed["Verified phone"].profiles);
+    unverified.delete(13);
+    expect(offer(ingress(false))).toEqual({ ...listed["Verified phone"], profiles: unverified });
+
+    const sent = Promise.withResolvers<Uint8Array>();
+    const phone = phoneIdentity();
+    const opening = openViewer({
+      id: identity.id, label: "Gateway", key: Buffer.from(identity.key).toString("base64url"),
+      hostname: "gateway.example.com", protocol: 3, provisioned: true,
+    }, {
+      key: phone.key, sign: async () => new Uint8Array(64),
+      socket: Object.assign(new EventTarget(), {
+        protocol: "pwragent-fed.v3", bufferedAmount: 0, close() {}, send: sent.resolve,
+      }),
+    }, abort.signal, () => {}, () => {});
+    const init = decodeCbor(await Promise.race([sent.promise, opening.then(() => { throw new Error("No ClientInit"); })]));
+    abort.abort();
+    await expect(opening).rejects.toThrow();
+    if (!init.ok || !(init.value instanceof Map)) throw new Error("Invalid ClientInit");
+    expect(offer({
+      features: BigInt(init.value.get(4) as number), profiles: init.value.get(5) as Map<number, number>,
+      scopes: BigInt(init.value.get(6) as number),
+    })).toEqual(listed["Verified phone"]);
+  } finally {
+    abort.abort();
+    app.dispose();
     rmSync(directory, { recursive: true, force: true });
   }
 });

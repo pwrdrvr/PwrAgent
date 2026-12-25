@@ -33,6 +33,7 @@ describe("federation tool contracts", () => {
       "peer_unavailable",
       "forbidden",
       "turn_start_failed",
+      "outcome_unknown",
       "internal_error",
     ]);
   });

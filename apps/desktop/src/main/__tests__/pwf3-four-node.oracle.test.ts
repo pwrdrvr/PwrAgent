@@ -270,14 +270,22 @@ topologyTest("projects thread features across every directed PWF3 route", async 
     await wait(async () => expect(await call(viewer, "subscribed", id), `${viewer} → ${owner}`).toBe(true));
     const { turnId } = await remote<{ turnId: string }>("startTurn", { ...ref, input: [{ type: "text", text: "pwf3-stream-hold" }] });
     const seen: unknown[] = [];
+    // The owner reports the provider's start after some work of its own. The
+    // text comes with the guidance, once that start has crossed the route.
+    await wait(async () => {
+      seen.push(...await call<unknown[]>(viewer, "events"));
+      expect(seen).toContainEqual(expect.objectContaining({ notification: expect.objectContaining({
+        method: "turn/started", params: expect.objectContaining({ threadId, turnId }),
+      }) }));
+    });
+    await expect(remote("steerTurn", { ...ref, expectedTurnId: turnId, requestId: `steer-${threadId}`,
+      input: [{ type: "text", text: "fixture guidance" }] })).resolves.toMatchObject({ turnId });
     await wait(async () => {
       seen.push(...await call<unknown[]>(viewer, "events"));
       expect(seen).toContainEqual(expect.objectContaining({ notification: expect.objectContaining({
         method: "item/agentMessage/delta", params: expect.objectContaining({ threadId, delta: "Fixture streaming delta" }),
       }) }));
     });
-    await expect(remote("steerTurn", { ...ref, expectedTurnId: turnId, requestId: `steer-${threadId}`,
-      input: [{ type: "text", text: "fixture guidance" }] })).resolves.toMatchObject({ turnId });
     // Native commands use the caller ID for idempotence. The durable
     // receipt assigns the queue identity used by projections and replay.
     const queued = { ...ref, queueEntryId: `queue-${threadId}`, input: [{ type: "text", text: "queued fixture" }] };

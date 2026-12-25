@@ -1,5 +1,5 @@
 import { act, renderHook } from "@testing-library/react";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import fc from "fast-check";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type {
@@ -13,7 +13,8 @@ import { useBoundedNavigationWindow } from "../useBoundedNavigationWindow";
 it("keeps selected-project counts equal to the owner when a sibling turn changes and descriptor reads land in either order", async () => {
   // An exact thread page embeds directory-wide counts. The owner population,
   // including the unselected sibling, is the oracle for every published count.
-  await fc.assert(fc.asyncProperty(fc.array(fc.boolean(), { maxLength: 6 }), async (changes) => {
+  vi.useFakeTimers();
+  try { await fc.assert(fc.asyncProperty(fc.array(fc.boolean(), { maxLength: 6 }), async (changes) => {
     let active = false;
     let revision = 0;
     let gated = false;
@@ -58,6 +59,8 @@ it("keeps selected-project counts equal to the owner when a sibling turn changes
           hook.result.current.invalidate([{ scope: "local" }], event);
           refreshing = hook.result.current.refresh([{ scope: "local" }], true);
         });
+        // A held sibling read delays this reply by one batch window at most.
+        await act(async () => { await vi.advanceTimersByTimeAsync(100); });
         const first = holdSelection ? "directory-index" : "selected-context";
         expect(hook.result.current.resources.get(first)?.state.page?.countsRevision).toBe(String(revision));
         expect(hook.result.current.directories.find((directory) => directory.key === key)?.counts.active).toBe(Number(active));
@@ -65,5 +68,5 @@ it("keeps selected-project counts equal to the owner when a sibling turn changes
         expect(hook.result.current.directories.find((directory) => directory.key === key)?.counts.active).toBe(Number(active));
       }
     } finally { hook.unmount(); replies.splice(0).forEach((reply) => reply()); }
-  }), { numRuns: 25 });
+  }), { numRuns: 25 }); } finally { vi.useRealTimers(); }
 });

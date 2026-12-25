@@ -3,8 +3,10 @@ import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { normalizeRenamedTitleSource } from "@pwragent/shared/contracts/normalized-app-server";
 import type { AppServerBackendKind, AppServerBackendScope, AppServerThreadSummary, CodexNativeSubAgentSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import { buildThreadIdentityKey, parseThreadIdentityKey, type NavigationDirectoryGitRevisions, type NavigationDirectorySummary, type NavigationThreadSummary, type NavigationIdentity } from "@pwragent/shared/contracts/navigation";
-import { NAVIGATION_DIRECTORY_SCOPE_MAX_KEYS, NAVIGATION_LIVE_INDEX_RECONCILED_METHOD, NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD, navigationInvalidationMayChangeMembership, navigationQueryEventRequiresRefresh, readReconciledDirectoryGit } from "@pwragent/shared/navigation-query-events";
-import type { NavigationReconciliationEvidence } from "@pwragent/shared/navigation-reconciliation-diagnostics";
+import { NAVIGATION_DIRECTORY_SCOPE_MAX_KEYS, NAVIGATION_LIVE_INDEX_RECONCILED_METHOD, NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD, navigationInvalidationMayChangeMembership, navigationQueryEventRequiresRefresh, readNavigationReconciledRows, readReconciledDirectoryGit,
+  type NavigationReconciledRows } from "@pwragent/shared/navigation-query-events";
+import { navigationReconciliationBroadField, type NavigationReconciliationBroadField, type NavigationReconciliationEvidence,
+  type NavigationReconciliationGapSource } from "@pwragent/shared/navigation-reconciliation-diagnostics";
 import { isThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
 import { compactNavigationProviderRow } from "@pwragent/shared/navigation-state";
 import { createNavigationQuerySnapshot, replaceNavigationQueryMember, replaceNavigationQueryRows, navigationDirectoryGitRevisions, navigationQuerySnapshotAuxiliaryBytes, navigationQuerySnapshotSharedThreads, navigationSettledThreadKeys, setNavigationQuerySnapshotTrayBudget,
@@ -26,7 +28,7 @@ type ReconciledDirectoryGit = {
   directoryGitBackend: AppServerBackendScope;
 };
 type ReconciliationEvidence = Omit<NavigationReconciliationEvidence, "provider" | "localOnly">;
-type DirectoryReconciliation = Pick<ReconciliationEvidence, "reason" | "proof" | "proofKeys"> & { directoryGit?: ReconciledDirectoryGit };
+type DirectoryReconciliation = Pick<ReconciliationEvidence, "reason" | "proof" | "proofKeys" | "broadField"> & { directoryGit?: ReconciledDirectoryGit };
 export type NavigationViewerProjection = {
   source: object;
   /** Local rows and directory positions precede all mounted peers. */
@@ -105,29 +107,86 @@ type Source = {
     userInputRequestThreadKeys: ReadonlySet<string>;
   };
   openQuestionKeys?(): ReadonlySet<string>;
-  notify(row?: NavigationIdentity, options?: { localOnly?: boolean; directoryGit?: ReconciledDirectoryGit; reconciliation?: ReconciliationEvidence }): void;
+  notify(row?: NavigationIdentity, options?: { localOnly?: boolean; directoryGit?: ReconciledDirectoryGit;
+    rowDelta?: { reconciledRows: NavigationReconciledRows }; reconciliation?: ReconciliationEvidence }): void;
   retentionChanged?(bytes: number): void;
   failed(error: unknown): void;
 };
 
-/** Certify coalesced writes only when every other directory input stayed equal. */
+/** These redraw their own row and its project's counts. Any other difference,
+ * including a field added later, can move a row between groups. */
+const ROW_ONLY_FIELDS: ReadonlySet<string> = new Set<keyof NavigationThreadSummary>([
+  "title", "titleSource", "threadStatus", "updatedAt", "inbox", "summary", "contextWindow",
+  "gitWorkingState", "gitWorkingStateFetchedAt", "hasActiveSubAgent", "hasBackgroundTasks", "hasAgentCommands",
+  "model", "serviceTier", "reasoningEffort", "fastMode", "executionMode",
+  "lastTurnFailedAt", "hasOpenQuestion", "queueHeld", "dependencyWaiting", "dependencyReview", "dependencyBlocked",
+  "prAutoDispatchEnabled", "prAutoDispatchPending", "prAutoDispatchActive",
+]);
+
+/** Key order and an explicit `undefined` are storage details, not changes.
+ * Every rejoined row passes through here, so equal rows must not allocate. */
+function changedFields<T extends object>(before: T, after: T): string[] {
+  const changed: string[] = [];
+  if (before === after) return changed;
+  for (const field in after) {
+    const previous = before[field];
+    const next = after[field];
+    if (Object.is(previous, next)) continue;
+    if (previous && next && typeof previous === "object" && typeof next === "object"
+      && (JSON.stringify(previous) === JSON.stringify(next) || isDeepStrictEqual(previous, next))) continue;
+    changed.push(field);
+  }
+  for (const field in before) if (before[field] !== undefined && !(field in after)) changed.push(field);
+  return changed;
+}
+
+/** Name the changed rows only while every thread keeps its group. */
+function reconcileRows(before: readonly NavigationThreadSummary[], after: readonly NavigationThreadSummary[]):
+  { rows: NavigationThreadSummary[]; broadField?: NavigationReconciliationBroadField } {
+  const rows: NavigationThreadSummary[] = [];
+  if (before.length !== after.length) return { rows, broadField: "membership" };
+  const reordered = before.some((row, position) => row.id !== after[position]!.id || row.source !== after[position]!.source);
+  const previous = reordered ? new Map(before.map((row) => [key(row), row])) : undefined;
+  let broadField: NavigationReconciliationBroadField | undefined;
+  for (const [position, row] of after.entries()) {
+    const id = previous && key(row);
+    const prior = id === undefined ? before[position]! : previous!.get(id);
+    if (!prior) return { rows, broadField: "membership" };
+    // Each prior row answers once, so a repeated identity is a membership change.
+    if (id !== undefined) previous!.delete(id);
+    const fields = changedFields(prior, row);
+    if (!fields.length) continue;
+    rows.push(row);
+    const moved = fields.find((field) => !ROW_ONLY_FIELDS.has(field));
+    if (moved) broadField ??= navigationReconciliationBroadField(moved);
+  }
+  if (!broadField && !rows.length && reordered) broadField = "order";
+  return { rows, ...(broadField ? { broadField } : {}) };
+}
+
+/** Certify coalesced writes only when every other directory input stayed equal,
+ * apart from the activity that a listed row explains. */
 function reconcileDirectories(before: readonly NavigationDirectorySummary[], after: readonly NavigationDirectorySummary[],
-  backend: AppServerBackendScope): DirectoryReconciliation | undefined {
-  if (before.length !== after.length) return { reason: "directory-delta", proof: "none", proofKeys: 0 };
+  backend: AppServerBackendScope, rows: ReadonlySet<string>): DirectoryReconciliation | undefined {
   const changes: ReconciledDirectoryGit["directoryGitChanges"] = [];
-  for (let i = 0; i < before.length; i++) {
-    const previous = before[i]!;
-    const next = after[i]!;
-    if (previous === next || JSON.stringify(previous) === JSON.stringify(next)) continue;
-    const { gitStatus: previousStatus, ...previousDirectory } = previous;
-    const { gitStatus, ...directory } = next;
-    if (isDeepStrictEqual(previousStatus, gitStatus) || !isDeepStrictEqual(previousDirectory, directory)) {
-      return { reason: "directory-delta", proof: "none", proofKeys: changes.length };
-    }
-    const revisions = navigationDirectoryGitRevisions(gitStatus);
+  const broad = (field: string): DirectoryReconciliation => ({ reason: "directory-delta", proof: "none", proofKeys: changes.length,
+    broadField: navigationReconciliationBroadField(field) });
+  const previous = new Map(before.map((directory) => [directory.key, directory]));
+  if (before.length !== after.length || previous.size !== before.length) return broad("membership");
+  for (const [position, next] of after.entries()) {
+    const prior = previous.get(next.key);
+    if (!prior) return broad("membership");
+    // Activity can reorder projects. Without a changed row, nothing explains it.
+    if (!rows.size && before[position] !== prior) return broad("order");
+    const fields = changedFields(prior, next);
+    const unexplained = fields.find((field) => field !== "gitStatus"
+      && !((field === "latestUpdatedAt" || field === "needsAttentionCount") && next.threadKeys.some((id) => rows.has(id))));
+    if (unexplained) return broad(unexplained);
+    if (!fields.includes("gitStatus")) continue;
+    const revisions = navigationDirectoryGitRevisions(next.gitStatus);
     if (!revisions) return { reason: "git-delta", proof: "unusable", proofKeys: changes.length + 1 };
     if (changes.length === NAVIGATION_DIRECTORY_SCOPE_MAX_KEYS) return { reason: "git-delta", proof: "overflow", proofKeys: changes.length + 1 };
-    changes.push({ key: directory.key, revisions });
+    changes.push({ key: next.key, revisions });
   }
   if (!changes.length) return undefined;
   const directoryGit = readReconciledDirectoryGit(changes) ? { directoryGitChanges: changes, directoryGitBackend: backend } : undefined;
@@ -236,6 +295,9 @@ export class LiveNavigationIndex {
   private version: string;
   private summaryCheckpoint?: number;
   private staleServedToFederation = false;
+  /** A reader took the last snapshot while a newer one was on its way. It has
+   * already spent the notices for the edits that snapshot lacks. */
+  private staleServed = false;
   private unannouncedGap = false;
   private disposed = false;
   private needsRetry = false;
@@ -509,6 +571,7 @@ export class LiveNavigationIndex {
       }
     }
     if (this.snapshot && (this.gaps.size || this.reconciling)) {
+      this.staleServed = true;
       if (options?.federated) this.staleServedToFederation = true;
       this.schedule();
       return this.snapshot;
@@ -971,15 +1034,15 @@ export class LiveNavigationIndex {
     if (index && !this.gaps.size && !this.visibilityChanged) visibility?.(index, this.lifecycleEdit);
     const staleServedToFederation = this.staleServedToFederation;
     this.staleServedToFederation = false;
+    const staleServed = this.staleServed;
+    this.staleServed = false;
     // A delayed point observation can settle without changing any rows.
     // A discovery gap still needs to announce that verification finished.
-    if (prior && (this.reconciling || replays.size) && (gaps.length || index !== prior)) {
+    if (prior && (this.reconciling || replays.size || staleServed) && (gaps.length || index !== prior)) {
       const rows = !gaps.length && !this.directoryReconciliation && index
         ? this.reconciledReplayRows(prior, index, replays) : undefined;
       if (rows) for (const row of rows) this.source.notify({ backend: row.source, threadId: row.id });
       else {
-        const rowsEqual = <T>(left: readonly T[], right: readonly T[]): boolean =>
-          left.length === right.length && left.every((item, pos) => item === right[pos] || JSON.stringify(item) === JSON.stringify(right[pos]));
         const coverageChanged = index !== undefined && !isDeepStrictEqual(prior.coverage, index.coverage);
         const stateChanged = !coverageChanged && index !== undefined && (
           !isDeepStrictEqual(prior.directoryCaseAliases, index.directoryCaseAliases)
@@ -988,16 +1051,32 @@ export class LiveNavigationIndex {
           || (index.evaluatedAt !== undefined && this.hasExpiredSnoozeIn(prior, index.evaluatedAt))
           || !requestKeysEqual(prior, index)
         );
+        const delta = index && !coverageChanged && !stateChanged ? reconcileRows(prior.threads, index.threads) : undefined;
         const reason = coverageChanged ? "coverage" : stateChanged ? "owner-state"
-          : index && !rowsEqual(prior.threads, index.threads) ? "row-delta" : undefined;
-        const directories = !reason && index ? reconcileDirectories(prior.directories, index.directories, this.source.backend) : undefined;
+          : delta && (delta.rows.length || delta.broadField) ? "row-delta" : undefined;
+        const directories = delta && index && !delta.broadField
+          ? reconcileDirectories(prior.directories, index.directories, this.source.backend, new Set(delta.rows.map(key))) : undefined;
         if (reason || directories) {
-          const directoryGit = prior.coverage?.state === "complete" && index?.coverage?.state === "complete" ? directories?.directoryGit : undefined;
+          const complete = prior.coverage?.state === "complete" && index?.coverage?.state === "complete";
+          const directoryGit = complete ? directories?.directoryGit : undefined;
+          // The list names every difference from the previous publication, so
+          // it also covers a peer that read it and a gap nobody announced.
+          const reconciledRows: NavigationReconciledRows | undefined = delta?.rows.length ? {
+            backend: this.source.backend, rows: delta.rows.map((row) => ({ backend: row.source, threadId: row.id })),
+            ...(directoryGit ? { directoryGitChanges: directoryGit.directoryGitChanges } : {}),
+          } : undefined;
+          const explained = complete && !delta?.broadField && (!directories || Boolean(directoryGit));
+          const rowDelta = explained && readNavigationReconciledRows(reconciledRows) ? reconciledRows : undefined;
+          const broadField = delta?.broadField ?? directories?.broadField
+            ?? (explained && reconciledRows && !rowDelta ? "size" as const : undefined);
+          const gapSources = [...new Set(gaps.map((gap): NavigationReconciliationGapSource =>
+            gap === "overlay" || gap === "saved" || gap === "checkout" || gap === "geometry" ? gap : "provider"))];
           this.source.notify(undefined, { localOnly: !staleServedToFederation && !unannouncedGap,
-            ...(directoryGit ? { directoryGit } : {}),
+            ...(rowDelta ? { rowDelta: { reconciledRows: rowDelta } } : directoryGit && !reason ? { directoryGit } : {}),
             reconciliation: { producer: "owner-reconcile", reason: reason ?? directories!.reason, gap: gaps.length > 0 || unannouncedGap,
-              proof: directories?.directoryGit && !directoryGit ? "unusable" : directories?.proof ?? "none",
-              proofKeys: directories?.proofKeys ?? 0 } });
+              proof: rowDelta ? "rows" : reason ? "none" : directories?.directoryGit && !directoryGit ? "unusable" : directories?.proof ?? "none",
+              proofKeys: rowDelta ? rowDelta.rows.length : reason ? 0 : directories?.proofKeys ?? 0,
+              ...(gapSources.length ? { gapSources } : {}), ...(broadField ? { broadField } : {}) } });
         }
       }
     }

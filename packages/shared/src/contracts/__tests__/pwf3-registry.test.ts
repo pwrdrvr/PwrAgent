@@ -97,7 +97,7 @@ const examples = vectors(codec, sha256);
 const fromHex = (s: string) => Uint8Array.from(Buffer.from(s, "hex"));
 const support = {
   coreFeatureBits: PWF3_CORE_FEATURE_MASK, profiles: new Map(Object.values(ProfileId).map(k =>
-    [k, k === ProfileId.NAVIGATION ? 4 : k === ProfileId.CONNECT ? 9 : k === ProfileId.THREADS_CORE ? 5 : k === ProfileId.REALTIME_TCP ? 3 : 2])),
+    [k, k === ProfileId.NAVIGATION ? 4 : k === ProfileId.CONNECT ? 10 : k === ProfileId.THREADS_CORE ? 6 : k === ProfileId.REALTIME_TCP || k === ProfileId.MESSAGING ? 3 : 2])),
 };
 const client = PeerRole.client;
 
@@ -380,6 +380,7 @@ const inventory: Record<string, Disposition> = {
   terminateBackgroundTerminal: ["command.dispatch", "pty.close"],
   supportsMessagingPdfTools: ["domain.read", "messaging.pdf"],
   readMessagingPlatformStatuses: ["domain.read", "messaging.platforms"],
+  revokeThreadMessagingBindingV1: ["command.dispatch", "messaging.unbind"],
   applicationWorkspaceExists: ["domain.read", "admin.workspace"],
   readApplications: ["domain.read", "admin.applications"],
   readPwrSnapConnectionStatus: ["domain.read", "admin.capture"],
@@ -702,5 +703,20 @@ it("never accepts an offset beyond the length of the requested resource", () => 
       new Map<number, DetCbor>([[1, offset], [2, 1]]));
     expect(read(length)).toMatchObject({ acceptedOffset: length });
     expect(() => read(length + 1n)).toThrow(SchemaError);
+  }
+});
+
+it("refuses the Full Access marker below THREADS_CORE v6", () => {
+  const base = { owner: "owner", requestId: "r", createdAtMs: 1n, payloadHash: new Uint8Array(32) };
+  const target = { backend: "codex", threadId: "t" };
+  const operation = getPwf3Operation("command.dispatch", "handoff.send")!;
+  for (const [version, marker, expected] of [
+    [5, {}, undefined], [5, { fullAccess: true }, E.ERR_PROFILE_UNSUPPORTED], [6, { fullAccess: true }, undefined],
+  ] as const) {
+    const request = encodeValue(operation.requestSchema, { ...base, tag: "handoff.send", target, typedInput: {
+      targetInstanceId: "viewer", operation: "copy", continuation: { executionMode: "auto", ...marker },
+    } });
+    expect(authorizePwf3Operation(PeerRole.client, { coreFeatureBits: PWF3_CORE_FEATURE_MASK, profiles: new Map([[2, version]]) },
+      8191n, "command.dispatch", request)).toBe(expected);
   }
 });

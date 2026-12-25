@@ -138,10 +138,12 @@ function port(remote: () => Session) {
   };
 }
 
-async function connect(a: Endpoint, b: Endpoint, scopes = 3n, forward = scopes) {
+async function connect(a: Endpoint, b: Endpoint, scopes = 3n, forward = scopes, enroll = true) {
   const pin = ({ identity }: Endpoint) => ({ ...identity, name: identity.id, scopes });
-  await a.carrier.pairing.enroll(pin(b));
-  await b.carrier.pairing.enroll(pin(a));
+  if (enroll) {
+    await a.carrier.pairing.enroll(pin(b));
+    await b.carrier.pairing.enroll(pin(a));
+  }
   const ready = Promise.withResolvers<void>();
   const server: Session = new Session(port(() => client), { ...b.carrier, identity: b.identity });
   const client: Session = new Session(port(() => server), {
@@ -981,6 +983,25 @@ it("denies a routed selection before work if the receiving hop lacks detail", as
   const reads = vi.spyOn(NavigationDetailService.prototype, "readSelectedDetail");
   await expect(new Pwf3DesktopNavigation(reader, "owner").selected(selectedRequest)).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
   expect(reads).not.toHaveBeenCalled();
+});
+
+it.each(["link lost", "link replaced", "access withdrawn"] as const)("tells a lost link apart from lost access during a routed list read (%s)", async event => {
+  const { reader, client, viewer, gateway } = await topology(true);
+  // Hold the reply on the wire, so the event always lands mid-read.
+  const receive = client.receive.bind(client);
+  const held: Buffer[] = [];
+  const wire = vi.spyOn(client, "receive").mockImplementation(bytes => { held.push(bytes); });
+  const pending = reader.read(list, 2000, AbortSignal.timeout(2000));
+  await vi.waitFor(() => expect(held.length).toBeGreaterThan(0));
+  if (event === "link lost") client.close();
+  else if (event === "link replaced") await connect(viewer, gateway!, 3n, 3n, false);
+  else viewer.revoked.add("owner");
+  wire.mockRestore();
+  for (const bytes of held) receive(bytes);
+  // Only a withdrawn grant is a refusal. A dropped or swapped carrier, such as
+  // a move to QUIC, is retryable and must not read as "Couldn't load threads".
+  expect(await pending).toMatchObject({ ok: false, error: event === "access withdrawn"
+    ? { code: E.ERR_SCOPE_DENIED, retryable: false } : { code: E.ERR_PEER_DISCONNECTED, retryable: true } });
 });
 
 it.each([false, true])("shares native detail work until the last reader leaves (gateway %s)", async routed => {

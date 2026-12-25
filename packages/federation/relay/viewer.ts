@@ -4,9 +4,10 @@ import {
 } from "@pwragent/shared/contracts/pwf3";
 import { connectImagePiece, replayCursor, replayDecision, reset, sessionRole, type ReplayCursor, validatePwf3Request, validatePwf3Response, validatePwf3StreamItem } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import { codexSpeedSettings, type CodexSpeed } from "@pwragent/shared/codex-speed";
 import { check, decodeCbor, encodeBytes } from "../src/pwf3/cbor-values";
 import { connectKey, hostId } from "../src/connect";
-import { connectActionsVersion, connectCallVersion, connectImageVersion, connectLinkVersion, historyImagesField, turnImagesField } from "../src/pwf3-transport/connect-route";
+import { connectActionsVersion, connectCallVersion, connectImageVersion, connectLaunchVersion, connectLinkVersion, historyImagesField, launchFields, turnImagesField } from "../src/pwf3-transport/connect-route";
 
 export interface Machine {
   id: string;
@@ -142,8 +143,9 @@ export async function turnDispatch(owner: string, target: Fields, id: string, cr
   return tuple("turn.start", owner, id, created, hash, target, input);
 }
 
-export async function projectTargets(viewer: Awaited<ReturnType<typeof openViewer>>, owner?: string) {
-  return viewer.read("collection.read", tuple(2, tuple("roots"), undefined, 200), owner);
+/** Where a new thread can start, with what it can run on if that computer says (CONNECT v10). */
+export async function projectTargets(viewer: Awaited<ReturnType<typeof openViewer>>, owner?: string, launch = false) {
+  return viewer.read("collection.read", tuple(2, tuple("roots", launch || undefined), undefined, 200), owner);
 }
 
 export async function threadTodos(viewer: Awaited<ReturnType<typeof openViewer>>,
@@ -205,10 +207,31 @@ async function commandDispatch(tag: string, owner: string, target: Fields, id: s
   return tuple(tag, owner, id, created, hash, target, input);
 }
 
+/** What a person chose for a new thread. Each value comes from the computer's own list. */
+export interface LaunchChoice {
+  effort?: string;
+  speed?: CodexSpeed;
+  access?: "default" | "auto" | "full-access";
+  workspace?: "local" | "worktree";
+  /** An environment of the project, or an empty string for none. */
+  environment?: string;
+}
+
 export function createThreadDispatch(owner: string, id: string, created: number,
-  backend: string, projectKey?: string, model?: string, title?: string) {
-  return commandDispatch("thread.create", owner, tuple(owner), id, created,
-    tuple(backend, projectKey || undefined, model || undefined, title || undefined));
+  backend: string, projectKey?: string, model?: string, title?: string, choice: LaunchChoice = {}) {
+  const input = tuple(backend, projectKey || undefined, model || undefined, title || undefined, choice.access);
+  const { serviceTier, fastMode } = choice.speed ? codexSpeedSettings(choice.speed) : {};
+  if (serviceTier) input.set(launchFields.serviceTier, serviceTier);
+  if (choice.effort) input.set(launchFields.reasoningEffort, choice.effort);
+  if (fastMode !== undefined) input.set(launchFields.fastMode, fastMode);
+  if (choice.workspace) input.set(launchFields.workMode, choice.workspace);
+  if (choice.environment !== undefined) input.set(launchFields.environment, tuple(choice.environment || undefined, undefined, "local"));
+  return commandDispatch("thread.create", owner, tuple(owner), id, created, input);
+}
+
+/** Ask what became of a new thread that takes a while. It never starts one. */
+export function createThreadLookup(owner: string, id: string) {
+  return tuple("thread.create", owner, id, tuple(owner));
 }
 
 export function todoRevision(updatedAtMs: number | bigint): Uint8Array {
@@ -291,7 +314,7 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
   const offered = "sign" in identity ? 5 : 2;
   const offeredTodos = "sign" in identity ? 1 : 0;
   // A thread of the paired computer needs CONNECT too, to open its localhost links.
-  const gateway = "sign" in identity && !identity.pairingNonce ? connectImageVersion : 0;
+  const gateway = "sign" in identity && !identity.pairingNonce ? connectLaunchVersion : 0;
   const profiles = (navigation: number, todosVer: number, routes: number) => {
     const entries: [number, number][] = [[1, navigation], [2, 1]];
     if (todosVer) entries.push([3, todosVer]);
@@ -728,6 +751,8 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     get links() { return !!keys && keys.routes >= connectLinkVersion; },
     // Whether it can carry a message's images, for itself or another owner.
     get images() { return !!keys && keys.routes >= connectImageVersion; },
+    // Whether it can offer and carry the settings of a new thread.
+    get launch() { return !!keys && keys.routes >= connectLaunchVersion; },
     get dashboard() { return !!keys && keys.routes >= 3 && keys.navigation >= 3 && (keys.scopes & 3) === 3; },
     closeDashboard() {
       if (!dashboard) return;
@@ -865,7 +890,8 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         // may wait there for 8 seconds, then send 128 KB over a slow network.
         const deadline = (dispatch && "sign" in pair) || link || image ? 30000 : 10000;
         // Another owner can stall on any call. That never ends this session.
-        const phoneRpc = "sign" in pair && (method === "collection.read" || method === "thread.history" || dispatch || link || image || !!owner);
+        const phoneRpc = "sign" in pair && (method === "collection.read" || method === "thread.history" || dispatch || link || image || !!owner
+          || (command && params.get(1) === "thread.create"));
         // Session can abort a read or command silently at its deadline. Allow an error
         // to cross the wire, then cancel just this RPC and probe liveness
         // separately. Concurrent timeouts share one outstanding PING.

@@ -11968,6 +11968,8 @@ export class DesktopBackendRegistry {
      * new worktree. A named environment has never run there.
      */
     rerunCodexEnvironmentSetup?: boolean;
+    /** The environment as the caller read it. A new worktree has no uncommitted environment file. */
+    codexEnvironment?: CodexEnvironmentOption;
     linkedDirectories?: LinkedDirectorySummary[];
     /**
      * Initial prompt-derived placeholder title for a newly created ACP thread
@@ -11982,6 +11984,24 @@ export class DesktopBackendRegistry {
     pendingStart?: PendingThreadStartDescriptor;
   }, preparedStart?: PendingThreadStartReporter): Promise<StartThreadResponse> {
     return this.startThreadWithAdmission(params, preparedStart);
+  }
+
+  /** What New Chat opens on, for the launch settings a phone sees. */
+  readLaunchpadDefaults(): Promise<NavigationLaunchpadDefaults> {
+    return this.overlayStore.getLaunchpadDefaults();
+  }
+
+  /** The environment New Chat opens on in each project. */
+  async readLaunchpadEnvironments(): Promise<Map<string, string>> {
+    const launchpads = await this.overlayStore.listDirectoryLaunchpads();
+    return new Map(launchpads.flatMap(({ directoryKey, codexEnvironmentId, codexEnvironmentExecutionTarget }) =>
+      codexEnvironmentId && codexEnvironmentExecutionTarget !== "remote" ? [[directoryKey, codexEnvironmentId]] : []));
+  }
+
+  rememberPhoneLaunchSettings(
+    ...params: Parameters<ThreadDirectoryService["rememberPhoneLaunchSettings"]>
+  ): Promise<void> {
+    return this.threadDirectoryService.rememberPhoneLaunchSettings(...params);
   }
 
   /** Trusted host hook only. Never accept a provider admission callback from a thread start request. */
@@ -12215,6 +12235,7 @@ export class DesktopBackendRegistry {
       mcpProviderServersEnabled,
       codexSkillProfileId,
       rerunCodexEnvironmentSetup,
+      codexEnvironment,
       pendingStart: _pendingStart,
       ...request
     } = params;
@@ -12288,6 +12309,7 @@ export class DesktopBackendRegistry {
             cwd,
             forceSetup: rerunCodexEnvironmentSetup,
             onSetupProgress: pending?.setupProgress,
+            restoredEnvironment: codexEnvironment,
             sourceRuntime: request.codexEnvironmentRuntime,
             workMode: effectiveWorkMode ?? "local",
           });
@@ -19861,17 +19883,27 @@ export class DesktopBackendRegistry {
   async cancelThreadExecutionModeQueue(
     params: CancelThreadExecutionModeQueueRequest,
   ): Promise<CancelThreadExecutionModeQueueResponse> {
+    const queueKey = executionModeQueueKey(params.backend, params.threadId);
+    // Claim the change before any await, as a flush does. Otherwise a turn that
+    // ends now could apply it after this call reported the previous mode.
+    const claim = () => {
+      const queued = this.backendUsesQueuedExecutionModes(params.backend)
+        ? this.queuedExecutionModes.get(queueKey)
+        : undefined;
+      if (queued) this.deleteQueuedExecutionMode(queueKey);
+      return queued;
+    };
+    let queue = claim();
+    if (!queue) {
+      // A flush may have claimed it first. Report what that flush applied, and
+      // cancel the retry that a failed flush leaves queued.
+      await this.queuedExecutionModeFlushes.get(queueKey);
+      queue = claim();
+    }
     const currentApplied = await this.readAppliedExecutionMode(
       params.backend,
       params.threadId,
     );
-
-    const queue =
-      this.backendUsesQueuedExecutionModes(params.backend)
-        ? this.queuedExecutionModes.get(
-            executionModeQueueKey(params.backend, params.threadId),
-          )
-        : undefined;
     if (!queue) {
       // Idempotent: cancel of nothing is a no-op that returns the
       // current applied mode.
@@ -19881,8 +19913,6 @@ export class DesktopBackendRegistry {
         executionMode: currentApplied,
       };
     }
-
-    this.deleteQueuedExecutionMode(executionModeQueueKey(params.backend, params.threadId));
 
     await this.appendPermissionTransition({
       backend: params.backend,
