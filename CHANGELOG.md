@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.6.40 - 2026-12-24
+- iPhone - Choose the model, reasoning, speed, access and project environment when starting a thread. Add photos from the system picker when starting a thread or replying.
+- Factory - Configure models for Factory work and send grouped change proposals from chat for operator approval.
+- Federation - Preserve the first streamed text of remote turns and improve remote thread lists and route changes. Activity counts now include native PWF3 traffic.
+- Thread Search - Show when message search skipped threads or older history, and when a paired computer needs an update to support remote search.
+- Messaging - Deliver replies and steers to threads on paired computers, and unbind a conversation from a remote thread.
+- Desktop - Refresh the sidebar with less work when threads or pins change. Load Cloudflare certificate tooling only when issuing or renewing a client certificate.
+
 ## v1.6.39 - 2026-12-24
 - iPhone - Paste images into new threads and replies. Keep the selected thread steady as Connect updates the list.
 - Federation - Route remote navigation through native PWF3 and choose whether native QUIC links prefer a VPN. Relayed terminals recover output when gateway routes return out of order.
