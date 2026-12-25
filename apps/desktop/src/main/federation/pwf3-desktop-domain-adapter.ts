@@ -303,7 +303,7 @@ type Registry = Pick<DesktopBackendRegistry,
   | "setThreadJobMonitorCreation" | "setThreadTokenMiser" | "setThreadModelSettings" | "interruptTurn"
   | "runCodexEnvironmentAction" | "setCodexThreadEnvironment" | "undoThreadRewind"
   | "onEvent" | "unsnoozeThreadAndAncestorsOnOperatorReply" | "submitTurn" | "submitTurnIfIdle" | "steerTurn"
-  | "resolveAgentCallerExecutionMode">;
+  | "resolveNextTurnExecutionMode">;
 
 type Request = DomainRead | Dispatch | Lookup;
 type Policy = {
@@ -729,6 +729,10 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
         } }),
       };
       const { turnInputSource, messageOrigin, origin } = attribution(context, claimed, messagingOrigin);
+      // Admission and attachments take time, and access can change meanwhile.
+      // Like an agent's request, this is not checked when a queue releases.
+      if (messagingOrigin && !messagingOrigin.fullAccess
+        && await registry.resolveNextTurnExecutionMode(target) === "full-access") return failed;
       // Bounded work must go through submitTurn's checkout verification,
       // provider isolation and submit-if-idle fence, even with reject policy.
       if (queuePolicy === "reject" && !message.boundedStart) {
@@ -1374,11 +1378,9 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
       }
       if (request.tag === "turn.start" && request.typedInput.messagingOrigin && !request.typedInput.messagingOrigin.fullAccess) {
         // The peer decides whether a contact may use Full Access, from the
-        // access it last read. Refuse a reply that it cleared for less. Like
-        // an agent's request, this is checked now and not when a queue releases.
-        const target = local(request.target);
-        const turnId = options.registry?.getActiveTurnForThread(target)?.turnId;
-        if (await options.registry?.resolveAgentCallerExecutionMode({ ...target, turnId }) === "full-access") deny(E.ERR_CONFLICT);
+        // access it last read. Refuse a reply that it cleared for less, before
+        // admission so that the contact can learn why. turnStart checks again.
+        if (await options.registry?.resolveNextTurnExecutionMode(local(request.target)) === "full-access") deny(E.ERR_CONFLICT);
       }
       // Admission is asynchronous. Revalidate the stored copy immediately
       // before execution, including all target-specific revision checks.

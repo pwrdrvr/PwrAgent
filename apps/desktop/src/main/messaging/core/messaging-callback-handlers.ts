@@ -158,10 +158,16 @@ export class MessagingCallbackHandlers {
       if (!cancelled.cancelled) throw new Error("The queued message changed or has already been admitted. Refresh the thread queue.");
       let notice = { title: "Message queued", body: "Queued message cancelled." };
       if (kind === "steer" && active && backend.steerTurn) {
+        // A peer's queue names the kind of sender but not the contact. This
+        // machine queued the message, so it knows who sent it.
+        const { messageOrigin: queued } = content;
+        const known = queued && (queued.kind !== "messaging" || queued.causalMessagingSource || queued.causalMessagingAmbiguous);
+        const messageOrigin = known ? queued : messageOriginForInboundEvent(entry.event,
+          entry.event ? this.context.host().rememberHumanMessagingSource(entry.binding, entry.event)?.ref : undefined);
         try {
           const result = await backend.steerTurn({ backend: entry.binding.backend, federationTarget: target,
             threadId: entry.binding.threadId, expectedTurnId: active.turnId, requestId: entry.id,
-            input: content.input, messageOrigin: content.messageOrigin });
+            input: content.input, messageOrigin });
           notice = acceptedSteerNotice(result);
         } catch (error) {
           // Cancellation succeeded, so restore the owner's current content

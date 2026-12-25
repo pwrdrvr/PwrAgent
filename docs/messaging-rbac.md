@@ -453,8 +453,9 @@ v7). The owner stamps it with the authenticated machine, so tool checks come
 back to the machine whose roles apply. A provider that retains no source (all
 but Slack and Telegram) leaves nothing to check, so the owner denies that turn's
 gated tools. The contact's machine checks `thread.execution.full_access` before
-it sends. The owner refuses the reply if the thread has Full Access now and
-the contact was not cleared for it. An owner older than v7 cannot tell a contact
+it sends. The owner refuses the reply if its turn would start with Full Access
+and the contact was not cleared for it. A change that waits for the current turn
+counts. Raising access while a reply waits in the queue does not stop it. An owner older than v7 cannot tell a contact
 from the operator, so the reply is refused with a request to update PwrAgent.
 
 **The picker filters, it doesn't just refuse.** The resume browser lists thread

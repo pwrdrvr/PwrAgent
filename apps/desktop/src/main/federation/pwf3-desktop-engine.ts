@@ -2032,7 +2032,8 @@ function contactRefusal(error: unknown, start: boolean) {
   if (error instanceof Error && "uncertain" in error) return error;
   const code = error instanceof Error && "code" in error ? error.code : undefined;
   if (start && code === E.ERR_CONFLICT) {
-    return new CommandError(code, "This thread now has Full Access on the machine that owns it. Refresh the thread's status, then send the message again.");
+    return new CommandError(code, "This thread has Full Access on the machine that owns it, now or after its current turn. "
+      + "Refresh the thread's status, then send the message again.");
   }
   if (code === E.ERR_SCOPE_DENIED) {
     return new CommandError(code, "The machine that owns this thread does not accept messages from a messaging app on this machine.");
@@ -3010,9 +3011,13 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   }
 
   private async nativeStart(client: Client, request: Input<"startTurn">): ReturnType<Backend["startTurn"]> {
+    const contact = request.messageOrigin?.kind === "messaging";
     const result = await this.submitInput(client, request, request.queueEntryId).catch((error: unknown) => {
-      throw request.messageOrigin?.kind === "messaging" ? contactRefusal(error, true) : error;
+      throw contact ? contactRefusal(error, true) : error;
     });
+    if (contact && result.outcome === "failed") {
+      throw new Error("The machine that owns this thread refused the message. Check the thread's access there, then send the message again.");
+    }
     if (result.tag !== "turn.start" || result.outcome === "failed" || result.outcome === "cancelled"
       || (!result.result && !(result.state === "accepted" && result.queueEntryId))) throw new Error("Turn submission was not confirmed.");
     return { backend: request.backend, threadId: request.threadId, turnId: result.result?.turnId ?? "",

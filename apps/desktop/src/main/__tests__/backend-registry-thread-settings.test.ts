@@ -4544,6 +4544,40 @@ describe("DesktopBackendRegistry", () => {
       }
     });
 
+    // A messaging contact on another machine is refused by this answer.
+    it.each([["default", "full-access"], ["full-access", "default"]] as const)("starts the next turn with the access asked for during this one (%s to %s)", async (stored, asked) => {
+      const apply = createDeferred<void>();
+      const codexClient = new MockBackendClient({
+        initializeResult: { methods: ["turn/start", "thread/resume"] },
+        setThreadPermissionsDelay: apply.promise,
+      });
+      const registry = createDesktopBackendRegistry({
+        codexClient, overlayStore: createOverlayStoreMock({ executionMode: stored }),
+      });
+      const ref = { backend: "codex", threadId: "thread-1" } as const;
+      try {
+        await expect(registry.resolveNextTurnExecutionMode(ref)).resolves.toBe(stored);
+        const turnId = await startActiveTurn(registry, ref.threadId);
+        await registry.setThreadExecutionMode({ ...ref, executionMode: asked });
+        await expect(registry.resolveNextTurnExecutionMode(ref)).resolves.toBe(asked);
+        await codexClient.emit({
+          method: "turn/completed",
+          params: { threadId: ref.threadId, turnId, turn: { id: turnId, status: "completed", output: [] } },
+        });
+        await waitForCondition(() => codexClient.lastSetThreadPermissionsParams !== undefined);
+        // The change left the queue and is not stored yet.
+        expect(registry.getQueuedExecutionModeForThread(ref)).toBeUndefined();
+        const during = registry.resolveNextTurnExecutionMode(ref);
+        apply.resolve();
+        await expect(during).resolves.toBe(asked);
+        await registry.whenQueuedExecutionModeFlushesSettledForTests();
+        await expect(registry.resolveNextTurnExecutionMode(ref)).resolves.toBe(asked);
+      } finally {
+        apply.resolve();
+        await registry.close();
+      }
+    });
+
     it("startReview waits for an in-flight permission queue flush before review/start", async () => {
       const permissionFlush = createDeferred<void>();
       const codexClient = new MockBackendClient({

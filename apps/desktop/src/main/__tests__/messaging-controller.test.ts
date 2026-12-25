@@ -18170,6 +18170,34 @@ describe("MessagingController", () => {
     if (action === "edited") expect(harness.delivered.at(-1)).toMatchObject({ kind: "error", body: expect.stringContaining("changed or has already been admitted") });
   });
 
+  // PWF3 returns a queued message's origin without its contact or source.
+  it.each([undefined, { kind: "messaging" as const }])("steers a peer's queued reply as the contact who sent it (owner origin %o)", async (messageOrigin) => {
+    const db = StateDb.open(":memory:");
+    try {
+      let calls = 0;
+      const harness = await createHarness({
+        requestStore: new SqliteMessagingRequestStore(db.raw), authorizeRetainedSource: () => true,
+        backendOverrides: {
+          ownsTurnQueue: true,
+          cancelQueuedTurn: async () => ({ queueEntryId: "owner-entry", cancelled: true }),
+          readQueuedTurn: async () => ({ queueEntryId: "owner-entry", contentHash: "owner-hash",
+            input: [{ type: "text", text: "follow-up" }], messageOrigin }),
+        },
+        startTurn: async () => ++calls === 1
+          ? { backend: "codex", threadId: "thread-1", turnId: "turn-1" }
+          : { backend: "codex", threadId: "thread-1", turnId: "owner-entry", queueEntryId: "owner-entry", queueStatus: "queued" },
+      });
+      await bindThread(harness);
+      await harness.controller.handleInboundEvent(buildTextEvent("first"));
+      await harness.controller.handleInboundEvent(buildTextEvent("follow-up"));
+      const queued = harness.startTurn.mock.calls.at(-1)![0].messageOrigin;
+      expect(queued).toMatchObject({ kind: "messaging", causalMessagingSource: expect.anything(), messaging: { actor: { platformUserId: "user-1" } } });
+      await harness.controller.handleInboundEvent(buildCallbackEvent({ actionId: "queued-turn:steer:owner-entry" }));
+      await harness.controller.whenQueuedTurnActionsSettled();
+      expect(harness.steerTurn.mock.calls.map(([request]) => request.messageOrigin)).toEqual([queued]);
+    } finally { db.close(); }
+  });
+
   it("preserves owner input until a retry is admitted after failed steering and fallback", async ({ signal }) => {
     await fc.assert(fc.asyncProperty(fc.boolean(), fc.integer({ min: 0, max: 2 }), propertyExample(signal, async (queueRetry, failedRetries) => {
       let calls = 0;

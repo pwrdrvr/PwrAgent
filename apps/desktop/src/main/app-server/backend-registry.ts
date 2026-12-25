@@ -4299,6 +4299,23 @@ export class DesktopBackendRegistry {
   }
 
   /**
+   * The access that a turn submitted now starts with. A running turn's own
+   * mode ends with that turn, and a change that waits for it applies first.
+   */
+  async resolveNextTurnExecutionMode(ref: { backend: AppServerBackendKind; threadId: string }): Promise<ThreadExecutionMode> {
+    if (this.canDirectorOpenThread(ref) && this.directorWorker) return this.directorWorker.mode;
+    const key = executionModeQueueKey(ref.backend, ref.threadId);
+    for (;;) {
+      await this.queuedExecutionModeFlushes.get(key);
+      const queued = this.queuedExecutionModes.get(key);
+      const overlay = await this.overlayStore.getThreadOverlayState(ref);
+      const stored = await this.resolveHandoffSourceExecutionMode({ ...ref, overlay });
+      // A change that was claimed during the read is in neither value yet.
+      if (this.queuedExecutionModes.get(key) === queued && !this.queuedExecutionModeFlushes.has(key)) return queued?.mode ?? stored;
+    }
+  }
+
+  /**
    * Throws when an agent's message would run its turn above the target
    * thread's own mode. A per-turn override is neither persisted nor shown,
    * so it may keep or lower the thread's access, never raise it; raising a

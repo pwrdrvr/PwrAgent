@@ -34,7 +34,7 @@ function ownerSteer({ owner }: Network) {
 }
 
 function ownerAccess({ owner }: Network, mode: ThreadExecutionMode) {
-  vi.mocked(owner.desktop.registry.resolveAgentCallerExecutionMode).mockResolvedValue(mode);
+  vi.mocked(owner.desktop.registry.resolveNextTurnExecutionMode).mockResolvedValue(mode);
 }
 
 it.each([false, true])("starts a contact's reply as a messaging turn from the authenticated peer (routed %s)", async routed => {
@@ -77,10 +77,17 @@ it.each([false, true])("runs a contact at Full Access only when the sender clear
     ownerAccess(graph, access);
     const outcome = await start(graph.backend, received, seen).then(() => "ran", (error: Error) => error.message);
     const allowed = access !== "full-access" || seen === "full-access";
-    expect(outcome).toEqual(allowed ? "ran" : expect.stringContaining("now has Full Access"));
+    expect(outcome).toEqual(allowed ? "ran" : expect.stringContaining("has Full Access"));
     expect(graph.submitTurn).toHaveBeenCalledTimes(allowed ? 1 : 0);
     if (allowed) expect(graph.submitTurn.mock.calls[0]![0]).not.toHaveProperty("executionMode");
   }), { numRuns: 5, examples: [["full-access", "default"], ["full-access", undefined], ["full-access", "full-access"]] });
+});
+
+it("tells the contact when access changes while the owner admits the reply", async () => {
+  const graph = await network(false);
+  vi.mocked(graph.owner.desktop.registry.resolveNextTurnExecutionMode).mockResolvedValueOnce("default").mockResolvedValueOnce("full-access");
+  await expect(start(graph.backend)).rejects.toThrow("Check the thread's access there");
+  expect(graph.submitTurn).not.toHaveBeenCalled();
 });
 
 it.each([false, true])("refuses a source that names another machine (routed %s)", async routed => {
