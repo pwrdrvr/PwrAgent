@@ -1,5 +1,6 @@
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
 import type { AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
+import { canonicalizeNavigationPath } from "@pwragent/shared/directory-navigation";
 import {
   approvableSetupGrants, missingSetupInputs, replaceableSetupWorker, setupNeedsInput, setupNextStep,
   type FactorySetupBlocker, type FactorySetupGrant, type FactorySetupRemedy, type SetupDiscovery, type SetupProposal, type SetupProposalRequester,
@@ -167,7 +168,8 @@ export function setupTools(bridge?: SetupProposalBridge): AgentToolDefinition[] 
           const links = bridge.readThread(caller)?.linkedDirectories ?? [];
           const keys = new Set<string>();
           for (const { path } of links) {
-            if (path) keys.add("directory:" + path);
+            const canonical = path ? canonicalizeNavigationPath(path) : "";
+            if (canonical) keys.add("directory:" + canonical);
           }
           const key = value ?? (keys.size === 1 ? keys.values().next().value : undefined);
           if (typeof key !== "string" || key !== key.trim() || key.length > projectKey.maxLength || !keys.has(key)) {

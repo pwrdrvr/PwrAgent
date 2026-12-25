@@ -1,6 +1,7 @@
 import { isAbsolute } from "node:path";
 import { factoryFleetSpendLimit } from "@pwragent/owner-core/factory-fleet";
 import { parseFactoryPolicy, type ParsedFactoryPolicy } from "@pwragent/owner-core/factory-policy";
+import { canonicalizeNavigationPath } from "@pwragent/shared/directory-navigation";
 import { OPENAI_FACTORY_DECISION_MAX_USD, selectFactoryDecisionRoute } from "@pwragent/shared/factory-landing-risk";
 import {
   resolveFactoryProjectAutomation, BUILTIN_PR_LATE_WORKFLOW_ID, FACTORY_LAUNCH_REQUEST_CEILINGS, FACTORY_PR_LATE_SKILLS, factoryOpenPrAuthority,
@@ -406,7 +407,9 @@ export function createFactorySetupReconciler(ports: FactoryReconciliationPorts) 
       throw new Error("Machine-wide setup is unsupported. Select one registered local Git project.");
     }
     const project = await ports.readRegisteredPolicy(key);
-    if (key !== "directory:" + project.directory) throw new Error("The registered project changed.");
+    if (canonicalizeNavigationPath(key.slice("directory:".length)) !== canonicalizeNavigationPath(project.directory)) {
+      throw new Error("The registered project changed.");
+    }
     const skills = await ports.skills(key).catch((): string[] => []);
     const env = await ports.environment(key, project.origin);
     const head = await ports.head(project.directory);

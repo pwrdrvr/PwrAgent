@@ -12,6 +12,7 @@ import {
   taskKey, taskPhase, type AgentDefinition, type AssignedAgent, type TaskActor, type TaskEdge, type TaskThread,
 } from "@pwragent/shared/assigned-agents";
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
+import { canonicalizeNavigationPath, navigationPathIdentity } from "@pwragent/shared/directory-navigation";
 import type { PersonaDispatchRequest, PersonaDispatchResult } from "@pwragent/shared/persona-directory";
 import type { PromptReceipt, PromptValues } from "@pwragent/shared/prompt-template";
 import type { ReadThreadFamilyPricingRequest } from "@pwragent/shared/thread-family-pricing";
@@ -41,6 +42,27 @@ type WorkflowDispatch = {
 
 // Persist an allowlisted reason only. Backends can echo task content in
 // error messages, even when the failure is a simple rate limit.
+function canonicalProjectKey(raw: string): string {
+  const trimmed = raw.trim();
+  const inner = trimmed.startsWith("directory:") ? trimmed.slice("directory:".length) : trimmed;
+  const canonical = canonicalizeNavigationPath(inner);
+  return canonical ? "directory:" + canonical : "";
+}
+
+function projectKeyIdentity(raw: string, ignoreCase = process.platform === "win32"): string {
+  const trimmed = raw.trim();
+  const inner = trimmed.startsWith("directory:") ? trimmed.slice("directory:".length) : trimmed;
+  const identity = navigationPathIdentity(inner, ignoreCase);
+  return identity ? "directory:" + identity : "";
+}
+
+function sameWorkspacePath(left: string, right: string): boolean {
+  const ignoreCase = process.platform === "win32";
+  if (navigationPathIdentity(left, ignoreCase) === navigationPathIdentity(right, ignoreCase)) return true;
+  return navigationPathIdentity(path.resolve(left), ignoreCase)
+    === navigationPathIdentity(path.resolve(right), ignoreCase);
+}
+
 function failureCategory(turn: unknown): TaskEdge["failure"] {
   if (!turn || typeof turn !== "object" || !("error" in turn) || !turn.error || typeof turn.error !== "object") return;
   const error = turn.error;
@@ -224,7 +246,7 @@ export class DesktopAssignedAgents {
   private project(ref: TaskThread) {
     const summary = this.host.getCachedThreadSummary(ref);
     const key = summary?.projectKey ?? summary?.linkedDirectories[0]?.path;
-    return key && !key.startsWith("directory:") ? "directory:" + key : key;
+    return key ? canonicalProjectKey(key) || undefined : undefined;
   }
 
   /** Project election for a manual run. Never create or claim a singleton here. */
@@ -639,12 +661,16 @@ export class DesktopAssignedAgents {
     if (origin && !originSummary) {
       throw new Error("Originating conversation is unavailable.");
     }
-    const originProjectKeys = new Set<string>();
+    const registeredByIdentity = new Map<string, string>();
+    for (const registered of options.registeredProjects) {
+      const id = projectKeyIdentity(registered);
+      if (id && !registeredByIdentity.has(id)) registeredByIdentity.set(id, registered);
+    }
+    const originProjectIdentities = new Set<string>();
     const addOriginProject = (raw?: string) => {
       if (!raw) return;
-      const normalized = raw.trim().replace(/[\\/]+$/, "");
-      if (!normalized) return;
-      originProjectKeys.add(normalized.startsWith("directory:") ? normalized : "directory:" + normalized);
+      const id = projectKeyIdentity(raw);
+      if (id) originProjectIdentities.add(id);
     };
     addOriginProject(originNavSummary?.projectKey);
     addOriginProject(originRawSummary?.projectKey);
@@ -661,26 +687,30 @@ export class DesktopAssignedAgents {
 
     let effectiveProjectKey: string | undefined;
     if (role.scope === "project") {
-      if (!role.projectKey || !options.registeredProjects.includes(role.projectKey)) {
+      const roleIdentity = role.projectKey ? projectKeyIdentity(role.projectKey) : "";
+      const registeredRoleKey = roleIdentity ? registeredByIdentity.get(roleIdentity) : undefined;
+      if (!role.projectKey || !registeredRoleKey) {
         throw new Error("Role project is no longer registered.");
       }
-      if (request.projectKey && request.projectKey !== role.projectKey) {
+      if (request.projectKey && projectKeyIdentity(request.projectKey) !== roleIdentity) {
         throw new Error("Project does not match this role’s project scope.");
       }
-      if (origin && !originProjectKeys.has(role.projectKey)) {
+      if (origin && !originProjectIdentities.has(roleIdentity)) {
         throw new Error("This conversation is outside the role’s project scope.");
       }
-      effectiveProjectKey = role.projectKey;
+      effectiveProjectKey = registeredRoleKey;
     } else {
       const requested = request.projectKey?.trim() || undefined;
       if (requested) {
-        if (!options.registeredProjects.includes(requested)) {
+        const registeredRequested = registeredByIdentity.get(projectKeyIdentity(requested));
+        if (!registeredRequested) {
           throw new Error("Choose a registered project.");
         }
-        effectiveProjectKey = requested;
-      } else if (originProjectKeys.size === 1) {
-        const only = originProjectKeys.values().next().value;
-        if (only && options.registeredProjects.includes(only)) effectiveProjectKey = only;
+        effectiveProjectKey = registeredRequested;
+      } else if (originProjectIdentities.size === 1) {
+        const only = originProjectIdentities.values().next().value;
+        const registeredOnly = only ? registeredByIdentity.get(only) : undefined;
+        if (registeredOnly) effectiveProjectKey = registeredOnly;
       }
       if (!effectiveProjectKey) {
         throw new Error("Choose a project before sending a task.");
@@ -819,7 +849,7 @@ export class DesktopAssignedAgents {
                 recheck();
                 if (role.scope === "project") {
                   const workerCwd = await this.host.resolveThreadWorkspaceCwd(ref.backend, ref.threadId).catch(() => undefined);
-                  if (workerCwd && workerCwd !== projectPath) {
+                  if (workerCwd && !sameWorkspacePath(workerCwd, projectPath)) {
                     throw new Error("Assigned worker is outside the role’s project scope.");
                   }
                 }

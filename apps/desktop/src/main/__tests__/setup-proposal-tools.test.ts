@@ -1,12 +1,13 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { SetupDiscovery, SetupProposal, SetupProposalRequester } from "@pwragent/shared/setup-proposal";
+import { canonicalizeNavigationPath } from "@pwragent/shared/directory-navigation";
 import { expect, it, vi } from "vitest";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
 import { createOverlayStoreMock, MockBackendClient, nonRepositoryCwd, pwragentDynamicTools } from "./helpers/backend-registry-fixture";
 
 const names = ["setup_discover", "setup_request", "setup_status"];
-const projectKey = "directory:" + nonRepositoryCwd;
+const projectKey = "directory:" + canonicalizeNavigationPath(nonRepositoryCwd);
 const proposalId = "659f31a8-3971-4ce7-9b3f-bfdb11a6ab4a";
 
 it("offers setup in a fresh ordinary thread with no Agent and reserves decisions for the operator", async () => {

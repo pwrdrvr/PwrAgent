@@ -15,6 +15,7 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { FederationRpcEndpoint } from "@pwragent/federation/federation-rpc";
 import * as navigation from "../app-server/navigation-query-source";
 import { Pwf3GrantScope, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import { canonicalizeNavigationPath } from "@pwragent/shared/directory-navigation";
 import { measureSqliteWrites } from "@pwragent/sqlite-storage/sqlite-write-metrics";
 import { canonicalDurableSteerRequest, canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
 import { THREAD_FILE_MIME } from "../app-server/thread-file-delivery";
@@ -162,7 +163,7 @@ it.each([false, true])("returns the registered clone and cancels only the caller
   const request = { action: "clone" as const, root: dir, url: "https://example.org/org/demo.git",
     branch: "main", folderName: "custom", requestId: "copy-1" };
   const response = await backend.remoteProject(request);
-  expect(response).toMatchObject({ action: "clone", project: { directoryPath: join(dir, "custom"), directoryLabel: "custom" } });
+  expect(response).toMatchObject({ action: "clone", project: { directoryPath: canonicalizeNavigationPath(join(dir, "custom")), directoryLabel: "custom" } });
   expect(readFileSync(join(dir, "custom", "marker"), "utf8")).toBe("checkout");
   await expect(backend.remoteProject(request)).resolves.toEqual(response);
   expect(clone).toHaveBeenCalledTimes(1);

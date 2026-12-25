@@ -2,6 +2,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { expect, it, vi } from "vitest";
 import { parseFactoryPolicy } from "@pwragent/owner-core/factory-policy";
+import { canonicalizeNavigationPath } from "@pwragent/shared/directory-navigation";
 import { writeFile } from "node:fs/promises";
 import path from "node:path";
 import { AssignedAgentStore } from "@pwragent/sqlite-storage/assigned-agent-store";
@@ -46,7 +47,7 @@ it("configures a 1.6.37 PR Late project over MCP and rechecks the grouped operat
   vi.spyOn(codexClient, "startThread").mockResolvedValueOnce({ threadId: "worker" }).mockResolvedValueOnce({ threadId: "origin" })
     .mockResolvedValue({ threadId: "restricted" });
   const client = new Client({ name: "ordinary-thread", version: "1" });
-  const projectKey = "directory:" + nonRepositoryCwd;
+  const projectKey = "directory:" + canonicalizeNavigationPath(nonRepositoryCwd);
   const header = `[models.decision]
 jev_api_key_id = "ak_testaccount"
 jev_model = "jev-latest"
