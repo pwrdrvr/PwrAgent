@@ -1,5 +1,6 @@
 import { useId, useMemo, useState } from "react";
 import type { TaskThread } from "@pwragent/shared/assigned-agents";
+import type { FederationRemoteTarget } from "@pwragent/shared/contracts/federation";
 import type { PersonaTaskSummary } from "@pwragent/shared/persona-directory";
 import { ChevronRightIcon } from "../../icons";
 import { useSetupProposals } from "../../lib/useSetupProposals";
@@ -30,8 +31,9 @@ function dayText(at: number) {
 }
 
 /** Every settled setup request and finished delegation of a thread, wherever its receipt went. */
-export function ThreadReceiptHistory({ origin, tasks, onOpenWorker }: {
+export function ThreadReceiptHistory({ origin, ownerTarget, tasks, onOpenWorker }: {
   origin: TaskThread;
+  ownerTarget?: FederationRemoteTarget;
   tasks?: readonly PersonaTaskSummary[];
   onOpenWorker?: (worker: TaskThread & { turnId?: string }) => void;
 }) {
@@ -42,12 +44,14 @@ export function ThreadReceiptHistory({ origin, tasks, onOpenWorker }: {
   const delegations = useDismissedDelegations();
   const proposals = state?.proposals;
   const { backend, threadId } = origin;
+  const ownerInstanceId = ownerTarget?.instanceId;
   // Details renders with every change to its thread. These change only with their records.
   const rows = useMemo(() => {
     const origin = { backend, threadId };
-    const requests = threadSetupHistory(proposals ?? [], origin);
+    const target = ownerInstanceId ? { scope: "remote" as const, instanceId: ownerInstanceId } : undefined;
+    const requests = threadSetupHistory(proposals ?? [], origin, target);
     // Shown or dismissible, as opposed to replaced by a later request.
-    const current = new Set(threadSetupRows(proposals ?? [], origin, new Set()).map((proposal) => proposal.id));
+    const current = new Set(threadSetupRows(proposals ?? [], origin, new Set(), target).map((proposal) => proposal.id));
     const rows: HistoryRow[] = [
       ...requests.filter(setupSettled).map((proposal): HistoryRow => {
         const key = setupReceiptKey(proposal);
@@ -75,7 +79,7 @@ export function ThreadReceiptHistory({ origin, tasks, onOpenWorker }: {
       }),
     ];
     return rows.sort((a, b) => b.at - a.at);
-  }, [backend, delegations, proposals, setup, tasks, threadId]);
+  }, [backend, delegations, ownerInstanceId, proposals, setup, tasks, threadId]);
   if (!rows.length) return null;
   return <section className="persona-history" aria-label="Setup and delegation history">
     <button type="button" className="persona-disclosure" aria-expanded={open} aria-controls={listId}

@@ -120,7 +120,7 @@ export type ThreadKey = Infer<typeof threadKey>;
 const project = row({ kind: lit("project"), projectKey: text(4106, 1) });
 const ownerTarget = row({ owner: peer });
 const watchScope = row({
-  owner: peer, interest: one("scheduled_actions", "agent_notifications", "todo_feed", "shutdown", "identity"),
+  owner: peer, interest: one("scheduled_actions", "agent_notifications", "todo_feed", "shutdown", "identity", "setup_proposals"),
 });
 const assignmentFields = { instanceId: peer, source: one("auto", "override"), updatedAt: u53, removed: opt(bool) };
 export const ownerEvent = tagged("interest", 1, [
@@ -135,6 +135,7 @@ export const ownerEvent = tagged("interest", 1, [
     assignments: array(row({ ...assignmentFields, icon: one(...CELESTIAL_ICON_IDS) }), 512),
     entries: array(row({ ...assignmentFields, basis: label, shortLabel: label }), 512),
   })],
+  ["setup_proposals", row({ interest: lit("setup_proposals") })],
 ]);
 export type OwnerEvent = Infer<typeof ownerEvent>;
 
@@ -1202,6 +1203,7 @@ function buildQueries() {
     "operator.queue": sensitive(ownerWork.operatorQueueRequest, ownerWork.operatorQueueReply),
     "research.records": research(ownerWork.researchRecordsRequest, ownerWork.researchRecordsReply),
     "notifications.inbox": sensitive(ownerWork.notificationsInboxRequest, ownerWork.notificationsInboxReply),
+    "setup.proposals": sensitive(ownerWork.setupProposalsRequest, ownerWork.setupProposalsReply),
   };
 }
 
@@ -1763,6 +1765,7 @@ function buildCommands() {
     // outgrow the 512 bytes either part may have.
     "messaging.unbind": unbind(threadKey, row({ bindingId: text(1024, 1), connectionId: opt(text(1024, 1)) }),
       row({ outcome: one("revoked", "not_found"), notifiedPlatform: bool })),
+    "setup.decide": operate(ownerTarget, ownerWork.setupDecideRequest, ownerWork.setupDecideReply),
   });
   return { ...placementCommands(), ...turnCommands(), ...workspaceCommands(), ...administration() };
 }
@@ -2108,7 +2111,8 @@ function buildRegistry() {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag, profileVersion: 5 });
       continue;
     }
-    if (tag === "todo.cards" || tag === "operator.queue" || tag === "research.records" || tag === "notifications.inbox") {
+    if (tag === "todo.cards" || tag === "operator.queue" || tag === "research.records"
+      || tag === "notifications.inbox" || tag === "setup.proposals") {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag, additionalProfiles: [[2, 5]] });
       continue;
     }
@@ -2265,7 +2269,8 @@ function buildRegistry() {
     const { dispatch, lookup, receipt } = commandSchemas(tag);
     const additionalProfiles: Gate["additionalProfiles"] =
       tag === "tcp.declareLink" || tag === "tcp.stopServer" || tag === "messaging.unbind"
-      || tag === "todo.change" || tag === "operator.respond" || tag === "research.apply" || tag === "notifications.change" ? [[2, 5]] : tag === "factory.pr" ? [[5, 1]] : tag === "review.messaging" ? [[7, 1]] : [];
+      || tag === "todo.change" || tag === "operator.respond" || tag === "research.apply"
+      || tag === "notifications.change" || tag === "setup.decide" ? [[2, 5]] : tag === "factory.pr" ? [[5, 1]] : tag === "review.messaging" ? [[7, 1]] : [];
     const shared = {
       variant: tag, additionalProfiles,
       ...((tag === "tcp.stopServer" || tag === "messaging.unbind") && { profileVersion: 3 }),

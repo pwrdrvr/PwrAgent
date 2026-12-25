@@ -130,6 +130,7 @@ const queryBindings = {
   "operator.queue": ["operatorQueue", "operator_requests"],
   "research.records": ["researchRecords", "thread_research"],
   "notifications.inbox": ["notificationsInbox", "agent_notifications"],
+  "setup.proposals": ["setupProposals", "setup_proposals"],
 } as const satisfies Bindings<QueryTag>;
 
 const commandBindings = {
@@ -239,6 +240,7 @@ const commandBindings = {
   "operator.respond": ["operatorRespond", "operator_requests"],
   "research.apply": ["researchApply", "thread_research"],
   "notifications.change": ["notificationsChange", "agent_notifications"],
+  "setup.decide": ["setupDecide", "setup_proposals"],
   "tcp.declareLink": ["tcpDeclareLink", "service_forward_v2"],
   "tcp.lease": ["tcpLease", "service_forward_v2"],
   "tcp.renew": ["tcpRenew", "service_forward_v2"],

@@ -5,7 +5,7 @@ const MAX_KEYS = 600;
 const CHANGE_EVENT = "pwragent:dismissed-receipts-changed";
 
 /** Says where a dismissed receipt goes, on every control that hides one. */
-export const DISMISS_TOOLTIP = "Dismiss. Stays in Details, under Agent.";
+export const DISMISS_TOOLTIP = "Dismiss from thread view. Doesn’t deny or change settings; stays in Details, under Agent.";
 
 /** Names one displayed result. The subject comes first, so a later result replaces an earlier dismissal. */
 export function receiptKey(subject: string, ...shown: (string | number | boolean | null)[]) {
