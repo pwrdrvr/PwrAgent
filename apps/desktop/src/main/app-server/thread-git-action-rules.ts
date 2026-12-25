@@ -79,8 +79,9 @@ export type CommitPushState = {
   /** Checked-out branch; undefined on a detached HEAD. */
   branch?: string;
   upstream?: { remote: string; branch: string };
-  /** Remote names, with how many commits of HEAD each one lacks. */
-  remotes: ReadonlyArray<{ name: string; unpushedCommits: number }>;
+  remoteNames: readonly string[];
+  /** Only consulted on a clean checkout, for the requested remote. */
+  hasUnpushedCommits: boolean;
   /** Tracked changes plus untracked files. */
   changedFiles: number;
   /** Files with unresolved merge conflicts. */
@@ -116,11 +117,10 @@ export function decideCommitAndPush(
   if (!state.branch) {
     return refuse("detached", "This checkout is not on a branch. Switch to a branch first.");
   }
-  if (state.remotes.length === 0) {
+  if (state.remoteNames.length === 0) {
     return refuse("no_remote", "This repository has no remote to push to.");
   }
-  const remote = state.remotes.find((entry) => entry.name === request.remote);
-  if (!remote) {
+  if (!state.remoteNames.includes(request.remote)) {
     return refuse("unknown_remote", `There is no remote named ${request.remote}.`);
   }
   if (state.conflictedFiles > 0) {
@@ -133,13 +133,13 @@ export function decideCommitAndPush(
   if (commit && !request.message.trim()) {
     return refuse("message_required", "Write a commit message first.");
   }
-  if (!commit && remote.unpushedCommits === 0) {
-    return refuse("nothing_to_push", `Nothing to commit, and ${remote.name} has every commit.`);
+  if (!commit && !state.hasUnpushedCommits) {
+    return refuse("nothing_to_push", `Nothing to commit, and ${request.remote} has every commit.`);
   }
   return {
     kind: "run",
     commit,
-    remote: remote.name,
+    remote: request.remote,
     refspec: `HEAD:refs/heads/${state.branch}`,
     setUpstream: !state.upstream || state.upstream.branch !== state.branch,
   };

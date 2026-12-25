@@ -190,6 +190,17 @@ it("keeps the local commit and its refusal receipt when the bare branch advances
     result: { gitResult: { ok: false, reason: "failed", commit: await local("rev-parse", "--short", "HEAD") } },
   });
   expect(concurrent).toEqual(receipt);
+
+  // A separate command can publish that commit to a second bare remote.
+  // It must retain the existing upstream and make no new commit.
+  const backup = join(graph.root, "backup.git");
+  await runIsolatedGit(graph.root, ["init", "--template=", "--bare", "-b", "main", backup]);
+  await local("remote", "add", "backup", backup);
+  expect(await backend.commitAndPushThread({ ...thread, remote: "backup", message: "" }))
+    .toEqual({ ok: true, branch: "feature", remote: "backup" });
+  expect((await runIsolatedGit(backup, ["rev-parse", "refs/heads/feature"])).stdout.trim()).toBe(commit);
+  expect(await local("config", "branch.feature.remote")).toBe("fork");
+
   writeFileSync(file, "later edit\n");
   expect(await client.receipt({ ...pushKey, owner: "owner" })).toEqual(receipt);
   expect(await client.dispatch(request)).toEqual(receipt);

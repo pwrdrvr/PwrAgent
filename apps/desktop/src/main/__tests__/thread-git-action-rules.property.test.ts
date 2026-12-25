@@ -69,10 +69,8 @@ describe("decideBranchSwitch", () => {
 const commitPushState: fc.Arbitrary<CommitPushState> = fc.record({
   branch: fc.option(branchName, { nil: undefined }),
   upstream: fc.option(fc.record({ remote: remoteName, branch: branchName }), { nil: undefined }),
-  remotes: fc.uniqueArray(
-    fc.record({ name: remoteName, unpushedCommits: fc.nat({ max: 3 }) }),
-    { selector: (remote) => remote.name, maxLength: 3 },
-  ),
+  remoteNames: fc.uniqueArray(remoteName, { maxLength: 3 }),
+  hasUnpushedCommits: fc.boolean(),
   changedFiles: fc.nat({ max: 3 }),
   conflictedFiles: fc.oneof({ arbitrary: fc.constant(0), weight: 3 }, { arbitrary: fc.integer({ min: 1, max: 2 }), weight: 1 }),
 });
@@ -85,7 +83,7 @@ describe("decideCommitAndPush", () => {
       if (decision.kind === "refuse") return;
       expect(state.branch).toBeDefined();
       expect(decision.refspec).toBe(`HEAD:refs/heads/${state.branch}`);
-      expect(state.remotes.map((entry) => entry.name)).toContain(decision.remote);
+      expect(state.remoteNames).toContain(decision.remote);
       expect(decision.remote).toBe(remote);
     }));
   });
@@ -93,9 +91,8 @@ describe("decideCommitAndPush", () => {
   it("commits exactly when there are changes, and only with a message", () => {
     fc.assert(fc.property(commitPushState, message, remoteName, (state, text, remote) => {
       const decision = decideCommitAndPush({ message: text, remote }, state);
-      const chosen = state.remotes.find((entry) => entry.name === remote);
-      const runs = Boolean(state.branch) && Boolean(chosen) && state.conflictedFiles === 0
-        && (state.changedFiles > 0 ? text.trim().length > 0 : (chosen?.unpushedCommits ?? 0) > 0);
+      const runs = Boolean(state.branch) && state.remoteNames.includes(remote) && state.conflictedFiles === 0
+        && (state.changedFiles > 0 ? text.trim().length > 0 : state.hasUnpushedCommits);
       expect(decision.kind === "run").toBe(runs);
       if (decision.kind === "run") expect(decision.commit).toBe(state.changedFiles > 0);
     }));
@@ -115,7 +112,7 @@ describe("decideCommitAndPush", () => {
       const conflicted = {
         ...state,
         conflictedFiles: Math.max(1, state.conflictedFiles),
-        remotes: [{ name: remote, unpushedCommits: 1 }],
+        remoteNames: [remote],
       };
       expect(decideCommitAndPush({ message: text, remote }, conflicted)).toMatchObject({ kind: "refuse", reason: "conflicted" });
     }));
@@ -124,7 +121,7 @@ describe("decideCommitAndPush", () => {
   it("refuses with no remotes, whatever else is true", () => {
     fc.assert(fc.property(commitPushState, message, remoteName, (state, text, remote) => {
       fc.pre(Boolean(state.branch));
-      const decision = decideCommitAndPush({ message: text, remote }, { ...state, remotes: [] });
+      const decision = decideCommitAndPush({ message: text, remote }, { ...state, remoteNames: [] });
       expect(decision).toMatchObject({ kind: "refuse", reason: "no_remote" });
     }));
   });
@@ -135,7 +132,8 @@ describe("decideCommitAndPush", () => {
       {
         branch: "feature/x",
         upstream: { remote: "origin", branch: "main" },
-        remotes: [{ name: "origin", unpushedCommits: 2 }],
+        remoteNames: ["origin"],
+        hasUnpushedCommits: true,
         changedFiles: 0,
         conflictedFiles: 0,
       },
