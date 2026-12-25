@@ -81,9 +81,13 @@ it("keeps legacy exact hits ahead of relaxed hits in every mixed-owner page", as
 const CANDIDATE_WINDOW = 50;
 const partialCoverage = expect.objectContaining({ scope: "provider_content", reason: "not_indexed" });
 
-type InventoryThread = { hit: boolean; titled: boolean; alpha: boolean; archived: boolean };
+type InventoryThread = {
+  hit: boolean; titled: boolean; alpha: boolean; archived: boolean;
+  /** An older page the search does not read, with or without the needle on it. */
+  olderPage?: "match" | "miss";
+};
 
-/** Newest first. Only `hit` threads hold the needle in their transcript. */
+/** Newest first. Only `hit` threads hold the needle on the page a search reads. */
 async function searchInventory(inventory: readonly InventoryThread[], request: ThreadSearchRequest) {
   const db = openInMemoryStateDb();
   try {
@@ -97,13 +101,16 @@ async function searchInventory(inventory: readonly InventoryThread[], request: T
       replay: {
         entries: [],
         messages: [{ id: "message", role: "user" as const, text: inventory[Number(threadId.slice(1))]?.hit ? "found the needle" : "nothing here" }],
-        pagination: { supportsPagination: false, hasPreviousPage: false },
+        pagination: inventory[Number(threadId.slice(1))]?.olderPage
+          ? { supportsPagination: true, hasPreviousPage: true, previousCursor: "older" }
+          : { supportsPagination: false, hasPreviousPage: false },
       },
     }));
     const service = new ThreadSearchService(new ThreadSearchStore(db),
       async ({ archived }) => threads.filter((summary) => Boolean(summary.archivedAt) === Boolean(archived)),
       new ProviderTranscriptThreadSearchAdapter(read));
-    return { response: await service.search(request), reads: read.mock.calls.length };
+    const response = await service.search(request);
+    return { response, reads: read.mock.calls.length, readIds: read.mock.calls.map(([{ threadId }]) => threadId) };
   } finally {
     db.close();
   }
@@ -138,10 +145,48 @@ it.each([
   expect(response.unavailableScopes).toEqual(scopes);
 });
 
-it("discloses partial transcript coverage exactly when eligible threads fall outside the candidate window", async () => {
+const quietThread: InventoryThread = { hit: false, titled: false, alpha: true, archived: false };
+
+it.each([
+  { name: "a match only on the older page", long: { olderPage: "match" }, results: 0, disclosed: true },
+  { name: "no match on either page", long: { olderPage: "miss" }, results: 0, disclosed: true },
+  // The thread is already listed, so its unread history hides nothing.
+  { name: "a match on the newest page", long: { olderPage: "miss", hit: true }, results: 1, disclosed: false },
+  { name: "a title match", long: { olderPage: "miss", titled: true }, results: 1, disclosed: false },
+] as const)("reports unread history of a long thread with $name", async ({ long, results, disclosed }) => {
+  const { response, reads } = await searchInventory([quietThread, { ...quietThread, ...long }], { query: "needle" });
+  expect(reads).toBe(2);
+  expect(response.results).toHaveLength(results);
+  expect(response.unavailableScopes).toEqual(disclosed
+    ? [expect.objectContaining({
+        scope: "provider_content", reason: "not_indexed", message: expect.stringMatching(/recent messages in long threads/),
+      })]
+    : []);
+});
+
+it("combines omitted threads and unread history into one entry", async () => {
+  const inventory = Array.from({ length: 60 }, (_, index): InventoryThread =>
+    index % 10 ? quietThread : { ...quietThread, olderPage: "match" });
+  const { response, reads } = await searchInventory(inventory, { query: "needle" });
+  expect(reads).toBe(CANDIDATE_WINDOW);
+  expect(response.unavailableScopes).toEqual([expect.objectContaining({
+    scope: "provider_content", reason: "not_indexed", message: expect.stringMatching(/50 threads.*long threads/),
+  })]);
+});
+
+it("discloses partial transcript coverage exactly when a match could have gone unread", async () => {
   await fc.assert(fc.asyncProperty(
-    fc.array(fc.record({ hit: fc.boolean(), titled: fc.boolean(), alpha: fc.boolean(), archived: fc.boolean() }),
-      { minLength: 40, maxLength: 130, size: "max" }),
+    fc.record({
+      longThreads: fc.boolean(),
+      threads: fc.array(fc.record({
+        hit: fc.boolean(), titled: fc.boolean(), alpha: fc.boolean(), archived: fc.boolean(),
+        olderPage: fc.oneof(
+          { weight: 10, arbitrary: fc.constant(undefined) },
+          { weight: 1, arbitrary: fc.constantFrom("match" as const, "miss" as const) },
+        ),
+      }), { minLength: 20, maxLength: 130, size: "max" }),
+    }).map(({ longThreads, threads }) =>
+      threads.map((entry) => longThreads ? entry : { ...entry, olderPage: undefined })),
     fc.constantFrom("none", "projectKeys", "mention", "dateRange"),
     fc.boolean(),
     fc.constantFrom(5, 20, 100),
@@ -150,7 +195,7 @@ it("discloses partial transcript coverage exactly when eligible threads fall out
       const eligible = inventory.filter((entry, index) =>
         (includeArchived || !entry.archived)
         && (filter === "none" || (filter === "dateRange" ? 10_000 - index >= from : entry.alpha)));
-      const { response, reads } = await searchInventory(inventory, {
+      const { response, reads, readIds } = await searchInventory(inventory, {
         query: filter === "mention" ? "@alpha needle" : "needle",
         limit,
         filters: {
@@ -160,10 +205,17 @@ it("discloses partial transcript coverage exactly when eligible threads fall out
         },
       });
       expect(reads).toBeLessThanOrEqual(CANDIDATE_WINDOW);
-      expect(response.unavailableScopes).toEqual(eligible.length > CANDIDATE_WINDOW ? [partialCoverage] : []);
-      // The rule an operator relies on: an undisclosed answer is complete.
-      if (!response.truncated && !response.unavailableScopes.length) {
-        expect(response.results).toHaveLength(eligible.filter((entry) => entry.hit || entry.titled).length);
+      const unreadHistory = readIds.some((id) => {
+        const entry = inventory[Number(id.slice(1))]!;
+        return entry.olderPage && !entry.hit && !entry.titled;
+      });
+      if (eligible.length > CANDIDATE_WINDOW || unreadHistory) {
+        expect(response.unavailableScopes).toEqual([partialCoverage]);
+      } else if (!response.truncated) {
+        expect(response.unavailableScopes).toEqual([]);
+        // The rule an operator relies on: an undisclosed answer is complete.
+        expect(response.results).toHaveLength(
+          eligible.filter((entry) => entry.hit || entry.titled || entry.olderPage === "match").length);
       }
     },
   ), { numRuns: 5 });

@@ -137,15 +137,16 @@ export class ThreadSearchService {
             signal,
             searchOrigin,
           });
-    const results = mergeSearchResults(
+    const matches = mergeSearchResults(
       metadataResults,
       contentResults.results.map((result) =>
         attachThreadSummaryFields(result, threadsByIdentity.get(result.identityKey)),
       ),
-    ).slice(
-      0,
-      limit,
     );
+    const results = matches.slice(0, limit);
+    // Unread history hides nothing when another field already matched the thread.
+    const matchedKeys = new Set(matches.map((result) => result.identityKey));
+    const historyUnread = contentResults.unreadHistoryKeys.some((key) => !matchedKeys.has(key));
     if (searchOrigin) {
       threadSearchLog.info("local thread search completed", {
         callerReason: searchOrigin.caller,
@@ -181,7 +182,7 @@ export class ThreadSearchService {
           contentSearchAttempted: Boolean(this.contentAdapter),
           semanticMode,
         }),
-        ...(candidatesOmitted ? [buildPartialContentScope(backend)] : []),
+        ...buildPartialContentScopes({ backend, candidatesOmitted, historyUnread }),
         ...contentResults.unavailableScopes,
       ],
       truncated: results.length >= limit,
@@ -296,18 +297,29 @@ function buildUnavailableScopes(params: {
 
 /**
  * `truncated` means the limit cut the results, so a larger limit helps. This
- * means matching transcripts may never have been read, which a larger limit
- * cannot fix. The reason must stay one that shipped viewers can decode: PWF3
+ * means a matching message may never have been read, which a larger limit
+ * cannot fix. One entry covers both causes, so a search shows one notice per
+ * owner. The reason must stay one that shipped viewers can decode: PWF3
  * rejects an unknown reason, and every viewer shows the message as written.
  */
-function buildPartialContentScope(backend: AppServerBackendScope): ThreadSearchUnavailableScope {
-  return {
+function buildPartialContentScopes(params: {
+  backend: AppServerBackendScope;
+  candidatesOmitted: boolean;
+  historyUnread: boolean;
+}): ThreadSearchUnavailableScope[] {
+  if (!params.candidatesOmitted && !params.historyUnread) return [];
+  const window = `Checked messages in at most ${CONTENT_SEARCH_CANDIDATE_LIMIT} threads`;
+  const message = !params.candidatesOmitted
+    ? "Checked only recent messages in long threads, so older matches may be missing."
+    : params.historyUnread
+      ? `${window}, and only recent messages in long threads, so older matches may be missing. Narrow by project or filter to reach more threads.`
+      : `${window}, so older matches may be missing. Narrow by project or filter to reach them.`;
+  return [{
     scope: "provider_content",
-    backend: backend === "all" ? undefined : backend,
+    backend: params.backend === "all" ? undefined : params.backend,
     reason: "not_indexed",
-    message:
-      `Checked messages in at most ${CONTENT_SEARCH_CANDIDATE_LIMIT} threads, so older matches may be missing. Narrow by project or filter to reach them.`,
-  };
+    message,
+  }];
 }
 
 function buildContentCandidates(params: {
@@ -410,7 +422,7 @@ function dedupeSnippets(
 }
 
 function emptyContentSearchResponse(): ThreadContentSearchResponse {
-  return { results: [], unavailableScopes: [], candidateCount: 0, readsByBackend: {} };
+  return { results: [], unavailableScopes: [], candidateCount: 0, readsByBackend: {}, unreadHistoryKeys: [] };
 }
 
 function matchesFilters(
