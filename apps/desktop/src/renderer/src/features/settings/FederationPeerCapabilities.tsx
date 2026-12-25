@@ -100,6 +100,9 @@ const FEDERATION_CAPABILITY_LABELS: Record<FederationCapability, string> = {
   // Reading and dismissing notices is authorized by thread_detail and
   // turn_control.
   agent_notifications: "",
+  // Reading and deciding setup proposals requires pending_request_control and
+  // turn_control, plus this capability for protocol negotiation.
+  setup_proposals: "review and decide setup proposals",
   // Screenshots on an answer ride on pending_request_control.
   questionnaire_answer_images_v1: "",
   // Federated Factory reads and actions ride on thread_navigation and turn_control.

@@ -2,6 +2,10 @@ import { randomBytes } from "node:crypto";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { CommandError } from "@pwragent/owner-core/pwf3-command-receipts";
 import type { OwnerCommands, OwnerQueries, QueryResult } from "../app-server/pwf3-domain-dispatch";
+import {
+  decideLocalSetupProposalForFederation,
+  listLocalSetupProposalsForFederation,
+} from "./federation-setup-proposals";
 import type { DesktopEngineServices } from "./pwf3-desktop-owner-bindings";
 import { omitUndefinedFields as clean } from "./pwf3-desktop-domain-adapter";
 
@@ -84,8 +88,8 @@ function cardReader(desktop: Pick<DesktopEngineServices, "reviews">): OwnerQueri
   };
 }
 
-export function ownerWork(desktop: Pick<DesktopEngineServices, "reviews" | "questions" | "research" | "notices">) {
-  const reads: Pick<OwnerQueries, "todoCards" | "operatorQueue" | "researchRecords" | "notificationsInbox"> = {
+export function ownerWork(desktop: Pick<DesktopEngineServices, "registry" | "reviews" | "questions" | "research" | "notices">) {
+  const reads: Pick<OwnerQueries, "todoCards" | "operatorQueue" | "researchRecords" | "notificationsInbox" | "setupProposals"> = {
     todoCards: cardReader(desktop),
     async operatorQueue(input) {
       switch (input.kind) {
@@ -122,8 +126,12 @@ export function ownerWork(desktop: Pick<DesktopEngineServices, "reviews" | "ques
     async notificationsInbox(input) {
       return { kind: input.kind, value: clean(await desktop.notices(input.value)) };
     },
+    async setupProposals(input) {
+      const value = await listLocalSetupProposalsForFederation(() => desktop.registry.setupProposalOperator);
+      return { kind: input.kind, value: clean(value) };
+    },
   };
-  const writes: Pick<OwnerCommands, "todoChange" | "operatorRespond" | "researchApply" | "notificationsChange"> = {
+  const writes: Pick<OwnerCommands, "todoChange" | "operatorRespond" | "researchApply" | "notificationsChange" | "setupDecide"> = {
     async todoChange(_, input, caller) {
       caller.recheck?.();
       switch (input.kind) {
@@ -186,6 +194,12 @@ export function ownerWork(desktop: Pick<DesktopEngineServices, "reviews" | "ques
       caller.recheck?.();
       if (input.kind !== input.value.action) throw new CommandError(E.ERR_INVALID_REQUEST);
       return { ...completed, result: { kind: input.kind, value: clean(await desktop.notices(input.value)) } };
+    },
+    async setupDecide(_, input, caller) {
+      caller.recheck?.();
+      if (input.kind !== input.value.action) throw new CommandError(E.ERR_INVALID_REQUEST);
+      const value = await decideLocalSetupProposalForFederation(() => desktop.registry.setupProposalOperator, input.value);
+      return { ...completed, result: { kind: input.kind, value: clean(value) } };
     },
   };
   return { reads, writes };

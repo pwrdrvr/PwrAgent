@@ -875,6 +875,7 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
     operatorQueue: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).reads.operatorQueue(...args),
     researchRecords: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).reads.researchRecords(...args),
     notificationsInbox: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).reads.notificationsInbox(...args),
+    setupProposals: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).reads.setupProposals(...args),
     checkoutStatus: async (s, c) => status(await d.checkout.status(s, c)),
   };
 }
@@ -1587,6 +1588,7 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     operatorRespond: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).writes.operatorRespond(...args),
     researchApply: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).writes.researchApply(...args),
     notificationsChange: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).writes.notificationsChange(...args),
+    setupDecide: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).writes.setupDecide(...args),
     checkoutRequest: (_, i, c) => performCheckout(i, c),
     checkoutExtend: (_, i, c) => performCheckout(i, c),
     checkoutRelease: (_, i, c) => performCheckout(i, c),

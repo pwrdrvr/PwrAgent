@@ -150,6 +150,13 @@ export type NotificationsOwner = Port<
 >;
 export const getNotificationsOwner = (): NotificationsOwner => getDesktopFederationRuntime();
 
+export type SetupProposalsOwner = Port<
+  "connectedPeerTargets" | "onPeerLabelsChanged" | "onPeerStatusChanged"
+  | "onRemoteBackendEvent" | "requestSetupProposalDecide" | "requestSetupProposalsList"
+  | "setEventSubscriptions"
+>;
+export const getSetupProposalsOwner = (): SetupProposalsOwner => getDesktopFederationRuntime();
+
 export type ProjectionOwner = Port<
   "remoteTargetSupportsCapability" | "describePwf3Thread" | "listVisiblePeers" | "readPwf3Collection"
 > & Remote<

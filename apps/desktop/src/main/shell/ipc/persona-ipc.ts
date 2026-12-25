@@ -9,7 +9,11 @@ import type {
   PersonaMutation,
   PersonaPromptOption,
 } from "@pwragent/shared/persona-directory";
-import type { SetupProposalDecision, SetupProposalOperator } from "@pwragent/shared/setup-proposal";
+import type {
+  SetupProposalDecisionInput,
+  SetupProposalOperator,
+} from "@pwragent/shared/setup-proposal";
+import { SETUP_PROPOSALS_CHANGED_EVENT_CHANNEL } from "../../../shared/ipc";
 import { getDesktopBackendRegistry } from "../../app-server/backend-registry";
 import { getDesktopAppServerService } from "../../app-server/desktop-app-server-service";
 import {
@@ -20,14 +24,25 @@ import {
   resolveRoleInstructions,
 } from "../../assigned-agents/persona-directory";
 import { getDesktopAutomationService } from "../../automations/desktop-automation-service";
+import { FederatedSetupProposals } from "../../factory/federated-setup-proposals";
 import { factoryWorkerGrants } from "../../factory/factory-worker-grants";
 import { defaultInstanceLabel } from "../../federation/federation-instance-label";
-import { existingFactoryOwner } from "../../federation/owner-access";
+import { existingFactoryOwner, getSetupProposalsOwner } from "../../federation/owner-access";
+import { getMainLogger } from "../../log";
 import { resolvePwragentRoot } from "../../profile";
 import { PromptTemplateService } from "../../saved-prompts/prompt-template-service";
 import { getDesktopConfigStore } from "../../settings/desktop-settings-singleton";
 import { manageDesktopAgentPresets } from "../../storage/desktop-agent-presets";
-import { isLocalAutomationsWindowWebContents, isLocalMainWindowWebContents } from "../window-channels";
+import {
+  federationTargetForChannelSubscriber,
+  isLocalAutomationsWindowWebContents,
+  isLocalMainWindowWebContents,
+  isMainWindowWebContents,
+  subscribersForChannel,
+} from "../window-channels";
+
+const SETUP_PROPOSALS_EVENT_CONSUMER_ID = "setup-proposals-watch";
+const log = getMainLogger("pwragent:setup-proposals-ipc");
 
 function local(contents: WebContents) {
   return isLocalMainWindowWebContents(contents) || isLocalAutomationsWindowWebContents(contents);
@@ -42,7 +57,38 @@ function operator(event: IpcMainInvokeEvent) {
   return registry;
 }
 
-function invalidate(channel: "personas:changed" | "setup-proposals:changed") {
+/**
+ * Operator window guard for Setup Proposals: allows this machine's main /
+ * Automations windows and authenticated Federation viewer windows (main frame
+ * only). Never exposes Setup Proposal decisions to auxiliary windows,
+ * subframes, webviews, or Agents.
+ */
+function setupOperatorWindow(event: IpcMainInvokeEvent) {
+  const allowed = isMainWindowWebContents(event.sender)
+    || isLocalAutomationsWindowWebContents(event.sender);
+  if (!allowed || event.senderFrame !== event.sender.mainFrame) {
+    throw new Error("Use an operator window.");
+  }
+  return federationTargetForChannelSubscriber(event.sender);
+}
+
+function invalidate(channel: "personas:changed" | typeof SETUP_PROPOSALS_CHANGED_EVENT_CHANNEL) {
+  if (channel === SETUP_PROPOSALS_CHANGED_EVENT_CHANNEL) {
+    const notified = new Set<WebContents>();
+    for (const contents of subscribersForChannel(SETUP_PROPOSALS_CHANGED_EVENT_CHANNEL)) {
+      if (!contents.isDestroyed()) {
+        contents.send(SETUP_PROPOSALS_CHANGED_EVENT_CHANNEL);
+        notified.add(contents);
+      }
+    }
+    for (const window of BrowserWindow.getAllWindows()) {
+      if (!window.isDestroyed() && !notified.has(window.webContents)
+        && (isMainWindowWebContents(window.webContents) || isLocalAutomationsWindowWebContents(window.webContents))) {
+        window.webContents.send(SETUP_PROPOSALS_CHANGED_EVENT_CHANNEL);
+      }
+    }
+    return;
+  }
   for (const window of BrowserWindow.getAllWindows()) {
     if (!window.isDestroyed() && local(window.webContents)) window.webContents.send(channel);
   }
@@ -151,6 +197,7 @@ let subscribed: SetupProposalOperator | undefined;
 let unsubscribe: (() => void) | undefined;
 let subscribedAssignedAgents: { subscribe: (listener: () => void) => () => void } | undefined;
 let unsubscribeAssignedAgents: (() => void) | undefined;
+let unsubscribeFederatedSetup: (() => void) | undefined;
 
 function subscribeAssignedAgents(service: { subscribe: (listener: () => void) => () => void }) {
   if (service !== subscribedAssignedAgents) {
@@ -160,14 +207,20 @@ function subscribeAssignedAgents(service: { subscribe: (listener: () => void) =>
   }
 }
 
-function proposals(event: IpcMainInvokeEvent) {
-  const service = operator(event).setupProposalOperator;
-  if (!service) throw new Error("Setup is unavailable on this owner.");
+function subscribeLocalProposals(service: SetupProposalOperator | undefined) {
   if (service !== subscribed) {
     unsubscribe?.();
     subscribed = service;
-    unsubscribe = service.subscribe(() => invalidate("setup-proposals:changed"));
+    unsubscribe = service?.subscribe(() => invalidate(SETUP_PROPOSALS_CHANGED_EVENT_CHANNEL));
   }
+  return service;
+}
+
+function localProposalOperator(): SetupProposalOperator {
+  const registry = getDesktopBackendRegistry();
+  registry.assertOwnerAdmission();
+  const service = subscribeLocalProposals(registry.setupProposalOperator);
+  if (!service) throw new Error("Setup is unavailable on this owner.");
   return service;
 }
 
@@ -182,6 +235,62 @@ export function registerPersonaIpc() {
   ]) {
     ipcMain.removeHandler(channel);
   }
+  unsubscribeFederatedSetup?.();
+  const runtime = getSetupProposalsOwner();
+  const federatedSetup = new FederatedSetupProposals({
+    localList: async () => {
+      const registry = getDesktopBackendRegistry();
+      registry.assertOwnerAdmission();
+      const service = subscribeLocalProposals(registry.setupProposalOperator);
+      if (!service) return undefined;
+      return { proposals: await service.list(), ownerNow: Date.now() };
+    },
+    localDecide: async (decision) => ({
+      proposal: await localProposalOperator().decide(decision),
+      ownerNow: Date.now(),
+    }),
+    remoteList: (target) => runtime.requestSetupProposalsList(target),
+    remoteDecide: (target, decision) => runtime.requestSetupProposalDecide(target, decision),
+    peers: () => {
+      try {
+        return runtime.connectedPeerTargets()
+          .filter((peer) =>
+            peer.capabilities.includes("setup_proposals")
+            && peer.capabilities.includes("thread_detail")
+            && peer.capabilities.includes("pending_request_control"))
+          .map((peer) => ({
+            target: peer.target,
+            label: peer.shortLabel ?? peer.label,
+            canDecide: peer.capabilities.includes("turn_control"),
+          }));
+      } catch {
+        return [];
+      }
+    },
+    watch: (instanceIds) => {
+      runtime.setEventSubscriptions(
+        SETUP_PROPOSALS_EVENT_CONSUMER_ID,
+        instanceIds.map((sourceInstanceId) => ({
+          sourceInstanceId,
+          eventClasses: ["setup_proposals" as const],
+          threadSelection: { kind: "threads" as const, threads: [] },
+        })),
+      );
+    },
+    changed: () => invalidate(SETUP_PROPOSALS_CHANGED_EVENT_CHANNEL),
+    warn: (message, fields) => log.warn(message, fields),
+  });
+  const offEvents = runtime.onRemoteBackendEvent((event) => federatedSetup.onRemoteEvent(event));
+  const offPeers = runtime.onPeerStatusChanged(() => federatedSetup.syncPeers());
+  const offLabels = runtime.onPeerLabelsChanged(() => federatedSetup.syncPeers());
+  unsubscribeFederatedSetup = () => {
+    offEvents();
+    offPeers();
+    offLabels();
+    runtime.setEventSubscriptions(SETUP_PROPOSALS_EVENT_CONSUMER_ID, []);
+  };
+  federatedSetup.syncPeers();
+
   ipcMain.handle("personas:grants", (event, ref: TaskThread) => {
     if (!isAppServerBackendKind(ref?.backend) || typeof ref.threadId !== "string") return [];
     return factoryWorkerGrants(operator(event), { backend: ref.backend, threadId: ref.threadId });
@@ -189,6 +298,12 @@ export function registerPersonaIpc() {
   ipcMain.handle("personas:read", event => directory(event));
   ipcMain.handle("personas:change", (event, input: PersonaMutation) => directory(event, input));
   ipcMain.handle("personas:dispatch", (event, input: PersonaDispatchRequest) => dispatch(event, input));
-  ipcMain.handle("setup-proposals:list", event => proposals(event).list());
-  ipcMain.handle("setup-proposals:decide", (event, input: SetupProposalDecision) => proposals(event).decide(input));
+  ipcMain.handle("setup-proposals:list", async (event) => {
+    const windowTarget = setupOperatorWindow(event);
+    return await federatedSetup.list(windowTarget);
+  });
+  ipcMain.handle("setup-proposals:decide", async (event, input: SetupProposalDecisionInput) => {
+    const windowTarget = setupOperatorWindow(event);
+    return await federatedSetup.decide(input, windowTarget);
+  });
 }

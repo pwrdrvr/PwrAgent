@@ -687,6 +687,14 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           if ("threadId" in value && value.threadId && (!value.backend
             || !visible(context.authenticatedOrigin, { backend: value.backend, threadId: value.threadId }))) return false;
         }
+        if (request.tag === "setup.proposals") {
+          if (context.callerNamespace || !caps.includes("setup_proposals")
+            || !caps.includes("thread_detail") || !caps.includes("pending_request_control")) return false;
+        }
+        if (request.tag === "setup.decide") {
+          if (context.callerNamespace || request.target.owner !== owner || !caps.includes("setup_proposals")
+            || !caps.includes("pending_request_control") || !caps.includes("turn_control")) return false;
+        }
         if (request.tag === "todo.change" || request.tag === "research.apply"
           || request.tag === "notifications.change" || request.tag === "operator.respond") {
           if (context.callerNamespace || request.target.owner !== owner) return false;
@@ -1080,6 +1088,8 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           if (!caps.includes("event_subscriptions")) return false;
           if (interest === "todo_feed") return caps.includes("thread_detail") && caps.includes("thread_todos")
             && caps.includes("thread_todo_feed");
+          if (interest === "setup_proposals") return caps.includes("setup_proposals")
+            && caps.includes("thread_detail") && caps.includes("pending_request_control");
           return caps.includes(interest);
         }
         case "thread": return sessions.get(viewer) === ingress(viewer) && caps.includes("thread_detail")

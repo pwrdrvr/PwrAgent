@@ -3898,6 +3898,14 @@ export type AppServerNotification =
       params: { threadId?: string };
     }
   | {
+      /**
+       * The owner's Setup Proposals changed: one was requested, decided,
+       * refreshed, expired, or recovered. Viewers re-read the owner's list.
+       */
+      method: "setupProposals/updated";
+      params: { proposalId?: string; threadId?: string };
+    }
+  | {
       method: "thread/reactions/updated";
       params: {
         threadId: string;

@@ -286,6 +286,16 @@ export const FEDERATION_CAPABILITIES = [
    */
   "host_build_identity_v1",
   /**
+   * The owner answers `setupProposals.list` and `setupProposals.decide` (and
+   * native PWF3 `setup.proposals` / `setup.decide`), and sends
+   * `setupProposals/updated` to `setup_proposals` subscribers so an
+   * authenticated remote operator can review and decide Setup Proposals
+   * through the owning instance. Reading additionally requires `thread_detail`
+   * and `pending_request_control`; deciding requires `pending_request_control`
+   * and `turn_control`. Contained peers and Agents are denied.
+   */
+  "setup_proposals",
+  /**
    * The owner answers `backend.revokeThreadMessagingBindingV1`, unbinding one
    * messaging conversation from a thread it owns as its own window's Unbind
    * does. A viewer offers no Unbind on an older owner's threads. See
@@ -352,6 +362,12 @@ export const FEDERATION_EVENT_CLASSES = [
    * it, and the viewer then reads the owner's notices when it connects.
    */
   "agent_notifications",
+  /**
+   * Threadless; carries only `setupProposals/updated`. Setup proposals belong
+   * to their owning instance, so a viewer follows connected peers' setup
+   * proposal changes without following every thread.
+   */
+  "setup_proposals",
 ] as const;
 
 export type FederationEventClass =

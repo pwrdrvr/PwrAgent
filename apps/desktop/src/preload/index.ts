@@ -3,7 +3,7 @@ import type {
   ListThreadArtifactsResponse,
 } from "@pwragent/shared/artifact-review";
 import type { PersonaDirectory, PersonaMutation } from "@pwragent/shared/persona-directory";
-import type { SetupProposal, SetupProposalDecision } from "@pwragent/shared/setup-proposal";
+import type { SetupProposal, SetupProposalDecisionInput } from "@pwragent/shared/setup-proposal";
 import { describePwf3Thread, desktopNavigationReads, readCollection } from "./pwf3-collection";
 import type {
   FactoryMergeRequest, FactoryPullRequestAction, FactoryProjectsBatchRequest,
@@ -1108,6 +1108,7 @@ import {
   AGENT_SET_QUEUED_TURN_PAUSED_CHANNEL,
   SCHEDULED_ACTIONS_CANCEL_CHANNEL,
   AGENT_NOTIFICATIONS_CHANGED_EVENT_CHANNEL,
+  SETUP_PROPOSALS_CHANGED_EVENT_CHANNEL,
   AGENT_NOTIFICATIONS_MANAGE_CHANNEL,
   SCHEDULED_ACTIONS_CREATE_CHANNEL,
   SCHEDULED_ACTIONS_LIST_CHANNEL,
@@ -2873,7 +2874,7 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke("personas:dispatch", input),
   listSetupProposals: async (): Promise<SetupProposal[]> =>
     await ipcRenderer.invoke("setup-proposals:list"),
-  decideSetupProposal: async (input: SetupProposalDecision): Promise<SetupProposal> =>
+  decideSetupProposal: async (input: SetupProposalDecisionInput): Promise<SetupProposal> =>
     await ipcRenderer.invoke("setup-proposals:decide", input),
   onPersonaDirectoryChanged: (listener: () => void): (() => void) => {
     const onChange = () => listener();
@@ -2882,8 +2883,8 @@ const desktopApi = Object.freeze({
   },
   onSetupProposalsChanged: (listener: () => void): (() => void) => {
     const onChange = () => listener();
-    ipcRenderer.on("setup-proposals:changed", onChange);
-    return () => { ipcRenderer.removeListener("setup-proposals:changed", onChange); };
+    ipcRenderer.on(SETUP_PROPOSALS_CHANGED_EVENT_CHANNEL, onChange);
+    return () => { ipcRenderer.removeListener(SETUP_PROPOSALS_CHANGED_EVENT_CHANNEL, onChange); };
   },
   listSavedPrompts: async (
     request: SavedPromptsListRequest,
