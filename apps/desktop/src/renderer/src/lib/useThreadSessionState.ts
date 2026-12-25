@@ -8458,7 +8458,10 @@ export function useThreadSessionState(params: {
         ...current,
         error: undefined,
         failedHydrationVersion: undefined,
-        lastTouchedAt: Date.now(),
+        // Preserve lastTouchedAt while expectOwnUpdate is active so starting a
+        // read does not reset the own-update grace window on stale turns or
+        // after a backward wall-clock jump.
+        ...(current.expectOwnUpdate ? {} : { lastTouchedAt: Date.now() }),
         loading: true,
         // A latest hydration supersedes any older-page read for the same
         // thread. Its request-version bump makes that page response stale, so
@@ -8698,26 +8701,28 @@ export function useThreadSessionState(params: {
             && Boolean(current.activeTurnId)
             && responseHasCompletedTurn(responseWithRetainedTail, current.activeTurnId)
             && !readTrailingInProgressTurn(responseWithRetainedTail);
-          const backendReportedActive =
-            responseThreadStatus === "active"
-              ? true
-              : responseThreadInactive || activeTurnCompletedInResponse
-                ? false
-                : current.backendReportedActive;
           const now = Date.now();
           const ownUpdateSettlesAt =
             current.lastTouchedAt + OWN_UPDATE_IDLE_GRACE_MS;
+          const withinOwnUpdateGrace =
+            now >= current.lastTouchedAt && now < ownUpdateSettlesAt;
           const ownUpdateStillSettling =
             !recoveringStream
             && current.expectOwnUpdate
             && !targetThread.optimisticActiveTurn
-            && responseHasInProgressTurn(current.response ?? response, current.activeTurnId)
+            && (
+              responseHasInProgressTurn(current.response ?? response, current.activeTurnId)
+              || Boolean(
+                current.activeTurnId
+                && current.confirmedActiveTurnId === current.activeTurnId
+              )
+            )
             && !response.replay.entries.some(
               (entry) =>
                 entry.turn?.id === current.activeTurnId
                 && isCompletedTurnMetadata(entry.turn)
             )
-            && now < ownUpdateSettlesAt;
+            && withinOwnUpdateGrace;
           const reviewUpdateStillSettling =
             !recoveringStream
             && current.expectOwnUpdate
@@ -8726,7 +8731,15 @@ export function useThreadSessionState(params: {
               responseWithRetainedTail,
               current.activeTurnId
             )
-            && now < ownUpdateSettlesAt;
+            && withinOwnUpdateGrace;
+          const backendReportedActive =
+            responseThreadStatus === "active"
+              ? true
+              : (responseThreadInactive || activeTurnCompletedInResponse)
+                && !ownUpdateStillSettling
+                && !reviewUpdateStillSettling
+                ? false
+                : current.backendReportedActive;
           const shouldClearStaleThinking =
             (responseThreadInactive || activeTurnCompletedInResponse)
             && thinkingReasons.length > 0

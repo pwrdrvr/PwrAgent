@@ -7722,4 +7722,43 @@ describe("Claude history turn ends", () => {
     expect(deltaEvent?.notification.method === "item/agentMessage/delta"
       && deltaEvent.notification.params.startedAtMs).toBe(answer?.type === "message" ? answer.createdAt : undefined);
   });
+
+  it("keeps in_progress turn metadata on interim assistant messages so mid-turn reads and crash recovery stay accurate", async () => {
+    const release = Promise.withResolvers<void>();
+    const saved = Promise.withResolvers<void>();
+    const f = await fixture(async function* () {
+      yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
+      yield { type: "assistant", parent_tool_use_id: null, message: {
+        id: "msg_interim", content: [{ type: "text", text: "Checking files..." }],
+      } } as SDKMessage;
+      saved.resolve();
+      await release.promise;
+      yield { type: "result", subtype: "success", is_error: false, result: "Done" } as SDKMessage;
+    });
+
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    const turn = await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Check" }] });
+    try {
+      await saved.promise;
+      await vi.waitFor(async () => {
+        const midTurn = await f.backend.readThread(threadId);
+        expect(midTurn.entries.some((entry) => entry.id === "msg_interim")).toBe(true);
+      });
+
+      const midTurn = await f.backend.readThread(threadId);
+      expect(midTurn.entries.find((entry) => entry.id === "msg_interim")).toMatchObject({
+        type: "message",
+        role: "assistant",
+        turn: { id: turn.turnId, status: "in_progress" },
+      });
+
+      const coldBeforeEnd = await new ClaudeSessionStore(f.root).entries(threadId);
+      expect(coldBeforeEnd.find((entry) => entry.id === "msg_interim")).toMatchObject({
+        turn: { id: turn.turnId, status: "in_progress" },
+      });
+    } finally {
+      release.resolve();
+    }
+    await f.waitForTurn();
+  });
 });

@@ -4503,7 +4503,7 @@ export class ClaudeBackend {
     if (message.type === "system" && message.subtype === "local_command_output") {
       const createdAt = Date.now();
       const entry: AppServerThreadMessageEntry = {
-        type: "message", id: message.uuid, role: "assistant", text: message.content, createdAt, turn: { id: turnId },
+        type: "message", id: message.uuid, role: "assistant", text: message.content, createdAt, turn: { id: turnId, status: "in_progress" },
       };
       turn.entries.set(entry.id, entry);
       await this.appendTurnEntries(threadId, turn, [entry]);
@@ -4532,7 +4532,7 @@ export class ClaudeBackend {
             turn.completedMessageText.set(message.message.id, prior + text);
             const createdAt = turn.entries.get(message.message.id)?.createdAt ?? Date.now();
             const entry: AppServerThreadMessageEntry = {
-              type: "message", id: message.message.id, role: "assistant", text: prior + text, createdAt, turn: { id: turnId },
+              type: "message", id: message.message.id, role: "assistant", text: prior + text, createdAt, turn: { id: turnId, status: "in_progress" },
             };
             turn.entries.set(entry.id, entry);
             await this.appendTurnEntries(threadId, turn, [entry]);

@@ -2365,24 +2365,40 @@ async function readAccounting(client: Client, thread: ThreadKey, signal: AbortSi
 const historyPrefix = "pwf3:turn:";
 const terminalTurnStatuses = new Set(["completed", "failed", "interrupted", "cancelled"]);
 
-function inferNativeThreadStatus(entries: readonly AppServerThreadEntry[]): "active" | "idle" | undefined {
+function isTerminalTurnMetadata(turn: NonNullable<AppServerThreadEntry["turn"]>): boolean {
+  return (turn.status !== undefined && terminalTurnStatuses.has(turn.status))
+    || typeof turn.completedAt === "number"
+    || typeof turn.durationMs === "number";
+}
+
+export function inferNativeThreadStatus(entries: readonly AppServerThreadEntry[]): "active" | "idle" | undefined {
   let trailingTurnId: string | undefined;
+  let trailingRootTurnId: string | undefined;
+  let trailingTerminal = false;
+  let trailingInProgress = false;
+  // Bitmask per non-trailing turn: 1 = in_progress, 2 = terminal.
+  const otherTurnFlags = new Map<string, number>();
   for (let index = entries.length - 1; index >= 0; index--) {
     const turn = entries[index]?.turn;
-    if (turn) {
-      trailingTurnId = turn.id;
-      break;
+    if (!turn) continue;
+    if (!trailingTurnId) trailingTurnId = turn.id;
+    if (turn.id === trailingTurnId) {
+      if (typeof turn.rootTurnId === "string" && turn.rootTurnId !== trailingTurnId) {
+        trailingRootTurnId = turn.rootTurnId;
+      }
+      if (isTerminalTurnMetadata(turn)) trailingTerminal = true;
+      else if (turn.status === "in_progress") trailingInProgress = true;
+    } else {
+      const bit = isTerminalTurnMetadata(turn) ? 2 : turn.status === "in_progress" ? 1 : 0;
+      if (bit) otherTurnFlags.set(turn.id, (otherTurnFlags.get(turn.id) ?? 0) | bit);
     }
   }
   if (!trailingTurnId) return undefined;
-  let inProgress = false;
-  for (let index = entries.length - 1; index >= 0; index--) {
-    const turn = entries[index]?.turn;
-    if (turn?.id !== trailingTurnId) continue;
-    if (turn.status && terminalTurnStatuses.has(turn.status)) return "idle";
-    if (turn.status === "in_progress") inProgress = true;
+  if (trailingTerminal) {
+    if (trailingRootTurnId && otherTurnFlags.get(trailingRootTurnId) === 1) return "active";
+    return "idle";
   }
-  return inProgress ? "active" : undefined;
+  return trailingInProgress ? "active" : undefined;
 }
 
 async function transcript(client: Client, thread: ThreadKey, turnId: string, items: HistorySegment[], signal: AbortSignal, desktop = false) {
