@@ -5101,7 +5101,10 @@ class DesktopAppServerService {
     const decision = (model?: string) => model === OPENAI_DECISIONS_MODEL ? bindings?.openai : bindings?.jev;
     return {
       owner: { instanceId: identity?.instanceId ?? "", label },
-      ownership: { complete: !warnings.length, warnings: [...warnings, ...notices] },
+      ownership: {
+        complete: !warnings.length, warnings: [...warnings, ...notices],
+        ...(warnings.length && notices.length ? { blockingWarningCount: warnings.length } : {}),
+      },
       localThreadRefs: rows.filter((row) => row.adoptionAllowed && !parseThreadUrl(row.threadRef)?.instanceId)
         .map((row) => row.threadRef),
       config: store.read("factory"), localOnly: !origin, repositoryKey,

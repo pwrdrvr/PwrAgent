@@ -49,6 +49,14 @@ it("uses a live full-access Factory Agent over MCP without granting profile or c
       requestInit: { headers: Object.fromEntries(registration.server.headers.map(({ name, value }) => [name, value])) },
     }));
     expect(await call("test", { context })).toMatchObject({ isError: true, structuredContent: { code: "forbidden" } });
+    const verified = setup.ownership;
+    const denied = "Factory ownership inventory from M2 was denied (ERR_SCOPE_DENIED).";
+    setup.ownership = { complete: false, warnings: [denied] };
+    expect(await call("test", { context, threadRef, projectKey })).toMatchObject({
+      isError: true, structuredContent: { code: "invalid_arguments", message: expect.stringContaining(denied) },
+    });
+    expect(registry.factoryUsageWindows).not.toHaveBeenCalled();
+    setup.ownership = verified;
     const listed = (await call("list", { projectKey })).structuredContent as { usage: { window: string; resetAt: number }[] };
     const { window, resetAt } = listed.usage[0]!;
     const forged = { ...rule, enabled: false, factory: { durationMs: 100_000,

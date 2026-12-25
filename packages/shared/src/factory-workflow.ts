@@ -186,7 +186,12 @@ export interface FactoryProjectSetupSnapshot {
   revision: string;
   tracked: boolean;
   owner: { instanceId: string; label: string };
-  ownership: { complete: boolean; warnings: string[] };
+  ownership: {
+    complete: boolean;
+    warnings: string[];
+    /** When notices follow the blocking warnings, only the first N explain an incomplete inventory. */
+    blockingWarningCount?: number;
+  };
   eligibleThreadRefs: string[];
   assignment: FactoryProjectWorkflowAssignment;
   automation: FactoryProjectAutomation;
