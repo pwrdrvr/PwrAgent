@@ -1060,3 +1060,70 @@ it("MBT property: todo.plan never fabricates cards or returns uncertain for inva
     { numRuns: dstRunCount(30) },
   );
 });
+
+it("MBT property: todo.plan replaces only the open plan card its itemId and revision name, and otherwise creates one", async () => {
+  // Each step names the open plan card exactly, by a wrong ID, at another
+  // revision, or not at all, after the card may have changed or closed.
+  const stepArb = fc.record({
+    before: fc.constantFrom("nothing" as const, "nothing" as const, "tick" as const, "resolve" as const),
+    names: fc.constantFrom("current" as const, "current" as const, "other-id" as const, "older" as const, "newer" as const, "zero" as const),
+  });
+
+  await fc.assert(
+    fc.asyncProperty(
+      fc.array(stepArb, { minLength: 2, maxLength: 6, size: "max" }),
+      async (steps) => {
+        const clock = createSimulatedClock();
+        const owner = makeOwnerHarness();
+        try {
+          // The model: the open plan card, if any, and how many cards exist.
+          let open: { id: string } | undefined;
+          let last: { id: string; updatedAt: number } = { id: "plan", updatedAt: 0 };
+          let total = 0;
+          for (const [index, step] of steps.entries()) {
+            clock.advance(1);
+            if (open && step.before === "tick") {
+              owner.cards.setItemsChecked({ id: open.id, check: [owner.cards.get(open.id).items![0]!.id], uncheck: [] });
+            } else if (open && step.before === "resolve") {
+              owner.cards.resolve({ id: open.id, status: "done", allowOpenItems: true });
+              open = undefined;
+            }
+            if (total) last = owner.cards.get(last.id);
+            const before = owner.store.snapshot();
+            const receipt = await owner.dispatch({
+              tag: "todo.plan",
+              target: { kind: "thread", thread: THREAD },
+              typedInput: {
+                itemId: step.names === "other-id" ? "another-card" : last.id,
+                revision: step.names === "zero" ? Buffer.alloc(16) : todoRevision(
+                  Math.max(0, last.updatedAt + (step.names === "older" ? -1 : step.names === "newer" ? 1 : 0)),
+                ),
+                plan: `Plan ${index}\nStep ${index}`,
+              },
+            }, `mbt-plan-${index}`);
+
+            const accepted = !open || step.names === "current";
+            expect({ step: index, state: receipt.state, outcome: receipt.outcome })
+              .toEqual({ step: index, state: "completed", outcome: accepted ? "completed" : "failed" });
+            const after = owner.store.snapshot();
+            if (!accepted) {
+              expect(after).toEqual(before);
+              continue;
+            }
+            if (!open) total++;
+            expect(after).toHaveLength(total);
+            const card = after.find(entry => entry.status === "open")!;
+            expect(card.title).toBe(`Plan: Plan ${index}`);
+            if (open) expect(card.id).toBe(open.id);
+            open = { id: card.id };
+            last = card;
+          }
+        } finally {
+          owner.close();
+          clock.restore();
+        }
+      },
+    ),
+    { numRuns: dstRunCount(30) },
+  );
+});

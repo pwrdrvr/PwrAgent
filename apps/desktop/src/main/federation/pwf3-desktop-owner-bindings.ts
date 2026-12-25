@@ -105,6 +105,7 @@ export interface DesktopEngineServices extends Pick<DesktopServices,
   reviewedStart: ReviewedTodoWorkflow;
   /** A review by ID. A list stops at its display limit, so it cannot say who owns one. */
   readReview(id: string): import("@pwragent/shared/contracts/thread-reviews").ThreadReview | undefined;
+  listThreadEnvironments: typeof import("../thread-todos/thread-todo-operations").listLocalThreadEnvironments;
   backend: Partial<FederationBackendOperations> & Pick<import("./federation-backend-bridge").FederationBackendOperations,
     "readFactoryPeerLocalItems" | "readFactoryPeerPolicies" | "replaceQueuedMessage" | "materializeDirectoryLaunchpad" | "steerTurn" | "setThreadPin" | "setThreadReaction" | "listSkills" | "listMcpConnections" | "listRecentFileReferences" | "applicationWorkspaceExists">;
   durableTurns?: import("@pwragent/owner-core/durable-turn-request-service").DurableTurnRequestService;
@@ -707,9 +708,17 @@ function bindTodoPorts(desktop: DesktopEngineServices): DesktopPlatformServices[
       return reviews.listReviews({ status: "all" }).reviews;
     },
     async environment(thread) {
-      const response = await reviews.listDispatchEnvironments({ id: thread.threadId } as Parameters<typeof reviews.listDispatchEnvironments>[0]);
-      const environments = (response as { environments?: Array<{ id: string }> }).environments ?? [];
-      return { id: thread.threadId, status: environments.length ? "available" : "none", version: JSON.stringify(environments.map(e => e.id)) };
+      // Older callers put a card ID here, so a card with this ID answers first.
+      const { environments, defaultEnvironmentId } = await reviews.listDispatchEnvironments({ id: thread.threadId })
+        .catch((error: unknown) => {
+          if (error instanceof ThreadTodoError && error.code === "not_found") return desktop.listThreadEnvironments(local(thread));
+          throw error;
+        });
+      return {
+        id: thread.threadId,
+        status: environments.length ? "available" : "none",
+        version: JSON.stringify([environments.map(e => e.id), defaultEnvironmentId ?? null]),
+      };
     },
     autoFix: async thread => autoFix(thread),
     write: ({ scope, itemId, revision: expected, title, status }) => refusable(() => {
@@ -786,7 +795,8 @@ function bindTodoPorts(desktop: DesktopEngineServices): DesktopPlatformServices[
       return (await reviews.runAction({ id: itemId }, card.updatedAt)).todo.status === "done";
     }),
     reviewedStart: desktop.reviewedStart,
-    plan: ({ scope, plan }, caller) => refusable(async () => {
+    // The item and revision name the open plan card to replace. With none open, they are not read.
+    plan: ({ scope, itemId, revision: expected, plan }, caller) => refusable(async () => {
       if (scope.kind !== "thread") return false;
       const lines = plan.split("\n").map(l => l.trim()).filter(Boolean);
       const [title, ...items] = lines;
@@ -797,7 +807,7 @@ function bindTodoPorts(desktop: DesktopEngineServices): DesktopPlatformServices[
         } catch (error) {
           throw new ThreadTodoError("conflict", error instanceof Error ? error.message : String(error));
         }
-      });
+      }, open => open.id === itemId && todoRevision(open.updatedAt).equals(expected));
       return true;
     }),
     async disarm({ scope, itemId, revision: expected }) {

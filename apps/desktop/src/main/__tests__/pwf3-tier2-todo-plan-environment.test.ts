@@ -15,7 +15,7 @@ import * as backendRegistry from "../app-server/backend-registry";
 import * as appState from "../state/app-state";
 import * as overlayStore from "../storage/desktop-overlay-store";
 import * as reviewRuntime from "../thread-reviews/thread-review-runtime";
-import { localThreadTodoOperations } from "../thread-todos/thread-todo-operations";
+import { listLocalThreadEnvironments, localThreadTodoOperations } from "../thread-todos/thread-todo-operations";
 import { THREAD_TODO_PLAN_DETAIL, THREAD_TODO_PLAN_KEY } from "../thread-todos/thread-todo-plan";
 import * as todoRuntime from "../thread-todos/thread-todo-runtime";
 import { todoRevision } from "../federation/pwf3-todo-start";
@@ -77,16 +77,24 @@ async function isolatedTodoOwner(routed: boolean) {
   const cards = todoRuntime.getThreadTodoService();
   const reviews = reviewRuntime.getThreadReviewService();
   const threadCwds = new Map<string, string>();
+  const threadProjects = new Map<string, string>();
+  const projectPresets = new Map<string, string>();
   const threadEnvs = new Map<string, { environmentId: string; environmentName: string; executionTarget: "local" }>();
   const getRegistry = vi.spyOn(backendRegistry, "getDesktopBackendRegistry").mockReturnValue({
     resolveThreadWorkspaceCwd: async (_backend: string, threadId: string) => threadCwds.get(threadId),
-    resolveThreadPrimaryDirectory: async () => undefined,
+    resolveThreadPrimaryDirectory: async (_backend: string, threadId: string) => {
+      const path = threadProjects.get(threadId);
+      return path ? { id: path, kind: "local", label: "Project", path } : undefined;
+    },
     readThreadHandoffSettings: async ({ threadId }: { threadId: string }) => ({
       codexEnvironmentRuntime: threadEnvs.get(threadId),
     }),
   } as unknown as ReturnType<typeof backendRegistry.getDesktopBackendRegistry>);
   const getOverlay = vi.spyOn(overlayStore, "getDesktopOverlayStore").mockReturnValue({
-    getDirectoryLaunchpad: async () => undefined,
+    getDirectoryLaunchpad: async ({ directoryKey }: { directoryKey: string }) => {
+      const codexEnvironmentId = projectPresets.get(directoryKey);
+      return codexEnvironmentId ? { codexEnvironmentId } : undefined;
+    },
   } as unknown as ReturnType<typeof overlayStore.getDesktopOverlayStore>);
   onTestFinished(() => {
     todoRuntime.resetThreadTodoServiceForTests();
@@ -98,8 +106,9 @@ async function isolatedTodoOwner(routed: boolean) {
   Object.assign(owner.desktop, {
     reviewedStart: { get: (id: string) => cards.get(id), run: localThreadTodoOperations.runAction },
     readReview: (id: string) => reviews.get(id),
+    listThreadEnvironments: listLocalThreadEnvironments,
   });
-  return { ...graph, cards, reviews, threadCwds, threadEnvs, root };
+  return { ...graph, cards, reviews, threadCwds, threadEnvs, threadProjects, projectPresets, root };
 }
 
 it.each(routes)("todo.plan creates one real plan card per request ID, resolves placement, rejects conflicts and honors revocation (%s)", async (_, routed) => {
@@ -527,4 +536,101 @@ it("resolveTodosBatch atomic mode refuses review: items before any write and nev
   expect(reviews.get(review.id)?.status).toBe("dismissed");
   expect(cards.get(plain.id).status).toBe("done");
   expect(cards.get(blocked.id).status).toBe("open");
+});
+
+it.each(routes)("todo.plan replaces the open plan card only at the ID and revision seen, and creates one when none is open (%s)", async (_, routed) => {
+  const { client, cards } = await isolatedTodoOwner(routed);
+  const plan = async (itemId: string, revision: Uint8Array, title: string) => {
+    const { receipt, code } = await send(client, {
+      tag: "todo.plan",
+      target: { kind: "thread", thread: own },
+      typedInput: { itemId, revision, plan: `${title}\nStep` },
+    });
+    return { code, state: receipt?.state, outcome: receipt?.outcome };
+  };
+  const done = { code: undefined, state: "completed", outcome: "completed" };
+  const refused = { code: undefined, state: "completed", outcome: "failed" };
+  const stored = () => cards.list({ ...own, status: "all" });
+
+  expect(await plan("plan", Buffer.alloc(16), "First")).toEqual(done);
+  const [first] = stored();
+  // A second blind create, an old revision and a different card all leave the open plan alone.
+  expect(await plan("plan", Buffer.alloc(16), "Blind")).toEqual(refused);
+  expect(await plan(first!.id, todoRevision(first!.updatedAt - 1), "Stale")).toEqual(refused);
+  expect(await plan("another-card", todoRevision(first!.updatedAt), "Other")).toEqual(refused);
+  expect(stored()).toEqual([first]);
+
+  expect(await plan(first!.id, todoRevision(first!.updatedAt), "Second")).toEqual(done);
+  const [second] = stored();
+  expect(second).toMatchObject({ id: first!.id, title: "Plan: Second" });
+  expect(await plan(first!.id, todoRevision(first!.updatedAt), "Lost update")).toEqual(refused);
+  expect(stored()).toEqual([second]);
+
+  // Nothing is open to protect, so the fields name nothing and a new card is raised.
+  cards.resolve({ id: second!.id, status: "done", allowOpenItems: true });
+  expect(await plan(second!.id, todoRevision(second!.updatedAt), "Third")).toEqual(done);
+  expect(stored()).toHaveLength(2);
+  expect(cards.list(own)).toMatchObject([{ title: "Plan: Third" }]);
+});
+
+it("todo.plan refuses an update when the card changes while the owner resolves placement", async () => {
+  const { client, cards } = await isolatedTodoOwner(false);
+  const card = cards.raisePlan({ ...own, plan: { title: "Seen", items: ["Step"] } });
+  let changed: typeof card | undefined;
+  vi.spyOn(backendRegistry.getDesktopBackendRegistry(), "resolveThreadWorkspaceCwd").mockImplementationOnce(async () => {
+    changed = cards.setItemsChecked({ id: card.id, check: [card.items![0]!.id], uncheck: [] });
+    return undefined;
+  });
+  const { receipt } = await send(client, {
+    tag: "todo.plan",
+    target: { kind: "thread", thread: own },
+    typedInput: { itemId: card.id, revision: todoRevision(card.updatedAt), plan: "Raced\nStep" },
+  });
+  expect(receipt).toMatchObject({ state: "completed", outcome: "failed" });
+  expect(changed).toBeDefined();
+  expect(cards.get(card.id)).toEqual(changed);
+});
+
+it.each(routes)("todo.environment answers for a thread as todo.cards does for a handoff it raises, and by card ID (%s)", async (_, routed) => {
+  const { client, cards, threadCwds, threadEnvs, threadProjects, projectPresets, root } = await isolatedTodoOwner(routed);
+  const project = join(root, "project-env");
+  const bare = join(root, "project-bare");
+  mkdirSync(bare, { recursive: true });
+  writeCodexEnvironment(project, "dev", "Dev");
+  writeCodexEnvironment(project, "ci", "CI");
+  const dev = { environmentId: "dev", environmentName: "Dev", executionTarget: "local" } as const;
+  const environment = (threadId: string) => client.read({ tag: "todo.environment", selector: { backend: "codex", threadId } });
+
+  const cases = [
+    { name: "own-environment", cwd: project, directory: project, runtime: dev, status: "available" },
+    { name: "no-default", cwd: project, directory: project, status: "available" },
+    { name: "removed-worktree", cwd: join(root, "removed"), directory: project, status: "available" },
+    { name: "no-environments", cwd: bare, directory: bare, status: "none" },
+    { name: "no-workspace", status: "none" },
+  ] as const;
+  const revisions = new Map<string, string>();
+  for (const entry of cases) {
+    const thread = { backend: "codex", threadId: entry.name } as const;
+    if ("cwd" in entry) threadCwds.set(entry.name, entry.cwd);
+    if ("directory" in entry) threadProjects.set(entry.name, entry.directory);
+    if ("runtime" in entry) threadEnvs.set(entry.name, entry.runtime);
+    const placement = await todoRuntime.readThreadTodoPlacement(backendRegistry.getDesktopBackendRegistry(), thread);
+    const card = cards.add({ ...thread, ...placement, input: { title: "Handoff", action: { type: "start_thread", prompt: "Run" } } }).todo;
+    const oracle = await client.read({ tag: "todo.cards", selector: { kind: "listDispatchEnvironments", value: { id: card.id } } });
+    const offered = (oracle as { value: { environments: unknown[] } }).value.environments.length > 0;
+
+    const answer = await environment(entry.name);
+    expect(answer, entry.name).toMatchObject({ id: entry.name, status: entry.status });
+    expect(answer.status, entry.name).toBe(offered ? "available" : "none");
+    // A caller that sends the card's own ID gets the card's answer.
+    expect(await environment(card.id), entry.name).toMatchObject({ id: card.id, status: entry.status });
+    revisions.set(entry.name, Buffer.from(answer.revision).toString("hex"));
+  }
+
+  // The revision follows the default as well as the list.
+  const before = revisions.get("no-default");
+  projectPresets.set("directory:" + project, "ci");
+  const preset = await environment("no-default");
+  expect(Buffer.from(preset.revision).toString("hex")).not.toBe(before);
+  expect(await environment("no-default")).toEqual(preset);
 });
