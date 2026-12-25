@@ -186,11 +186,11 @@ describe("landed pull request DST, MBT, and scaling audit", () => {
 
             const threadGitRunner: ThreadGitRunner = async (_cwd, args, options) => {
               const head = currentHead();
-              if (args[0] === "symbolic-ref" && args.includes("HEAD")) return `${branch}\n`;
+              if (args[0] === "symbolic-ref" && args.includes("HEAD")) return `refs/heads/${branch}\n`;
               if (args[0] === "remote" && args.length === 1) return "origin\n";
               if (args[0] === "remote" && args[1] === "get-url") return "https://github.com/pwrdrvr/dormer.git\n";
               if (args[0] === "rev-parse" && args.includes("HEAD")) return `${head}\n`;
-              if (args[0] === "rev-parse" && args.includes("@{upstream}")) return remoteTip ? `origin/${branch}\n` : "";
+              if (args[0] === "for-each-ref") return remoteTip ? `refs/heads/${branch}\torigin\trefs/heads/${branch}\n` : "";
               if (args[0] === "rev-list" && args.includes("--count")) {
                 return `${countUnpushed(parseExcludedInput(options?.input))}\n`;
               }
@@ -411,7 +411,7 @@ describe("landed pull request DST, MBT, and scaling audit", () => {
     expect(publishedPrCommitShas([closedPr])).toEqual([headSha]);
 
     const runner: ThreadGitRunner = async (_cwd, args, options) => {
-      if (args[0] === "symbolic-ref") return "feat/abandoned-then-resumed\n";
+      if (args[0] === "symbolic-ref") return "refs/heads/feat/abandoned-then-resumed\n";
       if (args[0] === "remote" && args.length === 1) return "origin\n";
       if (args[0] === "remote" && args[1] === "get-url") return "https://github.com/pwrdrvr/dormer.git\n";
       if (args[0] === "rev-parse" && args.includes("HEAD")) return `${headSha}\n`;
