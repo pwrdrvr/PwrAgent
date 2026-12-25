@@ -1,15 +1,29 @@
+import { federatedThreadIdentityKey, type FederationRemoteTarget } from "@pwragent/shared/contracts/federation";
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import { useMemo, useSyncExternalStore } from "react";
-import { awaitsSetupApproval, type SetupProposal, type SetupProposalDecision } from "@pwragent/shared/setup-proposal";
+import {
+  awaitsSetupApproval,
+  setupProposalMatchesOwner,
+  setupProposalOwnerLabel,
+  type SetupProposal,
+  type SetupProposalDecisionInput,
+} from "@pwragent/shared/setup-proposal";
+import { computeSetupTiming } from "../components/personas/setup-timing";
 import { type DesktopApi, getDesktopApi } from "./desktop-api";
-import { isFederationViewerWindow } from "./federation-window";
 
 type Snapshot = {
   proposals?: SetupProposal[];
+  /** Local wall-clock instant when `proposals` was loaded (paired with each item's `ownerNow`). */
+  observedAt?: number;
   busy: ReadonlySet<string>;
   errors: ReadonlyMap<string, string>;
   error?: string;
 };
+
+/** Stable store key separating remote proposals by owning instance while keeping local keys bare. */
+export function setupProposalStoreKey(id: string, target?: FederationRemoteTarget): string {
+  return target ? `${target.instanceId}:${id}` : id;
+}
 
 // Both mirrors share one subscription and one in-flight guard per proposal.
 export function setupStore(api: DesktopApi) {
@@ -19,20 +33,24 @@ export function setupStore(api: DesktopApi) {
   let generation = 0;
   let latestRead = Promise.resolve();
   let expiration: ReturnType<typeof setTimeout> | undefined;
-  function updateProposals(items: SetupProposal[]) {
+  function updateProposals(items: SetupProposal[], observedAt: number) {
     clearTimeout(expiration);
     const now = Date.now();
-    let next = Infinity;
+    let nextDelay = Infinity;
     const proposals = items.map((item): SetupProposal => {
       if (item.status !== "pending" && item.status !== "blocked") return item;
-      if (item.expiresAt <= now) return { ...item, status: "expired" };
-      next = Math.min(next, item.expiresAt);
+      const timing = computeSetupTiming(item, now, observedAt);
+      if (timing.expired) return { ...item, status: "expired" };
+      nextDelay = Math.min(nextDelay, timing.remainingMs);
       return item;
     });
-    if (Number.isFinite(next) && listeners.size) {
-      expiration = setTimeout(() => updateProposals(proposals), Math.min(next - now, 2_147_483_647));
+    if (Number.isFinite(nextDelay) && listeners.size) {
+      expiration = setTimeout(
+        () => updateProposals(proposals, observedAt),
+        Math.max(1, Math.min(nextDelay, 2_147_483_647)),
+      );
     }
-    publish({ proposals });
+    publish({ proposals, observedAt });
   }
   function publish(patch: Partial<Snapshot>) {
     state = { ...state, ...patch };
@@ -46,8 +64,9 @@ export function setupStore(api: DesktopApi) {
     try {
       const proposals = await api.listSetupProposals!();
       if (generation === request) {
+        const observedAt = Date.now();
         state = { ...state, error: undefined };
-        updateProposals(proposals);
+        updateProposals(proposals, observedAt);
       }
     } catch (error) {
       if (generation === request) publish({ error: String(error) });
@@ -71,17 +90,21 @@ export function setupStore(api: DesktopApi) {
       };
     },
     refresh,
-    async decide(this: void, input: SetupProposalDecision) {
-      const { id, version } = input;
-      if (!api.decideSetupProposal || state.error || state.busy.has(id)
-        || !state.proposals?.some((item) => item.id === id && item.version === version)) return;
+    async decide(this: void, input: SetupProposalDecisionInput) {
+      const { id, version, federationTarget } = input;
+      const key = setupProposalStoreKey(id, federationTarget);
+      if (!api.decideSetupProposal || state.error || state.busy.has(key)
+        || !state.proposals?.some((item) =>
+          item.id === id
+          && item.version === version
+          && setupProposalMatchesOwner(item, federationTarget))) return;
       const errors = new Map(state.errors);
-      errors.delete(id);
-      publish({ busy: new Set(state.busy).add(id), errors });
+      errors.delete(key);
+      publish({ busy: new Set(state.busy).add(key), errors });
       try {
         await api.decideSetupProposal(input);
       } catch (error) {
-        publish({ errors: new Map(state.errors).set(id, String(error)) });
+        publish({ errors: new Map(state.errors).set(key, String(error)) });
       } finally {
         void refresh();
         // A newer read replaces this one. Wait for the one that is shown, or
@@ -91,7 +114,7 @@ export function setupStore(api: DesktopApi) {
           await read;
         }
         const busy = new Set(state.busy);
-        busy.delete(id);
+        busy.delete(key);
         publish({ busy });
       }
     },
@@ -105,7 +128,7 @@ const noopSubscribe = () => empty;
 export function useSetupProposals() {
   const api = getDesktopApi();
   let store;
-  if (api?.listSetupProposals && !isFederationViewerWindow()) {
+  if (api?.listSetupProposals) {
     store = stores.get(api);
     if (!store) {
       store = setupStore(api);
@@ -121,12 +144,29 @@ export const SELF_APPROVAL_WARNING = "Only you can approve this. The agent canâ€
 export function useSetupApprovals() {
   const { state, operator } = useSetupProposals();
   const proposals = state?.proposals;
-  return useMemo(() => operator ? proposals?.flatMap(({ origin, status, id, version, plan, selfApprovalRefused }) =>
-    awaitsSetupApproval({ status, plan }) ? [{
-      key: JSON.stringify(["setup", id, version]),
-      threadKey: buildThreadIdentityKey(origin.backend, origin.threadId),
-      origin, project: plan.projectKey, selfApprovalRefused,
-    }] : []) ?? [] : [], [operator, proposals]);
+  const observedAt = state?.observedAt;
+  return useMemo(() => operator ? proposals?.flatMap((proposal) => {
+    const {
+      origin, originTitle, status, id, version, plan, selfApprovalRefused,
+      federationTarget, createdAt, expiresAt, ownerNow,
+    } = proposal;
+    return awaitsSetupApproval({ status, plan }) ? [{
+      key: JSON.stringify(["setup", federationTarget?.instanceId ?? "local", id, version]),
+      threadKey: federationTarget
+        ? federatedThreadIdentityKey({ backend: origin.backend, threadId: origin.threadId, target: federationTarget })
+        : buildThreadIdentityKey(origin.backend, origin.threadId),
+      origin,
+      originTitle,
+      project: plan.projectKey,
+      selfApprovalRefused,
+      federationTarget,
+      ownerLabel: setupProposalOwnerLabel(proposal),
+      createdAt,
+      expiresAt,
+      ownerNow,
+      observedAt,
+    }] : [];
+  }) ?? [] : [], [observedAt, operator, proposals]);
 }
 
 export function useSetupApprovalKeys(base: Record<string, boolean>) {

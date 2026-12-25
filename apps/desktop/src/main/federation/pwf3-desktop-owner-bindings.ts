@@ -858,9 +858,16 @@ function bindFactoryPorts(
     if (!match?.repositoryKey) throw new CommandError(E.ERR_SCOPE_DENIED);
     return match.repositoryKey;
   }
+  function validated<T>(parse: () => T): T {
+    try {
+      return parse();
+    } catch {
+      throw new CommandError(E.ERR_INVALID_REQUEST);
+    }
+  }
   return {
     status(request, caller) {
-      return requireFn(desktop.backend.readFactoryPeerStatus)(validateFactoryPeerStatusRequest(request),
+      return requireFn(desktop.backend.readFactoryPeerStatus)(validated(() => validateFactoryPeerStatusRequest(request)),
         { signal: caller.signal, deadlineAt: caller.deadlineAt }, caller.authenticatedOrigin);
     },
     dispatch(request, caller) {
@@ -895,11 +902,11 @@ function bindFactoryPorts(
         .map(p => ({ enabled: p.effectiveMode !== "off", version: JSON.stringify(p) }));
     },
     peerItems: (request, options) => requireFn(desktop.backend.readFactoryPeerLocalItems)(
-      validateFactoryPeerLocalItemsRequest(request), options),
+      validated(() => validateFactoryPeerLocalItemsRequest(request)), options),
     peerPulls: (request, options) => requireFn(desktop.backend.readFactoryPeerPrStates)(
-      validateFactoryPeerPrStatesRequest(request), options),
+      validated(() => validateFactoryPeerPrStatesRequest(request)), options),
     peerPolicies: (request, options) => requireFn(desktop.backend.readFactoryPeerPolicies)(
-      validateFactoryPeerPoliciesRequest(request), options),
+      validated(() => validateFactoryPeerPoliciesRequest(request)), options),
     advance: (request, options) => requireFn(desktop.backend.advanceFactoryLocalStep)(
       validateFactoryRemoteAdvanceStepRequest(request), options),
     open: (request, options) => requireFn(desktop.backend.openFactoryLocalPullRequest)(

@@ -1,4 +1,5 @@
-import type { SetupProposal } from "@pwragent/shared/setup-proposal";
+import type { FederationRemoteTarget } from "@pwragent/shared/contracts/federation";
+import { setupProposalMatchesOwner, type SetupProposal } from "@pwragent/shared/setup-proposal";
 import type { TaskThread } from "@pwragent/shared/assigned-agents";
 import { receiptKey, useDismissedReceipts } from "./dismissed-receipts";
 
@@ -13,13 +14,21 @@ export function setupSettled({ status, closedAt }: Pick<SetupProposal, "status" 
  * arrives later is a different receipt, so an earlier dismissal cannot hide it.
  */
 export function setupReceiptKey(p: SetupProposal) {
-  return receiptKey(p.id, p.version, p.status, p.closedAt ?? null,
+  const subject = p.federationTarget ? `${p.federationTarget.instanceId}:${p.id}` : p.id;
+  return receiptKey(subject, p.version, p.status, p.closedAt ?? null,
     Boolean(p.deliveryFailed), Boolean(p.deliveryUncertain), Boolean(p.bootstrapUncertain));
 }
 
-/** Every request this thread made, newest first. */
-export function threadSetupHistory(proposals: SetupProposal[], origin: TaskThread) {
-  return proposals.filter((p) => p.origin.backend === origin.backend && p.origin.threadId === origin.threadId)
+/** Every request this thread made on its owning instance, newest first. */
+export function threadSetupHistory(
+  proposals: SetupProposal[],
+  origin: TaskThread,
+  ownerTarget?: FederationRemoteTarget,
+) {
+  return proposals.filter((p) =>
+    p.origin.backend === origin.backend
+    && p.origin.threadId === origin.threadId
+    && setupProposalMatchesOwner(p, ownerTarget))
     .sort((a, b) => b.createdAt - a.createdAt);
 }
 
@@ -29,9 +38,14 @@ export function threadSetupHistory(proposals: SetupProposal[], origin: TaskThrea
  * approved attempt may have saved something, whatever it ended as. Details
  * still lists what is not shown here.
  */
-export function threadSetupRows(proposals: SetupProposal[], origin: TaskThread, dismissed: ReadonlySet<string>) {
+export function threadSetupRows(
+  proposals: SetupProposal[],
+  origin: TaskThread,
+  dismissed: ReadonlySet<string>,
+  ownerTarget?: FederationRemoteTarget,
+) {
   const requested = new Set<string>();
-  return threadSetupHistory(proposals, origin).filter((p) => {
+  return threadSetupHistory(proposals, origin, ownerTarget).filter((p) => {
     const { projectKey } = p.plan;
     const replaced = requested.has(projectKey);
     requested.add(projectKey);

@@ -23,6 +23,7 @@ import {
   useTaskStatusAnnouncement,
 } from "./RoleTasks";
 import { threadSetupHistory } from "./setup-receipts";
+import { useThreadLinks } from "../../lib/thread-links";
 import { ThreadReceiptHistory } from "./ThreadReceiptHistory";
 import { usePersonaDirectory } from "./usePersonaDirectory";
 import "./personas.css";
@@ -172,12 +173,26 @@ export function ThreadDelegateSection({
     onDismiss: requestClose,
   });
 
+  const threadLinks = useThreadLinks();
+  const ownerTarget = thread.federation?.ref.target?.scope === "remote"
+    ? thread.federation.ref.target : undefined;
   const history = <ThreadReceiptHistory
-    key={`${thread.source}:${thread.id}`}
+    key={`${ownerTarget?.instanceId ?? "local"}:${thread.source}:${thread.id}`}
     origin={{ backend: thread.source, threadId: thread.id }}
-    tasks={directory?.tasks}
-    onOpenWorker={desktopApi?.openThreadInMainWindow
-      ? (worker) => void desktopApi.openThreadInMainWindow?.(worker) : undefined}
+    ownerTarget={ownerTarget}
+    tasks={ownerTarget ? undefined : directory?.tasks}
+    onOpenWorker={ownerTarget
+      ? (threadLinks
+          ? (worker) => threadLinks.show({
+              backend: worker.backend,
+              threadId: worker.threadId,
+              instanceId: ownerTarget.instanceId,
+              title: "",
+            })
+          : undefined)
+      : (desktopApi?.openThreadInMainWindow
+          ? (worker) => void desktopApi.openThreadInMainWindow?.(worker)
+          : undefined)}
   />;
   if (!dispatchable) return history;
 

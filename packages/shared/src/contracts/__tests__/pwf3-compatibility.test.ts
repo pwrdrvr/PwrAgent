@@ -34,10 +34,10 @@ it("preserves v1.6.32 with the three published v1.6.33 Connect changes after rem
     ["command.receipt", 7, 3, [[2, 5]], 2052n],
   ]);
   const work = pwf3Operations.filter(op => [
-    "owner", "owner.watch", "todo.cards", "operator.queue", "research.records", "notifications.inbox",
-    "todo.change", "operator.respond", "research.apply", "notifications.change",
+    "owner", "owner.watch", "todo.cards", "operator.queue", "research.records", "notifications.inbox", "setup.proposals",
+    "todo.change", "operator.respond", "research.apply", "notifications.change", "setup.decide",
   ].includes(String(op.variant)));
-  expect(work).toHaveLength(14);
+  expect(work).toHaveLength(17);
   const earlier = pwf3Operations.filter(op => !added.includes(op) && !serverOps.includes(op) && !unbindOps.includes(op)
     && !work.includes(op));
   expect(earlier).toHaveLength(Object.keys(published).length);

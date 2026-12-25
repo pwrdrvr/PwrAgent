@@ -19,7 +19,7 @@ export function fingerprints(operations: readonly Operation[], portable = false)
       // Strip only the negotiated tail for the historical comparison.
       // The unmodified descriptor is independently pinned in extensions.
       const tail = ["tcp.declareLink", "tcp.stopServer", "todo.change", "operator.respond", "research.apply", "notifications.change",
-        "messaging.unbind"];
+        "messaging.unbind", "setup.decide"];
       if (key === "events.subscribe/command" && value?.kind === "tagged" && value.name === "tag"
         && tail.every((tag, i) => value.cases.at(i - tail.length)?.[0] === tag)) {
         return { ...value, cases: value.cases.slice(0, -tail.length) };

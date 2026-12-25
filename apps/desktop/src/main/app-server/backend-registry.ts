@@ -1797,7 +1797,7 @@ export class DesktopBackendRegistry {
           const thread = parseThreadIdentityKey(key);
           if (!thread) continue;
           void this.publishLocalEvent({
-            backend: thread.backend, federationLocalOnly: true,
+            backend: thread.backend,
             notification: { method: "navigation/invalidated", params: {
               sourceMethod: "setup/approval", threadId: thread.threadId,
             } },
@@ -1805,7 +1805,13 @@ export class DesktopBackendRegistry {
         }
       }).catch(error => backendRegistryLog.warn("Setup approval projection failed", { error: String(error) }));
     };
-    const unsubscribe = service.subscribe(refresh);
+    const unsubscribe = service.subscribe(() => {
+      refresh();
+      void this.publishLocalEvent({
+        backend: "codex",
+        notification: { method: "setupProposals/updated", params: {} },
+      }).catch(error => backendRegistryLog.warn("Setup proposal update publish failed", { error: String(error) }));
+    });
     this.stopSetupObservation = () => { generation++; clearTimeout(expiration); unsubscribe(); };
     refresh();
   }

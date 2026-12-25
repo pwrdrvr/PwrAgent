@@ -251,6 +251,68 @@ export async function requestNativeAgentNotifications(
   return unsupportedOperation(operation);
 }
 
+function decodeNativeSetupProposal(
+  raw: import("@pwragent/shared/contracts/pwf3-schema").Infer<typeof work.setupProposalsReply>["value"]["proposals"][number],
+): import("@pwragent/shared/setup-proposal").SetupProposal {
+  const decodeChange = (
+    change: typeof raw.plan.changes[number],
+  ): import("@pwragent/shared/setup-proposal").FactorySetupPlan["changes"][number] => ({
+    grant: change.grant,
+    setting: change.setting,
+    before: change.before,
+    after: change.after,
+  });
+  const decodeReadback = (
+    rows: NonNullable<typeof raw.outcome>["readback"],
+  ): import("@pwragent/shared/setup-proposal").FactorySetupOutcome["readback"] =>
+    rows.map(({ setting, value }) => ({ setting, value }));
+  const { optIns, ...planRest } = raw.plan;
+  const { outcome, applied, ...proposalRest } = raw;
+  return {
+    ...proposalRest,
+    plan: {
+      ...planRest,
+      changes: raw.plan.changes.map(decodeChange),
+      ...(optIns ? { optIns: optIns.map(decodeChange) } : {}),
+    },
+    ...(outcome ? { outcome: { ...outcome, readback: decodeReadback(outcome.readback) } } : {}),
+    ...(applied ? { applied: { ...applied, readback: decodeReadback(applied.readback) } } : {}),
+  };
+}
+
+export async function requestNativeSetupProposalsList(
+  client: NativeClient,
+): Promise<import("@pwragent/shared/setup-proposal").SetupProposalListResponse> {
+  const selector = work.setupProposalsRequest.parse({ kind: "list", value: {} }, "encode", []).value;
+  const result = await client.read({ tag: "setup.proposals", selector });
+  if (result.kind !== "list") throw new CommandError(E.ERR_INVALID_REQUEST);
+  return {
+    proposals: result.value.proposals.map(decodeNativeSetupProposal),
+    ownerNow: result.value.ownerNow,
+  };
+}
+
+export async function requestNativeSetupProposalDecide(
+  client: NativeClient,
+  decision: import("@pwragent/shared/setup-proposal").SetupProposalDecision,
+): Promise<import("@pwragent/shared/setup-proposal").SetupProposalDecideResponse> {
+  const value = omitUndefinedFields(decision);
+  const typedInput = work.setupDecideRequest.parse({ kind: decision.action, value }, "encode", []).value;
+  const receipt = await client.command({
+    ...admission(client.peer),
+    tag: "setup.decide",
+    target: { owner: client.peer },
+    typedInput,
+  });
+  if (receipt.tag !== "setup.decide" || receipt.outcome !== "completed" || receipt.result?.kind !== decision.action) {
+    throw new Error(`Owner did not complete ${decision.action} (${receipt.outcome ?? receipt.state}).`);
+  }
+  return {
+    proposal: decodeNativeSetupProposal(receipt.result.value.proposal),
+    ownerNow: receipt.result.value.ownerNow,
+  };
+}
+
 export async function requestNativeResourceCheckout<T>(
   client: NativeClient & { localInstanceId: string },
   rawRequest: unknown,

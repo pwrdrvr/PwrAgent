@@ -24,6 +24,10 @@ import type { DesktopApplicationsSnapshot } from "@pwragent/shared/contracts/set
 import type { MessagingPlatformStatus } from "@pwragent/shared/contracts/messaging";
 import type { FactoryPeerProjectsResponse } from "@pwragent/shared/factory-projection";
 import { resolveDurableFederationCallerOrigin } from "@pwragent/shared/provider-automation-policy";
+import {
+  validateFactoryPeerConfigureRequest,
+  validateFactoryPeerDispatchRequest,
+} from "../factory/factory-federation-peer";
 import { assertDesktopProviderAutomationAllowed } from "../settings/provider-automation-policy-service";
 import { projectCodexEnvironmentRuntimeForWire, projectCreatedThread } from "../app-server/pwf3-owner-projections";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
@@ -126,6 +130,7 @@ const queryBindings = {
   "operator.queue": ["operatorQueue", "operator_requests"],
   "research.records": ["researchRecords", "thread_research"],
   "notifications.inbox": ["notificationsInbox", "agent_notifications"],
+  "setup.proposals": ["setupProposals", "setup_proposals"],
 } as const satisfies Bindings<QueryTag>;
 
 const commandBindings = {
@@ -235,6 +240,7 @@ const commandBindings = {
   "operator.respond": ["operatorRespond", "operator_requests"],
   "research.apply": ["researchApply", "thread_research"],
   "notifications.change": ["notificationsChange", "agent_notifications"],
+  "setup.decide": ["setupDecide", "setup_proposals"],
   "tcp.declareLink": ["tcpDeclareLink", "service_forward_v2"],
   "tcp.lease": ["tcpLease", "service_forward_v2"],
   "tcp.renew": ["tcpRenew", "service_forward_v2"],
@@ -1117,7 +1123,8 @@ function check(options: DesktopDomainOptions, context: OwnerContext, request: Re
   if (request.tag === "thread.admission" && request.selector.ownerAdmission && !(context.grants & 2048n)) deny();
   if (request.tag === "thread.backends" && request.selector.providerQuery
     && (context.callerNamespace || !caps.includes("thread_detail") || !(context.grants & 2n))) deny();
-  if ((request.tag === "factory.items" || request.tag === "factory.prStates") && request.selector.peerQuery
+  if ((((request.tag === "factory.items" || request.tag === "factory.prStates") && request.selector.peerQuery)
+    || (request.tag === "factory.policies" && request.selector.repositories))
     && (context.callerNamespace || !caps.includes("thread_navigation") || !(context.grants & 1n))) deny();
   // A contact's input needs the same grant as any other messaging control.
   if ("typedInput" in request && "messagingOrigin" in request.typedInput && request.typedInput.messagingOrigin
@@ -1413,6 +1420,20 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
         // A steer joins the turn that runs now. The registry checks again.
         if (await options.registry?.resolveTurnExecutionMode(local(request.target), request.typedInput.expectedTurnId) === "full-access") {
           deny(E.ERR_CONFLICT);
+        }
+      }
+      if (request.tag === "factory.step" && "dispatch" in request.typedInput && request.typedInput.dispatch) {
+        try {
+          validateFactoryPeerDispatchRequest(request.typedInput.dispatch);
+        } catch {
+          deny(E.ERR_INVALID_REQUEST);
+        }
+      }
+      if (request.tag === "factory.autopilot" && "configure" in request.typedInput && request.typedInput.configure) {
+        try {
+          validateFactoryPeerConfigureRequest(request.typedInput.configure);
+        } catch {
+          deny(E.ERR_INVALID_REQUEST);
         }
       }
       // Admission is asynchronous. Revalidate the stored copy immediately
