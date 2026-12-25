@@ -24,7 +24,7 @@ The recorder and released codec apply to every row below, apart from the later a
 | Threads | 3 / 26 | Create, rename, archive, parent, seen, rewind undo, origin records | Restore, pin, order, mount, settle, snooze, lock and the other controls |
 | Schedules | 0 / 3 | Create, update, cancel, **compact create** | Run |
 | Dependencies | 0 / 1 | Create, list | Cancel, hold, dismiss, notices |
-| To-dos and reviews | 4 / 13 | List, raise a plan, dismiss, defer, **decline** | Other `todo.change` actions. `todo.project`, `todo.plan` |
+| To-dos and reviews | 4 / 13 | List, raise a plan, dismiss, defer, **decline**. `todo.project` | Other `todo.change` actions. `todo.plan` |
 | Notifications | 3 / 4 | **Dismiss** | Other `notifications.change` actions |
 | Checkouts | 3 / 5 | Request, status and release through `authorityAction` | Extend, delegate |
 | Git and forge | 11 / 20 | Forge reads, pull request list | Every write: merge, commit and push, worktrees, handoff, clone |
@@ -45,9 +45,9 @@ The recorder and released codec apply to every row below, apart from the later a
 Before this audit, a text search found 35 operations with only the recorder. It found no current desktop code that sends them, but any full peer can:
 
 - Queries: `directory.launchpad`, `messaging.binding`, `admin.peers`, `todo.environment`, `todo.autoFix`, `operator.state`, `factory.state`, `checkout.state`, `checkout.status` and `research.snapshot`, `changes`, `events`, `search`, `readItem`, `harnessStatus`, `harnessCheck`.
-- Commands: `pty.detach`, `operator.reply`, `todo.resolve`, `batch`, `check`, `project`, `access`, `plan`, `disarm`, `deploy`, `notifications.seen`, `dismiss`, `manage` and `research.work`, `prepare`, `withdraw`, `update`, `harnessStart`, `harnessReconcile`. The owner refuses `todo.deploy` and four of the research commands before admission.
+- Commands: `pty.detach`, `operator.reply`, `todo.resolve`, `batch`, `check`, `project`, `access`, `plan`, `disarm`, `deploy`, `notifications.seen`, `dismiss`, `manage` and `research.work`, `prepare`, `withdraw`, `update`, `harnessStart`, `harnessReconcile`. The owner refuses `todo.deploy` and all six of the research commands before admission.
 
-The authority tests now run `todo.autoFix`, `operator.reply`, the compact to-do commands except `project`, `plan` and `deploy`, and the compact notification commands against real services.
+The authority tests now run `todo.autoFix`, `operator.reply`, the compact to-do commands except `plan` and `deploy`, and the compact notification commands against real services.
 
 ## Dimensions
 
@@ -78,9 +78,18 @@ Four temporary changes to the owner confirmed that these tests fail when the rul
 | `todo.action` could start a thread without a reviewed prompt. `todo.access` accepted any peer name. | `todo.action` must name the card's own action, and `start_thread` needs the reviewed form. `todo.access` accepts only the caller. |
 | Compact checkout commands ended as uncertain, because the authority needs a versioned operation. | They are refused as unsupported before a receipt exists. `authorityAction` is unchanged. |
 | `notifications.dismiss` ignored its thread, and `notifications.manage` reported an enable that did nothing. | Both need a notice on that thread. An enable fails. |
+| A delegated caller keeps every grant, so nothing else refused it. It could rewind another origin's thread, answer its questions and change its notices. | The fence covers `thread.rewind`, `thread.undoRewind`, `operator.reply` and the three compact notification commands. The test runs the same sweep for both kinds of fenced caller. |
+| A fenced caller could archive, settle, reorder or mark seen every thread in a project, each of which it was refused for one thread. | `directory.archive`, `directory.settle`, `directory.seen` and `thread.reorderPins` need an unfenced caller. |
+| `todo.project` changed a card that was edited while the owner read its projects. | The owner checks the revision again after that read. |
+| Two edits in one millisecond, or a clock that stepped back, gave a card or review the same revision twice. A stale command then completed. | Each change moves the revision forward, whatever the clock says. |
+| `notifications.manage` ended as uncertain for a notice that had already failed. | Only a scheduled or held notice can be cancelled. Any other fails. |
+| The compact `research.withdraw` and `research.harnessReconcile` always ended as uncertain, because nothing on the desktop finds the thread of a run. | They are refused as unsupported before a receipt exists. `research.apply` is unchanged. |
+| `todo.change` listed every review again for each ID in a batch. | It lists them once for the fence. |
 | `operator.reply` ignored its request ID. `notifications.seen` saved a mark that no window reads. | Both need an item open on that thread. The mark uses the key the owner's windows read. |
 
 The fence applies to a peer without both full thread access and the operate grant, and to a delegated caller. Any other peer is unfenced by design and sees no change from it.
+
+A reviewed `todo.action` start and its receipt lookup are outside the fence. The owner grants them to each peer by name, and that grant needs neither the operate grant nor the card's origin. A delegated caller has no such exception.
 
 The fence covers `thread.seen`, `thread.settle`, `thread.snooze`, `thread.pin` and `thread.reaction`, because each is saved on the owner's thread like `thread.order` and `thread.collapse`. The desktop already handles a refused `thread.seen` by leaving the thread unread.
 
@@ -96,6 +105,6 @@ Two thread commands stay outside it:
 - A published binary on either end. The synthetic sessions and the source codec do not replace one.
 - An owner process that dies between an effect and its receipt. These tests fail the commit in a live process.
 - Revocation while a provider call is already running.
-- `todo.project` and `todo.plan` against a real owner. `todo.plan` creates a card and does not check the revision it carries.
+- `todo.plan` against a real owner. It creates a card and does not check the revision it carries.
 - `todo.environment`, which passes a thread ID where the owner expects a card ID. It is a read with no sender.
 - Live providers, a physical phone, real hosts and latency.

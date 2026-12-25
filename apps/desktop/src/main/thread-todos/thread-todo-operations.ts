@@ -419,13 +419,15 @@ export const localThreadTodoOperations = {
   },
   setProject: async (
     request: SetThreadTodoProjectRequest,
+    /** The card the caller saw. An edit made while the projects load is refused. */
+    seenUpdatedAt?: number,
   ): Promise<ThreadTodoMutationResponse> => {
     const projectKey = request.projectKey;
     if (projectKey !== null && typeof projectKey !== "string") {
       throw new Error("A to-do's project must be a project key or null.");
     }
     return {
-      todo: await setThreadTodoProject({ id: request.id, projectKey }),
+      todo: await setThreadTodoProject({ id: request.id, projectKey, seenUpdatedAt }),
     };
   },
 };

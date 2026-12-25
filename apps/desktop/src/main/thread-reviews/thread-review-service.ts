@@ -43,6 +43,11 @@ function reviewId(identity: ThreadReviewIdentity, sourceKey: string): string {
   return createHash("sha256").update(JSON.stringify([identity.backend, identity.threadId, sourceKey])).digest("hex");
 }
 
+/** A review's `updatedAt` is its revision, so every change moves it forward, whatever the clock says. */
+function nextRevision(review: ThreadReview, now: number): number {
+  return Math.max(now, review.updatedAt + 1);
+}
+
 export class ThreadReviewError extends Error {
   constructor(readonly code: "not_found" | "invalid_arguments" | "conflict", message: string) {
     super(message);
@@ -173,7 +178,7 @@ export class ThreadReviewService {
           ...(item.body === undefined ? {} : { body: reviewTextExcerpt(item.body, THREAD_REVIEW_TEXT_LIMITS.body) }),
           id: randomUUID(), status: "open", createdAt, updatedAt: createdAt,
         })),
-        createdAt, updatedAt: existing ? now : createdAt,
+        createdAt, updatedAt: existing ? nextRevision(existing, now) : createdAt,
         ...(input.clean && input.items.length === 0 && !input.couldNotRun ? { resolution: {
           note: "Review completed with no findings.", actor: "system", at: createdAt,
         } as ThreadReviewResolution } : {}),
@@ -354,7 +359,7 @@ export class ThreadReviewService {
         // Dismissal applies to the whole review without overwriting individually
         // documented findings. Reopening the review restores its open findings.
       }
-      review.updatedAt = now;
+      review.updatedAt = nextRevision(review, now);
       this.storage.update(review);
       changed = true;
       return review;
@@ -414,7 +419,7 @@ export class ThreadReviewService {
         review.status = "handled";
         review.resolution = { note: ALL_FINDINGS_SETTLED_NOTE, actor: "system", at: now };
       }
-      review.updatedAt = now;
+      review.updatedAt = nextRevision(review, now);
       this.storage.update(review);
       changed = true;
       return review;

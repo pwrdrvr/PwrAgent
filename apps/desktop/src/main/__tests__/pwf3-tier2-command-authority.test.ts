@@ -1,11 +1,13 @@
+import { createHash } from "node:crypto";
 import { decideThreadAuthority } from "@pwragent/owner-core/thread-origin";
 import { FEDERATION_CAPABILITIES } from "@pwragent/shared/contracts/federation";
 import { Pwf3GrantScope, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { operatorQuestionItemKey } from "@pwragent/shared/contracts/operator-requests";
 import { control } from "@pwragent/shared/contracts/pwf3-factory-v2";
 import { commands } from "@pwragent/shared/contracts/pwf3-registry";
-import { expect, it, onTestFinished } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { getReviewAutoFixArming, resetReviewAutoFixArmingForTests } from "../thread-reviews/review-auto-fix";
+import * as todoRuntime from "../thread-todos/thread-todo-runtime";
 import { sample } from "./helpers/pwf3-operation-sample";
 import { network } from "./helpers/pwf3-desktop-network";
 import { ownerFamilies, resourceId } from "./helpers/pwf3-owner-families";
@@ -17,26 +19,53 @@ const own = { backend: "codex", threadId: "t" } as const;
 const foreign = { backend: "codex", threadId: "foreign" } as const;
 let nextId = 0;
 
+// A paired device names the caller it acts for. These test peers are not
+// devices, so a test that needs a delegated caller supplies that name here.
+const delegated = vi.hoisted(() => ({ namespace: undefined as string | undefined }));
+vi.mock("../federation/pwf3-thread-authority", async original => {
+  const actual = await original<typeof import("../federation/pwf3-thread-authority")>();
+  return { ...actual, deviceCallerNamespace: (actor: string) => delegated.namespace ?? actual.deviceCallerNamespace(actor) };
+});
+
 /** The receipt, or the error the caller was given. */
 async function send(client: Client, body: object) {
-  const request = { ...body, requestId: "request-" + ++nextId, createdAtMs: BigInt(Date.now()) } as Command;
+  const scope = delegated.namespace && { callerScope: delegated.namespace };
+  const request = { ...body, ...scope, requestId: "request-" + ++nextId, createdAtMs: BigInt(Date.now()) } as Command;
   return await client.dispatch(request).then(receipt => ({ receipt, code: undefined }),
     (error: { code?: number }) => ({ receipt: undefined, code: error.code }));
 }
 
-/** A viewer whose first hop lost the operate grant and kept manage. */
-async function narrowed() {
+/** A viewer with every grant, on an owner that holds another origin's thread. */
+async function routed() {
   const graph = await network(true);
-  const { client, owner, viewer, gateway, first } = graph;
+  const { client, owner, viewer, gateway } = graph;
   const services = await ownerFamilies(graph);
   for (const node of [owner, viewer, gateway]) node!.caps.splice(0, node!.caps.length, ...FEDERATION_CAPABILITIES);
-  first.pin.scopes = first.server.receiveScopes & ~Pwf3GrantScope.SCOPE_THREAD_OPERATE;
-  first.server.refresh();
   owner.engine.origins.created(decideThreadAuthority({
     actor: "another-viewer", directAdmin: false, fullThreadAccess: false, canOperate: true,
   }), foreign.backend, foreign.threadId);
   return { ...graph, ...services, client };
 }
+
+/** A viewer whose first hop lost the operate grant and kept manage. */
+async function narrowed() {
+  const graph = await routed();
+  graph.first.pin.scopes = graph.first.server.receiveScopes & ~Pwf3GrantScope.SCOPE_THREAD_OPERATE;
+  graph.first.server.refresh();
+  return graph;
+}
+
+// The two callers that RFC 9 holds to their own threads. A delegated caller
+// keeps every grant, so nothing but the origin can refuse it.
+const fencedCallers = {
+  "a viewer without the operate grant": narrowed,
+  "a delegated caller with every grant": async () => {
+    const graph = await routed();
+    onTestFinished(() => { delegated.namespace = undefined; });
+    delegated.namespace = "agent:1";
+    return graph;
+  },
+};
 
 // RFC 9: without broader authority, a peer may change only the threads its
 // own origin created. These are the only thread commands that may run on
@@ -46,8 +75,11 @@ const notFenced = [
   "factory.continuation", // This form does nothing. The one that acts also needs the operate grant.
 ];
 
-it("fences every command that changes another origin's thread", async () => {
-  const { client } = await narrowed();
+/** The answer to every command that takes another origin's thread. */
+async function sweep({ client, owner }: Awaited<ReturnType<typeof narrowed>>) {
+  // Without this port the owner answers unsupported, which hides the refusal.
+  const unbind = vi.fn();
+  Object.assign(owner.desktop.backend, { revokeThreadMessagingBindingV1: unbind });
   const outcomes: Record<string, number | undefined> = {};
   for (const [tag, schema] of Object.entries(commands)) {
     try {
@@ -55,19 +87,62 @@ it("fences every command that changes another origin's thread", async () => {
     } catch {
       continue;
     }
-    const { code } = await send(client, { tag, target: foreign, typedInput: sample(schema.input.describe()) });
-    outcomes[tag] = code;
+    outcomes[tag] = (await send(client, { tag, target: foreign, typedInput: sample(schema.input.describe()) })).code;
   }
+  expect(unbind).not.toHaveBeenCalled();
+  return outcomes;
+}
+
+it.each(Object.entries(fencedCallers))("refuses %s every command that changes another origin's thread", async (_, connect) => {
+  const graph = await connect();
+  const outcomes = await sweep(graph);
   const refusals: (number | undefined)[] = [E.ERR_LINK_ORIGIN_FENCED, E.ERR_SCOPE_DENIED];
   const others = Object.keys(outcomes).filter(tag => !refusals.includes(outcomes[tag]));
   expect(others.sort()).toEqual([...notFenced].sort());
-  expect(await send(client, { tag: "factory.continuation", target: foreign,
+  expect(await send(graph.client, { tag: "factory.continuation", target: foreign,
     typedInput: { factoryAction: { ...sample(control.describe()) as object, ...foreign } } })).toMatchObject({ code: E.ERR_SCOPE_DENIED });
-  // The manage grant alone admits these, so only the origin can refuse them.
+});
+
+it("refuses by origin what the manage grant alone would admit", async () => {
+  const outcomes = await sweep(await narrowed());
   for (const tag of ["schedule.upsert", "schedule.cancel", "schedule.run", "execution.set", "execution.queue", "execution.cancel",
     "runtime.option", "thread.jobMonitor", "dependency.write", "thread.pin", "thread.reaction", "thread.settle", "thread.snooze", "thread.seen"]) {
     expect(outcomes, tag).toMatchObject({ [tag]: E.ERR_LINK_ORIGIN_FENCED });
   }
+});
+
+it.each(Object.entries(fencedCallers))("refuses %s a command that changes every thread in a project", async (_, connect) => {
+  const { client } = await connect();
+  for (const body of projectWide()) expect(await send(client, body), body.tag).toMatchObject({ code: E.ERR_LINK_ORIGIN_FENCED });
+});
+
+it("leaves project-wide commands to a viewer with full access", async () => {
+  const { client } = await routed();
+  for (const body of projectWide()) expect((await send(client, body)).receipt, body.tag).toBeDefined();
+});
+
+// Each does to a whole project what the fence refuses for one thread in it.
+function projectWide() {
+  return (["directory.archive", "directory.settle", "directory.seen", "thread.reorderPins"] as const).map(tag => ({
+    tag, target: sample(commands[tag].target.describe()), typedInput: sample(commands[tag].input.describe()),
+  }));
+}
+
+// The owner grants reviewed starts to each peer by name (RFC 8.6), so a peer
+// that holds one needs neither the operate grant nor the card's origin.
+it("runs a reviewed start for a viewer that holds only the manage grants", async () => {
+  const { client, cards } = await narrowed();
+  const start = vi.fn(async () => ({ summary: "Started." }));
+  cards.setRunners({ startThread: start } as unknown as Parameters<typeof cards.setRunners>[0]);
+  const { id, updatedAt } = cards.add({ ...foreign, input: { title: "Start", action } }).todo;
+  const target = { kind: "thread", thread: foreign };
+  const body = { itemId: id, revision: at(updatedAt), actionId: "start_thread" };
+  expect(await send(client, { tag: "todo.action", target, typedInput: body })).toMatchObject({ code: E.ERR_LINK_ORIGIN_FENCED });
+  const promptHash = createHash("sha256").update(action.prompt).digest();
+  const { receipt, code } = await send(client, { tag: "todo.action", target, typedInput: {
+    ...body, start: { model: "gpt", program: "daybreakBlue", promptHash, executionMode: "inherit" } } });
+  expect({ outcome: receipt?.outcome, code }).toEqual({ outcome: "completed", code: undefined });
+  expect(start).toHaveBeenCalledTimes(1);
 });
 
 it("creates no schedule, wait or card change on another origin's thread", async () => {
@@ -118,6 +193,25 @@ it("todo.change by ID reaches only cards and reviews on a thread the viewer's or
   expect(reviews.get(myReview.id)!.status).toBe(status);
 });
 
+it("todo.change reads the review list once, however many reviews it names", async () => {
+  const { client, owner, reviews } = await narrowed();
+  owner.engine.origins.created(decideThreadAuthority({
+    actor: "viewer", directAdmin: false, fullThreadAccess: false, canOperate: true,
+  }), own.backend, "mine");
+  const lists = vi.spyOn(owner.desktop.reviews, "listReviews");
+  const reads = async (count: number) => {
+    const items = Array.from({ length: count }, (_, index) => ({ status: "dismissed", id: "review:"
+      + reviews.record({ ...own, threadId: "mine" }, { sourceKey: count + "-" + index, title: "Review", items: [] }).id }));
+    lists.mockClear();
+    const { receipt } = await send(client, { tag: "todo.change", target: { owner: "owner" }, typedInput: { kind: "resolveTodosBatch", value: { items } } });
+    expect(receipt).toMatchObject({ state: "completed" });
+    return lists.mock.calls.length;
+  };
+  const one = await reads(1);
+  expect(one).toBeGreaterThan(0);
+  expect(await reads(12)).toBe(one);
+});
+
 // RFC 8.6: a to-do write carries its target, item ID and revision. The owner
 // must refuse one whose card is on another thread or whose revision is stale.
 function at(updatedAt: number) {
@@ -162,6 +256,38 @@ for (const [tag, { input, applied }] of Object.entries(compact)) {
     expect(cards.get(card.id)).toMatchObject(applied);
   });
 }
+
+it("todo.project refuses a card that was edited while the owner read its projects", async () => {
+  const { cards, add, change } = await todoGraph();
+  const project = { key: "directory:/src/aster", label: "Aster", path: "/src/aster" };
+  let whileListing = () => {};
+  const setProject = todoRuntime.setThreadTodoProject;
+  vi.spyOn(todoRuntime, "setThreadTodoProject").mockImplementation(params => setProject(params, {
+    todos: cards, listProjects: async () => { whileListing(); return [project]; },
+  }));
+  const card = add("todo.project");
+  const pick = (updatedAt: number) => change("todo.project", { itemId: card.id, revision: at(updatedAt), projectKey: project.key });
+  whileListing = () => { cards.update({ id: card.id, title: "Edited" }); };
+  expect(await pick(card.updatedAt)).toMatchObject({ state: "completed", outcome: "failed" });
+  const edited = cards.get(card.id);
+  expect(edited).toMatchObject({ title: "Edited" });
+  expect(edited.targetProject).toBeUndefined();
+  whileListing = () => {};
+  expect(await pick(edited.updatedAt)).toMatchObject({ state: "completed", outcome: "completed" });
+  expect(cards.get(card.id).targetProject).toMatchObject({ key: project.key });
+});
+
+it("refuses the revision before an edit made in the same millisecond", async () => {
+  const { cards, card, reviews, review, change } = await todoGraph();
+  const now = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+  onTestFinished(() => now.mockRestore());
+  const seen = card("t", "Seen");
+  cards.update({ id: seen.id, title: "Edited" });
+  now.mockRestore();
+  expect(await change("todo.resolve", { itemId: seen.id, revision: at(seen.updatedAt) })).toMatchObject({ outcome: "failed" });
+  expect(cards.get(seen.id)).toMatchObject({ title: "Edited", status: "open" });
+  expect(reviews.get(review.id)).toEqual(review);
+});
 
 it("todo.write applies the status it names, and refuses a title or status the owner cannot apply", async () => {
   const { cards, card, change } = await todoGraph();
@@ -266,6 +392,17 @@ it("notifications.manage cancels only a scheduled notice on its thread, and refu
   expect(schedule.get(waiting.id)?.status).not.toBe("scheduled");
 });
 
+it("notifications.manage reports failed, not uncertain, for a notice that can no longer be cancelled", async () => {
+  const graph = await network(false);
+  const { notices, schedule } = await ownerFamilies(graph);
+  const { id } = await schedule.createAgentNotification({ ...own, scheduledFor: 5000,
+    notification: { title: "Later", body: "Soon.", urgency: "normal" } });
+  graph.db.raw.prepare("UPDATE scheduled_thread_actions SET status = 'failed' WHERE action_id = ?").run(id);
+  notices.push(schedule.get(id)!);
+  const { receipt } = await send(graph.client, { tag: "notifications.manage", target: own, typedInput: { requestId: id, enabled: false } });
+  expect(receipt).toMatchObject({ state: "completed", outcome: "failed" });
+});
+
 it("operator.reply and notifications.seen act only on an item open on the thread they name", async () => {
   const graph = await network(false);
   const { questions, submitted } = await ownerFamilies(graph);
@@ -305,4 +442,20 @@ it("refuses a compact checkout command before it can leave a receipt", async () 
   ] as const) expect(await send(graph.client, { tag, target: at, typedInput }), tag).toMatchObject({ code: E.ERR_PROFILE_UNSUPPORTED });
   expect(receipts()).toEqual(before);
   expect(allocations()).toEqual([held]);
+});
+
+// These name a run without its thread, and the desktop has nothing that finds
+// the thread for them. Admitting one would leave an uncertain receipt.
+it("refuses a compact research command before it can leave a receipt", async () => {
+  const graph = await network(false);
+  await ownerFamilies(graph);
+  for (const node of [graph.owner, graph.viewer]) node.caps.splice(0, node.caps.length, ...FEDERATION_CAPABILITIES);
+  const receipts = () => graph.db.raw.prepare("SELECT count(*) AS n FROM pwf3_command_events").get();
+  const before = receipts();
+  for (const tag of ["research.withdraw", "research.harnessReconcile"] as const) {
+    const { target, input } = commands[tag];
+    expect(await send(graph.client, { tag, target: sample(target.describe()), typedInput: sample(input.describe()) }), tag)
+      .toMatchObject({ code: E.ERR_PROFILE_UNSUPPORTED });
+  }
+  expect(receipts()).toEqual(before);
 });

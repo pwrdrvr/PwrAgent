@@ -216,7 +216,7 @@ export async function listThreadTodoProjectCandidates(key?: string): Promise<Thr
  * pick on a review or merge card, whose project is fixed.
  */
 export async function setThreadTodoProject(
-  params: { id: string; projectKey: string | null },
+  params: { id: string; projectKey: string | null; seenUpdatedAt?: number },
   deps: {
     todos?: Pick<ThreadTodoService, "get" | "update">;
     listProjects?: () => Promise<ThreadTodoProject[]>;
@@ -241,6 +241,9 @@ export async function setThreadTodoProject(
     .find((candidate) => candidate.key === params.projectKey);
   if (!project) {
     throw new ThreadTodoError("not_found", "That project is no longer in the sidebar.");
+  }
+  if (params.seenUpdatedAt !== undefined && todos.get(params.id).updatedAt !== params.seenUpdatedAt) {
+    throw new ThreadTodoError("conflict", "This to-do changed. Review it and choose the project again.");
   }
   return todos.update({ id: params.id, targetProject: project });
 }

@@ -132,11 +132,18 @@ const originFencedTags: ReadonlySet<string> = new Set<keyof typeof commands>([
   "thread.tokenMiser", "thread.model", "agent.writeMemory", "mcp.configure", "thread.archive",
   "thread.restore", "thread.undoArchive", "thread.undoPlacement", "thread.mount", "thread.parent",
   "thread.order", "thread.collapse", "thread.settle", "thread.snooze", "thread.seen", "thread.pin", "thread.reaction",
-  "thread.compact", "thread.agent", "thread.jobMonitor", "agent.dismissFailed", "schedule.upsert",
+  "thread.compact", "thread.rewind", "thread.undoRewind", "thread.agent", "thread.jobMonitor", "agent.dismissFailed", "schedule.upsert",
   "schedule.cancel", "schedule.run", "execution.set", "execution.queue", "execution.cancel",
   "runtime.option", "approval.decide", "approval.guardian", "dependency.write",
   "git.handoff", "git.newWorktree", "git.remove", "git.recreate", "git.moveMain",
   "directory.attach", "directory.detach", "git.detach", "messaging.unbind",
+  "operator.reply", "notifications.seen", "notifications.dismiss", "notifications.manage",
+]);
+
+// Each of these does to every thread in a project what the fence refuses for
+// one, so only a caller that the fence does not hold may send it.
+const projectWideTags: ReadonlySet<string> = new Set<keyof typeof commands>([
+  "directory.archive", "directory.settle", "directory.seen", "thread.reorderPins",
 ]);
 
 export function desktopGatewayGrants(migrated: bigint, manage: bigint) {
@@ -176,10 +183,13 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   const changedThreads = ({ kind, value }: Extract<Dispatch, { tag: "todo.change" }>["typedInput"]): (ThreadKey | undefined)[] => {
     if ("threadId" in value) return [value];
     const ids = "items" in value ? value.items.map(item => item.id) : [value.id];
+    // A batch can name thousands of reviews, so list them once.
+    let reviews: Map<string, ThreadKey> | undefined;
     return ids.map(id => {
       const reviewId = kind === "updateReview" ? id : id.startsWith("review:") ? id.slice("review:".length) : undefined;
       if (reviewId !== undefined) {
-        return desktop.reviews.listReviews({ status: "all" }).reviews.find(review => review.id === reviewId);
+        reviews ??= new Map(desktop.reviews.listReviews({ status: "all" }).reviews.map(review => [review.id, review]));
+        return reviews.get(reviewId);
       }
       try {
         return desktop.reviewedStart.get(id);
@@ -567,6 +577,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           || request.tag === "todo.ack" || request.tag === "todo.deploy" || request.tag === "research.work"
           || request.tag === "research.prepare" || request.tag === "research.update"
           || request.tag === "research.harnessStart"
+          || ((request.tag === "research.withdraw" || request.tag === "research.harnessReconcile") && !desktop.resolveResearchThread)
           // The checkout authority acts only on a versioned operation.
           || (request.tag.startsWith("checkout.") && !("authorityAction" in request.typedInput && request.typedInput.authorityAction))
           )) unsupported();
@@ -772,8 +783,12 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
             app.origins.guardCreation(authority, request.typedInput.backend, input);
           }
         }
-        // These change a card on the thread their scope names.
-        if ("target" in request && request.tag.startsWith("todo.") && "thread" in request.target) {
+        if (projectWideTags.has(request.tag) && !authority?.allows(() => [undefined])) throw new CommandError(E.ERR_LINK_ORIGIN_FENCED);
+        // These change a card on the thread their scope names. The owner grants a
+        // reviewed start to each peer by name, which stands in for the origin.
+        const reviewedStart = request.tag === "todo.action" && !context.callerNamespace
+          && (!("typedInput" in request) || !!request.typedInput.start);
+        if ("target" in request && request.tag.startsWith("todo.") && "thread" in request.target && !reviewedStart) {
           const { backend, threadId } = request.target.thread;
           if (!authority?.allows(() => [app.origins.get(backend, threadId)])) throw new CommandError(E.ERR_LINK_ORIGIN_FENCED);
         }

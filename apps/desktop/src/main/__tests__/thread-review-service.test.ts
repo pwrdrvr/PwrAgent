@@ -67,6 +67,27 @@ describe("persistent thread reviews", () => {
     expect(events).toHaveLength(4);
   });
 
+  it("moves a review's updatedAt forward on every change, whatever the clock says", () => {
+    let now = 1_000;
+    const reviews = new ThreadReviewService(new SqliteThreadReviewStorage(db), () => {}, () => now);
+    const review = reviews.record(THREAD, INPUT);
+    const [first, second] = review.items;
+    const changes = [
+      { itemId: first!.id, status: "addressed", note: "Fixed." },
+      { itemId: second!.id, status: "declined", note: "The caller owns it." },
+      { status: "open" },
+      { status: "dismissed", note: "Superseded." },
+    ] as const;
+    const seen = [review.updatedAt];
+    for (const [index, change] of changes.entries()) {
+      // The same millisecond, then a clock that stepped back.
+      if (index % 2) now -= 100;
+      reviews.update({ id: review.id, ...change }, "user");
+      seen.push(reviews.get(review.id)!.updatedAt);
+    }
+    expect(seen).toEqual(seen.map((_, index) => review.updatedAt + index));
+  });
+
   it("retains whole-review dismissal and individual outcomes across restart and replay", () => {
     const review = service.record(THREAD, INPUT);
     service.update({ id: review.id, itemId: review.items[0]!.id, status: "addressed", note: "Fixed." }, "agent", THREAD);

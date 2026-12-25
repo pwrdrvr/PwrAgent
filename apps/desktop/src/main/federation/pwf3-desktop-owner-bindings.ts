@@ -718,8 +718,9 @@ function bindTodoPorts(desktop: DesktopEngineServices): DesktopPlatformServices[
       return true;
     }),
     project: ({ scope, itemId, revision: expected, projectKey }) => refusable(async () => {
-      if (!currentCard(scope, itemId, expected)) return false;
-      await reviews.setProject({ id: itemId, projectKey });
+      const card = currentCard(scope, itemId, expected);
+      if (!card) return false;
+      await reviews.setProject({ id: itemId, projectKey }, card.updatedAt);
       return true;
     }),
     access: ({ scope, itemId, revision: expected, peerId, enabled }, caller) => refusable(() => {
@@ -1272,7 +1273,8 @@ export function buildDesktopPlatformServices(params: {
       },
       async manage({ requestId, enabled, ...thread }) {
         // A cancelled notice cannot be scheduled again from here.
-        if (enabled || !await listsNotice(desktop, thread, requestId, ({ scheduled }) => scheduled)) return false;
+        if (enabled || !await listsNotice(desktop, thread, requestId,
+          ({ scheduled }) => scheduled.filter(({ status }) => status === "scheduled" || status === "held"))) return false;
         return (await desktop.notices({ action: "cancel", id: requestId })).ok;
       },
     },
