@@ -71,6 +71,10 @@ class MemoryThreadTodoStore implements ThreadTodoStorage {
       .sort((a, b) => a.id.localeCompare(b.id));
   }
 
+  deleteRow(id: string): void {
+    this.rows.delete(id);
+  }
+
   transaction<T>(work: () => T): T {
     this.transactions += 1;
     const saved = new Map([...this.rows].map(([id, todo]) => [id, structuredClone(todo)]));
@@ -626,6 +630,83 @@ it("MBT pinned: resolveBatch rejects stale seenUpdatedAt even when every card is
     expect(() => owner.cards.resolveBatch([
       { id: card.id, status: "done", seenUpdatedAt: staleSeen },
     ])).toThrow(ThreadTodoError);
+  } finally {
+    owner.close();
+    clock.restore();
+  }
+});
+
+it("MBT pinned: resolveBatch atomic mode without seenUpdatedAt returns failed items on under-lock WAL refusals instead of throwing", () => {
+  for (const mutation of ["dismissed", "deleted", "blocking_step"] as const) {
+    const clock = createSimulatedClock();
+    const owner = makeOwnerHarness();
+    try {
+      const cardA = owner.cards.add({ ...THREAD, input: { title: "Card A" } }).todo;
+      const cardB = owner.cards.add({ ...THREAD, input: { title: "Card B" } }).todo;
+      const origTx = owner.store.transaction.bind(owner.store);
+      let injected = false;
+      owner.store.transaction = <T>(work: () => T): T => {
+        if (!injected) {
+          injected = true;
+          clock.advance(5);
+          if (mutation === "dismissed") {
+            owner.store.setStatus({ id: cardB.id, status: "dismissed", now: clock.now() });
+          } else if (mutation === "deleted") {
+            owner.store.deleteRow(cardB.id);
+          } else {
+            owner.store.setItems({
+              id: cardB.id,
+              items: [{ id: "step-1", text: "Unchecked", checked: false }],
+              now: clock.now(),
+            });
+          }
+        }
+        return origTx(work);
+      };
+
+      const result = owner.cards.resolveBatch(
+        [
+          { id: cardA.id, status: "done" },
+          { id: cardB.id, status: "done" },
+        ],
+        { atomic: true },
+      );
+
+      expect(result.todos, mutation).toEqual([]);
+      expect(result.failed, mutation).toHaveLength(1);
+      expect(result.failed[0]?.id, mutation).toBe(cardB.id);
+      expect(owner.cards.get(cardA.id).status, mutation).toBe("open");
+    } finally {
+      owner.close();
+      clock.restore();
+    }
+  }
+
+  // With seenUpdatedAt supplied, a concurrent revision change before BEGIN IMMEDIATE still throws conflict.
+  const clock = createSimulatedClock();
+  const owner = makeOwnerHarness();
+  try {
+    const cardA = owner.cards.add({ ...THREAD, input: { title: "Card A" } }).todo;
+    const cardB = owner.cards.add({ ...THREAD, input: { title: "Card B" } }).todo;
+    const origTx = owner.store.transaction.bind(owner.store);
+    let injected = false;
+    owner.store.transaction = <T>(work: () => T): T => {
+      if (!injected) {
+        injected = true;
+        clock.advance(5);
+        owner.store.setStatus({ id: cardB.id, status: "dismissed", now: clock.now() });
+      }
+      return origTx(work);
+    };
+
+    expect(() => owner.cards.resolveBatch(
+      [
+        { id: cardA.id, status: "done", seenUpdatedAt: cardA.updatedAt },
+        { id: cardB.id, status: "done", seenUpdatedAt: cardB.updatedAt },
+      ],
+      { atomic: true },
+    )).toThrow(ThreadTodoError);
+    expect(owner.cards.get(cardA.id).status).toBe("open");
   } finally {
     owner.close();
     clock.restore();

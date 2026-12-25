@@ -471,3 +471,60 @@ it.each(routes)("todo.batch refuses atomically and reviewed todo.action refuses 
   });
   expect(cards.get(handoff.id)).toEqual(handoff);
 });
+
+it("resolveTodosBatch atomic mode refuses review: items before any write and never hides committed mutations", async () => {
+  const { cards, reviews } = await isolatedTodoOwner(false);
+  const review = reviews.record(own, {
+    sourceKey: "atomic-batch-review-1",
+    title: "Code review",
+    items: [{ title: "Open finding" }],
+  });
+  const plain = cards.add({ ...own, input: { title: "Plain card" } }).todo;
+  const blocked = cards.add({ ...own, input: { title: "Blocked card", items: ["Pending step"] } }).todo;
+
+  // Case 1: review: item paired with an invalid status later in the batch must not mutate SQLite.
+  const invalidSibling = localThreadTodoOperations.resolveTodosBatch(
+    {
+      items: [
+        { id: `review:${review.id}`, status: "dismissed" },
+        { id: plain.id, status: "bogus" as "done" },
+      ],
+    },
+    undefined,
+    { atomic: true },
+  );
+  expect(invalidSibling.todos).toEqual([]);
+  expect(invalidSibling.failed?.map(entry => entry.id)).toEqual([`review:${review.id}`, plain.id]);
+  expect(reviews.get(review.id)?.status).toBe("open");
+  expect(cards.get(plain.id).status).toBe("open");
+
+  // Case 2: review: item paired with an unresolvable regular card must not partially commit the review.
+  const blockedSibling = localThreadTodoOperations.resolveTodosBatch(
+    {
+      items: [
+        { id: `review:${review.id}`, status: "dismissed" },
+        { id: blocked.id, status: "done" },
+      ],
+    },
+    undefined,
+    { atomic: true },
+  );
+  expect(blockedSibling.todos).toEqual([]);
+  expect(blockedSibling.failed?.map(entry => entry.id)).toEqual([`review:${review.id}`]);
+  expect(reviews.get(review.id)?.status).toBe("open");
+  expect(cards.get(blocked.id).status).toBe("open");
+
+  // Case 3: non-atomic mode still settles eligible review and regular items while reporting blocked ones.
+  const nonAtomic = localThreadTodoOperations.resolveTodosBatch({
+    items: [
+      { id: `review:${review.id}`, status: "dismissed" },
+      { id: plain.id, status: "done" },
+      { id: blocked.id, status: "done" },
+    ],
+  });
+  expect(nonAtomic.todos.map(todo => todo.id)).toEqual([`review:${review.id}`, plain.id]);
+  expect(nonAtomic.failed?.map(entry => entry.id)).toEqual([blocked.id]);
+  expect(reviews.get(review.id)?.status).toBe("dismissed");
+  expect(cards.get(plain.id).status).toBe("done");
+  expect(cards.get(blocked.id).status).toBe("open");
+});

@@ -251,6 +251,7 @@ export const localThreadTodoOperations = {
       allowOpenItems?: boolean;
       seenUpdatedAt?: number;
     }> = [];
+    const reviewItems: Array<{ id: string; status: "done" | "dismissed" }> = [];
     const resolvedReviews: ThreadTodoMutationResponse["todo"][] = [];
     const failed: Array<{ id: string; error: string }> = [];
 
@@ -261,16 +262,11 @@ export const localThreadTodoOperations = {
         continue;
       }
       if (item.id.startsWith("review:")) {
-        try {
-          resolvedReviews.push(
-            threadReviewTodo(getThreadReviewService().update(reviewResolveRequest(
-              item.id.slice("review:".length),
-              item.status === "done" ? "handled" : item.status,
-            ), "user")),
-          );
-        } catch (error) {
-          failed.push({ id: item.id, error: error instanceof Error ? error.message : String(error) });
+        if (options?.atomic) {
+          failed.push({ id: item.id, error: "Atomic batch resolution does not support review items." });
+          continue;
         }
+        reviewItems.push({ id: item.id, status: item.status });
         continue;
       }
       regularItems.push({
@@ -284,6 +280,18 @@ export const localThreadTodoOperations = {
 
     if (options?.atomic && failed.length > 0) {
       return { todos: [], failed };
+    }
+    for (const item of reviewItems) {
+      try {
+        resolvedReviews.push(
+          threadReviewTodo(getThreadReviewService().update(reviewResolveRequest(
+            item.id.slice("review:".length),
+            item.status === "done" ? "handled" : item.status,
+          ), "user")),
+        );
+      } catch (error) {
+        failed.push({ id: item.id, error: error instanceof Error ? error.message : String(error) });
+      }
     }
     const batchResult = regularItems.length > 0
       ? getThreadTodoService().resolveBatch(regularItems, options)
