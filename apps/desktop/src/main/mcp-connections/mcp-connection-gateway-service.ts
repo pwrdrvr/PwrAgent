@@ -145,7 +145,7 @@ import {
   type PwrSnapConnectionStatus,
 } from "@pwragent/shared/contracts/mcp-connections";
 import { isMcpIpcUrl } from "@pwragent/shared/mcp-ipc-url";
-import { isAcpBackendId, buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
+import { isAcpBackendId, isAppServerBackendKind, buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import { type AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type { GithubEnterpriseDiscovery } from "@pwragent/shared/contracts/settings";
 import {
@@ -303,9 +303,18 @@ const MAX_REQUIRED_URL_ELICITATIONS = 3;
 const GATEWAY_OFF_ERROR =
   "The PwrAgent MCP gateway is turned off. Turn it on in Settings → Plugins & MCPs to use managed connections.";
 
+type AutomationSelection = {
+  backend: AppServerBackendKind;
+  threadId: string;
+  /** The automation explicitly named this connection in its allowlist. */
+  granted: boolean;
+};
+
 type BridgeGrant = {
   /** Only a registration issued by thread creation, until bound or revoked. */
   pendingSelection?: true;
+  /** Headless runs inherit the Agent's selection plus explicit run grants. */
+  automation?: AutomationSelection;
   connectionId: string;
   threadId?: string;
   /**
@@ -314,6 +323,31 @@ type BridgeGrant = {
    */
   backend?: AppServerBackendKind;
 };
+
+const NO_BOAT_SCOPE: BoatSessionScope = {
+  role: "none",
+  ownedSandboxIds: () => new Set(),
+  recordOwned: () => undefined,
+  forgetOwned: () => undefined,
+};
+
+function bindBridgeGrant(grant: BridgeGrant, threadId: string, automation: unknown): void {
+  // Only the owner control plane binds a run. Never take its selection
+  // from a tool request or replace a regular thread's saved selection.
+  if (grant.automation && grant.threadId !== threadId) throw new Error("Cannot rebind an automation's MCP grant.");
+  if (automation !== undefined) {
+    const value = automation as Partial<AutomationSelection> | null;
+    if (grant.pendingSelection || grant.threadId || grant.backend !== "codex"
+      || typeof value?.backend !== "string" || !isAppServerBackendKind(value.backend)
+      || typeof value.threadId !== "string" || !value.threadId
+      || typeof value.granted !== "boolean") {
+      throw new Error("Invalid MCP automation binding.");
+    }
+    grant.automation = { backend: value.backend, threadId: value.threadId, granted: value.granted };
+  }
+  delete grant.pendingSelection;
+  grant.threadId = threadId;
+}
 
 type ThreadRootsScope = { backend: AppServerBackendKind; threadId: string };
 
@@ -394,7 +428,7 @@ export type McpConnectionBridgeServer = {
 
 export type McpConnectionBridgeRegistration = {
   server: McpConnectionBridgeServer;
-  bindThread: (threadId: string) => void;
+  bindThread: (threadId: string, automation?: AutomationSelection) => void;
   revoke: () => void;
 };
 
@@ -1960,21 +1994,29 @@ export class McpConnectionGatewayService {
    * What one Boat session may reach: the sandboxes its thread created. A
    * session that names no thread (a Settings tool listing) may call nothing.
    */
-  private boatSessionScope(grant: BridgeGrant | undefined): BoatSessionScope {
-    const thread = readGrantThread(grant?.threadId);
-    const cleanup = thread ? undefined : readCleanupThread(grant?.threadId);
-    const owner = thread
-      ? { threadId: thread.threadId, backend: thread.backend ?? grant?.backend }
-      : cleanup;
-    if (!owner) {
-      return {
-        role: "none",
-        ownedSandboxIds: () => new Set(),
-        recordOwned: () => undefined,
-        forgetOwned: () => undefined,
-      };
+  private async boatSessionScope(token: string | undefined): Promise<BoatSessionScope> {
+    if (!token) return NO_BOAT_SCOPE;
+    const grant = this.grants.get(token);
+    if (!grant?.threadId) return NO_BOAT_SCOPE;
+    const thread = readGrantThread(grant.threadId);
+    if (!thread) {
+      const cleanup = readCleanupThread(grant.threadId);
+      return cleanup ? this.boatThreadScope(cleanup, "cleanup") : NO_BOAT_SCOPE;
     }
-    return this.boatThreadScope(owner, thread ? "thread" : "cleanup");
+    // Gateway operations already check their own selection (including
+    // delegation). A native bridge can outlive the thread's selection.
+    if (!thread.backend) {
+      if (!grant.backend) return NO_BOAT_SCOPE;
+      const selected = await this.readGatewaySelection({
+        backend: grant.automation?.backend ?? grant.backend,
+        threadId: grant.automation?.threadId ?? thread.threadId,
+      });
+      if (this.grants.get(token) !== grant || grant.threadId !== thread.threadId
+        || (!selected.includes(BOAT_MCP_CONNECTION_ID) && !grant.automation?.granted)) {
+        return NO_BOAT_SCOPE;
+      }
+    }
+    return this.boatThreadScope({ threadId: thread.threadId, backend: thread.backend ?? grant.backend }, "thread");
   }
 
   private boatThreadScope(
@@ -3414,11 +3456,10 @@ export class McpConnectionGatewayService {
     let currentRegistrationKey = registrationKey;
     return {
       server,
-      bindThread: (threadId) => {
+      bindThread: (threadId, automation) => {
         const grant = this.grants.get(token);
         if (!grant) return;
-        delete grant.pendingSelection;
-        grant.threadId = threadId;
+        bindBridgeGrant(grant, threadId, automation);
         currentRegistrationKey = `${grant.connectionId}:${threadId}`;
         this.threadRegistrations.set(
           currentRegistrationKey,
@@ -3710,11 +3751,11 @@ export class McpConnectionGatewayService {
     );
     return {
       server,
-      bindThread: (nextThreadId) => {
+      bindThread: (nextThreadId, automation) => {
         void this.requestBrokerRecord(
           record,
           "broker/bind",
-          { threadId: nextThreadId, token: result.token },
+          { threadId: nextThreadId, token: result.token, automation },
         ).catch((error) => {
           connectionLog.warn("remote MCP bridge bind failed", {
             error: error instanceof Error ? error.message : String(error),
@@ -4691,7 +4732,7 @@ export class McpConnectionGatewayService {
       clientName: `pwragent-${connection.id}-proxy`,
       discovery,
       threadSession: true,
-      ...(connection.kind === "boat" ? { boatScope: this.boatSessionScope(this.grants.get(token)) } : {}),
+      ...(connection.kind === "boat" ? { boatToken: token } : {}),
       handlers: {
         onElicit: async (client, request, signal) =>
           await this.routeUpstreamElicitation(token, client, request, signal),
@@ -4753,7 +4794,7 @@ export class McpConnectionGatewayService {
       /** False for a Settings test, which must not mark the row failed. */
       recordFailure?: boolean;
       /** What a Boat session may reach. Absent means nothing. */
-      boatScope?: BoatSessionScope;
+      boatToken?: string;
     },
   ): Promise<UpstreamSession> {
     let transport: Transport;
@@ -4790,7 +4831,7 @@ export class McpConnectionGatewayService {
     } else if (connection.kind === "boat") {
       const status = await this.boat.readStatus();
       if (!status.configured) throw new Error(status.detail);
-      transport = await this.boat.createTransport(options.boatScope ?? this.boatSessionScope(undefined));
+      transport = await this.boat.createTransport(() => this.boatSessionScope(options.boatToken));
     } else if (connection.kind === "github") {
       const host = githubMcpHost(connection.github!);
       const hostedUrl = githubMcpHostedUrl(host);
@@ -6150,8 +6191,7 @@ export class McpConnectionGatewayService {
       }
       const grant = this.grants.get(values.token);
       if (!grant) throw new Error("The MCP bridge grant is no longer active.");
-      delete grant.pendingSelection;
-      grant.threadId = values.threadId;
+      bindBridgeGrant(grant, values.threadId, values.automation);
       this.announceGrantRoots(values.token, grant);
       for (const [key, registration] of this.threadRegistrations) {
         if (registration.token === values.token) {

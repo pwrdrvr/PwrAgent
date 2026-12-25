@@ -1089,7 +1089,9 @@ describe("backend MCP gateway dispatch", () => {
     expect(operation.mock.calls.filter(([entry]) => entry.operation === "gateway/tools/call")).toHaveLength(1);
     expect(internals.pendingServerRequests.size).toBe(0);
     const bridge = await registerBridge.mock.results[0].value;
-    expect(bridge.bindThread).toHaveBeenCalledWith("headless-1");
+    expect(bridge.bindThread).toHaveBeenCalledWith("headless-1", {
+      backend: "codex", threadId: "thread-1", granted: false,
+    });
     await registry.close();
     expect(bridge.revoke).toHaveBeenCalled();
   });
@@ -1130,6 +1132,10 @@ describe("backend MCP gateway dispatch", () => {
       mcpAllowlist: [allowed], input: [{ type: "text", text: "Look up the fixture." }],
     });
     expect(registerBridge).toHaveBeenCalledWith("one", undefined, undefined, "codex");
+    const bridge = await registerBridge.mock.results[0].value;
+    expect(bridge.bindThread).toHaveBeenCalledWith("headless-1", {
+      backend: "codex", threadId: "thread-1", granted: true,
+    });
     registryModules(registry).turnState.registerTurn("codex:headless-1:turn-1");
     const call = request("call_mcp_tool", args);
     expect((await internals.handleServerRequest("codex", { ...call, params: { ...call.params, threadId: "headless-1" } })).success).toBe(true);
