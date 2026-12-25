@@ -411,6 +411,42 @@ describe("ThreadAutoCompactionMonitor", () => {
     monitor.dispose();
   });
 
+  it("clears compacting immediately and skips continuation when an Antigravity steered /compact resumes post-compaction work in the same turn", async () => {
+    const world = fakeRegistry({ reportsFillOnNextTurn: true });
+    const monitor = start(world);
+    onTestFinished(() => monitor.dispose());
+    const steeredTurnId = "pending:thread-1:1";
+    world.turnStarted(steeredTurnId);
+    world.fill(412_012);
+    await monitor.idle();
+    expect(monitor.stateFor(world.backend, "thread-1")?.phase).toBe("compacting");
+
+    // Compaction summary call is flushed as source="compaction", followed immediately by the
+    // continued turn's lowered ordinary context fill (10% of 1M).
+    world.emit({
+      method: "thread/contextWindow/updated",
+      params: {
+        threadId: "thread-1",
+        turnId: steeredTurnId,
+        usedTokens: 425_000,
+        modelContextWindow: 1_048_576,
+        source: "compaction",
+      },
+    });
+    world.fill(104_858, 1_048_576);
+    await monitor.idle();
+
+    expect(monitor.stateFor(world.backend, "thread-1")?.phase).toBe("armed");
+    expect(world.published.map((event) => (event.notification.params as { phase: string }).phase))
+      .toEqual(["steering", "compacting", "armed"]);
+
+    // When the turn later finishes its post-compaction work, no redundant continuation is sent.
+    world.turnCompleted(steeredTurnId);
+    await monitor.idle();
+    expect(world.registry.submitTurnIfIdle).not.toHaveBeenCalled();
+    expect(monitor.stateFor(world.backend, "thread-1")?.phase).toBe("armed");
+  });
+
   it.each([
     { nextFill: 21_436, phase: "armed" },
     { nextFill: 430_000, phase: "held" },

@@ -540,6 +540,57 @@ describe("queued-steer and compaction dispatch races", () => {
     expect(steeredPrompts).toEqual([]);
   });
 
+  it("drains a deferred Antigravity steer into the still-running turn as soon as mid-turn compaction clears on contextWindow update", async () => {
+    const sessions = [sessionFixture(ANTIGRAVITY, { availableCommands: COMPACT_COMMANDS })];
+    const steeredPrompts: string[] = [];
+    let compacting = true;
+    const fixture = createKimiAcpRegistry({
+      acpBackendId: ANTIGRAVITY,
+      installedAgent: steerableAcpAgent(ANTIGRAVITY),
+      sessionId: SESSION_ID,
+      sessions,
+      supportsTurnSteering: true,
+      startPrompt: vi.fn((params: { turnId?: string }) => {
+        sessions[0]!.status = "active";
+        return { sessionId: SESSION_ID, turnId: params.turnId ?? "turn-1" };
+      }),
+      steerSession: vi.fn(async (params: { text: string }) => {
+        steeredPrompts.push(params.text);
+        return { delivery: "currentTurn" as const };
+      }),
+    });
+    (fixture.acpClient as { isSessionCompacting?: (sessionId: string) => boolean }).isSessionCompacting =
+      (sessionId) => sessionId === SESSION_ID && compacting;
+    const { registry } = fixture;
+    registries.push(registry);
+
+    const first = await registry.startTurn({
+      backend: ANTIGRAVITY,
+      threadId: SESSION_ID,
+      input: [{ type: "text", text: "Long benchmark" }],
+    });
+    await expectDeferredComposerSteer(registry, ANTIGRAVITY, first.turnId);
+    expect(steeredPrompts).toEqual([]);
+
+    // Compaction clears mid-turn as the provider reports its post-compaction fill;
+    // the deferred user steer must drain into the still-running turn without waiting for turn end.
+    compacting = false;
+    await registry.publishLocalEvent({
+      backend: ANTIGRAVITY,
+      notification: {
+        method: "thread/contextWindow/updated",
+        params: {
+          threadId: SESSION_ID,
+          turnId: first.turnId,
+          usedTokens: 104_858,
+          modelContextWindow: 1_048_576,
+        },
+      },
+    });
+    await waitForCondition(() => steeredPrompts.length === 1);
+    expect(steeredPrompts).toEqual(["Composer follow-up"]);
+  });
+
   async function expectDeferredComposerSteer(registry: DesktopBackendRegistry, backend: AppServerBackendKind, turnId: string) {
     const target = { backend, threadId: SESSION_ID };
     const input = [{ type: "text" as const, text: "Composer follow-up" }];
