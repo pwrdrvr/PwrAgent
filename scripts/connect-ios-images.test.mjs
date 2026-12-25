@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { JSDOM } from "jsdom";
-import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { phoneOptions } from "../packages/federation/src/pwf3-transport/connect-host";
 import { WireErrorCode } from "../packages/shared/src/contracts/pwf3";
 import { tuple } from "../packages/federation/src/pwf3-navigation/wire";
@@ -317,12 +317,40 @@ async function launch(net, { frame, version } = {}) {
 
 const modelValue = (backend, model) => JSON.stringify([backend, model]);
 const form = "#new-thread-form", composer = "#composer";
-/** Let up to `ms` go by on this iPhone and its computers, far faster than on a clock. */
+// Encryption and files take real time, which a busy machine stretches. The
+// phone's clock waits for them, or a minute passes before one answer arrives.
+let encrypting = 0;
+const cipher = Object.getPrototypeOf(crypto.subtle), { constructor: _, ...ciphers } = Object.getOwnPropertyDescriptors(cipher);
+beforeAll(() => {
+  for (const [name, { value }] of Object.entries(ciphers)) {
+    if (typeof value !== "function") continue;
+    cipher[name] = async function(...args) {
+      encrypting++;
+      try { return await value.apply(this, args); } finally { encrypting--; }
+    };
+  }
+});
+afterAll(() => { Object.defineProperties(cipher, ciphers); });
+async function settled() {
+  for (let quiet = 0; quiet < 2; quiet++) {
+    await new Promise(resolve => setImmediate(resolve));
+    if (encrypting || process.getActiveResourcesInfo().some(name => name.startsWith("FSReq"))) quiet = -1;
+  }
+}
+/** Let `ms` go by on this iPhone and its computers, far faster than on a clock. */
+async function pass(ms) {
+  for (let passed = 0; passed < ms; passed += 100) {
+    await settled();
+    await vi.advanceTimersByTimeAsync(100);
+  }
+  await settled();
+}
+/** Let up to `ms` go by until `check` holds. */
 async function soon(check, ms = 60_000) {
   for (let passed = 0; ; passed += 100) {
+    await settled();
     try { return check(); } catch (error) { if (passed >= ms) throw error; }
     await vi.advanceTimersByTimeAsync(100);
-    await new Promise(resolve => setImmediate(resolve));
   }
 }
 const start = page => page.$(form + " .start");
@@ -704,7 +732,7 @@ it("uploads nothing for a phone that may only read", async () => {
   page.paste(editor, { files: [png(1)] });
   await page.ready(composer, 1);
   page.$("#send").click();
-  await vi.advanceTimersByTimeAsync(1000);
+  await pass(1000);
   expect(uploads).not.toHaveBeenCalled();
   expect(net.studio.turns).toEqual([]);
 });
@@ -752,7 +780,7 @@ it("starts one thread and sends once when the sheet is closed and opened during 
   page.paste(message, { files: [png(3)] });
   held.resolve();
   await said(page, "Sent");
-  await vi.advanceTimersByTimeAsync(3000);
+  await pass(3000);
   expect(net.studio.turns).toEqual([{ thread: "new-1", text: "Once", images: [1, 2] }]);
   expect(net.studio.created).toHaveLength(1);
   expect(page.$("#new-thread-sheet").open).toBe(false);
@@ -838,7 +866,7 @@ it("sends again at once after Stop, while the stopped pieces are still on their 
   slow = false;
   page.$("#send").click();
   await vi.waitFor(() => expect(puts()).toBeGreaterThan(5), 2000);
-  await vi.advanceTimersByTimeAsync(500);
+  await pass(500);
   for (const resolve of waiting.splice(0)) resolve();
   await said(page, "Sent");
   expect(net.studio.turns).toEqual([{ thread: "same", text: "", images: [1] }]);
@@ -876,7 +904,7 @@ it.each(["a reply", "a new thread"])("waits for the iPhone to convert a paste be
   await vi.waitFor(() => expect(note(page, box)).toBe("Pasting…"));
   const go = () => (sheet ? start(page) : page.$("#send")).click();
   go();
-  await vi.advanceTimersByTimeAsync(1000);
+  await pass(1000);
   expect(net.studio.created).toEqual([]);
   expect(net.studio.turns).toEqual([]);
   net.converting.resolve();
@@ -1191,7 +1219,7 @@ it.each([["this computer", undefined, "Studio"], ["a computer behind the gateway
     page.type(page.$("#first-message"), "Fix the build");
     start(page).click();
     await soon(() => expect(progress(page)).toContain("Setting up on " + name));
-    await vi.advanceTimersByTimeAsync(120_000);
+    await pass(120_000);
     expect(page.$("#new-thread-sheet").open).toBe(true);
     expect(page.$(form + " .new-thread-error").hidden).toBe(true);
     setup.finish();
@@ -1212,7 +1240,7 @@ it("waits for the list before it opens a slow thread over what a person is readi
   await page.thread("same on " + gatewayId);
   const reading = page.$("#detail-title").textContent;
   setup.finish();
-  await vi.advanceTimersByTimeAsync(20_000);
+  await pass(20_000);
   expect(page.$("#detail-title").textContent).toBe(reading);
   expect(desk.turns).toEqual([]);
   page.$("#back").click();
@@ -1263,7 +1291,7 @@ it("lets a person start another thread while one is being set up, and gives back
   expect(start(page).disabled).toBe(false);
   page.type(page.$("#first-message"), "Write the notes");
   setup.fail("The disk is full.");
-  await vi.advanceTimersByTimeAsync(20_000);
+  await pass(20_000);
   // What is being written stays on the screen.
   expect(page.$("#first-message").value).toBe("Write the notes");
   page.$("#close-new-thread").click();
@@ -1391,7 +1419,7 @@ it.each(composers)("holds %s until the photos are there, and says nothing when t
   await vi.waitFor(() => expect(note(page, box)).toBe("Adding photos…"));
   photos.click();
   go();
-  await vi.advanceTimersByTimeAsync(1000);
+  await pass(1000);
   expect(net.photos).toHaveBeenCalledTimes(1);
   expect(net.studio.created).toEqual([]);
   expect(net.studio.turns).toEqual([]);
@@ -1433,7 +1461,7 @@ it("gives chosen photos to the thread they were chosen for, and to none once its
   page.$(form + " .add-photos").click();
   page.$(form + ' [aria-label="Clear draft"]').click();
   chosen.resolve([photo(8)]);
-  await vi.advanceTimersByTimeAsync(1000);
+  await pass(1000);
   expect(page.shots(form)).toEqual([]);
 });
 

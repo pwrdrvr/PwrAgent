@@ -61,6 +61,7 @@ export class OwnerConformanceCodexTransport implements JsonRpcTransport {
   private static activeTurns = new Map<string, FixtureTurn>();
   private handler: (message: string) => void = () => {};
   private readonly ownedActiveTurns = new Set<string>();
+  private readonly heldText = new Map<string, () => void>();
   private get activeTurns() { return OwnerConformanceCodexTransport.activeTurns; }
   private readonly helpers = new Set<string>();
   private readonly timers = new Set<ReturnType<typeof setTimeout>>();
@@ -272,10 +273,11 @@ export class OwnerConformanceCodexTransport implements JsonRpcTransport {
         followUp = { method: "turn/started", params: { threadId: thread.id, turn } };
         if (prompt === "pwf3-stream-hold") {
           const item = { type: "agentMessage", id: `message-${turnId}`, text: "" };
-          this.schedule(() => {
+          // Guidance releases the text, so a test decides what comes before it.
+          this.heldText.set(turnId, () => {
             this.notify("item/started", { threadId: thread.id, turnId, item });
             this.notify("item/agentMessage/delta", { threadId: thread.id, turnId, itemId: item.id, delta: "Fixture streaming delta" });
-          }, 25);
+          });
         }
       } else if (thread) {
         const complete = () => {
@@ -312,6 +314,9 @@ export class OwnerConformanceCodexTransport implements JsonRpcTransport {
       }
       if (request.method === "turn/steer") {
         result = { turnId: turn.id };
+        const text = this.heldText.get(turn.id);
+        this.heldText.delete(turn.id);
+        if (text) this.schedule(text, 0);
         const prompt = (params.input as Array<{ text?: string }> | undefined)?.[0]?.text;
         if (prompt === "hold-steer-ack" && recordsFile) {
           const directory = path.dirname(recordsFile);

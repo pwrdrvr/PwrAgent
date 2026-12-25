@@ -151,8 +151,13 @@ it("starts no more than eight threads at a time, and frees each place when it en
   const start = async (n: number) => actions.command("thread.create", true, await createThreadDispatch(owner,
     `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`, 1, "codex", undefined, undefined, undefined, { access: "default" }) as never,
     { owner, receipts: "phone-" + n, allows: () => true }).then(page => page.get(4), actionRefusal);
+  // Each request is hashed first. A ninth sent before then would take a place.
+  const reached = async (count: number) => {
+    while (settle.length < count) await turn();
+    expect(settle).toHaveLength(count);
+  };
   const running = Array.from({ length: 8 }, (_, n) => start(n));
-  await turn();
+  await reached(8);
   expect(await start(8)).toEqual({ code: E.ERR_OVERLOADED_BUSY, message: "This computer is already starting 8 threads. Try again when one is ready." });
   settle[0]!(true);
   settle[1]!(false);
@@ -160,6 +165,5 @@ it("starts no more than eight threads at a time, and frees each place when it en
   expect(await running[0]).toBe("completed");
   void start(9);
   void start(10);
-  await turn();
-  expect(settle).toHaveLength(10);
+  await reached(10);
 });
